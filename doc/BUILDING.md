@@ -444,10 +444,11 @@ writes the three manifests of `koloq.koloq` for a pull request to `microsoft/win
 `.github/workflows/channels.yml` commits the formulas and the scoop manifests to the tap and
 the bucket (secret `KOLOQ_CHANNELS_TOKEN`); publishes the apt repository to `koloq-lang/apt`,
 served by GitHub Pages, signed with the secrets `APT_GPG_PRIVATE_KEY` and
-`APT_GPG_PASSPHRASE`, as a single commit (the packages' history is not kept); and opens a
-pull request to `microsoft/winget-pkgs` per package, from the fork of the account of the
-secret `WINGET_TOKEN`, the manifests also kept as an artifact. Without its secret, the apt
-or the winget step only says so. By hand, `dry_run` writes everything without pushing.
+`APT_GPG_PASSPHRASE`, as a single commit (the packages' history is not kept); and writes the
+winget manifests, kept as an artifact. Only when its input `winget` is true (false by
+default) does it open a pull request to `microsoft/winget-pkgs` per package, from the fork
+of the account of the secret `WINGET_TOKEN`. Without its secret, the apt or the winget step
+only says so. By hand, `dry_run` writes everything without pushing.
 
 `build/build.sh dist --runtime <dir>` assembles **Koloq Runtime** instead, for running
 programs only: `koloq-runtime-<version>-<target>/` holds `kqvm`, `kqapp` and the data files
