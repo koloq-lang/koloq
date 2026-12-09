@@ -81,7 +81,7 @@ modules() {
 hub_page() {
     local module="$1" submodules="$2" cards="" submodule
     for submodule in $submodules; do
-        cards="$cards<a class=\"nx-card\" href=\"$submodule/index.html\"><div class=\"nx-card-header\"><span class=\"nx-card-badge\">sub-module</span><span class=\"nx-card-arrow\">→</span></div><h3 class=\"nx-card-title\"><code>$module.$submodule</code></h3><p class=\"nx-card-desc\">Standard sub-module of the $module namespace.</p></a>"
+        cards="$cards<a class=\"kq-card\" href=\"$submodule/index.html\"><div class=\"kq-card-header\"><span class=\"kq-card-badge\">sub-module</span><span class=\"kq-card-arrow\">→</span></div><h3 class=\"kq-card-title\"><code>$module.$submodule</code></h3><p class=\"kq-card-desc\">Standard sub-module of the $module namespace.</p></a>"
     done
     cat <<HTMLEOF
 <!DOCTYPE html>
@@ -95,30 +95,30 @@ hub_page() {
 <link rel="stylesheet" href="../../assets/koloq_doc.css">
 </head>
 <body>
-<button type="button" class="nx-theme-toggle" aria-label="Switch between the light and the dark theme" title="Light or dark" onclick="var r=document.documentElement,t=r.getAttribute('data-theme')==='dark'?'light':'dark';r.setAttribute('data-theme',t);try{localStorage.setItem('theme',t);}catch(e){}">◐</button>
-<header class="nx-header">
-  <div class="nx-header-inner">
-    <a href="../../index.html" class="nx-brand">
-      <img src="../../assets/koloq_logo_mark.svg" alt="" class="nx-brand-mark"><span class="nx-brand-name">Koloq</span>
-      <span class="nx-brand-pill">DOCS</span>
+<button type="button" class="kq-theme-toggle" aria-label="Switch between the light and the dark theme" title="Light or dark" onclick="var r=document.documentElement,t=r.getAttribute('data-theme')==='dark'?'light':'dark';r.setAttribute('data-theme',t);try{localStorage.setItem('theme',t);}catch(e){}">◐</button>
+<header class="kq-header">
+  <div class="kq-header-inner">
+    <a href="../../index.html" class="kq-brand">
+      <img src="../../assets/koloq_logo_mark.svg" alt="" class="kq-brand-mark"><span class="kq-brand-name">Koloq</span>
+      <span class="kq-brand-pill">DOCS</span>
     </a>
-    <nav class="nx-header-nav" style="display: flex; gap: 1rem; align-items: center; margin-left: auto;">
-      <a href="../../lang/index.html" class="nx-header-link" style="color: var(--text-secondary); text-decoration: none; font-size: 0.88rem; font-weight: 600;">Language</a>
-      <a href="../index.html" class="nx-header-link active" style="color: var(--accent); text-decoration: none; font-size: 0.88rem; font-weight: 600;">Standard Library</a>
-      <a href="../../kqa/index.html" class="nx-header-link" style="color: var(--text-secondary); text-decoration: none; font-size: 0.88rem; font-weight: 600;">Assembly & VM</a>
+    <nav class="kq-header-nav" style="display: flex; gap: 1rem; align-items: center; margin-left: auto;">
+      <a href="../../lang/index.html" class="kq-header-link" style="color: var(--text-secondary); text-decoration: none; font-size: 0.88rem; font-weight: 600;">Language</a>
+      <a href="../index.html" class="kq-header-link active" style="color: var(--accent); text-decoration: none; font-size: 0.88rem; font-weight: 600;">Standard Library</a>
+      <a href="../../kqa/index.html" class="kq-header-link" style="color: var(--text-secondary); text-decoration: none; font-size: 0.88rem; font-weight: 600;">Assembly & VM</a>
     </nav>
   </div>
 </header>
 <main>
 <nav class="breadcrumb"><a href="../../index.html">Koloq Docs</a> › <a href="../index.html">$ROOT_LABEL</a> › $module</nav>
 <h1><span class="kind">namespace</span><code>$module</code></h1>
-<p class="nx-lead">$module has no top-level documented symbols of its own — it groups the following sub-modules:</p>
-<div class="nx-module-grid">$cards</div>
+<p class="kq-lead">$module has no top-level documented symbols of its own — it groups the following sub-modules:</p>
+<div class="kq-module-grid">$cards</div>
 </main>
-<footer class="nx-footer">
-  <div class="nx-footer-inner">
+<footer class="kq-footer">
+  <div class="kq-footer-inner">
     <span>Koloq, the language and its ecosystem</span>
-    <span class="nx-footer-dot">·</span>
+    <span class="kq-footer-dot">·</span>
     <span>Official Documentation</span>
   </div>
 </footer>
