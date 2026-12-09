@@ -48,7 +48,8 @@ come from the version in use, or are removed) -- never koloq's store (~/.koloq/s
 KOLOQ_HOME (default ~/.koloq) moves everything the script writes, and keeps it there: the
 skills are not linked outside it unless --skills says so. KOLOQ_RELEASES (default the project's
 GitHub releases) and --from <dir> (a directory holding SHA256SUMS and the archives) take
-the files elsewhere.
+the files elsewhere. GITHUB_TOKEN, when set, is given to the GitHub API alone (--pre asks it
+for the newest release): a shared address the API limits is then not refused.
 USAGE
 }
 
@@ -226,8 +227,16 @@ if [ "$PRE" = 1 ] && [ -z "$FROM" ]; then
         https://github.com/*/*/releases) repo="${RELEASES#https://github.com/}"; repo="${repo%/releases}" ;;
         *) fail "--pre needs GitHub releases (KOLOQ_RELEASES is $RELEASES)" ;;
     esac
-    VERSION="$(curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=1" |
-        sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)" || VERSION=""
+    # GITHUB_TOKEN, when set, goes to the API alone -- never to the files' host -- and through
+    # curl's standard input: neither the output nor the list of processes shows it. Without
+    # it, a machine behind a shared address may be refused (403, the API's limit per address).
+    api="https://api.github.com/repos/$repo/releases?per_page=1"
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+        listing="$(printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN" | curl -fsSL -H @- "$api")" || listing=""
+    else
+        listing="$(curl -fsSL "$api")" || listing=""
+    fi
+    VERSION="$(printf '%s\n' "$listing" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
     [ -n "$VERSION" ] || fail "no release found in $RELEASES"
     say "koloq: the newest release is $VERSION"
 fi
