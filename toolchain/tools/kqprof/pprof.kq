@@ -1,0 +1,250 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-prof — the pprof export (doc/tools/spec/koloq-prof/ 2.4): profile.proto, gzipped
+// ===========================================================================
+
+program kqprof
+
+import compress
+
+// A protocol buffer written by hand: varints, and fields of the three wire types used here
+// (0 varint, 2 length-delimited). Packed repeated integers are a length-delimited run.
+class ProtoWriter {
+    var out : array<uint8>
+
+    fn init() {
+        self.out = []
+    }
+
+    fn varint(value : int64) var {
+        var v : uint64 = cast<uint64>(value)
+        while v >= cast<uint64>(128) {
+            self.out.append(cast<uint8>((v & cast<uint64>(127)) | cast<uint64>(128)))
+            v = v >> cast<uint64>(7)
+        }
+        self.out.append(cast<uint8>(v))
+    }
+
+    fn key(field : int32, wire : int32) var {
+        self.varint(cast<int64>(field * 8 + wire))
+    }
+
+    fn int_field(field : int32, value : int64) var {
+        if value == 0 {
+            return
+        }
+        self.key(field, 0)
+        self.varint(value)
+    }
+
+    fn bytes_field(field : int32, data : array<uint8>) var {
+        self.key(field, 2)
+        self.varint(cast<int64>(data.len()))
+        self.out.extend(data)
+    }
+
+    fn string_field(field : int32, s : string) var {
+        self.bytes_field(field, s.encode_utf8())
+    }
+
+    /# A packed run written in place: its length computed first, no temporary buffer. #/
+    fn packed_ids_field(field : int32, values : array<int64>) var {
+        var n : int64 = 0
+        for var v in values {
+            n = n + cast<int64>(varint_size(v))
+        }
+        self.key(field, 2)
+        self.varint(n)
+        for var v in values {
+            self.varint(v)
+        }
+    }
+
+    fn packed_field(field : int32, values : array<int64>) var {
+        var inner : ProtoWriter = ProtoWriter()
+        for var v in values {
+            inner.varint(v)
+        }
+        self.bytes_field(field, inner.out)
+    }
+}
+
+// The bytes a varint takes.
+fn varint_size(value : int64) -> int32 {
+    var v : uint64 = cast<uint64>(value)
+    var n : int32 = 1
+    while v >= cast<uint64>(128) {
+        v = v >> cast<uint64>(7)
+        n = n + 1
+    }
+    return n
+}
+
+// The string table: index 0 is "", as profile.proto requires.
+class StringTable {
+    var strings : array<string>
+    var index : map<string, int64>
+
+    fn init() {
+        self.strings = [""]
+        self.index = {}
+        self.index[""] = 0
+    }
+
+    fn id(s : string) var -> int64 {
+        if self.index.contains(s) {
+            return self.index[s]
+        }
+        var n : int64 = cast<int64>(self.strings.len())
+        self.strings.append(s)
+        self.index[s] = n
+        return n
+    }
+}
+
+fn value_type(var strings : StringTable, kind : string, unit : string) -> array<uint8> {
+    var w : ProtoWriter = ProtoWriter()
+    w.int_field(1, strings.id(kind))
+    w.int_field(2, strings.id(unit))
+    return w.out
+}
+
+/# The profile as pprof's profile.proto, gzipped (what `go tool pprof` and most pprof readers take). One function and one location per profile function (ids from 1), one sample per node with self time, instructions or allocations: its stack, leaf first, with four values -- wall nanoseconds, instructions, allocations and allocated bytes (sampled: instructions 0, the allocations estimates). #/
+fn export_pprof(p : Profile) -> array<uint8> {
+    var strings : StringTable = StringTable()
+    var w : ProtoWriter = ProtoWriter()
+    // sample_type (1): wall/nanoseconds, instructions/count
+    w.bytes_field(1, value_type(strings, "wall", "nanoseconds"))
+    w.bytes_field(1, value_type(strings, "instructions", "count"))
+    w.bytes_field(1, value_type(strings, "alloc_objects", "count"))
+    w.bytes_field(1, value_type(strings, "alloc_space", "bytes"))
+    // sample (2): location ids leaf first, then the values
+    // (written in place: a sample's length is that of its two packed runs and their keys)
+    var total : int64 = 0
+    var ids : array<int64> = []
+    var i : int32 = 1
+    while i < p.node_count() {
+        if p.node_self[i] > 0 or p.node_instrs[i] > 0 or p.node_bytes[i] > 0 {
+            ids.truncate(0)
+            var ids_len : int64 = 0
+            var k : int32 = i
+            while k > 0 {
+                var id : int64 = cast<int64>(p.node_fn[k]) + 1
+                ids.append(id)
+                ids_len = ids_len + cast<int64>(varint_size(id))
+                k = p.node_parent[k]
+            }
+            var vals_len : int64 = cast<int64>(varint_size(p.node_self[i]) + varint_size(p.node_instrs[i]) + varint_size(p.node_allocs[i]) + varint_size(p.node_bytes[i]))
+            var sample_len : int64 = 1 + cast<int64>(varint_size(ids_len)) + ids_len + 1 + cast<int64>(varint_size(vals_len)) + vals_len
+            w.key(2, 2)
+            w.varint(sample_len)
+            w.packed_ids_field(1, ids)
+            w.key(2, 2)
+            w.varint(vals_len)
+            w.varint(p.node_self[i])
+            w.varint(p.node_instrs[i])
+            w.varint(p.node_allocs[i])
+            w.varint(p.node_bytes[i])
+            total = total + p.node_self[i]
+        }
+        i = i + 1
+    }
+    // location (4): id, and one line naming its function
+    var f : int32 = 0
+    while f < p.fn_names.len() {
+        var line : ProtoWriter = ProtoWriter()
+        line.int_field(1, cast<int64>(f) + 1)
+        var loc : ProtoWriter = ProtoWriter()
+        loc.int_field(1, cast<int64>(f) + 1)
+        loc.bytes_field(4, line.out)
+        w.bytes_field(4, loc.out)
+        f = f + 1
+    }
+    // function (5): id, name, system name (the symbol as compiled)
+    f = 0
+    while f < p.fn_names.len() {
+        var fn_msg : ProtoWriter = ProtoWriter()
+        fn_msg.int_field(1, cast<int64>(f) + 1)
+        fn_msg.int_field(2, strings.id(display_name(p.fn_names[f])))
+        fn_msg.int_field(3, strings.id(p.fn_names[f]))
+        w.bytes_field(5, fn_msg.out)
+        f = f + 1
+    }
+    // duration_nanos (10), period_type (11), period (12)
+    var duration : int64 = p.wall_ns
+    if duration == 0 {
+        duration = total
+    }
+    w.int_field(10, duration)
+    w.bytes_field(11, value_type(strings, "wall", "nanoseconds"))
+    w.int_field(12, 1)
+    w.int_field(14, strings.id("wall"))   // default_sample_type: the time, not the last type
+    // string_table (6), last: every string is known now
+    for var s in strings.strings {
+        w.string_field(6, s)
+    }
+    return compress.gzip_compress(w.out, 6)
+}
+
+/# A sampled profile's source lines as a flat pprof profile (`export --format pprof --lines`, for `go tool pprof -lines`): one function per source file (named by its path, its package after it), one location per line, one sample per line with three values -- its self time, its self time with the natives and collections it ran (wall nanoseconds), and the bytes allocated on it. No stacks: the lines are not kept per stack. #/
+fn export_pprof_lines(p : Profile) -> array<uint8> {
+    var strings : StringTable = StringTable()
+    var w : ProtoWriter = ProtoWriter()
+    w.bytes_field(1, value_type(strings, "self", "nanoseconds"))
+    w.bytes_field(1, value_type(strings, "self_nat", "nanoseconds"))
+    w.bytes_field(1, value_type(strings, "alloc_space", "bytes"))
+    var total : int64 = 0
+    var n : int32 = 0
+    var i : int32 = 0
+    while i + 6 < p.lines.len() {
+        n = n + 1
+        var s : ProtoWriter = ProtoWriter()
+        s.packed_field(1, [cast<int64>(n)])
+        s.packed_field(2, [p.lines[i + 2], p.lines[i + 3], p.lines[i + 6]])
+        w.bytes_field(2, s.out)
+        total = total + p.lines[i + 3]
+        i = i + 7
+    }
+    // location (4): one per line, its function the line's file
+    n = 0
+    i = 0
+    while i + 6 < p.lines.len() {
+        n = n + 1
+        var line : ProtoWriter = ProtoWriter()
+        line.int_field(1, p.lines[i] + 1)
+        line.int_field(2, p.lines[i + 1])
+        var loc : ProtoWriter = ProtoWriter()
+        loc.int_field(1, cast<int64>(n))
+        loc.bytes_field(4, line.out)
+        w.bytes_field(4, loc.out)
+        i = i + 7
+    }
+    // function (5): one per file, its name and file name the file's path
+    var f : int32 = 0
+    while f < p.files.len() {
+        var name : string = p.files[f]
+        if f < p.file_packages.len() and p.file_packages[f].len() > 0 {
+            name = "{p.files[f]} ({p.file_packages[f]})"
+        }
+        var fn_msg : ProtoWriter = ProtoWriter()
+        fn_msg.int_field(1, cast<int64>(f) + 1)
+        fn_msg.int_field(2, strings.id(name))
+        fn_msg.int_field(3, strings.id(name))
+        fn_msg.int_field(4, strings.id(p.files[f]))
+        w.bytes_field(5, fn_msg.out)
+        f = f + 1
+    }
+    var duration : int64 = p.wall_ns
+    if duration == 0 {
+        duration = total
+    }
+    w.int_field(10, duration)
+    w.bytes_field(11, value_type(strings, "self", "nanoseconds"))
+    w.int_field(12, 1)
+    w.int_field(14, strings.id("self"))
+    for var s in strings.strings {
+        w.string_field(6, s)
+    }
+    return compress.gzip_compress(w.out, 6)
+}

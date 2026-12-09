@@ -1,0 +1,214 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Signature help (`textDocument/signatureHelp`) on the call the cursor is in:
+the call whose `(` is open before the cursor, its callee resolved as written
+(`resolve_text_path`: a function of the document or of a module, a method, a
+class -- its constructors), each overload a signature, the parameter the
+cursor is at -- the commas before it at the call's depth -- the active one.
+
+A signature is built from the declaration: `fn name(a : T, b : U) -> R`, each
+parameter `a : T` documented by the `@param` of its documentation when there
+is one (the document's doc-comments, the documentation a library embeds).
+The active signature is the first overload with enough parameters.
+
+@since 1.0
+#/
+module kqtc.lsp.features
+
+import kqtc.doc.ir
+import kqtc.frontend.ast
+import kqtc.frontend.symbols
+import kqtc.frontend.types
+import kqtc.lsp.analysis
+import encoding.json
+
+/# How far back the open `(` of a call is searched for, in characters. #/
+const CALL_SEARCH : int32 = 4000
+
+/# The signature help at the character index `offset` of the analysis `a`, `null` outside a call. #/
+export fn signature_help(var a : kqtc.lsp.analysis.Analysis, offset : int32, var libraries : LibraryDocs) -> encoding.json.JsonValue {
+    // The open `(` before the cursor, and the commas at its depth.
+    var depth : int32 = 0
+    var commas : int32 = 0
+    var open : int32 = -1
+    var i : int32 = offset - 1
+    var limit : int32 = offset - kqtc.lsp.features.CALL_SEARCH
+    var quoted : bool = false
+    while i >= 0 and i > limit {
+        var c : char = a.text.char_at(i)
+        if quoted {
+            if c == '"' and (i == 0 or a.text.char_at(i - 1) != '\\') {
+                quoted = false
+            }
+        } else if c == '"' {
+            quoted = true
+        } else if c == ')' or c == ']' or c == '}' {
+            depth = depth + 1
+        } else if c == '(' or c == '[' or c == '{' {
+            if depth == 0 {
+                if c == '(' {
+                    open = i
+                }
+                break
+            }
+            depth = depth - 1
+        } else if c == ',' and depth == 0 {
+            commas = commas + 1
+        } else if c == ';' {
+            break
+        } else if c == '\n' and depth == 0 {
+            // A call goes on to the next line after a `(` or a `,` only.
+            var j : int32 = i - 1
+            while j >= 0 and (a.text.char_at(j) == ' ' or a.text.char_at(j) == '\t' or a.text.char_at(j) == '\r') {
+                j = j - 1
+            }
+            if j < 0 or (a.text.char_at(j) != ',' and a.text.char_at(j) != '(') {
+                break
+            }
+        }
+        i = i - 1
+    }
+    if open < 0 {
+        return encoding.json.json_null()
+    }
+    var line_start : int32 = open
+    while line_start > 0 and a.text.char_at(line_start - 1) != '\n' {
+        line_start = line_start - 1
+    }
+    var parts : array<string> = kqtc.lsp.features.path_before(a.text.substring(line_start, open))
+    if parts.len() == 0 {
+        return encoding.json.json_null()
+    }
+    var target : TextTarget = kqtc.lsp.features.resolve_text_path(a, open, parts)
+    var functions : array<int32> = target.functions
+    if target.decl >= 0 and a.tree.kinds[target.decl] == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        functions = kqtc.lsp.features._constructors(a, target.decl)
+    }
+    if functions.len() == 0 {
+        return encoding.json.json_null()
+    }
+    var signatures : encoding.json.JsonValue = encoding.json.json_array()
+    var active : int32 = -1
+    var k : int32 = 0
+    for var f in functions {
+        var params : array<int32> = a.tree.children(f, kqtc.frontend.ast.Role.ARGUMENTS)
+        if active < 0 and params.len() > commas {
+            active = k
+        }
+        signatures.push(kqtc.lsp.features._signature(a, f, libraries))
+        k = k + 1
+    }
+    if active < 0 {
+        active = 0
+    }
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("signatures", signatures)
+    out.set("activeSignature", encoding.json.json_int(cast<int64>(active)))
+    out.set("activeParameter", encoding.json.json_int(cast<int64>(commas)))
+    return out
+}
+
+/# The signature of the function `f`, built from its declaration: `fn name(a : T) -> R`. #/
+export fn function_label(a : kqtc.lsp.analysis.Analysis, f : int32) -> string {
+    var labels : array<string> = []
+    for var arg in a.tree.children(f, kqtc.frontend.ast.Role.ARGUMENTS) {
+        var label : string = a.sema.name_of(arg)
+        if a.tree.flag(arg, kqtc.frontend.ast.Attr.MUTABLE) {
+            // A `var` parameter, of the unit or read from a library's metadata.
+            label = "var " + label
+        }
+        var t : int32 = a.sema.type_in(a.sema.decl_type, arg)
+        if t >= 0 {
+            label = label + " : " + kqtc.frontend.types.type_key(a.sema.types, t, a.tree)
+        }
+        labels.append(label)
+    }
+    return kqtc.lsp.features._label(a, f, a.sema.name_of(f), labels)
+}
+
+fn _label(a : kqtc.lsp.analysis.Analysis, f : int32, name : string, labels : array<string>) -> string {
+    var signature : string = "fn " + name + "(" + labels.join(", ") + ")"
+    var r : int32 = a.sema.type_in(a.sema.fn_return, f)
+    if r >= 0 and a.tree.kinds[f] != kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+        var returned : string = kqtc.frontend.types.type_key(a.sema.types, r, a.tree)
+        if returned.len() > 0 and returned != "void" {
+            signature = signature + " -> " + returned
+        }
+    }
+    return signature
+}
+
+/# The constructors of the class `cls`. #/
+fn _constructors(a : kqtc.lsp.analysis.Analysis, cls : int32) -> array<int32> {
+    if not a.sema.owned_table.contains(cls) {
+        return []
+    }
+    var e : int32 = a.sema.symbols.own_entry(a.sema.owned_table[cls], "init")
+    if e < 0 or a.sema.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_FUNCTIONS {
+        return []
+    }
+    return a.sema.symbols.functions(a.sema.symbols.e_ref[e])
+}
+
+/# The `SignatureInformation` of the function `f`. #/
+fn _signature(a : kqtc.lsp.analysis.Analysis, f : int32, var libraries : LibraryDocs) -> encoding.json.JsonValue {
+    var doc : DocLookup = kqtc.lsp.features.documentation_of(a, f, libraries)
+    var name : string = a.sema.name_of(f)
+    if a.tree.kinds[f] == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+        var cls : int32 = kqtc.lsp.features.class_of_member(a, f)
+        if cls >= 0 {
+            name = a.sema.name_of(cls)
+        }
+    }
+    var labels : array<string> = []
+    var params : encoding.json.JsonValue = encoding.json.json_array()
+    for var arg in a.tree.children(f, kqtc.frontend.ast.Role.ARGUMENTS) {
+        var arg_name : string = a.sema.name_of(arg)
+        var label : string = arg_name
+        if a.tree.flag(arg, kqtc.frontend.ast.Attr.MUTABLE) {
+            label = "var " + arg_name
+        }
+        var t : int32 = a.sema.type_in(a.sema.decl_type, arg)
+        if t >= 0 {
+            label = label + " : " + kqtc.frontend.types.type_key(a.sema.types, t, a.tree)
+        }
+        labels.append(label)
+        var info : encoding.json.JsonValue = encoding.json.json_object()
+        info.set("label", encoding.json.json_string(label))
+        if doc.found {
+            for var p in doc.symbol.params {
+                if p.name == arg_name and p.doc_md.len() > 0 {
+                    var md : encoding.json.JsonValue = encoding.json.json_object()
+                    md.set("kind", encoding.json.json_string("markdown"))
+                    md.set("value", encoding.json.json_string(p.doc_md))
+                    info.set("documentation", md)
+                }
+            }
+        }
+        params.push(info)
+    }
+    var signature : string = kqtc.lsp.features._label(a, f, name, labels)
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("label", encoding.json.json_string(signature))
+    out.set("parameters", params)
+    if doc.found {
+        var text : array<string> = []
+        if doc.symbol.summary.len() > 0 {
+            text.append(doc.symbol.summary)
+        }
+        if doc.symbol.description_md.len() > 0 {
+            text.append(doc.symbol.description_md)
+        }
+        if doc.symbol.returns_md.len() > 0 {
+            text.append("**Returns:** " + doc.symbol.returns_md)
+        }
+        if text.len() > 0 {
+            var md : encoding.json.JsonValue = encoding.json.json_object()
+            md.set("kind", encoding.json.json_string("markdown"))
+            md.set("value", encoding.json.json_string(text.join("\n\n")))
+            out.set("documentation", md)
+        }
+    }
+    return out
+}

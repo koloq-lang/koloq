@@ -1,0 +1,364 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// net.http: the connections (TCP or TLS) and the wire protocol: lines, headers, bodies.
+module net.http
+
+import net
+import net.tls
+import io
+import io.stream
+import text
+import time
+
+// ---------------------------------------------------------------------------
+// Connection abstraction: a plain TCP stream OR a TLS session, behind one
+// interface so every wire-protocol helper below is transport-agnostic; the two
+// connections implement it.
+// ---------------------------------------------------------------------------
+
+interface __HttpConn {
+    /# Reads at most `max` bytes (empty array at EOF). #/
+    fn read(max : int32) var -> array<uint8>
+
+    /# Writes bytes, returns the count written. #/
+    fn write(data : array<uint8>) var -> int32
+
+    /# Sets the read/write timeout (no-op where the transport fixes it earlier). #/
+    fn set_timeout(d : time.Duration)
+
+    /# Closes the connection. #/
+    fn close() var
+}
+
+class __TcpConn implements __HttpConn {
+    private var stream : net.TcpStream
+
+    fn init(stream : net.TcpStream) {
+        self.stream = stream
+    }
+
+    fn read(max : int32) -> array<uint8> {
+        // A read past the time limit, or a connection reset: the client's error (7.1 rule 1).
+        var got : array<uint8> = []
+        var failed : bool = false
+        try {
+            got = self.stream.read(max)
+        } catch {
+            failed = true
+        }
+        if failed {
+            throw __http_error("no answer within the read time limit, or the connection was reset")
+        }
+        return got
+    }
+
+    fn write(data : array<uint8>) -> int32 {
+        return self.stream.write(data)
+    }
+
+    fn set_timeout(d : time.Duration) {
+        self.stream.set_timeout(d)
+    }
+
+    fn close() {
+        self.stream.close()
+    }
+}
+
+class __TlsConn implements __HttpConn {
+    private var sock : net.tls.TlsSocket
+
+    fn init(sock : net.tls.TlsSocket) {
+        self.sock = sock
+    }
+
+    fn read(max : int32) var -> array<uint8> {
+        var got : array<uint8> = []
+        var failed : bool = false
+        try {
+            got = self.sock.recv(max)
+        } catch {
+            failed = true
+        }
+        if failed {
+            throw __http_error("no answer within the read time limit, or the TLS session failed")
+        }
+        return got
+    }
+
+    fn write(data : array<uint8>) var -> int32 {
+        return self.sock.send(data)
+    }
+
+    // After the handshake: the session's reads keep the socket's limit (7.1 rule 1).
+    fn set_timeout(d : time.Duration) {
+        self.sock.set_timeout(d)
+    }
+
+    fn close() {
+        self.sock.close()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire protocol: line/header/body I/O shared by Client and Server.
+// ---------------------------------------------------------------------------
+
+fn __write_bytes(var stream : __HttpConn, data : array<uint8>) {
+    var total : int32 = 0
+    while total < data.len() {
+        // Native `arr[a:b]` slice (a single bulk ARRAY_GET_RANGE VM
+        // instruction), NOT the `.slice()` extension method - see the
+        // matching note in __BufferedStream.read_exact below for why that
+        // distinction matters here (this copies the WHOLE remaining body
+        // on the very first, common-case iteration).
+        var n : int32 = stream.write(data[total:data.len()])
+        if n <= 0 {
+            throw HttpException()
+        }
+        total = total + n
+    }
+}
+
+fn __write_line(var stream : __HttpConn, s : string) {
+    var line : string = s + "\r\n"
+    __write_bytes(stream, line.bytes())
+}
+
+const __READ_BUFFER_SIZE : int32 = 8192
+
+// Buffers socket reads for line/header/body parsing.
+//
+// The previous implementation read one byte at a time straight off the
+// socket (`stream.read(1)`) for every header byte - one `recv()` syscall
+// plus a full Koloq function-call round trip PER BYTE - and built the body
+// by `array.append()`-ing one element at a time, paying the VM's
+// per-instruction dispatch/GC-allocation-check overhead once per BODY BYTE
+// instead of once per chunk. Measured in isolation (no networking): a pure
+// 5000-iteration `array.append()` loop alone took ~1.4s, and a real request
+// with a ~5KB POST body took several SECONDS end to end even with zero
+// contention. This is what actually made a `net.http.Server` appear to
+// "crash" under several concurrent clients - the server was never
+// corrupted, it was strictly serial and each connection legitimately took
+// seconds, so later clients' own timeouts fired while still queued and
+// looked like failures. `read_byte`/`read_line` now serve
+// out of an in-memory buffer refilled in `__READ_BUFFER_SIZE` chunks (one
+// syscall per chunk, not per byte); `read_exact` appends whole chunks with
+// `extend`, a single bulk copy per chunk (`ARRAY_SET_RANGE_REG_REG_REG` in
+// the VM) at the end of the array read so far. (The array `+` operator it
+// used before copied that whole array again for each chunk: about 6 GB
+// copied for a 10 MB body.)
+class __BufferedStream {
+    private var stream : __HttpConn
+    private var buf : array<uint8>
+    private var pos : int32
+
+    fn init(stream : __HttpConn) {
+        self.stream = stream
+        self.buf = []
+        self.pos = 0
+    }
+
+    // Refills the buffer from the socket. Returns false on EOF.
+    fn __fill() var -> bool {
+        self.buf = self.stream.read(__READ_BUFFER_SIZE)
+        self.pos = 0
+        return self.buf.len() > 0
+    }
+
+    fn read_byte() var -> int32 {
+        if self.pos >= self.buf.len() {
+            if not self.__fill() {
+                return -1
+            }
+        }
+        var b : int32 = cast<int32>(self.buf[self.pos])
+        self.pos = self.pos + 1
+        return b
+    }
+
+    // Reads at most `max` bytes: what is buffered, else one read of the socket.
+    // An empty array is the end of the stream.
+    fn read_some(max : int32) var -> array<uint8> {
+        if self.pos >= self.buf.len() {
+            if not self.__fill() {
+                return []
+            }
+        }
+        var take : int32 = self.buf.len() - self.pos
+        if take > max {
+            take = max
+        }
+        var out : array<uint8> = self.buf[self.pos:self.pos + take]
+        self.pos = self.pos + take
+        return out
+    }
+
+    // Reads exactly `n` bytes, blocking until available. Throws on EOF
+    // before `n` bytes are seen (mirrors the previous __read_exact's
+    // contract).
+    fn read_exact(n : int32) var -> array<uint8> {
+        var out : array<uint8> = []
+        while out.len() < n {
+            if self.pos >= self.buf.len() {
+                if not self.__fill() {
+                    throw HttpException()
+                }
+            }
+            var avail : int32 = self.buf.len() - self.pos
+            var need : int32 = n - out.len()
+            var take : int32 = avail
+            if take > need {
+                take = need
+            }
+            // Native `arr[a:b]` slice syntax (ARRAY_GET_RANGE, a single
+            // bulk VM instruction), NOT the `.slice()` extension method
+            // (stdext/array.kq) - that one is a naive per-element
+            // `result.append(nx_array[i])` loop, which made THIS call site
+            // (previously using `.slice()`) 4x SLOWER than the byte-by-byte
+            // code it replaced: it pays the VM's per-call dispatch
+            // overhead once per COPIED byte, same as the loop it was
+            // meant to eliminate, plus this class's own extra call layers
+            // on top.
+            out.extend(self.buf[self.pos:self.pos + take])
+            self.pos = self.pos + take
+        }
+        return out
+    }
+}
+
+fn __read_line(var stream : __BufferedStream) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    while true {
+        var b : int32 = stream.read_byte()
+        if b < 0 {
+            throw HttpException()
+        }
+        if b == 10 {
+            var s : string = out.to_string()
+            if s.ends_with("\r") {
+                return s.substring(0, s.len() - 1)
+            }
+            return s
+        }
+        out.append_char(cast<char>(b))
+    }
+    return ""
+}
+
+fn __read_exact(var stream : __BufferedStream, n : int32) -> array<uint8> {
+    return stream.read_exact(n)
+}
+
+fn __write_headers(var stream : __HttpConn, h : Headers) {
+    var names : array<string> = h.names()
+    var i : int32 = 0
+    while i < names.len() {
+        var vals : array<string> = h.get_all(names[i])
+        var j : int32 = 0
+        while j < vals.len() {
+            __write_line(stream, names[i] + ": " + vals[j])
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+fn __read_headers(var stream : __BufferedStream) -> Headers {
+    var h : Headers = Headers()
+    while true {
+        var line : string = __read_line(stream)
+        if line.len() == 0 {
+            return h
+        }
+        var idx : int32 = line.find(":")
+        if idx < 0 {
+            throw HttpException()
+        }
+        var name : string = line.substring(0, cast<int32>(idx)).trim()
+        var value : string = line.substring(cast<int32>(idx) + 1, line.len()).trim()
+        h.add(name, value)
+    }
+    return h
+}
+
+/#
+A chunk size (RFC 9112 §7.1): one to seven hexadecimal digits, so that it fits an
+int32. An empty, malformed or larger size throws: read as 0, it would end the body
+early and return it truncated, without an error.
+#/
+fn __parse_hex(s : string) -> int32 {
+    if s.len() == 0 or s.len() > 7 {
+        throw HttpException()
+    }
+    var v : int32 = 0
+    var i : int32 = 0
+    while i < s.len() {
+        var d : int32 = s.char_at(i).to_code()
+        if d >= 48 and d <= 57 {
+            d = d - 48
+        } else if d >= 97 and d <= 102 {
+            d = d - 87
+        } else if d >= 65 and d <= 70 {
+            d = d - 55
+        } else {
+            throw HttpException()
+        }
+        v = v * 16 + d
+        i = i + 1
+    }
+    return v
+}
+
+/#
+A `Transfer-Encoding: chunked` body (RFC 9112 §7.1): each chunk is its size in
+hexadecimal (an extension after `;` is ignored), CRLF, the data, CRLF; a size of 0 ends
+it, followed by trailer fields (ignored) and an empty line. Anything else throws.
+#/
+fn __read_chunked_body(var stream : __BufferedStream, max : int64) -> array<uint8> {
+    var body : array<uint8> = []
+    while true {
+        var line : string = __read_line(stream)
+        var semi : int32 = line.find(";")
+        if semi >= 0 {
+            line = line.substring(0, semi)
+        }
+        var chunk_len : int32 = __parse_hex(line.trim())
+        if chunk_len == 0 {
+            while __read_line(stream).len() > 0 {
+            }
+            return body
+        }
+        if max > 0 and cast<int64>(body.len()) + cast<int64>(chunk_len) > max {
+            throw __body_too_large(max)
+        }
+        body.extend(__read_exact(stream, chunk_len))
+        if __read_line(stream).len() != 0 {
+            throw HttpException()
+        }
+    }
+    return body
+}
+
+// A body over `max` bytes (0: no bound) is refused before it is read.
+fn __read_body(var stream : __BufferedStream, headers : Headers, max : int64 = 0) -> array<uint8> {
+    // Chunked wins over Content-Length when a message has both (RFC 9112 §6.3).
+    if headers.has("Transfer-Encoding") and headers.get("Transfer-Encoding").lower().find("chunked") >= 0 {
+        return __read_chunked_body(stream, max)
+    }
+    if not headers.has("Content-Length") {
+        return []
+    }
+    var length : int32 = __parse_int32(headers.get("Content-Length"))
+    if length <= 0 {
+        return []
+    }
+    if max > 0 and cast<int64>(length) > max {
+        throw __body_too_large(max)
+    }
+    return __read_exact(stream, length)
+}
+
+fn __body_too_large(max : int64) -> BodyTooLargeException {
+    return BodyTooLargeException("the body is over {max} bytes", max)
+}

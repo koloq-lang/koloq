@@ -1,0 +1,395 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqapp
+
+// kqapp: `install`, `list`, `uninstall`, `upgrade`: the installed applications.
+
+import io
+import os
+import fs
+import semver
+import encoding.json
+import kqtc.argparse
+import kqtc.pkg.app
+import kqtc.pkg.appindex
+import kqtc.pkg.github
+import kqtc.pkg.install
+import kqtc.pkg.launch
+import kqtc.pkg.kqp
+import kqtc.pkg.ssh
+import kqtc.pkg.toolchain
+import kqtc.pkg.util
+import kqtc.abi
+
+// — Installed applications (spec 2.3 to 2.6) —
+
+/#
+Installs the application `what` names under `root` (spec 2.3 rules 2 to 9), with the
+configuration `config` (its `heap_size`, `stack_size`, `workers`, `env`, `programs`):
+`--force` lets it replace what it would refuse. `upgrading`: the version must be newer
+than `previous`'s, which is replaced.
+@returns  0, or 1 when there is nothing to do.
+#/
+fn install_package(var args : kqtc.argparse.Args, root : string, what : string, config : kqtc.pkg.install.Installed, force : bool, upgrading : bool, previous : kqtc.pkg.install.Installed) -> int32 {
+    var nvm : string = runtime_nvm()
+    var abi : string = kqtc.pkg.toolchain.runtime_abi(nvm)
+    var kind : string = origin_kind(what)
+    if upgrading and kind == "github" and what.find("@") < 0 {
+        // The latest release (spec 2.3 rule 9): a newer one only.
+        var release : kqtc.pkg.github.Release = kqtc.pkg.github.release_of(what.substring(7, what.find("/")), what.substring(what.find("/") + 1, what.len()), "")
+        var latest : string = release.tag
+        if latest.starts_with("v") {
+            latest = latest.substring(1, latest.len())
+        }
+        if semver.parse(latest).compare(semver.parse(previous.version)) != Ordering.GREATER and kqtc.abi.accepts(abi, previous.abi) {
+            io.eprintln("{previous.name} {previous.version} is up to date")
+            return 1
+        }
+    }
+    if upgrading and kind == "index" {
+        var choice : IndexChoice = best_in_index(args, what, abi)
+        if not choice.found {
+            io.eprintln("{what}: no version with a .kqp for {abi} yet")
+            return 1
+        }
+        if choice.version.compare(semver.parse(previous.version)) != Ordering.GREATER and kqtc.abi.accepts(abi, previous.abi) {
+            io.eprintln("{previous.name} {previous.version} is up to date")
+            return 1
+        }
+    }
+    var unpacked : kqtc.pkg.kqp.Unpacked = kqtc.pkg.kqp.Unpacked("", "", semver.Version.create(0, 0, 0), "")
+    if upgrading and kind == "folder" {
+        // The folder read again (spec 2.5 rule 2): a newer version only, unless the runtime changed.
+        var above : string = ""
+        if kqtc.abi.accepts(abi, previous.abi) {
+            above = previous.version
+        }
+        var choice : FolderChoice = best_in_folder(args, what, abi, above)
+        if not choice.found {
+            if above.len() == 0 {
+                io.eprintln("{what}: no {choice.package} .kqp for {abi} yet")
+            } else {
+                io.eprintln("{previous.name} {previous.version} is up to date")
+            }
+            return 1
+        }
+        unpacked = choice.unpacked
+    } else {
+        unpacked = fetch_app(args, what, abi)
+    }
+    var dir : string = unpacked.dir
+    var name : string = kqtc.pkg.kqp.name_of(dir)
+    var version : string = unpacked.version.to_string()
+    var label : string = "{name} {version}"
+    var programs : array<string, 0> = checked_app(args, unpacked, label, abi)
+    var chosen : array<string, 0> = []
+    for var p in config.programs {
+        if not programs.contains(p) {
+            cli_error("{label} has no program '{p}' (it has {programs.join(", ")})")
+        }
+        chosen.append(p)
+    }
+    if chosen.len() == 0 {
+        chosen = programs
+    }
+    // A secret is never written to an installation (spec 2.3 rule 6).
+    var vars : array<kqtc.pkg.launch.DeclaredVar, 0> = kqtc.pkg.kqp.env_of(dir)
+    var k : int32 = 0
+    while k + 1 < config.env.len() {
+        for var v in vars {
+            if v.decl.name == config.env[k] and v.decl.is_secret {
+                cli_error("--env {config.env[k]}: a secret is never written to an installation: give its reference (--secret {config.env[k]}=env:…|file:…|command:…), or set it in the environment that runs {chosen[0]}")
+            }
+        }
+        k = k + 2
+    }
+    // The secrets' references (rule 6, spec 3.5): checked against this archive; kept.
+    var references : array<string> = []
+    k = 0
+    while k + 1 < config.secrets.len() {
+        references.append(config.secrets[k] + "=" + config.secrets[k + 1])
+        k = k + 2
+    }
+    var secrets : array<string> = kqtc.pkg.app.secret_references(label, references, vars)
+    var all : array<kqtc.pkg.install.Installed, 0> = kqtc.pkg.install.installed(root)
+    // A file that is no launcher of kqapp's is never replaced, --force or not: a toolchain's
+    // commands are in the same directory, as links.
+    for var p in chosen {
+        var taken : string = kqtc.pkg.install.launcher_path(root, p)
+        if (fs.is_symlink(taken) or fs.exists(taken)) and not kqtc.pkg.install.is_launcher(taken) {
+            cli_error("{p}: {taken} exists and kqapp did not install it: remove it, or install elsewhere (--root)")
+        }
+    }
+    // Conflicts (rule 4) and the trust kept (rule 5).
+    for var other in all {
+        if other.name == name {
+            if other.version == version and other.sha256 == unpacked.sha256 and not force and not upgrading {
+                io.eprintln("{label} is already installed (--force installs it again)")
+                return 1
+            }
+            if other.signer.len() > 0 and other.signer != unpacked.signer {
+                if not force {
+                    var now : string = unpacked.signer
+                    if now.len() == 0 {
+                        now = "no key"
+                    }
+                    cli_error("{label}: signed by {now}, but the installed {other.name} {other.version} trusts {other.signer}: if the publisher changed their key, kqapp install --force trusts the new one")
+                }
+                io.eprintln("note: {name}: now trusting {unpacked.signer} (was {other.signer})")
+            }
+            continue
+        }
+        for var p in chosen {
+            if other.programs.contains(p) {
+                if not force {
+                    cli_error("{p}: already installed by {other.name} {other.version}: uninstall it, or --force")
+                }
+                // --force: the program changes hands.
+                var kept : array<string, 0> = []
+                for var q in other.programs {
+                    if q != p {
+                        kept.append(q)
+                    }
+                }
+                other.programs = kept
+                kqtc.pkg.install.write_record(other)
+            }
+        }
+    }
+    // The new installation beside the old, then the launchers, then the old removed.
+    var i : kqtc.pkg.install.Installed = kqtc.pkg.install.Installed(name, version)
+    i.sha256 = unpacked.sha256
+    i.signer = unpacked.signer
+    i.programs = kqtc.pkg.util.sorted_strings(chosen)
+    i.origin = config.origin
+    if kind == "index" {
+        // Where it is read again (spec 5.4 rule 1): by its name, else by its URL.
+        var ix : kqtc.pkg.appindex.AppIndex = index_of(args)
+        i.index = ix.given
+        if kqtc.pkg.ssh.is_ssh(ix.base) {
+            i.ssh = ix.base
+        } else {
+            i.http = ix.base
+        }
+    }
+    if kind == "folder" {
+        i.profile = profile_of(args)
+    }
+    i.abi = kqtc.pkg.kqp.abi_of(dir)
+    i.heap_size = config.heap_size
+    i.stack_size = config.stack_size
+    i.workers = config.workers
+    i.env = config.env
+    i.secrets = secrets
+    i.dir = kqtc.pkg.install.install_dir(root, name, version, unpacked.sha256)
+    var staged : string = i.dir + ".new"
+    if fs.exists(staged) {
+        fs.remove_dir(staged, true)
+    }
+    fs.copy_tree(kqtc.pkg.util.join(dir, "bin"), kqtc.pkg.util.join(staged, "bin"))
+    if fs.exists(i.dir) {
+        fs.remove_dir(i.dir, true)
+    }
+    fs.rename(staged, i.dir)
+    kqtc.pkg.install.write_record(i)
+    kqtc.pkg.app.warn_natives(label, dir)
+    kqtc.pkg.install.write_launchers(root, i, vars, kqtc.pkg.app.dynlib_allow(kqtc.pkg.util.join(i.dir, "bin")))
+    for var other in all {
+        if other.name == name and other.dir != i.dir {
+            for var p in other.programs {
+                if not i.programs.contains(p) {
+                    kqtc.pkg.install.remove_launcher(root, p)
+                }
+            }
+            fs.remove_dir(other.dir, true)
+        }
+    }
+    if upgrading {
+        io.eprintln("    Upgraded {name} {previous.version} -> {version}")
+    } else {
+        io.eprintln("   Installed {label} -> {i.dir}")
+    }
+    for var p in i.programs {
+        io.eprintln("   {p}  {kqtc.pkg.install.launcher_path(root, p)}")
+    }
+    var bin : string = kqtc.pkg.util.join(root, "bin")
+    if not os.get_env_or("PATH", "").split(kqtc.pkg.util.path_list_separator()).contains(bin) {
+        io.eprintln("note: add {bin} to your PATH")
+    }
+    return 0
+}
+
+/# `kqapp install` (spec 2.3). #/
+fn cmd_install(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = kqtc.pkg.install.root_of(args.get("root"))
+    var config : kqtc.pkg.install.Installed = kqtc.pkg.install.Installed("", "")
+    config.programs = args.list("program")
+    config.origin = args.get("app")
+    config.heap_size = args.get("heap_size")
+    config.stack_size = args.get("stack_size")
+    config.workers = args.get("workers")
+    config.env = kqtc.pkg.app.sorted_pairs(kqtc.pkg.app.given_env(args.get("env_file"), args.list("env")))
+    // NAME, reference, … as given; checked against the archive once it is known.
+    for var text in args.list("secret") {
+        var eq : int32 = text.find("=")
+        if eq <= 0 {
+            cli_error("--secret: expected NAME=<reference> (env:<VARIABLE>, file:<path> or command:<command line>)")
+        }
+        config.secrets.append(text.substring(0, eq))
+        config.secrets.append(text.substring(eq + 1, text.len()))
+    }
+    var status : int32 = install_package(args, root, args.get("app"), config, args.flag("force"), false, config)
+    if status == 1 {
+        return 0
+    }
+    return status
+}
+
+/# Strings as a JSON array. #/
+fn json_strings(items : array<string>) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = encoding.json.json_array()
+    for var x in items {
+        out.push(encoding.json.json_string(x))
+    }
+    return out
+}
+
+/# `kqapp list` (spec 2.4). #/
+fn cmd_list(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = kqtc.pkg.install.root_of(args.get("root"))
+    var abi : string = ""
+    var nvm : string = kqtc.pkg.util.which("kqvm")
+    if nvm.len() > 0 {
+        abi = kqtc.pkg.toolchain.runtime_abi(nvm)
+    }
+    var unread : array<string> = []
+    var listed : encoding.json.JsonValue = encoding.json.json_array()
+    for var i in kqtc.pkg.install.installed(root) {
+        var available : string = ""
+        if i.floating() and abi.len() > 0 and not i.origin.starts_with("github:") and not i.from_folder() {
+            args.put("index", i.index)
+            // An index that cannot be read (offline and never read, unreachable) leaves the
+            // application listed, without an update to offer (spec 2.4): said once per index.
+            try {
+                var choice : IndexChoice = best_in_index(args, i.origin, abi)
+                if choice.found and choice.version.compare(semver.parse(i.version)) == Ordering.GREATER {
+                    available = choice.version.to_string()
+                }
+            } catch (e : Exception) {
+                var which : string = i.index
+                if which.len() == 0 {
+                    which = "(default)"
+                }
+                if not unread.contains(which) {
+                    unread.append(which)
+                    io.eprintln("warning: index {which}: {e.message}: its applications are listed without the updates it has")
+                }
+            }
+        }
+        var abi_ok : bool = abi.len() == 0 or kqtc.abi.accepts(abi, i.abi)
+        if args.flag("json") {
+            var o : encoding.json.JsonValue = encoding.json.json_object()
+            o.set("name", encoding.json.json_string(i.name))
+            o.set("version", encoding.json.json_string(i.version))
+            o.set("sha256", encoding.json.json_string(i.sha256))
+            o.set("signer", encoding.json.json_string(i.signer))
+            o.set("programs", json_strings(i.programs))
+            o.set("origin", encoding.json.json_string(i.origin))
+            o.set("index", encoding.json.json_string(i.index))
+            o.set("abi", encoding.json.json_string(i.abi))
+            o.set("dir", encoding.json.json_string(i.dir))
+            o.set("available", encoding.json.json_string(available))
+            o.set("abi_ok", encoding.json.json_bool(abi_ok))
+            listed.push(o)
+            continue
+        }
+        var line : string = "{i.name} {i.version}  {i.programs.join(" ")}  (sha256:{i.sha256.substring(0, 16)}…)"
+        if available.len() > 0 {
+            line = line + "  -> {available} available"
+        } else if not i.floating() {
+            line = line + "  (pinned)"
+        }
+        if not abi_ok {
+            line = line + "  (toolchain changed: built for {i.abi}, this runtime is {abi})"
+        }
+        io.println(line)
+    }
+    if args.flag("json") {
+        io.println(encoding.json.stringify_pretty(listed, 2))
+    }
+    return 0
+}
+
+/# `kqapp uninstall` (spec 2.6). #/
+fn cmd_uninstall(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = kqtc.pkg.install.root_of(args.get("root"))
+    var names : array<string> = args.list("names")
+    if names.len() == 0 {
+        cli_error("uninstall: which application? (kqapp list)")
+    }
+    var all : array<kqtc.pkg.install.Installed, 0> = kqtc.pkg.install.installed(root)
+    for var n in names {
+        var found : bool = false
+        for var i in all {
+            if i.name == n {
+                found = true
+                kqtc.pkg.install.remove_launchers(root, i)
+                fs.remove_dir(i.dir, true)
+                io.eprintln(" Uninstalled {i.name} {i.version}")
+            }
+        }
+        if not found {
+            cli_error("{n} is not installed (kqapp list)")
+        }
+        var top : string = kqtc.pkg.util.join(kqtc.pkg.util.join(root, "installs"), n)
+        if fs.is_dir(top) and fs.list_dir(top).len() == 0 {
+            fs.remove_dir(top, true)
+        }
+    }
+    return 0
+}
+
+/# `kqapp upgrade` (spec 2.5). #/
+fn cmd_upgrade(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = kqtc.pkg.install.root_of(args.get("root"))
+    var names : array<string> = args.list("names")
+    var all : array<kqtc.pkg.install.Installed, 0> = kqtc.pkg.install.installed(root)
+    for var n in names {
+        var found : bool = false
+        for var i in all {
+            found = found or i.name == n
+        }
+        if not found {
+            cli_error("{n} is not installed (kqapp list)")
+        }
+    }
+    for var i in all {
+        if names.len() > 0 and not names.contains(i.name) {
+            continue
+        }
+        if not i.floating() {
+            io.eprintln("{i.name}: pinned, not upgraded (installed from {i.origin})")
+            continue
+        }
+        // What one application sets is not left for the next.
+        args.put("signer", "")
+        args.put("package", "")
+        args.put("profile", "")
+        if i.origin.starts_with("github:") or i.from_folder() {
+            // A new release, a new archive of a folder, has no checksum known in advance: its signer stands for it.
+            if i.signer.len() == 0 {
+                io.eprintln("{i.name}: installed from {i.origin} without a signer: upgrade it with kqapp install {i.origin} --checksum sha256:… --force")
+                continue
+            }
+            args.put("signer", i.signer)
+            if i.from_folder() {
+                args.put("package", i.name)
+                args.put("profile", i.profile)
+            }
+        } else {
+            args.put("index", i.index)
+        }
+        _ = install_package(args, root, i.origin, i, args.flag("force"), true, i)
+    }
+    return 0
+}

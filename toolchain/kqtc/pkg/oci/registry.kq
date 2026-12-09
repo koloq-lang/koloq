@@ -1,0 +1,594 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.pkg.oci: the client of a registry (OCI Distribution 1.1): manifests and indexes
+// read and pushed, blobs pulled by pieces with their digest checked and pushed by chunks,
+// the token authentication, the referrers API and its fallback tag.
+module kqtc.pkg.oci
+
+import root
+import stdext
+import io
+import io.file
+import fs
+import convert
+import crypto
+import encoding.codecs
+import encoding.json
+import net.http
+import net.url
+import kqtc.pkg.config
+import kqtc.pkg.errors
+
+/# At most this many redirections, as for any download. #/
+const _MAX_REDIRECTS : int32 = 5
+
+/# A manifest or an index is read whole: at most 4 MiB, what registries accept. #/
+export const MAX_MANIFEST_BYTES : int64 = 4194304
+
+/# A blob is pushed in chunks of this size (above it, the upload is chunked). #/
+export const CHUNK_BYTES : int32 = 8388608
+
+/# What the client accepts for a manifest. #/
+const _ACCEPT : string = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+
+/# A response read whole: its status, headers and body. #/
+class _Answer {
+    var status : int32
+    var headers : net.http.Headers
+    var body : array<uint8>
+    /# Why the request did not reach the registry, "" when it did. #/
+    var failure : string
+
+    fn init() var {
+        self.status = 0
+        self.headers = net.http.Headers()
+        self.body = []
+        self.failure = ""
+    }
+}
+
+/#
+A session with one repository of a registry: its login, the tokens obtained for it (per
+scope), the HTTP client. A token is kept for the command's time only, never written.
+#/
+export class Registry {
+    /# The repository. #/
+    var reference : Reference
+    var cfg : kqtc.pkg.config.Config
+    var login : Login
+    var client : net.http.Client
+    /# The scopes a token was obtained for, and the tokens. #/
+    var scopes : array<string>
+    var tokens : array<string>
+    /# True when the registry asked for Basic: the login is sent as it is. #/
+    var basic : bool
+
+    /#
+    A session.
+    @param reference  The repository (its tag or digest is not read).
+    @param cfg        The machine's configuration (`[auth]`, `[oci]`).
+    @param client     The HTTP client (its time limits and proxy).
+    #/
+    fn init(reference : Reference, cfg : kqtc.pkg.config.Config, client : net.http.Client) var {
+        self.reference = reference
+        self.cfg = cfg
+        self.client = client
+        self.login = login_for(cfg, reference.registry)
+        self.scopes = []
+        self.tokens = []
+        self.basic = false
+    }
+
+    /# The URL of `path` under the repository: `<base>/<repository>/<path>`. #/
+    fn url(path : string) -> string {
+        return self.reference.api_base() + self.reference.repository + "/" + path
+    }
+
+    /# What to say of the login after a refusal. #/
+    fn hint() -> string {
+        return login_hint(self.login, self.reference.registry, self.cfg)
+    }
+
+    /# The `Authorization` to send for `scope`, "" for none. #/
+    fn authorization(scope : string) -> string {
+        var i : int32 = 0
+        while i < self.scopes.len() {
+            if self.scopes[i] == scope {
+                return "Bearer " + self.tokens[i]
+            }
+            i = i + 1
+        }
+        if self.basic and self.login.username.len() > 0 {
+            return self.login.basic()
+        }
+        if self.login.bearer.len() > 0 and self.scopes.len() == 0 {
+            return "Bearer " + self.login.bearer
+        }
+        return ""
+    }
+
+    /#
+    Answers a challenge: a Bearer challenge asks its realm for a token of `scope`
+    (anonymously, or with the account); a Basic one sends the account. False when the
+    challenge cannot be answered (nothing to send, a realm that refuses).
+    #/
+    fn answer(challenge : Challenge, scope : string) var -> bool {
+        if challenge.scheme == "basic" {
+            if self.basic or self.login.username.len() == 0 {
+                return false
+            }
+            self.basic = true
+            return true
+        }
+        if challenge.scheme != "bearer" or challenge.realm.len() == 0 {
+            return false
+        }
+        var realm : string = challenge.realm
+        if realm.starts_with("http://") and not is_loopback(net.url.parse(realm).host()) {
+            kqtc.pkg.errors.source_error("{self.reference.text}: the registry's token realm {realm} is not https: refused", "")
+        }
+        var query : string = ""
+        if challenge.service.len() > 0 {
+            query = "service=" + net.url.encode_component(challenge.service)
+        }
+        var asked : string = scope
+        if asked.len() == 0 {
+            asked = challenge.scope
+        }
+        if asked.len() > 0 {
+            if query.len() > 0 {
+                query = query + "&"
+            }
+            query = query + "scope=" + net.url.encode_component(asked)
+        }
+        var target : string = realm
+        if query.len() > 0 {
+            if realm.contains("?") {
+                target = realm + "&" + query
+            } else {
+                target = realm + "?" + query
+            }
+        }
+        var request : net.http.Request = net.http.Request(enum net.http.Method.GET, net.url.parse(target))
+        if self.login.username.len() > 0 and self.login.password.len() > 0 {
+            request.headers().set("Authorization", self.login.basic())
+        } else if self.login.bearer.len() > 0 {
+            request.headers().set("Authorization", "Bearer " + self.login.bearer)
+        }
+        var response : net.http.Response = net.http.Response(0)
+        try {
+            response = self.client.send(request)
+        } catch (e : net.http.HttpException) {
+            kqtc.pkg.errors.source_error("{self.reference.text}: the token realm {realm}: {e.message}", "")
+        }
+        if response.status() != 200 {
+            return false
+        }
+        var token : string = ""
+        try {
+            var value : encoding.json.JsonValue = encoding.json.parse(response.text())
+            if value.has("token") and value["token"].is_string() {
+                token = value["token"].as_string()
+            } else if value.has("access_token") and value["access_token"].is_string() {
+                token = value["access_token"].as_string()
+            }
+        } catch (e : encoding.json.JsonException) {
+            token = ""
+        }
+        if token.len() == 0 {
+            return false
+        }
+        self.scopes.append(scope)
+        self.tokens.append(token)
+        return true
+    }
+
+    /#
+    Sends a request whose body is in memory, answering one challenge (a 401 with
+    `WWW-Authenticate`) by obtaining a token for `scope`, then once again.
+    #/
+    fn send(method : enum net.http.Method, location : string, headers : array<string>, body : array<uint8>, scope : string) var -> _Answer {
+        var out : _Answer = _Answer()
+        var tried : bool = false
+        while true {
+            var request : net.http.Request = net.http.Request(method, net.url.parse(location))
+            var auth : string = self.authorization(scope)
+            if auth.len() > 0 {
+                request.headers().set("Authorization", auth)
+            }
+            var h : int32 = 0
+            while h + 1 < headers.len() {
+                request.headers().set(headers[h], headers[h + 1])
+                h = h + 2
+            }
+            if body.len() > 0 or method == enum net.http.Method.PUT or method == enum net.http.Method.PATCH or method == enum net.http.Method.POST {
+                request.set_body(body)
+            }
+            var response : net.http.Response = net.http.Response(0)
+            try {
+                response = self.client.send(request)
+            } catch (e : net.http.HttpException) {
+                out.failure = e.message
+                if out.failure.len() == 0 {
+                    out.failure = "the connection failed"
+                }
+                return out
+            }
+            if response.status() == 401 and not tried and response.headers().has("WWW-Authenticate") {
+                tried = true
+                if self.answer(parse_challenge(response.headers().get("WWW-Authenticate")), scope) {
+                    continue
+                }
+            }
+            out.status = response.status()
+            out.headers = response.headers()
+            out.body = response.body()
+            return out
+        }
+        return out
+    }
+
+    /# The failure of an answer, as a message. #/
+    fn problem(what : string, answer : _Answer) -> string {
+        if answer.failure.len() > 0 {
+            return "{what}: {answer.failure}"
+        }
+        if answer.status == 401 or answer.status == 403 {
+            return "{what}: {answer.status} {self.hint()}"
+        }
+        var detail : string = ""
+        if answer.body.len() > 0 and answer.body.len() < 400 {
+            detail = " " + answer.body.from_utf8().trim()
+        }
+        return "{what}: HTTP {answer.status}{detail}"
+    }
+
+    /# The pull scope of the repository. #/
+    fn pull_scope() -> string {
+        return "repository:{self.reference.repository}:pull"
+    }
+
+    /# The push scope of the repository. #/
+    fn push_scope() -> string {
+        return "repository:{self.reference.repository}:pull,push"
+    }
+
+    /#
+    The manifest or index `reference` (a tag or a digest) names; none when the registry
+    has no such tag (404). A digest is checked against the bytes.
+    @param reference  The tag or the digest.
+    @param push       Whether the token asked for is the push scope (a session that will push).
+    @returns          It, or none.
+    @throws kqtc.pkg.errors.SourceException  A refusal, a network failure, a digest that differs.
+    #/
+    fn manifest(reference : string, push : bool) var -> array<Manifest> {
+        var out : array<Manifest> = []
+        var scope : string = self.pull_scope()
+        if push {
+            scope = self.push_scope()
+        }
+        var what : string = self.reference.base_text() + _separator(reference) + reference
+        var answer : _Answer = self.send(enum net.http.Method.GET, self.url("manifests/" + reference), ["Accept", _ACCEPT], [], scope)
+        if answer.failure.len() == 0 and answer.status == 404 {
+            return out
+        }
+        if answer.failure.len() > 0 or answer.status != 200 {
+            kqtc.pkg.errors.source_error(self.problem(what, answer), "")
+        }
+        if cast<int64>(answer.body.len()) > MAX_MANIFEST_BYTES {
+            kqtc.pkg.errors.source_error("{what}: a manifest above 4 MiB", "")
+        }
+        var ct : string = ""
+        if answer.headers.has("Content-Type") {
+            ct = answer.headers.get("Content-Type")
+        }
+        var m : Manifest = read_manifest(answer.body, ct, what)
+        if is_digest(reference) and m.digest != reference {
+            kqtc.pkg.errors.source_error("{what}: the registry gave other bytes ({m.digest})", "")
+        }
+        out.append(m)
+        return out
+    }
+
+    /# Whether the registry holds the blob `digest` (a `HEAD`). #/
+    fn has_blob(digest : string) var -> bool {
+        var answer : _Answer = self.send(enum net.http.Method.HEAD, self.url("blobs/" + digest), [], [], self.push_scope())
+        return answer.failure.len() == 0 and answer.status == 200
+    }
+
+    /#
+    Pulls the blob `digest` into the file `dest`, by pieces, its SHA-256 computed on the way
+    (`koloq` spec 5.7 rules 3 and 6). The registry may redirect to a storage elsewhere: the
+    token goes to the registry only, never past a redirection to another host.
+    @param digest  The blob's digest.
+    @param limit   The size limit in bytes.
+    @param dest    Where to write it; removed when the pull fails.
+    @returns       "" when it was written and its digest is `digest`, else why not.
+    #/
+    fn pull_blob(digest : string, limit : int64, dest : string) var -> string {
+        var what : string = self.reference.base_text() + "@" + digest
+        var current : string = self.url("blobs/" + digest)
+        var origin : string = net.url.parse(current).host()
+        var hops : int32 = 0
+        var tried : bool = false
+        var scope : string = self.pull_scope()
+        while true {
+            if current.starts_with("http://") and not is_loopback(net.url.parse(current).host()) {
+                return "{what}: redirected to http ({current}): refused"
+            }
+            var request : net.http.Request = net.http.Request(enum net.http.Method.GET, net.url.parse(current))
+            if net.url.parse(current).host() == origin {
+                var auth : string = self.authorization(scope)
+                if auth.len() > 0 {
+                    request.headers().set("Authorization", auth)
+                }
+            }
+            var opened : array<net.http.StreamingResponse, 0> = []
+            var failure : string = ""
+            try {
+                opened.append(self.client.send_streaming(request))
+            } catch (e : net.http.HttpException) {
+                failure = e.message
+            }
+            if opened.len() == 0 {
+                if failure.len() == 0 {
+                    failure = "the connection failed"
+                }
+                return "{what}: {failure}"
+            }
+            var response : net.http.StreamingResponse = opened[0]
+            var status : int32 = response.status()
+            if status == 401 and not tried and response.headers().has("WWW-Authenticate") {
+                var challenge : Challenge = parse_challenge(response.headers().get("WWW-Authenticate"))
+                response.close()
+                tried = true
+                if self.answer(challenge, scope) {
+                    continue
+                }
+                return "{what}: 401 {self.hint()}"
+            }
+            if status >= 300 and status < 400 and response.headers().has("Location") {
+                response.close()
+                hops = hops + 1
+                if hops > _MAX_REDIRECTS {
+                    return "{what}: more than {_MAX_REDIRECTS} redirections"
+                }
+                current = net.url.resolve(net.url.parse(current), response.headers().get("Location")).to_string()
+                continue
+            }
+            if status != 200 {
+                response.close()
+                if status == 401 or status == 403 {
+                    return "{what}: {status} {self.hint()}"
+                }
+                return "{what}: HTTP {status}"
+            }
+            return _write_checked(response, what, digest, limit, dest)
+        }
+        return ""
+    }
+
+    /#
+    Pushes the bytes of the file `file` as the blob `digest`, unless the registry holds it:
+    one `PUT` when it fits a chunk, otherwise `PATCH` chunks then the closing `PUT`.
+    @throws kqtc.pkg.errors.SourceException  A refusal, a network failure.
+    #/
+    fn push_blob_file(file : string, digest : string, size : int64) var {
+        if self.has_blob(digest) {
+            return
+        }
+        var what : string = self.reference.base_text() + "@" + digest
+        var start : _Answer = self.send(enum net.http.Method.POST, self.url("blobs/uploads/"), ["Content-Length", "0"], [], self.push_scope())
+        if start.failure.len() > 0 or start.status != 202 or not start.headers.has("Location") {
+            kqtc.pkg.errors.source_error(self.problem("{what}: starting the upload", start), "")
+        }
+        var location : string = self.absolute(start.headers.get("Location"))
+        var reader : io.file.File = io.file.open(file, enum io.file.FileMode.READ)
+        var sent : int64 = 0
+        var piece : array<uint8> = reader.read_bytes(CHUNK_BYTES)
+        if cast<int64>(piece.len()) < size {
+            while piece.len() > 0 {
+                var last : int64 = sent + cast<int64>(piece.len()) - 1
+                var answer : _Answer = self.send(enum net.http.Method.PATCH, location, ["Content-Type", "application/octet-stream", "Content-Range", "{sent}-{last}"], piece, self.push_scope())
+                if answer.failure.len() > 0 or answer.status != 202 {
+                    reader.close()
+                    kqtc.pkg.errors.source_error(self.problem("{what}: uploading bytes {sent}-{last}", answer), "")
+                }
+                if answer.headers.has("Location") {
+                    location = self.absolute(answer.headers.get("Location"))
+                }
+                sent = last + 1
+                piece = reader.read_bytes(CHUNK_BYTES)
+            }
+            piece = []
+        }
+        reader.close()
+        var done : _Answer = self.send(enum net.http.Method.PUT, _with_query(location, "digest=" + net.url.encode_component(digest)), ["Content-Type", "application/octet-stream"], piece, self.push_scope())
+        if done.failure.len() > 0 or done.status != 201 {
+            kqtc.pkg.errors.source_error(self.problem("{what}: closing the upload", done), "")
+        }
+    }
+
+    /# Pushes `data` as a blob, unless the registry holds it. #/
+    fn push_blob(data : array<uint8>) var -> string {
+        var digest : string = digest_of(data)
+        if self.has_blob(digest) {
+            return digest
+        }
+        var what : string = self.reference.base_text() + "@" + digest
+        var start : _Answer = self.send(enum net.http.Method.POST, self.url("blobs/uploads/"), ["Content-Length", "0"], [], self.push_scope())
+        if start.failure.len() > 0 or start.status != 202 or not start.headers.has("Location") {
+            kqtc.pkg.errors.source_error(self.problem("{what}: starting the upload", start), "")
+        }
+        var location : string = self.absolute(start.headers.get("Location"))
+        var done : _Answer = self.send(enum net.http.Method.PUT, _with_query(location, "digest=" + net.url.encode_component(digest)), ["Content-Type", "application/octet-stream"], data, self.push_scope())
+        if done.failure.len() > 0 or done.status != 201 {
+            kqtc.pkg.errors.source_error(self.problem("{what}: closing the upload", done), "")
+        }
+        return digest
+    }
+
+    /#
+    Pushes a manifest or an index under `reference` (a tag, or its digest).
+    @returns  Whether the registry answered with `OCI-Subject` (it serves the referrers API).
+    #/
+    fn push_manifest(reference : string, bytes : array<uint8>, media_type : string) var -> bool {
+        var what : string = self.reference.base_text() + _separator(reference) + reference
+        var answer : _Answer = self.send(enum net.http.Method.PUT, self.url("manifests/" + reference), ["Content-Type", media_type], bytes, self.push_scope())
+        if answer.failure.len() > 0 or answer.status != 201 {
+            kqtc.pkg.errors.source_error(self.problem(what, answer), "")
+        }
+        return answer.headers.has("OCI-Subject")
+    }
+
+    /#
+    The manifests whose `subject` is `digest` and whose `artifactType` is `artifact_type`
+    ("" for any): the referrers API, else the index under the fallback tag
+    `sha256-<hex>` (Distribution 1.1).
+    #/
+    fn referrers(digest : string, artifact_type : string) var -> array<Descriptor> {
+        var out : array<Descriptor> = []
+        var path : string = "referrers/" + digest
+        if artifact_type.len() > 0 {
+            path = path + "?artifactType=" + net.url.encode_component(artifact_type)
+        }
+        var answer : _Answer = self.send(enum net.http.Method.GET, self.url(path), ["Accept", MEDIA_INDEX], [], self.pull_scope())
+        var index : array<Manifest> = []
+        if answer.failure.len() == 0 and answer.status == 200 {
+            index.append(read_manifest(answer.body, MEDIA_INDEX, self.reference.base_text() + " referrers of " + digest))
+        } else if answer.failure.len() == 0 and answer.status == 404 {
+            index = self.manifest(fallback_tag(digest), false)
+        } else {
+            kqtc.pkg.errors.source_error(self.problem("{self.reference.base_text()}: the referrers of {digest}", answer), "")
+        }
+        if index.len() == 0 {
+            return out
+        }
+        for var d in index[0].manifests {
+            if artifact_type.len() == 0 or d.artifact_type == artifact_type {
+                out.append(d)
+            }
+        }
+        return out
+    }
+
+    /#
+    Pushes `bytes`, a manifest whose `subject` is `subject`, and adds it to the fallback
+    index when the registry does not serve the referrers API.
+    @returns  The manifest's digest.
+    #/
+    fn push_referrer(bytes : array<uint8>, subject : string, artifact_type : string) var -> string {
+        var digest : string = digest_of(bytes)
+        if self.push_manifest(digest, bytes, MEDIA_MANIFEST) {
+            return digest
+        }
+        var tag : string = fallback_tag(subject)
+        var existing : array<Manifest> = self.manifest(tag, true)
+        var entries : array<Descriptor> = []
+        if existing.len() > 0 {
+            for var d in existing[0].manifests {
+                if d.digest == digest {
+                    return digest
+                }
+                entries.append(d)
+            }
+        }
+        var entry : Descriptor = Descriptor(MEDIA_MANIFEST, digest, cast<int64>(bytes.len()))
+        entry.artifact_type = artifact_type
+        entries.append(entry)
+        _ = self.push_manifest(tag, referrers_index(entries), MEDIA_INDEX)
+        return digest
+    }
+
+    /# An upload's `Location`, made absolute against the registry. #/
+    fn absolute(location : string) -> string {
+        return net.url.resolve(net.url.parse(self.reference.api_base()), location).to_string()
+    }
+}
+
+/# The tag of the referrers' fallback index of `digest`: `sha256-<hex>`. @param digest The subject's digest. @returns The tag. #/
+export fn fallback_tag(digest : string) -> string {
+    return digest.replace(":", "-")
+}
+
+/# The index of a fallback tag: the referrers' descriptors, no annotations. @param entries Them. @returns Its bytes. #/
+export fn referrers_index(entries : array<Descriptor>) -> array<uint8> {
+    var m : encoding.json.JsonValue = encoding.json.json_object()
+    m.set("schemaVersion", encoding.json.json_int(2))
+    m.set("mediaType", encoding.json.json_string(MEDIA_INDEX))
+    var list : encoding.json.JsonValue = encoding.json.json_array()
+    for var d in entries {
+        list.push(d.to_json())
+    }
+    m.set("manifests", list)
+    return encoding.json.stringify(m).encode_utf8()
+}
+
+fn _separator(reference : string) -> string {
+    if is_digest(reference) {
+        return "@"
+    }
+    return ":"
+}
+
+fn _with_query(location : string, query : string) -> string {
+    if location.contains("?") {
+        return location + "&" + query
+    }
+    return location + "?" + query
+}
+
+/# Writes a body to `dest` by pieces, checking its size and its digest; "" when it is right. #/
+fn _write_checked(var response : net.http.StreamingResponse, what : string, digest : string, limit : int64, dest : string) -> string {
+    if response.headers().has("Content-Length") {
+        var announced : int64 = -1
+        try {
+            announced = response.headers().get("Content-Length").trim().parse_int64()
+        } catch (e : convert.ConvertException) {
+            announced = -1
+        }
+        if announced > limit {
+            response.close()
+            return "{what}: {announced / 1048576} MB, above the limit of {limit / 1048576} MB (KOLOQ_MAX_DOWNLOAD)"
+        }
+    }
+    var files : array<io.file.File, 0> = []
+    try {
+        files.append(io.file.open(dest, enum io.file.FileMode.WRITE))
+    } catch (e : io.IOException) {
+        response.close()
+        return "cannot write {dest}"
+    }
+    var hasher : crypto.Hasher = crypto.Hasher(enum crypto.Algorithm.SHA256)
+    var received : int64 = 0
+    var problem : string = ""
+    try {
+        var piece : array<uint8> = response.read_bytes(65536)
+        while piece.len() > 0 {
+            received = received + cast<int64>(piece.len())
+            if received > limit {
+                problem = "{what}: above the limit of {limit / 1048576} MB (KOLOQ_MAX_DOWNLOAD)"
+                break
+            }
+            _ = files[0].write_bytes(piece)
+            hasher.update(piece)
+            piece = response.read_bytes(65536)
+        }
+    } catch (e : net.http.HttpException) {
+        problem = "{what}: {e.message}"
+    } catch (e : io.IOException) {
+        problem = "cannot write {dest}"
+    }
+    files[0].close()
+    response.close()
+    if problem.len() == 0 {
+        var got : string = "sha256:" + encoding.codecs.hex_encode(hasher.finish())
+        if got != digest {
+            problem = "{what}: the registry gave other bytes ({got})"
+        }
+    }
+    if problem.len() > 0 and fs.is_file(dest) {
+        fs.remove(dest)
+    }
+    return problem
+}

@@ -1,0 +1,411 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module shell
+
+/#
+Interactive shell engine, REPL, and command execution framework.
+Provides line editing with history, completion, live syntax highlighting,
+UNIX man-style formatted help pages with interactive pager, and command
+pipelines with I/O redirection and external process execution fallback.
+@since 1.0
+#/
+
+#require(library="base.kqs")
+#require(library="stdext.kqs")
+#require(library="io.kqs")
+#require(library="os.kqs")
+#require(library="fs.kqs")
+#require(library="path.kqs")
+#require(library="env.kqs")
+#require(library="time.kqs")
+#require(library="text.kqs")
+#require(library="term.kqs")
+#require(library="cli.kqs")
+#require(library="process.kqs")
+#require(library="convert.kqs")
+#require(library="collections.kqs")
+
+import root
+import stdext
+import term
+import process
+import os.signal
+import cli
+import fs
+import path
+import env
+import os
+import io
+import io.stream
+import io.file
+import text
+import collections
+import time
+import convert
+
+/#
+Lexer and parser transforming raw command lines into execution plans.
+@since 1.0
+#/
+export class ShellParser {
+    var local_vars : map<string, string>
+    var has_vars : bool
+
+    /# Builds an unbound ShellParser. #/
+    fn init() var {
+        self.local_vars = {}
+        self.has_vars = false
+    }
+
+    /#
+    Builds a ShellParser bound to a local variables dictionary.
+    @param vars  Local environment variables map.
+    #/
+    fn init(vars : map<string, string>) var {
+        self.local_vars = vars
+        self.has_vars = true
+    }
+
+    /#
+    Expands environment variables ($VAR, ${VAR}, ${VAR:-default}) in a string.
+    @param input_str  Input text containing variable references.
+    @returns          Text with expanded variable values.
+    #/
+    fn expand_vars(input_str : string) -> string {
+        var sb : text.StringBuilder = text.StringBuilder()
+        var i : int32 = 0
+        var n : int32 = input_str.len()
+        while i < n {
+            var c : char = input_str[i]
+            if c == '$' and i + 1 < n {
+                if input_str[i + 1] == '{' {
+                    var close_idx : int32 = input_str.find("}}", i + 2, n)
+                    if close_idx > cast<int16>(i + 2) {
+                        var var_expr : string = input_str.substring(i + 2, cast<int32>(close_idx))
+                        var var_name : string = var_expr
+                        var default_val : string = ""
+                        if var_expr.contains(":-") {
+                            var parts : array<string> = var_expr.split(":-")
+                            var_name = parts[0]
+                            if parts.len() > 1 {
+                                default_val = parts[1]
+                            }
+                        }
+                        var v_val : string = ""
+                        if self.has_vars and self.local_vars.contains(var_name) {
+                            v_val = self.local_vars[var_name]
+                        } else {
+                            v_val = os.get_env_or(var_name, default_val)
+                        }
+                        sb.append(v_val)
+                        i = cast<int32>(close_idx) + 1
+                        continue
+                    }
+                } else {
+                    var start_var : int32 = i + 1
+                    var end_var : int32 = start_var
+                    while end_var < n {
+                        var ch : char = input_str[end_var]
+                        var code : int32 = cast<int32>(ch)
+                        var is_var_char : bool = (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or (code >= 48 and code <= 57) or code == 95
+                        if not is_var_char {
+                            break
+                        }
+                        end_var = end_var + 1
+                    }
+                    if end_var > start_var {
+                        var var_name : string = input_str.substring(start_var, end_var)
+                        var v_val : string = ""
+                        if self.has_vars and self.local_vars.contains(var_name) {
+                            v_val = self.local_vars[var_name]
+                        } else {
+                            v_val = os.get_env_or(var_name, "")
+                        }
+                        sb.append(v_val)
+                        i = end_var
+                        continue
+                    }
+                }
+            }
+            sb.append(cast<string>(c))
+            i = i + 1
+        }
+        return sb.to_string()
+    }
+
+    /#
+    Tokenizes a command line string into words, operators, and redirections.
+    @param line  Raw command line.
+    @returns     Execution plan ready for execution.
+    #/
+    fn parse(line : string) -> ExecutionPlan {
+        var pipelines : array<Pipeline> = []
+        var operators : array<enum TokenType> = []
+
+        var current_pipe_cmds : array<ParsedCommand> = []
+        var current_args : array<string> = []
+        var current_redirs : array<Redirection> = []
+
+        var i : int32 = 0
+        var n : int32 = line.len()
+        var cur_word : text.StringBuilder = text.StringBuilder()
+        var in_word : bool = false
+        var in_single : bool = false
+        var in_double : bool = false
+        // where the open quote, the last `|` and the last `&&` or `||` stand, while
+        // the command after them is still to come
+        var quote_at : int32 = -1
+        var pipe_at : int32 = -1
+        var op_at : int32 = -1
+
+        while i < n {
+            var c : char = line[i]
+            var code : int32 = cast<int32>(c)
+
+            if code == 92 and not in_single and i + 1 < n { // \
+                cur_word.append(line[i + 1:i + 2])
+                in_word = true
+                i = i + 2
+                continue
+            }
+
+            if code == 39 and not in_double { // '
+                if not in_single {
+                    quote_at = i
+                }
+                in_single = not in_single
+                in_word = true
+                i = i + 1
+                continue
+            }
+
+            if code == 34 and not in_single { // "
+                if not in_double {
+                    quote_at = i
+                }
+                in_double = not in_double
+                in_word = true
+                i = i + 1
+                continue
+            }
+
+            if in_single or in_double {
+                cur_word.append(cast<string>(c))
+                i = i + 1
+                continue
+            }
+
+            if code == 32 or code == 9 or code == 10 { // space, tab, newline
+                if in_word {
+                    var w : string = cur_word.to_string()
+                    w = self.expand_vars(w)
+                    if w.starts_with("~") {
+                        w = _user_home() + w.substring(1, w.len())
+                    }
+                    current_args.append(w)
+                    cur_word = text.StringBuilder()
+                    in_word = false
+                }
+                i = i + 1
+                continue
+            }
+
+            // Check operators
+            if c == '&' and i + 1 < n and line[i + 1:i + 2] == "&" {
+                if in_word {
+                    current_args.append(self.expand_vars(cur_word.to_string()))
+                    cur_word = text.StringBuilder()
+                    in_word = false
+                }
+                if pipe_at >= 0 and current_args.is_empty() {
+                    throw __syntax_error(pipe_at, "'|' without a command after it")
+                }
+                pipe_at = -1
+                if current_args.is_empty() and current_pipe_cmds.is_empty() {
+                    throw __syntax_error(i, "'&&' without a command before it")
+                }
+                op_at = i
+                if not current_args.is_empty() {
+                    current_pipe_cmds.append(ParsedCommand(current_args, current_redirs))
+                    current_args = []
+                    current_redirs = []
+                }
+                pipelines.append(Pipeline(current_pipe_cmds))
+                operators.append(TokenType.AND_IF)
+                current_pipe_cmds = []
+                i = i + 2
+                continue
+            }
+
+            if c == '|' and i + 1 < n and line[i + 1:i + 2] == "|" {
+                if in_word {
+                    current_args.append(self.expand_vars(cur_word.to_string()))
+                    cur_word = text.StringBuilder()
+                    in_word = false
+                }
+                if pipe_at >= 0 and current_args.is_empty() {
+                    throw __syntax_error(pipe_at, "'|' without a command after it")
+                }
+                pipe_at = -1
+                if current_args.is_empty() and current_pipe_cmds.is_empty() {
+                    throw __syntax_error(i, "'||' without a command before it")
+                }
+                op_at = i
+                if not current_args.is_empty() {
+                    current_pipe_cmds.append(ParsedCommand(current_args, current_redirs))
+                    current_args = []
+                    current_redirs = []
+                }
+                pipelines.append(Pipeline(current_pipe_cmds))
+                operators.append(TokenType.OR_IF)
+                current_pipe_cmds = []
+                i = i + 2
+                continue
+            }
+
+            if c == '|' {
+                if in_word {
+                    current_args.append(self.expand_vars(cur_word.to_string()))
+                    cur_word = text.StringBuilder()
+                    in_word = false
+                }
+                if current_args.is_empty() {
+                    throw __syntax_error(i, "'|' without a command before it")
+                }
+                pipe_at = i
+                if not current_args.is_empty() {
+                    current_pipe_cmds.append(ParsedCommand(current_args, current_redirs))
+                    current_args = []
+                    current_redirs = []
+                }
+                i = i + 1
+                continue
+            }
+
+            if c == ';' {
+                if in_word {
+                    current_args.append(self.expand_vars(cur_word.to_string()))
+                    cur_word = text.StringBuilder()
+                    in_word = false
+                }
+                self.__check_after(line, pipe_at, op_at, current_args, current_pipe_cmds)
+                pipe_at = -1
+                op_at = -1
+                if not current_args.is_empty() {
+                    current_pipe_cmds.append(ParsedCommand(current_args, current_redirs))
+                    current_args = []
+                    current_redirs = []
+                }
+                pipelines.append(Pipeline(current_pipe_cmds))
+                operators.append(TokenType.SEMICOLON)
+                current_pipe_cmds = []
+                i = i + 1
+                continue
+            }
+
+            // Redirections: >>, >, <
+            if c == '>' and i + 1 < n and line[i + 1:i + 2] == ">" {
+                if in_word {
+                    current_args.append(self.expand_vars(cur_word.to_string()))
+                    cur_word = text.StringBuilder()
+                    in_word = false
+                }
+                i = i + 2
+                while i < n and (line[i:i + 1] == " " or line[i:i + 1] == "\t") {
+                    i = i + 1
+                }
+                var target_sb : text.StringBuilder = text.StringBuilder()
+                while i < n and line[i:i + 1] != " " and line[i:i + 1] != "\t" and line[i:i + 1] != "|" and line[i:i + 1] != ";" {
+                    target_sb.append(line[i:i + 1])
+                    i = i + 1
+                }
+                current_redirs.append(Redirection(TokenType.REDIRECT_APPEND, target_sb.to_string()))
+                continue
+            }
+
+            if c == '>' {
+                if in_word {
+                    current_args.append(self.expand_vars(cur_word.to_string()))
+                    cur_word = text.StringBuilder()
+                    in_word = false
+                }
+                i = i + 1
+                while i < n and (line[i:i + 1] == " " or line[i:i + 1] == "\t") {
+                    i = i + 1
+                }
+                var target_sb : text.StringBuilder = text.StringBuilder()
+                while i < n and line[i:i + 1] != " " and line[i:i + 1] != "\t" and line[i:i + 1] != "|" and line[i:i + 1] != ";" {
+                    target_sb.append(line[i:i + 1])
+                    i = i + 1
+                }
+                current_redirs.append(Redirection(TokenType.REDIRECT_OUT, target_sb.to_string()))
+                continue
+            }
+
+            if c == '<' {
+                if in_word {
+                    current_args.append(self.expand_vars(cur_word.to_string()))
+                    cur_word = text.StringBuilder()
+                    in_word = false
+                }
+                i = i + 1
+                while i < n and (line[i:i + 1] == " " or line[i:i + 1] == "\t") {
+                    i = i + 1
+                }
+                var target_sb : text.StringBuilder = text.StringBuilder()
+                while i < n and line[i:i + 1] != " " and line[i:i + 1] != "\t" and line[i:i + 1] != "|" and line[i:i + 1] != ";" {
+                    target_sb.append(line[i:i + 1])
+                    i = i + 1
+                }
+                current_redirs.append(Redirection(TokenType.REDIRECT_IN, target_sb.to_string()))
+                continue
+            }
+
+            cur_word.append(cast<string>(c))
+            in_word = true
+            i = i + 1
+        }
+
+        if in_word {
+            var w : string = cur_word.to_string()
+            w = self.expand_vars(w)
+            if w.starts_with("~") {
+                w = _user_home() + w.substring(1, w.len())
+            }
+            current_args.append(w)
+        }
+        if in_single or in_double {
+            throw __syntax_error(quote_at, "a quote that is not closed")
+        }
+        self.__check_after(line, pipe_at, op_at, current_args, current_pipe_cmds)
+
+        if not current_args.is_empty() {
+            current_pipe_cmds.append(ParsedCommand(current_args, current_redirs))
+        }
+
+        if not current_pipe_cmds.is_empty() {
+            pipelines.append(Pipeline(current_pipe_cmds))
+        }
+
+        return ExecutionPlan(pipelines, operators)
+    }
+
+    // A `|`, `&&` or `||` must have a command after it before `;` or the end.
+    private fn __check_after(line : string, pipe_at : int32, op_at : int32, args : array<string>, cmds : array<ParsedCommand>) {
+        if not args.is_empty() {
+            return
+        }
+        if pipe_at >= 0 {
+            throw __syntax_error(pipe_at, "'|' without a command after it")
+        }
+        if op_at >= 0 and cmds.is_empty() {
+            throw __syntax_error(op_at, "'" + line[op_at:op_at + 2] + "' without a command after it")
+        }
+    }
+}
+
+fn __syntax_error(pos : int32, what : string) -> ShellSyntaxException {
+    var e : ShellSyntaxException = ShellSyntaxException(pos)
+    e.message = "syntax error at " + pos.to_string() + ": " + what
+    return e
+}

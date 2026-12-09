@@ -1,0 +1,111 @@
+/*
+A `struct` field containing class-typed (reference) sub-fields corrupted
+when the struct was stored as a CLASS FIELD - the same struct used purely
+as a local variable/function parameter round-tripped correctly. Two
+observed symptoms depending on the exact shape: a clean but wrong
+`FfiException`-style downstream rejection, or a severe VM crash (`TypeError:
+unsupported operand type(s) for &: 'bytearray' and 'int'` in
+MemoryHelper.write_u64, pushing a call frame with a corrupted `self_addr`).
+Confirmed NOT GC-related (same failure with the GC disabled).
+
+Two DISTINCT root causes, both fixed:
+
+1. `Struct.get_size()`/`get_field_offset()`/`get_field_type_at_offset()`/
+   `get_field_containing_offset()` (common/bytecode/section/registry.py)
+   sized each of a struct's OWN fields via `get_type_size()`, which for a
+   class-typed field returns the full REFERENCED OBJECT's own layout size,
+   not the 8-byte reference/address it actually occupies inline - inflating
+   the struct's reported size whenever it contains a class-typed field.
+   Harmless for a bare local/parameter (whose own field offsets are
+   self-consistent), but corrupting once fed into the layout of whatever
+   CONTAINS the struct (e.g. a later class field ending up at the wrong
+   offset). Fixed by routing through `get_field_storage_size()` instead,
+   mirroring how `Class.get_fields_size()`/`get_field_offset()` already
+   avoid this exact mistake for a class's OWN fields.
+
+2. Even with (1) fixed, reading a class-typed struct field sitting at OFFSET
+   0 within its enclosing struct (embedded inside a class) still mis-typed:
+   `AddressView._resolve` (common/bytecode/operand/address.py), the
+   runtime fallback used when no explicit type override is baked into the
+   instruction, cannot tell "the offset targets this class-typed field as a
+   whole" apart from "the offset targets this field's own first sub-field" -
+   both look identical as a flat byte displacement, so it resolved to the
+   ENCLOSING STRUCT's own type instead. `DataOperand._emit_struct_field`/
+   `_emit_struct_field_write` (code/expr/operand/data_op.py) already had a
+   mechanism to bypass this ambiguity via an explicit compile-time type
+   override, but only for primitive/enum leaves - extended to class/actor
+   leaves too. A first attempt used `Type.ADDRESS` as the override value,
+   which turned out to be silently inert: Memory's encoding packs the
+   override into a 4-bit field where 0xF means "no override", and
+   Type.ADDRESS's own enum value IS 15 (0xF) - an exact collision. Fixed by
+   using `Type.UINT64` instead (same 8-byte little-endian representation,
+   non-colliding enum value). Also fixed the raw (unresolved) field type
+   token being tested instead of its resolved true type - a qualified/
+   cross-module field type (e.g. `lang.ffi.NativePtr`) does not already
+   carry a bare `class_instance` token the way a locally-declared class
+   field does.
+
+Found implementing a real FFI-based sqlite driver for `db` (a `SqlHandles`
+struct bundling ~20 `lang.ffi.Symbol`/`NativePtr` handles, held as a single
+field on `Connection`/`Statement`/`Rows`/`Transaction`) - confirmed fixed
+end to end against that exact real-world shape once both fixes above
+landed, not just this reduced repro.
+*/
+
+program struct_field_class_subfield
+
+import io
+
+class Leaf {
+    var v : int32
+
+    fn init(v : int32) {
+        self.v = v
+    }
+
+    fn double_it() -> int32 {
+        return self.v * 2
+    }
+}
+
+// `first` at offset 0 within Pair, `second` right after - exercises the
+// offset-0 ambiguity (root cause 2) for `first` and the inflated-size
+// consequence (root cause 1) for anything laid out after `second`.
+struct Pair {
+    first : Leaf,
+    second : Leaf
+}
+
+class Holder {
+    var _pair : struct Pair
+    var _tag : int32
+
+    fn init() var {
+    }
+
+    fn first_doubled() -> int32 {
+        return self._pair.first.double_it()
+    }
+
+    fn second_doubled() -> int32 {
+        return self._pair.second.double_it()
+    }
+}
+
+fn main() {
+    var p : struct Pair
+    p.first = Leaf(3)
+    p.second = Leaf(10)
+
+    var h : Holder = Holder()
+    h._tag = 99
+    h._pair = p
+
+    io.println("first_doubled={h.first_doubled()}")
+    io.println("second_doubled={h.second_doubled()}")
+    // `_tag` is declared AFTER `_pair` in Holder, so its offset directly
+    // depends on `_pair`'s reported size being correct (root cause 1) - a
+    // previously-inflated size would have shifted `_tag` to the wrong
+    // offset, reading garbage here instead of 99.
+    io.println("tag={h._tag}")
+}

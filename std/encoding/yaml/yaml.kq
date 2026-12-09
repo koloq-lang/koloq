@@ -1,0 +1,532 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+YAML (safe subset): read (`parse`/`parse_all`) and write (`stringify`/
+`stringify_all`) a tree of `YamlValue` nodes. Explicit module:
+`import encoding.yaml`.
+
+Modeled on `encoding.json`'s `JsonValue` / `encoding.toml`'s `TomlValue` (same
+class-tree-of-nodes shape, same "parallel arrays instead of
+`collections.OrderedMap`" workaround for table/object entries - exporting a
+class holding a monomorphised instance of an imported generic into module
+metadata is not yet supported by the compiler, see `encoding.json`'s own
+header comment).
+
+Unlike TOML, a YAML document's ROOT can be any kind (not just a mapping) -
+`parse` returns whatever kind the document actually is.
+
+This module covers a deliberately SAFE SUBSET of YAML, not the full 1.1/1.2
+grammar - the guide chapter doc/lang/guide/119-encoding.yaml.md lists it.
+In short, NOT supported: anchors/aliases (`&x`/`*x`), custom tags (`!!str`),
+block scalars (`|`/`>`), the YAML 1.1 `yes`/`no`/`on`/`off` booleans (the
+"Norway problem" - `NO` as a country code getting parsed as `false`),
+automatic timestamp resolution (a date-shaped scalar stays a STRING),
+complex (non-scalar) mapping keys, and merge keys (`<<:`). A plain scalar,
+and a quoted scalar, must each fit on a single physical line - no folding,
+no multi-line quoted strings.
+
+Grammar note - avoiding cyclic free-function declarations: the compiler's
+declaration dependency sort rejects a CYCLE across separately-declared free
+functions (the same constraint `encoding.json`'s parser works around by
+handling arrays/objects INLINE in one self-recursive function). The block
+parser here has a genuine need for one function to recurse into itself
+(`_parse_block_node`, for nested mappings/sequences) while calling several
+non-recursive "leaf" helpers - so those leaves (`_read_entry_value` in
+particular) never call back into `_parse_block_node` themselves; instead
+they report "a nested child follows, at this indent" through an output
+parameter, and `_parse_block_node` performs the actual recursive call
+itself. See `_read_entry_value`'s own comment.
+
+Error model (per root): no `Option`/`Result`. Test a node's kind before
+reading it; an incoherent access, or malformed input, throws
+`YamlException`.
+@since 1.0
+#/
+module encoding.yaml
+
+#require(library="base.kqs")
+import root
+import math
+
+// ---------------------------------------------------------------------------
+// Kinds and errors.
+// ---------------------------------------------------------------------------
+
+/#
+Category of a YAML node.
+@since 1.0
+#/
+export enum YamlKind {
+    NULL = 0,
+    BOOL = 1,
+    INTEGER = 2,
+    FLOAT = 3,
+    STRING = 4,
+    ARRAY = 5,
+    TABLE = 6
+}
+
+/#
+YAML error: malformed text (parsing - bad indentation, a tab used for
+indentation, an unclosed quote, a document count mismatch for `parse`), or an
+access incoherent with a node's kind (e.g. `as_int` on a string, a missing
+key).
+@since 1.0
+#/
+export class YamlException extends root.Exception {
+    /# Builds the YAML exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// Bit patterns for the three IEEE-754 double special values, reinterpreted
+// by `math.float64_from_bits` (as encoding.toml does).
+const INF_BITS : uint64 = 0x7FF0_0000_0000_0000
+const NEG_INF_BITS : uint64 = 0xFFF0_0000_0000_0000
+const NAN_BITS : uint64 = 0x7FF8_0000_0000_0000
+
+// ---------------------------------------------------------------------------
+// YamlValue - a node of the YAML tree.
+// ---------------------------------------------------------------------------
+
+/#
+A node of a YAML tree (a value of any supported YAML type).
+
+Only the field matching `kind` is meaningful: `bool_val`/`int_val`/
+`float_val`/`str_val` for the scalars, `items` for an ARRAY, `obj_keys`/
+`obj_vals` (parallel, insertion-ordered) for a TABLE.
+@since 1.0
+#/
+export class YamlValue implements root.Printable, root.Iterable<YamlValue> {
+    /# Discriminant ordinal (see YamlKind). #/
+    var kind_id : int32
+    var bool_val : bool
+    var int_val : int64
+    var float_val : float64
+    var str_val : string
+    var items : array<YamlValue>
+    var obj_keys : array<string>
+    var obj_vals : array<YamlValue>
+    // The index of each key in obj_keys, once there are more than 8 (a lookup scanned
+    // every key, so building an object of k keys cost O(k²)). Made by
+    // `yaml_table` (an object only, not every node); kept by `set`;
+    // a lookup scans the keys when it does not cover them all.
+    var key_slots : map<string, int32>
+
+    /# Builds an empty `null` node. #/
+    fn init() var {
+        self.kind_id = 0
+        self.bool_val = false
+        self.int_val = 0
+        self.float_val = 0.0
+        self.str_val = ""
+        self.items = []
+        self.obj_keys = []
+        self.obj_vals = []
+    }
+
+    // Index of `key` in obj_keys, or -1: through key_slots when it covers every key.
+    fn key_index(key : string) -> int32 {
+        var n : int32 = self.obj_keys.len()
+        if n > 8 and self.key_slots.len() == n {
+            if not self.key_slots.contains(key) {
+                return -1
+            }
+            var at : int32 = self.key_slots[key]
+            if at < n and self.obj_keys[at] == key {
+                return at
+            }
+        }
+        var i : int32 = 0
+        while i < n {
+            if self.obj_keys[i] == key {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /# Category of the node. @returns The `YamlKind`. #/
+    fn kind() -> enum YamlKind {
+        if self.kind_id == 0 {
+            return YamlKind.NULL
+        }
+        if self.kind_id == 1 {
+            return YamlKind.BOOL
+        }
+        if self.kind_id == 2 {
+            return YamlKind.INTEGER
+        }
+        if self.kind_id == 3 {
+            return YamlKind.FLOAT
+        }
+        if self.kind_id == 4 {
+            return YamlKind.STRING
+        }
+        if self.kind_id == 5 {
+            return YamlKind.ARRAY
+        }
+        return YamlKind.TABLE
+    }
+
+    // — Type tests —
+
+    /# @returns `true` if the node is `null`. #/
+    fn is_null() -> bool { return self.kind_id == 0 }
+    /# @returns `true` if boolean. #/
+    fn is_bool() -> bool { return self.kind_id == 1 }
+    /# @returns `true` if an integer number. #/
+    fn is_int() -> bool { return self.kind_id == 2 }
+    /# @returns `true` if a floating-point number. #/
+    fn is_float() -> bool { return self.kind_id == 3 }
+    /# @returns `true` if a number (integer OR float). #/
+    fn is_number() -> bool { return self.kind_id == 2 or self.kind_id == 3 }
+    /# @returns `true` if a string. #/
+    fn is_string() -> bool { return self.kind_id == 4 }
+    /# @returns `true` if an array (a YAML sequence). #/
+    fn is_array() -> bool { return self.kind_id == 5 }
+    /# @returns `true` if a table (a YAML mapping). #/
+    fn is_table() -> bool { return self.kind_id == 6 }
+
+    // — Scalar access (throw YamlException on a kind mismatch) —
+
+    /# Boolean value. @returns The boolean. @throws YamlException if not BOOL. #/
+    fn as_bool() -> bool {
+        if self.kind_id != 1 {
+            throw __yaml_error("not a bool")
+        }
+        return self.bool_val
+    }
+
+    /# Integer value. @returns The integer. @throws YamlException if not INTEGER. #/
+    fn as_int() -> int64 {
+        if self.kind_id != 2 {
+            throw __yaml_error("not an integer")
+        }
+        return self.int_val
+    }
+
+    /#
+    Floating-point value (accepts INTEGER, promoted to float).
+    @returns The float. @throws YamlException if not numeric.
+    #/
+    fn as_float() -> float64 {
+        if self.kind_id == 3 {
+            return self.float_val
+        }
+        if self.kind_id == 2 {
+            return cast<float64>(self.int_val)
+        }
+        throw __yaml_error("not a number")
+    }
+
+    /# String value. @returns The string. @throws YamlException if not STRING. #/
+    fn as_string() -> string {
+        if self.kind_id != 4 {
+            throw __yaml_error("not a string")
+        }
+        return self.str_val
+    }
+
+    // — Array / table size and access —
+
+    /#
+    Number of elements (ARRAY) or entries (TABLE).
+    @returns The size. @throws YamlException otherwise.
+    #/
+    fn len() -> int32 {
+        if self.kind_id == 5 {
+            return self.items.len()
+        }
+        if self.kind_id == 6 {
+            return self.obj_keys.len()
+        }
+        throw __yaml_error("has no size (not an array nor a table)")
+    }
+
+    /#
+    Element of an array at `index`.
+    @param index  The index.
+    @returns      The node.
+    @throws YamlException if not ARRAY (out-of-range raises OutOfBoundException).
+    #/
+    fn at(index : int32) -> YamlValue {
+        if self.kind_id != 5 {
+            throw __yaml_error("not an array")
+        }
+        return self.items[index]
+    }
+
+    /#
+    The elements of an array, from the first: `for var item in doc["tags"]` walks them. The
+    array is not changed during the walk: a change between two turns is not defined.
+    @returns  An iterator over them.
+    @throws YamlException  If the node is not an array, when the walk starts.
+    #/
+    fn iter() -> iterator<YamlValue> {
+        if self.kind_id != 5 {
+            throw __yaml_error("not an array")
+        }
+        for var item in self.items {
+            yield item
+        }
+    }
+
+    /#
+    Whether a table has `key`.
+    @param key  The key.
+    @returns    `true` if present (always `false` for a non-TABLE node).
+    #/
+    fn has(key : string) -> bool {
+        if self.kind_id != 6 {
+            return false
+        }
+        return self.key_index(key) >= 0
+    }
+
+    /#
+    Value of a table key.
+    @param key  The key.
+    @returns    The node.
+    @throws YamlException if not TABLE or the key is absent.
+    #/
+    fn get(key : string) -> YamlValue {
+        if self.kind_id != 6 {
+            throw __yaml_error("not a table")
+        }
+        var idx : int32 = self.key_index(key)
+        if idx < 0 {
+            throw __yaml_error("no key '{key}'")
+        }
+        return self.obj_vals[idx]
+    }
+
+    /#
+    Table keys, in insertion order.
+    @returns The keys. @throws YamlException if not TABLE.
+    #/
+    fn keys() -> array<string> {
+        if self.kind_id != 6 {
+            throw __yaml_error("not a table")
+        }
+        return self.obj_keys
+    }
+
+    // — Mutation (tree construction) —
+
+    /#
+    Appends an element to an array.
+    @param value  The node. @throws YamlException if not ARRAY.
+    #/
+    fn push(value : YamlValue) var {
+        if self.kind_id != 5 {
+            throw __yaml_error("not an array")
+        }
+        self.items.append(value)
+    }
+
+    /#
+    Sets/overwrites a table key.
+    @param key    The key.
+    @param value  The node. @throws YamlException if not TABLE.
+    #/
+    fn set(key : string, value : YamlValue) var {
+        if self.kind_id != 6 {
+            throw __yaml_error("not a table")
+        }
+        var idx : int32 = self.key_index(key)
+        if idx >= 0 {
+            self.obj_vals[idx] = value
+        } else {
+            self.obj_keys.append(key)
+            self.obj_vals.append(value)
+            var count : int32 = self.obj_keys.len()
+            if count > 8 {
+                if self.key_slots.len() == count - 1 {
+                    self.key_slots[key] = count - 1
+                } else {
+                    self.key_slots = {}
+                    var k : int32 = 0
+                    while k < count {
+                        self.key_slots[self.obj_keys[k]] = k
+                        k = k + 1
+                    }
+                }
+            }
+        }
+    }
+    /#
+    Removes a table key and its value; the other keys keep their order.
+    @param key  The key.
+    @returns    `true` if the key was there.
+    @throws YamlException  If this node is not a TABLE.
+    @example
+        var t : encoding.yaml.YamlValue = encoding.yaml.parse("a: 1\nb: 2\n")
+        t.remove("a")  // => true
+        t.remove("a")  // => false
+    @since 1.0
+    #/
+    fn remove(key : string) var -> bool {
+        if self.kind_id != 6 {
+            throw __yaml_error("not a table")
+        }
+        var idx : int32 = self.key_index(key)
+        if idx < 0 {
+            return false
+        }
+        self.obj_keys.remove(idx)
+        self.obj_vals.remove(idx)
+        // The indexes after `idx` moved down: the index of the keys is made again.
+        self.key_slots = {}
+        var count : int32 = self.obj_keys.len()
+        if count > 8 {
+            var k : int32 = 0
+            while k < count {
+                self.key_slots[self.obj_keys[k]] = k
+                k = k + 1
+            }
+        }
+        return true
+    }
+
+    /#
+    Removes the element of an array at `index` and returns it; the elements after it move
+    down by one.
+    @param index  The index.
+    @returns      The node removed.
+    @throws YamlException  If this node is not an ARRAY.
+    @throws OutOfBoundException  If `index` is out of range (as `at`).
+    @since 1.0
+    #/
+    fn remove_at(index : int32) var -> YamlValue {
+        if self.kind_id != 5 {
+            throw __yaml_error("not an array")
+        }
+        var removed : YamlValue = self.items[index]
+        self.items.remove(index)
+        return removed
+    }
+
+    // — Indexers —
+
+    /#
+    The value of a table's key, as `get`: `doc["server"]["port"]`.
+    @param key  The key.
+    @returns    The node itself, not a copy: writing into it changes this tree.
+    @throws YamlException  If this node is not a TABLE, or has no `key`.
+    @since 1.0
+    #/
+    operator [] (key : string) -> YamlValue {
+        return self.get(key)
+    }
+
+    /#
+    The element of an array at `index`, as `at`: `doc["tags"][0]`.
+    @param index  The index.
+    @returns      The node itself, not a copy.
+    @throws YamlException  If this node is not an ARRAY.
+    @throws OutOfBoundException  If `index` is out of range.
+    @since 1.0
+    #/
+    operator [] (index : int32) -> YamlValue {
+        return self.at(index)
+    }
+
+    /#
+    Sets a table's key, as `set`: a key it does not have is added.
+    @param key    The key.
+    @param value  The node.
+    @throws YamlException  If this node is not a TABLE.
+    @example
+        var t : encoding.yaml.YamlValue = encoding.yaml.parse("a: 1")
+        t["a"] = encoding.yaml.yaml_int(2)
+        t["a"].as_int()  // => 2
+    @since 1.0
+    #/
+    operator []= (key : string, value : YamlValue) var {
+        self.set(key, value)
+    }
+
+    /#
+    Replaces the element of an array at `index`.
+    @param index  The index.
+    @param value  The node.
+    @throws YamlException  If this node is not an ARRAY.
+    @throws OutOfBoundException  If `index` is out of range.
+    @since 1.0
+    #/
+    operator []= (index : int32, value : YamlValue) var {
+        if self.kind_id != 5 {
+            throw __yaml_error("not an array")
+        }
+        self.items[index] = value
+    }
+    /#
+    The text of this value, its compact text, as `stringify` writes it: `"{x}"` and `cast<string>(x)` write it.
+    @returns The text.
+    @since 1.0
+    #/
+    operator string () -> string {
+        return stringify(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Factories.
+// ---------------------------------------------------------------------------
+
+/# `null` node. @returns The node. #/
+export fn yaml_null() -> YamlValue {
+    var v : YamlValue = YamlValue()
+    v.kind_id = 0
+    return v
+}
+
+/# Boolean node. @param value The value. @returns The node. #/
+export fn yaml_bool(value : bool) -> YamlValue {
+    var v : YamlValue = YamlValue()
+    v.kind_id = 1
+    v.bool_val = value
+    return v
+}
+
+/# Integer number node. @param value The value. @returns The node. #/
+export fn yaml_int(value : int64) -> YamlValue {
+    var v : YamlValue = YamlValue()
+    v.kind_id = 2
+    v.int_val = value
+    return v
+}
+
+/# Float number node. @param value The value. @returns The node. #/
+export fn yaml_float(value : float64) -> YamlValue {
+    var v : YamlValue = YamlValue()
+    v.kind_id = 3
+    v.float_val = value
+    return v
+}
+
+/# String node. @param value The value. @returns The node. #/
+export fn yaml_string(value : string) -> YamlValue {
+    var v : YamlValue = YamlValue()
+    v.kind_id = 4
+    v.str_val = value
+    return v
+}
+
+/# Empty array node (fill with `push`). @returns The node. #/
+export fn yaml_array() -> YamlValue {
+    var v : YamlValue = YamlValue()
+    v.kind_id = 5
+    return v
+}
+
+/# Empty table node (fill with `set`). @returns The node. #/
+export fn yaml_table() -> YamlValue {
+    var v : YamlValue = YamlValue()
+    v.kind_id = 6
+    v.key_slots = {}
+    return v
+}

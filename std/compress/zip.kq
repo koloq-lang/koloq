@@ -1,0 +1,464 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// compress: zip archives: reading, writing, and the one-call shortcuts.
+module compress
+
+import root
+import encoding.binary
+import fs
+import time
+
+// ---------------------------------------------------------------------------
+// zip. Local file header (0x04034b50), central directory header
+// (0x02014b50), end of central directory record (0x06054b50). See module
+// header for the deliberately minimal subset implemented.
+// ---------------------------------------------------------------------------
+
+const ZIP_LOCAL_SIG : uint32 = 0x0403_4b50
+const ZIP_CENTRAL_SIG : uint32 = 0x0201_4b50
+const ZIP_EOCD_SIG : uint32 = 0x0605_4b50
+// General-purpose flag bit 11, the "language encoding flag": the entry's name is UTF-8.
+const ZIP_FLAG_UTF8 : uint16 = 0x0800
+
+// One parsed/pending zip entry (central-directory-shaped). Not exported: an
+// implementation detail. A `class` (not `struct`): ZipReader/ZipWriter hold
+// `array<_ZipRecord, 0>` fields, and an exported class with such a field
+// requires its element type exported too (same requirement documented in
+// template.kq for `Node`) - so this ends up exported, but it is not part of
+// the module's public API (the guide chapter does not document it).
+class _ZipRecord {
+    var name : string
+    var method : uint16
+    var crc : uint32
+    var comp_size : uint32
+    var uncomp_size : uint32
+    var offset : uint32
+    var dos_date : uint16
+    var dos_time : uint16
+
+    fn init() {
+        self.name = ""
+        self.method = 0
+        self.crc = 0
+        self.comp_size = 0
+        self.uncomp_size = 0
+        self.offset = 0
+        self.dos_date = 0
+        self.dos_time = 0
+    }
+}
+
+/#
+Reads a zip archive.
+@since 1.0
+#/
+export class ZipReader implements root.Closeable {
+    var _buf : array<uint8>
+    var _records : array<_ZipRecord>
+
+    /# Builds an empty reader (use `open`/`from_bytes` to obtain a real one). #/
+    fn init() {
+        self._buf = []
+        self._records = []
+    }
+
+    // Locates the EOCD record and populates self._records from the central
+    // directory it points to.
+    fn _parse() var {
+        var n : int32 = self._buf.len()
+        if n < 22 {
+            throw CompressException()
+        }
+        var pos : int32 = n - 22
+        var found : bool = false
+        while pos >= 0 and not found {
+            var pos_u64 : uint64 = cast<uint64>(pos)
+            var sig : uint32 = encoding.binary.read_u32(self._buf, pos_u64, encoding.binary.Endian.LITTLE)
+            if sig == ZIP_EOCD_SIG {
+                found = true
+            } else {
+                pos = pos - 1
+            }
+        }
+        if not found {
+            throw CompressException()
+        }
+        var count_off : uint64 = cast<uint64>(pos + 10)
+        var count : uint16 = encoding.binary.read_u16(self._buf, count_off, encoding.binary.Endian.LITTLE)
+        var cd_offset_off : uint64 = cast<uint64>(pos + 16)
+        var cd_offset : uint32 = encoding.binary.read_u32(self._buf, cd_offset_off, encoding.binary.Endian.LITTLE)
+        var cursor : uint64 = cast<uint64>(cd_offset)
+        var cnt : int32 = cast<int32>(count)
+        var i : int32 = 0
+        while i < cnt {
+            var sig2 : uint32 = encoding.binary.read_u32(self._buf, cursor, encoding.binary.Endian.LITTLE)
+            if sig2 != ZIP_CENTRAL_SIG {
+                throw CompressException()
+            }
+            var method : uint16 = encoding.binary.read_u16(self._buf, cursor + 10, encoding.binary.Endian.LITTLE)
+            var dos_time : uint16 = encoding.binary.read_u16(self._buf, cursor + 12, encoding.binary.Endian.LITTLE)
+            var dos_date : uint16 = encoding.binary.read_u16(self._buf, cursor + 14, encoding.binary.Endian.LITTLE)
+            var crc : uint32 = encoding.binary.read_u32(self._buf, cursor + 16, encoding.binary.Endian.LITTLE)
+            var comp_size : uint32 = encoding.binary.read_u32(self._buf, cursor + 20, encoding.binary.Endian.LITTLE)
+            var uncomp_size : uint32 = encoding.binary.read_u32(self._buf, cursor + 24, encoding.binary.Endian.LITTLE)
+            var name_len : uint16 = encoding.binary.read_u16(self._buf, cursor + 28, encoding.binary.Endian.LITTLE)
+            var extra_len : uint16 = encoding.binary.read_u16(self._buf, cursor + 30, encoding.binary.Endian.LITTLE)
+            var comment_len : uint16 = encoding.binary.read_u16(self._buf, cursor + 32, encoding.binary.Endian.LITTLE)
+            var local_offset : uint32 = encoding.binary.read_u32(self._buf, cursor + 42, encoding.binary.Endian.LITTLE)
+            var name_start : uint64 = cursor + 46
+            var name_len_u64 : uint64 = cast<uint64>(name_len)
+            var name_bytes : array<uint8> = _slice(self._buf, name_start, name_len_u64)
+
+            var rec : _ZipRecord = _ZipRecord()
+            // A UTF-8 name, flag bit 11 set or not: Info-ZIP's zip and macOS write UTF-8
+            // without it. Latin-1 when the bytes are not valid UTF-8 (a CP437 name).
+            rec.name = _name_text(name_bytes)
+            rec.method = method
+            rec.dos_time = dos_time
+            rec.dos_date = dos_date
+            rec.crc = crc
+            rec.comp_size = comp_size
+            rec.uncomp_size = uncomp_size
+            rec.offset = local_offset
+            self._records.append(rec)
+
+            cursor = name_start + cast<uint64>(name_len) + cast<uint64>(extra_len) + cast<uint64>(comment_len)
+            i = i + 1
+        }
+    }
+
+    /#
+    Opens a zip archive from a file.
+    @param path  Path of the `.zip` archive.
+    @returns     The reader.
+    @throws CompressException  If the archive is missing or corrupt.
+    #/
+    static fn open(path : string) -> ZipReader {
+        if not fs.exists(path) {
+            throw CompressException()
+        }
+        var data : array<uint8> = __compress_read_file(path)
+        var r : ZipReader = ZipReader()
+        r._buf = data
+        r._parse()
+        return r
+    }
+
+    /#
+    Opens a zip archive from an in-memory buffer.
+    @param data  The archive's bytes.
+    @returns     The reader.
+    @throws CompressException  If the archive is corrupt.
+    #/
+    static fn from_bytes(data : array<uint8>) -> ZipReader {
+        var r : ZipReader = ZipReader()
+        r._buf = data
+        r._parse()
+        return r
+    }
+
+    /#
+    Lists the archive's entries.
+    @returns  The entries, in central-directory order.
+    #/
+    fn entries() -> array<struct ArchiveEntry> {
+        var out : array<struct ArchiveEntry> = []
+        var i : int32 = 0
+        var n : int32 = self._records.len()
+        while i < n {
+            var rec : _ZipRecord = self._records[i]
+            var e_size : int64 = cast<int64>(rec.uncomp_size)
+            var e_is_dir : bool = rec.name.ends_with("/")
+            var e_modified : time.WallTime = _from_dos(rec.dos_date, rec.dos_time)
+            out.append({ name: rec.name, size: e_size, is_dir: e_is_dir, modified: e_modified })
+            i = i + 1
+        }
+        return out
+    }
+
+    /#
+    Reads (decompresses) an entry's content by name.
+    @param name  The entry's name.
+    @returns     The decompressed bytes.
+    @throws CompressException  If the entry is missing, the local header is
+                               inconsistent, or the data is corrupt (CRC
+                               mismatch).
+    #/
+    fn read(name : string) -> array<uint8> {
+        var i : int32 = 0
+        var n : int32 = self._records.len()
+        var found_idx : int32 = -1
+        while i < n {
+            var rec : _ZipRecord = self._records[i]
+            if rec.name == name {
+                found_idx = i
+            }
+            i = i + 1
+        }
+        if found_idx < 0 {
+            throw CompressException()
+        }
+        var rec2 : _ZipRecord = self._records[found_idx]
+        if rec2.uncomp_size == 0 {
+            return []
+        }
+        var offset_u64 : uint64 = cast<uint64>(rec2.offset)
+        var lsig : uint32 = encoding.binary.read_u32(self._buf, offset_u64, encoding.binary.Endian.LITTLE)
+        if lsig != ZIP_LOCAL_SIG {
+            throw CompressException()
+        }
+        var lname_off : uint64 = offset_u64 + 26
+        var lname_len : uint16 = encoding.binary.read_u16(self._buf, lname_off, encoding.binary.Endian.LITTLE)
+        var lextra_off : uint64 = offset_u64 + 28
+        var lextra_len : uint16 = encoding.binary.read_u16(self._buf, lextra_off, encoding.binary.Endian.LITTLE)
+        var lname_len_u64 : uint64 = cast<uint64>(lname_len)
+        var lextra_len_u64 : uint64 = cast<uint64>(lextra_len)
+        var data_start : uint64 = offset_u64 + 30 + lname_len_u64 + lextra_len_u64
+        var comp_size_u64 : uint64 = cast<uint64>(rec2.comp_size)
+        var comp : array<uint8> = _slice(self._buf, data_start, comp_size_u64)
+        var raw : array<uint8> = comp
+        if rec2.method != 0 {
+            if rec2.method == 8 {
+                raw = __compress_inflate(comp)
+                if raw.len() == 0 {
+                    throw CompressException()
+                }
+            } else {
+                throw CompressException()
+            }
+        }
+        var raw_len_u32 : uint32 = cast<uint32>(raw.len())
+        if raw_len_u32 != rec2.uncomp_size {
+            throw CompressException()
+        }
+        if _crc32(raw) != rec2.crc {
+            throw CompressException()
+        }
+        return raw
+    }
+
+    /# Closes the archive (no-op: nothing is held open). #/
+    fn close() {
+    }
+}
+
+/#
+Writes a zip archive.
+@since 1.0
+#/
+export class ZipWriter implements root.Closeable {
+    var _path : string
+    var _buf : encoding.binary.BinaryWriter
+    var _records : array<_ZipRecord>
+    var _closed : bool
+
+    /# Builds an unset writer (use `create` to obtain a real one). #/
+    fn init() {
+        self._path = ""
+        self._records = []
+        self._closed = false
+    }
+
+    fn _write_local_header(rec : _ZipRecord, name_bytes : array<uint8>) var {
+        var version_needed : uint16 = 20
+        var zero16 : uint16 = 0
+        var name_len : uint16 = cast<uint16>(name_bytes.len())
+        self._buf.put_u32(ZIP_LOCAL_SIG)
+        self._buf.put_u16(version_needed)
+        self._buf.put_u16(ZIP_FLAG_UTF8)
+        self._buf.put_u16(rec.method)
+        self._buf.put_u16(rec.dos_time)
+        self._buf.put_u16(rec.dos_date)
+        self._buf.put_u32(rec.crc)
+        self._buf.put_u32(rec.comp_size)
+        self._buf.put_u32(rec.uncomp_size)
+        self._buf.put_u16(name_len)
+        self._buf.put_u16(zero16)
+        self._buf.put_bytes(name_bytes)
+    }
+
+    fn _write_central_header(rec : _ZipRecord) var {
+        var name_bytes : array<uint8> = rec.name.encode_utf8()
+        // Made by Unix (3, high byte), spec 2.0: unzip then takes the name's bytes as
+        // they are (for MS-DOS, 0, it converts them from CP437 and garbles UTF-8), and
+        // the external attributes as a Unix mode, a regular file 0644.
+        var version_made_by : uint16 = 0x0314
+        var version_needed : uint16 = 20
+        var zero16 : uint16 = 0
+        var unix_mode : uint32 = 0x81A4_0000
+        var name_len : uint16 = cast<uint16>(name_bytes.len())
+        self._buf.put_u32(ZIP_CENTRAL_SIG)
+        self._buf.put_u16(version_made_by)
+        self._buf.put_u16(version_needed)
+        self._buf.put_u16(ZIP_FLAG_UTF8)
+        self._buf.put_u16(rec.method)
+        self._buf.put_u16(rec.dos_time)
+        self._buf.put_u16(rec.dos_date)
+        self._buf.put_u32(rec.crc)
+        self._buf.put_u32(rec.comp_size)
+        self._buf.put_u32(rec.uncomp_size)
+        self._buf.put_u16(name_len)
+        self._buf.put_u16(zero16)
+        self._buf.put_u16(zero16)
+        self._buf.put_u16(zero16)
+        self._buf.put_u16(zero16)
+        self._buf.put_u32(unix_mode)
+        self._buf.put_u32(rec.offset)
+        self._buf.put_bytes(name_bytes)
+    }
+
+    /#
+    Creates a zip archive on disk.
+    @param path  Path of the archive to create.
+    @returns     The writer.
+    #/
+    static fn create(path : string) -> ZipWriter {
+        var w : ZipWriter = ZipWriter()
+        w._path = path
+        w._buf = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        return w
+    }
+
+    /#
+    Adds an entry from in-memory bytes.
+    @param name      The entry's name within the archive, written in UTF-8.
+    @param data      The entry's content.
+    @param level     Level 0-9; `0` (`Level.NONE`) stores without compression.
+    @param modified  The entry's modification time, in seconds since the Unix epoch (UTC);
+                     `-1`, the default, takes the current time. A fixed time makes the
+                     archive the same bytes at every build (zip dates start in 1980).
+    @throws CompressException  If the writer is already closed or `level` is
+                               out of range.
+    #/
+    fn add(name : string, data : array<uint8>, level : int32 = 6, modified : int64 = -1) var {
+        if self._closed {
+            throw CompressException()
+        }
+        _check_level(level)
+        var name_bytes : array<uint8> = name.encode_utf8()
+        var when : time.WallTime = _modified_time(modified)
+        var rec : _ZipRecord = _ZipRecord()
+        rec.name = name
+        rec.offset = cast<uint32>(self._buf.len())
+        rec.dos_date = _dos_date(when)
+        rec.dos_time = _dos_time(when)
+        rec.crc = _crc32(data)
+        rec.uncomp_size = cast<uint32>(data.len())
+        var comp_data : array<uint8> = data
+        if level == 0 {
+            rec.method = 0
+        } else {
+            rec.method = 8
+            comp_data = deflate_compress(data, level)
+        }
+        rec.comp_size = cast<uint32>(comp_data.len())
+        self._write_local_header(rec, name_bytes)
+        self._buf.put_bytes(comp_data)
+        self._records.append(rec)
+    }
+
+    /#
+    Adds a file from disk as an entry.
+    @param name      The entry's name within the archive.
+    @param path      Path of the source file.
+    @param modified  The entry's modification time, as in `add`; `-1`, the default, takes
+                     the current time.
+    @throws CompressException  If the source file is missing/unreadable or
+                               the writer is already closed.
+    #/
+    fn add_file(name : string, path : string, modified : int64 = -1) var {
+        if not fs.exists(path) {
+            throw CompressException()
+        }
+        var data : array<uint8> = __compress_read_file(path)
+        self.add(name, data, 6, modified)
+    }
+
+    /# Finalizes (writes the central directory) and closes the archive.
+    @throws CompressException  If the write to disk fails. #/
+    fn close() var {
+        if self._closed {
+            return
+        }
+        var cd_start : uint32 = cast<uint32>(self._buf.len())
+        var i : int32 = 0
+        var n : int32 = self._records.len()
+        while i < n {
+            var rec : _ZipRecord = self._records[i]
+            self._write_central_header(rec)
+            i = i + 1
+        }
+        var cd_size : uint32 = cast<uint32>(self._buf.len()) - cd_start
+        var zero16 : uint16 = 0
+        var count16 : uint16 = cast<uint16>(n)
+        self._buf.put_u32(ZIP_EOCD_SIG)
+        self._buf.put_u16(zero16)
+        self._buf.put_u16(zero16)
+        self._buf.put_u16(count16)
+        self._buf.put_u16(count16)
+        self._buf.put_u32(cd_size)
+        self._buf.put_u32(cd_start)
+        self._buf.put_u16(zero16)
+        var ok : bool = __compress_write_file(self._path, self._buf.bytes())
+        self._closed = true
+        if not ok {
+            throw CompressException()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One-call zip shortcuts.
+// ---------------------------------------------------------------------------
+
+/#
+Extracts every entry of a zip archive into a destination directory. Entry
+paths are recreated under `dest_dir` (creating subdirectories as needed).
+@param path      Path of the `.zip` archive.
+@param dest_dir  Destination directory (created if missing).
+@throws CompressException  If the archive is missing/corrupt or a write fails.
+#/
+export fn zip_extract_all(path : string, dest_dir : string) {
+    var zr : ZipReader = ZipReader.open(path)
+    fs.mkdir_all(dest_dir)
+    var found_entries : array<struct ArchiveEntry> = zr.entries()
+    var i : int32 = 0
+    var n : int32 = found_entries.len()
+    while i < n {
+        var e : struct ArchiveEntry = found_entries[i]
+        if not e.is_dir {
+            var dir_part : string = _dirname(e.name)
+            if dir_part.len() > 0 {
+                fs.mkdir_all(dest_dir.join(dir_part))
+            }
+            var full_path : string = dest_dir.join(e.name)
+            var content : array<uint8> = zr.read(e.name)
+            var ok : bool = __compress_write_file(full_path, content)
+            if not ok {
+                throw CompressException()
+            }
+        }
+        i = i + 1
+    }
+    zr.close()
+}
+
+/#
+Creates a zip archive from a list of files on disk (DEFLATE, default level).
+Each file is added under its base name.
+@param dest_path  Path of the `.zip` archive to create.
+@param files      Paths of the source files to include.
+@throws CompressException  If a file is missing or a write fails.
+#/
+export fn zip_create(dest_path : string, files : array<string>) {
+    var zw : ZipWriter = ZipWriter.create(dest_path)
+    var i : int32 = 0
+    var n : int32 = files.len()
+    while i < n {
+        var p : string = files[i]
+        var base : string = _basename(p)
+        zw.add_file(base, p)
+        i = i + 1
+    }
+    zw.close()
+}

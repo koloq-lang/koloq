@@ -1,0 +1,430 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Pseudo-random number generation (non-cryptographic).
+
+Two API levels:
+  - `Rng`: a seeded generator whose state lives in the object, giving reproducible
+    and independent sequences. Its PRNG is pure Koloq (SplitMix64).
+  - Module-level convenience functions (`seed`, `rand_int`, ...): built on a single
+    global generator held by the VM (natives `random_seed`/`random_next`), seeded
+    from the clock at first use and re-seedable via `seed`.
+
+Not suitable for cryptographic use (see the future `crypto` module).
+@since 1.0
+#/
+module random
+
+// RandomException derives from root.Exception; needs the lib search path (-l).
+#require(library="base.kqs")
+import root
+import math
+
+// ---------------------------------------------------------------------------
+// Global PRNG natives (state lives in the VM). They only back the convenience
+// functions below; `Rng` uses its own pure-Koloq state.
+// ---------------------------------------------------------------------------
+#native(function="random_seed", id=0x0801)
+fn random_seed(value : uint64)
+
+#native(function="random_next", id=0x0802)
+fn random_next() -> uint64
+
+// SplitMix64 constants (shared by Rng and any pure-Koloq mixing).
+export const GAMMA  : uint64 = 0x9E37_79B9_7F4A_7C15
+export const MIX1   : uint64 = 0xBF58_476D_1CE4_E5B9
+export const MIX2   : uint64 = 0x94D0_49BB_1331_11EB
+
+// 2^53, used to map a 53-bit mantissa to a float64 in [0, 1).
+export const TWO_POW_53 : float64 = 9007199254740992.0
+
+/#
+Random-generation error: invalid range (`lo >= hi`), non-positive standard
+deviation, or inconsistent weighting.
+@since 1.0
+#/
+export class RandomException extends root.Exception {
+    /# Builds the random exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Koloq SplitMix64 mixing of one state word into a random word.
+// Kept as a free helper so both Rng and (potentially) other code can reuse it.
+// ---------------------------------------------------------------------------
+fn __splitmix64_next(state : uint64) -> uint64 {
+    var z : uint64 = state
+    var s1 : uint64 = z >> 30
+    var s2 : uint64 = z ^ s1
+    s2 *= MIX1
+    var s3 : uint64 = s2 >> 27
+    var s4 : uint64 = s2 ^ s3
+    s4 *= MIX2
+    var s5 : uint64 = s4 >> 31
+    return s4 ^ s5
+}
+
+// Map a raw uint64 word to a float64 in [0.0, 1.0) using its top 53 bits.
+fn __word_to_unit(word : uint64) -> float64 {
+    var top : uint64 = word >> 11
+    // top is at most 2^53-1, so it fits in a positive int64; use int64 as
+    // intermediate to obtain a numeric (not bitwise) conversion to float64.
+    var itop : int64 = cast<int64>(top)
+    var f : float64 = cast<float64>(itop)
+    return f / TWO_POW_53
+}
+
+// Map a raw uint64 word to an integer in [lo, hi) (assumes lo < hi).
+fn __word_to_range(word : uint64, lo : int64, hi : int64) -> int64 {
+    var span : int64 = hi - lo
+    var uspan : uint64 = cast<uint64>(span)
+    var m : uint64 = word % uspan
+    return lo + cast<int64>(m)
+}
+
+/#
+Seeded pseudo-random generator (reproducible and independent sequence, pure-Koloq
+PRNG). Its state lives in the object; it does not use the global native state.
+@since 1.0
+#/
+export class Rng {
+
+    var state : uint64
+
+    /# Creates a generator seeded from the global generator (clock-derived). #/
+    fn init() {
+        // Draw a seed from the global generator so two default Rng instances
+        // differ; the sequence itself is then fully owned by this object.
+        self.state = random_next()
+    }
+
+    /#
+    Creates a generator with an explicit seed (reproducible sequence).
+    @param seed  The seed.
+    @returns     A deterministic generator.
+    #/
+    static fn with_seed(seed : uint64) -> Rng {
+        var r : Rng = Rng()
+        r.state = seed
+        return r
+    }
+
+    /#
+    Next raw pseudo-random word.
+    @returns  A uniform `uint64`.
+    #/
+    fn next_u64() var -> uint64 {
+        self.state = self.state + GAMMA
+        return __splitmix64_next(self.state)
+    }
+
+    /#
+    Uniform integer in `[lo, hi)`.
+    @param lo  Lower bound (inclusive).
+    @param hi  Upper bound (exclusive).
+    @returns   An integer in the range.
+    @throws RandomException  If `lo >= hi`.
+    #/
+    fn int_range(lo : int64, hi : int64) var -> int64 {
+        if lo >= hi {
+            throw RandomException()
+        }
+        var word : uint64 = self.next_u64()
+        return __word_to_range(word, lo, hi)
+    }
+
+    /#
+    Uniform float in `[0.0, 1.0)`.
+    (Named `next_float`: `float` is a reserved keyword.)
+    @returns  A float in the range.
+    #/
+    fn next_float() var -> float64 {
+        var word : uint64 = self.next_u64()
+        return __word_to_unit(word)
+    }
+
+    /#
+    Random boolean (probability 0.5).
+    (Named `next_bool`: `bool` is a reserved keyword.)
+    @returns  `true` or `false`.
+    #/
+    fn next_bool() var -> bool {
+        var word : uint64 = self.next_u64()
+        var bit : uint64 = word >> 63
+        return bit == 1
+    }
+
+    /#
+    Float following a **normal (gaussian)** distribution (Box–Muller transform).
+    @param mean    Mean of the distribution.
+    @param stddev  Standard deviation (must be > 0).
+    @returns       A float drawn from N(mean, stddev²).
+    @throws RandomException  If `stddev <= 0`.
+    #/
+    fn gaussian(mean : float64, stddev : float64) var -> float64 {
+        if stddev <= 0.0 {
+            throw RandomException()
+        }
+        // Box–Muller: two uniforms in (0,1] -> one standard normal.
+        var u1 : float64 = self.next_float()
+        // Guard against ln(0): remap 0 to the smallest positive unit.
+        if u1 <= 0.0 {
+            u1 = 1.0 / TWO_POW_53
+        }
+        var u2 : float64 = self.next_float()
+        var ln_u1 : float64 = u1.ln()
+        var inner : float64 = 0.0 - 2.0 * ln_u1
+        var radius : float64 = inner.sqrt()
+        var angle : float64 = math.TAU * u2
+        var ca : float64 = angle.cos()
+        var z0 : float64 = radius * ca
+        return mean + stddev * z0
+    }
+
+    /#
+    Element chosen uniformly from `items` (this generator's reproducible
+    sequence).
+    @param items  The array to pick from.
+    @returns      An element of the array.
+    @throws OutOfBoundException  If the array is empty.
+    #/
+    fn choice<T>(items : array<T>) var -> T {
+        var n : int32 = items.len()
+        if n <= 0 {
+            throw root.OutOfBoundException()
+        }
+        var idx : int64 = self.int_range(0, cast<int64>(n))
+        return items[cast<int32>(idx)]
+    }
+
+    /#
+    Element chosen with a probability proportional to its weight (this
+    generator's reproducible sequence).
+    @param items    The array to pick from.
+    @param weights  Positive weights, same length as `items`.
+    @returns        An element.
+    @throws RandomException  If lengths differ or the weight sum is <= 0.
+    @throws OutOfBoundException  If the array is empty.
+    #/
+    fn choice_weighted<T>(items : array<T>, weights : array<float64>) var -> T {
+        var n : int32 = items.len()
+        if n <= 0 {
+            throw root.OutOfBoundException()
+        }
+        if weights.len() != n {
+            throw RandomException()
+        }
+        var total : float64 = 0.0
+        var i : int32 = 0
+        while i < n {
+            var w : float64 = weights[i]
+            if w < 0.0 {
+                throw RandomException()
+            }
+            total = total + w
+            i = i + 1
+        }
+        if total <= 0.0 {
+            throw RandomException()
+        }
+        // Draw a threshold in [0, total) and walk the cumulative weights.
+        var threshold : float64 = self.next_float() * total
+        var cumulative : float64 = 0.0
+        i = 0
+        while i < n {
+            cumulative = cumulative + weights[i]
+            if threshold < cumulative {
+                return items[i]
+            }
+            i = i + 1
+        }
+        // Floating-point round-off may leave threshold == total; return the last.
+        return items[n - 1]
+    }
+
+    /#
+    Shuffle `items` **in place** (this generator's reproducible sequence,
+    Fisher–Yates).
+    @param items  The dynamic array to shuffle.
+    #/
+    fn shuffle<T>(var items : array<T>) var {
+        var i : int32 = items.len() - 1
+        // Fisher–Yates: from the end, swap each element with a random earlier one.
+        while i > 0 {
+            var j : int64 = self.int_range(0, cast<int64>(i + 1))
+            var jj : int32 = cast<int32>(j)
+            var tmp : T = items[i]
+            items[i] = items[jj]
+            items[jj] = tmp
+            i = i - 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Convenience functions on the global generator.
+// ---------------------------------------------------------------------------
+
+/#
+Sets the global generator's seed (makes the global sequence reproducible).
+@param value  The seed.
+#/
+export fn seed(value : uint64) {
+    random_seed(value)
+}
+
+/#
+Uniform integer in `[lo, hi)` (global generator).
+@param lo  Lower bound (inclusive).
+@param hi  Upper bound (exclusive).
+@returns   An integer in the range.
+@throws RandomException  If `lo >= hi`.
+#/
+export fn rand_int(lo : int64, hi : int64) -> int64 {
+    if lo >= hi {
+        throw RandomException()
+    }
+    var word : uint64 = random_next()
+    return __word_to_range(word, lo, hi)
+}
+
+/#
+Uniform float in `[0.0, 1.0)` (global generator).
+@returns  A float.
+#/
+export fn rand_float() -> float64 {
+    var word : uint64 = random_next()
+    return __word_to_unit(word)
+}
+
+/#
+Random boolean (global generator).
+@returns  `true` or `false`.
+#/
+export fn rand_bool() -> bool {
+    var word : uint64 = random_next()
+    var bit : uint64 = word >> 63
+    return bit == 1
+}
+
+/#
+Float following a normal (gaussian) distribution, global generator.
+@param mean    Mean.
+@param stddev  Standard deviation (> 0).
+@returns       A float drawn from N(mean, stddev²).
+@throws RandomException  If `stddev <= 0`.
+#/
+export fn rand_gaussian(mean : float64, stddev : float64) -> float64 {
+    if stddev <= 0.0 {
+        throw RandomException()
+    }
+    var u1 : float64 = rand_float()
+    if u1 <= 0.0 {
+        u1 = 1.0 / TWO_POW_53
+    }
+    var u2 : float64 = rand_float()
+    var ln_u1 : float64 = u1.ln()
+    var inner : float64 = 0.0 - 2.0 * ln_u1
+    var radius : float64 = inner.sqrt()
+    var angle : float64 = math.TAU * u2
+    var ca : float64 = angle.cos()
+    var z0 : float64 = radius * ca
+    return mean + stddev * z0
+}
+
+// ---------------------------------------------------------------------------
+// Choice / shuffle on the global generator (`array` extensions).
+//
+// These operate on the global native generator (`random_next`) for ergonomics;
+// `Rng` offers the reproducible/independent equivalents as generic methods
+// (`choice<T>`, `choice_weighted<T>`, `shuffle<T>`), usable from any module:
+// both forms are instantiated for the caller (their source is re-parsed at import).
+// Mutation through the receiver is legal
+// because the `shuffle` receiver is declared `var`.
+// ---------------------------------------------------------------------------
+
+/# Uniform / weighted choice on any array (global generator). #/
+export extension<a : A isfrom array<T>> {
+
+    /#
+    Element chosen uniformly (global generator).
+    @returns  An element of the array.
+    @throws OutOfBoundException  If the array is empty.
+    #/
+    fn choice() -> T {
+        var n : int32 = a.len()
+        if n <= 0 {
+            throw root.OutOfBoundException()
+        }
+        var idx : int64 = random.rand_int(0, cast<int64>(n))
+        return a[cast<int32>(idx)]
+    }
+
+    /#
+    Element chosen with a probability proportional to its weight (global
+    generator).
+    @param weights  Positive weights, same length as the array.
+    @returns        An element.
+    @throws RandomException  If lengths differ or the weight sum is <= 0.
+    @throws OutOfBoundException  If the array is empty.
+    #/
+    fn choice_weighted(weights : array<float64>) -> T {
+        var n : int32 = a.len()
+        if n <= 0 {
+            throw root.OutOfBoundException()
+        }
+        if weights.len() != n {
+            throw random.RandomException()
+        }
+        var total : float64 = 0.0
+        var i : int32 = 0
+        while i < n {
+            var w : float64 = weights[i]
+            if w < 0.0 {
+                throw random.RandomException()
+            }
+            total = total + w
+            i = i + 1
+        }
+        if total <= 0.0 {
+            throw random.RandomException()
+        }
+        // Draw a threshold in [0, total) and walk the cumulative weights.
+        var threshold : float64 = random.rand_float() * total
+        var cumulative : float64 = 0.0
+        i = 0
+        while i < n {
+            cumulative = cumulative + weights[i]
+            if threshold < cumulative {
+                return a[i]
+            }
+            i = i + 1
+        }
+        // Floating-point round-off may leave threshold == total; return the last.
+        return a[n - 1]
+    }
+
+}
+
+/# In-place shuffle on a dynamic array (global generator). #/
+export extension<a : A isfrom array<T,0>> {
+
+    /#
+    Shuffle the array **in place** (global generator, Fisher–Yates).
+    #/
+    fn shuffle() var {
+        var i : int32 = a.len() - 1
+        // Fisher–Yates: from the end, swap each element with a random earlier one.
+        while i > 0 {
+            var j : int64 = random.rand_int(0, cast<int64>(i + 1))
+            var jj : int32 = cast<int32>(j)
+            var tmp : T = a[i]
+            a[i] = a[jj]
+            a[jj] = tmp
+            i = i - 1
+        }
+    }
+
+}

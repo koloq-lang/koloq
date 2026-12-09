@@ -1,0 +1,167 @@
+/*
+ * Access tokens between an identity service and an API (crypto.jwt)
+ *
+ * The identity service signs access tokens with its private key and publishes
+ * its public keys as a JWK set. The API reads that set once, then checks every
+ * request's `Authorization: Bearer` token: signature, issuer, audience, expiry,
+ * type and scopes, and answers 200, 401 or 403 the way RFC 6750 asks.
+ *
+ * Then the service rotates its key: the API takes the new set, accepts the
+ * tokens of the new key and keeps the old ones until they expire.
+ *
+ * Both run in one program here; in a real system the set travels over HTTPS
+ * (the issuer's jwks_uri) and the token in a request header. The keys are
+ * fixed (Ed25519 signatures are deterministic) and the API's clock is set to a
+ * fixed instant, so the output is the same on every run.
+ */
+
+program crypto_jwt_demo
+
+import io
+import crypto.jwt
+import encoding.json
+
+const ISSUER : string = "https://id.example.com"
+const AUDIENCE : string = "https://api.example.com"
+// The API's clock, fixed for a reproducible run: 2027-01-15 09:00:00 UTC.
+const NOW : int64 = 1800003600
+
+// ---------------------------------------------------------------------------
+// The identity service
+// ---------------------------------------------------------------------------
+
+class IdentityService {
+    var keys : array<crypto.jwt.Jwk>
+    var current : int32
+
+    fn init(first : crypto.jwt.Jwk) {
+        self.keys = [first]
+        self.current = 0
+    }
+
+    // What the service publishes at its jwks_uri: the public keys only.
+    fn jwks() -> string {
+        var set : crypto.jwt.JwkSet = crypto.jwt.JwkSet()
+        for var k in self.keys {
+            set.add(k)
+        }
+        return encoding.json.stringify(set.to_json(false))
+    }
+
+    // A new signing key; the old one stays published for its tokens.
+    fn rotate(next : crypto.jwt.Jwk) var {
+        self.keys.append(next)
+        self.current = self.keys.len() - 1
+    }
+
+    // An access token (RFC 9068) for `user`, valid `minutes` from `issued`.
+    fn issue(user : string, scopes : string, audience : string, issued : int64, minutes : int64) -> string {
+        var claims : encoding.json.JsonValue = encoding.json.json_object()
+        claims.set("iss", encoding.json.json_string(ISSUER))
+        claims.set("sub", encoding.json.json_string(user))
+        claims.set("aud", encoding.json.json_string(audience))
+        claims.set("iat", encoding.json.json_int(issued))
+        claims.set("exp", encoding.json.json_int(issued + minutes * 60))
+        claims.set("scope", encoding.json.json_string(scopes))
+        var header : encoding.json.JsonValue = encoding.json.json_object()
+        header.set("typ", encoding.json.json_string("at+jwt"))
+        return crypto.jwt.sign_with_header(encoding.json.stringify(claims).bytes(),
+            self.keys[self.current], crypto.jwt.JwsAlgorithm.EdDSA, header)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The API
+// ---------------------------------------------------------------------------
+
+class Api {
+    var keys : crypto.jwt.JwkSet
+    var rules : crypto.jwt.JwtRules
+
+    fn init(jwks : string) {
+        self.keys = crypto.jwt.JwkSet.parse(jwks)
+        self.rules = crypto.jwt.JwtRules(ISSUER, AUDIENCE,
+            [crypto.jwt.JwsAlgorithm.EdDSA, crypto.jwt.JwsAlgorithm.ES256])
+        self.rules.require_type("at+jwt")
+        self.rules.set_time(NOW)
+    }
+
+    // The issuer published a new set (a key rotation).
+    fn reload(jwks : string) var {
+        self.keys = crypto.jwt.JwkSet.parse(jwks)
+    }
+
+    // The answer to a request needing `scope`, given its Authorization header.
+    fn handle(authorization : string, scope : string) -> string {
+        if not authorization.starts_with("Bearer ") {
+            return "401 WWW-Authenticate: Bearer"
+        }
+        var token : string = authorization.substring(7, authorization.len())
+        try {
+            var jwt : crypto.jwt.Jwt = crypto.jwt.decode_and_verify(token, self.keys, self.rules)
+            if not jwt.has_scope(scope) {
+                return "403 insufficient_scope (needs " + scope + ")"
+            }
+            return "200 for " + jwt.subject() + ", key " + jwt.key_id()
+        } catch (e : crypto.jwt.JwtException) {
+            return "401 invalid_token (" + e.message + ")"
+        }
+    }
+}
+
+fn request(api : Api, what : string, authorization : string, scope : string) {
+    io.println("  " + what.pad_right(44) + " -> " + api.handle(authorization, scope))
+}
+
+fn main() {
+    // The service's first key (RFC 8037's Ed25519 example key), and its kid.
+    var first : crypto.jwt.Jwk = crypto.jwt.Jwk.parse(
+        "{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"2026-11\"," +
+        "\"d\":\"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A\"," +
+        "\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}}")
+    var service : IdentityService = IdentityService(first)
+
+    io.println("=== The identity service publishes its keys ===")
+    io.println(service.jwks())
+    io.println("thumbprint of key 2026-11: " + first.thumbprint())
+
+    io.println("")
+    io.println("=== Alice signs in: an access token ===")
+    var alice : string = service.issue("alice", "orders:read profile", AUDIENCE, NOW - 60, 15)
+    io.println(alice)
+    var claims : encoding.json.JsonValue = crypto.jwt.decode_unverified(alice)
+    io.println("its claims (read without checking, for a log): " + encoding.json.stringify(claims))
+
+    io.println("")
+    io.println("=== The API checks each request ===")
+    var api : Api = Api(service.jwks())
+    request(api, "GET /orders, Alice's token", "Bearer " + alice, "orders:read")
+    request(api, "POST /orders, Alice's token", "Bearer " + alice, "orders:write")
+    request(api, "GET /orders, no token", "", "orders:read")
+    var old : string = service.issue("alice", "orders:read", AUDIENCE, NOW - 3600, 15)
+    request(api, "a token that expired 45 minutes ago", "Bearer " + old, "orders:read")
+    var other : string = service.issue("alice", "orders:read", "https://billing.example.com", NOW - 60, 15)
+    request(api, "a token for another service", "Bearer " + other, "orders:read")
+    var parts : array<string> = alice.split(".")
+    var forged_claims : string = encoding.json.stringify(claims).replace("alice", "mallory")
+    var forged : string = parts[0] + "." + crypto.jwt.sign(forged_claims.bytes(), first, crypto.jwt.JwsAlgorithm.EdDSA).split(".")[1] + "." + parts[2]
+    request(api, "Alice's signature on Mallory's claims", "Bearer " + forged, "orders:read")
+    var stranger : crypto.jwt.Jwk = crypto.jwt.Jwk.parse(
+        "{{\"kty\":\"oct\",\"kid\":\"2026-11\",\"k\":\"bWFsbG9yeSdzIG93biBzZWNyZXQsIHRoaXJ0eS10d28gYnl0ZXM\"}}")
+    var hs : encoding.json.JsonValue = encoding.json.json_object()
+    hs.set("typ", encoding.json.json_string("at+jwt"))
+    var own : string = crypto.jwt.sign_with_header(encoding.json.stringify(claims).bytes(), stranger, crypto.jwt.JwsAlgorithm.HS256, hs)
+    request(api, "a token signed with Mallory's own secret", "Bearer " + own, "orders:read")
+
+    io.println("")
+    io.println("=== Key rotation ===")
+    // The new key, from a fixed 32-byte seed (a real service: crypto.sign.ed25519_keypair()).
+    var second : crypto.jwt.Jwk = crypto.jwt.Jwk.from_ed25519("a fixed seed for the demo, 32 B.".bytes(), "2027-01")
+    service.rotate(second)
+    var bob : string = service.issue("bob", "orders:read", AUDIENCE, NOW - 60, 15)
+    request(api, "Bob's token (new key), before the reload", "Bearer " + bob, "orders:read")
+    api.reload(service.jwks())
+    io.println("  the API reloads the set: " + api.keys.len().to_string() + " keys")
+    request(api, "Bob's token (new key)", "Bearer " + bob, "orders:read")
+    request(api, "Alice's token (old key, not expired)", "Bearer " + alice, "orders:read")
+}

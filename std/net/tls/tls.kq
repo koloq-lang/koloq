@@ -1,0 +1,1274 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Transport Layer Security (TLS 1.2 / 1.3) for Koloq: reusable security contexts
+(`TlsContext`), encrypted client sockets (`TlsSocket`), a TLS listener
+(`TlsServerSocket`), SNI, ALPN, and the peer's X.509 certificate (a `crypto.x509.Certificate`).
+Explicit import: `import net.tls`.
+
+The TLS engine is delegated to the VM's native subsystem, over OpenSSL, which
+also does the X.509 introspection. See
+`vm/src/native/tls_natives.c`. The `TLS_*` natives never
+throw: they return a sentinel (`-1` / `false` / empty array) on failure and the
+wrappers below turn that into a `Tls*Exception`, exactly like `net.socket`.
+
+Design choices, and the reason for each (the guide chapter
+doc/lang/guide/104-net.tls.md shows the module in use):
+- `TlsSocket.connect` is provided as three overloads rather than one function
+  with a `context = null` default: Koloq has no `null` for a class reference
+  (`nil` is pointer-only) and a default must be a literal/const expression.
+- `TlsContext` does not carry `set_alpn`/verify state as public fields; it
+  exposes `native_id()` / `server_side()` for `TlsSocket` to read (a class
+  cannot see another class's `private` members).
+- `TlsServerSocket.local_addr()` returns the host passed to `bind`/`listen_on` with
+  the port the listener really has (`getsockname()`): an ephemeral (`:0`) bind reports
+  the port the system picked.
+- Text framing (`send_string`/`recv_string`, the stream reader and writer) is UTF-8,
+  as in `net.socket` (documented there).
+- A session over a non-blocking socket (`net.socket.Socket.set_blocking(false)`, read at
+  each call: TeamHub switches a socket to blocking for a large send) never waits and takes
+  no worker thread: `handshake_step`, `send`, `recv` and `recv_string` answer at once, and
+  one that would have waited says it through `would_block()`, `wants_read()` and
+  `wants_write()` -- never through an exception. `recv_string` keeps the bytes of a
+  character a read cut for the next call, in the native session (a socket's `recv_string`
+  has no session to keep them in, so `net.socket` refuses it instead). `recv_exact`, `recv_all`,
+  `handshake`, the reader and the writer assume the wait and refuse a non-blocking socket.
+@since 1.0
+#/
+module net.tls
+
+#require(library="base.kqs")
+import root
+import stdext
+import net.addr
+import net.socket
+import net
+import io
+import io.stream
+import text
+import time
+import io.file
+import crypto.x509
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported), over OpenSSL.
+// Context / session handles are opaque ints into the natives' own tables
+// (never OS handles), same pattern as net.socket's `fd`.
+// ---------------------------------------------------------------------------
+
+#native(function="tls_context_create", id=0x1A01)
+fn _native_context_create(is_server : bool, min_version : int32) -> int64
+
+#native(function="tls_context_set_verify", id=0x1A02)
+fn _native_context_set_verify(ctx : int64, mode : int32) -> bool
+
+#native(function="tls_context_load_ca", id=0x1A03)
+fn _native_context_load_ca(ctx : int64, ca_file : string, ca_path : string) -> bool
+
+#native(function="tls_context_load_cert", id=0x1A04)
+fn _native_context_load_cert(ctx : int64, cert_file : string, key_file : string, pwd : string) -> bool
+
+#native(function="tls_context_set_alpn", id=0x1A05)
+fn _native_context_set_alpn(ctx : int64, protocols_csv : string) -> bool
+
+#native(function="tls_context_set_ciphers", id=0x1A06)
+fn _native_context_set_ciphers(ctx : int64, ciphers : string) -> bool
+
+#native(function="tls_wrap_socket", id=0x1A07)
+fn _native_wrap_socket(ctx : int64, sock_handle : int64, hostname : string, is_server : bool) -> int64
+
+#native(function="tls_handshake", id=0x1A08)
+fn _native_handshake(ssl_handle : int64, timeout_ms : int64) -> int32
+
+#native(function="tls_send", id=0x1A09)
+fn _native_send(ssl_handle : int64, data : array<uint8>) -> int32
+
+#native(function="tls_recv", id=0x1A0A)
+fn _native_recv(ssl_handle : int64, max_bytes : int32) -> array<uint8>
+
+#native(function="tls_get_peer_cert_der", id=0x1A16)
+fn _native_get_peer_cert_der(ssl_handle : int64) -> array<uint8>
+
+#native(function="tls_get_alpn", id=0x1A0C)
+fn _native_get_alpn(ssl_handle : int64) -> string
+
+#native(function="tls_get_cipher", id=0x1A0D)
+fn _native_get_cipher(ssl_handle : int64) -> string
+
+#native(function="tls_get_version", id=0x1A0E)
+fn _native_get_version(ssl_handle : int64) -> string
+
+#native(function="tls_shutdown", id=0x1A0F)
+fn _native_shutdown(ssl_handle : int64) -> bool
+
+#native(function="tls_close", id=0x1A10)
+fn _native_close(ssl_handle : int64) -> bool
+
+// A TlsSocket and its readers and writers own the TLS session: the collector frees it when the
+// last of them dies without close() (finaliser kind 5).
+#native(function="root_native_own", id=0x0527)
+fn __own_tls(owner : TlsSocket, kind : int32, handle : int64)
+#native(function="root_native_own", id=0x0527)
+fn __own_tls_reader(owner : __TlsReader, kind : int32, handle : int64)
+#native(function="root_native_own", id=0x0527)
+fn __own_tls_writer(owner : __TlsWriter, kind : int32, handle : int64)
+
+#native(function="tls_recv_failed", id=0x1A11)
+fn _native_recv_failed(ssl_handle : int64) -> bool
+
+// Bits: 1 the last handshake, send or receive would have waited, 2 for bytes to read,
+// 4 for room to write; 8 the socket is non-blocking now.
+#native(function="tls_io_state", id=0x1A17)
+fn _native_io_state(ssl_handle : int64) -> int32
+
+// At most `max_bytes`, never ending inside a UTF-8 character: the bytes of one not complete yet
+// stay in the session, given first by the next read.
+#native(function="tls_recv_text", id=0x1A18)
+fn _native_recv_text(ssl_handle : int64, max_bytes : int32) -> array<uint8>
+
+// Revocation lists given to a context, and what they check.
+#native(function="tls_context_add_crl", id=0x1A19)
+fn _native_context_add_crl(ctx : int64, crl : array<uint8>) -> int32
+#native(function="tls_context_set_crl_check", id=0x1A1A)
+fn _native_context_set_crl_check(ctx : int64, check : int32) -> bool
+
+// Why the peer's certificate was refused, "" when it was not.
+#native(function="tls_verify_error", id=0x1A1B)
+fn _native_verify_error(ssl_handle : int64) -> string
+
+// The handshake's answer when it waits for the network.
+const __HANDSHAKE_WAITS : int32 = 2
+
+// A call that assumes the wait, refused over a non-blocking socket.
+fn __tls_refuse_nonblocking(handle : int64, what : string) {
+    if (_native_io_state(handle) & 8) != 0 {
+        throw __tls_failed(what + " waits for the network: the socket is non-blocking")
+    }
+}
+
+// From memory, nothing on the disk: a client context without the system's roots (-1 when
+// OpenSSL fails); anchors added from PEM bytes (how many, or a failure below); a certificate
+// chain and its key from PEM bytes (0, or a failure below). The failures: -1 an unknown or
+// closed context, -2 no certificate read, -3 no key read, -4 an encrypted key the password
+// does not open, -5 a key that is not the certificate's, -6 refused by OpenSSL.
+#native(function="tls_context_create_without_roots", id=0x1A13)
+fn _native_context_create_without_roots(min_version : int32) -> int64
+#native(function="tls_context_add_anchors_pem", id=0x1A14)
+fn _native_context_add_anchors_pem(ctx : int64, pem : array<uint8>) -> int32
+#native(function="tls_context_use_pem", id=0x1A15)
+fn _native_context_use_pem(ctx : int64, chain : array<uint8>, key : array<uint8>, password : array<uint8>) -> int32
+
+// The failure `code` of a PEM native, said.
+fn __pem_failure(code : int32) -> TlsException {
+    if code == -1 { return __tls_failed("the TLS context is closed") }
+    if code == -2 { return __tls_failed("no certificate could be read from the PEM bytes") }
+    if code == -3 { return __tls_failed("no private key could be read from the PEM bytes") }
+    if code == -4 { return __tls_failed("the password does not open the encrypted private key") }
+    if code == -5 { return __tls_failed("the private key is not the certificate's") }
+    return __tls_failed("OpenSSL refused the PEM bytes")
+}
+
+#native(function="tls_context_set_min_version", id=0x1A12)
+fn _native_context_set_min_version(ctx : int64, version : int32) -> bool
+
+// ---------------------------------------------------------------------------
+// Exceptions
+// ---------------------------------------------------------------------------
+
+/#
+Base exception for every TLS operation failure.
+@since 1.0
+#/
+export class TlsException extends root.Exception {
+    /# Builds the TLS exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// The exception of a failed transfer, its message saying what failed and why it may have.
+fn __tls_failed(message : string) -> TlsException {
+    var e : TlsException = TlsException()
+    e.message = message
+    return e
+}
+
+// Why the last native that called the system failed, "" when it gave no cause: the socket's,
+// never a failure of the protocol.
+#native(function="os_error", id=0x0908)
+fn __tls_os_error() -> string
+
+// The exception of a failed transfer: what failed, then the socket's cause when there is
+// one, else what it may have been.
+fn __tls_failed_os(what : string, guess : string) -> TlsException {
+    var cause : string = __tls_os_error()
+    if cause != "" {
+        return __tls_failed(what + ": " + cause)
+    }
+    return __tls_failed(what + ": " + guess)
+}
+
+/#
+Raised when the TLS handshake fails: protocol version mismatch, cipher
+rejection, timeout, or a remote TLS alert.
+@since 1.0
+#/
+export class TlsHandshakeException extends TlsException {
+    /# Builds the handshake exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Raised when X.509 certificate validation fails: expired certificate, unknown
+CA, broken chain, or hostname mismatch.
+@since 1.0
+#/
+export class TlsVerificationException extends TlsException {
+    /# Builds the verification exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+/#
+TLS protocol version selector.
+@since 1.0
+#/
+export enum TlsVersion {
+    /# Secure automatic selection: TLS 1.2 or higher (recommended). #/
+    ANY,
+    /# TLS version 1.2. #/
+    TLS_1_2,
+    /# TLS version 1.3 (RFC 8446). #/
+    TLS_1_3
+}
+
+/#
+What the revocation lists of a context check (`TlsContext.add_crl`).
+@since 1.0
+#/
+export enum CrlCheck {
+    /# No revocation check (the default while no revocation list is given). #/
+    NONE,
+    /# The peer's certificate only (the default once a revocation list is given). #/
+    LEAF,
+    /# The whole chain: a revocation list of each authority is then needed, or the handshake fails. #/
+    CHAIN
+}
+
+/#
+Peer-certificate verification strictness.
+@since 1.0
+#/
+export enum VerifyMode {
+    /# No verification (local development / tests only). #/
+    NONE,
+    /# The certificate is verified if the peer provides one. #/
+    OPTIONAL,
+    /# A valid, trusted certificate is mandatory (client default). #/
+    REQUIRED
+}
+
+// ---------------------------------------------------------------------------
+// TlsContext
+// ---------------------------------------------------------------------------
+
+/#
+Reusable TLS configuration: trust roots, client/server key pair, allowed
+protocol versions, verification mode and ALPN protocols. Safe to share across
+concurrent connections.
+@since 1.0
+#/
+export exclusive class TlsContext {
+    private var handle : int64
+    private var is_server : bool
+    private var verify_mode : enum VerifyMode
+
+    /#
+    Wraps a native context handle. Use `client` / `client_insecure` / `server`
+    instead of calling this directly.
+    @param handle     The native `ssl.SSLContext` handle.
+    @param is_server  Whether this is a server-side context.
+    #/
+    fn init(handle : int64, is_server : bool) {
+        self.handle = handle
+        self.is_server = is_server
+        self.verify_mode = enum VerifyMode.REQUIRED
+    }
+
+    /#
+    Creates a secure-by-default client context: TLS 1.2 minimum, strict
+    verification (`VerifyMode.REQUIRED`), the system's trust store loaded -- unless
+    `system_roots` is false: then only the anchors `add_anchors` adds are trusted.
+    @param system_roots  Whether the system's roots are trusted.
+    @returns  The client context.
+    @throws TlsException  If the native context cannot be created.
+    #/
+    static fn client(system_roots : bool = true) -> TlsContext {
+        var h : int64 = -1
+        if system_roots {
+            h = _native_context_create(false, cast<int32>(enum TlsVersion.TLS_1_2))
+        } else {
+            h = _native_context_create_without_roots(cast<int32>(enum TlsVersion.TLS_1_2))
+        }
+        if h < 0 {
+            throw TlsException()
+        }
+        return TlsContext(h, false)
+    }
+
+    /#
+    Creates an insecure client context with certificate verification disabled.
+    For local development, staging servers, or self-signed test certificates only.
+    @returns  The insecure client context.
+    @throws TlsException  If the native context cannot be created.
+    #/
+    static fn client_insecure() -> TlsContext {
+        var ctx : TlsContext = TlsContext.client()
+        ctx.set_verify_mode(enum VerifyMode.NONE)
+        return ctx
+    }
+
+    /#
+    Creates a server context bound to a certificate chain and private key (PEM).
+    @param cert_path     Path to the certificate or certificate-chain file.
+    @param key_path      Path to the private-key file.
+    @param key_password  Password protecting the private key (empty if none).
+    @returns  The server context.
+    @throws TlsException  If the context or the key pair cannot be loaded.
+    #/
+    static fn server(cert_path : string, key_path : string, key_password : string = "") -> TlsContext {
+        var h : int64 = _native_context_create(true, cast<int32>(enum TlsVersion.TLS_1_2))
+        if h < 0 {
+            throw TlsException()
+        }
+        var ctx : TlsContext = TlsContext(h, true)
+        if not _native_context_load_cert(h, cert_path, key_path, key_password) {
+            throw TlsException()
+        }
+        return ctx
+    }
+
+    /#
+    Sets the peer-certificate verification mode.
+    @param mode  The verification strictness.
+    @throws TlsException  If the mode cannot be applied.
+    #/
+    fn set_verify_mode(mode : enum VerifyMode) var {
+        self._check_live()
+        if not _native_context_set_verify(self.handle, cast<int32>(mode)) {
+            throw TlsException()
+        }
+        self.verify_mode = mode
+    }
+
+    /#
+    Loads additional trusted CA certificates from a file and/or a directory.
+    @param ca_file  Path to a PEM bundle (empty to skip).
+    @param ca_path  Path to a directory of hashed certificates (empty to skip).
+    @throws TlsException  If the certificates cannot be loaded.
+    #/
+    fn load_verify_locations(ca_file : string, ca_path : string = "") {
+        self._check_live()
+        if not _native_context_load_ca(self.handle, ca_file, ca_path) {
+            throw TlsException()
+        }
+    }
+
+    /#
+    Loads a certificate chain and its private key into this context (mTLS or
+    server use).
+    @param cert_path  Path to the certificate or chain (PEM).
+    @param key_path   Path to the private key (PEM).
+    @param password   Password protecting the private key (empty if none).
+    @throws TlsException  If the key pair cannot be loaded.
+    #/
+    fn load_cert_chain(cert_path : string, key_path : string, password : string = "") {
+        self._check_live()
+        if not _native_context_load_cert(self.handle, cert_path, key_path, password) {
+            throw TlsException()
+        }
+    }
+
+    /#
+    Trusts the certificates of `pem` -- one or more, PEM -- besides those already trusted:
+    anchors kept in memory, never written to the disk.
+    @param pem  The certificates, PEM.
+    @throws TlsException  If no certificate can be read, or the context is closed.
+    @since 1.0
+    #/
+    fn add_anchors(pem : array<uint8>) {
+        self._check_live()
+        var added : int32 = _native_context_add_anchors_pem(self.handle, pem)
+        if added <= 0 {
+            if added == 0 {
+                throw __pem_failure(-2)
+            }
+            throw __pem_failure(added)
+        }
+    }
+
+    /#
+    Adds a certificate revocation list -- PEM (one or more `X509 CRL` blocks) or DER -- checked
+    at each handshake: a revoked certificate, or a list past its `next_update`, fails it
+    (`TlsVerificationException`). The first one given checks the peer's certificate
+    (`CrlCheck.LEAF`) unless `set_crl_check` chose. To replace a list, make a new context for
+    the next connections: the sessions open keep theirs.
+    @param crl  The revocation list.
+    @throws TlsException  If no revocation list can be read, or the context is closed.
+    @since 1.0
+    #/
+    fn add_crl(crl : array<uint8>) var {
+        self._check_live()
+        var rc : int32 = _native_context_add_crl(self.handle, crl)
+        if rc == 1 {
+            throw __tls_failed("no revocation list can be read: PEM (X509 CRL) or DER is expected")
+        }
+        if rc != 0 {
+            throw TlsException()
+        }
+    }
+
+    /#
+    Adds the certificate revocation list of the file `path`, as `add_crl`.
+    @param path  The file, PEM or DER.
+    @throws TlsException  If the file cannot be read, holds no revocation list, or the context
+                          is closed.
+    @since 1.0
+    #/
+    fn load_crl(path : string) var {
+        self._check_live()
+        var data : array<uint8> = []
+        try {
+            data = io.file.read_bytes(path)
+        } catch (e : root.Exception) {
+            throw __tls_failed("the revocation list " + path + " cannot be read: " + e.message)
+        }
+        self.add_crl(data)
+    }
+
+    /#
+    What the revocation lists check: nothing, the peer's certificate, or the whole chain.
+    @param check  The check.
+    @throws TlsException  If the context is closed.
+    @since 1.0
+    #/
+    fn set_crl_check(check : enum CrlCheck) var {
+        self._check_live()
+        if not _native_context_set_crl_check(self.handle, cast<int32>(check)) {
+            throw TlsException()
+        }
+    }
+
+    /#
+    Presents the certificate chain `chain_pem` and its private key `key_pem` (PEM; an
+    encrypted key opened with `password`), from memory: a client certificate (mutual TLS) on
+    a client context, the server's on a server context. Nothing touches the disk, and no
+    secret passes through a `string`.
+    @param chain_pem  The certificate, then its intermediates, PEM.
+    @param key_pem    The private key, PEM.
+    @param password   The key's password; empty for a key that is not encrypted.
+    @throws TlsException  If no certificate or key can be read, the password does not open
+                          the key, or the key is not the certificate's.
+    @since 1.0
+    #/
+    fn use_certificate(chain_pem : array<uint8>, key_pem : array<uint8>, password : array<uint8> = []) {
+        self._check_live()
+        var code : int32 = _native_context_use_pem(self.handle, chain_pem, key_pem, password)
+        if code != 0 {
+            throw __pem_failure(code)
+        }
+    }
+
+    /#
+    Configures the ordered ALPN protocol list (e.g. `["h2", "http/1.1"]`).
+    @param protocols  The protocols to advertise, most preferred first.
+    @throws TlsException  If ALPN cannot be configured.
+    #/
+    fn set_alpn_protocols(protocols : array<string>) {
+        self._check_live()
+        if not _native_context_set_alpn(self.handle, __join_csv(protocols)) {
+            throw TlsException()
+        }
+    }
+
+    /#
+    Sets the minimum accepted TLS protocol version.
+    @param version  The minimum version (`ANY` / `TLS_1_2` behave identically).
+    @throws TlsException  If the version cannot be applied.
+    #/
+    fn set_min_version(version : enum TlsVersion) {
+        self._check_live()
+        if not _native_context_set_min_version(self.handle, cast<int32>(version)) {
+            throw TlsException()
+        }
+    }
+
+    /#
+    Sets the allowed cipher suites (OpenSSL cipher-string syntax).
+    @param ciphers  The cipher string.
+    @throws TlsException  If the cipher string is rejected.
+    #/
+    fn set_ciphers(ciphers : string) {
+        self._check_live()
+        if not _native_context_set_ciphers(self.handle, ciphers) {
+            throw TlsException()
+        }
+    }
+
+    /#
+    Internal: the native context handle (for `TlsSocket` / `TlsServerSocket`).
+    @returns  The native handle.
+    #/
+    fn native_id() -> int64 {
+        self._check_live()
+        return self.handle
+    }
+
+    /#
+    Internal: whether this is a server-side context.
+    @returns  `true` for a server context.
+    #/
+    fn server_side() -> bool {
+        return self.is_server
+    }
+    // A context emptied by `mov` (its handle zero) holds no native context here.
+    fn _check_live() {
+        if self.handle <= 0 {
+            throw __tls_failed("this `TlsContext` was given away by `mov`: it holds no context")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsSocket
+// ---------------------------------------------------------------------------
+
+/#
+An active TLS-protected network connection. Provides encrypted read/write and
+session introspection. Does not inherit from `io.stream` (single inheritance,
+and `Reader` / `Writer` are separate base classes): use `reader()` / `writer()`
+for stream adapters.
+@since 1.0
+#/
+export exclusive class TlsSocket implements root.Closeable {
+    private var handle : int64
+    private var raw_sock : net.socket.Socket
+    private var hostname : string
+    private var timeout_ms : int64
+    private var handshake_done : bool
+
+    /#
+    Wraps a native session handle. Use `connect` / `wrap` instead.
+    @param handle      Native TLS session handle.
+    @param raw_sock    The underlying TCP socket.
+    @param context     The security context in force: the session holds it natively, so a
+                       socket given to an actor by `mov` does not take the object with it.
+    @param hostname    Target hostname (SNI / verification), empty server-side.
+    @param timeout_ms  I/O timeout in milliseconds (0 = blocking).
+    #/
+    fn init(handle : int64, raw_sock : net.socket.Socket, context : TlsContext, hostname : string, timeout_ms : int64) {
+        self.handle = handle
+        __own_tls(self, 5, handle)
+        self.raw_sock = raw_sock
+        self.hostname = hostname
+        self.timeout_ms = timeout_ms
+        self.handshake_done = false
+    }
+
+    /# Runs the handshake on first I/O if it has not happened yet. #/
+    private fn __ensure_handshake() var {
+        if not self.handshake_done {
+            self.handshake()
+        }
+    }
+
+    /# Whether the socket under the session is non-blocking now. #/
+    private fn __nonblocking() -> bool {
+        return (_native_io_state(self.handle) & 8) != 0
+    }
+
+    /#
+    Opens a TCP connection to `host:port` and performs the TLS handshake with
+    the default secure client context (`TlsContext.client()`).
+    @param host  Remote hostname or IP address.
+    @param port  Destination port (e.g. 443).
+    @returns  The connected, handshaken socket.
+    @throws TlsHandshakeException     If the handshake fails.
+    @throws TlsVerificationException  If certificate validation fails.
+    @throws TlsException              If the connection cannot be established.
+    #/
+    static fn connect(host : string, port : uint16) -> TlsSocket {
+        return TlsSocket.__do_connect(host, port, TlsContext.client(), 0)
+    }
+
+    /#
+    Opens a TCP connection to `host:port` and performs the TLS handshake with a
+    custom context.
+    @param host     Remote hostname or IP address.
+    @param port     Destination port.
+    @param context  Custom TLS context.
+    @returns  The connected, handshaken socket.
+    @throws TlsHandshakeException     If the handshake fails.
+    @throws TlsVerificationException  If certificate validation fails.
+    @throws TlsException              If the connection cannot be established.
+    #/
+    static fn connect(host : string, port : uint16, context : TlsContext) -> TlsSocket {
+        return TlsSocket.__do_connect(host, port, context, 0)
+    }
+
+    /#
+    Opens a TCP connection to `host:port` and performs the TLS handshake with a
+    custom context and an I/O timeout.
+    @param host        Remote hostname or IP address.
+    @param port        Destination port.
+    @param context     Custom TLS context.
+    @param timeout_ms  Timeout for the handshake and subsequent I/O, in
+                       milliseconds (0 = infinite).
+    @returns  The connected, handshaken socket.
+    @throws TlsHandshakeException     If the handshake fails or times out.
+    @throws TlsVerificationException  If certificate validation fails.
+    @throws TlsException              If the connection cannot be established.
+    #/
+    static fn connect(host : string, port : uint16, context : TlsContext, timeout_ms : int64) -> TlsSocket {
+        return TlsSocket.__do_connect(host, port, context, timeout_ms)
+    }
+
+    private static fn __do_connect(host : string, port : uint16, context : TlsContext, timeout_ms : int64) -> TlsSocket {
+        var addrs : array<struct net.addr.IpAddr> = net.resolve(host)
+        if addrs.len() == 0 {
+            throw __tls_failed("no address for " + host)
+        }
+        // Each address in turn, in the order the system gives them: the first that
+        // accepts (a name with an IPv6 and an IPv4 address, a server on one of them).
+        var socks : array<net.socket.Socket, 0> = []
+        var last_failure : string = ""
+        for var ip in addrs {
+            if socks.len() == 0 {
+                var fam : enum net.socket.AddressFamily = enum net.socket.AddressFamily.INET
+                if ip.version == enum net.addr.IpVersion.V6 {
+                    fam = enum net.socket.AddressFamily.INET6
+                }
+                var saddr : struct net.addr.SocketAddr = { ip: ip, port: port }
+                var candidate : net.socket.Socket = net.socket.Socket.create(fam, enum net.socket.SocketType.STREAM)
+                try {
+                    candidate.connect(saddr)
+                    socks.append(candidate)
+                } catch (e : net.socket.SocketException) {
+                    last_failure = e.message
+                    candidate.close()
+                }
+            }
+        }
+        if socks.len() == 0 {
+            throw __tls_failed("cannot connect to " + host + ": " + last_failure)
+        }
+        var sock : net.socket.Socket = socks[0]
+        var h : int64 = _native_wrap_socket(context.native_id(), sock.raw().value(), host, context.server_side())
+        if h < 0 {
+            throw TlsException()
+        }
+        var tls : TlsSocket = TlsSocket(h, sock, context, host, timeout_ms)
+        tls.handshake()
+        return tls
+    }
+
+    /#
+    Wraps an already-connected `net.socket.Socket` in a TLS session. The
+    handshake is deferred (call `handshake()` or perform an I/O operation) — the
+    pattern for STARTTLS.
+    @param sock             The underlying TCP socket (never a `net.TcpStream`).
+    @param context          The TLS context to use.
+    @param server_hostname  Expected hostname for SNI / verification (empty
+                            for a server-side wrap).
+    @param timeout_ms       The handshake's time limit in milliseconds (0: none).
+    @returns  The (not yet handshaken) TLS socket.
+    @throws TlsException  If the socket cannot be wrapped.
+    #/
+    static fn wrap(sock : net.socket.Socket, context : TlsContext, server_hostname : string = "", timeout_ms : int64 = 0) -> TlsSocket {
+        // The name the handshake gives (SNI) and the certificate is checked against is the ASCII one.
+        var named : string = net.host_to_ascii(server_hostname)
+        var h : int64 = _native_wrap_socket(context.native_id(), sock.raw().value(), named, context.server_side())
+        if h < 0 {
+            throw TlsException()
+        }
+        return TlsSocket(h, sock, context, server_hostname, timeout_ms)
+    }
+
+    /#
+    Sets the time limit of each read and write, after the handshake: the handshake sets
+    its own (`timeout_ms`) on the socket, and the session's reads keep what the socket
+    carries.
+    @param d  The limit; 0 or less: none.
+    @throws net.socket.SocketException  If the socket refuses it.
+    #/
+    fn set_timeout(d : time.Duration) {
+        self.raw_sock.set_timeout(d)
+    }
+
+    /#
+    Performs the TLS handshake explicitly. Triggered automatically on the first
+    I/O operation otherwise. Idempotent. Over a non-blocking socket, `handshake_step`.
+    @throws TlsHandshakeException     On protocol failure / timeout.
+    @throws TlsVerificationException  If certificate validation fails.
+    @throws TlsException              If the socket is non-blocking and the handshake waits.
+    #/
+    fn handshake() var {
+        if not self.handshake_step() {
+            throw __tls_failed("the handshake waits for the network: the socket is non-blocking (use handshake_step)")
+        }
+    }
+
+    /#
+    Advances the handshake without waiting. Over a blocking socket, the whole handshake,
+    as `handshake()`.
+    @returns  `true` once it is done (and from then on); `false` while it waits for the
+              network: `wants_read()` or `wants_write()` says for what.
+    @throws TlsHandshakeException     On protocol failure / timeout.
+    @throws TlsVerificationException  If certificate validation fails.
+    #/
+    fn handshake_step() var -> bool {
+        if self.handshake_done {
+            return true
+        }
+        var rc : int32 = _native_handshake(self.handle, self.timeout_ms)
+        if rc == __HANDSHAKE_WAITS {
+            return false
+        }
+        if rc == 1 {
+            var refused : TlsVerificationException = TlsVerificationException()
+            refused.message = "the peer's certificate was refused"
+            var why : string = _native_verify_error(self.handle)
+            if why != "" {
+                refused.message = refused.message + ": " + why
+            }
+            throw refused
+        }
+        if rc < 0 {
+            var e : TlsHandshakeException = TlsHandshakeException()
+            e.message = "the TLS handshake failed"
+            var cause : string = __tls_os_error()
+            if cause != "" {
+                e.message = e.message + ": " + cause
+            }
+            throw e
+        }
+        self.handshake_done = true
+        return true
+    }
+
+    /#
+    Whether the last `handshake_step`, `send`, `recv` or `recv_string` stopped because it
+    would have waited -- over a non-blocking socket only; never a failure.
+    @returns  `true` when it would have waited.
+    #/
+    fn would_block() -> bool {
+        return (_native_io_state(self.handle) & 1) != 0
+    }
+
+    /#
+    Whether the last call waits for bytes to read from the socket.
+    @returns  `true` when it waits to read.
+    #/
+    fn wants_read() -> bool {
+        return (_native_io_state(self.handle) & 2) != 0
+    }
+
+    /#
+    Whether the last call waits for room to write to the socket (a receive may: a TLS 1.3
+    key update).
+    @returns  `true` when it waits to write.
+    #/
+    fn wants_write() -> bool {
+        return (_native_io_state(self.handle) & 4) != 0
+    }
+
+    /#
+    Sends a block of bytes over the encrypted channel. Over a non-blocking socket, what
+    leaves at once: 0 with `would_block()` true when nothing could (the handshake first,
+    while it is not done); the next call starts with the bytes that did not leave, in
+    the same array or another.
+    @param data  The bytes to send.
+    @returns  The number of bytes written.
+    @throws TlsException  On a transport failure.
+    #/
+    fn send(data : array<uint8>) var -> int32 {
+        if not self.handshake_step() {
+            return 0
+        }
+        var n : int32 = _native_send(self.handle, data)
+        if n < 0 {
+            throw __tls_failed_os("send failed", "the TLS session is closed, or the connection was lost")
+        }
+        return n
+    }
+
+    /#
+    Sends a string, encoded as UTF-8.
+    @param s  The string to send.
+    @returns  The number of bytes written.
+    @throws TlsException  On a transport failure.
+    #/
+    fn send_string(s : string) var -> int32 {
+        var b : array<uint8> = s.encode_utf8()
+        return self.send(b)
+    }
+
+    /#
+    Receives up to `max_bytes` decrypted bytes. Returns an empty array on a
+    clean end of stream (`close_notify`). Over a non-blocking socket, what is there:
+    empty with `would_block()` true when nothing is (the handshake first, while it is
+    not done), empty with `would_block()` false at the end of the stream.
+    @param max_bytes  Maximum number of bytes to read.
+    @returns  The bytes read (empty at EOF).
+    @throws TlsException  On a decryption or transport error.
+    #/
+    fn recv(max_bytes : int32) var -> array<uint8> {
+        if not self.handshake_step() {
+            return []
+        }
+        var data : array<uint8> = _native_recv(self.handle, max_bytes)
+        if _native_recv_failed(self.handle) {
+            throw __tls_failed_os("receive failed", "the TLS session is closed, or the connection was lost")
+        }
+        return data
+    }
+
+    /#
+    Receives up to `max_bytes` decrypted bytes as a string, decoded as UTF-8; a read
+    that ends inside a character reads the 1 to 3 bytes that complete it. Bytes that
+    are not UTF-8 are decoded one character per byte. Over a non-blocking socket, what
+    is there, never a character cut: the bytes of one not complete yet stay for the next
+    call; empty with `would_block()` true when nothing more can be read now.
+    @param max_bytes  Maximum number of bytes to read.
+    @returns  The decoded string (empty at EOF).
+    @throws TlsException  On a decryption or transport error.
+    #/
+    fn recv_string(max_bytes : int32) var -> string {
+        if not self.__nonblocking() {
+            self.__ensure_handshake()
+            return __tls_recv_text(self.handle, max_bytes)
+        }
+        if not self.handshake_step() {
+            return ""
+        }
+        // The session keeps the bytes of a character not complete yet for the next call.
+        var data : array<uint8> = _native_recv_text(self.handle, max_bytes)
+        if _native_recv_failed(self.handle) {
+            throw __tls_failed_os("receive failed", "the TLS session is closed, or the connection was lost")
+        }
+        return __tls_text(data, __tls_utf8_prefix(data))
+    }
+
+    /#
+    Reads exactly `n` decrypted bytes, blocking until complete or EOF.
+    @param n  The number of bytes to read.
+    @returns  The bytes read (shorter than `n` only on an early EOF).
+    @throws TlsException  On a decryption or transport error, or over a non-blocking socket.
+    #/
+    fn recv_exact(n : int32) var -> array<uint8> {
+        __tls_refuse_nonblocking(self.handle, "recv_exact")
+        var out : array<uint8> = []
+        while out.len() < n {
+            var chunk : array<uint8> = self.recv(n - out.len())
+            if chunk.len() == 0 {
+                break
+            }
+            out.extend(chunk)
+        }
+        return out
+    }
+
+    /#
+    Reads the whole stream until the peer closes the connection.
+    @returns  Every remaining decrypted byte.
+    @throws TlsException  On a decryption or transport error, or over a non-blocking socket.
+    #/
+    fn recv_all() var -> array<uint8> {
+        __tls_refuse_nonblocking(self.handle, "recv_all")
+        var out : array<uint8> = []
+        var chunk : array<uint8> = self.recv(4096)
+        while chunk.len() > 0 {
+            out.extend(chunk)
+            chunk = self.recv(4096)
+        }
+        return out
+    }
+
+    /#
+    Closes the TLS session (`close_notify`, without waiting for the peer's) and the
+    underlying socket. Idempotent.
+    #/
+    fn close() {
+        _ = _native_close(self.handle)
+    }
+
+    /#
+    Closes the TLS session but leaves the underlying TCP socket open (mixed
+    protocols). Idempotent. Over a non-blocking socket, sends `close_notify` without
+    waiting for the peer's.
+    #/
+    fn shutdown() {
+        _ = _native_shutdown(self.handle)
+    }
+
+    /#
+    Returns the X.509 certificate presented by the peer.
+    @returns  The parsed certificate, with its DER encoding (`der()`, `public_key()`,
+              `issued_by()`).
+    @throws TlsException  If the peer presented no certificate.
+    #/
+    fn peer_certificate() -> crypto.x509.Certificate {
+        var der : array<uint8> = _native_get_peer_cert_der(self.handle)
+        if der.len() == 0 {
+            var e : TlsException = TlsException()
+            e.message = "the peer presented no certificate"
+            throw e
+        }
+        return crypto.x509.Certificate.from_der(der)
+    }
+
+    /#
+    Returns the ALPN protocol negotiated during the handshake, or the empty
+    string if none was negotiated.
+    @returns  The negotiated protocol (e.g. `"h2"`, `"http/1.1"`).
+    #/
+    fn alpn_protocol() -> string {
+        return _native_get_alpn(self.handle)
+    }
+
+    /#
+    Returns the name of the active cipher suite (e.g. `"TLS_AES_256_GCM_SHA384"`).
+    @returns  The cipher suite name, or the empty string before the handshake.
+    #/
+    fn cipher() -> string {
+        return _native_get_cipher(self.handle)
+    }
+
+    /#
+    Returns the negotiated protocol version (e.g. `"TLSv1.3"`).
+    @returns  The version string, or the empty string before the handshake.
+    #/
+    fn version() -> string {
+        return _native_get_version(self.handle)
+    }
+
+    /#
+    Internal: the native session handle (for `net.link`, which takes the session).
+    @returns  The native handle.
+    #/
+    fn native_id() -> int64 {
+        return self.handle
+    }
+
+    /#
+    Gives access to the underlying raw socket.
+    @returns  The underlying `net.socket.Socket`.
+    #/
+    fn raw_socket() -> net.socket.Socket {
+        return self.raw_sock
+    }
+
+    /#
+    Returns an `io.stream.Reader` adapter over the decrypted byte stream.
+    @returns  A stream reader backed by this session.
+    @throws TlsException  Over a non-blocking socket (its reads too).
+    #/
+    fn reader() var -> io.stream.Reader {
+        __tls_refuse_nonblocking(self.handle, "a stream reader")
+        self.__ensure_handshake()
+        return __TlsReader(self.handle)
+    }
+
+    /#
+    Returns an `io.stream.Writer` adapter over the encrypted byte stream.
+    @returns  A stream writer backed by this session.
+    @throws TlsException  Over a non-blocking socket (its writes too).
+    #/
+    fn writer() var -> io.stream.Writer {
+        __tls_refuse_nonblocking(self.handle, "a stream writer")
+        self.__ensure_handshake()
+        return __TlsWriter(self.handle)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// io.stream adapters. Hold the raw session handle (not a TlsSocket) to avoid a
+// class-type cycle, exactly like net.socket's __SocketReader / __SocketWriter.
+// ---------------------------------------------------------------------------
+
+exclusive class __TlsReader extends io.stream.ReaderBase {
+    private var handle : int64
+
+    fn init(handle : int64) {
+        super.init()
+        self.handle = handle
+        __own_tls_reader(self, 5, handle)
+    }
+
+    override fn read(max : int32) -> string {
+        __tls_refuse_nonblocking(self.handle, "a stream reader")
+        return __tls_recv_text(self.handle, max)
+    }
+
+    override fn read_raw(max : int32) -> array<uint8> {
+        __tls_refuse_nonblocking(self.handle, "a stream reader")
+        var data : array<uint8> = _native_recv(self.handle, max)
+        if _native_recv_failed(self.handle) {
+            throw __tls_failed_os("receive failed", "the TLS session is closed, or the connection was lost")
+        }
+        return data
+    }
+
+    override fn close() {
+        _ = _native_close(self.handle)
+    }
+}
+
+exclusive class __TlsWriter extends io.stream.WriterBase {
+    private var handle : int64
+
+    fn init(handle : int64) {
+        super.init()
+        self.handle = handle
+        __own_tls_writer(self, 5, handle)
+    }
+
+    override fn write(data : string) -> int32 {
+        __tls_refuse_nonblocking(self.handle, "a stream writer")
+        var b : array<uint8> = data.encode_utf8()
+        var n : int32 = _native_send(self.handle, b)
+        if n < 0 {
+            throw __tls_failed_os("send failed", "the TLS session is closed, or the connection was lost")
+        }
+        return n
+    }
+
+    override fn write_raw(data : array<uint8>) -> int32 {
+        __tls_refuse_nonblocking(self.handle, "a stream writer")
+        var n : int32 = _native_send(self.handle, data)
+        if n < 0 {
+            throw __tls_failed_os("send failed", "the TLS session is closed, or the connection was lost")
+        }
+        return n
+    }
+
+    override fn close() {
+        _ = _native_close(self.handle)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsServerSocket
+// ---------------------------------------------------------------------------
+
+/#
+A network listener that accepts incoming connections and terminates TLS on the
+server side.
+@since 1.0
+#/
+export class TlsServerSocket implements root.Closeable {
+    private var listener : net.socket.Socket
+    private var context : TlsContext
+    private var bound : struct net.addr.SocketAddr
+
+    /#
+    Wraps a bound/listening socket. Use `bind` / `listen_on` instead.
+    @param listener  The listening TCP socket.
+    @param context   The server TLS context.
+    @param bound     The address the listener is bound to.
+    #/
+    fn init(listener : net.socket.Socket, context : TlsContext, bound : struct net.addr.SocketAddr) {
+        self.listener = listener
+        self.context = context
+        self.bound = bound
+    }
+
+    /#
+    Binds and listens on `addr`.
+    @param addr     The listening address.
+    @param context  A server context (certificate + key configured).
+    @param backlog  Maximum number of queued pending connections.
+    @returns  The TLS listener.
+    @throws TlsException  If binding or listening fails.
+    #/
+    static fn bind(addr : struct net.addr.SocketAddr, context : TlsContext, backlog : int32 = 128) -> TlsServerSocket {
+        var fam : enum net.socket.AddressFamily = enum net.socket.AddressFamily.INET
+        if addr.ip.version == enum net.addr.IpVersion.V6 {
+            fam = enum net.socket.AddressFamily.INET6
+        }
+        var s : net.socket.Socket = net.socket.Socket.create(fam, enum net.socket.SocketType.STREAM)
+        try {
+            s.listen_on(addr, backlog)
+        } catch (e : net.socket.SocketException) {
+            throw __tls_failed(e.message)
+        }
+        return TlsServerSocket(s, context, addr)
+    }
+
+    /#
+    Convenience: bind and listen on a literal IP address and port.
+    @param ip       The IP address text to bind to.
+    @param port     The port to listen on.
+    @param context  A server context.
+    @param backlog  Maximum number of queued pending connections.
+    @returns  The TLS listener.
+    @throws TlsException  If binding or listening fails.
+    #/
+    static fn listen_on(ip : string, port : uint16, context : TlsContext, backlog : int32 = 128) -> TlsServerSocket {
+        var version : enum net.addr.IpVersion = enum net.addr.IpVersion.V4
+        if ip.find(":") >= 0 {
+            version = enum net.addr.IpVersion.V6
+        }
+        var addr : struct net.addr.SocketAddr = { ip: { text: ip, version: version }, port: port }
+        return TlsServerSocket.bind(addr, context, backlog)
+    }
+
+    /#
+    Accepts the next incoming connection and performs the server-side TLS
+    handshake.
+    @returns  A ready `TlsSocket`.
+    @throws TlsHandshakeException  If the client fails to complete the handshake.
+    @throws TlsException           If accepting fails.
+    #/
+    fn accept() -> TlsSocket {
+        var client : net.socket.Socket
+        try {
+            client = self.listener.accept()
+        } catch (e : net.socket.SocketException) {
+            throw __tls_failed(e.message)
+        }
+        var h : int64 = _native_wrap_socket(self.context.native_id(), client.raw().value(), "", true)
+        if h < 0 {
+            throw TlsHandshakeException()
+        }
+        var tls : TlsSocket = TlsSocket(h, client, self.context, "", 0)
+        tls.handshake()
+        return tls
+    }
+
+    /#
+    Closes the listening socket.
+    #/
+    fn close() {
+        try {
+            self.listener.close()
+        } catch {
+        }
+    }
+
+    /#
+    Returns the address the listener is bound to: the host passed to `bind` /
+    `listen_on`, and its real port (the one the system picked for a `:0` bind).
+    @returns  The bound address.
+    #/
+    fn local_addr() -> struct net.addr.SocketAddr {
+        var addr : struct net.addr.SocketAddr = self.bound
+        addr.port = self.listener.local_port()
+        return addr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private module helpers
+// ---------------------------------------------------------------------------
+
+fn __join_csv(items : array<string>) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < items.len() {
+        if i > 0 {
+            out.append(",")
+        }
+        out.append(items[i])
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+// At most `max` decrypted bytes, decoded as UTF-8; a read that ends inside a
+// sequence reads the bytes that complete it at once (see net.socket's
+// __socket_recv_string): up to 3 bytes more than `max`.
+fn __tls_recv_text(handle : int64, max : int32) -> string {
+    var data : array<uint8> = _native_recv(handle, max)
+    if _native_recv_failed(handle) {
+        throw __tls_failed_os("receive failed", "the TLS session is closed, or the connection was lost")
+    }
+    var cut : int32 = __tls_utf8_prefix(data)
+    while cut < data.len() and data[0:cut].is_valid_utf8() {
+        var need : int32 = __tls_utf8_length(cast<int32>(data[cut])) - (data.len() - cut)
+        var more : array<uint8> = _native_recv(handle, need)
+        if _native_recv_failed(handle) {
+            throw __tls_failed_os("receive failed", "the TLS session is closed, or the connection was lost")
+        }
+        if more.len() == 0 {
+            break
+        }
+        data.extend(more)
+        cut = __tls_utf8_prefix(data)
+    }
+    return __tls_text(data, cut)
+}
+
+// The length of the longest prefix of `data` that does not end inside a UTF-8
+// sequence: a lead byte in the last three bytes whose sequence is not complete
+// marks the cut, so a character split across two reads is decoded whole.
+fn __tls_utf8_prefix(data : array<uint8>) -> int32 {
+    var n : int32 = data.len()
+    var back : int32 = 1
+    while back <= 3 and back <= n {
+        var b : int32 = cast<int32>(data[n - back])
+        if b < 0x80 {
+            return n
+        }
+        if b >= 0xC0 {
+            if back < __tls_utf8_length(b) {
+                return n - back
+            }
+            return n
+        }
+        back = back + 1
+    }
+    return n
+}
+
+// The length of the sequence a UTF-8 lead byte starts.
+fn __tls_utf8_length(lead : int32) -> int32 {
+    if lead >= 0xF0 {
+        return 4
+    }
+    if lead >= 0xE0 {
+        return 3
+    }
+    return 2
+}
+
+// Received bytes as text: UTF-8, its first `cut` bytes when a sequence is left
+// cut at the end (the end of the stream came first), and one character per byte
+// (Latin-1) for what is not UTF-8, as `process` decodes a child's output.
+fn __tls_text(data : array<uint8>, cut : int32) -> string {
+    var head : array<uint8> = data[0:cut]
+    if not head.is_valid_utf8() {
+        return __tls_latin1(data, 0)
+    }
+    if cut == data.len() {
+        return head.from_utf8()
+    }
+    return head.from_utf8() + __tls_latin1(data, cut)
+}
+
+fn __tls_latin1(data : array<uint8>, start : int32) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = start
+    while i < data.len() {
+        out.append_char(cast<char>(data[i]))
+        i = i + 1
+    }
+    return out.to_string()
+}

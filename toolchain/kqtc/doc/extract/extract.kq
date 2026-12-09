@@ -1,0 +1,761 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The documentation IR of a source file, from its syntax tree.
+
+`extract` walks the tree `kqtc.frontend.parser` builds and makes the `DocFile` of
+the file:
+the module, then each declaration in order — functions, classes and actors with
+their methods and fields, structs with their fields, enums with their values,
+extensions, variables and constants — with its id, signature (in source form,
+`kqtc.doc.source`), visibility, source line and parsed doc-comment.
+
+Without `include_private`, only what the file exports is documented (a class
+member counts as exported unless it is `private`). The documentation inheritance
+of methods (`@inheritdoc`, overrides) is resolved afterwards; `class_extends`
+keeps, for that, the bases of each class.
+
+@since 1.0
+#/
+module kqtc.doc.extract
+
+import kqtc.frontend.ast
+import kqtc.doc.comment
+import kqtc.doc.ir
+import kqtc.doc.source
+
+/# The IR of a file, and the bases of each of its classes (by class id), in order. #/
+export class Extraction {
+    var file : kqtc.doc.ir.DocFile
+    var class_ids : array<string>
+    var class_bases : array<array<string>>
+
+    /# The IR `file`, without classes yet. #/
+    fn init(file : kqtc.doc.ir.DocFile) var {
+        self.file = file
+        self.class_ids = []
+        self.class_bases = []
+    }
+}
+
+/# The walk: the tree, the options, and what is made. #/
+class Walk {
+    var tree : kqtc.frontend.ast.Ast
+    var source_file : string
+    var include_private : bool
+    var out : Extraction
+
+    // A walk of `tree`, from `source_file`, adding to `out`.
+    fn init(tree : kqtc.frontend.ast.Ast, source_file : string, include_private : bool, out : Extraction) var {
+        self.tree = tree
+        self.source_file = source_file
+        self.include_private = include_private
+        self.out = out
+    }
+}
+
+/#
+The documentation IR of the file whose syntax tree is `tree`.
+@param tree             The syntax tree.
+@param root             Its root node.
+@param source_file      The file, as written in each symbol's source.
+@param package          The package name of the IR.
+@param version          The version of the IR.
+@param include_private  Document what the file does not export too.
+@returns                The IR and the bases of its classes.
+#/
+export fn extract(tree : kqtc.frontend.ast.Ast, root : int32, source_file : string, package : string,
+                  version : string, include_private : bool) -> Extraction {
+    var out : Extraction = Extraction(kqtc.doc.ir.DocFile(package, version))
+    var w : Walk = Walk(tree, source_file, include_private, out)
+    var block : int32 = tree.child(root, kqtc.frontend.ast.Role.BLOCK)
+    var module_decl : int32 = kqtc.doc.extract.file_module(tree, root)
+    var decls_block : int32 = block
+    if module_decl >= 0 {
+        kqtc.doc.extract._visit_module(w, module_decl)
+        decls_block = tree.child(module_decl, kqtc.frontend.ast.Role.BLOCK)
+    }
+    if decls_block >= 0 {
+        var body : array<int32> = tree.children(decls_block, kqtc.frontend.ast.Role.DECLARATIONS)
+        var j : int32 = 0
+        while j < body.len() {
+            if body[j] != module_decl {
+                kqtc.doc.extract._visit_decl(w, body[j], "", false)
+            }
+            j = j + 1
+        }
+    }
+    return out
+}
+
+/#
+The module of a file: the node of its `module` declaration, the innermost one
+(`module a.b.c` is nested modules, the last holding the declarations), or -1.
+@param tree  The file's syntax tree.
+@param root  Its root.
+#/
+export fn file_module(tree : kqtc.frontend.ast.Ast, root : int32) -> int32 {
+    var block : int32 = tree.child(root, kqtc.frontend.ast.Role.BLOCK)
+    var module_decl : int32 = -1
+    if block >= 0 {
+        var decls : array<int32> = tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS)
+        var i : int32 = 0
+        while i < decls.len() and module_decl < 0 {
+            if tree.kinds[decls[i]] == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+                module_decl = decls[i]
+            }
+            i = i + 1
+        }
+    }
+    var descending : bool = module_decl >= 0
+    while descending {
+        descending = false
+        var inner : int32 = tree.child(module_decl, kqtc.frontend.ast.Role.BLOCK)
+        if inner >= 0 {
+            var first : int32 = tree.child(inner, kqtc.frontend.ast.Role.DECLARATIONS)
+            if first >= 0 and tree.kinds[first] == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+                module_decl = first
+                descending = true
+            }
+        }
+    }
+    return module_decl
+}
+
+// ---------------------------------------------------------------------------
+// Visitors
+// ---------------------------------------------------------------------------
+
+/# The module, when it has a doc-comment. #/
+fn _visit_module(var w : Walk, n : int32) {
+    if not w.tree.has_extra_text(n, kqtc.frontend.ast.Attr.DOC) {
+        return
+    }
+    var name : string = w.tree.name_of(n)
+    var c : kqtc.doc.comment.DocComment = kqtc.doc.comment.parse(w.tree.extra_text(n, kqtc.frontend.ast.Attr.DOC))
+    var sym : kqtc.doc.ir.DocSymbol = kqtc.doc.extract._symbol(w, n, name, "module", name, "module " + name, "public", c, "", false)
+    w.out.file.symbols.append(sym)
+}
+
+/# A declaration of the file or of a class (`parent` its id, `""` at the top). #/
+fn _visit_decl(var w : Walk, n : int32, parent : string, has_parent : bool) {
+    var k : enum kqtc.frontend.ast.NodeKind = w.tree.kinds[n]
+    if k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+        kqtc.doc.extract._visit_function(w, n, parent, has_parent, false, false, false)
+    } else if k == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        kqtc.doc.extract._visit_class(w, n, parent, has_parent)
+    } else if k == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+        kqtc.doc.extract._visit_struct(w, n, parent, has_parent)
+    } else if k == kqtc.frontend.ast.NodeKind.ENUM_DECL {
+        kqtc.doc.extract._visit_enum(w, n, parent, has_parent)
+    } else if k == kqtc.frontend.ast.NodeKind.EXTENSION_DECL {
+        kqtc.doc.extract._visit_extension(w, n, parent, has_parent)
+    } else if k == kqtc.frontend.ast.NodeKind.VAR_DECL or k == kqtc.frontend.ast.NodeKind.CONST_DECL {
+        kqtc.doc.extract._visit_var(w, n, parent, has_parent, false, false)
+    } else if k == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or k == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+        kqtc.doc.extract._visit_typedef(w, n, parent, has_parent)
+    }
+}
+
+/#
+A `typedef` or a `typealias` (kind `typedef`), then the cases of a sum type (kind `case`):
+each case written in line in its `variant<...>`, its signature giving its fields.
+#/
+fn _visit_typedef(var w : Walk, n : int32, parent : string, has_parent : bool) {
+    var is_public : bool = w.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT)
+    if not w.include_private and not is_public {
+        return
+    }
+    var name : string = w.tree.name_of(n)
+    var ty : int32 = w.tree.child(n, kqtc.frontend.ast.Role.TYPE)
+    var keyword : string = "typedef "
+    if w.tree.kinds[n] == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+        keyword = "typealias "
+    }
+    var c : kqtc.doc.comment.DocComment = kqtc.doc.comment.parse(w.tree.extra_text(n, kqtc.frontend.ast.Attr.DOC))
+    var sym : kqtc.doc.ir.DocSymbol = kqtc.doc.extract._symbol(w, n, kqtc.doc.extract._make_id(parent, has_parent, name),
+        "typedef", name, keyword + name + " " + kqtc.doc.source.type_text(w.tree, ty), kqtc.doc.extract._visibility(is_public),
+        c, parent, has_parent)
+    w.out.file.symbols.append(sym)
+    if has_parent {
+        kqtc.doc.extract._register_child(w, parent, sym.id)
+    }
+    if ty < 0 or w.tree.kinds[ty] != kqtc.frontend.ast.NodeKind.TYPE_VARIANT {
+        return
+    }
+    var items : array<int32> = w.tree.children(ty, kqtc.frontend.ast.Role.ITEMS)
+    var i : int32 = 0
+    while i < items.len() {
+        var item : int32 = items[i]
+        var decl : int32 = w.tree.child(item, kqtc.frontend.ast.Role.DECL)
+        if w.tree.kinds[item] == kqtc.frontend.ast.NodeKind.TYPE_STRUCT and decl >= 0 and w.tree.name_of(decl) != "" {
+            var case_name : string = w.tree.name_of(decl)
+            var cc : kqtc.doc.comment.DocComment = kqtc.doc.comment.parse(w.tree.extra_text(decl, kqtc.frontend.ast.Attr.DOC))
+            var case_sym : kqtc.doc.ir.DocSymbol = kqtc.doc.extract._symbol(w, decl, sym.id + "::" + case_name, "case",
+                case_name, kqtc.doc.extract._case_signature(w.tree, decl, case_name), sym.visibility, cc, sym.id, true)
+            if case_sym.summary == "" {
+                case_sym.summary = kqtc.doc.extract._field_doc(c.fields, case_name)
+            }
+            w.out.file.symbols.append(case_sym)
+            kqtc.doc.extract._register_child(w, sym.id, case_sym.id)
+        }
+        i = i + 1
+    }
+}
+
+/# `struct Circle { r : float64, ... }`: a case of a sum type and its fields. #/
+fn _case_signature(t : kqtc.frontend.ast.Ast, decl : int32, name : string) -> string {
+    var fields : array<int32> = t.children(decl, kqtc.frontend.ast.Role.FIELDS)
+    var out : array<string> = []
+    var i : int32 = 0
+    while i < fields.len() {
+        out.append(t.name_of(fields[i]) + " : " + kqtc.doc.source.type_text(t, t.child(fields[i], kqtc.frontend.ast.Role.TYPE)))
+        i = i + 1
+    }
+    if out.len() == 0 {
+        return "struct " + name + " {{ }}"
+    }
+    return "struct " + name + " {{ " + out.join(", ") + " }}"
+}
+
+/#
+A function, or a method of the class `parent`. `has_member` tells a member, whose
+visibility is `member_public` (its `export` flag otherwise).
+#/
+fn _visit_function(var w : Walk, n : int32, parent : string, has_parent : bool, is_override : bool,
+                   has_member : bool, member_public : bool) {
+    var is_public : bool = w.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT)
+    if has_member {
+        is_public = member_public
+    }
+    if not w.include_private and not is_public {
+        return
+    }
+    var name : string = w.tree.name_of(n)
+    var id_name : string = name
+    if name == "" {
+        id_name = "<lambda>"
+    }
+    var kind : string = "fn"
+    if has_parent {
+        kind = "method"
+    }
+    if w.tree.kinds[n] == kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+        // `operator <`, its page named by a word (`operator_lt`): a symbol names no file.
+        var symbol : string = w.tree.extra_text(n, kqtc.frontend.ast.Attr.SYMBOL)
+        kind = "operator"
+        name = "operator " + symbol
+        id_name = "operator_" + kqtc.doc.extract._operator_word(symbol)
+        if symbol == "neg" {
+            // the unary `-`, which the parser names apart from the binary one
+            name = "operator -"
+            id_name = "operator_neg"
+        }
+    }
+    var has_doc : bool = w.tree.has_extra_text(n, kqtc.frontend.ast.Attr.DOC)
+    var raw : string = w.tree.extra_text(n, kqtc.frontend.ast.Attr.DOC)
+    var c : kqtc.doc.comment.DocComment = kqtc.doc.comment.parse(raw)
+    var visibility : string = "private"
+    if is_public {
+        visibility = "public"
+    }
+    var sym : kqtc.doc.ir.DocSymbol = kqtc.doc.extract._symbol(w, n, kqtc.doc.extract._make_id(parent, has_parent, id_name),
+        kind, name, kqtc.doc.extract._fn_signature(w.tree, n, name), visibility, c, parent, has_parent)
+    sym.inherit_mode = kqtc.doc.extract.inherit_mode(raw, has_doc, is_override)
+    w.out.file.symbols.append(sym)
+    if has_parent {
+        kqtc.doc.extract._register_child(w, parent, sym.id)
+    }
+}
+
+/# A class or an actor, then its members. #/
+fn _visit_class(var w : Walk, n : int32, parent : string, has_parent : bool) {
+    var is_public : bool = w.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT)
+    if not w.include_private and not is_public {
+        return
+    }
+    var name : string = w.tree.name_of(n)
+    var kind : string = "class"
+    if w.tree.flag(n, kqtc.frontend.ast.Attr.INTERFACE) {
+        kind = "interface"
+    } else if w.tree.flag(n, kqtc.frontend.ast.Attr.ACTOR) {
+        kind = "actor"
+    }
+    var c : kqtc.doc.comment.DocComment = kqtc.doc.comment.parse(w.tree.extra_text(n, kqtc.frontend.ast.Attr.DOC))
+    var sym : kqtc.doc.ir.DocSymbol = kqtc.doc.extract._symbol(w, n, kqtc.doc.extract._make_id(parent, has_parent, name),
+        kind, name, kqtc.doc.extract._class_signature(w.tree, n, name), kqtc.doc.extract._visibility(is_public), c, parent, has_parent)
+    w.out.file.symbols.append(sym)
+    if has_parent {
+        kqtc.doc.extract._register_child(w, parent, sym.id)
+    }
+    var base_nodes : array<int32> = w.tree.children(n, kqtc.frontend.ast.Role.EXTENDS)
+    if base_nodes.len() > 0 {
+        var bases : array<string> = []
+        var b : int32 = 0
+        while b < base_nodes.len() {
+            bases.append(kqtc.doc.extract.base_name(w.tree, base_nodes[b]))
+            b = b + 1
+        }
+        w.out.class_ids.append(sym.id)
+        w.out.class_bases.append(bases)
+    }
+    var block : int32 = w.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return
+    }
+    var members : array<int32> = w.tree.children(block, kqtc.frontend.ast.Role.MEMBERS)
+    var i : int32 = 0
+    while i < members.len() {
+        var m : int32 = members[i]
+        if w.tree.kinds[m] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER {
+            // A member's visibility is its access modifier: only `private` hides it.
+            var is_override : bool = w.tree.flag(m, kqtc.frontend.ast.Attr.OVERRIDE)
+            var member_public : bool = not w.tree.flag(m, kqtc.frontend.ast.Attr.PRIVATE)
+            var decls : array<int32> = w.tree.children(m, kqtc.frontend.ast.Role.DECLARATIONS)
+            var j : int32 = 0
+            while j < decls.len() {
+                var k : enum kqtc.frontend.ast.NodeKind = w.tree.kinds[decls[j]]
+                if k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or k == kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+                    kqtc.doc.extract._visit_function(w, decls[j], sym.id, true, is_override, true, member_public)
+                } else if k == kqtc.frontend.ast.NodeKind.VAR_DECL or k == kqtc.frontend.ast.NodeKind.CONST_DECL {
+                    kqtc.doc.extract._visit_var(w, decls[j], sym.id, true, true, member_public)
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+/# A struct, then its fields. #/
+fn _visit_struct(var w : Walk, n : int32, parent : string, has_parent : bool) {
+    var is_public : bool = w.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT)
+    if not w.include_private and not is_public {
+        return
+    }
+    var name : string = w.tree.name_of(n)
+    var c : kqtc.doc.comment.DocComment = kqtc.doc.comment.parse(w.tree.extra_text(n, kqtc.frontend.ast.Attr.DOC))
+    var sym : kqtc.doc.ir.DocSymbol = kqtc.doc.extract._symbol(w, n, kqtc.doc.extract._make_id(parent, has_parent, name),
+        "struct", name, "struct " + name + kqtc.doc.source.type_params_text(w.tree, n), kqtc.doc.extract._visibility(is_public),
+        c, parent, has_parent)
+    w.out.file.symbols.append(sym)
+    if has_parent {
+        kqtc.doc.extract._register_child(w, parent, sym.id)
+    }
+    var fields : array<int32> = w.tree.children(n, kqtc.frontend.ast.Role.FIELDS)
+    var i : int32 = 0
+    while i < fields.len() {
+        kqtc.doc.extract._visit_var(w, fields[i], sym.id, true, true, true)
+        i = i + 1
+    }
+}
+
+/# An enum, then its values (a value without a doc-comment takes its `@field` text). #/
+fn _visit_enum(var w : Walk, n : int32, parent : string, has_parent : bool) {
+    var is_public : bool = w.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT)
+    if not w.include_private and not is_public {
+        return
+    }
+    var name : string = w.tree.name_of(n)
+    var c : kqtc.doc.comment.DocComment = kqtc.doc.comment.parse(w.tree.extra_text(n, kqtc.frontend.ast.Attr.DOC))
+    var sym : kqtc.doc.ir.DocSymbol = kqtc.doc.extract._symbol(w, n, kqtc.doc.extract._make_id(parent, has_parent, name),
+        "enum", name, "enum " + name, kqtc.doc.extract._visibility(is_public), c, parent, has_parent)
+    w.out.file.symbols.append(sym)
+    if has_parent {
+        kqtc.doc.extract._register_child(w, parent, sym.id)
+    }
+    var values : array<int32> = w.tree.children(n, kqtc.frontend.ast.Role.VALUES)
+    var i : int32 = 0
+    while i < values.len() {
+        var v : int32 = values[i]
+        var v_name : string = w.tree.name_of(v)
+        if v_name != "" {
+            var vc : kqtc.doc.comment.DocComment = kqtc.doc.comment.parse(w.tree.extra_text(v, kqtc.frontend.ast.Attr.DOC))
+            var value_node : int32 = w.tree.child(v, kqtc.frontend.ast.Role.VALUE)
+            var value : string = kqtc.doc.source.expr_text(w.tree, value_node)
+            var signature : string = v_name
+            if value != "" {
+                signature = v_name + " = " + value
+            }
+            var v_sym : kqtc.doc.ir.DocSymbol = kqtc.doc.extract._symbol(w, v, sym.id + "::" + v_name, "value", v_name,
+                signature, sym.visibility, vc, sym.id, true)
+            if v_sym.summary == "" {
+                v_sym.summary = kqtc.doc.extract._field_doc(c.fields, v_name)
+            }
+            v_sym.default_value = value
+            w.out.file.symbols.append(v_sym)
+            kqtc.doc.extract._register_child(w, sym.id, v_sym.id)
+        }
+        i = i + 1
+    }
+}
+
+/# An extension, then its methods. #/
+fn _visit_extension(var w : Walk, n : int32, parent : string, has_parent : bool) {
+    var is_public : bool = w.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT)
+    if not w.include_private and not is_public {
+        return
+    }
+    var name : string = w.tree.name_of(n)
+    var op : string = "is"
+    if w.tree.flag(n, kqtc.frontend.ast.Attr.ISFROM) {
+        op = "isfrom"
+    }
+    var signature : string = "extension<" + kqtc.doc.extract._dotted(w.tree, w.tree.child(n, kqtc.frontend.ast.Role.VAR_NAME))
+        + " : " + name + " " + op + " " + kqtc.doc.source.type_text(w.tree, w.tree.child(n, kqtc.frontend.ast.Role.TYPE)) + ">"
+    var implemented : array<string> = []
+    for var held in w.tree.children(n, kqtc.frontend.ast.Role.EXTENDS) {
+        implemented.append(kqtc.doc.source.parent_text(w.tree, held))
+    }
+    if implemented.len() > 0 {
+        signature = signature + " implements " + implemented.join(", ")
+    }
+    var c : kqtc.doc.comment.DocComment = kqtc.doc.comment.parse(w.tree.extra_text(n, kqtc.frontend.ast.Attr.DOC))
+    var sym : kqtc.doc.ir.DocSymbol = kqtc.doc.extract._symbol(w, n, kqtc.doc.extract._make_id(parent, has_parent, name),
+        "extension", name, signature, kqtc.doc.extract._visibility(is_public), c, parent, has_parent)
+    w.out.file.symbols.append(sym)
+    if has_parent {
+        kqtc.doc.extract._register_child(w, parent, sym.id)
+    }
+    // Its methods, as those of a class: `<extension>::<method>`.
+    var block : int32 = w.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return
+    }
+    for var f in w.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        if w.tree.kinds[f] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+            kqtc.doc.extract._visit_function(w, f, sym.id, true, false, false, false)
+        } else if w.tree.kinds[f] == kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+            // an operator is as public as its extension
+            kqtc.doc.extract._visit_function(w, f, sym.id, true, false, true, is_public)
+        }
+    }
+}
+
+/#
+A variable, a constant, or a field (of a class: `has_member`, of a struct). A
+field without a doc-comment takes the `@field` text of its parent.
+#/
+fn _visit_var(var w : Walk, n : int32, parent : string, has_parent : bool, has_member : bool, member_public : bool) {
+    var is_public : bool = w.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT)
+    if has_member {
+        is_public = member_public
+    }
+    if not w.include_private and not is_public {
+        return
+    }
+    var name : string = w.tree.name_of(n)
+    var k : enum kqtc.frontend.ast.NodeKind = w.tree.kinds[n]
+    var field_type : string = kqtc.doc.source.type_text(w.tree, w.tree.child(n, kqtc.frontend.ast.Role.TYPE))
+    var default_value : string = ""
+    if k != kqtc.frontend.ast.NodeKind.STRUCT_FIELD {
+        default_value = kqtc.doc.source.expr_text(w.tree, w.tree.child(n, kqtc.frontend.ast.Role.VALUE))
+    }
+    // A struct field is written `name : type`, without a keyword.
+    var signature : string = name
+    if k == kqtc.frontend.ast.NodeKind.CONST_DECL {
+        signature = "const " + name
+    } else if k != kqtc.frontend.ast.NodeKind.STRUCT_FIELD {
+        if w.tree.flag(n, kqtc.frontend.ast.Attr.MUTABLE) {
+            signature = "var " + name
+        } else {
+            signature = "val " + name
+        }
+    }
+    // `transient` is a flag of the member the field is declared in (spec 8.14)
+    var member : int32 = w.tree.parents[n]
+    if member >= 0 and w.tree.kinds[member] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER and w.tree.flag(member, kqtc.frontend.ast.Attr.TRANSIENT) {
+        signature = "transient " + signature
+    }
+    if field_type != "" {
+        signature = signature + " : " + field_type
+    }
+    if default_value != "" {
+        signature = signature + " = " + default_value
+    }
+    var c : kqtc.doc.comment.DocComment = kqtc.doc.comment.parse(w.tree.extra_text(n, kqtc.frontend.ast.Attr.DOC))
+    var sym : kqtc.doc.ir.DocSymbol = kqtc.doc.extract._symbol(w, n, kqtc.doc.extract._make_id(parent, has_parent, name),
+        "field", name, signature, kqtc.doc.extract._visibility(is_public), c, parent, has_parent)
+    if sym.summary == "" and has_parent {
+        var p : int32 = kqtc.doc.extract._find(w, parent)
+        if p >= 0 {
+            sym.summary = kqtc.doc.extract._symbol_field_doc(w.out.file.symbols[p].fields, name)
+        }
+    }
+    sym.field_type = field_type
+    sym.default_value = default_value
+    w.out.file.symbols.append(sym)
+    if has_parent {
+        kqtc.doc.extract._register_child(w, parent, sym.id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/# The symbol of node `n`, with the parts of its doc-comment `c`. #/
+fn _symbol(w : Walk, n : int32, id : string, kind : string, name : string, signature : string, visibility : string,
+           c : kqtc.doc.comment.DocComment, parent : string, has_parent : bool) -> kqtc.doc.ir.DocSymbol {
+    var sym : kqtc.doc.ir.DocSymbol = kqtc.doc.ir.DocSymbol(id, kind, name, signature, visibility,
+        kqtc.doc.ir.DocSource(w.source_file, w.tree.lines[n]), c.summary, c.description_md)
+    sym.parent = parent
+    sym.has_parent = has_parent
+    var i : int32 = 0
+    while i < c.params.len() {
+        sym.params.append(kqtc.doc.ir.DocParamIR(c.params[i].name, c.params[i].doc_md))
+        i = i + 1
+    }
+    i = 0
+    while i < c.typeparams.len() {
+        sym.typeparams.append(kqtc.doc.ir.DocParamIR(c.typeparams[i].name, c.typeparams[i].doc_md))
+        i = i + 1
+    }
+    i = 0
+    while i < c.fields.len() {
+        sym.fields.append(kqtc.doc.ir.DocParamIR(c.fields[i].name, c.fields[i].doc_md))
+        i = i + 1
+    }
+    sym.returns_md = c.returns_md
+    i = 0
+    while i < c.throws.len() {
+        sym.throws.append(kqtc.doc.ir.DocThrowIR(c.throws[i].type_name, c.throws[i].doc_md))
+        i = i + 1
+    }
+    i = 0
+    while i < c.examples.len() {
+        var e : kqtc.doc.comment.DocExample = c.examples[i]
+        sym.examples.append(kqtc.doc.ir.DocExampleIR(e.lang, e.code, e.title, e.testable))
+        i = i + 1
+    }
+    i = 0
+    while i < c.see.len() {
+        sym.see.append(kqtc.doc.ir.DocSeeIR(c.see[i].ref))
+        i = i + 1
+    }
+    sym.since = c.since
+    sym.effects = c.effects
+    sym.is_deprecated = c.is_deprecated
+    sym.deprecated_message = c.deprecated_msg
+    sym.has_deprecated_message = c.deprecated_msg != ""
+    return sym
+}
+
+/#
+The inheritance mode of a method:
+`inheritdoc` when its comment says `@inheritdoc`; for an override, `implicit`
+when it has no comment of substance, else `none`.
+@param raw          The text of its doc-comment.
+@param has_doc      Whether it has one.
+@param is_override  Whether it overrides a base method.
+#/
+export fn inherit_mode(raw : string, has_doc : bool, is_override : bool) -> string {
+    if not has_doc or kqtc.doc.comment.strip(raw) == "" {
+        if is_override {
+            return "implicit"
+        }
+        return "none"
+    }
+    var c : kqtc.doc.comment.DocComment = kqtc.doc.comment.parse(raw)
+    if c.has_inheritdoc {
+        return "inheritdoc"
+    }
+    if not is_override {
+        return "none"
+    }
+    if c.summary != "" or c.description_md != "" or c.params.len() > 0 or c.returns_md != "" {
+        return "none"
+    }
+    return "implicit"
+}
+
+/#
+A base class of a class as its inheritance table names it
+(the declared name): the dotted name. A base given type arguments (`Holder<int32>`)
+is written there in a debugging form that no symbol id matches: it is written
+`Name<…>` here, which matches none either.
+@param t  The syntax tree.
+@param n  A `PARENT` node.
+#/
+export fn base_name(t : kqtc.frontend.ast.Ast, n : int32) -> string {
+    var name : string = kqtc.doc.extract._dotted(t, t.child(n, kqtc.frontend.ast.Role.NAME))
+    var args : array<int32> = t.children(n, kqtc.frontend.ast.Role.TYPE_ARGS)
+    if args.len() > 0 and t.kinds[args[0]] != kqtc.frontend.ast.NodeKind.TYPE_PARAM {
+        return name + "<" + kqtc.doc.source.ELLIPSIS + ">"
+    }
+    return name
+}
+
+/# The names of an identifier's parts, dotted (`str(CompoundIdentifier)`). #/
+fn _dotted(t : kqtc.frontend.ast.Ast, n : int32) -> string {
+    if n < 0 {
+        return ""
+    }
+    if t.kinds[n] == kqtc.frontend.ast.NodeKind.NAME {
+        return t.texts[n]
+    }
+    var parts : array<int32> = t.children(n, kqtc.frontend.ast.Role.PARTS)
+    var names : array<string> = []
+    var i : int32 = 0
+    while i < parts.len() {
+        names.append(t.texts[parts[i]])
+        i = i + 1
+    }
+    return names.join(".")
+}
+
+/# `fn name<T>(var a : T, b : int32 = 0) [handles Type.signal, ...] var -> R`. #/
+fn _fn_signature(t : kqtc.frontend.ast.Ast, n : int32, name : string) -> string {
+    var args : array<int32> = t.children(n, kqtc.frontend.ast.Role.ARGUMENTS)
+    var out : array<string> = []
+    var i : int32 = 0
+    while i < args.len() {
+        var a : int32 = args[i]
+        var s : string = kqtc.doc.extract._dotted(t, t.child(a, kqtc.frontend.ast.Role.NAME))
+        if t.flag(a, kqtc.frontend.ast.Attr.MUTABLE) {
+            s = "var " + s
+        }
+        var ty : int32 = t.child(a, kqtc.frontend.ast.Role.TYPE)
+        if ty >= 0 {
+            s = s + " : " + kqtc.doc.source.type_text(t, ty)
+        }
+        var value : int32 = t.child(a, kqtc.frontend.ast.Role.VALUE)
+        if value >= 0 {
+            s = s + " = " + kqtc.doc.source.expr_text(t, value)
+        }
+        out.append(s)
+        i = i + 1
+    }
+    var sig : string = "fn " + name + kqtc.doc.source.type_params_text(t, n) + "(" + out.join(", ") + ")"
+    if t.kinds[n] == kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+        sig = name + " (" + out.join(", ") + ")"
+    }
+    // the signals a method receives (spec 11.13 rule 2): for each, the type's path then the signal's name
+    var handled : array<string> = []
+    var pending : string = ""
+    for var part in t.children(n, kqtc.frontend.ast.Role.HANDLES) {
+        if t.kinds[part] == kqtc.frontend.ast.NodeKind.IDENT {
+            pending = kqtc.doc.extract._dotted(t, part)
+        } else {
+            handled.append(pending + "." + t.texts[part])
+        }
+    }
+    if handled.len() > 0 {
+        sig = sig + " handles " + handled.join(", ")
+    }
+    if t.flag(n, kqtc.frontend.ast.Attr.MUT_SELF) {
+        sig = sig + " var"
+    }
+    var ret : int32 = t.child(n, kqtc.frontend.ast.Role.RETURN_TYPE)
+    if ret >= 0 {
+        sig = sig + " -> " + kqtc.doc.source.type_text(t, ret)
+    }
+    return sig
+}
+
+/# `class Name<T> extends A, B<T> implements I` (`actor class` for an actor, `exclusive class`, `interface Name extends I` for an interface). #/
+fn _class_signature(t : kqtc.frontend.ast.Ast, n : int32, name : string) -> string {
+    var keyword : string = "class "
+    if t.flag(n, kqtc.frontend.ast.Attr.INTERFACE) {
+        keyword = "interface "
+    }
+    var sig : string = keyword + name + kqtc.doc.source.type_params_text(t, n)
+    if t.flag(n, kqtc.frontend.ast.Attr.ACTOR) {
+        sig = "actor " + sig
+    }
+    if t.flag(n, kqtc.frontend.ast.Attr.EXCLUSIVE) {
+        sig = "exclusive " + sig
+    }
+    var bases : array<string> = []
+    var implemented : array<string> = []
+    for var parent in t.children(n, kqtc.frontend.ast.Role.EXTENDS) {
+        if t.flag(parent, kqtc.frontend.ast.Attr.IMPLEMENTS) {
+            implemented.append(kqtc.doc.source.parent_text(t, parent))
+        } else {
+            bases.append(kqtc.doc.source.parent_text(t, parent))
+        }
+    }
+    if bases.len() > 0 {
+        sig = sig + " extends " + bases.join(", ")
+    }
+    if implemented.len() > 0 {
+        sig = sig + " implements " + implemented.join(", ")
+    }
+    return sig
+}
+
+/# `public` or `private`. #/
+fn _visibility(is_public : bool) -> string {
+    if is_public {
+        return "public"
+    }
+    return "private"
+}
+
+/# `parent::name`, or `name` at the top. #/
+fn _make_id(parent : string, has_parent : bool, name : string) -> string {
+    if has_parent and parent != "" {
+        return parent + "::" + name
+    }
+    return name
+}
+
+/# The index of the first symbol with id `id`, or -1. #/
+fn _find(w : Walk, id : string) -> int32 {
+    var i : int32 = 0
+    while i < w.out.file.symbols.len() {
+        if w.out.file.symbols[i].id == id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# Record `child` among the children of the first symbol with id `parent`. #/
+fn _register_child(var w : Walk, parent : string, child : string) {
+    var p : int32 = kqtc.doc.extract._find(w, parent)
+    if p >= 0 {
+        w.out.file.symbols[p].children.append(child)
+    }
+}
+
+/# The text of the first `@field name` among `fields` (`""` if none). #/
+fn _field_doc(fields : array<kqtc.doc.comment.DocParam>, name : string) -> string {
+    var i : int32 = 0
+    while i < fields.len() {
+        if fields[i].name == name {
+            return fields[i].doc_md
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+/# The same among the fields of a symbol. #/
+fn _symbol_field_doc(fields : array<kqtc.doc.ir.DocParamIR>, name : string) -> string {
+    var i : int32 = 0
+    while i < fields.len() {
+        if fields[i].name == name {
+            return fields[i].doc_md
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+/# The word an operator's page is named by (`<` is `lt`). #/
+fn _operator_word(symbol : string) -> string {
+    var symbols : array<string> = ["+", "-", "*", "/", "/:", "%", "==", "!=", "<", ">", "<=", ">=",
+                                   "&", "|", "^", "<<", ">>", "~", "[]", "[]=", "string"]
+    var words : array<string> = ["add", "sub", "mul", "div", "floordiv", "mod", "eq", "ne", "lt", "gt", "le", "ge",
+                                 "and", "or", "xor", "shl", "shr", "not", "index", "set_index", "string"]
+    var i : int32 = 0
+    while i < symbols.len() {
+        if symbols[i] == symbol {
+            return words[i]
+        }
+        i = i + 1
+    }
+    return "op"
+}

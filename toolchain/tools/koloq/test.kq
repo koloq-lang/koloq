@@ -1,0 +1,819 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `test`: building and running the tests, their events and report.
+
+import io
+import io.file
+import fs
+import encoding.json
+import kqtc.argparse
+import kqtc.pkg.errors
+import kqtc.pkg.manifest
+import kqtc.pkg.pyrepr
+import kqtc.pkg.policy
+import kqtc.pkg.util
+import kqtc.pkg.workspace
+import kqtc.pkg.build
+import kqtc.pkg.tests
+import kqtc.check
+import sys
+import fs.temp
+
+// — test events (spec 6.10, *Test events*) —
+
+fn test_found_event(name : string, kind : string, file : string, line : int32, symbol : string) {
+    var e : encoding.json.JsonValue = encoding.json.json_object()
+    e.set("reason", encoding.json.json_string("test"))
+    e.set("name", encoding.json.json_string(name))
+    e.set("kind", encoding.json.json_string(kind))
+    e.set("file", encoding.json.json_string(file))
+    e.set("line", encoding.json.json_int(cast<int64>(line)))
+    e.set("symbol", encoding.json.json_string(symbol))
+    kqtc.pkg.build.emit_event(e)
+}
+
+fn test_started_event(name : string) {
+    var e : encoding.json.JsonValue = encoding.json.json_object()
+    e.set("reason", encoding.json.json_string("test-started"))
+    e.set("name", encoding.json.json_string(name))
+    kqtc.pkg.build.emit_event(e)
+}
+
+fn test_result_event(name : string, outcome : string, code : int32, output : string, status : string, detail : string, expected : string, profile : string = "", profiled : bool = false) {
+    var e : encoding.json.JsonValue = encoding.json.json_object()
+    e.set("reason", encoding.json.json_string("test-result"))
+    e.set("name", encoding.json.json_string(name))
+    e.set("outcome", encoding.json.json_string(outcome))
+    e.set("exit", encoding.json.json_int(cast<int64>(code)))
+    e.set("output", encoding.json.json_string(output))
+    e.set("status", encoding.json.json_string(status))
+    e.set("detail", encoding.json.json_string(detail))
+    e.set("expected", encoding.json.json_string(expected))
+    if profiled {
+        // under --prof (spec 6.13 rule 14): the test's profile, "" when it left none
+        e.set("profile", encoding.json.json_string(profile))
+    }
+    kqtc.pkg.build.emit_event(e)
+}
+
+fn test_summary_event(passed : int32, failed : int32) {
+    var e : encoding.json.JsonValue = encoding.json.json_object()
+    e.set("reason", encoding.json.json_string("test-summary"))
+    e.set("passed", encoding.json.json_int(cast<int64>(passed)))
+    e.set("failed", encoding.json.json_int(cast<int64>(failed)))
+    kqtc.pkg.build.emit_event(e)
+}
+
+fn safe_name(name : string) -> string {
+    var out : string = ""
+    var i : int32 = 0
+    while i < name.len() {
+        var c : char = name[i]
+        var n : uint32 = cast<uint32>(c)
+        var ok : bool = (n >= 48 and n <= 57) or (n >= 65 and n <= 90) or (n >= 97 and n <= 122) or c == '.' or c == '_' or c == '-' or n > 127
+        if ok {
+            out = out + cast<string>(c)
+        } else {
+            out = out + "_"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/# The build `test` runs: the member with its test dependencies, or the package with its own. #/
+fn test_build(project : kqtc.pkg.manifest.Manifest, root : string, manifest : kqtc.pkg.manifest.Manifest, member : bool, var options : kqtc.pkg.build.Options) -> kqtc.pkg.build.BuildResult {
+    if member {
+        options.only = [manifest.name()]
+        options.has_only = true
+        options.tested_member = manifest.name()
+        options.feature_member = manifest.name()
+        return kqtc.pkg.build.build_workspace(project, root, options)
+    }
+    options.include_tests = true
+    return kqtc.pkg.build.build(manifest, root, options)
+}
+
+fn cmd_test(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = project_root(args)
+    var project : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    var member_dir : string = ""
+    if kqtc.pkg.workspace.is_workspace(project) {
+        member_dir = selected_member(args, root, project)
+        if member_dir.len() == 0 {
+            var names : array<string> = []
+            for var m in kqtc.pkg.workspace.discover_members(project, root) {
+                names.append(m.name())
+            }
+            cli_error("which member to test? pass -p <member> (members: {kqtc.pkg.util.sorted_strings(names).join(", ")})")
+        }
+    }
+    var manifest : kqtc.pkg.manifest.Manifest = project
+    var package_dir : string = root
+    if member_dir.len() > 0 {
+        manifest = kqtc.pkg.manifest.Manifest.load(manifest_path(member_dir))
+        package_dir = member_dir
+    }
+    var tests_root : string = kqtc.pkg.util.join(package_dir, manifest.effective_tests_dir())
+    var filter : string = args.get("filter")
+    var no_run : bool = args.flag("no_run")
+    var bless : bool = args.flag("bless")
+    if bless and (args.flag("doc") or no_run) {
+        cli_error("--bless compares nothing without running the tests: not with --doc or --no-run")
+    }
+    // The profiler (spec 6.13 rule 14): its options with --prof only, not to build or bless.
+    var profiling : bool = args.flag("prof")
+    if not profiling and (args.flag("instrument") or args.flag("heap") or args.flag("native_cpu") or args.get("period").len() > 0 or args.get("alloc_bytes").len() > 0 or args.get("timeline").len() > 0) {
+        cli_error("--instrument, --period, --alloc-bytes, --heap, --timeline and --native-cpu are the profiler's: add --prof")
+    }
+    if profiling and (no_run or bless) {
+        cli_error("--prof runs the tests to profile them: not with --no-run or --bless")
+    }
+    // The seeds (rule 15): every test under each, or the cases' own.
+    var seeds : array<string> = seeds_asked(args)
+    if seeds.len() > 0 and no_run {
+        cli_error("--seed and --seeds choose how the tests run: not with --no-run")
+    }
+    if seeds.len() > 1 and bless {
+        cli_error("--bless writes one output per reference: with --seed, not --seeds")
+    }
+    var jobs : int32 = sys.cpu_count()
+    if args.get("jobs").len() > 0 {
+        jobs = positive_number(args.get("jobs"), "-j")
+    }
+    var timeout : int32 = 60
+    if args.get("timeout").len() > 0 {
+        timeout = positive_number(args.get("timeout"), "--timeout")
+    }
+    // The test programs, the cases of tests/cases.toml (checked before anything is built),
+    // and the tests among them (spec 6.13 rules 2 and 3).
+    var programs : array<kqtc.pkg.tests.TestProgram> = []
+    var case_file : kqtc.pkg.tests.TestCases = kqtc.pkg.tests.TestCases()
+    if not args.flag("doc") {
+        programs = kqtc.pkg.tests.discover_tests(tests_root, "")
+        var program_names : array<string> = []
+        for var p in programs {
+            program_names.append(p.name)
+        }
+        case_file = kqtc.pkg.tests.read_cases(tests_root, program_names, kqtc.pkg.util.abspath(package_dir))
+    }
+    var named : array<string> = []
+    for var c in case_file.cases {
+        named.append(c.name)
+    }
+    var tests : array<kqtc.pkg.tests.TestProgram> = []
+    for var p in programs {
+        if p.name.starts_with(filter) and (not named.contains(p.name) or kqtc.pkg.tests.reference_of(tests_root, p.name).len() > 0) {
+            tests.append(p)
+        }
+    }
+    // With --no-run, the cases are not checked (rule 9).
+    var cases : array<kqtc.check.Case> = []
+    var case_lines : array<int32> = []
+    var case_stdout : array<string> = []
+    var case_seeds : array<string> = []
+    if not no_run {
+        var k : int32 = 0
+        while k < case_file.cases.len() {
+            if case_file.cases[k].id.starts_with(filter) {
+                cases.append(clone case_file.cases[k])
+                case_lines.append(case_file.lines[k])
+                case_stdout.append(case_file.stdout_files[k])
+                case_seeds.append(run_seeds(seeds, case_file.seeds[k], bless))
+            }
+            k = k + 1
+        }
+    }
+    var builds_library : bool = false
+    for var t in manifest.targets() {
+        if t == "nxl" or t == "nxd" {
+            builds_library = true
+        }
+    }
+    // The examples of the documentation comments, after the test programs (spec 6.13):
+    // only a package that builds a library has a module a program can import.
+    var doc_tests : array<kqtc.pkg.tests.DocTest> = []
+    if builds_library {
+        doc_tests = kqtc.pkg.tests.discover_doc_tests(kqtc.pkg.util.join(package_dir, manifest.effective_source_dir()), package_dir, filter)
+    }
+    if tests.len() == 0 and cases.len() == 0 and doc_tests.len() == 0 {
+        var what : string = "no test program under {tests_root}"
+        if args.flag("doc") {
+            what = "no example to run in the documentation comments under {kqtc.pkg.util.join(package_dir, manifest.effective_source_dir())}"
+        }
+        if filter.len() > 0 {
+            what = "no test matches '{filter}'"
+        }
+        if args.flag("allow_no_tests") {
+            if kqtc.pkg.build.json_messages() {
+                test_summary_event(0, 0)
+            } else {
+                io.eprintln("koloq test: {what} (allowed by --allow-no-tests)")
+            }
+            return 0
+        }
+        if kqtc.pkg.build.json_messages() {
+            cli_error("koloq test: {what} — add tests, or pass --allow-no-tests")
+        }
+        io.eprintln("error: koloq test: {what} — add tests, or pass --allow-no-tests")
+        return 1
+    }
+    if not builds_library {
+        cli_error("'{manifest.name()}' has tests but builds no library for them to import (targets={kqtc.pkg.pyrepr.list_repr(public_kinds(manifest.targets()))}) — put the code under test in a module ({manifest.effective_source_dir()}/lib.kq), keep the program in {manifest.effective_source_dir()}/main.kq, and add \"kqs\" to [package].targets")
+    }
+    var options : kqtc.pkg.build.Options = build_options(args, root, project)
+    var profile : kqtc.pkg.manifest.Profile = manifest.resolved_profile(options.profile_name)
+    var result : kqtc.pkg.build.BuildResult = test_build(project, root, manifest, member_dir.len() > 0, options)
+    build_finished()
+    if member_dir.len() > 0 {
+        // One build policy: the root's.
+        profile = project.resolved_profile(options.profile_name)
+    }
+    // The package tested, its dependencies and test dependencies: no other member.
+    var roots : array<string> = [manifest.name()]
+    if member_dir.len() > 0 {
+        roots.append(project.name())
+        for var m in kqtc.pkg.workspace.discover_members(project, root) {
+            roots.append(m.name())
+        }
+    }
+    var lib_dirs : array<string> = kqtc.pkg.build.test_lib_dirs_for(result, manifest, store_of(args), kqtc.pkg.policy.store_profile(options.profile_name, options.policies), roots)
+    var output_root : string = kqtc.pkg.util.join(result.target_dir, "tests")
+    var doc_root : string = kqtc.pkg.util.join(result.target_dir, "doctests")
+    if fs.exists(doc_root) {
+        fs.remove_dir(doc_root, true)
+    }
+    var events : bool = kqtc.pkg.build.json_messages()
+    if events {
+        // What the editor lists before anything runs (spec 6.10, *Test events*).
+        val all : string = seeds.join(",")
+        for var t in tests {
+            for var name in seeded_names(t.name, all) {
+                test_found_event(name, "program", t.source, 1, "")
+            }
+        }
+        var k : int32 = 0
+        while k < cases.len() {
+            for var name in seeded_names(cases[k].id, case_seeds[k]) {
+                test_found_event(name, "case", case_file.file, case_lines[k], "")
+            }
+            k = k + 1
+        }
+        for var d in doc_tests {
+            for var name in seeded_names(d.name, all) {
+                test_found_event(name, "doc", d.file, d.line, d.symbol)
+            }
+        }
+    }
+    // What to build: each test program once (its own test, its cases), then the doc tests.
+    var to_build : array<kqtc.pkg.tests.TestProgram> = clone tests
+    var reported : array<string> = []
+    for var t in tests {
+        reported.append(t.name)
+    }
+    for var c in cases {
+        var listed : bool = false
+        for var t in to_build {
+            if t.name == c.name {
+                listed = true
+            }
+        }
+        if not listed {
+            for var p in programs {
+                if p.name == c.name {
+                    to_build.append(p)
+                }
+            }
+        }
+    }
+    for var d in doc_tests {
+        to_build.append(kqtc.pkg.tests.write_doc_test(d, doc_root))
+        reported.append(d.name)
+    }
+    var built_names : array<string> = []
+    var built_paths : array<string> = []
+    var broken_names : array<string> = []
+    var broken_messages : array<string> = []
+    var failed : array<string> = []
+    var runtime_dir : string = kqtc.pkg.util.join(result.target_dir, kqtc.pkg.build.RUNTIME_DIR)
+    var n : int32 = 0
+    while n < to_build.len() {
+        var test : kqtc.pkg.tests.TestProgram = to_build[n]
+        n = n + 1
+        var problem : string = ""
+        try {
+            var nxe : string = kqtc.pkg.tests.build_test_program(test, output_root, lib_dirs, profile, args.flag("no_implicit_libs"), kqtc.pkg.build.memory_argv(manifest), options, result.toolchain)
+            // The packages' descriptors next to the test program, where the VM looks.
+            var test_runtime : string = kqtc.pkg.util.join(kqtc.pkg.util.dirname(nxe), kqtc.pkg.build.RUNTIME_DIR)
+            if fs.exists(test_runtime) {
+                fs.remove_dir(test_runtime, true)
+            }
+            if fs.is_dir(runtime_dir) {
+                fs.copy_tree(runtime_dir, test_runtime)
+            }
+            // The tested package's runtime.toml, under the test program's own name.
+            var package_runtime : string = kqtc.pkg.util.join(kqtc.pkg.util.join(runtime_dir, manifest.name()), "runtime.toml")
+            if fs.is_file(package_runtime) {
+                var base : string = nxe.substring(kqtc.pkg.util.dirname(nxe).len() + 1, nxe.len() - 4)
+                fs.mkdir_all(kqtc.pkg.util.join(test_runtime, base))
+                fs.copy(package_runtime, kqtc.pkg.util.join(kqtc.pkg.util.join(test_runtime, base), "runtime.toml"))
+            }
+            built_names.append(test.name)
+            built_paths.append(nxe)
+        } catch (e : kqtc.pkg.errors.PackageException) {
+            problem = e.message
+        }
+        if problem.len() > 0 {
+            broken_names.append(test.name)
+            broken_messages.append(problem)
+            // Its cases say what they make of it when they are checked; its own test fails here.
+            if reported.contains(test.name) {
+                var where : string = ""
+                for var d in doc_tests {
+                    if d.name == test.name {
+                        where = "\n  example of {d.symbol} at {d.origin}"
+                    }
+                }
+                if events {
+                    test_result_event(test.name, "build-failed", 0, problem + where, "COMPILE_FAIL", "", "", "", profiling)
+                } else {
+                    io.eprintln("test {test.name} ... BUILD FAILED\n{problem}{where}")
+                }
+                failed.append(test.name)
+            }
+        }
+    }
+    if no_run {
+        var built_tests : int32 = 0
+        for var b in built_names {
+            if reported.contains(b) {
+                built_tests = built_tests + 1
+                if events {
+                    test_result_event(b, "built", 0, "", "", "", "")
+                }
+            }
+        }
+        if events {
+            test_summary_event(built_tests, failed.len())
+        } else {
+            io.eprintln("koloq test: built {built_tests} test program(s), not run (--no-run)")
+        }
+        if failed.len() > 0 {
+            return 1
+        }
+        return 0
+    }
+    // The runs, in the order of rule 11: the test programs and the cases by name, then the doc tests.
+    var package_abs : string = kqtc.pkg.util.abspath(package_dir)
+    var named_runs : array<kqtc.check.Case> = []
+    var named_files : array<string> = []
+    var named_seeds : array<string> = []
+    for var t in tests {
+        if built_names.contains(t.name) {
+            named_runs.append(program_case(t.name, kqtc.pkg.util.abspath(tests_root), package_abs))
+            named_files.append(kqtc.pkg.tests.reference_of(tests_root, t.name))
+            named_seeds.append(seeds.join(","))
+        }
+    }
+    var k : int32 = 0
+    while k < cases.len() {
+        named_runs.append(clone cases[k])
+        named_files.append(case_stdout[k])
+        named_seeds.append(case_seeds[k])
+        k = k + 1
+    }
+    var plain : array<kqtc.check.Case> = []
+    var plain_files : array<string> = []
+    var plain_seeds : array<string> = []
+    for var at in name_order(named_runs) {
+        plain.append(clone named_runs[at])
+        plain_files.append(named_files[at])
+        plain_seeds.append(named_seeds[at])
+    }
+    for var d in doc_tests {
+        if built_names.contains(d.name) {
+            var c : kqtc.check.Case = program_case(d.name, kqtc.pkg.util.abspath(doc_root), package_abs)
+            c.expect.stdout_set = false
+            plain.append(c)
+            plain_files.append("")
+            plain_seeds.append(seeds.join(","))
+        }
+    }
+    // Each run under each of its seeds, one after the other (rule 15).
+    var runs : array<kqtc.check.Case> = []
+    var stdout_files : array<string> = []
+    var replays : array<string> = []
+    var member_option : string = ""
+    if member_dir.len() > 0 {
+        member_option = " -p {manifest.name()}"
+    }
+    k = 0
+    while k < plain.len() {
+        if plain_seeds[k].len() == 0 {
+            runs.append(clone plain[k])
+            stdout_files.append(plain_files[k])
+            replays.append("")
+        } else {
+            for var seed in plain_seeds[k].split(",") {
+                runs.append(seeded_case(plain[k], seed))
+                stdout_files.append(plain_files[k])
+                replays.append("koloq test {plain[k].id} --seed {seed}{member_option}")
+            }
+        }
+        k = k + 1
+    }
+    var data_homes : array<string> = []
+    var i : int32 = 0
+    while i < runs.len() {
+        var c : kqtc.check.Case = runs[i]
+        c.built = true
+        var at : int32 = built_names.index_of(c.name)
+        if at >= 0 {
+            c.nxe = built_paths[at]
+        } else {
+            c.build_failure = broken_messages[broken_names.index_of(c.name)]
+        }
+        // Data directories of its own, new, removed after the runs.
+        var data_home : string = fs.temp.create_dir_path("koloq-test-" + safe_name(c.id) + "-", "", "")
+        data_homes.append(data_home)
+        var env : array<string> = ["KOLOQ_DATA_HOME=" + data_home]
+        for var kv in c.env {
+            env.append(kv)
+        }
+        c.env = env
+        if bless and stdout_files[i].len() > 0 {
+            c.expect.stdout_set = false
+        }
+        runs[i] = c
+        i = i + 1
+    }
+    var run_options : kqtc.check.RunOptions = kqtc.check.RunOptions()
+    run_options.nvm = result.toolchain.kqvm_path()
+    run_options.kqvm_args = ["-l", result.target_dir]
+    var variables : array<string> = program_env(result.target_dir, "")
+    var v : int32 = 0
+    while v < variables.len() {
+        run_options.env.append(variables[v] + "=" + variables[v + 1])
+        v = v + 2
+    }
+    run_options.build_dir = kqtc.pkg.util.join(result.target_dir, "test-runs")
+    run_options.run_timeout = timeout
+    if profiling {
+        // Under the profiler, one test at a time: the timings of tests side by side mix.
+        var profiler : string = nxprof_path(result)
+        if profiler.len() == 0 {
+            cli_error("koloq-prof not found beside {result.toolchain.kqvm_path()} nor on PATH: install the toolchain's profiler")
+        }
+        run_options.profiler = [profiler, "run", "--quiet"]
+        for var a in profiler_options(args) {
+            run_options.profiler.append(a)
+        }
+        var roots : array<string> = source_roots(result)
+        var s : int32 = 0
+        while s + 1 < roots.len() {
+            run_options.profiler.append("--source-root")
+            run_options.profiler.append("{roots[s]}={roots[s + 1]}")
+            s = s + 2
+        }
+        run_options.profile_dir = kqtc.pkg.util.join(result.target_dir, "test-profiles")
+        jobs = 1
+    }
+    // The runs side by side, `jobs` at a time; each result waited for in order (rule 11).
+    var workers : array<kqtc.check.Worker> = []
+    var w : int32 = 0
+    while w < jobs and w < runs.len() {
+        workers.append(spawn<kqtc.check.Worker>())
+        w = w + 1
+    }
+    var futures : array<future<kqtc.check.Result>> = []
+    i = 0
+    while i < runs.len() {
+        var f = async workers[i % workers.len()].run_one(clone run_options, clone runs[i])
+        futures.append(f)
+        i = i + 1
+    }
+    var total : int32 = failed.len()
+    i = 0
+    while i < runs.len() {
+        var c : kqtc.check.Case = runs[i]
+        if events {
+            test_started_event(c.id)
+        }
+        var f : future<kqtc.check.Result> = futures[i]
+        var r = await f
+        total = total + 1
+        if bless and stdout_files[i].len() > 0 and r.status == "PASS" {
+            var now : string = kqtc.check.kept_lines(r.out, c.expect.stdout_prefix)
+            if kqtc.check.text(io.file.read_file(stdout_files[i])) != now {
+                io.file.write_file(stdout_files[i], now)
+                io.eprintln("blessed {stdout_files[i]}")
+            }
+        }
+        var limit : int32 = timeout
+        if c.timeout > 0 {
+            limit = c.timeout
+        }
+        report_test(r, limit, events, profiling)
+        if r.status != "PASS" {
+            var line : string = c.id
+            if replays[i].len() > 0 {
+                line = "{c.id} (replay: {replays[i]})"
+            }
+            failed.append(line)
+        }
+        i = i + 1
+    }
+    for var d in data_homes {
+        fs.remove_dir(d, true)
+    }
+    if events {
+        test_summary_event(total - failed.len(), failed.len())
+        if failed.len() > 0 {
+            return 1
+        }
+        return 0
+    }
+    io.eprintln("koloq test: {total - failed.len()} passed, {failed.len()} failed")
+    for var f in failed {
+        io.eprintln("  failed: {f}")
+    }
+    if failed.len() > 0 {
+        return 1
+    }
+    return 0
+}
+
+/# A test program (or a doc test) of `programs_dir` as a case of the engine: it must exit with 0 and print its reference when it has one (spec 6.13 rule 2). #/
+fn program_case(name : string, programs_dir : string, package_dir : string) -> kqtc.check.Case {
+    var c : kqtc.check.Case = kqtc.check.Case()
+    c.explicit = true
+    c.id = name
+    c.name = name
+    c.programs_dir = kqtc.check.with_slash(programs_dir)
+    c.suite_dir = programs_dir
+    c.default_cwd = package_dir
+    c.expect.code_set = true
+    c.expect.code = 0
+    var ref : string = kqtc.pkg.tests.reference_of(programs_dir, name)
+    if ref.len() > 0 {
+        c.expect.stdout_set = true
+        c.expect.stdout = io.file.read_file(ref)
+    }
+    return c
+}
+
+/# The indexes of `runs` in the order of their names. #/
+fn name_order(runs : array<kqtc.check.Case>) -> array<int32> {
+    var ids : array<string> = []
+    for var c in runs {
+        ids.append(c.id)
+    }
+    var order : array<int32> = []
+    for var id in kqtc.pkg.util.sorted_strings(ids) {
+        order.append(ids.index_of(id))
+    }
+    return order
+}
+
+/# Why a test failed, as `FAILED (<why>)` says it (spec 6.13 rule 11). #/
+fn failure_reason(r : kqtc.check.Result, limit : int32) -> string {
+    if r.status == "TIMEOUT" {
+        return "timeout {limit} s"
+    }
+    if r.status == "COMPILE_FAIL" {
+        return "did not compile"
+    }
+    if r.status == "ERROR" {
+        return "error"
+    }
+    if r.status == "FAULT" {
+        if r.code != 0 {
+            return "exit {r.code}"
+        }
+        return "fault"
+    }
+    if r.detail.starts_with("exit status") {
+        return "exit {r.code}"
+    }
+    if r.detail.starts_with("built, but") {
+        return "compiled"
+    }
+    return "output differs"
+}
+
+/# A test's line, or its event (spec 6.13 rule 11, 6.10). #/
+fn report_test(r : kqtc.check.Result, limit : int32, events : bool, profiled : bool) {
+    if events {
+        var outcome : string = "ok"
+        var output : string = r.out + r.err
+        if r.status == "COMPILE_FAIL" {
+            outcome = "build-failed"
+            output = r.detail
+        } else if r.status != "PASS" {
+            outcome = "failed"
+        }
+        test_result_event(r.id, outcome, r.code, output, r.status, r.detail, r.expected, r.profile, profiled)
+        return
+    }
+    if r.status == "PASS" {
+        io.eprintln("test {r.id} ... ok")
+    } else {
+        io.eprintln("test {r.id} ... FAILED ({failure_reason(r, limit)})")
+        for var line in r.detail.trim().split("\n") {
+            if line.len() > 0 {
+                io.eprintln("    " + line)
+            }
+        }
+    }
+    if r.profile.len() > 0 {
+        io.eprintln("    profile: {r.profile}")
+    }
+}
+
+/# The line `kqvm --deterministic` writes on its standard error as a run starts (kqvm 8 rule 3). #/
+val DETERMINISTIC_NOTICE : string = "kqvm: deterministic mode: cryptographic randomness is NOT secure (it comes from the seed)"
+
+/# The most seeds `--seeds` runs at once. #/
+val MOST_SEEDS : int64 = 10000
+
+/# `text` without its leading zeros ("0" for zeros alone). #/
+fn without_leading_zeros(text : string) -> string {
+    var at : int32 = 0
+    while at + 1 < text.len() and text[at] == '0' {
+        at = at + 1
+    }
+    return text.substring(at, text.len())
+}
+
+/# Whether `text` is a seed: a decimal number from 0 to 2^64 - 1. #/
+fn is_seed(text : string) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    for var c in text {
+        if c < '0' or c > '9' {
+            return false
+        }
+    }
+    val digits : string = without_leading_zeros(text)
+    return digits.len() < 20 or (digits.len() == 20 and digits <= "18446744073709551615")
+}
+
+/# The seeds `--seed` or `--seeds` asks for (spec 6.13 rule 15), in order; none without either. #/
+fn seeds_asked(var args : kqtc.argparse.Args) -> array<string> {
+    val one : string = args.get("seed")
+    val range : string = args.get("seeds")
+    if one.len() > 0 and range.len() > 0 {
+        cli_error("--seed and --seeds: give one")
+    }
+    if one.len() > 0 {
+        if not is_seed(one) {
+            cli_error("--seed needs a seed, a whole number from 0 to 18446744073709551615 (got '{one}')")
+        }
+        return [without_leading_zeros(one)]
+    }
+    if range.len() == 0 {
+        return []
+    }
+    val cut : int32 = range.find("..")
+    if cut <= 0 {
+        cli_error("--seeds needs a range of seeds, <first>..<last> (got '{range}')")
+    }
+    val first_text : string = range.substring(0, cut)
+    val last_text : string = range.substring(cut + 2, range.len())
+    // The range is counted in int64: its bounds stay below 2^63.
+    if not is_seed(first_text) or not is_seed(last_text) or without_leading_zeros(first_text).len() > 18 or without_leading_zeros(last_text).len() > 18 {
+        cli_error("--seeds needs a range of seeds, <first>..<last>, each a whole number from 0 to 999999999999999999 (got '{range}')")
+    }
+    val first : int64 = first_text.parse_int64()
+    val last : int64 = last_text.parse_int64()
+    if first > last {
+        cli_error("--seeds {range}: the first seed is above the last")
+    }
+    if last - first >= MOST_SEEDS {
+        cli_error("--seeds {range}: at most {MOST_SEEDS} seeds at once")
+    }
+    var out : array<string> = []
+    var s : int64 = first
+    while s <= last {
+        out.append("{s}")
+        s = s + 1
+    }
+    return out
+}
+
+/# The seeds a case runs under, joined by `,`: those asked on the command line, else its own (with `--bless`, its first alone); "" for none. #/
+fn run_seeds(asked : array<string>, own : string, bless : bool) -> string {
+    if asked.len() > 0 {
+        return asked.join(",")
+    }
+    if bless and own.len() > 0 {
+        return own.split(",")[0]
+    }
+    return own
+}
+
+/# The name of the test `name` run under `seed`. #/
+fn seeded_name(name : string, seed : string) -> string {
+    return "{name} [seed {seed}]"
+}
+
+/# The names of the test `name` under each of the seeds `seeds` (joined by `,`), or `name` alone without seeds. #/
+fn seeded_names(name : string, seeds : string) -> array<string> {
+    if seeds.len() == 0 {
+        return [name]
+    }
+    var out : array<string> = []
+    for var seed in seeds.split(",") {
+        out.append(seeded_name(name, seed))
+    }
+    return out
+}
+
+/# The case `c` run under `kqvm --deterministic --seed <seed>`: its name says the seed, and the error output it expects exactly starts with the line the mode writes. #/
+fn seeded_case(c : kqtc.check.Case, seed : string) -> kqtc.check.Case {
+    var s : kqtc.check.Case = clone c
+    s.id = seeded_name(c.id, seed)
+    var vm : array<string> = ["--deterministic", "--seed", seed]
+    for var a in c.vm_args {
+        vm.append(a)
+    }
+    s.vm_args = vm
+    if s.expect.stderr_set {
+        s.expect.stderr_text = DETERMINISTIC_NOTICE + "\n" + s.expect.stderr_text
+    }
+    return s
+}
+
+/# The number `text` gives to the option `option`, at least 1. #/
+fn positive_number(text : string, option : string) -> int32 {
+    var n : int32 = 0
+    try {
+        n = text.parse_int32()
+    } catch (e : Exception) {
+        n = 0
+    }
+    if n < 1 {
+        cli_error("{option} needs a whole number, at least 1 (got '{text}')")
+    }
+    return n
+}
+
+/#
+What to add to a failure that is kqc not finding a library the package's own code
+imports, when that library is a test dependency of a package of the project: the
+lines `hint: ...`, or "" (spec 2.4).
+#/
+fn test_dependency_hint(var args : kqtc.argparse.Args, failure : string) -> string {
+    var marker : string = "Unable to import module '"
+    var imported : array<string> = []
+    var rest : string = failure
+    while rest.contains(marker) {
+        rest = rest.substring(rest.find(marker) + marker.len(), rest.len())
+        if not rest.contains("'") {
+            break
+        }
+        var imported_module : string = rest.substring(0, rest.find("'"))
+        var name : string = imported_module.split(".")[0]
+        if not imported.contains(name) {
+            imported.append(name)
+        }
+    }
+    if imported.len() == 0 {
+        return ""
+    }
+    var hints : array<string> = []
+    try {
+        var root : string = project_root(args)
+        var project : kqtc.pkg.manifest.Manifest = load_manifest(root)
+        var manifests : array<kqtc.pkg.manifest.Manifest> = []
+        if not project.is_virtual() {
+            manifests.append(project)
+        }
+        if kqtc.pkg.workspace.is_workspace(project) {
+            for var m in kqtc.pkg.workspace.discover_members(project, root) {
+                manifests.append(m.manifest())
+            }
+        }
+        for var name in imported {
+            for var m in manifests {
+                var normal : bool = false
+                for var d in m.dependencies() {
+                    if d.name() == name {
+                        normal = true
+                    }
+                }
+                for var d in m.test_dependencies() {
+                    if d.name() == name and not normal {
+                        hints.append("hint: '{name}' is a test dependency of {m.name()}: only its tests can import it — move it to [dependencies] to import it from src/")
+                    }
+                }
+            }
+        }
+    } catch (e : Exception) {
+        return ""
+    }
+    return hints.join("\n")
+}

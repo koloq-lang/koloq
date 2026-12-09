@@ -1,0 +1,305 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `add` and `remove`: a dependency of the manifest.
+
+import io
+import io.file
+import fs
+import kqtc.argparse
+import kqtc.pkg.edit
+import kqtc.pkg.errors
+import kqtc.pkg.globals
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.download
+import kqtc.pkg.kqp
+import kqtc.pkg.oci
+import kqtc.pkg.util
+
+// — add / remove —
+
+/# Re-locks with `text` as the manifest of `package_dir`, writing it and the lock only if that works. #/
+fn relock_with(args : kqtc.argparse.Args, root : string, package_dir : string, text : string) -> kqtc.pkg.lock.Lockfile {
+    var edited : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.parse(text, manifest_path(package_dir))
+    var has : array<bool> = []
+    var lock : kqtc.pkg.lock.Lockfile = current_lock(root, true, has)
+    var lockfile : kqtc.pkg.lock.Lockfile = lock
+    if kqtc.pkg.util.abspath(package_dir) == kqtc.pkg.util.abspath(root) {
+        lockfile = kqtc.pkg.globals.lockfile(resolve_graph(args, root, edited, has[0], lock))
+        fs.write_text_atomic(manifest_path(root), text)
+    } else {
+        // A member: resolution reads the members from disk; the original is put back on a failure.
+        var original : string = io.file.read_bytes(manifest_path(package_dir)).from_utf8()
+        fs.write_text_atomic(manifest_path(package_dir), text)
+        var failure : string = ""
+        var failure_path : string = ""
+        var failed : bool = false
+        var failure_kind : string = ""
+        try {
+            var graph : kqtc.pkg.resolve.ResolvedGraph = resolve_graph(args, root, load_manifest(root), has[0], lock)
+            judge_resolution(args, root, graph)
+            lockfile = kqtc.pkg.globals.lockfile(graph)
+        } catch (e : kqtc.pkg.errors.PackageException) {
+            failed = true
+            failure = e.detail()
+            failure_path = e.path()
+            failure_kind = kind_of(e)
+        }
+        if failed {
+            fs.write_text_atomic(manifest_path(package_dir), original)
+            raise_again(failure_kind, failure, failure_path)
+        }
+    }
+    write_lockfile(args, root, lockfile)
+    return lockfile
+}
+
+fn kind_of(e : kqtc.pkg.errors.PackageException) -> string {
+    if e is kqtc.pkg.errors.ResolveException {
+        return "resolve"
+    }
+    if e is kqtc.pkg.errors.SourceException {
+        return "source"
+    }
+    if e is kqtc.pkg.errors.StoreException {
+        return "store"
+    }
+    if e is kqtc.pkg.errors.ManifestException {
+        return "manifest"
+    }
+    if e is kqtc.pkg.errors.WorkspaceException {
+        return "workspace"
+    }
+    if e is kqtc.pkg.errors.SemVerException {
+        return "semver"
+    }
+    return "cli"
+}
+
+fn raise_again(kind : string, detail : string, path : string) {
+    if kind == "resolve" {
+        kqtc.pkg.errors.resolve_error(detail, path)
+    }
+    if kind == "source" {
+        kqtc.pkg.errors.source_error(detail, path)
+    }
+    if kind == "store" {
+        kqtc.pkg.errors.store_error(detail, path)
+    }
+    if kind == "manifest" {
+        kqtc.pkg.errors.manifest_error(detail, path)
+    }
+    if kind == "workspace" {
+        kqtc.pkg.errors.workspace_error(detail, path)
+    }
+    if kind == "semver" {
+        kqtc.pkg.errors.semver_error(detail, path)
+    }
+    kqtc.pkg.errors.cli_error(detail, path)
+}
+
+fn package_dir_of(var args : kqtc.argparse.Args, var root : array<string>) -> string {
+    root.append(project_root(args))
+    var member : string = selected_member(args, root[0], load_manifest(root[0]))
+    if member.len() > 0 {
+        return member
+    }
+    return root[0]
+}
+
+fn cmd_add(var args : kqtc.argparse.Args) -> int32 {
+    var roots : array<string> = []
+    var package_dir : string = package_dir_of(args, roots)
+    var root : string = roots[0]
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(package_dir)
+    var spec : string = args.get("name")
+    var name : string = spec
+    var at_version : string = ""
+    var at : int32 = spec.find("@")
+    if at >= 0 {
+        name = spec.substring(0, at)
+        at_version = spec.substring(at + 1, spec.len())
+    }
+    var version_req : string = args.get("version")
+    if version_req.len() == 0 {
+        version_req = at_version
+    }
+    if args.flag("tool") {
+        if args.flag("for_tests") {
+            cli_error("--tool and --test: a dependency is one or the other")
+        }
+        if args.flag("optional") {
+            cli_error("--optional does not apply to a tool")
+        }
+        for var d in manifest.tool_dependencies() {
+            if d.name() == name {
+                cli_error("'{name}' is already a tool")
+            }
+        }
+    } else {
+        if manifest.is_virtual() {
+            cli_error("a virtual workspace has no dependencies: pass -p <member>, or --tool for a tool of the root")
+        }
+        for var d in manifest.all_dependencies() {
+            if d.name() == name {
+                cli_error("'{name}' is already a dependency")
+            }
+        }
+    }
+    var sources : int32 = 0
+    for var s in [args.get("git"), args.get("path"), args.get("kqp"), version_req] {
+        if s.len() > 0 {
+            sources = sources + 1
+        }
+    }
+    if sources != 1 {
+        cli_error("specify exactly one source: --git <url>, --path <dir>, --kqp <url | file>, or a version (--version 1.2, or name@1.2)")
+    }
+    if args.get("checksum").len() > 0 and args.get("kqp").len() == 0 {
+        cli_error("--checksum is only valid with --kqp")
+    }
+    if args.list("mirror").len() > 0 and not args.get("kqp").contains("://") {
+        cli_error("--mirror is only valid with an --kqp URL")
+    }
+    var dep : kqtc.pkg.manifest.Dependency = kqtc.pkg.manifest.Dependency(name, args.flag("for_tests"))
+    dep.set_optional(args.flag("optional"))
+    dep.set_features(features_of(args))
+    if args.get("git").len() > 0 {
+        var selectors : int32 = 0
+        for var k in ["tag", "rev", "branch"] {
+            if args.get(k).len() > 0 {
+                selectors = selectors + 1
+            }
+        }
+        if selectors != 1 {
+            cli_error("--git needs exactly one of --tag, --rev, or --branch")
+        }
+        dep.set("git", args.get("git"))
+        for var k in ["tag", "rev", "branch", "subdir"] {
+            if args.has(k) {
+                dep.set(k, args.get(k))
+            }
+        }
+    } else if args.get("path").len() > 0 {
+        if args.get("subdir").len() > 0 {
+            cli_error("--subdir is only valid with --git")
+        }
+        dep.set("path", args.get("path"))
+    } else if args.get("kqp").len() > 0 {
+        for var k in ["subdir", "tag", "rev", "branch"] {
+            if args.get(k).len() > 0 {
+                cli_error("--tag/--rev/--branch/--subdir are only valid with --git")
+            }
+        }
+        // The archive is fetched and checked before anything is written (spec 6.3 rule 2).
+        var location : string = args.get("kqp")
+        var written : string = location
+        if kqtc.pkg.oci.is_layout(location) {
+            location = kqtc.pkg.oci.layout_absolute(location, fs.cwd())
+            written = kqtc.pkg.oci.layout_relative(location, kqtc.pkg.util.abspath(package_dir))
+        } else if not location.contains("://") {
+            location = kqtc.pkg.util.abspath(location)
+            written = kqtc.pkg.util.slashes(kqtc.pkg.util.relpath(location, kqtc.pkg.util.abspath(package_dir)))
+        }
+        // Its mirrors, tried in order after it (spec 2.4, 6.3 rule 2).
+        var urls : array<string, 0> = [location]
+        for var m in args.list("mirror") {
+            var problem : string = kqtc.pkg.download.scheme_problem(m)
+            if problem.len() > 0 and kqtc.pkg.download.local_file(m).len() == 0 {
+                cli_error("--mirror {m}: {problem}")
+            }
+            urls.append(m)
+        }
+        var unpacked : kqtc.pkg.kqp.Unpacked = kqtc.pkg.kqp.fetch_urls(store_of(args), name, urls, args.get("checksum"), args.flag("offline"))
+        dep.set("kqp", written)
+        dep.set("checksum", "sha256:" + unpacked.sha256)
+        dep.set_mirrors(args.list("mirror"))
+        if args.get("checksum").len() == 0 and not args.flag("json") {
+            io.println("  checksum sha256:{unpacked.sha256} (computed: compare it with the publisher's)")
+        }
+    } else {
+        for var k in ["subdir", "tag", "rev", "branch"] {
+            if args.get(k).len() > 0 {
+                cli_error("--tag/--rev/--branch/--subdir are only valid with --git")
+            }
+        }
+        dep.set("version", version_req)
+    }
+    var section : string = "dependencies"
+    if args.flag("for_tests") {
+        section = "test-dependencies"
+    } else if args.flag("tool") {
+        section = "tool-dependencies"
+    }
+    var text : string = kqtc.pkg.edit.add_to(io.file.read_bytes(manifest_path(package_dir)).from_utf8(), dep, section)
+    var before : kqtc.pkg.lock.Lockfile = lock_before(root)
+    var lockfile : kqtc.pkg.lock.Lockfile = relock_with(args, root, package_dir, text)
+    if args.flag("json") {
+        print_changes("add", root, manifest_path(package_dir), before, lockfile)
+        return 0
+    }
+    var kind : string = "dependency"
+    if args.flag("for_tests") {
+        kind = "test dependency"
+    } else if args.flag("tool") {
+        kind = "tool"
+    }
+    io.println("Added {kind} '{name}'")
+    io.println("Locked {lockfile.packages().len()} package(s) -> koloq.lock")
+    return 0
+}
+
+fn cmd_remove(var args : kqtc.argparse.Args) -> int32 {
+    var roots : array<string> = []
+    var package_dir : string = package_dir_of(args, roots)
+    var current : kqtc.pkg.manifest.Manifest = load_manifest(package_dir)
+    var was_tool : bool = false
+    for var d in current.tool_dependencies() {
+        if d.name() == args.get("name") {
+            was_tool = true
+        }
+    }
+    // A tool a build step uses stays (spec 6.4).
+    for var when in ["before", "after"] {
+        var steps : array<kqtc.pkg.manifest.BuildStep> = current.build_before()
+        if when == "after" {
+            steps = current.build_after()
+        }
+        for var step in steps {
+            if step.tool() == args.get("name") {
+                cli_error("'{args.get("name")}' is used by a build step ([[build.{when}]]): remove the step first")
+            }
+        }
+    }
+    var text : string = ""
+    var missing : bool = false
+    try {
+        text = kqtc.pkg.edit.remove_dependency(io.file.read_bytes(manifest_path(package_dir)).from_utf8(), args.get("name"))
+    } catch (e : kqtc.pkg.errors.ManifestException) {
+        missing = true
+    }
+    if missing {
+        cli_error("'{args.get("name")}' is not a dependency")
+    }
+    var before : kqtc.pkg.lock.Lockfile = lock_before(roots[0])
+    var lockfile : kqtc.pkg.lock.Lockfile = relock_with(args, roots[0], package_dir, text)
+    if args.flag("json") {
+        print_changes("remove", roots[0], manifest_path(package_dir), before, lockfile)
+        return 0
+    }
+    // "tool" when it was a tool only.
+    var removed_kind : string = "dependency"
+    if was_tool {
+        removed_kind = "tool"
+        for var d in current.all_dependencies() {
+            if d.name() == args.get("name") {
+                removed_kind = "dependency"
+            }
+        }
+    }
+    io.println("Removed {removed_kind} '{args.get("name")}'")
+    io.println("Locked {lockfile.packages().len()} package(s) -> koloq.lock")
+    return 0
+}

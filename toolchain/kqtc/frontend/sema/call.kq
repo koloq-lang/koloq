@@ -1,0 +1,2467 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Calls of functions: the resolution of a call among the functions of a name,
+the mapping of its arguments to the parameters,
+and the call as an operand
+and as a statement.
+
+The functions of a name are the candidates. One is viable when the arguments
+map to its parameters -- by position, the parameters left over having a default
+value -- and each goes into its parameter's type as a value assigned to it
+does. The viable ones are ranked: an argument of the parameter's own type
+counts more than one converted, a default used counts against. The call has
+the return type of the best.
+
+Generic functions, methods, constructors and function values are not covered
+yet: a call that may reach one is left `pending`.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+import kqtc.frontend.symbols
+import kqtc.diag.diagnostic
+
+/# The score of a function the arguments of a call do not go to. #/
+export const NOT_VIABLE : int32 = -1_000_000
+
+/# The result of a call that gives no value, where none is asked for. #/
+export const NO_VALUE : int32 = -2
+
+/# The parts of the identifier `id` up to its first call: the call it starts with, when what follows is chained to its result. #/
+fn _head_parts(s : Sema, id : int32) -> array<int32> {
+    var out : array<int32> = []
+    for var part in kqtc.frontend.sema.flat_parts(s, id) {
+        out.append(part)
+        if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.CALL {
+            break
+        }
+    }
+    return out
+}
+
+/#
+The index, among the parts of the identifier `id`, of what is chained to the
+result of its first call (`f().g()`, `f().field`); -1 when nothing is.
+#/
+export fn chain_start(s : Sema, id : int32) -> int32 {
+    var parts : array<int32> = kqtc.frontend.sema.flat_parts(s, id)
+    var i : int32 = 0
+    while i < parts.len() {
+        if s.tree.kinds[parts[i]] == kqtc.frontend.ast.NodeKind.CALL {
+            if i + 1 < parts.len() {
+                return i + 1
+            }
+            return -1
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/#
+The call the identifier `id` starts with when it is one a function is named by
+-- `f(...)`, `module.f(...)`: names, then a call --, -1 otherwise (an element
+of a value). What follows that call is chained to its result (`chain_start`).
+#/
+export fn call_part(s : Sema, id : int32) -> int32 {
+    var parts : array<int32> = kqtc.frontend.sema._head_parts(s, id)
+    if parts.len() == 0 or s.tree.kinds[parts[parts.len() - 1]] != kqtc.frontend.ast.NodeKind.CALL {
+        return -1
+    }
+    var i : int32 = 0
+    while i < parts.len() - 1 {
+        // A first part may be `self`, or a generic class with its types (`Class<types>.method(...)`).
+        if s.tree.kinds[parts[i]] != kqtc.frontend.ast.NodeKind.NAME and s.tree.kinds[parts[i]] != kqtc.frontend.ast.NodeKind.ACCESSOR and not (i == 0 and (s.tree.kinds[parts[i]] == kqtc.frontend.ast.NodeKind.SELF or s.tree.kinds[parts[i]] == kqtc.frontend.ast.NodeKind.IDENT)) {
+            return -1
+        }
+        i = i + 1
+    }
+    return parts[parts.len() - 1]
+}
+
+/#
+Resolve the call the identifier `id` of an expression is made of
+(`resolve_compound_identifier` over a call part): the function table its name
+stands for, in `expr_call`, then the expressions of its arguments.
+#/
+export fn resolve_call(var s : Sema, id : int32, t : int32) {
+    var mark : int32 = s.reported
+    kqtc.frontend.sema._resolve_head_call(s, id, t)
+    if kqtc.frontend.sema.chain_start(s, id) >= 0 and not s.failed_since(mark) {
+        // The names of the accesses chained to the first call are resolved whatever the call is:
+        // a method of an extension is chosen only when evaluated, and its index was left
+        // unresolved (`given.split("/")[given.split("/").len() - 1]`)
+        _ = kqtc.frontend.sema._resolve_later_slices(s, kqtc.frontend.sema.flat_parts(s, id), kqtc.frontend.sema.chain_start(s, id), t)
+    }
+    if kqtc.frontend.sema.chain_start(s, id) < 0 or s.failed_since(mark) or s.met_pending {
+        return
+    }
+    // What is chained to the result: the members of a class are chosen now, a
+    // method of an extension when the chain is evaluated.
+    s.chain_scope[id] = t
+    if s.expr_scope.contains(id) {
+        return
+    }
+    var head : int32 = -1
+    if s.expr_fnvar.contains(id) {
+        head = kqtc.frontend.sema.value_call_operand(s, id, false, false)
+    } else if s.expr_method.contains(id) {
+        head = kqtc.frontend.sema.method_operand(s, id, id, false, false)
+    } else if s.expr_call.contains(id) {
+        head = kqtc.frontend.sema.call_operand(s, id, false, false)
+    }
+    if head >= 0 {
+        _ = kqtc.frontend.sema._chain_walk(s, id, head, true, false)
+    }
+}
+
+/#
+What is chained to the result `start` of the first call of the identifier `id`
+(`f().g().field`): each call is a method of the value before it -- of its
+class, or of an extension of its type --, each name one of its fields. When the
+chain is resolved (`resolving`), the walk stops at the first method of an
+extension, left for the evaluation. As a statement, the last call may give no
+value (`NO_VALUE`). -1 once an error is reported or a part is not covered.
+#/
+fn _chain_walk(var s : Sema, id : int32, start : int32, resolving : bool, statement : bool) -> int32 {
+    var parts : array<int32> = kqtc.frontend.sema.flat_parts(s, id)
+    var i : int32 = kqtc.frontend.sema.chain_start(s, id)
+    var cur : int32 = start
+    if i < 0 or not s.chain_scope.contains(id) {
+        return cur
+    }
+    var t : int32 = s.chain_scope[id]
+    while i < parts.len() {
+        var part : int32 = parts[i]
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[part]
+        var before : int32 = cur
+        match (kind) {
+            kqtc.frontend.ast.NodeKind.NAME: cur = kqtc.frontend.sema._field(s, cur, part, s.tree.texts[part])
+            kqtc.frontend.ast.NodeKind.CALL: {
+                var callee : int32 = s.tree.child(part, kqtc.frontend.ast.Role.FUNCTION)
+                if callee >= 0 and s.tree.kinds[callee] == kqtc.frontend.ast.NodeKind.CHAINED {
+                    // `f()(...)`: the call of the function the value read so far holds,
+                    // its arguments checked when the chain is evaluated.
+                    var ft : int32 = kqtc.frontend.sema.true_type(s, s.values.types[cur])
+                    if ft < 0 or s.types.codes[ft] != kqtc.frontend.syntax.SYN_FUNCTION or s.types.child(ft, 0) < 0 {
+                        s.met_pending = true
+                        return -1
+                    }
+                    if not resolving and not kqtc.frontend.sema.value_arguments(s, part, ft, t) {
+                        return -1
+                    }
+                    cur = kqtc.frontend.sema.runtime_operand(s, s.types.child(ft, 0))
+                    i = i + 1
+                    continue
+                }
+                var names : array<string> = kqtc.frontend.sema._callee_names(s, callee)
+                // A name `self` in a chain is the member (`p.self()`), not `self` itself.
+                if names.len() != 1 or ((names[0] == "self" or names[0] == "super") and s.tree.kinds[callee] != kqtc.frontend.ast.NodeKind.NAME) {
+                    s.met_pending = true
+                    return -1
+                }
+                var best : int32 = -1
+                // A pointer to an instance is gone through (spec 3.9 rule 2):
+                // `e.root_cause().what()`.
+                var cls : int32 = kqtc.frontend.sema.class_of(s, kqtc.frontend.sema.pointee_type(s, s.values.types[cur]))
+                if s.tree.child(part, kqtc.frontend.ast.Role.TYPE_ARGS) >= 0 {
+                    // `f().g<int32>(...)`: a generic method of an extension, or of a
+                    // class -- chosen as the chain is resolved, with the types written.
+                    if (cls >= 0 or not resolving) and not kqtc.frontend.sema._written_types(s, part, t) {
+                        return -1
+                    }
+                }
+                if cls >= 0 {
+                    var mark : int32 = s.reported
+                    for var param in s.tree.children(part, kqtc.frontend.ast.Role.PARAMS) {
+                        kqtc.frontend.sema.resolve_expr(s, s.tree.child(param, kqtc.frontend.ast.Role.VALUE), t)
+                        if s.failed_since(mark) or s.met_pending {
+                            return -1
+                        }
+                    }
+                    kqtc.frontend.sema.check_inherited(s, s.owned_table[cls], callee, names[0])
+                    var f : int32 = kqtc.frontend.sema.methods(s, cls, names[0])
+                    if f == -1 and kqtc.frontend.sema.extended_somewhere(s, names[0]) {
+                        // A method an extension gives the class, or an interface it holds, called on
+                        // what a call returned (`make().read_all()`): as on a value of another type.
+                        if resolving {
+                            return cur
+                        }
+                        var made : int32 = kqtc.frontend.sema._extension_target(s, id, part, names[0], s.values.types[cur], t)
+                        if made < 0 {
+                            return -1
+                        }
+                        s.call_fn[part] = made
+                        cur = kqtc.frontend.sema._call_result(s, made, id, part, statement and i == parts.len() - 1)
+                        if cur < 0 {
+                            return cur
+                        }
+                        i = i + 1
+                        continue
+                    }
+                    if f == -1 {
+                        if kqtc.frontend.sema._left_to_extension(s, names[0]) {
+                            return -1
+                        }
+                        s.error(callee, kqtc.frontend.sema.NOT_DEFINED, "Unknown identifier")
+                        return -1
+                    }
+                    if f < 0 {
+                        s.met_pending = true
+                        return -1
+                    }
+                    best = kqtc.frontend.sema._select(s, f, part, part)
+                    if best < 0 {
+                        return -1
+                    }
+                    if kqtc.frontend.sema.member_of(s, best) < 0 {
+                        s.met_pending = true
+                        return -1
+                    }
+                    if not kqtc.frontend.sema.accessible(s, best, part) {
+                        return -1
+                    }
+                    if not resolving {
+                        kqtc.frontend.sema.warn_shadowed_extension(s, cls, best, part)
+                    }
+                    if not resolving and s.tree.flag(best, kqtc.frontend.ast.Attr.MUT_SELF) and s.expr_ref.contains(id) and not kqtc.frontend.sema.actor_method(s, best) {
+                        // A method declared `var` changes what the chain starts at: not a variable or a parameter declared without `var`.
+                        var head : int32 = s.expr_ref[id]
+                        if head >= 0 and (s.tree.kinds[head] == kqtc.frontend.ast.NodeKind.VAR_DECL or s.tree.kinds[head] == kqtc.frontend.ast.NodeKind.ARGUMENT) and kqtc.frontend.sema.member_of(s, head) < 0 and not s.tree.flag(head, kqtc.frontend.ast.Attr.MUTABLE) and not s.tree.flag(head, kqtc.frontend.ast.Attr.DYNAMIC) {
+                            s.error(id, kqtc.frontend.sema.FROZEN_RECEIVER, "Cannot call mutating method '" + s.name_of(best) + "' on immutable variable '" + s.name_of(head) + "'")
+                            return -1
+                        }
+                    }
+                } else {
+                    if resolving {
+                        return cur
+                    }
+                    best = kqtc.frontend.sema._extension_target(s, id, part, names[0], s.values.types[cur], t)
+                    if best < 0 {
+                        return -1
+                    }
+                }
+                if not resolving and cls < 0 and i > 0 and s.tree.kinds[parts[i - 1]] == kqtc.frontend.ast.NodeKind.CALL and s.tree.flag(best, kqtc.frontend.ast.Attr.MUT_SELF) {
+                    // The receiver is the value a call returned (`make().reset()`): the
+                    // change would be lost, silently: refused.
+                    s.error(id, kqtc.frontend.sema.FROZEN_RECEIVER, "Cannot call mutating method '" + s.name_of(best) + "' on the value a call returns: the change would be lost")
+                    return -1
+                }
+                if resolving and i == parts.len() - 1 and s.tree.kinds[best] != kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR and s.tree.child(best, kqtc.frontend.ast.Role.RETURN_TYPE) < 0 and s.type_in(s.fn_return, best) < 0 {
+                    // The last call gives no value: whether it may is told when the chain is evaluated, as a statement or not.
+                    return cur
+                }
+                s.call_fn[part] = best
+                cur = kqtc.frontend.sema._call_result(s, best, id, part, statement and i == parts.len() - 1)
+            }
+            kqtc.frontend.ast.NodeKind.ACCESSOR: {
+                // An element or a slice of the value read so far (`f()[1]`, `f()[1:]`).
+                var slices : int32 = s.tree.child(part, kqtc.frontend.ast.Role.SLICES)
+                if slices < 0 {
+                    s.met_pending = true
+                    return -1
+                }
+                if resolving {
+                    var mark : int32 = s.reported
+                    kqtc.frontend.sema.resolve_slices(s, slices, part, t)
+                    if s.failed_since(mark) or s.met_pending {
+                        return -1
+                    }
+                }
+                // `f().items[1]`: the accessor names the field it indexes; it is read first.
+                for var field_name in kqtc.frontend.sema.accessor_names(s, part) {
+                    cur = kqtc.frontend.sema._field(s, cur, part, field_name)
+                    if cur < 0 {
+                        return -1
+                    }
+                }
+                cur = kqtc.frontend.sema.access(s, id, part, cur, slices, -1, false)
+            }
+            _: {
+                s.met_pending = true
+                return -1
+            }
+        }
+        if cur < 0 {
+            return cur
+        }
+        if kind != kqtc.frontend.ast.NodeKind.CALL and cur != before and s.notes.contains(before) and not s.notes.contains(cur) and s.values.runtime[cur] {
+            // A field or an element of what a call gave: the symbol table still names the call.
+            s.notes[cur] = s.notes[before]
+        } else if kind == kqtc.frontend.ast.NodeKind.CALL and cur != before and s.notes.contains(before) and s.notes.contains(cur) {
+            // A call on what a call gave: the table names each, in the order they are made.
+            s.notes[cur] = s.notes[before] + ", " + s.notes[cur]
+        }
+        i = i + 1
+    }
+    return cur
+}
+
+/# Resolve the names of the slices of the accessors among `parts`, from `first` on; false once an error is reported. #/
+fn _resolve_later_slices(var s : Sema, parts : array<int32>, first : int32, t : int32) -> bool {
+    var j : int32 = first
+    while j < parts.len() {
+        var part : int32 = parts[j]
+        if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.ACCESSOR {
+            var slices : int32 = s.tree.child(part, kqtc.frontend.ast.Role.SLICES)
+            if slices >= 0 {
+                var mark : int32 = s.reported
+                kqtc.frontend.sema.resolve_slices(s, slices, part, t)
+                if s.failed_since(mark) {
+                    return false
+                }
+            }
+        }
+        j = j + 1
+    }
+    return true
+}
+
+/# The value of the identifier `id` once what is chained to the result `head` of its first call is read. #/
+export fn chain_value(var s : Sema, id : int32, head : int32, statement : bool) -> int32 {
+    if head < 0 or kqtc.frontend.sema.chain_start(s, id) < 0 {
+        return head
+    }
+    return kqtc.frontend.sema._chain_walk(s, id, head, false, statement)
+}
+
+/#
+The function type of what a call is made on: the value `receiver` itself when
+`name` is empty (`ops[0](...)`), its field or attribute `name` otherwise
+(`p.callback(...)`, `self._op(...)`), read at the node `at`. -1 when it holds
+no function: the call is one of a method.
+#/
+fn _held_function(var s : Sema, receiver : int32, at : int32, name : string) -> int32 {
+    var of_type : int32 = s.values.types[receiver]
+    if name != "" {
+        var through : int32 = kqtc.frontend.sema.pointee_type(s, of_type)
+        var cls : int32 = kqtc.frontend.sema.class_of(s, through)
+        var tt : int32 = kqtc.frontend.sema.true_type(s, through)
+        var field : int32 = -1
+        if cls >= 0 {
+            if kqtc.frontend.sema.methods(s, cls, name) != -2 {
+                return -1
+            }
+            field = kqtc.frontend.sema.class_field(s, cls, at, name)
+            if field >= 0 and s.last_member >= 0 {
+                s.member_ref["{at}:" + name] = s.last_member
+            }
+        } else if tt >= 0 and s.types.codes[tt] == kqtc.frontend.syntax.SYN_STRUCT and kqtc.frontend.sema.struct_field(s, s.types.decls[tt], name) >= 0 {
+            field = kqtc.frontend.sema._field(s, receiver, at, name)
+        }
+        if field < 0 {
+            return -1
+        }
+        of_type = s.values.types[field]
+    }
+    var ft : int32 = kqtc.frontend.sema.true_type(s, of_type)
+    if ft < 0 or s.types.codes[ft] != kqtc.frontend.syntax.SYN_FUNCTION {
+        return -1
+    }
+    return ft
+}
+
+/#
+The instance of a generic class the identifier `id` names with its types
+(`Class<types>`, `module.Class<types>`), seen from `t`. -1 once an error is reported, or for what is
+not covered yet (`met_pending`).
+#/
+export fn named_instance(var s : Sema, id : int32, t : int32) -> int32 {
+    var parts : array<int32> = s.tree.children(id, kqtc.frontend.ast.Role.PARTS)
+    var dotted : array<string> = []
+    for var part in parts {
+        if s.tree.kinds[part] != kqtc.frontend.ast.NodeKind.NAME {
+            s.met_pending = true
+            return -1
+        }
+        dotted.append(s.tree.texts[part])
+    }
+    if dotted.len() == 0 {
+        s.met_pending = true
+        return -1
+    }
+    var type_args : array<int32> = s.tree.children(parts[parts.len() - 1], kqtc.frontend.ast.Role.TYPE_ARGS)
+    var decl : int32 = -1
+    if dotted.len() == 1 {
+        decl = s.node_named(t, dotted[0], true)
+    } else {
+        // `module.Class<types>`: the class of the module.
+        var before : int32 = s.reported
+        var reached : array<int32> = kqtc.frontend.sema.resolve_name(s, dotted, id, t, false)
+        if s.failed_since(before) or reached.len() == 0 {
+            return -1
+        }
+        decl = reached[reached.len() - 1]
+    }
+    if decl >= 0 {
+        s.used_nodes[decl] = true                  // `Registry<int32>.version()`: the class is used (`--warn-unused`)
+    }
+    if type_args.len() == 0 or decl < 0 or s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.CLASS_DECL or s.tree.children(decl, kqtc.frontend.ast.Role.TYPE_PARAMS).len() == 0 {
+        s.met_pending = true
+        return -1
+    }
+    var bound : array<int32> = []
+    var mark : int32 = s.reported
+    for var type_arg in type_args {
+        var bt : int32 = kqtc.frontend.sema.resolve_type(s, type_arg, t, false, false)
+        if s.failed_since(mark) or s.met_pending {
+            return -1
+        }
+        if bt < 0 or kqtc.frontend.sema.open_type(s, bt, 0) {
+            s.met_pending = true
+            return -1
+        }
+        bound.append(bt)
+    }
+    var made : int32 = kqtc.frontend.sema.class_instance(s, decl, bound, id)
+    if made >= 0 {
+        // What follows is looked up by the name of the instance, and two modules
+        // may each have a generic class of one name: the name is this one's now.
+        var entry : int32 = s.symbols.own_entry(s.root_table, s.name_of(made))
+        if entry < 0 {
+            _ = s.symbols.put(s.root_table, s.name_of(made), kqtc.frontend.symbols.SYM_NODE, made)
+        } else if s.symbols.e_kind[entry] == kqtc.frontend.symbols.SYM_NODE {
+            s.symbols.e_ref[entry] = made
+        }
+    }
+    return made
+}
+
+/#
+Resolve, in `t`, the types written after the name of the call `call`
+(`f<int32>(x)`), kept in `call_types`. False once an error is reported, or for
+what is not covered yet (`met_pending`).
+#/
+fn _written_types(var s : Sema, call : int32, t : int32) -> bool {
+    var type_args : array<int32> = s.tree.children(call, kqtc.frontend.ast.Role.TYPE_ARGS)
+    if type_args.len() == 0 {
+        return true
+    }
+    var written : array<int32> = []
+    var mark : int32 = s.reported
+    for var type_arg in type_args {
+        var wt : int32 = kqtc.frontend.sema.resolve_type(s, type_arg, t, false, false)
+        if s.failed_since(mark) or s.met_pending {
+            return false
+        }
+        if wt < 0 {
+            s.met_pending = true
+            return false
+        }
+        written.append(wt)
+    }
+    s.call_types[call] = written
+    return true
+}
+
+/# Resolve the call the identifier `id` starts with. #/
+/#
+On the error just reported (`before` the size of the bag before it) for `module.member(a, ...)`,
+the module having no `member`: when an extension declares a method `member` and the first
+argument is a name, the suggestion is the method's call on it (`sort.sort(a)` -> `a.sort()`).
+#/
+fn _method_hint(var s : Sema, before : int32, call : int32, member : string) {
+    if s.bag.items.len() <= before or not kqtc.frontend.sema.extended_somewhere(s, member) {
+        return
+    }
+    var params : array<int32> = s.tree.children(call, kqtc.frontend.ast.Role.PARAMS)
+    if params.len() == 0 {
+        return
+    }
+    var value : int32 = s.tree.child(params[0], kqtc.frontend.ast.Role.VALUE)
+    if value < 0 or s.tree.kinds[value] != kqtc.frontend.ast.NodeKind.EXPR {
+        return
+    }
+    var parts : array<int32> = s.tree.children(value, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.IDENT {
+        return
+    }
+    var receiver : array<string> = kqtc.frontend.sema.name_parts(s, parts[0])
+    if receiver.len() == 0 {
+        return
+    }
+    var rest : string = ""
+    if params.len() > 1 {
+        rest = "..."
+    }
+    var d : kqtc.diag.diagnostic.Diagnostic = s.bag.items[s.bag.items.len() - 1]
+    d.set_suggestion("the method of the value: `" + kqtc.frontend.sema._dotted(receiver) + "." + member + "(" + rest + ")`")
+}
+
+fn _resolve_head_call(var s : Sema, id : int32, t : int32) {
+    var call : int32 = kqtc.frontend.sema.call_part(s, id)
+    var name : int32 = s.tree.child(call, kqtc.frontend.ast.Role.FUNCTION)
+    if name < 0 {
+        s.met_pending = true
+        return
+    }
+    // The types written after the name (`f<int32>(x)`): resolved where the call is.
+    var type_args : array<int32> = s.tree.children(call, kqtc.frontend.ast.Role.TYPE_ARGS)
+    if not kqtc.frontend.sema._written_types(s, call, t) {
+        return
+    }
+    // The names the call is made on: `self.` is written with the function's name.
+    var callee : array<string> = kqtc.frontend.sema._callee_names(s, name)
+    // `ops[0](...)`: the call is made on the value read before it.
+    var on_value : bool = s.tree.kinds[name] == kqtc.frontend.ast.NodeKind.CHAINED
+    if callee.len() == 0 and not on_value {
+        s.met_pending = true
+        return
+    }
+    // `module.function(...)`: the names before the call, then the function's.
+    var names : array<string> = []
+    var on_self : bool = false
+    // An element read on the way (`items[0].describe()`): a value, never a module or a type.
+    var indexed : bool = false
+    for var part in kqtc.frontend.sema._head_parts(s, id) {
+        match (s.tree.kinds[part]) {
+            kqtc.frontend.ast.NodeKind.NAME: names.append(s.tree.texts[part])
+            kqtc.frontend.ast.NodeKind.SELF: on_self = true
+            kqtc.frontend.ast.NodeKind.IDENT: {
+                // `Class<types>.method(...)`: the instance of the generic class, by its name.
+                var made : int32 = kqtc.frontend.sema.named_instance(s, part, t)
+                if made < 0 {
+                    return
+                }
+                names.append(s.name_of(made))
+            }
+            kqtc.frontend.ast.NodeKind.ACCESSOR: {
+                var reached : array<string> = kqtc.frontend.sema.accessor_names(s, part)
+                var slices : int32 = s.tree.child(part, kqtc.frontend.ast.Role.SLICES)
+                if reached.len() == 0 or slices < 0 {
+                    s.met_pending = true
+                    return
+                }
+                if kqtc.frontend.sema.accessor_on_self(s, part) {
+                    on_self = true
+                }
+                names.extend(reached)
+                indexed = true
+                var slices_mark : int32 = s.reported
+                kqtc.frontend.sema.resolve_slices(s, slices, part, t)
+                if s.failed_since(slices_mark) or s.met_pending {
+                    return
+                }
+            }
+            _: {
+            }
+        }
+    }
+    if on_value {
+        if names.len() == 0 {
+            s.met_pending = true
+            return
+        }
+    } else if callee[0] == "self" and s.tree.kinds[name] != kqtc.frontend.ast.NodeKind.NAME {
+        // `self.f(...)`; a name `self` alone is the member (`p.self()`).
+        on_self = true
+        callee.remove(0)
+    } else if callee[0] == "super" {
+        // `super.f(...)`, `super.init(...)`: a method or a constructor of a class the method's class extends.
+        kqtc.frontend.sema._resolve_super_call(s, id, call, name, callee, t)
+        return
+    }
+    if callee.len() == 0 and not on_value {
+        s.met_pending = true
+        return
+    }
+    if on_self {
+        names.insert(0, "self")
+    }
+    var own_names : int32 = callee.len()
+    names.extend(callee)
+    if on_self and s.body_class < 0 {
+        s.met_pending = true
+        return
+    }
+    if names.len() > 1 or on_value {
+        // `value.method(...)`: a method of the type of the value.
+        var head : int32 = s.body_class
+        if not on_self {
+            head = s.node_named(t, names[0], true)
+            if head >= 0 {
+                s.used_nodes[head] = true          // the receiver of a call is used (`--warn-unused`)
+            }
+        }
+        // The names that reach an enum's member, the receiver of `Enum.MEMBER.method(...)`.
+        var enum_parts : int32 = 2
+        if head >= 0 and not on_self and not on_value and (s.tree.kinds[head] == kqtc.frontend.ast.NodeKind.MODULE_DECL or s.tree.kinds[head] == kqtc.frontend.ast.NodeKind.CLASS_DECL) and names.len() - own_names >= 2 {
+            // `module.value.method(...)`, `Class.attribute.method(...)`: the constant or
+            // the variable of the module, or the static attribute, the receiver is.
+            var mark : int32 = s.reported
+            var outer : bool = s.met_pending
+            s.muted = s.muted + 1
+            var reached : array<int32> = kqtc.frontend.sema.resolve_name(s, names.slice(0, names.len() - own_names), name, t, true)
+            s.muted = s.muted - 1
+            if s.reported == mark and not s.met_pending and reached.len() > 0 and reached[reached.len() - 1] >= 0 {
+                var found : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[reached[reached.len() - 1]]
+                if found == kqtc.frontend.ast.NodeKind.VAR_DECL or found == kqtc.frontend.ast.NodeKind.CONST_DECL {
+                    head = reached[reached.len() - 1]
+                    s.head_parts[id] = names.len() - own_names
+                } else if found == kqtc.frontend.ast.NodeKind.ENUM_VALUE {
+                    // `module.Enum.MEMBER.method(...)`: as `Enum.MEMBER.method(...)`, below.
+                    var holder : int32 = s.tree.parents[reached[reached.len() - 1]]
+                    while holder >= 0 and s.tree.kinds[holder] != kqtc.frontend.ast.NodeKind.ENUM_DECL {
+                        holder = s.tree.parents[holder]
+                    }
+                    if holder >= 0 {
+                        head = holder
+                        enum_parts = names.len() - own_names
+                    }
+                }
+            }
+            s.reported = mark
+            s.met_pending = outer
+        }
+        if head >= 0 and not on_self and not on_value and s.tree.kinds[head] == kqtc.frontend.ast.NodeKind.ENUM_DECL and names.len() - own_names == enum_parts {
+            // `Enum.MEMBER.method(...)`: a method of an extension of the enum; without one, an error at the name, as on a variable.
+            var enum_type : int32 = s.types.add(kqtc.frontend.syntax.SYN_ENUM, head)
+            var method : string = names[names.len() - 1]
+            s.ext_not_applying = false
+            var table : int32 = kqtc.frontend.sema.extension_table_for(s, enum_type, method)
+            if s.met_pending {
+                return
+            }
+            if table < 0 {
+                s.error(s.tree.child(call, kqtc.frontend.ast.Role.FUNCTION), kqtc.frontend.sema.NOT_DEFINED, "No extension '" + method + "' found for '" + kqtc.frontend.types.type_key(s.types, enum_type, s.tree) + "'")
+                return
+            }
+            // The member is the receiver, a value of the enum: the method is chosen when the call is evaluated.
+            var member_path : array<int32> = kqtc.frontend.sema.resolve_name(s, names.slice(0, enum_parts), name, t, true)
+            // The member is the last node reached (a module on the way names none).
+            var member : int32 = -1
+            if member_path.len() > 0 {
+                member = member_path[member_path.len() - 1]
+            }
+            if member >= 0 and s.tree.kinds[member] == kqtc.frontend.ast.NodeKind.ENUM_VALUE {
+                s.expr_ref[id] = member
+                s.expr_method[id] = call
+                s.head_parts[id] = enum_parts
+                s.expr_scope[id] = t
+            }
+            return
+        }
+        if head >= 0 {
+            var hk : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[head]
+            if on_self or hk == kqtc.frontend.ast.NodeKind.VAR_DECL or hk == kqtc.frontend.ast.NodeKind.ARGUMENT or hk == kqtc.frontend.ast.NodeKind.CONST_DECL {
+                if not on_self and kqtc.frontend.sema.member_of(s, head) >= 0 and not s.head_parts.contains(id) {
+                    // An attribute named alone: the receiver is reached from `self`.
+                    if hk != kqtc.frontend.ast.NodeKind.VAR_DECL or not kqtc.frontend.sema.reached_from_self(s, head) {
+                        s.met_pending = true
+                        return
+                    }
+                    s.implicit_self[id] = head
+                    s.receiver_field[id] = head
+                    head = s.body_class
+                } else if on_self and names.len() > 2 and s.owned_table.contains(s.body_class) {
+                    // `self.<attribute>.method(...)`: the attribute the receiver starts at.
+                    var started : int32 = s.symbols.lookup(s.owned_table[s.body_class], names[1], false, true)
+                    if started >= 0 and s.symbols.e_kind[started] == kqtc.frontend.symbols.SYM_NODE and s.tree.kinds[s.symbols.e_ref[started]] == kqtc.frontend.ast.NodeKind.VAR_DECL {
+                        s.receiver_field[id] = s.symbols.e_ref[started]
+                    }
+                }
+                if not on_value and (own_names < 1 or (not on_self and own_names != 1)) {
+                    // A qualified method name: not covered yet.
+                    s.met_pending = true
+                    return
+                }
+                s.expr_ref[id] = head
+                s.expr_method[id] = call
+                var before : int32 = s.reported
+                var receiver : int32 = kqtc.frontend.sema.path_value(s, id, id, false)
+                if receiver < 0 {
+                    return
+                }
+                // A function the value holds, or one of its fields: called as a value.
+                var held_name : string = ""
+                if not on_value {
+                    held_name = names[names.len() - 1]
+                }
+                var held : int32 = kqtc.frontend.sema._held_function(s, receiver, name, held_name)
+                if s.failed_since(before) or s.met_pending {
+                    return
+                }
+                if held >= 0 or on_value {
+                    _ = s.expr_method.remove(id)
+                    if held < 0 {
+                        // A call on a value that holds no function: not covered yet.
+                        s.met_pending = true
+                        return
+                    }
+                    if on_value {
+                        // These arguments are checked when the call is evaluated.
+                        s.expr_fnvar[id] = held
+                        s.late_call[id] = t
+                        return
+                    }
+                    // A call through the value the attribute holds: the generator reads
+                    // it along the path, then calls it (`h.f(4)`).
+                    s.expr_fnvar[id] = held
+                    // The attribute the call is made through, for the generator.
+                    var holder_class : int32 = kqtc.frontend.sema.class_of(s, kqtc.frontend.sema.pointee_type(s, s.values.types[receiver]))
+                    if holder_class >= 0 and s.owned_table.contains(holder_class) {
+                        var entry : int32 = s.symbols.lookup(s.owned_table[holder_class], held_name, false, true)
+                        if entry >= 0 and s.symbols.e_kind[entry] == kqtc.frontend.symbols.SYM_NODE {
+                            s.value_callee[id] = s.symbols.e_ref[entry]
+                        }
+                    }
+                    kqtc.frontend.sema.check_value_call(s, id, call, held, t)
+                    return
+                }
+                if kqtc.frontend.sema.class_of(s, kqtc.frontend.sema.pointee_type(s, s.values.types[receiver])) < 0 {
+                    // A method of an extension: resolved, with
+                    // its arguments, when the call is evaluated.
+                    s.expr_scope[id] = t
+                    return
+                }
+                kqtc.frontend.sema._resolve_arguments(s, call, -1, t)
+                if not s.failed_since(before) and not s.met_pending {
+                    if on_self and own_names == 1 and kqtc.frontend.sema.methods(s, s.body_class, names[names.len() - 1]) == -1 {
+                        // A name `self` has no method of: reported when the call is evaluated.
+                        return
+                    }
+                    // A method of a class: chosen as the call is resolved, like a function.
+                    _ = kqtc.frontend.sema._method_target(s, id, id, -1)
+                }
+                return
+            }
+        }
+    }
+    if indexed {
+        // An element of something that is not a variable: not covered yet.
+        s.met_pending = true
+        return
+    }
+    var path : array<int32> = kqtc.frontend.sema.resolve_name(s, names, name, t, true)
+    if path.len() == 0 {
+        return
+    }
+    var last : int32 = path[path.len() - 1]
+    if last == kqtc.frontend.sema.NAME_NOT_FOUND {
+        if names.len() > 1 {
+            if path[0] == kqtc.frontend.sema.NAME_NOT_FOUND and names[0] != kqtc.frontend.sema.GLOBAL_SCOPE and not on_self {
+                var held_module : int32 = kqtc.frontend.sema._module_in_scope(s, t, names[0])
+                // `fs.temp.f(...)`: the modules named first, one inside the other.
+                var crossed : int32 = 1
+                while held_module >= 0 and crossed < names.len() - 1 and s.owned_table.contains(held_module) {
+                    var inner : int32 = kqtc.frontend.sema._symbol(s, s.owned_table[held_module], names[crossed])
+                    if inner < 0 or s.tree.kinds[inner] != kqtc.frontend.ast.NodeKind.MODULE_DECL {
+                        break
+                    }
+                    held_module = inner
+                    crossed = crossed + 1
+                }
+                if held_module >= 0 and crossed == names.len() - 1 {
+                    // `math.sqrt(...)`: the module is there, not the member.
+                    if s.qualified_refused.contains(id) {
+                        // The call on a value refused already: its member was found, as a method of the value.
+                        return
+                    }
+                    var member : string = names[crossed]
+                    var before_member : int32 = s.bag.items.len()
+                    s.error_near(kqtc.frontend.sema._name_part(s, name, names.len(), crossed), kqtc.frontend.sema.NOT_DEFINED, "Module '" + kqtc.frontend.sema._dotted(names.slice(0, crossed)) + "' has no member '" + member + "'", member, kqtc.frontend.sema.module_names(s, held_module))
+                    kqtc.frontend.sema._method_hint(s, before_member, call, member)
+                    return
+                }
+                // `io.println(...)` without `import io`: the first name is nothing
+                // is reported as an identifier that is not defined.
+                if names[0].len() == 0 {
+                    // `new Box(3).get()`: `new` takes the whole expression (spec 2.6).
+                    s.error(id, kqtc.frontend.sema.INVALID_EXPRESSION, "No member of an expression that is not a name here: give the value a name first")
+                    return
+                }
+                s.error_near(id, kqtc.frontend.sema.NOT_DEFINED, "Identifier '" + names[0] + "' is not defined", names[0], s.symbols.visible_names(t))
+                return
+            }
+            // `Class.f(...)` where neither the class nor its bases have an `f`: an error at the
+            // name, not a call left to the generator.
+            if path.len() >= 2 and own_names == 1 and names.len() >= 2 {
+                var owner : int32 = path[path.len() - 2]
+                if kqtc.frontend.sema.covered_class(s, owner) and s.name_of(owner) == names[names.len() - 2] and s.symbols.lookup(s.owned_table[owner], names[names.len() - 1], false, true) < 0 {
+                    var missing : string = names[names.len() - 1]
+                    s.error_near(kqtc.frontend.sema._name_part(s, name, names.len(), names.len() - 1), kqtc.frontend.sema.NOT_DEFINED, "Class '" + s.name_of(owner) + "' has no method '" + missing + "'", missing, kqtc.frontend.sema.member_names(s, s.owned_table[owner], 1))
+                    return
+                }
+                // `Struct.f(...)`, `Enum.f(...)`: a struct or an enum has no function of its own.
+                var owner_kind : enum kqtc.frontend.ast.NodeKind = kqtc.frontend.ast.NodeKind.ROOT
+                if owner >= 0 {
+                    owner_kind = s.tree.kinds[owner]
+                }
+                if (owner_kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL or owner_kind == kqtc.frontend.ast.NodeKind.ENUM_DECL) and s.name_of(owner) == names[names.len() - 2] {
+                    var absent : string = names[names.len() - 1]
+                    var what : string = "Struct"
+                    if owner_kind == kqtc.frontend.ast.NodeKind.ENUM_DECL {
+                        what = "Enum"
+                    }
+                    var known : array<string> = []
+                    if s.owned_table.contains(owner) {
+                        known = kqtc.frontend.sema.member_names(s, s.owned_table[owner], 1)
+                    }
+                    s.error_near(kqtc.frontend.sema._name_part(s, name, names.len(), names.len() - 1), kqtc.frontend.sema.NOT_DEFINED, what + " '" + s.name_of(owner) + "' has no function '" + absent + "'", absent, known)
+                    return
+                }
+            }
+            // A member of a class, a method reached through a type: not covered yet.
+            s.met_pending = true
+            return
+        }
+        if s.generic_function(names[0]) {
+            // A generic function of a library: not covered yet.
+            s.met_pending = true
+            return
+        }
+        s.error_near(id, kqtc.frontend.sema.NOT_DEFINED, "Unknown identifier: " + names[0], names[0], s.symbols.visible_names(t))
+        return
+    }
+    if last >= 0 and s.tree.kinds[last] == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL and s.bound_param.contains(last) {
+        // `T(...)` in an instance of a generic declaration: the class `T` names builds the instance.
+        var named_class : int32 = kqtc.frontend.sema.class_of(s, s.type_in(s.decl_type, last))
+        if named_class >= 0 {
+            last = named_class
+        }
+    }
+    if last >= 0 and s.tree.kinds[last] == kqtc.frontend.ast.NodeKind.CLASS_DECL and s.tree.children(last, kqtc.frontend.ast.Role.TYPE_PARAMS).len() > 0 {
+        // `Class<types>(...)`: the instance of the generic class for those types.
+        if not s.call_types.contains(call) {
+            if s.tree.children(call, kqtc.frontend.ast.Role.TYPE_ARGS).len() > 0 {
+                s.met_pending = true
+                return
+            }
+            // `Box(3)`: its types from the place it goes to, else from the arguments.
+            if not kqtc.frontend.sema.infer_class_types(s, id, call, last, t) {
+                return
+            }
+        }
+        for var written_type in s.call_types[call] {
+            if kqtc.frontend.sema.open_type(s, written_type, 0) {
+                // `Class<T>(...)` in a generic declaration: made once `T` names a type.
+                s.met_pending = true
+                return
+            }
+        }
+        last = kqtc.frontend.sema.class_instance(s, last, s.call_types[call], call)
+        if last >= 0 and s.met_pending and s.class_refusals.contains(last) {
+            s.library_refusals[call] = s.class_refusals[last]
+        }
+        if last < 0 or s.met_pending {
+            return
+        }
+        // The types named the class: its constructor is called without any.
+        _ = s.call_types.remove(call)
+    }
+    if last >= 0 and s.tree.kinds[last] == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        // `Class(...)`: one of its constructors builds an instance.
+        if s.archetypes.contains(last) {
+            s.error(call, kqtc.frontend.sema.INTERFACE_CREATED, "`" + s.name_of(last) + "` is a type parameter constrained by interfaces: it is never created, a value of it is given")
+            return
+        }
+        if kqtc.frontend.sema.is_actor(s, last) {
+            s.error(call, kqtc.frontend.sema.ACTOR_CONSTRUCTION, "actor `" + s.name_of(last) + "` must be created with `spawn<" + s.name_of(last) + ">()`")
+            return
+        }
+        if kqtc.frontend.sema.is_interface(s, last) {
+            s.error(call, kqtc.frontend.sema.INTERFACE_CREATED, "`" + s.name_of(last) + "` is an interface: create an instance of a class that implements it")
+            return
+        }
+        if kqtc.frontend.sema.is_abstract(s, last) {
+            s.error(call, kqtc.frontend.sema.ABSTRACT_CREATED, "'" + s.name_of(last) + "' is abstract: create one of its subclasses")
+            return
+        }
+        var ctors : int32 = kqtc.frontend.sema.constructors(s, last)
+        if ctors < 0 {
+            if kqtc.frontend.sema.covered_class(s, last) and s.tree.lines[last] > 0 {
+                // A class of the unit that declares no constructor.
+                s.error(call, kqtc.frontend.sema.NO_CONSTRUCTOR, "Constructor not found")
+                return
+            }
+            s.met_pending = true
+            return
+        }
+        s.expr_call[id] = ctors
+        s.expr_ctor[id] = last
+        kqtc.frontend.sema._resolve_arguments(s, call, ctors, t)
+        return
+    }
+    if last >= 0 and (names.len() == 1 or kqtc.frontend.sema._through_modules(s, names, path, t)) and (s.tree.kinds[last] == kqtc.frontend.ast.NodeKind.VAR_DECL or s.tree.kinds[last] == kqtc.frontend.ast.NodeKind.ARGUMENT) {
+        // A variable or a parameter that holds a function. Called in its own
+        // declaration -- a lambda that names the variable it is given to, `var f
+        // = |x| -> int32 { f(x) }` -- it has no value yet (reported here: the type
+        // would stay pending, and the generator stop without a position).
+        if s.local_decl.contains(last) and kqtc.frontend.sema._read_before(s, id, last) {
+            s.error(id, kqtc.frontend.sema.NOT_DEFINED_YET, "Variable '" + s.name_of(last) + "' is used before its declaration")
+            return
+        }
+        kqtc.frontend.sema.resolve_value_call(s, id, call, last, t)
+        return
+    }
+    if last >= 0 and (s.tree.kinds[last] == kqtc.frontend.ast.NodeKind.STRUCT_DECL or (s.tree.kinds[last] == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL and kqtc.frontend.sema.true_code(s, s.type_in(s.decl_type, last)) == kqtc.frontend.syntax.SYN_STRUCT)) {
+        // A struct is built with a literal, never called.
+        s.error(call, kqtc.frontend.sema.STRUCT_CALLED, "struct `" + s.name_of(last) + "` is not called: build it with a literal `{{ field: value, ... }}`")
+        return
+    }
+    if last >= 0 and (s.tree.kinds[last] == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or s.tree.kinds[last] == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL) and s.type_in(s.decl_type, last) >= 0 and kqtc.frontend.sema.class_of(s, s.type_in(s.decl_type, last)) < 0 {
+        // A typedef of a value type is no function: a value is given to it, or cast.
+        s.error(call, kqtc.frontend.sema.STRUCT_CALLED, "`" + s.name_of(last) + "` is a type, not a function: give it a value, or convert one with `cast<" + s.name_of(last) + ">(...)`")
+        return
+    }
+    if last > -2 or last <= kqtc.frontend.sema.TYPE_SYMBOL {
+        // A type, a member holding a function.
+        s.met_pending = true
+        return
+    }
+    s.expr_call[id] = -2 - last
+    kqtc.frontend.sema._resolve_arguments(s, call, -2 - last, t)
+}
+
+/# Whether the names `names`, resolved from `t` to `path`, cross modules only before the last: `r2.op` names a variable of the module `r2`. #/
+fn _through_modules(s : Sema, names : array<string>, path : array<int32>, t : int32) -> bool {
+    return names.len() > 1 and path.len() == 1 and kqtc.frontend.sema._module_in_scope(s, t, names[0]) >= 0
+}
+
+/# The call `call` of the identifier `id` made through `super`: the callee `name`, written `callee` (`super` first). #/
+fn _resolve_super_call(var s : Sema, id : int32, call : int32, name : int32, callee : array<string>, t : int32) {
+    var base : int32 = kqtc.frontend.sema.super_class(s, kqtc.frontend.sema.flat_parts(s, name)[0])
+    if base < 0 and kqtc.frontend.sema.super_on_interface(s, kqtc.frontend.sema.flat_parts(s, name)[0]) {
+        s.error(id, kqtc.frontend.sema.SUPER_INTERFACE, "`super` names no class here: an interface holds no code to call")
+        return
+    }
+    if base < 0 or callee.len() != 2 or s.tree.children(id, kqtc.frontend.ast.Role.PARTS).len() != 1 {
+        s.met_pending = true
+        return
+    }
+    s.through_super[id] = true
+    if callee[1] == "init" {
+        var ctors : int32 = kqtc.frontend.sema.constructors(s, base)
+        if ctors < 0 {
+            if kqtc.frontend.sema.is_actor(s, base) {
+                // `Actor` and an actor class without `init` have no constructor to call
+                s.error(id, kqtc.frontend.sema.NO_CONSTRUCTOR, "`" + s.name_of(base) + "` has no constructor: `super.init()` has nothing to call, remove it")
+                return
+            }
+            if kqtc.frontend.sema.covered_class(s, base) and s.tree.lines[base] > 0 {
+                s.error(id, kqtc.frontend.sema.NO_CONSTRUCTOR, "`" + s.name_of(base) + "` has no constructor: `super.init()` has nothing to call")
+                return
+            }
+            s.met_pending = true
+            return
+        }
+        s.expr_call[id] = ctors
+        kqtc.frontend.sema._resolve_arguments(s, call, ctors, t)
+        return
+    }
+    s.expr_ref[id] = base
+    s.expr_method[id] = call
+    var before : int32 = s.reported
+    kqtc.frontend.sema._resolve_arguments(s, call, -1, t)
+    if not s.failed_since(before) and not s.met_pending {
+        _ = kqtc.frontend.sema._method_target(s, id, id, -1)
+    }
+}
+
+/#
+The class whose constructor the statement `statement` calls through `super`
+(`super.init(...)`, `super<Base>.init(...)`), tried silently in the table `t`;
+-1 when the statement is no such call, or the call selects no constructor.
+#/
+export fn super_constructor_called(var s : Sema, statement : int32, t : int32) -> int32 {
+    var call : int32 = kqtc.frontend.sema.call_part(s, statement)
+    if call < 0 {
+        return -1
+    }
+    var name : int32 = s.tree.child(call, kqtc.frontend.ast.Role.FUNCTION)
+    var callee : array<string> = kqtc.frontend.sema._callee_names(s, name)
+    if callee.len() != 2 or callee[0] != "super" or callee[1] != "init" {
+        return -1
+    }
+    var base : int32 = kqtc.frontend.sema.super_class(s, kqtc.frontend.sema.flat_parts(s, name)[0])
+    if base < 0 {
+        return -1
+    }
+    var ctors : int32 = kqtc.frontend.sema.constructors(s, base)
+    if ctors < 0 {
+        return -1
+    }
+    var reported : int32 = s.reported
+    var outer : bool = s.met_pending
+    s.met_pending = false
+    s.muted = s.muted + 1
+    for var param in s.tree.children(call, kqtc.frontend.ast.Role.PARAMS) {
+        kqtc.frontend.sema.resolve_expr(s, s.tree.child(param, kqtc.frontend.ast.Role.VALUE), t)
+    }
+    var found : bool = s.reported == reported and not s.met_pending and kqtc.frontend.sema._select(s, ctors, call, call) >= 0 and not s.met_pending
+    s.muted = s.muted - 1
+    s.reported = reported
+    s.met_pending = outer
+    if not found {
+        return -1
+    }
+    return base
+}
+
+/#
+The names the callee `name` of a call is written with: `f`, `module.f`, and
+`self` or `super` first for `self.f` and `super.f`. Empty for anything else (an
+element, a call).
+#/
+fn _callee_names(s : Sema, name : int32) -> array<string> {
+    var out : array<string> = []
+    if name < 0 {
+        return out
+    }
+    if s.tree.kinds[name] == kqtc.frontend.ast.NodeKind.NAME {
+        out.append(s.tree.texts[name])
+        return out
+    }
+    var parts : array<int32> = kqtc.frontend.sema.flat_parts(s, name)
+    var i : int32 = 0
+    while i < parts.len() {
+        if s.tree.kinds[parts[i]] == kqtc.frontend.ast.NodeKind.NAME {
+            out.append(s.tree.texts[parts[i]])
+        } else if i == 0 and s.tree.kinds[parts[i]] == kqtc.frontend.ast.NodeKind.SELF {
+            out.append("self")
+        } else if i == 0 and s.tree.kinds[parts[i]] == kqtc.frontend.ast.NodeKind.GLOBAL {
+            out.append(kqtc.frontend.sema.GLOBAL_SCOPE)
+        } else if i == 0 and s.tree.kinds[parts[i]] == kqtc.frontend.ast.NodeKind.SUPER {
+            out.append("super")
+        } else {
+            return []
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/#
+Resolve the expressions of the arguments of the call `call` in the table `t`,
+then choose the function among those of the table `f` (-1 for a method, chosen
+once its receiver is read): the function is chosen as the call is resolved, so
+an error there ends the resolution of what holds the call.
+#/
+fn _resolve_arguments(var s : Sema, call : int32, f : int32, t : int32) {
+    var mark : int32 = s.reported
+    for var param in s.tree.children(call, kqtc.frontend.ast.Role.PARAMS) {
+        kqtc.frontend.sema.resolve_expr(s, s.tree.child(param, kqtc.frontend.ast.Role.VALUE), t)
+        if s.failed_since(mark) {
+            return
+        }
+    }
+    if f >= 0 and not s.met_pending {
+        _ = kqtc.frontend.sema._select(s, f, call, call)
+    }
+}
+
+/# The type `t` as it is written in a source (`array<int32>`, `tuple<int8, string>`): its text in a message, and in the name of an instance of a generic. #/
+export fn type_label(s : Sema, t : int32) -> string {
+    return kqtc.frontend.sema._type_label(s, t)
+}
+
+/# The text of a type in a "No matching function" message. #/
+fn _type_label(s : Sema, t : int32) -> string {
+    if kqtc.frontend.sema.is_frozen(s, t) {
+        return "frozen " + kqtc.frontend.sema._type_label(s, kqtc.frontend.sema.true_type(s, t))
+    }
+    var code : uint16 = kqtc.frontend.sema.true_code(s, t)
+    var name : string = kqtc.frontend.types.primitive_name(code)
+    if name.len() > 0 {
+        return name
+    }
+    if code == kqtc.frontend.syntax.SYN_FN_TABLE {
+        // A function named as an argument has no type of its own.
+        return "None"
+    }
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if code == kqtc.frontend.syntax.SYN_ARRAY and tt >= 0 and s.types.counts[tt] > 0 {
+        // Written as in the source: without a size when it has none.
+        var item : string = kqtc.frontend.sema._type_label(s, s.types.child(tt, 0))
+        var size : int64 = kqtc.frontend.sema._array_size(s, tt)
+        if size > 0 {
+            return "array<" + item + ", {size}>"
+        }
+        return "array<" + item + ">"
+    }
+    if code == kqtc.frontend.syntax.SYN_TUPLE and tt >= 0 {
+        var items : string = ""
+        var i : int32 = 0
+        while i < s.types.counts[tt] {
+            if i > 0 {
+                items = items + ", "
+            }
+            items = items + kqtc.frontend.sema._type_label(s, s.types.child(tt, i))
+            i = i + 1
+        }
+        return "tuple<" + items + ">"
+    }
+    if (code == kqtc.frontend.syntax.SYN_STRUCT or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND) and tt >= 0 and s.types.decls[tt] >= 0 {
+        var case_of : int32 = kqtc.frontend.sema.case_typedef(s, s.types.decls[tt])
+        if case_of >= 0 {
+            // a case is named by its typedef: `Shape.Circle`
+            return s.name_of(case_of) + "." + s.name_of(s.types.decls[tt])
+        }
+        return s.name_of(s.types.decls[tt])
+    }
+    if code == kqtc.frontend.syntax.SYN_MAP and tt >= 0 and s.types.counts[tt] == 2 {
+        return "map<" + kqtc.frontend.sema._type_label(s, s.types.child(tt, 0)) + ", " + kqtc.frontend.sema._type_label(s, s.types.child(tt, 1)) + ">"
+    }
+    if code == kqtc.frontend.syntax.SYN_KEY_VALUE {
+        return "key value"
+    }
+    if code == kqtc.frontend.syntax.SYN_POINTER and tt >= 0 and s.types.counts[tt] > 0 {
+        return "pointer<" + kqtc.frontend.sema._type_label(s, s.types.child(tt, 0)) + ">"
+    }
+    if code == kqtc.frontend.syntax.SYN_STREAM and tt >= 0 and s.types.counts[tt] > 0 {
+        return "stream<" + kqtc.frontend.sema._type_label(s, s.types.child(tt, 0)) + ">"
+    }
+    if code == kqtc.frontend.syntax.SYN_FUTURE and tt >= 0 and s.types.counts[tt] > 0 {
+        return "future<" + kqtc.frontend.sema._type_label(s, s.types.child(tt, 0)) + ">"
+    }
+    if code == kqtc.frontend.syntax.SYN_ENUM and tt >= 0 and s.types.decls[tt] >= 0 {
+        return "enum " + s.name_of(s.types.decls[tt])
+    }
+    if code == kqtc.frontend.syntax.SYN_VARIANT and tt >= 0 {
+        var arms : string = ""
+        var i : int32 = 0
+        while i < s.types.counts[tt] {
+            if i > 0 {
+                arms = arms + ", "
+            }
+            arms = arms + kqtc.frontend.sema._type_label(s, s.types.child(tt, i))
+            i = i + 1
+        }
+        return "variant<" + arms + ">"
+    }
+    return "?"
+}
+
+/#
+Whether the arguments `args` go to the function `fn` (`map_arguments_to_arguments`
+then `_check_type_compatibility`): its score when they do (`_compute_match_score`),
+`NOT_VIABLE` when they do not -- a score may be negative: each default used
+counts against. Sets `met_pending` when a type is not covered yet.
+#/
+fn _match(var s : Sema, fn_node : int32, args : array<int32>, names : array<string>) -> int32 {
+    var params : array<int32> = s.tree.children(fn_node, kqtc.frontend.ast.Role.ARGUMENTS)
+    if args.len() > params.len() {
+        return kqtc.frontend.sema.NOT_VIABLE
+    }
+    // Every argument is positional when none is named.
+    var written : array<string> = names
+    if written.len() == 0 {
+        for var a in args {
+            written.append("")
+        }
+    }
+    var bound : array<int32> = kqtc.frontend.sema._bind_arguments(s, fn_node, written, -1)
+    if bound.len() < params.len() {
+        return kqtc.frontend.sema.NOT_VIABLE
+    }
+    var score : int32 = 0
+    var given : int32 = 0
+    var i : int32 = 0
+    while i < params.len() {
+        if bound[i] < 0 {
+            i = i + 1
+            continue
+        }
+        var arg : int32 = args[bound[i]]
+        given = given + 1
+        var param_type : int32 = s.type_in(s.decl_type, params[i])
+        if param_type < 0 {
+            s.met_pending = true
+            return kqtc.frontend.sema.NOT_VIABLE
+        }
+        // The rule of an assignment, its errors kept silent: the candidate is
+        // just not viable.
+        var mark : int32 = s.reported
+        var outer : bool = s.met_pending
+        s.met_pending = false
+        s.muted = s.muted + 1
+        s.assign_override = -1
+        var fits : bool = kqtc.frontend.sema.assignable(s, arg, param_type)
+        s.assign_override = -1
+        s.muted = s.muted - 1
+        s.reported = mark
+        var uncovered : bool = s.met_pending
+        s.met_pending = outer
+        if uncovered {
+            s.met_pending = true
+            return kqtc.frontend.sema.NOT_VIABLE
+        }
+        if not fits {
+            return kqtc.frontend.sema.NOT_VIABLE
+        }
+        if s.types.codes[param_type] == s.types.codes[s.values.types[arg]] {
+            score = score + 1000
+        } else {
+            score = score + 100
+        }
+        i = i + 1
+    }
+    var defaults : int32 = params.len() - given
+    score = score - defaults * 5
+    if defaults == 0 {
+        score = score + 100
+    }
+    for var name in names {
+        if name.len() > 0 {
+            return score
+        }
+    }
+    // Every argument is positional.
+    return score + 10
+}
+
+/# The name a named argument is given by (`name=value`): the identifier `name`. #/
+export fn param_name(s : Sema, name : int32) -> string {
+    var parts : array<string> = kqtc.frontend.sema.name_parts(s, name)
+    if parts.len() == 0 {
+        return ""
+    }
+    return parts[parts.len() - 1]
+}
+
+/#
+The arguments of a call bound to the parameters of `fn_node`:
+for each parameter, the index of
+the argument it takes -- the positional ones first, in order, then each named
+one by its name (`names[i]`, empty for a positional one) --, -1 for one left to
+its default value. Empty when they cannot be bound; with `at >= 0`, what is
+wrong is reported there.
+#/
+export fn _bind_arguments(var s : Sema, fn_node : int32, names : array<string>, at : int32) -> array<int32> {
+    var params : array<int32> = s.tree.children(fn_node, kqtc.frontend.ast.Role.ARGUMENTS)
+    var bound : array<int32> = []
+    for var p in params {
+        bound.append(-1)
+    }
+    var positional : int32 = 0
+    while positional < names.len() and names[positional].len() == 0 {
+        positional = positional + 1
+    }
+    var i : int32 = positional
+    while i < names.len() {
+        if names[i].len() == 0 {
+            if at >= 0 {
+                s.error(at, kqtc.frontend.sema.NO_MATCHING_FUNCTION, "Positional argument at position {i + 1} follows named argument")
+            }
+            return []
+        }
+        i = i + 1
+    }
+    if positional > params.len() {
+        if at >= 0 {
+            s.error(at, kqtc.frontend.sema.NO_MATCHING_FUNCTION, "Too many positional arguments: expected at most {params.len()}, got {positional}")
+        }
+        return []
+    }
+    i = 0
+    while i < positional {
+        bound[i] = i
+        i = i + 1
+    }
+    i = positional
+    while i < names.len() {
+        var index : int32 = -1
+        var k : int32 = 0
+        while k < params.len() {
+            if s.name_of(params[k]) == names[i] {
+                index = k
+                break
+            }
+            k = k + 1
+        }
+        if index < 0 {
+            if at >= 0 {
+                var available : string = ""
+                k = 0
+                while k < params.len() {
+                    if k > 0 {
+                        available = available + ", "
+                    }
+                    available = available + s.name_of(params[k])
+                    k = k + 1
+                }
+                s.error(at, kqtc.frontend.sema.NO_MATCHING_FUNCTION, "Unknown parameter '" + names[i] + "'. Available arguments: " + available)
+            }
+            return []
+        }
+        if bound[index] >= 0 {
+            if at >= 0 {
+                s.error(at, kqtc.frontend.sema.NO_MATCHING_FUNCTION, "Parameter '" + names[i] + "' specified multiple times")
+            }
+            return []
+        }
+        bound[index] = i
+        i = i + 1
+    }
+    i = 0
+    while i < params.len() {
+        if bound[i] < 0 and s.tree.child(params[i], kqtc.frontend.ast.Role.VALUE) < 0 and not s.decl_value.contains(params[i]) {
+            // A parameter without a default value is left without an argument.
+            if at >= 0 {
+                s.error(at, kqtc.frontend.sema.NO_MATCHING_FUNCTION, "Missing required parameter '" + s.name_of(params[i]) + "'")
+            }
+            return []
+        }
+        i = i + 1
+    }
+    return bound
+}
+
+/#
+The call the identifier `id` is (the function resolved, then the call as an
+operand): a value of the return type of the function the arguments
+select, known at run time. As a statement (`statement`), a function that
+returns nothing is called for what it does (`NO_VALUE`), and one that returns
+a value must have it used. -1 once an error is reported or the call is not
+covered.
+#/
+export fn call_operand(var s : Sema, id : int32, const_value : bool, statement : bool) -> int32 {
+    if const_value {
+        s.error(id, kqtc.frontend.sema.NOT_CONSTANT, "Expression is not a constant")
+        return -1
+    }
+    var call : int32 = kqtc.frontend.sema.call_part(s, id)
+    if s.expr_ctor.contains(id) {
+        if statement {
+            // An instance built and dropped: not covered yet.
+            s.met_pending = true
+            return -1
+        }
+        var built : int32 = kqtc.frontend.sema._select(s, s.expr_call[id], call, call)
+        if built < 0 {
+            return -1
+        }
+        if not kqtc.frontend.sema.accessible(s, built, call) {
+            return -1
+        }
+        s.called[id] = built
+        s.call_fn[call] = built
+        var instance : int32 = kqtc.frontend.sema.runtime_operand(s, s.types.add(kqtc.frontend.syntax.SYN_CLASS_INSTANCE, s.expr_ctor[id]))
+        if s.fn_ids.contains(built) {
+            s.notes[instance] = "function call: {s.fn_ids[built]}"
+        } else {
+            s.notes[instance] = "function call: None"
+        }
+        return instance
+    }
+    var best : int32 = kqtc.frontend.sema._select(s, s.expr_call[id], call, call)
+    if best < 0 {
+        return -1
+    }
+    if kqtc.frontend.sema._is_ffi_callback(s, best) and not kqtc.frontend.sema._callback_without_captures(s, call) {
+        return -1
+    }
+    // `total()` alone in a class that implements it explicitly only: through the interface.
+    if s.body_class >= 0 and not kqtc.frontend.sema.explicit_reached(s, s.body_class, best, s.tree.child(call, kqtc.frontend.ast.Role.FUNCTION)) {
+        return -1
+    }
+    s.called[id] = best
+    s.call_fn[call] = best
+    if kqtc.frontend.sema.collector_name(s.name_of(best)) {
+        // Under `await`, the sequencing selects it itself: a call that comes here is not waited for.
+        s.error(id, kqtc.frontend.sema.INVALID_SEQUENCE, "'{s.name_of(best)}' waits for its futures: write `await {s.name_of(best)}(...)`")
+        return -1
+    }
+    if kqtc.frontend.sema.member_of(s, best) >= 0 and not kqtc.frontend.sema.accessible(s, best, call) {
+        // A static method called through its class: allowed like any member.
+        return -1
+    }
+    // A method named alone, or reached through `super`, is called on `self`.
+    var check : int32 = call
+    if statement {
+        check = id
+    }
+    if s.body_class >= 0 and not kqtc.frontend.sema._may_mutate(s, best, -1, check) {
+        return -1
+    }
+    return kqtc.frontend.sema._call_result(s, best, id, call, statement)
+}
+
+/#
+The method the identifier `id` calls on a value (`value.method(...)`): the
+value is read, and the methods of that name of its class are the candidates.
+A name the class has no method of is an error; a value that is no instance of
+a covered class is not covered yet (an extension method).
+#/
+export fn method_operand(var s : Sema, expr : int32, id : int32, const_value : bool, statement : bool) -> int32 {
+    if const_value {
+        s.error(id, kqtc.frontend.sema.NOT_CONSTANT, "Expression is not a constant")
+        return -1
+    }
+    var check : int32 = s.expr_method[id]
+    if statement {
+        check = id
+    }
+    var best : int32 = kqtc.frontend.sema._method_target(s, expr, id, check)
+    if best < 0 {
+        return -1
+    }
+    var from_frozen : bool = s.receiver_frozen
+    var result : int32 = kqtc.frontend.sema._call_result(s, best, id, s.expr_method[id], statement)
+    if from_frozen and result >= 0 {
+        // What a method of a frozen value returns may be part of it.
+        s.values.types[result] = kqtc.frontend.sema.frozen_of(s, s.values.types[result])
+    }
+    return result
+}
+
+/#
+The method `best` called on `receiver`, which a frozen value reaches when `reached` (the path to it
+went through one) or when its type is frozen: a `var` method is refused there, and what any other
+returns is frozen too (`receiver_frozen`).
+#/
+fn _on_frozen(var s : Sema, best : int32, receiver : int32, reached : bool, check : int32) -> int32 {
+    if best < 0 {
+        return best
+    }
+    var held_frozen : bool = reached or kqtc.frontend.sema.is_frozen(s, s.values.types[receiver])
+    if held_frozen and check >= 0 and s.tree.kinds[best] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and s.tree.flag(best, kqtc.frontend.ast.Attr.MUT_SELF) {
+        s.error(check, kqtc.frontend.sema.FROZEN_WRITE, "A frozen value is read-only: '" + s.name_of(best) + "' is a `var` method, which changes its receiver -- call it on a `clone`")
+        return -1
+    }
+    s.receiver_frozen = held_frozen
+    return best
+}
+
+/# The method the call `id` on a value selects, -1 once an error is reported or a part is not covered. #/
+fn _method_target(var s : Sema, expr : int32, id : int32, check : int32) -> int32 {
+    var call : int32 = s.expr_method[id]
+    s.frozen_at = -1
+    var receiver : int32 = kqtc.frontend.sema.path_value(s, expr, id, false)
+    if receiver < 0 {
+        return -1
+    }
+    var reached_frozen : bool = s.frozen_value_at >= 0
+    s.receiver_frozen = false
+    var callee_node : int32 = s.tree.child(call, kqtc.frontend.ast.Role.FUNCTION)
+    var callee : array<string> = kqtc.frontend.sema._callee_names(s, callee_node)
+    var name : string = callee[callee.len() - 1]
+    if callee[0] == "super" and name.contains(".") {
+        // `super.shop.CartApi.total()`: the explicit method `CartApi.total`.
+        var dotted : array<string> = name.split(".")
+        name = dotted[dotted.len() - 2] + "." + dotted[dotted.len() - 1]
+    }
+    // `self.a.b.method()`: the fields written with the method's name.
+    var hop : int32 = 0
+    if callee[0] == "self" or callee[0] == "super" {
+        hop = 1
+    }
+    while hop < callee.len() - 1 {
+        receiver = kqtc.frontend.sema._field(s, receiver, callee_node, callee[hop])
+        if receiver < 0 {
+            return -1
+        }
+        hop = hop + 1
+    }
+    // A pointer stands for what it points to.
+    var through : int32 = kqtc.frontend.sema.pointee_type(s, s.values.types[receiver])
+    var cls : int32 = kqtc.frontend.sema.class_of(s, through)
+    if cls < 0 {
+        if kqtc.frontend.sema.true_code(s, s.values.types[receiver]) == kqtc.frontend.syntax.SYN_POINTER {
+            // Through a pointer: a method of what it points to -- or one of an
+            // extension written for pointers.
+            var pointed : int32 = kqtc.frontend.sema.extension_table_for(s, through, name)
+            if s.met_pending {
+                return -1
+            }
+            if pointed < 0 or s.symbols.own_entry(s.symbols.x_symtable[pointed], name) < 0 {
+                var own : int32 = kqtc.frontend.sema.extension_table_for(s, s.values.types[receiver], name)
+                if s.met_pending {
+                    return -1
+                }
+                if own < 0 or s.symbols.own_entry(s.symbols.x_symtable[own], name) < 0 {
+                    s.met_pending = true
+                    return -1
+                }
+                return kqtc.frontend.sema._on_frozen(s, kqtc.frontend.sema._extension_target(s, id, call, name, s.values.types[receiver], s.type_in(s.expr_scope, id)), receiver, reached_frozen, check)
+            }
+        }
+        return kqtc.frontend.sema._on_frozen(s, kqtc.frontend.sema._extension_target(s, id, call, name, through, s.type_in(s.expr_scope, id)), receiver, reached_frozen, check)
+    }
+    if s.tree.has_extra_text(call, kqtc.frontend.ast.Attr.QUALIFIER) {
+        // `ma.describe(obj)`: the extension the call names, not a method of the class.
+        if check < 0 {
+            return -1
+        }
+        return kqtc.frontend.sema._on_frozen(s, kqtc.frontend.sema._extension_target(s, id, call, name, through, s.type_in(s.expr_scope, id)), receiver, reached_frozen, check)
+    }
+    // A method inherited through two bases (spec 8.7 rule 6), at its name.
+    var name_node : int32 = callee_node
+    if s.tree.kinds[callee_node] != kqtc.frontend.ast.NodeKind.NAME {
+        var written : array<int32> = kqtc.frontend.sema.flat_parts(s, callee_node)
+        if written.len() > 0 {
+            name_node = written[written.len() - 1]
+        }
+    }
+    kqtc.frontend.sema.check_inherited(s, s.owned_table[cls], name_node, name)
+    var f : int32 = kqtc.frontend.sema.methods(s, cls, name)
+    if f == -1 {
+        if kqtc.frontend.sema._left_to_generic(s, call) {
+            return -1
+        }
+        if kqtc.frontend.sema.extended_somewhere(s, name) {
+            // A method an extension of the class, or of a class it extends, gives
+            // it: looked up, and made, when the call is evaluated.
+            if check < 0 {
+                return -1
+            }
+            s.ext_not_applying = false
+            var x : int32 = kqtc.frontend.sema.extension_table_for(s, through, name)
+            if s.met_pending {
+                return -1
+            }
+            if x >= 0 {
+                return kqtc.frontend.sema._on_frozen(s, kqtc.frontend.sema._extension_target(s, id, call, name, through, s.type_in(s.expr_scope, id)), receiver, reached_frozen, check)
+            }
+            if s.ext_not_applying {
+                s.error(s.tree.child(call, kqtc.frontend.ast.Role.FUNCTION), kqtc.frontend.sema.NOT_DEFINED, "Extension does not apply to type '" + kqtc.frontend.types.type_key(s.types, through, s.tree) + "'")
+                return -1
+            }
+        }
+        if callee[0] == "self" and callee.len() == 2 {
+            // Through `self`: the name is the one not found.
+            var written : array<int32> = kqtc.frontend.sema.flat_parts(s, callee_node)
+            s.error(written[written.len() - 1], kqtc.frontend.sema.NOT_DEFINED, "Unknown identifier: " + name)
+            return -1
+        }
+        s.error(s.tree.child(call, kqtc.frontend.ast.Role.FUNCTION), kqtc.frontend.sema.NOT_DEFINED, "Unknown identifier")
+        return -1
+    }
+    if f < 0 {
+        var held : int32 = s.symbols.lookup(s.owned_table[cls], name, false, true)
+        if held >= 0 and s.symbols.e_kind[held] == kqtc.frontend.symbols.SYM_NODE {
+            var attribute : int32 = s.symbols.e_ref[held]
+            var of_kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[attribute]
+            if (of_kind == kqtc.frontend.ast.NodeKind.VAR_DECL or of_kind == kqtc.frontend.ast.NodeKind.CONST_DECL) and s.decl_type.contains(attribute) and kqtc.frontend.sema.true_code(s, s.decl_type[attribute]) != kqtc.frontend.syntax.SYN_FUNCTION {
+                // `e.message()`: an attribute that holds no function is read, not called.
+                s.error(name_node, kqtc.frontend.sema.NOT_A_FUNCTION, "'" + name + "' is an attribute of '" + s.name_of(cls) + "', not a method: it is read without `()`")
+                return -1
+            }
+        }
+        // A field holding a function: not covered yet.
+        s.met_pending = true
+        return -1
+    }
+    // What the arguments read is no part of the path to the receiver.
+    var held_frozen : int32 = s.frozen_at
+    f = kqtc.frontend.sema._group_with_viable(s, cls, name, f, call)
+    var best : int32 = kqtc.frontend.sema._select(s, f, call, call)
+    s.frozen_at = held_frozen
+    if best < 0 or not kqtc.frontend.sema.timer_name(s, best, call) {
+        return -1
+    }
+    var m : int32 = kqtc.frontend.sema.member_of(s, best)
+    if m < 0 {
+        s.met_pending = true
+        return -1
+    }
+    if not kqtc.frontend.sema.accessible(s, best, call) {
+        return -1
+    }
+    if not kqtc.frontend.sema.explicit_reached(s, cls, best, name_node) {
+        return -1
+    }
+    s.called[id] = best
+    s.call_fn[call] = best
+    if check >= 0 {
+        kqtc.frontend.sema.warn_shadowed_extension(s, cls, best, call)
+    }
+    if check >= 0 and not kqtc.frontend.sema.builtin_on_self(s, best, callee[0] == "self" and callee.len() == 2, check) {
+        return -1
+    }
+    // A handler reached through anything but `self` alone is a message to another actor.
+    var message : bool = kqtc.frontend.sema.actor_method(s, best) and not (callee[0] == "self" and callee.len() == 2)
+    s.receiver_frozen = not message and (reached_frozen or kqtc.frontend.sema.is_frozen(s, s.values.types[receiver]))
+    if check >= 0 and not message and s.tree.kinds[best] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and s.tree.flag(best, kqtc.frontend.ast.Attr.MUT_SELF) and (reached_frozen or kqtc.frontend.sema.is_frozen(s, s.values.types[receiver])) {
+        s.error(check, kqtc.frontend.sema.FROZEN_WRITE, "A frozen value is read-only: '" + s.name_of(best) + "' is a `var` method, which changes its receiver -- call it on a `clone`")
+        return -1
+    }
+    if check >= 0 and not message and not kqtc.frontend.sema._may_mutate(s, best, s.expr_ref[id], check) {
+        return -1
+    }
+    if check >= 0 and not message and not kqtc.frontend.sema.alias_receiver(s, best, id, call, check) {
+        return -1
+    }
+    return best
+}
+
+/#
+The method `called` is called on the path that starts at `head`:
+a method declared `var` changes its receiver, which must be a
+place that may be changed -- not a variable or a parameter declared without
+`var`, and, for `self` (`head` a class, or -1 for a method named alone), not
+from a method that is not `var` itself. An error at `at` otherwise.
+#/
+fn _may_mutate(var s : Sema, called : int32, head : int32, at : int32) -> bool {
+    if s.tree.kinds[called] != kqtc.frontend.ast.NodeKind.FUNCTION_DECL or not s.tree.flag(called, kqtc.frontend.ast.Attr.MUT_SELF) or kqtc.frontend.sema.member_of(s, called) < 0 {
+        return true
+    }
+    if head >= 0 and s.tree.kinds[head] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        if kqtc.frontend.sema.actor_method(s, called) {
+            // A message to another actor: it changes that actor, nothing the caller holds.
+            return true
+        }
+        if not s.tree.flag(head, kqtc.frontend.ast.Attr.MUTABLE) {
+            s.error(at, kqtc.frontend.sema.FROZEN_RECEIVER, "Cannot call mutating method '" + s.name_of(called) + "' on immutable variable '" + s.name_of(head) + "'")
+            return false
+        }
+        if s.frozen_at >= 0 {
+            s.error(at, kqtc.frontend.sema.FROZEN_RECEIVER, "Cannot call mutating method '" + s.name_of(called) + "' on immutable variable '" + s.name_of(s.frozen_at) + "'")
+            return false
+        }
+        return true
+    }
+    if head >= 0 and s.frozen_at >= 0 {
+        // A `val` attribute of the instance on the way to the receiver.
+        s.error(at, kqtc.frontend.sema.FROZEN_RECEIVER, "Cannot call mutating method '" + s.name_of(called) + "' on immutable variable '" + s.name_of(s.frozen_at) + "'")
+        return false
+    }
+    // Checked against the function whose statements are being validated: not
+    // while the types of its variables are inferred.
+    if s.tracking and kqtc.frontend.sema.in_plain_method(s) {
+        kqtc.frontend.sema._refuse_on_self(s, called, at)
+        return false
+    }
+    return true
+}
+
+/# Whether `a` and `b` are one variant, however named: a typedef of a variant is read as the variant it names. #/
+fn _same_variant(var s : Sema, a : int32, b : int32) -> bool {
+    var ta : int32 = kqtc.frontend.sema.true_type(s, a)
+    var tb : int32 = kqtc.frontend.sema.true_type(s, b)
+    return ta >= 0 and tb >= 0 and s.types.codes[ta] == kqtc.frontend.syntax.SYN_VARIANT and kqtc.frontend.sema.same_type(s, ta, tb)
+}
+
+/#
+Whether the method `name`, which a class does not declare, may come from an
+extension of the class: not covered yet, the call is left pending.
+#/
+fn _left_to_extension(var s : Sema, name : string) -> bool {
+    if not kqtc.frontend.sema.extended_somewhere(s, name) {
+        return false
+    }
+    s.met_pending = true
+    return true
+}
+
+/#
+Whether the call `call` of a method its class does not list names types
+(`value.unbox<int32>()`): a generic method of a class known by its metadata,
+which carries none of them -- not covered yet.
+#/
+fn _left_to_generic(var s : Sema, call : int32) -> bool {
+    if s.tree.children(call, kqtc.frontend.ast.Role.TYPE_ARGS).len() == 0 {
+        return false
+    }
+    s.met_pending = true
+    return true
+}
+
+/#
+The method `name` of an extension the call `call` of the identifier `id` makes
+on a value of the type `receiver`: the
+functions of that name in the extension table of the type are the candidates.
+A type without an extension, or without that function, is an error at the name.
+Only a string, a character or a boolean is covered: a number may take a method
+from a family of types, a container from a generic extension.
+#/
+fn _extension_target(var s : Sema, id : int32, call : int32, name : string, receiver : int32, scope : int32) -> int32 {
+    var at : int32 = s.tree.child(call, kqtc.frontend.ast.Role.FUNCTION)
+    if receiver < 0 {
+        s.met_pending = true
+        return -1
+    }
+    if not kqtc.frontend.sema.qualified_type_fits(s, call, name, receiver, at) {
+        return -1
+    }
+    // The table of the receiver's type, where a method of a generic extension is instantiated first.
+    s.ext_not_applying = false
+    s.ext_unmet = ""
+    s.library_refusal = ""
+    var x : int32 = kqtc.frontend.sema.extension_table_for(s, receiver, name)
+    if s.met_pending {
+        if s.library_refusal.len() > 0 {
+            // kept for the generator: the call is left to a later pass, which may still resolve it
+            s.library_refusals[call] = s.library_refusal
+        }
+        s.library_refusal = ""
+        return -1
+    }
+    if s.library_refusals.contains(call) {
+        _ = s.library_refusals.remove(call)
+    }
+    if x < 0 and s.ext_unmet != "" {
+        // The extension that declares the method constrains the receiver's type: this one does not meet it.
+        s.error(at, kqtc.frontend.sema.NO_MATCHING_FUNCTION, "'" + name + "' does not apply to " + kqtc.frontend.sema._type_label(s, receiver) + ": " + s.ext_unmet)
+        s.ext_unmet = ""
+        return -1
+    }
+    if x < 0 and s.ext_not_applying {
+        s.error(at, kqtc.frontend.sema.NOT_DEFINED, "Extension does not apply to type '" + kqtc.frontend.types.type_key(s.types, receiver, s.tree) + "'")
+        return -1
+    }
+    if x < 0 and kqtc.frontend.sema.qualified_missing(s, call, name, receiver, at) {
+        return -1
+    }
+    if x < 0 {
+        s.error(at, kqtc.frontend.sema.NOT_DEFINED, "No extension '" + name + "' found for '" + kqtc.frontend.types.type_key(s.types, receiver, s.tree) + "'")
+        return -1
+    }
+    var e : int32 = s.symbols.own_entry(s.symbols.x_symtable[x], name)
+    if (e < 0 or s.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_FUNCTIONS) and kqtc.frontend.sema.qualified_missing(s, call, name, receiver, at) {
+        return -1
+    }
+    if e < 0 or s.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_FUNCTIONS {
+        var fixed : int32 = kqtc.frontend.sema.true_type(s, receiver)
+        var growing : int32 = kqtc.frontend.sema._table_named(s, "array<None, 0>")
+        if fixed >= 0 and s.types.codes[fixed] == kqtc.frontend.syntax.SYN_ARRAY and s.types.sizes[fixed] > 0 and growing >= 0 and kqtc.frontend.sema._functions_named(s, growing, name) >= 0 {
+            // A method of the arrays that grow, on an array of a fixed size.
+            s.error(at, kqtc.frontend.sema.NOT_DEFINED, "'" + name + "' changes the size of an array: this one is an " + kqtc.frontend.types.type_key(s.types, receiver, s.tree) + ", of a fixed size; declare it without a size (array<T>) or copy it into one")
+            return -1
+        }
+        s.error_near(at, kqtc.frontend.sema.NOT_DEFINED, "Unknown identifier: " + name, name, kqtc.frontend.sema.extension_names(s, x, receiver))
+        return -1
+    }
+    // The arguments, resolved now in the table the call was met in.
+    if scope >= 0 {
+        var mark : int32 = s.reported
+        for var param in s.tree.children(call, kqtc.frontend.ast.Role.PARAMS) {
+            kqtc.frontend.sema.resolve_expr(s, s.tree.child(param, kqtc.frontend.ast.Role.VALUE), scope)
+            if s.failed_since(mark) or s.met_pending {
+                return -1
+            }
+        }
+    }
+    if not kqtc.frontend.sema.qualifier_fits(s, call, s.symbols.e_ref[e], receiver, at) {
+        return -1
+    }
+    s.ext_choosing = true
+    s.ext_qualifier = s.tree.extra_text(call, kqtc.frontend.ast.Attr.QUALIFIER)
+    s.ext_receiver_type = receiver
+    var best : int32 = kqtc.frontend.sema._select(s, s.symbols.e_ref[e], call, at)
+    s.ext_choosing = false
+    s.ext_qualifier = ""
+    if best < 0 {
+        return -1
+    }
+    s.called[id] = best
+    s.call_fn[call] = best
+    if s.pending.contains(best) or s.body_pending.contains(best) {
+        // An instantiated method whose body is not covered yet: what it instantiates in its turn is not known.
+        s.met_pending = true
+        return -1
+    }
+    // An extension written with `is` is for that very type, not for a type made from it.
+    var ext : int32 = s.tree.parents[best]
+    if ext >= 0 {
+        ext = s.tree.parents[ext]
+    }
+    if ext >= 0 and s.tree.kinds[ext] == kqtc.frontend.ast.NodeKind.EXTENSION_DECL and not s.tree.flag(ext, kqtc.frontend.ast.Attr.ISFROM) and s.decl_type.contains(ext) and not kqtc.frontend.sema.same_type(s, kqtc.frontend.sema.tested_type(s, s.decl_type[ext]), kqtc.frontend.sema.tested_type(s, receiver)) and not kqtc.frontend.sema._same_variant(s, s.decl_type[ext], receiver) {
+        s.error(at, kqtc.frontend.sema.NOT_DEFINED, "Extension does not apply to type '" + kqtc.frontend.types.type_key(s.types, receiver, s.tree) + "'")
+        return -1
+    }
+    // A method declared `var` changes its receiver: not a variable or a parameter declared without `var`, not a constant.
+    if s.tree.flag(best, kqtc.frontend.ast.Attr.MUT_SELF) and s.expr_ref.contains(id) {
+        var head : int32 = s.expr_ref[id]
+        if s.receiver_field.contains(id) {
+            // The attribute the receiver starts at is what the rule looks at.
+            head = s.receiver_field[id]
+        }
+        if head >= 0 and (s.tree.kinds[head] == kqtc.frontend.ast.NodeKind.VAR_DECL or s.tree.kinds[head] == kqtc.frontend.ast.NodeKind.ARGUMENT) and not s.tree.flag(head, kqtc.frontend.ast.Attr.MUTABLE) and not s.tree.flag(head, kqtc.frontend.ast.Attr.DYNAMIC) {
+            s.error(id, kqtc.frontend.sema.FROZEN_RECEIVER, "Cannot call mutating method '" + s.name_of(best) + "' on immutable '" + s.name_of(head) + "' — declare it 'var'")
+            return -1
+        }
+        if head >= 0 and s.tree.kinds[head] == kqtc.frontend.ast.NodeKind.CONST_DECL {
+            s.error(id, kqtc.frontend.sema.FROZEN_RECEIVER, "Cannot call mutating method '" + s.name_of(best) + "' on constant '" + s.name_of(head) + "'")
+            return -1
+        }
+        // A path from `self` (`self.items.append(x)`, `items.append(x)`), in a method that is not `var`
+        // itself; a static attribute is no part of the instance.
+        if s.tracking and kqtc.frontend.sema._starts_at_self(s, id) and kqtc.frontend.sema.in_plain_method(s) {
+            kqtc.frontend.sema._refuse_on_self(s, best, id)
+            return -1
+        }
+        if not kqtc.frontend.sema.alias_receiver(s, best, id, call, id) {
+            return -1
+        }
+    }
+    return best
+}
+
+/# Whether the receiver of the call of `id` is reached from the instance of the method being analysed. #/
+fn _starts_at_self(s : Sema, id : int32) -> bool {
+    var head : int32 = s.expr_ref[id]
+    if head < 0 or s.tree.kinds[head] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        return false
+    }
+    if not s.receiver_field.contains(id) {
+        return true
+    }
+    var member : int32 = kqtc.frontend.sema.member_of(s, s.receiver_field[id])
+    return member < 0 or not s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC)
+}
+
+/# The error at `at` of the mutating method `called` called on `self`, or on what it holds, by a method that is not `var`. #/
+fn _refuse_on_self(var s : Sema, called : int32, at : int32) {
+    s.error(at, kqtc.frontend.sema.FROZEN_RECEIVER, "Cannot call mutating method '" + s.name_of(called) + "' from non-var method '" + s.name_of(s.body_fn) + "': it changes `self` -- declare '" + s.name_of(s.body_fn) + "' `var`")
+}
+
+/#
+The methods named `name` a call on an instance of `cls` chooses among: those of
+`f`, the class's own, when one of them takes the arguments of `call`, else those
+of the nearest base that has one (spec 7.4:
+the overloads of a class and of its bases form one set, as in Java and C#). A
+method `m(s : string)` of a subclass does not hide the base's `m(n : int32)`.
+#/
+fn _group_with_viable(var s : Sema, cls : int32, name : string, f : int32, call : int32) -> int32 {
+    if not s.class_extends.contains(cls) or s.class_extends[cls].len() == 0 or kqtc.frontend.sema._any_viable(s, f, call) {
+        return f
+    }
+    var queue : array<int32> = []
+    for var b in s.class_extends[cls] {
+        queue.append(b)
+    }
+    var i : int32 = 0
+    while i < queue.len() {
+        var base : int32 = queue[i]
+        i = i + 1
+        var g : int32 = kqtc.frontend.sema.methods(s, base, name)
+        if g >= 0 and g != f and kqtc.frontend.sema._any_viable(s, g, call) {
+            return g
+        }
+        if s.class_extends.contains(base) {
+            for var b in s.class_extends[base] {
+                queue.append(b)
+            }
+        }
+    }
+    return f
+}
+
+/# Whether a function of the table `f` that is not generic takes the arguments of `call` (a table with a generic one: taken as yes, `_select` decides). #/
+fn _any_viable(var s : Sema, f : int32, call : int32) -> bool {
+    if s.symbols.f_generics[f].len() > 0 {
+        return true
+    }
+    var args : array<int32> = []
+    var names : array<string> = []
+    var named : bool = false
+    for var param in s.tree.children(call, kqtc.frontend.ast.Role.PARAMS) {
+        var v : int32 = kqtc.frontend.sema.evaluate(s, s.tree.child(param, kqtc.frontend.ast.Role.VALUE), false)
+        if v < 0 {
+            return true
+        }
+        args.append(v)
+        var pname : int32 = s.tree.child(param, kqtc.frontend.ast.Role.NAME)
+        if pname >= 0 {
+            names.append(kqtc.frontend.sema.param_name(s, pname))
+            named = true
+        } else {
+            names.append("")
+        }
+    }
+    if not named {
+        names = []
+    }
+    for var candidate in s.symbols.f_functions[f] {
+        // a function written twice is reported where it is written: a call takes the first,
+        // and says nothing more (no "Ambiguous function call" on top of it)
+        if s.refused.contains(candidate) or s.written_twice.contains(candidate) {
+            continue
+        }
+        kqtc.frontend.sema.ensure_signature(s, candidate, s.symbols.f_table[f])
+        if s.pending.contains(candidate) {
+            return true
+        }
+        var score : int32 = kqtc.frontend.sema._match(s, candidate, args, names)
+        if s.met_pending {
+            return true
+        }
+        if score != kqtc.frontend.sema.NOT_VIABLE {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+The function of the table `f` the arguments of the call `call` select
+(`resolve_function_call`): the best of those the arguments go to. -1 once an
+error is reported, at `at` -- no candidate, or two as good -- or a part is not
+covered.
+#/
+fn _select(var s : Sema, f : int32, call : int32, at : int32) -> int32 {
+    // Choosing among the methods of an extension (`_extension_target`): what the call
+    // names before the method, the type of its receiver -- kept here, the arguments
+    // evaluated below may choose for calls of their own.
+    var choosing : bool = s.ext_choosing
+    var qualifier : string = s.ext_qualifier
+    var receiver : int32 = s.ext_receiver_type
+    s.ext_choosing = false
+    s.ext_qualifier = ""
+    // A function of the block being defined, declared further down and called from a value
+    // evaluated on its own (`clone mk()`, `"{two()}"` initializing a global): defined now, as
+    // a function value's is; until then the call waits.
+    kqtc.frontend.sema._define_functions_early(s, f)
+    if s.symbols.f_functions[f].len() == 0 and s.symbols.f_generics[f].len() == 0 {
+        s.met_pending = true
+        return -1
+    }
+    var args : array<int32> = []
+    var names : array<string> = []
+    var named : bool = false
+    for var param in s.tree.children(call, kqtc.frontend.ast.Role.PARAMS) {
+        var v : int32 = kqtc.frontend.sema.evaluate(s, s.tree.child(param, kqtc.frontend.ast.Role.VALUE), false)
+        if v < 0 {
+            return -1
+        }
+        args.append(v)
+        var name : int32 = s.tree.child(param, kqtc.frontend.ast.Role.NAME)
+        if name >= 0 {
+            names.append(kqtc.frontend.sema.param_name(s, name))
+            named = true
+        } else {
+            names.append("")
+        }
+    }
+    if not named {
+        names = []
+    }
+    if kqtc.frontend.sema.lambda_ambiguous(s, f, args, call) {
+        return -1
+    }
+    var written : array<int32> = []
+    if s.call_types.contains(call) {
+        written = s.call_types[call]
+    }
+    var best : int32 = -1
+    var best_score : int32 = kqtc.frontend.sema.NOT_VIABLE
+    var tie : bool = false
+    // The candidates as good as the best: extensions from several places, told apart below.
+    var tied : array<int32> = []
+    // The generic functions of the name: each one the call binds is a candidate, as its instance.
+    // An instance refused for a copy of an exclusive class has said why, with a note at this call.
+    var refused_instance : bool = false
+    for var generic in s.symbols.f_generics[f] {
+        if choosing and not kqtc.frontend.sema.qualifier_admits(s, generic, qualifier) {
+            continue
+        }
+        var errors_before : int32 = s.bag.items.len()
+        var inst : int32 = kqtc.frontend.sema.generic_instance(s, generic, f, at, args, written)
+        if s.met_pending {
+            return -1
+        }
+        if inst < 0 {
+            var k : int32 = errors_before
+            while k < s.bag.items.len() {
+                if s.bag.items[k].code == kqtc.frontend.sema.EXCLUSIVE_COPIED {
+                    refused_instance = true
+                }
+                k = k + 1
+            }
+            continue
+        }
+        if s.pending.contains(inst) {
+            s.met_pending = true
+            return -1
+        }
+        var gscore : int32 = kqtc.frontend.sema._match(s, inst, args, names)
+        if s.met_pending {
+            return -1
+        }
+        if gscore == kqtc.frontend.sema.NOT_VIABLE {
+            continue
+        }
+        // Behind a function that is not generic, ahead when the types are written.
+        if written.len() > 0 {
+            gscore = gscore + 5
+        } else {
+            gscore = gscore - 10
+        }
+        if gscore > best_score {
+            best = inst
+            best_score = gscore
+            tie = false
+            tied = [inst]
+        } else if gscore == best_score {
+            tie = true
+            tied.append(inst)
+        }
+    }
+    for var candidate in s.symbols.f_functions[f] {
+        // a function written twice is reported where it is written: a call takes the first,
+        // and says nothing more (no "Ambiguous function call" on top of it)
+        if s.refused.contains(candidate) or s.written_twice.contains(candidate) {
+            continue
+        }
+        if choosing and not kqtc.frontend.sema.qualifier_admits(s, candidate, qualifier) {
+            continue
+        }
+        kqtc.frontend.sema.ensure_signature(s, candidate, s.symbols.f_table[f])
+        if s.pending.contains(candidate) {
+            s.met_pending = true
+            return -1
+        }
+        var score : int32 = kqtc.frontend.sema._match(s, candidate, args, names)
+        if s.met_pending {
+            return -1
+        }
+        if score == kqtc.frontend.sema.NOT_VIABLE {
+            continue
+        }
+        if score > best_score {
+            best = candidate
+            best_score = score
+            tie = false
+            tied = [candidate]
+        } else if score == best_score {
+            tie = true
+            tied.append(candidate)
+        }
+    }
+    if best < 0 and named and s.symbols.f_functions[f].len() == 1 and s.symbols.f_generics[f].len() == 0 {
+        // One function of that name, called with named arguments: what binding them found wrong.
+        if kqtc.frontend.sema._bind_arguments(s, s.symbols.f_functions[f][0], names, at).len() == 0 {
+            return -1
+        }
+    }
+    if best < 0 and refused_instance {
+        return -1
+    }
+    if best < 0 {
+        for var given in args {
+            // `f(1..3)`: no function takes a range, it holds no values.
+            if not kqtc.frontend.sema.not_a_range(s, given, at) {
+                return -1
+            }
+        }
+        for var given in args {
+            // A `val` array of a module named whole is no value to give: said as
+            // where it is assigned, not as a call no function takes.
+            if s.module_array.contains(given) {
+                s.error(s.module_array[given], kqtc.frontend.sema.WHOLE_ARRAY, "Invalid array assignment. An index or range is missing.")
+                return -1
+            }
+        }
+        var types : string = ""
+        var i : int32 = 0
+        while i < args.len() {
+            if i > 0 {
+                types = types + ", "
+            }
+            if named and names[i].len() > 0 {
+                types = types + names[i] + "="
+            }
+            types = types + kqtc.frontend.sema._type_label(s, s.values.types[args[i]])
+            i = i + 1
+        }
+        var type_text : string = ""
+        if written.len() > 0 {
+            var w : int32 = 0
+            while w < written.len() {
+                if w > 0 {
+                    type_text = type_text + ", "
+                }
+                type_text = type_text + kqtc.frontend.sema._type_label(s, written[w])
+                w = w + 1
+            }
+            type_text = "<" + type_text + ">"
+        }
+        var note : string = ""
+        if not named and s.symbols.f_functions[f].len() == 1 {
+            // A frozen value given to a parameter that may change it, or that is no `frozen T`.
+            var one : int32 = s.symbols.f_functions[f][0]
+            var formals : array<int32> = s.tree.children(one, kqtc.frontend.ast.Role.ARGUMENTS)
+            var j : int32 = 0
+            while j < args.len() and j < formals.len() {
+                var pt : int32 = s.type_in(s.decl_type, formals[j])
+                var given_frozen : bool = kqtc.frontend.sema.is_frozen(s, s.values.types[args[j]]) or s.frozen_made.contains(args[j])
+                if given_frozen and pt >= 0 and not kqtc.frontend.sema.is_frozen(s, pt) and kqtc.frontend.sema.holds_reference(s, pt) {
+                    if s.tree.flag(formals[j], kqtc.frontend.ast.Attr.MUTABLE) {
+                        s.error(at, kqtc.frontend.sema.FROZEN_WRITE, "A frozen value is read-only: argument #" + cast<string>(j + 1) + " of '" + s.symbols.f_name[f] + "' is one, and its parameter '" + s.name_of(formals[j]) + "' is `var`: the function may change it -- give a `clone`")
+                    } else {
+                        s.error(at, kqtc.frontend.sema.FROZEN_GIVEN, "A frozen value goes only where `frozen` is written: argument #" + cast<string>(j + 1) + " of '" + s.symbols.f_name[f] + "' is one, and its parameter '" + s.name_of(formals[j]) + "' is `" + kqtc.frontend.sema._type_label(s, pt) + "` -- give a `clone`, or declare the parameter `frozen`")
+                    }
+                    return -1
+                }
+                j = j + 1
+            }
+        }
+        if not named and s.symbols.f_functions[f].len() == 1 {
+            // `nil` given to a parameter that is an array or a map: never `nil` (spec 7.2).
+            var nil_params : array<int32> = s.tree.children(s.symbols.f_functions[f][0], kqtc.frontend.ast.Role.ARGUMENTS)
+            var q : int32 = 0
+            while q < args.len() and q < nil_params.len() {
+                if kqtc.frontend.sema.nil_for_a_list(s, args[q], s.type_in(s.decl_type, nil_params[q])) {
+                    s.error(at, kqtc.frontend.sema.INVALID_ASSIGNMENT, "An array or a map has no `nil` value: argument #" + cast<string>(q + 1) + " of '" + s.symbols.f_name[f] + "' is `nil`, and its parameter '" + s.name_of(nil_params[q]) + "' is `" + kqtc.frontend.sema._type_label(s, s.type_in(s.decl_type, nil_params[q])) + "`")
+                    return -1
+                }
+                q = q + 1
+            }
+        }
+        if not named and s.symbols.f_functions[f].len() == 1 and s.symbols.f_generics[f].len() == 0 {
+            // The one function, given a value of a struct, an enum or a base type for a parameter of an interface type
+            var params : array<int32> = s.tree.children(s.symbols.f_functions[f][0], kqtc.frontend.ast.Role.ARGUMENTS)
+            var k : int32 = 0
+            while k < args.len() and k < params.len() and note == "" {
+                note = kqtc.frontend.sema.interface_hold_note(s, s.values.types[args[k]], s.type_in(s.decl_type, params[k]))
+                k = k + 1
+            }
+        }
+        s.error(at, kqtc.frontend.sema.NO_MATCHING_FUNCTION, "No matching function for call: " + s.symbols.f_name[f] + type_text + "(" + types + ")" + note)
+        return -1
+    }
+    if tie and choosing {
+        // The same method from several places: the unit's own, or an error naming them.
+        var told : int32 = kqtc.frontend.sema.extension_tie(s, tied, at, receiver)
+        if told == -1 {
+            return -1
+        }
+        if told >= 0 {
+            best = told
+            tie = false
+        }
+    }
+    if tie {
+        s.error(at, kqtc.frontend.sema.AMBIGUOUS_CALL, "Ambiguous function call: " + s.symbols.f_name[f])
+        return -1
+    }
+    if not kqtc.frontend.sema._var_arrays_fit(s, best, call, args, names, at) {
+        return -1
+    }
+    return best
+}
+
+/#
+Whether no argument `args` of the call is an array of a fixed size given to a
+parameter of `best` whose type is an array without a size (refused,
+never converted): a function that takes an array without a size
+takes a dynamic array. An error at `at` otherwise. The receiver of the
+extension method being analysed, passed as it is, is exempt: the method of an
+extension of every array (`extension<a : A isfrom array<T>>`) hands it to the
+helpers of its type.
+#/
+fn _var_arrays_fit(var s : Sema, best : int32, call : int32, args : array<int32>, names : array<string>, at : int32) -> bool {
+    var params : array<int32> = s.tree.children(best, kqtc.frontend.ast.Role.ARGUMENTS)
+    var values : array<int32> = []
+    for var param in s.tree.children(call, kqtc.frontend.ast.Role.PARAMS) {
+        values.append(s.tree.child(param, kqtc.frontend.ast.Role.VALUE))
+    }
+    var given : array<string> = names
+    if given.len() == 0 {
+        for var a in args {
+            given.append("")
+        }
+    }
+    var bound : array<int32> = kqtc.frontend.sema._bind_arguments(s, best, given, -1)
+    var i : int32 = 0
+    while i < params.len() and i < bound.len() {
+        var p : int32 = params[i]
+        var k : int32 = bound[i]
+        if k >= 0 and k < args.len() and not (k < values.len() and kqtc.frontend.sema._is_receiver(s, values[k])) {
+            var wanted : int32 = kqtc.frontend.sema.true_type(s, s.type_in(s.decl_type, p))
+            var passed : int32 = kqtc.frontend.sema.true_type(s, s.values.types[args[k]])
+            if wanted >= 0 and passed >= 0 and s.types.codes[wanted] == kqtc.frontend.syntax.SYN_ARRAY and s.types.sizes[wanted] <= 0
+                    and s.types.codes[passed] == kqtc.frontend.syntax.SYN_ARRAY and s.types.sizes[passed] > 0 {
+                s.error(at, kqtc.frontend.sema.FIXED_ARRAY_TO_VAR, "A fixed-size array " + kqtc.frontend.sema._type_label(s, passed) + " cannot be passed to the parameter '" + s.name_of(p) + "' of type " + kqtc.frontend.sema._type_label(s, wanted) + ", a dynamic array")
+                return false
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/# Whether the expression `expr` is the receiver of the extension method being analysed, named alone. #/
+fn _is_receiver(s : Sema, expr : int32) -> bool {
+    if expr < 0 or not s.ext_receiver.contains(s.body_fn) {
+        return false
+    }
+    var parts : array<int32> = s.tree.children(expr, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.IDENT or kqtc.frontend.sema.chain_start(s, parts[0]) >= 0 {
+        return false
+    }
+    return s.expr_ref.contains(parts[0]) and s.expr_ref[parts[0]] == s.ext_receiver[s.body_fn]
+}
+
+/#
+The value the call `id` of the function `best` gives: one of its return type,
+known at run time. As a statement, a function that returns nothing is called
+for what it does (`NO_VALUE`), and one that returns a value must have it used.
+#/
+fn _call_result(var s : Sema, best : int32, id : int32, call : int32, statement : bool) -> int32 {
+    if call >= 0 and not kqtc.frontend.sema.actor_method(s, best) and not kqtc.frontend.sema._var_arguments(s, best, call) {
+        return -1
+    }
+    if statement and call >= 0 and not kqtc.frontend.sema.statement_arguments(s, id, best, call) {
+        return -1
+    }
+    if not statement and call >= 0 and not kqtc.frontend.sema.actor_method(s, best) and not kqtc.frontend.sema.borrowed_arguments(s, call) {
+        // The value of an ordinary call: its arguments are borrowed too.
+        return -1
+    }
+    if s.tree.kinds[best] == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+        // A constructor called through `super`: for what it does.
+        if statement {
+            return kqtc.frontend.sema.NO_VALUE
+        }
+        s.error(id, kqtc.frontend.sema.NO_RETURN_VALUE, "Function does not return a value")
+        return -1
+    }
+    // A function read from metadata has no return type node: its return type, when it has one.
+    var returned : int32 = s.type_in(s.fn_return, best)
+    if s.name_of(best) == "self" and s.body_class >= 0 and kqtc.frontend.sema.actor_builtin(s, best) {
+        // `self()`: `Actor` in its declaration, the class of the actor that runs the handler.
+        returned = s.types.add(kqtc.frontend.syntax.SYN_CLASS_INSTANCE, s.body_class)
+    }
+    var declares : bool = s.tree.child(best, kqtc.frontend.ast.Role.RETURN_TYPE) >= 0 or returned >= 0
+    if not declares {
+        if statement {
+            return kqtc.frontend.sema.NO_VALUE
+        }
+        s.error(id, kqtc.frontend.sema.NO_RETURN_VALUE, "Function does not return a value")
+        return -1
+    }
+    if returned < 0 {
+        s.met_pending = true
+        return -1
+    }
+    if kqtc.frontend.sema.actor_method(s, best) and kqtc.frontend.sema.returns_stream(s, best) and kqtc.frontend.sema.call_on_self(s, id, best) {
+        // on `self`, a method runs at once, in the message being handled: a stream is opened by a message
+        s.error(id, kqtc.frontend.sema.INVALID_SEQUENCE, "a stream of this actor is opened through a reference: `var me = self()`, then `for await var v in me." + s.name_of(best) + "(...)`")
+        return -1
+    }
+    if not statement and call >= 0 and kqtc.frontend.sema.actor_method(s, best) and kqtc.frontend.sema.returns_stream(s, best) and not kqtc.frontend.sema.message_arguments(s, id, best, call) {
+        // the call that opens a stream is a message: its arguments cross to the actor
+        return -1
+    }
+    if statement {
+        if kqtc.frontend.sema.actor_method(s, best) and kqtc.frontend.sema.returns_stream(s, best) {
+            s.error(id, kqtc.frontend.sema.UNUSED_RETURN, "A stream must be read with `for await`, or explicitly discarded with '_ ='")
+            return -1
+        }
+        if kqtc.frontend.sema.actor_method(s, best) {
+            // A message sent and not waited for: its reply is dropped.
+            return kqtc.frontend.sema.NO_VALUE
+        }
+        s.error(id, kqtc.frontend.sema.UNUSED_RETURN, "Function return value must be used or explicitly discarded with '_ ='")
+        return -1
+    }
+    var result : int32 = kqtc.frontend.sema.runtime_operand(s, returned)
+    if s.fn_ids.contains(best) {
+        s.notes[result] = "function call: {s.fn_ids[best]}"
+    } else {
+        s.notes[result] = "function call: None"
+    }
+    return result
+}
+
+/#
+The arguments of the call `call` of `best` given to a parameter declared `var` of a
+type that holds references (an array, a map, an instance, a struct holding one): the
+function may change what they refer to, so each is a place the caller may change -- not
+a `val`, a constant, a parameter that is not `var`, nor what is reached through a `val`
+attribute or through `self` in a method that is not `var` (spec 4.1, 7.2).
+#/
+fn _var_arguments(var s : Sema, best : int32, call : int32) -> bool {
+    var formals : array<int32> = s.tree.children(best, kqtc.frontend.ast.Role.ARGUMENTS)
+    var given : array<int32> = s.tree.children(call, kqtc.frontend.ast.Role.PARAMS)
+    var names : array<string> = []
+    for var g in given {
+        names.append(kqtc.frontend.sema.param_name(s, s.tree.child(g, kqtc.frontend.ast.Role.NAME)))
+    }
+    s.muted = s.muted + 1
+    var bound : array<int32> = kqtc.frontend.sema._bind_arguments(s, best, names, -1)
+    s.muted = s.muted - 1
+    var i : int32 = 0
+    while i < formals.len() and i < bound.len() {
+        var formal : int32 = formals[i]
+        var at : int32 = bound[i]
+        i = i + 1
+        if at < 0 or not s.tree.flag(formal, kqtc.frontend.ast.Attr.MUTABLE) {
+            continue
+        }
+        var ft : int32 = s.type_in(s.decl_type, formal)
+        if ft < 0 or not kqtc.frontend.sema.holds_reference(s, ft) or kqtc.frontend.sema.true_code(s, ft) == kqtc.frontend.syntax.SYN_STRING {
+            // A string never changes in place: a `var` parameter only names another one.
+            continue
+        }
+        var value : int32 = s.tree.child(given[at], kqtc.frontend.ast.Role.VALUE)
+        var fixed : array<string> = kqtc.frontend.sema._frozen_place(s, value)
+        if fixed.len() > 0 {
+            if fixed[2] == "frozen" {
+                s.error(value, kqtc.frontend.sema.FROZEN_WRITE, "A frozen value is read-only: '" + fixed[0] + "' is one, and the parameter '" + s.name_of(formal) + "' of '" + s.name_of(best) + "' is `var`: the function may change it -- give a `clone`")
+                return false
+            }
+            s.error(value, kqtc.frontend.sema.FROZEN_ARGUMENT, "'" + fixed[0] + "' cannot be changed, and the parameter '" + s.name_of(formal) + "' of '" + s.name_of(best) + "' is `var`: the function may change it -- " + fixed[1] + ", or give a `clone`")
+            return false
+        }
+        if not kqtc.frontend.sema.alias_given(s, value, formal, best) {
+            return false
+        }
+    }
+    return true
+}
+
+/#
+What makes the argument `value` a place the caller may not change: the name of the
+`val`, constant or parameter it is, or of the `val` attribute it is reached through,
+`self` in a method that is not `var`; "" for a place that may change, or for a value
+nobody else holds (a literal, what a call returns). With the name, what to change and
+which it is: "self", "constant", "parameter", "val" or "attribute".
+#/
+fn _frozen_place(var s : Sema, value : int32) -> array<string> {
+    if value < 0 {
+        return []
+    }
+    var parts : array<int32> = s.tree.children(value, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.IDENT {
+        return []
+    }
+    var id : int32 = parts[0]
+    for var part in kqtc.frontend.sema.flat_parts(s, id) {
+        if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.CALL {
+            return []
+        }
+    }
+    var through_self : bool = s.implicit_self.contains(id)
+    var first : array<int32> = kqtc.frontend.sema.flat_parts(s, id)
+    if first.len() > 0 and s.tree.kinds[first[0]] == kqtc.frontend.ast.NodeKind.SELF {
+        through_self = true
+    }
+    if through_self {
+        if kqtc.frontend.sema.in_plain_method(s) {
+            return ["self", "declare the method '" + s.name_of(s.body_fn) + "' `var`", "self"]
+        }
+    } else if s.expr_ref.contains(id) or (first.len() > 0 and s.tree.kinds[first[0]] == kqtc.frontend.ast.NodeKind.ACCESSOR) {
+        // A path that starts with an element (`rows[0]`) names its variable in the accessor.
+        var head : int32 = -1
+        if s.expr_ref.contains(id) {
+            head = s.expr_ref[id]
+        } else {
+            // Looked up where the expression is, else in the body's table.
+            var scope : int32 = s.type_in(s.expr_scope, id)
+            if scope < 0 and s.body_fn >= 0 and s.body_table.contains(s.body_fn) {
+                scope = s.body_table[s.body_fn]
+            }
+            var indexed : array<string> = kqtc.frontend.sema.accessor_names(s, first[0])
+            if scope >= 0 and indexed.len() > 0 {
+                head = s.node_named(scope, indexed[0], true)
+            }
+        }
+        if head < 0 {
+            return []
+        }
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[head]
+        if kind == kqtc.frontend.ast.NodeKind.CONST_DECL {
+            return [s.name_of(head), "a constant is never changed", "constant"]
+        }
+        if kind == kqtc.frontend.ast.NodeKind.ARGUMENT and not s.tree.flag(head, kqtc.frontend.ast.Attr.MUTABLE) {
+            return [s.name_of(head), "declare the parameter '" + s.name_of(head) + "' of '" + s.name_of(s.body_fn) + "' `var`", "parameter"]
+        }
+        if kind == kqtc.frontend.ast.NodeKind.VAR_DECL and not s.tree.flag(head, kqtc.frontend.ast.Attr.MUTABLE) and kqtc.frontend.sema.member_of(s, head) < 0 {
+            return [s.name_of(head), "declare '" + s.name_of(head) + "' with `var`", "val"]
+        }
+    } else {
+        return []
+    }
+    // A `val` attribute on the way.
+    var outer_frozen : int32 = s.frozen_at
+    var outer_pending : bool = s.met_pending
+    var mark : int32 = s.reported
+    s.muted = s.muted + 1
+    s.frozen_at = -1
+    var reached : int32 = kqtc.frontend.sema.path_value(s, value, id, false)
+    var held_frozen : int32 = s.frozen_at
+    var frozen_value : bool = s.frozen_value_at >= 0 or (reached >= 0 and kqtc.frontend.sema.is_frozen(s, s.values.types[reached]))
+    s.muted = s.muted - 1
+    s.frozen_at = outer_frozen
+    s.met_pending = outer_pending
+    s.reported = mark
+    if frozen_value {
+        return [kqtc.frontend.sema._path_text(s, value), "a frozen value is read-only", "frozen"]
+    }
+    if held_frozen >= 0 {
+        return [s.name_of(held_frozen), "declare the attribute '" + s.name_of(held_frozen) + "' with `var`", "attribute"]
+    }
+    return []
+}
+
+/# Diagnostic code of a place that may not change given to a `var` parameter. #/
+export const FROZEN_ARGUMENT : string = "KQC-E326"
+
+/# Diagnostic codes of calls. #/
+export const NO_MATCHING_FUNCTION : string = "KQC-E260"
+export const AMBIGUOUS_CALL : string = "KQC-E261"
+export const AMBIGUOUS_OVERLOAD : string = "KQC-E265"
+/# A fixed-size array given to a parameter of an array without a size. #/
+export const FIXED_ARRAY_TO_VAR : string = "KQC-E268"
+export const NO_RETURN_VALUE : string = "KQC-E262"
+export const UNUSED_RETURN : string = "KQC-E263"
+export const FROZEN_RECEIVER : string = "KQC-E264"
+
+/# Diagnostic code of a lambda that captures, given as a native callback. #/
+export const CALLBACK_CAPTURES : string = "KQC-E310"
+
+/# Whether the function `f` is `lang.ffi.callback`. #/
+fn _is_ffi_callback(s : Sema, f : int32) -> bool {
+    if s.name_of(f) != "callback" {
+        return false
+    }
+    var names : array<string> = []
+    var node : int32 = s.tree.parents[f]
+    while node >= 0 and names.len() < 2 {
+        if s.tree.kinds[node] == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            names.append(s.name_of(node))
+        }
+        node = s.tree.parents[node]
+    }
+    return names.len() == 2 and names[0] == "ffi" and names[1] == "lang"
+}
+
+/#
+Whether the callback given to the call `call` captures nothing: a lambda that
+captures variables cannot be a native callback, which the native side calls as
+a bare code address with no environment (spec 13.3). Checked on a lambda
+written as the argument, or held by a local whose value is one; reported, and
+false, otherwise.
+#/
+fn _callback_without_captures(var s : Sema, call : int32) -> bool {
+    var params : array<int32> = s.tree.children(call, kqtc.frontend.ast.Role.PARAMS)
+    if params.len() == 0 {
+        return true
+    }
+    var value : int32 = s.tree.child(params[0], kqtc.frontend.ast.Role.VALUE)
+    var lambda : int32 = kqtc.frontend.sema._lambda_written(s, value)
+    if lambda < 0 and value >= 0 and s.tree.kinds[value] == kqtc.frontend.ast.NodeKind.EXPR {
+        var parts : array<int32> = s.tree.children(value, kqtc.frontend.ast.Role.PARTS)
+        if parts.len() == 1 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.IDENT and s.expr_ref.contains(parts[0]) {
+            var decl : int32 = s.expr_ref[parts[0]]
+            if s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.VAR_DECL and s.local_decl.contains(decl) {
+                lambda = kqtc.frontend.sema._lambda_written(s, s.tree.child(decl, kqtc.frontend.ast.Role.VALUE))
+            }
+        }
+    }
+    if lambda < 0 or kqtc.frontend.sema.lambda_captures(s, lambda).len() == 0 {
+        return true
+    }
+    s.error(value, kqtc.frontend.sema.CALLBACK_CAPTURES, "A lambda that captures variables cannot be a native callback: pass a function or a lambda that captures nothing")
+    return false
+}
+
+/# The lambda the expression `e` is, alone; -1 otherwise. #/
+fn _lambda_written(s : Sema, e : int32) -> int32 {
+    if e < 0 or s.tree.kinds[e] != kqtc.frontend.ast.NodeKind.EXPR {
+        return -1
+    }
+    var parts : array<int32> = s.tree.children(e, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() == 1 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.LAMBDA {
+        return parts[0]
+    }
+    return -1
+}

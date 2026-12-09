@@ -1,0 +1,704 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `index check`, `index layout`, `index mirror-archive`.
+
+import io
+import kqtc.names
+import io.file
+import os
+import fs
+import semver
+import kqtc.argparse
+import kqtc.pkg.errors
+import kqtc.pkg.index
+import kqtc.pkg.checksum
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.download
+import kqtc.pkg.config
+import kqtc.pkg.kqp
+import kqtc.pkg.project
+import kqtc.pkg.resolve
+import kqtc.pkg.source
+import kqtc.pkg.store
+import kqtc.pkg.toolchain
+import kqtc.pkg.util
+import kqtc.pkg.build
+import fs.temp
+import time
+
+// — index check (spec 6.31) —
+
+/# The edit distance of `a` and `b` is at most 1 (spec 5.10 rule 4). #/
+fn one_edit_apart(a : string, b : string) -> bool {
+    if a == b {
+        return false
+    }
+    var la : int32 = a.len()
+    var lb : int32 = b.len()
+    if la - lb > 1 or lb - la > 1 {
+        return false
+    }
+    var i : int32 = 0
+    while i < la and i < lb and a[i] == b[i] {
+        i = i + 1
+    }
+    var ra : int32 = la
+    var rb : int32 = lb
+    while ra > i and rb > i and a[ra - 1] == b[rb - 1] {
+        ra = ra - 1
+        rb = rb - 1
+    }
+    return ra - i <= 1 and rb - i <= 1
+}
+
+/# The text of `file` at `commit` in `dir`, "" when it did not exist. #/
+fn git_show(dir : string, commit : string, file : string) -> string {
+    var r : kqtc.pkg.source.GitResult = kqtc.pkg.source.run_git(["-C", dir, "show", commit + ":" + file], kqtc.pkg.source.LOCAL_TIMEOUT, false)
+    if r.code() != 0 {
+        return ""
+    }
+    return r.stdout()
+}
+
+/# The entries of `text` (an entry file's), parsed as `read_entries` does. #/
+fn entries_of_text(name : string, text : string, work : string) -> array<kqtc.pkg.index.IndexEntry> {
+    var file : string = kqtc.pkg.util.join(work, name + ".base.toml")
+    io.file.write_file(file, text)
+    return kqtc.pkg.index.read_entries(name, file)
+}
+
+/#
+Whether the sources at `sources` build with this toolchain (spec 6.31 rule 4): copied into
+`work`, built `release` in a home of their own as a dependency is -- no build step, so no
+tool runs --, the compiler a process within the limits; a failure appended to `problems`.
+#/
+/# The index `index check` checks, as a path: its dependencies are resolved from it (spec 6.31 rule 4). #/
+fn checked_index(args : kqtc.argparse.Args) -> string {
+    if args.get("dir").len() == 0 {
+        return kqtc.pkg.util.abspath(".")
+    }
+    return kqtc.pkg.util.abspath(args.get("dir"))
+}
+
+/#
+The dependencies of the package in `dir` resolved and fetched into `options.store`, as a
+build resolves them, its lock followed; nothing compiled (spec 6.31 rule 6). "" when
+done, else why not.
+#/
+fn fetch_graph(dir : string, options : kqtc.pkg.build.Options) -> string {
+    var failure : string = ""
+    try {
+        var manifest : kqtc.pkg.manifest.Manifest = load_manifest(dir)
+        var has : array<bool> = []
+        var lock : kqtc.pkg.lock.Lockfile = current_lock(dir, false, has)
+        var ropts : kqtc.pkg.resolve.Options = kqtc.pkg.resolve.Options()
+        ropts.store = options.store
+        ropts.offline = false
+        ropts.include_tests = true
+        ropts.has_locked = has[0]
+        ropts.locked = lock
+        ropts.features = options.features
+        ropts.index_url = options.index_url
+        ropts.index_names = options.index_names
+        ropts.index_urls = options.index_urls
+        _ = kqtc.pkg.project.with_tools(kqtc.pkg.resolve.resolve(manifest, dir, ropts), manifest, dir, ropts)
+    } catch (x : kqtc.pkg.errors.PackageException) {
+        failure = x.detail()
+    }
+    return failure
+}
+
+fn check_builds(var args : kqtc.argparse.Args, sources : string, what : string, work : string, var problems : array<string>) {
+    if args.flag("fetch_only") {
+        // Its dependencies fetched into the home, nothing built (spec 6.31 rule 6).
+        var fetch_options : kqtc.pkg.build.Options = kqtc.pkg.build.Options()
+        fetch_options.store = kqtc.pkg.store.Store(kqtc.pkg.util.join(work, "home"), "")
+        fetch_options.index_url = checked_index(args)
+        fetch_options.config = config_of(args)
+        var fetched : string = fetch_graph(sources, fetch_options)
+        if fetched.len() > 0 {
+            problems.append("{what}: its dependencies cannot be fetched: {fetched.split("\n")[0]}")
+        }
+        return
+    }
+    var dir : string = fs.temp.create_dir_path("build-", "", work)
+    var package_dir : string = kqtc.pkg.util.join(dir, "package")
+    fs.copy_tree(sources, package_dir)
+    var failure : string = ""
+    try {
+        var manifest : kqtc.pkg.manifest.Manifest = load_manifest(package_dir)
+        var options : kqtc.pkg.build.Options = kqtc.pkg.build.Options()
+        options.store = kqtc.pkg.store.Store(kqtc.pkg.util.join(work, "home"), "")
+        options.profile_name = "release"
+        // Its dependencies from the index checked (for the official one, it only: 5.6 rule 3).
+        options.index_url = checked_index(args)
+        options.offline = args.flag("offline")
+        options.config = config_of(args)
+        options.target_root = kqtc.pkg.util.join(dir, "target")
+        options.compile_mode = "subprocess"
+        options.no_steps = true
+        options.timeout_seconds = args.get("_timeout_s").parse_int64()
+        options.deadline_ns = time.now().epoch_nanos + options.timeout_seconds * 1000000000
+        options.compiler_heap = args.get("_heap")
+        _ = kqtc.pkg.build.build(manifest, package_dir, options)
+    } catch (x : kqtc.pkg.errors.PackageException) {
+        failure = x.detail()
+    }
+    fs.remove_dir(dir, true)
+    if failure.contains("did not build within") {
+        problems.append("{what}: {failure.split("\n")[0]}")
+    } else if failure.len() > 0 {
+        var toolchain : string = kqtc.pkg.toolchain.detect().version().to_string()
+        var first : string = ""
+        for var line in failure.split("\n") {
+            if first.len() == 0 and line.trim().len() > 0 {
+                first = line.trim()
+            }
+        }
+        problems.append("{what}: does not build with {toolchain}: {first}")
+    }
+}
+
+/# The manifest description of the highest version of `entries` (spec 5.4 rule 1), "" when it cannot be fetched. #/
+fn highest_description(name : string, entries : array<kqtc.pkg.index.IndexEntry>, work : string, offline : bool) -> string {
+    if entries.len() == 0 {
+        return ""
+    }
+    var sorted : array<kqtc.pkg.index.IndexEntry> = by_version_desc(entries)
+    var top : kqtc.pkg.index.IndexEntry = sorted[0]
+    var store : kqtc.pkg.store.Store = kqtc.pkg.store.Store(kqtc.pkg.util.join(work, "home"), "")
+    try {
+        var m : kqtc.pkg.source.MaterializedSource = kqtc.pkg.source.from_lock_source(name, top.source(), "", false).materialize(store, offline, top.checksum())
+        var file : string = kqtc.pkg.util.join(m.path(), kqtc.names.manifest())
+        if fs.is_file(file) {
+            return kqtc.pkg.manifest.Manifest.load(file).description()
+        }
+    } catch (x : kqtc.pkg.errors.PackageException) {
+        return ""
+    }
+    return ""
+}
+
+/# The problems of one new version of `name` (spec 6.31 rule 1). #/
+fn check_new_version(var args : kqtc.argparse.Args, name : string, e : kqtc.pkg.index.IndexEntry, meta : kqtc.pkg.index.IndexMeta, signers : array<string, 0>, work : string, var problems : array<string>, var descriptions : array<string>) {
+    var what : string = "{name}.toml: {e.version().to_string()}"
+    var store : kqtc.pkg.store.Store = kqtc.pkg.store.Store(kqtc.pkg.util.join(work, "home"), "")
+    // The sources: the tag at `resolved`, the tree's kqsum2 the checksum.
+    var failure : string = ""
+    var manifest_file : string = ""
+    try {
+        var m : kqtc.pkg.source.MaterializedSource = kqtc.pkg.source.from_lock_source(name, e.source(), "", false).materialize(store, args.flag("offline"), "")
+        if m.resolved() != e.resolved() {
+            problems.append("{what}: its tag is at {m.resolved()}, the entry says {e.resolved()}")
+        }
+        if m.checksum() != e.checksum() {
+            problems.append("{what}: its sources are {m.checksum()}, the entry says {e.checksum()}")
+        }
+        manifest_file = kqtc.pkg.util.join(m.path(), kqtc.names.manifest())
+        if fs.is_file(manifest_file) {
+            descriptions.append(kqtc.pkg.manifest.Manifest.load(manifest_file).description())
+        }
+    } catch (x : kqtc.pkg.errors.PackageException) {
+        failure = x.detail()
+    }
+    if failure.len() > 0 {
+        problems.append("{what}: its sources cannot be fetched: {failure}")
+    } else if manifest_file.len() > 0 and fs.is_file(manifest_file) {
+        // It builds with this toolchain (spec 6.31 rule 4): as a dependency, no tool run.
+        check_builds(args, kqtc.pkg.util.dirname(manifest_file), what, work, problems)
+    }
+    // The official index: dependencies on it only (5.6 rule 3), a licence (5.10 rule 2).
+    if meta.official() and manifest_file.len() > 0 and fs.is_file(manifest_file) {
+        if kqtc.pkg.manifest.Manifest.load(manifest_file).license().len() == 0 {
+            problems.append("{what}: no license: a package of the official index declares one")
+        }
+        for var d in kqtc.pkg.manifest.Manifest.load(manifest_file).dependencies() {
+            if d.has("index") {
+                problems.append("{what}: depends on '{d.name()}' from index '{d.get("index")}': a package of the official index depends on it only")
+            }
+        }
+    }
+    // Its built packages: one ABI, the checksum, the signature, the rebuild.
+    var abi : string = ""
+    for var n in e.nxps {
+        if abi.len() == 0 {
+            abi = n.abi
+        } else if n.abi != abi {
+            problems.append("{what}: built packages for {abi} and {n.abi}: the ABI is a dependency, one per version")
+        }
+        var fetched : string = ""
+        var dir : string = ""
+        var signer : string = ""
+        try {
+            var u : kqtc.pkg.kqp.Unpacked = kqtc.pkg.kqp.fetch_urls(store, name, n.urls, n.checksum, args.flag("offline"))
+            dir = u.dir
+            signer = u.signer
+        } catch (x : kqtc.pkg.errors.PackageException) {
+            fetched = x.detail()
+        }
+        if fetched.len() > 0 {
+            problems.append("{what}: its .kqp ({n.profile}, {n.abi}): {fetched}")
+            continue
+        }
+        if (meta.require_signature or meta.official()) and signer.len() == 0 {
+            problems.append("{what}: its .kqp ({n.profile}) is not signed, but index {meta.name} requires a signature")
+        } else if meta.official() and signer.len() > 0 and not signers.contains(signer) {
+            problems.append("{what}: its .kqp ({n.profile}) is signed by {signer}, not one of {name}'s signers")
+        }
+        if n.signer.len() > 0 and n.signer != signer {
+            problems.append("{what}: its .kqp ({n.profile}) is signed by {signer}, the entry says {n.signer}")
+        }
+        // Its programs, as a search reads them (spec 5.4 rule 1).
+        if n.has_programs and kqtc.pkg.util.sorted_strings(n.programs).join(",") != kqtc.pkg.util.sorted_strings(kqtc.pkg.kqp.programs_of(dir)).join(",") {
+            problems.append("{what}: its .kqp ({n.profile}) has the programs [{kqtc.pkg.kqp.programs_of(dir).join(", ")}], the entry says [{n.programs.join(", ")}]")
+        }
+        if args.flag("verify_build") and args.flag("fetch_only") {
+            // The rebuild's dependencies, fetched as the rebuild resolves them (6.31 rule 6).
+            if manifest_file.len() > 0 and fs.is_file(manifest_file) {
+                var sources : string = kqtc.pkg.util.dirname(manifest_file)
+                var fetched : string = fetch_graph(sources, build_options(args, sources, load_manifest(sources)))
+                if fetched.len() > 0 {
+                    problems.append("{what}: the dependencies of its rebuild cannot be fetched: {fetched.split("\n")[0]}")
+                }
+            }
+        } else if args.flag("verify_build") {
+            var archive_file : string = dir + kqtc.names.package_ext()
+            io.println("  rebuilding {name} {e.version().to_string()} ({n.profile})")
+            var refused : string = ""
+            var status : int32 = 1
+            // The sources are the version's, fetched and checked above: not looked up in
+            // another index (the archive need not carry them, spec 6.26 rule 3).
+            var given_source : string = args.get("source")
+            if manifest_file.len() > 0 and fs.is_file(manifest_file) {
+                args.put("source", kqtc.pkg.util.dirname(manifest_file))
+            }
+            try {
+                status = verify_archive(args, archive_file, true)
+            } catch (x : kqtc.pkg.errors.PackageException) {
+                refused = x.detail()
+            }
+            args.put("source", given_source)
+            if refused.contains("has build steps") {
+                problems.append("{what}: its .kqp cannot be rebuilt without running its tools")
+            } else if refused.len() > 0 {
+                problems.append("{what}: its .kqp ({n.profile}) cannot be rebuilt: {refused.split("\n")[0]}")
+            } else if status != 0 {
+                problems.append("{what}: its .kqp ({n.profile}) is not rebuilt identically from its sources")
+            }
+        }
+    }
+}
+
+/# The names an official index refuses (spec 5.10 rule 4): `std`, `koloq`, the standard library's modules. #/
+fn reserved_names() -> array<string> {
+    var out : array<string> = ["std", kqtc.pkg.manifest.DEFAULT_INDEX]
+    var lib : string = kqtc.names.env("STD_LIB", "")
+    if lib.len() > 0 and fs.is_dir(lib) {
+        for var f in fs.list_dir(lib) {
+            if f.ends_with(kqtc.names.library_ext()) {
+                out.append(f.substring(0, f.len() - 4))
+            }
+        }
+    }
+    return out
+}
+
+/# `koloq index check [<dir>] [--base <commit>] [--remote] [--rebuild]` (spec 6.31). #/
+fn cmd_index_check(var args : kqtc.argparse.Args) -> int32 {
+    check_limits(args)
+    var dir : string = "."
+    if args.get("dir").len() > 0 {
+        dir = args.get("dir")
+    }
+    dir = kqtc.pkg.util.abspath(dir)
+    if not fs.is_dir(dir) {
+        cli_error("index check: {dir} is not a directory")
+    }
+    var meta : kqtc.pkg.index.IndexMeta = kqtc.pkg.index.read_meta(dir)
+    var problems : array<string> = []
+    // Two passes over one kept home (spec 6.31 rule 6): fetch, then build without the network.
+    var kept : string = args.get("work")
+    if args.flag("fetch_only") and args.flag("offline") {
+        cli_error("index check: --fetch-only or --offline, not both")
+    }
+    if (args.flag("fetch_only") or args.flag("offline")) and kept.len() == 0 {
+        cli_error("index check: --fetch-only and --offline take --work <dir>: the second pass reads what the first fetched")
+    }
+    var work : string = ""
+    if kept.len() > 0 {
+        work = kqtc.pkg.util.abspath(kept)
+        fs.mkdir_all(work)
+    } else {
+        work = fs.temp.create_dir_path("koloq-index-check-", "", "")
+    }
+    var names : array<string> = kqtc.pkg.index.package_names(dir)
+    if args.flag("remote") {
+        var status : int32 = check_remote(dir, names, work)
+        drop_work(work, kept)
+        return status
+    }
+    // The layout (spec 5.4 rules 8 and 9): every file at its path, `names` exactly the packages.
+    var files : array<string> = kqtc.pkg.index.package_files(dir)
+    var f : int32 = 0
+    while f + 1 < files.len() {
+        if files[f] != kqtc.pkg.index.package_path(files[f + 1]) {
+            problems.append("{files[f]}: not at its path, {kqtc.pkg.index.package_path(files[f + 1])} (koloq index layout moves it)")
+        }
+        f = f + 2
+    }
+    var names_file : string = kqtc.pkg.util.join(dir, "names")
+    var listed : string = ""
+    if fs.is_file(names_file) {
+        listed = io.file.read_file(names_file)
+    }
+    if listed != kqtc.pkg.index.names_text(names) {
+        problems.append("names: does not list exactly the index's packages (koloq index layout writes it)")
+    }
+    var changed : array<string> = names
+    var base : string = args.get("base")
+    if base.len() > 0 {
+        changed = []
+        var r : kqtc.pkg.source.GitResult = kqtc.pkg.source.run_git(["-C", dir, "diff", "--name-only", base, "HEAD"], kqtc.pkg.source.LOCAL_TIMEOUT, false)
+        if r.code() != 0 {
+            drop_work(work, kept)
+            cli_error("index check: --base {base}: not a commit of {dir}")
+        }
+        for var f in r.stdout().split("\n") {
+            var file : string = f.trim()
+            if file.len() == 0 {
+                continue
+            }
+            if file == "index.toml" or file == "names" {
+                continue
+            }
+            var leaf : string = file
+            if file.contains("/") {
+                var parts : array<string> = file.split("/")
+                leaf = parts[parts.len() - 1]
+            }
+            if not file.ends_with(".toml") or file != kqtc.pkg.index.package_path(leaf.substring(0, leaf.len() - 5)) {
+                problems.append("{file}: only the packages' files (at their paths), names and index.toml change in an index")
+                continue
+            }
+            changed.append(leaf.substring(0, leaf.len() - 5))
+        }
+    }
+    for var name in changed {
+        var file : string = kqtc.pkg.index.package_file(dir, name)
+        if not fs.is_file(file) {
+            problems.append("{name}.toml: removed: a package is never removed from an index")
+            continue
+        }
+        var entries : array<kqtc.pkg.index.IndexEntry> = []
+        var malformed : string = ""
+        try {
+            entries = kqtc.pkg.index.read_entries(name, file)
+        } catch (x : kqtc.pkg.errors.PackageException) {
+            malformed = x.detail()
+        }
+        if malformed.len() > 0 {
+            problems.append("{name}.toml: {malformed}")
+            continue
+        }
+        var signers : array<string, 0> = kqtc.pkg.index.read_package_meta(name, file).signers
+        var descriptions : array<string> = []
+        var reprogrammed : array<string> = []
+        var before : array<kqtc.pkg.index.IndexEntry> = []
+        var old_text : string = ""
+        if base.len() > 0 {
+            old_text = git_show(dir, base, kqtc.pkg.index.package_path(name))
+            if old_text.len() > 0 {
+                before = entries_of_text(name, old_text, work)
+            }
+        }
+        // A new name of the official index (5.10 rule 4).
+        if meta.official() and base.len() > 0 and old_text.len() == 0 {
+            if reserved_names().contains(name) {
+                problems.append("{name}.toml: '{name}' is reserved (std, koloq, the standard library's modules)")
+            }
+            for var other in names {
+                if other != name and one_edit_apart(other, name) {
+                    problems.append("{name}.toml: '{name}' is one edit from '{other}': a person must accept it")
+                }
+            }
+        }
+        // Only additions (5.4 rule 4).
+        for var old in before {
+            var kept : bool = false
+            for var e in entries {
+                if e.version().compare(old.version()) == root.Ordering.EQUAL {
+                    kept = true
+                    if e.source() != old.source() or e.resolved() != old.resolved() or e.checksum() != old.checksum() {
+                        problems.append("{name}.toml: {old.version().to_string()} changed: a published version never changes")
+                    }
+                    if old.yanked and not e.yanked {
+                        problems.append("{name}.toml: {old.version().to_string()} is yanked: it stays so")
+                    }
+                    for var n in old.nxps {
+                        var found : bool = false
+                        for var m in e.nxps {
+                            var same : bool = m.checksum == n.checksum and m.profile == n.profile and m.abi == n.abi
+                            found = found or same
+                            // `programs` added or changed: checked against the archive, as a new one's.
+                            if same and m.has_programs and (not n.has_programs or m.programs.join(",") != n.programs.join(",")) {
+                                reprogrammed.append(e.version().to_string())
+                            }
+                        }
+                        if not found {
+                            problems.append("{name}.toml: {old.version().to_string()}: a built package was removed or changed")
+                        }
+                    }
+                }
+            }
+            if not kept {
+                problems.append("{name}.toml: {old.version().to_string()} removed: a version is never removed (yank it)")
+            }
+        }
+        for var e in entries {
+            var is_new : bool = true
+            for var old in before {
+                if old.version().compare(e.version()) == root.Ordering.EQUAL {
+                    is_new = false
+                    // A built package added to it is checked as a new version's.
+                    if e.nxps.len() > old.nxps.len() or reprogrammed.contains(e.version().to_string()) {
+                        check_new_version(args, name, e, meta, signers, work, problems, descriptions)
+                    }
+                }
+            }
+            if is_new {
+                check_new_version(args, name, e, meta, signers, work, problems, descriptions)
+            }
+        }
+        // A description set by the change is a version's it adds (spec 5.4 rule 1).
+        var now : string = kqtc.pkg.index.read_package_meta(name, file).description
+        var was : string = ""
+        if old_text.len() > 0 {
+            var old_file : string = kqtc.pkg.util.join(work, name + "-before.toml")
+            io.file.write_file(old_file, old_text)
+            was = kqtc.pkg.index.read_package_meta(name, old_file).description
+        }
+        if base.len() > 0 and now != was and not descriptions.contains(now) and now != highest_description(name, entries, work, args.flag("offline")) {
+            problems.append("{name}.toml: its description is neither that of a version this change adds nor that of its highest version")
+        }
+    }
+    drop_work(work, kept)
+    for var p in problems {
+        io.eprintln("error: {p}")
+    }
+    if problems.len() > 0 {
+        io.println("index check: {problems.len()} problem(s)")
+        return 1
+    }
+    if args.flag("fetch_only") {
+        io.println("index check: {changed.len()} package(s) fetched into {work}")
+        return 0
+    }
+    io.println("index check: {changed.len()} package(s) checked, no problem")
+    return 0
+}
+
+/# The work directory removed, unless `--work` named it (spec 6.31 rule 6). #/
+fn drop_work(work : string, kept : string) {
+    if kept.len() == 0 {
+        fs.remove_dir(work, true)
+    }
+}
+
+/#
+`koloq index layout [<dir>]` (spec 6.31 rule 5): each package's file moved to its path
+(5.4 rule 8), `names` written (rule 9), one commit; the files' contents unchanged.
+#/
+fn cmd_index_layout(var args : kqtc.argparse.Args) -> int32 {
+    var dir : string = "."
+    if args.get("dir").len() > 0 {
+        dir = args.get("dir")
+    }
+    dir = kqtc.pkg.util.abspath(dir)
+    if not fs.is_dir(kqtc.pkg.util.join(dir, ".git")) {
+        cli_error("index layout: {dir} is not a clone of an index (no .git)")
+    }
+    var files : array<string> = kqtc.pkg.index.package_files(dir)
+    var seen : array<string> = []
+    var k : int32 = 0
+    while k + 1 < files.len() {
+        var name : string = files[k + 1].lower()
+        var at : int32 = seen.index_of(name)
+        if at >= 0 {
+            cli_error("index layout: {seen[at + 1]} and {files[k]} are two files for {name}")
+        }
+        seen.append(name)
+        seen.append(files[k])
+        k = k + 2
+    }
+    var moved : int32 = 0
+    k = 0
+    while k + 1 < files.len() {
+        var wanted : string = kqtc.pkg.index.package_path(files[k + 1])
+        if files[k] != wanted {
+            fs.mkdir_all(kqtc.pkg.util.dirname(kqtc.pkg.util.join(dir, wanted)))
+            _ = kqtc.pkg.source.run_git(["-C", dir, "mv", files[k], wanted], kqtc.pkg.source.LOCAL_TIMEOUT, true)
+            moved = moved + 1
+        }
+        k = k + 2
+    }
+    var names_file : string = kqtc.pkg.util.join(dir, "names")
+    var text : string = kqtc.pkg.index.names_text(kqtc.pkg.index.package_names(dir))
+    var before : string = ""
+    if fs.is_file(names_file) {
+        before = io.file.read_file(names_file)
+    }
+    if moved == 0 and before == text {
+        io.println("index layout: nothing to move")
+        return 0
+    }
+    if before != text {
+        io.file.write_file(names_file, text)
+        _ = kqtc.pkg.source.run_git(["-C", dir, "add", "names"], kqtc.pkg.source.LOCAL_TIMEOUT, true)
+    }
+    _ = kqtc.pkg.source.run_git(["-C", dir, "commit", "--quiet", "-m", "index layout"], kqtc.pkg.source.LOCAL_TIMEOUT, true)
+    io.println("index layout: {moved} file(s) moved, names written (committed; push it)")
+    return 0
+}
+
+/# `index check --remote` (spec 6.31 rule 2): every URL and git tag the index names. #/
+/#
+`koloq index mirror-archive <name> <version> --out <file>` (spec 6.31 rule 3): the source
+mirror of a version of the index, written deterministically; its SHA-256 and its files'
+`kqsum2` printed. The index is not changed.
+#/
+fn cmd_index_mirror_archive(var args : kqtc.argparse.Args) -> int32 {
+    var name : string = args.get("dir")
+    var wanted : string = args.get("version")
+    var out : string = args.get("out")
+    if name.len() == 0 or wanted.len() == 0 or out.len() == 0 {
+        cli_error("index mirror-archive needs <name> <version> --out <file>")
+    }
+    var version : semver.Version = semver.parse(wanted)
+    var index : string = index_url(args)
+    if index.len() == 0 {
+        cli_error("{name}: no package index: pass --index <url | name> or set KOLOQ_INDEX_URL")
+    }
+    var store : kqtc.pkg.store.Store = store_of(args)
+    var offline : bool = args.flag("offline") or args.flag("top_offline")
+    var found : bool = false
+    var entry : kqtc.pkg.index.IndexEntry = kqtc.pkg.index.IndexEntry(version, "", "", "")
+    for var e in kqtc.pkg.index.lookup(store, index, name, offline) {
+        if e.version().compare(version) == root.Ordering.EQUAL {
+            entry = e
+            found = true
+        }
+    }
+    if not found {
+        cli_error("{name} {version.to_string()}: not in the index {index}")
+    }
+    var source : kqtc.pkg.source.Source = kqtc.pkg.source.from_lock_source(name, entry.source(), "", false)
+    var m : kqtc.pkg.source.MaterializedSource = source.materialize(store, offline, entry.checksum())
+    var files : array<string> = kqtc.pkg.checksum.tree_files(m.path())
+    var names : array<string, 0> = []
+    var contents : array<array<uint8, 0>, 0> = []
+    for var f in files {
+        names.append(f)
+        contents.append(io.file.read_bytes(kqtc.pkg.util.join(m.path(), f)))
+    }
+    var archive : array<uint8, 0> = kqtc.pkg.kqp.tar_gz(names, contents)
+    var dest : string = kqtc.pkg.util.abspath(out)
+    fs.mkdir_all(kqtc.pkg.util.dirname(dest))
+    fs.write_bytes_atomic(dest, archive)
+    io.println("{name} {version.to_string()}: {dest}")
+    io.println("  sha256:{kqtc.pkg.kqp.sha256_hex(archive)}  (the archive)")
+    io.println("  {m.checksum()}  (its files: the version's checksum)")
+    return 0
+}
+
+fn check_remote(dir : string, names : array<string>, work : string) -> int32 {
+    var bad : int32 = 0
+    var cfg : kqtc.pkg.config.Config = kqtc.pkg.config.Config("")
+    for var name in names {
+        for var e in kqtc.pkg.index.read_entries(name, kqtc.pkg.index.package_file(dir, name)) {
+            var label : string = "{name} {e.version().to_string()}"
+            // The tag still at `resolved`.
+            var src : string = e.source()
+            if src.starts_with("git+") {
+                var url : string = src.substring(4, src.len())
+                var q : int32 = url.find("?tag=")
+                if q > 0 {
+                    var tag : string = url.substring(q + 5, url.len())
+                    var amp : int32 = tag.find("&")
+                    if amp >= 0 {
+                        tag = tag.substring(0, amp)
+                    }
+                    url = url.substring(0, q)
+                    var r : kqtc.pkg.source.GitResult = kqtc.pkg.source.run_git(["ls-remote", url, "refs/tags/" + tag, "refs/tags/" + tag + "^{{}}"], kqtc.pkg.source.NETWORK_TIMEOUT, false)
+                    var state : string = "missing"
+                    if r.code() == 0 and r.stdout().trim().len() > 0 {
+                        state = "changed"
+                        for var line in r.stdout().split("\n") {
+                            if line.starts_with(e.resolved()) {
+                                state = "ok"
+                            }
+                        }
+                    }
+                    if state != "ok" {
+                        bad = bad + 1
+                    }
+                    io.println("{state}  {label}  {url} {tag}")
+                }
+            }
+            for var n in e.nxps {
+                for var u in n.urls {
+                    var state : string = "ok"
+                    try {
+                        // Written to a file as it arrives, never held in memory (5.7 rule 3).
+                        var copy : string = kqtc.pkg.util.join(work, "remote.kqp")
+                        if "sha256:" + kqtc.pkg.download.fetch_to(label, [u], "", cfg, copy) != n.checksum {
+                            state = "changed"
+                        }
+                        fs.remove(copy)
+                    } catch (x : kqtc.pkg.errors.PackageException) {
+                        state = "missing"
+                    }
+                    if state != "ok" {
+                        bad = bad + 1
+                    }
+                    io.println("{state}  {label}  {u}")
+                }
+            }
+            if e.mirror.len() > 0 {
+                // Downloaded, unpacked, and its files compared with the version's (6.31 rule 2).
+                var state : string = "ok"
+                var mirror_file : string = kqtc.pkg.util.join(work, "mirror.tar.gz")
+                try {
+                    _ = kqtc.pkg.download.fetch_to(label, [e.mirror], "", cfg, mirror_file)
+                } catch (x : kqtc.pkg.errors.PackageException) {
+                    state = "missing"
+                }
+                if state == "ok" {
+                    var unpacked : string = fs.temp.create_dir_path("mirror-", "", work)
+                    try {
+                        kqtc.pkg.source.unpack_mirror(mirror_file, label, unpacked)
+                        if kqtc.pkg.checksum.checksum_with(unpacked, e.checksum()) != e.checksum() {
+                            state = "changed"
+                        }
+                    } catch (x : kqtc.pkg.errors.PackageException) {
+                        state = "changed"
+                    }
+                    fs.remove_dir(unpacked, true)
+                }
+                if fs.is_file(mirror_file) {
+                    fs.remove(mirror_file)
+                }
+                if state != "ok" {
+                    bad = bad + 1
+                }
+                io.println("{state}  {label}  {e.mirror}")
+            }
+        }
+    }
+    if bad > 0 {
+        return 1
+    }
+    return 0
+}

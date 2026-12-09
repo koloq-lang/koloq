@@ -1,0 +1,756 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.pkg.build: the packages' resources/ and runtime/ copied into target.
+module kqtc.pkg.build
+
+import root
+import kqtc.names
+import fs
+import os
+import io.file
+import encoding.toml
+import semver
+import runtime
+import time
+import kqtc.format.artifact
+import kqtc.format.rtti
+import kqtc.format.compat
+import kqtc.format.types
+import kqtc.pkg.errors
+import kqtc.pkg.manifest
+import kqtc.pkg.pyrepr
+import kqtc.pkg.resolve
+import kqtc.pkg.util
+
+// — resources/ —
+
+/# The resources of one package of the graph. @since 1.0 #/
+export class PackageResources {
+    /# The package. #/
+    var name : string
+    /# Its version. #/
+    var version : semver.Version
+    /# Its resources' directory. #/
+    var root : string
+    /# Its manifest. #/
+    var manifest : kqtc.pkg.manifest.Manifest
+
+    fn init(name : string, version : semver.Version, root : string, manifest : kqtc.pkg.manifest.Manifest) var {
+        self.name = name
+        self.version = version
+        self.root = root
+        self.manifest = manifest
+    }
+}
+
+/# One step of a resource pattern. #/
+class _Tok {
+    // 0 literal, 1 `*` (not `/`), 2 `?` (not `/`), 3 `**` (anything), 4 `**/` (empty or anything ending in `/`)
+    var kind : int32
+    var c : char
+
+    fn init(kind : int32, c : char) var {
+        self.kind = kind
+        self.c = c
+    }
+}
+
+/#
+A gitignore-style pattern: `*` and `?` stop at `/`, `**` crosses directories, a trailing
+`/` matches what is under it; a `/` other than a trailing one anchors it at the root,
+else it matches at any depth.
+#/
+fn _pattern_tokens(pattern : string) -> array<_Tok> {
+    var directory : bool = pattern.ends_with("/")
+    var trimmed : string = pattern
+    while trimmed.ends_with("/") {
+        trimmed = trimmed.substring(0, trimmed.len() - 1)
+    }
+    var anchored : bool = trimmed.contains("/")
+    var body : string = trimmed
+    while body.starts_with("/") {
+        body = body.substring(1, body.len())
+    }
+    var toks : array<_Tok> = []
+    var nul : char = '\0'
+    if not anchored {
+        toks.append(_Tok(4, nul))
+    }
+    var i : int32 = 0
+    while i < body.len() {
+        if body.substring(i, body.len()).starts_with("**/") {
+            toks.append(_Tok(4, nul))
+            i = i + 3
+        } else if body.substring(i, body.len()).starts_with("**") {
+            toks.append(_Tok(3, nul))
+            i = i + 2
+        } else if body[i] == '*' {
+            toks.append(_Tok(1, nul))
+            i = i + 1
+        } else if body[i] == '?' {
+            toks.append(_Tok(2, nul))
+            i = i + 1
+        } else {
+            toks.append(_Tok(0, body[i]))
+            i = i + 1
+        }
+    }
+    if directory {
+        toks.append(_Tok(0, '/'))
+        toks.append(_Tok(3, nul))
+    }
+    return toks
+}
+
+fn _match(toks : array<_Tok>, t : int32, s : string, i : int32) -> bool {
+    if t == toks.len() {
+        return i == s.len()
+    }
+    var tok : _Tok = toks[t]
+    if tok.kind == 0 {
+        return i < s.len() and s[i] == tok.c and _match(toks, t + 1, s, i + 1)
+    }
+    if tok.kind == 2 {
+        return i < s.len() and s[i] != '/' and _match(toks, t + 1, s, i + 1)
+    }
+    if tok.kind == 1 {
+        var j : int32 = i
+        while true {
+            if _match(toks, t + 1, s, j) {
+                return true
+            }
+            if j >= s.len() or s[j] == '/' {
+                return false
+            }
+            j = j + 1
+        }
+    }
+    if tok.kind == 3 {
+        var j : int32 = i
+        while j <= s.len() {
+            if _match(toks, t + 1, s, j) {
+                return true
+            }
+            j = j + 1
+        }
+        return false
+    }
+    // `**/`: nothing, or anything up to a `/` included.
+    if _match(toks, t + 1, s, i) {
+        return true
+    }
+    var j : int32 = i
+    while j < s.len() {
+        if s[j] == '/' and _match(toks, t + 1, s, j + 1) {
+            return true
+        }
+        j = j + 1
+    }
+    return false
+}
+
+fn _matches_any(patterns : array<string>, rel : string) -> bool {
+    for var p in patterns {
+        if _match(_pattern_tokens(p), 0, rel, 0) {
+            return true
+        }
+    }
+    return false
+}
+
+/# The files under `dir`, top-down: a link refused, the hidden entries left out, the files kept that `include` and not `exclude` match. #/
+fn _walk_resources(package : PackageResources, dir : string, include : array<string>, exclude : array<string>, var found : array<string>) {
+    var names : array<string> = kqtc.pkg.util.sorted_strings(fs.list_dir(dir, false))
+    for var n in names {
+        var p : string = kqtc.pkg.util.join(dir, n)
+        if fs.is_symlink(p) {
+            kqtc.pkg.errors.orchestrator_error("{package.name}: resource {kqtc.pkg.pyrepr.repr(kqtc.pkg.util.relpath(p, package.root))} is a symbolic link — resources must be files of the package", "")
+        }
+    }
+    var dirs : array<string> = []
+    for var n in names {
+        var p : string = kqtc.pkg.util.join(dir, n)
+        if fs.is_dir(p) {
+            if not n.starts_with(".") {
+                dirs.append(p)
+            }
+            continue
+        }
+        if n.starts_with(".") {
+            continue
+        }
+        var rel : string = kqtc.pkg.util.relpath(p, package.root)
+        if _matches_any(include, rel) and not _matches_any(exclude, rel) {
+            found.append(rel)
+        }
+    }
+    for var d in dirs {
+        _walk_resources(package, d, include, exclude, found)
+    }
+}
+
+fn _resource_files(package : PackageResources) -> array<string> {
+    var include : array<string> = ["**"]
+    var exclude : array<string> = []
+    var declared : bool = package.manifest.has_resources()
+    if declared {
+        include = package.manifest.resources().include()
+        exclude = package.manifest.resources().exclude()
+    }
+    var found : array<string> = []
+    _walk_resources(package, package.root, include, exclude, found)
+    if found.len() == 0 and declared {
+        _log("warning: {package.name}: [resources] selects no file in {package.root}")
+    }
+    return kqtc.pkg.util.sorted_strings(found)
+}
+
+fn _deploy_resources(target_dir : string, packages : array<PackageResources>, partial : bool) -> encoding.toml.TomlValue {
+    var out_root : string = kqtc.pkg.util.join(target_dir, RESOURCES_DIR)
+    var names : array<string> = []
+    for var p in packages {
+        names.append(p.name)
+    }
+    _clear_deployed(out_root, names, partial)
+    var entries : encoding.toml.TomlValue = encoding.toml.toml_array()
+    for var package in _sorted_resources(packages) {
+        var files : array<string> = _resource_files(package)
+        if files.len() == 0 {
+            continue
+        }
+        // normpath as dest: under Windows it writes target_dir's `\` as `/`.
+        var dest_root : string = kqtc.pkg.util.normpath(kqtc.pkg.util.join(out_root, package.name))
+        var listed : encoding.toml.TomlValue = encoding.toml.toml_array()
+        for var rel in files {
+            var dest : string = kqtc.pkg.util.normpath(kqtc.pkg.util.join(dest_root, rel))
+            if dest != dest_root and not dest.starts_with(dest_root + "/") {
+                kqtc.pkg.errors.orchestrator_error("{package.name}: resource {kqtc.pkg.pyrepr.repr(rel)} would land outside {dest_root}", "")
+            }
+            fs.mkdir_all(kqtc.pkg.util.dirname(dest))
+            _copy_file(kqtc.pkg.util.join(package.root, rel), dest)
+            var f : encoding.toml.TomlValue = encoding.toml.toml_table()
+            f.set("path", _str(rel))
+            f.set("sha256", _str(_sha256_file(dest)))
+            listed.push(f)
+        }
+        var e : encoding.toml.TomlValue = encoding.toml.toml_table()
+        e.set("package", _str(package.name))
+        e.set("version", _str(package.version.to_string()))
+        e.set("dir", _str(RESOURCES_DIR + "/" + package.name))
+        e.set("file", listed)
+        entries.push(e)
+    }
+    return entries
+}
+
+fn _sorted_resources(packages : array<PackageResources>) -> array<PackageResources> {
+    var keys : array<string> = []
+    var i : int32 = 0
+    var nul : string = "\0"
+    while i < packages.len() {
+        keys.append(packages[i].name + nul + cast<string>(1000000 + i))
+        i = i + 1
+    }
+    var out : array<PackageResources> = []
+    for var k in kqtc.pkg.util.sorted_strings(keys) {
+        out.append(packages[k.split(nul)[1].parse_int32() - 1000000])
+    }
+    return out
+}
+
+fn _graph_resources(graph : kqtc.pkg.resolve.ResolvedGraph, roots : array<kqtc.pkg.manifest.Manifest>, dirs : array<string>) -> array<PackageResources> {
+    var found : array<PackageResources> = []
+    var seen : array<string> = []
+    var i : int32 = 0
+    while i < roots.len() {
+        seen.append(roots[i].name())
+        var root : string = roots[i].resources_root(dirs[i])
+        if root.len() > 0 {
+            found.append(PackageResources(roots[i].name(), roots[i].version(), root, roots[i]))
+        }
+        i = i + 1
+    }
+    var names : array<string> = []
+    for var p in graph.packages() {
+        names.append(p.name())
+    }
+    for var n in kqtc.pkg.util.sorted_strings(names) {
+        if seen.contains(n) {
+            continue
+        }
+        var p : kqtc.pkg.resolve.ResolvedPackage = graph.get(n)
+        var root : string = p.manifest().resources_root(p.materialized().path())
+        if root.len() > 0 {
+            found.append(PackageResources(n, p.version(), root, p.manifest()))
+        }
+    }
+    return found
+}
+
+// — runtime/ —
+
+/# The checked `runtime/` of one package of the graph. @since 1.0 #/
+export class PackageRuntime {
+    /# The package. #/
+    var name : string
+    /# Its version, "None" for a virtual workspace root. #/
+    var version : string
+    /# Its directory of runtime files as the package names it (`[runtime].dir`, `runtime` by default). #/
+    var dir_name : string
+    /# Its `runtime/`. #/
+    var root : string
+    /# Its descriptors' file names. #/
+    var files : array<string>
+    /# Their `[actor].class`, as declared. #/
+    var classes : array<string>
+    /# It holds the runtime.toml of the program it builds. #/
+    var runtime_config : bool
+    /# Its descriptors' relations (Actor Mesh 5.8): the declaring file's index in `files`, the relation, the target. #/
+    var rel_files : array<int32>
+    var rel_kinds : array<string>
+    var rel_targets : array<string>
+
+    fn init(name : string, version : string, dir_name : string, root : string) var {
+        self.name = name
+        self.version = version
+        self.dir_name = dir_name
+        self.root = root
+        self.files = []
+        self.classes = []
+        self.runtime_config = false
+        self.rel_files = []
+        self.rel_kinds = []
+        self.rel_targets = []
+    }
+
+    /# The services and external dependencies its descriptors need (`cnx:` and `ext:` targets), sorted, without repeats: `[needs]` (spec 9.3). #/
+    fn needs(prefix : string) -> array<string> {
+        var out : array<string> = []
+        for var t in self.rel_targets {
+            if t.starts_with(prefix) and not out.contains(t) {
+                out.append(t)
+            }
+        }
+        return kqtc.pkg.util.sorted_strings(out)
+    }
+}
+
+// The relations of a descriptor (Actor Mesh 5.8 rule 3, annex A.2 3.5); `ready` and
+// `ready_timeout` are not relations.
+val _RELATION_KINDS : array<string> = ["requires", "wants", "after", "binds_to", "part_of"]
+
+// `[lifecycle].start` and `[relations]` of the descriptor `path`, checked (annex A.2 3.4 and
+// 3.5), the relations kept in `package`: their keys, their values, the form of each target.
+// The other keys of `[lifecycle]` are not read here.
+fn _read_relations(where : string, path : string, file_index : int32, var package : PackageRuntime) {
+    var doc : encoding.toml.TomlValue = encoding.toml.parse(io.file.read_file(path))
+    if doc.has("lifecycle") and doc["lifecycle"].is_table() and doc["lifecycle"].has("start") {
+        var start : encoding.toml.TomlValue = doc["lifecycle"]["start"]
+        if not start.is_string() or (start.as_string() != "on-demand" and start.as_string() != "boot") {
+            kqtc.pkg.errors.orchestrator_error(where + ": [lifecycle].start is \"on-demand\" or \"boot\"", "")
+        }
+    }
+    if not doc.has("relations") {
+        return
+    }
+    var rel : encoding.toml.TomlValue = doc["relations"]
+    if not rel.is_table() {
+        kqtc.pkg.errors.orchestrator_error(where + ": [relations] is not a table", "")
+    }
+    for var key in rel.keys() {
+        var v : encoding.toml.TomlValue = rel[key]
+        if key == "ready" {
+            if not v.is_string() or (v.as_string() != "start" and v.as_string() != "explicit") {
+                kqtc.pkg.errors.orchestrator_error(where + ": [relations].ready is \"start\" or \"explicit\"", "")
+            }
+        } else if key == "ready_timeout" {
+            var ms : int64 = 0
+            if v.is_string() {
+                try {
+                    ms = time.span(v.as_string())
+                } catch (e : Exception) {
+                    ms = 0
+                }
+            }
+            if ms <= 0 {
+                kqtc.pkg.errors.orchestrator_error(where + ": [relations].ready_timeout is a duration in a string, over 0 (\"8s\")", "")
+            }
+        } else if _RELATION_KINDS.contains(key) {
+            if not v.is_array() {
+                kqtc.pkg.errors.orchestrator_error(where + ": [relations].{key} is a list of targets", "")
+            }
+            var i : int32 = 0
+            while i < v.len() {
+                var item : encoding.toml.TomlValue = v[i]
+                if not item.is_string() or item.as_string().len() == 0 {
+                    kqtc.pkg.errors.orchestrator_error(where + ": [relations].{key} holds a target that is not a name", "")
+                }
+                val target : string = item.as_string()
+                if (target.starts_with("cnx:") or target.starts_with("ext:")) and target.len() == 4 {
+                    kqtc.pkg.errors.orchestrator_error(where + ": [relations].{key}: {kqtc.pkg.pyrepr.repr(target)} names nothing", "")
+                }
+                package.rel_files.append(file_index)
+                package.rel_kinds.append(key)
+                package.rel_targets.append(target)
+                i = i + 1
+            }
+        } else {
+            kqtc.pkg.errors.orchestrator_error(where + ": unknown key [relations].{key} (requires, wants, after, binds_to, part_of, ready, ready_timeout)", "")
+        }
+    }
+}
+
+/#
+What the descriptors of the package in `package_dir` need (spec 9.3, `[needs]`): the services
+(`cnx:` targets) and the external dependencies (`ext:`), each sorted.
+@returns  Two lists: the services, the external dependencies.
+#/
+export fn runtime_needs(name : string, version : string, package_dir : string, manifest : kqtc.pkg.manifest.Manifest) -> array<array<string>> {
+    var found : array<PackageRuntime> = []
+    _check_runtime(name, version, package_dir, manifest, manifest.targets().contains("nxe"), found)
+    if found.len() == 0 {
+        return [[], []]
+    }
+    return [found[0].needs("cnx:"), found[0].needs("ext:")]
+}
+
+/#
+The relations of the graph's descriptors against what was built (Actor Mesh 5.8 rules 4 ter
+and 5): each descriptor's `[actor].class`, and each target without a prefix, is an actor
+class of the application -- of the RTTI of `artifacts` --; and no cycle runs through the
+relations but `wants`. An error names the file, the relation and the class.
+@param described  The packages' runtime files (`_graph_runtime`).
+@param artifacts  The libraries and programs built, of the root and its graph.
+#/
+export fn check_relations(described : array<PackageRuntime>, artifacts : array<string>) {
+    // The actor classes of what was built, by their binary names: a library's classes from its
+    // offers, a program's from its RTTI (its own have no module prefix, and are also known as
+    // `<program>.<Class>`).
+    var actors : map<string, bool> = {}
+    var read : bool = false
+    for var path in artifacts {
+        if path.ends_with(kqtc.names.library_ext()) or path.ends_with(kqtc.names.dynamic_ext()) {
+            // A library: the classes it offers (its compatibility section).
+            for var o in kqtc.format.artifact.library_compat(path).offers {
+                if o.kind == kqtc.format.compat.KIND_CLASS {
+                    actors[kqtc.format.compat.name_of(o.declaration)] = true
+                    read = true
+                }
+            }
+            continue
+        }
+        try {
+            var art : kqtc.format.artifact.CompiledArtifact = kqtc.format.artifact.CompiledArtifact.load_from_file(path)
+            if art.rtti.len() == 0 {
+                continue
+            }
+            read = true
+            var prog_prefix : string = ""
+            if path.ends_with(kqtc.names.program_ext()) {
+                var cut : int32 = path.len() - 1
+                while cut >= 0 and path.char_at(cut) != '/' and path.char_at(cut) != '\\' {
+                    cut = cut - 1
+                }
+                prog_prefix = path.substring(cut + 1, path.len() - 4) + "_"
+            }
+            for var t in kqtc.format.rtti.Section.decode(art.rtti).types.types {
+                if t.kind == cast<uint8>(kqtc.format.types.TypeKind.ACTOR) {
+                    actors[t.name] = true
+                    if prog_prefix.len() > 0 {
+                        actors[prog_prefix + t.name] = true
+                    }
+                }
+            }
+        } catch (e : Exception) {
+            // an artifact this reader does not know adds no class
+        }
+    }
+    if not read {
+        return
+    }
+    var nodes : array<string> = []
+    var edges : map<string, array<string>> = {}
+    var labels : map<string, string> = {}
+    for var package in described {
+        var k : int32 = 0
+        while k < package.files.len() {
+            val cls : string = package.classes[k]
+            if not actors.contains(cls.replace(".", "_")) {
+                kqtc.pkg.errors.orchestrator_error("{package.name}: {package.dir_name}/{package.files[k]}: [actor].class {kqtc.pkg.pyrepr.repr(cls)}: no actor class of this name in the application", "")
+            }
+            if not nodes.contains(cls) {
+                nodes.append(cls)
+                edges[cls] = []
+            }
+            k = k + 1
+        }
+        var r : int32 = 0
+        while r < package.rel_targets.len() {
+            val target : string = package.rel_targets[r]
+            val origin : string = package.classes[package.rel_files[r]]
+            val kind : string = package.rel_kinds[r]
+            if not target.starts_with("cnx:") and not target.starts_with("ext:") {
+                if not actors.contains(target.replace(".", "_")) {
+                    kqtc.pkg.errors.orchestrator_error("{package.name}: {package.dir_name}/{package.files[package.rel_files[r]]}: {kind} {target}: no actor class of this name in the application", "")
+                }
+                if kind != "wants" {
+                    var out : array<string> = edges[origin]
+                    out.append(target)
+                    edges[origin] = out
+                    labels[origin + " " + target] = kind
+                    if not nodes.contains(target) {
+                        nodes.append(target)
+                        edges[target] = []
+                    }
+                }
+            }
+            r = r + 1
+        }
+    }
+    // A cycle: a depth-first walk, each class's state 0 (unseen), 1 (on the path), 2 (done).
+    var state : map<string, int32> = {}
+    for var n in nodes {
+        state[n] = 0
+    }
+    for var n in kqtc.pkg.util.sorted_strings(nodes) {
+        if state[n] == 0 {
+            var path : array<string> = []
+            _walk(n, edges, state, path, labels)
+        }
+    }
+}
+
+fn _walk(n : string, edges : map<string, array<string>>, var state : map<string, int32>, var path : array<string>, labels : map<string, string>) {
+    state[n] = 1
+    path.append(n)
+    for var m in edges[n] {
+        if state[m] == 1 {
+            var start : int32 = path.index_of(m)
+            var steps : array<string> = []
+            var i : int32 = start
+            while i < path.len() {
+                val next : string = i + 1 < path.len() ? path[i + 1] : m
+                steps.append(path[i] + " " + labels[path[i] + " " + next] + " " + next)
+                i = i + 1
+            }
+            kqtc.pkg.errors.orchestrator_error("a cycle of relations: " + steps.join(", "), "")
+        }
+        if state[m] == 0 {
+            _walk(m, edges, state, path, labels)
+        }
+    }
+    path.remove(path.len() - 1)
+    state[n] = 2
+}
+
+/# The VM's message about `path`, with the path the author knows. #/
+fn _relative_message(name : string, dir_name : string, message : string, path : string, entry : string) -> string {
+    var at : int32 = message.find(path)
+    var m : string = message
+    if at >= 0 {
+        m = message.substring(0, at) + dir_name + "/" + entry + message.substring(at + path.len(), message.len())
+    }
+    return name + ": " + m
+}
+
+/#
+The VM's message `problem` about the runtime file `path` (`entry` of `dir_name`) as the
+error of the package `name`: at its line when the message gives one (`<path>: line <n>: …`,
+`<path>: line <n> is not …`), `<path>:<n>:1: <name>: …` (spec 7.3 rule 2, 1.5); else as
+the VM says it, the path relative to the package.
+#/
+fn _runtime_error(name : string, dir_name : string, problem : string, path : string, entry : string) {
+    if problem.starts_with(path + ": line ") {
+        var i : int32 = path.len() + 7
+        var digits : string = ""
+        while i < problem.len() and problem.char_at(i) >= '0' and problem.char_at(i) <= '9' {
+            digits = digits + cast<string>(problem.char_at(i))
+            i = i + 1
+        }
+        if digits.len() > 0 {
+            var rest : string = problem.substring(i, problem.len())
+            if rest.starts_with(": ") {
+                rest = rest.substring(2, rest.len())
+            } else {
+                rest = "line " + digits + rest
+            }
+            var e : kqtc.pkg.errors.OrchestratorException = kqtc.pkg.errors.OrchestratorException()
+            e.describe_at(name + ": " + rest, path, digits.parse_int32(), 1)
+            throw e
+        }
+    }
+    kqtc.pkg.errors.orchestrator_error(kqtc.pkg.build._relative_message(name, dir_name, problem, path, entry), "")
+}
+
+/#
+`package_dir/runtime/` checked as the VM reads it (`runtime`), or nothing: flat, no
+link, hidden files left out, `.actor` files the VM can use, and -- for a package that
+builds an executable of the build -- its program's `runtime.toml`.
+#/
+fn _check_runtime(name : string, version : string, package_dir : string, manifest : kqtc.pkg.manifest.Manifest, application : bool, var found : array<PackageRuntime>) {
+    var dir_name : string = manifest.runtime_dir()
+    if dir_name.len() == 0 {
+        return                           // `[runtime] dir = ""`: none
+    }
+    var root : string = kqtc.pkg.util.join(package_dir, dir_name)
+    if not fs.is_dir(root) {
+        if manifest.has_runtime() {
+            kqtc.pkg.errors.manifest_error("{name}: [runtime].dir = {kqtc.pkg.pyrepr.repr(dir_name)} does not exist in {package_dir}", "")
+        }
+        return
+    }
+    var package : PackageRuntime = PackageRuntime(name, version, dir_name, root)
+    for var entry in kqtc.pkg.util.sorted_strings(fs.list_dir(root, false)) {
+        if entry.starts_with(".") {
+            continue
+        }
+        var path : string = kqtc.pkg.util.join(root, entry)
+        var where : string = name + ": " + dir_name + "/" + entry
+        if fs.is_symlink(path) {
+            kqtc.pkg.errors.orchestrator_error(where + " is a symbolic link — a descriptor must be a file of the package", "")
+        }
+        if fs.is_dir(path) {
+            kqtc.pkg.errors.orchestrator_error(where + " is a directory — " + dir_name + "/ is flat", "")
+        }
+        var problem : string = ""
+        if entry == RUNTIME_CONFIG_FILE {
+            if not application {
+                kqtc.pkg.errors.orchestrator_error(where + ": runtime.toml configures a program — only a package of the build that makes an executable (the root, or a workspace member) may hold it", "")
+            }
+            try {
+                _ = runtime.read_runtime_config(path)
+            } catch (e : runtime.RuntimeConfigException) {
+                problem = e.message
+            }
+            if problem.len() > 0 {
+                kqtc.pkg.build._runtime_error(name, dir_name, problem, path, entry)
+            }
+            package.runtime_config = true
+            continue
+        }
+        if not entry.ends_with(".actor") {
+            kqtc.pkg.errors.orchestrator_error(where + ": not a descriptor type the runtime knows (accepted: .actor, and a program's runtime.toml)", "")
+        }
+        var cls : string = ""
+        try {
+            cls = runtime.read_descriptor(path).actor_class()
+        } catch (e : runtime.RuntimeConfigException) {
+            problem = e.message
+        }
+        if problem.len() > 0 {
+            kqtc.pkg.build._runtime_error(name, dir_name, problem, path, entry)
+        }
+        package.files.append(entry)
+        package.classes.append(cls)
+        _read_relations(where, path, package.files.len() - 1, package)
+    }
+    if package.files.len() > 0 or package.runtime_config {
+        found.append(package)
+    }
+}
+
+fn _graph_runtime(graph : kqtc.pkg.resolve.ResolvedGraph, roots : array<kqtc.pkg.manifest.Manifest>, dirs : array<string>, virtual_root : string) -> array<PackageRuntime> {
+    var found : array<PackageRuntime> = []
+    if virtual_root.len() > 0 and fs.is_dir(kqtc.pkg.util.join(virtual_root, RUNTIME_DIR)) {
+        kqtc.pkg.errors.orchestrator_error(RUNTIME_DIR + "/ at the root of a virtual workspace is not read: it is no package — put each file in the " + RUNTIME_DIR + "/ of the member it belongs to", "")
+    }
+    var seen : array<string> = []
+    var i : int32 = 0
+    while i < roots.len() {
+        seen.append(roots[i].name())
+        _check_runtime(roots[i].name(), roots[i].version().to_string(), dirs[i], roots[i], roots[i].targets().contains("nxe"), found)
+        i = i + 1
+    }
+    var names : array<string> = []
+    for var p in graph.packages() {
+        names.append(p.name())
+    }
+    for var n in kqtc.pkg.util.sorted_strings(names) {
+        if seen.contains(n) {
+            continue
+        }
+        var p : kqtc.pkg.resolve.ResolvedPackage = graph.get(n)
+        _check_runtime(n, p.version().to_string(), p.materialized().path(), p.manifest(), false, found)
+    }
+    // A class declared twice in the graph: the VM would refuse to spawn it.
+    var keys : array<string> = []
+    var wheres : array<string> = []
+    for var package in _sorted_runtime(found) {
+        var k : int32 = 0
+        while k < package.files.len() {
+            var here : string = package.name + " " + package.dir_name + "/" + package.files[k]
+            var key : string = package.classes[k].replace(".", "_")
+            var at : int32 = -1
+            var j : int32 = 0
+            while j < keys.len() {
+                if keys[j] == key {
+                    at = j
+                }
+                j = j + 1
+            }
+            if at >= 0 {
+                kqtc.pkg.errors.orchestrator_error("class {kqtc.pkg.pyrepr.repr(package.classes[k])} is declared twice: {wheres[at]} and {here}", "")
+            }
+            keys.append(key)
+            wheres.append(here)
+            k = k + 1
+        }
+    }
+    return found
+}
+
+fn _sorted_runtime(packages : array<PackageRuntime>) -> array<PackageRuntime> {
+    var keys : array<string> = []
+    var nul : string = "\0"
+    var i : int32 = 0
+    while i < packages.len() {
+        keys.append(packages[i].name + nul + cast<string>(1000000 + i))
+        i = i + 1
+    }
+    var out : array<PackageRuntime> = []
+    for var k in kqtc.pkg.util.sorted_strings(keys) {
+        out.append(packages[k.split(nul)[1].parse_int32() - 1000000])
+    }
+    return out
+}
+
+fn _deploy_runtime(target_dir : string, packages : array<PackageRuntime>, partial : bool) -> encoding.toml.TomlValue {
+    var out_root : string = kqtc.pkg.util.join(target_dir, RUNTIME_DIR)
+    var names : array<string> = []
+    for var p in packages {
+        names.append(p.name)
+    }
+    _clear_deployed(out_root, names, partial)
+    var entries : encoding.toml.TomlValue = encoding.toml.toml_array()
+    for var package in _sorted_runtime(packages) {
+        var dest_root : string = kqtc.pkg.util.join(out_root, package.name)
+        fs.mkdir_all(dest_root)
+        var listed : encoding.toml.TomlValue = encoding.toml.toml_array()
+        var k : int32 = 0
+        while k < package.files.len() {
+            var dest : string = kqtc.pkg.util.join(dest_root, package.files[k])
+            _copy_file(kqtc.pkg.util.join(package.root, package.files[k]), dest)
+            var f : encoding.toml.TomlValue = encoding.toml.toml_table()
+            f.set("path", _str(package.files[k]))
+            f.set("class", _str(package.classes[k]))
+            f.set("sha256", _str(_sha256_file(dest)))
+            listed.push(f)
+            k = k + 1
+        }
+        var e : encoding.toml.TomlValue = encoding.toml.toml_table()
+        e.set("package", _str(package.name))
+        e.set("version", _str(package.version))
+        e.set("dir", _str(RUNTIME_DIR + "/" + package.name))
+        e.set("file", listed)
+        if package.runtime_config {
+            var dest : string = kqtc.pkg.util.join(dest_root, RUNTIME_CONFIG_FILE)
+            _copy_file(kqtc.pkg.util.join(package.root, RUNTIME_CONFIG_FILE), dest)
+            var r : encoding.toml.TomlValue = encoding.toml.toml_table()
+            r.set("path", _str(RUNTIME_CONFIG_FILE))
+            r.set("sha256", _str(_sha256_file(dest)))
+            e.set("runtime", r)
+        }
+        entries.push(e)
+    }
+    return entries
+}

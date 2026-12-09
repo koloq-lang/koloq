@@ -1,0 +1,454 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module shell
+
+/#
+Interactive shell engine, REPL, and command execution framework.
+Provides line editing with history, completion, live syntax highlighting,
+UNIX man-style formatted help pages with interactive pager, and command
+pipelines with I/O redirection and external process execution fallback.
+@since 1.0
+#/
+
+#require(library="base.kqs")
+#require(library="stdext.kqs")
+#require(library="io.kqs")
+#require(library="os.kqs")
+#require(library="fs.kqs")
+#require(library="path.kqs")
+#require(library="env.kqs")
+#require(library="time.kqs")
+#require(library="text.kqs")
+#require(library="term.kqs")
+#require(library="cli.kqs")
+#require(library="process.kqs")
+#require(library="convert.kqs")
+#require(library="collections.kqs")
+
+import root
+import stdext
+import term
+import process
+import os.signal
+import cli
+import fs
+import path
+import env
+import os
+import io
+import io.stream
+import io.file
+import text
+import collections
+import time
+import convert
+
+/#
+Interactive shell engine and command interpreter.
+@since 1.0
+#/
+export class Shell {
+    var reader : LineReader
+    var commands : map<string, Command>
+    var aliases : map<string, string>
+    var local_vars : map<string, string>
+    var is_running : bool
+    var last_exit_code : int32
+    var banner : string
+    var parser : ShellParser
+
+    /#
+    Builds a Shell instance with a default prompt.
+    #/
+    fn init() var {
+        self.reader = LineReader()
+        self.reader.prompt.main_prompt = "$ "
+        self.commands = {}
+        self.aliases = {}
+        self.local_vars = {}
+        self.is_running = false
+        self.last_exit_code = 0
+        self.banner = ""
+        self.parser = ShellParser(self.local_vars)
+
+        // Bind completer and highlighter to this shell instance
+        self.reader.completer = CommandCompleter(self)
+        self.reader.highlighter = ShellHighlighter(self)
+
+        self.register_builtins()
+    }
+
+    /#
+    Builds a Shell instance with an initial prompt.
+    @param prompt_str  Prompt prefix or formatting markup string.
+    #/
+    fn init(prompt_str : string) var {
+        self.reader = LineReader()
+        self.reader.prompt.main_prompt = prompt_str
+        self.commands = {}
+        self.aliases = {}
+        self.local_vars = {}
+        self.is_running = false
+        self.last_exit_code = 0
+        self.banner = ""
+        self.parser = ShellParser(self.local_vars)
+
+        // Bind completer and highlighter to this shell instance
+        self.reader.completer = CommandCompleter(self)
+        self.reader.highlighter = ShellHighlighter(self)
+
+        self.register_builtins()
+    }
+
+    /#
+    Registers a custom command into the shell table.
+    @param cmd  Command instance to add.
+    #/
+    fn add_command(cmd : Command) var {
+        self.commands[cmd.name] = cmd
+        var alias_name : string
+        for alias_name in cmd.aliases {
+            self.aliases[alias_name] = cmd.name
+        }
+    }
+
+    /#
+    Defines a command alias.
+    @param alias_name      Short or alternative command name.
+    @param target_command  Underlying command string.
+    #/
+    fn set_alias(alias_name : string, target_command : string) var {
+        self.aliases[alias_name] = target_command
+    }
+
+    /# Removes a command alias. @param alias_name Alias to delete. #/
+    fn remove_alias(alias_name : string) var {
+        var _rm : bool = self.aliases.remove(alias_name)
+    }
+
+    /#
+    Sets a local shell variable value.
+    @param name   Variable name.
+    @param value  Variable value.
+    #/
+    fn set_var(name : string, value : string) var {
+        self.local_vars[name] = value
+    }
+
+    /# Removes a local variable. @param name Variable to remove. #/
+    fn remove_var(name : string) var {
+        var _rm : bool = self.local_vars.remove(name)
+    }
+
+    /#
+    Retrieves a shell or environment variable value.
+    @param name         Variable name.
+    @param default_val  Fallback value.
+    @returns            Variable value or default_val.
+    #/
+    fn get_var(name : string, default_val : string = "") -> string {
+        if self.local_vars.contains(name) {
+            return self.local_vars.get_or(name, default_val)
+        }
+        return os.get_env_or(name, default_val)
+    }
+
+    /#
+    Evaluates a full command line string (with pipes, redirects, and operators).
+    @param line  Command line string to execute.
+    @returns     Exit code of the final executed command.
+    #/
+    fn eval(line : string) var -> int32 {
+        var trimmed : string = line.trim()
+        if trimmed.is_empty() or trimmed.starts_with("#") {
+            return 0
+        }
+
+        self.pre_cmd(line)
+        var t0 : time.Instant = time.monotonic()
+
+        var plan : ExecutionPlan = ExecutionPlan([], [])
+        try {
+            plan = self.parser.parse(trimmed)
+        } catch (e : ShellSyntaxException) {
+            io.eprintln("shell: " + e.message)
+            self.last_exit_code = 2
+            return 2
+        }
+        var last_code : int32 = 0
+
+        var p_idx : int32 = 0
+        var p_count : int32 = plan.pipelines.len()
+
+        while p_idx < p_count {
+            if p_idx > 0 {
+                var prev_op : enum TokenType = plan.operators[p_idx - 1]
+                if prev_op == TokenType.AND_IF and last_code != 0 {
+                    p_idx = p_idx + 1
+                    continue
+                }
+                if prev_op == TokenType.OR_IF and last_code == 0 {
+                    p_idx = p_idx + 1
+                    continue
+                }
+            }
+
+            var pipe : Pipeline = plan.pipelines[p_idx]
+            last_code = self.execute_pipeline(pipe)
+            p_idx = p_idx + 1
+        }
+
+        var dur : time.Duration = t0.elapsed()
+        var duration : int64 = dur.as_millis()
+        self.post_cmd(line, last_code, duration)
+        self.reader.history.append(trimmed, duration, last_code)
+        self.last_exit_code = last_code
+        return last_code
+    }
+
+    /#
+    Executes a script file line by line.
+    @param file_path  Filesystem path to script file.
+    @returns          Exit status code.
+    #/
+    fn eval_file(file_path : string) var -> int32 {
+        if not fs.exists(file_path) {
+            io.eprintln("shell: script file not found: " + file_path)
+            return 1
+        }
+        try {
+            var content : string = _read_file_text(file_path)
+            var lines : array<string> = content.split("\n")
+            var last_code : int32 = 0
+            var line : string
+            for line in lines {
+                var t : string = line.trim()
+                if (not t.is_empty()) and (not t.starts_with("#")) {
+                    last_code = self.eval(t)
+                }
+            }
+            return last_code
+        } catch (e : ExitRequestedException) {
+            return e.exit_code
+        } catch (e : root.Exception) {
+            io.eprintln("shell: script error: " + e.message)
+            return 1
+        }
+    }
+
+    /#
+    Launches the interactive REPL loop until exit or EOF.
+    @returns Exit code of the shell session.
+    #/
+    fn run() var -> int32 {
+        self.is_running = true
+        if not self.banner.is_empty() {
+            io.print(self.banner)
+            io.flush()
+        }
+
+        while self.is_running {
+            try {
+                var line : string = ""
+                var interrupted : bool = false
+                try {
+                    line = self.reader.read_line()
+                } catch (e : ExitRequestedException) {
+                    // the end of the input: the status of the last command, as a shell
+                    self.is_running = false
+                    return self.last_exit_code
+                } catch (e : __InterruptedException) {
+                    interrupted = true
+                }
+                if interrupted {
+                    self.on_interrupt()
+                } else {
+                    var code : int32 = self.eval(line)
+                }
+            } catch (e : ExitRequestedException) {
+                self.is_running = false
+                return e.exit_code
+            } catch (e : root.Exception) {
+                io.eprintln("shell: " + e.message)
+            }
+        }
+        return self.last_exit_code
+    }
+
+    /# Lifecycle hook called immediately before executing a command line. #/
+    virtual fn pre_cmd(line : string) {}
+
+    /#
+    Lifecycle hook called immediately after executing a command line.
+    @param line         Executed command string.
+    @param exit_code    Exit code produced.
+    @param duration_ms  Execution duration in milliseconds.
+    #/
+    virtual fn post_cmd(line : string, exit_code : int32, duration_ms : int64) {}
+
+    /#
+    Lifecycle hook called when the user presses Ctrl-C at the prompt, after the line editor
+    has written `^C` and dropped the line. The default does nothing; the loop then shows a
+    new prompt.
+    #/
+    virtual fn on_interrupt() {}
+
+    // --- Internal execution helpers ---
+
+    private fn execute_single(pcmd : ParsedCommand, var stdin_r : io.stream.Reader, var stdout_w : io.stream.Writer) -> int32 {
+        if pcmd.args.is_empty() {
+            return 0
+        }
+        var cmd_name : string = pcmd.args[0]
+        var args : array<string> = pcmd.args
+
+        // Alias resolution
+        if self.aliases.contains(cmd_name) {
+            var target : string = self.aliases[cmd_name]
+            var alias_parts : array<string> = target.split(" ")
+            cmd_name = alias_parts[0]
+            var new_args : array<string> = []
+            var part : string
+            for part in alias_parts {
+                new_args.append(part)
+            }
+            var i : int32 = 1
+            while i < args.len() {
+                new_args.append(args[i])
+                i = i + 1
+            }
+            args = new_args
+        }
+
+        // Setup redirections
+        var eff_stdin : io.stream.Reader = stdin_r
+        var eff_stdout : io.stream.Writer = stdout_w
+        var eff_stderr : io.stream.Writer = ConsoleWriter(true)
+
+        var redir : Redirection
+        for redir in pcmd.redirections {
+            if redir.kind == TokenType.REDIRECT_OUT {
+                eff_stdout = FileWriter(redir.target, false)
+            } else if redir.kind == TokenType.REDIRECT_APPEND {
+                eff_stdout = FileWriter(redir.target, true)
+            } else if redir.kind == TokenType.REDIRECT_IN {
+                if fs.exists(redir.target) {
+                    var content : string = _read_file_text(redir.target)
+                    eff_stdin = StringReader(content)
+                } else {
+                    io.eprintln("shell: no such file: " + redir.target)
+                    return 1
+                }
+            }
+        }
+
+        // Internal command dispatch
+        if self.commands.contains(cmd_name) {
+            var c : Command = self.commands[cmd_name]
+            var ctx : CommandContext = CommandContext(self, args, self.local_vars, eff_stdin, eff_stdout, eff_stderr)
+            return c.execute(ctx)
+        }
+
+        // Fallback to system binary in PATH
+        var bin_path : string = _which(cmd_name)
+        if bin_path.is_empty() and cmd_name.contains("/") {
+            bin_path = cmd_name
+        }
+
+        if not bin_path.is_empty() {
+            var proc_cmd : process.Command = process.Command.create(bin_path)
+            var i : int32 = 1
+            while i < args.len() {
+                proc_cmd = proc_cmd.arg(args[i])
+                i = i + 1
+            }
+            proc_cmd = proc_cmd.current_dir(fs.cwd())
+
+            var k : string
+            for k in self.local_vars.keys() {
+                proc_cmd = proc_cmd.env(k, self.local_vars[k])
+            }
+
+            try {
+                // In a pipeline or under a redirection, the program reads what the stage
+                // before wrote and its output goes to the stage after: only a stream that
+                // is the console is left to the program itself.
+                var fed : bool = not (eff_stdin is ConsoleReader)
+                var taken : bool = not (eff_stdout is ConsoleWriter)
+                if fed {
+                    var given : string = ""
+                    var piece : string = eff_stdin.read(65_536)
+                    while piece.len() > 0 {
+                        given = given + piece
+                        piece = eff_stdin.read(65_536)
+                    }
+                    proc_cmd = proc_cmd.input(given)
+                }
+                if taken {
+                    var result : process.Output = proc_cmd.output()
+                    _ = eff_stdout.write(process.stdout_string(result))
+                    var complaints : string = process.stderr_string(result)
+                    if complaints.len() > 0 {
+                        _ = eff_stderr.write(complaints)
+                    }
+                    return result.code
+                }
+                var status : process.ExitStatus = proc_cmd.run()
+                return status.code()
+            } catch (e : root.Exception) {
+                io.eprintln("shell: process error: " + e.message)
+                return 1
+            }
+        }
+
+        io.eprintln("shell: command not found: " + cmd_name)
+        return 127
+    }
+
+    private fn execute_pipeline(pipe : Pipeline) -> int32 {
+        var count : int32 = pipe.commands.len()
+        if count == 0 {
+            return 0
+        }
+        if count == 1 {
+            return self.execute_single(pipe.commands[0], ConsoleReader(), ConsoleWriter(false))
+        }
+
+        // Multi-command pipeline
+        var current_input : string = ""
+        var last_code : int32 = 0
+        var i : int32 = 0
+
+        while i < count {
+            var pcmd : ParsedCommand = pipe.commands[i]
+            var in_stream : io.stream.Reader = (i == 0) ? cast<io.stream.Reader>(ConsoleReader()) : cast<io.stream.Reader>(StringReader(current_input))
+            var out_writer : StringWriter = StringWriter()
+            var eff_out : io.stream.Writer = (i + 1 == count) ? cast<io.stream.Writer>(ConsoleWriter(false)) : cast<io.stream.Writer>(out_writer)
+
+            last_code = self.execute_single(pcmd, in_stream, eff_out)
+            if i + 1 < count {
+                current_input = out_writer.to_string()
+            }
+            i = i + 1
+        }
+
+        return last_code
+    }
+
+    private fn register_builtins() var {
+        self.add_command(HelpCmd())
+        self.add_command(CdCmd())
+        self.add_command(PwdCmd())
+        self.add_command(ExitCmd())
+        self.add_command(ClearCmd())
+        self.add_command(HistoryCmd())
+        self.add_command(AliasCmd())
+        self.add_command(UnaliasCmd())
+        self.add_command(SourceCmd())
+        self.add_command(WhichCmd())
+        self.add_command(EnvCmd())
+        self.add_command(ExportCmd())
+        self.add_command(UnsetCmd())
+        self.add_command(TimeCmd())
+    }
+}

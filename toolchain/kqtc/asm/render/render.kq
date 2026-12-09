@@ -1,0 +1,1625 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The disassembly (the NXA guide, `doc/asm/guide/`; N4): an object becomes NXA text
+that `kqa` assembles back to the same bytes (`render_object`); an executable becomes
+the same listing, informative where the link erased the names (`render_executable`: a
+method call shows its vtable slot).
+
+The listing is an NXA source: the exports and externals, the `.type` section in
+the table's order (an external type becomes `.extern name type`; the function types a
+class's methods created are not repeated), `.data` and `.bss` with their values, then
+one `.fn` per function with its parameters, its locals (by slot order), its frame size
+(`.frame`, so that a temporary the assembler would not touch counts), and its words as
+generic mnemonics: a slot by its name when a parameter or a local lives there at that
+word, `r<k>` otherwise; a temporary's type given by a modifier when the write does not
+tell it (a constant of `K[]`, a field, an unknown result read later); labels `L<word>`
+at the jump targets and the try regions' words. Each instruction carries its word
+index and typed opcode in a comment.
+
+@since 1.0
+#/
+module kqtc.asm.render
+
+import math
+import kqtc.names
+import encoding.binary
+import kqtc.format.types
+import kqtc.format.strings
+import kqtc.format.sections
+import kqtc.format.natives
+import kqtc.format.opcode
+import kqtc.format.rtti
+import kqtc.format.object_file
+import kqtc.format.object_relocation
+import kqtc.format.headers
+import kqtc.format.compat
+import kqtc.asm.analyzer
+import kqtc.asm.lexer
+import kqtc.linker.loader
+import kqtc.format.artifact
+import fs
+
+const T_NONE : uint32 = 255
+const T_INT32 : uint32 = 2
+const T_FLOAT64 : uint32 = 9
+const T_STRING : uint32 = 12
+const T_ADDRESS : uint32 = 15
+
+/# What the renderer reads: an object's block, or an executable's RTTI section and text. #/
+class View {
+    var is_object : bool
+    /# The compatibility section (`compat.md`), when the file has one. #/
+    var has_compat : bool
+    var compat : kqtc.format.compat.Section
+    var image : string                        // what a linked view is: "executable", "dynamic library"
+    var pool : kqtc.format.strings.StringPool
+    var types : kqtc.format.types.TypeTable
+    var functions : array<kqtc.format.rtti.Func>
+    var fields : array<kqtc.format.rtti.Field>
+    var globals : array<kqtc.format.object_relocation.ObjGlobal>
+    var words : array<uint32>
+    var data : array<uint8>
+    var constants : kqtc.format.sections.ConstantPool
+    var pool_offsets : array<uint32>
+    var exported_functions : array<string>
+    var exported_types : array<string>
+    var required_types : array<string>
+    var required_functions : array<string>
+    var externals : array<kqtc.format.object_relocation.ExternalSymbol>
+    // word -> name of what the word refers to (an object's sites)
+    var fn_at : map<uint32, string>
+    var global_at : map<uint32, string>
+    var method_at : map<uint32, string>
+    var fn_k : map<string, string>            // "{function}:{k}" -> a function an actor call binds (a method not virtual)
+    var lib_dir : string                      // where the libraries of `.extern` classes are looked for ("" none)
+    var ext_virtuals : map<string, array<string>>  // an `.extern` class's virtual methods, read from its library
+    var ext_arity : map<string, int32>        // the parameter count of another module's function or method
+    var lib_views : array<View>               // the libraries read beside the listed one
+    var lib_files : map<string, int32>        // their files -> index in lib_views (-1: none there)
+    var method_k : map<string, string>        // "{function}:{k}" -> `Class.method` (the actor calls)
+    var signal_k : map<string, string>        // "{function}:{k}" -> the signal an object's constant names (the block `SGNL`)
+    var handles : map<string, array<string>>  // a function -> the signals it receives, `<type id>:<signal>` (an object's block `RCVR`)
+    var fn_sigs : map<string, uint32>          // `<owner id>:<member>` -> the FUNCTION type of the function value it holds (the block `fsig`)
+    var written : map<string, string>          // a type id -> the name the source writes for it (the block `tnam`)
+    var label_at : map<uint32, string>
+    // data offset -> name of what the slot holds
+    var data_fn : map<uint32, string>
+    var data_global : map<uint32, string>
+    var data_pool : map<uint32, bool>
+    var method_types : map<uint32, bool>
+    /# The name each type is written with: its own, with `$2`, `$3`... after it for the second and later of one name, so the listing reassembles. #/
+    var type_names : map<uint32, string>
+    /# The name each function is written with, by index: `$2`, `$3`... after the second and later of one name. #/
+    var fn_names : map<int32, string>
+
+    fn init() var {
+        self.has_compat = false
+        self.compat = kqtc.format.compat.Section()
+        self.is_object = false
+        self.image = "executable"
+        self.pool = kqtc.format.strings.StringPool()
+        self.types = kqtc.format.types.TypeTable()
+        self.functions = []
+        self.fields = []
+        self.globals = []
+        self.words = []
+        self.data = []
+        self.constants = kqtc.format.sections.ConstantPool()
+        self.pool_offsets = []
+        self.exported_functions = []
+        self.exported_types = []
+        self.required_types = []
+        self.required_functions = []
+        self.externals = []
+        self.fn_at = {}
+        self.global_at = {}
+        self.method_at = {}
+        self.method_k = {}
+        self.signal_k = {}
+        self.handles = {}
+        self.fn_sigs = {}
+        self.written = {}
+        self.fn_k = {}
+        self.lib_dir = ""
+        self.ext_virtuals = {}
+        self.ext_arity = {}
+        self.lib_views = []
+        self.lib_files = {}
+        self.label_at = {}
+        self.data_fn = {}
+        self.data_global = {}
+        self.data_pool = {}
+        self.method_types = {}
+        self.type_names = {}
+        self.fn_names = {}
+    }
+
+    fn fn_name(index : int32) -> string {
+        if index < 0 or index >= self.functions.len() {
+            return "fn{index}"
+        }
+        if index in self.fn_names {
+            return self.fn_names[index]
+        }
+        return self.pool.get(self.functions[index].name_idx)
+    }
+
+    fn type_name(id : uint32) -> string {
+        if id == T_NONE {
+            return ""
+        }
+        if id == 14 {
+            return "string"   // a POOL global or constant: a string
+        }
+        if id < 0x100 {
+            return kqtc.asm.analyzer.type_name(id)
+        }
+        var at : int32 = self.types.find(id)
+        if at < 0 {
+            return "type{id}"
+        }
+        var t : kqtc.format.types.TypeDef = self.types.types[at]
+        if t.name.starts_with("inline<") and t.kind == cast<uint8>(kqtc.format.types.TypeKind.POINTER) {
+            // the pointer type an in-place `ptr<T>` field created: written as the field's `ptr<T>`
+            return "ptr<" + self.type_name(t.element_type_id) + ">"
+        }
+        if id in self.type_names {
+            return kqtc.asm.render.type_named(self.type_names[id])
+        }
+        return kqtc.asm.render.type_named(t.name)
+    }
+
+    fn type_kind(id : uint32) -> uint8 {
+        var at : int32 = self.types.find(id)
+        if at < 0 {
+            return 0
+        }
+        return self.types.types[at].kind
+    }
+
+    /# The rank of the element of tuple `id` at byte `offset` (as `TypeTable.def_size` lays them out); -1 when none starts there. #/
+    fn tuple_rank(id : uint32, offset : int32) -> int32 {
+        var t : kqtc.format.types.TypeDef = self.types.types[self.types.find(id)]
+        var at : int32 = 0
+        var e : int32 = 0
+        while e < t.elements.len() {
+            at = (at + 3) / 4 * 4
+            if at == offset {
+                return e
+            }
+            at = at + self.types.field_storage_size(t.elements[e])
+            e = e + 1
+        }
+        return -1
+    }
+
+    /# The slots a value of type `t` takes in a frame (`Assembler._slots_of`): a struct or a
+       tuple its 16-byte chunks after a header slot, anything else one. #/
+    fn slots_of(t : uint32) -> int32 {
+        var r : uint32 = self.root(t)
+        if self.value_class(r) != 6 {
+            return 1
+        }
+        return 1 + (self.types.type_size(r) + 15) / 16
+    }
+
+    /# Whether a slot of type `have` reaches the fields of `owner` by name: `have` is `owner`, a
+       class derived from it, or a reference the assembler types alike. #/
+    fn has_field_of(have : uint32, owner : uint32) -> bool {
+        var h : uint32 = self.root(have)
+        var o : uint32 = self.root(owner)
+        if h == T_NONE {
+            return false
+        }
+        if h == o {
+            return true
+        }
+        var at : int32 = self.types.find(h)
+        if at < 0 or not self.types.types[at].is_class_like() {
+            return false
+        }
+        for var p in self.types.types[at].parents {
+            if p >= 0x100 and self.has_field_of(p, o) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /#
+    The virtual methods of the `.extern` class `name`, from the library beside the listed one
+    that defines it: `io_file_File` is looked for in `io_file.kqs`, then `io.kqs`. False
+    when none does.
+    #/
+    fn extern_virtual_methods(name : string, var out : array<string>) var -> bool {
+        if name in self.ext_virtuals {
+            out.extend(self.ext_virtuals[name])
+            return true
+        }
+        for var i in self._libs_for(name) {
+            var at : int32 = self.lib_views[i].types.find_by_name(name)
+            if at < 0 or self.lib_views[i].types.types[at].kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+                continue
+            }
+            var found : array<string> = []
+            if self.lib_views[i].virtual_methods(self.lib_views[i].types.types[at].type_id, found) {
+                self.ext_virtuals[name] = found
+                out.extend(found)
+                return true
+            }
+        }
+        return false
+    }
+
+    /# The libraries beside the listed one that may define `name` (`io_file_File`: io_file.kqs,
+       then io.kqs), read once each: their indexes in `lib_views`. #/
+    fn _libs_for(name : string) var -> array<int32> {
+        var out : array<int32> = []
+        if self.lib_dir == "" {
+            return out
+        }
+        var files : array<string> = []
+        var parts : array<string> = name.split("_")
+        var k : int32 = parts.len() - 1
+        while k >= 1 {
+            files.append(self.lib_dir + "/" + parts.slice(0, k).join("_") + kqtc.names.library_ext())
+            k = k - 1
+        }
+        // the root libraries last: base's types and functions (`__koloq_array_len`,
+        // `koloq_exception`) have no module prefix
+        files.append(self.lib_dir + "/base.kqs")
+        files.append(self.lib_dir + "/root.kqs")
+        for var file in files {
+            if not self.lib_files.contains(file) {
+                self.lib_files[file] = -1
+                if fs.exists(file) {
+                    try {
+                        var art : kqtc.format.artifact.CompiledArtifact = kqtc.format.artifact.CompiledArtifact.load_from_file(file)
+                        var other : View = kqtc.asm.render._view_of_object(kqtc.format.object_file.ObjectFile.decode(art.raw))
+                        other.lib_dir = self.lib_dir
+                        self.lib_files[file] = self.lib_views.len()
+                        self.lib_views.append(other)
+                    } catch (e : Exception) {
+                        self.lib_files[file] = -1
+                    }
+                }
+            }
+            if self.lib_files[file] >= 0 {
+                out.append(self.lib_files[file])
+            }
+        }
+        return out
+    }
+
+    /# The parameter count of `function`, a function of another module: from the library
+       that defines it; -1 when none here does. #/
+    fn extern_function_arity(function : string) var -> int32 {
+        if function in self.ext_arity {
+            return self.ext_arity[function]
+        }
+        var n : int32 = -1
+        for var i in self._libs_for(function) {
+            var v : View = self.lib_views[i]
+            var f : int32 = 0
+            while f < v.functions.len() and n < 0 {
+                if v.fn_name(f) == function {
+                    n = v.functions[f].params.len()
+                }
+                f = f + 1
+            }
+            if n >= 0 {
+                break
+            }
+        }
+        self.ext_arity[function] = n
+        return n
+    }
+
+    /# The parameter count of the method `method` of class `id` (`self` included), found in it or
+       its parents, a parent of another module in its library; -1 when not found. #/
+    fn method_arity(id : uint32, method : string) var -> int32 {
+        var at : int32 = self.types.find(self.root(id))
+        if at < 0 {
+            return -1
+        }
+        var t : kqtc.format.types.TypeDef = self.types.types[at]
+        if t.kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+            for var i in self._libs_for(t.name) {
+                var oat : int32 = self.lib_views[i].types.find_by_name(t.name)
+                if oat >= 0 and self.lib_views[i].types.types[oat].kind != cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+                    return self.lib_views[i].method_arity(self.lib_views[i].types.types[oat].type_id, method)
+                }
+            }
+            return -1
+        }
+        for var md in t.methods {
+            if md.name == method {
+                return md.params.len()
+            }
+        }
+        for var p in t.parents {
+            var n : int32 = self.method_arity(p, method)
+            if n >= 0 {
+                return n
+            }
+        }
+        return -1
+    }
+
+    /# Whether `owner` (a struct, a class with its parents, a tuple) has a member named `name`. #/
+    fn owns_field(owner : uint32, name : string) -> bool {
+        var o : uint32 = self.root(owner)
+        var at : int32 = self.types.find(o)
+        if at < 0 {
+            return true                        // not described here: the assembler says
+        }
+        var t : kqtc.format.types.TypeDef = self.types.types[at]
+        if t.kind == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) or t.kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+            return true
+        }
+        if t.is_class_like() {
+            // a field inherited from a class of another module (`.extern`): the assembler finds it there
+            return self.types.class_field(o, name).len() > 0 or self.extern_ancestor(o)
+        }
+        for var fd in t.fields {
+            if fd.name == name {
+                return true
+            }
+        }
+        return false
+    }
+
+    /# Whether a parent of the class `id`, or theirs, is an `.extern` type. #/
+    fn extern_ancestor(id : uint32) -> bool {
+        var at : int32 = self.types.find(id)
+        if at < 0 {
+            return false
+        }
+        for var p in self.types.types[at].parents {
+            var pa : int32 = self.types.find(p)
+            if pa >= 0 and (self.types.types[pa].kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) or self.extern_ancestor(p)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /# `id` through its typedefs. #/
+    fn root(id : uint32) -> uint32 {
+        var t : uint32 = id
+        var hops : int32 = 0
+        while t >= 0x100 and hops < 64 and self.type_kind(t) == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            t = self.types.types[self.types.find(t)].base_type_id
+            hops = hops + 1
+        }
+        return t
+    }
+
+    /# The class of value the assembler gives a root type (`Assembler._class_of`): 0 none,
+       1 integer (an enum too), 2 long, 3 float, 4 reference, 5 string, 6 value (struct, tuple). #/
+    fn value_class(t : uint32) -> int32 {
+        if t == 255 {
+            return 0
+        }
+        if t < 0x100 {
+            if t == 3 or t == 7 { return 2 }
+            if t == 8 or t == 9 { return 3 }
+            if t == 12 or t == 13 or t == 14 { return 5 }
+            if t == 15 or t == 17 { return 4 }
+            return 1
+        }
+        var k : uint8 = self.type_kind(t)
+        if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) or k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) {
+            return 6
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+            return 1
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.STRING) {
+            return 5
+        }
+        return 4
+    }
+
+    /#
+    The virtual method names of class `id`, its parents' first, in the order the linker numbers
+    a vtable (`kqtc.linker.rtti.Registry.virtual_methods`): a linked library's `callm` keeps only
+    the slot, and this gives its name back. False when a parent is not in the view.
+    #/
+    fn virtual_methods(id : uint32, var out : array<string>) var -> bool {
+        var at : int32 = self.types.find(id)
+        if at < 0 {
+            return false
+        }
+        var t : kqtc.format.types.TypeDef = self.types.types[at]
+        if not t.is_class_like() {
+            return false
+        }
+        var p : int32 = 0
+        while p < t.parents.len() {
+            var inherited : array<string> = []
+            if t.parents[p] < 0x100 {
+                return false
+            }
+            var pa : int32 = self.types.find(t.parents[p])
+            var external : bool = pa >= 0 and self.types.types[pa].kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL)
+            if external {
+                // a parent of another module: its table read from the library that defines it
+                if not self.extern_virtual_methods(self.types.types[pa].name, inherited) {
+                    return false
+                }
+            } else if not self.virtual_methods(t.parents[p], inherited) {
+                return false
+            }
+            var i : int32 = 0
+            while i < inherited.len() {
+                if not out.contains(inherited[i]) {
+                    out.append(inherited[i])
+                }
+                i = i + 1
+            }
+            p = p + 1
+        }
+        var m : int32 = 0
+        while m < t.methods.len() {
+            var md : kqtc.format.types.MethodDef = t.methods[m]
+            if md.modifiers.contains(1) and not out.contains(md.name) {      // 1: virtual
+                out.append(md.name)
+            }
+            m = m + 1
+        }
+        return true
+    }
+
+    /# The signals the type `id` declares, in their order: a signal's rank is its place here. #/
+    fn own_signals(id : uint32, var out : array<string>) -> bool {
+        var at : int32 = self.types.find(id)
+        if at < 0 {
+            return false
+        }
+        for var md in self.types.types[at].methods {
+            if md.modifiers.contains(32) {      // 32: signal
+                out.append(md.name)
+            }
+        }
+        return true
+    }
+
+    /# The pool string at `offset` of the object's pool (the producer's offsets). #/
+    fn pool_string(offset : uint32) -> string {
+        // the offsets grow with the pool: a binary search, the scan only when it misses
+        var lo : int32 = 0
+        var hi : int32 = self.pool_offsets.len() - 1
+        while lo <= hi {
+            var mid : int32 = (lo + hi) / 2
+            var at : uint32 = self.pool_offsets[mid]
+            if at == offset {
+                return self.constants.entries[mid].string_value
+            }
+            if at < offset {
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        var i : int32 = 0
+        while i < self.pool_offsets.len() {
+            if self.pool_offsets[i] == offset {
+                return self.constants.entries[i].string_value
+            }
+            i = i + 1
+        }
+        return ""
+    }
+}
+
+fn _words_of(text : array<uint8>) -> array<uint32> {
+    var rd : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(text, encoding.binary.Endian.LITTLE)
+    var out : array<uint32> = []
+    var n : int32 = text.len() / 4
+    var i : int32 = 0
+    while i < n {
+        out.append(rd.get_u32())
+        i = i + 1
+    }
+    return out
+}
+
+fn _k_sites_of(var at : map<string, string>, refs : array<kqtc.format.object_relocation.SymbolSites>) {
+    var i : int32 = 0
+    while i < refs.len() {
+        var k : int32 = 0
+        while k < refs[i].sites.len() {
+            if refs[i].sites[k].is_constant() {
+                at["{refs[i].sites[k].index}:{refs[i].sites[k].k}"] = refs[i].name
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+fn _sites_of(var at : map<uint32, string>, refs : array<kqtc.format.object_relocation.SymbolSites>) {
+    var i : int32 = 0
+    while i < refs.len() {
+        var k : int32 = 0
+        while k < refs[i].sites.len() {
+            if refs[i].sites[k].is_text() {
+                at[refs[i].sites[k].index] = refs[i].name
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+fn _data_sites_of(var at : map<uint32, string>, refs : array<kqtc.format.object_relocation.SymbolSites>) {
+    var i : int32 = 0
+    while i < refs.len() {
+        var k : int32 = 0
+        while k < refs[i].sites.len() {
+            if refs[i].sites[k].is_data() {
+                at[refs[i].sites[k].index] = refs[i].name
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+fn _view_of_object(obj : kqtc.format.object_file.ObjectFile) -> View {
+    var v : View = View()
+    var r : kqtc.format.object_relocation.ObjectRelocation = obj.relocation
+    v.is_object = true
+    v.has_compat = obj.has_compat
+    v.compat = obj.compat
+    v.pool = r.pool
+    v.types = r.types
+    v.functions = r.functions
+    v.fields = r.fields
+    v.globals = r.globals
+    v.words = _words_of(obj.text)
+    v.data = obj.data
+    v.constants = obj.pool
+    var types : array<uint32> = []
+    _ = kqtc.linker.loader.pool_raw(obj.pool, v.pool_offsets, types)
+    // the pool entries, deduplicated as the offsets are
+    var dedup : kqtc.format.sections.ConstantPool = kqtc.format.sections.ConstantPool()
+    var seen : map<string, bool> = {}
+    var i : int32 = 0
+    while i < obj.pool.entries.len() {
+        var c : kqtc.format.sections.PoolConstant = obj.pool.entries[i]
+        var key : string = "{c.type_id}:" + c.string_value
+        if not seen.contains(key) {
+            seen[key] = true
+            dedup.entries.append(c)
+        }
+        i = i + 1
+    }
+    v.constants = dedup
+    i = 0
+    while i < r.exported_functions.len() {
+        v.exported_functions.append(r.exported_functions[i].name)
+        i = i + 1
+    }
+    v.exported_types = r.exported_types
+    v.required_types = r.required_types
+    v.required_functions = r.required_functions
+    v.externals = r.externals
+    _sites_of(v.fn_at, r.fn_refs)
+    _sites_of(v.fn_at, r.external_fn_refs)
+    _sites_of(v.global_at, r.global_refs)
+    _sites_of(v.global_at, r.external_data_refs)
+    _sites_of(v.method_at, r.method_refs)
+    _k_sites_of(v.method_k, r.method_refs)
+    for var e in r.fn_sigs {
+        v.fn_sigs["{e.owner_type_id}:{e.member}"] = e.function_type_id
+    }
+    for var e in r.written_names {
+        v.written["{e.type_id}"] = e.name
+    }
+    for var e in r.receivers {
+        if not v.handles.contains(e.function) {
+            v.handles[e.function] = []
+        }
+        v.handles[e.function].append("{e.signal_type_id}:" + e.signal)
+    }
+    for var g in r.signal_refs {
+        for var site in g.sites {
+            if site.is_constant() {
+                v.signal_k["{site.index}:{site.k}"] = g.name
+            }
+        }
+    }
+    _k_sites_of(v.fn_k, r.fn_refs)
+    _k_sites_of(v.fn_k, r.external_fn_refs)
+    _sites_of(v.label_at, r.external_label_refs)
+    _data_sites_of(v.data_fn, r.fn_refs)
+    _data_sites_of(v.data_fn, r.external_fn_refs)
+    _data_sites_of(v.data_global, r.global_refs)
+    _data_sites_of(v.data_global, r.external_data_refs)
+    i = 0
+    while i < r.pool_refs.len() {
+        if r.pool_refs[i].is_data() {
+            v.data_pool[r.pool_refs[i].index] = true
+        }
+        i = i + 1
+    }
+    _method_types(v)
+    _unique_type_names(v)
+    _unique_fn_names(v)
+    return v
+}
+
+/#
+One name for each type of the view: a library joins the units of a module, and each
+unit names its unnamed types from 1 (`array#1`, `array#2`): two types may carry one name.
+The first keeps it; the next are written `name$2`, `name$3`... -- `$` is a character of an
+NXA name, and no type of the compiler has one.
+#/
+fn _unique_type_names(var v : View) {
+    var seen : map<string, int32> = {}
+    for var t in v.types.types {
+        if t.name.starts_with("inline<") {
+            continue
+        }
+        if not seen.contains(t.name) {
+            seen[t.name] = 1
+            continue
+        }
+        var n : int32 = seen[t.name] + 1
+        var candidate : string = t.name + "${n}"
+        while candidate in seen {
+            n = n + 1
+            candidate = t.name + "${n}"
+        }
+        seen[t.name] = n
+        seen[candidate] = 1
+        v.type_names[t.type_id] = candidate
+    }
+}
+
+/#
+One name for each function of the view: each unit of a library keeps its own copy of
+an extension's instance (`i32_to_string_s...`), private to it. The first keeps the name; the
+next are written `name$2`, `name$3`...; a call names the copy of its index.
+#/
+fn _unique_fn_names(var v : View) {
+    var seen : map<string, int32> = {}
+    var i : int32 = 0
+    while i < v.functions.len() {
+        var name : string = v.pool.get(v.functions[i].name_idx)
+        if not seen.contains(name) {
+            seen[name] = 1
+        } else {
+            var n : int32 = seen[name] + 1
+            var candidate : string = name + "${n}"
+            while candidate in seen {
+                n = n + 1
+                candidate = name + "${n}"
+            }
+            seen[name] = n
+            seen[candidate] = 1
+            v.fn_names[i] = candidate
+        }
+        i = i + 1
+    }
+}
+
+/# The function types a class's methods refer to: not listed in `.type`, the class defines them. #/
+fn _method_types(var v : View) {
+    var i : int32 = 0
+    while i < v.types.types.len() {
+        var t : kqtc.format.types.TypeDef = v.types.types[i]
+        if t.is_class_like() {
+            var m : int32 = 0
+            while m < t.methods.len() {
+                v.method_types[t.methods[m].type_id] = true
+                m = m + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn _view_of_executable(bytes : array<uint8>) -> View {
+    var h : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader.deserialize(encoding.binary.BinaryReader.create(bytes, encoding.binary.Endian.LITTLE))
+    var v : View = _view_of_image(bytes, _slice(bytes, h.rtti_offset, h.rtti_size), _slice(bytes, h.text_offset, h.text_size), _slice(bytes, h.data_offset, h.data_size), _slice(bytes, h.pool_offset, h.pool_size))
+    if h.compat_size > 0 {
+        v.has_compat = true
+        v.compat = kqtc.format.compat.Section.decode(_slice(bytes, h.compat_offset, h.compat_size))
+    }
+    return v
+}
+
+fn _view_of_dynamic(bytes : array<uint8>) -> View {
+    var h : kqtc.format.headers.DynamicLibraryHeader = kqtc.format.headers.DynamicLibraryHeader.deserialize(encoding.binary.BinaryReader.create(bytes, encoding.binary.Endian.LITTLE))
+    var v : View = _view_of_image(bytes, _slice(bytes, h.rtti_offset, h.rtti_size), _slice(bytes, h.text_offset, h.text_size), _slice(bytes, h.data_offset, h.data_size), _slice(bytes, h.pool_offset, h.pool_size))
+    if h.compat_size > 0 {
+        v.has_compat = true
+        v.compat = kqtc.format.compat.Section.decode(_slice(bytes, h.compat_offset, h.compat_size))
+    }
+    v.image = "dynamic library"
+    return v
+}
+
+/# A linked image's view (an executable or a dynamic library): its RTTI section, text, data and pool. #/
+fn _view_of_image(bytes : array<uint8>, rtti : array<uint8>, text : array<uint8>, data : array<uint8>, raw : array<uint8>) -> View {
+    var v : View = View()
+    var section : kqtc.format.rtti.Section = kqtc.format.rtti.Section.decode(rtti)
+    v.pool = section.pool
+    v.types = section.types
+    v.functions = section.functions
+    v.fields = section.fields
+    var i : int32 = 0
+    while i < section.globals.len() {
+        var g : kqtc.format.rtti.Global = section.globals[i]
+        var og : kqtc.format.object_relocation.ObjGlobal = kqtc.format.object_relocation.ObjGlobal(section.pool.get(g.name_idx), g.offset, g.type_id, not g.is_bss, false)
+        og.flags = g.flags
+        v.globals.append(og)
+        i = i + 1
+    }
+    v.words = _words_of(text)
+    v.data = data
+    v.pool_offsets = section.pool_offsets
+    i = 0
+    while i < section.pool_offsets.len() {
+        var c : kqtc.format.sections.PoolConstant = kqtc.format.sections.PoolConstant(13)
+        var at : int32 = cast<int32>(section.pool_offsets[i])
+        if at + 4 <= raw.len() {
+            var rd : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(raw, encoding.binary.Endian.LITTLE)
+            rd.seek(cast<uint64>(at))
+            var n : uint32 = rd.get_u32()
+            if at + 4 + cast<int32>(n) <= raw.len() {
+                c.string_value = rd.get_bytes(cast<uint64>(n)).from_utf8()
+            }
+        }
+        v.constants.entries.append(c)
+        i = i + 1
+    }
+    // The exclusive classes (`XCLS`) and the methods that receive signals (`RCVR`): the RTTI of a
+    // linked file keeps them beside its types, where an object's table has them in its types and
+    // its relocations.
+    for var id in section.exclusives {
+        var at : int32 = v.types.find(id)
+        if at >= 0 and not v.types.types[at].class_modifiers.contains(kqtc.format.types.CLASS_EXCLUSIVE) {
+            v.types.types[at].class_modifiers.append(kqtc.format.types.CLASS_EXCLUSIVE)
+        }
+    }
+    _method_types(v)
+    _unique_type_names(v)
+    _unique_fn_names(v)
+    for var e in section.fn_sigs {
+        v.fn_sigs["{e.owner_type_id}:{e.member}"] = e.function_type_id
+    }
+    for var e in section.written_names {
+        v.written["{e.type_id}"] = e.name
+    }
+    for var e in section.receivers {
+        var signal : string = kqtc.asm.render._signal_named(v, e.signal_type_id, e.signal_rank)
+        var fname : string = v.fn_name(cast<int32>(e.function_index))
+        if not v.handles.contains(fname) {
+            v.handles[fname] = []
+        }
+        v.handles[fname].append("{e.signal_type_id}:" + signal)
+    }
+    return v
+}
+
+/# The name of the signal of rank `rank` among those the type `type_id` declares (its methods that are signals), `signal{rank}` when it has none of that rank. #/
+fn _signal_named(v : View, type_id : uint32, rank : uint32) -> string {
+    var at : int32 = v.types.find(type_id)
+    if at >= 0 {
+        var n : uint32 = 0
+        for var m in v.types.types[at].methods {
+            if m.modifiers.contains(32) {
+                if n == rank {
+                    return m.name
+                }
+                n = n + 1
+            }
+        }
+    }
+    return "signal{rank}"
+}
+
+fn _slice(bytes : array<uint8>, at : uint32, size : uint32) -> array<uint8> {
+    var out : array<uint8> = []
+    var i : uint32 = 0
+    while i < size {
+        out.append(bytes[cast<int32>(at + i)])
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The listing
+// ---------------------------------------------------------------------------
+
+/#
+ The NXA text of an object: assembles back to the same bytes. `marks` maps a
+ word to the comment lines written before it (`kqdis -s`: `; file:line` and the source
+ line), each written once while it stays the same; `{}` writes none.
+#/
+export fn render_object(name : string, obj : kqtc.format.object_file.ObjectFile, marks : map<uint32, string>) -> string {
+    return kqtc.asm.render.render_object_in(name, obj, marks, "")
+}
+
+/# `render_object`, the libraries of its `.extern` classes looked for in `lib_dir` (a linked
+   library's virtual calls name their method by the parent's table). #/
+export fn render_object_in(name : string, obj : kqtc.format.object_file.ObjectFile, marks : map<uint32, string>, lib_dir : string) -> string {
+    var v : View = _view_of_object(obj)
+    v.lib_dir = lib_dir
+    var r : Renderer = Renderer(v, name)
+    r.marks = marks
+    return r.render()
+}
+
+/# The NXA listing of a dynamic library (`.kqd` bytes); `marks` as for an object. #/
+export fn render_dynamic(name : string, bytes : array<uint8>, marks : map<uint32, string>) -> string {
+    var r : Renderer = Renderer(_view_of_dynamic(bytes), name)
+    r.marks = marks
+    return r.render()
+}
+
+/# The NXA listing of an executable (`.kqx` bytes); `marks` as for an object. #/
+export fn render_executable(name : string, bytes : array<uint8>, marks : map<uint32, string>) -> string {
+    var r : Renderer = Renderer(_view_of_executable(bytes), name)
+    r.marks = marks
+    return r.render()
+}
+
+/# Where `_dest` leaves the destination until the sources are said. #/
+const DEST_MARK : string = "<<dest>>"
+
+/# A slot in scope: a parameter or a local, its slots and live range (words). #/
+class Named {
+    val name : string
+    val slot : int32
+    val type_id : uint32
+    val start : uint32
+    val end : uint32
+    fn init(name : string, slot : int32, type_id : uint32, start : uint32, end : uint32) var {
+        self.name = name
+        self.slot = slot
+        self.type_id = type_id
+        self.start = start
+        self.end = end
+    }
+}
+
+partial class Renderer {
+    var v : View
+    var name : string
+    var out : array<string>
+    var natives : map<uint32, string>
+    // the function being rendered
+    var f : kqtc.format.rtti.Func
+    var fi : int32                            // the index of `f` in the view
+    var named : array<Named>
+    var labels : map<uint32, string>
+    var temp_types : map<int32, uint32>
+    var pending : array<int64>             // the destination `_dest` deferred: slot, word, type, inferred
+    var marks : map<uint32, string>          // word -> source mark (`kqdis -s`)
+    var last_mark : string
+    var fn_index : map<string, int32>        // a function's name -> its first index in the view (`_arity`, `_ret_type`)
+    var global_index : map<string, int32>    // a global's name -> its first index (`_global_type`)
+    // The typed name, mnemonic, operands and form of each opcode byte, read once from the opcode table:
+    // `typed_name` searched the table at every instruction (it took 10 % of kqdis on kqtc.kqs).
+    var typed_names : array<string>
+    var mnemonics : array<string>
+    var operand_specs : array<string>
+    var forms : array<enum kqtc.format.opcode.Form>
+
+    fn init(v : View, name : string) var {
+        self.v = v
+        self.name = name
+        self.typed_names = []
+        self.mnemonics = []
+        self.operand_specs = []
+        self.forms = []
+        var code : int32 = 0
+        while code < 256 {
+            self.typed_names.append(kqtc.format.opcode.typed_name(cast<uint8>(code)))
+            self.mnemonics.append(kqtc.format.opcode.mnemonic(cast<uint8>(code)))
+            self.operand_specs.append(kqtc.format.opcode.operands(cast<uint8>(code)))
+            self.forms.append(kqtc.format.opcode.form(cast<uint8>(code)))
+            code = code + 1
+        }
+        self.out = []
+        self.natives = {}
+        self.f = kqtc.format.rtti.Func(0, 0, 0, 255, 1)
+        self.fi = -1
+        self.named = []
+        self.labels = {}
+        self.temp_types = {}
+        self.pending = []
+        self.marks = {}
+        self.last_mark = ""
+        self.fn_index = {}
+        var i : int32 = 0
+        while i < v.functions.len() {
+            var fname : string = v.fn_name(i)
+            if not self.fn_index.contains(fname) {
+                self.fn_index[fname] = i
+            }
+            i = i + 1
+        }
+        self.global_index = {}
+        i = 0
+        while i < v.globals.len() {
+            if not self.global_index.contains(v.globals[i].name) {
+                self.global_index[v.globals[i].name] = i
+            }
+            i = i + 1
+        }
+    }
+
+    fn _line(s : string) var {
+        self.out.append(s)
+    }
+
+    fn render() var -> string {
+        var what : string = self.v.is_object ? "object" : self.v.image
+        self._line("; " + self.name + ": " + ("aeiou".contains(what.substring(0, 1)) ? "an " : "a ") + what + " disassembled by kqdis")
+        self._natives()
+        self._exports()
+        self._externs()
+        self._compat()
+        self._types()
+        self._data()
+        self._text()
+        return self.out.join("\n") + "\n"
+    }
+
+    // ----- declarations -----
+
+    /# The natives the text calls: `calln d, N` words give their ids. #/
+    fn _natives() var {
+        var i : int32 = 0
+        while i < self.v.words.len() {
+            var w : uint32 = self.v.words[i]
+            if self.typed_names[cast<int32>(kqtc.format.opcode.word_op(w))] == "CALLN" {
+                var id : uint32 = kqtc.format.opcode.word_bx(w)
+                if not self.natives.contains(id) {
+                    self.natives[id] = kqtc.format.natives.native_name(id)
+                }
+                i = i + 2
+                continue
+            }
+            i = i + 1
+        }
+    }
+
+    /#
+     The exports in the block's order of exported functions: a method `Class@m` of an
+     exported class stands for `.export Class` (the assembler exports a class's methods
+     with the class), the other functions by name; then the types and globals left.
+    #/
+    fn _exports() var {
+        // the fingerprints of the offers of functions, globals and constants, as the section
+        // writes them: kqa cannot compute what a parameter `var`, a default value, a global
+        // `val` or `var`, or a constant add to them (`compat.md` 3.2)
+        var written : map<string, string> = {}
+        var constants : array<string> = []
+        if self.v.has_compat {
+            for var o in self.v.compat.offers {
+                if o.kind == kqtc.format.compat.KIND_FUNCTION or o.kind == kqtc.format.compat.KIND_GLOBAL or
+                   o.kind == kqtc.format.compat.KIND_CONSTANT {
+                    var sharp : int32 = o.declaration.find("#")
+                    if sharp > 0 {
+                        written[o.declaration.substring(0, sharp)] = o.declaration.substring(sharp + 1, o.declaration.len())
+                        if o.kind == kqtc.format.compat.KIND_CONSTANT {
+                            constants.append(o.declaration.substring(0, sharp))
+                        }
+                    }
+                }
+            }
+        }
+        var done : map<string, bool> = {}
+        var i : int32 = 0
+        while i < self.v.exported_functions.len() {
+            var name : string = self.v.exported_functions[i]
+            var at : int32 = name.find("@")
+            var cls : string = ""
+            if at > 0 {
+                cls = name.substring(0, at)
+            }
+            if cls != "" and self.v.exported_types.contains(cls) {
+                if not done.contains(cls) {
+                    done[cls] = true
+                    self._line(".export " + kqtc.asm.render.named(cls))
+                }
+                if name in written {
+                    self._line(".export " + kqtc.asm.render.named(name) + " = 0x" + written[name])
+                }
+            } else {
+                self._line(".export " + kqtc.asm.render.named(name) + (name in written ? " = 0x" + written[name] : ""))
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < self.v.exported_types.len() {
+            if not done.contains(self.v.exported_types[i]) {
+                done[self.v.exported_types[i]] = true
+                self._line(".export " + kqtc.asm.render.named(self.v.exported_types[i]))
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < self.v.globals.len() {
+            if self.v.globals[i].exported {
+                var g : string = self.v.globals[i].name
+                self._line(".export " + g + (g in written ? " = 0x" + written[g] : ""))
+            }
+            i = i + 1
+        }
+        for var c in constants {
+            self._line(".export " + c + " = 0x" + written[c])
+        }
+        i = 0
+        while i < self.v.required_types.len() {
+            self._line(".export required " + self.v.required_types[i])
+            i = i + 1
+        }
+        i = 0
+        while i < self.v.required_functions.len() {
+            self._line(".export required " + kqtc.asm.render.named(self.v.required_functions[i]))
+            i = i + 1
+        }
+        // the flags of the globals: a `val` of a module, and one frozen by `__init__`
+        for var g in self.v.globals {
+            if (g.flags & kqtc.format.rtti.GLOBAL_CONSTANT) != 0 {
+                self._line(".constant " + kqtc.asm.render.type_named(g.name))
+            }
+            if (g.flags & kqtc.format.rtti.GLOBAL_FROZEN) != 0 {
+                self._line(".frozen " + kqtc.asm.render.type_named(g.name))
+            }
+        }
+    }
+
+    fn _externs() var {
+        var ids : array<uint32> = self.natives.keys()
+        var i : int32 = 0
+        while i < ids.len() {
+            self._line(".extern native " + self.natives[ids[i]] + " fn")
+            i = i + 1
+        }
+        i = 0
+        while i < self.v.externals.len() {
+            var x : kqtc.format.object_relocation.ExternalSymbol = self.v.externals[i]
+            var kind : string = "fn"
+            match (x.kind) {
+                0: kind = "data"
+                2: kind = "type"
+                3: kind = "label"
+                _: {
+                }
+            }
+            // a generic instance this unit both defines and refers to as another's: defined here
+            if not (kind == "fn" and x.name in self.fn_index) {
+                self._line(".extern " + kqtc.asm.render.named(x.name) + " " + kind + (kind == "type" ? self._external_said(x.name) : "") + self._complement(x.name))
+            }
+            i = i + 1
+        }
+        // an external type of the table with no `.extern` of its own
+        i = 0
+        while i < self.v.types.types.len() {
+            var t : kqtc.format.types.TypeDef = self.v.types.types[i]
+            if t.kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) and not self._has_external(t.name) {
+                self._line(".extern " + kqtc.asm.render.type_named(t.name) + " type" + self._external_said(t.name) + self._complement(t.name))
+            }
+            i = i + 1
+        }
+    }
+
+    /# The package of the compatibility section (`compat.md` 5); its offers are the exports, its uses the complements of the `.extern` lines. #/
+    fn _compat() var {
+        if self.v.has_compat and self.v.compat.package_name != "" {
+            self._line(".package " + self.v.compat.package_name + " " + self.v.compat.package_version)
+        }
+    }
+
+    /#
+     The complement of the `.extern` of `name` (`compat.md` 5): the library of the section's
+     `depends` that lists it or its members, ` from <library> [<package> <version>] [optional]`,
+     then `= 0x…` for the symbol and `, <member> = 0x…` for each member used; "" when none does.
+    #/
+    fn _complement(name : string) -> string {
+        if not self.v.has_compat {
+            return ""
+        }
+        for var d in self.v.compat.depends {
+            var own : string = ""
+            var members : array<string> = []
+            for var u in d.uses {
+                var n : string = kqtc.format.compat.name_of(u)
+                var fp : string = u.substring(n.len() + 1, u.len())
+                if n == name {
+                    own = " = 0x" + fp
+                } else if n.starts_with(name + ".") {
+                    members.append(", " + n.substring(name.len() + 1, n.len()) + " = 0x" + fp)
+                }
+            }
+            if own == "" and members.len() == 0 {
+                continue
+            }
+            var out : string = " from " + d.library
+            if d.package_name != "" {
+                out = out + " " + d.package_name + " " + d.package_version
+            }
+            if d.optional {
+                out = out + " optional"
+            }
+            return out + own + members.join("")
+        }
+        return ""
+    }
+
+    /# What the placeholder of the external type `name` records, as `.extern` says it: ` struct` (its kind), ` int32` (the base an alias names), empty when it does not say. #/
+    fn _external_said(name : string) -> string {
+        var at : int32 = self.v.types.find_by_name(name)
+        if at < 0 or self.v.types.types[at].kind != cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+            return ""
+        }
+        var t : kqtc.format.types.TypeDef = self.v.types.types[at]
+        var out : string = ""
+        var words : map<uint8, string> = {4: "struct", 5: "enum", 8: "class", 13: "actor class", 15: "interface", 16: "actor interface"}
+        if t.expected_kind in words {
+            out = " " + words[t.expected_kind]
+        } else if t.expected_kind == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            // an alias: the type it names, a base type, an external type by its name, a composite
+            // type written in place (NXA guide 15.2)
+            out = " " + self.v.type_name(t.base_type_id)
+            var b : int32 = self.v.types.find(t.base_type_id)
+            if b >= 0 {
+                var named : kqtc.format.types.TypeDef = self.v.types.types[b]
+                var k : uint8 = named.kind
+                if k == cast<uint8>(kqtc.format.types.TypeKind.ARRAY) or k == cast<uint8>(kqtc.format.types.TypeKind.POINTER) or k == cast<uint8>(kqtc.format.types.TypeKind.FUTURE) or k == cast<uint8>(kqtc.format.types.TypeKind.STREAM) or k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) or k == cast<uint8>(kqtc.format.types.TypeKind.FUNCTION) {
+                    out = " " + self._spec(named)
+                }
+            }
+        }
+        return out
+    }
+
+    fn _has_external(name : string) -> bool {
+        var i : int32 = 0
+        while i < self.v.externals.len() {
+            if self.v.externals[i].name == name {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /#
+    The `.type` section: each type after those its definition names -- the table of a
+    library joins several units, whose types may come after their uses. A type whose
+    dependencies come before it keeps its place, so a table in order is listed as it is. A
+    struct or a class named before it is defined (two that name each other) is declared
+    `forward` at the head of the section.
+    #/
+    fn _types() var {
+        // the order and the `forward` lines of the table's listing, as the compiler ranks its table
+        var plan : kqtc.format.types.ListingPlan = kqtc.format.types.listing_plan(self.v.types)
+        var order : array<int32> = plan.order
+        var before : map<int32, array<int32>> = plan.before
+        if order.len() == 0 and before.len() == 0 {
+            return
+        }
+        self._line(".type")
+        var k : int32 = 0
+        while k <= order.len() {
+            if k in before {
+                for var f in before[k] {
+                    self._line("    forward " + self._tn(self.v.types.types[f].type_id) + " : " + self._forward_head(f))
+                }
+            }
+            if k < order.len() {
+                var td : kqtc.format.types.TypeDef = self.v.types.types[order[k]]
+                self._line("    " + self._tn(td.type_id) + " : " + self._spec(td))
+                if "{td.type_id}" in self.v.written {
+                    // the name the source writes for it: right after its line, as `kqa` reads it back
+                    self._line("    " + self._tn(td.type_id) + " written \"" + _escape(self.v.written["{td.type_id}"]) + "\"")
+                }
+            }
+            k = k + 1
+        }
+    }
+
+    /# The kind a `forward` line says: `struct`, `class`, `actor class`, `interface` or `actor interface`. #/
+    fn _forward_head(at : int32) -> string {
+        if self.v.types.types[at].kind == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) {
+            return "struct"
+        }
+        return kqtc.asm.render.class_head(self.v.types.types[at].kind)
+    }
+
+    /# Whether the type at `at` of the table has a line in `.type`: not an external one, a method's type, an in-place pointer. #/
+    fn _listed(at : int32) -> bool {
+        var t : kqtc.format.types.TypeDef = self.v.types.types[at]
+        return not (t.kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) or t.type_id in self.v.method_types or t.name.starts_with("inline<"))
+    }
+
+    /# Whether the type at `at` may be declared `forward`: a struct, a class, an actor class or an interface of either kind. #/
+    fn _forwardable(at : int32) -> bool {
+        var k : uint8 = self.v.types.types[at].kind
+        return k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) or self.v.types.types[at].is_class_like()
+    }
+
+    /# The types the definition of `t` names (its `_spec`), in its order. #/
+    fn _deps(t : kqtc.format.types.TypeDef) -> array<uint32> {
+        var out : array<uint32> = []
+        var k : uint8 = t.kind
+        if k == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            out.append(t.base_type_id)
+        } else if k == cast<uint8>(kqtc.format.types.TypeKind.ARRAY) or k == cast<uint8>(kqtc.format.types.TypeKind.POINTER) or k == cast<uint8>(kqtc.format.types.TypeKind.FUTURE) or k == cast<uint8>(kqtc.format.types.TypeKind.STREAM) {
+            out.append(t.element_type_id)
+        } else if k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) {
+            out.extend(t.elements)
+        } else if k == cast<uint8>(kqtc.format.types.TypeKind.FUNCTION) {
+            out.extend(t.params)
+            out.append(t.return_type)
+        } else if k == cast<uint8>(kqtc.format.types.TypeKind.VARIANT) {
+            out.extend(t.variant_types)
+        } else if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) or t.is_class_like() {
+            out.extend(t.parents)
+            for var f in t.fields {
+                out.append(f.type_id)
+            }
+            for var m in t.methods {
+                out.extend(m.params)
+                out.append(m.return_type)
+            }
+        }
+        // a member written `fnobj(...)` names its signature's parameters and result as well
+        var members : int32 = 1
+        if t.fields.len() > members {
+            members = t.fields.len()
+        }
+        if t.elements.len() > members {
+            members = t.elements.len()
+        }
+        if t.variant_types.len() > members {
+            members = t.variant_types.len()
+        }
+        var rank : int32 = 0
+        while rank < members {
+            var key : string = "{t.type_id}:{rank}"
+            if key in self.v.fn_sigs {
+                var sat : int32 = self.v.types.find(self.v.fn_sigs[key])
+                if sat >= 0 {
+                    out.extend(self.v.types.types[sat].params)
+                    out.append(self.v.types.types[sat].return_type)
+                }
+            }
+            rank = rank + 1
+        }
+        // an in-place pointer is written as `ptr<T>`: what it points to is the dependency
+        var expanded : array<uint32> = []
+        for var id in out {
+            var d : int32 = self.v.types.find(id)
+            if d >= 0 and self.v.types.types[d].name.starts_with("inline<") {
+                expanded.append(self.v.types.types[d].element_type_id)
+            } else {
+                expanded.append(id)
+            }
+        }
+        return expanded
+    }
+
+    /#
+    Place the type at `at` after the types its definition names (a depth-first walk). A
+    struct or a class met again while it is being placed closes a cycle: it waits, and the
+    one naming it gets it declared `forward`.
+    #/
+    fn _place(at : int32, var state : map<int32, int32>, var order : array<int32>) {
+        if at in state {
+            return
+        }
+        state[at] = 1
+        for var dep in self._deps(self.v.types.types[at]) {
+            var d : int32 = self.v.types.find(dep)
+            if d >= 0 and self._listed(d) and not state.contains(d) {
+                self._place(d, state, order)
+            }
+        }
+        state[at] = 2
+        order.append(at)
+    }
+
+    fn _tn(id : uint32) -> string {
+        return self.v.type_name(id)
+    }
+
+    /#
+     The type of the member `rank` of the type `owner`, of the type `id`: `fnobj(T, ...) -> R`
+     for a function value whose signature the block `fsig` gives, else the type's own name.
+    #/
+    fn _member_tn(owner : uint32, rank : int32, id : uint32) -> string {
+        var key : string = "{owner}:{rank}"
+        if key in self.v.fn_sigs {
+            var at : int32 = self.v.types.find(self.v.fn_sigs[key])
+            if at >= 0 {
+                var sig : kqtc.format.types.TypeDef = self.v.types.types[at]
+                var text : string = "fnobj(" + self._list(sig.params) + ")"
+                if sig.return_type != T_NONE {
+                    text = text + " -> " + self._tn(sig.return_type)
+                }
+                return text
+            }
+        }
+        return self._tn(id)
+    }
+
+    fn _list(ids : array<uint32>) -> string {
+        var parts : array<string> = []
+        var i : int32 = 0
+        while i < ids.len() {
+            parts.append(self._tn(ids[i]))
+            i = i + 1
+        }
+        return parts.join(", ")
+    }
+
+    fn _mods(mods : array<uint32>) -> string {
+        var out : string = ""
+        var i : int32 = 0
+        while i < mods.len() {
+            var m : uint32 = mods[i]
+            match (m) {
+                4: out = out + "private "
+                8: out = out + "public "
+                16: out = out + "protected "
+                1: out = out + "virtual "
+                2: out = out + "static "
+                64: out = out + "transient "
+                32: out = out + "signal "
+                _: {
+                }
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    fn _fn_sig(params : array<uint32>, ret : uint32) -> string {
+        var s : string = "fn(" + self._list(params) + ")"
+        if ret != T_NONE {
+            s = s + " -> " + self._tn(ret)
+        }
+        return s
+    }
+
+    fn _spec(t : kqtc.format.types.TypeDef) -> string {
+        var k : uint8 = t.kind
+        if k == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            return self._tn(t.base_type_id)
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.STRING) {
+            return "string<{t.max_size}>"
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.ARRAY) {
+            return "array<" + self._member_tn(t.type_id, 0, t.element_type_id) + ", {t.size}>"
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.POINTER) {
+            return "ptr<" + self._tn(t.element_type_id) + ">"
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.FUTURE) {
+            return "future<" + self._tn(t.element_type_id) + ">"
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.STREAM) {
+            return "stream<" + self._tn(t.element_type_id) + ">"
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) {
+            var elements : array<string> = []
+            var e : int32 = 0
+            while e < t.elements.len() {
+                elements.append(self._member_tn(t.type_id, e, t.elements[e]))
+                e = e + 1
+            }
+            return "tuple<" + elements.join(", ") + ">"
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.FUNCTION) {
+            return self._fn_sig(t.params, t.return_type)
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+            var items : array<string> = []
+            var i : int32 = 0
+            while i < t.enum_names.len() {
+                items.append(t.enum_names[i] + " = {t.enum_values[i]}")
+                i = i + 1
+            }
+            return "enum {{ " + items.join(", ") + " }}"
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.VARIANT) {
+            var items : array<string> = []
+            var i : int32 = 0
+            while i < t.variant_tags.len() {
+                items.append("{t.variant_tags[i]} : " + self._member_tn(t.type_id, i, t.variant_types[i]))
+                i = i + 1
+            }
+            return "variant<" + items.join(", ") + ">"
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) {
+            var items : array<string> = []
+            var i : int32 = 0
+            while i < t.fields.len() {
+                items.append(kqtc.asm.render.type_named(t.fields[i].name) + " : " + self._member_tn(t.type_id, i, t.fields[i].type_id))
+                i = i + 1
+            }
+            return "struct {{ " + items.join(", ") + " }}"
+        }
+        // a class, an actor class, or an interface of either kind
+        var head : string = kqtc.asm.render.class_head(k)
+        if t.class_modifiers.contains(kqtc.format.types.CLASS_EXCLUSIVE) {
+            head = "exclusive " + head
+        }
+        // A class extends its class parents and implements its interfaces; an interface extends interfaces.
+        var extended : array<uint32> = []
+        var implemented : array<uint32> = []
+        for var p in t.parents {
+            var at : int32 = self.v.types.find(p)
+            if not t.is_interface() and at >= 0 and kqtc.asm.render._is_interface_or_one(self.v.types.types[at]) {
+                implemented.append(p)
+            } else {
+                extended.append(p)
+            }
+        }
+        if extended.len() > 0 {
+            head = head + " extends " + self._list(extended)
+        }
+        if implemented.len() > 0 {
+            head = head + " implements " + self._list(implemented)
+        }
+        var items : array<string> = []
+        var i : int32 = 0
+        while i < t.fields.len() {
+            items.append(self._mods(t.fields[i].modifiers) + kqtc.asm.render.type_named(t.fields[i].name) + " : " + self._member_tn(t.type_id, i, t.fields[i].type_id))
+            i = i + 1
+        }
+        i = 0
+        while i < t.methods.len() {
+            var m : kqtc.format.types.MethodDef = t.methods[i]
+            var mods : array<uint32> = m.modifiers
+            if t.is_interface() {
+                // An interface's methods are public and virtual by rule: only `signal` is written.
+                mods = []
+                var signal_mod : uint32 = 32
+                if m.modifiers.contains(signal_mod) {
+                    mods.append(signal_mod)
+                }
+            }
+            items.append(self._mods(mods) + "@" + kqtc.asm.render.named(m.name) + " : " + self._fn_sig(m.params, m.return_type))
+            i = i + 1
+        }
+        if items.len() == 0 {
+            return head + " {{ }}"
+        }
+        return head + " {{ " + items.join(", ") + " }}"
+    }
+
+    // ----- data -----
+
+    fn _data() var {
+        var any_data : bool = false
+        var any_bss : bool = false
+        var i : int32 = 0
+        while i < self.v.globals.len() {
+            var g : kqtc.format.object_relocation.ObjGlobal = self.v.globals[i]
+            if g.in_data and not self._zero_pointer(g) {
+                if not any_data {
+                    self._line(".data")
+                    any_data = true
+                }
+                self._line("    " + kqtc.asm.render.type_named(g.name) + " : " + self._tn(g.type_id) + " " + self._value(g))
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < self.v.globals.len() {
+            var g : kqtc.format.object_relocation.ObjGlobal = self.v.globals[i]
+            if not g.in_data or self._zero_pointer(g) {
+                if not any_bss {
+                    self._line(".bss")
+                    any_bss = true
+                }
+                self._line("    " + kqtc.asm.render.type_named(g.name) + " : " + self._tn(g.type_id))
+            }
+            i = i + 1
+        }
+    }
+
+    /# A `.data` pointer (`ptr<T>`) the program starts null: NXA has no literal for it, and a
+       zeroed `.bss` global is the same value. #/
+    fn _zero_pointer(g : kqtc.format.object_relocation.ObjGlobal) -> bool {
+        if not g.in_data or g.offset in self.v.data_fn or g.offset in self.v.data_global {
+            return false
+        }
+        var r : uint32 = self.v.root(g.type_id)
+        return r >= 0x100 and self.v.type_kind(r) == cast<uint8>(kqtc.format.types.TypeKind.POINTER) and self._u64_at(g.offset) == 0
+    }
+
+    fn _u64_at(offset : uint32) -> uint64 {
+        var v : uint64 = 0
+        var i : int32 = 7
+        while i >= 0 {
+            var at : int32 = cast<int32>(offset) + i
+            if at < self.v.data.len() {
+                v = (v << 8) | cast<uint64>(self.v.data[at])
+            } else {
+                v <<= 8
+            }
+            i = i - 1
+        }
+        return v
+    }
+
+    /# The initial value of a `.data` global, as a literal. #/
+    fn _value(g : kqtc.format.object_relocation.ObjGlobal) -> string {
+        var off : uint32 = g.offset
+        if off in self.v.data_fn {
+            return self.v.data_fn[off]
+        }
+        if off in self.v.data_global {
+            return self.v.data_global[off]
+        }
+        var t : uint32 = g.type_id
+        var raw : uint64 = self._u64_at(off)
+        if t == 14 or off in self.v.data_pool {
+            return "\"" + _escape(self.v.pool_string(cast<uint32>(raw))) + "\""
+        }
+        var root : uint32 = self.v.root(t)
+        if root >= 0x100 and self.v.type_kind(root) == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+            root = T_INT32                              // an enum, through its typedefs too
+        }
+        if root == 0 { return "{cast<int64>(cast<int8>(raw & 0xFF))}" }
+        if root == 1 { return "{cast<int64>(cast<int16>(raw & 0xFFFF))}" }
+        if root == 2 { return "{cast<int64>(cast<int32>(raw & 0xFFFFFFFF))}" }
+        if root == 3 { return "{cast<int64>(raw)}" }
+        if root == 4 { return "{raw & 0xFF}" }
+        if root == 5 { return "{raw & 0xFFFF}" }
+        if root == 6 { return "{raw & 0xFFFFFFFF}" }
+        if root == 16 { return "'\\u{raw & 0xFFFFFFFF}'" }      // a wchar: NXA writes it as a character
+        if root == 7 { return "{raw}" }
+        if root == 8 { return _float_text(cast<float64>(math_f32(cast<uint32>(raw & 0xFFFF_FFFF)))) }
+        if root == 9 { return _float_text(math_f64(raw)) }
+        if root == 10 { return (raw & 0xFF) != 0 ? "true" : "false" }
+        if root == 11 { return "'" + _escape_char(cast<int32>(raw & 0xFF)) + "'" }
+        return "null"
+    }
+}
+
+/# The head of a class-like type in `.type`: `class`, `actor class`, `interface` or `actor interface`. #/
+fn class_head(kind : uint8) -> string {
+    if kind == cast<uint8>(kqtc.format.types.TypeKind.ACTOR) {
+        return "actor class"
+    }
+    if kind == cast<uint8>(kqtc.format.types.TypeKind.INTERFACE) {
+        return "interface"
+    }
+    if kind == cast<uint8>(kqtc.format.types.TypeKind.ACTOR_INTERFACE) {
+        return "actor interface"
+    }
+    return "class"
+}
+
+/# Whether `t` is an interface, or the placeholder of a type of another module expected to be one. #/
+fn _is_interface_or_one(t : kqtc.format.types.TypeDef) -> bool {
+    if t.is_interface() {
+        return true
+    }
+    return t.kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) and (t.expected_kind == cast<uint8>(kqtc.format.types.TypeKind.INTERFACE) or t.expected_kind == cast<uint8>(kqtc.format.types.TypeKind.ACTOR_INTERFACE))
+}
+
+/# A `Class.method` operand as NXA reads it: between backquotes when the class or the method is no plain name (`Box<string>.put_s…`); `slot<n>` and a quoted one as they are. #/
+fn method_target(target : string) -> string {
+    if target.starts_with("`") or target.starts_with("slot") {
+        return target
+    }
+    return kqtc.asm.render.named(target)
+}

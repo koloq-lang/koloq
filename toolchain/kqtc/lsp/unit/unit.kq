@@ -1,0 +1,633 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+A unit and the analyses it owns: the
+files the type check checks at once -- a program or a module of several files of one
+directory, or a file alone -- and every request answered from their analysis.
+
+The server routes each document to its unit (`unit_key`) and hands it the requests
+that need an analysis; the unit answers with the JSON of the response, encoded. With
+`--sync` the unit is called in place; otherwise it lives in an actor of its own
+(`kqtc.lsp.server.UnitActor`) and answers the same way, only strings going in and out.
+
+@since 1.0
+#/
+module kqtc.lsp.unit
+
+import kqtc.driver
+import kqtc.frontend.modules
+import kqtc.lsp.analysis
+import kqtc.lsp.features
+import kqtc.lsp.rpc
+import kqtc.lsp.workspace
+import kqtc.pkg.util
+import kqtc.policy
+import encoding.json
+
+/# What the server gives every unit to answer with. #/
+export class UnitContext {
+    var position_encoding : enum kqtc.lsp.workspace.PositionEncoding
+    /# `initializationOptions.koloq.docs.baseUrl`: where the documentation links of a hover point. #/
+    var docs_base_url : string
+    /# Where the sources of the libraries are, by module directory. #/
+    var library_sources : array<string>
+    /# Where the imports of a document are searched, before its project's libraries. #/
+    var imports : kqtc.frontend.modules.ImportOptions
+    /# The documentation the libraries embed, read on first use. #/
+    var libraries : kqtc.lsp.features.LibraryDocs
+
+    fn init() var {
+        self.position_encoding = kqtc.lsp.workspace.PositionEncoding.UTF16
+        self.docs_base_url = ""
+        self.library_sources = []
+        self.imports = kqtc.lsp.analysis.default_imports()
+        self.libraries = kqtc.lsp.features.LibraryDocs(self.imports.lib_dirs)
+    }
+}
+
+/#
+The libraries the imports of the documents of a directory are searched in
+(`package_lib_dirs`: files and directories), by directory, read once each; and the toolchain they are named
+after (`toolchain_key`, read once).
+#/
+export class LibDirs {
+    var by_dir : map<string, array<string>>
+    var toolchain : array<string>
+    var has_toolchain : bool
+    /# The policies of the package of each directory (`package_policy_files`), read once each. #/
+    var policies_by_dir : map<string, kqtc.policy.PolicySet>
+    /# Each policy file read that does not read or is not valid: what is wrong (`KQC-E377`). #/
+    var unreadable : map<string, string>
+    /# The line of each of them, 0 when unknown. #/
+    var unreadable_lines : map<string, int32>
+
+    fn init() var {
+        self.by_dir = {}
+        self.policies_by_dir = {}
+        self.unreadable = {}
+        self.unreadable_lines = {}
+        self.toolchain = []
+        self.has_toolchain = false
+    }
+
+    /# The libraries the project of the file at `path` built, none outside a project. #/
+    fn of(path : string) var -> array<string> {
+        var dir : string = kqtc.pkg.util.dirname(path)
+        if not self.by_dir.contains(dir) {
+            if not self.has_toolchain {
+                self.toolchain = kqtc.lsp.workspace.toolchain_key()
+                self.has_toolchain = true
+            }
+            var found : array<string> = []
+            try {
+                found = kqtc.lsp.workspace.package_lib_dirs(path, self.toolchain)
+            } catch (e : root.Exception) {
+                found = []
+            }
+            self.by_dir[dir] = found
+        }
+        return self.by_dir[dir]
+    }
+
+    /#
+     The policies the documents of the directory of `path` are checked against, as `koloq`
+     builds their package: read once each; one that cannot be read is left out, and kept in
+     `unreadable` for the server to show in that file.
+    #/
+    fn policies(path : string) var -> kqtc.policy.PolicySet {
+        var dir : string = kqtc.pkg.util.dirname(path)
+        if not self.policies_by_dir.contains(dir) {
+            var read : kqtc.policy.PolicySet = kqtc.policy.PolicySet()
+            for var file in kqtc.lsp.workspace.package_policy_files(path) {
+                try {
+                    read.policies.append(kqtc.policy.read(file))
+                } catch (e : kqtc.policy.PolicyException) {
+                    self.unreadable[file] = e.message
+                    self.unreadable_lines[file] = e.line
+                }
+            }
+            self.policies_by_dir[dir] = read
+        }
+        return self.policies_by_dir[dir]
+    }
+}
+
+/#
+The key of the unit of the document at `path` of text `text`: its directory and its
+header (`module <name>`, `program <name>`) -- the files of a directory starting with
+the same header are one unit --, or its path for a file without one.
+#/
+export fn unit_key(path : string, text : string) -> string {
+    var header : string = kqtc.lsp.analysis.header_of(text)
+    if header.len() == 0 {
+        return path
+    }
+    return kqtc.driver.dir_name(path) + "\n" + header
+}
+
+/#
+A unit: the analyses of its documents, and the answers from them. The analysis of a
+document closed is kept: opened again on the same text, it is taken at once (`reuse`).
+#/
+export class Unit {
+    var key : string
+    var context : UnitContext
+    /# The last analysis of each open document, and the last one that went to its end (kept when it closes). #/
+    var analyses : map<string, kqtc.lsp.analysis.Analysis>
+    var complete_analyses : map<string, kqtc.lsp.analysis.Analysis>
+    /# The texts of the open documents the last analysis read, by path. #/
+    var open : map<string, string>
+    /# The roots of the workspace of each document (`workspace_roots`), by URI. #/
+    var workspace_roots : map<string, array<string>>
+    /# The directories the imports of a document are searched in. #/
+    var lib_dirs : LibDirs
+    /#
+     In an actor: the references in the other units of the workspace are searched by
+     other actors -- `answer` gives the unit's own and leaves the search to make in `plan`
+     (encoded: the declaration's key, the units and their first file, the module's
+     object), "" when there is none.
+    #/
+    var fan_out : bool
+    var plan : string
+    /# Whether the last `analyse` took the unit's analysis (`reuse`) rather than analysing the unit again. #/
+    var reused : bool
+
+    fn init(key : string, context : UnitContext) var {
+        self.key = key
+        self.context = context
+        self.analyses = {}
+        self.complete_analyses = {}
+        self.open = {}
+        self.workspace_roots = {}
+        self.lib_dirs = LibDirs()
+        self.reused = false
+        self.fan_out = false
+        self.plan = ""
+    }
+
+    /#
+     Analyse the document `uri` at `version` with the text `text`, the open documents'
+     texts `open` (by path) read for the other files of the unit; its diagnostics to
+     publish, encoded, "" for none.
+    #/
+    fn analyse(uri : string, version : int64, text : string, open : map<string, string>) var -> string {
+        self.open = open
+        var reused : string = self.reuse(uri, version, text, open)
+        self.reused = reused.len() > 0
+        if self.reused {
+            return reused
+        }
+        var a : kqtc.lsp.analysis.Analysis = kqtc.lsp.analysis.analyse_document(uri, version, text, kqtc.lsp.workspace.path_of(uri), self.imports_for(uri), open)
+        return self.accept(a)
+    }
+
+    /#
+     Keep the analysis `a` of its document and give its diagnostics to publish, encoded;
+     "" when the unit has a newer one.
+    #/
+    fn accept(a : kqtc.lsp.analysis.Analysis) var -> string {
+        if a.uri in self.analyses and self.analyses[a.uri].version > a.version {
+            return ""
+        }
+        self.analyses[a.uri] = a
+        if a.complete {
+            self.complete_analyses[a.uri] = a
+        }
+        return encoding.json.stringify(kqtc.lsp.unit.to_documents(a, kqtc.lsp.features.diagnostics_notification(a, self.context.position_encoding)))
+    }
+
+    /#
+     The document `uri` of a unit an analysis of the unit covers, on the same text --
+     each file as it is open, or on disk --: that analysis, seen from this document, kept
+     at once (`view_of`); its diagnostics, or "" when there was none. Opening one file
+     of a program after another then costs nothing: the whole unit is analysed once, not
+     once per file; nor does opening again a file closed. `open`: the open documents'
+     texts, by path.
+    #/
+    fn reuse(uri : string, version : int64, text : string, open : map<string, string>) var -> string {
+        self.open = open
+        var unit : kqtc.lsp.analysis.UnitText = kqtc.lsp.analysis.unit_text(kqtc.lsp.workspace.path_of(uri), text, self.open)
+        if unit.document < 0 {
+            return ""
+        }
+        for var other in self.complete_analyses.keys() {
+            var a : kqtc.lsp.analysis.Analysis = self.complete_analyses[other]
+            if a.in_unit() and a.text == unit.text {
+                // The bodies of this file, added to the unit's analysis once (`add_bodies`).
+                if not a.bodies_files.contains(unit.document) {
+                    kqtc.lsp.analysis.add_bodies(a, unit.document)
+                    self.complete_analyses[other] = a
+                    if other in self.analyses and self.analyses[other].version == a.version {
+                        self.analyses[other] = a
+                    }
+                }
+                // The names of the unit, built once here for every file of it.
+                _ = a.names_in_order()
+                return self.accept(kqtc.lsp.analysis.view_of(a, uri, version, unit.document, text))
+            }
+        }
+        return ""
+    }
+
+    /# Whether the document `uri` has been analysed. #/
+    fn has_analysis(uri : string) -> bool {
+        return uri in self.analyses
+    }
+
+    /# The version of the last analysis of the document `uri` (`has_analysis` first). #/
+    fn version_of(uri : string) -> int64 {
+        return self.analyses[uri].version
+    }
+
+    /#
+     The analysis the services of the document `uri` answer from: the last one when it
+     went to its end, else the last one that did (`has_analysis` first).
+    #/
+    fn analysis_for(uri : string) -> kqtc.lsp.analysis.Analysis {
+        var last : kqtc.lsp.analysis.Analysis = self.analyses[uri]
+        if not last.complete and uri in self.complete_analyses {
+            return self.complete_analyses[uri]
+        }
+        return last
+    }
+
+    /#
+     The document `uri` closed: its last analysis dropped; the last complete one kept when
+     it covers the unit, for `reuse`.
+    #/
+    fn close(uri : string) var {
+        if uri in self.analyses {
+            _ = self.analyses.remove(uri)
+        }
+        if uri in self.complete_analyses and not self.complete_analyses[uri].in_unit() {
+            _ = self.complete_analyses.remove(uri)
+        }
+    }
+
+    /#
+     The analysis of the document `uri` (`analysis_for`) with the bodies of every file of
+     its unit (`all_bodies`), kept: what references and renaming look through.
+    #/
+    fn _whole_unit(uri : string) var -> kqtc.lsp.analysis.Analysis {
+        var a : kqtc.lsp.analysis.Analysis = self.analysis_for(uri)
+        kqtc.lsp.analysis.all_bodies(a)
+        if self.analyses[uri].version == a.version and self.analyses[uri].complete == a.complete {
+            self.analyses[uri] = a
+        }
+        if a.complete {
+            self.complete_analyses[uri] = a
+        }
+        return a
+    }
+
+    /#
+     Where the imports of the document `uri` are searched: the libraries its project
+     built (`package_lib_dirs`), then the server's. The documentation of those libraries
+     is read from there too.
+    #/
+    fn imports_for(uri : string) var -> kqtc.frontend.modules.ImportOptions {
+        var imports : kqtc.frontend.modules.ImportOptions = clone self.context.imports
+        imports.policies = self.lib_dirs.policies(kqtc.lsp.workspace.path_of(uri))
+        var own : array<string> = self.lib_dirs.of(kqtc.lsp.workspace.path_of(uri))
+        if own.len() == 0 {
+            return imports
+        }
+        imports = kqtc.lsp.workspace.with_libraries(imports, own)
+        for var d in own {
+            if not self.context.libraries.lib_dirs.contains(d) {
+                self.context.libraries.lib_dirs.append(d)
+            }
+        }
+        return imports
+    }
+
+    /# Where the sources of the declarations the document `uri` imports are: the libraries', then its workspace's. #/
+    fn _sources(uri : string) var -> array<string> {
+        if not self.workspace_roots.contains(uri) {
+            var roots : array<string> = []
+            try {
+                roots = kqtc.lsp.workspace.workspace_roots(kqtc.lsp.workspace.path_of(uri))
+            } catch (e : root.Exception) {
+                roots = []
+            }
+            self.workspace_roots[uri] = roots
+        }
+        var out : array<string> = []
+        out.extend(self.context.library_sources)
+        out.extend(self.workspace_roots[uri])
+        return out
+    }
+
+    /# The character index, in the text of the analysis `a`, of the `position` of the parameters `params`. #/
+    fn _offset(a : kqtc.lsp.analysis.Analysis, params : encoding.json.JsonValue) -> int32 {
+        var pos : encoding.json.JsonValue = params.get("position")
+        // In a unit, the document is a part of the text.
+        return a.offset_at(a.text_line(cast<int32>(pos.get("line").as_int())), cast<int32>(pos.get("character").as_int()), self.context.position_encoding)
+    }
+
+    /#
+     The references of the declaration of key `key` (`key_to_json`) in the unit, from its
+     analysis with the bodies of every file (`search` of another unit's request): their
+     locations, encoded; none when the unit has no analysis.
+    #/
+    fn search(key : string) var -> string {
+        for var uri in self.analyses.keys() {
+            var w : kqtc.lsp.analysis.Analysis = self._whole_unit(uri)
+            return encoding.json.stringify(kqtc.lsp.features.references_in_analysis(w, kqtc.lsp.features.key_from_json(key), self.context.position_encoding))
+        }
+        return "[]"
+    }
+
+    /#
+     The response to the request `method` (`id`) with its parameters `params`, encoded:
+     a request answered from the analysis of its document (`needs_analysis`), or one of the
+     test requests `nxlsp/analysis` and `nxlsp/nodeAt`. A failure is answered `InternalError`.
+    #/
+    fn answer(id : encoding.json.JsonValue, method : string, params : encoding.json.JsonValue) var -> string {
+        self.plan = ""
+        var response : encoding.json.JsonValue = encoding.json.json_null()
+        try {
+            response = self._answer(id, method, params)
+        } catch (e : root.Exception) {
+            response = kqtc.lsp.rpc.error(id, kqtc.lsp.rpc.INTERNAL_ERROR, method + ": " + e.what())
+        }
+        return encoding.json.stringify(response)
+    }
+
+    fn _answer(id : encoding.json.JsonValue, method : string, params : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var uri : string = kqtc.lsp.unit.text_document_uri(params)
+        var e : enum kqtc.lsp.workspace.PositionEncoding = self.context.position_encoding
+        if method == "textDocument/prepareRename" or method == "textDocument/rename" {
+            if not self.has_analysis(uri) {
+                return kqtc.lsp.rpc.error(id, kqtc.lsp.rpc.REQUEST_FAILED, "The document is not open")
+            }
+            var a : kqtc.lsp.analysis.Analysis = self._whole_unit(uri)
+            var target : kqtc.lsp.features.RenameTarget = kqtc.lsp.features.rename_target(a, self._offset(a, params))
+            if target.refusal.len() > 0 {
+                return kqtc.lsp.rpc.error(id, kqtc.lsp.rpc.REQUEST_FAILED, target.refusal)
+            }
+            if method == "textDocument/prepareRename" {
+                return kqtc.lsp.rpc.response(id, kqtc.lsp.unit.to_documents(a, kqtc.lsp.features.prepare_rename(a, target, e)))
+            }
+            var new_name : string = params.get("newName").as_string()
+            if target.alias_token >= 0 {
+                var refused : string = kqtc.lsp.features.name_refusal(a, target.alias.alias, new_name)
+                if refused.len() > 0 {
+                    return kqtc.lsp.rpc.error(id, kqtc.lsp.rpc.REQUEST_FAILED, refused)
+                }
+                return kqtc.lsp.rpc.response(id, kqtc.lsp.unit.edit_to_files(a, kqtc.lsp.features.alias_rename_edit(a, target.alias, new_name, e)))
+            }
+            var refusal : string = kqtc.lsp.features.new_name_refusal(a, target.declaration, new_name)
+            if refusal.len() > 0 {
+                return kqtc.lsp.rpc.error(id, kqtc.lsp.rpc.REQUEST_FAILED, refusal)
+            }
+            return kqtc.lsp.rpc.response(id, kqtc.lsp.unit.edit_to_files(a, kqtc.lsp.features.rename_edit(a, target.declaration, new_name, e)))
+        }
+        var result : encoding.json.JsonValue = encoding.json.json_null()
+        if not self.has_analysis(uri) {
+            return kqtc.lsp.rpc.response(id, result)
+        }
+        if method == "nxlsp/analysis" {
+            // For the tests: what the last analysis of an open document holds.
+            var last : kqtc.lsp.analysis.Analysis = self.analyses[uri]
+            result = encoding.json.json_object()
+            result.set("version", encoding.json.json_int(last.version))
+            result.set("complete", encoding.json.json_bool(last.complete))
+            result.set("failure", encoding.json.json_string(last.failure))
+            result.set("errors", encoding.json.json_int(cast<int64>(last.error_count())))
+            result.set("diagnostics", encoding.json.json_int(cast<int64>(last.diagnostics.len())))
+            result.set("declarations", encoding.json.json_int(cast<int64>(last.declaration_count())))
+            return kqtc.lsp.rpc.response(id, result)
+        }
+        if method == "textDocument/references" {
+            var w : kqtc.lsp.analysis.Analysis = self._whole_unit(uri)
+            var include : bool = false
+            if params.has("context") and params.get("context").is_object() and params.get("context").has("includeDeclaration") {
+                include = params.get("context").get("includeDeclaration").as_bool()
+            }
+            result = kqtc.lsp.unit.to_documents(w, kqtc.lsp.features.references(w, self._offset(w, params), e, include))
+            // And in the other units of the workspace.
+            var name : int32 = w.name_node_at(self._offset(w, params))
+            var d : int32 = -1
+            if name >= 0 {
+                d = kqtc.lsp.features.named_declaration(w, name)
+            }
+            if d >= 0 and not result.is_null() {
+                _ = self._sources(uri)
+                if self.fan_out {
+                    // Searched by others (`search`): the plan given with the answer.
+                    var s : kqtc.lsp.features.WorkspaceSearch = kqtc.lsp.features.workspace_search(w, d, self.workspace_roots[uri], self.context.imports, self.open)
+                    if s.files.len() > 0 {
+                        var plan : encoding.json.JsonValue = encoding.json.json_object()
+                        plan.set("key", encoding.json.json_string(kqtc.lsp.features.key_to_json(s.key)))
+                        var units : encoding.json.JsonValue = encoding.json.json_array()
+                        var files : encoding.json.JsonValue = encoding.json.json_array()
+                        var i : int32 = 0
+                        while i < s.files.len() {
+                            units.push(encoding.json.json_string(s.unit_keys[i]))
+                            files.push(encoding.json.json_string(s.files[i]))
+                            i = i + 1
+                        }
+                        plan.set("units", units)
+                        plan.set("files", files)
+                        plan.set("fresh", encoding.json.json_string(s.fresh))
+                        plan.set("module", encoding.json.json_string(s.building_module))
+                        self.plan = encoding.json.stringify(plan)
+                    }
+                } else {
+                    var others : encoding.json.JsonValue = kqtc.lsp.features.workspace_references(w, d, self.workspace_roots[uri], self.context.imports, self.open, e)
+                    result = kqtc.lsp.unit.merged_locations(result, others)
+                }
+            }
+            return kqtc.lsp.rpc.response(id, result)
+        }
+        var a : kqtc.lsp.analysis.Analysis = self.analysis_for(uri)
+        if method == "textDocument/hover" {
+            result = kqtc.lsp.unit.to_documents(a, kqtc.lsp.features.hover(a, self._offset(a, params), e, self.context.libraries, self.context.docs_base_url))
+        } else if method == "textDocument/definition" {
+            result = kqtc.lsp.unit.to_documents(a, kqtc.lsp.features.definition(a, self._offset(a, params), e, self.context.libraries, self._sources(uri)))
+        } else if method == "textDocument/documentSymbol" {
+            result = kqtc.lsp.unit.to_documents(a, kqtc.lsp.features.document_symbols(a, e))
+        } else if method == "textDocument/completion" {
+            result = kqtc.lsp.features.completion(a, self._offset(a, params), self.context.libraries)
+        } else if method == "textDocument/signatureHelp" {
+            result = kqtc.lsp.features.signature_help(a, self._offset(a, params), self.context.libraries)
+        } else if method == "nxlsp/nodeAt" {
+            // For the tests: the name under a position, and the declaration the analysis gives it.
+            var offset : int32 = self._offset(a, params)
+            var n : int32 = a.name_node_at(offset)
+            if n >= 0 {
+                result = encoding.json.json_object()
+                result.set("name", encoding.json.json_string(a.tree.texts[n]))
+                result.set("line", encoding.json.json_int(cast<int64>(a.tree.lines[n] - 1)))
+                result.set("character", encoding.json.json_int(cast<int64>(a.name_column_of(n))))
+                var dn : int32 = a.declaration_of(n)
+                if dn >= 0 {
+                    result.set("declaration", encoding.json.json_string(a.sema.name_of(dn)))
+                    result.set("declarationLine", encoding.json.json_int(cast<int64>(a.tree.lines[dn] - 1)))
+                }
+            }
+        } else {
+            return kqtc.lsp.rpc.error(id, kqtc.lsp.rpc.METHOD_NOT_FOUND, "unknown method " + method)
+        }
+        return kqtc.lsp.rpc.response(id, result)
+    }
+}
+
+/#
+Whether the request `method` is answered by the unit of its document, from its
+analysis (`Unit.answer`).
+#/
+export fn needs_analysis(method : string) -> bool {
+    return method == "textDocument/hover" or method == "textDocument/definition" or
+           method == "textDocument/references" or method == "textDocument/documentSymbol" or
+           method == "textDocument/prepareRename" or method == "textDocument/rename" or
+           method == "textDocument/completion" or method == "textDocument/signatureHelp"
+}
+
+/#
+Whether the request `method` edits or moves by positions, so that it is answered from the
+analysis of the document as it is now: an older analysis would give the lines of an older
+text. Hover, completion and signature help, asked while typing, take the last analysis
+instead of waiting.
+#/
+export fn needs_current_analysis(method : string) -> bool {
+    return method == "textDocument/definition" or method == "textDocument/references" or
+           method == "textDocument/prepareRename" or method == "textDocument/rename"
+}
+
+/# The `textDocument.uri` of the parameters `params`, "" when they have none. #/
+export fn text_document_uri(params : encoding.json.JsonValue) -> string {
+    if params.has("textDocument") and params.get("textDocument").is_object() and params.get("textDocument").has("uri") {
+        return params.get("textDocument").get("uri").as_string()
+    }
+    return ""
+}
+
+/#
+The answer `v` of the services (their positions are in the text of the analysis)
+as the documents see it: for a document analysed alone, `v` itself; for one of
+a unit, every location of the text carried to the file it is in -- its URI and
+its own lines --, and every range without a URI (a hover, a symbol, a
+diagnostic) kept only when it is in the document, then carried to its lines.
+#/
+export fn to_documents(a : kqtc.lsp.analysis.Analysis, v : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    if not a.in_unit() {
+        return v
+    }
+    return kqtc.lsp.unit._carried(a, v)
+}
+
+/# Whether `v` is a range without a URI in another file than the document's: left out. #/
+fn _dropped(a : kqtc.lsp.analysis.Analysis, v : encoding.json.JsonValue) -> bool {
+    if not v.is_object() or not v.has("range") or not v.get("range").is_object() or v.has("uri") {
+        return false
+    }
+    return a.file_of_line(cast<int32>(v.get("range").get("start").get("line").as_int())) != a.document
+}
+
+/# `v` carried to the files of the unit. #/
+fn _carried(a : kqtc.lsp.analysis.Analysis, v : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    if v.is_array() {
+        var out : encoding.json.JsonValue = encoding.json.json_array()
+        var i : int32 = 0
+        while i < v.len() {
+            if not kqtc.lsp.unit._dropped(a, v.at(i)) {
+                out.push(kqtc.lsp.unit._carried(a, v.at(i)))
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if not v.is_object() {
+        return v
+    }
+    var file : int32 = a.document
+    var located : bool = v.has("range") and v.get("range").is_object()
+    if located {
+        file = a.file_of_line(cast<int32>(v.get("range").get("start").get("line").as_int()))
+        if v.has("uri") and v.get("uri").as_string() != a.uri {
+            // A location of another file: a library's source.
+            return v
+        }
+        if file < 0 {
+            return v
+        }
+    }
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    for var key in v.keys() {
+        var value : encoding.json.JsonValue = v.get(key)
+        if located and (key == "range" or key == "selectionRange") {
+            out.set(key, kqtc.lsp.unit._shifted(value, a.unit_starts[file]))
+        } else if located and key == "uri" {
+            out.set(key, encoding.json.json_string(a.unit_uris[file]))
+        } else {
+            out.set(key, kqtc.lsp.unit._carried(a, value))
+        }
+    }
+    return out
+}
+
+/# The range `r` with its lines `by` lower. #/
+fn _shifted(r : encoding.json.JsonValue, by : int32) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    for var end in ["start", "end"] {
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("line", encoding.json.json_int(r.get(end).get("line").as_int() - cast<int64>(by)))
+        p.set("character", r.get(end).get("character"))
+        out.set(end, p)
+    }
+    return out
+}
+
+/# The workspace edit `edit` (its edits on the text of the analysis) as edits of the files of the unit, by their URI. #/
+export fn edit_to_files(a : kqtc.lsp.analysis.Analysis, edit : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    if not a.in_unit() {
+        return edit
+    }
+    var edits : encoding.json.JsonValue = edit.get("changes").get(a.uri)
+    var changes : encoding.json.JsonValue = encoding.json.json_object()
+    var i : int32 = 0
+    while i < edits.len() {
+        var e : encoding.json.JsonValue = edits.at(i)
+        var file : int32 = a.file_of_line(cast<int32>(e.get("range").get("start").get("line").as_int()))
+        if file >= 0 {
+            var moved : encoding.json.JsonValue = encoding.json.json_object()
+            moved.set("range", kqtc.lsp.unit._shifted(e.get("range"), a.unit_starts[file]))
+            moved.set("newText", e.get("newText"))
+            var uri : string = a.unit_uris[file]
+            if not changes.has(uri) {
+                changes.set(uri, encoding.json.json_array())
+            }
+            var list : encoding.json.JsonValue = changes.get(uri)
+            list.push(moved)
+            changes.set(uri, list)
+        }
+        i = i + 1
+    }
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("changes", changes)
+    return out
+}
+
+/# The locations of `first` then those of `more` it does not hold. #/
+export fn merged_locations(first : encoding.json.JsonValue, more : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = encoding.json.json_array()
+    var seen : map<string, bool> = {}
+    for var list in [first, more] {
+        var i : int32 = 0
+        while i < list.len() {
+            var l : encoding.json.JsonValue = list.at(i)
+            var start : encoding.json.JsonValue = l.get("range").get("start")
+            var line : int64 = start.get("line").as_int()
+            var character : int64 = start.get("character").as_int()
+            var key : string = l.get("uri").as_string() + ":{line}:{character}"
+            if not seen.contains(key) {
+                seen[key] = true
+                out.push(l)
+            }
+            i = i + 1
+        }
+    }
+    return out
+}

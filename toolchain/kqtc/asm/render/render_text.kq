@@ -1,0 +1,1523 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.asm.render: the text: functions, blocks and instructions (a piece of `Renderer`, `partial class`).
+module kqtc.asm.render
+
+import math
+import encoding.binary
+import kqtc.format.types
+import kqtc.format.strings
+import kqtc.format.sections
+import kqtc.format.natives
+import kqtc.format.opcode
+import kqtc.format.rtti
+import kqtc.format.object_file
+import kqtc.format.object_relocation
+import kqtc.format.headers
+import kqtc.asm.analyzer
+import kqtc.asm.lexer
+import kqtc.linker.loader
+import kqtc.format.artifact
+import fs
+
+partial class Renderer {
+
+    // ----- text -----
+
+    fn _text() var {
+        self._line(".text")
+        var i : int32 = 0
+        while i < self.v.functions.len() {
+            self._function(i)
+            i = i + 1
+        }
+    }
+
+    fn _function(index : int32) var {
+        self.f = self.v.functions[index]
+        self.fi = index
+        var f : kqtc.format.rtti.Func = self.f
+        self.named = []
+        self.labels = {}
+        self.temp_types = {}
+        var params : array<string> = []
+        var i : int32 = 0
+        while i < f.params.len() {
+            var p : kqtc.format.rtti.Param = f.params[i]
+            var pname : string = self.v.pool.get(p.name_idx)
+            params.append(kqtc.asm.render.type_named(pname) + " : " + self._tn(p.type_id))
+            self.named.append(Named(pname, cast<int32>(p.slot), p.type_id, f.start, f.end))
+            i = i + 1
+        }
+        var head : string = "    .fn " + kqtc.asm.render.named(self.v.fn_name(index)) + "(" + params.join(", ") + ")"
+        if f.return_type_id != T_NONE {
+            head = head + " -> " + self._tn(f.return_type_id)
+        }
+        var fname : string = self.v.fn_name(index)
+        if self.v.handles.contains(fname) {
+            // the signals the method receives (the block `RCVR`)
+            var said : array<string> = []
+            for var h in self.v.handles[fname] {
+                var colon : int32 = h.find(":")
+                said.append(self._tn(cast<uint32>(h.substring(0, colon).parse_uint64())) + "." + kqtc.asm.render.named(h.substring(colon + 1, h.len())))
+            }
+            head = head + " handles " + said.join(", ")
+        }
+        self._line("")
+        self._line(head)
+        // in slot order, as the assembler allocates them
+        var order : array<int32> = []
+        i = 0
+        while i < f.locals.len() {
+            order.append(i)
+            i = i + 1
+        }
+        _sort_locals(order, f.locals)
+        // The locals of a block (a live range inside the function's) in their `.block`, so
+        // that the assembler gives them their slots again; flat when the ranges do
+        // not nest. `starts` and `ends` are the ranges written: two ranges that cross (a
+        // composite read by the instruction that writes the next one, `mov $c15, [$c14.1]`)
+        // nest once the later one starts with the earlier.
+        var starts : array<uint32> = []
+        var ends : array<uint32> = []
+        for var l in f.locals {
+            starts.append(l.block_start)
+            ends.append(l.block_end)
+        }
+        var sizes : array<int32> = []
+        for var lc in f.locals {
+            sizes.append(self.v.slots_of(lc.type_id))
+        }
+        var blocks : array<array<uint32>> = kqtc.asm.render._blocks_of(f, order, starts, ends, sizes)
+        for var at in order {
+            var l : kqtc.format.rtti.Local = f.locals[at]
+            self.named.append(Named(self.v.pool.get(l.name_idx), cast<int32>(l.slot), l.type_id, starts[at], ends[at]))
+        }
+        var top : array<int32> = []
+        for var at in order {
+            if blocks.len() == 0 or (starts[at] <= f.start and ends[at] >= f.end) {
+                top.append(at)
+            }
+        }
+        // the slot the assembler gives the next local without `at`: after the parameters, then
+        // after the highest local so far, back to the block's start when it closes
+        var next : int32 = 0
+        for var p in f.params {
+            var pe : int32 = cast<int32>(p.slot) + self.v.slots_of(p.type_id)
+            if pe > next {
+                next = pe
+            }
+        }
+        if top.len() > 0 {
+            self._line("    .local")
+            for var at in top {
+                self._line("        " + self._local_line(f.locals[at], next))
+                next = self._after_local(f.locals[at], next)
+            }
+        }
+        var saved : array<int32> = []
+        self._line("    .frame {f.frame_size}")
+        self._line("    .text")
+        self._collect_labels()
+        var open : array<array<uint32>> = []
+        var next_block : int32 = 0
+        var w : int32 = cast<int32>(f.start)
+        while w < cast<int32>(f.end) {
+            var word : uint32 = cast<uint32>(w)
+            while open.len() > 0 and open[open.len() - 1][1] <= word {
+                self._line(kqtc.asm.render._indent(open.len()) + ".end")
+                _ = open.pop()
+                next = saved.pop()
+            }
+            while next_block < blocks.len() and blocks[next_block][0] == word {
+                var b : array<uint32> = blocks[next_block]
+                open.append(b)
+                saved.append(next)
+                var pad : string = kqtc.asm.render._indent(open.len())
+                self._line(pad + ".block b{b[0]}")
+                self._line(pad + ".local")
+                for var at in order {
+                    var l : kqtc.format.rtti.Local = f.locals[at]
+                    if starts[at] == b[0] and ends[at] == b[1] {
+                        self._line(pad + "    " + self._local_line(l, next))
+                        next = self._after_local(l, next)
+                    }
+                }
+                self._line(pad + ".text")
+                next_block = next_block + 1
+            }
+            if self.labels.contains(word) {
+                self._line("    " + self.labels[word] + ":")
+            }
+            self._mark(word)
+            w = w + self._instruction(w)
+        }
+        while open.len() > 0 {
+            self._line(kqtc.asm.render._indent(open.len()) + ".end")
+            _ = open.pop()
+        }
+        // a label after the last word: the target of a jump that cannot run, past a body that
+        // ends on every path (spec 6.6 rule 3)
+        if self.labels.contains(f.end) {
+            self._line("    " + self.labels[f.end] + ":")
+        }
+        self._line("    .end")
+    }
+
+    /# `name : type`, with `at r<k>` when the compiler placed the local elsewhere than the
+       assembler would (`next`): after a temporary still in use. #/
+    fn _local_line(l : kqtc.format.rtti.Local, next : int32) -> string {
+        var text : string = kqtc.asm.render.type_named(self.v.pool.get(l.name_idx)) + " : " + self._tn(l.type_id)
+        if cast<int32>(l.slot) != next {
+            text = text + " at r{l.slot}"
+        }
+        return text
+    }
+
+    /# The assembler's next slot after the local `l`. #/
+    fn _after_local(l : kqtc.format.rtti.Local, next : int32) -> int32 {
+        var e : int32 = cast<int32>(l.slot) + self.v.slots_of(l.type_id)
+        return e > next ? e : next
+    }
+
+    /# The source mark of `word`, when it differs from the last one written. #/
+    fn _mark(word : uint32) var {
+        if not self.marks.contains(word) or self.marks[word] == self.last_mark {
+            return
+        }
+        self.last_mark = self.marks[word]
+        var parts : array<string> = self.last_mark.split("\n")
+        var i : int32 = 0
+        while i < parts.len() {
+            self._line("        " + parts[i])
+            i = i + 1
+        }
+    }
+
+    fn _label(word : uint32) var -> string {
+        if not self.labels.contains(word) {
+            self.labels[word] = "L{word}"
+        }
+        return self.labels[word]
+    }
+
+    /# The jump targets and the try regions' words get a label. #/
+    fn _collect_labels() var {
+        var i : int32 = 0
+        while i < self.f.tries.len() {
+            var t : kqtc.format.rtti.Try = self.f.tries[i]
+            _ = self._label(t.handler)
+            if t.finally_at != kqtc.format.rtti.NO_FINALLY {
+                _ = self._label(t.finally_at)
+            }
+            i = i + 1
+        }
+        var w : int32 = cast<int32>(self.f.start)
+        while w < cast<int32>(self.f.end) {
+            var word : uint32 = self.v.words[w]
+            var op : uint8 = kqtc.format.opcode.word_op(word)
+            var ops : string = self.operand_specs[cast<int32>(op)]
+            var form : enum kqtc.format.opcode.Form = self.forms[cast<int32>(op)]
+            if ops.ends_with("J") {
+                var off : int32 = 0
+                if form == kqtc.format.opcode.Form.ASBX {
+                    off = kqtc.format.opcode.word_sbx(word)
+                } else {
+                    off = kqtc.format.opcode.word_k(word)
+                }
+                _ = self._label(cast<uint32>(w + 1 + off))
+            }
+            w = w + self._width(op)
+        }
+    }
+
+    /# The words an instruction takes: 2 for the ones with an extension word. #/
+    fn _width(op : uint8) -> int32 {
+        var n : string = self.typed_names[cast<int32>(op)]
+        if n == "CALLN" or n == "GETFX" or n == "SETFX" or n == "SGETFX" or n == "SSETFX" or n == "AGETRANGE" or n == "ASETRANGE" or n == "SSLICE" or n == "MGET" or kqtc.asm.render._wide_k(n) {
+            return 2
+        }
+        return 1
+    }
+
+    /# The name of slot `k` at word `w`: a parameter, a live local, or `r<k>`. #/
+    fn _slot(k : int32, w : int32) -> string {
+        var i : int32 = 0
+        while i < self.named.len() {
+            var n : Named = self.named[i]
+            if n.slot == k and cast<uint32>(w) >= n.start and cast<uint32>(w) < n.end {
+                return kqtc.asm.render.type_named(n.name)
+            }
+            i = i + 1
+        }
+        return "r{k}"
+    }
+
+    /# The type of slot `k` at word `w` as the assembler would know it; 255 when it would not. #/
+    fn _slot_type(k : int32, w : int32) -> uint32 {
+        var i : int32 = 0
+        while i < self.named.len() {
+            var n : Named = self.named[i]
+            if n.slot == k and cast<uint32>(w) >= n.start and cast<uint32>(w) < n.end {
+                return n.type_id
+            }
+            i = i + 1
+        }
+        if self.temp_types.contains(k) {
+            return self.temp_types[k]
+        }
+        return T_NONE
+    }
+
+    fn _is_named(k : int32, w : int32) -> bool {
+        var i : int32 = 0
+        while i < self.named.len() {
+            var n : Named = self.named[i]
+            if n.slot == k and cast<uint32>(w) >= n.start and cast<uint32>(w) < n.end {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /#
+    A written slot, said after the instruction's sources: the assembler reads them first (a
+    `(T) r3` there retypes `r3` before `str_cat (string) r3, r3, r4` writes it), so the
+    listing does too -- a mark here, `_dest_now` once `_render` is done.
+    #/
+    fn _dest(k : int32, w : int32, type_id : uint32, inferred : uint32) var -> string {
+        self.pending = [cast<int64>(k), cast<int64>(w), cast<int64>(type_id), cast<int64>(inferred)]
+        return DEST_MARK
+    }
+
+    /# A written slot: the name, with a modifier when the assembler could not type the temporary as `type_id`. #/
+    fn _dest_now(k : int32, w : int32, type_id : uint32, inferred : uint32) var -> string {
+        if self._is_named(k, w) {
+            return self._named_with(k, w, type_id != T_NONE ? type_id : inferred)
+        }
+        var known : uint32 = T_NONE
+        if self.temp_types.contains(k) {
+            known = self.temp_types[k]
+        }
+        var want : uint32 = type_id
+        if want == T_NONE {
+            want = inferred
+        }
+        if want == T_NONE {
+            // a result the listing cannot type (a native, an external function, `callr`): the
+            // assembler keeps the temporary's type, and so does the listing
+            return "r{k}"
+        }
+        self.temp_types[k] = want
+        if known != T_NONE {
+            // the assembler keeps a temporary's type when the write is of its class, so two
+            // types of objects (an array of strings, then of ints) are said: what it infers
+            // next (an element's type) comes from the type it holds
+            var kr : uint32 = self.v.root(known)
+            var wr : uint32 = self.v.root(want)
+            // a pointer of the table keeps what it points to (its fields are named through it):
+            // said, where a bare `ptr` held the temporary before
+            var to_pointer : bool = wr >= 0x100 and self.v.type_kind(wr) == cast<uint8>(kqtc.format.types.TypeKind.POINTER)
+            if _same_type(self.v, known, want) and (kr == wr or ((kr < 0x100 or wr < 0x100) and not to_pointer)) {
+                return "r{k}"
+            }
+            return "(" + self._mod(want) + ") r{k}"
+        }
+        if inferred != T_NONE and inferred == want {
+            return "r{k}"
+        }
+        return "(" + self._mod(want) + ") r{k}"
+    }
+
+    /#
+    A parameter or a local, with `(T)` when the instruction writes or reads it as a type of
+    another class than its own (an int64 result kept in an int32 local before its `cast`, an
+    int32 compared with an int64), so that the listing reassembles. The VM's slots
+    take it; the assembler's check needs it said.
+    #/
+    fn _named_with(k : int32, w : int32, as_type : uint32) -> string {
+        var own : uint32 = self._slot_type(k, w)
+        if as_type == T_NONE or own == T_NONE or kqtc.asm.render._same_class(self.v, own, as_type) {
+            return self._slot(k, w)
+        }
+        return "(" + self._mod(as_type) + ") " + self._slot(k, w)
+    }
+
+    /# The type of a `(T)` modifier: a pointer type is written `ptr` (its `ptr<T>` is a type expression). #/
+    fn _mod(t : uint32) -> string {
+        if t >= 0x100 and self.v.type_kind(t) == cast<uint8>(kqtc.format.types.TypeKind.POINTER) {
+            // a pointer type of the table by its name, which keeps the type it points to (its
+            // fields are named through it, guide 15.2); one written in place has none
+            var at : int32 = self.v.types.find(t)
+            if at < 0 or self.v.types.types[at].name.starts_with("inline<") {
+                return "ptr"
+            }
+        }
+        return self._tn(t)
+    }
+
+    /# A read slot: the name, with a modifier when the temporary has no type yet, or a type the
+       instruction does not take (an int32 temporary read by an int64 add: `(int64) r3`). #/
+    fn _src(k : int32, w : int32, want : uint32) var -> string {
+        if self._is_named(k, w) {
+            return self._named_with(k, w, want)
+        }
+        if self.temp_types.contains(k) {
+            var have : uint32 = self.temp_types[k]
+            if want != T_NONE and not _same_type(self.v, have, want) {
+                self.temp_types[k] = want
+                return "(" + self._mod(want) + ") r{k}"
+            }
+            return self._slot(k, w)
+        }
+        var t : uint32 = want
+        if t == T_NONE {
+            t = 3
+        }
+        self.temp_types[k] = t
+        return "(" + self._tn(t) + ") r{k}"
+    }
+
+    /#
+    The type a compare of references or strings (`EQR`, `NER`, `JEQR`, `JNER`) reads its
+    operands as: `at`, the first one's, unless it is a number a temporary held before (an
+    external call's result keeps its older type in the listing) -- then the other operand's
+    (slot `other`) when it is a reference or a string, else an address.
+    #/
+    fn _reference_compared(at : uint32, other : int32, w : int32) -> uint32 {
+        var va : int32 = self.v.value_class(self.v.root(at))
+        if va in 1..=3 {
+            var bt : uint32 = self._slot_type(other, w)
+            var vb : int32 = self.v.value_class(self.v.root(bt))
+            return bt != T_NONE and not (vb in 1..=3) ? bt : T_ADDRESS
+        }
+        return at == T_NONE ? T_ADDRESS : at
+    }
+
+    /# The value type of the map type `m` (its `<name>_map_def` tuple), when it is held by value (a struct, a tuple, a variant); T_NONE otherwise. #/
+    fn _map_value(m : uint32) -> uint32 {
+        if m == T_NONE or m < 0x100 {
+            return T_NONE
+        }
+        var at : int32 = self.v.types.find(m)
+        if at < 0 {
+            return T_NONE
+        }
+        var d : int32 = self.v.types.find_by_name(self.v.types.types[at].name + "_map_def")
+        if d < 0 or self.v.types.types[d].elements.len() != 2 {
+            return T_NONE
+        }
+        var value : uint32 = self.v.types.types[d].elements[1]
+        var k : uint8 = self.v.type_kind(self.v.root(value))
+        if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) or k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) or k == cast<uint8>(kqtc.format.types.TypeKind.VARIANT) {
+            return value                    // as written, an alias kept (the pointer the compiler made names it so)
+        }
+        return T_NONE
+    }
+
+    /# The first pointer type of the table to `element` (T_NONE when none, or when `element` is none). #/
+    fn _pointer_to(element : uint32) -> uint32 {
+        if element == T_NONE {
+            return T_NONE
+        }
+        for var t in self.v.types.types {
+            if t.kind == cast<uint8>(kqtc.format.types.TypeKind.POINTER) and t.element_type_id == element and not t.name.starts_with("inline<") {
+                return t.type_id
+            }
+        }
+        return T_NONE
+    }
+
+    /# The element type of an array type (T_NONE for anything else). #/
+    fn _elem_of(array_type : uint32) -> uint32 {
+        var at : int32 = self.v.types.find(array_type)
+        if at < 0 or self.v.types.types[at].kind != cast<uint8>(kqtc.format.types.TypeKind.ARRAY) {
+            return T_NONE
+        }
+        return self.v.types.types[at].element_type_id
+    }
+
+    /# The stream type `Class.method` gives (its result a `stream<T>`), `T_NONE` when none (as kqa). #/
+    fn _stream_result(target : string) -> uint32 {
+        var dot : int32 = kqtc.format.types.member_dot(target)
+        if dot <= 0 {
+            return T_NONE
+        }
+        var at : int32 = self.v.types.find_by_name(target.substring(0, dot))
+        if at < 0 {
+            return T_NONE
+        }
+        var name : string = target.substring(dot + 1, target.len())
+        var t : kqtc.format.types.TypeDef = self.v.types.types[at]
+        var i : int32 = 0
+        while i < t.methods.len() {
+            if t.methods[i].name == name {
+                var rt : uint32 = t.methods[i].return_type
+                var r : int32 = rt >= 0x100 ? self.v.types.find(rt) : -1
+                if r >= 0 and self.v.types.types[r].kind == cast<uint8>(kqtc.format.types.TypeKind.STREAM) {
+                    return rt
+                }
+                return T_NONE
+            }
+            i = i + 1
+        }
+        return T_NONE
+    }
+
+    /# The element type of a stream or a future type, `T_NONE` when the type says nothing of it (as kqa). #/
+    fn _stream_elem_of(handle_type : uint32) -> uint32 {
+        if handle_type < 0x100 {
+            return T_NONE
+        }
+        var at : int32 = self.v.types.find(handle_type)
+        if at < 0 {
+            return T_NONE
+        }
+        var kind : uint8 = self.v.types.types[at].kind
+        if kind != cast<uint8>(kqtc.format.types.TypeKind.STREAM) and kind != cast<uint8>(kqtc.format.types.TypeKind.FUTURE) {
+            return T_NONE
+        }
+        return self.v.types.types[at].element_type_id
+    }
+
+    fn _k(index : uint32) -> kqtc.format.rtti.Const {
+        if cast<int32>(index) < self.f.constants.len() {
+            return self.f.constants[cast<int32>(index)]
+        }
+        return kqtc.format.rtti.Const.of_int(T_INT32, 0)
+    }
+
+    /# The method of an actor call: its name from the relocation (an object), else the slot or function index of the `K[]` value. #/
+    fn _method_k(index : uint32) var -> string {
+        var key : string = "{self.fi}:{index}"
+        if self.v.method_k.contains(key) {
+            return kqtc.asm.render.method_target(self.v.method_k[key])
+        }
+        var c : kqtc.format.rtti.Const = self._k(index)
+        if c.int_value < 0 and (c.int_value & 0x0800_0000_0000_0000) != 0 {
+            // through an interface (bit 59): the rank in the interface whose type id the next constant holds
+            var rank : int64 = c.int_value & 0x07FF_FFFF_FFFF_FFFF
+            var methods : array<string> = []
+            if index + 1 < cast<uint32>(self.f.constants.len()) {
+                var it : uint32 = cast<uint32>(self._k(index + 1).int_value)
+                if it >= 0x100 and self.v.virtual_methods(it, methods) and rank < cast<int64>(methods.len()) {
+                    return kqtc.asm.render.method_target(kqtc.asm.render._unquoted(self._tn(it)) + "." + methods[cast<int32>(rank)])
+                }
+            }
+            return "slot{rank}"
+        }
+        if c.int_value < 0 {
+            return "slot{c.int_value & 0x7FFFFFFFFFFFFFFF}"
+        }
+        // a method that is not virtual: its function, `Class@method`
+        if self.v.fn_k.contains(key) {
+            return kqtc.asm.render.named(self.v.fn_k[key])
+        }
+        if c.int_value < cast<int64>(self.v.functions.len()) {
+            return kqtc.asm.render.named(self.v.fn_name(cast<int32>(c.int_value)))
+        }
+        return "fn{c.int_value}"
+    }
+
+    /#
+    `Type.signal` of a signal's constant pair: its rank (bits 63 and 59 set), then the id of
+    the type that declares it; `Type#<rank>` when that type's signals are not in the binary.
+    #/
+    fn _signal_k(index : uint32) var -> string {
+        var rank : int64 = self._k(index).int_value & 0x07FF_FFFF_FFFF_FFFF
+        if index + 1 >= cast<uint32>(self.f.constants.len()) {
+            return "signal#{rank}"
+        }
+        var it : uint32 = cast<uint32>(self._k(index + 1).int_value)
+        var key : string = "{self.fi}:{index}"
+        if self.v.signal_k.contains(key) {
+            // an object: the signal by its name, the rank the linker writes
+            return self._tn(it) + "." + kqtc.asm.render.named(self.v.signal_k[key])
+        }
+        var names : array<string> = []
+        if self.v.own_signals(it, names) and rank < cast<int64>(names.len()) {
+            return self._tn(it) + "." + names[cast<int32>(rank)]
+        }
+        return self._tn(it) + "#{rank}"
+    }
+
+    /#
+    `Class.method` of a linked `callm`: the class of `self` (slot `k`, the receiver) and the
+    method at `slot` of its vtable; `slot<n>` when the receiver's class is not known.
+    #/
+    fn _virtual_target(k : int32, w : int32, slot : uint32) var -> string {
+        var t : uint32 = self._slot_type(k, w)
+        while t >= 0x100 and self.v.type_kind(t) == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            t = self.v.types.types[self.v.types.find(t)].base_type_id
+        }
+        var methods : array<string> = []
+        if t < 0x100 or not self.v.virtual_methods(t, methods) or cast<int32>(slot) >= methods.len() {
+            return "slot{slot}"
+        }
+        var cls : string = self._tn(t)
+        if cls.find(".") >= 0 or cls.starts_with("`") {
+            return "slot{slot}"
+        }
+        return cls + "." + methods[cast<int32>(slot)]
+    }
+
+    fn _k_type_name(index : uint32) -> string {
+        var c : kqtc.format.rtti.Const = self._k(index)
+        if c.type_id == 6 {
+            return self._tn(cast<uint32>(c.int_value))
+        }
+        return "type{c.int_value}"
+    }
+
+    fn _global(w : uint32, index : uint32) -> string {
+        // a reserved word as a global's name (`ptr`) between backquotes
+        if self.v.global_at.contains(w) {
+            return kqtc.asm.render.type_named(self.v.global_at[w])
+        }
+        if cast<int32>(index) < self.v.globals.len() {
+            return kqtc.asm.render.type_named(self.v.globals[cast<int32>(index)].name)
+        }
+        return "global{index}"
+    }
+
+    /# Entry `index` of the current function's block of the fields table. #/
+    fn _field(index : uint32) -> kqtc.format.rtti.Field {
+        var at : int32 = cast<int32>(self.f.field_base + index)
+        if at < self.v.fields.len() {
+            return self.v.fields[at]
+        }
+        return kqtc.format.rtti.Field(0, 0, 0, T_NONE)
+    }
+
+    /#
+     The type `kqa` gives the named field `fd` by itself: its own, unless the class has it
+     from a class of another unit (an `.extern` parent, whose fields the unit does not
+     describe): the listing then writes the destination's `(T)`.
+    #/
+    fn _field_inferred(fd : kqtc.format.rtti.Field) -> uint32 {
+        var fname : string = self.v.pool.get(fd.name_idx)
+        if fname == "" or fname.starts_with("@") or not self.v.is_object or fd.owner_type_id < 0x100 {
+            return fd.type_id
+        }
+        var kind : uint8 = self.v.type_kind(fd.owner_type_id)
+        if kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+            return T_NONE                                   // `.extern Failure type`: the unit describes none of its fields
+        }
+        var class_like : bool = kind == cast<uint8>(kqtc.format.types.TypeKind.CLASS) or kind == cast<uint8>(kqtc.format.types.TypeKind.ACTOR) or kind == cast<uint8>(kqtc.format.types.TypeKind.INTERFACE) or kind == cast<uint8>(kqtc.format.types.TypeKind.ACTOR_INTERFACE)
+        if class_like and self.v.types.class_field(fd.owner_type_id, fname).len() == 0 {
+            return T_NONE
+        }
+        return fd.type_id
+    }
+
+    /#
+     The value a field is written with: for a field the linker places of a type the unit does
+     not describe, whose type `kqa` takes from the value, that type said when the slot holds
+     another of its class (`(ptr#1) chained`).
+    #/
+    fn _placed_value(fd : kqtc.format.rtti.Field, k : int32, w : int32) var -> string {
+        var text : string = self._src(k, w, fd.type_id)
+        if fd.offset == 0xFFFF_FFFF and self._field_inferred(fd) == T_NONE and fd.type_id != T_NONE and not text.starts_with("(") {
+            var have : uint32 = self._slot_type(k, w)
+            if have != T_NONE and have != fd.type_id {
+                return "(" + self._mod(fd.type_id) + ") " + text
+            }
+        }
+        return text
+    }
+
+    /# `[p.name]` for a named field of the table, `(T) [p + d]` for an access by offset. #/
+    fn _field_text(index : uint32, p : int32, w : int32) var -> string {
+        var fd : kqtc.format.rtti.Field = self._field(index)
+        var fname : string = self.v.pool.get(fd.name_idx)
+        // `@<d>`: a field the compiler reaches by its offset (a whole value at an address, a
+        // leaf of a composite), no name of the type -- written by offset
+        // a tuple's element is named by its rank in NXA (`[t.0]`): `__nx_funcobj`'s
+        // `code` and `env` too, the rank found by the offset
+        var root : uint32 = self.v.root(fd.owner_type_id)
+        if fname != "" and not fname.starts_with("@") and self.v.type_kind(root) == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) {
+            var rank : int32 = self.v.tuple_rank(root, cast<int32>(fd.offset))
+            var elements : array<uint32> = self.v.types.types[self.v.types.find(root)].elements
+            if rank >= 0 and self.v.root(elements[rank]) == self.v.root(fd.type_id) {
+                fname = "{rank}"
+            } else {
+                fname = ""                 // a leaf inside a nested element (a compare's `==0`): by offset
+            }
+        }
+        if fname.contains(".") or fname.starts_with("==") {
+            // a leaf of a nested struct (`p1.x`), a compare's leaf (`==4`): names of the
+            // compiler's, not of the type -- by offset
+            fname = ""
+        }
+        if fname != "" and not fname.starts_with("@") {
+            // `p.x` reads as one word, never a reserved one: the names go bare there
+            // a pointer to the struct reaches its fields as it is: no `(T)` inside the brackets
+            var have : uint32 = self._slot_type(p, w)
+            var hr : uint32 = self.v.root(have)
+            var pointee : uint32 = T_NONE
+            if have != T_NONE and hr >= 0x100 and self.v.type_kind(hr) == cast<uint8>(kqtc.format.types.TypeKind.POINTER) {
+                var pa : int32 = self.v.types.find(hr)
+                if pa >= 0 and not self.v.types.types[pa].name.starts_with("inline<") {
+                    pointee = self.v.root(self.v.types.types[pa].element_type_id)
+                }
+            }
+            if fd.offset == 0xFFFF_FFFF or (pointee != T_NONE and pointee == self.v.root(fd.owner_type_id) and self.v.owns_field(fd.owner_type_id, fname)) {
+                // a field the linker places (no offset to write), or one through a `ptr<T>`
+                // that T has: by its name (guide 15.2)
+                return "[" + kqtc.asm.render._unquoted(self._slot(p, w)) + "." + fname + "]"
+            }
+            // through a pointer (a slot `(ptr)`, its pointee not said) or a name the owner does not
+            // have (`x` of `nclass.p1.x`, a leaf of a nested struct): by offset
+            var through : bool = have != T_NONE and self.v.type_kind(hr) == cast<uint8>(kqtc.format.types.TypeKind.POINTER)
+            if through or not self.v.owns_field(fd.owner_type_id, fname) {
+                return "(" + self._tn(fd.type_id) + ") [" + kqtc.asm.render._unquoted(self._slot(p, w)) + " + {fd.offset}]"
+            }
+            // a temporary the listing cannot type as the field's owner (a native's result, a
+            // value kept from before): its field by offset -- `[(T) r.x]` is no NXA
+            if not self._is_named(p, w) and not self.v.has_field_of(have, fd.owner_type_id) {
+                return "(" + self._tn(fd.type_id) + ") [" + kqtc.asm.render._unquoted(self._slot(p, w)) + " + {fd.offset}]"
+            }
+            return "[" + kqtc.asm.render._unquoted(self._src(p, w, fd.owner_type_id)) + "." + fname + "]"
+        }
+        // the bytes at an offset of the slot: its type does not matter, and NXA takes no
+        // modifier inside the brackets
+        return "(" + self._tn(fd.type_id) + ") [" + kqtc.asm.render._unquoted(self._slot(p, w)) + " + {fd.offset}]"
+    }
+
+    fn _callee(w : uint32, index : uint32) -> string {
+        if self.v.fn_names.contains(cast<int32>(index)) {
+            return self.v.fn_name(cast<int32>(index))     // a copy renamed: its index says which
+        }
+        if self.v.fn_at.contains(w) {
+            return self.v.fn_at[w]
+        }
+        return self.v.fn_name(cast<int32>(index))
+    }
+
+    /# The parameter count the call's `n` says: the callee's, a function of the unit or of a
+       library beside it; 0 when not known (the word does not hold it). #/
+    fn _arity(name : string) var -> int32 {
+        if self.fn_index.contains(name) {
+            return self.v.functions[self.fn_index[name]].params.len()
+        }
+        var n : int32 = self.v.extern_function_arity(name)
+        return n >= 0 ? n : 0
+    }
+
+    /# The parameter count of `Class.method` (`self` included), 0 when not known. #/
+    fn _callm_arity(quoted : string) var -> int32 {
+        var target : string = kqtc.asm.render._unquoted(quoted)
+        var dot : int32 = kqtc.format.types.member_dot(target)
+        if dot <= 0 {
+            return 0
+        }
+        var cls : int32 = self.v.types.find_by_name(target.substring(0, dot))
+        if cls < 0 {
+            return 0
+        }
+        var n : int32 = self.v.method_arity(self.v.types.types[cls].type_id, target.substring(dot + 1, target.len()))
+        return n >= 0 ? n : 0
+    }
+
+    fn _ret_type(name : string) -> uint32 {
+        if self.fn_index.contains(name) {
+            return self.v.functions[self.fn_index[name]].return_type_id
+        }
+        return T_NONE
+    }
+
+    /# A handler of a `try`: its label, its finally label, its class when it names one (0 and
+       T_NONE are none: `try h, f,`). #/
+    fn _handler(t : kqtc.format.rtti.Try) var -> string {
+        var s : string = self._label(t.handler)
+        if t.finally_at != kqtc.format.rtti.NO_FINALLY {
+            s = s + ", " + self._label(t.finally_at)
+        }
+        if t.exception_type_id != 0 and t.exception_type_id != T_NONE and t.exception_type_id != 0xFFFF_FFFF {
+            s = s + ", " + self._tn(t.exception_type_id)          // 0xFFFFFFFF: a finally's region, every exception
+        }
+        return s
+    }
+
+    /# Whether word `k` is a TRY of a region with the bounds of `t`. #/
+    fn _same_region(k : int32, t : kqtc.format.rtti.Try) -> bool {
+        var word : uint32 = self.v.words[k]
+        if self.typed_names[cast<int32>(kqtc.format.opcode.word_op(word))] != "TRY" {
+            return false
+        }
+        var i : int32 = cast<int32>(kqtc.format.opcode.word_bx(word))
+        if i < 0 or i >= self.f.tries.len() {
+            return false
+        }
+        var o : kqtc.format.rtti.Try = self.f.tries[i]
+        return o.start == t.start and o.end == t.end
+    }
+
+    /# Whether slot `d` is a field's base in the instructions from word `k` before anything writes
+       it, a label or a jump (four instructions at most: a call's result read right after). #/
+    fn _field_base_next(k : int32, d : int32) -> bool {
+        var at : int32 = k
+        var seen : int32 = 0
+        while seen < 4 and at < cast<int32>(self.f.end) {
+            if at > k and self.labels.contains(cast<uint32>(at)) {
+                return false
+            }
+            var word : uint32 = self.v.words[at]
+            var op : uint8 = kqtc.format.opcode.word_op(word)
+            var t : string = self.typed_names[cast<int32>(op)]
+            if t == "GETF" or t == "SGETF" {
+                if cast<int32>(kqtc.format.opcode.word_b(word)) == d {
+                    return true
+                }
+            } else if t == "SETF" or t == "SSETF" {
+                if cast<int32>(kqtc.format.opcode.word_a(word)) == d {
+                    return true
+                }
+            } else if t.starts_with("J") or t.starts_with("CALL") or t.starts_with("RET") {
+                return false
+            }
+            if cast<int32>(kqtc.format.opcode.word_a(word)) == d and t != "SETF" and t != "SSETF" {
+                return false                                // written again (or read) first
+            }
+            at = at + self._width(op)
+            seen = seen + 1
+        }
+        return false
+    }
+
+    /# The destination of a call whose result the listing cannot type: `(ptr) r<k>` when the next
+       instruction takes it as a field's base (an address; NXA takes no modifier in the
+       brackets), else as `_dest` says it. #/
+    fn _untyped_result(a : int32, w : int32, next : int32) var -> string {
+        if self._field_base_next(next, a) and not self._is_named(a, w) {
+            self.temp_types[a] = T_ADDRESS
+            return "(ptr) r{a}"
+        }
+        return self._dest(a, w, T_NONE, T_NONE)
+    }
+
+    /# One instruction at word `w`; returns its width. #/
+    fn _instruction(w : int32) var -> int32 {
+        var word : uint32 = self.v.words[w]
+        var op : uint8 = kqtc.format.opcode.word_op(word)
+        var typed : string = self.typed_names[cast<int32>(op)]
+        var a : int32 = cast<int32>(kqtc.format.opcode.word_a(word))
+        var b : int32 = cast<int32>(kqtc.format.opcode.word_b(word))
+        var c : int32 = cast<int32>(kqtc.format.opcode.word_c(word))
+        var k : int32 = kqtc.format.opcode.word_k(word)
+        var bx : uint32 = kqtc.format.opcode.word_bx(word)
+        var sbx : int32 = kqtc.format.opcode.word_sbx(word)
+        var width : int32 = self._width(op)
+        var ax : uint32 = 0
+        if width == 2 and w + 1 < self.v.words.len() {
+            ax = kqtc.format.opcode.word_ax(self.v.words[w + 1])
+        }
+        if typed == "NARROW" and a == b and self._auto_narrow(w, a, cast<uint32>(c)) {
+            // the assembler writes this one itself after an arithmetic on a narrow slot
+            self._line("        " + _pad("; narrow " + self._slot(a, w) + " (automatic)", 44) + " ; {w}: NARROW")
+            return width
+        }
+        self.pending = []
+        var text : string = ""
+        if kqtc.asm.render._wide_k(typed) {
+            // a wide form reads as its short one: its K index from the extension word, its B in the place of C
+            text = self._render(w, op, typed.substring(0, typed.len() - 1), a, cast<int32>(ax), b, k, bx, sbx, ax)
+        } else {
+            text = self._render(w, op, typed, a, b, c, k, bx, sbx, ax)
+        }
+        if self.pending.len() == 4 {
+            var p : array<int64> = self.pending
+            text = text.replace(DEST_MARK, self._dest_now(cast<int32>(p[0]), cast<int32>(p[1]), cast<uint32>(p[2]), cast<uint32>(p[3])))
+        }
+        if text == "" and typed == "TRY" {
+            return width                               // said on the region's first `try` line
+        }
+        self._line("        " + _pad(text, 44) + " ; {w}: " + typed)
+        return width
+    }
+
+    /# Whether the `narrow` at word `w` on slot `d` is the one the assembler adds after the previous word's arithmetic. #/
+    fn _auto_narrow(w : int32, d : int32, t : uint32) -> bool {
+        if w <= cast<int32>(self.f.start) {
+            return false
+        }
+        var prev : uint32 = self.v.words[w - 1]
+        var op : uint8 = kqtc.format.opcode.word_op(prev)
+        if op >= 0x70 or cast<int32>(kqtc.format.opcode.word_a(prev)) != d {
+            return false
+        }
+        var pops : string = self.operand_specs[cast<int32>(op)]
+        if pops != "s s s" and pops != "s s k" and pops != "s s" {
+            return false
+        }
+        var st : uint32 = self._slot_type(d, w)
+        var narrow : array<uint32> = [0, 1, 4, 5, 6, 8]
+        return narrow.contains(st) and st == t
+    }
+
+    /# The type an arithmetic takes: the slot's when it is a number (an enum is an int32),
+       else the instruction's class -- a temporary the listing last saw holding an object
+       (`time.Deadline`) is read as the long the `addl` adds. #/
+    fn _numeric(have : uint32, cls : uint32) -> uint32 {
+        var vc : int32 = self.v.value_class(self.v.root(have))
+        if have != T_NONE and vc in 1..=3 {
+            if cls == 3 and self.v.root(have) == 2 {
+                // a 64-bit operation on an int32 slot (the compiler leaves `cast<int64>` of an int32 to the operation
+                // that reads it, which saves one instruction): said int64, as the assembler must take it
+                return cls
+            }
+            return have
+        }
+        return cls
+    }
+
+    fn _cls_type(typed : string) -> uint32 {
+        var last : string = typed.substring(typed.len() - 1, typed.len())
+        if typed.ends_with("IK") or typed.ends_with("LK") {
+            last = typed.substring(typed.len() - 2, typed.len() - 1)
+        }
+        if last == "L" { return 3 }
+        if last == "F" { return 9 }
+        if last == "I" { return 2 }
+        return T_NONE
+    }
+
+    fn _render(w : int32, op : uint8, typed : string, a : int32, b : int32, c : int32, k : int32, bx : uint32, sbx : int32, ax : uint32) var -> string {
+        // `op` is the word's opcode, `typed` its typed name ("" for an undefined byte: the mnemonic
+        // of opcode 0 and the operands of 255, as the lookup of an unknown name gave)
+        var m : string = self.mnemonics[typed == "" ? 0 : cast<int32>(op)]
+        var ops : string = self.operand_specs[typed == "" ? 255 : cast<int32>(op)]
+        // moves and loads
+        if typed == "MOVE" {
+            var t : uint32 = self._slot_type(b, w)
+            if t == T_NONE {
+                // a source the listing cannot type (the result of an external call, a future): the
+                // destination's type when it has one, int64 otherwise, said on the source
+                var dt : uint32 = self._slot_type(a, w)
+                if dt == T_NONE { dt = 3 }
+                var d : string = self._dest(a, w, dt, dt)
+                self.temp_types[b] = dt
+                return "mov " + d + ", (" + self._tn(dt) + ") r{b}"
+            }
+            return "mov " + self._dest(a, w, t, t) + ", " + self._src(b, w, T_NONE)
+        }
+        if typed == "LOADI" {
+            return "mov " + self._dest(a, w, T_INT32, T_INT32) + ", {sbx}"
+        }
+        if typed == "LOADK" {
+            var kc : kqtc.format.rtti.Const = self._k(bx)
+            var t : uint32 = kc.type_id
+            if t == 14 {
+                return "mov " + self._dest(a, w, T_STRING, T_STRING) + ", \"" + _escape(self.v.pool_string(cast<uint32>(kc.int_value))) + "\""
+            }
+            if t >= 0x100 {
+                if not self._is_named(a, w) {
+                    // a nil of a type of the unit: the type by its name (a pointer's, which `ptr`
+                    // would lose; another of the same class the temporary held), the constant's
+                    self.temp_types[a] = t
+                    return "mov (" + self._tn(t) + ") r{a}, null"
+                }
+                return "mov " + self._dest(a, w, t, T_NONE) + ", null"
+            }
+            var lit : string = "{kc.int_value}"
+            match (t) {
+                8, 9: lit = _float_text(kc.float_value)
+                10: lit = kc.int_value != 0 ? "true" : "false"
+                11: lit = "'" + _escape_char(cast<int32>(kc.int_value)) + "'"
+                _: {
+                }
+            }
+            var inferred : uint32 = T_INT32
+            if t == 8 or t == 9 {
+                inferred = T_FLOAT64
+            } else if t == 10 or t == 11 {
+                inferred = t
+            }
+            return "mov " + self._dest(a, w, t, inferred) + ", " + lit
+        }
+        if typed == "LOADG" {
+            var g : string = self._global(cast<uint32>(w), bx)
+            var gt : uint32 = self._global_type(g)
+            return "mov " + self._dest(a, w, gt, gt) + ", [" + g + "]"
+        }
+        if typed == "STOREG" {
+            return "mov [" + self._global(cast<uint32>(w), bx) + "], " + self._src(a, w, T_NONE)
+        }
+        if typed == "LOADFN" {
+            return "mov " + self._dest(a, w, T_ADDRESS, T_ADDRESS) + ", " + kqtc.asm.render.named(self._callee(cast<uint32>(w), bx))
+        }
+        if typed == "LEA" {
+            return "lea " + self._dest(a, w, T_ADDRESS, T_ADDRESS) + ", " + self._src(b, w, T_NONE)
+        }
+        if typed == "LEAG" {
+            return "lea " + self._dest(a, w, T_ADDRESS, T_ADDRESS) + ", [" + self._global(cast<uint32>(w), bx) + "]"
+        }
+        if typed == "EXC" {
+            return "exc " + self._dest(a, w, T_ADDRESS, T_ADDRESS)
+        }
+        if typed == "NARROW" {
+            return "narrow " + self._dest(a, w, cast<uint32>(c), cast<uint32>(c)) + ", " + self._src(b, w, T_NONE) + ", " + self._tn(cast<uint32>(c))
+        }
+        // arithmetic, bits: `s s s` / `s s k`
+        if ops == "s s s" and typed != "" and op < 0xA0 {
+            var t : uint32 = self._cls_type(typed)
+            if typed.ends_with("U32") { t = 6 }
+            if typed.ends_with("U64") { t = 7 }
+            if typed == "LTU" or typed == "LEU" or m == "eq" or m == "ne" or m == "lt" or m == "le" {
+                // a compare: the operands' type, a bool result
+                var at : uint32 = self._slot_type(b, w)
+                if at == T_NONE { at = self._slot_type(c, w) }
+                if at == T_NONE { at = t }
+                if typed == "EQR" or typed == "NER" {
+                    at = self._reference_compared(at, c, w)
+                } else if typed == "LTS" or typed == "LES" {
+                    at = T_STRING
+                } else if t != T_NONE and self.v.value_class(self.v.root(at)) >= 4 {
+                    // a temporary the listing typed otherwise (a result it cannot type kept the
+                    // type it held): the class the opcode compares
+                    at = t
+                }
+                var lhs : string = self._src(b, w, at)
+                var rhs : string = self._src(c, w, at)
+                return m + " " + self._dest(a, w, 10, 10) + ", " + lhs + ", " + rhs
+            }
+            var at : uint32 = self._numeric(self._slot_type(b, w), t)
+            if t != T_NONE and self.v.value_class(self.v.root(at)) != self.v.value_class(t) {
+                // operands of another class than the opcode's (two bools in `ANDL`): the opcode's
+                at = t
+            }
+            var lhs : string = self._src(b, w, at)
+            var rhs : string = self._src(c, w, at)
+            return m + " " + self._dest(a, w, at, at) + ", " + lhs + ", " + rhs
+        }
+        if ops == "s s k" {
+            var at : uint32 = self._numeric(self._slot_type(b, w), self._cls_type(typed))
+            return m + " " + self._dest(a, w, at, at) + ", " + self._src(b, w, at) + ", {k}"
+        }
+        if ops == "s s" and (typed == "NEGI" or typed == "NEGL" or typed == "NEGF" or typed == "NOTI" or typed == "NOTL" or typed == "I2F" or typed == "F2I") {
+            var at : uint32 = self._numeric(self._slot_type(b, w), self._cls_type(typed))
+            var rt : uint32 = at
+            if typed == "I2F" { rt = 9 } else if typed == "F2I" { rt = 3 }
+            return m + " " + self._dest(a, w, rt, rt) + ", " + self._src(b, w, at)
+        }
+        if typed == "ISNIL" {
+            return "isnil " + self._dest(a, w, 10, 10) + ", " + self._src(b, w, T_ADDRESS)
+        }
+        // jumps
+        if typed == "JMP" {
+            return "jmp " + self._label(cast<uint32>(w + 1 + sbx))
+        }
+        if ops == "s J" {
+            return m + " " + self._src(a, w, typed == "JZ" or typed == "JNZ" ? 10 : T_ADDRESS) + ", " + self._label(cast<uint32>(w + 1 + sbx))
+        }
+        if ops == "s s J" {
+            var at : uint32 = self._slot_type(a, w)
+            if at == T_NONE { at = self._slot_type(b, w) }
+            var ct : uint32 = self._cls_type(typed)
+            if ct != T_NONE {
+                // a numeric compare: the operands are numbers, whatever a temporary held before
+                // (an external call's result keeps its older type in the listing)
+                at = self._numeric(at, ct)
+            }
+            if at == T_NONE { at = ct }
+            if typed == "JEQR" or typed == "JNER" { at = self._reference_compared(at, b, w) }
+            return m + " " + self._src(a, w, at) + ", " + self._src(b, w, at) + ", " + self._label(cast<uint32>(w + 1 + k))
+        }
+        if ops == "s k J" {
+            var at : uint32 = self._slot_type(a, w)
+            var vc : int32 = self.v.value_class(self.v.root(at))
+            if vc != 1 and vc != 2 {
+                // untyped, or an enum of another module (`.extern T type`: the assembler sees a
+                // reference): an int32 compared with the number
+                at = T_INT32
+            }
+            var kv : int32 = cast<int32>(b)
+            if kv >= 128 { kv = kv - 256 }                   // the VM reads the constant as int8
+            return m + " " + self._src(a, w, at) + ", {kv}, " + self._label(cast<uint32>(w + 1 + k))
+        }
+        // calls
+        if typed == "CALLK" or typed == "CALLB" {
+            var callee : string = self._callee(cast<uint32>(w), bx)
+            var rt : uint32 = self._ret_type(callee)
+            var dst : string = rt == T_NONE ? self._untyped_result(a, w, w + 1) : self._dest(a, w, rt, rt)
+            return m + " " + dst + ", " + kqtc.asm.render.named(callee) + ", {self._arity(callee)}"
+        }
+        if typed == "CALLR" {
+            return "callr " + self._untyped_result(a, w, w + 1) + ", " + self._src(b, w, T_ADDRESS) + ", 0"
+        }
+        if typed == "CALLX" {
+            // an imported function: named by its index in the module's imports table
+            return "callx " + self._untyped_result(a, w, w + 1) + ", import{bx}, 0"
+        }
+        if typed == "CALLM" {
+            var target : string = self.v.method_at.contains(cast<uint32>(w)) ? kqtc.asm.render.method_target(self.v.method_at[cast<uint32>(w)]) : self._virtual_target(a + 1, w, bx)
+            return "callm " + self._dest(a, w, T_NONE, T_NONE) + ", " + target + ", {self._callm_arity(target)}"
+        }
+        if typed == "CALLN" {
+            var nname : string = self.natives.contains(bx) ? self.natives[bx] : kqtc.format.natives.native_label(bx)
+            // a result the next instruction reads a field of is an address: said `(ptr)`, the
+            // field's base must be typed and NXA takes no modifier in the brackets
+            return "calln " + self._untyped_result(a, w, w + 2) + ", " + nname + ", {ax}"
+        }
+        if typed == "RET0" {
+            return "ret"
+        }
+        if typed == "RET" {
+            return "ret " + self._src(a, w, self.f.return_type_id)
+        }
+        // objects and types
+        if typed == "NEWOBJ" {
+            var kc : kqtc.format.rtti.Const = self._k(bx)
+            return "newobj " + self._dest(a, w, cast<uint32>(kc.int_value), T_NONE) + ", " + self._k_type_name(bx)
+        }
+        if typed == "CAST" or typed == "ISTYPE" or typed == "ISFROM" {
+            // in place: the slot is read as it is, then holds the target type (a bool for the tests)
+            var text : string = m + " " + self._src(a, w, T_NONE) + ", " + self._k_type_name(bx)
+            if not self._is_named(a, w) {
+                var kc : kqtc.format.rtti.Const = self._k(bx)
+                self.temp_types[a] = typed == "CAST" ? cast<uint32>(kc.int_value) : 10
+            }
+            return text
+        }
+        if typed == "NEWARR" {
+            var kc : kqtc.format.rtti.Const = self._k(cast<uint32>(b))
+            return "newarr " + self._dest(a, w, cast<uint32>(kc.int_value), T_NONE) + ", " + self._k_type_name(cast<uint32>(b)) + ", " + self._src(c, w, 3)
+        }
+        if typed == "GETF" or typed == "SGETF" {
+            var fd : kqtc.format.rtti.Field = self._field(cast<uint32>(c))
+            return "mov " + self._dest(a, w, fd.type_id, self._field_inferred(fd)) + ", " + self._field_text(cast<uint32>(c), b, w)
+        }
+        if typed == "SETF" or typed == "SSETF" {
+            var fd : kqtc.format.rtti.Field = self._field(cast<uint32>(b))
+            return "mov " + self._field_text(cast<uint32>(b), a, w) + ", " + self._placed_value(fd, c, w)
+        }
+        if typed == "GETFX" or typed == "SGETFX" {
+            var fd : kqtc.format.rtti.Field = self._field(ax)
+            return "mov " + self._dest(a, w, fd.type_id, self._field_inferred(fd)) + ", " + self._field_text(ax, b, w)
+        }
+        if typed == "SETFX" or typed == "SSETFX" {
+            var fd : kqtc.format.rtti.Field = self._field(ax)
+            return "mov " + self._field_text(ax, a, w) + ", " + self._placed_value(fd, b, w)
+        }
+        if typed == "ASPAWN" or typed == "ASPAWNP" or typed == "ASPAWNW" {
+            var kc : kqtc.format.rtti.Const = self._k(cast<uint32>(b))
+            return m + " " + self._dest(a, w, cast<uint32>(kc.int_value), T_NONE) + ", " + self._k_type_name(cast<uint32>(b)) + ", {c}"
+        }
+        if typed == "ACALL" or typed == "ACALLW" or typed == "ACALLWW" or typed == "ACALLA" {
+            var target : string = self._method_k(cast<uint32>(b))
+            var line : string = m + " " + self._src(a, w, T_ADDRESS) + ", " + target + ", {c}"
+            if typed == "ACALLA" and not self._is_named(a, w) {
+                // a call that opens a stream: its slot holds the stream, as kqa types it
+                var st : uint32 = self._stream_result(kqtc.asm.render._unquoted(target))
+                if st != T_NONE {
+                    self.temp_types[a] = st
+                }
+            }
+            return line
+        }
+        if typed == "AEMIT" {
+            // the arguments follow the first slot
+            return m + " " + self._src(a, w, T_NONE) + ", " + self._signal_k(cast<uint32>(b)) + ", {c}"
+        }
+        if typed == "ASUB" or typed == "AUNSUB" {
+            return m + " " + self._src(a, w, T_NONE) + ", " + self._signal_k(cast<uint32>(b))
+        }
+        if typed == "ASUBFROM" {
+            return m + " " + self._src(a, w, T_STRING) + ", " + self._signal_k(cast<uint32>(b))
+        }
+        if typed == "TRY" {
+            var t : kqtc.format.rtti.Try = self.f.tries[cast<int32>(bx)]
+            // the TRY words of one region (a `try` with several catches) are one line, `try a | b`
+            // so that it reassembles: the first says them all, the next ones nothing
+            if w > cast<int32>(self.f.start) and self._same_region(w - 1, t) {
+                return ""
+            }
+            var s : string = "try " + self._handler(t)
+            var k : int32 = w + 1
+            while k < cast<int32>(self.f.end) and self._same_region(k, t) {
+                s = s + " | " + self._handler(self.f.tries[cast<int32>(kqtc.format.opcode.word_bx(self.v.words[k]))])
+                k = k + 1
+            }
+            return s
+        }
+        if typed == "FINALLY" {
+            return "finally"
+        }
+        if typed == "SYSCALL" {
+            return "syscall " + self._src(a, w, 3) + ", " + self._src(b, w, 3) + ", " + self._src(c, w, 3)
+        }
+        if typed == "SYSCALLK" {
+            return "syscall " + self._src(a, w, 3) + ", {b}, " + self._src(c, w, 3)
+        }
+        if ops == "" {
+            return m
+        }
+        if typed == "THROW" and c != 0 {
+            return m + " " + self._src(a, w, T_NONE) + ", " + self._src(b, w, T_NONE)
+        }
+        if typed == "HALT" or typed == "THROW" or typed == "ACANCEL" or typed == "AOWN" or typed == "SYIELD" {
+            return m + " " + self._src(a, w, T_NONE)
+        }
+        if typed == "ASELF" or typed == "ASENDER" {
+            return m + " " + self._dest(a, w, T_ADDRESS, T_ADDRESS)
+        }
+        if typed == "SNEXT" or typed == "SNEXTW" {
+            // `stream_next f, s [, ms]`: f a bool; f+1 the value, typed as kqa types it (the
+            // element of a stream or future type, else untyped: read with a modifier)
+            var line : string = m + " " + self._dest(a, w, 10, 10) + ", " + self._src(b, w, T_NONE)
+            if typed == "SNEXTW" {
+                line = line + ", " + self._src(c, w, 3)
+            }
+            var element : uint32 = self._stream_elem_of(self._slot_type(b, w))
+            if element != T_NONE {
+                self.temp_types[a + 1] = element
+            } else if self.temp_types.contains(a + 1) {
+                _ = self.temp_types.remove(a + 1)
+            }
+            return line
+        }
+        if typed == "MGET" {
+            // `map_get d, m, key [, type]`: the type the value is made of, as `cast` does (none: kept as put)
+            if ax == 0xFFFFFF {
+                // a struct or a tuple held by value comes as its address: the table's pointer to it
+                var to : uint32 = self._pointer_to(self._map_value(self._slot_type(b, w)))
+                return m + " " + self._dest(a, w, to, T_NONE) + ", " + self._src(b, w, T_NONE) + ", " + self._src(c, w, T_NONE)
+            }
+            var kt : uint32 = cast<uint32>(self._k(ax).int_value)
+            // the destination is written with that type: a temporary that held another is retyped
+            return m + " " + self._dest(a, w, kt, kt) + ", " + self._src(b, w, T_NONE) + ", " + self._src(c, w, T_NONE) + ", " + self._k_type_name(ax)
+        }
+        if typed == "AGETRANGE" or typed == "SSLICE" {
+            var at : uint32 = self._slot_type(b, w)
+            return m + " " + self._dest(a, w, at, T_NONE) + ", " + self._src(b, w, at) + ", " + self._src(c, w, 3) + ", " + self._src(cast<int32>(ax), w, 3)
+        }
+        if typed == "ASETRANGE" {
+            return m + " " + self._src(a, w, T_NONE) + ", " + self._src(b, w, 3) + ", " + self._src(c, w, 3) + ", " + self._src(cast<int32>(ax), w, T_NONE)
+        }
+        // the uniform ones: `s s` reads b into a; `s s s` reads b and c into a (or a is read: seti, insert, str_set, memcpy, atimer)
+        if ops == "s s" {
+            if typed == "APUSH" or typed == "AREMOVE" {
+                return m + " " + self._src(a, w, T_NONE) + ", " + self._src(b, w, T_NONE)
+            }
+            if typed == "AONCE" {
+                // `name, delay`: both read, the name a string (not `(int32) r1`)
+                return m + " " + self._src(a, w, T_STRING) + ", " + self._src(b, w, T_NONE)
+            }
+            var rt : uint32 = _result_type(typed, self._slot_type(b, w))
+            if typed == "APOP" { rt = self._elem_of(self._slot_type(b, w)) }
+            return m + " " + self._dest(a, w, rt, T_NONE) + ", " + self._src(b, w, T_NONE)
+        }
+        if ops == "s s s" {
+            if typed == "SETI" or typed == "AINSERT" or typed == "SSET" or typed == "MEMCPY" or typed == "ATIMER" or typed == "MPUT" {
+                return m + " " + self._src(a, w, T_NONE) + ", " + self._src(b, w, T_NONE) + ", " + self._src(c, w, T_NONE)
+            }
+            var rt : uint32 = _result_type(typed, self._slot_type(b, w))
+            if typed == "GETI" { rt = self._elem_of(self._slot_type(b, w)) }      // the element's type retypes the destination
+            if typed == "AITEMADDR" {
+                // the address of an element: the table's pointer to the element's type when it has
+                // one (the first, as the compiler takes it), whose fields are named through it
+                var to : uint32 = self._pointer_to(self._elem_of(self._slot_type(b, w)))
+                if to != T_NONE { rt = to }
+            }
+            return m + " " + self._dest(a, w, rt, T_NONE) + ", " + self._src(b, w, T_NONE) + ", " + self._src(c, w, T_NONE)
+        }
+        return m + " ; a={a} b={b} c={c} bx={bx}"
+    }
+
+    fn _global_type(written : string) -> uint32 {
+        var name : string = kqtc.asm.render._unquoted(written)        // `ptr` as written, ptr in the table
+        if not self.global_index.contains(name) {
+            return T_NONE
+        }
+        var t : uint32 = self.v.globals[self.global_index[name]].type_id
+        if t == 14 {
+            return T_STRING
+        }
+        return t
+    }
+}
+
+fn _result_type(typed : string, b : uint32) -> uint32 {
+    if typed == "LEN" or typed == "CAP" or typed == "SLEN" or typed == "SMEM" { return 3 }
+    if typed == "SCMP" { return 2 }
+    if typed == "SGET" { return 16 }
+    if typed == "AHASTIMER" or typed == "MHAS" { return 10 }
+    if typed == "NEWSTR" or typed == "SCAT" or typed == "SCOPY" { return 12 }
+    if typed == "AITEMADDR" { return 15 }
+    if typed == "GETI" or typed == "APOP" or typed == "FWAIT" { return T_NONE }
+    return b
+}
+
+/# The types an instruction takes for the same slot: equal, or of one class (`_same_class`);
+   two numeric primitives differ (the listing says `(int64) r3` where the assembler would
+   take it too, which costs nothing). #/
+fn _same_type(v : View, a : uint32, b : uint32) -> bool {
+    var ra : uint32 = v.root(a)
+    var rb : uint32 = v.root(b)
+    if ra == rb {
+        return true
+    }
+    if ra < 0x100 and ra != 12 and ra != 14 and ra != 15 {
+        return false
+    }
+    if rb < 0x100 and rb != 12 and rb != 14 and rb != 15 {
+        return false
+    }
+    return _same_class(v, a, b)
+}
+
+/# Whether the assembler takes `a` and `b` for one slot (`Assembler._same`): the same
+   type, or two of the integers (an enum is one), of the longs, of the floats, or two
+   references; a struct, a tuple or a string type only matches itself. #/
+fn _same_class(v : View, a : uint32, b : uint32) -> bool {
+    var ra : uint32 = v.root(a)
+    var rb : uint32 = v.root(b)
+    if ra == rb {
+        return true
+    }
+    var ca : int32 = v.value_class(ra)
+    return ca == v.value_class(rb) and ca in 1..=4
+}
+
+/#
+The blocks of the function `f`: the distinct live ranges `[start, end]` of its locals that
+lie inside the function's, the outer before the inner, in the order they open. Empty
+when two ranges overlap without one holding the other -- the locals are then listed flat.
+#/
+fn _blocks_of(f : kqtc.format.rtti.Func, order : array<int32>, var starts : array<uint32>, var ends : array<uint32>, sizes : array<int32>) -> array<array<uint32>> {
+    var tries : int32 = 0
+    while tries < 64 {
+        var crossed : array<uint32> = []
+        var out : array<array<uint32>> = kqtc.asm.render._nested(f, order, starts, ends, crossed)
+        if crossed.len() == 0 {
+            return out
+        }
+        // [s1, e1) and [s2, e2) cross (s1 < s2 < e1 < e2): the later starts at s1, holding the
+        // earlier -- unless a local whose slots meet its own lives in [s1, s2) (kqa would say KQA-E220)
+        var moved : bool = false
+        for var at in order {
+            if starts[at] == crossed[2] and ends[at] == crossed[3] and not kqtc.asm.render._slot_busy(f, at, crossed[0], crossed[2], starts, ends, sizes) {
+                starts[at] = crossed[0]
+                moved = true
+            }
+        }
+        if not moved {
+            return []
+        }
+        tries = tries + 1
+    }
+    return []
+}
+
+/# Whether another local whose slots meet those of local `at` lives in [lo, hi). #/
+fn _slot_busy(f : kqtc.format.rtti.Func, at : int32, lo : uint32, hi : uint32, starts : array<uint32>, ends : array<uint32>, sizes : array<int32>) -> bool {
+    var a0 : int32 = cast<int32>(f.locals[at].slot)
+    var a1 : int32 = a0 + (sizes[at] > 0 ? sizes[at] : 1)
+    var i : int32 = 0
+    while i < f.locals.len() {
+        var b0 : int32 = cast<int32>(f.locals[i].slot)
+        var b1 : int32 = b0 + (sizes[i] > 0 ? sizes[i] : 1)
+        if i != at and b0 < a1 and a0 < b1 and starts[i] < hi and ends[i] > lo {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/# The block ranges, by start, the longer first at one start; `crossed` gets the first two
+   that cross ([s1, e1, s2, e2]) and the result is then empty. #/
+fn _nested(f : kqtc.format.rtti.Func, order : array<int32>, starts : array<uint32>, ends : array<uint32>, var crossed : array<uint32>) -> array<array<uint32>> {
+    var out : array<array<uint32>> = []
+    var seen : map<string, bool> = {}
+    for var at in order {
+        var bs : uint32 = starts[at]
+        var be : uint32 = ends[at]
+        if (bs <= f.start and be >= f.end) or bs >= be {
+            continue
+        }
+        if bs < f.start or be > f.end {
+            return []
+        }
+        var key : string = "{bs}:{be}"
+        if key in seen {
+            continue
+        }
+        seen[key] = true
+        var b : array<uint32> = [bs, be]
+        var i : int32 = out.len()
+        while i > 0 and (out[i - 1][0] > b[0] or (out[i - 1][0] == b[0] and out[i - 1][1] < b[1])) {
+            i = i - 1
+        }
+        out.insert(i, b)
+    }
+    // nested or apart, never across
+    var stack : array<array<uint32>> = []
+    for var b in out {
+        while stack.len() > 0 and stack[stack.len() - 1][1] <= b[0] {
+            _ = stack.pop()
+        }
+        if stack.len() > 0 and b[1] > stack[stack.len() - 1][1] {
+            var t : array<uint32> = stack[stack.len() - 1]
+            crossed.extend([t[0], t[1], b[0], b[1]])
+            return []
+        }
+        stack.append(b)
+    }
+    return out
+}
+
+/# The indentation of a `.block` line at the depth `depth` (1 for a block of the function's body). #/
+fn _indent(depth : int32) -> string {
+    var s : string = "    "
+    var i : int32 = 0
+    while i < depth {
+        s = s + "    "
+        i = i + 1
+    }
+    return s
+}
+
+fn _sort_locals(var order : array<int32>, locals : array<kqtc.format.rtti.Local>) {
+    var i : int32 = 1
+    while i < order.len() {
+        var j : int32 = i
+        while j > 0 and locals[order[j - 1]].slot > locals[order[j]].slot {
+            var t : int32 = order[j - 1]
+            order[j - 1] = order[j]
+            order[j] = t
+            j = j - 1
+        }
+        i = i + 1
+    }
+}
+
+fn _pad(s : string, width : int32) -> string {
+    // in one allocation, not one per space
+    return s.pad_right(width)
+}
+
+fn _escape(s : string) -> string {
+    // Most strings have nothing to escape: given back as they are. The others in four passes of
+    // the native search, `\\` first; a loop added one character at a time (16 % of kqdis on
+    // kqtc.kqs, 2 GB allocated).
+    if s.find("\"") < 0 and s.find("\\") < 0 and s.find("\n") < 0 and s.find("\t") < 0 {
+        return s
+    }
+    return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")
+}
+
+fn _escape_char(code : int32) -> string {
+    if code == 39 { return "\\'" }
+    if code == 92 { return "\\\\" }
+    if code == 10 { return "\\n" }
+    if code == 9 { return "\\t" }
+    if code < 32 or code > 126 { return "\\x" + _hex2(code) }
+    return cast<string>(cast<char>(code))
+}
+
+fn _hex2(v : int32) -> string {
+    var digits : string = "0123456789abcdef"
+    return cast<string>(digits[(v >> 4) & 15]) + cast<string>(digits[v & 15])
+}
+
+/# A float literal the assembler reads back to the same bits: `{f}` prints the shortest round-trip form; an integral value keeps a `.0`. #/
+fn _float_text(f : float64) -> string {
+    var s : string = "{f}"
+    if s.contains("e") and not s.contains("n") and not s.contains("i") {
+        s = kqtc.asm.render._plain_decimal(s)
+    }
+    if not s.contains(".") and not s.contains("e") and not s.contains("n") and not s.contains("i") {
+        s = s + ".0"
+    }
+    return s
+}
+
+/# `1.25e-5` as `0.0000125`, `1e+20` as `100000000000000000000.0`: NXA writes a float without an
+   exponent (`decimal "." decimal`), and the digits keep the value. #/
+fn _plain_decimal(s : string) -> string {
+    var at : int32 = s.find("e")
+    var mant : string = s.substring(0, at)
+    var exp : int32 = 0
+    var es : string = s.substring(at + 1, s.len())
+    var neg_exp : bool = es.starts_with("-")
+    if es.starts_with("-") or es.starts_with("+") {
+        es = es.substring(1, es.len())
+    }
+    var i : int32 = 0
+    while i < es.len() {
+        exp = exp * 10 + (cast<int32>(cast<uint8>(es.char_at(i))) - 48)
+        i = i + 1
+    }
+    if neg_exp {
+        exp = -exp
+    }
+    var sign : string = ""
+    if mant.starts_with("-") {
+        sign = "-"
+        mant = mant.substring(1, mant.len())
+    }
+    var dot : int32 = mant.find(".")
+    var digits : string = mant
+    var int_len : int32 = mant.len()
+    if dot >= 0 {
+        digits = mant.substring(0, dot) + mant.substring(dot + 1, mant.len())
+        int_len = dot
+    }
+    var point : int32 = int_len + exp                 // digits before the point
+    if point <= 0 {
+        return sign + "0." + "0".repeat(-point) + digits
+    }
+    if point >= digits.len() {
+        return sign + digits + "0".repeat(point - digits.len()) + ".0"
+    }
+    return sign + digits.substring(0, point) + "." + digits.substring(point, digits.len())
+}
+
+fn math_f32(bits : uint32) -> float32 {
+    return math.float32_from_bits(bits)
+}
+
+fn math_f64(bits : uint64) -> float64 {
+    return math.float64_from_bits(bits)
+}
+
+/# `name` as a listing writes it: as it is when it reads as one identifier, else between
+   backquotes (an operator's function, `` `operator_!=_s76ad02e1cd` ``), which `kqa` takes. #/
+/#
+A type's name as NXA reads it: as it is, or between backquotes -- whole, an `@` in it being
+part of the name (a generator's class, `__nx_gen_Type@method_s...`), not a method's.
+#/
+/# A name written between backquotes as it is without them; any other text unchanged. #/
+fn _unquoted(text : string) -> string {
+    if text.len() > 2 and text.starts_with("`") and text.ends_with("`") and text.substring(1, text.len() - 1).find("`") < 0 {
+        return text.substring(1, text.len() - 1)
+    }
+    return text
+}
+
+export fn type_named(name : string) -> string {
+    if kqtc.asm.lexer.plain_name(name) {
+        return name
+    }
+    return "`" + name + "`"
+}
+
+export fn named(name : string) -> string {
+    if kqtc.asm.lexer.plain_name(name) {
+        return name
+    }
+    // a method's function, `Type@method`: the two names on either side of the `@` the grammar
+    // reads apart (`bigint_BigInt@`operator_+_s...``), a plain method left as it was
+    var at : int32 = name.find("@")
+    if at > 0 and at < name.len() - 1 and name.find("@", at + 1) < 0 {
+        return kqtc.asm.render.named(name.substring(0, at)) + "@" + kqtc.asm.render.named(name.substring(at + 1, name.len()))
+    }
+    return "`" + name + "`"
+}
+
+/# Whether `typed` is the wide form of an instruction whose 8-bit `B` names a constant: its K index in an extension word. #/
+fn _wide_k(typed : string) -> bool {
+    return typed == "NEWARRX" or typed == "ASPAWNX" or typed == "ASPAWNPX" or typed == "ASPAWNWX" or typed == "ACALLX" or typed == "ACALLWX" or typed == "ACALLAX" or typed == "ACALLWWX" or typed == "AEMITX" or typed == "ASUBX" or typed == "ASUBFROMX" or typed == "AUNSUBX"
+}

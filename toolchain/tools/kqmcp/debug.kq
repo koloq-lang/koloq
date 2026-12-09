@@ -1,0 +1,910 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-mcp — koloq_debug (2.17, 4.7): a program under the debugger, in one call
+// ===========================================================================
+//
+// koloq-mcp starts the virtual machine's debug adapter (`koloq-dap`, kqvm-dbg as a
+// DAP server on its standard input and output) and plays the session itself:
+// initialize, launch, the breakpoints, configurationDone, then at each stop
+// stackTrace, scopes, variables, evaluate, exceptionInfo and continue, until the
+// program ends or the time limit of the call runs out (4.7 rule 2). The program's
+// output comes as `output` events. The adapter's messages are not part of the result.
+
+program kqmcp
+
+import fs
+import os
+import time
+import process
+import io.stream
+import io.file
+import encoding.json
+import ai
+import ai.schema
+
+/# How many entries of one structured value are kept (2.17 rule 5). #/
+const DEBUG_MAX_ENTRIES : int32 = 50
+/# How long the adapter has to answer a request that does not run the program. #/
+const DAP_REQUEST_MS : int64 = 10000
+
+/# An adapter that broke the protocol or does not answer: an error of the call (4.7 rule 3). #/
+class AdapterError extends CallError {
+    fn init(message : string) {
+        super.init("the debug adapter failed: " + message)
+    }
+}
+
+/# The adapter: what it wrote and was not read yet, the events kept, and the end of the call. #/
+class DapSession {
+    var child : process.Child
+    var pending : array<uint8>
+    var events : array<encoding.json.JsonValue>
+    var seq : int64
+    var deadline : time.Instant
+    var timeout_ms : int64
+    var started : time.Instant
+    var closed : bool
+
+    fn init(child : process.Child, timeout_ms : int64) var {
+        self.child = child
+        self.pending = []
+        self.events = []
+        self.seq = 0
+        self.timeout_ms = timeout_ms
+        self.started = time.monotonic()
+        self.closed = false
+    }
+
+    /# The milliseconds left before the time limit of the call. #/
+    fn left_ms() -> int64 {
+        return self.timeout_ms - self.started.elapsed().as_millis()
+    }
+
+    /# Write the request `command` with `arguments`; its seq. #/
+    fn send(command : string, arguments : encoding.json.JsonValue) var -> int64 {
+        self.seq = self.seq + 1
+        var msg : encoding.json.JsonValue = encoding.json.json_object()
+        msg.set("seq", encoding.json.json_int(self.seq))
+        msg.set("type", encoding.json.json_string("request"))
+        msg.set("command", encoding.json.json_string(command))
+        if arguments.is_object() {
+            msg.set("arguments", arguments)
+        }
+        var body : string = encoding.json.stringify(msg)
+        var w : io.stream.Writer = self.child.stdin()
+        _ = w.write("Content-Length: " + body.encode_utf8().len().to_string() + "\r\n\r\n" + body)
+        w.flush()
+        return self.seq
+    }
+
+    /# The next message, waiting at most `wait_ms`; JSON null when none came or the adapter closed its output. #/
+    fn receive(wait_ms : int64) var -> encoding.json.JsonValue {
+        var start : time.Instant = time.monotonic()
+        while true {
+            var message : string = self.take_message()
+            if message.len() > 0 {
+                return encoding.json.parse(message)
+            }
+            if self.closed {
+                return encoding.json.json_null()
+            }
+            var left : int64 = wait_ms - start.elapsed().as_millis()
+            if left <= 0 {
+                return encoding.json.json_null()
+            }
+            if not self.child.stdout_ready(time.Duration.from_millis(left)) {
+                return encoding.json.json_null()
+            }
+            var chunk : string = self.child.stdout().read(65536)
+            if chunk.len() == 0 {
+                self.closed = true
+                return encoding.json.json_null()
+            }
+            self.pending.extend(chunk.encode_utf8())
+        }
+        return encoding.json.json_null()
+    }
+
+    /# The response to the request `seq`, the events read meanwhile kept; an adapter error when none comes. #/
+    fn response(seq : int64, command : string) var -> encoding.json.JsonValue {
+        while true {
+            var wait : int64 = DAP_REQUEST_MS
+            if self.left_ms() < wait {
+                wait = self.left_ms()
+            }
+            var message : encoding.json.JsonValue = encoding.json.json_null()
+            if wait > 0 {
+                message = self.receive(wait)
+            }
+            if message.is_null() {
+                throw AdapterError("no answer to " + command)
+            }
+            var kind : string = field(message, "type")
+            if kind == "response" and message.has("request_seq") and message["request_seq"].as_int() == seq {
+                return message
+            }
+            if kind == "event" {
+                self.events.append(message)
+            }
+        }
+        return encoding.json.json_null()
+    }
+
+    /# The body of the successful response to `command`; an adapter error when it fails. #/
+    fn request(command : string, arguments : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var r : encoding.json.JsonValue = self.response(self.send(command, arguments), command)
+        if not (r.has("success") and r["success"].is_bool() and r["success"].as_bool()) {
+            throw AdapterError(command + ": " + field(r, "message"))
+        }
+        if r.has("body") {
+            return r.get("body")
+        }
+        return encoding.json.json_object()
+    }
+
+    /# The response to `command`, failed or not. #/
+    fn try_request(command : string, arguments : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        return self.response(self.send(command, arguments), command)
+    }
+
+    /# The next event: one kept, else the next read before the time limit; JSON null when none. #/
+    fn next_event() var -> encoding.json.JsonValue {
+        if self.events.len() > 0 {
+            var kept : encoding.json.JsonValue = self.events[0]
+            self.events.remove(0)
+            return kept
+        }
+        while self.left_ms() > 0 {
+            var message : encoding.json.JsonValue = self.receive(self.left_ms())
+            if message.is_null() {
+                return message
+            }
+            if field(message, "type") == "event" {
+                return message
+            }
+        }
+        return encoding.json.json_null()
+    }
+
+    /# A whole message of `pending` (its body), removed from it; "" when it is not all there yet. #/
+    fn take_message() var -> string {
+        var end : int32 = dap_header_end(self.pending)
+        if end < 0 {
+            return ""
+        }
+        var length : int32 = dap_content_length(self.pending, end)
+        if length < 0 {
+            throw AdapterError("a message without Content-Length")
+        }
+        if self.pending.len() < end + length {
+            return ""
+        }
+        var body : array<uint8> = []
+        var i : int32 = end
+        while i < end + length {
+            body.append(self.pending[i])
+            i = i + 1
+        }
+        var rest : array<uint8> = []
+        while i < self.pending.len() {
+            rest.append(self.pending[i])
+            i = i + 1
+        }
+        self.pending = rest
+        return body.from_utf8()
+    }
+}
+
+/# Where the body of the first message of `b` starts (after `\r\n\r\n`), -1 when its header is not all there. #/
+fn dap_header_end(b : array<uint8>) -> int32 {
+    var i : int32 = 0
+    while i + 3 < b.len() {
+        if b[i] == 13 and b[i + 1] == 10 and b[i + 2] == 13 and b[i + 3] == 10 {
+            return i + 4
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# The Content-Length of the header of `b` that ends at `end`, -1 when it has none. #/
+fn dap_content_length(b : array<uint8>, end : int32) -> int32 {
+    var head : array<uint8> = []
+    var i : int32 = 0
+    while i < end {
+        head.append(b[i])
+        i = i + 1
+    }
+    var text : string = head.from_utf8().lower()
+    var at : int32 = text.find("content-length:")
+    if at < 0 {
+        return -1
+    }
+    var digits : string = ""
+    var k : int32 = at + 15
+    while k < text.len() {
+        var c : string = text.substring(k, k + 1)
+        if c >= "0" and c <= "9" {
+            digits = digits + c
+        } else if digits.len() > 0 {
+            break
+        }
+        k = k + 1
+    }
+    if digits == "" {
+        return -1
+    }
+    return cast<int32>(digits.parse_int64())
+}
+
+/# The debug adapter of the toolchain (5.2). #/
+fn adapter_path(ctx : Context) -> string {
+    var path : string = ctx.bin_dir + "/koloq-dap"
+    if fs.is_file(path) {
+        return path
+    }
+    return "koloq-dap"
+}
+
+/# What a debugged run starts from: the program, its arguments, where and how it runs, and where its paths are relative to. #/
+class DebugTarget {
+    var nxe : string
+    var args : array<string>
+    var cwd : string
+    var vm_args : array<string>
+    var env : map<string, string>
+    var clear_env : bool
+    var root : string
+    var source_roots : encoding.json.JsonValue
+    /# A snippet's files, relative to its root: a module's library names its files by their base name only. #/
+    var files : array<string>
+
+    fn init() var {
+        self.nxe = ""
+        self.args = []
+        self.cwd = ""
+        self.vm_args = []
+        self.env = {}
+        self.clear_env = true
+        self.root = ""
+        self.source_roots = encoding.json.json_null()
+        self.files = []
+    }
+}
+
+/# The path, relative to the target's root, of a path the adapter gives. #/
+fn debug_path(t : DebugTarget, path : string) -> string {
+    if path == "" {
+        return ""
+    }
+    if not path.contains("/") and t.files.len() > 0 and not t.files.contains(path) {
+        var found : array<string> = []
+        for var f in t.files {
+            if f.ends_with("/" + path) {
+                found.append(f)
+            }
+        }
+        if found.len() == 1 {
+            return found[0]
+        }
+    }
+    return relative_to(path, t.root)
+}
+
+/# A breakpoint of the call (2.17): `<file>:<line>`, else a function's name. #/
+fn line_breakpoint(spec : string) -> array<string> {
+    var at : int32 = -1
+    var p : int32 = 0
+    while p < spec.len() {
+        if spec.substring(p, p + 1) == ":" {
+            at = p
+        }
+        p = p + 1
+    }
+    if at <= 0 or at == spec.len() - 1 {
+        return []
+    }
+    var line : string = spec.substring(at + 1, spec.len())
+    var i : int32 = 0
+    while i < line.len() {
+        var c : string = line.substring(i, i + 1)
+        if c < "0" or c > "9" {
+            return []
+        }
+        i = i + 1
+    }
+    return [spec.substring(0, at), line]
+}
+
+/#
+The names the adapter may know a function `name` by: the name as given, then, for a
+qualified name, its module joined with `_` (`geo.area`: `geo_area`) and a method
+as `<Class>@<method>` (`geo.Point.manhattan`: `geo_Point@manhattan`).
+#/
+fn function_candidates(name : string) -> array<string> {
+    var out : array<string> = [name]
+    var parts : array<string> = name.split(".")
+    if parts.len() == 2 {
+        out.append(parts[0] + "@" + parts[1])
+    }
+    var k : int32 = 1
+    while k < parts.len() {
+        var head : array<string> = []
+        var i : int32 = 0
+        while i < k {
+            head.append(parts[i])
+            i = i + 1
+        }
+        var mod_name : string = head.join("_")
+        var rest : int32 = parts.len() - k
+        if rest == 1 {
+            out.append(mod_name + "_" + parts[k])
+        } else if rest == 2 {
+            out.append(mod_name + "_" + parts[k] + "@" + parts[k + 1])
+        }
+        k = k + 1
+    }
+    var unique : array<string> = []
+    for var c in out {
+        if not unique.contains(c) {
+            unique.append(c)
+        }
+    }
+    return unique
+}
+
+/# The variables of `reference`, expanded down to `depth` (2.17 rule 5). #/
+fn debug_variables(var s : DapSession, reference : int64, depth : int64) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = encoding.json.json_array()
+    var arguments : encoding.json.JsonValue = encoding.json.json_object()
+    arguments.set("variablesReference", encoding.json.json_int(reference))
+    var r : encoding.json.JsonValue = s.try_request("variables", arguments)
+    if not r.has("body") or not r["body"].has("variables") {
+        return out
+    }
+    var list : encoding.json.JsonValue = r["body"].get("variables")
+    var i : int32 = 0
+    while i < list.len() and i < DEBUG_MAX_ENTRIES {
+        var v : encoding.json.JsonValue = list.at(i)
+        var j : encoding.json.JsonValue = encoding.json.json_object()
+        var name : string = field(v, "name")
+        j.set("name", encoding.json.json_string(name))
+        j.set("type", encoding.json.json_string(field(v, "type")))
+        j.set("value", encoding.json.json_string(field(v, "value")))
+        var child : int64 = int_field(v, "variablesReference")
+        if child > 0 and depth > 0 {
+            var inner : encoding.json.JsonValue = debug_variables(s, child, depth - 1)
+            var key : string = "fields"
+            if inner.len() > 0 and field(inner.at(0), "name").starts_with("[") {
+                key = "elements"
+            }
+            j.set(key, inner)
+        }
+        out.push(j)
+        i = i + 1
+    }
+    return out
+}
+
+/# What the program is stopped on (2.17 rule 3, 4): the place, the stack, the locals, the watches, the exception. #/
+/# The module the source file `path` declares (`declared_module`), "" for a program or a file that cannot be read. #/
+fn frame_module(path : string) -> string {
+    if path == "" or not fs.is_file(path) {
+        return ""
+    }
+    try {
+        return declared_module(io.file.read_bytes(path).from_utf8())
+    } catch (e : Exception) {
+    }
+    return ""
+}
+
+/#
+A function's name as Koloq writes it, from the VM's (2.17): the module prefix, its parts
+joined with `_`, becomes the module's dotted name (`geo_area`: `geo.area`), and a method's
+`<Class>@<method>` becomes `<Class>.<method>` (`geo_Point@manhattan`: `geo.Point.manhattan`).
+`mod_name` is the module of the frame's file; a name it does not start with is left as it is,
+its `@` alone turned into a dot.
+#/
+fn koloq_name(vm : string, mod_name : string) -> string {
+    var name : string = vm
+    var prefix : string = ""
+    if mod_name != "" {
+        var mangled : string = mod_name.replace(".", "_") + "_"
+        if name.starts_with(mangled) {
+            prefix = mod_name + "."
+            name = name.substring(mangled.len(), name.len())
+        }
+    }
+    return prefix + name.replace("@", ".")
+}
+
+fn record_stop(var s : DapSession, t : DebugTarget, stopped : encoding.json.JsonValue, watch : array<string>, depth : int64) -> encoding.json.JsonValue {
+    var body : encoding.json.JsonValue = stopped.get("body")
+    var thread : int64 = int_field(body, "threadId")
+    var reason : string = field(body, "reason")
+    if reason == "function breakpoint" {
+        reason = "function"
+    }
+    var stop : encoding.json.JsonValue = encoding.json.json_object()
+    stop.set("reason", encoding.json.json_string(reason))
+    var arguments : encoding.json.JsonValue = encoding.json.json_object()
+    arguments.set("threadId", encoding.json.json_int(thread))
+    var trace : encoding.json.JsonValue = s.request("stackTrace", arguments)
+    var frames : encoding.json.JsonValue = encoding.json.json_array()
+    if trace.has("stackFrames") {
+        frames = trace.get("stackFrames")
+    }
+    var stack : encoding.json.JsonValue = encoding.json.json_array()
+    var i : int32 = 0
+    while i < frames.len() and i < DEBUG_MAX_ENTRIES {
+        var f : encoding.json.JsonValue = frames.at(i)
+        var path : string = ""
+        if f.has("source") and f["source"].is_object() {
+            path = field(f.get("source"), "path")
+        }
+        var j : encoding.json.JsonValue = encoding.json.json_object()
+        var shown : string = debug_path(t, path)
+        var source : string = path
+        if not fs.is_file(source) and shown != "" {
+            source = t.root + "/" + shown
+        }
+        j.set("function", encoding.json.json_string(koloq_name(field(f, "name"), frame_module(source))))
+        j.set("file", encoding.json.json_string(shown))
+        j.set("line", encoding.json.json_int(int_field(f, "line")))
+        stack.push(j)
+        i = i + 1
+    }
+    if stack.len() > 0 {
+        stop.set("file", stack[0].get("file"))
+        stop.set("line", stack[0].get("line"))
+        stop.set("function", stack[0].get("function"))
+    } else {
+        stop.set("file", encoding.json.json_string(""))
+        stop.set("line", encoding.json.json_int(0))
+        stop.set("function", encoding.json.json_string(""))
+    }
+    stop.set("stack", stack)
+    var locals : encoding.json.JsonValue = encoding.json.json_array()
+    var watches : encoding.json.JsonValue = encoding.json.json_array()
+    if frames.len() > 0 {
+        var frame : int64 = int_field(frames.at(0), "id")
+        var sa : encoding.json.JsonValue = encoding.json.json_object()
+        sa.set("frameId", encoding.json.json_int(frame))
+        var scopes : encoding.json.JsonValue = s.request("scopes", sa)
+        if scopes.has("scopes") {
+            var list : encoding.json.JsonValue = scopes.get("scopes")
+            var k : int32 = 0
+            while k < list.len() {
+                if field(list.at(k), "name") == "Locals" {
+                    locals = debug_variables(s, int_field(list.at(k), "variablesReference"), depth)
+                }
+                k = k + 1
+            }
+        }
+        for var expression in watch {
+            var ea : encoding.json.JsonValue = encoding.json.json_object()
+            ea.set("expression", encoding.json.json_string(expression))
+            ea.set("frameId", encoding.json.json_int(frame))
+            ea.set("context", encoding.json.json_string("watch"))
+            var r : encoding.json.JsonValue = s.try_request("evaluate", ea)
+            var w : encoding.json.JsonValue = encoding.json.json_object()
+            w.set("expression", encoding.json.json_string(expression))
+            var result : string = ""
+            if r.has("body") and r["body"].is_object() {
+                result = field(r.get("body"), "result")
+            }
+            if r.has("success") and r["success"].is_bool() and r["success"].as_bool() and r.has("body") and result.starts_with("Error: ") {
+                // The adapter answers an expression it cannot evaluate with its message as the result.
+                w.set("value", encoding.json.json_string(""))
+                w.set("error", encoding.json.json_string(result.substring(7, result.len())))
+            } else if r.has("success") and r["success"].is_bool() and r["success"].as_bool() and r.has("body") {
+                w.set("value", encoding.json.json_string(result))
+                w.set("error", encoding.json.json_string(""))
+            } else {
+                var message : string = field(r, "message")
+                if message == "" {
+                    message = "cannot evaluate"
+                }
+                w.set("value", encoding.json.json_string(""))
+                w.set("error", encoding.json.json_string(message))
+            }
+            watches.push(w)
+        }
+    }
+    stop.set("locals", locals)
+    stop.set("watch", watches)
+    if reason == "exception" {
+        var info : encoding.json.JsonValue = s.try_request("exceptionInfo", arguments)
+        var e : encoding.json.JsonValue = encoding.json.json_object()
+        var type_name : string = ""
+        var message : string = ""
+        if info.has("body") {
+            var b : encoding.json.JsonValue = info.get("body")
+            type_name = field(b, "exceptionId")
+            if b.has("details") and b["details"].is_object() {
+                if field(b.get("details"), "typeName") != "" {
+                    type_name = field(b.get("details"), "typeName")
+                }
+                message = field(b.get("details"), "message")
+            }
+        }
+        e.set("type", encoding.json.json_string(type_name))
+        e.set("message", encoding.json.json_string(message))
+        stop.set("exception", e)
+    } else {
+        stop.set("exception", encoding.json.json_null())
+    }
+    return stop
+}
+
+/#
+Run `t` under the adapter with the breakpoints of `args` and record its stops into
+`out` (2.17 rules 2 to 6, 4.7).
+#/
+fn debug_run(var ctx : Context, t : DebugTarget, args : encoding.json.JsonValue, timeout_ms : int64, var out : encoding.json.JsonValue) {
+    var max_stops : int64 = arg_int(args, "max_stops", 10)
+    if max_stops < 1 or max_stops > 100 {
+        throw CallError("max_stops is from 1 to 100")
+    }
+    var depth : int64 = arg_int(args, "depth", 2)
+    if depth < 0 or depth > 5 {
+        throw CallError("depth is from 0 to 5")
+    }
+    var on_exception : string = arg_string(args, "stop_on_exception", "uncaught")
+    if on_exception != "none" and on_exception != "uncaught" and on_exception != "all" {
+        throw CallError("stop_on_exception is none, uncaught or all")
+    }
+    var stdin : string = arg_string(args, "stdin", "")
+    var watch : array<string> = arg_strings(args, "watch")
+    // The breakpoints, by file then by function.
+    var files : array<string> = []
+    var lines_of_file : map<string, array<int64>> = {}
+    var specs_of_file : map<string, array<string>> = {}
+    var functions : array<string> = []
+    for var spec in arg_strings(args, "breakpoints") {
+        var parts : array<string> = line_breakpoint(spec)
+        if parts.len() == 2 {
+            if not files.contains(parts[0]) {
+                files.append(parts[0])
+                lines_of_file[parts[0]] = []
+                specs_of_file[parts[0]] = []
+            }
+            var ls : array<int64> = lines_of_file[parts[0]]
+            ls.append(parts[1].parse_int64())
+            lines_of_file[parts[0]] = ls
+            var ss : array<string> = specs_of_file[parts[0]]
+            ss.append(spec)
+            specs_of_file[parts[0]] = ss
+        } else {
+            functions.append(spec)
+        }
+    }
+
+    var argv : array<string> = ["--heap-size", ctx.options.run_heap]
+    argv.extend(t.vm_args)
+    var cmd : process.Command = process.Command.create(adapter_path(ctx))
+    if t.clear_env and ctx.no_network {
+        cmd = isolated(ctx, adapter_path(ctx), argv)
+    } else {
+        _ = cmd.args(argv)
+    }
+    _ = cmd.current_dir(t.cwd)
+    if t.clear_env {
+        _ = cmd.env_clear()
+        _ = cmd.env("PATH", os.get_env_or("PATH", "/usr/bin:/bin"))
+        _ = cmd.env("HOME", t.cwd)
+        _ = cmd.env("TMPDIR", t.cwd)
+        _ = cmd.env("LANG", os.get_env_or("LANG", "C.UTF-8"))
+        _ = cmd.env("KOLOQ_STD_LIB", ctx.lib_dir)
+        _ = cmd.env("KOLOQ_STD_BIN", ctx.bin_dir)
+    }
+    for var k in t.env.keys() {
+        _ = cmd.env(k, t.env[k])
+    }
+    _ = cmd.stdin(process.Stdio.PIPE)
+    _ = cmd.stdout(process.Stdio.PIPE)
+    _ = cmd.stderr(process.Stdio.NULL)
+    var child : process.Child = cmd.start()
+    var s : DapSession = DapSession(child, timeout_ms)
+    var stops : encoding.json.JsonValue = encoding.json.json_array()
+    var unmatched : encoding.json.JsonValue = encoding.json.json_array()
+    var stdout : string = ""
+    var stderr : string = ""
+    var exit_code : encoding.json.JsonValue = encoding.json.json_null()
+    var timed_out : bool = false
+    var stops_truncated : bool = false
+    try {
+        var hello : encoding.json.JsonValue = encoding.json.json_object()
+        hello.set("clientID", encoding.json.json_string("koloq-mcp"))
+        hello.set("adapterID", encoding.json.json_string("koloq"))
+        hello.set("linesStartAt1", encoding.json.json_bool(true))
+        hello.set("columnsStartAt1", encoding.json.json_bool(true))
+        _ = s.request("initialize", hello)
+        var launch : encoding.json.JsonValue = encoding.json.json_object()
+        launch.set("program", encoding.json.json_string(t.nxe))
+        launch.set("stopOnEntry", encoding.json.json_bool(false))
+        launch.set("cwd", encoding.json.json_string(t.cwd))
+        if stdin != "" {
+            // The adapter feeds it to the program through a pipe (launch `stdin`, VM 127).
+            launch.set("stdin", encoding.json.json_string(stdin))
+        }
+        var la : encoding.json.JsonValue = encoding.json.json_array()
+        for var a in t.args {
+            la.push(encoding.json.json_string(a))
+        }
+        launch.set("args", la)
+        if t.source_roots.is_object() {
+            launch.set("sourceRoots", t.source_roots)
+        }
+        _ = s.request("launch", launch)
+        for var file in files {
+            var src : encoding.json.JsonValue = encoding.json.json_object()
+            src.set("path", encoding.json.json_string(t.root + "/" + file))
+            var bps : encoding.json.JsonValue = encoding.json.json_array()
+            for var line in lines_of_file[file] {
+                var b : encoding.json.JsonValue = encoding.json.json_object()
+                b.set("line", encoding.json.json_int(line))
+                bps.push(b)
+            }
+            var sb : encoding.json.JsonValue = encoding.json.json_object()
+            sb.set("source", src)
+            sb.set("breakpoints", bps)
+            var r : encoding.json.JsonValue = s.request("setBreakpoints", sb)
+            var answered : encoding.json.JsonValue = encoding.json.json_array()
+            if r.has("breakpoints") {
+                answered = r.get("breakpoints")
+            }
+            var specs : array<string> = specs_of_file[file]
+            var i : int32 = 0
+            while i < specs.len() {
+                var verified : bool = i < answered.len() and answered[i].has("verified") and answered[i]["verified"].as_bool()
+                if not verified {
+                    unmatched.push(encoding.json.json_string(specs[i]))
+                }
+                i = i + 1
+            }
+        }
+        if functions.len() > 0 {
+            var fbs : encoding.json.JsonValue = encoding.json.json_array()
+            // Each name with the forms the adapter may know it by, the one asked for matched when one of them is.
+            var owners : array<int32> = []
+            var fi : int32 = 0
+            while fi < functions.len() {
+                for var candidate in function_candidates(functions[fi]) {
+                    var b : encoding.json.JsonValue = encoding.json.json_object()
+                    b.set("name", encoding.json.json_string(candidate))
+                    fbs.push(b)
+                    owners.append(fi)
+                }
+                fi = fi + 1
+            }
+            var fa : encoding.json.JsonValue = encoding.json.json_object()
+            fa.set("breakpoints", fbs)
+            var r : encoding.json.JsonValue = s.request("setFunctionBreakpoints", fa)
+            var answered : encoding.json.JsonValue = encoding.json.json_array()
+            if r.has("breakpoints") {
+                answered = r.get("breakpoints")
+            }
+            var matched : array<bool> = []
+            for var f in functions {
+                matched.append(false)
+            }
+            var i : int32 = 0
+            while i < owners.len() {
+                if i < answered.len() and answered[i].has("verified") and answered[i]["verified"].as_bool() {
+                    matched[owners[i]] = true
+                }
+                i = i + 1
+            }
+            i = 0
+            while i < functions.len() {
+                if not matched[i] {
+                    unmatched.push(encoding.json.json_string(functions[i]))
+                }
+                i = i + 1
+            }
+        }
+        var filters : encoding.json.JsonValue = encoding.json.json_array()
+        if on_exception != "none" {
+            filters.push(encoding.json.json_string(on_exception))
+        }
+        var ea : encoding.json.JsonValue = encoding.json.json_object()
+        ea.set("filters", filters)
+        _ = s.request("setExceptionBreakpoints", ea)
+        _ = s.request("configurationDone", encoding.json.json_object())
+
+        var finished : bool = false
+        while not finished {
+            var ev : encoding.json.JsonValue = s.next_event()
+            if ev.is_null() {
+                if s.closed {
+                    finished = true
+                } else {
+                    timed_out = true
+                    finished = true
+                }
+                continue
+            }
+            var name : string = field(ev, "event")
+            if name == "output" and ev.has("body") {
+                var category : string = field(ev.get("body"), "category")
+                if category == "stdout" {
+                    stdout = stdout + field(ev.get("body"), "output")
+                } else if category == "stderr" {
+                    stderr = stderr + field(ev.get("body"), "output")
+                }
+            } else if name == "stopped" {
+                var thread : int64 = int_field(ev.get("body"), "threadId")
+                if stops.len() < max_stops {
+                    stops.push(record_stop(s, t, ev, watch, depth))
+                }
+                if stops.len() >= max_stops and not stops_truncated {
+                    // No more stops: the breakpoints are cleared, the program runs to its end (rule 3).
+                    stops_truncated = true
+                    for var file in files {
+                        var src : encoding.json.JsonValue = encoding.json.json_object()
+                        src.set("path", encoding.json.json_string(t.root + "/" + file))
+                        var sb : encoding.json.JsonValue = encoding.json.json_object()
+                        sb.set("source", src)
+                        sb.set("breakpoints", encoding.json.json_array())
+                        _ = s.try_request("setBreakpoints", sb)
+                    }
+                    var none : encoding.json.JsonValue = encoding.json.json_object()
+                    none.set("breakpoints", encoding.json.json_array())
+                    _ = s.try_request("setFunctionBreakpoints", none)
+                    var nofilter : encoding.json.JsonValue = encoding.json.json_object()
+                    nofilter.set("filters", encoding.json.json_array())
+                    _ = s.try_request("setExceptionBreakpoints", nofilter)
+                }
+                var ca : encoding.json.JsonValue = encoding.json.json_object()
+                ca.set("threadId", encoding.json.json_int(thread))
+                _ = s.try_request("continue", ca)
+            } else if name == "exited" and ev.has("body") {
+                exit_code = encoding.json.json_int(int_field(ev.get("body"), "exitCode"))
+            } else if name == "terminated" {
+                finished = true
+            }
+        }
+    } catch (e : AdapterError) {
+        child.kill()
+        _ = child.wait()
+        if s.left_ms() <= 0 {
+            timed_out = true
+        } else {
+            throw e
+        }
+    }
+    if timed_out {
+        child.kill()
+        exit_code = encoding.json.json_null()
+    } else {
+        try {
+            child.stdin().close()
+        } catch (e : Exception) {
+            // already closed
+        }
+        if not child.wait_timeout(time.Duration.from_millis(2000)) {
+            child.kill()
+        }
+    }
+    _ = child.wait()
+    out.set("stops", stops)
+    out.set("unmatched", unmatched)
+    out.set("exit_code", exit_code)
+    out.set("stdout", encoding.json.json_string(cut(stdout)))
+    out.set("stderr", encoding.json.json_string(cut(stderr)))
+    out.set("timed_out", encoding.json.json_bool(timed_out))
+    out.set("truncated", encoding.json.json_bool(stdout.len() > OUTPUT_MAX_CHARS or stderr.len() > OUTPUT_MAX_CHARS))
+    out.set("stops_truncated", encoding.json.json_bool(stops_truncated))
+    out.set("duration_ms", encoding.json.json_int(s.started.elapsed().as_millis()))
+}
+
+class DebugTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_debug", "Run a Koloq program under the debugger, in one call: it stops at the breakpoints (file:line or a function name) and where an exception is thrown, and returns at each stop the place, the stack, the local variables and the watch expressions, then the program's exit code and output. A snippet (source or files), or the project's program (project: true).",
+            ai.schema.object()
+                .optional("source", ai.schema.text("One file, named main.kq."))
+                .optional("files", files_schema())
+                .optional("project", ai.schema.boolean("Debug the program of the project, built as koloq_run builds it."))
+                .optional("member", ai.schema.text("With project: the member whose program runs."))
+                .optional("profile", ai.schema.text("With project: the profile (default debug)."))
+                .optional("breakpoints", ai.schema.list(ai.schema.text(), "Where to stop: file:line (main.kq:12, src/lib.kq:30) or a function name (main, geo.area)."))
+                .optional("stop_on_exception", ai.schema.text("none, uncaught (default) or all."))
+                .optional("watch", ai.schema.list(ai.schema.text(), "Expressions evaluated at each stop."))
+                .optional("max_stops", ai.schema.integer("The most stops recorded, from 1 to 100 (default 10)."))
+                .optional("depth", ai.schema.integer("How deep structured values are expanded, from 0 to 5 (default 2)."))
+                .optional("args", ai.schema.list(ai.schema.text(), "The program's arguments."))
+                .optional("stdin", ai.schema.text("The program's standard input; it ends after this text."))
+                .optional("timeout_ms", ai.schema.integer("The longest debugged run, in milliseconds (default 10000).")))
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var timeout_ms : int64 = timeout_of(self.ctx, args, 10000)
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        if arg_bool(args, "project", false) {
+            if self.ctx.project == "" {
+                throw CallError("koloq-mcp runs without a project: project is not available")
+            }
+            return self.debug_project(args, timeout_ms)
+        }
+        var snippet : Snippet = Snippet(args)
+        var dir : fs.temp.TempDir = call_dir()
+        try {
+            var c : Compiled = compile_snippet(self.ctx, snippet, dir.path, "program", "off")
+            var built : bool = c.ok and not has_error(c)
+            out.set("compiled", encoding.json.json_bool(built))
+            out.set("diagnostics", c.diagnostics)
+            if built {
+                var t : DebugTarget = DebugTarget()
+                t.nxe = c.nxe_path
+                t.args = arg_strings(args, "args")
+                t.cwd = dir.path_in("run")
+                fs.mkdir_all(t.cwd)
+                t.root = dir.path + "/src"
+                t.files = fs.walk_files(t.root)
+                if fs.is_dir(dir.path + "/libs") {
+                    t.vm_args = ["-l", dir.path + "/libs"]
+                }
+                debug_run(self.ctx, t, args, timeout_ms, out)
+            } else {
+                not_run_debug(out)
+            }
+        } finally {
+            dir.remove()
+        }
+        return out
+    }
+
+    /# The program of the project, built and started as koloq_run does (2.17 rule 2). #/
+    fn debug_project(args : encoding.json.JsonValue, timeout_ms : int64) var -> encoding.json.JsonValue {
+        var argv : array<string> = ["run", "--print", "--json"]
+        argv.extend(build_options(args))
+        argv.extend(profile_options(args))
+        argv.append("--")
+        argv.extend(arg_strings(args, "args"))
+        var printed : NxpkgOutput = run_nxpkg(self.ctx, argv)
+        var r : BuildReport = build_report(self.ctx, printed)
+        var plan : encoding.json.JsonValue = encoding.json.json_null()
+        if r.ok {
+            try {
+                plan = encoding.json.parse(printed.stdout)
+            } catch (e : Exception) {
+                r.ok = false
+                r.errors.push(package_error("", 0, 0, cut(("koloq run --print gave no command: " + printed.stdout).trim())))
+            }
+        }
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        out.set("compiled", encoding.json.json_bool(r.ok))
+        out.set("diagnostics", r.diagnostics)
+        out.set("errors", r.errors)
+        if not r.ok {
+            not_run_debug(out)
+            return out
+        }
+        var t : DebugTarget = DebugTarget()
+        t.nxe = field(plan, "program")
+        t.args = strings_of(plan, "args")
+        t.cwd = field(plan, "cwd")
+        if t.cwd == "" {
+            t.cwd = self.ctx.project
+        }
+        t.vm_args = strings_of(plan, "vm_args")
+        t.clear_env = false
+        t.root = self.ctx.project
+        if plan.has("env") and plan["env"].is_object() {
+            var env : encoding.json.JsonValue = plan.get("env")
+            for var k in env.keys() {
+                if env.get(k).is_string() {
+                    t.env[k] = env.get(k).as_string()
+                }
+            }
+        }
+        if plan.has("source_roots") {
+            t.source_roots = plan.get("source_roots")
+        }
+        debug_run(self.ctx, t, args, timeout_ms, out)
+        return out
+    }
+}

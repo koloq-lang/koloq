@@ -1,0 +1,1573 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.codegen.expr: the paths: indexes, slices, calls on what a path reads.
+module kqtc.codegen.expr
+
+import kqtc.codegen.session
+import kqtc.codegen.vmtypes
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+import kqtc.names
+
+// ----- paths: indexes, slices, calls on what a path reads -----
+
+/# The language type `t` seen through its typedefs; -1 for none. #/
+fn _true(u : kqtc.codegen.session.Session, t : int32) -> int32 {
+    if t < 0 {
+        return -1
+    }
+    return kqtc.frontend.sema.true_type(u.s, t)
+}
+
+export fn code_of(u : kqtc.codegen.session.Session, t : int32) -> uint16 {
+    var seen : int32 = kqtc.codegen.expr._true(u, t)
+    if seen < 0 {
+        return kqtc.frontend.syntax.SYN_EMPTY
+    }
+    return u.s.types.codes[seen]
+}
+
+/# The parts of the path `id` as the generator reads them: `flat_parts`, without a leading `global` (the keyword names the module's scope, the name after it is resolved as written alone). #/
+export fn parts_of(u : kqtc.codegen.session.Session, id : int32) -> array<int32> {
+    var parts : array<int32> = kqtc.frontend.sema.flat_parts(u.s, id)
+    if parts.len() > 1 and u.s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.GLOBAL {
+        var rest : array<int32> = []
+        var i : int32 = 1
+        while i < parts.len() {
+            rest.append(parts[i])
+            i = i + 1
+        }
+        return rest
+    }
+    return parts
+}
+
+/# The element type of the array or string type `t`: -1 when `t` is neither. #/
+export fn element_of(var u : kqtc.codegen.session.Session, t : int32) -> int32 {
+    var code : uint16 = kqtc.codegen.expr.code_of(u, t)
+    if code == kqtc.frontend.syntax.SYN_STRING {
+        return kqtc.frontend.sema.primitive(u.s, kqtc.frontend.syntax.SYN_CHAR)
+    }
+    if code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_LIST or code == kqtc.frontend.syntax.SYN_ITERATOR {
+        // an iterator's element too: a loop variable of another type converts what `next` gives
+        var seen : int32 = kqtc.codegen.expr._true(u, t)
+        if u.s.types.counts[seen] > 0 {
+            return u.s.types.child(seen, 0)
+        }
+    }
+    return -1
+}
+
+/# The parts of the path `id` up to `upto` (excluded): the head's value, then each index or slice applied; the type read in `lang[0]`. #/
+/# Whether the part `part` is a name (`a`, or a name chained to a call's result), including `self` and `super`. #/
+fn _is_name(var u : kqtc.codegen.session.Session, part : int32) -> bool {
+    var k : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[part]
+    return k == kqtc.frontend.ast.NodeKind.NAME or k == kqtc.frontend.ast.NodeKind.CHAINED or k == kqtc.frontend.ast.NodeKind.SELF or k == kqtc.frontend.ast.NodeKind.SUPER
+}
+
+/# The parts of a path with the base of a leading index flattened before it (`self.items[i].x`: `self`, `items`, `[i]`, `x`); `ref[0]` the identifier the analysis resolved the head on. #/
+fn _expanded(var u : kqtc.codegen.session.Session, id : int32, parts : array<int32>, var ref : array<int32>) -> array<int32> {
+    ref[0] = id
+    var out : array<int32> = []
+    for var part in parts {
+        if u.s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.GLOBAL and out.len() == 0 {
+            continue   // `global.x`: the keyword names the module's scope, the name after it is resolved as written alone
+        }
+        if u.s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.ACCESSOR {
+            // what the index reads: a name (a field, the head's name), an identifier (a path), or the step before (chained)
+            // (a list already flattened keeps its base before the index: not added twice)
+            var base : int32 = u.s.tree.child(part, kqtc.frontend.ast.Role.IDENT)
+            if base >= 0 and u.s.tree.kinds[base] == kqtc.frontend.ast.NodeKind.IDENT {
+                var inner_parts : array<int32> = kqtc.frontend.sema.flat_parts(u.s, base)
+                if inner_parts.len() == 0 or not parts.contains(inner_parts[0]) {
+                    var inner : array<int32> = [base]
+                    out.extend(kqtc.codegen.expr._expanded(u, base, inner_parts, inner))
+                    if out.len() > 0 and not u.s.expr_ref.contains(id) and u.s.expr_ref.contains(inner[0]) and ref[0] == id {
+                        ref[0] = inner[0]
+                    }
+                }
+            } else if base >= 0 and u.s.tree.kinds[base] == kqtc.frontend.ast.NodeKind.NAME and not parts.contains(base) {
+                out.append(base)
+            } else if base >= 0 and u.s.tree.kinds[base] == kqtc.frontend.ast.NodeKind.SELF and out.len() == 0 {
+                // `self[i]`: the object itself, then the index its class's indexer reads
+                out.append(base)
+            }
+        }
+        out.append(part)
+    }
+    return out
+}
+
+fn _walk(var u : kqtc.codegen.session.Session, at : int32, given : array<int32>, upto_given : int32, var lang : array<int32>) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var cur : Val = none
+    var ref : array<int32> = [at]
+    var parts : array<int32> = kqtc.codegen.expr._expanded(u, at, given, ref)
+    var id : int32 = ref[0]
+    var upto : int32 = upto_given + (parts.len() - given.len())
+    var t : int32 = -1
+    var i : int32 = 0
+    var head_seen : bool = false
+    // a call at the head (`f().x`, `h.get(1).name`: names, the call, then what is chained to its result)
+    var first_call : int32 = 0
+    while first_call < parts.len() and kqtc.codegen.expr._is_name(u, parts[first_call]) {
+        first_call = first_call + 1
+    }
+    if first_call < parts.len() and u.s.tree.kinds[parts[first_call]] == kqtc.frontend.ast.NodeKind.CALL and first_call < upto {
+        cur = kqtc.codegen.expr._call(u, id, parts[first_call], -1)
+        if not u.going() {
+            return none
+        }
+        if cur.kind != kqtc.codegen.expr.SLOT or cur.vm == kqtc.codegen.session.VM_NONE {
+            u.stop(at, "path after a call that returns nothing")
+            return none
+        }
+        t = cur.lang
+        i = first_call + 1
+        head_seen = true
+    } else if parts.len() > 0 and (u.s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.SELF or u.s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.SUPER) {
+        // `self.…`, `super.…`: from the instance (`super<C>.…` from its `C` part: model (B))
+        cur = kqtc.codegen.expr.super_val(u, parts[0], id)
+        if not u.going() {
+            return none
+        }
+        t = cur.lang
+        i = 1
+        head_seen = true
+    } else {
+        if not u.s.expr_ref.contains(id) {
+            u.stop(id, "path the analysis did not resolve")
+            return none
+        }
+        var decl : int32 = u.s.expr_ref[id]
+        if u.s.implicit_self.contains(id) {
+            // an attribute named alone at the head (`items.append(v)`, `names[0] = x`): the analysis put the class in its place
+            decl = u.s.implicit_self[id]
+        }
+        var dk : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[decl]
+        if dk != kqtc.frontend.ast.NodeKind.VAR_DECL and dk != kqtc.frontend.ast.NodeKind.ARGUMENT and dk != kqtc.frontend.ast.NodeKind.CONST_DECL and not (dk == kqtc.frontend.ast.NodeKind.ENUM_VALUE and u.s.tree.parents[decl] >= 0) {
+            u.stop(id, "path into a declaration of kind {cast<int32>(dk)}")
+            return none
+        }
+        var member : int32 = u.s.tree.parents[decl]
+        if dk == kqtc.frontend.ast.NodeKind.ENUM_VALUE {
+            // a member of an enum at the head (`Color.RED.method()`): its value, of the enum's type
+            cur = kqtc.codegen.expr._int_lit(u.s.tree.int_value(decl, kqtc.frontend.ast.Attr.VALUE_INT), kqtc.codegen.session.VM_INT32)
+            cur.vm = kqtc.codegen.vmtypes.convert_decl(u.typing, member)
+            if not u.check_u1(id) {
+                return none
+            }
+            t = u.s.types.add(kqtc.frontend.syntax.SYN_ENUM, member)
+            cur.lang = t
+            while i < upto and i < parts.len() and u.s.tree.kinds[parts[i]] == kqtc.frontend.ast.NodeKind.NAME {
+                i = i + 1
+            }
+            head_seen = true
+        } else if dk == kqtc.frontend.ast.NodeKind.CONST_DECL {
+            // a constant at the head (`TABLE[i]`, `module.LIMITS[0]`): its value, then the steps
+            t = u.s.type_in(u.s.decl_type, decl)
+            cur = kqtc.codegen.expr.constant(u, decl, t, id)
+            if not u.going() {
+                return none
+            }
+            var named_c : int32 = 1
+            if u.s.head_parts.contains(id) {
+                named_c = u.s.head_parts[id]
+            } else {
+                // `math.TAU`, `Class.LIMIT`: the names up to the constant's
+                var k : int32 = 0
+                while k < parts.len() and u.s.tree.kinds[parts[k]] == kqtc.frontend.ast.NodeKind.NAME {
+                    if u.s.tree.texts[parts[k]] == u.s.name_of(decl) {
+                        named_c = k + 1
+                    }
+                    k = k + 1
+                }
+            }
+            // a generic class with its types (`Class<types>.member`) is one part, the first
+            while i < named_c and i < upto and (u.s.tree.kinds[parts[i]] == kqtc.frontend.ast.NodeKind.NAME or (i == 0 and u.s.tree.kinds[parts[i]] == kqtc.frontend.ast.NodeKind.IDENT)) {
+                i = i + 1
+            }
+            head_seen = true
+        } else if member >= 0 and u.s.tree.kinds[member] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER and not u.s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC) {
+            // an attribute named alone: a field of `self`, the name is the first step
+            cur = kqtc.codegen.expr.self_val(u, id)
+            if not u.going() {
+                return none
+            }
+            t = cur.lang
+            head_seen = true
+        } else {
+            cur = kqtc.codegen.expr.variable(u, id, decl)
+            if not u.going() {
+                return none
+            }
+            t = u.s.type_in(u.s.decl_type, decl)
+            // the names of the head: `x`, `module.x`, `Class.x` -- up to the one that names the declaration
+            var named : int32 = 1
+            if u.slots.contains(decl) {
+                // a local or a parameter is its first part alone: `a.a` reads the field `a` of the variable `a`
+                named = 1
+            } else if u.s.head_parts.contains(id) {
+                named = u.s.head_parts[id]
+            } else if kqtc.codegen.expr._named_through(u, parts, decl) {
+                named = parts.len()
+            } else if member >= 0 and u.s.tree.kinds[member] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER {
+                var k : int32 = 0
+                while k < parts.len() and u.s.tree.kinds[parts[k]] == kqtc.frontend.ast.NodeKind.NAME {
+                    if u.s.tree.texts[parts[k]] == u.s.name_of(decl) {
+                        named = k + 1
+                    }
+                    k = k + 1
+                }
+            }
+            // a generic class with its types (`Class<types>.member`) is one part, the first
+            while i < named and i < upto and (u.s.tree.kinds[parts[i]] == kqtc.frontend.ast.NodeKind.NAME or (i == 0 and u.s.tree.kinds[parts[i]] == kqtc.frontend.ast.NodeKind.IDENT)) {
+                i = i + 1
+            }
+            head_seen = true
+        }
+    }
+    while i < upto {
+        var part : int32 = parts[i]
+        var kind : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[part]
+        if kind == kqtc.frontend.ast.NodeKind.NAME and not head_seen {
+            head_seen = true
+        } else if kind == kqtc.frontend.ast.NodeKind.NAME or kind == kqtc.frontend.ast.NodeKind.CHAINED {
+            cur = kqtc.codegen.expr._field_step(u, part, cur, t, u.s.tree.texts[part], lang)
+            if not u.going() {
+                return none
+            }
+            t = lang[0]
+        } else if kind == kqtc.frontend.ast.NodeKind.CALL {
+            // `a.f().g()`: a call on what the steps before read
+            cur = kqtc.codegen.expr._call_on(u, id, part, cur, t)
+            if not u.going() {
+                return none
+            }
+            if cur.kind != kqtc.codegen.expr.SLOT or cur.vm == kqtc.codegen.session.VM_NONE {
+                if i + 1 < upto {
+                    u.stop(at, "path after a call that returns nothing")
+                    return none
+                }
+            }
+            t = cur.lang
+        } else if kind == kqtc.frontend.ast.NodeKind.ACCESSOR {
+            head_seen = true
+            var slices : int32 = u.s.tree.child(part, kqtc.frontend.ast.Role.SLICES)
+            if slices < 0 {
+                u.stop(part, "index without its slices")
+                return none
+            }
+            for var slice in u.s.tree.children(slices, kqtc.frontend.ast.Role.SLICES) {
+                cur = kqtc.codegen.expr._index_step(u, part, slice, cur, t, lang)
+                if not u.going() {
+                    return none
+                }
+                t = lang[0]
+            }
+        } else {
+            u.stop(part, "path with a part of kind {cast<int32>(kind)}")
+            return none
+        }
+        i = i + 1
+    }
+    lang[0] = t
+    return cur
+}
+
+/# `cur[slice]`: an element of an array or a character of a string, or a slice of either; the type read in `lang[0]`. #/
+fn _index_step(var u : kqtc.codegen.session.Session, at : int32, slice : int32, cur : Val, t : int32, var lang : array<int32>) -> Val {
+    if kqtc.codegen.expr.code_of(u, t) == kqtc.frontend.syntax.SYN_POINTER {
+        // `p[i]`, `v.rows[1]`: the array, the map or the string the pointer points to
+        var through : Val = kqtc.codegen.expr.deref_val(u, cur, t, at)
+        if not u.going() {
+            return Val(kqtc.codegen.expr.LIT)
+        }
+        return kqtc.codegen.expr._index_step_on(u, at, slice, through, kqtc.codegen.expr.through_pointer(u, t), lang)
+    }
+    return kqtc.codegen.expr._index_step_on(u, at, slice, cur, t, lang)
+}
+
+fn _index_step_on(var u : kqtc.codegen.session.Session, at : int32, slice : int32, cur : Val, t : int32, var lang : array<int32>) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var code : uint16 = kqtc.codegen.expr.code_of(u, t)
+    var is_string : bool = code == kqtc.frontend.syntax.SYN_STRING
+    var is_array : bool = code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_LIST
+    if u.s.chosen_operator.contains(slice) {
+        // `obj[i, ...]`: the `operator []` of its class
+        var decl : int32 = u.s.chosen_operator[slice]
+        var cls : int32 = kqtc.frontend.sema.class_of(u.s, t)
+        if cls < 0 {
+            cls = kqtc.codegen.expr.owner_of(u, decl)
+        }
+        if u.write_value != -2 and u.s.indexer_writes.contains(slice) {
+            // `obj[i, ...] = v` (or `op=`, `++`): the indices once, then `[]` for a compound one, then `[]=`
+            var write : int32 = u.s.indexer_writes[slice]
+            var held : Val = kqtc.codegen.expr.in_slot(u, cur, kqtc.codegen.session.VM_NONE, at)
+            held.temp = false
+            var formals : array<int32> = u.s.tree.children(write, kqtc.frontend.ast.Role.ARGUMENTS)
+            var kept : array<Val> = []
+            var first_kept : int32 = -1
+            var k : int32 = 0
+            for var index in kqtc.frontend.sema.slice_indices(u.s, slice) {
+                var it : int32 = u.s.type_in(u.s.decl_type, formals[k])
+                var ivm : uint32 = kqtc.codegen.expr.vm_of(u, it, at)
+                var islot : int32 = kqtc.codegen.expr.temp_of(u, ivm, at)
+                if first_kept < 0 {
+                    first_kept = islot
+                }
+                kqtc.codegen.expr.place(u, kqtc.codegen.expr.compile(u, index, it), islot, ivm, at)
+                var iv : Val = kqtc.codegen.expr._slot_val(islot, ivm, false)
+                iv.lang = it
+                kept.append(iv)
+                k = k + 1
+            }
+            if not u.going() {
+                return none
+            }
+            var vt : int32 = u.s.type_in(u.s.decl_type, formals[formals.len() - 1])
+            var value : Val = Val(kqtc.codegen.expr.LIT)
+            if u.write_value >= 0 {
+                value = kqtc.codegen.expr.compile(u, u.write_value, vt)
+            } else {
+                value.int_value = 1
+                value.vm = kqtc.codegen.expr.vm_of(u, vt, at)
+            }
+            if not u.going() {
+                return none
+            }
+            if u.write_op != kqtc.frontend.ast.NodeKind.ROOT {
+                var now : Val = kqtc.codegen.expr.object_call(u, at, decl, cls, held, [], kept)
+                if not u.going() {
+                    return none
+                }
+                value = kqtc.codegen.expr.binary_public(u, u.write_at, u.write_op, now, value, vt)
+                if not u.going() {
+                    return none
+                }
+            }
+            var all : array<Val> = []
+            for var each in kept {
+                all.append(each)
+            }
+            all.append(value)
+            var done_write : Val = kqtc.codegen.expr.object_call(u, at, write, cls, held, [], all)
+            kqtc.codegen.expr.done(u, done_write)
+            if first_kept >= 0 {
+                kqtc.codegen.expr.release(u, first_kept)
+            }
+            lang[0] = vt
+            return Val(kqtc.codegen.expr.LIT)
+        }
+        var read : Val = kqtc.codegen.expr.object_call(u, at, decl, cls, cur, kqtc.frontend.sema.slice_indices(u.s, slice), [])
+        lang[0] = u.s.fn_return[decl]
+        return read
+    }
+    if code == kqtc.frontend.syntax.SYN_TUPLE {
+        return kqtc.codegen.expr._tuple_step(u, at, slice, cur, t, lang)
+    }
+    if code == kqtc.frontend.syntax.SYN_MAP {
+        return kqtc.codegen.expr._map_step(u, at, slice, cur, t, lang)
+    }
+    if not is_string and not is_array {
+        u.stop(at, "index into a value of a type of kind {cast<int32>(code)}")
+        return none
+    }
+    var base : Val = kqtc.codegen.expr.in_slot(u, cur, kqtc.codegen.session.VM_NONE, at)
+    var low : int32 = u.s.tree.child(slice, kqtc.frontend.ast.Role.MIN)
+    var high : int32 = u.s.tree.child(slice, kqtc.frontend.ast.Role.MAX)
+    var int_t : int32 = kqtc.frontend.sema.primitive(u.s, kqtc.frontend.syntax.SYN_INT32)
+    if u.s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) {
+        // a slice: a new string or array of the same type
+        var lo : Val = Val(kqtc.codegen.expr.LIT)
+        lo.vm = kqtc.codegen.session.VM_INT32
+        if low >= 0 {
+            lo = kqtc.codegen.expr.compile(u, low, int_t)
+        }
+        if not u.going() {
+            return none
+        }
+        var lo_s : Val = kqtc.codegen.expr.in_slot(u, lo, kqtc.codegen.session.VM_INT32, at)
+        var hi_s : Val = Val(kqtc.codegen.expr.SLOT)
+        if high >= 0 {
+            var hi : Val = kqtc.codegen.expr.compile(u, high, int_t)
+            if not u.going() {
+                return none
+            }
+            hi_s = kqtc.codegen.expr.in_slot(u, hi, kqtc.codegen.session.VM_INT32, at)
+        } else {
+            var n : int32 = kqtc.codegen.expr.temp(u, 1, at)
+            _ = u.fb.abc(cast<uint8>(u.op(is_string ? "SLEN" : "LEN")), n, base.slot, 0)
+            hi_s = kqtc.codegen.expr._slot_val(n, kqtc.codegen.session.VM_INT64, true)
+        }
+        var d : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        var op : string = is_string ? "SSLICE" : "AGETRANGE"
+        _ = u.fb.abc(cast<uint8>(u.op(op)), d, base.slot, lo_s.slot)
+        _ = u.fb.ax(cast<uint8>(u.op(op)), cast<uint32>(hi_s.slot))
+        kqtc.codegen.expr.done(u, hi_s)
+        kqtc.codegen.expr.done(u, lo_s)
+        kqtc.codegen.expr.done(u, base)
+        lang[0] = t
+        var sliced : Val = kqtc.codegen.expr._slot_val(d, base.vm, true)
+        sliced.fresh = true                       // a slice is a new array of the same type
+        sliced.lang = t
+        lang[0] = t
+        return sliced
+    }
+    var index : Val = kqtc.codegen.expr.compile(u, low, int_t)
+    if not u.going() {
+        return none
+    }
+    var i : Val = kqtc.codegen.expr.in_slot(u, index, kqtc.codegen.session.VM_INT32, at)
+    var element : int32 = kqtc.codegen.expr.element_of(u, t)
+    var evm : uint32 = kqtc.codegen.expr.vm_of(u, element, at)
+    if not u.going() {
+        return none
+    }
+    var d : int32 = kqtc.codegen.expr.temp_of(u, evm, at)
+    if is_string {
+        _ = u.fb.abc(cast<uint8>(u.op("SGET")), d, base.slot, i.slot)
+    } else {
+        _ = u.fb.abc(cast<uint8>(u.op("GETI")), d, base.slot, i.slot)
+    }
+    kqtc.codegen.expr.done(u, i)
+    kqtc.codegen.expr.done(u, base)
+    lang[0] = element
+    var out : Val = kqtc.codegen.expr._slot_val(d, evm, true)
+    out.lang = element
+    return out
+}
+
+/# `t[k]`: the element `k` (a constant) of the tuple in `cur`, read by `sgetf`; its type in `lang[0]`. #/
+fn _tuple_step(var u : kqtc.codegen.session.Session, at : int32, slice : int32, cur : Val, t : int32, var lang : array<int32>) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var low : int32 = u.s.tree.child(slice, kqtc.frontend.ast.Role.MIN)
+    var v : int32 = -1
+    if low >= 0 and not u.s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) {
+        v = u.typing.evaluate(low)
+    }
+    if v < 0 or u.s.values.raws[v] != kqtc.frontend.types.RAW_INT {
+        u.stop(at, "element of a tuple that is not a constant index")
+        return none
+    }
+    var index : int32 = cast<int32>(u.s.values.ints[v])
+    var tt : int32 = kqtc.frontend.sema.true_type(u.s, t)
+    var tuple_id : uint32 = kqtc.codegen.expr.vm_of(u, tt, at)
+    if not u.going() {
+        return none
+    }
+    if index < 0 or index >= u.s.types.counts[tt] {
+        u.stop(at, "element beyond the tuple")
+        return none
+    }
+    var place : array<int64> = u.obj.types.table.tuple_element(tuple_id, index)
+    if place.len() == 0 {
+        u.stop(at, "element without a place in its tuple")
+        return none
+    }
+    var element : int32 = u.s.types.child(tt, index)
+    var evm : uint32 = kqtc.codegen.expr.vm_of(u, element, at)
+    if not u.going() {
+        return none
+    }
+    var base : Val = kqtc.codegen.expr.in_slot(u, cur, kqtc.codegen.session.VM_NONE, at)
+    var d : int32 = kqtc.codegen.expr.temp_of(u, evm, at)
+    var fidx : uint32 = u.fb.field(tuple_id, "{index}", cast<uint32>(place[0]), cast<uint32>(place[1]))
+    _ = u.fb.get_field(d, base.slot, fidx, true)
+    kqtc.codegen.expr.done(u, base)
+    lang[0] = element
+    var out : Val = kqtc.codegen.expr._slot_val(d, evm, true)
+    out.lang = element
+    return out
+}
+
+/# A path read whole: `a[i]`, `s[1:3]`, `a[i][j]`. #/
+fn _path_read(var u : kqtc.codegen.session.Session, id : int32, want : int32) -> Val {
+    var parts : array<int32> = kqtc.codegen.expr.parts_of(u, id)
+    var lang : array<int32> = [-1]
+    return kqtc.codegen.expr._walk(u, id, parts, parts.len(), lang)
+}
+
+/# The place a path names for a write: `out` gets its container and the index of its last step; the element's type in `lang[0]`. #/
+export fn path_place(var u : kqtc.codegen.session.Session, target : int32, var out : array<Val>, var lang : array<int32>) {
+    kqtc.codegen.expr.path_place_of(u, target, kqtc.codegen.expr.parts_of(u, target), out, lang)
+}
+
+/# As `path_place`, for the parts `parts` of the path `target` (a prefix of its own: the receiver of a call on it). #/
+export fn path_place_of(var u : kqtc.codegen.session.Session, target : int32, parts : array<int32>, var out : array<Val>, var lang : array<int32>) {
+    if parts.len() > 0 and (u.s.tree.kinds[parts[parts.len() - 1]] == kqtc.frontend.ast.NodeKind.NAME or u.s.tree.kinds[parts[parts.len() - 1]] == kqtc.frontend.ast.NodeKind.CHAINED) {
+        kqtc.codegen.expr._field_write_place(u, target, parts, out, lang)
+        return
+    }
+    if parts.len() == 0 or u.s.tree.kinds[parts[parts.len() - 1]] != kqtc.frontend.ast.NodeKind.ACCESSOR {
+        u.stop(target, "assignment to a path that does not end with an index")
+        return
+    }
+    var last : int32 = parts[parts.len() - 1]
+    var slices : int32 = u.s.tree.child(last, kqtc.frontend.ast.Role.SLICES)
+    var all : array<int32> = u.s.tree.children(slices, kqtc.frontend.ast.Role.SLICES)
+    if all.len() == 0 {
+        u.stop(target, "assignment to an index without its slice")
+        return
+    }
+    var xref : array<int32> = [target]
+    var ex : array<int32> = kqtc.codegen.expr._expanded(u, target, parts, xref)
+    if all.len() == 1 and ex.len() >= 2 and u.s.tree.kinds[ex[ex.len() - 2]] == kqtc.frontend.ast.NodeKind.NAME and not u.s.tree.flag(all[0], kqtc.frontend.ast.Attr.RANGE) {
+        // `h.pair[0] = 8`: an item of a tuple an object's field holds, written in the object (no copy of the tuple)
+        // a struct's tuple field first: its test reads nothing, `_object_tuple_item`'s reads the holder
+        if kqtc.codegen.expr._struct_tuple_item(u, target, xref[0], ex, all[0], out, lang) {
+            return
+        }
+        if not u.going() {
+            return
+        }
+        if kqtc.codegen.expr._object_tuple_item(u, xref[0], ex, all[0], out, lang) {
+            return
+        }
+        if not u.going() {
+            return
+        }
+    }
+    // everything but the last slice is read
+    var seen : array<int32> = [-1]
+    var cur : Val = kqtc.codegen.expr._walk(u, target, parts, parts.len() - 1, seen)
+    if not u.going() {
+        return
+    }
+    var t : int32 = seen[0]
+    var k : int32 = 0
+    var by_address : bool = false
+    var base_off : int64 = 0          // the offset of a tuple reached through tuple items without a copy (`n2[1][0] = "x"`)
+    var outer_id : uint32 = 0         // the tuple whose slot (or address) holds it
+    while k < all.len() - 1 {
+        var code_k : uint16 = kqtc.codegen.expr.code_of(u, t)
+        if code_k == kqtc.frontend.syntax.SYN_TUPLE and not u.s.tree.flag(all[k], kqtc.frontend.ast.Attr.RANGE) and (by_address or (cur.kind == kqtc.codegen.expr.SLOT and not cur.temp)) {
+            // a tuple item that is itself a tuple, written through: no copy, its place in the holder
+            var low_k : int32 = u.s.tree.child(all[k], kqtc.frontend.ast.Role.MIN)
+            var kv_k : int32 = -1
+            if low_k >= 0 {
+                kv_k = u.typing.evaluate(low_k)
+            }
+            var tt_k : int32 = kqtc.frontend.sema.true_type(u.s, t)
+            var tid_k : uint32 = kqtc.codegen.expr.vm_of(u, tt_k, target)
+            if not u.going() {
+                return
+            }
+            if kv_k >= 0 and u.s.values.raws[kv_k] == kqtc.frontend.types.RAW_INT {
+                var idx_k : int32 = cast<int32>(u.s.values.ints[kv_k])
+                var place_k : array<int64> = u.obj.types.table.tuple_element(tid_k, idx_k)
+                if idx_k >= 0 and idx_k < u.s.types.counts[tt_k] and place_k.len() > 0 and kqtc.codegen.expr.code_of(u, u.s.types.child(tt_k, idx_k)) == kqtc.frontend.syntax.SYN_TUPLE {
+                    // only when the item is a tuple itself (the leaf will be one of its items); an array item is read (`u[0][0] = 20`)
+                    if outer_id == 0 {
+                        outer_id = tid_k
+                    }
+                    base_off = base_off + place_k[0]
+                    t = u.s.types.child(tt_k, idx_k)
+                    k = k + 1
+                    continue
+                }
+            }
+        }
+        if k == all.len() - 2 and code_k == kqtc.frontend.syntax.SYN_MAP and not u.s.tree.flag(all[k], kqtc.frontend.ast.Attr.RANGE) {
+            // `t["k"][0] = 11`: a tuple that is a map's value lives in a block of its own (`box_value`): written there
+            var mt_k : int32 = kqtc.frontend.sema.true_type(u.s, t)
+            var vt_k : int32 = u.s.types.child(mt_k, 1)
+            var vvm_k : uint32 = kqtc.codegen.expr.vm_of(u, vt_k, target)
+            if not u.going() {
+                return
+            }
+            if u.class_of(vvm_k) == kqtc.codegen.session.CLASS_VALUE {
+                var mv : Val = kqtc.codegen.expr.in_slot(u, cur, kqtc.codegen.session.VM_NONE, target)
+                var key_k : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(all[k], kqtc.frontend.ast.Role.MIN), u.s.types.child(mt_k, 0))
+                if not u.going() {
+                    return
+                }
+                var ks_k : Val = kqtc.codegen.expr._map_key(u, key_k, target)
+                cur = kqtc.codegen.expr._map_call(u, "__koloq_map_get", [mv, ks_k], kqtc.codegen.session.VM_ADDRESS, target)
+                t = vt_k
+                by_address = true
+                k = k + 1
+                continue
+            }
+        }
+        if k == all.len() - 2 and (code_k == kqtc.frontend.syntax.SYN_ARRAY or code_k == kqtc.frontend.syntax.SYN_LIST) and not u.s.tree.flag(all[k], kqtc.frontend.ast.Attr.RANGE) {
+            // `arr[3][1] = 9`, `tarr[1][0] = 42`: a tuple that is an element of an array is written where it is
+            // (the element's address, `itemaddr`), not in a copy of it
+            var et : int32 = kqtc.codegen.expr.element_of(u, t)
+            var evm : uint32 = kqtc.codegen.expr.vm_of(u, et, target)
+            if not u.going() {
+                return
+            }
+            if et >= 0 and u.class_of(evm) == kqtc.codegen.session.CLASS_VALUE {
+                var base : Val = kqtc.codegen.expr.in_slot(u, cur, kqtc.codegen.session.VM_NONE, target)
+                var index : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(all[k], kqtc.frontend.ast.Role.MIN), kqtc.frontend.sema.primitive(u.s, kqtc.frontend.syntax.SYN_INT32))
+                if not u.going() {
+                    return
+                }
+                var ix : Val = kqtc.codegen.expr.in_slot(u, index, kqtc.codegen.session.VM_INT32, target)
+                var addr : int32 = kqtc.codegen.expr.temp(u, 1, target)
+                // a pointer to the element's type in the table: a listing names its fields through it
+                _ = u.obj.types.pointer_to(evm, "")
+                _ = u.fb.abc(cast<uint8>(u.op("AITEMADDR")), addr, base.slot, ix.slot)
+                kqtc.codegen.expr.done(u, ix)
+                kqtc.codegen.expr.done(u, base)
+                cur = kqtc.codegen.expr._slot_val(addr, kqtc.codegen.session.VM_ADDRESS, true)
+                t = et
+                by_address = true
+                k = k + 1
+                continue
+            }
+        }
+        cur = kqtc.codegen.expr._index_step(u, last, all[k], cur, t, seen)
+        if not u.going() {
+            return
+        }
+        t = seen[0]
+        k = k + 1
+    }
+    var final : int32 = all[all.len() - 1]
+    if kqtc.codegen.expr.code_of(u, t) == kqtc.frontend.syntax.SYN_POINTER {
+        // `p["k"] = v`, `v.rows[1] = x`: written into what the pointer points to
+        var pointed : int32 = kqtc.codegen.expr.through_pointer(u, t)
+        var pvm : uint32 = kqtc.codegen.expr.vm_of(u, pointed, target)
+        if not u.going() {
+            return
+        }
+        if u.class_of(pvm) == kqtc.codegen.session.CLASS_VALUE {
+            // `b[0] = x` with `b : pointer<tuple<...>>`: the block at the address, written where it is (`setf`)
+            var pslot : Val = kqtc.codegen.expr.in_slot(u, cur, kqtc.codegen.session.VM_NONE, target)
+            cur = kqtc.codegen.expr._slot_val(pslot.slot, kqtc.codegen.session.VM_ADDRESS, pslot.temp)
+            by_address = true
+        } else {
+            cur = kqtc.codegen.expr.deref_val(u, cur, t, target)
+            if not u.going() {
+                return
+            }
+        }
+        t = pointed
+    }
+    var code : uint16 = kqtc.codegen.expr.code_of(u, t)
+    if code == kqtc.frontend.syntax.SYN_MAP and not u.s.tree.flag(final, kqtc.frontend.ast.Attr.RANGE) {
+        // `m[key] = v`: the map, the key as a string; the value's type, then the map mark
+        var mt : int32 = kqtc.frontend.sema.true_type(u.s, t)
+        var m : Val = kqtc.codegen.expr.in_slot(u, cur, kqtc.codegen.session.VM_NONE, target)
+        var key : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(final, kqtc.frontend.ast.Role.MIN), u.s.types.child(mt, 0))
+        if not u.going() {
+            return
+        }
+        out.append(m)
+        out.append(kqtc.codegen.expr._map_key(u, key, target))
+        lang[0] = u.s.types.child(mt, 1)
+        lang.append(0)
+        lang.append(2)
+        return
+    }
+    if code == kqtc.frontend.syntax.SYN_TUPLE and not u.s.tree.flag(final, kqtc.frontend.ast.Attr.RANGE) {
+        // `t[k] = v`: the element `k` (a constant) of the tuple held in its own slot, written as a by-value field (`ssetf`)
+        var low : int32 = u.s.tree.child(final, kqtc.frontend.ast.Role.MIN)
+        var kv : int32 = -1
+        if low >= 0 {
+            kv = u.typing.evaluate(low)
+        }
+        if kv < 0 or u.s.values.raws[kv] != kqtc.frontend.types.RAW_INT {
+            u.stop(target, "element of a tuple that is not a constant index")
+            return
+        }
+        var index : int32 = cast<int32>(u.s.values.ints[kv])
+        var tt : int32 = kqtc.frontend.sema.true_type(u.s, t)
+        var tuple_id : uint32 = kqtc.codegen.expr.vm_of(u, tt, target)
+        if not u.going() {
+            return
+        }
+        if index < 0 or index >= u.s.types.counts[tt] {
+            u.stop(target, "element beyond the tuple")
+            return
+        }
+        var tplace : array<int64> = u.obj.types.table.tuple_element(tuple_id, index)
+        if tplace.len() == 0 {
+            u.stop(target, "element without a place in its tuple")
+            return
+        }
+        var fidx : uint32 = u.fb.field(tuple_id, "{index}", cast<uint32>(tplace[0]), cast<uint32>(tplace[1]))
+        if base_off > 0 or outer_id != 0 {
+            // reached through tuple items without a copy: the element's place from the holder's start, the holder's type as owner
+            var holder_id : uint32 = outer_id != 0 ? outer_id : tuple_id
+            fidx = u.fb.field(holder_id, "{base_off}+{index}", cast<uint32>(base_off + tplace[0]), cast<uint32>(tplace[1]))
+        }
+        if by_address {
+            // the tuple is an element of an array: its element written at the element's address (`setf`)
+            out.append(cur)
+            lang[0] = u.s.types.child(tt, index)
+            lang.append(cast<int32>(fidx))
+            lang.append(0)
+            return
+        }
+        if cur.kind != kqtc.codegen.expr.SLOT or cur.temp {
+            u.stop(target, "assignment into a copy of a tuple")
+            return
+        }
+        out.append(cur)
+        lang[0] = u.s.types.child(tt, index)
+        lang.append(cast<int32>(fidx))
+        lang.append(1)
+        return
+    }
+    if (code != kqtc.frontend.syntax.SYN_ARRAY and code != kqtc.frontend.syntax.SYN_LIST) or u.s.tree.flag(final, kqtc.frontend.ast.Attr.RANGE) {
+        u.stop(target, "assignment to what is not an element of an array")
+        return
+    }
+    var container : Val = kqtc.codegen.expr.in_slot(u, cur, kqtc.codegen.session.VM_NONE, target)
+    var index : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(final, kqtc.frontend.ast.Role.MIN), kqtc.frontend.sema.primitive(u.s, kqtc.frontend.syntax.SYN_INT32))
+    if not u.going() {
+        return
+    }
+    var i : Val = kqtc.codegen.expr.in_slot(u, index, kqtc.codegen.session.VM_INT32, target)
+    out.append(container)
+    out.append(i)
+    lang[0] = kqtc.codegen.expr.element_of(u, t)
+}
+
+/# `h.pair[k] = v` when `h` is an instance of a class and `pair` a tuple field: the object in `out`, the item's
+   place from the object's start in `lang` (written with `setf`); false when the path is not of that form. #/
+fn _object_tuple_item(var u : kqtc.codegen.session.Session, target : int32, parts : array<int32>, slice : int32, var out : array<Val>, var lang : array<int32>) -> bool {
+    var low : int32 = u.s.tree.child(slice, kqtc.frontend.ast.Role.MIN)
+    var kv : int32 = -1
+    if low >= 0 {
+        kv = u.typing.evaluate(low)
+    }
+    if kv < 0 or u.s.values.raws[kv] != kqtc.frontend.types.RAW_INT {
+        return false
+    }
+    var seen : array<int32> = [-1]
+    var holder : Val = kqtc.codegen.expr._walk(u, target, parts, parts.len() - 2, seen)
+    if not u.going() {
+        return false
+    }
+    var ht : int32 = seen[0]
+    var cls : int32 = kqtc.frontend.sema.class_of(u.s, kqtc.codegen.expr.through_pointer(u, ht))
+    var hs : Val = kqtc.codegen.expr.in_slot(u, holder, kqtc.codegen.session.VM_NONE, target)
+    if cls < 0 or u.class_of(hs.vm) != kqtc.codegen.session.CLASS_REF {
+        kqtc.codegen.expr.done(u, hs)
+        return false
+    }
+    var place : array<int64> = kqtc.codegen.expr.field_place(u, target, ht, u.s.tree.texts[parts[parts.len() - 2]])
+    if not u.going() {
+        return false
+    }
+    var ft : int32 = kqtc.frontend.sema.true_type(u.s, cast<int32>(place[3]))
+    if ft < 0 or u.s.types.codes[ft] != kqtc.frontend.syntax.SYN_TUPLE {
+        kqtc.codegen.expr.done(u, hs)
+        return false
+    }
+    var index : int32 = cast<int32>(u.s.values.ints[kv])
+    if index < 0 or index >= u.s.types.counts[ft] {
+        u.stop(target, "element beyond the tuple")
+        return false
+    }
+    var tuple_id : uint32 = kqtc.codegen.expr.vm_of(u, ft, target)
+    if not u.going() {
+        return false
+    }
+    var tplace : array<int64> = u.obj.types.table.tuple_element(tuple_id, index)
+    if tplace.len() == 0 {
+        u.stop(target, "element without a place in its tuple")
+        return false
+    }
+    var class_id : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, cls)
+    if not u.check_u1(target) {
+        return false
+    }
+    var fname : string = u.s.tree.texts[parts[parts.len() - 2]]
+    var fidx : uint32 = u.fb.field(class_id, "{fname}+{index}", cast<uint32>(place[0] + tplace[0]), cast<uint32>(tplace[1]))
+    out.append(hs)
+    lang[0] = u.s.types.child(ft, index)
+    lang.append(cast<int32>(fidx))
+    lang.append(0)
+    return true
+}
+
+/# `s.a[k] = v` when `a` is a tuple field of a struct held by value (`s.d.pair[1]`, a module's struct): the field's
+   place (`_field_write_place`), the item's offset in the tuple added -- written where it is, not in a copy of the
+   tuple; false when the path is not of that form. #/
+fn _struct_tuple_item(var u : kqtc.codegen.session.Session, target : int32, id : int32, ex : array<int32>, slice : int32, var out : array<Val>, var lang : array<int32>) -> bool {
+    var low : int32 = u.s.tree.child(slice, kqtc.frontend.ast.Role.MIN)
+    var kv : int32 = low >= 0 ? u.typing.evaluate(low) : -1
+    if kv < 0 or u.s.values.raws[kv] != kqtc.frontend.types.RAW_INT {
+        return false
+    }
+    // the types along the path, as `_field_write_place` steps them: the field's holder must be a struct, the field a tuple
+    var head : array<int32> = kqtc.codegen.expr._head_info(u, id, ex)
+    var field_at : int32 = ex.len() - 2
+    if head[0] < 0 or field_at < head[0] {
+        return false
+    }
+    var holder_t : int32 = head[1]
+    var t : int32 = head[1]
+    var i : int32 = head[0]
+    while i <= field_at {
+        holder_t = t
+        t = kqtc.codegen.expr._step_type(u, ex[i], t)
+        if t < 0 {
+            return false
+        }
+        i = i + 1
+    }
+    var ft : int32 = kqtc.frontend.sema.true_type(u.s, t)
+    if not kqtc.codegen.expr._is_struct(u, holder_t) or ft < 0 or u.s.types.codes[ft] != kqtc.frontend.syntax.SYN_TUPLE {
+        return false
+    }
+    var index : int32 = cast<int32>(u.s.values.ints[kv])
+    if index < 0 or index >= u.s.types.counts[ft] {
+        u.stop(target, "element beyond the tuple")
+        return false
+    }
+    var tuple_id : uint32 = kqtc.codegen.expr.vm_of(u, ft, target)
+    if not u.going() {
+        return false
+    }
+    var tplace : array<int64> = u.obj.types.table.tuple_element(tuple_id, index)
+    if tplace.len() == 0 {
+        u.stop(target, "element without a place in its tuple")
+        return false
+    }
+    var flang : array<int32> = [-1]
+    kqtc.codegen.expr._field_write_place(u, id, ex.slice(0, field_at + 1), out, flang)
+    if not u.going() {
+        return false
+    }
+    if flang.len() < 5 {
+        u.stop(target, "tuple field without its place in its struct")
+        return false
+    }
+    var fidx : uint32 = u.fb.field(cast<uint32>(flang[4]), "{u.s.tree.texts[ex[field_at]]}+{index}", cast<uint32>(cast<int64>(flang[3]) + tplace[0]), cast<uint32>(tplace[1]))
+    lang[0] = u.s.types.child(ft, index)
+    lang.append(cast<int32>(fidx))
+    lang.append(flang[2])
+    return true
+}
+
+/#
+Declare the global the static variable `def` of the class `c` is kept in, once:
+one that has a value is given it by the unit's `__init__`.
+#/
+export fn declare_static(var u : kqtc.codegen.session.Session, c : int32, def : int32) {
+    var name : string = u.name_of(c) + "_" + u.s.name_of(def)
+    if u.obj.has_global(name) {
+        return
+    }
+    var vm : uint32 = kqtc.codegen.expr.vm_of(u, u.s.type_in(u.s.decl_type, def), def)
+    if not u.going() {
+        return
+    }
+    if u.s.tree.child(def, kqtc.frontend.ast.Role.VALUE) >= 0 {
+        u.static_inits.append(def)
+    }
+    _ = u.obj.add_bss(name, vm, u.s.tree.flag(c, kqtc.frontend.ast.Attr.EXPORT), false)
+}
+
+/# The name of the global the variable `decl` is kept in: a module's variable by its name, a static variable of a class as `Class_name`. #/
+export fn global_name(var u : kqtc.codegen.session.Session, decl : int32, at : int32) -> string {
+    if u.spilled.contains(decl) {
+        u.stop(at, "local of the spill block used where a variable's slot is read")
+        return ""
+    }
+    var member : int32 = u.s.tree.parents[decl]
+    if member >= 0 and u.s.tree.kinds[member] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER {
+        if not u.s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC) {
+            u.stop(at, "attribute read as a variable")
+            return ""
+        }
+        var cls : int32 = kqtc.codegen.expr.owner_of(u, decl)
+        if cls < 0 {
+            u.stop(at, "static variable without its class")
+            return ""
+        }
+        return u.name_of(cls) + "_" + u.s.name_of(decl)
+    }
+    return u.name_of(decl)
+}
+
+/# Whether the parts `parts` are names up to the declaration `decl`'s (`module.x`, `Class.x`: the module's or the class's name, then the variable's). #/
+fn _named_through(var u : kqtc.codegen.session.Session, parts : array<int32>, decl : int32) -> bool {
+    if parts.len() < 2 {
+        return false
+    }
+    for var part in parts {
+        if u.s.tree.kinds[part] != kqtc.frontend.ast.NodeKind.NAME {
+            return false
+        }
+    }
+    return u.s.tree.texts[parts[parts.len() - 1]] == u.s.name_of(decl)
+}
+
+/# Whether the identifier `id` only names a variable (`x`, `module.x`, `Class.x`): names alone, the last the variable's. #/
+export fn names_variable(var u : kqtc.codegen.session.Session, id : int32) -> bool {
+    if not u.s.expr_ref.contains(id) {
+        return false
+    }
+    var decl : int32 = u.s.expr_ref[id]
+    var dk : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[decl]
+    if dk != kqtc.frontend.ast.NodeKind.VAR_DECL and dk != kqtc.frontend.ast.NodeKind.ARGUMENT {
+        return false
+    }
+    if kqtc.codegen.expr.attribute_of(u, decl) >= 0 {
+        return false
+    }
+    var parts : array<int32> = kqtc.codegen.expr.parts_of(u, id)
+    if parts.len() == 0 {
+        return false
+    }
+    for var part in parts {
+        if u.s.tree.kinds[part] != kqtc.frontend.ast.NodeKind.NAME {
+            return false
+        }
+    }
+    if parts.len() > 1 and u.slots.contains(decl) {
+        // a local of the function is never named through a path: `a.a` is the field `a` of the variable `a`
+        return false
+    }
+    return parts.len() == 1 or u.s.tree.texts[parts[parts.len() - 1]] == u.s.name_of(decl)
+}
+
+/# `value is T`, `value isfrom T`: the answer the analysis gave, or `istype`/`isfrom` on a copy of the value. #/
+fn _type_test(var u : kqtc.codegen.session.Session, at : int32, tested : Val, named : Val, derives : bool) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    if u.s.type_answers.contains(at) {
+        kqtc.codegen.expr.done(u, tested)
+        var answer : Val = kqtc.codegen.expr._int_lit(u.s.values.ints[u.s.type_answers[at]], kqtc.codegen.session.VM_BOOL)
+        return answer
+    }
+    if not named.is_type {
+        u.stop(at, "type test against what is not a class")
+        return none
+    }
+    var v : Val = kqtc.codegen.expr.in_slot(u, tested, kqtc.codegen.session.VM_NONE, at)
+    if named.int_value < 0 {
+        // a family: the value tested against each number type of it (a VM type id is the syntax code - 40)
+        var family : uint16 = cast<uint16>(0 - named.int_value)
+        var r : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        var probe : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        var hit : string = u.new_label("__family_hit")
+        var end : string = u.new_label("__family_end")
+        var code : uint16 = 40
+        while code <= 49 {
+            if kqtc.frontend.sema.in_family(family, code) {
+                _ = u.fb.abc(cast<uint8>(u.op("MOVE")), probe, v.slot, 0)
+                _ = u.fb.abx(cast<uint8>(u.op("ISTYPE")), probe, cast<uint32>(u.fb.k_type(cast<uint32>(code) - 40)))
+                _ = u.fb.jump(cast<uint8>(u.op("JNZ")), probe, hit)
+            }
+            code = code + 1
+        }
+        _ = u.fb.abx(cast<uint8>(u.op("LOADK")), r, cast<uint32>(u.fb.k_int(kqtc.codegen.session.VM_BOOL, 0)))
+        _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, end)
+        u.fb.label(hit)
+        _ = u.fb.abx(cast<uint8>(u.op("LOADK")), r, cast<uint32>(u.fb.k_int(kqtc.codegen.session.VM_BOOL, 1)))
+        u.fb.label(end)
+        kqtc.codegen.expr.release(u, r + 1)
+        kqtc.codegen.expr.done(u, v)
+        return kqtc.codegen.expr._slot_val(r, kqtc.codegen.session.VM_BOOL, true)
+    }
+    var d : int32 = v.slot
+    if not v.temp {
+        d = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), d, v.slot, 0)
+    }
+    if u.is_variant(v.vm) and named.int_value >= 0x100 and u.class_of(cast<uint32>(named.int_value)) == kqtc.codegen.session.CLASS_VALUE {
+        _ = u.obj.types.pointer_to(cast<uint32>(named.int_value), "")    // a struct a variant holds: by a pointer to it
+    }
+    _ = u.fb.abx(cast<uint8>(u.op(derives ? "ISFROM" : "ISTYPE")), d, cast<uint32>(u.fb.k_type(cast<uint32>(named.int_value))))
+    return kqtc.codegen.expr._slot_val(d, kqtc.codegen.session.VM_BOOL, true)
+}
+
+/# The value of the argument `given` for the parameter `formal` of a call: the expression written or declared, or the default value a library brought with the function (`given` is `VALUE_BROUGHT`, -2: the constant the analysis keeps). #/
+export fn argument(var u : kqtc.codegen.session.Session, given : int32, formal : int32, pt : int32, at : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    if given >= 0 {
+        return kqtc.codegen.expr.compile(u, given, pt)
+    }
+    if given != -2 or not u.s.decl_value.contains(formal) or u.s.decl_value[formal] < 0 {
+        u.stop(at, "argument the generator cannot give a value")
+        return none
+    }
+    return kqtc.codegen.expr.brought(u, u.s.decl_value[formal], at, pt)
+}
+
+/#
+An argument that crosses to another actor (a message, a signal): as `argument`, but `clone e`
+of plain data compiles as `e` -- the crossing copies the value into the receiver's heap, which
+is the copy `clone` would have made (`clone_not_needed`).
+#/
+export fn crossing_argument(var u : kqtc.codegen.session.Session, given : int32, formal : int32, pt : int32, at : int32) -> Val {
+    var value : int32 = kqtc.frontend.sema.clone_not_needed(u.s, given)
+    if value >= 0 {
+        return kqtc.codegen.expr.compile(u, value, pt)
+    }
+    return kqtc.codegen.expr.argument(u, given, formal, pt, at)
+}
+
+/# The constant `decl` as a value: the expression it is written with, or the value a library brought with it. #/
+export fn constant(var u : kqtc.codegen.session.Session, decl : int32, t : int32, at : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var value : int32 = u.s.tree.child(decl, kqtc.frontend.ast.Role.VALUE)
+    if value >= 0 and u.s.decl_value.contains(decl) and u.s.decl_value[decl] >= 0 {
+        var folded : int32 = u.s.decl_value[decl]
+        var fr : uint8 = u.s.values.raws[folded]
+        if not u.s.values.runtime[folded] and (fr == kqtc.frontend.types.RAW_BOOL or fr == kqtc.frontend.types.RAW_INT or fr == kqtc.frontend.types.RAW_FLOAT) and kqtc.codegen.expr._has_list(u, value) {
+            // folded by the analysis (`[1, 2] == [1, 2, 3]`, `[] == []`: lists with no array to build them as)
+            return kqtc.codegen.expr.brought(u, folded, at, t)
+        }
+    }
+    if value >= 0 {
+        var cv : Val = kqtc.codegen.expr.compile(u, value, t)
+        if u.going() and t >= 0 and cv.kind == kqtc.codegen.expr.LIT and cv.is_float and u.s.tree.child(decl, kqtc.frontend.ast.Role.TYPE) >= 0 and kqtc.codegen.expr.vm_of(u, kqtc.frontend.sema.true_type(u.s, t), at) == kqtc.codegen.session.VM_FLOAT32 {
+            // a float32 constant holds the float32 its value rounds to (`const a : float32 = 0.1`: not 0.1)
+            cv.vm = kqtc.codegen.session.VM_FLOAT32
+            cv.float_value = cast<float64>(cast<float32>(cv.float_value))
+        }
+        if u.going() and t >= 0 and cv.kind == kqtc.codegen.expr.LIT and not cv.is_text and not cv.is_nil and not cv.is_float and u.s.tree.child(decl, kqtc.frontend.ast.Role.TYPE) >= 0 {
+            // a constant declared with a type is of it (`const U : uint8 = 200`: the literal fitted to its own int32
+            // otherwise, and `cast<int8>(U)` saturated instead of sharing the bits)
+            var cvm : uint32 = kqtc.codegen.expr.vm_of(u, kqtc.frontend.sema.true_type(u.s, t), at)
+            if u.going() and cvm != kqtc.codegen.session.VM_NONE and u.class_of(cvm) != kqtc.codegen.session.CLASS_FLOAT and cvm < 0x100 {
+                cv.vm = cvm
+            } else if u.going() and u.class_of(cvm) == kqtc.codegen.session.CLASS_FLOAT and cv.vm != kqtc.codegen.session.VM_BOOL and cv.vm != kqtc.codegen.session.VM_WCHAR {
+                // an integer given to a float constant is that float (`const F : float32 = A`: 5.0)
+                cv.is_float = true
+                cv.float_value = cast<float64>(cv.int_value)
+                if cvm == kqtc.codegen.session.VM_FLOAT32 {
+                    cv.float_value = cast<float64>(cast<float32>(cv.float_value))
+                }
+                cv.vm = cvm
+            }
+        }
+        return cv
+    }
+    if not u.s.decl_value.contains(decl) or u.s.decl_value[decl] < 0 {
+        u.stop(at, "constant without a value")
+        return none
+    }
+    var v : Val = kqtc.codegen.expr.brought(u, u.s.decl_value[decl], at, t)
+    if u.going() and t >= 0 and v.vm == kqtc.codegen.session.VM_NONE {
+        v.vm = kqtc.codegen.expr.vm_of(u, t, at)
+    }
+    return v
+}
+
+/# The value `v` of the analysis (`Values`), a constant a library brought: as a literal, by its raw kind. #/
+fn brought(var u : kqtc.codegen.session.Session, v : int32, at : int32, t : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var raw : uint8 = u.s.values.raws[v]
+    var code : uint16 = u.s.values.codes[v]
+    var out : Val = Val(kqtc.codegen.expr.LIT)
+    if code == kqtc.frontend.syntax.SYN_NIL {
+        out.is_nil = true
+        out.vm = kqtc.codegen.session.VM_ADDRESS
+        return out
+    }
+    if raw == kqtc.frontend.types.RAW_INT or raw == kqtc.frontend.types.RAW_BIG or (raw == kqtc.frontend.types.RAW_NONE and code in 40..=47) {
+        out.int_value = u.s.values.ints[v]
+        return out
+    }
+    if raw == kqtc.frontend.types.RAW_FLOAT or (raw == kqtc.frontend.types.RAW_NONE and (code == 48 or code == 49)) {
+        out.is_float = true
+        out.float_value = u.s.values.floats[v]
+        return out
+    }
+    if raw == kqtc.frontend.types.RAW_TEXT or (raw == kqtc.frontend.types.RAW_NONE and code == 51) {
+        out.is_text = true
+        out.text = u.s.values.texts[v]
+        out.vm = kqtc.codegen.session.VM_STRING
+        return out
+    }
+    if raw == kqtc.frontend.types.RAW_BOOL or (raw == kqtc.frontend.types.RAW_NONE and code == 52) {
+        out.int_value = u.s.values.ints[v]
+        out.vm = kqtc.codegen.session.VM_BOOL
+        return out
+    }
+    if raw == kqtc.frontend.types.RAW_NONE and code == 50 {
+        out.int_value = u.s.values.ints[v]
+        out.vm = kqtc.codegen.session.VM_WCHAR
+        return out
+    }
+    if code == kqtc.frontend.syntax.SYN_ENUM_OPERAND {
+        // a member of an enum (`Color.RED`, a library's default argument): its number
+        // its number: a member node of the unit, or the number itself for a value a library brought
+        out.int_value = u.s.values.ints[v]
+        var member : int32 = cast<int32>(u.s.values.ints[v])
+        if member >= 0 and member < u.s.tree.count() and u.s.tree.kinds[member] == kqtc.frontend.ast.NodeKind.ENUM_VALUE {
+            out.int_value = u.s.tree.int_value(member, kqtc.frontend.ast.Attr.VALUE_INT)
+        }
+        if t >= 0 {
+            out.vm = kqtc.codegen.expr.vm_of(u, kqtc.frontend.sema.true_type(u.s, t), at)
+        } else {
+            out.vm = kqtc.codegen.session.VM_INT32
+        }
+        return out
+    }
+    if code == kqtc.frontend.syntax.SYN_TUPLE_OPERAND {
+        // a tuple (a library's constant `C_TUP : tuple<int8, char> = (5, 'c')`): built in slots, item by item
+        var of_type : int32 = t
+        if of_type < 0 {
+            of_type = kqtc.frontend.sema.operand_type(u.s, v)
+        }
+        var held : int32 = kqtc.frontend.sema.true_type(u.s, of_type)
+        if held < 0 or u.s.types.codes[held] != kqtc.frontend.syntax.SYN_TUPLE or u.s.types.counts[held] != u.s.values.counts[v] {
+            u.stop(at, "tuple constant for what is not a tuple of as many items")
+            return none
+        }
+        var tuple_id : uint32 = kqtc.codegen.expr.vm_of(u, held, at)
+        if not u.going() {
+            return none
+        }
+        var d : int32 = kqtc.codegen.expr.temp_of(u, tuple_id, at)
+        var index : int32 = 0
+        while index < u.s.values.counts[v] {
+            var element : int32 = u.s.types.child(held, index)
+            var place : array<int64> = u.obj.types.table.tuple_element(tuple_id, index)
+            if place.len() == 0 {
+                u.stop(at, "item without a place in its tuple")
+                return none
+            }
+            var mark : int32 = u.frame.top
+            var iv : Val = kqtc.codegen.expr.brought(u, u.s.values.child(v, index), at, element)
+            if not u.going() {
+                return none
+            }
+            var evm : uint32 = kqtc.codegen.expr.vm_of(u, element, at)
+            var sv : Val = kqtc.codegen.expr.as_type(u, iv, evm, at)
+            var fidx : uint32 = u.fb.field(tuple_id, "{index}", cast<uint32>(place[0]), cast<uint32>(place[1]))
+            _ = u.fb.set_field(d, fidx, sv.slot, true)
+            kqtc.codegen.expr.done(u, sv)
+            kqtc.codegen.expr.release(u, mark)
+            index = index + 1
+        }
+        var tv : Val = kqtc.codegen.expr._slot_val(d, tuple_id, true)
+        tv.fresh = true
+        tv.lang = held
+        return tv
+    }
+    if code == kqtc.frontend.syntax.SYN_LIST and t >= 0 {
+        // a list a library brought (a default argument `values : array<int8, 3> = [1, 2, 3]`): an array of the
+        // parameter's type, its items set in order
+        var arr_t : int32 = kqtc.frontend.sema.true_type(u.s, t)
+        if arr_t < 0 or (u.s.types.codes[arr_t] != kqtc.frontend.syntax.SYN_ARRAY and u.s.types.codes[arr_t] != kqtc.frontend.syntax.SYN_LIST) {
+            u.stop(at, "list constant for what is not an array")
+            return none
+        }
+        var avm : uint32 = kqtc.codegen.expr.vm_of(u, arr_t, at)
+        var element : int32 = u.s.types.child(arr_t, 0)
+        var evm : uint32 = kqtc.codegen.expr.vm_of(u, element, at)
+        if not u.going() {
+            return none
+        }
+        var d : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        kqtc.codegen.expr.new_array(u, d, avm, at)
+        var fixed : bool = kqtc.codegen.expr._fixed_array_size(u, avm) > 0
+        var index : int32 = 0
+        while index < u.s.values.counts[v] {
+            var mark : int32 = u.frame.top
+            var iv : Val = kqtc.codegen.expr.brought(u, u.s.values.child(v, index), at, element)
+            if not u.going() {
+                return none
+            }
+            var sv : Val = kqtc.codegen.expr.as_type(u, iv, evm, at)
+            if fixed {
+                var ix : int32 = kqtc.codegen.expr.temp(u, 1, at)
+                _ = u.fb.asbx(cast<uint8>(u.op("LOADI")), ix, index)
+                _ = u.fb.abc(cast<uint8>(u.op("SETI")), d, ix, sv.slot)
+            } else {
+                _ = u.fb.abc(cast<uint8>(u.op("APUSH")), d, sv.slot, 0)
+            }
+            kqtc.codegen.expr.done(u, sv)
+            kqtc.codegen.expr.release(u, mark)
+            index = index + 1
+        }
+        var lv : Val = kqtc.codegen.expr._slot_val(d, avm, true)
+        lv.fresh = true
+        lv.lang = arr_t
+        return lv
+    }
+    u.stop(at, "default value of a kind the generator does not load ({cast<int32>(code)})")
+    return none
+}
+
+/# The type a pointer type points to (`pointer<C>`: `C`), `t` itself for any other type: an object reached through a pointer is the object. #/
+export fn through_pointer(var u : kqtc.codegen.session.Session, t : int32) -> int32 {
+    var tt : int32 = kqtc.frontend.sema.true_type(u.s, t)
+    if tt >= 0 and u.s.types.codes[tt] == kqtc.frontend.syntax.SYN_POINTER and u.s.types.counts[tt] > 0 {
+        return u.s.types.child(tt, 0)
+    }
+    return t
+}
+
+/# Whether the parts `parts` before a call only qualify its name (a module, a class: `text.Builder()`), naming no value. #/
+fn _qualifier_only(var u : kqtc.codegen.session.Session, ref : int32, parts : array<int32>) -> bool {
+    for var part in parts {
+        if u.s.tree.kinds[part] != kqtc.frontend.ast.NodeKind.NAME {
+            return false
+        }
+    }
+    if u.s.implicit_self.contains(ref) {
+        // an attribute named alone at the head (`log.note()` in a method): the receiver is that field
+        // of `self`, though the analysis put the class in the head's place
+        return false
+    }
+    if not u.s.expr_ref.contains(ref) {
+        return true
+    }
+    var dk : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[u.s.expr_ref[ref]]
+    return dk == kqtc.frontend.ast.NodeKind.MODULE_DECL or dk == kqtc.frontend.ast.NodeKind.CLASS_DECL
+}
+
+/# Whether the language type `t` is a number. #/
+fn _numeric_lang(var u : kqtc.codegen.session.Session, t : int32) -> bool {
+    var tt : int32 = kqtc.frontend.sema.true_type(u.s, t)
+    return tt >= 0 and kqtc.frontend.sema.is_numeric(u.s.types.codes[tt])
+}
+
+/#
+`c ? a : b`: the condition as a jump, each branch computed into the same temporary. The whole expression
+takes the type asked of it; a part of an operation (`own_first`) takes the type the analysis kept for it,
+the operation's being no type of its own.
+#/
+fn _ternary(var u : kqtc.codegen.session.Session, n : int32, want : int32, own_first : bool = false) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var t : int32 = want
+    var own : int32 = u.s.expr_type.contains(n) ? u.s.expr_type[n] : -1
+    if own >= 0 and (t < 0 or (own_first and not (kqtc.codegen.expr._numeric_lang(u, t) and kqtc.codegen.expr._numeric_lang(u, own)))) {
+        // a number asked of numbers stays the one asked (`x = (c ? 0 : 1)`)
+        t = own
+    }
+    if t < 0 {
+        u.stop(n, "ternary expression whose type the analysis did not keep")
+        return none
+    }
+    var vm : uint32 = kqtc.codegen.expr.vm_of(u, t, n)
+    if not u.going() {
+        return none
+    }
+    var else_label : string = u.new_label("__ternary_else")
+    var end_label : string = u.new_label("__ternary_end")
+    var d : int32 = kqtc.codegen.expr.temp_of(u, vm, n)
+    kqtc.codegen.expr.condition(u, u.s.tree.child(n, kqtc.frontend.ast.Role.CONDITION), else_label)
+    if not u.going() {
+        return none
+    }
+    var mark : int32 = u.frame.top
+    var a : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(n, kqtc.frontend.ast.Role.THEN), t)
+    if not u.going() {
+        return none
+    }
+    kqtc.codegen.expr.place(u, a, d, vm, n)
+    kqtc.codegen.expr.release(u, mark)
+    _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, end_label)
+    u.fb.label(else_label)
+    var b : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(n, kqtc.frontend.ast.Role.ELSE), t)
+    if not u.going() {
+        return none
+    }
+    kqtc.codegen.expr.place(u, b, d, vm, n)
+    kqtc.codegen.expr.release(u, mark)
+    u.fb.label(end_label)
+    var out : Val = kqtc.codegen.expr._slot_val(d, vm, true)
+    out.lang = t
+    return out
+}
+
+/#
+An operator an extension gives a struct or an enum (`p < q`): the extension's function
+`chosen`, called with the left operand as its receiver and the right one as its argument.
+`>`, `<=`, `>=` from `<` and `!=` from `==` as for a class: the operands swapped, the
+result negated.
+#/
+fn _extension_operator(var u : kqtc.codegen.session.Session, at : int32, kind : enum kqtc.frontend.ast.NodeKind, chosen : int32, var left : Val, var right : Val) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var symbol : string = kqtc.frontend.sema.operator_symbol(u.s, chosen)
+    var from_less : bool = symbol == "<" and kind != kqtc.frontend.ast.NodeKind.OP_LT
+    if from_less and (kind == kqtc.frontend.ast.NodeKind.OP_GT or kind == kqtc.frontend.ast.NodeKind.OP_LTE) {
+        var first : Val = left
+        left = right
+        right = first
+    }
+    var negated : bool = (from_less and (kind == kqtc.frontend.ast.NodeKind.OP_LTE or kind == kqtc.frontend.ast.NodeKind.OP_GTE)) or (kind == kqtc.frontend.ast.NodeKind.OP_NOT_EQ and symbol == "==")
+    var formals : array<int32> = u.s.tree.children(chosen, kqtc.frontend.ast.Role.ARGUMENTS)
+    var returned : int32 = u.s.type_in(u.s.fn_return, chosen)
+    var vm_returned : uint32 = kqtc.codegen.expr.vm_of(u, returned, at)
+    var rvm : uint32 = kqtc.codegen.expr.vm_of(u, u.s.fn_ext_type[chosen], at)
+    var pvm : uint32 = kqtc.codegen.expr.vm_of(u, u.s.type_in(u.s.decl_type, formals[0]), at)
+    if not u.going() {
+        return none
+    }
+    // the window: the result, the receiver, then the argument
+    var d : int32 = kqtc.codegen.expr.temp_of(u, vm_returned, at)
+    kqtc.codegen.expr.release(u, d + 1)
+    var receiver_slot : int32 = kqtc.codegen.expr.temp_of(u, rvm, at)
+    kqtc.codegen.expr.place(u, left, receiver_slot, rvm, at)
+    kqtc.codegen.expr.release(u, receiver_slot + u.slots_of(rvm))
+    var arg_slot : int32 = kqtc.codegen.expr.temp_of(u, pvm, at)
+    kqtc.codegen.expr.place(u, right, arg_slot, pvm, at)
+    kqtc.codegen.expr.release(u, arg_slot + u.slots_of(pvm))
+    var name : string = u.name_of(chosen)
+    if not u.own.contains(name) {
+        u.external_function(name)
+    }
+    _ = u.fb.call(d, name, u.slots_of(rvm) + u.slots_of(pvm))
+    kqtc.codegen.expr.settle(u, d + u.slots_of(vm_returned))
+    if negated {
+        var zero : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abx(cast<uint8>(u.op("LOADK")), zero, cast<uint32>(u.fb.k_int(kqtc.codegen.session.VM_BOOL, 0)))
+        _ = u.fb.abc(cast<uint8>(u.op("EQI")), d, d, zero)
+        u.frame.free(zero, 1)
+    }
+    var out : Val = kqtc.codegen.expr._slot_val(d, vm_returned, true)
+    out.lang = returned
+    return out
+}
+
+/# An operator on an instance of a class (`a + b`, `a == b` with `a` an object): the method the class declares for it, called on the left operand with the right one. #/
+fn _class_operator(var u : kqtc.codegen.session.Session, at : int32, kind : enum kqtc.frontend.ast.NodeKind, var cls : int32, var left : Val, var right : Val) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var chosen : int32 = -1
+    if u.s.chosen_operator.contains(at) {
+        chosen = u.s.chosen_operator[at]
+    } else {
+        var right_type : int32 = right.lang
+        if right_type < 0 and right.kind == kqtc.codegen.expr.LIT and not right.is_text and not right.is_float and not right.is_nil {
+            right_type = kqtc.frontend.sema.primitive(u.s, kqtc.frontend.syntax.SYN_INT)
+        }
+        if right_type < 0 {
+            u.stop(at, "operator of a class on a right operand without a type")
+            return none
+        }
+        var has_const : bool = right.kind == kqtc.codegen.expr.LIT and not right.is_float and not right.is_text and not right.is_nil
+        chosen = kqtc.frontend.sema.class_operator_decl(u.s, cls, right_type, kqtc.frontend.sema.operation_code(kind), has_const, right.int_value)
+    }
+    if chosen < 0 {
+        u.stop(at, "operator of a class no method of which takes the right operand")
+        return none
+    }
+    var formals : array<int32> = u.s.tree.children(chosen, kqtc.frontend.ast.Role.ARGUMENTS)
+    if formals.len() != 1 {
+        u.stop(at, "operator of a class that does not take one operand")
+        return none
+    }
+    // `>`, `<=`, `>=` from `<` (spec 8.9 rule 3): `a > b` and `a <= b` call the `<` of the
+    // right operand's class with the left one; `a <= b` and `a >= b` negate what it gives.
+    var from_less : bool = kqtc.frontend.sema.operator_symbol(u.s, chosen) == "<" and kind != kqtc.frontend.ast.NodeKind.OP_LT
+    var swapped : bool = from_less and (kind == kqtc.frontend.ast.NodeKind.OP_GT or kind == kqtc.frontend.ast.NodeKind.OP_LTE)
+    var negated : bool = from_less and (kind == kqtc.frontend.ast.NodeKind.OP_LTE or kind == kqtc.frontend.ast.NodeKind.OP_GTE)
+    if swapped {
+        var first : Val = left
+        left = right
+        right = first
+        cls = kqtc.frontend.sema.class_of(u.s, left.lang)
+        if cls < 0 {
+            u.stop(at, "a comparison from `<` whose right operand is no instance")
+            return none
+        }
+    }
+    var returned : int32 = -1
+    var vm_returned : uint32 = kqtc.codegen.session.VM_NONE
+    if u.s.fn_return.contains(chosen) and u.s.fn_return[chosen] >= 0 {
+        returned = u.s.fn_return[chosen]
+        vm_returned = kqtc.codegen.expr.vm_of(u, returned, at)
+        if not u.going() {
+            return none
+        }
+    }
+    var receiver : Val = kqtc.codegen.expr.in_slot(u, left, kqtc.codegen.session.VM_NONE, at)
+    var d : int32 = kqtc.codegen.expr.temp_of(u, vm_returned, at)
+    kqtc.codegen.expr.release(u, d + 1)
+    var self_slot : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), self_slot, receiver.slot, 0)
+    // an operator of a base off the chain of first bases runs on that base's part (model (B), as a method)
+    var op_owner : int32 = kqtc.codegen.expr.owner_of(u, chosen)
+    if op_owner >= 0 and op_owner != cls and not kqtc.frontend.sema.on_first_base_chain(u.s, cls, op_owner) and kqtc.frontend.sema.derives(u.s, cls, op_owner) {
+        var owner_id : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, op_owner)
+        if not u.check_u1(at) {
+            return none
+        }
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), self_slot, cast<uint32>(u.fb.k_type(owner_id)))
+    }
+    kqtc.codegen.expr.done(u, receiver)
+    var pt : int32 = u.s.type_in(u.s.decl_type, formals[0])
+    var pvm : uint32 = kqtc.codegen.expr.vm_of(u, pt, at)
+    if not u.going() {
+        return none
+    }
+    var slot : int32 = kqtc.codegen.expr.temp_of(u, pvm, at)
+    kqtc.codegen.expr.place(u, right, slot, pvm, at)
+    var member : int32 = u.s.tree.parents[chosen]
+    var is_virtual : bool = kqtc.frontend.sema.virtual_member(u.s, member)
+    var name : string = u.name_of(chosen)
+    if is_virtual {
+        var vname : string = kqtc.codegen.expr._virtual_name(u, chosen, cls, at)
+        if not u.going() {
+            return none
+        }
+        _ = u.fb.call_method(d, vname, 2)
+    } else {
+        if not u.own.contains(name) {
+            u.external_function(name)
+        }
+        _ = u.fb.call(d, name, 2)
+    }
+    kqtc.codegen.expr.settle(u, d + u.slots_of(vm_returned))
+    if negated or (kind == kqtc.frontend.ast.NodeKind.OP_NOT_EQ and kqtc.frontend.sema.operator_symbol(u.s, chosen) == "==") {
+        // `!=` without an operator of its own: the negation of `==`
+        var zero : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abx(cast<uint8>(u.op("LOADK")), zero, cast<uint32>(u.fb.k_int(kqtc.codegen.session.VM_BOOL, 0)))
+        _ = u.fb.abc(cast<uint8>(u.op("EQI")), d, d, zero)
+        u.frame.free(zero, 1)
+    }
+    var out : Val = kqtc.codegen.expr._slot_val(d, vm_returned, true)
+    out.lang = returned
+    if vm_returned == kqtc.codegen.session.VM_NONE {
+        out.vm = kqtc.codegen.session.VM_NONE
+    }
+    return out
+}
+
+/# The text of the object `obj`, an instance of the class `cls`: a call of its `operator string` `decl` (virtual when
+   it is a virtual member), the string in a temporary. #/
+export fn object_text(var u : kqtc.codegen.session.Session, at : int32, decl : int32, cls : int32, obj : Val) -> Val {
+    return kqtc.codegen.expr.object_unary(u, at, decl, cls, obj, kqtc.codegen.session.VM_STRING)
+}
+
+/# A call of the operator `decl` of the object `obj` (an instance of `cls`) that takes no operand -- `operator string`,
+   the unary `-` and `~` --, its result of the VM type `ret` in a temporary. #/
+export fn object_unary(var u : kqtc.codegen.session.Session, at : int32, decl : int32, cls : int32, obj : Val, ret : uint32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var receiver : Val = kqtc.codegen.expr.in_slot(u, obj, kqtc.codegen.session.VM_NONE, at)
+    var d : int32 = kqtc.codegen.expr.temp_of(u, ret, at)
+    kqtc.codegen.expr.release(u, d + 1)
+    var self_slot : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), self_slot, receiver.slot, 0)
+    // an operator of a base off the chain of first bases runs on that base's part (model (B), as a method)
+    var op_owner : int32 = kqtc.codegen.expr.owner_of(u, decl)
+    if op_owner >= 0 and op_owner != cls and not kqtc.frontend.sema.on_first_base_chain(u.s, cls, op_owner) and kqtc.frontend.sema.derives(u.s, cls, op_owner) {
+        var owner_id : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, op_owner)
+        if not u.check_u1(at) {
+            return none
+        }
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), self_slot, cast<uint32>(u.fb.k_type(owner_id)))
+    }
+    kqtc.codegen.expr.done(u, receiver)
+    var member : int32 = u.s.tree.parents[decl]
+    if kqtc.frontend.sema.virtual_member(u.s, member) {
+        var vname : string = kqtc.codegen.expr._virtual_name(u, decl, cls, at)
+        if not u.going() {
+            return none
+        }
+        _ = u.fb.call_method(d, vname, 1)
+    } else {
+        var name : string = u.name_of(decl)
+        if not u.own.contains(name) {
+            u.external_function(name)
+        }
+        _ = u.fb.call(d, name, 1)
+    }
+    kqtc.codegen.expr.settle(u, d + u.slots_of(ret))
+    return kqtc.codegen.expr._slot_val(d, ret, true)
+}
+
+/# A call of the operator `decl` of the object `obj` (an instance of `cls`) with the operands `operands` (expressions,
+   each compiled as its parameter's type) and the values `given` after them -- an indexer: `[]` with its indices,
+   `[]=` with its indices then the value. Its result in a temporary of the VM type of what it returns. #/
+export fn object_call(var u : kqtc.codegen.session.Session, at : int32, decl : int32, cls : int32, obj : Val, operands : array<int32>, given : array<Val>) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var formals : array<int32> = u.s.tree.children(decl, kqtc.frontend.ast.Role.ARGUMENTS)
+    var ret : uint32 = kqtc.codegen.session.VM_NONE
+    if u.s.fn_return.contains(decl) and u.s.fn_return[decl] >= 0 {
+        ret = kqtc.codegen.expr.vm_of(u, u.s.fn_return[decl], at)
+        if not u.going() {
+            return none
+        }
+    }
+    var receiver : Val = kqtc.codegen.expr.in_slot(u, obj, kqtc.codegen.session.VM_NONE, at)
+    var d : int32 = kqtc.codegen.expr.temp_of(u, ret, at)
+    kqtc.codegen.expr.release(u, d + 1)
+    var self_slot : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), self_slot, receiver.slot, 0)
+    var op_owner : int32 = kqtc.codegen.expr.owner_of(u, decl)
+    if op_owner >= 0 and op_owner != cls and not kqtc.frontend.sema.on_first_base_chain(u.s, cls, op_owner) and kqtc.frontend.sema.derives(u.s, cls, op_owner) {
+        var owner_id : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, op_owner)
+        if not u.check_u1(at) {
+            return none
+        }
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), self_slot, cast<uint32>(u.fb.k_type(owner_id)))
+    }
+    kqtc.codegen.expr.done(u, receiver)
+    var count : int32 = 1
+    var i : int32 = 0
+    while i < operands.len() + given.len() {
+        var pt : int32 = u.s.type_in(u.s.decl_type, formals[i])
+        var pvm : uint32 = kqtc.codegen.expr.vm_of(u, pt, at)
+        if not u.going() {
+            return none
+        }
+        var slot : int32 = kqtc.codegen.expr.temp_of(u, pvm, at)
+        if i < operands.len() {
+            var v : Val = kqtc.codegen.expr.compile(u, operands[i], pt)
+            if not u.going() {
+                return none
+            }
+            kqtc.codegen.expr.place(u, v, slot, pvm, at)
+        } else {
+            kqtc.codegen.expr.place(u, given[i - operands.len()], slot, pvm, at)
+        }
+        count = count + u.slots_of(pvm)
+        i = i + 1
+    }
+    var member : int32 = u.s.tree.parents[decl]
+    if kqtc.frontend.sema.virtual_member(u.s, member) {
+        var vname : string = kqtc.codegen.expr._virtual_name(u, decl, cls, at)
+        if not u.going() {
+            return none
+        }
+        _ = u.fb.call_method(d, vname, count)
+    } else {
+        var name : string = u.name_of(decl)
+        if not u.own.contains(name) {
+            u.external_function(name)
+        }
+        _ = u.fb.call(d, name, count)
+    }
+    kqtc.codegen.expr.settle(u, d + u.slots_of(ret))
+    var out : Val = kqtc.codegen.expr._slot_val(d, ret, true)
+    if u.s.fn_return.contains(decl) {
+        out.lang = u.s.fn_return[decl]
+    }
+    return out
+}
+
+/# The text an extension's `operator string` `decl` gives the struct or enum value `v`: a call with the value as its
+   receiver, the string in a temporary. #/
+export fn extension_text(var u : kqtc.codegen.session.Session, at : int32, decl : int32, v : Val) -> Val {
+    return kqtc.codegen.expr.extension_unary(u, at, decl, v, kqtc.codegen.session.VM_STRING)
+}
+
+/# A call of the extension function `decl` on the value `v` (its receiver), with no other argument: its result of the VM type `ret` in a temporary (`operator string`, a map's `entries()`). #/
+export fn extension_unary(var u : kqtc.codegen.session.Session, at : int32, decl : int32, v : Val, ret : uint32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var rvm : uint32 = kqtc.codegen.expr.vm_of(u, u.s.fn_ext_type[decl], at)
+    if not u.going() {
+        return none
+    }
+    var d : int32 = kqtc.codegen.expr.temp_of(u, ret, at)
+    kqtc.codegen.expr.release(u, d + 1)
+    var receiver_slot : int32 = kqtc.codegen.expr.temp_of(u, rvm, at)
+    kqtc.codegen.expr.place(u, v, receiver_slot, rvm, at)
+    kqtc.codegen.expr.release(u, receiver_slot + u.slots_of(rvm))
+    // an instance of a generic extension the unit makes (a map's `entries()`), or a function it calls
+    _ = kqtc.codegen.expr.use_instance(u, decl)
+    var name : string = u.name_of(decl)
+    if not u.own.contains(name) {
+        u.external_function(name)
+    }
+    _ = u.fb.call(d, name, u.slots_of(rvm))
+    kqtc.codegen.expr.settle(u, d + u.slots_of(ret))
+    return kqtc.codegen.expr._slot_val(d, ret, true)
+}

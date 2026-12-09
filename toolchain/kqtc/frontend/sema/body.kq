@@ -1,0 +1,587 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The bodies of functions: the declaration and validation of the blocks of a
+function, and the
+validators of the statements a body is made of -- the local variables
+(their declarations), the assignment,
+`if`, `while` and `return`.
+
+A block declares its variables, gives each its type -- declared, or inferred
+from its value --, then validates its statements in the order they are written,
+the first value of a variable being an assignment at the place the variable is
+declared. The first error ends the analysis of the function.
+A statement the analysis does not cover yet leaves the function
+`pending` from there on, without an error.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.diag.diagnostic
+
+/# Record the table of the class `cls` for each typedef and alias it declares. #/
+fn _scope_class_types(var s : Sema, cls : int32) {
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return
+    }
+    for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var decl : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+        if decl < 0 {
+            continue
+        }
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[decl]
+        if kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+            if not s.decl_scope.contains(decl) {
+                s.decl_scope[decl] = s.owned_table[cls]
+            }
+            if kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL {
+                // Defined with the class, whether a declaration names it or
+                // not; so are the fields of the struct it declares in place.
+                kqtc.frontend.sema.define_typedef(s, decl)
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+            // A struct the class declares: its fields are typed with the class.
+            kqtc.frontend.sema.define_struct(s, decl)
+        } else if kind == kqtc.frontend.ast.NodeKind.CONST_DECL {
+            // A constant of the class: its type and value, as one of a module.
+            if not s.decl_scope.contains(decl) {
+                s.decl_scope[decl] = s.owned_table[cls]
+            }
+            kqtc.frontend.sema.define_const(s, decl)
+        } else if s.decl_scope.contains(decl) {
+            continue
+        } else if kind == kqtc.frontend.ast.NodeKind.ENUM_DECL {
+            // An enum the class declares: its values are defined with the class.
+            kqtc.frontend.sema.define_enum(s, decl, s.owned_table[cls])
+        }
+    }
+}
+
+/# Analyse the bodies of the functions the block `block` of the unit declares, in the table `t`. #/
+export fn define_bodies(var s : Sema, block : int32, t : int32) {
+    kqtc.frontend.sema.qualified_calls(s, block)
+    // The typedefs and aliases a class declares are defined when they are
+    // named, in the table of their class.
+    if not s.class_types_scoped.contains(block) {
+        for var n in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+            if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.CLASS_DECL and s.owned_table.contains(n) {
+                kqtc.frontend.sema._scope_class_types(s, n)
+            }
+        }
+        s.class_types_scoped[block] = true
+    }
+    // The classes first: they are validated before the functions,
+    // which depend on them.
+    for var n in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.CLASS_DECL and s.tree.lines[n] > 0 and kqtc.frontend.sema.covered_class(s, n) and kqtc.frontend.sema.class_bodies_wanted(s, n) {
+            kqtc.frontend.sema._class_bodies(s, n)
+        }
+    }
+    for var n in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+        if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            var inner : int32 = s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+            if inner >= 0 and s.owned_table.contains(n) {
+                kqtc.frontend.sema.define_bodies(s, inner, s.owned_table[n])
+            }
+        } else if not kqtc.frontend.sema.bodies_wanted(s, n) {
+            // Outside the lines analysed (`Sema.bodies_from`): its declaration only.
+            continue
+        } else if kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and kqtc.frontend.sema.has_body(s, n) {
+            kqtc.frontend.sema._function_body(s, n, t)
+        } else if kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and s.tree.lines[n] > 0 and s.tree.child(n, kqtc.frontend.ast.Role.TYPE_PARAMS) < 0 and not s.body_table.contains(n) {
+            // A function without a body -- a native one, one defined elsewhere --
+            // still gives its parameters their default values.
+            kqtc.frontend.sema.ensure_signature(s, n, t)
+            if not s.pending.contains(n) {
+                var outer_pending : bool = s.met_pending
+                // Its table is the one its signature was resolved in: it has no body to own one.
+                s.body_table[n] = t
+                _ = kqtc.frontend.sema._default_values(s, n)
+                _ = s.body_table.remove(n)
+                s.met_pending = outer_pending
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.EXTENSION_DECL {
+            kqtc.frontend.sema._extension_bodies(s, n, t)
+        }
+    }
+}
+
+/#
+Whether the class `cls` has bodies analysed: its declaration or one of its members within
+`[bodies_from, bodies_to)` -- the pieces of a `partial class` are in several files, the
+class where its first piece is.
+#/
+export fn class_bodies_wanted(s : Sema, cls : int32) -> bool {
+    if kqtc.frontend.sema.bodies_wanted(s, cls) {
+        return true
+    }
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block >= 0 {
+        for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+            var decl : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+            if decl >= 0 and kqtc.frontend.sema.bodies_wanted(s, decl) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/# Whether the body of the declaration `n` is analysed: within `[bodies_from, bodies_to)`, a library's, or all of them. #/
+export fn bodies_wanted(s : Sema, n : int32) -> bool {
+    if s.bodies_to < 0 or s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+        return true
+    }
+    var line : int32 = s.tree.lines[n]
+    // A declaration of a library (no line of the unit) is not one of the unit's files.
+    return line <= 0 or (line >= s.bodies_from and line < s.bodies_to)
+}
+
+/#
+The bodies of the functions, not generic, the libraries carry as source: the
+unit compiles them. What does not resolve there leaves the function pending,
+without a word.
+#/
+export fn library_bodies(var s : Sema) {
+    var i : int32 = 0
+    while i < s.library_functions.len() {
+        var n : int32 = s.library_functions[i]
+        if not s.pending.contains(n) and not s.body_table.contains(n) and kqtc.frontend.sema.has_body(s, n) {
+            var mark : int32 = s.reported
+            s.muted = s.muted + 1
+            kqtc.frontend.sema._function_body(s, n, s.library_function_tables[i])
+            s.muted = s.muted - 1
+            if s.reported > mark {
+                s.reported = mark
+                s.pending[n] = true
+            }
+        }
+        i = i + 1
+    }
+}
+
+/#
+The bodies of the functions of the extension `n`, written for one type and
+declared in the table `t`: each is analysed where the extension is written --
+its body names what that scope declares --, with its receiver, the name of the
+receiver's type standing for the type. A template -- an extension of a type
+left open -- is analysed through its instances.
+#/
+fn _extension_bodies(var s : Sema, n : int32, t : int32) {
+    var ty : int32 = s.type_in(s.decl_type, n)
+    if ty < 0 or kqtc.frontend.sema.extension_generic(s, ty) {
+        return
+    }
+    var block : int32 = s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return
+    }
+    var tvar : string = s.name_of(n)
+    var own_tvar : bool = tvar.len() > 0 and s.symbols.own_entry(t, tvar) < 0
+    if own_tvar {
+        _ = s.symbols.put(t, tvar, kqtc.frontend.symbols.SYM_TYPE, ty)
+    }
+    for var f in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        if (s.tree.kinds[f] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or s.tree.kinds[f] == kqtc.frontend.ast.NodeKind.OPERATOR_DECL) and kqtc.frontend.sema.has_body(s, f) and s.ext_receiver.contains(f) and not s.body_table.contains(f) {
+            kqtc.frontend.sema._function_body(s, f, t)
+        }
+    }
+    if own_tvar {
+        s.symbols.remove(t, tvar)
+    }
+}
+
+/#
+The class `cls` after its signatures, defined then validated:
+the bodies of its methods, constructors and operators are defined, every one
+before any is validated; a class needs a constructor; an `override` method
+overrides a virtual one; a constructor calls those of the classes it extends.
+#/
+/# The bodies of the class `cls` made after the unit was read: an instance of a generic class. #/
+export fn class_bodies(var s : Sema, cls : int32) {
+    kqtc.frontend.sema._scope_class_types(s, cls)
+    kqtc.frontend.sema._class_bodies(s, cls)
+}
+
+fn _class_bodies(var s : Sema, cls : int32) {
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return
+    }
+    var functions : array<int32> = []
+    var methods : array<int32> = []
+    var constructors : int32 = 0
+    for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var decl : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+        if decl < 0 {
+            continue
+        }
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[decl]
+        if kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+            methods.append(decl)
+        }
+        if kind == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR and not s.tree.flag(m, kqtc.frontend.ast.Attr.STATIC) {
+            // A constructor declared `static` is refused: it is none.
+            constructors = constructors + 1
+        }
+        if kind != kqtc.frontend.ast.NodeKind.FUNCTION_DECL and kind != kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR and kind != kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+            continue
+        }
+        if kqtc.frontend.sema.has_body(s, decl) and kqtc.frontend.sema.bodies_wanted(s, decl) {
+            functions.append(decl)
+        }
+    }
+    // The class's own checks: once, whichever lines are analysed first.
+    var check : bool = not s.classes_checked.contains(cls)
+    s.classes_checked[cls] = true
+    s.body_class = cls
+    // Where the errors of each step end, to put them back in the order the
+    // reference reports them in.
+    var first : int32 = s.bag.items.len()
+    var defined : array<int32> = []
+    var validated : array<int32> = []
+    for var f in functions {
+        s.body_owner[f] = cls
+        kqtc.frontend.sema._body_define(s, f, s.owned_table[cls])
+        defined.append(s.bag.items.len())
+    }
+    // An actor is made by `spawn`: it needs no constructor.
+    // An abstract class is never created: it needs no constructor either.
+    if check and constructors == 0 and not kqtc.frontend.sema.is_actor(s, cls) and not kqtc.frontend.sema.is_interface(s, cls) and not kqtc.frontend.sema.is_abstract(s, cls) {
+        s.error(cls, kqtc.frontend.sema.NO_CONSTRUCTOR, "Class must have a constructor")
+    }
+    if check and s.class_extends.contains(cls) {
+        kqtc.frontend.sema.actor_parents(s, cls, s.class_extends[cls])
+    }
+    if check and kqtc.frontend.sema.is_actor(s, cls) {
+        kqtc.frontend.sema.reserved_hooks(s, methods)
+    }
+    if check {
+        kqtc.frontend.sema.inherited_conflicts(s, cls)
+        kqtc.frontend.sema.validate_overrides(s, cls)
+        kqtc.frontend.sema.validate_abstract(s, cls)
+        kqtc.frontend.sema.validate_interfaces(s, cls)
+        kqtc.frontend.sema.validate_signals(s, cls)
+    }
+    var of_class : int32 = s.bag.items.len()
+    for var f in functions {
+        if not kqtc.frontend.sema._self_in_static(s, f) {
+            kqtc.frontend.sema._body_validate(s, f)
+        }
+        validated.append(s.bag.items.len())
+    }
+    if check {
+        kqtc.frontend.sema._inherited_constructors(s, cls)
+    }
+    kqtc.frontend.sema._in_reported_order(s, first, defined, of_class, validated)
+    s.body_class = -1
+    s.body_fn = -1
+}
+
+/#
+The errors of a class, from the one at `first`, in the order they are
+reported in: those of each method -- its variables (up to `defined`), then
+its statements (up to `validated`) --, then those of the class itself (up to
+`of_class`), then what follows. The analysis defines every body before it
+validates any.
+#/
+fn _in_reported_order(var s : Sema, first : int32, defined : array<int32>, of_class : int32, validated : array<int32>) {
+    var count : int32 = s.bag.items.len()
+    if count == first or defined.len() == 0 {
+        return
+    }
+    var order : array<int32> = []
+    var i : int32 = 0
+    var d_from : int32 = first
+    var v_from : int32 = of_class
+    while i < defined.len() {
+        var k : int32 = d_from
+        while k < defined[i] {
+            order.append(k)
+            k = k + 1
+        }
+        d_from = defined[i]
+        k = v_from
+        while k < validated[i] {
+            order.append(k)
+            k = k + 1
+        }
+        v_from = validated[i]
+        i = i + 1
+    }
+    var k : int32 = d_from
+    while k < of_class {
+        order.append(k)
+        k = k + 1
+    }
+    k = v_from
+    while k < count {
+        order.append(k)
+        k = k + 1
+    }
+    var items : array<kqtc.diag.diagnostic.Diagnostic> = []
+    k = 0
+    while k < first {
+        items.append(s.bag.items[k])
+        k = k + 1
+    }
+    for var at in order {
+        items.append(s.bag.items[at])
+    }
+    s.bag.items = items
+}
+
+/# Whether a statement of the constructor `ctor` is written `super.init(...)` or `super<Base>.init(...)`. #/
+export fn names_super_constructor(s : Sema, ctor : int32) -> bool {
+    var body : int32 = s.tree.child(ctor, kqtc.frontend.ast.Role.BLOCK)
+    if body < 0 {
+        return false
+    }
+    for var statement in s.tree.children(body, kqtc.frontend.ast.Role.STATEMENTS) {
+        if s.tree.kinds[statement] != kqtc.frontend.ast.NodeKind.IDENT {
+            continue
+        }
+        var call : int32 = kqtc.frontend.sema.call_part(s, statement)
+        if call < 0 {
+            continue
+        }
+        var callee : array<string> = kqtc.frontend.sema._callee_names(s, s.tree.child(call, kqtc.frontend.ast.Role.FUNCTION))
+        if callee.len() == 2 and callee[0] == "super" and callee[1] == "init" {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+A generic class that extends another is checked as written, before any instance
+of it is made: each of its constructors calls a constructor it inherits. Which
+one, and with what, is checked on its instances.
+#/
+export fn template_constructors(var s : Sema, cls : int32, t : int32) {
+    var written : array<int32> = []
+    for var parent in s.tree.children(cls, kqtc.frontend.ast.Role.EXTENDS) {
+        // The interfaces it implements have no constructor to call; one written after `extends` is
+        // reported on the instances (`validate_interfaces`).
+        var names : array<string> = kqtc.frontend.sema.name_parts(s, s.tree.child(parent, kqtc.frontend.ast.Role.NAME))
+        var named : int32 = -1
+        if names.len() == 1 {
+            named = s.node_named(t, names[0], true)
+        }
+        if not s.tree.flag(parent, kqtc.frontend.ast.Attr.IMPLEMENTS) and not kqtc.frontend.sema.is_interface(s, named) {
+            written.append(parent)
+        }
+    }
+    if written.len() == 0 or s.tree.flag(cls, kqtc.frontend.ast.Attr.ACTOR) or kqtc.frontend.sema.is_interface(s, cls) {
+        return
+    }
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return
+    }
+    for var member in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        for var ctor in s.tree.children(member, kqtc.frontend.ast.Role.DECLARATIONS) {
+            if s.tree.kinds[ctor] == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR and s.tree.child(ctor, kqtc.frontend.ast.Role.BLOCK) >= 0 and not kqtc.frontend.sema.names_super_constructor(s, ctor) {
+                s.error(member, kqtc.frontend.sema.NO_CONSTRUCTOR, "Inherited constructor must be called: a constructor of a class that extends another calls `super.init(...)`")
+            }
+        }
+    }
+}
+
+/#
+The first constructor of the class `cls` calls a constructor of each class it
+extends (`validate_constructors`): one error for each that is not called, at
+the constructor. A call is looked for among the statements of its block, each
+tried silently.
+#/
+fn _inherited_constructors(var s : Sema, cls : int32) {
+    var parents : array<int32> = []
+    var check_parents : bool = s.class_extends.contains(cls) and s.class_extends[cls].len() > 0
+    if check_parents {
+        for var parent in s.class_extends[cls] {
+            // An actor class is made by `spawn`, an interface has no constructor, nor has an
+            // abstract class that declares none.
+            if s.tree.flag(parent, kqtc.frontend.ast.Attr.ACTOR) or kqtc.frontend.sema.is_interface(s, parent) {
+                continue
+            }
+            if kqtc.frontend.sema.is_abstract(s, parent) and kqtc.frontend.sema.constructors(s, parent) < 0 {
+                continue
+            }
+            if not kqtc.frontend.sema.covered_class(s, parent) {
+                // A class not covered: what its constructors are is not known here.
+                check_parents = false
+                break
+            }
+            parents.append(parent)
+        }
+    }
+    var vals : array<string> = kqtc.frontend.sema._val_attributes(s, cls)
+    // Every constructor, not only the first: a second `init` that does not
+    // call its base is reported as the first one is.
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    for var member in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        for var ctor in s.tree.children(member, kqtc.frontend.ast.Role.DECLARATIONS) {
+            if s.tree.kinds[ctor] != kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR or not s.body_table.contains(ctor) {
+                continue
+            }
+            var body : int32 = s.tree.child(ctor, kqtc.frontend.ast.Role.BLOCK)
+            if check_parents {
+                var called : map<int32, bool> = {}
+                if body >= 0 {
+                    s.body_fn = ctor
+                    for var statement in s.tree.children(body, kqtc.frontend.ast.Role.STATEMENTS) {
+                        if s.tree.kinds[statement] != kqtc.frontend.ast.NodeKind.IDENT {
+                            continue
+                        }
+                        var base : int32 = kqtc.frontend.sema.super_constructor_called(s, statement, s.body_table[ctor])
+                        if base >= 0 {
+                            called[base] = true
+                        }
+                    }
+                }
+                // An instance of a generic class whose constructor names none: said once, at the class as written.
+                var said : bool = s.instance_of.contains(cls) and not kqtc.frontend.sema.names_super_constructor(s, ctor)
+                for var parent in parents {
+                    if not called.contains(parent) and not said {
+                        s.error(member, kqtc.frontend.sema.NO_CONSTRUCTOR, "Inherited constructor from " + s.name_of(parent) + " class must be called")
+                    }
+                }
+            }
+            if vals.len() > 0 and body >= 0 {
+                // Each `val` attribute declared without a value is given one somewhere
+                // in each constructor's body; no path analysis.
+                var assigned : array<string> = []
+                kqtc.frontend.sema._assigned_names(s, body, assigned)
+                for var name in vals {
+                    if not assigned.contains(name) {
+                        s.error(member, kqtc.frontend.sema.VAL_NOT_ASSIGNED, "The constructor does not give the val attribute '" + name + "' a value")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/# Diagnostic code of a `val` attribute a constructor does not give a value. #/
+export const VAL_NOT_ASSIGNED : string = "KQC-E235"
+
+/# The `val` attributes of the class `cls` declared without a value, in their order. #/
+fn _val_attributes(s : Sema, cls : int32) -> array<string> {
+    var out : array<string> = []
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return out
+    }
+    for var member in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        if s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC) {
+            continue
+        }
+        for var decl in s.tree.children(member, kqtc.frontend.ast.Role.DECLARATIONS) {
+            if s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.VAR_DECL and not s.tree.flag(decl, kqtc.frontend.ast.Attr.MUTABLE) and s.tree.child(decl, kqtc.frontend.ast.Role.VALUE) < 0 {
+                out.append(s.name_of(decl))
+            }
+        }
+    }
+    return out
+}
+
+/# The names the assignments under the node `n` give a value to: `x` for `x = ...` and `self.x = ...`. #/
+fn _assigned_names(s : Sema, n : int32, var out : array<string>) {
+    if n < 0 {
+        return
+    }
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.ASSIGN_STMT {
+        var target : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TARGET)
+        if target >= 0 {
+            var parts : array<int32> = kqtc.frontend.sema.flat_parts(s, target)
+            if parts.len() == 1 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.NAME {
+                out.append(s.tree.texts[parts[0]])
+            } else if parts.len() == 2 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.SELF and s.tree.kinds[parts[1]] == kqtc.frontend.ast.NodeKind.NAME {
+                out.append(s.tree.texts[parts[1]])
+            }
+        }
+    }
+    var c : int32 = s.tree.firsts[n]
+    while c >= 0 {
+        kqtc.frontend.sema._assigned_names(s, c, out)
+        c = s.tree.nexts[c]
+    }
+}
+
+/# Whether the function `n` has a body the analysis looks at: one of the unit's own source, not generic. #/
+export fn has_body(s : Sema, n : int32) -> bool {
+    return s.tree.lines[n] > 0 and s.tree.child(n, kqtc.frontend.ast.Role.TYPE_PARAMS) < 0 and s.tree.child(n, kqtc.frontend.ast.Role.BLOCK) >= 0
+}
+
+/#
+The body of the function `n` declared in `t`, defined then validated
+(`resolve_function_body`, then the validation of its statements).
+#/
+fn _function_body(var s : Sema, n : int32, t : int32) {
+    if kqtc.frontend.sema._self_in_static(s, n) {
+        return
+    }
+    kqtc.frontend.sema._body_define(s, n, t)
+    kqtc.frontend.sema._body_validate(s, n)
+}
+
+/# Whether the function `n` is a static method that names `self`, which it has not: reported. #/
+fn _self_in_static(var s : Sema, n : int32) -> bool {
+    var m : int32 = kqtc.frontend.sema.member_of(s, n)
+    if m < 0 or not s.tree.flag(m, kqtc.frontend.ast.Attr.STATIC) {
+        return false
+    }
+    var at : int32 = kqtc.frontend.sema._first_self(s, n)
+    if at < 0 {
+        return false
+    }
+    s.error(at, kqtc.frontend.sema.NO_ACCESS, "'self' is not available in a static method")
+    return true
+}
+
+/# The first `self` written under the node `n`, outside a nested class; -1 for none. #/
+fn _first_self(s : Sema, n : int32) -> int32 {
+    var child : int32 = s.tree.firsts[n]
+    while child >= 0 {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[child]
+        if kind == kqtc.frontend.ast.NodeKind.SELF {
+            return child
+        }
+        if kind != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            var found : int32 = kqtc.frontend.sema._first_self(s, child)
+            if found >= 0 {
+                return found
+            }
+        }
+        child = s.tree.nexts[child]
+    }
+    return -1
+}
+
+/#
+The variables under the node `n` of the function `f` the analysis did not
+reach (it stopped before their block): their declared type was never resolved,
+and what is left to show is its shape, as for a variable whose value did not
+resolve (`keep_shape`).
+#/
+fn _shape_unreached(var s : Sema, f : int32, n : int32) {
+    if n < 0 or not s.body_table.contains(f) {
+        return
+    }
+    var child : int32 = s.tree.firsts[n]
+    while child >= 0 {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[child]
+        if kind == kqtc.frontend.ast.NodeKind.VAR_DECL {
+            if not s.decl_type.contains(child) and not s.shape_type.contains(child) and not s.pending.contains(child) {
+                kqtc.frontend.sema.keep_shape(s, child, s.tree.child(child, kqtc.frontend.ast.Role.TYPE), s.body_table[f])
+            }
+        } else if kind != kqtc.frontend.ast.NodeKind.FUNCTION_DECL and kind != kqtc.frontend.ast.NodeKind.CLASS_DECL and kind != kqtc.frontend.ast.NodeKind.LAMBDA {
+            kqtc.frontend.sema._shape_unreached(s, f, child)
+        }
+        child = s.tree.nexts[child]
+    }
+}

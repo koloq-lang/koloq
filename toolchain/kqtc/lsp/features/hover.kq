@@ -1,0 +1,672 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The hover of a name (`textDocument/hover`): what the name under the cursor
+stands for, from the analysis -- the declaration it gives the name -- and its
+documentation.
+
+The documentation of a declaration of the document is the one its doc-comments
+give (`Analysis.docs`); that of a declaration of a library, the one the library
+embeds (`docs_data`, `kqc --embed-docs`), read once per library
+(`LibraryDocs`). Its Markdown is laid out in this order:
+the signature, the summary and the description, the parameters,
+what it returns and throws, its examples, what to see, since when, whether it
+is deprecated, and a link into the documentation site when the editor gave its
+address (`koloq.docs.baseUrl`). A declaration without documentation shows what
+the analysis knows of it: its type, or its line as it is written.
+
+@since 1.0
+#/
+module kqtc.lsp.features
+
+import fs
+import kqtc.names
+import text
+import kqtc.doc.ir
+import kqtc.format.metadata
+import kqtc.frontend.ast
+import kqtc.frontend.modules
+import kqtc.frontend.sema
+import kqtc.frontend.token
+import kqtc.frontend.types
+import kqtc.lsp.analysis
+import kqtc.lsp.workspace
+import encoding.json
+
+/# The documentation each library embeds, read on first use, by the name of the library. #/
+export class LibraryDocs {
+    /# The libraries: their files (`<library>.kqs`), and directories. #/
+    var lib_dirs : array<string>
+    var _by_library : map<string, kqtc.doc.ir.DocFile>
+
+    fn init(lib_dirs : array<string>) var {
+        self.lib_dirs = lib_dirs
+        self._by_library = {}
+    }
+
+    /#
+     The file of the library that holds the module `module_name` (its first name), "" when none
+     has it: one of `lib_dirs` given by its file (`<library>.kqs`) first, then a directory's.
+    #/
+    fn library_path(module_name : string) -> string {
+        var library : string = module_name.split(".")[0]
+        for var entry in self.lib_dirs {
+            if entry == library + kqtc.names.library_ext() or entry.ends_with("/" + library + kqtc.names.library_ext()) {
+                if fs.is_file(entry) {
+                    return entry
+                }
+            }
+        }
+        for var dir in self.lib_dirs {
+            if dir.ends_with(kqtc.names.library_ext()) or dir.ends_with(kqtc.names.dynamic_ext()) {
+                continue
+            }
+            var path : string = dir + "/" + library + kqtc.names.library_ext()
+            if fs.is_file(path) {
+                return path
+            }
+        }
+        return ""
+    }
+
+    /# The documentation of the library that holds the module `module_name` (its first name); empty when it embeds none. #/
+    fn of_module(module_name : string) var -> kqtc.doc.ir.DocFile {
+        var library : string = module_name.split(".")[0]
+        if library in self._by_library {
+            return self._by_library[library]
+        }
+        var docs : kqtc.doc.ir.DocFile = kqtc.doc.ir.DocFile("", "")
+        var path : string = self.library_path(module_name)
+        if path.len() > 0 {
+            try {
+                docs = kqtc.doc.ir.merged(kqtc.format.metadata.docs_texts(kqtc.frontend.modules.section_of(path)))
+            } catch (e : root.Exception) {
+                docs = kqtc.doc.ir.DocFile("", "")
+            }
+        }
+        self._by_library[library] = docs
+        return docs
+    }
+}
+
+/#
+The hover at the character index `offset` of the analysis `a`, ranges counted
+in `e`; JSON null when there is no name there, or the analysis gives it no
+declaration.
+#/
+export fn hover(var a : kqtc.lsp.analysis.Analysis, offset : int32, e : enum kqtc.lsp.workspace.PositionEncoding,
+                var libraries : LibraryDocs, docs_base_url : string) -> encoding.json.JsonValue {
+    var library : array<int32> = kqtc.lsp.features.import_library_at(a, offset)
+    // A use of an import alias (`out` of `out.println`): what its import says, on the use.
+    var use : int32 = -1
+    if library.len() == 0 {
+        var alias : AliasNames = kqtc.lsp.features.alias_at(a, offset)
+        if alias.found() and a.name_token_at(offset) != alias.declared {
+            use = a.name_token_at(offset)
+            library = kqtc.lsp.features.import_library_at(a, a.tokens.offsets[alias.declared])
+        }
+    }
+    if library.len() >= 3 {
+        var origin : string = kqtc.lsp.workspace.import_origin(kqtc.lsp.workspace.path_of(a.uri),
+                                                               a.text_lines[library[0]].substring(library[1], library[2]))
+        if origin.len() > 0 and library.len() == 5 {
+            // On the alias: the same origin, the name the file gives the module said first.
+            origin = "imported as `" + a.text_lines[library[0]].substring(library[3], library[4]) + "` -- " + origin
+            library = [library[0], library[3], library[4]]
+        }
+        if use >= 0 {
+            var at : array<int32> = a.line_column(a.tokens.offsets[use])
+            library = [at[0], at[1], at[1] + a.tokens.texts[use].len()]
+        }
+        if origin.len() > 0 {
+            var value : encoding.json.JsonValue = encoding.json.json_object()
+            value.set("kind", encoding.json.json_string("markdown"))
+            value.set("value", encoding.json.json_string(origin))
+            var answer : encoding.json.JsonValue = encoding.json.json_object()
+            answer.set("contents", value)
+            answer.set("range", kqtc.lsp.features.range(a.text_lines, library[0], library[1], library[0], library[2], e))
+            return answer
+        }
+    }
+    var name : int32 = a.name_node_at(offset)
+    if name < 0 {
+        return kqtc.lsp.features._operator_hover(a, offset, e, libraries, docs_base_url)
+    }
+    var d : int32 = a.declaration_of(name)
+    if d < 0 {
+        return encoding.json.json_null()
+    }
+    var markdown : string = ""
+    var written : string = a.tree.texts[name]
+    if a.tree.kinds[d] == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR and written != "init" {
+        // A class named to build one (`tui.StatusItem(...)`): the constructor it calls, then the class.
+        var label : string = kqtc.lsp.features.function_label(a, d)
+        markdown = "```koloq\n" + written + label.substring(label.find("("), label.len()) + "\n```"
+        var cls : int32 = kqtc.lsp.features._class_around(a, d)
+        var of_init : DocLookup = kqtc.lsp.features.documentation_of(a, d, libraries)
+        var of_class : DocLookup = DocLookup()
+        if cls >= 0 {
+            of_class = kqtc.lsp.features.documentation_of(a, cls, libraries)
+        }
+        if of_init.found {
+            markdown = kqtc.lsp.features.render_hover(of_init.symbol, kqtc.lsp.features.docs_url(of_init.symbol, docs_base_url))
+        } else if of_class.found {
+            markdown = markdown + "\n\n---\n\n" + kqtc.lsp.features.render_hover(of_class.symbol, kqtc.lsp.features.docs_url(of_class.symbol, docs_base_url))
+        }
+    } else {
+        var doc : DocLookup = kqtc.lsp.features.documentation_of(a, d, libraries)
+        if doc.found {
+            markdown = kqtc.lsp.features.render_hover(doc.symbol, kqtc.lsp.features.docs_url(doc.symbol, docs_base_url))
+        } else {
+            markdown = "```koloq\n" + kqtc.lsp.features.signature_of(a, d) + "\n```" + kqtc.lsp.features._extension_note(a, d)
+        }
+    }
+    var contents : encoding.json.JsonValue = encoding.json.json_object()
+    contents.set("kind", encoding.json.json_string("markdown"))
+    contents.set("value", encoding.json.json_string(markdown))
+    var result : encoding.json.JsonValue = encoding.json.json_object()
+    result.set("contents", contents)
+    var line : int32 = a.tree.lines[name] - 1
+    var first : int32 = a.name_column_of(name)
+    result.set("range", kqtc.lsp.features.range(a.text_lines, line, first, line, first + a.tree.texts[name].len(), e))
+    return result
+}
+
+/#
+The hover of the symbol of an operator's declaration (`<` of `operator < (other : T) -> bool`,
+spec 8.9, 15.10), which has no name node: the declaration, with its documentation when it has
+one; `null` when `offset` is on no such symbol.
+#/
+fn _operator_hover(var a : kqtc.lsp.analysis.Analysis, offset : int32, e : enum kqtc.lsp.workspace.PositionEncoding,
+                   var libraries : LibraryDocs, docs_base_url : string) -> encoding.json.JsonValue {
+    // the token at `offset` (the cursor on it, or just past it); a symbol's token has no text: it ends where the next starts
+    var found : int32 = -1
+    var i : int32 = 1
+    while i < a.tokens.count() {
+        var start : int32 = a.tokens.offsets[i]
+        var end : int32 = i + 1 < a.tokens.count() ? a.tokens.offsets[i + 1] : start + 1
+        if start <= offset and offset <= end and a.tokens.kinds[i - 1] == kqtc.frontend.token.TokenKind.OPERATOR {
+            found = i
+            break
+        }
+        if start > offset {
+            break
+        }
+        i = i + 1
+    }
+    if found < 0 {
+        return encoding.json.json_null()
+    }
+    // the declaration starts at its `operator` keyword
+    var line : int32 = a.tokens.lines[found - 1]
+    var column : int32 = a.tokens.columns[found - 1]
+    var o : int32 = -1
+    var n : int32 = 0
+    while n < a.own_nodes {
+        if a.tree.kinds[n] == kqtc.frontend.ast.NodeKind.OPERATOR_DECL and a.tree.lines[n] == line and a.tree.columns[n] == column {
+            o = n
+            break
+        }
+        n = n + 1
+    }
+    if o < 0 {
+        return encoding.json.json_null()
+    }
+    var markdown : string = "```koloq\n" + kqtc.lsp.features.signature_of(a, o) + "\n```"
+    var doc : DocLookup = kqtc.lsp.features.documentation_of(a, o, libraries)
+    if doc.found {
+        markdown = kqtc.lsp.features.render_hover(doc.symbol, kqtc.lsp.features.docs_url(doc.symbol, docs_base_url))
+    }
+    var contents : encoding.json.JsonValue = encoding.json.json_object()
+    contents.set("kind", encoding.json.json_string("markdown"))
+    contents.set("value", encoding.json.json_string(markdown))
+    var result : encoding.json.JsonValue = encoding.json.json_object()
+    result.set("contents", contents)
+    var at : array<int32> = a.line_column(a.tokens.offsets[found])
+    var symbol : string = a.tree.extra_text(o, kqtc.frontend.ast.Attr.SYMBOL)
+    result.set("range", kqtc.lsp.features.range(a.text_lines, at[0], at[1], at[0], at[1] + symbol.len(), e))
+    return result
+}
+
+/#
+The library an `import a.b` names, when the character index `offset` is on its path:
+`[line, first, end]` (0-based, `end` excluded) of its first name `a`; on the alias of
+`import a.b as x`, the same with the alias's `[first, end]` after them; else empty.
+Its hover says where the library comes from (`import_origin`) rather than what `a` declares.
+#/
+export fn import_library_at(a : kqtc.lsp.analysis.Analysis, offset : int32) -> array<int32> {
+    var position : array<int32> = a.line_column(offset)
+    var line : int32 = position[0]
+    if line < 0 or line >= a.text_lines.len() {
+        return []
+    }
+    var text : string = a.text_lines[line]
+    var first : int32 = text.len() - text.ltrim().len()
+    if not text.substring(first, text.len()).starts_with("import ") {
+        return []
+    }
+    first = first + 7
+    while first < text.len() and text.substring(first, first + 1) == " " {
+        first = first + 1
+    }
+    var end : int32 = first
+    var path_end : int32 = first
+    var in_first : bool = true
+    for var c in text.substring(first, text.len()).chars() {
+        if c == '.' {
+            in_first = false
+        } else if not (c == '_' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')) {
+            break
+        }
+        path_end = path_end + 1
+        if in_first {
+            end = end + 1
+        }
+    }
+    if end == first {
+        return []
+    }
+    if position[1] >= first and position[1] <= path_end {
+        return [line, first, end]
+    }
+    // `import a.b as x`: the alias, after ` as `.
+    var rest : string = text.substring(path_end, text.len())
+    if not rest.starts_with(" as ") {
+        return []
+    }
+    var alias_first : int32 = path_end + 4
+    while alias_first < text.len() and text.substring(alias_first, alias_first + 1) == " " {
+        alias_first = alias_first + 1
+    }
+    var alias_end : int32 = alias_first
+    for var c in text.substring(alias_first, text.len()).chars() {
+        if not (c == '_' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')) {
+            break
+        }
+        alias_end = alias_end + 1
+    }
+    if alias_end == alias_first or position[1] < alias_first or position[1] > alias_end {
+        return []
+    }
+    return [line, first, end, alias_first, alias_end]
+}
+
+/#
+The module the declaration `d` of a library is in, by its full name
+(`kqtc.lsp.server`): the modules above it in the tree -- `Sema.external` only
+names the last one.
+#/
+export fn module_path(a : kqtc.lsp.analysis.Analysis, d : int32) -> string {
+    var names : array<string> = []
+    var p : int32 = a.tree.parents[d]
+    while p >= 0 {
+        if a.tree.kinds[p] == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            names.insert(0, a.tree.name_of(p))
+        }
+        p = a.tree.parents[p]
+    }
+    if names.len() == 0 and a.sema.external.contains(d) {
+        return a.sema.external[d]
+    }
+    return names.join(".")
+}
+
+/# The documentation found for a declaration: whether there is one, and the symbol. #/
+export class DocLookup {
+    var found : bool
+    var symbol : kqtc.doc.ir.DocSymbol
+
+    fn init() var {
+        self.found = false
+        self.symbol = kqtc.doc.ir.DocSymbol("", "", "", "", "", kqtc.doc.ir.DocSource("", 0), "", "")
+    }
+}
+
+/#
+The documentation of the declaration `d` of the analysis `a`: a symbol of the
+document's doc-comments at its line, or of the library it comes from.
+#/
+export fn documentation_of(a : kqtc.lsp.analysis.Analysis, d : int32, var libraries : LibraryDocs) -> DocLookup {
+    var out : DocLookup = DocLookup()
+    var name : string = a.sema.name_of(d)
+    if a.sema.external.contains(d) {
+        var module_name : string = kqtc.lsp.features.module_path(a, d)
+        var unit : string = "_" + module_name.replace(".", "_")
+        var docs : kqtc.doc.ir.DocFile = libraries.of_module(module_name)
+        // The types of the declaration's parameters, to tell overloads apart.
+        var types : array<string> = []
+        for var arg in a.tree.children(d, kqtc.frontend.ast.Role.ARGUMENTS) {
+            var t : int32 = a.sema.type_in(a.sema.decl_type, arg)
+            if t >= 0 {
+                types.append(kqtc.frontend.types.type_key(a.sema.types, t, a.tree))
+            } else {
+                types.append("")
+            }
+        }
+        // A method of an extension: the type it extends, to tell apart the extensions of a module.
+        var extended : int32 = -1
+        if a.sema.fn_ext_type.contains(d) {
+            extended = a.sema.fn_ext_type[d]
+        }
+        // The extension the symbols read last belong to: its methods follow it.
+        var extension_signature : string = ""
+        var best : int32 = -1
+        for var sym in docs.symbols {
+            if sym.kind == "extension" {
+                extension_signature = sym.signature
+            }
+            if sym.name == name and sym.source.file == unit {
+                var score : int32 = kqtc.lsp.features._match_score(kqtc.lsp.features._signature_types(sym.signature), types)
+                if extended >= 0 and sym.kind == "method" and sym.parent.len() > 0 and kqtc.lsp.features._extends(a, kqtc.lsp.features._extended_type(extension_signature), extended) {
+                    score = score + 100
+                }
+                if score > best {
+                    best = score
+                    out.symbol = sym
+                    out.found = true
+                }
+            }
+        }
+        return out
+    }
+    if d < a.own_nodes and a.tree.lines[d] > 0 {
+        for var sym in a.docs.symbols {
+            if sym.name == name and sym.source.line == a.tree.lines[d] {
+                out.symbol = sym
+                out.found = true
+                return out
+            }
+        }
+    }
+    return out
+}
+
+/# What the analysis knows of the declaration `d`, as a line of code: its type, or its line as written. #/
+export fn signature_of(a : kqtc.lsp.analysis.Analysis, d : int32) -> string {
+    var name : string = a.sema.name_of(d)
+    var kind : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[d]
+    var t : int32 = a.sema.type_in(a.sema.decl_type, d)
+    if kind == kqtc.frontend.ast.NodeKind.VAR_DECL or kind == kqtc.frontend.ast.NodeKind.CONST_DECL or kind == kqtc.frontend.ast.NodeKind.ARGUMENT {
+        var head : string = ""
+        if kind == kqtc.frontend.ast.NodeKind.CONST_DECL {
+            head = "const "
+        } else if kind == kqtc.frontend.ast.NodeKind.VAR_DECL {
+            head = "var "
+        }
+        if t >= 0 {
+            return head + name + " : " + kqtc.frontend.types.type_key(a.sema.types, t, a.tree)
+        }
+        return head + name
+    }
+    if (kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or kind == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR) and
+       (d >= a.own_nodes or a.tree.lines[d] <= 0) {
+        // A function of a library: its signature, from its types.
+        return kqtc.lsp.features.function_label(a, d)
+    }
+    if d < a.own_nodes and a.tree.lines[d] > 0 {
+        // A declaration of the document: its line as it is written, without its body.
+            var line : int32 = a.tree.lines[d] - 1
+        if line < a.text_lines.len() {
+            var written : string = a.text_lines[line].trim()
+            if written.ends_with("{{") {
+                written = written.substring(0, written.len() - 1).trim()
+            }
+            return written
+        }
+    }
+    return name
+}
+
+/# The Markdown of the hover of the documented symbol `sym`, with the link `url` ("" for none). #/
+/# The words of the `@effect` of `sym`, as code: `` `read-only` ``, `` `may-repeat` ``. #/
+export fn effect_words(sym : kqtc.doc.ir.DocSymbol) -> string {
+    var words : array<string> = []
+    for var w in sym.effects {
+        words.append("`" + w + "`")
+    }
+    return words.join(", ")
+}
+
+export fn render_hover(sym : kqtc.doc.ir.DocSymbol, url : string) -> string {
+    var parts : array<string> = []
+    if sym.signature.len() > 0 {
+        parts.append("```koloq\n" + sym.signature + "\n```")
+    } else if sym.kind.len() > 0 and sym.name.len() > 0 {
+        parts.append("```koloq\n" + sym.kind + " " + sym.name + "\n```")
+    }
+    if sym.summary.len() > 0 {
+        parts.append(sym.summary)
+    }
+    if sym.description_md.len() > 0 {
+        parts.append(sym.description_md)
+    }
+    if sym.params.len() > 0 {
+        var rows : array<string> = ["| Parameter | Description |\n|---|---|"]
+        for var p in sym.params {
+            rows.append("| `" + p.name + "` | " + p.doc_md + " |")
+        }
+        parts.append(rows.join("\n"))
+    }
+    if sym.typeparams.len() > 0 {
+        var rows : array<string> = ["| Type parameter | Description |\n|---|---|"]
+        for var p in sym.typeparams {
+            rows.append("| `" + p.name + "` | " + p.doc_md + " |")
+        }
+        parts.append(rows.join("\n"))
+    }
+    if sym.returns_md.len() > 0 {
+        parts.append("**Returns:** " + sym.returns_md)
+    }
+    if sym.throws.len() > 0 {
+        var lines : array<string> = []
+        for var t in sym.throws {
+            if t.doc_md.len() > 0 {
+                lines.append("- `" + t.type_name + "` — " + t.doc_md)
+            } else {
+                lines.append("- `" + t.type_name + "`")
+            }
+        }
+        parts.append("**Throws:**\n" + lines.join("\n"))
+    }
+    if sym.effects.len() > 0 {
+        parts.append("**Effect:** " + kqtc.lsp.features.effect_words(sym))
+    }
+    for var ex in sym.examples {
+        var label : string = ""
+        if ex.title.len() > 0 {
+            label = " — " + ex.title
+        }
+        parts.append("**Example" + label + ":**\n```" + ex.lang + "\n" + ex.code + "\n```")
+    }
+    if sym.see.len() > 0 {
+        var refs : array<string> = []
+        for var s in sym.see {
+            refs.append("`" + s.ref + "`")
+        }
+        parts.append("**See also:** " + refs.join(", "))
+    }
+    if sym.since.len() > 0 {
+        parts.append("**Since:** " + sym.since)
+    }
+    if sym.is_deprecated {
+        var suffix : string = ""
+        if sym.deprecated_message.len() > 0 {
+            suffix = ": " + sym.deprecated_message
+        }
+        parts.append("---\n*⚠ Deprecated" + suffix + "*")
+    }
+    if url.len() > 0 {
+        parts.append("---\n[View documentation](" + url + ")")
+    }
+    return parts.join("\n\n")
+}
+
+/#
+The address of the page of `sym` in the documentation site at `base` ("" when
+there is no site): `A::b` is the page `A/b.html`, a name alone `<name>.html`,
+a class, a struct, an enum, an extension or an actor `<name>/index.html` -- the
+pages koloq-doc writes.
+#/
+export fn docs_url(sym : kqtc.doc.ir.DocSymbol, base : string) -> string {
+    if base.len() == 0 or sym.id.len() == 0 {
+        return ""
+    }
+    var parts : array<string> = sym.id.split("::")
+    if parts.len() == 1 {
+        var container : bool = sym.kind == "class" or sym.kind == "interface" or sym.kind == "struct" or sym.kind == "enum"
+            or sym.kind == "extension" or sym.kind == "actor"
+        if container {
+            return base + "/" + parts[0] + "/index.html"
+        }
+        return base + "/" + parts[0] + ".html"
+    }
+    var name : string = parts[parts.len() - 1]
+    var dirs : array<string> = []
+    var i : int32 = 0
+    while i < parts.len() - 1 {
+        dirs.append(parts[i])
+        i = i + 1
+    }
+    return base + "/" + dirs.join("/") + "/" + name + ".html"
+}
+
+/# Whether an extension written for `written` (`int`, `float64`, `string`) is one of the type `t`: the type itself, or a family it belongs to. #/
+fn _extends(a : kqtc.lsp.analysis.Analysis, written : string, t : int32) -> bool {
+    if written.len() == 0 {
+        return false
+    }
+    if written == kqtc.frontend.types.type_key(a.sema.types, t, a.tree) {
+        return true
+    }
+    var code : uint16 = kqtc.frontend.sema.true_code(a.sema, t)
+    if written == "int" {
+        return kqtc.frontend.sema.is_int(code)
+    }
+    if written == "float" {
+        return kqtc.frontend.sema.is_float(code)
+    }
+    if written == "signed" {
+        return kqtc.frontend.sema.is_signed_int(code)
+    }
+    if written == "unsigned" {
+        return kqtc.frontend.sema.is_unsigned_int(code)
+    }
+    if written == "numeric" {
+        return kqtc.frontend.sema.is_numeric(code)
+    }
+    return false
+}
+
+/# The type an extension's signature (`extension<n : N isfrom int>`) extends: `int`; "" for none. #/
+fn _extended_type(signature : string) -> string {
+    var at : int32 = signature.find(" isfrom ")
+    var skip : int32 = 8
+    if at < 0 {
+        at = signature.find(" is ")
+        skip = 4
+    }
+    if at < 0 or not signature.ends_with(">") {
+        return ""
+    }
+    return signature[at + skip : signature.len() - 1]
+}
+
+/#
+How well the parameter types `written` (of a documented signature) fit the
+types `wanted` (the declaration's): 0 when their numbers differ, else 1 plus
+one for each parameter whose type is the same.
+#/
+fn _match_score(written : array<string>, wanted : array<string>) -> int32 {
+    if written.len() != wanted.len() {
+        return 0
+    }
+    var score : int32 = 1
+    var i : int32 = 0
+    while i < written.len() {
+        if written[i] == wanted[i] {
+            score = score + 1
+        }
+        i = i + 1
+    }
+    return score
+}
+
+/#
+The types of the parameters a signature writes (`fn f(a : int32, m : map<K, V> = {{}})`):
+what follows each `:` up to its default value, the commas inside `<...>` kept.
+#/
+fn _signature_types(signature : string) -> array<string> {
+    var out : array<string> = []
+    var open : int32 = signature.find("(")
+    if open < 0 {
+        return out
+    }
+    var depth : int32 = 0
+    var current : string = ""
+    var i : int32 = open + 1
+    while i < signature.len() {
+        var c : char = signature.char_at(i)
+        if c == '(' or c == '<' or c == '[' {
+            depth = depth + 1
+        } else if (c == ')' or c == '>' or c == ']') and depth > 0 {
+            depth = depth - 1
+        } else if c == ')' and depth == 0 {
+            break
+        }
+        if c == ',' and depth == 0 {
+            out.append(kqtc.lsp.features._parameter_type(current))
+            current = ""
+        } else {
+            current = current + cast<string>(c)
+        }
+        i = i + 1
+    }
+    if current.trim().len() > 0 {
+        out.append(kqtc.lsp.features._parameter_type(current))
+    }
+    return out
+}
+
+/# The type of one parameter as written (`name : type = default`). #/
+fn _parameter_type(parameter : string) -> string {
+    var colon : int32 = parameter.find(":")
+    if colon < 0 {
+        return ""
+    }
+    var t : string = parameter.substring(colon + 1, parameter.len())
+    var equal : int32 = t.find("=")
+    if equal >= 0 {
+        t = t.substring(0, equal)
+    }
+    return t.trim()
+}
+
+/# Where a method of an extension comes from, as a line under its signature: the extension and its module; "" for another declaration. #/
+fn _extension_note(a : kqtc.lsp.analysis.Analysis, d : int32) -> string {
+    var x : int32 = a.tree.parents[d]
+    while x >= 0 and a.tree.kinds[x] != kqtc.frontend.ast.NodeKind.EXTENSION_DECL {
+        x = a.tree.parents[x]
+    }
+    if x < 0 {
+        return ""
+    }
+    // The type it extends, as the table of the extension is named (`F isfrom float`): an imported declaration keeps no type node.
+    var target : string = ""
+    for var key in a.sema.symbols.extensions.keys() {
+        if a.sema.symbols.x_decls[a.sema.symbols.extensions[key]].contains(x) {
+            target = key
+        }
+    }
+    var note : string = "\n\nA method of an extension"
+    if target.len() > 0 {
+        note = note + " of `" + target + "`"
+    }
+    var module_name : string = kqtc.lsp.features.module_path(a, d)
+    if kqtc.frontend.sema.language_origin(module_name) {
+        // The modules the language imports implicitly are never named to a developer.
+        note = note + ", given by the language"
+    } else if module_name.len() > 0 {
+        note = note + ", module `" + module_name + "`"
+    }
+    return note + "."
+}

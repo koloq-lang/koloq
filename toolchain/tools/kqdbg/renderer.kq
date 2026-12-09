@@ -1,0 +1,1138 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// Koloq Interactive Debugger (Native) - TUI Renderer
+// ===========================================================================
+
+program kqdbg
+
+import tui
+import term
+import convert
+
+fn pad_left(s : string, width : int32) -> string {
+    var r : string = s
+    while r.len() < width {
+        r = " " + r
+    }
+    return r
+}
+
+// The first row to show so that `selected` stays in a window of `rows`
+// rows over `count` items, starting from the previous `scroll`.
+fn follow_scroll(selected : int32, scroll : int32, rows : int32, count : int32) -> int32 {
+    var s : int32 = scroll
+    if rows < 1 {
+        return 0
+    }
+    if selected < s {
+        s = selected
+    }
+    if selected >= s + rows {
+        s = selected - rows + 1
+    }
+    var max_s : int32 = count - rows
+    if max_s < 0 {
+        max_s = 0
+    }
+    if s > max_s {
+        s = max_s
+    }
+    if s < 0 {
+        s = 0
+    }
+    return s
+}
+
+fn clip(s : string, width : int32) -> string {
+    if width <= 0 {
+        return ""
+    }
+    if s.len() <= width {
+        return s
+    }
+    if width <= 1 {
+        return s.substring(0, width)
+    }
+    return s.substring(0, width - 1) + "…"
+}
+
+class NxRenderer {
+    fn init() var {}
+
+    static fn render(var term_driver : tui.Terminal, var state : DebuggerState, modal_mode : string, modal_buffer : string) {
+        var buf : tui.Buffer = term_driver.current_buffer
+        var total_rect : tui.Rect = term_driver.size()
+        var w : int32 = total_rect.width
+        var h : int32 = total_rect.height
+
+        buf.fill(total_rect, ' ', Brand.style_default())
+
+        // Header (row 0), footer (row h-1), the Console drawer above the
+        // footer: clamp(h/4, 5, 8) rows.
+        var has_cmd : bool = state.is_panel_visible(5)
+        var cmd_h : int32 = 0
+        if has_cmd {
+            cmd_h = h / 4
+            if cmd_h < 5 { cmd_h = 5 }
+            if cmd_h > 8 { cmd_h = 8 }
+        }
+        var header_rect : tui.Rect = tui.Rect(0, 0, w, 1)
+        var footer_rect : tui.Rect = tui.Rect(0, h - 1, w, 1)
+        var main_h : int32 = h - 2 - cmd_h
+        if main_h < 1 { main_h = 1 }
+        var workspace_rect : tui.Rect = tui.Rect(0, 1, w, main_h)
+        var cmd_rect : tui.Rect = tui.Rect(0, h - 1 - cmd_h, w, cmd_h)
+
+        var right_panels : array<int32> = []
+        if state.is_panel_visible(2) { right_panels.append(2) }
+        if state.is_panel_visible(3) { right_panels.append(3) }
+        if state.is_panel_visible(4) { right_panels.append(4) }
+        if state.is_panel_visible(6) { right_panels.append(6) }
+
+        var has_code : bool = state.is_panel_visible(1)
+        var code_rect : tui.Rect = workspace_rect
+        var side_rect : tui.Rect = tui.Rect(0, 0, 0, 0)
+        var hidden_note : string = ""
+        if has_code and right_panels.len() > 0 {
+            if w >= 90 {
+                var left_w : int32 = w * 58 / 100
+                if left_w < 30 { left_w = 30 }
+                code_rect = tui.Rect(0, 1, left_w, main_h)
+                side_rect = tui.Rect(left_w, 1, w - left_w, main_h)
+            } else if w >= 60 {
+                code_rect = tui.Rect(0, 1, w / 2, main_h)
+                side_rect = tui.Rect(w / 2, 1, w - w / 2, main_h)
+            } else {
+                // Too narrow for the side panels: say so in the footer (B4).
+                hidden_note = "narrow: side panels hidden"
+                right_panels.clear()
+            }
+        } else if right_panels.len() > 0 {
+            side_rect = workspace_rect
+        }
+
+        NxRenderer.render_header(buf, header_rect, state)
+        if has_code {
+            NxRenderer.render_code_panel(buf, code_rect, state)
+        }
+        if right_panels.len() > 0 {
+            var heights : array<int32> = NxRenderer.side_heights(right_panels, side_rect.height)
+            var y : int32 = side_rect.y
+            var pi : int32 = 0
+            while pi < right_panels.len() {
+                var r : tui.Rect = tui.Rect(side_rect.x, y, side_rect.width, heights[pi])
+                y = y + heights[pi]
+                if r.height >= 3 {
+                    var pid : int32 = right_panels[pi]
+                    if pid == 2 {
+                        NxRenderer.render_registers(buf, r, state)
+                    } else if pid == 3 {
+                        NxRenderer.render_variables(buf, r, state)
+                    } else if pid == 4 {
+                        NxRenderer.render_stack(buf, r, state)
+                    } else if pid == 6 {
+                        NxRenderer.render_breakpoints(buf, r, state)
+                    }
+                }
+                pi = pi + 1
+            }
+        }
+        if has_cmd {
+            NxRenderer.render_cmdline(buf, cmd_rect, state)
+        }
+        NxRenderer.render_footer(buf, footer_rect, state, hidden_note)
+        if modal_mode.len() > 0 {
+            NxModalRenderer.render(buf, total_rect, modal_mode, modal_buffer, state)
+        }
+    }
+
+    // Heights of the side panels, in `panels` order, summing to `total`.
+    // Registers want 12 rows (R0-R15 on 8 rows, a separator, SP/FP/PC/EXC),
+    // the Call Stack 8 and the Breakpoints 7 (both scroll); the flexible
+    // panel takes the rest: Variables, else the Stack, else the Breakpoints,
+    // else the Registers. Short of room, the Stack and the Breakpoints
+    // shrink first, then the Registers, never below 4 rows.
+    static fn side_heights(panels : array<int32>, total : int32) -> array<int32> {
+        var heights : array<int32> = []
+        var filler : int32 = -1
+        var want_filler : array<int32> = [3, 4, 6, 2]
+        var wi : int32 = 0
+        while wi < want_filler.len() and filler < 0 {
+            var pi0 : int32 = 0
+            while pi0 < panels.len() {
+                if panels[pi0] == want_filler[wi] {
+                    filler = pi0
+                }
+                pi0 = pi0 + 1
+            }
+            wi = wi + 1
+        }
+        var used : int32 = 0
+        var i : int32 = 0
+        while i < panels.len() {
+            var ph : int32 = 0
+            if i != filler {
+                if panels[i] == 2 {
+                    ph = 12
+                } else if panels[i] == 4 {
+                    ph = 8
+                } else if panels[i] == 6 {
+                    ph = 7
+                } else {
+                    ph = 6
+                }
+            }
+            heights.append(ph)
+            used = used + ph
+            i = i + 1
+        }
+        var min_rows : int32 = 4
+        var shrink_order : array<int32> = [4, 6, 2, 3]
+        var si : int32 = 0
+        while used + min_rows > total and si < shrink_order.len() {
+            var k : int32 = 0
+            while k < panels.len() {
+                if k != filler and panels[k] == shrink_order[si] {
+                    while heights[k] > min_rows and used + min_rows > total {
+                        heights[k] = heights[k] - 1
+                        used = used - 1
+                    }
+                }
+                k = k + 1
+            }
+            si = si + 1
+        }
+        var rest : int32 = total - used
+        if rest < 0 {
+            rest = 0
+        }
+        heights[filler] = rest
+        return heights
+    }
+
+
+    // ▲ / ▼ in the right border when rows are hidden above / below.
+    static fn draw_scroll_marks(var buf : tui.Buffer, rect : tui.Rect, scroll : int32, rows : int32, count : int32, st : tui.Style) {
+        var x : int32 = rect.x + rect.width - 1
+        if scroll > 0 {
+            buf.set_string(x, rect.y + 1, "▲", st)
+        }
+        if scroll + rows < count {
+            buf.set_string(x, rect.y + rect.height - 2, "▼", st)
+        }
+    }
+
+    static fn panel_frame(var buf : tui.Buffer, rect : tui.Rect, active : bool, title : string) -> tui.Style {
+        var border_st : tui.Style = Brand.style_border_inactive()
+        var title_st : tui.Style = Brand.style_title_inactive()
+        if active {
+            border_st = Brand.style_border_active()
+            title_st = Brand.style_title_active()
+        }
+        buf.draw_box(rect, term.BorderStyle.SINGLE, border_st)
+        buf.set_string(rect.x + 2, rect.y, clip(" " + title + " ", rect.width - 4), title_st)
+        return border_st
+    }
+
+    // ---- Header and footer ------------------------------------------------------
+
+    static fn status_style(msg : string) -> tui.Style {
+        var bg : tui.Color = Brand.bg_elevated()
+        if msg.contains("CRASH") or msg.contains("STOP") or msg.contains("HALT") {
+            return tui.Style(Brand.danger(), bg).bold()
+        }
+        if msg.contains("RUN") {
+            return tui.Style(Brand.success(), bg).bold()
+        }
+        if msg.contains("READY") {
+            return tui.Style(Brand.cyan(), bg).bold()
+        }
+        if msg.contains("PAUS") or msg.contains("STEP") {
+            return tui.Style(Brand.warning(), bg).bold()
+        }
+        return tui.Style(Brand.text_muted(), bg).bold()
+    }
+
+    static fn render_header(var buf : tui.Buffer, rect : tui.Rect, state : DebuggerState) {
+        buf.fill(rect, ' ', Brand.style_status_bar())
+        var x : int32 = rect.x + 1
+
+        var title_str : string = " koloq-dbg v1.0 "
+        buf.set_string(x, rect.y, title_str, Brand.style_header())
+        x = x + title_str.len() + 1
+
+        var fmt : string = state.file_format()
+        var fmt_badge : string = " " + fmt + " "
+        buf.set_string(x, rect.y, fmt_badge, Brand.style_badge(fmt))
+        x = x + fmt_badge.len() + 1
+
+        var bname : string = "No file"
+        if state.current_file.len() > 0 {
+            bname = get_basename(state.current_file)
+        } else if state.nxe_path.len() > 0 {
+            bname = get_basename(state.nxe_path)
+        }
+        if state.is_file_highlighted() {
+            buf.set_string(x, rect.y, " [" + bname + "] ", Brand.style_highlight_file())
+            x = x + bname.len() + 5
+        } else {
+            buf.set_string(x, rect.y, bname, Brand.style_status_bar())
+            x = x + bname.len() + 1
+        }
+
+        if state.threads.len() > 0 and (state.is_session_started or state.threads.len() > 1) {
+            var act_id_num : int32 = state.selected_thread_id - 1
+            if act_id_num < 0 { act_id_num = 0 }
+            var role : string = ""
+            var ti : int32 = 0
+            while ti < state.threads.len() {
+                if state.threads[ti].id == state.selected_thread_id {
+                    var th_name : string = state.threads[ti].name
+                    var b1 : int32 = th_name.find("[")
+                    var b2 : int32 = th_name.find("]")
+                    if b1 >= 0 and b2 > b1 {
+                        role = th_name.substring(cast<int32>(b1), cast<int32>(b2 + 1))
+                    }
+                    break
+                }
+                ti = ti + 1
+            }
+            if state.is_actor_highlighted() {
+                var lbl : string = " [● Actor #" + act_id_num.to_string() + " " + role + "] "
+                buf.set_string(x, rect.y, lbl, Brand.style_highlight_actor())
+                x = x + lbl.len() + 1
+            } else {
+                var lbl2 : string = "[Actor #" + act_id_num.to_string() + role + "]"
+                buf.set_string(x, rect.y, lbl2, Brand.style_header())
+                x = x + lbl2.len() + 1
+            }
+        }
+
+        if state.current_exception.exception_id.len() > 0 {
+            var crash : string = " [💥 CRASH: " + state.current_exception.exception_id + "] "
+            buf.set_string(x, rect.y, crash, Brand.style_crash_badge())
+            x = x + crash.len() + 1
+        }
+
+        var mode_str : string = "[Source]"
+        if state.view_mode == 1 {
+            mode_str = "[Bytecode]"
+            if state.bytecode_view_only() {
+                mode_str = "[Bytecode (View Only)]"
+            }
+        } else if state.view_mode == 2 {
+            mode_str = "[Output]"
+        } else if state.view_mode == 3 {
+            mode_str = "[Logs]"
+        }
+        var s_display : string = " [" + state.status_msg + "] "
+        var s_x : int32 = rect.x + rect.width - s_display.len() - 1
+        var center_x : int32 = rect.x + (rect.width / 2) - (mode_str.len() / 2)
+        if center_x < x + 1 {
+            center_x = x + 1
+        }
+        if center_x + mode_str.len() < s_x {
+            buf.set_string(center_x, rect.y, mode_str, Brand.style_header())
+        }
+        if s_x > x {
+            buf.set_string(s_x, rect.y, s_display, NxRenderer.status_style(state.status_msg))
+        }
+    }
+
+    static fn render_footer(var buf : tui.Buffer, rect : tui.Rect, state : DebuggerState, note : string) {
+        buf.fill(rect, ' ', Brand.style_status_bar())
+
+        var g_keys : array<string> = ["F5", "F7", "F8", "Tab", "?"]
+        var g_desc : array<string> = ["Run", "In", "Over", "Win", "Help"]
+        var right_w : int32 = 2
+        var gi : int32 = 0
+        while gi < g_keys.len() {
+            right_w = right_w + g_keys[gi].len() + g_desc[gi].len() + 3
+            gi = gi + 1
+        }
+        var right_x : int32 = rect.x + rect.width - right_w
+        if right_x < rect.x + 1 { right_x = rect.x + 1 }
+
+        var badge : string = "Code"
+        var c_keys : array<string> = ["b/Space", "L", "a", "W", "g", "m", "p"]
+        var c_desc : array<string> = ["Break", "Logpoint", "Actor", "Watch", "Goto", "Mode", "Files"]
+        if state.active_panel == 6 {
+            badge = "Breaks"
+            c_keys = ["Space", "t/a", "d", "Enter/x"]
+            c_desc = ["Toggle", "Mode", "Del", "Hex/Jump"]
+        } else if state.active_panel == 2 {
+            badge = "Registers"
+            c_keys = ["x", "w", "m"]
+            c_desc = ["Hexdump", "Watch", "Mode"]
+        } else if state.active_panel == 3 {
+            badge = "Variables"
+            c_keys = ["w", "x", "m"]
+            c_desc = ["Add Watch", "Hexdump", "Mode"]
+        } else if state.active_panel == 4 {
+            badge = "Stack"
+            c_keys = ["[/]", "a", "Enter/x", "w"]
+            c_desc = ["Actor", "Select", "Hexdump", "Watch"]
+        } else if state.active_panel == 5 {
+            badge = "Prompt"
+            c_keys = ["Enter", "↑/↓", "Esc", "help"]
+            c_desc = ["Exec", "Hist", "Close", "Cmds"]
+        }
+
+        var curr_x : int32 = rect.x + 1
+        var badge_str : string = " [" + badge + "] "
+        buf.set_string(curr_x, rect.y, badge_str, Brand.style_hotkey())
+        curr_x = curr_x + badge_str.len() + 1
+        if note.len() > 0 {
+            var ns : string = "(" + note + ") "
+            // The note is the only sign of hidden panels: it wins over the
+            // global keys on the right when both do not fit.
+            if curr_x + ns.len() >= right_x {
+                right_x = rect.x + rect.width
+            }
+            if curr_x + ns.len() < right_x {
+                buf.set_string(curr_x, rect.y, ns, tui.Style(Brand.warning(), Brand.bg_elevated()))
+                curr_x = curr_x + ns.len()
+            }
+        }
+        var ci : int32 = 0
+        while ci < c_keys.len() {
+            var k_str : string = c_keys[ci]
+            var d_str : string = " " + c_desc[ci] + "  "
+            if curr_x + k_str.len() + d_str.len() >= right_x - 2 {
+                break
+            }
+            buf.set_string(curr_x, rect.y, k_str, Brand.style_hotkey())
+            curr_x = curr_x + k_str.len()
+            buf.set_string(curr_x, rect.y, d_str, Brand.style_status_bar())
+            curr_x = curr_x + d_str.len()
+            ci = ci + 1
+        }
+
+        if right_x > curr_x and right_x < rect.x + rect.width {
+            buf.set_string(right_x - 2, rect.y, "│ ", tui.Style(Brand.text_muted(), Brand.bg_elevated()))
+            var gx : int32 = right_x
+            gi = 0
+            while gi < g_keys.len() {
+                var gk : string = g_keys[gi]
+                var gd : string = " " + g_desc[gi] + "  "
+                if gx + gk.len() + gd.len() > rect.x + rect.width {
+                    break
+                }
+                buf.set_string(gx, rect.y, gk, Brand.style_hotkey())
+                gx = gx + gk.len()
+                buf.set_string(gx, rect.y, gd, Brand.style_status_bar())
+                gx = gx + gd.len()
+                gi = gi + 1
+            }
+        }
+    }
+
+    // ---- Panel 1: Code -------------------------------------------------------------
+
+    static fn render_numbered(var buf : tui.Buffer, inner : tui.Rect, lines : array<string>, first : int32, st : tui.Style) {
+        var r : int32 = 0
+        while r < inner.height {
+            var idx : int32 = first + r
+            if idx >= lines.len() { break }
+            buf.set_string(inner.x + 2, inner.y + r, pad_left((idx + 1).to_string(), 4) + " │ ", Brand.style_code_muted())
+            buf.set_string(inner.x + 9, inner.y + r, clip(lines[idx], inner.width - 9), st)
+            r = r + 1
+        }
+    }
+
+    static fn render_output_view(var buf : tui.Buffer, inner : tui.Rect, var state : DebuggerState) {
+        var lines : array<string> = state.program_output
+        if lines.len() == 0 {
+            buf.set_string(inner.x + 2, inner.y + 1, "No output produced yet by program.", Brand.style_code_muted())
+            buf.set_string(inner.x + 2, inner.y + 3, "Output from io.println(...) or stdout will appear here.", Brand.style_code_muted())
+            buf.set_string(inner.x + 2, inner.y + 5, "Tip: Press 'u' or F3 to toggle back to Code View", tui.Style(Brand.cyan(), Brand.bg_code()))
+            return
+        }
+        var max_s : int32 = lines.len() - inner.height
+        if max_s < 0 { max_s = 0 }
+        if state.code_scroll_y > max_s { state.code_scroll_y = max_s }
+        if state.code_scroll_y < 0 { state.code_scroll_y = 0 }
+        NxRenderer.render_numbered(buf, inner, lines, state.code_scroll_y, Brand.style_code_default())
+    }
+
+    static fn render_logs_view(var buf : tui.Buffer, inner : tui.Rect, var state : DebuggerState) {
+        var lines : array<string> = state.logpoint_logs
+        if lines.len() == 0 {
+            buf.set_string(inner.x + 2, inner.y + 1, "No logpoints recorded yet.", Brand.style_code_muted())
+            buf.set_string(inner.x + 2, inner.y + 3, "Logpoint messages will stream here when hit during execution.", Brand.style_code_muted())
+            buf.set_string(inner.x + 2, inner.y + 5, "Tip: Press 'L' (Shift+L) on any code line to create a logpoint.", tui.Style(Brand.cyan(), Brand.bg_code()))
+            return
+        }
+        var max_s : int32 = lines.len() - inner.height
+        if max_s < 0 { max_s = 0 }
+        if not state.logs_user_scrolled {
+            state.logs_scroll = max_s
+        }
+        if state.logs_scroll > max_s { state.logs_scroll = max_s }
+        var r : int32 = 0
+        while r < inner.height {
+            var idx : int32 = state.logs_scroll + r
+            if idx >= lines.len() { break }
+            var y : int32 = inner.y + r
+            buf.set_string(inner.x + 2, y, pad_left((idx + 1).to_string(), 4) + " │ ", Brand.style_code_muted())
+            var line : string = lines[idx]
+            var x : int32 = inner.x + 9
+            var close_br : int32 = line.find("]")
+            if line.starts_with("[logpoint") and close_br > 0 {
+                var tag : string = line.substring(0, cast<int32>(close_br) + 1)
+                buf.set_string(x, y, tag, tui.Style(Brand.warning(), Brand.bg_code()).bold())
+                buf.set_string(x + tag.len(), y, clip(line.substring(tag.len(), line.len()), inner.width - 9 - tag.len()), Brand.style_code_default())
+            } else {
+                buf.set_string(x, y, clip(line, inner.width - 9), Brand.style_code_default())
+            }
+            r = r + 1
+        }
+    }
+
+    static fn render_bytecode_view(var buf : tui.Buffer, inner : tui.Rect, state : DebuggerState) {
+        if state.disasm.len() == 0 {
+            buf.set_string(inner.x + 2, inner.y + 1, "No bytecode available.", Brand.style_code_muted())
+            return
+        }
+        // The rows around the PC, centred on it.
+        var pc_row : int32 = -1
+        var i : int32 = 0
+        while i < state.disasm.len() {
+            if state.disasm_pc >= 0 and parse_address(state.disasm[i].address) == cast<int64>(state.disasm_pc) {
+                pc_row = i
+            }
+            i = i + 1
+        }
+        var first : int32 = 0
+        if pc_row >= 0 {
+            first = pc_row - inner.height / 2
+        }
+        var max_f : int32 = state.disasm.len() - inner.height
+        if max_f < 0 { max_f = 0 }
+        if first > max_f { first = max_f }
+        if first < 0 { first = 0 }
+        var r : int32 = 0
+        while r < inner.height and first + r < state.disasm.len() {
+            var d : DisasmInstruction = state.disasm[first + r]
+            var y : int32 = inner.y + r
+            var is_pc : bool = (first + r == pc_row)
+            var st : tui.Style = Brand.style_code_default()
+            var row_bg : tui.Color = Brand.bg_code()
+            if is_pc {
+                row_bg = Brand.bg_code_pc()
+                st = Brand.style_code_pc()
+                buf.fill(tui.Rect(inner.x, y, inner.width, 1), ' ', st)
+                buf.set_string(inner.x + 1, y, ">>>", tui.Style(Brand.success(), Brand.bg_code_pc()).bold())
+            }
+            var addr : int64 = parse_address(d.address)
+            var addr_s : string = d.address
+            if addr >= 0 {
+                var hx : string = addr.to_hex().upper()
+                while hx.len() < 4 { hx = "0" + hx }
+                addr_s = "0x" + hx
+            }
+            buf.set_string(inner.x + 5, y, addr_s + " │ ", tui.Style(Brand.text_muted(), row_bg))
+            var text : string = ""
+            if d.symbol.len() > 0 {
+                text = d.symbol + ": "
+            }
+            var ins : string = d.instruction.trim()
+            var sp : int32 = ins.find(" ")
+            var mnem : string = ins
+            var ops : string = ""
+            if sp > 0 {
+                mnem = ins.substring(0, cast<int32>(sp))
+                ops = ins.substring(cast<int32>(sp), ins.len()).trim()
+            }
+            // a column of 18, and always one space before the operands
+            mnem = mnem + " "
+            while mnem.len() < 18 { mnem = mnem + " " }
+            text = text + mnem + ops
+            buf.set_string(inner.x + 14, y, clip(text, inner.width - 15), st)
+            r = r + 1
+        }
+    }
+
+    static fn render_code_panel(var buf : tui.Buffer, rect : tui.Rect, var state : DebuggerState) {
+        var active : bool = (state.active_panel == 1)
+        var title : string = "[1] Code: Source"
+        if state.view_mode == 2 {
+            title = "[1] Program Output (stdout)"
+        } else if state.view_mode == 3 {
+            var n_lp : int32 = 0
+            var bi0 : int32 = 0
+            while bi0 < state.breakpoints.len() {
+                if state.breakpoints[bi0].is_logpoint { n_lp = n_lp + 1 }
+                bi0 = bi0 + 1
+            }
+            title = "[1] Logs (logpoints only)"
+            if n_lp > 0 {
+                title = "[1] Logs (" + n_lp.to_string() + " logpoints)"
+            }
+        } else if state.view_mode == 1 {
+            title = "[1] Code: Bytecode (Debug)"
+            if state.bytecode_view_only() {
+                title = "[1] Code: Bytecode (View Only)"
+            }
+        } else if state.current_file.len() > 0 {
+            var cur_base : string = get_basename(state.current_file)
+            if state.is_file_highlighted() {
+                title = title + " ★ [" + cur_base + "]"
+            } else {
+                title = title + " (" + cur_base + ")"
+            }
+            var sources : array<string> = state.source_files
+            if sources.len() > 1 {
+                var s_idx : int32 = 1
+                var si : int32 = 0
+                while si < sources.len() {
+                    if get_basename(sources[si]) == cur_base {
+                        s_idx = si + 1
+                        break
+                    }
+                    si = si + 1
+                }
+                title = title + " [" + s_idx.to_string() + "/" + sources.len().to_string() + "] (p: files)"
+            }
+        }
+        _ = NxRenderer.panel_frame(buf, rect, active, title)
+
+        var inner : tui.Rect = rect.inner(1, 1)
+        buf.fill(inner, ' ', Brand.style_code_default())
+
+        if state.view_mode == 2 {
+            NxRenderer.render_output_view(buf, inner, state)
+            return
+        }
+        if state.view_mode == 3 {
+            NxRenderer.render_logs_view(buf, inner, state)
+            return
+        }
+        if state.view_mode == 1 {
+            NxRenderer.render_bytecode_view(buf, inner, state)
+            return
+        }
+
+        if not state.file_cache.contains(state.current_file) {
+            var empty_hint : string = "No program loaded. Press 'o' to open a program."
+            if state.current_file.len() > 0 {
+                empty_hint = "No source loaded."
+            }
+            buf.set_string(inner.x + 2, inner.y + 1, empty_hint, Brand.style_code_muted())
+            return
+        }
+
+        var lines : array<string> = state.file_cache[state.current_file]
+        var total_lines : int32 = lines.len()
+        if total_lines == 0 {
+            buf.set_string(inner.x + 2, inner.y + 1, "No source loaded.", Brand.style_code_muted())
+            return
+        }
+
+        var cursor : int32 = state.code_cursor_line
+        if cursor < 1 { cursor = state.current_line }
+        if cursor < 1 { cursor = 1 }
+        if state.force_cursor_center or cursor - 1 < state.code_scroll_y or cursor - 1 >= state.code_scroll_y + inner.height {
+            state.code_scroll_y = cursor - 1 - (inner.height / 2)
+            if state.code_scroll_y < 0 { state.code_scroll_y = 0 }
+            state.force_cursor_center = false
+        }
+
+        var r : int32 = 0
+        while r < inner.height {
+            var line_idx : int32 = state.code_scroll_y + r
+            if line_idx >= total_lines {
+                break
+            }
+            var line_num : int32 = line_idx + 1
+            var is_pc : bool = (line_num == state.current_line and state.current_line > 0 and not state.client.is_terminated)
+            var is_cursor_active : bool = (line_num == state.code_cursor_line and active and not is_pc)
+
+            var has_bp : bool = false
+            var bp_enabled : bool = true
+            var bi : int32 = 0
+            while bi < state.breakpoints.len() {
+                var bp : BreakpointInfo = state.breakpoints[bi]
+                if bp.kind == BP_LINE and bp.line == line_num and state.same_file(bp.file_path, state.current_file) {
+                    has_bp = true
+                    bp_enabled = bp.enabled
+                    break
+                }
+                bi = bi + 1
+            }
+
+            var y : int32 = inner.y + r
+            var line_bg : tui.Color = Brand.bg_code()
+            var tinted : bool = is_pc or is_cursor_active
+            if is_pc {
+                if state.is_session_started {
+                    line_bg = Brand.bg_code_pc()
+                } else {
+                    line_bg = Brand.bg_code_ready()
+                }
+            } else if is_cursor_active {
+                line_bg = Brand.bg_cursor()
+            }
+            if tinted {
+                buf.fill(tui.Rect(inner.x, y, inner.width, 1), ' ', tui.Style(Brand.text_primary(), line_bg))
+            }
+
+            if has_bp {
+                if bp_enabled {
+                    buf.set_string(inner.x + 1, y, "●", tui.Style(Brand.danger(), line_bg).bold())
+                } else {
+                    buf.set_string(inner.x + 1, y, "○", tui.Style(Brand.text_muted(), line_bg))
+                }
+            }
+            if is_pc {
+                if state.is_session_started {
+                    buf.set_string(inner.x + 3, y, ">>>", tui.Style(Brand.success(), line_bg).bold())
+                } else {
+                    buf.set_string(inner.x + 3, y, " ► ", tui.Style(Brand.cyan(), line_bg).bold())
+                }
+            } else if is_cursor_active {
+                buf.set_string(inner.x + 3, y, " ❯ ", tui.Style(Brand.warning(), line_bg).bold())
+            }
+
+            var num_st : tui.Style = tui.Style(Brand.text_muted(), line_bg)
+            if is_cursor_active {
+                num_st = Brand.style_code_cursor_num()
+            } else if is_pc {
+                num_st = tui.Style(Brand.text_primary(), line_bg).bold()
+            }
+            buf.set_string(inner.x + 7, y, pad_left(line_num.to_string(), 4) + " │ ", num_st)
+
+            var code_style : tui.Style = tui.Style(Brand.text_primary(), line_bg)
+            if is_pc {
+                code_style = code_style.bold()
+            }
+            buf.set_string(inner.x + 14, y, clip(lines[line_idx], inner.width - 14), code_style)
+            r = r + 1
+        }
+    }
+
+    // ---- Panel 2: Registers ----------------------------------------------------------
+
+    // "<dec> (0x<HEX>)" for an integer value, the value itself otherwise.
+    static fn register_text(raw : string) -> string {
+        var t : string = raw.trim()
+        var neg : bool = t.starts_with("-")
+        var digits : string = t
+        if neg { digits = t.substring(1, t.len()) }
+        if all_digits(digits) {
+            try {
+                var v : int64 = t.parse_int64()
+                if v >= 0 {
+                    return t + " (0x" + v.to_hex().upper() + ")"
+                }
+                return t
+            } catch (e : convert.ConvertException) {}
+        }
+        return t
+    }
+
+    static fn render_reg_entry(var buf : tui.Buffer, x : int32, y : int32, name : string, state : DebuggerState, max_w : int32, selected : bool) {
+        var name_str : string = pad_left(name, 3) + ": "
+        var bg : tui.Color = Brand.bg_surface()
+        if selected {
+            bg = Brand.bg_cursor()
+        }
+        buf.set_string(x, y, name_str, tui.Style(Brand.text_secondary(), bg).bold())
+        var avail : int32 = max_w - name_str.len()
+        if avail <= 0 { return }
+        var st : tui.Style = tui.Style(Brand.text_primary(), bg)
+        var text : string = "empty"
+        if not state.registers.contains(name) {
+            st = tui.Style(Brand.text_muted(), bg)
+        } else {
+            text = NxRenderer.register_text(state.registers[name])
+            if state.is_session_started and state.changed_registers.contains(name) {
+                st = Brand.style_delta_warning()
+            }
+        }
+        buf.set_string(x + name_str.len(), y, clip(text, avail), st)
+    }
+
+    static fn render_registers(var buf : tui.Buffer, rect : tui.Rect, state : DebuggerState) {
+        var active : bool = (state.active_panel == 2)
+        _ = NxRenderer.panel_frame(buf, rect, active, "[2] Registers")
+        var inner : tui.Rect = rect.inner(1, 1)
+        buf.fill(inner, ' ', Brand.style_default())
+        // The adapter's registers in two columns: the frame's slots, EXC, PC.
+        var names : array<string> = state.register_order
+        var col_w : int32 = inner.width / 2
+        var per_col : int32 = (names.len() + 1) / 2
+        var i : int32 = 0
+        while i < names.len() {
+            var col : int32 = (per_col > 0) ? i / per_col : 0
+            var y : int32 = inner.y + (i - col * per_col)
+            if y < inner.y + inner.height {
+                NxRenderer.render_reg_entry(buf, inner.x + 1 + col * col_w, y, names[i], state, col_w - 2, active and state.selected_register == i)
+            }
+            i = i + 1
+        }
+    }
+
+    // ---- Panel 3: Variables & Watches -----------------------------------------------
+
+    static fn render_variables(var buf : tui.Buffer, rect : tui.Rect, state : DebuggerState) {
+        var active : bool = (state.active_panel == 3)
+        _ = NxRenderer.panel_frame(buf, rect, active, "[3] Variables & Watches")
+        var inner : tui.Rect = rect.inner(1, 1)
+        buf.fill(inner, ' ', Brand.style_default())
+
+        var y : int32 = inner.y
+        var limit_y : int32 = inner.y + inner.height
+        var width : int32 = inner.width - 2
+
+        if state.watches.len() > 0 {
+            buf.set_string(inner.x + 1, y, "▼ Watches", Brand.style_header())
+            y = y + 1
+            var wi : int32 = 0
+            while wi < state.watches.len() and y < limit_y {
+                var w_name : string = state.watches[wi]
+                var w_val : string = state.watch_results.get_or(w_name, "n/a")
+                buf.set_string(inner.x + 1, y, clip("  • " + w_name + " = " + w_val, width), tui.Style(Brand.warning(), Brand.bg_surface()))
+                y = y + 1
+                wi = wi + 1
+            }
+        }
+
+        if not state.is_session_started {
+            if y < limit_y {
+                buf.set_string(inner.x + 1, y, "Session not started (Press F5 / F7 to begin)", Brand.style_muted())
+            }
+            return
+        }
+        if state.scope_vars.len() == 0 {
+            if state.watches.len() == 0 and y < limit_y {
+                buf.set_string(inner.x + 1, y, "No variables in active scope.", Brand.style_muted())
+            }
+            return
+        }
+
+        var n : int32 = 0
+        var si : int32 = 0
+        while si < state.scope_vars.len() and y < limit_y {
+            var sv : ScopeVariables = state.scope_vars[si]
+            buf.set_string(inner.x + 1, y, clip("▼ " + sv.name + " (" + sv.variables.len().to_string() + ")", width), Brand.style_header())
+            y = y + 1
+            var vi : int32 = 0
+            while vi < sv.variables.len() and y < limit_y {
+                var v : VariableInfo = sv.variables[vi]
+                var bg : tui.Color = Brand.bg_surface()
+                if active and n == state.selected_var_idx {
+                    bg = Brand.bg_cursor()
+                    buf.fill(tui.Rect(inner.x, y, inner.width, 1), ' ', tui.Style(Brand.text_primary(), bg))
+                }
+                if v.children.len() > 0 {
+                    buf.set_string(inner.x + 1, y, clip("    ▼ " + v.name + ": " + v.value, width), tui.Style(Brand.cyan(), bg))
+                    y = y + 1
+                    var ci : int32 = 0
+                    while ci < v.children.len() and y < limit_y {
+                        var c : VariableInfo = v.children[ci]
+                        var cl : string = "        • " + c.name + " = " + c.value
+                        if c.type_name.len() > 0 and c.type_name != "n/a" {
+                            cl = cl + " [" + c.type_name + "]"
+                        }
+                        buf.set_string(inner.x + 1, y, clip(cl, width), Brand.style_default())
+                        y = y + 1
+                        ci = ci + 1
+                    }
+                } else {
+                    var line_str : string = "    " + v.name + " = " + v.value
+                    if v.type_name.len() > 0 and v.type_name != "n/a" {
+                        line_str = line_str + " [" + v.type_name + "]"
+                    }
+                    buf.set_string(inner.x + 1, y, clip(line_str, width), tui.Style(Brand.text_primary(), bg))
+                    y = y + 1
+                }
+                n = n + 1
+                vi = vi + 1
+            }
+            si = si + 1
+        }
+    }
+
+    // ---- Panel 4: Call Stack ------------------------------------------------------------
+
+    static fn render_stack(var buf : tui.Buffer, rect : tui.Rect, var state : DebuggerState) {
+        var active : bool = (state.active_panel == 4)
+        var num_frames : int32 = state.stack_frames.len()
+        var title : string = "[4] Call Stack"
+        if state.threads.len() > 0 {
+            var act_id : int32 = state.selected_thread_id - 1
+            if act_id < 0 { act_id = 0 }
+            if state.is_actor_highlighted() {
+                title = title + " • ★ Actor #" + act_id.to_string() + " ★"
+            } else {
+                title = title + " • Actor #" + act_id.to_string()
+            }
+            if state.threads.len() > 1 {
+                var tidx : int32 = 1
+                var ti : int32 = 0
+                while ti < state.threads.len() {
+                    if state.threads[ti].id == state.selected_thread_id {
+                        tidx = ti + 1
+                        break
+                    }
+                    ti = ti + 1
+                }
+                title = title + " (" + tidx.to_string() + "/" + state.threads.len().to_string() + ")"
+            }
+            if num_frames > 0 {
+                title = title + " (" + num_frames.to_string() + ")"
+            }
+        }
+        var border_st : tui.Style = NxRenderer.panel_frame(buf, rect, active, title)
+        var inner : tui.Rect = rect.inner(1, 1)
+        buf.fill(inner, ' ', Brand.style_default())
+
+        if not state.is_session_started {
+            buf.set_string(inner.x + 1, inner.y, "Session not started (Press F5 / F7 to begin)", Brand.style_muted())
+            return
+        }
+        if state.client.is_terminated {
+            buf.set_string(inner.x + 1, inner.y, "Program finished (Press 'r' or 'restart' to restart)", Brand.style_muted())
+            return
+        }
+        if num_frames == 0 {
+            if state.client.last_stack_error.len() > 0 {
+                // the adapter said why this thread has no frame (it runs native code)
+                buf.set_string(inner.x + 1, inner.y, state.client.last_stack_error, Brand.style_muted())
+                return
+            }
+            buf.set_string(inner.x + 1, inner.y, "No active frames (empty stack)", Brand.style_muted())
+            return
+        }
+
+        var rows : int32 = inner.height
+        state.stack_rows = rows
+        state.stack_scroll = follow_scroll(state.selected_frame_idx, state.stack_scroll, rows, num_frames)
+        var i : int32 = state.stack_scroll
+        while i < num_frames and i < state.stack_scroll + rows {
+            var f : StackFrameInfo = state.stack_frames[i]
+            var is_sel : bool = (i == state.selected_frame_idx)
+            var row_bg : tui.Color = Brand.bg_surface()
+            if is_sel {
+                row_bg = Brand.bg_cursor()
+            }
+            var y : int32 = inner.y + i - state.stack_scroll
+            buf.fill(tui.Rect(inner.x, y, inner.width, 1), ' ', tui.Style(Brand.text_primary(), row_bg))
+            var marker : string = "  "
+            if is_sel { marker = "► " }
+            var loc : string = ""
+            if f.source_path.len() > 0 {
+                loc = " (" + get_basename(f.source_path) + ":" + f.line.to_string() + ")"
+            }
+            var f_st : tui.Style = tui.Style(Brand.text_primary(), row_bg)
+            if is_sel {
+                f_st = tui.Style(Brand.cyan(), row_bg).bold()
+            }
+            buf.set_string(inner.x + 1, y, clip(marker + "#" + f.id.to_string() + " " + f.name + loc, inner.width - 2), f_st)
+            i = i + 1
+        }
+        NxRenderer.draw_scroll_marks(buf, rect, state.stack_scroll, rows, num_frames, border_st)
+    }
+
+    // ---- Panel 6: Breakpoints -------------------------------------------------------------
+
+    static fn bp_location(bp : BreakpointInfo) -> string {
+        var loc : string = ""
+        if bp.kind == BP_DATA {
+            if bp.var_name.len() > 0 {
+                loc = bp.var_name + " [" + hex8(bp.address) + "]"
+            } else {
+                loc = hex8(bp.address)
+            }
+            loc = loc + " (" + bp.size.to_string() + "B, " + bp.access_type + ")"
+        } else if bp.kind == BP_FUNCTION {
+            loc = bp.function_name
+            if bp.line > 0 {
+                loc = loc + " (line " + bp.line.to_string() + ")"
+            }
+        } else {
+            loc = get_basename(bp.file_path) + ":" + bp.line.to_string()
+            if bp.log_message.len() > 0 {
+                loc = loc + "  \"" + bp.log_message + "\""
+            }
+        }
+        var cond_parts : string = ""
+        if bp.condition.len() > 0 {
+            cond_parts = "if: " + bp.condition
+        }
+        if bp.hit_condition.len() > 0 {
+            if cond_parts.len() > 0 { cond_parts = cond_parts + ", " }
+            cond_parts = cond_parts + "hit: " + bp.hit_condition
+        }
+        if cond_parts.len() > 0 {
+            loc = loc + " (" + cond_parts + ")"
+        }
+        if not bp.verified {
+            var why : string = "unverified"
+            if bp.message.len() > 0 { why = bp.message }
+            loc = loc + " [" + why + "]"
+        }
+        return loc
+    }
+
+    static fn render_breakpoints(var buf : tui.Buffer, rect : tui.Rect, var state : DebuggerState) {
+        var active : bool = (state.active_panel == 6)
+        var num_bps : int32 = state.breakpoints.len()
+        var border_st : tui.Style = NxRenderer.panel_frame(buf, rect, active, "[6] Breakpoints (" + num_bps.to_string() + ")")
+        var inner : tui.Rect = rect.inner(1, 1)
+        buf.fill(inner, ' ', Brand.style_default())
+
+        if num_bps == 0 {
+            buf.set_string(inner.x + 1, inner.y, "No breakpoints set.", Brand.style_muted())
+            if inner.height > 1 {
+                buf.set_string(inner.x + 1, inner.y + 1, "Press Space or F9 in Code to set one.", Brand.style_muted())
+            }
+            return
+        }
+
+        var show_hint : bool = (inner.height >= 4)
+        var visible_rows : int32 = inner.height
+        if show_hint { visible_rows = visible_rows - 1 }
+        state.bp_rows = visible_rows
+        state.bp_scroll = follow_scroll(state.selected_bp_idx, state.bp_scroll, visible_rows, num_bps)
+
+        var i : int32 = state.bp_scroll
+        while i < num_bps and i < state.bp_scroll + visible_rows {
+            var bp : BreakpointInfo = state.breakpoints[i]
+            var is_sel : bool = (i == state.selected_bp_idx and active)
+            var row_bg : tui.Color = Brand.bg_surface()
+            if is_sel {
+                row_bg = Brand.bg_cursor()
+            }
+            var y : int32 = inner.y + i - state.bp_scroll
+            buf.fill(tui.Rect(inner.x, y, inner.width, 1), ' ', tui.Style(Brand.text_primary(), row_bg))
+            if is_sel {
+                buf.set_string(inner.x, y, " ►", tui.Style(Brand.cyan(), row_bg).bold())
+            }
+
+            var dot_char : string = "●"
+            var dot_color : tui.Color = Brand.danger()
+            var tag : string = ""
+            if bp.is_logpoint {
+                dot_char = "◉"
+                dot_color = Brand.warning()
+                tag = " [LP]"
+            } else if bp.kind == BP_DATA {
+                dot_char = "◆"
+                dot_color = Brand.cyan()
+                tag = " [WP]"
+            }
+            if not bp.enabled {
+                if bp.is_logpoint {
+                    dot_char = "◎"
+                } else if bp.kind == BP_DATA {
+                    dot_char = "◇"
+                } else {
+                    dot_char = "○"
+                }
+                dot_color = Brand.text_muted()
+            }
+            buf.set_string(inner.x + 3, y, dot_char, tui.Style(dot_color, row_bg).bold())
+
+            var id_s : string = bp.id.to_string()
+            while id_s.len() < 2 { id_s = id_s + " " }
+            var tag_text : string = " #" + id_s + tag
+            var tag_st : tui.Style = tui.Style(Brand.text_primary(), row_bg)
+            if is_sel {
+                tag_st = tui.Style(Brand.cyan(), row_bg).bold()
+            } else if not bp.enabled {
+                tag_st = tui.Style(Brand.text_muted(), row_bg)
+            }
+            buf.set_string(inner.x + 4, y, tag_text, tag_st)
+
+            var hit_str : string = "(hits: " + bp.hit_count.to_string() + ")"
+            var loc_x : int32 = inner.x + 4 + tag_text.len() + 1
+            var hit_x : int32 = inner.x + inner.width - hit_str.len() - 1
+            var loc_w : int32 = hit_x - loc_x - 1
+            var loc_st : tui.Style = tui.Style(Brand.text_primary(), row_bg)
+            if not bp.enabled or not bp.verified {
+                loc_st = tui.Style(Brand.text_muted(), row_bg)
+            }
+            buf.set_string(loc_x, y, clip(NxRenderer.bp_location(bp), loc_w), loc_st)
+            if loc_w > 4 {
+                buf.set_string(hit_x, y, hit_str, tui.Style(Brand.text_muted(), row_bg))
+            }
+            i = i + 1
+        }
+
+        var marks_rect : tui.Rect = rect
+        if show_hint {
+            marks_rect = tui.Rect(rect.x, rect.y, rect.width, rect.height - 1)
+            var hint_y : int32 = inner.y + inner.height - 1
+            var hint_str : string = " Space/e: Toggle  c: Condition  d: Del  t/a: Mode (W/R/RW)  Enter/x: Jump"
+            buf.set_string(inner.x, hint_y, clip(hint_str, inner.width), tui.Style(Brand.cyan(), Brand.bg_surface()))
+        }
+        NxRenderer.draw_scroll_marks(buf, marks_rect, state.bp_scroll, visible_rows, num_bps, border_st)
+    }
+
+    // ---- Panel 5: Console -------------------------------------------------------------------
+
+    static fn log_style(line : string) -> tui.Style {
+        var bg : tui.Color = Brand.bg_surface()
+        var low : string = line.lower()
+        if line.contains("[stdout]") {
+            return tui.Style(Brand.cyan(), bg)
+        }
+        if line.contains("[logpoint") {
+            return tui.Style(Brand.warning(), bg).bold()
+        }
+        if low.contains("hit") or low.contains("break") {
+            return tui.Style(Brand.success(), bg).bold()
+        }
+        if low.contains("error") or low.contains("fail") or low.contains("exception") {
+            return tui.Style(Brand.danger(), bg).bold()
+        }
+        return Brand.style_default()
+    }
+
+    static fn render_cmdline(var buf : tui.Buffer, rect : tui.Rect, state : DebuggerState) {
+        var active : bool = (state.active_panel == 5)
+        _ = NxRenderer.panel_frame(buf, rect, active, "[5] Console Logs & Command Prompt")
+        var inner : tui.Rect = rect.inner(1, 1)
+        buf.fill(inner, ' ', Brand.style_default())
+
+        var has_sep : bool = (inner.height >= 4)
+        var logs_h : int32 = inner.height - 1
+        if has_sep { logs_h = logs_h - 1 }
+        if logs_h < 0 { logs_h = 0 }
+        var start_log : int32 = state.logs.len() - logs_h
+        if start_log < 0 { start_log = 0 }
+        var r : int32 = 0
+        while r < logs_h and start_log + r < state.logs.len() {
+            var log_msg : string = state.logs[start_log + r]
+            buf.set_string(inner.x + 1, inner.y + r, clip(log_msg, inner.width - 2), NxRenderer.log_style(log_msg))
+            r = r + 1
+        }
+
+        if has_sep {
+            var sep_y : int32 = inner.y + inner.height - 2
+            var sx : int32 = inner.x
+            while sx < inner.x + inner.width {
+                buf.set(sx, sep_y, '─', Brand.style_border_inactive())
+                sx = sx + 1
+            }
+            var sep_st : tui.Style = Brand.style_secondary()
+            if active {
+                sep_st = tui.Style(Brand.cyan(), Brand.bg_surface()).bold()
+            }
+            buf.set_string(inner.x + 2, sep_y, "──[ Command Input ]", sep_st)
+        }
+
+        var prompt_y : int32 = inner.y + inner.height - 1
+        buf.set_string(inner.x + 1, prompt_y, "(koloq-dbg) > ", tui.Style(Brand.cyan(), Brand.bg_surface()).bold())
+        buf.set_string(inner.x + 11, prompt_y, clip(state.cmd_buffer, inner.width - 13), Brand.style_default())
+        if active {
+            var cx : int32 = inner.x + 11 + state.cmd_buffer.len()
+            if cx < inner.x + inner.width {
+                buf.set_string(cx, prompt_y, "█", tui.Style(Brand.cyan(), Brand.bg_surface()))
+            }
+        }
+    }
+}

@@ -1,0 +1,303 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: the project plumbing every command shares: the root, the manifest, the lockfile, the store, the indexes.
+
+import io
+import kqtc.names
+import os
+import fs
+import kqtc.argparse
+import kqtc.pkg.errors
+import kqtc.pkg.build
+import kqtc.pkg.globals
+import kqtc.pkg.index
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.config
+import kqtc.pkg.project
+import kqtc.pkg.resolve
+import kqtc.pkg.store
+import kqtc.pkg.util
+import kqtc.pkg.workspace
+import path
+
+// — Project plumbing, shared by every command —
+
+fn cli_error(message : string) {
+    kqtc.pkg.errors.cli_error(message, "")
+}
+
+fn start_dir(args : kqtc.argparse.Args) -> string {
+    var d : string = args.get("dir")
+    if d.len() == 0 {
+        d = "."
+    }
+    return kqtc.pkg.util.abspath(d)
+}
+
+fn manifest_path(root : string) -> string {
+    return kqtc.pkg.util.join(root, kqtc.names.manifest())
+}
+
+fn lock_path(root : string) -> string {
+    return kqtc.pkg.util.join(root, kqtc.names.lock())
+}
+
+/# The project: the directory of `--manifest-path`, else the nearest at or above the current one; a workspace's root when that is a member of one. #/
+fn project_root(var args : kqtc.argparse.Args) -> string {
+    var path : string = ""
+    var given : string = args.get("manifest_path")
+    if given.len() > 0 {
+        path = kqtc.pkg.util.abspath(given)
+        if not fs.is_file(path) {
+            cli_error("--manifest-path {given}: no such file")
+        }
+        if not path.ends_with("/koloq.toml") and path != kqtc.names.manifest() {
+            cli_error("--manifest-path must name a koloq.toml, got {given}")
+        }
+    } else {
+        var start : string = start_dir(args)
+        var nearest : string = kqtc.pkg.project.find_project_root(start)
+        if nearest.len() == 0 {
+            cli_error("no koloq.toml in {start} or any parent directory — run `koloq init` first")
+        }
+        path = manifest_path(nearest)
+    }
+    var package_dir : string = kqtc.pkg.util.dirname(path)
+    var workspace_root : string = kqtc.pkg.workspace.find_workspace_root(package_dir)
+    if workspace_root.len() > 0 {
+        args.put("_member_dir", package_dir)
+        return workspace_root
+    }
+    return package_dir
+}
+
+fn load_manifest(root : string) -> kqtc.pkg.manifest.Manifest {
+    if not fs.is_file(manifest_path(root)) {
+        cli_error("no koloq.toml in {root} — run `koloq init` first")
+    }
+    return kqtc.pkg.manifest.Manifest.load(manifest_path(root))
+}
+
+/# The member a command targets: `-p`, else the member it runs in; "" for none. #/
+fn selected_member(args : kqtc.argparse.Args, root : string, manifest : kqtc.pkg.manifest.Manifest) -> string {
+    var package : string = args.get("package")
+    if not kqtc.pkg.workspace.is_workspace(manifest) {
+        if package.len() > 0 and package != manifest.name() {
+            cli_error("-p {package}: this project is the single package '{manifest.name()}', not a workspace")
+        }
+        return ""
+    }
+    var members : array<kqtc.pkg.workspace.WorkspaceMember> = kqtc.pkg.workspace.discover_members(manifest, root)
+    if package.len() > 0 {
+        if package == manifest.name() and not manifest.is_virtual() {
+            return root
+        }
+        var names : array<string> = []
+        for var m in members {
+            if m.name() == package {
+                return m.dir()
+            }
+            names.append(m.name())
+        }
+        cli_error("-p {package}: no such workspace member (members: {kqtc.pkg.util.sorted_strings(names).join(", ")})")
+    }
+    if args.has("_member_dir") {
+        for var m in members {
+            if kqtc.pkg.util.abspath(m.dir()) == kqtc.pkg.util.abspath(args.get("_member_dir")) {
+                return m.dir()
+            }
+        }
+    }
+    return ""
+}
+
+fn store_of(args : kqtc.argparse.Args) -> kqtc.pkg.store.Store {
+    return kqtc.pkg.store.Store(args.get("home"), "")
+}
+
+/# The machine's configuration, `<home>/config.toml` (spec 7.4). #/
+fn config_of(args : kqtc.argparse.Args) -> kqtc.pkg.config.Config {
+    return kqtc.pkg.config.load(store_of(args).home())
+}
+
+/# Whether `--index` gives a name rather than a URL or a path (spec 1.4). #/
+fn index_is_name(value : string) -> bool {
+    return value.len() > 0 and not value.contains("://") and not value.contains("/") and not value.contains("\\") and not fs.exists(value)
+}
+
+/# The name of the index `--index` designates: its name, else the default's (spec 5.6 rule 2). #/
+fn index_name_of(args : kqtc.argparse.Args) -> string {
+    if index_is_name(args.get("index")) {
+        return args.get("index")
+    }
+    return kqtc.pkg.manifest.DEFAULT_INDEX
+}
+
+/#
+The default index (spec 5.4 rule 2, 5.6 rule 2): `--index` -- a URL, or the name of an index
+of `~/.koloq/config.toml` (1.4) --, else `KOLOQ_INDEX_URL`.
+#/
+fn index_url(args : kqtc.argparse.Args) -> string {
+    var given : string = args.get("index")
+    if given.len() > 0 {
+        if index_is_name(given) and given != kqtc.pkg.manifest.DEFAULT_INDEX {
+            var cfg : kqtc.pkg.config.Config = config_of(args)
+            var url : string = cfg.index(given).url
+            if url.len() == 0 {
+                cli_error("--index {given}: no such index in {cfg.file} (give its URL, or [index.{given}] url = …)")
+            }
+            return url
+        }
+        if given != kqtc.pkg.manifest.DEFAULT_INDEX {
+            return given
+        }
+    }
+    var env : string = kqtc.names.env("INDEX_URL", "")
+    if env.len() == 0 and kqtc.pkg.index.OFFICIAL_INDEX_OPEN {
+        // The official index (spec 5.4 rule 2), or what [index.koloq] says of it.
+        var cfg : kqtc.pkg.config.Config = config_of(args)
+        if cfg.has_index(kqtc.pkg.manifest.DEFAULT_INDEX) and cfg.index(kqtc.pkg.manifest.DEFAULT_INDEX).url.len() > 0 {
+            return cfg.index(kqtc.pkg.manifest.DEFAULT_INDEX).url
+        }
+        return kqtc.pkg.index.OFFICIAL_INDEX_GIT
+    }
+    return env
+}
+
+/#
+The project's `[indexes]` checked against the machine's configuration (spec 7.4 rule 1):
+an index both name must have one URL.
+#/
+fn project_indexes(args : kqtc.argparse.Args, manifest : kqtc.pkg.manifest.Manifest, var names : array<string>, var urls : array<string>) {
+    var cfg : kqtc.pkg.config.Config = config_of(args)
+    for var n in manifest.index_names() {
+        var url : string = manifest.index_url(n)
+        var machine : string = cfg.index(n).url
+        if machine.len() > 0 and machine != url {
+            cli_error("index {n}: koloq.toml names {url}, {cfg.file} names {machine}")
+        }
+        names.append(n)
+        urls.append(url)
+    }
+}
+
+fn features_of(args : kqtc.argparse.Args) -> array<string> {
+    var out : array<string> = []
+    for var chunk in args.get("features").split(",") {
+        if chunk.trim().len() > 0 {
+            out.append(chunk.trim())
+        }
+    }
+    return out
+}
+
+fn profile_of(args : kqtc.argparse.Args) -> string {
+    if args.flag("release") {
+        return "release"
+    }
+    if args.get("profile").len() > 0 {
+        return args.get("profile")
+    }
+    return "debug"
+}
+
+/# The project's lock, if any; an older koloq's is an error, but where the lock is rewritten. #/
+fn existing_lock(root : string, rewriting : bool, var found : array<bool>) -> kqtc.pkg.lock.Lockfile {
+    var empty : kqtc.pkg.lock.Lockfile = kqtc.pkg.lock.Lockfile(kqtc.pkg.lock.CURRENT_SCHEMA, [])
+    found.append(false)
+    if not fs.is_file(lock_path(root)) {
+        return empty
+    }
+    var outdated : string = ""
+    var outdated_path : string = ""
+    var lock : kqtc.pkg.lock.Lockfile = empty
+    try {
+        lock = kqtc.pkg.lock.Lockfile.load(lock_path(root))
+    } catch (e : kqtc.pkg.errors.OutdatedLockfileException) {
+        outdated = e.detail()
+        outdated_path = e.path()
+    }
+    if outdated.len() > 0 {
+        if not rewriting {
+            kqtc.pkg.errors.outdated_lockfile_error(outdated, outdated_path)
+        }
+        io.eprintln("note: koloq.lock was written by an older koloq — re-resolving it from koloq.toml")
+        return empty
+    }
+    found[0] = true
+    return lock
+}
+
+fn resolve_graph(args : kqtc.argparse.Args, root : string, manifest : kqtc.pkg.manifest.Manifest, has_lock : bool, lock : kqtc.pkg.lock.Lockfile) -> kqtc.pkg.resolve.ResolvedGraph {
+    var options : kqtc.pkg.resolve.Options = kqtc.pkg.resolve.Options()
+    options.store = store_of(args)
+    options.offline = args.flag("offline")
+    options.has_locked = has_lock
+    options.locked = lock
+    options.index_url = index_url(args)
+    project_indexes(args, manifest, options.index_names, options.index_urls)
+    return kqtc.pkg.project.resolve_project(manifest, root, options)
+}
+
+/# The project's own packages: the root (unless virtual) and a workspace's members. #/
+fn project_packages(manifest : kqtc.pkg.manifest.Manifest, root : string) -> array<string> {
+    var out : array<string> = [manifest.name()]
+    if kqtc.pkg.workspace.is_workspace(manifest) {
+        for var m in kqtc.pkg.workspace.discover_members(manifest, root) {
+            out.append(m.name())
+        }
+    }
+    return out
+}
+
+/#
+A resolution judged by the `[packages]` of the policies that apply at each one (`when =
+"lock"`, spec 2.18), before the lock is written: the warnings said, a refusal an error.
+#/
+fn judge_resolution(args : kqtc.argparse.Args, root : string, graph : kqtc.pkg.resolve.ResolvedGraph) {
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    var policies : array<kqtc.pkg.policy.Policy> = kqtc.pkg.build.project_policies(manifest, root, config_of(args))
+    if policies.len() == 0 {
+        return
+    }
+    var roots : array<string> = project_packages(manifest, root)
+    var refused : int32 = 0
+    for var f in kqtc.pkg.policy.check_packages(policies, kqtc.pkg.build.package_facts(graph, roots), roots[0], root, true) {
+        io.eprintln(f.text())
+        if f.refused {
+            refused = refused + 1
+        }
+    }
+    if refused > 0 {
+        cli_error("the policies refuse {refused} package(s) of the resolution: koloq.lock is not written")
+    }
+}
+
+fn write_lockfile(args : kqtc.argparse.Args, root : string, var lockfile : kqtc.pkg.lock.Lockfile) {
+    // The policies applied now (spec 4.2): `lock` and `update` record them as they are.
+    lockfile.set_policies(kqtc.pkg.build.project_policies(load_manifest(root), root, config_of(args)))
+    for var w in kqtc.pkg.globals.changed_since(lock_before(root), lockfile) {
+        io.eprintln(w)
+    }
+    lockfile.dump(lock_path(root))
+    store_of(args).record_ref(lock_path(root), lockfile, index_url(args))
+}
+
+/# `--locked`: the lock on disk is exactly what resolution gives now, its policies included. #/
+fn enforce_locked(args : kqtc.argparse.Args, root : string, lockfile : kqtc.pkg.lock.Lockfile) {
+    var found : array<bool> = []
+    var existing : kqtc.pkg.lock.Lockfile = existing_lock(root, false, found)
+    var compared : kqtc.pkg.lock.Lockfile = clone lockfile
+    compared.set_policies(kqtc.pkg.build.project_policies(load_manifest(root), root, config_of(args)))
+    if not found[0] or existing.dumps() != compared.dumps() {
+        cli_error("resolution would change koloq.lock, but --locked was given — run `koloq lock` (or `koloq update`) and commit the result")
+    }
+}
+
+/# The current lock, for a resolution against it. #/
+fn current_lock(root : string, rewriting : bool, var has : array<bool>) -> kqtc.pkg.lock.Lockfile {
+    return existing_lock(root, rewriting, has)
+}

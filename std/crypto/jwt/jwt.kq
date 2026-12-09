@@ -1,0 +1,1796 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+JSON Web Tokens and the JOSE pieces they are made of (sub-module `crypto.jwt`):
+JWS signatures in the compact form (RFC 7515), JSON Web Keys and key sets
+(RFC 7517, 7518, 8037, thumbprints of RFC 7638) and JWTs with their claims
+checked (RFC 7519). Explicit import: `import crypto.jwt`.
+
+Algorithms: `HS256`, `HS512` (HMAC), `RS256`, `RS384`, `RS512` (RSA PKCS#1 v1.5),
+`PS256`, `PS384`, `PS512` (RSA-PSS), `ES256`, `ES384`, `ES512` (ECDSA on P-256,
+P-384, P-521) and `EdDSA` (Ed25519). Keys are those of
+`crypto.pkey` (DER) and `crypto.sign` (Ed25519, raw
+bytes), or HMAC secrets; a `Jwk` converts between them and their JSON form.
+
+Rules the module enforces, so that a caller cannot forget them:
+- `verify` and `decode_and_verify` take the algorithms the caller accepts. `none`
+  does not exist; an algorithm must suit the key's type (an HMAC token is never
+  checked with an RSA public key used as a secret), and the key's `alg` when it
+  has one.
+- The key always comes from the caller's `JwkSet`, never from the token: the
+  `jku`, `x5u`, `jwk` and `x5c` header parameters are ignored, and a token whose
+  `crit` header lists anything is refused.
+- A JWT is accepted only with a valid signature, an `exp` claim not past, an
+  `nbf` and `iat` not in the future, the expected `iss`, and the expected
+  audience in `aud`; issuer and audience are constructor parameters of
+  `JwtRules`.
+- RSA keys are at least 2048 bits, HMAC secrets at least as long as their hash.
+- No message of `JwtException` contains a token or a key.
+
+Not here: JWE (encrypted tokens), the JSON form of JWS, and HS384.
+@since 1.0
+#/
+module crypto.jwt
+
+import root
+import stdext
+import text
+import time
+import crypto
+import crypto.pkey
+import crypto.sign
+import encoding.codecs
+import encoding.json
+
+// ---------------------------------------------------------------------------
+// The exception
+// ---------------------------------------------------------------------------
+
+/#
+A token or a key refused: malformed, a signature that does not verify, an
+algorithm not accepted or not suited to the key, a claim that fails its check.
+The message says which, never the token or the key itself.
+@since 1.0
+#/
+export class JwtException extends crypto.CryptoException {
+    /#
+    Builds the exception.
+    @param message  What was refused, and why.
+    #/
+    fn init(message : string) {
+        super.init()
+        self.message = message
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Algorithms
+// ---------------------------------------------------------------------------
+
+/#
+A JWS signature algorithm (RFC 7518, RFC 8037). There is no `none`.
+@since 1.0
+#/
+export enum JwsAlgorithm {
+    /# HMAC with SHA-256; an `oct` key of at least 32 bytes. #/
+    HS256,
+    /# HMAC with SHA-512; an `oct` key of at least 64 bytes. #/
+    HS512,
+    /# RSA PKCS#1 v1.5 with SHA-256. #/
+    RS256,
+    /# RSA PKCS#1 v1.5 with SHA-384. #/
+    RS384,
+    /# RSA PKCS#1 v1.5 with SHA-512. #/
+    RS512,
+    /# RSA-PSS with SHA-256. #/
+    PS256,
+    /# RSA-PSS with SHA-384. #/
+    PS384,
+    /# RSA-PSS with SHA-512. #/
+    PS512,
+    /# ECDSA on P-256 with SHA-256. #/
+    ES256,
+    /# ECDSA on P-384 with SHA-384. #/
+    ES384,
+    /# ECDSA on P-521 with SHA-512. #/
+    ES512,
+    /# EdDSA with Ed25519 (RFC 8037). #/
+    EdDSA
+}
+
+/#
+The algorithms are `Equatable`: a list of them is searched (`contains`, `index_of`) and
+compared by `test.assert_eq`.
+@since 1.0
+#/
+export extension<a : A is enum JwsAlgorithm> implements root.Equatable<enum JwsAlgorithm> {
+    /# Whether `other` is the same algorithm. #/
+    operator == (other : enum JwsAlgorithm) -> bool {
+        return cast<int32>(a) == cast<int32>(other)
+    }
+}
+
+/#
+The name of an algorithm, as the `alg` header writes it.
+@param alg  The algorithm.
+@returns    Its name, such as `"RS256"`.
+@since 1.0
+#/
+export fn algorithm_name(alg : enum JwsAlgorithm) -> string {
+    if alg == JwsAlgorithm.HS256 { return "HS256" }
+    if alg == JwsAlgorithm.HS512 { return "HS512" }
+    if alg == JwsAlgorithm.RS256 { return "RS256" }
+    if alg == JwsAlgorithm.RS384 { return "RS384" }
+    if alg == JwsAlgorithm.RS512 { return "RS512" }
+    if alg == JwsAlgorithm.PS256 { return "PS256" }
+    if alg == JwsAlgorithm.PS384 { return "PS384" }
+    if alg == JwsAlgorithm.PS512 { return "PS512" }
+    if alg == JwsAlgorithm.ES256 { return "ES256" }
+    if alg == JwsAlgorithm.ES384 { return "ES384" }
+    if alg == JwsAlgorithm.ES512 { return "ES512" }
+    return "EdDSA"
+}
+
+/#
+The algorithm an `alg` header names.
+@param name  The name, such as `"ES256"` (case-sensitive).
+@returns     The algorithm.
+@throws JwtException  If the name is not one of `JwsAlgorithm` (`none` among them).
+@since 1.0
+#/
+export fn algorithm_from_name(name : string) -> enum JwsAlgorithm {
+    if name == "HS256" { return JwsAlgorithm.HS256 }
+    if name == "HS512" { return JwsAlgorithm.HS512 }
+    if name == "RS256" { return JwsAlgorithm.RS256 }
+    if name == "RS384" { return JwsAlgorithm.RS384 }
+    if name == "RS512" { return JwsAlgorithm.RS512 }
+    if name == "PS256" { return JwsAlgorithm.PS256 }
+    if name == "PS384" { return JwsAlgorithm.PS384 }
+    if name == "PS512" { return JwsAlgorithm.PS512 }
+    if name == "ES256" { return JwsAlgorithm.ES256 }
+    if name == "ES384" { return JwsAlgorithm.ES384 }
+    if name == "ES512" { return JwsAlgorithm.ES512 }
+    if name == "EdDSA" { return JwsAlgorithm.EdDSA }
+    throw JwtException("unsupported algorithm")
+}
+
+// The key type an algorithm needs: "oct", "RSA", "EC" or "OKP".
+fn __kty_of(alg : enum JwsAlgorithm) -> string {
+    if alg == JwsAlgorithm.HS256 or alg == JwsAlgorithm.HS512 { return "oct" }
+    if alg == JwsAlgorithm.ES256 or alg == JwsAlgorithm.ES384 or alg == JwsAlgorithm.ES512 { return "EC" }
+    if alg == JwsAlgorithm.EdDSA { return "OKP" }
+    return "RSA"
+}
+
+// The curve an ECDSA algorithm needs (RFC 7518 3.4), or "Ed25519" for EdDSA.
+fn __crv_of(alg : enum JwsAlgorithm) -> string {
+    if alg == JwsAlgorithm.ES256 { return "P-256" }
+    if alg == JwsAlgorithm.ES384 { return "P-384" }
+    if alg == JwsAlgorithm.ES512 { return "P-521" }
+    if alg == JwsAlgorithm.EdDSA { return "Ed25519" }
+    return ""
+}
+
+fn __pkey_hash(alg : enum JwsAlgorithm) -> enum crypto.pkey.PkeyHash {
+    if alg == JwsAlgorithm.RS384 or alg == JwsAlgorithm.PS384 or alg == JwsAlgorithm.ES384 {
+        return crypto.pkey.PkeyHash.SHA384
+    }
+    if alg == JwsAlgorithm.RS512 or alg == JwsAlgorithm.PS512 or alg == JwsAlgorithm.ES512 {
+        return crypto.pkey.PkeyHash.SHA512
+    }
+    return crypto.pkey.PkeyHash.SHA256
+}
+
+fn __is_pss(alg : enum JwsAlgorithm) -> bool {
+    return alg == JwsAlgorithm.PS256 or alg == JwsAlgorithm.PS384 or alg == JwsAlgorithm.PS512
+}
+
+// ---------------------------------------------------------------------------
+// DER: the subset a JWK conversion needs (SEQUENCE, INTEGER, OID, BIT STRING,
+// OCTET STRING, NULL and the context tags of an EC private key). Definite
+// lengths only, as DER requires.
+// ---------------------------------------------------------------------------
+
+const __TAG_INTEGER : int32 = 0x02
+const __TAG_BIT_STRING : int32 = 0x03
+const __TAG_OCTET_STRING : int32 = 0x04
+const __TAG_NULL : int32 = 0x05
+const __TAG_OID : int32 = 0x06
+const __TAG_SEQUENCE : int32 = 0x30
+
+// One element read from DER: its tag and where its content lies in the buffer.
+class __Tlv {
+    var tag : int32
+    var start : int32
+    var end : int32
+
+    fn init(tag : int32, start : int32, end : int32) {
+        self.tag = tag
+        self.start = start
+        self.end = end
+    }
+}
+
+fn __der_error() -> JwtException {
+    return JwtException("malformed key encoding")
+}
+
+// Reads the element at `pos`, which must end at or before `limit`.
+fn __der_read(der : array<uint8>, pos : int32, limit : int32) -> __Tlv {
+    if pos + 2 > limit {
+        throw __der_error()
+    }
+    var tag : int32 = cast<int32>(der[pos])
+    var first : int32 = cast<int32>(der[pos + 1])
+    var at : int32 = pos + 2
+    var len : int32 = 0
+    if first < 0x80 {
+        len = first
+    } else {
+        var count : int32 = first & 0x7F
+        if count == 0 or count > 3 or at + count > limit {
+            throw __der_error()
+        }
+        var i : int32 = 0
+        while i < count {
+            len = (len << 8) | cast<int32>(der[at + i])
+            i = i + 1
+        }
+        at = at + count
+    }
+    if at + len > limit {
+        throw __der_error()
+    }
+    return __Tlv(tag, at, at + len)
+}
+
+// The elements inside a constructed element (a SEQUENCE, a context tag).
+fn __der_items(der : array<uint8>, outer : __Tlv) -> array<__Tlv> {
+    var out : array<__Tlv> = []
+    var pos : int32 = outer.start
+    while pos < outer.end {
+        var item : __Tlv = __der_read(der, pos, outer.end)
+        out.append(item)
+        pos = item.end
+    }
+    return out
+}
+
+fn __der_expect(item : __Tlv, tag : int32) {
+    if item.tag != tag {
+        throw __der_error()
+    }
+}
+
+fn __der_content(der : array<uint8>, item : __Tlv) -> array<uint8> {
+    return der.slice(item.start, item.end)
+}
+
+// The magnitude of a DER INTEGER, without its sign byte.
+fn __der_unsigned(der : array<uint8>, item : __Tlv) -> array<uint8> {
+    __der_expect(item, __TAG_INTEGER)
+    var bytes : array<uint8> = __der_content(der, item)
+    return __strip_zeros(bytes)
+}
+
+fn __der_length(n : int32) -> array<uint8> {
+    var out : array<uint8> = []
+    if n < 0x80 {
+        out.append(cast<uint8>(n))
+        return out
+    }
+    var digits : array<uint8> = []
+    var v : int32 = n
+    while v > 0 {
+        digits.insert(0, cast<uint8>(v & 0xFF))
+        v >>= 8
+    }
+    out.append(cast<uint8>(0x80 | digits.len()))
+    out.extend(digits)
+    return out
+}
+
+fn __der_tlv(tag : int32, content : array<uint8>) -> array<uint8> {
+    var out : array<uint8> = []
+    out.append(cast<uint8>(tag))
+    out.extend(__der_length(content.len()))
+    out.extend(content)
+    return out
+}
+
+// A DER INTEGER from an unsigned big-endian magnitude.
+fn __der_integer(magnitude : array<uint8>) -> array<uint8> {
+    var body : array<uint8> = __strip_zeros(magnitude)
+    if body.len() == 0 {
+        body.append(cast<uint8>(0))
+    } else if (cast<int32>(body[0]) & 0x80) != 0 {
+        body.insert(0, cast<uint8>(0))
+    }
+    return __der_tlv(__TAG_INTEGER, body)
+}
+
+fn __der_small_integer(value : int32) -> array<uint8> {
+    var body : array<uint8> = []
+    body.append(cast<uint8>(value))
+    return __der_tlv(__TAG_INTEGER, body)
+}
+
+fn __der_bit_string(bytes : array<uint8>) -> array<uint8> {
+    var body : array<uint8> = []
+    body.append(cast<uint8>(0))
+    body.extend(bytes)
+    return __der_tlv(__TAG_BIT_STRING, body)
+}
+
+fn __der_null() -> array<uint8> {
+    var empty : array<uint8> = []
+    return __der_tlv(__TAG_NULL, empty)
+}
+
+fn __strip_zeros(bytes : array<uint8>) -> array<uint8> {
+    var i : int32 = 0
+    while i < bytes.len() - 1 and bytes[i] == 0 {
+        i = i + 1
+    }
+    if bytes.len() == 0 {
+        return bytes
+    }
+    return bytes.slice(i, bytes.len())
+}
+
+// `bytes` left-padded with zeros to `size`; refused when it is longer.
+fn __left_pad(bytes : array<uint8>, size : int32) -> array<uint8> {
+    var body : array<uint8> = __strip_zeros(bytes)
+    if body.len() > size {
+        throw __der_error()
+    }
+    var out : array<uint8> = []
+    out.resize(size - body.len(), cast<uint8>(0))
+    out.extend(body)
+    return out
+}
+
+fn __same_bytes(a : array<uint8>, b : array<uint8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i : int32 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// The object identifiers, as the content of their OID element.
+fn __oid_rsa() -> array<uint8> {            // 1.2.840.113549.1.1.1 rsaEncryption
+    var o : array<uint8> = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+    return o
+}
+fn __oid_ec() -> array<uint8> {             // 1.2.840.10045.2.1 id-ecPublicKey
+    var o : array<uint8> = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
+    return o
+}
+fn __oid_curve(crv : string) -> array<uint8> {
+    if crv == "P-256" {                     // 1.2.840.10045.3.1.7 prime256v1
+        var o : array<uint8> = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+        return o
+    }
+    if crv == "P-384" {                     // 1.3.132.0.34 secp384r1
+        var o : array<uint8> = [0x2B, 0x81, 0x04, 0x00, 0x22]
+        return o
+    }
+    if crv == "P-521" {                     // 1.3.132.0.35 secp521r1
+        var o : array<uint8> = [0x2B, 0x81, 0x04, 0x00, 0x23]
+        return o
+    }
+    throw JwtException("unsupported curve")
+}
+
+fn __curve_of_oid(oid : array<uint8>) -> string {
+    if __same_bytes(oid, __oid_curve("P-256")) { return "P-256" }
+    if __same_bytes(oid, __oid_curve("P-384")) { return "P-384" }
+    if __same_bytes(oid, __oid_curve("P-521")) { return "P-521" }
+    throw JwtException("unsupported curve")
+}
+
+// The size in bytes of a coordinate (and of half an ECDSA signature).
+fn __curve_size(crv : string) -> int32 {
+    if crv == "P-256" { return 32 }
+    if crv == "P-384" { return 48 }
+    if crv == "P-521" { return 66 }
+    throw JwtException("unsupported curve")
+}
+
+fn __rsa_algorithm_id() -> array<uint8> {
+    var body : array<uint8> = __der_tlv(__TAG_OID, __oid_rsa())
+    body.extend(__der_null())
+    return __der_tlv(__TAG_SEQUENCE, body)
+}
+
+fn __ec_algorithm_id(crv : string) -> array<uint8> {
+    var body : array<uint8> = __der_tlv(__TAG_OID, __oid_ec())
+    body.extend(__der_tlv(__TAG_OID, __oid_curve(crv)))
+    return __der_tlv(__TAG_SEQUENCE, body)
+}
+
+// SubjectPublicKeyInfo of an RSA public key.
+fn __rsa_spki(n : array<uint8>, e : array<uint8>) -> array<uint8> {
+    var key : array<uint8> = __der_integer(n)
+    key.extend(__der_integer(e))
+    var body : array<uint8> = __rsa_algorithm_id()
+    body.extend(__der_bit_string(__der_tlv(__TAG_SEQUENCE, key)))
+    return __der_tlv(__TAG_SEQUENCE, body)
+}
+
+// SubjectPublicKeyInfo of an EC public key (uncompressed point).
+fn __ec_spki(crv : string, x : array<uint8>, y : array<uint8>) -> array<uint8> {
+    var size : int32 = __curve_size(crv)
+    var point : array<uint8> = []
+    point.append(cast<uint8>(0x04))
+    point.extend(__left_pad(x, size))
+    point.extend(__left_pad(y, size))
+    var body : array<uint8> = __ec_algorithm_id(crv)
+    body.extend(__der_bit_string(point))
+    return __der_tlv(__TAG_SEQUENCE, body)
+}
+
+// PKCS#8 of an RSA private key, from its eight numbers (RFC 8017 A.1.2).
+fn __rsa_pkcs8(parts : array<array<uint8>>) -> array<uint8> {
+    var key : array<uint8> = __der_small_integer(0)
+    var i : int32 = 0
+    while i < parts.len() {
+        key.extend(__der_integer(parts[i]))
+        i = i + 1
+    }
+    var body : array<uint8> = __der_small_integer(0)
+    body.extend(__rsa_algorithm_id())
+    body.extend(__der_tlv(__TAG_OCTET_STRING, __der_tlv(__TAG_SEQUENCE, key)))
+    return __der_tlv(__TAG_SEQUENCE, body)
+}
+
+// PKCS#8 of an EC private key (RFC 5915), with its public point.
+fn __ec_pkcs8(crv : string, d : array<uint8>, x : array<uint8>, y : array<uint8>) -> array<uint8> {
+    var size : int32 = __curve_size(crv)
+    var point : array<uint8> = []
+    point.append(cast<uint8>(0x04))
+    point.extend(__left_pad(x, size))
+    point.extend(__left_pad(y, size))
+    var key : array<uint8> = __der_small_integer(1)
+    key.extend(__der_tlv(__TAG_OCTET_STRING, __left_pad(d, size)))
+    key.extend(__der_tlv(0xA1, __der_bit_string(point)))
+    var body : array<uint8> = __der_small_integer(0)
+    body.extend(__ec_algorithm_id(crv))
+    body.extend(__der_tlv(__TAG_OCTET_STRING, __der_tlv(__TAG_SEQUENCE, key)))
+    return __der_tlv(__TAG_SEQUENCE, body)
+}
+
+// The parts of a key read from DER: its type, curve and numbers.
+class __KeyParts {
+    var kty : string
+    var crv : string
+    // RSA: n, e, then d, p, q, dp, dq, qi for a private key.
+    // EC: x, y, then d for a private key.
+    var numbers : array<array<uint8>>
+
+    fn init() {
+        self.kty = ""
+        self.crv = ""
+        self.numbers = []
+    }
+}
+
+// Reads an AlgorithmIdentifier: "RSA" or "EC" with its curve.
+fn __read_algorithm(der : array<uint8>, alg_id : __Tlv, var parts : __KeyParts) {
+    __der_expect(alg_id, __TAG_SEQUENCE)
+    var items : array<__Tlv> = __der_items(der, alg_id)
+    if items.len() < 1 {
+        throw __der_error()
+    }
+    __der_expect(items[0], __TAG_OID)
+    var oid : array<uint8> = __der_content(der, items[0])
+    if __same_bytes(oid, __oid_rsa()) {
+        parts.kty = "RSA"
+    } else if __same_bytes(oid, __oid_ec()) {
+        if items.len() < 2 {
+            throw __der_error()
+        }
+        __der_expect(items[1], __TAG_OID)
+        parts.kty = "EC"
+        parts.crv = __curve_of_oid(__der_content(der, items[1]))
+    } else {
+        throw JwtException("unsupported key type")
+    }
+}
+
+fn __read_point(point : array<uint8>, crv : string, var parts : __KeyParts) {
+    var size : int32 = __curve_size(crv)
+    if point.len() != 1 + 2 * size or point[0] != 0x04 {
+        throw JwtException("unsupported EC point encoding")
+    }
+    parts.numbers.append(point.slice(1, 1 + size))
+    parts.numbers.append(point.slice(1 + size, 1 + 2 * size))
+}
+
+// Reads a SubjectPublicKeyInfo (RSA or EC).
+fn __read_spki(der : array<uint8>) -> __KeyParts {
+    var top : __Tlv = __der_read(der, 0, der.len())
+    __der_expect(top, __TAG_SEQUENCE)
+    var items : array<__Tlv> = __der_items(der, top)
+    if items.len() != 2 {
+        throw __der_error()
+    }
+    var parts : __KeyParts = __KeyParts()
+    __read_algorithm(der, items[0], parts)
+    __der_expect(items[1], __TAG_BIT_STRING)
+    if items[1].end - items[1].start < 2 or der[items[1].start] != 0 {
+        throw __der_error()
+    }
+    var key : array<uint8> = der.slice(items[1].start + 1, items[1].end)
+    if parts.kty == "RSA" {
+        var seq : __Tlv = __der_read(key, 0, key.len())
+        __der_expect(seq, __TAG_SEQUENCE)
+        var nums : array<__Tlv> = __der_items(key, seq)
+        if nums.len() != 2 {
+            throw __der_error()
+        }
+        parts.numbers.append(__der_unsigned(key, nums[0]))
+        parts.numbers.append(__der_unsigned(key, nums[1]))
+    } else {
+        __read_point(key, parts.crv, parts)
+    }
+    return parts
+}
+
+// Reads a PKCS#8 private key (RSA or EC); an EC key's public point comes from
+// its public key.
+fn __read_pkcs8(der : array<uint8>) -> __KeyParts {
+    var top : __Tlv = __der_read(der, 0, der.len())
+    __der_expect(top, __TAG_SEQUENCE)
+    var items : array<__Tlv> = __der_items(der, top)
+    if items.len() < 3 {
+        throw __der_error()
+    }
+    __der_expect(items[0], __TAG_INTEGER)
+    var parts : __KeyParts = __KeyParts()
+    __read_algorithm(der, items[1], parts)
+    __der_expect(items[2], __TAG_OCTET_STRING)
+    var key : array<uint8> = __der_content(der, items[2])
+    var seq : __Tlv = __der_read(key, 0, key.len())
+    __der_expect(seq, __TAG_SEQUENCE)
+    var fields : array<__Tlv> = __der_items(key, seq)
+    if parts.kty == "RSA" {
+        if fields.len() < 9 {
+            throw __der_error()
+        }
+        var i : int32 = 1
+        while i < 9 {
+            parts.numbers.append(__der_unsigned(key, fields[i]))
+            i = i + 1
+        }
+    } else {
+        if fields.len() < 2 {
+            throw __der_error()
+        }
+        __der_expect(fields[1], __TAG_OCTET_STRING)
+        var d : array<uint8> = __der_content(key, fields[1])
+        var pub : __KeyParts = __read_spki(crypto.pkey.public_key_of(der))
+        parts.numbers.append(pub.numbers[0])
+        parts.numbers.append(pub.numbers[1])
+        parts.numbers.append(__left_pad(d, __curve_size(parts.crv)))
+    }
+    return parts
+}
+
+// An ECDSA signature: DER SEQUENCE { r, s } to the r || s of JWS, and back.
+fn __ecdsa_to_jws(der : array<uint8>, size : int32) -> array<uint8> {
+    var top : __Tlv = __der_read(der, 0, der.len())
+    __der_expect(top, __TAG_SEQUENCE)
+    var items : array<__Tlv> = __der_items(der, top)
+    if items.len() != 2 {
+        throw __der_error()
+    }
+    var out : array<uint8> = __left_pad(__der_unsigned(der, items[0]), size)
+    out.extend(__left_pad(__der_unsigned(der, items[1]), size))
+    return out
+}
+
+fn __ecdsa_to_der(raw : array<uint8>) -> array<uint8> {
+    var half : int32 = raw.len() / 2
+    var body : array<uint8> = __der_integer(raw.slice(0, half))
+    body.extend(__der_integer(raw.slice(half, raw.len())))
+    return __der_tlv(__TAG_SEQUENCE, body)
+}
+
+// ---------------------------------------------------------------------------
+// base64url and JSON helpers
+// ---------------------------------------------------------------------------
+
+fn __b64(bytes : array<uint8>) -> string {
+    return encoding.codecs.base64_encode_url(bytes, false)
+}
+
+// base64url without padding, as JOSE writes it; anything else is refused.
+fn __unb64(part : string, what : string) -> array<uint8> {
+    if part.contains("=") {
+        throw JwtException("malformed " + what)
+    }
+    try {
+        return encoding.codecs.base64_decode_url(part)
+    } catch (e: root.Exception) {
+        throw JwtException("malformed " + what)
+    }
+}
+
+fn __member_bytes(obj : encoding.json.JsonValue, key : string) -> array<uint8> {
+    if not obj.has(key) or not obj[key].is_string() {
+        throw JwtException("JWK member '" + key + "' missing")
+    }
+    return __unb64(obj[key].as_string(), "JWK member '" + key + "'")
+}
+
+fn __member_string(obj : encoding.json.JsonValue, key : string) -> string {
+    if obj.has(key) and obj[key].is_string() {
+        return obj[key].as_string()
+    }
+    return ""
+}
+
+fn __utf8(s : string) -> array<uint8> {
+    return s.encode_utf8()
+}
+
+fn __parse_object(bytes : array<uint8>, what : string) -> encoding.json.JsonValue {
+    var value : encoding.json.JsonValue = encoding.json.json_null()
+    try {
+        value = encoding.json.parse(bytes.from_utf8())
+    } catch (e: root.Exception) {
+        throw JwtException("malformed " + what)
+    }
+    if not value.is_object() {
+        throw JwtException("malformed " + what)
+    }
+    return value
+}
+
+// ---------------------------------------------------------------------------
+// JSON Web Key
+// ---------------------------------------------------------------------------
+
+/#
+A JSON Web Key (RFC 7517): an RSA or EC key (P-256, P-384, P-521), an Ed25519
+key (`OKP`, RFC 8037) or an HMAC secret (`oct`), public or private. Build one
+from a key of `crypto.pkey` or `crypto.sign`, from a secret, or from its JSON.
+@since 1.0
+#/
+export class Jwk {
+    private var _kty : string
+    private var _crv : string
+    private var _kid : string
+    private var _alg : string
+    private var _use : string
+    // RSA and EC: the SubjectPublicKeyInfo DER. OKP: the 32 raw bytes.
+    private var _public : array<uint8>
+    // RSA and EC: the PKCS#8 DER. OKP: the 32 raw bytes. oct: the secret.
+    private var _private : array<uint8>
+
+    /# Builds an empty key. Use the `from_…` functions or `parse`. #/
+    fn init() {
+        self._kty = ""
+        self._crv = ""
+        self._kid = ""
+        self._alg = ""
+        self._use = ""
+        self._public = []
+        self._private = []
+    }
+
+    /#
+    A public key from its SubjectPublicKeyInfo DER, as `crypto.pkey` gives it.
+    @param der  The SPKI DER of an RSA or EC key.
+    @param kid  The key's identifier (`kid`), or `""`.
+    @returns    The key.
+    @throws JwtException  If `der` is not an RSA or EC public key on a supported curve.
+    @since 1.0
+    #/
+    static fn from_public_der(der : array<uint8>, kid : string) -> Jwk {
+        var parts : __KeyParts = __read_spki(der)
+        var key : Jwk = Jwk()
+        key._kty = parts.kty
+        key._crv = parts.crv
+        key._kid = kid
+        key._public = der
+        return key
+    }
+
+    /#
+    A private key from its PKCS#8 DER, as `crypto.pkey` gives it; it holds the
+    public key too.
+    @param der  The PKCS#8 DER of an RSA or EC private key.
+    @param kid  The key's identifier (`kid`), or `""`.
+    @returns    The key.
+    @throws JwtException  If `der` is not an RSA or EC private key on a supported curve.
+    @since 1.0
+    #/
+    static fn from_private_der(der : array<uint8>, kid : string) -> Jwk {
+        var parts : __KeyParts = __read_pkcs8(der)
+        var key : Jwk = Jwk()
+        key._kty = parts.kty
+        key._crv = parts.crv
+        key._kid = kid
+        key._private = der
+        try {
+            key._public = crypto.pkey.public_key_of(der)
+        } catch (e: root.Exception) {
+            throw JwtException("malformed private key")
+        }
+        return key
+    }
+
+    /#
+    An Ed25519 private key from its 32 raw bytes, as `crypto.sign` gives it.
+    @param private_key  The 32-byte private key.
+    @param kid          The key's identifier (`kid`), or `""`.
+    @returns            The key, with its public half.
+    @throws JwtException  If the key is not 32 bytes.
+    @since 1.0
+    #/
+    static fn from_ed25519(private_key : array<uint8>, kid : string) -> Jwk {
+        if private_key.len() != 32 {
+            throw JwtException("an Ed25519 key is 32 bytes")
+        }
+        var key : Jwk = Jwk()
+        key._kty = "OKP"
+        key._crv = "Ed25519"
+        key._kid = kid
+        key._private = private_key
+        key._public = crypto.sign.ed25519_public_key(private_key)
+        return key
+    }
+
+    /#
+    An Ed25519 public key from its 32 raw bytes, as `crypto.sign` gives it.
+    @param public_key  The 32-byte public key.
+    @param kid         The key's identifier (`kid`), or `""`.
+    @returns           The key.
+    @throws JwtException  If the key is not 32 bytes.
+    @since 1.0
+    #/
+    static fn from_ed25519_public(public_key : array<uint8>, kid : string) -> Jwk {
+        if public_key.len() != 32 {
+            throw JwtException("an Ed25519 key is 32 bytes")
+        }
+        var key : Jwk = Jwk()
+        key._kty = "OKP"
+        key._crv = "Ed25519"
+        key._kid = kid
+        key._public = public_key
+        return key
+    }
+
+    /#
+    An HMAC secret (`oct`). Its length is checked when it signs or verifies:
+    at least 32 bytes for `HS256`, 64 for `HS512`.
+    @param secret  The secret bytes; `crypto.random_bytes(32)` makes a good one.
+    @param kid     The key's identifier (`kid`), or `""`.
+    @returns       The key.
+    @throws JwtException  If the secret is empty.
+    @since 1.0
+    #/
+    static fn from_secret(secret : array<uint8>, kid : string) -> Jwk {
+        if secret.len() == 0 {
+            throw JwtException("an empty secret")
+        }
+        var key : Jwk = Jwk()
+        key._kty = "oct"
+        key._kid = kid
+        key._private = secret
+        return key
+    }
+
+    /#
+    A key from its JSON form (one member of a JWK set's `keys`).
+    @param value  The JSON object.
+    @returns      The key, private when the object has its private members.
+    @throws JwtException  If a member is missing or malformed, or the key type or
+                          curve is not supported.
+    @since 1.0
+    #/
+    static fn from_json(value : encoding.json.JsonValue) -> Jwk {
+        if not value.is_object() {
+            throw JwtException("a JWK is a JSON object")
+        }
+        var kty : string = __member_string(value, "kty")
+        var key : Jwk = Jwk()
+        key._kty = kty
+        key._kid = __member_string(value, "kid")
+        key._alg = __member_string(value, "alg")
+        key._use = __member_string(value, "use")
+        if kty == "RSA" {
+            var n : array<uint8> = __member_bytes(value, "n")
+            var e : array<uint8> = __member_bytes(value, "e")
+            key._public = __rsa_spki(n, e)
+            if value.has("d") {
+                var parts : array<array<uint8>> = [n, e]
+                var names : array<string> = ["d", "p", "q", "dp", "dq", "qi"]
+                var i : int32 = 0
+                while i < names.len() {
+                    parts.append(__member_bytes(value, names[i]))
+                    i = i + 1
+                }
+                key._private = __rsa_pkcs8(parts)
+            }
+        } else if kty == "EC" {
+            var crv : string = __member_string(value, "crv")
+            _ = __curve_size(crv)
+            key._crv = crv
+            var x : array<uint8> = __member_bytes(value, "x")
+            var y : array<uint8> = __member_bytes(value, "y")
+            key._public = __ec_spki(crv, x, y)
+            if value.has("d") {
+                key._private = __ec_pkcs8(crv, __member_bytes(value, "d"), x, y)
+            }
+        } else if kty == "OKP" {
+            if __member_string(value, "crv") != "Ed25519" {
+                throw JwtException("unsupported curve")
+            }
+            key._crv = "Ed25519"
+            key._public = __member_bytes(value, "x")
+            if key._public.len() != 32 {
+                throw JwtException("an Ed25519 key is 32 bytes")
+            }
+            if value.has("d") {
+                key._private = __member_bytes(value, "d")
+                if key._private.len() != 32 {
+                    throw JwtException("an Ed25519 key is 32 bytes")
+                }
+            }
+        } else if kty == "oct" {
+            key._private = __member_bytes(value, "k")
+            if key._private.len() == 0 {
+                throw JwtException("an empty secret")
+            }
+        } else {
+            throw JwtException("unsupported key type")
+        }
+        return key
+    }
+
+    /#
+    A key from its JSON text.
+    @param json  The JSON object, as text.
+    @returns     The key.
+    @throws JwtException  If the text is not a supported JWK.
+    @since 1.0
+    #/
+    static fn parse(json : string) -> Jwk {
+        return Jwk.from_json(__parse_object(__utf8(json), "JWK"))
+    }
+
+    /# The key type: `"RSA"`, `"EC"`, `"OKP"` or `"oct"`. @returns The type. #/
+    fn kty() -> string {
+        return self._kty
+    }
+
+    /# The curve of an EC or OKP key (`"P-256"`, `"Ed25519"`…), else `""`. @returns The curve. #/
+    fn curve() -> string {
+        return self._crv
+    }
+
+    /# The key's identifier (`kid`), or `""`. @returns The identifier. #/
+    fn kid() -> string {
+        return self._kid
+    }
+
+    /# The algorithm the key is restricted to (`alg`), or `""`. @returns The algorithm's name. #/
+    fn algorithm() -> string {
+        return self._alg
+    }
+
+    /# The key's intended use (`use`: `"sig"`, `"enc"`), or `""`. @returns The use. #/
+    fn key_use() -> string {
+        return self._use
+    }
+
+    /#
+    Restricts the key to one algorithm (its `alg` member); a key restricted so
+    neither signs nor verifies with another.
+    @param alg  The algorithm.
+    #/
+    fn restrict_to(alg : enum JwsAlgorithm) var {
+        self._alg = algorithm_name(alg)
+    }
+
+    /#
+    Sets the key's intended use (its `use` member).
+    @param key_use  `"sig"` or `"enc"`.
+    #/
+    fn set_use(key_use : string) var {
+        self._use = key_use
+    }
+
+    /# Whether the key holds its private part (an `oct` secret always does). @returns `true` if it does. #/
+    fn is_private() -> bool {
+        return self._private.len() > 0
+    }
+
+    /#
+    The public key as `crypto.pkey` takes it: SubjectPublicKeyInfo DER.
+    @returns  The DER.
+    @throws JwtException  If the key is not an RSA or EC key.
+    #/
+    fn public_der() -> array<uint8> {
+        if self._kty != "RSA" and self._kty != "EC" {
+            throw JwtException("only an RSA or EC key has a DER form")
+        }
+        return self._public
+    }
+
+    /#
+    The private key as `crypto.pkey` takes it: PKCS#8 DER.
+    @returns  The DER.
+    @throws JwtException  If the key is not a private RSA or EC key.
+    #/
+    fn private_der() -> array<uint8> {
+        if (self._kty != "RSA" and self._kty != "EC") or self._private.len() == 0 {
+            throw JwtException("not a private RSA or EC key")
+        }
+        return self._private
+    }
+
+    // The public members in the order of RFC 7638, as (name, base64url) pairs.
+    fn __public_members() -> array<string> {
+        var out : array<string> = []
+        if self._kty == "RSA" {
+            var parts : __KeyParts = __read_spki(self._public)
+            out.append("e")
+            out.append(__b64(parts.numbers[1]))
+            out.append("n")
+            out.append(__b64(parts.numbers[0]))
+        } else if self._kty == "EC" {
+            var parts : __KeyParts = __read_spki(self._public)
+            out.append("x")
+            out.append(__b64(parts.numbers[0]))
+            out.append("y")
+            out.append(__b64(parts.numbers[1]))
+        } else if self._kty == "OKP" {
+            out.append("x")
+            out.append(__b64(self._public))
+        }
+        return out
+    }
+
+    /#
+    The key as a JSON object. A private key's private members are written only
+    when `include_private` is `true`; an `oct` key's secret `k` is private.
+    @param include_private  Whether to write the private members.
+    @returns                The JSON object.
+    #/
+    fn to_json(include_private : bool) -> encoding.json.JsonValue {
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        out.set("kty", encoding.json.json_string(self._kty))
+        if self._kid.len() > 0 {
+            out.set("kid", encoding.json.json_string(self._kid))
+        }
+        if self._use.len() > 0 {
+            out.set("use", encoding.json.json_string(self._use))
+        }
+        if self._alg.len() > 0 {
+            out.set("alg", encoding.json.json_string(self._alg))
+        }
+        if self._crv.len() > 0 {
+            out.set("crv", encoding.json.json_string(self._crv))
+        }
+        if self._kty == "RSA" {
+            var pub : __KeyParts = __read_spki(self._public)
+            out.set("n", encoding.json.json_string(__b64(pub.numbers[0])))
+            out.set("e", encoding.json.json_string(__b64(pub.numbers[1])))
+            if include_private and self._private.len() > 0 {
+                var priv : __KeyParts = __read_pkcs8(self._private)
+                var names : array<string> = ["d", "p", "q", "dp", "dq", "qi"]
+                var i : int32 = 0
+                while i < names.len() {
+                    out.set(names[i], encoding.json.json_string(__b64(priv.numbers[i + 2])))
+                    i = i + 1
+                }
+            }
+        } else if self._kty == "EC" {
+            var pub : __KeyParts = __read_spki(self._public)
+            out.set("x", encoding.json.json_string(__b64(pub.numbers[0])))
+            out.set("y", encoding.json.json_string(__b64(pub.numbers[1])))
+            if include_private and self._private.len() > 0 {
+                var priv : __KeyParts = __read_pkcs8(self._private)
+                out.set("d", encoding.json.json_string(__b64(priv.numbers[2])))
+            }
+        } else if self._kty == "OKP" {
+            out.set("x", encoding.json.json_string(__b64(self._public)))
+            if include_private and self._private.len() > 0 {
+                out.set("d", encoding.json.json_string(__b64(self._private)))
+            }
+        } else if include_private {
+            out.set("k", encoding.json.json_string(__b64(self._private)))
+        }
+        return out
+    }
+
+    /#
+    The key's thumbprint (RFC 7638): base64url of the SHA-256 of its required
+    members. The same key gives the same thumbprint whatever its `kid`; a
+    common choice of `kid`.
+    @returns  The thumbprint, 43 characters.
+    #/
+    fn thumbprint() -> string {
+        var members : array<string> = []
+        if self._kty == "EC" {
+            members.append("crv")
+            members.append(self._crv)
+            members.append("kty")
+            members.append(self._kty)
+            var pub : array<string> = self.__public_members()
+            members.extend(pub)
+        } else if self._kty == "OKP" {
+            members.append("crv")
+            members.append(self._crv)
+            members.append("kty")
+            members.append(self._kty)
+            members.extend(self.__public_members())
+        } else if self._kty == "RSA" {
+            var pub : array<string> = self.__public_members()
+            members.append(pub[0])
+            members.append(pub[1])
+            members.append("kty")
+            members.append(self._kty)
+            members.append(pub[2])
+            members.append(pub[3])
+        } else {
+            members.append("k")
+            members.append(__b64(self._private))
+            members.append("kty")
+            members.append(self._kty)
+        }
+        var json : string = "{{"
+        var i : int32 = 0
+        while i < members.len() {
+            if i > 0 {
+                json = json + ","
+            }
+            json = json + "\"" + members[i] + "\":\"" + members[i + 1] + "\""
+            i = i + 2
+        }
+        json = json + "}}"
+        return __b64(crypto.sha256(__utf8(json)))
+    }
+
+    // The raw private part: an HMAC secret or an Ed25519 private key.
+    fn __secret() -> array<uint8> {
+        return self._private
+    }
+
+    // The raw public part of an Ed25519 key.
+    fn __public_raw() -> array<uint8> {
+        return self._public
+    }
+
+    // Whether this key can sign or verify with `alg`: its type, its curve and
+    // its `alg` must suit it.
+    fn __suits(alg : enum JwsAlgorithm) -> bool {
+        if self._kty != __kty_of(alg) {
+            return false
+        }
+        if (self._kty == "EC" or self._kty == "OKP") and self._crv != __crv_of(alg) {
+            return false
+        }
+        if self._alg.len() > 0 and self._alg != algorithm_name(alg) {
+            return false
+        }
+        return true
+    }
+}
+
+/#
+A JSON Web Key set (RFC 7517 §5): the keys a verifier trusts, such as an
+issuer publishes at its `jwks_uri`.
+@since 1.0
+#/
+export class JwkSet {
+    private var _keys : array<Jwk>
+
+    /# Builds an empty set. #/
+    fn init() {
+        self._keys = []
+    }
+
+    /#
+    A set from its JSON object (`{"keys": [...]}`). Keys of a type or curve this
+    module does not support, or malformed, are left out, as RFC 7517 asks: one
+    key the module cannot read does not hide the others.
+    @param value  The JSON object.
+    @returns      The set.
+    @throws JwtException  If the object has no `keys` array.
+    @since 1.0
+    #/
+    static fn from_json(value : encoding.json.JsonValue) -> JwkSet {
+        if not value.is_object() or not value.has("keys") or not value["keys"].is_array() {
+            throw JwtException("a JWK set has a 'keys' array")
+        }
+        var set : JwkSet = JwkSet()
+        var keys : encoding.json.JsonValue = value["keys"]
+        var i : int32 = 0
+        while i < keys.len() {
+            try {
+                set._keys.append(Jwk.from_json(keys[i]))
+            } catch (e: JwtException) {
+            }
+            i = i + 1
+        }
+        return set
+    }
+
+    /#
+    A set from its JSON text.
+    @param json  The JSON text.
+    @returns     The set.
+    @throws JwtException  If the text is not a JWK set.
+    @since 1.0
+    #/
+    static fn parse(json : string) -> JwkSet {
+        return JwkSet.from_json(__parse_object(__utf8(json), "JWK set"))
+    }
+
+    /# Adds a key. @param key  The key. #/
+    fn add(key : Jwk) var {
+        self._keys.append(key)
+    }
+
+    /# The number of keys. @returns The number. #/
+    fn len() -> int32 {
+        return self._keys.len()
+    }
+
+    /# The keys, in order. @returns The keys. #/
+    fn keys() -> array<Jwk> {
+        return self._keys
+    }
+
+    /#
+    The keys with this identifier.
+    @param kid  The identifier.
+    @returns    The keys whose `kid` is `kid` (none, one, or several of different types).
+    #/
+    fn find(kid : string) -> array<Jwk> {
+        var out : array<Jwk> = []
+        var i : int32 = 0
+        while i < self._keys.len() {
+            if self._keys[i].kid() == kid {
+                out.append(self._keys[i])
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /#
+    The set as a JSON object, `{"keys": [...]}`.
+    @param include_private  Whether to write the keys' private members; a
+                            published set has none.
+    @returns                The JSON object.
+    #/
+    fn to_json(include_private : bool) -> encoding.json.JsonValue {
+        var list : encoding.json.JsonValue = encoding.json.json_array()
+        var i : int32 = 0
+        while i < self._keys.len() {
+            list.push(self._keys[i].to_json(include_private))
+            i = i + 1
+        }
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        out.set("keys", list)
+        return out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JWS, compact form
+// ---------------------------------------------------------------------------
+
+/#
+A verified JWS: its protected header and its payload.
+@since 1.0
+#/
+export class Jws {
+    private var _header : encoding.json.JsonValue
+    private var _payload : array<uint8>
+    private var _alg : enum JwsAlgorithm
+
+    /# Builds an empty JWS. `verify` makes them. #/
+    fn init() {
+        self._header = encoding.json.json_object()
+        self._payload = []
+        self._alg = JwsAlgorithm.HS256
+    }
+
+    /# The protected header, a JSON object. @returns The header. #/
+    fn header() -> encoding.json.JsonValue {
+        return self._header
+    }
+
+    /# The payload's bytes. @returns The payload. #/
+    fn payload() -> array<uint8> {
+        return self._payload
+    }
+
+    /#
+    The payload decoded as UTF-8 text.
+    @returns  The text.
+    @throws JwtException  If the payload is not UTF-8.
+    #/
+    fn payload_text() -> string {
+        try {
+            return self._payload.from_utf8()
+        } catch (e: root.Exception) {
+            throw JwtException("the payload is not UTF-8 text")
+        }
+    }
+
+    /# The algorithm it was signed with. @returns The algorithm. #/
+    fn algorithm() -> enum JwsAlgorithm {
+        return self._alg
+    }
+
+    /# The `kid` of its header, or `""`. @returns The key identifier. #/
+    fn key_id() -> string {
+        return __member_string(self._header, "kid")
+    }
+
+    // Sets what `verify` found.
+    fn __fill(header : encoding.json.JsonValue, payload : array<uint8>, alg : enum JwsAlgorithm) var {
+        self._header = header
+        self._payload = payload
+        self._alg = alg
+    }
+}
+
+fn __check_secret(key : Jwk, alg : enum JwsAlgorithm, secret : array<uint8>) {
+    var least : int32 = 32
+    if alg == JwsAlgorithm.HS512 {
+        least = 64
+    }
+    if secret.len() < least {
+        throw JwtException("the HMAC secret is shorter than its hash")
+    }
+}
+
+fn __check_rsa_size(der : array<uint8>) {
+    var bits : int32 = 0
+    try {
+        bits = crypto.pkey.key_bits(der)
+    } catch (e: root.Exception) {
+        throw JwtException("malformed RSA key")
+    }
+    if bits < 2048 {
+        throw JwtException("an RSA key under 2048 bits")
+    }
+}
+
+// The signature of `input` with `key` under `alg`, in its JWS form.
+fn __signature(key : Jwk, alg : enum JwsAlgorithm, input : array<uint8>) -> array<uint8> {
+    if not key.__suits(alg) {
+        throw JwtException("the key does not suit " + algorithm_name(alg))
+    }
+    if not key.is_private() {
+        throw JwtException("signing needs a private key")
+    }
+    var kty : string = key.kty()
+    if kty == "oct" {
+        var secret : array<uint8> = key.__secret()
+        __check_secret(key, alg, secret)
+        if alg == JwsAlgorithm.HS512 {
+            return crypto.hmac_sha512(secret, input)
+        }
+        return crypto.hmac_sha256(secret, input)
+    }
+    if kty == "OKP" {
+        return crypto.sign.ed25519_sign(key.__secret(), input)
+    }
+    var der : array<uint8> = key.private_der()
+    if kty == "RSA" {
+        __check_rsa_size(key.public_der())
+        var scheme : enum crypto.pkey.RsaScheme = crypto.pkey.RsaScheme.PKCS1_V15
+        if __is_pss(alg) {
+            scheme = crypto.pkey.RsaScheme.PSS
+        }
+        return crypto.pkey.rsa_sign(der, input, __pkey_hash(alg), scheme)
+    }
+    var sig : array<uint8> = crypto.pkey.ecdsa_sign(der, input, __pkey_hash(alg))
+    return __ecdsa_to_jws(sig, __curve_size(key.curve()))
+}
+
+// Whether `signature` is `key`'s signature of `input` under `alg`.
+fn __verifies(key : Jwk, alg : enum JwsAlgorithm, input : array<uint8>, signature : array<uint8>) -> bool {
+    var kty : string = key.kty()
+    if kty == "oct" {
+        var secret : array<uint8> = key.__secret()
+        __check_secret(key, alg, secret)
+        var expected : array<uint8> = crypto.hmac_sha256(secret, input)
+        if alg == JwsAlgorithm.HS512 {
+            expected = crypto.hmac_sha512(secret, input)
+        }
+        return crypto.constant_time_equals(expected, signature)
+    }
+    if kty == "OKP" {
+        if signature.len() != 64 {
+            return false
+        }
+        return crypto.sign.ed25519_verify(key.__public_raw(), input, signature)
+    }
+    var der : array<uint8> = key.public_der()
+    if kty == "RSA" {
+        __check_rsa_size(der)
+        var scheme : enum crypto.pkey.RsaScheme = crypto.pkey.RsaScheme.PKCS1_V15
+        if __is_pss(alg) {
+            scheme = crypto.pkey.RsaScheme.PSS
+        }
+        try {
+            return crypto.pkey.rsa_verify(der, input, signature, __pkey_hash(alg), scheme)
+        } catch (e: root.Exception) {
+            return false
+        }
+    }
+    if signature.len() != 2 * __curve_size(key.curve()) {
+        return false
+    }
+    try {
+        return crypto.pkey.ecdsa_verify(der, input, __ecdsa_to_der(signature), __pkey_hash(alg))
+    } catch (e: root.Exception) {
+        return false
+    }
+}
+
+/#
+Signs `payload` with `key` and gives the JWS in its compact form,
+`header.payload.signature`. The header holds `alg`, and `kid` when the key has one.
+@param payload  The bytes to sign.
+@param key      A private key (or a secret) that suits `alg`.
+@param alg      The algorithm.
+@returns        The compact JWS.
+@throws JwtException  If the key does not suit `alg`, is not private, or is too weak.
+@since 1.0
+#/
+export fn sign(payload : array<uint8>, key : Jwk, alg : enum JwsAlgorithm) -> string {
+    return sign_with_header(payload, key, alg, encoding.json.json_object())
+}
+
+/#
+Like `sign`, with more header members (`typ`, `cty`, or your own). `alg` is
+always the algorithm given; `kid` is the key's unless `header` has one.
+@param payload  The bytes to sign.
+@param key      A private key (or a secret) that suits `alg`.
+@param alg      The algorithm.
+@param header   A JSON object of the other header members.
+@returns        The compact JWS.
+@throws JwtException  If the key does not suit `alg`, is not private, or is too
+                      weak, or `header` is not an object.
+@since 1.0
+#/
+export fn sign_with_header(payload : array<uint8>, key : Jwk, alg : enum JwsAlgorithm,
+                           header : encoding.json.JsonValue) -> string {
+    if not header.is_object() {
+        throw JwtException("a JWS header is a JSON object")
+    }
+    var full : encoding.json.JsonValue = encoding.json.json_object()
+    full.set("alg", encoding.json.json_string(algorithm_name(alg)))
+    var names : array<string> = header.keys()
+    var i : int32 = 0
+    while i < names.len() {
+        if names[i] != "alg" {
+            full.set(names[i], header[names[i]])
+        }
+        i = i + 1
+    }
+    if not full.has("kid") and key.kid().len() > 0 {
+        full.set("kid", encoding.json.json_string(key.kid()))
+    }
+    var input : string = __b64(__utf8(encoding.json.stringify(full))) + "." + __b64(payload)
+    return input + "." + __b64(__signature(key, alg, input.bytes()))
+}
+
+/#
+Verifies a compact JWS against the caller's keys. The key is chosen by the
+header's `kid` when it has one, else every key that suits the algorithm is tried.
+@param token    The compact JWS.
+@param keys     The trusted keys.
+@param allowed  The algorithms the caller accepts; one of them must be the header's.
+@returns        The verified JWS.
+@throws JwtException  If the token is malformed, its algorithm is not allowed,
+                      no key suits it, its `crit` header lists anything, or the
+                      signature does not verify.
+@since 1.0
+#/
+export fn verify(token : string, keys : JwkSet, allowed : array<enum JwsAlgorithm>) -> Jws {
+    var parts : array<string> = token.split(".")
+    if parts.len() != 3 {
+        throw JwtException("a compact JWS has three parts")
+    }
+    var header : encoding.json.JsonValue = __parse_object(__unb64(parts[0], "JWS header"), "JWS header")
+    if not header.has("alg") or not header["alg"].is_string() {
+        throw JwtException("the JWS header has no algorithm")
+    }
+    var alg : enum JwsAlgorithm = algorithm_from_name(header["alg"].as_string())
+    if not allowed.contains(alg) {
+        throw JwtException("algorithm " + algorithm_name(alg) + " not accepted")
+    }
+    if header.has("crit") {
+        throw JwtException("a critical header extension is not supported")
+    }
+    var payload : array<uint8> = __unb64(parts[1], "JWS payload")
+    var signature : array<uint8> = __unb64(parts[2], "JWS signature")
+    var candidates : array<Jwk> = keys.keys()
+    var kid : string = __member_string(header, "kid")
+    if kid.len() > 0 {
+        candidates = keys.find(kid)
+    }
+    var input : array<uint8> = (parts[0] + "." + parts[1]).bytes()
+    var tried : int32 = 0
+    var i : int32 = 0
+    while i < candidates.len() {
+        if candidates[i].__suits(alg) {
+            tried = tried + 1
+            if __verifies(candidates[i], alg, input, signature) {
+                var jws : Jws = Jws()
+                jws.__fill(header, payload, alg)
+                return jws
+            }
+        }
+        i = i + 1
+    }
+    if tried == 0 {
+        throw JwtException("no key for this token")
+    }
+    throw JwtException("the signature does not verify")
+}
+
+// ---------------------------------------------------------------------------
+// JWT
+// ---------------------------------------------------------------------------
+
+/#
+What a JWT must satisfy besides its signature. The issuer, the audience and
+the accepted algorithms are required; the clock tolerance is 60 seconds.
+@since 1.0
+#/
+export class JwtRules {
+    private var _issuer : string
+    private var _audience : string
+    private var _algorithms : array<enum JwsAlgorithm>
+    private var _leeway : int64
+    private var _claims : array<string>
+    private var _type : string
+    private var _now : int64
+
+    /#
+    The rules for tokens of one issuer, meant for one audience.
+    @param issuer      The expected `iss`.
+    @param audience    A value `aud` must hold.
+    @param algorithms  The accepted algorithms.
+    @throws JwtException  If `issuer` or `audience` is empty, or no algorithm is given.
+    #/
+    fn init(issuer : string, audience : string, algorithms : array<enum JwsAlgorithm>) {
+        if issuer.len() == 0 or audience.len() == 0 {
+            throw JwtException("a JWT rule needs an issuer and an audience")
+        }
+        if algorithms.len() == 0 {
+            throw JwtException("a JWT rule needs at least one algorithm")
+        }
+        self._issuer = issuer
+        self._audience = audience
+        self._algorithms = algorithms
+        self._leeway = 60
+        self._claims = []
+        self._type = ""
+        self._now = 0
+    }
+
+    /#
+    Sets the clock tolerance applied to `exp`, `nbf` and `iat`.
+    @param seconds  The tolerance, in seconds (0 or more).
+    #/
+    fn set_leeway(seconds : int64) var {
+        self._leeway = seconds.max(0)
+    }
+
+    /#
+    Requires a claim to be present (as `sub`, or one of your own).
+    @param name  The claim's name.
+    #/
+    fn require_claim(name : string) var {
+        self._claims.append(name)
+    }
+
+    /#
+    Requires the header's `typ`, compared without case and with or without
+    `application/`: `"at+jwt"` for the access tokens of RFC 9068.
+    @param typ  The type.
+    #/
+    fn require_type(typ : string) var {
+        self._type = typ.lower()
+    }
+
+    /#
+    Checks the times against a fixed instant instead of the clock: for tests,
+    and for replaying a token as it was at a given time.
+    @param unix_seconds  The instant, in seconds since the Unix epoch; 0 uses the clock.
+    #/
+    fn set_time(unix_seconds : int64) var {
+        self._now = unix_seconds
+    }
+
+    // The accepted algorithms.
+    fn __algorithms() -> array<enum JwsAlgorithm> {
+        return self._algorithms
+    }
+
+    // Checks a verified token's claims and header against these rules.
+    fn __check(header : encoding.json.JsonValue, claims : encoding.json.JsonValue) {
+        var now : int64 = self._now
+        if now == 0 {
+            now = __clock_seconds()
+        }
+        if not claims.has("exp") {
+            throw JwtException("claim 'exp' missing")
+        }
+        if now > __numeric_date(claims, "exp") + self._leeway {
+            throw JwtException("the token has expired")
+        }
+        if claims.has("nbf") and now + self._leeway < __numeric_date(claims, "nbf") {
+            throw JwtException("the token is not valid yet")
+        }
+        if claims.has("iat") and now + self._leeway < __numeric_date(claims, "iat") {
+            throw JwtException("the token is issued in the future")
+        }
+        if __member_string(claims, "iss") != self._issuer {
+            throw JwtException("unexpected issuer")
+        }
+        if not __audiences(claims).contains(self._audience) {
+            throw JwtException("unexpected audience")
+        }
+        var i : int32 = 0
+        while i < self._claims.len() {
+            if not claims.has(self._claims[i]) {
+                throw JwtException("claim '" + self._claims[i] + "' missing")
+            }
+            i = i + 1
+        }
+        if self._type.len() > 0 {
+            var typ : string = __member_string(header, "typ").lower()
+            if typ != self._type and typ != "application/" + self._type {
+                throw JwtException("unexpected token type")
+            }
+        }
+    }
+}
+
+/#
+A verified JWT: its header and its claims (RFC 7519 §4).
+@since 1.0
+#/
+export class Jwt {
+    private var _header : encoding.json.JsonValue
+    private var _claims : encoding.json.JsonValue
+    private var _alg : enum JwsAlgorithm
+
+    /# Builds an empty JWT. `decode_and_verify` makes them. #/
+    fn init() {
+        self._header = encoding.json.json_object()
+        self._claims = encoding.json.json_object()
+        self._alg = JwsAlgorithm.HS256
+    }
+
+    /# The claims, a JSON object. @returns The claims. #/
+    fn claims() -> encoding.json.JsonValue {
+        return self._claims
+    }
+
+    /# The protected header, a JSON object. @returns The header. #/
+    fn header() -> encoding.json.JsonValue {
+        return self._header
+    }
+
+    /# The algorithm it was signed with. @returns The algorithm. #/
+    fn algorithm() -> enum JwsAlgorithm {
+        return self._alg
+    }
+
+    /# The `kid` of its header, or `""`. @returns The key identifier. #/
+    fn key_id() -> string {
+        return __member_string(self._header, "kid")
+    }
+
+    /# The subject (`sub`), or `""`. @returns The subject. #/
+    fn subject() -> string {
+        return __member_string(self._claims, "sub")
+    }
+
+    /# The issuer (`iss`). @returns The issuer. #/
+    fn issuer() -> string {
+        return __member_string(self._claims, "iss")
+    }
+
+    /# The token's identifier (`jti`), or `""`. @returns The identifier. #/
+    fn token_id() -> string {
+        return __member_string(self._claims, "jti")
+    }
+
+    /# The audiences (`aud`, a string or an array). @returns The audiences. #/
+    fn audiences() -> array<string> {
+        return __audiences(self._claims)
+    }
+
+    /# The expiry (`exp`), in seconds since the Unix epoch. @returns The time. #/
+    fn expires_at() -> int64 {
+        return __numeric_date(self._claims, "exp")
+    }
+
+    /# When it was issued (`iat`), in seconds since the Unix epoch, or 0. @returns The time. #/
+    fn issued_at() -> int64 {
+        if not self._claims.has("iat") {
+            return 0
+        }
+        return __numeric_date(self._claims, "iat")
+    }
+
+    /# When it becomes valid (`nbf`), in seconds since the Unix epoch, or 0. @returns The time. #/
+    fn not_before() -> int64 {
+        if not self._claims.has("nbf") {
+            return 0
+        }
+        return __numeric_date(self._claims, "nbf")
+    }
+
+    /#
+    The scopes it grants: the space-separated `scope` claim (RFC 8693), or the
+    `scp` claim (a string or an array) some issuers write instead.
+    @returns  The scopes, none when neither claim is present.
+    #/
+    fn scopes() -> array<string> {
+        var out : array<string> = []
+        var name : string = "scope"
+        if not self._claims.has("scope") {
+            name = "scp"
+        }
+        if not self._claims.has(name) {
+            return out
+        }
+        var value : encoding.json.JsonValue = self._claims[name]
+        if value.is_string() {
+            var words : array<string> = value.as_string().split(" ")
+            var i : int32 = 0
+            while i < words.len() {
+                if words[i].len() > 0 {
+                    out.append(words[i])
+                }
+                i = i + 1
+            }
+        } else if value.is_array() {
+            var i : int32 = 0
+            while i < value.len() {
+                if value[i].is_string() {
+                    out.append(value[i].as_string())
+                }
+                i = i + 1
+            }
+        }
+        return out
+    }
+
+    /#
+    Whether it grants a scope.
+    @param scope  The scope.
+    @returns      `true` if `scopes()` holds it.
+    #/
+    fn has_scope(scope : string) -> bool {
+        return self.scopes().contains(scope)
+    }
+
+    // Sets what `decode_and_verify` found.
+    fn __fill(header : encoding.json.JsonValue, claims : encoding.json.JsonValue, alg : enum JwsAlgorithm) var {
+        self._header = header
+        self._claims = claims
+        self._alg = alg
+    }
+}
+
+fn __audiences(claims : encoding.json.JsonValue) -> array<string> {
+    var out : array<string> = []
+    if not claims.has("aud") {
+        return out
+    }
+    var aud : encoding.json.JsonValue = claims["aud"]
+    if aud.is_string() {
+        out.append(aud.as_string())
+    } else if aud.is_array() {
+        var i : int32 = 0
+        while i < aud.len() {
+            if aud[i].is_string() {
+                out.append(aud[i].as_string())
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// A NumericDate claim (seconds, possibly with a fraction), truncated.
+fn __numeric_date(claims : encoding.json.JsonValue, name : string) -> int64 {
+    if not claims.has(name) {
+        throw JwtException("claim '" + name + "' missing")
+    }
+    var value : encoding.json.JsonValue = claims[name]
+    if value.is_int() {
+        return value.as_int()
+    }
+    if value.is_float() {
+        return cast<int64>(value.as_float())
+    }
+    throw JwtException("claim '" + name + "' is not a time")
+}
+
+fn __clock_seconds() -> int64 {
+    return time.now().since_epoch().as_nanos() / 1_000_000_000
+}
+
+/#
+Signs a set of claims as a JWT (`typ: JWT`), in the compact form.
+@param claims  The claims, a JSON object; set `iss`, `aud`, `exp` and `sub` as
+               the verifier expects them.
+@param key     A private key (or a secret) that suits `alg`.
+@param alg     The algorithm.
+@returns       The token.
+@throws JwtException  If `claims` is not an object, or the key does not suit `alg`.
+@since 1.0
+#/
+export fn encode(claims : encoding.json.JsonValue, key : Jwk, alg : enum JwsAlgorithm) -> string {
+    if not claims.is_object() {
+        throw JwtException("JWT claims are a JSON object")
+    }
+    var header : encoding.json.JsonValue = encoding.json.json_object()
+    header.set("typ", encoding.json.json_string("JWT"))
+    return sign_with_header(__utf8(encoding.json.stringify(claims)), key, alg, header)
+}
+
+/#
+Verifies a JWT's signature, then its claims against `rules`.
+@param token  The token.
+@param keys   The trusted keys.
+@param rules  The issuer, audience, algorithms and other checks.
+@returns      The verified JWT.
+@throws JwtException  If the signature does not verify (see `verify`), or a
+                      claim fails its check: `exp` missing or past, `nbf` or
+                      `iat` in the future, `iss` or `aud` not the expected one,
+                      a required claim or type missing.
+@since 1.0
+#/
+export fn decode_and_verify(token : string, keys : JwkSet, rules : JwtRules) -> Jwt {
+    var jws : Jws = verify(token, keys, rules.__algorithms())
+    var claims : encoding.json.JsonValue = __parse_object(jws.payload(), "JWT claims")
+    rules.__check(jws.header(), claims)
+    var jwt : Jwt = Jwt()
+    jwt.__fill(jws.header(), claims, jws.algorithm())
+    return jwt
+}
+
+/#
+The claims of a JWT, **without verifying anything**: for debugging and logs
+only, never to decide what a caller may do.
+@param token  The token.
+@returns      Its claims, a JSON object.
+@throws JwtException  If the token is malformed.
+@since 1.0
+#/
+export fn decode_unverified(token : string) -> encoding.json.JsonValue {
+    var parts : array<string> = token.split(".")
+    if parts.len() != 3 {
+        throw JwtException("a compact JWS has three parts")
+    }
+    return __parse_object(__unb64(parts[1], "JWS payload"), "JWT claims")
+}

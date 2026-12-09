@@ -1,0 +1,302 @@
+/#
+Tests for `kqtc.codegen.object` -- the builder of an object: a small program
+(two functions, a loop, a call, a global, a field, a string, a try) is built, written
+as a `.kqo`, read back, and its words, records and sites are checked.
+#/
+program object_test
+
+import io
+import os
+import test
+import encoding.binary
+import kqtc.format.errors
+import kqtc.format.sections
+import kqtc.format.types
+import kqtc.format.opcode
+import kqtc.format.rtti
+import kqtc.format.object_file
+import kqtc.format.object_relocation
+import kqtc.codegen.operand
+import kqtc.codegen.types
+import kqtc.codegen.object
+
+const T_INT32 : uint32 = 2
+const T_INT64 : uint32 = 3
+const T_STRING : uint32 = 12
+
+fn _op(typed : string) -> uint8 {
+    return cast<uint8>(kqtc.format.opcode.lookup_typed(typed))
+}
+
+fn _word(obj : kqtc.format.object_file.ObjectFile, index : int32) -> uint32 {
+    var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(obj.text, encoding.binary.Endian.LITTLE)
+    r.seek(cast<uint64>(index * 4))
+    return r.get_u32()
+}
+
+/#
+  .data   counter : int64 = 0 ; greeting : string = "hi"
+  .fn sum(n : int64) -> int64        ; acc = 0; i = 0; loop: if i >= n goto done; acc += i; i += 1; goto loop; done: ret acc
+  .fn main()                         ; r0 = sum(10); storeg counter; p = new Point; [p.x] = r0; r3 = "hi"; try { halt r0 } catch { rethrow }
+#/
+fn _build() -> kqtc.codegen.object.ObjectBuilder {
+    var b : kqtc.codegen.object.ObjectBuilder = kqtc.codegen.object.ObjectBuilder(true, 1)
+    b.set_source_file("sum.kqa", "")
+    var point : uint32 = b.types.declare_struct("Point")
+    var names : array<string> = ["x", "y"]
+    var ids : array<uint32> = [T_INT32, T_INT32]
+    b.types.define_struct(point, names, ids)
+    var sum_type : uint32 = b.types.add_function("fn(int64) -> int64", [T_INT64], T_INT64)
+    _ = b.add_data("counter", T_INT64, kqtc.codegen.operand.imm_int(T_INT64, 0), true)
+    var hi : kqtc.format.sections.PoolConstant = kqtc.format.sections.PoolConstant(13)
+    hi.string_value = "hi"
+    _ = b.add_data("greeting", T_STRING, kqtc.codegen.operand.imm(hi), false)
+    b.add_external("io.print", 1)
+    b.add_external("io.lines", 0)
+    b.export_function("sum")
+    b.export_function("main")
+    b.export_type("Point")
+
+    var sum : kqtc.codegen.object.FunctionBuilder = b.function("sum")
+    sum.return_type = T_INT64
+    var n : int32 = cast<int32>(sum.param("n", T_INT64, 1))
+    var acc : int32 = sum.first_local_slot()
+    sum.local("acc", T_INT64, acc, 1)
+    var i : int32 = acc + 1
+    sum.local("i", T_INT64, i, 1)
+    sum.line(3, 1)
+    _ = sum.asbx(_op("LOADI"), acc, 0)
+    _ = sum.asbx(_op("LOADI"), i, 0)
+    sum.label("loop")
+    sum.line(4, 1)
+    _ = sum.jump_cmp(_op("JLEI"), n, i, "done")           // if n <= i goto done
+    _ = sum.abc(_op("ADDL"), acc, acc, i)
+    _ = sum.abk(_op("ADDLK"), i, i, 1)
+    _ = sum.jump(_op("JMP"), 0, "loop")
+    sum.label("done")
+    sum.close_local("i")
+    _ = sum.abc(_op("RET"), acc, 0, 0)
+
+    var main : kqtc.codegen.object.FunctionBuilder = b.function("main")
+    main.line(10, 1)
+    _ = main.asbx(_op("LOADI"), 1, 10)                   // the argument of the call at r0
+    _ = main.call(0, "sum", 1)
+    _ = main.store_global(0, "counter")
+    _ = main.load_global(2, "io.lines")
+    var p : int32 = 2
+    _ = main.abx(_op("NEWOBJ"), p, cast<uint32>(main.k_type(point)))
+    var fx : uint32 = main.field(point, "x", 0, T_INT32)          // the function's block of the fields table
+    _ = main.set_field(p, fx, 0, false)
+    _ = main.get_field(4, p, fx, false)
+    _ = main.abx(_op("LOADK"), 3, cast<uint32>(main.k_string(b.string_constant("hi"))))
+    _ = main.abx(_op("LOADK"), 5, cast<uint32>(main.k_function("sum", sum_type)))
+    _ = main.abx(_op("LOADK"), 6, cast<uint32>(main.k_int(T_INT64, 100000)))
+    _ = main.abx(_op("LOADK"), 6, cast<uint32>(main.k_int(T_INT64, 100000)))      // the same constant twice: one entry
+    _ = main.call_native(7, 42, 2)
+    var t : uint32 = main.try_region("t_start", "t_end", "handler", "", 0)
+    _ = main.abx(_op("TRY"), 0, t)
+    main.label("t_start")
+    _ = main.abc(_op("HALT"), 0, 0, 0)
+    main.label("t_end")
+    _ = main.abc(_op("TRYEND"), 0, 0, 0)
+    main.label("handler")
+    _ = main.abc(_op("RETHROW"), 0, 0, 0)
+    return b
+}
+
+fn test_text_and_records() {
+    var b : kqtc.codegen.object.ObjectBuilder = _build()
+    var obj : kqtc.format.object_file.ObjectFile = b.object_file("sum")
+    test.assert_eq<uint8>(obj.version, kqtc.format.object_file.OBJECT_VERSION)
+    var r : kqtc.format.object_relocation.ObjectRelocation = obj.relocation
+    test.assert_eq<int32>(r.functions.len(), 2)
+    var sum : kqtc.format.rtti.Func = r.functions[0]
+    test.assert_eq<string>(r.pool.get(sum.name_idx), "sum")
+    test.assert_eq<uint32>(sum.start, 0)
+    test.assert_eq<uint32>(sum.end, 7)
+    test.assert_eq<uint8>(sum.frame_size, 3)
+    test.assert_eq<int32>(sum.params.len(), 1)
+    test.assert_eq<uint8>(sum.params[0].slot, 0)
+    test.assert_eq<int32>(sum.locals.len(), 2)
+    test.assert_eq<string>(r.pool.get(sum.locals[1].name_idx), "i")
+    test.assert_eq<uint8>(sum.locals[1].slot, 2)
+    test.assert_eq<uint32>(sum.locals[1].block_start, 0)
+    test.assert_eq<uint32>(sum.locals[1].block_end, 6)      // closed at `done`
+    test.assert_eq<uint32>(sum.locals[0].block_end, 7)      // open until the end
+    // the loop: word 2 `jlei n, i, +3` (to word 6), word 5 `jmp -4` (to word 2)
+    var w2 : uint32 = _word(obj, 2)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_op(w2), _op("JLEI"))
+    test.assert_eq<uint8>(kqtc.format.opcode.word_a(w2), 0)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_b(w2), 2)
+    test.assert_eq<int32>(kqtc.format.opcode.word_k(w2), 3)
+    var w5 : uint32 = _word(obj, 5)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_op(w5), _op("JMP"))
+    test.assert_eq<int32>(kqtc.format.opcode.word_sbx(w5), -4)
+    var main : kqtc.format.rtti.Func = r.functions[1]
+    test.assert_eq<uint32>(main.start, 7)
+    test.assert_eq<uint32>(main.return_type_id, kqtc.codegen.object.NO_RESULT)
+    test.assert_eq<uint8>(main.frame_size, 10)              // calln at r7 with 2 arguments: r9
+    // callk r0, sum: Bx patched with the function index 0
+    var w8 : uint32 = _word(obj, 8)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_op(w8), _op("CALLK"))
+    test.assert_eq<uint32>(kqtc.format.opcode.word_bx(w8), 0)
+    // storeg r0, counter: Bx = the global's index (counter is global 0)
+    var w9 : uint32 = _word(obj, 9)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_op(w9), _op("STOREG"))
+    test.assert_eq<uint32>(kqtc.format.opcode.word_bx(w9), 0)
+    // loadg r2, io.lines: external, Bx left 0
+    test.assert_eq<uint32>(kqtc.format.opcode.word_bx(_word(obj, 10)), 0)
+    // newobj r2, K[0] (the type Point)
+    var w11 : uint32 = _word(obj, 11)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_op(w11), _op("NEWOBJ"))
+    test.assert_eq<uint32>(kqtc.format.opcode.word_bx(w11), 0)
+    // setf r2, F0, r0 ; getf r4, r2, F0
+    var w12 : uint32 = _word(obj, 12)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_op(w12), _op("SETF"))
+    test.assert_eq<uint8>(kqtc.format.opcode.word_b(w12), 0)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_c(w12), 0)
+    var w13 : uint32 = _word(obj, 13)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_op(w13), _op("GETF"))
+    test.assert_eq<uint8>(kqtc.format.opcode.word_a(w13), 4)
+    // the duplicate loadk is a word of its own (17); calln r7, 42 + iAx 2 at 18-19
+    test.assert_eq<uint32>(kqtc.format.opcode.word_bx(_word(obj, 17)), 3)
+    var w18 : uint32 = _word(obj, 18)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_op(w18), _op("CALLN"))
+    test.assert_eq<uint32>(kqtc.format.opcode.word_bx(w18), 42)
+    test.assert_eq<uint32>(kqtc.format.opcode.word_ax(_word(obj, 19)), 2)
+    // K[] of main: type Point (UINT32 0x100), "hi" (POOL), sum (fn type, index 0), 100000 (INT64)
+    test.assert_eq<int32>(main.constants.len(), 4)
+    test.assert_eq<uint32>(main.constants[0].type_id, 6)
+    test.assert_eq<int64>(main.constants[0].int_value, 0x100)
+    test.assert_eq<uint32>(main.constants[1].type_id, 14)
+    test.assert_eq<int64>(main.constants[1].int_value, 0)          // "hi" is the first pool string (offset 0)
+    test.assert_true(main.constants[2].type_id >= 0x100, "a function type")
+    test.assert_eq<int64>(main.constants[2].int_value, 0)          // sum is function 0
+    test.assert_eq<int64>(main.constants[3].int_value, 100000)
+    // the try: words 20 (try) 21 (halt) 22 (try_end) 23 (rethrow)
+    test.assert_eq<int32>(main.tries.len(), 1)
+    test.assert_eq<uint32>(main.tries[0].start, 21)
+    test.assert_eq<uint32>(main.tries[0].end, 22)
+    test.assert_eq<uint32>(main.tries[0].handler, 23)
+    test.assert_false(main.tries[0].has_finally(), "no finally")
+    test.assert_eq<uint32>(main.end, 24)
+    test.assert_eq<int32>(obj.text.len(), 24 * 4)
+}
+
+fn test_sites_and_tables() {
+    var b : kqtc.codegen.object.ObjectBuilder = _build()
+    var obj : kqtc.format.object_file.ObjectFile = b.object_file("sum")
+    var r : kqtc.format.object_relocation.ObjectRelocation = obj.relocation
+    // globals: counter (data), greeting (data, a pool string)
+    test.assert_eq<int32>(r.globals.len(), 2)
+    test.assert_eq<string>(r.globals[0].name, "counter")
+    test.assert_true(r.globals[0].exported, "counter exported")
+    test.assert_eq<string>(r.globals[1].name, "greeting")
+    test.assert_eq<uint32>(r.globals[1].type_id, 14)
+    test.assert_eq<int32>(r.global_refs.len(), 1)
+    test.assert_eq<string>(r.global_refs[0].name, "counter")
+    test.assert_true(r.global_refs[0].sites[0].is_text(), "storeg site")
+    test.assert_eq<uint32>(r.global_refs[0].sites[0].index, 9)
+    // function refs: sum from the callk (word 8) and from main's K[2]
+    test.assert_eq<int32>(r.fn_refs.len(), 1)
+    test.assert_eq<string>(r.fn_refs[0].name, "sum")
+    test.assert_eq<int32>(r.fn_refs[0].sites.len(), 2)
+    test.assert_eq<uint32>(r.fn_refs[0].sites[0].index, 8)
+    test.assert_true(r.fn_refs[0].sites[1].is_constant(), "K site")
+    test.assert_eq<uint32>(r.fn_refs[0].sites[1].index, 1)
+    test.assert_eq<uint16>(r.fn_refs[0].sites[1].k, 2)
+    // externals: io.print (fn), io.lines (data); the loadg of io.lines is an external data site
+    test.assert_eq<int32>(r.externals.len(), 2)
+    test.assert_eq<uint8>(r.externals[1].kind, 0)
+    test.assert_eq<int32>(r.external_data_refs.len(), 1)
+    test.assert_eq<string>(r.external_data_refs[0].name, "io.lines")
+    test.assert_eq<uint32>(r.external_data_refs[0].sites[0].index, 10)
+    test.assert_eq<int32>(r.external_fn_refs.len(), 0)
+    // type refs: Point from main's K[0]
+    test.assert_eq<int32>(r.type_refs.len(), 1)
+    test.assert_eq<uint32>(r.type_refs[0].type_id, 0x100)
+    test.assert_true(r.type_refs[0].sites[0].is_constant(), "type in K")
+    test.assert_eq<uint16>(r.type_refs[0].sites[0].k, 0)
+    // fields: no reference (the index is relative to the function's block); main's block starts at 0 and holds x
+    test.assert_eq<int32>(r.field_refs.len(), 0)
+    test.assert_eq<int32>(r.fields.len(), 1)
+    test.assert_eq<uint32>(r.functions[1].field_base, 0)
+    test.assert_eq<uint32>(r.fields[0].owner_type_id, 0x100)
+    test.assert_eq<string>(r.pool.get(r.fields[0].name_idx), "x")
+    // pool refs: main's K[1] and the datum greeting (data offset 8)
+    test.assert_eq<int32>(r.pool_refs.len(), 2)
+    test.assert_true(r.pool_refs[0].is_constant(), "K pool site")
+    test.assert_true(r.pool_refs[1].is_data(), "data pool site")
+    test.assert_eq<uint32>(r.pool_refs[1].index, 8)
+    // exports
+    test.assert_eq<int32>(r.exported_functions.len(), 2)
+    test.assert_eq<uint32>(r.exported_functions[1].offset, 1)
+    test.assert_eq<string>(r.exported_types[0], "Point")
+    test.assert_true(r.types.find(0x100) >= 0, "the type table")
+    // debug: lines in word indexes, variables in slots
+    test.assert_true(obj.has_debug, "debug")
+    test.assert_eq<int32>(obj.debug.lines.len(), 3)
+    test.assert_eq<uint32>(obj.debug.lines[1].bc_offset, 2)
+    test.assert_eq<uint32>(obj.debug.lines[2].bc_offset, 7)
+    test.assert_eq<int32>(obj.debug.scopes.len(), 2)
+    test.assert_eq<int32>(obj.debug.variables.len(), 3)
+    test.assert_eq<uint8>(obj.debug.variables[2].location_kind, 1)
+    test.assert_eq<int32>(obj.debug.variables[2].location, 2)
+    test.assert_eq<uint32>(obj.debug.variables[2].end_offset, 6)
+    // the file round-trips
+    var bytes : array<uint8> = obj.encode()
+    var back : kqtc.format.object_file.ObjectFile = kqtc.format.object_file.ObjectFile.decode(bytes)
+    test.assert_eq<int32>(back.relocation.functions.len(), 2)
+    test.assert_eq<int32>(back.relocation.fn_refs[0].sites.len(), 2)
+    test.assert_eq<int32>(back.text.len(), obj.text.len())
+}
+
+fn _unknown_function() {
+    var b : kqtc.codegen.object.ObjectBuilder = kqtc.codegen.object.ObjectBuilder(false, 1)
+    var f : kqtc.codegen.object.FunctionBuilder = b.function("main")
+    _ = f.call(0, "nowhere", 0)
+    var obj : kqtc.format.object_file.ObjectFile = b.object_file("x")
+}
+
+fn _unplaced_label() {
+    var b : kqtc.codegen.object.ObjectBuilder = kqtc.codegen.object.ObjectBuilder(false, 1)
+    var f : kqtc.codegen.object.FunctionBuilder = b.function("main")
+    _ = f.jump(_op("JMP"), 0, "nowhere")
+    var obj : kqtc.format.object_file.ObjectFile = b.object_file("x")
+}
+
+fn _far_jump() {
+    var b : kqtc.codegen.object.ObjectBuilder = kqtc.codegen.object.ObjectBuilder(false, 1)
+    var f : kqtc.codegen.object.FunctionBuilder = b.function("main")
+    _ = f.jump_cmp(_op("JEQI"), 0, 1, "far")
+    var i : int32 = 0
+    while i < 200 {
+        _ = f.abc(_op("NOP"), 0, 0, 0)
+        i = i + 1
+    }
+    f.label("far")
+    var obj : kqtc.format.object_file.ObjectFile = b.object_file("x")
+}
+
+fn _slot_overflow() {
+    var b : kqtc.codegen.object.ObjectBuilder = kqtc.codegen.object.ObjectBuilder(false, 1)
+    var f : kqtc.codegen.object.FunctionBuilder = b.function("main")
+    f.touch(256)
+}
+
+fn test_errors() {
+    test.assert_throws(_unknown_function)
+    test.assert_throws(_unplaced_label)
+    test.assert_throws(_far_jump)
+    test.assert_throws(_slot_overflow)
+}
+
+fn main() {
+    var suite : test.TestSuite = test.TestSuite("kqtc.codegen.object")
+    suite.add("text_and_records", test_text_and_records)
+    suite.add("sites_and_tables", test_sites_and_tables)
+    suite.add("errors", test_errors)
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add_suite(suite)
+    os.exit(runner.run_and_report())
+}

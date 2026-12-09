@@ -1,0 +1,335 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module kqtc.format.metadata
+
+import encoding.binary
+import encoding.codecs
+import kqtc.format.binary_ext
+import kqtc.format.sections
+
+/#
+Write `m` as a metadata section: its block header (type 1, version 1, the
+sequence id of `m`, and the number of blocks when that id is 0xFF) followed by
+its payload.
+#/
+export fn encode_section(m : Metadata) -> array<uint8> {
+    // Header and payload go to the same writer, the size patched in afterwards:
+    // writing the payload apart and concatenating copies it twice.
+    var e : _Encoder = _Encoder(m)
+    var h : kqtc.format.sections.BlockHeader = kqtc.format.sections.BlockHeader()
+    h.block_type = 1
+    h.sequence_id = m.sequence
+    if m.sequence == 0xFF {
+        h.optional = cast<uint32>(m.block_count())
+    }
+    h.serialize(e.w)
+    e.base = e.w.len()
+    e.blocks()
+    var out : array<uint8> = e.w.bytes()
+    kqtc.format.binary_ext.put_le(out, 4, cast<int64>(out.len() - e.base), 4)
+    return out
+}
+
+/# Write the payload of `m`: each block's records, its terminator and its padding. #/
+export fn encode(m : Metadata) -> array<uint8> {
+    var e : _Encoder = _Encoder(m)
+    e.blocks()
+    return e.w.bytes()
+}
+
+/# The bytes of the value `v` of `m`, as a record writes it (`kqo.md` 5), in lowercase
+   hexadecimal: the canonical text of a default value or of a constant in the compatibility
+   section (`compat.md` 3). #/
+export fn value_hex(m : Metadata, v : int32) -> string {
+    var e : _Encoder = _Encoder(m)
+    e.write_value(v)
+    return encoding.codecs.hex_encode(e.w.bytes()).lower()
+}
+
+/# Writes the records of `m`, mirroring `_Decoder`; the payload starts at `base` in `w`. #/
+class _Encoder {
+    var w : encoding.binary.BinaryWriter
+    var m : Metadata
+    var base : int32
+
+    fn init(m : Metadata) var {
+        self.w = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        self.m = m
+        self.base = 0
+    }
+
+    /# Each block's records, its terminator and its padding (counted from `base`). #/
+    fn blocks() var {
+        var root : int32 = 0
+        var b : int32 = 0
+        while b < self.m.block_ends.len() {
+            while root < self.m.block_ends[b] {
+                self.record(self.m.roots[root])
+                root = root + 1
+            }
+            self.w.put_u16(TAG_TERMINATOR)
+            while (self.w.len() - self.base) % 8 != 0 {
+                self.w.put_u8(0)
+            }
+            b = b + 1
+        }
+    }
+
+    fn text(s : string) var {
+        kqtc.format.binary_ext.write_sized_string(self.w, s)
+    }
+
+    fn flag(b : bool) var {
+        if b {
+            self.w.put_u8(1)
+        } else {
+            self.w.put_u8(0)
+        }
+    }
+
+    // ----- types and values -----
+
+    fn write_type(t : int32) var {
+        var code : uint16 = self.m.type_codes[t]
+        self.w.put_u16(code)
+        if code == EXTERNAL_TYPE_REF {
+            self.text(self.m.type_modules[t])
+            self.text(self.m.type_names[t])
+            return
+        }
+        var count : int32 = self.m.type_counts[t]
+        if code == INSTANCE_TYPE_REF {
+            self.text(self.m.type_modules[t])
+            self.text(self.m.type_names[t])
+            self.w.put_u16(cast<uint16>(count))
+        }
+        if code == CODE_STRING or code == CODE_ARRAY {
+            self.w.put_u32(self.m.type_sizes[t])
+        } else if code == CODE_TUPLE or code == CODE_VARIANT {
+            self.w.put_u16(cast<uint16>(count))
+        } else if code == CODE_FUNCTION {
+            self.w.put_u16(cast<uint16>(count - 1))
+        }
+        var i : int32 = 0
+        while i < count {
+            self.write_type(self.m.type_child(t, i))
+            i = i + 1
+        }
+    }
+
+    fn write_value(v : int32) var {
+        var code : uint16 = self.m.value_codes[v]
+        var bits : uint64 = self.m.value_bits[v]
+        self.w.put_u8(cast<uint8>(code))
+        if code == CODE_INT8 or code == CODE_UINT8 or code == CODE_CHAR or code == CODE_BOOL {
+            self.w.put_u8(cast<uint8>(bits))
+        } else if code == CODE_INT16 or code == CODE_UINT16 or code == CODE_NIL {
+            self.w.put_u16(cast<uint16>(bits))
+        } else if code == CODE_INT32 or code == CODE_UINT32 or code == CODE_FLOAT32 {
+            self.w.put_u32(cast<uint32>(bits))
+        } else if code == CODE_INT64 or code == CODE_UINT64 or code == CODE_FLOAT64 {
+            self.w.put_u64(bits)
+        } else if code == CODE_STRING {
+            self.text(self.m.value_texts[v])
+        } else if code == CODE_TUPLE_OPERAND or code == CODE_LIST {
+            var count : int32 = self.m.value_counts[v]
+            self.w.put_u16(cast<uint16>(count))
+            var i : int32 = 0
+            while i < count {
+                self.write_value(self.m.value_child(v, i))
+                i = i + 1
+            }
+        }
+    }
+
+    // ----- records -----
+
+    fn head(r : int32) var {
+        self.text(self.m.rec_names[r])
+        self.w.put_u16(self.m.rec_ids[r])
+        self.flag(self.m.flag(r, FLAG_EXTERNAL))
+        self.text(self.m.rec_keys[r])
+    }
+
+    fn function(r : int32) var {
+        var tag : uint16 = self.m.rec_tags[r]
+        self.text(self.m.rec_names[r])
+        self.w.put_u16(self.m.rec_ids[r])
+        self.w.put_u16(self.m.rec_natives[r])
+        self.flag(self.m.flag(r, FLAG_EXTERNAL))
+        self.text(self.m.rec_keys[r])
+        if tag == TAG_FUNCTION {
+            self.flag(self.m.flag(r, FLAG_EXTENSION))
+            if self.m.flag(r, FLAG_EXTENSION) {
+                self.write_type(self.m.rec_extension_types[r])
+            }
+        }
+        if tag == TAG_OPERATOR {
+            self.w.put_u16(self.m.rec_symbols[r])
+        }
+        self.write_type(self.m.rec_types[r])
+        var count : int32 = self.m.rec_item_counts[r]
+        self.w.put_u16(cast<uint16>(count))
+        var i : int32 = 0
+        while i < count {
+            var k : int32 = self.m.item(r, i)
+            self.text(self.m.item_names[k])
+            self.write_type(self.m.item_types[k])
+            self.write_value(self.m.item_values[k])
+            self.w.put_u8(self.m.item_flags[k])
+            i = i + 1
+        }
+        self.flag(self.m.flag(r, FLAG_MUT_SELF))
+        self.flag(self.m.flag(r, FLAG_DETERMINISTIC))
+    }
+
+    /#
+    The record `r`: its tag, the length of its content in bytes (`u32`), then
+    its content. The content is written to a writer of its own first, its
+    length known only once written: the writer gives a copy of its bytes,
+    never a place to patch.
+    #/
+    fn record(r : int32) var {
+        self.w.put_u16(self.m.rec_tags[r])
+        var outer : encoding.binary.BinaryWriter = self.w
+        self.w = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        self.content(r)
+        var content : array<uint8> = self.w.bytes()
+        self.w = outer
+        self.w.put_u32(cast<uint32>(content.len()))
+        self.w.put_bytes(content)
+    }
+
+    /# The content of the record `r`, its members' records included. #/
+    fn content(r : int32) var {
+        var tag : uint16 = self.m.rec_tags[r]
+        var count : int32 = self.m.rec_item_counts[r]
+        var members : int32 = self.m.rec_member_counts[r]
+        var i : int32 = 0
+        var k : int32 = 0
+        if tag == TAG_FUNCTION or tag == TAG_CONSTRUCTOR or tag == TAG_OPERATOR {
+            self.function(r)
+        } else if tag == TAG_VAR {
+            self.text(self.m.rec_names[r])
+            self.write_type(self.m.rec_types[r])
+            self.flag(self.m.flag(r, FLAG_MUTABLE))
+            self.flag(self.m.flag(r, FLAG_INITIALIZED))
+        } else if tag == TAG_CONST {
+            self.text(self.m.rec_names[r])
+            self.write_type(self.m.rec_types[r])
+            self.write_value(self.m.rec_values[r])
+        } else if tag == TAG_ALIAS {
+            self.text(self.m.rec_names[r])
+            self.write_type(self.m.rec_types[r])
+        } else if tag == TAG_STRUCT {
+            self.head(r)
+            self.w.put_u16(cast<uint16>(count))
+            while i < count {
+                k = self.m.item(r, i)
+                self.text(self.m.item_names[k])
+                self.write_type(self.m.item_types[k])
+                i = i + 1
+            }
+        } else if tag == TAG_ENUM {
+            self.head(r)
+            self.w.put_u16(cast<uint16>(count))
+            while i < count {
+                k = self.m.item(r, i)
+                self.text(self.m.item_names[k])
+                self.w.put_i32(self.m.item_values[k])
+                i = i + 1
+            }
+        } else if tag == TAG_TYPEDEF {
+            self.head(r)
+            self.write_type(self.m.rec_types[r])
+        } else if tag == TAG_EXTENSION {
+            self.text(self.m.rec_names[r])
+            self.text(self.m.rec_texts[r])
+            self.write_type(self.m.rec_types[r])
+            self.flag(self.m.flag(r, FLAG_IS_FROM))
+            self.w.put_u16(cast<uint16>(members))
+            while i < members {
+                self.record(self.m.member(r, i))
+                i = i + 1
+            }
+            // the interfaces the extension implements
+            self.w.put_u16(cast<uint16>(count))
+            i = 0
+            while i < count {
+                self.write_type(self.m.item_types[self.m.item(r, i)])
+                i = i + 1
+            }
+        } else if tag == TAG_CLASS {
+            self.head(r)
+            self.flag(self.m.flag(r, FLAG_ACTOR))
+            self.flag(self.m.flag(r, FLAG_INTERFACE))
+            self.flag(self.m.flag(r, FLAG_ABSTRACT))
+            self.w.put_u16(cast<uint16>(count))
+            while i < count {
+                // A class reference: an id, a module and a name, or an instance of a generic class.
+                self.write_type(self.m.item_types[self.m.item(r, i)])
+                i = i + 1
+            }
+            self.w.put_u16(cast<uint16>(members))
+            i = 0
+            while i < members {
+                var member : int32 = self.m.member(r, i)
+                self.w.put_u8(self.m.rec_access[member])
+                self.record(member)
+                i = i + 1
+            }
+            // at the end of the record, where a reader that does not know it stops
+            self.flag(self.m.flag(r, FLAG_EXCLUSIVE))
+        } else if tag == TAG_MODULE or tag == TAG_IMPORT or tag == TAG_DOCS {
+            self.text(self.m.rec_names[r])
+        } else if tag == TAG_NXC_DEF {
+            self.text(self.m.rec_names[r])
+            self.text(self.m.rec_keys[r])
+        } else if tag == TAG_PACKAGE or tag == TAG_DEPENDENCY {
+            self.text(self.m.rec_names[r])
+            self.text(self.m.rec_texts[r])
+            self.text(self.m.rec_keys[r])
+        } else if tag == TAG_UPGRADE {
+            self.text(self.m.rec_names[r])
+            var assigned : int32 = self.m.rec_item_counts[r]
+            self.w.put_u16(cast<uint16>(assigned))
+            var a : int32 = 0
+            while a < assigned {
+                self.text(self.m.item_names[self.m.item(r, a)])
+                a = a + 1
+            }
+        } else if tag == TAG_API {
+            self.text(self.m.rec_names[r])
+            self.text(self.m.rec_texts[r])
+            var declared : int32 = self.m.rec_item_counts[r]
+            self.w.put_u16(cast<uint16>(declared))
+            var d : int32 = 0
+            while d < declared {
+                self.text(self.m.item_names[self.m.item(r, d)])
+                d = d + 1
+            }
+
+        } else if tag == TAG_API_INDEX {
+            var offered : int32 = self.m.rec_item_counts[r]
+            var kinds : array<string> = self.m.rec_keys[r].split(",")
+            self.w.put_u16(cast<uint16>(offered))
+            var o : int32 = 0
+            while o < offered {
+                self.text(kinds[o])
+                self.text(self.m.item_names[self.m.item(r, o)])
+                o = o + 1
+            }
+        } else if tag == TAG_GENERIC {
+            self.w.put_u16(cast<uint16>(count))
+            while i < count {
+                k = self.m.item(r, i)
+                self.w.put_u32(self.m.snippet_lines[k])
+                self.w.put_u32(self.m.snippet_columns[k])
+                self.w.put_u32(self.m.snippet_offsets[k])
+                self.text(self.m.snippet_files[k])
+                self.text(self.m.snippet_sources[k])
+                i = i + 1
+            }
+        }
+    }
+}

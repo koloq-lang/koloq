@@ -1,0 +1,293 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqrepl
+
+// koloq-repl, the Koloq REPL (doc/tools/spec/koloq-repl): type a declaration, a statement
+// or an expression, and see its result at once, the state kept from one entry to the next.
+// Each entry is compiled into a .kqd and loaded into this VM (session.kq). This file is the
+// entry point: the command line, and the loop that reads the entries.
+
+import io
+import kqtc.names
+import io.stream
+import io.file
+import os
+import fs
+import fs.temp
+import os.signal
+import sys
+import term
+
+const VERSION : string = "1.0.0-rc.1+b33.dev (build 33, dev)"
+
+const USAGE : string = "usage: koloq-repl [--help] [--version] [--json]\n\nThe Koloq REPL: each entry is a declaration (fn, class, var...), an import, a statement\nor an expression, whose value and type are printed; :help lists the commands and keys.\nThe state is kept from one entry to the next. Ctrl-C clears the entry, or interrupts the\none running; Ctrl-D ends the session.\n\n--json  for a program: one JSON request a line ({{\"id\": ..., \"entry\": \"...\"}}), one JSON\n        response a line, the entry's output captured in it; a greeting line first.\n"
+
+/#
+How many brackets `text` leaves open -- `{`, `[`, `(` less those that close them, outside the
+strings, characters and comments --: an entry goes on to the next line while it is above 0.
+#/
+fn open_brackets(text : string) -> int32 {
+    var depth : int32 = 0
+    var i : int32 = 0
+    var n : int32 = text.len()
+    while i < n {
+        var c : char = text.char_at(i)
+        if c == '"' or c == '\'' {
+            var quote : char = c
+            i = i + 1
+            while i < n and text.char_at(i) != quote {
+                if text.char_at(i) == '\\' {
+                    i = i + 1
+                }
+                i = i + 1
+            }
+        } else if c == '/' and i + 1 < n and text.char_at(i + 1) == '/' {
+            while i < n and text.char_at(i) != '\n' {
+                i = i + 1
+            }
+        } else if c == '{' or c == '[' or c == '(' {
+            depth = depth + 1
+        } else if c == '}' or c == ']' or c == ')' {
+            depth = depth - 1
+        }
+        i = i + 1
+    }
+    return depth
+}
+
+/#
+Whether `text` holds a `try` used as a value -- after `=` or `return`, on one of its lines --
+whose clauses may follow on the next lines: a line that starts with `catch` goes on with it.
+#/
+fn try_value_open(text : string) -> bool {
+    for var raw in text.split("\n") {
+        var line : string = raw.trim()
+        if line.starts_with("return try ") or line.contains("= try ") {
+            return true
+        }
+    }
+    return false
+}
+
+/# Whether `text` holds a `try` used as a value and no `catch` yet: it waits for its clause. #/
+fn try_value_waits(text : string) -> bool {
+    return try_value_open(text) and not text.contains("catch")
+}
+
+/# An entry of a text cut by cut_entries: its text and the line of the text it starts on (1 the first). #/
+class CutEntry {
+    var text : string
+    var line : int32
+
+    fn init(text : string, line : int32) var {
+        self.text = text
+        self.line = line
+    }
+}
+
+/# Whether the trimmed line `t` starts with the word `w`. #/
+fn starts_with_word(t : string, w : string) -> bool {
+    if not t.starts_with(w) {
+        return false
+    }
+    if t.len() == w.len() {
+        return true
+    }
+    var c : char = t.char_at(w.len())
+    return c == ' ' or c == '{' or c == '(' or c == '\t'
+}
+
+/#
+A text of several entries -- a file :load reads, a cell a client sends -- cut into its
+entries, in order. An entry ends on a line where its brackets are closed (open_brackets), unless
+the next line starts with `else`, `catch` or `finally`, which goes on with it, or it holds a `try`
+used as a value still waiting for its `catch`. Between two entries, blank lines, comments and a
+`program` or `module` line are skipped.
+#/
+fn cut_entries(text : string) -> array<CutEntry> {
+    var out : array<CutEntry> = []
+    var lines : array<string> = text.split("\n")
+    var entry : string = ""
+    var start : int32 = 0
+    var in_comment : bool = false
+    var k : int32 = 0
+    while k < lines.len() {
+        var line : string = lines[k]
+        var t : string = line.trim()
+        if entry.len() > 0 and open_brackets(entry) <= 0 and not try_value_waits(entry) and not (starts_with_word(t, "else") or starts_with_word(t, "catch") or starts_with_word(t, "finally")) {
+            // the entry is closed, and this line does not go on with it
+            out.append(CutEntry(entry.rtrim(), start))
+            entry = ""
+        }
+        k = k + 1
+        if entry.len() == 0 {
+            // between two entries: blank lines, comments, the program or module line
+            if in_comment {
+                if t.ends_with("#/") or t.ends_with("*/") {
+                    in_comment = false
+                }
+                continue
+            }
+            if t.starts_with("/#") or t.starts_with("/*") {
+                in_comment = not (t.len() > 2 and (t.ends_with("#/") or t.ends_with("*/")))
+                continue
+            }
+            if t.len() == 0 or t.starts_with("//") or t.starts_with("program ") or t.starts_with("module ") {
+                continue
+            }
+            start = k
+        }
+        entry = entry + line + "\n"
+    }
+    if entry.trim().len() > 0 {
+        out.append(CutEntry(entry.rtrim(), start))
+    }
+    return out
+}
+
+fn run() -> int32 {
+    var argv : array<string> = os.args()
+    var json : bool = false
+    for var a in argv.slice(1, argv.len()) {
+        if a == "--json" {
+            json = true
+            continue
+        }
+        if a == "--version" {
+            io.println("koloq-repl " + VERSION)
+            return 0
+        }
+        if a == "--help" or a == "-h" {
+            io.print(USAGE)
+            return 0
+        }
+        io.eprint("koloq-repl: unknown argument '" + a + "'\n" + USAGE)
+        return 2
+    }
+    if not (kqtc.names.env("STD_LIB", "") != "") {
+        io.eprintln("koloq-repl: KOLOQ_STD_LIB is not set (the standard library the entries are compiled against): set it, or run the koloq-repl of an installed kit, whose VM sets it")
+        return 1
+    }
+    var dir : string = fs.temp.create_dir_path("kqrepl_")
+    if json {
+        var js : Session = Session(dir, kqtc.names.env("STD_LIB", ""), false)
+        js.json = true
+        os.signal.ignore(enum os.signal.Signal.SIGINT)
+        run_json(js, VERSION)
+        remove_session_dir(dir)
+        return 0
+    }
+    var interactive : bool = term.is_atty(enum term.Stream.STDIN) and term.is_atty(enum term.Stream.STDOUT)
+    var keys : KeySource = KeySource()
+    if os.has_env("KOLOQ_REPL_KEYS") {
+        // a script of keys instead of a terminal (the tests): the editor without drawing
+        keys.scripted = true
+        keys.script = io.file.read_file(os.get_env("KOLOQ_REPL_KEYS")).split("\n")
+    }
+    var color : bool = interactive and not keys.scripted and term.is_color_enabled()
+    if color {
+        palette.light = term.is_light_background()
+    }
+    var s : Session = Session(dir, kqtc.names.env("STD_LIB", ""), color)
+    // At the prompt Ctrl-C does not end the session; while an entry runs it interrupts it.
+    os.signal.ignore(enum os.signal.Signal.SIGINT)
+    if interactive or keys.scripted {
+        var history_file : string = ""
+        if os.has_env("KOLOQ_REPL_HISTORY") {
+            history_file = os.get_env("KOLOQ_REPL_HISTORY")
+        } else if not keys.scripted {
+            // The user's home: HOME under POSIX, USERPROFILE under Windows, which has no
+            // HOME outside Git Bash (sys.home_dir); without one, no history file.
+            try {
+                history_file = sys.home_dir() + "/.koloq/repl_history"
+            } catch (e : sys.SysException) {
+                history_file = ""
+            }
+        }
+        var editor : Editor = Editor(keys, s.completer, color, history_file)
+        if interactive {
+            io.println(dim("Koloq " + VERSION + "  --  :help for help, Ctrl-D to quit", color))
+        }
+        while not s.quit {
+            var edited : Edited = Edited("", true)
+            if keys.scripted {
+                edited = editor.read()
+            } else {
+                var guard : term.RawModeGuard = term.enable_raw_mode()
+                io.print("\u0x1B[?2004h")                    // bracketed paste: a paste arrives whole
+                try {
+                    edited = editor.read()
+                } finally {
+                    io.print("\u0x1B[?2004l")
+                    guard.exit()
+                }
+            }
+            if edited.eof {
+                break
+            }
+            s.history = editor.history
+            dispatch(s, edited.text)
+        }
+    } else {
+        var input : io.stream.Reader = io.stdin()
+        // the line read after an entry, to see whether it goes on with it
+        var ahead : string = ""
+        while not s.quit {
+            var line : string = ahead
+            ahead = ""
+            if line.len() == 0 {
+                line = input.read(4096)
+            }
+            if line.len() == 0 {
+                break
+            }
+            // an entry on several lines: until its brackets close (or the input ends)
+            while open_brackets(line) > 0 or try_value_waits(line) {
+                var more : string = input.read(4096)
+                if more.len() == 0 {
+                    break
+                }
+                line = line + more
+            }
+            // the clauses of a `try` used as a value, each on a line of its own
+            while try_value_open(line) {
+                var next : string = input.read(4096)
+                if next.trim().starts_with("catch") {
+                    line = line + next
+                } else {
+                    ahead = next
+                    break
+                }
+            }
+            if line.trim().len() > 0 {
+                s.history.append(line.rtrim())
+            }
+            dispatch(s, line)
+        }
+    }
+    remove_session_dir(dir)
+    return 0
+}
+
+/# The session's temporary directory, removed at the end. #/
+fn remove_session_dir(dir : string) {
+    try {
+        fs.remove_dir(dir, true)
+    } catch (e : Exception) {
+        // the session's files are temporary: what is left is left to the system
+    }
+}
+
+/# An entry: a command (`:help`) or what the session compiles. #/
+fn dispatch(var s : Session, text : string) {
+    var t : string = text.trim()
+    if t.starts_with(":") {
+        run_command(s, t)
+    } else {
+        eval_entry(s, text)
+    }
+}
+
+fn main() -> int32 {
+    return run()
+}

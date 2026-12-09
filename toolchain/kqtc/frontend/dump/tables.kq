@@ -1,0 +1,684 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module kqtc.frontend.dump
+
+import text
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+import kqtc.frontend.symbols
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+
+/#
+The canonical dump of symbol tables:
+the entries `names` of the
+root table, in order, then the extension tables `extensions` (by type key). A
+table lists its symbols in declaration order, a function table its functions in
+registration order, each nested table indented by two spaces under its owner.
+#/
+export fn tables(s : kqtc.frontend.sema.Sema, names : array<string>, extensions : array<string>) -> string {
+    return kqtc.frontend.dump.tables_defined(s, names, extensions, false, false)
+}
+
+/#
+The same dump once the definition pass ran (its constants defined):
+with `consts`, the unit's own constants show their type and value -- `?` for a
+value the pass did not reach (an error), `!` for a constant it does not cover
+yet.
+#/
+export fn tables_defined(s : kqtc.frontend.sema.Sema, names : array<string>, extensions : array<string>, consts : bool, vars : bool) -> string {
+    var d : _SymbolDump = _SymbolDump(s)
+    d.consts = consts
+    d.vars = vars
+    var i : int32 = 0
+    while i < names.len() {
+        var e : int32 = s.symbols.own_entry(s.root_table, names[i])
+        if e >= 0 {
+            d.entry(e, 0)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < extensions.len() {
+        // A table that holds the templates of a library only is not listed: the library carries them as source.
+        if s.listed_extensions(s.symbols.extensions[extensions[i]]) > 0 {
+            d.out.append("extension " + extensions[i] + "\n")
+            d.table(s.symbols.x_symtable[s.symbols.extensions[extensions[i]]], 1)
+        }
+        i = i + 1
+    }
+    return d.out.to_string()
+}
+
+/#
+The bodies the definition pass analysed: for
+each function, its parameters and, in source order, the variables its blocks
+declare, each with its type -- `-` for one the pass did not reach (an error
+ended the function before it), `!` in a function it does not cover yet.
+#/
+export fn bodies_defined(s : kqtc.frontend.sema.Sema, why : bool) -> string {
+    var d : _SymbolDump = _SymbolDump(s)
+    // In source order: a class is analysed where its methods may be needed.
+    var ordered : array<int32> = []
+    for var b in s.bodies {
+        if s.body_owner.contains(b) and s.instance_of.contains(s.body_owner[b]) {
+            // A method of an instance of a generic class: only the bodies written in the unit are listed.
+            continue
+        }
+        if s.external.contains(b) or s.thunks.contains(b) {
+            // A function a library carries as source, or the one a native is reached through as a value.
+            continue
+        }
+        var at : int32 = ordered.len()
+        while at > 0 and (s.tree.lines[ordered[at - 1]] > s.tree.lines[b] or (s.tree.lines[ordered[at - 1]] == s.tree.lines[b] and s.tree.columns[ordered[at - 1]] > s.tree.columns[b])) {
+            at = at - 1
+        }
+        ordered.insert(at, b)
+    }
+    for var n in ordered {
+        var name : string = s.name_of(n)
+        if s.body_owner.contains(n) {
+            name = s.name_of(s.body_owner[n]) + "." + name
+        }
+        d.line(0, "body " + name + " {s.tree.lines[n]}:{s.tree.columns[n]}")
+        var pending : bool = s.pending.contains(n) or s.body_pending.contains(n)
+        if why and s.uncovered_at.contains(n) {
+            // Where the coverage of this body stops (a measure, not compared).
+            var at : int32 = s.uncovered_at[n]
+            d.line(1, "uncovered {s.tree.lines[at]}:{s.tree.columns[at]} {s.tree.kinds[at]}")
+        }
+        for var arg in s.tree.children(n, kqtc.frontend.ast.Role.ARGUMENTS) {
+            d.line(1, "param " + s.name_of(arg) + " : " + d.local_type(arg, pending))
+        }
+        var locals : array<int32> = []
+        d.collect_locals(s.tree.child(n, kqtc.frontend.ast.Role.BLOCK), locals)
+        for var v in locals {
+            var mutable : string = ""
+            if s.tree.flag(v, kqtc.frontend.ast.Attr.MUTABLE) {
+                mutable = " mutable"
+            }
+            d.line(1, "local {s.tree.lines[v]}:{s.tree.columns[v]} " + s.name_of(v) + " : " + d.local_type(v, pending) + mutable)
+        }
+    }
+    return d.out.to_string()
+}
+
+class _SymbolDump {
+    var s : kqtc.frontend.sema.Sema
+    var out : text.StringBuilder
+    var seen : map<int32, bool>
+    /# The unit's own constants show their type and value. #/
+    var consts : bool
+    /# Whether the variables the definition pass defined show their type (`!` for one not covered yet). #/
+    var vars : bool
+
+    fn init(s : kqtc.frontend.sema.Sema) var {
+        self.s = s
+        self.out = text.StringBuilder()
+        self.seen = {}
+        self.consts = false
+        self.vars = false
+    }
+
+    /# The type of the parameter or local variable `n` of a body: `!` when it has none in a function not covered yet. #/
+    fn local_type(n : int32, pending : bool) -> string {
+        if self.s.decl_type.contains(n) and self.s.decl_type[n] >= 0 and not self.s.pending.contains(n) {
+            return self.type_text(self.s.decl_type[n])
+        }
+        if pending {
+            return "!"
+        }
+        return self.shape_text(n)
+    }
+
+    /# The shape of the declared type of the variable `n` whose value did not resolve, `-` when it has none. #/
+    fn shape_text(n : int32) -> string {
+        if self.s.shape_type.contains(n) {
+            return self.type_text(self.s.shape_type[n])
+        }
+        return "-"
+    }
+
+    /# The variables declared under the node `n`, in source order, into `out`; the bodies of other declarations are left out. #/
+    fn collect_locals(n : int32, var out : array<int32>) {
+        if n < 0 {
+            return
+        }
+        var child : int32 = self.s.tree.firsts[n]
+        while child >= 0 {
+            var kind : enum kqtc.frontend.ast.NodeKind = self.s.tree.kinds[child]
+            if kind == kqtc.frontend.ast.NodeKind.VAR_DECL {
+                var at : int32 = out.len()
+                while at > 0 and (self.s.tree.lines[out[at - 1]] > self.s.tree.lines[child] or (self.s.tree.lines[out[at - 1]] == self.s.tree.lines[child] and self.s.tree.columns[out[at - 1]] > self.s.tree.columns[child])) {
+                    at = at - 1
+                }
+                out.insert(at, child)
+            } else if kind != kqtc.frontend.ast.NodeKind.FUNCTION_DECL and kind != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+                if (kind == kqtc.frontend.ast.NodeKind.FOR_STMT and self.s.loop_var.contains(child)) or (kind == kqtc.frontend.ast.NodeKind.CATCH_CLAUSE and self.s.catch_var.contains(child)) {
+                    // The variable a `for var` loop or a `catch` clause declares, at the statement.
+                    var declared : int32 = -1
+                    if kind == kqtc.frontend.ast.NodeKind.FOR_STMT {
+                        declared = self.s.loop_var[child]
+                    } else {
+                        declared = self.s.catch_var[child]
+                    }
+                    var slot : int32 = out.len()
+                    while slot > 0 and (self.s.tree.lines[out[slot - 1]] > self.s.tree.lines[declared] or (self.s.tree.lines[out[slot - 1]] == self.s.tree.lines[declared] and self.s.tree.columns[out[slot - 1]] > self.s.tree.columns[declared])) {
+                        slot = slot - 1
+                    }
+                    out.insert(slot, declared)
+                }
+                self.collect_locals(child, out)
+            }
+            child = self.s.tree.nexts[child]
+        }
+    }
+
+    fn line(depth : int32, body : string) var {
+        var i : int32 = 0
+        while i < depth {
+            self.out.append("  ")
+            i = i + 1
+        }
+        self.out.append(body)
+        self.out.append("\n")
+    }
+
+    /# The entries of the table `t`. #/
+    fn table(t : int32, depth : int32) var {
+        var e : int32 = self.s.symbols.t_head[t]
+        while e >= 0 {
+            self.entry(e, depth)
+            e = self.s.symbols.e_next[e]
+        }
+    }
+
+    fn entry(e : int32, depth : int32) var {
+        var name : string = self.s.symbols.e_name[e]
+        var ref : int32 = self.s.symbols.e_ref[e]
+        if self.s.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_FUNCTIONS {
+            var functions : array<int32> = self.s.listed_functions(ref)
+            var i : int32 = 0
+            while i < functions.len() {
+                // A generic function, once defined, is what its instances are made from: not listed.
+                if not (self.s.signatures.contains(functions[i]) and self.s.tree.child(functions[i], kqtc.frontend.ast.Role.TYPE_PARAMS) >= 0) and not self.s.thunks.contains(functions[i]) {
+                    self.line(depth, self.function(functions[i]))
+                }
+                i = i + 1
+            }
+            return
+        }
+        var n : int32 = ref
+        var kind : enum kqtc.frontend.ast.NodeKind = self.s.tree.kinds[n]
+        var flags : string = self.member_flags(n)
+        if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            var visible : string = ""
+            if self.s.tree.flag(n, kqtc.frontend.ast.Attr.VISIBLE) {
+                visible = " visible"
+            }
+            self.line(depth, "module " + name + visible)
+            if not self.seen.contains(n) and self.s.owned_table.contains(n) {
+                self.seen[n] = true
+                self.table(self.s.owned_table[n], depth + 1)
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.CONST_DECL and self.consts and self.own(n) {
+            self.line(depth, "const " + name + " : " + self.defined_const(n) + flags)
+        } else if kind == kqtc.frontend.ast.NodeKind.CONST_DECL {
+            self.line(depth, "const " + name + " : " + self.owned_type(n, self.s.type_in(self.s.decl_type, n)) + " = " + self.owned_value(n, self.s.type_in(self.s.decl_value, n)) + flags)
+        } else if kind == kqtc.frontend.ast.NodeKind.VAR_DECL {
+            var mutable : string = ""
+            if self.s.tree.flag(n, kqtc.frontend.ast.Attr.MUTABLE) {
+                mutable = " mutable"
+            }
+            var var_type : string = self.owned_type(n, self.s.type_in(self.s.decl_type, n))
+            if self.vars and self.own(n) and self.s.const_state.contains(n) {
+                // A variable the definition pass defined: its type, declared or inferred.
+                if self.s.pending.contains(n) and not self.declared_primitive(n) {
+                    var_type = "!"
+                } else if self.s.decl_type.contains(n) {
+                    var_type = self.type_text(self.s.decl_type[n])
+                } else {
+                    var_type = self.shape_text(n)
+                }
+            }
+            self.line(depth, "var " + name + " : " + var_type + mutable + flags)
+        } else if kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL {
+            self.line(depth, "typedef " + name + " : " + self.owned_type(n, self.s.type_in(self.s.decl_type, n)) + flags)
+        } else if kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL and self.s.hidden_binding.contains(n) {
+            // Bound for a method copied from another instance: nothing is declared there.
+        } else if kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL and self.s.bound_param.contains(n) {
+            // A type parameter bound in the table of an instantiated extension: listed as the type itself.
+            self.line(depth, "?{self.s.types.codes[self.s.type_in(self.s.decl_type, n)]} " + name)
+        } else if kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+            self.line(depth, "typealias " + name + " : " + self.owned_type(n, self.s.type_in(self.s.decl_type, n)) + flags)
+        } else if kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+            self.line(depth, "struct " + name + flags)
+            var fields : array<int32> = self.s.tree.children(n, kqtc.frontend.ast.Role.FIELDS)
+            var i : int32 = 0
+            while i < fields.len() {
+                self.line(depth + 1, "field " + self.s.name_of(fields[i]) + " : " + self.owned_type(n, self.s.type_in(self.s.decl_type, fields[i])))
+                i = i + 1
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.ENUM_DECL {
+            self.line(depth, "enum " + name + flags)
+            var values : array<int32> = self.s.tree.children(n, kqtc.frontend.ast.Role.VALUES)
+            var i : int32 = 0
+            while i < values.len() {
+                // The values of the unit's own enum are evaluated by the definition pass.
+                var shown : string = "-"
+                if not self.own(n) {
+                    shown = "{self.s.tree.int_value(values[i], kqtc.frontend.ast.Attr.VALUE_INT)}"
+                }
+                self.line(depth + 1, "value " + self.s.name_of(values[i]) + " = " + shown)
+                i = i + 1
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.STRUCT_FIELD {
+            self.line(depth, "field " + name + " : " + self.type_text(self.s.type_in(self.s.decl_type, n)))
+        } else if kind == kqtc.frontend.ast.NodeKind.TYPE_PARAM {
+            self.line(depth, "parameter " + name)
+        } else if kind == kqtc.frontend.ast.NodeKind.ENUM_VALUE {
+            self.line(depth, "value " + name + " = {self.s.tree.int_value(n, kqtc.frontend.ast.Attr.VALUE_INT)}")
+        } else if not self.s.listed_node(n) {
+            // A generic class a library carries as source: what its instances are made from, not listed.
+        } else if kind == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            var body : string = "class " + name
+            if self.s.tree.flag(n, kqtc.frontend.ast.Attr.ACTOR) {
+                body = body + " actor"
+            }
+            if self.s.tree.has_extra_text(n, kqtc.frontend.ast.Attr.EXTERNAL_KEY) {
+                body = body + " key=" + self.s.tree.extra_text(n, kqtc.frontend.ast.Attr.EXTERNAL_KEY)
+            }
+            if self.s.class_extends.contains(n) and self.s.class_extends[n].len() > 0 {
+                var parents : array<int32> = self.s.class_extends[n]
+                body = body + " extends "
+                var i : int32 = 0
+                while i < parents.len() {
+                    if i > 0 {
+                        body = body + ", "
+                    }
+                    body = body + self.decl_name(parents[i])
+                    i = i + 1
+                }
+            }
+            self.line(depth, body)
+            if self.s.owned_table.contains(n) {
+                var ct : int32 = self.s.owned_table[n]
+                if not self.seen.contains(-ct - 1) {
+                    self.seen[-ct - 1] = true
+                    self.table(ct, depth + 1)
+                }
+            }
+        } else {
+            self.line(depth, "?{cast<int32>(kind)} " + name)
+        }
+    }
+
+    /#
+    Whether `n` is a declaration of the unit's own source (it has a position):
+    its types and values are resolved by the definition pass, and shown as `-`.
+    #/
+    fn own(n : int32) -> bool {
+        return self.s.tree.lines[n] > 0
+    }
+
+    /#
+    Whether the variable `n` was declared with a primitive type, or a typedef of
+    one: its type stands whatever its value is, covered by the analysis or not.
+    #/
+    fn declared_primitive(n : int32) -> bool {
+        if self.s.tree.child(n, kqtc.frontend.ast.Role.TYPE) < 0 or not self.s.decl_type.contains(n) {
+            return false
+        }
+        return kqtc.frontend.sema.is_primitive(kqtc.frontend.sema.true_code(self.s, self.s.decl_type[n]))
+    }
+
+    fn owned_type(owner : int32, t : int32) -> string {
+        if self.own(owner) {
+            return "-"
+        }
+        return self.type_text(t)
+    }
+
+    fn owned_value(owner : int32, v : int32) -> string {
+        if self.own(owner) {
+            return "-"
+        }
+        return self.value_text(v)
+    }
+
+    /# `<type> = <value>` of a constant of the unit after the definition pass. #/
+    fn defined_const(n : int32) -> string {
+        if self.s.pending.contains(n) or not self.s.const_state.contains(n) {
+            return "! = !"
+        }
+        var value : string = "-"
+        if self.s.tree.child(n, kqtc.frontend.ast.Role.VALUE) >= 0 {
+            value = "?"
+            if self.s.decl_value.contains(n) {
+                value = self.value_text(self.s.decl_value[n])
+            }
+        }
+        return self.type_text(self.s.type_in(self.s.decl_type, n)) + " = " + value
+    }
+
+    /# A type as its canonical text names it: a typedef by its name. #/
+    fn type_name(t : int32) -> string {
+        var types : kqtc.frontend.types.Types = self.s.types
+        var code : uint16 = types.codes[t]
+        if code == kqtc.frontend.syntax.SYN_TYPEDEF {
+            return self.s.name_of(types.decls[t])
+        }
+        if code == kqtc.frontend.syntax.SYN_TYPEDEF_OPERAND and types.counts[t] > 0 {
+            return self.type_name(types.child(t, 0))
+        }
+        return self.type_text(t)
+    }
+
+    /# The canonical text of an operand of an evaluated expression (as `value_text` writes it). #/
+    fn operand_text(v : int32) -> string {
+        var values : kqtc.frontend.types.Values = self.s.values
+        var code : uint16 = values.codes[v]
+        if code == kqtc.frontend.syntax.SYN_STRING_OPERAND {
+            return "\"" + values.texts[v] + "\""
+        }
+        if code == kqtc.frontend.syntax.SYN_CHAR_OPERAND {
+            return "'" + values.texts[v] + "'"
+        }
+        if code == kqtc.frontend.syntax.SYN_BOOLEAN_OPERAND {
+            if values.ints[v] != 0 {
+                return "true"
+            }
+            return "false"
+        }
+        if code == kqtc.frontend.syntax.SYN_TUPLE_OPERAND {
+            return "(" + self.value_list(v) + ")"
+        }
+        if code == kqtc.frontend.syntax.SYN_LIST {
+            return "[" + self.value_list(v) + "]"
+        }
+        var type_code : uint16 = self.s.types.codes[values.types[v]]
+        var name : string = self.type_name(values.types[v])
+        var raw : uint8 = values.raws[v]
+        if type_code == kqtc.frontend.syntax.SYN_FLOAT32 or type_code == kqtc.frontend.syntax.SYN_FLOAT64 {
+            if raw == kqtc.frontend.types.RAW_FLOAT {
+                return "{values.floats[v]} : " + name
+            }
+            return "{cast<float64>(values.ints[v])} : " + name
+        }
+        if raw == kqtc.frontend.types.RAW_FLOAT {
+            return "{values.floats[v]} : " + name
+        }
+        if raw == kqtc.frontend.types.RAW_TEXT {
+            return values.texts[v] + " : " + name
+        }
+        if raw == kqtc.frontend.types.RAW_BOOL {
+            if values.ints[v] != 0 {
+                return "True : " + name
+            }
+            return "False : " + name
+        }
+        if raw == kqtc.frontend.types.RAW_BIG {
+            return "{cast<uint64>(values.ints[v])} : " + name
+        }
+        return "{values.ints[v]} : " + name
+    }
+
+    /# The modifiers of a class member declaration, each after a space. #/
+    fn member_flags(n : int32) -> string {
+        var m : int32 = kqtc.frontend.sema.shown_member(self.s, n)
+        if m < 0 {
+            return ""
+        }
+        var out : string = ""
+        if self.s.tree.flag(m, kqtc.frontend.ast.Attr.PRIVATE) {
+            out = out + " private"
+        }
+        if self.s.tree.flag(m, kqtc.frontend.ast.Attr.PROTECTED) {
+            out = out + " protected"
+        }
+        if self.s.tree.flag(m, kqtc.frontend.ast.Attr.STATIC) {
+            out = out + " static"
+        }
+        if self.s.tree.flag(m, kqtc.frontend.ast.Attr.VIRTUAL) {
+            out = out + " virtual"
+        }
+        if self.s.tree.flag(m, kqtc.frontend.ast.Attr.OVERRIDE) {
+            out = out + " override"
+        }
+        return out
+    }
+
+    fn function(n : int32) -> string {
+        var kind : string = "function"
+        if self.s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+            kind = "constructor"
+        } else if self.s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+            kind = "operator"
+        }
+        var body : string = kind + " " + self.s.name_of(n) + "("
+        var args : array<int32> = self.s.tree.children(n, kqtc.frontend.ast.Role.ARGUMENTS)
+        var i : int32 = 0
+        while i < args.len() {
+            if i > 0 {
+                body = body + ", "
+            }
+            body = body + self.s.name_of(args[i]) + " : " + self.owned_type(n, self.s.type_in(self.s.decl_type, args[i]))
+            if self.s.decl_value.contains(args[i]) or self.s.tree.child(args[i], kqtc.frontend.ast.Role.VALUE) >= 0 {
+                body = body + " = " + self.owned_value(n, self.s.type_in(self.s.decl_value, args[i]))
+            }
+            i = i + 1
+        }
+        body = body + ") -> " + self.owned_type(n, self.s.type_in(self.s.fn_return, n))
+        if self.s.fn_ids.contains(n) and self.s.fn_ids[n] != 0 {
+            body = body + " id={self.s.fn_ids[n]}"
+        }
+        if self.s.tree.has_int(n, kqtc.frontend.ast.Attr.NATIVE) {
+            body = body + " native={self.s.tree.int_value(n, kqtc.frontend.ast.Attr.NATIVE)}"
+        }
+        if self.s.tree.has_extra_text(n, kqtc.frontend.ast.Attr.EXTERNAL_KEY) {
+            body = body + " key=" + self.s.tree.extra_text(n, kqtc.frontend.ast.Attr.EXTERNAL_KEY)
+        }
+        if self.s.tree.flag(n, kqtc.frontend.ast.Attr.MUT_SELF) {
+            body = body + " var"
+        }
+        if self.s.fn_ext_type.contains(n) {
+            if not self.own(n) {
+                body = body + " extension " + self.type_text(self.s.fn_ext_type[n])
+            } else {
+                body = body + " extension -"
+            }
+        }
+        return body + self.member_flags(n)
+    }
+
+    /# A declaration's name, after its module's when it was imported. #/
+    fn decl_name(n : int32) -> string {
+        if n < 0 {
+            return "?"
+        }
+        var name : string = self.s.name_of(n)
+        if self.s.external.contains(n) and self.s.external[n].len() > 0 {
+            return self.s.external[n] + "." + name
+        }
+        return name
+    }
+
+    fn type_list(t : int32, first : int32) -> string {
+        var out : string = ""
+        var i : int32 = first
+        while i < self.s.types.counts[t] {
+            if i > first {
+                out = out + ", "
+            }
+            out = out + self.type_text(self.s.types.child(t, i))
+            i = i + 1
+        }
+        return out
+    }
+
+    /# The canonical text of the type `t`. #/
+    fn type_text(t : int32) -> string {
+        if t < 0 {
+            return "-"
+        }
+        var types : kqtc.frontend.types.Types = self.s.types
+        var code : uint16 = types.codes[t]
+        if code == 0 {
+            return "-"
+        }
+        if code == kqtc.frontend.syntax.SYN_STRING {
+            if types.sizes[t] > 0 {
+                return "string<{types.sizes[t]}>"
+            }
+            return "string"
+        }
+        var prim : string = kqtc.frontend.types.primitive_name(code)
+        if prim.len() > 0 {
+            return prim
+        }
+        if code == kqtc.frontend.syntax.SYN_ARRAY {
+            var size : int64 = types.sizes[t]
+            if size < 0 {
+                size = 0
+            }
+            return "array<" + self.type_list(t, 0) + ", {size}>"
+        }
+        if code == kqtc.frontend.syntax.SYN_TUPLE {
+            return "tuple<" + self.type_list(t, 0) + ">"
+        }
+        if code == kqtc.frontend.syntax.SYN_VARIANT {
+            return "variant<" + self.type_list(t, 0) + ">"
+        }
+        if code == kqtc.frontend.syntax.SYN_ACTIVE_VARIANT {
+            // A variant holding a value: the variant, then the type it holds.
+            return self.type_text(types.child(t, 0)) + " active " + self.type_text(types.child(t, 1))
+        }
+        if code == kqtc.frontend.syntax.SYN_MAP {
+            return "map<" + self.type_list(t, 0) + ">"
+        }
+        if code == kqtc.frontend.syntax.SYN_POINTER {
+            return "pointer<" + self.type_list(t, 0) + ">"
+        }
+        if code == kqtc.frontend.syntax.SYN_ITERATOR {
+            return "iterator<" + self.type_list(t, 0) + ">"
+        }
+        if code == kqtc.frontend.syntax.SYN_FUNCTION {
+            return "fn(" + self.type_list(t, 1) + ") -> " + self.type_text(types.child(t, 0))
+        }
+        if code == kqtc.frontend.syntax.SYN_TYPEDEF {
+            var aliased : int32 = -1
+            if types.counts[t] > 0 {
+                aliased = types.child(t, 0)
+            }
+            return "typedef " + self.decl_name(types.decls[t]) + " = " + self.type_text(aliased)
+        }
+        if code == kqtc.frontend.syntax.SYN_TYPEDEF_OPERAND {
+            var inner : int32 = types.child(t, 0)
+            if inner < 0 {
+                return "typedef_operand ?"
+            }
+            return "typedef_operand " + self.decl_name(types.decls[inner])
+        }
+        if code == kqtc.frontend.syntax.SYN_ENUM {
+            return "enum " + self.decl_name(types.decls[t])
+        }
+        if code == kqtc.frontend.syntax.SYN_STRUCT {
+            return "struct " + self.decl_name(types.decls[t])
+        }
+        if code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE {
+            return "class " + self.decl_name(types.decls[t])
+        }
+        if code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND {
+            return "class_operand " + self.decl_name(types.decls[t])
+        }
+        if code == kqtc.frontend.syntax.SYN_CLASS_DECL {
+            return "class_decl " + self.decl_name(types.decls[t])
+        }
+        if code == kqtc.frontend.syntax.SYN_TYPEDEF_DECL {
+            return "typedef_decl " + self.decl_name(types.decls[t])
+        }
+        if code == kqtc.frontend.syntax.SYN_TYPEALIAS_DECL {
+            return "typealias_decl " + self.decl_name(types.decls[t])
+        }
+        return "?{code}"
+    }
+
+    /# The canonical text of the value `v`. #/
+    fn value_text(v : int32) -> string {
+        if v < 0 {
+            return "-"
+        }
+        var values : kqtc.frontend.types.Values = self.s.values
+        var code : uint16 = values.codes[v]
+        if values.types[v] >= 0 and code != kqtc.frontend.syntax.SYN_ENUM_OPERAND {
+            return self.operand_text(v)
+        }
+        if code == kqtc.frontend.syntax.SYN_STRING {
+            return "\"" + values.texts[v] + "\""
+        }
+        if code == kqtc.frontend.syntax.SYN_CHAR {
+            return "'" + cast<string>(cast<char>(cast<uint8>(values.ints[v]))) + "'"
+        }
+        if code == kqtc.frontend.syntax.SYN_BOOLEAN {
+            if values.ints[v] != 0 {
+                return "true"
+            }
+            return "false"
+        }
+        if code == kqtc.frontend.syntax.SYN_NIL {
+            return "nil"
+        }
+        if code == kqtc.frontend.syntax.SYN_TUPLE_OPERAND {
+            return "(" + self.value_list(v) + ")"
+        }
+        if code == kqtc.frontend.syntax.SYN_LIST {
+            return "[" + self.value_list(v) + "]"
+        }
+        if code == kqtc.frontend.syntax.SYN_ENUM_OPERAND {
+            return self.decl_name(self.s.types.decls[values.types[v]]) + ".{values.ints[v]}"
+        }
+        var name : string = kqtc.frontend.types.primitive_name(code)
+        if code == kqtc.frontend.syntax.SYN_FLOAT32 or code == kqtc.frontend.syntax.SYN_FLOAT64 {
+            return "{values.floats[v]} : " + name
+        }
+        if code == kqtc.frontend.syntax.SYN_UINT64 {
+            return "{cast<uint64>(values.ints[v])} : " + name
+        }
+        return "{values.ints[v]} : " + name
+    }
+
+    fn value_list(v : int32) -> string {
+        var out : string = ""
+        var i : int32 = 0
+        while i < self.s.values.counts[v] {
+            if i > 0 {
+                out = out + ", "
+            }
+            out = out + self.value_text(self.s.values.child(v, i))
+            i = i + 1
+        }
+        return out
+    }
+}
+
+/#
+The declarations of the unit in the order its definition pass takes them, one
+per line: `<line>:<column> <name>` (a directive has no name and is left out) --
+the declarations of its module for a module unit, as the analysis sorted them (`unit_block`).
+#/
+export fn definition_order(s : kqtc.frontend.sema.Sema, root : int32) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var block : int32 = s.tree.child(root, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return ""
+    }
+    block = kqtc.frontend.sema.unit_block(s, root)
+    for var n in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        var name : string = s.name_of(n)
+        if name.len() > 0 and s.tree.lines[n] > 0 {
+            out.append("{s.tree.lines[n]}:{s.tree.columns[n]} " + name + "\n")
+        }
+    }
+    return out.to_string()
+}
+

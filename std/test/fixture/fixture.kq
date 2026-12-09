@@ -1,0 +1,340 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Test fixtures (sub-module `test.fixture`): what a test that drives files and processes
+needs around the assertions of `test` -- a tree of files written or read in one call, a
+command run with a time limit, a process started in the background and waited for on a
+line it prints, an environment variable set for one test, a free TCP port, and text
+comparisons that show where two texts part. Explicit import: `import test.fixture`.
+
+Pure Koloq, no natives -- built over `fs`, `io.file`, `path`, `process`, `os`, `time` and
+`net.socket`.
+
+Limitation: `os` cannot remove an environment variable, so `with_env` gives a variable
+that did not exist before the empty string back, not its absence.
+@since 1.0
+#/
+module test.fixture
+
+import root
+import stdext
+import fs
+import io.file
+import io.stream
+import net.addr
+import net.socket
+import os
+import path
+import process
+import random
+import os.signal
+import test
+import time
+
+// ---------------------------------------------------------------------------
+// Trees of files
+// ---------------------------------------------------------------------------
+
+/#
+Writes a tree of files under `dir`: each key a path relative to `dir` (`/`-separated),
+each value the file's text (UTF-8). The directories on the way are created.
+@param dir    The root of the tree; created if missing.
+@param files  Relative path -> text.
+@throws fs.FsException  If a directory or a file cannot be written.
+#/
+export fn write_tree(dir : string, files : map<string, string>) {
+    fs.mkdir_all(dir)
+    for var rel in files.keys() {
+        var target : string = dir + "/" + rel
+        fs.mkdir_all(path.Path.create(target).parent().to_string())
+        io.file.write_file(target, files[rel])
+    }
+}
+
+/#
+Reads the tree of files under `dir`: what `write_tree` writes, to compare a tree a
+command left with the one expected.
+@param dir  The root of the tree.
+@returns    Relative path (`/`-separated) -> text, for every file under `dir`.
+@throws fs.FsException  If `dir` or a file under it cannot be read.
+#/
+export fn read_tree(dir : string) -> map<string, string> {
+    var out : map<string, string> = {}
+    for var rel in fs.walk_files(dir) {
+        out[rel] = io.file.read_bytes(dir + "/" + rel).from_utf8()
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+fn _command(argv : array<string>, cwd : string, env : map<string, string>) -> process.Command {
+    var rest : array<string> = []
+    var i : int32 = 1
+    while i < argv.len() {
+        rest.append(argv[i])
+        i = i + 1
+    }
+    var cmd : process.Command = process.Command.create(argv[0]).args(rest).stdin(process.Stdio.NULL)
+    if cwd.len() > 0 {
+        cmd = cmd.current_dir(cwd)
+    }
+    for var key in env.keys() {
+        cmd = cmd.env(key, env[key])
+    }
+    return cmd
+}
+
+/#
+Runs a command to its end, its two outputs captured, within a time limit.
+@param argv     The program and its arguments.
+@param cwd      Its working directory ("" for the test's own).
+@param env      Variables added to the test's environment.
+@param seconds  The time limit.
+@returns        Its exit status and outputs (`process.stdout_string` for the text).
+@throws process.ProcessTimeoutException  If it runs past the limit (it is killed).
+@throws process.ProcessException  If it cannot be started.
+#/
+export fn run(argv : array<string>, cwd : string, env : map<string, string>, seconds : int32) -> process.Output {
+    var cmd : process.Command = test.fixture._command(argv, cwd, env)
+    return cmd.output_timeout(time.Duration.from_seconds(cast<int64>(seconds)))
+}
+
+/# `run` in the test's directory and environment, within 60 seconds. #/
+export fn run(argv : array<string>) -> process.Output {
+    var none : map<string, string> = {}
+    return test.fixture.run(argv, "", none, 60)
+}
+
+// The last `n` characters of `s` (all of it when shorter).
+fn _end_of(s : string, n : int32) -> string {
+    if s.len() <= n {
+        return s
+    }
+    return s[s.len() - n:s.len()]
+}
+
+/#
+A process started in the background -- a server a test talks to -- whose standard output
+is read as it comes: `wait_line` waits for a line it prints, `stop` ends it.
+#/
+export class Background {
+    // The running process: one once started.
+    private var children : array<process.Child>
+    private var chunks : array<string>
+
+    fn init() var {
+        self.children = []
+        self.chunks = []
+    }
+
+    /#
+    Starts a process, its standard output read through `wait_line` and `output`.
+    @param argv  The program and its arguments.
+    @param cwd   Its working directory ("" for the test's own).
+    @param env   Variables added to the test's environment.
+    @returns     The running process.
+    @throws process.ProcessException  If it cannot be started.
+    #/
+    static fn start(argv : array<string>, cwd : string, env : map<string, string>) -> Background {
+        var b : Background = Background()
+        var cmd : process.Command = test.fixture._command(argv, cwd, env).stdout(process.Stdio.PIPE).stderr(process.Stdio.NULL)
+        b.children.append(cmd.start())
+        return b
+    }
+
+    /#
+    Waits until the process has printed `text` (anywhere in its output so far).
+    @param text     What to wait for, e.g. "listening".
+    @param timeout  How long to wait.
+    @returns        `true` once printed; `false` if the time ran out or the process ended first.
+    #/
+    fn wait_line(text : string, timeout : time.Duration) var -> bool {
+        var seen : string = self.output()
+        if seen.contains(text) {
+            return true
+        }
+        // Each new chunk is searched with the end of the output before it, where the
+        // text may start: searching the whole output after every chunk, the output
+        // grown by `+`, made the wait quadratic in the size of the output.
+        var keep : int32 = text.len() - 1
+        var tail : string = _end_of(seen, keep)
+        var child : process.Child = self.children[0]
+        var reader : io.stream.Reader = child.stdout()
+        var deadline : time.Deadline = time.Deadline.after(timeout)
+        while not deadline.expired() {
+            if child.stdout_ready(time.Duration.from_millis(100)) {
+                var chunk : string = reader.read(4096)
+                if chunk.len() == 0 {
+                    return false
+                }
+                self.chunks.append(chunk)
+                var window : string = tail + chunk
+                if window.contains(text) {
+                    return true
+                }
+                tail = _end_of(window, keep)
+            }
+        }
+        return false
+    }
+
+    /# What the process printed so far (what `wait_line` read). #/
+    fn output() -> string {
+        return self.chunks.join("")
+    }
+
+    /#
+    Sends a signal to the process -- `SIGINT` for a Ctrl-C (POSIX).
+    @param sig  The signal.
+    @throws process.ProcessException  If it cannot be sent.
+    #/
+    fn signal(sig : enum os.signal.Signal) {
+        self.children[0].signal(sig)
+    }
+
+    /#
+    Waits for the process to end, its standard output still read into `output`.
+    @param timeout  How long to wait.
+    @returns        Its exit code; -1 if it is still running when the time runs out.
+    #/
+    fn wait_exit(timeout : time.Duration) var -> int32 {
+        var child : process.Child = self.children[0]
+        var reader : io.stream.Reader = child.stdout()
+        var open : bool = true
+        var deadline : time.Deadline = time.Deadline.after(timeout)
+        while not deadline.expired() {
+            if open and child.stdout_ready(time.Duration.from_millis(100)) {
+                var chunk : string = reader.read(4096)
+                if chunk.len() > 0 {
+                    self.chunks.append(chunk)
+                    continue
+                }
+                open = false
+            }
+            if child.wait_timeout(time.Duration.from_millis(100)) {
+                // Ended: what it wrote last may still be in the pipe (written while this waited
+                // for the end): read it to the end of the output first, or it is lost.
+                while open and child.stdout_ready(time.Duration.from_millis(100)) {
+                    var rest : string = reader.read(4096)
+                    if rest.len() == 0 {
+                        open = false
+                    } else {
+                        self.chunks.append(rest)
+                    }
+                }
+                return child.wait().code()
+            }
+        }
+        return -1
+    }
+
+    /# Ends the process (killed) and waits for it, at most 5 seconds. #/
+    fn stop() var {
+        for var child in self.children {
+            try {
+                child.kill()
+            } catch (e : process.ProcessException) {
+                // Ended on its own already.
+            }
+            _ = child.wait_timeout(time.Duration.from_seconds(5))
+        }
+        self.children = []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environment and ports
+// ---------------------------------------------------------------------------
+
+/#
+Runs `body` with the environment variable `name` set to `value`, then gives it back its
+previous value -- even when `body` throws. A variable that did not exist is given back
+as the empty string (`os` cannot remove one).
+@param name   The variable.
+@param value  Its value during `body`.
+@param body   What to run (a named function: no closures).
+#/
+export fn with_env(name : string, value : string, body : fn()) {
+    var before : string = os.get_env_or(name, "")
+    os.set_env(name, value)
+    try {
+        body()
+    } finally {
+        os.set_env(name, before)
+    }
+}
+
+/#
+A TCP port of 127.0.0.1 nothing is bound to, for a test server: one of the ephemeral range
+at random (tests run side by side) that a bind accepts, the socket closed at once. Another
+process can take it before the test does: a test retries a refused bind.
+@returns  The port; 0 if none was found in 50 tries.
+#/
+export fn free_port() -> uint16 {
+    var tries : int32 = 0
+    while tries < 50 {
+        var port : int64 = random.rand_int(20_000, 59_999)
+        var addr : struct net.addr.SocketAddr = {
+            ip: { text: "127.0.0.1", version: enum net.addr.IpVersion.V4 },
+            port: cast<uint16>(port)
+        }
+        var probe : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+        var free : bool = true
+        try {
+            probe.bind(addr)
+        } catch (e : net.socket.SocketException) {
+            free = false
+        }
+        probe.close()
+        if free {
+            return cast<uint16>(port)
+        }
+        tries = tries + 1
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Comparisons
+// ---------------------------------------------------------------------------
+
+/#
+Asserts that two texts are equal; when they are not, the message gives the first line
+where they part, both ways, instead of the two texts whole.
+@param actual    The text a test got.
+@param expected  The text it expects.
+@throws test.AssertException  If they differ.
+#/
+export fn assert_text_eq(actual : string, expected : string) {
+    if actual == expected {
+        return
+    }
+    var a : array<string> = actual.split("\n")
+    var e : array<string> = expected.split("\n")
+    var i : int32 = 0
+    while i < a.len() and i < e.len() and a[i] == e[i] {
+        i = i + 1
+    }
+    var got : string = "(end)"
+    if i < a.len() {
+        got = "\"" + a[i] + "\""
+    }
+    var want : string = "(end)"
+    if i < e.len() {
+        want = "\"" + e[i] + "\""
+    }
+    test.fail("texts differ at line {i + 1}: expected " + want + ", got " + got)
+}
+
+/#
+Asserts that a text is the content of a reference file (UTF-8), as `assert_text_eq`.
+@param actual  The text a test got.
+@param file    The reference file.
+@throws test.AssertException  If they differ.
+#/
+export fn assert_file_eq(actual : string, file : string) {
+    test.fixture.assert_text_eq(actual, io.file.read_bytes(file).from_utf8())
+}

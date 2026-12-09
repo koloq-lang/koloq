@@ -1,0 +1,599 @@
+/#
+Tests of the build orchestrator (`kqtc.pkg.build`): end-to-end builds, dependency-artifact
+reuse, the lock and the project environment written, the kqa+kql pipeline -- against real
+local git fixtures.
+
+
+The packages are compiled in this process (`compile_mode = "in-process"`, the native
+koloq's default) with `no_implicit_libs`, but where a test counts the compiler's
+invocations: there, the build runs `kqc` (or `kqa`)
+as a process, and a wrapper first on PATH logs each command line before running the real
+tool.
+#/
+program orchestrator_test
+
+import os
+import fs
+import fs.temp
+import io
+import io.file
+import process
+import test
+import kqtc.format.artifact
+import kqtc.format.metadata
+import kqtc.pkg.build
+import kqtc.pkg.errors
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.store
+import kqtc.pkg.util
+
+// --- fixtures ---
+
+fn _git(repo : string, args : array<string, 0>) -> string {
+    var all : array<string, 0> = ["-C", repo]
+    for var a in args {
+        all.append(a)
+    }
+    var out : process.Output = process.Command.create("git").args(all).env("GIT_AUTHOR_NAME", "Test").env("GIT_AUTHOR_EMAIL", "test@example.com").env("GIT_COMMITTER_NAME", "Test").env("GIT_COMMITTER_EMAIL", "test@example.com").env("GIT_TERMINAL_PROMPT", "0").stdin(process.Stdio.NULL).output()
+    if out.code != 0 {
+        io.eprintln("git {all.join(" ")} failed: {process.stderr_string(out)}")
+    }
+    return process.stdout_string(out).trim()
+}
+
+fn _join(a : string, b : string) -> string {
+    return kqtc.pkg.util.join(a, b)
+}
+
+/# `package_dir/src/filename`, `src/` created: the default source layout. #/
+fn _src_file(package_dir : string, filename : string) -> string {
+    fs.mkdir_all(_join(package_dir, "src"))
+    return _join(_join(package_dir, "src"), filename)
+}
+
+fn _commit_and_tag(repo : string, message : string, tag : string) {
+    _ = _git(repo, ["add", "."])
+    _ = _git(repo, ["commit", "--quiet", "-m", message])
+    _ = _git(repo, ["tag", tag])
+}
+
+/#
+A git repo at `tmp/dirname`: a `targets = ["kql"]` nx package named `name`, its module in
+`src/lib.kq` (`body`), tagged `tag`. The `file://` URL.
+#/
+fn _make_nx_repo(tmp : string, dirname : string, name : string, body : string, tag : string, deps_toml : string) -> string {
+    var repo : string = _join(tmp, dirname)
+    fs.mkdir(repo)
+    _ = _git(repo, ["init", "--quiet", "-b", "main"])
+    io.file.write_file(_join(repo, "koloq.toml"), "[package]\nname = \"{name}\"\nversion = \"{tag.substring(1, tag.len())}\"\ntargets = [\"kqs\"]\n{deps_toml}")
+    io.file.write_file(_src_file(repo, "lib.kq"), "module {name}\n\n{body}\n")
+    _commit_and_tag(repo, tag, tag)
+    return kqtc.pkg.util.file_url(repo)
+}
+
+fn _root_manifest(name : string, deps_toml : string) -> kqtc.pkg.manifest.Manifest {
+    return kqtc.pkg.manifest.Manifest.parse("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\ntargets = [\"kqs\"]\n\n{deps_toml}", "")
+}
+
+/# A fresh directory (its real path), with `app/` in it. #/
+fn _tmp() -> string {
+    var tmp : string = fs.real_path(fs.temp.create_dir_path("pkgtest_"))
+    fs.mkdir(_join(tmp, "app"))
+    return tmp
+}
+
+fn _app(tmp : string) -> string {
+    return _join(tmp, "app")
+}
+
+fn _options(tmp : string, home : string) -> kqtc.pkg.build.Options {
+    var o : kqtc.pkg.build.Options = kqtc.pkg.build.Options()
+    o.store = kqtc.pkg.store.Store(_join(tmp, home), "")
+    o.no_implicit_libs = true
+    o.compile_mode = "in-process"
+    return o
+}
+
+fn _build(root : kqtc.pkg.manifest.Manifest, tmp : string) -> kqtc.pkg.build.BuildResult {
+    return kqtc.pkg.build.build(root, _app(tmp), _options(tmp, "home"))
+}
+
+/# The artifacts built for the dependency `name`. #/
+fn _dep(result : kqtc.pkg.build.BuildResult, name : string) -> array<kqtc.pkg.build.BuiltArtifact, 0> {
+    for var g in result.dependencies {
+        if g.name == name {
+            return g.artifacts
+        }
+    }
+    return []
+}
+
+fn _dep_path(result : kqtc.pkg.build.BuildResult, name : string) -> string {
+    var artifacts : array<kqtc.pkg.build.BuiltArtifact, 0> = _dep(result, name)
+    var a : kqtc.pkg.build.BuiltArtifact = artifacts[0]
+    return a.path
+}
+
+fn _root_path(result : kqtc.pkg.build.BuildResult) -> string {
+    var artifacts : array<kqtc.pkg.build.BuiltArtifact, 0> = result.artifacts_of("app")
+    var a : kqtc.pkg.build.BuiltArtifact = artifacts[0]
+    return a.path
+}
+
+fn _dep_names(result : kqtc.pkg.build.BuildResult) -> string {
+    var names : array<string, 0> = []
+    for var g in result.dependencies {
+        names.append(g.name)
+    }
+    return kqtc.pkg.util.sorted_strings(names).join(",")
+}
+
+/# The package identity a library carries: `name version checksum`, "" for none. #/
+fn _identity(path : string) -> string {
+    var m : kqtc.format.metadata.Metadata = kqtc.format.metadata.decode_section(kqtc.format.artifact.metadata_section(io.file.read_bytes(path)))
+    var r : int32 = 0
+    while r < m.rec_tags.len() {
+        if m.rec_tags[r] == kqtc.format.metadata.TAG_PACKAGE {
+            return m.rec_names[r] + " " + m.rec_texts[r] + " " + m.rec_keys[r]
+        }
+        r = r + 1
+    }
+    return ""
+}
+
+/#
+A directory holding a `tool` wrapper that appends its command line to `log`, then runs
+`real`; first on PATH while `_with_wrapper` is in effect.
+#/
+fn _wrapper(tmp : string, tool : string, real : string, log : string) -> string {
+    var bindir : string = _join(tmp, "wrap-bin")
+    fs.mkdir_all(bindir)
+    if os.platform() == "windows" {
+        // A batch file: the system starts it, PATHEXT finds `tool.cmd` before the
+        // `tool.exe` further down PATH (an extension-less script is no program there).
+        var batch : string = _join(bindir, tool + ".cmd")
+        io.file.write_file(batch, "@echo off\r\nif not \"%~1\"==\"--version\" echo %*>>\"{log}\"\r\n\"{real}\" %*\r\n")
+        return bindir
+    }
+    var script : string = _join(bindir, tool)
+    io.file.write_file(script, "#!/bin/sh\nif [ \"$1\" != \"--version\" ]; then printf '%s\\n' \"$*\" >> '{log}'; fi\nexec '{real}' \"$@\"\n")
+    _ = process.Command.create("/bin/chmod").args(["755", script]).stdin(process.Stdio.NULL).output()
+    return bindir
+}
+
+/# The command lines a wrapper logged. #/
+fn _calls(log : string) -> array<string, 0> {
+    var out : array<string, 0> = []
+    if not fs.is_file(log) {
+        return out
+    }
+    // `.replace("\r", "")`: the Windows wrapper's `echo` ends its lines with CRLF.
+    for var line in io.file.read_bytes(log).from_utf8().replace("\r", "").split("\n") {
+        if line.len() > 0 {
+            out.append(line)
+        }
+    }
+    return out
+}
+
+/# `PATH`'s separator: `;` under Windows, `:` elsewhere. #/
+fn _path_separator() -> string {
+    if os.platform() == "windows" {
+        return ";"
+    }
+    return ":"
+}
+
+fn _clear(log : string) {
+    if fs.is_file(log) {
+        fs.remove(log)
+    }
+}
+
+fn _greetlog(tmp : string) -> string {
+    return _make_nx_repo(tmp, "log", "greetlog", "export fn answer() -> int32 {{\n    return 42\n}}", "v1.0.0", "")
+}
+
+fn _greetlog_dep(url : string) -> string {
+    return "[dependencies]\ngreetlog = {{ git = \"{url}\", tag = \"v1.0.0\" }}\n"
+}
+
+// --- end-to-end: one dependency ---
+
+fn test_two_package_build_end_to_end() {
+    var tmp : string = _tmp()
+    var log_url : string = _greetlog(tmp)
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", _greetlog_dep(log_url))
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n\nimport greetlog\n\nexport fn run() -> int32 {{\n    return greetlog.answer()\n}}\n")
+
+    var result : kqtc.pkg.build.BuildResult = _build(root, tmp)
+
+    var log_artifact : kqtc.pkg.build.BuiltArtifact = _dep(result, "greetlog")[0]
+    var root_artifact : kqtc.pkg.build.BuiltArtifact = result.artifacts_of("app")[0]
+    test.assert_true(fs.is_file(log_artifact.path), "{log_artifact.path}")
+    test.assert_true(fs.is_file(root_artifact.path), "{root_artifact.path}")
+    test.assert_eq<string>(_identity(log_artifact.path), "greetlog 1.0.0 " + result.graph.get("greetlog").materialized().checksum())
+    test.assert_true(_identity(root_artifact.path).starts_with("app "), "root identity: {_identity(root_artifact.path)}")
+    fs.remove_dir(tmp, true)
+}
+
+// --- diamond: shared dependency built exactly once ---
+
+fn test_diamond_dependency_built_once() {
+    var tmp : string = _tmp()
+    var log_url : string = _make_nx_repo(tmp, "log", "shared", "export fn v() -> int32 {{\n    return 1\n}}", "v1.0.0", "")
+    var shared_dep : string = "[dependencies]\nshared = {{ git = \"{log_url}\", tag = \"v1.0.0\" }}\n"
+    var a_url : string = _make_nx_repo(tmp, "a", "liba", "import shared\nexport fn v() -> int32 {{\n    return shared.v()\n}}", "v1.0.0", shared_dep)
+    var b_url : string = _make_nx_repo(tmp, "b", "libb", "import shared\nexport fn v() -> int32 {{\n    return shared.v()\n}}", "v1.0.0", shared_dep)
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", "[dependencies]\nliba = {{ git = \"{a_url}\", tag = \"v1.0.0\" }}\nlibb = {{ git = \"{b_url}\", tag = \"v1.0.0\" }}\n")
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n\nimport liba\nimport libb\n\nexport fn run() -> int32 {{\n    return liba.v() + libb.v()\n}}\n")
+
+    var log : string = _join(tmp, "nxc.log")
+    var saved : string = os.get_env_or("PATH", "")
+    os.set_env("PATH", _wrapper(tmp, "kqc", kqtc.pkg.util.which("kqc"), log) + _path_separator() + saved)
+    var options : kqtc.pkg.build.Options = _options(tmp, "home")
+    options.compile_mode = "subprocess"
+    var failure : string = ""
+    var deps : string = ""
+    var all_files : bool = true
+    try {
+        var result : kqtc.pkg.build.BuildResult = kqtc.pkg.build.build(root, _app(tmp), options)
+        deps = _dep_names(result)
+        for var g in result.dependencies {
+            for var a in g.artifacts {
+                all_files = all_files and fs.is_file(a.path)
+            }
+        }
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        failure = e.message
+    }
+    os.set_env("PATH", saved)
+
+    // The messages carry the values: this test failed once under a heavy gate
+    // load, and a bare "values are not equal" said nothing of why.
+    test.assert_true(failure == "", "the build failed: " + failure)
+    test.assert_true(deps == "liba,libb,shared", "dependencies built: " + deps)
+    test.assert_true(all_files, "every dependency artifact is a file")
+    // Exactly one kqc invocation per package (shared is not rebuilt for both a and b).
+    var calls : array<string, 0> = _calls(log)
+    test.assert_true(calls.len() == 4, "{calls.len()} kqc invocations, not 4: " + calls.join(" | "))
+    fs.remove_dir(tmp, true)
+}
+
+// --- rebuild reuse ---
+
+fn test_rebuild_skips_already_built_dependency() {
+    var tmp : string = _tmp()
+    var log_url : string = _greetlog(tmp)
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", _greetlog_dep(log_url))
+    var lib : string = _src_file(_app(tmp), "lib.kq")
+    io.file.write_file(lib, "module app\n\nimport greetlog\n\nexport fn run() -> int32 {{\n    return greetlog.answer()\n}}\n")
+
+    var log : string = _join(tmp, "nxc.log")
+    var saved : string = os.get_env_or("PATH", "")
+    os.set_env("PATH", _wrapper(tmp, "kqc", kqtc.pkg.util.which("kqc"), log) + _path_separator() + saved)
+    var options : kqtc.pkg.build.Options = _options(tmp, "home")
+    options.compile_mode = "subprocess"
+    var failure : string = ""
+    var first_path : string = ""
+    var second_path : string = ""
+    var second_calls : int32 = -1
+    var third_calls : array<string, 0> = []
+    try {
+        first_path = _dep_path(kqtc.pkg.build.build(root, _app(tmp), options), "greetlog")
+        _clear(log)
+        second_path = _dep_path(kqtc.pkg.build.build(root, _app(tmp), options), "greetlog")
+        second_calls = _calls(log).len()
+        // The root's sources change: only the root is recompiled.
+        io.file.write_file(lib, "module app\n\nimport greetlog\n\nexport fn run() -> int32 {{\n    return greetlog.answer() + 1\n}}\n")
+        _ = kqtc.pkg.build.build(root, _app(tmp), options)
+        third_calls = _calls(log)
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        failure = e.message
+    }
+    os.set_env("PATH", saved)
+
+    test.assert_eq<string>(failure, "")
+    test.assert_eq<string>(second_path, first_path)
+    // Nothing changed: neither the dependency (content-addressed in the store) nor the
+    // root (fingerprinted in target/) is recompiled.
+    test.assert_eq<int32>(second_calls, 0)
+    test.assert_eq<int32>(third_calls.len(), 1)
+    if third_calls.len() == 1 {
+        // The root's kqc command line starts with its sources, compiled where they are (kql target).
+        test.assert_true(third_calls[0].split(" ")[0].ends_with("/src"), third_calls[0])
+    }
+    fs.remove_dir(tmp, true)
+}
+
+// --- lockfile ---
+
+fn test_lockfile_is_written() {
+    var tmp : string = _tmp()
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", _greetlog_dep(_greetlog(tmp)))
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n\nimport greetlog\n")
+
+    _ = _build(root, tmp)
+
+    var lock_path : string = _join(_app(tmp), "koloq.lock")
+    test.assert_true(fs.is_file(lock_path), "koloq.lock written")
+    var packages : array<kqtc.pkg.lock.LockEntry, 0> = kqtc.pkg.lock.Lockfile.load(lock_path).packages()
+    test.assert_eq<int32>(packages.len(), 1)
+    test.assert_eq<string>(packages[0].name(), "greetlog")
+    test.assert_eq<string>(packages[0].version().to_string(), "1.0.0")
+    test.assert_true(packages[0].source().starts_with("git+"), "source: {packages[0].source()}")
+    test.assert_true(packages[0].checksum().starts_with("kqsum2:"), "checksum: {packages[0].checksum()}")
+    fs.remove_dir(tmp, true)
+}
+
+// --- project environment ---
+
+fn test_context_toml_is_written_and_reproducible() {
+    var tmp : string = _tmp()
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", _greetlog_dep(_greetlog(tmp)))
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n\nimport greetlog\n")
+
+    var first : kqtc.pkg.build.BuildResult = _build(root, tmp)
+
+    var context_path : string = _join(_join(_app(tmp), ".koloq"), "context.toml")
+    test.assert_true(fs.is_file(context_path), ".koloq/context.toml written")
+    test.assert_eq<string>(first.environment.environment_id(), first.environment.environment_id())
+
+    var second : kqtc.pkg.build.BuildResult = _build(root, tmp)
+    test.assert_eq<string>(second.environment.environment_id(), first.environment.environment_id())
+
+    fs.remove(context_path)
+    fs.remove_dir(_join(_app(tmp), ".koloq"), false)
+    var third : kqtc.pkg.build.BuildResult = _build(root, tmp)
+    test.assert_eq<string>(third.environment.environment_id(), first.environment.environment_id())
+    fs.remove_dir(tmp, true)
+}
+
+// --- toolchain gate ---
+
+// The reference replaces `resolve` with a spy; here the root depends on a git repository
+// that does not exist: had resolution run, it would fail with a SourceException.
+fn test_toolchain_mismatch_aborts_before_resolving() {
+    var tmp : string = _tmp()
+    var root : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\ntargets = [\"kqs\"]\n\n[dependencies]\nghost = {{ git = \"{kqtc.pkg.util.file_url(tmp)}/no-such-repo\", tag = \"v1.0.0\" }}\n\n[toolchain]\nrequired = \">=99.0.0\"\n", "")
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n")
+    var raised : string = ""
+    try {
+        _ = kqtc.pkg.build.build(root, _app(tmp), _options(tmp, "home"))
+    } catch (te : kqtc.pkg.errors.ToolchainException) {
+        raised = "toolchain"
+        if te.message.len() == 0 {
+            raised = "toolchain (no message)"
+        }
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        raised = "other: " + e.message
+    }
+    test.assert_eq<string>(raised, "toolchain")
+    // resolve() (and therefore any fetch) never ran: no lock written, nothing fetched.
+    test.assert_false(fs.exists(_join(_app(tmp), "koloq.lock")), "no koloq.lock")
+    test.assert_false(fs.exists(_join(_join(tmp, "home"), "git")), "nothing fetched")
+    fs.remove_dir(tmp, true)
+}
+
+// --- dependency with no library target ---
+
+fn test_dependency_without_library_target_raises() {
+    var tmp : string = _tmp()
+    var repo : string = _join(tmp, "nolib")
+    fs.mkdir(repo)
+    _ = _git(repo, ["init", "--quiet", "-b", "main"])
+    // The default targets = ["nxe"].
+    io.file.write_file(_join(repo, "koloq.toml"), "[package]\nname = \"nolib\"\nversion = \"1.0.0\"\n")
+    io.file.write_file(_src_file(repo, "lib.kq"), "module nolib\n")
+    _commit_and_tag(repo, "v1", "v1.0.0")
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", "[dependencies]\nnolib = {{ git = \"{kqtc.pkg.util.file_url(repo)}\", tag = \"v1.0.0\" }}\n")
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n")
+    var message : string = ""
+    try {
+        _ = _build(root, tmp)
+    } catch (e : kqtc.pkg.errors.OrchestratorException) {
+        message = e.message
+    }
+    test.assert_true(message.contains("nxl/nxd"), "message: {message}")
+    fs.remove_dir(tmp, true)
+}
+
+// --- kqa pipeline ---
+
+// The reference copies the standard library's `base/*.kqa` (found next to its test
+// file); a test program has no such place: the package is one small module of its own.
+const _ASM_SOURCE : string = ".export asmlib_answer\n\n.text\n\n    .fn asmlib_answer() -> int32\n    .text\n        mov r0, 42\n        ret r0\n    .end\n"
+
+fn _make_asm_repo(tmp : string) -> string {
+    var repo : string = _join(tmp, "asmlib")
+    fs.mkdir(repo)
+    io.file.write_file(_src_file(repo, "asmlib.kqa"), _ASM_SOURCE)
+    io.file.write_file(_join(repo, "koloq.toml"), "[package]\nname = \"asmlib\"\nversion = \"1.0.0\"\nlanguage = \"kqa\"\ntargets = [\"kqs\"]\n")
+    _ = _git(repo, ["init", "--quiet", "-b", "main"])
+    _commit_and_tag(repo, "v1", "v1.0.0")
+    return repo
+}
+
+fn test_nxa_dependency_builds_with_identity() {
+    var tmp : string = _tmp()
+    var repo : string = _make_asm_repo(tmp)
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", "[dependencies]\nasmlib = {{ git = \"{kqtc.pkg.util.file_url(repo)}\", tag = \"v1.0.0\" }}\n")
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n")
+
+    var result : kqtc.pkg.build.BuildResult = _build(root, tmp)
+
+    var artifact : kqtc.pkg.build.BuiltArtifact = _dep(result, "asmlib")[0]
+    test.assert_true(fs.is_file(artifact.path), "{artifact.path}")
+    test.assert_eq<string>(_identity(artifact.path), "asmlib 1.0.0 " + result.graph.get("asmlib").materialized().checksum())
+    fs.remove_dir(tmp, true)
+}
+
+fn test_release_and_debug_produce_distinct_artifacts() {
+    var tmp : string = _tmp()
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", _greetlog_dep(_greetlog(tmp)))
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n\nimport greetlog\n")
+
+    var debug_options : kqtc.pkg.build.Options = _options(tmp, "home")
+    debug_options.profile_name = "debug"
+    var release_options : kqtc.pkg.build.Options = _options(tmp, "home")
+    release_options.profile_name = "release"
+    var debug_result : kqtc.pkg.build.BuildResult = kqtc.pkg.build.build(root, _app(tmp), debug_options)
+    var release_result : kqtc.pkg.build.BuildResult = kqtc.pkg.build.build(root, _app(tmp), release_options)
+
+    var debug_dep : string = _dep_path(debug_result, "greetlog")
+    var release_dep : string = _dep_path(release_result, "greetlog")
+    test.assert_true(debug_dep != release_dep, "distinct dependency artifacts: {debug_dep}")
+    test.assert_true(fs.is_file(debug_dep) and fs.is_file(release_dep), "both dependency artifacts are files")
+
+    var debug_root : string = _root_path(debug_result)
+    var release_root : string = _root_path(release_result)
+    test.assert_true(debug_root != release_root, "distinct root artifacts: {debug_root}")
+    test.assert_true(kqtc.pkg.util.dirname(debug_root).ends_with("target/debug"), "{debug_root}")
+    test.assert_true(kqtc.pkg.util.dirname(release_root).ends_with("target/release"), "{release_root}")
+    fs.remove_dir(tmp, true)
+}
+
+/# `kqa`'s `-g` reflects `profile.debug_data`; `optimization_level` is never passed. #/
+fn test_nxa_debug_flag_follows_the_profile() {
+    var tmp : string = _tmp()
+    var repo : string = _make_asm_repo(tmp)
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", "[dependencies]\nasmlib = {{ git = \"{kqtc.pkg.util.file_url(repo)}\", tag = \"v1.0.0\" }}\n")
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n")
+
+    var log : string = _join(tmp, "nxa.log")
+    var saved : string = os.get_env_or("PATH", "")
+    os.set_env("PATH", _wrapper(tmp, "kqa", kqtc.pkg.util.which("kqa"), log) + _path_separator() + saved)
+    var failure : string = ""
+    var debug_calls : array<string, 0> = []
+    var release_calls : array<string, 0> = []
+    try {
+        var debug_options : kqtc.pkg.build.Options = _options(tmp, "home")
+        debug_options.profile_name = "debug"
+        _ = kqtc.pkg.build.build(root, _app(tmp), debug_options)
+        debug_calls = _calls(log)
+        // A fresh store: the release build is a genuinely different (profile-keyed)
+        // artifact, not a reuse.
+        _clear(log)
+        var release_options : kqtc.pkg.build.Options = _options(tmp, "home2")
+        release_options.profile_name = "release"
+        _ = kqtc.pkg.build.build(root, _app(tmp), release_options)
+        release_calls = _calls(log)
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        failure = e.message
+    }
+    os.set_env("PATH", saved)
+
+    test.assert_eq<string>(failure, "")
+    test.assert_eq<int32>(debug_calls.len(), 1)
+    test.assert_eq<int32>(release_calls.len(), 1)
+    if debug_calls.len() == 1 {
+        test.assert_true(debug_calls[0].split(" ").contains("-g"), "debug: {debug_calls[0]}")
+    }
+    if release_calls.len() == 1 {
+        test.assert_false(release_calls[0].split(" ").contains("-g"), "release: {release_calls[0]}")
+    }
+    fs.remove_dir(tmp, true)
+}
+
+// --- real executable, actually run ---
+
+fn _std_lib_available() -> bool {
+    var std_lib : string = os.get_env_or("KOLOQ_STD_LIB", "")
+    return std_lib.len() > 0 and fs.is_file(_join(std_lib, "root.kqs"))
+}
+
+fn test_nxe_root_is_runnable_via_nvm() {
+    if not _std_lib_available() {
+        // The reference skips here.
+        io.eprintln("skipped: KOLOQ_STD_LIB has no built standard library here (run build/build_stdlib.sh)")
+        return
+    }
+    var tmp : string = _tmp()
+    var log_url : string = _make_nx_repo(tmp, "log", "greetlog", "import io\n\nexport fn greet(name: string) {{\n    io.println(\"Hello, {{name}}!\")\n}}", "v1.0.0", "")
+    var root : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n" + _greetlog_dep(log_url), "")
+    io.file.write_file(_src_file(_app(tmp), "main.kq"), "program app\n\nimport greetlog\n\nfn main() {{\n    greetlog.greet(\"koloq\")\n}}\n")
+
+    var options : kqtc.pkg.build.Options = _options(tmp, "home")
+    options.no_implicit_libs = false
+    var result : kqtc.pkg.build.BuildResult = kqtc.pkg.build.build(root, _app(tmp), options)
+
+    var nxe : string = _root_path(result)
+    test.assert_true(nxe.ends_with("app.kqx"), "{nxe}")
+    test.assert_true(fs.is_file(nxe), "{nxe} is a file")
+
+    var out : process.Output = process.Command.create("kqvm").args([nxe]).stdin(process.Stdio.NULL).output()
+    test.assert_true(out.code == 0, "kqvm exit {out.code}: {process.stderr_string(out)}")
+    test.assert_eq<string>(process.stdout_string(out).trim(), "Hello, koloq!")
+    fs.remove_dir(tmp, true)
+}
+
+// --- two workspaces built in one process: nothing of the first leaks into the second ---
+
+/# The program of the package `name` a build gave (`result`), run: its standard output, trimmed. #/
+fn _ran(result : kqtc.pkg.build.BuildResult, name : string) -> string {
+    var artifacts : array<kqtc.pkg.build.BuiltArtifact, 0> = result.artifacts_of(name)
+    var built : kqtc.pkg.build.BuiltArtifact = artifacts[0]
+    var out : process.Output = process.Command.create("kqvm").args([built.path]).stdin(process.Stdio.NULL).output()
+    test.assert_true(out.code == 0, "kqvm exit {out.code}: {process.stderr_string(out)}")
+    return process.stdout_string(out).trim()
+}
+
+/# A workspace `tmp/name` whose program prints `shared.v()`, `shared` taken from `lib` by path. #/
+fn _workspace(tmp : string, name : string, lib : string) -> string {
+    var dir : string = _join(tmp, name)
+    fs.mkdir_all(dir)
+    // a literal TOML string: a Windows path's backslashes are not escapes there
+    io.file.write_file(_join(dir, "koloq.toml"), "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\nshared = {{ path = '{lib}' }}\n")
+    io.file.write_file(_src_file(dir, "main.kq"), "program {name}\n\nimport io\nimport shared\n\nfn main() {{\n    io.println(\"{{shared.v()}}\")\n}}\n")
+    return dir
+}
+
+fn _build_workspace(dir : string, tmp : string, home : string) -> kqtc.pkg.build.BuildResult {
+    var options : kqtc.pkg.build.Options = _options(tmp, home)
+    options.no_implicit_libs = false
+    var manifest : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.parse(io.file.read_file(_join(dir, "koloq.toml")), "")
+    return kqtc.pkg.build.build(manifest, dir, options)
+}
+
+// Two workspaces built one after the other by kqtc.pkg.build in this process, the library
+// they share changed in between by as many bytes (the compiler's state of a process, the
+// decoded metadata, is keyed by content): each sees the library as it is when it is built.
+fn test_two_workspaces_in_one_process_keep_nothing() {
+    if not _std_lib_available() {
+        io.eprintln("skipped: KOLOQ_STD_LIB has no built standard library here (run build/build_stdlib.sh)")
+        return
+    }
+    var tmp : string = _tmp()
+    var lib : string = _join(tmp, "shared")
+    fs.mkdir_all(lib)
+    io.file.write_file(_join(lib, "koloq.toml"), "[package]\nname = \"shared\"\nversion = \"1.0.0\"\ntargets = [\"kqs\"]\n")
+    io.file.write_file(_src_file(lib, "lib.kq"), "module shared\n\nexport fn v() -> int32 {{\n    return 1\n}}\n")
+    var first : string = _workspace(tmp, "first", lib)
+    var second : string = _workspace(tmp, "second", lib)
+
+    test.assert_eq<string>(_ran(_build_workspace(first, tmp, "home-first"), "first"), "1")
+    io.file.write_file(_src_file(lib, "lib.kq"), "module shared\n\nexport fn v() -> int32 {{\n    return 2\n}}\n")
+    test.assert_eq<string>(_ran(_build_workspace(second, tmp, "home-second"), "second"), "2")
+    test.assert_eq<string>(_ran(_build_workspace(first, tmp, "home-first"), "first"), "2")
+    fs.remove_dir(tmp, true)
+}
+
+fn main() {
+    var suite : test.TestSuite = test.TestSuite("kqtc.pkg.build (orchestrator)")
+    suite.add("two_workspaces_in_one_process_keep_nothing", test_two_workspaces_in_one_process_keep_nothing)
+    suite.add("two_package_build_end_to_end", test_two_package_build_end_to_end)
+    suite.add("diamond_dependency_built_once", test_diamond_dependency_built_once)
+    suite.add("rebuild_skips_already_built_dependency", test_rebuild_skips_already_built_dependency)
+    suite.add("lockfile_is_written", test_lockfile_is_written)
+    suite.add("context_toml_is_written_and_reproducible", test_context_toml_is_written_and_reproducible)
+    suite.add("toolchain_mismatch_aborts_before_resolving", test_toolchain_mismatch_aborts_before_resolving)
+    suite.add("dependency_without_library_target_raises", test_dependency_without_library_target_raises)
+    suite.add("nxa_dependency_builds_with_identity", test_nxa_dependency_builds_with_identity)
+    suite.add("release_and_debug_produce_distinct_artifacts", test_release_and_debug_produce_distinct_artifacts)
+    suite.add("nxa_debug_flag_follows_the_profile", test_nxa_debug_flag_follows_the_profile)
+    suite.add("nxe_root_is_runnable_via_nvm", test_nxe_root_is_runnable_via_nvm)
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add_suite(suite)
+    os.exit(runner.run_and_report())
+}

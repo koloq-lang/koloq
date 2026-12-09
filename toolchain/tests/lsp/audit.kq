@@ -1,0 +1,196 @@
+/#
+The fixed loads of the performance audit (step 7.12) that run inside the
+server, driven through its messages as an editor sends them (`Server.handle`,
+the JSON included): for each document given, its opening and analysis, then
+hover, definition and completion at up to 200 names spread over it (median and
+95th percentile), the references and the renaming of its most named
+declaration. Times in milliseconds, on the clock of the VM.
+
+Usage: audit <file.kq>...
+Prints one line per document: `<file> open=<ms> hover=<median>/<p95> definition=...
+completion=... references=<ms> (<n>) rename=<ms> names=<n>`.
+#/
+program audit
+
+import io
+import io.file
+import os
+import time
+import kqtc.lsp.analysis
+import kqtc.lsp.server
+import kqtc.lsp.workspace
+import encoding.json
+
+fn main() {
+    var argv : array<string, 0> = os.args()
+    var options : kqtc.lsp.server.ServerOptions = kqtc.lsp.server.ServerOptions()
+    options.sync = true
+    var server : kqtc.lsp.server.Server = kqtc.lsp.server.Server(options)
+    var started : time.Instant = time.monotonic()
+    var hello : encoding.json.JsonValue = encoding.json.json_object()
+    hello.set("jsonrpc", encoding.json.json_string("2.0"))
+    hello.set("id", encoding.json.json_int(1))
+    hello.set("method", encoding.json.json_string("initialize"))
+    var params : encoding.json.JsonValue = encoding.json.json_object()
+    params.set("capabilities", encoding.json.json_object())
+    hello.set("params", params)
+    server.handle(hello)
+    io.println("initialize={time.monotonic().since(started).as_millis()}")
+    server.outgoing = []
+    var i : int32 = 1
+    while i < argv.len() {
+        measure(server, argv[i])
+        i = i + 1
+    }
+}
+
+/# The milliseconds since `t`. #/
+fn since(t : time.Instant) -> int64 {
+    return time.monotonic().since(t).as_millis()
+}
+
+fn measure(var server : kqtc.lsp.server.Server, path : string) {
+    var text : string = io.file.read_bytes(path).from_utf8()
+    var uri : string = kqtc.lsp.workspace.uri_of(path)
+    var open : encoding.json.JsonValue = encoding.json.json_object()
+    open.set("jsonrpc", encoding.json.json_string("2.0"))
+    open.set("method", encoding.json.json_string("textDocument/didOpen"))
+    var doc : encoding.json.JsonValue = encoding.json.json_object()
+    doc.set("uri", encoding.json.json_string(uri))
+    doc.set("languageId", encoding.json.json_string("koloq"))
+    doc.set("version", encoding.json.json_int(1))
+    doc.set("text", encoding.json.json_string(text))
+    var params : encoding.json.JsonValue = encoding.json.json_object()
+    params.set("textDocument", doc)
+    open.set("params", params)
+    var t : time.Instant = time.monotonic()
+    server.handle(open)
+    var open_ms : int64 = since(t)
+    server.outgoing = []
+    var a : kqtc.lsp.analysis.Analysis = server.analysis_for(uri)
+    // The names of the document, up to 200, spread over it; the most named declaration.
+    var names : array<int32, 0> = a.names_in_order()
+    var own : array<int32, 0> = []
+    for var n in names {
+        var line : int32 = a.tree.lines[n] - 1
+        if not a.in_unit() or (line >= a.unit_starts[a.document] and line < a.unit_ends[a.document]) {
+            own.append(n)
+        }
+    }
+    var picked : array<int32, 0> = []
+    var step : int32 = own.len() / 200 + 1
+    var k : int32 = 0
+    while k < own.len() {
+        picked.append(own[k])
+        k = k + step
+    }
+    var counts : map<int32, int32> = {}
+    var best : int32 = -1
+    var best_count : int32 = 0
+    var best_name : int32 = -1
+    for var n in own {
+        var d : int32 = a.declaration_of(n)
+        if d >= 0 and d < a.own_nodes {
+            var c : int32 = 1
+            if counts.contains(d) {
+                c = counts[d] + 1
+            }
+            counts[d] = c
+            if c > best_count {
+                best_count = c
+                best = d
+                best_name = n
+            }
+        }
+    }
+    var line_of : string = path
+    line_of = line_of + " open={open_ms}"
+    for var method in ["textDocument/hover", "textDocument/definition", "textDocument/completion"] {
+        var times : array<int64, 0> = []
+        for var n in picked {
+            var request : encoding.json.JsonValue = position_request(method, uri, a, n)
+            var s : time.Instant = time.monotonic()
+            server.handle(request)
+            times.append(since(s))
+            server.outgoing = []
+        }
+        line_of = line_of + " " + method.substring(13, method.len()) + "=" + percentiles(times)
+    }
+    if best_name >= 0 {
+        var refs : encoding.json.JsonValue = position_request("textDocument/references", uri, a, best_name)
+        var context : encoding.json.JsonValue = encoding.json.json_object()
+        context.set("includeDeclaration", encoding.json.json_bool(true))
+        var p : encoding.json.JsonValue = refs.get("params")
+        p.set("context", context)
+        refs.set("params", p)
+        var s : time.Instant = time.monotonic()
+        server.handle(refs)
+        var refs_ms : int64 = since(s)
+        var found : int32 = 0
+        if server.outgoing.len() > 0 {
+            // The messages to write are encoded: the answer read back.
+            var answer : encoding.json.JsonValue = encoding.json.parse(server.outgoing[0])
+            if answer.has("result") and answer.get("result").is_array() {
+                found = answer.get("result").len()
+            }
+        }
+        server.outgoing = []
+        var rename : encoding.json.JsonValue = position_request("textDocument/rename", uri, a, best_name)
+        var rp : encoding.json.JsonValue = rename.get("params")
+        rp.set("newName", encoding.json.json_string("zz_audit_name"))
+        rename.set("params", rp)
+        s = time.monotonic()
+        server.handle(rename)
+        var rename_ms : int64 = since(s)
+        server.outgoing = []
+        line_of = line_of + " references={refs_ms} ({found}) rename={rename_ms} '" + a.sema.name_of(best) + "'"
+    }
+    line_of = line_of + " names={own.len()}"
+    io.println(line_of)
+}
+
+/# A request `method` at the position of the name node `n` of the analysis `a`, in the document's coordinates. #/
+fn position_request(method : string, uri : string, a : kqtc.lsp.analysis.Analysis, n : int32) -> encoding.json.JsonValue {
+    var line : int32 = a.tree.lines[n] - 1
+    if a.in_unit() {
+        line = line - a.unit_starts[a.document]
+    }
+    var position : encoding.json.JsonValue = encoding.json.json_object()
+    position.set("line", encoding.json.json_int(cast<int64>(line)))
+    position.set("character", encoding.json.json_int(cast<int64>(a.tree.columns[n] - 1)))
+    var document : encoding.json.JsonValue = encoding.json.json_object()
+    document.set("uri", encoding.json.json_string(uri))
+    var params : encoding.json.JsonValue = encoding.json.json_object()
+    params.set("textDocument", document)
+    params.set("position", position)
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("jsonrpc", encoding.json.json_string("2.0"))
+    out.set("id", encoding.json.json_int(7))
+    out.set("method", encoding.json.json_string(method))
+    out.set("params", params)
+    return out
+}
+
+/# `<median>/<95th percentile>` of `times`. #/
+fn percentiles(times : array<int64, 0>) -> string {
+    if times.len() == 0 {
+        return "-"
+    }
+    var sorted : array<int64, 0> = times
+    var i : int32 = 1
+    while i < sorted.len() {
+        var v : int64 = sorted[i]
+        var j : int32 = i - 1
+        while j >= 0 and sorted[j] > v {
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        }
+        sorted[j + 1] = v
+        i = i + 1
+    }
+    var p95 : int32 = (sorted.len() * 95) / 100
+    if p95 >= sorted.len() {
+        p95 = sorted.len() - 1
+    }
+    return "{sorted[sorted.len() / 2]}/{sorted[p95]}"
+}

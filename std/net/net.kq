@@ -1,0 +1,734 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Transport networking: TCP connections, UDP datagrams, DNS resolution. Built in pure
+Koloq on top of `net.socket` (no natives of its own in this module). Explicit import:
+`import net`.
+
+Design choices, and the reason for each (the guide chapter doc/lang/guide/78-net.md
+shows the module in use):
+- The address types are re-exported from `net.addr` by qualified type aliases.
+  The syntax has no `=`: `typealias IpVersion enum net.addr.IpVersion` (the
+  `enum`/`struct` keyword goes before the qualified target; see guide §17.3).
+  Code that imports `net` names them `net.IpVersion`, `net.IpAddr`,
+  `net.SocketAddr` and `net.Datagram`; they are the same types as `net.addr`'s,
+  not copies, so a value passes between `net`, `net.addr` and `net.socket`
+  without a conversion. Three properties of the toolchain make this work: a
+  `typedef` or `typealias` qualified to ANOTHER module is parsed in full; the
+  alias is dereferenced at every use site; and the linker's dead-type
+  elimination, when it packages a `.kqs` library, counts a local variable
+  declared inside a nested block (`while`/`if`, not the function scope itself)
+  as a use of its type -- the case of `resolve()` (`var version : enum
+  IpVersion = ...` inside the `while`). Were the type pruned from `net.kqs`'s
+  RTTI, its first use would fail at run time (`Invalid type: incompatible
+  type`). The test `111_typedef_typealias_cross_module.kq` covers all three.
+- A datagram's sender is `Datagram.source`, not `from`: `from` is a reserved
+  keyword of the language, and a field cannot take its name — see
+  net.addr.nx.
+- Making `TcpStream extends io.Writer` (in the style of `io.file.File`) contradicts
+  payloads typed `array<uint8>`, not `string`:
+  `io.stream.Writer.write` is typed `string`, incompatible with an override
+  `write(data: array<uint8,0>)`. Resolved via COMPOSITION rather than inheritance:
+  `TcpStream`/`TcpListener`/`UdpSocket` wrap a `net.socket.Socket` (delegating
+  directly, same `array<uint8,0>` types); `TcpStream.reader()`/`writer()` reuse as-is
+  the `io.stream` adapters already provided by `net.socket.Socket` for text interop,
+  without duplicating that logic or adding a new cross-module inheritance chain (an
+  area that already surfaced several deep compiler bugs while implementing
+  `net.socket`).
+- `resolve`/`UdpSocket.send_to`/`recv_from` rely on natives added to `net.socket`
+  beyond its original spec (`NET_RESOLVE` implemented,
+  `NET_SOCKET_SENDTO`/`RECVFROM`/`RECVFROM_IP`/`RECVFROM_PORT`) — see net.socket.nx.
+- `TcpListener.bind` does not take a `backlog` (absent from the spec): an internal
+  constant (`__DEFAULT_BACKLOG = 128`) is used instead.
+- `resolve`/`parse_addr` assume a host that is already in textual IP address form for
+  `parse_addr` (the spec's two examples, `"127.0.0.1:8080"`/`"[::1]:9000"`, are
+  numeric); domain name resolution goes through `resolve`, separately.
+@since 1.0
+#/
+module net
+
+#require(library="base.kqs")
+import root
+import stdext
+import net.addr
+import net.socket
+import io.stream
+import fs
+import time
+import unicode
+
+/# IP address version. @since 1.0 #/
+export typealias IpVersion enum net.addr.IpVersion
+
+/#
+IP address (host without a port). Covers IPv4 and IPv6 (canonical text form).
+@field text     Textual representation (e.g. `"127.0.0.1"`, `"::1"`).
+@field version  `IpVersion.V4` or `IpVersion.V6`.
+#/
+export typealias IpAddr struct net.addr.IpAddr
+
+/#
+Network endpoint: an IP address and a port.
+@field ip    The host's IP address.
+@field port  The port (0-65535).
+#/
+export typealias SocketAddr struct net.addr.SocketAddr
+
+/#
+Received datagram: data + sender address.
+@field data    The received bytes.
+@field source  The source address.
+#/
+export typealias Datagram struct net.addr.Datagram
+
+/#
+Network error: failed connection, port unavailable, failed DNS resolution...
+@since 1.0
+#/
+export class NetException extends root.Exception {
+    /# Builds the network exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers.
+// ---------------------------------------------------------------------------
+
+fn __family_for(addr : struct SocketAddr) -> enum net.socket.AddressFamily {
+    if addr.ip.version == enum IpVersion.V6 {
+        return enum net.socket.AddressFamily.INET6
+    }
+    return enum net.socket.AddressFamily.INET
+}
+
+// Index of the LAST occurrence of `ch` in `s`, or -1 (stdext's `find` only searches
+// forward from a start offset) — same helper as net.url.kq's own __rfind_char.
+fn __rfind_char(s : string, ch : char) -> int32 {
+    var i : int32 = s.len() - 1
+    while i >= 0 {
+        if s.char_at(i) == ch {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn __parse_port(s : string) -> uint16 {
+    if s.len() == 0 {
+        throw NetException()
+    }
+    var i : int32 = 0
+    var value : int32 = 0
+    while i < s.len() {
+        var c : char = s.char_at(i)
+        if not c.is_digit() {
+            throw NetException()
+        }
+        value = value * 10 + (c.to_code() - 48)
+        i = i + 1
+    }
+    if value > 65_535 {
+        throw NetException()
+    }
+    return cast<uint16>(value)
+}
+
+// ---------------------------------------------------------------------------
+// DNS resolution / address parsing.
+// ---------------------------------------------------------------------------
+
+#native(function="net_resolve", id=0x0E01)
+fn __net_resolve(host : string) -> string
+
+/#
+A host name as it goes on the wire: a name written only in ASCII is returned as
+it is; a name with a character beyond ASCII (`"bücher.example"`) is put in
+normalization form C, in lowercase, and each such label is written `xn--` + its
+Punycode (`"xn--bcher-kva.example"`), the form DNS, TLS and HTTP use.
+
+This is not the whole of IDNA: the characters a name may hold, the rules for
+right-to-left scripts and the special mappings of a few letters are not checked.
+A name those rules forbid is converted like any other, and the DNS answers that
+it does not exist.
+@param host  The host name, an IP address, or a name already in ASCII.
+@returns     Its ASCII form.
+@throws NetException  If a converted label is empty or longer than 63 characters,
+                      or the converted name longer than 253.
+@since 1.0
+#/
+export fn host_to_ascii(host : string) -> string {
+    var ascii : bool = true
+    for var c in host.chars() {
+        if c.to_code() > 126 {
+            ascii = false
+            break
+        }
+    }
+    if ascii {
+        return host
+    }
+    var name : string = unicode.domain_to_ascii(unicode.to_lower(unicode.normalize(enum unicode.NormalizationForm.NFC, host)))
+    var bare : string = name
+    if bare.ends_with(".") {
+        bare = bare.substring(0, bare.len() - 1)
+    }
+    if bare.len() > 253 {
+        var long : NetException = NetException()
+        long.message = "the host name '" + host + "' is longer than 253 characters once converted"
+        throw long
+    }
+    for var label in bare.split(".") {
+        if label.len() == 0 or label.len() > 63 {
+            var bad : NetException = NetException()
+            bad.message = "the host name '" + host + "' has an empty label, or one longer than 63 characters once converted"
+            throw bad
+        }
+    }
+    return name
+}
+
+/#
+Resolves a hostname to a list of IP addresses (DNS), via `net.socket`. A name
+with characters beyond ASCII is resolved in its ASCII form (`host_to_ascii`).
+@param host  The hostname to resolve (e.g. `"example.com"`).
+@returns     The IP addresses found (IPv4 and/or IPv6).
+@throws NetException  If resolution fails (unknown host, DNS error), or the name
+                      cannot be converted (`host_to_ascii`).
+#/
+export fn resolve(host : string) -> array<struct IpAddr> {
+    var joined : string = __net_resolve(host_to_ascii(host))
+    if joined.len() == 0 {
+        throw NetException()
+    }
+    var out : array<struct IpAddr> = []
+    var parts : array<string> = joined.split("\n")
+    var i : int32 = 0
+    while i < parts.len() {
+        var ip_text : string = parts[i]
+        var version : enum IpVersion = enum IpVersion.V4
+        if ip_text.find(":") >= 0 {
+            version = enum IpVersion.V6
+        }
+        out.append({ text: ip_text, version: version })
+        i = i + 1
+    }
+    return out
+}
+
+/#
+Builds a `SocketAddr` from a `host:port` string (e.g.
+`"127.0.0.1:8080"`, `"[::1]:9000"`). The host must be a literal IP address (use
+`resolve` for a domain name); an IPv6 address is written in brackets.
+@param s  The `host:port` string.
+@returns  The parsed address.
+@throws NetException  If the string is malformed: no port, a port that is not a
+                      number from 0 to 65535, a host that is not an IP address,
+                      or an IPv6 address without its brackets.
+#/
+export fn parse_addr(s : string) -> struct SocketAddr {
+    if s.starts_with("[") {
+        var close_idx : int32 = s.find("]")
+        if close_idx < 0 {
+            throw __addr_error(s, "the '[' of its IPv6 address is not closed")
+        }
+        var host : string = s.substring(1, cast<int32>(close_idx))
+        var remainder : string = s.substring(cast<int32>(close_idx) + 1, s.len())
+        if not remainder.starts_with(":") {
+            throw __addr_error(s, "it has no port")
+        }
+        var bare : string = host
+        var zone : int32 = bare.find("%")
+        if zone >= 0 {
+            bare = bare.substring(0, zone)
+        }
+        if bare.find(":") < 0 or __v6(bare).len() != 16 {
+            throw __addr_error(s, "'" + host + "' is not an IPv6 address")
+        }
+        var port : uint16 = __addr_port(s, remainder.substring(1, remainder.len()))
+        return { ip: { text: host, version: enum IpVersion.V6 }, port: port }
+    }
+
+    var c_idx : int32 = __rfind_char(s, ':')
+    if c_idx < 0 {
+        throw __addr_error(s, "it has no port")
+    }
+    var host2 : string = s.substring(0, c_idx)
+    if host2.find(":") >= 0 {
+        throw __addr_error(s, "an IPv6 address is written in brackets, as in '[::1]:80'")
+    }
+    if __v4(host2).len() != 4 {
+        throw __addr_error(s, "'" + host2 + "' is not an IP address (resolve a name with net.resolve)")
+    }
+    var port2 : uint16 = __addr_port(s, s.substring(c_idx + 1, s.len()))
+    return { ip: { text: host2, version: enum IpVersion.V4 }, port: port2 }
+}
+
+fn __addr_error(s : string, why : string) -> NetException {
+    var e : NetException = NetException()
+    e.message = "invalid address '" + s + "': " + why
+    return e
+}
+
+fn __addr_port(s : string, port : string) -> uint16 {
+    try {
+        return __parse_port(port)
+    } catch {
+        throw __addr_error(s, "'" + port + "' is not a port from 0 to 65535")
+    }
+}
+
+// The bytes of an IPv4 or IPv6 address in text, or none when the text is not one: the
+// same reading as net.addr's, which parse_addr needs to refuse a name.
+fn __v4(text : string) -> array<uint8> {
+    var parts : array<string> = text.split(".")
+    if parts.len() != 4 {
+        return []
+    }
+    var out : array<uint8> = []
+    for var p in parts {
+        if p.len() == 0 or p.len() > 3 {
+            return []
+        }
+        var n : int32 = 0
+        var i : int32 = 0
+        while i < p.len() {
+            var c : char = p.char_at(i)
+            if c < '0' or c > '9' {
+                return []
+            }
+            n = n * 10 + (cast<int32>(c) - cast<int32>('0'))
+            i = i + 1
+        }
+        if n > 255 {
+            return []
+        }
+        out.append(cast<uint8>(n))
+    }
+    return out
+}
+
+fn __hex(c : char) -> int32 {
+    if c >= '0' and c <= '9' {
+        return cast<int32>(c) - cast<int32>('0')
+    }
+    if c >= 'a' and c <= 'f' {
+        return cast<int32>(c) - cast<int32>('a') + 10
+    }
+    if c >= 'A' and c <= 'F' {
+        return cast<int32>(c) - cast<int32>('A') + 10
+    }
+    return -1
+}
+
+// The 16-bit groups of `part` (colon-separated, the last one maybe an IPv4 address) as
+// bytes. When one is not a group, 17 bytes -- more than an address holds -- so that the
+// caller's length checks refuse the text.
+fn __groups(part : string) -> array<uint8> {
+    var out : array<uint8> = []
+    if part.len() == 0 {
+        return out
+    }
+    var groups : array<string> = part.split(":")
+    var k : int32 = 0
+    while k < groups.len() {
+        var g : string = groups[k]
+        if k == groups.len() - 1 and g.find(".") >= 0 {
+            var v4 : array<uint8> = __v4(g)
+            if v4.len() != 4 {
+                return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            }
+            out.extend(v4)
+            return out
+        }
+        if g.len() == 0 or g.len() > 4 {
+            return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        }
+        var n : int32 = 0
+        var i : int32 = 0
+        while i < g.len() {
+            var d : int32 = __hex(g.char_at(i))
+            if d < 0 {
+                return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            }
+            n = n * 16 + d
+            i = i + 1
+        }
+        out.append(cast<uint8>(n >> 8))
+        out.append(cast<uint8>(n & 0xff))
+        k = k + 1
+    }
+    return out
+}
+
+fn __v6(text : string) -> array<uint8> {
+    var gap : int32 = text.find("::")
+    if gap < 0 {
+        var all : array<uint8> = __groups(text)
+        if all.len() != 16 {
+            return []
+        }
+        return all
+    }
+    if text.find("::", gap + 1) >= 0 {
+        return []
+    }
+    var head : array<uint8> = __groups(text.substring(0, gap))
+    var tail : array<uint8> = __groups(text.substring(gap + 2, text.len()))
+    if head.len() + tail.len() > 14 {
+        return []
+    }
+    var out : array<uint8> = head
+    while out.len() + tail.len() < 16 {
+        out.append(0)
+    }
+    out.extend(tail)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// TCP.
+// ---------------------------------------------------------------------------
+
+const __DEFAULT_BACKLOG : int32 = 128
+
+/#
+Established TCP connection. Exposes raw-byte read/write, plus `io.stream.Reader`/
+`Writer` adapters for text interop. Obtained via `connect` (client) or
+`TcpListener.accept` (server).
+@since 1.0
+#/
+export class TcpStream implements root.Closeable {
+    private var sock : net.socket.Socket
+
+    fn init(sock : net.socket.Socket) {
+        self.sock = sock
+    }
+
+    /#
+    Opens a client TCP connection to a remote address.
+    @param addr     The server's address.
+    @param timeout  Maximum time to establish the connection.
+    @returns        The connected stream.
+    @throws NetException  If the connection fails (refused, unreachable, timed out).
+    #/
+    static fn connect(addr : struct SocketAddr, timeout : time.Duration) -> TcpStream {
+        var s : net.socket.Socket = net.socket.Socket.create(__family_for(addr), enum net.socket.SocketType.STREAM)
+        s.set_timeout(timeout)
+        s.connect(addr)
+        return TcpStream(s)
+    }
+
+    /#
+    Reads at most `max` bytes from the connection (blocking).
+    @param max  Maximum number of bytes to read.
+    @returns    The bytes read (empty array if the connection is closed / EOF).
+    @throws NetException  On a read error or timeout.
+    #/
+    fn read(max : int32) -> array<uint8> {
+        return self.sock.recv(max)
+    }
+
+    /#
+    Reads until the connection is closed by the peer.
+    @returns  All of the remaining bytes.
+    @throws NetException  On a read error or timeout.
+    #/
+    fn read_all() -> array<uint8> {
+        var out : array<uint8> = []
+        var chunk : array<uint8> = self.sock.recv(4096)
+        while chunk.len() > 0 {
+            out.extend(chunk)
+            chunk = self.sock.recv(4096)
+        }
+        return out
+    }
+
+    /#
+    Writes bytes to the connection.
+    @param data  The bytes to send.
+    @returns     The number of bytes written.
+    @throws NetException  On a write error or timeout.
+    #/
+    fn write(data : array<uint8>) -> int32 {
+        return self.sock.send(data)
+    }
+
+    /#
+    Sets the timeout for read/write operations.
+    @param d  The maximum wait duration. A duration <= 0 disables the timeout.
+    #/
+    fn set_timeout(d : time.Duration) {
+        self.sock.set_timeout(d)
+    }
+
+    /# Closes the connection. #/
+    fn close() {
+        self.sock.close()
+    }
+
+    /#
+    Adapts the connection to an `io.stream.Reader` (for `io.stream.copy` etc.).
+    @returns  A stream reader backed by this connection.
+    #/
+    fn reader() -> io.stream.Reader {
+        return self.sock.reader()
+    }
+
+    /#
+    Adapts the connection to an `io.stream.Writer` (for `io.stream.copy` etc.).
+    @returns  A stream writer backed by this connection.
+    #/
+    fn writer() -> io.stream.Writer {
+        return self.sock.writer()
+    }
+}
+
+/#
+TCP listener: binds to a local address and accepts incoming connections.
+@since 1.0
+#/
+export class TcpListener implements root.Closeable {
+    private var sock : net.socket.Socket
+
+    fn init(sock : net.socket.Socket) {
+        self.sock = sock
+    }
+
+    /#
+    Creates a listener bound to a local address.
+    @param addr  The address to listen on.
+    @returns     The listener, ready to accept.
+    @throws NetException  If the bind fails (port already in use, invalid address).
+    #/
+    static fn bind(addr : struct SocketAddr) -> TcpListener {
+        var s : net.socket.Socket = net.socket.Socket.create(__family_for(addr), enum net.socket.SocketType.STREAM)
+        s.listen_on(addr, __DEFAULT_BACKLOG)
+        return TcpListener(s)
+    }
+
+    /#
+    Accepts the next incoming connection (blocking). Inside an actor, consume it via
+    `await`; to serve multiple clients, `spawn` an actor per accepted connection.
+    @returns  The stream connected to the client.
+    @throws NetException  On an accept error.
+    #/
+    fn accept() -> TcpStream {
+        return TcpStream(self.sock.accept())
+    }
+
+    /#
+    The local port the listener is bound to: after a bind to port 0, the one the system
+    picked.
+    @returns  The port.
+    @throws NetException  If it cannot be read.
+    #/
+    fn local_port() -> uint16 {
+        return self.sock.local_port()
+    }
+
+    /# Closes the listener. #/
+    fn close() {
+        self.sock.close()
+    }
+}
+
+/#
+A connection over a local socket, addressed by a path: the stream a program of the same
+machine opens with `LocalStream.connect`, or that `LocalListener.accept` gives. Its peer's
+identity (`peer_identity`) says which user and process is at the other end.
+@since 1.0
+#/
+export class LocalStream implements root.Closeable {
+    private var sock : net.socket.Socket
+
+    fn init(sock : net.socket.Socket) {
+        self.sock = sock
+    }
+
+    /#
+    Connects to the local server listening at `path`.
+    @param path  The server's path, at most 103 bytes.
+    @returns     The connected stream.
+    @throws net.socket.SocketException  If no server listens there, or the path is too long.
+    #/
+    static fn connect(path : string) -> LocalStream {
+        var s : net.socket.Socket = net.socket.Socket.create(enum net.socket.AddressFamily.LOCAL, enum net.socket.SocketType.STREAM)
+        s.connect_path(path)
+        return LocalStream(s)
+    }
+
+    /#
+    Reads at most `max` bytes (blocking).
+    @param max  Maximum number of bytes to read.
+    @returns    The bytes read (empty at the end of the stream).
+    @throws net.socket.SocketException  On a read error.
+    #/
+    fn read(max : int32) -> array<uint8> {
+        return self.sock.recv(max)
+    }
+
+    /#
+    Writes bytes.
+    @param data  The bytes to send.
+    @returns     The number of bytes written.
+    @throws net.socket.SocketException  On a write error.
+    #/
+    fn write(data : array<uint8>) -> int32 {
+        return self.sock.send(data)
+    }
+
+    /#
+    Who is at the other end: the user and the process, as the system says it.
+    @returns  The peer's identity.
+    @throws net.socket.SocketException  If it cannot be read.
+    #/
+    fn peer_identity() -> struct net.socket.PeerIdentity {
+        return self.sock.peer_identity()
+    }
+
+    /# The underlying socket (to pass a socket over it, `send_socket`). @returns The socket. #/
+    fn socket() -> net.socket.Socket {
+        return self.sock
+    }
+
+    /# Closes the connection. #/
+    fn close() {
+        self.sock.close()
+    }
+
+    /# The connection as an `io.stream.Reader`. @returns The reader. #/
+    fn reader() -> io.stream.Reader {
+        return self.sock.reader()
+    }
+
+    /# The connection as an `io.stream.Writer`. @returns The writer. #/
+    fn writer() -> io.stream.Writer {
+        return self.sock.writer()
+    }
+}
+
+/#
+A server of local sockets: it listens at a path and accepts the programs of the same machine
+that connect there.
+@since 1.0
+#/
+export class LocalListener implements root.Closeable {
+    private var sock : net.socket.Socket
+    private var at : string
+
+    fn init(sock : net.socket.Socket, at : string) {
+        self.sock = sock
+        self.at = at
+    }
+
+    /#
+    Listens at `path`, which must not exist yet (remove the file an earlier server left).
+    @param path  The path to listen at, at most 103 bytes.
+    @returns     The listener, ready to accept.
+    @throws net.socket.SocketException  If the path exists, its directory is missing, or it is
+                                        too long.
+    #/
+    static fn bind(path : string) -> LocalListener {
+        var s : net.socket.Socket = net.socket.Socket.create(enum net.socket.AddressFamily.LOCAL, enum net.socket.SocketType.STREAM)
+        s.bind_path(path)
+        s.listen(__DEFAULT_BACKLOG)
+        return LocalListener(s, path)
+    }
+
+    /#
+    Accepts the next connection (blocking).
+    @returns  The stream connected to the client.
+    @throws net.socket.SocketException  On an accept error.
+    #/
+    fn accept() -> LocalStream {
+        return LocalStream(self.sock.accept())
+    }
+
+    /# The path the listener is bound to. @returns The path. #/
+    fn path() -> string {
+        return self.at
+    }
+
+    /# Closes the listener and removes its path. #/
+    fn close() {
+        self.sock.close()
+        if fs.exists(self.at) {
+            fs.remove(self.at)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UDP.
+// ---------------------------------------------------------------------------
+
+/#
+UDP socket (connectionless datagrams). Bound to a local address.
+@since 1.0
+#/
+export class UdpSocket implements root.Closeable {
+    private var sock : net.socket.Socket
+
+    fn init(sock : net.socket.Socket) {
+        self.sock = sock
+    }
+
+    /#
+    Creates a UDP socket bound to a local address.
+    @param addr  The local address.
+    @returns     The socket, ready to send/receive.
+    @throws NetException  If the bind fails.
+    #/
+    static fn bind(addr : struct SocketAddr) -> UdpSocket {
+        var s : net.socket.Socket = net.socket.Socket.create(__family_for(addr), enum net.socket.SocketType.DGRAM)
+        s.bind(addr)
+        return UdpSocket(s)
+    }
+
+    /#
+    The local port the socket is bound to: after a bind to port 0, the one the system
+    picked.
+    @returns  The port.
+    @throws NetException  If it cannot be read.
+    #/
+    fn local_port() -> uint16 {
+        return self.sock.local_port()
+    }
+
+    /#
+    Sends a datagram to a remote address.
+    @param data  The bytes to send.
+    @param addr  The destination address.
+    @returns     The number of bytes sent.
+    @throws NetException  On a send error.
+    #/
+    fn send_to(data : array<uint8>, addr : struct SocketAddr) -> int32 {
+        return self.sock.send_to(data, addr)
+    }
+
+    /#
+    Receives the next datagram (blocking): data and source address.
+    @param max  Maximum number of bytes to receive.
+    @returns    The received datagram.
+    @throws NetException  On a receive error.
+    #/
+    fn recv_from(max : int32) -> struct Datagram {
+        return self.sock.recv_from(max)
+    }
+
+    /#
+    Sets the timeout for operations.
+    @param d  The maximum wait duration (<= 0 = infinite).
+    #/
+    fn set_timeout(d : time.Duration) {
+        self.sock.set_timeout(d)
+    }
+
+    /# Closes the socket. #/
+    fn close() {
+        self.sock.close()
+    }
+}

@@ -1,0 +1,462 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-mcp — the toolchain's MCP server for assistants
+// ===========================================================================
+//
+// The specification is doc/tools/spec/koloq-mcp/. This file: the command line (1.1), the
+// toolchain found from the environment (5.2), the log (1.4), the base of every tool
+// (one log line per call, an internal error as an error of the call, 3.3 rule 4) and
+// the server (1.3). The tools: snippet.kq (koloq_check_snippet, koloq_run_snippet), library.kq (koloq_doc,
+// koloq_search_stdlib), guide.kq (koloq_search_guide), project.kq (the project tools), code.kq (the project's code), debug.kq (koloq_debug), apps.kq (packages and applications).
+//
+// The twenty tools of the specification's 2.1: those without a project, the project tools,
+// the project's code, the debugger, the packages and the applications.
+
+program kqmcp
+
+import io
+import kqtc.names
+import io.file
+import os
+import fs
+import time
+import ai
+import ai.schema
+import encoding.json
+import mcp
+import kqtc.driver
+import convert
+
+/# The defaults of the command line (1.1). #/
+const DEFAULT_RUN_TIMEOUT_MS : int64 = 60000
+const DEFAULT_RUN_HEAP : string = "64M"
+
+/# The options of the command line (1.1). #/
+class Options {
+    var project : string
+    var no_project : bool
+    var read_only : bool
+    var no_run : bool
+    var offline : bool
+    var run_timeout_ms : int64
+    var run_heap : string
+    var log_file : string
+    var help : bool
+    var version : bool
+    var error : string
+
+    fn init() var {
+        self.project = ""
+        self.no_project = false
+        self.read_only = false
+        self.no_run = false
+        self.offline = false
+        self.run_timeout_ms = DEFAULT_RUN_TIMEOUT_MS
+        self.run_heap = DEFAULT_RUN_HEAP
+        self.log_file = ""
+        self.help = false
+        self.version = false
+        self.error = ""
+    }
+}
+
+/# Whether `s` is a heap size as `kqvm --heap-size` takes it: digits, then K, M or G or nothing. #/
+fn is_size(s : string) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    var digits : int32 = 0
+    var i : int32 = 0
+    while i < s.len() {
+        var c : string = s.substring(i, i + 1)
+        if c >= "0" and c <= "9" {
+            digits = digits + 1
+        } else if i == s.len() - 1 and (c == "K" or c == "M" or c == "G" or c == "k" or c == "m" or c == "g") {
+            // the unit
+        } else {
+            return false
+        }
+        i = i + 1
+    }
+    return digits > 0
+}
+
+/# Whether `s` is a positive number of milliseconds. #/
+fn is_millis(s : string) -> bool {
+    if s.len() == 0 or s.len() > 12 {
+        return false
+    }
+    var i : int32 = 0
+    while i < s.len() {
+        var c : string = s.substring(i, i + 1)
+        if c < "0" or c > "9" {
+            return false
+        }
+        i = i + 1
+    }
+    return s != "0"
+}
+
+/# The options of `argv` (argv[0] the program); a problem is left in `error` (1.1 rule 1). #/
+fn parse_options(argv : array<string>) -> Options {
+    var o : Options = Options()
+    var i : int32 = 1
+    while i < argv.len() {
+        var tok : string = argv[i]
+        i = i + 1
+        if tok == "--help" or tok == "-h" {
+            o.help = true
+        } else if tok == "--version" {
+            o.version = true
+        } else if tok == "--no-project" {
+            o.no_project = true
+        } else if tok == "--read-only" {
+            o.read_only = true
+        } else if tok == "--no-run" {
+            o.no_run = true
+        } else if tok == "--offline" {
+            o.offline = true
+        } else if tok == "--project" or tok == "--run-timeout" or tok == "--run-heap" or tok == "--log" {
+            if i >= argv.len() {
+                o.error = "option " + tok + " needs a value"
+                return o
+            }
+            var value : string = argv[i]
+            i = i + 1
+            if tok == "--project" {
+                o.project = value
+            } else if tok == "--log" {
+                o.log_file = value
+            } else if tok == "--run-heap" {
+                if not is_size(value) {
+                    o.error = "invalid size for --run-heap: " + value
+                    return o
+                }
+                o.run_heap = value
+            } else {
+                if not is_millis(value) {
+                    o.error = "invalid duration for --run-timeout: " + value + " (milliseconds)"
+                    return o
+                }
+                o.run_timeout_ms = value.parse_int64()
+            }
+        } else {
+            o.error = "unknown option: " + tok
+            return o
+        }
+    }
+    if o.project != "" and o.no_project {
+        o.error = "--project and --no-project cannot be given together"
+    }
+    return o
+}
+
+fn usage() -> string {
+    var s : string = "usage: koloq-mcp [--project <dir>] [--no-project] [--read-only] [--no-run]\n"
+    s = s + "             [--offline] [--run-timeout <ms>] [--run-heap <size>] [--log <file>]\n"
+    s = s + "       koloq-mcp --help | --version\n"
+    return s
+}
+
+fn help_text() -> string {
+    var s : string = usage() + "\nThe Koloq toolchain's MCP server, for assistants (stdio).\n\noptions:\n"
+    s = s + "  --project <dir>    the package or workspace the project tools work on\n"
+    s = s + "  --no-project       no project: the project tools are not offered\n"
+    s = s + "  --read-only        nothing written in the project's sources nor its manifest\n"
+    s = s + "  --no-run           no tool that runs code\n"
+    s = s + "  --offline          no network for the index tools\n"
+    s = s + "  --run-timeout <ms> the longest run a call may ask for (default 60000)\n"
+    s = s + "  --run-heap <size>  the heap of a program koloq_run_snippet runs (default 64M)\n"
+    s = s + "  --log <file>       also append the log to <file>\n"
+    s = s + "  --help, --version  print this help, or the version, and exit\n"
+    return s
+}
+
+/# Where the toolchain is (5.2), the options, the log, and the indexes built at the first call that needs them. #/
+class Context {
+    var options : Options
+    var lib_dir : string
+    var bin_dir : string
+    var doc_dir : string
+    var project : string
+    var library : LibraryIndex
+    var guide : GuideIndex
+    /# Whether a run starts without network (4.5 rule 1), probed at start. #/
+    var no_network : bool
+    /# The words a run is started under to have no network (`network_isolation`). #/
+    var isolation : array<string>
+
+    fn init(options : Options, lib_dir : string, bin_dir : string, doc_dir : string, project : string) var {
+        self.options = options
+        self.lib_dir = lib_dir
+        self.bin_dir = bin_dir
+        self.doc_dir = doc_dir
+        self.project = project
+        self.library = LibraryIndex(lib_dir)
+        // Without the documentation, no archive: the guide is not installed (2.21 rule 2).
+        var archive : string = ""
+        if doc_dir.len() > 0 {
+            archive = doc_dir + "/" + ARCHIVE_NAME
+        }
+        self.guide = GuideIndex(archive)
+        self.no_network = false
+        self.isolation = []
+    }
+
+    /# One line of the log (1.4): standard error, and the `--log` file. #/
+    fn log(line : string) {
+        io.eprintln(line)
+        if self.options.log_file != "" {
+            try {
+                var previous : string = ""
+                if fs.is_file(self.options.log_file) {
+                    previous = io.file.read_file(self.options.log_file)
+                }
+                io.file.write_file(self.options.log_file, previous + line + "\n")
+            } catch (e : root.Exception) {
+                io.eprintln("koloq-mcp: cannot write the log " + self.options.log_file + ": " + e.message)
+            }
+        }
+    }
+
+    /# The program that runs code: `kqvm` of the toolchain. #/
+    fn nvm() -> string {
+        var path : string = self.bin_dir + "/kqvm"
+        if fs.is_file(path) {
+            return path
+        }
+        if fs.is_file(path + ".exe") {
+            return path + ".exe"
+        }
+        return "kqvm"
+    }
+}
+
+/# An error of the call (3.3 rule 2), thrown by a tool: its message is the call's result. #/
+class CallError extends root.Exception {
+    fn init(message : string) {
+        super.init()
+        self.message = message
+    }
+}
+
+/#
+The base of the tools: one log line per call (`<tool> <ms> ms ok|error`, 1.4), an error
+of the call (`CallError`) as an error result with its message, another exception as
+`koloq-mcp internal error: <message>` (3.3 rule 4). A tool implements `run`.
+#/
+class NxTool extends ai.ToolBase {
+    var ctx : Context
+
+    fn init(ctx : Context, name : string, description : string, input : ai.schema.Schema) {
+        super.init(name, description, input)
+        self.ctx = ctx
+    }
+
+    virtual fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        return encoding.json.json_object()
+    }
+
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        var start : time.Instant = time.monotonic()
+        var result : ai.ToolResult = ai.ToolResult.error("")
+        var status : string = "ok"
+        try {
+            result = ai.ToolResult.json(self.run(args))
+        } catch (e : CallError) {
+            result = ai.ToolResult.error(e.message)
+            status = "error"
+        } catch (e : root.Exception) {
+            result = ai.ToolResult.error("koloq-mcp internal error: " + e.message)
+            status = "error"
+            self.ctx.log("koloq-mcp: internal error in " + self.name() + ": " + e.message)
+        }
+        var ms : int64 = start.elapsed().as_millis()
+        self.ctx.log(self.name() + " " + ms.to_string() + " ms " + status)
+        return result
+    }
+}
+
+/# The `string` argument `name` of `args`, or `fallback` when absent. #/
+fn arg_string(args : encoding.json.JsonValue, name : string, fallback : string) -> string {
+    if args.is_object() and args.has(name) and args.get(name).is_string() {
+        return args.get(name).as_string()
+    }
+    return fallback
+}
+
+/# The integer argument `name` of `args`, or `fallback` when absent. #/
+fn arg_int(args : encoding.json.JsonValue, name : string, fallback : int64) -> int64 {
+    if args.is_object() and args.has(name) and args.get(name).is_int() {
+        return args.get(name).as_int()
+    }
+    return fallback
+}
+
+/# The array of strings `name` of `args`, empty when absent. #/
+fn arg_strings(args : encoding.json.JsonValue, name : string) -> array<string> {
+    var out : array<string> = []
+    if args.is_object() and args.has(name) and args.get(name).is_array() {
+        var a : encoding.json.JsonValue = args.get(name)
+        var i : int32 = 0
+        while i < a.len() {
+            if a[i].is_string() {
+                out.append(a[i].as_string())
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/#
+A directory of the toolchain, the variable `name` (5.2): the VM of an installed kit sets it when it
+is not set; `what` says what it holds. Without it, `koloq-mcp` stops when `needed`, else it is "".
+#/
+fn toolchain_dir(name : string, what : string, needed : bool) -> string {
+    var value : string = os.get_env_or(name, "")
+    if value == "" and needed {
+        io.eprintln("koloq-mcp: error: " + name + " is not set (" + what + "): set it, or run the koloq-mcp of an installed kit, whose VM sets it")
+        os.exit(1)
+    }
+    return value
+}
+
+/# The project of the command line (1.2): `--project`, else found from the current directory, else none. #/
+fn find_project(o : Options) -> string {
+    if o.no_project {
+        return ""
+    }
+    var dir : string = fs.cwd()
+    if o.project != "" {
+        dir = o.project
+    }
+    if not fs.is_dir(dir) {
+        return ""
+    }
+    var d : string = fs.real_path(dir)
+    while true {
+        if fs.is_file(d + "/koloq.toml") {
+            return d
+        }
+        var parent : string = kqtc.driver.dir_name(d)
+        if parent == d or parent == "" {
+            return ""
+        }
+        d = parent
+    }
+    return ""
+}
+
+/# What the server tells the client to do with its tools (1.3 rule 2): only the tools it has -- with `--no-run`, none that runs code. #/
+fn instructions(guide : bool, project : bool, run : bool) -> string {
+    var s : string = "Tools of the Koloq toolchain. Koloq is its own language: do not guess its syntax or its library from other languages. "
+    s = s + "Search and read the documentation first: koloq_search_stdlib and koloq_doc for the standard library"
+    if guide {
+        s = s + ", koloq_search_guide for the language (keywords, the braces of a formatted string, var parameters, error codes)"
+    }
+    if run {
+        s = s + ". Then check with koloq_check_snippet, then run with koloq_run_snippet. "
+        s = s + "To try an API or a function step by step, koloq_repl keeps a session from one call to the next: declare, call, look at the value and its type. "
+    } else {
+        s = s + ". Then check with koloq_check_snippet. "
+    }
+    if project and run {
+        s = s + "In the project, koloq_check_project with `file` checks a file you edited in seconds; koloq_check_project, koloq_build, koloq_run and koloq_test build, run and test it as koloq does. "
+    } else if project {
+        s = s + "In the project, koloq_check_project with `file` checks a file you edited in seconds; koloq_check_project and koloq_build build it as koloq does. "
+    }
+    s = s + "A diagnostic's `guide` names the guide's section that explains its code. "
+    if run {
+        s = s + "The tools check code as the compiler sees it: when a result contradicts what the code says, isolate it in a minimal snippet run with koloq_run_snippet, and report it rather than rewrite correct code."
+    } else {
+        s = s + "The tools check code as the compiler sees it: when a result contradicts what the code says, isolate it in a minimal snippet checked with koloq_check_snippet, and report it rather than rewrite correct code."
+    }
+    return s
+}
+
+fn main() {
+    var o : Options = parse_options(os.args())
+    if o.error != "" {
+        io.eprint(usage())
+        io.eprintln("koloq-mcp: error: " + o.error)
+        os.exit(2)
+    }
+    if o.help {
+        io.print(help_text())
+        os.exit(0)
+    }
+    if o.version {
+        io.println("koloq-mcp " + kqtc.driver.NXC_VERSION + " (native)")
+        os.exit(0)
+    }
+    var lib_dir : string = toolchain_dir("KOLOQ_STD_LIB", "the standard library", true)
+    var bin_dir : string = toolchain_dir("KOLOQ_STD_BIN", "the toolchain's programs", true)
+    var doc_dir : string = toolchain_dir("KOLOQ_STD_DOC", "the documentation", false)
+    if not fs.is_dir(lib_dir) {
+        io.eprintln("koloq-mcp: error: no standard library (" + lib_dir + "): set KOLOQ_STD_LIB")
+        os.exit(1)
+    }
+    var project : string = find_project(o)
+    if o.project != "" and project == "" {
+        io.eprintln("koloq-mcp: error: " + o.project + " has no koloq.toml in it or above it")
+        os.exit(1)
+    }
+    var ctx : Context = Context(o, lib_dir, bin_dir, doc_dir, project)
+    if not o.no_run {
+        ctx.isolation = network_isolation()
+        ctx.no_network = ctx.isolation.len() > 0
+    }
+    var guide_state : string = ctx.guide.archive
+    if not ctx.guide.available() {
+        guide_state = "not installed"
+    }
+    var project_state : string = project
+    if project == "" {
+        project_state = "none"
+    }
+    ctx.log("koloq-mcp " + kqtc.driver.NXC_VERSION + ", project " + project_state + ", guide " + guide_state)
+
+    var server : mcp.Server = mcp.Server("koloq-mcp", kqtc.driver.NXC_VERSION, instructions=instructions(ctx.guide.available(), project != "", not o.no_run))
+    var repl : ReplTool = ReplTool(ctx)
+    for var page in doc_pages(ctx.guide.archive) {
+        server.add_resource(page)
+    }
+    for var skill in skill_prompts(doc_dir) {
+        server.add_prompt(skill)
+    }
+    server.add_tool(CheckTool(ctx))
+    if not o.no_run {
+        server.add_tool(RunTool(ctx))
+        server.add_tool(DebugTool(ctx))
+        server.add_tool(repl)
+    }
+    server.add_tool(DocTool(ctx))
+    server.add_tool(SearchStdlibTool(ctx))
+    server.add_tool(SearchGuideTool(ctx))
+    server.add_tool(SearchPackagesTool(ctx))
+    server.add_tool(PackageInfoTool(ctx))
+    server.add_tool(AppInfoTool(ctx))
+    server.add_tool(AppVerifyTool(ctx))
+    if not o.no_run {
+        server.add_tool(AppRunTool(ctx))
+    }
+    if project != "" {
+        server.add_tool(CheckProjectTool(ctx))
+        server.add_tool(BuildTool(ctx))
+        server.add_tool(SymbolsTool(ctx))
+        server.add_tool(SymbolAtTool(ctx))
+        server.add_tool(ReferencesTool(ctx))
+        if not o.no_run {
+            server.add_tool(RunProjectTool(ctx))
+            server.add_tool(TestTool(ctx))
+        }
+        if not o.read_only {
+            server.add_tool(AddTool(ctx))
+        }
+    }
+    server.serve()
+    repl.close_all()
+    os.exit(0)
+}

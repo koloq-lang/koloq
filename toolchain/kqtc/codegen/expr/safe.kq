@@ -1,0 +1,213 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.codegen.expr: `r?.m` and `a ?? b`, a test of `nil` and jumps.
+module kqtc.codegen.expr
+
+import kqtc.codegen.session
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+
+/# Jump to `label` when the reference in `slot` (of the VM type `vm`) is `nil` (`when_nil`), or when it is not: one fused compare-and-jump against `nil`. #/
+fn _jump_on_nil(var u : kqtc.codegen.session.Session, slot : int32, vm : uint32, at : int32, label : string, when_nil : bool) {
+    var mark : int32 = u.frame.top
+    var nothing_slot : int32 = kqtc.codegen.expr.temp_of(u, vm, at)
+    var nothing : Val = Val(kqtc.codegen.expr.LIT)
+    nothing.is_nil = true
+    kqtc.codegen.expr._load_literal(u, nothing, nothing_slot, vm)
+    kqtc.codegen.expr.jump_far(u, cast<uint8>(u.op(when_nil ? "JEQR" : "JNER")), slot, nothing_slot, label)
+    kqtc.codegen.expr.release(u, mark)
+}
+
+/#
+The receiver of `r?.m` (`n`) in a slot its hidden variable names -- the receiver's own when
+it is one already (a parameter, a local), else a temporary --, a jump to `nil_label` when
+it is `nil`: that slot and whether it is a temporary of this `?.`, -1 after an error. A
+receiver that is itself a `?.` jumps to `nil_label` from its own test.
+#/
+fn _safe_receiver(var u : kqtc.codegen.session.Session, n : int32, nil_label : string, var owned : array<bool>) -> int32 {
+    var receiver : int32 = u.s.tree.child(n, kqtc.frontend.ast.Role.LEFT)
+    var rt : int32 = u.s.expr_type.contains(receiver) ? u.s.expr_type[receiver] : -1
+    if rt < 0 {
+        u.stop(n, "receiver of `?.` whose type the analysis did not keep")
+        return -1
+    }
+    var rvm : uint32 = kqtc.codegen.expr.vm_of(u, rt, n)
+    if not u.going() {
+        return -1
+    }
+    var parts : array<int32> = u.s.tree.children(receiver, kqtc.frontend.ast.Role.PARTS)
+    var r : int32 = -1
+    if parts.len() == 1 and u.s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.EXPR_SAFE and not u.s.safe_values.contains(parts[0]) {
+        // `a?.b?.c`: the inner chain into the slot, its own nil straight to this one's
+        r = kqtc.codegen.expr.temp_of(u, rvm, n)
+        owned[0] = true
+        kqtc.codegen.expr._safe_into(u, parts[0], r, rvm, rt, nil_label)
+    } else {
+        var rv : Val = kqtc.codegen.expr.compile(u, receiver, rt)
+        if not u.going() {
+            return -1
+        }
+        if rv.kind == kqtc.codegen.expr.SLOT and not rv.temp and rv.vm == rvm {
+            // a variable or a parameter: read where it is
+            r = rv.slot
+            owned[0] = false
+        } else {
+            r = kqtc.codegen.expr.temp_of(u, rvm, n)
+            owned[0] = true
+            kqtc.codegen.expr.place(u, rv, r, rvm, n)
+        }
+    }
+    if not u.going() {
+        return -1
+    }
+    kqtc.codegen.expr._jump_on_nil(u, r, rvm, n, nil_label, true)
+    u.slots[u.s.tree.child(n, kqtc.frontend.ast.Role.DECL)] = r
+    return r
+}
+
+/# The chain of `r?.m` (`n`) into the slot `d` (of the VM type `vm`, the language type `t`), or a jump to `nil_label` when the receiver is `nil`. #/
+fn _safe_into(var u : kqtc.codegen.session.Session, n : int32, d : int32, vm : uint32, t : int32, nil_label : string) {
+    var owned : array<bool> = [false]
+    var r : int32 = kqtc.codegen.expr._safe_receiver(u, n, nil_label, owned)
+    if r < 0 or not u.going() {
+        return
+    }
+    var mark : int32 = u.frame.top
+    var cv : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(n, kqtc.frontend.ast.Role.RIGHT), t)
+    if not u.going() {
+        return
+    }
+    kqtc.codegen.expr.place(u, cv, d, vm, n)
+    kqtc.codegen.expr.release(u, mark)
+    if owned[0] {
+        kqtc.codegen.expr.release(u, r)
+    }
+}
+
+/# `r?.m` (`n`) as a value: the chain, or `nil` when the receiver is `nil`. #/
+fn _safe(var u : kqtc.codegen.session.Session, n : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var t : int32 = u.s.expr_type.contains(n) ? u.s.expr_type[n] : -1
+    if t >= 0 and u.s.safe_values.contains(n) and kqtc.frontend.sema.safe_discarded(u.s, n) {
+        // `_ = r?.m(...)`: the chain made for what it does, its value dropped
+        kqtc.codegen.expr.safe_statement(u, n)
+        return none
+    }
+    if t < 0 or u.s.safe_values.contains(n) {
+        u.stop(n, "`?.` whose type the analysis did not keep, or of a value type outside `??`")
+        return none
+    }
+    var vm : uint32 = kqtc.codegen.expr.vm_of(u, t, n)
+    if not u.going() {
+        return none
+    }
+    var d : int32 = kqtc.codegen.expr.temp_of(u, vm, n)
+    var nil_label : string = u.new_label("__safe_nil")
+    var end_label : string = u.new_label("__safe_end")
+    kqtc.codegen.expr._safe_into(u, n, d, vm, t, nil_label)
+    if not u.going() {
+        return none
+    }
+    _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, end_label)
+    u.fb.label(nil_label)
+    var nothing : Val = Val(kqtc.codegen.expr.LIT)
+    nothing.is_nil = true
+    kqtc.codegen.expr._load_literal(u, nothing, d, vm)
+    u.fb.label(end_label)
+    var out : Val = kqtc.codegen.expr._slot_val(d, vm, true)
+    out.lang = t
+    return out
+}
+
+/# `r?.m(...)` as a statement (`n`): the call made only when the receiver is not `nil`. #/
+export fn safe_statement(var u : kqtc.codegen.session.Session, n : int32) {
+    var end_label : string = u.new_label("__safe_end")
+    var owned : array<bool> = [false]
+    var r : int32 = kqtc.codegen.expr._safe_receiver(u, n, end_label, owned)
+    if r < 0 or not u.going() {
+        return
+    }
+    var v : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(n, kqtc.frontend.ast.Role.RIGHT), -1)
+    if not u.going() {
+        return
+    }
+    kqtc.codegen.expr.done(u, v)
+    if owned[0] {
+        kqtc.codegen.expr.release(u, r)
+    }
+    u.fb.label(end_label)
+}
+
+/# `a ?? b` (`n`): `a`, or `b` computed when `a` is `nil` -- or when the receiver of the `?.` that `a` is is. #/
+fn _coalesce(var u : kqtc.codegen.session.Session, n : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var t : int32 = u.s.expr_type.contains(n) ? u.s.expr_type[n] : -1
+    if t < 0 {
+        u.stop(n, "`??` whose type the analysis did not keep")
+        return none
+    }
+    var vm : uint32 = kqtc.codegen.expr.vm_of(u, t, n)
+    if not u.going() {
+        return none
+    }
+    var d : int32 = kqtc.codegen.expr.temp_of(u, vm, n)
+    var else_label : string = u.new_label("__coalesce_else")
+    var end_label : string = u.new_label("__coalesce_end")
+    var left : int32 = u.s.tree.child(n, kqtc.frontend.ast.Role.LEFT)
+    var parts : array<int32> = u.s.tree.children(left, kqtc.frontend.ast.Role.PARTS)
+    if u.s.coalesce_through.contains(n) {
+        // `p ?? v`: the pointer tested, then what it points to
+        var pt : int32 = u.s.expr_type.contains(left) ? u.s.expr_type[left] : -1
+        var pvm : uint32 = kqtc.codegen.expr.vm_of(u, pt, n)
+        if pt < 0 or not u.going() {
+            u.stop(n, "`??` on a pointer whose type the analysis did not keep")
+            return none
+        }
+        var p : int32 = kqtc.codegen.expr.temp_of(u, pvm, n)
+        var pv : Val = kqtc.codegen.expr.compile(u, left, pt)
+        if not u.going() {
+            return none
+        }
+        kqtc.codegen.expr.place(u, pv, p, pvm, n)
+        kqtc.codegen.expr._jump_on_nil(u, p, pvm, n, else_label, true)
+        var held : Val = kqtc.codegen.expr._slot_val(p, pvm, false)
+        held.lang = pt
+        var pointed : Val = kqtc.codegen.expr.deref_val(u, held, pt, n)
+        if not u.going() {
+            return none
+        }
+        kqtc.codegen.expr.place(u, pointed, d, vm, n)
+        _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, end_label)
+        u.fb.label(else_label)
+    } else if parts.len() == 1 and u.s.safe_values.contains(parts[0]) {
+        kqtc.codegen.expr._safe_into(u, parts[0], d, vm, t, else_label)
+        if not u.going() {
+            return none
+        }
+        _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, end_label)
+        u.fb.label(else_label)
+    } else {
+        var mark : int32 = u.frame.top
+        var lv : Val = kqtc.codegen.expr.compile(u, left, t)
+        if not u.going() {
+            return none
+        }
+        kqtc.codegen.expr.place(u, lv, d, vm, n)
+        kqtc.codegen.expr.release(u, mark)
+        kqtc.codegen.expr._jump_on_nil(u, d, vm, n, end_label, false)
+    }
+    if not u.going() {
+        return none
+    }
+    var mark2 : int32 = u.frame.top
+    var rv : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(n, kqtc.frontend.ast.Role.RIGHT), t)
+    if not u.going() {
+        return none
+    }
+    kqtc.codegen.expr.place(u, rv, d, vm, n)
+    kqtc.codegen.expr.release(u, mark2)
+    u.fb.label(end_label)
+    var out : Val = kqtc.codegen.expr._slot_val(d, vm, true)
+    out.lang = t
+    return out
+}

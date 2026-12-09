@@ -1,0 +1,427 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.codegen.expr: the maps, through the base library's functions.
+module kqtc.codegen.expr
+
+import kqtc.codegen.session
+import kqtc.codegen.typing
+import kqtc.format.natives
+import kqtc.format.types
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+import kqtc.frontend.syntax
+import kqtc.names
+
+// ----- maps: through the base library's functions -----
+
+/# The key `key` of a map as the string the map keeps (`cast<string>` when it is not one). #/
+fn _map_key(var u : kqtc.codegen.session.Session, key : Val, at : int32) -> Val {
+    var k : Val = kqtc.codegen.expr.in_slot(u, key, kqtc.codegen.session.VM_NONE, at)
+    if u.class_of(k.vm) == kqtc.codegen.session.CLASS_STRING {
+        return k
+    }
+    // the map's native keys an integer by its value and anything else by its text: only a
+    // value tagged as an integer goes as it is (a number made text had its keys hashed
+    // otherwise: `keys()` of `{0, 1, 2}` came 2, 0, 1)
+    var base : uint32 = k.vm
+    while base >= 0x100 and u.obj.types.declared_kind_of(base) == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+        base = u.obj.types.get(base).base_type_id
+    }
+    if base <= kqtc.codegen.session.VM_UINT64 {
+        return k
+    }
+    var to : uint32 = kqtc.codegen.session.VM_STRING
+    if base >= 0x100 and u.obj.types.declared_kind_of(base) == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+        // an enum member is tagged with its enum: keyed by its integer
+        to = kqtc.codegen.session.VM_INT32
+    }
+    var d : int32 = k.slot
+    if not k.temp {
+        d = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), d, k.slot, 0)
+    }
+    _ = u.fb.abx(cast<uint8>(u.op("CAST")), d, cast<uint32>(u.fb.k_type(to)))
+    return kqtc.codegen.expr._slot_val(d, to, true)
+}
+
+/# A call of one of the base library's map functions: `d`, then the arguments `args` in the window; the result retagged `vm` when it is a value (`ptr` to the function). #/
+fn _map_call(var u : kqtc.codegen.session.Session, name : string, args : array<Val>, vm : uint32, at : int32) -> Val {
+    var d : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    var op : string = kqtc.codegen.expr._map_op(name, args.len())
+    if op != "" {
+        // the three hottest map operations are instructions on the operand slots:
+        // no argument window, no native call, no retag after it -- `map_get` names the value's type in its
+        // extension word and retags as CAST does (0xFFFFFF: a reference or a variant keeps its tag)
+        if op == "MPUT" {
+            _ = u.fb.abc(cast<uint8>(u.op(op)), args[0].slot, args[1].slot, args[2].slot)
+        } else {
+            _ = u.fb.abc(cast<uint8>(u.op(op)), d, args[0].slot, args[1].slot)
+        }
+        if op == "MGET" {
+            var tk : uint32 = 0xFFFFFF
+            if vm != kqtc.codegen.session.VM_NONE and u.class_of(vm) != kqtc.codegen.session.CLASS_REF and not u.is_variant(vm) {
+                tk = cast<uint32>(u.fb.k_type(vm))
+            }
+            _ = u.fb.ax(cast<uint8>(u.op(op)), tk)
+        }
+        for var arg in args {
+            kqtc.codegen.expr.done(u, arg)
+        }
+        var made : Val = kqtc.codegen.expr._slot_val(d, vm, true)
+        if op == "MPUT" or vm == kqtc.codegen.session.VM_NONE {
+            made.vm = kqtc.codegen.session.VM_NONE
+        }
+        return made
+    }
+    var i : int32 = 0
+    while i < args.len() {
+        var slot : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), slot, args[i].slot, 0)
+        i = i + 1
+    }
+    var native : string = kqtc.codegen.expr._map_native(name)
+    if native != "" {
+        // the map's native itself, not the base library's function around it (the two
+        // calls around each native would be half of a map loop's time); `m[k]` reads with the native that
+        // throws KeyNotFoundException on a missing key (`__koloq_map_get` answers nil)
+        _ = u.fb.call_native(d, cast<uint32>(kqtc.format.natives.native_id(native)), args.len())
+    } else {
+        u.external_function(name)
+        _ = u.fb.call(d, name, args.len())
+    }
+    kqtc.codegen.expr.release(u, d + 1)
+    for var arg in args {
+        kqtc.codegen.expr.done(u, arg)
+    }
+    if vm != kqtc.codegen.session.VM_NONE and u.class_of(vm) != kqtc.codegen.session.CLASS_REF and not u.is_variant(vm) {
+        // a number, a bool, a string: retagged from the untyped `ptr`; a reference stays as it is, a variant too (the map
+        // kept the value tagged by its arm, which `is` and `cast` read)
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), d, cast<uint32>(u.fb.k_type(vm)))
+    }
+    var out : Val = kqtc.codegen.expr._slot_val(d, vm, true)
+    if vm == kqtc.codegen.session.VM_NONE {
+        out.vm = kqtc.codegen.session.VM_NONE
+    }
+    return out
+}
+
+/# The map instruction of a base library's map function (`MPUT`, `MGET`, `MHAS`), "" for the ones that stay calls. #/
+fn _map_op(name : string, n : int32) -> string {
+    if name == "__koloq_map_put" and n == 3 { return "MPUT" }
+    if name == "__koloq_map_get" and n == 2 { return "MGET" }
+    if name == "__koloq_map_contains" and n == 2 { return "MHAS" }
+    return ""
+}
+
+/# The native a base library's map function calls, "" for the ones kept as calls (`create`: its result typed by
+   the base's function). #/
+fn _map_native(name : string) -> string {
+    if name == "__koloq_map_get" { return "root_map_get_require" }
+    if name == "__koloq_map_put" { return "root_map_put" }
+    if name == "__koloq_map_contains" { return "root_map_contains" }
+    if name == "__koloq_map_remove" { return "root_map_remove" }
+    if name == "__koloq_map_size" { return "root_map_size" }
+    if name == "__koloq_map_clear" { return "root_map_clear" }
+    if name == "__koloq_map_keys" { return "root_map_keys" }
+    return ""
+}
+
+/# The value at `key` (a string) of the map `m`, retagged `vm`. #/
+export fn map_get(var u : kqtc.codegen.session.Session, m : Val, key : Val, vm : uint32, at : int32) -> Val {
+    if vm != kqtc.codegen.session.VM_NONE and (u.class_of(vm) == kqtc.codegen.session.CLASS_VALUE or u.is_variant(vm)) {
+        // a struct, a tuple or a variant value: the map holds a block of it on the heap (`box_value`), read into slots
+        // (the map keeps 8 untyped bytes: a variant's arm would be lost)
+        var boxed : Val = kqtc.codegen.expr._map_call(u, "__koloq_map_get", [m, key], kqtc.codegen.session.VM_ADDRESS, at)
+        return kqtc.codegen.expr.unbox_value(u, boxed, vm, at)
+    }
+    return kqtc.codegen.expr._map_call(u, "__koloq_map_get", [m, key], vm, at)
+}
+
+/# A struct or a tuple value `s` (in slots) copied into a block of its type on the heap: the pointer to it (a map keeps 8-byte values). #/
+export fn box_value(var u : kqtc.codegen.session.Session, s : Val, vm : uint32, lang : int32, at : int32) -> Val {
+    var made : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abx(cast<uint8>(u.op("NEWOBJ")), made, cast<uint32>(u.fb.k_type(vm)))
+    _ = u.fb.set_field(made, kqtc.codegen.expr.whole_field(u, vm), s.slot, false)
+    kqtc.codegen.expr.done(u, s)
+    // the block named as the pointer to it (`lang`: the value's language type, the caller's when the value is a
+    // literal): the GC follows a pointer, and a map's native would read a block tagged with a variant as the variant itself
+    var ptr_vm : uint32 = kqtc.codegen.session.VM_ADDRESS
+    var known : int32 = lang >= 0 ? lang : s.lang
+    if known >= 0 {
+        var pt : int32 = u.s.types.add(kqtc.frontend.syntax.SYN_POINTER, -1)
+        u.s.types.set_children(pt, [known])
+        ptr_vm = kqtc.codegen.expr.vm_of(u, pt, at)
+        if not u.going() {
+            return kqtc.codegen.expr._slot_val(made, kqtc.codegen.session.VM_ADDRESS, true)
+        }
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), made, cast<uint32>(u.fb.k_type(ptr_vm)))
+    }
+    return kqtc.codegen.expr._slot_val(made, ptr_vm, true)
+}
+
+/# The struct or tuple value of type `vm` held by the block `boxed` points to, read into slots of its own (nil: the zero value). #/
+export fn unbox_value(var u : kqtc.codegen.session.Session, boxed : Val, vm : uint32, at : int32) -> Val {
+    var p : Val = kqtc.codegen.expr.in_slot(u, boxed, kqtc.codegen.session.VM_NONE, at)
+    var d : int32 = kqtc.codegen.expr.temp_of(u, vm, at)
+    _ = u.fb.get_field(d, p.slot, kqtc.codegen.expr.whole_field(u, vm), false)
+    kqtc.codegen.expr.done(u, p)
+    return kqtc.codegen.expr._slot_val(d, vm, true)
+}
+
+/# The value `v` put at `key` (a string) in the map `m`. #/
+export fn map_put(var u : kqtc.codegen.session.Session, m : Val, key : Val, v : Val, vvm : uint32, vlang : int32, at : int32) -> Val {
+    var stored : Val = v
+    if vvm != kqtc.codegen.session.VM_NONE and (u.class_of(vvm) == kqtc.codegen.session.CLASS_VALUE or u.is_variant(vvm)) {
+        // the map's value type decides (a literal put into a map of variants is boxed as the variant)
+        stored = kqtc.codegen.expr.box_value(u, v, vvm, vlang, at)
+    }
+    return kqtc.codegen.expr._map_call(u, "__koloq_map_put", [m, key, stored], kqtc.codegen.session.VM_BOOL, at)
+}
+
+/# A new, empty map of the language type `t` in `slot`. #/
+export fn new_map(var u : kqtc.codegen.session.Session, slot : int32, t : int32, at : int32) {
+    var vm : uint32 = kqtc.codegen.expr.vm_of(u, t, at)
+    if not u.going() {
+        return
+    }
+    // the capacity `new_map` gives (10): a map's keys come in the order of its buckets
+    // (`encode_query({"q": ..., "page": ...})` gave `q` first with 8: net.url/encoding)
+    var cap : Val = kqtc.codegen.expr._int_lit(10, kqtc.codegen.session.VM_INT32)
+    var c : Val = kqtc.codegen.expr.in_slot(u, cap, kqtc.codegen.session.VM_INT32, at)
+    var made : Val = kqtc.codegen.expr._map_call(u, "__koloq_map_create", [c], vm, at)
+    if not u.going() {
+        return
+    }
+    kqtc.codegen.expr.place(u, made, slot, vm, at)
+}
+
+/# `m[key]`: the value, retagged with the map's value type; its language type in `lang[0]`. #/
+fn _map_step(var u : kqtc.codegen.session.Session, at : int32, slice : int32, cur : Val, t : int32, var lang : array<int32>) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var tt : int32 = kqtc.frontend.sema.true_type(u.s, t)
+    if u.s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) or u.s.types.counts[tt] < 2 {
+        u.stop(at, "slice of a map")
+        return none
+    }
+    var key_t : int32 = u.s.types.child(tt, 0)
+    var value_t : int32 = u.s.types.child(tt, 1)
+    var vvm : uint32 = kqtc.codegen.expr.vm_of(u, value_t, at)
+    if not u.going() {
+        return none
+    }
+    var m : Val = kqtc.codegen.expr.in_slot(u, cur, kqtc.codegen.session.VM_NONE, at)
+    var key : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(slice, kqtc.frontend.ast.Role.MIN), key_t)
+    if not u.going() {
+        return none
+    }
+    var ks : Val = kqtc.codegen.expr._map_key(u, key, at)
+    var out : Val = kqtc.codegen.expr.map_get(u, m, ks, vvm, at)
+    lang[0] = value_t
+    out.lang = value_t
+    return out
+}
+
+/# Whether the map `m` has the key `key` (a value of its key type): a bool in a temporary. #/
+export fn map_has_key(var u : kqtc.codegen.session.Session, m : Val, key : Val, at : int32) -> Val {
+    var ks : Val = kqtc.codegen.expr._map_key(u, key, at)
+    return kqtc.codegen.expr._map_call(u, "__koloq_map_contains", [m, ks], kqtc.codegen.session.VM_BOOL, at)
+}
+
+/# The value of the map `m` at `key` (a value of its key type), of the value type `vvm`. #/
+export fn map_value_at(var u : kqtc.codegen.session.Session, m : Val, key : Val, vvm : uint32, at : int32) -> Val {
+    var ks : Val = kqtc.codegen.expr._map_key(u, key, at)
+    return kqtc.codegen.expr.map_get(u, m, ks, vvm, at)
+}
+
+/# `{ key: value, ... }` for the map type `want`: a new map, each pair put. #/
+fn _map_literal(var u : kqtc.codegen.session.Session, n : int32, want : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var tt : int32 = kqtc.frontend.sema.true_type(u.s, want)
+    var vm : uint32 = kqtc.codegen.expr.vm_of(u, tt, n)
+    if not u.going() {
+        return none
+    }
+    if u.s.types.counts[tt] < 2 {
+        u.stop(n, "map literal for a map without its types")
+        return none
+    }
+    var key_t : int32 = u.s.types.child(tt, 0)
+    var value_t : int32 = u.s.types.child(tt, 1)
+    var d : int32 = kqtc.codegen.expr.temp(u, 1, n)
+    kqtc.codegen.expr.new_map(u, d, tt, n)
+    if not u.going() {
+        return none
+    }
+    var holder : Val = kqtc.codegen.expr._slot_val(d, vm, false)
+    for var pair in u.s.tree.children(n, kqtc.frontend.ast.Role.PAIRS) {
+        var mark : int32 = u.frame.top
+        var key : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(pair, kqtc.frontend.ast.Role.KEY), key_t)
+        if not u.going() {
+            return none
+        }
+        var ks : Val = kqtc.codegen.expr._map_key(u, key, pair)
+        var v : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(pair, kqtc.frontend.ast.Role.VALUE), value_t)
+        if not u.going() {
+            return none
+        }
+        var vvm : uint32 = kqtc.codegen.expr.vm_of(u, value_t, pair)
+        var vs : Val = kqtc.codegen.expr.own_arrays(u, kqtc.codegen.expr.as_type(u, v, vvm, pair), vvm, v, pair)
+        var put : Val = kqtc.codegen.expr.map_put(u, holder, ks, vs, vvm, value_t, pair)
+        kqtc.codegen.expr.done(u, put)
+        kqtc.codegen.expr.release(u, mark)
+    }
+    var out : Val = kqtc.codegen.expr._slot_val(d, vm, true)
+    out.lang = want
+    return out
+}
+
+/# `&x`: the address of the value of a variable of the function (its slot's payload: a composite's fields, a scalar's or a reference's 8 bytes), for a `pointer<T>`; `@p` (the address a pointer holds) is the pointer's value. #/
+fn _address(var u : kqtc.codegen.session.Session, id : int32, want : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var inner : int32 = u.s.expr_addr[id]
+    var op : int32 = u.s.tree.firsts[id]
+    if inner < 0 or op < 0 or u.s.tree.kinds[inner] != kqtc.frontend.ast.NodeKind.IDENT {
+        u.stop(id, "address of what is not a variable")
+        return none
+    }
+    if u.s.tree.kinds[op] == kqtc.frontend.ast.NodeKind.PTR_ADDR {
+        // `@p`: the address the pointer holds, as a value
+        return kqtc.codegen.expr._ident(u, inner, want)
+    }
+    if u.s.tree.kinds[op] != kqtc.frontend.ast.NodeKind.ADDRESS_OF {
+        u.stop(id, "address held by a pointer")
+        return none
+    }
+    if u.s.tree.child_count(inner) != 1 or u.s.tree.kinds[u.s.tree.firsts[inner]] != kqtc.frontend.ast.NodeKind.NAME or not u.s.expr_ref.contains(inner) or u.s.expr_path.contains(inner) or u.s.implicit_self.contains(inner) {
+        u.stop(id, "address of what is not a variable named alone")
+        return none
+    }
+    var decl : int32 = u.s.expr_ref[inner]
+    var kind : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[decl]
+    if kind != kqtc.frontend.ast.NodeKind.VAR_DECL and kind != kqtc.frontend.ast.NodeKind.ARGUMENT {
+        u.stop(id, "address of what is not a variable")
+        return none
+    }
+    var d : int32 = kqtc.codegen.expr.temp(u, 1, id)
+    var held_t : int32 = kqtc.frontend.sema.true_type(u.s, u.s.type_in(u.s.decl_type, decl))
+    if held_t >= 0 and kqtc.frontend.sema.class_of(u.s, held_t) >= 0 and not kqtc.codegen.expr._is_struct(u, held_t) {
+        // `&obj` of a class instance: the pointer is the object's reference itself (what `new` gives too), tagged as the object
+        var obj : Val = kqtc.codegen.expr.variable(u, inner, decl)
+        if not u.going() {
+            return none
+        }
+        var o : Val = kqtc.codegen.expr.in_slot(u, obj, kqtc.codegen.session.VM_NONE, id)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), d, o.slot, 0)
+        kqtc.codegen.expr.done(u, o)
+        var pt : int32 = want
+        if u.s.expr_type.contains(id) and u.s.expr_type[id] >= 0 {
+            pt = u.s.expr_type[id]
+        }
+        var out_ref : Val = kqtc.codegen.expr._slot_val(d, o.vm, true)
+        out_ref.lang = pt
+        return out_ref
+    }
+    if u.boxed.contains(decl) and u.slots.contains(decl) {
+        // a local in its cell: the pointer its slot holds
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), d, u.slots[decl], 0)
+        var bp : Val = kqtc.codegen.expr._slot_val(d, u.boxed_ptr[decl], true)
+        if u.s.expr_type.contains(id) {
+            bp.lang = u.s.expr_type[id]
+        }
+        return bp
+    }
+    if u.slots.contains(decl) {
+        _ = u.fb.abc(cast<uint8>(u.op("LEA")), d, u.slots[decl], 0)
+    } else if u.closure_caps.index_of(decl) >= 0 {
+        u.stop(id, "address of a variable a lambda captured")
+        return none
+    } else if kqtc.codegen.typing.is_dynamic_var(u.typing, decl) {
+        // a variable of a dynamic library: its accessor `__addr_<name>` (an import) gives the address of its bytes
+        var accessor : string = "__addr_" + kqtc.codegen.expr.global_name(u, decl, id)
+        if not u.going() {
+            return none
+        }
+        u.external_function(accessor)
+        _ = u.fb.call(d, accessor, 0)
+        kqtc.codegen.expr.settle(u, d + 1)
+    } else {
+        // a variable of a module, or a static of a class: the address of its bytes
+        var gname : string = kqtc.codegen.expr.global_name(u, decl, id)
+        if not u.going() {
+            return none
+        }
+        var gvm : uint32 = kqtc.codegen.expr.vm_of(u, u.s.type_in(u.s.decl_type, decl), id)
+        if not u.going() {
+            return none
+        }
+        if not u.obj.has_global(gname) {
+            _ = u.obj.add_bss(gname, gvm, false, true)
+        }
+        _ = u.fb.lea_global(d, gname)
+    }
+    var vm : uint32 = kqtc.codegen.session.VM_ADDRESS
+    var t : int32 = want
+    if u.s.expr_type.contains(id) and u.s.expr_type[id] >= 0 {
+        t = u.s.expr_type[id]
+    }
+    if t >= 0 and kqtc.codegen.expr.code_of(u, t) == kqtc.frontend.syntax.SYN_POINTER {
+        vm = kqtc.codegen.expr.vm_of(u, t, id)
+        if not u.going() {
+            return none
+        }
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), d, cast<uint32>(u.fb.k_type(vm)))
+    }
+    var out : Val = kqtc.codegen.expr._slot_val(d, vm, true)
+    out.lang = t
+    return out
+}
+
+/# The identifier `x` of an argument written `&x` (an expression of one identifier with the address operator), -1 for any other argument. #/
+fn _addressed(var u : kqtc.codegen.session.Session, node : int32) -> int32 {
+    var ident : int32 = node
+    if u.s.tree.kinds[node] == kqtc.frontend.ast.NodeKind.EXPR and u.s.tree.child_count(node) == 1 {
+        ident = u.s.tree.firsts[node]
+    }
+    if u.s.tree.kinds[ident] != kqtc.frontend.ast.NodeKind.IDENT or not u.s.expr_addr.contains(ident) {
+        return -1
+    }
+    var op : int32 = u.s.tree.firsts[ident]
+    if op < 0 or u.s.tree.kinds[op] != kqtc.frontend.ast.NodeKind.ADDRESS_OF {
+        return -1
+    }
+    return u.s.expr_addr[ident]
+}
+
+/# `__array_pop<T>(a, &dest)` of stdext on base, whose `pop` gives the value back: `pop` into the variable `dest` names. #/
+fn _base_pop(var u : kqtc.codegen.session.Session, id : int32, arr : int32, dest : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var inner : int32 = kqtc.codegen.expr._addressed(u, dest)
+    if inner < 0 or not u.s.expr_ref.contains(inner) or not u.slots.contains(u.s.expr_ref[inner]) {
+        u.stop(id, "pop into what is not the address of a variable of the function")
+        return none
+    }
+    var decl : int32 = u.s.expr_ref[inner]
+    var a : Val = kqtc.codegen.expr.compile(u, arr, -1)
+    if not u.going() {
+        return none
+    }
+    var base : Val = kqtc.codegen.expr.in_slot(u, a, kqtc.codegen.session.VM_NONE, id)
+    var dvm : uint32 = kqtc.codegen.expr.vm_of(u, u.s.type_in(u.s.decl_type, decl), id)
+    if not u.going() {
+        return none
+    }
+    var d : int32 = kqtc.codegen.expr.temp_of(u, dvm, id)
+    _ = u.fb.abc(cast<uint8>(u.op("APOP")), d, base.slot, 0)
+    kqtc.codegen.expr.done(u, base)
+    var got : Val = kqtc.codegen.expr._slot_val(d, dvm, true)
+    if u.boxed.contains(decl) {
+        // a variable whose address is taken lives in its cell (a variant: its slot holds the pointer
+        // to the cell): the value written through it, not over the pointer
+        _ = u.fb.set_field(u.slots[decl], kqtc.codegen.expr.boxed_field(u, decl), d, false)
+    } else {
+        kqtc.codegen.expr.place(u, got, u.slots[decl], dvm, id)
+    }
+    var nothing : Val = Val(kqtc.codegen.expr.LIT)
+    nothing.vm = kqtc.codegen.session.VM_NONE
+    return nothing
+}

@@ -1,0 +1,690 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The operators of an expression: the type of each operation, and its value when
+both operands have one: the arithmetic operators, floor division,
+modulo, the comparisons, the bitwise operators, the shifts to the left
+and to the right, the negation, `not`, `and` and
+`or`.
+
+Each takes the operator's node -- its errors are reported there -- and its
+operands, and gives the result operand, or -1 once an error is reported
+or a construct not covered yet was met (`Sema.met_pending`).
+
+A value is an integer or a float: the sum of
+two integers is an integer, a float as soon as one of them is.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import math
+import text
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+
+fn _is_float_raw(s : Sema, v : int32) -> bool {
+    return s.values.raws[v] == kqtc.frontend.types.RAW_FLOAT
+}
+
+/# The number `v` holds, as a float. #/
+fn _as_float(s : Sema, v : int32) -> float64 {
+    if s.values.raws[v] == kqtc.frontend.types.RAW_FLOAT {
+        return s.values.floats[v]
+    }
+    if kqtc.frontend.sema.is_big(s, v) {
+        return cast<float64>(cast<uint64>(s.values.ints[v]))
+    }
+    return cast<float64>(s.values.ints[v])
+}
+
+/# Whether the number `v` holds is zero. #/
+fn _is_zero(s : Sema, v : int32) -> bool {
+    if s.values.raws[v] == kqtc.frontend.types.RAW_FLOAT {
+        return s.values.floats[v] == 0.0
+    }
+    return s.values.ints[v] == 0
+}
+
+/# The result of an operation whose operands have no value: known at run time, of type `rt`. #/
+fn _unknown(s : Sema, v1 : int32, v2 : int32) -> bool {
+    return not kqtc.frontend.sema.has_value(s, v1) or not kqtc.frontend.sema.has_value(s, v2)
+}
+
+/# An integer folded outside the 64-bit range: an error at the operator. #/
+fn _overflow(var s : Sema, at : int32) -> int32 {
+    s.error(at, kqtc.frontend.sema.INTEGER_OVERFLOW, "Integer constant overflow: the value does not fit 64 bits")
+    return -1
+}
+
+/# `v` stored, or the overflow error when it is -1 (`exact_int` found the value out of range). #/
+fn _checked(var s : Sema, at : int32, v : int32) -> int32 {
+    if v < 0 {
+        return kqtc.frontend.sema._overflow(s, at)
+    }
+    return v
+}
+
+/# The sum of two integers given as signs and magnitudes, of kind `code` and type `rt`. #/
+fn _int_sum(var s : Sema, at : int32, code : uint16, rt : int32, n1 : bool, m1 : uint64, n2 : bool, m2 : uint64) -> int32 {
+    if n1 == n2 {
+        var m : uint64 = m1 + m2
+        if m < m1 {
+            return kqtc.frontend.sema._overflow(s, at)
+        }
+        return kqtc.frontend.sema._checked(s, at, kqtc.frontend.sema.exact_int(s, code, rt, n1, m))
+    }
+    if m1 >= m2 {
+        return kqtc.frontend.sema._checked(s, at, kqtc.frontend.sema.exact_int(s, code, rt, n1, m1 - m2))
+    }
+    return kqtc.frontend.sema._checked(s, at, kqtc.frontend.sema.exact_int(s, code, rt, n2, m2 - m1))
+}
+
+/# Whether both operands hold integers (not floats): the operation is then exact. #/
+fn _both_ints(s : Sema, v1 : int32, v2 : int32) -> bool {
+    var r1 : uint8 = s.values.raws[v1]
+    var r2 : uint8 = s.values.raws[v2]
+    return (r1 == kqtc.frontend.types.RAW_INT or r1 == kqtc.frontend.types.RAW_BIG) and (r2 == kqtc.frontend.types.RAW_INT or r2 == kqtc.frontend.types.RAW_BIG)
+}
+
+/# The integer operation `op` (`+`, `-`, `*`, the truncated `/`) on `v1` and `v2`. #/
+fn _int_arithmetic(var s : Sema, at : int32, op : uint16, code : uint16, rt : int32, v1 : int32, v2 : int32) -> int32 {
+    var n1 : bool = kqtc.frontend.sema.int_negative(s, v1)
+    var m1 : uint64 = kqtc.frontend.sema.int_magnitude(s, v1)
+    var n2 : bool = kqtc.frontend.sema.int_negative(s, v2)
+    var m2 : uint64 = kqtc.frontend.sema.int_magnitude(s, v2)
+    if op == kqtc.frontend.syntax.SYN_PLUS {
+        return kqtc.frontend.sema._int_sum(s, at, code, rt, n1, m1, n2, m2)
+    }
+    if op == kqtc.frontend.syntax.SYN_MINUS {
+        return kqtc.frontend.sema._int_sum(s, at, code, rt, n1, m1, not n2 and m2 != 0, m2)
+    }
+    if op == kqtc.frontend.syntax.SYN_MUL {
+        var m : uint64 = m1 * m2
+        if m1 != 0 and m / m1 != m2 {
+            return kqtc.frontend.sema._overflow(s, at)
+        }
+        return kqtc.frontend.sema._checked(s, at, kqtc.frontend.sema.exact_int(s, code, rt, n1 != n2, m))
+    }
+    // `/` between two integers: truncated toward zero.
+    return kqtc.frontend.sema._checked(s, at, kqtc.frontend.sema.exact_int(s, code, rt, n1 != n2, m1 / m2))
+}
+
+/# `+`, `-`, `*`, `/`. #/
+export fn arithmetic(var s : Sema, at : int32, op : uint16, v1 : int32, v2 : int32) -> int32 {
+    s.last_operator = -1
+    var rt : int32 = kqtc.frontend.sema.operation_type(s, v1, v2, op, true)
+    kqtc.frontend.sema._keep_operator(s, at, rt)
+    if rt < 0 {
+        if not s.met_pending {
+            kqtc.frontend.sema.invalid_operation(s, at, "Invalid types for arithmetic operation")
+        }
+        return -1
+    }
+    if kqtc.frontend.sema._unknown(s, v1, v2) or kqtc.frontend.sema._of_array(s, v1) or kqtc.frontend.sema._of_array(s, v2) {
+        // An array is put together when the program runs.
+        return kqtc.frontend.sema.runtime_result(s, rt, v1, v2)
+    }
+    var result : uint16 = kqtc.frontend.sema.true_code(s, rt)
+    if result == kqtc.frontend.syntax.SYN_LIST {
+        // Two lists put end to end; the type is the first one's.
+        var items : array<int32> = []
+        var i : int32 = 0
+        while i < s.values.counts[v1] {
+            items.append(s.values.child(v1, i))
+            i = i + 1
+        }
+        i = 0
+        while i < s.values.counts[v2] {
+            items.append(s.values.child(v2, i))
+            i = i + 1
+        }
+        var joined_type : int32 = rt
+        if s.types.sizes[rt] > 0 {
+            // The whole of the values of an array of a fixed size: what it is
+            // joined to makes a list of no fixed size.
+            joined_type = s.types.add(kqtc.frontend.syntax.SYN_LIST, -1)
+            if s.types.counts[rt] > 0 {
+                s.types.set_children(joined_type, [s.types.child(rt, 0)])
+            }
+            s.pseudo_types[joined_type] = true
+            if s.cascade_types.contains(rt) {
+                s.cascade_types[joined_type] = true
+            }
+        }
+        var joined : int32 = kqtc.frontend.sema.operand(s, kqtc.frontend.syntax.SYN_LIST, joined_type)
+        s.values.set_children(joined, items)
+        s.values.raws[joined] = kqtc.frontend.types.RAW_ITEMS
+        return joined
+    }
+    var as_float : bool = kqtc.frontend.sema._is_float_raw(s, v1) or kqtc.frontend.sema._is_float_raw(s, v2)
+    var texts : bool = s.values.raws[v1] == kqtc.frontend.types.RAW_TEXT or s.values.raws[v2] == kqtc.frontend.types.RAW_TEXT
+    var a : int64 = s.values.ints[v1]
+    var b : int64 = s.values.ints[v2]
+    var fa : float64 = 0.0
+    var fb : float64 = 0.0
+    if not texts {
+        fa = kqtc.frontend.sema._as_float(s, v1)
+        fb = kqtc.frontend.sema._as_float(s, v2)
+    }
+    var code : uint16 = kqtc.frontend.syntax.SYN_INT_OPERAND
+    if kqtc.frontend.sema.is_float(result) {
+        code = kqtc.frontend.syntax.SYN_FLOAT_OPERAND
+    }
+    if op == kqtc.frontend.syntax.SYN_PLUS {
+        if result == kqtc.frontend.syntax.SYN_POINTER {
+            return kqtc.frontend.sema.runtime_result(s, rt, v1, v2)
+        }
+        if result == kqtc.frontend.syntax.SYN_STRING {
+            return kqtc.frontend.sema.text_operand(s, kqtc.frontend.syntax.SYN_STRING_OPERAND, rt, s.values.texts[v1] + s.values.texts[v2])
+        }
+        if not as_float {
+            return kqtc.frontend.sema._int_arithmetic(s, at, op, code, rt, v1, v2)
+        }
+        return kqtc.frontend.sema.float_operand(s, code, rt, fa + fb)
+    }
+    if op == kqtc.frontend.syntax.SYN_MINUS {
+        if result == kqtc.frontend.syntax.SYN_POINTER {
+            return kqtc.frontend.sema.runtime_result(s, rt, v1, v2)
+        }
+        if not as_float {
+            return kqtc.frontend.sema._int_arithmetic(s, at, op, code, rt, v1, v2)
+        }
+        return kqtc.frontend.sema.float_operand(s, code, rt, fa - fb)
+    }
+    if op == kqtc.frontend.syntax.SYN_MUL {
+        if result == kqtc.frontend.syntax.SYN_STRING {
+            // A string repeated: either operand is the count.
+            var repeated : string = ""
+            if s.values.raws[v1] == kqtc.frontend.types.RAW_TEXT {
+                repeated = kqtc.frontend.sema._repeat(s.values.texts[v1], b)
+            } else {
+                repeated = kqtc.frontend.sema._repeat(s.values.texts[v2], a)
+            }
+            return kqtc.frontend.sema.text_operand(s, kqtc.frontend.syntax.SYN_STRING_OPERAND, rt, repeated)
+        }
+        if not as_float {
+            return kqtc.frontend.sema._int_arithmetic(s, at, op, code, rt, v1, v2)
+        }
+        return kqtc.frontend.sema.float_operand(s, code, rt, fa * fb)
+    }
+    // SYN_DIV
+    if kqtc.frontend.sema._is_zero(s, v2) {
+        s.error(at, kqtc.frontend.sema.DIVISION_BY_ZERO, "Division by zero is not allowed")
+        return -1
+    }
+    if kqtc.frontend.sema.is_float(result) {
+        return kqtc.frontend.sema.float_operand(s, code, rt, fa / fb)
+    }
+    if as_float {
+        var fq : float64 = (fa.abs() / fb.abs()).floor()
+        if (fa < 0.0) != (fb < 0.0) {
+            fq = -fq
+        }
+        return kqtc.frontend.sema.float_operand(s, code, rt, fq)
+    }
+    return kqtc.frontend.sema._int_arithmetic(s, at, op, code, rt, v1, v2)
+}
+
+/# `text` repeated `times` times, empty for a count that is not positive. #/
+fn _repeat(text : string, times : int64) -> string {
+    if times <= 0 {
+        return ""
+    }
+    return text.repeat(cast<int32>(times))
+}
+
+/# `/:`, the floor division. #/
+export fn floor_division(var s : Sema, at : int32, v1 : int32, v2 : int32) -> int32 {
+    s.last_operator = -1
+    var rt : int32 = kqtc.frontend.sema.operation_type(s, v1, v2, kqtc.frontend.syntax.SYN_FLOORDIV, true)
+    kqtc.frontend.sema._keep_operator(s, at, rt)
+    if rt < 0 {
+        if not s.met_pending {
+            kqtc.frontend.sema.invalid_operation(s, at, "Invalid types for floordiv operation")
+        }
+        return -1
+    }
+    if kqtc.frontend.sema._unknown(s, v1, v2) {
+        return kqtc.frontend.sema.runtime_result(s, rt, v1, v2)
+    }
+    if kqtc.frontend.sema._is_zero(s, v2) {
+        s.error(at, kqtc.frontend.sema.DIVISION_BY_ZERO, "Division by zero is not allowed")
+        return -1
+    }
+    if kqtc.frontend.sema._is_float_raw(s, v1) or kqtc.frontend.sema._is_float_raw(s, v2) {
+        var f : float64 = (kqtc.frontend.sema._as_float(s, v1) / kqtc.frontend.sema._as_float(s, v2)).floor()
+        return kqtc.frontend.sema.float_operand(s, kqtc.frontend.syntax.SYN_FLOAT_OPERAND, rt, f)
+    }
+    // Floored: one more toward minus infinity when the signs differ and it does not divide.
+    var n1 : bool = kqtc.frontend.sema.int_negative(s, v1)
+    var m1 : uint64 = kqtc.frontend.sema.int_magnitude(s, v1)
+    var n2 : bool = kqtc.frontend.sema.int_negative(s, v2)
+    var m2 : uint64 = kqtc.frontend.sema.int_magnitude(s, v2)
+    var q : uint64 = m1 / m2
+    if n1 != n2 and q * m2 != m1 {
+        q = q + 1
+    }
+    return kqtc.frontend.sema._checked(s, at, kqtc.frontend.sema.exact_int(s, kqtc.frontend.syntax.SYN_INT_OPERAND, rt, n1 != n2, q))
+}
+
+/# `%`: the remainder of the truncated division, of the dividend's sign. #/
+export fn modulo(var s : Sema, at : int32, v1 : int32, v2 : int32) -> int32 {
+    s.last_operator = -1
+    var rt : int32 = kqtc.frontend.sema.operation_type(s, v1, v2, kqtc.frontend.syntax.SYN_PERCENT, true)
+    kqtc.frontend.sema._keep_operator(s, at, rt)
+    if rt < 0 {
+        if not s.met_pending {
+            kqtc.frontend.sema.invalid_operation(s, at, "Invalid types for modulo operation")
+        }
+        return -1
+    }
+    if kqtc.frontend.sema._unknown(s, v1, v2) {
+        return kqtc.frontend.sema.runtime_result(s, rt, v1, v2)
+    }
+    if kqtc.frontend.sema._is_zero(s, v2) {
+        s.error(at, kqtc.frontend.sema.DIVISION_BY_ZERO, "Division by zero is not allowed")
+        return -1
+    }
+    if kqtc.frontend.sema._is_float_raw(s, v1) or kqtc.frontend.sema._is_float_raw(s, v2) {
+        // C's fmod, as the VM computes it at run time: a float operand,
+        // of the dividend's sign; a constant folded and one computed agree.
+        var fa : float64 = kqtc.frontend.sema._as_float(s, v1)
+        var fb : float64 = kqtc.frontend.sema._as_float(s, v2)
+        return kqtc.frontend.sema.float_operand(s, kqtc.frontend.syntax.SYN_FLOAT_OPERAND, rt, fa.fmod(fb))
+    }
+    // The remainder of the truncated division has the dividend's sign.
+    var r : uint64 = kqtc.frontend.sema.int_magnitude(s, v1) % kqtc.frontend.sema.int_magnitude(s, v2)
+    return kqtc.frontend.sema._checked(s, at, kqtc.frontend.sema.exact_int(s, kqtc.frontend.syntax.SYN_INT_OPERAND, rt, kqtc.frontend.sema.int_negative(s, v1), r))
+}
+
+/# How the value of `v1` compares with that of `v2`: negative, zero or positive. #/
+fn _compare(s : Sema, v1 : int32, v2 : int32) -> int32 {
+    if s.values.raws[v1] == kqtc.frontend.types.RAW_TEXT {
+        return kqtc.frontend.sema._compare_text(s.values.texts[v1], s.values.texts[v2])
+    }
+    if kqtc.frontend.sema._both_ints(s, v1, v2) {
+        return kqtc.frontend.sema._compare_ints(s, v1, v2)
+    }
+    if kqtc.frontend.sema._is_float_raw(s, v1) or kqtc.frontend.sema._is_float_raw(s, v2) {
+        var fa : float64 = kqtc.frontend.sema._as_float(s, v1)
+        var fb : float64 = kqtc.frontend.sema._as_float(s, v2)
+        if fa < fb {
+            return -1
+        }
+        if fa > fb {
+            return 1
+        }
+        return 0
+    }
+    if s.values.ints[v1] < s.values.ints[v2] {
+        return -1
+    }
+    if s.values.ints[v1] > s.values.ints[v2] {
+        return 1
+    }
+    return 0
+}
+
+/# Two integers, exactly. #/
+fn _compare_ints(s : Sema, v1 : int32, v2 : int32) -> int32 {
+    var n1 : bool = kqtc.frontend.sema.int_negative(s, v1)
+    var n2 : bool = kqtc.frontend.sema.int_negative(s, v2)
+    var m1 : uint64 = kqtc.frontend.sema.int_magnitude(s, v1)
+    var m2 : uint64 = kqtc.frontend.sema.int_magnitude(s, v2)
+    if n1 != n2 {
+        if n1 {
+            return -1
+        }
+        return 1
+    }
+    var c : int32 = 0
+    if m1 < m2 {
+        c = -1
+    } else if m1 > m2 {
+        c = 1
+    }
+    if n1 {
+        return -c
+    }
+    return c
+}
+
+/# Two texts by their code points: byte order, in UTF-8. #/
+fn _compare_text(a : string, b : string) -> int32 {
+    var x : array<uint8> = a.encode_utf8()
+    var y : array<uint8> = b.encode_utf8()
+    var i : int32 = 0
+    while i < x.len() and i < y.len() {
+        if x[i] < y[i] {
+            return -1
+        }
+        if x[i] > y[i] {
+            return 1
+        }
+        i = i + 1
+    }
+    if x.len() < y.len() {
+        return -1
+    }
+    if x.len() > y.len() {
+        return 1
+    }
+    return 0
+}
+
+/# Whether the operand `v` is an array, as written or behind its typedefs. #/
+fn _of_array(s : Sema, v : int32) -> bool {
+    return kqtc.frontend.sema.true_code(s, kqtc.frontend.sema.operand_type(s, v)) == kqtc.frontend.syntax.SYN_ARRAY
+}
+
+/# Keep the class operator the operation at `at` calls, once its type `rt` is known: the code generator calls that one. #/
+fn _keep_operator(var s : Sema, at : int32, rt : int32) {
+    if rt >= 0 and s.last_operator >= 0 {
+        s.chosen_operator[at] = s.last_operator
+        if s.negated_operator {
+            s.chosen_negated[at] = true
+        }
+    }
+    s.last_operator = -1
+    s.negated_operator = false
+}
+
+/# Report the operation at `at` found invalid: the ambiguity of its class operator when that was the cause, else `said`. #/
+export fn invalid_operation(var s : Sema, at : int32, said : string) {
+    if s.ambiguous_operator.len() > 0 {
+        var message : string = s.ambiguous_operator
+        s.ambiguous_operator = ""
+        s.error(at, kqtc.frontend.sema.AMBIGUOUS_CALL, message)
+        return
+    }
+    if s.invalid_message.len() > 0 {
+        var reason : string = s.invalid_message
+        s.invalid_message = ""
+        s.error(at, kqtc.frontend.sema.INVALID_OPERATION, reason)
+        return
+    }
+    s.error(at, kqtc.frontend.sema.INVALID_OPERATION, said)
+}
+
+/# Whether the variant `t` has a struct or a tuple among its members (held through a pointer, which `==` compares by place). #/
+fn _holds_composites(s : Sema, t : int32) -> bool {
+    if s.types.codes[t] != kqtc.frontend.syntax.SYN_VARIANT {
+        return false
+    }
+    var i : int32 = 0
+    while i < s.types.counts[t] {
+        var c : uint16 = kqtc.frontend.sema.true_code(s, s.types.child(t, i))
+        if c == kqtc.frontend.syntax.SYN_STRUCT or c == kqtc.frontend.syntax.SYN_TUPLE {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/# `==`, `!=`, `<`, `<=`, `>`, `>=`. #/
+export fn comparison(var s : Sema, at : int32, op : uint16, v1 : int32, v2 : int32) -> int32 {
+    s.last_operator = -1
+    var rt : int32 = kqtc.frontend.sema.operation_type(s, v1, v2, op, true)
+    kqtc.frontend.sema._keep_operator(s, at, rt)
+    if rt < 0 {
+        if not s.met_pending {
+            kqtc.frontend.sema.invalid_operation(s, at, "Invalid types for comparison operation")
+        }
+        return -1
+    }
+    var boolean : int32 = kqtc.frontend.sema.primitive(s, kqtc.frontend.syntax.SYN_BOOLEAN)
+    if op == kqtc.frontend.syntax.SYN_EQ or op == kqtc.frontend.syntax.SYN_NOT_EQ {
+        var t1 : int32 = kqtc.frontend.sema.true_type(s, kqtc.frontend.sema.operand_type(s, v1))
+        var t2 : int32 = kqtc.frontend.sema.true_type(s, kqtc.frontend.sema.operand_type(s, v2))
+        if t1 >= 0 and t2 >= 0 and kqtc.frontend.sema.same_type(s, t1, t2) and kqtc.frontend.sema._holds_composites(s, t1) {
+            // two variants that may hold structs or tuples: equal when they hold the same member with equal fields
+            s.variant_compares[at] = t1
+        }
+    }
+    if kqtc.frontend.sema._unknown(s, v1, v2) or kqtc.frontend.sema._of_array(s, v1) or kqtc.frontend.sema._of_array(s, v2) {
+        // An array is compared when the program runs.
+        return kqtc.frontend.sema.runtime_result(s, boolean, v1, v2)
+    }
+    if s.values.raws[v1] == kqtc.frontend.types.RAW_ITEMS and s.values.raws[v2] == kqtc.frontend.types.RAW_ITEMS {
+        return kqtc.frontend.sema._compare_tuples(s, at, op, v1, v2)
+    }
+    var c : int32 = kqtc.frontend.sema._compare(s, v1, v2)
+    var result : bool = match (op) {
+        kqtc.frontend.syntax.SYN_EQ: c == 0
+        kqtc.frontend.syntax.SYN_NOT_EQ: c != 0
+        kqtc.frontend.syntax.SYN_GT: c > 0
+        kqtc.frontend.syntax.SYN_GTE: c >= 0
+        kqtc.frontend.syntax.SYN_LT: c < 0
+        _: c <= 0
+    }
+    return kqtc.frontend.sema.bool_operand(s, kqtc.frontend.syntax.SYN_BOOLEAN_OPERAND, boolean, result)
+}
+
+/#
+`==` or `!=` between the tuples or the lists `v1` and `v2` (`compare_tuple`,
+`compare_list`): their items are compared in turn, and an item known at run
+time only makes the result one. Two lists of different sizes are not equal.
+#/
+fn _compare_tuples(var s : Sema, at : int32, op : uint16, v1 : int32, v2 : int32) -> int32 {
+    var boolean : int32 = kqtc.frontend.sema.primitive(s, kqtc.frontend.syntax.SYN_BOOLEAN)
+    var same : bool = s.values.counts[v1] == s.values.counts[v2]
+    var i : int32 = 0
+    while same and i < s.values.counts[v1] {
+        var item : int32 = kqtc.frontend.sema.comparison(s, at, kqtc.frontend.syntax.SYN_EQ, s.values.child(v1, i), s.values.child(v2, i))
+        if item < 0 {
+            return -1
+        }
+        if s.values.raws[item] != kqtc.frontend.types.RAW_BOOL {
+            return kqtc.frontend.sema.runtime_operand(s, boolean)
+        }
+        if s.values.ints[item] == 0 {
+            same = false
+        }
+        i = i + 1
+    }
+    return kqtc.frontend.sema.bool_operand(s, kqtc.frontend.syntax.SYN_BOOLEAN_OPERAND, boolean, same == (op == kqtc.frontend.syntax.SYN_EQ))
+}
+
+/# `&`, `|`, `^` and the unary `~`: `v2` is -1 for `~`. #/
+export fn bitwise(var s : Sema, at : int32, op : uint16, v1 : int32, v2 : int32) -> int32 {
+    var rt : int32 = -1
+    s.last_operator = -1
+    if op == kqtc.frontend.syntax.SYN_BITWISE_NOT {
+        rt = kqtc.frontend.sema.unary_type(s, v1, op)
+        kqtc.frontend.sema._keep_operator(s, at, rt)
+    } else {
+        // an object's own `&`, `|`, `^` (spec 8.9) as an arithmetic operator's
+        rt = kqtc.frontend.sema.operation_type(s, v1, v2, op, true)
+        kqtc.frontend.sema._keep_operator(s, at, rt)
+    }
+    if rt < 0 {
+        if not s.met_pending {
+            s.error(at, kqtc.frontend.sema.INVALID_OPERATION, "Invalid types for bitwise operation")
+        }
+        return -1
+    }
+    if not kqtc.frontend.sema.has_value(s, v1) or (v2 >= 0 and not kqtc.frontend.sema.has_value(s, v2)) {
+        return kqtc.frontend.sema.runtime_operand(s, rt)
+    }
+    // On the 64 bits of two's complement; the sign is the one an unbounded
+    // integer would have, and a negative value whose bits read positive is below
+    // the range. The members of an enum (flags) are their numbers: the result is
+    // a value of the enum that may be none of its names.
+    var a : uint64 = cast<uint64>(kqtc.frontend.sema._bit_number(s, v1))
+    var n1 : bool = kqtc.frontend.sema._bit_negative(s, v1)
+    var bits : uint64 = 0
+    var negative : bool = false
+    if op == kqtc.frontend.syntax.SYN_BITWISE_NOT {
+        bits = ~a
+        negative = not n1
+    } else {
+        var b : uint64 = cast<uint64>(kqtc.frontend.sema._bit_number(s, v2))
+        var n2 : bool = kqtc.frontend.sema._bit_negative(s, v2)
+        match (op) {
+            kqtc.frontend.syntax.SYN_BITWISE_AND: {
+                bits = a & b
+                negative = n1 and n2
+            }
+            kqtc.frontend.syntax.SYN_BITWISE_OR: {
+                bits = a | b
+                negative = n1 or n2
+            }
+            _: {
+                bits = a ^ b
+                negative = n1 != n2
+            }
+        }
+    }
+    var magnitude : uint64 = bits
+    if negative {
+        if bits >> 63 == 0 {
+            // A negative value whose bits read positive: below -2^63 (`~` of 2^64 - 1 is -2^64).
+            return kqtc.frontend.sema._overflow(s, at)
+        }
+        magnitude = ~bits + 1
+    }
+    return kqtc.frontend.sema._checked(s, at, kqtc.frontend.sema.exact_int(s, kqtc.frontend.syntax.SYN_INT_OPERAND, rt, negative, magnitude))
+}
+
+/# The bits of the integer `v`: its number for the member of an enum. #/
+fn _bit_number(s : Sema, v : int32) -> int64 {
+    var n : int64 = s.values.ints[v]
+    if s.values.codes[v] == kqtc.frontend.syntax.SYN_ENUM_OPERAND and n >= 0 and n < cast<int64>(s.tree.count()) and s.tree.kinds[cast<int32>(n)] == kqtc.frontend.ast.NodeKind.ENUM_VALUE {
+        return s.tree.int_value(cast<int32>(n), kqtc.frontend.ast.Attr.VALUE_INT)
+    }
+    return n
+}
+
+/# Whether the integer `v` is negative: by its number for the member of an enum. #/
+fn _bit_negative(s : Sema, v : int32) -> bool {
+    if s.values.codes[v] == kqtc.frontend.syntax.SYN_ENUM_OPERAND {
+        return kqtc.frontend.sema._bit_number(s, v) < 0
+    }
+    return kqtc.frontend.sema.int_negative(s, v)
+}
+
+/# `<<` and `>>`. #/
+export fn shift(var s : Sema, at : int32, op : uint16, v1 : int32, v2 : int32) -> int32 {
+    // an object's own `<<`, `>>` (spec 8.9) as an arithmetic operator's
+    s.last_operator = -1
+    var rt : int32 = kqtc.frontend.sema.operation_type(s, v1, v2, op, true)
+    kqtc.frontend.sema._keep_operator(s, at, rt)
+    if rt < 0 {
+        if not s.met_pending {
+            if op == kqtc.frontend.syntax.SYN_SHL {
+                s.error(at, kqtc.frontend.sema.INVALID_OPERATION, "Invalid types for shift-left operation")
+            } else {
+                s.error(at, kqtc.frontend.sema.INVALID_OPERATION, "Invalid types for shift-right operation")
+            }
+        }
+        return -1
+    }
+    if kqtc.frontend.sema._unknown(s, v1, v2) {
+        return kqtc.frontend.sema.runtime_operand(s, rt)
+    }
+    if kqtc.frontend.sema.int_negative(s, v2) {
+        s.error(at, kqtc.frontend.sema.NEGATIVE_SHIFT, "Negative shift count")
+        return -1
+    }
+    var count : uint64 = kqtc.frontend.sema.int_magnitude(s, v2)
+    var n1 : bool = kqtc.frontend.sema.int_negative(s, v1)
+    var m1 : uint64 = kqtc.frontend.sema.int_magnitude(s, v1)
+    var m : uint64 = 0
+    if op == kqtc.frontend.syntax.SYN_SHL {
+        if m1 != 0 {
+            if count >= 64 {
+                return kqtc.frontend.sema._overflow(s, at)
+            }
+            m = m1 << count
+            if m >> count != m1 {
+                return kqtc.frontend.sema._overflow(s, at)
+            }
+        }
+    } else if n1 {
+        // A negative value shifts toward minus infinity: -((m - 1) >> count) - 1.
+        if count < 64 {
+            m = (m1 - 1) >> count
+        }
+        m = m + 1
+    } else if count < 64 {
+        m = m1 >> count
+    }
+    return kqtc.frontend.sema._checked(s, at, kqtc.frontend.sema.exact_int(s, kqtc.frontend.syntax.SYN_INT_OPERAND, rt, n1, m))
+}
+
+/# The unary `-`. #/
+export fn negation(var s : Sema, at : int32, v : int32) -> int32 {
+    s.last_operator = -1
+    var rt : int32 = kqtc.frontend.sema.unary_type(s, v, kqtc.frontend.syntax.SYN_NEG)
+    kqtc.frontend.sema._keep_operator(s, at, rt)
+    if rt < 0 {
+        s.error(at, kqtc.frontend.sema.INVALID_OPERATION, "Invalid operand type for '-'")
+        return -1
+    }
+    if not kqtc.frontend.sema.has_value(s, v) {
+        return kqtc.frontend.sema.runtime_operand(s, rt)
+    }
+    var code : uint16 = kqtc.frontend.syntax.SYN_INT_OPERAND
+    if kqtc.frontend.sema.is_float(s.types.codes[rt]) {
+        code = kqtc.frontend.syntax.SYN_FLOAT_OPERAND
+    }
+    if kqtc.frontend.sema._is_float_raw(s, v) {
+        return kqtc.frontend.sema.float_operand(s, code, rt, -s.values.floats[v])
+    }
+    return kqtc.frontend.sema._checked(s, at, kqtc.frontend.sema.exact_int(s, code, rt, not kqtc.frontend.sema.int_negative(s, v), kqtc.frontend.sema.int_magnitude(s, v)))
+}
+
+/# `not`: the result is a boolean literal. #/
+export fn logical_not(var s : Sema, at : int32, v : int32) -> int32 {
+    var rt : int32 = kqtc.frontend.sema.unary_type(s, v, kqtc.frontend.syntax.SYN_NOT_OP)
+    if rt < 0 {
+        s.error(at, kqtc.frontend.sema.INVALID_OPERATION, "Invalid operand type for 'not'")
+        return -1
+    }
+    if not kqtc.frontend.sema.has_value(s, v) {
+        return kqtc.frontend.sema.runtime_operand(s, rt)
+    }
+    return kqtc.frontend.sema.bool_operand(s, kqtc.frontend.syntax.SYN_BOOLEAN, rt, s.values.ints[v] == 0)
+}
+
+/# `and`, `or`. #/
+export fn logical(var s : Sema, at : int32, op : uint16, v1 : int32, v2 : int32) -> int32 {
+    var rt : int32 = kqtc.frontend.sema.operation_type(s, v1, v2, op, false)
+    if rt < 0 and kqtc.frontend.sema.true_code(s, s.values.types[v1]) == kqtc.frontend.syntax.SYN_BOOLEAN and kqtc.frontend.sema.true_code(s, s.values.types[v2]) == kqtc.frontend.syntax.SYN_BOOLEAN {
+        // A typedef of `bool` is a `bool` here.
+        rt = kqtc.frontend.sema.primitive(s, kqtc.frontend.syntax.SYN_BOOLEAN)
+    }
+    if rt < 0 {
+        if not s.met_pending {
+            if op == kqtc.frontend.syntax.SYN_AND_OP {
+                s.error(at, kqtc.frontend.sema.INVALID_OPERATION, "Invalid types for 'and' operation")
+            } else {
+                s.error(at, kqtc.frontend.sema.INVALID_OPERATION, "Invalid types for 'or' operation")
+            }
+        }
+        return -1
+    }
+    if kqtc.frontend.sema._unknown(s, v1, v2) {
+        return kqtc.frontend.sema.runtime_operand(s, rt)
+    }
+    var a : bool = s.values.ints[v1] != 0
+    var b : bool = s.values.ints[v2] != 0
+    var result : bool = false
+    if op == kqtc.frontend.syntax.SYN_AND_OP {
+        result = a and b
+    } else {
+        result = a or b
+    }
+    return kqtc.frontend.sema.bool_operand(s, kqtc.frontend.syntax.SYN_BOOLEAN_OPERAND, rt, result)
+}
+
+/# Diagnostic codes of the evaluation of expressions. #/
+export const INVALID_OPERATION : string = "KQC-E210"
+export const DIVISION_BY_ZERO : string = "KQC-E211"
+export const INVALID_EXPRESSION : string = "KQC-E212"
+// KQC-E213 is retired: never reported (appendix I).
+export const NOT_CONSTANT : string = "KQC-E214"
+export const INTEGER_OVERFLOW : string = "KQC-E215"
+export const NEGATIVE_SHIFT : string = "KQC-E216"

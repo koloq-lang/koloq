@@ -1,0 +1,457 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The units of a module compiled side by side (`BuildOptions.jobs`, `-j`): one
+actor each, the objects the same bytes as one unit after the other.
+
+A unit reads the metadata of the sibling modules it imports, by their
+declarations' names; the ids of the metadata in the objects run through the
+units in their order. So a unit works in three steps (`UnitActor`): `analyse`
+-- it is parsed at once, analysed once each module it imports has published its
+metadata, and publishes its own at once, exported under provisional ids, in a
+metadata file (`<object>.nxm`, an object file that carries the metadata only) --,
+`export_final` -- it exports it again from the id the unit before it stopped
+at --, then `back` -- its code is generated and its object written, while the
+units that import it are already analysed.
+
+The waits are messages to the other units' gates, actors that answer only once
+their step is over -- an actor takes one message at a time, and the unit's own
+actor is busy meanwhile: `published` to its publication (`PublishGate`, which
+runs `analyse`), `end_id` to its gate (`UnitGate`, which waits for that publication,
+then runs `export_final`). Every publication is held before any unit runs, in their
+order: a `published` never reaches one that has not its count of askers yet. The units only wait for units before them, so nothing
+waits for itself, and a unit's analysis no longer waits for the units before it
+that it does not import. At most `jobs` units are analysed at once: a unit also
+waits for the one `jobs` places before it to be published. A gate stops once
+every unit that waits for it has its answer, a unit once its result is taken:
+its heap goes back then, not at the end.
+
+@since 1.0
+#/
+module kqtc.driver
+
+import fs
+import kqtc.names
+import io.file
+import root
+import kqtc.format.object_file
+import kqtc.frontend.metadata
+import path
+import sys
+
+/# The units a module has at least for its units to be compiled side by side by default. #/
+export const PARALLEL_UNITS : int32 = 12
+
+/#
+How many units of a module of `units` units are compiled side by side:
+`requested` (`-j`) when given; else, for a module of `PARALLEL_UNITS` units or
+more, all of them -- the virtual machine runs as many actors at once as it has
+threads, and a unit held back behind another would wait for one that may well
+be waiting itself --, and one at a time below, where the actors cost more than
+they save.
+#/
+export fn module_jobs(requested : int32, units : int32) -> int32 {
+    if requested > 0 {
+        return requested
+    }
+    if units >= kqtc.driver.PARALLEL_UNITS {
+        return units
+    }
+    return 1
+}
+
+/# One unit of a module, compiled by an actor of its own, in two steps: `front`, then `back`. #/
+export actor class UnitActor extends Actor {
+    /# The unit analysed by `front`, for `back`; none before, nor when `front` threw. #/
+    var works : array<UnitWork>
+    var object_path : string
+
+    fn init() var {
+        self.works = []
+        self.object_path = ""
+    }
+
+    /#
+     Parse the unit whose text is `source` (`parse_unit`): its text needs none of
+     the units it imports. Then analyse it (`front_parsed`) once each unit of `deps`
+     has published its metadata (those it imports, and the one `jobs` places before
+     it), and publish beside `object_path` its metadata exported
+     under provisional ids (from `FIRST_EXPORT_ID`): a unit that imports it reads
+     its declarations by their names, an id being only a reference inside one
+     unit's metadata. False when the export refused the unit.
+    #/
+    fn analyse(deps : array<PublishGate>, options : UnitOptions, source : string, path : string, files : array<string>, name : string, object_path : string) var -> bool {
+        var parsed : ParsedUnit = kqtc.driver.parse_unit(options, source, path, files, name)
+        for var d in deps {
+            _ = await d.published()
+        }
+        var work : UnitWork = kqtc.driver.front_parsed(options, parsed, source, path, files, name)
+        var ids : kqtc.frontend.metadata.ExportIds = kqtc.frontend.metadata.ExportIds()
+        var exported : bool = kqtc.driver.export_unit(work, ids)
+        if exported {
+            var metadata_file : kqtc.format.object_file.ObjectFile = kqtc.format.object_file.ObjectFile(name)
+            metadata_file.set_metadata_block(work.metadata)
+            io.file.write_bytes(kqtc.driver.metadata_path(object_path), metadata_file.encode())
+        }
+        self.works.append(work)
+        self.object_path = object_path
+        return exported
+    }
+
+    /#
+     Export the unit's metadata again, for its object, from the id `prev` stopped
+     at (none for the first unit, then `first_id`): the ids run through the units
+     in their order. Returns the id the next unit's metadata starts at.
+    #/
+    fn export_final(prev : array<UnitGate>, first_id : int32) var -> int32 {
+        var ids : kqtc.frontend.metadata.ExportIds = kqtc.frontend.metadata.ExportIds()
+        ids.next = first_id
+        for var p in prev {
+            var start = await p.end_id()
+            ids.next = start
+        }
+        if self.works.len() > 0 and not self.works[0].refused {
+            _ = kqtc.driver.export_unit(self.works[0], ids)
+        }
+        return ids.next
+    }
+
+    /# Generate the code of the unit `front` analysed and write its object. #/
+    fn back() var {
+        if self.works.len() == 0 {
+            return
+        }
+        kqtc.driver.generate_unit(self.works[0])
+        var result : UnitResult = kqtc.driver.object_unit(self.works[0])
+        if result.ok {
+            io.file.write_bytes(self.object_path, result.object)
+        }
+    }
+
+    /# What the unit reported, once `back` is over; the actor stops. #/
+    fn result() var -> UnitResult {
+        self.stop()
+        var result : UnitResult = UnitResult()
+        if self.works.len() > 0 {
+            result = self.works[0].result
+        }
+        return mov result
+    }
+}
+
+/#
+The publication of a unit: it runs the unit's analysis and answers `published` --
+what a unit that imports this one asks -- only once its metadata file is
+written, whatever the units before it are still doing.
+#/
+export actor class PublishGate extends Actor {
+    /# Whether the unit's metadata was published (its export did not refuse it). #/
+    var published_ok : bool
+    /# How many `published` it is still to answer: it stops after the last one. #/
+    var askers : int32
+
+    fn init() var {
+        self.published_ok = false
+        self.askers = 0
+    }
+
+    /# Run `analyse` of `unit` (its arguments) and return whether it published; `askers` units ask `published` afterwards. #/
+    fn hold(unit : UnitActor, deps : array<PublishGate>, options : UnitOptions, source : string, path : string, files : array<string>, name : string, object_path : string, askers : int32) var -> bool {
+        self.askers = askers
+        var ok = await unit.analyse(mov deps, mov options, mov source, mov path, mov files, mov name, mov object_path)
+        self.published_ok = ok
+        if self.askers <= 0 {
+            self.stop()
+        }
+        return self.published_ok
+    }
+
+    /# Whether the unit's metadata is published, once its analysis is over; the gate stops after its last asker. #/
+    fn published() var -> bool {
+        self.askers = self.askers - 1
+        if self.askers <= 0 {
+            self.stop()
+        }
+        return self.published_ok
+    }
+}
+
+/#
+The gate of a unit: it has the unit analysed (`PublishGate`), then exported for its
+object, and answers `end_id` -- what the next unit asks -- only once that is over,
+then lets the unit generate its code.
+#/
+export actor class UnitGate extends Actor {
+    /# The id the next unit's metadata starts at, once this unit's is exported. #/
+    var end : int32
+    /# How many `end_id` it is still to answer: it stops after the last one. #/
+    var askers : int32
+
+    fn init() var {
+        self.end = -1
+        self.askers = 0
+    }
+
+    /#
+     Once `publish` (the analysis of `unit`, held already) is over, have the unit's final
+     export run, send it `back`, and return the id the next unit's metadata starts at;
+     `askers` units ask its `end_id` afterwards. The gate asks `published` as the units that
+     import this one do: `publish` counts it among its askers.
+    #/
+    fn hold(unit : UnitActor, publish : PublishGate, prev : array<UnitGate>, first_id : int32, askers : int32) var -> int32 {
+        self.askers = askers
+        _ = await publish.published()
+        var end = await unit.export_final(mov prev, first_id)
+        self.end = end
+        unit.back()
+        if self.askers <= 0 {
+            self.stop()
+        }
+        return self.end
+    }
+
+    /# The id the next unit's metadata starts at, once its `front` is over; the gate stops after its last asker. #/
+    fn end_id() var -> int32 {
+        self.askers = self.askers - 1
+        if self.askers <= 0 {
+            self.stop()
+        }
+        return self.end
+    }
+}
+
+/# The metadata file of the unit whose object is `object_path`: `<object>.nxm`. #/
+export fn metadata_path(object_path : string) -> string {
+    if object_path.ends_with(kqtc.names.object_ext()) {
+        return object_path.substring(0, object_path.len() - 4) + ".nxm"
+    }
+    return object_path + ".nxm"
+}
+
+/# The headers of some directories of a module (`_dir_header`), read by an actor of its own. #/
+export actor class HeaderActor extends Actor {
+    fn init() var {
+    }
+
+    /# The header of each directory of `dirs`, without the files `excluded`, in their order; empty for one that could not be read. The actor stops. #/
+    fn read(dirs : array<string>, excluded : array<string>) var -> array<array<string>> {
+        var out : array<array<string>> = []
+        for var dir in dirs {
+            try {
+                out.append(kqtc.driver._dir_header(dir, excluded))
+            } catch (e : root.Exception) {
+                out.append([])
+            }
+        }
+        self.stop()
+        return mov out
+    }
+}
+
+/#
+The header of each directory of `dirs` (`_dir_header`), in their order. Read
+side by side, by as many actors as the machine has processors, when there are
+`PARALLEL_UNITS` directories or more and `jobs` is not 1: reading them is the
+lexer over every file of the module, which the main thread did alone before
+any unit was compiled. A directory an actor could not read is read again here,
+so that what it throws is thrown as when they are read one after the other.
+#/
+export fn dir_headers(dirs : array<string>, jobs : int32) -> array<array<string>> {
+    return kqtc.driver.dir_headers_excluding(dirs, jobs, [])
+}
+
+/# `dir_headers`, without the files `excluded` (`-x`). #/
+export fn dir_headers_excluding(dirs : array<string>, jobs : int32, excluded : array<string>) -> array<array<string>> {
+    var out : array<array<string>> = []
+    var readers : int32 = 1
+    if jobs != 1 and dirs.len() >= kqtc.driver.PARALLEL_UNITS {
+        try {
+            readers = sys.cpu_count()
+        } catch (e : root.Exception) {
+            readers = 1
+        }
+        if jobs > 1 and readers > jobs {
+            readers = jobs
+        }
+    }
+    if readers <= 1 {
+        for var dir in dirs {
+            out.append(kqtc.driver._dir_header(dir, excluded))
+        }
+        return out
+    }
+    // The directories dealt out in turn: a module's large directories are seldom neighbours.
+    var futures : array<future<array<array<string>>>> = []
+    var r : int32 = 0
+    while r < readers {
+        var share : array<string> = []
+        var i : int32 = r
+        while i < dirs.len() {
+            share.append(dirs[i])
+            i = i + readers
+        }
+        var reader : HeaderActor = spawn<HeaderActor>()
+        var f = async reader.read(mov share, clone excluded)
+        futures.append(f)
+        r = r + 1
+    }
+    var shares = await all_responses(futures)
+    var k : int32 = 0
+    while k < dirs.len() {
+        var header : array<string> = shares[k % readers][k / readers]
+        if header.len() == 0 {
+            header = kqtc.driver._dir_header(dirs[k], excluded)
+        }
+        out.append(header)
+        k = k + 1
+    }
+    return out
+}
+
+/#
+Compile the units `names` of a module (`build_module`: their directories
+`dirs`, texts `sources`, files `files`, dotted modules `modules`), one actor each, at most `jobs` at
+work at once, their objects written into `object_dir`; what each reported, in
+their order. The ids of `options` go on from the last unit.
+#/
+export fn compile_units(var options : UnitOptions, names : array<string>, dirs : array<string>, sources : array<string>, files : array<array<string>>, modules : array<string>, object_dir : string, jobs : int32) -> array<UnitResult> {
+    // No metadata file of a former build: a unit reads the one its build wrote.
+    kqtc.driver._remove_metadata_files(object_dir)
+    options.imports.building_metadata_files = true
+    var units : array<UnitActor> = []
+    var gates : array<UnitGate> = []
+    var publishes : array<PublishGate> = []
+    var k : int32 = 0
+    while k < names.len() {
+        units.append(spawn<UnitActor>())
+        gates.append(spawn<UnitGate>())
+        publishes.append(spawn<PublishGate>())
+        k = k + 1
+    }
+    // Who waits for whom, first: each publication counts the `published` it will answer (the
+    // units that import it, and the one `jobs` places after it), each gate the `end_id` (the
+    // next unit asks where its ids start; nothing asks the last one).
+    var waits : array<array<int32>> = []
+    var askers : array<int32> = []
+    var pub_askers : array<int32> = []
+    k = 0
+    while k < names.len() {
+        var waited : array<int32> = kqtc.driver._sibling_imports(sources[k], modules, k)
+        if k >= jobs and not waited.contains(k - jobs) {
+            waited.append(k - jobs)
+        }
+        waits.append(waited)
+        if k < names.len() - 1 {
+            askers.append(1)
+        } else {
+            askers.append(0)
+        }
+        pub_askers.append(0)
+        k = k + 1
+    }
+    for var waited in waits {
+        for var d in waited {
+            pub_askers[d] = pub_askers[d] + 1
+        }
+    }
+    // Each publication is held first, by this function, in the order of the units: its `hold`
+    // is in its mailbox before any `published` reaches it, since a unit asks only the
+    // publications before it, once its own is held. A publication answers its askers after
+    // its analysis -- the units that import it, the one `jobs` places after it, and its gate.
+    var analysed : array<future<bool>> = []
+    k = 0
+    while k < names.len() {
+        var deps : array<PublishGate> = []
+        for var d in waits[k] {
+            deps.append(publishes[d])
+        }
+        var path : string = kqtc.driver.join(dirs[k], names[k] + kqtc.names.source_ext())
+        var object_path : string = kqtc.driver.join(object_dir, names[k] + kqtc.names.object_ext())
+        var a = async publishes[k].hold(units[k], mov deps, clone options, clone sources[k], mov path, clone files[k], clone names[k], mov object_path, pub_askers[k] + 1)
+        analysed.append(a)
+        k = k + 1
+    }
+    var holds : array<future<int32>> = []
+    k = 0
+    while k < names.len() {
+        var prev : array<UnitGate> = []
+        if k > 0 {
+            prev.append(gates[k - 1])
+        }
+        var h = async gates[k].hold(units[k], publishes[k], mov prev, options.ids.next, askers[k])
+        holds.append(h)
+        k = k + 1
+    }
+    // The fronts end in the order of the units (the ids run through them): each unit is asked
+    // its result as soon as its front is over, and stops once its object is written.
+    var futures : array<future<UnitResult>> = []
+    k = 0
+    while k < names.len() {
+        var end = await holds[k]
+        options.ids.next = end
+        var f = async units[k].result()
+        futures.append(f)
+        k = k + 1
+    }
+    var results = await all_responses(futures)
+    for var a in analysed {
+        _ = await a
+    }
+    kqtc.driver._remove_metadata_files(object_dir)
+    options.imports.building_metadata_files = false
+    return results
+}
+
+/# Remove the metadata files (`.nxm`) of the directory `object_dir`. #/
+fn _remove_metadata_files(object_dir : string) {
+    if not fs.is_dir(object_dir) {
+        return
+    }
+    for var file in fs.list_dir(object_dir) {
+        if file.ends_with(".nxm") {
+            fs.remove(kqtc.driver.join(object_dir, file))
+        }
+    }
+}
+
+/# The module the directory `dir` of a module under `source_dir` holds: its path from there, dotted. #/
+fn _module_of(dir : string, source_dir : string) -> string {
+    var relative : string = dir.substring(source_dir.len(), dir.len())
+    // Under Windows the directories the system lists are `\`-separated.
+    if path.Path.create(relative).is_windows() {
+        relative = relative.replace("\\", "/")
+    }
+    while relative.starts_with("/") {
+        relative = relative.substring(1, relative.len())
+    }
+    return relative.replace("/", ".")
+}
+
+/#
+The units before the unit `k` whose module the text `source` imports, among
+`modules` -- the module itself, one inside it, or the one it is inside: more
+than it reads rather than less, a unit waited for too many only waits longer.
+#/
+fn _sibling_imports(source : string, modules : array<string>, k : int32) -> array<int32> {
+    var out : array<int32> = []
+    for var line in source.split("\n") {
+        var text : string = line.trim()
+        if not text.starts_with("import ") {
+            continue
+        }
+        var target : string = text.substring(7, text.len()).trim()
+        var space : int32 = target.find(" ")
+        if space >= 0 {
+            target = target.substring(0, space)
+        }
+        var i : int32 = 0
+        while i < k {
+            var m : string = modules[i]
+            if not out.contains(i) and (target == m or target.starts_with(m + ".") or m.starts_with(target + ".")) {
+                out.append(i)
+            }
+            i = i + 1
+        }
+    }
+    return out
+}

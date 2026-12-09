@@ -1,0 +1,158 @@
+/*
+Ctrl-C during `koloq run` ends the program and koloq cleanly -- exit 130, no koloq
+traceback, no KeyboardInterrupt report, no exit -2. It
+runs with the C VM (vm/bin/kqvm, found through pkgkit.repo) alone first on PATH
+(no other VM is tried). The program's first line must not stay in
+stdout's buffer, the pipe being fully buffered: the test would never see it, and Ctrl-C
+would lose it. And Ctrl-C while koloq works outside `run` exits 130 too.
+
+POSIX signals: under Windows, Ctrl+C is a console event none of this reaches, and the
+tests pass without checking anything. A terminal's Ctrl-C reaches the whole foreground
+process group; here koloq is started by `sh -c 'echo $$; exec ...'` (its pid first, its
+standard error merged: test.fixture.Background discards it) and the interrupt is sent to
+koloq and to the processes it started. SIGINT is put back to its default in this program
+first, so that every process it starts has it: a non-interactive shell runs a command it
+puts in the background with SIGINT ignored, and that is inherited.
+
+*/
+
+program interrupt
+
+import fs
+import io.file
+import os
+import os.signal
+import test
+import test.fixture
+import time
+import pkgkit
+
+fn posix() -> bool {
+    return os.platform() != "windows"
+}
+
+/# `argv` run, its exit status not checked. #/
+fn quiet(argv : array<string, 0>) -> pkgkit.Run {
+    var none : map<string, string> = {}
+    return pkgkit.run_env(argv, "", none, [])
+}
+
+/# The pids of the processes `pid` started (`pgrep -P`). #/
+fn children(pid : string) -> array<string, 0> {
+    return pkgkit.lines(quiet(["pgrep", "-P", pid]).out)
+}
+
+/# koloq with `argv` (`--home <home>` after it) in the background: its pid first on its output, its standard error with it. #/
+fn start(argv : array<string, 0>, home : string, env : map<string, string>) -> test.fixture.Background {
+    var line : string = "echo $$; exec '" + pkgkit.command() + "'"
+    for var a in argv {
+        line = line + " '" + a + "'"
+    }
+    line = line + " --home '" + home + "' 2>&1"
+    return test.fixture.Background.start(["/bin/sh", "-c", line], "", env)
+}
+
+/# The pid the background process printed first. #/
+fn pid_of(b : test.fixture.Background) -> string {
+    var lines : array<string, 0> = pkgkit.lines(b.output())
+    test.assert_true(lines.len() > 0, "no pid printed")
+    return lines[0].trim()
+}
+
+fn ctrl_c_during_run(vm : string) {
+    if not posix() {
+        return
+    }
+    var base : string = pkgkit.tmp()
+    var env : map<string, string> = {}
+    if vm == "c" {
+        var c_nvm : string = pkgkit.repo() + "/vm/bin/kqvm"
+        // The C VM is built before the checks run: missing, the test fails, not passes.
+        test.assert_true(fs.is_file(c_nvm), "no C VM at " + c_nvm)
+        // The C VM alone first on PATH: koloq runs the `kqvm` it finds there.
+        fs.mkdir_all(base + "/cbin")
+        fs.copy(c_nvm, base + "/cbin/kqvm")
+        env["PATH"] = base + "/cbin:" + os.get_env_or("PATH", "")
+    }
+    var home : string = base + "/home"
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "", ["io"], "io.println(\"looping\")\n    var i : int64 = 0\n    while true {{\n        i = i + 1\n    }}\n    return 0")
+    _ = pkgkit.nxpkg_ok(["build", "-C", app], home, 0)
+
+    var b : test.fixture.Background = start(["run", "-C", app], home, env)
+    var started : array<string, 0> = []
+    try {
+        // Interrupt the program, not koloq starting up: wait for its first line.
+        test.assert_true(b.wait_line("looping", time.Duration.from_seconds(60)), "the program never started: " + b.output())
+        var pid : string = pid_of(b)
+        started = children(pid)
+        // koloq first, then its children: what a terminal's Ctrl-C does to the whole
+        // group at once. The other way round, koloq could reap the program killed by the
+        // signal before its own came, and exit with the program's status, not 130.
+        b.signal(os.signal.Signal.SIGINT)
+        for var child in started {
+            _ = quiet(["kill", "-INT", child])
+        }
+        var code : int32 = b.wait_exit(time.Duration.from_seconds(30))
+        test.assert_true(code == 130, "exit {code}\n" + b.output())
+        test.assert_false(b.output().contains("koloq/pkg/"), "a traceback through koloq's own code: " + b.output())
+    } finally {
+        // Never leave a looping VM behind.
+        for var child in started {
+            _ = quiet(["kill", "-KILL", child])
+        }
+        b.stop()
+    }
+    fs.remove_dir(base, true)
+}
+
+fn test_ctrl_c_during_run_c() {
+    ctrl_c_during_run("c")
+}
+
+// Ctrl-C outside `run` and `test` -- here while koloq waits for git to fetch a
+// dependency, its ssh command a script that does not end (until the test tells it to,
+// at most 120 seconds). It also ends when its directory goes: the test removes it right
+// after writing `stop`, often before the script looks, and the script, which holds the
+// test's output open, kept the test waiting the 120 seconds (beyond 900 under load).
+fn test_ctrl_c_while_nxpkg_works_exits_130() {
+    if not posix() {
+        return
+    }
+    var base : string = pkgkit.tmp()
+    var started : string = base + "/started"
+    var stop : string = base + "/stop"
+    var ssh : string = base + "/ssh.sh"
+    io.file.write_file(ssh, "#!/bin/sh\ntouch '" + started + "'\ni=0\nwhile [ $i -lt 600 ] && [ ! -f '" + stop + "' ] && [ -d '" + base + "' ]; do\n    sleep 0.2\n    i=$((i + 1))\ndone\n")
+    fs.set_mode(ssh, 493)   // 0o755
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "dep = {{ git = \"ssh://nowhere.invalid/dep.git\", branch = \"main\" }}\n", [], "return 0")
+    var env : map<string, string> = {"GIT_SSH_COMMAND": ssh}
+    var b : test.fixture.Background = start(["lock", "-C", app], base + "/home", env)
+    try {
+        var deadline : time.Deadline = time.Deadline.after(time.Duration.from_seconds(120))
+        while not fs.exists(started) and not deadline.expired() {
+            time.sleep(time.Duration.from_millis(100))
+        }
+        test.assert_true(fs.exists(started), "git never started")
+        b.signal(os.signal.Signal.SIGINT)   // koloq alone: git goes on waiting
+        var code : int32 = b.wait_exit(time.Duration.from_seconds(30))
+        test.assert_true(code == 130, "exit {code}\n" + b.output())
+        test.assert_true(b.output().contains("koloq: interrupted"), b.output())
+        test.assert_false(b.output().contains("Traceback"), b.output())
+    } finally {
+        io.file.write_file(stop, "")
+        b.stop()
+    }
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    if posix() {
+        os.signal.reset(os.signal.Signal.SIGINT)
+    }
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_ctrl_c_during_run_exits_130_without_a_traceback[c]", test_ctrl_c_during_run_c)
+    runner.add("test_ctrl_c_while_nxpkg_works_exits_130", test_ctrl_c_while_nxpkg_works_exits_130)
+    os.exit(runner.run_and_report())
+}

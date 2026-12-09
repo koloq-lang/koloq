@@ -1,0 +1,588 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.pkg.build: the root into target/, and target/<profile>/: the artifacts and artifacts.toml.
+module kqtc.pkg.build
+
+import root
+import fs
+import io
+import io.file
+import crypto
+import encoding.codecs
+import encoding.toml
+import kqtc.names
+import kqtc.pkg.checksum
+import kqtc.pkg.globals
+import kqtc.pkg.errors
+import kqtc.pkg.manifest
+import kqtc.pkg.native
+import kqtc.pkg.policy
+import kqtc.pkg.pyrepr
+import kqtc.pkg.resolve
+import kqtc.pkg.toolchain
+import kqtc.pkg.util
+
+// — The root, into target/ —
+
+fn _build_root(manifest : kqtc.pkg.manifest.Manifest, root_dir : string, graph : kqtc.pkg.resolve.ResolvedGraph, options : Options, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, lib_dirs : array<string>, output_dir : string, profile : kqtc.pkg.manifest.Profile, has_direct : bool, direct : array<string>) -> array<BuiltArtifact> {
+    var direct_deps : array<string> = graph.edges(manifest.name())
+    // What it may import (spec 2.8): checked before anything is compiled; the global
+    // libraries it uses go into its fingerprint, their directories after the standard
+    // library's when it allows them.
+    var test_names : array<string> = []
+    for var d in manifest.test_dependencies() {
+        if graph.has(d.name()) {
+            test_names.append(d.name())
+        }
+    }
+    // A tool built in the store sees no global library (spec 2.8 rule 5).
+    var check : kqtc.pkg.globals.BuildCheck = kqtc.pkg.globals.check_build(manifest, root_dir, _closure(graph, manifest.name(), has_direct, direct), _closure(graph, "", true, test_names), options.in_store, options.include_tests, _std_version(toolchain))
+    _log_warnings(check)
+    var dirs : array<string> = []
+    for var d in lib_dirs {
+        dirs.append(d)
+    }
+    if manifest.allow_global_libs() and not options.in_store {
+        dirs.extend(kqtc.pkg.globals.global_dirs())
+    }
+    fs.mkdir_all(output_dir)
+    var fingerprint : string = _with_steps_part(_with_steps_part(_fingerprint(manifest, root_dir, graph, toolchain, options.profile_name, profile, options.no_implicit_libs, has_direct, direct, "", check.used), options.steps_part), kqtc.pkg.policy.fingerprint_part(options.policies))
+    var fresh : array<BuiltArtifact> = _fresh_artifacts(manifest, output_dir, fingerprint)
+    if fresh.len() > 0 {
+        return fresh
+    }
+    // A package of a library and a program (`src/main.kq`): when only the program
+    // changed, its library is not compiled again (spec 6.11, rule 6).
+    var library_fingerprint : string = ""
+    var library_fresh : bool = false
+    if manifest.language() == "nx" and _is_split(manifest) {
+        var program_path : string = kqtc.pkg.util.relpath(kqtc.pkg.util.join(manifest.source_root(root_dir), _program_file(manifest)), root_dir)
+        library_fingerprint = _with_steps_part(_with_steps_part(_fingerprint(manifest, root_dir, graph, toolchain, options.profile_name, profile, options.no_implicit_libs, has_direct, direct, program_path, check.used), options.steps_part), kqtc.pkg.policy.fingerprint_part(options.policies))
+        library_fresh = _library_is_fresh(manifest, output_dir, library_fingerprint)
+    }
+    var tool_mark : string = ""
+    if options.in_store {
+        tool_mark = " (tool)"
+    }
+    _log("   Compiling {manifest.name()} {manifest.version().to_string()}{tool_mark}")
+    var built : array<BuiltArtifact> = []
+    if manifest.language() == "nx" {
+        built = _build_nx_root(manifest, root_dir, output_dir, options, toolchain, profile, dirs, library_fresh)
+    } else {
+        built = _build_nxa_root(manifest, root_dir, output_dir, toolchain, direct_deps, dirs, profile)
+    }
+    _write_fingerprint(manifest, output_dir, fingerprint)
+    if library_fingerprint.len() > 0 {
+        fs.write_text_atomic(_fingerprint_path(manifest, output_dir) + ".library", library_fingerprint + "\n")
+    }
+    return built
+}
+
+fn _tuple3_repr(a : string, b : string, c : string) -> string {
+    return "(" + kqtc.pkg.pyrepr.repr(a) + ", " + kqtc.pkg.pyrepr.repr(b) + ", " + kqtc.pkg.pyrepr.repr(c) + ")"
+}
+
+fn _bool_repr(b : bool) -> string {
+    if b {
+        return "True"
+    }
+    return "False"
+}
+
+/#
+What a package built into `target/` depends on, hashed: its code (not its resources), the
+packages of its closure by checksum, the profile, the toolchain and standard library, how
+kqc is invoked -- the texts joined by `\0`, strings quoted as `kqtc.pkg.pyrepr.repr` quotes them.
+#/
+// `without`: a file (relative to `root_dir`) left out -- the program of a two-part
+// package, for its library part's own fingerprint; "" for the package's. `globals`: the
+// global libraries it uses (`<name> <sha256:...>`, spec 2.8), a part of their own when
+// there are some -- a package without any keeps the fingerprint it had.
+fn _fingerprint(manifest : kqtc.pkg.manifest.Manifest, root_dir : string, graph : kqtc.pkg.resolve.ResolvedGraph, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, profile_name : string, profile : kqtc.pkg.manifest.Profile, no_implicit_libs : bool, has_direct : bool, direct : array<string>, without : string, globals : array<string>) -> string {
+    var keys : array<string> = []
+    var nul : string = "\0"
+    for var name in _closure(graph, manifest.name(), has_direct, direct) {
+        var p : kqtc.pkg.resolve.ResolvedPackage = graph.get(name)
+        keys.append(name + nul + p.version().to_string() + nul + p.materialized().checksum())
+    }
+    var deps : array<string> = []
+    for var k in kqtc.pkg.util.sorted_strings(keys) {
+        var f : array<string> = k.split(nul)
+        deps.append(_tuple3_repr(f[0], f[1], f[2]))
+    }
+    var parts : array<string> = [
+        "fingerprint-2",
+        _code_checksum(manifest, root_dir, without),
+        "[" + deps.join(", ") + "]",
+        "(" + kqtc.pkg.pyrepr.repr(profile_name) + ", " + cast<string>(profile.optimization_level()) + ", " + _bool_repr(profile.debug_data()) + ")",
+        toolchain.build_key(),
+        toolchain.stdlib(),
+        "(" + kqtc.pkg.pyrepr.list_repr(kqtc.pkg.util.sorted_strings(manifest.targets())) + ", " + kqtc.pkg.pyrepr.repr(manifest.language()) + ", " + _bool_repr(manifest.embed_docs()) + ", " + _bool_repr(no_implicit_libs) + ")"
+    ]
+    if without.len() > 0 {
+        parts.append("library")
+    }
+    if globals.len() > 0 {
+        parts.append("globals " + globals.join(", "))
+    }
+    return encoding.codecs.hex_encode(crypto.sha256(parts.join(nul).encode_utf8()))
+}
+
+/# The checksum of the package's tree but its resources: a resource changed is redeployed, not recompiled. `without`: a file (relative to `root_dir`) left out, "" for none. #/
+fn _code_checksum(manifest : kqtc.pkg.manifest.Manifest, root_dir : string, without : string) -> string {
+    var files : array<string> = kqtc.pkg.checksum.tree_files(root_dir)
+    if without.len() > 0 {
+        var kept_files : array<string> = []
+        for var f in files {
+            if f != without {
+                kept_files.append(f)
+            }
+        }
+        files = kept_files
+    }
+    var resources : string = manifest.resources_root(root_dir)
+    if resources.len() > 0 {
+        var prefix : string = kqtc.pkg.util.relpath(resources, root_dir) + "/"
+        var kept : array<string> = []
+        for var f in files {
+            if not f.starts_with(prefix) {
+                kept.append(f)
+            }
+        }
+        files = kept
+    }
+    return kqtc.pkg.checksum.digest_files(root_dir, files)
+}
+
+/# The packages `name` depends on, transitively (from `direct` when it is given). #/
+fn _closure(graph : kqtc.pkg.resolve.ResolvedGraph, name : string, has_start : bool, start : array<string>) -> array<string> {
+    var seen : array<string> = []
+    var stack : array<string> = []
+    if has_start {
+        for var s in start {
+            stack.append(s)
+        }
+    } else {
+        stack = graph.edges(name)
+    }
+    while stack.len() > 0 {
+        var current : string = stack.pop()
+        if seen.contains(current) {
+            continue
+        }
+        seen.append(current)
+        for var d in graph.edges(current) {
+            stack.append(d)
+        }
+    }
+    return seen
+}
+
+fn _fingerprint_path(manifest : kqtc.pkg.manifest.Manifest, output_dir : string) -> string {
+    return kqtc.pkg.util.join(kqtc.pkg.util.join(output_dir, ".fingerprint"), manifest.name())
+}
+
+/# The artifacts of a fresh build, empty when one input changed or an artifact is missing. #/
+fn _fresh_artifacts(manifest : kqtc.pkg.manifest.Manifest, output_dir : string, fingerprint : string) -> array<BuiltArtifact> {
+    var none : array<BuiltArtifact> = []
+    var path : string = _fingerprint_path(manifest, output_dir)
+    if not fs.is_file(path) or io.file.read_file(path).trim() != fingerprint {
+        return none
+    }
+    var out : array<BuiltArtifact> = []
+    for var kind in _ordered_targets(manifest.targets()) {
+        var p : string = kqtc.pkg.util.join(output_dir, manifest.name() + kqtc.names.kind_ext(kind))
+        if not fs.is_file(p) {
+            return none
+        }
+        out.append(BuiltArtifact(manifest.name(), manifest.version(), kind, p))
+    }
+    return out
+}
+
+/# The library part of a two-part package is up to date: its fingerprint is the last one and its artifacts are there. #/
+fn _library_is_fresh(manifest : kqtc.pkg.manifest.Manifest, output_dir : string, fingerprint : string) -> bool {
+    var path : string = _fingerprint_path(manifest, output_dir) + ".library"
+    if not fs.is_file(path) or io.file.read_file(path).trim() != fingerprint {
+        return false
+    }
+    for var kind in manifest.targets() {
+        if _is_library_kind(kind) and not fs.is_file(kqtc.pkg.util.join(output_dir, manifest.name() + kqtc.names.kind_ext(kind))) {
+            return false
+        }
+    }
+    return true
+}
+
+fn _write_fingerprint(manifest : kqtc.pkg.manifest.Manifest, output_dir : string, fingerprint : string) {
+    var path : string = _fingerprint_path(manifest, output_dir)
+    fs.mkdir_all(kqtc.pkg.util.dirname(path))
+    fs.write_text_atomic(path, fingerprint + "\n")
+}
+
+// `program_only`: the library part is up to date, only the program is compiled.
+fn _build_nx_root(manifest : kqtc.pkg.manifest.Manifest, root_dir : string, output_dir : string, options : Options, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, profile : kqtc.pkg.manifest.Profile, lib_dirs : array<string>, program_only : bool) -> array<BuiltArtifact> {
+    _check_optimization_level(manifest.name(), profile)
+    var asm_work : string = kqtc.pkg.util.join(kqtc.pkg.util.join(output_dir, manifest.name()), "asm")
+    if not _asm_objects(manifest, root_dir, asm_work, toolchain, profile) {
+        asm_work = ""
+    }
+    var source_root : string = manifest.source_root(root_dir)
+    var cache_dir : string = kqtc.pkg.util.join(kqtc.pkg.util.join(output_dir, ".kqc-cache"), manifest.name())
+    var built : array<BuiltArtifact> = []
+    var split : bool = _is_split(manifest)
+    if split {
+        _check_program(manifest, source_root)
+    }
+    for var kind in _ordered_targets(manifest.targets()) {
+        if kind == "nxe" {
+            var entry : string = source_root
+            var exe_lib_dirs : array<string> = lib_dirs
+            if split {
+                // The program's file alone, against the library part built just before, given
+                // by its file: an import is never looked for among the sources.
+                entry = kqtc.pkg.util.join(source_root, _program_file(manifest))
+                exe_lib_dirs = [_library_file(output_dir, manifest.name(), "")]
+                exe_lib_dirs.extend(lib_dirs)
+            }
+            var argv : array<string> = [entry, "-s", source_root, "-d", output_dir, "-c", cache_dir, "-O", cast<string>(profile.optimization_level()), "-f"]
+            if split {
+                argv.append("--no-source-modules")
+            }
+            if not profile.debug_data() {
+                argv.append("--disable-debug")
+            }
+            if options.no_implicit_libs {
+                argv.append("--no_implicit_libs")
+            }
+            var warn_doc : string = manifest.effective_warn_doc(profile)
+            if warn_doc != "off" {
+                argv.append("--warn-doc")
+                argv.append(warn_doc)
+            }
+            if manifest.embed_docs() {
+                for var a in ["--embed-docs", "--doc-package", manifest.name(), "--doc-version", manifest.version().to_string()] {
+                    argv.append(a)
+                }
+            }
+            argv.extend(_library_argv(exe_lib_dirs))
+            if asm_work.len() > 0 and not split {
+                // The assembled code; a two-part program has it through its own library.
+                for var a in ["-l", asm_work, "-ls", manifest.name() + "-asm"] {
+                    argv.append(a)
+                }
+            }
+            for var a in memory_argv(manifest) {
+                argv.append(a)
+            }
+            for var a in _link_flags(manifest, "nxe") {
+                argv.append(a)
+            }
+            argv.append("-kqx")
+            argv.append(manifest.name())
+            // The package's name, which the DEBUG section gives each file so a
+            // debugger finds its sources; no checksum: an
+            // executable is no dependency.
+            _run_nxc(argv, [manifest.name(), manifest.version().to_string(), ""], options, toolchain)
+            built.append(_expect_artifact(manifest.name(), manifest.version(), "nxe", output_dir))
+        } else if program_only {
+            built.append(_expect_artifact(manifest.name(), manifest.version(), kind, output_dir))
+        } else {
+            var identity : array<string> = [manifest.name(), manifest.version().to_string(), kqtc.pkg.checksum.checksum_tree(root_dir)]
+            var without : string = ""
+            if split {
+                without = _program_file(manifest)
+            }
+            for var a in _build_nx_library(source_root, output_dir, [kind], profile, lib_dirs, identity, options, toolchain, manifest, without, asm_work) {
+                built.append(a)
+            }
+        }
+    }
+    return built
+}
+
+fn _build_nxa_root(manifest : kqtc.pkg.manifest.Manifest, root_dir : string, output_dir : string, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, direct_deps : array<string>, lib_dirs : array<string>, profile : kqtc.pkg.manifest.Profile) -> array<BuiltArtifact> {
+    var obj_dir : string = kqtc.pkg.util.join(output_dir, ".objs")
+    fs.mkdir_all(obj_dir)
+    var split : bool = _is_split(manifest)
+    if split {
+        _check_program(manifest, manifest.source_root(root_dir))
+    }
+    var built : array<BuiltArtifact> = []
+    var failure : string = ""
+    try {
+        var objects : array<string> = _assemble(manifest.name(), toolchain, manifest.source_root(root_dir), obj_dir, profile)
+        for var kind in _ordered_targets(manifest.targets()) {
+            var path : string = kqtc.pkg.util.join(output_dir, manifest.name() + kqtc.names.kind_ext(kind))
+            var used : array<string> = objects
+            if split and _is_library_kind(kind) {
+                used = _library_objects(objects, _program_file(manifest))
+            }
+            var argv : array<string> = [toolchain.nxl_path()]
+            for var o in used {
+                argv.append(o)
+            }
+            argv.append("-o")
+            argv.append(path)
+            for var a in _link_flags(manifest, kind) {
+                argv.append(a)
+            }
+            if _is_library_kind(kind) {
+                for var a in [_nxl_kind_flag(kind), "--package-name", manifest.name(), "--package-version", manifest.version().to_string(), "--package-checksum", kqtc.pkg.checksum.checksum_tree(root_dir)] {
+                    argv.append(a)
+                }
+            }
+            for var d in _library_dirs(lib_dirs) {
+                argv.append("-L")
+                argv.append(d)
+            }
+            for var d in direct_deps {
+                argv.append("--libs")
+                argv.append(d)
+            }
+            _run(argv)
+            built.append(_expect_artifact(manifest.name(), manifest.version(), kind, output_dir))
+        }
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        failure = e.message
+    }
+    fs.remove_dir(obj_dir, true)
+    if failure.len() > 0 {
+        kqtc.pkg.errors.orchestrator_error(failure, "")
+    }
+    return built
+}
+
+/# The kqc options writing what the program declares it needs (`[package]` heap-size / stack-size) into its header. @param manifest The manifest. @returns The options. #/
+export fn memory_argv(manifest : kqtc.pkg.manifest.Manifest) -> array<string> {
+    var out : array<string> = []
+    if manifest.heap_size().len() > 0 {
+        out.append("--heap-size")
+        out.append(manifest.heap_size())
+    }
+    if manifest.stack_size().len() > 0 {
+        out.append("--stack-size")
+        out.append(manifest.stack_size())
+    }
+    return out
+}
+
+/# Runs kqc as the build does (for the test programs). @param argv Its arguments. @param options The options. @param toolchain The toolchain. #/
+export fn run_nxc(argv : array<string>, options : Options, toolchain : kqtc.pkg.toolchain.ToolchainIdentity) {
+    _run_nxc(argv, [], options, toolchain)
+}
+
+fn _remove_tree(p : string) {
+    if fs.exists(p) or fs.is_symlink(p) {
+        try {
+            fs.remove_dir(p, true)
+        } catch (e : fs.FsException) {
+            // ignored: what cannot be removed is left
+        }
+    }
+}
+
+// — target/<profile>/: the artifacts, resources/, runtime/, artifacts.toml —
+
+fn _sha256_file(path : string) -> string {
+    return "sha256:" + encoding.codecs.hex_encode(crypto.sha256(io.file.read_bytes(path)))
+}
+
+/# `source` copied to `dest`: the content only, no permission nor time. #/
+fn _copy_file(source : string, dest : string) {
+    io.file.write_bytes(dest, io.file.read_bytes(source))
+}
+
+fn _str(v : string) -> encoding.toml.TomlValue {
+    return encoding.toml.toml_string(v)
+}
+
+/# The Cache Directory Tagging standard: backup tools skip the directory, and `clean` checks it before removing a redirected target (spec 7.2.4). #/
+export const CACHEDIR_TAG : string = "CACHEDIR.TAG"
+
+/# Writes `<target_root>/CACHEDIR.TAG` when it is not there. @param target_root The target directory. #/
+export fn write_cachedir_tag(target_root : string) {
+    var path : string = kqtc.pkg.util.join(target_root, CACHEDIR_TAG)
+    if not fs.is_file(path) {
+        fs.mkdir_all(target_root)
+        fs.write_text_atomic(path, "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by koloq.\n# For information about cache directory tags see https://bford.info/cachedir/\n")
+    }
+}
+
+fn _finalize_target_dir(target_dir : string, profile_name : string, groups : array<ArtifactGroup>, role : string, dependencies : array<ArtifactGroup>, natives : array<kqtc.pkg.native.NativeStatus>, resources : array<PackageResources>, packages : array<PackageRuntime>, partial : bool) {
+    fs.mkdir_all(target_dir)
+    write_cachedir_tag(kqtc.pkg.util.dirname(target_dir))
+    // A `partial` build (`-p`) keeps what the directory holds of the packages it did
+    // not build: their files, and their entries of the previous artifacts.toml (same
+    // schema and profile), after this build's own. A full build rewrites both.
+    var previous : encoding.toml.TomlValue = encoding.toml.toml_table()
+    if partial {
+        previous = _previous_artifacts(target_dir, profile_name)
+    }
+    var entries : encoding.toml.TomlValue = encoding.toml.toml_array()
+    var names : array<string> = []
+    for var g in groups {
+        names.append(g.name)
+    }
+    for var name in kqtc.pkg.util.sorted_strings(names) {
+        for var g in groups {
+            if g.name == name {
+                for var a in g.artifacts {
+                    entries.push(_record(a, role, a.path, target_dir))
+                }
+            }
+        }
+    }
+    var dep_names : array<string> = []
+    for var g in dependencies {
+        dep_names.append(g.name)
+    }
+    for var name in kqtc.pkg.util.sorted_strings(dep_names) {
+        for var g in dependencies {
+            if g.name != name {
+                continue
+            }
+            for var a in g.artifacts {
+                if a.kind != "nxd" {
+                    continue
+                }
+                var dest : string = kqtc.pkg.util.join(target_dir, _basename(a.path))
+                _copy_file(a.path, dest)
+                entries.push(_record(a, "dependency", dest, target_dir))
+            }
+        }
+    }
+    var doc : encoding.toml.TomlValue = encoding.toml.toml_table()
+    doc.set("schema_version", encoding.toml.toml_int(ARTIFACTS_SCHEMA))
+    doc.set("profile", _str(profile_name))
+    var resource_entries : encoding.toml.TomlValue = _deploy_resources(target_dir, resources, partial)
+    var runtime_entries : encoding.toml.TomlValue = _deploy_runtime(target_dir, packages, partial)
+    // What must be installed next to these artifacts for them to run.
+    var native_entries : encoding.toml.TomlValue = encoding.toml.toml_array()
+    for var st in natives {
+        var t : encoding.toml.TomlValue = encoding.toml.toml_table()
+        t.set("name", _str(st.requirement().name()))
+        t.set("version", _str(st.requirement().version()))
+        t.set("required_by", _str(st.requirement().package()))
+        t.set("found", _str(st.path()))
+        t.set("found_version", _str(st.found_version()))
+        native_entries.push(t)
+    }
+    if previous.has("schema_version") {
+        var built : array<string> = []
+        for var n in names {
+            built.append(n)
+        }
+        for var n in dep_names {
+            built.append(n)
+        }
+        var deployed : array<string> = []
+        for var r in resources {
+            deployed.append(r.name)
+        }
+        var described : array<string> = []
+        for var c in packages {
+            described.append(c.name)
+        }
+        _keep_previous(previous, "artifact", "name", built, "path", false, target_dir, entries)
+        _keep_previous(previous, "resources", "package", deployed, "dir", true, target_dir, resource_entries)
+        _keep_previous(previous, "runtime", "package", described, "dir", true, target_dir, runtime_entries)
+        _keep_previous(previous, "native", "required_by", built, "", false, target_dir, native_entries)
+    }
+    doc.set("artifact", entries)
+    if resource_entries.len() > 0 {
+        doc.set("resources", resource_entries)
+    }
+    if runtime_entries.len() > 0 {
+        doc.set("runtime", runtime_entries)
+    }
+    if native_entries.len() > 0 {
+        doc.set("native", native_entries)
+    }
+    fs.write_text_atomic(kqtc.pkg.util.join(target_dir, ARTIFACTS_FILE), "# AUTO-GENERATED by `koloq build` — what this directory holds.\n" + encoding.toml.stringify_pretty(doc))
+}
+
+/# Remove what a deployment rebuilds: all of `out_root`, or, for a `partial` build, the directories of the packages `names` only. #/
+fn _clear_deployed(out_root : string, names : array<string>, partial : bool) {
+    if not partial {
+        _remove_tree(out_root)
+        return
+    }
+    for var n in names {
+        _remove_tree(kqtc.pkg.util.join(out_root, n))
+    }
+}
+
+/# The artifacts.toml `target_dir` holds, or an empty table: missing, unreadable, or of another schema or profile. #/
+fn _previous_artifacts(target_dir : string, profile_name : string) -> encoding.toml.TomlValue {
+    var none : encoding.toml.TomlValue = encoding.toml.toml_table()
+    var path : string = kqtc.pkg.util.join(target_dir, ARTIFACTS_FILE)
+    if not fs.is_file(path) {
+        return none
+    }
+    var doc : encoding.toml.TomlValue = encoding.toml.toml_table()
+    try {
+        doc = encoding.toml.parse(io.file.read_file(path))
+    } catch (e : root.Exception) {
+        return none
+    }
+    if not doc.has("schema_version") or not doc["schema_version"].is_int() or doc["schema_version"].as_int() != ARTIFACTS_SCHEMA {
+        return none
+    }
+    if not doc.has("profile") or not doc["profile"].is_string() or doc["profile"].as_string() != profile_name {
+        return none
+    }
+    return doc
+}
+
+/#
+Append to `into` the entries `key` of the previous artifacts.toml whose `owner` is not
+in `skip` and whose `place` (a file, or a directory when `is_dir`; "" for no check)
+still exists under `target_dir`.
+#/
+fn _keep_previous(previous : encoding.toml.TomlValue, key : string, owner : string, skip : array<string>, place : string, is_dir : bool, target_dir : string, var into : encoding.toml.TomlValue) {
+    if not previous.has(key) or not previous[key].is_array() {
+        return
+    }
+    var list : encoding.toml.TomlValue = previous[key]
+    var i : int32 = 0
+    while i < list.len() {
+        var e : encoding.toml.TomlValue = list[i]
+        i = i + 1
+        if not e.is_table() or not e.has(owner) or skip.contains(e[owner].as_string()) {
+            continue
+        }
+        if place.len() > 0 {
+            if not e.has(place) {
+                continue
+            }
+            var where : string = kqtc.pkg.util.join(target_dir, e[place].as_string())
+            if (is_dir and not fs.is_dir(where)) or (not is_dir and not fs.is_file(where)) {
+                continue
+            }
+        }
+        into.push(e)
+    }
+}
+
+fn _basename(p : string) -> string {
+    var d : string = kqtc.pkg.util.dirname(p)
+    if d.len() == 0 {
+        return p
+    }
+    if d == "/" {
+        return p.substring(1, p.len())
+    }
+    return p.substring(d.len() + 1, p.len())
+}
+
+fn _record(a : BuiltArtifact, role : string, path : string, target_dir : string) -> encoding.toml.TomlValue {
+    var t : encoding.toml.TomlValue = encoding.toml.toml_table()
+    t.set("name", _str(a.name))
+    t.set("version", _str(a.version.to_string()))
+    t.set("kind", _str(a.kind))
+    t.set("role", _str(role))
+    t.set("path", _str(kqtc.pkg.util.relpath(path, target_dir)))
+    t.set("sha256", _str(_sha256_file(path)))
+    return t
+}

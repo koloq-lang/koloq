@@ -1,0 +1,922 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// net.http: the client: proxies, connecting, sending a request, reading a response.
+module net.http
+
+// root first, before the modules below: built with --no_implicit_libs, the generic
+// interfaces of root that encoding's types implement are resolved in this file.
+import root
+import net.addr
+import net.socket
+import net
+import net.url
+import net.tls
+import io
+import io.stream
+import time
+import os
+
+// ---------------------------------------------------------------------------
+// Client.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// The proxy (7.1).
+// ---------------------------------------------------------------------------
+
+/# An open connection, and how requests go through it. #/
+class __Opened {
+    var conn : __HttpConn
+    /# Requests take the absolute form: an `http://` URL through a proxy. #/
+    var absolute : bool
+    /# The `Proxy-Authorization` such requests carry, "" for none. #/
+    var authorization : string
+
+    fn init(conn : __HttpConn, absolute : bool, authorization : string) {
+        self.conn = conn
+        self.absolute = absolute
+        self.authorization = authorization
+    }
+}
+
+/# An `HttpException` saying `text`. #/
+fn __http_error(text : string) -> HttpException {
+    var e : HttpException = HttpException()
+    e.message = text
+    return e
+}
+
+/#
+A proxy's URL as a message shows it: its credentials hidden (7.1 rule 6). Shared with
+`net.websocket`.
+#/
+export fn __proxy_shown(proxy : string) -> string {
+    var at : int32 = proxy.find("@")
+    var scheme : int32 = proxy.find("://")
+    if at < 0 or scheme < 0 or at < scheme {
+        return proxy
+    }
+    return proxy.substring(0, scheme + 3) + "***" + proxy.substring(at, proxy.len())
+}
+
+/# Refuses what is not a proxy `set_proxy` takes. Shared with `net.websocket`. #/
+export fn __check_proxy(proxy : string) {
+    if proxy.len() == 0 {
+        return
+    }
+    if not proxy.starts_with("http://") {
+        throw __http_error("proxy {__proxy_shown(proxy)}: an http:// URL is expected (https:// proxies are not supported)")
+    }
+    if net.url.parse(proxy).host().len() == 0 {
+        throw __http_error("proxy {__proxy_shown(proxy)}: no host")
+    }
+}
+
+/#
+The proxy a connection to `host:port` goes through, "" for a direct one (7.1 rules 3, 4):
+none when `no_proxy` covers it, nor for the loopback when the proxy came from the
+environment. Shared with `net.websocket`.
+#/
+export fn __proxy_route(proxy : string, no_proxy : array<string>, from_env : bool, host : string, port : int32) -> string {
+    if proxy.len() == 0 {
+        return ""
+    }
+    var name : string = host.lower()
+    if from_env and (name == "localhost" or name == "127.0.0.1" or name == "::1" or name == "[::1]") {
+        return ""
+    }
+    for var rule in no_proxy {
+        if __no_proxy_covers(rule, name, port) {
+            return ""
+        }
+    }
+    return proxy
+}
+
+/# Whether the `NO_PROXY` rule `rule` covers `host:port` (7.1 rule 3). #/
+fn __no_proxy_covers(rule : string, host : string, port : int32) -> bool {
+    if rule == "*" {
+        return true
+    }
+    var name : string = rule
+    // `host:port`: one colon (an IPv6 address has several, or brackets).
+    var parts : array<string> = rule.split(":")
+    if parts.len() == 2 and not rule.contains("]") {
+        if parts[1] != port.to_string() {
+            return false
+        }
+        name = parts[0]
+    }
+    if name.starts_with(".") {
+        name = name.substring(1, name.len())
+    }
+    if name.len() == 0 {
+        return false
+    }
+    return host == name or host.ends_with("." + name)
+}
+
+/# The `Basic` credentials of a proxy URL, "" when it has none. #/
+fn __proxy_authorization(proxy : net.url.Url) -> string {
+    if not proxy.has_userinfo() {
+        return ""
+    }
+    var pair : string = proxy.username() + ":" + proxy.password()
+    return "Basic " + __base64(pair.encode_utf8())
+}
+
+/# `data` in base64 (RFC 4648, padded): its own, as net.mail's -- `encoding` imports `net`. #/
+fn __base64(data : array<uint8>) -> string {
+    var alphabet : string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var out : string = ""
+    var i : int32 = 0
+    while i < data.len() {
+        var b0 : int32 = cast<int32>(data[i])
+        var b1 : int32 = 0
+        var b2 : int32 = 0
+        if i + 1 < data.len() {
+            b1 = cast<int32>(data[i + 1])
+        }
+        if i + 2 < data.len() {
+            b2 = cast<int32>(data[i + 2])
+        }
+        out = out + cast<string>(alphabet[b0 / 4])
+        out = out + cast<string>(alphabet[(b0 % 4) * 16 + b1 / 16])
+        if i + 1 < data.len() {
+            out = out + cast<string>(alphabet[(b1 % 16) * 4 + b2 / 64])
+        } else {
+            out = out + "="
+        }
+        if i + 2 < data.len() {
+            out = out + cast<string>(alphabet[b2 % 64])
+        } else {
+            out = out + "="
+        }
+        i = i + 3
+    }
+    return out
+}
+
+/#
+Every address of `host`, in the order the system gives them, as socket addresses with
+`port`: a connection tries each in turn (a name with an IPv6 and an IPv4 address, a
+server listening on one of them only).
+#/
+fn __addresses(host : string, port : int32) -> array<struct net.SocketAddr> {
+    var addrs : array<struct net.IpAddr> = net.resolve(host)
+    if addrs.len() == 0 {
+        throw __http_error("cannot resolve {host}")
+    }
+    var out : array<struct net.SocketAddr> = []
+    for var a in addrs {
+        out.append({ ip: a, port: cast<uint16>(port) })
+    }
+    return out
+}
+
+/# A TCP connection to the first of `addrs` that accepts one within `timeout`; none when none does. #/
+// A socket connected to the first of `ips` that accepts, on `port`.
+fn __socket_to_any(ips : array<struct net.addr.IpAddr>, port : uint16, timeout : time.Duration) -> net.socket.Socket {
+    for var ip in ips {
+        var fam : enum net.socket.AddressFamily = enum net.socket.AddressFamily.INET
+        if ip.version == enum net.addr.IpVersion.V6 {
+            fam = enum net.socket.AddressFamily.INET6
+        }
+        var candidate : net.socket.Socket = net.socket.Socket.create(fam, enum net.socket.SocketType.STREAM)
+        try {
+            candidate.set_timeout(timeout)
+            candidate.connect({ ip: ip, port: port })
+            return candidate
+        } catch {
+            candidate.close()
+        }
+    }
+    throw HttpException()
+}
+
+fn __tcp_connect_any(addrs : array<struct net.SocketAddr>, timeout : time.Duration) -> array<net.TcpStream, 0> {
+    var out : array<net.TcpStream, 0> = []
+    for var saddr in addrs {
+        try {
+            out.append(net.TcpStream.connect(saddr, timeout))
+        } catch {
+        }
+        if out.len() > 0 {
+            return out
+        }
+    }
+    return out
+}
+
+/#
+A connection to `url`'s server through `proxy` (7.1 rule 5): for `http://`, a connection to
+the proxy, requests in the absolute form; for `https://`, a `CONNECT` tunnel, then TLS for
+the server over it.
+#/
+fn __through_proxy(var url : net.url.Url, proxy : string, connect_timeout : time.Duration, read_timeout : time.Duration, tls : array<net.tls.TlsContext>) -> __Opened {
+    var p : net.url.Url = net.url.parse(proxy)
+    var shown : string = __proxy_shown(proxy)
+    var proxy_port : int32 = 80
+    if p.has_port() {
+        proxy_port = cast<int32>(p.port())
+    }
+    var authorization : string = __proxy_authorization(p)
+    var proxy_addrs : array<struct net.SocketAddr> = __addresses(p.host(), proxy_port)
+    if url.scheme() != "https" {
+        var streams : array<net.TcpStream, 0> = __tcp_connect_any(proxy_addrs, connect_timeout)
+        if streams.len() == 0 {
+            throw __http_error("proxy {shown}: cannot connect")
+        }
+        var conns : array<__HttpConn> = []
+        conns.append(__TcpConn(streams[0]))
+        conns[0].set_timeout(read_timeout)
+        return __Opened(conns[0], true, authorization)
+    }
+    var port : int32 = 443
+    if url.has_port() {
+        port = cast<int32>(url.port())
+    }
+    var sock : net.socket.Socket = __proxy_tunnel(proxy, url.host(), port, connect_timeout)
+    var ctx : net.tls.TlsContext = net.tls.TlsContext.client()
+    if tls.len() > 0 {
+        ctx = tls[0]
+    }
+    var session : net.tls.TlsSocket = net.tls.TlsSocket.wrap(sock, ctx, url.host(), connect_timeout.as_millis())
+    var failed : bool = false
+    try {
+        session.handshake()
+    } catch {
+        failed = true
+    }
+    if failed {
+        throw __http_error("TLS with {url.host()} through proxy {shown} failed")
+    }
+    var conn : __HttpConn = __TlsConn(session)
+    conn.set_timeout(read_timeout)
+    return __Opened(conn, false, "")
+}
+
+/#
+A `CONNECT` tunnel to `host:port` through `proxy` (7.1 rule 5): a socket to the proxy, the
+first of its addresses that accepts, once the proxy answered 2xx; what goes over it next is
+the caller's (TLS, a WebSocket). `connect_timeout` limits each wait and stays on the socket.
+Shared with `net.websocket`.
+@throws HttpException  If the proxy cannot be reached, or refuses (its answer named).
+#/
+export fn __proxy_tunnel(proxy : string, host : string, port : int32, connect_timeout : time.Duration) -> net.socket.Socket {
+    var p : net.url.Url = net.url.parse(proxy)
+    var shown : string = __proxy_shown(proxy)
+    var proxy_port : int32 = 80
+    if p.has_port() {
+        proxy_port = cast<int32>(p.port())
+    }
+    var authorization : string = __proxy_authorization(p)
+    var proxy_addrs : array<struct net.SocketAddr> = __addresses(p.host(), proxy_port)
+    var target : string = net.host_to_ascii(host) + ":" + port.to_string()
+    // The proxy's addresses in turn: the first that accepts.
+    var socks : array<net.socket.Socket, 0> = []
+    for var saddr in proxy_addrs {
+        if socks.len() == 0 {
+            var family : enum net.socket.AddressFamily = enum net.socket.AddressFamily.INET
+            if saddr.ip.version == enum net.addr.IpVersion.V6 {
+                family = enum net.socket.AddressFamily.INET6
+            }
+            var candidate : net.socket.Socket = net.socket.Socket.create(family, enum net.socket.SocketType.STREAM)
+            try {
+                candidate.set_timeout(connect_timeout)
+                candidate.connect(saddr)
+                socks.append(candidate)
+            } catch {
+                candidate.close()
+            }
+        }
+    }
+    if socks.len() == 0 {
+        throw __http_error("proxy {shown}: cannot connect")
+    }
+    var sock : net.socket.Socket = socks[0]
+    var head : string = "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+    if authorization.len() > 0 {
+        head = head + "Proxy-Authorization: {authorization}\r\n"
+    }
+    var request : array<uint8> = (head + "\r\n").encode_utf8()
+    var sent : int32 = 0
+    while sent < request.len() {
+        var n : int32 = sock.send(request[sent:request.len()])
+        if n <= 0 {
+            throw __http_error("proxy {shown}: the connection closed")
+        }
+        sent = sent + n
+    }
+    // The proxy's answer, up to its empty line: nothing of the tunnel is read past it.
+    var answer : array<uint8> = []
+    var ended : bool = false
+    while not ended and answer.len() < 16_384 {
+        var b : array<uint8> = sock.recv(1)
+        if b.len() == 0 {
+            throw __http_error("proxy {shown}: the connection closed during CONNECT {target}")
+        }
+        answer.extend(b)
+        var k : int32 = answer.len()
+        ended = k >= 4 and answer[k - 4] == 13 and answer[k - 3] == 10 and answer[k - 2] == 13 and answer[k - 1] == 10
+    }
+    var first : string = answer.from_utf8().split("\r\n")[0]
+    var words : array<string> = first.split(" ")
+    var code : string = ""
+    var reason : string = first
+    if words.len() >= 2 {
+        code = words[1]
+        reason = first.substring(first.find(" ") + 1, first.len())
+    }
+    if not code.starts_with("2") {
+        sock.close()
+        throw __http_error("proxy {shown} refused CONNECT {target}: {reason}")
+    }
+    return sock
+}
+
+fn __connect(var url : net.url.Url, timeout : time.Duration, tls : array<net.tls.TlsContext>, resolvers : array<fn(string) -> array<struct net.addr.IpAddr>>) -> __HttpConn {
+    var is_https : bool = url.scheme() == "https"
+    if not is_https and url.scheme() != "http" and url.scheme() != "" {
+        throw HttpException()
+    }
+
+    var port : int32 = 80
+    if is_https {
+        port = 443
+    }
+    if url.has_port() {
+        port = cast<int32>(url.port())
+    }
+
+    if resolvers.len() > 0 {
+        // The addresses the resolver gives, as they are: no second resolution of the name.
+        var sock : net.socket.Socket = __socket_to_any(resolvers[0](url.host()), cast<uint16>(port), timeout)
+        if not is_https {
+            return __TcpConn(net.TcpStream(sock))
+        }
+        var given : net.tls.TlsContext
+        if tls.len() > 0 {
+            given = tls[0]
+        } else {
+            given = net.tls.TlsContext.client()
+        }
+        try {
+            // SNI and the certificate's check use the host's name, not the address.
+            var wrapped : net.tls.TlsSocket = net.tls.TlsSocket.wrap(sock, given, url.host(), timeout.as_millis())
+            wrapped.handshake()
+            return __TlsConn(wrapped)
+        } catch {
+            throw HttpException()
+        }
+    }
+
+    if is_https {
+        var ctx : net.tls.TlsContext
+        if tls.len() > 0 {
+            ctx = tls[0]
+        } else {
+            ctx = net.tls.TlsContext.client()
+        }
+        // TLS handles its own DNS + TCP connect; SNI/verification use the host.
+        try {
+            var tls_sock : net.tls.TlsSocket = net.tls.TlsSocket.connect(
+                url.host(), cast<uint16>(port), ctx, timeout.as_millis())
+            return __TlsConn(tls_sock)
+        } catch {
+            throw HttpException()
+        }
+    }
+
+    // Each address in turn: the first that accepts.
+    var resolved : array<struct net.IpAddr> = []
+    try {
+        resolved = net.resolve(url.host())
+    } catch {
+        throw HttpException()
+    }
+    var targets : array<struct net.SocketAddr> = []
+    for var a in resolved {
+        targets.append({ ip: a, port: cast<uint16>(port) })
+    }
+    var streams : array<net.TcpStream, 0> = __tcp_connect_any(targets, timeout)
+    if streams.len() == 0 {
+        throw HttpException()
+    }
+    return __TcpConn(streams[0])
+}
+
+fn __write_request(var stream : __HttpConn, var req : Request, absolute : bool = false) {
+    // A path or a query written beyond ASCII goes as the `%XX` of its UTF-8 bytes.
+    var target : string = net.url.encode_non_ascii(req.url().raw_path())
+    if target.len() == 0 {
+        target = "/"
+    }
+    if req.url().has_query() {
+        // Compiler workaround: string-concat operator dispatch (`compile_class_instance`)
+        // fails to resolve the type of a raw function-call operand used as the
+        // immediate right-hand side of `+` — bind it to a local first.
+        var query : string = net.url.encode_non_ascii(req.url().raw_query())
+        target = target + "?" + query
+    }
+    if absolute {
+        // Through a proxy, the absolute form (RFC 9112 3.2.2).
+        var authority : string = net.host_to_ascii(req.url().host())
+        if req.url().has_port() {
+            var port_text : string = req.url().port().to_string()
+            authority = authority + ":" + port_text
+        }
+        var scheme : string = req.url().scheme()
+        target = scheme + "://" + authority + target
+    }
+    __write_line(stream, __method_to_string(req.method()) + " " + target + " HTTP/1.1")
+
+    if not req.headers().has("Host") {
+        var host : string = net.host_to_ascii(req.url().host())
+        if req.url().has_port() {
+            var port_str : string = req.url().port().to_string()
+            host = host + ":" + port_str
+        }
+        req.headers().set("Host", host)
+    }
+
+    if req.has_body_reader() {
+        // A streamed body: chunked, whatever length was announced (RFC 9112 6.1: a
+        // sender must not send both).
+        req.headers().remove("Content-Length")
+        req.headers().set("Transfer-Encoding", "chunked")
+        __write_headers(stream, req.headers())
+        __write_line(stream, "")
+        __write_chunked_body(stream, req.__body_source())
+        return
+    }
+
+    var body : array<uint8> = req.body()
+    if body.len() > 0 and not req.headers().has("Content-Length") {
+        req.headers().set("Content-Length", body.len().to_string())
+    }
+
+    __write_headers(stream, req.headers())
+    __write_line(stream, "")
+
+    if body.len() > 0 {
+        __write_bytes(stream, body)
+    }
+}
+
+// The size of a chunk, in lower-case hexadecimal (RFC 9112 7.1).
+fn __to_hex(n : int32) -> string {
+    if n == 0 {
+        return "0"
+    }
+    var digits : string = "0123456789abcdef"
+    var out : string = ""
+    var v : int32 = n
+    while v > 0 {
+        out = digits.substring(v % 16, v % 16 + 1) + out
+        v /= 16
+    }
+    return out
+}
+
+// Sends `source` as a chunked body: one chunk per read (its UTF-8 bytes), then the
+// last, empty chunk. An empty read ends the body; nothing is sent for it but the end.
+fn __write_chunked_body(var stream : __HttpConn, var source : io.stream.Reader) {
+    var piece : string = source.read(__READ_BUFFER_SIZE)
+    while piece.len() > 0 {
+        var data : array<uint8> = piece.encode_utf8()
+        __write_line(stream, __to_hex(data.len()))
+        __write_bytes(stream, data)
+        __write_line(stream, "")
+        piece = source.read(__READ_BUFFER_SIZE)
+    }
+    __write_line(stream, "0")
+    __write_line(stream, "")
+}
+
+fn __parse_status_line(line : string) -> int32 {
+    var sp1 : int32 = line.find(" ")
+    if sp1 < 0 {
+        throw HttpException()
+    }
+    var rest : string = line.substring(cast<int32>(sp1) + 1, line.len())
+    var sp2 : int32 = rest.find(" ")
+    var status_text : string = rest
+    if sp2 >= 0 {
+        status_text = rest.substring(0, cast<int32>(sp2))
+    }
+    return __parse_int32(status_text)
+}
+
+// A response that has no body (to a HEAD, a 1xx, 204 or 304) ends with its headers, whatever
+// its Content-Length says: reading one would wait for bytes that never come.
+fn __read_response(raw_stream : __HttpConn, method : enum Method, max_body : int64 = 0) -> Response {
+    var stream : __BufferedStream = __BufferedStream(raw_stream)
+    var line : string = __read_line(stream)
+    var status : int32 = __parse_status_line(line)
+    var headers : Headers = __read_headers(stream)
+
+    var resp : Response = Response(status)
+    __copy_headers(headers, resp.headers())
+    if __response_body_mode(method, status, headers) == __BodyMode.NONE {
+        return resp
+    }
+
+    var body : array<uint8> = __read_body(stream, headers, max_body)
+    if body.len() > 0 {
+        resp.set_body(body)
+    }
+
+    return resp
+}
+
+// How the body of a response with this status and these headers ends.
+fn __response_body_mode(method : enum Method, status : int32, headers : Headers) -> enum __BodyMode {
+    if method == enum Method.HEAD or (status >= 100 and status < 200) or status == 204 or status == 304 {
+        return __BodyMode.NONE
+    }
+    if headers.has("Transfer-Encoding") and headers.get("Transfer-Encoding").lower().find("chunked") >= 0 {
+        return __BodyMode.CHUNKED
+    }
+    if headers.has("Content-Length") {
+        return __BodyMode.LENGTH
+    }
+    return __BodyMode.UNTIL_CLOSE
+}
+
+/#
+HTTP client. Sends requests and returns responses. Reusable (can carry timeout
+configuration, default headers, etc.).
+@since 1.0
+#/
+export class Client {
+    private var client_timeout : time.Duration
+    private var connect_timeout : time.Duration
+    private var read_timeout : time.Duration
+    // The proxies for http:// and https:// URLs ("" for none), the hosts reached
+    // directly, and whether they came from the environment (7.1).
+    private var proxy_http : string
+    private var proxy_https : string
+    private var no_proxy : array<string>
+    private var proxy_env : bool
+    private var default_header_names : array<string>
+    private var default_header_values : array<string>
+    private var max_redirects : int32
+    // The bound of a response's body, in bytes (0: none).
+    private var max_body : int64
+    // 0 or 1 element each: the check of each redirect, and the resolver of the hosts.
+    // `transient`: function values do not travel with a copy of the client.
+    private transient var redirect_checks : array<fn(string, string) -> bool> = []
+    private transient var resolvers : array<fn(string) -> array<struct net.addr.IpAddr>> = []
+    // 0 or 1 element: a custom TLS context for `https://` requests. Empty means
+    // the secure default (`net.tls.TlsContext.client()`). `transient`: a context is
+    // exclusive, so a copy of the client (`clone`, a message) starts without it.
+    private transient var tls : array<net.tls.TlsContext> = []
+
+    /# Creates a client with the default configuration. #/
+    fn init() {
+        self.client_timeout = time.Duration()
+        self.connect_timeout = time.Duration()
+        self.read_timeout = time.Duration()
+        self.proxy_http = ""
+        self.proxy_https = ""
+        self.no_proxy = []
+        self.proxy_env = false
+        self.default_header_names = []
+        self.default_header_values = []
+        self.max_redirects = 0
+        self.max_body = 0
+    }
+
+    /#
+    Sets the TLS context used for `https://` requests (custom CA, mutual TLS,
+    ALPN, or `net.tls.TlsContext.client_insecure()` for self-signed test servers).
+    Without this, `https://` uses a secure-by-default context with the OS trust store.
+    The context is not copied: a copy of the client (`clone`, a client given to an actor)
+    starts with the secure default, and is given its context again by this method.
+    @param context  The TLS context to use.
+    #/
+    fn set_tls_context(context : net.tls.TlsContext) var {
+        self.tls = []
+        self.tls.append(context)
+    }
+
+    /#
+    Maximum request delay (connection + response). A duration <= 0 disables the timeout.
+    @param d  The delay (see `time.Duration`).
+    #/
+    fn set_timeout(d : time.Duration) var {
+        self.client_timeout = d
+        self.connect_timeout = d
+        self.read_timeout = d
+    }
+
+    /#
+    The time limit to reach the server, TLS handshake and a proxy's `CONNECT` included.
+    A duration <= 0 disables it.
+    @param d  The limit.
+    #/
+    fn set_connect_timeout(d : time.Duration) var {
+        self.connect_timeout = d
+    }
+
+    /#
+    The time limit of each read of the response, without a byte; not of the whole.
+    A duration <= 0 disables it.
+    @param d  The limit.
+    #/
+    fn set_read_timeout(d : time.Duration) var {
+        self.read_timeout = d
+    }
+
+    /#
+    The proxy requests go through: `http://[user:pass@]host:port`; `""` for none. A
+    client has none until it is given one.
+    @param url  The proxy's URL, or `""`.
+    @throws HttpException  If it is not an `http://` URL with a host.
+    #/
+    fn set_proxy(url : string) var {
+        __check_proxy(url)
+        self.proxy_http = url
+        self.proxy_https = url
+        self.proxy_env = false
+    }
+
+    /#
+    The hosts reached without the proxy: `*`, a name and its subdomains (`acme.com`,
+    `.acme.com`), an IP address, `host:port`.
+    @param hosts  The rules.
+    #/
+    fn set_no_proxy(hosts : array<string>) var {
+        self.no_proxy = []
+        for var h in hosts {
+            if h.trim().len() > 0 {
+                self.no_proxy.append(h.trim().lower())
+            }
+        }
+    }
+
+    /#
+    The proxy of the environment: `HTTPS_PROXY` (else `https_proxy`) for an `https://`
+    URL, `HTTP_PROXY` (else `http_proxy`) for an `http://` one, the hosts of `NO_PROXY`
+    (else `no_proxy`); the loopback never goes through it. No variable: no proxy.
+    @throws HttpException  If a variable holds a URL `set_proxy` would refuse.
+    #/
+    fn proxy_from_environment() var {
+        var https : string = os.get_env_or("HTTPS_PROXY", os.get_env_or("https_proxy", ""))
+        var http : string = os.get_env_or("HTTP_PROXY", os.get_env_or("http_proxy", ""))
+        __check_proxy(https)
+        __check_proxy(http)
+        self.proxy_https = https
+        self.proxy_http = http
+        self.set_no_proxy(os.get_env_or("NO_PROXY", os.get_env_or("no_proxy", "")).split(","))
+        self.proxy_env = true
+    }
+
+    /# The proxy for `url`, "" for a direct connection (7.1 rules 3, 4). #/
+    private fn __proxy_for(var url : net.url.Url) -> string {
+        var proxy : string = self.proxy_http
+        var port : int32 = 80
+        if url.scheme() == "https" {
+            proxy = self.proxy_https
+            port = 443
+        }
+        if url.has_port() {
+            port = cast<int32>(url.port())
+        }
+        return __proxy_route(proxy, self.no_proxy, self.proxy_env, url.host(), port)
+    }
+
+    /# A connection to `url`'s server, directly or through the proxy, its limits set. #/
+    private fn __open(var url : net.url.Url) -> __Opened {
+        var proxy : string = self.__proxy_for(url)
+        if proxy.len() == 0 {
+            var conn : __HttpConn = __connect(url, self.connect_timeout, self.tls, self.resolvers)
+            conn.set_timeout(self.read_timeout)
+            return __Opened(conn, false, "")
+        }
+        return __through_proxy(url, proxy, self.connect_timeout, self.read_timeout, self.tls)
+    }
+
+    /#
+    Header added by default to every request sent by this client (e.g.
+    `"User-Agent"`). Overridden by a header of the same name set on the `Request`.
+    @param name   The header name.
+    @param value  The value.
+    #/
+    fn set_default_header(name : string, value : string) var {
+        self.default_header_names.append(name)
+        self.default_header_values.append(value)
+    }
+
+    /#
+    Maximum number of redirects (`3xx`) followed automatically. `0` = don't follow.
+    @param max  The maximum number of redirects.
+    #/
+    fn set_follow_redirects(max : int32) var {
+        self.max_redirects = max
+    }
+
+    /#
+    Calls `check(from_url, to_url)` before following each redirect; `false` refuses it:
+    `RedirectRefusedException`, nothing sent to `to_url`. A redirect from `https` to `http`
+    is refused whatever the check says.
+    @param check  The check of each redirect.
+    @since 1.0
+    #/
+    fn set_redirect_check(check : fn(string, string) -> bool) var {
+        self.redirect_checks = [check]
+    }
+
+    /#
+    Bounds a response's body to `max` bytes: a body over it throws `BodyTooLargeException`,
+    nothing of it returned (a `Content-Length` over it, before any byte is read). `0` (the
+    default): no bound.
+    @param max  The bound, in bytes.
+    @since 1.0
+    #/
+    fn set_max_body(max : int64) var {
+        self.max_body = max
+    }
+
+    /#
+    The addresses the client connects to for a host: `resolve(host)` instead of the system's
+    resolution, for the request and for each redirect. The client connects to the first that
+    accepts, as `resolve` gave them, with no second resolution; TLS still sends and checks the
+    host's name (SNI and the certificate). Through a proxy, the proxy resolves.
+    @param resolve  The resolver: a host's name, its addresses.
+    @since 1.0
+    #/
+    fn set_resolver(resolve : fn(string) -> array<struct net.addr.IpAddr>) var {
+        self.resolvers = [resolve]
+    }
+
+    // Shared by send() below (its only caller, aside from its own redirect recursion).
+    // The default headers the request does not set itself.
+    private fn __apply_default_headers(var request : Request) {
+        var i : int32 = 0
+        while i < self.default_header_names.len() {
+            if not request.headers().has(self.default_header_names[i]) {
+                request.headers().set(self.default_header_names[i], self.default_header_values[i])
+            }
+            i = i + 1
+        }
+    }
+
+    private fn __send_with_redirects(var request : Request, depth : int32) -> Response {
+        self.__apply_default_headers(request)
+
+        var opened : __Opened = self.__open(request.url())
+        var stream : __HttpConn = opened.conn
+        if opened.authorization.len() > 0 {
+            request.headers().set("Proxy-Authorization", opened.authorization)
+        }
+        __write_request(stream, request, opened.absolute)
+        var resp : Response = __read_response(stream, request.method(), self.max_body)
+        stream.close()
+        resp.__set_url(request.url().to_string())
+
+        var status : int32 = resp.status()
+        var followed : bool = status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+        if followed and depth < self.max_redirects and resp.headers().has("Location") {
+            var location : string = resp.headers().get("Location")
+            var next_url : net.url.Url = net.url.resolve(request.url(), location)
+            var from_text : string = request.url().to_string()
+            var to_text : string = next_url.to_string()
+            if request.url().scheme() == "https" and next_url.scheme() != "https" {
+                throw RedirectRefusedException("a redirect from https to " + next_url.scheme() + " is refused", from_text, to_text)
+            }
+            for var check in self.redirect_checks {
+                if not check(from_text, to_text) {
+                    throw RedirectRefusedException("the redirect check refused " + to_text, from_text, to_text)
+                }
+            }
+            var keeps : bool = status == 307 or status == 308
+            if keeps and request.has_body_reader() {
+                // A streamed body is sent once: the redirect is returned as it is.
+                return resp
+            }
+            var method : enum Method = request.method()
+            if not keeps and method != Method.HEAD {
+                method = Method.GET
+            }
+            var next_req : Request = Request(method, next_url)
+            var same_origin : bool = __same_origin(request.url(), next_url)
+            for var name in request.headers().names() {
+                var lowered : string = name.lower()
+                if lowered == "host" or lowered == "content-length" or lowered == "transfer-encoding" {
+                    continue
+                }
+                if not keeps and lowered == "content-type" {
+                    continue
+                }
+                if not same_origin and (lowered == "authorization" or lowered == "cookie" or lowered == "proxy-authorization") {
+                    continue
+                }
+                for var value in request.headers().get_all(name) {
+                    next_req.headers().add(name, value)
+                }
+            }
+            if keeps {
+                next_req.set_body(request.body())
+            }
+            return self.__send_with_redirects(next_req, depth + 1)
+        }
+
+        return resp
+    }
+
+    /#
+    Sends an arbitrary request (method, headers, and body already set on the `Request`).
+    @param request  The request to send.
+    @returns        The response received.
+    @throws HttpException  Connection failure, unsupported scheme, timeout exceeded,
+                           unreadable response.
+    #/
+    fn send(request : Request) -> Response {
+        var start_depth : int32 = 0
+        // The default headers and the redirects change a copy: the caller's request is its
+        // own; a body read from a source is still read from the caller's source.
+        return self.__send_with_redirects(request.__copy_to_send(), start_depth)
+    }
+
+    /#
+    Sends a request and returns as soon as the response's status and headers are
+    read: the body stays on the connection, read as it is asked for (a server-sent
+    event stream, a model answering token by token, a large download). Redirects are
+    not followed: a `3xx` is returned as it is.
+    @param request  The request to send (its body, given or streamed, is sent first).
+    @returns        The response, its body not read yet; close it, or read it to the end.
+    @throws HttpException  Connection failure, unsupported scheme, timeout exceeded,
+                           unreadable status line or headers.
+    #/
+    fn send_streaming(request : Request) -> StreamingResponse {
+        var req : Request = request.__copy_to_send()
+        self.__apply_default_headers(req)
+        var opened : __Opened = self.__open(req.url())
+        var conn : __HttpConn = opened.conn
+        if opened.authorization.len() > 0 {
+            req.headers().set("Proxy-Authorization", opened.authorization)
+        }
+        var stream : __BufferedStream = __BufferedStream(conn)
+        var status : int32 = 0
+        var headers : Headers = Headers()
+        try {
+            __write_request(conn, req, opened.absolute)
+            status = __parse_status_line(__read_line(stream))
+            headers = __read_headers(stream)
+        } catch {
+            try {
+                conn.close()
+            } catch {
+            }
+            throw HttpException()
+        }
+        var mode : enum __BodyMode = __response_body_mode(req.method(), status, headers)
+        var length : int64 = 0
+        if mode == __BodyMode.LENGTH {
+            length = cast<int64>(__parse_int32(headers.get("Content-Length")))
+        }
+        return StreamingResponse(status, headers, __BodySource(conn, stream, mode, length))
+    }
+
+    /#
+    Sends a `GET` request.
+    @param url  The target URL.
+    @returns    The response received.
+    @throws HttpException  Connection failure, unsupported scheme, timeout exceeded,
+                           unreadable response.
+    #/
+    fn get(url : net.url.Url) -> Response {
+        return self.send(Request(enum Method.GET, url))
+    }
+
+    /#
+    Sends a `POST` request with a body.
+    @param url   The target URL.
+    @param body  The body's bytes.
+    @returns     The response received.
+    @throws HttpException  Connection failure, unsupported scheme, timeout exceeded,
+                           unreadable response.
+    #/
+    fn post(url : net.url.Url, body : array<uint8>) -> Response {
+        var req : Request = Request(enum Method.POST, url)
+        req.set_body(body)
+        return self.send(req)
+    }
+}
+
+// Whether `a` and `b` have the same origin: scheme, host and port.
+fn __same_origin(var a : net.url.Url, var b : net.url.Url) -> bool {
+    return a.scheme() == b.scheme() and a.host().lower() == b.host().lower() and __port_of(a) == __port_of(b)
+}
+
+fn __port_of(var u : net.url.Url) -> int32 {
+    if u.has_port() {
+        return cast<int32>(u.port())
+    }
+    if u.scheme() == "https" {
+        return 443
+    }
+    return 80
+}

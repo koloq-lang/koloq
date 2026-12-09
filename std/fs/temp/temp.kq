@@ -1,0 +1,381 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Temporary files and directories: secure, unique creation with automatic cleanup
+(sub-module `fs.temp`). Explicit import: `import fs.temp`.
+
+`NamedTempFile` wraps an atomically-created file (`0600` permissions) that derives
+from `io.file.File`, providing both immediate stream read/write access and deterministic
+cleanup upon `close()`.
+
+`TempDir` provides an isolated, uniquely named directory (`0700` permissions) with
+recursive cleanup upon `close()`.
+
+Both abstractions support `keep()` to detach the resource from auto-removal, and
+`with_file` / `with_dir` provide scoped callback-based execution.
+@since 1.0
+#/
+module fs.temp
+
+#require(library="base.kqs")
+import root
+import fs
+import io.file
+import convert
+
+// ---------------------------------------------------------------------------
+// Native Bindings (FS_TEMP_DIR 0x0A10, FS_MKSTEMP 0x0A11, FS_MKDTEMP 0x0A12)
+// ---------------------------------------------------------------------------
+
+#native(function="fs_temp_dir", id=0x0A10)
+fn fs_temp_dir() -> string
+
+#native(function="fs_mkstemp", id=0x0A11)
+fn fs_mkstemp(dir : string, prefix : string, suffix : string) -> string
+
+// Why the last native that called the system failed, "" when it gave no cause.
+#native(function="os_error", id=0x0908)
+fn temp_os_error() -> string
+
+#native(function="fs_mkdtemp", id=0x0A12)
+fn fs_mkdtemp(dir : string, prefix : string, suffix : string) -> string
+
+// ---------------------------------------------------------------------------
+// Exception
+// ---------------------------------------------------------------------------
+
+/#
+Error during temporary file or directory creation, access, or cleanup.
+@since 1.0
+#/
+export class TempException extends fs.FsException {
+    /# Builds the temporary exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// The exception of a failed creation: what failed, then the system's cause when the native
+// gave one.
+fn __temp_failed(message : string) -> TempException {
+    var e : TempException = TempException()
+    var cause : string = temp_os_error()
+    if cause != "" {
+        e.message = message + ": " + cause
+    } else {
+        e.message = message
+    }
+    return e
+}
+
+// ---------------------------------------------------------------------------
+// System Temp Directory
+// ---------------------------------------------------------------------------
+
+/#
+Returns the default directory for temporary files on the host system.
+Resolves through standard environment variables (`TMPDIR`, `TEMP`, `TMP`) or
+platform defaults (`/tmp`, `C:\Temp`).
+@returns  The absolute path to the system temporary directory, without a trailing separator.
+@since 1.0
+#/
+export fn temp_dir() -> string {
+    return fs_temp_dir()
+}
+
+// ---------------------------------------------------------------------------
+// NamedTempFile
+// ---------------------------------------------------------------------------
+
+/#
+An open, uniquely named temporary file on the file system.
+Derives from `io.file.File` and `io.stream.Writer`, allowing immediate writing,
+flushing, and reading. Automatically removed upon `close()` unless `keep()` was called.
+@since 1.0
+#/
+export class NamedTempFile extends io.file.File {
+    /# Absolute path to the temporary file on disk. #/
+    val path : string
+
+    /# Whether the file is deleted from disk when closed. #/
+    var auto_remove : bool
+
+    /# Internal handle close flag. #/
+    var is_handle_closed : bool
+
+    /# Internal file removal flag. #/
+    var is_removed : bool
+
+    /#
+    Initializes the named temporary file.
+    @param path         The absolute path to the temporary file.
+    @param handle       The open native file handle.
+    @param auto_remove  Whether to remove the file when closed.
+    #/
+    fn init(path : string, handle : int64, auto_remove : bool = true) {
+        super.init(handle)
+        self.path = path
+        self.auto_remove = auto_remove
+        self.is_handle_closed = false
+        self.is_removed = false
+    }
+
+    /#
+    Closes the underlying file descriptor without deleting the file from disk.
+    This allows external processes or other modules to open `self.path`,
+    while keeping the auto-removal scheduled for a later `close()` or `remove()`.
+    #/
+    fn close_file() var {
+        if not self.is_handle_closed {
+            super.close()
+            self.is_handle_closed = true
+        }
+    }
+
+    /#
+    Closes the file descriptor (if open) and deletes the file from disk if
+    `auto_remove` is enabled. Safe to call multiple times (idempotent).
+    #/
+    override fn close() var {
+        self.close_file()
+        if self.auto_remove and not self.is_removed {
+            self.remove()
+        }
+    }
+
+    /#
+    Immediately deletes the temporary file from disk. Closes the file descriptor
+    first if it was still open. Safe to call multiple times.
+    @throws TempException  If removal fails while the file still exists.
+    #/
+    fn remove() var {
+        self.close_file()
+        if not self.is_removed {
+            if fs.exists(self.path) {
+                try {
+                    fs.remove(self.path)
+                } catch (e : fs.FsException) {
+                    throw TempException() from e
+                }
+            }
+            self.is_removed = true
+        }
+    }
+
+    /#
+    Disables automatic removal, flushes and closes the file descriptor, and
+    returns the path. The file is preserved permanently on disk.
+    @returns  The path to the preserved file.
+    #/
+    fn keep() var -> string {
+        self.auto_remove = false
+        if not self.is_handle_closed {
+            self.flush()
+        }
+        self.close_file()
+        return self.path
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TempDir
+// ---------------------------------------------------------------------------
+
+/#
+An isolated, uniquely named temporary directory on disk.
+Automatically deletes the directory and all of its contents upon `close()`
+unless `keep()` was called.
+@since 1.0
+#/
+export class TempDir implements root.Closeable {
+    /# Absolute path to the temporary directory. #/
+    val path : string
+
+    /# Whether the directory is deleted from disk when closed. #/
+    var auto_remove : bool
+
+    /# Internal removal flag. #/
+    var is_removed : bool
+
+    /#
+    Initializes the temporary directory object for an existing directory.
+    @param path         Absolute path to the directory.
+    @param auto_remove  Whether to remove the directory when closed.
+    #/
+    fn init(path : string, auto_remove : bool = true) {
+        self.path = path
+        self.auto_remove = auto_remove
+        self.is_removed = false
+    }
+
+    /#
+    Constructs an absolute path for an item inside this temporary directory.
+    @param sub_path  Relative path inside the directory.
+    @returns         Absolute path to the item inside this temporary directory.
+    #/
+    fn path_in(sub_path : string) -> string {
+        return self.path.join(sub_path)
+    }
+
+    /#
+    Closes the temporary directory. If `auto_remove` is enabled, deletes the
+    directory and all its contents recursively. Safe to call multiple times.
+    #/
+    fn close() var {
+        if self.auto_remove and not self.is_removed {
+            self.remove()
+        }
+    }
+
+    /#
+    Recursively deletes the temporary directory and all its contents immediately.
+    Safe to call multiple times.
+    @throws TempException  If directory removal fails.
+    #/
+    fn remove() var {
+        if not self.is_removed {
+            if fs.exists(self.path) {
+                try {
+                    fs.remove_dir(self.path, true)
+                } catch (e : fs.FsException) {
+                    throw TempException() from e
+                }
+            }
+            self.is_removed = true
+        }
+    }
+
+    /#
+    Disables automatic removal and preserves the directory and its contents on disk.
+    @returns  The absolute path to the preserved directory.
+    #/
+    fn keep() var -> string {
+        self.auto_remove = false
+        return self.path
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Creation Functions
+// ---------------------------------------------------------------------------
+
+/#
+Creates a secure temporary file with a unique name and returns a managed `NamedTempFile`.
+The file is created atomically with restricted permissions (0600 on POSIX).
+@param prefix       Prefix prepended to the generated filename (default "tmp_").
+@param suffix       Suffix appended to the generated filename (e.g. ".dat", ".txt").
+@param dir          Parent directory (empty string uses `temp_dir()`).
+@param auto_remove  Whether the file is automatically deleted on `close()` (default true).
+@returns            The opened and managed `NamedTempFile`.
+@throws TempException  If creation fails.
+@since 1.0
+#/
+export fn create_file(prefix : string = "tmp_", suffix : string = "", dir : string = "", auto_remove : bool = true) -> NamedTempFile {
+    var parent_dir : string = dir
+    if parent_dir.len() == 0 {
+        parent_dir = temp_dir()
+    }
+    var packed : string = fs_mkstemp(parent_dir, prefix, suffix)
+    if packed.len() == 0 {
+        throw __temp_failed("cannot create a temporary file in " + parent_dir)
+    }
+    // The native returns "<handle>|<path>". The handle is a non-negative integer
+    // and never contains '|', so split on the FIRST '|': the path that follows may
+    // legitimately contain '|' (POSIX allows it in a caller-supplied dir/suffix).
+    var bar : int32 = cast<int32>(packed.find("|"))
+    if bar <= 0 {
+        throw TempException()
+    }
+    var handle : int64 = packed.substring(0, bar).parse_int64()
+    var file_path : string = packed.substring(bar + 1, packed.len())
+    return NamedTempFile(file_path, handle, auto_remove)
+}
+
+/#
+Creates a secure temporary directory with a unique name and returns a managed `TempDir`.
+The directory is created atomically with restricted permissions (0700 on POSIX).
+@param prefix       Prefix prepended to the generated directory name (default "tmp_").
+@param suffix       Suffix appended to the generated directory name (default "").
+@param dir          Parent directory (empty string uses `temp_dir()`).
+@param auto_remove  Whether the directory is deleted on `close()` (default true).
+@returns            The managed `TempDir`.
+@throws TempException  If creation fails.
+@since 1.0
+#/
+export fn create_dir(prefix : string = "tmp_", suffix : string = "", dir : string = "", auto_remove : bool = true) -> TempDir {
+    var parent_dir : string = dir
+    if parent_dir.len() == 0 {
+        parent_dir = temp_dir()
+    }
+    var dpath : string = fs_mkdtemp(parent_dir, prefix, suffix)
+    if dpath.len() == 0 {
+        throw __temp_failed("cannot create a temporary directory in " + parent_dir)
+    }
+    return TempDir(dpath, auto_remove)
+}
+
+/#
+Creates an empty temporary file atomically and closes it immediately,
+returning only its absolute path.
+Useful when passing the path to external CLI tools or other modules.
+@param prefix  Prefix for the filename (default "tmp_").
+@param suffix  Suffix for the filename (default "").
+@param dir     Directory (empty string uses `temp_dir()`).
+@returns       The absolute path to the created temporary file.
+@throws TempException  If creation fails.
+@since 1.0
+#/
+export fn create_file_path(prefix : string = "tmp_", suffix : string = "", dir : string = "") -> string {
+    var tf : NamedTempFile = create_file(prefix, suffix, dir, false)
+    tf.close_file()
+    return tf.path
+}
+
+/#
+Creates a temporary directory atomically and returns only its absolute path (unmanaged).
+@param prefix  Prefix for the directory name (default "tmp_").
+@param suffix  Suffix for the directory name (default "").
+@param dir     Parent directory (empty string uses `temp_dir()`).
+@returns       The absolute path to the created temporary directory.
+@throws TempException  If creation fails.
+@since 1.0
+#/
+export fn create_dir_path(prefix : string = "tmp_", suffix : string = "", dir : string = "") -> string {
+    var td : TempDir = create_dir(prefix, suffix, dir, false)
+    return td.path
+}
+
+// ---------------------------------------------------------------------------
+// Scoped Block Helpers
+// ---------------------------------------------------------------------------
+
+/#
+Executes `action` with a newly created `NamedTempFile`, ensuring the file
+is cleaned up upon exit (even if an exception is thrown), unless `keep()` was called.
+@param action  Callback receiving the `NamedTempFile`.
+@param prefix  Prefix for the filename.
+@param suffix  Suffix for the filename.
+@param dir     Parent directory (empty string uses `temp_dir()`).
+@since 1.0
+#/
+export fn with_file(action : fn(NamedTempFile), prefix : string = "tmp_", suffix : string = "", dir : string = "") {
+    using (f = create_file(prefix, suffix, dir, true)) {
+        action(f)
+    }
+}
+
+/#
+Executes `action` with a newly created `TempDir`, ensuring the directory
+and all its contents are cleaned up upon exit (even if an exception is thrown),
+unless `keep()` was called.
+@param action  Callback receiving the `TempDir`.
+@param prefix  Prefix for the directory name.
+@param suffix  Suffix for the directory name.
+@param dir     Parent directory (empty string uses `temp_dir()`).
+@since 1.0
+#/
+export fn with_dir(action : fn(TempDir), prefix : string = "tmp_", suffix : string = "", dir : string = "") {
+    using (d = create_dir(prefix, suffix, dir, true)) {
+        action(d)
+    }
+}

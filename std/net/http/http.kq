@@ -1,0 +1,666 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+HTTP/1.1 client and server, on top of `net` (TCP) and `net.url` (URLs). Explicit
+import: `import net.http`.
+
+Design choices, and the reason for each (the guide chapter
+doc/lang/guide/80-net.http.md shows the module in use):
+- **Streaming is a separate call.** `Client.send` reads the whole body into memory
+  (`body()`, `text()`, `body_reader()` over those bytes, the reader single-use:
+  a second `body_reader()` throws `HttpException`). `Client.send_streaming` returns a `StreamingResponse` once the
+  status and headers are read: its body is pulled from the socket as it is asked for
+  (`body_reader()` as UTF-8 text, `read_bytes`), bounded by `Content-Length`, decoded
+  from `chunked`, or read until the server closes, and the connection closes when the
+  body ends or on `close()`. It follows no redirect. The server side still reads and
+  writes whole bodies.
+- **Text is UTF-8.** `text()` and `body_reader()` decode the body as UTF-8 when its
+  bytes are well formed, one character per byte (Latin-1) otherwise; a streaming
+  response's reader decodes UTF-8 as it arrives (a sequence cut between two network
+  reads is kept until complete) and throws `HttpException` on bytes that are not
+  UTF-8 (`read_bytes` reads them as they are). The `Content-Type` charset is not read.
+- **`Transfer-Encoding: chunked`**: a body **received** chunked is decoded -- a response
+  read by `Client`, a request read by `Server` (chunk extensions and trailer fields are
+  read and ignored; a malformed chunk throws `HttpException`). A request body given by
+  `Request.set_body_reader` is **sent** chunked, one chunk per read of its reader; any
+  other body, and every response a `Server` writes, carries `Content-Length`.
+- **Request target → synthetic URL on the server side**: the HTTP message only
+  carries the path+query (`GET /path?q=1 HTTP/1.1`); `Request.url()` is
+  reconstructed via `net.url.resolve` on a synthetic `http://<Host>/` base (`Host`
+  as received, or `"localhost"` if absent). The synthetic scheme is always `http`
+  even behind `Server.enable_tls` — the request path/query is what matters for
+  routing, not the reconstructed scheme.
+- **TLS**: `https://` URLs work on the client (`net.tls.TlsSocket` under the hood,
+  secure-by-default context, port 443); `Server.enable_tls(ctx)` terminates HTTPS
+  with a `net.tls.TlsContext.server(...)`. Every wire helper takes an `__HttpConn`
+  (a plain `net.TcpStream` or a `net.tls.TlsSocket`), so the protocol code is
+  transport-agnostic.
+- **`serve()` serves each connection in an actor of its own**: a slow or silent
+  client holds its actor, not the server. The handlers therefore run concurrently,
+  on the actor workers: a handler that touches a module global shares it with the
+  others (guide 39.7).
+- **`Headers` is stored as parallel arrays** (`keys`/`values`/`canon_keys`/
+  `canon_names`), not a `map`: a name may hold several values, one pair per value,
+  and a message carries few headers, so a linear scan costs nothing.
+@since 1.0
+#/
+module net.http
+
+#require(library="base.kqs")
+import root
+import net
+import net.url
+import io
+import io.stream
+import text
+import time
+
+/#
+HTTP error: connection failure, TLS handshake/verification failure, malformed
+request, unreadable response, unsupported scheme, timeout exceeded.
+@since 1.0
+#/
+export class HttpException extends root.Exception {
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+A redirect the client refused to follow: from `https` to `http`, or refused by the check
+`Client.set_redirect_check` gave. Nothing was sent to `to_url`.
+@since 1.0
+#/
+export class RedirectRefusedException extends HttpException {
+    /# The URL that answered with the redirect. #/
+    var from_url : string
+    /# The URL it redirected to. #/
+    var to_url : string
+
+    /#
+    @param message   What happened.
+    @param from_url  The URL that answered with the redirect.
+    @param to_url    The URL it redirected to.
+    #/
+    fn init(message : string, from_url : string, to_url : string) {
+        super.init()
+        self.message = message
+        self.from_url = from_url
+        self.to_url = to_url
+    }
+}
+
+/#
+A response's body was over the bound `Client.set_max_body` set, `limit` bytes: nothing of it
+was returned.
+@since 1.0
+#/
+export class BodyTooLargeException extends HttpException {
+    /# The bound, in bytes. #/
+    var limit : int64
+
+    /#
+    @param message  What happened.
+    @param limit    The bound, in bytes.
+    #/
+    fn init(message : string, limit : int64) {
+        super.init()
+        self.message = message
+        self.limit = limit
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Method.
+// ---------------------------------------------------------------------------
+
+/#
+HTTP request verb (method).
+@since 1.0
+#/
+export enum Method {
+    GET,
+    POST,
+    PUT,
+    DELETE,
+    PATCH,
+    HEAD,
+    OPTIONS
+}
+
+/#
+Parses an HTTP verb from its textual form (case-insensitive).
+@param s  The verb (`"GET"`, `"post"`…).
+@returns  The matching `Method`.
+@throws HttpException  If the verb is unknown.
+#/
+export fn method_from_string(s : string) -> enum Method {
+    var up : string = s.upper()
+    if up == "GET" {
+        return enum Method.GET
+    }
+    if up == "POST" {
+        return enum Method.POST
+    }
+    if up == "PUT" {
+        return enum Method.PUT
+    }
+    if up == "DELETE" {
+        return enum Method.DELETE
+    }
+    if up == "PATCH" {
+        return enum Method.PATCH
+    }
+    if up == "HEAD" {
+        return enum Method.HEAD
+    }
+    if up == "OPTIONS" {
+        return enum Method.OPTIONS
+    }
+    throw HttpException()
+}
+
+fn __method_to_string(m : enum Method) -> string {
+    if m == enum Method.GET {
+        return "GET"
+    }
+    if m == enum Method.POST {
+        return "POST"
+    }
+    if m == enum Method.PUT {
+        return "PUT"
+    }
+    if m == enum Method.DELETE {
+        return "DELETE"
+    }
+    if m == enum Method.PATCH {
+        return "PATCH"
+    }
+    if m == enum Method.HEAD {
+        return "HEAD"
+    }
+    return "OPTIONS"
+}
+
+// ---------------------------------------------------------------------------
+// Status constants.
+// ---------------------------------------------------------------------------
+
+export const STATUS_OK             : int32 = 200
+export const STATUS_CREATED        : int32 = 201
+export const STATUS_NO_CONTENT     : int32 = 204
+export const STATUS_BAD_REQUEST    : int32 = 400
+export const STATUS_UNAUTHORIZED   : int32 = 401
+export const STATUS_FORBIDDEN      : int32 = 403
+export const STATUS_NOT_FOUND      : int32 = 404
+export const STATUS_INTERNAL_ERROR : int32 = 500
+
+fn __reason_phrase(status : int32) -> string {
+    if status == 200 {
+        return "OK"
+    }
+    if status == 201 {
+        return "Created"
+    }
+    if status == 204 {
+        return "No Content"
+    }
+    if status == 400 {
+        return "Bad Request"
+    }
+    if status == 401 {
+        return "Unauthorized"
+    }
+    if status == 403 {
+        return "Forbidden"
+    }
+    if status == 404 {
+        return "Not Found"
+    }
+    if status == 500 {
+        return "Internal Server Error"
+    }
+    return "Unknown"
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: byte/string bridging, int parsing.
+// ---------------------------------------------------------------------------
+
+// One character per byte (Latin-1): the bytes of a status line or a header, which
+// HTTP/1.1 keeps to US-ASCII (and obs-text, read as Latin-1).
+fn __bytes_to_string(data : array<uint8>) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < data.len() {
+        out.append_char(cast<char>(data[i]))
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+// A body as text: UTF-8 when its bytes are well formed (the JSON of every API, and the
+// default of text/* today), one character per byte (Latin-1) otherwise, so that a body
+// in another charset still reads, byte for byte, and never throws.
+fn __body_to_text(data : array<uint8>) -> string {
+    if data.is_valid_utf8() {
+        return data.from_utf8()
+    }
+    return __bytes_to_string(data)
+}
+
+fn __parse_int32(s : string) -> int32 {
+    if s.len() == 0 {
+        throw HttpException()
+    }
+    var i : int32 = 0
+    var value : int32 = 0
+    while i < s.len() {
+        var c : char = s.char_at(i)
+        if not c.is_digit() {
+            throw HttpException()
+        }
+        value = value * 10 + (c.to_code() - 48)
+        i = i + 1
+    }
+    return value
+}
+
+// ---------------------------------------------------------------------------
+// Headers.
+// ---------------------------------------------------------------------------
+
+/#
+A set of HTTP headers. Names are case-insensitive; each name may carry
+**multiple** values.
+@since 1.0
+#/
+export class Headers {
+    // Flat parallel arrays rather than a `map<string, array<string,0>>`:
+    // `keys`/`values` may hold repeated (lowercased) keys, one pair per value,
+    // which is exactly what multi-value storage needs; header counts are always
+    // small, so the O(n) linear scans here are irrelevant.
+    private var keys : array<string>
+    private var values : array<string>
+    private var canon_keys : array<string>
+    private var canon_names : array<string>
+
+    /# Creates an empty header set. #/
+    fn init() {
+        self.keys = []
+        self.values = []
+        self.canon_keys = []
+        self.canon_names = []
+    }
+
+    /#
+    Whether a header is present.
+    @param name  The header name (case-insensitive).
+    @returns     `true` if at least one value exists for this name.
+    #/
+    fn has(name : string) -> bool {
+        return self.keys.contains(name.lower())
+    }
+
+    /#
+    First value of a header.
+    @param name  The header name (case-insensitive).
+    @returns     The first associated value.
+    @throws KeyNotFoundException  If the header is absent (test with `has` first).
+    #/
+    fn get(name : string) -> string {
+        var key : string = name.lower()
+        var i : int32 = 0
+        while i < self.keys.len() {
+            if self.keys[i] == key {
+                return self.values[i]
+            }
+            i = i + 1
+        }
+        throw root.KeyNotFoundException()
+    }
+
+    /#
+    All values of a header.
+    @param name  The header name (case-insensitive).
+    @returns     The list of values (empty if absent).
+    #/
+    fn get_all(name : string) -> array<string> {
+        var key : string = name.lower()
+        var out : array<string> = []
+        var i : int32 = 0
+        while i < self.keys.len() {
+            if self.keys[i] == key {
+                out.append(self.values[i])
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /#
+    Adds a value to a header (without overwriting existing values).
+    @param name   The header name.
+    @param value  The value to add.
+    #/
+    fn add(name : string, value : string) var {
+        var key : string = name.lower()
+        self.keys.append(key)
+        self.values.append(value)
+        if not self.canon_keys.contains(key) {
+            self.canon_keys.append(key)
+            self.canon_names.append(name)
+        }
+    }
+
+    /#
+    Removes all values of a header.
+    @param name  The header name.
+    #/
+    fn remove(name : string) var {
+        var key : string = name.lower()
+
+        var new_keys : array<string> = []
+        var new_values : array<string> = []
+        var i : int32 = 0
+        while i < self.keys.len() {
+            if self.keys[i] != key {
+                new_keys.append(self.keys[i])
+                new_values.append(self.values[i])
+            }
+            i = i + 1
+        }
+        self.keys = new_keys
+        self.values = new_values
+
+        var new_canon_keys : array<string> = []
+        var new_canon_names : array<string> = []
+        var j : int32 = 0
+        while j < self.canon_keys.len() {
+            if self.canon_keys[j] != key {
+                new_canon_keys.append(self.canon_keys[j])
+                new_canon_names.append(self.canon_names[j])
+            }
+            j = j + 1
+        }
+        self.canon_keys = new_canon_keys
+        self.canon_names = new_canon_names
+    }
+
+    /#
+    Sets (replaces) a header to a single value.
+    @param name   The header name.
+    @param value  The value.
+    #/
+    fn set(name : string, value : string) var {
+        self.remove(name)
+        self.add(name, value)
+    }
+
+    /#
+    List of header names present.
+    @returns  The names (canonical form).
+    #/
+    fn names() -> array<string> {
+        return self.canon_names
+    }
+}
+
+fn __copy_headers(src : Headers, var dst : Headers) {
+    var names : array<string> = src.names()
+    var i : int32 = 0
+    while i < names.len() {
+        var vals : array<string> = src.get_all(names[i])
+        var j : int32 = 0
+        while j < vals.len() {
+            dst.add(names[i], vals[j])
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-memory body reader (see module deviations above: no true lazy streaming).
+// ---------------------------------------------------------------------------
+
+// The body is decoded once, as `text()` decodes it, and handed out `max` characters
+// at a time.
+class __MemoryBodyReader extends io.stream.ReaderBase {
+    private var data : string
+    private var pos : int32
+
+    fn init(data : array<uint8>) {
+        super.init()
+        self.data = __body_to_text(data)
+        self.pos = 0
+    }
+
+    override fn read(max : int32) var -> string {
+        if self.pos >= self.data.len() {
+            return ""
+        }
+        var end : int32 = self.pos + max
+        if end > self.data.len() {
+            end = self.data.len()
+        }
+        var out : string = self.data.substring(self.pos, end)
+        self.pos = end
+        return out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request.
+// ---------------------------------------------------------------------------
+
+/#
+HTTP request. Built by the client before sending, or received by the server.
+@since 1.0
+#/
+export class Request {
+    private var request_method : enum Method
+    private var request_url : net.url.Url
+    private var request_headers : Headers
+    private var body_data : array<uint8>
+    private var body_consumed : bool
+    // 0 or 1 element: a body to send chunked, read from this reader while sending.
+    private var body_source : array<io.stream.Reader>
+
+    /#
+    Builds a request.
+    @param method  The HTTP verb.
+    @param url     The target URL (see `net.url.Url`).
+    #/
+    fn init(method : enum Method, url : net.url.Url) {
+        self.request_method = method
+        self.request_url = url
+        self.request_headers = Headers()
+        self.body_data = []
+        self.body_consumed = false
+        self.body_source = []
+    }
+
+    /#
+    A copy of the request for the client to send: its own headers, which the client
+    completes, the same body -- one read from a source is read from that source.
+    @returns The copy.
+    #/
+    fn __copy_to_send() -> Request {
+        var out : Request = Request(self.request_method, self.request_url)
+        out.request_headers = clone self.request_headers
+        out.body_data = self.body_data
+        out.body_consumed = self.body_consumed
+        out.body_source = self.body_source
+        return out
+    }
+
+    /# The HTTP verb. @returns The method. #/
+    fn method() -> enum Method {
+        return self.request_method
+    }
+
+    /# The target URL. @returns The URL. #/
+    fn url() -> net.url.Url {
+        return self.request_url
+    }
+
+    /# The request's headers. @returns The headers (mutable). #/
+    fn headers() -> Headers {
+        return self.request_headers
+    }
+
+    /#
+    Sets the request body from bytes.
+    @param data  The body's bytes.
+    #/
+    fn set_body(data : array<uint8>) var {
+        self.body_data = data
+        self.body_source = []
+    }
+
+    /#
+    Sets a body to be **streamed**: the client reads `source` while it sends the
+    request, and sends what it reads as `Transfer-Encoding: chunked` (one chunk per
+    read, its text encoded as UTF-8), so the body never has to be in memory at once
+    and its length need not be known. Replaces a body given by `set_body`. A request
+    with a streamed body is sent once: it is not replayed on a redirect.
+    @param source  The body's text, read until it ends (`read` returns `""`).
+    #/
+    fn set_body_reader(source : io.stream.Reader) var {
+        self.body_data = []
+        self.body_source = []
+        self.body_source.append(source)
+    }
+
+    /# @returns `true` when the body is streamed (`set_body_reader`). #/
+    fn has_body_reader() -> bool {
+        return self.body_source.len() > 0
+    }
+
+    fn __body_source() -> io.stream.Reader {
+        return self.body_source[0]
+    }
+
+    /#
+    Request body as bytes.
+    @returns  The body's bytes (empty array if absent).
+    #/
+    fn body() -> array<uint8> {
+        return self.body_data
+    }
+
+    /#
+    Request body as a stream (sequential read). SINGLE-USE (see the design choices
+    documented at the top of the module): a second read throws `HttpException`.
+    @returns  A reader over the body.
+    @throws HttpException  If the body has already been consumed as a stream.
+    #/
+    fn body_reader() var -> io.stream.Reader {
+        if self.body_consumed {
+            throw HttpException()
+        }
+        self.body_consumed = true
+        return __MemoryBodyReader(self.body_data)
+    }
+
+    /#
+    Request body decoded as text: UTF-8 when the bytes are well formed, one character
+    per byte (Latin-1) otherwise.
+    @returns  The body as a string.
+    #/
+    fn text() -> string {
+        return __body_to_text(self.body_data)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Response.
+// ---------------------------------------------------------------------------
+
+/#
+HTTP response. Received by the client after sending, or built by a server handler.
+@since 1.0
+#/
+export class Response {
+    private var response_status : int32
+    private var response_headers : Headers
+    private var body_data : array<uint8>
+    private var body_consumed : bool
+    private var response_url : string
+
+    /#
+    Builds a response (server side).
+    @param status  The HTTP status code (e.g. 200, 404).
+    #/
+    fn init(status : int32) {
+        self.response_status = status
+        self.response_headers = Headers()
+        self.body_data = []
+        self.body_consumed = false
+        self.response_url = ""
+    }
+
+    /#
+    The URL that gave this response, on the client: the request's, or the last redirect's
+    when the client followed some. Empty for a response a server builds.
+    @returns The URL.
+    @since 1.0
+    #/
+    fn url() -> string {
+        return self.response_url
+    }
+
+    fn __set_url(url : string) var {
+        self.response_url = url
+    }
+
+    /# HTTP status code (200, 404, 500, …). @returns The status. #/
+    fn status() -> int32 {
+        return self.response_status
+    }
+
+    /# The response's headers. @returns The headers (mutable). #/
+    fn headers() -> Headers {
+        return self.response_headers
+    }
+
+    /#
+    Sets the response body from bytes.
+    @param data  The body's bytes.
+    #/
+    fn set_body(data : array<uint8>) var {
+        self.body_data = data
+    }
+
+    /#
+    Response body as bytes (already fully received).
+    @returns  The body's bytes.
+    #/
+    fn body() -> array<uint8> {
+        return self.body_data
+    }
+
+    /#
+    Response body as a stream (sequential read). SINGLE-USE (see the design choices
+    documented at the top of the module).
+    @returns  A reader over the body.
+    @throws HttpException  If the body has already been consumed as a stream.
+    #/
+    fn body_reader() var -> io.stream.Reader {
+        if self.body_consumed {
+            throw HttpException()
+        }
+        self.body_consumed = true
+        return __MemoryBodyReader(self.body_data)
+    }
+
+    /#
+    Response body decoded as text: UTF-8 when the bytes are well formed, one character
+    per byte (Latin-1) otherwise.
+    @returns  The body as a string.
+    #/
+    fn text() -> string {
+        return __body_to_text(self.body_data)
+    }
+}

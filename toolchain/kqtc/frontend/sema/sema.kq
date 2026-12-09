@@ -1,0 +1,1081 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The state of the analysis of a compilation unit, and the declaration of symbols.
+
+`Sema` holds the syntax tree -- the unit's own declarations, and those rebuilt
+from the metadata of the libraries it imports (`kqtc.frontend.modules`) -- with
+the resolved types and constant values, the symbol tables, the diagnostics,
+and what the analysis knows of each declaration node:
+
+- `decl_type`: the resolved type of a variable, a constant, a field, an
+  argument, a typedef, an alias or an extension (its extended type);
+  `fn_return`: the return type of a function; `fn_ext_type`: the extended type
+  of an extension function;
+- `decl_value`: the value of a constant or the default of an argument;
+- `external`: the module a declaration was imported from;
+- `fn_ids`: the id of a function (`resolver.get_func_id()`);
+- `owned_table`: the symbol table a declaration owns (a module's, a class's,
+  the fields of a struct, the values of an enum);
+- `class_extends`: the classes a class extends, as declaration nodes.
+
+The declarations rebuilt from metadata hang under `import_root`, a node of the
+tree that is not part of the unit's own source.
+
+There is no process state: everything a unit's analysis needs is here.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import kqtc.diag.diagnostic
+import kqtc.names
+import kqtc.diag.span
+import kqtc.diag.suggest
+import kqtc.frontend.ast
+import kqtc.frontend.types
+import kqtc.frontend.symbols
+
+export class Sema {
+    var file : string
+    var tree : kqtc.frontend.ast.Ast
+    var types : kqtc.frontend.types.Types
+    var values : kqtc.frontend.types.Values
+    var symbols : kqtc.frontend.symbols.Symbols
+    var bag : kqtc.diag.diagnostic.DiagnosticBag
+    /# The warnings: what the program may do and likely does not mean. They refuse nothing. #/
+    var warnings : kqtc.diag.diagnostic.DiagnosticBag
+    var root_table : int32
+    var import_root : int32
+    var decl_type : map<int32, int32>
+    var fn_return : map<int32, int32>
+    var fn_ext_type : map<int32, int32>
+    var decl_value : map<int32, int32>
+    var external : map<int32, string>
+    // An imported declaration: the library it comes from and its qualified name there (L8).
+    var import_lib : map<int32, string>
+    // Functions defined before their turn, for a value that names them further up.
+    var functions_defined_early : map<int32, bool>
+    // The block `_define_block` defines, for each table.
+    var defining_block : map<int32, int32>
+    var import_qname : map<int32, string>
+    /#
+    A member read from a library's metadata (a method, a constructor, an operator, a field,
+    an overload of a module's function, a value of an enum): the library (`import_record_lib`),
+    its record there (`import_record`) and, for an enum's value, its item (`import_item`). What
+    names its own entry in the API the unit records (`api-members`).
+    #/
+    var import_record : map<int32, int32>
+    var import_record_lib : map<int32, string>
+    var import_item : map<int32, int32>
+    /# The method of a parent each `override` redefines: a member of a library's class the unit depends on. #/
+    var overridden : map<int32, int32>
+    /# The interface each explicit method implements (`fn CartV2.total()`), resolved once; -1 when it did not resolve. #/
+    var explicit_for : map<int32, int32>
+    var fn_ids : map<int32, int32>
+    var owned_table : map<int32, int32>
+    var class_extends : map<int32, array<int32>>
+    /# The signals each method receives (`handles`), resolved: their `SIGNAL_DECL` nodes, in order. #/
+    var handled : map<int32, array<int32>>
+    /# The signal each `emit`, `subscribe` and `unsubscribe` names: its `SIGNAL_DECL` node. #/
+    var signal_of : map<int32, int32>
+    /# The classes named by the compiler directives (`kqc_def`) imported: definition kind -> class. #/
+    var kqc_defs : map<string, int32>
+    /# The next function id (a counter of the resolver). #/
+    var next_fn_id : int32
+    /# The type node of each primitive type the analysis made (`primitive`). #/
+    var prim_types : map<int32, int32>
+    /# What an identifier of an expression resolved to: the declaration it names. #/
+    var expr_ref : map<int32, int32>
+    /# The attribute or the struct field a name of a path reaches, by `<node>:<name>`: the node is the part the name is read at (the name itself, an access, a call). What a language server goes to. #/
+    var member_ref : map<string, int32>
+    /# The tuple types made from a tuple literal (a pseudo type): a constant's inferred type is derived from them. #/
+    var pseudo_types : map<int32, bool>
+    /# The list types read out of a tuple by an index: an array type inferred from one keeps its integer item type. #/
+    var cascade_types : map<int32, bool>
+    /# The variables a `mov` transferred, by the `mov` that did: reading one is an error until it is assigned again. #/
+    var moved : map<int32, int32>
+    /# The local variables that name the same object of an exclusive class as another (`var g = f`), both ways. #/
+    var same_object : map<int32, array<int32>>
+    /# A local variable whose object of an exclusive class was stored in a field, an element or a global: where. #/
+    var stored_at : map<int32, int32>
+    /# A copy marked given by the `mov` of another name of its object: that name's declaration. #/
+    var moved_with : map<int32, int32>
+    /# Nesting of the loop bodies being analysed, and the variables read and assigned there. #/
+    var loop_depth : int32
+    var loop_reads : array<int32>
+    var loop_read_nodes : array<int32>
+    var loop_assigns : array<int32>
+    var loop_assign_nodes : array<int32>
+    /# Whether moves are tracked: while the statements of a body are validated in order, not while types are inferred. #/
+    var tracking : bool
+    /# The variables declared in the body of a function. #/
+    var local_decl : map<int32, bool>
+    /# The functions of the unit whose signature was resolved. #/
+    var signatures : map<int32, bool>
+    /# The identifiers of an expression that are a path into a value (`point.x`, `list[0].name`). #/
+    var expr_path : map<int32, bool>
+    /# For a path whose head is a constant or a variable of a module named with it: the parts that name the head. #/
+    var head_parts : map<int32, int32>
+    /# The shape of the declared type of a variable whose value did not resolve (`keep_shape`). #/
+    var shape_type : map<int32, int32>
+    /# While the shape of a type is taken: a name is not looked up, the type it stands for is left unresolved. #/
+    var shape_only : bool
+    /# The function table the call an identifier of an expression is made of names. #/
+    var expr_call : map<int32, int32>
+    /# Above 0 while a rule is tried out (a candidate of a call): its errors are not kept. #/
+    var muted : int32
+    /# Above 0 while a block of an instantiated body is analysed before its turn. #/
+    var ahead : int32
+    /# Set when an instance made there failed: the error of the call that made it is reported, muted or not. #/
+    var report_next : bool
+    /# The first declaration or statement the analysis of a body did not cover, by function: where its coverage stops. #/
+    var uncovered_at : map<int32, int32>
+    /# The function whose body is being analysed, -1 outside one. #/
+    var body_fn : int32
+    /# The body met a `return` of an iterator: a function that gives one, no generator. #/
+    var returned_iterator : bool
+    /# The class whose method is being analysed, -1 outside one: what a private member is reached from. #/
+    var body_class : int32
+    /# The instances of generic functions, by generic and bound types; the generic an instance was made from; the table where its type parameters name their types. #/
+    var instances : map<string, int32>
+    /# The functions refused where they were defined: no call selects them. #/
+    var refused : map<int32, bool>
+    /# A library's class whose parent its metadata names and the unit cannot resolve: that parent's module and name, and the library's module. #/
+    var missing_parent : map<int32, array<string>>
+    var instance_of : map<int32, int32>
+    // The generic function whose body is being checked on its template (-1 for none).
+    var template_checked : int32
+    // The generic function whose body is being checked for what it gives a `not exclusive`
+    // parameter (`check_exclusive_givers`; -1 for none), its archetypes that stand for an
+    // exclusive class (each its type parameter), and the first call found there: the call,
+    // the generic it calls and that generic's parameter.
+    var giver : int32
+    var giver_archetypes : map<int32, int32>
+    var giver_call : int32
+    var giver_callee : string
+    var giver_param : int32
+    // The generic function whose body is being checked for the texts it writes
+    // (`check_template_texts`; -1 for none), its archetypes (each its type parameter), and the
+    // first value of one written there with no text its constraints give: the place, the parameter.
+    var text_check : int32
+    var text_archetypes : map<int32, int32>
+    /# Those that are the key of a map: their types are keys, which have a text. #/
+    var text_keys : map<int32, bool>
+    var text_site : int32
+    var text_param : int32
+    // Where an instance of a generic class was first named (`Box<Handle>`): what an error in its bodies points to.
+    var instance_site : map<int32, int32>
+    // The exclusive class a `clone` met while analysing an instance (-1 for none): what the call that makes it reports, when the body is a library's.
+    var exclusive_refused : int32
+    /# Each `clone` whose copy a crossing to another actor makes anyway: true when every type it was analysed with allows it (`clone_not_needed`). #/
+    var clone_crossing : map<int32, bool>
+    var instance_table : map<int32, int32>
+    /# The call that made each instance of a generic function: the first one that asked for it. #/
+    var instance_call : map<int32, int32>
+    /# The types written after the name of a call (`f<int32>(x)`), by the call. #/
+    var call_types : map<int32, array<int32>>
+    /# The extensions made for a type from a template; the receiver variable of an instantiated method; the type parameters an instance table binds. #/
+    var ext_instance : map<int32, bool>
+    /# The generic methods copied, still generic, into the table of a type an extension is made for: the copy -> the method written. #/
+    var generic_copies : map<int32, int32>
+    var ext_receiver : map<int32, int32>
+    var bound_param : map<int32, bool>
+    /# The type parameters a table inherits from the instance it was copied from: bound, not listed. #/
+    var hidden_binding : map<int32, bool>
+    /# The name of the receiver variable of an extension made for a type, and the id counter its methods are numbered with. #/
+    var ext_var : map<int32, string>
+    var ext_counter : map<int32, int32>
+    /# The function id counters of the libraries, and the counter a function of a library takes its id from. #/
+    var id_counters : array<int32>
+    var id_owner : map<int32, int32>
+    /# The generic extensions the libraries carry as source: not instantiated yet. #/
+    var library_extensions : array<int32>
+    /# The table each extension is declared in: the scope its methods' names are written in. #/
+    var ext_scope : map<int32, int32>
+    /# Whether a string literal is a formatted string, once known. #/
+    var formatted_literal : map<int32, bool>
+    /# For the instance of a method of an extension, the table its body falls back to: the scope the extension is written in. #/
+    var body_fallback : map<int32, int32>
+    /# The functions, not generic, the libraries carry as source -- compiled by the unit -- and the tables they are declared in. #/
+    var library_functions : array<int32>
+    /#
+     The lines (from 1, `[bodies_from, bodies_to)`) whose functions, classes and extensions
+     have their bodies analysed (`define_bodies`); `bodies_to` < 0 for all. The language
+     server analyses the bodies of the file being edited only, the rest of its unit by its
+     declarations; the compiler analyses them all.
+    #/
+    var bodies_from : int32
+    var bodies_to : int32
+    /# The blocks whose classes' typedefs, aliases and structs `define_bodies` defined: done once, when it runs again for other lines. #/
+    var class_types_scoped : map<int32, bool>
+    /# The classes whose own checks (constructor, bases, overrides) `define_bodies` made: once, when it runs again for other lines (a `partial class` in several files). #/
+    var classes_checked : map<int32, bool>
+    /# For a native function used as a value, the function it is reached through: `fn __native_value_<name>(a0 : ...) { <name>(a0) }`. #/
+    var value_thunk : map<int32, int32>
+    /# Those functions, listed in no table nor body a dump shows. #/
+    var thunks : map<int32, bool>
+    var library_function_tables : array<int32>
+    /# The block the declarations a library carries as source were parsed into -> the block of the module they are declarations of. #/
+    var source_holder : map<int32, int32>
+    /# For each declaration a library carries as source, what to take from a line of the library's file to have the line reported for it: the source is read alone, after one line of its own. #/
+    var source_lines_before : map<int32, int32>
+    /# The file, and the package, of the library a generic declaration's source comes from: its instances' DEBUG lines name them. #/
+    var source_files : map<int32, string>
+    var source_packages : map<int32, string>
+    /#
+     The file the first method made for a type from the source a library
+     carries is read from (`duplicate_for_extension`), empty before one:
+     `<generated:<type>[<parameter>=<type>,...]@<method>>.kq`, taken
+     as starting at line 0 of the unit: the debug lines of a unit
+     whose files do not say otherwise -- a program -- are given to it.
+    #/
+    var generated_file : string
+    /# The variables an assignment of a tuple to several targets writes, one a target (-1 for `_`), by the statement. #/
+    var multi_targets : map<int32, array<int32>>
+    /# The `match` statements that cover every member of their enum without `_`, by the statement: complete, they end a path. #/
+    var complete_matches : map<int32, bool>
+    /# The hidden local a narrowed name is read as, by the `match` branch, the `if` or its `else` block: [the local, the identifier narrowed]. #/
+    var narrowings : map<int32, array<int32>>
+    /# The tables a narrowing `if` made for its blocks ahead of them, by (the `if` << 1) | (0 then, 1 else). #/
+    var if_tables : map<int64, int32>
+    /# The test and the right of the `and` of a narrowing `if` written `x is T and …`, by the `if`. #/
+    var narrow_rest : map<int32, array<int32>>
+    /# The value each branch of a `match` used as a value gives, by the branch. #/
+    var branch_values : map<int32, int32>
+    /# The type a `match` used as a value gives, by the match. #/
+    var match_types : map<int32, int32>
+    /# The case a `{ ... }` literal is written for, by its node: `Shape.Circle { r: 2.0 }`. #/
+    var literal_types : map<int32, int32>
+    /# The variant two operands of `==` or `!=` are, when it may hold a struct or a tuple, by the operator. #/
+    var variant_compares : map<int32, int32>
+    /# The typedef each struct written in line in its variant is a case of (`Shape.Circle`), by the struct. #/
+    var case_of : map<int32, int32>
+    /# The function a `for` calls for the iterator it walks (a map's `entries()`, an object's `iter()`), by the loop; and that iterator's type. #/
+    var loop_sources : map<int32, int32>
+    var loop_iterators : map<int32, int32>
+    // A `for` over a map: its `keys()`, the loop walks their array and reads each value (no `entries()` iterator).
+    var loop_keys : map<int32, int32>
+    /# A variable a branch would have narrowed but assigns, by the variable: the branch's block (`not_narrowed_note`). #/
+    var not_narrowed : map<int32, int32>
+    /# The variant a test against a family is made on, by the operator, and the code of that family. #/
+    var family_tests : map<int32, int32>
+    var family_codes : map<int32, uint16>
+    /# The answers of `is`/`isfrom` the analysis gives when compiling (on what is neither a variant nor an instance), by the operator: a constant for the generator. #/
+    var type_answers : map<int32, int32>
+    /# A list written beside an array (`x == [1, 2]`, `d + [3]`): the type of its elements, the array's. #/
+    var list_element : map<int32, int32>
+    /# The sources of the generic declarations of the libraries: not analysed yet. #/
+    var generic_sources : array<string>
+    /# The class whose attribute is being defined, -1 outside one: an actor's attribute reaches no shared state. #/
+    var field_class : int32
+    /# Whether the value of an attribute of an instance is analysed (`define_field`): `self` is the object it is given on. #/
+    var in_field_value : bool
+    /# The methods of the unit's classes that hold a method of an interface: virtual by rule (`mark_interface_holders`). #/
+    var held_virtual : map<int32, bool>
+    /#
+    The functions, constructors, operators and classes found deterministic: those of the unit
+    once `deterministic_functions` deduced them (`deterministic_known`), those of the libraries
+    as their metadata marks them (`FLAG_DETERMINISTIC`).
+    #/
+    var deterministic : map<int32, bool>
+    var deterministic_known : bool
+    /# The interfaces each extension says its type holds (`extension<...> implements I`), for a constraint. #/
+    var ext_implements : map<int32, array<int32>>
+    /# The extension table each struct type's `hash()` made from its fields is in (`derived_hash_table`), by the type's extension key; -1 when none could be made. #/
+    var derived_hash : map<string, int32>
+    /# The table each `?.` (`EXPR_SAFE`) is met in: its chain is resolved under it once the receiver's type is known. #/
+    var safe_scopes : map<int32, int32>
+    /# The `?.` whose chain is of a type that is never `nil`: the left operand of a `??`. #/
+    var safe_values : map<int32, bool>
+    /# The type of each `try` used as a value (`TRY_EXPR`). #/
+    var try_types : map<int32, int32>
+    /# The values each `try` used as a value is given, by its blocks, and the expressions they are. #/
+    var try_gives : map<int32, array<int32>>
+    var try_give_nodes : map<int32, array<int32>>
+    /# The generic typedefs whose type was checked to name itself with its own parameters only. #/
+    var checked_typedefs : map<int32, bool>
+    /# The typedef made from a generic one a case written by its template's name stands for here (`Result.Ok` against a `Result<int32>`); -1 for none. #/
+    var case_context : int32
+    /# The case named before braces whose typedef is generic (`Result.Ok { ... }`): the braces go into the case of that name of the place's instance. #/
+    var generic_case_literals : map<int32, string>
+    /# The braces operands that go into the case of that name only. #/
+    var case_hints : map<int32, string>
+    var case_hint_nodes : map<int32, int32>
+    /# The function type the place of each lambda gives (`lambda_place_type`, `complete_lambda`). #/
+    var lambda_expected : map<int32, int32>
+    /# The lambdas whose types their place gives, met before it: the table each is met in. #/
+    var lambda_scopes : map<int32, int32>
+    /# The operands of those lambdas, waiting for their place's type. #/
+    var waiting_lambdas : map<int32, int32>
+    /# The lambdas whose result their body gives, a generic function's result being open. #/
+    var lambda_open_result : map<int32, bool>
+    /# The `p ?? v` whose left is a pointer and right a value: what `p` points to, or `v`. #/
+    var coalesce_through : map<int32, bool>
+    /# The archetypes a generic function's body is checked on (`check_templates`): a type parameter's interface. #/
+    var archetypes : map<int32, bool>
+    /# The table each extension that implements interfaces is written in: its interfaces resolved there for a type it extends. #/
+    var ext_home : map<int32, int32>
+    /# The relays the unit writes (`mark_interface_holders`): each one, to the method of an already compiled base it calls. #/
+    var relays : map<int32, int32>
+    /# The classes `mark_interface_holders` has seen: an instance made later is marked when it is made. #/
+    var holders_marked : map<int32, bool>
+    /# The local variables whose value did not resolve: they have no first assignment to validate. #/
+    var skipped_init : map<int32, bool>
+    /# The casts of an actor to a class it may be: checked when the program runs. #/
+    var checked_casts : map<int32, bool>
+    /# The table the parameters and the block of a function are declared in. #/
+    var body_table : map<int32, int32>
+    /# The functions whose body was defined without an error: its statements are validated. #/
+    var body_ready : map<int32, bool>
+    /# The identifiers that reach a member through `super`. #/
+    var through_super : map<int32, bool>
+    /# The functions whose body met a construct the analysis does not cover yet. #/
+    var body_pending : map<int32, bool>
+    /# The first `val` attribute met along the path being read, outside a constructor: it freezes what is reached through it; -1 for none. #/
+    var frozen_at : int32
+    /# The part of the path being read that comes after a frozen value (a field, an element, a method called on it); -1 for none. A write there is refused. #/
+    var frozen_value_at : int32
+    /# The map and list literals given to `freeze`: their operands stay literals, typed by the assignment, and are frozen. #/
+    var frozen_made : map<int32, bool>
+    /# Whether the receiver of the method call being resolved is frozen: what it returns is frozen too. #/
+    var receiver_frozen : bool
+    /# The local `var` variables that hold what the function may not change, by declaration: where it came from (`note_alias`). #/
+    var alias_of : map<int32, array<string>>
+    /# The table an identifier that chains calls was resolved in: the arguments of the chained calls are resolved there. #/
+    var chain_scope : map<int32, int32>
+    /# The function table an identifier of an expression names without calling it. #/
+    var expr_fn : map<int32, int32>
+    /# The function type of the variable a call is made through, by the identifier of the call. #/
+    var expr_fnvar : map<int32, int32>
+    /# The variable, the parameter or the attribute a call is made through, by the identifier of the call. #/
+    var value_callee : map<int32, int32>
+    /# How many instances of a library's source are being analysed: there, a module the library imports is named without the unit importing it. #/
+    var library_source : int32
+    /# The attribute the receiver of a method call starts at, named alone or after `self`: what a mutating method must be allowed to change. #/
+    var receiver_field : map<int32, int32>
+    /# The attribute the path of an identifier starts at when it is named alone: it is reached from `self`. #/
+    var implicit_self : map<int32, int32>
+    /# Whether the variable being read is the operand of `&` or `@`: named for its address, not for its value. #/
+    var taking_address : bool
+    /# Whether the types being resolved are those of a signature: its return type, its parameters. #/
+    var in_signature : bool
+    /# The operands that are an array of a module named whole, with the identifier that names it: it is read through the value it was given. #/
+    var module_array : map<int32, int32>
+    /# The table the arguments of a call made on an element are resolved in: they are checked when the call is evaluated. #/
+    var late_call : map<int32, int32>
+    /# The lambdas whose resolution did not end: they have no function type. #/
+    var lambda_failed : map<int32, bool>
+    /# The number the next lambda takes in its name (`lambda_<n>`). #/
+    var next_lambda : int32
+    /# The type of what `path_value` indexed last, -1 for none: a write into a string is refused. #/
+    var last_indexed : int32
+    /# The identifier named after `&` or `@`, by the identifier that holds the operator. #/
+    var expr_addr : map<int32, int32>
+    /# The constructor a `new` of a class selects, by the `new`. #/
+    var new_ctor : map<int32, int32>
+    /# The variable a `catch (e : T)` clause declares, by the clause. #/
+    var catch_var : map<int32, int32>
+    /# The classes a `catch (e : A | B)` clause names, as types, in their order: each its region of the try table. #/
+    var catch_types : map<int32, array<int32>>
+    /# The variable a `for var` loop declares, by the loop. #/
+    var loop_var : map<int32, int32>
+    /# The variable a `for` loop without `var` goes through, declared before it, by the loop. #/
+    var loop_target : map<int32, int32>
+    /# The last attribute of a class read along the path being read; -1 for none. #/
+    var last_member : int32
+    /# The class a method whose body was analysed belongs to. #/
+    var body_owner : map<int32, int32>
+    /# The class an identifier names as a type (the right of `is`), by the identifier. #/
+    var expr_class : map<int32, int32>
+    /# The function a call selected, by the identifier of the call. #/
+    var called : map<int32, int32>
+    /# The function a call selected, by the node of the call: an identifier that chains calls has several. #/
+    var call_fn : map<int32, int32>
+    /# The method a reply call (`async a.m(x) replyto self.k`) sends its reply to, by the node of the call. #/
+    var reply_method : map<int32, int32>
+    /# The class instance an export added for the interface of an explicit method, by the class: an export done again, provisional then final, takes it back rather than adding another. #/
+    var export_instances : map<int32, int32>
+    /# The pieces of a formatted string, by its literal, as it was last evaluated: for each, the expression of a tag (-1 for a text), the text or the format of the tag, and the type of the tag's value. #/
+    var fmt_exprs : map<int32, array<int32>>
+    var fmt_texts : map<int32, array<string>>
+    var fmt_types : map<int32, array<int32>>
+    /# The class a constructor call builds, by the identifier of the call. #/
+    var expr_ctor : map<int32, int32>
+    /# The method a call on a value names: the node of the call, by its identifier. #/
+    var expr_method : map<int32, int32>
+    /# The functions whose bodies were analysed, in order. #/
+    var bodies : array<int32>
+    /# The return type of the function whose body is being analysed (-1 for none or unresolved), and whether it declares one. #/
+    var body_return : int32
+    var body_returns : bool
+    /# The constants and variables being defined, outermost first: a declaration asked for again while in it names itself. #/
+    var defining : array<int32>
+    /# The declarations of a cycle (`var a = a`): they have no value and no type to give. #/
+    var cyclic : map<int32, bool>
+    /# The type an assignment gives its destination instead of the declared one: the active variant; -1 for none. #/
+    var assign_override : int32
+    /# An assignment's target is being given its value: a pointer read as a value may be written through it. #/
+    var assigning : bool
+    /# The slices an identifier of an expression is indexed by (`s[1:3]`): its `slices` node. #/
+    var expr_slices : map<int32, int32>
+    /# The table a formatted string was resolved in: its tags are resolved there. #/
+    var expr_scope : map<int32, int32>
+    /# The resolved type a cast or a type operand of an expression names. #/
+    var expr_type : map<int32, int32>
+    /# How far the definition of a constant went: `DEFINING` while in progress, `DEFINED` once done. #/
+    var const_state : map<int32, int32>
+    /#
+    Declarations whose definition met a construct the analysis does not cover
+    yet: they are left undefined, without an error.
+    #/
+    var pending : map<int32, bool>
+    /# What was called to make a value known at run time, as the symbol table says it: `function call: 3`. #/
+    var notes : map<int32, string>
+    /# The note of the class operator the operation being typed calls, for its result; empty otherwise. #/
+    var operator_note : string
+    /# The message of an operation whose class operator was ambiguous; empty otherwise. #/
+    var ambiguous_operator : string
+    /# The class operator the last operation typed calls, -1 for none; then, for each operator node, the operator the analysis chose: the code generator calls it. #/
+    var last_operator : int32
+    /# Whether the operator chosen last is `==` standing for `!=`; then, for each operator node, that it is. #/
+    var negated_operator : bool
+    var chosen_negated : map<int32, bool>
+    /# The message of an operation refused for a reason of its own; empty otherwise. #/
+    var invalid_message : string
+    /# For a tuple literal compared with a tuple of other types, the type it is built with. #/
+    var tuple_compare_type : map<int32, int32>
+    /# For a `?:` whose branches are numbers of different types, the type both are given. #/
+    var ternary_type : map<int32, int32>
+    /# The two branches of a `?:` known at run time whose type is a list or `{ }` literal's: each goes into the target. #/
+    var ternary_branches : map<int32, array<int32>>
+    // The branch values of a match used as a value whose branches are all literals: each goes where the match goes, as a literal.
+    var literal_matches : map<int32, array<int32>>
+    // The match of literals an operand stands for: its type becomes the place it goes (`-> uint64`).
+    var literal_match_of : map<int32, int32>
+    /# For `x in [list]`, at its `in`: the type of the list's elements -- the generator's array type when `x` is a literal, without a type of its own. #/
+    var in_list_type : map<int32, int32>
+    /# The `a..b` node each range operand was made from: where "a range is not a value" is said. #/
+    var range_node : map<int32, int32>
+    /# The modules this file imports under an alias, with the alias: their own name, written, is an error. #/
+    var module_alias : map<int32, string>
+    /# The blocks whose qualified calls (`ma.shout(s)`, `string.hash(s)`) were turned into calls on their value. #/
+    var qualified_done : map<int32, bool>
+    /# The qualified calls refused because their value could not be given a variable: their path, whose member is not looked up again. #/
+    var qualified_refused : map<int32, bool>
+    /# While the methods of an extension are chosen among for a call (`_select`): the call's qualifier, the type of its receiver. #/
+    var ext_choosing : bool
+    var ext_qualifier : string
+    var ext_receiver_type : int32
+    /# The libraries that are parts of the unit itself (koloq-repl's earlier entries): their extensions are the unit's own. #/
+    var unit_libraries : map<string, bool>
+    /# The casts of a variant to one of its members: checked when the program runs. #/
+    var variant_casts : map<int32, bool>
+    // Casts of an integer to an enum, which the generator checks against the values of its members.
+    var enum_casts : map<int32, bool>
+    /# The casts that change nothing: a value cast to a variant it goes in, a literal to the container it is written for; the generator compiles the value itself. #/
+    var identity_casts : map<int32, bool>
+    /# The casts of `stdext` that read a map's bool or enum key back from its text: the generator writes the conversion. #/
+    var key_text_casts : map<int32, bool>
+    /# The casts of an enum to a string, by node: the enum, whose member's name the generator writes. #/
+    var enum_text_casts : map<int32, int32>
+    /# The objects shown as text, in a formatted string or by `cast<string>`: by node, their class's `operator string`. #/
+    var text_operators : map<int32, int32>
+    /# The class of each object shown as text (`text_operators`), by node: the class whose operator the call reaches. #/
+    var text_classes : map<int32, int32>
+    /# The structs, tuples, arrays and maps shown as text, by node: their type, which the generator writes part by part. #/
+    var composite_texts : map<int32, int32>
+    /# The indexes of objects written (`obj[i] = v`), by slice: the class's `operator []=`. #/
+    var indexer_writes : map<int32, int32>
+    /# A literal argument bound to a type parameter: the type it is built as, the one a variable given it would have. #/
+    var bound_literal : map<int32, int32>
+    /# The string constants already reported as longer than their `string<N>`. #/
+    var string_bounds : map<int32, bool>
+    /# The nodes a member inherited through two bases was reported at. #/
+    var ambiguous_reported : map<int32, bool>
+    /# Set by the lookup of an extension method: a class the receiver extends declares it, in an extension written with `is`. #/
+    var ext_not_applying : bool
+    /# Set by the lookup of an extension method: the constraint of its extension the receiver's type does not meet, as the diagnostic says it; "" when none. #/
+    var ext_unmet : string
+    /# While a constant of a float type is folded again: that type, which its integer literals take (`10 / 4` is 2.5); -1 otherwise. #/
+    var float_literals : int32
+    /# The first message muted since it was last emptied: what a method a library carries as source met where it was made for a type. #/
+    var muted_first : string
+    /# Set by the making of a library's method for a type: why its body does not compile for it; "" when it does. #/
+    var library_refusal : string
+    /# The calls left unresolved because the library's method they name does not compile for their receiver's type: why. #/
+    var library_refusals : map<int32, string>
+    /# Why an instance of a generic class of a library does not compile, for the calls that name it. #/
+    var class_refusals : map<int32, string>
+    /# The first change of `self` by a method that is not `var` a muted check of a generic class met: its node, its code, its message. #/
+    var self_site : int32
+    var self_code : string
+    var self_message : string
+    /# The function a program starts with: `main`, or `kqc -e`. #/
+    var entry_name : string
+    var chosen_operator : map<int32, int32>
+    /# The variable each address operand (`&x`) is the address of. #/
+    var addressed : map<int32, int32>
+    /# For the operand a variant variable is read as, the type the variable is declared with (the typedef that names the variant): what `isfrom` tests. #/
+    var variant_declared : map<int32, int32>
+    /# The type of each field of a generic struct as it is written, its type parameters left open: what the symbol table shows. #/
+    var open_field_type : map<int32, int32>
+    /# The instances made of generic functions, in the order they are made, and for each the name the symbol table gives it (`add<T:int16>`). #/
+    var instance_order : array<int32>
+    var instance_label : map<int32, string>
+    /# The instances made of generic classes, in the order they are made. #/
+    var class_instances : array<int32>
+    /#
+    While the declarations of the unit are declared (`declaring`), an instance
+    of a generic class is declared only: its members are defined, then its
+    bodies analysed, when those of the unit are (`unfinished`: 1 before its
+    members are defined, 2 before its bodies are analysed).
+    #/
+    var declaring : bool
+    var unfinished : map<int32, int32>
+    var unfinished_order : array<int32>
+    /# The types each instance of a generic struct or class is made for, in the order of its type parameters. #/
+    var instance_bound : map<int32, array<int32>>
+    /# Where each resolved type is written: its type node. #/
+    var type_at : map<int32, int32>
+    /# The declaration each name of a type resolved to, by the name: what a language server goes to. #/
+    var type_name_ref : map<int32, int32>
+    /# The value each `new <type>(<value>)` operand puts on the heap, -1 for `new <type>`; none for a class. #/
+    var heap_values : map<int32, int32>
+    /# The arguments each `new Class(<arguments>)` operand gives the constructor it calls (`new_ctor` of its node). #/
+    var heap_arguments : map<int32, array<int32>>
+    /# For a `{ ... }` literal operand its checked pairs, three numbers each: the field declaration or the key node, the key operand (-1 for a field), the value operand. #/
+    var pairs : map<int32, array<int32>>
+    /# The declarations used without a name being resolved to them: the fields a path reaches. #/
+    var used_nodes : map<int32, bool>
+    /# The functions written twice in the unit, reported before the definition pass. #/
+    var written_twice : map<int32, bool>
+    /# Set when the expression being evaluated met such a construct. #/
+    var met_pending : bool
+    /# The table each of the unit's constants was declared in. #/
+    var decl_scope : map<int32, int32>
+    /# Whether the unit is a module. #/
+    var in_module : bool
+    /#
+    The errors reported so far, each counted: on an
+    error, the step in progress ends -- a caller compares the count before and
+    after (`failed_since`).
+    #/
+    var reported : int32
+
+    fn init(file : string, tree : kqtc.frontend.ast.Ast, var bag : kqtc.diag.diagnostic.DiagnosticBag) var {
+        self.file = file
+        self.tree = tree
+        self.types = kqtc.frontend.types.Types()
+        self.values = kqtc.frontend.types.Values()
+        self.symbols = kqtc.frontend.symbols.Symbols()
+        self.bag = bag
+        self.warnings = kqtc.diag.diagnostic.DiagnosticBag(1_000_000)
+        self.root_table = self.symbols.add_table(-1, -1)
+        self.import_root = self.tree.add(kqtc.frontend.ast.NodeKind.ROOT, -1, -1)
+        self.decl_type = {}
+        self.fn_return = {}
+        self.fn_ext_type = {}
+        self.decl_value = {}
+        self.external = {}
+        self.import_lib = {}
+        self.functions_defined_early = {}
+        self.defining_block = {}
+        self.import_record = {}
+        self.import_record_lib = {}
+        self.import_item = {}
+        self.overridden = {}
+        self.explicit_for = {}
+        self.import_qname = {}
+        self.fn_ids = {}
+        self.owned_table = {}
+        self.class_extends = {}
+        self.handled = {}
+        self.signal_of = {}
+        self.kqc_defs = {}
+        self.next_fn_id = 0
+        self.prim_types = {}
+        self.expr_ref = {}
+        self.member_ref = {}
+        self.expr_type = {}
+        self.expr_scope = {}
+        self.expr_slices = {}
+        self.pseudo_types = {}
+        self.cascade_types = {}
+        self.assign_override = -1
+        self.assigning = false
+        self.defining = []
+        self.bodies = []
+        self.uncovered_at = {}
+        self.body_fn = -1
+        self.returned_iterator = false
+        self.body_class = -1
+        self.expr_ctor = {}
+        self.body_owner = {}
+        self.loop_var = {}
+        self.loop_target = {}
+        self.catch_var = {}
+        self.catch_types = {}
+        self.expr_addr = {}
+        self.new_ctor = {}
+        self.last_member = -1
+        self.expr_fn = {}
+        self.expr_fnvar = {}
+        self.value_callee = {}
+        self.late_call = {}
+        self.module_array = {}
+        self.in_signature = false
+        self.taking_address = false
+        self.implicit_self = {}
+        self.receiver_field = {}
+        self.library_source = 0
+        self.lambda_failed = {}
+        self.next_lambda = 0
+        self.last_indexed = -1
+        self.chain_scope = {}
+        self.frozen_at = -1
+        self.frozen_value_at = -1
+        self.frozen_made = {}
+        self.receiver_frozen = false
+        self.alias_of = {}
+        self.body_pending = {}
+        self.body_table = {}
+        self.body_ready = {}
+        self.through_super = {}
+        self.called = {}
+        self.call_fn = {}
+        self.reply_method = {}
+        self.export_instances = {}
+        self.fmt_exprs = {}
+        self.fmt_texts = {}
+        self.fmt_types = {}
+        self.skipped_init = {}
+        self.checked_casts = {}
+        self.expr_method = {}
+        self.expr_call = {}
+        self.expr_path = {}
+        self.head_parts = {}
+        self.shape_type = {}
+        self.shape_only = false
+        self.signatures = {}
+        self.muted = 0
+        self.ahead = 0
+        self.report_next = false
+        self.local_decl = {}
+        self.moved = {}
+        self.same_object = {}
+        self.stored_at = {}
+        self.moved_with = {}
+        self.loop_depth = 0
+        self.loop_reads = []
+        self.loop_read_nodes = []
+        self.loop_assigns = []
+        self.loop_assign_nodes = []
+        self.tracking = false
+        self.field_class = -1
+        self.in_field_value = false
+        self.held_virtual = {}
+        self.deterministic = {}
+        self.deterministic_known = false
+        self.ext_implements = {}
+        self.derived_hash = {}
+        self.safe_scopes = {}
+        self.safe_values = {}
+        self.try_types = {}
+        self.try_gives = {}
+        self.try_give_nodes = {}
+        self.checked_typedefs = {}
+        self.case_context = -1
+        self.generic_case_literals = {}
+        self.case_hints = {}
+        self.case_hint_nodes = {}
+        self.lambda_expected = {}
+        self.lambda_scopes = {}
+        self.waiting_lambdas = {}
+        self.lambda_open_result = {}
+        self.coalesce_through = {}
+        self.archetypes = {}
+        self.ext_home = {}
+        self.relays = {}
+        self.holders_marked = {}
+        self.generic_sources = []
+        self.source_holder = {}
+        self.source_lines_before = {}
+        self.source_files = {}
+        self.source_packages = {}
+        self.generated_file = ""
+        self.multi_targets = {}
+        self.complete_matches = {}
+        self.narrowings = {}
+        self.if_tables = {}
+        self.narrow_rest = {}
+        self.branch_values = {}
+        self.match_types = {}
+        self.literal_types = {}
+        self.variant_compares = {}
+        self.case_of = {}
+        self.loop_sources = {}
+        self.loop_iterators = {}
+        self.loop_keys = {}
+        self.not_narrowed = {}
+        self.family_tests = {}
+        self.family_codes = {}
+        self.type_answers = {}
+        self.list_element = {}
+        self.id_counters = []
+        self.expr_class = {}
+        self.ext_instance = {}
+        self.generic_copies = {}
+        self.ext_receiver = {}
+        self.bound_param = {}
+        self.hidden_binding = {}
+        self.ext_var = {}
+        self.ext_counter = {}
+        self.id_owner = {}
+        self.library_extensions = []
+        self.ext_scope = {}
+        self.formatted_literal = {}
+        self.body_fallback = {}
+        self.library_functions = []
+        self.bodies_from = 0
+        self.bodies_to = -1
+        self.class_types_scoped = {}
+        self.classes_checked = {}
+        self.value_thunk = {}
+        self.thunks = {}
+        self.library_function_tables = []
+        self.instances = {}
+        self.refused = {}
+        self.missing_parent = {}
+        self.instance_of = {}
+        self.template_checked = -1
+        self.giver = -1
+        self.giver_archetypes = {}
+        self.giver_call = -1
+        self.giver_callee = ""
+        self.giver_param = -1
+        self.text_check = -1
+        self.text_archetypes = {}
+        self.text_keys = {}
+        self.text_site = -1
+        self.text_param = -1
+        self.instance_site = {}
+        self.exclusive_refused = -1
+        self.clone_crossing = {}
+        self.instance_table = {}
+        self.instance_call = {}
+        self.call_types = {}
+        self.body_return = -1
+        self.body_returns = false
+        self.cyclic = {}
+        self.const_state = {}
+        self.pending = {}
+        self.written_twice = {}
+        self.used_nodes = {}
+        self.addressed = {}
+        self.pairs = {}
+        self.heap_values = {}
+        self.type_at = {}
+        self.type_name_ref = {}
+        self.instance_bound = {}
+        self.instance_order = []
+        self.class_instances = []
+        self.declaring = false
+        self.unfinished = {}
+        self.unfinished_order = []
+        self.instance_label = {}
+        self.open_field_type = {}
+        self.variant_declared = {}
+        self.heap_arguments = {}
+        self.notes = {}
+        self.operator_note = ""
+        self.ambiguous_operator = ""
+        self.last_operator = -1
+        self.negated_operator = false
+        self.chosen_negated = {}
+        self.invalid_message = ""
+        self.tuple_compare_type = {}
+        self.ternary_type = {}
+        self.ternary_branches = {}
+        self.literal_matches = {}
+        self.literal_match_of = {}
+        self.in_list_type = {}
+        self.range_node = {}
+        self.module_alias = {}
+        self.qualified_done = {}
+        self.qualified_refused = {}
+        self.ext_choosing = false
+        self.ext_qualifier = ""
+        self.ext_receiver_type = -1
+        self.unit_libraries = {}
+        self.variant_casts = {}
+        self.enum_casts = {}
+        self.identity_casts = {}
+        self.key_text_casts = {}
+        self.enum_text_casts = {}
+        self.text_operators = {}
+        self.text_classes = {}
+        self.composite_texts = {}
+        self.indexer_writes = {}
+        self.bound_literal = {}
+        self.string_bounds = {}
+        self.ambiguous_reported = {}
+        self.ext_not_applying = false
+        self.ext_unmet = ""
+        self.muted_first = ""
+        self.float_literals = -1
+        self.library_refusal = ""
+        self.library_refusals = {}
+        self.class_refusals = {}
+        self.self_site = -1
+        self.self_code = ""
+        self.self_message = ""
+        self.entry_name = "main"
+        self.chosen_operator = {}
+        self.met_pending = false
+        self.decl_scope = {}
+        self.in_module = false
+        self.reported = 0
+    }
+
+    /# Whether an error was reported since the count was `mark`. #/
+    fn failed_since(mark : int32) -> bool {
+        return self.reported > mark
+    }
+
+    /# The name of a declaration node (`Ast.name_of`). #/
+    /# Whether a library declares a generic function `name`: one the analysis does not know yet. #/
+    fn generic_function(name : string) -> bool {
+        for var source in self.generic_sources {
+            if source.contains("fn " + name + "<") {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn name_of(n : int32) -> string {
+        var name : string = self.tree.name_of(n)
+        if name.len() == 0 and self.tree.kinds[n] == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+            // A constructor is the function `init` of its class.
+            return "init"
+        }
+        return name
+    }
+
+    /# The entry of `n` in `annotations` (a type, a value), -1 when it has none. #/
+    fn type_in(annotations : map<int32, int32>, n : int32) -> int32 {
+        if n in annotations {
+            return annotations[n]
+        }
+        return -1
+    }
+
+    /# Report an error at the position of the node `n`; while `muted`, it is counted and not kept. #/
+    fn error(n : int32, code : string, message : string) var {
+        self.reported = self.reported + 1
+        if self.muted > 0 and not self.report_next {
+            if self.muted_first.len() == 0 {
+                self.muted_first = message
+            }
+            if self.self_site < 0 and self.text_check >= 0 and message.contains("non-var method") and self.body_class >= 0 and self.type_in(self.instance_of, self.body_class) == self.text_check {
+                // A change of `self` depends on no type parameter: it is the class's own error.
+                self.self_site = n
+                self.self_code = code
+                self.self_message = message
+            }
+            return
+        }
+        self.report_next = false
+        _ = kqtc.diag.diagnostic.report(self.bag, code, kqtc.diag.span.Span(self.file, self.tree.lines[n], self.tree.columns[n], 1), message)
+    }
+
+    /#
+    Report like `error`, with a "did you mean" for the name of `candidates` nearest
+    `name` (`kqtc.diag.suggest`): a misspelt identifier, member or module.
+    #/
+    fn error_near(n : int32, code : string, message : string, name : string, candidates : array<string>) var {
+        var before : int32 = self.bag.items.len()
+        self.error(n, code, message)
+        if self.bag.items.len() > before {
+            var near : string = kqtc.diag.suggest.closest(name, kqtc.frontend.sema.plain_names(candidates))
+            if near != "" {
+                var d : kqtc.diag.diagnostic.Diagnostic = self.bag.items[self.bag.items.len() - 1]
+                d.set_suggestion("did you mean `" + near + "`?")
+            }
+        }
+    }
+
+    /# A note at the node `n` on the error just reported (`before` the size of the bag before it): what it refers to. #/
+    fn note_last(before : int32, n : int32, message : string) var {
+        if n < 0 or self.bag.items.len() <= before {
+            return
+        }
+        var d : kqtc.diag.diagnostic.Diagnostic = self.bag.items[self.bag.items.len() - 1]
+        d.add_note(kqtc.diag.span.Span(self.file, self.tree.lines[n], self.tree.columns[n], 1), message)
+    }
+
+    /# Warn at the position of the node `n`, once for a position and a message; not while `muted`. #/
+    fn warn(n : int32, code : string, message : string) var {
+        if self.muted > 0 {
+            return
+        }
+        _ = self.warnings.add(kqtc.diag.diagnostic.warning(code, kqtc.diag.span.Span(self.file, self.tree.lines[n], self.tree.columns[n], 1), message))
+    }
+
+    /# Report an error at a position (0:0 for none). #/
+    fn error_at(line : int32, column : int32, code : string, message : string) var {
+        self.reported = self.reported + 1
+        _ = kqtc.diag.diagnostic.report(self.bag, code, kqtc.diag.span.Span(self.file, line, column, 1), message)
+    }
+
+    /#
+    Declare `name` as the declaration `n` in the table `t`.
+    A name already a symbol of `t` is an error that ends the declaration:
+    false, the symbol left as it was -- or, when `silent`,
+    nothing is declared and no error reported.
+    #/
+    fn declare(t : int32, name : string, n : int32, silent : bool) var -> bool {
+        var held : int32 = self.symbols.lookup(t, name, false, false)
+        if held >= 0 and self.symbols.e_kind[held] == kqtc.frontend.symbols.SYM_NODE {
+            var by : int32 = self.symbols.e_ref[held]
+            if self.tree.kinds[by] == kqtc.frontend.ast.NodeKind.MODULE_DECL and by in self.external and not self.tree.flag(by, kqtc.frontend.ast.Attr.VISIBLE) {
+                // A module a library brought and the unit did not import names nothing
+                // for the unit: its own declaration takes the name.
+                self.symbols.hide(t, name)
+            }
+        }
+        if self.symbols.lookup(t, name, false, false) >= 0 {
+            if not silent {
+                self.error(n, kqtc.frontend.sema.ALREADY_DEFINED, "Identifier '" + name + "' is already defined")
+            }
+            return false
+        }
+        _ = self.symbols.put(t, name, kqtc.frontend.symbols.SYM_NODE, n)
+        return true
+    }
+
+    /# The declaration node `name` names in `t`, or -1 (`get`, a function table is not a node). #/
+    fn node_named(t : int32, name : string, navigate : bool) -> int32 {
+        var e : int32 = self.symbols.lookup(t, name, navigate, true)
+        if e < 0 or self.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_NODE {
+            return -1
+        }
+        return self.symbols.e_ref[e]
+    }
+
+    /# A new child table of `t` for the scope `n`. #/
+    fn child_table(t : int32, n : int32) var -> int32 {
+        return self.symbols.add_child_table(t, n, false)
+    }
+
+    /# A table for the block `context` of the statement `n` (`then`, `else`, `catch #0`...), under `t`. #/
+    fn block_table(t : int32, n : int32, context : string) var -> int32 {
+        var made : int32 = self.symbols.add_child_table(t, n, false)
+        self.symbols.t_context[made] = context
+        return made
+    }
+
+    /# The id the next function gets. #/
+    fn new_fn_id() var -> int32 {
+        var id : int32 = self.next_fn_id
+        self.next_fn_id = id + 1
+        return id
+    }
+
+    /# The functions of the function table `f` a listing shows: not those a library carries as source, which no record of the library describes. #/
+    fn listed_functions(f : int32) -> array<int32> {
+        var out : array<int32> = []
+        for var n in self.symbols.functions(f) {
+            // A method instantiated from a library's extension is a function of the unit.
+            if not self.id_owner.contains(n) or n in self.ext_receiver {
+                out.append(n)
+            }
+        }
+        return out
+    }
+
+    /# Whether the declaration `n` of a table is one a listing shows: not a generic class a library carries as source, which is what its instances are made from. #/
+    fn listed_node(n : int32) -> bool {
+        return not (self.tree.kinds[n] == kqtc.frontend.ast.NodeKind.CLASS_DECL and n in self.id_owner)
+    }
+
+    /# How many of the extensions that share the extension table `x` a listing counts: not the templates a library carries as source. #/
+    fn listed_extensions(x : int32) -> int32 {
+        var count : int32 = 0
+        for var decl in self.symbols.x_decls[x] {
+            if not self.id_owner.contains(decl) {
+                count = count + 1
+            }
+        }
+        return count
+    }
+
+    /# A counter of function ids of its own: each library numbers the functions it brings (one counter per import). #/
+    fn new_id_counter() var -> int32 {
+        self.id_counters.append(0)
+        return self.id_counters.len() - 1
+    }
+
+    /# The id the function `n` gets: the next of the library it comes from, of the unit otherwise. #/
+    fn fn_id_for(n : int32) var -> int32 {
+        if not self.id_owner.contains(n) {
+            return self.new_fn_id()
+        }
+        var c : int32 = self.id_owner[n]
+        var id : int32 = self.id_counters[c]
+        self.id_counters[c] = id + 1
+        return id
+    }
+}
+
+/# Diagnostic codes of the semantic analysis. #/
+export const ALREADY_DEFINED : string = "KQC-E201"
+export const NOT_A_FUNCTION : string = "KQC-E202"
+export const PARENT_UNDEFINED : string = "KQC-E203"
+export const NOT_DEFINED : string = "KQC-E204"
+export const MODULE_NOT_IMPORTED : string = "KQC-E205"
+/# A module named by its own name in a file that imports it under an alias. #/
+export const NAME_UNDER_ALIAS : string = "KQC-E316"
+export const QUALIFIER_MISSING : string = "KQC-E206"
+
+/#
+Enter the analysis of a generic a library carries as source: its names reach the
+root library last, as where it is written.
+#/
+export fn enter_library_source(var s : Sema) {
+    s.library_source = s.library_source + 1
+    if s.library_source == 1 {
+        var m : int32 = s.node_named(s.root_table, kqtc.names.root_library(), false)
+        if m >= 0 and s.tree.kinds[m] == kqtc.frontend.ast.NodeKind.MODULE_DECL and m in s.owned_table {
+            s.symbols.library_root = s.owned_table[m]
+        }
+    }
+}
+
+/# Leave the analysis of a generic a library carries as source. #/
+export fn exit_library_source(var s : Sema) {
+    s.library_source = s.library_source - 1
+    if s.library_source == 0 {
+        s.symbols.library_root = -1
+    }
+}
+
+/#
+The names of `names` a program can write: an internal name -- a generic instance
+(`Box<int32>`), a mangled or synthetic one (`__tmp`, `a$b`, `f#2`) -- is no
+suggestion for a misspelt identifier.
+#/
+export fn plain_names(names : array<string>) -> array<string> {
+    var out : array<string> = []
+    for var name in names {
+        if name == "" or name.starts_with("__") {
+            continue
+        }
+        if name.contains("<") or name.contains(".") or name.contains("$") or name.contains("#") or name.contains(" ") or name.contains("@") {
+            continue
+        }
+        out.append(name)
+    }
+    return out
+}

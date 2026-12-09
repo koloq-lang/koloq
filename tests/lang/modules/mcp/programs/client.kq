@@ -1,0 +1,155 @@
+/*
+Test for mcp.Client against servers started as child processes: this same program,
+started again with a mode. `serve`: an mcp.Server (both revisions); `legacy`: a server
+of 2025-11-25 only, which answers server/discover with "Method not found" and pings the
+client; `silent`: a server of 2025-11-25 that does not answer server/discover at all (the
+probe times out). The client connects, lists the tools, calls them directly and through
+ai.run_tools, and closes.
+*/
+
+program test_mcp_client
+
+import io
+import os
+import ai
+import ai.schema
+import ai.testing
+import encoding.json
+import encoding.jsonrpc
+import process
+import mcp
+
+class AddTool extends ai.ToolBase {
+    fn init() {
+        super.init("add", "Adds two integers.", ai.schema.object().field("a", ai.schema.integer()).field("b", ai.schema.integer()))
+    }
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        val sum : int64 = args.get("a").as_int() + args.get("b").as_int()
+        return ai.ToolResult.text(sum.to_string())
+    }
+}
+
+class EchoTool extends ai.ToolBase {
+    fn init() {
+        super.init("echo", "Echoes its text.", ai.schema.object().field("text", ai.schema.text()))
+    }
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        val t : string = args.get("text").as_string()
+        if t == "fail" {
+            return ai.ToolResult.error("asked to fail")
+        }
+        return ai.ToolResult.text("echo: " + t)
+    }
+}
+
+// A server of 2025-11-25 only, written by hand: what an older server answers.
+fn legacy_server(answer_discover : bool) {
+    while true {
+        val line : string = io.read_line()
+        if line.len() == 0 {
+            return
+        }
+        val m : encoding.jsonrpc.Message = encoding.jsonrpc.parse(line)
+        if not m.is_request() {
+            continue
+        }
+        val method : string = m.method()
+        if method == "server/discover" {
+            if answer_discover {
+                io.println(encoding.jsonrpc.stringify(encoding.jsonrpc.error(m.id(), encoding.jsonrpc.METHOD_NOT_FOUND, "Method not found")))
+                io.flush()
+            }
+            continue
+        }
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        if method == "initialize" {
+            r = encoding.json.parse("{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"old-server\",\"version\":\"9.9\"}}}}")
+        } else if method == "tools/list" {
+            // First a ping of the client, which must answer it.
+            io.println("{{\"jsonrpc\":\"2.0\",\"id\":\"srv-1\",\"method\":\"ping\"}}")
+            io.flush()
+            _ = io.read_line()
+            r = encoding.json.parse("{{\"tools\":[{{\"name\":\"shout\",\"description\":\"Upper case.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"text\":{{\"type\":\"string\",\"minLength\":1}}}},\"required\":[\"text\"]}}}}]}}")
+        } else if method == "tools/call" {
+            r = encoding.json.parse("{{\"content\":[{{\"type\":\"text\",\"text\":\"" + m.params().get("arguments").get("text").as_string().upper() + "\"}}]}}")
+        }
+        io.println(encoding.jsonrpc.stringify(encoding.jsonrpc.response(m.id(), r)))
+        io.flush()
+    }
+}
+
+fn start(mode : string) -> process.Command {
+    var c : process.Command = process.Command.create(os.get_env_or("KOLOQ_TEST_NVM", "kqvm")).arg(os.args()[0]).arg(mode)
+    return c
+}
+
+fn show_tools(tools : array<ai.Tool>) {
+    for var t in tools {
+        io.println("  tool " + t.name() + ": " + t.description() + " " + encoding.json.stringify(t.input_schema().to_json()))
+    }
+}
+
+fn main() -> int32 {
+    val args : array<string> = os.args()
+    if args.len() > 1 {
+        if args[1] == "serve" {
+            var server : mcp.Server = mcp.Server("calc", "0.1.0", instructions="Sums and echoes.")
+            server.add_tool(AddTool())
+            server.add_tool(EchoTool())
+            server.serve()
+        } else if args[1] == "legacy" {
+            legacy_server(true)
+        } else if args[1] == "silent" {
+            legacy_server(false)
+        }
+        return 0
+    }
+
+    io.println("== a server of both revisions")
+    var c : mcp.Client = mcp.Client.connect_stdio(start("serve"))
+    io.println("revision " + c.protocol_version() + ", server " + c.server_name() + " " + c.server_version() + ", instructions: " + c.instructions())
+    var tools : array<ai.Tool> = c.tools()
+    show_tools(tools)
+    var a : encoding.json.JsonValue = encoding.json.parse("{{\"a\":20,\"b\":22}}")
+    io.println("add: " + c.call_tool("add", a).content())
+    val failed : ai.ToolResult = c.call_tool("echo", encoding.json.parse("{{\"text\":\"fail\"}}"))
+    io.println("echo fail: " + failed.content() + " error={failed.is_error()}")
+    val bad : ai.ToolResult = c.call_tool("add", encoding.json.parse("{{\"a\":1}}"))
+    io.println("add, b missing: " + bad.content() + " error={bad.is_error()}")
+    try {
+        _ = c.call_tool("nope", encoding.json.json_object())
+    } catch (e : mcp.McpException) {
+        io.println("unknown tool: {e.code()} " + e.message)
+    }
+
+    // The remote tools in a tool loop.
+    var box : ai.Toolbox = ai.Toolbox()
+    box.add_all(tools)
+    var mock : ai.testing.MockModel = ai.testing.MockModel()
+    mock.add_tool_call("echo", encoding.json.parse("{{\"text\":\"café €\"}}"))
+    mock.add_text("done")
+    var model : ai.Model = mock
+    var chat : ai.Chat = ai.Chat()
+    chat.user("Echo something.")
+    io.println("run_tools: " + ai.run_tools(model, chat, box).text())
+    val tr : ai.ToolResult = chat.messages()[2].blocks()[0].result()
+    io.println("  the tool's result: " + tr.content())
+    c.close()
+    c.close()
+
+    io.println("== a server of 2025-11-25")
+    var old : mcp.Client = mcp.Client.connect_stdio(start("legacy"))
+    io.println("revision " + old.protocol_version() + ", server " + old.server_name() + " " + old.server_version())
+    var old_tools : array<ai.Tool> = old.tools()
+    show_tools(old_tools)
+    io.println("shout: " + old.call_tool("shout", encoding.json.parse("{{\"text\":\"quiet\"}}")).content())
+    io.println("schema check: [" + old_tools[0].input_schema().validate(encoding.json.json_object()) + "]")
+    old.close()
+
+    io.println("== a server that does not answer server/discover")
+    var silent : mcp.Client = mcp.Client.connect_stdio(start("silent"), probe_timeout_ms=500)
+    io.println("revision " + silent.protocol_version() + ", server " + silent.server_name())
+    io.println("shout: " + silent.call_tool("shout", encoding.json.parse("{{\"text\":\"late\"}}")).content())
+    silent.close()
+    return 0
+}

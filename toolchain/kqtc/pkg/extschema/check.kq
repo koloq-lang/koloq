@@ -1,0 +1,1537 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.pkg.extschema: a package's files checked against the configuration schemas that apply to
+// it (koloq spec 2.19 rules 4 to 7) -- the tables nobody knows, then in each described
+// table its keys, their types, values and bounds, `required`, `with`, `without`, `one-of`.
+module kqtc.pkg.extschema
+
+import fs
+import kqtc.names
+import io.file
+import crypto
+import regex
+import semver
+import encoding.codecs
+import encoding.toml
+import kqtc.pkg.errors
+import kqtc.pkg.util
+import time
+
+/# The top-level tables `koloq` knows in a manifest (spec 2.1 rule 2). #/
+export fn manifest_tables() -> array<string> {
+    return ["package", "dependencies", "test-dependencies", "tool-dependencies", "toolchain", "resolution",
+        "features", "profile", "build", "compile", "link", "patch", "native", "assets", "resources", "runtime",
+        "env", "indexes", "policy", "workspace"]
+}
+
+/#
+The configuration schemas the standard library at `std_lib` ships: its `policy/*.schema.toml`,
+each read; none when there is no such directory. @param std_lib The standard library. @returns The schemas, by name.
+#/
+export fn shipped(std_lib : string) -> array<Schema> {
+    var out : array<Schema> = []
+    var dir : string = kqtc.pkg.util.join(std_lib, "policy")
+    if std_lib.len() == 0 or not fs.is_dir(dir) {
+        return out
+    }
+    var files : array<string> = []
+    for var f in fs.list_dir(dir) {
+        if f.ends_with(".schema.toml") {
+            files.append(f)
+        }
+    }
+    for var f in kqtc.pkg.util.sorted_strings(files) {
+        var path : string = kqtc.pkg.util.join(dir, f)
+        var checksum : string = "sha256:" + encoding.codecs.hex_encode(crypto.sha256(io.file.read_bytes(path)))
+        out.append(read_schema(path, checksum))
+    }
+    resolve(out)
+    return out
+}
+
+fn _resolve_fail(file : string, line : int32, detail : string) {
+    kqtc.pkg.errors.cli_error("{file}:{line}: {detail}", "")
+}
+
+// A type list as a schema writes it: `"int"`, or `["size", "int"]`.
+fn _types_text(types : array<string>) -> string {
+    if types.len() == 1 {
+        return "\"{types[0]}\""
+    }
+    var quoted : array<string> = []
+    for var t in types {
+        quoted.append("\"{t}\"")
+    }
+    return "[" + quoted.join(", ") + "]"
+}
+
+// A bound's magnitude, to compare two bounds of a key; -1 when it is not a number, a duration
+// or a size (`key:<name>`, `package-version`): such bounds are compared as texts.
+fn _bound_magnitude(key : KeySpec, text : string) -> float64 {
+    if _full("-?[0-9]+(\\.[0-9]+)?", text) {
+        return text.parse_float64()
+    }
+    for var ty in ["duration", "size", "rate"] {
+        if key.types.contains(ty) {
+            val m : float64 = _magnitude(ty, text)
+            if m >= 0.0 {
+                return m
+            }
+        }
+    }
+    return -1.0
+}
+
+// Whether the bound `ext` keeps the base's `base` or tightens it: higher for a lower bound
+// (`lower`), lower for an upper one.
+fn _bound_kept(key : KeySpec, base : string, ext : string, lower : bool) -> bool {
+    if base.len() == 0 or base == ext {
+        return true
+    }
+    if ext.len() == 0 {
+        return false
+    }
+    val b : float64 = _bound_magnitude(key, base)
+    val e : float64 = _bound_magnitude(key, ext)
+    if b < 0.0 or e < 0.0 {
+        return false
+    }
+    if lower {
+        return e >= b
+    }
+    return e <= b
+}
+
+// The key `ext` of an extension, which describes again the base's key `base` of `[path]`: what it
+// does not write comes from the base; what it writes may add or tighten, never relax (spec 2.19,
+// form 3 bis 3.3). @returns Whether it tightens a check of the base.
+fn _merge_key(file : string, path : string, base_name : string, base : KeySpec, var ext : KeySpec) -> bool {
+    val head : string = "{ext.name} in [{path}]"
+    var tightens : bool = false
+    if ext.written.contains("default") and ext.default_value != base.default_value {
+        _resolve_fail(file, ext.line, "{head} changes {base_name}'s default (\"{base.default_value}\"): an extension keeps the defaults of its base")
+    }
+    if ext.written.contains("about") and ext.about != base.about {
+        _resolve_fail(file, ext.line, "{head} changes {base_name}'s about: an extension keeps the about of its base")
+    }
+    if ext.written.contains("type") {
+        for var t in ext.types {
+            if not base.types.contains(t) {
+                _resolve_fail(file, ext.line, "{head} relaxes {base_name}: type {_types_text(ext.types)} is wider than {_types_text(base.types)}")
+            }
+        }
+        tightens = tightens or ext.types.len() < base.types.len()
+    } else {
+        ext.types = base.types
+    }
+    if ext.written.contains("items") {
+        if base.items.len() > 0 and ext.items != base.items {
+            _resolve_fail(file, ext.line, "{head} relaxes {base_name}: items \"{ext.items}\" is not \"{base.items}\"")
+        }
+    } else {
+        ext.items = base.items
+    }
+    if ext.written.contains("values") {
+        for var v in ext.values {
+            if base.values.len() > 0 and not base.values.contains(v) {
+                var quoted : array<string> = []
+                for var b in base.values {
+                    quoted.append("\"{b}\"")
+                }
+                _resolve_fail(file, ext.line, "{head} relaxes {base_name}: \"{v}\" is not among {base_name}'s values ({quoted.join(", ")})")
+            }
+        }
+        tightens = tightens or base.values.len() == 0 or ext.values.len() < base.values.len()
+    } else {
+        ext.values = base.values
+    }
+    for var bound in ["min", "max", "above"] {
+        var b : string = base.min
+        var e : string = ext.min
+        if bound == "max" {
+            b = base.max
+            e = ext.max
+        } else if bound == "above" {
+            b = base.above
+            e = ext.above
+        }
+        if not ext.written.contains(bound) {
+            e = b
+        } else if not _bound_kept(ext, b, e, bound != "max") {
+            var side : string = "below"
+            if bound == "max" {
+                side = "above"
+            }
+            _resolve_fail(file, ext.line, "{head} relaxes {base_name}: {bound} {e} is {side} {base_name}'s {b}")
+        } else if e != b {
+            tightens = true
+        }
+        if bound == "min" {
+            ext.min = e
+        } else if bound == "max" {
+            ext.max = e
+        } else {
+            ext.above = e
+        }
+    }
+    if ext.written.contains("required") {
+        if base.is_required and not ext.is_required {
+            _resolve_fail(file, ext.line, "{head} relaxes {base_name}: it is required there")
+        }
+        tightens = tightens or (ext.is_required and not base.is_required)
+    } else {
+        ext.is_required = base.is_required
+    }
+    if ext.written.contains("pattern") {
+        if base.pattern.len() > 0 and ext.pattern != base.pattern {
+            _resolve_fail(file, ext.line, "{head} changes {base_name}'s pattern: a pattern is added where {base_name} has none, never replaced")
+        }
+        tightens = tightens or base.pattern.len() == 0
+    } else {
+        ext.pattern = base.pattern
+    }
+    if ext.written.contains("renamed") or base.renamed.len() > 0 {
+        if ext.renamed != base.renamed {
+            _resolve_fail(file, ext.line, "{head} changes {base_name}'s renamed: an extension keeps the old names of its base")
+        }
+        ext.example = base.example
+    }
+    ext.default_value = base.default_value
+    ext.about = base.about
+    if not ext.written.contains("rule") {
+        ext.rule = base.rule
+    }
+    if not ext.written.contains("message") {
+        ext.message = base.message
+    }
+    if not ext.written.contains("typed-by") {
+        ext.typed_by = base.typed_by
+    }
+    if not ext.written.contains("family") {
+        ext.family = base.family
+    }
+    ext.owner = base_name
+    ext.of_base = true
+    ext.tightened = tightens or ext.conditions.len() > 0 or ext.without.len() > 0
+    return ext.tightened
+}
+
+/#
+The extensions of `schemas` resolved (form 3 bis): a schema that extends a base (`extends`) gets,
+for each table it writes on the base's path, the base's keys with its own, a key of the base it
+describes again checked by the rule (add, tighten, never relax); a schema that does not extend
+the base may not describe a base's table.
+@param schemas  The schemas read; their tables are completed in place.
+@throws CliException  A rule broken: the schema, the line and why.
+#/
+export fn resolve(var schemas : array<Schema>) {
+    var names : array<string> = []
+    for var s in schemas {
+        names.append(s.name)
+    }
+    var i : int32 = 0
+    while i < schemas.len() {
+        var s : Schema = schemas[i]
+        i = i + 1
+        if s.extends_name.len() == 0 {
+            if s.is_base {
+                continue
+            }
+            for var t in s.tables {
+                for var b in schemas {
+                    if b.is_base and b.name != s.name {
+                        for var bt in b.tables {
+                            if bt.file == t.file and bt.path() == t.path() {
+                                _resolve_fail(s.file, t.line, "[{t.path()}] is {b.name}'s: write extends = \"{b.name}\" at the top of the file to add to it")
+                            }
+                        }
+                    }
+                }
+                if t.about.len() == 0 {
+                    _resolve_fail(s.file, t.line, "a [[table]] needs file, path, about and its [[table.key]]")
+                }
+            }
+            continue
+        }
+        var at : int32 = names.index_of(s.extends_name)
+        var bases : array<string> = []
+        for var b in schemas {
+            if b.is_base {
+                bases.append(b.name)
+            }
+        }
+        if at < 0 {
+            _resolve_fail(s.file, s.extends_line, "extends names \"{s.extends_name}\", which is no schema of the standard library ({bases.join(", ")})")
+        }
+        var base : Schema = schemas[at]
+        if base.extends_name.len() > 0 {
+            _resolve_fail(s.file, s.extends_line, "extends names \"{base.name}\", which itself extends \"{base.extends_name}\": one level only")
+        }
+        if not base.is_base {
+            _resolve_fail(s.file, s.extends_line, "extends names \"{base.name}\", which has [applies]: only a base schema is extended")
+        }
+        for var t in s.tables {
+            var b_at : int32 = -1
+            var j : int32 = 0
+            while j < base.tables.len() {
+                if base.tables[j].file == t.file and base.tables[j].path() == t.path() {
+                    b_at = j
+                }
+                j = j + 1
+            }
+            if b_at < 0 {
+                if t.about.len() == 0 {
+                    _resolve_fail(s.file, t.line, "a [[table]] needs file, path, about and its [[table.key]]")
+                }
+                for var k in t.keys {
+                    _complete_key(s.file, k)
+                }
+                continue
+            }
+            var bt : TableSpec = base.tables[b_at]
+            t.on_base = true
+            t.base_keys = bt.keys
+            if t.about.len() == 0 {
+                t.about = bt.about
+            }
+            if t.rule.len() == 0 {
+                t.rule = bt.rule
+            }
+            if t.names_keys.len() == 0 {
+                t.names_keys = bt.names_keys
+                t.names_types = bt.names_types
+                t.names_patterns = bt.names_patterns
+            }
+            var merged : array<KeySpec> = []
+            for var bk in bt.keys {
+                var k_at : int32 = t.key_index(bk.name)
+                if k_at < 0 {
+                    merged.append(bk)
+                } else {
+                    var k : KeySpec = t.keys[k_at]
+                    _ = _merge_key(s.file, t.path(), base.name, bk, k)
+                    merged.append(k)
+                }
+            }
+            for var k in t.keys {
+                if bt.key_index(k.name) < 0 {
+                    _complete_key(s.file, k)
+                    merged.append(k)
+                }
+            }
+            t.keys = merged
+        }
+    }
+}
+
+// A key that is not the base's, in a schema that extends one: written whole.
+fn _complete_key(file : string, k : KeySpec) {
+    if k.renamed.len() > 0 {
+        return
+    }
+    if k.types.len() == 0 or k.about.len() == 0 {
+        _resolve_fail(file, k.line, "a [[table.key]] needs name, type and about")
+    }
+    if k.types.contains("array") and k.items.len() == 0 {
+        _resolve_fail(file, k.line, "the key {k.name} is an array: items gives the type of its elements")
+    }
+    if k.types.contains("enum") and k.values.len() == 0 {
+        _resolve_fail(file, k.line, "the key {k.name} is an enum: values lists what it may be")
+    }
+}
+
+/# What a check found: an error (the build stops) or a warning. #/
+export class Finding {
+    var file : string
+    var line : int32
+    var detail : string
+    var error : bool
+    /# It comes from the code facts (`for`, `reference`): found after compiling. #/
+    var from_facts : bool
+
+    fn init(file : string, line : int32, detail : string, error : bool) var {
+        self.file = file
+        self.line = line
+        self.detail = detail
+        self.error = error
+        self.from_facts = false
+    }
+
+    /# Its line, as koloq writes it: `error: koloq.toml:12: <detail>`. #/
+    fn text() -> string {
+        var head : string = "error"
+        if not self.error {
+            head = "warning"
+        }
+        if self.line > 0 {
+            return "{head}: {self.file}:{self.line}: {self.detail}"
+        }
+        return "{head}: {self.file}: {self.detail}"
+    }
+}
+
+/#
+The schemas that apply to the package whose manifest is `manifest` (spec 2.19 rule 4): one of its
+`[applies] tables` is a top-level table of the manifest, or it imports one of its `modules`; a
+schema whose `alone` tables only are written applies to them alone (`alone_only`).
+@param schemas   The schemas shipped.
+@param manifest  The manifest, parsed.
+@param imports   The modules the package's sources import.
+@param dir       The package's directory: a `[[file]]` of `[applies] files` present there applies the schema to it alone.
+@param has_runtime  The package has a runtime directory: the base schemas (no `[applies]`) apply to it, always.
+@returns         Those that apply, the base schemas last.
+#/
+export fn applying(schemas : array<Schema>, manifest : encoding.toml.TomlValue, imports : array<string>, dir : string, has_runtime : bool = false) -> array<Schema> {
+    var out : array<Schema> = []
+    for var s in schemas {
+        if s.is_base {
+            continue
+        }
+        var applies : bool = false
+        for var t in s.applies_tables {
+            if manifest.has(t) {
+                applies = true
+            }
+        }
+        for var m in s.applies_modules {
+            for var i in imports {
+                if i == m or i.starts_with(m + ".") {
+                    applies = true
+                }
+            }
+        }
+        if applies {
+            out.append(s)
+            continue
+        }
+        var alone : array<string> = []
+        for var t in s.alone {
+            if manifest.has(t) {
+                alone.append(t)
+            }
+        }
+        var files : array<string> = []
+        for var spec in s.files {
+            if s.applies_files.contains(spec.kind) and dir.len() > 0 and fs.is_file(kqtc.pkg.util.join(dir, spec.path)) {
+                files.append(spec.kind)
+            }
+        }
+        if alone.len() > 0 or files.len() > 0 {
+            var part : Schema = Schema()
+            part.name = s.name
+            part.file = s.file
+            part.checksum = s.checksum
+            part.alone_only = true
+            for var spec in s.files {
+                if files.contains(spec.kind) {
+                    part.files.append(spec)
+                }
+            }
+            for var t in s.tables {
+                if (t.file == "manifest" and alone.contains(t.segments[0])) or files.contains(t.file) {
+                    part.tables.append(t)
+                }
+            }
+            out.append(part)
+        }
+    }
+    // The base schemas last: an extension's tables on a base's path, which hold the base's keys
+    // with its own, are found first.
+    if has_runtime {
+        for var s in schemas {
+            if s.is_base {
+                out.append(s)
+            }
+        }
+    }
+    return out
+}
+
+class _Walk {
+    var file : string
+    var kind : string
+    var schemas : array<Schema>
+    var findings : array<Finding>
+    // After compiling: the code facts, and only what they find is reported.
+    var facts : CodeFacts
+    var has_facts : bool
+    // The manifest (for `published-as`), the descriptor's class ("" outside a descriptor).
+    var manifest : encoding.toml.TomlValue
+    var actor_class : string
+    // `one-name-per-class`: `<table path>\t<key>\t<class>` of each class already named.
+    var named : array<string>
+    // Only a base schema applies to the file: an unknown table or key is a warning, not an error.
+    var lenient : bool
+
+    fn init(file : string, kind : string, schemas : array<Schema>) var {
+        self.file = file
+        self.kind = kind
+        self.schemas = schemas
+        self.findings = []
+        self.facts = CodeFacts()
+        self.has_facts = false
+        self.manifest = encoding.toml.toml_table()
+        self.actor_class = ""
+        self.named = []
+        self.lenient = false
+    }
+
+    // A table or a key no schema describes: a warning under a base schema alone, else an error.
+    fn unknown(line : int32, detail : string) var {
+        if self.lenient {
+            self.warning(line, detail)
+        } else {
+            self.error(line, detail)
+        }
+    }
+
+    fn error(line : int32, detail : string) var {
+        self.findings.append(Finding(self.file, line, detail, true))
+    }
+
+    fn warning(line : int32, detail : string) var {
+        self.findings.append(Finding(self.file, line, detail, false))
+    }
+
+    fn fact_error(line : int32, detail : string) var {
+        var f : Finding = Finding(self.file, line, detail, true)
+        f.from_facts = true
+        self.findings.append(f)
+    }
+}
+
+// A segment of a schema's path matches a segment of the file: the same text, or any for `<…>`.
+fn _segment_matches(spec : string, actual : string) -> bool {
+    return spec == actual or (spec.starts_with("<") and spec.ends_with(">"))
+}
+
+fn _path_matches(spec : array<string>, actual : array<string>) -> bool {
+    if spec.len() != actual.len() {
+        return false
+    }
+    var i : int32 = 0
+    while i < spec.len() {
+        if not _segment_matches(spec[i], actual[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn _prefix_matches(spec : array<string>, actual : array<string>) -> bool {
+    if spec.len() <= actual.len() {
+        return false
+    }
+    var i : int32 = 0
+    while i < actual.len() {
+        if not _segment_matches(spec[i], actual[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// The table of `schemas` that describes `path` in a file of `kind`, and the schema's name.
+fn _find(schemas : array<Schema>, kind : string, path : array<string>, var owner : array<string>) -> array<TableSpec> {
+    for var s in schemas {
+        for var t in s.tables {
+            if t.file == kind and _path_matches(t.segments, path) {
+                owner.append(s.name)
+                return [t]
+            }
+        }
+    }
+    return []
+}
+
+fn _leads_somewhere(schemas : array<Schema>, kind : string, path : array<string>) -> bool {
+    for var s in schemas {
+        for var t in s.tables {
+            if t.file == kind and _prefix_matches(t.segments, path) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn _shown(path : array<string>) -> string {
+    var parts : array<string> = []
+    for var p in path {
+        if not _full("[A-Za-z0-9_-]+", p) {
+            parts.append("\"" + p + "\"")
+        } else {
+            parts.append(p)
+        }
+    }
+    return "[" + parts.join(".") + "]"
+}
+
+// The type a TOML value has, as the messages say it.
+fn _value_text(v : encoding.toml.TomlValue) -> string {
+    if v.is_string() {
+        return "\"" + v.as_string() + "\""
+    }
+    if v.is_bool() {
+        if v.as_bool() {
+            return "true"
+        }
+        return "false"
+    }
+    if v.is_int() {
+        return "{v.as_int()}"
+    }
+    if v.is_float() {
+        return "{v.as_float()}"
+    }
+    if v.is_array() {
+        return "an array"
+    }
+    return "a table"
+}
+
+fn _full(pattern : string, text : string) -> bool {
+    return regex.compile("^(?:" + pattern + ")$").is_match(text)
+}
+
+// The number a duration (in nanoseconds), a size (in bytes) or a rate (per second) is; -1 when it does not read.
+fn _magnitude(ty : string, text : string) -> float64 {
+    var body : string = text.trim()
+    if ty == "duration" {
+        // The grammar of time.span, the one the VM reads: "1min 30s", "24day", "500ms".
+        var ns : int64 = -1
+        try {
+            ns = time.Duration.parse(body).as_nanos()
+        } catch (e : time.TimeException) {
+            return -1.0
+        }
+        return ns < 0 ? -1.0 : cast<float64>(ns)
+    }
+    if ty == "size" {
+        return _size_bytes(body)
+    }
+    if ty != "rate" {
+        return -1.0
+    }
+    var slash : int32 = body.find("/")
+    if slash <= 0 {
+        return -1.0
+    }
+    var per_units : array<string> = ["s", "min", "h", "d"]
+    var per_factors : array<float64> = [1.0, 60.0, 3600.0, 86400.0]
+    var at : int32 = per_units.index_of(body.substring(slash + 1, body.len()))
+    var number : string = body.substring(0, slash).trim()
+    if at < 0 or not _full("[0-9]+(\\.[0-9]+)?", number) {
+        return -1.0
+    }
+    return number.parse_float64() / per_factors[at]
+}
+
+// A size as `kqvm --heap-size` reads one, in bytes: digits (a decimal point allowed), an optional
+// `K`, `M` or `G` in either case, always powers of 1024, then an optional `B`; -1 otherwise.
+fn _size_bytes(text : string) -> float64 {
+    var number : string = text
+    var factor : float64 = 1.0
+    if number.ends_with("B") or number.ends_with("b") {
+        number = number.substring(0, number.len() - 1)
+    }
+    var units : array<string> = ["K", "M", "G"]
+    var factors : array<float64> = [1024.0, 1048576.0, 1073741824.0]
+    var i : int32 = 0
+    while i < units.len() {
+        if number.ends_with(units[i]) or number.ends_with(units[i].lower()) {
+            number = number.substring(0, number.len() - 1)
+            factor = factors[i]
+            break
+        }
+        i = i + 1
+    }
+    // More than 0, as the VM wants.
+    if not _full("[0-9]+(\\.[0-9]+)?", number) or number.parse_float64() <= 0.0 {
+        return -1.0
+    }
+    return number.parse_float64() * factor
+}
+
+// Whether `v` has the type `ty` (spec 2.19 rule 3).
+fn _has_type(ty : string, v : encoding.toml.TomlValue, key : KeySpec) -> bool {
+    if ty == "bool" {
+        return v.is_bool()
+    }
+    if ty == "int" {
+        return v.is_int()
+    }
+    if ty == "float" {
+        return v.is_int() or v.is_float()
+    }
+    if ty == "fraction" {
+        return v.is_int() or v.is_float()
+    }
+    if ty == "array" {
+        return v.is_array()
+    }
+    if ty == "value" {
+        return not v.is_array() and not v.is_table()
+    }
+    if not v.is_string() {
+        return false
+    }
+    var s : string = v.as_string()
+    if ty == "string" {
+        return key.pattern.len() == 0 or _full(key.pattern, s)
+    }
+    if ty == "enum" {
+        return key.values.contains(s)
+    }
+    if ty == "duration" or ty == "size" or ty == "rate" {
+        return _magnitude(ty, s) >= 0.0
+    }
+    if ty == "semver" {
+        try {
+            _ = semver.Version.parse(s)
+        } catch (e : Exception) {
+            return false
+        }
+        return true
+    }
+    if ty == "name" {
+        return _full("[a-z0-9_-]+(\\.[a-z0-9_-]+)*", s)
+    }
+    if ty == "key" {
+        return _full("[a-z][a-z0-9_]*", s)
+    }
+    if ty == "module" {
+        return _full("[a-z_][a-z0-9_]*(\\.[a-z_][a-z0-9_]*)*", s)
+    }
+    if ty == "class" or ty == "interface" {
+        return _full("[a-z_][a-z0-9_]*(\\.[a-z_][a-z0-9_]*)*\\.[A-Z][A-Za-z0-9_]*", s)
+    }
+    if ty == "member" {
+        return _full("[a-z_][a-z0-9_]*(\\.[a-z_][a-z0-9_]*)*\\.[A-Z][A-Za-z0-9_]*\\.[a-z_][A-Za-z0-9_]*", s)
+    }
+    if ty == "function" {
+        return _full("[a-z_][a-z0-9_]*(\\.[a-z_][a-z0-9_]*)*\\.[a-z_][A-Za-z0-9_]*", s)
+    }
+    if ty == "target" {
+        return _full("(cnx|ext):[a-z0-9_-]+(\\.[a-z0-9_-]+)*", s)
+    }
+    if ty == "published" {
+        return _full("cnx:[a-z0-9_-]+(\\.[a-z0-9_-]+)*(\\.\\*)?", s)
+    }
+    return false
+}
+
+// How a type is shown in a message: `a duration ("15min")`.
+fn _type_shown(ty : string) -> string {
+    var examples : map<string, string> = {"duration": "a duration (\"15min\")", "size": "a size (\"64M\")",
+        "rate": "a rate (\"20/s\")", "semver": "a version (\"1.2.0\")", "fraction": "a fraction in ]0, 1]",
+        "class": "a class (\"<module>.<Class>\")", "interface": "an interface (\"<module>.<Interface>\")",
+        "member": "a member (\"<module>.<Interface>.<member>\")", "function": "a function (\"<module>.<function>\")",
+        "target": "a target (\"cnx:<name>\" or \"ext:<name>\")", "published": "a published name (\"cnx:<name>\" or \"cnx:<prefix>.*\")", "name": "a published name (\"media.player\")",
+        "key": "a key (\"retry_limit\")", "module": "a module name", "int": "an integer", "float": "a number",
+        "bool": "true or false", "string": "a string", "enum": "one of its values", "array": "an array",
+        "value": "a value"}
+    if examples.contains(ty) {
+        return examples[ty]
+    }
+    return ty
+}
+
+// The number of a bound: its text, the value of another key (`key:<name>`); -1 for none.
+fn _bound_value(bound : string, ty : string, table : encoding.toml.TomlValue) -> float64 {
+    var text : string = bound
+    if text.starts_with("key:") {
+        var other : string = text.substring(4, text.len())
+        if not table.has(other) {
+            return -1.0
+        }
+        var v : encoding.toml.TomlValue = table[other]
+        if v.is_int() {
+            return cast<float64>(v.as_int())
+        }
+        if v.is_float() {
+            return v.as_float()
+        }
+        if v.is_string() {
+            return _magnitude(ty, v.as_string())
+        }
+        return -1.0
+    }
+    if ty == "duration" or ty == "size" or ty == "rate" {
+        return _magnitude(ty, text)
+    }
+    if _full("-?[0-9]+(\\.[0-9]+)?", text) {
+        return text.parse_float64()
+    }
+    return -1.0
+}
+
+fn _number(v : encoding.toml.TomlValue, ty : string) -> float64 {
+    if v.is_int() {
+        return cast<float64>(v.as_int())
+    }
+    if v.is_float() {
+        return v.as_float()
+    }
+    if v.is_string() {
+        return _magnitude(ty, v.as_string())
+    }
+    if v.is_array() {
+        return cast<float64>(v.len())
+    }
+    return -1.0
+}
+
+fn _with_message(detail : string, key : KeySpec) -> string {
+    if key.message.len() > 0 {
+        return detail + ": " + key.message
+    }
+    return detail
+}
+
+fn _check_value(var w : _Walk, path : array<string>, table : encoding.toml.TomlValue, key : KeySpec, v : encoding.toml.TomlValue, line : int32) {
+    var where : string = "{key.name} in {_shown(path)}"
+    var types : array<string> = key.types
+    if key.typed_by.len() > 0 and table.has(key.typed_by) and table[key.typed_by].is_string() {
+        types = [table[key.typed_by].as_string()]
+    }
+    var ty : string = ""
+    for var t in types {
+        if ty.len() == 0 and _has_type(t, v, key) {
+            ty = t
+        }
+    }
+    if ty.len() == 0 {
+        if types.len() == 1 and types[0] == "enum" and v.is_string() {
+            var quoted : array<string> = []
+            for var x in key.values {
+                quoted.append("\"" + x + "\"")
+            }
+            w.error(line, _with_message("{_value_text(v)} is not allowed for {where} ({quoted.join(", ")})", key))
+        } else {
+            var shown : array<string> = []
+            for var t in types {
+                shown.append(_type_shown(t))
+            }
+            w.error(line, _with_message("{where} is {shown.join(" or ")}, not {_value_text(v)}", key))
+        }
+        return
+    }
+    if ty == "array" {
+        var i : int32 = 0
+        while i < v.len() {
+            if not _has_type(key.items, v[i], key) {
+                w.error(line, _with_message("an element of {where} is {_type_shown(key.items)}, not {_value_text(v[i])}", key))
+                return
+            }
+            i = i + 1
+        }
+    }
+    var n : float64 = _number(v, ty)
+    if ty == "fraction" and (n <= 0.0 or n > 1.0) {
+        w.error(line, _with_message("{where} must be in ]0, 1], not {_value_text(v)}", key))
+        return
+    }
+    if ["int", "float", "fraction", "duration", "size", "rate", "array"].contains(ty) {
+        var min : float64 = _bound_value(key.min, ty, table)
+        var max : float64 = _bound_value(key.max, ty, table)
+        var above : float64 = _bound_value(key.above, ty, table)
+        if key.min.len() > 0 and min >= 0.0 and n < min {
+            w.error(line, _with_message("{where} must be at least {key.min}, not {_value_text(v)}", key))
+        } else if key.max.len() > 0 and max >= 0.0 and n > max {
+            w.error(line, _with_message("{where} must be at most {key.max}, not {_value_text(v)}", key))
+        } else if key.above.len() > 0 and above >= 0.0 and n <= above {
+            w.error(line, _with_message("{where} must be above {key.above}, not {_value_text(v)}", key))
+        }
+    }
+}
+
+// Whether the condition holds on `table`: a key not written takes its `default` (when the
+// schema gives one that is a value), so a condition its default satisfies holds.
+fn _condition_holds(c : Condition, table : encoding.toml.TomlValue, spec : TableSpec) -> bool {
+    var text : string = ""
+    if not table.has(c.key) {
+        var at : int32 = spec.key_index(c.key)
+        if at < 0 or spec.keys[at].default_value.len() == 0 or spec.keys[at].default_value.starts_with("(") {
+            return false
+        }
+        text = spec.keys[at].default_value
+        return (not c.has_is or text == c.is_value) and (not c.has_is_not or text != c.is_not)
+    }
+    var v : encoding.toml.TomlValue = table[c.key]
+    if v.is_string() {
+        text = v.as_string()
+    } else if v.is_bool() {
+        text = "false"
+        if v.as_bool() {
+            text = "true"
+        }
+    } else if v.is_int() {
+        text = "{v.as_int()}"
+    }
+    if c.has_is and text != c.is_value {
+        return false
+    }
+    if c.has_is_not and text == c.is_not {
+        return false
+    }
+    return true
+}
+
+fn _condition_shown(c : Condition) -> string {
+    if c.has_is {
+        return "{c.key} = \"{c.is_value}\""
+    }
+    if c.has_is_not {
+        return "{c.key} other than \"{c.is_not}\""
+    }
+    return c.key
+}
+
+// A described table: each key, then the rules of the table.
+// The keys `spec` describes, by the schema that describes them: `runtime: limit, when_full; mesh: monitor, …`.
+fn _keys_by_owner(spec : TableSpec, owner : string) -> string {
+    var owners : array<string> = []
+    var groups : array<array<string>> = []
+    for var key in spec.keys {
+        if key.renamed.len() > 0 {
+            // An old name: refused, never proposed.
+            continue
+        }
+        var who : string = key.owner
+        if who.len() == 0 {
+            who = owner
+        }
+        var at : int32 = owners.index_of(who)
+        if at < 0 {
+            owners.append(who)
+            groups.append([key.name])
+        } else {
+            groups[at].append(key.name)
+        }
+    }
+    var parts : array<string> = []
+    var i : int32 = 0
+    while i < owners.len() {
+        parts.append("{owners[i]}: {groups[i].join(", ")}")
+        i = i + 1
+    }
+    return parts.join("; ")
+}
+
+// Whether the schema judges the value of `key`: a key of the base is judged by koloq's own checks
+// (the module `runtime`, with the VM's messages), unless an extension tightens it, and then only a
+// value the base accepts (the fault the base sees is reported once, by those checks).
+fn _judged(spec : TableSpec, key : KeySpec, table : encoding.toml.TomlValue, v : encoding.toml.TomlValue, w : _Walk) -> bool {
+    if not key.of_base {
+        return key.renamed.len() == 0
+    }
+    if not key.tightened {
+        return false
+    }
+    for var base in spec.base_keys {
+        if base.name == key.name {
+            var scratch : _Walk = _Walk(w.file, w.kind, w.schemas)
+            _check_value(scratch, spec.segments, table, base, v, 0)
+            return scratch.findings.len() == 0
+        }
+    }
+    return true
+}
+
+fn _check_table(var w : _Walk, path : array<string>, table : encoding.toml.TomlValue, spec : TableSpec, owner : string, line : int32) {
+    if w.has_facts {
+        _check_facts(w, path, table, spec, line)
+    }
+    for var k in table.keys() {
+        var child : encoding.toml.TomlValue = table[k]
+        var sub : array<string> = []
+        sub.extend(path)
+        sub.append(k)
+        if (child.is_table() or child.is_array()) and spec.key_index(k) < 0 {
+            if _walk_child(w, sub, child, table.key_line(k)) {
+                continue
+            }
+        }
+        var at : int32 = spec.key_index(k)
+        if at < 0 {
+            var wild : int32 = _any_key(spec)
+            if wild >= 0 {
+                var ty : string = spec.names_types[spec.names_keys.index_of(spec.keys[wild].name.substring(1, spec.keys[wild].name.len() - 1))]
+                if not _has_type(ty, encoding.toml.toml_string(k), KeySpec(k)) {
+                    w.error(table.key_line(k), "the key '{k}' of {_shown(path)} is not {_type_shown(ty)}")
+                } else {
+                    _check_value(w, path, table, spec.keys[wild], child, table.key_line(k))
+                }
+                continue
+            }
+            w.unknown(table.key_line(k), "unknown key '{k}' in {_shown(path)} ({_keys_by_owner(spec, owner)})")
+            continue
+        }
+        if _judged(spec, spec.keys[at], table, child, w) {
+            _check_value(w, path, table, spec.keys[at], child, table.key_line(k))
+        }
+    }
+    for var key in spec.keys {
+        if key.of_base and not key.tightened {
+            // koloq's own checks judge a key of the base: the module `runtime`, the resources.
+            continue
+        }
+        if key.is_required and not table.has(key.name) {
+            w.error(line, _with_message("{_shown(path)} needs {key.name} ({key.about})", key))
+        }
+        if not table.has(key.name) {
+            continue
+        }
+        for var c in key.conditions {
+            if not _condition_holds(c, table, spec) {
+                w.error(table.key_line(key.name), _with_message("{key.name} in {_shown(path)} has no effect without {_condition_shown(c)}", key))
+            }
+        }
+        for var other in key.without {
+            if table.has(other) {
+                w.error(table.key_line(key.name), _with_message("{key.name} and {other} in {_shown(path)} are not written together", key))
+            }
+        }
+    }
+    for var group in spec.one_of {
+        var written : array<string> = []
+        for var g in group {
+            if table.has(g) {
+                written.append(g)
+            }
+        }
+        if written.len() > 1 {
+            w.error(line, "{written.join(" and ")} in {_shown(path)} are not written together")
+        }
+    }
+}
+
+// A child table (or array of tables) at `path`: checked when a schema describes it, walked
+// when it leads to described tables. @returns Whether it was a table of a schema.
+fn _walk_child(var w : _Walk, path : array<string>, value : encoding.toml.TomlValue, line : int32) -> bool {
+    var owner : array<string> = []
+    var found : array<TableSpec> = _find(w.schemas, w.kind, path, owner)
+    if found.len() > 0 {
+        var spec : TableSpec = found[0]
+        _check_segments(w, path, spec, line)
+        if spec.repeated and value.is_array() {
+            var i : int32 = 0
+            while i < value.len() {
+                if value[i].is_table() {
+                    _check_table(w, path, value[i], spec, owner[0], line)
+                }
+                i = i + 1
+            }
+            return true
+        }
+        if value.is_table() {
+            _check_table(w, path, value, spec, owner[0], line)
+            return true
+        }
+        return false
+    }
+    if value.is_table() and _leads_somewhere(w.schemas, w.kind, path) {
+        for var k in value.keys() {
+            var sub : array<string> = []
+            sub.extend(path)
+            sub.append(k)
+            if not _walk_child(w, sub, value[k], value.key_line(k)) {
+                w.unknown(value.key_line(k), "unknown table {_shown(sub)} ({_suggestion(w.schemas, w.kind, sub)})")
+            }
+        }
+        return true
+    }
+    return false
+}
+
+// The closest top-level name a schema describes, for an unknown table.
+fn _suggestion(schemas : array<Schema>, kind : string, path : array<string>) -> string {
+    // The base first: `neither runtime's nor mesh's`; only the schemas that describe a table
+    // of that kind of file.
+    var names : array<string> = []
+    for var base_first in [true, false] {
+        for var s in schemas {
+            if s.is_base == base_first and not names.contains(s.name) and (kind == "manifest" or _describes(s, kind)) {
+                names.append(s.name)
+            }
+        }
+    }
+    var wanted : string = path[path.len() - 1]
+    for var s in schemas {
+        for var t in s.tables {
+            if t.file == kind and t.segments.len() == path.len() {
+                var last : string = t.segments[t.segments.len() - 1]
+                if not last.starts_with("<") and _close(last, wanted) {
+                    var shown : array<string> = []
+                    shown.extend(path)
+                    shown[shown.len() - 1] = last
+                    return "{s.name}: did you mean {_shown(shown)}?"
+                }
+            }
+        }
+    }
+    if kind == "manifest" {
+        return "neither koloq's nor {names.join("'s nor ")}'s"
+    }
+    if kind == "descriptor" and names.len() == 1 {
+        return "not {names[0]}'s"
+    }
+    if kind == "descriptor" {
+        return "neither {names.join("'s nor ")}'s"
+    }
+    return "not a table of {names.join("'s nor ")}'s"
+}
+
+// Whether the schema `s` describes a table of the files of kind `kind`.
+fn _describes(s : Schema, kind : string) -> bool {
+    for var t in s.tables {
+        if t.file == kind {
+            return true
+        }
+    }
+    return false
+}
+
+// Two names one edit apart (a letter more, less, or another).
+fn _close(a : string, b : string) -> bool {
+    if a == b {
+        return false
+    }
+    var x : array<string> = _letters(a)
+    var y : array<string> = _letters(b)
+    if x.len() > y.len() {
+        var t : array<string> = x
+        x = y
+        y = t
+    }
+    if y.len() - x.len() > 1 {
+        return false
+    }
+    var i : int32 = 0
+    var j : int32 = 0
+    var edits : int32 = 0
+    while i < x.len() and j < y.len() {
+        if x[i] == y[j] {
+            i = i + 1
+            j = j + 1
+        } else {
+            edits = edits + 1
+            if edits > 1 {
+                return false
+            }
+            if x.len() == y.len() {
+                i = i + 1
+            }
+            j = j + 1
+        }
+    }
+    return edits + (y.len() - j) + (x.len() - i) <= 1
+}
+
+/#
+A governed file checked (spec 2.19 rule 5): `data` is the file `file` parsed, of the kind `kind`
+(`manifest`, `descriptor`, or a `[[file]]`'s); `known` its tables koloq or the VM knows. With a
+schema that applies, a table nobody knows is an error, a described one is checked; a table only
+a schema that does not apply describes is a warning (`no effect`).
+@param file       The file, for the messages (relative to the package).
+@param kind       Its kind.
+@param data       The file, parsed.
+@param known      Its tables that koloq or the VM read.
+@param applying   The schemas that apply.
+@param others     The schemas that do not.
+@param why        Why the others do not, for the warning.
+@param facts      The code facts, after compiling.
+@param has_facts  Whether `facts` are given: `for` and `reference` are checked.
+@param manifest   The manifest, for `published-as`.
+@returns          The findings.
+#/
+export fn check_file(file : string, kind : string, data : encoding.toml.TomlValue, known : array<string>, applying : array<Schema>, others : array<Schema>, why : string,
+        facts : CodeFacts, has_facts : bool, manifest : encoding.toml.TomlValue) -> array<Finding> {
+    var w : _Walk = _Walk(file, kind, applying)
+    w.facts = facts
+    w.has_facts = has_facts
+    w.manifest = manifest
+    if kind == "descriptor" and data.has("actor") and data["actor"].is_table() and data["actor"].has("class") and data["actor"]["class"].is_string() {
+        w.actor_class = data["actor"]["class"].as_string()
+    }
+    // A `[[file]]` is governed whole: a table no schema describes there is always an error. A
+    // descriptor is governed by the base schema; an unknown table there is a warning, unless a
+    // schema that extends the base applies (form 3 bis 2.2, 3.2).
+    var strict : bool = kind != "manifest" and kind != "descriptor" and applying.len() > 0
+    var extended : bool = false
+    for var s in applying {
+        if not s.alone_only and not s.is_base {
+            strict = true
+        }
+        if s.extends_name.len() > 0 and not s.alone_only {
+            extended = true
+        }
+        if s.is_base and kind == "descriptor" {
+            strict = true
+        }
+    }
+    w.lenient = kind == "descriptor" and not extended
+    for var k in data.keys() {
+        if known.contains(k) {
+            // A table koloq knows: its own checks judge it.
+            continue
+        }
+        var path : array<string> = [k]
+        if applying.len() > 0 and _walk_child(w, path, data[k], data.key_line(k)) {
+            continue
+        }
+        var described_by_other : bool = false
+        for var s in others {
+            for var t in s.tables {
+                if t.file == kind and t.segments.len() > 0 and _segment_matches(t.segments[0], k) {
+                    described_by_other = true
+                }
+            }
+        }
+        if described_by_other {
+            w.warning(data.key_line(k), "{_shown(path)} has no effect: {why}")
+        } else if strict {
+            w.unknown(data.key_line(k), "unknown table {_shown(path)} ({_suggestion(applying, kind, path)})")
+        }
+    }
+    return w.findings
+}
+
+fn _letters(s : string) -> array<string> {
+    var out : array<string> = []
+    var i : int32 = 0
+    while i < s.len() {
+        out.append(s.substring(i, i + 1))
+        i = i + 1
+    }
+    return out
+}
+
+/# What checking a package found, and the schemas that applied to it. #/
+export class PackageCheck {
+    var findings : array<Finding>
+    var applied : array<Schema>
+
+    fn init() var {
+        self.findings = []
+        self.applied = []
+    }
+
+    /# Whether one finding is an error. #/
+    fn failed() -> bool {
+        for var f in self.findings {
+            if f.error {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn _parsed(path : string, var problem : array<string>) -> encoding.toml.TomlValue {
+    if not fs.is_file(path) {
+        problem.append("no such file")
+        return encoding.toml.toml_table()
+    }
+    try {
+        return encoding.toml.parse(io.file.read_file(path))
+    } catch (e : root.Exception) {
+        problem.append(e.message)
+    }
+    return encoding.toml.toml_table()
+}
+
+/#
+The files of the package at `dir` checked against the configuration schemas `schemas` (spec 2.19):
+its `koloq.toml`, each actor descriptor of its runtime directory, each `[[file]]` of a schema
+that applies. Without a schema that applies nor a table one describes, nothing is found.
+@param dir          The package's directory.
+@param runtime_dir  Its runtime directory, relative to it ("" for none).
+@param schemas      The schemas the standard library ships (`shipped`).
+@param imports      The modules its sources import (`[applies] modules`).
+@param facts        The code facts, after compiling; then only `for` and `reference` are reported.
+@param has_facts    Whether `facts` are given.
+@returns            The findings and the schemas that applied.
+#/
+export fn check_package(dir : string, runtime_dir : string, schemas : array<Schema>, imports : array<string>, facts : CodeFacts, has_facts : bool) -> PackageCheck {
+    var out : PackageCheck = PackageCheck()
+    if schemas.len() == 0 {
+        return out
+    }
+    var problem : array<string> = []
+    var manifest : encoding.toml.TomlValue = _parsed(kqtc.pkg.util.join(dir, kqtc.names.manifest()), problem)
+    if problem.len() > 0 {
+        return out
+    }
+    val has_runtime : bool = runtime_dir.len() > 0 and fs.is_dir(kqtc.pkg.util.join(dir, runtime_dir))
+    out.applied = applying(schemas, manifest, imports, dir, has_runtime)
+    var applied_names : array<string> = []
+    for var s in out.applied {
+        applied_names.append(s.name)
+    }
+    var others : array<Schema> = []
+    var wanted : array<string> = []
+    for var s in schemas {
+        if not applied_names.contains(s.name) and not s.is_base {
+            others.append(s)
+            for var t in s.applies_tables {
+                wanted.append("[" + t + "]")
+            }
+        }
+    }
+    var why : string = "the package declares none of {wanted.join(", ")}"
+    out.findings.extend(check_file(kqtc.names.manifest(), "manifest", manifest, manifest_tables(), out.applied, others, why, facts, has_facts, manifest))
+    if runtime_dir.len() > 0 and fs.is_dir(kqtc.pkg.util.join(dir, runtime_dir)) {
+        var names : array<string> = []
+        for var f in fs.list_dir(kqtc.pkg.util.join(dir, runtime_dir)) {
+            if f.ends_with(".actor") {
+                names.append(f)
+            }
+        }
+        for var f in kqtc.pkg.util.sorted_strings(names) {
+            var rel : string = runtime_dir + "/" + f
+            var p : array<string> = []
+            var data : encoding.toml.TomlValue = _parsed(kqtc.pkg.util.join(dir, rel), p)
+            if p.len() == 0 {
+                out.findings.extend(check_file(rel, "descriptor", data, [], out.applied, others, why, facts, has_facts, manifest))
+            }
+        }
+    }
+    for var s in out.applied {
+        for var spec in s.files {
+            var path : string = kqtc.pkg.util.join(dir, spec.path)
+            if not fs.is_file(path) {
+                continue
+            }
+            var p : array<string> = []
+            var data : encoding.toml.TomlValue = _parsed(path, p)
+            if p.len() > 0 {
+                out.findings.append(Finding(spec.path, 0, "invalid TOML: {p[0]}", true))
+                continue
+            }
+            out.findings.extend(check_file(spec.path, spec.kind, data, [], out.applied, [], why, facts, has_facts, manifest))
+        }
+    }
+    if has_facts {
+        var kept : array<Finding> = []
+        for var f in out.findings {
+            if f.from_facts {
+                kept.append(f)
+            }
+        }
+        out.findings = kept
+    }
+    return out
+}
+
+// The class a `published-as` table of the manifest publishes under the kind it gives, for `class`.
+fn _published_kind(w : _Walk, class_name : string) -> string {
+    for var s in w.schemas {
+        if s.published_table.len() == 0 {
+            continue
+        }
+        var tables : array<encoding.toml.TomlValue> = [w.manifest]
+        for var seg in s.published_table {
+            var next : array<encoding.toml.TomlValue> = []
+            for var t in tables {
+                if not t.is_table() {
+                    continue
+                }
+                if seg.starts_with("<") {
+                    for var k in t.keys() {
+                        next.append(t[k])
+                    }
+                } else if t.has(seg) {
+                    next.append(t[seg])
+                }
+            }
+            tables = next
+        }
+        for var t in tables {
+            if t.is_table() and t.has(s.published_class) and t[s.published_class].is_string() and t[s.published_class].as_string() == class_name
+                    and t.has(s.published_kind) and t[s.published_kind].is_string() {
+                return t[s.published_kind].as_string()
+            }
+        }
+    }
+    return ""
+}
+
+// The last `<…>` segment of `path` as written in the file: the `<member>` of `[messages."<member>"]`.
+fn _named_segment(spec : TableSpec, path : array<string>) -> string {
+    var out : string = ""
+    var i : int32 = 0
+    while i < spec.segments.len() and i < path.len() {
+        if spec.segments[i].starts_with("<") {
+            out = path[i]
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Whether the class `name` implements (or extends) the interface `iface`, and it has `member`.
+fn _implements_member(f : CodeFacts, name : string, iface : string, member : string) -> bool {
+    if not f.derives(name, iface) {
+        return false
+    }
+    var at : int32 = f.class_index(iface)
+    return at >= 0 and f.classes[at].members.contains(member)
+}
+
+// `for` and `reference` (spec 2.19 rule 8): what the code facts say of a described table.
+fn _check_facts(var w : _Walk, path : array<string>, table : encoding.toml.TomlValue, spec : TableSpec, line : int32) {
+    var f : CodeFacts = w.facts
+    if spec.for_classes.len() > 0 and w.actor_class.len() > 0 {
+        var cls : string = w.actor_class
+        var fits : bool = false
+        var wanted : array<string> = []
+        for var rule in spec.for_classes {
+            if rule == "any" {
+                fits = true
+            } else if rule.starts_with("derives:") {
+                var base : string = rule.substring(8, rule.len())
+                fits = fits or f.derives(cls, base)
+                wanted.append("deriving from " + base)
+            } else if rule.starts_with("not-derives:") {
+                var base : string = rule.substring(12, rule.len())
+                fits = fits or not f.derives(cls, base)
+                wanted.append("not deriving from " + base)
+            } else if rule.starts_with("published-as:") {
+                var kind : string = rule.substring(13, rule.len())
+                fits = fits or _published_kind(w, cls) == kind
+                wanted.append("published as \"" + kind + "\"")
+            }
+        }
+        if not fits {
+            var actual : string = _published_kind(w, cls)
+            var tail : string = ""
+            if actual.len() > 0 {
+                tail = "; {cls} is published as \"{actual}\""
+            } else {
+                tail = "; {cls} is not"
+            }
+            w.fact_error(line, "{_shown(path)} in {w.file} is for a class {wanted.join(" or ")}{tail}")
+        }
+    }
+    for var ref in spec.references {
+        var value : string = ""
+        if ref.key.len() > 0 and table.has(ref.key) and table[ref.key].is_string() {
+            value = table[ref.key].as_string()
+        }
+        var at_line : int32 = line
+        if ref.key.len() > 0 and table.has(ref.key) {
+            at_line = table.key_line(ref.key)
+        }
+        if ref.check == "class-in-package" and value.len() > 0 {
+            var i : int32 = f.class_index(value)
+            if i < 0 or not f.classes[i].own {
+                w.fact_error(at_line, "{ref.key} in {_shown(path)}: {value} is not a class of the package")
+            } else if ref.kind == "actor" and not f.classes[i].is_actor {
+                w.fact_error(at_line, "{ref.key} in {_shown(path)}: {value} is not an actor class")
+            }
+        } else if ref.check == "one-name-per-class" and value.len() > 0 {
+            var mark : string = spec.path() + "\t" + ref.key + "\t" + value
+            if w.named.contains(mark) {
+                w.fact_error(at_line, "{ref.key} in {_shown(path)}: the class {value} is already named by another [{spec.path()}]")
+            } else {
+                w.named.append(mark)
+            }
+        } else if ref.check == "member-of-implemented" or ref.check == "member-of-dependency" {
+            var member : string = _named_segment(spec, path)
+            if member.len() == 0 or not member.contains(".") {
+                continue
+            }
+            var dot : int32 = 0
+            var k : int32 = 0
+            while k < member.len() {
+                if member.char_at(k) == '.' {
+                    dot = k
+                }
+                k = k + 1
+            }
+            var iface : string = member.substring(0, dot)
+            var name : string = member.substring(dot + 1, member.len())
+            if ref.check == "member-of-implemented" {
+                if w.actor_class.len() > 0 and not _implements_member(f, w.actor_class, iface, name) {
+                    w.fact_error(line, "{_shown(path)}: {w.actor_class} implements no member {member}")
+                }
+            } else {
+                var at : int32 = f.class_index(iface)
+                if at < 0 or f.classes[at].own or not f.classes[at].is_interface or not f.classes[at].members.contains(name) {
+                    w.fact_error(line, "{_shown(path)}: no dependency exports an interface with the member {member}")
+                }
+            }
+        } else if ref.check == "function-of-package" and value.len() > 0 {
+            var i : int32 = f.functions.index_of(value)
+            if i < 0 {
+                w.fact_error(at_line, "{ref.key} in {_shown(path)}: {value} is not a function of the package")
+            } else if ref.signature.len() > 0 {
+                var want : string = ref.signature
+                if table.has("class") and table["class"].is_string() {
+                    want = want.replace("<class>", table["class"].as_string())
+                }
+                if f.signatures[i] != want {
+                    w.fact_error(at_line, "{ref.key} in {_shown(path)}: {value} is {f.signatures[i]}, not {want}")
+                }
+            }
+        } else if ref.check == "subset-of" and ref.key.len() > 0 and table.has(ref.key) and table[ref.key].is_array() {
+            var allowed : array<string> = []
+            if table.has(ref.of_key) and table[ref.of_key].is_array() {
+                var j : int32 = 0
+                while j < table[ref.of_key].len() {
+                    allowed.append(_value_text(table[ref.of_key][j]))
+                    j = j + 1
+                }
+            }
+            var j : int32 = 0
+            while j < table[ref.key].len() {
+                var item : string = _value_text(table[ref.key][j])
+                if not allowed.contains(item) {
+                    w.fact_error(at_line, "{ref.key} in {_shown(path)} holds {item}, which {ref.of_key} does not")
+                }
+                j = j + 1
+            }
+        }
+    }
+}
+
+/# The manifest of the package at `dir`, parsed; an empty table when it does not read. @param dir The package. @returns It. #/
+export fn manifest_of(dir : string) -> encoding.toml.TomlValue {
+    var problem : array<string> = []
+    return _parsed(kqtc.pkg.util.join(dir, kqtc.names.manifest()), problem)
+}
+
+// The key of `spec` that stands for every key the author names (`name = "<…>"`), -1 when none.
+fn _any_key(spec : TableSpec) -> int32 {
+    var i : int32 = 0
+    while i < spec.keys.len() {
+        if spec.keys[i].name.starts_with("<") {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// The last segment of `path`, when it is a `<…>` one, checked against the type `names` gives it
+// (a table above it checks its own).
+fn _check_segments(var w : _Walk, path : array<string>, spec : TableSpec, line : int32) {
+    var i : int32 = spec.segments.len() - 1
+    while i >= 0 and i < path.len() {
+        var seg : string = spec.segments[i]
+        if seg.starts_with("<") {
+            var at : int32 = spec.names_keys.index_of(seg.substring(1, seg.len() - 1))
+            if at >= 0 and not _has_type(spec.names_types[at], encoding.toml.toml_string(path[i]), KeySpec(path[i])) {
+                w.error(line, "the name '{path[i]}' in {_shown(path)} is not {_type_shown(spec.names_types[at])}")
+            } else if at >= 0 and at < spec.names_patterns.len() and spec.names_patterns[at].len() > 0
+                    and not _full(spec.names_patterns[at], path[i]) {
+                w.error(line, "the name '{path[i]}' in {_shown(path)} does not match '{spec.names_patterns[at]}'")
+            }
+        }
+        i = -1
+    }
+}

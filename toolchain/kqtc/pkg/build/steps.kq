@@ -1,0 +1,501 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.pkg.build: the tools and the build steps (spec 2.14, 6.11).
+module kqtc.pkg.build
+
+import root
+import kqtc.names
+import fs
+import io
+import io.file
+import os
+import process
+import crypto
+import encoding.codecs
+import encoding.json
+import semver
+import kqtc.pkg.checksum
+import kqtc.pkg.errors
+import kqtc.pkg.config
+import kqtc.pkg.graph
+import kqtc.pkg.index
+import kqtc.pkg.manifest
+import kqtc.pkg.kqp
+import kqtc.pkg.resolve
+import kqtc.pkg.store
+import kqtc.pkg.toolchain
+import kqtc.pkg.util
+
+// — Tools and build steps (spec 2.14, 6.11) —
+
+/#
+Where the `index`-th (from 0) `[[build.<when>]]` of `<package_dir>/koloq.toml` is written:
+`[line, column]` of its `when` word, `[0, 0]` when not found (spec 1.5: the error of a
+step is placed at it).
+#/
+fn _step_position(package_dir : string, when : string, index : int32) -> array<int32> {
+    var manifest : string = kqtc.pkg.util.join(package_dir, kqtc.names.manifest())
+    if not fs.is_file(manifest) {
+        return [0, 0]
+    }
+    var seen : int32 = 0
+    var n : int32 = 0
+    for var line in io.file.read_file(manifest).split("\n") {
+        n = n + 1
+        var t : string = line.trim()
+        if t.starts_with("[[") and t.find("]]") > 2 {
+            if t.substring(2, t.find("]]")).replace(" ", "") == "build." + when {
+                if seen == index {
+                    return [n, line.find(when) + 1]
+                }
+                seen = seen + 1
+            }
+        }
+    }
+    return [0, 0]
+}
+
+/# A step's error, at its `[[build.<when>]]` in the package's manifest when it is found there. #/
+fn _step_error(detail : string, package_dir : string, when : string, index : int32) {
+    var at : array<int32> = _step_position(package_dir, when, index)
+    if at[0] > 0 {
+        kqtc.pkg.errors.orchestrator_error_at(detail, kqtc.pkg.util.join(package_dir, kqtc.names.manifest()), at[0], at[1])
+    }
+    kqtc.pkg.errors.orchestrator_error(detail, "")
+}
+
+/# The fingerprint with its steps' tools, unchanged when there are none: a package without steps keeps the one it had. #/
+fn _with_steps_part(fingerprint : string, part : string) -> string {
+    if part.len() == 0 {
+        return fingerprint
+    }
+    var nul : string = "\0"
+    return encoding.codecs.hex_encode(crypto.sha256((fingerprint + nul + part).encode_utf8()))
+}
+
+/# The tools `manifest`'s build steps use, in the order they first appear. #/
+fn _step_tool_names(manifest : kqtc.pkg.manifest.Manifest) -> array<string> {
+    var out : array<string> = []
+    for var step in manifest.build_before() {
+        if not out.contains(step.tool()) {
+            out.append(step.tool())
+        }
+    }
+    for var step in manifest.build_after() {
+        if not out.contains(step.tool()) {
+            out.append(step.tool())
+        }
+    }
+    return out
+}
+
+fn _tool_named(tools : array<kqtc.pkg.resolve.ResolvedTool>, name : string) -> kqtc.pkg.resolve.ResolvedTool {
+    for var t in tools {
+        if t.name() == name {
+            return t
+        }
+    }
+    kqtc.pkg.errors.orchestrator_error("tool '{name}' is not resolved", "")
+    return tools[0]
+}
+
+/#
+The part of a package's fingerprint its steps' tools give (spec 6.11 rule 6): `tools`
+then each `<name> <version> <checksum>`, sorted; "" when it has no step.
+#/
+fn _steps_part(manifest : kqtc.pkg.manifest.Manifest, tools : array<kqtc.pkg.resolve.ResolvedTool>) -> string {
+    var names : array<string> = _step_tool_names(manifest)
+    if names.len() == 0 {
+        return ""
+    }
+    var rows : array<string> = []
+    for var n in names {
+        var p : kqtc.pkg.resolve.ResolvedPackage = _tool_named(tools, n).package()
+        rows.append("{n} {p.version().to_string()} {p.materialized().checksum()}")
+    }
+    return "tools " + kqtc.pkg.util.sorted_strings(rows).join(", ")
+}
+
+/#
+The program of `tool`, built from its own graph with the `release` profile into its build
+entry of the store when it is not there (spec 6.11 *Tools*), with the `.kqd` of its
+dynamic dependencies and the resources of its graph beside it.
+@returns The build entry.
+#/
+fn _ensure_tool_built(tool : kqtc.pkg.resolve.ResolvedTool, options : Options, toolchain : kqtc.pkg.toolchain.ToolchainIdentity) -> string {
+    var package : kqtc.pkg.resolve.ResolvedPackage = tool.package()
+    var graph : kqtc.pkg.resolve.ResolvedGraph = tool.graph()
+    var topts : Options = clone options
+    topts.profile_name = "release"
+    topts.include_tests = false
+    topts.force_steps = false
+    topts.in_store = true
+    topts.steps_part = ""
+    var entry : string = tool_entry(options.store, package.name(), package.version(), package.materialized().checksum(), toolchain.build_key(), toolchain.stdlib())
+    // A tool from a built package: its program part, as it is (spec 9.5 rule 4).
+    if package.source().kind() == "kqp" {
+        _check_nxp(package.materialized().path(), package.name(), package.version().to_string(), toolchain, graph)
+        if not fs.is_file(kqtc.pkg.util.join(entry, tool.name() + kqtc.names.program_ext())) {
+            kqtc.pkg.errors.orchestrator_error("tool '{tool.name()}': its .kqp holds no program {tool.name()} (bin/{tool.name()}.kqx)", "")
+        }
+        return entry
+    }
+    // `--from-source` compiles what a built package of the index seeded.
+    if options.from_source and fs.is_file(kqtc.pkg.util.join(entry, NXP_MARK)) {
+        fs.remove_dir(entry, true)
+    }
+    if not fs.is_file(kqtc.pkg.util.join(entry, tool.name() + kqtc.names.program_ext())) and _index_tool_nxp(tool, entry, options, toolchain) {
+        return entry
+    }
+    var nxds : array<BuiltArtifact> = []
+    for var name in kqtc.pkg.graph.topo_sort(graph) {
+        if name == graph.root().name() or name == package.name() {
+            continue
+        }
+        var dep : kqtc.pkg.resolve.ResolvedPackage = graph.get(name)
+        var dep_dirs : array<string> = _lib_dirs_for(graph, options.store, "release", toolchain, graph.edges(name), [], "", _declared_links(dep.manifest()))
+        for var a in _ensure_package_built(dep, topts, toolchain, dep_dirs, graph) {
+            if a.kind == "nxd" {
+                nxds.append(a)
+            }
+        }
+    }
+    var dirs : array<string> = _lib_dirs_for(graph, options.store, "release", toolchain, graph.edges(package.name()), [], "", _declared_links(package.manifest()))
+    _ = _build_root(package.manifest(), package.materialized().path(), graph, topts, toolchain, dirs, entry, package.manifest().resolved_profile("release"), false, [])
+    for var a in nxds {
+        var dest : string = kqtc.pkg.util.join(entry, _basename(a.path))
+        if not fs.is_file(dest) {
+            _copy_file(a.path, dest)
+        }
+    }
+    _ = _deploy_resources(entry, _graph_resources(graph, [], []), false)
+    return entry
+}
+
+/#
+A tool of the index taken from a built package its version lists (spec 9.5 rules 2 and
+4): its program part, `bin/`, seeds the tool's build entry. `false` when there is none,
+with `--from-source`, or offline without it in the store.
+#/
+fn _index_tool_nxp(tool : kqtc.pkg.resolve.ResolvedTool, entry : string, options : Options, toolchain : kqtc.pkg.toolchain.ToolchainIdentity) -> bool {
+    var package : kqtc.pkg.resolve.ResolvedPackage = tool.package()
+    var index : string = package.index_url
+    if index.len() == 0 {
+        index = options.index_url
+    }
+    if options.from_source or index.len() == 0 or package.source().kind() != "git" {
+        return false
+    }
+    var name : string = package.name()
+    var checksum : string = package.materialized().checksum()
+    var entries_file : string = kqtc.pkg.index.package_file(kqtc.pkg.index.index_clone_path(options.store, index), name)
+    for var e in kqtc.pkg.index.read_entries(name, entries_file) {
+        if e.version().compare(package.version()) != Ordering.EQUAL or e.checksum() != checksum {
+            continue
+        }
+        var fitting : array<kqtc.pkg.index.IndexNxp, 0> = kqtc.pkg.index.fitting_nxp(e, "release", kqtc.pkg.kqp.toolchain_abi())
+        if fitting.len() == 0 {
+            return false
+        }
+        var dir : string = ""
+        try {
+            dir = kqtc.pkg.kqp.fetch_urls(options.store, name, fitting[0].urls, fitting[0].checksum, options.offline).dir
+        } catch (ex : kqtc.pkg.errors.SourceException) {
+            if not options.offline {
+                throw ex
+            }
+            return false
+        }
+        var tool_signer : string = kqtc.pkg.kqp.signer_of("{name} {package.version().to_string()}", dir)
+        kqtc.pkg.kqp.require_signer("{name} {package.version().to_string()}", tool_signer, package.signer, true)
+        var tool_index : string = package.index_name
+        if tool_index.len() == 0 {
+            tool_index = kqtc.pkg.manifest.DEFAULT_INDEX
+        }
+        kqtc.pkg.config.require_index_signer("{name} {package.version().to_string()}", tool_index, options.config.index(tool_index), tool_signer)
+        if (kqtc.pkg.kqp.info(dir)["package"]["checksum"].as_string()) != checksum {
+            kqtc.pkg.errors.orchestrator_error("tool '{tool.name()}' {package.version().to_string()}: the index lists a .kqp built from other sources than the version's ({checksum})", "")
+        }
+        _check_nxp(dir, name, package.version().to_string(), toolchain, tool.graph())
+        var bin : string = kqtc.pkg.util.join(dir, "bin")
+        if not fs.is_file(kqtc.pkg.util.join(bin, tool.name() + kqtc.names.program_ext())) {
+            return false
+        }
+        _log("    Prebuilt {name} {package.version().to_string()} (tool, release .kqp)")
+        if fs.is_dir(entry) {
+            fs.remove_dir(entry, true)
+        }
+        fs.copy_tree(bin, entry)
+        io.file.write_file(kqtc.pkg.util.join(entry, NXP_MARK), fitting[0].checksum + "\n")
+        return true
+    }
+    return false
+}
+
+/#
+Where a tool's program is (spec 6.11 *Tools*): its build entry in the store, built in
+`release`; for a tool from a built package (`sha256:` checksum), the unpacked archive's
+`bin/` (spec 9.5 rule 4).
+@param store      The store.
+@param name       The tool's package.
+@param version    Its version.
+@param checksum   Its checksum.
+@param toolchain  The toolchain's version key.
+@param stdlib     The standard library's identity.
+@returns          The directory holding `<name>.kqx`.
+#/
+export fn tool_entry(store : kqtc.pkg.store.Store, name : string, version : semver.Version, checksum : string, toolchain : string, stdlib : string) -> string {
+    if checksum.starts_with("sha256:") {
+        return kqtc.pkg.util.join(store.nxp_entry(name, version, checksum.substring(7, checksum.len())), "bin")
+    }
+    return store.build_artifact_path(name, version, checksum, "release", toolchain, stdlib)
+}
+
+/#
+How `koloq exec` runs `tool` (spec 6.24): the toolchain checked, the tool built when its
+program is not in the store, then `[nvm, "-l", <entry>, <entry>/<tool>.kqx]`.
+@param tool      The tool.
+@param root      The project's root manifest (its `[toolchain]`).
+@param options   The build options (the store, the compile mode).
+@returns         The command line, its program's arguments to append.
+#/
+export fn tool_command(tool : kqtc.pkg.resolve.ResolvedTool, root : kqtc.pkg.manifest.Manifest, options : Options) -> array<string> {
+    var toolchain : kqtc.pkg.toolchain.ToolchainIdentity = _check_toolchain(root)
+    var entry : string = _ensure_tool_built(tool, options, toolchain)
+    return [toolchain.kqvm_path(), "-l", entry, kqtc.pkg.util.join(entry, tool.name() + kqtc.names.program_ext())]
+}
+
+/#
+The `before` steps of `manifest` alone, as a build runs them (`koloq doc`, spec 6.14).
+@param manifest     The package.
+@param package_dir  Its directory.
+@param root_dir     The project root.
+@param root         The project's root manifest (its `[toolchain]`).
+@param graph        The project's graph, its tools resolved.
+@param options      The build options (`target_root`, the store).
+#/
+export fn run_before_steps(manifest : kqtc.pkg.manifest.Manifest, package_dir : string, root_dir : string, root : kqtc.pkg.manifest.Manifest, graph : kqtc.pkg.resolve.ResolvedGraph, options : Options) {
+    if manifest.build_before().len() == 0 {
+        return
+    }
+    var toolchain : kqtc.pkg.toolchain.ToolchainIdentity = _check_toolchain(root)
+    var out_dir : string = kqtc.pkg.util.join(_target_root(root, root_dir, options.target_root), options.profile_name)
+    _run_steps("before", manifest, package_dir, root_dir, out_dir, graph.tools(), [], options, toolchain)
+}
+
+/# The SHA-256 of a step's inputs, in order (spec 6.11): each path, then its content -- a directory as its files. #/
+fn _inputs_part(package_dir : string, inputs : array<string>, var parts : array<string>) {
+    for var input in inputs {
+        var p : string = kqtc.pkg.util.join(package_dir, input)
+        parts.append(input)
+        if fs.is_file(p) {
+            parts.append(_sha256_file(p))
+        } else if fs.is_dir(p) {
+            for var f in kqtc.pkg.checksum.tree_files(p) {
+                parts.append(f)
+                parts.append(_sha256_file(kqtc.pkg.util.join(p, f)))
+            }
+        } else {
+            parts.append("missing")
+        }
+    }
+}
+
+/# A step's key: its tool's name, version and checksum, its `args`, its `inputs` (spec 6.11), and `extra` (an `after` step's artifacts). #/
+fn _step_key(step : kqtc.pkg.manifest.BuildStep, tool : kqtc.pkg.resolve.ResolvedTool, package_dir : string, extra : array<string>) -> string {
+    var p : kqtc.pkg.resolve.ResolvedPackage = tool.package()
+    var parts : array<string> = ["step-1", tool.name(), p.version().to_string(), p.materialized().checksum(), "args"]
+    parts.extend(step.args())
+    parts.append("inputs")
+    _inputs_part(package_dir, step.inputs(), parts)
+    parts.append("artifacts")
+    parts.extend(extra)
+    var nul : string = "\0"
+    return encoding.codecs.hex_encode(crypto.sha256(parts.join(nul).encode_utf8()))
+}
+
+fn _read_lines(path : string) -> array<string> {
+    var out : array<string> = []
+    if fs.is_file(path) {
+        for var line in io.file.read_file(path).split("\n") {
+            if line.len() > 0 {
+                out.append(line)
+            }
+        }
+    }
+    return out
+}
+
+/#
+Runs `manifest`'s `when` steps (`before`, `after`; spec 6.11 rule 6): each in order,
+when its key differs from the one recorded in `record`, one of its `outputs` is missing,
+or (`before`) `options.force_steps`; the record updated after each.
+#/
+fn _run_steps(when : string, manifest : kqtc.pkg.manifest.Manifest, package_dir : string, root_dir : string, out_dir : string, tools : array<kqtc.pkg.resolve.ResolvedTool>, artifacts : array<BuiltArtifact>, options : Options, toolchain : kqtc.pkg.toolchain.ToolchainIdentity) {
+    var steps : array<kqtc.pkg.manifest.BuildStep> = manifest.build_before()
+    var record : string = kqtc.pkg.util.join(kqtc.pkg.util.join(kqtc.pkg.util.dirname(out_dir), ".fingerprint"), manifest.name() + ".before")
+    var extra : array<string> = []
+    if when == "after" {
+        steps = manifest.build_after()
+        record = kqtc.pkg.util.join(kqtc.pkg.util.join(out_dir, ".fingerprint"), manifest.name() + ".after")
+        for var a in artifacts {
+            extra.append(a.kind + " " + _sha256_file(a.path))
+        }
+    }
+    if steps.len() == 0 {
+        return
+    }
+    var recorded : array<string> = _read_lines(record)
+    var i : int32 = 0
+    while i < steps.len() {
+        var step : kqtc.pkg.manifest.BuildStep = steps[i]
+        var tool : kqtc.pkg.resolve.ResolvedTool = _tool_named(tools, step.tool())
+        var key : string = _step_key(step, tool, package_dir, extra)
+        var base : string = package_dir
+        if when == "after" {
+            base = out_dir
+        }
+        var missing : bool = false
+        for var o in step.outputs() {
+            if not fs.exists(kqtc.pkg.util.join(base, o)) {
+                missing = true
+            }
+        }
+        var forced : bool = when == "before" and options.force_steps
+        if not forced and not missing and i < recorded.len() and recorded[i] == key {
+            i = i + 1
+            continue
+        }
+        var entry : string = _ensure_tool_built(tool, options, toolchain)
+        _log("     Running {step.tool()} ({when} {manifest.name()})")
+        var argv : array<string> = ["-l", entry, kqtc.pkg.util.join(entry, step.tool() + kqtc.names.program_ext())]
+        argv.extend(step.args())
+        var cmd : process.Command = process.Command.create(toolchain.kqvm_path()).args(argv).stdin(process.Stdio.NULL).current_dir(package_dir)
+        var variables : array<string> = tool_env(entry, root_dir, manifest.name(), package_dir)
+        if when == "after" {
+            for var v in ["KOLOQ_OUT_DIR", out_dir, "KOLOQ_PROFILE", options.profile_name] {
+                variables.append(v)
+            }
+            for var a in artifacts {
+                variables.append("KOLOQ_ARTIFACT_" + kqtc.names.public_kind(a.kind).upper())
+                variables.append(a.path)
+            }
+        }
+        var k : int32 = 0
+        while k < variables.len() {
+            cmd = cmd.env(variables[k], variables[k + 1])
+            k = k + 2
+        }
+        var problem : string = ""
+        var out : process.Output = process.Output()
+        try {
+            out = cmd.output()
+        } catch (e : process.ProcessException) {
+            problem = e.message
+        }
+        if problem.len() > 0 {
+            _step_error("could not run build step '{step.tool()}' of {manifest.name()}: {problem}", package_dir, when, i)
+        }
+        io.eprint(_text(process.stdout_string(out)) + _text(process.stderr_string(out)))
+        if _json_messages {
+            var e : encoding.json.JsonValue = encoding.json.json_object()
+            e.set("reason", encoding.json.json_string("step"))
+            e.set("package", encoding.json.json_string(manifest.name()))
+            e.set("tool", encoding.json.json_string(step.tool()))
+            e.set("when", encoding.json.json_string(when))
+            e.set("status", encoding.json.json_int(cast<int64>(out.code)))
+            emit_event(e)
+        }
+        if out.code != 0 {
+            _step_error("build step '{step.tool()}' of {manifest.name()} failed (exit {out.code})", package_dir, when, i)
+        }
+        for var o in step.outputs() {
+            if not fs.exists(kqtc.pkg.util.join(base, o)) {
+                _step_error("build step '{step.tool()}' of {manifest.name()} did not write {o}", package_dir, when, i)
+            }
+        }
+        while recorded.len() <= i {
+            recorded.append("")
+        }
+        recorded[i] = key
+        fs.mkdir_all(kqtc.pkg.util.dirname(record))
+        fs.write_text_atomic(record, recorded.join("\n") + "\n")
+        i = i + 1
+    }
+}
+
+/#
+The variables a tool runs with (spec 7.1): `KOLOQ_ROOT`, `KOLOQ_PACKAGE`,
+`KOLOQ_PACKAGE_DIR`, and `KOLOQ_RESOURCE_PATH` beginning with its own resources.
+@param entry        The tool's build entry.
+@param root_dir     The project root.
+@param package      The package whose tool it is.
+@param package_dir  Its directory.
+@returns            Names and values, alternately.
+#/
+export fn tool_env(entry : string, root_dir : string, package : string, package_dir : string) -> array<string> {
+    var resources : string = kqtc.pkg.util.join(entry, RESOURCES_DIR)
+    var existing : string = kqtc.names.env("RESOURCE_PATH", "")
+    if existing.len() > 0 {
+        resources = resources + kqtc.pkg.util.path_list_separator() + existing
+    }
+    // Sorted by name, as `--print` writes them.
+    return ["KOLOQ_RESOURCE_PATH", resources, "KOLOQ_PACKAGE", package, "KOLOQ_PACKAGE_DIR", package_dir, "KOLOQ_ROOT", root_dir]
+}
+
+/#
+The tools the steps of `manifests` will run, as the lock gives them, `<name> <version>
+(<source>)` sorted; and the warning (spec 6.11 rule 6) when they are not those
+`<target root>/.fingerprint/tools` records. @returns The record to write once they ran, "" when no step.
+#/
+fn _announce_tools(target_root : string, manifests : array<kqtc.pkg.manifest.Manifest>, tools : array<kqtc.pkg.resolve.ResolvedTool>, root_dir : string) -> string {
+    var names : array<string> = []
+    for var m in manifests {
+        for var n in _step_tool_names(m) {
+            if not names.contains(n) {
+                names.append(n)
+            }
+        }
+    }
+    if names.len() == 0 {
+        return ""
+    }
+    var rows : array<string> = []
+    for var n in kqtc.pkg.util.sorted_strings(names) {
+        var p : kqtc.pkg.resolve.ResolvedPackage = _tool_named(tools, n).package()
+        rows.append("{n} {p.version().to_string()} ({kqtc.pkg.resolve.lock_source_of(p.source(), root_dir)})")
+    }
+    var text : string = rows.join("\n") + "\n"
+    var path : string = kqtc.pkg.util.join(kqtc.pkg.util.join(target_root, ".fingerprint"), "tools")
+    if not fs.is_file(path) or io.file.read_file(path) != text {
+        _log("warning: this build runs tools: {rows.join(", ")}")
+    }
+    return text
+}
+
+fn _record_tools(target_root : string, text : string) {
+    if text.len() == 0 {
+        return
+    }
+    var path : string = kqtc.pkg.util.join(kqtc.pkg.util.join(target_root, ".fingerprint"), "tools")
+    fs.mkdir_all(kqtc.pkg.util.dirname(path))
+    fs.write_text_atomic(path, text)
+}
+
+/#
+`_build_root` with the package's build steps around it (spec 6.11 rule 6): its `before`
+steps, its fingerprint with their tools, then its `after` steps.
+#/
+fn _build_with_steps(manifest : kqtc.pkg.manifest.Manifest, package_dir : string, graph : kqtc.pkg.resolve.ResolvedGraph, var options : Options, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, lib_dirs : array<string>, output_dir : string, profile : kqtc.pkg.manifest.Profile, has_direct : bool, direct : array<string>, root_dir : string) -> array<BuiltArtifact> {
+    var tools : array<kqtc.pkg.resolve.ResolvedTool> = graph.tools()
+    if not options.no_steps {
+        _run_steps("before", manifest, package_dir, root_dir, output_dir, tools, [], options, toolchain)
+    }
+    options.steps_part = _steps_part(manifest, tools)
+    var built : array<BuiltArtifact> = _build_root(manifest, package_dir, graph, options, toolchain, lib_dirs, output_dir, profile, has_direct, direct)
+    options.steps_part = ""
+    if not options.no_steps {
+        _run_steps("after", manifest, package_dir, root_dir, output_dir, tools, built, options, toolchain)
+    }
+    return built
+}

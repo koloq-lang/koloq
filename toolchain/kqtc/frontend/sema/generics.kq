@@ -1,0 +1,1618 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Generic functions: the instance a call makes of one (the generic
+candidates collected, their type arguments inferred, the function
+copied).
+
+A generic function is a declaration with type parameters. A call binds each
+parameter to a type -- written after the name, or inferred from the arguments
+--, and the function is instantiated for those types: a copy of its
+declaration, where each type parameter names its type, with an id of its own
+and a body analysed like any other. One instance serves every call that binds
+the same types.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.names
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+import kqtc.diag.diagnostic
+import kqtc.diag.span
+
+/# The position of the type parameter `param` (a declaration node) among `params`, -1 when it is not one of them. #/
+fn _param_index(s : Sema, params : array<int32>, param : int32) -> int32 {
+    var i : int32 = 0
+    while i < params.len() {
+        if params[i] == param or s.name_of(params[i]) == s.name_of(param) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/#
+Bind the type parameters the type `pt` of a parameter names, from the type `at`
+of its argument (`_infer_from_types`). `before` holds what earlier arguments
+bound: a parameter bound there stands for its type and is not looked at again;
+`now` what this argument binds, where one name must keep one type. False when
+it does not: the function is not the one called.
+#/
+fn _bind(var s : Sema, params : array<int32>, pt : int32, at : int32, before : array<int32>, var now : array<int32>) -> bool {
+    if pt < 0 or at < 0 {
+        return true
+    }
+    if s.types.codes[pt] == kqtc.frontend.syntax.SYN_TYPE_PARAM {
+        var i : int32 = kqtc.frontend.sema._param_index(s, params, s.types.decls[pt])
+        if i < 0 or before[i] >= 0 {
+            return true
+        }
+        if now[i] >= 0 {
+            return kqtc.frontend.sema.same_type(s, now[i], at)
+        }
+        now[i] = at
+        return true
+    }
+    var ta : int32 = kqtc.frontend.sema.true_type(s, at)
+    if ta < 0 or s.types.codes[ta] != s.types.codes[pt] {
+        return true
+    }
+    var code : uint16 = s.types.codes[pt]
+    if code != kqtc.frontend.syntax.SYN_ARRAY and code != kqtc.frontend.syntax.SYN_FUTURE and code != kqtc.frontend.syntax.SYN_STREAM and code != kqtc.frontend.syntax.SYN_POINTER and code != kqtc.frontend.syntax.SYN_ITERATOR and code != kqtc.frontend.syntax.SYN_MAP and code != kqtc.frontend.syntax.SYN_TUPLE and code != kqtc.frontend.syntax.SYN_VARIANT and code != kqtc.frontend.syntax.SYN_FUNCTION {
+        return true
+    }
+    if s.types.counts[pt] != s.types.counts[ta] {
+        return false
+    }
+    var k : int32 = 0
+    while k < s.types.counts[pt] {
+        if not kqtc.frontend.sema._bind(s, params, s.types.child(pt, k), s.types.child(ta, k), before, now) {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+/#
+The table where each of the type parameters `params` names the type `bound`
+gives it, above the table `t`: the constraints are read there, so that one
+naming a parameter (`T isfrom Equatable<T>`) names its type.
+#/
+fn _constraint_table(var s : Sema, t : int32, params : array<int32>, bound : array<int32>) -> int32 {
+    var ct : int32 = s.symbols.add_table(-1, t)
+    var i : int32 = 0
+    while i < params.len() and i < bound.len() {
+        var alias : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL, s.tree.lines[params[i]], s.tree.columns[params[i]], s.name_of(params[i]))
+        s.decl_type[alias] = bound[i]
+        s.const_state[alias] = kqtc.frontend.sema.DEFINED
+        s.bound_param[alias] = true
+        _ = s.declare(ct, s.name_of(params[i]), alias, true)
+        i = i + 1
+    }
+    return ct
+}
+
+/# Whether the type `t` holds the constraint `isfrom wanted`: it is `wanted`, made from it, a class that extends it or holds it, or a value type an extension makes hold it. #/
+export fn holds_constraint(var s : Sema, t : int32, wanted : int32) -> bool {
+    if kqtc.frontend.sema.made_from(s, t, wanted) {
+        return true
+    }
+    var want : int32 = kqtc.frontend.sema.class_of(s, wanted)
+    if want < 0 {
+        return false
+    }
+    var cls : int32 = kqtc.frontend.sema.class_of(s, t)
+    if cls >= 0 {
+        return kqtc.frontend.sema.derives(s, cls, want) or kqtc.frontend.sema._derives_instance(s, cls, want, [])
+    }
+    return kqtc.frontend.sema.value_implements(s, t, want) or kqtc.frontend.sema.derived_holds(s, t, want)
+}
+
+/#
+Whether the class `cls` extends, directly or not, an instance of the generic class or
+interface `want` is an instance of, for the same types: an instance a library's class
+names in its metadata (`implements Ordered<Weight>`) is made from the template as the
+library carries it, the program's from the template as the program reads it.
+#/
+fn _derives_instance(s : Sema, cls : int32, want : int32, var seen : array<int32>) -> bool {
+    if cls < 0 or seen.contains(cls) or not s.class_extends.contains(cls) {
+        return false
+    }
+    seen.append(cls)
+    for var parent in s.class_extends[cls] {
+        if kqtc.frontend.sema._same_instance(s, parent, want) or kqtc.frontend.sema._derives_instance(s, parent, want, seen) {
+            return true
+        }
+    }
+    return false
+}
+
+/# Whether the classes `a` and `b` are instances of one generic declaration -- of one name, from one module -- for the same types. #/
+fn _same_instance(s : Sema, a : int32, b : int32) -> bool {
+    if a < 0 or b < 0 or not s.instance_of.contains(a) or not s.instance_of.contains(b) {
+        return false
+    }
+    var ga : int32 = s.instance_of[a]
+    var gb : int32 = s.instance_of[b]
+    if ga != gb and (s.name_of(ga) != s.name_of(gb) or s.external.contains(ga) != s.external.contains(gb)) {
+        return false
+    }
+    if ga != gb and s.external.contains(ga) and s.external[ga] != s.external[gb] {
+        return false
+    }
+    var ba : array<int32> = s.instance_bound[a]
+    var bb : array<int32> = s.instance_bound[b]
+    if ba.len() != bb.len() {
+        return false
+    }
+    var i : int32 = 0
+    while i < ba.len() {
+        if not kqtc.frontend.sema.same_type(s, ba[i], bb[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/# Whether the constraint `constraint` is the family `actor interface`. #/
+export fn actor_interface_family(s : Sema, constraint : int32) -> bool {
+    return s.tree.kinds[constraint] == kqtc.frontend.ast.NodeKind.TYPE_FAMILY and s.tree.texts[constraint] == "actor interface"
+}
+
+/# Whether the constraint `constraint` is the family `not exclusive` (`<T is not exclusive>`). #/
+export fn not_exclusive_family(s : Sema, constraint : int32) -> bool {
+    return s.tree.kinds[constraint] == kqtc.frontend.ast.NodeKind.TYPE_FAMILY and s.tree.texts[constraint] == "not exclusive"
+}
+
+/# The text of a constraint as written: `is int`, `isfrom Comparable<int32>`, with the type it names once resolved. #/
+fn _constraint_text(s : Sema, constraint : int32, wanted : int32) -> string {
+    var named : string = s.tree.texts[constraint]
+    if s.tree.kinds[constraint] != kqtc.frontend.ast.NodeKind.TYPE_FAMILY {
+        named = kqtc.frontend.sema._type_label(s, wanted)
+    }
+    if s.tree.flag(constraint, kqtc.frontend.ast.Attr.ISFROM) {
+        return "isfrom " + named
+    }
+    return named
+}
+
+/#
+Whether the types `bound` satisfy the constraints of the type parameters
+`params`, read from the table `t`: -1 when they do; else the position of the
+first parameter one constraint of which its type does not satisfy, with the
+constraint's text in `why`. -2 when a constraint does not resolve: an error
+reported there, or what is not covered yet (`met_pending`).
+#/
+export fn unmet_constraint(var s : Sema, params : array<int32>, bound : array<int32>, t : int32, var why : array<string>) -> int32 {
+    var constrained : bool = false
+    for var p in params {
+        if s.tree.child(p, kqtc.frontend.ast.Role.CONSTRAINT) >= 0 {
+            constrained = true
+        }
+    }
+    if not constrained {
+        return -1
+    }
+    var ct : int32 = kqtc.frontend.sema._constraint_table(s, t, params, bound)
+    var k : int32 = 0
+    while k < params.len() and k < bound.len() {
+        for var constraint in s.tree.children(params[k], kqtc.frontend.ast.Role.CONSTRAINT) {
+            if kqtc.frontend.sema.actor_interface_family(s, constraint) {
+                // `is actor interface`: an actor interface, or an instance of a generic one.
+                var held_kind : int32 = kqtc.frontend.sema.class_of(s, bound[k])
+                if not (held_kind >= 0 and kqtc.frontend.sema.is_interface(s, held_kind) and kqtc.frontend.sema.is_actor(s, held_kind)) {
+                    why.append("actor interface")
+                    return k
+                }
+                continue
+            }
+            if kqtc.frontend.sema.not_exclusive_family(s, constraint) {
+                // `is not exclusive`: no exclusive class in the type, at any depth (rule 4 of 10.5).
+                var reason : string = kqtc.frontend.sema.exclusive_reason(s, bound[k])
+                if reason != "" {
+                    why.append("is not exclusive (" + reason + ")")
+                    return k
+                }
+                continue
+            }
+            var mark : int32 = s.reported
+            var wanted : int32 = kqtc.frontend.sema.resolve_type(s, constraint, ct, false, false)
+            if wanted < 0 or s.failed_since(mark) {
+                return -2
+            }
+            var held : bool = false
+            if s.tree.flag(constraint, kqtc.frontend.ast.Attr.ISFROM) {
+                held = kqtc.frontend.sema.holds_constraint(s, bound[k], wanted)
+            } else {
+                // A type of the family the constraint names, else that very type.
+                held = kqtc.frontend.sema.same_type(s, bound[k], wanted)
+            }
+            if not held {
+                why.append(kqtc.frontend.sema._constraint_text(s, constraint, wanted) + kqtc.frontend.sema.derived_note(s, bound[k], wanted))
+                return k
+            }
+        }
+        k = k + 1
+    }
+    return -1
+}
+
+/# Everything the analysis of a body keeps about the function it is in: saved while an instance is analysed from within another body. #/
+class _BodyState {
+    var body_fn : int32
+    var body_class : int32
+    var body_return : int32
+    var body_returns : bool
+    var tracking : bool
+    var moved : map<int32, int32>
+    var frozen_at : int32
+    var alias_of : map<int32, array<string>>
+    var met_pending : bool
+    var muted : int32
+
+    fn init(s : Sema) var {
+        self.body_fn = s.body_fn
+        self.body_class = s.body_class
+        self.body_return = s.body_return
+        self.body_returns = s.body_returns
+        self.tracking = s.tracking
+        self.moved = s.moved
+        self.alias_of = s.alias_of
+        self.frozen_at = s.frozen_at
+        self.met_pending = s.met_pending
+        self.muted = s.muted
+    }
+
+    fn restore(var s : Sema) {
+        s.body_fn = self.body_fn
+        s.body_class = self.body_class
+        s.body_return = self.body_return
+        s.body_returns = self.body_returns
+        s.tracking = self.tracking
+        s.moved = self.moved
+        s.alias_of = self.alias_of
+        s.frozen_at = self.frozen_at
+        s.met_pending = self.met_pending
+        s.muted = self.muted
+    }
+}
+
+/#
+The instance of the generic function `g`, declared in the table `t`, for the
+types `bound` of its type parameters `params`:
+made once, with its id, its signature and its body analysed where it is made.
+#/
+fn _instance(var s : Sema, g : int32, t : int32, params : array<int32>, bound : array<int32>) -> int32 {
+    var key : string = "{g}"
+    for var b in bound {
+        key = key + "|" + kqtc.frontend.types.instance_element_key(s.types, b, s.tree)
+    }
+    if s.instances.contains(key) {
+        var known : int32 = s.instances[key]
+        if s.pending.contains(known) or s.body_pending.contains(known) {
+            s.met_pending = true
+        }
+        return known
+    }
+    var inst : int32 = s.tree.copy_subtree(g)
+    for var p in s.tree.children(inst, kqtc.frontend.ast.Role.TYPE_PARAMS) {
+        s.tree.remove(p)
+    }
+    s.instances[key] = inst
+    s.instance_of[inst] = g
+    s.instance_bound[inst] = bound
+    var label : string = s.name_of(g) + "<"
+    var li : int32 = 0
+    while li < params.len() and li < bound.len() {
+        if li > 0 {
+            label = label + ","
+        }
+        label = label + s.name_of(params[li]) + ":" + kqtc.frontend.sema._type_label(s, bound[li])
+        li = li + 1
+    }
+    s.instance_label[inst] = label + ">"
+    s.instance_order.append(inst)
+    if s.id_owner.contains(g) {
+        // An instance of a library's function is numbered by that library.
+        s.id_owner[inst] = s.id_owner[g]
+    }
+    if s.external.contains(g) {
+        s.external[inst] = s.external[g]
+    }
+    // Each type parameter names its type, for the signature and the body.
+    var it : int32 = s.symbols.add_table(inst, t)
+    var i : int32 = 0
+    while i < params.len() {
+        var alias : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL, s.tree.lines[params[i]], s.tree.columns[params[i]], s.name_of(params[i]))
+        s.decl_type[alias] = bound[i]
+        s.const_state[alias] = kqtc.frontend.sema.DEFINED
+        s.bound_param[alias] = true
+        _ = s.declare(it, s.name_of(params[i]), alias, true)
+        i = i + 1
+    }
+    s.instance_table[inst] = it
+    var saved : _BodyState = _BodyState(s)
+    var mark : int32 = s.reported
+    var reported_from : int32 = s.bag.items.len()
+    s.body_class = -1
+    var member : int32 = kqtc.frontend.sema.member_of(s, g)
+    if member >= 0 {
+        // An instance of a generic method: analysed as a method of its class.
+        s.body_class = kqtc.frontend.sema._class_holding(s, member)
+    }
+    if s.fn_ext_type.contains(g) {
+        // An instance of a generic method of an extension: its receiver is a
+        // variable of the body, of the type the extension is written for.
+        var holder : int32 = s.tree.parents[g]
+        while holder >= 0 and s.tree.kinds[holder] != kqtc.frontend.ast.NodeKind.EXTENSION_DECL {
+            holder = s.tree.parents[holder]
+        }
+        if holder >= 0 {
+            var receiver_text : string = kqtc.frontend.sema.receiver_name(s, holder)
+            if s.ext_var.contains(g) {
+                // A method copied into the table of a type: named by the extension it is written in.
+                receiver_text = s.ext_var[g]
+            }
+            var receiver : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.ARGUMENT, s.tree.lines[g], s.tree.columns[g], receiver_text)
+            s.tree.set_flag(receiver, kqtc.frontend.ast.Attr.MUTABLE, true)
+            s.decl_type[receiver] = s.fn_ext_type[g]
+            s.ext_receiver[inst] = receiver
+            s.fn_ext_type[inst] = s.fn_ext_type[g]
+            if s.tree.child(g, kqtc.frontend.ast.Role.BLOCK) >= 0 and s.tree.extra_text(g, kqtc.frontend.ast.Attr.EXTERNAL_KEY).len() == 0 {
+                var param_names : array<string> = []
+                for var p in params {
+                    param_names.append(s.name_of(p))
+                }
+                kqtc.frontend.sema.name_generated_file(s, s.fn_ext_type[g], param_names, bound, s.name_of(g))
+            }
+        }
+    }
+    s.tracking = false
+    s.muted = 0
+    if s.giver >= 0 or s.text_check >= 0 {
+        // Checked for what it gives a `not exclusive` parameter (`check_exclusive_givers`)
+        // or for the texts it writes (`check_template_texts`): bound to archetypes, its body
+        // says nothing of its own.
+        s.muted = 1
+    }
+    s.met_pending = false
+    // A function a library carries as source is analysed with what the unit
+    // knows: an error met there is something not covered yet.
+    var lenient : bool = s.id_owner.contains(g)
+    if lenient {
+        s.muted = 1
+        kqtc.frontend.sema.enter_library_source(s)
+    }
+    kqtc.frontend.sema.ensure_signature(s, inst, it)
+    // Bound to the archetypes of another generic's check (`sorted<T>(a)` in the body of a
+    // `sort_in_place<T isfrom Comparable<T>>`), a generic checked on its own archetypes is
+    // not analysed again: its signature and its constraints are what the caller's check needs.
+    if kqtc.frontend.sema.has_body(s, inst) and not (g != s.template_checked and kqtc.frontend.sema._bound_to_archetypes(s, bound) and kqtc.frontend.sema._checked_on_template(s, g)) {
+        kqtc.frontend.sema._function_body(s, inst, it)
+    }
+    if lenient {
+        kqtc.frontend.sema.exit_library_source(s)
+    }
+    saved.restore(s)
+    if lenient and s.failed_since(mark) {
+        s.reported = mark
+        s.body_pending[inst] = true
+    }
+    if s.failed_since(mark) {
+        // An error in the instance: reported, where the generic is written, and
+        // the function is not one the call may select -- nor kept: the next
+        // call that binds the same types makes it, and reports it, again.
+        s.reported = mark
+        s.bag.allow_again(reported_from)
+        if s.ahead > 0 and s.muted > 0 and s.giver < 0 and s.text_check < 0 {
+            // Made by a block analysed before its turn: the call that asked
+            // for it is not met again, and its error is reported now.
+            s.report_next = true
+        }
+        _ = s.instances.remove(key)
+        var listed : int32 = s.instance_order.len() - 1
+        while listed >= 0 {
+            if s.instance_order[listed] == inst {
+                s.instance_order.remove(listed)
+                break
+            }
+            listed = listed - 1
+        }
+        return -1
+    }
+    if s.pending.contains(inst) or s.body_pending.contains(inst) {
+        s.met_pending = true
+    }
+    return inst
+}
+
+/#
+The instance of the generic function `g` of the function table `f` the call
+`call` makes, given the operands `args` of its arguments and the types
+`written` after its name (`_infer_generic_types`): -1 when the call does not
+bind every type parameter, or binds one name to two types. Sets `met_pending`
+for what is not covered yet.
+#/
+export fn generic_instance(var s : Sema, g : int32, f : int32, call : int32, args : array<int32>, written : array<int32>) -> int32 {
+    var t : int32 = s.symbols.f_table[f]
+    var params : array<int32> = s.tree.children(g, kqtc.frontend.ast.Role.TYPE_PARAMS)
+    if s.refused.contains(g) {
+        return -1
+    }
+    if params.len() == 0 or s.tree.lines[g] <= 0 {
+        // A function known by its metadata only: not covered yet.
+        s.met_pending = true
+        return -1
+    }
+    kqtc.frontend.sema.ensure_signature(s, g, t)
+    if s.pending.contains(g) {
+        s.met_pending = true
+        return -1
+    }
+    var bound : array<int32> = []
+    for var p in params {
+        bound.append(-1)
+    }
+    if written.len() > 0 {
+        if written.len() != params.len() {
+            // Reported, and the function is not one the call may select.
+            s.error(call, kqtc.frontend.sema.NO_MATCHING_FUNCTION, "Wrong number of type arguments for generic function '" + s.name_of(g) + "'. Expected {params.len()}, got {written.len()}")
+            s.reported = s.reported - 1
+            return -1
+        }
+        var w : int32 = 0
+        while w < written.len() {
+            bound[w] = written[w]
+            w = w + 1
+        }
+    }
+    var formals : array<int32> = s.tree.children(g, kqtc.frontend.ast.Role.ARGUMENTS)
+    var needed : int32 = 0
+    for var formal in formals {
+        if s.tree.child(formal, kqtc.frontend.ast.Role.VALUE) < 0 {
+            needed = needed + 1
+        }
+    }
+    if args.len() < needed or args.len() > formals.len() {
+        return -1
+    }
+    var a : int32 = 0
+    var waiting : array<int32> = []
+    while a < args.len() {
+        if s.waiting_lambdas.contains(args[a]) {
+            // a lambda whose types its parameter gives: once the other arguments bound theirs
+            waiting.append(a)
+            a = a + 1
+            continue
+        }
+        var now : array<int32> = []
+        for var p in params {
+            now.append(-1)
+        }
+        var given : int32 = s.values.types[args[a]]
+        var given_code : uint16 = s.values.codes[args[a]]
+        if written.len() == 0 and (given_code == kqtc.frontend.syntax.SYN_LIST or given_code == kqtc.frontend.syntax.SYN_TUPLE_OPERAND) {
+            // A list or a tuple literal bound to a type parameter: the type a variable given it would have.
+            // Not a `{ ... }` one: a struct or a map, which the written type arguments or the parameter say.
+            var inferred : int32 = kqtc.frontend.sema._inferred_var_type(s, args[a])
+            if inferred >= 0 {
+                given = inferred
+                var call_params : array<int32> = s.tree.children(call, kqtc.frontend.ast.Role.PARAMS)
+                if a < call_params.len() and s.tree.child(call_params[a], kqtc.frontend.ast.Role.VALUE) >= 0 {
+                    s.bound_literal[s.tree.child(call_params[a], kqtc.frontend.ast.Role.VALUE)] = inferred
+                }
+            }
+        }
+        if written.len() == 0 and given >= 0 and given_code != kqtc.frontend.syntax.SYN_CAST and not s.values.runtime[args[a]] {
+            // A number written takes the type a variable given it would have: `one(3)` binds an int32.
+            given = kqtc.frontend.sema._at_least_int32(s, given)
+        }
+        if not kqtc.frontend.sema._bind(s, params, s.type_in(s.decl_type, formals[a]), given, bound, now) {
+            return -1
+        }
+        var k : int32 = 0
+        while k < now.len() {
+            if now[k] >= 0 {
+                bound[k] = now[k]
+            }
+            k = k + 1
+        }
+        a = a + 1
+    }
+    for var w in waiting {
+        // The lambda's parameters take the types bound so far; its result binds the rest.
+        var pt : int32 = s.type_in(s.decl_type, formals[w])
+        var open : array<bool> = [false]
+        var wanted : int32 = kqtc.frontend.sema.bound_type(s, kqtc.frontend.sema.true_type(s, pt), params, bound, open)
+        var n : int32 = s.waiting_lambdas[args[w]]
+        if wanted < 0 or s.types.codes[wanted] != kqtc.frontend.syntax.SYN_FUNCTION {
+            if s.muted == 0 {
+                kqtc.frontend.sema.lambda_type_unknown(s, n)
+            }
+            return -1
+        }
+        if not kqtc.frontend.sema.complete_lambda(s, args[w], n, wanted, open[0]) {
+            return -1
+        }
+        var now : array<int32> = []
+        for var p in params {
+            now.append(-1)
+        }
+        if not kqtc.frontend.sema._bind(s, params, s.type_in(s.decl_type, formals[w]), s.values.types[args[w]], bound, now) {
+            return -1
+        }
+        var k : int32 = 0
+        while k < now.len() {
+            if now[k] >= 0 {
+                bound[k] = now[k]
+            }
+            k = k + 1
+        }
+    }
+    for var b in bound {
+        if b < 0 {
+            return -1
+        }
+        var bc : uint16 = kqtc.frontend.sema.true_code(s, b)
+        if bc == kqtc.frontend.syntax.SYN_KEY_VALUE or bc == kqtc.frontend.syntax.SYN_LIST or bc == kqtc.frontend.syntax.SYN_FN_TABLE or bc == kqtc.frontend.syntax.SYN_TUPLE_OPERAND {
+            // A literal that has no type of its own yet: not covered yet.
+            s.met_pending = true
+            return -1
+        }
+    }
+    // The type each parameter is bound to satisfies its constraints (`_validate_type_constraint`).
+    var why : array<string> = []
+    var unmet : int32 = kqtc.frontend.sema.unmet_constraint(s, params, bound, t, why)
+    if unmet == -2 {
+        return -1
+    }
+    if unmet >= 0 {
+        kqtc.frontend.sema._note_giver(s, call, s.name_of(g), params, bound, unmet, why[0])
+        s.error(call, kqtc.frontend.sema.NO_MATCHING_FUNCTION, "Type " + kqtc.frontend.sema._type_label(s, bound[unmet]) + " does not satisfy constraint " + why[0])
+        return -1
+    }
+    var errors_before : int32 = s.bag.items.len()
+    var refused_before : int32 = s.exclusive_refused
+    s.exclusive_refused = -1
+    var made : int32 = kqtc.frontend.sema._instance(s, g, t, params, bound)
+    var refused : int32 = s.exclusive_refused
+    s.exclusive_refused = refused_before
+    if refused >= 0 and s.bag.items.len() == errors_before {
+        // A library's generic body, analysed muted: the copy it makes of an exclusive
+        // class is refused here, at the call.
+        s.error(call, kqtc.frontend.sema.EXCLUSIVE_COPIED, "`clone` of '" + s.name_of(refused) + "', an exclusive class, in the instance '" + s.name_of(g) + kqtc.frontend.sema._bound_label(s, bound) + "' this call makes: its objects are never copied -- give it by `mov`")
+        return -1
+    }
+    if made < 0 {
+        // An error in the instance is reported in the generic's body: each one names the
+        // call that made the instance.
+        var k : int32 = errors_before
+        while k < s.bag.items.len() {
+            var d : kqtc.diag.diagnostic.Diagnostic = s.bag.items[k]
+            d.add_note(kqtc.diag.span.Span(s.file, s.tree.lines[call], s.tree.columns[call], 1), "in the instance '" + s.name_of(g) + kqtc.frontend.sema._bound_label(s, bound) + "' this call makes")
+            k = k + 1
+        }
+    }
+    if made >= 0 and not s.instance_call.contains(made) {
+        // The function table keeps its instances, each with the call that made it.
+        s.instance_call[made] = call
+        s.symbols.f_instances[f].append(made)
+    }
+    return made
+}
+
+/#
+Whether the type `t` still names a type parameter, itself or in what it is made
+of: written in a generic declaration, it is no type to make an instance for.
+#/
+export fn open_type(s : Sema, t : int32, depth : int32) -> bool {
+    if t < 0 or depth > 16 {
+        return false
+    }
+    var code : uint16 = s.types.codes[t]
+    if code == kqtc.frontend.syntax.SYN_TYPE_PARAM or code == kqtc.frontend.syntax.SYN_DEFERRED_RESOLUTION_OPERAND {
+        return true
+    }
+    if code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or code == kqtc.frontend.syntax.SYN_STRUCT or code == kqtc.frontend.syntax.SYN_ENUM {
+        return false
+    }
+    var i : int32 = 0
+    while i < s.types.counts[t] {
+        if kqtc.frontend.sema.open_type(s, s.types.child(t, i), depth + 1) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/#
+The instance of the generic class `g` for the types `bound` of its type
+parameters: a class of its own,
+named `Name<types>` at the top of the unit, made once. Its table holds each
+type parameter as the type it names, then the members of a copy of the class.
+Each method takes an id as it is copied, then the constructors and the methods
+take the ids they keep; the bodies are analysed where the instance is made.
+-1 once an error is reported, or for what is not covered yet (`met_pending`).
+#/
+export fn class_instance(var s : Sema, g : int32, bound : array<int32>, site : int32) -> int32 {
+    var params : array<int32> = s.tree.children(g, kqtc.frontend.ast.Role.TYPE_PARAMS)
+    if params.len() != bound.len() or s.tree.lines[g] <= 0 or not s.owned_table.contains(g) {
+        // A wrong number of types, a class known by its metadata only: not covered yet.
+        s.met_pending = true
+        return -1
+    }
+    for var b in bound {
+        if b < 0 {
+            s.met_pending = true
+            return -1
+        }
+    }
+    if not kqtc.frontend.sema._constraints_met(s, params, bound, s.owned_table[g], site) {
+        return -1
+    }
+    var key : string = "class {g}"
+    var name : string = s.name_of(g) + "<"
+    var i : int32 = 0
+    while i < bound.len() {
+        key = key + "|" + kqtc.frontend.types.instance_element_key(s.types, bound[i], s.tree)
+        if i > 0 {
+            name = name + ","
+        }
+        name = name + kqtc.frontend.sema._type_label(s, bound[i])
+        i = i + 1
+    }
+    name = name + ">"
+    if s.instances.contains(key) {
+        if not s.declaring {
+            // Made while the unit was declared, named now that it is defined: its members are.
+            kqtc.frontend.sema.finish_instance(s, s.instances[key], false)
+        }
+        if s.pending.contains(s.instances[key]) {
+            s.met_pending = true
+        }
+        return s.instances[key]
+    }
+    var inst : int32 = s.tree.copy_subtree(g)
+    for var p in s.tree.children(inst, kqtc.frontend.ast.Role.TYPE_PARAMS) {
+        s.tree.remove(p)
+    }
+    s.tree.texts[inst] = name
+    s.instances[key] = inst
+    s.instance_of[inst] = g
+    s.instance_bound[inst] = bound
+    s.class_instances.append(inst)
+    s.instance_site[inst] = site
+    var saved : _BodyState = _BodyState(s)
+    s.body_class = -1
+    s.body_fn = -1
+    s.tracking = false
+    s.muted = s.text_check >= 0 ? 1 : 0
+    s.met_pending = false
+    // A class a library carries as source is analysed with what the unit
+    // knows: an error met there is something not covered yet.
+    var lenient : bool = s.external.contains(g)
+    var mark : int32 = s.reported
+    var first_before : string = s.muted_first
+    if lenient {
+        s.muted = 1
+        s.muted_first = ""
+        kqtc.frontend.sema.enter_library_source(s)
+    }
+    // Each type parameter names its type: for the classes the instance
+    // extends, then for its members and their bodies.
+    var aliases : array<int32> = []
+    // The names the class writes are looked up from where it is written: its
+    // module, then the unit.
+    var home : int32 = s.symbols.t_parent[s.owned_table[g]]
+    if home < 0 or not s.symbols.encloses(s.root_table, home) {
+        home = s.root_table
+    }
+    var naming : int32 = s.symbols.add_table(inst, home)
+    i = 0
+    while i < params.len() {
+        var alias : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL, s.tree.lines[params[i]], s.tree.columns[params[i]], s.name_of(params[i]))
+        s.decl_type[alias] = bound[i]
+        s.const_state[alias] = kqtc.frontend.sema.DEFINED
+        s.bound_param[alias] = true
+        aliases.append(alias)
+        _ = s.declare(naming, s.name_of(params[i]), alias, true)
+        i = i + 1
+    }
+    var parents : array<int32> = []
+    for var parent in s.tree.children(inst, kqtc.frontend.ast.Role.EXTENDS) {
+        parents.append(kqtc.frontend.sema.parent_class(s, parent, home, naming))
+    }
+    s.class_extends[inst] = parents
+    var ct : int32 = kqtc.frontend.sema.class_table(s, s.root_table, inst)
+    if ct >= 0 {
+        s.symbols.t_parent[ct] = home
+        i = 0
+        while i < params.len() {
+            _ = s.declare(ct, s.name_of(params[i]), aliases[i], true)
+            i = i + 1
+        }
+        kqtc.frontend.sema.declare_members(s, inst)
+        // The copy of each method takes an id; the ones the members keep come after.
+        for var member in kqtc.frontend.sema._members(s, inst) {
+            if s.tree.kinds[member] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or s.tree.kinds[member] == kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+                _ = s.fn_id_for(member)
+            }
+        }
+        if s.declaring {
+            // Made by a declaration of the unit, before any is defined: its
+            // members and its bodies wait for those of the unit.
+            s.unfinished[inst] = 1
+            s.unfinished_order.append(inst)
+        } else {
+            kqtc.frontend.sema.define_class(s, s.root_table, inst)
+            // made by a body: after the unit's classes were marked
+            kqtc.frontend.sema.mark_class_holders(s, inst)
+            kqtc.frontend.sema._instance_bodies(s, inst)
+        }
+    }
+    var inner_pending : bool = s.met_pending
+    saved.restore(s)
+    if lenient {
+        kqtc.frontend.sema.exit_library_source(s)
+        if s.failed_since(mark) {
+            s.reported = mark
+            inner_pending = true
+            kqtc.frontend.sema._note_class_refusal(s, inst)
+        }
+        s.muted_first = first_before
+    }
+    if inner_pending {
+        // What the instance makes in its turn is not known: so is what uses it.
+        s.pending[inst] = true
+        s.met_pending = true
+    }
+    return inst
+}
+
+/# The instance `inst` of a library's generic class met an error, the first one kept in `muted_first`: what a call that names it says. #/
+fn _note_class_refusal(var s : Sema, inst : int32) {
+    if s.muted_first.len() > 0 and not s.class_refusals.contains(inst) {
+        s.class_refusals[inst] = "the class '" + s.name_of(inst) + "' a library declares does not compile: " + s.muted_first
+    }
+}
+
+/#
+Go on with the instance `inst` of a generic class made while the unit was
+declared: its members are defined, and with `bodies` its bodies analysed --
+as `class_instance` does at once for an instance made later.
+#/
+export fn finish_instance(var s : Sema, inst : int32, bodies : bool) {
+    if inst < 0 or not s.unfinished.contains(inst) {
+        return
+    }
+    var stage : int32 = s.unfinished[inst]
+    if stage == 2 and not bodies {
+        return
+    }
+    var saved : _BodyState = _BodyState(s)
+    s.body_class = -1
+    s.body_fn = -1
+    s.tracking = false
+    s.muted = s.text_check >= 0 ? 1 : 0
+    s.met_pending = false
+    var lenient : bool = s.instance_of.contains(inst) and s.external.contains(s.instance_of[inst])
+    var mark : int32 = s.reported
+    var first_before : string = s.muted_first
+    if lenient {
+        s.muted = 1
+        s.muted_first = ""
+        kqtc.frontend.sema.enter_library_source(s)
+    }
+    if stage == 1 {
+        s.unfinished[inst] = 2
+        kqtc.frontend.sema.define_class(s, s.root_table, inst)
+        kqtc.frontend.sema.mark_class_holders(s, inst)
+    }
+    if bodies {
+        _ = s.unfinished.remove(inst)
+        kqtc.frontend.sema._instance_bodies(s, inst)
+    }
+    var inner_pending : bool = s.met_pending
+    saved.restore(s)
+    if lenient {
+        kqtc.frontend.sema.exit_library_source(s)
+        if s.failed_since(mark) {
+            s.reported = mark
+            inner_pending = true
+            kqtc.frontend.sema._note_class_refusal(s, inst)
+        }
+        s.muted_first = first_before
+    }
+    if inner_pending {
+        s.pending[inst] = true
+    }
+}
+
+/# Go on with every instance of a generic class made while the unit was declared (`finish_instance`). #/
+export fn finish_instances(var s : Sema, bodies : bool) {
+    var i : int32 = 0
+    while i < s.unfinished_order.len() {
+        kqtc.frontend.sema.finish_instance(s, s.unfinished_order[i], bodies)
+        i = i + 1
+    }
+}
+
+/#
+The instance of the generic struct `g` for the types `bound` of its type
+parameters, named from the table `t`:
+a struct of its own, named `Name<types>` and
+declared in `t` with its fields, each of the type its declaration gives once
+the type parameters name their types. One of that name seen from `t` is the
+instance. -1 for what is not covered yet (`met_pending`).
+#/
+export fn struct_instance(var s : Sema, g : int32, bound : array<int32>, t : int32, site : int32) -> int32 {
+    var params : array<int32> = s.tree.children(g, kqtc.frontend.ast.Role.TYPE_PARAMS)
+    if params.len() == 0 or params.len() != bound.len() or s.tree.lines[g] <= 0 {
+        // A wrong number of types, a struct known by its metadata only: not covered yet.
+        s.met_pending = true
+        return -1
+    }
+    for var b in bound {
+        if b < 0 {
+            s.met_pending = true
+            return -1
+        }
+    }
+    if not kqtc.frontend.sema._constraints_met(s, params, bound, t, site) {
+        return -1
+    }
+    var name : string = s.name_of(g) + "<"
+    var i : int32 = 0
+    while i < bound.len() {
+        if i > 0 {
+            name = name + ","
+        }
+        name = name + kqtc.frontend.sema._type_label(s, bound[i])
+        i = i + 1
+    }
+    name = name + ">"
+    var known : int32 = s.node_named(t, name, true)
+    if known >= 0 {
+        return known
+    }
+    var inst : int32 = s.tree.copy_subtree(g)
+    for var p in s.tree.children(inst, kqtc.frontend.ast.Role.TYPE_PARAMS) {
+        s.tree.remove(p)
+    }
+    s.tree.texts[inst] = name
+    s.instance_of[inst] = g
+    s.instance_bound[inst] = bound
+    // The type parameters name their types while the fields are given theirs.
+    // A name already bound there -- the type parameter of the generic struct
+    // this one is a field of -- is hidden for that time, and put back.
+    var hidden_kinds : array<uint8> = []
+    var hidden_refs : array<int32> = []
+    i = 0
+    while i < params.len() {
+        var param_name : string = s.name_of(params[i])
+        var outer_entry : int32 = s.symbols.own_entry(t, param_name)
+        if outer_entry >= 0 and not (s.symbols.e_kind[outer_entry] == kqtc.frontend.symbols.SYM_NODE and s.bound_param.contains(s.symbols.e_ref[outer_entry])) {
+            // A declaration of the program under that name: not covered yet.
+            s.met_pending = true
+            return -1
+        }
+        if outer_entry >= 0 {
+            hidden_kinds.append(s.symbols.e_kind[outer_entry])
+            hidden_refs.append(s.symbols.e_ref[outer_entry])
+            s.symbols.remove(t, param_name)
+        } else {
+            hidden_kinds.append(kqtc.frontend.symbols.SYM_NODE)
+            hidden_refs.append(-1)
+        }
+        var alias : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL, s.tree.lines[params[i]], s.tree.columns[params[i]], param_name)
+        s.decl_type[alias] = bound[i]
+        s.const_state[alias] = kqtc.frontend.sema.DEFINED
+        s.bound_param[alias] = true
+        _ = s.declare(t, param_name, alias, true)
+        i = i + 1
+    }
+    var mark : int32 = s.reported
+    var outer : bool = s.met_pending
+    s.met_pending = false
+    var uncovered : bool = false
+    for var field in s.tree.children(inst, kqtc.frontend.ast.Role.FIELDS) {
+        var ft : int32 = kqtc.frontend.sema.resolve_type(s, s.tree.child(field, kqtc.frontend.ast.Role.TYPE), t, false, false)
+        if s.failed_since(mark) or s.met_pending or ft < 0 {
+            uncovered = true
+            break
+        }
+        s.decl_type[field] = ft
+    }
+    i = 0
+    while i < params.len() {
+        s.symbols.remove(t, s.name_of(params[i]))
+        if hidden_refs[i] >= 0 {
+            _ = s.symbols.put(t, s.name_of(params[i]), hidden_kinds[i], hidden_refs[i])
+        }
+        i = i + 1
+    }
+    s.met_pending = outer
+    if uncovered {
+        if not s.failed_since(mark) {
+            s.met_pending = true
+        }
+        return -1
+    }
+    kqtc.frontend.sema.declare_symbol(s, t, inst)
+    return inst
+}
+
+/#
+Whether the types `bound` satisfy the constraints of the type parameters
+`params` of a generic class or struct, read from the table `t`; one that does
+not is reported at `site`, where the instance is asked for (at the parameter
+when there is none), and the instance is still made: what uses it goes on and
+reports nothing more -- the error does not stop the analysis of the statement.
+False for a constraint that does not resolve (`met_pending` when nothing is
+reported).
+#/
+fn _constraints_met(var s : Sema, params : array<int32>, bound : array<int32>, t : int32, site : int32) -> bool {
+    var why : array<string> = []
+    var mark : int32 = s.reported
+    var unmet : int32 = kqtc.frontend.sema.unmet_constraint(s, params, bound, t, why)
+    if unmet == -2 {
+        if not s.failed_since(mark) {
+            s.met_pending = true
+        }
+        return false
+    }
+    if unmet >= 0 {
+        kqtc.frontend.sema._note_giver(s, site, s.name_of(s.tree.parents[params[unmet]]), params, bound, unmet, why[0])
+        var at : int32 = site
+        if at < 0 {
+            at = params[unmet]
+        }
+        var text : string = "'" + kqtc.frontend.types.type_key(s.types, bound[unmet], s.tree) + "' does not satisfy the constraint of '" + s.name_of(params[unmet]) + "'"
+        if why[0].starts_with("isfrom ") or why[0].starts_with("is not exclusive") {
+            text = text + ": " + why[0]
+        }
+        s.error(at, kqtc.frontend.sema.INVALID_CONSTRAINT, text)
+        s.reported = s.reported - 1
+    }
+    return true
+}
+
+/# Diagnostic code of a type that does not satisfy the constraint of the type parameter it is given to. #/
+export const INVALID_CONSTRAINT : string = "KQC-E306"
+
+/#
+Whether the body of the generic function `g` is checked once on its template: each of its
+type parameters is constrained, and only by `isfrom` an interface or by the family
+`actor interface` -- what the body may do with a value of the parameter is then known
+without the types a call gives. A parameter free, or constrained by `is` a type or a
+family of numbers, leaves the body to be checked on each instance.
+#/
+fn _checked_on_template(s : Sema, g : int32) -> bool {
+    var params : array<int32> = s.tree.children(g, kqtc.frontend.ast.Role.TYPE_PARAMS)
+    if params.len() == 0 {
+        return false
+    }
+    for var p in params {
+        var constraints : array<int32> = s.tree.children(p, kqtc.frontend.ast.Role.CONSTRAINT)
+        // `is not exclusive` says nothing of what the body may do with a value: it does not count.
+        var telling : int32 = 0
+        for var c in constraints {
+            if kqtc.frontend.sema.not_exclusive_family(s, c) {
+                continue
+            }
+            telling = telling + 1
+            if not s.tree.flag(c, kqtc.frontend.ast.Attr.ISFROM) and not kqtc.frontend.sema.actor_interface_family(s, c) {
+                return false
+            }
+        }
+        if telling == 0 {
+            return false
+        }
+    }
+    return true
+}
+
+/#
+The body of each generic function of the unit whose parameters are all constrained by
+interfaces (`_checked_on_template`), checked once: each type parameter is bound to an
+**archetype**, an interface of its name that extends the interfaces of its constraints
+(an actor interface for `is actor interface`), and the body is analysed as an instance
+for those types. What it may not do with a value of the parameter -- a method or an
+operator no constraint declares, `spawn<I>`, `I()` -- is reported there, whatever the
+calls give. Nothing the check makes is kept: the instances, of functions and of classes,
+made for the archetypes are dropped, with the ids they took.
+#/
+export fn check_templates(var s : Sema) {
+    var f : int32 = 0
+    var tables : int32 = s.symbols.f_table.len()
+    while f < tables {
+        var home : int32 = s.symbols.f_table[f]
+        for var g in s.symbols.f_generics[f] {
+            if s.tree.kinds[g] != kqtc.frontend.ast.NodeKind.FUNCTION_DECL or s.tree.lines[g] <= 0 or s.external.contains(g) or s.id_owner.contains(g) or s.instance_of.contains(g) or s.fn_ext_type.contains(g) or s.refused.contains(g) {
+                continue
+            }
+            if s.tree.child(g, kqtc.frontend.ast.Role.BLOCK) < 0 or not kqtc.frontend.sema._checked_on_template(s, g) or kqtc.frontend.sema._in_generic_class(s, g) {
+                continue
+            }
+            kqtc.frontend.sema._check_template(s, g, home)
+        }
+        f = f + 1
+    }
+}
+
+/#
+Drop what was made since the marks: the instances of functions and of classes (an
+archetype's are named like another's of the same parameter name), the instances the
+function tables list, and the ids they took.
+#/
+fn _drop_made(var s : Sema, order_mark : int32, class_mark : int32, id_mark : int32, listed : array<int32>, ext_mark : int32) {
+    var dropped : map<int32, bool> = {}
+    while s.instance_order.len() > order_mark {
+        dropped[s.instance_order[s.instance_order.len() - 1]] = true
+        s.instance_order.remove(s.instance_order.len() - 1)
+    }
+    while s.class_instances.len() > class_mark {
+        dropped[s.class_instances[s.class_instances.len() - 1]] = true
+        s.class_instances.remove(s.class_instances.len() - 1)
+    }
+    var gone : array<string> = []
+    for var key in s.instances.keys() {
+        if s.instances[key] in dropped {
+            gone.append(key)
+        }
+    }
+    for var key in gone {
+        _ = s.instances.remove(key)
+    }
+    var t : int32 = 0
+    while t < listed.len() {
+        while s.symbols.f_instances[t].len() > listed[t] {
+            s.symbols.f_instances[t].remove(s.symbols.f_instances[t].len() - 1)
+        }
+        t = t + 1
+    }
+    s.next_fn_id = id_mark
+    // The extension tables made for the archetypes (`array<T>`): named by the parameter's
+    // name, a later check of another generic would find this one's.
+    while s.symbols.extension_order.len() > ext_mark {
+        var key : string = s.symbols.extension_order[s.symbols.extension_order.len() - 1]
+        _ = s.symbols.extensions.remove(key)
+        s.symbols.extension_order.remove(s.symbols.extension_order.len() - 1)
+    }
+}
+
+/# Whether the function `g` is written in a generic class, or in an instance of one: checked with it. #/
+fn _in_generic_class(s : Sema, g : int32) -> bool {
+    var holder : int32 = s.tree.parents[g]
+    while holder >= 0 {
+        if s.tree.kinds[holder] == kqtc.frontend.ast.NodeKind.CLASS_DECL and (s.instance_of.contains(holder) or s.tree.children(holder, kqtc.frontend.ast.Role.TYPE_PARAMS).len() > 0) {
+            return true
+        }
+        holder = s.tree.parents[holder]
+    }
+    return false
+}
+
+/# `check_templates` for the generic function `g` of the table `home`. #/
+fn _check_template(var s : Sema, g : int32, home : int32) {
+    var order_mark : int32 = s.instance_order.len()
+    var class_mark : int32 = s.class_instances.len()
+    var id_mark : int32 = s.next_fn_id
+    var ext_mark : int32 = s.symbols.extension_order.len()
+    var listed : array<int32> = []
+    for var fl in s.symbols.f_instances {
+        listed.append(fl.len())
+    }
+    var params : array<int32> = s.tree.children(g, kqtc.frontend.ast.Role.TYPE_PARAMS)
+    var archetypes : array<int32> = []
+    var bound : array<int32> = []
+    for var p in params {
+        var arch : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.CLASS_DECL, s.tree.lines[p], s.tree.columns[p], s.name_of(p))
+        s.tree.set_flag(arch, kqtc.frontend.ast.Attr.INTERFACE, true)
+        s.archetypes[arch] = true
+        for var c in s.tree.children(p, kqtc.frontend.ast.Role.CONSTRAINT) {
+            if kqtc.frontend.sema.actor_interface_family(s, c) {
+                s.tree.set_flag(arch, kqtc.frontend.ast.Attr.ACTOR, true)
+            }
+        }
+        s.tree.append(arch, kqtc.frontend.ast.Role.BLOCK, s.tree.add(kqtc.frontend.ast.NodeKind.BLOCK, s.tree.lines[p], s.tree.columns[p]))
+        archetypes.append(arch)
+        bound.append(s.types.add(kqtc.frontend.syntax.SYN_CLASS_INSTANCE, arch))
+    }
+    // The constraints resolved with each parameter naming its archetype (`Comparable<T>`).
+    var mark : int32 = s.reported
+    var outer : bool = s.met_pending
+    s.met_pending = false
+    var naming : int32 = kqtc.frontend.sema._constraint_table(s, home, params, bound)
+    var own : int32 = s.symbols.add_table(-1, home)
+    var i : int32 = 0
+    while i < params.len() {
+        var parents : array<int32> = []
+        for var c in s.tree.children(params[i], kqtc.frontend.ast.Role.CONSTRAINT) {
+            if not s.tree.flag(c, kqtc.frontend.ast.Attr.ISFROM) {
+                continue
+            }
+            var wanted : int32 = kqtc.frontend.sema.resolve_type(s, c, naming, false, false)
+            var itf : int32 = wanted >= 0 ? kqtc.frontend.sema.class_of(s, wanted) : -1
+            if itf < 0 or not kqtc.frontend.sema.is_interface(s, itf) or s.failed_since(mark) or s.met_pending {
+                // A constraint that names no interface, or one not covered yet: checked on each instance.
+                s.met_pending = outer
+                kqtc.frontend.sema._drop_made(s, order_mark, class_mark, id_mark, listed, ext_mark)
+                return
+            }
+            parents.append(itf)
+        }
+        s.class_extends[archetypes[i]] = parents
+        if kqtc.frontend.sema.class_table(s, own, archetypes[i]) < 0 {
+            s.met_pending = outer
+            kqtc.frontend.sema._drop_made(s, order_mark, class_mark, id_mark, listed, ext_mark)
+            return
+        }
+        kqtc.frontend.sema.declare_members(s, archetypes[i])
+        kqtc.frontend.sema.define_class(s, own, archetypes[i])
+        i = i + 1
+    }
+    s.met_pending = outer
+    var checked_before : int32 = s.template_checked
+    s.template_checked = g
+    _ = kqtc.frontend.sema._instance(s, g, home, params, bound)
+    s.template_checked = checked_before
+    kqtc.frontend.sema._drop_made(s, order_mark, class_mark, id_mark, listed, ext_mark)
+}
+
+/# Whether one of the types `bound` is an archetype, a type parameter of the generic being checked. #/
+fn _bound_to_archetypes(s : Sema, bound : array<int32>) -> bool {
+    for var b in bound {
+        var cls : int32 = b >= 0 ? kqtc.frontend.sema.class_of(s, b) : -1
+        if cls >= 0 and cls in s.archetypes {
+            return true
+        }
+    }
+    return false
+}
+
+/# The types `bound` written as type arguments: `<Handle, int32>`. #/
+fn _bound_label(s : Sema, bound : array<int32>) -> string {
+    var text : string = ""
+    for var b in bound {
+        if text.len() > 0 {
+            text = text + ", "
+        }
+        text = text + kqtc.frontend.sema._type_label(s, b)
+    }
+    return "<" + text + ">"
+}
+
+/#
+The bodies of the instance `inst` of a generic class: an error met there is reported in
+the generic class, and each one names where the instance is named (`Box<Handle>`).
+#/
+fn _instance_bodies(var s : Sema, inst : int32) {
+    var errors_before : int32 = s.bag.items.len()
+    var refused_before : int32 = s.exclusive_refused
+    s.exclusive_refused = -1
+    kqtc.frontend.sema.class_bodies(s, inst)
+    var refused : int32 = s.exclusive_refused
+    s.exclusive_refused = refused_before
+    if not s.instance_site.contains(inst) or s.instance_site[inst] < 0 or not s.instance_bound.contains(inst) {
+        return
+    }
+    var site : int32 = s.instance_site[inst]
+    if refused >= 0 and s.bag.items.len() == errors_before {
+        // A library's generic class, analysed muted: refused where the instance is named.
+        var muted : int32 = s.muted
+        s.muted = 0
+        s.error(site, kqtc.frontend.sema.EXCLUSIVE_COPIED, "`clone` of '" + s.name_of(refused) + "', an exclusive class, in the instance '" + s.name_of(s.instance_of[inst]) + kqtc.frontend.sema._bound_label(s, s.instance_bound[inst]) + "' named here: its objects are never copied -- give it by `mov`")
+        s.muted = muted
+        return
+    }
+    var k : int32 = errors_before
+    while k < s.bag.items.len() {
+        var d : kqtc.diag.diagnostic.Diagnostic = s.bag.items[k]
+        d.add_note(kqtc.diag.span.Span(s.file, s.tree.lines[site], s.tree.columns[site], 1), "in the instance '" + s.name_of(s.instance_of[inst]) + kqtc.frontend.sema._bound_label(s, s.instance_bound[inst]) + "' named here")
+        k = k + 1
+    }
+}
+
+/# Diagnostic code of a generic that gives its type parameter to one that is `not exclusive` without declaring it so itself. #/
+export const NOT_EXCLUSIVE_UNCARRIED : string = "KQC-E338"
+
+/#
+A call in the body being checked by `check_exclusive_givers` bound the parameter of
+`callee` constrained `is not exclusive` to an archetype that stands for an exclusive
+class: the first one is kept, to be reported on the generic. A call made from another
+body (an instance analysed on the way) is that body's own.
+#/
+fn _note_giver(var s : Sema, call : int32, callee : string, params : array<int32>, bound : array<int32>, unmet : int32, why : string) {
+    if s.giver < 0 or s.giver_call >= 0 or call < 0 or not why.starts_with("is not exclusive") {
+        return
+    }
+    if not (s.instance_of.contains(s.body_fn) and s.instance_of[s.body_fn] == s.giver) {
+        return
+    }
+    var held : int32 = kqtc.frontend.sema.exclusive_in(s, bound[unmet])
+    if held < 0 or not s.giver_archetypes.contains(held) {
+        return
+    }
+    s.giver_call = call
+    s.giver_callee = callee
+    s.giver_param = s.giver_archetypes[held]
+}
+
+/#
+Whether the generic function `g` has a type parameter that is not constrained `is not
+exclusive`: one its body could give to a generic that is.
+#/
+fn _may_give_exclusive(s : Sema, g : int32) -> bool {
+    for var p in s.tree.children(g, kqtc.frontend.ast.Role.TYPE_PARAMS) {
+        var carried : bool = false
+        for var c in s.tree.children(p, kqtc.frontend.ast.Role.CONSTRAINT) {
+            if kqtc.frontend.sema.not_exclusive_family(s, c) {
+                carried = true
+            }
+        }
+        if not carried {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+The body of each generic function of the unit, checked once for what it gives a type
+parameter constrained `is not exclusive` (spec 3.13): each of its own parameters that is
+not so constrained is bound to an **archetype** that stands for an exclusive class, those
+that are to one that does not, and the body is analysed muted as an instance for those
+types. A call there that binds a `not exclusive` parameter to such an archetype -- the
+generic's `T` given on (`serialize.serialize<T>(value)`, `Box<T>`) -- is reported on that
+call: the generic declares `<T is not exclusive>` itself. What the check makes is dropped,
+as by `check_templates`. A call the analysis cannot follow there is still refused on each
+instance, by the constraint of the generic it calls.
+#/
+export fn check_exclusive_givers(var s : Sema) {
+    var f : int32 = 0
+    var tables : int32 = s.symbols.f_table.len()
+    while f < tables {
+        var home : int32 = s.symbols.f_table[f]
+        for var g in s.symbols.f_generics[f] {
+            if s.tree.kinds[g] != kqtc.frontend.ast.NodeKind.FUNCTION_DECL or s.tree.lines[g] <= 0 or s.external.contains(g) or s.id_owner.contains(g) or s.instance_of.contains(g) or s.fn_ext_type.contains(g) or s.refused.contains(g) {
+                continue
+            }
+            if s.tree.child(g, kqtc.frontend.ast.Role.BLOCK) < 0 or kqtc.frontend.sema._in_generic_class(s, g) or not kqtc.frontend.sema._may_give_exclusive(s, g) {
+                continue
+            }
+            kqtc.frontend.sema._check_exclusive_giver(s, g, home)
+        }
+        f = f + 1
+    }
+}
+
+/# `check_exclusive_givers` for the generic function `g` of the table `home`. #/
+fn _check_exclusive_giver(var s : Sema, g : int32, home : int32) {
+    var order_mark : int32 = s.instance_order.len()
+    var class_mark : int32 = s.class_instances.len()
+    var id_mark : int32 = s.next_fn_id
+    var ext_mark : int32 = s.symbols.extension_order.len()
+    var listed : array<int32> = []
+    for var fl in s.symbols.f_instances {
+        listed.append(fl.len())
+    }
+    var params : array<int32> = s.tree.children(g, kqtc.frontend.ast.Role.TYPE_PARAMS)
+    var bound : array<int32> = []
+    var archetypes : map<int32, int32> = {}
+    var own : int32 = s.symbols.add_table(-1, home)
+    var outer : bool = s.met_pending
+    var i : int32 = 0
+    while i < params.len() {
+        var p : int32 = params[i]
+        var arch : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.CLASS_DECL, s.tree.lines[p], s.tree.columns[p], s.name_of(p))
+        var carried : bool = false
+        for var c in s.tree.children(p, kqtc.frontend.ast.Role.CONSTRAINT) {
+            if kqtc.frontend.sema.not_exclusive_family(s, c) {
+                carried = true
+            }
+        }
+        if not carried {
+            s.tree.set_flag(arch, kqtc.frontend.ast.Attr.EXCLUSIVE, true)
+            archetypes[arch] = i
+        }
+        s.tree.append(arch, kqtc.frontend.ast.Role.BLOCK, s.tree.add(kqtc.frontend.ast.NodeKind.BLOCK, s.tree.lines[p], s.tree.columns[p]))
+        s.class_extends[arch] = []
+        if kqtc.frontend.sema.class_table(s, own, arch) < 0 {
+            s.met_pending = outer
+            kqtc.frontend.sema._drop_made(s, order_mark, class_mark, id_mark, listed, ext_mark)
+            return
+        }
+        kqtc.frontend.sema.declare_members(s, arch)
+        kqtc.frontend.sema.define_class(s, own, arch)
+        bound.append(s.types.add(kqtc.frontend.syntax.SYN_CLASS_INSTANCE, arch))
+        i = i + 1
+    }
+    var giver_before : int32 = s.giver
+    var archetypes_before : map<int32, int32> = s.giver_archetypes
+    s.giver = g
+    s.giver_archetypes = archetypes
+    s.giver_call = -1
+    s.muted = s.muted + 1
+    var reported : int32 = s.reported
+    _ = kqtc.frontend.sema._instance(s, g, home, params, bound)
+    s.muted = s.muted - 1
+    s.reported = reported
+    s.met_pending = outer
+    var call : int32 = s.giver_call
+    var callee : string = s.giver_callee
+    var param : int32 = s.giver_param
+    s.giver = giver_before
+    s.giver_archetypes = archetypes_before
+    s.giver_call = -1
+    kqtc.frontend.sema._drop_made(s, order_mark, class_mark, id_mark, listed, ext_mark)
+    if call >= 0 and param >= 0 {
+        val name : string = s.name_of(params[param])
+        s.error(call, kqtc.frontend.sema.NOT_EXCLUSIVE_UNCARRIED, "'" + name + "' of '" + s.name_of(g) + "' is given to '" + callee + "', whose type parameter is not exclusive: declare it so on '" + s.name_of(g) + "' -- `<" + name + " is not exclusive>`")
+    }
+}
+
+/#
+The archetype of a value of type `t` with no text: an archetype -- of `check_templates` or
+of `check_template_texts` -- whose constraints give no `operator string`, the type itself
+or one of its parts (an array of it, a field of a struct instance). -1 for none.
+#/
+fn _textless_archetype(var s : Sema, t : int32, depth : int32) -> int32 {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 or depth > 8 {
+        return -1
+    }
+    var code : uint16 = s.types.codes[tt]
+    if code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE {
+        var cls : int32 = kqtc.frontend.sema.class_of(s, tt)
+        if cls >= 0 and (cls in s.archetypes or s.text_archetypes.contains(cls)) and kqtc.frontend.sema.string_operator(s, cls) < 0 {
+            return cls
+        }
+        return -1
+    }
+    if code == kqtc.frontend.syntax.SYN_STRUCT {
+        var decl : int32 = s.types.decls[tt]
+        if decl >= 0 and s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+            for var field in s.tree.children(decl, kqtc.frontend.ast.Role.FIELDS) {
+                var inner : int32 = kqtc.frontend.sema._textless_archetype(s, kqtc.frontend.sema.field_type(s, field), depth + 1)
+                if inner >= 0 {
+                    return inner
+                }
+            }
+        }
+        return -1
+    }
+    if code == kqtc.frontend.syntax.SYN_TUPLE or code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_LIST or code == kqtc.frontend.syntax.SYN_MAP or code == kqtc.frontend.syntax.SYN_VARIANT {
+        var i : int32 = 0
+        while i < s.types.counts[tt] {
+            var inner : int32 = kqtc.frontend.sema._textless_archetype(s, s.types.child(tt, i), depth + 1)
+            if inner >= 0 {
+                return inner
+            }
+            i = i + 1
+        }
+    }
+    return -1
+}
+
+/#
+Why a value of type `t`, written at `site` (`"{x}"`, `cast<string>(x)`), has no text in a
+generic body checked on its archetypes: a value of a type parameter has the text its
+constraints give (spec 15.9 rule 8). "" when `t` holds no such parameter. In the body
+`check_template_texts` analyses, the first such place is kept, to be reported on the
+generic.
+#/
+export fn archetype_text_refused(var s : Sema, site : int32, t : int32) -> string {
+    var arch : int32 = kqtc.frontend.sema._textless_archetype(s, t, 0)
+    if arch < 0 {
+        return ""
+    }
+    var checked_body : bool = (s.instance_of.contains(s.body_fn) and s.instance_of[s.body_fn] == s.text_check) or (s.instance_of.contains(s.body_class) and s.instance_of[s.body_class] == s.text_check)
+    if s.text_check >= 0 and s.text_site < 0 and s.text_archetypes.contains(arch) and not s.text_keys.contains(arch) and checked_body {
+        s.text_site = site
+        s.text_param = s.text_archetypes[arch]
+    }
+    return "a value of '" + s.name_of(arch) + "' has the text its constraints give: constrain it `isfrom Printable`"
+}
+
+/# The interface `Printable`, seen from the table `scope` (-1 when it is not known there). #/
+fn _printable_interface(var s : Sema, scope : int32) -> int32 {
+    var root : int32 = s.node_named(scope, kqtc.names.root_library(), true)
+    if root >= 0 and s.owned_table.contains(root) {
+        var found : int32 = s.node_named(s.owned_table[root], "Printable", false)
+        if found >= 0 {
+            return found
+        }
+    }
+    return s.node_named(scope, "Printable", true)
+}
+
+/#
+The body of each generic function of the unit that is checked on each instance (a type
+parameter free, or constrained by `is`), checked once for the texts it writes (spec 15.9
+rule 8): each type parameter is bound to an archetype that holds what its `isfrom`
+constraints declare -- `Printable` for one constrained by `is`, whose types have a
+text --, and the body is analysed muted as an instance for those types. The first
+`"{x}"` or `cast<string>(x)` of a value of a parameter with no text there is reported
+(`KQC-E210`): the parameter is constrained `isfrom Printable`. What the check makes
+is dropped, as by `check_templates`.
+#/
+export fn check_template_texts(var s : Sema) {
+    var f : int32 = 0
+    var tables : int32 = s.symbols.f_table.len()
+    while f < tables {
+        var home : int32 = s.symbols.f_table[f]
+        for var g in s.symbols.f_generics[f] {
+            if s.tree.kinds[g] != kqtc.frontend.ast.NodeKind.FUNCTION_DECL or s.tree.lines[g] <= 0 or s.external.contains(g) or s.id_owner.contains(g) or s.instance_of.contains(g) or s.fn_ext_type.contains(g) or s.refused.contains(g) {
+                continue
+            }
+            if s.tree.child(g, kqtc.frontend.ast.Role.BLOCK) < 0 or kqtc.frontend.sema._checked_on_template(s, g) or kqtc.frontend.sema._in_generic_class(s, g) {
+                continue
+            }
+            if not kqtc.frontend.sema._writes_text(s, g) {
+                // Nothing there asks a value for its text: the analysis would find nothing.
+                continue
+            }
+            kqtc.frontend.sema._check_template_texts(s, g, home)
+        }
+        f = f + 1
+    }
+    var classes : array<int32> = []
+    for var cls in s.class_extends.keys() {
+        if s.tree.kinds[cls] == kqtc.frontend.ast.NodeKind.CLASS_DECL and s.tree.lines[cls] > 0 and s.tree.children(cls, kqtc.frontend.ast.Role.TYPE_PARAMS).len() > 0 and not s.external.contains(cls) and not s.instance_of.contains(cls) and not s.archetypes.contains(cls) and not kqtc.frontend.sema.is_interface(s, cls) and s.owned_table.contains(cls) {
+            classes.append(cls)
+        }
+    }
+    for var cls in classes {
+        kqtc.frontend.sema._check_template_texts(s, cls, -1)
+    }
+}
+
+/#
+Whether the subtree of `n` writes a text: a formatted string literal or a cast, the only
+places where a value is asked for its text. A body that has neither needs no analysis on
+the archetypes of its type parameters.
+#/
+fn _writes_text(var s : Sema, n : int32) -> bool {
+    var pending : array<int32> = [n]
+    while pending.len() > 0 {
+        var m : int32 = pending.pop()
+        var k : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[m]
+        if k == kqtc.frontend.ast.NodeKind.CAST or (k == kqtc.frontend.ast.NodeKind.LIT_STRING and kqtc.frontend.sema._formatted(s, m)) {
+            return true
+        }
+        var c : int32 = s.tree.firsts[m]
+        while c >= 0 {
+            pending.append(c)
+            c = s.tree.nexts[c]
+        }
+    }
+    return false
+}
+
+/#
+The archetypes `check_template_texts` binds the type parameters `params` of a generic
+written in the table `home` to, each recorded in `by_param` with its parameter's index:
+one holds the interfaces its `isfrom` constraints name, and `Printable` when it is
+constrained by `is`. Empty when a constraint names no interface the unit knows. Made
+muted.
+#/
+fn _text_bound(var s : Sema, params : array<int32>, home : int32, var by_param : map<int32, int32>) -> array<int32> {
+    var archetypes : array<int32> = []
+    var bound : array<int32> = []
+    var i : int32 = 0
+    while i < params.len() {
+        var p : int32 = params[i]
+        var arch : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.CLASS_DECL, s.tree.lines[p], s.tree.columns[p], s.name_of(p))
+        s.tree.set_flag(arch, kqtc.frontend.ast.Attr.INTERFACE, true)
+        s.tree.append(arch, kqtc.frontend.ast.Role.BLOCK, s.tree.add(kqtc.frontend.ast.NodeKind.BLOCK, s.tree.lines[p], s.tree.columns[p]))
+        archetypes.append(arch)
+        by_param[arch] = i
+        bound.append(s.types.add(kqtc.frontend.syntax.SYN_CLASS_INSTANCE, arch))
+        i = i + 1
+    }
+    var naming : int32 = kqtc.frontend.sema._constraint_table(s, home, params, bound)
+    var own : int32 = s.symbols.add_table(-1, home)
+    var printable : int32 = kqtc.frontend.sema._printable_interface(s, home)
+    i = 0
+    while i < params.len() {
+        var parents : array<int32> = []
+        for var c in s.tree.children(params[i], kqtc.frontend.ast.Role.CONSTRAINT) {
+            if kqtc.frontend.sema.not_exclusive_family(s, c) or kqtc.frontend.sema.actor_interface_family(s, c) {
+                continue
+            }
+            if not s.tree.flag(c, kqtc.frontend.ast.Attr.ISFROM) {
+                // `is` a type or a family: its types have a text
+                if printable >= 0 and not parents.contains(printable) {
+                    parents.append(printable)
+                }
+                continue
+            }
+            var wanted : int32 = kqtc.frontend.sema.resolve_type(s, c, naming, false, false)
+            var itf : int32 = wanted >= 0 ? kqtc.frontend.sema.class_of(s, wanted) : -1
+            if itf < 0 or not kqtc.frontend.sema.is_interface(s, itf) or s.met_pending {
+                return []
+            }
+            parents.append(itf)
+        }
+        s.class_extends[archetypes[i]] = parents
+        if kqtc.frontend.sema.class_table(s, own, archetypes[i]) < 0 {
+            return []
+        }
+        kqtc.frontend.sema.declare_members(s, archetypes[i])
+        kqtc.frontend.sema.define_class(s, own, archetypes[i])
+        i = i + 1
+    }
+    return bound
+}
+
+/#
+`check_template_texts` for the generic `g` -- a function of the table `home`, or a class
+(`home` -1) --: its instance for the archetypes analysed muted, then the first text refused
+there reported.
+#/
+fn _check_template_texts(var s : Sema, g : int32, home : int32) {
+    var order_mark : int32 = s.instance_order.len()
+    var class_mark : int32 = s.class_instances.len()
+    var id_mark : int32 = s.next_fn_id
+    var ext_mark : int32 = s.symbols.extension_order.len()
+    var listed : array<int32> = []
+    for var fl in s.symbols.f_instances {
+        listed.append(fl.len())
+    }
+    var params : array<int32> = s.tree.children(g, kqtc.frontend.ast.Role.TYPE_PARAMS)
+    var by_param : map<int32, int32> = {}
+    var mark : int32 = s.reported
+    var outer : bool = s.met_pending
+    s.met_pending = false
+    s.muted = s.muted + 1
+    var naming_home : int32 = home
+    if home < 0 {
+        naming_home = s.symbols.t_parent[s.owned_table[g]]
+        if naming_home < 0 or not s.symbols.encloses(s.root_table, naming_home) {
+            naming_home = s.root_table
+        }
+    }
+    var bound : array<int32> = kqtc.frontend.sema._text_bound(s, params, naming_home, by_param)
+    var site : int32 = -1
+    var param : int32 = -1
+    if bound.len() == params.len() and not s.met_pending {
+        var check_before : int32 = s.text_check
+        var archetypes_before : map<int32, int32> = s.text_archetypes
+        s.text_check = g
+        s.text_archetypes = by_param
+        s.text_site = -1
+        s.self_site = -1
+        if home >= 0 {
+            _ = kqtc.frontend.sema._instance(s, g, home, params, bound)
+        } else {
+            _ = kqtc.frontend.sema.class_instance(s, g, bound, g)
+        }
+        site = s.text_site
+        param = s.text_param
+        s.text_check = check_before
+        s.text_archetypes = archetypes_before
+        s.text_site = -1
+        s.text_param = -1
+    }
+    s.muted = s.muted - 1
+    s.reported = mark
+    s.met_pending = outer
+    kqtc.frontend.sema._drop_made(s, order_mark, class_mark, id_mark, listed, ext_mark)
+    if s.self_site >= 0 {
+        val changed : int32 = s.self_site
+        s.self_site = -1
+        s.error(changed, s.self_code, s.self_message)
+    }
+    if site >= 0 and param >= 0 {
+        val name : string = s.name_of(params[param])
+        s.error(site, kqtc.frontend.sema.INVALID_OPERATION, "A value of '" + name + "' has the text its constraints give, and they give none: constrain it `<" + name + " isfrom Printable>` to write it")
+    }
+}

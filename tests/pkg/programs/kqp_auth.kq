@@ -1,0 +1,218 @@
+/*
+Credentials per host and the github: form (spec 5.8, 6.12.2 rule 1),
+against the local stand-in of GitHub
+(github_mock/github_mock.kq): a token from a variable or a command, sent to its host only
+and never past a redirection to another, a refusal that says where the token came from;
+github:<owner>/<repo>[@<tag>] taking a release's asset.
+*/
+
+program kqp_auth
+
+import fs
+import io.file
+import os
+import time
+import net.http
+import net.url
+import test
+import test.fixture
+import pkgkit
+
+/# The stand-in, built once. #/
+var MOCK : string = ""
+/# Every stand-in started, stopped at the end even when a test failed before stopping it. #/
+var STARTED : array<test.fixture.Background, 0> = []
+
+/# A running stand-in: its process, its URL and its state directory. #/
+class Mock {
+    var proc : test.fixture.Background
+    var url : string
+    var dir : string
+
+    fn init(proc : test.fixture.Background, url : string, dir : string) var {
+        self.proc = proc
+        self.url = url
+        self.dir = dir
+    }
+}
+
+fn build_mock() -> string {
+    var work : string = pkgkit.tmp()
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = pkgkit.run_env(["kqc", pkgkit.repo() + "/tests/pkg/programs/github_mock/github_mock.kq", "-c", work + "/cache", "-d", work + "/out", "-kqx", "github_mock", "-l", os.get_env_or("KOLOQ_STD_LIB", ""), "-f"], "", none, [])
+    test.assert_true(r.code == 0, "the stand-in does not build: " + r.both())
+    return work + "/out/github_mock.kqx"
+}
+
+/# The stand-in started in `base/github`, on a free port. #/
+fn start_mock(base : string) -> Mock {
+    if MOCK.len() == 0 {
+        MOCK = build_mock()
+    }
+    var dir : string = base + "/github"
+    fs.mkdir_all(dir)
+    // Port 0: the stand-in binds a port the system picks and announces it, so a test never
+    // reaches the stand-in of another test that drew the same port (the tests run side by side).
+    var attempt : int32 = 0
+    while attempt < 5 {
+        var env : map<string, string> = {"MOCK_DIR": dir, "MOCK_PORT": "0"}
+        var proc : test.fixture.Background = test.fixture.Background.start(["kqvm", MOCK], "", env)
+        var port : int32 = pkgkit.announced_port(proc, time.Duration.from_seconds(cast<int64>(15)))
+        if port > 0 {
+            var url : string = "http://127.0.0.1:{port}"
+            STARTED.append(proc)
+            return Mock(proc, url, dir)
+        }
+        proc.stop()
+        attempt = attempt + 1
+    }
+    test.assert_true(false, "the stand-in never answered")
+    return Mock(test.fixture.Background(), "", "")
+}
+
+/# What koloq needs to reach the stand-in, with a token. #/
+fn github_env(mock : Mock) -> map<string, string> {
+    return {"KOLOQ_GITHUB_API": mock.url, "GH_TOKEN": "test-token"}
+}
+
+fn nxpkg_gh(mock : Mock, argv : array<string, 0>, home : string, status : int32) -> pkgkit.Run {
+    var r : pkgkit.Run = pkgkit.nxpkg_env(argv, home, github_env(mock), [])
+    test.assert_true(r.code == status, "koloq {argv.join(" ")}: exit {r.code}, expected {status}\n" + r.both())
+    return r
+}
+
+/# A program `app` 0.2.0 packed. @returns The archive, then its sha256. #/
+fn packed(base : string) -> array<string, 0> {
+    pkgkit.write(base + "/app/koloq.toml", "[package]\nname = \"app\"\nversion = \"0.2.0\"\ntargets = [\"kqx\"]\n")
+    pkgkit.write(base + "/app/src/main.kq", "program main\n\nimport io\n\nfn main() {{\n    io.println(\"app ran\")\n}}\n")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["pack", "-C", base + "/app"], base + "/home", 0)
+    var sha : string = ""
+    for var line in pkgkit.lines(r.err) {
+        if line.trim().starts_with("sha256:") {
+            sha = line.trim()
+        }
+    }
+    return [base + "/app/target/pack/app-0.2.0.kqp", sha]
+}
+
+/# The release v0.2.0 of the stand-in, the archive its asset; the latest one too. #/
+fn released(mock : Mock, archive : string) {
+    fs.mkdir_all(mock.dir + "/releases")
+    fs.mkdir_all(mock.dir + "/assets/v0.2.0")
+    io.file.write_bytes(mock.dir + "/assets/v0.2.0/app-0.2.0.kqp", io.file.read_bytes(archive))
+    var json : string = "{{\"id\":1,\"tag_name\":\"v0.2.0\",\"assets\":[{{\"name\":\"app-0.2.0.kqp\",\"url\":\"" + mock.url + "/asset/v0.2.0/app-0.2.0.kqp\",\"browser_download_url\":\"" + mock.url + "/download/v0.2.0/app-0.2.0.kqp\"}}]}}"
+    io.file.write_file(mock.dir + "/releases/v0.2.0.json", json)
+    io.file.write_file(mock.dir + "/releases/latest.json", json)
+}
+
+fn run(base : string, home : string, argv : array<string, 0>, set : map<string, string>, unset : array<string, 0>) -> pkgkit.Run {
+    var full : array<string, 0> = [pkgkit.command(), "--home", home]
+    for var a in argv {
+        full.append(a)
+    }
+    return pkgkit.run_env(full, base, set, unset)
+}
+
+fn app_run(base : string, home : string, argv : array<string, 0>, set : map<string, string>, unset : array<string, 0>) -> pkgkit.Run {
+    var full : array<string, 0> = [pkgkit.app_command(), "--home", home]
+    for var a in argv {
+        full.append(a)
+    }
+    return pkgkit.run_env(full, base, set, unset)
+}
+
+fn test_a_token_goes_to_its_host_only() {
+    var base : string = pkgkit.tmp()
+    var mock : Mock = start_mock(base)
+    var archive : array<string, 0> = packed(base)
+    released(mock, archive[0])
+    var url : string = mock.url + "/private/v0.2.0/app-0.2.0.kqp"
+    pkgkit.write(base + "/home/config.toml", "[auth.\"127.0.0.1\"]\ntoken-env = \"MOCK_TOKEN\"\n")
+    var none : map<string, string> = {}
+    // No token: the refusal says which variable is missing.
+    var r : pkgkit.Run = app_run(base, base + "/home", ["run", url, "--checksum", archive[1]], none, ["MOCK_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"])
+    test.assert_true(r.code != 0 and r.err.contains("/private/v0.2.0/app-0.2.0.kqp: 401 (MOCK_TOKEN is not set)"), r.err)
+    // A wrong one: where it came from, never its value.
+    var wrong : map<string, string> = {"MOCK_TOKEN": "not-it"}
+    r = app_run(base, base + "/home", ["run", url, "--checksum", archive[1]], wrong, [])
+    test.assert_true(r.code != 0 and r.err.contains("401 (token from MOCK_TOKEN)") and not r.err.contains("not-it"), r.err)
+    // The right one: the program runs; the stand-in saw it.
+    var right : map<string, string> = {"MOCK_TOKEN": "s3cret"}
+    r = app_run(base, base + "/home", ["run", url, "--checksum", archive[1]], right, [])
+    test.assert_true(r.code == 0 and r.out.trim() == "app ran", r.both())
+    test.assert_true(io.file.read_file(mock.dir + "/auth.log").contains("Bearer s3cret"), "the token was not sent")
+    // A redirection to another host: the token stays behind, the other host refuses.
+    r = app_run(base, base + "/home2", ["run", mock.url + "/redirect/v0.2.0/app-0.2.0.kqp", "--checksum", archive[1]], right, [])
+    test.assert_true(r.code != 0 and r.err.contains("401 (no credentials for localhost: see [auth] in"), r.err)
+    // token-command: what the command prints, without its newline.
+    pkgkit.write(base + "/home3/config.toml", "[auth.\"127.0.0.1\"]\ntoken-command = [\"echo\", \"s3cret\"]\n")
+    r = app_run(base, base + "/home3", ["run", url, "--checksum", archive[1]], none, [])
+    test.assert_true(r.code == 0 and r.out.trim() == "app ran", r.both())
+    pkgkit.write(base + "/home4/config.toml", "[auth.\"127.0.0.1\"]\ntoken-command = [\"false\"]\n")
+    r = app_run(base, base + "/home4", ["run", url, "--checksum", archive[1]], none, [])
+    test.assert_true(r.code != 0 and r.err.contains("127.0.0.1: token-command failed (status 1)"), r.err)
+    fs.remove_dir(base, true)
+}
+
+fn test_a_config_others_may_read_is_warned_about() {
+    // spec 5.8 rule 4: a config.toml with [auth] that its group or others may read, warned
+    // about once, by koloq and kqapp; not once only its owner may read it, nor without [auth].
+    if os.platform() == "windows" {
+        return
+    }
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var config : string = home + "/config.toml"
+    pkgkit.write(config, "[auth.\"artifacts.acme.com\"]\ntoken-env = \"ACME_TOKEN\"\n")
+    fs.set_mode(config, 420)
+    var none : map<string, string> = {}
+    var unset : array<string, 0> = []
+    var warning : string = "warning: " + config + " may be read by others than its owner, and it says where your tokens come from: chmod 600 " + config
+    var r : pkgkit.Run = pkgkit.nxapp_env(["list"], home, none, unset)
+    test.assert_true(r.err.contains(warning), r.both())
+    test.assert_eq<int32>(r.err.split(warning).len(), 2)
+    r = pkgkit.nxpkg_env(["env"], home, none, unset)
+    test.assert_true(r.err.contains(warning), r.both())
+    fs.set_mode(config, 384)
+    r = pkgkit.nxapp_env(["list"], home, none, unset)
+    test.assert_false(r.err.contains("may be read by others"), r.both())
+    pkgkit.write(config, "[index.acme]\nurl = \"https://github.com/acme/index.git\"\n")
+    fs.set_mode(config, 420)
+    r = pkgkit.nxapp_env(["list"], home, none, unset)
+    test.assert_false(r.err.contains("may be read by others"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_the_github_form() {
+    var base : string = pkgkit.tmp()
+    var mock : Mock = start_mock(base)
+    var archive : array<string, 0> = packed(base)
+    released(mock, archive[0])
+    var env : map<string, string> = {"KOLOQ_GITHUB_API": mock.url}
+    var r : pkgkit.Run = app_run(base, base + "/home", ["run", "github:acme/app@v0.2.0"], env, ["GH_TOKEN", "GITHUB_TOKEN"])
+    test.assert_true(r.code != 0 and r.err.contains("github:acme/app@v0.2.0: give its --checksum or its --signer"), r.err)
+    r = app_run(base, base + "/home", ["run", "github:acme/app@v0.2.0", "--checksum", archive[1]], env, ["GH_TOKEN", "GITHUB_TOKEN"])
+    test.assert_true(r.code == 0 and r.out.trim() == "app ran", r.both())
+    // The latest release.
+    r = app_run(base, base + "/home2", ["run", "github:acme/app", "--checksum", archive[1]], env, ["GH_TOKEN", "GITHUB_TOKEN"])
+    test.assert_true(r.code == 0 and r.out.trim() == "app ran", r.both())
+    // No such release; no asset of the tag's version.
+    r = app_run(base, base + "/home", ["run", "github:acme/app@v9.9.9", "--checksum", archive[1]], env, ["GH_TOKEN", "GITHUB_TOKEN"])
+    test.assert_true(r.code != 0 and r.err.contains("github:acme/app@v9.9.9: no such release"), r.err)
+    io.file.write_file(mock.dir + "/releases/v0.3.0.json", "{{\"id\":2,\"tag_name\":\"v0.3.0\",\"assets\":[{{\"name\":\"app-0.2.0.kqp\",\"url\":\"x\",\"browser_download_url\":\"x\"}}]}}")
+    r = app_run(base, base + "/home", ["run", "github:acme/app@v0.3.0", "--checksum", archive[1]], env, ["GH_TOKEN", "GITHUB_TOKEN"])
+    test.assert_true(r.code != 0 and r.err.contains("release v0.3.0 has no single asset ending in -0.3.0.kqp (its .kqp: app-0.2.0.kqp)"), r.err)
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_a_token_goes_to_its_host_only", test_a_token_goes_to_its_host_only)
+    runner.add("test_the_github_form", test_the_github_form)
+    runner.add("test_a_config_others_may_read_is_warned_about", test_a_config_others_may_read_is_warned_about)
+    var status : int32 = runner.run_and_report()
+    for var p in STARTED {
+        p.stop()
+    }
+    os.exit(status)
+}

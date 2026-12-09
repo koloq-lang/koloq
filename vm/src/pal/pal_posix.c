@@ -1,0 +1,2581 @@
+/* Copyright (c) 2026 Koloq contributors
+ * SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* Feature-test macro must precede every system header include so that
+ * posix_memalign, clock_gettime, nanosleep and the pthread API are
+ * actually declared under strict -std=c99 (which otherwise restricts
+ * glibc/BSD headers to ISO C99 only).
+ */
+#define _POSIX_C_SOURCE 200809L
+/* _SC_NPROCESSORS_ONLN (pal_hardware_concurrency) is a BSD/Darwin
+ * extension, not POSIX -- _POSIX_C_SOURCE alone hides it on macOS
+ * (defining it actually RESTRICTS <unistd.h> to strict POSIX, further
+ * than plain -std=c99 already does). Harmless to define unconditionally
+ * on non-Darwin targets, which simply ignore it.
+ */
+#define _DARWIN_C_SOURCE
+/* cfmakeraw (pal_term_raw_enter) is BSD, not POSIX: glibc hides it under
+ * _POSIX_C_SOURCE alone. _DEFAULT_SOURCE brings it back there; the other
+ * targets ignore it. */
+#define _DEFAULT_SOURCE
+
+#include "kqvm/pal.h"
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/un.h>
+#include <sys/ioctl.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <termios.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/wait.h>
+#include <sys/file.h>
+#include <dlfcn.h>
+
+#include <errno.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/statvfs.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <pthread.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h> /* _NSGetExecutablePath (pal_exe_path) */
+#endif
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h> /* emscripten_force_exit (pal_process_exit_now) */
+#endif
+#if defined(__linux__)
+#include <glob.h> /* the include lines of ld.so.conf (pal_dynlib_open_installed) */
+#include <sys/prctl.h> /* PR_SET_THP_DISABLE (pal_runtime_init) */
+#endif
+
+void* pal_alloc(size_t size) {
+    return malloc(size);
+}
+
+void* pal_alloc_zeroed(size_t size) {
+    return calloc(1, size);
+}
+
+/* The arena (pal.h): calloc -- the system over-commits, so there is
+ * nothing to commit. */
+void* pal_mem_reserve(size_t size) {
+    void* base = mmap(NULL, size > 0 ? size : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return base == MAP_FAILED ? NULL : base;
+}
+
+int pal_mem_commit(void* base, size_t offset, size_t size) {
+    (void)base;
+    (void)offset;
+    (void)size;
+    return 1;
+}
+
+int pal_mem_protect(void* base, size_t offset, size_t size, int writable) {
+    if (size == 0) {
+        return 1;
+    }
+    return mprotect((char*)base + offset, size, writable ? (PROT_READ | PROT_WRITE) : PROT_READ) == 0;
+}
+
+size_t pal_mem_page_size(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? (size_t)page : 4096u;
+}
+
+void pal_mem_release(void* base, size_t size) {
+    if (base != NULL) {
+        munmap(base, size > 0 ? size : 1);
+    }
+}
+
+size_t pal_mem_discard(void* base, size_t offset, size_t size) {
+    static size_t page = 0;
+    if (page == 0) {
+        long p = sysconf(_SC_PAGESIZE);
+        page = p > 0 ? (size_t)p : 4096u;
+    }
+    uintptr_t start = ((uintptr_t)base + offset + page - 1) & ~(uintptr_t)(page - 1);
+    uintptr_t end = ((uintptr_t)base + offset + size) & ~(uintptr_t)(page - 1);
+    if (end <= start) {
+        return 0;
+    }
+#if defined(__linux__)
+    /* A private anonymous page given back reads as zero (madvise(2)), and
+     * the mapping is not split. */
+    if (madvise((void*)start, (size_t)(end - start), MADV_DONTNEED) != 0) {
+        return 0;
+    }
+#else
+    /* macOS's MADV_FREE keeps the old bytes until the system reclaims the
+     * page: a fresh anonymous mapping in place is zero at once. */
+    if (mmap((void*)start, (size_t)(end - start), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1,
+             0) == MAP_FAILED) {
+        return 0;
+    }
+#endif
+    return (size_t)(end - start);
+}
+
+void* pal_alloc_aligned(size_t size, size_t alignment) {
+    void* ptr = NULL;
+    if (alignment < sizeof(void*)) {
+        alignment = sizeof(void*);
+    }
+    if (posix_memalign(&ptr, alignment, size) != 0) {
+        return NULL;
+    }
+    return ptr;
+}
+
+void pal_free(void* ptr) {
+    free(ptr);
+}
+
+void pal_free_aligned(void* ptr) {
+    free(ptr); /* posix_memalign memory is ordinary free() memory */
+}
+
+uint64_t pal_time_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+uint64_t pal_time_wall_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+void pal_sleep_ms(uint32_t ms) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+uint64_t pal_time_wall_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+const char* pal_platform_name(void) {
+#if defined(__APPLE__)
+    return "darwin";
+#elif defined(__linux__)
+    return "linux";
+#elif defined(_WIN32)
+    return "windows";
+#else
+    return "posix";
+#endif
+}
+
+int64_t pal_time_utc_offset_ns(void) {
+    time_t now = time(NULL);
+    struct tm local;
+    localtime_r(&now, &local);
+    /* tm_gmtoff: seconds EAST of UTC, DST already folded in -- a glibc/BSD
+     * extension (not strict ISO C), already visible here via this file's
+     * own top-of-file _DARWIN_C_SOURCE/_POSIX_C_SOURCE feature-test macros.
+     */
+    return (int64_t)local.tm_gmtoff * 1000000000LL;
+}
+
+/* ---- sys module: metrics / identity ---------------------------------
+ * Total/available physical memory has no single portable POSIX sysconf
+ * name (Linux exposes _SC_PHYS_PAGES/_SC_AVPHYS_PAGES; macOS exposes
+ * neither, needing sysctl/Mach APIs instead) -- genuinely two different
+ * code paths, not a shared one with a platform-specific constant.
+ */
+int32_t pal_sys_cpu_count(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return (n > 0) ? (int32_t)n : -1;
+}
+
+int64_t pal_sys_page_size(void) {
+    long n = sysconf(_SC_PAGESIZE);
+    return (n > 0) ? (int64_t)n : -1;
+}
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_host.h>
+#include <sys/sysctl.h>
+
+int64_t pal_sys_total_memory(void) {
+    uint64_t bytes = 0;
+    size_t len = sizeof(bytes);
+    if (sysctlbyname("hw.memsize", &bytes, &len, NULL, 0) != 0) {
+        return -1;
+    }
+    return (int64_t)bytes;
+}
+
+int64_t pal_sys_available_memory(void) {
+    mach_port_t host = mach_host_self();
+    vm_size_t page_size = 0;
+    if (host_page_size(host, &page_size) != KERN_SUCCESS) {
+        return -1;
+    }
+    vm_statistics64_data_t stats;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&stats, &count) != KERN_SUCCESS) {
+        return -1;
+    }
+    /* free + inactive pages -- macOS's own rough equivalent of Linux's
+     * MemAvailable (inactive pages are readily reclaimable, unlike
+     * active/wired), the same approximation Activity Monitor's own
+     * "Memory Free" figure is built from.
+     */
+    uint64_t available_pages = (uint64_t)stats.free_count + (uint64_t)stats.inactive_count;
+    return (int64_t)(available_pages * (uint64_t)page_size);
+}
+#else
+int64_t pal_sys_total_memory(void) {
+#if defined(_SC_PHYS_PAGES)
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0) {
+        return (int64_t)pages * (int64_t)page_size;
+    }
+#endif
+    return -1;
+}
+
+int64_t pal_sys_available_memory(void) {
+    /* What can be given to a program without swapping: /proc/meminfo's
+     * "MemAvailable:" (kB), which counts the reclaimable page cache, as
+     * macOS's free + inactive pages do above, so both mean the same.
+     * _SC_AVPHYS_PAGES is MemFree only, and is the fallback for a kernel
+     * without MemAvailable (before Linux 3.14) or without /proc. */
+    FILE* f = fopen("/proc/meminfo", "r");
+    if (f != NULL) {
+        char line[256];
+        int64_t result = -1;
+        while (fgets(line, sizeof(line), f) != NULL) {
+            long long kb;
+            if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) {
+                result = (int64_t)kb * 1024;
+                break;
+            }
+        }
+        fclose(f);
+        if (result >= 0) {
+            return result;
+        }
+    }
+#if defined(_SC_AVPHYS_PAGES)
+    long pages = sysconf(_SC_AVPHYS_PAGES);
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0) {
+        return (int64_t)pages * (int64_t)page_size;
+    }
+#endif
+    return -1;
+}
+#endif
+
+int pal_sys_disk_usage(const char* path, int64_t* out_total, int64_t* out_free, int64_t* out_used) {
+    struct statvfs st;
+    if (statvfs(path, &st) != 0) {
+        return 0;
+    }
+    /* The usual disk-usage formula: free uses f_bavail
+     * (available to an unprivileged user), used uses f_bfree (raw free,
+     * NOT f_bavail) -- so `used` is not always exactly `total - free`,
+     * because reserved blocks are neither free to the user nor used; kept
+     * as is rather than "corrected".
+     */
+    uint64_t frsize = (uint64_t)st.f_frsize;
+    *out_total = (int64_t)((uint64_t)st.f_blocks * frsize);
+    *out_free = (int64_t)((uint64_t)st.f_bavail * frsize);
+    *out_used = (int64_t)(((uint64_t)st.f_blocks - (uint64_t)st.f_bfree) * frsize);
+    return 1;
+}
+
+size_t pal_tz_windows_key(char* buf, size_t buf_cap) {
+    /* a POSIX system names its zone by IANA's names already (TZ, /etc/localtime) */
+    (void)buf;
+    (void)buf_cap;
+    return 0;
+}
+
+size_t pal_sys_user_name(char* buf, size_t buf_cap) {
+    const char* name = getlogin();
+    if (name == NULL || name[0] == '\0') {
+        struct passwd* pw = getpwuid(getuid());
+        name = (pw != NULL) ? pw->pw_name : NULL;
+    }
+    if (name == NULL || name[0] == '\0') {
+        name = getenv("USER");
+    }
+    if (name == NULL || name[0] == '\0') {
+        name = getenv("USERNAME");
+    }
+    if (name == NULL) {
+        return 0;
+    }
+    size_t len = strlen(name);
+    if (len > buf_cap) {
+        len = buf_cap;
+    }
+    memcpy(buf, name, len);
+    return len;
+}
+
+size_t pal_sys_home_dir(char* buf, size_t buf_cap) {
+    const char* home = getenv("HOME");
+    if (home == NULL || home[0] == '\0') {
+        struct passwd* pw = getpwuid(getuid());
+        home = (pw != NULL) ? pw->pw_dir : NULL;
+    }
+    if (home == NULL || home[0] == '\0') {
+        home = getenv("USERPROFILE");
+    }
+    if (home == NULL) {
+        return 0;
+    }
+    size_t len = strlen(home);
+    if (len > buf_cap) {
+        len = buf_cap;
+    }
+    memcpy(buf, home, len);
+    return len;
+}
+
+size_t pal_sys_hostname(char* buf, size_t buf_cap) {
+    char host[256];
+    if (gethostname(host, sizeof(host)) != 0) {
+        return 0;
+    }
+    host[sizeof(host) - 1] = '\0';
+    size_t len = strlen(host);
+    if (len > buf_cap) {
+        len = buf_cap;
+    }
+    memcpy(buf, host, len);
+    return len;
+}
+
+int64_t pal_sys_user_id(void) {
+    return (int64_t)getuid();
+}
+
+int64_t pal_sys_process_id(void) {
+    return (int64_t)getpid();
+}
+
+/* ---- OS signals (`os.signal` module) -----------------------------------
+ * Process-global self-pipe: exactly one `os.signal` module instance exists
+ * per process, so a single pair of fds (rather than a handle the engine
+ * would carry around) matches the real scope needed.
+ */
+static int g_pal_signal_pipe_read_fd = -1;
+static int g_pal_signal_pipe_write_fd = -1;
+
+/* The ONLY function this module's real OS signal handler context ever
+ * runs -- does EXACTLY one async-signal-safe thing (POSIX guarantees
+ * `write()` is safe to call from a signal handler) and nothing else: no
+ * lock, no heap, no calling back into the interpreter. `write`'s return
+ * value is deliberately ignored -- there is no safe way to report or
+ * react to a failure from here; a lost byte just means this one signal
+ * delivery is missed, not a crash.
+ */
+static void kqvm_pal_signal_dispatch(int os_signum) {
+    uint8_t b = (uint8_t)os_signum;
+    ssize_t written = write(g_pal_signal_pipe_write_fd, &b, 1);
+    (void)written;
+}
+
+int pal_signal_pipe_open(void) {
+    int fds[2];
+    if (pipe(fds) != 0) {
+        return 0;
+    }
+    /* Not inherited by the processes the program starts: a child that
+     * survives the program would keep the write end open, the delivery
+     * thread would never read EOF, and the VM would block at its exit, joining it. */
+    (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    g_pal_signal_pipe_read_fd = fds[0];
+    g_pal_signal_pipe_write_fd = fds[1];
+    return 1;
+}
+
+int pal_signal_pipe_read(uint8_t* out_os_signum) {
+    for (;;) {
+        uint8_t b;
+        ssize_t n = read(g_pal_signal_pipe_read_fd, &b, 1);
+        if (n == 1) {
+            *out_os_signum = b;
+            return 1;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return 0; /* n == 0 (pipe closed) or a genuine read error */
+    }
+}
+
+void pal_signal_pipe_shutdown_write(void) {
+    if (g_pal_signal_pipe_write_fd >= 0) {
+        close(g_pal_signal_pipe_write_fd);
+        g_pal_signal_pipe_write_fd = -1;
+    }
+}
+
+void pal_signal_pipe_close(void) {
+    if (g_pal_signal_pipe_read_fd >= 0) {
+        close(g_pal_signal_pipe_read_fd);
+        g_pal_signal_pipe_read_fd = -1;
+    }
+}
+
+int pal_signal_os_number(int32_t koloq_signal_value) {
+    /* Named <signal.h> constants, not raw numbers: these constants
+     * happen to number the
+     * same as Koloq's own Signal enum on Linux/macOS, but the mapping
+     * must not assume that.
+     */
+    switch (koloq_signal_value) {
+        case 1: return SIGHUP;
+        case 2: return SIGINT;
+        case 3: return SIGQUIT;
+        case 4: return SIGILL;
+        case 6: return SIGABRT;
+        case 8: return SIGFPE;
+        case 9: return SIGKILL;
+        case 10: return SIGUSR1;
+        case 11: return SIGSEGV;
+        case 12: return SIGUSR2;
+        case 13: return SIGPIPE;
+        case 15: return SIGTERM;
+        case 17: return SIGCHLD;
+        case 18: return SIGCONT;
+        case 19: return SIGSTOP;
+        default: return -1;
+    }
+}
+
+int pal_signal_install(int os_signum) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = kqvm_pal_signal_dispatch;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    return sigaction(os_signum, &sa, NULL) == 0;
+}
+
+int pal_signal_install_unless_ignored(int os_signum) {
+    struct sigaction old;
+    if (sigaction(os_signum, NULL, &old) != 0 || old.sa_handler == SIG_IGN) {
+        return 0;
+    }
+    return pal_signal_install(os_signum);
+}
+
+int pal_signal_restore_default(int os_signum) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    return sigaction(os_signum, &sa, NULL) == 0;
+}
+
+int pal_signal_set_ignore(int os_signum) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    return sigaction(os_signum, &sa, NULL) == 0;
+}
+
+int pal_signal_raise_self(int os_signum) {
+    return kill(getpid(), os_signum) == 0;
+}
+
+void pal_console_init(void) {
+    /* stdio is already byte-transparent on POSIX. */
+}
+
+char** pal_main_args(int* argc, char** argv) {
+    (void)argc; /* already UTF-8 */
+    return argv;
+}
+
+void pal_runtime_init(void) {
+    signal(SIGPIPE, SIG_IGN);
+#if defined(__linux__)
+    (void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0); /* advice: the VM runs without it */
+#endif
+}
+
+/* What pal_runtime_init changed, put back for a program the VM starts: both
+ * survive exec, and the program did not ask for them. */
+static void pal_runtime_undo_in_child(void) {
+    signal(SIGPIPE, SIG_DFL);
+#if defined(__linux__)
+    (void)prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0);
+#endif
+}
+
+/* SIGPIPE is ignored for the whole VM (pal_runtime_init), so that a send to
+ * a peer that closed fails with EPIPE and raises an exception. The
+ * console must not inherit that: a program whose output goes to a pipe the
+ * reader closed (`kqvm prog | head -1`) would see every write fail in silence
+ * and never end. When a write to stdout or stderr fails with EPIPE, the VM
+ * ends as the signal would have ended it, status 141, with no message. */
+static void pal_console_check(FILE* f) {
+    if (ferror(f) && errno == EPIPE) {
+        signal(SIGPIPE, SIG_DFL);
+        raise(SIGPIPE);
+    }
+}
+
+void pal_print(const char* str) {
+    fputs(str, stdout);
+    pal_console_check(stdout);
+}
+
+void pal_print_err(const char* str) {
+    fputs(str, stderr);
+    pal_console_check(stderr);
+}
+
+void pal_write_stdout(const uint8_t* data, size_t len) {
+    if (len > 0) {
+        fwrite(data, 1, len, stdout);
+        pal_console_check(stdout);
+    }
+}
+
+void pal_write_stderr(const uint8_t* data, size_t len) {
+    if (len > 0) {
+        fwrite(data, 1, len, stderr);
+        pal_console_check(stderr);
+    }
+}
+
+void pal_flush_stdout(void) {
+    fflush(stdout);
+    pal_console_check(stdout);
+}
+
+int pal_path_exists(const char* path) {
+    struct stat st;
+    return path != NULL && stat(path, &st) == 0;
+}
+
+int pal_path_is_absolute(const char* path) {
+    return path != NULL && path[0] == '/';
+}
+
+int pal_path_join(const char* dir, const char* rel, char* out, size_t cap) {
+    int n = pal_path_is_absolute(rel) ? snprintf(out, cap, "%s", rel) : snprintf(out, cap, "%s/%s", dir, rel);
+    return n >= 0 && (size_t)n < cap;
+}
+
+const char* pal_path_basename(const char* path) {
+    const char* slash = strrchr(path, '/');
+    return slash != NULL ? slash + 1 : path;
+}
+
+int pal_cwd(char* buf, size_t cap) {
+    return getcwd(buf, cap) != NULL;
+}
+
+/* ---- Process ------------------------------------------------------ */
+void pal_process_exit_now(int code) {
+#if defined(__EMSCRIPTEN__)
+    /* Under Emscripten, _exit from a thread other than the runtime's own ends
+     * nothing while other threads keep the runtime alive: the process would
+     * hang. Forcing the runtime's exit ends it with `code`. */
+    emscripten_force_exit(code);
+#endif
+    _exit(code);
+}
+
+void pal_stdio_line_buffered(FILE* f) {
+    setvbuf(f, NULL, _IOLBF, 0);
+}
+
+int pal_stdio_is_stream(FILE* f) {
+    struct stat st;
+    return fstat(fileno(f), &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode));
+}
+
+/* ---- Sockets ------------------------- */
+int pal_socket_set_timeout_ms(pal_socket_t sock, int64_t timeout_ms) {
+    struct timeval tv;
+    memset(&tv, 0, sizeof(tv));
+    if (timeout_ms > 0) {
+        tv.tv_sec = (time_t)(timeout_ms / 1000);
+        tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
+    }
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+        return 0;
+    }
+    return setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
+}
+
+void pal_socket_close(pal_socket_t sock) {
+    if (sock >= 0) {
+        close(sock);
+    }
+}
+
+/* ---- The rest of the sockets --------- */
+int pal_net_init(void) {
+    return 1;
+}
+
+static int pal_posix_family(int family) {
+    switch (family) {
+        case PAL_NET_INET: return AF_INET;
+        case PAL_NET_INET6: return AF_INET6;
+        case PAL_NET_UNIX: return AF_UNIX;
+        default: return -1;
+    }
+}
+
+/* The sockaddr `family` expects from the text/port pair. A Unix socket takes
+ * the text as a PATH and ignores the port. */
+static int pal_posix_sockaddr(int family, const char* addr, uint16_t port, struct sockaddr_storage* out,
+                              socklen_t* out_len) {
+    memset(out, 0, sizeof(*out));
+    if (family == PAL_NET_INET) {
+        struct sockaddr_in* a = (struct sockaddr_in*)out;
+        a->sin_family = AF_INET;
+        a->sin_port = htons(port);
+        if (inet_pton(AF_INET, addr, &a->sin_addr) != 1) {
+            return 0;
+        }
+        *out_len = sizeof(*a);
+        return 1;
+    }
+    if (family == PAL_NET_INET6) {
+        struct sockaddr_in6* a = (struct sockaddr_in6*)out;
+        a->sin6_family = AF_INET6;
+        a->sin6_port = htons(port);
+        if (inet_pton(AF_INET6, addr, &a->sin6_addr) != 1) {
+            return 0;
+        }
+        *out_len = sizeof(*a);
+        return 1;
+    }
+    if (family == PAL_NET_UNIX) {
+        struct sockaddr_un* a = (struct sockaddr_un*)out;
+        a->sun_family = AF_UNIX;
+        size_t n = strlen(addr);
+        if (n >= sizeof(a->sun_path)) {
+            errno = ENAMETOOLONG;   /* the cause os_error gives: sun_path holds 104 or 108 bytes */
+            return 0;
+        }
+        memcpy(a->sun_path, addr, n + 1);
+        *out_len = (socklen_t)sizeof(*a);
+        return 1;
+    }
+    return 0;
+}
+
+static void pal_posix_sockaddr_text(const struct sockaddr* sa, char* out, size_t out_cap, uint16_t* out_port) {
+    out[0] = '\0';
+    *out_port = 0;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in* a = (const struct sockaddr_in*)sa;
+        inet_ntop(AF_INET, &a->sin_addr, out, (socklen_t)out_cap);
+        *out_port = ntohs(a->sin_port);
+    } else if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6* a = (const struct sockaddr_in6*)sa;
+        inet_ntop(AF_INET6, &a->sin6_addr, out, (socklen_t)out_cap);
+        *out_port = ntohs(a->sin6_port);
+    } else if (sa->sa_family == AF_UNIX) {
+        const struct sockaddr_un* a = (const struct sockaddr_un*)sa;
+        snprintf(out, out_cap, "%s", a->sun_path);
+    }
+}
+
+pal_socket_t pal_socket_open(int family, int type) {
+    int af = pal_posix_family(family);
+    int st = (type == PAL_NET_STREAM) ? SOCK_STREAM : (type == PAL_NET_DGRAM) ? SOCK_DGRAM : -1;
+    if (af < 0 || st < 0) {
+        return PAL_SOCKET_INVALID;
+    }
+    /* Private to this process: a child the program starts must not hold its
+     * sockets -- a listening one would keep the port taken after the program ended. Windows makes
+     * them non-inheritable the same way (HANDLE_FLAG_INHERIT). SOCK_CLOEXEC where it exists
+     * (Linux), closing the window another thread could fork in; fcntl after, everywhere. */
+#ifdef SOCK_CLOEXEC
+    int fd = socket(af, st | SOCK_CLOEXEC, 0);
+#else
+    int fd = socket(af, st, 0);
+#endif
+    if (fd < 0) {
+        return PAL_SOCKET_INVALID;
+    }
+    pal_fd_set_private(fd);
+    return fd;
+}
+
+int pal_socket_bind(pal_socket_t sock, int family, const char* addr, uint16_t port) {
+    int one = 1;
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_storage sa;
+    socklen_t sa_len = 0;
+    return pal_posix_sockaddr(family, addr, port, &sa, &sa_len) && bind(sock, (struct sockaddr*)&sa, sa_len) == 0;
+}
+
+int pal_socket_listen(pal_socket_t sock, int backlog) {
+    return listen(sock, backlog) == 0;
+}
+
+pal_socket_t pal_socket_accept(pal_socket_t sock) {
+    int conn = accept(sock, NULL, NULL);
+    if (conn < 0) {
+        return PAL_SOCKET_INVALID;
+    }
+    pal_fd_set_private(conn);   /* as pal_socket_open */
+    return conn;
+}
+
+int pal_socket_connect(pal_socket_t sock, int family, const char* addr, uint16_t port) {
+    struct sockaddr_storage sa;
+    socklen_t sa_len = 0;
+    return pal_posix_sockaddr(family, addr, port, &sa, &sa_len) &&
+           connect(sock, (struct sockaddr*)&sa, sa_len) == 0;
+}
+
+long pal_socket_send(pal_socket_t sock, const void* data, size_t len) {
+    ssize_t n = send(sock, data, len, 0);
+    return (n < 0) ? -1 : (long)n;
+}
+
+long pal_socket_recv(pal_socket_t sock, void* buf, size_t cap) {
+    ssize_t n = recv(sock, buf, cap, 0);
+    return (n < 0) ? -1 : (long)n;
+}
+
+long pal_socket_sendto(pal_socket_t sock, int family, const char* addr, uint16_t port, const void* data,
+                       size_t len) {
+    struct sockaddr_storage sa;
+    socklen_t sa_len = 0;
+    if (!pal_posix_sockaddr(family, addr, port, &sa, &sa_len)) {
+        return -1;
+    }
+    ssize_t n = sendto(sock, data, len, 0, (struct sockaddr*)&sa, sa_len);
+    return (n < 0) ? -1 : (long)n;
+}
+
+long pal_socket_recvfrom(pal_socket_t sock, void* buf, size_t cap, char* from, size_t from_cap,
+                         uint16_t* from_port) {
+    struct sockaddr_storage sa;
+    socklen_t sa_len = sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    ssize_t n = recvfrom(sock, buf, cap, 0, (struct sockaddr*)&sa, &sa_len);
+    if (n >= 0) {
+        pal_posix_sockaddr_text((const struct sockaddr*)&sa, from, from_cap, from_port);
+    }
+    return (n < 0) ? -1 : (long)n;
+}
+
+int pal_socket_set_option(pal_socket_t sock, int level, int option, int value) {
+    return setsockopt(sock, level, option, &value, sizeof(value)) == 0;
+}
+
+int pal_socket_local_port(pal_socket_t sock, uint16_t* out_port) {
+    struct sockaddr_storage sa;
+    socklen_t len = sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    if (getsockname(sock, (struct sockaddr*)&sa, &len) != 0) {
+        return 0;
+    }
+    char unused[128];
+    pal_posix_sockaddr_text((const struct sockaddr*)&sa, unused, sizeof(unused), out_port);
+    return 1;
+}
+
+int pal_socket_set_blocking(pal_socket_t sock, int blocking) {
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0) {
+        return 0;
+    }
+    flags = blocking ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK);
+    return fcntl(sock, F_SETFL, flags) == 0;
+}
+
+int pal_socket_wait(pal_socket_t sock, int for_write, int64_t timeout_ms) {
+    struct pollfd p;
+    p.fd = sock;
+    p.events = (short)(for_write ? POLLOUT : POLLIN);
+    p.revents = 0;
+    int limit = timeout_ms < 0 ? -1 : (timeout_ms > 0x7FFFFFFF ? 0x7FFFFFFF : (int)timeout_ms);
+    for (;;) {
+        int rc = poll(&p, 1, limit);
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
+        return rc < 0 ? -1 : (rc > 0 ? 1 : 0);
+    }
+}
+
+void pal_socket_shutdown(pal_socket_t sock) {
+    (void)shutdown(sock, SHUT_RDWR);
+}
+
+/* /dev/urandom, on every POSIX system this VM runs on: no call that one of them lacks. */
+int pal_random_bytes(void* out, size_t n) {
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, (uint8_t*)out + got, n - got);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            break;
+        }
+        got += (size_t)r;
+    }
+    close(fd);
+    return got == n;
+}
+
+int pal_net_resolve(const char* host, void (*fn)(const char* addr, void* ctx), void* ctx) {
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0) {
+        return 0;
+    }
+    for (struct addrinfo* it = res; it != NULL; it = it->ai_next) {
+        char text[128];
+        uint16_t unused_port;
+        pal_posix_sockaddr_text(it->ai_addr, text, sizeof(text), &unused_port);
+        if (text[0] != '\0') {
+            fn(text, ctx);
+        }
+    }
+    freeaddrinfo(res);
+    return 1;
+}
+
+/* ---- Network address formatting -------- */
+int pal_format_ipv6(const unsigned char addr[16], char* out, size_t out_cap) {
+    if (out == NULL || out_cap < INET6_ADDRSTRLEN) {
+        return 0;
+    }
+    return inet_ntop(AF_INET6, addr, out, (socklen_t)out_cap) != NULL;
+}
+
+/* ---- Environment variables ------------
+ * `environ` is declared by no header under strict C99 (glibc needs
+ * _GNU_SOURCE, macOS never declares it), hence the explicit extern. */
+extern char** environ;
+
+char* pal_env_get(const char* name) {
+    const char* value = getenv(name);
+    if (value == NULL) {
+        return NULL;
+    }
+    size_t len = strlen(value);
+    char* copy = (char*)malloc(len + 1);
+    if (copy != NULL) {
+        memcpy(copy, value, len + 1);
+    }
+    return copy;
+}
+
+int pal_env_set(const char* name, const char* value) {
+    return setenv(name, value, 1) == 0;
+}
+
+int pal_env_unset(const char* name) {
+    return unsetenv(name) == 0;
+}
+
+char* pal_exe_path(void) {
+    char raw[4096];
+#if defined(__APPLE__)
+    uint32_t size = (uint32_t)sizeof(raw);
+    if (_NSGetExecutablePath(raw, &size) != 0) {
+        return NULL;                                /* longer than the buffer */
+    }
+#elif defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", raw, sizeof(raw) - 1);
+    if (n <= 0 || (size_t)n >= sizeof(raw) - 1) {
+        return NULL;
+    }
+    raw[n] = '\0';
+#else
+    return NULL;
+#endif
+    return realpath(raw, NULL);                     /* malloc'd, the links resolved */
+}
+
+void pal_env_for_each_name(void (*fn)(const char* name, size_t len, void* ctx), void* ctx) {
+    for (char** e = environ; *e != NULL; e++) {
+        const char* eq = strchr(*e, '=');
+        fn(*e, eq ? (size_t)(eq - *e) : strlen(*e), ctx);
+    }
+}
+
+/* ---- File metadata and directory listing ------------------------------------ */
+#if defined(__APPLE__)
+#define PAL_POSIX_MTIME_NS(st) ((int64_t)(st).st_mtimespec.tv_sec * 1000000000LL + (int64_t)(st).st_mtimespec.tv_nsec)
+#else
+#define PAL_POSIX_MTIME_NS(st) ((int64_t)(st).st_mtim.tv_sec * 1000000000LL + (int64_t)(st).st_mtim.tv_nsec)
+#endif
+
+int pal_file_info(const char* path, int follow_symlinks, pal_file_info_t* out) {
+    struct stat st;
+    if ((follow_symlinks ? stat(path, &st) : lstat(path, &st)) != 0) {
+        return 0;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        out->type = PAL_FILE_TYPE_SYMLINK;
+    } else if (S_ISDIR(st.st_mode)) {
+        out->type = PAL_FILE_TYPE_DIRECTORY;
+    } else if (S_ISREG(st.st_mode)) {
+        out->type = PAL_FILE_TYPE_FILE;
+    } else {
+        out->type = PAL_FILE_TYPE_OTHER;
+    }
+    out->size = (int64_t)st.st_size;
+    out->mtime_ns = PAL_POSIX_MTIME_NS(st);
+    return 1;
+}
+
+struct pal_dir {
+    DIR* d;
+};
+
+pal_dir_t* pal_dir_open(const char* path) {
+    DIR* d = opendir(path);
+    if (d == NULL) {
+        return NULL;
+    }
+    pal_dir_t* dir = (pal_dir_t*)malloc(sizeof(pal_dir_t));
+    if (dir == NULL) {
+        closedir(d);
+        return NULL;
+    }
+    dir->d = d;
+    return dir;
+}
+
+const char* pal_dir_next(pal_dir_t* dir) {
+    struct dirent* ent;
+    while ((ent = readdir(dir->d)) != NULL) {
+        if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
+            return ent->d_name;
+        }
+    }
+    return NULL;
+}
+
+void pal_dir_close(pal_dir_t* dir) {
+    if (dir != NULL) {
+        closedir(dir->d);
+        free(dir);
+    }
+}
+
+const char* pal_path_separator(void) {
+    return "/";
+}
+
+char pal_path_list_separator(void) {
+    return ':';
+}
+
+/* ---- Filesystem operations --------------- */
+FILE* pal_fopen(const char* path, const char* mode) {
+    FILE* f = fopen(path, mode);
+    if (f != NULL) {
+        pal_fd_set_private(fileno(f));   /* a child does not get the program's files */
+    }
+    return f;
+}
+
+FILE* pal_fopen_read_write(const char* path) {
+    int fd = open(path, O_RDWR | O_CREAT, 0666);
+    if (fd < 0) {
+        return NULL;
+    }
+    pal_fd_set_private(fd);
+    FILE* f = fdopen(fd, "r+b");
+    if (f == NULL) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+    }
+    return f;
+}
+
+/* mkdir -p, as os.makedirs(path, exist_ok=True): each prefix in turn, EEXIST
+ * tolerated, any other failure fatal at once. Each directory created gets
+ * `mode` (masked by the umask). */
+static int pal_posix_mkdir_all(const char* path, mode_t mode) {
+    char buf[4096];
+    size_t len = strlen(path);
+    if (len >= sizeof(buf)) {
+        return 0;
+    }
+    memcpy(buf, path, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (buf[i] != '/') {
+            continue;
+        }
+        buf[i] = '\0';
+        if (buf[0] != '\0' && mkdir(buf, mode) != 0 && errno != EEXIST) {
+            return 0;
+        }
+        buf[i] = '/';
+    }
+    return mkdir(buf, mode) == 0 || errno == EEXIST;
+}
+
+int pal_fs_mkdir(const char* path, int parents) {
+    return parents ? pal_posix_mkdir_all(path, 0777) : (mkdir(path, 0777) == 0);
+}
+
+int pal_fs_mkdir_mode(const char* path, int parents, int mode) {
+    int ok = parents ? pal_posix_mkdir_all(path, (mode_t)mode) : (mkdir(path, (mode_t)mode) == 0);
+    struct stat st;
+    return ok && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+int pal_fs_replace(const char* src, const char* dst) {
+    return rename(src, dst) == 0;
+}
+
+int pal_fs_is_executable(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+}
+
+int pal_fs_mode(const char* path) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return -1;
+    }
+    return (int)(st.st_mode & 07777);
+}
+
+int pal_fs_set_mode(const char* path, int mode) {
+    return chmod(path, (mode_t)(mode & 07777)) == 0;
+}
+
+int pal_fs_copy_mode(const char* src, const char* dst) {
+    struct stat st;
+    return stat(src, &st) == 0 && chmod(dst, st.st_mode & 07777) == 0;
+}
+
+/* shutil.rmtree: lstat-based, so a symlink in the tree is unlinked, never
+ * followed. */
+static int pal_posix_remove_all(const char* path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return 0;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return unlink(path) == 0;
+    }
+    DIR* dir = opendir(path);
+    if (dir == NULL) {
+        return 0;
+    }
+    int ok = 1;
+    struct dirent* entry;
+    while (ok && (entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        char child[4096];
+        int n = snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
+        if (n < 0 || (size_t)n >= sizeof(child)) {
+            ok = 0;
+            break;
+        }
+        ok = pal_posix_remove_all(child);
+    }
+    closedir(dir);
+    return ok && rmdir(path) == 0;
+}
+
+int pal_fs_rmdir(const char* path, int recursive) {
+    return recursive ? pal_posix_remove_all(path) : (rmdir(path) == 0);
+}
+
+int pal_fs_remove(const char* path) {
+    return unlink(path) == 0;
+}
+
+int pal_fs_rename(const char* src, const char* dst) {
+    return rename(src, dst) == 0;
+}
+
+int pal_fs_chdir(const char* path) {
+    return chdir(path) == 0;
+}
+
+int pal_fs_symlink(const char* target, const char* link) {
+    return symlink(target, link) == 0;
+}
+
+int pal_fs_readlink(const char* link, char* buf, size_t cap) {
+    if (cap == 0) {
+        return 0;
+    }
+    ssize_t n = readlink(link, buf, cap - 1);
+    if (n < 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    return 1;
+}
+
+int pal_fs_default_temp_dir(char* buf, size_t cap) {
+    return snprintf(buf, cap, "/tmp") < (int)cap;
+}
+
+/* A small xorshift32, seeded from the clock and the pid, for mkdtemp's
+ * suffix case only (libc has no mkdtemps) -- deliberately not the `random`
+ * module's generator, which a program can seed and observe. */
+static uint32_t g_pal_posix_tmp_rand = 0;
+
+static uint32_t pal_posix_tmp_rand_next(void) {
+    if (g_pal_posix_tmp_rand == 0) {
+        g_pal_posix_tmp_rand = (uint32_t)pal_time_monotonic_ns() ^ (uint32_t)getpid() ^ 0x9E3779B9u;
+        if (g_pal_posix_tmp_rand == 0) {
+            g_pal_posix_tmp_rand = 1;
+        }
+    }
+    uint32_t x = g_pal_posix_tmp_rand;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g_pal_posix_tmp_rand = x;
+    return x;
+}
+
+FILE* pal_fs_mkstemp(const char* dir, const char* prefix, const char* suffix, char* out_path, size_t cap) {
+    int n = snprintf(out_path, cap, "%s/%sXXXXXX%s", dir, prefix, suffix);
+    if (n < 0 || (size_t)n >= cap) {
+        return NULL;
+    }
+    int fd = mkstemps(out_path, (int)strlen(suffix));
+    if (fd < 0) {
+        return NULL;
+    }
+    FILE* fh = fdopen(fd, "w+b"); /* binary, like every io.file stream */
+    if (fh == NULL) {
+        close(fd);
+        unlink(out_path);
+    }
+    return fh;
+}
+
+int pal_fs_mkdtemp(const char* dir, const char* prefix, const char* suffix, char* out_path, size_t cap) {
+    if (suffix[0] == '\0') {
+        int n = snprintf(out_path, cap, "%s/%sXXXXXX", dir, prefix);
+        return n >= 0 && (size_t)n < cap && mkdtemp(out_path) != NULL;
+    }
+    /* No mkdtemps in libc: random candidates, mode 0700, retried only on a
+     * genuine collision (EEXIST) -- tempfile.mkdtemp's own approach. */
+    static const char kAlnum[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    for (int attempt = 0; attempt < 100; attempt++) {
+        char rand6[7];
+        for (int i = 0; i < 6; i++) {
+            rand6[i] = kAlnum[pal_posix_tmp_rand_next() % (sizeof(kAlnum) - 1)];
+        }
+        rand6[6] = '\0';
+        int n = snprintf(out_path, cap, "%s/%s%s%s", dir, prefix, rand6, suffix);
+        if (n < 0 || (size_t)n >= cap) {
+            return 0;
+        }
+        if (mkdir(out_path, 0700) == 0) {
+            return 1;
+        }
+        if (errno != EEXIST) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+struct pal_file_lock {
+    int fd;
+};
+
+int pal_fs_lock(const char* path, int exclusive, int blocking, pal_file_lock_t** out) {
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);   /* a child does not hold the lock */
+    if (fd < 0) {
+        return 0;
+    }
+    int op = (exclusive ? LOCK_EX : LOCK_SH) | (blocking ? 0 : LOCK_NB);
+    if (flock(fd, op) != 0) {
+        int would_block = (errno == EWOULDBLOCK);
+        close(fd);
+        return would_block ? -1 : 0;
+    }
+    pal_file_lock_t* lock = (pal_file_lock_t*)malloc(sizeof(pal_file_lock_t));
+    if (lock == NULL) {
+        flock(fd, LOCK_UN);
+        close(fd);
+        return 0;
+    }
+    lock->fd = fd;
+    *out = lock;
+    return 1;
+}
+
+void pal_fs_unlock(pal_file_lock_t* lock) {
+    if (lock != NULL) {
+        flock(lock->fd, LOCK_UN);
+        close(lock->fd);
+        free(lock);
+    }
+}
+
+/* ---- File descriptors, pipes and redirection -------------------------------- */
+long pal_fd_read(int fd, void* buf, size_t len) {
+    for (;;) {
+        ssize_t n = read(fd, buf, len);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return (n < 0) ? -1 : (long)n;
+    }
+}
+
+int pal_fd_write_all(int fd, const void* data, size_t len) {
+    const char* p = (const char*)data;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return 0;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return 1;
+}
+
+void pal_fd_close(int fd) {
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+int pal_fd_set_private(int fd) {
+    int flags = fcntl(fd, F_GETFD);
+    return flags >= 0 && fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
+}
+
+int pal_fd_dup_private(int fd) {
+    int copy = dup(fd);
+    if (copy >= 0) {
+        pal_fd_set_private(copy);
+    }
+    return copy;
+}
+
+int pal_fd_pipe(int fds[2]) {
+    return pipe(fds) == 0;
+}
+
+int pal_fd_redirect(int from, int to) {
+    return dup2(from, to) >= 0;
+}
+
+int pal_fd_open_null(int writable) {
+    return open("/dev/null", writable ? O_WRONLY : O_RDONLY);
+}
+
+int pal_fd_create(const char* path) {
+    return open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+}
+
+int pal_fd_wait_readable(const int* fds, int n, int* readable) {
+    struct pollfd pfd[8];
+    if (n <= 0 || n > 8) {
+        return -1;
+    }
+    for (int k = 0; k < n; k++) {
+        pfd[k].fd = fds[k];
+        pfd[k].events = POLLIN;
+        pfd[k].revents = 0;
+    }
+    for (;;) {
+        if (poll(pfd, (nfds_t)n, -1) >= 0) {
+            break;
+        }
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    int count = 0;
+    for (int k = 0; k < n; k++) {
+        readable[k] = (pfd[k].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+        count += readable[k];
+    }
+    return count;
+}
+
+int pal_fd_ready(int fd, int64_t timeout_ms) {
+    struct pollfd p;
+    p.fd = fd;
+    p.events = POLLIN;
+    p.revents = 0;
+    int ms = timeout_ms < 0 ? 0 : timeout_ms > 0x7FFFFFFF ? 0x7FFFFFFF : (int)timeout_ms;
+    int r;
+    do {
+        r = poll(&p, 1, ms);
+    } while (r < 0 && errno == EINTR);
+    /* POLLHUP: the writer is gone -- a read returns at once (end). */
+    return r > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0;
+}
+
+/* ---- Child processes ---------------- */
+struct pal_process {
+    pid_t pid;
+    /* the child leads its own process group, which pal_process_kill ends whole: a shell's
+     * line runs its commands as children (dash always, bash for a compound line), and killing
+     * the shell alone would leave them running with the output pipe held open -- an
+     * output_timeout would wait for them. Not when the child's standard input is a terminal:
+     * in a group of its own, a read of it would stop the child (SIGTTIN) and a wait without
+     * delay would never end; such a child keeps this process's group, and the terminal's
+     * Ctrl-C, as before. */
+    int own_group;
+};
+
+/* The child's end of one standard stream per `mode` (returned; -1 when the
+ * stream is inherited or on failure) and this process's end of a pipe in
+ * *parent_fd (-1 if none). `for_write`: the child's stdin, which the parent
+ * writes. */
+static int pal_posix_setup_stream(int mode, int for_write, int* parent_fd) {
+    *parent_fd = -1;
+    if (mode == PAL_STDIO_INHERIT) {
+        return -1;
+    }
+    /* Every descriptor made here is private from the start (FD_CLOEXEC): another thread of
+     * the VM that forks before this spawn's own fork must not hand a copy to its child -- a
+     * copied write end of this child's stdin would keep it from ever seeing the end of its
+     * input (as with parallel workers that each start processes). The child's dup2 onto 0, 1 and 2 clears the
+     * flag on the copies it keeps. */
+    if (mode == PAL_STDIO_NULL) {
+        return open("/dev/null", (for_write ? O_RDONLY : O_WRONLY) | O_CLOEXEC);
+    }
+    int fds[2];
+    if (pipe(fds) != 0) {
+        return -1;
+    }
+    pal_fd_set_private(fds[0]);
+    pal_fd_set_private(fds[1]);
+    if (for_write) {
+        *parent_fd = fds[1];
+        return fds[0];
+    }
+    *parent_fd = fds[0];
+    return fds[1];
+}
+
+static int32_t pal_posix_exit_code(int status) {
+    return WIFSIGNALED(status) ? -(int32_t)WTERMSIG(status) : (int32_t)WEXITSTATUS(status);
+}
+
+/* The file execvp would run for `name`, found in the parent: after fork the child of a
+ * process with threads may only call async-signal-safe functions, and execvp's search of
+ * PATH may allocate (under malloc stack logging it then waits for good on a lock another
+ * thread held at the fork). The rules are execvp's: a name with a '/' is taken as it is;
+ * otherwise each directory of PATH -- the new environment's when there is one -- in order, a
+ * relative one from the child's working directory; a file found but not executable is
+ * EACCES unless a later one runs. 0 with the path in `out`, else the errno of the failure. */
+static int pal_posix_find_program(const char* name, char** envp, const char* cwd, char* out, size_t cap) {
+    if (strchr(name, '/') != NULL) {
+        if (strlen(name) >= cap) return ENAMETOOLONG;
+        strcpy(out, name);
+        return 0;
+    }
+    const char* path = NULL;
+    if (envp != NULL) {
+        for (char** e = envp; *e != NULL; e++) {
+            if (strncmp(*e, "PATH=", 5) == 0) {
+                path = *e + 5;
+                break;
+            }
+        }
+    } else {
+        path = getenv("PATH");
+    }
+    if (path == NULL) {
+        path = "/usr/bin:/bin";
+    }
+    int found_denied = 0;
+    const char* p = path;
+    for (;;) {
+        const char* end = strchr(p, ':');
+        size_t dlen = end != NULL ? (size_t)(end - p) : strlen(p);
+        char dir[4096];
+        if (dlen == 0) {
+            strcpy(dir, ".");                       /* an empty entry is the working directory */
+        } else if (dlen < sizeof(dir)) {
+            memcpy(dir, p, dlen);
+            dir[dlen] = '\0';
+        } else {
+            dir[0] = '\0';
+        }
+        if (dir[0] != '\0') {
+            int n;
+            if (dir[0] != '/' && cwd != NULL && cwd[0] != '\0') {
+                n = snprintf(out, cap, "%s/%s/%s", cwd, dir, name);
+            } else {
+                n = snprintf(out, cap, "%s/%s", dir, name);
+            }
+            struct stat st;
+            if (n > 0 && (size_t)n < cap && stat(out, &st) == 0 && S_ISREG(st.st_mode)) {
+                if (access(out, X_OK) == 0) {
+                    return 0;
+                }
+                found_denied = 1;
+            }
+        }
+        if (end == NULL) break;
+        p = end + 1;
+    }
+    return found_denied ? EACCES : ENOENT;
+}
+
+pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]) {
+    int child_fds[3];
+    int failed = 0;
+    for (int i = 0; i < 3; i++) {
+        child_fds[i] = pal_posix_setup_stream(spec->stdio[i], i == 0, &parent_fds[i]);
+        if (spec->stdio[i] != PAL_STDIO_INHERIT && child_fds[i] < 0) {
+            failed = 1;
+        }
+    }
+    pal_process_t* proc = failed ? NULL : (pal_process_t*)malloc(sizeof(pal_process_t));
+    if (proc == NULL) {
+        for (int i = 0; i < 3; i++) {
+            pal_fd_close(child_fds[i]);
+            pal_fd_close(parent_fds[i]);
+            parent_fds[i] = -1;
+        }
+        return NULL;
+    }
+
+    /* argv: shell mode -> {"/bin/sh", "-c", program}; else {program, args...} */
+    char** argv = (char**)malloc((size_t)(spec->arg_count + 4) * sizeof(char*));
+    if (spec->shell) {
+        argv[0] = (char*)"/bin/sh";
+        argv[1] = (char*)"-c";
+        argv[2] = (char*)spec->program;
+        argv[3] = NULL;
+    } else {
+        argv[0] = (char*)spec->program;
+        for (int i = 0; i < spec->arg_count; i++) {
+            argv[1 + i] = (char*)spec->args[i];
+        }
+        argv[1 + spec->arg_count] = NULL;
+    }
+    char** envp = NULL;
+    if (spec->env_count > 0) {
+        envp = (char**)malloc((size_t)(spec->env_count + 1) * sizeof(char*));
+        for (int i = 0; i < spec->env_count; i++) {
+            envp[i] = (char*)spec->env[i];
+        }
+        envp[spec->env_count] = NULL;
+    }
+
+    /* Exec-failure pipe: its write end is
+     * CLOEXEC, so a successful exec closes it and the parent reads EOF; a
+     * failing child writes its errno first. That makes a missing program or
+     * cwd a SYNCHRONOUS failure of the spawn, reported at once. */
+    int errpipe[2];
+    if (pipe(errpipe) != 0) {
+        errpipe[0] = errpipe[1] = -1;
+    } else {
+        fcntl(errpipe[0], F_SETFD, FD_CLOEXEC);
+        fcntl(errpipe[1], F_SETFD, FD_CLOEXEC);
+    }
+
+    int own_group = !isatty(child_fds[0] >= 0 ? child_fds[0] : STDIN_FILENO);
+
+    char exec_path[4096];
+    int not_found = pal_posix_find_program(argv[0], envp, spec->cwd, exec_path, sizeof(exec_path));
+    pid_t pid = -1;
+    if (not_found != 0) {
+        errno = not_found; /* no child: the spawn fails here, with execvp's cause */
+    } else {
+        pid = fork();
+    }
+    if (pid == 0) {
+        /* Child. Every failure ends in _exit(127), never exit(): that would
+         * flush the parent's inherited stdio buffers a second time. */
+        if (own_group) {
+            setpgid(0, 0);
+        }
+        if (errpipe[0] >= 0) {
+            close(errpipe[0]);
+        }
+        static const int std_fds[3] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
+        for (int i = 0; i < 3; i++) {
+            if (child_fds[i] == std_fds[i]) {
+                /* already the standard number: dup2 would not clear its FD_CLOEXEC */
+                fcntl(std_fds[i], F_SETFD, fcntl(std_fds[i], F_GETFD) & ~FD_CLOEXEC);
+            } else if (child_fds[i] >= 0) {
+                dup2(child_fds[i], std_fds[i]);
+                close(child_fds[i]);
+            }
+            if (parent_fds[i] >= 0) {
+                close(parent_fds[i]);
+            }
+        }
+        if (spec->cwd != NULL && spec->cwd[0] != '\0' && chdir(spec->cwd) != 0) {
+            int err = errno;
+            if (errpipe[1] >= 0) {
+                ssize_t unused = write(errpipe[1], &err, sizeof(err));
+                (void)unused;
+            }
+            _exit(127);
+        }
+        if (envp != NULL) {
+            environ = envp;
+        }
+        pal_runtime_undo_in_child();
+        execv(exec_path, argv);
+        {
+            int err = errno;
+            if (errpipe[1] >= 0) {
+                ssize_t unused = write(errpipe[1], &err, sizeof(err));
+                (void)unused;
+            }
+        }
+        _exit(127);
+    }
+
+    free(argv);
+    free(envp);
+    if (errpipe[1] >= 0) {
+        close(errpipe[1]);
+    }
+    for (int i = 0; i < 3; i++) {
+        pal_fd_close(child_fds[i]);
+    }
+    int spawn_failed = (pid < 0);
+    int cause = spawn_failed ? errno : 0;
+    if (pid > 0 && errpipe[0] >= 0) {
+        int spawn_errno = 0;
+        ssize_t got = read(errpipe[0], &spawn_errno, sizeof(spawn_errno));
+        spawn_failed = (got == (ssize_t)sizeof(spawn_errno));
+        if (spawn_failed) {
+            cause = spawn_errno; /* why the child's chdir or exec failed */
+            int status;
+            waitpid(pid, &status, 0); /* reap: the child already _exit(127)'d */
+        }
+    }
+    if (errpipe[0] >= 0) {
+        close(errpipe[0]);
+    }
+    if (spawn_failed) {
+        for (int i = 0; i < 3; i++) {
+            pal_fd_close(parent_fds[i]);
+            parent_fds[i] = -1;
+        }
+        free(proc);
+        errno = cause; /* the caller's pal_os_error_take reads it */
+        return NULL;
+    }
+    /* This process's pipe ends are private since their creation (pal_posix_setup_stream):
+     * a later child, or one another thread forks meanwhile, does not inherit them. */
+    proc->pid = pid;
+    proc->own_group = own_group;
+    if (own_group) {
+        setpgid(pid, pid);   /* also here: a kill before the child ran its own setpgid finds the group */
+    }
+    return proc;
+}
+
+int pal_process_wait(pal_process_t* p, int32_t* out_code) {
+    int status = 0;
+    if (waitpid(p->pid, &status, 0) != p->pid) {
+        return 0;
+    }
+    *out_code = pal_posix_exit_code(status);
+    return 1;
+}
+
+int pal_process_poll(pal_process_t* p, int32_t* out_code) {
+    int status = 0;
+    pid_t r = waitpid(p->pid, &status, WNOHANG);
+    if (r == p->pid) {
+        *out_code = pal_posix_exit_code(status);
+        return 1;
+    }
+    return (r == 0) ? 0 : -1;
+}
+
+int pal_process_kill(pal_process_t* p) {
+    if (p->own_group && kill(-p->pid, SIGKILL) == 0) {
+        return 1;
+    }
+    return kill(p->pid, SIGKILL) == 0;
+}
+
+int pal_process_signal(pal_process_t* p, int os_signum) {
+    return os_signum >= 0 && kill(p->pid, os_signum) == 0;
+}
+
+int64_t pal_process_id(const pal_process_t* p) {
+    return (int64_t)p->pid;
+}
+
+void pal_process_free(pal_process_t* p) {
+    free(p);
+}
+
+/* ---- Terminal ----------------------- */
+int pal_term_is_atty(int fd) {
+    return isatty(fd) != 0;
+}
+
+int pal_term_size(int32_t* out_cols, int32_t* out_rows) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 || ws.ws_row == 0) {
+        return 0;
+    }
+    *out_cols = (int32_t)ws.ws_col;
+    *out_rows = (int32_t)ws.ws_row;
+    return 1;
+}
+
+static int pal_posix_contains_ci(const char* hay, const char* needle) {
+    if (hay == NULL) {
+        return 0;
+    }
+    size_t hn = strlen(hay), nn = strlen(needle);
+    if (nn == 0 || nn > hn) {
+        return 0;
+    }
+    for (size_t i = 0; i + nn <= hn; i++) {
+        size_t j = 0;
+        for (; j < nn; j++) {
+            char a = hay[i + j], b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) {
+                break;
+            }
+        }
+        if (j == nn) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* No "stdout encoding" to ask in C:
+ * LANG / LC_ALL are what drive that encoding in practice. */
+int pal_term_is_utf8(void) {
+    const char* lang = getenv("LANG");
+    const char* lc_all = getenv("LC_ALL");
+    return pal_posix_contains_ci(lang, "utf-8") || pal_posix_contains_ci(lang, "utf8") ||
+           pal_posix_contains_ci(lc_all, "utf-8") || pal_posix_contains_ci(lc_all, "utf8");
+}
+
+struct pal_term_mode {
+    struct termios attr;
+};
+
+pal_term_mode_t* pal_term_raw_enter(void) {
+    if (!isatty(STDIN_FILENO)) {
+        return NULL;
+    }
+    pal_term_mode_t* saved = (pal_term_mode_t*)malloc(sizeof(pal_term_mode_t));
+    if (saved == NULL) {
+        return NULL;
+    }
+    if (tcgetattr(STDIN_FILENO, &saved->attr) != 0) {
+        free(saved);
+        return NULL;
+    }
+    struct termios raw = saved->attr;
+    cfmakeraw(&raw);
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) {
+        free(saved);
+        return NULL;
+    }
+    return saved;
+}
+
+int pal_term_raw_exit(pal_term_mode_t* saved) {
+    if (saved == NULL) {
+        return 0;
+    }
+    tcflush(STDIN_FILENO, TCIFLUSH);
+    int ok = tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved->attr) == 0;
+    free(saved);
+    return ok;
+}
+
+long pal_term_read(char* buf, size_t cap, int64_t timeout_ms) {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(STDIN_FILENO, &rfds);
+    struct timeval tv;
+    struct timeval* tvp = NULL;
+    if (timeout_ms >= 0) {
+        tv.tv_sec = (time_t)(timeout_ms / 1000);
+        tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
+        tvp = &tv;
+    }
+    int sel = select(STDIN_FILENO + 1, &rfds, NULL, NULL, tvp);
+    if (sel == 0) {
+        return 0;
+    }
+    if (sel < 0 || !FD_ISSET(STDIN_FILENO, &rfds)) {
+        return -1;
+    }
+    ssize_t got = read(STDIN_FILENO, buf, cap);
+    return (got > 0) ? (long)got : -1;
+}
+
+/* ---- Dynamic library loading ---------
+ * `dlopen` with RTLD_LAZY|RTLD_LOCAL: symbols bound on first use, and a
+ * library's symbols kept from leaking into the global scope.
+ */
+pal_dynlib_t pal_dynlib_open(const char* path) {
+    if (path == NULL || path[0] == '\0') {
+        return NULL;
+    }
+    return dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+}
+
+void* pal_dynlib_symbol(pal_dynlib_t lib, const char* name) {
+    if (lib == NULL || name == NULL) {
+        return NULL;
+    }
+    /* POSIX requires clearing the error before the lookup: dlsym legitimately
+     * returns NULL for a symbol whose value IS NULL, so dlerror() is the only
+     * way to tell absent from null -- and a stale error from an earlier call
+     * would be read as this one's. */
+    dlerror();
+    return dlsym(lib, name);
+}
+
+void pal_dynlib_close(pal_dynlib_t lib) {
+    if (lib != NULL) {
+        dlclose(lib);
+    }
+}
+
+size_t pal_dynlib_name_patterns(const char* const** out) {
+    /* macOS carries BOTH spellings: a Homebrew library is `.dylib`, but a
+     * hand-built one or a vendored dependency is routinely `.so`. Ordered
+     * most-specific first, and `%s` last so an exact name still works. */
+    static const char* const patterns[] = {
+#if defined(__APPLE__)
+        "lib%s.dylib", "%s.dylib", "lib%s.so", "%s.so", "%s",
+#else
+        "lib%s.so", "%s.so", "%s",
+#endif
+    };
+    *out = patterns;
+    return sizeof(patterns) / sizeof(patterns[0]);
+}
+
+#if defined(__linux__)
+/* The version of `file` when it is lib<name>.so.<digits and dots>, else NULL. */
+static const char* pal_dynlib_installed_version(const char* file, const char* name, size_t name_len) {
+    if (strncmp(file, "lib", 3) != 0 || strncmp(file + 3, name, name_len) != 0 ||
+        strncmp(file + 3 + name_len, ".so.", 4) != 0) {
+        return NULL;
+    }
+    const char* v = file + 3 + name_len + 4;
+    if (*v < '0' || *v > '9') {
+        return NULL;
+    }
+    for (const char* p = v; *p != '\0'; p++) {
+        if ((*p < '0' || *p > '9') && *p != '.') {
+            return NULL;
+        }
+    }
+    return v;
+}
+
+/* 1 if version `a` is the better pick: the soname itself first (the fewest
+ * parts, libm.so.6 before libm.so.6.0.1 -- the name the linker resolves), then
+ * the higher major. */
+static int pal_dynlib_installed_better(const char* a, const char* b) {
+    size_t dots_a = 0, dots_b = 0;
+    for (const char* p = a; *p != '\0'; p++) {
+        dots_a += (*p == '.');
+    }
+    for (const char* p = b; *p != '\0'; p++) {
+        dots_b += (*p == '.');
+    }
+    if (dots_a != dots_b) {
+        return dots_a < dots_b;
+    }
+    return strtoul(a, NULL, 10) > strtoul(b, NULL, 10);
+}
+
+/* lib<name>.so.<N> in the directory `dir` (`len` bytes, not terminated), the
+ * best one by pal_dynlib_installed_better, opened. */
+static pal_dynlib_t pal_dynlib_open_installed_in(const char* dir, size_t len, const char* name) {
+    char path[4096];
+    char best[256];
+    size_t name_len = strlen(name);
+    size_t prefix = 3 + name_len + 4; /* "lib" name ".so." */
+    if (len == 0 || len >= sizeof(path) || prefix >= sizeof(best)) {
+        return NULL;
+    }
+    memcpy(path, dir, len);
+    path[len] = '\0';
+    DIR* d = opendir(path);
+    if (d == NULL) {
+        return NULL;
+    }
+    best[0] = '\0';
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL) {
+        const char* v = pal_dynlib_installed_version(e->d_name, name, name_len);
+        if (v == NULL || strlen(e->d_name) >= sizeof(best)) {
+            continue;
+        }
+        if (best[0] == '\0' || pal_dynlib_installed_better(v, best + prefix)) {
+            memcpy(best, e->d_name, strlen(e->d_name) + 1);
+        }
+    }
+    closedir(d);
+    if (best[0] == '\0') {
+        return NULL;
+    }
+    int n = snprintf(path, sizeof(path), "%.*s/%s", (int)len, dir, best);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        return NULL;
+    }
+    return pal_dynlib_open(path);
+}
+
+/* The directories of an ld.so.conf file, in order, `include` lines followed
+ * (glob patterns, relative to /etc, as glibc's ldconfig reads them). */
+static pal_dynlib_t pal_dynlib_open_installed_conf(const char* conf, const char* name, int depth) {
+    if (depth > 8) {
+        return NULL;
+    }
+    FILE* f = fopen(conf, "r");
+    if (f == NULL) {
+        return NULL;
+    }
+    pal_dynlib_t lib = NULL;
+    char line[4096];
+    while (lib == NULL && fgets(line, sizeof(line), f) != NULL) {
+        char* hash = strchr(line, '#');
+        if (hash != NULL) {
+            *hash = '\0';
+        }
+        char* s = line;
+        while (*s == ' ' || *s == '\t') {
+            s++;
+        }
+        size_t len = strlen(s);
+        while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\n' || s[len - 1] == '\r')) {
+            s[--len] = '\0';
+        }
+        if (len == 0) {
+            continue;
+        }
+        if (strncmp(s, "include", 7) == 0 && (s[7] == ' ' || s[7] == '\t')) {
+            char* pattern = s + 8;
+            while (*pattern == ' ' || *pattern == '\t') {
+                pattern++;
+            }
+            char full[4096];
+            int n = (pattern[0] == '/') ? snprintf(full, sizeof(full), "%s", pattern)
+                                        : snprintf(full, sizeof(full), "/etc/%s", pattern);
+            if (n < 0 || (size_t)n >= sizeof(full)) {
+                continue;
+            }
+            glob_t g;
+            if (glob(full, 0, NULL, &g) == 0) {
+                for (size_t i = 0; lib == NULL && i < g.gl_pathc; i++) {
+                    lib = pal_dynlib_open_installed_conf(g.gl_pathv[i], name, depth + 1);
+                }
+            }
+            globfree(&g);
+            continue;
+        }
+        if (s[0] == '/') {
+            lib = pal_dynlib_open_installed_in(s, len, name);
+        }
+    }
+    fclose(f);
+    return lib;
+}
+#endif
+
+pal_dynlib_t pal_dynlib_open_installed(const char* name) {
+#if defined(__linux__)
+    if (name == NULL || name[0] == '\0') {
+        return NULL;
+    }
+#if !defined(__GLIBC__)
+    /* musl keeps these libraries inside the libc: no file bears their name, and its dynamic
+     * linker answers lib<name>.so with the libc itself (its list of reserved names). */
+    static const char* const in_libc[] = {"c", "pthread", "rt", "m", "dl", "util", "xnet"};
+    for (size_t i = 0; i < sizeof(in_libc) / sizeof(in_libc[0]); i++) {
+        if (strcmp(name, in_libc[i]) == 0) {
+            char soname[16];
+            snprintf(soname, sizeof(soname), "lib%s.so", name);
+            return pal_dynlib_open(soname);
+        }
+    }
+#endif
+    /* The dynamic linker's own order: LD_LIBRARY_PATH, the ld.so.conf
+     * directories (the multiarch ones among them), then the system ones. */
+    const char* env = getenv("LD_LIBRARY_PATH");
+    if (env != NULL) {
+        const char* p = env;
+        while (*p != '\0') {
+            const char* end = strchr(p, ':');
+            size_t len = (end != NULL) ? (size_t)(end - p) : strlen(p);
+            pal_dynlib_t lib = pal_dynlib_open_installed_in(p, len, name);
+            if (lib != NULL) {
+                return lib;
+            }
+            if (end == NULL) {
+                break;
+            }
+            p = end + 1;
+        }
+    }
+    pal_dynlib_t lib = pal_dynlib_open_installed_conf("/etc/ld.so.conf", name, 0);
+    if (lib != NULL) {
+        return lib;
+    }
+    static const char* const system_dirs[] = {"/lib", "/usr/lib", "/lib64", "/usr/lib64"};
+    for (size_t i = 0; i < sizeof(system_dirs) / sizeof(system_dirs[0]); i++) {
+        lib = pal_dynlib_open_installed_in(system_dirs[i], strlen(system_dirs[i]), name);
+        if (lib != NULL) {
+            return lib;
+        }
+    }
+    return NULL;
+#else
+    (void)name; /* Darwin: a .dylib's version is not in the name the patterns try */
+    return NULL;
+#endif
+}
+
+int pal_path_has_separator(const char* path) {
+    return path != NULL && strchr(path, '/') != NULL;
+}
+
+int pal_read_file(const char* path, uint8_t** out_data, size_t* out_size) {
+    FILE* f = fopen(path, "rb");
+    if (f == NULL) {
+        return 0;
+    }
+
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 0;
+    }
+    long size = ftell(f);
+    if (size < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+
+    uint8_t* buf = (uint8_t*)malloc((size_t)size > 0 ? (size_t)size : 1);
+    if (buf == NULL) {
+        fclose(f);
+        return 0;
+    }
+
+    size_t read = (size > 0) ? fread(buf, 1, (size_t)size, f) : 0;
+    fclose(f);
+    if (read != (size_t)size) {
+        free(buf);
+        return 0;
+    }
+
+    *out_data = buf;
+    *out_size = (size_t)size;
+    return 1;
+}
+
+struct pal_thread {
+    pthread_t handle;
+};
+
+typedef struct {
+    void (*entry)(void* arg);
+    void* arg;
+} pal_thread_trampoline_args_t;
+
+static void* pal_thread_trampoline(void* raw) {
+    pal_thread_trampoline_args_t* args = (pal_thread_trampoline_args_t*)raw;
+    void (*entry)(void*) = args->entry;
+    void* arg = args->arg;
+    free(args);
+    entry(arg);
+    return NULL;
+}
+
+/* The smallest stack a thread of the VM gets: what Windows gives one. A libc whose default is
+ * smaller (musl's is 128 KiB, macOS's 512 KiB) is raised to it; a larger default (glibc takes
+ * `ulimit -s`, usually 8 MiB) is kept. The collector's marking recurses up to a fixed depth
+ * before it queues, and an actor's worker runs it: a 128 KiB stack does not hold that depth
+ * under a sanitizer's larger frames. */
+#define PAL_THREAD_MIN_STACK ((size_t)1 << 20)
+
+/* Gives `attr` at least PAL_THREAD_MIN_STACK of stack. A refusal leaves the libc's default. */
+static void pal_thread_attr_min_stack(pthread_attr_t* attr) {
+    size_t size = 0;
+    if (pthread_attr_getstacksize(attr, &size) == 0 && size < PAL_THREAD_MIN_STACK) {
+        (void)pthread_attr_setstacksize(attr, PAL_THREAD_MIN_STACK);
+    }
+}
+
+size_t pal_hardware_concurrency(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return (n > 0) ? (size_t)n : 1;
+}
+
+uintptr_t pal_thread_self_id(void) {
+    /* pthread_t is opaque and not required to be an integer, but it IS
+     * required to be comparable with pthread_equal and unique among live
+     * threads; every POSIX platform this PAL targets represents it as a
+     * pointer or an integer, so widening it to uintptr_t preserves exactly
+     * the equality this is used for. */
+    pthread_t self = pthread_self();
+    uintptr_t id = 0;
+    memcpy(&id, &self, (sizeof(self) < sizeof(id)) ? sizeof(self) : sizeof(id));
+    return id;
+}
+
+pal_thread_t* pal_thread_create(void (*entry)(void* arg), void* arg) {
+    pal_thread_t* thread = (pal_thread_t*)malloc(sizeof(pal_thread_t));
+    if (thread == NULL) {
+        return NULL;
+    }
+
+    pal_thread_trampoline_args_t* trampoline_args =
+        (pal_thread_trampoline_args_t*)malloc(sizeof(pal_thread_trampoline_args_t));
+    if (trampoline_args == NULL) {
+        free(thread);
+        return NULL;
+    }
+    trampoline_args->entry = entry;
+    trampoline_args->arg = arg;
+
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        free(trampoline_args);
+        free(thread);
+        return NULL;
+    }
+    pal_thread_attr_min_stack(&attr);
+    int rc = pthread_create(&thread->handle, &attr, pal_thread_trampoline, trampoline_args);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        free(trampoline_args);
+        free(thread);
+        return NULL;
+    }
+    return thread;
+}
+
+int pal_thread_create_detached(void (*entry)(void* arg), void* arg) {
+    pal_thread_trampoline_args_t* trampoline_args =
+        (pal_thread_trampoline_args_t*)malloc(sizeof(pal_thread_trampoline_args_t));
+    if (trampoline_args == NULL) {
+        return 0;
+    }
+    trampoline_args->entry = entry;
+    trampoline_args->arg = arg;
+
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        free(trampoline_args);
+        return 0;
+    }
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pal_thread_attr_min_stack(&attr);
+
+    pthread_t handle;
+    int rc = pthread_create(&handle, &attr, pal_thread_trampoline, trampoline_args);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        free(trampoline_args);
+        return 0;
+    }
+    return 1;
+}
+
+void pal_thread_join(pal_thread_t* thread) {
+    if (thread == NULL) {
+        return;
+    }
+    pthread_join(thread->handle, NULL);
+    free(thread);
+}
+
+struct pal_mutex {
+    pthread_mutex_t handle;
+};
+
+pal_mutex_t* pal_mutex_create(void) {
+    pal_mutex_t* mutex = (pal_mutex_t*)malloc(sizeof(pal_mutex_t));
+    if (mutex == NULL) {
+        return NULL;
+    }
+    if (pthread_mutex_init(&mutex->handle, NULL) != 0) {
+        free(mutex);
+        return NULL;
+    }
+    return mutex;
+}
+
+void pal_mutex_destroy(pal_mutex_t* mutex) {
+    if (mutex == NULL) {
+        return;
+    }
+    pthread_mutex_destroy(&mutex->handle);
+    free(mutex);
+}
+
+void pal_mutex_lock(pal_mutex_t* mutex) {
+    pthread_mutex_lock(&mutex->handle);
+}
+
+void pal_mutex_unlock(pal_mutex_t* mutex) {
+    pthread_mutex_unlock(&mutex->handle);
+}
+
+struct pal_cond {
+    pthread_cond_t handle;
+};
+
+pal_cond_t* pal_cond_create(void) {
+    pal_cond_t* cond = (pal_cond_t*)malloc(sizeof(pal_cond_t));
+    if (cond == NULL) {
+        return NULL;
+    }
+    if (pthread_cond_init(&cond->handle, NULL) != 0) {
+        free(cond);
+        return NULL;
+    }
+    return cond;
+}
+
+void pal_cond_destroy(pal_cond_t* cond) {
+    if (cond == NULL) {
+        return;
+    }
+    pthread_cond_destroy(&cond->handle);
+    free(cond);
+}
+
+void pal_cond_wait(pal_cond_t* cond, pal_mutex_t* mutex) {
+    pthread_cond_wait(&cond->handle, &mutex->handle);
+}
+
+void pal_cond_signal(pal_cond_t* cond) {
+    pthread_cond_signal(&cond->handle);
+}
+
+void pal_cond_broadcast(pal_cond_t* cond) {
+    pthread_cond_broadcast(&cond->handle);
+}
+
+int pal_cond_timedwait(pal_cond_t* cond, pal_mutex_t* mutex, uint64_t deadline_ns) {
+    /* pthread_cond_timedwait's default condvar attribute times out against
+     * CLOCK_REALTIME (the wall clock), not CLOCK_MONOTONIC -- and unlike
+     * glibc/Linux, macOS's pthread has no pthread_condattr_setclock at all
+     * to ask for the monotonic clock instead (confirmed: build fails with
+     * an undeclared-function error on this platform). `deadline_ns` is
+     * always monotonic-clock (pal_time_monotonic_ns, matching every other
+     * deadline in this codebase) -- converted here via a DELTA against
+     * "now" on both clocks, computed together right before the call, so a
+     * wall-clock STEP that happens to land in the few instructions between
+     * these two reads is the only exposure (not the whole wait duration).
+     * A wall-clock adjustment that happens to occur DURING the wait itself
+     * can still perturb it early or late -- an accepted, honest limitation
+     * shared by any pthread program on a platform without a monotonic
+     * condvar clock, not something this PAL works around further.
+     */
+    uint64_t now_mono_ns = pal_time_monotonic_ns();
+    struct timespec now_wall;
+    clock_gettime(CLOCK_REALTIME, &now_wall);
+    uint64_t now_wall_ns = (uint64_t)now_wall.tv_sec * 1000000000ULL + (uint64_t)now_wall.tv_nsec;
+
+    uint64_t wall_deadline_ns =
+        (deadline_ns > now_mono_ns) ? now_wall_ns + (deadline_ns - now_mono_ns) : now_wall_ns;
+
+    struct timespec ts;
+    ts.tv_sec = (time_t)(wall_deadline_ns / 1000000000ULL);
+    ts.tv_nsec = (long)(wall_deadline_ns % 1000000000ULL);
+    int rc = pthread_cond_timedwait(&cond->handle, &mutex->handle, &ts);
+    return rc == 0 ? 1 : 0;
+}
+
+/* ---- The cause of a failed system call (pal.h) ---- */
+
+static int pal_os_error_kind_of_errno(int e) {
+    switch (e) {
+        case ENOENT: return PAL_OSERR_ENOENT;
+        case EACCES: return PAL_OSERR_EACCES;
+        case EPERM: return PAL_OSERR_EPERM;
+        case EEXIST: return PAL_OSERR_EEXIST;
+        case ENOTDIR: return PAL_OSERR_ENOTDIR;
+        case EISDIR: return PAL_OSERR_EISDIR;
+#if defined(EEXIST) && ENOTEMPTY != EEXIST
+        case ENOTEMPTY: return PAL_OSERR_ENOTEMPTY;
+#endif
+        case ENOSPC: return PAL_OSERR_ENOSPC;
+#ifdef EDQUOT
+        case EDQUOT: return PAL_OSERR_EDQUOT;
+#endif
+        case EROFS: return PAL_OSERR_EROFS;
+        case EMFILE: return PAL_OSERR_EMFILE;
+        case ENFILE: return PAL_OSERR_ENFILE;
+        case ENAMETOOLONG: return PAL_OSERR_ENAMETOOLONG;
+        case ELOOP: return PAL_OSERR_ELOOP;
+        case EXDEV: return PAL_OSERR_EXDEV;
+        case EBUSY: return PAL_OSERR_EBUSY;
+        case ETXTBSY: return PAL_OSERR_ETXTBSY;
+        case EFBIG: return PAL_OSERR_EFBIG;
+        case EINVAL: return PAL_OSERR_EINVAL;
+        case EBADF: return PAL_OSERR_EBADF;
+        case EIO: return PAL_OSERR_EIO;
+        case ENOMEM: return PAL_OSERR_ENOMEM;
+        case ENODEV: return PAL_OSERR_ENODEV;
+        case ENXIO: return PAL_OSERR_ENXIO;
+        case EPIPE: return PAL_OSERR_EPIPE;
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK:
+#endif
+        case EAGAIN: return PAL_OSERR_EAGAIN;
+        case EINTR: return PAL_OSERR_EINTR;
+        case ECONNREFUSED: return PAL_OSERR_ECONNREFUSED;
+        case ECONNRESET: return PAL_OSERR_ECONNRESET;
+        case ECONNABORTED: return PAL_OSERR_ECONNABORTED;
+        case ETIMEDOUT: return PAL_OSERR_ETIMEDOUT;
+        case EHOSTUNREACH: return PAL_OSERR_EHOSTUNREACH;
+        case ENETUNREACH: return PAL_OSERR_ENETUNREACH;
+        case ENETDOWN: return PAL_OSERR_ENETDOWN;
+        case EADDRINUSE: return PAL_OSERR_EADDRINUSE;
+        case EADDRNOTAVAIL: return PAL_OSERR_EADDRNOTAVAIL;
+        case ENOTCONN: return PAL_OSERR_ENOTCONN;
+        case EISCONN: return PAL_OSERR_EISCONN;
+        case EAFNOSUPPORT: return PAL_OSERR_EAFNOSUPPORT;
+        case EPROTONOSUPPORT: return PAL_OSERR_EPROTONOSUPPORT;
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+        case ENOTSUP:
+#endif
+        case EOPNOTSUPP: return PAL_OSERR_EOPNOTSUPP;
+        case EMSGSIZE: return PAL_OSERR_EMSGSIZE;
+        case ENOTSOCK: return PAL_OSERR_ENOTSOCK;
+        case EINPROGRESS: return PAL_OSERR_EINPROGRESS;
+        case EALREADY: return PAL_OSERR_EALREADY;
+        case ENOEXEC: return PAL_OSERR_ENOEXEC;
+        case E2BIG: return PAL_OSERR_E2BIG;
+        case ESRCH: return PAL_OSERR_ESRCH;
+        case ECHILD: return PAL_OSERR_ECHILD;
+        default: return PAL_OSERR_OTHER;
+    }
+}
+
+void pal_os_error_clear(void) {
+    errno = 0;
+}
+
+pal_os_error_t pal_os_error_take(void) {
+    pal_os_error_t err;
+    err.code = errno;
+    err.kind = err.code == 0 ? PAL_OSERR_NONE : pal_os_error_kind_of_errno(err.code);
+    return err;
+}
+
+/* ---- Local sockets: the peer, inheritance, passing a socket (pal.h) ---- */
+
+int pal_socket_family(pal_socket_t sock) {
+    struct sockaddr_storage sa;
+    socklen_t len = sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    if (getsockname(sock, (struct sockaddr*)&sa, &len) != 0) {
+        return -1;
+    }
+    switch (sa.ss_family) {
+        case AF_INET: return PAL_NET_INET;
+        case AF_INET6: return PAL_NET_INET6;
+        case AF_UNIX: return PAL_NET_UNIX;
+        default: return -1;
+    }
+}
+
+int pal_socket_peer_identity(pal_socket_t sock, char* user, size_t user_cap, int64_t* out_pid) {
+#if defined(__APPLE__)
+    uid_t uid;
+    gid_t gid;
+    if (getpeereid(sock, &uid, &gid) != 0) {
+        return 0;
+    }
+    pid_t pid = 0;
+    socklen_t len = sizeof(pid);
+    if (getsockopt(sock, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) != 0) {
+        return 0;
+    }
+    snprintf(user, user_cap, "%u", (unsigned)uid);
+    *out_pid = (int64_t)pid;
+    return 1;
+#elif defined(__EMSCRIPTEN__)
+    /* Emscripten defines SO_PEERCRED but has no struct ucred, and a page has no
+     * peer process to name. */
+    (void)sock; (void)user; (void)user_cap; (void)out_pid;
+    return 0;
+#elif defined(SO_PEERCRED)
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+        return 0;
+    }
+    snprintf(user, user_cap, "%u", (unsigned)cred.uid);
+    *out_pid = (int64_t)cred.pid;
+    return 1;
+#else
+    uid_t uid;
+    gid_t gid;
+    if (getpeereid(sock, &uid, &gid) != 0) {
+        return 0;
+    }
+    snprintf(user, user_cap, "%u", (unsigned)uid);
+    *out_pid = -1; /* this system does not say the peer's process */
+    return 1;
+#endif
+}
+
+int pal_socket_set_inheritable(pal_socket_t sock, int inheritable) {
+    int flags = fcntl(sock, F_GETFD);
+    if (flags < 0) {
+        return 0;
+    }
+    flags = inheritable ? (flags & ~FD_CLOEXEC) : (flags | FD_CLOEXEC);
+    return fcntl(sock, F_SETFD, flags) == 0;
+}
+
+int pal_socket_handle_text(pal_socket_t sock, char* out, size_t cap) {
+    return snprintf(out, cap, "%d", (int)sock) > 0;
+}
+
+pal_socket_t pal_socket_from_text(const char* text) {
+    char* end = NULL;
+    long n = strtol(text, &end, 10);
+    struct stat st;
+    if (end == text || *end != '\0' || n < 0 || n > INT32_MAX || fstat((int)n, &st) != 0 || !S_ISSOCK(st.st_mode)) {
+        errno = EBADF;
+        return PAL_SOCKET_INVALID;
+    }
+    (void)fcntl((int)n, F_SETFD, FD_CLOEXEC);   /* adopted: not passed on again unless asked */
+    return (pal_socket_t)n;
+}
+
+int pal_socket_send_socket(pal_socket_t over, pal_socket_t sock) {
+    char byte = 'S';
+    struct iovec iov;
+    iov.iov_base = &byte;
+    iov.iov_len = 1;
+    union {
+        struct cmsghdr align;
+        char buf[CMSG_SPACE(sizeof(int))];
+    } control;
+    memset(&control, 0, sizeof(control));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.buf;
+    msg.msg_controllen = sizeof(control.buf);
+    struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    int fd = (int)sock;
+    memcpy(CMSG_DATA(c), &fd, sizeof(int));
+    ssize_t n;
+    do {
+        n = sendmsg(over, &msg, 0);
+    } while (n < 0 && errno == EINTR);
+    return n == 1;
+}
+
+pal_socket_t pal_socket_recv_socket(pal_socket_t over) {
+    char byte = 0;
+    struct iovec iov;
+    iov.iov_base = &byte;
+    iov.iov_len = 1;
+    union {
+        struct cmsghdr align;
+        char buf[CMSG_SPACE(sizeof(int))];
+    } control;
+    memset(&control, 0, sizeof(control));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.buf;
+    msg.msg_controllen = sizeof(control.buf);
+    ssize_t n;
+    do {
+        n = recvmsg(over, &msg, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) {
+        if (n == 0) errno = ECONNRESET;   /* the peer closed before passing one */
+        return PAL_SOCKET_INVALID;
+    }
+    struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    if (c == NULL || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) {
+        errno = EBADMSG;
+        return PAL_SOCKET_INVALID;
+    }
+    int fd = -1;
+    memcpy(&fd, CMSG_DATA(c), sizeof(int));
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return (pal_socket_t)fd;
+}
+
+/* ---- The guarded range (pal_mem_guard_region) ---------------------------- */
+
+static const uint8_t* g_guard_start = NULL;
+static size_t g_guard_size = 0;
+static const char* g_guard_message = NULL;
+static struct sigaction g_guard_prev_segv;
+static struct sigaction g_guard_prev_bus;
+
+/* Hexadecimal, without stdio: inside a signal handler only write() is safe. */
+static void pal_guard_write_hex(uintptr_t v) {
+    char buf[2 + 2 * sizeof(uintptr_t)];
+    size_t n = sizeof buf;
+    do {
+        buf[--n] = "0123456789abcdef"[v & 0xFu];
+        v >>= 4;
+    } while (v != 0 && n > 2);
+    buf[--n] = 'x';
+    buf[--n] = '0';
+    (void)!write(2, buf + n, sizeof buf - n);
+}
+
+static void pal_guard_handler(int sig, siginfo_t* info, void* context) {
+    const uint8_t* at = (const uint8_t*)info->si_addr;
+    if (g_guard_start != NULL && at >= g_guard_start && at < g_guard_start + g_guard_size) {
+        /* the program's output first: the fault is a write by the interpreter into a sealed page,
+         * never inside stdio, so this thread holds no stream's lock (fflush is not async-signal-safe
+         * in general) */
+        fflush(stdout);
+        (void)!write(2, "kqvm: ", 6);
+        (void)!write(2, g_guard_message, strlen(g_guard_message));
+        (void)!write(2, " (at offset ", 12);
+        pal_guard_write_hex((uintptr_t)(at - g_guard_start));
+        (void)!write(2, ")\n", 2);
+        _exit(70);
+    }
+    const struct sigaction* prev = sig == SIGBUS ? &g_guard_prev_bus : &g_guard_prev_segv;
+    if (prev->sa_flags & SA_SIGINFO) {
+        if (prev->sa_sigaction != NULL) {
+            prev->sa_sigaction(sig, info, context);
+            return;
+        }
+    } else if (prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN && prev->sa_handler != NULL) {
+        prev->sa_handler(sig);
+        return;
+    }
+    /* the default: the same signal again, without this handler */
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+int pal_mem_guard_region(const void* start, size_t size, const char* message) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = pal_guard_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    g_guard_start = (const uint8_t*)start;
+    g_guard_size = size;
+    g_guard_message = message;
+    if (sigaction(SIGSEGV, &sa, &g_guard_prev_segv) != 0) {
+        return 0;
+    }
+    return sigaction(SIGBUS, &sa, &g_guard_prev_bus) == 0;
+}
+
+long long pal_file_read_at(FILE* f, uint64_t offset, void* buf, size_t len) {
+    int fd = fileno(f);
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = pread(fd, (char*)buf + got, len - got, (off_t)(offset + got));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) break;                       /* the end of the file */
+        got += (size_t)n;
+    }
+    return (long long)got;
+}
+
+int pal_file_write_at(FILE* f, uint64_t offset, const void* buf, size_t len) {
+    int fd = fileno(f);
+    size_t put = 0;
+    while (put < len) {
+        ssize_t n = pwrite(fd, (const char*)buf + put, len - put, (off_t)(offset + put));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (n == 0) return 0;
+        put += (size_t)n;
+    }
+    return 1;
+}
+
+int pal_file_sync(FILE* f) {
+    int fd = fileno(f);
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    if (fcntl(fd, F_FULLFSYNC) == 0) return 1;   /* not every file system has it: fsync then */
+#endif
+    return fsync(fd) == 0;
+}
+
+int pal_dir_sync(const char* path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    int ok = fsync(fd) == 0;
+    close(fd);
+    return ok;
+}

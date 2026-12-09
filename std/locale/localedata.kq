@@ -1,0 +1,1772 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Module `locale` -- CLDR data and formatting: the .ncdat datasets, the fallback chain,
+number, currency and date patterns, plural categories. The types and the locale
+detection are in locale.nx.
+@since 1.0
+#/
+
+// A file of its own, sorted after locale.kq: the module's exported extensions must lie
+// in its first 64 KiB of sources, files in alphabetical order (a limit of the compiler).
+module locale
+
+#require(library="base.kqs")
+import root
+import stdext
+import unicode
+import datetime
+import decimal
+import convert
+import text
+import resources
+
+// ---------------------------------------------------------------------------
+// CLDR data: the .ncdat datasets (version 2)
+// ---------------------------------------------------------------------------
+//
+// A dataset (koloq-cldr: toolchain/tools/kqcldr/ncdat_builder.kq) holds a table of keys
+// and values per locale (num.decimal, cal.month.1, cur.EUR.symbol...) and a
+// supplemental table for every locale (plural.<tag>.<category>, digits.<code>,
+// likely.<tag>, parent.<tag>, dayperiod.<tag>.<name>; lower-case keys). The keys are
+// listed in toolchain/tools/kqcldr/cldr_model.kq.
+//
+// A key a locale does not have is looked up along its fallback chain (_chain), in
+// every dataset, then in the built-in English values (_DEFAULTS).
+
+// Every actor of the process reads the module's data in place, without a copy: what it reads
+// is frozen (10.6). An actor reads a module `var` by a copy of its value, and a map of a few
+// hundred entries costs it tens of microseconds; a frozen one, a lookup.
+//
+// - The CLDR datasets: frozen, in lookup order -- those `load_data` added, the last one
+//   first, then the standard library's (locale's resource `cldr.ncdat`). Each is checked when
+//   it is added; the list is replaced, frozen, by each addition.
+// - The locales resolved and the number patterns parsed (_Resolved): few, one per locale and
+//   pattern a program uses. Whoever resolves one -- the root or an actor -- publishes a new
+//   frozen table with it; one another publishes at the same time may be lost, and is
+//   resolved again.
+// - The values looked up (_Memos): many. The root remembers them, and publishes a frozen copy
+//   each time they have doubled since the last one: the frozen region holds about twice
+//   their final size. An actor reads the published copy; on a miss it looks the value up in
+//   the datasets and remembers nothing (11.1 rule 6).
+/# A CLDR dataset, checked: its bytes and the offsets of its index, string pool and supplemental table. #/
+class _Dataset {
+    var data : frozen array<uint8>
+    var count : int32
+    var index : int32
+    var pool : int32
+    var supp : int32
+
+    fn init(data : frozen array<uint8>) {
+        self.data = data
+        self.count = cast<int32>(_ncdat_read_u32(data, 10))
+        self.index = cast<int32>(_ncdat_read_u32(data, 14))
+        self.pool = cast<int32>(_ncdat_read_u32(data, 18))
+        self.supp = cast<int32>(_ncdat_read_u32(data, 28))
+    }
+}
+
+/# The locales resolved, by canonical tag, and the number patterns parsed, by "<tag>|<pattern key>". #/
+class _Resolved {
+    var infos : map<string, _LocaleInfo>
+    var patterns : map<string, _NumPattern>
+
+    fn init() {
+        self.infos = {}
+        self.patterns = {}
+    }
+}
+
+/# The values looked up: by "<tag>|<key>"; the supplemental ones by key, those no dataset has apart; whether a currency symbol's first and last code points are symbols, by "<symbol>|first" and "<symbol>|last". #/
+class _Memos {
+    var values : map<string, string>
+    var supp : map<string, string>
+    var supp_missing : map<string, bool>
+    var edges : map<string, bool>
+
+    fn init() {
+        self.values = {}
+        self.supp = {}
+        self.supp_missing = {}
+        self.edges = {}
+    }
+
+    fn size() -> int64 {
+        return cast<int64>(self.values.len() + self.supp.len() + self.supp_missing.len() + self.edges.len())
+    }
+}
+
+var _sets : frozen array<frozen _Dataset> = freeze []
+var _resolved : frozen _Resolved = freeze _Resolved()
+var _memos : _Memos = _Memos()
+var _pub : frozen _Memos = freeze _Memos()
+var _pub_size : int64 = 0
+// Written by _in_actor only.
+var _probe : array<int32> = []
+// The standard library's dataset (locale's resource), added when the module is initialized,
+// before `main`.
+var _std_loaded : bool = _load_std_dataset()
+
+/# Whether an actor runs this: it cannot store an object of its own heap in a module global (11.1 rule 6). #/
+fn _in_actor() -> bool {
+    try {
+        _probe = []
+    } catch (e : root.ActorException) {
+        return true
+    }
+    return false
+}
+
+/# The root remembered a value: its memos published, frozen, once they have doubled since the last time. #/
+fn _remembered() {
+    var n : int64 = _memos.size()
+    if n >= 8 and n >= 2 * _pub_size {
+        _pub = freeze _memos
+        _pub_size = n
+    }
+}
+
+/# A copy of `r` that may change, to publish with one more entry. #/
+fn _resolved_copy(r : frozen _Resolved) -> _Resolved {
+    var next : _Resolved = _Resolved()
+    for var k in r.infos.keys() {
+        next.infos[k] = clone r.infos[k]
+    }
+    for var k in r.patterns.keys() {
+        next.patterns[k] = clone r.patterns[k]
+    }
+    return next
+}
+
+fn _ncdat_read_u16(data : frozen array<uint8>, offset : int32) -> int32 {
+    var b0 : int32 = cast<int32>(data[offset])
+    var b1 : int32 = cast<int32>(data[offset + 1])
+    return b0 | (b1 << 8)
+}
+
+fn _ncdat_read_u32(data : frozen array<uint8>, offset : int32) -> int64 {
+    var b0 : int64 = cast<int64>(data[offset])
+    var b1 : int64 = cast<int64>(data[offset + 1])
+    var b2 : int64 = cast<int64>(data[offset + 2])
+    var b3 : int64 = cast<int64>(data[offset + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn _ncdat_read_str(data : frozen array<uint8>, pool_off : int32, str_off : int32) -> string {
+    var abs_off : int32 = pool_off + str_off
+    if abs_off + 2 > data.len() {
+        return ""
+    }
+    var length : int32 = _ncdat_read_u16(data, abs_off)
+    if length <= 0 or abs_off + 2 + length > data.len() {
+        return ""
+    }
+    var slice : array<uint8> = []
+    var i : int32 = 0
+    while i < length {
+        slice.append(data[abs_off + 2 + i])
+        i = i + 1
+    }
+    return slice.from_utf8()
+}
+
+/#
+Whether the table at `off` lies inside `data`. Its strings are not checked one by one:
+every string read is bounded by the data (_ncdat_read_str), so an offset outside the
+pool reads a wrong string, never outside the data -- and checking each entry costs as
+much as the lookups of a short program.
+#/
+fn _ncdat_table_ok(data : frozen array<uint8>, off : int64, n : int64, pool_size : int64) -> bool {
+    if off < 32 or off + 4 > n {
+        return false
+    }
+    var entries : int64 = _ncdat_read_u32(data, cast<int32>(off))
+    return off + 4 + entries * 8 <= n
+}
+
+fn _ncdat_check(data : frozen array<uint8>, origin : string) {
+    var n : int64 = cast<int64>(data.len())
+    if n < 32 or data[0] != 0x4E or data[1] != 0x43 or data[2] != 0x44 or data[3] != 0x41
+            or data[4] != 0x54 or data[5] != 0x00 {
+        throw LocaleException(origin + ": not a CLDR dataset (.ncdat)")
+    }
+    if _ncdat_read_u16(data, 6) != 2 {
+        throw LocaleException(origin + ": unsupported .ncdat version {_ncdat_read_u16(data, 6)} (recompile it with koloq-cldr: version 2)")
+    }
+    var count : int64 = _ncdat_read_u32(data, 10)
+    var idx_off : int64 = _ncdat_read_u32(data, 14)
+    var pool_off : int64 = _ncdat_read_u32(data, 18)
+    var pool_size : int64 = _ncdat_read_u32(data, 22)
+    var supp_off : int64 = _ncdat_read_u32(data, 28)
+    if idx_off < 32 or idx_off + count * 16 > n or pool_off + pool_size > n {
+        throw LocaleException(origin + ": truncated or corrupt .ncdat (its index or string pool lies outside it)")
+    }
+    var i : int64 = 0
+    while i < count {
+        var entry : int32 = cast<int32>(idx_off + i * 16)
+        if _ncdat_read_u32(data, entry) >= pool_size or not _ncdat_table_ok(data, _ncdat_read_u32(data, entry + 4), n, pool_size) {
+            throw LocaleException(origin + ": corrupt .ncdat (locale {i} points outside it)")
+        }
+        i = i + 1
+    }
+    if supp_off != 0 and not _ncdat_table_ok(data, supp_off, n, pool_size) {
+        throw LocaleException(origin + ": corrupt .ncdat (its supplemental table points outside it)")
+    }
+}
+
+/#
+Add `data` to the datasets, frozen once checked: first, or after the others. What was
+looked up is forgotten. In an actor, ActorException before anything changes (11.1 rule 6).
+A dataset refused stays in the frozen region: `load_data` is rare, and its data an
+application's own.
+#/
+fn _add_dataset(data : array<uint8>, first : bool, origin : string) {
+    _memos = _Memos()
+    var bytes : frozen array<uint8> = freeze data
+    _ncdat_check(bytes, origin)
+    var list : array<frozen _Dataset> = []
+    if not first {
+        for var ds in _sets {
+            list.append(ds)
+        }
+    }
+    list.append(freeze _Dataset(bytes))
+    if first {
+        for var ds in _sets {
+            list.append(ds)
+        }
+    }
+    _sets = freeze list
+    _resolved = freeze _Resolved()
+    _pub = freeze _Memos()
+    _pub_size = 0
+}
+
+/#
+Add the locales of a CLDR dataset (a .ncdat compiled by `koloq-cldr`) to those of the
+standard library, ahead of them: a key a locale has in it is taken from it, every other
+one still comes from the datasets after it. The last dataset added is looked up first.
+@param data  The dataset's bytes, e.g. `resources.read_bytes("myapp", "cldr.ncdat")`.
+@throws LocaleException  When `data` is not a valid dataset.
+@since 1.0
+#/
+export fn load_data(data : array<uint8>) {
+    _add_dataset(data, true, "load_data")
+}
+
+/# Add the standard library's dataset (locale's resource); false when it is not installed. #/
+fn _load_std_dataset() -> bool {
+    var data : array<uint8> = []
+    try {
+        data = resources.read_bytes("locale", "cldr.ncdat")
+    } catch (e : resources.ResourceException) {
+        return false
+    }
+    _add_dataset(data, false, "the standard library's locale/cldr.ncdat")
+    return true
+}
+
+/# The value offset of `key` in the table at `table` of dataset `d`, -1 when it has none. #/
+fn _table_find(d : int32, table : int32, key : string) -> int32 {
+    var ds : frozen _Dataset = _sets[d]
+    var data : frozen array<uint8> = ds.data
+    var pool : int32 = ds.pool
+    var low : int32 = 0
+    var high : int32 = cast<int32>(_ncdat_read_u32(data, table)) - 1
+    while low <= high {
+        var mid : int32 = (low + high) / 2
+        var entry : int32 = table + 4 + mid * 8
+        var k : string = _ncdat_read_str(data, pool, cast<int32>(_ncdat_read_u32(data, entry)))
+        if k == key {
+            return cast<int32>(_ncdat_read_u32(data, entry + 4))
+        } else if key < k {
+            high = mid - 1
+        } else {
+            low = mid + 1
+        }
+    }
+    return -1
+}
+
+/# The table of the locale `lower_tag` in dataset `d`, -1 when it has none. #/
+fn _locale_table(d : int32, lower_tag : string) -> int32 {
+    var ds : frozen _Dataset = _sets[d]
+    var data : frozen array<uint8> = ds.data
+    var low : int32 = 0
+    var high : int32 = ds.count - 1
+    while low <= high {
+        var mid : int32 = (low + high) / 2
+        var entry : int32 = ds.index + mid * 16
+        var t : string = _ncdat_read_str(data, ds.pool, cast<int32>(_ncdat_read_u32(data, entry))).lower()
+        if t == lower_tag {
+            return cast<int32>(_ncdat_read_u32(data, entry + 4))
+        } else if lower_tag < t {
+            high = mid - 1
+        } else {
+            low = mid + 1
+        }
+    }
+    return -1
+}
+
+/# Whether a dataset has the supplemental value of `key` (lower case). #/
+fn _supp_has(key : string) -> bool {
+    if _pub.supp.contains(key) {
+        return true
+    }
+    if _pub.supp_missing.contains(key) {
+        return false
+    }
+    var root : bool = not _in_actor()
+    if root and _memos.supp.contains(key) {
+        return true
+    }
+    if root and _memos.supp_missing.contains(key) {
+        return false
+    }
+    var d : int32 = _supp_dataset(key)
+    if root {
+        _supp_remember(key, d)
+    }
+    return d >= 0
+}
+
+/# The supplemental value of `key` (lower case), the first dataset's that has it; "" when none has. #/
+fn _supp_get(key : string) -> string {
+    if _pub.supp.contains(key) {
+        return _pub.supp[key]
+    }
+    if _pub.supp_missing.contains(key) {
+        return ""
+    }
+    var root : bool = not _in_actor()
+    if root and _memos.supp.contains(key) {
+        return _memos.supp[key]
+    }
+    if root and _memos.supp_missing.contains(key) {
+        return ""
+    }
+    var d : int32 = _supp_dataset(key)
+    if root {
+        _supp_remember(key, d)
+    }
+    if d < 0 {
+        return ""
+    }
+    return _supp_read(d, key)
+}
+
+/# The root remembers the supplemental value of `key`, in dataset `d` (-1: none has it). #/
+fn _supp_remember(key : string, d : int32) {
+    if d < 0 {
+        _memos.supp_missing[key] = true
+    } else {
+        _memos.supp[key] = _supp_read(d, key)
+    }
+    _remembered()
+}
+
+/# The first dataset whose supplemental table has `key`, -1 when none has. #/
+fn _supp_dataset(key : string) -> int32 {
+    var d : int32 = 0
+    while d < _sets.len() {
+        var supp : int32 = _sets[d].supp
+        if supp != 0 and _table_find(d, supp, key) >= 0 {
+            return d
+        }
+        d = d + 1
+    }
+    return -1
+}
+
+/# The supplemental value of `key` in dataset `d`, which has it. #/
+fn _supp_read(d : int32, key : string) -> string {
+    var ds : frozen _Dataset = _sets[d]
+    return _ncdat_read_str(ds.data, ds.pool, _table_find(d, ds.supp, key))
+}
+
+/# The position of the last `-` in `tag`, -1 when it has none. #/
+fn _last_dash(tag : string) -> int32 {
+    var i : int32 = tag.len() - 1
+    while i >= 0 {
+        if tag.char_at(i) == '-' {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+/# The script subtag of a CLDR tag (zh-Hant-TW -> Hant), "" when it has none. #/
+fn _script_of(tag : string) -> string {
+    var parts : array<string> = tag.split("-")
+    if parts.len() >= 2 and parts[1].len() == 4 {
+        return parts[1]
+    }
+    return ""
+}
+
+/# The CLDR parent of `tag`: parentLocales, else the tag without its last subtag; "" for root. #/
+fn _parent_of(tag : string) -> string {
+    var explicit : string = _supp_get("parent." + tag.lower())
+    if _supp_has("parent." + tag.lower()) {
+        if explicit == "root" {
+            return ""
+        }
+        return explicit
+    }
+    var cut : int32 = _last_dash(tag)
+    if cut <= 0 {
+        return ""
+    }
+    return tag.substring(0, cut)
+}
+
+/#
+The fallback chain of `loc`, most specific first, in lower case: the tag, then its
+CLDR parents. A region that implies another script than the language's takes that
+script first (likely subtags: zh-TW -> zh-Hant-TW -> zh-Hant, not zh).
+#/
+fn _chain(loc : Locale) -> array<string> {
+    var out : array<string> = []
+    if loc.is_root() {
+        return out
+    }
+    // The tag without its extensions (-u-ca-buddhist): they choose options, not data
+    var tag : string = loc.parent().tag()
+    if loc.extensions == "" {
+        tag = loc.tag()
+    }
+    var lang : string = loc.get_language()
+    if loc.get_script() == "" and loc.get_region() != "" {
+        var s_region : string = _script_of(_supp_get("likely." + (lang + "-" + loc.get_region()).lower()))
+        var s_lang : string = _script_of(_supp_get("likely." + lang.lower()))
+        if s_region != "" and s_lang != "" and s_region != s_lang {
+            tag = lang + "-" + s_region + "-" + loc.get_region()
+            if loc.get_variant() != "" {
+                tag = tag + "-" + loc.get_variant()
+            }
+        }
+    }
+    var cur : string = tag
+    while cur != "" and cur != "und" and out.len() < 8 {
+        out.append(cur.lower())
+        cur = _parent_of(cur)
+    }
+    return out
+}
+
+// The built-in values: English, as CLDR has it, for a key no dataset has (no
+// standard dataset installed, or an application's partial one).
+val _DEFAULTS : map<string, string> = {
+    "num.decimal": ".", "num.group": ",", "num.percent": "%", "num.plus": "+", "num.minus": "-",
+    "num.min_grouping": "1", "num.pattern.decimal": "#,##0.###", "num.pattern.percent": "#,##0%",
+    "num.pattern.currency": "¤#,##0.00", "num.cur_spacing": " ",
+    "num.unit.one": "{{0}} {{1}}", "num.unit.other": "{{0}} {{1}}",
+    "cal.month.1": "January", "cal.month.2": "February", "cal.month.3": "March", "cal.month.4": "April",
+    "cal.month.5": "May", "cal.month.6": "June", "cal.month.7": "July", "cal.month.8": "August",
+    "cal.month.9": "September", "cal.month.10": "October", "cal.month.11": "November", "cal.month.12": "December",
+    "cal.month_abbr.1": "Jan", "cal.month_abbr.2": "Feb", "cal.month_abbr.3": "Mar", "cal.month_abbr.4": "Apr",
+    "cal.month_abbr.5": "May", "cal.month_abbr.6": "Jun", "cal.month_abbr.7": "Jul", "cal.month_abbr.8": "Aug",
+    "cal.month_abbr.9": "Sep", "cal.month_abbr.10": "Oct", "cal.month_abbr.11": "Nov", "cal.month_abbr.12": "Dec",
+    "cal.day.1": "Monday", "cal.day.2": "Tuesday", "cal.day.3": "Wednesday", "cal.day.4": "Thursday",
+    "cal.day.5": "Friday", "cal.day.6": "Saturday", "cal.day.7": "Sunday",
+    "cal.day_abbr.1": "Mon", "cal.day_abbr.2": "Tue", "cal.day_abbr.3": "Wed", "cal.day_abbr.4": "Thu",
+    "cal.day_abbr.5": "Fri", "cal.day_abbr.6": "Sat", "cal.day_abbr.7": "Sun",
+    "cal.am": "AM", "cal.pm": "PM",
+    "cal.date.full": "EEEE, MMMM d, y", "cal.date.long": "MMMM d, y", "cal.date.medium": "MMM d, y",
+    "cal.date.short": "M/d/yy",
+    "cal.time.full": "h:mm:ss a zzzz", "cal.time.long": "h:mm:ss a z",
+    "cal.time.medium": "h:mm:ss a", "cal.time.short": "h:mm a",
+    "cal.datetime.full": "{{1}}, {{0}}", "cal.datetime.long": "{{1}}, {{0}}",
+    "cal.datetime.medium": "{{1}}, {{0}}", "cal.datetime.short": "{{1}}, {{0}}"
+}
+
+/#
+A locale as resolved: its fallback chain and the tables of each tag of it in each
+dataset, in lookup order. Values are looked up on demand and kept.
+#/
+class _LocaleInfo {
+    var tag : string
+    var chain : array<string>
+    // The tags whose supplemental data apply (plural rules, day periods): the chain,
+    // then the language -- zh-Hant's parent is root, its rules are zh's.
+    var supp_tags : array<string>
+    var t_ds : array<int32>
+    var t_off : array<int32>
+
+    fn init(loc : Locale) {
+        self.tag = loc.tag()
+        self.chain = _chain(loc)
+        self.supp_tags = []
+        var lang : string = loc.get_language().lower()
+        var has_lang : bool = false
+        var k : int32 = 0
+        while k < self.chain.len() {
+            self.supp_tags.append(self.chain[k])
+            if self.chain[k] == lang {
+                has_lang = true
+            }
+            k = k + 1
+        }
+        if not has_lang and not loc.is_root() {
+            self.supp_tags.append(lang)
+        }
+        self.t_ds = []
+        self.t_off = []
+        var c : int32 = 0
+        while c < self.chain.len() {
+            var d : int32 = 0
+            while d < _sets.len() {
+                var t : int32 = _locale_table(d, self.chain[c])
+                if t >= 0 {
+                    self.t_ds.append(d)
+                    self.t_off.append(t)
+                }
+                d = d + 1
+            }
+            c = c + 1
+        }
+    }
+
+    /# Whether a dataset has some data for this locale or one of its parents. #/
+    fn known() -> bool {
+        return self.t_ds.len() > 0
+    }
+
+    /# The value of `key`: the first table that has it, else the built-in one, else `fallback`. #/
+    fn get(key : string, fallback : string) -> string {
+        var mk : string = self.tag + "|" + key
+        if _pub.values.contains(mk) {
+            return _pub.values[mk]
+        }
+        var root : bool = not _in_actor()
+        if root and _memos.values.contains(mk) {
+            return _memos.values[mk]
+        }
+        var value : string = fallback
+        if _DEFAULTS.contains(key) {
+            value = _DEFAULTS[key]
+        }
+        var i : int32 = 0
+        while i < self.t_ds.len() {
+            var off : int32 = _table_find(self.t_ds[i], self.t_off[i], key)
+            if off >= 0 {
+                var ds : frozen _Dataset = _sets[self.t_ds[i]]
+                value = _ncdat_read_str(ds.data, ds.pool, off)
+                break
+            }
+            i = i + 1
+        }
+        if root {
+            _memos.values[mk] = value
+            _remembered()
+        }
+        return value
+    }
+
+    fn value(key : string) -> string {
+        return self.get(key, "")
+    }
+}
+
+/# The resolved data of `loc`, frozen; resolved and published on its first use. #/
+fn _info(loc : Locale) -> frozen _LocaleInfo {
+    var tag : string = loc.tag()
+    var r : frozen _Resolved = _resolved
+    if r.infos.contains(tag) {
+        return r.infos[tag]
+    }
+    var next : _Resolved = _resolved_copy(r)
+    next.infos[tag] = _LocaleInfo(loc)
+    var published : frozen _Resolved = freeze next
+    _resolved = published
+    return published.infos[tag]
+}
+
+// Regional symbols lookup helper
+// ---------------------------------------------------------------------------
+
+fn _get_symbols(loc : Locale) -> NumberSymbols {
+    var info : frozen _LocaleInfo = _info(loc)
+    var sym : NumberSymbols = NumberSymbols()
+    sym.decimal_separator = info.value("num.decimal")
+    sym.group_separator = info.value("num.group")
+    sym.minus_sign = info.value("num.minus")
+    sym.plus_sign = info.value("num.plus")
+    sym.percent_sign = info.value("num.percent")
+    return sym
+}
+
+// ---------------------------------------------------------------------------
+// Number patterns (LDML: #,##0.###, #,##,##0.00 ¤, ¤#,##0.00;(¤#,##0.00)...)
+// ---------------------------------------------------------------------------
+
+/# A parsed number pattern. The affixes are resolved; ¤ stands for the currency. #/
+class _NumPattern {
+    var pos_prefix : string
+    var pos_suffix : string
+    var neg_prefix : string
+    var neg_suffix : string
+    var min_int : int32
+    var min_frac : int32
+    var max_frac : int32
+    var primary : int32
+    var secondary : int32
+    var grouping : bool
+
+    fn init() {
+        self.pos_prefix = ""
+        self.pos_suffix = ""
+        self.neg_prefix = ""
+        self.neg_suffix = ""
+        self.min_int = 1
+        self.min_frac = 0
+        self.max_frac = 0
+        self.primary = 3
+        self.secondary = 3
+        self.grouping = false
+    }
+}
+
+/# Whether `c` belongs to the numeric part of a pattern. #/
+fn _is_pattern_digit(c : char) -> bool {
+    return c == '#' or c == '0' or c == ',' or c == '.' or (c >= '1' and c <= '9') or c == '@'
+}
+
+/# An affix of a pattern, its quotes removed and its symbols resolved (¤ kept). #/
+fn _resolve_affix(raw : string, info : frozen _LocaleInfo) -> string {
+    var out : string = ""
+    var quoted : bool = false
+    var i : int32 = 0
+    while i < raw.len() {
+        var c : char = raw.char_at(i)
+        if c == '\'' {
+            if i + 1 < raw.len() and raw.char_at(i + 1) == '\'' {
+                out = out + "'"
+                i = i + 1
+            } else {
+                quoted = not quoted
+            }
+        } else if quoted {
+            out = out + cast<string>(c)
+        } else if c == '%' {
+            out = out + info.value("num.percent")
+        } else if c == '-' {
+            out = out + info.value("num.minus")
+        } else if c == '+' {
+            out = out + info.value("num.plus")
+        } else {
+            out = out + cast<string>(c)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/# `sub` split into its prefix, numeric part and suffix (quotes respected). #/
+fn _split_subpattern(sub : string) -> array<string, 3> {
+    var parts : array<string, 3> = ["", "", ""]
+    var state : int32 = 0
+    var quoted : bool = false
+    var i : int32 = 0
+    while i < sub.len() {
+        var c : char = sub.char_at(i)
+        if c == '\'' {
+            quoted = not quoted
+        }
+        if state == 0 and not quoted and _is_pattern_digit(c) {
+            state = 1
+        } else if state == 1 and (quoted or not _is_pattern_digit(c)) {
+            state = 2
+        }
+        parts[state] = parts[state] + cast<string>(c)
+        i = i + 1
+    }
+    return parts
+}
+
+fn _parse_number_pattern(pattern : string, info : frozen _LocaleInfo) -> _NumPattern {
+    var p : _NumPattern = _NumPattern()
+    // The negative subpattern, after an unquoted ';'
+    var pos : string = pattern
+    var neg : string = ""
+    var quoted : bool = false
+    var i : int32 = 0
+    while i < pattern.len() {
+        var c : char = pattern.char_at(i)
+        if c == '\'' {
+            quoted = not quoted
+        } else if c == ';' and not quoted {
+            pos = pattern.substring(0, i)
+            neg = pattern.substring(i + 1, pattern.len())
+            break
+        }
+        i = i + 1
+    }
+    var parts : array<string, 3> = _split_subpattern(pos)
+    p.pos_prefix = _resolve_affix(parts[0], info)
+    p.pos_suffix = _resolve_affix(parts[2], info)
+    if neg != "" {
+        var nparts : array<string, 3> = _split_subpattern(neg)
+        p.neg_prefix = _resolve_affix(nparts[0], info)
+        p.neg_suffix = _resolve_affix(nparts[2], info)
+    } else {
+        p.neg_prefix = info.value("num.minus") + p.pos_prefix
+        p.neg_suffix = p.pos_suffix
+    }
+    // The numeric part: integer and fraction digits, grouping sizes
+    var num : string = parts[1]
+    var int_part : string = num
+    var frac_part : string = ""
+    var dot : int32 = num.find(".", 0, num.len())
+    if dot >= 0 {
+        int_part = num.substring(0, dot)
+        frac_part = num.substring(dot + 1, num.len())
+    }
+    p.min_int = 0
+    var commas : array<int32> = []
+    var digits : int32 = 0
+    i = 0
+    while i < int_part.len() {
+        var c : char = int_part.char_at(i)
+        if c == ',' {
+            commas.append(digits)
+        } else {
+            digits = digits + 1
+            if c == '0' {
+                p.min_int = p.min_int + 1
+            }
+        }
+        i = i + 1
+    }
+    if commas.len() > 0 {
+        p.grouping = true
+        p.primary = digits - commas[commas.len() - 1]
+        p.secondary = p.primary
+        if commas.len() > 1 {
+            p.secondary = commas[commas.len() - 1] - commas[commas.len() - 2]
+        }
+    }
+    i = 0
+    while i < frac_part.len() {
+        var c : char = frac_part.char_at(i)
+        if c == '0' {
+            p.min_frac = p.min_frac + 1
+            p.max_frac = p.max_frac + 1
+        } else if c == '#' {
+            p.max_frac = p.max_frac + 1
+        }
+        i = i + 1
+    }
+    return p
+}
+
+/# The pattern of `key` (num.pattern.decimal...) of `info`, parsed once. #/
+fn _pattern(info : frozen _LocaleInfo, key : string) -> frozen _NumPattern {
+    var mk : string = info.tag + "|" + key
+    var r : frozen _Resolved = _resolved
+    if r.patterns.contains(mk) {
+        return r.patterns[mk]
+    }
+    var next : _Resolved = _resolved_copy(r)
+    next.patterns[mk] = _parse_number_pattern(info.value(key), info)
+    var published : frozen _Resolved = freeze next
+    _resolved = published
+    return published.patterns[mk]
+}
+
+/#
+The decimal digits of a number as text: sign, integer digits, fraction digits. `text` is
+"-?D+(.D+)?" or, from a float, with an exponent ("1e+20", "1.5e-07").
+#/
+class _Digits {
+    var negative : bool
+    var int_digits : string
+    var frac_digits : string
+
+    fn init(text : string) {
+        var t : string = text.trim()
+        self.negative = false
+        if t.len() > 0 and t.char_at(0) == '-' {
+            self.negative = true
+            t = t.substring(1, t.len())
+        } else if t.len() > 0 and t.char_at(0) == '+' {
+            t = t.substring(1, t.len())
+        }
+        var exponent : int32 = 0
+        var e : int32 = t.find("e", 0, t.len())
+        if e < 0 {
+            e = t.find("E", 0, t.len())
+        }
+        if e >= 0 {
+            var exp_text : string = t.substring(e + 1, t.len())
+            if exp_text.starts_with("+") {
+                exp_text = exp_text.substring(1, exp_text.len())
+            }
+            exponent = cast<int32>(exp_text.parse_int64())
+            t = t.substring(0, e)
+        }
+        var dot : int32 = t.find(".", 0, t.len())
+        var ip : string = t
+        var fp : string = ""
+        if dot >= 0 {
+            ip = t.substring(0, dot)
+            fp = t.substring(dot + 1, t.len())
+        }
+        // Move the point by the exponent
+        while exponent > 0 {
+            if fp.len() > 0 {
+                ip = ip + fp.substring(0, 1)
+                fp = fp.substring(1, fp.len())
+            } else {
+                ip = ip + "0"
+            }
+            exponent = exponent - 1
+        }
+        while exponent < 0 {
+            if ip.len() > 0 {
+                fp = ip.substring(ip.len() - 1, ip.len()) + fp
+                ip = ip.substring(0, ip.len() - 1)
+            } else {
+                fp = "0" + fp
+            }
+            exponent = exponent + 1
+        }
+        // No leading zeros
+        var k : int32 = 0
+        while k < ip.len() - 1 and ip.char_at(k) == '0' {
+            k = k + 1
+        }
+        ip = ip.substring(k, ip.len())
+        if ip == "" {
+            ip = "0"
+        }
+        self.int_digits = ip
+        self.frac_digits = fp
+    }
+
+    /# Multiply by 10^n (the point moved right). #/
+    fn shift(n : int32) var {
+        var i : int32 = 0
+        while i < n {
+            if self.frac_digits.len() > 0 {
+                self.int_digits = self.int_digits + self.frac_digits.substring(0, 1)
+                self.frac_digits = self.frac_digits.substring(1, self.frac_digits.len())
+            } else {
+                self.int_digits = self.int_digits + "0"
+            }
+            i = i + 1
+        }
+        var k : int32 = 0
+        while k < self.int_digits.len() - 1 and self.int_digits.char_at(k) == '0' {
+            k = k + 1
+        }
+        self.int_digits = self.int_digits.substring(k, self.int_digits.len())
+    }
+
+    /# Round to `max_frac` fraction digits, half to even (CLDR's default). #/
+    fn round(max_frac : int32) var {
+        if self.frac_digits.len() <= max_frac {
+            return
+        }
+        var keep : string = self.frac_digits.substring(0, max_frac)
+        var next : char = self.frac_digits.char_at(max_frac)
+        var rest_nonzero : bool = false
+        var i : int32 = max_frac + 1
+        while i < self.frac_digits.len() {
+            if self.frac_digits.char_at(i) != '0' {
+                rest_nonzero = true
+                break
+            }
+            i = i + 1
+        }
+        var all : string = self.int_digits + keep
+        var last : char = all.char_at(all.len() - 1)
+        var up : bool = next > '5' or (next == '5' and (rest_nonzero or ((cast<int32>(last) - cast<int32>('0')) % 2 == 1)))
+        if up {
+            // Add one to the last digit, carrying
+            var digits : array<int32> = []
+            var j : int32 = 0
+            while j < all.len() {
+                digits.append(cast<int32>(all.char_at(j)) - cast<int32>('0'))
+                j = j + 1
+            }
+            var p : int32 = digits.len() - 1
+            var carry : bool = true
+            while carry and p >= 0 {
+                digits[p] = digits[p] + 1
+                if digits[p] == 10 {
+                    digits[p] = 0
+                    p = p - 1
+                } else {
+                    carry = false
+                }
+            }
+            var s : string = ""
+            if carry {
+                s = "1"
+            }
+            j = 0
+            while j < digits.len() {
+                s = s + "{digits[j]}"
+                j = j + 1
+            }
+            all = s
+        }
+        self.int_digits = all.substring(0, all.len() - max_frac)
+        self.frac_digits = all.substring(all.len() - max_frac, all.len())
+        if self.int_digits == "" {
+            self.int_digits = "0"
+        }
+    }
+}
+
+/# The text of a float: its shortest decimal form (the one "{x}" writes). #/
+fn _float_text(x : float64) -> string {
+    return "{x}"
+}
+
+/# `digits` grouped from the right: `primary` digits, then groups of `secondary`. #/
+fn _group(digits : string, sep : string, primary : int32, secondary : int32, min_grouping : int32) -> string {
+    if digits.len() - primary < min_grouping or primary <= 0 {
+        return digits
+    }
+    var out : string = digits.substring(digits.len() - primary, digits.len())
+    var end : int32 = digits.len() - primary
+    while end > 0 {
+        var start : int32 = end - secondary
+        if start < 0 or secondary <= 0 {
+            start = 0
+        }
+        out = digits.substring(start, end) + sep + out
+        end = start
+    }
+    return out
+}
+
+/#
+Format `d` with the pattern `p` of `info`, fraction digits `min_frac`..`max_frac`. The
+number without its affixes when `bare`. `d` is rounded in place.
+#/
+fn _format_digits(var d : _Digits, p : frozen _NumPattern, info : frozen _LocaleInfo, min_frac : int32, max_frac : int32, use_grouping : bool) -> string {
+    var v : _Digits = d
+    v.round(max_frac)
+    var frac : string = v.frac_digits
+    while frac.len() > min_frac and frac.char_at(frac.len() - 1) == '0' {
+        frac = frac.substring(0, frac.len() - 1)
+    }
+    while frac.len() < min_frac {
+        frac = frac + "0"
+    }
+    var ip : string = v.int_digits
+    if ip == "0" and p.min_int == 0 and frac.len() > 0 {
+        ip = ""
+    }
+    while ip.len() < p.min_int {
+        ip = "0" + ip
+    }
+    if p.grouping and use_grouping {
+        var mg : int32 = cast<int32>(info.get("num.min_grouping", "1").parse_int64())
+        ip = _group(ip, info.value("num.group"), p.primary, p.secondary, mg)
+    }
+    if frac.len() > 0 {
+        return ip + info.value("num.decimal") + frac
+    }
+    return ip
+}
+
+/# The number `body` between the affixes of `p`, by its sign. #/
+fn _with_affixes(body : string, negative : bool, p : frozen _NumPattern) -> string {
+    if negative {
+        return p.neg_prefix + body + p.neg_suffix
+    }
+    return p.pos_prefix + body + p.pos_suffix
+}
+
+// ---------------------------------------------------------------------------
+// NumberFormat
+// ---------------------------------------------------------------------------
+
+/#
+Number formatter applying the locale's CLDR decimal pattern: separators, grouping sizes
+(#,##,##0 in Hindi), minimum grouping digits (1234 in Spanish), rounding half to even.
+@since 1.0
+#/
+export class NumberFormat {
+    var locale : Locale
+    var min_fraction_digits : int32
+    var max_fraction_digits : int32
+    var use_grouping : bool
+
+    /#
+    Builds a number formatter for the specified locale: the fraction digits of its
+    decimal pattern (0 to 3 for most locales).
+    @param loc Target locale.
+    #/
+    fn init(loc : Locale) {
+        self.locale = loc
+        var p : frozen _NumPattern = _pattern(_info(loc), "num.pattern.decimal")
+        self.min_fraction_digits = p.min_frac
+        self.max_fraction_digits = p.max_frac
+        self.use_grouping = true
+    }
+
+    /# The number given as text ("-1234.5"), with the decimal pattern. #/
+    private fn _format_text(text : string) -> string {
+        var info : frozen _LocaleInfo = _info(self.locale)
+        var p : frozen _NumPattern = _pattern(info, "num.pattern.decimal")
+        var d : _Digits = _Digits(text)
+        var body : string = _format_digits(d, p, info, self.min_fraction_digits, self.max_fraction_digits, self.use_grouping)
+        return _with_affixes(body, d.negative, p)
+    }
+
+    /#
+    Formats an integer value according to the locale's grouping rules.
+    @param value The 64-bit integer.
+    @returns Localized formatted string (e.g. "1 234 567" or "1,234,567").
+    #/
+    fn format_int(value : int64) -> string {
+        return self._format_text("{value}")
+    }
+
+    /#
+    Formats a 64-bit floating point number: its shortest decimal form, rounded half to even.
+    @param value The float value.
+    @returns Localized formatted string.
+    #/
+    fn format_float(value : float64) -> string {
+        return self._format_text(_float_text(value))
+    }
+
+    /#
+    Formats an exact decimal value from module `decimal`.
+    @param value The Decimal instance.
+    @returns Localized formatted string.
+    #/
+    fn format_decimal(value : decimal.Decimal) -> string {
+        return self._format_text(value.to_string())
+    }
+
+    /#
+    Formats a ratio as a localized percentage, with the locale's percent pattern.
+    @param value The ratio (e.g. 0.175 for 17.5%).
+    @returns Localized percentage string (e.g. "18 %" in FR or "18%" in EN).
+    #/
+    fn format_percent(value : float64) -> string {
+        var info : frozen _LocaleInfo = _info(self.locale)
+        var p : frozen _NumPattern = _pattern(info, "num.pattern.percent")
+        var d : _Digits = _Digits(_float_text(value))
+        d.shift(2)
+        var body : string = _format_digits(d, p, info, p.min_frac, p.max_frac, self.use_grouping)
+        return _with_affixes(body, d.negative, p)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CurrencyFormat
+// ---------------------------------------------------------------------------
+
+/# Whether the first (`last` false) or last code point of `s` is a symbol or a separator. #/
+fn _symbol_edge_is_symbol(s : string, last : bool) -> bool {
+    var mk : string = s + "|first"
+    if last {
+        mk = s + "|last"
+    }
+    if _pub.edges.contains(mk) {
+        return _pub.edges[mk]
+    }
+    var root : bool = not _in_actor()
+    if root and _memos.edges.contains(mk) {
+        return _memos.edges[mk]
+    }
+    var r : bool = _symbol_edge_scan(s, last)
+    if root {
+        _memos.edges[mk] = r
+        _remembered()
+    }
+    return r
+}
+
+fn _symbol_edge_scan(s : string, last : bool) -> bool {
+    var cps : array<int32> = unicode.code_points(s)
+    if cps.len() == 0 {
+        return true
+    }
+    var cp : int32 = cps[0]
+    if last {
+        cp = cps[cps.len() - 1]
+    }
+    var cat : string = unicode.category(cp)
+    return cat.starts_with("S") or cat.starts_with("Z")
+}
+
+/#
+Currency amount formatter: the locale's CLDR currency pattern, the currency's fraction
+digits (0 for JPY), its symbol in the locale, the currency spacing of CLDR (CHF 2.50).
+@since 1.0
+#/
+export class CurrencyFormat {
+    var locale : Locale
+    var currency_code : string
+    var display_mode : enum CurrencyDisplay
+
+    /#
+    Builds a currency formatter for the specified locale and ISO 4217 currency.
+    @param loc Cultural display locale.
+    @param currency_code ISO 4217 code (e.g. "EUR", "USD", "GBP", "JPY"), any case.
+    @throws LocaleException If the code is not three letters.
+    #/
+    fn init(loc : Locale, currency_code : string) {
+        self.locale = loc
+        self.currency_code = currency_code.upper()
+        self.display_mode = CurrencyDisplay.SYMBOL
+        var ok : bool = self.currency_code.len() == 3
+        var i : int32 = 0
+        while ok and i < 3 {
+            var c : char = self.currency_code.char_at(i)
+            ok = c >= 'A' and c <= 'Z'
+            i = i + 1
+        }
+        if not ok {
+            throw LocaleException("not an ISO 4217 currency code: '" + currency_code + "'")
+        }
+    }
+
+    /# The currency's fraction digits (CLDR currencyData; 2 by default). #/
+    private fn _digits() -> int32 {
+        var key : string = "digits." + self.currency_code.lower()
+        if not _supp_has(key) {
+            key = "digits.default"
+        }
+        if not _supp_has(key) {
+            return 2
+        }
+        return cast<int32>(_supp_get(key).parse_int64())
+    }
+
+    private fn _currency_symbol() -> string {
+        if self.display_mode == CurrencyDisplay.CODE {
+            return self.currency_code
+        }
+        return _info(self.locale).get("cur." + self.currency_code + ".symbol", self.currency_code)
+    }
+
+    /# The amount given as text, formatted. #/
+    private fn _format_text(text : string) -> string {
+        var info : frozen _LocaleInfo = _info(self.locale)
+        var digits : int32 = self._digits()
+        var d : _Digits = _Digits(text)
+        if self.display_mode == CurrencyDisplay.NAME {
+            // {0} {1}: the number, the currency's name for its plural category
+            var dp : frozen _NumPattern = _pattern(info, "num.pattern.decimal")
+            var plain : _Digits = _Digits(text)
+            plain.round(digits)
+            var number : string = _with_affixes(_format_digits(d, dp, info, digits, digits, true), d.negative, dp)
+            var cat_text : string = plain.int_digits
+            var frac : string = plain.frac_digits
+            while frac.len() < digits {
+                frac = frac + "0"
+            }
+            if frac.len() > 0 {
+                cat_text = cat_text + "." + frac
+            }
+            var cat : string = _plural_name_of(self.locale, cat_text)
+            var name : string = info.get("cur." + self.currency_code + ".name." + cat,
+                info.get("cur." + self.currency_code + ".name.other", info.get("cur." + self.currency_code + ".name", self.currency_code)))
+            var unit : string = info.get("num.unit." + cat, info.value("num.unit.other"))
+            return unit.replace("{{0}}", number).replace("{{1}}", name)
+        }
+        var p : frozen _NumPattern = _pattern(info, "num.pattern.currency")
+        var body : string = _format_digits(d, p, info, digits, digits, true)
+        var prefix : string = p.pos_prefix
+        var suffix : string = p.pos_suffix
+        if d.negative {
+            prefix = p.neg_prefix
+            suffix = p.neg_suffix
+        }
+        var sym : string = self._currency_symbol()
+        var spacing : string = info.value("num.cur_spacing")
+        // A letter symbol next to a digit is spaced from it (CLDR currencySpacing)
+        if prefix.ends_with("¤") and body.len() > 0 and body.char_at(0) >= '0' and body.char_at(0) <= '9' and not _symbol_edge_is_symbol(sym, true) {
+            prefix = prefix + spacing
+        }
+        if suffix.starts_with("¤") and body.len() > 0 and body.char_at(body.len() - 1) >= '0' and body.char_at(body.len() - 1) <= '9' and not _symbol_edge_is_symbol(sym, false) {
+            suffix = spacing + suffix
+        }
+        return prefix.replace("¤", sym) + body + suffix.replace("¤", sym)
+    }
+
+    /#
+    Formats a Decimal monetary amount.
+    @param amount Exact monetary amount.
+    @returns Localized currency string (e.g. "1 450,50 €" or "€1,450.50").
+    #/
+    fn format(amount : decimal.Decimal) -> string {
+        return self._format_text(amount.to_string())
+    }
+
+    /#
+    Formats a floating point monetary amount (its shortest decimal form).
+    @param amount Float monetary amount.
+    @returns Localized currency string.
+    #/
+    fn format_float(amount : float64) -> string {
+        return self._format_text(_float_text(amount))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plural categories (CLDR rules: n i v w f t e operands, and/or, %, ranges)
+// ---------------------------------------------------------------------------
+
+/# The operands of a number given as text, as CLDR defines them. #/
+class _PluralOperands {
+    var is_int : bool      // n is an integer (no non-zero fraction digit)
+    var i : int64          // integer digits
+    var v : int64          // visible fraction digits, with trailing zeros
+    var w : int64          // visible fraction digits, without
+    var f : int64          // the fraction digits as an integer, with trailing zeros
+    var t : int64          // without
+
+    fn init(text : string) {
+        var d : _Digits = _Digits(text)
+        var ip : string = d.int_digits
+        if ip.len() > 18 {
+            ip = ip.substring(ip.len() - 18, ip.len())
+        }
+        self.i = ip.parse_int64()
+        var fd : string = d.frac_digits
+        self.v = cast<int64>(fd.len())
+        var trimmed : string = fd
+        while trimmed.len() > 0 and trimmed.char_at(trimmed.len() - 1) == '0' {
+            trimmed = trimmed.substring(0, trimmed.len() - 1)
+        }
+        self.w = cast<int64>(trimmed.len())
+        self.f = 0
+        self.t = 0
+        if fd.len() > 0 and fd.len() <= 18 {
+            self.f = fd.parse_int64()
+        }
+        if trimmed.len() > 0 and trimmed.len() <= 18 {
+            self.t = trimmed.parse_int64()
+        }
+        self.is_int = trimmed.len() == 0
+    }
+}
+
+/# A CLDR plural rule condition, evaluated on operands. #/
+class _PluralRule {
+    var tokens : array<string>
+    var pos : int32
+    var ops : _PluralOperands
+
+    fn init(rule : string, ops : _PluralOperands) {
+        self.tokens = []
+        self.pos = 0
+        self.ops = ops
+        // Tokens: words, numbers, and the operators = != % , ..
+        var cur : string = ""
+        var i : int32 = 0
+        while i < rule.len() {
+            var c : char = rule.char_at(i)
+            if c == ' ' {
+                self._flush(cur)
+                cur = ""
+            } else if c == '=' or c == '%' or c == ',' {
+                self._flush(cur)
+                cur = ""
+                self.tokens.append(cast<string>(c))
+            } else if c == '!' and i + 1 < rule.len() and rule.char_at(i + 1) == '=' {
+                self._flush(cur)
+                cur = ""
+                self.tokens.append("!=")
+                i = i + 1
+            } else if c == '.' and i + 1 < rule.len() and rule.char_at(i + 1) == '.' {
+                self._flush(cur)
+                cur = ""
+                self.tokens.append("..")
+                i = i + 1
+            } else {
+                cur = cur + cast<string>(c)
+            }
+            i = i + 1
+        }
+        if cur != "" {
+            self.tokens.append(cur)
+        }
+    }
+
+    fn _flush(word : string) var {
+        if word != "" {
+            self.tokens.append(word)
+        }
+    }
+
+    fn _peek() -> string {
+        if self.pos < self.tokens.len() {
+            return self.tokens[self.pos]
+        }
+        return ""
+    }
+
+    fn _next() var -> string {
+        var t : string = self._peek()
+        self.pos = self.pos + 1
+        return t
+    }
+
+    /# The rule: an empty one is true (category "other"). #/
+    fn eval() var -> bool {
+        if self.tokens.len() == 0 {
+            return true
+        }
+        return self._or()
+    }
+
+    fn _or() var -> bool {
+        var r : bool = self._and()
+        while self._peek() == "or" {
+            _ = self._next()
+            var b : bool = self._and()
+            r = r or b
+        }
+        return r
+    }
+
+    fn _and() var -> bool {
+        var r : bool = self._relation()
+        while self._peek() == "and" {
+            _ = self._next()
+            var b : bool = self._relation()
+            r = r and b
+        }
+        return r
+    }
+
+    /# operand [% m] (= | !=) ranges #/
+    fn _relation() var -> bool {
+        var operand : string = self._next()
+        var is_int : bool = true
+        var x : int64 = 0
+        if operand == "n" {
+            x = self.ops.i
+            is_int = self.ops.is_int
+        } else if operand == "i" {
+            x = self.ops.i
+        } else if operand == "v" {
+            x = self.ops.v
+        } else if operand == "w" {
+            x = self.ops.w
+        } else if operand == "f" {
+            x = self.ops.f
+        } else if operand == "t" {
+            x = self.ops.t
+        } else {
+            x = 0  // e, c: no compact exponent
+        }
+        if self._peek() == "%" {
+            _ = self._next()
+            var m : int64 = self._next().parse_int64()
+            if m != 0 {
+                x %= m
+            }
+        }
+        var op : string = self._next()
+        var matched : bool = false
+        var more : bool = true
+        while more {
+            var lo : int64 = self._next().parse_int64()
+            var hi : int64 = lo
+            if self._peek() == ".." {
+                _ = self._next()
+                hi = self._next().parse_int64()
+            }
+            if is_int and x >= lo and x <= hi {
+                matched = true
+            }
+            more = self._peek() == ","
+            if more {
+                _ = self._next()
+            }
+        }
+        if op == "!=" {
+            return not matched
+        }
+        return matched
+    }
+}
+
+val _PLURAL_CATEGORIES : array<string, 5> = ["zero", "one", "two", "few", "many"]
+
+/#
+Plural category according to the Unicode CLDR classification. A language uses a
+subset of them (`ONE` and `OTHER` for English, all six for Arabic).
+@since 1.0
+#/
+export enum PluralCategory {
+    ZERO = 0,
+    ONE = 1,
+    TWO = 2,
+    FEW = 3,
+    MANY = 4,
+    OTHER = 5
+}
+
+/#
+The CLDR plural category of a number given as text ("1", "1.0", "2.50", "-3"). Trailing
+zeros count, as in CLDR ("1.0" is not "1" in English). The rules are those of the
+locale's language (the dataset's supplemental data); `OTHER` when no dataset has them.
+@param loc The locale.
+@param number The number, in decimal digits.
+@returns The plural category.
+@since 1.0
+#/
+export fn plural_category_of(loc : Locale, number : string) -> enum PluralCategory {
+    val name : string = _plural_name_of(loc, number)
+    if name == "zero" { return PluralCategory.ZERO }
+    if name == "one" { return PluralCategory.ONE }
+    if name == "two" { return PluralCategory.TWO }
+    if name == "few" { return PluralCategory.FEW }
+    if name == "many" { return PluralCategory.MANY }
+    return PluralCategory.OTHER
+}
+
+// The CLDR name of the plural category of `number` in `loc` ("other" when no rule matches).
+fn _plural_name_of(loc : Locale, number : string) -> string {
+    var info : frozen _LocaleInfo = _info(loc)
+    var ops : _PluralOperands = _PluralOperands(number)
+    var c : int32 = 0
+    while c < info.supp_tags.len() {
+        var tag : string = info.supp_tags[c]
+        if _supp_has("plural." + tag + ".other") {
+            var k : int32 = 0
+            while k < _PLURAL_CATEGORIES.len() {
+                var rule : string = _supp_get("plural." + tag + "." + _PLURAL_CATEGORIES[k])
+                if _supp_has("plural." + tag + "." + _PLURAL_CATEGORIES[k]) {
+                    var r : _PluralRule = _PluralRule(rule, ops)
+                    if r.eval() {
+                        return _PLURAL_CATEGORIES[k]
+                    }
+                }
+                k = k + 1
+            }
+            return "other"
+        }
+        c = c + 1
+    }
+    return "other"
+}
+
+/#
+The CLDR plural category of an integer in `loc`.
+@param loc The locale.
+@param count The integer.
+@returns The plural category.
+@since 1.0
+#/
+export fn plural_category(loc : Locale, count : int64) -> enum PluralCategory {
+    return plural_category_of(loc, "{count}")
+}
+
+// ---------------------------------------------------------------------------
+// DateTimeFormat (LDML patterns: y M L d E c a b B h H K k m s S z v)
+// ---------------------------------------------------------------------------
+
+val _STYLE_NAMES : array<string, 4> = ["full", "long", "medium", "short"]
+
+fn _pad(value : int64, width : int32) -> string {
+    var s : string = "{value}"
+    while s.len() < width {
+        s = "0" + s
+    }
+    return s
+}
+
+/# Minutes since midnight of "HH:MM". #/
+fn _minutes_of(hhmm : string) -> int32 {
+    var colon : int32 = hhmm.find(":", 0, hhmm.len())
+    if colon < 0 {
+        return -1
+    }
+    return cast<int32>(hhmm.substring(0, colon).parse_int64()) * 60 + cast<int32>((hhmm.substring(colon + 1, hhmm.len())).parse_int64())
+}
+
+/# The flexible day period (B) of hour:minute:second in `info`'s language, "" when it has no rules. #/
+fn _flexible_period(info : frozen _LocaleInfo, h : int32, mi : int32, s : int32) -> string {
+    var minute : int32 = h * 60 + mi
+    var names : array<string> = ["midnight", "noon", "morning1", "morning2", "afternoon1", "afternoon2",
+                                    "evening1", "evening2", "night1", "night2"]
+    var c : int32 = 0
+    while c < info.supp_tags.len() {
+        var tag : string = info.supp_tags[c]
+        var found_any : bool = false
+        var k : int32 = 0
+        while k < names.len() {
+            var rule : string = _supp_get("dayperiod." + tag + "." + names[k])
+            if _supp_has("dayperiod." + tag + "." + names[k]) {
+                found_any = true
+                var hit : bool = false
+                if rule.starts_with("@") {
+                    hit = s == 0 and minute == _minutes_of(rule.substring(1, rule.len()))
+                } else {
+                    var dash : int32 = rule.find("-", 0, rule.len())
+                    var lo : int32 = _minutes_of(rule.substring(0, dash))
+                    var hi : int32 = _minutes_of(rule.substring(dash + 1, rule.len()))
+                    if lo <= hi {
+                        hit = minute >= lo and minute < hi
+                    } else {
+                        hit = minute >= lo or minute < hi
+                    }
+                }
+                var label : string = info.value("cal.period." + names[k])
+                if hit and label != "" {
+                    return label
+                }
+            }
+            k = k + 1
+        }
+        if found_any {
+            return ""
+        }
+        c = c + 1
+    }
+    return ""
+}
+
+/#
+`pattern` (LDML) filled with a date and a time. `has_date`/`has_time` say which fields
+are meaningful; the zone fields (z, v, V, O) write `zone`.
+#/
+fn _format_pattern(pattern : string, info : frozen _LocaleInfo, y : int32, mo : int32, d : int32, wd : int32,
+                   h : int32, mi : int32, s : int32, zone : string) -> string {
+    var out : string = ""
+    var i : int32 = 0
+    var n : int32 = pattern.len()
+    while i < n {
+        var c : char = pattern.char_at(i)
+        if c == '\'' {
+            if i + 1 < n and pattern.char_at(i + 1) == '\'' {
+                out = out + "'"
+                i = i + 2
+                continue
+            }
+            var j : int32 = i + 1
+            while j < n {
+                if pattern.char_at(j) == '\'' {
+                    if j + 1 < n and pattern.char_at(j + 1) == '\'' {
+                        out = out + "'"
+                        j = j + 2
+                        continue
+                    }
+                    break
+                }
+                out = out + cast<string>(pattern.char_at(j))
+                j = j + 1
+            }
+            i = j + 1
+            continue
+        }
+        if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')) {
+            out = out + cast<string>(c)
+            i = i + 1
+            continue
+        }
+        var count : int32 = 1
+        while i + count < n and pattern.char_at(i + count) == c {
+            count = count + 1
+        }
+        var h12 : int32 = h % 12
+        if h12 == 0 {
+            h12 = 12
+        }
+        if c == 'y' or c == 'u' {
+            if count == 2 {
+                out = out + _pad(cast<int64>(y % 100), 2)
+            } else {
+                out = out + _pad(cast<int64>(y), count)
+            }
+        } else if c == 'M' or c == 'L' {
+            // L: the stand-alone forms (Finnish lokakuu, not lokakuuta)
+            var sa : string = ""
+            if c == 'L' {
+                sa = "_sa"
+            }
+            if count == 1 {
+                out = out + "{mo}"
+            } else if count == 2 {
+                out = out + _pad(cast<int64>(mo), 2)
+            } else if count == 3 {
+                out = out + info.get("cal.month_abbr" + sa + ".{mo}", info.value("cal.month_abbr.{mo}"))
+            } else {
+                out = out + info.get("cal.month" + sa + ".{mo}", info.value("cal.month.{mo}"))
+            }
+        } else if c == 'd' {
+            out = out + _pad(cast<int64>(d), count)
+        } else if c == 'E' or ((c == 'c' or c == 'e') and count >= 3) {
+            // c: the stand-alone forms (Finnish torstai, not torstaina)
+            var sa : string = ""
+            if c == 'c' {
+                sa = "_sa"
+            }
+            if count == 4 {
+                out = out + info.get("cal.day" + sa + ".{wd}", info.value("cal.day.{wd}"))
+            } else {
+                out = out + info.get("cal.day_abbr" + sa + ".{wd}", info.value("cal.day_abbr.{wd}"))
+            }
+        } else if c == 'c' or c == 'e' {
+            out = out + "{wd}"
+        } else if c == 'a' or c == 'b' or c == 'B' {
+            var label : string = ""
+            if c == 'B' {
+                label = _flexible_period(info, h, mi, s)
+            }
+            if label == "" {
+                if h < 12 {
+                    label = info.value("cal.am")
+                } else {
+                    label = info.value("cal.pm")
+                }
+            }
+            out = out + label
+        } else if c == 'h' {
+            out = out + _pad(cast<int64>(h12), count)
+        } else if c == 'H' {
+            out = out + _pad(cast<int64>(h), count)
+        } else if c == 'K' {
+            out = out + _pad(cast<int64>(h % 12), count)
+        } else if c == 'k' {
+            var h24 : int32 = h
+            if h24 == 0 {
+                h24 = 24
+            }
+            out = out + _pad(cast<int64>(h24), count)
+        } else if c == 'm' {
+            out = out + _pad(cast<int64>(mi), count)
+        } else if c == 's' {
+            out = out + _pad(cast<int64>(s), count)
+        } else if c == 'S' {
+            out = out + _pad(0, count)
+        } else if c == 'z' or c == 'v' or c == 'V' or c == 'O' {
+            out = out + zone
+        } else if c == 'G' {
+            var era : int32 = 1
+            if y <= 0 {
+                era = 0
+            }
+            if count == 4 {
+                out = out + info.get("cal.era_wide.{era}", info.get("cal.era.{era}", "AD"))
+            } else {
+                out = out + info.get("cal.era.{era}", "AD")
+            }
+        }
+        i = i + count
+    }
+    return out
+}
+
+/#
+Culture-aware calendar date and time formatter: the locale's CLDR date, time and
+date-time patterns.
+@since 1.0
+#/
+export class DateTimeFormat {
+    var locale : Locale
+    var date_style : enum DateTimeStyle
+    var time_style : enum DateTimeStyle
+
+    /#
+    Builds a date/time formatter with specific date and time display styles.
+    @param loc Target locale.
+    @param d_style Date formatting style.
+    @param t_style Time formatting style.
+    #/
+    fn init(loc : Locale, d_style : enum DateTimeStyle, t_style : enum DateTimeStyle) {
+        self.locale = loc
+        self.date_style = d_style
+        self.time_style = t_style
+    }
+
+    /#
+    Returns the localized full month name for month index 1..12.
+    @param month 1-based month index.
+    @returns Month name string; "" outside 1..12.
+    #/
+    fn month_name(month : int32) -> string {
+        if month < 1 or month > 12 { return "" }
+        return _info(self.locale).value("cal.month.{month}")
+    }
+
+    /#
+    Returns the localized abbreviated month name for month index 1..12.
+    @param month 1-based month index.
+    @returns Short month name string; "" outside 1..12.
+    #/
+    fn month_short_name(month : int32) -> string {
+        if month < 1 or month > 12 { return "" }
+        return _info(self.locale).value("cal.month_abbr.{month}")
+    }
+
+    /#
+    Returns the localized full weekday name (1..7, 1=Monday).
+    @param weekday 1-based day of week (1=Monday, 7=Sunday).
+    @returns Weekday name; "" outside 1..7.
+    #/
+    fn weekday_name(weekday : int32) -> string {
+        if weekday < 1 or weekday > 7 { return "" }
+        return _info(self.locale).value("cal.day.{weekday}")
+    }
+
+    /#
+    Returns the localized abbreviated weekday name (1..7).
+    @param weekday 1-based day of week (1=Monday, 7=Sunday).
+    @returns Short weekday name; "" outside 1..7.
+    #/
+    fn weekday_short_name(weekday : int32) -> string {
+        if weekday < 1 or weekday > 7 { return "" }
+        return _info(self.locale).value("cal.day_abbr.{weekday}")
+    }
+
+    /#
+    Formats a civil Date with the locale's date pattern of the date style.
+    @param d The Date instance.
+    @returns Formatted localized date string.
+    #/
+    fn format_date(d : datetime.Date) -> string {
+        var info : frozen _LocaleInfo = _info(self.locale)
+        var pattern : string = info.value("cal.date." + _STYLE_NAMES[cast<int32>(self.date_style)])
+        return _format_pattern(pattern, info, d.year(), cast<int32>(d.month()), d.day(), cast<int32>(d.weekday()), 0, 0, 0, "UTC")
+    }
+
+    /#
+    Formats a time of day with the locale's time pattern of the time style. Its zone
+    fields (FULL and LONG styles) write "UTC".
+    @param t The Time instance.
+    @returns Formatted localized time string.
+    #/
+    fn format_time(t : datetime.Time) -> string {
+        var info : frozen _LocaleInfo = _info(self.locale)
+        var pattern : string = info.value("cal.time." + _STYLE_NAMES[cast<int32>(self.time_style)])
+        return _format_pattern(pattern, info, 1970, 1, 1, 4, t.hour(), t.minute(), t.second(), "UTC")
+    }
+
+    /#
+    Formats a calendar DateTime: the date and time patterns joined by the locale's
+    date-time pattern of the date style. The zone fields write the zone's name.
+    @param dt The DateTime instance.
+    @returns Formatted localized date and time string.
+    #/
+    fn format_datetime(dt : datetime.DateTime) -> string {
+        var info : frozen _LocaleInfo = _info(self.locale)
+        var d : datetime.Date = dt.date()
+        var t : datetime.Time = dt.time()
+        var zone : string = dt.zone().name()
+        var date_str : string = _format_pattern(info.value("cal.date." + _STYLE_NAMES[cast<int32>(self.date_style)]), info,
+            d.year(), cast<int32>(d.month()), d.day(), cast<int32>(d.weekday()), t.hour(), t.minute(), t.second(), zone)
+        var time_str : string = _format_pattern(info.value("cal.time." + _STYLE_NAMES[cast<int32>(self.time_style)]), info,
+            d.year(), cast<int32>(d.month()), d.day(), cast<int32>(d.weekday()), t.hour(), t.minute(), t.second(), zone)
+        var joined : string = info.value("cal.datetime." + _STYLE_NAMES[cast<int32>(self.date_style)])
+        return joined.replace("{{1}}", date_str).replace("{{0}}", time_str)
+    }
+}
+

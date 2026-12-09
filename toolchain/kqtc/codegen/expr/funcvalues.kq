@@ -1,0 +1,352 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.codegen.expr: the function values: the funcobj tuple (environment, code).
+module kqtc.codegen.expr
+
+import kqtc.codegen.session
+import kqtc.codegen.vmtypes
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+import kqtc.frontend.syntax
+
+// ----- function values: the funcobj tuple (environment, code) -----
+
+/# The funcobj tuple's fields: its environment (0) and its code (1), as fields table entries. #/
+fn _funcobj_field(var u : kqtc.codegen.session.Session, which : int32, at : int32) -> uint32 {
+    var fo : uint32 = kqtc.codegen.vmtypes.funcobj(u.typing)
+    var place : array<int64> = u.obj.types.table.tuple_element(fo, which)
+    if place.len() == 0 {
+        u.stop(at, "funcobj without its fields")
+        return 0
+    }
+    // named by its rank, as a tuple's element is in NXA (`[f.0]` the environment, `[f.1]` the code)
+    return u.fb.field(fo, "{which}", cast<uint32>(place[0]), cast<uint32>(place[1]))
+}
+
+/# A funcobj in a new temporary: its environment `env` (a slot, -1 for none) and the code of the function `name`. #/
+fn _funcobj(var u : kqtc.codegen.session.Session, name : string, env : int32, at : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var fo : uint32 = kqtc.codegen.vmtypes.funcobj(u.typing)
+    if not u.check_u1(at) {
+        return none
+    }
+    var d : int32 = kqtc.codegen.expr.temp_of(u, fo, at)
+    kqtc.codegen.expr.zero_composite(u, d, fo, at)
+    if env >= 0 {
+        _ = u.fb.set_field(d, kqtc.codegen.expr._funcobj_field(u, 0, at), env, true)
+    }
+    var code : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.load_function(code, name)
+    _ = u.fb.set_field(d, kqtc.codegen.expr._funcobj_field(u, 1, at), code, true)
+    u.frame.free(code, 1)
+    return kqtc.codegen.expr._slot_val(d, fo, true)
+}
+
+/# A function named as a value (`var f = square`): a funcobj with no environment and its code. #/
+fn _function_value(var u : kqtc.codegen.session.Session, id : int32, want : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var table : int32 = u.s.expr_fn[id]
+    if table < 0 {
+        u.stop(id, "function value the analysis did not resolve")
+        return none
+    }
+    var functions : array<int32> = u.s.symbols.functions(table)
+    var f : int32 = -1
+    if functions.len() == 1 {
+        f = functions[0]
+    } else if want >= 0 {
+        f = kqtc.frontend.sema.function_of_type(u.s, table, want)
+    }
+    if f < 0 {
+        u.stop(id, "function value chosen among several")
+        return none
+    }
+    if u.s.value_thunk.contains(f) {
+        // a native named as a value (`var say : fn(string) = io.println`): the function the analysis made to
+        // reach it (`__native_value_<name>`), generated in this unit as an instance is, not exported
+        var thunk : int32 = u.s.value_thunk[f]
+        var tname : string = u.name_of(thunk)
+        u.own[tname] = true
+        u.used_instances[tname] = thunk
+        var tv : Val = kqtc.codegen.expr._funcobj(u, tname, -1, id)
+        tv.lang = want
+        return tv
+    }
+    if u.s.tree.has_int(f, kqtc.frontend.ast.Attr.NATIVE) or kqtc.codegen.vmtypes.is_generic(u.typing, f) {
+        u.stop(id, "value of a native or generic function")
+        return none
+    }
+    if kqtc.codegen.expr.owner_of(u, f) >= 0 {
+        u.stop(id, "value of a method")
+        return none
+    }
+    var name : string = u.name_of(f)
+    if not u.own.contains(name) {
+        u.external_function(name)
+    }
+    var out : Val = kqtc.codegen.expr._funcobj(u, name, -1, id)
+    out.lang = want
+    return out
+}
+
+/# The array type of one environment tuple `env_type` of the lambda `f`: what its funcobj's environment refers to. #/
+fn _env_array_type(var u : kqtc.codegen.session.Session, f : int32, env_type : uint32) -> uint32 {
+    var name : string = "__nx_closure_env_arr_" + u.name_of(f)
+    if u.typing.vm_types.contains(name) {
+        return u.typing.vm_types[name]
+    }
+    var id : uint32 = u.obj.types.add_array(name, env_type, 1)
+    u.typing.vm_types[name] = id
+    return id
+}
+
+/# A lambda as a value: its function (generated after the unit's, as an instance is), and a funcobj with the environment of its captures (an array of one tuple of their values, copied now) and its code. #/
+fn _lambda_value(var u : kqtc.codegen.session.Session, n : int32, want : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    if u.s.lambda_failed.contains(n) {
+        u.stop(n, "lambda without a function type")
+        return none
+    }
+    var name : string = u.name_of(n)
+    u.own[name] = true
+    u.used_instances[name] = n
+    var caps : array<int32> = kqtc.frontend.sema.lambda_captures(u.s, n)
+    var env : int32 = -1
+    if caps.len() > 0 {
+        var env_type : uint32 = kqtc.codegen.expr.closure_env(u.typing, n, caps)
+        if not u.check_u1(n) {
+            return none
+        }
+        var arr_type : uint32 = kqtc.codegen.expr._env_array_type(u, n, env_type)
+        var et : int32 = kqtc.codegen.expr.temp_of(u, env_type, n)
+        kqtc.codegen.expr.zero_composite(u, et, env_type, n)
+        var i : int32 = 0
+        while i < caps.len() {
+            var mark : int32 = u.frame.top
+            var v : Val = kqtc.codegen.expr.variable(u, n, caps[i])
+            if not u.going() {
+                return none
+            }
+            var place : array<int64> = u.obj.types.table.tuple_element(env_type, i)
+            if place.len() == 0 {
+                u.stop(n, "captured variable without a place in the environment")
+                return none
+            }
+            var sv : Val = kqtc.codegen.expr.as_type(u, v, cast<uint32>(place[1]), n)
+            var index : uint32 = u.fb.field(env_type, "{i}", cast<uint32>(place[0]), cast<uint32>(place[1]))
+            _ = u.fb.set_field(et, index, sv.slot, true)
+            kqtc.codegen.expr.done(u, sv)
+            kqtc.codegen.expr.release(u, mark)
+            i = i + 1
+        }
+        env = kqtc.codegen.expr.temp(u, 1, n)
+        _ = u.fb.abc_k("NEWARR", env, u.fb.k_type(arr_type), 1, 0, false)
+        var zero : int32 = kqtc.codegen.expr.temp(u, 1, n)
+        _ = u.fb.asbx(cast<uint8>(u.op("LOADI")), zero, 0)
+        _ = u.fb.abc(cast<uint8>(u.op("SETI")), env, zero, et)
+        u.frame.free(zero, 1)
+    }
+    var out : Val = kqtc.codegen.expr._funcobj(u, name, env, n)
+    out.lang = want
+    return out
+}
+
+/# The language type the whole path `id` reads (its head, then each step); -1 when a step is not typed. #/
+export fn path_type(var u : kqtc.codegen.session.Session, id : int32) -> int32 {
+    var parts : array<int32> = kqtc.codegen.expr.parts_of(u, id)
+    if parts.len() == 0 {
+        return -1
+    }
+    var head : array<int32> = kqtc.codegen.expr._head_info(u, id, parts)
+    if head[0] < 0 {
+        return -1
+    }
+    var t : int32 = head[1]
+    var i : int32 = head[0]
+    while i < parts.len() {
+        t = kqtc.codegen.expr._step_type(u, parts[i], t)
+        if t < 0 {
+            return -1
+        }
+        i = i + 1
+    }
+    return t
+}
+
+/# The language type the parts of the path `id` before the call `call` give (a head, then its steps); -1 when a step is not typed. #/
+fn _path_type_before(var u : kqtc.codegen.session.Session, id : int32, call : int32) -> int32 {
+    var parts : array<int32> = kqtc.codegen.expr.parts_of(u, id)
+    var before : array<int32> = []
+    var k : int32 = 0
+    while k < parts.len() and parts[k] != call {
+        before.append(parts[k])
+        k = k + 1
+    }
+    if before.len() == 0 {
+        return -1
+    }
+    var head : array<int32> = kqtc.codegen.expr._head_info(u, id, before)
+    if head[0] < 0 {
+        return -1
+    }
+    var t : int32 = head[1]
+    var i : int32 = head[0]
+    while i < before.len() {
+        t = kqtc.codegen.expr._step_type(u, before[i], t)
+        if t < 0 {
+            return -1
+        }
+        i = i + 1
+    }
+    var tt : int32 = kqtc.frontend.sema.true_type(u.s, t)
+    if tt >= 0 and u.s.types.codes[tt] == kqtc.frontend.syntax.SYN_FUNCTION {
+        return tt
+    }
+    return -1
+}
+
+/# A call through a function value (`f(x)`, `self.action()`, `make_adder(5)(10)`): the funcobj read, its code called with the arguments, the environment last when it has one. #/
+fn _called_value(var u : kqtc.codegen.session.Session, id : int32, call : int32, want : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var ft : int32 = -1
+    if u.s.expr_fnvar.contains(id) {
+        ft = u.s.expr_fnvar[id]
+    } else {
+        // the analysis kept no function type on the path (`mk()(3)`, `ops[0](10)`): typed from its parts
+        ft = kqtc.codegen.expr._path_type_before(u, id, call)
+    }
+    if ft < 0 {
+        u.stop(id, "call through a value without a function type")
+        return none
+    }
+    // the value called: a variable (a local, a parameter), an attribute of `self`, or a field of what the parts before the call read (`self.action()`, `cfg.handler()`)
+    var ref : array<int32> = [id]
+    var before : array<int32> = kqtc.codegen.expr._receiver_parts(u, id, call, ref)
+    var named : int32 = u.s.tree.child(call, kqtc.frontend.ast.Role.FUNCTION)
+    var member_name : string = ""
+    if named >= 0 and u.s.tree.kinds[named] == kqtc.frontend.ast.NodeKind.NAME {
+        member_name = u.s.tree.texts[named]
+    } else if named >= 0 and u.s.tree.kinds[named] == kqtc.frontend.ast.NodeKind.IDENT {
+        var np : array<int32> = kqtc.frontend.sema.flat_parts(u.s, named)
+        if np.len() > 0 and kqtc.codegen.expr._is_name(u, np[np.len() - 1]) {
+            member_name = u.s.tree.texts[np[np.len() - 1]]
+        }
+    }
+    var fv : Val = none
+    if u.s.value_callee.contains(id) and kqtc.codegen.expr.attribute_of(u, u.s.value_callee[id]) < 0 {
+        // a variable, named alone or through its modules (`ops.op(1, 2)`): read where it lives
+        fv = kqtc.codegen.expr.variable(u, id, u.s.value_callee[id])
+    } else if before.len() == 0 and u.s.value_callee.contains(id) {
+        // an attribute named alone: a field of `self`
+        var me : Val = kqtc.codegen.expr.self_val(u, id)
+        if not u.going() {
+            return none
+        }
+        var lang0 : array<int32> = [-1]
+        fv = kqtc.codegen.expr._field_step(u, id, me, me.lang, u.s.name_of(u.s.value_callee[id]), lang0)
+    } else if before.len() > 0 and member_name.len() > 0 {
+        var seen : array<int32> = [-1]
+        var holder : Val = kqtc.codegen.expr._walk(u, ref[0], before, before.len(), seen)
+        if not u.going() {
+            return none
+        }
+        var lang1 : array<int32> = [-1]
+        fv = kqtc.codegen.expr._field_step(u, id, holder, seen[0], member_name, lang1)
+    } else if before.len() > 0 {
+        // the value called is what the parts before the call give (the call's function node is the `CHAINED` mark):
+        // an element (`ops[0](10)`, `grid[0][1](x)`, `t[0](t[1])`, `m["k"](5)`), a call (`mk()(3)`)
+        var seen2 : array<int32> = [-1]
+        fv = kqtc.codegen.expr._walk(u, ref[0], before, before.len(), seen2)
+    } else {
+        u.stop(id, "call through a value the analysis did not name")
+        return none
+    }
+    if not u.going() {
+        return none
+    }
+    return kqtc.codegen.expr._call_held(u, id, call, fv, ft)
+}
+
+/# The function value `fv`, of the function type `ft`, called with the arguments of `call`. #/
+fn _call_held(var u : kqtc.codegen.session.Session, id : int32, call : int32, fv : Val, ft : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var fo : uint32 = kqtc.codegen.vmtypes.funcobj(u.typing)
+    var held : Val = kqtc.codegen.expr.in_slot(u, fv, kqtc.codegen.session.VM_NONE, id)
+    if held.vm != fo {
+        u.stop(id, "call through a value that is not a function value")
+        return none
+    }
+    // the function value's payload slot stays reserved while its fields are read (`mk()(3)`: the call's window
+    // was given back to the result's tag slot, and `env` landed on the payload)
+    var need : int32 = held.slot + u.slots_of(fo)
+    if held.temp and u.frame.top < need {
+        _ = u.frame.alloc(need - u.frame.top)
+    }
+    var params : array<int32> = u.s.tree.children(call, kqtc.frontend.ast.Role.PARAMS)
+    if params.len() != u.s.types.counts[ft] - 1 {
+        u.stop(id, "call through a value with arguments left out")
+        return none
+    }
+    var returned : int32 = u.s.types.child(ft, 0)
+    var vm_returned : uint32 = kqtc.codegen.session.VM_NONE
+    if returned >= 0 {
+        // a generator function called through a value gives its generator object, as a direct call does
+        vm_returned = kqtc.codegen.expr.vm_of(u, returned, id)
+        if not u.going() {
+            return none
+        }
+    }
+    var env : int32 = kqtc.codegen.expr.temp(u, 1, id)
+    _ = u.fb.get_field(env, held.slot, kqtc.codegen.expr._funcobj_field(u, 0, id), true)
+    var code : int32 = kqtc.codegen.expr.temp(u, 1, id)
+    _ = u.fb.get_field(code, held.slot, kqtc.codegen.expr._funcobj_field(u, 1, id), true)
+    kqtc.codegen.expr.done(u, held)
+    var d : int32 = kqtc.codegen.expr.temp_of(u, vm_returned, id)
+    kqtc.codegen.expr.release(u, d + 1)
+    var i : int32 = 0
+    var last : int32 = d
+    while i < params.len() {
+        var pt : int32 = u.s.types.child(ft, i + 1)
+        var pvm : uint32 = kqtc.codegen.expr.vm_of(u, pt, id)
+        if not u.going() {
+            return none
+        }
+        var slot : int32 = kqtc.codegen.expr.temp_of(u, pvm, id)
+        var v : Val = kqtc.codegen.expr.compile(u, u.s.tree.child(params[i], kqtc.frontend.ast.Role.VALUE), pt)
+        if not u.going() {
+            return none
+        }
+        kqtc.codegen.expr.place(u, v, slot, pvm, id)
+        kqtc.codegen.expr.release(u, slot + u.slots_of(pvm))
+        last = slot + u.slots_of(pvm) - 1
+        i = i + 1
+    }
+    // with an environment: it is the last argument; without: the code alone
+    var plain : string = u.new_label("__fnval_plain")
+    var done_label : string = u.new_label("__fnval_done")
+    _ = u.fb.jump(cast<uint8>(u.op("JNIL")), env, plain)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), last + 1, env, 0)
+    u.fb.touch(last + 1)
+    _ = u.fb.call_ref(d, code)
+    _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, done_label)
+    u.fb.label(plain)
+    _ = u.fb.call_ref(d, code)
+    u.fb.label(done_label)
+    kqtc.codegen.expr.settle(u, d + u.slots_of(vm_returned))
+    var out : Val = kqtc.codegen.expr._slot_val(d, vm_returned, true)
+    out.lang = returned
+    if vm_returned == kqtc.codegen.session.VM_NONE {
+        out.vm = kqtc.codegen.session.VM_NONE
+    }
+    return out
+}
+
+/# The fields table entry of the field `name` (`state`, `next_fn`, `value`) of an iterator of the class `ivm` (a base iterator class, or a generator's state class that extends it). #/
+export fn iter_field(var u : kqtc.codegen.session.Session, ivm : uint32, name : string, at : int32) -> uint32 {
+    var place : array<int64> = u.obj.types.table.class_field(ivm, name)
+    if place.len() == 0 {
+        u.stop(at, "iterator without its field " + name)
+        return 0
+    }
+    return u.fb.field(ivm, name, cast<uint32>(place[0]), cast<uint32>(place[1]))
+}

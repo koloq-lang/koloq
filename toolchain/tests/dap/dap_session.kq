@@ -1,0 +1,753 @@
+/#
+Play a DAP session against a debug adapter (`kqvm-dbg --dap-server`) and check what it
+answers (the sessions of tests/dap, frozen, replayed one step at a time).
+
+The adapter is started as a client starts it -- a process whose standard input and output
+carry the protocol (DAP messages, each after a `Content-Length` header). The session is a
+JSON Lines file, one step a line:
+
+- `{"send": {"command": ..., "arguments": ...}, "expect": <response>}` writes the request
+  (its `seq` and `type` added) and compares the response that names it (`request_seq`);
+  `seq` and `request_seq` are not compared;
+- `{"expect_event": <event>}` takes the first event of that name -- one received already,
+  whatever came between, or the next -- and compares it;
+- `{"expect_output": {"category": ..., "text": ...}}` takes `output` events of that
+  category until their texts, put together, are `text` (an adapter may cut its output
+  anywhere);
+- `{"comment": "..."}` and blank lines are skipped.
+
+An adapter that listens (`kqvm-dbg --dap-listen`) is played with these steps too:
+
+- `{"adapter": [<argument>...]}`, anywhere in the session: the adapter's arguments, instead
+  of those of the command line;
+- `{"connect": "<path>"}` connects to its socket, tried until it answers: the requests go
+  over that connection from then on, numbered from 1;
+- `{"close": true}` closes that connection: the client leaves;
+- `{"second_client": {"connect": "<path>", "send": ..., "expect": ...}}` connects another
+  client, which sends one request, compares its response, and leaves;
+- `{"touch": "<path>"}` writes an empty file: how a session tells its program to end.
+- `{"until": {"send": ..., "contains": "<text>"}}` sends the request again, every 10 ms,
+  until its response holds the text, within the timeout: a state the program reaches on its
+  own (an actor asleep), awaited as a condition.
+
+Two messages are equal when they hold the same keys with equal values, the order of the
+keys aside; `"<any>"` matches any value, an object with the key `"<more>"` accepts keys
+it does not name, and `"<capture:NAME>"` matches any value and keeps it: a later `"$NAME"`
+in a request stands for it (a thread, a frame, a variables reference the adapter chose).
+`<NXDAP_WORK>` in a step stands for the directory the programs were compiled into. Events
+the session does not ask for are not checked. After the last step the adapter's input is
+closed: it must exit.
+
+Usage: dap_session [--timeout <ms>] [--update <out.jsonl>] <session.jsonl> <work dir> -- <adapter> [<argument>...]
+Prints `ok <session>`, or `FAIL <session> line <n>: <why>`; exit code 0 or 1.
+
+`--update <out.jsonl>` regenerates the session: every step is played to the end, and each
+expectation is
+written with what the adapter answered -- merged into the expected one, which keeps its
+`<any>`, `<capture:NAME>` and `<more>` (what the session generalised stays so), the work
+directory written back as `<NXDAP_WORK>`. The result is to be reviewed, not trusted.
+#/
+program dap_session
+
+import io
+import io.file
+import net
+import os
+import process
+import time
+import encoding.json
+
+/# The adapter, what it wrote that is not read yet, and the events read and not yet asked for.
+   Under `--dap-listen` the protocol goes over a connection to its socket (`conns`, the last one
+   the current), else over the adapter's standard input and output. #/
+class Adapter {
+    var child : process.Child
+    var conns : array<net.LocalStream, 0>
+    var pending : array<uint8, 0>
+    var events : array<encoding.json.JsonValue, 0>
+    var timeout_ms : int64
+    var seq : int64
+
+    fn init(child : process.Child, timeout_ms : int64) var {
+        self.child = child
+        self.conns = []
+        self.pending = []
+        self.events = []
+        self.timeout_ms = timeout_ms
+        self.seq = 0
+    }
+
+    /# Write `request` (seq and type added); its seq. #/
+    fn send(request : encoding.json.JsonValue) var -> int64 {
+        self.seq = self.seq + 1
+        var text : string = encoding.json.stringify(request)
+        // {"command": ...} -> {"seq": N, "type": "request", "command": ...}
+        var body : string = "{{\"seq\": {self.seq}, \"type\": \"request\", " + text.substring(1, text.len())
+        if text == "{{}}" {
+            body = "{{\"seq\": {self.seq}, \"type\": \"request\"}}"
+        }
+        var frame : string = "Content-Length: {body.encode_utf8().len()}\r\n\r\n" + body
+        if self.conns.len() > 0 {
+            _ = self.conns[self.conns.len() - 1].write(frame.encode_utf8())
+            return self.seq
+        }
+        var w : io.stream.Writer = self.child.stdin()
+        _ = w.write(frame)
+        w.flush()
+        return self.seq
+    }
+
+    /# Connect to the adapter's socket at `path`, as a client attaching: the current connection
+       from now on, numbered from 1 again. Tried until it answers or the timeout; "" once
+       connected, else why not. #/
+    fn connect(path : string) var -> string {
+        var started : time.Instant = time.monotonic()
+        while true {
+            try {
+                var conn : net.LocalStream = net.LocalStream.connect(path)
+                self.conns.append(conn)
+                self.pending = []
+                self.events = []
+                self.seq = 0
+                return ""
+            } catch (e : root.Exception) {
+                if time.monotonic().since(started).as_millis() > self.timeout_ms {
+                    return "cannot connect to " + path + ": " + e.what()
+                }
+                time.sleep(time.Duration.from_millis(20))
+            }
+        }
+        return ""
+    }
+
+    /# Close the current connection: the client leaves. #/
+    fn close_connection() var {
+        if self.conns.len() > 0 {
+            self.conns[self.conns.len() - 1].close()
+            self.conns.remove(self.conns.len() - 1)
+        }
+        self.pending = []
+    }
+
+    /# The next message the adapter writes; a JSON null when none came before the timeout or it closed its output. #/
+    fn receive() var -> encoding.json.JsonValue {
+        var started : time.Instant = time.monotonic()
+        while true {
+            var message : string = self._take_message()
+            if message.len() > 0 {
+                return encoding.json.parse(message)
+            }
+            var left : int64 = self.timeout_ms - time.monotonic().since(started).as_millis()
+            if left <= 0 {
+                return encoding.json.json_null()
+            }
+            if self.conns.len() > 0 {
+                var conn : net.LocalStream = self.conns[self.conns.len() - 1]
+                var data : array<uint8> = []
+                try {
+                    conn.socket().set_timeout(time.Duration.from_millis(left))
+                    data = conn.read(65536)
+                } catch (e : root.Exception) {
+                    return encoding.json.json_null()
+                }
+                if data.len() == 0 {
+                    return encoding.json.json_null()
+                }
+                self.pending.extend(data)
+                continue
+            }
+            if not self.child.stdout_ready(time.Duration.from_millis(left)) {
+                return encoding.json.json_null()
+            }
+            var chunk : string = self.child.stdout().read(65536)
+            if chunk.len() == 0 {
+                return encoding.json.json_null()
+            }
+            self.pending.extend(chunk.encode_utf8())
+        }
+        return encoding.json.json_null()
+    }
+
+    /# The response to the request `seq`; events read meanwhile are kept, other responses dropped. #/
+    fn response(seq : int64) var -> encoding.json.JsonValue {
+        while true {
+            var message : encoding.json.JsonValue = self.receive()
+            if message.is_null() {
+                return message
+            }
+            if _kind(message) == "response" {
+                if message.has("request_seq") and message.get("request_seq").as_int() == seq {
+                    return message
+                }
+            } else if _kind(message) == "event" {
+                self.events.append(message)
+            }
+        }
+        return encoding.json.json_null()
+    }
+
+    /# The first event `name`, kept ones first. #/
+    fn event(name : string) var -> encoding.json.JsonValue {
+        var i : int32 = 0
+        while i < self.events.len() {
+            if _event_name(self.events[i]) == name {
+                var kept : encoding.json.JsonValue = self.events[i]
+                self.events.remove(i)
+                return kept
+            }
+            i = i + 1
+        }
+        while true {
+            var message : encoding.json.JsonValue = self.receive()
+            if message.is_null() {
+                return message
+            }
+            if _kind(message) == "event" {
+                if _event_name(message) == name {
+                    return message
+                }
+                self.events.append(message)
+            }
+        }
+        return encoding.json.json_null()
+    }
+
+    /# Output events of `category` put together until they are `text` long: their text, or what came before the timeout. #/
+    fn output(category : string, text : string) var -> string {
+        var got : string = ""
+        while got.len() < text.len() {
+            var ev : encoding.json.JsonValue = self._next_output(category)
+            if ev.is_null() {
+                return got
+            }
+            got = got + ev.get("body").get("output").as_string()
+        }
+        return got
+    }
+
+    fn _next_output(category : string) var -> encoding.json.JsonValue {
+        var i : int32 = 0
+        while i < self.events.len() {
+            if _is_output(self.events[i], category) {
+                var kept : encoding.json.JsonValue = self.events[i]
+                self.events.remove(i)
+                return kept
+            }
+            i = i + 1
+        }
+        while true {
+            var message : encoding.json.JsonValue = self.receive()
+            if message.is_null() {
+                return message
+            }
+            if _kind(message) == "event" {
+                if _is_output(message, category) {
+                    return message
+                }
+                self.events.append(message)
+            }
+        }
+        return encoding.json.json_null()
+    }
+
+    /# A whole message from `pending` (its body), removed from it; "" when one is not all there yet. #/
+    fn _take_message() var -> string {
+        var end : int32 = _header_end(self.pending)
+        if end < 0 {
+            return ""
+        }
+        var length : int32 = _content_length(self.pending, end)
+        if length < 0 or self.pending.len() < end + length {
+            return ""
+        }
+        var body : array<uint8, 0> = []
+        var i : int32 = end
+        while i < end + length {
+            body.append(self.pending[i])
+            i = i + 1
+        }
+        var rest : array<uint8, 0> = []
+        while i < self.pending.len() {
+            rest.append(self.pending[i])
+            i = i + 1
+        }
+        self.pending = rest
+        return body.from_utf8()
+    }
+}
+
+fn _kind(message : encoding.json.JsonValue) -> string {
+    if message.has("type") {
+        return message.get("type").as_string()
+    }
+    return ""
+}
+
+fn _event_name(message : encoding.json.JsonValue) -> string {
+    if message.has("event") {
+        return message.get("event").as_string()
+    }
+    return ""
+}
+
+fn _is_output(message : encoding.json.JsonValue, category : string) -> bool {
+    if _event_name(message) != "output" or not message.has("body") {
+        return false
+    }
+    var body : encoding.json.JsonValue = message.get("body")
+    var cat : string = "console"
+    if body.has("category") {
+        cat = body.get("category").as_string()
+    }
+    return cat == category
+}
+
+/# The values captured so far (`<capture:NAME>`), by name. #/
+class Captures {
+    var names : array<string, 0>
+    var values : array<encoding.json.JsonValue, 0>
+
+    fn init() var {
+        self.names = []
+        self.values = []
+    }
+
+    fn put(name : string, value : encoding.json.JsonValue) var {
+        var i : int32 = 0
+        while i < self.names.len() {
+            if self.names[i] == name {
+                self.values[i] = value
+                return
+            }
+            i = i + 1
+        }
+        self.names.append(name)
+        self.values.append(value)
+    }
+
+    /# The value captured as `name`; a JSON null when there is none. #/
+    fn get(name : string) -> encoding.json.JsonValue {
+        var i : int32 = 0
+        while i < self.names.len() {
+            if self.names[i] == name {
+                return self.values[i]
+            }
+            i = i + 1
+        }
+        return encoding.json.json_null()
+    }
+}
+
+fn main() {
+    var argv : array<string, 0> = os.args()
+    var timeout_ms : int64 = 20000
+    var update : string = ""
+    var i : int32 = 1
+    if i + 1 < argv.len() and argv[i] == "--timeout" {
+        timeout_ms = cast<int64>(argv[i + 1])
+        i = i + 2
+    }
+    if i + 1 < argv.len() and argv[i] == "--update" {
+        update = argv[i + 1]
+        i = i + 2
+    }
+    if i + 3 >= argv.len() or argv[i + 2] != "--" {
+        io.eprintln("usage: dap_session [--timeout <ms>] <session.jsonl> <work dir> -- <adapter> [<argument>...]")
+        os.exit(2)
+    }
+    var session : string = argv[i]
+    var work : string = argv[i + 1]
+    var steps : string = ""
+    try {
+        steps = io.file.read_bytes(session).from_utf8()
+    } catch (e : root.Exception) {
+        io.println("FAIL " + session + " cannot be read: " + e.what())
+        os.exit(1)
+    }
+    // The programs' directory, as the session writes it and with its links resolved.
+    steps = steps.replace("<NXDAP_WORK>", work)
+    // The adapter, with its arguments: the command line's, or those of the session's
+    // `adapter` step (an adapter that listens, and the program it runs)
+    var command : process.Command = process.Command.create(argv[i + 3])
+    var own : encoding.json.JsonValue = encoding.json.json_null()
+    for var line in steps.split("\n") {
+        if line.contains("\"adapter\"") {
+            var step : encoding.json.JsonValue = encoding.json.parse(line)
+            if step.has("adapter") {
+                own = step.get("adapter")
+            }
+        }
+    }
+    if own.is_null() {
+        var k : int32 = i + 4
+        while k < argv.len() {
+            _ = command.arg(argv[k])
+            k = k + 1
+        }
+    } else {
+        var a : int32 = 0
+        while a < own.len() {
+            _ = command.arg(own.at(a).as_string())
+            a = a + 1
+        }
+    }
+    _ = command.stdin(process.Stdio.PIPE).stdout(process.Stdio.PIPE).stderr(process.Stdio.NULL)
+    var adapter : Adapter = Adapter(command.start(), timeout_ms)
+    var failure : string = ""
+    var written : array<string, 0> = []
+    try {
+        failure = play(adapter, steps, update.len() > 0, written)
+    } catch (e : root.Exception) {
+        failure = "error: " + e.what()
+    }
+    if update.len() > 0 {
+        var text : string = ""
+        for var w in written {
+            text = text + w.replace(work, "<NXDAP_WORK>") + "\n"
+        }
+        io.file.write_file(update, text)
+    }
+    if failure.len() == 0 {
+        adapter.child.stdin().close()
+        if not adapter.child.wait_timeout(time.Duration.from_millis(timeout_ms)) {
+            adapter.child.kill()
+            failure = "end: the adapter did not exit once its input was closed"
+        }
+    } else {
+        adapter.child.kill()
+    }
+    if failure.len() > 0 {
+        io.println("FAIL " + session + " " + failure)
+        os.exit(1)
+    }
+    io.println("ok " + session)
+}
+
+/# Play the steps of the session `steps` (its text) against `adapter`: "" when every step went as expected, else `line <n>: <why>`. #/
+fn play(var adapter : Adapter, steps : string, update : bool, var written : array<string, 0>) -> string {
+    var captures : Captures = Captures()
+    var n : int32 = 0
+    for var line in steps.split("\n") {
+        n = n + 1
+        if line.trim().len() == 0 {
+            continue
+        }
+        var step : encoding.json.JsonValue = encoding.json.parse(line)
+        if step.has("comment") or step.has("adapter") {
+            written.append(line)
+            continue
+        }
+        if step.has("connect") {
+            written.append(line)
+            var why_not : string = adapter.connect(step.get("connect").as_string())
+            if why_not.len() > 0 {
+                return "line {n}: " + why_not
+            }
+            continue
+        }
+        if step.has("close") {
+            written.append(line)
+            adapter.close_connection()
+            continue
+        }
+        if step.has("until") {
+            // a request sent again until its response holds `contains`, within the timeout: a
+            // state the program reaches on its own (an actor asleep) awaited as a condition
+            var spec_until : encoding.json.JsonValue = step.get("until")
+            var want_text : string = spec_until.get("contains").as_string()
+            var started_at : time.Instant = time.monotonic()
+            var met : bool = false
+            var last : string = ""
+            while not met and time.monotonic().since(started_at).as_millis() < adapter.timeout_ms {
+                var asked_again : encoding.json.JsonValue = substitute(spec_until.get("send"), captures)
+                var answered : encoding.json.JsonValue = adapter.response(adapter.send(asked_again))
+                last = encoding.json.stringify(answered)
+                met = last.contains(want_text)
+                if not met {
+                    time.sleep(time.Duration.from_millis(10))
+                }
+            }
+            written.append(line)
+            if not met {
+                return "line {n}: never answered with " + want_text + "\n  last " + last
+            }
+            continue
+        }
+        if step.has("touch") {
+            written.append(line)
+            io.file.write_file(step.get("touch").as_string(), "")
+            continue
+        }
+        if step.has("second_client") {
+            // another client connects while one is attached: one request, its answer, gone
+            var spec : encoding.json.JsonValue = step.get("second_client")
+            var other : Adapter = Adapter(adapter.child, adapter.timeout_ms)
+            var cannot : string = other.connect(spec.get("connect").as_string())
+            if cannot.len() > 0 {
+                return "line {n}: " + cannot
+            }
+            var asked : encoding.json.JsonValue = substitute(spec.get("send"), captures)
+            var reply : encoding.json.JsonValue = other.response(other.send(asked))
+            other.close_connection()
+            if reply.is_null() {
+                return "line {n}: no response to the second client"
+            }
+            if update {
+                var spec_out : encoding.json.JsonValue = encoding.json.json_object()
+                spec_out.set("connect", spec.get("connect"))
+                spec_out.set("send", spec.get("send"))
+                spec_out.set("expect", merged(spec.get("expect"), reply, "", captures))
+                var second : encoding.json.JsonValue = encoding.json.json_object()
+                second.set("second_client", spec_out)
+                written.append(encoding.json.stringify(second))
+                continue
+            }
+            var why_second : string = differs(spec.get("expect"), reply, "", captures)
+            if why_second.len() > 0 {
+                return "line {n}: " + why_second + "\n  got " + encoding.json.stringify(reply)
+            }
+            continue
+        }
+        if step.has("send") {
+            var request : encoding.json.JsonValue = substitute(step.get("send"), captures)
+            var seq : int64 = adapter.send(request)
+            if step.has("expect") {
+                var answer : encoding.json.JsonValue = adapter.response(seq)
+                if answer.is_null() {
+                    return "line {n}: no response to " + encoding.json.stringify(request.get("command"))
+                }
+                if update {
+                    var out : encoding.json.JsonValue = encoding.json.json_object()
+                    out.set("send", step.get("send"))
+                    out.set("expect", merged(step.get("expect"), answer, "", captures))
+                    written.append(encoding.json.stringify(out))
+                    continue
+                }
+                var why : string = differs(step.get("expect"), answer, "", captures)
+                if why.len() > 0 {
+                    return "line {n}: " + why + "\n  got " + encoding.json.stringify(answer)
+                }
+            } else if update {
+                written.append(line)
+            }
+        } else if step.has("expect_event") {
+            var expected : encoding.json.JsonValue = step.get("expect_event")
+            var got : encoding.json.JsonValue = adapter.event(expected.get("event").as_string())
+            if got.is_null() {
+                return "line {n}: no event " + expected.get("event").as_string()
+            }
+            if update {
+                var ev : encoding.json.JsonValue = encoding.json.json_object()
+                ev.set("expect_event", merged(expected, got, "", captures))
+                written.append(encoding.json.stringify(ev))
+                continue
+            }
+            var why : string = differs(expected, got, "", captures)
+            if why.len() > 0 {
+                return "line {n}: " + why + "\n  got " + encoding.json.stringify(got)
+            }
+        } else if step.has("expect_output") {
+            var spec : encoding.json.JsonValue = step.get("expect_output")
+            var want : string = spec.get("text").as_string()
+            var got_text : string = adapter.output(spec.get("category").as_string(), want)
+            if update {
+                var out_spec : encoding.json.JsonValue = encoding.json.json_object()
+                out_spec.set("category", spec.get("category"))
+                out_spec.set("text", encoding.json.json_string(got_text))
+                var step_out : encoding.json.JsonValue = encoding.json.json_object()
+                step_out.set("expect_output", out_spec)
+                written.append(encoding.json.stringify(step_out))
+                continue
+            }
+            if got_text != want {
+                return "line {n}: output " + spec.get("category").as_string() + ": expected " + encoding.json.stringify(spec.get("text")) + ", got \"" + got_text + "\""
+            }
+        } else {
+            return "line {n}: a step is `send`, `expect_event`, `expect_output`, `connect`, `close`, `second_client`, `touch`, `adapter` or `comment`"
+        }
+    }
+    return ""
+}
+
+/# `--update`: what `expected` becomes once the adapter answered `got` -- `got`, with the expected
+   `<any>` and `<capture:NAME>` kept (a capture recorded, as `differs` records it), an object
+   with `<more>` keeping only the keys it names; the transport's numbering left out. #/
+fn merged(expected : encoding.json.JsonValue, got : encoding.json.JsonValue, path : string, var captures : Captures) -> encoding.json.JsonValue {
+    if expected.is_string() and expected.as_string() == "<any>" {
+        return expected
+    }
+    if expected.is_string() and expected.as_string().starts_with("<capture:") {
+        var name : string = expected.as_string().substring(9, expected.as_string().len() - 1)
+        captures.put(name, got)
+        return expected
+    }
+    if expected.is_object() and got.is_object() {
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        if expected.has("<more>") {
+            for var key in expected.keys() {
+                if key != "<more>" and got.has(key) {
+                    out.set(key, merged(expected.get(key), got.get(key), path + "." + key, captures))
+                } else {
+                    out.set(key, expected.get(key))
+                }
+            }
+            return out
+        }
+        for var key in got.keys() {
+            if path.len() == 0 and (key == "seq" or key == "request_seq") {
+                continue
+            }
+            if expected.has(key) {
+                out.set(key, merged(expected.get(key), got.get(key), path + "." + key, captures))
+            } else {
+                out.set(key, got.get(key))
+            }
+        }
+        return out
+    }
+    if expected.is_array() and got.is_array() {
+        var arr : encoding.json.JsonValue = encoding.json.json_array()
+        var i : int32 = 0
+        while i < got.len() {
+            if i < expected.len() {
+                arr.push(merged(expected.at(i), got.at(i), path + "[{i}]", captures))
+            } else {
+                arr.push(got.at(i))
+            }
+            i = i + 1
+        }
+        return arr
+    }
+    return got
+}
+
+/# `value` with each string `"$NAME"` replaced by the value captured as NAME. #/
+fn substitute(value : encoding.json.JsonValue, captures : Captures) -> encoding.json.JsonValue {
+    if value.is_string() {
+        var s : string = value.as_string()
+        if s.starts_with("$") {
+            var found : encoding.json.JsonValue = captures.get(s.substring(1, s.len()))
+            if not found.is_null() {
+                return found
+            }
+        }
+        return value
+    }
+    var text : string = encoding.json.stringify(value)
+    if not text.contains("\"$") {
+        return value
+    }
+    if value.is_object() {
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        for var key in value.keys() {
+            out.set(key, substitute(value.get(key), captures))
+        }
+        return out
+    }
+    if value.is_array() {
+        var arr : encoding.json.JsonValue = encoding.json.json_array()
+        var i : int32 = 0
+        while i < value.len() {
+            arr.push(substitute(value.at(i), captures))
+            i = i + 1
+        }
+        return arr
+    }
+    return value
+}
+
+/# Where `got` differs from `expected` (`<any>` and `<capture:...>` matching anything), as a path and a reason; "" when they agree. #/
+fn differs(expected : encoding.json.JsonValue, got : encoding.json.JsonValue, path : string, var captures : Captures) -> string {
+    var at : string = path
+    if at.len() == 0 {
+        at = "$"
+    }
+    if expected.is_string() and expected.as_string() == "<any>" {
+        return ""
+    }
+    if expected.is_string() and expected.as_string().starts_with("<capture:") {
+        var name : string = expected.as_string().substring(9, expected.as_string().len() - 1)
+        captures.put(name, got)
+        return ""
+    }
+    if expected.is_number() and got.is_number() {
+        if expected.as_float() == got.as_float() {
+            return ""
+        }
+        return at + ": expected " + encoding.json.stringify(expected)
+    }
+    if expected.kind() != got.kind() {
+        return at + ": expected " + encoding.json.stringify(expected)
+    }
+    if expected.is_object() {
+        for var key in expected.keys() {
+            if key == "<more>" {
+                continue
+            }
+            if not got.has(key) {
+                return at + "." + key + ": missing"
+            }
+            var why : string = differs(expected.get(key), got.get(key), at + "." + key, captures)
+            if why.len() > 0 {
+                return why
+            }
+        }
+        for var key in got.keys() {
+            // A message's own numbering is the transport's, not the session's.
+            if path.len() == 0 and (key == "seq" or key == "request_seq") {
+                continue
+            }
+            if not expected.has(key) and not expected.has("<more>") {
+                return at + "." + key + ": not expected"
+            }
+        }
+        return ""
+    }
+    if expected.is_array() {
+        if expected.len() != got.len() {
+            return at + ": {got.len()} elements, expected {expected.len()}"
+        }
+        var i : int32 = 0
+        while i < expected.len() {
+            var why : string = differs(expected.at(i), got.at(i), at + "[{i}]", captures)
+            if why.len() > 0 {
+                return why
+            }
+            i = i + 1
+        }
+        return ""
+    }
+    if encoding.json.stringify(expected) != encoding.json.stringify(got) {
+        return at + ": expected " + encoding.json.stringify(expected)
+    }
+    return ""
+}
+
+/# The index just past the blank line that ends the headers at the start of `bytes`; -1 when it is not there yet. #/
+fn _header_end(bytes : array<uint8, 0>) -> int32 {
+    var i : int32 = 0
+    while i + 3 < bytes.len() {
+        if bytes[i] == 13 and bytes[i + 1] == 10 and bytes[i + 2] == 13 and bytes[i + 3] == 10 {
+            return i + 4
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# The value of the `Content-Length` header among the headers that end at `end`; -1 when there is none. #/
+fn _content_length(bytes : array<uint8, 0>, end : int32) -> int32 {
+    var head : array<uint8, 0> = []
+    var i : int32 = 0
+    while i < end {
+        head.append(bytes[i])
+        i = i + 1
+    }
+    for var line in head.from_utf8().split("\r\n") {
+        var colon : int32 = line.find(":")
+        if colon > 0 and line.substring(0, colon).trim().lower() == "content-length" {
+            return cast<int32>(line.substring(colon + 1, line.len()).trim())
+        }
+    }
+    return -1
+}

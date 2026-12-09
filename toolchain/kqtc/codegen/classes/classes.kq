@@ -1,0 +1,314 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The classes of a unit: the type of each (declared through
+`vmtypes`, whose type builder is the object's), the names of its methods and
+constructors (functions `Class@method_<signature>`, `Class@init_<signature>`),
+its static variables (globals `Class_name`), and `Class@__init_fields__`, the
+method that gives the attributes declared with a value their value, called by
+every constructor first.
+
+A class another object defines (an external one, `#extern` or a library's) is
+only typed: its methods are named where they are called.
+
+@since 1.0
+#/
+module kqtc.codegen.classes
+
+import kqtc.codegen.names
+import kqtc.codegen.session
+import kqtc.codegen.frame
+import kqtc.codegen.expr
+import kqtc.codegen.stmt
+import kqtc.codegen.function
+import kqtc.codegen.vmtypes
+import kqtc.format.object_relocation
+import kqtc.format.types
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+import kqtc.frontend.syntax
+
+/# Whether the class `c` is defined by another object: its type is named, its code is not here. #/
+fn _external(var u : kqtc.codegen.session.Session, c : int32) -> bool {
+    return u.typing.is_external(c) or u.s.tree.extra_text(c, kqtc.frontend.ast.Attr.EXTERNAL_KEY).len() > 0
+}
+
+/# The members of the class `c` that are functions: its methods, operators and constructors -- not a generic method, whose instances are functions of their own. #/
+export fn methods(var u : kqtc.codegen.session.Session, c : int32) -> array<int32> {
+    var out : array<int32> = []
+    var block : int32 = u.s.tree.child(c, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return out
+    }
+    for var member in u.s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var def : int32 = u.s.tree.child(member, kqtc.frontend.ast.Role.DECLARATIONS)
+        if def < 0 {
+            continue
+        }
+        var kind : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[def]
+        if kind == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+            out.append(def)
+        } else if (kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or kind == kqtc.frontend.ast.NodeKind.OPERATOR_DECL) and not kqtc.codegen.vmtypes.is_generic(u.typing, def) {
+            out.append(def)
+        }
+    }
+    return out
+}
+
+/# The attributes of the class `c` declared with a value (not the static ones). #/
+fn _valued(var u : kqtc.codegen.session.Session, c : int32) -> array<int32> {
+    var out : array<int32> = []
+    var block : int32 = u.s.tree.child(c, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return out
+    }
+    for var member in u.s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var def : int32 = u.s.tree.child(member, kqtc.frontend.ast.Role.DECLARATIONS)
+        if def < 0 or u.s.tree.kinds[def] != kqtc.frontend.ast.NodeKind.VAR_DECL or u.s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC) or u.s.tree.flag(member, kqtc.frontend.ast.Attr.TRANSIENT) {
+            continue
+        }
+        if u.s.tree.child(def, kqtc.frontend.ast.Role.VALUE) >= 0 {
+            out.append(def)
+        }
+    }
+    return out
+}
+
+/#
+The `transient` attributes of the class `c` declared with a value: given by
+`Class@__init_transient__`, which the constructor calls once its body has run and the VM
+once a copy is rebuilt (`clone`, `mov`, a read by `serialize`).
+#/
+fn _transient_valued(var u : kqtc.codegen.session.Session, c : int32) -> array<int32> {
+    var out : array<int32> = []
+    var block : int32 = u.s.tree.child(c, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return out
+    }
+    for var member in u.s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var def : int32 = u.s.tree.child(member, kqtc.frontend.ast.Role.DECLARATIONS)
+        if def >= 0 and u.s.tree.kinds[def] == kqtc.frontend.ast.NodeKind.VAR_DECL and u.s.tree.flag(member, kqtc.frontend.ast.Attr.TRANSIENT) and u.s.tree.child(def, kqtc.frontend.ast.Role.VALUE) >= 0 {
+            out.append(def)
+        }
+    }
+    return out
+}
+
+/# The name of the global a static variable `def` of the class `c` is kept in. #/
+export fn static_name(var u : kqtc.codegen.session.Session, c : int32, def : int32) -> string {
+    return u.name_of(c) + "_" + u.s.name_of(def)
+}
+
+/# Declare the class `c`: its type, the names of its functions, its static variables. #/
+export fn declare(var u : kqtc.codegen.session.Session, c : int32) {
+    if not u.going() or kqtc.codegen.vmtypes.is_generic(u.typing, c) {
+        return
+    }
+    var external : bool = kqtc.codegen.classes._external(u, c)
+    var class_id : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, c)
+    if not u.check_u1(c) or external {
+        return
+    }
+    if kqtc.frontend.sema.is_exclusive(u.s, c) {
+        // marked in the object's type table: the linker lists the class in the RTTI block XCLS
+        var t : kqtc.format.types.TypeDef = u.typing.types.get(class_id)
+        if not t.class_modifiers.contains(kqtc.format.types.CLASS_EXCLUSIVE) {
+            t.class_modifiers.append(kqtc.format.types.CLASS_EXCLUSIVE)
+        }
+    }
+    if u.s.tree.flag(c, kqtc.frontend.ast.Attr.ACTOR) and (kqtc.codegen.classes._valued(u, c).len() > 0 or kqtc.codegen.classes._valued_parents(u, c).len() > 1) {
+        // the engine posts `__init_fields__` to a new actor as its first lifecycle message: found by name in its vtable
+        u.typing.types.add_class_method(class_id, "__init_fields__", [kqtc.codegen.vmtypes.MODIFIER_PRIVATE, kqtc.codegen.vmtypes.MODIFIER_VIRTUAL], [kqtc.codegen.session.VM_ADDRESS], kqtc.codegen.session.VM_NONE)
+    }
+    var block : int32 = u.s.tree.child(c, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return
+    }
+    for var member in u.s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var def : int32 = u.s.tree.child(member, kqtc.frontend.ast.Role.DECLARATIONS)
+        if def < 0 or u.s.tree.kinds[def] != kqtc.frontend.ast.NodeKind.VAR_DECL or not u.s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC) {
+            continue
+        }
+        // its value stored by the unit's `__init__`, as a module's variable's
+        kqtc.codegen.expr.declare_static(u, c, def)
+        if not u.going() {
+            return
+        }
+    }
+    for var def in kqtc.codegen.classes.methods(u, c) {
+        u.own[u.name_of(def)] = true
+    }
+    if kqtc.codegen.classes._valued(u, c).len() > 0 or kqtc.codegen.classes._actor_fusion(u, c) {
+        u.own[u.name_of(c) + "@__init_fields__"] = true
+    }
+    if kqtc.codegen.classes._transient_valued(u, c).len() > 0 {
+        // the VM finds it by name among the class's methods, to call it once a copy is rebuilt
+        u.typing.types.add_class_method(class_id, "__init_transient__", [kqtc.codegen.vmtypes.MODIFIER_PRIVATE], [kqtc.codegen.session.VM_ADDRESS], kqtc.codegen.session.VM_NONE)
+        u.own[u.name_of(c) + "@__init_transient__"] = true
+    }
+}
+
+/# The parents of the class `c` (class-like declarations) whose own attributes have a value to be given. #/
+fn _valued_parents(var u : kqtc.codegen.session.Session, c : int32) -> array<int32> {
+    var out : array<int32> = []
+    if not u.s.class_extends.contains(c) {
+        return out
+    }
+    for var p in u.s.class_extends[c] {
+        if p >= 0 and kqtc.codegen.classes._valued(u, p).len() > 0 {
+            out.append(p)
+        }
+    }
+    return out
+}
+
+/# An actor class with several parents whose attributes have values: its own `__init_fields__` gives them all
+   (the engine runs the one its virtual table names, the first parent's otherwise -- the second's never ran). #/
+fn _actor_fusion(var u : kqtc.codegen.session.Session, c : int32) -> bool {
+    return u.s.tree.flag(c, kqtc.frontend.ast.Attr.ACTOR) and kqtc.codegen.classes._valued_parents(u, c).len() > 1
+}
+
+/# Generate the code of the class `c`: `__init_fields__`, then its methods and constructors. #/
+export fn convert(var u : kqtc.codegen.session.Session, c : int32) {
+    if not u.going() or kqtc.codegen.vmtypes.is_generic(u.typing, c) or kqtc.codegen.classes._external(u, c) {
+        return
+    }
+    var given : array<int32> = kqtc.codegen.classes._valued(u, c)
+    if given.len() > 0 or kqtc.codegen.classes._actor_fusion(u, c) {
+        kqtc.codegen.classes._init_fields(u, c, given)
+        if not u.going() {
+            return
+        }
+        // a symbol of the object, the class exported or not (an importer's generic instance may build one)
+        u.obj.export_function(u.name_of(c) + "@__init_fields__")
+    }
+    var transient : array<int32> = kqtc.codegen.classes._transient_valued(u, c)
+    if transient.len() > 0 {
+        kqtc.codegen.classes._init_fields_named(u, c, transient, u.name_of(c) + "@__init_transient__", false)
+        if not u.going() {
+            return
+        }
+        u.obj.export_function(u.name_of(c) + "@__init_transient__")
+    }
+    if u.s.instance_of.contains(c) {
+        kqtc.codegen.classes._template_marker(u, c)
+        if not u.going() {
+            return
+        }
+    }
+    var interface : bool = kqtc.frontend.sema.is_interface(u.s, c)
+    for var def in kqtc.codegen.classes.methods(u, c) {
+        if interface and u.s.tree.child(def, kqtc.frontend.ast.Role.BLOCK) < 0 {
+            // an interface's method has no function: a call through the interface runs the
+            // class's, and its entry in the type names no function
+            continue
+        }
+        var name : string = u.name_of(def)
+        kqtc.codegen.function.convert(u, def, name, [], false)
+        if not u.going() {
+            return
+        }
+        if u.obj.has_function(name) {
+            u.obj.export_function(name)
+        }
+        if u.s.handled.contains(def) {
+            // the object's block RCVR, which the linker relocates into the RTTI's
+            var class_id : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, c)
+            for var sig in u.s.handled[def] {
+                var declaring : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, kqtc.frontend.sema.signal_owner(u.s, sig))
+                u.obj.receivers.append(kqtc.format.object_relocation.ObjReceiver(class_id, name, declaring, u.s.name_of(sig)))
+            }
+        }
+    }
+}
+
+/#
+`Instance@__template_s<key>`, for an instance of a generic class: a function nothing
+calls, whose name carries the key of the generic's shape (`generic_shape_text`: its
+type parameters, parents, members and their types, without the bodies). Every unit that
+makes the instance exports its own; the linker and the VM, which keep one definition of an
+instance, compare them and refuse two made from generics of two shapes. Two versions that
+differ in a body only make one shape. It is no method of the class: the type does not list
+it.
+#/
+fn _template_marker(var u : kqtc.codegen.session.Session, c : int32) {
+    var name : string = u.name_of(c) + "@__template_" + u.typing.names.hashes.key(kqtc.codegen.names.generic_shape_text(u.s, u.s.instance_of[c]))
+    if u.obj.has_function(name) {
+        return
+    }
+    u.enter(c, name)
+    u.frame = kqtc.codegen.frame.Frame(u.fb.first_local_slot())
+    u.fb.return_type = kqtc.codegen.session.VM_NONE
+    _ = u.fb.abc(cast<uint8>(u.op("RET0")), 0, 0, 0)
+    u.leave()
+    u.obj.export_function(name)
+}
+
+/# `Class@__init_fields__(self)`: each attribute declared with a value given it. #/
+fn _init_fields(var u : kqtc.codegen.session.Session, c : int32, given : array<int32>) {
+    kqtc.codegen.classes._init_fields_named(u, c, given, u.name_of(c) + "@__init_fields__", true)
+}
+
+/#
+The function `name(self)` that gives each attribute of `given` its declared value:
+`Class@__init_fields__` (`fields`, with the parents of an actor class's fusion) or
+`Class@__init_transient__`.
+#/
+fn _init_fields_named(var u : kqtc.codegen.session.Session, c : int32, given : array<int32>, name : string, fields : bool) {
+    var class_id : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, c)
+    if not u.check_u1(c) {
+        return
+    }
+    u.enter(c, name)
+    u.method_class = c
+    u.s.body_class = c
+    u.self_slot = cast<int32>(u.fb.param("self", class_id, 1))
+    u.frame = kqtc.codegen.frame.Frame(u.fb.first_local_slot())
+    u.fb.return_type = kqtc.codegen.session.VM_NONE
+    if fields and kqtc.codegen.classes._actor_fusion(u, c) {
+        // each parent's attributes first, on its part (a later parent's: the view `cast` gives)
+        var parents : array<int32> = u.s.class_extends[c]
+        var pi : int32 = 0
+        while pi < parents.len() {
+            var p : int32 = parents[pi]
+            pi = pi + 1
+            if p < 0 or kqtc.codegen.classes._valued(u, p).len() == 0 {
+                continue
+            }
+            var pname : string = u.name_of(p) + "@__init_fields__"
+            if not u.own.contains(pname) {
+                u.external_function(pname)
+            }
+            var d : int32 = kqtc.codegen.expr.temp(u, 2, c)
+            _ = u.fb.abc(cast<uint8>(u.op("MOVE")), d + 1, u.self_slot, 0)
+            if pi > 1 {
+                // a later parent: its part (model B)
+                var pid : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, p)
+                if not u.check_u1(c) {
+                    return
+                }
+                _ = u.fb.abx(cast<uint8>(u.op("CAST")), d + 1, cast<uint32>(u.fb.k_type(pid)))
+            }
+            _ = u.fb.call(d, pname, 1)
+            kqtc.codegen.expr.release(u, d)
+        }
+    }
+    for var def in given {
+        var mark : int32 = u.frame.top
+        var declared : int32 = u.s.type_in(u.s.decl_type, def)
+        var v : kqtc.codegen.expr.Val = kqtc.codegen.expr.compile(u, u.s.tree.child(def, kqtc.frontend.ast.Role.VALUE), declared)
+        if not u.going() {
+            return
+        }
+        kqtc.codegen.expr.store_field(u, u.self_slot, class_id, u.s.name_of(def), v, declared, def)
+        if not u.going() {
+            return
+        }
+        kqtc.codegen.expr.release(u, mark)
+    }
+    _ = u.fb.abc(cast<uint8>(u.op("RET0")), 0, 0, 0)
+    u.leave()
+    u.self_slot = -1
+    u.method_class = -1
+    u.s.body_class = -1
+}

@@ -1,0 +1,412 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-mcp — the language guide and specification: koloq_search_guide (2.21), and
+// where the guide explains a diagnostic's code (3.2 rule 5)
+// ===========================================================================
+//
+// They are read from the development kit's Markdown archive,
+// $KOLOQ_STD_DOC/koloq-doc-md.zip (`koloq-doc markdown`, master plan K6), entry by
+// entry with compress.ZipReader, nothing extracted. The archive is optional:
+// without it the tool says it is not installed (2.21 rule 2).
+
+program kqmcp
+
+import io
+import fs
+import time
+import compress
+import encoding.json
+import ai
+import ai.schema
+
+/# The archive's name in KOLOQ_STD_DOC (5.2). #/
+const ARCHIVE_NAME : string = "koloq-doc-md.zip"
+/# A section's text in a result is cut after this many characters (2.21). #/
+const SECTION_MAX_CHARS : int32 = 8192
+/# The appendix that explains every diagnostic code. #/
+const CODES_FILE : string = "lang/guide/appendix-i-error-codes.md"
+
+/#
+A section (2.21 rule 4): a heading and its text down to the next heading of the same or
+a higher level — lines `start` to `end` of its file. Its words are matched against its
+own text only (down to the next heading of any level, `own_end`), so that a chapter does
+not match every word of its sections; its whole text is assembled when it is returned.
+#/
+class Section {
+    var file_index : int32
+    var file : string
+    var heading : string
+    var level : int32
+    var anchor : string
+    var start : int32
+    var end : int32
+    var own_lower : string
+    var heading_words : array<string>
+    var size : int32
+
+    fn init(file_index : int32, file : string, heading : string, level : int32, start : int32, end : int32, own_lower : string, size : int32) var {
+        self.file_index = file_index
+        self.file = file
+        self.heading = heading
+        self.level = level
+        self.anchor = anchor_of(heading)
+        self.start = start
+        self.end = end
+        self.own_lower = own_lower
+        self.heading_words = words_of(heading)
+        self.size = size
+    }
+}
+
+/# The anchor GitHub gives a heading: lower case, a space a `-`, the other punctuation dropped. #/
+fn anchor_of(heading : string) -> string {
+    var out : string = ""
+    for var ch in heading.chars() {
+        var code : int32 = cast<int32>(ch)
+        var c : string = cast<string>(ch)
+        if (c >= "a" and c <= "z") or (c >= "0" and c <= "9") or c == "-" or c == "_" {
+            out = out + c
+        } else if c >= "A" and c <= "Z" {
+            out = out + c.lower()
+        } else if c == " " {
+            out = out + "-"
+        } else if code > 127 and not (code >= 0x2000 and code <= 0x206F) {
+            out = out + c
+        }
+    }
+    return out
+}
+
+/# The heading level of `line` (`## x` is 2), 0 when it is not a heading. #/
+fn heading_level(line : string) -> int32 {
+    var n : int32 = 0
+    while n < line.len() and line.substring(n, n + 1) == "#" {
+        n = n + 1
+    }
+    if n == 0 or n > 6 or n >= line.len() or line.substring(n, n + 1) != " " {
+        return 0
+    }
+    return n
+}
+
+
+/# The lines `start` to `end` of `lines`, joined. #/
+fn join_lines(lines : array<string>, start : int32, end : int32, sep : string) -> string {
+    var part : array<string> = []
+    var l : int32 = start
+    while l < end {
+        part.append(lines[l])
+        l = l + 1
+    }
+    return part.join(sep)
+}
+
+/# The guide and the specification, from the archive, reloaded when the archive changes (2.21 rule 3). #/
+class GuideIndex {
+    var archive : string
+    var files : array<array<string>>
+    var sections : array<Section>
+    var loaded_stamp : int64
+    var readable : bool
+    var parsed : bool
+    var problem : string
+
+    fn init(archive : string) var {
+        self.archive = archive
+        self.files = []
+        self.sections = []
+        self.loaded_stamp = -1
+        self.readable = false
+        self.parsed = false
+        self.problem = ""
+    }
+
+    /# The archive's modification time, -1 when there is no archive. #/
+    fn stamp() -> int64 {
+        if not fs.is_file(self.archive) {
+            return -1
+        }
+        try {
+            return fs.metadata(self.archive).modified.since_epoch().as_nanos()
+        } catch (e : root.Exception) {
+            return -1
+        }
+        return -1
+    }
+
+    /# Look at the archive again when it was installed, replaced or removed since the last look: whether it opens as a zip. #/
+    fn refresh() var {
+        var now : int64 = self.stamp()
+        if now == self.loaded_stamp {
+            return
+        }
+        self.loaded_stamp = now
+        self.files = []
+        self.sections = []
+        self.readable = false
+        self.parsed = false
+        self.problem = ""
+        if now < 0 {
+            return
+        }
+        try {
+            var any : bool = false
+            using (zr = compress.ZipReader.open(self.archive)) {
+                for var e in zr.entries() {
+                    if e.name.ends_with(".md") {
+                        any = true
+                        break
+                    }
+                }
+            }
+            self.readable = any
+            if not any {
+                self.problem = "no Markdown entry"
+            }
+        } catch (e : root.Exception) {
+            self.problem = e.message
+        }
+        if not self.readable {
+            // an archive that cannot be read is treated as absent (2.21 rule 2)
+            io.eprintln("koloq-mcp: " + self.archive + " cannot be read, treated as absent: " + self.problem)
+        }
+    }
+
+    /# Build the sections, once per version of the archive. #/
+    fn parse() var {
+        self.refresh()
+        if self.parsed or not self.readable {
+            return
+        }
+        self.parsed = true
+        try {
+            using (zr = compress.ZipReader.open(self.archive)) {
+                for var e in zr.entries() {
+                    if e.is_dir or not e.name.ends_with(".md") {
+                        continue
+                    }
+                    if not (e.name.starts_with("lang/guide/") or e.name.starts_with("lang/spec/")) {
+                        continue
+                    }
+                    var text : string = zr.read(e.name).from_utf8()
+                    self.add_file(e.name, text)
+                }
+            }
+        } catch (e : root.Exception) {
+            self.files = []
+            self.sections = []
+            self.readable = false
+            self.problem = e.message
+            io.eprintln("koloq-mcp: " + self.archive + " cannot be read, treated as absent: " + e.message)
+        }
+    }
+
+    /# The sections of the Markdown `text` of the entry `file`; fenced code is not read for headings. #/
+    fn add_file(file : string, text : string) var {
+        var lines : array<string> = text.split("\n")
+        // line by line: string.lower() costs the square of its length (the VM's str_lowercase)
+        var lower : array<string> = []
+        for var line in lines {
+            lower.append(line.lower())
+        }
+        var index : int32 = self.files.len()
+        self.files.append(lines)
+        var starts : array<int32> = []
+        var levels : array<int32> = []
+        var in_fence : bool = false
+        var i : int32 = 0
+        while i < lines.len() {
+            var t : string = lines[i].trim()
+            if t.starts_with("```") or t.starts_with("~~~") {
+                in_fence = not in_fence
+            } else if not in_fence {
+                var level : int32 = heading_level(lines[i])
+                if level > 0 {
+                    starts.append(i)
+                    levels.append(level)
+                }
+            }
+            i = i + 1
+        }
+        var k : int32 = 0
+        while k < starts.len() {
+            var end : int32 = lines.len()
+            var own_end : int32 = lines.len()
+            if k + 1 < starts.len() {
+                own_end = starts[k + 1]
+            }
+            var j : int32 = k + 1
+            while j < starts.len() {
+                if levels[j] <= levels[k] {
+                    end = starts[j]
+                    break
+                }
+                j = j + 1
+            }
+            var size : int32 = 0
+            var l : int32 = starts[k]
+            while l < end {
+                size = size + lines[l].len() + 1
+                l = l + 1
+            }
+            var heading : string = lines[starts[k]].substring(levels[k] + 1, lines[starts[k]].len()).trim()
+            self.sections.append(Section(index, file, heading, levels[k], starts[k], end, join_lines(lower, starts[k], own_end, "\n"), size))
+            k = k + 1
+        }
+    }
+
+    /# The whole text of `s`, as the file has it. #/
+    fn text_of(s : Section) -> string {
+        return join_lines(self.files[s.file_index], s.start, s.end, "\n").trim()
+    }
+
+    /# Whether the archive is there and readable. #/
+    fn available() var -> bool {
+        self.refresh()
+        return self.readable
+    }
+
+    /# Where the guide explains `code` (3.2 rule 5): `<file>#<anchor>`, "" when it has no entry. #/
+    fn code_entry(code : string) var -> string {
+        if code == "" {
+            return ""
+        }
+        self.parse()
+        for var s in self.sections {
+            if s.file == CODES_FILE and (s.heading == code or s.heading.starts_with(code + " ")) {
+                return s.file + "#" + s.anchor
+            }
+        }
+        return ""
+    }
+
+    /# The file of the guide's chapter about `mod_name` (2.5 rule 6): its title is `NN. \`mod_name\``; "" when none. #/
+    fn module_chapter(mod_name : string) var -> string {
+        self.parse()
+        var title_end : string = ". `" + mod_name + "`"
+        for var s in self.sections {
+            if s.level == 1 and s.file.starts_with("lang/guide/") and s.heading.ends_with(title_end) {
+                return s.file.substring(11, s.file.len())
+            }
+        }
+        return ""
+    }
+}
+
+/# Whether `w` is a diagnostic code (`KQC-E264`), as a query (2.21 rule 6). #/
+fn is_code(q : string) -> bool {
+    var t : string = q.trim().upper()
+    return t.starts_with("KQC-") and t.len() >= 8 and not t.contains(" ")
+}
+
+/# A guide section before a specification one, then the shorter first (2.21 rule 5). #/
+fn section_rank(s : Section) -> string {
+    var source : string = "1"
+    if s.file.starts_with("lang/guide/") {
+        source = "0"
+    }
+    var size : string = s.size.to_string().pad_left(9, '0')
+    return source + size + s.file + "#" + s.anchor
+}
+
+class SearchGuideTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_search_guide", "Find sections of the Koloq guide and specification from words in English (reserved words, string interpolation braces, default parameter value, var parameter string), or the explanation of a diagnostic code (KQC-E264).",
+            ai.schema.object()
+                .field("query", ai.schema.text("Words, in English, or a diagnostic code."))
+                .optional("source", ai.schema.enumeration(["guide", "spec", "all"], "Where to search (default all)."))
+                .optional("limit", ai.schema.integer("The most sections, from 1 to 20 (default 5).")))
+        // it reads, and changes nothing: no confirmation asked for it
+        self.set_hints(true, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var g : GuideIndex = self.ctx.guide
+        if not g.available() {
+            throw CallError("the language guide is not installed: install the development kit's Markdown documentation ($KOLOQ_STD_DOC/" + ARCHIVE_NAME + "); meanwhile, koloq_doc and koloq_search_stdlib cover the standard library")
+        }
+        g.parse()
+        var limit : int64 = arg_int(args, "limit", 5)
+        if limit < 1 or limit > 20 {
+            throw CallError("limit is from 1 to 20")
+        }
+        var source : string = arg_string(args, "source", "all")
+        var raw : string = arg_string(args, "query", "")
+        var hits : array<Hit> = []
+        var i : int32 = 0
+        if is_code(raw) {
+            var code : string = raw.trim().upper()
+            while i < g.sections.len() {
+                var s : Section = g.sections[i]
+                if in_source(s, source) {
+                    if s.file == CODES_FILE and (s.heading == code or s.heading.starts_with(code + " ")) {
+                        hits.append(Hit(i, 2, 1, true, ""))
+                    } else if s.own_lower.contains(code.lower()) and s.level >= 2 {
+                        hits.append(Hit(i, 1, 0, false, section_rank(s)))
+                    }
+                }
+                i = i + 1
+            }
+        } else {
+            var query : array<string> = words_of(raw)
+            while i < g.sections.len() and query.len() > 0 {
+                var s : Section = g.sections[i]
+                if in_source(s, source) {
+                    var matched : int32 = 0
+                    var in_heading : int32 = 0
+                    for var w in query {
+                        var h : bool = false
+                        for var p in s.heading_words {
+                            if word_matches(w, p) {
+                                h = true
+                                break
+                            }
+                        }
+                        if h {
+                            matched = matched + 1
+                            in_heading = in_heading + 1
+                        } else if s.own_lower.contains(w) {
+                            matched = matched + 1
+                        }
+                    }
+                    if matched > 0 {
+                        hits.append(Hit(i, matched, in_heading, false, section_rank(s)))
+                    }
+                }
+                i = i + 1
+            }
+        }
+        var results : encoding.json.JsonValue = encoding.json.json_array()
+        for var h in sort_hits_top(hits, cast<int32>(limit)) {
+            var s : Section = g.sections[h.index]
+            var j : encoding.json.JsonValue = encoding.json.json_object()
+            j.set("file", encoding.json.json_string(s.file))
+            j.set("heading", encoding.json.json_string(s.heading))
+            j.set("anchor", encoding.json.json_string(s.anchor))
+            var text : string = g.text_of(s)
+            var truncated : bool = false
+            if text.len() > SECTION_MAX_CHARS {
+                text = text.substring(0, SECTION_MAX_CHARS)
+                truncated = true
+            }
+            j.set("text", encoding.json.json_string(text))
+            j.set("truncated", encoding.json.json_bool(truncated))
+            results.push(j)
+        }
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        out.set("results", results)
+        return out
+    }
+}
+
+/# Whether `s` is in the part `source` asks for. #/
+fn in_source(s : Section, source : string) -> bool {
+    if source == "guide" {
+        return s.file.starts_with("lang/guide/")
+    }
+    if source == "spec" {
+        return s.file.starts_with("lang/spec/")
+    }
+    return true
+}

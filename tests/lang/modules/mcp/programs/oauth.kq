@@ -1,0 +1,262 @@
+/*
+Test for mcp with OAuth: this program started again as `serve` runs a small
+authorization server (metadata, authorization with PKCE and `iss`, tokens signed
+with a fixed Ed25519 key, audience the resource asked) and an mcp.Server bound
+with a TokenVerifier: every request needs `files:read`, the tool `write` needs
+`files:write`. The test, as a client: a request without a token refused 401;
+discover_auth (the challenge, the resource metadata, the issuer's metadata, the
+scopes of the challenge); authorize in the "browser" (an actor that follows the
+redirections); a tool reading the grant of its call; the tool that needs more
+scopes, signed in again for both and called again; a token that is not one
+refused 401.
+*/
+
+program test_mcp_oauth
+
+import io
+import os
+import process
+import crypto
+import crypto.jwt
+import ai
+import ai.schema
+import encoding.json
+import encoding.codecs
+import net
+import net.http
+import net.url
+import net.oauth
+import mcp
+
+// ---------------------------------------------------------------------------
+// The server side
+// ---------------------------------------------------------------------------
+
+var issuer : string = ""
+
+fn signing_key() -> crypto.jwt.Jwk {
+    var seed : string = "the test issuer's key, 32 bytes."
+    return crypto.jwt.Jwk.from_ed25519(seed.bytes(), "k1")
+}
+
+fn json_response(status : int32, doc : encoding.json.JsonValue) -> net.http.Response {
+    var resp : net.http.Response = net.http.Response(status)
+    resp.headers().set("Content-Type", "application/json")
+    resp.set_body(encoding.json.stringify(doc).bytes())
+    return resp
+}
+
+fn as_metadata(req : net.http.Request) -> net.http.Response {
+    var doc : encoding.json.JsonValue = encoding.json.json_object()
+    doc.set("issuer", encoding.json.json_string(issuer))
+    doc.set("authorization_endpoint", encoding.json.json_string(issuer + "/authorize"))
+    doc.set("token_endpoint", encoding.json.json_string(issuer + "/token"))
+    var methods : encoding.json.JsonValue = encoding.json.json_array()
+    methods.push(encoding.json.json_string("S256"))
+    doc.set("code_challenge_methods_supported", methods)
+    doc.set("authorization_response_iss_parameter_supported", encoding.json.json_bool(true))
+    return json_response(200, doc)
+}
+
+// The user signs in at once; the code carries what the exchange checks.
+fn as_authorize(req : net.http.Request) -> net.http.Response {
+    var q : net.url.Query = req.url().query()
+    var carried : string = q.query_param("code_challenge") + "\n" + q.query_param("redirect_uri") + "\n" +
+        q.query_param("scope") + "\n" + q.query_param("resource")
+    var resp : net.http.Response = net.http.Response(302)
+    resp.headers().set("Location", q.query_param("redirect_uri") + "?state=" + net.url.encode_component(q.query_param("state")) +
+        "&iss=" + net.url.encode_component(issuer) + "&code=" + encoding.codecs.base64_encode_url(carried.bytes(), false))
+    return resp
+}
+
+fn as_token(req : net.http.Request) -> net.http.Response {
+    var form : net.url.Query = net.url.decode_query(req.text())
+    var refused : encoding.json.JsonValue = encoding.json.json_object()
+    refused.set("error", encoding.json.json_string("invalid_grant"))
+    if form.query_param("grant_type") != "authorization_code" {
+        return json_response(400, refused)
+    }
+    var carried : array<string> = encoding.codecs.base64_decode_url(form.query_param("code")).from_utf8().split("\n")
+    var verifier : string = form.query_param("code_verifier")
+    var computed : string = encoding.codecs.base64_encode_url(crypto.sha256(verifier.bytes()), false)
+    if carried.len() != 4 or computed != carried[0] or form.query_param("redirect_uri") != carried[1] or
+            form.query_param("resource") != carried[3] {
+        return json_response(400, refused)
+    }
+    var claims : encoding.json.JsonValue = encoding.json.json_object()
+    claims.set("iss", encoding.json.json_string(issuer))
+    claims.set("sub", encoding.json.json_string("alice"))
+    claims.set("aud", encoding.json.json_string(carried[3]))
+    claims.set("client_id", encoding.json.json_string(form.query_param("client_id")))
+    claims.set("scope", encoding.json.json_string(carried[2]))
+    claims.set("exp", encoding.json.json_int(4000000000))
+    var doc : encoding.json.JsonValue = encoding.json.json_object()
+    doc.set("access_token", encoding.json.json_string(crypto.jwt.encode(claims, signing_key(), crypto.jwt.JwsAlgorithm.EdDSA)))
+    doc.set("token_type", encoding.json.json_string("Bearer"))
+    doc.set("expires_in", encoding.json.json_int(3600))
+    doc.set("scope", encoding.json.json_string(carried[2]))
+    return json_response(200, doc)
+}
+
+actor class Issuer extends root.Actor {
+    private var servers : array<net.http.Server>
+
+    fn init() {
+        self.servers = []
+    }
+
+    fn bind() var -> int32 {
+        var srv : net.http.Server = net.http.Server()
+        srv.route(net.http.Method.GET, "/.well-known/oauth-authorization-server", as_metadata)
+        srv.route(net.http.Method.GET, "/authorize", as_authorize)
+        srv.route(net.http.Method.POST, "/token", as_token)
+        var port : uint16 = srv.bind("127.0.0.1:0")
+        self.servers = [srv]
+        return cast<int32>(port)
+    }
+
+    fn serve() var {
+        self.servers[0].serve()
+    }
+}
+
+class WhoAmI extends ai.ToolBase {
+    fn init() {
+        super.init("whoami", "Who calls, with which scopes.", ai.schema.object())
+    }
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        var grant : net.oauth.AccessGrant = mcp.access_grant(args)
+        return ai.ToolResult.text(grant.subject() + " (" + grant.scopes().join(" ") + ")")
+    }
+}
+
+class Write extends ai.ToolBase {
+    fn init() {
+        super.init("write", "Writes a file.", ai.schema.object())
+    }
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        return ai.ToolResult.text("written by " + mcp.access_grant(args).subject())
+    }
+}
+
+fn serve() {
+    var as_actor = spawn<Issuer>()
+    val as_port : int32 = await as_actor.bind()
+    issuer = "http://127.0.0.1:{as_port}"
+    as_actor.serve()
+    // A free port for the MCP server: its resource identifier names it.
+    var probe : net.TcpListener = net.TcpListener.bind(net.parse_addr("127.0.0.1:0"))
+    val port : uint16 = probe.local_port()
+    probe.close()
+    val resource : string = "http://127.0.0.1:{port}/mcp"
+    var keys : crypto.jwt.JwkSet = crypto.jwt.JwkSet()
+    keys.add(crypto.jwt.Jwk.from_json(signing_key().to_json(false)))
+    var verifier : net.oauth.TokenVerifier = net.oauth.TokenVerifier("http://127.0.0.1:{as_port}", resource)
+    verifier.set_keys(keys)
+    verifier.require_scope("files:read")
+    var servers : array<string> = ["http://127.0.0.1:{as_port}"]
+    var scopes : array<string> = ["files:read", "files:write"]
+    var server : mcp.Server = mcp.Server("files", "0.1.0")
+    server.add_tool(WhoAmI())
+    server.add_tool(Write())
+    var write_scopes : array<string> = ["files:write"]
+    server.require_scopes("write", write_scopes)
+    _ = server.bind_http("127.0.0.1:{port}", "/mcp", verifier, net.oauth.protected_resource_metadata(resource, servers, scopes))
+    io.println(port.to_string())
+    io.flush()
+    server.serve_http()
+}
+
+// ---------------------------------------------------------------------------
+// The client side
+// ---------------------------------------------------------------------------
+
+actor class Browser extends root.Actor {
+    fn init() {
+    }
+
+    fn visit(url : string) {
+        var client : net.http.Client = net.http.Client()
+        client.set_follow_redirects(3)
+        try {
+            _ = client.get(net.url.parse(url))
+        } catch (e : root.Exception) {
+            io.println("browser: " + e.message)
+        }
+    }
+}
+
+var browsers : array<Browser> = []
+var renewals : array<string> = []
+
+fn browse(url : string) {
+    io.println("browser opens the sign-in page for: " + net.url.decode_query(url.substring(url.find("?") + 1, url.len())).query_param("scope"))
+    var b : Browser = spawn<Browser>()
+    browsers.append(b)
+    b.visit(url)
+}
+
+fn yes(b : bool) -> string {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+fn keep(token : net.oauth.Token) {
+    renewals.append(token.scopes.join(" "))
+}
+
+fn main() -> int32 {
+    val args : array<string> = os.args()
+    if args.len() > 1 and args[1] == "serve" {
+        serve()
+        return 0
+    }
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_TEST_NVM", "kqvm")).arg(os.args()[0]).arg("serve")
+    _ = cmd.stdout(process.Stdio.PIPE)
+    var child : process.Child = cmd.start()
+    var line : string = ""
+    while not line.contains("\n") {
+        var chunk : string = child.stdout().read(64)
+        if chunk.len() == 0 {
+            break
+        }
+        line = line + chunk
+    }
+    val url : string = "http://127.0.0.1:" + line.trim() + "/mcp"
+
+    try {
+        _ = mcp.Client.connect(mcp.HttpTransport(url))
+    } catch (e : mcp.McpException) {
+        io.println("without a token: " + e.message.substring(0, 8) + ", challenge names the scope: " +
+            yes(e.message.contains("scope=\"files:read\"") and e.message.contains("resource_metadata=")))
+    }
+
+    var target : mcp.AuthTarget = mcp.discover_auth(url)
+    io.println("resource is the endpoint: " + yes(target.resource() == url))
+    io.println("scopes to ask: " + target.scopes().join(" "))
+    io.println("issuer found: " + yes(target.metadata().issuer().starts_with("http://127.0.0.1:")))
+
+    var client : net.oauth.Client = net.oauth.Client(target.metadata(), "cli", "")
+    client.set_browser(browse)
+    var source : net.oauth.TokenSource = mcp.authorize(target, client)
+    source.on_refresh(keep)
+    io.println("token for: " + source.token().resource.substring(0, 17) + "…, scopes " + source.token().scopes.join(" "))
+
+    var conn : mcp.Client = mcp.Client.connect(mcp.HttpTransport(url, source))
+    io.println("whoami: " + conn.call_tool("whoami", encoding.json.json_object()).content())
+    io.println("write: " + conn.call_tool("write", encoding.json.json_object()).content())
+    io.println("signed in again for: " + renewals.join(", "))
+    io.println("whoami: " + conn.call_tool("whoami", encoding.json.json_object()).content())
+    conn.close()
+
+    try {
+        _ = mcp.Client.connect(mcp.HttpTransport(url, "not-a-token"))
+    } catch (e : mcp.McpException) {
+        io.println("a token that is not one: " + e.message.substring(0, 8) + ", invalid_token: " + yes(e.message.contains("error=\"invalid_token\"")))
+    }
+    child.kill()
+    _ = child.wait()
+    return 0
+}

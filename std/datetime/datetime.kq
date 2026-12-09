@@ -1,0 +1,1260 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Calendar dates and times: civil dates, wall-clock times, zoned calendar instants, time
+zones, and ISO-8601 formatting/parsing. Explicit import (`import datetime`); nothing is
+flattened to the root namespace.
+
+Calendar computations (proleptic Gregorian civil <-> day-count conversion, leap years,
+days per month) are pure Koloq above `time` (Howard Hinnant's well-known day-count
+algorithm, adapted to this language's floor division `/:` and its matching remainder
+`_floor_mod` (`%` truncates like C, so it is not used on values that can be negative),
+which made the classic `era`-shift trick for negative years unnecessary - floor
+division already handles them directly). The current instant comes from `time.now()`.
+
+Deviations from the spec's literal draft:
+- Internal fields are renamed with a leading underscore (`_year`/`_month`/`_day`,
+  `_hour`/`_minute`/`_second`/`_micro`, `_date`/`_time`/`_zone`, `_offset`/`_name`,
+  `_years`/`_months`/`_days`) throughout every class here - every one of them would
+  otherwise collide with a same-named public ACCESSOR method (`year()`, `hour()`,
+  `date()`, `offset()`, `years()`, ...), the exact field/method collision already
+  documented for `bigint.sign`/`sign()` and `decimal._coefficient`/`scale()`.
+- **IANA tzdata support.** `TimeZone.named(name)`
+  now loads a real named zone through the `TZ_LOAD`/`TZ_OFFSET_AT` natives
+  (the VM's `tz_natives.c`, backed by the system's own IANA time-zone
+  database; where the system has none, i.e. Windows, the `tzdata.dat` shipped beside
+  the standard library, the same everywhere; under a host that serves the resources, the
+  `tzdata.dat` it serves, never the system's). `offset_at(at)` on a named zone queries `TZ_OFFSET_AT`
+  for the offset applicable AT that specific instant - DST transitions included. A
+  fixed-offset zone (`utc()`/`init(offset, name)`) is pure Koloq: `offset_at` always
+  returns the same constant regardless of `at`. `local()` is the system's named zone
+  when the system names one (`TimeZone.local`), else the offset of the moment. `named(name)`
+  throws `DateTimeException` for a name the time-zone database does not know (checked via
+  `TZ_LOAD` at construction, so a bad name fails immediately rather than at first use).
+- `format`/`parse` (strftime-style) support only the codes the spec's own examples name
+  explicitly - `%Y %m %d %H %M %S %f` plus `%%` - not the full strftime table (no
+  `%B`/`%A`/`%b`/`%a`/`%z`/`%j`/`%y`/`%p`, ...). `parse` additionally assumes FIXED
+  WIDTH per code (`%Y` = 4 digits, `%m`/`%d`/`%H`/`%M`/`%S` = 2 digits, `%f` = 6 digits)
+  rather than scanning a variable width.
+- `to_iso8601()` (`Date`/`DateTime`) zero-pads the year to 4 digits only when it is in
+  `[0, 9999]`; a proleptic year outside that range (negative, or > 9999) falls back to
+  a plain decimal string - ISO-8601 does not standardize a single extended-year
+  representation, and the spec explicitly allows proleptic negative years (decision
+  #3) without mandating one.
+- `DateTime.parse_iso8601` additionally accepts a trailing `Z` for UTC (common
+  ISO-8601 practice), even though `to_iso8601()` itself never emits it (always
+  `+00:00` for UTC, never `Z`) - a documented asymmetry, not a bug.
+
+@since 1.0
+#/
+module datetime
+
+import time
+import os
+import fs
+import root
+import stdext
+
+// Named (IANA) time-zone support - the system's own tzdata, or KOLOQ_STD_LIB's
+// resources/datetime/tzdata.dat where the system has none (Windows), or the one a resource
+// host serves; never a mix; the natives parse TZif (RFC 8536). A fixed-offset zone never calls any of these.
+#native(function="tz_load", id=0x1801)
+fn __tz_load(name : string) -> bool
+
+#native(function="tz_offset_at", id=0x1802)
+fn __tz_offset_at(name : string, epoch_seconds : int64) -> int64
+
+#native(function="tz_data_status", id=0x1803)
+fn __tz_data_status() -> int32
+
+// The IANA name of the system's zone where the system names it otherwise (Windows: its zone's
+// key translated by CLDR's windowsZones table); "" when unknown, and under POSIX.
+#native(function="tz_local_name", id=0x1804)
+fn __tz_local_name() -> string
+
+// Why this exists. Without zone data at all, every name is "unknown" -- and a
+// user who mistyped a zone and a user whose installation lacks tzdata.dat need
+// very different answers. This appends the reason when there is one, like
+// unicode's __names_unavailable_note.
+fn __tz_data_unavailable_note() -> string {
+    var st : int32 = __tz_data_status()
+    if st == 1 {
+        return " (this system has no time-zone database, and the one shipped with the standard library, 'resources/datetime/tzdata.dat', was not found in KOLOQ_STD_LIB)"
+    }
+    if st == 2 {
+        return " (this system has no time-zone database, and the one shipped with the standard library, 'resources/datetime/tzdata.dat' in KOLOQ_STD_LIB, is unusable)"
+    }
+    if st == 3 {
+        return " (the host serves the resources, and it serves no time-zone database: 'tzdata.dat' of 'datetime')"
+    }
+    if st == 4 {
+        return " (the host serves the resources, and the time-zone database it serves, 'tzdata.dat' of 'datetime', is unusable)"
+    }
+    return ""
+}
+
+/#
+Calendar error: an out-of-range component (month 13, day 31 in February...), a
+malformed ISO-8601 string, or an unknown time zone.
+@since 1.0
+#/
+export class DateTimeException extends root.Exception {
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Day of the week. ISO-8601 values: Monday = 1 ... Sunday = 7.
+@since 1.0
+#/
+export enum Weekday {
+    MONDAY    = 1,
+    TUESDAY   = 2,
+    WEDNESDAY = 3,
+    THURSDAY  = 4,
+    FRIDAY    = 5,
+    SATURDAY  = 6,
+    SUNDAY    = 7
+}
+
+/#
+Month of the year (January = 1 ... December = 12).
+@since 1.0
+#/
+export enum Month {
+    JANUARY   = 1,
+    FEBRUARY  = 2,
+    MARCH     = 3,
+    APRIL     = 4,
+    MAY       = 5,
+    JUNE      = 6,
+    JULY      = 7,
+    AUGUST    = 8,
+    SEPTEMBER = 9,
+    OCTOBER   = 10,
+    NOVEMBER  = 11,
+    DECEMBER  = 12
+}
+
+// --- Private calendar helpers ------------------------------------------------------
+//
+// None of these construct a public class (only the private `_CivilDate` pair-like
+// type below), so none of them creates the free-function/self-class "Cycle between
+// symbols" dependency documented in bigint.kq. Declared before every class purely
+// for readability (used throughout ISO-8601/strftime parsing).
+
+// The remainder that goes with `/:` (floor division): it takes the divisor's sign,
+// so `_floor_mod(-1, 7)` is 6. `%` is the remainder of `/`, which truncates like C
+// and keeps the dividend's sign (-1 % 7 == -1). Every calendar computation below
+// that can see a negative value (a date before the epoch, a negative month count)
+// pairs `/:` with this, never with `%`.
+fn _floor_mod(a : int64, b : int64) -> int64 {
+    return a - (a /: b) * b
+}
+
+fn _is_leap_year(y : int64) -> bool {
+    if y % 4 != 0 {
+        return false
+    }
+    if y % 100 != 0 {
+        return true
+    }
+    return y % 400 == 0
+}
+
+// Assumes m is already in [1, 12] (validated by the caller, or produced by the
+// modular month arithmetic in Date._add_period, which always yields [1, 12]).
+fn _days_in_month(y : int64, m : int32) -> int32 {
+    if m == 2 {
+        if _is_leap_year(y) {
+            return 29
+        }
+        return 28
+    }
+    if m == 4 or m == 6 or m == 9 or m == 11 {
+        return 30
+    }
+    return 31
+}
+
+// (year, month, day) triple - a private class stands in for a tuple return, avoiding
+// the tuple-element/generic-extension resolution issue already documented in
+// bigint.kq (`_MagPair`/`_SmallDivResult`).
+class _CivilDate {
+    var year : int64
+    var month : int32
+    var day : int32
+    fn init() {
+        self.year = 0
+        self.month = 1
+        self.day = 1
+    }
+}
+
+// Howard Hinnant's civil <-> day-count algorithm (public domain), using this
+// language's genuine floor division (`/:`) directly - the classic presentation's
+// `era = (y >= 0 ? y : y - 399) / 400` trick exists only to fake floor division out of
+// C's truncating `/`; since `/:` already floors, `era = y /: 400` is equivalent and
+// needs no special-casing for negative years. Returns days since 1970-01-01 (day 0).
+fn _days_from_civil(y : int64, m : int32, d : int32) -> int64 {
+    var yy : int64 = y
+    if m <= 2 {
+        yy = yy - 1
+    }
+    var era : int64 = yy /: 400
+    var yoe : int64 = yy - era * 400
+    var mp : int64 = cast<int64>(m) + 9
+    if m > 2 {
+        mp = cast<int64>(m) - 3
+    }
+    var doy : int64 = (153 * mp + 2) /: 5 + cast<int64>(d) - 1
+    var doe : int64 = yoe * 365 + yoe /: 4 - yoe /: 100 + doy
+    return era * 146_097 + doe - 719_468
+}
+
+// Inverse of _days_from_civil.
+fn _civil_from_days(z : int64) -> _CivilDate {
+    var zz : int64 = z + 719_468
+    var era : int64 = zz /: 146_097
+    var doe : int64 = zz - era * 146_097
+    var yoe : int64 = (doe - doe /: 1460 + doe /: 36_524 - doe /: 146_096) /: 365
+    var y : int64 = yoe + era * 400
+    var doy : int64 = doe - (365 * yoe + yoe /: 4 - yoe /: 100)
+    var mp : int64 = (5 * doy + 2) /: 153
+    var d : int64 = doy - (153 * mp + 2) /: 5 + 1
+    var m : int64 = mp + 3
+    if mp >= 10 {
+        m = mp - 9
+    }
+    if m <= 2 {
+        y = y + 1
+    }
+    var result : _CivilDate = _CivilDate()
+    result.year = y
+    result.month = cast<int32>(m)
+    result.day = cast<int32>(d)
+    return result
+}
+
+// --- Private formatting/parsing helpers ---------------------------------------------
+
+// Zero-pads a NON-NEGATIVE integer to at least `width` digits.
+fn _pad(n : int64, width : int32) -> string {
+    var s : string = n.to_string()
+    while s.len() < width {
+        s = "0" + s
+    }
+    return s
+}
+
+// 4-digit zero-padded year in [0, 9999]; a plain (possibly negative, possibly wider)
+// decimal string otherwise - see the module header's deviation note.
+fn _format_year(y : int32) -> string {
+    if y >= 0 and y <= 9999 {
+        return _pad(cast<int64>(y), 4)
+    }
+    var y64 : int64 = cast<int64>(y)
+    return y64.to_string()
+}
+
+// Parses exactly `width` decimal digits starting at `start` in `s` as an unsigned
+// integer. Throws on a short string or a non-digit character.
+fn _parse_fixed_int(s : string, start : int32, width : int32) -> int32 {
+    var value : int32 = 0
+    var i : int32 = 0
+    while i < width {
+        var idx : int32 = start + i
+        if idx >= s.len() {
+            throw DateTimeException()
+        }
+        var c : char = s[idx]
+        var code : int32 = cast<int32>(c)
+        if code < 48 or code > 57 {
+            throw DateTimeException()
+        }
+        value = value * 10 + (code - 48)
+        i = i + 1
+    }
+    return value
+}
+
+// --- TimeZone ------------------------------------------------------------------------
+
+// The IANA name of the system's zone, one the zone data knows; "" when there is none. The
+// environment and the file system are of the class SYSTEM: an actor whose mask refuses them
+// gets "".
+fn _system_zone_name() -> string {
+    try {
+        var tz : string = os.get_env_or("TZ", "")
+        if tz.starts_with(":") {
+            tz = tz.substring(1, tz.len())
+        }
+        // TZ set: the system follows it, a name, a file, or a POSIX rule; only a name is used.
+        if tz.len() > 0 {
+            var name : string = tz
+            var at : int32 = tz.find("zoneinfo/")
+            if tz.starts_with("/") and at >= 0 {
+                name = tz.substring(at + 9, tz.len())
+            }
+            if not name.starts_with("/") and __tz_load(name) {
+                return name
+            }
+            return ""
+        }
+        val windows_name : string = __tz_local_name()
+        if windows_name.len() > 0 and __tz_load(windows_name) {
+            return windows_name
+        }
+        if fs.is_symlink("/etc/localtime") {
+            var target : string = fs.read_link("/etc/localtime")
+            var at : int32 = target.find("zoneinfo/")
+            if at >= 0 {
+                var name : string = target.substring(at + 9, target.len())
+                if __tz_load(name) {
+                    return name
+                }
+            }
+        }
+    } catch (e : root.Exception) {
+    }
+    return ""
+}
+
+// The UTC instant (nanoseconds since 1970) of the local time `local_nanos` (nanoseconds since
+// 1970, read on the zone's clock) in `zone`. The offsets a day before and a day after frame
+// the one transition it can fall in: the instant read with each is kept when the zone gives
+// that offset there. Both kept: the local time happens twice, the first is taken. Neither:
+// it does not exist, and is read with the offset before the jump, which moves it forward by
+// the jump's length.
+fn _local_to_utc_nanos(local_nanos : int64, zone : TimeZone) -> int64 {
+    var day : int64 = 86_400_000_000_000
+    var before : int64 = zone.offset_at(time.WallTime.from_nanos(local_nanos - day, 0)).as_nanos()
+    var after : int64 = zone.offset_at(time.WallTime.from_nanos(local_nanos + day, 0)).as_nanos()
+    var with_before : int64 = local_nanos - before
+    if before == after {
+        return with_before
+    }
+    var with_after : int64 = local_nanos - after
+    var before_holds : bool = zone.offset_at(time.WallTime.from_nanos(with_before, 0)).as_nanos() == before
+    var after_holds : bool = zone.offset_at(time.WallTime.from_nanos(with_after, 0)).as_nanos() == after
+    if before_holds and after_holds {
+        if with_before < with_after {
+            return with_before
+        }
+        return with_after
+    }
+    if after_holds {
+        return with_after
+    }
+    return with_before
+}
+
+/#
+Time zone: either a fixed UTC offset, or a named IANA zone with its historical DST
+transitions (`named`).
+@since 1.0
+#/
+export class TimeZone {
+    var _offset : time.Duration
+    var _name : string
+    var _is_named : bool
+
+    /#
+    Fixed-offset zone.
+    @param offset  Offset from UTC (positive east of UTC).
+    @param name    Short name (e.g. "UTC", "CET").
+    #/
+    fn init(offset : time.Duration, name : string) {
+        self._offset = offset
+        self._name = name
+        self._is_named = false
+    }
+
+    /# @returns The UTC zone (zero offset). #/
+    static fn utc() -> TimeZone {
+        return TimeZone(time.Duration.from_nanos(0), "UTC")
+    }
+
+    /#
+    The system's local zone: the IANA zone the system names, so that its changes of offset
+    (daylight saving time) are followed -- `TZ` when it names one (a leading `:` ignored),
+    or the zone file it names (`/usr/share/zoneinfo/Europe/Paris`); without `TZ`, under Windows
+    the system's zone translated to its IANA name (CLDR's `windowsZones`), elsewhere the zone
+    `/etc/localtime` links to (`.../zoneinfo/Europe/Paris`). When the system names none (a `TZ`
+    that is a POSIX rule, `CET-1CEST`; a Windows zone without an IANA name; an actor whose mask
+    refuses `SYSTEM`), the offset of the moment, as a fixed zone named `"local"`.
+    @returns  The zone: `name()` is `Europe/Paris`, or `local`.
+    #/
+    static fn local() -> TimeZone {
+        var name : string = _system_zone_name()
+        if name.len() > 0 {
+            var z : TimeZone = TimeZone(time.Duration.from_nanos(0), name)
+            z._is_named = true
+            z._offset = z.offset_at(time.now())
+            return z
+        }
+        var w : time.WallTime = time.now()
+        return TimeZone(w.utc_offset(), "local")
+    }
+
+    /#
+    Named IANA zone (e.g. "Europe/Paris", "America/New_York"), loaded from the
+    system's tzdata, or from the `tzdata.dat` shipped with the standard library
+    where the system has none (historical DST transitions honored). `offset()` reports the
+    offset AS OF NOW (a convenience snapshot); use `offset_at(at)` for the offset
+    applicable at any other instant.
+    @param name  The IANA zone name.
+    @returns     The zone.
+    @throws DateTimeException  If `name` is not a recognized IANA zone.
+    #/
+    static fn named(name : string) -> TimeZone {
+        if not __tz_load(name) {
+            var e : DateTimeException = DateTimeException()
+            e.message = "unknown time zone '" + name + "'" + __tz_data_unavailable_note()
+            throw e
+        }
+        var z : TimeZone = TimeZone(time.Duration.from_nanos(0), name)
+        z._is_named = true
+        z._offset = z.offset_at(time.now())
+        return z
+    }
+
+    /#
+    Offset applicable at a given instant. On a fixed-offset zone this always equals
+    `offset()`, regardless of `at`. On a named IANA zone, DST transitions are
+    honored: the offset can differ between two instants.
+    @param at  The wall-clock instant of reference.
+    @returns   The offset from UTC at that instant.
+    #/
+    fn offset_at(at : time.WallTime) -> time.Duration {
+        if not self._is_named {
+            return self._offset
+        }
+        var epoch_seconds : int64 = at.since_epoch().as_nanos() /: 1_000_000_000
+        var offset_seconds : int64 = __tz_offset_at(self._name, epoch_seconds)
+        return time.Duration.from_seconds(offset_seconds)
+    }
+
+    /# @returns The offset from UTC (base offset; see `offset_at`). #/
+    fn offset() -> time.Duration {
+        return self._offset
+    }
+
+    /# @returns The zone's name. #/
+    fn name() -> string {
+        return self._name
+    }
+
+    /# @returns `true` if this is a named IANA zone (vs. a fixed offset). #/
+    fn is_named() -> bool {
+        return self._is_named
+    }
+}
+
+// --- Period ----------------------------------------------------------------------
+
+/#
+Calendar duration expressed in years/months/days. Adding it to a `Date`/`DateTime` is
+NOT a fixed number of seconds (months have variable lengths, years can be leap).
+Distinct from `time.Duration` (exact duration).
+@since 1.0
+#/
+export class Period {
+    var _years : int32
+    var _months : int32
+    var _days : int32
+
+    /#
+    Builds a calendar period.
+    @param years   Number of years.
+    @param months  Number of months.
+    @param days    Number of days.
+    #/
+    fn init(years : int32, months : int32, days : int32) {
+        self._years = years
+        self._months = months
+        self._days = days
+    }
+
+    /# @returns The number of years. #/
+    fn years() -> int32 {
+        return self._years
+    }
+
+    /# @returns The number of months. #/
+    fn months() -> int32 {
+        return self._months
+    }
+
+    /# @returns The number of days. #/
+    fn days() -> int32 {
+        return self._days
+    }
+
+    /# @param other The period to add. @returns `self + other`. #/
+    operator +(other : Period) -> Period {
+        return Period(self._years + other._years, self._months + other._months, self._days + other._days)
+    }
+
+    /# @param other The period to subtract. @returns `self - other`. #/
+    operator -(other : Period) -> Period {
+        return Period(self._years - other._years, self._months - other._months, self._days - other._days)
+    }
+}
+
+// --- Date ------------------------------------------------------------------------
+
+/#
+Civil date (proleptic Gregorian calendar): year/month/day, no time-of-day or zone.
+@since 1.0
+#/
+export class Date implements root.Comparable<Date>, root.Equatable<Date> {
+    var _year : int32
+    var _month : int32
+    var _day : int32
+
+    /#
+    Indicates whether a (year, month, day) triple forms a valid date, WITHOUT
+    throwing.
+    @param year   The year.
+    @param month  The candidate month.
+    @param day    The candidate day.
+    @returns      `true` if the date is valid.
+    #/
+    static fn is_valid(year : int32, month : int32, day : int32) -> bool {
+        if month < 1 or month > 12 {
+            return false
+        }
+        if day < 1 {
+            return false
+        }
+        var dim : int32 = _days_in_month(cast<int64>(year), month)
+        return day <= dim
+    }
+
+    /#
+    Builds a civil date and validates its components.
+    @param year   Year (proleptic Gregorian; negative years allowed).
+    @param month  Month (1..12).
+    @param day    Day of month (1..28/29/30/31 depending on month and year).
+    @throws DateTimeException  If a component is out of range.
+    #/
+    fn init(year : int32, month : int32, day : int32) {
+        if not Date.is_valid(year, month, day) {
+            throw DateTimeException()
+        }
+        self._year = year
+        self._month = month
+        self._day = day
+    }
+
+    /# @returns The year. #/
+    fn year() -> int32 {
+        return self._year
+    }
+
+    /# @returns The month. #/
+    fn month() -> enum Month {
+        return cast<enum Month>(self._month)
+    }
+
+    /# @returns The day of month (1..31). #/
+    fn day() -> int32 {
+        return self._day
+    }
+
+    /# @returns The day of the week. #/
+    fn weekday() -> enum Weekday {
+        var epoch_day : int64 = self._epoch_day()
+        var wd : int32 = cast<int32>(_floor_mod(epoch_day + 3, 7)) + 1
+        return cast<enum Weekday>(wd)
+    }
+
+    /# @returns The rank of the day within the year (1..366). #/
+    fn day_of_year() -> int32 {
+        var jan1 : int64 = _days_from_civil(cast<int64>(self._year), 1, 1)
+        return cast<int32>(self._epoch_day() - jan1 + 1)
+    }
+
+    /# @returns `true` if the year is a leap year. #/
+    fn is_leap_year() -> bool {
+        return _is_leap_year(cast<int64>(self._year))
+    }
+
+    // Applies a calendar Period: years/months first (month arithmetic wraps into the
+    // year, then the resulting day is clamped to the target month's length - e.g.
+    // 2024-01-31 + 1 month -> 2024-02-29), THEN days (applied as a plain day-count
+    // shift on top of the clamped result) - standard java.time.Period semantics.
+    // Private instance method (not a free function): constructs `Date` itself, and is
+    // called from `Date`'s own operators - a free function in that role would be the
+    // exact free-function/self-class "Cycle between symbols" bigint.kq's
+    // `_bi_to_twos`/`_twos_to_bi` comment already documents; a same-class constructor
+    // call from a private INSTANCE method is not a cross-declaration cycle.
+    fn _add_period(p : Period) -> Date {
+        var total_months : int64 = cast<int64>(self._month - 1) + cast<int64>(p.years()) * 12 + cast<int64>(p.months())
+        var ny : int64 = cast<int64>(self._year) + total_months /: 12
+        var nm0 : int64 = _floor_mod(total_months, 12)
+        var nm : int32 = cast<int32>(nm0) + 1
+        var dim : int32 = _days_in_month(ny, nm)
+        var nd : int32 = self._day
+        if nd > dim {
+            nd = dim
+        }
+        var epoch : int64 = _days_from_civil(ny, nm, nd) + cast<int64>(p.days())
+        var civil : _CivilDate = _civil_from_days(epoch)
+        return Date(cast<int32>(civil.year), civil.month, civil.day)
+    }
+
+    /# @param p The calendar period to add. @returns The shifted date (calendar arithmetic). #/
+    operator +(p : Period) -> Date {
+        return self._add_period(p)
+    }
+
+    /# @param p The calendar period to subtract. @returns The shifted date. #/
+    operator -(p : Period) -> Date {
+        var neg : Period = Period(-p.years(), -p.months(), -p.days())
+        return self._add_period(neg)
+    }
+
+    /#
+    Number of days between two dates (`self - other`).
+    @param other  The other date.
+    @returns      The difference as a duration (a multiple of 24h).
+    #/
+    operator -(other : Date) -> time.Duration {
+        var diff : int64 = self._epoch_day() - other._epoch_day()
+        return time.Duration.from_seconds(diff * 86_400)
+    }
+
+    /# Three-way comparison (generic use). @param other The other date. @returns The relative order. #/
+    fn compare(other : Date) -> enum root.Ordering {
+        var a : int64 = self._epoch_day()
+        var b : int64 = other._epoch_day()
+        if a < b {
+            return root.Ordering.LESS
+        }
+        if a > b {
+            return root.Ordering.GREATER
+        }
+        return root.Ordering.EQUAL
+    }
+
+    /# @param other The other date. @returns `self < other`. #/
+    operator <(other : Date) -> bool {
+        return self.compare(other) == root.Ordering.LESS
+    }
+
+    /# @param other The other date. @returns `self > other`. #/
+    operator >(other : Date) -> bool {
+        return self.compare(other) == root.Ordering.GREATER
+    }
+
+    /# @param other The other date. @returns `self <= other`. #/
+    operator <=(other : Date) -> bool {
+        return self.compare(other) != root.Ordering.GREATER
+    }
+
+    /# @param other The other date. @returns `self >= other`. #/
+    operator >=(other : Date) -> bool {
+        return self.compare(other) != root.Ordering.LESS
+    }
+
+    /# @param other The other date. @returns `self == other`. #/
+    operator ==(other : Date) -> bool {
+        return self.compare(other) == root.Ordering.EQUAL
+    }
+
+    /# @param other The other date. @returns `self != other`. #/
+    operator !=(other : Date) -> bool {
+        return self.compare(other) != root.Ordering.EQUAL
+    }
+
+    /#
+    ISO-8601 representation (`YYYY-MM-DD`).
+    @returns  The formatted date.
+    #/
+    fn to_iso8601() -> string {
+        return _format_year(self._year) + "-" + _pad(cast<int64>(self._month), 2) + "-" + _pad(cast<int64>(self._day), 2)
+    }
+
+    /#
+    Parses an ISO-8601 date (`YYYY-MM-DD`, 4-digit year only - see the module header).
+    @param s  The string to parse.
+    @returns  The date.
+    @throws DateTimeException  If the string is malformed or the date is invalid.
+    #/
+    static fn parse_iso8601(s : string) -> Date {
+        if s.len() != 10 {
+            throw DateTimeException()
+        }
+        if s[4] != '-' or s[7] != '-' {
+            throw DateTimeException()
+        }
+        var y : int32 = _parse_fixed_int(s, 0, 4)
+        var m : int32 = _parse_fixed_int(s, 5, 2)
+        var d : int32 = _parse_fixed_int(s, 8, 2)
+        return Date(y, m, d)
+    }
+
+    // Days since the Unix epoch (1970-01-01 = 0). Private: used by weekday(),
+    // day_of_year(), the Period/Date arithmetic operators, and compare().
+    fn _epoch_day() -> int64 {
+        return _days_from_civil(cast<int64>(self._year), self._month, self._day)
+    }
+}
+
+// --- Time ------------------------------------------------------------------------
+
+/#
+Wall-clock time of day (hour/minute/second/microsecond), no date or zone. Range
+`00:00:00.000000` .. `23:59:59.999999`. Microsecond precision (six fractional
+digits).
+@since 1.0
+#/
+export class Time implements root.Comparable<Time>, root.Equatable<Time> {
+    var _hour : int32
+    var _minute : int32
+    var _second : int32
+    var _micro : int32
+
+    /#
+    Indicates whether an (hour, minute, second, micro) quadruple forms a valid time,
+    WITHOUT throwing.
+    @param hour    The candidate hour.
+    @param minute  The candidate minute.
+    @param second  The candidate second.
+    @param micro   The candidate microsecond.
+    @returns       `true` if the time is valid.
+    #/
+    static fn is_valid(hour : int32, minute : int32, second : int32, micro : int32) -> bool {
+        if hour < 0 or hour > 23 {
+            return false
+        }
+        if minute < 0 or minute > 59 {
+            return false
+        }
+        if second < 0 or second > 59 {
+            return false
+        }
+        if micro < 0 or micro > 999_999 {
+            return false
+        }
+        return true
+    }
+
+    /#
+    Builds a time of day and validates its components.
+    @param hour    Hour (0..23).
+    @param minute  Minute (0..59).
+    @param second  Second (0..59).
+    @param micro   Microsecond (0..999_999).
+    @throws DateTimeException  If a component is out of range.
+    #/
+    fn init(hour : int32, minute : int32, second : int32, micro : int32) {
+        if not Time.is_valid(hour, minute, second, micro) {
+            throw DateTimeException()
+        }
+        self._hour = hour
+        self._minute = minute
+        self._second = second
+        self._micro = micro
+    }
+
+    // Total microseconds since midnight. Private: used only by compare().
+    fn _total_micros() -> int64 {
+        var secs : int64 = cast<int64>(self._hour) * 3600 + cast<int64>(self._minute) * 60 + cast<int64>(self._second)
+        return secs * 1_000_000 + cast<int64>(self._micro)
+    }
+
+    /# @returns The hour (0..23). #/
+    fn hour() -> int32 {
+        return self._hour
+    }
+
+    /# @returns The minute (0..59). #/
+    fn minute() -> int32 {
+        return self._minute
+    }
+
+    /# @returns The second (0..59). #/
+    fn second() -> int32 {
+        return self._second
+    }
+
+    /# @returns The microsecond (0..999_999). #/
+    fn micro() -> int32 {
+        return self._micro
+    }
+
+    /# Three-way comparison (generic use). @param other The other time. @returns The relative order. #/
+    fn compare(other : Time) -> enum root.Ordering {
+        var a : int64 = self._total_micros()
+        var b : int64 = other._total_micros()
+        if a < b {
+            return root.Ordering.LESS
+        }
+        if a > b {
+            return root.Ordering.GREATER
+        }
+        return root.Ordering.EQUAL
+    }
+
+    /# @param other The other time. @returns `self < other`. #/
+    operator <(other : Time) -> bool {
+        return self.compare(other) == root.Ordering.LESS
+    }
+
+    /# @param other The other time. @returns `self > other`. #/
+    operator >(other : Time) -> bool {
+        return self.compare(other) == root.Ordering.GREATER
+    }
+
+    /# @param other The other time. @returns `self <= other`. #/
+    operator <=(other : Time) -> bool {
+        return self.compare(other) != root.Ordering.GREATER
+    }
+
+    /# @param other The other time. @returns `self >= other`. #/
+    operator >=(other : Time) -> bool {
+        return self.compare(other) != root.Ordering.LESS
+    }
+
+    /# @param other The other time. @returns `self == other`. #/
+    operator ==(other : Time) -> bool {
+        return self.compare(other) == root.Ordering.EQUAL
+    }
+
+    /# @param other The other time. @returns `self != other`. #/
+    operator !=(other : Time) -> bool {
+        return self.compare(other) != root.Ordering.EQUAL
+    }
+
+    /#
+    ISO-8601 representation (`HH:MM:SS`, or `HH:MM:SS.ffffff` when the microsecond
+    component is non-zero).
+    @returns  The formatted time.
+    #/
+    fn to_iso8601() -> string {
+        var base : string = _pad(cast<int64>(self._hour), 2) + ":" + _pad(cast<int64>(self._minute), 2) + ":" + _pad(cast<int64>(self._second), 2)
+        if self._micro != 0 {
+            return base + "." + _pad(cast<int64>(self._micro), 6)
+        }
+        return base
+    }
+
+    /#
+    Parses an ISO-8601 time (`HH:MM:SS` or `HH:MM:SS.ffffff`).
+    @param s  The string to parse.
+    @returns  The time.
+    @throws DateTimeException  If the string is malformed.
+    #/
+    static fn parse_iso8601(s : string) -> Time {
+        var slen : int32 = s.len()
+        if slen != 8 and slen != 15 {
+            throw DateTimeException()
+        }
+        if s[2] != ':' or s[5] != ':' {
+            throw DateTimeException()
+        }
+        var h : int32 = _parse_fixed_int(s, 0, 2)
+        var mi : int32 = _parse_fixed_int(s, 3, 2)
+        var se : int32 = _parse_fixed_int(s, 6, 2)
+        var mc : int32 = 0
+        if slen == 15 {
+            if s[8] != '.' {
+                throw DateTimeException()
+            }
+            mc = _parse_fixed_int(s, 9, 6)
+        }
+        return Time(h, mi, se, mc)
+    }
+}
+
+// --- DateTime --------------------------------------------------------------------
+
+/#
+Zoned calendar instant: a `Date` + a `Time` + a `TimeZone`. The central type, bridging
+to `time` via `time.WallTime`. Comparison and subtraction operate on the ABSOLUTE
+instant, not the displayed components (the guide's note): two
+`DateTime`s representing the same instant in different zones are `==`.
+@since 1.0
+#/
+export class DateTime implements root.Comparable<DateTime>, root.Equatable<DateTime> {
+    var _date : Date
+    var _time : Time
+    var _zone : TimeZone
+
+    /#
+    Builds a calendar instant. `date`/`tm` are already-validated types (validation
+    happens once, at their own construction).
+
+    In a named zone, a local time is not always one instant. One that does not exist -- the
+    clocks jump over it, when daylight saving time begins -- is moved forward by the length of
+    the jump: 02:30 on the day Europe/Paris jumps from 02:00 to 03:00 is 03:30 (+02:00). One
+    that happens twice -- the clocks go back over it -- is its **first** occurrence: 02:30 on
+    the day Europe/Paris goes back from 03:00 to 02:00 is 02:30 (+02:00), not (+01:00).
+    @param date  The civil date.
+    @param tm    The time of day.
+    @param zone  The time zone.
+    #/
+    fn init(date : Date, tm : Time, zone : TimeZone) {
+        self._date = date
+        self._time = tm
+        self._zone = zone
+    }
+
+    /#
+    Converts this calendar instant to a wall-clock instant (Unix epoch).
+    @returns  The equivalent wall-clock instant.
+    #/
+    fn to_walltime() -> time.WallTime {
+        var epoch_nanos : int64 = self._to_utc_epoch_nanos()
+        var at : time.WallTime = time.WallTime.from_nanos(epoch_nanos, 0)
+        var offset_nanos : int64 = self._zone.offset_at(at).as_nanos()
+        return time.WallTime.from_nanos(epoch_nanos, offset_nanos)
+    }
+
+    /#
+    Builds a `DateTime` from a wall-clock instant and a zone.
+    @param w     The wall-clock instant (since the Unix epoch).
+    @param zone  The zone to interpret it in.
+    @returns     The corresponding calendar instant.
+    #/
+    static fn from_walltime(w : time.WallTime, zone : TimeZone) -> DateTime {
+        var since : time.Duration = w.since_epoch()
+        var nanos : int64 = since.as_nanos()
+        return DateTime._from_utc_epoch_nanos(nanos, zone)
+    }
+
+    /#
+    Current calendar instant in the local zone (`TimeZone.local`), derived from `time.now()`.
+    @returns  The current instant.
+    #/
+    static fn now() -> DateTime {
+        return DateTime.from_walltime(time.now(), TimeZone.local())
+    }
+
+    /# @returns The date component. #/
+    fn date() -> Date {
+        return self._date
+    }
+
+    /# @returns The time component. #/
+    fn time() -> Time {
+        return self._time
+    }
+
+    /# @returns The zone. #/
+    fn zone() -> TimeZone {
+        return self._zone
+    }
+
+    /#
+    The same instant expressed in another zone.
+    @param zone  The target zone.
+    @returns     The converted instant (same absolute point, components recomputed).
+    #/
+    fn in_zone(zone : TimeZone) -> DateTime {
+        var wt : time.WallTime = self.to_walltime()
+        return DateTime.from_walltime(wt, zone)
+    }
+
+    /# @param d The exact duration to add. @returns `self + d`. #/
+    operator +(d : time.Duration) -> DateTime {
+        return DateTime._from_utc_epoch_nanos(self._to_utc_epoch_nanos() + d.as_nanos(), self._zone)
+    }
+
+    /# @param d The exact duration to subtract. @returns `self - d`. #/
+    operator -(d : time.Duration) -> DateTime {
+        return DateTime._from_utc_epoch_nanos(self._to_utc_epoch_nanos() - d.as_nanos(), self._zone)
+    }
+
+    /# @param p The calendar period to add (calendar arithmetic). @returns `self + p`. #/
+    operator +(p : Period) -> DateTime {
+        var nd : Date = self._date + p
+        return DateTime(nd, self._time, self._zone)
+    }
+
+    /# @param p The calendar period to subtract. @returns `self - p`. #/
+    operator -(p : Period) -> DateTime {
+        var nd : Date = self._date - p
+        return DateTime(nd, self._time, self._zone)
+    }
+
+    /#
+    Duration separating two instants (`self - other`), independent of zone.
+    @param other  The other instant.
+    @returns      The elapsed duration.
+    #/
+    operator -(other : DateTime) -> time.Duration {
+        return time.Duration.from_nanos(self._to_utc_epoch_nanos() - other._to_utc_epoch_nanos())
+    }
+
+    /# Three-way comparison (generic use), on the absolute instant. @param other The other instant. @returns The relative order. #/
+    fn compare(other : DateTime) -> enum root.Ordering {
+        var a : int64 = self._to_utc_epoch_nanos()
+        var b : int64 = other._to_utc_epoch_nanos()
+        if a < b {
+            return root.Ordering.LESS
+        }
+        if a > b {
+            return root.Ordering.GREATER
+        }
+        return root.Ordering.EQUAL
+    }
+
+    /# @param other The other instant. @returns `self < other`. #/
+    operator <(other : DateTime) -> bool {
+        return self.compare(other) == root.Ordering.LESS
+    }
+
+    /# @param other The other instant. @returns `self > other`. #/
+    operator >(other : DateTime) -> bool {
+        return self.compare(other) == root.Ordering.GREATER
+    }
+
+    /# @param other The other instant. @returns `self <= other`. #/
+    operator <=(other : DateTime) -> bool {
+        return self.compare(other) != root.Ordering.GREATER
+    }
+
+    /# @param other The other instant. @returns `self >= other`. #/
+    operator >=(other : DateTime) -> bool {
+        return self.compare(other) != root.Ordering.LESS
+    }
+
+    /# @param other The other instant. @returns `self == other` (same absolute point). #/
+    operator ==(other : DateTime) -> bool {
+        return self.compare(other) == root.Ordering.EQUAL
+    }
+
+    /# @param other The other instant. @returns `self != other`. #/
+    operator !=(other : DateTime) -> bool {
+        return self.compare(other) != root.Ordering.EQUAL
+    }
+
+    /#
+    Full ISO-8601 representation (`YYYY-MM-DDTHH:MM:SS[.ffffff]±HH:MM`).
+    @returns  The formatted instant.
+    #/
+    fn to_iso8601() -> string {
+        var offs : time.Duration = self._zone.offset_at(self.to_walltime())
+        var offs_nanos : int64 = offs.as_nanos()
+        var offset_seconds : int64 = offs_nanos /: 1_000_000_000
+        var sign : string = "+"
+        var abs_seconds : int64 = offset_seconds
+        if offset_seconds < 0 {
+            sign = "-"
+            abs_seconds = -offset_seconds
+        }
+        var oh : int64 = abs_seconds /: 3600
+        var om : int64 = (abs_seconds % 3600) /: 60
+        var offset_str : string = sign + _pad(oh, 2) + ":" + _pad(om, 2)
+        return self._date.to_iso8601() + "T" + self._time.to_iso8601() + offset_str
+    }
+
+    /#
+    Parses a full ISO-8601 instant (with a zone offset, `±HH:MM` or `Z`).
+    @param s  The string to parse.
+    @returns  The instant.
+    @throws DateTimeException  If the string is malformed.
+    #/
+    static fn parse_iso8601(s : string) -> DateTime {
+        var slen : int32 = s.len()
+        if slen < 20 {
+            throw DateTimeException()
+        }
+        if s[10] != 'T' {
+            throw DateTimeException()
+        }
+        var date : Date = Date.parse_iso8601(s[0:10])
+
+        // The time-of-day is HH:MM:SS (8 chars) or HH:MM:SS.ffffff (15 chars),
+        // starting at index 11; find where the offset starts by scanning for the
+        // first '+', '-' or 'Z' at/after index 19 (the earliest a plain HH:MM:SS
+        // can end).
+        var offset_idx : int32 = -1
+        var i : int32 = 19
+        while i < slen {
+            var c : char = s[i]
+            if c == '+' or c == '-' or c == 'Z' {
+                offset_idx = i
+                break
+            }
+            i = i + 1
+        }
+        if offset_idx < 0 {
+            throw DateTimeException()
+        }
+        var tm : Time = Time.parse_iso8601(s[11:offset_idx])
+
+        var zone : TimeZone = TimeZone.utc()
+        if s[offset_idx] != 'Z' {
+            var offset_str : string = s[offset_idx:slen]
+            if offset_str.len() != 6 or offset_str[3] != ':' {
+                throw DateTimeException()
+            }
+            var oh : int32 = _parse_fixed_int(offset_str, 1, 2)
+            var om : int32 = _parse_fixed_int(offset_str, 4, 2)
+            var total_seconds : int64 = cast<int64>(oh) * 3600 + cast<int64>(om) * 60
+            if offset_str[0] == '-' {
+                total_seconds = -total_seconds
+            } else if offset_str[0] != '+' {
+                throw DateTimeException()
+            }
+            zone = TimeZone(time.Duration.from_seconds(total_seconds), "")
+        } else if offset_idx != slen - 1 {
+            throw DateTimeException()
+        }
+        return DateTime(date, tm, zone)
+    }
+
+    /#
+    Formats using a `strftime`-style pattern (supported codes: `%Y %m %d %H %M %S %f
+    %%` - see the module header).
+    @param pattern  The `strftime` pattern.
+    @returns        The formatted string.
+    @throws DateTimeException  If the pattern contains an unknown code.
+    #/
+    fn format(pattern : string) -> string {
+        var result : string = ""
+        var i : int32 = 0
+        var plen : int32 = pattern.len()
+        while i < plen {
+            var c : char = pattern[i]
+            if c == '%' and i + 1 < plen {
+                var code : char = pattern[i + 1]
+                if code == 'Y' {
+                    result = result + _format_year(self._date.year())
+                } else if code == 'm' {
+                    result = result + _pad(cast<int64>(self._date.month()), 2)
+                } else if code == 'd' {
+                    result = result + _pad(cast<int64>(self._date.day()), 2)
+                } else if code == 'H' {
+                    result = result + _pad(cast<int64>(self._time.hour()), 2)
+                } else if code == 'M' {
+                    result = result + _pad(cast<int64>(self._time.minute()), 2)
+                } else if code == 'S' {
+                    result = result + _pad(cast<int64>(self._time.second()), 2)
+                } else if code == 'f' {
+                    result = result + _pad(cast<int64>(self._time.micro()), 6)
+                } else if code == '%' {
+                    result = result + "%"
+                } else {
+                    throw DateTimeException()
+                }
+                i = i + 2
+            } else {
+                result = result + cast<string>(c)
+                i = i + 1
+            }
+        }
+        return result
+    }
+
+    /#
+    Parses a string according to a `strftime`-style pattern (reciprocal of
+    `format`). The result's zone is always UTC (no offset code is supported).
+    @param s        The string to parse.
+    @param pattern  The `strftime` pattern.
+    @returns        The instant.
+    @throws DateTimeException  If the string does not match the pattern.
+    #/
+    static fn parse(s : string, pattern : string) -> DateTime {
+        var year : int32 = 1970
+        var month : int32 = 1
+        var day : int32 = 1
+        var hour : int32 = 0
+        var minute : int32 = 0
+        var second : int32 = 0
+        var micro : int32 = 0
+
+        var si : int32 = 0
+        var pi : int32 = 0
+        var slen : int32 = s.len()
+        var plen : int32 = pattern.len()
+        while pi < plen {
+            var pc : char = pattern[pi]
+            if pc == '%' and pi + 1 < plen {
+                var code : char = pattern[pi + 1]
+                if code == 'Y' {
+                    year = _parse_fixed_int(s, si, 4)
+                    si = si + 4
+                } else if code == 'm' {
+                    month = _parse_fixed_int(s, si, 2)
+                    si = si + 2
+                } else if code == 'd' {
+                    day = _parse_fixed_int(s, si, 2)
+                    si = si + 2
+                } else if code == 'H' {
+                    hour = _parse_fixed_int(s, si, 2)
+                    si = si + 2
+                } else if code == 'M' {
+                    minute = _parse_fixed_int(s, si, 2)
+                    si = si + 2
+                } else if code == 'S' {
+                    second = _parse_fixed_int(s, si, 2)
+                    si = si + 2
+                } else if code == 'f' {
+                    micro = _parse_fixed_int(s, si, 6)
+                    si = si + 6
+                } else if code == '%' {
+                    if si >= slen or s[si] != '%' {
+                        throw DateTimeException()
+                    }
+                    si = si + 1
+                } else {
+                    throw DateTimeException()
+                }
+                pi = pi + 2
+            } else {
+                if si >= slen or s[si] != pc {
+                    throw DateTimeException()
+                }
+                si = si + 1
+                pi = pi + 1
+            }
+        }
+        if si != slen {
+            throw DateTimeException()
+        }
+        var date : Date = Date(year, month, day)
+        var tm : Time = Time(hour, minute, second, micro)
+        return DateTime(date, tm, TimeZone.utc())
+    }
+
+    // Absolute UTC nanoseconds since the epoch for this calendar instant. Private:
+    // the single source of truth for to_walltime()/compare()/arithmetic above. A local time
+    // that does not exist moves forward by the length of the jump; one that happens twice is
+    // its first occurrence (see `init`).
+    fn _to_utc_epoch_nanos() -> int64 {
+        var m : int32 = cast<int32>(self._date.month())
+        var epoch_day : int64 = _days_from_civil(cast<int64>(self._date.year()), m, self._date.day())
+        var local_seconds : int64 = epoch_day * 86_400 + cast<int64>(self._time.hour()) * 3600 + cast<int64>(self._time.minute()) * 60 + cast<int64>(self._time.second())
+        var local_nanos : int64 = local_seconds * 1_000_000_000 + cast<int64>(self._time.micro()) * 1000
+        return _local_to_utc_nanos(local_nanos, self._zone)
+    }
+
+    // Rebuilds a DateTime from an absolute UTC nanosecond instant, interpreted in
+    // `zone`. Private static helper shared by from_walltime()/now()/the Duration
+    // arithmetic operators above - a same-class constructor call from a static
+    // method of THIS class is not a cross-declaration cycle (see Date._add_period's
+    // comment for the general rule).
+    static fn _from_utc_epoch_nanos(total_nanos : int64, zone : TimeZone) -> DateTime {
+        var at : time.WallTime = time.WallTime.from_nanos(total_nanos, 0)
+        var local_nanos : int64 = total_nanos + zone.offset_at(at).as_nanos()
+        var local_seconds : int64 = local_nanos /: 1_000_000_000
+        var nanos_rem : int64 = _floor_mod(local_nanos, 1_000_000_000)
+        var micro : int32 = cast<int32>(nanos_rem /: 1000)
+        var epoch_day : int64 = local_seconds /: 86_400
+        var sec_of_day : int64 = _floor_mod(local_seconds, 86_400)
+        var hour : int32 = cast<int32>(sec_of_day /: 3600)
+        var minute : int32 = cast<int32>((sec_of_day % 3600) /: 60)
+        var second : int32 = cast<int32>(sec_of_day % 60)
+        var civil : _CivilDate = _civil_from_days(epoch_day)
+        var date : Date = Date(cast<int32>(civil.year), civil.month, civil.day)
+        var tm : Time = Time(hour, minute, second, micro)
+        return DateTime(date, tm, zone)
+    }
+}

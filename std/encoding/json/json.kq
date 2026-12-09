@@ -1,0 +1,1074 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+JSON (RFC 8259): read (`parse`) and write (`stringify`) a tree of `JsonValue`
+nodes. Explicit module: `import encoding.json`.
+
+A JSON value is recursive (an array/object holds other values). Koloq has no
+ergonomic recursive variant, so the module exposes a `JsonValue` CLASS — a typed
+node (null / bool / integer / float / string / array / object) with accessors —
+the equivalent of `serde_json::Value` (Rust) or Go's `interface{}` tree.
+
+Error model (per root): no `Option`/`Result`. Test a node's kind (`is_string`,
+`is_object`, ...) before reading it; an incoherent access (reading an int on a
+string node, a missing key) or malformed input throws `JsonException`.
+
+Numbers distinguish INTEGER and FLOAT at parse time (a number without `.`/`e` is
+INTEGER, otherwise FLOAT). `as_int()` requires INTEGER; `as_float()` accepts both
+(an INTEGER is promoted); `is_number()` covers both.
+
+Object key order is preserved (insertion order).
+Pure Koloq — no native JSON support required.
+@since 1.0
+#/
+module encoding.json
+
+// root backs JsonException's base (Exception → base.kqs). convert provides the
+// string number-parsing extensions used by the parser.
+#require(library="base.kqs")
+import root
+import convert
+import stdext
+
+// ---------------------------------------------------------------------------
+// Kinds and errors.
+// ---------------------------------------------------------------------------
+
+/#
+Category of a JSON node.
+@since 1.0
+#/
+export enum JsonKind {
+    NULL = 0,
+    BOOL = 1,
+    INTEGER = 2,
+    FLOAT = 3,
+    STRING = 4,
+    ARRAY = 5,
+    OBJECT = 6
+}
+
+/#
+JSON error: malformed text (parsing), or an access incoherent with a node's kind
+(e.g. `as_int` on a string, a missing key).
+@since 1.0
+#/
+export class JsonException extends root.Exception {
+    var message : string
+
+    /# Builds the JSON exception. #/
+    fn init() {
+        super.init()
+        self.message = "invalid JSON"
+    }
+
+    /#
+    Builds the JSON exception with its cause.
+    @param message What is wrong, and where for a parse error ("':' expected at line 3, column 9").
+    #/
+    fn init(message : string) {
+        super.init()
+        self.message = message
+    }
+
+    /# @returns The message. #/
+    fn to_string() -> string {
+        return self.message
+    }
+}
+
+/# `what` at the line and column of `offset` in `text` (1-based, counted in characters). #/
+fn _where(text : string, offset : int32, what : string) -> string {
+    var line : int32 = 1
+    var col : int32 = 1
+    var i : int32 = 0
+    while i < offset and i < text.len() {
+        if text.char_at(i) == '\n' {
+            line = line + 1
+            col = 1
+        } else {
+            col = col + 1
+        }
+        i = i + 1
+    }
+    return what + " at line {line}, column {col}"
+}
+
+// ---------------------------------------------------------------------------
+// JsonValue — a node of the JSON tree.
+// ---------------------------------------------------------------------------
+
+/#
+A node of a JSON tree (a value of any JSON type).
+
+Only the field matching `kind` is meaningful: `bool_val`/`int_val`/`float_val`/
+`str_val` for the scalars, `items` for an ARRAY, `entries` for an OBJECT.
+@since 1.0
+#/
+export class JsonValue implements root.Printable, root.Iterable<JsonValue> {
+    /# Discriminant ordinal (see JsonKind). #/
+    var kind_id : int32
+    var bool_val : bool
+    var int_val : int64
+    var float_val : float64
+    var str_val : string
+    var items : array<JsonValue>
+    // Object entries are held as two parallel, insertion-ordered arrays rather
+    // than a `collections.OrderedMap<string, JsonValue>` field: exporting a class
+    // that holds a monomorphised instance of an IMPORTED generic (OrderedMap) into
+    // module metadata is not yet supported by the compiler. Parallel arrays give
+    // the same insertion-ordered map semantics using only plain (exportable) array
+    // fields. `obj_keys[i]` is the key of the value at `obj_vals[i]`.
+    var obj_keys : array<string>
+    var obj_vals : array<JsonValue>
+    // The index of each key in obj_keys, once there are more than 8 (a lookup scanned
+    // every key, so building an object of k keys cost O(k²)). Made by
+    // `json_object` (an object only, not every node); kept by `set`;
+    // a lookup scans the keys when it does not cover them all.
+    var key_slots : map<string, int32>
+
+    /# Builds an empty `null` node. #/
+    fn init() var {
+        self.kind_id = 0
+        self.bool_val = false
+        self.int_val = 0
+        self.float_val = 0.0
+        self.str_val = ""
+        self.items = []
+        self.obj_keys = []
+        self.obj_vals = []
+    }
+
+    // Index of `key` in obj_keys, or -1: through key_slots when it covers every key.
+    private fn key_index(key : string) -> int32 {
+        var n : int32 = self.obj_keys.len()
+        if n > 8 and self.key_slots.len() == n {
+            if not self.key_slots.contains(key) {
+                return -1
+            }
+            var at : int32 = self.key_slots[key]
+            if at < n and self.obj_keys[at] == key {
+                return at
+            }
+        }
+        var i : int32 = 0
+        while i < n {
+            if self.obj_keys[i] == key {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /# Category of the node. @returns The `JsonKind`. #/
+    fn kind() -> enum JsonKind {
+        if self.kind_id == 0 {
+            return JsonKind.NULL
+        }
+        if self.kind_id == 1 {
+            return JsonKind.BOOL
+        }
+        if self.kind_id == 2 {
+            return JsonKind.INTEGER
+        }
+        if self.kind_id == 3 {
+            return JsonKind.FLOAT
+        }
+        if self.kind_id == 4 {
+            return JsonKind.STRING
+        }
+        if self.kind_id == 5 {
+            return JsonKind.ARRAY
+        }
+        return JsonKind.OBJECT
+    }
+
+    // — Type tests —
+
+    /# @returns `true` if the node is `null`. #/
+    fn is_null() -> bool { return self.kind_id == 0 }
+    /# @returns `true` if boolean. #/
+    fn is_bool() -> bool { return self.kind_id == 1 }
+    /# @returns `true` if an integer number. #/
+    fn is_int() -> bool { return self.kind_id == 2 }
+    /# @returns `true` if a floating-point number. #/
+    fn is_float() -> bool { return self.kind_id == 3 }
+    /# @returns `true` if a number (integer OR float). #/
+    fn is_number() -> bool { return self.kind_id == 2 or self.kind_id == 3 }
+    /# @returns `true` if a string. #/
+    fn is_string() -> bool { return self.kind_id == 4 }
+    /# @returns `true` if an array. #/
+    fn is_array() -> bool { return self.kind_id == 5 }
+    /# @returns `true` if an object. #/
+    fn is_object() -> bool { return self.kind_id == 6 }
+
+    /# The node's kind, for messages: "null", "boolean", "integer", "number", "string", "array", "object". #/
+    fn _kind_name() -> string {
+        var names : array<string, 7> = ["null", "boolean", "integer", "number", "string", "array", "object"]
+        if self.kind_id >= 0 and self.kind_id < 7 {
+            return names[self.kind_id]
+        }
+        return "node"
+    }
+
+    // — Scalar access (throw JsonException on a kind mismatch) —
+
+    /# Boolean value. @returns The boolean. @throws JsonException if not BOOL. #/
+    fn as_bool() -> bool {
+        if self.kind_id != 1 {
+            throw JsonException("not a boolean (a " + self._kind_name() + ")")
+        }
+        return self.bool_val
+    }
+
+    /# Integer value. @returns The integer. @throws JsonException if not INTEGER. #/
+    fn as_int() -> int64 {
+        if self.kind_id != 2 {
+            throw JsonException("not an integer (a " + self._kind_name() + ")")
+        }
+        return self.int_val
+    }
+
+    /#
+    Floating-point value (accepts INTEGER, promoted to float).
+    @returns The float. @throws JsonException if not numeric.
+    #/
+    fn as_float() -> float64 {
+        if self.kind_id == 3 {
+            return self.float_val
+        }
+        if self.kind_id == 2 {
+            return cast<float64>(self.int_val)
+        }
+        throw JsonException("not a number (a " + self._kind_name() + ")")
+    }
+
+    /# String value. @returns The string. @throws JsonException if not STRING. #/
+    fn as_string() -> string {
+        if self.kind_id != 4 {
+            throw JsonException("not a string (a " + self._kind_name() + ")")
+        }
+        return self.str_val
+    }
+
+    // — Array / object size and access —
+
+    /#
+    Number of elements (ARRAY) or entries (OBJECT).
+    @returns The size. @throws JsonException otherwise.
+    #/
+    fn len() -> int32 {
+        if self.kind_id == 5 {
+            return self.items.len()
+        }
+        if self.kind_id == 6 {
+            return self.obj_keys.len()
+        }
+        throw JsonException("has no size (a " + self._kind_name() + ")")
+    }
+
+    /#
+    Element of an array at `index`.
+    @param index  The index.
+    @returns      The node.
+    @throws JsonException if not ARRAY (out-of-range raises OutOfBoundException).
+    #/
+    fn at(index : int32) -> JsonValue {
+        if self.kind_id != 5 {
+            throw JsonException("not an array (a " + self._kind_name() + ")")
+        }
+        return self.items[index]
+    }
+
+    /#
+    The elements of an array, from the first: `for var item in doc["tags"]` walks them. The
+    array is not changed during the walk: a change between two turns is not defined.
+    @returns  An iterator over them.
+    @throws JsonException  If the node is not an array, when the walk starts.
+    #/
+    fn iter() -> iterator<JsonValue> {
+        if self.kind_id != 5 {
+            throw JsonException("not an array (a " + self._kind_name() + ")")
+        }
+        for var item in self.items {
+            yield item
+        }
+    }
+
+    /#
+    Whether an object has `key`.
+    @param key  The key.
+    @returns    `true` if present (always `false` for a non-OBJECT node).
+    #/
+    fn has(key : string) -> bool {
+        if self.kind_id != 6 {
+            return false
+        }
+        return self.key_index(key) >= 0
+    }
+
+    /#
+    Value of an object key.
+    @param key  The key.
+    @returns    The node.
+    @throws JsonException if not OBJECT or the key is absent.
+    #/
+    fn get(key : string) -> JsonValue {
+        if self.kind_id != 6 {
+            throw JsonException("not an object (a " + self._kind_name() + ")")
+        }
+        var idx : int32 = self.key_index(key)
+        if idx < 0 {
+            throw JsonException("no key '" + key + "'")
+        }
+        return self.obj_vals[idx]
+    }
+
+    /#
+    Object keys, in insertion order.
+    @returns The keys. @throws JsonException if not OBJECT.
+    #/
+    fn keys() -> array<string> {
+        if self.kind_id != 6 {
+            throw JsonException("not an object (a " + self._kind_name() + ")")
+        }
+        return self.obj_keys
+    }
+
+    // — Mutation (tree construction) —
+
+    /#
+    Appends an element to an array.
+    @param value  The node. @throws JsonException if not ARRAY.
+    #/
+    fn push(value : JsonValue) var {
+        if self.kind_id != 5 {
+            throw JsonException("not an array (a " + self._kind_name() + ")")
+        }
+        self.items.append(value)
+    }
+
+    /#
+    Sets/overwrites an object key.
+    @param key    The key.
+    @param value  The node. @throws JsonException if not OBJECT.
+    #/
+    fn set(key : string, value : JsonValue) var {
+        if self.kind_id != 6 {
+            throw JsonException("not an object (a " + self._kind_name() + ")")
+        }
+        var idx : int32 = self.key_index(key)
+        if idx >= 0 {
+            self.obj_vals[idx] = value
+        } else {
+            self.obj_keys.append(key)
+            self.obj_vals.append(value)
+            var count : int32 = self.obj_keys.len()
+            if count > 8 {
+                if self.key_slots.len() == count - 1 {
+                    self.key_slots[key] = count - 1
+                } else {
+                    self.key_slots = {}
+                    var k : int32 = 0
+                    while k < count {
+                        self.key_slots[self.obj_keys[k]] = k
+                        k = k + 1
+                    }
+                }
+            }
+        }
+    }
+
+    /#
+    Removes an object key and its value; the other keys keep their order.
+    @param key  The key.
+    @returns    `true` if the key was there.
+    @throws JsonException  If this node is not an OBJECT.
+    @example
+        var o : encoding.json.JsonValue = encoding.json.parse("{{\"a\": 1, \"b\": 2}}")
+        o.remove("a")  // => true
+        o.remove("a")  // => false
+        encoding.json.stringify(o)  // => "{{\"b\":2}}"
+    @since 1.0
+    #/
+    fn remove(key : string) var -> bool {
+        if self.kind_id != 6 {
+            throw JsonException("not an object (a " + self._kind_name() + ")")
+        }
+        var idx : int32 = self.key_index(key)
+        if idx < 0 {
+            return false
+        }
+        self.obj_keys.remove(idx)
+        self.obj_vals.remove(idx)
+        // The indexes after `idx` moved down: the index of the keys is made again.
+        self.key_slots = {}
+        var count : int32 = self.obj_keys.len()
+        if count > 8 {
+            var k : int32 = 0
+            while k < count {
+                self.key_slots[self.obj_keys[k]] = k
+                k = k + 1
+            }
+        }
+        return true
+    }
+
+    /#
+    Removes the element of an array at `index` and returns it; the elements after it move
+    down by one.
+    @param index  The index.
+    @returns      The node removed.
+    @throws JsonException  If this node is not an ARRAY.
+    @throws OutOfBoundException  If `index` is out of range (as `at`).
+    @example
+        var a : encoding.json.JsonValue = encoding.json.parse("[1, 2, 3]")
+        a.remove_at(0).as_int()  // => 1
+        encoding.json.stringify(a)  // => "[2,3]"
+    @since 1.0
+    #/
+    fn remove_at(index : int32) var -> JsonValue {
+        if self.kind_id != 5 {
+            throw JsonException("not an array (a " + self._kind_name() + ")")
+        }
+        var removed : JsonValue = self.items[index]
+        self.items.remove(index)
+        return removed
+    }
+
+    // — Indexers —
+
+    /#
+    The value of an object's key, as `get`: `doc["server"]["port"]`.
+    @param key  The key.
+    @returns    The node itself, not a copy: writing into it changes this tree.
+    @throws JsonException  If this node is not an OBJECT, or has no `key`.
+    @since 1.0
+    #/
+    operator [] (key : string) -> JsonValue {
+        return self.get(key)
+    }
+
+    /#
+    The element of an array at `index`, as `at`: `doc["tags"][0]`.
+    @param index  The index.
+    @returns      The node itself, not a copy.
+    @throws JsonException  If this node is not an ARRAY.
+    @throws OutOfBoundException  If `index` is out of range.
+    @since 1.0
+    #/
+    operator [] (index : int32) -> JsonValue {
+        return self.at(index)
+    }
+
+    /#
+    Sets an object's key, as `set`: a key it does not have is added.
+    @param key    The key.
+    @param value  The node.
+    @throws JsonException  If this node is not an OBJECT.
+    @example
+        var o : encoding.json.JsonValue = encoding.json.parse("{{\"a\": 1}}")
+        o["a"] = encoding.json.json_int(2)
+        encoding.json.stringify(o)  // => "{{\"a\":2}}"
+    @since 1.0
+    #/
+    operator []= (key : string, value : JsonValue) var {
+        self.set(key, value)
+    }
+
+    /#
+    Replaces the element of an array at `index`.
+    @param index  The index.
+    @param value  The node.
+    @throws JsonException  If this node is not an ARRAY.
+    @throws OutOfBoundException  If `index` is out of range.
+    @since 1.0
+    #/
+    operator []= (index : int32, value : JsonValue) var {
+        if self.kind_id != 5 {
+            throw JsonException("not an array (a " + self._kind_name() + ")")
+        }
+        self.items[index] = value
+    }
+    /#
+    The text of this value, its compact text, as `stringify` writes it: `"{x}"` and `cast<string>(x)` write it.
+    @returns The text.
+    @since 1.0
+    #/
+    operator string () -> string {
+        return stringify(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Factories.
+// ---------------------------------------------------------------------------
+
+/# `null` node. @returns The node. #/
+export fn json_null() -> JsonValue {
+    var v : JsonValue = JsonValue()
+    v.kind_id = 0
+    return v
+}
+
+/# Boolean node. @param value The value. @returns The node. #/
+export fn json_bool(value : bool) -> JsonValue {
+    var v : JsonValue = JsonValue()
+    v.kind_id = 1
+    v.bool_val = value
+    return v
+}
+
+/# Integer number node. @param value The value. @returns The node. #/
+export fn json_int(value : int64) -> JsonValue {
+    var v : JsonValue = JsonValue()
+    v.kind_id = 2
+    v.int_val = value
+    return v
+}
+
+/# Float number node. @param value The value. @returns The node. #/
+export fn json_float(value : float64) -> JsonValue {
+    var v : JsonValue = JsonValue()
+    v.kind_id = 3
+    v.float_val = value
+    return v
+}
+
+/# String node. @param value The value. @returns The node. #/
+export fn json_string(value : string) -> JsonValue {
+    var v : JsonValue = JsonValue()
+    v.kind_id = 4
+    v.str_val = value
+    return v
+}
+
+/# Empty array node (fill with `push`). @returns The node. #/
+export fn json_array() -> JsonValue {
+    var v : JsonValue = JsonValue()
+    v.kind_id = 5
+    return v
+}
+
+/# Empty object node (fill with `set`). @returns The node. #/
+export fn json_object() -> JsonValue {
+    var v : JsonValue = JsonValue()
+    v.kind_id = 6
+    v.key_slots = {}
+    return v
+}
+
+// ---------------------------------------------------------------------------
+// Serialisation.
+// ---------------------------------------------------------------------------
+
+// Escape a string's contents per RFC 8259 (the surrounding quotes are added by
+// the caller): \" and \\, the short escapes \b \f \n \r \t, \u00XX for the other
+// control characters (U+0000-U+001F), lowercase hexadecimal digits. Every
+// other character, non-ASCII included, is written as it is.
+fn escape_string(s : string) -> string {
+    // The runs of characters that need no escape taken as one slice each, the pieces
+    // joined once (a character at a time copied the text built so far: quadratic).
+    var parts : array<string> = []
+    var n : int32 = s.len()
+    var run : int32 = 0
+    var i : int32 = 0
+    while i < n {
+        var code : int32 = s.char_at(i).to_code()
+        if code >= 32 and code != 34 and code != 92 {
+            i = i + 1
+            continue
+        }
+        parts.append(s[run:i])
+        if code == 34 {
+            parts.append("\\\"")
+        } else if code == 92 {
+            parts.append("\\\\")
+        } else if code == 10 {
+            parts.append("\\n")
+        } else if code == 9 {
+            parts.append("\\t")
+        } else if code == 13 {
+            parts.append("\\r")
+        } else if code == 8 {
+            parts.append("\\b")
+        } else if code == 12 {
+            parts.append("\\f")
+        } else {
+            var hex : string = "0123456789abcdef"
+            parts.append("\\u00" + hex[code / 16:code / 16 + 1] + hex[code % 16:code % 16 + 1])
+        }
+        i = i + 1
+        run = i
+    }
+    parts.append(s[run:n])
+    return parts.join("")
+}
+
+// Build the newline + leading spaces for a pretty-printed line at `depth`.
+fn newline_indent(indent : int32, depth : int32) -> string {
+    var out : string = "\n"
+    var total : int32 = indent * depth
+    var i : int32 = 0
+    while i < total {
+        out = out + " "
+        i = i + 1
+    }
+    return out
+}
+
+// Serialise a node, optionally pretty-printed, appending its pieces to `out`.
+// `pretty` toggles indentation; `indent` is the spaces per level; `depth` is the
+// current nesting. Arrays and objects are handled INLINE (rather than via separate
+// helpers) so this stays a single self-recursive function — the declaration
+// dependency sort rejects a cycle across two mutually-recursive free functions.
+// Every level appends to the one `out`, joined once by `write_value`: a container
+// built as a string re-copied its children at each `+`, and each level its subtree.
+fn write_parts(value : JsonValue, pretty : bool, indent : int32, depth : int32, var out : array<string>) {
+    var k : int32 = value.kind_id
+    if k == 0 {
+        out.append("null")
+    } else if k == 1 {
+        if value.bool_val {
+            out.append("true")
+        } else {
+            out.append("false")
+        }
+    } else if k == 2 {
+        var iv : int64 = value.int_val
+        out.append("{iv}")
+    } else if k == 3 {
+        var fv : float64 = value.float_val
+        if not fv.is_finite() {
+            throw JsonException("a float that is not finite has no JSON form")   // RFC 8259 6: no inf, no NaN
+        }
+        out.append("{fv}")
+    } else if k == 4 {
+        out.append("\"")
+        out.append(escape_string(value.str_val))
+        out.append("\"")
+    } else if k == 5 {
+        // Array.
+        var an : int32 = value.items.len()
+        if an == 0 {
+            out.append("[]")
+            return
+        }
+        out.append("[")
+        var ai : int32 = 0
+        while ai < an {
+            if ai > 0 {
+                out.append(",")
+            }
+            if pretty {
+                out.append(newline_indent(indent, depth + 1))
+            }
+            var elem : JsonValue = value.items[ai]
+            write_parts(elem, pretty, indent, depth + 1, out)
+            ai = ai + 1
+        }
+        if pretty {
+            out.append(newline_indent(indent, depth))
+        }
+        out.append("]")
+    } else {
+        // Object.
+        var ks : array<string> = value.obj_keys
+        var on : int32 = ks.len()
+        if on == 0 {
+            out.append("{{}}")
+            return
+        }
+        out.append("{{")
+        var oi : int32 = 0
+        while oi < on {
+            if oi > 0 {
+                out.append(",")
+            }
+            if pretty {
+                out.append(newline_indent(indent, depth + 1))
+            }
+            var key : string = ks[oi]
+            out.append("\"")
+            out.append(escape_string(key))
+            if pretty {
+                out.append("\": ")
+            } else {
+                out.append("\":")
+            }
+            var child : JsonValue = value.obj_vals[oi]
+            write_parts(child, pretty, indent, depth + 1, out)
+            oi = oi + 1
+        }
+        if pretty {
+            out.append(newline_indent(indent, depth))
+        }
+        out.append("}}")
+    }
+}
+
+// Serialise a node: its pieces, joined once.
+fn write_value(value : JsonValue, pretty : bool, indent : int32, depth : int32) -> string {
+    var out : array<string> = []
+    write_parts(value, pretty, indent, depth, out)
+    return out.join("")
+}
+
+/#
+Serialises a tree to compact JSON text (no superfluous whitespace).
+@param value  The root value.
+@returns      The JSON text.
+@throws       JsonException  A float that is not finite (inf, NaN): JSON has no form for it.
+#/
+export fn stringify(value : JsonValue) -> string {
+    return write_value(value, false, 0, 0)
+}
+
+/#
+Serialises a tree to indented (readable) JSON.
+@param value   The root value.
+@param indent  Number of indentation spaces per level.
+@returns       The formatted JSON text.
+@throws        JsonException  A float that is not finite (inf, NaN): JSON has no form for it.
+#/
+export fn stringify_pretty(value : JsonValue, indent : int32) -> string {
+    return write_value(value, true, indent, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Parsing.
+// ---------------------------------------------------------------------------
+
+// A recursive-descent parser over the input string. The cursor `pos` is carried
+// in a one-element array so nested parse helpers can advance it (Koloq passes
+// scalars by value; an array is a shared reference).
+
+fn is_digit(c : string) -> bool {
+    return c >= "0" and c <= "9"
+}
+
+fn is_ws(c : string) -> bool {
+    return c == " " or c == "\n" or c == "\t" or c == "\r"
+}
+
+fn skip_ws(text : string, var pos : array<int32>) {
+    var n : int32 = text.len()
+    while pos[0] < n {
+        var c : string = text[pos[0]:pos[0]+1]
+        if is_ws(c) {
+            pos[0] = pos[0] + 1
+        } else {
+            return
+        }
+    }
+    return
+}
+
+// Parse one JSON value. Arrays and objects are handled INLINE (rather than via
+// separate helpers) so this is a single self-recursive function — the declaration
+// dependency sort rejects a cycle across mutually-recursive free functions.
+fn parse_value(text : string, var pos : array<int32>) -> JsonValue {
+    skip_ws(text, pos)
+    var n : int32 = text.len()
+    if pos[0] >= n {
+        throw JsonException(_where(text, pos[0], "a value expected, the text ends"))
+    }
+    var c : string = text[pos[0]:pos[0]+1]
+    if c == "\"" {
+        var s : string = parse_string(text, pos)
+        return json_string(s)
+    }
+    if c == "t" or c == "f" {
+        return parse_bool(text, pos)
+    }
+    if c == "n" {
+        return parse_null(text, pos)
+    }
+    if c == "-" or is_digit(c) {
+        return parse_number(text, pos)
+    }
+    if c == "[" {
+        // Array.
+        var arr : JsonValue = json_array()
+        pos[0] = pos[0] + 1
+        skip_ws(text, pos)
+        if pos[0] < n {
+            var ac : string = text[pos[0]:pos[0]+1]
+            if ac == "]" {
+                pos[0] = pos[0] + 1
+                return arr
+            }
+        }
+        var agoing : bool = true
+        while agoing {
+            var elem : JsonValue = parse_value(text, pos)
+            arr.push(elem)
+            skip_ws(text, pos)
+            if pos[0] >= n {
+                throw JsonException(_where(text, pos[0], "the text ends in an array"))
+            }
+            var asep : string = text[pos[0]:pos[0]+1]
+            if asep == "," {
+                pos[0] = pos[0] + 1
+            } else {
+                if asep == "]" {
+                    pos[0] = pos[0] + 1
+                    agoing = false
+                } else {
+                    throw JsonException(_where(text, pos[0], "',' or ']' expected"))
+                }
+            }
+        }
+        return arr
+    }
+    if c == "{{" {
+        // Object.
+        var obj : JsonValue = json_object()
+        pos[0] = pos[0] + 1
+        skip_ws(text, pos)
+        if pos[0] < n {
+            var oc : string = text[pos[0]:pos[0]+1]
+            if oc == "}" {
+                pos[0] = pos[0] + 1
+                return obj
+            }
+        }
+        var ogoing : bool = true
+        while ogoing {
+            skip_ws(text, pos)
+            if pos[0] >= n {
+                throw JsonException(_where(text, pos[0], "the text ends in an object"))
+            }
+            var q : string = text[pos[0]:pos[0]+1]
+            if q != "\"" {
+                throw JsonException(_where(text, pos[0], "a key (a string) expected"))
+            }
+            var key : string = parse_string(text, pos)
+            skip_ws(text, pos)
+            if pos[0] >= n {
+                throw JsonException(_where(text, pos[0], "the text ends after a key"))
+            }
+            var colon : string = text[pos[0]:pos[0]+1]
+            if colon != ":" {
+                throw JsonException(_where(text, pos[0], "':' expected"))
+            }
+            pos[0] = pos[0] + 1
+            var member : JsonValue = parse_value(text, pos)
+            obj.set(key, member)
+            skip_ws(text, pos)
+            if pos[0] >= n {
+                throw JsonException(_where(text, pos[0], "the text ends in an object"))
+            }
+            var osep : string = text[pos[0]:pos[0]+1]
+            if osep == "," {
+                pos[0] = pos[0] + 1
+            } else {
+                if osep == "}" {
+                    pos[0] = pos[0] + 1
+                    ogoing = false
+                } else {
+                    throw JsonException(_where(text, pos[0], "',' or '}}' expected"))
+                }
+            }
+        }
+        return obj
+    }
+    throw JsonException(_where(text, pos[0], "not the start of a value"))
+}
+
+// Consume a literal keyword (`true`/`false`/`null`) or throw.
+fn expect_literal(text : string, var pos : array<int32>, word : string) {
+    var wn : int32 = word.len()
+    var n : int32 = text.len()
+    if pos[0] + wn > n {
+        throw JsonException(_where(text, pos[0], "'" + word + "' expected"))
+    }
+    var got : string = text[pos[0]:pos[0]+wn]
+    if got != word {
+        throw JsonException(_where(text, pos[0], "'" + word + "' expected"))
+    }
+    pos[0] = pos[0] + wn
+    return
+}
+
+fn parse_bool(text : string, var pos : array<int32>) -> JsonValue {
+    var c : string = text[pos[0]:pos[0]+1]
+    if c == "t" {
+        expect_literal(text, pos, "true")
+        return json_bool(true)
+    }
+    expect_literal(text, pos, "false")
+    return json_bool(false)
+}
+
+fn parse_null(text : string, var pos : array<int32>) -> JsonValue {
+    expect_literal(text, pos, "null")
+    return json_null()
+}
+
+// The code unit of the four hex digits of a \uXXXX escape at text[at..at+4].
+// Throws JsonException when there are fewer than four, or one is not a hex digit.
+fn parse_hex4(text : string, at : int32) -> int32 {
+    if at + 4 > text.len() {
+        throw JsonException(_where(text, at, "four hex digits expected after \\u"))
+    }
+    var value : int32 = 0
+    var i : int32 = 0
+    while i < 4 {
+        var ch : char = text.char_at(at + i)
+        var d : int32 = ch.to_code()
+        if d >= 48 and d <= 57 {
+            d = d - 48
+        } else if d >= 97 and d <= 102 {
+            d = d - 87
+        } else if d >= 65 and d <= 70 {
+            d = d - 55
+        } else {
+            throw JsonException(_where(text, at, "four hex digits expected after \\u"))
+        }
+        value = value * 16 + d
+        i = i + 1
+    }
+    return value
+}
+
+// Parse a JSON string literal (cursor is on the opening quote). Decodes the
+// escapes of RFC 8259 §7: \" \\ \/ \b \f \n \r \t and \uXXXX, a character
+// outside the BMP written as its UTF-16 surrogate pair (\uD83D\uDE00). Any other
+// escape, and a surrogate without its other half (a Koloq string holds
+// characters, not UTF-16 code units), throw JsonException.
+fn parse_string(text : string, var pos : array<int32>) -> string {
+    var n : int32 = text.len()
+    // Skip the opening quote.
+    pos[0] = pos[0] + 1
+    // The pieces of the value, joined once at the end: each run of characters without
+    // an escape taken as one slice. (Adding a character at a time copied the value
+    // built so far at every step: quadratic, 1.8 GB for a string of 60,000 characters.)
+    var parts : array<string> = []
+    var run : int32 = pos[0]
+    while pos[0] < n {
+        var ch : char = text.char_at(pos[0])
+        if ch == '"' {
+            parts.append(text[run:pos[0]])
+            pos[0] = pos[0] + 1
+            return parts.join("")
+        }
+        if ch != '\\' {
+            pos[0] = pos[0] + 1
+            continue
+        }
+        parts.append(text[run:pos[0]])
+        var out : string = ""
+        pos[0] = pos[0] + 1
+        if pos[0] >= n {
+            throw JsonException(_where(text, pos[0], "the text ends in an escape"))
+        }
+        var e : string = text[pos[0]:pos[0]+1]
+        if e == "\"" or e == "\\" or e == "/" {
+            out = out + e
+        } else if e == "b" {
+            out = out + "\b"
+        } else if e == "f" {
+            out = out + "\f"
+        } else if e == "n" {
+            out = out + "\n"
+        } else if e == "r" {
+            out = out + "\r"
+        } else if e == "t" {
+            out = out + "\t"
+        } else if e == "u" {
+            var code : int32 = parse_hex4(text, pos[0] + 1)
+            pos[0] = pos[0] + 4
+            if code >= 0xDC00 and code <= 0xDFFF {
+                throw JsonException(_where(text, pos[0], "a low surrogate without its high half"))     // a low surrogate first
+            }
+            if code >= 0xD800 and code <= 0xDBFF {
+                // A high surrogate: its low half must follow, as \uDC00-\uDFFF.
+                if pos[0] + 3 > n or text[pos[0]+1:pos[0]+3] != "\\u" {
+                    throw JsonException(_where(text, pos[0], "a high surrogate without its low half"))
+                }
+                var low : int32 = parse_hex4(text, pos[0] + 3)
+                if low < 0xDC00 or low > 0xDFFF {
+                    throw JsonException(_where(text, pos[0], "a high surrogate without its low half"))
+                }
+                code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
+                pos[0] = pos[0] + 6
+            }
+            out = out + cast<string>(cast<char>(code))
+        } else {
+            throw JsonException(_where(text, pos[0], "not an escape of JSON"))         // not an escape of RFC 8259
+        }
+        pos[0] = pos[0] + 1
+        parts.append(out)
+        run = pos[0]
+    }
+    // Reached end without a closing quote.
+    throw JsonException(_where(text, pos[0], "the text ends in a string"))
+}
+
+// Parse a number; distinguishes INTEGER (no '.'/'e') from FLOAT.
+fn parse_number(text : string, var pos : array<int32>) -> JsonValue {
+    var n : int32 = text.len()
+    var start : int32 = pos[0]
+    var is_float : bool = false
+    // Optional leading minus.
+    if pos[0] < n {
+        var s : string = text[pos[0]:pos[0]+1]
+        if s == "-" {
+            pos[0] = pos[0] + 1
+        }
+    }
+    while pos[0] < n {
+        var c : string = text[pos[0]:pos[0]+1]
+        if is_digit(c) {
+            pos[0] = pos[0] + 1
+        } else {
+            if c == "." or c == "e" or c == "E" or c == "+" or c == "-" {
+                // '.'/'e'/'E' mark a float; a sign only appears in an exponent.
+                if c == "." or c == "e" or c == "E" {
+                    is_float = true
+                }
+                pos[0] = pos[0] + 1
+            } else {
+                return _number(text, start, text[start:pos[0]], is_float)
+            }
+        }
+    }
+    // Number runs to end of input.
+    return _number(text, start, text[start:pos[0]], is_float)
+}
+
+// The number `lit` read at `start`: a malformed one (`--`, `1e`, `-`) or one out of range is the
+// parser's JsonException, not convert's ConvertException (found by the parser fuzzing).
+fn _number(text : string, start : int32, lit : string, is_float : bool) -> JsonValue {
+    try {
+        if is_float {
+            var f : float64 = lit.parse_float64()
+            if not f.is_finite() {
+                throw JsonException(_where(text, start, "a number out of range"))   // `1e999`: JSON has no inf
+            }
+            return json_float(f)
+        }
+        return json_int(lit.parse_int64())
+    } catch (e : convert.ConvertException) {
+        throw JsonException(_where(text, start, "not a valid number"))
+    }
+}
+
+/#
+Parses JSON text into a `JsonValue` tree.
+@param text  The JSON text.
+@returns     The root value.
+@throws JsonException  If the text is malformed.
+#/
+export fn parse(text : string) -> JsonValue {
+    var pos : array<int32> = [0]
+    var root : JsonValue = parse_value(text, pos)
+    // Trailing content after the root value (beyond whitespace) is an error.
+    skip_ws(text, pos)
+    if pos[0] != text.len() {
+        throw JsonException(_where(text, pos[0], "text after the value"))
+    }
+    return root
+}

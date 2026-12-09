@@ -1,0 +1,415 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The generation of one compilation unit: what its analysis left (`Sema`), the
+object being made, the names given so far, the types of the virtual machine
+already made for the types of the language.
+
+Every call the generator makes into the object model goes through here, and
+can be written down as it is made (`journal`): the same lines, in the same
+order, each time: two journals of the same unit can be compared line by line --
+the first line that differs is where the two part.
+
+When the generator meets what it does not cover yet, it says where and stops
+(`stop`): nothing after that point is generated.
+
+@since 1.0
+#/
+module kqtc.codegen.typing
+
+import encoding.binary
+import kqtc.codegen.operand
+import kqtc.format.sections
+import kqtc.codegen.names
+import kqtc.codegen.types
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+import kqtc.names
+
+/# Type ids of the virtual machine the generator names. #/
+export const VM_FLOAT32 : uint32 = 8
+export const VM_FLOAT64 : uint32 = 9
+export const VM_BOOL : uint32 = 10
+export const VM_CHAR : uint32 = 11
+export const VM_STRING : uint32 = 12
+export const VM_ADDRESS : uint32 = 15
+export const VM_WCHAR : uint32 = 16
+export const VM_NONE : uint32 = 255
+
+/# A value written in the object as it is: the constant, and how a journal line holds it. #/
+export class Immediate {
+    var value : kqtc.format.sections.PoolConstant
+    var line : string
+    /# A text: its journal line is made only when a journal is written (`journal_line`). #/
+    var text_type : uint32
+
+    fn init(type_id : uint32) var {
+        self.value = kqtc.format.sections.PoolConstant(type_id)
+        self.line = ""
+        self.text_type = kqtc.codegen.typing.VM_NONE
+    }
+
+    fn operand() -> kqtc.codegen.operand.Operand {
+        return kqtc.codegen.operand.imm(self.value)
+    }
+
+    /# How a journal line holds it. #/
+    fn journal_line() -> string {
+        if self.text_type != kqtc.codegen.typing.VM_NONE {
+            return kqtc.codegen.typing.text_line(self.text_type, self.value.string_value)
+        }
+        return self.line
+    }
+}
+
+/# The journal line of the text `v`, a value of the type `type_id`. #/
+export fn text_line(type_id : uint32, v : string) -> string {
+    return "I\t{type_id}\ts\t" + kqtc.codegen.typing.text(v) + "\t~\t~"
+}
+
+/#
+ The number `v` as a value of the type `type_id`: a boolean by its truth, a
+ float -- a whole number given for one too -- as a float, a signed integer or a
+ character as it is, anything else unsigned.
+#/
+export fn immediate_int(type_id : uint32, v : int64) -> Immediate {
+    if type_id == kqtc.codegen.typing.VM_FLOAT32 or type_id == kqtc.codegen.typing.VM_FLOAT64 {
+        return kqtc.codegen.typing.immediate_float(type_id, cast<float64>(v))
+    }
+    var out : Immediate = Immediate(type_id)
+    if type_id == kqtc.codegen.typing.VM_BOOL {
+        out.value.bool_value = v != 0
+        out.line = "I\t{type_id}\tb\t" + kqtc.codegen.typing.flag(v != 0) + "\t~\t~"
+    } else if type_id <= 3 or type_id == kqtc.codegen.typing.VM_CHAR {
+        out.value.int_value = v
+        out.line = "I\t{type_id}\ti\t{v}\t~\t~"
+    } else {
+        out.value.uint_value = cast<uint64>(v)
+        out.line = "I\t{type_id}\tu\t{cast<uint64>(v)}\t~\t~"
+    }
+    return out
+}
+
+export fn immediate_float(type_id : uint32, v : float64) -> Immediate {
+    var out : Immediate = Immediate(type_id)
+    if type_id == kqtc.codegen.typing.VM_BOOL {
+        return kqtc.codegen.typing.immediate_int(type_id, cast<int64>(v))
+    }
+    out.value.float_value = v
+    var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+    w.put_f64(v)
+    var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(w.bytes(), encoding.binary.Endian.LITTLE)
+    out.line = "I\t{type_id}\tf\t{r.get_u64()}\t~\t~"
+    return out
+}
+
+/# The character of code `code` as a value of the character type `type_id`. #/
+export fn immediate_char(type_id : uint32, code : int64) -> Immediate {
+    var c : Immediate = Immediate(type_id)
+    c.value.int_value = code
+    c.line = "I\t{type_id}\ti\t{code}\t~\t~"
+    return c
+}
+
+/# The text `v` as a value of the type `type_id`: its first character for a character type, the string otherwise. #/
+export fn immediate_text(type_id : uint32, v : string) -> Immediate {
+    if type_id == kqtc.codegen.typing.VM_CHAR or type_id == kqtc.codegen.typing.VM_WCHAR {
+        var code : int64 = 0
+        if v.len() > 0 {
+            code = cast<int64>(v[0].to_code())
+        }
+        return kqtc.codegen.typing.immediate_char(type_id, code)
+    }
+    var out : Immediate = Immediate(type_id)
+    out.value.string_value = v
+    out.text_type = type_id
+    return out
+}
+
+export class Session {
+    var s : kqtc.frontend.sema.Sema
+    /# The root node of the unit. #/
+    var root : int32
+    /# The types of the unit (shared with the object, `kqtc.codegen.session`). #/
+    var types : kqtc.codegen.types.TypeBuilder
+    /# The package of the unit, written with each DEBUG file; "" when the build names none. #/
+    var debug_package : string
+    var names : kqtc.codegen.names.Names
+    /# The type made for each type of the language, by its name. #/
+    var vm_types : map<string, uint32>
+    var journaling : bool
+    var journal : array<string>
+    /# The variables each block must give a value when the program runs, in the order they were met. #/
+    var init_code : map<int32, array<int32>>
+    /# The types made for actors: an actor is passed as an address. #/
+    var actors : map<uint32, bool>
+    /# The variables that hold the address of what they name: those of the `catch` clauses. #/
+    var by_reference : map<int32, bool>
+    /# The files the unit is made of, and the line each starts at; the one the last debug line was in. #/
+    var files : array<string>
+    var file_lines : array<int32>
+    /# The function being generated, -1 outside one, and its name. #/
+    var function : int32
+    var function_name : string
+    /# The functions named without being called: one may be reached through its value. #/
+    var value_referenced : map<int32, bool>
+    /# What the generator stopped on; empty while it goes on. #/
+    var stopped : string
+    /# Where the generation stopped, and on what: the diagnostic of the stop (0 when no node). #/
+    var stopped_line : int32
+    var stopped_column : int32
+    /# The file of a library's generic source the stop is in, "" for one of the unit. #/
+    var stopped_file : string
+    var stopped_what : string
+    /#
+     Whether the unit is built for a dynamic library (the `wrapper`
+     option): each variable it exports gets the functions `__get_<name>` and
+     `__set_<name>`, which a program reaches it by.
+    #/
+    var wrapper : bool
+
+    fn init(s : kqtc.frontend.sema.Sema, root : int32, debug : bool, journaling : bool) var {
+        self.s = s
+        self.root = root
+        self.types = kqtc.codegen.types.TypeBuilder()
+        self.debug_package = ""
+        self.names = kqtc.codegen.names.Names()
+        self.vm_types = {}
+        self.journaling = journaling
+        self.fn_values_by_value = false
+        self.journal = []
+        self.stopped = ""
+        self.stopped_line = 0
+        self.stopped_column = 0
+        self.stopped_file = ""
+        self.stopped_what = ""
+        self.wrapper = false
+        self.init_code = {}
+        self.actors = {}
+        self.by_reference = {}
+        for var clause in s.catch_var.keys() {
+            self.by_reference[s.catch_var[clause]] = true
+        }
+        self.files = []
+        self.file_lines = []
+        var n : int32 = 0
+        while n < s.tree.count() {
+            if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.DIRECTIVE_DECL and s.tree.extra_text(n, kqtc.frontend.ast.Attr.KEY) == "koloq_file" {
+                // Its path from the source root when the directive gives one.
+                var recorded : string = kqtc.frontend.sema.directive_text(s, n, "path")
+                if recorded.len() == 0 {
+                    recorded = kqtc.frontend.sema.directive_text(s, n, "file")
+                }
+                self.files.append(recorded)
+                self.file_lines.append(s.tree.lines[n])
+            }
+            n = n + 1
+        }
+        if s.generated_file.len() > 0 {
+            // Named as starting at line 0, after the files of the unit: the first file of a line wins.
+            self.files.append(s.generated_file)
+            self.file_lines.append(0)
+        }
+        self.function = -1
+        self.function_name = ""
+        self.value_referenced = {}
+        for var id in s.expr_fn.keys() {
+            for var f in s.symbols.functions(s.expr_fn[id]) {
+                self.value_referenced[f] = true
+                if s.value_thunk.contains(f) {
+                    self.value_referenced[s.value_thunk[f]] = true
+                }
+            }
+            for var f in s.symbols.f_instances[s.expr_fn[id]] {
+                self.value_referenced[f] = true
+            }
+        }
+        if journaling {
+            var flag : int32 = 0
+            if debug {
+                flag = 1
+            }
+            self.journal.append("new\t{flag}")
+        }
+    }
+
+    fn stop(n : int32, what : string) var {
+        if self.stopped.len() > 0 {
+            return
+        }
+        // The nearest node with a position; the driver places it in its file, as a diagnostic of the analysis.
+        var at : int32 = n
+        var hops : int32 = 0
+        while at >= 0 and self.s.tree.lines[at] < 0 and hops < 64 {
+            at = self.s.tree.parents[at]
+            hops = hops + 1
+        }
+        if at >= 0 and self.s.tree.lines[at] >= 0 {
+            var line : int32 = self.s.tree.lines[at]
+            self.stopped = "{line}:{self.s.tree.columns[at]} " + what
+            self.stopped_line = line
+            self.stopped_column = self.s.tree.columns[at]
+            var source : int32 = kqtc.codegen.names.source_origin(self.s, at)
+            if source >= 0 and self.s.source_files.contains(source) {
+                self.stopped_file = self.s.source_files[source]
+                self.stopped_line = line + kqtc.codegen.names.lines_before(self.s, at)
+            }
+        } else {
+            self.stopped = what
+        }
+        self.stopped_what = what
+    }
+
+    fn going() -> bool {
+        return self.stopped.len() == 0
+    }
+
+    fn enter(f : int32) var {
+        self.function = f
+        self.s.body_fn = f
+        self.s.body_class = -1
+        if self.s.body_owner.contains(f) {
+            self.s.body_class = self.s.body_owner[f]
+        } else if self.s.instance_of.contains(f) {
+            // An instance of a generic method: analysed as a method of its class.
+            self.s.body_class = kqtc.frontend.sema.class_holding(self.s, self.s.instance_of[f])
+        }
+        self.s.body_return = self.s.type_in(self.s.fn_return, f)
+        self.s.body_returns = self.s.tree.child(f, kqtc.frontend.ast.Role.RETURN_TYPE) >= 0
+    }
+
+    fn leave() var {
+        self.function = -1
+        self.function_name = ""
+        self.s.body_fn = -1
+        self.s.body_class = -1
+        self.s.body_return = -1
+        self.s.body_returns = false
+    }
+
+    fn evaluate(expr : int32) var -> int32 {
+        var pending : bool = self.s.met_pending
+        self.s.met_pending = false
+        self.s.muted = self.s.muted + 1
+        var v : int32 = kqtc.frontend.sema.evaluate(self.s, expr, false)
+        self.s.muted = self.s.muted - 1
+        self.s.met_pending = pending
+        return v
+    }
+
+    fn path_value(id : int32) var -> int32 {
+        var pending : bool = self.s.met_pending
+        self.s.met_pending = false
+        self.s.muted = self.s.muted + 1
+        var v : int32 = kqtc.frontend.sema.path_value(self.s, id, id, false)
+        self.s.muted = self.s.muted - 1
+        self.s.met_pending = pending
+        return v
+    }
+
+    fn place_declared(target : int32) var -> int32 {
+        var v : int32 = self.path_value(target)
+        if v < 0 {
+            return -1
+        }
+        return self.s.values.types[v]
+    }
+
+    fn place_type(target : int32) var -> int32 {
+        var declared : int32 = self.place_declared(target)
+        if declared < 0 {
+            return -1
+        }
+        return kqtc.frontend.sema.true_type(self.s, declared)
+    }
+
+    /# When set, a function value is the `__nx_funcobj` tuple by value (its environment and its code), not a function reference: the type of `fn(...)` converts to it. #/
+    var fn_values_by_value : bool
+
+    fn is_external(n : int32) -> bool {
+        return self.s.external.contains(n) or self.s.tree.flag(n, kqtc.frontend.ast.Attr.EXTERNAL)
+    }
+
+    fn note(line : string) var {
+        if self.journaling {
+            self.journal.append(line)
+        }
+    }
+
+}
+
+/# A boolean as a journal line holds it. #/
+export fn flag(value : bool) -> string {
+    if value {
+        return "1"
+    }
+    return "0"
+}
+
+/# A text as a journal line holds it: `r` and the text when it can stand as it is, `s` and its bytes in hexadecimal otherwise. #/
+export fn text(value : string) -> string {
+    var bytes : array<uint8> = value.encode_utf8()
+    var plain : bool = true
+    for var b in bytes {
+        if b < 0x20 or b > 0x7E {
+            plain = false
+        }
+    }
+    if plain {
+        return "r" + value
+    }
+    var digits : string = "0123456789abcdef"
+    var out : string = "s"
+    for var b in bytes {
+        var high : int32 = cast<int32>(b) / 16
+        var low : int32 = cast<int32>(b) % 16
+        out = out + digits.substring(high, high + 1) + digits.substring(low, low + 1)
+    }
+    return out
+}
+
+/#
+ Whether `decl` is a variable of a module loaded from a dynamic library, read
+ and written through its accessors: a global of the module or a static
+ variable of one of its classes, not a parameter, an attribute or a local of
+ one of its functions, classes or blocks.
+#/
+export fn is_dynamic_var(u : Session, decl : int32) -> bool {
+    if decl < 0 or u.s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.VAR_DECL {
+        return false
+    }
+    var node : int32 = u.s.tree.parents[decl]
+    // A static variable of a class is a global of the module of its class.
+    var static_of : int32 = -1
+    if node >= 0 and u.s.tree.kinds[node] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER and u.s.tree.flag(node, kqtc.frontend.ast.Attr.STATIC) {
+        var holder : int32 = u.s.tree.parents[node]
+        while holder >= 0 and u.s.tree.kinds[holder] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            holder = u.s.tree.parents[holder]
+        }
+        static_of = holder
+    }
+    while node >= 0 {
+        var kind : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[node]
+        if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            return u.s.tree.flag(node, kqtc.frontend.ast.Attr.DYNAMIC)
+        }
+        if node == static_of {
+            // Above the class: the block of its module, or the module.
+            node = u.s.tree.parents[node]
+            continue
+        }
+        if kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or kind == kqtc.frontend.ast.NodeKind.CLASS_DECL or kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL
+                or kind == kqtc.frontend.ast.NodeKind.OPERATOR_DECL or kind == kqtc.frontend.ast.NodeKind.EXTENSION_DECL or kind == kqtc.frontend.ast.NodeKind.LAMBDA {
+            return false
+        }
+        if kind == kqtc.frontend.ast.NodeKind.BLOCK {
+            // The body block of the module holds its globals.
+            var up : int32 = u.s.tree.parents[node]
+            if up < 0 or u.s.tree.kinds[up] != kqtc.frontend.ast.NodeKind.MODULE_DECL {
+                return false
+            }
+        }
+        node = u.s.tree.parents[node]
+    }
+    return false
+}

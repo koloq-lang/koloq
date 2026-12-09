@@ -1,0 +1,396 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+A built package in an OCI registry or an OCI layout on disk (`koloq` spec 5.11): the
+addresses `oci://<registry>[:<port>]/<repository>(:<tag> | @sha256:<digest>)` and
+`oci-layout:<directory>(:<tag> | @sha256:<digest>)`, the manifests and indexes that hold a
+`.kqp` as their one layer, the registry's token authentication, and the client that pulls
+and pushes them over HTTPS. The `.kqp` is the layer as it is: the layer's digest is the
+archive's SHA-256, the checksum an index names.
+@since 1.0
+#/
+module kqtc.pkg.oci
+
+import root
+import stdext
+import kqtc.pkg.errors
+import kqtc.pkg.util
+
+/# The scheme of a registry address. #/
+export const SCHEME : string = "oci://"
+
+/# The prefix of an OCI layout on disk. #/
+export const LAYOUT_PREFIX : string = "oci-layout:"
+
+/# Whether `location` is an `oci://` address. @param location The location. @returns The answer. #/
+export fn is_oci(location : string) -> bool {
+    return location.starts_with(SCHEME)
+}
+
+/# Whether `location` is an `oci-layout:` address. @param location The location. @returns The answer. #/
+export fn is_layout(location : string) -> bool {
+    return location.starts_with(LAYOUT_PREFIX)
+}
+
+/# What an `oci://` or `oci-layout:` address names. #/
+export class Reference {
+    /# The address as it was given. #/
+    var text : string
+    /# True for a layout on disk, false for a registry. #/
+    var layout : bool
+    /# The registry's host, with its port when the address names one ("" for a layout). #/
+    var registry : string
+    /# The repository (a registry), or the layout's directory. #/
+    var repository : string
+    /# The tag, "" for none. #/
+    var tag : string
+    /# The digest, `sha256:<hex>`, "" for none: it wins over the tag. #/
+    var digest : string
+
+    /# An empty reference. #/
+    fn init() var {
+        self.text = ""
+        self.layout = false
+        self.registry = ""
+        self.repository = ""
+        self.tag = ""
+        self.digest = ""
+    }
+
+    /# The tag or the digest the registry is asked for: the digest when there is one. @returns It. #/
+    fn reference() -> string {
+        if self.digest.len() > 0 {
+            return self.digest
+        }
+        return self.tag
+    }
+
+    /# The host the HTTP requests go to: `docker.io` is served by `registry-1.docker.io`. @returns It. #/
+    fn api_host() -> string {
+        if self.registry == "docker.io" or self.registry == "index.docker.io" {
+            return "registry-1.docker.io"
+        }
+        return self.registry
+    }
+
+    /# The base URL of the registry's API, `https://<host>/v2/` (HTTP for the loopback). @returns It. #/
+    fn api_base() -> string {
+        var scheme : string = "https"
+        if is_loopback(self.registry) {
+            scheme = "http"
+        }
+        return "{scheme}://{self.api_host()}/v2/"
+    }
+
+    /# The same repository at another tag. @param tag The tag. @returns The reference. #/
+    fn with_tag(tag : string) -> Reference {
+        var r : Reference = Reference()
+        r.layout = self.layout
+        r.registry = self.registry
+        r.repository = self.repository
+        r.tag = tag
+        r.text = self.base_text() + ":" + tag
+        return r
+    }
+
+    /# The same repository at a digest. @param digest The digest. @returns The reference. #/
+    fn with_digest(digest : string) -> Reference {
+        var r : Reference = Reference()
+        r.layout = self.layout
+        r.registry = self.registry
+        r.repository = self.repository
+        r.digest = digest
+        r.text = self.base_text() + "@" + digest
+        return r
+    }
+
+    /# The address without its tag or digest: `oci://<registry>/<repository>`. @returns It. #/
+    fn base_text() -> string {
+        if self.layout {
+            return LAYOUT_PREFIX + self.repository
+        }
+        return SCHEME + self.registry + "/" + self.repository
+    }
+}
+
+/# Whether `host` (with or without a port) is the loopback. @param host The host. @returns The answer. #/
+export fn is_loopback(host : string) -> bool {
+    var h : string = _host_only(host)
+    return h == "localhost" or h == "127.0.0.1" or h == "::1" or h == "[::1]"
+}
+
+fn _host_only(host : string) -> string {
+    if host.starts_with("[") {
+        var close : int32 = host.find("]")
+        if close > 0 {
+            return host.substring(0, close + 1)
+        }
+        return host
+    }
+    var colon : int32 = _last_find(host, ":")
+    if colon > 0 {
+        return host.substring(0, colon)
+    }
+    return host
+}
+
+/# Whether `digest` is `sha256:` and 64 lowercase hexadecimal digits. @param digest The text. @returns The answer. #/
+export fn is_digest(digest : string) -> bool {
+    if not digest.starts_with("sha256:") or digest.len() != 71 {
+        return false
+    }
+    var i : int32 = 7
+    while i < 71 {
+        var c : char = digest.char_at(i)
+        if not ((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f')) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/# Whether `tag` is an OCI tag: `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`. @param tag The text. @returns The answer. #/
+export fn is_tag(tag : string) -> bool {
+    if tag.len() == 0 or tag.len() > 128 {
+        return false
+    }
+    var i : int32 = 0
+    while i < tag.len() {
+        var c : char = tag.char_at(i)
+        var word : bool = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+        if not word and (i == 0 or (c != '.' and c != '-')) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/#
+Whether `repository` is an OCI repository name: components of `[a-z0-9]` separated by
+`.`, `_`, `__` or dashes, joined by `/`.
+@param repository  The text.
+@returns           The answer.
+#/
+export fn is_repository(repository : string) -> bool {
+    if repository.len() == 0 {
+        return false
+    }
+    for var part in repository.split("/") {
+        if part.len() == 0 {
+            return false
+        }
+        var i : int32 = 0
+        var previous_alnum : bool = false
+        while i < part.len() {
+            var c : char = part.char_at(i)
+            var alnum : bool = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9')
+            if alnum {
+                previous_alnum = true
+                i = i + 1
+                continue
+            }
+            if not previous_alnum {
+                return false
+            }
+            if c == '.' {
+                i = i + 1
+            } else if c == '_' {
+                i = i + 1
+                if i < part.len() and part.char_at(i) == '_' {
+                    i = i + 1
+                }
+            } else if c == '-' {
+                while i < part.len() and part.char_at(i) == '-' {
+                    i = i + 1
+                }
+            } else {
+                return false
+            }
+            previous_alnum = false
+        }
+        if not previous_alnum {
+            return false
+        }
+    }
+    return true
+}
+
+/# The tag of a package's version: the version, `+` written `_`. @param version The version. @returns The tag. #/
+export fn version_tag(version : string) -> string {
+    return version.replace("+", "_")
+}
+
+/# The tag a layout gives a package's version: `<name>-<version tag>`. @param name The package. @param version Its version. @returns The tag. #/
+export fn layout_tag(name : string, version : string) -> string {
+    return name + "-" + version_tag(version)
+}
+
+fn _bad_address(location : string) {
+    kqtc.pkg.errors.source_error("{location}: an oci:// address names a version: oci://<registry>/<repository>:<tag> or @sha256:<digest>", "")
+}
+
+/# Splits `rest` into what precedes its tag or digest, and fills `r.tag` and `r.digest`. #/
+fn _split_reference(location : string, rest : string, var r : Reference, separators : string) -> string {
+    var body : string = rest
+    var at : int32 = _last_find(body, "@")
+    if at >= 0 {
+        r.digest = body.substring(at + 1, body.len())
+        body = body.substring(0, at)
+        if not is_digest(r.digest) {
+            kqtc.pkg.errors.source_error("{location}: '{r.digest}' is not a digest: sha256:<64 hexadecimal digits>", "")
+        }
+    }
+    // The tag follows the last ':' after the last path separator.
+    var last_sep : int32 = -1
+    var i : int32 = 0
+    while i < body.len() {
+        if separators.contains(body.substring(i, i + 1)) {
+            last_sep = i
+        }
+        i = i + 1
+    }
+    var colon : int32 = _last_find(body, ":")
+    if colon > last_sep and colon > 0 {
+        r.tag = body.substring(colon + 1, body.len())
+        body = body.substring(0, colon)
+        if not is_tag(r.tag) {
+            kqtc.pkg.errors.source_error("{location}: '{r.tag}' is not a tag: [A-Za-z0-9_][A-Za-z0-9._-]*, at most 128 characters", "")
+        }
+    }
+    return body
+}
+
+/#
+Parses an `oci://` address (`koloq` spec 5.11 rule 1).
+@param location  `oci://<registry>[:<port>]/<repository>(:<tag>|@sha256:<hex>)`.
+@returns         What it names.
+@throws kqtc.pkg.errors.SourceException  An address without a version, a bad name.
+#/
+export fn parse(location : string) -> Reference {
+    var r : Reference = Reference()
+    r.text = location
+    if is_layout(location) {
+        return parse_layout(location, "")
+    }
+    if not is_oci(location) {
+        kqtc.pkg.errors.source_error("{location}: not an oci:// address", "")
+    }
+    var rest : string = location.substring(SCHEME.len(), location.len())
+    var slash : int32 = rest.find("/")
+    if slash <= 0 {
+        _bad_address(location)
+    }
+    r.registry = rest.substring(0, slash)
+    var path : string = _split_reference(location, rest.substring(slash + 1, rest.len()), r, "/")
+    if r.tag.len() == 0 and r.digest.len() == 0 {
+        _bad_address(location)
+    }
+    if not is_repository(path) {
+        kqtc.pkg.errors.source_error("{location}: '{path}' is not a repository name: lowercase letters and digits, separated by '.', '_', '__', '-' or '/'", "")
+    }
+    r.repository = path
+    return r
+}
+
+/#
+Parses an `oci://<registry>/<repository>` address with neither tag nor digest: a target to
+push to, whose tag is the version (`koloq` spec 9.8 rule 1).
+@param location  The address.
+@returns         What it names, without tag nor digest.
+@throws kqtc.pkg.errors.SourceException  A tag or a digest, a bad name.
+#/
+export fn parse_repository(location : string) -> Reference {
+    var r : Reference = Reference()
+    r.text = location
+    if not is_oci(location) {
+        kqtc.pkg.errors.source_error("{location}: not an oci:// address", "")
+    }
+    var rest : string = location.substring(SCHEME.len(), location.len())
+    var slash : int32 = rest.find("/")
+    if slash <= 0 {
+        kqtc.pkg.errors.source_error("{location}: oci://<registry>/<repository> expected", "")
+    }
+    r.registry = rest.substring(0, slash)
+    var path : string = _split_reference(location, rest.substring(slash + 1, rest.len()), r, "/")
+    if r.tag.len() > 0 or r.digest.len() > 0 {
+        kqtc.pkg.errors.source_error("--upload {location}: the tag is the version: give oci://<registry>/<repository>", "")
+    }
+    if not is_repository(path) {
+        kqtc.pkg.errors.source_error("{location}: '{path}' is not a repository name: lowercase letters and digits, separated by '.', '_', '__', '-' or '/'", "")
+    }
+    r.repository = path
+    return r
+}
+
+/#
+Parses an `oci-layout:` address (`koloq` spec 5.11 rule 5): the directory, then its tag
+after the last ':' that follows the last '/' or '\' (a Windows drive stays in the path).
+@param location  `oci-layout:<directory>(:<tag>|@sha256:<hex>)`.
+@param base      The directory a relative path is taken from ("" for the current one).
+@returns         What it names; `repository` is the directory, made absolute.
+@throws kqtc.pkg.errors.SourceException  An address without a version.
+#/
+export fn parse_layout(location : string, base : string) -> Reference {
+    var r : Reference = Reference()
+    r.text = location
+    r.layout = true
+    var rest : string = location.substring(LAYOUT_PREFIX.len(), location.len())
+    var dir : string = _split_reference(location, rest, r, "/\\")
+    // A drive letter alone ("C") is not a directory followed by a tag.
+    if r.tag.len() > 0 and dir.len() == 1 {
+        dir = dir + ":" + r.tag
+        r.tag = ""
+    }
+    if dir.len() == 0 or (r.tag.len() == 0 and r.digest.len() == 0) {
+        kqtc.pkg.errors.source_error("{location}: an oci-layout: address names a version: oci-layout:<directory>:<tag> or @sha256:<digest>", "")
+    }
+    if not kqtc.pkg.util.is_absolute(dir) and base.len() > 0 {
+        dir = kqtc.pkg.util.join(base, dir)
+    }
+    r.repository = kqtc.pkg.util.abspath(dir)
+    return r
+}
+
+/# Where `sub` last occurs in `text`, -1 when it does not. #/
+fn _last_find(text : string, sub : string) -> int32 {
+    var at : int32 = -1
+    var next : int32 = text.find(sub)
+    while next >= 0 {
+        at = next
+        next = text.find(sub, next + 1)
+    }
+    return at
+}
+
+/#
+An `oci-layout:` address with its directory made absolute against `base` (a dependency's
+layout is relative to its project, spec 5.11 rule 5).
+@param location  The address.
+@param base      The project's directory.
+@returns         The address, its directory absolute.
+#/
+export fn layout_absolute(location : string, base : string) -> string {
+    var r : Reference = parse_layout(location, base)
+    if r.digest.len() > 0 {
+        return LAYOUT_PREFIX + r.repository + "@" + r.digest
+    }
+    return LAYOUT_PREFIX + r.repository + ":" + r.tag
+}
+
+/#
+An `oci-layout:` address with its directory relative to `root`, `/`-separated (what the
+lock records).
+@param location  The address, its directory absolute.
+@param root      The project's directory.
+@returns         The address.
+#/
+export fn layout_relative(location : string, root : string) -> string {
+    var r : Reference = parse_layout(location, "")
+    var dir : string = kqtc.pkg.util.slashes(kqtc.pkg.util.relpath(r.repository, kqtc.pkg.util.abspath(root)))
+    if r.digest.len() > 0 {
+        return LAYOUT_PREFIX + dir + "@" + r.digest
+    }
+    return LAYOUT_PREFIX + dir + ":" + r.tag
+}

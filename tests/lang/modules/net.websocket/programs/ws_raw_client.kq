@@ -1,0 +1,141 @@
+/*
+WebSocket frames read and written byte for byte: a raw TCP client against
+ws_server, with a handshake of its own. The frames' headers are bytes, not text: a
+socket's text is UTF-8, so a header 0x81 written as text would go out as the two bytes
+C2 81, and a masked payload's bytes >= 0x80 read as text would be decoded, which only a Koloq peer, wrong the
+same way, could read back. Checks the echo of a text with a UTF-8 character and of binary
+bytes >= 0x80, as a browser would see them; text above U+00FF in both directions; a close
+reason cut to 123 bytes on a character boundary; and, on a second connection, a text
+frame that is not UTF-8, which the server must answer with a close 1007.
+*/
+
+program ws_raw_client
+
+import io
+import env
+import net.addr
+import net.socket
+
+fn hex(data : array<uint8>) -> string {
+    var digits : string = "0123456789abcdef"
+    var out : array<string> = []
+    for var b in data {
+        var v : int32 = cast<int32>(b)
+        out.append(digits.substring(v / 16, v / 16 + 1) + digits.substring(v % 16, v % 16 + 1))
+    }
+    return out.join(" ")
+}
+
+// A client frame: FIN, the opcode, masked with a fixed key.
+fn frame(opcode : int32, payload : array<uint8>) -> array<uint8> {
+    var key : array<uint8> = [cast<uint8>(0x37), cast<uint8>(0xfa), cast<uint8>(0x21), cast<uint8>(0x3d)]
+    var out : array<uint8> = [cast<uint8>(128 + opcode), cast<uint8>(128 + payload.len())]
+    for var k in key {
+        out.append(k)
+    }
+    var i : int32 = 0
+    while i < payload.len() {
+        out.append(cast<uint8>(cast<int32>(payload[i]) ^ cast<int32>(key[i % 4])))
+        i = i + 1
+    }
+    return out
+}
+
+// Reads exactly n bytes.
+fn take(var s : net.socket.Socket, n : int32) -> array<uint8> {
+    var out : array<uint8> = []
+    while out.len() < n {
+        var got : array<uint8> = s.recv(n - out.len())
+        if got.len() == 0 {
+            return out
+        }
+        for var b in got {
+            out.append(b)
+        }
+    }
+    return out
+}
+
+// Connects and runs the opening handshake; prints the server's status line.
+fn open_ws(port : int64) -> net.socket.Socket {
+    var addr : struct net.addr.SocketAddr = {
+        ip: { text: "127.0.0.1", version: enum net.addr.IpVersion.V4 },
+        port: cast<uint16>(port)
+    }
+    var s : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+    s.connect(addr)
+    _ = s.send_string("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    // the answer's head, to its blank line
+    var head : array<uint8> = []
+    var ended : bool = false
+    while not ended {
+        var b : array<uint8> = take(s, 1)
+        if b.len() == 0 {
+            ended = true
+        } else {
+            head.append(b[0])
+            var n : int32 = head.len()
+            ended = n >= 4 and head[n - 4] == cast<uint8>(13) and head[n - 3] == cast<uint8>(10) and head[n - 2] == cast<uint8>(13) and head[n - 1] == cast<uint8>(10)
+        }
+    }
+    var head_text : string = head.from_utf8()
+    io.println("handshake: " + head_text.split("\r\n")[0] + ", accept " + (head_text.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") ? "right" : "wrong"))
+    return s
+}
+
+// Reads one unmasked server frame with a payload under 126 bytes; prints its header and payload.
+fn read_frame(var s : net.socket.Socket, label : string) -> array<uint8> {
+    var h : array<uint8> = take(s, 2)
+    if h.len() < 2 {
+        io.println(label + ": connection closed")
+        return []
+    }
+    var body : array<uint8> = take(s, cast<int32>(h[1]) & 127)
+    io.println(label + ": " + hex(h) + " | " + hex(body))
+    return body
+}
+
+fn main() {
+    var port : int64 = env.require_int("KOLOQ_WS_TEST_PORT")
+    var s : net.socket.Socket = open_ws(port)
+
+    // a text with a UTF-8 character: echoed with "echo:" in front
+    _ = s.send(frame(1, "héllo".encode_utf8()))
+    var h : array<uint8> = take(s, 2)
+    var body : array<uint8> = take(s, cast<int32>(h[1]))
+    io.println("text frame: " + hex(h) + " | " + hex(body) + " | " + body.from_utf8())
+
+    // binary bytes >= 0x80: echoed as they are
+    _ = s.send(frame(2, [cast<uint8>(0x80), cast<uint8>(0xff), cast<uint8>(0x01), cast<uint8>(0xc3)]))
+    h = take(s, 2)
+    body = take(s, cast<int32>(h[1]))
+    io.println("binary frame: " + hex(h) + " | " + hex(body))
+
+    // a text the server writes, with characters above U+00FF: their UTF-8 bytes
+    _ = s.send(frame(1, "greet".encode_utf8()))
+    body = read_frame(s, "greet frame")
+    io.println("greet text: " + (body.is_valid_utf8() ? body.from_utf8() : "not UTF-8"))
+
+    // a text the server reads: "count:日本" is 8 characters, 12 bytes
+    _ = s.send(frame(1, "count:日本".encode_utf8()))
+    body = read_frame(s, "count frame")
+    io.println("count text: " + body.from_utf8())
+
+    // a close reason of 125 bytes: cut to 122, the last whole character within 123
+    _ = s.send(frame(1, "close-long".encode_utf8()))
+    body = read_frame(s, "close frame")
+    if body.len() >= 2 {
+        var reason : array<uint8> = body[2:body.len()]
+        io.println("close code: {cast<int32>(body[0]) * 256 + cast<int32>(body[1])}, reason bytes: {reason.len()}, reason: " + (reason.is_valid_utf8() ? reason.from_utf8() : "not UTF-8"))
+    }
+    s.close()
+
+    // a second connection: a text frame that is not UTF-8 (C3 then '(') fails it with 1007
+    var s2 : net.socket.Socket = open_ws(port)
+    _ = s2.send(frame(1, [cast<uint8>(0x68), cast<uint8>(0xc3), cast<uint8>(0x28)]))
+    body = read_frame(s2, "invalid text answer")
+    if body.len() >= 2 {
+        io.println("close code: {cast<int32>(body[0]) * 256 + cast<int32>(body[1])}")
+    }
+    s2.close()
+}

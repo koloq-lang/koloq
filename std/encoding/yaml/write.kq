@@ -1,0 +1,390 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// encoding.yaml: writing a YamlValue as YAML.
+module encoding.yaml
+
+
+// ---------------------------------------------------------------------------
+// Serialization.
+// ---------------------------------------------------------------------------
+
+/#
+Formatting options for `stringify_with`.
+@field indent       Spaces per nesting level (block style). Minimum 1.
+@field flow_arrays  Emit arrays as flow (`[a, b]`) instead of block (`- a`).
+@field flow_tables  Emit tables as flow (`{a: 1}`) instead of block (`a: 1`).
+@field sort_keys    Sort table keys alphabetically (otherwise insertion order).
+@since 1.0
+#/
+export struct StringifyOptions {
+    indent : int32,
+    flow_arrays : bool,
+    flow_tables : bool,
+    sort_keys : bool
+}
+
+/#
+Default options: `indent=2`, block style throughout, insertion order.
+@returns The options.
+#/
+export fn default_stringify_options() -> struct StringifyOptions {
+    var o : struct StringifyOptions
+    o.indent = 2
+    o.flow_arrays = false
+    o.flow_tables = false
+    o.sort_keys = false
+    return o
+}
+
+// The keys in code point order.
+fn _sorted_keys(keys : array<string>) -> array<string> {
+    var out : array<string> = keys
+    out.sort()
+    return out
+}
+
+fn _table_keys_for_output(value : YamlValue, options : struct StringifyOptions) -> array<string> {
+    if options.sort_keys {
+        return _sorted_keys(value.obj_keys)
+    }
+    return value.obj_keys
+}
+
+// Each run that needs no escape copied as one slice, the pieces joined once (a
+// character at a time copied the text built so far: quadratic).
+fn _escape_double(s : string) -> string {
+    var parts : array<string> = []
+    var n : int32 = s.len()
+    var run : int32 = 0
+    var i : int32 = 0
+    while i < n {
+        var c : char = s.char_at(i)
+        var e : string = ""
+        if c == '"' {
+            e = "\\\""
+        } else if c == '\\' {
+            e = "\\\\"
+        } else if c == '\n' {
+            e = "\\n"
+        } else if c == '\t' {
+            e = "\\t"
+        } else if c == '\r' {
+            e = "\\r"
+        }
+        if e != "" {
+            parts.append(s[run:i])
+            parts.append(e)
+            run = i + 1
+        }
+        i = i + 1
+    }
+    if run == 0 {
+        return s
+    }
+    parts.append(s[run:n])
+    return parts.join("")
+}
+
+// Whether `s` contains a character that would be misread as structural if
+// written bare (a plain scalar).
+fn _contains_problem_char(s : string) -> bool {
+    var n : int32 = s.len()
+    var i : int32 = 0
+    var found : bool = false
+    while not found and i < n {
+        var c : string = s[i:i + 1]
+        if c == "\n" or c == "\t" or c == "#" {
+            found = true
+        } else if c == ":" and (i + 1 >= n or s[i + 1:i + 2] == " ") {
+            found = true
+        } else {
+            i = i + 1
+        }
+    }
+    return found
+}
+
+// Conservative check: quote `s` unless it is certain to round-trip as the
+// same STRING value if re-parsed bare. Errs on the side of over-quoting
+// (e.g. a comma is only dangerous inside flow collections, but this quotes
+// it everywhere) rather than under-quoting.
+fn _needs_quoting(s : string) -> bool {
+    if s == "" {
+        return true
+    }
+    var first : string = s[0:1]
+    var last : string = s[s.len() - 1:s.len()]
+    if first == " " or last == " " or first == "\t" or last == "\t" {
+        return true
+    }
+    if first == "-" and (s.len() == 1 or s[1:2] == " ") {
+        return true
+    }
+    if first == "?" or first == ":" or first == "&" or first == "*" or first == "!" or first == "|" or first == ">" or first == "'" or first == "\"" or first == "%" or first == "@" or first == "#" or first == "[" or first == "]" or first == "," {
+        return true
+    }
+    if first == "{{" or first == "}" {
+        return true
+    }
+    if _contains_problem_char(s) {
+        return true
+    }
+    var resolved : YamlValue = _classify_plain_scalar(s)
+    if not resolved.is_string() {
+        return true
+    }
+    return false
+}
+
+fn _format_scalar_string(s : string) -> string {
+    if _needs_quoting(s) {
+        return "\"" + _escape_double(s) + "\""
+    }
+    return s
+}
+
+fn _format_scalar(value : YamlValue) -> string {
+    var k : int32 = value.kind_id
+    if k == 0 {
+        return "null"
+    }
+    if k == 1 {
+        if value.bool_val {
+            return "true"
+        }
+        return "false"
+    }
+    if k == 2 {
+        var iv : int64 = value.int_val
+        return "{iv}"
+    }
+    if k == 3 {
+        var fv : float64 = value.float_val
+        return "{fv}"
+    }
+    return _format_scalar_string(value.str_val)
+}
+
+// Writes a node in FLOW style (`[...]`/`{...}`), recursively - used both for
+// `flow_arrays`/`flow_tables` and for any collection nested inside one
+// (flow nesting is always flow).
+// The writers append their pieces to one `out`, joined once: a collection built
+// as a string re-copied its items at each `+`, and each level its subtree.
+fn _flow_into(value : YamlValue, sort_keys : bool, var out : array<string>) {
+    var k : int32 = value.kind_id
+    if k == 5 {
+        var n : int32 = value.items.len()
+        if n == 0 {
+            out.append("[]")
+            return
+        }
+        out.append("[")
+        var i : int32 = 0
+        while i < n {
+            if i > 0 {
+                out.append(", ")
+            }
+            _flow_into(value.items[i], sort_keys, out)
+            i = i + 1
+        }
+        out.append("]")
+        return
+    }
+    if k == 6 {
+        var ks : array<string> = value.obj_keys
+        if sort_keys {
+            ks = _sorted_keys(ks)
+        }
+        var n2 : int32 = ks.len()
+        if n2 == 0 {
+            out.append("{{}}")
+            return
+        }
+        out.append("{{")
+        var i2 : int32 = 0
+        while i2 < n2 {
+            if i2 > 0 {
+                out.append(", ")
+            }
+            var idx2 : int32 = value.key_index(ks[i2])
+            out.append(_format_scalar_string(ks[i2]))
+            out.append(": ")
+            _flow_into(value.obj_vals[idx2], sort_keys, out)
+            i2 = i2 + 1
+        }
+        out.append("}")
+        return
+    }
+    out.append(_format_scalar(value))
+}
+
+fn _write_flow(value : YamlValue, sort_keys : bool) -> string {
+    var out : array<string> = []
+    _flow_into(value, sort_keys, out)
+    return out.join("")
+}
+
+fn _indent_spaces(level : int32, step : int32) -> string {
+    var total : int32 = level * step
+    var out : string = ""
+    var i : int32 = 0
+    while i < total {
+        out = out + " "
+        i = i + 1
+    }
+    return out
+}
+
+/#
+Serializes a tree to YAML text (block style, default formatting).
+@param value  The root value (any kind).
+@returns      The YAML text.
+#/
+export fn stringify(value : YamlValue) -> string {
+    return stringify_with(value, default_stringify_options())
+}
+
+/#
+Serializes a tree to YAML text with formatting options.
+@param value    The root value.
+@param options  The formatting options.
+@returns        The YAML text.
+#/
+export fn stringify_with(value : YamlValue, options : struct StringifyOptions) -> string {
+    return _write_node(value, options, 0)
+}
+
+/#
+Serializes multiple documents, separated by `---` lines.
+@param docs  The documents, in order.
+@returns     The YAML text (a trailing document is not followed by `---`).
+#/
+export fn stringify_all(docs : array<YamlValue>) -> string {
+    var out : array<string> = []
+    var n : int32 = docs.len()
+    var i : int32 = 0
+    while i < n {
+        if i > 0 {
+            out.append("---\n")
+        }
+        out.append(stringify(docs[i]))
+        i = i + 1
+    }
+    return out.join("")
+}
+
+// Writes a node in BLOCK style at nesting `level`, appending its pieces to `out`.
+// The root call (level 0) writes with no leading indent. Self-recursive only.
+fn _node_into(value : YamlValue, options : struct StringifyOptions, level : int32, var out : array<string>) {
+    var k : int32 = value.kind_id
+
+    if k == 5 {
+        var n : int32 = value.items.len()
+        if n == 0 {
+            out.append("[]")
+            return
+        }
+        if options.flow_arrays {
+            _flow_into(value, options.sort_keys, out)
+            return
+        }
+        var i : int32 = 0
+        while i < n {
+            var item : YamlValue = value.items[i]
+            out.append(_indent_spaces(level, options.indent))
+            out.append("-")
+            var ik : int32 = item.kind_id
+            if ik == 5 or ik == 6 {
+                var item_empty : bool = false
+                if ik == 5 and item.items.len() == 0 {
+                    item_empty = true
+                }
+                if ik == 6 and item.obj_keys.len() == 0 {
+                    item_empty = true
+                }
+                var item_flow : bool = (ik == 5 and options.flow_arrays) or (ik == 6 and options.flow_tables)
+                if item_empty {
+                    if ik == 5 {
+                        out.append(" []\n")
+                    } else {
+                        out.append(" {{}}\n")
+                    }
+                } else if item_flow {
+                    out.append(" ")
+                    _flow_into(item, options.sort_keys, out)
+                    out.append("\n")
+                } else {
+                    out.append("\n")
+                    _node_into(item, options, level + 1, out)
+                }
+            } else {
+                out.append(" ")
+                out.append(_format_scalar(item))
+                out.append("\n")
+            }
+            i = i + 1
+        }
+        return
+    }
+
+    if k == 6 {
+        var keys : array<string> = _table_keys_for_output(value, options)
+        var n2 : int32 = keys.len()
+        if n2 == 0 {
+            out.append("{{}}")
+            return
+        }
+        if options.flow_tables {
+            _flow_into(value, options.sort_keys, out)
+            return
+        }
+        var i2 : int32 = 0
+        while i2 < n2 {
+            var key : string = keys[i2]
+            var idx : int32 = value.key_index(key)
+            var child_val : YamlValue = value.obj_vals[idx]
+            out.append(_indent_spaces(level, options.indent))
+            out.append(_format_scalar_string(key))
+            out.append(":")
+            var vk : int32 = child_val.kind_id
+            if vk == 5 or vk == 6 {
+                var val_empty : bool = false
+                if vk == 5 and child_val.items.len() == 0 {
+                    val_empty = true
+                }
+                if vk == 6 and child_val.obj_keys.len() == 0 {
+                    val_empty = true
+                }
+                var val_flow : bool = (vk == 5 and options.flow_arrays) or (vk == 6 and options.flow_tables)
+                if val_empty {
+                    if vk == 5 {
+                        out.append(" []\n")
+                    } else {
+                        out.append(" {{}}\n")
+                    }
+                } else if val_flow {
+                    out.append(" ")
+                    _flow_into(child_val, options.sort_keys, out)
+                    out.append("\n")
+                } else {
+                    out.append("\n")
+                    _node_into(child_val, options, level + 1, out)
+                }
+            } else {
+                out.append(" ")
+                out.append(_format_scalar(child_val))
+                out.append("\n")
+            }
+            i2 = i2 + 1
+        }
+        return
+    }
+
+    out.append(_format_scalar(value))
+}
+
+fn _write_node(value : YamlValue, options : struct StringifyOptions, level : int32) -> string {
+    var out : array<string> = []
+    _node_into(value, options, level, out)
+    return out.join("")
+}

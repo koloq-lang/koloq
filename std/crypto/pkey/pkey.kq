@@ -1,0 +1,375 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Classic public-key cryptography (sub-module `crypto.pkey`): RSA signatures
+(PKCS#1 v1.5 and PSS), ECDSA on the NIST P-curves (P-256 / P-384 / P-521) and
+ECDH key agreement. Explicit import: `import crypto.pkey`.
+
+This is the counterpart of `crypto.sign` (Ed25519 / X25519): the algorithms
+here are what the deployed PKI actually uses — JWT `RS256` / `PS256` / `ES256`,
+TLS/X.509 certificate keys, SSH keys, most existing signing schemes.
+
+Backed by native functions (`CRYPTO_PKEY_*`, 0x0F50-0x0F5F) over the
+OpenSSL — see the VM's vm/src/native/crypto_pkey_natives.c.
+The natives never throw: they return an empty array (or -1 for verify) on any
+failure and the wrappers below turn that into `PkeyException`, exactly like the
+rest of `crypto`.
+
+Key representation:
+- **Private keys** are unencrypted **PKCS#8 DER** bytes.
+- **Public keys** are **SubjectPublicKeyInfo (SPKI) DER** bytes.
+Both are opaque here; treat a private key as a secret and store it encrypted.
+PEM text conversion and X.509 certificate handling are a separate layer
+(`encoding.pem` / `crypto.x509`).
+
+Rules:
+- A raw ECDH shared secret MUST be run through a KDF before use:
+  `crypto.kdf.hkdf(KdfHash.SHA256, shared, salt, info, 32)`.
+- `rsa_verify` / `ecdsa_verify` return `bool` — check the result; never trust an
+  unverified message.
+- Prefer `RsaScheme.PSS` for new RSA signatures; `PKCS1_V15` is for interop with
+  systems that require it.
+@since 1.0
+#/
+module crypto.pkey
+
+#require(library="base.kqs")
+import root
+import stdext
+import crypto
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported), over OpenSSL. Keys travel as DER:
+// a private key is PKCS#8, a public key SPKI, an ECDSA signature DER (r,s).
+// hash: 0=SHA256, 1=SHA384, 2=SHA512. rsa scheme: 0=PKCS1v15, 1=PSS.
+// ec curve: 0=P-256, 1=P-384, 2=P-521.
+// ---------------------------------------------------------------------------
+
+#native(function="crypto_pkey_rsa_generate", id=0x0F50)
+fn __rsa_generate(bits : int32) -> array<uint8>
+
+#native(function="crypto_pkey_ec_generate", id=0x0F51)
+fn __ec_generate(curve : int32) -> array<uint8>
+
+#native(function="crypto_pkey_public_from_private", id=0x0F52)
+fn __public_from_private(priv_der : array<uint8>) -> array<uint8>
+
+#native(function="crypto_pkey_inspect", id=0x0F53)
+fn __inspect(der : array<uint8>) -> array<uint8>
+
+#native(function="crypto_pkey_rsa_sign", id=0x0F54)
+fn __rsa_sign(priv_der : array<uint8>, msg : array<uint8>, hash : int32, scheme : int32) -> array<uint8>
+
+#native(function="crypto_pkey_rsa_verify", id=0x0F55)
+fn __rsa_verify(pub_der : array<uint8>, msg : array<uint8>, sig : array<uint8>, hash : int32, scheme : int32) -> int32
+
+#native(function="crypto_pkey_ec_sign", id=0x0F56)
+fn __ec_sign(priv_der : array<uint8>, msg : array<uint8>, hash : int32) -> array<uint8>
+
+#native(function="crypto_pkey_ec_verify", id=0x0F57)
+fn __ec_verify(pub_der : array<uint8>, msg : array<uint8>, sig : array<uint8>, hash : int32) -> int32
+
+#native(function="crypto_pkey_ecdh", id=0x0F58)
+fn __ecdh(priv_der : array<uint8>, peer_pub_der : array<uint8>) -> array<uint8>
+
+// ---------------------------------------------------------------------------
+// Types, constants & exception
+// ---------------------------------------------------------------------------
+
+/#
+Hash function for a signature (the message is hashed, then the hash is signed).
+@since 1.0
+#/
+export enum PkeyHash {
+    /# SHA-256 (use with P-256; JWT `RS256`/`PS256`/`ES256`). #/
+    SHA256,
+    /# SHA-384 (use with P-384; JWT `ES384`). #/
+    SHA384,
+    /# SHA-512 (use with P-521; JWT `ES512`). #/
+    SHA512
+}
+
+/#
+RSA signature padding scheme.
+@since 1.0
+#/
+export enum RsaScheme {
+    /# PKCS#1 v1.5 — deterministic; for interop with systems that require it (JWT `RS*`). #/
+    PKCS1_V15,
+    /# PSS — randomised, MGF1 over the same hash, salt length = digest length; the modern default (JWT `PS*`). #/
+    PSS
+}
+
+/#
+NIST elliptic curve for ECDSA / ECDH.
+@since 1.0
+#/
+export enum EcCurve {
+    /# P-256 (secp256r1 / prime256v1). #/
+    P256,
+    /# P-384 (secp384r1). #/
+    P384,
+    /# P-521 (secp521r1). #/
+    P521
+}
+
+/#
+Key algorithm family, as reported by `key_algorithm`.
+@since 1.0
+#/
+export enum PkeyAlgorithm {
+    /# RSA. #/
+    RSA,
+    /# Elliptic curve (ECDSA / ECDH). #/
+    EC
+}
+
+/#
+A public-key pair. `private_key` is unencrypted PKCS#8 DER; `public_key` is
+SPKI DER. `public_key` is always the one matching `private_key`.
+@field private_key  The private (secret) key, PKCS#8 DER.
+@field public_key   The public (shareable) key, SPKI DER.
+@since 1.0
+#/
+export struct KeyPair {
+    private_key : array<uint8>,
+    public_key  : array<uint8>
+}
+
+/# Allowed RSA modulus sizes, in bits. #/
+export const RSA_2048 : int32 = 2048
+/# 3072-bit RSA (≈ 128-bit security; the recommended default). #/
+export const RSA_3072 : int32 = 3072
+/# 4096-bit RSA. #/
+export const RSA_4096 : int32 = 4096
+
+/#
+Public-key error: an unsupported parameter (RSA size not in {2048, 3072, 4096},
+unknown curve), a malformed key, an algorithm mismatch (RSA op on an EC key or
+vice-versa), or a native failure.
+@since 1.0
+#/
+export class PkeyException extends crypto.CryptoException {
+    /# Builds the public-key exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn __pair_from_private(priv : array<uint8>) -> struct KeyPair {
+    if priv.len() == 0 {
+        throw PkeyException()
+    }
+    var pub : array<uint8> = __public_from_private(priv)
+    if pub.len() == 0 {
+        throw PkeyException()
+    }
+    return { private_key: priv, public_key: pub }
+}
+
+fn __inspect_or_throw(key : array<uint8>) -> array<uint8> {
+    var info : array<uint8> = __inspect(key)
+    if info.len() != 4 {
+        throw PkeyException()
+    }
+    return info
+}
+
+// ---------------------------------------------------------------------------
+// Key generation & inspection
+// ---------------------------------------------------------------------------
+
+/#
+Generates a random RSA key pair. RSA key generation is CPU-intensive — a 4096-bit
+key can take seconds.
+@param bits  The modulus size: `RSA_2048`, `RSA_3072` or `RSA_4096`.
+@returns     The key pair (PKCS#8 DER private, SPKI DER public).
+@throws PkeyException  If `bits` is not a supported size or generation fails.
+@since 1.0
+#/
+export fn generate_rsa(bits : int32) -> struct KeyPair {
+    return __pair_from_private(__rsa_generate(bits))
+}
+
+/#
+Generates a random EC key pair on `curve`, usable for both ECDSA and ECDH.
+@param curve  `EcCurve.P256`, `EcCurve.P384` or `EcCurve.P521`.
+@returns      The key pair (PKCS#8 DER private, SPKI DER public).
+@throws PkeyException  If generation fails.
+@since 1.0
+#/
+export fn generate_ec(curve : enum EcCurve) -> struct KeyPair {
+    var c : int32 = cast<int32>(curve)
+    return __pair_from_private(__ec_generate(c))
+}
+
+/#
+Recomputes the SPKI DER public key of a PKCS#8 DER private key.
+@param private_key  The PKCS#8 DER private key.
+@returns            The matching SPKI DER public key.
+@throws PkeyException  If `private_key` is malformed.
+@since 1.0
+#/
+export fn public_key_of(private_key : array<uint8>) -> array<uint8> {
+    var pub : array<uint8> = __public_from_private(private_key)
+    if pub.len() == 0 {
+        throw PkeyException()
+    }
+    return pub
+}
+
+/#
+The algorithm family of a key (accepts a PKCS#8 DER private key or an SPKI DER
+public key).
+@param key  The DER key bytes.
+@returns    `PkeyAlgorithm.RSA` or `PkeyAlgorithm.EC`.
+@throws PkeyException  If `key` is not a well-formed key.
+@since 1.0
+#/
+export fn key_algorithm(key : array<uint8>) -> enum PkeyAlgorithm {
+    var info : array<uint8> = __inspect_or_throw(key)
+    if cast<int32>(info[0]) == 0 {
+        return PkeyAlgorithm.RSA
+    }
+    return PkeyAlgorithm.EC
+}
+
+/#
+The key size in bits: the modulus size for RSA, the field size for EC (256 /
+384 / 521). Accepts a private or a public DER key.
+@param key  The DER key bytes.
+@returns    The size in bits.
+@throws PkeyException  If `key` is not a well-formed key.
+@since 1.0
+#/
+export fn key_bits(key : array<uint8>) -> int32 {
+    var info : array<uint8> = __inspect_or_throw(key)
+    var hi : int32 = cast<int32>(info[1])
+    var mid : int32 = cast<int32>(info[2])
+    var lo : int32 = cast<int32>(info[3])
+    return hi * 65_536 + mid * 256 + lo
+}
+
+// ---------------------------------------------------------------------------
+// RSA signatures
+// ---------------------------------------------------------------------------
+
+/#
+Signs `message` with an RSA private key. The message is hashed with `hash`, then
+signed under `scheme`.
+@param private_key  The PKCS#8 DER RSA private key.
+@param message      The message to sign (any length, not pre-hashed).
+@param hash         The hash function (`PkeyHash.SHA256` is the usual choice).
+@param scheme       `RsaScheme.PSS` (preferred) or `RsaScheme.PKCS1_V15`.
+@returns            The signature (modulus-sized).
+@throws PkeyException  If the key is not an RSA private key or signing fails.
+@since 1.0
+#/
+export fn rsa_sign(private_key : array<uint8>, message : array<uint8>,
+                   hash : enum PkeyHash, scheme : enum RsaScheme) -> array<uint8> {
+    var h : int32 = cast<int32>(hash)
+    var s : int32 = cast<int32>(scheme)
+    var sig : array<uint8> = __rsa_sign(private_key, message, h, s)
+    if sig.len() == 0 {
+        throw PkeyException()
+    }
+    return sig
+}
+
+/#
+Verifies an RSA signature. `hash` and `scheme` must match those used to sign.
+@param public_key  The SPKI DER RSA public key.
+@param message     The message that was supposedly signed.
+@param signature   The signature to check.
+@param hash        The hash function used when signing.
+@param scheme      The padding scheme used when signing.
+@returns           `true` if the signature is valid for this (key, message).
+@throws PkeyException  If the key is not an RSA public key or a parameter is invalid.
+@since 1.0
+#/
+export fn rsa_verify(public_key : array<uint8>, message : array<uint8>,
+                     signature : array<uint8>, hash : enum PkeyHash,
+                     scheme : enum RsaScheme) -> bool {
+    var h : int32 = cast<int32>(hash)
+    var s : int32 = cast<int32>(scheme)
+    var rc : int32 = __rsa_verify(public_key, message, signature, h, s)
+    if rc < 0 {
+        throw PkeyException()
+    }
+    return rc == 1
+}
+
+// ---------------------------------------------------------------------------
+// ECDSA signatures
+// ---------------------------------------------------------------------------
+
+/#
+Signs `message` with an EC private key (ECDSA). Pair the hash with the curve:
+SHA-256 / P-256, SHA-384 / P-384, SHA-512 / P-521.
+@param private_key  The PKCS#8 DER EC private key.
+@param message      The message to sign (any length, not pre-hashed).
+@param hash         The hash function.
+@returns            The signature, DER-encoded `SEQUENCE { r, s }` (variable length).
+@throws PkeyException  If the key is not an EC private key or signing fails.
+@since 1.0
+#/
+export fn ecdsa_sign(private_key : array<uint8>, message : array<uint8>,
+                     hash : enum PkeyHash) -> array<uint8> {
+    var h : int32 = cast<int32>(hash)
+    var sig : array<uint8> = __ec_sign(private_key, message, h)
+    if sig.len() == 0 {
+        throw PkeyException()
+    }
+    return sig
+}
+
+/#
+Verifies an ECDSA signature (DER-encoded `r`, `s`).
+@param public_key  The SPKI DER EC public key.
+@param message     The message that was supposedly signed.
+@param signature   The DER-encoded signature to check.
+@param hash        The hash function used when signing.
+@returns           `true` if the signature is valid for this (key, message).
+@throws PkeyException  If the key is not an EC public key or a parameter is invalid.
+@since 1.0
+#/
+export fn ecdsa_verify(public_key : array<uint8>, message : array<uint8>,
+                       signature : array<uint8>, hash : enum PkeyHash) -> bool {
+    var h : int32 = cast<int32>(hash)
+    var rc : int32 = __ec_verify(public_key, message, signature, h)
+    if rc < 0 {
+        throw PkeyException()
+    }
+    return rc == 1
+}
+
+// ---------------------------------------------------------------------------
+// ECDH key agreement
+// ---------------------------------------------------------------------------
+
+/#
+Computes the ECDH shared secret between our private key and the peer's public
+key. Both keys must be on the same curve.
+`ecdh(a_priv, b_pub) == ecdh(b_priv, a_pub)`.
+
+**Do not use the result directly as a key** — run it through `crypto.kdf.hkdf`
+first.
+@param my_private_key    Our PKCS#8 DER EC private key.
+@param their_public_key  The peer's SPKI DER EC public key.
+@returns                 The raw shared secret (the X coordinate; field-sized).
+@throws PkeyException  If a key is not an EC key, the curves differ, or the
+                       exchange fails.
+@since 1.0
+#/
+export fn ecdh(my_private_key : array<uint8>,
+               their_public_key : array<uint8>) -> array<uint8> {
+    var shared : array<uint8> = __ecdh(my_private_key, their_public_key)
+    if shared.len() == 0 {
+        throw PkeyException()
+    }
+    return shared
+}

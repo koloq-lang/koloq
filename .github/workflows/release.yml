@@ -1,0 +1,654 @@
+name: release
+
+# The release of a build: the kit and Koloq Runtime of each target, from one commit
+# (doc/BUILDING.md, the kit of a target).
+#
+#   common   the part every target shares, built once (Linux): the standard library, the
+#            tools, the documentation, the tools as .kqp -- as an assembled Linux kit -- and
+#            the SBOM (SPDX, build/sbom.sh), and the documentation as one archive,
+#            koloq-docs-<version>.tar.gz (a directory koloq-docs-<version>/, index.html in it)
+#   linux    per architecture, in Ubuntu 20.04 (glibc 2.31): the native binaries with their
+#            libraries linked in, put around the common part; the kit stage, and the common
+#            part's list identical to the common job's; install.sh on the archives, and the
+#            .deb packages (install/deb.sh) installed and removed by apt, then through a
+#            signed apt repository (install/apt-repo.sh, a key made for the run)
+#   linux-musl  x64, in Alpine (musl): the same binaries against musl, the same checks, and the
+#            Alpine packages (install/apk_release.sh), signed with the project's apk key
+#            (the secret APK_SECRET_KEY), installed and removed; without the secret, checked and
+#            not kept
+#   linux-musl-arm64  the same on arm64, its commands in an Alpine container (the runner's
+#            actions need its Node); then the N3 (tests/run_checks.sh) under musl on arm64, which
+#            runs nowhere else
+#   runtime-image  the runtime image, ghcr.io/koloq-lang/runtime, amd64 and arm64, built and
+#            checked; pushed only when the run asks (image_push)
+#   macos    the same, universal (arm64 + x86_64), macOS 12; the x86_64 slice under Rosetta
+#   windows  per architecture (x64, arm64), MSVC with the static C runtime, the libraries
+#            linked in but sqlite3.dll beside the VM; the same assembly and checks,
+#            install.ps1 on the archives, and the MSI packages (install/msi.sh, WiX 5)
+#            installed and removed
+#   publish  run on a tag b<N> with every target: SHA256SUMS, signed with minisign (the secrets MINISIGN_SECRET_KEY and
+#            MINISIGN_PASSWORD; the public key is koloq.pub), then every archive, package,
+#            the SBOM, the documentation's archive, SHA256SUMS and its .minisig added to the release b<N>, created as a
+#            draft when it does not exist; the user publishes it
+#
+# While the repositories are private, Actions minutes are counted and a macOS minute counts
+# ten: the workflow runs by hand only (the targets chosen), never on a push nor on a tag --
+# a bootstrap seed b<N> is published by hand, and its tag must not start a release. Run it on
+# the tag of the build to publish: gh workflow run release --ref b<N> -f targets=all.
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Targets to build'
+        type: choice
+        options: [linux, macos, windows, all]
+        default: linux
+      image_push:
+        description: 'Push the runtime image (ghcr.io/koloq-lang/runtime): only once the project is public'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  VCPKG_COMMIT: 4cb050be2cfa7a947cdd2dd1a70e24b17774c979
+  # The SHA-256 of the project's apk public key, koloq-packages.rsa.pub: the musl jobs check the
+  # key they derive from the secret APK_SECRET_KEY against it (install/apk_release.sh).
+  APK_PUBKEY_SHA256: b51d8113f1f95a19cb2aeea515e29c0758bb4a5245b5bfc0625771be89724166
+
+jobs:
+  common:
+    runs-on: ubuntu-24.04
+    # OpenSSL >= 3.2 for the development VM that builds the toolchain (kqvm-c99.yml).
+    container: ubuntu:26.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential git gh ca-certificates \
+              pkg-config libpcre2-dev libssl-dev libffi-dev zlib1g-dev
+      # The whole history and the tags: the seed's version is read at its build's tag.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Toolchain (the published seed, then the standard library, the tools, the documentation)
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          build/devenv.sh setup --prefix /opt/koloq-devenv --yes
+          . /opt/koloq-devenv/koloq.source
+          build/build.sh all
+      - name: The kit, the packages, the common part's list
+        run: |
+          . /opt/koloq-devenv/koloq.source
+          build/build.sh dist /opt/dist
+          cd /opt/dist && mv koloq-*-linux-x86_64 common-kit && mv koloq-*-linux-x86_64.common.sha256 common.sha256
+      # The documentation built above (build_doc.sh all), as one archive for the site: one
+      # directory koloq-docs-<version>/ at its root, index.html in it; its sum goes to
+      # SHA256SUMS. <version> as the kits name it (build/dist.sh): VERSION's, and
+      # -b<N>.dev for a tree between two published builds.
+      - name: The documentation, as an archive
+        run: |
+          . /opt/koloq-devenv/koloq.source
+          v="$(sed -n 's/^version = //p' VERSION)"
+          [ "$(sed -n 's/^status = //p' VERSION)" = release ] || v="$v-b$(sed -n 's/^build = //p' VERSION).dev"
+          d="koloq-docs-$v"
+          mkdir -p "/opt/docs/$d"
+          cp -R "$KOLOQ_STD_DOC"/. "/opt/docs/$d/"
+          test -f "/opt/docs/$d/index.html"
+          tar -czf "/opt/dist/$d.tar.gz" -C /opt/docs "$d"
+      # The SBOM: the versions of the libraries are those of the vcpkg ports the targets build.
+      - name: The software bill of materials
+        run: |
+          git clone -q --filter=blob:none --no-checkout https://github.com/microsoft/vcpkg /opt/vcpkg
+          git -C /opt/vcpkg sparse-checkout set --no-cone ports/pcre2 ports/zlib ports/libffi ports/sqlite3
+          git -C /opt/vcpkg checkout -q "$VCPKG_COMMIT"
+          v="$(sed -n 's/^version = //p' VERSION)"
+          [ "$(sed -n 's/^status = //p' VERSION)" = release ] || v="$v-b$(sed -n 's/^build = //p' VERSION).dev"
+          KOLOQ_VCPKG_ROOT=/opt/vcpkg build/sbom.sh /opt/dist/common-kit "/opt/dist/koloq-$v.spdx.json"
+          cd /opt/dist && tar -czf /opt/common.tar.gz common-kit kqp common.sha256 koloq-*.spdx.json koloq-docs-*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: common
+          path: /opt/common.tar.gz
+          retention-days: 7
+
+  linux:
+    needs: common
+    if: inputs.targets == 'linux' || inputs.targets == 'all'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+          - runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # The oldest glibc the kit supports: a binary linked here runs on it and the later ones.
+    container: ubuntu:20.04
+    env:
+      KOLOQ_VCPKG_ROOT: /opt/vcpkg
+    steps:
+      - name: Dependencies (vcpkg and the build)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential git curl zip unzip tar \
+              pkg-config perl autoconf automake autoconf-archive libtool ca-certificates gnupg
+      - uses: actions/checkout@v7
+      - name: The libraries (cached between runs)
+        uses: actions/cache@v6
+        with:
+          path: /tmp/koloq-deps
+          key: deps-${{ runner.arch }}-linux-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vm/vcpkg-overlays/**', 'vm/vcpkg-triplets/*linux-koloq*') }}
+      - name: vcpkg (pinned)
+        run: |
+          git clone -q https://github.com/microsoft/vcpkg "$KOLOQ_VCPKG_ROOT"
+          git -C "$KOLOQ_VCPKG_ROOT" checkout -q "$VCPKG_COMMIT"
+          "$KOLOQ_VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+      - name: The native binaries
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          vm/build/build_release_linux.sh /opt/relbin
+      - uses: actions/download-artifact@v8
+        with:
+          name: common
+          path: /opt
+      - name: The kit and the runtime of this target, checked
+        run: |
+          tar -xzf /opt/common.tar.gz -C /opt
+          build/dist.sh --from-kit /opt/common-kit --native /opt/relbin /opt/out
+          # The runtime's check builds a program and an application with the tools of the kit just
+          # assembled: the common kit's VM is the common job's, built on another system.
+          K="$(ls -d /opt/out/koloq-1*/ | sed 's#/$##')"
+          KOLOQ_STD_BIN="$K/bin" KOLOQ_STD_LIB="$K/lib" KOLOQ_STD_DOC="$K/doc" \
+              PATH="$K/bin:$PATH" build/dist.sh --runtime --from-kit /opt/common-kit --native /opt/relbin /opt/out
+          # The common part: the same bytes as the common job's.
+          cmp /opt/out/koloq-*.common.sha256 /opt/common.sha256
+      - name: install.sh on this target's archives
+        run: |
+          (cd /opt/out && sha256sum *.tar.gz > SHA256SUMS)
+          HOME=/opt/inst sh install/install.sh --from /opt/out
+          PATH="/opt/inst/.koloq/bin:$PATH" kqvm --version
+      # The Debian packages, installed by apt here: the kit's commands through /usr/bin, a
+      # program built and run, then the runtime in their place, then nothing left.
+      - name: The .deb packages, installed and removed
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          for k in $(ls -d /opt/out/koloq-*/ | sed 's#/$##'); do install/deb.sh "$k" /opt/out; done
+          DEBIAN_FRONTEND=noninteractive apt-get install -y /opt/out/koloq-1*.deb /opt/out/koloq_*.deb
+          kqvm --version && kqc --version && koloq --version
+          mkdir -p /opt/hello && cd /opt/hello
+          printf 'program hello\n\nimport io\n\nfn main() {\n    io.println("hello")\n}\n' > hello.kq
+          kqc hello.kq -d . -kqx hello.kqx && [ "$(kqvm hello.kqx)" = hello ]
+          DEBIAN_FRONTEND=noninteractive apt-get install -y /opt/out/koloq-runtime*.deb
+          hash -r; kqapp --version && ! command -v kqc
+          DEBIAN_FRONTEND=noninteractive apt-get purge -y 'koloq*'
+          hash -r; [ ! -e /usr/lib/koloq ] && ! command -v kqvm
+      # The same packages through an apt repository (install/apt-repo.sh), signed with a key
+      # made for the run: apt checks the signature, installs koloq by its name, then purges it.
+      - name: The apt repository, read by apt
+        run: |
+          export GNUPGHOME=/opt/gnupg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --pinentry-mode loopback --passphrase check --quick-gen-key "apt check <check@koloq.org>" ed25519 sign never
+          KOLOQ_APT_KEY="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ {print $10; exit}')" \
+              KOLOQ_APT_PASSPHRASE=check install/apt-repo.sh /opt/aptrepo /opt/out/*.deb
+          echo "deb [signed-by=/opt/aptrepo/koloq.gpg] file:/opt/aptrepo stable main" > /etc/apt/sources.list.d/koloq.list
+          apt-get update 2>&1 | tee /opt/apt-update.log
+          ! grep -Eq '^(W|E):' /opt/apt-update.log
+          DEBIAN_FRONTEND=noninteractive apt-get install -y koloq
+          hash -r; kqvm --version && kqc --version
+          DEBIAN_FRONTEND=noninteractive apt-get purge -y 'koloq*'
+          rm /etc/apt/sources.list.d/koloq.list
+          hash -r; [ ! -e /usr/lib/koloq ] && ! command -v kqvm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ runner.arch }}
+          path: |
+            /opt/out/*.tar.gz
+            /opt/out/*.deb
+          retention-days: 7
+
+  # The musl target linux-x86_64-musl: the same native binaries built in Alpine, against musl,
+  # put around the same common part. In an Alpine container: on x64 the runner runs its actions
+  # there; linux-musl-arm64 below runs its commands through docker instead.
+  linux-musl:
+    needs: common
+    if: inputs.targets == 'linux' || inputs.targets == 'all'
+    runs-on: ubuntu-24.04
+    container: alpine:3.25
+    env:
+      KOLOQ_VCPKG_ROOT: /opt/vcpkg
+    steps:
+      - name: Dependencies (vcpkg and the build)
+        run: |
+          apk add --no-cache build-base linux-headers bash git curl zip unzip tar xz perl pkgconf \
+              autoconf automake autoconf-archive libtool cmake ninja-build ninja-is-really-ninja \
+              coreutils findutils grep sed gawk diffutils file binutils abuild openssl
+      - uses: actions/checkout@v7
+      - name: The libraries (cached between runs)
+        uses: actions/cache@v6
+        with:
+          path: /tmp/koloq-deps
+          key: deps-${{ runner.arch }}-linux-musl-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vm/vcpkg-overlays/**', 'vm/vcpkg-triplets/*linux-musl*') }}
+      - name: vcpkg (pinned, its musl build)
+        run: |
+          git clone -q https://github.com/microsoft/vcpkg "$KOLOQ_VCPKG_ROOT"
+          git -C "$KOLOQ_VCPKG_ROOT" checkout -q "$VCPKG_COMMIT"
+          "$KOLOQ_VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics -musl
+      - name: The native binaries
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          vm/build/build_release_linux.sh /opt/relbin
+      - uses: actions/download-artifact@v8
+        with:
+          name: common
+          path: /opt
+      - name: The kit and the runtime of this target, checked
+        shell: bash
+        run: |
+          tar -xzf /opt/common.tar.gz -C /opt
+          build/dist.sh --from-kit /opt/common-kit --native /opt/relbin /opt/out
+          K="$(ls -d /opt/out/koloq-1*/ | sed 's#/$##')"
+          KOLOQ_STD_BIN="$K/bin" KOLOQ_STD_LIB="$K/lib" KOLOQ_STD_DOC="$K/doc" \
+              PATH="$K/bin:$PATH" build/dist.sh --runtime --from-kit /opt/common-kit --native /opt/relbin /opt/out
+          ls /opt/out/*-linux-x86_64-musl.tar.gz
+          # The common part: the same bytes as the common job's.
+          cmp /opt/out/koloq-*.common.sha256 /opt/common.sha256
+      - name: install.sh on this target's archives
+        run: |
+          (cd /opt/out && sha256sum *.tar.gz > SHA256SUMS)
+          HOME=/opt/inst sh install/install.sh --from /opt/out
+          PATH="/opt/inst/.koloq/bin:$PATH" kqvm --version
+      # The Alpine packages (install/apk_release.sh): signed with the project's apk key (the
+      # secret APK_SECRET_KEY; its public half, koloq-packages.rsa.pub, ships with the release),
+      # installed, swapped and removed; with a key made for the run when there is no secret, and
+      # then not kept.
+      - name: The .apk packages, installed and removed
+        env:
+          APK_SECRET_KEY: ${{ secrets.APK_SECRET_KEY }}
+        run: bash install/apk_release.sh /opt/out /opt/apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-musl-${{ runner.arch }}
+          path: |
+            /opt/out/*.tar.gz
+            /opt/apk/*.apk
+            /opt/apk/*.rsa.pub
+          retention-days: 7
+
+  # linux-arm64-musl: the same as linux-musl, on an arm64 runner. The actions (checkout, cache,
+  # artifacts) run on the runner itself, which has Node; every command of the build runs in
+  # an alpine:3.25 container that docker starts, the workspace and /opt shared.
+  linux-musl-arm64:
+    needs: common
+    if: inputs.targets == 'linux' || inputs.targets == 'all'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      # The whole history and the tags: the N3 builds the toolchain from the seed, whose version
+      # is read at its build's tag.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: The libraries (cached between runs)
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/deps
+          key: deps-${{ runner.arch }}-linux-musl-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vm/vcpkg-overlays/**', 'vm/vcpkg-triplets/*linux-musl*') }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: common
+          path: ${{ runner.temp }}/opt
+      - name: In Alpine (musl), the binaries, the kit, the runtime and the .apk, checked
+        env:
+          APK_SECRET_KEY: ${{ secrets.APK_SECRET_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/deps"
+          docker run --rm -v "$GITHUB_WORKSPACE:/w" -v "$RUNNER_TEMP/opt:/opt" \
+              -v "$RUNNER_TEMP/deps:/tmp/koloq-deps" -e VCPKG_COMMIT -e APK_SECRET_KEY -e APK_PUBKEY_SHA256 -w /w alpine:3.25 sh -c '
+            set -eu
+            apk add --no-cache build-base linux-headers bash git curl zip unzip tar xz perl pkgconf \
+                autoconf automake autoconf-archive libtool cmake ninja-build ninja-is-really-ninja \
+                coreutils findutils grep sed gawk diffutils file binutils abuild openssl
+            git config --global --add safe.directory /w
+            git clone -q https://github.com/microsoft/vcpkg /opt/vcpkg
+            git -C /opt/vcpkg checkout -q "$VCPKG_COMMIT"
+            /opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics -musl
+            KOLOQ_VCPKG_ROOT=/opt/vcpkg vm/build/build_release_linux.sh /opt/relbin
+            tar -xzf /opt/common.tar.gz -C /opt
+            bash build/dist.sh --from-kit /opt/common-kit --native /opt/relbin /opt/out
+            K="$(ls -d /opt/out/koloq-1*/ | sed "s#/\$##")"
+            KOLOQ_STD_BIN="$K/bin" KOLOQ_STD_LIB="$K/lib" KOLOQ_STD_DOC="$K/doc" PATH="$K/bin:$PATH" \
+                bash build/dist.sh --runtime --from-kit /opt/common-kit --native /opt/relbin /opt/out
+            ls /opt/out/*-linux-arm64-musl.tar.gz
+            cmp /opt/out/koloq-*.common.sha256 /opt/common.sha256
+            (cd /opt/out && sha256sum *.tar.gz > SHA256SUMS)
+            HOME=/opt/inst sh install/install.sh --from /opt/out
+            PATH="/opt/inst/.koloq/bin:$PATH" kqvm --version
+            bash install/apk_release.sh /opt/out /opt/apk
+          '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-musl-${{ runner.arch }}
+          path: |
+            ${{ runner.temp }}/opt/out/*.tar.gz
+            ${{ runner.temp }}/opt/apk/*.apk
+          retention-days: 7
+      # The N3 under musl on arm64 (tests/run_checks.sh, the native suite and the gate), the only
+      # place it runs: the toolchain built from the published seed, as the common job does, in
+      # a fresh Alpine container.
+      # The container's /tmp is the runner's n3tmp: the native suite's whole output, which
+      # run_checks.sh keeps there, is the run's artifact when the N3 fails.
+      # The arm64 runner has 4 processors: run_checks.sh runs the gate after the native suite and
+      # the suite in three lanes (tests/lib/machine.sh); side by side, they reached their timeouts.
+      - name: The N3, in Alpine (arm64)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/n3tmp" && chmod 1777 "$RUNNER_TEMP/n3tmp"
+          docker run --rm -v "$GITHUB_WORKSPACE:/w" -v "$RUNNER_TEMP/n3tmp:/tmp" -e GH_TOKEN -w /w alpine:3.25 sh -c '
+            set -eu
+            apk add --no-cache build-base linux-headers bash git github-cli curl tar xz perl perl-utils \
+                pkgconf coreutils findutils grep sed gawk diffutils file binutils rsync python3 \
+                pcre2-dev openssl-dev libffi-dev zlib-dev
+            # The workspace is owned by the runner user, the container runs as root, and the checks copy
+            # the tree with its owner (rsync -a) and make git repositories in the copies: git
+            # refuses a repository whose owner is not the user running it.
+            git config --global --add safe.directory "*"
+            bash build/devenv.sh setup --prefix /opt/koloq-devenv --yes
+            bash -c ". /opt/koloq-devenv/koloq.source && build/build.sh all && tests/run_checks.sh"
+          '
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-musl-arm64-n3-logs
+          path: ${{ runner.temp }}/n3tmp/run_checks-*.log
+          retention-days: 7
+
+  # The runtime image, ghcr.io/koloq-lang/runtime (install/docker.sh), amd64 and arm64 from
+  # the two musl jobs' runtime archives: built and checked on every run; pushed only when the
+  # run asks for it (image_push), once the project is public.
+  runtime-image:
+    needs: [linux-musl, linux-musl-arm64]
+    if: inputs.targets == 'linux' || inputs.targets == 'all'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-musl-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/musl
+      # Each musl job uploads /opt/out/*.tar.gz and /opt/apk/*: the artifact keeps their common
+      # parent, so the archives arrive under musl/out/.
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: The image, built and checked (this machine's platform)
+        run: |
+          v="$(ls "$RUNNER_TEMP"/musl/out/koloq-runtime-*-linux-x86_64-musl.tar.gz | sed -E 's#.*/koloq-runtime-(.*)-linux-x86_64-musl\.tar\.gz#\1#')"
+          echo "IMAGE_TAG=$v" >> "$GITHUB_ENV"
+          install/docker.sh "$RUNNER_TEMP/musl/out" "koloq-runtime-check:$v"
+      - if: inputs.image_push
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: The image, pushed (amd64 and arm64)
+        if: inputs.image_push
+        run: install/docker.sh "$RUNNER_TEMP/musl/out" "ghcr.io/koloq-lang/runtime:$IMAGE_TAG" --push
+
+  macos:
+    needs: common
+    if: inputs.targets == 'macos' || inputs.targets == 'all'
+    runs-on: macos-15
+    env:
+      KOLOQ_VCPKG_ROOT: ${{ github.workspace }}/../vcpkg
+    steps:
+      - uses: actions/checkout@v7
+      - name: Dependencies
+        run: brew install pkgconf
+      - name: The libraries (cached between runs)
+        uses: actions/cache@v6
+        with:
+          path: /tmp/koloq-deps
+          key: deps-macos-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vm/vcpkg-overlays/**', 'vm/vcpkg-triplets/*osx*') }}
+      - name: vcpkg (pinned)
+        run: |
+          git clone -q https://github.com/microsoft/vcpkg "$KOLOQ_VCPKG_ROOT"
+          git -C "$KOLOQ_VCPKG_ROOT" checkout -q "$VCPKG_COMMIT"
+          "$KOLOQ_VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+      - name: The native binaries (universal)
+        run: vm/build/build_release_macos.sh "$RUNNER_TEMP/relbin"
+      - uses: actions/download-artifact@v8
+        with:
+          name: common
+          path: ${{ runner.temp }}
+      - name: The kit and the runtime, checked
+        run: |
+          cd "$RUNNER_TEMP" && tar -xzf common.tar.gz && cd "$GITHUB_WORKSPACE"
+          C="$RUNNER_TEMP/common-kit"
+          build/dist.sh --from-kit "$C" --native "$RUNNER_TEMP/relbin" "$RUNNER_TEMP/out"
+          # The runtime's check uses the tools of the kit just assembled (the common kit's are Linux's).
+          K="$(ls -d "$RUNNER_TEMP"/out/koloq-1*/ | sed 's#/$##')"
+          KOLOQ_STD_BIN="$K/bin" KOLOQ_STD_LIB="$K/lib" KOLOQ_STD_DOC="$K/doc" PATH="$K/bin:$PATH" \
+              build/dist.sh --runtime --from-kit "$C" --native "$RUNNER_TEMP/relbin" "$RUNNER_TEMP/out"
+          cmp "$RUNNER_TEMP"/out/koloq-*.common.sha256 "$RUNNER_TEMP/common.sha256"
+      - name: install.sh on this target's archives
+        run: |
+          (cd "$RUNNER_TEMP/out" && shasum -a 256 *.tar.gz > SHA256SUMS)
+          HOME="$RUNNER_TEMP/inst" sh install/install.sh --from "$RUNNER_TEMP/out"
+          PATH="$RUNNER_TEMP/inst/.koloq/bin:$PATH" kqvm --version
+      - name: The x86_64 slice, under Rosetta 2
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+              sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          K="$(ls -d "$RUNNER_TEMP"/out/koloq-*-macos-universal | grep -v runtime)"
+          arch -x86_64 "$K/bin/kqvm" --version
+          printf 'program x\nimport io\nimport unicode\nfn main() {\n    io.println(unicode.name_of(233))\n}\n' > "$RUNNER_TEMP/x.kq"
+          (cd "$RUNNER_TEMP" && "$K/bin/kqc" x.kq -kqx x.kqx -d xo >/dev/null)
+          arch -x86_64 "$K/bin/kqvm" "$RUNNER_TEMP/xo/x.kqx" | grep -F 'LATIN SMALL LETTER E WITH ACUTE'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: ${{ runner.temp }}/out/*.tar.gz
+          retention-days: 7
+
+  windows:
+    needs: common
+    if: inputs.targets == 'windows' || inputs.targets == 'all'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The target named: Git Bash on Windows ARM64 is an x64 program, uname says x86_64.
+          - runner: windows-2022
+            target: windows-x86_64
+          - runner: windows-11-arm
+            target: windows-arm64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # A fixed root for the libraries, the same on every machine (OpenSSL keeps it in its code).
+      KOLOQ_RELEASE_DEPS: C:/koloq-deps
+    steps:
+      # Before the checkout: the runner's Git checks out CRLF, which breaks every bash script.
+      - name: LF checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - uses: actions/checkout@v7
+      - name: Paths
+        run: echo "KOLOQ_VCPKG_ROOT=$(cygpath -m "$RUNNER_TEMP")/vcpkg" >> "$GITHUB_ENV"
+      - name: The libraries (cached between runs)
+        uses: actions/cache@v6
+        with:
+          path: C:/koloq-deps
+          key: deps-${{ runner.arch }}-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vm/vcpkg-overlays/**', 'vm/vcpkg-triplets/*windows*') }}
+      - name: vcpkg (pinned)
+        run: |
+          git clone -q https://github.com/microsoft/vcpkg "$KOLOQ_VCPKG_ROOT"
+          git -C "$KOLOQ_VCPKG_ROOT" checkout -q "$VCPKG_COMMIT"
+          cmd //c "$(cygpath -w "$KOLOQ_VCPKG_ROOT/bootstrap-vcpkg.bat")" -disableMetrics
+      - name: The native binaries
+        run: vm/build/build_release_windows.sh "$RUNNER_TEMP/relbin"
+      - uses: actions/download-artifact@v8
+        with:
+          name: common
+          path: ${{ runner.temp }}
+      - name: The kit and the runtime, checked
+        run: |
+          T="$(cygpath -u "$RUNNER_TEMP")"
+          cd "$T" && tar -xzf common.tar.gz && cd "$GITHUB_WORKSPACE"
+          C="$T/common-kit"
+          build/dist.sh --from-kit "$C" --native "$T/relbin" --target "${{ matrix.target }}" "$T/out"
+          K="$(ls -d "$T"/out/koloq-1*/ | sed 's#/$##')"
+          KOLOQ_STD_BIN="$K/bin" KOLOQ_STD_LIB="$K/lib" KOLOQ_STD_DOC="$K/doc" PATH="$K/bin:$PATH" \
+              build/dist.sh --runtime --from-kit "$C" --native "$T/relbin" --target "${{ matrix.target }}" "$T/out"
+          cmp "$T"/out/koloq-*.common.sha256 "$T/common.sha256"
+      # Windows PowerShell 5.1, the oldest the script supports: the kit through the junction
+      # (a launcher, then the VM), the runtime beside it, -List, -Use, -Uninstall.
+      - name: install.ps1 on this target's archives
+        shell: powershell
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'out'
+          Get-ChildItem -LiteralPath $out -Filter *.zip | ForEach-Object {
+              '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS') -Encoding ASCII
+          $env:KOLOQ_HOME = Join-Path $env:RUNNER_TEMP 'inst'
+          $bin = Join-Path $env:KOLOQ_HOME 'toolchain\bin'
+          $apps = Join-Path $env:KOLOQ_HOME 'bin'
+          & .\install\install.ps1 -From $out -NoModifyPath
+          & (Join-Path $bin 'kqc.exe') --version; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & (Join-Path $bin 'kqvm.exe') --version; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # A command of kqapp's survives the changes of version.
+          Set-Content -LiteralPath (Join-Path $apps 'kept.cmd') -Value '@echo off' -Encoding ASCII
+          & .\install\install.ps1 -From $out -Runtime -NoUse
+          & .\install\install.ps1 -List
+          $kit = Get-Content -LiteralPath (Join-Path $env:KOLOQ_HOME 'current')
+          & .\install\install.ps1 -Use "runtime-$kit"
+          & (Join-Path $bin 'kqapp.exe') --version; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & .\install\install.ps1 -Uninstall "runtime-$kit"
+          & .\install\install.ps1 -Uninstall $kit
+          if (Test-Path -LiteralPath $bin) { throw "$bin left behind" }
+          if (-not (Test-Path -LiteralPath (Join-Path $apps 'kept.cmd'))) { throw 'a command of kqapp was lost' }
+      - name: The MSI packages
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.dotnet/tools"
+          T="$(cygpath -u "$RUNNER_TEMP")"
+          for k in $(ls -d "$T"/out/koloq-*/ | sed 's#/$##'); do install/msi.sh "$k" "$T/out"; done
+      # Each MSI, the kit's then the runtime's, installed for the machine, silently: the VM
+      # and a command from the system's PATH as the registry holds it, the other product
+      # refused beside it, then removed: no directory and no PATH entry left.
+      - name: The MSI, installed and removed
+        shell: powershell
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'out'
+          function Test-Msi([string]$filter, [string]$command, [string]$other) {
+              $msi = Get-ChildItem -LiteralPath $out -Filter $filter | Select-Object -First 1
+              if (-not $msi) { throw "no MSI $filter" }
+              $log = Join-Path $out "$($msi.BaseName)-install.log"
+              $p = Start-Process msiexec -ArgumentList '/i', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$log`"" -Wait -PassThru
+              if ($p.ExitCode) { Get-Content $log -Tail 40; throw "msiexec /i $($msi.Name): $($p.ExitCode)" }
+              $dir = Get-ChildItem -LiteralPath "$env:ProgramFiles\koloq" -Directory | Select-Object -First 1
+              $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+              if (($machine -split ';') -notcontains "$($dir.FullName)\bin") { throw "$($msi.Name): bin not on the system's PATH" }
+              $env:Path = $machine
+              kqvm --version; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              & $command --version; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              # the other product refuses to install beside this one (the same commands)
+              $o = Get-ChildItem -LiteralPath $out -Filter $other | Select-Object -First 1
+              $p = Start-Process msiexec -ArgumentList '/i', "`"$($o.FullName)`"", '/qn' -Wait -PassThru
+              if ($p.ExitCode -eq 0) { throw "$($o.Name) installed beside $($msi.Name)" }
+              $p = Start-Process msiexec -ArgumentList '/x', "`"$($msi.FullName)`"", '/qn' -Wait -PassThru
+              if ($p.ExitCode) { throw "msiexec /x $($msi.Name): $($p.ExitCode)" }
+              if (Test-Path -LiteralPath $dir.FullName) { throw "$($dir.FullName) left behind" }
+              $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+              if (($machine -split ';') -contains "$($dir.FullName)\bin") { throw "$($msi.Name): PATH entry left behind" }
+          }
+          Test-Msi 'koloq-1*.msi' 'kqc' 'koloq-runtime-1*.msi'
+          Test-Msi 'koloq-runtime-1*.msi' 'kqapp' 'koloq-1*.msi'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-${{ runner.arch }}
+          path: |
+            ${{ runner.temp }}/out/*.zip
+            ${{ runner.temp }}/out/*.msi
+          retention-days: 7
+
+  # The C VM's build and tests (kqvm-c99.yml) on Linux and macOS, from the tag: a build b<N>
+  # is to be green there on both. Beside publish, not before it: the release does not wait for it.
+  kqvm:
+    if: startsWith(github.ref, 'refs/tags/b') && inputs.targets == 'all'
+    uses: ./.github/workflows/kqvm-c99.yml
+    with:
+      platforms: posix
+
+  # The VM built for WebAssembly and the gate's step 5b (wasm.yml), from the tag: the step runs
+  # there with Emscripten pinned, as nowhere else. Beside publish, like nvm. The build's
+  # playground is then published (play.koloq.org), with the Cloudflare secrets.
+  wasm:
+    if: startsWith(github.ref, 'refs/tags/b') && inputs.targets == 'all'
+    uses: ./.github/workflows/wasm.yml
+    with:
+      deploy: true
+    secrets: inherit
+
+  publish:
+    needs: [common, linux, linux-musl, linux-musl-arm64, macos, windows]
+    if: startsWith(github.ref, 'refs/tags/b') && inputs.targets == 'all'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+      MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+    steps:
+      # The public key, to check the signature just made.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: koloq.pub
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+      - name: The archives, the packages and their sums, into the release (a draft if new)
+        run: |
+          mkdir -p upload
+          tar -xzf assets/common/common.tar.gz -C upload kqp --wildcards 'koloq-*.spdx.json' 'koloq-docs-*.tar.gz'
+          mv upload/kqp/*.kqp upload/ && rmdir upload/kqp
+          find assets \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.deb' -o -name '*.msi' -o -name '*.apk' -o -name '*.rsa.pub' \) ! -name common.tar.gz -exec cp {} upload/ \;
+          (cd upload && sha256sum * > SHA256SUMS)
+          # SHA256SUMS signed with the project's key (its public half: koloq.pub at the
+          # repository's root); `minisign -Vm SHA256SUMS -p koloq.pub` checks it.
+          if [ -n "$MINISIGN_SECRET_KEY" ]; then
+              sudo apt-get install -y minisign >/dev/null
+              printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/koloq.key"
+              printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s "$RUNNER_TEMP/koloq.key" \
+                  -m upload/SHA256SUMS -t "koloq ${GITHUB_REF_NAME}"
+              rm -f "$RUNNER_TEMP/koloq.key"
+              minisign -V -p koloq.pub -m upload/SHA256SUMS
+          else
+              echo "no MINISIGN_SECRET_KEY: SHA256SUMS is not signed"
+          fi
+          tag="${GITHUB_REF_NAME}"
+          # The version as the archives name it, the documentation's archive's; one with a
+          # pre-release suffix (1.0.0-beta.6, 1.0.0-rc.1) is published as a pre-release, which
+          # GitHub keeps out of releases/latest; a version without one is the latest.
+          version="$(cd upload && ls koloq-docs-*.tar.gz | sed 's/^koloq-docs-//; s/\.tar\.gz$//')"
+          case "$version" in *-*) kind=--prerelease ;; *) kind=--latest ;; esac
+          # The run, where the C VM's build and tests on Linux and macOS are its jobs kqvm / build.
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+              gh release create "$tag" -R "$GITHUB_REPOSITORY" --draft "$kind" --title "Koloq $version ($tag)" \
+                  --notes "Built by the release workflow: $run. The C VM's build and tests (kqvm-c99) on Linux and macOS are its jobs kqvm / build."
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber upload/*
+          echo "The C VM's build and tests (kqvm-c99) on Linux and macOS: the jobs kqvm / build of $run" >> "$GITHUB_STEP_SUMMARY"

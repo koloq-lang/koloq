@@ -1,0 +1,107 @@
+/*
+Execution test for `net.oauth`'s TokenVerifier against issuer_server.kq: the
+issuer's metadata and keys found and kept, a token of an unknown key (a key
+rotation) fetched again at most once a minute, the scopes required, an opaque
+token through introspection, and each refusal with its status and error code.
+The keys are fixed and the time set, so the output is fixed.
+*/
+
+program test_net_oauth_verifier
+
+import io
+import os
+import crypto.jwt
+import encoding.json
+import net.oauth
+import net.http
+
+const NOW : int64 = 1800000000
+const API : string = "https://api.example.com"
+
+fn first_key() -> crypto.jwt.Jwk {
+    return crypto.jwt.Jwk.parse("{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"key-1\"," +
+        "\"d\":\"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A\"," +
+        "\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}}")
+}
+
+fn second_key() -> crypto.jwt.Jwk {
+    var seed : string = "the issuer's second key, 32 B..."
+    return crypto.jwt.Jwk.from_ed25519(seed.bytes(), "key-2")
+}
+
+fn token(issuer : string, key : crypto.jwt.Jwk, sub : string, scope : string) -> string {
+    var c : encoding.json.JsonValue = encoding.json.json_object()
+    c.set("iss", encoding.json.json_string(issuer))
+    c.set("sub", encoding.json.json_string(sub))
+    c.set("aud", encoding.json.json_string(API))
+    c.set("client_id", encoding.json.json_string("web-app"))
+    c.set("exp", encoding.json.json_int(NOW + 900))
+    c.set("scope", encoding.json.json_string(scope))
+    var header : encoding.json.JsonValue = encoding.json.json_object()
+    header.set("typ", encoding.json.json_string("at+jwt"))
+    return crypto.jwt.sign_with_header(encoding.json.stringify(c).bytes(), key, crypto.jwt.JwsAlgorithm.EdDSA, header)
+}
+
+fn check(name : string, var v : net.oauth.TokenVerifier, authorization : string) {
+    try {
+        var g : net.oauth.AccessGrant = v.verify(authorization)
+        io.println(name + ": granted to " + g.subject() + " via " + g.client_id() + ", scopes " + g.scopes().join(","))
+    } catch (e : net.oauth.OAuthException) {
+        io.println(name + ": " + e.status.to_string() + " [" + e.error + "] " + e.message)
+        io.println("    WWW-Authenticate: " + net.oauth.challenge(e, "https://api.example.com/.well-known/oauth-protected-resource"))
+    }
+}
+
+fn main() {
+    var issuer : string = "http://127.0.0.1:" + os.get_env_or("KOLOQ_OAUTH_TEST_PORT", "19960")
+    var v : net.oauth.TokenVerifier = net.oauth.TokenVerifier(issuer, API)
+    v.set_time(NOW)
+    v.require_type("at+jwt")
+    var alice : string = token(issuer, first_key(), "alice", "orders:read profile")
+    check("alice, key-1", v, "Bearer " + alice)
+    check("alice again", v, "bearer " + alice)
+    io.println("key fetches: " + v.key_fetches().to_string())
+
+    var bob : string = token(issuer, second_key(), "bob", "orders:read")
+    check("bob, key-2, same minute", v, "Bearer " + bob)
+    io.println("key fetches: " + v.key_fetches().to_string())
+    v.set_time(NOW + 61)
+    check("bob, key-2, a minute later", v, "Bearer " + bob)
+    io.println("key fetches: " + v.key_fetches().to_string())
+    check("alice, key-1, still", v, "Bearer " + alice)
+    io.println("key fetches: " + v.key_fetches().to_string())
+
+    var forged : string = token(issuer, crypto.jwt.Jwk.from_ed25519("an attacker's own key, 32 bytes!".bytes(), "key-9"), "mallory", "orders:read")
+    check("an unknown key, same minute", v, "Bearer " + forged)
+    check("no header", v, "")
+    check("Basic credentials", v, "Basic YWxpY2U6cHc=")
+    check("an opaque token, no introspection", v, "Bearer opaque-good")
+    check("another issuer's token", v, "Bearer " + token("https://other.example", first_key(), "alice", "x"))
+
+    var writer : net.oauth.TokenVerifier = net.oauth.TokenVerifier(issuer, API)
+    writer.set_time(NOW)
+    writer.require_scope("orders:read")
+    writer.require_scope("orders:write")
+    check("orders:write required", writer, "Bearer " + alice)
+
+    var opaque : net.oauth.TokenVerifier = net.oauth.TokenVerifier(issuer, API)
+    opaque.set_time(NOW)
+    opaque.use_introspection(issuer + "/introspect", "api", "s3cret")
+    check("opaque, active", opaque, "Bearer opaque-good")
+    check("opaque, not active", opaque, "Bearer opaque-revoked")
+    check("opaque, another audience", opaque, "Bearer opaque-other-audience")
+    check("a JWT still verified with keys", opaque, "Bearer " + alice)
+    var wrong : net.oauth.TokenVerifier = net.oauth.TokenVerifier(issuer, API)
+    wrong.use_introspection(issuer + "/introspect", "api", "wrong")
+    check("introspection, wrong secret", wrong, "Bearer opaque-good")
+
+    var plain : net.oauth.TokenVerifier = net.oauth.TokenVerifier("http://issuer.example.com", API)
+    check("an issuer over plain HTTP", plain, "Bearer " + alice)
+    var gone : net.oauth.TokenVerifier = net.oauth.TokenVerifier(issuer + "/nowhere", API)
+    check("an issuer with no metadata", gone, "Bearer " + alice)
+
+    var e : net.oauth.OAuthException = net.oauth.OAuthException("insufficient_scope", 403, "a scope is missing")
+    e.scope = "orders:write"
+    var resp : net.http.Response = net.oauth.error_response(e, "")
+    io.println("error_response: " + resp.status().to_string() + ", " + resp.headers().get("WWW-Authenticate") + ", " + resp.text())
+}

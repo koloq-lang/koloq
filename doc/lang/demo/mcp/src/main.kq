@@ -1,0 +1,226 @@
+/#
+Demo of the `mcp` module: a notes server that gives an assistant three tools, a
+resource and a prompt, and the clients that use it.
+
+1. The server: `add_note` and `find_notes` (whose JSON result has a declared schema),
+   `notes://all` as a resource, `summarize` as a prompt.
+2. A client connected to it in this process (a transport that hands each message to
+   the server): the revision agreed, the lists, the calls, a tool error and a protocol
+   error.
+3. A model (scripted) that uses the server's tools through an `ai.AgentLoop`, as an
+   assistant does.
+
+Run as it is, the demo prints the same output every run. With `--stdio`, it is the
+server, on standard input and output, for a real assistant (see the README).
+#/
+program mcp_demo
+
+import io
+import os
+import encoding.json
+import encoding.jsonrpc
+import ai
+import ai.schema
+import ai.testing
+import mcp
+
+// ---------------------------------------------------------------------------
+// The server
+// ---------------------------------------------------------------------------
+
+/# The notes, shared by the tools and the resource of one server. #/
+class Notebook {
+    var notes : array<string>
+
+    fn init() {
+        self.notes = []
+    }
+}
+
+/# Adds a note. #/
+class AddNote extends ai.ToolBase {
+    private var book : Notebook
+
+    fn init(book : Notebook) {
+        super.init("add_note", "Adds a note to the notebook.",
+                   ai.schema.object().field("text", ai.schema.text("The note.")))
+        self.book = book
+    }
+
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        val text : string = args["text"].as_string().trim()
+        if text.len() == 0 {
+            return ai.ToolResult.error("a note needs some text")
+        }
+        self.book.notes.append(text)
+        return ai.ToolResult.text("note " + self.book.notes.len().to_string() + " added")
+    }
+}
+
+/# Finds the notes that contain a word; its result is JSON, with a schema. #/
+class FindNotes extends ai.ToolBase {
+    private var book : Notebook
+
+    fn init(book : Notebook) {
+        super.init("find_notes", "Finds the notes that contain a word.",
+                   ai.schema.object().field("word", ai.schema.text("The word to look for.")))
+        self.set_output_schema(ai.schema.object().field("count", ai.schema.integer()).field("notes", ai.schema.list(ai.schema.text())))
+        self.book = book
+    }
+
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        val word : string = args["word"].as_string().lower()
+        var found : encoding.json.JsonValue = encoding.json.json_array()
+        for var n in self.book.notes {
+            if n.lower().contains(word) {
+                found.push(encoding.json.json_string(n))
+            }
+        }
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        out.set("count", encoding.json.json_int(found.len()))
+        out.set("notes", found)
+        return ai.ToolResult.json(out)
+    }
+}
+
+/# Every note, one a line, for a client to give its model. #/
+class AllNotes extends mcp.ResourceBase {
+    private var book : Notebook
+
+    fn init(book : Notebook) {
+        super.init("notes://all", "all notes", "Every note, one a line", "text/plain")
+        self.book = book
+    }
+
+    override fn read() var -> string {
+        return self.book.notes.join("\n")
+    }
+}
+
+/# A message template a client shows the person as a command. #/
+class Summarize extends mcp.PromptBase {
+    fn init() {
+        super.init("summarize", "Summarize what the notes say about a topic")
+        self.add_argument(mcp.PromptArgument("topic", "The topic", true))
+    }
+
+    override fn text(args : map<string, string>) var -> string {
+        return "Read notes://all and summarize what it says about " + args["topic"] + "."
+    }
+}
+
+fn notes_server() -> mcp.Server {
+    var book : Notebook = Notebook()
+    var server : mcp.Server = mcp.Server("notes", "0.1.0", instructions="Keep the user's notes with add_note; look them up with find_notes.")
+    server.add_tool(AddNote(book))
+    server.add_tool(FindNotes(book))
+    server.add_resource(AllNotes(book))
+    server.add_prompt(Summarize())
+    return server
+}
+
+// ---------------------------------------------------------------------------
+// A transport inside this process
+// ---------------------------------------------------------------------------
+
+/# Hands each message to a server and keeps its answer for the client to read. #/
+class InProcess extends encoding.jsonrpc.TransportBase {
+    private var servers : array<mcp.Server>
+    private var answers : array<string>
+
+    fn init(server : mcp.Server) {
+        super.init()
+        self.servers = [server]
+        self.answers = []
+    }
+
+    override fn write_message(message : string) var {
+        val answer : string = self.servers[0].handle(message)
+        if answer.len() > 0 {
+            self.answers.append(answer)
+        }
+    }
+
+    override fn read_message() var -> string {
+        if self.answers.len() == 0 {
+            return ""
+        }
+        val first : string = self.answers[0]
+        var rest : array<string> = []
+        var i : int32 = 1
+        while i < self.answers.len() {
+            rest.append(self.answers[i])
+            i = i + 1
+        }
+        self.answers = rest
+        return first
+    }
+
+    override fn ready(timeout_ms : int64) var -> bool {
+        return self.answers.len() > 0
+    }
+}
+
+fn args_of(key : string, value : string) -> encoding.json.JsonValue {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set(key, encoding.json.json_string(value))
+    return o
+}
+
+fn main() -> int32 {
+    val args : array<string> = os.args()
+    if args.len() > 1 and args[1] == "--stdio" {
+        var server : mcp.Server = notes_server()
+        server.serve()
+        return 0
+    }
+
+    io.println("==================================================")
+    io.println("   Koloq Demo: mcp (Model Context Protocol)")
+    io.println("==================================================")
+
+    io.println("\n1. A client connects to the notes server")
+    var conn : mcp.Client = mcp.Client.connect(InProcess(notes_server()))
+    io.println("   " + conn.server_name() + " " + conn.server_version() + ", revision " + conn.protocol_version())
+    io.println("   instructions: " + conn.instructions())
+    for var t in conn.tools() {
+        io.println("   tool " + t.name() + ": " + t.description())
+    }
+    for var r in conn.resources() {
+        io.println("   resource " + r.uri() + " (" + r.mime_type() + ")")
+    }
+    for var p in conn.prompts() {
+        io.println("   prompt " + p.name() + ": " + p.description())
+    }
+
+    io.println("\n2. Calls")
+    io.println("   add_note: " + conn.call_tool("add_note", args_of("text", "Ship the release on Friday")).content())
+    io.println("   add_note: " + conn.call_tool("add_note", args_of("text", "The release notes need a review")).content())
+    io.println("   add_note: " + conn.call_tool("add_note", args_of("text", "Book the meeting room")).content())
+    var found : ai.ToolResult = conn.call_tool("find_notes", args_of("word", "release"))
+    io.println("   find_notes: " + encoding.json.stringify(found.structured()))
+    io.println("   notes://all:\n      " + conn.read_resource("notes://all").replace("\n", "\n      "))
+    var topic : map<string, string> = {}
+    topic["topic"] = "the release"
+    io.println("   summarize: " + conn.get_prompt("summarize", topic))
+    var empty : ai.ToolResult = conn.call_tool("add_note", args_of("text", "  "))
+    io.println("   a tool error is a result (the model may correct itself): error {empty.is_error()}, " + empty.content())
+    try {
+        _ = conn.call_tool("delete_all", encoding.json.json_object())
+    } catch (e : mcp.McpException) {
+        io.println("   a protocol error is an exception: " + e.code().to_string() + " " + e.message)
+    }
+
+    io.println("\n3. A model uses the server's tools (an assistant's loop)")
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_tool_call("find_notes", args_of("word", "room"))
+    model.add_tool_call("add_note", args_of("text", "Room booked for Thursday"))
+    model.add_text("The meeting room was on your list; I noted that it is booked.")
+    var assistant : ai.AgentLoop = ai.AgentLoop(model, "You keep the user's notes.")
+    assistant.add_tools(conn.tools())
+    var turn : struct ai.TurnResult = assistant.run("I booked the room for Thursday.")
+    io.println("   " + ai.turn_status_name(turn.status) + ": " + turn.text)
+    io.println("   the notebook now: " + conn.call_tool("find_notes", args_of("word", "room")).content())
+    conn.close()
+    return 0
+}

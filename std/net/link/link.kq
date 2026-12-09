@@ -1,0 +1,289 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The links of a node to the other nodes of a cluster: two connections, already open, given to
+the virtual machine, which holds them from then on -- the handshake, the frames, the loss. No
+message between two nodes passes through Koloq code: the machine reads and writes them itself;
+this module only hands it the connections and says when a link is lost, so that whoever opened
+it opens it again. Explicit import: `import net.link`.
+
+It is the runtime's: a link is made only in a node, a process started with
+`kqvm --host --node NAME`, and its functions touch the whole process (an actor or a program
+limited to fewer natives cannot call them).
+
+The two connections are the control lane and the data lane of the link
+(`doc/format/frames.md`). Between two machines they are TLS sessions of `net.tls`, handshaken, each showing the
+same certificate; between two nodes of one machine, connected local sockets of `net.socket`,
+whose peer is the same user of the system on both -- the system says who it is, no TLS.
+An actor of the node is reached from the others by its identity (`bind`), and an actor of
+another node through a reference `remote` makes: a call through it is a message on the link.
+@since 1.0
+#/
+module net.link
+
+#require(library="base.kqs")
+import root
+import net.socket
+import net.tls
+
+// --- Native bindings (not exported) -----------------------------------------
+
+#native(function="link_adopt", id=0x1D01)
+fn __adopt(peer : string, control : int64, data : int64, tls : bool) -> int64
+
+#native(function="link_is_open", id=0x1D02)
+fn __is_open(handle : int64) -> bool
+
+#native(function="link_peer", id=0x1D03)
+fn __peer(handle : int64) -> string
+
+#native(function="link_reason", id=0x1D04)
+fn __reason(handle : int64) -> string
+
+#native(function="link_status", id=0x1D05)
+fn __status(handle : int64) -> int32
+
+#native(function="link_close", id=0x1D06)
+fn __close(handle : int64) -> bool
+
+#native(function="link_watch", id=0x1D07)
+fn __watch(handle : int64) -> bool
+
+#native(function="link_is_node", id=0x1D08)
+fn __is_node() -> bool
+
+#native(function="link_bind", id=0x1D09)
+fn __bind(actor : root.Actor, url : string, epoch : uint64, since : uint64) -> int32
+
+#native(function="link_unbind", id=0x1D0A)
+fn __unbind(url : string) -> bool
+
+// Exported (despite being internal): `remote<I>` has a body that calls it, re-parsed at each
+// call site of another module, where it must be visible.
+#native(function="link_remote", id=0x1D0B)
+export fn __remote<I>(handle : int64, url : string, epoch : uint64, probe : array<I>) -> I
+
+// --- Errors -------------------------------------------------------------------
+
+/#
+A link that could not be made: this process is not a node, a connection was closed or given
+away, or the handshake failed -- another node answered, the two connections come from two
+peers, or the peer speaks another version of the protocol. Its message says which.
+@since 1.0
+#/
+export class LinkException extends root.Exception {
+    /# Builds the exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+fn __refused(handle : int64) -> LinkException {
+    var e : LinkException = LinkException()
+    if handle == 0 {
+        e.message = "the link cannot be made: out of memory"
+    } else {
+        e.message = "the link to '" + __peer(handle) + "' is refused: " + __reason(handle)
+    }
+    return e
+}
+
+// --- The link -----------------------------------------------------------------
+
+/#
+A link to another node, held by the virtual machine. It is an actor: its methods are
+messages, and it emits `lost` when the link is lost, once.
+@since 1.0
+#/
+export actor class Link extends root.Actor {
+    private var handle : int64
+    private var peer_node : string
+
+    /#
+    The link is lost -- a connection failed or was closed, by the peer or by `close` -- and
+    stays so: a new link is made with two new connections.
+    @param reason  Why, in words.
+    #/
+    signal lost(reason : string)
+
+    /#
+    Holds the link of a handle `adopt` made. Use `adopt` or `adopt_local`.
+    @param handle  The link's handle.
+    @param peer    The peer's identity.
+    #/
+    fn init(handle : int64, peer : string) {
+        self.handle = handle
+        self.peer_node = peer
+    }
+
+    /# Watches the link from the start: its loss comes as a message. #/
+    override fn onStart() {
+        _ = __watch(self.handle)
+    }
+
+    /#
+    The identity of the node at the other end.
+    @returns  It, as its handshake gave it.
+    #/
+    fn peer() -> string {
+        return self.peer_node
+    }
+
+    /#
+    Whether the link is open.
+    @returns  `false` once it is lost or closed.
+    #/
+    fn is_open() -> bool {
+        return __is_open(self.handle)
+    }
+
+    /#
+    The link's handle, which `remote` names it by; not to be called.
+    @returns  It.
+    #/
+    fn __handle() -> int64 {
+        return self.handle
+    }
+
+    /#
+    Closes the link: the peer is told (`CLOSE`), both connections are closed, and `lost` is
+    emitted. Nothing when it is closed already.
+    #/
+    fn close() {
+        _ = __close(self.handle)
+    }
+
+    /#
+    What the virtual machine posts when the link is lost; not to be called.
+    @param status  Why, as the machine numbers it.
+    #/
+    virtual fn __on_link_lost(status : int32) {
+        emit lost(__reason(self.handle))
+    }
+}
+
+fn __hold(handle : int64, peer : string) -> Link {
+    if handle == 0 or __status(handle) != 0 {
+        throw __refused(handle)
+    }
+    return spawn<Link>(handle, peer)
+}
+
+/#
+Gives two TLS connections to the virtual machine, which makes of them a link to the node
+`peer`: the control lane and the data lane. Their TLS handshake is made first, if it was not.
+The connections are the link's from this call on, made or refused: the two `TlsSocket`s are
+closed here.
+@param peer     The identity of the node at the other end, as its handshake gives it.
+@param control  The control lane's connection.
+@param data     The data lane's connection.
+@returns        The link, open.
+@throws LinkException  When this process is not a node, a connection is closed, or the
+                       handshake fails (another node, two certificates, another version).
+@since 1.0
+#/
+export fn adopt(peer : string, var control : net.tls.TlsSocket, var data : net.tls.TlsSocket) -> Link {
+    if not __is_node() {
+        var e : LinkException = LinkException()
+        e.message = "a link is made only in a node: kqvm --host --node NAME"
+        throw e
+    }
+    control.handshake()
+    data.handshake()
+    return __hold(__adopt(peer, control.native_id(), data.native_id(), true), peer)
+}
+
+/#
+Gives two connected local sockets to the virtual machine, which makes of them a link to the
+node `peer` of the same machine: the control lane and the data lane, without TLS -- the
+system says who the peer is, and it must be the same user on both. The sockets are the link's
+from this call on, made or refused: the `Socket`s they came from are closed here.
+@param peer     The identity of the node at the other end, as its handshake gives it.
+@param control  The control lane's socket (`Socket.raw()`).
+@param data     The data lane's socket.
+@returns        The link, open.
+@throws LinkException  When this process is not a node, a socket is closed, or the handshake
+                       fails (another node, two users, not a local socket, another version).
+@since 1.0
+#/
+export fn adopt_local(peer : string, control : net.socket.RawSocket, data : net.socket.RawSocket) -> Link {
+    return __hold(__adopt(peer, control.value(), data.value(), false), peer)
+}
+
+// --- Actors by their identity ------------------------------------------------
+
+fn __link_error(message : string) -> LinkException {
+    var e : LinkException = LinkException()
+    e.message = message
+    return e
+}
+
+/#
+Binds an actor of this node to its identity: a message another node sends to `url` is its,
+and a reference to it passed to another node leaves as `url` and `epoch`, which that node
+makes a reference again. Without it, an actor is reached only from its node. The identity is
+an absolute URL that names one actor of the cluster (`cnx://bus/space/name/key`); its epoch is
+counted by whoever binds it, and rises at each new binding under the same URL. `since` is
+the epoch its incarnation began at -- a new binding of the identity, or its key made again after
+it was destroyed: a message for an epoch before it is refused as stale (`StaleReferenceException` for
+its caller), one for an epoch after `epoch` is answered that the actor is not here, and its
+caller's proxy goes to the node that has it.
+@param actor  The actor, of this node.
+@param url    Its identity, 511 bytes at most.
+@param epoch  The epoch of the identity.
+@param since  The epoch its incarnation began at, `epoch` at most.
+@throws LinkException  When this process is not a node, the actor is nil or of another node,
+                       the identity is empty or too long, another actor is bound to it, or
+                       `since` is past `epoch`.
+@since 1.0
+#/
+export fn bind(actor : root.Actor, url : string, epoch : uint64, since : uint64) {
+    var r : int32 = __bind(actor, url, epoch, since)
+    if r == 1 {
+        throw __link_error("an actor is bound only in a node: kqvm --host --node NAME")
+    }
+    if r == 2 {
+        throw __link_error("the actor bound to '" + url + "' is nil, or not of this node")
+    }
+    if r == 3 {
+        throw __link_error("the identity is empty, or longer than 511 bytes")
+    }
+    if r == 4 {
+        throw __link_error("another actor is bound to '" + url + "'")
+    }
+    if r == 6 {
+        throw __link_error("the incarnation of '" + url + "' cannot begin after its epoch")
+    }
+    if r != 0 {
+        throw __link_error("the actor cannot be bound to '" + url + "': out of memory")
+    }
+}
+
+/#
+Binds no actor to `url` any more: a message for it is answered that the actor is not here,
+and a reference to the actor no longer leaves this node by it. Nothing when none was bound.
+@param url  The identity.
+@since 1.0
+#/
+export fn unbind(url : string) {
+    _ = __unbind(url)
+}
+
+/#
+A reference to the actor of identity `url` at `epoch`, typed by the contract `I` it is held
+by: the actor bound to it on this node, or else a reference that reaches it through `link`.
+A call through it is a message to the actor's node; the reference is held as any other.
+@typeparam I  An actor class or an actor interface: the methods called through it.
+@param link   The link to the actor's node.
+@param url    The actor's identity.
+@param epoch  The epoch of its identity.
+@returns      The reference.
+@throws LinkException  When this process is not a node, `I` is not an actor type, the identity
+                       is empty or too long, or the link is closed.
+@since 1.0
+#/
+export fn remote<I>(link : Link, url : string, epoch : uint64) -> I {
+    var handle : int64 = await link.__handle()
+    var probe : array<I> = []
+    return __remote(handle, url, epoch, probe)
+}

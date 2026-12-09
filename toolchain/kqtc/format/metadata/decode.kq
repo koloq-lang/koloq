@@ -1,0 +1,437 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module kqtc.format.metadata
+
+import encoding.binary
+import kqtc.format.binary_ext
+import kqtc.format.errors
+import kqtc.format.sections
+
+/#
+Read a metadata section: its block header (type 1, version 1; the number of
+blocks follows when the sequence id is 0xFF) and its payload.
+
+@throws FormatError  On a malformed section.
+@throws encoding.binary.BinaryException  On a truncated one.
+#/
+export fn decode_section(section : array<uint8>) -> Metadata {
+    // The payload is read in place: a reader holds its own copy of its bytes.
+    var d : _Decoder = _Decoder(section)
+    var h : kqtc.format.sections.BlockHeader = kqtc.format.sections.BlockHeader.deserialize(d.r)
+    if h.block_type != 1 or h.version != 1 {
+        throw kqtc.format.errors.MalformedMetadataException("not a metadata block (type {h.block_type}, version {h.version})", 0)
+    }
+    var count : int32 = 1
+    if h.sequence_id == 0xFF and h.optional > 0 {
+        count = cast<int32>(h.optional)
+    }
+    d.base = d.r.position()
+    if cast<uint64>(d.r.remaining()) < cast<uint64>(h.size) {
+        d.fail("section of {h.size} bytes truncated to {d.r.remaining()}")
+    }
+    d.blocks(count, d.base + cast<uint64>(h.size))
+    d.m.sequence = h.sequence_id
+    return d.m
+}
+
+/#
+Read a metadata payload made of `block_count` blocks.
+
+@throws FormatError  On a malformed payload.
+@throws encoding.binary.BinaryException  On a truncated one.
+#/
+export fn decode(payload : array<uint8>, block_count : int32) -> Metadata {
+    var d : _Decoder = _Decoder(payload)
+    d.blocks(block_count, cast<uint64>(payload.len()))
+    return d.m
+}
+
+/#
+Reads one payload into `m`, record by record. The
+payload starts at `base` in the reader's bytes: the padding of a block is counted
+from there.
+#/
+class _Decoder {
+    var r : encoding.binary.BinaryReader
+    /# The end of each record being read, innermost last: what a record may hold past what a reader knows. #/
+    var ends : array<uint64>
+    var m : Metadata
+    var base : uint64
+
+    fn init(bytes : array<uint8>) var {
+        self.r = encoding.binary.BinaryReader.create(bytes, encoding.binary.Endian.LITTLE)
+        self.m = Metadata()
+        self.base = 0
+        self.ends = []
+    }
+
+    /# `count` blocks, the payload ending at `end`. #/
+    fn blocks(count : int32, end : uint64) var {
+        var b : int32 = 0
+        while b < count {
+            self.block()
+            b = b + 1
+        }
+        if self.r.position() != end {
+            self.fail("the last block ends at {self.r.position()}, the payload at {end}")
+        }
+    }
+
+    fn fail(reason : string) {
+        throw kqtc.format.errors.MalformedMetadataException(reason, self.r.position())
+    }
+
+    fn text() var -> string {
+        return kqtc.format.binary_ext.read_sized_string(self.r)
+    }
+
+    fn flag() var -> bool {
+        return self.r.get_u8() != 0
+    }
+
+    /# The records of one block, its terminator and its padding. #/
+    fn block() var {
+        while true {
+            var tag : uint16 = self.r.get_u16()
+            if tag == TAG_TERMINATOR {
+                break
+            }
+            var r : int32 = self.framed(tag)
+            if r >= 0 {
+                self.m.roots.append(r)
+            }
+        }
+        var pad : uint64 = (8 - (self.r.position() - self.base) % 8) % 8
+        var zeros : array<uint8> = self.r.get_bytes(pad)
+        var i : int32 = 0
+        while i < zeros.len() {
+            if zeros[i] != 0 {
+                self.fail("non-zero padding")
+            }
+            i = i + 1
+        }
+        self.m.block_ends.append(self.m.roots.len())
+    }
+
+    // ----- types and values -----
+
+    fn read_type() var -> int32 {
+        var code : uint16 = self.r.get_u16()
+        var t : int32 = self.m.add_type(code)
+        if code == EXTERNAL_TYPE_REF {
+            self.m.type_modules[t] = self.text()
+            self.m.type_names[t] = self.text()
+            return t
+        }
+        var kids : array<int32> = []
+        var count : int32 = 0
+        if code == INSTANCE_TYPE_REF {
+            self.m.type_modules[t] = self.text()
+            self.m.type_names[t] = self.text()
+            count = cast<int32>(self.r.get_u16())
+        } else if code == 0 or code >= FIRST_LOCAL_ID {
+            return t
+        } else if code == CODE_STRING {
+            self.m.type_sizes[t] = self.r.get_u32()
+        } else if code == CODE_ARRAY {
+            self.m.type_sizes[t] = self.r.get_u32()
+            count = 1
+        } else if code == CODE_TUPLE or code == CODE_VARIANT {
+            count = cast<int32>(self.r.get_u16())
+        } else if code == CODE_FUNCTION {
+            count = cast<int32>(self.r.get_u16()) + 1
+        } else if code == CODE_MAP or code == CODE_TYPEDEF {
+            count = 2
+        } else if code == CODE_POINTER or code == CODE_ITERATOR or code == CODE_FUTURE or code == CODE_STREAM or code == CODE_FROZEN or code == CODE_TYPEDEF_OPERAND or code == CODE_CLASS_INSTANCE or code == CODE_CLASS_INSTANCE_OPERAND {
+            count = 1
+        }
+        var i : int32 = 0
+        while i < count {
+            kids.append(self.read_type())
+            i = i + 1
+        }
+        if count > 0 {
+            self.m.set_type_children(t, kids)
+        }
+        return t
+    }
+
+    /# A reference to a class: a declaration id, a module and a name, or an instance of a generic class. #/
+    fn read_ref() var -> int32 {
+        return self.read_type()
+    }
+
+    fn read_value() var -> int32 {
+        var code : uint16 = cast<uint16>(self.r.get_u8())
+        var v : int32 = self.m.add_value(code)
+        if code == 0 {
+            return v
+        }
+        if code == CODE_INT8 or code == CODE_UINT8 or code == CODE_CHAR or code == CODE_BOOL {
+            self.m.value_bits[v] = cast<uint64>(self.r.get_u8())
+        } else if code == CODE_INT16 or code == CODE_UINT16 or code == CODE_NIL {
+            self.m.value_bits[v] = cast<uint64>(self.r.get_u16())
+        } else if code == CODE_INT32 or code == CODE_UINT32 or code == CODE_FLOAT32 {
+            self.m.value_bits[v] = cast<uint64>(self.r.get_u32())
+        } else if code == CODE_INT64 or code == CODE_UINT64 or code == CODE_FLOAT64 {
+            self.m.value_bits[v] = self.r.get_u64()
+        } else if code == CODE_STRING {
+            self.m.value_texts[v] = self.text()
+        } else if code == CODE_TUPLE_OPERAND or code == CODE_LIST {
+            var count : int32 = cast<int32>(self.r.get_u16())
+            var kids : array<int32> = []
+            var i : int32 = 0
+            while i < count {
+                kids.append(self.read_value())
+                i = i + 1
+            }
+            self.m.set_value_children(v, kids)
+        } else {
+            self.fail("unknown value code {code}")
+        }
+        return v
+    }
+
+    // ----- records -----
+
+    /# The name, id, external flag and key heading a named declaration. #/
+    fn head(r : int32) var {
+        self.m.rec_names[r] = self.text()
+        self.m.rec_ids[r] = self.r.get_u16()
+        self.m.set_flag(r, FLAG_EXTERNAL, self.flag())
+        self.m.rec_keys[r] = self.text()
+    }
+
+    fn function(tag : uint16) var -> int32 {
+        var r : int32 = self.m.add_record(tag)
+        self.m.rec_names[r] = self.text()
+        self.m.rec_ids[r] = self.r.get_u16()
+        self.m.rec_natives[r] = self.r.get_u16()
+        self.m.set_flag(r, FLAG_EXTERNAL, self.flag())
+        self.m.rec_keys[r] = self.text()
+        if tag == TAG_FUNCTION and self.flag() {
+            self.m.set_flag(r, FLAG_EXTENSION, true)
+            self.m.rec_extension_types[r] = self.read_type()
+        }
+        if tag == TAG_OPERATOR {
+            self.m.rec_symbols[r] = self.r.get_u16()
+        }
+        self.m.rec_types[r] = self.read_type()
+        var count : int32 = cast<int32>(self.r.get_u16())
+        var i : int32 = 0
+        while i < count {
+            var name : string = self.text()
+            var t : int32 = self.read_type()
+            self.m.add_item(r, name, t, self.read_value())
+            self.m.item_flags[self.m.item_flags.len() - 1] = self.r.get_u8()
+            i = i + 1
+        }
+        self.m.set_flag(r, FLAG_MUT_SELF, self.flag())
+        if self.ends.len() > 0 and self.r.position() < self.ends[self.ends.len() - 1] {
+            // what a record written before the mark has not
+            self.m.set_flag(r, FLAG_DETERMINISTIC, self.flag())
+        }
+        return r
+    }
+
+    /#
+    The record whose tag was just read: the length of its content (`u32`),
+    then its content. A record whose tag this reader does not know is
+    skipped, -1; a known one is read, and what its content holds past what
+    this reader knows is skipped too: a record may grow at its end.
+    #/
+    fn framed(tag : uint16) var -> int32 {
+        var length : uint32 = self.r.get_u32()
+        if cast<uint64>(self.r.remaining()) < cast<uint64>(length) {
+            self.fail("record {tag} of {length} bytes truncated to {self.r.remaining()}")
+        }
+        var end : uint64 = self.r.position() + cast<uint64>(length)
+        if not kqtc.format.metadata._known_tag(tag) {
+            self.r.seek(end)
+            return -1
+        }
+        self.ends.append(end)
+        var r : int32 = self.record(tag)
+        self.ends.remove(self.ends.len() - 1)
+        if self.r.position() > end {
+            self.fail("record {tag} runs past its length of {length} bytes")
+        }
+        self.r.seek(end)
+        return r
+    }
+
+    /# The content of a record whose tag and length were just read; its index. #/
+    fn record(tag : uint16) var -> int32 {
+        if tag == TAG_FUNCTION or tag == TAG_CONSTRUCTOR or tag == TAG_OPERATOR {
+            return self.function(tag)
+        }
+        var r : int32 = self.m.add_record(tag)
+        var count : int32 = 0
+        var i : int32 = 0
+        var name : string = ""
+        if tag == TAG_VAR {
+            self.m.rec_names[r] = self.text()
+            self.m.rec_types[r] = self.read_type()
+            self.m.set_flag(r, FLAG_MUTABLE, self.flag())
+            if self.ends.len() > 0 and self.r.position() < self.ends[self.ends.len() - 1] {
+                // what a record written before the mark has not
+                self.m.set_flag(r, FLAG_INITIALIZED, self.flag())
+            }
+        } else if tag == TAG_CONST {
+            self.m.rec_names[r] = self.text()
+            self.m.rec_types[r] = self.read_type()
+            self.m.rec_values[r] = self.read_value()
+        } else if tag == TAG_ALIAS {
+            self.m.rec_names[r] = self.text()
+            self.m.rec_types[r] = self.read_type()
+        } else if tag == TAG_STRUCT {
+            self.head(r)
+            count = cast<int32>(self.r.get_u16())
+            while i < count {
+                name = self.text()
+                self.m.add_item(r, name, self.read_type(), -1)
+                i = i + 1
+            }
+        } else if tag == TAG_ENUM {
+            self.head(r)
+            count = cast<int32>(self.r.get_u16())
+            while i < count {
+                name = self.text()
+                self.m.add_item(r, name, -1, self.r.get_i32())
+                i = i + 1
+            }
+        } else if tag == TAG_TYPEDEF {
+            self.head(r)
+            self.m.rec_types[r] = self.read_type()
+        } else if tag == TAG_EXTENSION {
+            self.m.rec_names[r] = self.text()
+            self.m.rec_texts[r] = self.text()
+            self.m.rec_types[r] = self.read_type()
+            self.m.set_flag(r, FLAG_IS_FROM, self.flag())
+            count = cast<int32>(self.r.get_u16())
+            var functions : array<int32> = []
+            while i < count {
+                var fn_tag : uint16 = self.r.get_u16()
+                if fn_tag != TAG_FUNCTION and fn_tag != TAG_OPERATOR {
+                    self.fail("record {fn_tag} in an extension")
+                }
+                functions.append(self.framed(fn_tag))
+                i = i + 1
+            }
+            self.m.set_members(r, functions)
+            count = cast<int32>(self.r.get_u16())
+            i = 0
+            while i < count {
+                self.m.add_item(r, "", self.read_ref(), -1)
+                i = i + 1
+            }
+        } else if tag == TAG_CLASS {
+            self.head(r)
+            self.m.set_flag(r, FLAG_ACTOR, self.flag())
+            self.m.set_flag(r, FLAG_INTERFACE, self.flag())
+            self.m.set_flag(r, FLAG_ABSTRACT, self.flag())
+            count = cast<int32>(self.r.get_u16())
+            while i < count {
+                self.m.add_item(r, "", self.read_ref(), -1)
+                i = i + 1
+            }
+            count = cast<int32>(self.r.get_u16())
+            var list : array<int32> = []
+            i = 0
+            while i < count {
+                var access : uint8 = self.r.get_u8()
+                var member_tag : uint16 = self.r.get_u16()
+                if kqtc.format.metadata._known_tag(member_tag) and (member_tag > TAG_OPERATOR or member_tag == TAG_CLASS) {
+                    self.fail("record {member_tag} in a class")
+                }
+                var member : int32 = self.framed(member_tag)
+                if member >= 0 {
+                    self.m.rec_access[member] = access
+                    list.append(member)
+                }
+                i = i + 1
+            }
+            self.m.set_members(r, list)
+            if self.ends.len() > 0 and self.r.position() < self.ends[self.ends.len() - 1] {
+                // what a record written before the mark has not
+                self.m.set_flag(r, FLAG_EXCLUSIVE, self.flag())
+            }
+        } else if tag == TAG_MODULE or tag == TAG_IMPORT or tag == TAG_DOCS {
+            self.m.rec_names[r] = self.text()
+        } else if tag == TAG_NXC_DEF {
+            self.m.rec_names[r] = self.text()
+            self.m.rec_keys[r] = self.text()
+        } else if tag == TAG_PACKAGE or tag == TAG_DEPENDENCY {
+            self.m.rec_names[r] = self.text()
+            self.m.rec_texts[r] = self.text()
+            self.m.rec_keys[r] = self.text()
+        } else if tag == TAG_UPGRADE {
+            self.m.rec_names[r] = self.text()
+            count = cast<int32>(self.r.get_u16())
+            while i < count {
+                self.m.add_item(r, self.text(), -1, -1)
+                i = i + 1
+            }
+        } else if tag == TAG_API {
+            self.m.rec_names[r] = self.text()
+            self.m.rec_texts[r] = self.text()
+            count = cast<int32>(self.r.get_u16())
+            while i < count {
+                self.m.add_item(r, self.text(), -1, -1)
+                i = i + 1
+            }
+
+        } else if tag == TAG_API_INDEX {
+            // Its entries: the kind of each declaration, then the declaration.
+            count = cast<int32>(self.r.get_u16())
+            var kinds : array<string> = []
+            var names : array<string> = []
+            while i < count {
+                kinds.append(self.text())
+                names.append(self.text())
+                i = i + 1
+            }
+            i = 0
+            while i < count {
+                self.m.add_item(r, names[i], -1, -1)
+                i = i + 1
+            }
+            self.m.rec_keys[r] = kinds.join(",")
+        } else if tag == TAG_GENERIC {
+            count = cast<int32>(self.r.get_u16())
+            while i < count {
+                var line : uint32 = self.r.get_u32()
+                var column : uint32 = self.r.get_u32()
+                var offset : uint32 = self.r.get_u32()
+                var file : string = self.text()
+                self.m.add_snippet(r, line, column, offset, file, self.text())
+                i = i + 1
+            }
+        }
+        return r
+    }
+}
+
+/# Whether `tag` is a record tag this reader knows (the terminator is none). #/
+fn _known_tag(tag : uint16) -> bool {
+    return tag >= TAG_VAR and tag <= TAG_UPGRADE and tag != TAG_TERMINATOR
+}
+
+/#
+The JSON of the `docs_data` records of `m`, in order: the documentation a
+library embeds, one text per unit built with `--embed-docs`
+(`kqtc.doc.ir.merged` reads them into one IR).
+@param m  A metadata section, read.
+@returns  The texts, none when the library embeds no documentation.
+#/
+export fn docs_texts(m : Metadata) -> array<string> {
+    var out : array<string> = []
+    var r : int32 = 0
+    while r < m.rec_tags.len() {
+        if m.rec_tags[r] == TAG_DOCS {
+            out.append(m.rec_names[r])
+        }
+        r = r + 1
+    }
+    return out
+}

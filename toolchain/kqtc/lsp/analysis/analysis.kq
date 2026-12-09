@@ -1,0 +1,1546 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The analysis of a document, as the compiler makes it, but carried on past the
+errors.
+
+The compiler stops a unit at its first syntax error (`kqtc.driver.compile_unit`):
+it has nothing to generate from a tree with a hole in it. A language server is
+asked about code that is being written: it analyses what can be. The parser
+already carries on past a syntax error (it skips to the next line, as the
+reference does); the imports and the semantic analysis run here on the tree it
+built all the same, and the analysis stops function by function, not for the
+whole file. A failure inside the analysis -- an exception -- leaves what was
+done before it: the tree, the diagnostics, the tables filled so far.
+
+@since 1.0
+#/
+module kqtc.lsp.analysis
+
+import os
+import kqtc.names
+import io.file
+import kqtc.diag.diagnostic
+import kqtc.driver
+import kqtc.doc.extract
+import kqtc.doc.inherit
+import kqtc.doc.ir
+import kqtc.doc.verify
+import kqtc.frontend.ast
+import kqtc.frontend.lexer
+import kqtc.frontend.modules
+import kqtc.frontend.order
+import kqtc.frontend.parser
+import kqtc.frontend.sema
+import kqtc.frontend.symbols
+import kqtc.frontend.token
+import kqtc.frontend.types
+import kqtc.lsp.workspace
+
+/# A document analysed, at one version of its text. #/
+export class Analysis {
+    var uri : string
+    var version : int64
+    var text : string
+    var tree : kqtc.frontend.ast.Ast
+    var root : int32
+    /# The tokens of the text, in order: where each name of the text is. #/
+    var tokens : kqtc.frontend.token.Tokens
+    var sema : kqtc.frontend.sema.Sema
+    /# The errors and warnings: syntax, imports, analysis, in that order. #/
+    var diagnostics : array<kqtc.diag.diagnostic.Diagnostic>
+    /#
+     The documentation of the document's declarations, private ones included
+     (`kqtc.doc.extract`), and what the checks of the doc-comments found (level
+     `basic`, as `kqc --warn-doc basic`); both empty when the text has a syntax
+     error.
+    #/
+    var docs : kqtc.doc.ir.DocFile
+    var doc_findings : array<kqtc.doc.verify.DocDiagnostic>
+    /# Whether the analysis went through to its end, errors or not. #/
+    var complete : bool
+    /# What stopped it when it did not: an exception's message. #/
+    var failure : string
+    /# The nodes of the tree the document's own text made: the imports add others after them. #/
+    var own_nodes : int32
+    /# The name nodes of the text by their line, built on first use. #/
+    var _names : map<int32, array<int32>>
+    var _names_built : bool
+    /# The character (from 0) each name of `_names` starts at on its line: where the name is written (`name_column`). #/
+    var _name_columns : map<int32, int32>
+    /#
+     A document of a module is analysed with the other files of its unit, joined
+     as the compiler joins them (`kqtc.driver.unit_source`): `text` is then the
+     unit's. For each file, its path, its URI and the line (from 0) of the text
+     its first line is; `document` is the document's file among them, -1 for a
+     document analysed alone (its text is the whole text).
+    #/
+    var unit_paths : array<string>
+    /# The document's own text: `text`, or its part of the unit's. #/
+    var own_text : string
+    var unit_uris : array<string>
+    var unit_starts : array<int32>
+    var unit_ends : array<int32>
+    var document : int32
+    /#
+     The files of the unit whose bodies are analysed (`add_bodies`): at first the
+     document's alone, the others by their declarations; empty for a document
+     analysed alone (all of it is).
+    #/
+    var bodies_files : array<int32>
+    /# The character each line of the text starts at: positions converted without going through the text. #/
+    var line_starts : array<int32>
+    /# The lines of the text, without their ends: read in place (`a.text_lines[i]`), not copied. #/
+    var text_lines : array<string>
+    /# The names of the text of each declaration (`names_of`), built on first use. #/
+    var _by_declaration : map<int32, array<int32>>
+    var _by_declaration_built : bool
+    /# The declaration of each name asked for (`declaration_of`), -1 for none. #/
+    var _declarations : map<int32, int32>
+    /# The declarations of the text by kind and position (`_position_key` and kind): what a copy of one, made for an instance of a generic, stands for. #/
+    var _originals : map<string, int32>
+    var _originals_built : bool
+    /# The nodes of the text by where they start (`_position_key`), built on first use. #/
+    var _at : map<int64, array<int32>>
+    var _at_built : bool
+
+    fn init(uri : string, version : int64, text : string, sema : kqtc.frontend.sema.Sema, root : int32, tokens : kqtc.frontend.token.Tokens) var {
+        self.uri = uri
+        self.version = version
+        self.text = text
+        self.sema = sema
+        self.tree = sema.tree
+        self.root = root
+        self.diagnostics = []
+        self.docs = kqtc.doc.ir.DocFile("", "")
+        self.doc_findings = []
+        self.complete = false
+        self.failure = ""
+        self.own_nodes = sema.tree.count()
+        self.tokens = tokens
+        self._at = {}
+        self._at_built = false
+        self._name_columns = {}
+        var table : kqtc.lsp.workspace.LineTable = kqtc.lsp.workspace.line_table(text)
+        self.text_lines = table.lines
+        self.line_starts = table.starts
+        self.unit_paths = []
+        self.own_text = text
+        self.unit_uris = []
+        self.unit_starts = []
+        self.unit_ends = []
+        self.document = -1
+        self.bodies_files = []
+        self._declarations = {}
+        self._by_declaration = {}
+        self._by_declaration_built = false
+        self._originals = {}
+        self._originals_built = false
+        self._names = {}
+        self._names_built = false
+    }
+
+    /#
+     The name token that covers the character index `offset` of the text -- the
+     cursor on it, or just past its last character --; -1 when there is none.
+    #/
+    fn name_token_at(offset : int32) -> int32 {
+        // The last token that starts at or before `offset`.
+        var low : int32 = 0
+        var high : int32 = self.tokens.count() - 1
+        var found : int32 = -1
+        while low <= high {
+            var middle : int32 = (low + high) / 2
+            if self.tokens.offsets[middle] <= offset {
+                found = middle
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+        // The cursor just past a name and on the start of the next token: the name.
+        var t : int32 = found
+        while t >= 0 and t >= found - 1 {
+            if self.tokens.kinds[t] == kqtc.frontend.token.TokenKind.IDENT
+                    and offset <= self.tokens.offsets[t] + self.tokens.texts[t].len() {
+                return t
+            }
+            t = t - 1
+        }
+        return -1
+    }
+
+    /# The nodes of the text that start where the token `t` starts, in the order the parser made them. #/
+    fn nodes_at_token(t : int32) var -> array<int32> {
+        if not self._at_built {
+            var n : int32 = 0
+            while n < self.own_nodes {
+                if self.tree.lines[n] > 0 {
+                    var key : int64 = kqtc.lsp.analysis._position_key(self.tree.lines[n], self.tree.columns[n])
+                    var list : array<int32> = []
+                    if key in self._at {
+                        list = self._at[key]
+                    }
+                    list.append(n)
+                    self._at[key] = list
+                }
+                n = n + 1
+            }
+            self._at_built = true
+        }
+        var key : int64 = kqtc.lsp.analysis._position_key(self.tokens.lines[t], self.tokens.columns[t])
+        if key in self._at {
+            return self._at[key]
+        }
+        return []
+    }
+
+    /#
+     The name node (`NAME`, which holds the name's text) at the character index
+     `offset` of the text -- the cursor on it, or just past it --; -1 when
+     there is none. The names of the tree, not the tokens: a name written
+     inside a formatted string has no token of its own.
+    #/
+    fn name_node_at(offset : int32) var -> int32 {
+        if not self._names_built {
+            self._build_names()
+        }
+        var position : array<int32> = self.line_column(offset)
+        var line : int32 = position[0] + 1
+        if not self._names.contains(line) {
+            return -1
+        }
+        var column : int32 = position[1] + 1
+        // A name of a formatted string is analysed in two copies: the one the
+        // analysis resolved, when there is one.
+        var first : int32 = -1
+        for var n in self._names[line] {
+            var start : int32 = self._name_columns[n] + 1
+            if column >= start and column <= start + self.tree.texts[n].len() {
+                if self.declaration_of(n) >= 0 {
+                    return n
+                }
+                if first < 0 {
+                    first = n
+                }
+            }
+        }
+        return first
+    }
+
+    /#
+     The name nodes of the text (`name_node_at`), in the order of their
+     positions: by line, then by column. A name of a formatted string is
+     there in each of its copies.
+    #/
+    fn names_in_order() var -> array<int32> {
+        if not self._names_built {
+            self._build_names()
+        }
+        var out : array<int32> = []
+        var line : int32 = 1
+        var last : int32 = self.text.count("\n") + 1
+        while line <= last {
+            if line in self._names {
+                var on_line : array<int32> = self._names[line]
+                // By column: few names share a line.
+                var i : int32 = 1
+                while i < on_line.len() {
+                    var n : int32 = on_line[i]
+                    var j : int32 = i - 1
+                    while j >= 0 and self._name_columns[on_line[j]] > self._name_columns[n] {
+                        on_line[j + 1] = on_line[j]
+                        j = j - 1
+                    }
+                    on_line[j + 1] = n
+                    i = i + 1
+                }
+                for var n in on_line {
+                    out.append(n)
+                }
+            }
+            line = line + 1
+        }
+        return out
+    }
+
+    /#
+     The character (from 0) the name node `n` of the text starts at on its line:
+     where the name is written, which is not always where the parser placed the
+     node (a keyword used as a name -- `actor`, `init` -- is placed after it).
+    #/
+    fn name_column_of(n : int32) var -> int32 {
+        if not self._names_built {
+            self._build_names()
+        }
+        if n in self._name_columns {
+            return self._name_columns[n]
+        }
+        return self.tree.columns[n] - 1
+    }
+
+    /# The name nodes of the text the analysis gives the declaration `d` (`declaration_of`), in the order of the text. #/
+    fn names_of(d : int32) var -> array<int32> {
+        if not self._by_declaration_built {
+            for var n in self.names_in_order() {
+                var of : int32 = self.declaration_of(n)
+                if of >= 0 {
+                    var list : array<int32> = []
+                    if of in self._by_declaration {
+                        list = self._by_declaration[of]
+                    }
+                    list.append(n)
+                    self._by_declaration[of] = list
+                }
+            }
+            self._by_declaration_built = true
+        }
+        if d in self._by_declaration {
+            return self._by_declaration[d]
+        }
+        return []
+    }
+
+    /# Whether the name node `name` is the name the declaration `d` is declared with. #/
+    fn declares(name : int32, d : int32) -> bool {
+        var p : int32 = self.tree.parents[name]
+        if p == d {
+            return true
+        }
+        return p >= 0 and self.tree.kinds[p] == kqtc.frontend.ast.NodeKind.IDENT and self.tree.parents[p] == d
+            and self.tree.roles[p] == kqtc.frontend.ast.Role.NAME
+    }
+
+    /#
+     The name nodes of the text, by their line: those the parser made, and
+     those the analysis made from a formatted string of the text -- under the
+     expressions of the tags of a literal of the text (`Sema.fmt_exprs`), at a
+     position a string of the text holds. They come after the nodes of the
+     imports, whose positions are in other files.
+    #/
+    fn _build_names() var {
+        var made : map<int32, bool> = {}
+        // The instances of the generics of the text -- functions, classes,
+        // extensions --: their bodies are analysed in copies, at the same positions.
+        var instances : map<int32, bool> = {}
+        var copies : array<int32> = []
+        copies.extend(self.sema.instance_order)
+        copies.extend(self.sema.instance_of.keys())
+        copies.extend(self.sema.ext_instance.keys())
+        copies.extend(self.sema.instance_bound.keys())
+        copies.extend(self.sema.generic_copies.keys())
+        for var copy in copies {
+            // A copy of a generic of the text: a declaration of the text at its position.
+            if copy >= self.own_nodes and not instances.contains(copy) and self._original(copy) != copy {
+                self._mark_subtree(copy, instances)
+            }
+        }
+        for var literal in self.sema.fmt_exprs.keys() {
+            if literal >= self.own_nodes and not instances.contains(literal) {
+                continue
+            }
+            for var expr in self.sema.fmt_exprs[literal] {
+                if expr >= self.own_nodes {
+                    self._mark_subtree(expr, made)
+                }
+            }
+        }
+        var starts : array<int32> = self.line_starts
+        var n : int32 = 0
+        while n < self.tree.count() {
+            var line : int32 = self.tree.lines[n]
+            if self.tree.kinds[n] == kqtc.frontend.ast.NodeKind.NAME and line > 0 and self.tree.texts[n].len() > 0 {
+                var keep : bool = n < self.own_nodes or n in instances
+                if not keep and n in made and line <= starts.len() {
+                    keep = self._in_string(starts[line - 1] + self.tree.columns[n] - 1)
+                }
+                if keep {
+                    var at : int32 = self.tree.columns[n] - 1
+                    if line <= starts.len() {
+                        var end : int32 = self.text.len()
+                        if line < starts.len() {
+                            end = starts[line] - 1
+                        }
+                        var written : array<string> = [self.text.substring(starts[line - 1], end)]
+                        at = kqtc.lsp.analysis.name_column(written, 0, at, self.tree.texts[n])
+                    }
+                    self._name_columns[n] = at
+                    if not self._written_at(starts, line, at, self.tree.texts[n]) {
+                        // A name the parser made (`__chain_tmp_0`), not written in the text.
+                        n = n + 1
+                        continue
+                    }
+                    var list : array<int32> = []
+                    if line in self._names {
+                        list = self._names[line]
+                    }
+                    list.append(n)
+                    self._names[line] = list
+                }
+            }
+            n = n + 1
+        }
+        self._names_built = true
+    }
+
+    /# Whether `name` is written at the character `column` (from 0) of the line `line` (from 1). #/
+    fn _written_at(starts : array<int32>, line : int32, column : int32, name : string) -> bool {
+        if line > starts.len() {
+            return false
+        }
+        var at : int32 = starts[line - 1] + column
+        return at + name.len() <= self.text.len() and self.text.substring(at, at + name.len()) == name
+    }
+
+    /# Mark the node `n` and every node under it in `marks`. #/
+    fn _mark_subtree(n : int32, var marks : map<int32, bool>) {
+        var stack : array<int32> = [n]
+        while stack.len() > 0 {
+            var m : int32 = stack.pop()
+            marks[m] = true
+            var c : int32 = self.tree.firsts[m]
+            while c >= 0 {
+                stack.append(c)
+                c = self.tree.nexts[c]
+            }
+        }
+    }
+
+    /# Whether the character index `offset` of the text is inside a string literal. #/
+    fn _in_string(offset : int32) -> bool {
+        var low : int32 = 0
+        var high : int32 = self.tokens.count() - 1
+        var found : int32 = -1
+        while low <= high {
+            var middle : int32 = (low + high) / 2
+            if self.tokens.offsets[middle] <= offset {
+                found = middle
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+        if found < 0 or self.tokens.kinds[found] != kqtc.frontend.token.TokenKind.STR {
+            return false
+        }
+        return found + 1 >= self.tokens.count() or offset < self.tokens.offsets[found + 1]
+    }
+
+    /#
+     The declaration the analysis gives the name node `name`, -1 when it gives
+     none:
+     - the name of a path the analysis resolved (`Sema.expr_ref`): a variable,
+       a parameter, a constant, an enum value -- the head of the path, or the
+       part written with the declaration's name (`Enum.value`);
+     - the name a call is made by: the function the call selected
+       (`Sema.call_fn` by the call, else `Sema.called`, kept by the path the
+       call is part of);
+     - an attribute named alone in a method (`Sema.implicit_self`);
+     - a class named as a type in an expression (`is Counter`, `Sema.expr_class`);
+     - a function named as a value, not called (`Sema.expr_fn`), when it has
+       one declaration;
+     - the name of a type: the declaration it resolved to
+       (`Sema.type_name_ref`);
+     - a class named before one of its methods a call selected (`Thing.create()`);
+     - the class of a `new`: the constructor it calls (`Sema.new_ctor`);
+     - the base named in `super<Base>`: a class the enclosing class extends;
+     - a member named after a `.`: the attribute or the struct field the path
+       reached there (`Sema.member_ref`, by the part the name was read at --
+       the name, an access, a call -- and the name);
+     - the name a declaration is declared with: the declaration itself.
+    In a copy of a generic of the text, the declaration it stands for is the
+    text's (`_original`). A declaration not named as the name is not given (a
+    constructor aside).
+    #/
+    fn declaration_of(name : int32) var -> int32 {
+        if name in self._declarations {
+            return self._declarations[name]
+        }
+        var d : int32 = self._checked_declaration(name)
+        self._declarations[name] = d
+        return d
+    }
+
+    fn _checked_declaration(name : int32) var -> int32 {
+        var d : int32 = self._original(self._declaration_of(name))
+        // A name stands for a declaration of that name -- a constructor aside,
+        // named by its class.
+        if d < 0 or self.sema.name_of(d) == self.tree.texts[name] {
+            return d
+        }
+        if self.tree.kinds[d] == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+            // Called by the name of its class.
+            var p : int32 = self.tree.parents[d]
+            while p >= 0 and (self.tree.kinds[p] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER or self.tree.kinds[p] == kqtc.frontend.ast.NodeKind.CLASS_BLOCK) {
+                p = self.tree.parents[p]
+            }
+            if p >= 0 and self.sema.name_of(p) == self.tree.texts[name] {
+                return d
+            }
+        }
+        return -1
+    }
+
+    /#
+    The declaration of the text the declaration `d` stands for: `d` itself, or,
+    for a copy made for an instance of a generic of the text, the declaration
+    of the same kind at the same position.
+    #/
+    fn original_of(d : int32) var -> int32 {
+        return self._original(d)
+    }
+
+    fn _original(d : int32) var -> int32 {
+        if d < self.own_nodes or self.tree.lines[d] <= 0 {
+            return d
+        }
+        if not self._originals_built {
+            var n : int32 = 0
+            while n < self.own_nodes {
+                var k : enum kqtc.frontend.ast.NodeKind = self.tree.kinds[n]
+                if self.tree.lines[n] > 0 and (kqtc.lsp.analysis.is_declaration(k) or k == kqtc.frontend.ast.NodeKind.EXTENSION_DECL) {
+                    self._originals[self._original_key(n)] = n
+                }
+                n = n + 1
+            }
+            self._originals_built = true
+        }
+        var key : string = self._original_key(d)
+        if key in self._originals {
+            return self._originals[key]
+        }
+        return d
+    }
+
+    fn _original_key(n : int32) -> string {
+        return "{cast<int32>(self.tree.kinds[n])}:{self.tree.lines[n]}:{self.tree.columns[n]}"
+    }
+
+    fn _declaration_of(name : int32) -> int32 {
+        var actor_word : int32 = self._actor_word(name)
+        if actor_word >= 0 {
+            return actor_word
+        }
+        var path : int32 = self.tree.parents[name]
+        if path < 0 {
+            return -1
+        }
+        if self.tree.kinds[path] == kqtc.frontend.ast.NodeKind.IDENT {
+            // An indexed head (`arr[2]`) is the identifier of an access, a part of the path.
+            var outer : int32 = self._outer_path(path)
+            if self.sema.expr_ref.contains(outer) {
+                if self._names_reference(outer, name) {
+                    return self.sema.expr_ref[outer]
+                }
+                var container : int32 = self._container_named(outer, name)
+                if container >= 0 {
+                    return container
+                }
+            }
+            if self.sema.expr_fn.contains(outer) {
+                var names : array<int32> = self._head_names(outer)
+                var overloads : array<int32> = self.sema.symbols.functions(self.sema.expr_fn[outer])
+                if names.len() > 0 and names[names.len() - 1] == name and overloads.len() == 1 {
+                    return overloads[0]
+                }
+            }
+            if self.sema.implicit_self.contains(outer) and self._head_names(outer).len() > 0 and self._head_names(outer)[0] == name {
+                return self.sema.implicit_self[outer]
+            }
+            if self.sema.expr_class.contains(path) and self._last_part(path) == name {
+                return self.sema.expr_class[path]
+            }
+            // `self.method()`: the method's name is in a part of the callee (`self`,
+            // then a path), one level below it -- the call is the callee's parent.
+            if outer != path {
+                var callee_call : int32 = self.tree.parents[outer]
+                if callee_call >= 0 and self.tree.kinds[callee_call] == kqtc.frontend.ast.NodeKind.CALL and self.tree.child(callee_call, kqtc.frontend.ast.Role.FUNCTION) == outer {
+                    var written : array<int32> = self._head_names(outer)
+                    if written.len() > 0 and written[written.len() - 1] == name {
+                        if self.sema.call_fn.contains(callee_call) {
+                            return self.sema.call_fn[callee_call]
+                        }
+                        var call_path : int32 = self.tree.parents[callee_call]
+                        if call_path >= 0 and self.sema.called.contains(call_path) {
+                            return self.sema.called[call_path]
+                        }
+                        // A call the analysis kept nothing of (`self.check()` alone, its
+                        // value dropped): the method of that name of the class around,
+                        // when it has a single declaration.
+                        // (A field holding a function, `self._op(v)`, is no method: the
+                        // member lookup below finds it.)
+                        var head : array<int32> = self.tree.children(outer, kqtc.frontend.ast.Role.PARTS)
+                        if written.len() == 1 and head.len() > 0 and self.tree.kinds[head[0]] == kqtc.frontend.ast.NodeKind.SELF {
+                            var method : int32 = self._method_of_class_around(name)
+                            if method >= 0 {
+                                return method
+                            }
+                        }
+                    }
+                }
+            }
+            var up : int32 = self.tree.parents[path]
+            if up < 0 {
+                return -1
+            }
+            if self.tree.kinds[up] == kqtc.frontend.ast.NodeKind.CALL and self.tree.child(up, kqtc.frontend.ast.Role.FUNCTION) == path and self._last_part(path) == name {
+                if self.sema.call_fn.contains(up) {
+                    return self.sema.call_fn[up]
+                }
+                var call_path : int32 = self.tree.parents[up]
+                if call_path >= 0 and self.sema.called.contains(call_path) {
+                    return self.sema.called[call_path]
+                }
+                // `n.to_string()` on a number: a method of an extension the compiler
+                // resolves when it evaluates the call, not in the analysis.
+                var extended : int32 = self._extension_method(path, name)
+                if extended >= 0 {
+                    return extended
+                }
+                // `new Box(9)`: the type of a `new` is written as a call.
+                if call_path >= 0 {
+                    return self._new_built(call_path)
+                }
+                return -1
+            }
+            if kqtc.lsp.analysis.is_declaration(self.tree.kinds[up]) {
+                return up
+            }
+            if self.sema.type_name_ref.contains(path) and self._last_part(path) == name {
+                // The name of a type: the declaration it resolved to.
+                return self.sema.type_name_ref[path]
+            }
+            var member : int32 = self._member_of(name)
+            if member >= 0 {
+                return member
+            }
+            var built : int32 = self._new_built(path)
+            if built >= 0 {
+                return built
+            }
+            if self.tree.kinds[up] == kqtc.frontend.ast.NodeKind.PARENT {
+                return self._base_named(up, name)
+            }
+            return self._class_called(name)
+        }
+        if kqtc.lsp.analysis.is_declaration(self.tree.kinds[path]) {
+            return path
+        }
+        return -1
+    }
+
+    /#
+    The declaration the name node `name` stands for in a form of signals or of a reply call
+    (spec 11.3 rule 7, 11.13), -1 when it is in none:
+    - the name of `signal name(...)`: the signal;
+    - `handles Type.signal`: the signal the analysis resolved for the method (`Sema.handled`),
+      and the type before it, the one that declares the signal;
+    - `emit [Type.]signal(...)`, `subscribe x.signal`, `unsubscribe x.signal`: the signal of the
+      statement (`Sema.signal_of`), and the type before it when it is the one that declares
+      the signal (`emit CartApi.changed()`, `subscribe PlayerApi.changed from "name:player"`);
+    - `replyto self.k`: the method the reply goes to (`Sema.reply_method`).
+    #/
+    fn _actor_word(name : int32) -> int32 {
+        var p : int32 = self.tree.parents[name]
+        if p < 0 or self.tree.kinds[name] != kqtc.frontend.ast.NodeKind.NAME {
+            return -1
+        }
+        var kp : enum kqtc.frontend.ast.NodeKind = self.tree.kinds[p]
+        if kp == kqtc.frontend.ast.NodeKind.SIGNAL_DECL {
+            return p
+        }
+        if kp == kqtc.frontend.ast.NodeKind.IDENT and self.tree.roles[p] == kqtc.frontend.ast.Role.NAME {
+            var q : int32 = self.tree.parents[p]
+            if q >= 0 and self.tree.kinds[q] == kqtc.frontend.ast.NodeKind.SIGNAL_DECL {
+                return q
+            }
+        }
+        if self.tree.roles[name] == kqtc.frontend.ast.Role.HANDLES {
+            // `handles Type.signal`: the n-th signal of the clause
+            return self._handled(p, name)
+        }
+        if kp == kqtc.frontend.ast.NodeKind.IDENT and self.tree.roles[p] == kqtc.frontend.ast.Role.HANDLES {
+            var sig : int32 = self._handled(self.tree.parents[p], p)
+            return self._last_part(p) == name ? self._owner_named(sig, name) : -1
+        }
+        if kp == kqtc.frontend.ast.NodeKind.IDENT and self.tree.roles[p] == kqtc.frontend.ast.Role.NAME {
+            // `handles Feed<int32>.changed`: the path of a generic type, under its `TYPE_USER`
+            var user : int32 = self.tree.parents[p]
+            if user >= 0 and self.tree.kinds[user] == kqtc.frontend.ast.NodeKind.TYPE_USER and self.tree.roles[user] == kqtc.frontend.ast.Role.HANDLES {
+                var sig : int32 = self._handled(self.tree.parents[user], user)
+                return self._last_part(p) == name ? self._owner_named(sig, name) : -1
+            }
+        }
+        if (kp == kqtc.frontend.ast.NodeKind.SUBSCRIBE_STMT or kp == kqtc.frontend.ast.NodeKind.UNSUBSCRIBE_STMT) and self.tree.roles[name] == kqtc.frontend.ast.Role.NAME {
+            return self.sema.signal_of.contains(p) ? self.sema.signal_of[p] : -1
+        }
+        if kp != kqtc.frontend.ast.NodeKind.IDENT {
+            return -1
+        }
+        var up : int32 = self.tree.parents[p]
+        if up >= 0 and self.tree.kinds[up] == kqtc.frontend.ast.NodeKind.EMIT_STMT and self.tree.roles[p] == kqtc.frontend.ast.Role.TARGET {
+            if not self.sema.signal_of.contains(up) {
+                return -1
+            }
+            var sig : int32 = self.sema.signal_of[up]
+            return self._last_part(p) == name ? sig : self._owner_named(sig, name)
+        }
+        // the operand of `subscribe Type.signal from ...`, the target of `replyto self.k`: under an
+        // expression that is the statement's or the call's target, through the paths around the name
+        while up >= 0 and self.tree.kinds[up] == kqtc.frontend.ast.NodeKind.IDENT {
+            up = self.tree.parents[up]
+        }
+        if up < 0 or self.tree.kinds[up] != kqtc.frontend.ast.NodeKind.EXPR or self.tree.roles[up] != kqtc.frontend.ast.Role.TARGET {
+            return -1
+        }
+        var holder : int32 = self.tree.parents[up]
+        if holder < 0 {
+            return -1
+        }
+        var kh : enum kqtc.frontend.ast.NodeKind = self.tree.kinds[holder]
+        if (kh == kqtc.frontend.ast.NodeKind.SUBSCRIBE_STMT or kh == kqtc.frontend.ast.NodeKind.UNSUBSCRIBE_STMT) and self.sema.signal_of.contains(holder)
+            and self.tree.child(holder, kqtc.frontend.ast.Role.VALUE) >= 0 {
+            return self._owner_named(self.sema.signal_of[holder], name)
+        }
+        if kh == kqtc.frontend.ast.NodeKind.ACTOR_SEQ and self.sema.reply_method.contains(holder)
+            and self.sema.name_of(self.sema.reply_method[holder]) == self.tree.texts[name] {
+            return self.sema.reply_method[holder]
+        }
+        return -1
+    }
+
+    /# The signal of the clause `handles` of the method `f` its child `part` names: the type's path or the signal's name of its n-th signal. #/
+    fn _handled(f : int32, part : int32) -> int32 {
+        if f < 0 or not self.sema.handled.contains(f) {
+            return -1
+        }
+        // two children per signal, the type then the name, whichever form the type is written in
+        var position : int32 = 0
+        for var c in self.tree.children(f, kqtc.frontend.ast.Role.HANDLES) {
+            if c == part {
+                var signals : array<int32> = self.sema.handled[f]
+                var index : int32 = position / 2
+                return index < signals.len() ? signals[index] : -1
+            }
+            position = position + 1
+        }
+        return -1
+    }
+
+    /# The class or interface that declares the signal `sig`, when the name node `name` is written with its name; -1 otherwise. #/
+    fn _owner_named(sig : int32, name : int32) -> int32 {
+        var owner : int32 = sig < 0 ? -1 : self.tree.parents[sig]
+        while owner >= 0 and self.tree.kinds[owner] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            owner = self.tree.parents[owner]
+        }
+        return owner >= 0 and self.sema.name_of(owner) == self.tree.texts[name] ? owner : -1
+    }
+
+    /#
+    Whether the name node `name` is the one of the path `path` that names what
+    the path resolved to (`Sema.expr_ref`): the first part written with the
+    declaration's name -- the head (`x`, `x.field`), or a later part when the
+    path names a declaration through others (`Enum.value`, `module.name`).
+    #/
+    fn _names_reference(path : int32, name : int32) -> bool {
+        var declared : string = self.sema.name_of(self.sema.expr_ref[path])
+        var names : array<int32> = self._head_names(path)
+        for var part in names {
+            if self.tree.texts[part] == declared {
+                return part == name
+            }
+        }
+        // No part is written with the declaration's name: the path resolves to
+        // something it does not name (`self`, the instance).
+        return false
+    }
+
+    /#
+    The enum the name node `name` stands for when it is written just before the
+    value of it the path `path` resolved to (`Color` of `Color.RED`); -1 otherwise.
+    #/
+    fn _container_named(path : int32, name : int32) -> int32 {
+        var d : int32 = self.sema.expr_ref[path]
+        if self.tree.kinds[d] != kqtc.frontend.ast.NodeKind.ENUM_VALUE {
+            return -1
+        }
+        var owner : int32 = self.tree.parents[d]
+        if owner < 0 or self.tree.kinds[owner] != kqtc.frontend.ast.NodeKind.ENUM_DECL or self.tree.texts[name] != self.sema.name_of(owner) {
+            return -1
+        }
+        var names : array<int32> = self._head_names(path)
+        var i : int32 = 1
+        while i < names.len() {
+            if names[i - 1] == name and self.tree.texts[names[i]] == self.sema.name_of(d) {
+                return owner
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /#
+    The path `path` is part of: the one whose access it is the identifier of
+    (`arr` of `arr[2]`), or the one it follows `self`, `super` or `global` in
+    (`global.i`); else `path` itself.
+    #/
+    fn _outer_path(path : int32) -> int32 {
+        var at : int32 = path
+        while true {
+            var up : int32 = self.tree.parents[at]
+            if up < 0 {
+                return at
+            }
+            if self.tree.kinds[up] == kqtc.frontend.ast.NodeKind.ACCESSOR and self.tree.child(up, kqtc.frontend.ast.Role.IDENT) == at {
+                var holder : int32 = self.tree.parents[up]
+                if holder < 0 or self.tree.kinds[holder] != kqtc.frontend.ast.NodeKind.IDENT {
+                    return at
+                }
+                at = holder
+            } else if self.tree.kinds[up] == kqtc.frontend.ast.NodeKind.IDENT and self.tree.roles[at] == kqtc.frontend.ast.Role.PARTS {
+                at = up
+            } else {
+                return at
+            }
+        }
+        return at
+    }
+
+    /# The names a path is written with up to its first call, through the identifiers of its accesses (`a.b[1].c` gives `a`, `b`, `c`). #/
+    fn _head_names(path : int32) -> array<int32> {
+        var out : array<int32> = []
+        var part : int32 = self.tree.firsts[path]
+        while part >= 0 {
+            var k : enum kqtc.frontend.ast.NodeKind = self.tree.kinds[part]
+            match (k) {
+                kqtc.frontend.ast.NodeKind.NAME: out.append(part)
+                kqtc.frontend.ast.NodeKind.ACCESSOR, kqtc.frontend.ast.NodeKind.IDENT: {
+                    var inner : int32 = part
+                    if k == kqtc.frontend.ast.NodeKind.ACCESSOR {
+                        inner = self.tree.child(part, kqtc.frontend.ast.Role.IDENT)
+                    }
+                    if inner >= 0 {
+                        for var n in self._head_names(inner) {
+                            out.append(n)
+                        }
+                    }
+                }
+                kqtc.frontend.ast.NodeKind.CALL: return out
+                _: {
+                }
+            }
+            part = self.tree.nexts[part]
+        }
+        return out
+    }
+
+    /#
+    The class the name node `name` stands for when it is written just before a
+    method of that class a call selected (`Thing.create(...)`); -1 otherwise.
+    #/
+    fn _class_called(name : int32) -> int32 {
+        var path : int32 = self.tree.parents[name]
+        var after : int32 = self.tree.nexts[name]
+        if after < 0 or self.tree.kinds[path] != kqtc.frontend.ast.NodeKind.IDENT {
+            return -1
+        }
+        // The method: the last part of the callee of a call, or a call part.
+        var f : int32 = -1
+        var up : int32 = self.tree.parents[path]
+        if up >= 0 and self.tree.kinds[up] == kqtc.frontend.ast.NodeKind.CALL and self.tree.child(up, kqtc.frontend.ast.Role.FUNCTION) == path {
+            if self._last_part(path) != after {
+                return -1
+            }
+            if self.sema.call_fn.contains(up) {
+                f = self.sema.call_fn[up]
+            } else if self.tree.parents[up] >= 0 and self.sema.called.contains(self.tree.parents[up]) {
+                f = self.sema.called[self.tree.parents[up]]
+            }
+        } else if self.tree.kinds[after] == kqtc.frontend.ast.NodeKind.CALL and self.sema.call_fn.contains(after) {
+            f = self.sema.call_fn[after]
+        }
+        if f < 0 {
+            return -1
+        }
+        var p : int32 = self.tree.parents[f]
+        while p >= 0 and (self.tree.kinds[p] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER or self.tree.kinds[p] == kqtc.frontend.ast.NodeKind.CLASS_BLOCK) {
+            p = self.tree.parents[p]
+        }
+        if p >= 0 and self.tree.kinds[p] == kqtc.frontend.ast.NodeKind.CLASS_DECL and self.sema.name_of(p) == self.tree.texts[name] {
+            return p
+        }
+        return -1
+    }
+
+    /# The method named as the name node `name` of the class around it, inherited ones included, when there is one declaration of it; -1 otherwise. #/
+    fn _method_of_class_around(name : int32) -> int32 {
+        var cls : int32 = self.tree.parents[name]
+        while cls >= 0 and self.tree.kinds[cls] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            cls = self.tree.parents[cls]
+        }
+        if cls < 0 or not self.sema.owned_table.contains(cls) {
+            return -1
+        }
+        var table : int32 = kqtc.frontend.sema.methods(self.sema, cls, self.tree.texts[name])
+        if table < 0 {
+            return -1
+        }
+        var overloads : array<int32> = self.sema.symbols.functions(table)
+        if overloads.len() != 1 {
+            return -1
+        }
+        return overloads[0]
+    }
+
+    /# The base of the class around the parent node `parent` (`super<Base>`) named as the name node `name`, -1 for none. #/
+    fn _base_named(parent : int32, name : int32) -> int32 {
+        var cls : int32 = self.tree.parents[parent]
+        while cls >= 0 and self.tree.kinds[cls] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            cls = self.tree.parents[cls]
+        }
+        if cls < 0 or not self.sema.class_extends.contains(cls) {
+            return -1
+        }
+        for var base in self.sema.class_extends[cls] {
+            if base >= 0 and self.sema.name_of(base) == self.tree.texts[name] {
+                return base
+            }
+        }
+        return -1
+    }
+
+    /# The constructor a `new` whose type is named by the identifier `path` calls (`new Box(1)`), -1 otherwise. #/
+    fn _new_built(path : int32) -> int32 {
+        var at : int32 = self.tree.parents[path]
+        var hops : int32 = 0
+        while at >= 0 and hops < 3 {
+            if self.tree.kinds[at] == kqtc.frontend.ast.NodeKind.NEW {
+                if self.sema.new_ctor.contains(at) {
+                    return self.sema.new_ctor[at]
+                }
+                return -1
+            }
+            at = self.tree.parents[at]
+            hops = hops + 1
+        }
+        return -1
+    }
+
+    /# The last part of the identifier `path`, -1 for none. #/
+    fn _last_part(path : int32) -> int32 {
+        var parts : array<int32> = self.tree.children(path, kqtc.frontend.ast.Role.PARTS)
+        if parts.len() == 0 {
+            return -1
+        }
+        return parts[parts.len() - 1]
+    }
+
+    /#
+    The method `name` (the last name of `path`) of an extension of the type of the
+    value it is called on, when that value is a name with a declared type
+    (`bytes.to_string()`): the functions of that name in the extension of the type,
+    or of its family (`extension<n : N isfrom int>`); the first of them. -1 for none.
+    #/
+    fn _extension_method(path : int32, name : int32) -> int32 {
+        var names : array<int32> = self._head_names(path)
+        if names.len() < 2 or names[names.len() - 1] != name {
+            return -1
+        }
+        var receiver : int32 = self._declaration_of(names[names.len() - 2])
+        if receiver < 0 {
+            return -1
+        }
+        var t : int32 = self.sema.type_in(self.sema.decl_type, receiver)
+        if t < 0 {
+            return -1
+        }
+        var key : string = kqtc.frontend.types.type_key(self.sema.types, t, self.tree)
+        var family : string = ""
+        if ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "int", "uint"].contains(key) {
+            family = "isfrom int"
+        } else if ["float32", "float64", "float"].contains(key) {
+            family = "isfrom float"
+        }
+        var text : string = self.tree.texts[name]
+        for var table in self.sema.symbols.extensions.keys() {
+            if table != key and (family.len() == 0 or not table.ends_with(family)) {
+                continue
+            }
+            var x : int32 = self.sema.symbols.extensions[table]
+            var e : int32 = self.sema.symbols.own_entry(self.sema.symbols.x_symtable[x], text)
+            if e >= 0 and self.sema.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_FUNCTIONS {
+                var found : array<int32> = self.sema.symbols.functions(self.sema.symbols.e_ref[e])
+                if found.len() > 0 {
+                    return found[0]
+                }
+            }
+        }
+        return -1
+    }
+
+    /#
+    The member the name `name` of a path reaches (`Sema.member_ref`): kept by
+    the part it was read at, the name itself or a node holding it, up to the
+    statement. -1 when none is kept.
+    #/
+    fn _member_of(name : int32) -> int32 {
+        var text : string = self.tree.texts[name]
+        var at : int32 = name
+        var hops : int32 = 0
+        while at >= 0 and hops < 8 {
+            var key : string = "{at}:" + text
+            if self.sema.member_ref.contains(key) {
+                return self.sema.member_ref[key]
+            }
+            var k : enum kqtc.frontend.ast.NodeKind = self.tree.kinds[at]
+            if k != kqtc.frontend.ast.NodeKind.NAME and k != kqtc.frontend.ast.NodeKind.IDENT and k != kqtc.frontend.ast.NodeKind.ACCESSOR and k != kqtc.frontend.ast.NodeKind.CALL {
+                return -1
+            }
+            at = self.tree.parents[at]
+            hops = hops + 1
+        }
+        return -1
+    }
+
+    /# How many declarations of functions, classes, structs and enums the document's text writes. #/
+    fn declaration_count() -> int32 {
+        var count : int32 = 0
+        var n : int32 = 0
+        while n < self.own_nodes {
+            var kind : enum kqtc.frontend.ast.NodeKind = self.tree.kinds[n]
+            // The parser adds the root `Actor` class to every tree: it has no position.
+            var declared : bool = kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or kind == kqtc.frontend.ast.NodeKind.CLASS_DECL
+                    or kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL or kind == kqtc.frontend.ast.NodeKind.ENUM_DECL
+            if declared and self.tree.lines[n] > 0 {
+                count = count + 1
+            }
+            n = n + 1
+        }
+        return count
+    }
+
+    /# The line and the column, both from 0 and in characters, of the character index `offset` of the text. #/
+    fn line_column(offset : int32) -> array<int32> {
+        var low : int32 = 0
+        var high : int32 = self.line_starts.len() - 1
+        while low < high {
+            var middle : int32 = (low + high + 1) / 2
+            if self.line_starts[middle] <= offset {
+                low = middle
+            } else {
+                high = middle - 1
+            }
+        }
+        return [low, offset - self.line_starts[low]]
+    }
+
+    /# The character index of the text at the line `line` (from 0) and the column `units` counted in `e`. #/
+    fn offset_at(line : int32, units : int32, e : enum kqtc.lsp.workspace.PositionEncoding) -> int32 {
+        if line >= self.line_starts.len() {
+            return self.text.len()
+        }
+        var at : int32 = self.line_starts[line]
+        var counted : int32 = 0
+        while at < self.text.len() and counted < units {
+            var c : char = self.text.char_at(at)
+            if c == '\n' {
+                break
+            }
+            counted = counted + kqtc.lsp.workspace.units_of(c, e)
+            at = at + 1
+        }
+        return at
+    }
+
+    /# The document's own text. #/
+    fn text_of_document() -> string {
+        return self.own_text
+    }
+
+    /# Whether the document is analysed with the other files of its unit. #/
+    fn in_unit() -> bool {
+        return self.document >= 0
+    }
+
+    /# The file of the unit the line `line` (from 0) of the text is in, -1 for none (a directive line). #/
+    fn file_of_line(line : int32) -> int32 {
+        var k : int32 = 0
+        while k < self.unit_starts.len() {
+            if line >= self.unit_starts[k] and line < self.unit_ends[k] {
+                return k
+            }
+            k = k + 1
+        }
+        return -1
+    }
+
+    /# The line of the text (from 0) the line `line` of the document is. #/
+    fn text_line(line : int32) -> int32 {
+        if self.document < 0 {
+            return line
+        }
+        return self.unit_starts[self.document] + line
+    }
+
+    /# How many of the diagnostics are errors. #/
+    fn error_count() -> int32 {
+        var count : int32 = 0
+        for var d in self.diagnostics {
+            if d.severity == kqtc.diag.diagnostic.Severity.ERROR {
+                count = count + 1
+            }
+        }
+        return count
+    }
+}
+
+/#
+The libraries a document's imports are searched in, as `kqc` finds them without
+a command line: `KOLOQ_LIB_DIR` (separated by `:`, `;` under Windows), then the standard library
+(`KOLOQ_STD_LIB`).
+#/
+export fn default_imports() -> kqtc.frontend.modules.ImportOptions {
+    var options : kqtc.frontend.modules.ImportOptions = kqtc.frontend.modules.ImportOptions()
+    var dirs : array<string> = []
+    for var d in kqtc.names.env("LIB_DIR", "").split(kqtc.driver.list_separator()) {
+        if d.len() > 0 {
+            dirs.append(d)
+        }
+    }
+    var std : string = kqtc.names.env("STD_LIB", "")
+    if std.len() > 0 and not dirs.contains(std) {
+        dirs.append(std)
+    }
+    options.lib_dirs = dirs
+    return options
+}
+
+/# A directory with more `.kq` files than this is not searched for the other files of a unit: a directory of separate programs. #/
+const UNIT_SEARCH : int32 = 64
+
+/#
+The files of the unit the document at `path` (of text `text`) is part of: the
+`.kq` files of its directory, in name order (`kqtc.driver.dir_nx_files`, as the
+compiler builds a module or a program), that start with the same declaration --
+`module <name>` or `program <name>` -- when there are others; empty for a
+document analysed alone.
+#/
+export fn unit_files(path : string, text : string) -> array<string> {
+    var none : array<string> = []
+    var header : string = kqtc.lsp.analysis.header_of(text)
+    if header.len() == 0 {
+        return none
+    }
+    var dir : string = kqtc.driver.dir_name(path)
+    if dir.len() == 0 {
+        dir = "."
+    }
+    var files : array<string> = []
+    try {
+        files = kqtc.driver.dir_nx_files(dir)
+    } catch (e : Exception) {
+        return none
+    }
+    if files.len() < 2 or files.len() > kqtc.lsp.analysis.UNIT_SEARCH or not files.contains(path) {
+        return none
+    }
+    var out : array<string> = []
+    for var file in files {
+        if file == path {
+            out.append(file)
+            continue
+        }
+        var other : string = ""
+        try {
+            other = kqtc.lsp.analysis.header_of(io.file.read_bytes(file).from_utf8())
+        } catch (e : Exception) {
+            other = ""
+        }
+        if other == header {
+            out.append(file)
+        }
+    }
+    if out.len() < 2 {
+        return none
+    }
+    return out
+}
+
+/# The declaration a text starts with -- its first line that is no comment nor blank -- when it is `module <name>` or `program <name>`; "" otherwise. #/
+export fn header_of(text : string) -> string {
+    var in_comment : bool = false
+    // The start of the text only: the declaration comes before the code.
+    var head : string = text
+    if head.len() > 16_384 {
+        head = text.substring(0, 16_384)
+    }
+    for var line in kqtc.lsp.workspace.line_table(head).lines {
+        var t : string = line.trim()
+        if in_comment {
+            if t.ends_with("#/") or t.ends_with("*/") {
+                in_comment = false
+            }
+            continue
+        }
+        if t.len() == 0 or t.starts_with("//") or t.starts_with("#koloq_") {
+            continue
+        }
+        if t.starts_with("/#") or t.starts_with("/*") {
+            in_comment = not (t.len() > 2 and (t.ends_with("#/") or t.ends_with("*/")))
+            continue
+        }
+        if t.starts_with("module ") or t.starts_with("program ") {
+            return t
+        }
+        return ""
+    }
+    return ""
+}
+
+/#
+Analyse the document `uri` (at `version`, of text `text`, at `path`): with the
+other files of its unit when it is a module with others beside it -- their
+texts from `open` when they are open (by path), else from their files --, else
+alone (`analyse`).
+#/
+export fn analyse_document(uri : string, version : int64, text : string, path : string, imports : kqtc.frontend.modules.ImportOptions,
+                           open : map<string, string>) -> Analysis {
+    var unit : UnitText = kqtc.lsp.analysis.unit_text(path, text, open)
+    if unit.document < 0 {
+        return kqtc.lsp.analysis.analyse(uri, version, text, path, imports)
+    }
+    // The bodies of the document's file only: the other files of the unit by their declarations (`add_bodies`).
+    var a : Analysis = kqtc.lsp.analysis._analyse(uri, version, unit.text, kqtc.driver.dir_name(path), imports,
+                                                  unit.starts[unit.document] + 1, unit.ends[unit.document] + 1)
+    a.bodies_files = [unit.document]
+    a.unit_paths = unit.files
+    a.unit_uris = unit.uris
+    a.unit_starts = unit.starts
+    a.unit_ends = unit.ends
+    a.document = unit.document
+    a.own_text = text
+    return a
+}
+
+/# The text of the unit a document is part of, as the compiler joins its files, and where each file is in it. #/
+export class UnitText {
+    var text : string
+    var files : array<string>
+    var uris : array<string>
+    /# The line (from 0) of the text each file starts at, and the line after its last. #/
+    var starts : array<int32>
+    var ends : array<int32>
+    /# The document's file among them; -1 for a document analysed alone (no other file in its unit). #/
+    var document : int32
+
+    fn init() var {
+        self.text = ""
+        self.files = []
+        self.uris = []
+        self.starts = []
+        self.ends = []
+        self.document = -1
+    }
+}
+
+/#
+The unit of the document at `path` (of text `text`): the texts of its files
+(`unit_files`) -- from `open` when they are open (by path), else from their files
+-- joined as `kqtc.driver.unit_source` joins them. `document` is -1 when the
+document is analysed alone.
+#/
+export fn unit_text(path : string, text : string, open : map<string, string>) -> UnitText {
+    var unit : UnitText = UnitText()
+    var files : array<string> = kqtc.lsp.analysis.unit_files(path, text)
+    if files.len() == 0 {
+        return unit
+    }
+    var parts : array<string> = []
+    var line : int32 = 0
+    var k : int32 = 0
+    for var file in files {
+        var content : string = ""
+        if file == path {
+            content = text
+            unit.document = k
+        } else if file in open {
+            content = open[file]
+        } else {
+            try {
+                content = io.file.read_bytes(file).from_utf8()
+            } catch (e : Exception) {
+                content = ""
+            }
+        }
+        // As `kqtc.driver.unit_source` writes it: the directive, the file, an empty line, the end.
+        parts.append("#koloq_file(file=\"" + kqtc.driver.base_name(file) + "\")\n")
+        parts.append(content)
+        parts.append("\n#koloq_end()\n")
+        unit.starts.append(line + 1)
+        var count : int32 = content.count("\n") + 1
+        unit.ends.append(line + 1 + count)
+        line = line + 1 + count + 1
+        unit.uris.append(kqtc.lsp.workspace.uri_of(file))
+        k = k + 1
+    }
+    unit.files = files
+    unit.text = parts.join("")
+    return unit
+}
+
+/#
+The analysis `a` of a unit, seen from another of its files: the document `uri`
+(at `version`, of text `own_text`), file `document` of the unit. It shares `a`'s
+tree, analysis and diagnostics -- the unit's text is the same --; what it builds
+on first use (names, positions, declarations), when `a` built it, it takes too.
+#/
+export fn view_of(a : Analysis, uri : string, version : int64, document : int32, own_text : string) -> Analysis {
+    var v : Analysis = Analysis(uri, version, a.text, a.sema, a.root, a.tokens)
+    v.diagnostics = a.diagnostics
+    v.docs = a.docs
+    v.doc_findings = a.doc_findings
+    v.complete = a.complete
+    v.failure = a.failure
+    v.own_nodes = a.own_nodes
+    v.unit_paths = a.unit_paths
+    v.unit_uris = a.unit_uris
+    v.unit_starts = a.unit_starts
+    v.unit_ends = a.unit_ends
+    v.bodies_files = a.bodies_files
+    v.document = document
+    v.own_text = own_text
+    // What `a` built on first use from the same text, taken rather than built again.
+    v._names = a._names
+    v._names_built = a._names_built
+    v._name_columns = a._name_columns
+    v._at = a._at
+    v._at_built = a._at_built
+    v._by_declaration = a._by_declaration
+    v._by_declaration_built = a._by_declaration_built
+    v._declarations = a._declarations
+    v._originals = a._originals
+    v._originals_built = a._originals_built
+    return v
+}
+
+/#
+Analyse the text `text` of the document `uri` (at `version`), named `path` in
+its diagnostics, its imports searched as `imports` says.
+#/
+export fn analyse(uri : string, version : int64, text : string, path : string, imports : kqtc.frontend.modules.ImportOptions) -> Analysis {
+    return kqtc.lsp.analysis._analyse(uri, version, text, path, imports, 0, -1)
+}
+
+/#
+Add to the analysis `a` of a unit the bodies of its file `k`, unless they are in:
+what a document of that file, or a request about the whole unit (`all_bodies`),
+needs. Its diagnostics are collected again.
+#/
+export fn add_bodies(var a : Analysis, k : int32) {
+    if not a.in_unit() or a.bodies_files.contains(k) or not a.complete {
+        return
+    }
+    var block : int32 = a.tree.child(a.root, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return
+    }
+    a.sema.bodies_from = a.unit_starts[k] + 1
+    a.sema.bodies_to = a.unit_ends[k] + 1
+    try {
+        kqtc.frontend.sema.define_bodies(a.sema, block, a.sema.root_table)
+    } catch (e : Exception) {
+        a.failure = e.what()
+    }
+    a.bodies_files.append(k)
+    // What the declarations of names resolved to may change with the bodies added.
+    a._declarations = {}
+    a._by_declaration = {}
+    a._by_declaration_built = false
+    var all : array<kqtc.diag.diagnostic.Diagnostic> = []
+    for var d in a.sema.bag.items {
+        all.append(d)
+    }
+    for var w in a.sema.warnings.items {
+        all.append(w)
+    }
+    a.diagnostics = all
+}
+
+/# Add to the analysis `a` of a unit the bodies of all its files: what finding the references of a name, or renaming it, looks through. #/
+export fn all_bodies(var a : Analysis) {
+    var k : int32 = 0
+    while k < a.unit_paths.len() {
+        kqtc.lsp.analysis.add_bodies(a, k)
+        k = k + 1
+    }
+}
+
+/# `analyse`, the bodies of the lines `[first_line, last_line)` only (from 1; `last_line` < 0: all of them). #/
+fn _analyse(uri : string, version : int64, text : string, path : string, imports : kqtc.frontend.modules.ImportOptions,
+            first_line : int32, last_line : int32) -> Analysis {
+    var bag : kqtc.diag.diagnostic.DiagnosticBag = kqtc.diag.diagnostic.DiagnosticBag(1_000_000)
+    var lexer : kqtc.frontend.lexer.Lexer = kqtc.frontend.lexer.Lexer(path, text, bag, 0, 0)
+    var tokens : kqtc.frontend.token.Tokens = lexer.tokenize()
+    var parser : kqtc.frontend.parser.Parser = kqtc.frontend.parser.Parser(path, tokens, bag)
+    var root : int32 = kqtc.frontend.parser.parse_file(parser)
+    var parsed : int32 = parser.tree.count()
+    var s : kqtc.frontend.sema.Sema = kqtc.frontend.sema.Sema(path, parser.tree, bag)
+    s.bodies_from = first_line
+    s.bodies_to = last_line
+    var a : Analysis = Analysis(uri, version, text, s, root, tokens)
+    a.own_nodes = parsed
+    // The documentation, read from the declarations as they are written: the
+    // analysis sorts them (`sort_unit`). As `compile_unit` does, on a text
+    // without syntax error.
+    if bag.items.len() == 0 {
+        try {
+            var checked : kqtc.doc.extract.Extraction = kqtc.doc.extract.extract(parser.tree, root, path, "", "", false)
+            kqtc.doc.inherit.apply(checked)
+            a.doc_findings = kqtc.doc.verify.verify(checked.file, parser.tree, kqtc.doc.verify.node_ids(parser.tree, root), "basic")
+            var all : kqtc.doc.extract.Extraction = kqtc.doc.extract.extract(parser.tree, root, path, "", "", true)
+            kqtc.doc.inherit.apply(all)
+            a.docs = all.file
+        } catch (e : Exception) {
+            a.failure = "documentation: " + e.what()
+        }
+    }
+    try {
+        var importer : kqtc.frontend.modules.UnitImporter = kqtc.frontend.modules.UnitImporter(imports)
+        importer.run(s, root)
+        if not importer.failed {
+            kqtc.lsp.analysis._forget_own_module(s, kqtc.lsp.analysis.header_of(text))
+            kqtc.frontend.sema.declare_unit(s, root)
+            kqtc.frontend.order.sort_unit(s, root)
+            kqtc.frontend.sema.define_unit(s, root)
+            // The policies, as the compiler judges them: the uses of what they name and the
+            // rules on the code, once the unit has no other error (the imports were judged
+            // as they were read).
+            if s.bag.items.len() == 0 and not imports.policies.is_empty() {
+                var user : string = importer.program_name
+                if user.len() == 0 {
+                    user = imports.building_module
+                }
+                kqtc.frontend.sema.judge_uses(s, imports.policies, user)
+                kqtc.frontend.sema.judge_code(s, imports.policies, user)
+            }
+        }
+        a.complete = true
+    } catch (e : Exception) {
+        a.failure = e.what()
+    }
+    for var d in s.bag.items {
+        a.diagnostics.append(d)
+    }
+    for var w in s.warnings.items {
+        a.diagnostics.append(w)
+    }
+    return a
+}
+
+/#
+Forget what the imports declared of the module the unit is (`header`, `module
+<name>`): a library installed may hold an older copy of the very module being
+analysed -- a module of `kqtc` while `kqtc` is worked on --, whose declarations
+would clash with the unit's. The compiler, building the library, imports none of
+it (`building_module`). The modules nested in it stay.
+#/
+fn _forget_own_module(var s : kqtc.frontend.sema.Sema, header : string) {
+    if not header.starts_with("module ") {
+        return
+    }
+    var t : int32 = s.root_table
+    for var part in header.substring(7, header.len()).trim().split(".") {
+        var e : int32 = s.symbols.own_entry(t, part)
+        if e < 0 or s.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_NODE {
+            return
+        }
+        var m : int32 = s.symbols.e_ref[e]
+        if m < 0 or s.tree.kinds[m] != kqtc.frontend.ast.NodeKind.MODULE_DECL or not s.owned_table.contains(m) {
+            return
+        }
+        t = s.owned_table[m]
+    }
+    for var e in s.symbols.entries(t) {
+        var kept : bool = s.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_NODE and s.symbols.e_ref[e] >= 0
+            and s.tree.kinds[s.symbols.e_ref[e]] == kqtc.frontend.ast.NodeKind.MODULE_DECL
+        if not kept {
+            s.symbols.remove(t, s.symbols.e_name[e])
+        }
+    }
+}
+
+/# The key of a position of the text: its line and its column, both from 1. #/
+fn _position_key(line : int32, column : int32) -> int64 {
+    return cast<int64>(line) * 1_000_000 + cast<int64>(column)
+}
+
+/# Whether a node of the kind `k` declares a name. #/
+export fn is_declaration(k : enum kqtc.frontend.ast.NodeKind) -> bool {
+    return k == kqtc.frontend.ast.NodeKind.VAR_DECL or k == kqtc.frontend.ast.NodeKind.CONST_DECL
+        or k == kqtc.frontend.ast.NodeKind.ARGUMENT or k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL
+        or k == kqtc.frontend.ast.NodeKind.OPERATOR_DECL or k == kqtc.frontend.ast.NodeKind.CLASS_DECL
+        or k == kqtc.frontend.ast.NodeKind.STRUCT_DECL or k == kqtc.frontend.ast.NodeKind.ENUM_DECL
+        or k == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or k == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL
+        or k == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR or k == kqtc.frontend.ast.NodeKind.TYPE_PARAM or k == kqtc.frontend.ast.NodeKind.SIGNAL_DECL
+}
+
+/#
+The character the name `name` starts at on the line `line` of `lines`, near the
+character `column` a node gives: there when the name is written there, else
+the occurrence of the word nearest to it (a keyword used as a name -- `init` of
+`super.init()` -- is placed after it, the type of a `new` at the keyword).
+#/
+export fn name_column(lines : array<string>, line : int32, column : int32, name : string) -> int32 {
+    if line < 0 or line >= lines.len() {
+        return column
+    }
+    var text : string = lines[line]
+    if column + name.len() <= text.len() and text.substring(column, column + name.len()) == name {
+        return column
+    }
+    var best : int32 = -1
+    var at : int32 = kqtc.lsp.analysis.word_at(text, name, 0)
+    while at >= 0 {
+        if best < 0 or kqtc.lsp.analysis._distance(at, column) < kqtc.lsp.analysis._distance(best, column) {
+            best = at
+        }
+        at = kqtc.lsp.analysis.word_at(text, name, at + 1)
+    }
+    if best >= 0 {
+        return best
+    }
+    return column
+}
+
+fn _distance(a : int32, b : int32) -> int32 {
+    if a > b {
+        return a - b
+    }
+    return b - a
+}
+
+/# The character index of the first occurrence of the word `word` in `s` from `start_at`, -1 for none: not inside a longer name. #/
+export fn word_at(s : string, word : string, start_at : int32) -> int32 {
+    if word.len() == 0 {
+        return -1
+    }
+    var start : int32 = start_at
+    while start >= 0 and start <= s.len() - word.len() {
+        var at : int32 = s.find(word, start)
+        if at < 0 {
+            return -1
+        }
+        var before : bool = at == 0 or not kqtc.lsp.analysis._name_char(s.char_at(at - 1))
+        var after : bool = at + word.len() >= s.len() or not kqtc.lsp.analysis._name_char(s.char_at(at + word.len()))
+        if before and after {
+            return at
+        }
+        start = at + 1
+    }
+    return -1
+}
+
+/# Whether `c` may be part of a name. #/
+fn _name_char(c : char) -> bool {
+    return c.is_alnum() or c == '_'
+}

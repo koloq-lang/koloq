@@ -1,0 +1,361 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Cryptography: cryptographic hashing (SHA-2, SHA-3, BLAKE3), HMAC, and a
+cryptographically secure random generator (CSPRNG). For fast, non-secure
+hashing (checksums, hash tables), see `hash` instead — never this module.
+Explicit import: `import crypto`.
+
+Design choices, and the reason for each (the guide chapter
+doc/lang/guide/86-crypto.md shows the module in use):
+- **`random_int` is native**, not pure Koloq rejection sampling atop
+  `random_bytes`:
+  hand-rolled uint64 bit manipulation (masking/shifting/rejection
+  thresholds) in Koloq source is exactly the kind of security-sensitive
+  arithmetic best not reimplemented by hand here. The VM draws from the
+  system's CSPRNG and rejects out-of-range draws rather than folding them
+  with a modulo, so the result is uniform (unbiased) over every range.
+- **BLAKE3 is a real binding**, not a substitution: OpenSSL only has
+  BLAKE2b/BLAKE2s (a different algorithm), so the VM carries the reference
+  BLAKE3 implementation rather than
+  silently exposing BLAKE2 under the `Algorithm.BLAKE3` name.
+@since 1.0
+#/
+module crypto
+
+import root
+import stdext
+
+#require(library="base.kqs")
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported), implemented by the VM in
+// vm/src/native/crypto_natives.c. Natives never throw: they return a
+// sentinel (empty array / -1) on failure; the Koloq wrappers below turn that
+// into CryptoException, exactly like fs.remove/io.file.open.
+// ---------------------------------------------------------------------------
+
+#native(function="crypto_sha256", id=0x0F01)
+fn __crypto_sha256(data : array<uint8>) -> array<uint8>
+
+#native(function="crypto_sha512", id=0x0F02)
+fn __crypto_sha512(data : array<uint8>) -> array<uint8>
+
+#native(function="crypto_hmac", id=0x0F03)
+fn __crypto_hmac(algo : int32, key : array<uint8>, data : array<uint8>) -> array<uint8>
+
+#native(function="crypto_random_bytes", id=0x0F04)
+fn __crypto_random_bytes(n : uint64) -> array<uint8>
+
+#native(function="crypto_hash_init", id=0x0F05)
+fn __crypto_hash_init(algo : int32) -> int64
+
+#native(function="crypto_hash_update", id=0x0F06)
+fn __crypto_hash_update(handle : int64, data : array<uint8>)
+
+#native(function="crypto_hash_finish", id=0x0F07)
+fn __crypto_hash_finish(handle : int64) -> array<uint8>
+
+// Registers a Hasher as the owner of its native state: when the collector frees the Hasher, the
+// state is freed; registering it again frees the former state (the VM's finalisers).
+#native(function="crypto_hash_bind", id=0x0F0D)
+fn __crypto_hash_bind(owner : Hasher, handle : int64)
+
+#native(function="crypto_sha3_256", id=0x0F08)
+fn __crypto_sha3_256(data : array<uint8>) -> array<uint8>
+
+#native(function="crypto_blake3", id=0x0F09)
+fn __crypto_blake3(data : array<uint8>) -> array<uint8>
+
+#native(function="crypto_ct_eq", id=0x0F0A)
+fn __crypto_ct_eq(a : array<uint8>, b : array<uint8>) -> bool
+
+#native(function="crypto_sha1", id=0x0F0B)
+fn __crypto_sha1(data : array<uint8>) -> array<uint8>
+
+#native(function="crypto_random_int", id=0x0F0C)
+fn __crypto_random_int(min : int64, max : int64) -> int64
+
+// ---------------------------------------------------------------------------
+// Public types.
+// ---------------------------------------------------------------------------
+
+/#
+Supported cryptographic hash algorithm. Selects the function used by
+`crypto.digest`, `crypto.Hasher`, and `crypto.hmac`.
+@since 1.0
+#/
+export enum Algorithm {
+    /# SHA-2, 32-byte digest. #/
+    SHA256,
+    /# SHA-2, 64-byte digest. #/
+    SHA512,
+    /# SHA-3 / Keccak, 32-byte digest. #/
+    SHA3_256,
+    /# BLAKE3, 32-byte digest (default output length). #/
+    BLAKE3
+}
+
+/#
+Cryptographic error: an unsupported algorithm, an invalid parameter (empty
+HMAC key, inconsistent `random_int` bounds, an invalid `n`/`max`), or
+unavailability of the system entropy source.
+@since 1.0
+#/
+export class CryptoException extends root.Exception {
+    /# Builds the crypto exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Cryptographic hash accumulator, for data arriving in chunks (streaming a
+large file, aggregating several fields) without materializing a single
+buffer.
+@since 1.0
+#/
+export exclusive class Hasher {
+    private var _live : bool
+    private var handle : int64
+    private var algo : enum Algorithm
+
+    /#
+    Creates a hasher for the given algorithm.
+    @param algo  The hash algorithm.
+    @throws CryptoException  If the algorithm is not supported.
+    #/
+    fn init(algo : enum Algorithm) var {
+        var algo_int : int32 = cast<int32>(algo)
+        var handle : int64 = __crypto_hash_init(algo_int)
+        if handle < 0 {
+            throw CryptoException()
+        }
+        self.handle = handle
+        __crypto_hash_bind(self, handle)   // freed with this Hasher
+        self.algo = algo
+        self._live = true
+    }
+
+    /#
+    Absorbs a buffer of bytes into the current state.
+    @param data  The bytes to absorb.
+    #/
+    fn update(data : array<uint8>) var {
+        self._check_live()
+        __crypto_hash_update(self.handle, data)
+    }
+
+    /#
+    Finalizes and returns the digest of everything absorbed so far (the
+    hasher stays usable to absorb more, matching `hash.Hasher`'s convention).
+    @returns  The digest (size depends on the algorithm).
+    #/
+    fn finish() -> array<uint8> {
+        self._check_live()
+        return __crypto_hash_finish(self.handle)
+    }
+
+    /#
+    Resets the state to reuse this hasher with the same algorithm.
+    #/
+    fn reset() var {
+        self._check_live()
+        var algo_int : int32 = cast<int32>(self.algo)
+        var handle : int64 = __crypto_hash_init(algo_int)
+        self.handle = handle
+        __crypto_hash_bind(self, handle)   // the former state is freed
+    }
+
+    /#
+    Algorithm used by this hasher.
+    @returns  The algorithm.
+    #/
+    fn algorithm() -> enum Algorithm {
+        return self.algo
+    }
+    // A hasher emptied by `mov` (given to an actor) holds no state here.
+    fn _check_live() {
+        if not self._live {
+            var e : CryptoException = CryptoException()
+            e.message = "this hasher was given away by `mov`: it holds no state"
+            throw e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One-shot digests. Hashing valid bytes cannot fail on its own, so these
+// never throw.
+// ---------------------------------------------------------------------------
+
+/#
+Computes the SHA-256 digest of a byte buffer.
+@param data  The bytes to hash.
+@returns     The digest (32 bytes).
+#/
+export fn sha256(data : array<uint8>) -> array<uint8> {
+    return __crypto_sha256(data)
+}
+
+/#
+Computes the SHA-512 digest of a byte buffer.
+@param data  The bytes to hash.
+@returns     The digest (64 bytes).
+#/
+export fn sha512(data : array<uint8>) -> array<uint8> {
+    return __crypto_sha512(data)
+}
+
+/#
+Computes the SHA-3-256 digest of a byte buffer.
+@param data  The bytes to hash.
+@returns     The digest (32 bytes).
+#/
+export fn sha3_256(data : array<uint8>) -> array<uint8> {
+    return __crypto_sha3_256(data)
+}
+
+/#
+Computes the BLAKE3 digest of a byte buffer (32-byte default output).
+@param data  The bytes to hash.
+@returns     The digest (32 bytes).
+#/
+export fn blake3(data : array<uint8>) -> array<uint8> {
+    return __crypto_blake3(data)
+}
+
+/#
+Computes the SHA-1 digest of a byte buffer (20 bytes).
+
+⚠️ **SHA-1 is cryptographically broken**: collisions are practically
+computable (SHAttered, 2017). **Never use it** for probative-value
+integrity, signatures, password fingerprints, or any security purpose. This
+function exists **exclusively** for **interoperability** with legacy
+formats/protocols that mandate it (RFC 9562 UUIDv5, old Git/TLS/PGP
+systems). For any secure need, use `sha256`/`sha3_256`/`blake3`.
+
+Deliberately outside the `Algorithm` enum, `Hasher`, and `hmac`: SHA-1 is not
+a "safe choice among others", it is an isolated interop exception. `uuid`
+`v5` relies on it.
+@param data  The bytes to hash.
+@returns     The digest (20 bytes).
+#/
+export fn sha1(data : array<uint8>) -> array<uint8> {
+    return __crypto_sha1(data)
+}
+
+// Declared after sha256/sha512/sha3_256/blake3 above, all of which it calls.
+/#
+Computes the digest of a byte buffer with the given algorithm.
+@param algo  The hash algorithm.
+@param data  The bytes to hash.
+@returns     The digest (size depends on `algo`).
+@throws CryptoException  If the algorithm is not supported by the runtime.
+#/
+export fn digest(algo : enum Algorithm, data : array<uint8>) -> array<uint8> {
+    if algo == enum Algorithm.SHA256 {
+        return sha256(data)
+    }
+    if algo == enum Algorithm.SHA512 {
+        return sha512(data)
+    }
+    if algo == enum Algorithm.SHA3_256 {
+        return sha3_256(data)
+    }
+    if algo == enum Algorithm.BLAKE3 {
+        return blake3(data)
+    }
+    throw CryptoException()
+}
+
+// ---------------------------------------------------------------------------
+// HMAC.
+// ---------------------------------------------------------------------------
+
+/#
+Generic HMAC: authenticates `data` under `key` with the given algorithm.
+@param algo  The underlying hash algorithm.
+@param key   The secret key (bytes; must not be empty).
+@param data  The message to authenticate.
+@returns     The authentication tag (size = `algo`'s digest size).
+@throws CryptoException  If the key is empty or the algorithm is not supported.
+#/
+export fn hmac(algo : enum Algorithm, key : array<uint8>, data : array<uint8>) -> array<uint8> {
+    var algo_int : int32 = cast<int32>(algo)
+    var tag : array<uint8> = __crypto_hmac(algo_int, key, data)
+    if tag.len() == 0 {
+        throw CryptoException()
+    }
+    return tag
+}
+
+// Declared after hmac() above, which both call.
+/#
+HMAC-SHA-256.
+@param key   The secret key.
+@param data  The message to authenticate.
+@returns     The authentication tag (32 bytes).
+@throws CryptoException  If the key is empty.
+#/
+export fn hmac_sha256(key : array<uint8>, data : array<uint8>) -> array<uint8> {
+    return hmac(enum Algorithm.SHA256, key, data)
+}
+
+/#
+HMAC-SHA-512.
+@param key   The secret key.
+@param data  The message to authenticate.
+@returns     The authentication tag (64 bytes).
+@throws CryptoException  If the key is empty.
+#/
+export fn hmac_sha512(key : array<uint8>, data : array<uint8>) -> array<uint8> {
+    return hmac(enum Algorithm.SHA512, key, data)
+}
+
+/#
+Compares two byte buffers in **constant time** (independent of the position
+of the first difference). Use this to verify a received HMAC/token instead
+of `==`, which short-circuits and can leak timing information.
+@param a  First buffer.
+@param b  Second buffer.
+@returns  `true` if identical (same length and same bytes).
+#/
+export fn constant_time_equals(a : array<uint8>, b : array<uint8>) -> bool {
+    return __crypto_ct_eq(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// CSPRNG.
+// ---------------------------------------------------------------------------
+
+/#
+Draws `n` cryptographically secure bytes from the system entropy source.
+@param n  The number of bytes to draw.
+@returns  A buffer of `n` unpredictable bytes.
+@throws CryptoException  If the system entropy source is unavailable.
+#/
+export fn random_bytes(n : uint64) -> array<uint8> {
+    if n == 0 {
+        return []
+    }
+    var data : array<uint8> = __crypto_random_bytes(n)
+    if data.len() == 0 {
+        throw CryptoException()
+    }
+    return data
+}
+
+/#
+Draws a uniform, unbiased random integer in `[min, max)` (high bound excluded).
+@param min  Inclusive lower bound.
+@param max  Exclusive upper bound (must be strictly greater than `min`).
+@returns    A uniform integer in `[min, max)`, with no modulo bias.
+@throws CryptoException  If `max <= min` or the system entropy source is unavailable.
+#/
+export fn random_int(min : int64, max : int64) -> int64 {
+    if max <= min {
+        throw CryptoException()
+    }
+    return __crypto_random_int(min, max)
+}

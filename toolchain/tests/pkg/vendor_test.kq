@@ -1,0 +1,295 @@
+/#
+Tests of `koloq vendor`, `kqtc.pkg.vendor`: copying locked packages into a project-local
+`vendor/`, and seeding an empty store from it during an offline, lock-aware resolve.
+The command, `koloq vendor`, is tested by the `test_vendor_*` cases of
+`tests/pkg/programs/cli.kq`.
+#/
+program vendor_test
+
+import os
+import fs
+import fs.temp
+import io.file
+import test
+import semver
+import kqtc.pkg.errors
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.resolve
+import kqtc.pkg.store
+import kqtc.pkg.util
+import kqtc.pkg.vendor
+
+fn _v(text : string) -> semver.Version {
+    return semver.parse(text)
+}
+
+fn _zeros() -> string {
+    var s : string = ""
+    var i : int32 = 0
+    while i < 64 {
+        s = s + "0"
+        i = i + 1
+    }
+    return s
+}
+
+fn _store(tmp : string, home : string) -> kqtc.pkg.store.Store {
+    return kqtc.pkg.store.Store(kqtc.pkg.util.join(tmp, home), "")
+}
+
+/# Materializes a package (`koloq.toml` and `lib.kq`); returns its checksum. #/
+fn _materialize(store : kqtc.pkg.store.Store, name : string, version : string, content : string) -> string {
+    var src_dir : string = kqtc.pkg.util.join(store.tmp_dir(), "src-{name}-{version}")
+    fs.mkdir_all(src_dir)
+    io.file.write_file(kqtc.pkg.util.join(src_dir, "koloq.toml"), "[package]\nname = \"{name}\"\nversion = \"{version}\"\n")
+    io.file.write_file(kqtc.pkg.util.join(src_dir, "lib.kq"), content)
+    return store.materialize(name, _v(version), src_dir, "").checksum()
+}
+
+fn _entry(name : string, version : semver.Version, checksum : string, resolved : string) -> kqtc.pkg.lock.LockEntry {
+    return kqtc.pkg.lock.LockEntry(name, version, "git+https://example.com/o/{name}?tag=v{version.to_string()}", resolved, checksum, [])
+}
+
+fn _lockfile(name : string, version : semver.Version, checksum : string) -> kqtc.pkg.lock.Lockfile {
+    return kqtc.pkg.lock.Lockfile(cast<int64>(2), [_entry(name, version, checksum, "deadbeef")])
+}
+
+fn _app(tmp : string) -> string {
+    var root : string = kqtc.pkg.util.join(tmp, "app")
+    fs.mkdir_all(root)
+    return root
+}
+
+fn _p(parts : array<string, 0>) -> string {
+    var out : string = parts[0]
+    var i : int32 = 1
+    while i < parts.len() {
+        out = kqtc.pkg.util.join(out, parts[i])
+        i = i + 1
+    }
+    return out
+}
+
+// --- vendor() ---
+
+fn test_vendor_copies_store_content_and_writes_manifest() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp, "home")
+    var checksum : string = _materialize(store, "greetlog", "1.0.0", "// v1\n")
+    var lockfile : kqtc.pkg.lock.Lockfile = _lockfile("greetlog", _v("1.0.0"), checksum)
+
+    var root : string = _app(tmp)
+    var names : array<string, 0> = kqtc.pkg.vendor.vendor(root, lockfile, store)
+
+    test.assert_eq<string>(names.join(","), "greetlog")
+    test.assert_eq<int32>(names.len(), 1)
+    test.assert_eq<string>(io.file.read_file(_p([root, "vendor", "greetlog", "1.0.0", "lib.kq"])), "// v1\n")
+    var manifest_text : string = io.file.read_file(_p([root, "vendor", "vendor.toml"]))
+    test.assert_true(manifest_text.contains("name     = \"greetlog\""), manifest_text)
+    test.assert_true(manifest_text.contains("checksum = \"{checksum}\""), manifest_text)
+    fs.remove_dir(tmp, true)
+}
+
+fn _vendor_error(root : string, lockfile : kqtc.pkg.lock.Lockfile, store : kqtc.pkg.store.Store) -> string {
+    try {
+        _ = kqtc.pkg.vendor.vendor(root, lockfile, store)
+    } catch (e : kqtc.pkg.errors.VendorException) {
+        return e.message
+    }
+    return ""
+}
+
+fn test_vendor_refuses_a_package_not_in_the_store() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp, "home")
+    var lockfile : kqtc.pkg.lock.Lockfile = _lockfile("nope", _v("1.0.0"), "kqsum2:" + _zeros())
+    var root : string = _app(tmp)
+    var err : string = _vendor_error(root, lockfile, store)
+    test.assert_true(err.contains("not in the store"), "'{err}'")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_vendor_replaces_a_previously_vendored_version_of_the_same_package() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp, "home")
+    var checksum : string = _materialize(store, "greetlog", "1.0.0", "// v1\n")
+    var lockfile : kqtc.pkg.lock.Lockfile = _lockfile("greetlog", _v("1.0.0"), checksum)
+    var root : string = _app(tmp)
+
+    _ = kqtc.pkg.vendor.vendor(root, lockfile, store)
+    var stray : string = _p([root, "vendor", "greetlog", "1.0.0", "stray-leftover.txt"])
+    io.file.write_file(stray, "should not survive a re-vendor")
+
+    _ = kqtc.pkg.vendor.vendor(root, lockfile, store)
+    test.assert_false(fs.exists(stray), "the stray file is gone")
+    test.assert_true(fs.is_file(_p([root, "vendor", "greetlog", "1.0.0", "lib.kq"])), "lib.kq is there")
+    fs.remove_dir(tmp, true)
+}
+
+// --- seed_store_from_vendor() ---
+
+fn test_seed_is_a_noop_without_a_vendor_directory() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp, "home")
+    var checksum : string = _materialize(store, "greetlog", "1.0.0", "// v1\n")
+    var lockfile : kqtc.pkg.lock.Lockfile = _lockfile("greetlog", _v("1.0.0"), checksum)
+    var root : string = _app(tmp)
+    test.assert_eq<int32>(kqtc.pkg.vendor.seed_store_from_vendor(root, lockfile, store), 0)
+    fs.remove_dir(tmp, true)
+}
+
+fn test_seed_populates_a_fresh_store_from_vendor() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var origin_store : kqtc.pkg.store.Store = _store(tmp, "origin-home")
+    var checksum : string = _materialize(origin_store, "greetlog", "1.0.0", "// v1\n")
+    var lockfile : kqtc.pkg.lock.Lockfile = _lockfile("greetlog", _v("1.0.0"), checksum)
+
+    var root : string = _app(tmp)
+    _ = kqtc.pkg.vendor.vendor(root, lockfile, origin_store)
+
+    var fresh_store : kqtc.pkg.store.Store = _store(tmp, "fresh-home")
+    test.assert_false(fresh_store.has("greetlog", _v("1.0.0"), checksum), "fresh store empty")
+
+    var seeded : int32 = kqtc.pkg.vendor.seed_store_from_vendor(root, lockfile, fresh_store)
+    test.assert_eq<int32>(seeded, 1)
+    test.assert_true(fresh_store.has("greetlog", _v("1.0.0"), checksum), "seeded")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_seed_skips_packages_already_in_the_store() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp, "home")
+    var checksum : string = _materialize(store, "greetlog", "1.0.0", "// v1\n")
+    var lockfile : kqtc.pkg.lock.Lockfile = _lockfile("greetlog", _v("1.0.0"), checksum)
+    var root : string = _app(tmp)
+    _ = kqtc.pkg.vendor.vendor(root, lockfile, store)
+
+    // Already had it.
+    test.assert_eq<int32>(kqtc.pkg.vendor.seed_store_from_vendor(root, lockfile, store), 0)
+    fs.remove_dir(tmp, true)
+}
+
+fn _seed_error(root : string, lockfile : kqtc.pkg.lock.Lockfile, store : kqtc.pkg.store.Store) -> string {
+    try {
+        _ = kqtc.pkg.vendor.seed_store_from_vendor(root, lockfile, store)
+    } catch (e : kqtc.pkg.errors.StoreException) {
+        return e.message
+    }
+    return ""
+}
+
+fn test_seed_detects_tampered_vendor_content() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var origin_store : kqtc.pkg.store.Store = _store(tmp, "origin-home")
+    var checksum : string = _materialize(origin_store, "greetlog", "1.0.0", "// v1\n")
+    var lockfile : kqtc.pkg.lock.Lockfile = _lockfile("greetlog", _v("1.0.0"), checksum)
+
+    var root : string = _app(tmp)
+    _ = kqtc.pkg.vendor.vendor(root, lockfile, origin_store)
+    // `src_file(...)`: `src/lib.kq`, `src/` created.
+    var src : string = _p([root, "vendor", "greetlog", "1.0.0", "src"])
+    fs.mkdir_all(src)
+    io.file.write_file(kqtc.pkg.util.join(src, "lib.kq"), "// tampered\n")
+
+    var fresh_store : kqtc.pkg.store.Store = _store(tmp, "fresh-home")
+    var err : string = _seed_error(root, lockfile, fresh_store)
+    test.assert_true(err.contains("checksum mismatch"), "'{err}'")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_seed_ignores_a_package_vendor_does_not_have() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var origin_store : kqtc.pkg.store.Store = _store(tmp, "origin-home")
+    var checksum : string = _materialize(origin_store, "greetlog", "1.0.0", "// v1\n")
+    var lockfile : kqtc.pkg.lock.Lockfile = _lockfile("greetlog", _v("1.0.0"), checksum)
+
+    var root : string = _app(tmp)
+    _ = kqtc.pkg.vendor.vendor(root, lockfile, origin_store)
+
+    // A second lock entry that was never vendored -- must not raise, just skip,
+    // exactly as if vendor/ never existed for that one package.
+    var other_checksum : string = _materialize(origin_store, "other", "2.0.0", "// other\n")
+    var entries : array<kqtc.pkg.lock.LockEntry, 0> = lockfile.packages()
+    entries.append(kqtc.pkg.lock.LockEntry("other", _v("2.0.0"), "git+https://example.com/o/other?tag=v2.0.0", "cafef00d", other_checksum, []))
+    var combined : kqtc.pkg.lock.Lockfile = kqtc.pkg.lock.Lockfile(cast<int64>(2), entries)
+
+    var fresh_store : kqtc.pkg.store.Store = _store(tmp, "fresh-home")
+    var seeded : int32 = kqtc.pkg.vendor.seed_store_from_vendor(root, combined, fresh_store)
+    test.assert_eq<int32>(seeded, 1)
+    test.assert_true(fresh_store.has("greetlog", _v("1.0.0"), checksum), "greetlog seeded")
+    test.assert_false(fresh_store.has("other", _v("2.0.0"), other_checksum), "other not seeded")
+    fs.remove_dir(tmp, true)
+}
+
+// --- end-to-end through kqtc.pkg.resolve.resolve ---
+
+/# The reference's `_manifest("app", [greetlog git tag v1.0.0])`, from its TOML. #/
+fn _app_manifest() -> kqtc.pkg.manifest.Manifest {
+    return kqtc.pkg.manifest.Manifest.parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ngreetlog = {{ git = \"https://example.com/o/greetlog\", tag = \"v1.0.0\" }}\n", "")
+}
+
+fn _offline_options(store : kqtc.pkg.store.Store, locked : kqtc.pkg.lock.Lockfile) -> kqtc.pkg.resolve.Options {
+    var opts : kqtc.pkg.resolve.Options = kqtc.pkg.resolve.Options()
+    opts.store = store
+    opts.offline = true
+    opts.has_locked = true
+    opts.locked = locked
+    return opts
+}
+
+fn test_resolve_offline_seeds_from_vendor_when_store_is_empty() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var origin_store : kqtc.pkg.store.Store = _store(tmp, "origin-home")
+    var checksum : string = _materialize(origin_store, "greetlog", "1.0.0", "// v1\n")
+    var lockfile : kqtc.pkg.lock.Lockfile = _lockfile("greetlog", _v("1.0.0"), checksum)
+
+    var root : string = _app(tmp)
+    _ = kqtc.pkg.vendor.vendor(root, lockfile, origin_store)
+
+    var fresh_store : kqtc.pkg.store.Store = _store(tmp, "fresh-home")
+    var graph : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(_app_manifest(), root, _offline_options(fresh_store, lockfile))
+
+    test.assert_true(graph.has("greetlog"), "greetlog resolved")
+    test.assert_eq<string>(graph.get("greetlog").version().to_string(), "1.0.0")
+    test.assert_eq<string>(graph.get("greetlog").materialized().checksum(), checksum)
+    fs.remove_dir(tmp, true)
+}
+
+fn _resolve_error(root : string, opts : kqtc.pkg.resolve.Options) -> string {
+    try {
+        _ = kqtc.pkg.resolve.resolve(_app_manifest(), root, opts)
+    } catch (e : kqtc.pkg.errors.SourceException) {
+        return e.message
+    }
+    return ""
+}
+
+// No vendor/, empty store, offline: nothing can seed it, and the git fetch itself
+// refuses under offline -- resolve propagates that unchanged.
+fn test_resolve_offline_without_vendor_or_cache_still_fails_cleanly() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var root : string = _app(tmp)
+    var store : kqtc.pkg.store.Store = _store(tmp, "home")
+    var lockfile : kqtc.pkg.lock.Lockfile = _lockfile("greetlog", _v("1.0.0"), "kqsum2:" + _zeros())
+    var err : string = _resolve_error(root, _offline_options(store, lockfile))
+    test.assert_true(err.contains("offline"), "'{err}'")
+    fs.remove_dir(tmp, true)
+}
+
+fn main() {
+    var suite : test.TestSuite = test.TestSuite("kqtc.pkg.vendor")
+    suite.add("vendor_copies_store_content_and_writes_manifest", test_vendor_copies_store_content_and_writes_manifest)
+    suite.add("vendor_refuses_a_package_not_in_the_store", test_vendor_refuses_a_package_not_in_the_store)
+    suite.add("vendor_replaces_a_previously_vendored_version_of_the_same_package", test_vendor_replaces_a_previously_vendored_version_of_the_same_package)
+    suite.add("seed_is_a_noop_without_a_vendor_directory", test_seed_is_a_noop_without_a_vendor_directory)
+    suite.add("seed_populates_a_fresh_store_from_vendor", test_seed_populates_a_fresh_store_from_vendor)
+    suite.add("seed_skips_packages_already_in_the_store", test_seed_skips_packages_already_in_the_store)
+    suite.add("seed_detects_tampered_vendor_content", test_seed_detects_tampered_vendor_content)
+    suite.add("seed_ignores_a_package_vendor_does_not_have", test_seed_ignores_a_package_vendor_does_not_have)
+    suite.add("resolve_offline_seeds_from_vendor_when_store_is_empty", test_resolve_offline_seeds_from_vendor_when_store_is_empty)
+    suite.add("resolve_offline_without_vendor_or_cache_still_fails_cleanly", test_resolve_offline_without_vendor_or_cache_still_fails_cleanly)
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add_suite(suite)
+    os.exit(runner.run_and_report())
+}

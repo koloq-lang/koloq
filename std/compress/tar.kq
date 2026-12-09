@@ -1,0 +1,740 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// compress: tar (USTAR) archives.
+module compress
+
+import root
+import encoding.binary
+import fs
+import time
+
+// ---------------------------------------------------------------------------
+// tar (USTAR). 512-byte header blocks (name/mode/uid/gid/size/mtime/chksum/
+// typeflag/linkname/magic/version/uname/gname/devmajor/devminor/prefix),
+// data padded to a 512-byte boundary, archive terminated by two zero blocks.
+// See module header for the deliberately minimal subset implemented.
+// ---------------------------------------------------------------------------
+
+fn _to_octal_str(value : int64, digits : int32) -> string {
+    var v : int64 = value
+    var out : string = ""
+    var i : int32 = 0
+    while i < digits {
+        var digit : int64 = v % 8
+        var code : int32 = 48 + cast<int32>(digit)
+        out = cast<string>(cast<char>(code)) + out
+        v /= 8
+        i = i + 1
+    }
+    return out
+}
+
+fn _pad_str(s : string, width : int32) -> string {
+    var out : string = s
+    if out.len() > width {
+        out = out.substring(0, width)
+    }
+    while out.len() < width {
+        out = out + "\0"
+    }
+    return out
+}
+
+/# Writes `data` into `block` at `at`. #/
+fn _tar_put(var block : array<uint8>, at : int32, data : array<uint8>) {
+    var i : int32 = 0
+    while i < data.len() {
+        block[at + i] = data[i]
+        i = i + 1
+    }
+}
+
+/#
+The UTF-8 bytes of `name`, cut to `width` bytes at most on a character boundary: a cut
+never leaves part of a character's sequence.
+#/
+fn _utf8_cut(name : string, width : int32) -> array<uint8> {
+    var bytes : array<uint8> = name.encode_utf8()
+    if bytes.len() <= width {
+        return bytes
+    }
+    // A continuation byte (10xxxxxx) at the cut belongs to the character before it.
+    var cut : int32 = width
+    while cut > 0 and bytes[cut] >= 128 and bytes[cut] < 192 {
+        cut = cut - 1
+    }
+    return bytes.slice(0, cut)
+}
+
+/#
+Whether the entry `name` needs a pax `path` record: a character outside ASCII, which a
+ustar field holds only as bytes of no stated encoding, or more than the 100 bytes of the
+name field.
+#/
+fn _tar_needs_pax(name : string) -> bool {
+    var bytes : array<uint8> = name.encode_utf8()
+    if bytes.len() > 100 {
+        return true
+    }
+    for var b in bytes {
+        if b >= 128 {
+            return true
+        }
+    }
+    return false
+}
+
+/# The pax extended record `<length> <key>=<value>\n`, in UTF-8, its length counting itself. #/
+fn _pax_record(key : string, value : string) -> array<uint8> {
+    var body : array<uint8> = (" " + key + "=").encode_utf8()
+    body.extend(value.encode_utf8())
+    body.append(10)
+    var total : int32 = body.len() + 1
+    while total.to_string().len() + body.len() != total {
+        total = total.to_string().len() + body.len()
+    }
+    var out : array<uint8> = total.to_string().bytes()
+    out.extend(body)
+    return out
+}
+
+/#
+The value of `path` in the pax extended header `data`, or an empty string when it has none
+or the header is damaged.
+#/
+fn _pax_path(data : array<uint8>) -> string {
+    var found : string = ""
+    var i : int32 = 0
+    var n : int32 = data.len()
+    while i < n {
+        var length : int32 = 0
+        var j : int32 = i
+        while j < n and data[j] >= 48 and data[j] <= 57 {
+            length = length * 10 + cast<int32>(data[j] - 48)
+            j = j + 1
+        }
+        if j >= n or data[j] != 32 or length <= j - i or i + length > n {
+            return found
+        }
+        // `key=value` between the space and the record's closing newline
+        var start : int32 = j + 1
+        var end : int32 = i + length - 1
+        var eq : int32 = start
+        while eq < end and data[eq] != 61 {
+            eq = eq + 1
+        }
+        if eq < end and _name_text(data.slice(start, eq)) == "path" {
+            found = _name_text(data.slice(eq + 1, end))
+        }
+        i = i + length
+    }
+    return found
+}
+
+// Builds one full 512-byte USTAR header block, checksum included. The name is written in
+// UTF-8, as the system's tar writes and reads it, cut to the 100 bytes of its field; a
+// name that needs more goes whole in a pax record before it (`_tar_needs_pax`).
+fn _tar_header(name : string, size : int64, mtime : int64, typeflag : string) -> array<uint8> {
+    var header : array<uint8> = []
+    var k : int32 = 0
+    while k < 512 {
+        header.append(0)
+        k = k + 1
+    }
+    var zero7 : array<uint8> = _to_octal_str(0, 7).bytes()
+    _tar_put(header, 0, _utf8_cut(name, 100))
+    _tar_put(header, 100, _to_octal_str(420, 7).bytes())
+    _tar_put(header, 108, zero7)
+    _tar_put(header, 116, zero7)
+    _tar_put(header, 124, _to_octal_str(size, 11).bytes())
+    _tar_put(header, 136, _to_octal_str(mtime, 11).bytes())
+    _tar_put(header, 156, typeflag.bytes())
+    _tar_put(header, 257, "ustar".bytes())
+    _tar_put(header, 263, "00".bytes())
+    _tar_put(header, 329, zero7)
+    _tar_put(header, 337, zero7)
+    _tar_checksum(header)
+    return header
+}
+
+/# The bytes of an entry: `header`, its size field set to that of `data`, then `data` padded to 512 bytes. #/
+fn _tar_entry(var header : array<uint8>, data : array<uint8>) -> array<uint8> {
+    _tar_put(header, 124, _to_octal_str(cast<int64>(data.len()), 11).bytes())
+    _tar_checksum(header)
+    var out : array<uint8> = header
+    out.extend(data)
+    var rem : int32 = data.len() % 512
+    if rem > 0 {
+        var pad : int32 = 512 - rem
+        while pad > 0 {
+            out.append(0)
+            pad = pad - 1
+        }
+    }
+    return out
+}
+
+/#
+Writes the checksum of `header`: the sum of its 512 bytes, the chksum field (offset 148,
+width 8) counted as spaces, as 6 octal digits, a NUL and a space.
+#/
+fn _tar_checksum(var header : array<uint8>) {
+    _tar_put(header, 148, "        ".bytes())
+    var sum : int64 = 0
+    for var b in header {
+        sum = sum + cast<int64>(b)
+    }
+    _tar_put(header, 148, _to_octal_str(sum, 6).bytes())
+    header[154] = 0
+    header[155] = 32
+}
+
+fn _parse_octal(s : string) -> int64 {
+    var v : int64 = 0
+    var i : int32 = 0
+    var n : int32 = s.len()
+    var stop : bool = false
+    while i < n and not stop {
+        var ch : char = s.char_at(i)
+        var code : int32 = cast<int32>(ch)
+        if code >= 48 and code <= 55 {
+            var digit : int64 = cast<int64>(code - 48)
+            v = v * 8 + digit
+        } else {
+            stop = true
+        }
+        i = i + 1
+    }
+    return v
+}
+
+// One parsed tar entry. See _ZipRecord's comment on why this is `export`ed
+// despite being a private implementation detail.
+class _TarRecord {
+    var name : string
+    var size : int64
+    var mtime : int64
+    var is_dir : bool
+    var data_offset : int64
+
+    fn init() {
+        self.name = ""
+        self.size = 0
+        self.mtime = 0
+        self.is_dir = false
+        self.data_offset = 0
+    }
+}
+
+// Parses the 512-byte USTAR header at `pos` in `buf`. Returns a `_TarRecord`
+// with an empty `name` if there is no valid entry there (end of archive).
+//
+// Deliberately its OWN function (not inlined into `TarReader._parse`'s while
+// loop): keeping the per-entry byte-slicing local variables out of the
+// LOOPING function's own body used to avoid a separate compiler bug where
+// this exact logic, accumulated directly in `_parse`'s loop across
+// iterations, intermittently produced a spurious array-index-out-of-bounds
+// crash in `TarReader.open()` - reproducible only sometimes, seemingly
+// dependent on unrelated codegen/register pressure elsewhere in the file
+// (adding then removing debug `io.println` calls changed whether it
+// crashed, with no other change). Given the non-deterministic repro, this
+// split is kept even though several related bugs have since been fixed -
+// not re-verified given the flaky trigger condition.
+fn _parse_tar_entry(buf : array<uint8>, pos : int32) -> _TarRecord {
+    var rec : _TarRecord = _TarRecord()
+    var pos_u64 : uint64 = cast<uint64>(pos)
+    var name_bytes : array<uint8> = _slice(buf, pos_u64, 100)
+    var name : string = _name_text(_until_nul(name_bytes))
+    if name.len() == 0 {
+        return rec
+    }
+    var size_off : uint64 = pos_u64 + 124
+    var size_bytes : array<uint8> = _slice(buf, size_off, 11)
+    var size : int64 = _parse_octal(_bytes_to_string(size_bytes))
+    var mtime_off : uint64 = pos_u64 + 136
+    var mtime_bytes : array<uint8> = _slice(buf, mtime_off, 11)
+    var mtime : int64 = _parse_octal(_bytes_to_string(mtime_bytes))
+    var typeflag_off : uint64 = pos_u64 + 156
+    var typeflag_bytes : array<uint8> = _slice(buf, typeflag_off, 1)
+    var typeflag : string = _bytes_to_string(typeflag_bytes)
+    var data_offset : int64 = cast<int64>(pos) + 512
+
+    rec.name = name
+    rec.size = size
+    rec.mtime = mtime
+    rec.is_dir = typeflag == "5"
+    rec.data_offset = data_offset
+    return rec
+}
+
+/#
+Reads a tar archive.
+@since 1.0
+#/
+export class TarReader implements root.Closeable {
+    var _buf : array<uint8>
+    var _records : array<_TarRecord>
+
+    /# Builds an empty reader (use `open`/`from_bytes` to obtain a real one). #/
+    fn init() {
+        self._buf = []
+        self._records = []
+    }
+
+    fn _parse() var {
+        self._records = []
+        var pos : int32 = 0
+        var n : int32 = self._buf.len()
+        var going : bool = true
+        // the name a pax extended header gives the entry that follows it
+        var pax_name : string = ""
+        while going {
+            if pos + 512 > n {
+                going = false
+            } else {
+                var rec : _TarRecord = _parse_tar_entry(self._buf, pos)
+                var kind : uint8 = self._buf[pos + 156]
+                if rec.name.len() == 0 {
+                    going = false
+                } else if kind == 120 or kind == 103 {
+                    // a pax extended header (`x`, for the next entry) or a global one (`g`): no entry of its own
+                    if kind == 120 {
+                        pax_name = _pax_path(_slice(self._buf, cast<uint64>(rec.data_offset), cast<uint64>(rec.size)))
+                    }
+                    var header_blocks : int64 = (rec.size + 511) / 512
+                    pos = pos + cast<int32>(512 + header_blocks * 512)
+                } else {
+                    if pax_name.len() > 0 {
+                        rec.name = pax_name
+                        pax_name = ""
+                    }
+                    self._records.append(rec)
+                    var data_blocks : int64 = (rec.size + 511) / 512
+                    var advance : int64 = 512 + data_blocks * 512
+                    var advance32 : int32 = cast<int32>(advance)
+                    pos = pos + advance32
+                }
+            }
+        }
+    }
+
+    /#
+    Opens a tar archive from a file.
+    @param path  Path of the `.tar` archive.
+    @returns     The reader.
+    @throws CompressException  If the archive is missing or corrupt.
+    #/
+    static fn open(path : string) -> TarReader {
+        if not fs.exists(path) {
+            throw CompressException()
+        }
+        var data : array<uint8> = __compress_read_file(path)
+        var r : TarReader = TarReader()
+        r._buf = data
+        r._parse()
+        return r
+    }
+
+    /#
+    Opens a tar archive from an in-memory buffer.
+    @param data  The archive's bytes.
+    @returns     The reader.
+    @throws CompressException  If the archive is corrupt.
+    #/
+    static fn from_bytes(data : array<uint8>) -> TarReader {
+        var r : TarReader = TarReader()
+        r._buf = data
+        r._parse()
+        return r
+    }
+
+    /#
+    Lists the archive's entries.
+    @returns  The entries, in stream order.
+    #/
+    fn entries() -> array<struct ArchiveEntry> {
+        var out : array<struct ArchiveEntry> = []
+        var i : int32 = 0
+        var n : int32 = self._records.len()
+        while i < n {
+            var rec : _TarRecord = self._records[i]
+            var mtime_nanos : int64 = rec.mtime * 1_000_000_000
+            var e_modified : time.WallTime = time.WallTime.from_nanos(mtime_nanos, 0)
+            out.append({ name: rec.name, size: rec.size, is_dir: rec.is_dir, modified: e_modified })
+            i = i + 1
+        }
+        return out
+    }
+
+    /#
+    Reads an entry's content by name.
+    @param name  The entry's name.
+    @returns     The entry's bytes.
+    @throws CompressException  If the entry is missing.
+    #/
+    fn read(name : string) -> array<uint8> {
+        var i : int32 = 0
+        var n : int32 = self._records.len()
+        var idx : int32 = -1
+        while i < n {
+            var rec : _TarRecord = self._records[i]
+            if rec.name == name {
+                idx = i
+            }
+            i = i + 1
+        }
+        if idx < 0 {
+            throw CompressException()
+        }
+        var rec2 : _TarRecord = self._records[idx]
+        var offset_u64 : uint64 = cast<uint64>(rec2.data_offset)
+        var size_u64 : uint64 = cast<uint64>(rec2.size)
+        return _slice(self._buf, offset_u64, size_u64)
+    }
+
+    /# Closes the archive (no-op: nothing is held open). #/
+    fn close() {
+    }
+}
+
+/# The bytes of a tar header's field, up to its first NUL, as text: UTF-8, else Latin-1. #/
+fn _tar_field(header : array<uint8>, at : int32, width : int32) -> string {
+    var out : array<uint8> = []
+    var i : int32 = at
+    while i < at + width and header[i] != 0 {
+        out.append(header[i])
+        i = i + 1
+    }
+    return _name_text(out)
+}
+
+/# A tar header's octal field (spaces and NULs ignored). #/
+fn _tar_octal(header : array<uint8>, at : int32, width : int32) -> int64 {
+    var v : int64 = 0
+    var i : int32 = at
+    while i < at + width {
+        var b : uint8 = header[i]
+        if b >= 48 and b <= 55 {
+            v = v * 8 + cast<int64>(b - 48)
+        }
+        i = i + 1
+    }
+    return v
+}
+
+/#
+Reads a tar archive **as a stream**: one entry after the other, its content by pieces,
+never the archive held in memory; a `.tar.gz` decompressed as it is read, with a limit
+(spec section 8.2).
+@since 1.0
+#/
+export exclusive class TarStream implements root.Closeable {
+    var _open : bool
+    var _path : string
+    var _file : int64
+    var _gz : array<InflateReader>
+    var _buf : array<uint8>
+    var _at : int32
+    var _left : int64
+    var _pad : int64
+    var _ended : bool
+    var _entry : struct ArchiveEntry
+
+    /#
+    A stream over the open file `file` (use `open` or `open_gzip`).
+    @param path  The file's path, for the messages.
+    @param file  Its native handle, for a `.tar`; -1 for a `.tar.gz`.
+    @param gz    Its decompressing reader, for a `.tar.gz`; none for a `.tar`.
+    #/
+    fn init(path : string, file : int64, gz : array<InflateReader>) {
+        self._open = true
+        self._path = path
+        self._file = file
+        self._gz = gz
+        self._buf = []
+        self._at = 0
+        self._left = 0
+        self._pad = 0
+        self._ended = false
+        self._entry = { name: "", size: 0, is_dir: false, modified: time.WallTime.from_nanos(0, 0) }
+    }
+
+    /#
+    Opens a `.tar`.
+    @param path  The file.
+    @returns     The stream, before its first entry.
+    @throws CompressException  If the file cannot be opened.
+    #/
+    static fn open(path : string) -> TarStream {
+        var file : int64 = __compress_file_open(path, 0)
+        if file < 0 {
+            throw _compress_error("{path}: cannot be opened")
+        }
+        var none : array<InflateReader> = []
+        return TarStream(path, file, none)
+    }
+
+    /#
+    Opens a `.tar.gz`.
+    @param path   The file.
+    @param limit  The most bytes it may decompress to; `-1` for no limit.
+    @returns      The stream, before its first entry.
+    @throws CompressException  If the file cannot be opened.
+    #/
+    static fn open_gzip(path : string, limit : int64) -> TarStream {
+        var gz : array<InflateReader> = [InflateReader.open(path, Format.GZIP, limit)]
+        return TarStream(path, -1, gz)
+    }
+
+    fn _piece() var -> array<uint8> {
+        if self._gz.len() > 0 {
+            return self._gz[0].read_bytes(65_536)
+        }
+        return __compress_file_read_bytes(self._file, 65_536)
+    }
+
+    // At most `n` bytes, fewer only at the end of the stream.
+    fn _take(n : int32) var -> array<uint8> {
+        while self._buf.len() - self._at < n {
+            var more : array<uint8> = self._piece()
+            if more.len() == 0 {
+                break
+            }
+            if self._at > 0 {
+                self._buf = self._buf.slice(self._at, self._buf.len())
+                self._at = 0
+            }
+            self._buf.extend(more)
+        }
+        var end : int32 = self._at + n
+        if end > self._buf.len() {
+            end = self._buf.len()
+        }
+        var out : array<uint8> = self._buf.slice(self._at, end)
+        self._at = end
+        return out
+    }
+
+    fn _skip(n : int64) var {
+        var left : int64 = n
+        while left > 0 {
+            var step : int32 = 65_536
+            if left < 65_536 {
+                step = cast<int32>(left)
+            }
+            var got : array<uint8> = self._take(step)
+            if got.len() < step {
+                throw _compress_error("{self._path}: truncated tar archive")
+            }
+            left = left - cast<int64>(step)
+        }
+    }
+
+    /#
+    Moves to the next entry, skipping what is left of the current one.
+    @returns  `false` at the end of the archive.
+    @throws CompressException  If the archive is cut short or damaged, an entry is neither a file nor a directory, or the stream is closed.
+    #/
+    fn next() var -> bool {
+        self._check_open()
+        if self._ended {
+            return false
+        }
+        self._skip(self._left + self._pad)
+        self._left = 0
+        self._pad = 0
+        var header : array<uint8> = self._take(512)
+        if header.len() == 0 {
+            self._ended = true
+            return false
+        }
+        if header.len() < 512 {
+            throw _compress_error("{self._path}: truncated tar archive")
+        }
+        if header[0] == 0 {
+            self._ended = true
+            return false
+        }
+        var kind : uint8 = header[156]
+        // pax extended headers (`x`, for the next entry; `g`, global) before the entry
+        var pax_name : string = ""
+        while kind == 120 or kind == 103 {
+            var pax_size : int64 = _tar_octal(header, 124, 12)
+            if pax_size > 1_048_576 {
+                throw _compress_error("{self._path}: a pax extended header of {pax_size} bytes")
+            }
+            var pax : array<uint8> = self._take(cast<int32>(pax_size))
+            if cast<int64>(pax.len()) < pax_size {
+                throw _compress_error("{self._path}: truncated tar archive")
+            }
+            self._skip(((pax_size + 511) / 512) * 512 - pax_size)
+            if kind == 120 {
+                pax_name = _pax_path(pax)
+            }
+            header = self._take(512)
+            if header.len() < 512 or header[0] == 0 {
+                throw _compress_error("{self._path}: truncated tar archive")
+            }
+            kind = header[156]
+        }
+        var name : string = _tar_field(header, 0, 100)
+        var prefix : string = _tar_field(header, 345, 155)
+        if prefix.len() > 0 {
+            name = prefix + "/" + name
+        }
+        if pax_name.len() > 0 {
+            name = pax_name
+        }
+        if kind != 48 and kind != 0 and kind != 53 {
+            throw _compress_error("{self._path}: {name} is not a regular file or a directory")
+        }
+        var size : int64 = _tar_octal(header, 124, 12)
+        var mtime : int64 = _tar_octal(header, 136, 12)
+        var dir : bool = kind == 53
+        if dir {
+            size = 0
+        }
+        self._left = size
+        self._pad = ((size + 511) / 512) * 512 - size
+        self._entry = { name: name, size: size, is_dir: dir, modified: time.WallTime.from_nanos(mtime * 1_000_000_000, 0) }
+        return true
+    }
+
+    /# The current entry, after a `next` that returned `true`. @returns It. #/
+    fn entry() -> struct ArchiveEntry {
+        return self._entry
+    }
+
+    /#
+    At most `max` bytes of the current entry's content; an empty array at its end.
+    @param max  The most bytes to return.
+    @returns    The bytes.
+    @throws CompressException  If the archive is cut short, passes the limit, or the stream is closed.
+    #/
+    fn read_bytes(max : int32) var -> array<uint8> {
+        self._check_open()
+        var none : array<uint8> = []
+        if self._left <= 0 {
+            return none
+        }
+        var n : int32 = max
+        if cast<int64>(n) > self._left {
+            n = cast<int32>(self._left)
+        }
+        var got : array<uint8> = self._take(n)
+        if got.len() < n {
+            throw _compress_error("{self._path}: truncated tar archive")
+        }
+        self._left = self._left - cast<int64>(n)
+        return got
+    }
+
+    /# Closes the file and frees the decompressor. #/
+    fn close() var {
+        if not self._open {
+            return
+        }
+        self._open = false
+        if self._gz.len() > 0 {
+            self._gz[0].close()
+        }
+        if self._file > 0 {
+            __compress_file_close(self._file)
+            self._file = -1
+        }
+    }
+
+    // A stream closed, or emptied by `mov`, refuses to be read.
+    fn _check_open() {
+        if not self._open {
+            throw _compress_error("the tar stream is closed")
+        }
+    }
+}
+
+/#
+Writes a tar archive.
+@since 1.0
+#/
+export class TarWriter implements root.Closeable {
+    var _path : string
+    var _buf : encoding.binary.BinaryWriter
+    var _closed : bool
+
+    /# Builds an unset writer (use `create` to obtain a real one). #/
+    fn init() {
+        self._path = ""
+        self._closed = false
+    }
+
+    /#
+    Creates a tar archive on disk.
+    @param path  Path of the archive to create.
+    @returns     The writer.
+    #/
+    static fn create(path : string) -> TarWriter {
+        var w : TarWriter = TarWriter()
+        w._path = path
+        w._buf = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        return w
+    }
+
+    /#
+    Adds an entry from in-memory bytes.
+    @param name  The entry's name within the archive, in UTF-8. A name outside ASCII, or longer
+                 than the 100 bytes of the header's name field, is also written whole in a pax
+                 `path` record before the entry, which every tar reads; the name field keeps
+                 it cut on a character boundary, for a reader without pax.
+    @param data      The entry's content.
+    @param modified  The entry's modification time, in seconds since the Unix epoch (UTC);
+                     `-1`, the default, takes the current time. A fixed time makes the
+                     archive the same bytes at every build.
+    @throws CompressException  If the writer is already closed.
+    #/
+    fn add(name : string, data : array<uint8>, modified : int64 = -1) var {
+        if self._closed {
+            throw CompressException()
+        }
+        var secs : int64 = _modified_time(modified).epoch_nanos / 1_000_000_000
+        if _tar_needs_pax(name) {
+            // the whole name, in UTF-8, in a pax extended header the entry's own header follows
+            self._buf.put_bytes(_tar_entry(_tar_header("PaxHeader", 0, secs, "x"), _pax_record("path", name)))
+        }
+        self._buf.put_bytes(_tar_entry(_tar_header(name, 0, secs, "0"), data))
+    }
+
+    /#
+    Adds a file from disk as an entry.
+    @param name      The entry's name within the archive.
+    @param path      Path of the source file.
+    @param modified  The entry's modification time, as in `add`; `-1`, the default, takes
+                     the current time.
+    @throws CompressException  If the source file is missing/unreadable or
+                               the writer is already closed.
+    #/
+    fn add_file(name : string, path : string, modified : int64 = -1) var {
+        if not fs.exists(path) {
+            throw CompressException()
+        }
+        var data : array<uint8> = __compress_read_file(path)
+        self.add(name, data, modified)
+    }
+
+    /# Finalizes (writes the two terminating zero blocks) and closes the archive.
+    @throws CompressException  If the write to disk fails. #/
+    fn close() var {
+        if self._closed {
+            return
+        }
+        var z : int32 = 0
+        while z < 1024 {
+            self._buf.put_u8(0)
+            z = z + 1
+        }
+        var ok : bool = __compress_write_file(self._path, self._buf.bytes())
+        self._closed = true
+        if not ok {
+            throw CompressException()
+        }
+    }
+}

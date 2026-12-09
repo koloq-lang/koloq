@@ -1,0 +1,744 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+OAuth 2.1 on the side of a resource server (sub-module `net.oauth`): an HTTP
+service that accepts the access tokens an authorization server issues
+(Keycloak, Auth0, Entra ID, Google, an MCP client's issuer…). Explicit import:
+`import net.oauth`.
+
+- `TokenVerifier` checks the `Authorization: Bearer` header of a request: a JWT
+  access token against the issuer's keys (found through its metadata, RFC 8414,
+  and kept), or an opaque token through the issuer's introspection endpoint
+  (RFC 7662). It gives an `AccessGrant`: who, which client, which scopes.
+- `OAuthException` says why a request is refused, with the status and the
+  `error` code of RFC 6750; `challenge` writes its `WWW-Authenticate` header and
+  `error_response` the whole `net.http.Response`.
+- `protected_resource_metadata` writes the document of RFC 9728 that tells a
+  client which authorization servers the resource trusts.
+
+Rules the module keeps:
+- The issuer's metadata, keys and introspection endpoint are fetched over
+  HTTPS only, except on `localhost` and `127.0.0.1` (tests, development).
+- The issuer's keys are kept, and fetched again when a token names a key the
+  set does not have (a key rotation), at most once a minute: a token forged
+  with an unknown `kid` does not make the server hammer the issuer.
+- No token appears in a message, an exception or a header the module writes;
+  a resource server never forwards the token it received (the module has no
+  way to).
+
+The client side obtains tokens: `ServerMetadata.discover` reads an issuer's
+endpoints, `Client` signs a user in with the browser (authorization code with
+PKCE) or a device code, gets a token for the program itself (client
+credentials), renews and revokes it; `TokenSource` keeps an access token
+valid. The tokens are the caller's to keep (`Token.to_json`, `from_json`).
+@since 1.0
+#/
+module net.oauth
+
+import root
+import stdext
+import text
+import time
+import io
+import os
+import process
+import crypto
+import crypto.jwt
+import encoding.json
+import encoding.codecs
+import net
+import net.url
+import net.http
+
+// ---------------------------------------------------------------------------
+// The exception
+// ---------------------------------------------------------------------------
+
+/#
+A request refused, or an issuer that could not be used. `status` is the HTTP
+status to answer with and `error` the code of RFC 6750 §3.1 (`""` when the
+request had no credentials at all, as the RFC asks); the message says why,
+never with the token.
+@since 1.0
+#/
+export class OAuthException extends root.Exception {
+    /# The error code: `"invalid_request"`, `"invalid_token"`, `"insufficient_scope"`, `"temporarily_unavailable"`, or `""`. #/
+    var error : string
+    /# The HTTP status to answer with: 400, 401, 403 or 503. #/
+    var status : int32
+    /# The scopes missing, for `insufficient_scope`; else `""`. #/
+    var scope : string
+
+    /#
+    Builds the exception.
+    @param error    The error code.
+    @param status   The HTTP status.
+    @param message  Why, without the token.
+    #/
+    fn init(error : string, status : int32, message : string) {
+        super.init()
+        self.error = error
+        self.status = status
+        self.scope = ""
+        self.message = message
+    }
+}
+
+fn __invalid_token(message : string) -> OAuthException {
+    return OAuthException("invalid_token", 401, message)
+}
+
+fn __unavailable(message : string) -> OAuthException {
+    return OAuthException("temporarily_unavailable", 503, message)
+}
+
+// ---------------------------------------------------------------------------
+// What a verified token grants
+// ---------------------------------------------------------------------------
+
+/#
+What a verified access token grants: its subject, the client it was issued to,
+its scopes, and all its claims.
+@since 1.0
+#/
+export class AccessGrant {
+    private var _claims : encoding.json.JsonValue
+    private var _scopes : array<string>
+
+    /# Builds an empty grant. `TokenVerifier.verify` makes them. #/
+    fn init() {
+        self._claims = encoding.json.json_object()
+        self._scopes = []
+    }
+
+    // Sets what the verifier found.
+    fn __fill(claims : encoding.json.JsonValue, scopes : array<string>) var {
+        self._claims = claims
+        self._scopes = scopes
+    }
+
+    /#
+    The grant as JSON text, to hand to another actor or keep for the length of a
+    request: `from_json` reads it back.
+    @returns  The text.
+    @since 1.0
+    #/
+    fn to_json() -> string {
+        var doc : encoding.json.JsonValue = encoding.json.json_object()
+        doc.set("claims", self._claims)
+        doc.set("scope", encoding.json.json_string(self._scopes.join(" ")))
+        return encoding.json.stringify(doc)
+    }
+
+    /#
+    A grant written by `to_json`. It is what a verifier accepted: the text is
+    trusted, not checked again.
+    @param text  The JSON text.
+    @returns     The grant; an empty one if the text is not a grant.
+    @since 1.0
+    #/
+    static fn from_json(text : string) -> AccessGrant {
+        var grant : AccessGrant = AccessGrant()
+        try {
+            var doc : encoding.json.JsonValue = encoding.json.parse(text)
+            grant.__fill(doc["claims"], __split_scopes(__string_claim(doc, "scope")))
+        } catch (e : root.Exception) {
+            return AccessGrant()
+        }
+        return grant
+    }
+
+    /# The subject (`sub`): the user, or the client acting for itself; `""` if absent. @returns The subject. #/
+    fn subject() -> string {
+        return __string_claim(self._claims, "sub")
+    }
+
+    /# The client the token was issued to (`client_id`, else `azp`), or `""`. @returns The client. #/
+    fn client_id() -> string {
+        var id : string = __string_claim(self._claims, "client_id")
+        if id.len() == 0 {
+            id = __string_claim(self._claims, "azp")
+        }
+        return id
+    }
+
+    /# The issuer (`iss`). @returns The issuer. #/
+    fn issuer() -> string {
+        return __string_claim(self._claims, "iss")
+    }
+
+    /# The expiry, in seconds since the Unix epoch, or 0 when unknown. @returns The time. #/
+    fn expires_at() -> int64 {
+        if self._claims.has("exp") and self._claims["exp"].is_int() {
+            return self._claims["exp"].as_int()
+        }
+        return 0
+    }
+
+    /# The scopes granted. @returns The scopes. #/
+    fn scopes() -> array<string> {
+        return self._scopes
+    }
+
+    /#
+    Whether a scope is granted.
+    @param scope  The scope.
+    @returns      `true` if `scopes()` holds it.
+    #/
+    fn has_scope(scope : string) -> bool {
+        return self._scopes.contains(scope)
+    }
+
+    /# All the claims: a JWT's, or the introspection answer. @returns The JSON object. #/
+    fn claims() -> encoding.json.JsonValue {
+        return self._claims
+    }
+}
+
+fn __string_claim(claims : encoding.json.JsonValue, name : string) -> string {
+    if claims.has(name) and claims[name].is_string() {
+        return claims[name].as_string()
+    }
+    return ""
+}
+
+fn __split_scopes(text : string) -> array<string> {
+    var out : array<string> = []
+    var words : array<string> = text.split(" ")
+    var i : int32 = 0
+    while i < words.len() {
+        if words[i].len() > 0 {
+            out.append(words[i])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Fetching from the issuer
+// ---------------------------------------------------------------------------
+
+// Whether a URL may be fetched: HTTPS, or HTTP on the local machine.
+fn __check_url(text : string, what : string) -> net.url.Url {
+    var url : net.url.Url = net.url.Url()
+    try {
+        url = net.url.parse(text)
+    } catch (e : root.Exception) {
+        throw __unavailable("malformed " + what + " URL")
+    }
+    var scheme : string = url.scheme()
+    if scheme == "https" {
+        return url
+    }
+    var host : string = url.host()
+    if scheme == "http" and (host == "localhost" or host == "127.0.0.1") {
+        return url
+    }
+    throw __unavailable(what + " is not HTTPS")
+}
+
+fn __client() -> net.http.Client {
+    var client : net.http.Client = net.http.Client()
+    client.set_timeout(time.Duration.from_seconds(10))
+    return client
+}
+
+// A JSON object fetched with GET.
+fn __get_json(text : string, what : string) -> encoding.json.JsonValue {
+    var url : net.url.Url = __check_url(text, what)
+    var response : net.http.Response = net.http.Response(0)
+    try {
+        response = __client().get(url)
+    } catch (e : root.Exception) {
+        throw __unavailable("cannot reach the " + what)
+    }
+    return __json_answer(response, what)
+}
+
+fn __json_answer(response : net.http.Response, what : string) -> encoding.json.JsonValue {
+    if response.status() != 200 {
+        throw __unavailable("the " + what + " answered " + response.status().to_string())
+    }
+    var value : encoding.json.JsonValue = encoding.json.json_null()
+    try {
+        value = encoding.json.parse(response.text())
+    } catch (e : root.Exception) {
+        throw __unavailable("the " + what + " is not JSON")
+    }
+    if not value.is_object() {
+        throw __unavailable("the " + what + " is not a JSON object")
+    }
+    return value
+}
+
+// The metadata document of an issuer (RFC 8414 §3), else its OpenID Connect
+// discovery document; its `issuer` must be the one asked for. For an issuer
+// with a path the well-known name goes after the host first (RFC 8414 §5), then
+// after the path (OpenID Connect discovery).
+fn __discover(issuer : string) -> encoding.json.JsonValue {
+    var base : string = issuer
+    while base.ends_with("/") {
+        base = base.substring(0, base.len() - 1)
+    }
+    var url : net.url.Url = __check_url(base, "issuer")
+    var path : string = url.path()
+    var origin : string = base.substring(0, base.len() - path.len())
+    var tries : array<string> = [
+        origin + "/.well-known/oauth-authorization-server" + path,
+        origin + "/.well-known/openid-configuration" + path
+    ]
+    if path.len() > 0 {
+        tries.append(base + "/.well-known/openid-configuration")
+    }
+    var i : int32 = 0
+    while i < tries.len() {
+        try {
+            var meta : encoding.json.JsonValue = __get_json(tries[i], "issuer metadata")
+            if __string_claim(meta, "issuer") != issuer {
+                throw __unavailable("the issuer metadata names another issuer")
+            }
+            return meta
+        } catch (e : OAuthException) {
+            if i == tries.len() - 1 or e.message == "the issuer metadata names another issuer" {
+                throw e
+            }
+        }
+        i = i + 1
+    }
+    throw __unavailable("no issuer metadata")
+}
+
+// ---------------------------------------------------------------------------
+// The verifier
+// ---------------------------------------------------------------------------
+
+/#
+Checks the access tokens of one issuer, meant for one resource. A JWT is
+verified against the issuer's keys; an opaque token is asked to the issuer's
+introspection endpoint, when one is set.
+
+It keeps state (the issuer's keys, when they were fetched): a server whose
+handlers run concurrently keeps it in an actor, or makes one per handler.
+@since 1.0
+#/
+export class TokenVerifier {
+    private var _issuer : string
+    private var _audience : string
+    private var _jwks_uri : string
+    private var _keys : crypto.jwt.JwkSet
+    private var _fetched : bool
+    private var _fetched_at : int64
+    private var _fetches : int32
+    private var _algorithms : array<enum crypto.jwt.JwsAlgorithm>
+    private var _required : array<string>
+    private var _type : string
+    private var _introspection : string
+    private var _client_id : string
+    private var _client_secret : string
+    private var _now : int64
+
+    /#
+    A verifier for the tokens `issuer` issues for `audience`. The issuer's keys are
+    found through its metadata at the first token.
+    @param issuer    The issuer's identifier, an HTTPS URL (`iss` in its tokens).
+    @param audience  This resource's identifier (`aud` in its tokens).
+    @throws OAuthException  If either is empty.
+    #/
+    fn init(issuer : string, audience : string) {
+        if issuer.len() == 0 or audience.len() == 0 {
+            throw OAuthException("", 500, "a verifier needs an issuer and an audience")
+        }
+        self._issuer = issuer
+        self._audience = audience
+        self._jwks_uri = ""
+        self._keys = crypto.jwt.JwkSet()
+        self._fetched = false
+        self._fetched_at = 0
+        self._fetches = 0
+        self._algorithms = [crypto.jwt.JwsAlgorithm.RS256, crypto.jwt.JwsAlgorithm.RS384,
+            crypto.jwt.JwsAlgorithm.RS512, crypto.jwt.JwsAlgorithm.PS256,
+            crypto.jwt.JwsAlgorithm.PS384, crypto.jwt.JwsAlgorithm.PS512,
+            crypto.jwt.JwsAlgorithm.ES256, crypto.jwt.JwsAlgorithm.ES384,
+            crypto.jwt.JwsAlgorithm.ES512, crypto.jwt.JwsAlgorithm.EdDSA]
+        self._required = []
+        self._type = ""
+        self._introspection = ""
+        self._client_id = ""
+        self._client_secret = ""
+        self._now = 0
+    }
+
+    /#
+    Takes the issuer's keys from this URL instead of its metadata.
+    @param uri  The key set's URL (HTTPS).
+    #/
+    fn set_jwks_uri(uri : string) var {
+        self._jwks_uri = uri
+    }
+
+    /#
+    Takes these keys and never fetches any: for keys known in advance, and tests.
+    @param keys  The issuer's public keys.
+    #/
+    fn set_keys(keys : crypto.jwt.JwkSet) var {
+        self._keys = keys
+        self._fetched = true
+        self._fetched_at = 0
+        self._jwks_uri = "-"
+    }
+
+    /#
+    Accepts these algorithms only. By default every asymmetric one: RSA, RSA-PSS,
+    ECDSA and EdDSA, not HMAC.
+    @param algorithms  The accepted algorithms.
+    #/
+    fn set_algorithms(algorithms : array<enum crypto.jwt.JwsAlgorithm>) var {
+        self._algorithms = algorithms
+    }
+
+    /#
+    Requires a scope in every token; one missing gives `403 insufficient_scope`.
+    @param scope  The scope.
+    #/
+    fn require_scope(scope : string) var {
+        self._required.append(scope)
+    }
+
+    /#
+    Requires a JWT's `typ` header, such as `"at+jwt"` (RFC 9068).
+    @param typ  The type.
+    #/
+    fn require_type(typ : string) var {
+        self._type = typ
+    }
+
+    /#
+    Asks the issuer about the tokens that are not JWTs (RFC 7662), as this client.
+    @param endpoint       The introspection endpoint (HTTPS).
+    @param client_id      This resource's client identifier at the issuer.
+    @param client_secret  Its secret.
+    #/
+    fn use_introspection(endpoint : string, client_id : string, client_secret : string) var {
+        self._introspection = endpoint
+        self._client_id = client_id
+        self._client_secret = client_secret
+    }
+
+    /#
+    Checks the times against a fixed instant instead of the clock, the minute
+    between two fetches of the keys included: for tests.
+    @param unix_seconds  The instant, in seconds since the Unix epoch; 0 uses the clock.
+    #/
+    fn set_time(unix_seconds : int64) var {
+        self._now = unix_seconds
+    }
+
+    /# How many times the issuer's keys were fetched. @returns The count. #/
+    fn key_fetches() -> int32 {
+        return self._fetches
+    }
+
+    fn __now() -> int64 {
+        if self._now != 0 {
+            return self._now
+        }
+        return time.now().since_epoch().as_nanos() / 1_000_000_000
+    }
+
+    // Fetches the issuer's keys (and its metadata the first time).
+    fn __fetch_keys() var {
+        if self._jwks_uri.len() == 0 {
+            var meta : encoding.json.JsonValue = __discover(self._issuer)
+            self._jwks_uri = __string_claim(meta, "jwks_uri")
+            if self._jwks_uri.len() == 0 {
+                throw __unavailable("the issuer publishes no keys")
+            }
+        }
+        var set : encoding.json.JsonValue = __get_json(self._jwks_uri, "issuer key set")
+        try {
+            self._keys = crypto.jwt.JwkSet.from_json(set)
+        } catch (e : crypto.jwt.JwtException) {
+            throw __unavailable("the issuer key set is malformed")
+        }
+        self._fetched = true
+        self._fetched_at = self.__now()
+        self._fetches = self._fetches + 1
+    }
+
+    /#
+    Checks a request's `Authorization` header.
+    @param authorization  The header's value (`""` when the request has none).
+    @returns              What the token grants.
+    @throws OAuthException  401 with no error code without a header; 400
+                            `invalid_request` for a header that is not `Bearer`;
+                            401 `invalid_token` for a token refused; 403
+                            `insufficient_scope` for a scope missing; 503 when
+                            the issuer cannot be reached.
+    #/
+    fn verify(authorization : string) var -> AccessGrant {
+        if authorization.len() == 0 {
+            var e : OAuthException = OAuthException("", 401, "no access token")
+            e.scope = self._required.join(" ")
+            throw e
+        }
+        var parts : array<string> = authorization.split(" ")
+        if parts.len() != 2 or parts[0].lower() != "bearer" or parts[1].len() == 0 {
+            throw OAuthException("invalid_request", 400, "the Authorization header is not a Bearer token")
+        }
+        return self.verify_token(parts[1])
+    }
+
+    /#
+    Checks an access token taken from the request by other means.
+    @param token  The token.
+    @returns      What it grants.
+    @throws OAuthException  As `verify`.
+    #/
+    fn verify_token(token : string) var -> AccessGrant {
+        var grant : AccessGrant = AccessGrant()
+        if __is_jwt(token) {
+            grant = self.__verify_jwt(token, __jwt_kid_value(token))
+        } else if self._introspection.len() > 0 {
+            grant = self.__introspect(token)
+        } else {
+            throw __invalid_token("the token is not a JWT")
+        }
+        var missing : array<string> = []
+        var i : int32 = 0
+        while i < self._required.len() {
+            if not grant.has_scope(self._required[i]) {
+                missing.append(self._required[i])
+            }
+            i = i + 1
+        }
+        if missing.len() > 0 {
+            var e : OAuthException = OAuthException("insufficient_scope", 403, "a scope is missing")
+            e.scope = missing.join(" ")
+            throw e
+        }
+        return grant
+    }
+
+    fn __rules() -> crypto.jwt.JwtRules {
+        var rules : crypto.jwt.JwtRules = crypto.jwt.JwtRules(self._issuer, self._audience, self._algorithms)
+        rules.set_time(self.__now())
+        if self._type.len() > 0 {
+            rules.require_type(self._type)
+        }
+        return rules
+    }
+
+    fn __verify_jwt(token : string, kid : string) var -> AccessGrant {
+        if not self._fetched {
+            self.__fetch_keys()
+        }
+        var known : bool = kid.len() == 0 or self._keys.find(kid).len() > 0
+        if not known and self._jwks_uri != "-" and self.__now() - self._fetched_at >= 60 {
+            self.__fetch_keys()
+        }
+        var jwt : crypto.jwt.Jwt = crypto.jwt.Jwt()
+        try {
+            jwt = crypto.jwt.decode_and_verify(token, self._keys, self.__rules())
+        } catch (e : crypto.jwt.JwtException) {
+            throw __invalid_token(e.message)
+        }
+        var grant : AccessGrant = AccessGrant()
+        grant.__fill(jwt.claims(), jwt.scopes())
+        return grant
+    }
+
+    // RFC 7662: POST token=… with this client's credentials; `active` must be true.
+    fn __introspect(token : string) -> AccessGrant {
+        var url : net.url.Url = __check_url(self._introspection, "introspection endpoint")
+        var form : map<string, string> = {}
+        form["token"] = token
+        form["token_type_hint"] = "access_token"
+        var request : net.http.Request = net.http.Request(net.http.Method.POST, url)
+        request.set_body(net.url.encode_form(form).bytes())
+        request.headers().set("Content-Type", "application/x-www-form-urlencoded")
+        request.headers().set("Accept", "application/json")
+        var credentials : string = net.url.encode_component(self._client_id) + ":" +
+            net.url.encode_component(self._client_secret)
+        request.headers().set("Authorization", "Basic " + encoding.codecs.base64_encode(credentials.bytes()))
+        var response : net.http.Response = net.http.Response(0)
+        try {
+            response = __client().send(request)
+        } catch (e : root.Exception) {
+            throw __unavailable("cannot reach the introspection endpoint")
+        }
+        var answer : encoding.json.JsonValue = __json_answer(response, "introspection endpoint")
+        if not answer.has("active") or not answer["active"].is_bool() or not answer["active"].as_bool() {
+            throw __invalid_token("the token is not active")
+        }
+        var now : int64 = self.__now()
+        if answer.has("exp") and answer["exp"].is_int() and now > answer["exp"].as_int() + 60 {
+            throw __invalid_token("the token has expired")
+        }
+        if answer.has("iss") and __string_claim(answer, "iss") != self._issuer {
+            throw __invalid_token("unexpected issuer")
+        }
+        if answer.has("aud") and not __audience_holds(answer["aud"], self._audience) {
+            throw __invalid_token("unexpected audience")
+        }
+        var grant : AccessGrant = AccessGrant()
+        grant.__fill(answer, __split_scopes(__string_claim(answer, "scope")))
+        return grant
+    }
+}
+
+fn __audience_holds(aud : encoding.json.JsonValue, audience : string) -> bool {
+    if aud.is_string() {
+        return aud.as_string() == audience
+    }
+    if aud.is_array() {
+        var i : int32 = 0
+        while i < aud.len() {
+            if aud[i].is_string() and aud[i].as_string() == audience {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+// Whether a token has the form of a JWT: three parts, a JSON header with `alg`.
+fn __is_jwt(token : string) -> bool {
+    var parts : array<string> = token.split(".")
+    if parts.len() != 3 {
+        return false
+    }
+    try {
+        var header : encoding.json.JsonValue = encoding.json.parse(encoding.codecs.base64_decode_url(parts[0]).from_utf8())
+        return header.is_object() and header.has("alg")
+    } catch (e : root.Exception) {
+        return false
+    }
+}
+
+// The `kid` of a JWT's header, or "".
+fn __jwt_kid_value(token : string) -> string {
+    var parts : array<string> = token.split(".")
+    try {
+        var header : encoding.json.JsonValue = encoding.json.parse(encoding.codecs.base64_decode_url(parts[0]).from_utf8())
+        return __string_claim(header, "kid")
+    } catch (e : root.Exception) {
+        return ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Answers and metadata
+// ---------------------------------------------------------------------------
+
+// A quoted parameter value; RFC 6750 §3 allows neither `"` nor `\` in one, so they are left out.
+fn __quoted(value : string) -> string {
+    return "\"" + value.replace("\\", "").replace("\"", "") + "\""
+}
+
+/#
+The `WWW-Authenticate` header of a refusal (RFC 6750 §3, RFC 9728 §5.1).
+@param e             The refusal.
+@param metadata_url  This resource's metadata URL (see `metadata_url`), or `""`.
+@returns             The header's value, such as
+                     `Bearer resource_metadata="…", error="invalid_token", error_description="…"`.
+@since 1.0
+#/
+export fn challenge(e : OAuthException, metadata_url : string) -> string {
+    var params : array<string> = []
+    if metadata_url.len() > 0 {
+        params.append("resource_metadata=" + __quoted(metadata_url))
+    }
+    if e.error.len() > 0 and e.error != "temporarily_unavailable" {
+        params.append("error=" + __quoted(e.error))
+        params.append("error_description=" + __quoted(e.message))
+    }
+    if e.scope.len() > 0 {
+        params.append("scope=" + __quoted(e.scope))
+    }
+    if params.len() == 0 {
+        return "Bearer"
+    }
+    return "Bearer " + params.join(", ")
+}
+
+/#
+The answer to a refused request: its status, its `WWW-Authenticate` header and
+a short JSON body (`{"error": …}`).
+@param e             The refusal.
+@param metadata_url  This resource's metadata URL, or `""`.
+@returns             The response.
+@since 1.0
+#/
+export fn error_response(e : OAuthException, metadata_url : string) -> net.http.Response {
+    var response : net.http.Response = net.http.Response(e.status)
+    if e.status == 401 or e.status == 403 {
+        response.headers().set("WWW-Authenticate", challenge(e, metadata_url))
+    }
+    var body : encoding.json.JsonValue = encoding.json.json_object()
+    var code : string = e.error
+    if code.len() == 0 {
+        code = "unauthorized"
+    }
+    body.set("error", encoding.json.json_string(code))
+    response.headers().set("Content-Type", "application/json")
+    response.set_body(encoding.json.stringify(body).bytes())
+    return response
+}
+
+/#
+Where a resource publishes its metadata (RFC 9728 §3.1): the well-known path
+inserted between the host and the resource's path.
+@param resource  The resource's identifier, such as `"https://api.example.com/mcp"`.
+@returns         The metadata URL, such as
+                 `"https://api.example.com/.well-known/oauth-protected-resource/mcp"`.
+@since 1.0
+#/
+export fn metadata_url(resource : string) -> string {
+    var base : string = resource
+    while base.ends_with("/") {
+        base = base.substring(0, base.len() - 1)
+    }
+    var path : string = ""
+    try {
+        path = net.url.parse(base).path()
+    } catch (e : root.Exception) {
+        path = ""
+    }
+    var origin : string = base.substring(0, base.len() - path.len())
+    return origin + "/.well-known/oauth-protected-resource" + path
+}
+
+/#
+The metadata document of a protected resource (RFC 9728 §2), to serve at
+`metadata_url(resource)`.
+@param resource               The resource's identifier.
+@param authorization_servers  The issuers whose tokens it accepts.
+@param scopes                 The scopes it understands.
+@returns                      The JSON document.
+@since 1.0
+#/
+export fn protected_resource_metadata(resource : string, authorization_servers : array<string>,
+                                      scopes : array<string>) -> string {
+    var doc : encoding.json.JsonValue = encoding.json.json_object()
+    doc.set("resource", encoding.json.json_string(resource))
+    var servers : encoding.json.JsonValue = encoding.json.json_array()
+    var i : int32 = 0
+    while i < authorization_servers.len() {
+        servers.push(encoding.json.json_string(authorization_servers[i]))
+        i = i + 1
+    }
+    doc.set("authorization_servers", servers)
+    var supported : encoding.json.JsonValue = encoding.json.json_array()
+    i = 0
+    while i < scopes.len() {
+        supported.push(encoding.json.json_string(scopes[i]))
+        i = i + 1
+    }
+    doc.set("scopes_supported", supported)
+    var methods : encoding.json.JsonValue = encoding.json.json_array()
+    methods.push(encoding.json.json_string("header"))
+    doc.set("bearer_methods_supported", methods)
+    return encoding.json.stringify(doc)
+}

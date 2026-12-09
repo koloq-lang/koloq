@@ -1,0 +1,96 @@
+/*
+`array<struct,0>[i].field` (chained field access after indexing into an array
+of structs/tuples) used to crash the VM with an uncatchable "Invalid memory
+access" - for BOTH reads and writes, regardless of whether the array was
+constructed locally or returned by value from a function (the original,
+narrower symptom this was first noticed under).
+
+Root cause: ARRAY_GET copies a struct/tuple element's raw bytes into a
+register (structs/tuples are value types - see MemoryHelper.read_user_data),
+leaving nothing to chain a further field access from. The compiled field
+access (`mov [Rx+offset], ...`) then treated those bytes as if they were a
+pointer to dereference. Memory.decode_address only ever accepted a register
+as a valid dereference base when it held a genuine address (or a class
+reference, which IS an address) - never a register holding an inline
+struct/tuple value.
+
+Fixed with a new opcode, ARRAY_ITEM_ADDR_REG_REG_REG, that computes the
+element's real ADDRESS (not its value) and tags it as a genuine
+pointer<ElementType> - reusing (after widening it to also cover heap
+addresses for struct/tuple pointees, which are never polymorphic so the
+static pointee type is always safe to trust) the SAME typed-pointer
+resolution path Memory.decode_address already had for `pointer<T>` locals.
+Wired into codegen (data_op.py) for `arr[i].field` on a struct/tuple element,
+both read and write - write no longer needs the old get/mutate-through-a-
+bogus-pointer/put-back dance, since it now writes directly into the array's
+own backing memory.
+*/
+
+program test_98_array_of_struct_field_access
+
+import io
+
+struct Point {
+    x : int32,
+    y : int32
+}
+
+struct Inner {
+    v : int32
+}
+
+struct Outer {
+    inner : struct Inner,
+    tag : int32
+}
+
+fn make_points() -> array<struct Point, 0> {
+    var p1 : struct Point = { x: 1, y: 2 }
+    var p2 : struct Point = { x: 3, y: 4 }
+    var p3 : struct Point = { x: 5, y: 6 }
+    var arr : array<struct Point, 0> = [p1, p2, p3]
+    return arr
+}
+
+fn main() {
+    // Local construction, chained read.
+    var p1 : struct Point = { x: 1, y: 2 }
+    var p2 : struct Point = { x: 3, y: 4 }
+    var arr : array<struct Point, 0> = [p1, p2]
+    io.println("local_read={arr[0].x} {arr[1].y}")
+
+    // Chained write, then read back - and a NEIGHBOURING element must be
+    // untouched (the old broken read-modify-write pattern risked corrupting
+    // more than the target slot).
+    arr[0].x = 99
+    io.println("after_write={arr[0].x} neighbour={arr[1].x}")
+
+    // Array returned BY VALUE from a function (the originally-reported
+    // trigger): chained read on the caller's copy.
+    var back : array<struct Point, 0> = make_points()
+    io.println("from_fn={back[0].x} {back[2].y}")
+
+    // Two-level nesting: array[i].inner.v (an intermediate struct field,
+    // itself followed by a leaf field) - and the SIBLING field (tag) must
+    // stay untouched by both the read and a subsequent nested write.
+    var o1 : struct Outer = { inner: { v: 10 }, tag: 1 }
+    var o2 : struct Outer = { inner: { v: 20 }, tag: 2 }
+    var oarr : array<struct Outer, 0> = [o1, o2]
+    io.println("nested_read={oarr[1].inner.v}")
+    oarr[0].inner.v = 999
+    io.println("nested_write={oarr[0].inner.v} sibling_intact={oarr[0].tag}")
+
+    // Plain extraction (no chaining) still takes the ARRAY_GET value path,
+    // not the new address path - must still work.
+    var extracted : struct Point = arr[1]
+    io.println("plain_extract={extracted.x} {extracted.y}")
+
+    // array<tuple,0>[i][idx] (bracket, not dot, tuple element access) - the
+    // same value-vs-address distinction applies to tuple elements.
+    var t1 : tuple<int32, string> = (7, "a")
+    var t2 : tuple<int32, string> = (8, "b")
+    var tarr : array<tuple<int32, string>, 0> = [t1, t2]
+    io.println("tuple_read={tarr[0][0]} {tarr[0][1]}")
+    tarr[1][0] = 42
+    io.println("tuple_write={tarr[1][0]}")
+}

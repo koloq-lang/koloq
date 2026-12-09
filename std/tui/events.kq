@@ -1,0 +1,363 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module tui
+
+/#
+Terminal User Interface (TUI) and Window Management framework.
+Provides zero-flicker double-buffered differential rendering,
+constraint-based layouts, rich interactive widgets, and a classic text-mode
+MDI desktop with overlapping draggable windows, menus, and drop shadows.
+@since 1.0
+#/
+
+#require(library="base.kqs")
+#require(library="stdext.kqs")
+#require(library="term.kqs")
+#require(library="io.kqs")
+#require(library="text.kqs")
+#require(library="collections.kqs")
+#require(library="time.kqs")
+#require(library="math.kqs")
+
+import root
+import stdext
+import term
+import io
+import text
+import collections
+import time
+import math
+
+// ===========================================================================
+// Event Base & Input Events
+// ===========================================================================
+
+/#
+Event category discriminant.
+@since 1.0
+#/
+export enum EventType {
+    KEY,
+    MOUSE,
+    RESIZE,
+    TICK
+}
+
+/#
+Mouse button identifier.
+@since 1.0
+#/
+export enum MouseButton {
+    LEFT,
+    RIGHT,
+    MIDDLE,
+    NONE
+}
+
+/#
+Mouse action category captured by SGR mouse tracking.
+@since 1.0
+#/
+export enum MouseAction {
+    PRESS,
+    RELEASE,
+    DRAG,
+    MOVE,
+    SCROLL_UP,
+    SCROLL_DOWN
+}
+
+/#
+Unified event structure dispatched through the TUI component tree.
+@since 1.0
+#/
+export class Event {
+    var event_type : enum EventType
+
+    // Key event payload
+    var key : enum term.Key
+    var ch : char
+    var ctrl : bool
+    var alt : bool
+
+    // Mouse event payload
+    var mouse_action : enum MouseAction
+    var mouse_button : enum MouseButton
+    var mouse_x : int32
+    var mouse_y : int32
+
+    // Resize event payload
+    var resize_width : int32
+    var resize_height : int32
+
+    // Tick event payload
+    var tick_delta_ms : int64
+
+    fn init() var {
+        self.event_type = EventType.TICK
+        self.key = term.Key.UNKNOWN
+        self.ch = ' '
+        self.ctrl = false
+        self.alt = false
+        self.mouse_action = MouseAction.MOVE
+        self.mouse_button = MouseButton.NONE
+        self.mouse_x = 0
+        self.mouse_y = 0
+        self.resize_width = 0
+        self.resize_height = 0
+        self.tick_delta_ms = 0
+    }
+
+    static fn key_event(key : enum term.Key, ch : char, ctrl : bool, alt : bool) -> Event {
+        var ev : Event = Event()
+        ev.event_type = EventType.KEY
+        ev.key = key
+        ev.ch = ch
+        ev.ctrl = ctrl
+        ev.alt = alt
+        return ev
+    }
+
+    static fn mouse_event(action : enum MouseAction, button : enum MouseButton, x : int32, y : int32) -> Event {
+        var ev : Event = Event()
+        ev.event_type = EventType.MOUSE
+        ev.mouse_action = action
+        ev.mouse_button = button
+        ev.mouse_x = x
+        ev.mouse_y = y
+        return ev
+    }
+
+    static fn tick_event(delta_ms : int64) -> Event {
+        var ev : Event = Event()
+        ev.event_type = EventType.TICK
+        ev.tick_delta_ms = delta_ms
+        return ev
+    }
+
+    static fn resize_event(w : int32, h : int32) -> Event {
+        var ev : Event = Event()
+        ev.event_type = EventType.RESIZE
+        ev.resize_width = w
+        ev.resize_height = h
+        return ev
+    }
+
+    static fn is_sgr_mouse(raw : string) -> bool {
+        var c_esc : char = '\e'
+        return raw.len() >= 6 and raw[0] == c_esc and raw[1] == '[' and raw[2] == '<' and (raw.ends_with("M") or raw.ends_with("m"))
+    }
+
+    static fn _parse_int(s : string) -> int32 {
+        var v : int32 = 0
+        var i : int32 = 0
+        while i < s.len() {
+            var c : char = s[i]
+            var code : int32 = cast<int32>(c)
+            if code >= 48 and code <= 57 {
+                v = v * 10 + (code - 48)
+            }
+            i = i + 1
+        }
+        return v
+    }
+
+    static fn parse_sgr_mouse(raw : string) -> Event {
+        if not Event.is_sgr_mouse(raw) {
+            return Event()
+        }
+
+        var is_release : bool = raw.ends_with("m")
+        var is_press_or_drag : bool = raw.ends_with("M")
+        if (not is_release) and (not is_press_or_drag) {
+            return Event()
+        }
+
+        var body : string = raw.substring(3, raw.len() - 1)
+        var parts : array<string> = body.split(";")
+        if parts.len() != 3 {
+            return Event()
+        }
+
+        var b : int32 = Event._parse_int(parts[0])
+        var x : int32 = Event._parse_int(parts[1]) - 1
+        var y : int32 = Event._parse_int(parts[2]) - 1
+
+        var action : enum MouseAction = MouseAction.PRESS
+        var btn : enum MouseButton = MouseButton.LEFT
+
+        if (b & 64) != 0 {
+            if (b & 1) != 0 {
+                action = MouseAction.SCROLL_DOWN
+            } else {
+                action = MouseAction.SCROLL_UP
+            }
+            btn = MouseButton.NONE
+        } else if (b & 32) != 0 {
+            action = MouseAction.DRAG
+            var low : int32 = b & 3
+            if low == 0 { btn = MouseButton.LEFT }
+            else if low == 1 { btn = MouseButton.MIDDLE }
+            else if low == 2 { btn = MouseButton.RIGHT }
+            else { btn = MouseButton.NONE }
+        } else {
+            if is_release {
+                action = MouseAction.RELEASE
+            } else {
+                action = MouseAction.PRESS
+            }
+            var low : int32 = b & 3
+            if low == 0 { btn = MouseButton.LEFT }
+            else if low == 1 { btn = MouseButton.MIDDLE }
+            else if low == 2 { btn = MouseButton.RIGHT }
+            else { btn = MouseButton.NONE }
+        }
+
+        return Event.mouse_event(action, btn, x, y)
+    }
+
+    static fn from_term_event(kev : term.KeyEvent) -> Event {
+        if kev.key == term.Key.MOUSE or Event.is_sgr_mouse(kev.text) {
+            return Event.parse_sgr_mouse(kev.text)
+        }
+        return Event.key_event(kev.key, kev.ch, kev.ctrl, kev.alt)
+    }
+}
+
+// Convenience subclasses for typing/spec compatibility
+export class TuiKeyEvent extends Event {
+    fn init(key : enum term.Key, ch : char, ctrl : bool, alt : bool) var {
+        super.init()
+        self.event_type = EventType.KEY
+        self.key = key
+        self.ch = ch
+        self.ctrl = ctrl
+        self.alt = alt
+    }
+}
+
+export class TuiMouseEvent extends Event {
+    fn init(action : enum MouseAction, button : enum MouseButton, x : int32, y : int32) var {
+        super.init()
+        self.event_type = EventType.MOUSE
+        self.mouse_action = action
+        self.mouse_button = button
+        self.mouse_x = x
+        self.mouse_y = y
+    }
+}
+
+export class TuiResizeEvent extends Event {
+    fn init(w : int32, h : int32) var {
+        super.init()
+        self.event_type = EventType.RESIZE
+        self.resize_width = w
+        self.resize_height = h
+    }
+}
+
+export class TuiTickEvent extends Event {
+    fn init(delta : int64) var {
+        super.init()
+        self.event_type = EventType.TICK
+        self.tick_delta_ms = delta
+    }
+}
+
+// ===========================================================================
+// Focus Manager
+// ===========================================================================
+
+/#
+Focus coordinator tracking the active focusable widget chain and handling Tab/Shift-Tab navigation.
+@since 1.0
+#/
+export class FocusManager {
+    var focusables : array<Widget>
+    var current_index : int32
+
+    fn init() var {
+        self.focusables = []
+        self.current_index = -1
+    }
+
+    fn register(var w : Widget) var {
+        if w.can_focus {
+            var item : Widget = w
+            if item.id == 0 {
+                item.id = self.focusables.len() + 1
+            }
+            if self.current_index == -1 {
+                self.current_index = 0
+                item.is_focused = true
+            }
+            self.focusables.append(item)
+        }
+    }
+
+    fn clear() var {
+        self.focusables = []
+        self.current_index = -1
+    }
+
+    fn has_current() -> bool {
+        return self.current_index >= 0 and self.current_index < self.focusables.len()
+    }
+
+    fn current() -> Widget {
+        if self.has_current() {
+            return self.focusables[self.current_index]
+        }
+        return Widget()
+    }
+
+    fn focus_next() var {
+        if self.focusables.is_empty() { return }
+        if self.has_current() {
+            var old_w : Widget = self.current()
+            old_w.is_focused = false
+            old_w.is_dirty = true
+        }
+
+        self.current_index = (self.current_index + 1) % self.focusables.len()
+        var new_w : Widget = self.current()
+        new_w.is_focused = true
+        new_w.is_dirty = true
+    }
+
+    fn focus_previous() var {
+        if self.focusables.is_empty() { return }
+        if self.has_current() {
+            var old_w : Widget = self.current()
+            old_w.is_focused = false
+            old_w.is_dirty = true
+        }
+
+        self.current_index = self.current_index - 1
+        if self.current_index < 0 {
+            self.current_index = self.focusables.len() - 1
+        }
+        var new_w : Widget = self.current()
+        new_w.is_focused = true
+        new_w.is_dirty = true
+    }
+
+    fn set_focus(target : Widget) var {
+        var idx : int32 = 0
+        while idx < self.focusables.len() {
+            if self.focusables[idx].id == target.id {
+                if self.has_current() {
+                    var old_w : Widget = self.current()
+                    old_w.is_focused = false
+                    old_w.is_dirty = true
+                }
+                self.current_index = idx
+                var cur_w : Widget = self.current()
+                cur_w.is_focused = true
+                cur_w.is_dirty = true
+                return
+            }
+            idx = idx + 1
+        }
+    }
+}

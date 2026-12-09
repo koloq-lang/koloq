@@ -1,0 +1,1233 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The NXA parser: tokens to a `Program`.
+
+The grammar is NXA's (`doc/asm` describes the language and its
+instructions), with its section rules:
+
+```
+file      := ( export | mark | extern | package | ".type" types | ".data" data | ".bss" bss
+             | ".text" text )*
+export    := ".export" [ "required" ] ident [ "@" ident ] [ "=" fingerprint ]
+mark      := ( ".constant" | ".frozen" ) ident  -- a global's flags (rtti.md 6)
+package   := ".package" word word
+extern    := ".extern" [ "native" ] ident ( "fn" | "data" | "type" [ kind ] | "label" )
+             [ "from" word [ word word ] [ "optional" ] [ "=" fp ] { "," word "=" fp } ]
+             -- a word: up to a blank, a `;`, a `=` or a `,`; fp: `0x` and 16 hexadecimal
+             -- digits (compat.md 5)
+types     := ( ident ":" type_spec | "forward" ident ":" ( "struct" | [ "actor" ] ( "class" | "interface" ) ) )*
+data      := ( ident ":" type value )*          -- ends at .text, .bss
+bss       := ( ident ":" type )*                -- ends at .text, .data
+text      := ( label | instruction | function )*   -- ends at .data, .bss
+function  := ".fn" ident [ "@" ident ] "(" [ param ( "," param )* ] ")"
+             [ "->" type ] [ ".local" ( ident ":" type )* ] ".text" body ".end"
+block     := ".block" ident [ ".local" ( ident ":" type )* ] ".text" body ".end"
+body      := ( label | instruction | block )*
+label     := ident ":"
+instruction := ident [ operand ( "," operand )* ]
+operand   := register | type_name | ident [ "@" ident ]
+             | [ "(" modifier ")" ] ( "[" part ( ( "+" | "-" ) part )* "]"
+                                    | [ "+" | "-" ] literal )
+modifier  := primitive | type_name   (a declared type: before "[" only)
+```
+
+A `.type` section ends at `.text`, `.data` or `.bss`. One statement per line:
+anything left on a line after a statement is an error. After an error the
+parser skips to the end of the line (or, inside braces, keeps looking for the
+closing brace) and carries on, so that one mistake yields one diagnostic.
+
+Where input would assemble but means nothing (a `.fn` without its
+`.end`, a sign before a name) this parser reports it.
+
+@since 1.0
+#/
+module kqtc.asm.parser
+
+import convert
+import kqtc.diag.span
+import kqtc.diag.diagnostic
+import kqtc.diag.suggest
+import kqtc.asm.errors
+import kqtc.asm.lexer
+import kqtc.asm.ast
+import kqtc.format.compat
+import kqtc.format.rtti
+
+/# Thrown to abandon the current statement; caught where the parser resynchronises. #/
+class SyntaxBail extends Exception {
+    fn init() var {
+        super.init()
+        self.message = "syntax error"
+    }
+}
+
+/# The primitive type names, with their VM type ids. #/
+export fn primitive_id(name : string) -> int32 {
+    match (name) {
+        "int8": return 0
+        "int16": return 1
+        "int32": return 2
+        "int64": return 3
+        "uint8": return 4
+        "uint16": return 5
+        "uint32": return 6
+        "uint64": return 7
+        "float32": return 8
+        "float64": return 9
+        "bool": return 10
+        "char": return 11
+        "string": return 12
+        "ptr": return 15
+        "wchar": return 16
+        "actor": return 17                 // an actor reference (`Actor`), alone; `actor class` defines one
+        "future": return 18                // a future of any result, alone; `future<T>` names its result
+        _: return -1
+    }
+}
+
+/# The slot of a temporary `r<k>` (`r0`..`r255`, lowercase, no leading zero), or -1. #/
+export fn slot_number(name : string) -> int32 {
+    if name.len() < 2 or name.len() > 4 or name[0] != 'r' {
+        return -1
+    }
+    var digits : string = name.substring(1, name.len())
+    var i : int32 = 0
+    while i < digits.len() {
+        if not digits[i].is_digit() {
+            return -1
+        }
+        i = i + 1
+    }
+    if digits.len() > 1 and digits[0] == '0' {
+        return -1
+    }
+    var v : int32 = digits.parse_int32()
+    if v <= 255 {
+        return v
+    }
+    return -1
+}
+
+export partial class Parser {
+    var tree : kqtc.asm.ast.Program
+    var _tokens : array<kqtc.asm.lexer.Token>
+    var _pos : int32
+    var _bag : kqtc.diag.diagnostic.DiagnosticBag
+    var _file : string
+    var _known : map<string, bool>
+    var _modifier_ref : int32
+
+    fn init(file : string, tokens : array<kqtc.asm.lexer.Token>, bag : kqtc.diag.diagnostic.DiagnosticBag) var {
+        self.tree = kqtc.asm.ast.Program(file)
+        self._tokens = tokens
+        self._pos = 0
+        self._bag = bag
+        self._file = file
+        self._known = {}
+        self._modifier_ref = -1
+        var names : array<string> = kqtc.asm.lexer.directives()
+        var i : int32 = 0
+        while i < names.len() {
+            self._known[names[i]] = true
+            i = i + 1
+        }
+    }
+
+    /# An unknown directive (the lexer has reported it). #/
+    fn _unknown_directive(t : kqtc.asm.lexer.Token) -> bool {
+        return t.kind == kqtc.asm.lexer.TokenKind.DIRECTIVE and not self._known.contains(t.text)
+    }
+
+    /# A directive that opens a top-level section or declaration. #/
+    fn _section_start(t : kqtc.asm.lexer.Token) -> bool {
+        return t.is_directive("text") or t.is_directive("data") or t.is_directive("bss") or t.is_directive("type") or t.is_directive("export") or t.is_directive("extern") or t.is_directive("package") or t.is_directive("constant") or t.is_directive("frozen")
+    }
+
+    /# After an unknown directive at the top level: skip what it would have held, up to the next section. #/
+    fn _skip_unknown_section() var {
+        self._skip_line()
+        while not self._at(kqtc.asm.lexer.TokenKind.EOF) and not self._section_start(self._cur()) {
+            self._skip_line()
+        }
+    }
+
+    /# After a misplaced `.local`: skip the `name : type` lines it introduces. #/
+    fn _skip_declarations() var {
+        while true {
+            self._skip_eols()
+            var t : kqtc.asm.lexer.Token = self._cur()
+            if t.kind != kqtc.asm.lexer.TokenKind.IDENT or self._peek().kind != kqtc.asm.lexer.TokenKind.COLON {
+                return
+            }
+            var after : kqtc.asm.lexer.Token = self._tokens[self._pos + 2]
+            if after.kind == kqtc.asm.lexer.TokenKind.EOL or after.kind == kqtc.asm.lexer.TokenKind.EOF {
+                return
+            }
+            self._skip_line()
+        }
+    }
+
+    // ----- tokens -----
+
+    fn _cur() -> kqtc.asm.lexer.Token {
+        return self._tokens[self._pos]
+    }
+
+    fn _peek() -> kqtc.asm.lexer.Token {
+        if self._pos + 1 < self._tokens.len() {
+            return self._tokens[self._pos + 1]
+        }
+        return self._tokens[self._tokens.len() - 1]
+    }
+
+    fn _advance() var {
+        if self._pos < self._tokens.len() - 1 {
+            self._pos = self._pos + 1
+        }
+    }
+
+    fn _at(kind : enum kqtc.asm.lexer.TokenKind) -> bool {
+        return self._cur().kind == kind
+    }
+
+    fn _at_eol() -> bool {
+        return self._at(kqtc.asm.lexer.TokenKind.EOL) or self._at(kqtc.asm.lexer.TokenKind.EOF)
+    }
+
+    fn _skip_eols() var {
+        while self._at(kqtc.asm.lexer.TokenKind.EOL) {
+            self._advance()
+        }
+    }
+
+    /# Skip to the start of the next line. #/
+    fn _skip_line() var {
+        while not self._at_eol() {
+            self._advance()
+        }
+        if self._at(kqtc.asm.lexer.TokenKind.EOL) {
+            self._advance()
+        }
+    }
+
+    fn _span(t : kqtc.asm.lexer.Token) -> kqtc.diag.span.Span {
+        return t.span(self._file)
+    }
+
+    fn _error(code : string, t : kqtc.asm.lexer.Token, message : string) var -> kqtc.diag.diagnostic.Diagnostic {
+        return kqtc.diag.diagnostic.report(self._bag, code, self._span(t), message)
+    }
+
+    /# Report an error at the current token and abandon the statement. #/
+    fn _fail(code : string, message : string) var {
+        _ = self._error(code, self._cur(), message)
+        throw SyntaxBail()
+    }
+
+    fn _fail_at(code : string, t : kqtc.asm.lexer.Token, message : string) var {
+        _ = self._error(code, t, message)
+        throw SyntaxBail()
+    }
+
+    /# Consume a token of `kind`, or report what was found instead and abandon the statement. #/
+    fn _expect(kind : enum kqtc.asm.lexer.TokenKind, what : string) var -> kqtc.asm.lexer.Token {
+        var t : kqtc.asm.lexer.Token = self._cur()
+        if t.kind != kind {
+            self._fail(kqtc.asm.errors.EXPECTED_TOKEN, "expected " + what + ", found " + kqtc.asm.lexer.describe(t))
+        }
+        self._advance()
+        return t
+    }
+
+    fn _expect_ident(what : string) var -> kqtc.asm.lexer.Token {
+        var t : kqtc.asm.lexer.Token = self._cur()
+        if t.kind == kqtc.asm.lexer.TokenKind.KEYWORD {
+            self._fail(kqtc.asm.errors.EXPECTED_TOKEN, "expected " + what + ", found keyword `" + t.text + "` (a reserved word cannot name anything)")
+        }
+        return self._expect(kqtc.asm.lexer.TokenKind.IDENT, what)
+    }
+
+    /# The statement must end here. #/
+    fn _end_statement() var {
+        if not self._at_eol() {
+            self._fail(kqtc.asm.errors.TRAILING_TOKENS, "unexpected " + kqtc.asm.lexer.describe(self._cur()) + " after the end of the statement")
+        }
+        if self._at(kqtc.asm.lexer.TokenKind.EOL) {
+            self._advance()
+        }
+    }
+
+    fn _expect_int(what : string) var -> int64 {
+        var t : kqtc.asm.lexer.Token = self._cur()
+        if t.kind != kqtc.asm.lexer.TokenKind.INT {
+            self._fail(kqtc.asm.errors.EXPECTED_TOKEN, "expected " + what + ", found " + kqtc.asm.lexer.describe(t))
+        }
+        self._advance()
+        var v : uint64 = t.text.parse_uint64()
+        if v > 0x7FFF_FFFF_FFFF_FFFF {
+            _ = self._error(kqtc.asm.errors.VALUE_RANGE, t, "`" + t.text + "` is too large")
+            return 0
+        }
+        return cast<int64>(v)
+    }
+
+    // ----- file -----
+
+    /# Parse the whole file. #/
+    fn parse() var -> kqtc.asm.ast.Program {
+        while not self._at(kqtc.asm.lexer.TokenKind.EOF) {
+            if self._at(kqtc.asm.lexer.TokenKind.EOL) {
+                self._advance()
+                continue
+            }
+            var t : kqtc.asm.lexer.Token = self._cur()
+            if self._unknown_directive(t) {
+                self._skip_unknown_section()
+                continue
+            }
+            try {
+                if t.is_directive("export") {
+                    self._parse_export()
+                } else if t.is_directive("constant") {
+                    self._parse_global_mark(kqtc.format.rtti.GLOBAL_CONSTANT)
+                } else if t.is_directive("frozen") {
+                    self._parse_global_mark(kqtc.format.rtti.GLOBAL_FROZEN)
+                } else if t.is_directive("extern") {
+                    self._parse_extern()
+                } else if t.is_directive("package") {
+                    self._parse_package()
+                } else if t.is_directive("type") {
+                    self._parse_type_section()
+                } else if t.is_directive("data") {
+                    self._parse_data_section()
+                } else if t.is_directive("bss") {
+                    self._parse_bss_section()
+                } else if t.is_directive("text") {
+                    self._parse_text_section()
+                } else if t.is_directive("end") {
+                    self._fail(kqtc.asm.errors.ORPHAN_END, "`.end` without a `.fn` or `.block` to close")
+                } else if t.is_directive("fn") {
+                    self._fail(kqtc.asm.errors.MISPLACED_SECTION, "`.fn` can only appear inside a `.text` section")
+                } else if t.kind == kqtc.asm.lexer.TokenKind.DIRECTIVE {
+                    self._fail(kqtc.asm.errors.MISPLACED_SECTION, "`." + t.text + "` cannot appear here: it belongs inside a `.fn`")
+                } else {
+                    self._fail(kqtc.asm.errors.UNEXPECTED_TOKEN, "unexpected " + kqtc.asm.lexer.describe(t) + ": expected a section directive (`.text`, `.data`, `.bss`, `.type`, `.export`, `.extern`)")
+                }
+            } catch (e : SyntaxBail) {
+                self._skip_line()
+            }
+        }
+        return self.tree
+    }
+
+    /# A temporary slot `r<k>`; -1 otherwise. #/
+    fn _reg(name : string) -> int32 {
+        return kqtc.asm.parser.slot_number(name)
+    }
+
+    // ----- .export / .extern -----
+
+    fn _parse_export() var {
+        self._advance()
+        var is_required : bool = false
+        if self._cur().is_keyword("required") {
+            is_required = true
+            self._advance()
+        }
+        var name : kqtc.asm.lexer.Token = self._expect_ident("the name of the symbol to export")
+        var text : string = name.text
+        if self._at(kqtc.asm.lexer.TokenKind.AT) {
+            // A method, `Class@method` as `.fn` names it: the stub of a dynamic library exports one.
+            self._advance()
+            var m : kqtc.asm.lexer.Token = self._expect_ident("a method name")
+            text = name.text + "@" + m.text
+        }
+        var e : kqtc.asm.ast.Export = kqtc.asm.ast.Export(text, is_required, name)
+        if self._at(kqtc.asm.lexer.TokenKind.EQUAL) {
+            // the fingerprint of its offer, as written: what the file cannot say of it (a
+            // parameter `var`, a default value, a global `val` or `var`, a constant)
+            self._advance()
+            var fp : kqtc.asm.lexer.Token = self._cur()
+            if not kqtc.asm.parser._is_fingerprint(fp.text) {
+                self._fail_at(kqtc.asm.errors.EXPECTED_TOKEN, fp, "expected `= 0x` and the 16 hexadecimal digits of a fingerprint")
+                return
+            }
+            e.fingerprint = fp.text.substring(2, 18).lower()
+            self._advance()
+        }
+        self._end_statement()
+        self.tree.exports.append(e)
+    }
+
+    /# `.constant <global>` or `.frozen <global>`: the flag `flag` of a global of the file. #/
+    fn _parse_global_mark(flag : uint8) var {
+        self._advance()
+        var name : kqtc.asm.lexer.Token = self._expect_ident("the name of a global")
+        self._end_statement()
+        self.tree.global_marks.append(kqtc.asm.ast.GlobalMark(name.text, flag, name))
+    }
+
+    fn _parse_extern() var {
+        self._advance()
+        var native : bool = false
+        var native_tok : kqtc.asm.lexer.Token = self._cur()
+        if self._cur().is_keyword("native") {
+            native = true
+            self._advance()
+        }
+        var name : kqtc.asm.lexer.Token = self._expect_ident("the name of the external symbol")
+        var text : string = name.text
+        if self._at(kqtc.asm.lexer.TokenKind.AT) {
+            // a method of another unit, `Class@method` as `.fn` names it
+            self._advance()
+            var m : kqtc.asm.lexer.Token = self._expect_ident("a method name")
+            text = name.text + "@" + m.text
+        }
+        var kind_tok : kqtc.asm.lexer.Token = self._cur()
+        var kind : enum kqtc.asm.ast.ExternKind = kqtc.asm.ast.ExternKind.FUNCTION
+        if kind_tok.is_keyword("fn") {
+            kind = kqtc.asm.ast.ExternKind.FUNCTION
+        } else if kind_tok.kind == kqtc.asm.lexer.TokenKind.IDENT and kind_tok.text.lower() == "data" {
+            kind = kqtc.asm.ast.ExternKind.DATA
+        } else if kind_tok.kind == kqtc.asm.lexer.TokenKind.IDENT and kind_tok.text.lower() == "type" {
+            kind = kqtc.asm.ast.ExternKind.TYPE
+        } else if kind_tok.kind == kqtc.asm.lexer.TokenKind.IDENT and kind_tok.text.lower() == "label" {
+            kind = kqtc.asm.ast.ExternKind.LABEL
+        } else {
+            self._fail(kqtc.asm.errors.EXPECTED_TOKEN, "expected the kind of the external symbol (`fn`, `data`, `type` or `label`), found " + kqtc.asm.lexer.describe(kind_tok))
+        }
+        self._advance()
+        // `.extern T type struct`: the kind the type stands for, which an object's placeholder
+        // records (`rtti.md` 5, `EXTERNAL`)
+        var ext : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.EXTERN, text, name)
+        if kind == kqtc.asm.ast.ExternKind.TYPE and not self._at_eol() and not kqtc.asm.parser._starts_complement(self._cur()) {
+            ext.expected = self._extern_kind(ext)
+        }
+        var x : kqtc.asm.ast.Extern = kqtc.asm.ast.Extern(text, kind, native, name)
+        self._parse_extern_complement(x)
+        self._end_statement()
+        if native and kind != kqtc.asm.ast.ExternKind.FUNCTION {
+            _ = self._error(kqtc.asm.errors.BAD_EXTERN, native_tok, "only a function can be `native`")
+        }
+        if self._name_taken(text) {
+            self._redefined(text, name)
+        } else if kind == kqtc.asm.ast.ExternKind.TYPE {
+            var t : kqtc.asm.ast.TypeDef = ext
+            t.extern = true
+            _ = self._register_type(text, t, name)
+        }
+        self.tree.extern_names[text] = self.tree.externs.len()
+        self.tree.externs.append(x)
+    }
+
+    // ----- the compatibility section -----
+
+    /# The words up to the end of the line (the lexer gives each as written). #/
+    fn _words() var -> array<kqtc.asm.lexer.Token> {
+        var out : array<kqtc.asm.lexer.Token> = []
+        while not self._at_eol() {
+            out.append(self._cur())
+            self._advance()
+        }
+        return out
+    }
+
+    /# `.package <name> <version>`. #/
+    fn _parse_package() var {
+        var d : kqtc.asm.lexer.Token = self._cur()
+        self._advance()
+        var w : array<kqtc.asm.lexer.Token> = self._words()
+        if w.len() != 2 {
+            self._fail_at(kqtc.asm.errors.EXPECTED_TOKEN, d, "`.package` takes the package's name and its version")
+        }
+        self.tree.package_name = w[0].text
+        self.tree.package_version = w[1].text
+        self._end_statement()
+    }
+
+    /#
+     The complement of an `.extern` (`compat.md` 5): `from <library> [<package> <version>]
+     [optional] [= 0x… {, <member> = 0x…}]`; a fingerprint without `from` is refused.
+    #/
+    fn _parse_extern_complement(var x : kqtc.asm.ast.Extern) var {
+        var t : kqtc.asm.lexer.Token = self._cur()
+        if t.kind == kqtc.asm.lexer.TokenKind.EQUAL {
+            self._fail_at(kqtc.asm.errors.FINGERPRINT_WITHOUT_FROM, t, "a fingerprint names a declaration of a library: write `from <library>` before it")
+        }
+        if not (t.kind == kqtc.asm.lexer.TokenKind.IDENT and t.text == "from") {
+            return
+        }
+        x.from_tok = t
+        self._advance()
+        var w : array<kqtc.asm.lexer.Token> = self._words()
+        var head : array<string> = []
+        var i : int32 = 0
+        while i < w.len() and w[i].kind != kqtc.asm.lexer.TokenKind.EQUAL and w[i].kind != kqtc.asm.lexer.TokenKind.COMMA {
+            head.append(w[i].text)
+            i = i + 1
+        }
+        if head.len() > 0 and head[head.len() - 1] == "optional" {
+            x.optional = true
+            head = head.slice(0, head.len() - 1)
+        }
+        if head.len() != 1 and head.len() != 3 {
+            self._fail_at(kqtc.asm.errors.EXPECTED_TOKEN, t, "`from` takes a library, then its package's name and version, then `optional` if it is")
+        }
+        x.library = head[0]
+        if head.len() == 3 {
+            x.package_name = head[1]
+            x.package_version = head[2]
+        }
+        // `= 0x…` for the symbol, then `, <member> = 0x…` for each member the file uses (the
+        // symbol's may be left out: `from core, x = 0x…`)
+        var member : string = ""
+        while i < w.len() {
+            if w[i].kind == kqtc.asm.lexer.TokenKind.COMMA {
+                if i + 1 >= w.len() or w[i + 1].kind != kqtc.asm.lexer.TokenKind.IDENT {
+                    self._fail_at(kqtc.asm.errors.EXPECTED_TOKEN, w[i], "expected the name of a member after `,`")
+                }
+                member = w[i + 1].text
+                i = i + 2
+            } else if member != "" or x.fingerprints.contains("") {
+                self._fail_at(kqtc.asm.errors.EXPECTED_TOKEN, w[i], "expected `,` and the name of a member")
+            }
+            if i + 1 >= w.len() or w[i].kind != kqtc.asm.lexer.TokenKind.EQUAL or not kqtc.asm.parser._is_fingerprint(w[i + 1].text) {
+                self._fail_at(kqtc.asm.errors.EXPECTED_TOKEN, w[i < w.len() ? i : w.len() - 1], "expected `= 0x` and the 16 hexadecimal digits of a fingerprint")
+            }
+            x.fingerprints[member] = w[i + 1].text.substring(2, 18).lower()
+            i = i + 2
+        }
+    }
+
+    // ----- names -----
+
+    /# Whether `name` already names a global, a type, a function, an external symbol or a root label. #/
+    fn _name_taken(name : string) -> bool {
+        if self.tree.globals.contains(name) or self.tree.type_names.contains(name) or self.tree.function_names.contains(name) or self.tree.extern_names.contains(name) {
+            return true
+        }
+        return self.tree.scopes[0].labels.contains(name)
+    }
+
+    fn _redefined(name : string, t : kqtc.asm.lexer.Token) var {
+        var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.REDEFINED, t, "`" + name + "` is already defined")
+        var root : kqtc.asm.ast.Scope = self.tree.scopes[0]
+        var first : kqtc.asm.lexer.Token = t
+        if self.tree.globals.contains(name) {
+            first = self.tree.data[self.tree.globals[name]].tok
+        } else if self.tree.type_names.contains(name) {
+            first = self.tree.types[self.tree.type_names[name]].tok
+        } else if self.tree.function_names.contains(name) {
+            first = self.tree.functions[self.tree.function_names[name]].tok
+        } else if self.tree.extern_names.contains(name) {
+            first = self.tree.externs[self.tree.extern_names[name]].tok
+        } else if root.labels.contains(name) {
+            first = self.tree.labels[root.labels[name]].name_tok
+        } else {
+            return
+        }
+        d.add_note(self._span(first), "first defined here")
+    }
+
+    /# Add a named user type to the program (reporting a name already in use). #/
+    fn _register_type(name : string, t : kqtc.asm.ast.TypeDef, tok : kqtc.asm.lexer.Token) var -> int32 {
+        if self._name_taken(name) {
+            self._redefined(name, tok)
+        }
+        var idx : int32 = self.tree.add_type(t)
+        self.tree.type_names[name] = idx
+        self.tree.type_order.append(idx)
+        return idx
+    }
+
+    // ----- types -----
+
+    fn _primitive(tok : kqtc.asm.lexer.Token) var -> int32 {
+        var t : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.PRIMITIVE, tok.text, tok)
+        t.prim = cast<uint32>(kqtc.asm.parser.primitive_id(tok.text))
+        t.id = t.prim
+        return self.tree.add_type(t)
+    }
+
+    fn _is_primitive_tok(t : kqtc.asm.lexer.Token) -> bool {
+        if t.text == "future" and self._cur().text == "future" and self._peek().kind == kqtc.asm.lexer.TokenKind.LANGLE {
+            return false                   // `future<T>`: a future type, not the bare one
+        }
+        return t.kind == kqtc.asm.lexer.TokenKind.KEYWORD and kqtc.asm.parser.primitive_id(t.text) >= 0
+    }
+
+    /#
+     A type reference: a primitive, `ptr<T>` written in place, or the name of a
+     type declared earlier (a type must be declared before it is used; use
+     `forward` for a struct or class that refers to one declared after it).
+     EOLs may separate its tokens when `multiline` (inside braces or angle brackets).
+    #/
+    fn _type_ref(multiline : bool) var -> int32 {
+        if multiline {
+            self._skip_eols()
+        }
+        var t : kqtc.asm.lexer.Token = self._cur()
+        if self._is_primitive_tok(t) {
+            self._advance()
+            if t.text == "ptr" and self._at(kqtc.asm.lexer.TokenKind.LANGLE) {
+                var p : int32 = self._pointer_spec(t, "")
+                var pd : kqtc.asm.ast.TypeDef = self.tree.types[p]
+                pd.inline = true
+                return p
+            }
+            return self._primitive(t)
+        }
+        if t.kind == kqtc.asm.lexer.TokenKind.IDENT and t.text == "fnobj" and self._peek().kind == kqtc.asm.lexer.TokenKind.LPAREN and not self.tree.type_names.contains(t.text) {
+            // `fnobj(T, ...) -> R`: a function value of that signature, stored as `__nx_funcobj`
+            return self._fnobj_spec(t)
+        }
+        if t.kind == kqtc.asm.lexer.TokenKind.IDENT {
+            self._advance()
+            if not self.tree.type_names.contains(t.text) {
+                var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.UNDEFINED_TYPE, t, "unknown type `" + t.text + "`")
+                var candidates : array<string> = self.tree.type_names.keys()
+                var prims : array<string> = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float32", "float64", "bool", "char", "wchar", "string", "ptr", "actor", "future"]
+                var k : int32 = 0
+                while k < prims.len() {
+                    candidates.append(prims[k])
+                    k = k + 1
+                }
+                var best : string = kqtc.diag.suggest.closest(t.text, candidates)
+                if best != "" {
+                    d.set_suggestion("did you mean `" + best + "`?")
+                } else {
+                    d.set_suggestion("declare it in a `.type` section before this point (`forward " + t.text + " : struct` for a struct or class defined later)")
+                }
+                throw SyntaxBail()
+            }
+            return self.tree.type_names[t.text]
+        }
+        self._fail(kqtc.asm.errors.BAD_TYPE_SPEC, "expected a type, found " + kqtc.asm.lexer.describe(t))
+        return -1
+    }
+
+    fn _parse_type_section() var {
+        self._advance()
+        self._end_section_header()
+        while true {
+            var t : kqtc.asm.lexer.Token = self._cur()
+            if t.kind == kqtc.asm.lexer.TokenKind.EOL {
+                self._advance()
+                continue
+            }
+            if t.kind == kqtc.asm.lexer.TokenKind.EOF or t.is_directive("text") or t.is_directive("data") or t.is_directive("bss") {
+                return
+            }
+            try {
+                if self._unknown_directive(t) {
+                    self._skip_line()
+                    continue
+                }
+                if t.kind == kqtc.asm.lexer.TokenKind.IDENT and self._peek().kind == kqtc.asm.lexer.TokenKind.IDENT and self._peek().text == "written" {
+                    self._written_decl()
+                } else if t.is_keyword("forward") {
+                    self._forward_decl()
+                } else if t.kind == kqtc.asm.lexer.TokenKind.DIRECTIVE {
+                    self._fail(kqtc.asm.errors.MISPLACED_SECTION, "`." + t.text + "` cannot appear inside a `.type` section")
+                } else {
+                    self._type_definition()
+                }
+            } catch (e : SyntaxBail) {
+                var before : int32 = self._pos
+                self._recover_type()
+                if self._pos == before {
+                    // Stopped on the directive that failed: move past it.
+                    self._skip_line()
+                }
+            }
+        }
+    }
+
+    /# After a bad type definition: skip past its braces or angle brackets, then the line. #/
+    fn _recover_type() var {
+        var depth : int32 = 0
+        while not self._at(kqtc.asm.lexer.TokenKind.EOF) {
+            var k : enum kqtc.asm.lexer.TokenKind = self._cur().kind
+            if k == kqtc.asm.lexer.TokenKind.LBRACE {
+                depth = depth + 1
+            } else if k == kqtc.asm.lexer.TokenKind.RBRACE {
+                depth = depth - 1
+            } else if k == kqtc.asm.lexer.TokenKind.EOL and depth <= 0 {
+                self._advance()
+                return
+            } else if k == kqtc.asm.lexer.TokenKind.DIRECTIVE and depth <= 0 {
+                return
+            }
+            self._advance()
+        }
+    }
+
+    fn _end_section_header() var {
+        if not self._at_eol() {
+            self._fail(kqtc.asm.errors.TRAILING_TOKENS, "unexpected " + kqtc.asm.lexer.describe(self._cur()) + " after a section directive")
+        }
+    }
+
+    /# `T written "text"`: the name the source writes for the type `T` (checked once the section is read, `kqtc.asm.analyze`). #/
+    fn _written_decl() var {
+        var name : kqtc.asm.lexer.Token = self._expect_ident("a type name")
+        self._advance()
+        var text : kqtc.asm.lexer.Token = self._expect(kqtc.asm.lexer.TokenKind.STRING, "the written name, a string")
+        self._end_statement()
+        self.tree.written.append(kqtc.asm.ast.WrittenDecl(name.text, text.text, name, text))
+    }
+
+    fn _forward_decl() var {
+        self._advance()
+        var name : kqtc.asm.lexer.Token = self._expect_ident("the name of the forward-declared type")
+        _ = self._expect(kqtc.asm.lexer.TokenKind.COLON, "`:`")
+        var k : kqtc.asm.lexer.Token = self._cur()
+        var t : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.STRUCT, name.text, name)
+        if k.is_keyword("class") or k.is_keyword("interface") {
+            t.kind = kqtc.asm.ast.TypeKind.CLASS
+            t.is_interface = k.is_keyword("interface")
+        } else if k.is_keyword("actor") and (self._peek().is_keyword("class") or self._peek().is_keyword("interface")) {
+            // an actor class or interface named before its definition (its methods take an array of it)
+            self._advance()
+            t.kind = kqtc.asm.ast.TypeKind.CLASS
+            t.is_actor = true
+            t.is_interface = self._cur().is_keyword("interface")
+        } else if not k.is_keyword("struct") {
+            self._fail(kqtc.asm.errors.BAD_TYPE_SPEC, "only a `struct`, a `class`, an `interface`, an `actor class` or an `actor interface` can be declared `forward`, found " + kqtc.asm.lexer.describe(k))
+        }
+        self._advance()
+        self._end_statement()
+        t.forward = true
+        var idx : int32 = self._register_type(name.text, t, name)
+        // a type gets its id at its first line, a `forward` included: here, before the entry
+        // its definition moves
+        self.tree.type_order.insert(self.tree.type_order.len() - 1, -(idx + 1))
+    }
+
+    /#
+    What an `.extern` type is: one of six kinds, `struct`, `enum`, `class`, `actor class`,
+    `interface`, `actor interface`, or a base type (`int32`, `string`...), for an alias of
+    another unit declared by what it names. The kind as the type table records it; a base
+    type is recorded as an alias (1), and kept in `base` for the instructions that read it.
+    #/
+    fn _extern_kind(var t : kqtc.asm.ast.TypeDef) var -> uint32 {
+        var k : kqtc.asm.lexer.Token = self._cur()
+        if k.is_keyword("actor") {
+            self._advance()
+            var after : kqtc.asm.lexer.Token = self._cur()
+            if after.is_keyword("class") or after.is_keyword("interface") {
+                self._advance()
+                return after.is_keyword("class") ? cast<uint32>(13) : cast<uint32>(16)
+            }
+            self._fail(kqtc.asm.errors.BAD_EXTERN, "expected `class` or `interface` after `actor`, found " + kqtc.asm.lexer.describe(after))
+        }
+        var words : array<string> = ["struct", "enum", "class", "interface"]
+        var kinds : array<uint32> = [4, 5, 8, 15]
+        var i : int32 = 0
+        while i < words.len() {
+            if k.is_keyword(words[i]) {
+                self._advance()
+                return kinds[i]
+            }
+            i = i + 1
+        }
+        if k.is_keyword("ptr") and self._peek().kind == kqtc.asm.lexer.TokenKind.LANGLE {
+            // an alias of another unit, by the type it names, written in place (`ptr<T>`)
+            self._advance()
+            t.target = self._pointer_spec(k, t.name + "#named")
+            t.named_later = true
+            return 1
+        }
+        if self._is_primitive_tok(k) {
+            // an alias of another unit, by the base type it names
+            self._advance()
+            t.target = self._primitive(k)
+            return 1
+        }
+        var spec : int32 = -1
+        if k.is_keyword("array") {
+            spec = self._array_spec(k)
+        } else if k.is_keyword("tuple") {
+            spec = self._tuple_spec(k)
+        } else if k.is_keyword("fn") {
+            spec = self._fn_spec(t.name + "#named", k)
+        } else if k.is_keyword("future") {
+            spec = self._future_spec(k, kqtc.asm.ast.TypeKind.FUTURE)
+        } else if k.is_keyword("stream") {
+            spec = self._future_spec(k, kqtc.asm.ast.TypeKind.STREAM)
+        }
+        if spec >= 0 {
+            // an alias of another unit, by the composite type it names, written in place as in
+            // `.type`: its parts are base types or types of earlier `.extern` lines (rule 5)
+            t.target = spec
+            t.named_later = true
+            return 1
+        }
+        if k.kind == kqtc.asm.lexer.TokenKind.IDENT {
+            // an alias of another unit's alias: the type of an earlier `.extern` line
+            self._advance()
+            if not self.tree.type_names.contains(k.text) or not self.tree.types[self.tree.type_names[k.text]].extern {
+                var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.UNDEFINED_TYPE, k, "unknown type `" + k.text + "`: an external alias names a base type, a type written in place, or the type of an earlier `.extern` line")
+                d.set_suggestion("write the type in place (`array<T, n>`, `tuple<…>`, `fn(…) -> T`, `ptr<T>`) or declare `" + k.text + "` by an `.extern` line before")
+                throw SyntaxBail()
+            }
+            t.target = self.tree.type_names[k.text]
+            return 1
+        }
+        self._fail(kqtc.asm.errors.BAD_EXTERN, "expected what the external type is: `struct`, `enum`, `class`, `actor class`, `interface`, `actor interface`, a base type, a type written in place or the type of an earlier `.extern` line, found " + kqtc.asm.lexer.describe(k))
+        return 0
+    }
+
+    fn _type_definition() var {
+        var name : kqtc.asm.lexer.Token = self._expect_ident("a type name")
+        _ = self._expect(kqtc.asm.lexer.TokenKind.COLON, "`:`")
+        var s : kqtc.asm.lexer.Token = self._cur()
+        if s.is_keyword("ptr") {
+            self._advance()
+            if not self._at(kqtc.asm.lexer.TokenKind.LANGLE) {
+                self._fail(kqtc.asm.errors.BAD_TYPE_SPEC, "expected `<` and the pointed type after `ptr`, found " + kqtc.asm.lexer.describe(self._cur()))
+            }
+            var p : int32 = self._pointer_spec(s, name.text)
+            self._end_statement()
+            self._register_existing(name.text, p, name)
+            return
+        }
+        if s.is_keyword("actor") and (self._peek().is_keyword("class") or self._peek().is_keyword("interface")) {
+            self._advance()
+            self._class_spec(name, true, self._cur().is_keyword("interface"), false)
+            return
+        }
+        if s.is_keyword("exclusive") {
+            // an exclusive class: never copied, given by `mov` (`rtti.md` 9 bis)
+            self._advance()
+            if not self._cur().is_keyword("class") {
+                self._fail(kqtc.asm.errors.BAD_TYPE_SPEC, "only a `class` is `exclusive`, found " + kqtc.asm.lexer.describe(self._cur()))
+            }
+            self._class_spec(name, false, false, true)
+            return
+        }
+        if s.is_keyword("interface") {
+            self._class_spec(name, false, true, false)
+            return
+        }
+        if self._is_primitive_tok(s) {
+            self._advance()
+            if self._at(kqtc.asm.lexer.TokenKind.LANGLE) {
+                if s.text != "string" {
+                    self._fail(kqtc.asm.errors.BAD_TYPE_SPEC, "only `string` takes a maximum size (`string<N>`)")
+                }
+                self._advance()
+                var size : int64 = self._expect_int("the maximum size of the string")
+                _ = self._expect(kqtc.asm.lexer.TokenKind.RANGLE, "`>`")
+                self._end_statement()
+                var st : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.STRING, name.text, name)
+                st.size = size
+                _ = self._register_type(name.text, st, name)
+                return
+            }
+            var td : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.TYPEDEF, name.text, name)
+            td.target = self._primitive(s)
+            self._end_statement()
+            _ = self._register_type(name.text, td, name)
+            return
+        }
+        if s.kind == kqtc.asm.lexer.TokenKind.IDENT {
+            var target : int32 = self._type_ref(false)
+            var td : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.TYPEDEF, name.text, name)
+            td.target = target
+            self._end_statement()
+            _ = self._register_type(name.text, td, name)
+            return
+        }
+        if s.is_keyword("struct") {
+            self._struct_spec(name)
+            return
+        }
+        if s.is_keyword("class") {
+            self._class_spec(name, false, false, false)
+            return
+        }
+        var idx : int32 = -1
+        if s.is_keyword("tuple") {
+            idx = self._tuple_spec(name)
+        } else if s.is_keyword("enum") {
+            idx = self._enum_spec(name)
+        } else if s.is_keyword("variant") {
+            idx = self._variant_spec(name)
+        } else if s.is_keyword("array") {
+            idx = self._array_spec(name)
+        } else if s.is_keyword("fn") {
+            idx = self._fn_spec(name.text, name)
+        } else if s.is_keyword("future") {
+            idx = self._future_spec(name, kqtc.asm.ast.TypeKind.FUTURE)
+        } else if s.is_keyword("stream") {
+            idx = self._future_spec(name, kqtc.asm.ast.TypeKind.STREAM)
+        } else if s.is_keyword("iter") {
+            self._fail(kqtc.asm.errors.BAD_TYPE_SPEC, "`iter` types are not supported in NXA")
+        } else {
+            self._fail(kqtc.asm.errors.BAD_TYPE_SPEC, "expected a type specification, found " + kqtc.asm.lexer.describe(s))
+        }
+        self._end_statement()
+        self._register_existing(name.text, idx, name)
+    }
+
+    /# Register an already built type under `name`. #/
+    fn _register_existing(name : string, idx : int32, tok : kqtc.asm.lexer.Token) var {
+        if self._name_taken(name) {
+            self._redefined(name, tok)
+        }
+        var t : kqtc.asm.ast.TypeDef = self.tree.types[idx]
+        t.name = name
+        self.tree.type_names[name] = idx
+        self.tree.type_order.append(idx)
+    }
+
+    fn _pointer_spec(tok : kqtc.asm.lexer.Token, name : string) var -> int32 {
+        _ = self._expect(kqtc.asm.lexer.TokenKind.LANGLE, "`<`")
+        var target : int32 = self._type_ref(true)
+        self._skip_eols()
+        _ = self._expect(kqtc.asm.lexer.TokenKind.RANGLE, "`>`")
+        var t : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.POINTER, name, tok)
+        t.target = target
+        return self.tree.add_type(t)
+    }
+
+    /# `future<T>` or `stream<T>` (`kind`): a handle and the type of what it gives. #/
+    fn _future_spec(name : kqtc.asm.lexer.Token, kind : enum kqtc.asm.ast.TypeKind) var -> int32 {
+        var tok : kqtc.asm.lexer.Token = self._cur()
+        self._advance()
+        self._skip_eols()
+        if kind == kqtc.asm.ast.TypeKind.STREAM and self._cur().kind != kqtc.asm.lexer.TokenKind.LANGLE {
+            self._fail(kqtc.asm.errors.BAD_TYPE_SPEC, "expected `<` and the element type after `stream`, found " + kqtc.asm.lexer.describe(self._cur()))
+        }
+        _ = self._expect(kqtc.asm.lexer.TokenKind.LANGLE, "`<`")
+        var target : int32 = self._type_ref(true)
+        self._skip_eols()
+        _ = self._expect(kqtc.asm.lexer.TokenKind.RANGLE, "`>`")
+        var t : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kind, name.text, tok)
+        t.target = target
+        return self.tree.add_type(t)
+    }
+
+    fn _array_spec(name : kqtc.asm.lexer.Token) var -> int32 {
+        var tok : kqtc.asm.lexer.Token = self._cur()
+        self._advance()
+        self._skip_eols()
+        _ = self._expect(kqtc.asm.lexer.TokenKind.LANGLE, "`<`")
+        var elem : int32 = self._type_ref(true)
+        self._skip_eols()
+        _ = self._expect(kqtc.asm.lexer.TokenKind.COMMA, "`,` then the array size")
+        self._skip_eols()
+        var size : int64 = self._expect_int("the array size")
+        self._skip_eols()
+        _ = self._expect(kqtc.asm.lexer.TokenKind.RANGLE, "`>`")
+        var t : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.ARRAY, name.text, tok)
+        t.target = elem
+        t.size = size
+        return self.tree.add_type(t)
+    }
+
+    fn _tuple_spec(name : kqtc.asm.lexer.Token) var -> int32 {
+        var tok : kqtc.asm.lexer.Token = self._cur()
+        self._advance()
+        self._skip_eols()
+        _ = self._expect(kqtc.asm.lexer.TokenKind.LANGLE, "`<`")
+        var t : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.TUPLE, name.text, tok)
+        while true {
+            t.members.append(self._type_ref(true))
+            self._skip_eols()
+            if self._at(kqtc.asm.lexer.TokenKind.COMMA) {
+                self._advance()
+                continue
+            }
+            break
+        }
+        _ = self._expect(kqtc.asm.lexer.TokenKind.RANGLE, "`,` or `>`")
+        return self.tree.add_type(t)
+    }
+
+    fn _enum_spec(name : kqtc.asm.lexer.Token) var -> int32 {
+        var tok : kqtc.asm.lexer.Token = self._cur()
+        self._advance()
+        self._skip_eols()
+        _ = self._expect(kqtc.asm.lexer.TokenKind.LBRACE, "`{{`")
+        var t : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.ENUM, name.text, tok)
+        self._skip_eols()
+        while not self._at(kqtc.asm.lexer.TokenKind.RBRACE) {
+            var vname : kqtc.asm.lexer.Token = self._expect_ident("an enum value name")
+            self._skip_eols()
+            _ = self._expect(kqtc.asm.lexer.TokenKind.EQUAL, "`=`")
+            self._skip_eols()
+            // an int32, negative too (spec 3.11, `Ordering.LESS = -1`)
+            var negative : bool = false
+            if self._at(kqtc.asm.lexer.TokenKind.MINUS) {
+                negative = true
+                self._advance()
+            }
+            var v : int64 = self._expect_int("the value of `" + vname.text + "` (an integer)")
+            if negative {
+                v = 0 - v
+            }
+            t.values.append(kqtc.asm.ast.EnumValue(vname.text, v, vname))
+            self._skip_eols()
+            if self._at(kqtc.asm.lexer.TokenKind.COMMA) {
+                self._advance()
+                self._skip_eols()
+                continue
+            }
+            break
+        }
+        _ = self._expect(kqtc.asm.lexer.TokenKind.RBRACE, "`,` or `}}`")
+        return self.tree.add_type(t)
+    }
+
+    fn _variant_spec(name : kqtc.asm.lexer.Token) var -> int32 {
+        var tok : kqtc.asm.lexer.Token = self._cur()
+        self._advance()
+        self._skip_eols()
+        _ = self._expect(kqtc.asm.lexer.TokenKind.LANGLE, "`<`")
+        var t : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.VARIANT, name.text, tok)
+        while true {
+            self._skip_eols()
+            var tag_tok : kqtc.asm.lexer.Token = self._cur()
+            var tag : int64 = self._expect_int("a variant tag (an integer)")
+            self._skip_eols()
+            _ = self._expect(kqtc.asm.lexer.TokenKind.COLON, "`:`")
+            var item : int32 = self._type_ref(true)
+            t.items.append(kqtc.asm.ast.VariantItem(tag, item, tag_tok))
+            self._skip_eols()
+            if self._at(kqtc.asm.lexer.TokenKind.COMMA) {
+                self._advance()
+                continue
+            }
+            break
+        }
+        _ = self._expect(kqtc.asm.lexer.TokenKind.RANGLE, "`,` or `>`")
+        return self.tree.add_type(t)
+    }
+
+    /# `fn ( T, ... ) [ -> R ]`; at least one parameter type. #/
+    fn _fn_spec(name : string, tok : kqtc.asm.lexer.Token) var -> int32 {
+        var ftok : kqtc.asm.lexer.Token = self._cur()
+        if not ftok.is_keyword("fn") {
+            self._fail(kqtc.asm.errors.BAD_TYPE_SPEC, "expected `fn(...)`, found " + kqtc.asm.lexer.describe(ftok))
+        }
+        self._advance()
+        self._skip_eols()
+        _ = self._expect(kqtc.asm.lexer.TokenKind.LPAREN, "`(`")
+        var t : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.FUNCTION, name, ftok)
+        self._skip_eols()
+        // `fn()`: no parameter -- the type of a free function without one
+        while not self._at(kqtc.asm.lexer.TokenKind.RPAREN) {
+            t.members.append(self._type_ref(true))
+            self._skip_eols()
+            if self._at(kqtc.asm.lexer.TokenKind.COMMA) {
+                self._advance()
+                continue
+            }
+            break
+        }
+        _ = self._expect(kqtc.asm.lexer.TokenKind.RPAREN, "`,` or `)`")
+        if self._at(kqtc.asm.lexer.TokenKind.ARROW) {
+            self._advance()
+            t.ret = self._type_ref(true)
+        }
+        return self.tree.add_type(t)
+    }
+
+    /# `fnobj(T, ...) [-> R]` where a member's type goes: a function value's signature, its storage `__nx_funcobj`. #/
+    fn _fnobj_spec(tok : kqtc.asm.lexer.Token) var -> int32 {
+        self._advance()
+        _ = self._expect(kqtc.asm.lexer.TokenKind.LPAREN, "`(`")
+        var t : kqtc.asm.ast.TypeDef = kqtc.asm.ast.TypeDef(kqtc.asm.ast.TypeKind.FUNCTION, "", tok)
+        t.fnobj = true
+        self._skip_eols()
+        while not self._at(kqtc.asm.lexer.TokenKind.RPAREN) {
+            t.members.append(self._type_ref(true))
+            self._skip_eols()
+            if self._at(kqtc.asm.lexer.TokenKind.COMMA) {
+                self._advance()
+                continue
+            }
+            break
+        }
+        _ = self._expect(kqtc.asm.lexer.TokenKind.RPAREN, "`,` or `)`")
+        if self._at(kqtc.asm.lexer.TokenKind.ARROW) {
+            self._advance()
+            t.ret = self._type_ref(true)
+        }
+        return self.tree.add_type(t)
+    }
+
+    fn _struct_spec(name : kqtc.asm.lexer.Token) var {
+        var stok : kqtc.asm.lexer.Token = self._cur()
+        var idx : int32 = self._define_aggregate(name, kqtc.asm.ast.TypeKind.STRUCT, stok)
+        self._advance()
+        self._skip_eols()
+        _ = self._expect(kqtc.asm.lexer.TokenKind.LBRACE, "`{{`")
+        var t : kqtc.asm.ast.TypeDef = self.tree.types[idx]
+        self._skip_eols()
+        while not self._at(kqtc.asm.lexer.TokenKind.RBRACE) {
+            var fname : kqtc.asm.lexer.Token = self._expect_ident("a field name")
+            self._skip_eols()
+            _ = self._expect(kqtc.asm.lexer.TokenKind.COLON, "`:`")
+            var ftype : int32 = self._type_ref(true)
+            t.fields.append(kqtc.asm.ast.Field(fname.text, ftype, fname))
+            self._skip_eols()
+            if self._at(kqtc.asm.lexer.TokenKind.COMMA) {
+                self._advance()
+                self._skip_eols()
+                continue
+            }
+            break
+        }
+        _ = self._expect(kqtc.asm.lexer.TokenKind.RBRACE, "`,` or `}}`")
+        self._end_statement()
+    }
+
+    /#
+     The type index a struct or class definition fills: a new type registered
+     now (so its members can refer to it), or the one a `forward` declaration
+     created. A forward-declared STRUCT moves to the definition's
+     place in the type order; a class stays where it was declared.
+    #/
+    fn _define_aggregate(name : kqtc.asm.lexer.Token, kind : enum kqtc.asm.ast.TypeKind, tok : kqtc.asm.lexer.Token) var -> int32 {
+        if self.tree.type_names.contains(name.text) {
+            var idx : int32 = self.tree.type_names[name.text]
+            var t : kqtc.asm.ast.TypeDef = self.tree.types[idx]
+            if not t.forward or t.kind != kind {
+                self._redefined(name.text, name)
+                throw SyntaxBail()
+            }
+            if t.defined {
+                _ = self._error(kqtc.asm.errors.REDEFINED, name, "`" + name.text + "` is already defined")
+                throw SyntaxBail()
+            }
+            t.defined = true
+            // A struct or a class is built where it is defined, not where it was declared
+            // `forward` (its id is given ahead): its fields name the types defined between the
+            // two -- otherwise a class's would take the id 0 (int8) for them.
+            if kind == kqtc.asm.ast.TypeKind.STRUCT or kind == kqtc.asm.ast.TypeKind.CLASS {
+                t.tok = tok
+                var order : array<int32> = []
+                var i : int32 = 0
+                while i < self.tree.type_order.len() {
+                    if self.tree.type_order[i] != idx {
+                        order.append(self.tree.type_order[i])
+                    }
+                    i = i + 1
+                }
+                order.append(idx)
+                self.tree.type_order = order
+            }
+            return idx
+        }
+        return self._register_type(name.text, kqtc.asm.ast.TypeDef(kind, name.text, tok), name)
+    }
+
+    fn _class_spec(name : kqtc.asm.lexer.Token, is_actor : bool, is_interface : bool, exclusive : bool) var {
+        var ctok : kqtc.asm.lexer.Token = self._cur()
+        var idx : int32 = self._define_aggregate(name, kqtc.asm.ast.TypeKind.CLASS, ctok)
+        var t : kqtc.asm.ast.TypeDef = self.tree.types[idx]
+        if t.forward and (t.is_actor != is_actor or t.is_interface != is_interface) {
+            _ = self._error(kqtc.asm.errors.BAD_TYPE_SPEC, name, "`" + name.text + "` was declared `forward` as " + kqtc.asm.parser.class_word(t.is_actor, t.is_interface) + ": define it so")
+        }
+        t.is_actor = is_actor
+        t.is_interface = is_interface
+        t.exclusive = exclusive
+        self._advance()
+        self._skip_eols()
+        // the classes it extends, then the interfaces it implements, in the order of its parents
+        for var word in ["extends", "implements"] {
+            if not self._cur().is_keyword(word) {
+                continue
+            }
+            self._advance()
+            while true {
+                self._skip_eols()
+                var p : kqtc.asm.lexer.Token = self._expect_ident(word == "extends" ? "the name of a parent" : "the name of an interface")
+                t.parents.append(kqtc.asm.ast.Parent(p.text, p))
+                self._skip_eols()
+                if self._at(kqtc.asm.lexer.TokenKind.COMMA) {
+                    self._advance()
+                    continue
+                }
+                break
+            }
+        }
+        _ = self._expect(kqtc.asm.lexer.TokenKind.LBRACE, "`{{`")
+        self._skip_eols()
+        while not self._at(kqtc.asm.lexer.TokenKind.RBRACE) {
+            // `public`, `private` or `protected` first, or no visibility: a member without one
+            // has no modifier, as the members the compiler makes (an iterator's, a
+            // generator's)
+            var access : kqtc.asm.lexer.Token = self._cur()
+            var mods : array<string> = []
+            if access.is_keyword("public") or access.is_keyword("private") or access.is_keyword("protected") {
+                mods.append(access.text)
+                self._advance()
+            }
+            while self._cur().is_keyword("virtual") or self._cur().is_keyword("static") or self._cur().is_keyword("transient") or self._cur().is_keyword("signal") {
+                mods.append(self._cur().text)
+                self._advance()
+            }
+            if self._at(kqtc.asm.lexer.TokenKind.AT) {
+                self._advance()
+                var mname : kqtc.asm.lexer.Token = self._expect_ident("a method name")
+                self._skip_eols()
+                _ = self._expect(kqtc.asm.lexer.TokenKind.COLON, "`:`")
+                self._skip_eols()
+                var ft : int32 = self._fn_spec("", mname)
+                var m : kqtc.asm.ast.Method = kqtc.asm.ast.Method(mname.text, ft, mname)
+                m.mods = mods
+                t.methods.append(m)
+            } else {
+                var fname : kqtc.asm.lexer.Token = self._expect_ident("a field name or `@` and a method name")
+                self._skip_eols()
+                _ = self._expect(kqtc.asm.lexer.TokenKind.COLON, "`:`")
+                var ftype : int32 = self._type_ref(true)
+                var f : kqtc.asm.ast.Field = kqtc.asm.ast.Field(fname.text, ftype, fname)
+                f.mods = mods
+                t.fields.append(f)
+            }
+            self._skip_eols()
+            if self._at(kqtc.asm.lexer.TokenKind.COMMA) {
+                self._advance()
+                self._skip_eols()
+                continue
+            }
+            break
+        }
+        _ = self._expect(kqtc.asm.lexer.TokenKind.RBRACE, "`,` or `}}`")
+        self._end_statement()
+    }
+}
+
+/# How a class-like type is named in a message: `a class`, `an interface`, `an actor class`, `an actor interface`. #/
+fn class_word(is_actor : bool, is_interface : bool) -> string {
+    if is_actor {
+        return is_interface ? "an `actor interface`" : "an `actor class`"
+    }
+    return is_interface ? "an `interface`" : "a `class`"
+}
+
+/# Whether `t` starts an `.extern`'s complement: `from`, or a `=` written without it. #/
+fn _starts_complement(t : kqtc.asm.lexer.Token) -> bool {
+    return (t.kind == kqtc.asm.lexer.TokenKind.IDENT and t.text == "from") or t.kind == kqtc.asm.lexer.TokenKind.EQUAL
+}
+
+/# Whether `w` is a fingerprint as NXA writes it: `0x` and 16 hexadecimal digits. #/
+fn _is_fingerprint(w : string) -> bool {
+    if w.len() != 18 or not (w.starts_with("0x") or w.starts_with("0X")) {
+        return false
+    }
+    var i : int32 = 2
+    while i < 18 {
+        if not "0123456789abcdefABCDEF".contains(w.substring(i, i + 1)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}

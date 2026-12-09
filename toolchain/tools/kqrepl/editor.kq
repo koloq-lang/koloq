@@ -1,0 +1,794 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqrepl
+
+// koloq-repl: the line editor of a terminal session. It edits an entry of one or more
+// lines in raw mode, inline -- the terminal's scrollback stays --, redrawing the entry after
+// each key: highlighted, wrapped at the terminal's width, the cursor where it is. Enter submits
+// when the entry's brackets are closed, opens an indented line otherwise; Alt-Enter always
+// opens a line. Up and Down move in the entry, then in the history; Tab completes; Ctrl-R
+// searches the history. Keys come from the terminal, or from a script of key names
+// (KOLOQ_REPL_KEYS, the tests), which draws nothing.
+
+import io
+import io.file
+import fs
+import os
+import term
+import encoding.json
+
+const PROMPT : string = "koloq> "
+const PROMPT_MORE : string = "  ...> "
+const PROMPT_WIDTH : int32 = 7
+const INDENT : string = "    "
+const HISTORY_MAX : int32 = 1000
+
+/# Where keys come from: the terminal, or a script of key names, one a line. #/
+class KeySource {
+    var scripted : bool
+    var script : array<string>
+    var next : int32
+
+    fn init() var {
+        self.scripted = false
+        self.script = []
+        self.next = 0
+    }
+
+    /#
+    The next key. A script line is a key name -- ENTER, TAB, BACKSPACE, DELETE, ESCAPE, UP,
+    DOWN, LEFT, RIGHT, HOME, END, CTRL_C --, `CTRL <letter>`, `ALT <letter>`, `ALT ENTER`,
+    `TEXT <text>` (one key a character), `PASTE <text>` (`\n` a line break) or `RAW <text>`.
+    Null (the CHAR key with an empty text) at the end of the script.
+    #/
+    fn read() var -> term.KeyEvent {
+        if not self.scripted {
+            return term.read_key()
+        }
+        if self.next >= self.script.len() {
+            return term.KeyEvent(term.Key.CHAR, ' ', "", false, false)
+        }
+        var line : string = self.script[self.next]
+        self.next = self.next + 1
+        return scripted_key(line)
+    }
+}
+
+/# The key a script line names (KeySource.read). #/
+fn scripted_key(line : string) -> term.KeyEvent {
+    var space : int32 = line.find(" ")
+    var word : string = line
+    var rest : string = ""
+    if space >= 0 {
+        word = line.substring(0, space)
+        rest = line.substring(space + 1, line.len())
+    }
+    if word == "CTRL" and rest.len() == 1 {
+        return term.KeyEvent(term.Key.CHAR, rest[0], rest, true, false)
+    }
+    if word == "ALT" {
+        if rest == "ENTER" {
+            return term.KeyEvent(term.Key.ENTER, '\n', "\u0x1B\n", false, true)
+        }
+        return term.KeyEvent(term.Key.CHAR, rest[0], "\u0x1B" + rest, false, true)
+    }
+    if word == "PASTE" {
+        return term.KeyEvent(term.Key.CHAR, ' ', "\u0x1B[200~" + rest.replace("\\n", "\n") + "\u0x1B[201~", false, false)
+    }
+    if word == "RAW" {
+        return term.KeyEvent(term.Key.CHAR, ' ', rest.replace("\\e", "\u0x1B"), false, false)
+    }
+    if word == "TEXT" {
+        return term.KeyEvent(term.Key.CHAR, ' ', "\u0x1F" + rest, false, false)   // expanded by the editor, one key a character
+    }
+    var keys : map<string, enum term.Key> = {"ENTER": term.Key.ENTER, "TAB": term.Key.TAB, "BACKSPACE": term.Key.BACKSPACE, "DELETE": term.Key.DELETE, "ESCAPE": term.Key.ESCAPE, "UP": term.Key.UP, "DOWN": term.Key.DOWN, "LEFT": term.Key.LEFT, "RIGHT": term.Key.RIGHT, "HOME": term.Key.HOME, "END": term.Key.END, "CTRL_C": term.Key.CTRL_C}
+    if keys.contains(word) {
+        return term.KeyEvent(keys[word], ' ', "", word == "CTRL_C", false)
+    }
+    return term.KeyEvent(term.Key.CHAR, ' ', "\u0x1F" + line, false, false)
+}
+
+/# The width a line takes on the screen. #/
+fn width_of(text : string) -> int32 {
+    return term.visible_len(text)
+}
+
+/# Whether `c` is part of a word (an identifier, a path `a.b`). #/
+fn word_char(c : char) -> bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+}
+
+/# What the editor gave back: an entry, the end of the input, or an entry cancelled. #/
+class Edited {
+    var text : string
+    var eof : bool
+
+    fn init(text : string, eof : bool) var {
+        self.text = text
+        self.eof = eof
+    }
+}
+
+/# The editor of a session: the entry being written, the history, what was cut. #/
+class Editor {
+    var keys : KeySource
+    var completer : Completer
+    var color : bool
+    var draw : bool
+    var lines : array<string>
+    var row : int32
+    var col : int32
+    var history : array<string>
+    var history_file : string
+    var hist_pos : int32
+    var draft : string
+    var killed : string
+    /# What the last drawing left: the rows it took, the row of the cursor in them. #/
+    var drawn_rows : int32
+    var cursor_row : int32
+    var last_tab : bool
+
+    fn init(keys : KeySource, completer : Completer, color : bool, history_file : string) var {
+        self.keys = keys
+        self.completer = completer
+        self.color = color
+        self.draw = not keys.scripted
+        self.lines = [""]
+        self.row = 0
+        self.col = 0
+        self.history = []
+        self.history_file = history_file
+        self.hist_pos = 0
+        self.draft = ""
+        self.killed = ""
+        self.drawn_rows = 1
+        self.cursor_row = 0
+        self.last_tab = false
+        self.load_history()
+    }
+
+    // --- the history --------------------------------------------------------------------
+
+    /# Read the history file: one JSON string a line (an entry may have several lines). #/
+    fn load_history() var {
+        if self.history_file.len() == 0 or not fs.exists(self.history_file) {
+            return
+        }
+        try {
+            for var line in io.file.read_file(self.history_file).split("\n") {
+                if line.len() > 0 {
+                    self.history.append(encoding.json.parse(line).as_string())
+                }
+            }
+        } catch (e : Exception) {
+            // an unreadable history is an empty one
+        }
+        while self.history.len() > HISTORY_MAX {
+            self.history.remove(0)
+        }
+        self.hist_pos = self.history.len()
+    }
+
+    /# Keep `entry` in the history, and in its file. #/
+    fn remember(entry : string) var {
+        if entry.trim().len() == 0 {
+            return
+        }
+        if self.history.len() == 0 or self.history[self.history.len() - 1] != entry {
+            self.history.append(entry)
+            if self.history_file.len() > 0 {
+                try {
+                    var dir : string = parent_dir(self.history_file)
+                    if dir.len() > 0 and not fs.exists(dir) {
+                        fs.mkdir(dir)
+                    }
+                    var text : string = ""
+                    var first : int32 = 0
+                    if self.history.len() > HISTORY_MAX {
+                        first = self.history.len() - HISTORY_MAX
+                    }
+                    var i : int32 = first
+                    while i < self.history.len() {
+                        text = text + encoding.json.stringify(encoding.json.json_string(self.history[i])) + "\n"
+                        i = i + 1
+                    }
+                    io.file.write_file(self.history_file, text)
+                } catch (e : Exception) {
+                    // a history that cannot be written is not kept: the session goes on
+                }
+            }
+        }
+        self.hist_pos = self.history.len()
+    }
+
+    /# Show the history entry `at` (history.len(): the entry being written). #/
+    fn show_history(at : int32) var {
+        if at < 0 or at > self.history.len() {
+            return
+        }
+        if self.hist_pos == self.history.len() {
+            self.draft = self.text()
+        }
+        self.hist_pos = at
+        var text : string = self.draft
+        if at < self.history.len() {
+            text = self.history[at]
+        }
+        self.lines = text.split("\n")
+        self.row = self.lines.len() - 1
+        self.col = self.lines[self.row].len()
+    }
+
+    // --- the entry ----------------------------------------------------------------------
+
+    fn text() -> string {
+        return self.lines.join("\n")
+    }
+
+    fn reset() var {
+        self.lines = [""]
+        self.row = 0
+        self.col = 0
+        self.hist_pos = self.history.len()
+        self.draft = ""
+        self.drawn_rows = 1
+        self.cursor_row = 0
+    }
+
+    fn insert(s : string) var {
+        for var c in s.chars() {
+            if c == '\r' {
+                continue
+            }
+            if c == '\n' {
+                self.split_line("")
+                continue
+            }
+            var line : string = self.lines[self.row]
+            self.lines[self.row] = line.substring(0, self.col) + cast<string>(c) + line.substring(self.col, line.len())
+            self.col = self.col + 1
+        }
+    }
+
+    /# Break the line at the cursor; the new line starts with `indent`. #/
+    fn split_line(indent : string) var {
+        var line : string = self.lines[self.row]
+        var head : string = line.substring(0, self.col)
+        var tail : string = line.substring(self.col, line.len())
+        self.lines[self.row] = head
+        self.lines.insert(self.row + 1, indent + tail)
+        self.row = self.row + 1
+        self.col = indent.len()
+    }
+
+    /# A new line, indented as the current one, one level more after an opening bracket. #/
+    fn new_line() var {
+        var line : string = self.lines[self.row]
+        var indent : string = ""
+        var i : int32 = 0
+        while i < line.len() and line[i] == ' ' {
+            indent = indent + " "
+            i = i + 1
+        }
+        var before : string = line.substring(0, self.col).trim()
+        if before.ends_with("{{") or before.ends_with("[") or before.ends_with("(") {
+            indent = indent + INDENT
+        }
+        self.split_line(indent)
+    }
+
+    /# A closing bracket typed after the indentation alone: the line goes one level back. #/
+    fn dedent_for(c : char) var {
+        if c != '}' and c != ']' and c != ')' {
+            return
+        }
+        var line : string = self.lines[self.row]
+        if line.substring(0, self.col).trim().len() == 0 and self.col >= INDENT.len() {
+            self.lines[self.row] = line.substring(INDENT.len(), line.len())
+            self.col = self.col - INDENT.len()
+        }
+    }
+
+    fn backspace() var {
+        if self.col > 0 {
+            var line : string = self.lines[self.row]
+            var n : int32 = 1
+            // a whole level of indentation at once
+            if line.substring(0, self.col).trim().len() == 0 and self.col % INDENT.len() == 0 {
+                n = INDENT.len()
+            }
+            self.lines[self.row] = line.substring(0, self.col - n) + line.substring(self.col, line.len())
+            self.col = self.col - n
+        } else if self.row > 0 {
+            var line : string = self.lines[self.row]
+            self.lines.remove(self.row)
+            self.row = self.row - 1
+            self.col = self.lines[self.row].len()
+            self.lines[self.row] = self.lines[self.row] + line
+        }
+    }
+
+    fn delete() var {
+        var line : string = self.lines[self.row]
+        if self.col < line.len() {
+            self.lines[self.row] = line.substring(0, self.col) + line.substring(self.col + 1, line.len())
+        } else if self.row + 1 < self.lines.len() {
+            self.lines[self.row] = line + self.lines[self.row + 1]
+            self.lines.remove(self.row + 1)
+        }
+    }
+
+    fn left() var {
+        if self.col > 0 {
+            self.col = self.col - 1
+        } else if self.row > 0 {
+            self.row = self.row - 1
+            self.col = self.lines[self.row].len()
+        }
+    }
+
+    fn right() var {
+        if self.col < self.lines[self.row].len() {
+            self.col = self.col + 1
+        } else if self.row + 1 < self.lines.len() {
+            self.row = self.row + 1
+            self.col = 0
+        }
+    }
+
+    fn word_left() var {
+        var line : string = self.lines[self.row]
+        if self.col == 0 {
+            self.left()
+            return
+        }
+        while self.col > 0 and not word_char(line[self.col - 1]) {
+            self.col = self.col - 1
+        }
+        while self.col > 0 and word_char(line[self.col - 1]) {
+            self.col = self.col - 1
+        }
+    }
+
+    fn word_right() var {
+        var line : string = self.lines[self.row]
+        if self.col >= line.len() {
+            self.right()
+            return
+        }
+        while self.col < line.len() and not word_char(line[self.col]) {
+            self.col = self.col + 1
+        }
+        while self.col < line.len() and word_char(line[self.col]) {
+            self.col = self.col + 1
+        }
+    }
+
+    fn kill_to_end() var {
+        var line : string = self.lines[self.row]
+        if self.col == line.len() and self.row + 1 < self.lines.len() {
+            self.killed = "\n"
+            self.delete()
+            return
+        }
+        self.killed = line.substring(self.col, line.len())
+        self.lines[self.row] = line.substring(0, self.col)
+    }
+
+    fn kill_to_start() var {
+        var line : string = self.lines[self.row]
+        self.killed = line.substring(0, self.col)
+        self.lines[self.row] = line.substring(self.col, line.len())
+        self.col = 0
+    }
+
+    fn kill_word_back() var {
+        var end : int32 = self.col
+        self.word_left()
+        var line : string = self.lines[self.row]
+        if self.col <= end and end <= line.len() {
+            self.killed = line.substring(self.col, end)
+            self.lines[self.row] = line.substring(0, self.col) + line.substring(end, line.len())
+        }
+    }
+
+    // --- drawing ------------------------------------------------------------------------
+
+    /# The rows a line of the entry takes, its prompt included, at `cols` columns. #/
+    fn rows_of(i : int32, cols : int32) -> int32 {
+        return (PROMPT_WIDTH + width_of(self.lines[i])) / cols + 1
+    }
+
+    /# Draw the entry where the last drawing was, then put the cursor in it. #/
+    fn redraw() var {
+        if not self.draw {
+            return
+        }
+        var cols : int32 = term.width()
+        if cols < 10 {
+            cols = 80
+        }
+        var out : string = ""
+        if self.cursor_row > 0 {
+            out = out + term.cursor_up(self.cursor_row)
+        }
+        out = out + "\r\u0x1B[J"
+        var i : int32 = 0
+        while i < self.lines.len() {
+            if i > 0 {
+                out = out + "\r\n"
+            }
+            var prompt : string = PROMPT
+            if i > 0 {
+                prompt = PROMPT_MORE
+            }
+            if self.color {
+                prompt = prompt_style(prompt)
+            }
+            var shown : string = self.lines[i]
+            if self.color {
+                shown = highlight(shown)
+            }
+            out = out + prompt + shown
+            i = i + 1
+        }
+        // where the drawing ended, where the cursor goes
+        var end_row : int32 = 0
+        var cur_row : int32 = 0
+        var cur_col : int32 = 0
+        i = 0
+        while i < self.lines.len() {
+            if i == self.row {
+                var before : int32 = PROMPT_WIDTH + width_of(self.lines[i].substring(0, self.col))
+                cur_row = end_row + before / cols
+                cur_col = before % cols
+            }
+            end_row = end_row + self.rows_of(i, cols)
+            i = i + 1
+        }
+        end_row = end_row - 1
+        var last : int32 = PROMPT_WIDTH + width_of(self.lines[self.lines.len() - 1])
+        if last > 0 and last % cols == 0 {
+            out = out + " \r"              // out of the pending wrap at the right margin
+        }
+        if end_row > cur_row {
+            out = out + term.cursor_up(end_row - cur_row)
+        }
+        out = out + "\r"
+        if cur_col > 0 {
+            out = out + term.cursor_forward(cur_col)
+        }
+        io.print(out)
+        io.flush()
+        self.drawn_rows = end_row + 1
+        self.cursor_row = cur_row
+    }
+
+    /# Leave the entry's drawing: the cursor after its last line. #/
+    fn finish_drawing() var {
+        if not self.draw {
+            return
+        }
+        var down : int32 = self.drawn_rows - 1 - self.cursor_row
+        var out : string = ""
+        if down > 0 {
+            out = out + term.cursor_down(down)
+        }
+        io.print(out + "\r\n")
+        io.flush()
+    }
+
+    /# Print `text` under the entry (completions, a message), then draw the entry again below it. #/
+    fn print_below(text : string) var {
+        if not self.draw {
+            return
+        }
+        self.finish_drawing()
+        io.print(text.replace("\n", "\r\n"))
+        if not text.ends_with("\n") {
+            io.print("\r\n")
+        }
+        self.drawn_rows = 1
+        self.cursor_row = 0
+        self.redraw()
+    }
+
+    // --- completion -------------------------------------------------------------------------
+
+    /# Tab: an indentation at the start of a line, else the word before the cursor completed. #/
+    fn complete() var {
+        var line : string = self.lines[self.row]
+        var before : string = line.substring(0, self.col)
+        if before.trim().len() == 0 {
+            self.insert(INDENT.substring(0, INDENT.len() - self.col % INDENT.len()))
+            return
+        }
+        var start : int32 = self.col
+        while start > 0 and (word_char(line[start - 1]) or line[start - 1] == '.' or line[start - 1] == ':') {
+            start = start - 1
+        }
+        var word : string = line.substring(start, self.col)
+        var found : array<string> = self.completer.candidates(word, self.row == 0 and start == 0)
+        if found.len() == 0 {
+            return
+        }
+        var common : string = common_prefix(found)
+        if common.len() > word.len() {
+            self.lines[self.row] = line.substring(0, start) + common + line.substring(self.col, line.len())
+            self.col = start + common.len()
+            self.last_tab = false
+            return
+        }
+        if found.len() == 1 {
+            return
+        }
+        if self.last_tab or not self.draw {
+            self.print_below(columns(found, term.width(), self.color))
+        }
+    }
+
+    // --- the history search -----------------------------------------------------------------
+
+    /# Ctrl-R: the history searched as the query is typed; Enter takes the entry, Escape or Ctrl-G gives up. #/
+    fn search() var {
+        var query : string = ""
+        var at : int32 = self.history.len()
+        var found_entry : string = ""
+        while true {
+            if self.draw {
+                var shown : string = found_entry.replace("\n", " ")
+                io.print("\r\u0x1B[J" + dim("(history) '" + query + "': ", self.color) + shown)
+                io.flush()
+            }
+            var k : term.KeyEvent = self.keys.read()
+            if k.key == term.Key.CHAR and k.text.len() == 0 and self.keys.scripted {
+                return
+            }
+            if k.key == term.Key.ENTER or k.key == term.Key.RIGHT or k.key == term.Key.LEFT {
+                if found_entry.len() > 0 {
+                    self.lines = found_entry.split("\n")
+                    self.row = self.lines.len() - 1
+                    self.col = self.lines[self.row].len()
+                }
+                break
+            }
+            if k.key == term.Key.ESCAPE or k.key == term.Key.CTRL_C or (k.key == term.Key.CHAR and k.ctrl and k.ch == 'g') {
+                break
+            }
+            if k.key == term.Key.BACKSPACE {
+                if query.len() > 0 {
+                    query = query.substring(0, query.len() - 1)
+                }
+                at = self.history.len()
+            } else if k.key == term.Key.CHAR and k.ctrl and k.ch == 'r' {
+                // the next older match
+            } else if k.key == term.Key.CHAR and not k.ctrl and not k.alt {
+                query = query + typed_text(k)
+                at = self.history.len()
+            }
+            // the newest entry before `at` that holds the query
+            var i : int32 = at - 1
+            found_entry = ""
+            while i >= 0 {
+                if self.history[i].contains(query) {
+                    found_entry = self.history[i]
+                    at = i
+                    break
+                }
+                i = i - 1
+            }
+        }
+        if self.draw {
+            io.print("\r\u0x1B[J")
+        }
+        self.drawn_rows = 1
+        self.cursor_row = 0
+    }
+
+    // --- the loop ---------------------------------------------------------------------------
+
+    /# Read one entry. #/
+    fn read() var -> Edited {
+        self.reset()
+        self.redraw()
+        var pasting : bool = false
+        while true {
+            var k : term.KeyEvent = self.keys.read()
+            var tab : bool = false
+            if k.key == term.Key.CHAR and k.text.len() == 0 and self.keys.scripted {
+                self.finish_drawing()
+                return Edited("", true)                     // the script ended
+            }
+            if k.key == term.Key.ENTER {
+                if k.alt or pasting {
+                    self.new_line()
+                } else if self.row == self.lines.len() - 1 and (open_brackets(self.text()) > 0 or try_value_waits(self.text())) {
+                    self.new_line()
+                } else {
+                    self.row = self.lines.len() - 1
+                    self.col = self.lines[self.row].len()
+                    self.redraw()
+                    self.finish_drawing()
+                    var entry : string = self.text()
+                    self.remember(entry)
+                    return Edited(entry, false)
+                }
+            } else if k.key == term.Key.CTRL_C {
+                if self.draw {
+                    io.print(dim("^C", self.color))
+                }
+                self.finish_drawing()
+                self.reset()
+            } else if k.key == term.Key.TAB {
+                self.complete()
+                tab = true
+            } else if k.key == term.Key.BACKSPACE {
+                if k.alt {
+                    self.kill_word_back()
+                } else {
+                    self.backspace()
+                }
+            } else if k.key == term.Key.DELETE {
+                self.delete()
+            } else if k.key == term.Key.LEFT {
+                self.left()
+            } else if k.key == term.Key.RIGHT {
+                self.right()
+            } else if k.key == term.Key.HOME {
+                self.col = 0
+            } else if k.key == term.Key.END {
+                self.col = self.lines[self.row].len()
+            } else if k.key == term.Key.UP {
+                if self.row > 0 {
+                    self.row = self.row - 1
+                    if self.col > self.lines[self.row].len() {
+                        self.col = self.lines[self.row].len()
+                    }
+                } else {
+                    self.show_history(self.hist_pos - 1)
+                }
+            } else if k.key == term.Key.DOWN {
+                if self.row + 1 < self.lines.len() {
+                    self.row = self.row + 1
+                    if self.col > self.lines[self.row].len() {
+                        self.col = self.lines[self.row].len()
+                    }
+                } else {
+                    self.show_history(self.hist_pos + 1)
+                }
+            } else if k.key == term.Key.CHAR {
+                if k.text.starts_with("\u0x1B[200~") {
+                    // a paste, in one read: its lines as they are
+                    var body : string = k.text.substring(6, k.text.len())
+                    var end : int32 = body.find("\u0x1B[201~")
+                    if end >= 0 {
+                        body = body.substring(0, end)
+                    } else {
+                        pasting = true
+                    }
+                    self.insert(body)
+                } else if k.text.starts_with("\u0x1B[201~") {
+                    pasting = false
+                } else if k.text == "\u0x1B[1;5D" or k.text == "\u0x1B[1;3D" or (k.alt and k.ch == 'b') {
+                    self.word_left()
+                } else if k.text == "\u0x1B[1;5C" or k.text == "\u0x1B[1;3C" or (k.alt and k.ch == 'f') {
+                    self.word_right()
+                } else if k.ctrl {
+                    var c : char = k.ch
+                    if c == 'a' {
+                        self.col = 0
+                    } else if c == 'e' {
+                        self.col = self.lines[self.row].len()
+                    } else if c == 'b' {
+                        self.left()
+                    } else if c == 'f' {
+                        self.right()
+                    } else if c == 'k' {
+                        self.kill_to_end()
+                    } else if c == 'u' {
+                        self.kill_to_start()
+                    } else if c == 'w' {
+                        self.kill_word_back()
+                    } else if c == 'y' {
+                        self.insert(self.killed)
+                    } else if c == 'p' {
+                        self.show_history(self.hist_pos - 1)
+                    } else if c == 'n' {
+                        self.show_history(self.hist_pos + 1)
+                    } else if c == 'r' {
+                        self.search()
+                    } else if c == 'l' {
+                        if self.draw {
+                            io.print(term.clear_screen() + term.cursor_to(1, 1))
+                        }
+                        self.drawn_rows = 1
+                        self.cursor_row = 0
+                    } else if c == 'd' {
+                        if self.text().len() == 0 {
+                            self.finish_drawing()
+                            return Edited("", true)
+                        }
+                        self.delete()
+                    }
+                } else if not k.alt {
+                    var typed : string = typed_text(k)
+                    if typed.len() == 1 {
+                        self.dedent_for(typed[0])
+                    }
+                    self.insert(typed)
+                }
+            }
+            self.last_tab = tab
+            self.redraw()
+        }
+        return Edited("", true)
+    }
+}
+
+/# The text a CHAR key types: its character, or the whole of a script's TEXT. #/
+fn typed_text(k : term.KeyEvent) -> string {
+    if k.text.starts_with("\u0x1F") {
+        return k.text.substring(1, k.text.len())
+    }
+    if k.text.len() > 1 and not k.text.starts_with("\u0x1B") {
+        return k.text                        // several characters in one read: a paste without its markers
+    }
+    return cast<string>(k.ch)
+}
+
+/# The directory of `path`. #/
+fn parent_dir(path : string) -> string {
+    var i : int32 = path.len() - 1
+    while i >= 0 and path[i] != '/' {
+        i = i - 1
+    }
+    if i <= 0 {
+        return ""
+    }
+    return path.substring(0, i)
+}
+
+/# The longest prefix the strings share. #/
+fn common_prefix(items : array<string>) -> string {
+    if items.len() == 0 {
+        return ""
+    }
+    var p : string = items[0]
+    for var s in items {
+        var n : int32 = 0
+        while n < p.len() and n < s.len() and p[n] == s[n] {
+            n = n + 1
+        }
+        p = p.substring(0, n)
+    }
+    return p
+}
+
+/# The candidates in columns at `width` columns. #/
+fn columns(items : array<string>, width : int32, color : bool) -> string {
+    var w : int32 = 0
+    for var s in items {
+        if s.len() > w {
+            w = s.len()
+        }
+    }
+    w = w + 2
+    var per_line : int32 = width / w
+    if per_line < 1 {
+        per_line = 1
+    }
+    var out : string = ""
+    var i : int32 = 0
+    while i < items.len() {
+        var cell : string = items[i]
+        while cell.len() < w {
+            cell = cell + " "
+        }
+        out = out + cell
+        if (i + 1) % per_line == 0 or i + 1 == items.len() {
+            out = out.rtrim() + "\n"
+        }
+        i = i + 1
+    }
+    return dim(out, color)
+}

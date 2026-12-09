@@ -1,0 +1,794 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The compatibility section (`COMPAT`, `doc/format/compat.md`): what a binary offers -- its
+package's identity and its declarations -- and what it depends on, each declaration with its
+ABI fingerprint, computed from what the binary declares so that every producer computes the
+same one.
+
+Encoding (little-endian): `version u16`, `flags u16`, the section's own strings (`count u32`,
+then `count ×` a length `u32` and its UTF-8 bytes), the offers (the package's name and version,
+string indexes or `0xFFFFFFFF`, then `count ×` (`kind u32`, `declaration u32`), sorted by the
+declaration's bytes), the depends (`count ×` a library: its module, its package's name and
+version, `flags u32` -- bit 0, optional --, `count ×` a declaration, sorted).
+
+@since 1.0
+#/
+module kqtc.format.compat
+
+import crypto
+import encoding.binary
+import encoding.codecs
+import kqtc.format.errors
+import kqtc.format.types
+import kqtc.format.object_relocation
+import kqtc.format.rtti
+import sort
+
+/# The version of the section this toolchain writes and reads. #/
+export const VERSION : uint16 = 1
+/# A string index that names nothing (no package). #/
+export const NONE : uint32 = 0xFFFF_FFFF
+
+/# The kinds of a declaration (`compat.md` 2.1). #/
+export const KIND_FUNCTION : uint32 = 1
+export const KIND_STRUCT : uint32 = 2
+export const KIND_ENUM : uint32 = 3
+export const KIND_CLASS : uint32 = 4
+export const KIND_TYPEDEF : uint32 = 5
+export const KIND_GLOBAL : uint32 = 6
+export const KIND_FIELD : uint32 = 7
+export const KIND_METHOD : uint32 = 8
+export const KIND_ENUM_VALUE : uint32 = 9
+export const KIND_CONSTANT : uint32 = 10
+
+/# An entry of `offers`: its kind and its declaration, `<binary name>#<fingerprint>`. #/
+export class Offer {
+    val kind : uint32
+    val declaration : string
+    fn init(kind : uint32, declaration : string) var {
+        self.kind = kind
+        self.declaration = declaration
+    }
+}
+
+/# A library of `depends`: its module, its package's identity ("" when unknown), whether the binary runs without it, the declarations it uses. #/
+export class Dependency {
+    var library : string
+    var package_name : string
+    var package_version : string
+    var optional : bool
+    var uses : array<string>
+    fn init(library : string) var {
+        self.library = library
+        self.package_name = ""
+        self.package_version = ""
+        self.optional = false
+        self.uses = []
+    }
+}
+
+/# A library of `linked`, linked in: its module, its package's identity, the fingerprint of its
+   offers (`offers_fingerprint`), and the SHA-256 of its file as it was linked. #/
+export class Linked {
+    var library : string
+    var package_name : string
+    var package_version : string
+    var offers : string
+    var content : array<uint8>
+    fn init(library : string) var {
+        self.library = library
+        self.package_name = ""
+        self.package_version = ""
+        self.offers = ""
+        self.content = []
+    }
+}
+
+/# The section of one binary. #/
+export class Section {
+    var flags : uint16
+    var package_name : string
+    var package_version : string
+    var offers : array<Offer>
+    var depends : array<Dependency>
+    var linked : array<Linked>
+
+    fn init() var {
+        self.flags = 0
+        self.package_name = ""
+        self.package_version = ""
+        self.offers = []
+        self.depends = []
+        self.linked = []
+    }
+
+    /# Whether it says nothing (no package, nothing offered, nothing used): a producer then writes no section. #/
+    fn is_empty() -> bool {
+        return self.package_name == "" and self.offers.len() == 0 and self.depends.len() == 0
+    }
+
+    /# The library `library` of `depends`, made when it is not there yet. #/
+    fn dependency(library : string) var -> Dependency {
+        for var d in self.depends {
+            if d.library == library {
+                return d
+            }
+        }
+        self.depends.append(Dependency(library))
+        return self.depends[self.depends.len() - 1]
+    }
+
+    /# Every list in its order: offers by their declaration's bytes, the libraries by their module's, each one's uses by theirs; a declaration listed once. #/
+    fn sort() var {
+        var offers : array<Offer> = []
+        var seen : map<string, bool> = {}
+        for var o in self.offers {
+            if o.declaration in seen {
+                continue
+            }
+            seen[o.declaration] = true
+            offers.append(o)
+        }
+        sort.sort_in_place_by(offers, kqtc.format.compat._by_declaration)
+        self.offers = offers
+        for var d in self.depends {
+            d.uses = kqtc.format.compat._sorted_set(d.uses)
+        }
+        sort.sort_in_place_by(self.depends, kqtc.format.compat._by_library)
+        var linked : array<Linked> = []
+        var met : map<string, bool> = {}
+        for var l in self.linked {
+            if not met.contains(l.library) {
+                met[l.library] = true
+                linked.append(l)
+            }
+        }
+        sort.sort_in_place_by(linked, kqtc.format.compat._by_linked)
+        self.linked = linked
+    }
+
+    /# The bytes of the section, sorted first. #/
+    fn encode() var -> array<uint8> {
+        self.sort()
+        var strings : array<string> = []
+        var index : map<string, uint32> = {}
+        var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        w.put_u16(kqtc.format.compat.VERSION)
+        w.put_u16(self.flags)
+        // the strings in the order the section names them
+        var body : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        body.put_u32(kqtc.format.compat._optional(strings, index, self.package_name))
+        body.put_u32(kqtc.format.compat._optional(strings, index, self.package_version))
+        body.put_u32(cast<uint32>(self.offers.len()))
+        for var o in self.offers {
+            body.put_u32(o.kind)
+            body.put_u32(kqtc.format.compat._string(strings, index, o.declaration))
+        }
+        body.put_u32(cast<uint32>(self.depends.len()))
+        for var d in self.depends {
+            body.put_u32(kqtc.format.compat._string(strings, index, d.library))
+            body.put_u32(kqtc.format.compat._optional(strings, index, d.package_name))
+            body.put_u32(kqtc.format.compat._optional(strings, index, d.package_version))
+            body.put_u32(d.optional ? cast<uint32>(1) : cast<uint32>(0))
+            body.put_u32(cast<uint32>(d.uses.len()))
+            for var u in d.uses {
+                body.put_u32(kqtc.format.compat._string(strings, index, u))
+            }
+        }
+        body.put_u32(cast<uint32>(self.linked.len()))
+        for var l in self.linked {
+            body.put_u32(kqtc.format.compat._string(strings, index, l.library))
+            body.put_u32(kqtc.format.compat._optional(strings, index, l.package_name))
+            body.put_u32(kqtc.format.compat._optional(strings, index, l.package_version))
+            body.put_u32(kqtc.format.compat._string(strings, index, l.offers))
+            var content : array<uint8> = l.content
+            while content.len() < 32 {
+                content.append(0)
+            }
+            body.put_bytes(content.slice(0, 32))
+        }
+        w.put_u32(cast<uint32>(strings.len()))
+        for var s in strings {
+            var b : array<uint8> = s.encode_utf8()
+            w.put_u32(cast<uint32>(b.len()))
+            w.put_bytes(b)
+        }
+        w.put_bytes(body.bytes())
+        return w.bytes()
+    }
+
+    /#
+     The section in `bytes`.
+     @throws CorruptedHeaderException  On a version greater than this toolchain's, or a section that runs past its bytes.
+    #/
+    static fn decode(bytes : array<uint8>) -> Section {
+        var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(bytes, encoding.binary.Endian.LITTLE)
+        if r.remaining() < 8 {
+            throw kqtc.format.errors.CorruptedHeaderException("COMPAT: {bytes.len()} bytes, shorter than its header")
+        }
+        var version : uint16 = r.get_u16()
+        if version > kqtc.format.compat.VERSION {
+            throw kqtc.format.errors.CorruptedHeaderException("COMPAT: version {version}, this toolchain reads up to {kqtc.format.compat.VERSION}")
+        }
+        var s : Section = Section()
+        s.flags = r.get_u16()
+        var n : uint32 = r.get_u32()
+        var strings : array<string> = []
+        var i : uint32 = 0
+        while i < n {
+            var len : uint32 = r.get_u32()
+            if cast<int64>(len) > cast<int64>(r.remaining()) {
+                throw kqtc.format.errors.CorruptedHeaderException("COMPAT: a string runs past the section")
+            }
+            strings.append(r.get_bytes(cast<uint64>(len)).from_utf8())
+            i = i + 1
+        }
+        s.package_name = kqtc.format.compat._at(strings, r.get_u32())
+        s.package_version = kqtc.format.compat._at(strings, r.get_u32())
+        var count : uint32 = r.get_u32()
+        i = 0
+        while i < count {
+            var kind : uint32 = r.get_u32()
+            s.offers.append(Offer(kind, kqtc.format.compat._at(strings, r.get_u32())))
+            i = i + 1
+        }
+        count = r.get_u32()
+        i = 0
+        while i < count {
+            var d : Dependency = Dependency(kqtc.format.compat._at(strings, r.get_u32()))
+            d.package_name = kqtc.format.compat._at(strings, r.get_u32())
+            d.package_version = kqtc.format.compat._at(strings, r.get_u32())
+            d.optional = (r.get_u32() & 1) != 0
+            var uses : uint32 = r.get_u32()
+            var k : uint32 = 0
+            while k < uses {
+                d.uses.append(kqtc.format.compat._at(strings, r.get_u32()))
+                k = k + 1
+            }
+            s.depends.append(d)
+            i = i + 1
+        }
+        if r.remaining() >= 4 {
+            count = r.get_u32()
+            i = 0
+            while i < count {
+                var l : Linked = Linked(kqtc.format.compat._at(strings, r.get_u32()))
+                l.package_name = kqtc.format.compat._at(strings, r.get_u32())
+                l.package_version = kqtc.format.compat._at(strings, r.get_u32())
+                l.offers = kqtc.format.compat._at(strings, r.get_u32())
+                l.content = r.get_bytes(32)
+                s.linked.append(l)
+                i = i + 1
+            }
+        }
+        return s
+    }
+}
+
+/# Whether `a` sorts before `b`, byte by byte (UTF-8). #/
+export fn before(a : string, b : string) -> bool {
+    // Strings compare by their UTF-8 bytes, which is their code points' order.
+    return a < b
+}
+
+/# The name part of a declaration, before its `#`. #/
+export fn name_of(declaration : string) -> string {
+    var at : int32 = declaration.find("#")
+    return at < 0 ? declaration : declaration.substring(0, at)
+}
+
+/# The declaration of `name` whose canonical text is `text`: `<name>#<fingerprint>`. #/
+export fn declaration(name : string, text : string) -> string {
+    return name + "#" + kqtc.format.compat.fingerprint(text)
+}
+
+/# The ABI fingerprint of a canonical text: the first 8 bytes of its SHA-256, 16 lowercase hexadecimal digits. #/
+export fn fingerprint(text : string) -> string {
+    return encoding.codecs.hex_encode(crypto.sha256(text.encode_utf8())).substring(0, 16).lower()
+}
+
+/# The words of a primitive type id (`compat.md` 3.1). #/
+export fn primitive_word(id : uint32) -> string {
+    val words : array<string> = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float32", "float64", "bool", "char", "string", "str_value", "string", "address", "wchar", "actor", "future"]
+    if id == 255 {
+        return "none"
+    }
+    if id < cast<uint32>(words.len()) {
+        return words[cast<int32>(id)]
+    }
+    return "type{id}"
+}
+
+/# The type `id` of `table` written in a canonical text: a primitive by its keyword, a named type by its binary name, a composite by its shape. #/
+export fn type_text(table : kqtc.format.types.TypeTable, id : uint32) -> string {
+    return kqtc.format.compat._type_text(table, id, 0)
+}
+
+fn _type_text(table : kqtc.format.types.TypeTable, id : uint32, depth : int32) -> string {
+    if id < 0x100 {
+        return kqtc.format.compat.primitive_word(id)
+    }
+    var at : int32 = table.find(id)
+    if at < 0 or depth > 32 {
+        return "type{id}"
+    }
+    var t : kqtc.format.types.TypeDef = table.types[at]
+    var k : uint8 = t.kind
+    if k == cast<uint8>(kqtc.format.types.TypeKind.ARRAY) {
+        var e : string = kqtc.format.compat._type_text(table, t.element_type_id, depth + 1)
+        return t.size == 0 ? "array<" + e + ">" : "array<" + e + ",{t.size}>"
+    }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.POINTER) {
+        return "pointer<" + kqtc.format.compat._type_text(table, t.element_type_id, depth + 1) + ">"
+    }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.FUTURE) {
+        return "future<" + kqtc.format.compat._type_text(table, t.element_type_id, depth + 1) + ">"
+    }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.STREAM) {
+        return "stream<" + kqtc.format.compat._type_text(table, t.element_type_id, depth + 1) + ">"
+    }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) {
+        return "tuple<" + kqtc.format.compat._list(table, t.elements, depth) + ">"
+    }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.VARIANT) {
+        return "variant<" + kqtc.format.compat._list(table, t.variant_types, depth) + ">"
+    }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.FUNCTION) {
+        return "fn(" + kqtc.format.compat._list(table, t.params, depth) + ")->" + kqtc.format.compat._type_text(table, t.return_type, depth + 1)
+    }
+    return t.name
+}
+
+fn _list(table : kqtc.format.types.TypeTable, ids : array<uint32>, depth : int32) -> string {
+    var out : array<string> = []
+    for var id in ids {
+        out.append(kqtc.format.compat._type_text(table, id, depth + 1))
+    }
+    return out.join(",")
+}
+
+/# The words of a class's modifiers: `exclusive`, then `actor` and `interface` from its kind; `-` when none. #/
+export fn class_words(t : kqtc.format.types.TypeDef) -> string {
+    var out : array<string> = []
+    if t.class_modifiers.contains(kqtc.format.types.CLASS_EXCLUSIVE) {
+        out.append("exclusive")
+    }
+    if t.kind == cast<uint8>(kqtc.format.types.TypeKind.ACTOR) or t.kind == cast<uint8>(kqtc.format.types.TypeKind.ACTOR_INTERFACE) {
+        out.append("actor")
+    }
+    if t.kind == cast<uint8>(kqtc.format.types.TypeKind.INTERFACE) or t.kind == cast<uint8>(kqtc.format.types.TypeKind.ACTOR_INTERFACE) {
+        out.append("interface")
+    }
+    return out.len() == 0 ? "-" : out.join(" ")
+}
+
+/# The words of a member's modifier bits, in the order of `compat.md` 3.2: `private protected static virtual transient signal` as they apply; `-` when none. #/
+export fn member_words(modifiers : array<uint32>, field : bool) -> string {
+    var out : array<string> = []
+    if modifiers.contains(4) { out.append("private") }
+    if modifiers.contains(16) { out.append("protected") }
+    if modifiers.contains(2) { out.append("static") }
+    if field {
+        if modifiers.contains(64) { out.append("transient") }
+    } else {
+        if modifiers.contains(1) { out.append("virtual") }
+        if modifiers.contains(32) { out.append("signal") }
+    }
+    return out.len() == 0 ? "-" : out.join(" ")
+}
+
+/# The signature type of a method entry: its function type as the binary declares it, `self` first. #/
+export fn signature_text(table : kqtc.format.types.TypeTable, m : kqtc.format.types.MethodDef) -> string {
+    return "fn(" + kqtc.format.compat._list(table, m.params, 0) + ")->" + kqtc.format.compat.type_text(table, m.return_type)
+}
+
+/#
+ The canonical text of the type entry `t` (a struct, an enum, a class, a typedef); "" for another
+ kind. An enum's is its header; a class's is its shape -- its parents, its fields that are not
+ `static`, its virtual methods (all the methods of an interface), in order. A value, a method
+ that is not virtual, a `static` field added refuse nothing: a user records its own entry.
+#/
+export fn type_canonical(table : kqtc.format.types.TypeTable, t : kqtc.format.types.TypeDef) -> string {
+    var lines : array<string> = []
+    var k : uint8 = t.kind
+    if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) {
+        lines.append("struct " + t.name)
+        for var f in t.fields {
+            lines.append("field " + f.name + " " + kqtc.format.compat.type_text(table, f.type_id))
+        }
+    } else if k == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+        // its values are entries of their own: one added at the end refuses nothing
+        lines.append("enum " + t.name)
+    } else if t.is_class_like() {
+        // its shape: what a user's code depends on whatever members it uses
+        var is_interface : bool = k == cast<uint8>(kqtc.format.types.TypeKind.INTERFACE) or k == cast<uint8>(kqtc.format.types.TypeKind.ACTOR_INTERFACE)
+        lines.append("class " + t.name + " " + kqtc.format.compat.class_words(t))
+        for var p in t.parents {
+            lines.append("parent " + kqtc.format.compat.type_text(table, p))
+        }
+        for var f in t.fields {
+            if not f.modifiers.contains(2) {
+                lines.append("field " + f.name + " " + kqtc.format.compat.type_text(table, f.type_id) + " " + kqtc.format.compat.member_words(f.modifiers, true))
+            }
+        }
+        for var m in t.methods {
+            if is_interface or m.modifiers.contains(1) {
+                lines.append("method " + m.name + " " + kqtc.format.compat.member_words(m.modifiers, false) + " " + kqtc.format.compat.signature_text(table, m))
+            }
+        }
+    } else if k == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+        lines.append("typedef " + t.name + " " + kqtc.format.compat.type_text(table, t.base_type_id))
+        // the type it names, whole: a struct or an enum written inline is offered by no entry of
+        // its own, and a field of it retyped changes the typedef
+        var at : int32 = table.find(t.base_type_id)
+        if at >= 0 and table.types[at].kind != cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            var base : string = kqtc.format.compat.type_canonical(table, table.types[at])
+            if base != "" {
+                lines.append(base)
+            }
+        }
+    } else {
+        return ""
+    }
+    return lines.join("\n")
+}
+
+/# The kind a type entry is offered as (`KIND_STRUCT`...); 0 for a type that is not offered. #/
+export fn type_kind(t : kqtc.format.types.TypeDef) -> uint32 {
+    var k : uint8 = t.kind
+    if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) { return kqtc.format.compat.KIND_STRUCT }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.ENUM) { return kqtc.format.compat.KIND_ENUM }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) { return kqtc.format.compat.KIND_TYPEDEF }
+    if t.is_class_like() { return kqtc.format.compat.KIND_CLASS }
+    return 0
+}
+
+/#
+ The offers of a type entry: the type itself, then each of its members as an entry of its own
+ (a field, a method, a value of an enum), each with its declaration.
+#/
+export fn type_offers(table : kqtc.format.types.TypeTable, t : kqtc.format.types.TypeDef) -> array<Offer> {
+    var out : array<Offer> = []
+    var kind : uint32 = kqtc.format.compat.type_kind(t)
+    if kind == 0 {
+        return out
+    }
+    out.append(Offer(kind, kqtc.format.compat.declaration(t.name, kqtc.format.compat.type_canonical(table, t))))
+    if t.kind == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+        // the values of an enum the typedef names, under the typedef's name: those of an enum
+        // written inline have no entry of their own
+        var at : int32 = table.find(t.base_type_id)
+        if at >= 0 and table.types[at].kind == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+            out.extend(kqtc.format.compat._value_offers(t.name, table.types[at]))
+        }
+    } else if t.kind == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) {
+        for var f in t.fields {
+            var name : string = t.name + "." + f.name
+            out.append(Offer(kqtc.format.compat.KIND_FIELD, kqtc.format.compat.declaration(name, "field " + name + " " + kqtc.format.compat.type_text(table, f.type_id) + " -")))
+        }
+    } else if t.kind == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+        out.extend(kqtc.format.compat._value_offers(t.name, t))
+    } else if t.is_class_like() {
+        for var f in t.fields {
+            var name : string = t.name + "." + f.name
+            out.append(Offer(kqtc.format.compat.KIND_FIELD, kqtc.format.compat.declaration(name, "field " + name + " " + kqtc.format.compat.type_text(table, f.type_id) + " " + kqtc.format.compat.member_words(f.modifiers, true))))
+        }
+        for var m in t.methods {
+            var name : string = t.name + "." + m.name
+            out.append(Offer(kqtc.format.compat.KIND_METHOD, kqtc.format.compat.declaration(name, "method " + name + " " + kqtc.format.compat.member_words(m.modifiers, false) + " " + kqtc.format.compat.signature_text(table, m))))
+        }
+    }
+    return out
+}
+
+/# The values of the enum `e`, each an entry named `<owner>.<value>`. #/
+fn _value_offers(owner : string, e : kqtc.format.types.TypeDef) -> array<Offer> {
+    var out : array<Offer> = []
+    var i : int32 = 0
+    while i < e.enum_names.len() {
+        var name : string = owner + "." + e.enum_names[i]
+        out.append(Offer(kqtc.format.compat.KIND_ENUM_VALUE, kqtc.format.compat.declaration(name, "value " + name + " {e.enum_values[i]}")))
+        i = i + 1
+    }
+    return out
+}
+
+/#
+ The declarations of `section` that a binary naming `used` depends on, in the order of the
+ section (`compat.md` 2): each offer named in `used`, and every value of an enum named there --
+ a value the library hands back may be any of them, not only those the binary writes.
+#/
+export fn depended(section : Section, used : map<string, bool>) -> array<string> {
+    var out : array<string> = []
+    for var o in section.offers {
+        var name : string = kqtc.format.compat.name_of(o.declaration)
+        if name in used {
+            out.append(o.declaration)
+        } else if o.kind == kqtc.format.compat.KIND_ENUM_VALUE and kqtc.format.compat.owner_of(name) in used {
+            out.append(o.declaration)
+        }
+    }
+    return out
+}
+
+/# The type a member's name `name` (`geo_Color.RED`) belongs to; `name` itself when it is no member. #/
+export fn owner_of(name : string) -> string {
+    var i : int32 = name.len() - 1
+    while i > 0 {
+        if name.char_at(i) == '.' {
+            return name.substring(0, i)
+        }
+        i = i - 1
+    }
+    return name
+}
+
+/#
+ The name a message shows for the declaration the binary names `name`, of the library `library`
+ (`compat.md` 2): the source's -- the module's dots back, a member after a dot, no signature key
+ (`geo_Shape@area_s0123456789` and `geo_Shape.area_s0123456789` of `geo`: `geo.Shape.area`). A
+ name the library's prefix does not start (`__init__geo`, an instance `Box<int32>`) is shown as
+ it is.
+#/
+export fn readable(name : string, library : string) -> string {
+    var prefix : string = library.replace(".", "_") + "_"
+    if library == "" or not name.starts_with(prefix) {
+        return name
+    }
+    var rest : string = name.substring(prefix.len(), name.len()).replace("@", ".")
+    var out : string = ""
+    var i : int32 = 0
+    while i < rest.len() {
+        if kqtc.format.compat._signature_key_at(rest, i) {
+            i = i + 12
+            continue
+        }
+        out = out + "{rest.char_at(i)}"
+        i = i + 1
+    }
+    return library + "." + out
+}
+
+/# Whether a signature key (`_s` and 10 lowercase hexadecimal digits) ends a name at `i` of `s`, before a dot or the end. #/
+fn _signature_key_at(s : string, i : int32) -> bool {
+    if i + 12 > s.len() or s.char_at(i) != '_' or s.char_at(i + 1) != 's' {
+        return false
+    }
+    if i + 12 < s.len() and s.char_at(i + 12) != '.' {
+        return false
+    }
+    var k : int32 = i + 2
+    while k < i + 12 {
+        var c : char = s.char_at(k)
+        if not ((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f')) {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+/# The word a message gives the kind `kind` of an offer (`function`, `field`, `enum value`...). #/
+export fn kind_word(kind : uint32) -> string {
+    if kind == kqtc.format.compat.KIND_FUNCTION { return "function" }
+    if kind == kqtc.format.compat.KIND_STRUCT { return "struct" }
+    if kind == kqtc.format.compat.KIND_ENUM { return "enum" }
+    if kind == kqtc.format.compat.KIND_CLASS { return "class" }
+    if kind == kqtc.format.compat.KIND_TYPEDEF { return "typedef" }
+    if kind == kqtc.format.compat.KIND_GLOBAL { return "global" }
+    if kind == kqtc.format.compat.KIND_FIELD { return "field" }
+    if kind == kqtc.format.compat.KIND_METHOD { return "method" }
+    if kind == kqtc.format.compat.KIND_ENUM_VALUE { return "enum value" }
+    if kind == kqtc.format.compat.KIND_CONSTANT { return "constant" }
+    return "declaration"
+}
+
+/# What an object offers (`compat.md` 2): its exported functions and globals, its exported types and their members. #/
+export fn own_offers(r : kqtc.format.object_relocation.ObjectRelocation) -> array<Offer> {
+    return kqtc.format.compat.own_offers_with(r, {}, {}, [])
+}
+
+/#
+ What an object offers, with what its compiler knows beyond the object: per function, what
+ each declared parameter adds to its type (`var`, a tab, its default value); per global,
+ whether it is a `val`; the constants it exports (name, type id, value, tab-separated).
+#/
+export fn own_offers_with(r : kqtc.format.object_relocation.ObjectRelocation, params : map<string, array<string>>,
+                          vals : map<string, bool>, consts : array<string>) -> array<Offer> {
+    var out : array<Offer> = []
+    var funcs : map<string, int32> = {}
+    var i : int32 = 0
+    while i < r.functions.len() {
+        funcs[r.pool.get(r.functions[i].name_idx)] = i
+        i = i + 1
+    }
+    for var e in r.exported_functions {
+        var at : int32 = e.name in funcs ? funcs[e.name] : -1
+        var extras : array<string> = e.name in params ? params[e.name] : []
+        out.append(kqtc.format.compat.function_offer_of(r, e.name, at, extras))
+    }
+    for var g in r.globals {
+        if g.exported {
+            var word : string = ""
+            if g.name in vals {
+                word = vals[g.name] ? " val" : " var"
+            }
+            out.append(Offer(kqtc.format.compat.KIND_GLOBAL, kqtc.format.compat.declaration(g.name,
+                "global " + g.name + " " + kqtc.format.compat.type_text(r.types, g.type_id) + word)))
+        }
+    }
+    for var c in consts {
+        var parts : array<string> = c.split("\t")
+        if parts.len() == 3 {
+            var id : uint32 = cast<uint32>(parts[1].parse_uint64())
+            out.append(Offer(kqtc.format.compat.KIND_CONSTANT, kqtc.format.compat.declaration(parts[0],
+                "const " + parts[0] + " " + kqtc.format.compat.type_text(r.types, id) + " = " + parts[2])))
+        }
+    }
+    for var name in r.exported_types {
+        var at : int32 = r.types.find_by_name(name)
+        if at >= 0 {
+            out.extend(kqtc.format.compat.type_offers(r.types, r.types.types[at]))
+        }
+    }
+    return out
+}
+
+/#
+ The binary names an object takes from other units, once each in the order first met: its
+ external symbols, its external types, the fields it reads of an external type
+ (`Owner.field`), the methods it calls by reference.
+#/
+export fn used_names(r : kqtc.format.object_relocation.ObjectRelocation) -> array<string> {
+    var out : array<string> = []
+    var seen : map<string, bool> = {}
+    var names : array<string> = []
+    for var x in r.externals {
+        names.append(x.name)
+    }
+    for var t in r.types.types {
+        if t.kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+            names.append(t.name)
+        }
+    }
+    for var fd in r.fields {
+        var at : int32 = r.types.find(fd.owner_type_id)
+        if at >= 0 and r.types.types[at].kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+            names.append(r.types.types[at].name + "." + r.pool.get(fd.name_idx))
+        }
+    }
+    for var m in r.method_refs {
+        names.append(m.name)
+    }
+    for var n in names {
+        if not seen.contains(n) {
+            seen[n] = true
+            out.append(n)
+        }
+    }
+    return out
+}
+
+/#
+ The offer of the function whose symbol is `symbol` and whose record is the `at`-th of `r`
+ (-1 when the object has none): `function <symbol> (<parameter>, ...) -> <result>`, each
+ parameter its type, `var` before it when it is one, ` = <value>` after it when it has a
+ default. `extras` gives that for the declared parameters, the last ones (a method's `self`
+ comes before them); without it, the types alone.
+#/
+export fn function_offer_of(r : kqtc.format.object_relocation.ObjectRelocation, symbol : string, at : int32,
+                            extras : array<string>) -> Offer {
+    if at < 0 {
+        return kqtc.format.compat.function_offer(symbol)
+    }
+    var f : kqtc.format.rtti.Func = r.functions[at]
+    var first : int32 = f.params.len() - extras.len()
+    var text : string = "function " + symbol + " ("
+    var i : int32 = 0
+    while i < f.params.len() {
+        if i > 0 {
+            text = text + ", "
+        }
+        var mark : string = ""
+        var value : string = ""
+        if i >= first and first >= 0 {
+            var parts : array<string> = extras[i - first].split("\t")
+            mark = parts[0]
+            value = parts.len() > 1 ? parts[1] : ""
+        }
+        if mark.len() > 0 {
+            text = text + mark + " "
+        }
+        text = text + kqtc.format.compat.type_text(r.types, f.params[i].type_id)
+        if value.len() > 0 {
+            text = text + " = " + value
+        }
+        i = i + 1
+    }
+    text = text + ") -> " + kqtc.format.compat.type_text(r.types, f.return_type_id)
+    return Offer(kqtc.format.compat.KIND_FUNCTION, kqtc.format.compat.declaration(symbol, text))
+}
+
+/# The offer of the function whose symbol is `symbol`, known by its symbol alone. #/
+export fn function_offer(symbol : string) -> Offer {
+    return Offer(kqtc.format.compat.KIND_FUNCTION, kqtc.format.compat.declaration(symbol, "function " + symbol))
+}
+
+/# The offer of the exported global `name` of the type `type_id`. #/
+export fn global_offer(table : kqtc.format.types.TypeTable, name : string, type_id : uint32) -> Offer {
+    return Offer(kqtc.format.compat.KIND_GLOBAL, kqtc.format.compat.declaration(name, "global " + name + " " + kqtc.format.compat.type_text(table, type_id)))
+}
+
+fn _string(var strings : array<string>, var index : map<string, uint32>, s : string) -> uint32 {
+    if not index.contains(s) {
+        index[s] = cast<uint32>(strings.len())
+        strings.append(s)
+    }
+    return index[s]
+}
+
+fn _optional(var strings : array<string>, var index : map<string, uint32>, s : string) -> uint32 {
+    if s == "" {
+        return kqtc.format.compat.NONE
+    }
+    return kqtc.format.compat._string(strings, index, s)
+}
+
+fn _at(strings : array<string>, i : uint32) -> string {
+    if i == kqtc.format.compat.NONE {
+        return ""
+    }
+    if i >= cast<uint32>(strings.len()) {
+        throw kqtc.format.errors.CorruptedHeaderException("COMPAT: string {i} of {strings.len()}")
+    }
+    return strings[cast<int32>(i)]
+}
+
+fn _sorted_set(xs : array<string>) -> array<string> {
+    var out : array<string> = []
+    var seen : map<string, bool> = {}
+    for var x in xs {
+        if x in seen {
+            continue
+        }
+        seen[x] = true
+        out.append(x)
+    }
+    sort.sort_in_place(out)
+    return out
+}
+
+// Two offers in the order of their declarations' bytes (`before`); a section lists a declaration once.
+fn _by_declaration(a : Offer, b : Offer) -> enum root.Ordering {
+    return kqtc.format.compat._ordering(a.declaration, b.declaration)
+}
+
+// Two libraries in the order of their modules' bytes; a section lists a library once.
+/# The fingerprint of what a section offers: of its declarations, sorted, one a line -- what a
+   loader compares to tell the same library (FC-7) from another of the same name. #/
+export fn offers_fingerprint(section : Section) -> string {
+    var decls : array<string> = []
+    for var o in section.offers {
+        decls.append(o.declaration)
+    }
+    return kqtc.format.compat.fingerprint(kqtc.format.compat._sorted_set(decls).join("\n"))
+}
+
+fn _by_linked(a : Linked, b : Linked) -> enum root.Ordering {
+    return kqtc.format.compat._ordering(a.library, b.library)
+}
+
+fn _by_library(a : Dependency, b : Dependency) -> enum root.Ordering {
+    return kqtc.format.compat._ordering(a.library, b.library)
+}
+
+fn _ordering(a : string, b : string) -> enum root.Ordering {
+    if a < b {
+        return root.Ordering.LESS
+    }
+    if b < a {
+        return root.Ordering.GREATER
+    }
+    return root.Ordering.EQUAL
+}

@@ -1,0 +1,238 @@
+/*
+A fake authorization server for the net.oauth tests: its metadata (RFC 8414),
+its key set, and its introspection endpoint (RFC 7662). The key set has one
+Ed25519 key at its first fetch, two afterwards (a key rotation). The client
+signs its test tokens with the same fixed keys.
+*/
+
+program issuer_server
+
+import io
+import os
+import text
+import crypto
+import crypto.jwt
+import encoding.json
+import encoding.codecs
+import net.url
+import net.http
+
+var issuer : string = ""
+var jwks_fetches : int32 = 0
+var device_polls : int32 = 0
+var revoked : int32 = 0
+
+fn first_key() -> crypto.jwt.Jwk {
+    return crypto.jwt.Jwk.parse("{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"key-1\"," +
+        "\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}}")
+}
+
+fn second_key() -> crypto.jwt.Jwk {
+    var seed : string = "the issuer's second key, 32 B..."
+    return crypto.jwt.Jwk.from_ed25519(seed.bytes(), "key-2")
+}
+
+fn json_response(status : int32, doc : encoding.json.JsonValue) -> net.http.Response {
+    var resp : net.http.Response = net.http.Response(status)
+    resp.headers().set("Content-Type", "application/json")
+    resp.set_body(encoding.json.stringify(doc).bytes())
+    return resp
+}
+
+fn metadata(req : net.http.Request) -> net.http.Response {
+    var doc : encoding.json.JsonValue = encoding.json.json_object()
+    doc.set("issuer", encoding.json.json_string(issuer))
+    doc.set("jwks_uri", encoding.json.json_string(issuer + "/jwks"))
+    doc.set("introspection_endpoint", encoding.json.json_string(issuer + "/introspect"))
+    doc.set("authorization_endpoint", encoding.json.json_string(issuer + "/authorize"))
+    doc.set("token_endpoint", encoding.json.json_string(issuer + "/token"))
+    doc.set("device_authorization_endpoint", encoding.json.json_string(issuer + "/device"))
+    doc.set("registration_endpoint", encoding.json.json_string(issuer + "/register"))
+    doc.set("revocation_endpoint", encoding.json.json_string(issuer + "/revoke"))
+    var methods : encoding.json.JsonValue = encoding.json.json_array()
+    methods.push(encoding.json.json_string("S256"))
+    doc.set("code_challenge_methods_supported", methods)
+    doc.set("authorization_response_iss_parameter_supported", encoding.json.json_bool(true))
+    return json_response(200, doc)
+}
+
+fn jwks(req : net.http.Request) -> net.http.Response {
+    var set : crypto.jwt.JwkSet = crypto.jwt.JwkSet()
+    set.add(first_key())
+    if jwks_fetches > 0 {
+        set.add(second_key())
+    }
+    jwks_fetches = jwks_fetches + 1
+    return json_response(200, set.to_json(false))
+}
+
+fn introspect(req : net.http.Request) -> net.http.Response {
+    var credentials : string = "api:s3cret"
+    if req.headers().get("Authorization") != "Basic " + encoding.codecs.base64_encode(credentials.bytes()) {
+        return net.http.Response(401)
+    }
+    var token : string = net.url.decode_query(req.text()).query_param("token")
+    var answer : encoding.json.JsonValue = encoding.json.json_object()
+    if token == "opaque-good" or token == "opaque-other-audience" {
+        answer.set("active", encoding.json.json_bool(true))
+        answer.set("iss", encoding.json.json_string(issuer))
+        answer.set("sub", encoding.json.json_string("svc-7"))
+        answer.set("client_id", encoding.json.json_string("batch"))
+        answer.set("scope", encoding.json.json_string("orders:read reports"))
+        answer.set("exp", encoding.json.json_int(1800000900))
+        var aud : string = "https://api.example.com"
+        if token == "opaque-other-audience" {
+            aud = "https://billing.example.com"
+        }
+        answer.set("aud", encoding.json.json_string(aud))
+    } else {
+        answer.set("active", encoding.json.json_bool(false))
+    }
+    return json_response(200, answer)
+}
+
+fn oauth_error(status : int32, code : string) -> net.http.Response {
+    var doc : encoding.json.JsonValue = encoding.json.json_object()
+    doc.set("error", encoding.json.json_string(code))
+    return json_response(status, doc)
+}
+
+fn token_answer(access : string, refresh : string, expires_in : int64, scope : string) -> net.http.Response {
+    var doc : encoding.json.JsonValue = encoding.json.json_object()
+    doc.set("access_token", encoding.json.json_string(access))
+    doc.set("token_type", encoding.json.json_string("Bearer"))
+    if refresh.len() > 0 {
+        doc.set("refresh_token", encoding.json.json_string(refresh))
+    }
+    doc.set("expires_in", encoding.json.json_int(expires_in))
+    if scope.len() > 0 {
+        doc.set("scope", encoding.json.json_string(scope))
+    }
+    return json_response(200, doc)
+}
+
+// The authorization endpoint: the user "signs in" at once (or refuses, when the
+// scope asks it), and the browser is sent back with a code.
+fn authorize(req : net.http.Request) -> net.http.Response {
+    var q : net.url.Query = req.url().query()
+    var redirect : string = q.query_param("redirect_uri")
+    if q.query_param("response_type") != "code" or q.query_param("code_challenge_method") != "S256" or not redirect.starts_with("http://127.0.0.1:") {
+        return net.http.Response(400)
+    }
+    var resp : net.http.Response = net.http.Response(302)
+    var location : string = redirect + "?state=" + net.url.encode_component(q.query_param("state")) +
+        "&iss=" + net.url.encode_component(issuer)
+    if q.query_param("scope").contains("deny") {
+        location = location + "&error=access_denied"
+    } else {
+        // The code carries what the exchange checks: the server keeps no state.
+        var carried : string = q.query_param("code_challenge") + " " + redirect
+        location = location + "&code=" + encoding.codecs.base64_encode_url(carried.bytes(), false)
+    }
+    resp.headers().set("Location", location)
+    return resp
+}
+
+fn token(req : net.http.Request) -> net.http.Response {
+    var form : net.url.Query = net.url.decode_query(req.text())
+    var grant : string = form.query_param("grant_type")
+    var service : string = "api:s3cret"
+    var basic : bool = req.headers().has("Authorization") and req.headers().get("Authorization") == "Basic " + encoding.codecs.base64_encode(service.bytes())
+    if grant == "authorization_code" {
+        var verifier : string = form.query_param("code_verifier")
+        var computed : string = encoding.codecs.base64_encode_url(crypto.sha256(verifier.bytes()), false)
+        var carried : array<string> = encoding.codecs.base64_decode_url(form.query_param("code")).from_utf8().split(" ")
+        if carried.len() != 2 or computed != carried[0] or form.query_param("redirect_uri") != carried[1] or form.query_param("client_id") != "cli" {
+            return oauth_error(400, "invalid_grant")
+        }
+        return token_answer("at-user", "rt-1", 3600, "orders:read")
+    }
+    if grant == "refresh_token" {
+        // The token was asked for a resource: its renewal names it again (RFC 8707).
+        if form.query_param("resource") != "https://api.example.com" {
+            return oauth_error(400, "invalid_target")
+        }
+        if form.query_param("refresh_token") != "rt-1" or revoked > 0 {
+            return oauth_error(400, "invalid_grant")
+        }
+        return token_answer("at-renewed", "", 3600, "orders:read")
+    }
+    if grant == "client_credentials" {
+        if not basic {
+            return oauth_error(401, "invalid_client")
+        }
+        return token_answer("at-service", "", 300, "")
+    }
+    if grant == "urn:ietf:params:oauth:grant-type:device_code" {
+        if form.query_param("device_code") != "dc-1" {
+            return oauth_error(400, "invalid_grant")
+        }
+        device_polls = device_polls + 1
+        if device_polls < 2 {
+            return oauth_error(400, "authorization_pending")
+        }
+        return token_answer("at-device", "rt-device", 3600, "orders:read")
+    }
+    if grant == "urn:ietf:params:oauth:grant-type:token-exchange" {
+        // RFC 8693: the user's token, for the audience asked.
+        var asked : map<string, string> = form.query_params()
+        if not asked.contains("subject_token") or asked["subject_token"] != "at-user" or not asked.contains("subject_token_type") or asked["subject_token_type"] != "urn:ietf:params:oauth:token-type:access_token" {
+            return oauth_error(400, "invalid_grant")
+        }
+        if not asked.contains("audience") {
+            return oauth_error(400, "invalid_target")
+        }
+        var scope : string = ""
+        if asked.contains("scope") {
+            scope = asked["scope"]
+        }
+        return token_answer("at-for-" + asked["audience"], "", 300, scope)
+    }
+    return oauth_error(400, "unsupported_grant_type")
+}
+
+fn device(req : net.http.Request) -> net.http.Response {
+    var doc : encoding.json.JsonValue = encoding.json.json_object()
+    doc.set("device_code", encoding.json.json_string("dc-1"))
+    doc.set("user_code", encoding.json.json_string("WDJB-MJHT"))
+    doc.set("verification_uri", encoding.json.json_string(issuer + "/activate"))
+    doc.set("expires_in", encoding.json.json_int(600))
+    doc.set("interval", encoding.json.json_int(1))
+    return json_response(200, doc)
+}
+
+fn register(req : net.http.Request) -> net.http.Response {
+    var asked : encoding.json.JsonValue = encoding.json.parse(req.text())
+    if not asked.has("client_name") or not asked.has("application_type") or asked.get("application_type").as_string() != "native" {
+        return oauth_error(400, "invalid_client_metadata")
+    }
+    var doc : encoding.json.JsonValue = encoding.json.json_object()
+    doc.set("client_id", encoding.json.json_string("dyn-1"))
+    doc.set("client_name", asked.get("client_name"))
+    return json_response(201, doc)
+}
+
+fn revoke(req : net.http.Request) -> net.http.Response {
+    var form : net.url.Query = net.url.decode_query(req.text())
+    if form.query_param("token") != "rt-1" or form.query_param("token_type_hint") != "refresh_token" {
+        return oauth_error(400, "invalid_request")
+    }
+    revoked = revoked + 1
+    return net.http.Response(200)
+}
+
+fn main() {
+    var srv : net.http.Server = net.http.Server()
+    srv.route(net.http.Method.GET, "/.well-known/oauth-authorization-server", metadata)
+    srv.route(net.http.Method.GET, "/jwks", jwks)
+    srv.route(net.http.Method.POST, "/introspect", introspect)
+    srv.route(net.http.Method.GET, "/authorize", authorize)
+    srv.route(net.http.Method.POST, "/token", token)
+    srv.route(net.http.Method.POST, "/device", device)
+    srv.route(net.http.Method.POST, "/register", register)
+    srv.route(net.http.Method.POST, "/revoke", revoke)
+    var port : uint16 = srv.bind("127.0.0.1:" + os.get_env_or("KOLOQ_OAUTH_TEST_PORT", "19960"))
+    issuer = "http://127.0.0.1:{port}"
+    io.println("listening port={port}")
+    srv.serve()
+}

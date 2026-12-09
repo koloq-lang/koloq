@@ -1,0 +1,3315 @@
+/* Copyright (c) 2026 Koloq contributors
+ * SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* Win32 implementation of the PAL. Same interface as pal_posix.c,
+ * see include/kqvm/pal.h; the doc comments there are the contract, the ones
+ * here only say where Windows differs from POSIX and why.
+ *
+ * Strings crossing this layer are UTF-8, as everywhere else in the VM. Every
+ * Win32 call that takes a path therefore goes through the W (UTF-16) entry
+ * point via pal_win32_widen() -- the A entry points would reinterpret the
+ * bytes in the ANSI code page and mangle any non-ASCII path.
+ */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include "kqvm/pal.h"
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <afunix.h>
+#include <windows.h>
+#include <sddl.h>     /* ConvertSidToStringSidA, for pal_socket_peer_identity */
+#include <shellapi.h> /* CommandLineToArgvW (pal_main_args) */
+#include <winioctl.h> /* FSCTL_GET_REPARSE_POINT, for pal_fs_readlink */
+#include <bcrypt.h>   /* BCryptGenRandom, for temporary names */
+#include <winternl.h> /* NTSTATUS, which ip2string.h uses without including */
+#include <ip2string.h>
+#include <process.h>
+#include <io.h>
+#include <direct.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <malloc.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h> /* _S_IREAD / _S_IWRITE, for pal_fs_mkstemp */
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "ntdll.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "bcrypt.lib")
+
+/* ---- UTF-8 -> UTF-16 --------------------------------------------------------
+ * Returns a malloc'd, NUL-terminated wide copy of `utf8`, or NULL. The caller
+ * frees it. */
+static wchar_t* pal_win32_widen(const char* utf8) {
+    if (utf8 == NULL) {
+        return NULL;
+    }
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
+    if (n <= 0) {
+        return NULL;
+    }
+    wchar_t* wide = (wchar_t*)malloc((size_t)n * sizeof(wchar_t));
+    if (wide == NULL) {
+        return NULL;
+    }
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, wide, n) != n) {
+        free(wide);
+        return NULL;
+    }
+    return wide;
+}
+
+/* Copies the UTF-8 form of `wide` into `buf` (at most `buf_cap` bytes, no NUL),
+ * returning the byte count -- the raw-bytes convention of the pal_sys_* string
+ * getters. 0 if it cannot be converted. */
+static size_t pal_win32_narrow_into(const wchar_t* wide, char* buf, size_t buf_cap) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+    if (n <= 1) {
+        return 0;
+    }
+    char* tmp = (char*)malloc((size_t)n);
+    if (tmp == NULL) {
+        return 0;
+    }
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, tmp, n, NULL, NULL);
+    size_t len = (size_t)n - 1;
+    if (len > buf_cap) {
+        len = buf_cap;
+    }
+    memcpy(buf, tmp, len);
+    free(tmp);
+    return len;
+}
+
+/* ---- Memory management ------------------------------------------------------ */
+void* pal_alloc(size_t size) {
+    return malloc(size);
+}
+
+/* calloc, as on POSIX. The UCRT hands a large request to HeapAlloc with
+ * HEAP_ZERO_MEMORY, which services it from fresh VirtualAlloc pages that the
+ * kernel already zeroes on first touch -- the lazy zeroing pal.h asks for. */
+void* pal_alloc_zeroed(size_t size) {
+    return calloc(1, size);
+}
+
+/* The arena (pal.h): reserved, then committed range by range -- Windows
+ * charges commit at once, it never over-commits. Committed pages read as zero
+ * until first written, like calloc's. */
+void* pal_mem_reserve(size_t size) {
+    return VirtualAlloc(NULL, size > 0 ? size : 1, MEM_RESERVE, PAGE_READWRITE);
+}
+
+int pal_mem_commit(void* base, size_t offset, size_t size) {
+    if (size == 0) {
+        return 1;
+    }
+    return VirtualAlloc((char*)base + offset, size, MEM_COMMIT, PAGE_READWRITE) != NULL;
+}
+
+int pal_mem_protect(void* base, size_t offset, size_t size, int writable) {
+    DWORD old;
+    if (size == 0) {
+        return 1;
+    }
+    return VirtualProtect((char*)base + offset, size, writable ? PAGE_READWRITE : PAGE_READONLY, &old) != 0;
+}
+
+size_t pal_mem_page_size(void) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (size_t)si.dwPageSize;
+}
+
+size_t pal_mem_discard(void* base, size_t offset, size_t size) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uintptr_t page = (uintptr_t)si.dwPageSize;
+    uintptr_t start = ((uintptr_t)base + offset + page - 1) & ~(page - 1);
+    uintptr_t end = ((uintptr_t)base + offset + size) & ~(page - 1);
+    if (end <= start) {
+        return 0;
+    }
+    /* Decommitted then committed again: zero pages, charged but not resident
+     * until touched. Written for the Windows port, not compiled here. */
+    if (!VirtualFree((void*)start, (SIZE_T)(end - start), MEM_DECOMMIT) ||
+        VirtualAlloc((void*)start, (SIZE_T)(end - start), MEM_COMMIT, PAGE_READWRITE) == NULL) {
+        return 0;
+    }
+    return (size_t)(end - start);
+}
+
+void pal_mem_release(void* base, size_t size) {
+    (void)size; /* MEM_RELEASE frees the whole reservation */
+    if (base != NULL) {
+        VirtualFree(base, 0, MEM_RELEASE);
+    }
+}
+
+/* _aligned_malloc memory must be released with _aligned_free, never free():
+ * this is why pal_free_aligned exists at all (on POSIX both are free()). */
+void* pal_alloc_aligned(size_t size, size_t alignment) {
+    if (alignment < sizeof(void*)) {
+        alignment = sizeof(void*);
+    }
+    return _aligned_malloc(size, alignment);
+}
+
+void pal_free_aligned(void* ptr) {
+    _aligned_free(ptr);
+}
+
+void pal_free(void* ptr) {
+    free(ptr);
+}
+
+/* ---- High-resolution time --------------------------------------------------- */
+
+/* 100 ns intervals between 1601-01-01 (FILETIME epoch) and 1970-01-01. */
+#define PAL_WIN32_EPOCH_DIFF_100NS 116444736000000000ULL
+
+static uint64_t pal_win32_wall_100ns(void) {
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    return t - PAL_WIN32_EPOCH_DIFF_100NS;
+}
+
+uint64_t pal_time_monotonic_ns(void) {
+    static LARGE_INTEGER freq; /* constant after boot; racing writers store the same value */
+    if (freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&freq);
+    }
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    /* Split to avoid overflowing counter * 1e9. */
+    uint64_t f = (uint64_t)freq.QuadPart;
+    uint64_t c = (uint64_t)now.QuadPart;
+    return (c / f) * 1000000000ULL + ((c % f) * 1000000000ULL) / f;
+}
+
+uint64_t pal_time_wall_ms(void) {
+    return pal_win32_wall_100ns() / 10000ULL;
+}
+
+uint64_t pal_time_wall_ns(void) {
+    return pal_win32_wall_100ns() * 100ULL;
+}
+
+void pal_sleep_ms(uint32_t ms) {
+    Sleep((DWORD)ms);
+}
+
+int64_t pal_time_utc_offset_ns(void) {
+    /* Bias is minutes WEST of UTC (UTC = local + Bias), the opposite sign of
+     * tm_gmtoff; the DST/standard adjustment is folded in according to what
+     * the zone is in right now. */
+    TIME_ZONE_INFORMATION tzi;
+    DWORD mode = GetTimeZoneInformation(&tzi);
+    LONG bias = tzi.Bias;
+    if (mode == TIME_ZONE_ID_DAYLIGHT) {
+        bias += tzi.DaylightBias;
+    } else if (mode == TIME_ZONE_ID_STANDARD) {
+        bias += tzi.StandardBias;
+    } else if (mode == TIME_ZONE_ID_INVALID) {
+        return 0;
+    }
+    return -(int64_t)bias * 60LL * 1000000000LL;
+}
+
+const char* pal_platform_name(void) {
+    return "windows";
+}
+
+/* ---- sys module: metrics / identity ----------------------------------------- */
+int32_t pal_sys_cpu_count(void) {
+    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    return (n > 0) ? (int32_t)n : -1;
+}
+
+int64_t pal_sys_page_size(void) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (si.dwPageSize > 0) ? (int64_t)si.dwPageSize : -1;
+}
+
+int64_t pal_sys_total_memory(void) {
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) {
+        return -1;
+    }
+    return (int64_t)ms.ullTotalPhys;
+}
+
+int64_t pal_sys_available_memory(void) {
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) {
+        return -1;
+    }
+    return (int64_t)ms.ullAvailPhys;
+}
+
+int pal_sys_disk_usage(const char* path, int64_t* out_total, int64_t* out_free, int64_t* out_used) {
+    /* GetDiskFreeSpaceExW, with the usual disk-usage formula on
+     * Windows: free is what the caller may use, used is total minus the raw
+     * free count. */
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return 0;
+    }
+    ULARGE_INTEGER avail, total, total_free;
+    BOOL ok = GetDiskFreeSpaceExW(wpath, &avail, &total, &total_free);
+    free(wpath);
+    if (!ok) {
+        return 0;
+    }
+    *out_total = (int64_t)total.QuadPart;
+    *out_free = (int64_t)avail.QuadPart;
+    *out_used = (int64_t)(total.QuadPart - total_free.QuadPart);
+    return 1;
+}
+
+size_t pal_sys_user_name(char* buf, size_t buf_cap) {
+    /* The logged-on user's name (GetUserNameW), else USERNAME. */
+    wchar_t name[256 + 1];
+    DWORD len = (DWORD)(sizeof(name) / sizeof(name[0]));
+    if (GetUserNameW(name, &len)) {
+        return pal_win32_narrow_into(name, buf, buf_cap);
+    }
+    const wchar_t* env = _wgetenv(L"USERNAME");
+    return (env != NULL) ? pal_win32_narrow_into(env, buf, buf_cap) : 0;
+}
+
+size_t pal_tz_windows_key(char* buf, size_t buf_cap) {
+    /* the zone's key, not its display name: the key is what CLDR's windowsZones maps */
+    DYNAMIC_TIME_ZONE_INFORMATION dz;
+    if (GetDynamicTimeZoneInformation(&dz) == TIME_ZONE_ID_INVALID) return 0;
+    return pal_win32_narrow_into(dz.TimeZoneKeyName, buf, buf_cap);
+}
+
+size_t pal_sys_home_dir(char* buf, size_t buf_cap) {
+    /* USERPROFILE only, the Windows convention for "~" -- HOME is
+     * deliberately NOT consulted (a Unix-style shell may set it). */
+    const wchar_t* home = _wgetenv(L"USERPROFILE");
+    return (home != NULL) ? pal_win32_narrow_into(home, buf, buf_cap) : 0;
+}
+
+size_t pal_sys_hostname(char* buf, size_t buf_cap) {
+    /* The DNS host name, the one a network peer knows this machine by,
+     * on Windows -- and without initialising Winsock to get it. */
+    wchar_t host[256];
+    DWORD len = (DWORD)(sizeof(host) / sizeof(host[0]));
+    if (!GetComputerNameExW(ComputerNamePhysicalDnsHostname, host, &len)) {
+        return 0;
+    }
+    return pal_win32_narrow_into(host, buf, buf_cap);
+}
+
+int64_t pal_sys_user_id(void) {
+    /* No POSIX uid on Windows: -1, the value that means
+     * "no user id" to callers. */
+    return -1;
+}
+
+int64_t pal_sys_process_id(void) {
+    return (int64_t)GetCurrentProcessId();
+}
+
+/* ---- OS signals ---------------------------------------------------------------
+ * The CRT emulates a handful of signals (SIGINT, SIGTERM, SIGABRT, SIGFPE,
+ * SIGILL, SIGSEGV, plus SIGBREAK); every other Koloq signal maps to -1. The
+ * self-pipe is a CRT pipe, so the handler still does exactly one write().
+ * Two Win32 differences the handler absorbs:
+ *   - SIGINT arrives on a thread the system creates, not on an interrupted
+ *     one -- write() is safe there too;
+ *   - signal() is one-shot: the CRT resets the disposition to SIG_DFL before
+ *     calling the handler, so the handler re-installs itself first.
+ */
+static int g_pal_signal_pipe_read_fd = -1;
+static int g_pal_signal_pipe_write_fd = -1;
+
+static void __cdecl kqvm_pal_signal_dispatch(int os_signum) {
+    signal(os_signum, kqvm_pal_signal_dispatch);
+    /* a Ctrl+Break is the SIGINT a parent sends (pal_process_signal: CTRL_C_EVENT cannot be sent to
+     * one process group, CTRL_BREAK_EVENT can; the CRT delivers it as SIGBREAK) */
+    unsigned char b = (unsigned char)(os_signum == SIGBREAK ? SIGINT : os_signum);
+    int written = _write(g_pal_signal_pipe_write_fd, &b, 1);
+    (void)written;
+}
+
+int pal_signal_pipe_open(void) {
+    int fds[2];
+    if (_pipe(fds, 256, _O_BINARY) != 0) {
+        return 0;
+    }
+    g_pal_signal_pipe_read_fd = fds[0];
+    g_pal_signal_pipe_write_fd = fds[1];
+    return 1;
+}
+
+int pal_signal_pipe_read(uint8_t* out_os_signum) {
+    for (;;) {
+        unsigned char b;
+        int n = _read(g_pal_signal_pipe_read_fd, &b, 1);
+        if (n == 1) {
+            *out_os_signum = b;
+            return 1;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return 0;
+    }
+}
+
+void pal_signal_pipe_shutdown_write(void) {
+    if (g_pal_signal_pipe_write_fd >= 0) {
+        _close(g_pal_signal_pipe_write_fd);
+        g_pal_signal_pipe_write_fd = -1;
+    }
+}
+
+void pal_signal_pipe_close(void) {
+    if (g_pal_signal_pipe_read_fd >= 0) {
+        _close(g_pal_signal_pipe_read_fd);
+        g_pal_signal_pipe_read_fd = -1;
+    }
+}
+
+int pal_signal_os_number(int32_t koloq_signal_value) {
+    switch (koloq_signal_value) {
+        case 2: return SIGINT;
+        case 4: return SIGILL;
+        case 6: return SIGABRT;
+        case 8: return SIGFPE;
+        case 11: return SIGSEGV;
+        case 15: return SIGTERM;
+        default: return -1;
+    }
+}
+
+int pal_signal_install(int os_signum) {
+    if (os_signum == SIGINT) {
+        (void)signal(SIGBREAK, kqvm_pal_signal_dispatch);   /* SIGINT from a parent, sent as CTRL_BREAK_EVENT */
+    }
+    return signal(os_signum, kqvm_pal_signal_dispatch) != SIG_ERR;
+}
+
+int pal_signal_install_unless_ignored(int os_signum) {
+    (void)os_signum;
+    return 0;
+}
+
+int pal_signal_restore_default(int os_signum) {
+    if (os_signum == SIGINT) {
+        (void)signal(SIGBREAK, SIG_DFL);
+    }
+    return signal(os_signum, SIG_DFL) != SIG_ERR;
+}
+
+int pal_signal_set_ignore(int os_signum) {
+    if (os_signum == SIGINT) {
+        (void)signal(SIGBREAK, SIG_IGN);
+    }
+    return signal(os_signum, SIG_IGN) != SIG_ERR;
+}
+
+int pal_signal_raise_self(int os_signum) {
+    return raise(os_signum) == 0;
+}
+
+/* ---- Console & I/O -------------------------------------------------------------
+ * Binary mode on all three standard streams (see pal.h): the CRT's default
+ * text mode would rewrite "\n" as "\r\n" on output, and drop "\r" and stop
+ * at 0x1A on input. */
+static UINT g_pal_win32_saved_output_cp = 0;
+
+void pal_runtime_init(void) {
+    /* Nothing to do: Windows has no SIGPIPE (a write to a closed socket or
+     * pipe already fails with an error) and no transparent huge pages. */
+}
+
+char** pal_main_args(int* argc, char** argv) {
+    int n = 0;
+    LPWSTR* wide = CommandLineToArgvW(GetCommandLineW(), &n);
+    if (wide == NULL) {
+        return argv;
+    }
+    /* Kept for the whole run, as the CRT's own argv is. */
+    char** out = (char**)calloc((size_t)n + 1, sizeof(char*));
+    int ok = out != NULL;
+    for (int i = 0; ok && i < n; i++) {
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, NULL, 0, NULL, NULL);
+        out[i] = bytes > 0 ? (char*)malloc((size_t)bytes) : NULL;
+        ok = out[i] != NULL &&
+             WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, out[i], bytes, NULL, NULL) == bytes;
+    }
+    LocalFree(wide);
+    if (!ok) {
+        if (out != NULL) {
+            for (int i = 0; i < n; i++) {
+                free(out[i]);
+            }
+            free(out);
+        }
+        return argv;
+    }
+    *argc = n;
+    return out;
+}
+
+static void pal_win32_restore_output_cp(void) {
+    SetConsoleOutputCP(g_pal_win32_saved_output_cp);
+}
+
+void pal_console_init(void) {
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+    /* The VM writes UTF-8 bytes; a console decodes them in its output code
+     * page (850 or 437 by default), which would show "é" as two wrong
+     * characters. Switched to UTF-8 for the run and put back at exit -- the
+     * code page belongs to the console, which outlives this process. */
+    DWORD mode;
+    if (GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode)) {
+        g_pal_win32_saved_output_cp = GetConsoleOutputCP();
+        if (g_pal_win32_saved_output_cp != CP_UTF8 && SetConsoleOutputCP(CP_UTF8)) {
+            atexit(pal_win32_restore_output_cp);
+        }
+    }
+}
+
+/* Set by pal_stdio_line_buffered(stdout): stdout is fully buffered and flushed
+ * after each write that ends a line -- the line buffering this CRT does not have
+ * (_IOLBF is full buffering). Every write of the VM to stdout comes through
+ * pal_print and pal_write_stdout. */
+static int g_pal_win32_stdout_line_flush = 0;
+
+void pal_print(const char* str) {
+    fputs(str, stdout);
+    if (g_pal_win32_stdout_line_flush && strchr(str, '\n') != NULL) {
+        fflush(stdout);
+    }
+}
+
+void pal_print_err(const char* str) {
+    fputs(str, stderr);
+}
+
+void pal_write_stdout(const uint8_t* data, size_t len) {
+    if (len > 0) {
+        fwrite(data, 1, len, stdout);
+        if (g_pal_win32_stdout_line_flush && memchr(data, '\n', len) != NULL) {
+            fflush(stdout);
+        }
+    }
+}
+
+void pal_write_stderr(const uint8_t* data, size_t len) {
+    if (len > 0) {
+        fwrite(data, 1, len, stderr);
+    }
+}
+
+void pal_flush_stdout(void) {
+    fflush(stdout);
+}
+
+static FILE* pal_win32_fopen(const wchar_t* wpath, const wchar_t* wmode); /* below, with pal_fopen */
+
+int pal_read_file(const char* path, uint8_t** out_data, size_t* out_size) {
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return 0;
+    }
+    FILE* f = pal_win32_fopen(wpath, L"rb");
+    free(wpath);
+    if (f == NULL) {
+        return 0;
+    }
+
+    /* _fseeki64/_ftelli64: `long` is 32 bits on Windows, even on 64-bit. */
+    if (_fseeki64(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 0;
+    }
+    __int64 size = _ftelli64(f);
+    if (size < 0 || _fseeki64(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+
+    uint8_t* buf = (uint8_t*)malloc((size_t)size > 0 ? (size_t)size : 1);
+    if (buf == NULL) {
+        fclose(f);
+        return 0;
+    }
+
+    size_t read = (size > 0) ? fread(buf, 1, (size_t)size, f) : 0;
+    fclose(f);
+    if (read != (size_t)size) {
+        free(buf);
+        return 0;
+    }
+
+    *out_data = buf;
+    *out_size = (size_t)size;
+    return 1;
+}
+
+int pal_path_exists(const char* path) {
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return 0;
+    }
+    DWORD attrs = GetFileAttributesW(wpath);
+    free(wpath);
+    return attrs != INVALID_FILE_ATTRIBUTES;
+}
+
+static int pal_win32_is_sep(char c) {
+    return c == '/' || c == '\\';
+}
+
+int pal_path_is_absolute(const char* path) {
+    /* Absolute: a UNC path ("\\\\server\\share"), or a
+     * drive letter followed by a separator. A bare leading "\\" is rooted
+     * but NOT absolute -- it is relative to the current drive. */
+    if (path == NULL) {
+        return 0;
+    }
+    if (pal_win32_is_sep(path[0]) && pal_win32_is_sep(path[1])) {
+        return 1;
+    }
+    return path[0] != '\0' && path[1] == ':' && pal_win32_is_sep(path[2]);
+}
+
+/* Length of `path`'s drive: "X:" (2), or a UNC "\\server\share" up to the
+ * share's end; 0 when it has neither. ntpath.splitdrive. */
+static size_t pal_win32_drive_len(const char* path) {
+    if (path[0] != '\0' && path[1] == ':') {
+        return 2;
+    }
+    if (pal_win32_is_sep(path[0]) && pal_win32_is_sep(path[1])) {
+        size_t i = 2;
+        for (int part = 0; part < 2; part++) { /* server, then share */
+            while (path[i] != '\0' && !pal_win32_is_sep(path[i])) {
+                i++;
+            }
+            if (part == 0 && path[i] != '\0') {
+                i++;
+            }
+        }
+        return i;
+    }
+    return 0;
+}
+
+int pal_path_join(const char* dir, const char* rel, char* out, size_t cap) {
+    int n;
+    if (pal_path_is_absolute(rel) || pal_win32_drive_len(rel) > 0) {
+        n = snprintf(out, cap, "%s", rel);
+    } else if (pal_win32_is_sep(rel[0])) {
+        n = snprintf(out, cap, "%.*s%s", (int)pal_win32_drive_len(dir), dir, rel);
+    } else {
+        size_t dlen = strlen(dir);
+        int has_sep = dlen > 0 && (pal_win32_is_sep(dir[dlen - 1]) || dir[dlen - 1] == ':');
+        n = snprintf(out, cap, "%s%s%s", dir, has_sep ? "" : "\\", rel);
+    }
+    return n >= 0 && (size_t)n < cap;
+}
+
+const char* pal_path_basename(const char* path) {
+    const char* last = path;
+    for (const char* p = path; *p != '\0'; p++) {
+        if (*p == '/' || *p == '\\') {
+            last = p + 1;
+        }
+    }
+    return last;
+}
+
+int pal_cwd(char* buf, size_t cap) {
+    wchar_t* wcwd = _wgetcwd(NULL, 0);
+    if (wcwd == NULL) {
+        return 0;
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, wcwd, -1, NULL, 0, NULL, NULL);
+    int ok = n > 0 && (size_t)n <= cap && WideCharToMultiByte(CP_UTF8, 0, wcwd, -1, buf, n, NULL, NULL) == n;
+    free(wcwd);
+    return ok;
+}
+
+/* ---- Process ------------------------------------------------------------------ */
+void pal_process_exit_now(int code) {
+    _exit(code); /* <stdlib.h>/<process.h>: no atexit handler, no stdio flush, as on POSIX */
+}
+
+void pal_stdio_line_buffered(FILE* f) {
+    /* No line buffering in this CRT (_IOLBF is full buffering). stdout: fully
+     * buffered, flushed by pal_print/pal_write_stdout at each end of line -- one
+     * system call per line, where unbuffered makes one per write (`io.println`
+     * writes the text, then "\n"): 300,000 lines into a pipe take about 20 times
+     * longer unbuffered. Any other
+     * stream: unbuffered, which still delivers each line at once. */
+    if (f == stdout) {
+        setvbuf(f, NULL, _IOFBF, 1 << 16);
+        g_pal_win32_stdout_line_flush = 1;
+    } else {
+        setvbuf(f, NULL, _IONBF, 0);
+    }
+}
+
+int pal_stdio_is_stream(FILE* f) {
+    intptr_t h = _get_osfhandle(_fileno(f));
+    return h != -1 && GetFileType((HANDLE)h) == FILE_TYPE_PIPE; /* pipes and sockets */
+}
+
+/* ---- Sockets ------------------------------------------------------------------ */
+int pal_socket_set_timeout_ms(pal_socket_t sock, int64_t timeout_ms) {
+    /* A DWORD of milliseconds, 0 = block indefinitely -- where POSIX takes a
+     * struct timeval (see pal.h). */
+    DWORD ms = 0;
+    if (timeout_ms > 0) {
+        ms = (timeout_ms > (int64_t)MAXDWORD) ? MAXDWORD : (DWORD)timeout_ms;
+    }
+    SOCKET s = (SOCKET)sock;
+    if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, (int)sizeof(ms)) != 0) {
+        return 0;
+    }
+    return setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ms, (int)sizeof(ms)) == 0;
+}
+
+void pal_socket_close(pal_socket_t sock) {
+    SOCKET s = (SOCKET)sock;
+    if (s != INVALID_SOCKET) {
+        closesocket(s);
+    }
+}
+
+/* ---- The rest of the sockets: Winsock ----------------------------------------------
+ * Same calls as BSD sockets under the same names, with the differences that
+ * matter: WSAStartup first, SOCKET handles, `int` lengths, ioctlsocket for
+ * non-blocking mode, AF_UNIX from afunix.h (Windows 10 1803+, stream only). */
+static INIT_ONCE g_pal_win32_wsa_once = INIT_ONCE_STATIC_INIT;
+static int g_pal_win32_wsa_ok = 0;
+
+static BOOL CALLBACK pal_win32_wsa_startup(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    WSADATA data;
+    g_pal_win32_wsa_ok = (WSAStartup(MAKEWORD(2, 2), &data) == 0);
+    return TRUE;
+}
+
+int pal_net_init(void) {
+    InitOnceExecuteOnce(&g_pal_win32_wsa_once, pal_win32_wsa_startup, NULL, NULL);
+    return g_pal_win32_wsa_ok;
+}
+
+static int pal_win32_sockaddr(int family, const char* addr, uint16_t port, struct sockaddr_storage* out,
+                              int* out_len) {
+    memset(out, 0, sizeof(*out));
+    if (family == PAL_NET_INET) {
+        struct sockaddr_in* a = (struct sockaddr_in*)out;
+        a->sin_family = AF_INET;
+        a->sin_port = htons(port);
+        if (inet_pton(AF_INET, addr, &a->sin_addr) != 1) {
+            return 0;
+        }
+        *out_len = (int)sizeof(*a);
+        return 1;
+    }
+    if (family == PAL_NET_INET6) {
+        struct sockaddr_in6* a = (struct sockaddr_in6*)out;
+        a->sin6_family = AF_INET6;
+        a->sin6_port = htons(port);
+        if (inet_pton(AF_INET6, addr, &a->sin6_addr) != 1) {
+            return 0;
+        }
+        *out_len = (int)sizeof(*a);
+        return 1;
+    }
+    if (family == PAL_NET_UNIX) {
+        SOCKADDR_UN* a = (SOCKADDR_UN*)out;
+        a->sun_family = AF_UNIX;
+        size_t n = strlen(addr);
+        if (n >= sizeof(a->sun_path)) {
+            return 0;
+        }
+        memcpy(a->sun_path, addr, n + 1);
+        *out_len = (int)sizeof(*a);
+        return 1;
+    }
+    return 0;
+}
+
+static void pal_win32_sockaddr_text(const struct sockaddr* sa, char* out, size_t out_cap, uint16_t* out_port) {
+    out[0] = '\0';
+    *out_port = 0;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in* a = (const struct sockaddr_in*)sa;
+        inet_ntop(AF_INET, &a->sin_addr, out, out_cap);
+        *out_port = ntohs(a->sin_port);
+    } else if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6* a = (const struct sockaddr_in6*)sa;
+        inet_ntop(AF_INET6, &a->sin6_addr, out, out_cap);
+        *out_port = ntohs(a->sin6_port);
+    } else if (sa->sa_family == AF_UNIX) {
+        const SOCKADDR_UN* a = (const SOCKADDR_UN*)sa;
+        snprintf(out, out_cap, "%s", a->sun_path);
+    }
+}
+
+pal_socket_t pal_socket_open(int family, int type) {
+    int af = (family == PAL_NET_INET) ? AF_INET : (family == PAL_NET_INET6) ? AF_INET6
+           : (family == PAL_NET_UNIX) ? AF_UNIX : -1;
+    int st = (type == PAL_NET_STREAM) ? SOCK_STREAM : (type == PAL_NET_DGRAM) ? SOCK_DGRAM : -1;
+    if (af < 0 || st < 0 || !pal_net_init()) {
+        return PAL_SOCKET_INVALID;
+    }
+    SOCKET s = socket(af, st, 0);
+    if (s == INVALID_SOCKET) {
+        return PAL_SOCKET_INVALID;
+    }
+    /* Sockets are inheritable by default on Windows: a child process would
+     * keep a listening port, or a connection, alive. */
+    SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+    return (pal_socket_t)s;
+}
+
+int pal_socket_bind(pal_socket_t sock, int family, const char* addr, uint16_t port) {
+    /* No SO_REUSEADDR here: see pal.h -- on Windows it would let another
+     * program bind the same port, and TIME_WAIT does not block a rebind. */
+    struct sockaddr_storage sa;
+    int sa_len = 0;
+    return pal_win32_sockaddr(family, addr, port, &sa, &sa_len) &&
+           bind((SOCKET)sock, (struct sockaddr*)&sa, sa_len) == 0;
+}
+
+int pal_socket_listen(pal_socket_t sock, int backlog) {
+    return listen((SOCKET)sock, backlog) == 0;
+}
+
+pal_socket_t pal_socket_accept(pal_socket_t sock) {
+    SOCKET conn = accept((SOCKET)sock, NULL, NULL);
+    if (conn == INVALID_SOCKET) {
+        return PAL_SOCKET_INVALID;
+    }
+    SetHandleInformation((HANDLE)conn, HANDLE_FLAG_INHERIT, 0);
+    return (pal_socket_t)conn;
+}
+
+int pal_socket_connect(pal_socket_t sock, int family, const char* addr, uint16_t port) {
+    struct sockaddr_storage sa;
+    int sa_len = 0;
+    if (!pal_win32_sockaddr(family, addr, port, &sa, &sa_len)) {
+        return 0;
+    }
+    if (connect((SOCKET)sock, (struct sockaddr*)&sa, sa_len) == 0) {
+        return 1;
+    }
+    /* Winsock refuses a local socket whose path does not exist as it refuses one with no
+     * listener (WSAECONNREFUSED); POSIX says ENOENT, and so does the cause given here. */
+    if (family == PAL_NET_UNIX && WSAGetLastError() == WSAECONNREFUSED) {
+        wchar_t* wpath = pal_win32_widen(addr);
+        if (wpath != NULL) {
+            DWORD attrs = GetFileAttributesW(wpath);
+            DWORD err = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+            free(wpath);
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                SetLastError(ERROR_FILE_NOT_FOUND);
+                return 0;
+            }
+        }
+        SetLastError(WSAECONNREFUSED);
+    }
+    return 0;
+}
+
+static int pal_win32_io_len(size_t len) {
+    return (len > 0x7FFFFFFF) ? 0x7FFFFFFF : (int)len;
+}
+
+long pal_socket_send(pal_socket_t sock, const void* data, size_t len) {
+    int n = send((SOCKET)sock, (const char*)data, pal_win32_io_len(len), 0);
+    return (n == SOCKET_ERROR) ? -1 : (long)n;
+}
+
+long pal_socket_recv(pal_socket_t sock, void* buf, size_t cap) {
+    int n = recv((SOCKET)sock, (char*)buf, pal_win32_io_len(cap), 0);
+    return (n == SOCKET_ERROR) ? -1 : (long)n;
+}
+
+long pal_socket_sendto(pal_socket_t sock, int family, const char* addr, uint16_t port, const void* data,
+                       size_t len) {
+    struct sockaddr_storage sa;
+    int sa_len = 0;
+    if (!pal_win32_sockaddr(family, addr, port, &sa, &sa_len)) {
+        return -1;
+    }
+    int n = sendto((SOCKET)sock, (const char*)data, pal_win32_io_len(len), 0, (struct sockaddr*)&sa, sa_len);
+    return (n == SOCKET_ERROR) ? -1 : (long)n;
+}
+
+long pal_socket_recvfrom(pal_socket_t sock, void* buf, size_t cap, char* from, size_t from_cap,
+                         uint16_t* from_port) {
+    struct sockaddr_storage sa;
+    int sa_len = (int)sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    int n = recvfrom((SOCKET)sock, (char*)buf, pal_win32_io_len(cap), 0, (struct sockaddr*)&sa, &sa_len);
+    if (n == SOCKET_ERROR) {
+        /* A datagram larger than the buffer is truncated like on POSIX, but
+         * Winsock reports it as an error: keep the truncated bytes. */
+        if (WSAGetLastError() != WSAEMSGSIZE) {
+            return -1;
+        }
+        n = pal_win32_io_len(cap);
+    }
+    pal_win32_sockaddr_text((const struct sockaddr*)&sa, from, from_cap, from_port);
+    return (long)n;
+}
+
+int pal_socket_set_option(pal_socket_t sock, int level, int option, int value) {
+    return setsockopt((SOCKET)sock, level, option, (const char*)&value, (int)sizeof(value)) == 0;
+}
+
+int pal_socket_local_port(pal_socket_t sock, uint16_t* out_port) {
+    struct sockaddr_storage sa;
+    int len = (int)sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    if (getsockname((SOCKET)sock, (struct sockaddr*)&sa, &len) != 0) {
+        return 0;
+    }
+    char unused[128];
+    pal_win32_sockaddr_text((const struct sockaddr*)&sa, unused, sizeof(unused), out_port);
+    return 1;
+}
+
+int pal_socket_set_blocking(pal_socket_t sock, int blocking) {
+    u_long mode = blocking ? 0 : 1;
+    return ioctlsocket((SOCKET)sock, FIONBIO, &mode) == 0;
+}
+
+int pal_socket_wait(pal_socket_t sock, int for_write, int64_t timeout_ms) {
+    WSAPOLLFD p;
+    p.fd = (SOCKET)sock;
+    p.events = (SHORT)(for_write ? POLLWRNORM : POLLRDNORM);
+    p.revents = 0;
+    INT limit = timeout_ms < 0 ? -1 : (timeout_ms > 0x7FFFFFFF ? 0x7FFFFFFF : (INT)timeout_ms);
+    int rc = WSAPoll(&p, 1, limit);
+    return rc == SOCKET_ERROR ? -1 : (rc > 0 ? 1 : 0);
+}
+
+void pal_socket_shutdown(pal_socket_t sock) {
+    (void)shutdown((SOCKET)sock, SD_BOTH);
+}
+
+int pal_random_bytes(void* out, size_t n) {
+    return n <= 0xFFFFFFFFu &&
+           BCryptGenRandom(NULL, (PUCHAR)out, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+}
+
+int pal_net_resolve(const char* host, void (*fn)(const char* addr, void* ctx), void* ctx) {
+    if (!pal_net_init()) {
+        return 0;
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0) {
+        return 0;
+    }
+    for (struct addrinfo* it = res; it != NULL; it = it->ai_next) {
+        char text[128];
+        uint16_t unused_port;
+        pal_win32_sockaddr_text(it->ai_addr, text, sizeof(text), &unused_port);
+        if (text[0] != '\0') {
+            fn(text, ctx);
+        }
+    }
+    freeaddrinfo(res);
+    return 1;
+}
+
+/* ---- Network address formatting -------------------------------------------------
+ * ntdll's formatter, NOT inet_ntop: that one lives in ws2_32 and would need
+ * WSAStartup in a certificate parser (see pal.h). */
+int pal_format_ipv6(const unsigned char addr[16], char* out, size_t out_cap) {
+    if (out == NULL || out_cap < 46) {
+        return 0;
+    }
+    IN6_ADDR a;
+    memcpy(a.u.Byte, addr, 16);
+    char tmp[64];
+    RtlIpv6AddressToStringA(&a, tmp);
+    size_t len = strlen(tmp);
+    if (len + 1 > out_cap) {
+        return 0;
+    }
+    memcpy(out, tmp, len + 1);
+    return 1;
+}
+
+/* ---- Environment variables ---------------------------------------------------------
+ * The wide CRT entry points: _wputenv_s also updates the narrow CRT copy (read
+ * by the VM's other getenv calls) and the OS block (inherited by children).
+ * Enumeration reads that OS block, which _wputenv_s keeps in step. */
+char* pal_env_get(const char* name) {
+    wchar_t* wname = pal_win32_widen(name);
+    if (wname == NULL) {
+        return NULL;
+    }
+    const wchar_t* wvalue = _wgetenv(wname);
+    free(wname);
+    if (wvalue == NULL) {
+        return NULL;
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, wvalue, -1, NULL, 0, NULL, NULL);
+    if (n <= 0) {
+        return NULL;
+    }
+    char* value = (char*)malloc((size_t)n);
+    if (value != NULL) {
+        WideCharToMultiByte(CP_UTF8, 0, wvalue, -1, value, n, NULL, NULL);
+    }
+    return value;
+}
+
+int pal_env_unset(const char* name) {
+    wchar_t* wname = pal_win32_widen(name);
+    int ok = wname != NULL && _wputenv_s(wname, L"") == 0; /* an empty value removes it, on Windows */
+    free(wname);
+    return ok;
+}
+
+char* pal_exe_path(void) {
+    const DWORD cap = 32768;                        /* the longest path Windows has */
+    wchar_t* self = (wchar_t*)malloc(cap * sizeof(wchar_t));
+    wchar_t* final = (wchar_t*)malloc(cap * sizeof(wchar_t));
+    char* out = NULL;
+    if (self == NULL || final == NULL) {
+        goto done;
+    }
+    DWORD n = GetModuleFileNameW(NULL, self, cap);
+    if (n == 0 || n >= cap) {
+        goto done;
+    }
+    const wchar_t* path = self;
+    /* The final path resolves symbolic links and junctions; it comes back as
+     * \\?\C:\... or \\?\UNC\server\share\..., the prefix taken off below. */
+    HANDLE h = CreateFileW(self, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD m = GetFinalPathNameByHandleW(h, final, cap, FILE_NAME_NORMALIZED);
+        CloseHandle(h);
+        if (m > 0 && m < cap) {
+            path = final;
+            if (wcsncmp(path, L"\\\\?\\UNC\\", 8) == 0) {
+                final[6] = L'\\';                   /* \\?\UNC\s\x -> \\s\x */
+                path = final + 6;
+            } else if (wcsncmp(path, L"\\\\?\\", 4) == 0) {
+                path = final + 4;
+            }
+        }
+    }
+    int len = WideCharToMultiByte(CP_UTF8, 0, path, -1, NULL, 0, NULL, NULL);
+    if (len > 0) {
+        out = (char*)malloc((size_t)len);
+        if (out != NULL) {
+            WideCharToMultiByte(CP_UTF8, 0, path, -1, out, len, NULL, NULL);
+        }
+    }
+done:
+    free(self);
+    free(final);
+    return out;
+}
+
+int pal_env_set(const char* name, const char* value) {
+    wchar_t* wname = pal_win32_widen(name);
+    wchar_t* wvalue = pal_win32_widen(value);
+    int ok = wname != NULL && wvalue != NULL && _wputenv_s(wname, wvalue) == 0;
+    free(wname);
+    free(wvalue);
+    return ok;
+}
+
+void pal_env_for_each_name(void (*fn)(const char* name, size_t len, void* ctx), void* ctx) {
+    wchar_t* block = GetEnvironmentStringsW();
+    if (block == NULL) {
+        return;
+    }
+    char small[256];
+    for (const wchar_t* e = block; *e != L'\0'; e += wcslen(e) + 1) {
+        if (e[0] == L'=') {
+            continue; /* hidden per-drive current directory, e.g. "=C:=C:\..." */
+        }
+        const wchar_t* eq = wcschr(e, L'=');
+        int wlen = eq ? (int)(eq - e) : (int)wcslen(e);
+        int n = WideCharToMultiByte(CP_UTF8, 0, e, wlen, NULL, 0, NULL, NULL);
+        if (n <= 0) {
+            continue;
+        }
+        char* name = (n <= (int)sizeof(small)) ? small : (char*)malloc((size_t)n);
+        if (name == NULL) {
+            continue;
+        }
+        WideCharToMultiByte(CP_UTF8, 0, e, wlen, name, n, NULL, NULL);
+        fn(name, (size_t)n, ctx);
+        if (name != small) {
+            free(name);
+        }
+    }
+    FreeEnvironmentStringsW(block);
+}
+
+/* ---- File metadata and directory listing ---------------------------------------------- */
+static int64_t pal_win32_filetime_to_unix_ns(FILETIME ft) {
+    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    return ((int64_t)t - (int64_t)PAL_WIN32_EPOCH_DIFF_100NS) * 100;
+}
+
+/* A local socket's file (AF_UNIX) is a reparse point of this tag; the SDK names it only
+ * in its newer headers. */
+#ifndef IO_REPARSE_TAG_AF_UNIX
+#define IO_REPARSE_TAG_AF_UNIX 0x80000023L
+#endif
+
+static int pal_win32_type_of(DWORD attrs, DWORD reparse_tag) {
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) && reparse_tag == IO_REPARSE_TAG_SYMLINK) {
+        return PAL_FILE_TYPE_SYMLINK;
+    }
+    /* A socket, neither a file nor a directory, as stat reports it under POSIX. */
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) && reparse_tag == (DWORD)IO_REPARSE_TAG_AF_UNIX) {
+        return PAL_FILE_TYPE_OTHER;
+    }
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+        return PAL_FILE_TYPE_DIRECTORY;
+    }
+    if (attrs & FILE_ATTRIBUTE_DEVICE) {
+        return PAL_FILE_TYPE_OTHER;
+    }
+    return PAL_FILE_TYPE_FILE;
+}
+
+int pal_file_info(const char* path, int follow_symlinks, pal_file_info_t* out) {
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return 0;
+    }
+    int ok = 0;
+    if (follow_symlinks) {
+        /* Opening the path resolves every link on the way; FILE_FLAG_BACKUP_
+         * SEMANTICS is what lets CreateFileW open a directory at all. */
+        HANDLE h = CreateFileW(wpath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        BY_HANDLE_FILE_INFORMATION info;
+        if (h != INVALID_HANDLE_VALUE) {
+            if (GetFileInformationByHandle(h, &info)) {
+                out->type = pal_win32_type_of(info.dwFileAttributes & ~(DWORD)FILE_ATTRIBUTE_REPARSE_POINT, 0);
+                out->size = (int64_t)(((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow);
+                out->mtime_ns = pal_win32_filetime_to_unix_ns(info.ftLastWriteTime);
+                ok = 1;
+            }
+            CloseHandle(h);
+        } else {
+            /* A local socket's file cannot be opened through its reparse point (no
+             * filter handles the tag), yet it exists: described as the entry it is,
+             * as stat describes a socket. A link to one is still followed above. */
+            WIN32_FIND_DATAW fd;
+            HANDLE f = FindFirstFileW(wpath, &fd);
+            if (f != INVALID_HANDLE_VALUE) {
+                FindClose(f);
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && fd.dwReserved0 == (DWORD)IO_REPARSE_TAG_AF_UNIX) {
+                    out->type = PAL_FILE_TYPE_OTHER;
+                    out->size = 0;
+                    out->mtime_ns = pal_win32_filetime_to_unix_ns(fd.ftLastWriteTime);
+                    ok = 1;
+                }
+            }
+        }
+    } else {
+        /* The entry itself: FindFirstFileW is the call that reports a reparse
+         * point's tag (dwReserved0), which tells a symlink from a junction. */
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(wpath, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            FindClose(h);
+            out->type = pal_win32_type_of(fd.dwFileAttributes, fd.dwReserved0);
+            out->size = (int64_t)(((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
+            out->mtime_ns = pal_win32_filetime_to_unix_ns(fd.ftLastWriteTime);
+            ok = 1;
+        } else {
+            /* FindFirstFileW cannot describe a drive root ("C:\"): fall back
+             * to the attributes, which can -- a root is never a link. */
+            WIN32_FILE_ATTRIBUTE_DATA ad;
+            if (GetFileAttributesExW(wpath, GetFileExInfoStandard, &ad)) {
+                out->type = pal_win32_type_of(ad.dwFileAttributes & ~(DWORD)FILE_ATTRIBUTE_REPARSE_POINT, 0);
+                out->size = (int64_t)(((uint64_t)ad.nFileSizeHigh << 32) | ad.nFileSizeLow);
+                out->mtime_ns = pal_win32_filetime_to_unix_ns(ad.ftLastWriteTime);
+                ok = 1;
+            }
+        }
+    }
+    free(wpath);
+    return ok;
+}
+
+struct pal_dir {
+    HANDLE h;
+    WIN32_FIND_DATAW fd;
+    int have_entry;          /* fd holds an entry not yet returned */
+    char name[MAX_PATH * 3 + 1]; /* UTF-8 of the last returned entry */
+};
+
+pal_dir_t* pal_dir_open(const char* path) {
+    size_t len = strlen(path);
+    char* pattern = (char*)malloc(len + 3);
+    if (pattern == NULL) {
+        return NULL;
+    }
+    memcpy(pattern, path, len);
+    size_t at = len;
+    if (len > 0 && path[len - 1] != '/' && path[len - 1] != '\\') {
+        pattern[at++] = '\\';
+    }
+    pattern[at++] = '*';
+    pattern[at] = '\0';
+    wchar_t* wpattern = pal_win32_widen(pattern);
+    free(pattern);
+    if (wpattern == NULL) {
+        return NULL;
+    }
+    pal_dir_t* dir = (pal_dir_t*)malloc(sizeof(pal_dir_t));
+    if (dir == NULL) {
+        free(wpattern);
+        return NULL;
+    }
+    dir->h = FindFirstFileW(wpattern, &dir->fd);
+    free(wpattern);
+    if (dir->h == INVALID_HANDLE_VALUE) {
+        /* An EMPTY directory still lists "." and "..", so this is a real
+         * failure (missing, not a directory, no access) -- opendir's NULL. */
+        free(dir);
+        return NULL;
+    }
+    dir->have_entry = 1;
+    return dir;
+}
+
+const char* pal_dir_next(pal_dir_t* dir) {
+    for (;;) {
+        if (!dir->have_entry) {
+            if (!FindNextFileW(dir->h, &dir->fd)) {
+                return NULL;
+            }
+        }
+        dir->have_entry = 0;
+        const wchar_t* n = dir->fd.cFileName;
+        if ((n[0] == L'.' && n[1] == L'\0') || (n[0] == L'.' && n[1] == L'.' && n[2] == L'\0')) {
+            continue;
+        }
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, n, -1, dir->name, (int)sizeof(dir->name), NULL, NULL);
+        if (bytes <= 0) {
+            continue; /* cannot be represented: skipped, never truncated */
+        }
+        return dir->name;
+    }
+}
+
+void pal_dir_close(pal_dir_t* dir) {
+    if (dir != NULL) {
+        FindClose(dir->h);
+        free(dir);
+    }
+}
+
+const char* pal_path_separator(void) {
+    return "\\";
+}
+
+char pal_path_list_separator(void) {
+    return ';';
+}
+
+/* ---- Filesystem operations -------------------------------------------------------- */
+/* `wpath` opened as _wfopen(wpath, wmode) would, except that a read-only mode ("r",
+ * "rb") shares deletion: while the VM reads a file, another process may still
+ * replace it (MoveFileExW onto it), as under POSIX. _wfopen never shares deletion,
+ * so a program reading `koloq.lock` would make another `koloq` fail to write it. */
+static FILE* pal_win32_fopen(const wchar_t* wpath, const wchar_t* wmode) {
+    if (wmode[0] != L'r' || wcschr(wmode, L'+') != NULL) {
+        return _wfopen(wpath, wmode);
+    }
+    HANDLE h = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        errno = (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? ENOENT : EACCES;
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t)h, _O_RDONLY | (wcschr(wmode, L'b') != NULL ? _O_BINARY : _O_TEXT));
+    if (fd == -1) {
+        CloseHandle(h);
+        return NULL;
+    }
+    FILE* f = _wfdopen(fd, wmode);
+    if (f == NULL) {
+        _close(fd); /* closes the handle too */
+    }
+    return f;
+}
+
+FILE* pal_fopen(const char* path, const char* mode) {
+    wchar_t* wpath = pal_win32_widen(path);
+    wchar_t* wmode = pal_win32_widen(mode);
+    FILE* f = (wpath != NULL && wmode != NULL) ? pal_win32_fopen(wpath, wmode) : NULL;
+    free(wpath);
+    free(wmode);
+    return f;
+}
+
+FILE* pal_fopen_read_write(const char* path) {
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    HANDLE h = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        errno = (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? ENOENT : EACCES;
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t)h, _O_RDWR | _O_BINARY);
+    if (fd == -1) {
+        CloseHandle(h);
+        return NULL;
+    }
+    FILE* f = _wfdopen(fd, L"r+b");
+    if (f == NULL) {
+        _close(fd); /* closes the handle too */
+    }
+    return f;
+}
+
+static int pal_win32_mkdir_one(const char* path, int tolerate_existing) {
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return 0;
+    }
+    int ok = CreateDirectoryW(wpath, NULL) != 0;
+    if (!ok && tolerate_existing && GetLastError() == ERROR_ALREADY_EXISTS) {
+        /* os.makedirs(exist_ok=True) still fails when the path is a FILE */
+        DWORD attrs = GetFileAttributesW(wpath);
+        ok = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+    }
+    free(wpath);
+    return ok;
+}
+
+int pal_fs_mkdir(const char* path, int parents) {
+    if (!parents) {
+        return pal_win32_mkdir_one(path, 0);
+    }
+    char buf[4096];
+    size_t len = strlen(path);
+    if (len >= sizeof(buf)) {
+        return 0;
+    }
+    memcpy(buf, path, len + 1);
+    /* Skip what cannot be created: a drive ("C:\") or a UNC share. */
+    size_t start = 1;
+    if (len >= 2 && buf[1] == ':') {
+        start = 3;
+    } else if (len >= 2 && pal_win32_is_sep(buf[0]) && pal_win32_is_sep(buf[1])) {
+        int seps = 0;
+        for (start = 2; start < len && seps < 2; start++) {
+            seps += pal_win32_is_sep(buf[start]);
+        }
+    }
+    for (size_t i = start; i < len; i++) {
+        if (!pal_win32_is_sep(buf[i])) {
+            continue;
+        }
+        char saved = buf[i];
+        buf[i] = '\0';
+        if (!pal_win32_mkdir_one(buf, 1)) {
+            return 0;
+        }
+        buf[i] = saved;
+    }
+    return pal_win32_mkdir_one(buf, 1);
+}
+
+/* shutil.rmtree, which on Windows (3.8+) removes a junction or a directory
+ * symlink as a LINK. Any reparse point is therefore removed without being
+ * entered: descending into a junction would empty its TARGET. A read-only
+ * file is not forced (os.remove does not either). */
+/* Deletes the file `wpath` as POSIX unlinks it: a read-only file goes too (its
+ * directory decides, not the file) -- git leaves its objects read-only, and a
+ * clone must be removable. */
+static int pal_win32_delete_file(const wchar_t* wpath) {
+    if (DeleteFileW(wpath)) {
+        return 1;
+    }
+    DWORD attrs = GetFileAttributesW(wpath);
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_READONLY)) {
+        return 0;
+    }
+    if (!SetFileAttributesW(wpath, attrs & ~(DWORD)FILE_ATTRIBUTE_READONLY)) {
+        return 0;
+    }
+    if (DeleteFileW(wpath)) {
+        return 1;
+    }
+    SetFileAttributesW(wpath, attrs); /* not deleted after all: as it was */
+    return 0;
+}
+
+/* RemoveDirectoryW, again for a moment when what was in it is still going: a file deleted
+ * while open stays "delete pending", and a process that just ended keeps its working
+ * directory, for some milliseconds -- koloq-mcp's koloq_debug removing the directory of the
+ * kqvm-dbg it had just killed (resignature C.0). One second at most, and only after a
+ * failure that can pass. */
+static int pal_win32_remove_dir(const wchar_t* wpath) {
+    ULONGLONG deadline = 0;
+    for (;;) {
+        if (RemoveDirectoryW(wpath)) {
+            return 1;
+        }
+        DWORD err = GetLastError();
+        if (err != ERROR_DIR_NOT_EMPTY && err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) {
+            return 0;
+        }
+        ULONGLONG now = GetTickCount64();
+        if (deadline == 0) {
+            deadline = now + 1000;
+        } else if (now >= deadline) {
+            SetLastError(err);
+            return 0;
+        }
+        Sleep(10);
+    }
+}
+
+static int pal_win32_remove_tree(const wchar_t* wpath) {
+    DWORD attrs = GetFileAttributesW(wpath);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return 0;
+    }
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+        return (attrs & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(wpath) != 0 : pal_win32_delete_file(wpath);
+    }
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        return pal_win32_delete_file(wpath);
+    }
+    size_t n = wcslen(wpath);
+    wchar_t* pattern = (wchar_t*)malloc((n + 3) * sizeof(wchar_t));
+    if (pattern == NULL) {
+        return 0;
+    }
+    memcpy(pattern, wpath, n * sizeof(wchar_t));
+    memcpy(pattern + n, L"\\*", 3 * sizeof(wchar_t));
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    free(pattern);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    int ok = 1;
+    do {
+        const wchar_t* e = fd.cFileName;
+        if ((e[0] == L'.' && e[1] == L'\0') || (e[0] == L'.' && e[1] == L'.' && e[2] == L'\0')) {
+            continue;
+        }
+        size_t m = wcslen(e);
+        wchar_t* child = (wchar_t*)malloc((n + 1 + m + 1) * sizeof(wchar_t));
+        if (child == NULL) {
+            ok = 0;
+            break;
+        }
+        memcpy(child, wpath, n * sizeof(wchar_t));
+        child[n] = L'\\';
+        memcpy(child + n + 1, e, (m + 1) * sizeof(wchar_t));
+        ok = pal_win32_remove_tree(child);
+        free(child);
+    } while (ok && FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok && pal_win32_remove_dir(wpath);
+}
+
+int pal_fs_rmdir(const char* path, int recursive) {
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return 0;
+    }
+    int ok = recursive ? pal_win32_remove_tree(wpath) : (RemoveDirectoryW(wpath) != 0);
+    free(wpath);
+    return ok;
+}
+
+int pal_fs_remove(const char* path) {
+    wchar_t* wpath = pal_win32_widen(path);
+    int ok = wpath != NULL && pal_win32_delete_file(wpath);
+    free(wpath);
+    return ok;
+}
+
+int pal_fs_rename(const char* src, const char* dst) {
+    /* MoveFileExW with no flag: what os.rename does on Windows, failing when
+     * `dst` exists rather than replacing it. A file another process holds for a
+     * moment -- an antivirus or the indexer reading what was just written --
+     * makes it fail with ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION: those
+     * two alone are tried again, for about three seconds in all (10 ms doubled
+     * up to 500 ms), then the error is given as it is. */
+    wchar_t* wsrc = pal_win32_widen(src);
+    wchar_t* wdst = pal_win32_widen(dst);
+    int ok = 0;
+    if (wsrc != NULL && wdst != NULL) {
+        DWORD wait = 10, waited = 0;
+        for (;;) {
+            if (MoveFileExW(wsrc, wdst, 0)) {
+                ok = 1;
+                break;
+            }
+            DWORD err = GetLastError();
+            if ((err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) || waited >= 3000) {
+                break;
+            }
+            Sleep(wait);
+            waited += wait;
+            wait = wait * 2 > 500 ? 500 : wait * 2;
+        }
+    }
+    DWORD last = GetLastError();
+    free(wsrc);
+    free(wdst);
+    SetLastError(last);
+    return ok;
+}
+
+int pal_fs_is_executable(const char* path) {
+    /* No execute bit: shutil.which's rule, an extension listed in PATHEXT. */
+    pal_file_info_t info;
+    if (!pal_file_info(path, 1, &info) || info.type != PAL_FILE_TYPE_FILE) {
+        return 0;
+    }
+    const char* dot = strrchr(path, '.');
+    const char* sep = strpbrk(dot != NULL ? dot : path, "/\\");
+    if (dot == NULL || sep != NULL) {
+        return 0;
+    }
+    const char* pathext = getenv("PATHEXT");
+    if (pathext == NULL || pathext[0] == '\0') {
+        pathext = ".COM;.EXE;.BAT;.CMD";
+    }
+    size_t ext_len = strlen(dot);
+    const char* p = pathext;
+    while (*p != '\0') {
+        const char* end = strchr(p, ';');
+        size_t n = (end != NULL) ? (size_t)(end - p) : strlen(p);
+        if (n == ext_len && _strnicmp(p, dot, n) == 0) {
+            return 1;
+        }
+        if (end == NULL) {
+            break;
+        }
+        p = end + 1;
+    }
+    return 0;
+}
+
+/* `wsrc` renamed onto `wdst` with POSIX semantics (Windows 10 1709, NTFS): the name is
+ * taken even while `wdst` is open by a reader that shares deletion -- the VM's own
+ * reads, pal_win32_fopen --, which keeps reading what it opened, as under POSIX. With
+ * MoveFileExW the file being deleted keeps its name until it is closed, and the
+ * replacement failed for as long as the reader read (resignature C.0, C.4). 0 when the
+ * system or the volume does not have it. */
+static int pal_win32_replace_posix(const wchar_t* wsrc, const wchar_t* wdst) {
+    DWORD n = GetFullPathNameW(wdst, 0, NULL, NULL);
+    if (n == 0) {
+        return 0;
+    }
+    size_t size = sizeof(FILE_RENAME_INFO) + (size_t)n * sizeof(wchar_t);
+    FILE_RENAME_INFO* info = (FILE_RENAME_INFO*)calloc(1, size);
+    if (info == NULL) {
+        return 0;
+    }
+    DWORD len = GetFullPathNameW(wdst, n, info->FileName, NULL);
+    HANDLE h = CreateFileW(wsrc, DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    int ok = 0;
+    if (len > 0 && len < n && h != INVALID_HANDLE_VALUE) {
+        info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        info->RootDirectory = NULL;
+        info->FileNameLength = len * (DWORD)sizeof(wchar_t);
+        ok = SetFileInformationByHandle(h, FileRenameInfoEx, info, (DWORD)size) != 0;
+    }
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+    }
+    free(info);
+    return ok;
+}
+
+int pal_fs_replace(const char* src, const char* dst) {
+    /* Rename over `dst`: POSIX semantics first (pal_win32_replace_posix), else MoveFileExW
+     * replacing an existing `dst`. A process that holds `dst` open without sharing
+     * deletion (an editor, an indexer) refuses it for as long as it reads: retried for
+     * about a second before failing, where POSIX never refuses. */
+    wchar_t* wsrc = pal_win32_widen(src);
+    wchar_t* wdst = pal_win32_widen(dst);
+    int ok = 0;
+    if (wsrc != NULL && wdst != NULL && pal_win32_replace_posix(wsrc, wdst)) {
+        ok = 1;
+    } else if (wsrc != NULL && wdst != NULL) {
+        for (int attempt = 0; attempt < 20; attempt++) {
+            if (MoveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+                ok = 1;
+                break;
+            }
+            DWORD err = GetLastError();
+            if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) {
+                break;
+            }
+            Sleep(attempt < 10 ? 10 : 80); /* 10 x 10 ms, then 10 x 80 ms: about 0.9 s */
+        }
+    }
+    free(wsrc);
+    free(wdst);
+    return ok;
+}
+
+int pal_fs_copy_mode(const char* src, const char* dst) {
+    /* shutil.copymode on Windows: only the read-only attribute carries over. */
+    wchar_t* wsrc = pal_win32_widen(src);
+    wchar_t* wdst = pal_win32_widen(dst);
+    int ok = 0;
+    if (wsrc != NULL && wdst != NULL) {
+        DWORD from = GetFileAttributesW(wsrc);
+        DWORD to = GetFileAttributesW(wdst);
+        if (from != INVALID_FILE_ATTRIBUTES && to != INVALID_FILE_ATTRIBUTES) {
+            to = (to & ~(DWORD)FILE_ATTRIBUTE_READONLY) | (from & FILE_ATTRIBUTE_READONLY);
+            ok = SetFileAttributesW(wdst, to) != 0;
+        }
+    }
+    free(wsrc);
+    free(wdst);
+    return ok;
+}
+
+int pal_fs_mode(const char* path) {
+    /* No permission bits: the read-only attribute: 0444 if set, else 0666, plus 0111 for a directory. */
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return -1;
+    }
+    DWORD attrs = GetFileAttributesW(wpath);
+    free(wpath);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return -1;
+    }
+    int mode = (attrs & FILE_ATTRIBUTE_READONLY) ? 0444 : 0666;
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+        mode |= 0111;
+    }
+    return mode;
+}
+
+int pal_fs_set_mode(const char* path, int mode) {
+    /* The mode on Windows: only the owner's write bit, as the read-only attribute. */
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return 0;
+    }
+    DWORD attrs = GetFileAttributesW(wpath);
+    int ok = 0;
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        if (mode & 0200) {
+            attrs &= ~(DWORD)FILE_ATTRIBUTE_READONLY;
+        } else {
+            attrs |= FILE_ATTRIBUTE_READONLY;
+        }
+        ok = SetFileAttributesW(wpath, attrs) != 0;
+    }
+    free(wpath);
+    return ok;
+}
+
+int pal_fs_mkdir_mode(const char* path, int parents, int mode) {
+    /* The mode is ignored: the profile directories (%APPDATA%, %LOCALAPPDATA%)
+     * are private to the user already. */
+    (void)mode;
+    if (!pal_fs_mkdir(path, parents)) {
+        return 0;
+    }
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return 0;
+    }
+    DWORD attrs = GetFileAttributesW(wpath);
+    free(wpath);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+int pal_fs_chdir(const char* path) {
+    wchar_t* wpath = pal_win32_widen(path);
+    int ok = wpath != NULL && _wchdir(wpath) == 0;
+    free(wpath);
+    return ok;
+}
+
+#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+#endif
+
+int pal_fs_symlink(const char* target, const char* link) {
+    wchar_t* wtarget = pal_win32_widen(target);
+    wchar_t* wlink = pal_win32_widen(link);
+    int ok = 0;
+    if (wtarget != NULL && wlink != NULL) {
+        /* A relative target is relative to the LINK's directory, as the OS
+         * resolves it: check it from there to pick the directory flag. */
+        pal_file_info_t info;
+        int is_dir = 0;
+        if (pal_path_is_absolute(target)) {
+            is_dir = pal_file_info(target, 1, &info) && info.type == PAL_FILE_TYPE_DIRECTORY;
+        } else {
+            const char* base = pal_path_basename(link);
+            size_t dlen = (size_t)(base - link);
+            size_t tlen = strlen(target);
+            char* resolved = (char*)malloc(dlen + tlen + 1);
+            if (resolved != NULL) {
+                memcpy(resolved, link, dlen);
+                memcpy(resolved + dlen, target, tlen + 1);
+                is_dir = pal_file_info(resolved, 1, &info) && info.type == PAL_FILE_TYPE_DIRECTORY;
+                free(resolved);
+            }
+        }
+        /* The target as Windows resolves it: a link whose relative target holds
+         * a `/` is created, but never resolves. */
+        for (wchar_t* c = wtarget; *c != L'\0'; c++) {
+            if (*c == L'/') {
+                *c = L'\\';
+            }
+        }
+        DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE | (is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0);
+        ok = CreateSymbolicLinkW(wlink, wtarget, flags) != 0;
+    }
+    free(wtarget);
+    free(wlink);
+    return ok;
+}
+
+/* The reparse data of a symbolic link or a mount point (junction), as ntifs.h
+ * declares it -- not in the user-mode headers, so spelled out here
+ * (a field for field copy of that kernel-mode layout). */
+typedef struct {
+    ULONG ReparseTag;
+    USHORT ReparseDataLength;
+    USHORT Reserved;
+    USHORT SubstituteNameOffset;
+    USHORT SubstituteNameLength;
+    USHORT PrintNameOffset;
+    USHORT PrintNameLength;
+    /* followed, for a symlink only, by ULONG Flags, then the path buffer */
+} pal_win32_reparse_head_t;
+
+int pal_fs_readlink(const char* link, char* buf, size_t cap) {
+    wchar_t* wlink = pal_win32_widen(link);
+    if (wlink == NULL) {
+        return 0;
+    }
+    HANDLE h = CreateFileW(wlink, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wlink);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    union {
+        pal_win32_reparse_head_t head;
+        BYTE raw[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    } data;
+    DWORD got = 0;
+    BOOL ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, &data, sizeof(data), &got, NULL);
+    CloseHandle(h);
+    if (!ok) {
+        return 0;
+    }
+    size_t path_start = sizeof(pal_win32_reparse_head_t);
+    if (data.head.ReparseTag == IO_REPARSE_TAG_SYMLINK) {
+        path_start += sizeof(ULONG); /* the Flags field */
+    } else if (data.head.ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) {
+        return 0; /* not a link */
+    }
+    /* The PRINT name is the form os.readlink returns (no \??\ prefix). */
+    const wchar_t* name = (const wchar_t*)(data.raw + path_start + data.head.PrintNameOffset);
+    int wlen = (int)(data.head.PrintNameLength / sizeof(wchar_t));
+    int n = WideCharToMultiByte(CP_UTF8, 0, name, wlen, buf, (int)cap - 1, NULL, NULL);
+    if (n <= 0 && wlen > 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    return 1;
+}
+
+int pal_fs_default_temp_dir(char* buf, size_t cap) {
+    wchar_t wbuf[MAX_PATH + 1];
+    DWORD n = GetTempPathW(MAX_PATH + 1, wbuf);
+    if (n == 0 || n > MAX_PATH) {
+        return 0;
+    }
+    if (n > 3 && wbuf[n - 1] == L'\\') {
+        wbuf[n - 1] = L'\0'; /* "C:\...\Temp\" -> without the separator, as tempfile gives it */
+    }
+    if (cap == 0) {
+        return 0;
+    }
+    size_t len = pal_win32_narrow_into(wbuf, buf, cap - 1);
+    if (len == 0) {
+        return 0;
+    }
+    buf[len] = '\0';
+    return 1;
+}
+
+/* Random name characters for mkstemp/mkdtemp, from the OS generator (the
+ * candidates must not be guessable; nothing here is seedable). */
+static void pal_win32_random_name(char out[9]) {
+    static const char kChars[] = "abcdefghijklmnopqrstuvwxyz0123456789_";
+    unsigned char bytes[8];
+    if (BCryptGenRandom(NULL, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        uint64_t t = pal_time_monotonic_ns() ^ ((uint64_t)GetCurrentProcessId() << 32);
+        memcpy(bytes, &t, sizeof(bytes));
+    }
+    for (int i = 0; i < 8; i++) {
+        out[i] = kChars[bytes[i] % (sizeof(kChars) - 1)];
+    }
+    out[8] = '\0';
+}
+
+FILE* pal_fs_mkstemp(const char* dir, const char* prefix, const char* suffix, char* out_path, size_t cap) {
+    for (int attempt = 0; attempt < 100; attempt++) {
+        char rnd[9];
+        pal_win32_random_name(rnd);
+        int n = snprintf(out_path, cap, "%s\\%s%s%s", dir, prefix, rnd, suffix);
+        if (n < 0 || (size_t)n >= cap) {
+            return NULL;
+        }
+        wchar_t* wpath = pal_win32_widen(out_path);
+        if (wpath == NULL) {
+            return NULL;
+        }
+        /* O_EXCL: created by this call or not at all, as mkstemp. */
+        int fd = _wopen(wpath, _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+        free(wpath);
+        if (fd >= 0) {
+            FILE* fh = _fdopen(fd, "w+b");
+            if (fh == NULL) {
+                _close(fd);
+                pal_fs_remove(out_path);
+            }
+            return fh;
+        }
+        if (errno != EEXIST) {
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+int pal_fs_mkdtemp(const char* dir, const char* prefix, const char* suffix, char* out_path, size_t cap) {
+    for (int attempt = 0; attempt < 100; attempt++) {
+        char rnd[9];
+        pal_win32_random_name(rnd);
+        int n = snprintf(out_path, cap, "%s\\%s%s%s", dir, prefix, rnd, suffix);
+        if (n < 0 || (size_t)n >= cap) {
+            return 0;
+        }
+        wchar_t* wpath = pal_win32_widen(out_path);
+        if (wpath == NULL) {
+            return 0;
+        }
+        BOOL made = CreateDirectoryW(wpath, NULL);
+        DWORD err = made ? 0 : GetLastError();
+        free(wpath);
+        if (made) {
+            return 1;
+        }
+        if (err != ERROR_ALREADY_EXISTS) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+struct pal_file_lock {
+    HANDLE h;
+};
+
+int pal_fs_lock(const char* path, int exclusive, int blocking, pal_file_lock_t** out) {
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return 0;
+    }
+    HANDLE h = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    /* The whole file, as flock: offset 0, the largest length. Locks belong to
+     * the handle, so a second open in this same process contends too. */
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (blocking ? 0 : LOCKFILE_FAIL_IMMEDIATELY);
+    if (!LockFileEx(h, flags, 0, MAXDWORD, MAXDWORD, &ov)) {
+        int would_block = (GetLastError() == ERROR_LOCK_VIOLATION);
+        CloseHandle(h);
+        return would_block ? -1 : 0;
+    }
+    pal_file_lock_t* lock = (pal_file_lock_t*)malloc(sizeof(pal_file_lock_t));
+    if (lock == NULL) {
+        UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+        CloseHandle(h);
+        return 0;
+    }
+    lock->h = h;
+    *out = lock;
+    return 1;
+}
+
+void pal_fs_unlock(pal_file_lock_t* lock) {
+    if (lock != NULL) {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        UnlockFileEx(lock->h, 0, MAXDWORD, MAXDWORD, &ov);
+        CloseHandle(lock->h);
+        free(lock);
+    }
+}
+
+/* ---- File descriptors, pipes and redirection ------------------------------------------ */
+/* A CRT call on a bad fd (negative, past the table, closed) runs the CRT's
+ * invalid parameter handler, which by default ends the process -- where POSIX
+ * just answers EBADF. Every fd call that may see a caller's fd runs with a
+ * thread-local no-op invalid parameter handler instead, so it
+ * fails with -1/EBADF like on POSIX. */
+static void __cdecl pal_win32_iph_noop(const wchar_t* expr, const wchar_t* func, const wchar_t* file,
+                                       unsigned int line, uintptr_t reserved) {
+    (void)expr;
+    (void)func;
+    (void)file;
+    (void)line;
+    (void)reserved;
+}
+
+#define PAL_WIN32_IPH_BEGIN \
+    _invalid_parameter_handler pal_iph_old = _set_thread_local_invalid_parameter_handler(pal_win32_iph_noop)
+#define PAL_WIN32_IPH_END _set_thread_local_invalid_parameter_handler(pal_iph_old)
+
+static HANDLE pal_win32_osfhandle(int fd) {
+    PAL_WIN32_IPH_BEGIN;
+    intptr_t h = _get_osfhandle(fd);
+    PAL_WIN32_IPH_END;
+    return (HANDLE)h;
+}
+
+long pal_fd_read(int fd, void* buf, size_t len) {
+    unsigned int n = (len > 0x7FFFFFFFu) ? 0x7FFFFFFFu : (unsigned int)len;
+    PAL_WIN32_IPH_BEGIN;
+    int got = _read(fd, buf, n);
+    PAL_WIN32_IPH_END;
+    return (got < 0) ? -1 : (long)got;
+}
+
+int pal_fd_write_all(int fd, const void* data, size_t len) {
+    const char* p = (const char*)data;
+    while (len > 0) {
+        unsigned int chunk = (len > 0x7FFFFFFFu) ? 0x7FFFFFFFu : (unsigned int)len;
+        PAL_WIN32_IPH_BEGIN;
+        int n = _write(fd, p, chunk);
+        PAL_WIN32_IPH_END;
+        if (n <= 0) {
+            return 0;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return 1;
+}
+
+void pal_fd_close(int fd) {
+    if (fd >= 0) {
+        PAL_WIN32_IPH_BEGIN;
+        _close(fd);
+        PAL_WIN32_IPH_END;
+    }
+}
+
+int pal_fd_set_private(int fd) {
+    HANDLE h = pal_win32_osfhandle(fd);
+    return h != INVALID_HANDLE_VALUE && SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) != 0;
+}
+
+int pal_fd_dup_private(int fd) {
+    PAL_WIN32_IPH_BEGIN;
+    int copy = _dup(fd);
+    PAL_WIN32_IPH_END;
+    if (copy >= 0) {
+        _setmode(copy, _O_BINARY);
+        pal_fd_set_private(copy);
+    }
+    return copy;
+}
+
+int pal_fd_pipe(int fds[2]) {
+    return _pipe(fds, 65536, _O_BINARY) == 0;
+}
+
+int pal_fd_redirect(int from, int to) {
+    PAL_WIN32_IPH_BEGIN;
+    int ok = _dup2(from, to) == 0;
+    PAL_WIN32_IPH_END;
+    return ok;
+}
+
+int pal_fd_open_null(int writable) {
+    return _open("NUL", (writable ? _O_WRONLY : _O_RDONLY) | _O_BINARY);
+}
+
+int pal_fd_create(const char* path) {
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return -1;
+    }
+    int fd = _wopen(wpath, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+    free(wpath);
+    return fd;
+}
+
+/* Whether a read on `fd` would not block: data in a pipe, or a pipe whose
+ * writer is gone (the read then reports end of file). Anything that is not a
+ * pipe never blocks for long and counts as readable. */
+static int pal_win32_fd_readable(int fd) {
+    HANDLE h = pal_win32_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 1; /* let the read report the error */
+    }
+    if (GetFileType(h) != FILE_TYPE_PIPE) {
+        return 1;
+    }
+    DWORD avail = 0;
+    if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+        return 1; /* broken pipe: end of file */
+    }
+    return avail > 0;
+}
+
+int pal_fd_wait_readable(const int* fds, int n, int* readable) {
+    if (n <= 0) {
+        return -1;
+    }
+    for (;;) {
+        int count = 0;
+        for (int k = 0; k < n; k++) {
+            readable[k] = pal_win32_fd_readable(fds[k]);
+            count += readable[k];
+        }
+        if (count > 0) {
+            return count;
+        }
+        Sleep(5); /* an anonymous pipe cannot be waited on: scan it */
+    }
+}
+
+int pal_fd_ready(int fd, int64_t timeout_ms) {
+    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_ms < 0 ? 0 : timeout_ms);
+    for (;;) {
+        if (pal_win32_fd_readable(fd)) {
+            return 1;
+        }
+        if (GetTickCount64() >= deadline) {
+            return 0;
+        }
+        Sleep(5);
+    }
+}
+
+/* ---- Child processes -------------------------------------------------------------- */
+struct pal_process {
+    HANDLE h;       /* NULL once the exit code is known (pal_win32_process_ended) */
+    HANDLE job;     /* the child's own job, holding what it starts; NULL when it could not
+                     * join one (the VM in a job that forbids nesting): then the kill ends
+                     * the child alone */
+    DWORD pid;
+    int32_t code;   /* the exit code, once h is NULL */
+};
+
+/* Growable UTF-8 buffer for building the command line. */
+typedef struct {
+    char* p;
+    size_t len;
+    size_t cap;
+    int failed;
+} pal_win32_buf_t;
+
+static void pal_win32_buf_add(pal_win32_buf_t* b, const char* s, size_t n) {
+    if (b->failed) {
+        return;
+    }
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap : 256;
+        while (cap < b->len + n + 1) {
+            cap *= 2;
+        }
+        char* grown = (char*)realloc(b->p, cap);
+        if (grown == NULL) {
+            b->failed = 1;
+            return;
+        }
+        b->p = grown;
+        b->cap = cap;
+    }
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = '\0';
+}
+
+static void pal_win32_buf_repeat(pal_win32_buf_t* b, char c, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        pal_win32_buf_add(b, &c, 1);
+    }
+}
+
+/* One argument, quoted by the MS C runtime's parsing rules -- the algorithm
+ * every Windows launcher uses: quotes only when there is a space or a
+ * tab (or nothing at all), backslashes doubled only before a quote. A line
+ * break too, which the C runtime keeps but an MSYS program like Git's `sh`
+ * takes for a separator. */
+static void pal_win32_quote_arg(pal_win32_buf_t* b, const char* arg) {
+    int needquote = (arg[0] == '\0') || strpbrk(arg, " \t\r\n") != NULL;
+    if (needquote) {
+        pal_win32_buf_add(b, "\"", 1);
+    }
+    size_t backslashes = 0;
+    for (const char* c = arg; *c != '\0'; c++) {
+        if (*c == '\\') {
+            backslashes++;
+        } else if (*c == '"') {
+            pal_win32_buf_repeat(b, '\\', backslashes * 2 + 1);
+            pal_win32_buf_add(b, "\"", 1);
+            backslashes = 0;
+        } else {
+            pal_win32_buf_repeat(b, '\\', backslashes);
+            backslashes = 0;
+            pal_win32_buf_add(b, c, 1);
+        }
+    }
+    pal_win32_buf_repeat(b, '\\', needquote ? backslashes * 2 : backslashes);
+    if (needquote) {
+        pal_win32_buf_add(b, "\"", 1);
+    }
+}
+
+/* An inheritable handle for the child's stream `i` per `mode`, and this
+ * process's end of a pipe in *parent (NULL if none). NULL on failure. */
+static HANDLE pal_win32_child_stream(int i, int mode, HANDLE* parent) {
+    *parent = NULL;
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    if (mode == PAL_STDIO_NULL) {
+        HANDLE h = CreateFileW(L"NUL", i == 0 ? GENERIC_READ : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, 0, NULL);
+        return (h == INVALID_HANDLE_VALUE) ? NULL : h;
+    }
+    if (mode == PAL_STDIO_PIPE) {
+        HANDLE rd, wr;
+        if (!CreatePipe(&rd, &wr, &sa, 0)) {
+            return NULL;
+        }
+        HANDLE mine = (i == 0) ? wr : rd;
+        SetHandleInformation(mine, HANDLE_FLAG_INHERIT, 0); /* the child never gets our end */
+        *parent = mine;
+        return (i == 0) ? rd : wr;
+    }
+    /* Inherit: an inheritable duplicate of our own standard handle (it may
+     * itself not be inheritable -- a pipe the DAP server made private). */
+    static const DWORD std_ids[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+    HANDLE ours = GetStdHandle(std_ids[i]);
+    HANDLE dup = NULL;
+    if (ours == NULL || ours == INVALID_HANDLE_VALUE ||
+        !DuplicateHandle(GetCurrentProcess(), ours, GetCurrentProcess(), &dup, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+        return INVALID_HANDLE_VALUE; /* no such stream here (a GUI process): the child gets none either */
+    }
+    return dup;
+}
+
+/* The 32 bits read as signed: `exit -1` reads -1, as %ERRORLEVEL% does, and a crash keeps
+ * its NTSTATUS (0xC0000005 reads -1073741819) -- saturated to INT32_MAX, every crash would
+ * read alike. Windows has no signals: `process` does not read a
+ * negative code as one there. */
+static int32_t pal_win32_exit_code(DWORD code) {
+    return (int32_t)code;
+}
+
+/* The sockets the program made inheritable: the only handles besides the standard ones that a
+ * process it starts gets (PROC_THREAD_ATTRIBUTE_HANDLE_LIST). */
+#define PAL_WIN32_INHERIT_MAX 16
+static SRWLOCK g_pal_inherit_lock = SRWLOCK_INIT;
+static HANDLE g_pal_inherit[PAL_WIN32_INHERIT_MAX];
+static DWORD g_pal_inherit_count;
+
+static DWORD pal_win32_inheritable_sockets(HANDLE* out, DWORD cap) {
+    AcquireSRWLockShared(&g_pal_inherit_lock);
+    DWORD n = g_pal_inherit_count < cap ? g_pal_inherit_count : cap;
+    memcpy(out, g_pal_inherit, n * sizeof(HANDLE));
+    ReleaseSRWLockShared(&g_pal_inherit_lock);
+    return n;
+}
+
+pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]) {
+    HANDLE child[3] = {NULL, NULL, NULL};
+    HANDLE parent[3] = {NULL, NULL, NULL};
+    pal_process_t* proc = NULL;
+    wchar_t* wcmd = NULL;
+    wchar_t* wcwd = NULL;
+    wchar_t* wenv = NULL;
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
+    pal_win32_buf_t cmd = {NULL, 0, 0, 0};
+    int ok = 0;
+
+    for (int i = 0; i < 3; i++) {
+        parent_fds[i] = -1;
+        child[i] = pal_win32_child_stream(i, spec->stdio[i], &parent[i]);
+        if (child[i] == NULL) {
+            goto done;
+        }
+    }
+
+    /* The command line. */
+    if (spec->shell) {
+        /* Exactly subprocess's shell=True: '{} /c "{}"'.format(COMSPEC, cmd) */
+        char* comspec = pal_env_get("COMSPEC");
+        const char* sh = (comspec != NULL && comspec[0] != '\0') ? comspec : "cmd.exe";
+        pal_win32_buf_add(&cmd, sh, strlen(sh));
+        pal_win32_buf_add(&cmd, " /c \"", 5);
+        pal_win32_buf_add(&cmd, spec->program, strlen(spec->program));
+        pal_win32_buf_add(&cmd, "\"", 1);
+        free(comspec);
+    } else {
+        pal_win32_quote_arg(&cmd, spec->program);
+        for (int i = 0; i < spec->arg_count; i++) {
+            pal_win32_buf_add(&cmd, " ", 1);
+            pal_win32_quote_arg(&cmd, spec->args[i]);
+        }
+    }
+    if (cmd.failed || (wcmd = pal_win32_widen(cmd.p)) == NULL) {
+        goto done;
+    }
+    if (spec->cwd != NULL && spec->cwd[0] != '\0' && (wcwd = pal_win32_widen(spec->cwd)) == NULL) {
+        goto done;
+    }
+
+    /* The environment, when replaced: "K=V\0...\0\0" in UTF-16. */
+    if (spec->env_count > 0) {
+        size_t total = 1;
+        wchar_t** parts = (wchar_t**)calloc((size_t)spec->env_count, sizeof(wchar_t*));
+        int env_ok = parts != NULL;
+        for (int i = 0; env_ok && i < spec->env_count; i++) {
+            parts[i] = pal_win32_widen(spec->env[i]);
+            env_ok = parts[i] != NULL;
+            if (env_ok) {
+                total += wcslen(parts[i]) + 1;
+            }
+        }
+        if (env_ok && (wenv = (wchar_t*)malloc(total * sizeof(wchar_t))) != NULL) {
+            size_t at = 0;
+            for (int i = 0; i < spec->env_count; i++) {
+                size_t n = wcslen(parts[i]) + 1;
+                memcpy(wenv + at, parts[i], n * sizeof(wchar_t));
+                at += n;
+            }
+            wenv[at] = L'\0';
+        }
+        for (int i = 0; parts != NULL && i < spec->env_count; i++) {
+            free(parts[i]);
+        }
+        free(parts);
+        if (wenv == NULL) {
+            goto done;
+        }
+    }
+
+    /* Inherit exactly the standard handles that exist, and the sockets the program made
+     * inheritable (pal_socket_set_inheritable), nothing else. */
+    HANDLE list[3 + PAL_WIN32_INHERIT_MAX];
+    DWORD list_n = 0;
+    for (int i = 0; i < 3; i++) {
+        int seen = 0;
+        for (DWORD k = 0; k < list_n; k++) {
+            seen |= (list[k] == child[i]);
+        }
+        if (child[i] != INVALID_HANDLE_VALUE && !seen) {
+            list[list_n++] = child[i];
+        }
+    }
+    list_n += pal_win32_inheritable_sockets(list + list_n, PAL_WIN32_INHERIT_MAX);
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
+    if (attrs == NULL || !InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size)) {
+        free(attrs);
+        attrs = NULL;
+        goto done;
+    }
+    if (list_n > 0 &&
+        !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, list_n * sizeof(HANDLE), NULL, NULL)) {
+        goto done;
+    }
+
+    STARTUPINFOEXW si;
+    memset(&si, 0, sizeof(si));
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = (child[0] == INVALID_HANDLE_VALUE) ? NULL : child[0];
+    si.StartupInfo.hStdOutput = (child[1] == INVALID_HANDLE_VALUE) ? NULL : child[1];
+    si.StartupInfo.hStdError = (child[2] == INVALID_HANDLE_VALUE) ? NULL : child[2];
+    si.lpAttributeList = attrs;
+    PROCESS_INFORMATION pi;
+    /* Suspended until it is in its own job, so that everything it starts is born in
+     * the job too: a kill ends the whole tree, as the POSIX process group does --
+     * otherwise `cmd /c "sleep 3 & echo late"` would leave its child running
+     * with the pipe held open. No KILL_ON_JOB_CLOSE: the VM's exit kills nothing,
+     * as on POSIX. Its own process group too, as on POSIX: a SIGINT reaches it alone, as a
+     * CTRL_BREAK_EVENT (pal_process_signal), and the console's Ctrl+C does not. */
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP;
+    if (!CreateProcessW(NULL, wcmd, NULL, NULL, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
+        goto done;
+    }
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job != NULL && !AssignProcessToJobObject(job, pi.hProcess)) {
+        CloseHandle(job);   /* the VM's own job forbids it: the child alone, as before */
+        job = NULL;
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    proc = (pal_process_t*)malloc(sizeof(pal_process_t));
+    if (proc == NULL) {
+        if (job != NULL) {
+            CloseHandle(job);
+        }
+        CloseHandle(pi.hProcess);
+        goto done;
+    }
+    proc->h = pi.hProcess;
+    proc->job = job;
+    proc->pid = pi.dwProcessId;
+    proc->code = 0;
+
+    /* Our pipe ends become CRT descriptors, binary. */
+    for (int i = 0; i < 3; i++) {
+        if (parent[i] != NULL) {
+            parent_fds[i] = _open_osfhandle((intptr_t)parent[i], (i == 0 ? _O_WRONLY : _O_RDONLY) | _O_BINARY);
+            if (parent_fds[i] >= 0) {
+                parent[i] = NULL; /* now owned by the descriptor */
+            }
+        }
+    }
+    ok = 1;
+
+done:
+    for (int i = 0; i < 3; i++) {
+        if (child[i] != NULL && child[i] != INVALID_HANDLE_VALUE) {
+            CloseHandle(child[i]); /* the child has its own copies */
+        }
+        if (parent[i] != NULL) {
+            CloseHandle(parent[i]);
+        }
+    }
+    if (attrs != NULL) {
+        DeleteProcThreadAttributeList(attrs);
+        free(attrs);
+    }
+    free(cmd.p);
+    free(wcmd);
+    free(wcwd);
+    free(wenv);
+    if (!ok) {
+        for (int i = 0; i < 3; i++) {
+            pal_fd_close(parent_fds[i]);
+            parent_fds[i] = -1;
+        }
+    }
+    return ok ? proc : NULL;
+}
+
+/* The child has ended with `code`: keep the code and close its handle. The VM
+ * keeps a record of every child until it exits; on POSIX a reaped child holds
+ * nothing of the system's, here an open handle would stay -- one handle per
+ * command a program ran. */
+static void pal_win32_process_ended(pal_process_t* p, DWORD code) {
+    p->code = pal_win32_exit_code(code);
+    CloseHandle(p->h);
+    p->h = NULL;
+    if (p->job != NULL) {
+        CloseHandle(p->job);   /* without KILL_ON_JOB_CLOSE: what it left running goes on */
+        p->job = NULL;
+    }
+}
+
+/* The child and everything it started (its job), else the child alone. */
+static int pal_win32_process_terminate(pal_process_t* p) {
+    if (p->job != NULL && TerminateJobObject(p->job, 1)) {
+        return 1;
+    }
+    return TerminateProcess(p->h, 1) != 0;
+}
+
+int pal_process_wait(pal_process_t* p, int32_t* out_code) {
+    if (p->h == NULL) {
+        *out_code = p->code;
+        return 1;
+    }
+    DWORD code;
+    if (WaitForSingleObject(p->h, INFINITE) != WAIT_OBJECT_0 || !GetExitCodeProcess(p->h, &code)) {
+        return 0;
+    }
+    pal_win32_process_ended(p, code);
+    *out_code = p->code;
+    return 1;
+}
+
+int pal_process_poll(pal_process_t* p, int32_t* out_code) {
+    if (p->h == NULL) {
+        *out_code = p->code;
+        return 1;
+    }
+    DWORD r = WaitForSingleObject(p->h, 0);
+    if (r == WAIT_TIMEOUT) {
+        return 0;
+    }
+    DWORD code;
+    if (r != WAIT_OBJECT_0 || !GetExitCodeProcess(p->h, &code)) {
+        return -1;
+    }
+    pal_win32_process_ended(p, code);
+    *out_code = p->code;
+    return 1;
+}
+
+int pal_process_kill(pal_process_t* p) {
+    /* An ended child: nothing to kill, as kill() of a reaped pid on POSIX. */
+    return p->h != NULL && pal_win32_process_terminate(p);
+}
+
+int pal_process_signal(pal_process_t* p, int os_signum) {
+    if (os_signum == SIGTERM && p->h != NULL) {
+        return pal_win32_process_terminate(p); /* SIGTERM: TerminateProcess, here of the job */
+    }
+    if (os_signum == SIGINT && p->h != NULL) {
+        /* SIGINT interrupts the child (koloq-mcp's koloq_repl interrupts an entry this way and keeps
+         * its session). The child is the leader of its own process group (pal_process_spawn):
+         * CTRL_BREAK_EVENT reaches that group alone, through the console the two share, and its VM
+         * takes it as SIGINT (kqvm_pal_signal_dispatch). A child without that console (one started
+         * detached) gets nothing: 0. */
+        return GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, p->pid) != 0;
+    }
+    return 0;
+}
+
+int64_t pal_process_id(const pal_process_t* p) {
+    return (int64_t)p->pid;
+}
+
+void pal_process_free(pal_process_t* p) {
+    if (p != NULL) {
+        if (p->h != NULL) {
+            CloseHandle(p->h);
+        }
+        if (p->job != NULL) {
+            CloseHandle(p->job);
+        }
+        free(p);
+    }
+}
+
+/* ---- Terminal ------------------------------------------------------------------------ */
+int pal_term_is_atty(int fd) {
+    HANDLE h = pal_win32_osfhandle(fd);
+    DWORD mode;
+    return h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode) != 0;
+}
+
+int pal_term_size(int32_t* out_cols, int32_t* out_rows) {
+    /* The visible window, not the scrollback buffer -- what shutil's
+     * get_terminal_size reports on Windows. */
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) {
+        return 0;
+    }
+    *out_cols = (int32_t)(info.srWindow.Right - info.srWindow.Left + 1);
+    *out_rows = (int32_t)(info.srWindow.Bottom - info.srWindow.Top + 1);
+    return *out_cols > 0 && *out_rows > 0;
+}
+
+int pal_term_is_utf8(void) {
+    if (!pal_term_is_atty(1)) {
+        return 1; /* redirected: the bytes the VM writes ARE UTF-8 */
+    }
+    return GetConsoleOutputCP() == CP_UTF8;
+}
+
+struct pal_term_mode {
+    DWORD in_mode;
+    DWORD out_mode;
+    int has_out;
+};
+
+pal_term_mode_t* pal_term_raw_enter(void) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    pal_term_mode_t* saved = (pal_term_mode_t*)malloc(sizeof(pal_term_mode_t));
+    if (saved == NULL) {
+        return NULL;
+    }
+    if (!GetConsoleMode(in, &saved->in_mode)) {
+        free(saved);
+        return NULL; /* stdin is not a console */
+    }
+    /* termios raw's counterparts: no line editing, no echo, Ctrl+C as a byte
+     * (no ENABLE_PROCESSED_INPUT, like ISIG off) -- and VT input, so cursor
+     * and function keys arrive as the escape sequences the tokenizer reads. */
+    DWORD raw_in = (saved->in_mode & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT)) |
+                   ENABLE_VIRTUAL_TERMINAL_INPUT;
+    if (!SetConsoleMode(in, raw_in)) {
+        free(saved);
+        return NULL; /* a console too old for VT input */
+    }
+    /* Output: interpret escape sequences, and no implicit "\r" after "\n"
+     * (OPOST off). Best effort: stdout may be redirected. */
+    saved->has_out = GetConsoleMode(out, &saved->out_mode) != 0;
+    if (saved->has_out) {
+        SetConsoleMode(out, saved->out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN);
+    }
+    FlushConsoleInputBuffer(in); /* TCSAFLUSH: pending input is discarded */
+    return saved;
+}
+
+int pal_term_raw_exit(pal_term_mode_t* saved) {
+    if (saved == NULL) {
+        return 0;
+    }
+    int ok = SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), saved->in_mode) != 0;
+    if (saved->has_out) {
+        SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), saved->out_mode);
+    }
+    free(saved);
+    return ok;
+}
+
+/* Milliseconds left before `deadline` (GetTickCount64 time), INFINITE when
+ * there is none. */
+static DWORD pal_win32_remaining_ms(int64_t timeout_ms, ULONGLONG deadline) {
+    if (timeout_ms < 0) {
+        return INFINITE;
+    }
+    ULONGLONG now = GetTickCount64();
+    return (now >= deadline) ? 0 : (DWORD)(deadline - now);
+}
+
+/* Console input: a wait wakes for ANY input event, and focus, mouse, resize
+ * or key-release events carry no character -- a read then would block. So
+ * only read once a character-bearing key press is pending, discarding the
+ * other events. ReadConsoleW, converted here, rather than ReadFile: ReadFile
+ * long returned NUL bytes for non-ASCII input in the UTF-8 code page. A
+ * surrogate pair split across two reads is not rejoined. */
+static long pal_win32_read_console(HANDLE in, char* buf, size_t cap, int64_t timeout_ms) {
+    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_ms < 0 ? 0 : timeout_ms);
+    for (;;) {
+        DWORD wait = WaitForSingleObject(in, pal_win32_remaining_ms(timeout_ms, deadline));
+        if (wait == WAIT_TIMEOUT) {
+            return 0;
+        }
+        if (wait != WAIT_OBJECT_0) {
+            return -1;
+        }
+        INPUT_RECORD recs[64];
+        DWORD n = 0;
+        if (!PeekConsoleInputW(in, recs, 64, &n)) {
+            return -1;
+        }
+        int has_char = 0;
+        for (DWORD i = 0; i < n; i++) {
+            if (recs[i].EventType == KEY_EVENT && recs[i].Event.KeyEvent.bKeyDown &&
+                recs[i].Event.KeyEvent.uChar.UnicodeChar != 0) {
+                has_char = 1;
+                break;
+            }
+        }
+        if (!has_char) {
+            if (n > 0) {
+                ReadConsoleInputW(in, recs, n, &n); /* drop the byte-less events */
+            }
+            if (timeout_ms >= 0 && pal_win32_remaining_ms(timeout_ms, deadline) == 0) {
+                return 0;
+            }
+            continue;
+        }
+        /* At most 3 UTF-8 bytes per UTF-16 unit. */
+        wchar_t wbuf[1024];
+        DWORD wcap = (DWORD)(cap / 3);
+        if (wcap > 1024) {
+            wcap = 1024;
+        }
+        if (wcap == 0) {
+            return -1;
+        }
+        DWORD got = 0;
+        if (!ReadConsoleW(in, wbuf, wcap, &got, NULL) || got == 0) {
+            return -1;
+        }
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)got, buf, (int)cap, NULL, NULL);
+        return (bytes > 0) ? (long)bytes : -1;
+    }
+}
+
+long pal_term_read(char* buf, size_t cap, int64_t timeout_ms) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode;
+    if (GetConsoleMode(in, &mode)) {
+        return pal_win32_read_console(in, buf, cap, timeout_ms);
+    }
+    DWORD max = (cap > MAXDWORD) ? MAXDWORD : (DWORD)cap;
+    if (GetFileType(in) == FILE_TYPE_PIPE) {
+        /* A pipe has no waitable "data ready" state: poll it. */
+        ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_ms < 0 ? 0 : timeout_ms);
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(in, NULL, 0, NULL, &avail, NULL)) {
+                return -1; /* broken: the writer is gone, end of input */
+            }
+            if (avail > 0) {
+                if (avail < max) {
+                    max = avail;
+                }
+                break;
+            }
+            if (timeout_ms >= 0 && pal_win32_remaining_ms(timeout_ms, deadline) == 0) {
+                return 0;
+            }
+            Sleep(10);
+        }
+    }
+    DWORD got = 0;
+    if (!ReadFile(in, buf, max, &got, NULL) || got == 0) {
+        return -1;
+    }
+    return (long)got;
+}
+
+/* ---- Dynamic library loading ------------------------------------------------------ */
+pal_dynlib_t pal_dynlib_open(const char* path) {
+    if (path == NULL || path[0] == '\0') {
+        return NULL;
+    }
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return NULL;
+    }
+    /* No error dialog for a missing DLL: the caller probes several spellings,
+     * and a modal box per miss would hang a headless run. */
+    UINT old_mode = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    HMODULE h = LoadLibraryW(wpath);
+    SetErrorMode(old_mode);
+    free(wpath);
+    return (pal_dynlib_t)h;
+}
+
+void* pal_dynlib_symbol(pal_dynlib_t lib, const char* name) {
+    if (lib == NULL || name == NULL) {
+        return NULL;
+    }
+    /* GetProcAddress keeps no sticky error state to clear, unlike dlerror(). */
+    FARPROC p = GetProcAddress((HMODULE)lib, name);
+    void* sym = NULL;
+    memcpy(&sym, &p, sizeof(sym)); /* function -> object pointer, without the pedantic cast */
+    return sym;
+}
+
+void pal_dynlib_close(pal_dynlib_t lib) {
+    if (lib != NULL) {
+        FreeLibrary((HMODULE)lib);
+    }
+}
+
+size_t pal_dynlib_name_patterns(const char* const** out) {
+    /* "%s.dll" is the Windows spelling; "lib%s.dll" is what MinGW and many
+     * ports (libffi, zlib builds) produce. LoadLibrary appends ".dll" itself
+     * to a name with no extension, so "%s" last still finds "foo.dll". */
+    static const char* const patterns[] = {"%s.dll", "lib%s.dll", "%s"};
+    *out = patterns;
+    return sizeof(patterns) / sizeof(patterns[0]);
+}
+
+pal_dynlib_t pal_dynlib_open_installed(const char* name) {
+    (void)name; /* a DLL carries no version in its name: the patterns cover it */
+    return NULL;
+}
+
+int pal_path_has_separator(const char* path) {
+    return path != NULL && (strchr(path, '/') != NULL || strchr(path, '\\') != NULL);
+}
+
+/* ---- Threads & concurrency -------------------------------------------------------
+ * _beginthreadex rather than CreateThread, so the CRT's per-thread state is
+ * set up for threads that call into it. SRW locks and condition variables are
+ * the native equivalents of the pthread mutex/condvar pair; an exclusive SRW
+ * lock is non-recursive, as pal.h requires. */
+struct pal_thread {
+    HANDLE handle;
+};
+
+typedef struct {
+    void (*entry)(void* arg);
+    void* arg;
+} pal_thread_trampoline_args_t;
+
+static unsigned __stdcall pal_thread_trampoline(void* raw) {
+    pal_thread_trampoline_args_t* args = (pal_thread_trampoline_args_t*)raw;
+    void (*entry)(void*) = args->entry;
+    void* arg = args->arg;
+    free(args);
+    entry(arg);
+    return 0;
+}
+
+size_t pal_hardware_concurrency(void) {
+    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    return (n > 0) ? (size_t)n : 1;
+}
+
+uintptr_t pal_thread_self_id(void) {
+    return (uintptr_t)GetCurrentThreadId();
+}
+
+static HANDLE pal_win32_spawn(void (*entry)(void* arg), void* arg) {
+    pal_thread_trampoline_args_t* trampoline_args =
+        (pal_thread_trampoline_args_t*)malloc(sizeof(pal_thread_trampoline_args_t));
+    if (trampoline_args == NULL) {
+        return NULL;
+    }
+    trampoline_args->entry = entry;
+    trampoline_args->arg = arg;
+    uintptr_t h = _beginthreadex(NULL, 0, pal_thread_trampoline, trampoline_args, 0, NULL);
+    if (h == 0) {
+        free(trampoline_args);
+        return NULL;
+    }
+    return (HANDLE)h;
+}
+
+pal_thread_t* pal_thread_create(void (*entry)(void* arg), void* arg) {
+    pal_thread_t* thread = (pal_thread_t*)malloc(sizeof(pal_thread_t));
+    if (thread == NULL) {
+        return NULL;
+    }
+    thread->handle = pal_win32_spawn(entry, arg);
+    if (thread->handle == NULL) {
+        free(thread);
+        return NULL;
+    }
+    return thread;
+}
+
+int pal_thread_create_detached(void (*entry)(void* arg), void* arg) {
+    HANDLE h = pal_win32_spawn(entry, arg);
+    if (h == NULL) {
+        return 0;
+    }
+    /* Closing the handle is Win32's detach: the thread runs on and its
+     * resources go when it returns. */
+    CloseHandle(h);
+    return 1;
+}
+
+void pal_thread_join(pal_thread_t* thread) {
+    if (thread == NULL) {
+        return;
+    }
+    WaitForSingleObject(thread->handle, INFINITE);
+    CloseHandle(thread->handle);
+    free(thread);
+}
+
+struct pal_mutex {
+    SRWLOCK lock;
+};
+
+pal_mutex_t* pal_mutex_create(void) {
+    pal_mutex_t* mutex = (pal_mutex_t*)malloc(sizeof(pal_mutex_t));
+    if (mutex == NULL) {
+        return NULL;
+    }
+    InitializeSRWLock(&mutex->lock);
+    return mutex;
+}
+
+void pal_mutex_destroy(pal_mutex_t* mutex) {
+    free(mutex); /* an SRW lock has nothing to release */
+}
+
+void pal_mutex_lock(pal_mutex_t* mutex) {
+    AcquireSRWLockExclusive(&mutex->lock);
+}
+
+void pal_mutex_unlock(pal_mutex_t* mutex) {
+    ReleaseSRWLockExclusive(&mutex->lock);
+}
+
+struct pal_cond {
+    CONDITION_VARIABLE cv;
+};
+
+pal_cond_t* pal_cond_create(void) {
+    pal_cond_t* cond = (pal_cond_t*)malloc(sizeof(pal_cond_t));
+    if (cond == NULL) {
+        return NULL;
+    }
+    InitializeConditionVariable(&cond->cv);
+    return cond;
+}
+
+void pal_cond_destroy(pal_cond_t* cond) {
+    free(cond);
+}
+
+void pal_cond_wait(pal_cond_t* cond, pal_mutex_t* mutex) {
+    SleepConditionVariableSRW(&cond->cv, &mutex->lock, INFINITE, 0);
+}
+
+void pal_cond_signal(pal_cond_t* cond) {
+    WakeConditionVariable(&cond->cv);
+}
+
+void pal_cond_broadcast(pal_cond_t* cond) {
+    WakeAllConditionVariable(&cond->cv);
+}
+
+int pal_cond_timedwait(pal_cond_t* cond, pal_mutex_t* mutex, uint64_t deadline_ns) {
+    /* Win32 waits take a RELATIVE timeout, so the monotonic deadline converts
+     * directly -- no wall-clock detour as on macOS (see pal_posix.c). Rounded
+     * up to whole milliseconds so the wait never ends before the deadline. */
+    uint64_t now_ns = pal_time_monotonic_ns();
+    DWORD ms = 0;
+    if (deadline_ns > now_ns) {
+        uint64_t delta_ms = (deadline_ns - now_ns + 999999ULL) / 1000000ULL;
+        ms = (delta_ms >= (uint64_t)INFINITE) ? (INFINITE - 1) : (DWORD)delta_ms;
+    }
+    return SleepConditionVariableSRW(&cond->cv, &mutex->lock, ms, 0) ? 1 : 0;
+}
+
+/* ---- The cause of a failed system call (pal.h) ---- */
+
+static int pal_os_error_kind_of_errno(int e) {
+    switch (e) {
+#ifdef ENOENT
+        case ENOENT: return PAL_OSERR_ENOENT;
+#endif
+#ifdef EACCES
+        case EACCES: return PAL_OSERR_EACCES;
+#endif
+#ifdef EPERM
+        case EPERM: return PAL_OSERR_EPERM;
+#endif
+#ifdef EEXIST
+        case EEXIST: return PAL_OSERR_EEXIST;
+#endif
+#ifdef ENOTDIR
+        case ENOTDIR: return PAL_OSERR_ENOTDIR;
+#endif
+#ifdef EISDIR
+        case EISDIR: return PAL_OSERR_EISDIR;
+#endif
+#ifdef ENOTEMPTY
+        case ENOTEMPTY: return PAL_OSERR_ENOTEMPTY;
+#endif
+#ifdef ENOSPC
+        case ENOSPC: return PAL_OSERR_ENOSPC;
+#endif
+#ifdef EDQUOT
+        case EDQUOT: return PAL_OSERR_EDQUOT;
+#endif
+#ifdef EROFS
+        case EROFS: return PAL_OSERR_EROFS;
+#endif
+#ifdef EMFILE
+        case EMFILE: return PAL_OSERR_EMFILE;
+#endif
+#ifdef ENFILE
+        case ENFILE: return PAL_OSERR_ENFILE;
+#endif
+#ifdef ENAMETOOLONG
+        case ENAMETOOLONG: return PAL_OSERR_ENAMETOOLONG;
+#endif
+#ifdef ELOOP
+        case ELOOP: return PAL_OSERR_ELOOP;
+#endif
+#ifdef EXDEV
+        case EXDEV: return PAL_OSERR_EXDEV;
+#endif
+#ifdef EBUSY
+        case EBUSY: return PAL_OSERR_EBUSY;
+#endif
+#ifdef ETXTBSY
+        case ETXTBSY: return PAL_OSERR_ETXTBSY;
+#endif
+#ifdef EFBIG
+        case EFBIG: return PAL_OSERR_EFBIG;
+#endif
+#ifdef EINVAL
+        case EINVAL: return PAL_OSERR_EINVAL;
+#endif
+#ifdef EBADF
+        case EBADF: return PAL_OSERR_EBADF;
+#endif
+#ifdef EIO
+        case EIO: return PAL_OSERR_EIO;
+#endif
+#ifdef ENOMEM
+        case ENOMEM: return PAL_OSERR_ENOMEM;
+#endif
+#ifdef ENODEV
+        case ENODEV: return PAL_OSERR_ENODEV;
+#endif
+#ifdef ENXIO
+        case ENXIO: return PAL_OSERR_ENXIO;
+#endif
+#ifdef EPIPE
+        case EPIPE: return PAL_OSERR_EPIPE;
+#endif
+#ifdef EINTR
+        case EINTR: return PAL_OSERR_EINTR;
+#endif
+#ifdef ECONNREFUSED
+        case ECONNREFUSED: return PAL_OSERR_ECONNREFUSED;
+#endif
+#ifdef ECONNRESET
+        case ECONNRESET: return PAL_OSERR_ECONNRESET;
+#endif
+#ifdef ECONNABORTED
+        case ECONNABORTED: return PAL_OSERR_ECONNABORTED;
+#endif
+#ifdef ETIMEDOUT
+        case ETIMEDOUT: return PAL_OSERR_ETIMEDOUT;
+#endif
+#ifdef EHOSTUNREACH
+        case EHOSTUNREACH: return PAL_OSERR_EHOSTUNREACH;
+#endif
+#ifdef ENETUNREACH
+        case ENETUNREACH: return PAL_OSERR_ENETUNREACH;
+#endif
+#ifdef ENETDOWN
+        case ENETDOWN: return PAL_OSERR_ENETDOWN;
+#endif
+#ifdef EADDRINUSE
+        case EADDRINUSE: return PAL_OSERR_EADDRINUSE;
+#endif
+#ifdef EADDRNOTAVAIL
+        case EADDRNOTAVAIL: return PAL_OSERR_EADDRNOTAVAIL;
+#endif
+#ifdef ENOTCONN
+        case ENOTCONN: return PAL_OSERR_ENOTCONN;
+#endif
+#ifdef EISCONN
+        case EISCONN: return PAL_OSERR_EISCONN;
+#endif
+#ifdef EAFNOSUPPORT
+        case EAFNOSUPPORT: return PAL_OSERR_EAFNOSUPPORT;
+#endif
+#ifdef EPROTONOSUPPORT
+        case EPROTONOSUPPORT: return PAL_OSERR_EPROTONOSUPPORT;
+#endif
+#ifdef EMSGSIZE
+        case EMSGSIZE: return PAL_OSERR_EMSGSIZE;
+#endif
+#ifdef ENOTSOCK
+        case ENOTSOCK: return PAL_OSERR_ENOTSOCK;
+#endif
+#ifdef EINPROGRESS
+        case EINPROGRESS: return PAL_OSERR_EINPROGRESS;
+#endif
+#ifdef EALREADY
+        case EALREADY: return PAL_OSERR_EALREADY;
+#endif
+#ifdef ENOEXEC
+        case ENOEXEC: return PAL_OSERR_ENOEXEC;
+#endif
+#ifdef E2BIG
+        case E2BIG: return PAL_OSERR_E2BIG;
+#endif
+#ifdef ESRCH
+        case ESRCH: return PAL_OSERR_ESRCH;
+#endif
+#ifdef ECHILD
+        case ECHILD: return PAL_OSERR_ECHILD;
+#endif
+#ifdef EAGAIN
+        case EAGAIN: return PAL_OSERR_EAGAIN;
+#endif
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK: return PAL_OSERR_EAGAIN;
+#endif
+#ifdef EOPNOTSUPP
+        case EOPNOTSUPP: return PAL_OSERR_EOPNOTSUPP;
+#endif
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+        case ENOTSUP: return PAL_OSERR_EOPNOTSUPP;
+#endif
+        default: return PAL_OSERR_OTHER;
+    }
+}
+
+/* Winsock's errors are Win32 errors: WSAGetLastError reads the same slot. */
+static int pal_os_error_kind_of_win32(DWORD e) {
+    switch (e) {
+        case ERROR_FILE_NOT_FOUND: return PAL_OSERR_ENOENT;
+        case ERROR_PATH_NOT_FOUND: return PAL_OSERR_ENOENT;
+        case ERROR_INVALID_DRIVE: return PAL_OSERR_ENOENT;
+        case ERROR_BAD_NETPATH: return PAL_OSERR_ENOENT;
+        case ERROR_BAD_PATHNAME: return PAL_OSERR_ENOENT;
+        case ERROR_MOD_NOT_FOUND: return PAL_OSERR_ENOENT;
+        case ERROR_ACCESS_DENIED: return PAL_OSERR_EACCES;
+        case ERROR_PRIVILEGE_NOT_HELD: return PAL_OSERR_EPERM;
+        case ERROR_SHARING_VIOLATION: return PAL_OSERR_EBUSY;
+        case ERROR_LOCK_VIOLATION: return PAL_OSERR_EBUSY;
+        case ERROR_BUSY: return PAL_OSERR_EBUSY;
+        case ERROR_FILE_EXISTS: return PAL_OSERR_EEXIST;
+        case ERROR_ALREADY_EXISTS: return PAL_OSERR_EEXIST;
+        case ERROR_DIR_NOT_EMPTY: return PAL_OSERR_ENOTEMPTY;
+        case ERROR_DIRECTORY: return PAL_OSERR_ENOTDIR;
+        case ERROR_DISK_FULL: return PAL_OSERR_ENOSPC;
+        case ERROR_HANDLE_DISK_FULL: return PAL_OSERR_ENOSPC;
+        case ERROR_WRITE_PROTECT: return PAL_OSERR_EROFS;
+        case ERROR_TOO_MANY_OPEN_FILES: return PAL_OSERR_EMFILE;
+        case ERROR_FILENAME_EXCED_RANGE: return PAL_OSERR_ENAMETOOLONG;
+        case ERROR_NOT_SAME_DEVICE: return PAL_OSERR_EXDEV;
+        case ERROR_INVALID_PARAMETER: return PAL_OSERR_EINVAL;
+        case ERROR_INVALID_NAME: return PAL_OSERR_EINVAL;
+        case ERROR_INVALID_HANDLE: return PAL_OSERR_EBADF;
+        case ERROR_NOT_ENOUGH_MEMORY: return PAL_OSERR_ENOMEM;
+        case ERROR_OUTOFMEMORY: return PAL_OSERR_ENOMEM;
+        case ERROR_BROKEN_PIPE: return PAL_OSERR_EPIPE;
+        case ERROR_NO_DATA: return PAL_OSERR_EPIPE;
+        case ERROR_BAD_EXE_FORMAT: return PAL_OSERR_ENOEXEC;
+        case ERROR_IO_DEVICE: return PAL_OSERR_EIO;
+        case ERROR_CANT_RESOLVE_FILENAME: return PAL_OSERR_ELOOP;
+        case ERROR_NOT_SUPPORTED: return PAL_OSERR_EOPNOTSUPP;
+        case WSAECONNREFUSED: return PAL_OSERR_ECONNREFUSED;
+        case WSAECONNRESET: return PAL_OSERR_ECONNRESET;
+        case WSAECONNABORTED: return PAL_OSERR_ECONNABORTED;
+        case WSAETIMEDOUT: return PAL_OSERR_ETIMEDOUT;
+        case WSAEHOSTUNREACH: return PAL_OSERR_EHOSTUNREACH;
+        case WSAENETUNREACH: return PAL_OSERR_ENETUNREACH;
+        case WSAENETDOWN: return PAL_OSERR_ENETDOWN;
+        case WSAEADDRINUSE: return PAL_OSERR_EADDRINUSE;
+        case WSAEADDRNOTAVAIL: return PAL_OSERR_EADDRNOTAVAIL;
+        case WSAENOTCONN: return PAL_OSERR_ENOTCONN;
+        case WSAEISCONN: return PAL_OSERR_EISCONN;
+        case WSAEAFNOSUPPORT: return PAL_OSERR_EAFNOSUPPORT;
+        case WSAEPROTONOSUPPORT: return PAL_OSERR_EPROTONOSUPPORT;
+        case WSAEOPNOTSUPP: return PAL_OSERR_EOPNOTSUPP;
+        case WSAEMSGSIZE: return PAL_OSERR_EMSGSIZE;
+        case WSAENOTSOCK: return PAL_OSERR_ENOTSOCK;
+        case WSAEINPROGRESS: return PAL_OSERR_EINPROGRESS;
+        case WSAEALREADY: return PAL_OSERR_EALREADY;
+        case WSAEWOULDBLOCK: return PAL_OSERR_EAGAIN;
+        case WSAEINTR: return PAL_OSERR_EINTR;
+        case WSAEBADF: return PAL_OSERR_EBADF;
+        case WSAEACCES: return PAL_OSERR_EACCES;
+        case WSAEINVAL: return PAL_OSERR_EINVAL;
+        case WSAEMFILE: return PAL_OSERR_EMFILE;
+        case WSAENOBUFS: return PAL_OSERR_ENOMEM;
+        case WSAESHUTDOWN: return PAL_OSERR_EPIPE;
+        default: return PAL_OSERR_OTHER;
+    }
+}
+
+void pal_os_error_clear(void) {
+    errno = 0;
+    SetLastError(0);
+}
+
+pal_os_error_t pal_os_error_take(void) {
+    pal_os_error_t err;
+    DWORD w = GetLastError();
+    if (w != 0) {
+        err.code = (int)w;
+        err.kind = pal_os_error_kind_of_win32(w);
+        return err;
+    }
+    err.code = errno;
+    err.kind = err.code == 0 ? PAL_OSERR_NONE : pal_os_error_kind_of_errno(err.code);
+    return err;
+}
+
+/* ---- Local sockets: the peer, inheritance, passing a socket (pal.h) ---- */
+
+int pal_socket_family(pal_socket_t sock) {
+    struct sockaddr_storage sa;
+    int len = (int)sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    if (getsockname((SOCKET)sock, (struct sockaddr*)&sa, &len) != 0) {
+        return -1;
+    }
+    switch (sa.ss_family) {
+        case AF_INET: return PAL_NET_INET;
+        case AF_INET6: return PAL_NET_INET6;
+        case AF_UNIX: return PAL_NET_UNIX;
+        default: return -1;
+    }
+}
+
+/* The process at the other end of a connected AF_UNIX socket (Windows 10 1803 and after). */
+static int pal_win32_peer_pid(pal_socket_t sock, DWORD* out_pid) {
+    ULONG pid = 0;
+    DWORD got = 0;
+    if (WSAIoctl((SOCKET)sock, SIO_AF_UNIX_GETPEERPID, NULL, 0, &pid, sizeof(pid), &got, NULL, NULL) != 0) {
+        return 0;
+    }
+    *out_pid = (DWORD)pid;
+    return 1;
+}
+
+int pal_socket_peer_identity(pal_socket_t sock, char* user, size_t user_cap, int64_t* out_pid) {
+    DWORD pid = 0;
+    if (!pal_win32_peer_pid(sock, &pid)) {
+        return 0;
+    }
+    int ok = 0;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    HANDLE token = NULL;
+    if (proc != NULL && OpenProcessToken(proc, TOKEN_QUERY, &token)) {
+        DWORD need = 0;
+        GetTokenInformation(token, TokenUser, NULL, 0, &need);
+        TOKEN_USER* tu = need > 0 ? (TOKEN_USER*)malloc(need) : NULL;
+        LPSTR sid = NULL;
+        if (tu != NULL && GetTokenInformation(token, TokenUser, tu, need, &need) &&
+            ConvertSidToStringSidA(tu->User.Sid, &sid)) {
+            snprintf(user, user_cap, "%s", sid);
+            LocalFree(sid);
+            ok = 1;
+        }
+        free(tu);
+        CloseHandle(token);
+    }
+    if (proc != NULL) {
+        CloseHandle(proc);
+    }
+    *out_pid = (int64_t)pid;
+    return ok;
+}
+
+int pal_socket_set_inheritable(pal_socket_t sock, int inheritable) {
+    if (!SetHandleInformation((HANDLE)sock, HANDLE_FLAG_INHERIT, inheritable ? HANDLE_FLAG_INHERIT : 0)) {
+        return 0;
+    }
+    AcquireSRWLockExclusive(&g_pal_inherit_lock);
+    DWORD at = g_pal_inherit_count;
+    for (DWORD i = 0; i < g_pal_inherit_count; i++) {
+        if (g_pal_inherit[i] == (HANDLE)sock) at = i;
+    }
+    int ok = 1;
+    if (inheritable && at == g_pal_inherit_count) {
+        if (g_pal_inherit_count < PAL_WIN32_INHERIT_MAX) {
+            g_pal_inherit[g_pal_inherit_count++] = (HANDLE)sock;
+        } else {
+            ok = 0;
+            SetLastError(ERROR_TOO_MANY_OPEN_FILES);
+        }
+    } else if (!inheritable && at < g_pal_inherit_count) {
+        g_pal_inherit[at] = g_pal_inherit[--g_pal_inherit_count];
+    }
+    ReleaseSRWLockExclusive(&g_pal_inherit_lock);
+    return ok;
+}
+
+int pal_socket_handle_text(pal_socket_t sock, char* out, size_t cap) {
+    return snprintf(out, cap, "%llu", (unsigned long long)sock) > 0;
+}
+
+pal_socket_t pal_socket_from_text(const char* text) {
+    char* end = NULL;
+    unsigned long long n = strtoull(text, &end, 10);
+    int type = 0;
+    int len = (int)sizeof(type);
+    if (end == text || *end != '\0' || getsockopt((SOCKET)n, SOL_SOCKET, SO_TYPE, (char*)&type, &len) != 0) {
+        WSASetLastError(WSAENOTSOCK);
+        return PAL_SOCKET_INVALID;
+    }
+    SetHandleInformation((HANDLE)(uintptr_t)n, HANDLE_FLAG_INHERIT, 0);   /* adopted: not passed on again unless asked */
+    return (pal_socket_t)n;
+}
+
+/* Windows's AF_UNIX carries no descriptor: the socket is duplicated for the peer's process
+ * (WSADuplicateSocketW) and the block that describes it is sent on the stream. */
+int pal_socket_send_socket(pal_socket_t over, pal_socket_t sock) {
+    DWORD pid = 0;
+    if (!pal_win32_peer_pid(over, &pid)) {
+        return 0;
+    }
+    WSAPROTOCOL_INFOW info;
+    if (WSADuplicateSocketW((SOCKET)sock, pid, &info) != 0) {
+        return 0;
+    }
+    const char* b = (const char*)&info;
+    int left = (int)sizeof(info);
+    while (left > 0) {
+        int n = send((SOCKET)over, b, left, 0);
+        if (n <= 0) {
+            return 0;
+        }
+        b += n;
+        left -= n;
+    }
+    return 1;
+}
+
+pal_socket_t pal_socket_recv_socket(pal_socket_t over) {
+    WSAPROTOCOL_INFOW info;
+    char* b = (char*)&info;
+    int left = (int)sizeof(info);
+    while (left > 0) {
+        int n = recv((SOCKET)over, b, left, 0);
+        if (n <= 0) {
+            if (n == 0) WSASetLastError(WSAECONNRESET);
+            return PAL_SOCKET_INVALID;
+        }
+        b += n;
+        left -= n;
+    }
+    SOCKET s = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    return s == INVALID_SOCKET ? PAL_SOCKET_INVALID : (pal_socket_t)s;
+}
+
+/* ---- The guarded range (pal_mem_guard_region) ---------------------------- */
+
+static const uint8_t* g_guard_start = NULL;
+static size_t g_guard_size = 0;
+static const char* g_guard_message = NULL;
+
+static LONG CALLBACK pal_guard_handler(EXCEPTION_POINTERS* info) {
+    const EXCEPTION_RECORD* r = info->ExceptionRecord;
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 && r->ExceptionInformation[0] == 1) {
+        const uint8_t* at = (const uint8_t*)r->ExceptionInformation[1];
+        if (g_guard_start != NULL && at >= g_guard_start && at < g_guard_start + g_guard_size) {
+            fflush(stdout);   /* the program's output first */
+            fprintf(stderr, "kqvm: %s (at offset 0x%llx)\n", g_guard_message,
+                    (unsigned long long)(at - g_guard_start));
+            fflush(stderr);
+            ExitProcess(70);
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+int pal_mem_guard_region(const void* start, size_t size, const char* message) {
+    g_guard_start = (const uint8_t*)start;
+    g_guard_size = size;
+    g_guard_message = message;
+    return AddVectoredExceptionHandler(1, pal_guard_handler) != NULL;
+}
+
+/* ReadFile and WriteFile with an offset move the position of a handle opened for synchronous
+ * I/O: it is put back after. */
+static int pal_win_position(HANDLE h, LARGE_INTEGER* pos) {
+    LARGE_INTEGER zero;
+    zero.QuadPart = 0;
+    return SetFilePointerEx(h, zero, pos, FILE_CURRENT) != 0;
+}
+
+long long pal_file_read_at(FILE* f, uint64_t offset, void* buf, size_t len) {
+    HANDLE h = (HANDLE)_get_osfhandle(_fileno(f));
+    LARGE_INTEGER pos;
+    if (h == INVALID_HANDLE_VALUE || !pal_win_position(h, &pos)) return -1;
+    size_t got = 0;
+    long long result = 0;
+    while (got < len) {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof ov);
+        uint64_t at = offset + got;
+        ov.Offset = (DWORD)(at & 0xFFFFFFFFu);
+        ov.OffsetHigh = (DWORD)(at >> 32);
+        DWORD want = len - got > 0x40000000u ? 0x40000000u : (DWORD)(len - got);
+        DWORD n = 0;
+        if (!ReadFile(h, (char*)buf + got, want, &n, &ov)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) break;
+            result = -1;
+            break;
+        }
+        if (n == 0) break;
+        got += n;
+    }
+    SetFilePointerEx(h, pos, NULL, FILE_BEGIN);
+    return result < 0 ? -1 : (long long)got;
+}
+
+int pal_file_write_at(FILE* f, uint64_t offset, const void* buf, size_t len) {
+    HANDLE h = (HANDLE)_get_osfhandle(_fileno(f));
+    LARGE_INTEGER pos;
+    if (h == INVALID_HANDLE_VALUE || !pal_win_position(h, &pos)) return 0;
+    size_t put = 0;
+    int ok = 1;
+    while (put < len) {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof ov);
+        uint64_t at = offset + put;
+        ov.Offset = (DWORD)(at & 0xFFFFFFFFu);
+        ov.OffsetHigh = (DWORD)(at >> 32);
+        DWORD want = len - put > 0x40000000u ? 0x40000000u : (DWORD)(len - put);
+        DWORD n = 0;
+        if (!WriteFile(h, (const char*)buf + put, want, &n, &ov) || n == 0) {
+            ok = 0;
+            break;
+        }
+        put += n;
+    }
+    SetFilePointerEx(h, pos, NULL, FILE_BEGIN);
+    return ok;
+}
+
+int pal_file_sync(FILE* f) {
+    HANDLE h = (HANDLE)_get_osfhandle(_fileno(f));
+    return h != INVALID_HANDLE_VALUE && FlushFileBuffers(h) != 0;
+}
+
+int pal_dir_sync(const char* path) {
+    /* No call makes a directory's entries durable under Windows (a file's own flush does):
+     * nothing to do, but a path that is not a directory is an error, as POSIX's open is. */
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return 0;
+    }
+    DWORD attrs = GetFileAttributesW(wpath);
+    free(wpath);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}

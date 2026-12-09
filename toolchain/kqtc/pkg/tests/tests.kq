@@ -1,0 +1,415 @@
+/#
+The test programs of a package: every `.kq` file under its
+tests directory (`[build].tests-dir`, `tests/`), sub-directories included, is one test
+program, compiled on its own against the package and its test dependencies, then run; it
+passes when it exits 0. Its name is its path there, without the extension
+(`net/client`). A sub-directory with its own `koloq.toml` is a helper package, not tests;
+hidden directories are left out.
+@since 1.0
+#/
+module kqtc.pkg.tests
+
+import root
+import stdext
+import fs
+import io.file
+import kqtc.pkg.build
+import kqtc.pkg.errors
+import kqtc.pkg.manifest
+import kqtc.pkg.toolchain
+import kqtc.pkg.util
+import kqtc.doc.extract
+import kqtc.doc.ir
+
+/# A test program. @since 1.0 #/
+export class TestProgram {
+    /# Its name: its path under the tests directory, without extension. #/
+    var name : string
+    /# The `.kq` file, absolute. #/
+    var source : string
+    /# Its `program <name>`: kqc's target name. #/
+    var program_name : string
+
+    fn init(name : string, source : string, program_name : string) var {
+        self.name = name
+        self.source = source
+        self.program_name = program_name
+    }
+}
+
+/# `kqc`'s source tree: a hidden directory, or one with its own `koloq.toml`, is not part of it. #/
+fn _walk(root : string, dir : string, prefix : string, var out : array<TestProgram>) {
+    var dirs : array<string> = []
+    for var n in kqtc.pkg.util.sorted_strings(fs.list_dir(dir, false)) {
+        var p : string = kqtc.pkg.util.join(dir, n)
+        if fs.is_dir(p) {
+            // `references/` and `fixtures/` of the tests directory hold no test program (spec 6.13 rule 2).
+            var data : bool = prefix.len() == 0 and (n == "references" or n == "fixtures")
+            if not n.starts_with(".") and not data and not fs.is_file(kqtc.pkg.util.join(p, "koloq.toml")) {
+                dirs.append(n)
+            }
+            continue
+        }
+        if not n.ends_with(".kq") {
+            continue
+        }
+        var name : string = prefix + n.substring(0, n.len() - 3)
+        out.append(TestProgram(name, p, _program_name(p, name)))
+    }
+    for var d in dirs {
+        _walk(root, kqtc.pkg.util.join(dir, d), prefix + d + "/", out)
+    }
+}
+
+fn _is_ident(c : char, first : bool) -> bool {
+    var n : uint32 = cast<uint32>(c)
+    var letter : bool = (n >= 65 and n <= 90) or (n >= 97 and n <= 122) or n == 95
+    return letter or (not first and n >= 48 and n <= 57)
+}
+
+/# The name of the first `program <name>` at the start of a line (`^\s*program\s+(\w+)`). #/
+fn _program_name(source : string, name : string) -> string {
+    for var line in io.file.read_file(source).split("\n") {
+        var t : string = line.trim()
+        if t.starts_with("program") and t.len() > 7 and (t[7] == ' ' or t[7] == '\t') {
+            var rest : string = t.substring(7, t.len()).trim()
+            var e : int32 = 0
+            while e < rest.len() and _is_ident(rest[e], e == 0) {
+                e = e + 1
+            }
+            if e > 0 {
+                return rest.substring(0, e)
+            }
+        }
+    }
+    kqtc.pkg.errors.orchestrator_error("test '{name}' ({source}) has no `program <name>` declaration — every file under the tests directory is a test program", "")
+    return ""
+}
+
+/#
+Every test program under `tests_root`, sorted by name; with a filter, those whose name
+starts with it (`net` selects `net/client`).
+@param tests_root   The tests directory.
+@param name_filter  The filter, "" for none.
+@returns            The programs.
+#/
+export fn discover_tests(tests_root : string, name_filter : string) -> array<TestProgram> {
+    var found : array<TestProgram> = []
+    if not fs.is_dir(tests_root) {
+        return found
+    }
+    var all : array<TestProgram> = []
+    _walk(tests_root, tests_root, "", all)
+    var names : array<string> = []
+    for var t in all {
+        if name_filter.len() == 0 or t.name.starts_with(name_filter) {
+            names.append(t.name)
+        }
+    }
+    for var n in kqtc.pkg.util.sorted_strings(names) {
+        for var t in all {
+            if t.name == n {
+                found.append(t)
+            }
+        }
+    }
+    return found
+}
+
+/#
+Compiles a test into `<output_root>/<name>/<program>.kqx`: each test has its own
+directory, so two may declare the same program name.
+@param test              The test.
+@param output_root       Where the tests are built.
+@param lib_dirs          The libraries: their files, and directories.
+@param profile           The profile.
+@param no_implicit_libs  `kqc --no_implicit_libs`.
+@param memory            The package's heap-size / stack-size options.
+@param options           The build's options.
+@param toolchain         The toolchain.
+@returns                 The `.kqx`.
+@throws OrchestratorException  If it does not compile.
+#/
+export fn build_test_program(test : TestProgram, output_root : string, lib_dirs : array<string>, profile : kqtc.pkg.manifest.Profile, no_implicit_libs : bool, memory : array<string>, options : kqtc.pkg.build.Options, toolchain : kqtc.pkg.toolchain.ToolchainIdentity) -> string {
+    var out_dir : string = kqtc.pkg.util.join(output_root, test.name)
+    fs.mkdir_all(out_dir)
+    var argv : array<string> = [test.source, "-s", kqtc.pkg.util.dirname(test.source), "-d", out_dir, "-c", kqtc.pkg.util.join(out_dir, ".kqc-cache"), "-O", cast<string>(profile.optimization_level()), "-f"]
+    if not profile.debug_data() {
+        argv.append("--disable-debug")
+    }
+    if no_implicit_libs {
+        argv.append("--no_implicit_libs")
+    }
+    argv.extend(kqtc.pkg.build.library_argv(lib_dirs))
+    for var m in memory {
+        argv.append(m)
+    }
+    argv.append("-kqx")
+    argv.append(test.program_name)
+    kqtc.pkg.build.run_nxc(argv, options, toolchain)
+    var path : string = kqtc.pkg.util.join(out_dir, test.program_name + ".kqx")
+    if not fs.is_file(path) {
+        kqtc.pkg.errors.orchestrator_error("test '{test.name}': expected {path} after build, not found", "")
+    }
+    return path
+}
+
+// — Doc tests (spec 6.13) —
+
+/# A doc test: an example of a documentation comment, as a program. @since 1.0 #/
+export class DocTest {
+    /# `doc/<module>.<symbol>`. #/
+    var name : string
+    /# The program's text. #/
+    var text : string
+    /# Its `program <name>`. #/
+    var program_name : string
+    /# What it documents: `<module>.<symbol>`. #/
+    var symbol : string
+    /# Where: `<file relative to the package>:<line of the declaration>`. #/
+    var origin : string
+    /# The documented file, absolute. #/
+    var file : string
+    /# The line of the documented declaration. #/
+    var line : int32
+
+    fn init(name : string, text : string, program_name : string, symbol : string, file : string, origin_file : string, line : int32) var {
+        self.name = name
+        self.text = text
+        self.program_name = program_name
+        self.symbol = symbol
+        self.origin = origin_file + ":" + cast<string>(line)
+        self.file = file
+        self.line = line
+    }
+}
+
+// `s` without its leading spaces and tabs.
+fn _lstrip(s : string) -> string {
+    var n : int32 = 0
+    while n < s.len() and (s[n] == ' ' or s[n] == '\t') {
+        n = n + 1
+    }
+    return s.substring(n, s.len())
+}
+
+// The index of the last `sub` in `s`, -1 when none.
+fn _last_index(s : string, sub : string) -> int32 {
+    var at : int32 = -1
+    var start_at : int32 = 0
+    while start_at <= s.len() - sub.len() {
+        var rest : string = s.substring(start_at, s.len())
+        var k : int32 = rest.find(sub)
+        if k < 0 {
+            break
+        }
+        at = start_at + k
+        start_at = at + 1
+    }
+    return at
+}
+
+// `name` of `var name ...` / `val name ...`, "" for any other statement.
+fn _declared_name(statement : string) -> string {
+    if not statement.starts_with("var ") and not statement.starts_with("val ") {
+        return ""
+    }
+    var rest : string = statement.substring(4, statement.len()).trim()
+    var n : int32 = 0
+    while n < rest.len() and _is_ident(rest[n], n == 0) {
+        n = n + 1
+    }
+    return rest.substring(0, n)
+}
+
+/#
+The program of an example of `module`, and its `program` name: `[text, name]`.
+@param module_name  The documented module.
+@param code         The example.
+#/
+export fn program_text(module_name : string, code : string) -> array<string> {
+    var declared : string = _program_name_of(code)
+    if declared.len() > 0 {
+        var whole : string = code
+        while whole.ends_with("\n") {
+            whole = whole.substring(0, whole.len() - 1)
+        }
+        return [whole + "\n", declared]
+    }
+    var lines : array<string> = code.split("\n")
+    var imports : array<string> = []
+    for var line in lines {
+        if line.trim().starts_with("import ") {
+            imports.append(line.trim())
+        }
+    }
+    var header : array<string> = []
+    for var n in [module_name, "test", "io"] {
+        var line : string = "import " + n
+        if not imports.contains(line) and not header.contains(line) {
+            header.append(line)
+        }
+    }
+    for var line in imports {
+        if not header.contains(line) {
+            header.append(line)
+        }
+    }
+    var body : array<string> = []
+    for var line in lines {
+        if line.trim().starts_with("import ") {
+            continue
+        }
+        var at : int32 = _last_index(line, "// =>")
+        if at < 0 {
+            if line.trim().len() > 0 {
+                body.append("    " + line)
+            } else {
+                body.append("")
+            }
+            continue
+        }
+        var indent : string = line.substring(0, line.len() - _lstrip(line).len())
+        var statement : string = line.substring(0, at).trim()
+        var value : string = line.substring(at + 5, line.len()).trim()
+        var name : string = _declared_name(statement)
+        if name.len() > 0 {
+            body.append("    " + indent + statement)
+            body.append("    " + indent + "test.assert_eq(" + name + ", " + value + ")")
+        } else {
+            body.append("    " + indent + "test.assert_eq(" + statement + ", " + value + ")")
+        }
+    }
+    return ["program doctest\n\n" + header.join("\n") + "\n\nfn main() {{\n" + body.join("\n") + "\n}}\n", "doctest"]
+}
+
+// The `program <name>` an example declares, "" for none.
+fn _program_name_of(code : string) -> string {
+    for var line in code.split("\n") {
+        var t : string = _lstrip(line)
+        if t.starts_with("program ") {
+            var rest : string = _lstrip(t.substring(8, t.len()))
+            var n : int32 = 0
+            while n < rest.len() and _is_ident(rest[n], n == 0) {
+                n = n + 1
+            }
+            if n > 0 {
+                return rest.substring(0, n)
+            }
+        }
+    }
+    return ""
+}
+
+// The `.kq` files under `dir`, as the build sees them, relative to `root` with `/`.
+fn _module_files(dir : string, prefix : string, var out : array<string>) {
+    for var n in kqtc.pkg.util.sorted_strings(fs.list_dir(dir, false)) {
+        var p : string = kqtc.pkg.util.join(dir, n)
+        if fs.is_dir(p) {
+            if not n.starts_with(".") and not fs.is_file(kqtc.pkg.util.join(p, "koloq.toml")) {
+                _module_files(p, prefix + n + "/", out)
+            }
+        } else if n.ends_with(".kq") {
+            out.append(prefix + n)
+        }
+    }
+}
+
+// A name keeps letters, digits, `_`, `.` and `-`; anything else becomes `_`.
+fn _safe(name : string) -> string {
+    var out : string = ""
+    var i : int32 = 0
+    while i < name.len() {
+        var c : char = name[i]
+        if _is_ident(c, false) or c == '.' or c == '-' {
+            out = out + name.substring(i, i + 1)
+        } else {
+            out = out + "_"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/#
+The doc tests of the sources under `source_root`, sorted by name.
+@param source_root  The package's sources.
+@param package_dir  The package, which the origins are relative to.
+@param name_filter  Only the names that start with it; `""`: all.
+#/
+export fn discover_doc_tests(source_root : string, package_dir : string, name_filter : string) -> array<DocTest> {
+    var found : array<DocTest> = []
+    var taken_names : array<string> = []
+    var taken_counts : array<int32> = []
+    if not fs.is_dir(source_root) {
+        return found
+    }
+    var files : array<string> = []
+    _module_files(source_root, "", files)
+    for var rel in kqtc.pkg.util.sorted_strings(files) {
+        var path : string = kqtc.pkg.util.join(source_root, rel)
+        var parsed : kqtc.doc.extract.ParsedSource = kqtc.doc.extract.parse_source(path)
+        if parsed.bag.has_errors() {
+            continue
+        }
+        var m : int32 = kqtc.doc.extract.file_module(parsed.tree, parsed.root)
+        if m < 0 {
+            continue
+        }
+        var module_name : string = parsed.tree.name_of(m)
+        var origin_file : string = kqtc.pkg.util.relpath(path, package_dir).replace("\\", "/")
+        var extraction : kqtc.doc.extract.Extraction = kqtc.doc.extract.extract(parsed.tree, parsed.root, path, "", "", true)
+        for var sym in extraction.file.symbols {
+            var symbol_name : string = module_name
+            if sym.kind != "module" {
+                symbol_name = module_name + "." + sym.id.replace("::", ".")
+            }
+            for var ex in sym.examples {
+                if ex.code.trim().len() == 0 or not ex.testable or ex.lang != "nx" {
+                    continue
+                }
+                var base : string = "doc/" + _safe(symbol_name)
+                var count : int32 = 1
+                var at : int32 = taken_names.index_of(base)
+                if at < 0 {
+                    taken_names.append(base)
+                    taken_counts.append(1)
+                } else {
+                    taken_counts[at] = taken_counts[at] + 1
+                    count = taken_counts[at]
+                }
+                var name : string = base
+                if count > 1 {
+                    name = base + "." + cast<string>(count)
+                }
+                if name_filter.len() > 0 and not name.starts_with(name_filter) {
+                    continue
+                }
+                var generated : array<string> = program_text(module_name, ex.code)
+                found.append(DocTest(name, generated[0], generated[1], symbol_name, path, origin_file, sym.source.line))
+            }
+        }
+    }
+    var names : array<string> = []
+    for var d in found {
+        names.append(d.name)
+    }
+    var ordered : array<DocTest> = []
+    for var n in kqtc.pkg.util.sorted_strings(names) {
+        for var d in found {
+            if d.name == n {
+                ordered.append(d)
+            }
+        }
+    }
+    return ordered
+}
+
+/# The program of `doc_test` written as `<output_root>/<name>/main.kq`, as a test program. #/
+export fn write_doc_test(doc_test : DocTest, output_root : string) -> TestProgram {
+    var dir : string = kqtc.pkg.util.join(output_root, doc_test.name)
+    fs.mkdir_all(dir)
+    var source : string = kqtc.pkg.util.join(dir, "main.kq")
+    io.file.write_file(source, doc_test.text)
+    return TestProgram(doc_test.name, source, doc_test.program_name)
+}

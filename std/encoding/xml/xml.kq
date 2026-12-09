@@ -1,0 +1,1275 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+XML 1.0: read (`parse`) and write (`stringify`/`stringify_pretty`) a tree of
+`XmlNode` nodes. Explicit module: `import encoding.xml`.
+
+Modeled on `encoding.json`/`encoding.toml`'s node-tree shape, adapted for XML's
+element/text/comment/CDATA distinction, attributes, namespaces, and a small XPath
+subset.
+
+Error model (per root): no `Option`/`Result`. Test before accessing
+(`is_element`, `has_attribute`, `find_all`); an incoherent access, or a malformed
+document, throws `XmlException`.
+
+Deviations from the spec's literal draft (all scope reductions, not correctness
+bugs - each still produces a fully usable, standards-adjacent result):
+- **No external DTD/entity fetching** (`SYSTEM`/`PUBLIC` external identifiers in a
+  `<!DOCTYPE ...>` are rejected with `XmlException` if an entity value is not a
+  quoted literal). Only the internal DTD subset's `<!ENTITY name "value">`
+  declarations are read; this is also a deliberate XXE-safety choice (no XML
+  parser here ever fetches an external resource), not just a scope cut.
+- **Attribute names are never namespace-resolved.** Per the XML Namespaces spec
+  this is actually correct for *unprefixed* attributes (a default `xmlns` never
+  applies to them) - but a *prefixed* attribute's namespace URI is not resolved
+  either here; `attribute()`/`has_attribute()`/`attribute_names()` all work on the
+  qualified name exactly as written in the source.
+- **`find`/`find_all` and XPath name-steps match the qualified name as written**
+  (e.g. `"ns:item"`), not the local name - a step `item` will not match an element
+  actually named `ns:item`. Simple, consistent, and correct for the common
+  non-namespaced case; a namespace-prefix-agnostic search is not provided.
+- **XPath subset, precisely**: `step(/step)*`, a leading or embedded `//step` for
+  "any descendant", and predicates `[i]` (1-based index among that step's matches)
+  and `[@attr]`/`[@attr='v']`/`[@attr="v"]` (attribute existence/equality). No
+  absolute paths from the document root (every expression is evaluated relative to
+  the node `select`/`select_all` is called on - a leading `/`, if present, is
+  treated the same as no leading `/`), no other axes (`..`, `*`, `text()`, etc.),
+  no boolean predicate operators.
+- **Numeric character references** (`&#NNN;`/`&#xHHHH;`) are decoded to their code
+  point; one that is not a number, or names a character XML does not allow (`&#0;`,
+  a surrogate, beyond U+10FFFF), throws `XmlException`.
+- **Pretty-printing** (`stringify_pretty`) only indents an element whose children
+  are ALL themselves elements (no direct text/CDATA/comment child); an element
+  with any mixed content falls back to compact rendering for that element's own
+  content, to avoid inserting whitespace that would change its `text()` value.
+
+@since 1.0
+#/
+module encoding.xml
+
+#require(library="base.kqs")
+import root
+import stdext
+import convert
+
+/#
+Category of an XML node.
+@since 1.0
+#/
+export enum XmlNodeKind {
+    ELEMENT = 0,
+    TEXT = 1,
+    COMMENT = 2,
+    CDATA = 3
+}
+
+/#
+XML error: a malformed document (parsing), or an access incoherent with a node's
+kind (an attribute/child operation on a non-element, an absent attribute/child, an
+invalid XPath expression, an empty document).
+@since 1.0
+#/
+export class XmlException extends root.Exception {
+    fn init() {
+        super.init()
+    }
+}
+
+fn _xml_error(what : string) -> XmlException {
+    var e : XmlException = XmlException()
+    e.message = what
+    return e
+}
+
+fn _xml_error_at(what : string, at : int32) -> XmlException {
+    return _xml_error(what + " at offset {at}")
+}
+
+// The character of a numeric reference (`&#65;`, `&#x41;`): a code point XML allows.
+fn _char_ref(name : string) -> string {
+    var hex : bool = name.len() > 2 and (name[1:2] == "x" or name[1:2] == "X")
+    var digits : string = name[1:name.len()]
+    var base : int32 = 10
+    if hex {
+        digits = name[2:name.len()]
+        base = 16
+    }
+    if digits.len() == 0 or digits.len() > 8 {
+        throw _xml_error("invalid character reference '&" + name + ";'")
+    }
+    var code : int32 = 0
+    for var c in digits.chars() {
+        var d : int32 = -1
+        if c >= '0' and c <= '9' {
+            d = cast<int32>(c) - cast<int32>('0')
+        } else if hex and c >= 'a' and c <= 'f' {
+            d = cast<int32>(c) - cast<int32>('a') + 10
+        } else if hex and c >= 'A' and c <= 'F' {
+            d = cast<int32>(c) - cast<int32>('A') + 10
+        }
+        if d < 0 {
+            throw _xml_error("invalid character reference '&" + name + ";'")
+        }
+        code = code * base + d
+    }
+    var allowed : bool = code == 0x9 or code == 0xA or code == 0xD
+    allowed = allowed or (code >= 0x20 and code <= 0xD7FF) or (code >= 0xE000 and code <= 0xFFFD)
+    allowed = allowed or (code >= 0x10000 and code <= 0x10FFFF)
+    if not allowed {
+        throw _xml_error("the character reference '&" + name + ";' names a character XML does not allow")
+    }
+    return cast<string>(cast<char>(code))
+}
+
+// ---------------------------------------------------------------------------
+// Private formatting helpers (declared before XmlNode: none of them construct
+// XmlNode, so none creates the free-function/self-class "Cycle between symbols"
+// dependency documented in bigint.kq; declared first so XmlNode's own methods -
+// which use them - satisfy the declaration-order requirement documented there).
+// ---------------------------------------------------------------------------
+
+// The escapes copy each run of characters that need none as one slice, the pieces
+// joined once (a character at a time copied the text built so far: quadratic).
+fn _escape_xml(s : string, quotes : bool) -> string {
+    var parts : array<string> = []
+    var n : int32 = s.len()
+    var run : int32 = 0
+    var i : int32 = 0
+    while i < n {
+        var c : char = s.char_at(i)
+        var e : string = ""
+        if c == '&' {
+            e = "&amp;"
+        } else if c == '<' {
+            e = "&lt;"
+        } else if c == '>' {
+            e = "&gt;"
+        } else if quotes and c == '"' {
+            e = "&quot;"
+        }
+        if e != "" {
+            parts.append(s[run:i])
+            parts.append(e)
+            run = i + 1
+        }
+        i = i + 1
+    }
+    if run == 0 {
+        return s
+    }
+    parts.append(s[run:n])
+    return parts.join("")
+}
+
+fn _escape_xml_text(s : string) -> string {
+    return _escape_xml(s, false)
+}
+
+fn _escape_xml_attr(s : string) -> string {
+    return _escape_xml(s, true)
+}
+
+fn _indent_str(indent : int32, depth : int32) -> string {
+    var out : string = ""
+    var total : int32 = indent * depth
+    var i : int32 = 0
+    while i < total {
+        out = out + " "
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// XmlNode - a node of the XML tree.
+// ---------------------------------------------------------------------------
+
+/#
+A node of an XML tree (element, text, comment, or CDATA).
+
+Only the fields matching `kind` are meaningful: `qualified_name_val`/
+`local_name_val`/`namespace_uri_val`/`attr_keys`/`attr_vals`/`kids` for an
+ELEMENT, `text_val` for TEXT/COMMENT/CDATA.
+@since 1.0
+#/
+export class XmlNode implements root.Printable {
+    var kind_id : int32
+    var qualified_name_val : string
+    var local_name_val : string
+    var namespace_uri_val : string
+    var text_val : string
+    var attr_keys : array<string>
+    var attr_vals : array<string>
+    var kids : array<XmlNode>
+
+    /# Builds an empty TEXT node (`""`). #/
+    fn init() var {
+        self.kind_id = 1
+        self.qualified_name_val = ""
+        self.local_name_val = ""
+        self.namespace_uri_val = ""
+        self.text_val = ""
+        self.attr_keys = []
+        self.attr_vals = []
+        self.kids = []
+    }
+
+    // Index of `name` in attr_keys, or -1.
+    fn _attr_index(name : string) -> int32 {
+        var n : int32 = self.attr_keys.len()
+        var i : int32 = 0
+        while i < n {
+            if self.attr_keys[i] == name {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /# Category of the node. @returns The `XmlNodeKind`. #/
+    fn kind() -> enum XmlNodeKind {
+        if self.kind_id == 0 {
+            return XmlNodeKind.ELEMENT
+        }
+        if self.kind_id == 1 {
+            return XmlNodeKind.TEXT
+        }
+        if self.kind_id == 2 {
+            return XmlNodeKind.COMMENT
+        }
+        return XmlNodeKind.CDATA
+    }
+
+    /# @returns `true` if the node is an element. #/
+    fn is_element() -> bool {
+        return self.kind_id == 0
+    }
+
+    /# @returns `true` if the node is text (TEXT or CDATA). #/
+    fn is_text() -> bool {
+        return self.kind_id == 1 or self.kind_id == 3
+    }
+
+    /#
+    Qualified name (with prefix, if any, e.g. `ns:item`).
+    @returns  The qualified name.
+    @throws XmlException  If not an element.
+    #/
+    fn name() -> string {
+        if self.kind_id != 0 {
+            throw _xml_error("name() needs an element node")
+        }
+        return self.qualified_name_val
+    }
+
+    /#
+    Local name (without a namespace prefix).
+    @returns  The local name.
+    @throws XmlException  If not an element.
+    #/
+    fn local_name() -> string {
+        if self.kind_id != 0 {
+            throw _xml_error("local_name() needs an element node")
+        }
+        return self.local_name_val
+    }
+
+    /#
+    Namespace URI (empty string if none).
+    @returns  The namespace URI.
+    @throws XmlException  If not an element.
+    #/
+    fn namespace_uri() -> string {
+        if self.kind_id != 0 {
+            throw _xml_error("namespace_uri() needs an element node")
+        }
+        return self.namespace_uri_val
+    }
+
+    /# Whether an attribute is present. @param name The name. @returns `true` if present. @throws XmlException if not an element. #/
+    fn has_attribute(name : string) -> bool {
+        if self.kind_id != 0 {
+            throw _xml_error("has_attribute() needs an element node")
+        }
+        return self._attr_index(name) >= 0
+    }
+
+    /# Attribute value. @param name The name. @returns The value. @throws XmlException if absent or not an element. #/
+    fn attribute(name : string) -> string {
+        if self.kind_id != 0 {
+            throw _xml_error("attribute() needs an element node")
+        }
+        var idx : int32 = self._attr_index(name)
+        if idx < 0 {
+            throw _xml_error("no attribute '" + name + "'")
+        }
+        return self.attr_vals[idx]
+    }
+
+    /# Attribute names, in insertion order. @returns The names. @throws XmlException if not an element. #/
+    fn attribute_names() -> array<string> {
+        if self.kind_id != 0 {
+            throw _xml_error("attribute_names() needs an element node")
+        }
+        return self.attr_keys
+    }
+
+    /# Sets/overwrites an attribute. @param name The name. @param value The value. @throws XmlException if not an element. #/
+    fn set_attribute(name : string, value : string) var {
+        if self.kind_id != 0 {
+            throw _xml_error("set_attribute() needs an element node")
+        }
+        var idx : int32 = self._attr_index(name)
+        if idx >= 0 {
+            self.attr_vals[idx] = value
+        } else {
+            self.attr_keys.append(name)
+            self.attr_vals.append(value)
+        }
+    }
+
+    /# Child nodes (document order; empty for a non-element). @returns The children. #/
+    fn children() -> array<XmlNode> {
+        return self.kids
+    }
+
+    /# Child elements named `name` (qualified, exact match). @param name The name. @returns The matching elements. #/
+    fn find_all(name : string) -> array<XmlNode> {
+        var out : array<XmlNode> = []
+        var n : int32 = self.kids.len()
+        var i : int32 = 0
+        while i < n {
+            var c : XmlNode = self.kids[i]
+            if c.is_element() and c.qualified_name_val == name {
+                out.append(c)
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /#
+    First child element named `name`.
+    @param name  The name searched for.
+    @returns     The matching element.
+    @throws XmlException  If no child has that name (test via `find_all`).
+    #/
+    fn find(name : string) -> XmlNode {
+        var all : array<XmlNode> = self.find_all(name)
+        if all.len() == 0 {
+            throw _xml_error("no child element <" + name + ">")
+        }
+        return all[0]
+    }
+
+    /# Appends a child node. @param child The node. @throws XmlException if not an element. #/
+    fn append(child : XmlNode) var {
+        if self.kind_id != 0 {
+            throw _xml_error("append() needs an element node")
+        }
+        self.kids.append(child)
+    }
+
+    /#
+    Text content: for TEXT/CDATA, its own text; for an element, the concatenation
+    of descendant TEXT/CDATA (comments contribute nothing, at any depth).
+    @returns  The text.
+    #/
+    fn text() -> string {
+        if self.kind_id == 1 or self.kind_id == 3 {
+            return self.text_val
+        }
+        if self.kind_id != 0 {
+            return ""
+        }
+        var out : array<string> = []
+        self._text_into(out)
+        return out.join("")
+    }
+
+    // The text of the descendants appended to `out`, joined once by `text()`: each
+    // level adding its children's text to a string re-copied it at every level.
+    fn _text_into(var out : array<string>) {
+        var n : int32 = self.kids.len()
+        var i : int32 = 0
+        while i < n {
+            var c : XmlNode = self.kids[i]
+            if c.kind_id == 1 or c.kind_id == 3 {
+                out.append(c.text_val)
+            } else if c.kind_id == 0 {
+                c._text_into(out)
+            }
+            i = i + 1
+        }
+    }
+
+    // True if every child (if any) is itself an ELEMENT - used by _serialize_pretty
+    // to decide whether indenting this element is safe (would not alter its text()).
+    fn _has_only_element_children() -> bool {
+        var n : int32 = self.kids.len()
+        var i : int32 = 0
+        while i < n {
+            // `is_element()` names what is asked: a child that is not an element.
+            if not self.kids[i].is_element() {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    // `<name` and the attributes of an element.
+    fn _open_tag_into(var out : array<string>) {
+        out.append("<")
+        out.append(self.qualified_name_val)
+        var ai : int32 = 0
+        var an : int32 = self.attr_keys.len()
+        while ai < an {
+            out.append(" ")
+            out.append(self.attr_keys[ai])
+            out.append("=\"")
+            out.append(_escape_xml_attr(self.attr_vals[ai]))
+            out.append("\"")
+            ai = ai + 1
+        }
+    }
+
+    // Compact (no extra whitespace) recursive serialization. Self-recursive via
+    // other XmlNode instances: never a forward reference (this method calls
+    // itself). The serializers append their pieces to one `out`, joined once: an
+    // element built as a string re-copied its children, and each level its subtree.
+    fn _compact_into(var out : array<string>) {
+        if self.kind_id == 1 {
+            out.append(_escape_xml_text(self.text_val))
+            return
+        }
+        if self.kind_id == 3 {
+            out.append("<![CDATA[")
+            out.append(self.text_val)
+            out.append("]]>")
+            return
+        }
+        if self.kind_id == 2 {
+            out.append("<!--")
+            out.append(self.text_val)
+            out.append("-->")
+            return
+        }
+        self._open_tag_into(out)
+        var kn : int32 = self.kids.len()
+        if kn == 0 {
+            out.append("/>")
+            return
+        }
+        out.append(">")
+        var ci : int32 = 0
+        while ci < kn {
+            self.kids[ci]._compact_into(out)
+            ci = ci + 1
+        }
+        out.append("</")
+        out.append(self.qualified_name_val)
+        out.append(">")
+    }
+
+    fn _serialize_compact() -> string {
+        var out : array<string> = []
+        self._compact_into(out)
+        return out.join("")
+    }
+
+    // Indented recursive serialization (see the module header for the exact
+    // mixed-content fallback rule).
+    fn _pretty_into(indent : int32, depth : int32, var out : array<string>) {
+        if self.kind_id != 0 {
+            self._compact_into(out)
+            return
+        }
+        var pad : string = _indent_str(indent, depth)
+        out.append(pad)
+        self._open_tag_into(out)
+        var kn : int32 = self.kids.len()
+        if kn == 0 {
+            out.append("/>")
+            return
+        }
+        if not self._has_only_element_children() {
+            out.append(">")
+            var ci : int32 = 0
+            while ci < kn {
+                self.kids[ci]._compact_into(out)
+                ci = ci + 1
+            }
+            out.append("</")
+            out.append(self.qualified_name_val)
+            out.append(">")
+            return
+        }
+        out.append(">\n")
+        var ci2 : int32 = 0
+        while ci2 < kn {
+            self.kids[ci2]._pretty_into(indent, depth + 1, out)
+            out.append("\n")
+            ci2 = ci2 + 1
+        }
+        out.append(pad)
+        out.append("</")
+        out.append(self.qualified_name_val)
+        out.append(">")
+    }
+
+    fn _serialize_pretty(indent : int32, depth : int32) -> string {
+        var out : array<string> = []
+        self._pretty_into(indent, depth, out)
+        return out.join("")
+    }
+
+    // — XPath (private instance methods; see the module header for the exact
+    // supported subset). Declared as instance methods (rather than free
+    // functions before the class) purely to keep every call in this family
+    // safely ordered: each only calls sibling methods already declared earlier
+    // in this same class, or public accessors on OTHER XmlNode instances - never
+    // a free function declared later in the file. —
+
+    fn _xpath_direct_children_named(ctx : XmlNode, name : string) -> array<XmlNode> {
+        var out : array<XmlNode> = []
+        var kids : array<XmlNode> = ctx.children()
+        var j : int32 = 0
+        var n : int32 = kids.len()
+        while j < n {
+            var child : XmlNode = kids[j]
+            if child.is_element() and child.name() == name {
+                out.append(child)
+            }
+            j = j + 1
+        }
+        return out
+    }
+
+    fn _xpath_collect_descendants(ctx : XmlNode, name : string) -> array<XmlNode> {
+        var out : array<XmlNode> = []
+        var kids : array<XmlNode> = ctx.children()
+        var j : int32 = 0
+        var n : int32 = kids.len()
+        while j < n {
+            var child : XmlNode = kids[j]
+            if child.is_element() {
+                if child.name() == name {
+                    out.append(child)
+                }
+                var nested : array<XmlNode> = self._xpath_collect_descendants(child, name)
+                var k : int32 = 0
+                var nn : int32 = nested.len()
+                while k < nn {
+                    out.append(nested[k])
+                    k = k + 1
+                }
+            }
+            j = j + 1
+        }
+        return out
+    }
+
+    fn _xpath_apply_predicate(nodes : array<XmlNode>, pred : string) -> array<XmlNode> {
+        var out : array<XmlNode> = []
+        var n : int32 = nodes.len()
+        if pred.len() > 0 and pred[0:1] == "@" {
+            var eq : int32 = pred.find("=")
+            if eq < 0 {
+                var attr_name : string = pred[1:pred.len()]
+                var i : int32 = 0
+                while i < n {
+                    if nodes[i].has_attribute(attr_name) {
+                        out.append(nodes[i])
+                    }
+                    i = i + 1
+                }
+                return out
+            }
+            var eqi : int32 = cast<int32>(eq)
+            var attr_name2 : string = pred[1:eqi]
+            var raw_val : string = pred[eqi + 1:pred.len()]
+            var expected : string = raw_val
+            var vlen : int32 = expected.len()
+            if vlen >= 2 {
+                var f : string = expected[0:1]
+                var l : string = expected[vlen - 1:vlen]
+                if (f == "'" and l == "'") or (f == "\"" and l == "\"") {
+                    expected = expected[1:vlen - 1]
+                }
+            }
+            var i2 : int32 = 0
+            while i2 < n {
+                if nodes[i2].has_attribute(attr_name2) and nodes[i2].attribute(attr_name2) == expected {
+                    out.append(nodes[i2])
+                }
+                i2 = i2 + 1
+            }
+            return out
+        }
+        var idx : int32 = pred.parse_int32()
+        if idx >= 1 and idx <= n {
+            out.append(nodes[idx - 1])
+        }
+        return out
+    }
+
+    fn _xpath_apply_step(context : array<XmlNode>, step : string) -> array<XmlNode> {
+        var descendant : bool = false
+        var s : string = step
+        if s.len() >= 2 and s[0:2] == "//" {
+            descendant = true
+            s = s[2:s.len()]
+        }
+        var name : string = s
+        var preds : array<string> = []
+        var br : int32 = s.find("[")
+        if br >= 0 {
+            var bri : int32 = cast<int32>(br)
+            name = s[0:bri]
+            var rest : string = s[bri:s.len()]
+            var pn : int32 = rest.len()
+            var pi : int32 = 0
+            while pi < pn {
+                if rest[pi:pi + 1] == "[" {
+                    var pj : int32 = pi + 1
+                    while pj < pn and rest[pj:pj + 1] != "]" {
+                        pj = pj + 1
+                    }
+                    preds.append(rest[pi + 1:pj])
+                    pi = pj + 1
+                } else {
+                    pi = pi + 1
+                }
+            }
+        }
+        var candidates : array<XmlNode> = []
+        var ci : int32 = 0
+        var cn : int32 = context.len()
+        while ci < cn {
+            var ctxnode : XmlNode = context[ci]
+            var matched : array<XmlNode> = []
+            if descendant {
+                matched = self._xpath_collect_descendants(ctxnode, name)
+            } else {
+                matched = self._xpath_direct_children_named(ctxnode, name)
+            }
+            var mi : int32 = 0
+            var mn : int32 = matched.len()
+            while mi < mn {
+                candidates.append(matched[mi])
+                mi = mi + 1
+            }
+            ci = ci + 1
+        }
+        var result : array<XmlNode> = candidates
+        var pi2 : int32 = 0
+        var pn2 : int32 = preds.len()
+        while pi2 < pn2 {
+            result = self._xpath_apply_predicate(result, preds[pi2])
+            pi2 = pi2 + 1
+        }
+        return result
+    }
+
+    /#
+    Selects nodes matching an XPath expression (subset - see the module header).
+    @param xpath  The XPath expression.
+    @returns      The matching nodes (empty if none).
+    @throws XmlException  If the expression is invalid.
+    #/
+    fn select_all(xpath : string) -> array<XmlNode> {
+        var steps : array<string> = []
+        var n : int32 = xpath.len()
+        var i : int32 = 0
+        var pending_descendant : bool = false
+        if i < n and xpath[i:i + 1] == "/" {
+            i = i + 1
+            if i < n and xpath[i:i + 1] == "/" {
+                i = i + 1
+                pending_descendant = true
+            }
+        }
+        while i < n {
+            var start : int32 = i
+            while i < n and xpath[i:i + 1] != "/" {
+                i = i + 1
+            }
+            var st : string = xpath[start:i]
+            if st.len() == 0 {
+                throw _xml_error("invalid XPath '" + xpath + "': an empty step")
+            }
+            if pending_descendant {
+                steps.append("//" + st)
+            } else {
+                steps.append(st)
+            }
+            pending_descendant = false
+            if i < n and xpath[i:i + 1] == "/" {
+                i = i + 1
+                if i < n and xpath[i:i + 1] == "/" {
+                    i = i + 1
+                    pending_descendant = true
+                }
+            }
+        }
+        if steps.len() == 0 {
+            throw _xml_error("invalid XPath '" + xpath + "': no step")
+        }
+        var current : array<XmlNode> = [self]
+        var si : int32 = 0
+        var sn : int32 = steps.len()
+        while si < sn {
+            current = self._xpath_apply_step(current, steps[si])
+            si = si + 1
+        }
+        return current
+    }
+
+    /#
+    First node matching an XPath expression.
+    @param xpath  The XPath expression.
+    @returns      The first matching node.
+    @throws XmlException  If the expression is invalid, or nothing matches.
+    #/
+    fn select(xpath : string) -> XmlNode {
+        var results : array<XmlNode> = self.select_all(xpath)
+        if results.len() == 0 {
+            throw _xml_error("no node matches '" + xpath + "'")
+        }
+        return results[0]
+    }
+
+    /# Serializes this node (and its subtree) to compact XML text. @returns The text. #/
+    fn to_string() -> string {
+        return self._serialize_compact()
+    }
+    /#
+    The text of this value, its `to_string()`: `"{x}"` and `cast<string>(x)` write it.
+    @returns The text.
+    @since 1.0
+    #/
+    operator string () -> string {
+        return self.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XmlDocument.
+// ---------------------------------------------------------------------------
+
+/#
+A full XML document (optional declaration + root element).
+@since 1.0
+#/
+export class XmlDocument {
+    var root_node : XmlNode
+    var has_root : bool
+
+    fn init() var {
+        self.root_node = XmlNode()
+        self.has_root = false
+    }
+
+    /#
+    The document's root element.
+    @returns  The root node.
+    @throws XmlException  If the document is empty.
+    #/
+    fn root() -> XmlNode {
+        if not self.has_root {
+            throw _xml_error("the document is empty")
+        }
+        return self.root_node
+    }
+
+    /# Serializes the full document to compact XML. @returns The text. #/
+    fn to_string() -> string {
+        return self.root().to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Construction.
+// ---------------------------------------------------------------------------
+
+/# Creates an element (no attributes/children; fill with `set_attribute`/`append`). @param name The tag name. @returns The node. #/
+export fn element(name : string) -> XmlNode {
+    var n : XmlNode = XmlNode()
+    n.kind_id = 0
+    n.qualified_name_val = name
+    var local : string = name
+    var colon : int32 = name.find(":")
+    if colon >= 0 {
+        local = name[cast<int32>(colon) + 1:name.len()]
+    }
+    n.local_name_val = local
+    n.namespace_uri_val = ""
+    return n
+}
+
+/# Creates a text node. @param content The text. @returns The node. #/
+export fn text_node(content : string) -> XmlNode {
+    var n : XmlNode = XmlNode()
+    n.kind_id = 1
+    n.text_val = content
+    return n
+}
+
+/# Creates a comment node. @param content The comment content. @returns The node. #/
+export fn comment(content : string) -> XmlNode {
+    var n : XmlNode = XmlNode()
+    n.kind_id = 2
+    n.text_val = content
+    return n
+}
+
+// Not exported (no public factory in the spec's own list): a CDATA node, used
+// internally by the parser.
+fn _cdata_node(content : string) -> XmlNode {
+    var n : XmlNode = XmlNode()
+    n.kind_id = 3
+    n.text_val = content
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// Parsing.
+// ---------------------------------------------------------------------------
+
+fn _is_name_char(c : string) -> bool {
+    if c >= "a" and c <= "z" {
+        return true
+    }
+    if c >= "A" and c <= "Z" {
+        return true
+    }
+    if c >= "0" and c <= "9" {
+        return true
+    }
+    return c == "-" or c == "_" or c == "." or c == ":"
+}
+
+fn _skip_ws_nl(text : string, var pos : array<int32>) {
+    var n : int32 = text.len()
+    while pos[0] < n {
+        var c : string = text[pos[0]:pos[0] + 1]
+        if c == " " or c == "\t" or c == "\n" or c == "\r" {
+            pos[0] = pos[0] + 1
+        } else {
+            return
+        }
+    }
+}
+
+fn _ns_set(var keys : array<string>, var vals : array<string>, prefix : string, uri : string) {
+    var n : int32 = keys.len()
+    var i : int32 = 0
+    while i < n {
+        if keys[i] == prefix {
+            vals[i] = uri
+            return
+        }
+        i = i + 1
+    }
+    keys.append(prefix)
+    vals.append(uri)
+}
+
+fn _ns_get(keys : array<string>, vals : array<string>, prefix : string) -> string {
+    var n : int32 = keys.len()
+    var i : int32 = 0
+    while i < n {
+        if keys[i] == prefix {
+            return vals[i]
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// Each run of characters before an `&` is copied as one slice, the pieces joined
+// once (a character at a time copied the text built so far: quadratic).
+fn _expand_entities(s : string, ent_keys : array<string>, ent_vals : array<string>) -> string {
+    var parts : array<string> = []
+    var n : int32 = s.len()
+    var run : int32 = 0
+    var i : int32 = 0
+    while i < n {
+        if s.char_at(i) != '&' {
+            i = i + 1
+            continue
+        }
+        parts.append(s[run:i])
+        var semi : int32 = s.find(";", i, n)
+        if semi < 0 {
+            throw _xml_error("an entity reference has no ';'")
+        }
+        var semi_i : int32 = cast<int32>(semi)
+        var name : string = s[i + 1:semi_i]
+        if name == "amp" {
+            parts.append("&")
+        } else if name == "lt" {
+            parts.append("<")
+        } else if name == "gt" {
+            parts.append(">")
+        } else if name == "quot" {
+            parts.append("\"")
+        } else if name == "apos" {
+            parts.append("'")
+        } else if name.len() > 0 and name[0:1] == "#" {
+            parts.append(_char_ref(name))
+        } else {
+            var found : bool = false
+            var k : int32 = 0
+            var ekn : int32 = ent_keys.len()
+            while k < ekn {
+                if ent_keys[k] == name {
+                    parts.append(ent_vals[k])
+                    found = true
+                }
+                k = k + 1
+            }
+            if not found {
+                throw _xml_error("unknown entity '&" + name + ";'")
+            }
+        }
+        i = semi_i + 1
+        run = i
+    }
+    if run == 0 {
+        return s
+    }
+    parts.append(s[run:n])
+    return parts.join("")
+}
+
+fn _parse_internal_subset(text : string, var pos : array<int32>, var ent_keys : array<string>, var ent_vals : array<string>) {
+    var n : int32 = text.len()
+    while pos[0] < n {
+        _skip_ws_nl(text, pos)
+        if pos[0] >= n {
+            return
+        }
+        if text[pos[0]:pos[0] + 1] == "]" {
+            pos[0] = pos[0] + 1
+            return
+        }
+        if pos[0] + 7 < n and text[pos[0]:pos[0] + 8] == "<!ENTITY" {
+            pos[0] = pos[0] + 8
+            _skip_ws_nl(text, pos)
+            var name_start : int32 = pos[0]
+            while pos[0] < n and _is_name_char(text[pos[0]:pos[0] + 1]) {
+                pos[0] = pos[0] + 1
+            }
+            var ename : string = text[name_start:pos[0]]
+            _skip_ws_nl(text, pos)
+            if pos[0] >= n {
+                throw _xml_error_at("the document ends in <!ENTITY " + ename + ">", pos[0])
+            }
+            var q : string = text[pos[0]:pos[0] + 1]
+            if q != "\"" and q != "'" {
+                if text[pos[0]:n].starts_with("SYSTEM") or text[pos[0]:n].starts_with("PUBLIC") {
+                    throw _xml_error_at("the external entity <!ENTITY " + ename + "> is not read", pos[0])
+                }
+                throw _xml_error_at("the value of <!ENTITY " + ename + "> is not quoted", pos[0])
+            }
+            pos[0] = pos[0] + 1
+            var val_start : int32 = pos[0]
+            while pos[0] < n and text[pos[0]:pos[0] + 1] != q {
+                pos[0] = pos[0] + 1
+            }
+            if pos[0] >= n {
+                throw _xml_error_at("the value of <!ENTITY " + ename + "> is not closed", pos[0])
+            }
+            var eval : string = text[val_start:pos[0]]
+            pos[0] = pos[0] + 1
+            ent_keys.append(ename)
+            ent_vals.append(eval)
+            _skip_ws_nl(text, pos)
+            if pos[0] < n and text[pos[0]:pos[0] + 1] == ">" {
+                pos[0] = pos[0] + 1
+            }
+        } else {
+            while pos[0] < n and text[pos[0]:pos[0] + 1] != ">" {
+                pos[0] = pos[0] + 1
+            }
+            if pos[0] < n {
+                pos[0] = pos[0] + 1
+            }
+        }
+    }
+}
+
+fn _parse_doctype(text : string, var pos : array<int32>, var ent_keys : array<string>, var ent_vals : array<string>) {
+    var n : int32 = text.len()
+    pos[0] = pos[0] + 9
+    var going : bool = true
+    while going and pos[0] < n {
+        var c : string = text[pos[0]:pos[0] + 1]
+        if c == "[" {
+            pos[0] = pos[0] + 1
+            _parse_internal_subset(text, pos, ent_keys, ent_vals)
+            going = false
+        } else if c == ">" {
+            pos[0] = pos[0] + 1
+            return
+        } else {
+            pos[0] = pos[0] + 1
+        }
+    }
+    while pos[0] < n and text[pos[0]:pos[0] + 1] != ">" {
+        pos[0] = pos[0] + 1
+    }
+    if pos[0] < n {
+        pos[0] = pos[0] + 1
+    }
+}
+
+// Parses one element (assumes pos is AT its opening '<'), including all
+// descendants, recursively. A single self-recursive function (rather than
+// mutually-recursive helpers) - the declaration dependency sort rejects a cycle
+// across two mutually-recursive free functions (see encoding.json/encoding.toml's
+// own identical note).
+fn _parse_element(text : string, var pos : array<int32>, ns_keys : array<string>, ns_vals : array<string>, ent_keys : array<string>, ent_vals : array<string>) -> XmlNode {
+    var n : int32 = text.len()
+    pos[0] = pos[0] + 1
+    var name_start : int32 = pos[0]
+    while pos[0] < n and _is_name_char(text[pos[0]:pos[0] + 1]) {
+        pos[0] = pos[0] + 1
+    }
+    var qname : string = text[name_start:pos[0]]
+    if qname.len() == 0 {
+        throw _xml_error_at("an element without a name", pos[0])
+    }
+    var elem : XmlNode = element(qname)
+
+    var going_attrs : bool = true
+    while going_attrs {
+        _skip_ws_nl(text, pos)
+        if pos[0] >= n {
+            throw _xml_error_at("the document ends in the tag <" + qname + ">", pos[0])
+        }
+        var c : string = text[pos[0]:pos[0] + 1]
+        if c == "/" or c == ">" {
+            going_attrs = false
+        } else {
+            var an_start : int32 = pos[0]
+            while pos[0] < n and _is_name_char(text[pos[0]:pos[0] + 1]) {
+                pos[0] = pos[0] + 1
+            }
+            var aname : string = text[an_start:pos[0]]
+            if aname.len() == 0 {
+                throw _xml_error_at("an attribute without a name in <" + qname + ">", pos[0])
+            }
+            _skip_ws_nl(text, pos)
+            if pos[0] >= n or text[pos[0]:pos[0] + 1] != "=" {
+                throw _xml_error_at("the attribute '" + aname + "' of <" + qname + "> has no '='", pos[0])
+            }
+            pos[0] = pos[0] + 1
+            _skip_ws_nl(text, pos)
+            if pos[0] >= n {
+                throw _xml_error_at("the document ends in the tag <" + qname + ">", pos[0])
+            }
+            var q : string = text[pos[0]:pos[0] + 1]
+            if q != "\"" and q != "'" {
+                throw _xml_error_at("the value of the attribute '" + aname + "' is not quoted", pos[0])
+            }
+            pos[0] = pos[0] + 1
+            var av_start : int32 = pos[0]
+            while pos[0] < n and text[pos[0]:pos[0] + 1] != q {
+                pos[0] = pos[0] + 1
+            }
+            if pos[0] >= n {
+                throw _xml_error_at("the value of the attribute '" + aname + "' is not closed", pos[0])
+            }
+            var araw : string = text[av_start:pos[0]]
+            pos[0] = pos[0] + 1
+            elem.set_attribute(aname, _expand_entities(araw, ent_keys, ent_vals))
+        }
+    }
+
+    // This element's own namespace scope: a FRESH copy of the parent's (arrays
+    // are shared references when passed as parameters - mutating the parent's
+    // own arrays here would leak the binding into siblings parsed after this
+    // element returns), extended with any xmlns/xmlns:prefix attributes just
+    // parsed above.
+    var new_ns_keys : array<string> = []
+    var new_ns_vals : array<string> = []
+    var bi : int32 = 0
+    var bn : int32 = ns_keys.len()
+    while bi < bn {
+        new_ns_keys.append(ns_keys[bi])
+        new_ns_vals.append(ns_vals[bi])
+        bi = bi + 1
+    }
+    var attr_names : array<string> = elem.attribute_names()
+    var ani : int32 = 0
+    var ann : int32 = attr_names.len()
+    while ani < ann {
+        var an2 : string = attr_names[ani]
+        if an2 == "xmlns" {
+            _ns_set(new_ns_keys, new_ns_vals, "", elem.attribute(an2))
+        } else if an2.len() > 6 and an2[0:6] == "xmlns:" {
+            _ns_set(new_ns_keys, new_ns_vals, an2[6:an2.len()], elem.attribute(an2))
+        }
+        ani = ani + 1
+    }
+    var prefix : string = ""
+    var colon : int32 = qname.find(":")
+    if colon >= 0 {
+        prefix = qname[0:cast<int32>(colon)]
+    }
+    elem.namespace_uri_val = _ns_get(new_ns_keys, new_ns_vals, prefix)
+
+    if pos[0] < n and text[pos[0]:pos[0] + 1] == "/" {
+        pos[0] = pos[0] + 1
+        if pos[0] >= n or text[pos[0]:pos[0] + 1] != ">" {
+            throw _xml_error_at("'/' is not followed by '>' in <" + qname + ">", pos[0])
+        }
+        pos[0] = pos[0] + 1
+        return elem
+    }
+    if pos[0] >= n or text[pos[0]:pos[0] + 1] != ">" {
+        throw _xml_error_at("the tag <" + qname + "> is not closed by '>'", pos[0])
+    }
+    pos[0] = pos[0] + 1
+
+    var going : bool = true
+    while going {
+        if pos[0] >= n {
+            throw _xml_error_at("<" + qname + "> is not closed", pos[0])
+        }
+        var c2 : string = text[pos[0]:pos[0] + 1]
+        if c2 == "<" {
+            if pos[0] + 1 < n and text[pos[0] + 1:pos[0] + 2] == "/" {
+                pos[0] = pos[0] + 2
+                var cn_start : int32 = pos[0]
+                while pos[0] < n and _is_name_char(text[pos[0]:pos[0] + 1]) {
+                    pos[0] = pos[0] + 1
+                }
+                var cname : string = text[cn_start:pos[0]]
+                _skip_ws_nl(text, pos)
+                if pos[0] >= n or text[pos[0]:pos[0] + 1] != ">" {
+                    throw _xml_error_at("the end tag </" + cname + "> is not closed by '>'", pos[0])
+                }
+                pos[0] = pos[0] + 1
+                if cname != qname {
+                    throw _xml_error_at("</" + cname + "> closes <" + qname + ">", pos[0])
+                }
+                going = false
+            } else if pos[0] + 3 < n and text[pos[0]:pos[0] + 4] == "<!--" {
+                pos[0] = pos[0] + 4
+                var cstart : int32 = pos[0]
+                var cend : int32 = text.find("-->", pos[0], n)
+                if cend < 0 {
+                    throw _xml_error_at("a comment is not closed by '-->'", pos[0])
+                }
+                var cendi : int32 = cast<int32>(cend)
+                elem.append(comment(text[cstart:cendi]))
+                pos[0] = cendi + 3
+            } else if pos[0] + 8 < n and text[pos[0]:pos[0] + 9] == "<![CDATA[" {
+                pos[0] = pos[0] + 9
+                var dstart : int32 = pos[0]
+                var dend : int32 = text.find("]]>", pos[0], n)
+                if dend < 0 {
+                    throw _xml_error_at("a CDATA section is not closed by ']]>'", pos[0])
+                }
+                var dendi : int32 = cast<int32>(dend)
+                elem.append(_cdata_node(text[dstart:dendi]))
+                pos[0] = dendi + 3
+            } else if pos[0] + 1 < n and text[pos[0] + 1:pos[0] + 2] == "?" {
+                var pend : int32 = text.find("?>", pos[0], n)
+                if pend < 0 {
+                    throw _xml_error_at("a processing instruction is not closed by '?>'", pos[0])
+                }
+                pos[0] = cast<int32>(pend) + 2
+            } else {
+                var child : XmlNode = _parse_element(text, pos, new_ns_keys, new_ns_vals, ent_keys, ent_vals)
+                elem.append(child)
+            }
+        } else {
+            var tstart : int32 = pos[0]
+            while pos[0] < n and text[pos[0]:pos[0] + 1] != "<" {
+                pos[0] = pos[0] + 1
+            }
+            var traw : string = text[tstart:pos[0]]
+            elem.append(text_node(_expand_entities(traw, ent_keys, ent_vals)))
+        }
+    }
+    return elem
+}
+
+/#
+Parses XML text into a document.
+@param text  The XML text (1.0).
+@returns     The parsed document.
+@throws XmlException  If the document is malformed (position implied by content).
+#/
+export fn parse(text : string) -> XmlDocument {
+    var pos : array<int32> = [0]
+    var n : int32 = text.len()
+    var ent_keys : array<string> = []
+    var ent_vals : array<string> = []
+
+    _skip_ws_nl(text, pos)
+    if pos[0] + 1 < n and text[pos[0]:pos[0] + 2] == "<?" {
+        var qend : int32 = text.find("?>", pos[0], n)
+        if qend < 0 {
+            throw _xml_error_at("the XML declaration is not closed by '?>'", pos[0])
+        }
+        pos[0] = cast<int32>(qend) + 2
+    }
+    _skip_ws_nl(text, pos)
+    if pos[0] + 8 < n and text[pos[0]:pos[0] + 9] == "<!DOCTYPE" {
+        _parse_doctype(text, pos, ent_keys, ent_vals)
+    }
+    _skip_ws_nl(text, pos)
+
+    var scanning : bool = true
+    while scanning {
+        scanning = false
+        if pos[0] + 3 < n and text[pos[0]:pos[0] + 4] == "<!--" {
+            var cend : int32 = text.find("-->", pos[0], n)
+            if cend < 0 {
+                throw _xml_error_at("a comment is not closed by '-->'", pos[0])
+            }
+            pos[0] = cast<int32>(cend) + 3
+            _skip_ws_nl(text, pos)
+            scanning = true
+        } else if pos[0] + 1 < n and text[pos[0]:pos[0] + 2] == "<?" {
+            var qend2 : int32 = text.find("?>", pos[0], n)
+            if qend2 < 0 {
+                throw _xml_error_at("a processing instruction is not closed by '?>'", pos[0])
+            }
+            pos[0] = cast<int32>(qend2) + 2
+            _skip_ws_nl(text, pos)
+            scanning = true
+        }
+    }
+    if pos[0] >= n or text[pos[0]:pos[0] + 1] != "<" {
+        throw _xml_error_at("no root element", pos[0])
+    }
+    var empty_keys : array<string> = []
+    var empty_vals : array<string> = []
+    var root : XmlNode = _parse_element(text, pos, empty_keys, empty_vals, ent_keys, ent_vals)
+    var doc : XmlDocument = XmlDocument()
+    doc.root_node = root
+    doc.has_root = true
+    return doc
+}
+
+// ---------------------------------------------------------------------------
+// Serialization entry points.
+// ---------------------------------------------------------------------------
+
+/# Serializes a node (and its subtree) to compact XML text. @param node The root node. @returns The XML text. #/
+export fn stringify(node : XmlNode) -> string {
+    return node._serialize_compact()
+}
+
+/# Serializes a node (and its subtree) to indented XML text. @param node The root node. @param indent Spaces per level. @returns The formatted XML text. #/
+export fn stringify_pretty(node : XmlNode, indent : int32) -> string {
+    return node._serialize_pretty(indent, 0)
+}

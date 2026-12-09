@@ -1,0 +1,691 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-mcp — the project tools: koloq_check_project (2.7), koloq_test (2.8), koloq_add
+// (2.9), koloq_build (2.15), koloq_run (2.16)
+// ===========================================================================
+//
+// A build, a run and the tests go through `koloq` of the toolchain, as the person
+// would type them, with `--message-format json` (its events on standard error, one a
+// line, koloq specification 6.10) and `--locked` (2.7 rule 1: a check never rewrites
+// koloq.lock). koloq_run builds with `koloq run --print --json`, which gives the
+// command it would run, and runs it under the limits of 4.3 (4.4). One file of
+// koloq_check_project (2.7 rules 6 to 9) is analysed as the language server analyses
+// it (kqtc.lsp), without nxpkg.
+
+program kqmcp
+
+import fs
+import os
+import time
+import process
+import io.file
+import encoding.json
+import ai
+import ai.schema
+import kqtc.diag.diagnostic
+import kqtc.frontend.modules
+import kqtc.lsp.analysis
+import kqtc.lsp.workspace
+import kqtc.pkg.util
+
+/# The longest build or test run koloq-mcp waits for: koloq's own work, not the program's. #/
+const KOLOQ_TIMEOUT_MS : int64 = 1800000
+/# How much of a test's report `detail` keeps (2.8 rule 2). #/
+const TEST_DETAIL_MAX_CHARS : int32 = 4096
+
+/# The boolean argument `name` of `args`, or `fallback` when absent. #/
+fn arg_bool(args : encoding.json.JsonValue, name : string, fallback : bool) -> bool {
+    if args.is_object() and args.has(name) and args.get(name).is_bool() {
+        return args.get(name).as_bool()
+    }
+    return fallback
+}
+
+/# What one `koloq` command gave: its status, its standard output, its JSON events and the other lines of its standard error. #/
+class NxpkgOutput {
+    var status : int32
+    var stdout : string
+    var events : array<encoding.json.JsonValue>
+    var other : array<string>
+    var timed_out : bool
+
+    fn init() var {
+        self.status = 0
+        self.stdout = ""
+        self.events = []
+        self.other = []
+        self.timed_out = false
+    }
+}
+
+/# The `koloq` of the toolchain. #/
+fn nxpkg_path(ctx : Context) -> string {
+    var path : string = ctx.bin_dir + "/koloq"
+    if fs.is_file(path) {
+        return path
+    }
+    return "koloq"
+}
+
+/#
+Run `koloq <args>` in the project, with the environment of the person who started
+koloq-mcp (4.4) and the toolchain of koloq-mcp first on PATH.
+#/
+fn run_nxpkg(ctx : Context, args : array<string>) -> NxpkgOutput {
+    return run_tool_in(ctx, nxpkg_path(ctx), args, ctx.project)
+}
+
+/# Run the tool `exe` of the toolchain with `args` in `cwd`, as run_nxpkg runs nxpkg. #/
+fn run_tool_in(ctx : Context, exe : string, args : array<string>, cwd : string) -> NxpkgOutput {
+    var out : NxpkgOutput = NxpkgOutput()
+    var cmd : process.Command = process.Command.create(exe)
+    _ = cmd.args(args)
+    _ = cmd.current_dir(cwd)
+    _ = cmd.env("PATH", ctx.bin_dir + kqtc.pkg.util.path_list_separator() + os.get_env_or("PATH", "/usr/bin:/bin"))
+    _ = cmd.env("KOLOQ_STD_LIB", ctx.lib_dir)
+    _ = cmd.env("KOLOQ_STD_BIN", ctx.bin_dir)
+    _ = cmd.input("")
+    try {
+        var res : process.Output = cmd.output_timeout(time.Duration.from_millis(KOLOQ_TIMEOUT_MS))
+        out.status = res.code
+        out.stdout = process.stdout_string(res)
+        for var line in process.stderr_string(res).split("\n") {
+            var t : string = line.trim()
+            if t == "" {
+                continue
+            }
+            if t.starts_with("{{") {
+                try {
+                    out.events.append(encoding.json.parse(t))
+                    continue
+                } catch (e : root.Exception) {
+                    // not an event: kept as text
+                }
+            }
+            out.other.append(line)
+        }
+    } catch (e : process.ProcessTimeoutException) {
+        out.timed_out = true
+        out.status = -1
+    }
+    return out
+}
+
+/# The string field `name` of an event, "" when it has none. #/
+fn field(event : encoding.json.JsonValue, name : string) -> string {
+    if event.has(name) and event.get(name).is_string() {
+        return event.get(name).as_string()
+    }
+    return ""
+}
+
+/# The integer field `name` of an event, 0 when it has none. #/
+fn int_field(event : encoding.json.JsonValue, name : string) -> int64 {
+    if event.has(name) and event.get(name).is_int() {
+        return event.get(name).as_int()
+    }
+    return 0
+}
+
+/# A package error of a build (2.7 rule 3). #/
+fn package_error(file : string, line : int64, column : int64, message : string) -> encoding.json.JsonValue {
+    var j : encoding.json.JsonValue = encoding.json.json_object()
+    j.set("file", encoding.json.json_string(file))
+    j.set("line", encoding.json.json_int(line))
+    j.set("column", encoding.json.json_int(column))
+    j.set("message", encoding.json.json_string(message))
+    return j
+}
+
+/# A diagnostic event of koloq as a diagnostic object (3.2), its file relative to the project root. #/
+fn event_diagnostic(var ctx : Context, event : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    var j : encoding.json.JsonValue = encoding.json.json_object()
+    var file : string = field(event, "file")
+    if file != "" {
+        file = relative_to(file, ctx.project)
+    }
+    var code : string = field(event, "code")
+    j.set("file", encoding.json.json_string(file))
+    j.set("line", encoding.json.json_int(int_field(event, "line")))
+    j.set("column", encoding.json.json_int(int_field(event, "column")))
+    // koloq 6.10 gives the end of the span; an older koloq does not: the start.
+    var end_line : int64 = int_field(event, "line")
+    var end_column : int64 = int_field(event, "column")
+    if event.has("end_line") and event.get("end_line").is_int() {
+        end_line = event["end_line"].as_int()
+    }
+    if event.has("end_column") and event.get("end_column").is_int() {
+        end_column = event["end_column"].as_int()
+    }
+    j.set("end_line", encoding.json.json_int(end_line))
+    j.set("end_column", encoding.json.json_int(end_column))
+    j.set("severity", encoding.json.json_string(field(event, "severity")))
+    j.set("code", encoding.json.json_string(code))
+    j.set("message", encoding.json.json_string(field(event, "message")))
+    var notes : encoding.json.JsonValue = encoding.json.json_array()
+    if event.has("notes") and event["notes"].is_array() {
+        var given : encoding.json.JsonValue = event.get("notes")
+        var i : int32 = 0
+        while i < given.len() {
+            var n : encoding.json.JsonValue = given.at(i)
+            var nj : encoding.json.JsonValue = encoding.json.json_object()
+            var nfile : string = field(n, "file")
+            if nfile != "" {
+                nfile = relative_to(nfile, ctx.project)
+            }
+            nj.set("file", encoding.json.json_string(nfile))
+            nj.set("line", encoding.json.json_int(int_field(n, "line")))
+            nj.set("column", encoding.json.json_int(int_field(n, "column")))
+            nj.set("message", encoding.json.json_string(field(n, "message")))
+            notes.push(nj)
+            i = i + 1
+        }
+    }
+    j.set("notes", notes)
+    // The compiler's own suggestion first (3.2 rule 4), else koloq-mcp's close names.
+    var suggestion : string = field(event, "suggestion")
+    if suggestion == "" {
+        suggestion = ctx.library.close_names_for(code, field(event, "message"))
+    }
+    j.set("suggestion", encoding.json.json_string(suggestion))
+    j.set("guide", encoding.json.json_string(ctx.guide.code_entry(code)))
+    return j
+}
+
+/# What a build said: the compiler's diagnostics, the package errors and the artifacts (2.7, 2.15). #/
+class BuildReport {
+    var ok : bool
+    var finished : bool
+    var diagnostics : encoding.json.JsonValue
+    var errors : encoding.json.JsonValue
+    var artifacts : encoding.json.JsonValue
+    var compiler_failed : bool
+
+    fn init() var {
+        self.ok = false
+        self.finished = false
+        self.diagnostics = encoding.json.json_array()
+        self.errors = encoding.json.json_array()
+        self.artifacts = encoding.json.json_array()
+        self.compiler_failed = false
+    }
+
+    /# The result of koloq_check_project: `ok`, `diagnostics`, `errors`. #/
+    fn result() -> encoding.json.JsonValue {
+        var j : encoding.json.JsonValue = encoding.json.json_object()
+        j.set("ok", encoding.json.json_bool(self.ok))
+        j.set("diagnostics", self.diagnostics)
+        j.set("errors", self.errors)
+        return j
+    }
+}
+
+/#
+The build of the events of `out` (its first `finished` event ends it: the events after
+it are the tests'). A diagnostic with a code is the compiler's; one without is a package
+error (a manifest), as is the message of a build that fails before the compiler.
+#/
+fn build_report(var ctx : Context, out : NxpkgOutput) -> BuildReport {
+    var r : BuildReport = BuildReport()
+    var has_error : bool = false
+    for var e in out.events {
+        var reason : string = field(e, "reason")
+        if reason == "diagnostic" {
+            if field(e, "code") != "" {
+                r.diagnostics.push(event_diagnostic(ctx, e))
+                if field(e, "severity") == "error" {
+                    r.compiler_failed = true
+                }
+            } else {
+                var file : string = field(e, "file")
+                if file != "" {
+                    file = relative_to(file, ctx.project)
+                }
+                r.errors.push(package_error(file, int_field(e, "line"), int_field(e, "column"), field(e, "message")))
+                has_error = true
+            }
+        } else if reason == "artifact" {
+            var a : encoding.json.JsonValue = encoding.json.json_object()
+            a.set("package", encoding.json.json_string(field(e, "package")))
+            a.set("version", encoding.json.json_string(field(e, "version")))
+            a.set("kind", encoding.json.json_string(field(e, "kind")))
+            a.set("path", encoding.json.json_string(relative_to(field(e, "path"), ctx.project)))
+            // koloq 6.10: whether the artifact is a workspace member's.
+            a.set("member", encoding.json.json_bool(e.has("member") and e["member"].is_bool() and e["member"].as_bool()))
+            r.artifacts.push(a)
+        } else if reason == "finished" {
+            r.finished = true
+            r.ok = e.has("success") and e["success"].is_bool() and e["success"].as_bool()
+            if not r.ok and not r.compiler_failed and not has_error {
+                r.errors.push(package_error("", 0, 0, field(e, "message")))
+            }
+            return r
+        } else if reason == "test-summary" {
+            // `koloq test` without a test to run builds nothing: no test is a success (2.8 rule 3).
+            r.finished = true
+            r.ok = true
+            return r
+        }
+    }
+    if out.timed_out {
+        r.errors.push(package_error("", 0, 0, "koloq did not finish within " + (KOLOQ_TIMEOUT_MS / 1000).to_string() + " s"))
+    } else if not r.finished {
+        var text : string = out.other.join("\n").trim()
+        if text == "" {
+            text = "koloq stopped without a result (status " + out.status.to_string() + ")"
+        }
+        r.errors.push(package_error("", 0, 0, cut(text)))
+    }
+    return r
+}
+
+/# The options every build of a tool gives koloq: the JSON events, the lock kept (2.7 rule 1), the member. #/
+fn build_options(args : encoding.json.JsonValue) -> array<string> {
+    var out : array<string> = ["--message-format", "json", "--locked"]
+    var member : string = arg_string(args, "member", "")
+    if member != "" {
+        out.append("-p")
+        out.append(member)
+    }
+    return out
+}
+
+/# `--profile <p>` when `profile` is given. #/
+fn profile_options(args : encoding.json.JsonValue) -> array<string> {
+    var out : array<string> = []
+    var profile : string = arg_string(args, "profile", "")
+    if profile != "" {
+        out.append("--profile")
+        out.append(profile)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// One file (2.7 rules 6 to 9)
+// ---------------------------------------------------------------------------
+
+/# The diagnostics of the file `rel` of the project, analysed as the editor analyses it. #/
+fn check_file(var ctx : Context, rel : string) -> encoding.json.JsonValue {
+    var fa : FileAnalysis = analyse_file(ctx, rel)
+    var a : kqtc.lsp.analysis.Analysis = fa.analysis
+    var diagnostics : encoding.json.JsonValue = encoding.json.json_array()
+    var errors : encoding.json.JsonValue = encoding.json.json_array()
+    var ok : bool = true
+    for var d in a.diagnostics {
+        var line : int32 = d.span.line
+        if a.in_unit() {
+            // A line of the unit's text: the file it is in, and its line there.
+            var k : int32 = a.file_of_line(d.span.line - 1)
+            if k != a.document {
+                continue
+            }
+            line = d.span.line - a.unit_starts[k]
+        }
+        var j : encoding.json.JsonValue = diagnostic_json(ctx, d, ctx.project)
+        j.set("file", encoding.json.json_string(rel))
+        j.set("line", encoding.json.json_int(cast<int64>(line)))
+        j.set("end_line", encoding.json.json_int(cast<int64>(line)))
+        diagnostics.push(j)
+        if d.severity == kqtc.diag.diagnostic.Severity.ERROR {
+            ok = false
+        }
+        if d.code == "KQC-E301" {
+            // A library of the project or a dependency that was never built (2.7 rule 8):
+            // the editor's analysis imports libraries, not sources.
+            errors.push(package_error(rel, cast<int64>(line), cast<int64>(d.span.column), d.message + ": a library of the project or of a dependency is read once built; build the project once (koloq_build), then check the file again"))
+        }
+    }
+    if a.failure != "" {
+        errors.push(package_error(rel, 0, 0, "the analysis stopped: " + a.failure))
+        ok = false
+    }
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("ok", encoding.json.json_bool(ok))
+    out.set("diagnostics", diagnostics)
+    out.set("errors", errors)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The tools
+// ---------------------------------------------------------------------------
+
+class CheckProjectTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_check_project", "Build the project as `koloq build` does and return the compiler's diagnostics and the package errors; or, with `file`, check that one file against the project as it is, in seconds, without building. koloq.lock is never rewritten.",
+            ai.schema.object()
+                .optional("member", ai.schema.text("A workspace member (default: as koloq build takes the workspace)."))
+                .optional("tests", ai.schema.boolean("Also compile the test programs, without running them."))
+                .optional("file", ai.schema.text("Check this source file only, relative to the project root.")))
+        // it reads, and changes nothing: no confirmation asked for it
+        self.set_hints(true, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var file : string = arg_string(args, "file", "")
+        if file != "" {
+            return check_file(self.ctx, file)
+        }
+        var argv : array<string> = ["build"]
+        if arg_bool(args, "tests", false) {
+            argv = ["test", "--no-run", "--allow-no-tests"]
+        }
+        argv.extend(build_options(args))
+        var out : NxpkgOutput = run_nxpkg(self.ctx, argv)
+        var r : BuildReport = build_report(self.ctx, out)
+        // A test program that does not compile (`test-result`, outcome build-failed).
+        for var e in out.events {
+            if field(e, "reason") == "test-result" and field(e, "outcome") == "build-failed" {
+                r.ok = false
+                if not r.compiler_failed {
+                    r.errors.push(package_error("", 0, 0, "test " + field(e, "name") + ": " + cut(field(e, "output")).trim()))
+                }
+            }
+        }
+        return r.result()
+    }
+}
+
+class BuildTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_build", "Build the project as `koloq build` does: the diagnostics, the package errors and the artifacts it produced (paths relative to the project root). koloq.lock is never rewritten.",
+            ai.schema.object()
+                .optional("member", ai.schema.text("A workspace member (default: as koloq build takes the workspace)."))
+                .optional("profile", ai.schema.text("The profile: debug (default), release, or one of the manifest.")))
+        // it writes the project's files (built, tested, added), and destroys nothing
+        self.set_hints(false, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var argv : array<string> = ["build"]
+        argv.extend(build_options(args))
+        argv.extend(profile_options(args))
+        var r : BuildReport = build_report(self.ctx, run_nxpkg(self.ctx, argv))
+        var j : encoding.json.JsonValue = r.result()
+        j.set("artifacts", r.artifacts)
+        return j
+    }
+}
+
+/# The fields of a run that did not happen (2.16 rule 1). #/
+fn not_run(var out : encoding.json.JsonValue) {
+    out.set("exit_code", encoding.json.json_null())
+    out.set("stdout", encoding.json.json_string(""))
+    out.set("stderr", encoding.json.json_string(""))
+    out.set("timed_out", encoding.json.json_bool(false))
+    out.set("truncated", encoding.json.json_bool(false))
+    out.set("duration_ms", encoding.json.json_int(0))
+}
+
+/# The fields of an `koloq_debug` that did not run, in the order of a run (2.17): no stop, nothing unmatched. #/
+fn not_run_debug(var out : encoding.json.JsonValue) {
+    out.set("stops", encoding.json.json_array())
+    out.set("unmatched", encoding.json.json_array())
+    out.set("exit_code", encoding.json.json_null())
+    out.set("stdout", encoding.json.json_string(""))
+    out.set("stderr", encoding.json.json_string(""))
+    out.set("timed_out", encoding.json.json_bool(false))
+    out.set("truncated", encoding.json.json_bool(false))
+    out.set("stops_truncated", encoding.json.json_bool(false))
+    out.set("duration_ms", encoding.json.json_int(0))
+}
+
+/# The strings of the array field `name` of `j`. #/
+fn strings_of(j : encoding.json.JsonValue, name : string) -> array<string> {
+    var out : array<string> = []
+    if j.has(name) and j.get(name).is_array() {
+        var a : encoding.json.JsonValue = j.get(name)
+        var i : int32 = 0
+        while i < a.len() {
+            if a[i].is_string() {
+                out.append(a[i].as_string())
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/#
+Run the command `koloq run --print --json` gave (`plan`) as koloq run would (2.16 rule
+2): its VM, arguments, directory and environment, the person's environment under it
+(4.4), with the time and output limits of 4.3 and the heap of --run-heap unless the
+command gives one.
+#/
+fn run_planned(ctx : Context, plan : encoding.json.JsonValue, stdin : string, timeout_ms : int64, var out : encoding.json.JsonValue) {
+    var vm_args : array<string> = strings_of(plan, "vm_args")
+    var argv : array<string> = []
+    if not vm_args.contains("--heap-size") {
+        argv.append("--heap-size")
+        argv.append(ctx.options.run_heap)
+    }
+    argv.extend(vm_args)
+    argv.append(field(plan, "program"))
+    argv.extend(strings_of(plan, "args"))
+    var vm : string = field(plan, "vm")
+    if vm == "" {
+        vm = ctx.nvm()
+    }
+    var cmd : process.Command = process.Command.create(vm)
+    _ = cmd.args(argv)
+    var cwd : string = field(plan, "cwd")
+    if cwd == "" {
+        cwd = ctx.project
+    }
+    _ = cmd.current_dir(cwd)
+    if plan.has("env") and plan["env"].is_object() {
+        var env : encoding.json.JsonValue = plan.get("env")
+        for var k in env.keys() {
+            if env.get(k).is_string() {
+                _ = cmd.env(k, env.get(k).as_string())
+            }
+        }
+    }
+    _ = cmd.input(stdin)
+    var start : time.Instant = time.monotonic()
+    try {
+        var res : process.Output = cmd.output_timeout(time.Duration.from_millis(timeout_ms))
+        var so : string = process.stdout_string(res)
+        var se : string = process.stderr_string(res)
+        out.set("exit_code", encoding.json.json_int(cast<int64>(res.code)))
+        out.set("stdout", encoding.json.json_string(cut(so)))
+        out.set("stderr", encoding.json.json_string(cut(se)))
+        out.set("timed_out", encoding.json.json_bool(false))
+        out.set("truncated", encoding.json.json_bool(so.len() > OUTPUT_MAX_CHARS or se.len() > OUTPUT_MAX_CHARS))
+    } catch (e : process.ProcessTimeoutException) {
+        out.set("exit_code", encoding.json.json_null())
+        out.set("stdout", encoding.json.json_string(""))
+        out.set("stderr", encoding.json.json_string(""))
+        out.set("timed_out", encoding.json.json_bool(true))
+        out.set("truncated", encoding.json.json_bool(false))
+    }
+    out.set("duration_ms", encoding.json.json_int(start.elapsed().as_millis()))
+}
+
+class RunProjectTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_run", "Build a program of the project and run it as `koloq run` does (in the project, its resources and data directory in target/), with a time and output limit: whether it built, its diagnostics, its exit code, standard output and error.",
+            ai.schema.object()
+                .optional("member", ai.schema.text("The member whose program runs (default: as koloq run selects it)."))
+                .optional("profile", ai.schema.text("The profile: debug (default), release, or one of the manifest."))
+                .optional("args", ai.schema.list(ai.schema.text(), "The program's arguments."))
+                .optional("stdin", ai.schema.text("The program's standard input; it ends after this text."))
+                .optional("timeout_ms", ai.schema.integer("The longest run, in milliseconds (default 10000).")))
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var timeout_ms : int64 = timeout_of(self.ctx, args, 10000)
+        var argv : array<string> = ["run", "--print", "--json"]
+        argv.extend(build_options(args))
+        argv.extend(profile_options(args))
+        argv.append("--")
+        argv.extend(arg_strings(args, "args"))
+        var printed : NxpkgOutput = run_nxpkg(self.ctx, argv)
+        var r : BuildReport = build_report(self.ctx, printed)
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        var plan : encoding.json.JsonValue = encoding.json.json_null()
+        if r.ok {
+            try {
+                plan = encoding.json.parse(printed.stdout)
+            } catch (e : root.Exception) {
+                r.ok = false
+                r.errors.push(package_error("", 0, 0, cut(("koloq run --print gave no command: " + printed.stdout + "\n" + printed.other.join("\n")).trim())))
+            }
+        }
+        out.set("built", encoding.json.json_bool(r.ok))
+        out.set("diagnostics", r.diagnostics)
+        out.set("errors", r.errors)
+        if r.ok {
+            run_planned(self.ctx, plan, arg_string(args, "stdin", ""), timeout_ms, out)
+        } else {
+            not_run(out)
+        }
+        return out
+    }
+}
+
+/# A test's status for koloq_test (2.8 rule 2) from its `test-result` event. #/
+fn test_status(e : encoding.json.JsonValue) -> string {
+    if field(e, "outcome") == "ok" {
+        return "pass"
+    }
+    if field(e, "status") == "TIMEOUT" {
+        return "timeout"
+    }
+    return "fail"
+}
+
+class TestTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_test", "Run the project's tests as `koloq test` does: each test's status (pass, fail, timeout) and, for a failure, what koloq test reports of it. When the build fails, its diagnostics and no test.",
+            ai.schema.object()
+                .optional("member", ai.schema.text("The member whose tests run (default: the current member)."))
+                .optional("filter", ai.schema.text("Run only the tests whose name starts with this."))
+                .optional("doc", ai.schema.boolean("The doc tests only."))
+                .optional("timeout_ms", ai.schema.integer("The longest run of one test, in milliseconds (default 60000).")))
+        // it writes the project's files (built, tested, added), and destroys nothing
+        self.set_hints(false, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var timeout_ms : int64 = timeout_of(self.ctx, args, 60000)
+        var argv : array<string> = ["test", "--allow-no-tests", "--timeout", ((timeout_ms + 999) / 1000).to_string()]
+        argv.extend(build_options(args))
+        if arg_bool(args, "doc", false) {
+            argv.append("--doc")
+        }
+        var filter : string = arg_string(args, "filter", "")
+        if filter != "" {
+            argv.append(filter)
+        }
+        var out : NxpkgOutput = run_nxpkg(self.ctx, argv)
+        var r : BuildReport = build_report(self.ctx, out)
+        var tests : encoding.json.JsonValue = encoding.json.json_array()
+        var passed : int64 = 0
+        var failed : int64 = 0
+        var truncated : bool = false
+        for var e in out.events {
+            if field(e, "reason") != "test-result" {
+                continue
+            }
+            var status : string = test_status(e)
+            var detail : string = ""
+            if status != "pass" {
+                detail = field(e, "detail")
+                if detail == "" {
+                    detail = field(e, "output")
+                }
+                if field(e, "status") != "" {
+                    detail = (field(e, "status") + ": " + detail).trim()
+                }
+                if detail.len() > TEST_DETAIL_MAX_CHARS {
+                    detail = detail.substring(0, TEST_DETAIL_MAX_CHARS)
+                    truncated = true
+                }
+                failed = failed + 1
+            } else {
+                passed = passed + 1
+            }
+            var t : encoding.json.JsonValue = encoding.json.json_object()
+            t.set("name", encoding.json.json_string(field(e, "name")))
+            t.set("status", encoding.json.json_string(status))
+            t.set("detail", encoding.json.json_string(detail))
+            tests.push(t)
+        }
+        var j : encoding.json.JsonValue = encoding.json.json_object()
+        j.set("ok", encoding.json.json_bool(r.ok and failed == 0))
+        j.set("built", encoding.json.json_bool(r.ok))
+        j.set("diagnostics", r.diagnostics)
+        j.set("errors", r.errors)
+        j.set("passed", encoding.json.json_int(passed))
+        j.set("failed", encoding.json.json_int(failed))
+        j.set("tests", tests)
+        j.set("truncated", encoding.json.json_bool(truncated))
+        return j
+    }
+}
+
+class AddTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_add", "Add a source dependency to the project as `koloq add` does: koloq.toml and koloq.lock change only when resolution succeeds. Give one source: version (the index), git (with tag, rev or branch, and subdir), or path.",
+            ai.schema.object()
+                .field("name", ai.schema.text("The package."))
+                .optional("version", ai.schema.text("A requirement, a bare version resolved through the index (1.2)."))
+                .optional("git", ai.schema.text("A git repository."))
+                .optional("tag", ai.schema.text("With git: a tag."))
+                .optional("rev", ai.schema.text("With git: a commit."))
+                .optional("branch", ai.schema.text("With git: a branch."))
+                .optional("subdir", ai.schema.text("With git: the package's directory in the repository."))
+                .optional("path", ai.schema.text("A path source, relative to the package."))
+                .optional("test", ai.schema.boolean("A test dependency."))
+                .optional("features", ai.schema.list(ai.schema.text(), "The features to enable."))
+                .optional("member", ai.schema.text("The workspace member.")))
+        // it writes the project's files (built, tested, added), and destroys nothing
+        self.set_hints(false, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var name : string = arg_string(args, "name", "").trim()
+        if name == "" {
+            throw CallError("name is empty")
+        }
+        var argv : array<string> = ["add", "--json"]
+        for var key in ["version", "git", "tag", "rev", "branch", "subdir", "path"] {
+            var value : string = arg_string(args, key, "")
+            if value != "" {
+                argv.append("--" + key)
+                argv.append(value)
+            }
+        }
+        if arg_bool(args, "test", false) {
+            argv.append("--test")
+        }
+        var features : array<string> = arg_strings(args, "features")
+        if features.len() > 0 {
+            argv.append("--features")
+            argv.append(features.join(","))
+        }
+        var member : string = arg_string(args, "member", "")
+        if member != "" {
+            argv.append("-p")
+            argv.append(member)
+        }
+        argv.append(name)
+        var out : NxpkgOutput = run_nxpkg(self.ctx, argv)
+        if out.status != 0 {
+            var text : string = out.other.join("\n").trim()
+            if text == "" {
+                text = "koloq add failed (status " + out.status.to_string() + ")"
+            }
+            throw CallError(cut(text))
+        }
+        try {
+            return encoding.json.parse(out.stdout)
+        } catch (e : root.Exception) {
+            throw CallError("koloq add gave no result: " + cut(out.stdout))
+        }
+        return encoding.json.json_object()
+    }
+}

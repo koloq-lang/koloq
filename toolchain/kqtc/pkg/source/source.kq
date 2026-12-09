@@ -1,0 +1,1025 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The sources of a dependency: a local
+directory, or a git repository at a tag, a commit or a branch. Each materializes to the
+same four things: a directory with the package's files, its `kqsum2` checksum, what was
+resolved exactly (a commit, a path) and a version.
+
+The git source shells out to `git` and `tar`: the user's credential helpers and SSH
+agent serve a private repository; `GIT_TERMINAL_PROMPT=0` turns a prompt into an error.
+@since 1.0
+#/
+module kqtc.pkg.source
+
+import root
+import kqtc.names
+import stdext
+import fs
+import fs.temp
+import os
+import process
+import time
+import semver
+import io
+import io.file
+import kqtc.pkg.config
+import kqtc.pkg.download
+import kqtc.pkg.errors
+import kqtc.pkg.manifest
+import kqtc.pkg.kqp
+import kqtc.pkg.oci
+import kqtc.pkg.pyrepr
+import kqtc.pkg.store
+import kqtc.pkg.checksum
+import kqtc.pkg.util
+import kqtc.pkg.versions
+
+/# Clone and fetch, in seconds. #/
+export const NETWORK_TIMEOUT : int32 = 120
+/# A command on a repository already fetched (rev-parse, log, archive), in seconds. #/
+export const LOCAL_TIMEOUT : int32 = 30
+
+/#
+A source put on disk.
+@since 1.0
+#/
+export class MaterializedSource {
+    private var _path : string
+    private var _checksum : string
+    private var _resolved : string
+    private var _version : semver.Version
+    /# A built package's signer, `ed25519:<hex>`, "" for none or another kind (spec 9.7). #/
+    var signer : string
+
+    /# A materialized source. @param path Its files. @param checksum `kqsum2:<hex>`. @param resolved The commit (git) or the directory (path). @param version Its version. #/
+    fn init(path : string, checksum : string, resolved : string, version : semver.Version) var {
+        self._path = path
+        self._checksum = checksum
+        self._resolved = resolved
+        self._version = version
+        self.signer = ""
+    }
+
+    /# Where its files are. @returns The directory. #/
+    fn path() -> string { return self._path }
+    /# Its checksum. @returns `kqsum2:<hex>`. #/
+    fn checksum() -> string { return self._checksum }
+    /# What was resolved: a commit, or the directory of a path source. @returns It. #/
+    fn resolved() -> string { return self._resolved }
+    /# Its version. @returns The version. #/
+    fn version() -> semver.Version { return self._version }
+}
+
+/#
+The source of one dependency: `kind()` is `"git"`, `"path"` or `"kqp"` (a built
+package, spec 9.5).
+@since 1.0
+#/
+export class Source {
+    private var _kind : string
+    private var _name : string
+    private var _path : string
+    private var _url : string
+    private var _selector : string
+    private var _value : string
+    private var _subdir : string
+    private var _has_subdir : bool
+    private var _location : string
+    private var _checksum : string
+    private var _signer : string
+    private var _trusted : string
+    private var _mirrors : array<string, 0>
+    private var _mirror : string
+    private var _mirror_resolved : string
+
+    /# Use `path_source`, `git_source`, `nxp_source`. #/
+    fn init(kind : string, name : string) var {
+        self._kind = kind
+        self._name = name
+        self._path = ""
+        self._url = ""
+        self._selector = ""
+        self._value = ""
+        self._subdir = ""
+        self._has_subdir = false
+        self._location = ""
+        self._checksum = ""
+        self._signer = ""
+        self._trusted = ""
+        self._mirrors = []
+        self._mirror = ""
+        self._mirror_resolved = ""
+    }
+
+    /# The other URLs of a built package's archive, tried in order after its own (spec 2.4). @param mirrors Their URLs. #/
+    fn set_mirrors(mirrors : array<string, 0>) var {
+        self._mirrors = []
+        for var m in mirrors {
+            self._mirrors.append(m)
+        }
+    }
+
+    /# A built package's mirrors. @returns Their URLs, in order. #/
+    fn mirrors() -> array<string, 0> {
+        var out : array<string, 0> = []
+        for var m in self._mirrors {
+            out.append(m)
+        }
+        return out
+    }
+
+    /#
+    The source mirror of a git source from an index (spec 5.4 rule 7), taken when the
+    repository cannot be fetched.
+    @param url       The archive's URL, "" for none.
+    @param resolved  The commit the index records, the revision it stands for.
+    #/
+    fn set_mirror(url : string, resolved : string) var {
+        self._mirror = url
+        self._mirror_resolved = resolved
+    }
+
+    /#
+    A built package: see `nxp_source`.
+    @param name      The package.
+    @param location  An `https://` URL, or an absolute file.
+    @param checksum  `sha256:<hex>`, "" for none.
+    @returns         The source.
+    #/
+    static fn of_nxp(name : string, location : string, checksum : string, signer : string = "") -> Source {
+        var s : Source = Source("kqp", name)
+        s._location = location
+        s._checksum = checksum
+        s._signer = signer
+        return s
+    }
+
+    /# The key the lock trusts for it (spec 9.7 rule 4), checked when it is materialized. @param signer `ed25519:<hex>`. #/
+    fn set_trusted(signer : string) var {
+        self._trusted = signer
+    }
+
+    /#
+    A path source: see `path_source`.
+    @param name  The package.
+    @param dir   Its directory; normalized.
+    @returns     The source.
+    #/
+    static fn of_path(name : string, dir : string) -> Source {
+        var s : Source = Source("path", name)
+        s._path = kqtc.pkg.util.normpath(dir)
+        return s
+    }
+
+    /#
+    A git source: see `git_source`.
+    @param name        The package.
+    @param url         The repository.
+    @param selector    `"tag"`, `"rev"` or `"branch"`.
+    @param value       The tag, commit or branch.
+    @param subdir      The package's sub-directory.
+    @param has_subdir  A sub-directory is given.
+    @returns           The source.
+    #/
+    static fn of_git(name : string, url : string, selector : string, value : string, subdir : string, has_subdir : bool) -> Source {
+        var s : Source = Source("git", name)
+        s._url = url
+        s._selector = selector
+        s._value = value
+        s._subdir = subdir
+        s._has_subdir = has_subdir
+        return s
+    }
+
+    /# `"git"`, `"path"` or `"kqp"`. @returns The kind. #/
+    fn kind() -> string { return self._kind }
+    /# The dependency's package name. @returns The name. #/
+    fn name() -> string { return self._name }
+    /# A path source's directory (absolute, normalized). @returns It, "" for git. #/
+    fn path() -> string { return self._path }
+    /# A git source's repository. @returns The URL, "" for path. #/
+    fn url() -> string { return self._url }
+    /# What a git source is pinned by. @returns `"tag"`, `"rev"` or `"branch"`. #/
+    fn selector() -> string { return self._selector }
+    /# The tag, commit or branch. @returns It. #/
+    fn selector_value() -> string { return self._value }
+    /# A git source's tag. @returns It, "" when pinned otherwise. #/
+    fn tag() -> string {
+        if self._selector == "tag" {
+            return self._value
+        }
+        return ""
+    }
+    /# A sub-directory is given (a package of a monorepo). @returns The flag. #/
+    fn has_subdir() -> bool { return self._has_subdir }
+    /# The sub-directory. @returns It, "" if none. #/
+    fn subdir() -> string { return self._subdir }
+    /# A built package's URL or file. @returns It, "" for git and path. #/
+    fn location() -> string { return self._location }
+    /# A built package's checksum, as its manifest gives it. @returns `sha256:<hex>`, "" for none. #/
+    fn nxp_checksum() -> string { return self._checksum }
+
+    /#
+    How `koloq.lock` writes the source: `git+<url>?tag=v1.2.0[&subdir=...]` or
+    `path+<dir>` (the resolver makes a path source relative to the project).
+    @returns The text.
+    #/
+    fn lock_source() -> string {
+        if self._kind == "path" {
+            return "path+" + self._path
+        }
+        if self._kind == "kqp" {
+            return "kqp+" + self._location
+        }
+        var suffix : string = ""
+        if self._subdir.len() > 0 {
+            suffix = "&subdir=" + self._subdir
+        }
+        return "git+" + self._url + "?" + self._selector + "=" + self._value + suffix
+    }
+
+    /#
+    Puts the source on disk: a path source is checksummed where it is; a git source is
+    fetched into its bare clone, exported at the commit and put in the store.
+    @param store              The store.
+    @param offline            No network: a git source needs its clone already.
+    @param expected_checksum  The checksum a git source must have, "" for none (a path
+                              source is never held to one: it changes while one works).
+    @returns                  The materialized source.
+    @throws SourceException  If it cannot be fetched or read.
+    @throws StoreException   If its checksum is not the expected one.
+    #/
+    fn materialize(store : kqtc.pkg.store.Store, offline : bool, expected_checksum : string) -> MaterializedSource {
+        if self._kind == "path" {
+            return self._materialize_path()
+        }
+        if self._kind == "kqp" {
+            return self._materialize_nxp(store, offline, expected_checksum)
+        }
+        return self._materialize_git(store, offline, expected_checksum)
+    }
+
+    /#
+    Materializes a built package (spec 9.5 rule 5): fetched, checked against the checksum
+    the manifest gives (else the lock's) and unpacked into the store; its unpacked
+    archive holds its `koloq.toml`, read as a package's.
+    @returns  The materialized source, `sha256:<hex>` of the archive as its checksum and
+              its revision.
+    #/
+    fn _materialize_nxp(store : kqtc.pkg.store.Store, offline : bool, expected_checksum : string) -> MaterializedSource {
+        var expected : string = self._checksum
+        if expected.len() == 0 {
+            expected = expected_checksum
+        }
+        var urls : array<string, 0> = [self._location]
+        for var m in self._mirrors {
+            urls.append(m)
+        }
+        var unpacked : kqtc.pkg.kqp.Unpacked = kqtc.pkg.kqp.fetch_urls(store, self._name, urls, expected, offline, self._checksum.len() == 0)
+        var what : string = "{self._name} {unpacked.version.to_string()}"
+        // An Actor Mesh package is reached through its contract, never linked (spec 9.5).
+        if kqtc.pkg.kqp.is_mesh(unpacked.dir) {
+            kqtc.pkg.errors.source_error("{what}: an Actor Mesh package's .kqp is not a dependency: depend on its contract", "")
+        }
+        kqtc.pkg.kqp.require_signer(what, unpacked.signer, self._signer, false)
+        kqtc.pkg.kqp.require_signer(what, unpacked.signer, self._trusted, true)
+        var m : MaterializedSource = MaterializedSource(unpacked.dir, "sha256:" + unpacked.sha256, "sha256:" + unpacked.sha256, unpacked.version)
+        m.signer = unpacked.signer
+        return m
+    }
+
+    /#
+    Materializes a path source where it is: checks its directory and `koloq.toml`, and
+    checksums the tree.
+    @returns  The materialized source, its directory as the revision.
+    @throws SourceException  If the directory or its `koloq.toml` is missing.
+    #/
+    fn _materialize_path() -> MaterializedSource {
+        if not fs.is_dir(self._path) {
+            kqtc.pkg.errors.source_error("{self._name}: path dependency not found: {self._path}", "")
+        }
+        var manifest_path : string = kqtc.pkg.util.join(self._path, kqtc.names.manifest())
+        if not fs.is_file(manifest_path) {
+            kqtc.pkg.errors.source_error("{self._name}: no koloq.toml at {self._path}", "")
+        }
+        var manifest : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(manifest_path)
+        var checksum : string = kqtc.pkg.checksum.checksum_tree(self._path)
+        return MaterializedSource(self._path, checksum, self._path, manifest.version())
+    }
+
+    /#
+    Materializes a git source: syncs its bare clone, resolves the commit and the version,
+    exports the tree and puts it in the store.
+    @param store              The store.
+    @param offline            No network: the clone must already be there.
+    @param expected_checksum  The checksum the stored tree must have, "" for none.
+    @returns                  The materialized source, the commit as the revision.
+    @throws SourceException  If it cannot be fetched, resolved or exported.
+    @throws StoreException   If its checksum is not the expected one.
+    #/
+    fn _materialize_git(store : kqtc.pkg.store.Store, offline : bool, expected_checksum : string) -> MaterializedSource {
+        if self._selector == "tag" {
+            _ = tag_version(self._name, self._value, self._subdir, self._has_subdir)
+        }
+        var bare : string = bare_clone_path(store, self._url)
+        var sha : string = ""
+        var unreachable : string = ""
+        try {
+            self._sync(bare, offline)
+            sha = self._resolve_ref(bare, offline)
+        } catch (e : kqtc.pkg.errors.SourceException) {
+            // The repository, the tag or the network is gone: the index's copy of the
+            // sources, when it has one (spec 5.4 rule 7); never offline.
+            if self._mirror.len() == 0 or offline or expected_checksum.len() == 0 or self._selector != "tag" {
+                throw e
+            }
+            unreachable = e.detail()
+        }
+        if unreachable.len() > 0 {
+            return self._materialize_mirror(store, expected_checksum, unreachable)
+        }
+        var version : semver.Version = self._resolve_version(bare, sha)
+        fs.mkdir_all(store.tmp_dir())
+        var export_root : string = fs.temp.create_dir_path(".git-export-", "", store.tmp_dir())
+        var result : kqtc.pkg.store.MaterializeResult = kqtc.pkg.store.MaterializeResult("", "")
+        var failure : string = ""
+        var failure_kind : int32 = 0
+        var failure_path : string = ""
+        try {
+            _export_tree(self._name, self._url, bare, sha, export_root)
+            var package_dir : string = export_root
+            if self._has_subdir {
+                package_dir = kqtc.pkg.util.join(export_root, self._subdir)
+                if not fs.is_dir(package_dir) {
+                    kqtc.pkg.errors.source_error("{self._name}: subdir {kqtc.pkg.pyrepr.repr(self._subdir)} not found in {self._url}@{sha}", "")
+                }
+            }
+            result = store.materialize(self._name, version, package_dir, expected_checksum)
+        } catch (e : kqtc.pkg.errors.StoreException) {
+            failure = e.detail()
+            failure_path = e.path()
+            failure_kind = 1
+        } catch (e : kqtc.pkg.errors.SourceException) {
+            failure = e.detail()
+            failure_path = e.path()
+            failure_kind = 2
+        }
+        fs.remove_dir(export_root, true)
+        if failure_kind == 1 {
+            kqtc.pkg.errors.store_error(failure, failure_path)
+        }
+        if failure_kind == 2 {
+            kqtc.pkg.errors.source_error(failure, failure_path)
+        }
+        return MaterializedSource(result.path(), result.checksum(), sha, version)
+    }
+
+    /#
+    Materializes a git source of an index from its source mirror (spec 5.4 rule 7):
+    downloaded, unpacked into an empty directory and stored only when its `kqsum2` is
+    `expected_checksum`.
+    @param store              The store.
+    @param expected_checksum  The version's checksum, as the index or the lock records it.
+    @param unreachable        Why the repository could not be fetched, for the errors.
+    @returns                  The materialized source, the index's commit as the revision.
+    @throws SourceException  If the mirror cannot be downloaded, or is not a valid archive.
+    @throws StoreException   If its files are not the version's.
+    #/
+    fn _materialize_mirror(store : kqtc.pkg.store.Store, expected_checksum : string, unreachable : string) -> MaterializedSource {
+        var version : semver.Version = tag_version(self._name, self._value, self._subdir, self._has_subdir)
+        var what : string = "{self._name} {version.to_string()}"
+        fs.mkdir_all(store.tmp_dir())
+        var work : string = fs.temp.create_dir_path(".mirror-", "", store.tmp_dir())
+        var archive : string = kqtc.pkg.util.join(work, "mirror.tar.gz")
+        var missing : string = ""
+        try {
+            _ = kqtc.pkg.download.fetch_to("{what} (source mirror)", [self._mirror], "", kqtc.pkg.config.load(store.home()), archive)
+        } catch (e : kqtc.pkg.errors.PackageException) {
+            missing = e.detail()
+        }
+        if missing.len() > 0 {
+            fs.remove_dir(work, true)
+            kqtc.pkg.errors.source_error("{unreachable}\n{what}: its source mirror cannot be fetched either: {missing}", "")
+        }
+        var unpacked_dir : string = kqtc.pkg.util.join(work, "files")
+        var result : kqtc.pkg.store.MaterializeResult = kqtc.pkg.store.MaterializeResult("", "")
+        var failure : string = ""
+        var failure_kind : int32 = 0
+        try {
+            unpack_mirror(archive, "{what}: the source mirror {self._mirror}", unpacked_dir)
+            result = store.materialize(self._name, version, unpacked_dir, expected_checksum)
+        } catch (e : kqtc.pkg.errors.StoreException) {
+            failure = "{e.detail()} (the source mirror {self._mirror})"
+            failure_kind = 1
+        } catch (e : kqtc.pkg.errors.OrchestratorException) {
+            failure = e.detail()
+            failure_kind = 2
+        }
+        fs.remove_dir(work, true)
+        if failure_kind == 1 {
+            kqtc.pkg.errors.store_error(failure, "")
+        }
+        if failure_kind == 2 {
+            kqtc.pkg.errors.source_error(failure, "")
+        }
+        io.eprintln("warning: {what}: {self._url} cannot be fetched: taken from its mirror")
+        return MaterializedSource(result.path(), result.checksum(), self._mirror_resolved, version)
+    }
+
+    /#
+    Clones the repository the first time, fetches it after (not offline).
+    @param bare     The bare clone's directory.
+    @param offline  No network: the clone must already exist and is not fetched.
+    #/
+    fn _sync(bare : string, offline : bool) {
+        if fs.is_dir(bare) {
+            if offline {
+                return
+            }
+            // Explicit refspecs: a `clone --bare` records none, and a plain fetch would
+            // leave `refs/heads/*` as they were at the first clone.
+            _ = run_git(["--git-dir", bare, "fetch", "--quiet", "--force", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"], NETWORK_TIMEOUT, true)
+            return
+        }
+        if offline {
+            kqtc.pkg.errors.source_error("{self._name}: --offline and no cached clone of {self._url}", "")
+        }
+        fs.mkdir_all(kqtc.pkg.util.dirname(bare))
+        _ = run_git(["clone", "--quiet", "--bare", "--tags", self._url, bare], NETWORK_TIMEOUT, true)
+    }
+
+    /#
+    The commit the selector names in the bare clone; a `rev` not in the fetched refs is
+    fetched by itself (not offline).
+    @param bare     The bare clone's directory.
+    @param offline  No network: no fetch of a missing commit.
+    @returns        The commit's SHA.
+    @throws SourceException  If the tag, branch or rev cannot be resolved.
+    #/
+    fn _resolve_ref(bare : string, offline : bool) -> string {
+        var sha : string = ""
+        var desc : string = ""
+        if self._selector == "tag" {
+            sha = _try_rev_parse(bare, "refs/tags/" + self._value + "^{{commit}}")
+            desc = "tag " + kqtc.pkg.pyrepr.repr(self._value)
+        } else if self._selector == "branch" {
+            sha = _try_rev_parse(bare, "refs/heads/" + self._value)
+            desc = "branch " + kqtc.pkg.pyrepr.repr(self._value)
+        } else {
+            sha = _try_rev_parse(bare, self._value + "^{{commit}}")
+            desc = "rev " + kqtc.pkg.pyrepr.repr(self._value)
+            if sha.len() == 0 and not offline {
+                // A commit off the fetched refs (a pull request's): fetch it, then retry.
+                _ = run_git(["--git-dir", bare, "fetch", "--quiet", "origin", self._value], NETWORK_TIMEOUT, true)
+                sha = _try_rev_parse(bare, self._value + "^{{commit}}")
+            }
+        }
+        if sha.len() == 0 {
+            kqtc.pkg.errors.source_error("{self._name}: could not resolve {desc} in {self._url}", "")
+        }
+        return sha
+    }
+
+    /#
+    The version of the source: the tag's, or a pseudo-version from the commit's time.
+    @param bare  The bare clone's directory.
+    @param sha   The resolved commit.
+    @returns     The version.
+    #/
+    fn _resolve_version(bare : string, sha : string) -> semver.Version {
+        if self._selector == "tag" {
+            return tag_version(self._name, self._value, self._subdir, self._has_subdir)
+        }
+        var out : GitResult = run_git(["--git-dir", bare, "log", "-1", "--format=%ct", sha], LOCAL_TIMEOUT, true)
+        var stamp : int64 = out.stdout().trim().parse_int64()
+        return _parse_version(kqtc.pkg.versions.pseudo_version(stamp, sha))
+    }
+}
+
+/#
+Unpacks a source mirror (spec 5.4 rules 1 and 7) into `dest`, an empty directory, by pieces (5.7 rule 6): regular
+files of valid paths only.
+@param file  The archive, a gzip-compressed tar.
+@param what  What begins each error.
+@param dest  The directory.
+@throws kqtc.pkg.errors.OrchestratorException  A damaged archive, a path or an entry refused.
+#/
+export fn unpack_mirror(file : string, what : string, dest : string) {
+    // By pieces, each file written as it comes, within the unpacked size limit (5.7 rule 6).
+    _ = kqtc.pkg.kqp.unpack(file, what, dest, kqtc.pkg.kqp.max_unpacked())
+}
+
+/# A version the package manager reads: a `SemVerException` of its own on a bad one. #/
+fn _parse_version(text : string) -> semver.Version {
+    var problem : string = ""
+    var v : semver.Version = semver.Version.create(0, 0, 0)
+    try {
+        v = semver.parse(text)
+    } catch (e : semver.SemVerException) {
+        problem = e.message
+    }
+    if problem.len() > 0 {
+        kqtc.pkg.errors.semver_error(problem, "")
+    }
+    return v
+}
+
+/#
+A path source.
+@param name  The package.
+@param dir   Its directory, absolute (the resolver joins a relative one to its dependent's).
+@returns     The source.
+#/
+export fn path_source(name : string, dir : string) -> Source {
+    return Source.of_path(name, dir)
+}
+
+/#
+A git source.
+@param name        The package.
+@param url         The repository.
+@param selector    `"tag"`, `"rev"` or `"branch"`.
+@param value       The tag, commit or branch.
+@param subdir      The package's sub-directory.
+@param has_subdir  A sub-directory is given.
+@returns           The source.
+#/
+export fn git_source(name : string, url : string, selector : string, value : string, subdir : string, has_subdir : bool) -> Source {
+    return Source.of_git(name, url, selector, value, subdir, has_subdir)
+}
+
+/#
+The source a dependency declares (git, path or kqp; a registry one goes through the index).
+@param dep       The dependency.
+@param base_dir  The directory a relative path is relative to.
+@returns         The source.
+@throws SourceException  If a git dependency gives not exactly one of tag, rev, branch.
+#/
+export fn from_dependency(dep : kqtc.pkg.manifest.Dependency, base_dir : string) -> Source {
+    if dep.has("path") {
+        return path_source(dep.name(), kqtc.pkg.util.join(base_dir, dep.get("path")))
+    }
+    if dep.has("kqp") {
+        var location : string = dep.get("kqp")
+        if kqtc.pkg.oci.is_layout(location) {
+            location = kqtc.pkg.oci.layout_absolute(location, base_dir)
+        } else if not location.contains("://") {
+            location = kqtc.pkg.util.normpath(kqtc.pkg.util.join(base_dir, location))
+        }
+        var s : Source = Source.of_nxp(dep.name(), location, dep.get("checksum"), dep.get("signer"))
+        s.set_mirrors(dep.mirrors())
+        return s
+    }
+    var selectors : array<string> = []
+    for var k in ["tag", "rev", "branch"] {
+        if dep.has(k) {
+            selectors.append(k)
+        }
+    }
+    if selectors.len() != 1 {
+        kqtc.pkg.errors.source_error("{dep.name()}: a git dependency needs exactly one of tag/rev/branch, got {selectors.len()}", "")
+    }
+    return git_source(dep.name(), dep.get("git"), selectors[0], dep.get(selectors[0]), dep.get("subdir"), dep.has("subdir"))
+}
+
+/#
+The inverse of `lock_source` for git: `git+<url>?tag=...[&subdir=...]`, as a lock or an
+index entry writes it.
+@param name        The package.
+@param source      The text.
+@param subdir      The dependency's sub-directory, used when the text has none.
+@param has_subdir  It is given.
+@returns           The source.
+@throws SourceException  If the text is not of that shape.
+#/
+export fn from_lock_source(name : string, source : string, subdir : string, has_subdir : bool) -> Source {
+    if source.starts_with("git+") {
+        var body : string = source.substring(4, source.len())
+        // `url` is greedy: the last `?<kind>=` after which the rest matches.
+        var q : int32 = body.len() - 1
+        while q > 0 {
+            if body[q] == '?' {
+                var rest : string = body.substring(q + 1, body.len())
+                for var kind in ["tag", "rev", "branch"] {
+                    if rest.starts_with(kind + "=") {
+                        var tail : string = rest.substring(kind.len() + 1, rest.len())
+                        var amp : int32 = tail.find("&")
+                        var value : string = tail
+                        var recorded : string = ""
+                        var ok : bool = true
+                        if amp >= 0 {
+                            value = tail.substring(0, amp)
+                            var after : string = tail.substring(amp, tail.len())
+                            ok = after.starts_with("&subdir=") and after.len() > 8
+                            if ok {
+                                recorded = after.substring(8, after.len())
+                            }
+                        }
+                        if ok and value.len() > 0 {
+                            if recorded.len() > 0 {
+                                return git_source(name, body.substring(0, q), kind, value, recorded, true)
+                            }
+                            return git_source(name, body.substring(0, q), kind, value, subdir, has_subdir)
+                        }
+                    }
+                }
+            }
+            q = q - 1
+        }
+    }
+    kqtc.pkg.errors.source_error("{name}: not a git lock-source string: {kqtc.pkg.pyrepr.repr(source)}", "")
+    return git_source(name, "", "tag", "", "", false)
+}
+
+// — Tags —
+
+/# A `/`-separated sub-directory, normalized (`kqtc.pkg.util.normpath`) and stripped of `/`. #/
+fn _subdir_prefix(subdir : string) -> string {
+    var p : string = kqtc.pkg.util.normpath(subdir.replace("\\", "/"))
+    var a : int32 = 0
+    var b : int32 = p.len()
+    while a < b and p[a] == '/' {
+        a = a + 1
+    }
+    while b > a and p[b - 1] == '/' {
+        b = b - 1
+    }
+    return p.substring(a, b)
+}
+
+/#
+The tag of a release: `v1.2.0` at the root of the repository, `<subdir>/v1.2.0` for a
+package in a sub-directory (Go's convention).
+@param version     The version.
+@param subdir      The package's sub-directory.
+@param has_subdir  It is given.
+@returns           The tag.
+#/
+export fn release_tag(version : semver.Version, subdir : string, has_subdir : bool) -> string {
+    var prefix : string = ""
+    if has_subdir and subdir.len() > 0 {
+        prefix = _subdir_prefix(subdir)
+    }
+    if prefix.len() > 0 and prefix != "." {
+        return prefix + "/v" + version.to_string()
+    }
+    return "v" + version.to_string()
+}
+
+fn _is_ident_char(c : char) -> bool {
+    var n : uint32 = cast<uint32>(c)
+    return (n >= 48 and n <= 57) or (n >= 65 and n <= 90) or (n >= 97 and n <= 122) or n == 46 or n == 45
+}
+
+/# `^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$` (ASCII digits). #/
+fn _is_tag_version(t : string) -> bool {
+    if not t.starts_with("v") {
+        return false
+    }
+    var i : int32 = 1
+    var part : int32 = 0
+    while part < 3 {
+        var start : int32 = i
+        while i < t.len() and cast<uint32>(t[i]) >= 48 and cast<uint32>(t[i]) <= 57 {
+            i = i + 1
+        }
+        if i == start {
+            return false
+        }
+        part = part + 1
+        if part < 3 {
+            if i >= t.len() or t[i] != '.' {
+                return false
+            }
+            i = i + 1
+        }
+    }
+    for var mark in ["-", "+"] {
+        if i < t.len() and cast<string>(t[i]) == mark {
+            i = i + 1
+            var start : int32 = i
+            while i < t.len() and _is_ident_char(t[i]) and not (mark == "-" and t[i] == '+') {
+                i = i + 1
+            }
+            if i == start {
+                return false
+            }
+        }
+    }
+    return i == t.len()
+}
+
+/#
+The version a tag declares: `v1.2.0`, or `<subdir>/v1.2.0` where the prefix must be the
+dependency's own sub-directory.
+@param name        The package.
+@param tag         The tag.
+@param subdir      The dependency's sub-directory.
+@param has_subdir  It is given.
+@returns           The version.
+@throws SourceException  If the tag is of another form or names another package's version.
+@throws SemVerException  If the version does not parse.
+#/
+export fn tag_version(name : string, tag : string, subdir : string, has_subdir : bool) -> semver.Version {
+    var slash : int32 = -1
+    var k : int32 = 0
+    while k < tag.len() {
+        if tag[k] == '/' {
+            slash = k
+        }
+        k = k + 1
+    }
+    var prefix : string = ""
+    var last : string = tag
+    if slash >= 0 {
+        prefix = tag.substring(0, slash)
+        last = tag.substring(slash + 1, tag.len())
+    }
+    if not _is_tag_version(last) {
+        kqtc.pkg.errors.source_error("{name}: tag {kqtc.pkg.pyrepr.repr(tag)} is not of the form v<SemVer> (e.g. v1.2.0), or <subdir>/v<SemVer> for a package in a sub-directory", "")
+    }
+    if prefix.len() > 0 {
+        var expected : string = _subdir_prefix(subdir)
+        if kqtc.pkg.util.normpath(prefix) != expected {
+            var shown : string = "None"
+            if has_subdir {
+                shown = kqtc.pkg.pyrepr.repr(subdir)
+            }
+            kqtc.pkg.errors.source_error("{name}: tag {kqtc.pkg.pyrepr.repr(tag)} names a version of the package in {kqtc.pkg.pyrepr.repr(prefix)}, but this dependency's subdir is {shown}", "")
+        }
+    }
+    return _parse_version(last.substring(1, last.len()))
+}
+
+// — URLs and clones —
+
+/# The host of a URL's authority (`urlsplit(...).hostname`): no user, no port, lowercase. #/
+fn _hostname(netloc : string) -> string {
+    var at : int32 = -1
+    var k : int32 = 0
+    while k < netloc.len() {
+        if netloc[k] == '@' {
+            at = k
+        }
+        k = k + 1
+    }
+    var host : string = netloc.substring(at + 1, netloc.len())
+    if host.starts_with("[") {
+        var close : int32 = host.find("]")
+        if close > 0 {
+            return host.substring(1, close).lower()
+        }
+        return host.substring(1, host.len()).lower()
+    }
+    var colon : int32 = host.find(":")
+    if colon >= 0 {
+        host = host.substring(0, colon)
+    }
+    return host.lower()
+}
+
+/#
+`(host, path)` of a git URL, the path without its leading `/` nor a `.git`: an ordinary
+URL (`https://`, `ssh://`...), or the scp-like form (`git@host:owner/repo.git`). A
+`file://` URL is under the host `local`.
+@param url  The URL.
+@returns    `[host, path]`.
+@throws SourceException  If it is not a git URL, has no host or no repository path.
+#/
+export fn parse_git_url(url : string) -> array<string> {
+    var host : string = ""
+    var path : string = ""
+    var sep : int32 = url.find("://")
+    if sep >= 0 {
+        var scheme : string = url.substring(0, sep).lower()
+        var rest : string = url.substring(sep + 3, url.len())
+        var cut : int32 = rest.len()
+        for var c in ["/", "?", "#"] {
+            var p : int32 = rest.find(c)
+            if p >= 0 and p < cut {
+                cut = p
+            }
+        }
+        host = _hostname(rest.substring(0, cut))
+        path = rest.substring(cut, rest.len())
+        var stop : int32 = path.len()
+        for var c in ["?", "#"] {
+            var p : int32 = path.find(c)
+            if p >= 0 and p < stop {
+                stop = p
+            }
+        }
+        path = path.substring(0, stop)
+        if host.len() == 0 and scheme == "file" {
+            host = "local"
+        }
+    } else {
+        var parts : array<string> = _scp_like(url)
+        if parts.len() == 0 {
+            kqtc.pkg.errors.source_error("not a valid git URL: {kqtc.pkg.pyrepr.repr(url)}", "")
+        }
+        host = parts[0]
+        path = parts[1]
+    }
+    if host.len() == 0 {
+        kqtc.pkg.errors.source_error("git URL has no host: {kqtc.pkg.pyrepr.repr(url)}", "")
+    }
+    // `..` would put the clone outside KOLOQ_HOME/git/.
+    path = _strip_slashes(kqtc.pkg.util.normpath("/" + _strip_slashes(path)))
+    // A Windows drive (`file:///C:/x`): `C:` is no directory name, the clone goes
+    // under `local/C/x`.
+    if host == "local" and _starts_with_drive(path) {
+        path = path.substring(0, 1) + path.substring(2, path.len())
+    }
+    if path.ends_with(".git") {
+        path = path.substring(0, path.len() - 4)
+    }
+    if path.len() == 0 {
+        kqtc.pkg.errors.source_error("git URL has no repository path: {kqtc.pkg.pyrepr.repr(url)}", "")
+    }
+    return [host.lower(), path]
+}
+
+/# `C:` or `C:/...`: an ASCII letter, a colon, then nothing or `/`. #/
+fn _starts_with_drive(p : string) -> bool {
+    if p.len() < 2 or p[1] != ':' {
+        return false
+    }
+    var c : char = p[0]
+    if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')) {
+        return false
+    }
+    return p.len() == 2 or p[2] == '/'
+}
+
+fn _strip_slashes(s : string) -> string {
+    var a : int32 = 0
+    var b : int32 = s.len()
+    while a < b and s[a] == '/' {
+        a = a + 1
+    }
+    while b > a and s[b - 1] == '/' {
+        b = b - 1
+    }
+    return s.substring(a, b)
+}
+
+/# `^(?:[^@/]+@)?(?P<host>[^:/]+):(?P<path>.+)$`: `[host, path]`, or empty. #/
+fn _scp_like(url : string) -> array<string> {
+    // With a user first: the first `@` with no `/` before it.
+    var at : int32 = -1
+    var k : int32 = 0
+    while k < url.len() and url[k] != '/' {
+        if url[k] == '@' {
+            at = k
+            break
+        }
+        k = k + 1
+    }
+    var starts : array<int32> = []
+    if at > 0 {
+        starts.append(at + 1)
+    }
+    starts.append(0)
+    for var s in starts {
+        var e : int32 = s
+        while e < url.len() and url[e] != ':' and url[e] != '/' {
+            e = e + 1
+        }
+        if e > s and e < url.len() and url[e] == ':' and e + 1 < url.len() {
+            return [url.substring(s, e), url.substring(e + 1, url.len())]
+        }
+    }
+    return []
+}
+
+/#
+Where the bare clone of a repository is: `<home>/git/<host>/<path>.git`.
+@param store  The store.
+@param url    The repository.
+@returns      The directory.
+@throws SourceException  As `parse_git_url`.
+#/
+export fn bare_clone_path(store : kqtc.pkg.store.Store, url : string) -> string {
+    var hp : array<string> = parse_git_url(url)
+    return kqtc.pkg.util.join(kqtc.pkg.util.join(store.git_dir(), hp[0]), hp[1] + ".git")
+}
+
+// — git —
+
+/#
+What a git command printed, and its exit code.
+@since 1.0
+#/
+export class GitResult {
+    private var _code : int32
+    private var _stdout : string
+    private var _stderr : string
+
+    /# A result. @param code The exit code. @param out Its output. @param err Its errors. #/
+    fn init(code : int32, out : string, err : string) var {
+        self._code = code
+        self._stdout = out
+        self._stderr = err
+    }
+
+    /# The exit code. @returns It. #/
+    fn code() -> int32 { return self._code }
+    /# The output, its line ends made `\n`. @returns The text. #/
+    fn stdout() -> string { return self._stdout }
+    /# The errors, their line ends made `\n`. @returns The text. #/
+    fn stderr() -> string { return self._stderr }
+}
+
+/# A text with its line ends as `\n`: `\r\n` and `\r` made `\n`. #/
+fn _text(s : string) -> string {
+    return s.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/#
+Runs `git` with `args`, no terminal prompt, no standard input, bounded in time.
+@param args     The arguments.
+@param timeout  The bound, in seconds.
+@param check    A non-zero exit is an error.
+@returns        What it printed.
+@throws SourceException  If git is missing, times out, or (`check`) fails.
+#/
+export fn run_git(args : array<string>, timeout : int32, check : bool) -> GitResult {
+    var git : string = kqtc.pkg.util.which("git")
+    if git.len() == 0 {
+        kqtc.pkg.errors.source_error("git is not installed or not on PATH — required for git dependencies", "")
+    }
+    // Under Windows, git keeps a path to 260 characters unless core.longpaths is set,
+    // and the store's clones sit deep: set for every command.
+    // Git for Windows sets core.autocrlf: an export would have CRLF, and a package's checksum
+    // would depend on the machine.
+    var full : array<string> = []
+    if os.platform() == "windows" {
+        for var option in ["core.longpaths=true", "core.autocrlf=false", "core.eol=lf"] {
+            full.append("-c")
+            full.append(option)
+        }
+    }
+    for var a in args {
+        full.append(a)
+    }
+    var cmd : process.Command = process.Command.create(git).args(full).env("GIT_TERMINAL_PROMPT", "0").stdin(process.Stdio.NULL)
+    var out : process.Output = process.Output()
+    var problem : string = ""
+    try {
+        out = cmd.output_timeout(time.Duration.from_seconds(cast<int64>(timeout)))
+    } catch (e : process.ProcessTimeoutException) {
+        problem = "git {args.join(" ")} timed out after {timeout}s"
+    } catch (e : process.ProcessException) {
+        problem = "could not run git: {e.message}"
+    }
+    if problem.len() > 0 {
+        kqtc.pkg.errors.source_error(problem, "")
+    }
+    var result : GitResult = GitResult(out.code, _text(process.stdout_string(out)), _text(process.stderr_string(out)))
+    if check and result.code() != 0 {
+        kqtc.pkg.errors.source_error("git {args.join(" ")} failed (exit {result.code()}): {result.stderr().trim()}", "")
+    }
+    return result
+}
+
+/# The commit `ref` names, "" if none. #/
+fn _try_rev_parse(bare : string, ref : string) -> string {
+    var r : GitResult = run_git(["--git-dir", bare, "rev-parse", "--verify", ref], LOCAL_TIMEOUT, false)
+    if r.code() != 0 {
+        return ""
+    }
+    return r.stdout().trim()
+}
+
+/# `git archive` of the commit, unpacked by `tar` into `dest` (through a file in `dest`'s parent). #/
+fn _export_tree(name : string, url : string, bare : string, sha : string, dest : string) {
+    var git : string = kqtc.pkg.util.which("git")
+    if git.len() == 0 {
+        kqtc.pkg.errors.source_error("git is not installed or not on PATH", "")
+    }
+    var archive : string = dest + ".tar"
+    var a : GitResult = run_git(["--git-dir", bare, "archive", "--format=tar", "-o", archive, sha], LOCAL_TIMEOUT, false)
+    if a.code() != 0 {
+        if fs.exists(archive) {
+            fs.remove(archive)
+        }
+        kqtc.pkg.errors.source_error("{name}: 'git archive' failed for {sha} (exit {a.code()})", "")
+    }
+    var cmd : process.Command = process.Command.create("tar").args(["-x", "-f", archive, "-C", dest]).stdin(process.Stdio.NULL)
+    var out : process.Output = process.Output()
+    var problem : string = ""
+    try {
+        out = cmd.output_timeout(time.Duration.from_seconds(cast<int64>(LOCAL_TIMEOUT)))
+    } catch (e : process.ProcessException) {
+        problem = "{name}: extracting {url}@{sha} failed: {e.message}"
+    }
+    fs.remove(archive)
+    if problem.len() > 0 {
+        kqtc.pkg.errors.source_error(problem, "")
+    }
+    if out.code != 0 {
+        kqtc.pkg.errors.source_error("{name}: tar extraction failed: {_text(process.stderr_string(out)).trim()}", "")
+    }
+}

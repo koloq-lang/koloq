@@ -1,0 +1,223 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-prof — what a report shows, computed from the calling context tree
+// ===========================================================================
+
+program kqprof
+
+/# One function's totals over its nodes. #/
+class FnRow {
+    var index : int32
+    var name : string
+    var kind : string
+    var self_ns : int64
+    var incl_ns : int64
+    var self_plus_ns : int64
+    var instrs : int64
+    var calls : int64
+    var allocs : int64
+    var bytes : int64
+    /# the callers / callees view: the inclusive time and calls related to the focus #/
+    var rel_ns : int64
+    var rel_calls : int64
+
+    fn init(index : int32, name : string, kind : string) {
+        self.index = index
+        self.name = name
+        self.kind = kind
+        self.self_ns = 0
+        self.incl_ns = 0
+        self.self_plus_ns = 0
+        self.instrs = 0
+        self.calls = 0
+        self.allocs = 0
+        self.bytes = 0
+        self.rel_ns = 0
+        self.rel_calls = 0
+    }
+}
+
+/# What every view needs: the per-node inclusive time, the per-function rows, the totals. #/
+class Views {
+    var incl : array<int64>
+    var rows : array<FnRow>
+    var total_ns : int64
+    /# the self time of the `[wait …]` nodes: natives waiting (a sleep, an await, a read), not working #/
+    var wait_ns : int64
+    var total_instrs : int64
+    var total_calls : int64
+
+    fn init() {
+        self.incl = []
+        self.rows = []
+        self.total_ns = 0
+        self.wait_ns = 0
+        self.total_instrs = 0
+        self.total_calls = 0
+    }
+}
+
+/# The inclusive time of each node, then each function's totals. A function's inclusive time
+counts only its outermost nodes on a stack (no ancestor of the same function), so a
+recursive function is counted once; its `self+nat` adds the self time of the natives and
+collections below it up to the next Koloq frame. #/
+fn compute_views(p : Profile) -> Views {
+    var v : Views = Views()
+    var n : int32 = p.node_count()
+    var i : int32 = 0
+    while i < n {
+        v.incl.append(p.node_self[i])
+        i = i + 1
+    }
+    i = n - 1
+    while i >= 1 {
+        v.incl[p.node_parent[i]] = v.incl[p.node_parent[i]] + v.incl[i]
+        i = i - 1
+    }
+    var f : int32 = 0
+    while f < p.fn_names.len() {
+        v.rows.append(FnRow(f, display_name(p.fn_names[f]), p.fn_kinds[f]))
+        f = f + 1
+    }
+    // children lists, for one walk of the tree that knows which functions are on the stack
+    var first_child : array<int32> = []
+    var next_sibling : array<int32> = []
+    i = 0
+    while i < n {
+        first_child.append(-1)
+        next_sibling.append(-1)
+        i = i + 1
+    }
+    i = n - 1
+    while i >= 1 {
+        var par : int32 = p.node_parent[i]
+        next_sibling[i] = first_child[par]
+        first_child[par] = i
+        i = i - 1
+    }
+    var active : array<int32> = []
+    f = 0
+    while f < p.fn_names.len() {
+        active.append(0)
+        f = f + 1
+    }
+    // the nearest Koloq frame at or below each node, for self+nat (parents come first)
+    var owner : array<int32> = []
+    i = 0
+    while i < n {
+        owner.append(-1)
+        if i > 0 {
+            if p.fn_kinds[p.node_fn[i]] == "koloq" {
+                owner[i] = i
+            } else {
+                owner[i] = owner[p.node_parent[i]]
+            }
+        }
+        i = i + 1
+    }
+    // depth-first: entering a node marks its function active; its inclusive time counts when
+    // it was not active already
+    var stack : array<int32> = []
+    var entered : array<bool> = []
+    var c : int32 = first_child[0]
+    while c >= 0 {
+        stack.append(c)
+        entered.append(false)
+        c = next_sibling[c]
+    }
+    while stack.len() > 0 {
+        var top : int32 = stack.len() - 1
+        var node : int32 = stack[top]
+        var fnx : int32 = p.node_fn[node]
+        if entered[top] {
+            active[fnx] = active[fnx] - 1
+            stack.truncate(top)
+            entered.truncate(top)
+            continue
+        }
+        entered[top] = true
+        var row : FnRow = v.rows[fnx]
+        if active[fnx] == 0 {
+            row.incl_ns = row.incl_ns + v.incl[node]
+        }
+        active[fnx] = active[fnx] + 1
+        row.self_ns = row.self_ns + p.node_self[node]
+        row.instrs = row.instrs + p.node_instrs[node]
+        row.calls = row.calls + p.node_calls[node]
+        row.allocs = row.allocs + p.node_allocs[node]
+        row.bytes = row.bytes + p.node_bytes[node]
+        if p.fn_kinds[fnx] == "wait" {
+            v.wait_ns = v.wait_ns + p.node_self[node]   // waiting is not the caller's work: out of self+nat
+        } else if owner[node] >= 0 {
+            var o : FnRow = v.rows[p.node_fn[owner[node]]]
+            o.self_plus_ns = o.self_plus_ns + p.node_self[node]
+        }
+        v.total_ns = v.total_ns + p.node_self[node]
+        v.total_instrs = v.total_instrs + p.node_instrs[node]
+        v.total_calls = v.total_calls + p.node_calls[node]
+        c = first_child[node]
+        while c >= 0 {
+            stack.append(c)
+            entered.append(false)
+            c = next_sibling[c]
+        }
+    }
+    return v
+}
+
+/# Whether function `f` is the one `focus` names: its symbol, or its name shown without the module suffix. #/
+fn is_focus(p : Profile, f : int32, focus : string) -> bool {
+    return p.fn_names[f] == focus or display_name(p.fn_names[f]) == focus
+}
+
+/# The callers (`callers` true) or the callees of the functions `focus` names, as rows whose `rel_ns` and `rel_calls` are set. #/
+fn related(p : Profile, v : Views, focus : string, callers : bool) -> array<FnRow> {
+    var acc : array<FnRow> = []
+    var f : int32 = 0
+    while f < p.fn_names.len() {
+        acc.append(FnRow(f, display_name(p.fn_names[f]), p.fn_kinds[f]))
+        f = f + 1
+    }
+    var i : int32 = 1
+    while i < p.node_count() {
+        var par : int32 = p.node_parent[i]
+        if par > 0 {
+            if callers and is_focus(p, p.node_fn[i], focus) {
+                var r : FnRow = acc[p.node_fn[par]]
+                r.rel_ns = r.rel_ns + v.incl[i]
+                r.rel_calls = r.rel_calls + p.node_calls[i]
+            }
+            if not callers and is_focus(p, p.node_fn[par], focus) {
+                var r : FnRow = acc[p.node_fn[i]]
+                r.rel_ns = r.rel_ns + v.incl[i]
+                r.rel_calls = r.rel_calls + p.node_calls[i]
+            }
+        }
+        i = i + 1
+    }
+    var out : array<FnRow> = []
+    for var r in acc {
+        if r.rel_calls > 0 {
+            out.append(r)
+        }
+    }
+    return out
+}
+
+/# Each node's stack, as the indexes of its functions from the bottom frame up. #/
+fn stack_of(p : Profile, node : int32) -> array<int32> {
+    var chain : array<int32> = []
+    var i : int32 = node
+    while i > 0 {
+        chain.append(p.node_fn[i])
+        i = p.node_parent[i]
+    }
+    var out : array<int32> = []
+    var k : int32 = chain.len() - 1
+    while k >= 0 {
+        out.append(chain[k])
+        k = k - 1
+    }
+    return out
+}

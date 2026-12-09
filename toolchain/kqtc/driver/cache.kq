@@ -1,0 +1,244 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The cache of the native compiler, which keeps or rebuilds whole targets:
+the
+objects of a target are kept with a manifest, and reused only when every unit of
+the target is up to date -- the same sources, the same libraries, the same
+options; otherwise the whole target is compiled again. A build from the cache
+thus gives the bytes of a build without it: the ids of the declarations a
+module exports run through its whole build, and a sub-module reads the objects
+of those it imports.
+
+The cache is the native compiler's own: `<cache dir>/native/<target>/`, its
+objects and a `manifest` -- other files in the same cache directory are
+neither read nor written. The manifest is text, one record a line:
+
+    kqc-cache 1
+    options <the options the objects depend on, the compiler's identity among them>
+    unit <object name> <sha-256 of its source>
+    object <object name> <sha-256 of its object>
+    lib <library file> <sha-256 of it>
+
+@since 1.0
+#/
+module kqtc.driver
+
+import crypto
+import kqtc.names
+import encoding.codecs
+import fs
+import io.file
+import os
+
+/# The first line of a manifest. #/
+const MANIFEST_HEAD : string = "kqc-cache 1"
+
+// The compiler's identity, computed once (`compiler_identity`).
+var _compiler_id : string = ""
+
+/#
+What identifies the compiler running: its version and build (`NXC_VERSION`), and 12
+hex digits of the SHA-256 of the program it runs in (`kqc.kqx`, or the tool that
+holds the compiler, as `koloq.kqx`). The build number does not change from one commit
+of a tree in development to the next; the program's bytes do. An object a cache
+holds is reused only by the compiler that made it.
+#/
+export fn compiler_identity() -> string {
+    if kqtc.driver._compiler_id.len() == 0 {
+        var image : string = "unknown"
+        var argv : array<string> = os.args()
+        if argv.len() > 0 {
+            var digest : string = kqtc.driver._file_digest(argv[0])
+            if digest.len() > 0 {
+                image = digest.substring(0, 12)
+            }
+        }
+        kqtc.driver._compiler_id = kqtc.driver.NXC_VERSION + "@" + image
+    }
+    return kqtc.driver._compiler_id
+}
+
+/# The directory of the target `name` in the cache. #/
+export fn cache_target_dir(cache_dir : string, name : string) -> string {
+    return kqtc.driver.join(kqtc.driver.join(cache_dir, "native"), name)
+}
+
+/# The name of the program `name`'s entry in the cache (`<name>.kqx`), apart from a library of its name (`<name>`). #/
+export fn program_cache_name(name : string) -> string {
+    return name + kqtc.names.program_ext()
+}
+
+/# The sha-256 of `data`, in hexadecimal. #/
+fn _digest(data : array<uint8>) -> string {
+    return encoding.codecs.hex_encode(crypto.sha256(data))
+}
+
+/# The sha-256 of a text. #/
+fn _text_digest(text : string) -> string {
+    return kqtc.driver._digest(text.encode_utf8())
+}
+
+/# The sha-256 of the file at `path`, "" when it cannot be read. #/
+fn _file_digest(path : string) -> string {
+    if not fs.is_file(path) {
+        return ""
+    }
+    return kqtc.driver._digest(io.file.read_bytes(path))
+}
+
+/#
+The file a library a unit is linked with names: itself when it is a file, else
+the first `<dir>/<name>` of `dirs` (a `#require` names a library by its file
+name); "" when there is none.
+#/
+fn _library_file(lib : string, dirs : array<string>) -> string {
+    if fs.is_file(lib) {
+        return lib
+    }
+    for var dir in dirs {
+        var p : string = kqtc.driver.join(dir, kqtc.driver.base_name(lib))
+        if fs.is_file(p) {
+            return p
+        }
+    }
+    return ""
+}
+
+/#
+A target as the cache knows it: the names of its units and the digests of their
+sources, the options its objects depend on; once loaded from the cache, its
+objects and the libraries its units are linked with.
+#/
+export class CachedTarget {
+    var names : array<string>
+    var sources : array<string>
+    var options : string
+    var objects : array<array<uint8>>
+    var links : array<string>
+
+    fn init(options : string) var {
+        self.names = []
+        self.sources = []
+        self.options = options
+        self.objects = []
+        self.links = []
+    }
+
+    fn add_unit(name : string, source : string) var {
+        self.names.append(name)
+        self.sources.append(kqtc.driver._text_digest(source))
+    }
+
+    /#
+    Load the objects of the target from `dir` when the cache holds them for
+    exactly this target -- the same units in the same order, the same sources and
+    options, objects and libraries unchanged. False otherwise.
+    #/
+    fn load(dir : string) var -> bool {
+        self.objects = []
+        self.links = []
+        var manifest : string = kqtc.driver.join(dir, "manifest")
+        if not fs.is_file(manifest) {
+            return false
+        }
+        var lines : array<string> = io.file.read_bytes(manifest).from_utf8().split("\n")
+        if lines.len() < 2 or lines[0] != kqtc.driver.MANIFEST_HEAD or lines[1] != "options " + self.options {
+            return false
+        }
+        var units : int32 = 0
+        var i : int32 = 2
+        while i < lines.len() {
+            var line : string = lines[i]
+            i = i + 1
+            if line == "" {
+                continue
+            }
+            if line.starts_with("link ") {
+                self.links.append(line.substring(5, line.len()))
+                continue
+            }
+            var fields : array<string> = line.split(" ")
+            if fields.len() != 3 {
+                return false
+            }
+            if fields[0] == "unit" {
+                if units >= self.names.len() or fields[1] != self.names[units] or fields[2] != self.sources[units] {
+                    return false
+                }
+                units = units + 1
+            } else if fields[0] == "object" {
+                var path : string = kqtc.driver.join(dir, fields[1] + kqtc.names.object_ext())
+                if not fs.is_file(path) {
+                    return false
+                }
+                var bytes : array<uint8> = io.file.read_bytes(path)
+                if kqtc.driver._digest(bytes) != fields[2] {
+                    return false
+                }
+                self.objects.append(bytes)
+            } else if fields[0] == "lib" {
+                if kqtc.driver._file_digest(fields[1]) != fields[2] {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        return units == self.names.len() and self.objects.len() == self.names.len()
+    }
+
+    /#
+    Record in `dir` the target compiled into `objects`, its units linked with
+    `links` (as they name them; found in `dirs` to be followed).
+    #/
+    fn save(dir : string, objects : array<array<uint8>>, links : array<string>, dirs : array<string>) {
+        var out : array<string> = [kqtc.driver.MANIFEST_HEAD, "options " + self.options]
+        var i : int32 = 0
+        while i < self.names.len() {
+            out.append("unit " + self.names[i] + " " + self.sources[i])
+            i = i + 1
+        }
+        i = 0
+        while i < objects.len() {
+            out.append("object " + self.names[i] + " " + kqtc.driver._digest(objects[i]))
+            i = i + 1
+        }
+        var seen : map<string, bool> = {}
+        for var lib in links {
+            out.append("link " + lib)
+            var file : string = kqtc.driver._library_file(lib, dirs)
+            // A library that cannot be found cannot be followed; the build succeeded all the same.
+            if file != "" and not file.contains(" ") and not seen.contains(file) {
+                seen[file] = true
+                out.append("lib " + file + " " + kqtc.driver._file_digest(file))
+            }
+        }
+        io.file.write_bytes(kqtc.driver.join(dir, "manifest"), (out.join("\n") + "\n").encode_utf8())
+    }
+}
+
+/#
+Record in the cache directory `dir` the library `target` its objects were just
+linked into, with the sha-256 of the file: a build that finds the objects up to
+date and that file unchanged (`library_up_to_date`) does not link them again.
+#/
+export fn record_library(dir : string, target : string) {
+    io.file.write_bytes(kqtc.driver.join(dir, "library"), (target + "\n" + kqtc.driver._file_digest(target) + "\n").encode_utf8())
+}
+
+/#
+Whether `target` is the library recorded in the cache directory `dir`
+(`record_library`) and still has the bytes it was written with.
+#/
+export fn library_up_to_date(dir : string, target : string) -> bool {
+    var record : string = kqtc.driver.join(dir, "library")
+    if not fs.is_file(record) {
+        return false
+    }
+    var lines : array<string> = io.file.read_bytes(record).from_utf8().split("\n")
+    if lines.len() < 2 or lines[0] != target or lines[1] == "" {
+        return false
+    }
+    return kqtc.driver._file_digest(target) == lines[1]
+}

@@ -1,0 +1,884 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Semantic analysis of a parsed NXA program: every check that needs the whole
+file, before any code is generated.
+
+- exports and externals: an exported symbol must be defined here, an external
+  one must not be; external functions, data and labels join the program's
+  tables in declaration order (external labels as the last root items);
+- types: members are unique, parents are classes, actor classes only extend
+  actor classes, a `forward` type is defined, an in-place `ptr<T>` only types
+  a struct or class field or a method parameter;
+- data: an initial value suits the declared type and fits in it.
+
+The code is checked by the assembler itself (`kqtc.asm.assemble`).
+
+@since 1.0
+#/
+module kqtc.asm.analyzer
+
+import kqtc.diag.span
+import kqtc.diag.diagnostic
+import kqtc.diag.suggest
+import kqtc.format.natives
+import kqtc.asm.errors
+import kqtc.asm.lexer
+import kqtc.asm.ast
+
+/# VM type ids the analyzer reasons about. #/
+const T_INT32 : uint32 = 2
+const T_UINT64 : uint32 = 7
+const T_FLOAT32 : uint32 = 8
+const T_FLOAT64 : uint32 = 9
+const T_BOOL : uint32 = 10
+const T_CHAR : uint32 = 11
+const T_STRING : uint32 = 12
+const T_STR_VALUE : uint32 = 13
+const T_ADDRESS : uint32 = 15
+const T_WCHAR : uint32 = 16
+const T_NONE : uint32 = 255
+
+/# Readable name of a primitive VM type id. #/
+export fn type_name(t : uint32) -> string {
+    return match (t) {
+        0: "int8"
+        1: "int16"
+        2: "int32"
+        3: "int64"
+        4: "uint8"
+        5: "uint16"
+        6: "uint32"
+        7: "uint64"
+        8: "float32"
+        9: "float64"
+        10: "bool"
+        11: "char"
+        12: "string"
+        13: "string"
+        15: "ptr"
+        16: "wchar"
+        17: "actor"
+        18: "future"
+        _: "type {t}"
+    }
+}
+
+fn _is_int(t : uint32) -> bool {
+    return t <= kqtc.asm.analyzer.T_UINT64
+}
+
+fn _is_float(t : uint32) -> bool {
+    return t == kqtc.asm.analyzer.T_FLOAT32 or t == kqtc.asm.analyzer.T_FLOAT64
+}
+
+fn _is_signed(t : uint32) -> bool {
+    return t <= 3
+}
+
+/# Bit width of an integer type. #/
+fn _bits(t : uint32) -> int32 {
+    var b : int32 = 8
+    var k : uint32 = t % 4
+    var i : uint32 = 0
+    while i < k {
+        b *= 2
+        i = i + 1
+    }
+    return b
+}
+
+/# The largest magnitude an integer type takes, positive and negative. #/
+fn _max_positive(t : uint32) -> uint64 {
+    var bits : int32 = kqtc.asm.analyzer._bits(t)
+    if kqtc.asm.analyzer._is_signed(t) {
+        return (1 << cast<uint64>(bits - 1)) - 1
+    }
+    if bits == 64 {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    return (1 << cast<uint64>(bits)) - 1
+}
+
+fn _max_negative(t : uint32) -> uint64 {
+    if kqtc.asm.analyzer._is_signed(t) {
+        return 1 << cast<uint64>(kqtc.asm.analyzer._bits(t) - 1)
+    }
+    return 0
+}
+
+/# The range of an integer type, for messages. #/
+fn _range(t : uint32) -> string {
+    var low : string = "0"
+    if kqtc.asm.analyzer._is_signed(t) {
+        low = "-" + cast<string>(kqtc.asm.analyzer._max_negative(t))
+    }
+    return low + " to " + cast<string>(kqtc.asm.analyzer._max_positive(t))
+}
+
+/# The literal as written (sign included), for messages. #/
+fn _literal(op : kqtc.asm.ast.Operand) -> string {
+    if op.negative {
+        return "-" + cast<string>(op.magnitude)
+    }
+    return cast<string>(op.magnitude)
+}
+
+/# What a resolved name refers to. #/
+class Resolved {
+    var kind : enum kqtc.asm.ast.OperandKind
+    var ref : int32
+
+    fn init(kind : enum kqtc.asm.ast.OperandKind, ref : int32) var {
+        self.kind = kind
+        self.ref = ref
+    }
+}
+
+export class Analyzer {
+    var tree : kqtc.asm.ast.Program
+    var _bag : kqtc.diag.diagnostic.DiagnosticBag
+
+    fn init(tree : kqtc.asm.ast.Program, bag : kqtc.diag.diagnostic.DiagnosticBag) var {
+        self.tree = tree
+        self._bag = bag
+    }
+
+    fn _error(code : string, t : kqtc.asm.lexer.Token, message : string) var -> kqtc.diag.diagnostic.Diagnostic {
+        return kqtc.diag.diagnostic.report(self._bag, code, t.span(self.tree.file), message)
+    }
+
+    /# The checks of the declarations -- exports, externals, types, data (`kqtc.asm.assemble` checks the code). #/
+    fn analyze_declarations() var {
+        self._exports()
+        self._externs()
+        self._types()
+        self._data()
+        self._global_marks()
+        self._written()
+    }
+
+    /# Each `T written "…"` names a type the `.type` section declares (not an alias, a primitive or a forward
+       declaration alone), once, with a text of 1 to 1024 bytes and no control character. #/
+    fn _written() var {
+        var seen : map<string, string> = {}
+        for var w in self.tree.written {
+            var ok : bool = self.tree.type_names.contains(w.type_name)
+            if ok {
+                var t : kqtc.asm.ast.TypeDef = self.tree.types[self.tree.type_names[w.type_name]]
+                var k : enum kqtc.asm.ast.TypeKind = t.kind
+                ok = (k == kqtc.asm.ast.TypeKind.STRUCT or k == kqtc.asm.ast.TypeKind.CLASS or k == kqtc.asm.ast.TypeKind.ENUM or k == kqtc.asm.ast.TypeKind.VARIANT) and not (t.forward and not t.defined) and not t.inline
+            }
+            if not ok {
+                _ = self._error(kqtc.asm.errors.WRITTEN_UNDECLARED, w.tok, "`" + w.type_name + "` has no declaration of its own in this `.type`")
+                continue
+            }
+            if w.type_name in seen {
+                _ = self._error(kqtc.asm.errors.WRITTEN_TWICE, w.tok, "`" + w.type_name + "` already has the written name \"" + seen[w.type_name] + "\"")
+                continue
+            }
+            if not kqtc.asm.analyzer._written_text_ok(w.text) {
+                _ = self._error(kqtc.asm.errors.WRITTEN_BAD_TEXT, w.text_tok, "the written name of `" + w.type_name + "` is empty, longer than 1024 bytes or holds a control character")
+                continue
+            }
+            seen[w.type_name] = w.text
+        }
+    }
+
+    // ----- exports and externals -----
+
+    /# Each `.constant` and `.frozen` names a global the file defines; the flags of each global. #/
+    fn _global_marks() var {
+        for var g in self.tree.global_marks {
+            if not self.tree.globals.contains(g.name) or self.tree.extern_names.contains(g.name) {
+                _ = self._error(kqtc.asm.errors.BAD_GLOBAL_MARK, g.tok, "`" + g.name + "` is not a global of this file: `.constant` and `.frozen` mark a global of `.data` or `.bss`")
+                continue
+            }
+            var flags : uint8 = 0
+            if self.tree.global_flags.contains(g.name) {
+                flags = self.tree.global_flags[g.name]
+            }
+            self.tree.global_flags[g.name] = flags | g.flag
+        }
+    }
+
+    fn _exports() var {
+        var i : int32 = 0
+        while i < self.tree.exports.len() {
+            var e : kqtc.asm.ast.Export = self.tree.exports[i]
+            i = i + 1
+            if e.fingerprint.len() > 0 {
+                self.tree.export_fingerprints[e.name] = e.fingerprint
+                var at : int32 = e.name.find("@")
+                var of_exported_class : bool = at > 0 and self.tree.exported.contains(e.name.substring(0, at))
+                if self.tree.exported.contains(e.name) or of_exported_class {
+                    continue                     // the fingerprint of an offer already made
+                }
+                if not self._exportable(e.name) {
+                    self.tree.constant_offers.append(e.name)   // a constant: no symbol of the file
+                    continue
+                }
+            }
+            if self.tree.exported.contains(e.name) {
+                var again_required : bool = false
+                var j : int32 = 0
+                while j < self.tree.required_order.len() {
+                    if self.tree.required_order[j] == e.name {
+                        again_required = true
+                    }
+                    j = j + 1
+                }
+                if e.is_required and not again_required {
+                    self.tree.required_order.append(e.name)
+                } else {
+                    _ = self._error(kqtc.asm.errors.BAD_EXPORT, e.tok, "`" + e.name + "` is already exported")
+                }
+                continue
+            }
+            // a type `.extern` may be exported again (a library re-exports the types of `base`
+            // its classes are bound to, `#extern(type=…, key=…)`); a function, a datum or
+            // a label may not
+            var extern_type : bool = self.tree.type_names.contains(e.name) and self.tree.types[self.tree.type_names[e.name]].kind == kqtc.asm.ast.TypeKind.EXTERN
+            if self.tree.extern_names.contains(e.name) and not extern_type {
+                _ = self._error(kqtc.asm.errors.BAD_EXPORT, e.tok, "`" + e.name + "` is declared `.extern`: only a symbol defined in this file, or an `.extern` type, can be exported")
+                continue
+            }
+            if not self._exportable(e.name) {
+                var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.BAD_EXPORT, e.tok, "cannot export `" + e.name + "`: no global, function, root label or type has that name")
+                if self._is_inner_label(e.name) {
+                    d.set_suggestion("a label inside a `.fn` cannot be exported; export the function instead")
+                }
+                continue
+            }
+            self.tree.exported[e.name] = true
+            self.tree.export_order.append(e.name)
+            if e.is_required {
+                self.tree.required_order.append(e.name)
+            }
+            self._mark_exported(e.name)
+        }
+    }
+
+    fn _exportable(name : string) -> bool {
+        if self.tree.globals.contains(name) or self.tree.function_names.contains(name) or self.tree.type_names.contains(name) {
+            return true
+        }
+        var root : kqtc.asm.ast.Scope = self.tree.scopes[0]
+        return root.labels.contains(name)
+    }
+
+    fn _is_inner_label(name : string) -> bool {
+        var i : int32 = 0
+        while i < self.tree.labels.len() {
+            if self.tree.labels[i].name == name and self.tree.labels[i].scope != 0 {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    fn _mark_exported(name : string) var {
+        if self.tree.globals.contains(name) {
+            var d : kqtc.asm.ast.DataDecl = self.tree.data[self.tree.globals[name]]
+            d.exported = true
+        } else if self.tree.function_names.contains(name) {
+            var f : kqtc.asm.ast.Function = self.tree.functions[self.tree.function_names[name]]
+            f.exported = true
+        } else if self.tree.type_names.contains(name) {
+            var t : kqtc.asm.ast.TypeDef = self.tree.types[self.tree.type_names[name]]
+            t.exported = true
+        } else {
+            var root : kqtc.asm.ast.Scope = self.tree.scopes[0]
+            var l : kqtc.asm.ast.Label = self.tree.labels[root.labels[name]]
+            l.exported = true
+        }
+    }
+
+    /# External functions, data and labels join the tables, in declaration order. #/
+    fn _externs() var {
+        var i : int32 = 0
+        while i < self.tree.externs.len() {
+            var x : kqtc.asm.ast.Extern = self.tree.externs[i]
+            i = i + 1
+            match (x.kind) {
+                kqtc.asm.ast.ExternKind.FUNCTION: {
+                    if x.native and kqtc.format.natives.native_id(x.name) < 0 {
+                        _ = self._error(kqtc.asm.errors.UNKNOWN_NATIVE, x.tok, "no native function is named `" + x.name + "`")
+                    }
+                    var f : kqtc.asm.ast.Function = kqtc.asm.ast.Function(x.name, x.tok)
+                    f.extern = true
+                    f.native = x.native
+                    var fidx : int32 = self.tree.add_function(f)
+                    self.tree.function_names[x.name] = fidx
+                    self.tree.function_order.append(fidx)
+                }
+                kqtc.asm.ast.ExternKind.DATA: {
+                    var d : kqtc.asm.ast.DataDecl = kqtc.asm.ast.DataDecl(x.name, -1, x.tok)
+                    d.in_bss = true
+                    d.extern = true
+                    var didx : int32 = self.tree.add_data(d)
+                    self.tree.globals[x.name] = didx
+                    self.tree.bss_order.append(didx)
+                }
+                kqtc.asm.ast.ExternKind.LABEL: {
+                    var l : kqtc.asm.ast.Label = kqtc.asm.ast.Label(x.name, x.tok, x.tok, 0)
+                    l.extern = true
+                    var lidx : int32 = self.tree.add_label(l)
+                    var root : kqtc.asm.ast.Scope = self.tree.scopes[0]
+                    root.labels[x.name] = lidx
+                    self.tree.add_item(0, kqtc.asm.ast.ItemKind.LABEL, lidx)
+                }
+                _: {
+                }
+            }
+        }
+    }
+
+    // ----- types -----
+
+    fn _types() var {
+        var i : int32 = 0
+        while i < self.tree.type_order.len() {
+            if self.tree.type_order[i] < 0 {
+                // where a `forward` declares its type
+                i = i + 1
+                continue
+            }
+            var t : kqtc.asm.ast.TypeDef = self.tree.types[self.tree.type_order[i]]
+            i = i + 1
+            if t.forward and not t.defined {
+                _ = self._error(kqtc.asm.errors.UNDEFINED_TYPE, t.tok, "`" + t.name + "` is declared `forward` but never defined")
+            }
+            match (t.kind) {
+                kqtc.asm.ast.TypeKind.STRUCT: {
+                    self._unique_fields(t, "struct")
+                    self._inline_members(t, true)
+                }
+                kqtc.asm.ast.TypeKind.CLASS: {
+                    self._unique_fields(t, "class")
+                    self._class(t)
+                }
+                kqtc.asm.ast.TypeKind.ENUM: self._enum(t)
+                kqtc.asm.ast.TypeKind.VARIANT: self._variant(t)
+                _: self._no_inline_in(t)
+            }
+        }
+    }
+
+    fn _unique_fields(t : kqtc.asm.ast.TypeDef, what : string) var {
+        var seen : map<string, bool> = {}
+        var i : int32 = 0
+        while i < t.fields.len() {
+            var f : kqtc.asm.ast.Field = t.fields[i]
+            if f.name in seen {
+                _ = self._error(kqtc.asm.errors.DUPLICATE_MEMBER, f.tok, "duplicate field `" + f.name + "` in " + what + " `" + t.name + "`")
+            }
+            seen[f.name] = true
+            i = i + 1
+        }
+    }
+
+    /# Whether the type at `idx` is a `ptr<T>` written in place. #/
+    fn _inline_ptr(idx : int32) -> bool {
+        if idx < 0 {
+            return false
+        }
+        var t : kqtc.asm.ast.TypeDef = self.tree.types[idx]
+        return t.kind == kqtc.asm.ast.TypeKind.POINTER and t.inline
+    }
+
+    fn _inline_error(t : kqtc.asm.lexer.Token, where : string) var {
+        var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.BAD_TYPE_SPEC, t, "a `ptr<T>` written in place cannot type " + where)
+        d.set_suggestion("name the pointer type in a `.type` section (`PT : ptr<T>`) and use that name")
+    }
+
+    /# Struct fields may be in-place pointers; the target of such a pointer may not be one. #/
+    fn _inline_members(t : kqtc.asm.ast.TypeDef, fields_ok : bool) var {
+        var i : int32 = 0
+        while i < t.fields.len() {
+            var f : kqtc.asm.ast.Field = t.fields[i]
+            if self._inline_ptr(f.type_ref) {
+                var p : kqtc.asm.ast.TypeDef = self.tree.types[f.type_ref]
+                if self._inline_ptr(p.target) {
+                    self._inline_error(self.tree.types[p.target].tok, "the target of another in-place pointer")
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    /# Types other than structs and classes may not use in-place pointers. #/
+    fn _no_inline_in(t : kqtc.asm.ast.TypeDef) var {
+        if self._inline_ptr(t.target) {
+            self._inline_error(self.tree.types[t.target].tok, "the target of a type")
+        }
+        if self._inline_ptr(t.ret) {
+            self._inline_error(self.tree.types[t.ret].tok, "a return type")
+        }
+        var i : int32 = 0
+        while i < t.members.len() {
+            if self._inline_ptr(t.members[i]) {
+                self._inline_error(self.tree.types[t.members[i]].tok, "a tuple member or a parameter of a function type")
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < t.items.len() {
+            if self._inline_ptr(t.items[i].type_ref) {
+                self._inline_error(self.tree.types[t.items[i].type_ref].tok, "a variant item")
+            }
+            i = i + 1
+        }
+    }
+
+    fn _class(t : kqtc.asm.ast.TypeDef) var {
+        self._inline_members(t, true)
+        var seen : map<string, bool> = {}
+        var i : int32 = 0
+        while i < t.methods.len() {
+            var m : kqtc.asm.ast.Method = t.methods[i]
+            if m.name in seen {
+                _ = self._error(kqtc.asm.errors.DUPLICATE_MEMBER, m.tok, "duplicate method `" + m.name + "` in class `" + t.name + "`")
+            }
+            seen[m.name] = true
+            var ft : kqtc.asm.ast.TypeDef = self.tree.types[m.fn_type]
+            if self._inline_ptr(ft.ret) {
+                self._inline_error(self.tree.types[ft.ret].tok, "a return type")
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < t.parents.len() {
+            var p : kqtc.asm.ast.Parent = t.parents[i]
+            i = i + 1
+            if not self.tree.type_names.contains(p.name) {
+                _ = self._error(kqtc.asm.errors.BAD_INHERITANCE, p.tok, "unknown parent class `" + p.name + "`")
+                continue
+            }
+            var pt : kqtc.asm.ast.TypeDef = self.tree.types[self.tree.type_names[p.name]]
+            if pt.kind == kqtc.asm.ast.TypeKind.EXTERN {
+                continue
+            }
+            if pt.kind != kqtc.asm.ast.TypeKind.CLASS {
+                _ = self._error(kqtc.asm.errors.BAD_INHERITANCE, p.tok, "`" + p.name + "` is not a class: a class can only extend classes")
+                continue
+            }
+            if pt.name == t.name {
+                _ = self._error(kqtc.asm.errors.BAD_INHERITANCE, p.tok, "class `" + t.name + "` cannot extend itself")
+                continue
+            }
+            if t.is_actor and not pt.is_actor {
+                _ = self._error(kqtc.asm.errors.ACTOR_TYPE, p.tok, "actor class `" + t.name + "` may only extend another actor class; `" + p.name + "` is not declared `actor class`")
+            } else if not t.is_actor and pt.is_actor {
+                _ = self._error(kqtc.asm.errors.ACTOR_TYPE, p.tok, "class `" + t.name + "` cannot extend actor class `" + p.name + "`")
+            }
+        }
+    }
+
+    fn _enum(t : kqtc.asm.ast.TypeDef) var {
+        var names : map<string, bool> = {}
+        var values : map<string, bool> = {}
+        var i : int32 = 0
+        while i < t.values.len() {
+            var v : kqtc.asm.ast.EnumValue = t.values[i]
+            if v.name in names {
+                _ = self._error(kqtc.asm.errors.DUPLICATE_MEMBER, v.tok, "duplicate value name `" + v.name + "` in enum `" + t.name + "`")
+            }
+            names[v.name] = true
+            var key : string = cast<string>(v.value)
+            if key in values {
+                _ = self._error(kqtc.asm.errors.DUPLICATE_MEMBER, v.tok, "duplicate value {v.value} in enum `" + t.name + "`")
+            }
+            values[key] = true
+            if v.value > 0x7FFF_FFFF or v.value < -2_147_483_648 {
+                _ = self._error(kqtc.asm.errors.VALUE_RANGE, v.tok, "enum value {v.value} does not fit in int32")
+            }
+            i = i + 1
+        }
+    }
+
+    fn _variant(t : kqtc.asm.ast.TypeDef) var {
+        self._no_inline_in(t)
+        var tags : map<string, bool> = {}
+        var i : int32 = 0
+        while i < t.items.len() {
+            var it : kqtc.asm.ast.VariantItem = t.items[i]
+            var key : string = cast<string>(it.tag)
+            if key in tags {
+                _ = self._error(kqtc.asm.errors.DUPLICATE_MEMBER, it.tok, "duplicate tag {it.tag} in variant `" + t.name + "`")
+            }
+            tags[key] = true
+            if it.tag > 0xFFFF_FFFF {
+                _ = self._error(kqtc.asm.errors.VALUE_RANGE, it.tok, "variant tag {it.tag} does not fit in uint32")
+            }
+            i = i + 1
+        }
+    }
+
+    /#
+     The primitive a type stands for as a value — itself, the root of a
+     typedef chain, int32 for an enum, string for `string<N>` — or 255 when it
+     has no scalar value (struct, class, array, ...).
+    #/
+    fn _root(idx : int32) -> uint32 {
+        var i : int32 = idx
+        while i >= 0 {
+            var t : kqtc.asm.ast.TypeDef = self.tree.types[i]
+            if t.kind == kqtc.asm.ast.TypeKind.PRIMITIVE {
+                return t.prim
+            }
+            match (t.kind) {
+                kqtc.asm.ast.TypeKind.TYPEDEF: i = t.target
+                kqtc.asm.ast.TypeKind.ENUM: return kqtc.asm.analyzer.T_INT32
+                kqtc.asm.ast.TypeKind.STRING: return kqtc.asm.analyzer.T_STRING
+                _: return kqtc.asm.analyzer.T_NONE
+            }
+        }
+        return kqtc.asm.analyzer.T_NONE
+    }
+
+    // ----- data -----
+
+    fn _data() var {
+        var i : int32 = 0
+        while i < self.tree.data_order.len() {
+            var d : kqtc.asm.ast.DataDecl = self.tree.data[self.tree.data_order[i]]
+            self._data_value(d, i)
+            i = i + 1
+        }
+        i = 0
+        while i < self.tree.bss_order.len() {
+            var d : kqtc.asm.ast.DataDecl = self.tree.data[self.tree.bss_order[i]]
+            i = i + 1
+            if self._inline_ptr(d.type_ref) {
+                self._inline_error(self.tree.types[d.type_ref].tok, "a global")
+            }
+        }
+        var s : int32 = 1
+        while s < self.tree.scopes.len() {
+            var sc : kqtc.asm.ast.Scope = self.tree.scopes[s]
+            s = s + 1
+            var j : int32 = 0
+            while j < sc.param_order.len() {
+                var p : kqtc.asm.ast.DataDecl = self.tree.data[sc.param_order[j]]
+                if self._inline_ptr(p.type_ref) {
+                    self._inline_error(self.tree.types[p.type_ref].tok, "a parameter")
+                }
+                j = j + 1
+            }
+            j = 0
+            while j < sc.local_order.len() {
+                var l : kqtc.asm.ast.DataDecl = self.tree.data[sc.local_order[j]]
+                if self._inline_ptr(l.type_ref) {
+                    self._inline_error(self.tree.types[l.type_ref].tok, "a local")
+                }
+                j = j + 1
+            }
+            if sc.kind == kqtc.asm.ast.ScopeKind.FUNCTION {
+                var f : kqtc.asm.ast.Function = self.tree.functions[sc.function]
+                if self._inline_ptr(f.ret) {
+                    self._inline_error(self.tree.types[f.ret].tok, "a return type")
+                }
+            }
+        }
+    }
+
+    /#
+     A `.data` initial value against its declared type. The value is encoded as
+     the declared type: an integer literal for an integer or float type, a
+     float literal for a float type, `true`/`false` for bool, a character for
+     char/wchar, a string for a string type, `null` or the name of a global,
+     label or function for `ptr`.
+    #/
+    fn _data_value(var d : kqtc.asm.ast.DataDecl, position : int32) var {
+        var v : kqtc.asm.ast.Operand = d.value
+        var td : kqtc.asm.ast.TypeDef = self.tree.types[d.type_ref]
+        var root : uint32 = self._root(d.type_ref)
+        var declared : string = self._type_label(d.type_ref)
+        if self._inline_ptr(d.type_ref) {
+            self._inline_error(td.tok, "a global")
+            return
+        }
+        if v.kind == kqtc.asm.ast.OperandKind.NAME {
+            if td.kind != kqtc.asm.ast.TypeKind.PRIMITIVE or td.prim != kqtc.asm.analyzer.T_ADDRESS {
+                _ = self._error(kqtc.asm.errors.BAD_DATA, v.tok, "only a `ptr` global can be initialised with a name, and `" + d.name + "` is " + declared)
+                return
+            }
+            var r : Resolved = self._resolve(0, v.name)
+            if r.kind == kqtc.asm.ast.OperandKind.NAME {
+                self._unknown(0, v.tok, v.name)
+                return
+            }
+            if r.kind == kqtc.asm.ast.OperandKind.TYPE {
+                _ = self._error(kqtc.asm.errors.BAD_DATA, v.tok, "`" + v.name + "` is a type: a `ptr` global is initialised with `null` or the name of a global, a label or a function")
+                return
+            }
+            if r.kind == kqtc.asm.ast.OperandKind.DATA and self._later_data(r.ref, position) {
+                _ = self._error(kqtc.asm.errors.BAD_DATA, v.tok, "`" + v.name + "` is declared after `" + d.name + "` in `.data`: a `.data` global can only point to one declared before it (or to a `.bss` global)")
+                return
+            }
+            v.kind = r.kind
+            v.ref = r.ref
+            return
+        }
+        if root == kqtc.asm.analyzer.T_NONE {
+            _ = self._error(kqtc.asm.errors.BAD_DATA, d.tok, "`" + d.name + "` is " + declared + ", which has no literal value: declare it in `.bss`")
+            return
+        }
+        var ok : bool = false
+        var k : enum kqtc.asm.ast.ValueKind = v.value_kind
+        if kqtc.asm.analyzer._is_int(root) {
+            ok = k == kqtc.asm.ast.ValueKind.INT
+        } else if kqtc.asm.analyzer._is_float(root) {
+            ok = k == kqtc.asm.ast.ValueKind.INT or k == kqtc.asm.ast.ValueKind.FLOAT
+        } else if root == kqtc.asm.analyzer.T_BOOL {
+            ok = k == kqtc.asm.ast.ValueKind.BOOL
+        } else if root == kqtc.asm.analyzer.T_CHAR or root == kqtc.asm.analyzer.T_WCHAR {
+            ok = k == kqtc.asm.ast.ValueKind.CHAR
+        } else if root == kqtc.asm.analyzer.T_STRING {
+            ok = k == kqtc.asm.ast.ValueKind.STRING
+        } else if root == kqtc.asm.analyzer.T_ADDRESS {
+            ok = k == kqtc.asm.ast.ValueKind.NULL
+        }
+        if not ok {
+            _ = self._error(kqtc.asm.errors.VALUE_TYPE, v.tok, self._value_label(v) + " cannot initialise `" + d.name + "`, which is " + declared)
+            return
+        }
+        if kqtc.asm.analyzer._is_int(root) {
+            self._check_range(v, root)
+        } else if root == kqtc.asm.analyzer.T_CHAR and v.char_code > 0xFF {
+            _ = self._error(kqtc.asm.errors.VALUE_RANGE, v.tok, "character U+" + self._hex(v.char_code) + " does not fit in a `char` (one byte): declare `" + d.name + "` as `wchar`")
+        }
+    }
+
+    /# Whether the global `ref` is a `.data` global at `position` or after it. #/
+    fn _later_data(ref : int32, position : int32) -> bool {
+        var i : int32 = position
+        while i < self.tree.data_order.len() {
+            if self.tree.data_order[i] == ref {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    fn _hex(v : int32) -> string {
+        var digits : string = "0123456789ABCDEF"
+        var out : string = ""
+        var n : int32 = v
+        while n > 0 or out.len() < 4 {
+            out = digits.substring(n % 16, n % 16 + 1) + out
+            n /= 16
+        }
+        return out
+    }
+
+    /# How a type reads in a message: "an `int32`", "`Point`". #/
+    fn _type_label(idx : int32) -> string {
+        var t : kqtc.asm.ast.TypeDef = self.tree.types[idx]
+        if t.kind == kqtc.asm.ast.TypeKind.PRIMITIVE {
+            var n : string = kqtc.asm.analyzer.type_name(t.prim)
+            if n.substring(0, 1) == "i" or n.substring(0, 1) == "u" {
+                return "an `" + n + "`"
+            }
+            return "a `" + n + "`"
+        }
+        return "`" + t.name + "`"
+    }
+
+    fn _value_label(v : kqtc.asm.ast.Operand) -> string {
+        var k : enum kqtc.asm.ast.ValueKind = v.value_kind
+        if k == kqtc.asm.ast.ValueKind.INT {
+            return "the integer `" + kqtc.asm.analyzer._literal(v) + "`"
+        }
+        if k == kqtc.asm.ast.ValueKind.FLOAT {
+            return "the float `" + v.tok.text + "`"
+        }
+        if k == kqtc.asm.ast.ValueKind.BOOL {
+            return "`" + v.tok.text + "`"
+        }
+        if k == kqtc.asm.ast.ValueKind.STRING {
+            return "a string"
+        }
+        if k == kqtc.asm.ast.ValueKind.CHAR {
+            return "a character"
+        }
+        return "`null`"
+    }
+
+    fn _check_range(v : kqtc.asm.ast.Operand, t : uint32) var {
+        var fits : bool = v.magnitude <= kqtc.asm.analyzer._max_positive(t)
+        if v.negative {
+            fits = v.magnitude <= kqtc.asm.analyzer._max_negative(t)
+        }
+        if not fits {
+            _ = self._error(kqtc.asm.errors.VALUE_RANGE, v.tok, "value " + kqtc.asm.analyzer._literal(v) + " does not fit in " + kqtc.asm.analyzer.type_name(t) + " (" + kqtc.asm.analyzer._range(t) + ")")
+        }
+    }
+
+    // ----- name resolution -----
+
+    /#
+     What `name` means in scope `scope`: a parameter or local of the scope or
+     of the scopes it is nested in, up to its function, then a global; else a
+     label — the root's own at the root, a function's own in a function, a
+     block's own or any enclosing scope's in a block; else a function; else a
+     type. A NAME result means nothing matched.
+    #/
+    fn _resolve(scope : int32, name : string) -> Resolved {
+        var s : int32 = scope
+        while s > 0 {
+            var sc : kqtc.asm.ast.Scope = self.tree.scopes[s]
+            if sc.params.contains(name) {
+                return Resolved(kqtc.asm.ast.OperandKind.DATA, sc.params[name])
+            }
+            if sc.locals.contains(name) {
+                return Resolved(kqtc.asm.ast.OperandKind.DATA, sc.locals[name])
+            }
+            if sc.kind == kqtc.asm.ast.ScopeKind.FUNCTION {
+                break
+            }
+            s = sc.parent
+        }
+        if self.tree.globals.contains(name) {
+            return Resolved(kqtc.asm.ast.OperandKind.DATA, self.tree.globals[name])
+        }
+        var l : int32 = self._label(scope, name)
+        if l >= 0 {
+            return Resolved(kqtc.asm.ast.OperandKind.LABEL, l)
+        }
+        if self.tree.function_names.contains(name) {
+            return Resolved(kqtc.asm.ast.OperandKind.FUNCTION, self.tree.function_names[name])
+        }
+        if self.tree.type_names.contains(name) {
+            return Resolved(kqtc.asm.ast.OperandKind.TYPE, self.tree.type_names[name])
+        }
+        return Resolved(kqtc.asm.ast.OperandKind.NAME, -1)
+    }
+
+    fn _label(scope : int32, name : string) -> int32 {
+        var sc : kqtc.asm.ast.Scope = self.tree.scopes[scope]
+        if sc.labels.contains(name) {
+            return sc.labels[name]
+        }
+        if sc.kind != kqtc.asm.ast.ScopeKind.BLOCK {
+            return -1
+        }
+        var s : int32 = sc.parent
+        while s >= 0 {
+            var p : kqtc.asm.ast.Scope = self.tree.scopes[s]
+            if p.labels.contains(name) {
+                return p.labels[name]
+            }
+            s = p.parent
+        }
+        return -1
+    }
+
+    /# Add "did you mean" to `d` when a candidate is close to `name`. #/
+    fn _suggest(var d : kqtc.diag.diagnostic.Diagnostic, name : string, candidates : array<string>) {
+        var best : string = kqtc.diag.suggest.closest(name, candidates)
+        if best != "" {
+            d.set_suggestion("did you mean `" + best + "`?")
+        }
+    }
+
+    /# Whether `name` looks like a register (`r` then digits) that does not exist. #/
+    fn _register_like(name : string) -> bool {
+        var n : string = name.lower()
+        if n.len() < 2 or n.substring(0, 1) != "r" {
+            return false
+        }
+        var i : int32 = 1
+        while i < n.len() {
+            if not n[i].is_digit() {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    /# Report a name that resolves to nothing from `scope`. #/
+    fn _unknown(scope : int32, t : kqtc.asm.lexer.Token, name : string) var {
+        if self._register_like(name) {
+            _ = self._error(kqtc.asm.errors.UNKNOWN_REGISTER, t, "there is no register `" + name + "`: name a parameter or a local, or a temporary `r<k>` (r0 to r255)")
+            return
+        }
+        var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.UNDEFINED_SYMBOL, t, "unknown name `" + name + "`")
+        var hidden : int32 = self._hidden_label(name)
+        if hidden >= 0 {
+            d.add_note(self.tree.labels[hidden].name_tok.span(self.tree.file), "a label `" + name + "` is defined here, but it is not visible from this scope")
+            return
+        }
+        self._suggest(d, name, self._visible_names(scope))
+    }
+
+    /# Every name visible from `scope`, the nearest first (for suggestions). #/
+    fn _visible_names(scope : int32) -> array<string> {
+        var out : array<string> = []
+        var s : int32 = scope
+        while s > 0 {
+            var sc : kqtc.asm.ast.Scope = self.tree.scopes[s]
+            self._append_all(out, sc.params.keys())
+            self._append_all(out, sc.locals.keys())
+            if sc.kind == kqtc.asm.ast.ScopeKind.FUNCTION {
+                break
+            }
+            s = sc.parent
+        }
+        var sc0 : kqtc.asm.ast.Scope = self.tree.scopes[scope]
+        self._append_all(out, sc0.labels.keys())
+        if sc0.kind == kqtc.asm.ast.ScopeKind.BLOCK {
+            var p : int32 = sc0.parent
+            while p >= 0 {
+                var ps : kqtc.asm.ast.Scope = self.tree.scopes[p]
+                self._append_all(out, ps.labels.keys())
+                p = ps.parent
+            }
+        }
+        self._append_all(out, self.tree.globals.keys())
+        self._append_all(out, self.tree.function_names.keys())
+        self._append_all(out, self.tree.type_names.keys())
+        return out
+    }
+
+    fn _append_all(var out : array<string>, xs : array<string>) {
+        var i : int32 = 0
+        while i < xs.len() {
+            out.append(xs[i])
+            i = i + 1
+        }
+    }
+
+    /# Where a name is defined but not visible from `scope`, for the "unknown name" hint. #/
+    fn _hidden_label(name : string) -> int32 {
+        var i : int32 = 0
+        while i < self.tree.labels.len() {
+            if self.tree.labels[i].name == name {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    // ----- instructions -----
+
+}
+
+/# Whether `text` may be a written name: 1 to 1024 bytes, no control character. #/
+fn _written_text_ok(text : string) -> bool {
+    var bytes : array<uint8> = text.encode_utf8()
+    if bytes.len() == 0 or bytes.len() > 1024 {
+        return false
+    }
+    for var b in bytes {
+        if b < 0x20 or b == 0x7F {
+            return false
+        }
+    }
+    return true
+}

@@ -1,0 +1,687 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.asm.parser: the data, the text, functions, blocks and operands (a piece of `Parser`, `partial class`).
+module kqtc.asm.parser
+
+import convert
+import kqtc.diag.span
+import kqtc.diag.diagnostic
+import kqtc.diag.suggest
+import kqtc.asm.errors
+import kqtc.asm.lexer
+import kqtc.asm.ast
+
+partial class Parser {
+
+    // ----- .data / .bss -----
+
+    fn _parse_data_section() var {
+        self._advance()
+        self._end_section_header()
+        while true {
+            var t : kqtc.asm.lexer.Token = self._cur()
+            if t.kind == kqtc.asm.lexer.TokenKind.EOL {
+                self._advance()
+                continue
+            }
+            if t.kind == kqtc.asm.lexer.TokenKind.EOF or t.is_directive("text") or t.is_directive("bss") {
+                return
+            }
+            try {
+                if self._unknown_directive(t) {
+                    self._skip_line()
+                    continue
+                }
+                if t.kind == kqtc.asm.lexer.TokenKind.DIRECTIVE {
+                    self._fail(kqtc.asm.errors.MISPLACED_SECTION, "`." + t.text + "` cannot appear inside a `.data` section (it ends at `.text` or `.bss`)")
+                }
+                self._data_decl(false)
+            } catch (e : SyntaxBail) {
+                self._skip_line()
+            }
+        }
+    }
+
+    fn _parse_bss_section() var {
+        self._advance()
+        self._end_section_header()
+        while true {
+            var t : kqtc.asm.lexer.Token = self._cur()
+            if t.kind == kqtc.asm.lexer.TokenKind.EOL {
+                self._advance()
+                continue
+            }
+            if t.kind == kqtc.asm.lexer.TokenKind.EOF or t.is_directive("text") or t.is_directive("data") {
+                return
+            }
+            try {
+                if self._unknown_directive(t) {
+                    self._skip_line()
+                    continue
+                }
+                if t.kind == kqtc.asm.lexer.TokenKind.DIRECTIVE {
+                    self._fail(kqtc.asm.errors.MISPLACED_SECTION, "`." + t.text + "` cannot appear inside a `.bss` section (it ends at `.text` or `.data`)")
+                }
+                self._data_decl(true)
+            } catch (e : SyntaxBail) {
+                self._skip_line()
+            }
+        }
+    }
+
+    /# `name : type value` in `.data`, `name : type` in `.bss`. #/
+    fn _data_decl(bss : bool) var {
+        var name : kqtc.asm.lexer.Token = self._expect_ident("a data name")
+        _ = self._expect(kqtc.asm.lexer.TokenKind.COLON, "`:`")
+        var type_tok : kqtc.asm.lexer.Token = self._cur()
+        var type_ref : int32 = self._type_ref(false)
+        var td : kqtc.asm.ast.TypeDef = self.tree.types[type_ref]
+        if not bss and td.kind == kqtc.asm.ast.TypeKind.EXTERN {
+            self._fail_at(kqtc.asm.errors.BAD_DATA, type_tok, "`" + td.name + "` is an external type: a `.data` global cannot be initialised with it (declare it in `.bss`)")
+        }
+        var d : kqtc.asm.ast.DataDecl = kqtc.asm.ast.DataDecl(name.text, type_ref, name)
+        d.in_bss = bss
+        if not bss {
+            var vt : kqtc.asm.lexer.Token = self._cur()
+            if self._at_eol() {
+                self._fail(kqtc.asm.errors.BAD_DATA, "`" + name.text + "` needs an initial value (use `.bss` for data without one)")
+            }
+            if vt.kind == kqtc.asm.lexer.TokenKind.IDENT {
+                self._advance()
+                var v : kqtc.asm.ast.Operand = kqtc.asm.ast.Operand(kqtc.asm.ast.OperandKind.NAME, vt)
+                v.name = vt.text
+                d.value = v
+            } else {
+                d.value = self._immediate(255)
+            }
+            d.has_value = true
+        }
+        self._end_statement()
+        if self._name_taken(name.text) {
+            self._redefined(name.text, name)
+        }
+        var idx : int32 = self.tree.add_data(d)
+        self.tree.globals[name.text] = idx
+        if bss {
+            self.tree.bss_order.append(idx)
+        } else {
+            self.tree.data_order.append(idx)
+        }
+    }
+
+    // ----- .text -----
+
+    fn _parse_text_section() var {
+        self._advance()
+        self._end_section_header()
+        while true {
+            var t : kqtc.asm.lexer.Token = self._cur()
+            if t.kind == kqtc.asm.lexer.TokenKind.EOL {
+                self._advance()
+                continue
+            }
+            if t.kind == kqtc.asm.lexer.TokenKind.EOF or t.is_directive("data") or t.is_directive("bss") {
+                return
+            }
+            if self._unknown_directive(t) {
+                self._skip_line()
+                continue
+            }
+            if t.is_directive("local") {
+                _ = self._error(kqtc.asm.errors.MISPLACED_SECTION, t, "`.local` can only appear inside a `.fn`, before its `.text`")
+                self._skip_line()
+                self._skip_declarations()
+                continue
+            }
+            try {
+                if t.is_directive("fn") {
+                    self._function()
+                } else if t.is_directive("end") {
+                    self._fail(kqtc.asm.errors.ORPHAN_END, "`.end` without a `.fn` or `.block` to close")
+                } else if t.is_directive("block") {
+                    self._fail(kqtc.asm.errors.MISPLACED_SECTION, "`.block` can only appear inside a `.fn`")
+                } else if t.kind == kqtc.asm.lexer.TokenKind.DIRECTIVE {
+                    self._fail(kqtc.asm.errors.MISPLACED_SECTION, "`." + t.text + "` cannot appear inside a `.text` section (it ends at `.data` or `.bss`)")
+                } else {
+                    self._fail(kqtc.asm.errors.TOP_LEVEL_CODE, "a label or an instruction outside a `.fn`: `.text` holds only functions")
+                }
+            } catch (e : SyntaxBail) {
+                self._skip_line()
+            }
+        }
+    }
+
+    /# A label or an instruction in scope `scope`. #/
+    fn _statement(scope : int32) var {
+        var t : kqtc.asm.lexer.Token = self._cur()
+        if t.kind != kqtc.asm.lexer.TokenKind.IDENT {
+            self._fail(kqtc.asm.errors.UNEXPECTED_TOKEN, "expected a label or an instruction, found " + kqtc.asm.lexer.describe(t))
+        }
+        if self._peek().kind == kqtc.asm.lexer.TokenKind.COLON {
+            self._advance()
+            self._advance()
+            var at : kqtc.asm.lexer.Token = self._cur()
+            self._end_statement()
+            self._add_label(scope, t, at)
+            return
+        }
+        self._advance()
+        var ins : kqtc.asm.ast.Instruction = kqtc.asm.ast.Instruction(t.text, t)
+        if not self._at_eol() {
+            while true {
+                ins.operands.append(self._operand())
+                if self._at(kqtc.asm.lexer.TokenKind.COMMA) {
+                    self._advance()
+                    continue
+                }
+                // `try h1, C1 | h2, C2`: the handlers of one region (a `try` with several catches)
+                if self._at(kqtc.asm.lexer.TokenKind.PIPE) {
+                    if t.text != "try" {
+                        self._fail(kqtc.asm.errors.EXPECTED_TOKEN, "`|` separates the handlers of a `try`, not the operands of `" + t.text + "`")
+                    }
+                    self._advance()
+                    ins.groups.append(ins.operands.len())
+                    continue
+                }
+                break
+            }
+        }
+        self._end_statement()
+        var idx : int32 = self.tree.add_instruction(ins)
+        self.tree.add_item(scope, kqtc.asm.ast.ItemKind.INSTRUCTION, idx)
+    }
+
+    /# Whether `name` is a label visible from `scope` (its own, then its enclosing scopes). #/
+    fn _label_in_chain(scope : int32, name : string) -> int32 {
+        var s : int32 = scope
+        while s >= 0 {
+            var sc : kqtc.asm.ast.Scope = self.tree.scopes[s]
+            if sc.labels.contains(name) {
+                return sc.labels[name]
+            }
+            s = sc.parent
+        }
+        return -1
+    }
+
+    fn _add_label(scope : int32, name : kqtc.asm.lexer.Token, at : kqtc.asm.lexer.Token) var {
+        var clash : int32 = self._label_in_chain(scope, name.text)
+        var taken : bool = clash >= 0 or self._scope_has_name(scope, name.text) or self._name_taken(name.text)
+        if taken {
+            var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.REDEFINED, name, "`" + name.text + "` is already defined")
+            if clash >= 0 {
+                d.add_note(self._span(self.tree.labels[clash].name_tok), "first defined here")
+            }
+        }
+        var idx : int32 = self.tree.add_label(kqtc.asm.ast.Label(name.text, name, at, scope))
+        var sc : kqtc.asm.ast.Scope = self.tree.scopes[scope]
+        sc.labels[name.text] = idx
+        self.tree.add_item(scope, kqtc.asm.ast.ItemKind.LABEL, idx)
+    }
+
+    /# The parameter or local named `name` in `scope` or the scopes it is nested in, or -1. #/
+    fn _scope_data(scope : int32, name : string) -> int32 {
+        var s : int32 = scope
+        while s > 0 {
+            var sc : kqtc.asm.ast.Scope = self.tree.scopes[s]
+            if sc.params.contains(name) {
+                return sc.params[name]
+            }
+            if sc.locals.contains(name) {
+                return sc.locals[name]
+            }
+            s = sc.parent
+        }
+        return -1
+    }
+
+    /# Whether a parameter or local of `scope` or of an enclosing function scope is named `name`. #/
+    fn _scope_has_name(scope : int32, name : string) -> bool {
+        var s : int32 = scope
+        while s > 0 {
+            var sc : kqtc.asm.ast.Scope = self.tree.scopes[s]
+            if sc.params.contains(name) or sc.locals.contains(name) {
+                return true
+            }
+            s = sc.parent
+        }
+        return false
+    }
+
+    // ----- functions and blocks -----
+
+    fn _function() var {
+        var fn_tok : kqtc.asm.lexer.Token = self._cur()
+        self._advance()
+        var name : kqtc.asm.lexer.Token = self._expect_ident("a function name")
+        var fname : string = name.text
+        var class_name : string = ""
+        if self._at(kqtc.asm.lexer.TokenKind.AT) {
+            self._advance()
+            var m : kqtc.asm.lexer.Token = self._expect_ident("a method name after `@`")
+            class_name = name.text
+            fname = name.text + "@" + m.text
+        }
+        var f : kqtc.asm.ast.Function = kqtc.asm.ast.Function(fname, name)
+        f.class_name = class_name
+        var sc : kqtc.asm.ast.Scope = kqtc.asm.ast.Scope(kqtc.asm.ast.ScopeKind.FUNCTION, fname, 0)
+        var scope : int32 = self.tree.add_scope(sc)
+        var has_params : bool = true
+        if not self._at(kqtc.asm.lexer.TokenKind.LPAREN) {
+            // Carry on without parameters, so the body is still read as this function's.
+            _ = self._error(kqtc.asm.errors.EXPECTED_TOKEN, self._cur(), "expected `(` and the parameters, found " + kqtc.asm.lexer.describe(self._cur()))
+            has_params = false
+        } else {
+            self._advance()
+        }
+        if has_params and not self._at(kqtc.asm.lexer.TokenKind.RPAREN) {
+            while true {
+                var pname : kqtc.asm.lexer.Token = self._expect_ident("a parameter name")
+                _ = self._expect(kqtc.asm.lexer.TokenKind.COLON, "`:`")
+                var ptype : int32 = self._type_ref(false)
+                _ = self._add_local(scope, pname, ptype, true)
+                if self._at(kqtc.asm.lexer.TokenKind.COMMA) {
+                    self._advance()
+                    continue
+                }
+                break
+            }
+        }
+        if has_params {
+            _ = self._expect(kqtc.asm.lexer.TokenKind.RPAREN, "`,` or `)`")
+        }
+        if self._at(kqtc.asm.lexer.TokenKind.ARROW) {
+            self._advance()
+            f.ret = self._type_ref(false)
+        }
+        if self._cur().kind == kqtc.asm.lexer.TokenKind.IDENT and self._cur().text == "handles" {
+            // `handles I.s, …`: the signals the method receives (`handles` is a name elsewhere)
+            self._advance()
+            while true {
+                var sig : kqtc.asm.lexer.Token = self._cur()
+                if sig.kind != kqtc.asm.lexer.TokenKind.IDENT or sig.text.find(".") <= 0 {
+                    self._fail(kqtc.asm.errors.BAD_OPERAND, "expected a signal `Type.signal` after `handles`, found " + kqtc.asm.lexer.describe(sig))
+                }
+                self._advance()
+                f.handles.append(sig)
+                if self._at(kqtc.asm.lexer.TokenKind.COMMA) {
+                    self._advance()
+                    continue
+                }
+                break
+            }
+        }
+        self._end_statement()
+        var fidx : int32 = self.tree.add_function(f)
+        sc.function = fidx
+        f.scope = scope
+        self._body_header(scope, fn_tok, ".fn")
+        self._body(scope, fn_tok, ".fn")
+        if self._name_taken(fname) {
+            self._redefined(fname, name)
+        }
+        self.tree.function_names[fname] = fidx
+        self.tree.function_order.append(fidx)
+        self.tree.add_item(0, kqtc.asm.ast.ItemKind.FUNCTION, fidx)
+    }
+
+    /# `.local` declarations then `.text`, after a `.fn` or `.block` line. #/
+    fn _body_header(scope : int32, open : kqtc.asm.lexer.Token, what : string) var {
+        self._skip_eols()
+        if self._cur().is_directive("local") {
+            self._advance()
+            self._end_statement()
+            while true {
+                self._skip_eols()
+                var t : kqtc.asm.lexer.Token = self._cur()
+                if t.kind != kqtc.asm.lexer.TokenKind.IDENT {
+                    break
+                }
+                try {
+                    var lname : kqtc.asm.lexer.Token = self._expect_ident("a local name")
+                    _ = self._expect(kqtc.asm.lexer.TokenKind.COLON, "`:`")
+                    var ltype : int32 = self._type_ref(false)
+                    // `at r<k>`: the local's slot, as the compiler placed it
+                    var at_slot : int32 = -1
+                    if self._cur().kind == kqtc.asm.lexer.TokenKind.IDENT and self._cur().text == "at" {
+                        self._advance()
+                        var st : kqtc.asm.lexer.Token = self._cur()
+                        at_slot = st.kind == kqtc.asm.lexer.TokenKind.IDENT ? self._reg(st.text) : -1
+                        if at_slot < 0 {
+                            self._fail(kqtc.asm.errors.BAD_OPERAND, "expected a slot `r<k>` after `at`, found " + kqtc.asm.lexer.describe(st))
+                        }
+                        self._advance()
+                    }
+                    self._end_statement()
+                    var idx : int32 = self._add_local(scope, lname, ltype, false)
+                    self.tree.data[idx].at_slot = at_slot
+                } catch (e : SyntaxBail) {
+                    self._skip_line()
+                }
+            }
+        }
+        if self._cur().is_directive("frame") {
+            // `.frame N`: a function's declared frame size
+            var ft : kqtc.asm.lexer.Token = self._cur()
+            self._advance()
+            var n : int64 = self._expect_int("the frame size after `.frame`")
+            self._end_statement()
+            self._skip_eols()
+            if what != ".fn" {
+                _ = self._error(kqtc.asm.errors.MISPLACED_SECTION, ft, "`.frame` belongs to a `.fn`")
+            } else if n < 1 or n > 256 {
+                _ = self._error(kqtc.asm.errors.VALUE_RANGE, ft, "`.frame` takes 1 to 256 slots")
+            } else {
+                self.tree.functions[self.tree.scopes[scope].function].frame = cast<int32>(n)
+            }
+        }
+        if not self._cur().is_directive("text") {
+            var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.MISSING_TEXT, self._cur(), "expected `.text` to start the body of the `" + what + "`, found " + kqtc.asm.lexer.describe(self._cur()))
+            d.add_note(self._span(open), "`" + what + "` opened here")
+            return
+        }
+        self._advance()
+        self._end_statement()
+    }
+
+    fn _add_local(scope : int32, name : kqtc.asm.lexer.Token, type_ref : int32, is_param : bool) var -> int32 {
+        var sc : kqtc.asm.ast.Scope = self.tree.scopes[scope]
+        var earlier : int32 = self._scope_data(scope, name.text)
+        if earlier >= 0 {
+            var e : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.REDEFINED, name, "`" + name.text + "` is already defined")
+            e.add_note(self._span(self.tree.data[earlier].tok), "first defined here")
+        }
+        var d : kqtc.asm.ast.DataDecl = kqtc.asm.ast.DataDecl(name.text, type_ref, name)
+        d.scope = scope
+        d.is_param = is_param
+        var idx : int32 = self.tree.add_data(d)
+        if is_param {
+            sc.params[name.text] = idx
+            sc.param_order.append(idx)
+        } else {
+            sc.locals[name.text] = idx
+            sc.local_order.append(idx)
+        }
+        return idx
+    }
+
+    /# Statements and nested blocks up to the `.end` that closes `open`. #/
+    fn _body(scope : int32, open : kqtc.asm.lexer.Token, what : string) var {
+        while true {
+            var t : kqtc.asm.lexer.Token = self._cur()
+            if t.kind == kqtc.asm.lexer.TokenKind.EOL {
+                self._advance()
+                continue
+            }
+            if t.kind == kqtc.asm.lexer.TokenKind.EOF or t.is_directive("data") or t.is_directive("bss") or t.is_directive("fn") {
+                var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.MISSING_END, open, "`" + what + "` without a matching `.end`")
+                if t.kind != kqtc.asm.lexer.TokenKind.EOF {
+                    d.add_note(self._span(t), "the body is still open here")
+                }
+                return
+            }
+            if t.is_directive("end") {
+                self._advance()
+                try {
+                    self._end_statement()
+                } catch (e : SyntaxBail) {
+                    self._skip_line()
+                }
+                return
+            }
+            if self._unknown_directive(t) {
+                self._skip_line()
+                continue
+            }
+            if t.is_directive("local") {
+                _ = self._error(kqtc.asm.errors.MISPLACED_SECTION, t, "`.local` must come before the `.text` of the `" + what + "`")
+                self._skip_line()
+                self._skip_declarations()
+                continue
+            }
+            try {
+                if t.is_directive("block") {
+                    self._block(scope)
+                } else if t.kind == kqtc.asm.lexer.TokenKind.DIRECTIVE {
+                    self._fail(kqtc.asm.errors.MISPLACED_SECTION, "`." + t.text + "` cannot appear inside the body of a `" + what + "`")
+                } else {
+                    self._statement(scope)
+                }
+            } catch (e : SyntaxBail) {
+                self._skip_line()
+            }
+        }
+    }
+
+    fn _block(parent : int32) var {
+        var open : kqtc.asm.lexer.Token = self._cur()
+        self._advance()
+        var name : kqtc.asm.lexer.Token = self._expect_ident("a block name")
+        self._end_statement()
+        self._skip_eols()
+        var at : kqtc.asm.lexer.Token = self._cur()
+        var sc : kqtc.asm.ast.Scope = kqtc.asm.ast.Scope(kqtc.asm.ast.ScopeKind.BLOCK, name.text, parent)
+        var scope : int32 = self.tree.add_scope(sc)
+        var bidx : int32 = self.tree.add_block(kqtc.asm.ast.Block(name.text, name, at, scope))
+        sc.block = bidx
+        self._body_header(scope, open, ".block")
+        self._body(scope, open, ".block")
+        self.tree.add_item(parent, kqtc.asm.ast.ItemKind.BLOCK, bidx)
+    }
+
+    // ----- operands -----
+
+    fn _operand() var -> kqtc.asm.ast.Operand {
+        var t : kqtc.asm.lexer.Token = self._cur()
+        if t.kind == kqtc.asm.lexer.TokenKind.IDENT {
+            self._advance()
+            var r : int32 = self._reg(t.text)
+            if r >= 0 {
+                var op : kqtc.asm.ast.Operand = kqtc.asm.ast.Operand(kqtc.asm.ast.OperandKind.REG, t)
+                op.reg = r
+                return op
+            }
+            var n : kqtc.asm.ast.Operand = kqtc.asm.ast.Operand(kqtc.asm.ast.OperandKind.NAME, t)
+            n.name = t.text
+            if self._at(kqtc.asm.lexer.TokenKind.AT) {
+                self._advance()
+                var m : kqtc.asm.lexer.Token = self._expect_ident("a method name after `@`")
+                n.name = t.text + "@" + m.text
+            }
+            return n
+        }
+        if self._is_primitive_tok(t) {
+            self._advance()
+            var op : kqtc.asm.ast.Operand = kqtc.asm.ast.Operand(kqtc.asm.ast.OperandKind.TYPE, t)
+            op.ref = self._primitive(t)
+            return op
+        }
+        var explicit : uint32 = 255
+        self._modifier_ref = -1
+        if t.kind == kqtc.asm.lexer.TokenKind.LPAREN {
+            explicit = self._modifier()
+        }
+        if self._at(kqtc.asm.lexer.TokenKind.LBRACKET) {
+            var ref : int32 = self._modifier_ref
+            var mem : kqtc.asm.ast.Operand = self._memory(explicit)
+            mem.mem_type_ref = ref
+            return mem
+        }
+        if self._cur().kind == kqtc.asm.lexer.TokenKind.IDENT and (explicit != 255 or self._modifier_ref >= 0) {
+            // `(T) r3`, `(T) x`: a slot retyped from here on (the NXA guide, doc/asm/guide/)
+            var st : kqtc.asm.lexer.Token = self._cur()
+            self._advance()
+            var sr : int32 = self._reg(st.text)
+            var sop : kqtc.asm.ast.Operand = kqtc.asm.ast.Operand(kqtc.asm.ast.OperandKind.NAME, st)
+            if sr >= 0 {
+                sop = kqtc.asm.ast.Operand(kqtc.asm.ast.OperandKind.REG, st)
+                sop.reg = sr
+            } else {
+                sop.name = st.text
+            }
+            sop.mem_type = explicit
+            sop.mem_type_ref = self._modifier_ref
+            return sop
+        }
+        if self._modifier_ref >= 0 {
+            self._fail(kqtc.asm.errors.BAD_MODIFIER, "a type declared in `.type` can only modify a memory operand")
+        }
+        return self._immediate(explicit)
+    }
+
+    /#
+     `( type )`: the type an operand is encoded as -- a primitive, or, before a
+     memory operand, a type declared in `.type` (a composite copied slot to
+     slot), left in `_modifier_ref` with 255 returned.
+    #/
+    fn _modifier() var -> uint32 {
+        self._advance()
+        var t : kqtc.asm.lexer.Token = self._cur()
+        if t.kind == kqtc.asm.lexer.TokenKind.IDENT and self.tree.type_names.contains(t.text) {
+            self._advance()
+            _ = self._expect(kqtc.asm.lexer.TokenKind.RPAREN, "`)`")
+            self._modifier_ref = self.tree.type_names[t.text]
+            return 255
+        }
+        if not self._is_primitive_tok(t) {
+            self._fail(kqtc.asm.errors.BAD_MODIFIER, "expected a primitive type or a type declared in `.type` in the operand modifier, found " + kqtc.asm.lexer.describe(t))
+        }
+        self._advance()
+        _ = self._expect(kqtc.asm.lexer.TokenKind.RPAREN, "`)`")
+        return cast<uint32>(kqtc.asm.parser.primitive_id(t.text))
+    }
+
+    /# `[ part ( (+|-) part )* ]`: a base register, a data name, integer displacements. #/
+    fn _memory(explicit : uint32) var -> kqtc.asm.ast.Operand {
+        var open : kqtc.asm.lexer.Token = self._cur()
+        self._advance()
+        var op : kqtc.asm.ast.Operand = kqtc.asm.ast.Operand(kqtc.asm.ast.OperandKind.MEM, open)
+        op.mem_type = explicit
+        var first : bool = true
+        while true {
+            var negative : bool = false
+            if self._at(kqtc.asm.lexer.TokenKind.PLUS) {
+                self._advance()
+            } else if self._at(kqtc.asm.lexer.TokenKind.MINUS) {
+                negative = true
+                self._advance()
+            } else if not first {
+                break
+            }
+            var p : kqtc.asm.lexer.Token = self._cur()
+            match (p.kind) {
+                kqtc.asm.lexer.TokenKind.IDENT: {
+                    if negative {
+                        self._fail(kqtc.asm.errors.BAD_MEMORY_OPERAND, "only an integer displacement can be subtracted in a memory operand")
+                    }
+                    self._advance()
+                    var r : int32 = self._reg(p.text)
+                    if r >= 0 {
+                        var part : kqtc.asm.ast.Operand = kqtc.asm.ast.Operand(kqtc.asm.ast.OperandKind.REG, p)
+                        part.reg = r
+                        op.parts.append(part)
+                    } else {
+                        var part : kqtc.asm.ast.Operand = kqtc.asm.ast.Operand(kqtc.asm.ast.OperandKind.NAME, p)
+                        part.name = p.text
+                        op.parts.append(part)
+                    }
+                }
+                kqtc.asm.lexer.TokenKind.INT: {
+                    self._advance()
+                    var part : kqtc.asm.ast.Operand = kqtc.asm.ast.Operand(kqtc.asm.ast.OperandKind.IMM, p)
+                    part.imm_type = 2
+                    part.value_kind = kqtc.asm.ast.ValueKind.INT
+                    part.magnitude = self._magnitude(p)
+                    part.negative = negative
+                    op.parts.append(part)
+                }
+                _: self._fail(kqtc.asm.errors.BAD_MEMORY_OPERAND, "expected a register, a data name or an integer in the memory operand, found " + kqtc.asm.lexer.describe(p))
+            }
+            first = false
+        }
+        if not self._at(kqtc.asm.lexer.TokenKind.RBRACKET) {
+            var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.BAD_MEMORY_OPERAND, self._cur(), "expected `+`, `-` or `]` in the memory operand, found " + kqtc.asm.lexer.describe(self._cur()))
+            d.add_note(self._span(open), "`[` opened here")
+            throw SyntaxBail()
+        }
+        self._advance()
+        return op
+    }
+
+    fn _magnitude(t : kqtc.asm.lexer.Token) -> uint64 {
+        return t.text.parse_uint64()
+    }
+
+    /#
+     `[+|-] literal`, encoded as `explicit` (255 when there is no modifier: the
+     literal's own type — int32, uint32, float32, float64, string, char, wchar,
+     bool, or an address for `null`). A sign applies to a number only.
+    #/
+    fn _immediate(explicit : uint32) var -> kqtc.asm.ast.Operand {
+        var negative : bool = false
+        var has_sign : bool = false
+        var sign_tok : kqtc.asm.lexer.Token = self._cur()
+        if self._at(kqtc.asm.lexer.TokenKind.PLUS) {
+            has_sign = true
+            self._advance()
+        } else if self._at(kqtc.asm.lexer.TokenKind.MINUS) {
+            has_sign = true
+            negative = true
+            self._advance()
+        }
+        var t : kqtc.asm.lexer.Token = self._cur()
+        var op : kqtc.asm.ast.Operand = kqtc.asm.ast.Operand(kqtc.asm.ast.OperandKind.IMM, t)
+        var k : enum kqtc.asm.lexer.TokenKind = t.kind
+        var own : uint32 = 255
+        if k == kqtc.asm.lexer.TokenKind.INT or k == kqtc.asm.lexer.TokenKind.UINT {
+            op.value_kind = kqtc.asm.ast.ValueKind.INT
+            op.magnitude = t.text.parse_uint64()
+            op.negative = negative
+            own = 2
+            if k == kqtc.asm.lexer.TokenKind.UINT {
+                own = 6
+            }
+        } else if k == kqtc.asm.lexer.TokenKind.FLOAT32 or k == kqtc.asm.lexer.TokenKind.FLOAT64 {
+            op.value_kind = kqtc.asm.ast.ValueKind.FLOAT
+            op.float_value = t.text.parse_float64()
+            if negative {
+                op.float_value *= -1.0
+            }
+            own = 8
+            if k == kqtc.asm.lexer.TokenKind.FLOAT64 {
+                own = 9
+            }
+        } else if has_sign {
+            self._fail(kqtc.asm.errors.BAD_OPERAND, "a sign applies to a number only, found " + kqtc.asm.lexer.describe(t))
+        } else if k == kqtc.asm.lexer.TokenKind.STRING {
+            op.value_kind = kqtc.asm.ast.ValueKind.STRING
+            op.string_value = t.text
+            own = 13
+        } else if k == kqtc.asm.lexer.TokenKind.CHAR or k == kqtc.asm.lexer.TokenKind.WCHAR {
+            op.value_kind = kqtc.asm.ast.ValueKind.CHAR
+            op.char_code = t.code
+            own = 11
+            if k == kqtc.asm.lexer.TokenKind.WCHAR {
+                own = 16
+            }
+        } else if t.is_keyword("true") or t.is_keyword("false") {
+            op.value_kind = kqtc.asm.ast.ValueKind.BOOL
+            op.bool_value = t.is_keyword("true")
+            own = 10
+        } else if t.is_keyword("null") {
+            op.value_kind = kqtc.asm.ast.ValueKind.NULL
+            own = 15
+        } else {
+            self._fail(kqtc.asm.errors.BAD_OPERAND, "expected an operand (a register, a name, a type, `[...]` or a literal), found " + kqtc.asm.lexer.describe(t))
+        }
+        self._advance()
+        op.imm_type = own
+        if explicit != 255 {
+            op.imm_type = explicit
+            if explicit == 12 {
+                op.imm_type = 13
+            }
+        }
+        return op
+    }
+}

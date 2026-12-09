@@ -1,0 +1,254 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Object file (`.kqo`) model and writer, as `doc/format/kqo.md`
+describes the file.
+
+A `.kqo` is an `ObjectFileHeader` (module name + block count, padded to 8 bytes)
+followed by typed section blocks, each a `BlockHeader` and its payload. The
+reference writes the blocks it has, always in this order:
+
+  metadata (0x01) · data (0x02) · bss (0x03) · text (0x05) · constant pool (0x04)
+  · relocation (0x06) · debug (0x07) · compatibility (0x08)
+
+Metadata is carried opaque (its block header included: a merged metadata block
+uses `sequence_id` 0xFF). The text is 32-bit words (little-endian bytes here),
+the relocation block is the `kqtc.format.object_relocation` model, the debug
+section counts in word indexes and frame slots. An object of another major
+version is read without its relocation block: the linker refuses it.
+
+@since 1.0
+#/
+module kqtc.format.object_file
+
+import encoding.binary
+import kqtc.format.errors
+import kqtc.format.headers
+import kqtc.format.sections
+import kqtc.format.object_relocation
+import kqtc.format.debug
+import kqtc.format.compat
+
+/# One object file. Each `has_*` flag says whether that block is present. #/
+/#
+The major version of the object files (`KQOF`) this toolchain writes and reads: an object or
+a static library (`.kqs`) of another is refused by the linker, which says to rebuild it.
+3: each class of the type table carries its class modifiers (`exclusive`); the block
+`COMPAT` (0x08) says what the object offers and depends on. 4: each global has its flags
+(`CONSTANT`, `FROZEN`).
+#/
+export const OBJECT_VERSION : uint8 = 5
+
+/# The minor version written: 1, the relocation block may hold the written names of its types (`tnam`), which a reader of 0 skips. #/
+export const OBJECT_VERSION_MINOR : uint8 = 1
+
+export class ObjectFile {
+    var name : string
+    /# The format's major version (2). #/
+    var version : uint8
+    var has_metadata : bool
+    var metadata_header : kqtc.format.sections.BlockHeader
+    var metadata : array<uint8>
+    var has_data : bool
+    var data : array<uint8>
+    var has_bss : bool
+    var bss_size : int32
+    var has_text : bool
+    var text : array<uint8>
+    var has_pool : bool
+    var pool : kqtc.format.sections.ConstantPool
+    var has_relocation : bool
+    var relocation : kqtc.format.object_relocation.ObjectRelocation
+    var has_debug : bool
+    var debug : kqtc.format.debug.DebugInfo
+    /# The `.debug` section not decoded yet (`decode_deferring_debug`): `debug` is empty until `take_debug`. #/
+    var debug_deferred : bool
+    var debug_raw : array<uint8>
+    var has_compat : bool
+    var compat : kqtc.format.compat.Section
+
+    fn init(name : string) var {
+        self.name = name
+        self.version = kqtc.format.object_file.OBJECT_VERSION
+        self.has_metadata = false
+        self.metadata_header = kqtc.format.sections.BlockHeader()
+        self.metadata = []
+        self.has_data = false
+        self.data = []
+        self.has_bss = false
+        self.bss_size = 0
+        self.has_text = false
+        self.text = []
+        self.has_pool = false
+        self.pool = kqtc.format.sections.ConstantPool()
+        self.has_relocation = false
+        self.relocation = kqtc.format.object_relocation.ObjectRelocation()
+        self.has_debug = false
+        self.debug = kqtc.format.debug.DebugInfo()
+        self.debug_deferred = false
+        self.debug_raw = []
+        self.has_compat = false
+        self.compat = kqtc.format.compat.Section()
+    }
+
+    /# Encode the whole file. The relocation and debug string pools are completed as a side effect. #/
+    fn encode() var -> array<uint8> {
+        self.take_debug()
+        var text : array<uint8> = self.text
+        var reloc_bytes : array<uint8> = []
+        if self.has_relocation {
+            reloc_bytes = self.relocation.encode()
+        }
+
+        var count : int32 = 0
+        if self.has_metadata { count = count + 1 }
+        if self.has_data { count = count + 1 }
+        if self.has_bss { count = count + 1 }
+        if self.has_text { count = count + 1 }
+        if self.has_pool { count = count + 1 }
+        if self.has_relocation { count = count + 1 }
+        if self.has_debug { count = count + 1 }
+        if self.has_compat { count = count + 1 }
+
+        var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        var h : kqtc.format.headers.ObjectFileHeader = kqtc.format.headers.ObjectFileHeader(self.version, kqtc.format.object_file.OBJECT_VERSION_MINOR, 0, self.name, cast<uint8>(count))
+        h.serialize(w)
+
+        if self.has_metadata {
+            var mh : kqtc.format.sections.BlockHeader = self.metadata_header
+            mh.size = cast<uint32>(self.metadata.len())
+            mh.serialize(w)
+            w.put_bytes(self.metadata)
+        }
+        if self.has_data {
+            kqtc.format.object_file._put_block(w, kqtc.format.sections.SectionType.DATA, self.data)
+        }
+        if self.has_bss {
+            var bw : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+            bw.put_i32(self.bss_size)
+            kqtc.format.object_file._put_block(w, kqtc.format.sections.SectionType.BSS, bw.bytes())
+        }
+        if self.has_text {
+            kqtc.format.object_file._put_block(w, kqtc.format.sections.SectionType.TEXT, text)
+        }
+        if self.has_pool {
+            var pw : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+            self.pool.serialize(pw)
+            kqtc.format.object_file._put_block(w, kqtc.format.sections.SectionType.CONSTANT_POOL, pw.bytes())
+        }
+        if self.has_relocation {
+            kqtc.format.object_file._put_block(w, kqtc.format.sections.SectionType.RELOCATION, reloc_bytes)
+        }
+        if self.has_debug {
+            kqtc.format.object_file._put_block(w, kqtc.format.sections.SectionType.DEBUG, self.debug.encode())
+        }
+        if self.has_compat {
+            kqtc.format.object_file._put_block(w, kqtc.format.sections.SectionType.COMPAT, self.compat.encode())
+        }
+        return w.bytes()
+    }
+
+    /#
+     Give the object the metadata section `block`: the bytes of the whole block,
+     its header first, as the compiler's frontend writes it. Nothing for an
+     empty `block`.
+     @throws FormatError  On a block too short for its header.
+    #/
+    fn set_metadata_block(block : array<uint8>) var {
+        if block.len() == 0 {
+            return
+        }
+        var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(block, encoding.binary.Endian.LITTLE)
+        self.metadata_header = kqtc.format.sections.BlockHeader.deserialize(r)
+        self.metadata = r.get_bytes(cast<uint64>(r.remaining()))
+        self.has_metadata = true
+    }
+
+    /#
+     Decode a `.kqo` file.
+     @throws FormatError  On a malformed file.
+    #/
+    static fn decode(bytes : array<uint8>) -> ObjectFile {
+        return ObjectFile._decode(bytes, false)
+    }
+
+    /#
+     Decode a `.kqo` file, its `.debug` section kept as it is (`debug_raw`): a linker that prunes
+     the object decodes only what it keeps of it (`kqtc.format.debug.decode_moved`), another
+     user calls `take_debug` first.
+     @throws FormatError  On a malformed file.
+    #/
+    static fn decode_deferring_debug(bytes : array<uint8>) -> ObjectFile {
+        return ObjectFile._decode(bytes, true)
+    }
+
+    /# Decode the `.debug` section kept as it is, if any: `debug` is then the whole section. #/
+    fn take_debug() var {
+        if self.debug_deferred {
+            self.debug = kqtc.format.debug.decode(self.debug_raw)
+            self.debug_deferred = false
+            self.debug_raw = []
+        }
+    }
+
+    static fn _decode(bytes : array<uint8>, defer_debug : bool) -> ObjectFile {
+        var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(bytes, encoding.binary.Endian.LITTLE)
+        var h : kqtc.format.headers.ObjectFileHeader = kqtc.format.headers.ObjectFileHeader.deserialize(r)
+        var blocks : array<kqtc.format.sections.SectionBlock> = kqtc.format.sections.read_object_blocks(r, h.nb_sections)
+        var obj : ObjectFile = ObjectFile(h.name)
+        obj.version = h.version_major
+        var reloc_block : array<uint8> = []
+
+        var i : int32 = 0
+        while i < blocks.len() {
+            var b : kqtc.format.sections.SectionBlock = blocks[i]
+            var bt : uint16 = b.header.block_type
+            if bt == cast<uint16>(kqtc.format.sections.SectionType.METADATA) {
+                obj.has_metadata = true
+                obj.metadata_header = b.header
+                obj.metadata = b.data
+            } else if bt == cast<uint16>(kqtc.format.sections.SectionType.DATA) {
+                obj.has_data = true
+                obj.data = b.data
+            } else if bt == cast<uint16>(kqtc.format.sections.SectionType.BSS) {
+                obj.has_bss = true
+                obj.bss_size = encoding.binary.BinaryReader.create(b.data, encoding.binary.Endian.LITTLE).get_i32()
+            } else if bt == cast<uint16>(kqtc.format.sections.SectionType.TEXT) {
+                obj.has_text = true
+                obj.text = b.data
+            } else if bt == cast<uint16>(kqtc.format.sections.SectionType.CONSTANT_POOL) {
+                obj.has_pool = true
+                obj.pool = kqtc.format.sections.ConstantPool.deserialize(encoding.binary.BinaryReader.create(b.data, encoding.binary.Endian.LITTLE))
+            } else if bt == cast<uint16>(kqtc.format.sections.SectionType.RELOCATION) {
+                obj.has_relocation = true
+                reloc_block = b.data
+            } else if bt == cast<uint16>(kqtc.format.sections.SectionType.DEBUG) {
+                obj.has_debug = true
+                if defer_debug {
+                    obj.debug_deferred = true
+                    obj.debug_raw = b.data
+                } else {
+                    obj.debug = kqtc.format.debug.decode(b.data)
+                }
+            } else if bt == cast<uint16>(kqtc.format.sections.SectionType.COMPAT) {
+                obj.has_compat = true
+                obj.compat = kqtc.format.compat.Section.decode(b.data)
+            } else {
+                throw kqtc.format.errors.InvalidSectionTypeException(bt)
+            }
+            i = i + 1
+        }
+        if obj.has_relocation and obj.version == kqtc.format.object_file.OBJECT_VERSION {
+            obj.relocation = kqtc.format.object_relocation.ObjectRelocation.decode(reloc_block)
+        }
+        return obj
+    }
+}
+
+fn _put_block(var w : encoding.binary.BinaryWriter, kind : enum kqtc.format.sections.SectionType, payload : array<uint8>) {
+    var h : kqtc.format.sections.BlockHeader = kqtc.format.sections.BlockHeader()
+    h.block_type = cast<uint16>(kind)
+    h.size = cast<uint32>(payload.len())
+    h.serialize(w)
+    w.put_bytes(payload)
+}

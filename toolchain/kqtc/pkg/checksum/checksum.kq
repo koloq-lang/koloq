@@ -1,0 +1,220 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The checksum of a package's tree, `kqsum2` (and the legacy `nxsum1`, verified only):
+SHA-256 over every file's relative path and bytes, in path order.
+
+What is hashed is the package's content, never what tools generate around it.
+`kqsum2` leaves out, anywhere, `.git`, `.hg`, `.svn`, `.koloq`, `.koloq-cache` and a
+sub-directory holding its own `koloq.toml` (another package); at the root, `target/`,
+`vendor/`, the `[build].target-dir` the manifest declares, and `koloq.lock`. `nxsum1`
+left out only the version-control directories and `.koloq`. A link to a directory is
+left out (the walk does not follow it); a link to a file is hashed with
+its target's bytes.
+@since 1.0
+#/
+module kqtc.pkg.checksum
+
+import root
+import kqtc.names
+import stdext
+import fs
+import io.file
+import text
+import crypto
+import encoding.codecs
+import encoding.toml
+import kqtc.pkg.errors
+import kqtc.pkg.pyrepr
+import kqtc.pkg.util
+
+/# The current algorithm. #/
+export const ALGORITHM : string = "kqsum2"
+/# The legacy one, verified, never recorded. #/
+export const LEGACY_ALGORITHM : string = "nxsum1"
+
+fn _excluded_anywhere(name : string) -> bool {
+    return name == ".git" or name == ".hg" or name == ".svn" or name == ".koloq" or name == ".koloq-cache"
+}
+
+fn _excluded_nxsum1(name : string) -> bool {
+    return name == ".git" or name == ".hg" or name == ".svn" or name == ".koloq"
+}
+
+/# The first component of `path` once normalized (`.` and `..` resolved, separators collapsed), or "". #/
+fn _first_component(path : string) -> string {
+    var parts : array<string> = []
+    for var p in path.split("/") {
+        if p.len() == 0 or p == "." {
+            continue
+        }
+        if p == ".." {
+            if parts.len() > 0 and parts[parts.len() - 1] != ".." {
+                _ = parts.pop()
+            } else {
+                parts.append("..")
+            }
+            continue
+        }
+        parts.append(p)
+    }
+    if parts.len() == 0 {
+        return ""
+    }
+    var first : string = parts[0]
+    if first == "." or first == ".." {
+        return ""
+    }
+    return first
+}
+
+/# The top-level directory the package's `[build].target-dir` names, or "": read leniently. #/
+fn _declared_target_dir(root : string) -> string {
+    var manifest : string = root + "/koloq.toml"
+    if not fs.is_file(manifest) {
+        return ""
+    }
+    var target : string = ""
+    try {
+        var doc : encoding.toml.TomlValue = encoding.toml.parse(io.file.read_file(manifest))
+        if doc.has("build") and doc["build"].is_table() and doc["build"].has("target-dir") {
+            var v : encoding.toml.TomlValue = doc["build"]["target-dir"]
+            if v.is_string() {
+                target = v.as_string()
+            }
+        }
+    } catch (e : Exception) {
+        target = ""
+    }
+    if target.len() == 0 or kqtc.pkg.util.is_absolute(target) {
+        return ""
+    }
+    return _first_component(target)
+}
+
+/# The files of the tree, relative and sorted, under kqsum2's rules (`legacy`: nxsum1's). #/
+fn _files(root : string, legacy : bool) -> array<string> {
+    var target_dir : string = ""
+    if not legacy {
+        target_dir = _declared_target_dir(root)
+    }
+    var out : array<string> = []
+    var w : fs.Walker = fs.walk(root)
+    while w.next() {
+        var at_root : bool = not w.relative().contains("/")
+        if w.is_dir() {
+            var name : string = w.name()
+            if legacy {
+                if _excluded_nxsum1(name) {
+                    w.skip()
+                }
+                continue
+            }
+            if _excluded_anywhere(name) {
+                w.skip()
+            } else if at_root and (name == "target" or name == "vendor" or name == target_dir) {
+                w.skip()
+            } else if fs.is_file(w.path() + "/koloq.toml") {
+                w.skip()
+            }
+            continue
+        }
+        if w.is_symlink() and fs.is_dir(w.path()) {
+            continue  // a link to a directory: never followed
+        }
+        if not legacy and at_root and w.name() == kqtc.names.lock() {
+            continue
+        }
+        out.append(w.relative())
+    }
+    return kqtc.pkg.util.sorted_strings(out)
+}
+
+fn _be64(n : int64) -> array<uint8> {
+    var out : array<uint8> = []
+    var shift : int32 = 56
+    while shift >= 0 {
+        out.append(cast<uint8>((n >> shift) & 255))
+        shift = shift - 8
+    }
+    return out
+}
+
+/# The hex SHA-256 of the files: each its path, NUL, its length on 8 bytes big-endian, its bytes. #/
+fn _digest(root : string, files : array<string>) -> string {
+    var h : crypto.Hasher = crypto.Hasher(crypto.Algorithm.SHA256)
+    for var rel in files {
+        var data : array<uint8> = io.file.read_bytes(root + "/" + rel)
+        h.update(rel.encode_utf8())
+        h.update([0])
+        h.update(_be64(cast<int64>(data.len())))
+        h.update(data)
+    }
+    return encoding.codecs.hex_encode(h.finish())
+}
+
+/#
+The `kqsum2:<hex>` checksum of the package tree at `root`.
+@param root  The package's directory.
+@returns     The checksum.
+#/
+export fn checksum_tree(root : string) -> string {
+    return ALGORITHM + ":" + _digest(root, _files(root, false))
+}
+
+/#
+The checksum of `root` under the algorithm `reference` names (`kqsum2`, or the legacy
+`nxsum1`).
+@param root       The package's directory.
+@param reference  A checksum whose algorithm to use (`nxsum1:...`).
+@returns          The checksum of `root` under it.
+@throws StoreException  If the algorithm is unknown.
+#/
+export fn checksum_with(root : string, reference : string) -> string {
+    var colon : int32 = reference.find(":")
+    var algorithm : string = reference
+    if colon >= 0 {
+        algorithm = reference.substring(0, colon)
+    }
+    if algorithm == ALGORITHM {
+        return checksum_tree(root)
+    }
+    if algorithm == LEGACY_ALGORITHM {
+        return LEGACY_ALGORITHM + ":" + _digest(root, _files(root, true))
+    }
+    kqtc.pkg.errors.store_error("unknown checksum algorithm in {kqtc.pkg.pyrepr.repr(reference)}", root)
+    return ""
+}
+
+/#
+Checks that `root` hashes to `expected`, under the algorithm `expected` names.
+@param root      The package's directory.
+@param expected  The checksum it must have.
+@throws StoreException  If it does not (`checksum mismatch: expected ..., computed ...`).
+#/
+export fn verify_checksum(root : string, expected : string) {
+    var actual : string = checksum_with(root, expected)
+    if actual != expected {
+        kqtc.pkg.errors.store_error("checksum mismatch: expected {expected}, computed {actual}", root)
+    }
+}
+
+/#
+The files `kqsum2` hashes in a package tree (what `checksum_tree` covers), sorted.
+@param root  The package's directory.
+@returns     Their paths, relative to `root`, `/`-separated.
+#/
+export fn tree_files(root : string) -> array<string> {
+    return _files(root, false)
+}
+
+/#
+The hex SHA-256 `kqsum2` computes over `files` of `root` (no algorithm prefix): a
+package's code without its resources, for the build fingerprint.
+@param root   The package's directory.
+@param files  Paths relative to `root`, in the order to hash.
+@returns      The hex digest.
+#/
+export fn digest_files(root : string, files : array<string>) -> string {
+    return _digest(root, files)
+}

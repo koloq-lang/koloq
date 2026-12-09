@@ -1,0 +1,873 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// Koloq Interactive Debugger (Native) - Main Application Controller
+// ===========================================================================
+
+program kqdbg
+
+import tui
+import term
+import fs
+import io
+import time
+import convert
+
+// Whether `ev` is the character `s` (the raw text of a CHAR event).
+fn key_is(ev : term.KeyEvent, s : string) -> bool {
+    return ev.key == term.Key.CHAR and ev.text == s
+}
+
+fn key_in(ev : term.KeyEvent, set : array<string>) -> bool {
+    return ev.key == term.Key.CHAR and set.contains(ev.text)
+}
+
+fn esc_seq(tail : string) -> string {
+    return "\e" + tail
+}
+
+fn is_shift_tab(ev : term.KeyEvent) -> bool {
+    return ev.text == esc_seq("[Z")
+}
+
+// Ctrl+<letter> arrives as a CHAR event carrying the control code.
+fn is_ctrl(ev : term.KeyEvent, code : int32) -> bool {
+    return ev.key == term.Key.CHAR and ev.text.len() == 1 and cast<int32>(ev.ch) == code
+}
+
+fn is_printable(ev : term.KeyEvent) -> bool {
+    return ev.key == term.Key.CHAR and ev.text.len() >= 1 and cast<int32>(ev.ch) >= 32
+}
+
+fn join_from(parts : array<string>, start : int32) -> string {
+    var out : string = ""
+    var i : int32 = start
+    while i < parts.len() {
+        if i > start { out = out + " " }
+        out = out + parts[i]
+        i = i + 1
+    }
+    return out
+}
+
+fn all_digits(s : string) -> bool {
+    if s.len() == 0 { return false }
+    var i : int32 = 0
+    while i < s.len() {
+        var c : char = s[i]
+        if not c.is_digit() { return false }
+        i = i + 1
+    }
+    return true
+}
+
+partial class NxDbgApp {
+    var term_driver : tui.Terminal
+    var client : DapClient
+    var state : DebuggerState
+    var is_running : bool
+    var modal_mode : string
+    var modal_buffer : string
+    var adapter_cmd : string
+    var vm_type : string
+    var target_nxe : string
+    var missing_source_name : string
+    var source_choice_selected : int32
+    var logpoint_line : int32
+
+    fn init() var {
+        self.term_driver = tui.Terminal()
+        self.client = DapClient()
+        self.state = DebuggerState(self.client)
+        self.is_running = true
+        self.modal_mode = ""
+        self.modal_buffer = ""
+        self.adapter_cmd = ""
+        self.vm_type = "c99"
+        self.target_nxe = ""
+        self.missing_source_name = ""
+        self.source_choice_selected = 0
+        self.logpoint_line = 0
+    }
+
+    fn sort_entries(var entries : array<BrowserEntry>) var {
+        var n : int32 = entries.len()
+        var i : int32 = 0
+        while i < n {
+            var j : int32 = i + 1
+            while j < n {
+                if entries[i].sort_key > entries[j].sort_key {
+                    var tmp : BrowserEntry = entries[i]
+                    entries[i] = entries[j]
+                    entries[j] = tmp
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+
+    fn refresh_browser_entries() var {
+        self.state.browser_entries.clear()
+        try {
+            var parent : string = get_dirname(self.state.browser_dir)
+            if parent.len() > 0 and parent != self.state.browser_dir and fs.exists(parent) {
+                self.state.browser_entries.append(BrowserEntry("[..]", parent, true))
+            }
+
+            if self.modal_mode == "LOCATE_SOURCE" {
+                var cur_lbl : string = get_basename(self.state.browser_dir)
+                if cur_lbl.len() == 0 { cur_lbl = self.state.browser_dir }
+                self.state.browser_entries.append(BrowserEntry("[DIR] . [Select folder: " + cur_lbl + "]", self.state.browser_dir, true))
+            }
+
+            var raw_items : array<string> = fs.list_dir(self.state.browser_dir, false)
+            var dirs : array<BrowserEntry> = []
+            var files : array<BrowserEntry> = []
+
+            var i : int32 = 0
+            while i < raw_items.len() {
+                var item : string = raw_items[i]
+                if not item.starts_with(".") {
+                    var full_p : string = self.state.browser_dir + "/" + item
+                    if self.state.browser_dir.ends_with("/") {
+                        full_p = self.state.browser_dir + item
+                    }
+                    if self.modal_mode == "LOAD_FILE" {
+                        if item.ends_with(".kqx") {
+                            files.append(BrowserEntry("[EXE] " + item, full_p, false))
+                        } else if fs.is_dir(full_p) {
+                            dirs.append(BrowserEntry("[DIR] " + item + "/", full_p, true))
+                        }
+                    } else if self.modal_mode == "LOCATE_SOURCE" {
+                        var miss_base : string = get_basename(self.missing_source_name)
+                        if item.ends_with(".kq") or item.ends_with(".kqa") or (miss_base.len() > 0 and item == miss_base) {
+                            files.append(BrowserEntry("[SRC] " + item, full_p, false))
+                        } else if fs.is_dir(full_p) {
+                            dirs.append(BrowserEntry("[DIR] " + item + "/", full_p, true))
+                        }
+                    } else {
+                        if item.ends_with(".kqx") {
+                            files.append(BrowserEntry("[EXE] " + item, full_p, false))
+                        } else if item.ends_with(".kq") or item.ends_with(".kqa") {
+                            files.append(BrowserEntry("[SRC] " + item, full_p, false))
+                        } else if fs.is_dir(full_p) {
+                            dirs.append(BrowserEntry("[DIR] " + item + "/", full_p, true))
+                        }
+                    }
+                }
+                i = i + 1
+            }
+
+            self.sort_entries(dirs)
+            self.sort_entries(files)
+
+            var di : int32 = 0
+            while di < dirs.len() {
+                self.state.browser_entries.append(dirs[di])
+                di = di + 1
+            }
+            var fi : int32 = 0
+            while fi < files.len() {
+                self.state.browser_entries.append(files[fi])
+                fi = fi + 1
+            }
+        } catch (e : fs.FsException) {
+            self.state.browser_entries.append(BrowserEntry("[Error reading folder]", self.state.browser_dir, true))
+        }
+
+        if self.state.browser_selected >= self.state.browser_entries.len() {
+            if self.state.browser_entries.len() > 0 {
+                self.state.browser_selected = self.state.browser_entries.len() - 1
+            } else {
+                self.state.browser_selected = 0
+            }
+        }
+    }
+
+    fn open_file_browser() var {
+        if self.state.browser_dir.len() == 0 or not fs.exists(self.state.browser_dir) {
+            self.state.browser_dir = fs.cwd()
+        }
+        self.state.browser_selected = 0
+        self.state.browser_scroll = 0
+        self.modal_mode = "LOAD_FILE"
+        self.refresh_browser_entries()
+    }
+
+    fn open_source_browser(missing_source : string) var {
+        if missing_source.len() > 0 {
+            self.missing_source_name = missing_source
+            self.state.missing_source_name = missing_source
+        }
+        if self.target_nxe.len() > 0 {
+            var nxe_dir : string = get_dirname(self.target_nxe)
+            if fs.exists(nxe_dir) {
+                self.state.browser_dir = nxe_dir
+            }
+        }
+        if self.state.browser_dir.len() == 0 or not fs.exists(self.state.browser_dir) {
+            self.state.browser_dir = fs.cwd()
+        }
+        self.state.browser_selected = 0
+        self.state.browser_scroll = 0
+        self.modal_mode = "LOCATE_SOURCE"
+        self.refresh_browser_entries()
+    }
+
+    fn apply_source_directory(dir_path : string) var {
+        if not fs.exists(dir_path) { return }
+        if not self.state.source_directories.contains(dir_path) {
+            self.state.source_directories.append(dir_path)
+        }
+        self.state.browser_dir = dir_path
+
+        try {
+            var raw_items : array<string> = fs.list_dir(dir_path, false)
+            var i : int32 = 0
+            while i < raw_items.len() {
+                var item : string = raw_items[i]
+                if not item.starts_with(".") and (item.ends_with(".kq") or item.ends_with(".kqa")) {
+                    var full_p : string = dir_path + "/" + item
+                    if dir_path.ends_with("/") {
+                        full_p = dir_path + item
+                    }
+                    self.state.add_source_file(full_p)
+                }
+                i = i + 1
+            }
+        } catch (e : fs.FsException) {}
+
+        // Re-resolve any loaded sources from debuggee
+        var sources : array<string> = self.client.get_loaded_sources()
+        var si : int32 = 0
+        while si < sources.len() {
+            var s : string = sources[si]
+            var res : string = self.state.resolve_source_path(s)
+            if res.len() > 0 {
+                self.state.add_source_file(res)
+            } else {
+                self.state.add_source_file(s)
+            }
+            si = si + 1
+        }
+        self.state.source_files = self.state.get_source_files()
+
+        var target_to_load : string = ""
+        if self.missing_source_name.len() > 0 {
+            var cand : string = dir_path + "/" + get_basename(self.missing_source_name)
+            if dir_path.ends_with("/") { cand = dir_path + get_basename(self.missing_source_name) }
+            if fs.exists(cand) {
+                target_to_load = cand
+            }
+        }
+
+        if target_to_load.len() == 0 {
+            var cand_entry : string = dir_path + "/entry.kq"
+            var cand_main : string = dir_path + "/main.kq"
+            if fs.exists(cand_entry) {
+                target_to_load = cand_entry
+            } else if fs.exists(cand_main) {
+                target_to_load = cand_main
+            } else if self.state.source_files.len() > 0 {
+                target_to_load = self.state.source_files[0]
+            }
+        }
+
+        if target_to_load.len() > 0 {
+            self.state.load_source_file(target_to_load)
+            if self.missing_source_name.len() > 0 and self.state.file_cache.contains(target_to_load) {
+                var lns : array<string> = self.state.file_cache[target_to_load]
+                self.state.file_cache[self.missing_source_name] = lns
+                self.state.file_cache[get_basename(self.missing_source_name)] = lns
+            }
+            self.state.current_file = target_to_load
+            self.state.view_mode = 0
+            var main_ln : int32 = self.state.find_main_line(self.state.current_file)
+            self.state.current_line = main_ln
+            self.state.code_cursor_line = main_ln
+            self.state.log("Resolved source directory: " + dir_path + " (" + get_basename(target_to_load) + ")")
+        } else {
+            self.state.log("Set source directory: " + dir_path)
+        }
+        self.modal_mode = ""
+    }
+
+    fn apply_source_file_and_directory(full_path : string) var {
+        self.state.load_source_file(full_path)
+        if self.missing_source_name.len() > 0 and self.state.file_cache.contains(full_path) {
+            var lns : array<string> = self.state.file_cache[full_path]
+            self.state.file_cache[self.missing_source_name] = lns
+            self.state.file_cache[get_basename(self.missing_source_name)] = lns
+        }
+        var parent : string = get_dirname(full_path)
+        if parent.len() > 0 and parent != full_path and not self.state.source_directories.contains(parent) {
+            self.state.source_directories.append(parent)
+        }
+        self.state.browser_dir = parent
+
+        // Scan parent directory for other source files
+        try {
+            var raw_items : array<string> = fs.list_dir(parent, false)
+            var i : int32 = 0
+            while i < raw_items.len() {
+                var item : string = raw_items[i]
+                if not item.starts_with(".") and (item.ends_with(".kq") or item.ends_with(".kqa")) {
+                    var p : string = parent + "/" + item
+                    if parent.ends_with("/") { p = parent + item }
+                    self.state.add_source_file(p)
+                }
+                i = i + 1
+            }
+        } catch (e : fs.FsException) {}
+
+        // Re-resolve loaded sources from debuggee
+        var sources : array<string> = self.client.get_loaded_sources()
+        var si : int32 = 0
+        while si < sources.len() {
+            var s : string = sources[si]
+            var res : string = self.state.resolve_source_path(s)
+            if res.len() > 0 {
+                self.state.add_source_file(res)
+            } else {
+                self.state.add_source_file(s)
+            }
+            si = si + 1
+        }
+        self.state.source_files = self.state.get_source_files()
+
+        self.state.current_file = full_path
+        self.state.view_mode = 0
+        var main_ln : int32 = self.state.find_main_line(self.state.current_file)
+        self.state.current_line = main_ln
+        self.state.code_cursor_line = main_ln
+        self.state.log("Loaded source file: " + get_basename(full_path))
+        self.modal_mode = ""
+    }
+
+    // ---- Loading, restart ---------------------------------------------------
+
+    fn load_program(path : string) var -> bool {
+        var target_path : string = path.trim()
+        if target_path.len() == 0 {
+            return false
+        }
+        var nxe_target : string = target_path
+        if not nxe_target.ends_with(".kqx") {
+            self.state.log("Error: Only compiled Koloq executables (.kqx) are supported: " + get_basename(nxe_target))
+            self.state.status_msg = "Only .kqx supported"
+            return false
+        }
+        if not fs.exists(nxe_target) {
+            self.state.log("Error: File not found: " + nxe_target)
+            self.state.status_msg = "File not found"
+            return false
+        }
+
+        if self.client.is_connected {
+            self.client.disconnect()
+        }
+        self.client = DapClient()
+        self.state.client = self.client
+
+        self.state.source_files = []
+        self.state.file_cache.clear()
+        self.state.threads.clear()
+        self.state.stack_frames.clear()
+        self.state.scope_vars.clear()
+        self.state.current_exception = ExceptionInfo()
+        self.state.adapter_stderr_shown = false
+        self.state.last_crash_logged = ""
+        self.state.last_watch_hit_logged = ""
+
+        self.target_nxe = nxe_target
+        self.state.nxe_path = nxe_target
+        self.state.current_file = nxe_target
+        self.state.current_line = 0
+        self.state.code_scroll_y = 0
+        self.state.stack_scroll = 0
+        self.state.bp_scroll = 0
+        self.state.browser_dir = get_dirname(nxe_target)
+        self.state.is_session_started = false
+        self.state.selected_thread_id = 1
+        self.state.selected_frame_idx = 0
+
+        var ok : bool = self.client.connect_and_launch(nxe_target, self.adapter_cmd, self.vm_type)
+        if not ok {
+            if self.client.launch_error.len() > 0 {
+                self.state.log(self.client.launch_error)
+            }
+            self.state.log("Failed to load " + nxe_target)
+            self.state.status_msg = "Error loading binary"
+            return false
+        }
+
+        self.resolve_program_sources(nxe_target)
+
+        // Breakpoints go out before configurationDone (decision B17).
+        if self.state.breakpoints.len() > 0 {
+            self.state.resend_all_breakpoints()
+        }
+        self.client.configuration_done()
+        self.state.log("Loaded " + get_basename(nxe_target))
+        self.state.sync_with_engine()
+        self.state.reresolve_data_breakpoints()
+
+        var main_ln : int32 = self.state.find_main_line(self.state.current_file)
+        self.state.current_line = main_ln
+        self.state.code_cursor_line = main_ln
+        self.state.force_cursor_center = true
+        self.state.status_msg = "READY"
+        self.state.source_files = self.state.get_source_files()
+        self.state.custom_layout_set = false
+        self.state.apply_default_layout()
+        if self.state.view_mode == 0 and not self.state.has_source() and self.modal_mode.len() == 0 {
+            self.state.view_mode = 1
+        }
+        return true
+    }
+
+    // The program's sources (loadedSources): the primary one (entry.* or
+    // main.*, else the first, else the .kq next to the .kqx) becomes the
+    // current file; unresolvable, the SOURCE_NOT_FOUND dialog opens.
+    fn resolve_program_sources(nxe_target : string) var {
+        var sources : array<string> = self.client.get_loaded_sources()
+        var primary_source : string = ""
+        var si : int32 = 0
+        while si < sources.len() {
+            var s : string = sources[si]
+            var s_base : string = get_basename(s).lower()
+            if primary_source.len() == 0 and (s_base.starts_with("entry.") or s_base.starts_with("main.")) {
+                primary_source = s
+            }
+            var res : string = self.state.resolve_source_path(s)
+            if res.len() > 0 {
+                self.state.add_source_file(res)
+            } else {
+                self.state.add_source_file(s)
+            }
+            si = si + 1
+        }
+        if primary_source.len() == 0 and sources.len() > 0 {
+            primary_source = sources[0]
+        }
+        if primary_source.len() == 0 {
+            var src_candidate : string = nxe_target.substring(0, nxe_target.len() - 4) + ".kq"
+            if fs.exists(src_candidate) {
+                primary_source = src_candidate
+            }
+        }
+        if primary_source.len() == 0 {
+            primary_source = self.state.find_primary_source_file()
+        }
+        if primary_source.len() > 0 {
+            var resolved : string = self.state.resolve_source_path(primary_source)
+            if resolved.len() > 0 {
+                self.state.load_source_file(resolved)
+                self.state.current_file = resolved
+            } else {
+                self.missing_source_name = primary_source
+                self.state.missing_source_name = primary_source
+                self.source_choice_selected = 0
+                self.state.source_choice_selected = 0
+                self.modal_mode = "SOURCE_NOT_FOUND"
+                self.state.current_file = nxe_target
+            }
+        }
+    }
+
+    // Breakpoints of every kind survive, with new ids; watches too.
+    fn restart_session() var -> bool {
+        if self.target_nxe.len() == 0 {
+            self.state.log("No active executable to restart")
+            self.state.status_msg = "No executable"
+            return false
+        }
+        var saved : array<BreakpointInfo> = []
+        var bpi : int32 = 0
+        while bpi < self.state.breakpoints.len() {
+            var bp : BreakpointInfo = self.state.breakpoints[bpi]
+            bp.id = self.state.new_bp_id()
+            bp.hit_count = 0
+            bp.adapter_id = 0
+            saved.append(bp)
+            bpi = bpi + 1
+        }
+        self.state.breakpoints = saved
+        self.state.program_output.clear()
+        self.state.logpoint_logs.clear()
+        self.state.logs_scroll = 0
+        self.state.logs_user_scrolled = false
+        var ok : bool = self.load_program(self.target_nxe)
+        if ok {
+            self.state.log("=== Session restarted ===")
+            self.state.status_msg = "READY"
+        } else {
+            self.state.log("Failed to restart session")
+            self.state.status_msg = "Restart failed"
+        }
+        return ok
+    }
+
+    fn stop_execution() var {
+        if self.client.is_connected and not self.client.is_terminated {
+            self.client.disconnect()
+            self.client.is_terminated = true
+            self.client.is_stopped = false
+            self.state.status_msg = "FINISHED"
+            self.state.log("Execution stopped by user. Press 'r' to restart.")
+        }
+    }
+
+    // ---- Execution ----------------------------------------------------------------
+
+    fn view_only_blocked() var -> bool {
+        if self.state.bytecode_view_only() {
+            self.state.status_msg = "Bytecode is View-Only"
+            self.state.log("Bytecode view is view-only when source is available. Switch to Source view (F3) to step.")
+            return true
+        }
+        return false
+    }
+
+    // continue / stepIn / next / stepOut, restarting a finished session
+    // first (decision B10). A dead adapter is logged, never a crash (B12).
+    fn run_exec(kind : string) var {
+        if self.view_only_blocked() { return }
+        if self.client.is_terminated {
+            if not self.restart_session() { return }
+        }
+        if not self.client.is_connected {
+            self.state.log("No active session. Press 'o' to open a binary.")
+            return
+        }
+        self.state.is_session_started = true
+        var tid : int32 = self.state.selected_thread_id
+        var ok : bool = false
+        if kind == "continue" {
+            ok = self.client.continue_execution(tid)
+        } else if kind == "stepIn" {
+            ok = self.client.step_into(tid)
+        } else if kind == "next" {
+            ok = self.client.step_over(tid)
+        } else {
+            ok = self.client.step_out(tid)
+        }
+        if not ok {
+            self.state.log("Error: the debug adapter is not running")
+            return
+        }
+        if kind == "continue" {
+            self.state.status_msg = "RUNNING"
+        } else if kind == "stepIn" {
+            self.state.status_msg = "STEP"
+        } else if kind == "next" {
+            self.state.status_msg = "STEP OVER"
+        } else {
+            self.state.status_msg = "STEP OUT"
+        }
+    }
+
+    fn pause_program() var {
+        if not self.client.is_connected or self.client.is_terminated {
+            self.state.log("No active session.")
+            return
+        }
+        if self.client.is_stopped {
+            self.state.log("The program is already paused.")
+            return
+        }
+        if self.client.pause(self.state.selected_thread_id) {
+            self.state.log("Execution paused by user.")
+        }
+    }
+
+    fn cycle_view_mode() var {
+        // SOURCE -> BYTECODE -> LOGS -> OUTPUT -> SOURCE
+        if self.state.view_mode == 0 {
+            self.state.view_mode = 1
+            self.state.refresh_disassembly(30)
+        } else if self.state.view_mode == 1 {
+            self.state.view_mode = 3
+        } else if self.state.view_mode == 3 {
+            self.state.previous_view_mode = 3
+            self.state.view_mode = 2
+        } else {
+            self.state.view_mode = 0
+        }
+    }
+
+    fn set_view_mode(mode : int32) var {
+        self.state.view_mode = mode
+        if mode == 1 {
+            self.state.refresh_disassembly(30)
+        }
+    }
+
+    // u / output / logs: toggles a view against the previous mode.
+    fn toggle_view(mode : int32) var {
+        if self.state.view_mode == mode {
+            self.state.view_mode = self.state.previous_view_mode
+            if self.state.view_mode == mode { self.state.view_mode = 0 }
+        } else {
+            self.state.previous_view_mode = self.state.view_mode
+            self.state.view_mode = mode
+            if mode == 2 {
+                var n : int32 = self.state.program_output.len()
+                self.state.code_scroll_y = 0
+                if n > 10 { self.state.code_scroll_y = n - 10 }
+            }
+        }
+    }
+
+    fn mode_name(mode : int32) -> string {
+        if mode == 1 { return "Bytecode" }
+        if mode == 2 { return "Output" }
+        if mode == 3 { return "Logs" }
+        return "Source"
+    }
+
+    // The address `x` opens: the selected register's value, the selected
+    // variable's memoryReference, the selected data breakpoint (B7).
+    fn context_address() var -> int64 {
+        if self.state.active_panel == 2 {
+            var names : array<string> = self.state.register_order
+            if self.state.selected_register < names.len() and self.state.registers.contains(names[self.state.selected_register]) {
+                var n : string = names[self.state.selected_register]
+                var a : int64 = parse_address(self.state.registers[n].split(" ")[0])
+                if a >= 0 { return a }
+            }
+        } else if self.state.active_panel == 3 {
+            var v : VariableInfo = self.state.variable_at(self.state.selected_var_idx)
+            if v.memory_reference.len() > 0 {
+                var a2 : int64 = parse_address(v.memory_reference)
+                if a2 >= 0 { return a2 }
+            }
+        } else if self.state.active_panel == 6 {
+            var bp : BreakpointInfo = self.state.selected_breakpoint()
+            if bp.kind == BP_DATA and bp.address > 0 {
+                return bp.address
+            }
+        }
+        return 0
+    }
+
+    fn open_memory(addr : int64) var {
+        self.state.open_memory(addr)
+        self.modal_mode = "MEMORY_VIEW"
+    }
+
+    fn open_source_picker() var {
+        var sources : array<string> = self.state.get_source_files()
+        if sources.len() == 0 {
+            self.state.status_msg = "No source files found in binary"
+            return
+        }
+        self.modal_mode = "SOURCE_PICKER"
+        self.state.source_picker_selected = 0
+        var cur_base : string = get_basename(self.state.current_file)
+        var i : int32 = 0
+        while i < sources.len() {
+            if get_basename(sources[i]) == cur_base {
+                self.state.source_picker_selected = i
+                break
+            }
+            i = i + 1
+        }
+    }
+
+    fn switch_source(delta : int32) var {
+        var sources : array<string> = self.state.get_source_files()
+        if sources.len() <= 1 { return }
+        var cur_base : string = get_basename(self.state.current_file)
+        var cur_idx : int32 = 0
+        var i : int32 = 0
+        while i < sources.len() {
+            if get_basename(sources[i]) == cur_base {
+                cur_idx = i
+                break
+            }
+            i = i + 1
+        }
+        var n : int32 = sources.len()
+        _ = self.state.switch_source_file(sources[(cur_idx + delta + n) % n])
+    }
+
+    fn open_actor_picker() var {
+        if self.state.threads.len() == 0 {
+            self.state.status_msg = "No active actors found"
+            return
+        }
+        self.modal_mode = "SELECT_ACTOR"
+    }
+
+    fn open_condition_modal() var {
+        var bp : BreakpointInfo = self.state.selected_breakpoint()
+        if bp.id == 0 {
+            self.state.status_msg = "No breakpoint selected"
+            return
+        }
+        self.modal_buffer = bp.condition
+        self.state.condition_error = ""
+        self.modal_mode = "EDIT_CONDITION"
+    }
+
+    fn terminate_actor(tid : int32) var {
+        if tid <= 1 {
+            self.state.status_msg = "Cannot terminate root actor"
+            self.state.log("Cannot terminate root actor (Thread #1).")
+            return
+        }
+        var label : string = "Actor #" + (tid - 1).to_string() + " (Thread #" + tid.to_string() + ")."
+        if self.client.terminate_thread(tid) {
+            self.state.log("Terminated " + label)
+            self.state.status_msg = "Terminated Actor #" + (tid - 1).to_string()
+            if self.state.selected_thread_id == tid {
+                self.state.select_thread(1)
+            }
+            self.state.sync_with_engine()
+        } else {
+            self.state.log("Failed to terminate " + label)
+        }
+    }
+
+    fn focus_cycle(delta : int32) var {
+        var visible : array<int32> = []
+        var p : int32 = 1
+        while p <= 6 {
+            if self.state.is_panel_visible(p) {
+                visible.append(p)
+            }
+            p = p + 1
+        }
+        if visible.len() == 0 { return }
+        var cur : int32 = visible.index_of(self.state.active_panel)
+        if cur < 0 {
+            self.state.active_panel = visible[0]
+            return
+        }
+        var n : int32 = visible.len()
+        self.state.active_panel = visible[(cur + delta + n) % n]
+    }
+
+    fn run(target_nxe : string, adapter_cmd : string, vm_type : string, init_bps : array<string>, init_watches : array<string>, source_dirs : array<string>) var -> int32 {
+        self.adapter_cmd = adapter_cmd
+        self.vm_type = vm_type
+        var sdi : int32 = 0
+        while sdi < source_dirs.len() {
+            self.state.source_directories.append(source_dirs[sdi])
+            sdi = sdi + 1
+        }
+
+        var is_tty : bool = term.is_atty(term.Stream.STDIN)
+        var raw_guard : term.RawModeGuard
+        var has_raw : bool = false
+        if is_tty {
+            self.term_driver.enter_fullscreen()
+            try {
+                raw_guard = term.enable_raw_mode()
+                has_raw = true
+            } catch (e : term.TermException) {}
+        }
+
+        try {
+            if target_nxe.len() > 0 {
+                // -b: a line of the program's primary source, or a function.
+                var bi : int32 = 0
+                while bi < init_bps.len() {
+                    var spec : string = init_bps[bi]
+                    if not all_digits(spec) {
+                        var fb : BreakpointInfo = BreakpointInfo(self.state.new_bp_id(), "", 0)
+                        fb.kind = BP_FUNCTION
+                        fb.function_name = spec
+                        self.state.breakpoints.append(fb)
+                    }
+                    bi = bi + 1
+                }
+                _ = self.load_program(target_nxe)
+                bi = 0
+                while bi < init_bps.len() {
+                    if all_digits(init_bps[bi]) {
+                        self.state.toggle_breakpoint(init_bps[bi].parse_int32())
+                    }
+                    bi = bi + 1
+                }
+            } else {
+                self.state.browser_dir = fs.cwd()
+                self.state.status_msg = "NO PROGRAM"
+                self.state.log("No program specified. Press 'o' to open a program.")
+            }
+            var wi : int32 = 0
+            while wi < init_watches.len() {
+                _ = self.state.add_watch(init_watches[wi])
+                wi = wi + 1
+            }
+
+            var no_input_ticks : int32 = 0
+            var is_dirty : bool = true
+            while self.is_running {
+                if self.client.poll_events() {
+                    self.state.sync_with_engine()
+                    is_dirty = true
+                    no_input_ticks = 0
+                }
+                if is_dirty {
+                    NxRenderer.render(self.term_driver, self.state, self.modal_mode, self.modal_buffer)
+                    self.term_driver.flush()
+                    io.flush()
+                    is_dirty = false
+                }
+                var ev : term.KeyEvent = term.read_key(40)
+                if ev.key != term.Key.UNKNOWN {
+                    no_input_ticks = 0
+                    self.handle_key(ev)
+                    is_dirty = true
+                } else if not is_tty {
+                    // No terminal, no input and no adapter activity for about 2 s: done (B16).
+                    no_input_ticks = no_input_ticks + 1
+                    if no_input_ticks > 50 {
+                        self.is_running = false
+                    }
+                }
+            }
+        } finally {
+            if has_raw {
+                raw_guard.exit()
+            }
+            if is_tty {
+                self.term_driver.exit_fullscreen()
+            }
+            self.client.disconnect()
+        }
+        return 0
+    }
+
+    // PgUp/PgDn move a list selection by one visible page, Home/End to its
+    // ends (the Call Stack and Breakpoints panels, which scroll with it).
+    static fn page_move(ev : term.KeyEvent, selected : int32, rows : int32, count : int32) -> int32 {
+        if count <= 0 {
+            return 0
+        }
+        var page : int32 = rows
+        if page < 1 {
+            page = 1
+        }
+        var s : int32 = selected
+        if ev.key == term.Key.PAGE_UP {
+            s = s - page
+        } else if ev.key == term.Key.PAGE_DOWN {
+            s = s + page
+        } else if ev.key == term.Key.HOME {
+            s = 0
+        } else if ev.key == term.Key.END {
+            s = count - 1
+        }
+        if s < 0 {
+            s = 0
+        }
+        if s > count - 1 {
+            s = count - 1
+        }
+        return s
+    }
+}

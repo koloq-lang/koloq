@@ -1,0 +1,713 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Compilation policies: files of rules that refuse some uses of the standard library or of any
+library in a source -- an import, a type, a function, a method -- and some constructions of the
+language. A policy is a TOML file, `<name>.policy.toml`; several apply together, and a use is
+refused as soon as one of them refuses it. Without a policy nothing is read and nothing is
+checked.
+@since 1.0
+#/
+module kqtc.policy
+
+import root
+import stdext
+import io.file
+import crypto
+import encoding.codecs
+import encoding.toml
+
+/# A use a policy refuses. #/
+export const REFUSED : string = "KQC-E376"
+/# A policy file that cannot be read, or that is not a valid policy. #/
+export const INVALID : string = "KQC-E377"
+/# A target of a policy that names nothing in the libraries it is checked against. #/
+export const NAMES_NOTHING : string = "KQC-W006"
+
+/# The format of the policy files this compiler reads. #/
+export const FORMAT : int64 = 1
+
+/# The effects of a rule on its target. #/
+export const ALLOW : string = "allow"
+export const DENY : string = "deny"
+export const HOST : string = "host"
+export const REPLACE : string = "replace"
+
+/# The constructions, types and conversions a policy may name (a closed vocabulary). #/
+export fn constructions() -> array<string> { return ["module-var", "nondeterministic-val-initializer"] }
+export fn types() -> array<string> { return ["pointer"] }
+export fn conversions() -> array<string> { return ["int-to-pointer"] }
+/# What `[[code.derived]]` may require of a class derived from its base. #/
+export fn derived_requirements() -> array<string> { return ["portable-fields", "no-exclusive-fields", "no-frozen-fields", "implements-actor-interface", "no-argument-constructor", "exported"] }
+
+/# A policy that cannot be read or is not valid: the file, the line (0 when unknown) and what is wrong. #/
+export class PolicyException extends Exception {
+    var file : string
+    var line : int32
+
+    fn init(file : string, line : int32, detail : string) {
+        super.init()
+        self.file = file
+        self.line = line
+        self.message = detail
+    }
+
+    /# The diagnostic's text: `<file>:<line>: <detail>`, the line left out when unknown. #/
+    fn text() -> string {
+        if self.line > 0 {
+            return "{self.file}:{self.line}: {self.message}"
+        }
+        return "{self.file}: {self.message}"
+    }
+}
+
+/# One rule on a name, `[[code.rule]]`. #/
+export class Rule {
+    /# The name it is on: a module, a declaration in a module, or `m.*` for a module and everything under it. #/
+    var target : string
+    var effect : string
+    /# The reason shown with a refusal, "" for none. #/
+    var message : string
+    /# What to use instead, "" for none. #/
+    var use : string
+    /# The modules the rule does not apply to. #/
+    var exceptions : array<string>
+    /# Its line in the policy file. #/
+    var line : int32
+
+    fn init() var {
+        self.target = ""
+        self.effect = ""
+        self.message = ""
+        self.use = ""
+        self.exceptions = []
+        self.line = 0
+    }
+
+    /# The module `m.*` stands for, "" when the target names one name. #/
+    fn tree_root() -> string {
+        if self.target.ends_with(".*") {
+            return self.target.substring(0, self.target.len() - 2)
+        }
+        return ""
+    }
+
+    /# Whether the rule refuses what it matches. #/
+    fn refuses() -> bool {
+        return self.effect == kqtc.policy.DENY or self.effect == kqtc.policy.REPLACE
+    }
+
+    /# Whether `owner` is one of its exceptions, or a module nested in one. #/
+    fn excepts(owner : string) -> bool {
+        for var e in self.exceptions {
+            if owner == e or owner.starts_with(e + ".") {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/# A generic rule on the code (`[[code.construction]]`, `[[code.type]]`, `[[code.conversion]]`): a name of the closed vocabulary. #/
+export class Generic {
+    var table : string
+    var name : string
+    var message : string
+    var use : string
+    var line : int32
+
+    fn init(table : string) var {
+        self.table = table
+        self.name = ""
+        self.message = ""
+        self.use = ""
+        self.line = 0
+    }
+}
+
+/# `[[code.derived]]`: what a class derived from `base` must hold. #/
+export class Derived {
+    var base : string
+    var requirements : array<string>
+    var message : string
+    var line : int32
+
+    fn init() var {
+        self.base = ""
+        self.requirements = []
+        self.message = ""
+        self.line = 0
+    }
+}
+
+/# `[[code.exports]]`: what an exported actor class must be. #/
+export class Exports {
+    /# The type every exported actor class derives from, "" for no requirement. #/
+    var derive_from : string
+    var implement_actor_interface : bool
+    var message : string
+    var line : int32
+
+    fn init() var {
+        self.derive_from = ""
+        self.implement_actor_interface = false
+        self.message = ""
+        self.line = 0
+    }
+}
+
+/# One policy file, read and checked. #/
+export class Policy {
+    var name : string
+    var about : string
+    /# The file it was read from, and the SHA-256 of its bytes (`sha256:<hex>`). #/
+    var file : string
+    var checksum : string
+    /# What happens to what no rule names: `allow` or `deny`. #/
+    var default_effect : string
+    /# Whether a module no rule names is judged by what it imports. #/
+    var deduce : bool
+    var rules : array<Rule>
+    var generics : array<Generic>
+    var derived : array<Derived>
+    var exports : array<Exports>
+
+    fn init() var {
+        self.name = ""
+        self.about = ""
+        self.file = ""
+        self.checksum = ""
+        self.default_effect = kqtc.policy.ALLOW
+        self.deduce = false
+        self.rules = []
+        self.generics = []
+        self.derived = []
+        self.exports = []
+    }
+
+    /#
+    The rule of this policy on the use of `name` (a module, or a declaration with its module
+    `owner`), -1 when none: the most precise of those that match and do not except `user`
+    (the module that uses it). A rule on a module covers its declarations, not its
+    sub-modules; `m.*` covers `m` and every module under it, and is less precise than a
+    rule on one name. Of two rules as precise, the one that refuses wins.
+    #/
+    fn rule_for(owner : string, name : string, user : string) -> int32 {
+        var best : int32 = -1
+        var best_score : int32 = -1
+        var i : int32 = 0
+        while i < self.rules.len() {
+            var r : Rule = self.rules[i]
+            var score : int32 = kqtc.policy.precision(r, owner, name)
+            if score >= 0 and not r.excepts(user) {
+                if score > best_score or (score == best_score and r.refuses() and not self.rules[best].refuses()) {
+                    best = i
+                    best_score = score
+                }
+            }
+            i = i + 1
+        }
+        return best
+    }
+}
+
+/#
+How precisely the rule `r` matches the use of `name`, a module or a declaration of the module
+`owner` (`name == owner` for the module itself): -1 when it does not match. Two points a
+segment of the target, one less for `m.*`.
+#/
+export fn precision(r : Rule, owner : string, name : string) -> int32 {
+    var root : string = r.tree_root()
+    if root.len() > 0 {
+        if owner == root or owner.starts_with(root + ".") {
+            return 2 * root.split(".").len() - 1
+        }
+        return -1
+    }
+    var t : string = r.target
+    if t == owner {
+        return 2 * t.split(".").len()
+    }
+    // A target on a declaration: inside the owner, and the name itself or a member of it.
+    if t.starts_with(owner + ".") and (name == t or name.starts_with(t + ".")) {
+        return 2 * t.split(".").len()
+    }
+    return -1
+}
+
+/# A refusal: the policy, the rule (null for the policy's default), and the chain of imports that led to it. #/
+export class Refusal {
+    var policy : string
+    var message : string
+    var use : string
+    /# What is refused, as named in the source. #/
+    var name : string
+    /# Whether `name` describes what is refused ("the module variable `x`") rather than naming it: not quoted. #/
+    var described : bool
+    /# What is wrong with it, before the rule's message ("its field `f` is not portable"), "" for nothing. #/
+    var detail : string
+    /# For a refusal deduced from imports, the modules from the user to the one refused: "a imports b, which imports c". #/
+    var chain : array<string>
+
+    fn init(policy : string, name : string) var {
+        self.policy = policy
+        self.name = name
+        self.message = ""
+        self.described = false
+        self.detail = ""
+        self.use = ""
+        self.chain = []
+    }
+
+    /# The diagnostic's message. #/
+    fn text() -> string {
+        var out : string = "`{self.name}` is refused by the policy `{self.policy}`"
+        if self.described {
+            out = "{self.name} is refused by the policy `{self.policy}`"
+        }
+        if self.detail.len() > 0 {
+            out = out + ": " + self.detail
+        }
+        if self.chain.len() > 1 {
+            out = out + ": " + self.chain[0] + " imports " + self.chain[1]
+            var k : int32 = 2
+            while k < self.chain.len() {
+                out = out + ", which imports " + self.chain[k]
+                k = k + 1
+            }
+        }
+        if self.message.len() > 0 {
+            out = out + ": " + self.message
+        }
+        return out
+    }
+}
+
+/# The policies a compilation applies, all together. Empty: nothing is checked. #/
+export class PolicySet {
+    var policies : array<Policy>
+
+    fn init() var {
+        self.policies = []
+    }
+
+    fn is_empty() -> bool {
+        return self.policies.len() == 0
+    }
+
+    /#
+    Whether a rule of some policy names a name under the library `library` (a type, a function, a
+    method, or a sub-module): only then are the uses of its declarations checked one by one.
+    #/
+    fn names_declarations_of(library : string) -> bool {
+        for var p in self.policies {
+            for var r in p.rules {
+                if r.tree_root().len() == 0 and r.target.starts_with(library + ".") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
+/# Read the policy file `path`. @throws PolicyException when it cannot be read or is not a valid policy. #/
+export fn read(path : string) -> Policy {
+    var bytes : array<uint8> = []
+    try {
+        bytes = io.file.read_bytes(path)
+    } catch (e : Exception) {
+        throw PolicyException(path, 0, "the policy file does not exist or cannot be read")
+    }
+    var text : string = ""
+    try {
+        text = io.file.read_file(path)
+    } catch (e : Exception) {
+        throw PolicyException(path, 0, "not UTF-8 text")
+    }
+    var data : encoding.toml.TomlValue = encoding.toml.toml_table()
+    try {
+        data = encoding.toml.parse(text)
+    } catch (e : encoding.toml.TomlException) {
+        throw PolicyException(path, e.line, e.message)
+    }
+    var p : Policy = kqtc.policy.from_toml(data, path)
+    p.checksum = "sha256:" + encoding.codecs.hex_encode(crypto.sha256(bytes))
+    return p
+}
+
+/# The policy a parsed file `data` holds; `file` names it in errors. @throws PolicyException when it is not valid. #/
+export fn from_toml(data : encoding.toml.TomlValue, file : string) -> Policy {
+    var p : Policy = Policy()
+    p.file = file
+    for var k in data.keys() {
+        if not ["format", "name", "about", "code", "packages"].contains(k) {
+            throw PolicyException(file, data.key_line(k), "unknown key \"{k}\" (format, name, about, code, packages)")
+        }
+    }
+    if not data.has("format") {
+        throw PolicyException(file, 0, "the key format is missing (format = 1)")
+    }
+    var format : encoding.toml.TomlValue = data["format"]
+    if not format.is_int() {
+        throw PolicyException(file, data.key_line("format"), "format must be a number (1)")
+    }
+    if format.as_int() != kqtc.policy.FORMAT {
+        throw PolicyException(file, data.key_line("format"), "format {format.as_int()} is not known (1)")
+    }
+    if not data.has("name") or not data["name"].is_string() {
+        throw PolicyException(file, data.key_line("name"), "the key name is missing or is not a string")
+    }
+    p.name = data["name"].as_string()
+    if not kqtc.policy.valid_name(p.name) {
+        throw PolicyException(file, data.key_line("name"), "the name \"{p.name}\" is not valid: lowercase letters, digits, '_' and '-', starting with a letter or a digit")
+    }
+    if data.has("about") {
+        if not data["about"].is_string() {
+            throw PolicyException(file, data.key_line("about"), "about must be a string")
+        }
+        p.about = data["about"].as_string()
+    }
+    if data.has("packages") and not data["packages"].is_table() {
+        throw PolicyException(file, data.key_line("packages"), "[packages] must be a table")
+    }
+    if data.has("code") {
+        var code : encoding.toml.TomlValue = data["code"]
+        if not code.is_table() {
+            throw PolicyException(file, data.key_line("code"), "[code] must be a table")
+        }
+        kqtc.policy._read_code(p, code, file)
+    }
+    return p
+}
+
+/# Whether `name` is a valid policy name: `[a-z0-9][a-z0-9_-]*`. #/
+export fn valid_name(name : string) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    var i : int32 = 0
+    for var c in name.chars() {
+        var letter : bool = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9')
+        if not letter and (i == 0 or (c != '_' and c != '-')) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn _read_code(var p : Policy, code : encoding.toml.TomlValue, file : string) {
+    for var k in code.keys() {
+        var line : int32 = code.key_line(k)
+        if k == "default" {
+            var v : encoding.toml.TomlValue = code[k]
+            if not v.is_string() or (v.as_string() != kqtc.policy.ALLOW and v.as_string() != kqtc.policy.DENY) {
+                throw PolicyException(file, line, "default must be \"allow\" or \"deny\"")
+            }
+            p.default_effect = v.as_string()
+        } else if k == "deduce" {
+            if not code[k].is_bool() {
+                throw PolicyException(file, line, "deduce must be true or false")
+            }
+            p.deduce = code[k].as_bool()
+        } else if k == "rule" {
+            for var t in kqtc.policy._tables(code, k, file) {
+                p.rules.append(kqtc.policy._read_rule(t, file, line))
+            }
+        } else if k == "construction" or k == "type" or k == "conversion" {
+            for var t in kqtc.policy._tables(code, k, file) {
+                p.generics.append(kqtc.policy._read_generic(k, t, file, line))
+            }
+        } else if k == "derived" {
+            for var t in kqtc.policy._tables(code, k, file) {
+                p.derived.append(kqtc.policy._read_derived(t, file, line))
+            }
+        } else if k == "exports" {
+            for var t in kqtc.policy._tables(code, k, file) {
+                p.exports.append(kqtc.policy._read_exports(t, file, line))
+            }
+        } else {
+            throw PolicyException(file, line, "unknown key \"{k}\" in [code] (default, deduce, rule, construction, type, conversion, derived, exports)")
+        }
+    }
+}
+
+/# The tables of the array of tables `[[code.<key>]]`. #/
+fn _tables(code : encoding.toml.TomlValue, key : string, file : string) -> array<encoding.toml.TomlValue> {
+    var v : encoding.toml.TomlValue = code[key]
+    if not v.is_array() {
+        throw PolicyException(file, code.key_line(key), "{key} must be written [[code.{key}]]")
+    }
+    var out : array<encoding.toml.TomlValue> = []
+    var i : int32 = 0
+    while i < v.len() {
+        if not v[i].is_table() {
+            throw PolicyException(file, code.key_line(key), "{key} must be written [[code.{key}]]")
+        }
+        out.append(v[i])
+        i = i + 1
+    }
+    return out
+}
+
+/# The line of `key` in the table `t`, else `fallback`. #/
+fn _line(t : encoding.toml.TomlValue, key : string, fallback : int32) -> int32 {
+    var line : int32 = t.key_line(key)
+    if line > 0 {
+        return line
+    }
+    return fallback
+}
+
+fn _string(t : encoding.toml.TomlValue, key : string, file : string, fallback : int32) -> string {
+    if not t[key].is_string() {
+        throw PolicyException(file, kqtc.policy._line(t, key, fallback), "{key} must be a string")
+    }
+    return t[key].as_string()
+}
+
+fn _first_line(t : encoding.toml.TomlValue, fallback : int32) -> int32 {
+    var line : int32 = 0
+    for var k in t.keys() {
+        var l : int32 = t.key_line(k)
+        if l > 0 and (line == 0 or l < line) {
+            line = l
+        }
+    }
+    if line > 0 {
+        return line
+    }
+    return fallback
+}
+
+fn _read_rule(t : encoding.toml.TomlValue, file : string, fallback : int32) -> Rule {
+    var r : Rule = Rule()
+    r.line = kqtc.policy._first_line(t, fallback)
+    for var k in t.keys() {
+        if k == "target" {
+            r.target = kqtc.policy._string(t, k, file, r.line)
+        } else if k == "effect" {
+            r.effect = kqtc.policy._string(t, k, file, r.line)
+        } else if k == "message" {
+            r.message = kqtc.policy._string(t, k, file, r.line)
+        } else if k == "use" {
+            r.use = kqtc.policy._string(t, k, file, r.line)
+        } else if k == "exceptions" {
+            var list : encoding.toml.TomlValue = t[k]
+            var ok : bool = list.is_array()
+            var i : int32 = 0
+            while ok and i < list.len() {
+                if not list[i].is_string() {
+                    ok = false
+                } else {
+                    r.exceptions.append(list[i].as_string())
+                }
+                i = i + 1
+            }
+            if not ok {
+                throw PolicyException(file, kqtc.policy._line(t, k, r.line), "exceptions must be a list of module names")
+            }
+        } else {
+            throw PolicyException(file, kqtc.policy._line(t, k, r.line), "unknown key \"{k}\" in [[code.rule]] (target, effect, message, use, exceptions)")
+        }
+    }
+    if r.target.len() == 0 {
+        throw PolicyException(file, r.line, "[[code.rule]] needs a target")
+    }
+    if not kqtc.policy.valid_target(r.target) {
+        throw PolicyException(file, kqtc.policy._line(t, "target", r.line), "the target \"{r.target}\" is not a name: dotted identifiers, a * only at the end (net.*)")
+    }
+    if not [kqtc.policy.ALLOW, kqtc.policy.DENY, kqtc.policy.HOST, kqtc.policy.REPLACE].contains(r.effect) {
+        throw PolicyException(file, kqtc.policy._line(t, "effect", r.line), "unknown effect \"{r.effect}\" (allow, deny, host, replace)")
+    }
+    if r.refuses() and r.message.len() == 0 {
+        throw PolicyException(file, r.line, "{r.effect} needs a message")
+    }
+    if r.effect == kqtc.policy.REPLACE and r.use.len() == 0 {
+        throw PolicyException(file, r.line, "replace needs use")
+    }
+    if r.use.len() > 0 and not r.refuses() {
+        throw PolicyException(file, kqtc.policy._line(t, "use", r.line), "use is for deny and replace")
+    }
+    return r
+}
+
+/# Whether `t` is a target: dotted identifiers, optionally ended by `.*`. #/
+export fn valid_target(t : string) -> bool {
+    var body : string = t
+    if body.ends_with(".*") {
+        body = body.substring(0, body.len() - 2)
+    }
+    if body.len() == 0 {
+        return false
+    }
+    for var part in body.split(".") {
+        if part.len() == 0 {
+            return false
+        }
+        var i : int32 = 0
+        for var c in part.chars() {
+            var ok : bool = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or (i > 0 and c >= '0' and c <= '9')
+            if not ok {
+                return false
+            }
+            i = i + 1
+        }
+    }
+    return true
+}
+
+fn _read_generic(table : string, t : encoding.toml.TomlValue, file : string, fallback : int32) -> Generic {
+    var g : Generic = Generic(table)
+    g.line = kqtc.policy._first_line(t, fallback)
+    for var k in t.keys() {
+        if k == "name" {
+            g.name = kqtc.policy._string(t, k, file, g.line)
+        } else if k == "message" {
+            g.message = kqtc.policy._string(t, k, file, g.line)
+        } else if k == "use" {
+            g.use = kqtc.policy._string(t, k, file, g.line)
+        } else {
+            throw PolicyException(file, kqtc.policy._line(t, k, g.line), "unknown key \"{k}\" in [[code.{table}]] (name, message, use)")
+        }
+    }
+    var known : array<string> = kqtc.policy.vocabulary(table)
+    if not known.contains(g.name) {
+        throw PolicyException(file, kqtc.policy._line(t, "name", g.line), "unknown {table} \"{g.name}\" ({known.join(", ")})")
+    }
+    if g.message.len() == 0 {
+        throw PolicyException(file, g.line, "[[code.{table}]] needs a message")
+    }
+    return g
+}
+
+fn _read_derived(t : encoding.toml.TomlValue, file : string, fallback : int32) -> Derived {
+    var d : Derived = Derived()
+    d.line = kqtc.policy._first_line(t, fallback)
+    for var k in t.keys() {
+        if k == "base" {
+            d.base = kqtc.policy._string(t, k, file, d.line)
+        } else if k == "message" {
+            d.message = kqtc.policy._string(t, k, file, d.line)
+        } else if kqtc.policy.derived_requirements().contains(k) {
+            if not t[k].is_bool() {
+                throw PolicyException(file, kqtc.policy._line(t, k, d.line), "{k} must be true or false")
+            }
+            if t[k].as_bool() {
+                d.requirements.append(k)
+            }
+        } else {
+            throw PolicyException(file, kqtc.policy._line(t, k, d.line), "unknown requirement \"{k}\" in [[code.derived]] (base, message, {kqtc.policy.derived_requirements().join(", ")})")
+        }
+    }
+    if d.base.len() == 0 or not kqtc.policy.valid_target(d.base) or d.base.ends_with(".*") {
+        throw PolicyException(file, d.line, "[[code.derived]] needs a base: a type (acme.Entity)")
+    }
+    if d.message.len() == 0 {
+        throw PolicyException(file, d.line, "[[code.derived]] needs a message")
+    }
+    return d
+}
+
+fn _read_exports(t : encoding.toml.TomlValue, file : string, fallback : int32) -> Exports {
+    var x : Exports = Exports()
+    x.line = kqtc.policy._first_line(t, fallback)
+    for var k in t.keys() {
+        if k == "actor-classes-derive-from" {
+            x.derive_from = kqtc.policy._string(t, k, file, x.line)
+        } else if k == "actor-classes-implement-actor-interface" {
+            if not t[k].is_bool() {
+                throw PolicyException(file, kqtc.policy._line(t, k, x.line), "{k} must be true or false")
+            }
+            x.implement_actor_interface = t[k].as_bool()
+        } else if k == "message" {
+            x.message = kqtc.policy._string(t, k, file, x.line)
+        } else {
+            throw PolicyException(file, kqtc.policy._line(t, k, x.line), "unknown key \"{k}\" in [[code.exports]] (actor-classes-derive-from, actor-classes-implement-actor-interface, message)")
+        }
+    }
+    if x.message.len() == 0 {
+        throw PolicyException(file, x.line, "[[code.exports]] needs a message")
+    }
+    return x
+}
+
+/# The names the table `[[code.<table>]]` may give: construction, type or conversion. #/
+export fn vocabulary(table : string) -> array<string> {
+    if table == "type" {
+        return kqtc.policy.types()
+    }
+    if table == "conversion" {
+        return kqtc.policy.conversions()
+    }
+    return kqtc.policy.constructions()
+}
+
+/#
+How the policy `p` judges the module `name` that `user` imports: a refusal, or one whose
+`policy` is "" when it is allowed. A rule on the module decides; `allow` and `host` are
+trust boundaries, its own imports not judged. A module no rule names is allowed by a
+policy that allows by default, and by one that denies by default only through
+`deduce`: when everything it imports is allowed, its library's imports read in `deps`
+(library name -> the libraries it imports). The modules in `implicit` are always there,
+allowed unless a rule names them.
+#/
+export fn judge_module(p : Policy, name : string, user : string, deps : map<string, array<string>>, implicit : array<string>) -> Refusal {
+    var seen : map<string, bool> = {}
+    var r : Refusal = kqtc.policy._judge(p, name, user, deps, implicit, seen)
+    if r.chain.len() > 0 {
+        r.chain.insert(0, user)
+    }
+    return r
+}
+
+fn _judge(p : Policy, name : string, user : string, deps : map<string, array<string>>, implicit : array<string>, var seen : map<string, bool>) -> Refusal {
+    var allowed : Refusal = Refusal("", name)
+    var i : int32 = p.rule_for(name, name, user)
+    if i >= 0 {
+        var rule : Rule = p.rules[i]
+        if not rule.refuses() {
+            return allowed
+        }
+        var out : Refusal = Refusal(p.name, name)
+        out.message = rule.message
+        out.use = rule.use
+        return out
+    }
+    if implicit.contains(name) or p.default_effect == kqtc.policy.ALLOW {
+        return allowed
+    }
+    var refused : Refusal = Refusal(p.name, name)
+    refused.message = "it is not one of the modules the policy allows"
+    if not p.deduce {
+        return refused
+    }
+    if name in seen {
+        return allowed
+    }
+    seen[name] = true
+    var library : string = name.split(".")[0]
+    if not (library in deps) {
+        return refused
+    }
+    for var dep in deps[library] {
+        if dep == library {
+            continue
+        }
+        var below : Refusal = kqtc.policy._judge(p, dep, library, deps, implicit, seen)
+        if below.policy.len() > 0 {
+            var out : Refusal = Refusal(p.name, name)
+            out.message = below.message
+            out.use = below.use
+            out.chain = [name]
+            if below.chain.len() > 0 {
+                out.chain.extend(below.chain)
+            } else {
+                out.chain.append(dep)
+            }
+            return out
+        }
+    }
+    return allowed
+}

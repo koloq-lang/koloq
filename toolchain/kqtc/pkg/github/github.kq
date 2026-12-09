@@ -1,0 +1,433 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Hosting a built package on GitHub (`koloq` specification 9.8): the upload targets
+(`github:<owner>/<repo>[@<tag>]`), the default one of a repository on github.com, the
+token (`GH_TOKEN`, `GITHUB_TOKEN`, `gh auth token`), and the upload itself -- the release
+of the tag looked up or created, an asset of the same bytes kept, of other bytes refused,
+otherwise the archive sent. The token is never printed, written to a file, nor passed on
+a command line.
+
+`KOLOQ_GITHUB_API` replaces `https://api.github.com`, for the tests (a local server that
+answers as the API does).
+@since 1.0
+#/
+module kqtc.pkg.github
+
+import root
+import kqtc.names
+import stdext
+import os
+import process
+import time
+import encoding.json
+import net.http
+import net.url
+import kqtc.pkg.errors
+import kqtc.pkg.util
+
+/# An upload target (9.8 rule 1). #/
+export class Target {
+    /# The repository's owner. #/
+    var owner : string
+    /# The repository. #/
+    var repo : string
+    /# The release's tag, "" for the version's. #/
+    var tag : string
+
+    /# A target. @param owner The owner. @param repo The repository. @param tag The tag, "" for the version's. #/
+    fn init(owner : string, repo : string, tag : string) var {
+        self.owner = owner
+        self.repo = repo
+        self.tag = tag
+    }
+
+    /# `github:<owner>/<repo>[@<tag>]`. @returns The text. #/
+    fn text() -> string {
+        if self.tag.len() > 0 {
+            return "github:{self.owner}/{self.repo}@{self.tag}"
+        }
+        return "github:{self.owner}/{self.repo}"
+    }
+}
+
+/#
+Reads an upload target: `github:<owner>/<repo>` or `github:<owner>/<repo>@<tag>`.
+@param text  The target.
+@returns     It.
+#/
+export fn parse_target(text : string) -> Target {
+    if not text.starts_with("github:") {
+        kqtc.pkg.errors.orchestrator_error("unknown upload target '{text}': expected github:<owner>/<repo> or oci://<registry>/<repository>", "")
+    }
+    var body : string = text.substring(7, text.len())
+    var tag : string = ""
+    var at : int32 = body.find("@")
+    if at >= 0 {
+        tag = body.substring(at + 1, body.len())
+        body = body.substring(0, at)
+    }
+    var parts : array<string, 0> = body.split("/")
+    if parts.len() != 2 or parts[0].len() == 0 or parts[1].len() == 0 or (at >= 0 and tag.len() == 0) {
+        kqtc.pkg.errors.orchestrator_error("unknown upload target '{text}': expected github:<owner>/<repo> or oci://<registry>/<repository>", "")
+    }
+    return Target(parts[0], parts[1], tag)
+}
+
+/#
+The default target of a repository (9.8 rule 2): `github:<owner>/<repo>` for one on
+github.com (`https://github.com/o/r[.git]`, `git@github.com:o/r[.git]`,
+`ssh://git@github.com/o/r[.git]`), "" otherwise.
+@param url  The repository's URL.
+@returns    The target's text, or "".
+#/
+export fn default_target(url : string) -> string {
+    var rest : string = ""
+    for var prefix in ["https://github.com/", "http://github.com/", "git@github.com:", "ssh://git@github.com/"] {
+        if url.starts_with(prefix) {
+            rest = url.substring(prefix.len(), url.len())
+        }
+    }
+    if rest.ends_with("/") {
+        rest = rest.substring(0, rest.len() - 1)
+    }
+    if rest.ends_with(".git") {
+        rest = rest.substring(0, rest.len() - 4)
+    }
+    var parts : array<string, 0> = rest.split("/")
+    if parts.len() != 2 or parts[0].len() == 0 or parts[1].len() == 0 {
+        return ""
+    }
+    return "github:{parts[0]}/{parts[1]}"
+}
+
+/# The API's root: `KOLOQ_GITHUB_API`, else `https://api.github.com`. @returns It, without a final `/`. #/
+export fn api_base() -> string {
+    var base : string = kqtc.names.env("GITHUB_API", "https://api.github.com")
+    if base.ends_with("/") {
+        base = base.substring(0, base.len() - 1)
+    }
+    return base
+}
+
+/#
+The token (9.8 rule 3): `GH_TOKEN`, else `GITHUB_TOKEN`, else what `gh auth token` prints
+when `gh` is on the `PATH`; "" for none.
+@returns  The token.
+#/
+export fn token() -> string {
+    for var name in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        var value : string = os.get_env_or(name, "").trim()
+        if value.len() > 0 {
+            return value
+        }
+    }
+    if kqtc.pkg.util.which("gh").len() == 0 {
+        return ""
+    }
+    var out : string = ""
+    try {
+        var o : process.Output = process.Command.create("gh").args(["auth", "token"]).output_timeout(time.Duration.from_seconds(30))
+        if o.code == 0 {
+            out = o.stdout.from_utf8().trim()
+        }
+    } catch (e : process.ProcessException) {
+        out = ""
+    }
+    return out
+}
+
+/# A client sending the token and the API's headers. #/
+fn _client(token : string) -> net.http.Client {
+    var client : net.http.Client = net.http.Client()
+    client.set_follow_redirects(5)
+    client.set_timeout(time.Duration.from_seconds(300))
+    // The proxy of the environment, as every download (spec 5.7 rule 9).
+    var problem : string = ""
+    try {
+        client.proxy_from_environment()
+    } catch (e : net.http.HttpException) {
+        problem = e.message
+    }
+    if problem.len() > 0 {
+        kqtc.pkg.errors.cli_error("the environment's proxy: {problem}", "")
+    }
+    client.set_default_header("User-Agent", "koloq")
+    client.set_default_header("Accept", "application/vnd.github+json")
+    client.set_default_header("X-GitHub-Api-Version", "2022-11-28")
+    if token.len() > 0 {
+        client.set_default_header("Authorization", "Bearer " + token)
+    }
+    return client
+}
+
+/# Sends `request`; an HTTP failure is an error naming `what`. #/
+fn _send(client : net.http.Client, request : net.http.Request, what : string) -> net.http.Response {
+    var failure : string = ""
+    var response : net.http.Response = net.http.Response(0)
+    try {
+        response = client.send(request)
+    } catch (e : net.http.HttpException) {
+        failure = e.message
+    }
+    if failure.len() > 0 {
+        kqtc.pkg.errors.orchestrator_error("{what}: {failure}", "")
+    }
+    return response
+}
+
+/# The JSON of `response`, which must have `status`. #/
+fn _json(response : net.http.Response, status : int32, what : string) -> encoding.json.JsonValue {
+    if response.status() != status {
+        var detail : string = response.text()
+        if detail.len() > 200 {
+            detail = detail.substring(0, 200)
+        }
+        kqtc.pkg.errors.orchestrator_error("{what}: HTTP {response.status()} {detail}", "")
+    }
+    return encoding.json.parse(response.text())
+}
+
+/# The string `key` of `value`, "" when absent. #/
+fn _str(value : encoding.json.JsonValue, key : string) -> string {
+    if value.has(key) and not value[key].is_null() {
+        return value[key].as_string()
+    }
+    return ""
+}
+
+/#
+The release of `tag` (9.8 rule 4), created when there is none: named `title`, neither
+draft nor pre-release unless `prerelease`.
+#/
+fn _release(client : net.http.Client, target : Target, tag : string, title : string, prerelease : bool) -> encoding.json.JsonValue {
+    var repo : string = "{api_base()}/repos/{target.owner}/{target.repo}"
+    var found : net.http.Response = _send(client, net.http.Request(enum net.http.Method.GET, net.url.parse(repo + "/releases/tags/" + tag)), target.text())
+    if found.status() == 200 {
+        return encoding.json.parse(found.text())
+    }
+    if found.status() != 404 {
+        _ = _json(found, 200, "{target.text()}: release {tag}")
+    }
+    var body : encoding.json.JsonValue = encoding.json.json_object()
+    body.set("tag_name", encoding.json.json_string(tag))
+    body.set("name", encoding.json.json_string(title))
+    body.set("draft", encoding.json.json_bool(false))
+    body.set("prerelease", encoding.json.json_bool(prerelease))
+    var create : net.http.Request = net.http.Request(enum net.http.Method.POST, net.url.parse(repo + "/releases"))
+    create.headers().set("Content-Type", "application/json")
+    // JSON goes out as UTF-8 (RFC 8259): the title may have any character.
+    create.set_body(encoding.json.stringify(body).encode_utf8())
+    return _json(_send(client, create, target.text()), 201, "{target.text()}: creating the release {tag}")
+}
+
+/# The bytes of the asset `asset` (its API `url`). #/
+fn _asset_bytes(client : net.http.Client, asset : encoding.json.JsonValue, what : string) -> array<uint8, 0> {
+    var get : net.http.Request = net.http.Request(enum net.http.Method.GET, net.url.parse(_str(asset, "url")))
+    get.headers().set("Accept", "application/octet-stream")
+    var response : net.http.Response = _send(client, get, what)
+    if response.status() != 200 {
+        kqtc.pkg.errors.orchestrator_error("{what}: HTTP {response.status()}", "")
+    }
+    return response.body()
+}
+
+/#
+Uploads `data` as the asset `file` of the release of `tag` (9.8 rule 4).
+@param target      Where.
+@param tag         The release's tag (the target's own when it names one).
+@param file        The asset's name.
+@param data        Its bytes.
+@param title       The release's name, if it is created.
+@param prerelease  Create it as a pre-release.
+@returns           The asset's download URL.
+#/
+export fn upload(target : Target, tag : string, file : string, data : array<uint8, 0>, title : string, prerelease : bool) -> string {
+    var tok : string = token()
+    if tok.len() == 0 {
+        kqtc.pkg.errors.orchestrator_error("{target.text()}: no token: set GH_TOKEN, or log in with gh auth login", "")
+    }
+    var client : net.http.Client = _client(tok)
+    var release_tag : string = tag
+    if target.tag.len() > 0 {
+        release_tag = target.tag
+    }
+    var release : encoding.json.JsonValue = _release(client, target, release_tag, title, prerelease)
+    if release.has("assets") {
+        var assets : encoding.json.JsonValue = release["assets"]
+        var i : int32 = 0
+        while i < assets.len() {
+            if _str(assets[i], "name") == file {
+                var existing : array<uint8, 0> = _asset_bytes(client, assets[i], "{target.text()}: {file}")
+                if existing != data {
+                    kqtc.pkg.errors.orchestrator_error("{target.text()}: release {release_tag} already has {file}, with other bytes", "")
+                }
+                return _str(assets[i], "browser_download_url")
+            }
+            i = i + 1
+        }
+    }
+    var upload_url : string = _str(release, "upload_url")
+    var brace : int32 = upload_url.find("{{")
+    if brace >= 0 {
+        upload_url = upload_url.substring(0, brace)
+    }
+    var post : net.http.Request = net.http.Request(enum net.http.Method.POST, net.url.parse(upload_url + "?name=" + file))
+    post.headers().set("Content-Type", "application/octet-stream")
+    post.set_body(data)
+    var asset : encoding.json.JsonValue = _json(_send(client, post, "{target.text()}: uploading {file}"), 201, "{target.text()}: uploading {file}")
+    return _str(asset, "browser_download_url")
+}
+
+/#
+Downloads a GitHub release asset through the API with the token (9.8 rule 5), for a
+private repository: `https://github.com/<o>/<r>/releases/download/<tag>/<file>`.
+@param url  The asset's download URL.
+@returns    Its bytes, or an empty array when `url` is not one, or there is no token.
+#/
+export fn download_asset(url : string) -> array<uint8, 0> {
+    var none : array<uint8, 0> = []
+    var prefix : string = "https://github.com/"
+    var tok : string = ""
+    if url.starts_with(prefix) {
+        tok = token()
+    }
+    if tok.len() == 0 {
+        return none
+    }
+    var parts : array<string, 0> = url.substring(prefix.len(), url.len()).split("/")
+    if parts.len() != 6 or parts[2] != "releases" or parts[3] != "download" {
+        return none
+    }
+    var client : net.http.Client = _client(tok)
+    var target : Target = Target(parts[0], parts[1], parts[4])
+    var found : net.http.Response = _send(client, net.http.Request(enum net.http.Method.GET, net.url.parse("{api_base()}/repos/{parts[0]}/{parts[1]}/releases/tags/{parts[4]}")), target.text())
+    if found.status() != 200 {
+        return none
+    }
+    var release : encoding.json.JsonValue = encoding.json.parse(found.text())
+    var assets : encoding.json.JsonValue = release["assets"]
+    var i : int32 = 0
+    while i < assets.len() {
+        if _str(assets[i], "name") == parts[5] {
+            return _asset_bytes(client, assets[i], url)
+        }
+        i = i + 1
+    }
+    return none
+}
+
+/# A release's tag and its assets: names and download URLs. #/
+export class Release {
+    var tag : string
+    var names : array<string, 0>
+    var urls : array<string, 0>
+
+    fn init(tag : string) var {
+        self.tag = tag
+        self.names = []
+        self.urls = []
+    }
+}
+
+/#
+The release of `tag` of `<owner>/<repo>`, or its latest one that is neither a draft nor a
+pre-release when `tag` is "" (spec 6.12.2 rule 1, the `github:` form), through the API with
+the token when there is one (a private repository's too).
+@param owner  The owner.
+@param repo   The repository.
+@param tag    The tag, "" for the latest release.
+@returns      The release.
+@throws kqtc.pkg.errors.OrchestratorException  No such release.
+#/
+export fn release_of(owner : string, repo : string, tag : string) -> Release {
+    var client : net.http.Client = _client(token())
+    var what : string = "github:{owner}/{repo}"
+    var path : string = "/releases/latest"
+    if tag.len() > 0 {
+        path = "/releases/tags/" + tag
+        what = what + "@" + tag
+    }
+    var response : net.http.Response = _send(client, net.http.Request(enum net.http.Method.GET, net.url.parse("{api_base()}/repos/{owner}/{repo}{path}")), what)
+    if response.status() == 404 {
+        var hint : string = ""
+        if token().len() == 0 {
+            hint = " (a private repository needs a token: GH_TOKEN, or gh auth login)"
+        }
+        kqtc.pkg.errors.orchestrator_error("{what}: no such release{hint}", "")
+    }
+    var json : encoding.json.JsonValue = _json(response, 200, what)
+    var out : Release = Release(_str(json, "tag_name"))
+    var assets : encoding.json.JsonValue = json["assets"]
+    var i : int32 = 0
+    while i < assets.len() {
+        out.names.append(_str(assets[i], "name"))
+        out.urls.append(_str(assets[i], "browser_download_url"))
+        i = i + 1
+    }
+    return out
+}
+
+/# The account's fork of a repository: where to push, and its owner. #/
+export class Fork {
+    var clone_url : string
+    var owner : string
+
+    fn init(clone_url : string, owner : string) var {
+        self.clone_url = clone_url
+        self.owner = owner
+    }
+}
+
+fn _needs_token(what : string) -> string {
+    var tok : string = token()
+    if tok.len() == 0 {
+        kqtc.pkg.errors.orchestrator_error("{what}: no token: set GH_TOKEN, or log in with gh auth login", "")
+    }
+    return tok
+}
+
+/#
+The token's account's fork of `<owner>/<repo>`, made when it has none (GitHub answers with
+the existing one) (spec 6.16, `--pull-request`).
+@param owner  The repository's owner.
+@param repo   The repository.
+@returns      The fork.
+#/
+export fn fork(owner : string, repo : string) -> Fork {
+    var what : string = "github:{owner}/{repo}"
+    var client : net.http.Client = _client(_needs_token(what))
+    var request : net.http.Request = net.http.Request(enum net.http.Method.POST, net.url.parse("{api_base()}/repos/{owner}/{repo}/forks"))
+    request.headers().set("Content-Type", "application/json")
+    request.set_body("{{}}".bytes())
+    var response : net.http.Response = _send(client, request, what)
+    if response.status() != 202 and response.status() != 200 {
+        _ = _json(response, 202, what + " (fork)")
+    }
+    var json : encoding.json.JsonValue = encoding.json.parse(response.text())
+    var login : string = ""
+    if json.has("owner") {
+        login = _str(json["owner"], "login")
+    }
+    return Fork(_str(json, "clone_url"), login)
+}
+
+/#
+Opens a pull request of `head` (`<fork owner>:<branch>`) into `base` of `<owner>/<repo>`.
+@returns  Its URL.
+#/
+export fn open_pull(owner : string, repo : string, head : string, base : string, title : string) -> string {
+    var what : string = "github:{owner}/{repo}"
+    var client : net.http.Client = _client(_needs_token(what))
+    var body : encoding.json.JsonValue = encoding.json.json_object()
+    body.set("title", encoding.json.json_string(title))
+    body.set("head", encoding.json.json_string(head))
+    body.set("base", encoding.json.json_string(base))
+    body.set("body", encoding.json.json_string("Opened by koloq publish --pull-request."))
+    var request : net.http.Request = net.http.Request(enum net.http.Method.POST, net.url.parse("{api_base()}/repos/{owner}/{repo}/pulls"))
+    request.headers().set("Content-Type", "application/json")
+    // JSON goes out as UTF-8 (RFC 8259): the title may have any character.
+    request.set_body(encoding.json.stringify(body).encode_utf8())
+    var json : encoding.json.JsonValue = _json(_send(client, request, what), 201, what + " (pull request)")
+    return _str(json, "html_url")
+}

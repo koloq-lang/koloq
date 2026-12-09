@@ -1,0 +1,538 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Active reflection: read/write fields by name, invoke methods and functions by
+name, and instantiate types dynamically, on values described by
+`lang.rtti` metadata. Designed for `.kqd` modules loaded at runtime via
+`lang.dynlib` (the static program's own symbol table/RTTI is pruned at
+link time - see `lang.dynlib`'s own module header). Explicit import:
+`import lang.reflect`.
+
+`invoke`/`has_method`/`call`/`has_function`/`get_global`/`set_global`/
+`create_by_name`/`spawn_by_name` take/match the compiler-MANGLED symbol name (e.g.
+`greeter_Greeter@greet_2`, `greeter_add_0`), not the bare source-level name
+- the same documented deviation as `lang.dynlib`'s `has`/`type_by_name`
+(see its module header); discover the real names via `Module.exports()`.
+
+@since 1.0
+#/
+module lang.reflect
+
+#require(library="base.kqs")
+import root
+import lang.rtti
+import lang.dynlib
+
+// --- Native bindings -----------------------------------------------------------
+
+// Exported despite being internal (double-underscore, not part of the public
+// API): Any.unbox<T>'s real Koloq body calls this directly, and a generic
+// method with a body is RE-PARSED at each cross-module call site (same
+// mechanism/limitation documented in serialize.kq for __serialize_decode) -
+// a private/non-exported binding from the DECLARING module is invisible to
+// that re-parse, so the call fails to resolve ("Unknown identifier") for any
+// caller outside this module. Must stay exported for unbox<T> to work at all
+// cross-module.
+#native(function="reflect_unbox", id=0x1502)
+export fn __reflect_unbox<T>(box : uint64, boxed_type_id : uint64, probe : array<T>) -> T
+
+#native(function="reflect_to_string", id=0x1504)
+fn __reflect_to_string(box : uint64, type_id : uint64) -> string
+
+#native(function="reflect_get_field", id=0x1505)
+fn __reflect_get_field(box : uint64, type_id : uint64, name : string) -> Any
+
+#native(function="reflect_set_field", id=0x1506)
+fn __reflect_set_field(box : uint64, type_id : uint64, name : string, value_box : uint64, value_type_id : uint64) -> bool
+
+#native(function="reflect_has_field", id=0x1507)
+fn __reflect_has_field(type_id : uint64, name : string) -> bool
+
+#native(function="reflect_invoke", id=0x1508)
+fn __reflect_invoke(box : uint64, type_id : uint64, name : string, args : array<Any>) -> Any
+
+#native(function="reflect_invoke_void", id=0x1509)
+fn __reflect_invoke_void(box : uint64, type_id : uint64, name : string, args : array<Any>) -> bool
+
+#native(function="reflect_has_method", id=0x150A)
+fn __reflect_has_method(type_id : uint64, name : string) -> bool
+
+#native(function="reflect_create", id=0x1510)
+fn __reflect_create(type_id : uint64, args : array<Any>) -> Any
+
+#native(function="reflect_spawn", id=0x1512)
+fn __reflect_spawn(type_id : uint64) -> root.Actor
+
+#native(function="reflect_call", id=0x150B)
+fn __reflect_call(name : string, args : array<Any>) -> Any
+
+#native(function="reflect_call_void", id=0x150C)
+fn __reflect_call_void(name : string, args : array<Any>) -> bool
+
+#native(function="dynlib_call", id=0x120A)
+fn __dynlib_call(handle : int64, name : string, args : array<Any>) -> Any
+
+#native(function="dynlib_call_void", id=0x120B)
+fn __dynlib_call_void(handle : int64, name : string, args : array<Any>) -> bool
+
+#native(function="reflect_has_function", id=0x150D)
+fn __reflect_has_function(name : string) -> bool
+
+#native(function="reflect_get_global", id=0x150E)
+fn __reflect_get_global(name : string) -> Any
+
+#native(function="reflect_set_global", id=0x150F)
+fn __reflect_set_global(name : string, value_box : uint64, value_type_id : uint64) -> bool
+
+#native(function="reflect_global_type_by_name", id=0x1511)
+fn __reflect_global_type_by_name(type_name : string) -> uint64
+
+// uint64 sentinel natives use to mark a resolution failure (field/method/
+// function/global/type not found) inside the `_box` of a returned `Any` -
+// matches lang.dynlib.kq's own DYNLIB_TYPE_BY_NAME sentinel convention.
+// Compared against directly (18446744073709551615) at each call site below,
+// same as rtti.kq's/dynlib.kq's own sentinel checks.
+
+// --- Exception ----------------------------------------------------------------
+
+/#
+Reflection error: field/method/function/global/type inexistent or not
+public, an incompatible type (box/unbox), an arity/type mismatch on
+invocation, an instance from a `const` value, a type that is not
+instantiable, or a target outside a loaded `.kqd` module.
+@since 1.0
+#/
+export class ReflectException extends root.Exception {
+    /# Builds the reflection exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// The exception, its message naming what was not found or refused.
+fn __refused(message : string) -> ReflectException {
+    var e : ReflectException = ReflectException()
+    e.message = message
+    return e
+}
+
+// The name of the type of `v`, for a message.
+fn __type_name(v : Any) -> string {
+    return v.type().name()
+}
+
+// --- Any -------------------------------------------------------------------
+
+/#
+Boxed value of a type determined at runtime (the VM's handle of the value +
+its `TypeInfo`). Cornerstone of reflection: input/output of every dynamic
+access. Only the reflection functions make one that names a value: the VM
+keeps each boxed value under a handle, and refuses a handle it did not make,
+or one of another actor.
+@since 1.0
+#/
+export class Any {
+    private var _box : uint64
+    private var _type_id : uint64
+
+    /# Internal: use `box`/`get_field`/`invoke`/… instead; an `Any` made so names no value. #/
+    fn init(box : uint64, type_id : uint64) {
+        self._box = box
+        self._type_id = type_id
+    }
+
+    /# The VM's handle of the value: what the reflection natives take. #/
+    fn __box() -> uint64 {
+        return self._box
+    }
+
+    /# The id of the value's type. #/
+    fn __type_id() -> uint64 {
+        return self._type_id
+    }
+
+    /# Dynamic type of the boxed value. @returns The `TypeInfo`. #/
+    fn type() -> lang.rtti.TypeInfo {
+        return lang.rtti.TypeInfo(self._type_id)
+    }
+
+    /#
+    Unboxes the value to a concrete type.
+    @typeparam T  The expected type.
+    @returns      The typed value.
+    @throws ReflectException  If the boxed type is not compatible with `T`.
+    #/
+    fn unbox<T>() -> T {
+        // Inlines is_a<T>'s own check rather than calling it (self.is_a<T>())
+        // - a nested generic-method call from within a generic method body
+        // that is itself re-parsed at an external, cross-module call site
+        // used to fail to link ("Unresolved external symbol ..._N") - a
+        // narrower variant of the "generic free function with a body"
+        // cross-module limitation (rtti.kq's type_of<T> doc-comment),
+        // apparently also reachable through two NESTED levels of generic
+        // method re-parsing even though a single level (a method calling a
+        // sibling generic method, both only ever reached directly) worked
+        // fine. Related cross-module generic-body bugs have since been
+        // fixed; this exact nested-method case has not been re-verified.
+        var probe : array<T> = []
+        var expected : lang.rtti.TypeInfo = lang.rtti.type_of(probe).element_type()
+        var compatible : bool = expected.type_id() == self._type_id
+        var boxed : lang.rtti.TypeInfo = lang.rtti.TypeInfo(self._type_id)
+        if not compatible {
+            compatible = boxed.is_derived_from(expected)
+        }
+        if not compatible and boxed.name() == "__koloq_map_ptr" and expected.name() == "__koloq_map_ptr" {
+            // a map is boxed without its key and value types: they are the unboxer's
+            compatible = true
+        }
+        if not compatible {
+            var e : ReflectException = ReflectException()
+            e.message = "cannot unbox a " + boxed.name() + " as a " + expected.name()
+            throw e
+        }
+        return __reflect_unbox<T>(self._box, self._type_id, probe)
+    }
+
+    /#
+    Tests whether the boxed value is of type `T` (without unboxing).
+    Named `is_a` rather than the spec's `is` - `is` is a reserved keyword in
+    Koloq (the type-test operator, guide ch.21) and cannot name a method.
+    @typeparam T  The tested type.
+    @returns      `true` if compatible.
+    #/
+    fn is_a<T>() -> bool {
+        var probe : array<T> = []
+        var expected : lang.rtti.TypeInfo = lang.rtti.type_of(probe).element_type()
+        if expected.type_id() == self._type_id {
+            return true
+        }
+        var boxed : lang.rtti.TypeInfo = lang.rtti.TypeInfo(self._type_id)
+        return boxed.is_derived_from(expected)
+    }
+
+    /# Textual representation (via the underlying type's own conversion). @returns The text. #/
+    fn to_string() -> string {
+        return __reflect_to_string(self._box, self._type_id)
+    }
+}
+
+/#
+Boxes a typed value into `Any`.
+@typeparam T  The type of the value.
+@param value  The value to box.
+@returns      The `Any` box.
+#/
+#native(function="reflect_box", id=0x1501)
+export fn box<T>(value : T) -> Any
+
+// --- Field access ---------------------------------------------------------------
+
+/#
+Reads a **public** field by name.
+@param obj   The (boxed) instance to inspect.
+@param name  The field's name.
+@returns     The field's value, boxed.
+@throws ReflectException  If the field does not exist or is not `public`.
+#/
+export fn get_field(obj : Any, name : string) -> Any {
+    var result : Any = __reflect_get_field(obj.__box(), obj.__type_id(), name)
+    if result.__box() == 18_446_744_073_709_551_615 {
+        throw __refused("{__type_name(obj)} has no public field '{name}'")
+    }
+    return result
+}
+
+/#
+Writes a **public** field by name (mutates the value in place, without
+changing its type).
+@param obj    The (boxed) mutable instance to modify.
+@param name   The field's name.
+@param value  The new (boxed) value, of the same type as the field.
+@throws ReflectException  If the field does not exist, is not `public`, or
+                          `value`'s type differs from the field's type.
+#/
+export fn set_field(obj : Any, name : string, value : Any) var {
+    var ok : bool = __reflect_set_field(obj.__box(), obj.__type_id(), name, value.__box(), value.__type_id())
+    if not ok {
+        throw __refused("cannot set the field '{name}' of {__type_name(obj)}: absent, not public, or not of the type {__type_name(value)}")
+    }
+}
+
+/#
+Tests whether a **public** field exists (to avoid the exception).
+@param obj   The instance.
+@param name  The field's name.
+@returns     `true` if a public field of this name exists.
+#/
+export fn has_field(obj : Any, name : string) -> bool {
+    return __reflect_has_field(obj.__type_id(), name)
+}
+
+// --- Method invocation -----------------------------------------------------------
+
+/#
+Invokes a **public** instance method by name.
+
+`name` is the method's name as written in the source (`"read"`), not a
+decorated symbol. The method must exist in the running code: when a
+program is linked, a method that nothing in the program calls is left
+out, and invoking it then throws `ReflectException`. A method of a class
+exported by a loaded `.kqd` module is always available.
+@param obj    The (boxed) instance receiver.
+@param name   The method's name.
+@param args   The (boxed) arguments, in parameter order.
+@returns      The (boxed) return value.
+@throws ReflectException  If the method does not exist / is not `public`, or
+                          the argument count does not match any overload of
+                          this name.
+#/
+export fn invoke(obj : Any, name : string, args : array<Any>) -> Any {
+    var result : Any = __reflect_invoke(obj.__box(), obj.__type_id(), name, args)
+    if result.__box() == 18_446_744_073_709_551_615 {
+        throw __refused("{__type_name(obj)} has no public method '{name}' taking these {args.len()} arguments")
+    }
+    return result
+}
+
+/#
+Invokes a **public** method with no return value. Same name rules as
+`invoke`: the source name, and a method the running code contains.
+@param obj   The instance receiver.
+@param name  The method's name.
+@param args  The boxed arguments.
+@throws ReflectException  Method absent/not public, or argument count
+                          mismatch.
+#/
+export fn invoke_void(obj : Any, name : string, args : array<Any>) {
+    var ok : bool = __reflect_invoke_void(obj.__box(), obj.__type_id(), name, args)
+    if not ok {
+        throw __refused("{__type_name(obj)} has no public method '{name}' taking these {args.len()} arguments")
+    }
+}
+
+/#
+Tests whether a **public** method exists (any declared arity).
+@param obj   The instance.
+@param name  The method's name.
+@returns     `true` if a public method of this name exists.
+#/
+export fn has_method(obj : Any, name : string) -> bool {
+    return __reflect_has_method(obj.__type_id(), name)
+}
+
+// --- Instantiation -----------------------------------------------------------------
+
+/#
+Creates an instance of a type via its `init` constructor.
+@param type  The type to instantiate (obtained via `lang.rtti` on a loaded module).
+@param args  The constructor's arguments, boxed.
+@returns     The new instance, boxed.
+@throws ReflectException  If the type is not instantiable, or `args` does
+                          not match any `init` overload's arity.
+#/
+export fn create(type : lang.rtti.TypeInfo, args : array<Any>) -> Any {
+    var result : Any = __reflect_create(type.type_id(), args)
+    if result.__box() == 18_446_744_073_709_551_614 {
+        throw __refused("cannot create a {type.name()}: it is abstract")
+    }
+    if result.__box() == 18_446_744_073_709_551_615 {
+        throw __refused("cannot create a {type.name()}: no init takes these {args.len()} arguments")
+    }
+    return result
+}
+
+/#
+Creates an instance by type **name** (shortcut for `type_by_name` + `create`),
+searching every currently loaded `.kqd` module.
+@param type_name  The type's qualified name (exported by a loaded module).
+@param args       The constructor's arguments, boxed.
+@returns          The new instance, boxed.
+@throws ReflectException  Unknown type (not exported by any loaded module),
+                          or no matching `init` overload.
+#/
+export fn create_by_name(type_name : string, args : array<Any>) -> Any {
+    var id : uint64 = __reflect_global_type_by_name(type_name)
+    if id == 18_446_744_073_709_551_615 {
+        throw __refused("no loaded module exports the type '{type_name}'")
+    }
+    return create(lang.rtti.TypeInfo(id), args)
+}
+
+// --- Actors ----------------------------------------------------------------------
+
+/#
+Spawns an actor of the class `type`, as `spawn` does: its descriptor applied (a
+`runtime/*.actor` of that class), then `init`, then `onStart`.
+@param type  The actor class (from `lang.rtti`, or `Module.type_by_name` for a loaded module).
+@returns     The new actor.
+@throws ReflectException  If `type` is not an actor class, is abstract, or has no `init`
+                          without arguments.
+@throws root.ActorException  If its descriptor refuses the spawn, as `spawn` does.
+@example
+    var m : lang.dynlib.Module = lang.dynlib.load("plugin.kqd")
+    var worker : Actor = lang.reflect.spawn_type(m.type_by_name("plugin_Worker"))
+@since 1.0
+#/
+export fn spawn_type(type : lang.rtti.TypeInfo) -> root.Actor {
+    var a : root.Actor = __reflect_spawn(type.type_id())
+    if a == nil {
+        throw __refused("cannot spawn a {type.name()}: it is not an actor class, is abstract, or has no init without arguments")
+    }
+    return a
+}
+
+/#
+Spawns an actor by its class's **name** (shortcut for `type_by_name` + `spawn_type`),
+searching every currently loaded `.kqd` module.
+@param type_name  The class's qualified name (exported by a loaded module).
+@returns          The new actor.
+@throws ReflectException  Unknown class (not exported by any loaded module), or one
+                          `spawn_type` refuses.
+@throws root.ActorException  If its descriptor refuses the spawn.
+@since 1.0
+#/
+export fn spawn_by_name(type_name : string) -> root.Actor {
+    var id : uint64 = __reflect_global_type_by_name(type_name)
+    if id == 18_446_744_073_709_551_615 {
+        throw __refused("no loaded module exports the type '{type_name}'")
+    }
+    return spawn_type(lang.rtti.TypeInfo(id))
+}
+
+// --- Free functions / globals -----------------------------------------------------
+
+/#
+Calls an **exported** function of a loaded `.kqd` module by its qualified name.
+
+Only functions **exported by a loaded `.kqd` module** are reachable: a free
+function of the running program itself is not, even under its decorated
+name. `name` is the decorated symbol (for example `plugin_add_s7ba648f548`),
+which `lang.dynlib.Module.exports()` lists.
+@param name  The qualified name of the exported function, resolved across
+             the loaded modules in the order they were loaded: the first that
+             exports it. Two versions of one module loaded together export
+             the same names: `Module.call` reaches the one of a given load.
+@param args  The boxed arguments, in order.
+@returns     The return value, boxed.
+@throws ReflectException  If the function is not found among loaded exports,
+                          or `args`' arity does not match its signature.
+#/
+export fn call(name : string, args : array<Any>) -> Any {
+    var result : Any = __reflect_call(name, args)
+    if result.__box() == 18_446_744_073_709_551_615 {
+        throw __refused("no loaded module exports a function '{name}' taking these {args.len()} arguments")
+    }
+    return result
+}
+
+/#
+Calls an **exported** function with no return value. Same rules as `call`:
+a function exported by a loaded `.kqd` module, under its decorated name.
+@param name  The qualified name.
+@param args  The boxed arguments.
+@throws ReflectException  Function not found, or arity mismatch.
+#/
+export fn call_void(name : string, args : array<Any>) {
+    var ok : bool = __reflect_call_void(name, args)
+    if not ok {
+        throw __refused("no loaded module exports a function '{name}' taking these {args.len()} arguments")
+    }
+}
+
+/#
+Calls on one loaded module: `m.call(name, args)` and `m.call_void(name, args)` run the
+function `name` that THIS load exports, and `m.spawn_by_name(class_name)` starts an actor of
+a class it exports -- the way to reach each of two versions of one module loaded together,
+which export the same names (the module's own `call` and `spawn_by_name` reach the first
+loaded).
+@since 1.0
+#/
+export extension<m : M isfrom lang.dynlib.Module> {
+    /#
+    Calls a function this module exports, by its decorated name.
+    @param name  The decorated name, as `exports()` lists it.
+    @param args  The boxed arguments, in order.
+    @returns     The return value, boxed.
+    @throws ReflectException  If this module does not export the function, or `args`' arity
+                              does not match its signature.
+    #/
+    fn call(name : string, args : array<Any>) -> Any {
+        var result : Any = __dynlib_call(m.__handle(), name, args)
+        if result.__box() == 18_446_744_073_709_551_615 {
+            var e : ReflectException = ReflectException()
+            e.message = "this module exports no function '{name}' taking these {args.len()} arguments"
+            throw e
+        }
+        return result
+    }
+
+    /#
+    Spawns an actor of a class this module exports: the class of THIS load, when two versions
+    of one module are loaded together (`spawn_by_name` takes the first loaded).
+    @param class_name  The class's name, as `exports()` lists it.
+    @returns           The new actor.
+    @throws ReflectException  If this module does not export the class, or `spawn_type` refuses it.
+    @throws root.ActorException  If its descriptor refuses the spawn.
+    #/
+    fn spawn_by_name(class_name : string) -> root.Actor {
+        var type : lang.rtti.TypeInfo
+        try {
+            type = m.type_by_name(class_name)
+        } catch (e : lang.dynlib.DynLibException) {
+            throw __refused("this module exports no type '{class_name}'")
+        }
+        return spawn_type(type)
+    }
+
+    /#
+    Calls a function this module exports, with no return value.
+    @param name  The decorated name.
+    @param args  The boxed arguments.
+    @throws ReflectException  If this module does not export the function, or the arity differs.
+    #/
+    fn call_void(name : string, args : array<Any>) {
+        if not __dynlib_call_void(m.__handle(), name, args) {
+            var e : ReflectException = ReflectException()
+            e.message = "this module exports no function '{name}' taking these {args.len()} arguments"
+            throw e
+        }
+    }
+}
+
+/#
+Tests whether an exported function exists by name. Like `call`, it only
+sees functions exported by loaded `.kqd` modules, never the program's own.
+@param name  The qualified name.
+@returns     `true` if the function is exported by a loaded module.
+#/
+export fn has_function(name : string) -> bool {
+    return __reflect_has_function(name)
+}
+
+/#
+Reads an **exported** global variable of a loaded `.kqd` module by its
+qualified name.
+@param name  The qualified name of the exported global.
+@returns     The value, boxed.
+@throws ReflectException  If the global is not found among loaded exports.
+#/
+export fn get_global(name : string) -> Any {
+    var result : Any = __reflect_get_global(name)
+    if result.__box() == 18_446_744_073_709_551_615 {
+        throw __refused("no loaded module exports a global '{name}'")
+    }
+    return result
+}
+
+/#
+Writes an **exported** global variable by its qualified name.
+@param name   The qualified name of the global.
+@param value  The new (boxed) value, of the same type as the global.
+@throws ReflectException  Global not found, or `value`'s type is incompatible.
+#/
+export fn set_global(name : string, value : Any) var {
+    var ok : bool = __reflect_set_global(name, value.__box(), value.__type_id())
+    if not ok {
+        throw __refused("cannot set the global '{name}': not exported by a loaded module, or not of the type {__type_name(value)}")
+    }
+}

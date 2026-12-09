@@ -1,0 +1,194 @@
+/*
+A local stand-in for the part of the GitHub API `koloq` uses to host a built package
+(spec 9.8), for tests/pkg/programs/kqp_publish.kq, which builds and starts it: the
+release of a tag (looked up, created), an asset uploaded, read through the API and
+downloaded. Its state is files in MOCK_DIR; it listens on 127.0.0.1:MOCK_PORT (0: a port the system picks, announced) and
+records each request's Authorization header in MOCK_DIR/auth.log.
+*/
+
+program github_mock
+
+import os
+import fs
+import io
+import io.file
+import encoding.json
+import net.http
+import net.url
+
+
+// The port the stand-in is bound to (MOCK_PORT 0: the one the system picked), for the URLs
+// it writes back to itself (a redirect, a pull request).
+var g_port : string = ""
+
+fn dir() -> string {
+    return os.get_env_or("MOCK_DIR", "")
+}
+
+fn base() -> string {
+    return "http://127.0.0.1:" + g_port
+}
+
+fn reply(status : int32, body : array<uint8, 0>, content_type : string) -> net.http.Response {
+    var r : net.http.Response = net.http.Response(status)
+    r.headers().set("Content-Type", content_type)
+    r.set_body(body)
+    return r
+}
+
+fn json_reply(status : int32, text : string) -> net.http.Response {
+    return reply(status, text.bytes(), "application/json")
+}
+
+fn release_file(tag : string) -> string {
+    return dir() + "/releases/" + tag.replace("/", "%2F") + ".json"
+}
+
+fn asset_file(tag : string, name : string) -> string {
+    return dir() + "/assets/" + tag.replace("/", "%2F") + "/" + name
+}
+
+fn handle(request : net.http.Request) -> net.http.Response {
+    var log : string = dir() + "/auth.log"
+    var seen : string = ""
+    if fs.is_file(log) {
+        seen = io.file.read_file(log)
+    }
+    var auth : string = "(none)"
+    if request.headers().has("Authorization") {
+        auth = request.headers().get("Authorization")
+    }
+    io.file.write_file(log, seen + auth + "\n")
+    var path : string = request.url().path()
+    // The latest release (the `github:` form without a tag): MOCK_DIR/releases/latest.json.
+    if request.method() == enum net.http.Method.GET and path.starts_with("/repos/") and path.ends_with("/releases/latest") {
+        if fs.is_file(dir() + "/releases/latest.json") {
+            return json_reply(200, io.file.read_file(dir() + "/releases/latest.json"))
+        }
+        return json_reply(404, "{{\"message\":\"Not Found\"}}")
+    }
+    // An asset only `Bearer s3cret` may read (spec 5.8), and a redirection to it by
+    // another name of this host (credentials are not sent past it).
+    if request.method() == enum net.http.Method.GET and path.starts_with("/private/") {
+        if auth != "Bearer s3cret" {
+            return json_reply(401, "{{\"message\":\"Bad credentials\"}}")
+        }
+        path = "/download/" + path.substring(9, path.len())
+    }
+    if request.method() == enum net.http.Method.GET and path.starts_with("/redirect/") {
+        var moved : net.http.Response = net.http.Response(302)
+        moved.headers().set("Location", "http://localhost:" + g_port + "/private/" + path.substring(10, path.len()))
+        return moved
+    }
+    // publish --pull-request: the account's fork (MOCK_FORK, a local repository) and the
+    // pull request, its body recorded in MOCK_DIR/pulls.log.
+    if request.method() == enum net.http.Method.POST and path.starts_with("/repos/") and path.ends_with("/forks") {
+        return json_reply(202, "{{\"clone_url\":\"" + os.get_env_or("MOCK_FORK", "") + "\",\"owner\":{{\"login\":\"tester\"}}}}")
+    }
+    if request.method() == enum net.http.Method.POST and path.starts_with("/repos/") and path.ends_with("/pulls") {
+        var pulls : string = dir() + "/pulls.log"
+        var before : string = ""
+        if fs.is_file(pulls) {
+            before = io.file.read_file(pulls)
+        }
+        io.file.write_file(pulls, before + path + " " + request.text() + "\n")
+        return json_reply(201, "{{\"html_url\":\"" + base() + "/pull/1\"}}")
+    }
+    // An index's file through the API (kqapp spec 4.2 rule 3): MOCK_DIR/contents/<owner>/<repo>/<file>,
+    // for a token only (a private repository), with an ETag and a 304 when it matches;
+    // each answer recorded in MOCK_DIR/contents.log.
+    var contents : string = "/contents/"
+    var c_at : int32 = path.find(contents)
+    if request.method() == enum net.http.Method.GET and path.starts_with("/repos/") and c_at >= 0 {
+        var repo : string = path.substring(7, c_at)
+        var file : string = dir() + "/contents/" + repo + "/" + path.substring(c_at + contents.len(), path.len())
+        var answer : net.http.Response = json_reply(404, "{{\"message\":\"Not Found\"}}")
+        var status : int32 = 404
+        if auth != "(none)" and fs.is_file(file) {
+            var body : array<uint8, 0> = io.file.read_bytes(file)
+            var sum : int64 = 0
+            for var b in body {
+                sum = (sum * 31 + cast<int64>(b)) % 1000000007
+            }
+            var etag : string = "\"" + "{body.len()}-{sum}" + "\""
+            if request.headers().has("If-None-Match") and request.headers().get("If-None-Match") == etag {
+                answer = net.http.Response(304)
+                status = 304
+            } else {
+                answer = reply(200, body, "application/vnd.github.raw")
+                status = 200
+            }
+            answer.headers().set("ETag", etag)
+        }
+        var clog : string = dir() + "/contents.log"
+        var before : string = ""
+        if fs.is_file(clog) {
+            before = io.file.read_file(clog)
+        }
+        io.file.write_file(clog, before + "{status} " + path.substring(c_at + contents.len(), path.len()) + "\n")
+        return answer
+    }
+    var marker : string = "/releases/tags/"
+    var at : int32 = path.find(marker)
+    if request.method() == enum net.http.Method.GET and path.starts_with("/repos/") and at >= 0 {
+        var tag : string = path.substring(at + marker.len(), path.len())
+        if fs.is_file(release_file(tag)) {
+            return json_reply(200, io.file.read_file(release_file(tag)))
+        }
+        return json_reply(404, "{{\"message\":\"Not Found\"}}")
+    }
+    if request.method() == enum net.http.Method.POST and path.starts_with("/repos/") and path.ends_with("/releases") {
+        var body : encoding.json.JsonValue = encoding.json.parse(request.text())
+        var tag : string = body.get("tag_name").as_string()
+        var release : encoding.json.JsonValue = encoding.json.json_object()
+        release.set("id", encoding.json.json_int(cast<int64>(1)))
+        release.set("tag_name", encoding.json.json_string(tag))
+        release.set("name", body.get("name"))
+        release.set("prerelease", body.get("prerelease"))
+        release.set("upload_url", encoding.json.json_string(base() + "/upload/" + tag.replace("/", "%2F") + "{{?name,label}}"))
+        release.set("assets", encoding.json.json_array())
+        fs.mkdir_all(dir() + "/releases")
+        io.file.write_file(release_file(tag), encoding.json.stringify(release))
+        return json_reply(201, encoding.json.stringify(release))
+    }
+    if request.method() == enum net.http.Method.POST and path.starts_with("/upload/") {
+        var tag : string = path.substring(8, path.len()).replace("%2F", "/")
+        var name : string = ""
+        var query : net.url.Query = request.url().query()
+        if query.has_query_param("name") {
+            name = query.query_param("name")
+        }
+        fs.mkdir_all(dir() + "/assets/" + tag.replace("/", "%2F"))
+        io.file.write_bytes(asset_file(tag, name), request.body())
+        var asset : encoding.json.JsonValue = encoding.json.json_object()
+        asset.set("name", encoding.json.json_string(name))
+        asset.set("url", encoding.json.json_string(base() + "/asset/" + tag.replace("/", "%2F") + "/" + name))
+        asset.set("browser_download_url", encoding.json.json_string(base() + "/download/" + tag.replace("/", "%2F") + "/" + name))
+        var release : encoding.json.JsonValue = encoding.json.parse(io.file.read_file(release_file(tag)))
+        var assets : encoding.json.JsonValue = release.get("assets")
+        assets.push(asset)
+        release.set("assets", assets)
+        io.file.write_file(release_file(tag), encoding.json.stringify(release))
+        return json_reply(201, encoding.json.stringify(asset))
+    }
+    if request.method() == enum net.http.Method.GET and (path.starts_with("/asset/") or path.starts_with("/download/")) {
+        var rest : string = path.substring(path.find("/", 1) + 1, path.len())
+        var slash : int32 = rest.find("/")
+        var file : string = asset_file(rest.substring(0, slash).replace("%2F", "/"), rest.substring(slash + 1, rest.len()))
+        if fs.is_file(file) {
+            return reply(200, io.file.read_bytes(file), "application/octet-stream")
+        }
+    }
+    return json_reply(404, "{{\"message\":\"Not Found\"}}")
+}
+
+fn main() {
+    var server : net.http.Server = net.http.Server()
+    server.fallback(handle)
+    // MOCK_PORT 0: the system picks a free port; bound first, then announced, then served,
+    // so that a test never reaches another test's stand-in on a port both drew.
+    var port : uint16 = server.bind("127.0.0.1:" + os.get_env_or("MOCK_PORT", "0"))
+    g_port = port.to_string()
+    io.println("listening port={port}")
+    server.serve()
+}

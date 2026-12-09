@@ -1,0 +1,236 @@
+/# ai.AgentLoop: a turn with tools, approvals, the budget, the most steps, compaction, failures. #/
+program test_ai_agent_loop
+
+import io
+import encoding.json
+import ai
+import ai.schema
+import ai.testing
+
+/# Adds two integers. #/
+class AddTool extends ai.ToolBase {
+    fn init() {
+        var input : ai.schema.Schema = ai.schema.object()
+        _ = input.field("a", ai.schema.integer())
+        _ = input.field("b", ai.schema.integer())
+        super.init("add", "Adds two integers.", input)
+    }
+
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        val sum : int64 = args.get("a").as_int() + args.get("b").as_int()
+        return ai.ToolResult.text(sum.to_string())
+    }
+}
+
+/# Deletes nothing: it only counts how often it ran. #/
+class DeleteTool extends ai.ToolBase {
+    var runs : int32
+
+    fn init() {
+        var input : ai.schema.Schema = ai.schema.object()
+        _ = input.field("path", ai.schema.text())
+        super.init("delete", "Deletes a file.", input)
+        self.runs = 0
+    }
+
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        self.runs = self.runs + 1
+        return ai.ToolResult.text("deleted " + args.get("path").as_string())
+    }
+}
+
+/# A loop that never lets `delete` run without asking, and records its hooks. #/
+class CarefulLoop extends ai.AgentLoop {
+    var seen : array<string>
+
+    fn init(var model : ai.Model, system : string) {
+        super.init(model, system)
+        self.seen = []
+    }
+
+    override fn on_tool_call(call : ai.ToolCall) var -> bool {
+        self.seen.append("asked " + call.name())
+        return call.name() != "delete"
+    }
+
+    override fn on_reply(reply : ai.Reply) var {
+        self.seen.append("reply " + reply.tool_calls().len().to_string())
+    }
+
+    override fn on_budget_exceeded() var {
+        self.seen.append("budget")
+    }
+
+    override fn on_compaction(summary : string) var {
+        self.seen.append("compacted: " + summary)
+    }
+}
+
+fn args2(a : int64, b : int64) -> encoding.json.JsonValue {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set("a", encoding.json.json_int(a))
+    o.set("b", encoding.json.json_int(b))
+    return o
+}
+
+fn path_arg(p : string) -> encoding.json.JsonValue {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set("path", encoding.json.json_string(p))
+    return o
+}
+
+fn show(label : string, r : struct ai.TurnResult) {
+    io.println(label + ": " + ai.turn_status_name(r.status) + " [" + r.text + "] steps=" + r.steps.to_string() + " error=[" + r.error + "]")
+}
+
+fn kinds(evs : array<struct ai.AgentEvent>) -> string {
+    var out : array<string> = []
+    for var ev in evs {
+        match (ev.kind) {
+            ai.AgentEventKind.TURN_START: out.append("start")
+            ai.AgentEventKind.TEXT: out.append("text")
+            ai.AgentEventKind.THINKING: out.append("thinking")
+            ai.AgentEventKind.TOOL_CALL: out.append("call:" + ev.tool_name)
+            ai.AgentEventKind.TOOL_RESULT: out.append("result:" + ev.text)
+            ai.AgentEventKind.PERMISSION: out.append("permission:" + ev.tool_name)
+            ai.AgentEventKind.COMPACTION: out.append("compaction")
+            ai.AgentEventKind.TURN_END: out.append("end:" + ev.text)
+        }
+    }
+    return out.join(" ")
+}
+
+// A turn with a tool: the call, its result, the answer; the events in order.
+fn tools_turn() {
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_tool_call("add", args2(2, 3))
+    model.add_text("2 + 3 = 5.")
+    var loop : ai.AgentLoop = ai.AgentLoop(model, "You add.")
+    loop.add_tool(AddTool())
+    show("tools", loop.run("What is 2 + 3?"))
+    io.println("events: " + kinds(loop.drain_events()))
+    io.println("messages: " + loop.chat().messages().len().to_string() + ", tokens " + loop.input_tokens().to_string() + "/" + loop.output_tokens().to_string())
+}
+
+// @decision RA7/D6: a call the loop does not allow is refused when nobody is asked (run, Agent.ask).
+fn refused_without_asking() {
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_tool_call("delete", path_arg("/tmp/x"))
+    model.add_text("I could not delete it.")
+    var loop : CarefulLoop = CarefulLoop(model, "")
+    var del : DeleteTool = DeleteTool()
+    loop.add_tool(del)
+    show("refused", loop.run("Delete /tmp/x"))
+    io.println("hooks: " + loop.seen.join(", ") + "; runs=" + del.runs.to_string())
+    io.println("events: " + kinds(loop.drain_events()))
+}
+
+// Step by step, asking: the call waits for decide; allow_always lets the next one run.
+fn decided_step_by_step() {
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_tool_call("delete", path_arg("a"))
+    model.add_tool_call("delete", path_arg("b"))
+    model.add_text("Both deleted.")
+    var loop : CarefulLoop = CarefulLoop(model, "")
+    var del : DeleteTool = DeleteTool()
+    loop.add_tool(del)
+    loop.set_ask(true)
+    loop.begin("Delete a and b")
+    var over : bool = loop.step()
+    over = loop.step()
+    io.println("waiting: " + (loop.state() == ai.LoopState.WAITING ? "yes" : "no") + " " + loop.waiting_calls().join(",") + " tool=" + loop.tool_of("call_1"))
+    over = loop.step()
+    io.println("still waiting: " + (loop.state() == ai.LoopState.WAITING ? "yes" : "no"))
+    io.println("unknown call: " + (loop.decide("nope", true) ? "decided" : "refused"))
+    loop.allow_always("delete")
+    _ = loop.decide("call_1", true)
+    while not over {
+        over = loop.step()
+    }
+    show("decided", loop.result(7))
+    io.println("events: " + kinds(loop.drain_events()) + "; runs=" + del.runs.to_string())
+}
+
+// The budget stops a turn before a call; the most steps stop a model that keeps calling tools.
+fn limits() {
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_text("one two three")
+    model.add_text("never")
+    var loop : CarefulLoop = CarefulLoop(model, "")
+    loop.set_budget(12)
+    show("first", loop.run("Count"))
+    show("budget", loop.run("Again"))
+    io.println("hooks: " + loop.seen.join(", "))
+
+    var busy : ai.testing.MockModel = ai.testing.MockModel()
+    busy.add_tool_call("add", args2(1, 1))
+    busy.add_tool_call("add", args2(2, 2))
+    busy.add_tool_call("add", args2(3, 3))
+    var looping : ai.AgentLoop = ai.AgentLoop(busy, "")
+    looping.add_tool(AddTool())
+    looping.set_max_steps(2)
+    show("max_steps", looping.run("Add forever"))
+}
+
+// A failing model ends the turn FAILED; ask throws; an unknown tool is an error result.
+fn failures() {
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_tool_call("missing", encoding.json.json_object())
+    model.add_text("No such tool.")
+    var loop : ai.AgentLoop = ai.AgentLoop(model, "")
+    show("unknown tool", loop.run("Use missing"))
+    io.println("events: " + kinds(loop.drain_events()))
+    show("exhausted", loop.run("More"))
+    try {
+        _ = loop.ask("Even more")
+        io.println("ask: no exception")
+    } catch (e : ai.LlmException) {
+        io.println("ask: " + e.message)
+    }
+    var twice : ai.testing.MockModel = ai.testing.MockModel()
+    twice.add_text("x")
+    var started : ai.AgentLoop = ai.AgentLoop(twice, "")
+    started.begin("one")
+    try {
+        started.begin("two")
+    } catch (e : ai.LlmException) {
+        io.println("begin twice: " + e.message)
+    }
+    started.cancel()
+    show("cancelled", started.result(1))
+}
+
+// Compaction: the older messages summarized, the last question kept, the hook called.
+fn compaction() {
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_text("A1")
+    model.add_text("A2")
+    model.add_text("A3")
+    model.add_text("They asked Q1 and Q2.")
+    model.add_text("A4")
+    var loop : CarefulLoop = CarefulLoop(model, "sys")
+    loop.set_compaction(5, 2)
+    _ = loop.ask("Q1")
+    _ = loop.ask("Q2")
+    _ = loop.ask("Q3")
+    io.println("before: " + loop.chat().messages().len().to_string() + " messages")
+    io.println("answer: " + loop.ask("Q4"))
+    var texts : array<string> = []
+    for var m in loop.chat().messages() {
+        texts.append(m.text().replace("\n", " | "))
+    }
+    io.println("after: " + texts.join(" / "))
+    io.println("system kept: " + loop.chat().system())
+    io.println("hooks: " + loop.seen.join(", "))
+    loop.reset()
+    io.println("reset: " + loop.chat().messages().len().to_string() + " messages, tokens " + loop.input_tokens().to_string())
+}
+
+fn main() {
+    tools_turn()
+    refused_without_asking()
+    decided_step_by_step()
+    limits()
+    failures()
+    compaction()
+}

@@ -1,0 +1,1139 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+URL parsing, construction and manipulation (RFC 3986): scheme, userinfo, host, port,
+path, query, fragment. Query-string handling (multi-valued, order-preserving) and
+percent-encoding. Pure string module: no I/O, no natives. Explicit import: `import
+net.url`.
+@since 1.0
+#/
+module net.url
+
+#require(library="base.kqs")
+import root
+import stdext
+import text
+import unicode
+
+/#
+URL error: malformed input (parsing, a `%XX` sequence) or access to an absent component
+(port, fragment, userinfo, query parameter) without testing its presence first.
+@since 1.0
+#/
+export class UrlException extends root.Exception {
+    /# Builds the URL exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Percent-encoding (RFC 3986 §2) and a small hand-rolled UTF-8 codec: `text`
+// documents byte-level UTF-8 conversions (encode_utf8/from_utf8) but they have
+// no native backing yet, so encoding/decoding a single Unicode code point to/
+// from its UTF-8 byte sequence is done here directly (char.to_code() / bit
+// operations), keeping this module's only real dependencies collections/
+// stdext/text as documented.
+// ---------------------------------------------------------------------------
+
+fn __is_unreserved(c : char) -> bool {
+    return c.is_alnum() or c == '-' or c == '.' or c == '_' or c == '~'
+}
+
+fn __hex_digit(v : int32) -> char {
+    if v < 10 {
+        return cast<char>(48 + v)          // '0'..'9'
+    }
+    return cast<char>(65 + (v - 10))       // 'A'..'F'
+}
+
+fn __hex_value(c : char) -> int32 {
+    var code : int32 = c.to_code()
+    if code >= 48 and code <= 57 {
+        return code - 48                    // '0'..'9'
+    }
+    if code >= 65 and code <= 70 {
+        return code - 65 + 10               // 'A'..'F'
+    }
+    if code >= 97 and code <= 102 {
+        return code - 97 + 10               // 'a'..'f'
+    }
+    throw UrlException()
+}
+
+// UTF-8-encodes a single Unicode code point (RFC 3629).
+fn __utf8_encode_char(code : int32) -> array<uint8> {
+    var out : array<uint8> = []
+    if code < 0x80 {
+        out.append(cast<uint8>(code))
+    } else if code < 0x800 {
+        out.append(cast<uint8>(0xC0 | (code >> 6)))
+        out.append(cast<uint8>(0x80 | (code & 0x3F)))
+    } else if code < 0x10000 {
+        out.append(cast<uint8>(0xE0 | (code >> 12)))
+        out.append(cast<uint8>(0x80 | ((code >> 6) & 0x3F)))
+        out.append(cast<uint8>(0x80 | (code & 0x3F)))
+    } else {
+        out.append(cast<uint8>(0xF0 | (code >> 18)))
+        out.append(cast<uint8>(0x80 | ((code >> 12) & 0x3F)))
+        out.append(cast<uint8>(0x80 | ((code >> 6) & 0x3F)))
+        out.append(cast<uint8>(0x80 | (code & 0x3F)))
+    }
+    return out
+}
+
+// Decodes a UTF-8 byte sequence back into a string, one code point at a time.
+fn __utf8_decode_bytes(bytes : array<uint8>) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    var n : int32 = bytes.len()
+    while i < n {
+        var b0 : int32 = cast<int32>(bytes[i])
+        var code : int32 = 0
+        var extra : int32 = 0
+        if b0 < 0x80 {
+            code = b0
+            extra = 0
+        } else if (b0 & 0xE0) == 0xC0 {
+            code = b0 & 0x1F
+            extra = 1
+        } else if (b0 & 0xF0) == 0xE0 {
+            code = b0 & 0x0F
+            extra = 2
+        } else if (b0 & 0xF8) == 0xF0 {
+            code = b0 & 0x07
+            extra = 3
+        } else {
+            throw UrlException()
+        }
+        if i + extra >= n {
+            throw UrlException()
+        }
+        var j : int32 = 0
+        while j < extra {
+            i = i + 1
+            var bx : int32 = cast<int32>(bytes[i])
+            if (bx & 0xC0) != 0x80 {
+                throw UrlException()
+            }
+            code = (code << 6) | (bx & 0x3F)
+            j = j + 1
+        }
+        out.append_char(cast<char>(code))
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+// Percent-encodes `s`; when `space_as_plus` is true, a literal space becomes `+`
+// instead of `%20` (the `application/x-www-form-urlencoded` profile).
+fn __encode_component(s : string, space_as_plus : bool) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    var n : int32 = s.len()
+    while i < n {
+        var c : char = s.char_at(i)
+        if space_as_plus and c == ' ' {
+            out.append_char('+')
+        } else if __is_unreserved(c) {
+            out.append_char(c)
+        } else {
+            var bytes : array<uint8> = __utf8_encode_char(c.to_code())
+            var k : int32 = 0
+            while k < bytes.len() {
+                var b : int32 = cast<int32>(bytes[k])
+                out.append_char('%')
+                out.append_char(__hex_digit((b >> 4) & 0xF))
+                out.append_char(__hex_digit(b & 0xF))
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+// Like __encode_component, but also keeps '/' unescaped (for path segments).
+fn __encode_path(s : string) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    var n : int32 = s.len()
+    while i < n {
+        var c : char = s.char_at(i)
+        if __is_unreserved(c) or c == '/' {
+            out.append_char(c)
+        } else {
+            var bytes : array<uint8> = __utf8_encode_char(c.to_code())
+            var k : int32 = 0
+            while k < bytes.len() {
+                var b : int32 = cast<int32>(bytes[k])
+                out.append_char('%')
+                out.append_char(__hex_digit((b >> 4) & 0xF))
+                out.append_char(__hex_digit(b & 0xF))
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+fn __percent_decode_bytes(s : string, plus_as_space : bool) -> array<uint8> {
+    var out : array<uint8> = []
+    var i : int32 = 0
+    var n : int32 = s.len()
+    while i < n {
+        var c : char = s.char_at(i)
+        if c == '%' {
+            if i + 2 >= n {
+                throw UrlException()
+            }
+            var hi : int32 = __hex_value(s.char_at(i + 1))
+            var lo : int32 = __hex_value(s.char_at(i + 2))
+            out.append(cast<uint8>((hi << 4) | lo))
+            i = i + 3
+        } else if plus_as_space and c == '+' {
+            out.append(0x20)
+            i = i + 1
+        } else {
+            var bytes : array<uint8> = __utf8_encode_char(c.to_code())
+            var k : int32 = 0
+            while k < bytes.len() {
+                out.append(bytes[k])
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn __percent_decode(s : string, plus_as_space : bool) -> string {
+    return __utf8_decode_bytes(__percent_decode_bytes(s, plus_as_space))
+}
+
+/#
+Encode a string for insertion into a URL component (percent-encoding). `unreserved`
+characters (RFC 3986: `A-Z a-z 0-9 - . _ ~`) are kept as-is; every other byte (its UTF-8
+encoding) becomes `%XX`.
+@param s  The string to encode (decoded form).
+@returns  The encoded string.
+#/
+export fn encode_component(s : string) -> string {
+    return __encode_component(s, false)
+}
+
+/#
+A path or a query as it goes in a request line: each character beyond ASCII becomes
+the `%XX` of its UTF-8 bytes (`"/café"` → `"/caf%C3%A9"`); everything else is kept as it
+is written, the `%XX` and the delimiters it already holds included.
+@param s  The path or the query, as written.
+@returns  The same, in ASCII.
+@since 1.0
+#/
+export fn encode_non_ascii(s : string) -> string {
+    var plain : bool = true
+    for var c in s.chars() {
+        if c.to_code() > 126 {
+            plain = false
+            break
+        }
+    }
+    if plain {
+        return s
+    }
+    var hex : string = "0123456789ABCDEF"
+    var out : text.StringBuilder = text.StringBuilder()
+    for var b in s.encode_utf8() {
+        if b < 128 {
+            out.append_char(cast<char>(b))
+        } else {
+            var v : int32 = cast<int32>(b)
+            out.append("%")
+            out.append_char(hex.char_at(v / 16))
+            out.append_char(hex.char_at(v % 16))
+        }
+    }
+    return out.to_string()
+}
+
+/#
+Decode a percent-encoded string (`%XX` → byte; UTF-8 sequences reassembled).
+@param s  The encoded string.
+@returns  The decoded string.
+@throws UrlException  If a `%XX` sequence is malformed (invalid hex digits).
+#/
+export fn decode_component(s : string) -> string {
+    return __percent_decode(s, false)
+}
+
+/#
+Serialize a parameter map into an encoded query-string (`k1=v1&k2=v2`, without the `?`).
+Keys and values are encoded via `encode_component`.
+@param params  The key→value parameters.
+@returns       The encoded query-string.
+#/
+export fn encode_query(params : map<string, string>) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var first : bool = true
+    var k : string
+    // `for k in params.keys()` (rather than indexing/`.len()` on the result):
+    // map<K,V>.keys() returns a bare `array<K>` (stdext), distinct from this
+    // module's own `array<T,0>` usage elsewhere — mixing both forms' `.len()`
+    // in one module trips an "Ambiguous function overload for 'len'" compiler
+    // bug. A for-each loop sidesteps it entirely.
+    for k in params.keys() {
+        if not first {
+            out.append_char('&')
+        }
+        first = false
+        out.append(__encode_component(k, false))
+        out.append_char('=')
+        out.append(__encode_component(params[k], false))
+    }
+    return out.to_string()
+}
+
+/#
+Encode a map as `application/x-www-form-urlencoded` form data: like `encode_query`, but a
+space is encoded as `+` (not `%20`).
+@param params  The key→value parameters.
+@returns       The encoded form data.
+#/
+export fn encode_form(params : map<string, string>) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var first : bool = true
+    var k : string
+    for k in params.keys() {
+        if not first {
+            out.append_char('&')
+        }
+        first = false
+        out.append(__encode_component(k, true))
+        out.append_char('=')
+        out.append(__encode_component(params[k], true))
+    }
+    return out.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Query — parsed query-string (multi-valued, insertion order preserved).
+// ---------------------------------------------------------------------------
+
+// A single key/value occurrence, in the order it was added. `Query` keeps a flat,
+// insertion-ordered list of these rather than a `map<string, array<string,0>>`: the VM's
+// native map operations do not currently support a dynamic-array VALUE type (confirmed via
+// isolated repro — `map<K, array<T,0>>.contains()` fails to resolve `__map_contains`), and
+// `collections.OrderedMap` would hit the exact same wall internally. A linear scan over a
+// small struct array is simpler, has no such limitation, and query-strings are never large
+// enough for this to matter.
+/#
+One occurrence of a query parameter, as `Query` keeps it (internal: exported only
+because `Query` holds an array of it).
+@field key    The parameter's name, decoded.
+@field value  Its value, decoded.
+@since 1.0
+#/
+struct __QueryParam {
+    key   : string,
+    value : string
+}
+
+/#
+Parsed query-string: key→values, multi-valued (a key may repeat, e.g. `?a=1&a=2`), with
+insertion order preserved.
+@since 1.0
+#/
+export class Query implements root.Printable {
+    private var pairs : array<struct __QueryParam>
+
+    /# Builds an empty query. #/
+    fn init() {
+        self.pairs = []
+    }
+
+    /#
+    Whether the query has the parameter `key`.
+    @param key  The key.
+    @returns    `true` if at least one value exists for `key`.
+    #/
+    fn has_query_param(key : string) var -> bool {
+        var i : int32 = 0
+        while i < self.pairs.len() {
+            if self.pairs[i].key == key {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /#
+    First value of a key (decoded).
+    @param key  The key.
+    @returns    The value.
+    @throws UrlException  If the key is absent (test with `has_query_param` first).
+    #/
+    fn query_param(key : string) -> string {
+        var i : int32 = 0
+        while i < self.pairs.len() {
+            if self.pairs[i].key == key {
+                return self.pairs[i].value
+            }
+            i = i + 1
+        }
+        throw UrlException()
+    }
+
+    /#
+    All values of a key, in insertion order.
+    @param key  The key.
+    @returns    The values (empty array if absent).
+    #/
+    fn query_param_all(key : string) -> array<string> {
+        var out : array<string> = []
+        var i : int32 = 0
+        while i < self.pairs.len() {
+            if self.pairs[i].key == key {
+                out.append(self.pairs[i].value)
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /# All keys, in insertion order (each key once, at its first occurrence). @returns The keys. #/
+    fn keys() -> array<string> {
+        var out : array<string> = []
+        var i : int32 = 0
+        while i < self.pairs.len() {
+            var k : string = self.pairs[i].key
+            if not out.contains(k) {
+                out.append(k)
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /#
+    Key → first-value view (the common single-value case). A multi-valued key only keeps
+    its first occurrence here; see `query_param_all` for the full multi-valued form.
+    @returns  The key → first-value map.
+    #/
+    fn query_params() -> map<string, string> {
+        var out : map<string, string> = {}
+        var i : int32 = 0
+        while i < self.pairs.len() {
+            if not out.contains(self.pairs[i].key) {
+                out[self.pairs[i].key] = self.pairs[i].value
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /#
+    Replaces all values of a key with a single value, keeping the key's original
+    position if it was already present. @param key The key. @param value The value.
+    #/
+    fn set_query_param(key : string, value : string) var {
+        var out : array<struct __QueryParam> = []
+        var inserted : bool = false
+        var i : int32 = 0
+        while i < self.pairs.len() {
+            if self.pairs[i].key == key {
+                if not inserted {
+                    var p : struct __QueryParam = { key: key, value: value }
+                    out.append(p)
+                    inserted = true
+                }
+            } else {
+                out.append(self.pairs[i])
+            }
+            i = i + 1
+        }
+        if not inserted {
+            var p2 : struct __QueryParam = { key: key, value: value }
+            out.append(p2)
+        }
+        self.pairs = out
+    }
+
+    /# Adds a value without overwriting existing ones (multi-valued). @param key The key. @param value The value. #/
+    fn add_query_param(key : string, value : string) var {
+        var p : struct __QueryParam = { key: key, value: value }
+        self.pairs.append(p)
+    }
+
+    /# Removes all values of a key. @param key The key. #/
+    fn remove_query_param(key : string) var {
+        var out : array<struct __QueryParam> = []
+        var i : int32 = 0
+        while i < self.pairs.len() {
+            if self.pairs[i].key != key {
+                out.append(self.pairs[i])
+            }
+            i = i + 1
+        }
+        self.pairs = out
+    }
+
+    /# Serializes to an encoded query-string (without the `?`). @returns The string. #/
+    fn to_string() -> string {
+        var out : text.StringBuilder = text.StringBuilder()
+        var i : int32 = 0
+        while i < self.pairs.len() {
+            if i > 0 {
+                out.append_char('&')
+            }
+            out.append(__encode_component(self.pairs[i].key, false))
+            out.append_char('=')
+            out.append(__encode_component(self.pairs[i].value, false))
+            i = i + 1
+        }
+        return out.to_string()
+    }
+    /#
+    The text of this value, its `to_string()`: `"{x}"` and `cast<string>(x)` write it.
+    @returns The text.
+    @since 1.0
+    #/
+    operator string () -> string {
+        return self.to_string()
+    }
+}
+
+fn __parse_query_string(s : string, plus_as_space : bool) -> Query {
+    var q : Query = Query()
+    if s.len() == 0 {
+        return q
+    }
+    var pairs : array<string> = s.split("&")
+    var i : int32 = 0
+    while i < pairs.len() {
+        var pair : string = pairs[i]
+        if pair.len() > 0 {
+            var eq : int32 = pair.find("=")
+            var k_raw : string
+            var v_raw : string
+            if eq >= 0 {
+                k_raw = pair.substring(0, cast<int32>(eq))
+                v_raw = pair.substring(cast<int32>(eq) + 1, pair.len())
+            } else {
+                k_raw = pair
+                v_raw = ""
+            }
+            q.add_query_param(__percent_decode(k_raw, plus_as_space), __percent_decode(v_raw, plus_as_space))
+        }
+        i = i + 1
+    }
+    return q
+}
+
+/#
+Parse an encoded query-string (without the `?`) into a `Query` (multi-valued, order
+preserved).
+@param s  The raw query-string.
+@returns  The parsed query.
+@throws UrlException  If a `%XX` sequence is malformed.
+#/
+export fn decode_query(s : string) -> Query {
+    return __parse_query_string(s, false)
+}
+
+/#
+Decode `application/x-www-form-urlencoded` form data (where `+` = space).
+@param s  The form data.
+@returns  The parsed query.
+@throws UrlException  If a `%XX` sequence is malformed.
+#/
+export fn decode_form(s : string) -> Query {
+    return __parse_query_string(s, true)
+}
+
+// ---------------------------------------------------------------------------
+// Url — structured URL (RFC 3986).
+// ---------------------------------------------------------------------------
+
+/#
+Structured URL (RFC 3986): scheme, userinfo, host, port, path, query, fragment. Pure
+string model, no I/O. Optional components are tested with `has_*` before reading.
+
+The fields hold the components as parsed — encoded, and with a flag for each optional
+one; read them through the methods (`scheme()`, `host()`, `port()`…), which decode.
+@field raw_scheme          The scheme, without `:`.
+@field authority_present   Whether there is an authority (`//…`).
+@field userinfo_present    Whether there is a userinfo (`user[:pass]@`).
+@field raw_username        The username, encoded.
+@field password_present    Whether the userinfo has a password.
+@field raw_password        The password, encoded.
+@field raw_host            The host, encoded (an IPv6 address without its brackets).
+@field port_present        Whether there is an explicit port.
+@field raw_port            The port.
+@field raw_path_value      The path, encoded.
+@field query_present       Whether there is a query (`?…`).
+@field raw_query_value     The query, encoded, without `?`.
+@field fragment_present    Whether there is a fragment (`#…`).
+@field raw_fragment_value  The fragment, encoded, without `#`.
+@since 1.0
+#/
+export class Url implements root.Printable {
+    var raw_scheme : string
+    var authority_present : bool
+    var userinfo_present : bool
+    var raw_username : string
+    var password_present : bool
+    var raw_password : string
+    var raw_host : string
+    var port_present : bool
+    var raw_port : int32
+    var raw_path_value : string
+    var query_present : bool
+    var raw_query_value : string
+    var fragment_present : bool
+    var raw_fragment_value : string
+
+    /# Builds an empty URL (used internally by `parse`/`resolve`). #/
+    fn init() {
+        self.raw_scheme = ""
+        self.authority_present = false
+        self.userinfo_present = false
+        self.raw_username = ""
+        self.password_present = false
+        self.raw_password = ""
+        self.raw_host = ""
+        self.port_present = false
+        self.raw_port = 0
+        self.raw_path_value = ""
+        self.query_present = false
+        self.raw_query_value = ""
+        self.fragment_present = false
+        self.raw_fragment_value = ""
+    }
+
+    // ─────────────── Required / main components ───────────────
+
+    /# Scheme, lowercase (e.g. `"https"`). @returns The scheme. #/
+    fn scheme() var -> string {
+        return self.raw_scheme
+    }
+
+    /# Host (name or IP literal, without brackets for IPv6). @returns The host. #/
+    fn host() -> string {
+        return self.raw_host
+    }
+
+    /# Path (decoded). Empty if absent. @returns The path. #/
+    fn path() -> string {
+        return __percent_decode(self.raw_path_value, false)
+    }
+
+    /# Raw path (encoded, as written), preserving encoded segments. @returns The raw path. #/
+    fn raw_path() -> string {
+        return self.raw_path_value
+    }
+
+    // ─────────────────────── Port (optional) ───────────────────────
+
+    /# Whether the URL has an explicit port. @returns `true` if an explicit port is present. #/
+    fn has_port() -> bool {
+        return self.port_present
+    }
+
+    /# Explicit port. @returns The port number. @throws UrlException if absent. #/
+    fn port() -> uint16 {
+        if not self.port_present {
+            throw UrlException()
+        }
+        return cast<uint16>(self.raw_port)
+    }
+
+    // ────────────────────── Userinfo (optional) ──────────────────────
+
+    /# Whether the URL has a userinfo. @returns `true` if a userinfo section (`user[:pass]@`) is present. #/
+    fn has_userinfo() -> bool {
+        return self.userinfo_present
+    }
+
+    /# Username (decoded). @returns The username. @throws UrlException if absent. #/
+    fn username() -> string {
+        if not self.userinfo_present {
+            throw UrlException()
+        }
+        return __percent_decode(self.raw_username, false)
+    }
+
+    /# Whether the userinfo has a password. @returns `true` if a password is present in the userinfo. #/
+    fn has_password() -> bool {
+        return self.password_present
+    }
+
+    /#
+    Password (decoded). **Deprecated** (RFC 3986 §3.2.1): read for compatibility and
+    preserved on round-trip, best avoided in practice.
+    @returns  The password.
+    @throws UrlException  If absent.
+    #/
+    fn password() -> string {
+        if not self.password_present {
+            throw UrlException()
+        }
+        return __percent_decode(self.raw_password, false)
+    }
+
+    // ─────────────────────── Query (optional) ───────────────────────
+
+    /# Whether the URL has a query. @returns `true` if a query string (`?...`) is present. #/
+    fn has_query() -> bool {
+        return self.query_present
+    }
+
+    /# Parsed query (key/values). @returns The `Query` object (empty if absent). #/
+    fn query() -> Query {
+        if not self.query_present {
+            return Query()
+        }
+        return __parse_query_string(self.raw_query_value, false)
+    }
+
+    /# Raw query-string (encoded), without the `?`. @returns The text. @throws UrlException if absent. #/
+    fn raw_query() -> string {
+        if not self.query_present {
+            throw UrlException()
+        }
+        return self.raw_query_value
+    }
+
+    // ────────────────────── Fragment (optional) ──────────────────────
+
+    /# Whether the URL has a fragment. @returns `true` if a fragment (`#...`) is present. #/
+    fn has_fragment() -> bool {
+        return self.fragment_present
+    }
+
+    /# Fragment (decoded), without the `#`. @returns The fragment. @throws UrlException if absent. #/
+    fn fragment() -> string {
+        if not self.fragment_present {
+            throw UrlException()
+        }
+        return __percent_decode(self.raw_fragment_value, false)
+    }
+
+    // ─────────────────────────── Mutation ───────────────────────────
+
+    /# Replaces the scheme. @param value The new scheme. #/
+    fn set_scheme(value : string) var {
+        self.raw_scheme = value.lower()
+    }
+
+    /# Replaces the host. @param value The new host. #/
+    fn set_host(value : string) var {
+        self.raw_host = value
+        self.authority_present = true
+    }
+
+    /# Sets an explicit port. @param value The port. #/
+    fn set_port(value : uint16) var {
+        self.raw_port = cast<int32>(value)
+        self.port_present = true
+    }
+
+    /# Replaces the path (decoded form). @param value The new path. #/
+    fn set_path(value : string) var {
+        self.raw_path_value = __encode_path(value)
+    }
+
+    /# Replaces the fragment (decoded form). @param value The fragment. #/
+    fn set_fragment(value : string) var {
+        self.raw_fragment_value = __encode_component(value, false)
+        self.fragment_present = true
+    }
+
+    /# Replaces the parsed query. @param value The new `Query`. #/
+    fn set_query(value : Query) var {
+        self.raw_query_value = value.to_string()
+        self.query_present = true
+    }
+
+    // ──────────────────────── Serialization ────────────────────────
+
+    /# Reconstitutes the canonical URL (components re-encoded). @returns The string. #/
+    fn to_string() -> string {
+        var out : text.StringBuilder = text.StringBuilder()
+        if self.raw_scheme.len() > 0 {
+            out.append(self.raw_scheme)
+            out.append_char(':')
+        }
+        if self.authority_present {
+            out.append("//")
+            if self.userinfo_present {
+                out.append(self.raw_username)
+                if self.password_present {
+                    out.append_char(':')
+                    out.append(self.raw_password)
+                }
+                out.append_char('@')
+            }
+            out.append(self.raw_host)
+            if self.port_present {
+                out.append_char(':')
+                out.append("{self.raw_port}")
+            }
+        }
+        out.append(self.raw_path_value)
+        if self.query_present {
+            out.append_char('?')
+            out.append(self.raw_query_value)
+        }
+        if self.fragment_present {
+            out.append_char('#')
+            out.append(self.raw_fragment_value)
+        }
+        return out.to_string()
+    }
+    /#
+    The text of this value, its `to_string()`: `"{x}"` and `cast<string>(x)` write it.
+    @returns The text.
+    @since 1.0
+    #/
+    operator string () -> string {
+        return self.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// parse / resolve
+// ---------------------------------------------------------------------------
+
+fn __is_valid_scheme(s : string) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    if not s.char_at(0).is_alpha() {
+        return false
+    }
+    var i : int32 = 1
+    while i < s.len() {
+        var c : char = s.char_at(i)
+        if not (c.is_alnum() or c == '+' or c == '-' or c == '.') {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn __parse_port(s : string) -> int32 {
+    if s.len() == 0 {
+        throw UrlException()
+    }
+    var i : int32 = 0
+    var value : int32 = 0
+    while i < s.len() {
+        var c : char = s.char_at(i)
+        if not c.is_digit() {
+            throw UrlException()
+        }
+        value = value * 10 + (c.to_code() - 48)
+        if value > 65_535 {
+            throw UrlException()
+        }
+        i = i + 1
+    }
+    return value
+}
+
+// Index of the LAST occurrence of `ch` in `s`, or -1 (stdext's `find` only searches
+// forward from a start offset).
+fn __rfind_char(s : string, ch : char) -> int32 {
+    var i : int32 = s.len() - 1
+    while i >= 0 {
+        if s.char_at(i) == ch {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn __parse_authority(var u : Url, authority : string, strict : bool) {
+    var at_idx : int32 = __rfind_char(authority, '@')
+    var hostport : string
+    if at_idx >= 0 {
+        u.userinfo_present = true
+        var userinfo : string = authority.substring(0, at_idx)
+        hostport = authority.substring(at_idx + 1, authority.len())
+        var uc_idx : int32 = userinfo.find(":")
+        if uc_idx >= 0 {
+            u.raw_username = userinfo.substring(0, cast<int32>(uc_idx))
+            u.password_present = true
+            u.raw_password = userinfo.substring(cast<int32>(uc_idx) + 1, userinfo.len())
+        } else {
+            u.raw_username = userinfo
+        }
+    } else {
+        hostport = authority
+    }
+
+    if hostport.starts_with("[") {
+        var close_idx : int32 = hostport.find("]")
+        if close_idx < 0 {
+            throw UrlException()
+        }
+        u.raw_host = hostport.substring(1, cast<int32>(close_idx))
+        var remainder : string = hostport.substring(cast<int32>(close_idx) + 1, hostport.len())
+        if remainder.starts_with(":") {
+            u.port_present = true
+            u.raw_port = __parse_port(remainder.substring(1, remainder.len()))
+        } else if remainder.len() > 0 and strict {
+            throw UrlException()
+        }
+    } else {
+        var c_idx : int32 = __rfind_char(hostport, ':')
+        if c_idx >= 0 {
+            u.raw_host = hostport.substring(0, c_idx)
+            u.port_present = true
+            u.raw_port = __parse_port(hostport.substring(c_idx + 1, hostport.len()))
+        } else {
+            u.raw_host = hostport
+        }
+    }
+}
+
+/#
+Parse a string into a `Url` (RFC 3986). Accepts both **absolute and relative** URLs.
+@param s       The URL string.
+@param strict  If `true` (default), strict RFC 3986 validation (throws on any deviation);
+               if `false`, permissive parsing (best-effort decoding, in the style of `urllib.parse`).
+@returns       The structured URL.
+@throws UrlException  In strict mode: malformed string (invalid scheme, non-numeric port,
+                      unbalanced IPv6 brackets, malformed `%XX` sequence…).
+#/
+export fn parse(s : string, strict : bool = true) -> Url {
+    var u : Url = Url()
+    var rest : string = s
+
+    var hash_idx : int32 = rest.find("#")
+    if hash_idx >= 0 {
+        u.fragment_present = true
+        u.raw_fragment_value = rest.substring(cast<int32>(hash_idx) + 1, rest.len())
+        rest = rest.substring(0, cast<int32>(hash_idx))
+    }
+
+    var q_idx : int32 = rest.find("?")
+    if q_idx >= 0 {
+        u.query_present = true
+        u.raw_query_value = rest.substring(cast<int32>(q_idx) + 1, rest.len())
+        rest = rest.substring(0, cast<int32>(q_idx))
+    }
+
+    var colon_idx : int32 = rest.find(":")
+    var slash_idx : int32 = rest.find("/")
+    var scheme_here : bool = colon_idx >= 0 and (slash_idx < 0 or colon_idx < slash_idx)
+    // Nested `if` rather than `scheme_here and __is_valid_scheme(rest.substring(0,
+    // colon_idx))`: distinguishes "no scheme at all" (scheme_here false: nothing to
+    // do, not an error even in strict mode - e.g. a relative reference like "../d")
+    // from "a scheme-looking prefix that isn't a valid scheme" (scheme_here true,
+    // __is_valid_scheme false: throw only in strict mode). A flat `and` guard would
+    // conflate the two under one `else`. `and`/`or` now short-circuit, so this is a
+    // readability/call-count choice, not a workaround for a compiler bug.
+    if scheme_here {
+        if __is_valid_scheme(rest.substring(0, cast<int32>(colon_idx))) {
+            u.raw_scheme = rest.substring(0, cast<int32>(colon_idx)).lower()
+            rest = rest.substring(cast<int32>(colon_idx) + 1, rest.len())
+        } else if strict {
+            throw UrlException()
+        }
+    }
+
+    if rest.starts_with("//") {
+        u.authority_present = true
+        var rest2 : string = rest.substring(2, rest.len())
+        var path_idx : int32 = rest2.find("/")
+        var authority : string
+        if path_idx >= 0 {
+            authority = rest2.substring(0, cast<int32>(path_idx))
+            u.raw_path_value = rest2.substring(cast<int32>(path_idx), rest2.len())
+        } else {
+            authority = rest2
+            u.raw_path_value = ""
+        }
+        __parse_authority(u, authority, strict)
+    } else {
+        u.raw_path_value = rest
+    }
+
+    return u
+}
+
+fn __remove_dot_segments(path : string) -> string {
+    if path.len() == 0 {
+        return path
+    }
+    var absolute : bool = path.starts_with("/")
+    var segments : array<string> = path.split("/")
+    var out : array<string> = []
+    var i : int32 = 0
+    while i < segments.len() {
+        var seg : string = segments[i]
+        if seg == "." or seg.len() == 0 {
+            // skip empty/current-dir segments (collapses "//" and leading split artifact)
+        } else if seg == ".." {
+            if out.len() > 0 {
+                out.remove(out.len() - 1)
+            }
+        } else {
+            out.append(seg)
+        }
+        i = i + 1
+    }
+    var result : text.StringBuilder = text.StringBuilder()
+    if absolute {
+        result.append_char('/')
+    }
+    var j : int32 = 0
+    while j < out.len() {
+        if j > 0 {
+            result.append_char('/')
+        }
+        result.append(out[j])
+        j = j + 1
+    }
+    if path.ends_with("/") and out.len() > 0 {
+        result.append_char('/')
+    }
+    return result.to_string()
+}
+
+fn __merge_paths(base : Url, ref_path : string) -> string {
+    if base.authority_present and base.raw_path_value.len() == 0 {
+        return "/" + ref_path
+    }
+    var idx : int32 = __rfind_char(base.raw_path_value, '/')
+    if idx < 0 {
+        return ref_path
+    }
+    return base.raw_path_value.substring(0, idx + 1) + ref_path
+}
+
+/#
+Resolve a (often relative) reference against a base URL (RFC 3986 §5), like
+`URL.ResolveReference` in Go. Essential for following links/redirections.
+@param base  The base URL (absolute).
+@param ref   The reference to resolve (absolute or relative).
+@returns     The resolved (absolute) URL.
+@throws UrlException  If `ref` is malformed.
+#/
+export fn resolve(base : Url, ref : string) -> Url {
+    var r : Url = parse(ref, false)
+    if r.raw_scheme.len() > 0 {
+        return r
+    }
+
+    var result : Url = Url()
+    result.raw_scheme = base.raw_scheme
+
+    if r.authority_present {
+        result.authority_present = true
+        result.raw_host = r.raw_host
+        result.port_present = r.port_present
+        result.raw_port = r.raw_port
+        result.userinfo_present = r.userinfo_present
+        result.raw_username = r.raw_username
+        result.password_present = r.password_present
+        result.raw_password = r.raw_password
+        result.raw_path_value = __remove_dot_segments(r.raw_path_value)
+        result.query_present = r.query_present
+        result.raw_query_value = r.raw_query_value
+    } else {
+        result.authority_present = base.authority_present
+        result.raw_host = base.raw_host
+        result.port_present = base.port_present
+        result.raw_port = base.raw_port
+        result.userinfo_present = base.userinfo_present
+        result.raw_username = base.raw_username
+        result.password_present = base.password_present
+        result.raw_password = base.raw_password
+
+        if r.raw_path_value.len() == 0 {
+            result.raw_path_value = base.raw_path_value
+            if r.query_present {
+                result.query_present = true
+                result.raw_query_value = r.raw_query_value
+            } else {
+                result.query_present = base.query_present
+                result.raw_query_value = base.raw_query_value
+            }
+        } else {
+            if r.raw_path_value.starts_with("/") {
+                result.raw_path_value = __remove_dot_segments(r.raw_path_value)
+            } else {
+                result.raw_path_value = __remove_dot_segments(__merge_paths(base, r.raw_path_value))
+            }
+            result.query_present = r.query_present
+            result.raw_query_value = r.raw_query_value
+        }
+    }
+
+    result.fragment_present = r.fragment_present
+    result.raw_fragment_value = r.raw_fragment_value
+    return result
+}
+
+// ---------------------------------------------------------------------------
+// Punycode (RFC 3492) and internationalized domain names: the functions of
+// `unicode`, with this module's exception.
+// ---------------------------------------------------------------------------
+
+/#
+The Punycode encoding of `s` (RFC 3492): `unicode.punycode_encode`.
+@param s  The string to encode.
+@returns  Its Punycode form (ASCII only).
+@since 1.0
+#/
+export fn punycode_encode(s : string) -> string {
+    return unicode.punycode_encode(s)
+}
+
+/#
+The string whose Punycode encoding is `s` (RFC 3492): `unicode.punycode_decode`.
+@param s  The Punycode form, without the `xn--` prefix.
+@returns  The decoded string.
+@throws UrlException  If `s` is not Punycode.
+@since 1.0
+#/
+export fn punycode_decode(s : string) -> string {
+    try {
+        return unicode.punycode_decode(s)
+    } catch (e : unicode.UnicodeException) {
+        throw UrlException()
+    }
+}
+
+/#
+A domain name in its ASCII form (IDNA): `unicode.domain_to_ascii`
+(`"bücher.example"` → `"xn--bcher-kva.example"`).
+@param domain  The domain name.
+@returns       Its ASCII form.
+@since 1.0
+#/
+export fn domain_to_ascii(domain : string) -> string {
+    return unicode.domain_to_ascii(domain)
+}
+
+/#
+A domain name with its `xn--` labels decoded: `unicode.domain_to_unicode`
+(`"xn--bcher-kva.example"` → `"bücher.example"`).
+@param domain  The domain name.
+@returns       Its Unicode form.
+@throws UrlException  If an `xn--` label is not Punycode.
+@since 1.0
+#/
+export fn domain_to_unicode(domain : string) -> string {
+    try {
+        return unicode.domain_to_unicode(domain)
+    } catch (e : unicode.UnicodeException) {
+        throw UrlException()
+    }
+}

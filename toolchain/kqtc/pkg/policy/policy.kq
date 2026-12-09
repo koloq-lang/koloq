@@ -1,0 +1,542 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+kqtc.pkg.policy: the policies a build applies (`koloq` spec 2.17, 4.2, 7.4, 9.3), gathered from
+their three layers -- the profiles shipped with the standard library, the machine's
+`config.toml`, the package's manifest -- each with its name, its source and its checksum.
+`kqc` reads and enforces them; `koloq` passes them, records them in the lock and in
+`kqp.toml`, and refuses a build whose policies differ from the lock's.
+#/
+module kqtc.pkg.policy
+
+import os
+import kqtc.names
+import fs
+import io.file
+import semver
+import crypto
+import encoding.codecs
+import encoding.toml
+import kqtc.pkg.checksum
+import kqtc.pkg.config
+import kqtc.pkg.errors
+import kqtc.pkg.manifest
+import kqtc.pkg.util
+import kqtc.pkg.versions
+import kqtc.policy
+
+/# The prefix of a policy shipped with the standard library: `std:<name>`. #/
+export const SOURCE_STD : string = "std:"
+/# The prefix of a policy of the machine: `config:<path as written>`. #/
+export const SOURCE_CONFIG : string = "config:"
+/# The prefix of a policy of the package: `package:<path relative to the package>`. #/
+export const SOURCE_PACKAGE : string = "package:"
+
+/# One policy applied: its name, where it comes from, its checksum, and the file read. #/
+export class Policy {
+    /# Its `name` (the policy file's), as the lock and the messages give it. #/
+    var name : string
+    /# `std:<name>`, `config:<path>` or `package:<path>`. #/
+    var source : string
+    /# `sha256:<hex>` of the file as read. #/
+    var checksum : string
+    /# The file read: an absolute path ("" for an entry read from a lock). #/
+    var path : string
+    /# It has rules on the code (`[code]`): a dependency without sources is then refused. #/
+    var code_rules : bool
+    /# Its `[[packages.binary]]`: the dependencies without sources it trusts. #/
+    var binaries : array<TrustedBinary>
+    /# Its `[packages]` (koloq spec 2.18): what the graph of dependencies may hold. #/
+    var packages : PackagesRules
+
+    /#
+    A policy.
+    @param name      Its name.
+    @param source    Its source.
+    @param checksum  Its checksum.
+    @param path      The file read ("" when it comes from a lock).
+    #/
+    fn init(name : string, source : string, checksum : string, path : string) var {
+        self.name = name
+        self.source = source
+        self.checksum = checksum
+        self.path = path
+        self.code_rules = false
+        self.binaries = []
+        self.packages = PackagesRules()
+    }
+
+    /# Its `[[policy]]` table: `name`, `source`, `checksum`. @returns The table. #/
+    fn to_toml() -> encoding.toml.TomlValue {
+        var t : encoding.toml.TomlValue = encoding.toml.toml_table()
+        t.set("name", encoding.toml.toml_string(self.name))
+        t.set("source", encoding.toml.toml_string(self.source))
+        t.set("checksum", encoding.toml.toml_string(self.checksum))
+        return t
+    }
+}
+
+/#
+The `[[policy]]` tables of a lock or of `kqp.toml`, read.
+@param tables  The array of tables.
+@param what    The file, for the messages.
+@returns       The policies, in the order written.
+#/
+export fn from_toml(tables : encoding.toml.TomlValue, what : string) -> array<Policy> {
+    if not tables.is_array() {
+        kqtc.pkg.errors.cli_error("{what}: [[policy]] must be an array of tables", "")
+    }
+    var out : array<Policy> = []
+    var i : int32 = 0
+    while i < tables.len() {
+        var t : encoding.toml.TomlValue = tables[i]
+        if not t.is_table() {
+            kqtc.pkg.errors.cli_error("{what}: each [[policy]] entry must be a table", "")
+        }
+        for var k in ["name", "source", "checksum"] {
+            if not t.has(k) or not t[k].is_string() {
+                kqtc.pkg.errors.cli_error("{what}: a [[policy]] entry needs a string {k}", "")
+            }
+        }
+        out.append(Policy(t["name"].as_string(), t["source"].as_string(), (t["checksum"].as_string()), ""))
+        i = i + 1
+    }
+    return out
+}
+
+/#
+The `[[policy]]` tables of `policies`, sorted by name.
+@param policies  The policies.
+@returns         The array of tables (empty for none).
+#/
+export fn to_toml(policies : array<Policy>) -> encoding.toml.TomlValue {
+    var out : encoding.toml.TomlValue = encoding.toml.toml_array()
+    for var p in sorted(policies) {
+        out.push(p.to_toml())
+    }
+    return out
+}
+
+/# `policies` sorted by name. @param policies The policies. @returns A fresh array. #/
+export fn sorted(policies : array<Policy>) -> array<Policy> {
+    var names : array<string> = []
+    for var p in policies {
+        names.append(p.name)
+    }
+    var out : array<Policy> = []
+    for var n in kqtc.pkg.util.sorted_strings(names) {
+        for var p in policies {
+            if p.name == n {
+                out.append(p)
+                break
+            }
+        }
+    }
+    return out
+}
+
+/#
+Whether two sets of policies are the same: the same names, sources and checksums.
+@param a  One set.
+@param b  The other.
+@returns  The flag.
+#/
+export fn same(a : array<Policy>, b : array<Policy>) -> bool {
+    return to_toml(a).to_string() == to_toml(b).to_string()
+}
+
+/#
+The first difference between the policies `recorded` and those `found`, as a sentence, or "".
+@param recorded  The policies recorded (by a lock, by `kqp.toml`).
+@param found     The policies found now.
+@param changed   The verb of a changed checksum: `changed since koloq.lock`, `differs`.
+@param was_word  The word for the recorded checksum: `locked`, `recorded`.
+@param now_word  The word for the one found: `now`, `here`.
+@returns         `the policy acme changed since koloq.lock (sha256:… locked, sha256:… now)`, `the
+                 policy acme comes from config:…, not package:…`, `the policy acme is no longer
+                 applied`, `the policy acme is new`, or "" when they are the same.
+#/
+export fn difference(recorded : array<Policy>, found : array<Policy>, changed : string, was_word : string, now_word : string) -> string {
+    for var r in sorted(recorded) {
+        var seen : bool = false
+        for var f in found {
+            if f.name == r.name {
+                seen = true
+                if f.source != r.source {
+                    return "the policy {r.name} comes from {f.source}, not {r.source}"
+                }
+                if f.checksum != r.checksum {
+                    return "the policy {r.name} {changed} ({r.checksum} {was_word}, {f.checksum} {now_word})"
+                }
+            }
+        }
+        if not seen {
+            return "the policy {r.name} is no longer applied"
+        }
+    }
+    for var f in sorted(found) {
+        var seen : bool = false
+        for var r in recorded {
+            if r.name == f.name {
+                seen = true
+            }
+        }
+        if not seen {
+            return "the policy {f.name} is new"
+        }
+    }
+    return ""
+}
+
+/#
+The policy file `path`, read: its name and its checksum.
+@param path    The file.
+@param source  Its source, for the messages.
+@returns       The policy.
+#/
+export fn read_file(path : string, source : string) -> Policy {
+    if not fs.is_file(path) {
+        kqtc.pkg.errors.cli_error("the policy file '{path}' does not exist ({source})", "")
+    }
+    var read : kqtc.policy.Policy = kqtc.policy.Policy()
+    var problem : string = ""
+    try {
+        read = kqtc.policy.read(path)
+    } catch (e : kqtc.policy.PolicyException) {
+        problem = e.text()
+    }
+    if problem.len() > 0 {
+        kqtc.pkg.errors.cli_error(problem, "")
+    }
+    var p : Policy = Policy(read.name, source, read.checksum, path)
+    p.code_rules = read.default_effect != kqtc.policy.ALLOW or read.rules.len() > 0 or read.generics.len() > 0 or read.derived.len() > 0 or read.exports.len() > 0
+    p.binaries = _read_binaries(path)
+    p.packages = read_packages(path, encoding.toml.parse(io.file.read_file(path)))
+    return p
+}
+
+/# One `[[packages.binary]]` of a policy: a dependency without sources it trusts. #/
+export class TrustedBinary {
+    /# The package, or the global library. #/
+    var name : string
+    /# A version requirement (`koloq` 2.4), "" for any. #/
+    var version : string
+    /# `sha256:<hex>` of the `.kqp` or of the global `.kqs`, "" for any. #/
+    var checksum : string
+    /# Why it is trusted. #/
+    var about : string
+
+    fn init(name : string) var {
+        self.name = name
+        self.version = ""
+        self.checksum = ""
+        self.about = ""
+    }
+}
+
+// `[[packages.binary]]` of the policy file `path` (already read by `kqtc.policy.read`, so valid TOML).
+fn _read_binaries(path : string) -> array<TrustedBinary> {
+    var out : array<TrustedBinary> = []
+    var data : encoding.toml.TomlValue = encoding.toml.parse(io.file.read_file(path))
+    if not data.has("packages") or not data["packages"].has("binary") {
+        return out
+    }
+    var packages : encoding.toml.TomlValue = data["packages"]
+    var list : encoding.toml.TomlValue = packages["binary"]
+    if not list.is_array() {
+        kqtc.pkg.errors.cli_error("{path}:{packages.key_line("binary")}: [[packages.binary]] must be an array of tables", "")
+    }
+    var i : int32 = 0
+    while i < list.len() {
+        var t : encoding.toml.TomlValue = list[i]
+        if not t.is_table() {
+            kqtc.pkg.errors.cli_error("{path}:{packages.key_line("binary")}: each [[packages.binary]] must be a table", "")
+        }
+        for var k in t.keys() {
+            if not ["name", "version", "checksum", "about"].contains(k) {
+                kqtc.pkg.errors.cli_error("{path}:{t.key_line(k)}: unknown key '{k}' in [[packages.binary]] (name, version, checksum, about)", "")
+            }
+            if not t[k].is_string() {
+                kqtc.pkg.errors.cli_error("{path}:{t.key_line(k)}: [[packages.binary]].{k} must be a string", "")
+            }
+        }
+        if not t.has("name") or t["name"].as_string().len() == 0 {
+            kqtc.pkg.errors.cli_error("{path}:{packages.key_line("binary")}: [[packages.binary]] needs a name", "")
+        }
+        var b : TrustedBinary = TrustedBinary(t["name"].as_string())
+        if t.has("version") {
+            b.version = t["version"].as_string()
+            var problem : string = ""
+            try {
+                _ = kqtc.pkg.versions.Requirement.parse(b.version)
+            } catch (e : Exception) {
+                problem = e.message
+            }
+            if problem.len() > 0 {
+                kqtc.pkg.errors.cli_error("{path}:{t.key_line("version")}: [[packages.binary]].version: {problem}", "")
+            }
+        }
+        if t.has("checksum") {
+            b.checksum = t["checksum"].as_string()
+            if not b.checksum.starts_with("sha256:") or b.checksum.len() != 71 {
+                kqtc.pkg.errors.cli_error("{path}:{t.key_line("checksum")}: [[packages.binary]].checksum must be sha256:<64 hex digits>", "")
+            }
+        }
+        if t.has("about") {
+            b.about = t["about"].as_string()
+        }
+        out.append(b)
+        i = i + 1
+    }
+    return out
+}
+
+/#
+Whether `policy` trusts the binary `name` (spec 2.17 rule 6); "" when it does, else the refusal.
+@param policy    A policy with rules on the code.
+@param name      The package or the global library.
+@param version   Its version, "" for a global library.
+@param checksum  Its `sha256:` checksum.
+@param refusal   The refusal when the policy does not name it.
+@returns         "" when trusted, else the message.
+#/
+export fn trust(policy : Policy, name : string, version : string, checksum : string, refusal : string) -> string {
+    var what : string = name
+    if version.len() > 0 {
+        what = "{name} {version}"
+    }
+    for var b in policy.binaries {
+        if b.name != name {
+            continue
+        }
+        if b.version.len() > 0 and version.len() > 0 and not kqtc.pkg.versions.Requirement.parse(b.version).matches(semver.Version.parse(version)) {
+            return "{what} is not a version {policy.name} trusts ({b.version})"
+        }
+        if b.checksum.len() > 0 and b.checksum != checksum {
+            return "{what}: {checksum} is not the binary {policy.name} trusts ({b.checksum})"
+        }
+        return ""
+    }
+    return refusal
+}
+
+/#
+Where the policy `name` shipped with the standard library is: `$KOLOQ_STD_LIB/policy/<name>.policy.toml`.
+@param name  The profile.
+@returns     The path ("" when `KOLOQ_STD_LIB` is not set).
+#/
+export fn profile_path(name : string) -> string {
+    var std_lib : string = kqtc.names.env("STD_LIB", "")
+    if std_lib.len() == 0 {
+        return ""
+    }
+    return kqtc.pkg.util.join(kqtc.pkg.util.join(std_lib, "policy"), name + ".policy.toml")
+}
+
+/#
+The policies of a build: the profiles (`[mesh]`, `[policy].profiles` of the workspace
+root and of the package), the machine's (`config.toml`), the package's (`[policy].files` of
+the workspace root and of the package), each read once; two policies of one name are an error.
+@param manifest   The package's manifest.
+@param root_dir   The package's directory.
+@param workspace  The workspace root's manifest, or the package's own when it has none.
+@param ws_dir     The workspace root's directory ("" when the package is not a member).
+@param cfg        The machine's configuration.
+@returns          The policies, sorted by name (empty without any).
+#/
+export fn gather(manifest : kqtc.pkg.manifest.Manifest, root_dir : string, workspace : kqtc.pkg.manifest.Manifest, ws_dir : string, cfg : kqtc.pkg.config.Config) -> array<Policy> {
+    var out : array<Policy> = []
+    var profiles : array<string> = []
+    if manifest.mesh() {
+        profiles.append("mesh")
+    }
+    if ws_dir.len() > 0 {
+        for var p in workspace.policy_profiles() {
+            profiles.append(p)
+        }
+    }
+    for var p in manifest.policy_profiles() {
+        profiles.append(p)
+    }
+    for var p in profiles {
+        if not _has_source(out, SOURCE_STD + p) {
+            var file : string = profile_path(p)
+            if file.len() == 0 {
+                kqtc.pkg.errors.cli_error("the policy profile '{p}' needs KOLOQ_STD_LIB, the standard library", "")
+            }
+            _add(out, read_file(file, SOURCE_STD + p))
+        }
+    }
+    for var f in cfg.policy_files {
+        _add(out, read_file(kqtc.pkg.config.policy_path(cfg, f), SOURCE_CONFIG + f))
+    }
+    // `package:` paths are relative to the lock's directory: the workspace root for a member.
+    var lock_dir : string = root_dir
+    if ws_dir.len() > 0 {
+        lock_dir = ws_dir
+        for var f in workspace.policy_files() {
+            _add_package_file(out, kqtc.pkg.util.join(ws_dir, f), lock_dir)
+        }
+    }
+    for var f in manifest.policy_files() {
+        _add_package_file(out, kqtc.pkg.util.join(root_dir, f), lock_dir)
+    }
+    return sorted(out)
+}
+
+/#
+The policies of a project: those of each package it builds (`gather`), one of each name; two of
+one name from two sources are an error. Outside a workspace, `members` is the root alone.
+@param members  The packages of the project.
+@param dirs     Their directories.
+@param ws       The workspace root's manifest (the root's own outside a workspace).
+@param ws_dir   The workspace root's directory, "" outside a workspace.
+@param cfg      The machine's configuration.
+@returns        The policies, sorted by name.
+#/
+export fn gather_project(members : array<kqtc.pkg.manifest.Manifest>, dirs : array<string>, ws : kqtc.pkg.manifest.Manifest, ws_dir : string, cfg : kqtc.pkg.config.Config) -> array<Policy> {
+    var all : array<Policy> = []
+    var i : int32 = 0
+    while i < members.len() {
+        for var p in gather(members[i], dirs[i], ws, ws_dir, cfg) {
+            var known : bool = false
+            for var q in all {
+                if q.name == p.name {
+                    known = true
+                    if q.source != p.source {
+                        kqtc.pkg.errors.cli_error("two policies are named {p.name}: {q.source} and {p.source}", "")
+                    }
+                }
+            }
+            if not known {
+                all.append(p)
+            }
+        }
+        i = i + 1
+    }
+    return sorted(all)
+}
+
+/#
+The files of the policies `gather` reads for the package, in its order, without reading them:
+an editor shows what is wrong in the one that does not read. A profile that has no file
+(no standard library) is left out.
+@param manifest   The package's manifest.
+@param root_dir   The package's directory.
+@param workspace  The workspace root's manifest, or the package's own when it has none.
+@param ws_dir     The workspace root's directory ("" when the package is not a member).
+@param cfg        The machine's configuration.
+@returns          The files, each once.
+#/
+export fn policy_paths(manifest : kqtc.pkg.manifest.Manifest, root_dir : string, workspace : kqtc.pkg.manifest.Manifest, ws_dir : string, cfg : kqtc.pkg.config.Config) -> array<string> {
+    var out : array<string> = []
+    var profiles : array<string> = []
+    if manifest.mesh() {
+        profiles.append("mesh")
+    }
+    if ws_dir.len() > 0 {
+        profiles.extend(workspace.policy_profiles())
+    }
+    profiles.extend(manifest.policy_profiles())
+    for var p in profiles {
+        _add_path(out, profile_path(p))
+    }
+    for var f in cfg.policy_files {
+        _add_path(out, kqtc.pkg.config.policy_path(cfg, f))
+    }
+    if ws_dir.len() > 0 {
+        for var f in workspace.policy_files() {
+            _add_path(out, kqtc.pkg.util.join(ws_dir, f))
+        }
+    }
+    for var f in manifest.policy_files() {
+        _add_path(out, kqtc.pkg.util.join(root_dir, f))
+    }
+    return out
+}
+
+fn _add_path(var out : array<string>, file : string) {
+    if file.len() > 0 and not out.contains(file) {
+        out.append(file)
+    }
+}
+
+/#
+The warning `koloq` gives when `KOLOQ_POLICY` is set: it is not passed on, as the lock could not
+name it. @returns The line, "" when the variable is not set.
+#/
+export fn ignored_env_warning() -> string {
+    if kqtc.names.env("POLICY", "").len() == 0 {
+        return ""
+    }
+    return "warning: KOLOQ_POLICY is ignored by koloq: name the policy in [policy] of koloq.toml or of ~/.koloq/config.toml"
+}
+
+/#
+The arguments that pass `policies` to `kqc`: `--policy <file>` for each.
+@param policies  The policies, read from their files.
+@returns         The arguments.
+#/
+export fn nxc_arguments(policies : array<Policy>) -> array<string> {
+    var out : array<string> = []
+    for var p in sorted(policies) {
+        out.append("--policy")
+        out.append(p.path)
+    }
+    return out
+}
+
+/#
+What `policies` add to a build's fingerprint: their names and checksums, "" for none (a build
+without a policy keeps the fingerprint it had).
+@param policies  The policies.
+@returns         The part.
+#/
+export fn fingerprint_part(policies : array<Policy>) -> string {
+    var out : string = ""
+    for var p in sorted(policies) {
+        out = out + "policy " + p.name + " " + p.checksum + "\n"
+    }
+    return out
+}
+
+/#
+The profile under which the store keeps a dependency built under `policies`: `profile` alone
+without a policy, else `<profile>+policy-<12 hex digits>` of their names and checksums -- a
+dependency is built once per set of policies, never taken from a build made under another.
+@param profile   The profile.
+@param policies  The policies.
+@returns         The key.
+#/
+export fn store_profile(profile : string, policies : array<Policy>) -> string {
+    var part : string = fingerprint_part(policies)
+    if part.len() == 0 {
+        return profile
+    }
+    return profile + "+policy-" + encoding.codecs.hex_encode(crypto.sha256(part.encode_utf8())).substring(0, 12)
+}
+
+fn _has_source(policies : array<Policy>, source : string) -> bool {
+    for var p in policies {
+        if p.source == source {
+            return true
+        }
+    }
+    return false
+}
+
+fn _add_package_file(var policies : array<Policy>, file : string, lock_dir : string) {
+    var source : string = SOURCE_PACKAGE + kqtc.pkg.util.slashes(kqtc.pkg.util.relpath(file, lock_dir))
+    if not _has_source(policies, source) {
+        _add(policies, read_file(file, source))
+    }
+}
+
+fn _add(var policies : array<Policy>, p : Policy) {
+    for var q in policies {
+        if q.name == p.name {
+            kqtc.pkg.errors.cli_error("two policies are named {p.name}: {q.source} and {p.source}", "")
+        }
+    }
+    policies.append(p)
+}

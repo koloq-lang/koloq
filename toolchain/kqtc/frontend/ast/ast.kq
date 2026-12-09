@@ -1,0 +1,529 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module kqtc.frontend.ast
+
+import kqtc.frontend.fill
+
+/#
+The syntax tree of one compilation unit.
+
+A node is an index into parallel tables, not an object: a module parses to
+hundreds of thousands of nodes, and every later pass walks them by index.
+
+- `kinds[n]`, `lines[n]`, `columns[n]`: what the node is and where it starts
+  (line -1: no position);
+- `parents[n]`, `roles[n]`: the node it belongs to and the field of that node it
+  fills (`NAME`, `TYPE`, `STATEMENTS`, ...); -1 and `NONE` for the root;
+- `firsts[n]`, `lasts[n]`, `nexts[n]`: its children as a linked list, in order,
+  -1 at the ends — a list field (`STATEMENTS`, `PARTS`) is the run of children
+  having that role, which the parser can grow and a later pass can insert into;
+- `flags[n]`: the flag attributes (bit = `Attr` ordinal);
+- `texts[n]`: the node's text attribute — an identifier's spelling, a
+  literal's value, a directive's key, the family of a constraint, the name of
+  an operator or a lambda argument; empty when none.
+
+The rarer attributes live in sparse tables keyed by node (and attribute):
+positions (`END`, `BEGIN`, `DOC_AT`), secondary texts (`DOC`, `EXTERNAL_KEY`,
+`KEY`, `SYMBOL`), integers (`NATIVE`), floats and text lists.
+
+@since 1.0
+#/
+export class Ast {
+    var kinds : array<enum NodeKind>
+    var lines : array<int32>
+    var columns : array<int32>
+    var parents : array<int32>
+    var roles : array<enum Role>
+    var firsts : array<int32>
+    var lasts : array<int32>
+    var nexts : array<int32>
+    var flags : array<int64>
+    var texts : array<string>
+    var _positions : map<int64, int64>
+    var _extra_texts : map<int64, string>
+    var _ints : map<int64, int64>
+    var _floats : map<int32, float64>
+    var _text_lists : map<int32, array<string>>
+    /# For each node holding a position, a secondary text or an integer: the bits of those attributes (by `Attr` ordinal). #/
+    var _sparse : map<int32, int64>
+    /# The number of nodes; the tables hold `_capacity` entries (see `_grow`). #/
+    var _count : int32
+    var _capacity : int32
+
+    fn init() var {
+        self.kinds = []
+        self.lines = []
+        self.columns = []
+        self.parents = []
+        self.roles = []
+        self.firsts = []
+        self.lasts = []
+        self.nexts = []
+        self.flags = []
+        self.texts = []
+        self._positions = {}
+        self._extra_texts = {}
+        self._ints = {}
+        self._floats = {}
+        self._text_lists = {}
+        self._sparse = {}
+        self._count = 0
+        self._capacity = 0
+    }
+
+    /# The number of nodes. #/
+    fn count() -> int32 {
+        return self._count
+    }
+
+    /#
+    Make room for more nodes, by half the current size. The parser reserves what
+    a file needs up front (`reserve`), so this is only a fallback. A node is
+    written in place: an append per table and per node took a third of the
+    parser's time.
+    #/
+    fn _grow() var {
+        var g : int32 = self._capacity / 2
+        if g < 64 {
+            g = 64
+        }
+        self.reserve(self._capacity + g)
+    }
+
+    /#
+    Make the tables hold at least `capacity` nodes, early, before the tree is
+    built: tables grown while building are reallocated again and again. The
+    new entries hold their default value (no parent, no child, no role, no
+    flag, no text); `add` then writes only a node's kind and position.
+    #/
+    fn reserve(capacity : int32) var {
+        if capacity <= self._capacity {
+            return
+        }
+        kqtc.frontend.fill.grow(self.kinds, capacity, NodeKind.ROOT)
+        kqtc.frontend.fill.grow(self.lines, capacity, 0)
+        kqtc.frontend.fill.grow(self.columns, capacity, 0)
+        kqtc.frontend.fill.grow(self.parents, capacity, -1)
+        kqtc.frontend.fill.grow(self.roles, capacity, Role.NONE)
+        kqtc.frontend.fill.grow(self.firsts, capacity, -1)
+        kqtc.frontend.fill.grow(self.lasts, capacity, -1)
+        kqtc.frontend.fill.grow(self.nexts, capacity, -1)
+        kqtc.frontend.fill.grow(self.flags, capacity, 0)
+        kqtc.frontend.fill.grow(self.texts, capacity, "")
+        self._capacity = capacity
+    }
+
+    /# A new node, not yet attached. #/
+    fn add(kind : enum NodeKind, line : int32, column : int32) var -> int32 {
+        var n : int32 = self._count
+        if n == self._capacity {
+            self._grow()
+        }
+        // The links, role, flags and text of a reserved entry already hold their
+        // default (no parent, no child, no role, no flag, no text).
+        self.kinds[n] = kind
+        self.lines[n] = line
+        self.columns[n] = column
+        self._count = n + 1
+        return n
+    }
+
+    /# A new node holding `text`. #/
+    fn add_text(kind : enum NodeKind, line : int32, column : int32, text : string) var -> int32 {
+        var n : int32 = self.add(kind, line, column)
+        self.texts[n] = text
+        return n
+    }
+
+    /# The name of a declaration node: its text, or the name it was declared with (a dotted `IDENT` or a `NAME`). #/
+    fn name_of(n : int32) -> string {
+        if self.texts[n].len() > 0 {
+            return self.texts[n]
+        }
+        var id : int32 = self.child(n, Role.NAME)
+        if id < 0 {
+            return ""
+        }
+        if self.kinds[id] == NodeKind.NAME {
+            return self.texts[id]
+        }
+        var name : string = ""
+        var part : int32 = self.firsts[id]
+        while part >= 0 {
+            if name.len() > 0 {
+                name = name + "."
+            }
+            name = name + self.texts[part]
+            part = self.nexts[part]
+        }
+        return name
+    }
+
+    // ----- children -----
+
+    /# Attach `child` as the last child of `parent`, filling `role`. #/
+    fn append(parent : int32, role : enum Role, child : int32) var {
+        self.parents[child] = parent
+        self.roles[child] = role
+        self.nexts[child] = -1
+        var last : int32 = self.lasts[parent]
+        if last < 0 {
+            self.firsts[parent] = child
+        } else {
+            self.nexts[last] = child
+        }
+        self.lasts[parent] = child
+    }
+
+    /# Attach `child` to `parent`, filling `role`, just before the child `before`. #/
+    fn insert_before(parent : int32, role : enum Role, child : int32, before : int32) var {
+        self.parents[child] = parent
+        self.roles[child] = role
+        var prev : int32 = -1
+        var c : int32 = self.firsts[parent]
+        while c >= 0 and c != before {
+            prev = c
+            c = self.nexts[c]
+        }
+        self.nexts[child] = before
+        if prev < 0 {
+            self.firsts[parent] = child
+        } else {
+            self.nexts[prev] = child
+        }
+        if before < 0 {
+            self.lasts[parent] = child
+        }
+    }
+
+    /# Detach `child` from its parent. #/
+    fn remove(child : int32) var {
+        var parent : int32 = self.parents[child]
+        if parent < 0 {
+            return
+        }
+        var prev : int32 = -1
+        var c : int32 = self.firsts[parent]
+        while c >= 0 and c != child {
+            prev = c
+            c = self.nexts[c]
+        }
+        if prev < 0 {
+            self.firsts[parent] = self.nexts[child]
+        } else {
+            self.nexts[prev] = self.nexts[child]
+        }
+        if self.lasts[parent] == child {
+            self.lasts[parent] = prev
+        }
+        self.parents[child] = -1
+        self.nexts[child] = -1
+    }
+
+    /# Move every child of `src` filling `role` to the end of `dst`'s children, in order. #/
+    fn move_children(src : int32, role : enum Role, dst : int32) var {
+        var c : int32 = self.firsts[src]
+        while c >= 0 {
+            var following : int32 = self.nexts[c]
+            if self.roles[c] == role {
+                self.remove(c)
+                self.append(dst, role, c)
+            }
+            c = following
+        }
+    }
+
+    /# The number of children of `n`. #/
+    fn child_count(n : int32) -> int32 {
+        var count : int32 = 0
+        var c : int32 = self.firsts[n]
+        while c >= 0 {
+            count = count + 1
+            c = self.nexts[c]
+        }
+        return count
+    }
+
+    /# The first child of `n` filling `role`, or -1. #/
+    fn child(n : int32, role : enum Role) -> int32 {
+        var c : int32 = self.firsts[n]
+        while c >= 0 {
+            if self.roles[c] == role {
+                return c
+            }
+            c = self.nexts[c]
+        }
+        return -1
+    }
+
+    /# The children of `n` filling `role`, in order. #/
+    fn children(n : int32, role : enum Role) -> array<int32> {
+        var out : array<int32> = []
+        var c : int32 = self.firsts[n]
+        while c >= 0 {
+            if self.roles[c] == role {
+                out.append(c)
+            }
+            c = self.nexts[c]
+        }
+        return out
+    }
+
+    // ----- attributes -----
+
+    fn flag(n : int32, attr : enum Attr) -> bool {
+        return ((self.flags[n] >> cast<int64>(attr)) & 1) == 1
+    }
+
+    fn set_flag(n : int32, attr : enum Attr, value : bool) var {
+        var bit : int64 = 1 << cast<int64>(attr)
+        if value {
+            self.flags[n] |= bit
+        } else {
+            self.flags[n] &= (bit ^ -1)
+        }
+    }
+
+    /# Whether `n` has the position attribute `attr` (`END`, `BEGIN`, `DOC_AT`). #/
+    fn has_position(n : int32, attr : enum Attr) -> bool {
+        return kqtc.frontend.ast._key(n, attr) in self._positions
+    }
+
+    fn position_line(n : int32, attr : enum Attr) -> int32 {
+        return cast<int32>(self._positions[kqtc.frontend.ast._key(n, attr)] >> 32)
+    }
+
+    fn position_column(n : int32, attr : enum Attr) -> int32 {
+        return cast<int32>(self._positions[kqtc.frontend.ast._key(n, attr)] & 0xFFFF_FFFF)
+    }
+
+    fn set_position(n : int32, attr : enum Attr, line : int32, column : int32) var {
+        self._positions[kqtc.frontend.ast._key(n, attr)] = (cast<int64>(line) << 32) | cast<int64>(column)
+        self._mark(n, attr)
+    }
+
+    /# The secondary text attribute `attr` of `n` (`DOC`, `EXTERNAL_KEY`, `KEY`, `SYMBOL`), empty when none. #/
+    fn extra_text(n : int32, attr : enum Attr) -> string {
+        var k : int64 = kqtc.frontend.ast._key(n, attr)
+        if k in self._extra_texts {
+            return self._extra_texts[k]
+        }
+        return ""
+    }
+
+    fn has_extra_text(n : int32, attr : enum Attr) -> bool {
+        return kqtc.frontend.ast._key(n, attr) in self._extra_texts
+    }
+
+    fn set_extra_text(n : int32, attr : enum Attr, value : string) var {
+        self._extra_texts[kqtc.frontend.ast._key(n, attr)] = value
+        self._mark(n, attr)
+    }
+
+    fn has_int(n : int32, attr : enum Attr) -> bool {
+        return kqtc.frontend.ast._key(n, attr) in self._ints
+    }
+
+    fn int_value(n : int32, attr : enum Attr) -> int64 {
+        return self._ints[kqtc.frontend.ast._key(n, attr)]
+    }
+
+    fn set_int(n : int32, attr : enum Attr, value : int64) var {
+        self._ints[kqtc.frontend.ast._key(n, attr)] = value
+        self._mark(n, attr)
+    }
+
+    /# Record that `n` holds the sparse attribute `attr`. #/
+    fn _mark(n : int32, attr : enum Attr) var {
+        var bit : int64 = cast<int64>(1) << cast<int64>(attr)
+        if n in self._sparse {
+            self._sparse[n] = self._sparse[n] | bit
+        } else {
+            self._sparse[n] = bit
+        }
+    }
+
+    /# The value of a float literal node. #/
+    fn float_value(n : int32) -> float64 {
+        return self._floats[n]
+    }
+
+    fn set_float(n : int32, value : float64) var {
+        self._floats[n] = value
+    }
+
+    /# A node's text list (the targets of a multiple assignment; "" for an absent one). #/
+    fn has_text_list(n : int32) -> bool {
+        return n in self._text_lists
+    }
+
+    fn text_list(n : int32) -> array<string> {
+        return self._text_lists[n]
+    }
+
+    fn set_text_list(n : int32, values : array<string>) var {
+        self._text_lists[n] = values
+    }
+
+    /#
+    A copy of the node `n` and of everything under it, not attached: the same
+    kinds, positions, flags, texts and attributes, in new nodes. What a generic
+    declaration is instantiated from.
+    #/
+    fn copy_subtree(n : int32) var -> int32 {
+        var copy : int32 = self.add(self.kinds[n], self.lines[n], self.columns[n])
+        self.flags[copy] = self.flags[n]
+        self.texts[copy] = self.texts[n]
+        if n in self._sparse {
+            // Only the attributes the node holds: most nodes hold none.
+            var bits : int64 = self._sparse[n]
+            self._sparse[copy] = bits
+            var attr : int64 = 0
+            while bits != 0 {
+                if (bits & 1) != 0 {
+                    var from_key : int64 = (cast<int64>(n) << 8) | attr
+                    var to_key : int64 = (cast<int64>(copy) << 8) | attr
+                    if from_key in self._positions {
+                        self._positions[to_key] = self._positions[from_key]
+                    }
+                    if from_key in self._extra_texts {
+                        self._extra_texts[to_key] = self._extra_texts[from_key]
+                    }
+                    if from_key in self._ints {
+                        self._ints[to_key] = self._ints[from_key]
+                    }
+                }
+                bits = bits >> 1
+                attr = attr + 1
+            }
+        }
+        if n in self._floats {
+            self._floats[copy] = self._floats[n]
+        }
+        if n in self._text_lists {
+            self._text_lists[copy] = self._text_lists[n]
+        }
+        var child : int32 = self.firsts[n]
+        while child >= 0 {
+            var role : enum Role = self.roles[child]
+            var following : int32 = self.nexts[child]
+            self.append(copy, role, self.copy_subtree(child))
+            child = following
+        }
+        return copy
+    }
+
+    /# Whether `n` has an attribute of the sparse tables: a position, a secondary text, an integer, a float or a text list. #/
+    fn has_attributes(n : int32) -> bool {
+        return n in self._sparse or n in self._floats or n in self._text_lists
+    }
+
+    /#
+    Add the nodes of `image` after this tree's last, the children of its node 0 appended
+    to `onto`: the same nodes, in the same order, with the same links, positions, flags,
+    texts and attributes as if `image`'s parse had been made in this tree under `onto`.
+    Its node `i` (from 1) becomes the node `count() - 1 + i`. What an import takes from a
+    library's source it parsed once.
+    #/
+    fn graft(image : frozen Ast, onto : int32) var {
+        var base : int32 = self._count - 1
+        var m : int32 = image._count
+        self.reserve(self._count + m)
+        var i : int32 = 1
+        while i < m {
+            var n : int32 = self.add(image.kinds[i], image.lines[i], image.columns[i])
+            self.flags[n] = image.flags[i]
+            self.texts[n] = image.texts[i]
+            self.roles[n] = image.roles[i]
+            var p : int32 = image.parents[i]
+            self.parents[n] = p == 0 ? onto : (p < 0 ? -1 : base + p)
+            self.firsts[n] = image.firsts[i] < 0 ? -1 : base + image.firsts[i]
+            self.lasts[n] = image.lasts[i] < 0 ? -1 : base + image.lasts[i]
+            self.nexts[n] = image.nexts[i] < 0 ? -1 : base + image.nexts[i]
+            i = i + 1
+        }
+        if image.firsts[0] >= 0 {
+            var first : int32 = base + image.firsts[0]
+            var last : int32 = self.lasts[onto]
+            if last < 0 {
+                self.firsts[onto] = first
+            } else {
+                self.nexts[last] = first
+            }
+            self.lasts[onto] = base + image.lasts[0]
+        }
+        var shift : int64 = cast<int64>(base) << 8
+        for var k in image._positions.keys() {
+            self._positions[k + shift] = image._positions[k]
+        }
+        for var k in image._extra_texts.keys() {
+            self._extra_texts[k + shift] = image._extra_texts[k]
+        }
+        for var k in image._ints.keys() {
+            self._ints[k + shift] = image._ints[k]
+        }
+        for var k in image._sparse.keys() {
+            self._sparse[k + base] = image._sparse[k]
+        }
+        for var k in image._floats.keys() {
+            self._floats[k + base] = image._floats[k]
+        }
+        for var k in image._text_lists.keys() {
+            self._text_lists[k + base] = clone image._text_lists[k]
+        }
+    }
+
+    /#
+    Whether the nodes `a` and `b` are written the same: the same kinds, flags,
+    texts and numbers, down to their last child, wherever they stand. A node
+    that is missing (-1) is the same as another missing one only.
+    #/
+    fn same_shape(a : int32, b : int32) -> bool {
+        if a < 0 or b < 0 {
+            return a < 0 and b < 0
+        }
+        if self.kinds[a] != self.kinds[b] or self.flags[a] != self.flags[b] or self.texts[a] != self.texts[b] {
+            return false
+        }
+        var bits : int64 = (a in self._sparse ? self._sparse[a] : 0) | (b in self._sparse ? self._sparse[b] : 0)
+        var attr : int64 = 0
+        while bits != 0 {
+            if (bits & 1) == 0 {
+                bits = bits >> 1
+                attr = attr + 1
+                continue
+            }
+            var ka : int64 = (cast<int64>(a) << 8) | attr
+            var kb : int64 = (cast<int64>(b) << 8) | attr
+            if self._ints.contains(ka) != self._ints.contains(kb) {
+                return false
+            }
+            if ka in self._ints and self._ints[ka] != self._ints[kb] {
+                return false
+            }
+            bits = bits >> 1
+            attr = attr + 1
+        }
+        if self._floats.contains(a) != self._floats.contains(b) {
+            return false
+        }
+        if a in self._floats and self._floats[a] != self._floats[b] {
+            return false
+        }
+        var ca : int32 = self.firsts[a]
+        var cb : int32 = self.firsts[b]
+        while ca >= 0 and cb >= 0 {
+            if self.roles[ca] != self.roles[cb] or not self.same_shape(ca, cb) {
+                return false
+            }
+            ca = self.nexts[ca]
+            cb = self.nexts[cb]
+        }
+        return ca < 0 and cb < 0
+    }
+}
+
+/# The sparse-table key of an attribute of a node. #/
+fn _key(n : int32, attr : enum Attr) -> int64 {
+    return (cast<int64>(n) << 8) | cast<int64>(attr)
+}

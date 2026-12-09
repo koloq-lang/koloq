@@ -1,0 +1,895 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The command line of `kqc` (`doc/tools/spec/kqc.md`), run as a
+call: its options read, the build done, and what `kqc` writes kept in a
+`CommandResult` -- `tools/kqc` prints it, `koloq` keeps it.
+@since 1.0
+#/
+module kqtc.driver
+
+import convert
+import kqtc.names
+import fs
+import os
+import kqtc.diag.diagnostic
+import kqtc.diag.render
+import kqtc.diag.span
+import kqtc.linker.ordering
+import kqtc.linker.session
+import kqtc.policy
+
+/# The separator of a list of directories in the environment: `;` under Windows, whose paths hold a `:`. #/
+export fn list_separator() -> string {
+    if os.platform() == "windows" {
+        return ";"
+    }
+    return ":"
+}
+
+/# What a command line gave: its exit code, and what it writes to the standard output andthe standard error. #/
+export class CommandResult {
+    var exit_code : int32
+    var out : string
+    var err : string
+    /# The diagnostics are JSON lines (`--diagnostics=json`): so is every message of the standard error but the usage. #/
+    var json : bool
+    /#
+    The diagnostics the command wrote, as `kqtc.diag.diagnostic` holds them -- span with
+    its length, severity, code, message, notes, suggestion --, in the order `err` has
+    them, whatever `--diagnostics` and `--silent` say; an `Error: ...` or `Warning: ...`
+    line is one without code or place. Not the usage errors.
+    #/
+    var diagnostics : array<kqtc.diag.diagnostic.Diagnostic>
+    /# `--silent`: nothing is written, `diagnostics` is still kept. #/
+    var silent : bool
+
+    fn init() var {
+        self.exit_code = 0
+        self.out = ""
+        self.err = ""
+        self.json = false
+        self.diagnostics = []
+        self.silent = false
+    }
+
+    /# A message of the standard error, `Error: ...` or `Warning: ...`: as it is, or as a JSON line; kept in `diagnostics`. #/
+    fn eline(text : string) var {
+        var kind : enum kqtc.diag.diagnostic.Severity = kqtc.diag.diagnostic.Severity.ERROR
+        var message : string = text
+        if text.starts_with("Warning: ") {
+            kind = kqtc.diag.diagnostic.Severity.WARNING
+            message = text.substring(9, text.len())
+        } else if text.starts_with("Error: ") {
+            message = text.substring(7, text.len())
+        }
+        var d : kqtc.diag.diagnostic.Diagnostic = kqtc.diag.diagnostic.Diagnostic(kind, "", kqtc.diag.span.whole_file(""), message)
+        self.diagnostics.append(d)
+        if self.silent {
+            return
+        }
+        if self.json {
+            self.eprintln(kqtc.diag.render.json_line(d))
+        } else {
+            self.eprintln(text)
+        }
+    }
+
+    fn print(text : string) var {
+        self.out = self.out + text
+    }
+
+    fn println(text : string) var {
+        self.out = self.out + text + "\n"
+    }
+
+    fn eprint(text : string) var {
+        self.err = self.err + text
+    }
+
+    fn eprintln(text : string) var {
+        self.err = self.err + text + "\n"
+    }
+
+    /# Ends the command with the exit code `code`: the result. #/
+    fn exit(code : int32) var -> CommandResult {
+        self.exit_code = code
+        return self
+    }
+}
+
+/# The version `kqc --version` prints. #/
+export const NXC_VERSION : string = "1.0.0-rc.1+b33.dev (build 33, dev)"
+/# The ABI identity the linker writes into a binary: the version and the format revision, as
+   the VM checks it (`kqvm_abi_identity`). Written by build/version.sh. #/
+export const NXC_ABI : string = "1+f8;1.0.0-rc.1"
+
+/# Exit code of a command line that cannot be understood (an unknown option, a missing value). #/
+export const EXIT_USAGE : int32 = 2
+
+/# The options of `kqc`. #/
+export class CommandArgs {
+    var sources : array<string>
+    /# The policy files (`--policy`) and the policies of the standard library (`--policy-profile`) the build is checked against. #/
+    var policy_files : array<string>
+    var policy_profiles : array<string>
+    var source_dir : string
+    var output_dir : string
+    var cache_dir : string
+    var lib_dirs : array<string>
+    /# `--lib`: libraries given by their file (`.kqs` or `.kqd`), each importable under its file's name, before the directories. #/
+    var lib_files : array<string>
+    /# `-x`: files of a library's module directory left out, relative to it. #/
+    var excludes : array<string>
+    /# `--no-source-modules`: an import is looked for only in the libraries (`--lib`, `-l`, the standard library), not in `./modules`. #/
+    var no_source_modules : bool
+    var std_dir : string
+    var nxe : string
+    var nxl : string
+    var nxd : string
+    var link_libs : array<string>
+    var link_static : array<string>
+    var link_dynamic : array<string>
+    var force : bool
+    var level : int32
+    var no_implicit_libs : bool
+    var disable_debug : bool
+    /# `--strip-generic-comments`: the generics exported without their comments, debug information kept. #/
+    var strip_generic_comments : bool
+    var clean_cache : bool
+    var clean_objects : bool
+    var verbose : bool
+    var silent : bool
+    var warn_doc : string
+    /# How diagnostics are written: `text` (the default) or `json`, a line each (spec kqc.md 6.4). #/
+    var diagnostics : string
+    var embed_docs : bool
+    var warn_unused : bool
+    /# `--check-policy`: check that each target of the policies names something, and compile nothing. #/
+    var check_policy : bool
+    var doc_package : string
+    var doc_version : string
+    var package_name : string
+    var package_version : string
+    var package_checksum : string
+    var heap_size : string
+    var stack_size : string
+    /# The options of the link, as `kql` takes them; "" when not given. #/
+    var entry : string
+    var lazy : bool
+    var bind_now : bool
+    var init_func : string
+    var fini_func : string
+    /# `-j`: the units of a module compiled side by side, 0 when not given. #/
+    var jobs : int32
+    var help : bool
+    var version : bool
+    var error : string
+
+    fn init() var {
+        self.sources = []
+        self.policy_files = []
+        self.policy_profiles = []
+        self.source_dir = ""
+        self.output_dir = ""
+        self.cache_dir = ""
+        self.lib_dirs = []
+        self.lib_files = []
+        self.excludes = []
+        self.no_source_modules = false
+        self.std_dir = ""
+        self.nxe = ""
+        self.nxl = ""
+        self.nxd = ""
+        self.link_libs = []
+        self.link_static = []
+        self.link_dynamic = []
+        self.force = false
+        self.level = -1
+        self.no_implicit_libs = false
+        self.disable_debug = false
+        self.strip_generic_comments = false
+        self.clean_cache = false
+        self.clean_objects = false
+        self.verbose = false
+        self.silent = false
+        self.warn_doc = "off"
+        self.diagnostics = "text"
+        self.embed_docs = false
+        self.warn_unused = false
+        self.check_policy = false
+        self.doc_package = ""
+        self.doc_version = ""
+        self.package_name = ""
+        self.package_version = ""
+        self.package_checksum = ""
+        self.heap_size = ""
+        self.stack_size = ""
+        self.entry = ""
+        self.lazy = false
+        self.bind_now = false
+        self.init_func = ""
+        self.fini_func = ""
+        self.jobs = 0
+        self.help = false
+        self.version = false
+        self.error = ""
+    }
+
+    /# Store the value of option `name` (one of `VALUE_OPTIONS`). #/
+    fn set_value(name : string, value : string) var {
+        if name == "-s" or name == "--source" {
+            self.source_dir = value
+        } else if name == "-d" or name == "--destination" {
+            self.output_dir = value
+        } else if name == "-c" or name == "--cache-dir" {
+            self.cache_dir = value
+        } else if name == "-l" or name == "--lib-dir" {
+            self.lib_dirs.append(value)
+        } else if name == "--lib" {
+            self.lib_files.append(value)
+        } else if name == "-x" or name == "--exclude" {
+            self.excludes.append(value)
+        } else if name == "-std" or name == "--std-dir" {
+            self.std_dir = value
+        } else if name == "-kqx" or name == "-kqs" or name == "-kqd" or name == "-kqx" or name == "-kqs" or name == "-kqd" {
+            // The Koloq set's options (-kqx, -kqs, -kqd) build the same targets.
+            if self.nxe != "" or self.nxl != "" or self.nxd != "" {
+                self.error = "argument " + name + ": not allowed with another target (-kqx, -kqs, -kqd)"
+            } else if name == "-kqx" or name == "-kqx" {
+                self.nxe = value
+            } else if name == "-kqs" or name == "-kqs" {
+                self.nxl = value
+            } else {
+                self.nxd = value
+            }
+        } else if name == "--policy" {
+            self.policy_files.append(value)
+        } else if name == "--policy-profile" {
+            self.policy_profiles.append(value)
+        } else if name == "-ll" or name == "--link" {
+            self.link_libs.append(value)
+        } else if name == "-ls" or name == "--link-static" {
+            self.link_static.append(value)
+        } else if name == "-ld" or name == "--link-dynamic" {
+            self.link_dynamic.append(value)
+        } else if name == "-O" or name == "--opt-level" {
+            if value == "0" or value == "1" or value == "2" or value == "3" {
+                self.level = cast<int32>(value)
+            } else {
+                self.error = "argument -O/--opt-level: invalid choice: '" + value + "' (choose from 0, 1, 2, 3)"
+            }
+        } else if name == "--diagnostics" {
+            if value == "text" or value == "json" {
+                self.diagnostics = value
+            } else {
+                self.error = "argument --diagnostics: invalid choice: '" + value + "' (choose from 'text', 'json')"
+            }
+        } else if name == "--warn-doc" {
+            if value == "off" or value == "basic" or value == "strict" {
+                self.warn_doc = value
+            } else {
+                self.error = "argument --warn-doc: invalid choice: '" + value + "' (choose from 'off', 'basic', 'strict')"
+            }
+        } else if name == "--doc-package" {
+            self.doc_package = value
+        } else if name == "--doc-version" {
+            self.doc_version = value
+        } else if name == "--package-name" {
+            self.package_name = value
+        } else if name == "--package-version" {
+            self.package_version = value
+        } else if name == "--heap-size" {
+            self.heap_size = value
+        } else if name == "--stack-size" {
+            self.stack_size = value
+        } else if name == "-e" or name == "--entry" {
+            self.entry = value
+        } else if name == "--init" {
+            self.init_func = value
+        } else if name == "--fini" {
+            self.fini_func = value
+        } else if name == "-j" or name == "--jobs" {
+            var n : int32 = kqtc.driver._int_or(value, -1)
+            if n < 0 {
+                self.error = "argument -j/--jobs: invalid int value: '" + value + "'"
+            } else {
+                self.jobs = n
+            }
+        } else {
+            self.package_checksum = value
+        }
+    }
+
+    /# Set the flag `name`; false when it is no flag of nxc. #/
+    fn set_flag(name : string) var -> bool {
+        if name == "-h" or name == "--help" {
+            self.help = true
+        } else if name == "--version" {
+            self.version = true
+        } else if name == "-f" or name == "--force" {
+            self.force = true
+        } else if name == "--no_implicit_libs" {
+            self.no_implicit_libs = true
+        } else if name == "--disable-debug" {
+            self.disable_debug = true
+        } else if name == "--strip-generic-comments" {
+            self.strip_generic_comments = true
+        } else if name == "--clean-cache" {
+            self.clean_cache = true
+        } else if name == "--clean-objects" {
+            self.clean_objects = true
+        } else if name == "-v" or name == "--verbose" {
+            self.verbose = true
+        } else if name == "--silent" {
+            self.silent = true
+        } else if name == "--embed-docs" {
+            self.embed_docs = true
+        } else if name == "--warn-unused" {
+            self.warn_unused = true
+        } else if name == "--check-policy" {
+            self.check_policy = true
+        } else if name == "--no-source-modules" {
+            self.no_source_modules = true
+        } else if name == "--lazy" {
+            self.lazy = true
+        } else if name == "--bind-now" {
+            self.bind_now = true
+        } else {
+            return false
+        }
+        return true
+    }
+}
+
+/# The options that take a value. #/
+fn _value_options() -> array<string> {
+    return ["-s", "--source", "-d", "--destination", "-c", "--cache-dir", "-l", "--lib-dir",
+            "-std", "--std-dir", "-kqx", "-kqs", "-kqd", "-kqx", "-kqs", "-kqd", "-ll", "--link", "-ls", "--link-static", "-ld", "--link-dynamic",
+            "-O", "--opt-level", "--warn-doc", "--diagnostics", "--doc-package", "--doc-version", "--package-name", "--package-version",
+            "--package-checksum", "--heap-size", "--stack-size", "-e", "--entry", "--init", "--fini", "-j", "--jobs", "--policy", "--policy-profile", "--lib", "-x", "--exclude"]
+}
+
+/#
+`argv[0]` is the program. Options may come anywhere; `--name=value` is the
+attached form of a long option and `-O1` that of `-O 1`; `--` ends the options.
+`error` is set on the first problem.
+#/
+export fn parse_command_args(argv : array<string>) -> CommandArgs {
+    var a : CommandArgs = CommandArgs()
+    var takes : array<string> = kqtc.driver._value_options()
+    var options_done : bool = false
+    var i : int32 = 1
+    while i < argv.len() and a.error == "" {
+        var tok : string = argv[i]
+        i = i + 1
+        if options_done or not tok.starts_with("-") or tok == "-" {
+            a.sources.append(tok)
+            continue
+        }
+        if tok == "--" {
+            options_done = true
+            continue
+        }
+        var name : string = tok
+        var value : string = ""
+        var attached : bool = false
+        if tok.starts_with("--") {
+            var eq : int32 = tok.find("=", 0, tok.len())
+            if eq > 0 {
+                name = tok.substring(0, eq)
+                value = tok.substring(eq + 1, tok.len())
+                attached = true
+            }
+        } else if tok.len() > 2 and tok.starts_with("-O") {
+            name = "-O"
+            value = tok.substring(2, tok.len())
+            attached = true
+        }
+        if takes.contains(name) {
+            if not attached {
+                if i >= argv.len() {
+                    a.error = "argument " + name + ": expected one argument"
+                    break
+                }
+                value = argv[i]
+                i = i + 1
+            }
+            a.set_value(name, value)
+        } else if attached or not a.set_flag(name) {
+            a.error = "unrecognized arguments: " + tok
+        }
+    }
+    return a
+}
+
+
+export fn usage_text() -> string {
+    return "usage: kqc [-h] [--version] [-s SOURCE_DIR] [-d OUTPUT_DIR] [-c CACHE_DIR] [-l LIB_DIRS]\n" +
+        "           [--lib FILE] [--no-source-modules] [-x FILE]\n" +
+        "           [-std STD_DIR] [-kqx NAME | -kqs NAME | -kqd NAME] [-ll LINK_LIBS] [-ls LINK_STATIC]\n" +
+        "           [-ld LINK_DYNAMIC] [-f] [-O {{0,1,2,3}}] [--no_implicit_libs] [--disable-debug] [--strip-generic-comments] [--clean-cache]\n" +
+        "           [--heap-size SIZE] [--stack-size SIZE] [-e ENTRY] [--lazy | --bind-now] [--init INIT]\n" +
+        "           [--fini FINI] [--clean-objects] [-j N] [-v] [--silent] [--diagnostics {{text,json}}]\n" +
+        "           [--warn-doc {{off,basic,strict}}] [--warn-unused] [--embed-docs] [--doc-package DOC_PACKAGE]\n" +
+        "           [--doc-version DOC_VERSION] [--package-name PACKAGE_NAME] [--package-version PACKAGE_VERSION]\n" +
+        "           [--package-checksum PACKAGE_CHECKSUM] [--policy FILE] [--policy-profile NAME] [--check-policy]\n" +
+        "           [sources ...]"
+}
+
+export fn help_text() -> string {
+    return kqtc.driver.usage_text() + "\n\n" +
+        "Koloq Compiler - Compile Koloq source files to executables or libraries\n\n" +
+        "positional arguments:\n" +
+        "  sources               Source files or directories to compile (-kqx); for -kqs and -kqd,\n" +
+        "                        the module's directory (default: <SOURCE_DIR>/<NAME>)\n\n" +
+        "options:\n" +
+        "  -h, --help            show this help message and exit\n" +
+        "  --version             show program's version number and exit\n" +
+        "  -s, --source SOURCE_DIR\n" +
+        "                        Directory for source files (cannot be repeated)\n" +
+        "  -d, --destination OUTPUT_DIR\n" +
+        "                        Output directory for generated files (default: ./output)\n" +
+        "  -c, --cache-dir CACHE_DIR\n" +
+        "                        Cache directory (default: ./.koloq-cache)\n" +
+        "  -l, --lib-dir LIB_DIRS\n" +
+        "                        Library directory (can be repeated)\n" +
+        "  --lib FILE            A library given by its file (.kqs, or .kqd: linked dynamically), importable\n" +
+        "                        under its file's name, before the -l directories (can be repeated)\n" +
+        "  --no-source-modules   Look an import up in the libraries only (--lib, -l, the standard\n" +
+        "                        library), not in ./modules\n" +
+        "  -x, --exclude FILE    A file of a library's module directory left out, relative to it\n" +
+        "                        (-kqs, -kqd; can be repeated)\n" +
+        "  -std, --std-dir STD_DIR\n" +
+        "                        Standard library directory (default: KOLOQ_STD_LIB, which the\n" +
+        "                        VM of an installed kit sets to the kit's lib/)\n" +
+        "  -kqx NAME             Generate executable with specified name\n" +
+        "  -kqs NAME             Generate static library with specified name\n" +
+        "  -kqd NAME             Generate dynamic library with specified name\n" +
+        "  -ll, --link LINK_LIBS\n" +
+        "                        Link with library (kqs or kqd, prefers kqs)\n" +
+        "  -ls, --link-static LINK_STATIC\n" +
+        "                        Link with static library (kqs only)\n" +
+        "  -ld, --link-dynamic LINK_DYNAMIC\n" +
+        "                        Link with dynamic library (kqd only)\n" +
+        "  -f, --force           Force recompilation (bypass cache)\n" +
+        "  -O, --opt-level {{0,1,2,3}}\n" +
+        "                        Bytecode optimization level (0=none, 1=basic [default], 2=standard, 3=aggressive)\n" +
+        "  --no_implicit_libs    Disable the implicit imports of the language's own modules (required when compiling those modules themselves)\n" +
+        "  --disable-debug       Disable debug information in output files\n" +
+        "  --strip-generic-comments\n" +
+        "                        Export the source of the generics without its comments, as a build\n" +
+        "                        without debug information does, keeping the debug information\n" +
+        "  --heap-size SIZE      Heap the program needs (e.g. 64M), written into the .kqx: the VM\n" +
+        "                        keeps it as a minimum over its default, KOLOQ_VM_HEAP_SIZE and --heap-size\n" +
+        "  --stack-size SIZE     Stack the program needs (e.g. 4M), written into the .kqx, kept as\n" +
+        "                        a minimum like --heap-size\n" +
+        "  -e, --entry ENTRY     Function the program starts with (-kqx; default: main)\n" +
+        "  --lazy                Lazy binding for a dynamic library (-kqd; the default)\n" +
+        "  --bind-now            Resolve every symbol of a dynamic library at load time (-kqd)\n" +
+        "  --init INIT           Function a dynamic library runs when loaded (-kqd; default:\n" +
+        "                        __init__<module>, when the module has one)\n" +
+        "  --fini FINI           Function a dynamic library runs when unloaded (-kqd)\n" +
+        "  --clean-cache         Clean cache directory before compiling\n" +
+        "  --clean-objects       Clean object files after compilation\n" +
+        "  -j, --jobs N          Units of a module compiled side by side, at most (1: one after the\n" +
+        "                        other; default: all of them for a module of 12 units or more, the VM\n" +
+        "                        running as many at once as it has threads)\n" +
+        "  -v, --verbose         Enable verbose output\n" +
+        "  --silent              Disable all compilation outputs (including errors)\n" +
+        "  --diagnostics {{text,json}}\n" +
+        "                        How diagnostics are written on the standard error: text (default), or\n" +
+        "                        json, one object a line (file, line, column, end_line, end_column,\n" +
+        "                        severity, code, message, notes, suggestion)\n" +
+        "  --warn-doc {{off,basic,strict}}\n" +
+        "                        Documentation warning level: off (default), basic, strict\n" +
+        "  --warn-unused         Warn about the declarations nothing names (KQC-W003): what a module\n" +
+        "                        does not export, the locals and parameters of a function\n" +
+        "  --policy FILE         A compilation policy the sources are checked against (KQC-E376);\n" +
+        "                        repeatable, and added to those KOLOQ_POLICY names\n" +
+        "  --policy-profile NAME A policy of the standard library: <std>/policy/NAME.policy.toml\n" +
+        "  --check-policy        Check that each target of the policies names a module or a declaration\n" +
+        "                        of a library on the library path (KQC-E377 otherwise); compile nothing\n" +
+        "  --embed-docs          Embed the doc-comments into the compiled artifact's metadata, for the\n" +
+        "                        language server's hovers and completions\n" +
+        "  --doc-package DOC_PACKAGE\n" +
+        "                        Package name written into the embedded documentation (with --embed-docs)\n" +
+        "  --doc-version DOC_VERSION\n" +
+        "                        Version written into the embedded documentation (with --embed-docs)\n" +
+        "  --package-name PACKAGE_NAME\n" +
+        "                        Package name embedded as the library's identity\n" +
+        "  --package-version PACKAGE_VERSION\n" +
+        "                        Package version (SemVer) embedded with --package-name\n" +
+        "  --package-checksum PACKAGE_CHECKSUM\n" +
+        "                        Package checksum (kqsum2:...) embedded with --package-name\n\n" +
+        "Environment Variables:\n" +
+        "  KOLOQ_SRC_DIR    - Default source directory\n" +
+        "  KOLOQ_LIB_DIR    - Default library directories (colon-separated)\n" +
+        "  KOLOQ_CACHE_DIR  - Default cache directory\n" +
+        "  KOLOQ_STD_LIB    - Default directory for standard libraries"
+}
+
+/# Whether `p` is a glob pattern. #/
+fn _has_wildcard(p : string) -> bool {
+    return p.contains("*") or p.contains("?")
+}
+
+/#
+The source files an input names (`expand_input_pattern`): every `.kq` file of a
+directory's tree; a file found in the source directory; a file; the `.kq` files
+a pattern matches, sorted; `<name>.kq` for a name without an extension.
+#/
+fn _expand_input(pattern : string, source_dir : string) -> array<string> {
+    if fs.is_dir(pattern) {
+        return kqtc.driver.tree_nx_files(pattern)
+    }
+    if not kqtc.driver._has_wildcard(pattern) {
+        var in_source : string = kqtc.driver.join(source_dir, pattern)
+        if fs.is_file(in_source) {
+            return [in_source]
+        }
+    }
+    if fs.is_file(pattern) {
+        return [pattern]
+    }
+    if kqtc.driver._has_wildcard(pattern) {
+        var out : array<string> = []
+        for var m in fs.glob(pattern) {
+            if fs.is_file(m) and (pattern.ends_with(kqtc.names.source_ext()) or m.ends_with(kqtc.names.source_ext())) {
+                out.append(m)
+            }
+        }
+        return kqtc.linker.ordering.sorted_strings(out)
+    }
+    if not kqtc.driver.base_name(pattern).contains(".") and fs.is_file(pattern + kqtc.names.source_ext()) {
+        return [pattern + kqtc.names.source_ext()]
+    }
+    return []
+}
+
+/# `name` without the extension `ext`. #/
+fn _strip_ext(name : string, ext : string) -> string {
+    if name.ends_with(ext) {
+        return name.substring(0, name.len() - ext.len())
+    }
+    return name
+}
+
+/#
+Runs the command line `argv` of `kqc` as `tools/kqc` does, without printing or exiting.
+@param argv  The command line as `os.args()` gives it: the program's name first, then
+             the arguments (`["kqc", "main.kq", "-kqx", "app"]`).
+@returns     What `kqc` writes on its standard output and error, and its exit code.
+#/
+export fn run_command(argv : array<string>) -> CommandResult {
+    var r : CommandResult = CommandResult()
+    var a : CommandArgs = kqtc.driver.parse_command_args(argv)
+    if a.help {
+        r.println(kqtc.driver.help_text())
+        return r.exit(0)
+    }
+    if a.version {
+        r.println("kqc " + NXC_VERSION + " (native)")
+        return r.exit(0)
+    }
+    if a.error == "" and a.nxe == "" and a.nxl == "" and a.nxd == "" and not a.check_policy {
+        a.error = "No target specified. Use -kqx, -kqs, or -kqd to specify target type."
+    }
+    var named : string = kqtc.driver._strip_ext(kqtc.driver._strip_ext(kqtc.driver._strip_ext(a.nxe + a.nxl + a.nxd, kqtc.names.program_ext()), kqtc.names.library_ext()), kqtc.names.dynamic_ext())
+    if a.error == "" and (named.contains("/") or named.contains("\\")) {
+        // A target is a name: the output directory is -d (not a path).
+        a.error = "argument -kqx/-kqs/-kqd: '" + named + "' is a path: give a name, and the output directory with -d"
+    }
+    if a.error != "" {
+        r.eprintln(kqtc.driver.usage_text())
+        r.eprintln("kqc: error: " + a.error)
+        return r.exit(kqtc.driver.EXIT_USAGE)
+    }
+    var silent : bool = a.silent
+    r.silent = silent
+    r.json = a.diagnostics == "json"
+    var options : kqtc.driver.BuildOptions = kqtc.driver.BuildOptions()
+    options.jobs = a.jobs
+    // One build in this process: a snippet is parsed once anyway, unless several units share it.
+    options.share_snippets = false
+    // The command line, then the environment, then the defaults.
+    var env_lib : array<string> = []
+    for var d in kqtc.names.env("LIB_DIR", "").split(kqtc.driver.list_separator()) {
+        if d.len() > 0 {
+            env_lib.append(d)
+        }
+    }
+    options.debug_root = a.source_dir
+    if a.source_dir != "" {
+        options.source_dir = a.source_dir
+    } else if kqtc.names.env("SRC_DIR", "") != "" {
+        options.source_dir = kqtc.names.env("SRC_DIR", "")
+    }
+    if a.lib_dirs.len() > 0 {
+        options.lib_dirs = a.lib_dirs
+    } else if env_lib.len() > 0 {
+        options.lib_dirs = env_lib
+    }
+    if a.cache_dir != "" {
+        options.cache_dir = a.cache_dir
+    } else if kqtc.names.env("CACHE_DIR", "") != "" {
+        options.cache_dir = kqtc.names.env("CACHE_DIR", "")
+    }
+    var std_dir : string = ""
+    if a.std_dir != "" {
+        std_dir = a.std_dir
+    } else if kqtc.names.env("STD_LIB", "") != "" {
+        std_dir = kqtc.names.env("STD_LIB", "")
+    }
+    if std_dir == "" {
+        // The VM of an installed kit sets KOLOQ_STD_LIB to the kit's lib/ when it is unset:
+        // without it, this kqc runs outside a kit, and no directory is guessed.
+        r.eprintln("kqc: error: no standard library: give -std <dir>, set KOLOQ_STD_LIB, or run the kqc of an installed kit")
+        return r.exit(kqtc.driver.EXIT_USAGE)
+    }
+    // The standard library is searched last, after the user's directories.
+    if not options.lib_dirs.contains(std_dir) {
+        options.lib_dirs.append(std_dir)
+    }
+    // The libraries given by their file come before every directory.
+    for var f in a.lib_files {
+        if not (f.ends_with(kqtc.names.library_ext()) or f.ends_with(kqtc.names.dynamic_ext())) {
+            r.eprintln(kqtc.driver.usage_text())
+            r.eprintln("kqc: error: argument --lib: '" + f + "' is not a library file (.kqs, .kqd)")
+            return r.exit(kqtc.driver.EXIT_USAGE)
+        }
+        if not fs.is_file(f) {
+            r.eline("Error: --lib " + f + ": no such file")
+            return r.exit(1)
+        }
+    }
+    options.lib_files = a.lib_files
+    options.no_source_modules = a.no_source_modules
+    // The policies: those named on the command line, then those of KOLOQ_POLICY, then the
+    // standard library's that a profile names. All apply together.
+    var policy_paths : array<string> = []
+    for var f in a.policy_files {
+        policy_paths.append(f)
+    }
+    for var f in kqtc.names.env("POLICY", "").split(kqtc.driver.list_separator()) {
+        if f.len() > 0 {
+            policy_paths.append(f)
+        }
+    }
+    for var profile in a.policy_profiles {
+        policy_paths.append(kqtc.driver.join(kqtc.driver.join(std_dir, "policy"), profile + ".policy.toml"))
+    }
+    for var path in policy_paths {
+        if not fs.is_file(path) {
+            r.eprintln("kqc: error[" + kqtc.policy.INVALID + "]: the policy file '" + path + "' does not exist")
+            return r.exit(1)
+        }
+        try {
+            options.policies.policies.append(kqtc.policy.read(path))
+        } catch (e : kqtc.policy.PolicyException) {
+            var at : string = e.file
+            if e.line > 0 {
+                at = at + ":" + e.line.to_string()
+            }
+            r.eprintln(at + ": error[" + kqtc.policy.INVALID + "]: " + e.message)
+            return r.exit(1)
+        }
+    }
+    if a.check_policy {
+        if options.policies.policies.len() == 0 {
+            r.eprintln(kqtc.driver.usage_text())
+            r.eprintln("kqc: error: --check-policy: no policy given (--policy, --policy-profile, KOLOQ_POLICY)")
+            return r.exit(kqtc.driver.EXIT_USAGE)
+        }
+        var read : map<string, kqtc.policy.LibraryNames> = {}
+        var faults : int32 = 0
+        for var p in options.policies.policies {
+            for var fault in kqtc.policy.unnamed_targets(p, options.lib_dirs, read) {
+                var colon : int32 = fault.find(": ")
+                r.eprintln(p.file + ":" + fault.substring(0, colon) + ": error[" + kqtc.policy.INVALID + "]: " + fault.substring(colon + 2, fault.len()))
+                faults = faults + 1
+            }
+        }
+        return r.exit(faults > 0 ? 1 : 0)
+    }
+    if a.output_dir != "" {
+        options.output_dir = a.output_dir
+    }
+    // The memory the program needs, written into its .kqx header.
+    for var flag in ["heap-size", "stack-size"] {
+        var given : string = a.heap_size
+        if flag == "stack-size" {
+            given = a.stack_size
+        }
+        if given == "" {
+            continue
+        }
+        if a.nxe == "" {
+            r.eline("Error: --" + flag + " applies to an executable (-kqx)")
+            return r.exit(1)
+        }
+        var size : int64 = kqtc.linker.session.parse_size(given)
+        if size < 0 {
+            r.eline("Error: --" + flag + ": not a size: '" + given + "'")
+            return r.exit(1)
+        }
+        if flag == "heap-size" {
+            options.heap_size = cast<uint64>(size)
+        } else {
+            options.stack_size = cast<uint64>(size)
+        }
+    }
+    // The options of the link, each for the target it applies to.
+    if a.entry != "" and a.nxe == "" {
+        r.eline("Error: -e/--entry applies to an executable (-kqx)")
+        return r.exit(1)
+    }
+    if (a.lazy or a.bind_now or a.init_func != "" or a.fini_func != "") and a.nxd == "" {
+        r.eline("Error: --lazy, --bind-now, --init and --fini apply to a dynamic library (-kqd)")
+        return r.exit(1)
+    }
+    if a.lazy and a.bind_now {
+        r.eline("Error: --lazy and --bind-now exclude each other")
+        return r.exit(1)
+    }
+    if a.entry != "" {
+        options.entry = a.entry
+    }
+    options.bind_now = a.bind_now
+    options.init_func = a.init_func
+    options.fini_func = a.fini_func
+    options.use_cache = not a.force
+    options.debug = not a.disable_debug
+    options.generic_comments = options.debug and not a.strip_generic_comments
+    options.verbose = a.verbose
+    options.implicit_libs = not a.no_implicit_libs
+    options.clean_objects = a.clean_objects
+    if a.level >= 0 {
+        options.level = a.level
+    }
+    if a.package_name != "" {
+        options.package.present = true
+        options.package.name = a.package_name
+        options.package.version = a.package_version
+        options.package.checksum = a.package_checksum
+    }
+    options.link_static = a.link_static
+    options.link_dynamic = a.link_dynamic
+    options.link_any = a.link_libs
+    options.embed_docs = a.embed_docs
+    options.doc_package = a.doc_package
+    options.doc_version = a.doc_version
+    options.warn_doc = a.warn_doc
+    options.warn_unused = a.warn_unused
+    var target : string = kqtc.driver._strip_ext(a.nxe, kqtc.names.program_ext())
+    if a.nxl != "" {
+        target = kqtc.driver._strip_ext(a.nxl, kqtc.names.library_ext())
+    } else if a.nxd != "" {
+        target = kqtc.driver._strip_ext(a.nxd, kqtc.names.dynamic_ext())
+        options.make_nxl = false
+        options.make_nxd = true
+    }
+    if a.excludes.len() > 0 and a.nxl == "" and a.nxd == "" {
+        r.eline("Error: -x/--exclude applies to a library (-kqs, -kqd)")
+        return r.exit(1)
+    }
+    if a.clean_cache {
+        var entry : string = target
+        if a.nxe != "" {
+            entry = kqtc.driver.program_cache_name(target)
+        }
+        var cached : string = kqtc.driver.cache_target_dir(options.cache_dir, entry)
+        if fs.is_dir(cached) {
+            fs.remove_dir(cached, true)
+            if not silent {
+                r.println("Cache cleaned for target: " + target)
+            }
+        } else if not silent {
+            r.println("Target not found into the cache")
+        }
+    }
+    var result : kqtc.driver.BuildResult = kqtc.driver.BuildResult()
+    if a.nxl != "" or a.nxd != "" {
+        // The module's directory: the one given, in the source directory or as given; else
+        // `<source dir>/<name>`.
+        var module_dir : string = kqtc.driver.join(options.source_dir, target)
+        if a.sources.len() > 1 {
+            r.eline("Error: a library is compiled from one module directory; " + a.sources.len().to_string() + " given")
+            return r.exit(1)
+        }
+        if a.sources.len() == 1 {
+            module_dir = kqtc.driver.join(options.source_dir, a.sources[0])
+            if not fs.is_dir(module_dir) {
+                module_dir = a.sources[0]
+            }
+            if not fs.is_dir(module_dir) {
+                r.eline("Error: No matching directory found for '" + a.sources[0] + "'")
+                return r.exit(1)
+            }
+            if module_dir != kqtc.driver.join(options.source_dir, target) {
+                options.module_dir = module_dir
+            }
+        } else if not fs.is_dir(module_dir) {
+            r.eline("Error: No matching directory found for '" + target + "'")
+            return r.exit(1)
+        }
+        for var x in a.excludes {
+            if not fs.is_file(kqtc.driver.join(module_dir, x)) {
+                r.eline("Error: -x " + x + ": no such file in the module directory " + module_dir)
+                return r.exit(1)
+            }
+        }
+        options.excludes = a.excludes
+        if not silent {
+            r.println("Compiling module: " + target)
+        }
+        result = kqtc.driver.build_module(options, target)
+    } else {
+        var files : array<string> = []
+        for var pattern in a.sources {
+            var found : array<string> = kqtc.driver._expand_input(pattern, options.source_dir)
+            if found.len() == 0 {
+                var candidate : string = kqtc.driver.join(options.source_dir, pattern)
+                if fs.is_dir(candidate) {
+                    found = kqtc.driver.dir_nx_files(candidate)
+                } else {
+                    r.eline("Warning: No matching files found for '" + pattern + "'")
+                }
+            }
+            files.extend(found)
+        }
+        if files.len() == 0 {
+            if a.clean_cache {
+                return r.exit(0)
+            }
+            r.eline("Error: No matching files found")
+            return r.exit(1)
+        }
+        if not silent {
+            r.println("Compiling program: " + target)
+        }
+        result = kqtc.driver.build_program(options, target, files)
+    }
+    r.diagnostics.extend(result.diagnostics())
+    if not silent {
+        if a.verbose {
+            for var line in result.log {
+                r.println("  " + line)
+            }
+        }
+        // The diagnostics, on the standard error (spec kqc.md, 5): text, or JSON lines.
+        if r.json {
+            r.eprint(result.report_json())
+        } else {
+            r.eprint(result.report())
+        }
+    }
+    if not result.ok or result.error_count() > 0 {
+        if not silent and not r.json {
+            var n : int32 = result.error_count()
+            var what : string = "{n} errors"
+            if n == 1 {
+                what = "1 error"
+            }
+            r.eprintln("Compilation failure ({what})")
+        }
+        return r.exit(1)
+    }
+    if not silent {
+        r.println("Compilation successful")
+    }
+    return r.exit(0)
+}
+
+/# The number `text` writes in decimal digits, `fallback` when it writes none (or one too large). #/
+fn _int_or(text : string, fallback : int32) -> int32 {
+    if text.len() == 0 or text.len() > 9 {
+        return fallback
+    }
+    for var c in text.chars() {
+        if c < '0' or c > '9' {
+            return fallback
+        }
+    }
+    return cast<int32>(text)
+}

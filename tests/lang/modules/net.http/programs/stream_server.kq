@@ -1,0 +1,175 @@
+/*
+A one-connection raw HTTP server for streaming_client.kq (cases.toml: [case.server]):
+it reads the request's headers, then answers with the canned response that
+KOLOQ_HTTP_TEST_PAYLOAD names, built byte by byte so that a UTF-8 character can be
+cut between two chunks, and sent in parts with pauses between them so that the client
+reads a body that is still arriving. Listens on 127.0.0.1:KOLOQ_HTTP_TEST_PORT.
+*/
+
+program stream_server
+
+import io
+import env
+import os
+import text
+import time
+import net.addr
+import net.socket
+
+const CHUNKED : string = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+
+fn ascii(s : string) -> array<uint8> {
+    return s.encode_utf8()
+}
+
+// A chunk of `data`: its size in hexadecimal, CRLF, the bytes, CRLF.
+fn chunk(data : array<uint8>) -> array<uint8> {
+    var out : array<uint8> = ascii(hex(data.len()) + "\r\n")
+    out.extend(data)
+    out.extend(ascii("\r\n"))
+    return out
+}
+
+fn hex(n : int32) -> string {
+    var digits : string = "0123456789abcdef"
+    if n == 0 {
+        return "0"
+    }
+    var out : string = ""
+    var v : int32 = n
+    while v > 0 {
+        out = digits.substring(v % 16, v % 16 + 1) + out
+        v = v / 16
+    }
+    return out
+}
+
+fn concat(parts : array<array<uint8>>) -> array<uint8> {
+    var out : array<uint8> = []
+    var i : int32 = 0
+    while i < parts.len() {
+        out.extend(parts[i])
+        i = i + 1
+    }
+    return out
+}
+
+// The parts of the answer, sent one after the other with PAUSE_MS between them.
+fn parts(name : string) -> array<array<uint8>> {
+    var out : array<array<uint8>> = []
+    // Three server-sent events in chunks; the "é" (C3 A9) of the second event and the
+    // "€" (E2 82 AC) of the third are cut between two chunks.
+    if name == "sse" {
+        var e2 : array<uint8> = ascii("event: delta\ndata: caf")
+        e2.append(cast<uint8>(0xC3))
+        var e2b : array<uint8> = [cast<uint8>(0xA9)]
+        e2b.extend(ascii("\n\n"))
+        var e3 : array<uint8> = ascii("data: 5 ")
+        e3.append(cast<uint8>(0xE2))
+        var e3b : array<uint8> = [cast<uint8>(0x82)]
+        var e3c : array<uint8> = [cast<uint8>(0xAC)]
+        e3c.extend(ascii("\nid: 3\n\n"))
+        out.append(ascii(CHUNKED))
+        out.append(chunk(ascii(": keep-alive\n\ndata: first\n\n")))
+        out.append(chunk(e2))
+        out.append(chunk(e2b))
+        out.append(chunk(e3))
+        out.append(chunk(e3b))
+        out.append(concat([chunk(e3c), ascii("0\r\n\r\n")]))
+        return out
+    }
+    // A Content-Length body.
+    if name == "length" {
+        out.append(ascii("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello"))
+        out.append(ascii(" world"))
+        return out
+    }
+    // Neither Content-Length nor chunked: the body ends when the server closes.
+    if name == "until_close" {
+        out.append(ascii("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nline 1\n"))
+        out.append(ascii("line 2\n"))
+        return out
+    }
+    // A Content-Length the server does not honour: it closes after 3 of 10 bytes.
+    if name == "cut_length" {
+        out.append(ascii("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"))
+        return out
+    }
+    // A malformed chunk size after a good chunk.
+    if name == "bad_chunk" {
+        out.append(concat([ascii(CHUNKED), chunk(ascii("good")), ascii("zz\r\nabc\r\n0\r\n\r\n")]))
+        return out
+    }
+    // A body that is not UTF-8.
+    if name == "not_utf8" {
+        var body : array<uint8> = ascii("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na")
+        body.append(cast<uint8>(0xFF))
+        body.append(cast<uint8>(0x62))
+        out.append(body)
+        return out
+    }
+    // No body.
+    if name == "no_content" {
+        out.append(ascii("HTTP/1.1 204 No Content\r\nX-Note: empty\r\n\r\n"))
+        return out
+    }
+    // The first event, then a long pause before the rest: a client that stops after the
+    // first event and closes does not wait for it.
+    if name == "pause" {
+        out.append(concat([ascii(CHUNKED), chunk(ascii("data: one\n\n"))]))
+        out.append(ascii(""))       // the pause: PAUSE_LONG_MS before the next part
+        out.append(concat([chunk(ascii("data: two\n\n")), ascii("0\r\n\r\n")]))
+        return out
+    }
+    return out
+}
+
+fn main() {
+    var name : string = os.get_env_or("KOLOQ_HTTP_TEST_PAYLOAD", "")
+    var answer : array<array<uint8>> = parts(name)
+    if answer.len() == 0 {
+        io.eprintln("stream_server: unknown KOLOQ_HTTP_TEST_PAYLOAD")
+        os.exit(2)
+    }
+    var at : struct net.addr.SocketAddr = {
+        ip: { text: "127.0.0.1", version: enum net.addr.IpVersion.V4 },
+        port: cast<uint16>(env.require_int("KOLOQ_HTTP_TEST_PORT"))
+    }
+    var srv : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+    srv.listen_on(at, 1)
+    // Bound to the port koloq-check gives (0: the system picks it), then announced.
+    io.println("listening port={srv.local_port()}")
+    io.flush()
+    var conn : net.socket.Socket = srv.accept()
+    var request : string = ""
+    while request.find("\r\n\r\n") < 0 {
+        var piece : string = conn.recv_string(1024)
+        if piece.len() == 0 {
+            break
+        }
+        request = request + piece
+    }
+    var i : int32 = 0
+    while i < answer.len() {
+        if i > 0 {
+            // An empty part marks the long pause; between the others, a short one, so
+            // that each part reaches the client as a read of its own.
+            var pause : int64 = 30
+            if answer[i - 1].len() == 0 {
+                pause = 3000
+            }
+            time.sleep(time.Duration.from_millis(pause))
+        }
+        if answer[i].len() > 0 {
+            try {
+                _ = conn.send(answer[i])
+            } catch {
+                // The client closed early (the pause case): nothing more to send.
+                break
+            }
+        }
+        i = i + 1
+    }
+    conn.close()
+    srv.close()
+}

@@ -1,0 +1,687 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.pkg.build: the pipelines: nx through kqc, kqa through kqa then nxl.
+module kqtc.pkg.build
+
+import root
+import kqtc.names
+import fs
+import io
+import io.file
+import process
+import time
+import encoding.json
+import semver
+import kqtc.format.artifact
+import kqtc.format.compat
+import kqtc.pkg.checksum
+import kqtc.pkg.errors
+import kqtc.pkg.config
+import kqtc.pkg.index
+import kqtc.pkg.manifest
+import kqtc.pkg.kqp
+import kqtc.pkg.policy
+import kqtc.pkg.resolve
+import kqtc.pkg.store
+import kqtc.pkg.toolchain
+import kqtc.pkg.util
+import kqtc.pkg.schema
+import kqtc.driver
+import kqtc.abi
+
+// — The nx pipeline —
+
+/#
+A built package checked before its libraries are used: its ABI identity, one this toolchain
+runs (9.4 rule 4, `kqtc.abi.accepts`), and
+a note for each package of its `[built-with]` the graph resolved at another version.
+#/
+fn _check_nxp(dir : string, name : string, version : string, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, graph : kqtc.pkg.resolve.ResolvedGraph) {
+    var abi : string = kqtc.pkg.kqp.abi_of(dir)
+    var ours : string = kqtc.pkg.kqp.toolchain_abi()
+    if not kqtc.abi.accepts(ours, abi) {
+        kqtc.pkg.errors.orchestrator_error("{name} {version}: built for {abi}, this toolchain is {ours}: take a .kqp built for it, or its sources", "")
+    }
+    for var entry in kqtc.pkg.kqp.built_with_of(dir) {
+        var parts : array<string, 0> = entry.split(" ")
+        if parts.len() == 2 and graph.has(parts[0]) and graph.get(parts[0]).version().to_string() != parts[1] {
+            _log("note: {name} {version} was built with {parts[0]} {parts[1]}, linked with {parts[0]} {graph.get(parts[0]).version().to_string()}")
+        }
+    }
+}
+
+/#
+What differs between the APIs the libraries of the built package in `dir` were
+compiled against and its dependencies, in `lib_dirs` (files and directories, 9.5 rule 3,
+9.9 rule 3): the compatibility sections compared, as the linker compares them (`compat.md` 4.1).
+#/
+fn _nxp_apis(dir : string, name : string, lib_dirs : array<string>) -> array<string, 0> {
+    for var k in ["nxl", "nxd"] {
+        var built : string = kqtc.pkg.util.join(kqtc.pkg.util.join(dir, "lib"), name + kqtc.names.kind_ext(k))
+        if fs.is_file(built) {
+            var dirs : array<string, 0> = [kqtc.pkg.util.join(dir, "lib")]
+            dirs.extend(lib_dirs)
+            return _compat_problems(built, name, dirs)
+        }
+    }
+    return []
+}
+
+/#
+What differs between what the library `file` (of the package `name`) depends on and what
+the libraries of the same modules in `dirs` offer (`compat.md` 4.1): for each library it
+depends on, the first declaration it uses that the library no longer offers, or offers with
+another fingerprint, in a message naming the packages (9.9 rule 3): `greet 0.1.0: compiled
+against another API of core 1.1.0 (struct core.R changed)`. A library not found, or either
+side without the section, is not checked.
+#/
+fn _compat_problems(file : string, name : string, dirs : array<string, 0>) -> array<string, 0> {
+    var problems : array<string, 0> = []
+    var section : kqtc.format.compat.Section = kqtc.format.artifact.library_compat(file)
+    for var d in section.depends {
+        if d.library == name {
+            continue
+        }
+        var lib : kqtc.format.compat.Section = _library_section(d.library, dirs)
+        if lib.offers.len() == 0 {
+            continue
+        }
+        var offered : map<string, string> = {}
+        var kinds : map<string, uint32> = {}
+        for var o in lib.offers {
+            var declared : string = kqtc.format.compat.name_of(o.declaration)
+            offered[declared] = o.declaration
+            kinds[declared] = o.kind
+        }
+        for var use in d.uses {
+            var used : string = kqtc.format.compat.name_of(use)
+            var how : string = ""
+            if not offered.contains(used) {
+                how = kqtc.format.compat.readable(used, d.library) + " is gone"
+            } else if offered[used] != use {
+                how = kqtc.format.compat.kind_word(kinds[used]) + " " + kqtc.format.compat.readable(used, d.library) + " changed"
+            }
+            if how != "" {
+                problems.append("{_package_or(section, name)}: compiled against another API of {_package_or(lib, d.library)} ({how})")
+                break
+            }
+        }
+    }
+    return problems
+}
+
+/#
+The compatibility section of the library of the module `name`, found as kqc finds it: a file
+of `dirs` named `<name>.kqs` or `<name>.kqd`, else the first directory of `dirs` that has one
+(`.kqs`, else `.kqd`); empty when none has.
+#/
+fn _library_section(name : string, dirs : array<string, 0>) -> kqtc.format.compat.Section {
+    for var k in ["nxl", "nxd"] {
+        for var d in dirs {
+            if _is_library_file(d) and _basename(d) == name + kqtc.names.kind_ext(k) and fs.is_file(d) {
+                return kqtc.format.artifact.library_compat(d)
+            }
+        }
+    }
+    for var d in dirs {
+        if _is_library_file(d) {
+            continue
+        }
+        for var k in ["nxl", "nxd"] {
+            var candidate : string = kqtc.pkg.util.join(d, name + kqtc.names.kind_ext(k))
+            if fs.is_file(candidate) {
+                return kqtc.format.artifact.library_compat(candidate)
+            }
+        }
+    }
+    return kqtc.format.compat.Section()
+}
+
+/# What a message names the binary of `section` by: its package and version, else `fallback`. #/
+fn _package_or(section : kqtc.format.compat.Section, fallback : string) -> string {
+    if section.package_name.len() > 0 and section.package_version.len() > 0 {
+        return section.package_name + " " + section.package_version
+    }
+    return fallback
+}
+
+/#
+The libraries of a package of the index taken from a built package the index lists for
+its version (spec 9.5 rule 2): of the toolchain's ABI identity and the build's profile,
+else `release` (9.6 rule 2); built from the same sources (its `[package].checksum` the
+version's `kqsum2`). They seed the package's build entry, as compiling it would have.
+Empty when there is none, with `--from-source`, or offline without it in the store.
+#/
+fn _index_nxp(resolved : kqtc.pkg.resolve.ResolvedPackage, kinds : array<string, 0>, artifact_dir : string, options : Options, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, graph : kqtc.pkg.resolve.ResolvedGraph, lib_dirs : array<string>) -> array<BuiltArtifact, 0> {
+    var none : array<BuiltArtifact, 0> = []
+    var index : string = resolved.index_url
+    if index.len() == 0 {
+        index = options.index_url
+    }
+    if options.from_source or index.len() == 0 or resolved.source().kind() != "git" {
+        return none
+    }
+    var name : string = resolved.name()
+    var entries_file : string = kqtc.pkg.index.package_file(kqtc.pkg.index.index_clone_path(options.store, index), name)
+    var checksum : string = resolved.materialized().checksum()
+    for var entry in kqtc.pkg.index.read_entries(name, entries_file) {
+        if entry.version().compare(resolved.version()) != root.Ordering.EQUAL or entry.checksum() != checksum {
+            continue
+        }
+        var fitting : array<kqtc.pkg.index.IndexNxp, 0> = kqtc.pkg.index.fitting_nxp(entry, options.profile_name, kqtc.pkg.kqp.toolchain_abi())
+        if fitting.len() == 0 {
+            return none
+        }
+        var dir : string = ""
+        var unavailable : bool = false
+        try {
+            dir = kqtc.pkg.kqp.fetch_urls(options.store, name, fitting[0].urls, fitting[0].checksum, options.offline).dir
+        } catch (e : kqtc.pkg.errors.SourceException) {
+            // Offline without it in the store: its sources are compiled.
+            if not options.offline {
+                throw e
+            }
+            unavailable = true
+        }
+        if unavailable {
+            return none
+        }
+        var signer_found : string = kqtc.pkg.kqp.signer_of("{name} {resolved.version().to_string()}", dir)
+        kqtc.pkg.kqp.require_signer("{name} {resolved.version().to_string()}", signer_found, resolved.signer, true)
+        // Whom the machine requires for that index (spec 5.9 rule 1).
+        var index_name : string = resolved.index_name
+        if index_name.len() == 0 {
+            index_name = kqtc.pkg.manifest.DEFAULT_INDEX
+        }
+        kqtc.pkg.config.require_index_signer("{name} {resolved.version().to_string()}", index_name, options.config.index(index_name), signer_found)
+        var built_from : string = (kqtc.pkg.kqp.info(dir)["package"]["checksum"].as_string())
+        if built_from != checksum {
+            kqtc.pkg.errors.orchestrator_error("{name} {resolved.version().to_string()}: the index lists a .kqp built from other sources ({built_from}) than the version's ({checksum})", "")
+        }
+        _check_nxp(dir, name, resolved.version().to_string(), toolchain, graph)
+        // Against other APIs of its dependencies: its sources are compiled (9.5 rule 3).
+        var problems : array<string, 0> = _nxp_apis(dir, name, lib_dirs)
+        if problems.len() > 0 {
+            _log("note: {problems[0]}: compiling its sources")
+            return none
+        }
+        _log("    Prebuilt {name} {resolved.version().to_string()} ({fitting[0].profile} .kqp)")
+        fs.mkdir_all(artifact_dir)
+        io.file.write_file(kqtc.pkg.util.join(artifact_dir, NXP_MARK), fitting[0].checksum + "\n")
+        var out : array<BuiltArtifact, 0> = []
+        for var k in kinds {
+            var built : string = kqtc.pkg.util.join(kqtc.pkg.util.join(dir, "lib"), name + kqtc.names.kind_ext(k))
+            if not fs.is_file(built) {
+                kqtc.pkg.errors.orchestrator_error("{name} {resolved.version().to_string()}: its .kqp holds no {name}.{k}", "")
+            }
+            var to : string = kqtc.pkg.util.join(artifact_dir, name + kqtc.names.kind_ext(k))
+            fs.copy(built, to + ".tmp")
+            fs.rename(to + ".tmp", to)
+            out.append(BuiltArtifact(name, resolved.version(), k, to))
+        }
+        return out
+    }
+    return none
+}
+
+/#
+The libraries of a dependency taken from a built package (spec 9.5 rule 4), after its ABI
+identity is checked (9.4 rule 4) and the APIs of its dependencies (9.5 rule 3): it
+has no sources to fall back on.
+#/
+fn _nxp_artifacts(resolved : kqtc.pkg.resolve.ResolvedPackage, kinds : array<string, 0>, store : kqtc.pkg.store.Store, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, graph : kqtc.pkg.resolve.ResolvedGraph, lib_dirs : array<string>) -> array<BuiltArtifact, 0> {
+    var dir : string = resolved.materialized().path()
+    var name : string = resolved.name()
+    var version : string = resolved.version().to_string()
+    _check_nxp(dir, name, version, toolchain, graph)
+    var problems : array<string, 0> = _nxp_apis(dir, name, lib_dirs)
+    if problems.len() > 0 {
+        kqtc.pkg.errors.orchestrator_error(problems[0], "")
+    }
+    var lib : string = store.build_artifact_path(name, resolved.version(), resolved.materialized().checksum(), "", "", "")
+    var out : array<BuiltArtifact, 0> = []
+    for var k in kinds {
+        var path : string = kqtc.pkg.util.join(lib, name + kqtc.names.kind_ext(k))
+        if not fs.is_file(path) {
+            kqtc.pkg.errors.orchestrator_error("{name} {version}: its .kqp holds no {name}.{k}", "")
+        }
+        out.append(BuiltArtifact(name, resolved.version(), k, path))
+    }
+    return out
+}
+
+fn _check_optimization_level(name : string, profile : kqtc.pkg.manifest.Profile) {
+    if profile.optimization_level() < 0 or profile.optimization_level() > 3 {
+        kqtc.pkg.errors.orchestrator_error("{name}: profile optimization_level {profile.optimization_level()} is outside kqc's supported range (0-3)", "")
+    }
+}
+
+// `manifest` gives the name, the version, `embed_docs` and `warn-doc` (a thirteenth
+// parameter would go on the stack, which the native code generator does not do here
+// yet). `without`: the program's file, left out of the library of a two-part package, "" for
+// none. `asm_work`: a mixed package's assembled objects (`_asm_objects`), "" for none.
+fn _build_nx_library(source_dir : string, artifact_dir : string, kinds : array<string>, profile : kqtc.pkg.manifest.Profile, lib_dirs : array<string>, identity : array<string>, options : Options, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, manifest : kqtc.pkg.manifest.Manifest, without : string, asm_work : string) -> array<BuiltArtifact> {
+    var name : string = manifest.name()
+    var version : semver.Version = manifest.version()
+    // The schema files read the documentation the library embeds: `schemas` embeds it.
+    var embed_docs : bool = manifest.embed_docs() or manifest.schemas()
+    var warn_doc : string = manifest.effective_warn_doc(profile)
+    _check_optimization_level(name, profile)
+    var cache_dir : string = artifact_dir + ".koloq-cache"
+    var built : array<BuiltArtifact> = []
+    var failure : string = ""
+    try {
+        for var kind in kinds {
+            // The sources compiled where they are, as the module `name`.
+            var argv : array<string> = [source_dir, "-d", artifact_dir, "-c", cache_dir, "-O", cast<string>(profile.optimization_level()), "-f"]
+            if without.len() > 0 and fs.is_file(kqtc.pkg.util.join(source_dir, without)) {
+                argv.append("-x")
+                argv.append(without)
+            }
+            if not profile.debug_data() {
+                argv.append("--disable-debug")
+            }
+            if options.no_implicit_libs {
+                argv.append("--no_implicit_libs")
+            }
+            if warn_doc != "off" {
+                argv.append("--warn-doc")
+                argv.append(warn_doc)
+            }
+            if embed_docs {
+                // A dependency carries its own documentation: the LSP reads it from the artifact.
+                for var a in ["--embed-docs", "--doc-package", name, "--doc-version", version.to_string()] {
+                    argv.append(a)
+                }
+            }
+            argv.extend(_library_argv(lib_dirs))
+            if asm_work.len() > 0 {
+                for var a in ["-l", asm_work, "-ls", name + "-asm"] {
+                    argv.append(a)
+                }
+            }
+            for var a in _link_flags(manifest, kind) {
+                argv.append(a)
+            }
+            argv.append(kqtc.names.kind_option(kind))
+            argv.append(name)
+            _run_nxc(argv, identity, options, toolchain)
+            if asm_work.len() > 0 {
+                _with_asm(kind, kqtc.pkg.util.join(artifact_dir, name + kqtc.names.kind_ext(kind)), name, kqtc.pkg.util.join(artifact_dir, name), asm_work, manifest, toolchain)
+            }
+            built.append(_expect_artifact(name, version, kind, artifact_dir))
+        }
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        failure = e.message
+    }
+    if failure.len() > 0 {
+        kqtc.pkg.errors.orchestrator_error(failure, "")
+    }
+    if manifest.schemas() and built.len() > 0 {
+        _write_schemas(name, built[0].path, artifact_dir)
+    }
+    return built
+}
+
+/#
+The schema files of the library `lib` (spec 9.13), written to `<artifact_dir>/schema/<module>.json`;
+a warning, and no file, when the package exports no actor interface.
+#/
+fn _write_schemas(name : string, lib : string, artifact_dir : string) {
+    val files : array<kqtc.pkg.schema.SchemaFile> = kqtc.pkg.schema.schema_files(lib)
+    if files.len() == 0 {
+        io.eprintln("warning: {name}: schemas = true, but it exports no actor interface: no schema file")
+        return
+    }
+    val dir : string = kqtc.pkg.util.join(artifact_dir, "schema")
+    fs.mkdir_all(dir)
+    for var f in files {
+        io.file.write_file(kqtc.pkg.util.join(dir, f.module_name + ".json"), f.text + "\n")
+    }
+}
+
+/# Text with its line ends as `\n` (`\r\n` and `\r` each made `\n`). #/
+fn _text(s : string) -> string {
+    return s.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/#
+Runs `kqc` with `argv` (the package's identity appended), its output kept and shown only
+on a failure, or always with `verbose`. kqc compiles the sources where they are: its messages
+name them.
+#/
+fn _run_nxc(argv0 : array<string>, identity : array<string>, options : Options, toolchain : kqtc.pkg.toolchain.ToolchainIdentity) {
+    var argv : array<string> = []
+    for var a in argv0 {
+        argv.append(a)
+    }
+    // The policies of the build (spec 2.17): every compilation of the graph applies them.
+    for var a in kqtc.pkg.policy.nxc_arguments(options.policies) {
+        argv.append(a)
+    }
+    if identity.len() == 3 {
+        for var a in ["--package-name", identity[0], "--package-version", identity[1], "--package-checksum", identity[2]] {
+            argv.append(a)
+        }
+    }
+    var code : int32 = 0
+    var captured : string = ""
+    var problem : string = ""
+    // The diagnostics as events (spec 6.10), whole -- span, notes, suggestion -- when
+    // kqc gives them: its list in this process, its JSON lines as a
+    // process (kqc --diagnostics=json); else read back from its text.
+    var events : array<encoding.json.JsonValue> = []
+    var structured : bool = false
+    if options.compile_mode == "in-process" {
+        // kqc in this process: its command line run by `kqtc.driver.run_command`,
+        // which reads it, and the environment, as `tools/kqc` does.
+        var command : array<string> = ["kqc"]
+        command.extend(argv)
+        var r : kqtc.driver.CommandResult = kqtc.driver.run_command(command)
+        code = r.exit_code
+        captured = r.out + r.err
+        if _json_messages {
+            for var d in r.diagnostics {
+                events.append(_event_of(d))
+            }
+            structured = true
+        }
+    } else {
+        if _json_messages {
+            argv.append("--diagnostics")
+            argv.append("json")
+        }
+        var cmd : process.Command = process.Command.create(toolchain.nxc_path()).args(argv).stdin(process.Stdio.NULL)
+        if options.compiler_heap.len() > 0 {
+            cmd = cmd.env("KOLOQ_KQC_HEAP_SIZE", options.compiler_heap)
+        }
+        try {
+            var out : process.Output = process.Output()
+            if options.deadline_ns > 0 {
+                // The time left of the build's limit (spec 6.31 rule 4).
+                var left : int64 = (options.deadline_ns - time.now().epoch_nanos) / 1000000
+                if left <= 0 {
+                    left = 1
+                }
+                out = cmd.output_timeout(time.Duration.from_millis(left))
+            } else {
+                out = cmd.output()
+            }
+            code = out.code
+            var err_text : string = _text(process.stderr_string(out))
+            if _json_messages {
+                // Its JSON lines become the events, and the text a failure shows again.
+                var lines : array<string> = []
+                for var line in err_text.split("\n") {
+                    var got : array<encoding.json.JsonValue> = []
+                    if line.trim().starts_with("{{") {
+                        got = _event_of_json(line.trim())
+                    }
+                    if got.len() > 0 {
+                        events.append(got[0])
+                        lines.append(_text_of_event(got[0]))
+                    } else if line.len() > 0 {
+                        lines.append(line)
+                    }
+                }
+                err_text = lines.join("\n")
+                if lines.len() > 0 {
+                    err_text = err_text + "\n"
+                }
+                structured = true
+            }
+            captured = _text(process.stdout_string(out)) + err_text
+        } catch (e : process.ProcessException) {
+            problem = e.message
+        }
+    }
+    if options.deadline_ns > 0 and time.now().epoch_nanos >= options.deadline_ns {
+        kqtc.pkg.errors.orchestrator_error("did not build within {options.timeout_seconds} s", "")
+    }
+    if problem.len() > 0 {
+        kqtc.pkg.errors.orchestrator_error("could not run {toolchain.nxc_path()}: {problem}", "")
+    }
+    if _json_messages {
+        if not structured {
+            events = nxc_diagnostics(captured)
+        }
+        for var e in events {
+            emit_event(e)
+        }
+    }
+    if options.verbose {
+        io.eprint(captured)
+    } else if code == 0 and not _json_messages and not _dependency_build {
+        var package : string = ""
+        if identity.len() == 3 {
+            package = identity[0] + " " + identity[1]
+        }
+        _show_warnings(captured, package)
+    }
+    if code != 0 {
+        kqtc.pkg.errors.orchestrator_error("kqc failed (exit {code}): {argv.join(" ")}\n{_rstrip(captured)}", "")
+    }
+}
+
+/#
+The warnings of a compilation that succeeded (`warning[KQC-W…]`, each with the lines of
+source shown under it) on stderr, each once in the run, then a line that names the
+package that gave them (`package`, empty for the package's tests).
+#/
+fn _show_warnings(captured : string, package : string) {
+    var shown : int32 = 0
+    var inside : bool = false
+    for var line in captured.split("\n") {
+        if line.contains(": warning[") {
+            inside = not _warned.contains(line)
+            if inside {
+                _warned[line] = true
+                shown = shown + 1
+                io.eprintln(line)
+            }
+        } else if inside and line.starts_with(" ") {
+            io.eprintln(line)
+        } else {
+            inside = false
+        }
+    }
+    if shown > 0 {
+        var whose : string = "the tests"
+        if package.len() > 0 {
+            whose = package
+        }
+        var plural : string = "s"
+        if shown == 1 {
+            plural = ""
+        }
+        io.eprintln("warning: {whose}: {shown} warning{plural} from the compiler")
+    }
+}
+
+fn _rstrip(s : string) -> string {
+    var e : int32 = s.len()
+    while e > 0 and (s[e - 1] == ' ' or s[e - 1] == '\n' or s[e - 1] == '\t' or s[e - 1] == '\r') {
+        e = e - 1
+    }
+    return s.substring(0, e)
+}
+
+fn _expect_artifact(name : string, version : semver.Version, kind : string, dest_dir : string) -> BuiltArtifact {
+    var path : string = kqtc.pkg.util.join(dest_dir, name + kqtc.names.kind_ext(kind))
+    if not fs.is_file(path) {
+        kqtc.pkg.errors.orchestrator_error("{name}: expected {path} after build, not found", "")
+    }
+    return BuiltArtifact(name, version, kind, path)
+}
+
+// — The kqa pipeline: kqa, then kql, as processes —
+
+fn _build_nxa_library(name : string, version : semver.Version, source_dir : string, artifact_dir : string, kinds : array<string>, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, identity : array<string>, profile : kqtc.pkg.manifest.Profile, without : string, manifest : kqtc.pkg.manifest.Manifest) -> array<BuiltArtifact> {
+    var obj_dir : string = artifact_dir + ".objs"
+    fs.mkdir_all(obj_dir)
+    var built : array<BuiltArtifact> = []
+    var failure : string = ""
+    try {
+        var objects : array<string> = _library_objects(_assemble(name, toolchain, source_dir, obj_dir, profile), without)
+        for var kind in kinds {
+            var path : string = kqtc.pkg.util.join(artifact_dir, name + kqtc.names.kind_ext(kind))
+            var argv : array<string> = [toolchain.nxl_path()]
+            for var o in objects {
+                argv.append(o)
+            }
+            for var a in ["-o", path, _nxl_kind_flag(kind), "--package-name", identity[0], "--package-version", identity[1], "--package-checksum", identity[2]] {
+                argv.append(a)
+            }
+            for var a in _link_flags(manifest, kind) {
+                argv.append(a)
+            }
+            _run(argv)
+            built.append(_expect_artifact(name, version, kind, artifact_dir))
+        }
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        failure = e.message
+    }
+    fs.remove_dir(obj_dir, true)
+    if failure.len() > 0 {
+        kqtc.pkg.errors.orchestrator_error(failure, "")
+    }
+    return built
+}
+
+/#
+A mixed package (spec 2.3): its `.kqa` sources assembled into `work_dir`, then
+`<name>-asm.kqs` linked there for nxc. @returns `false` for a package without them.
+#/
+fn _asm_objects(manifest : kqtc.pkg.manifest.Manifest, package_dir : string, work_dir : string, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, profile : kqtc.pkg.manifest.Profile) -> bool {
+    if manifest.language() != "nx" {
+        return false
+    }
+    var asm_dir : string = kqtc.pkg.util.join(package_dir, manifest.effective_asm_dir())
+    if _files_with(asm_dir, kqtc.names.assembly_ext()).len() == 0 {
+        return false
+    }
+    _remove_tree(work_dir)
+    fs.mkdir_all(work_dir)
+    var objects : array<string> = _assemble(manifest.name(), toolchain, asm_dir, work_dir, profile)
+    var argv : array<string> = [toolchain.nxl_path()]
+    for var o in objects {
+        argv.append(o)
+    }
+    for var a in ["--library", "-o", kqtc.pkg.util.join(work_dir, manifest.name() + "-asm.kqs")] {
+        argv.append(a)
+    }
+    _run(argv)
+    return true
+}
+
+/#
+A mixed package's library linked again from kqc's objects and the assembled ones (in
+`asm_work`): kqc's own leaves the assembly out (spec 6.11). An .kqd keeps kqc's initializer,
+and takes `[link]`'s binding; its `init` / `fini` are refused (spec 2.13): kql takes the
+linked symbol, not the source's name kqc was given.
+#/
+fn _with_asm(kind : string, path : string, name : string, nxc_objects_dir : string, asm_work : string, manifest : kqtc.pkg.manifest.Manifest, toolchain : kqtc.pkg.toolchain.ToolchainIdentity) {
+    var link : array<string> = manifest.link_options()
+    if kind == "nxd" and (link[2].len() > 0 or link[3].len() > 0) {
+        kqtc.pkg.errors.orchestrator_error("{name}: [link] init / fini of a mixed nx + nxa package's nxd are not supported yet", "")
+    }
+    var argv : array<string> = [toolchain.nxl_path()]
+    for var o in kqtc.pkg.util.sorted_strings(_files_with(nxc_objects_dir, kqtc.names.object_ext())) {
+        argv.append(o)
+    }
+    for var o in kqtc.pkg.util.sorted_strings(_files_with(asm_work, kqtc.names.object_ext())) {
+        argv.append(o)
+    }
+    // Without the package's identity: kql writing it over kqc's objects gives a library
+    // kqc cannot read.
+    for var a in ["-o", path, _nxl_kind_flag(kind)] {
+        argv.append(a)
+    }
+    if kind == "nxd" {
+        argv.append("--init")
+        argv.append("__init__" + name.replace(".", "_"))
+        for var a in _link_flags(manifest, kind) {
+            argv.append(a)
+        }
+    }
+    _run(argv)
+}
+
+fn _files_with(dir : string, ext : string) -> array<string> {
+    var out : array<string> = []
+    if not fs.is_dir(dir) {
+        return out
+    }
+    for var n in fs.list_dir(dir, false) {
+        if n.ends_with(ext) and not n.starts_with(".") {
+            out.append(kqtc.pkg.util.join(dir, n))
+        }
+    }
+    return kqtc.pkg.util.sorted_strings(out)
+}
+
+fn _assemble(name : string, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, source_dir : string, obj_dir : string, profile : kqtc.pkg.manifest.Profile) -> array<string> {
+    var sources : array<string> = _files_with(source_dir, kqtc.names.assembly_ext())
+    if sources.len() == 0 {
+        kqtc.pkg.errors.orchestrator_error("{name}: language = \"nxa\" but no .kqa files found in {source_dir}", "")
+    }
+    var argv : array<string> = [toolchain.nxa_path()]
+    for var f in sources {
+        argv.append(f)
+    }
+    argv.append("-d")
+    argv.append(obj_dir)
+    if profile.debug_data() {
+        argv.append("-g")
+    }
+    _run(argv)
+    var objects : array<string> = _files_with(obj_dir, kqtc.names.object_ext())
+    if objects.len() == 0 {
+        kqtc.pkg.errors.orchestrator_error("{name}: kqa produced no .kqo objects", "")
+    }
+    return objects
+}
+
+/# The objects of a library: all, but the program's (`main.kqa` -> `main.kqo`). #/
+fn _library_objects(objects : array<string>, without : string) -> array<string> {
+    if without.len() == 0 {
+        return objects
+    }
+    var program_object : string = without.substring(0, without.len() - 4) + kqtc.names.object_ext()
+    var out : array<string> = []
+    for var o in objects {
+        if not o.ends_with("/" + program_object) {
+            out.append(o)
+        }
+    }
+    return out
+}
+
+fn _nxl_kind_flag(kind : string) -> string {
+    if kind == "nxl" {
+        return "--library"
+    }
+    return "--dynamic"
+}
+
+fn _run(argv : array<string>) {
+    var rest : array<string> = []
+    var i : int32 = 1
+    while i < argv.len() {
+        rest.append(argv[i])
+        i = i + 1
+    }
+    var problem : string = ""
+    var out : process.Output = process.Output()
+    try {
+        out = process.Command.create(argv[0]).args(rest).stdin(process.Stdio.NULL).output()
+    } catch (e : process.ProcessException) {
+        problem = e.message
+    }
+    if problem.len() > 0 {
+        kqtc.pkg.errors.orchestrator_error("could not run {argv[0]}: {problem}", "")
+    }
+    if out.code != 0 {
+        kqtc.pkg.errors.orchestrator_error("{argv.join(" ")} failed (exit {out.code}):\n{_text(process.stderr_string(out))}{_text(process.stdout_string(out))}", "")
+    }
+}

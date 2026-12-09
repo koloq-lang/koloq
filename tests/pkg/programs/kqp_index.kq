@@ -1,0 +1,471 @@
+/*
+The index's rules (spec 5.4, 5.6 rule 3, 5.10, 6.16, 6.31):
+a yanked version not chosen again, but kept by a lock with a
+warning; publish refusing another ABI for a version, an unsigned .kqp where index.toml
+requires a signature, and for the official index a dependency on another index; the first
+signer recorded; publish --pull-request through the stand-in of GitHub; index check.
+*/
+
+program kqp_index
+
+import fs
+import io.file
+import os
+import time
+import net.http
+import net.url
+import test
+import test.fixture
+import pkgkit
+
+/# The fork the stand-in hands out (MOCK_FORK). #/
+var FORK : string = ""
+
+/# The stand-in, built once. #/
+var MOCK : string = ""
+/# Every stand-in started, stopped at the end even when a test failed before stopping it. #/
+var STARTED : array<test.fixture.Background, 0> = []
+
+/# A running stand-in: its process, its URL and its state directory. #/
+class Mock {
+    var proc : test.fixture.Background
+    var url : string
+    var dir : string
+
+    fn init(proc : test.fixture.Background, url : string, dir : string) var {
+        self.proc = proc
+        self.url = url
+        self.dir = dir
+    }
+}
+
+fn build_mock() -> string {
+    var work : string = pkgkit.tmp()
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = pkgkit.run_env(["kqc", pkgkit.repo() + "/tests/pkg/programs/github_mock/github_mock.kq", "-c", work + "/cache", "-d", work + "/out", "-kqx", "github_mock", "-l", os.get_env_or("KOLOQ_STD_LIB", ""), "-f"], "", none, [])
+    test.assert_true(r.code == 0, "the stand-in does not build: " + r.both())
+    return work + "/out/github_mock.kqx"
+}
+
+/# The stand-in started in `base/github`, on a free port. #/
+fn start_mock(base : string) -> Mock {
+    if MOCK.len() == 0 {
+        MOCK = build_mock()
+    }
+    var dir : string = base + "/github"
+    fs.mkdir_all(dir)
+    // Port 0: the stand-in binds a port the system picks and announces it, so a test never
+    // reaches the stand-in of another test that drew the same port (the tests run side by side).
+    var attempt : int32 = 0
+    while attempt < 5 {
+        var env : map<string, string> = {"MOCK_DIR": dir, "MOCK_PORT": "0", "MOCK_FORK": FORK}
+        var proc : test.fixture.Background = test.fixture.Background.start(["kqvm", MOCK], "", env)
+        var port : int32 = pkgkit.announced_port(proc, time.Duration.from_seconds(cast<int64>(15)))
+        if port > 0 {
+            var url : string = "http://127.0.0.1:{port}"
+            STARTED.append(proc)
+            return Mock(proc, url, dir)
+        }
+        proc.stop()
+        attempt = attempt + 1
+    }
+    test.assert_true(false, "the stand-in never answered")
+    return Mock(test.fixture.Background(), "", "")
+}
+
+/# What koloq needs to reach the stand-in, with a token. #/
+fn github_env(mock : Mock) -> map<string, string> {
+    return {"KOLOQ_GITHUB_API": mock.url, "GH_TOKEN": "test-token"}
+}
+
+fn nxpkg_gh(mock : Mock, argv : array<string, 0>, home : string, status : int32) -> pkgkit.Run {
+    var r : pkgkit.Run = pkgkit.nxpkg_env(argv, home, github_env(mock), [])
+    test.assert_true(r.code == status, "koloq {argv.join(" ")}: exit {r.code}, expected {status}\n" + r.both())
+    return r
+}
+
+/# koloq with `--home` first and `set`. #/
+fn nx(argv : array<string, 0>, home : string, set : map<string, string>) -> pkgkit.Run {
+    var full : array<string, 0> = [pkgkit.command(), "--home", home]
+    for var a in argv {
+        full.append(a)
+    }
+    return pkgkit.run_env(full, "", set, [])
+}
+
+/# An index whose index.toml is `meta` ("" for none). @returns Its URL and the seed clone. #/
+fn index_with(base : string, dirname : string, meta : string) -> array<string, 0> {
+    var url : string = pkgkit.make_bare_index(base, dirname)
+    var seed : string = base + "/" + dirname + "-seed"
+    if meta.len() > 0 {
+        pkgkit.write(seed + "/index.toml", meta)
+        _ = pkgkit.git(seed, ["add", "."])
+        _ = pkgkit.git(seed, ["commit", "--quiet", "-m", "index.toml"])
+        _ = pkgkit.git(seed, ["push", "--quiet", "origin", "HEAD:main"])
+    }
+    return [url, seed]
+}
+
+/# The text of `<name>.toml` in the index `url`. #/
+fn entry_text(base : string, url : string, name : string) -> string {
+    var check : string = base + "/check-" + name
+    if fs.exists(check) {
+        fs.remove_dir(check, true)
+    }
+    _ = pkgkit.git(base, ["clone", "--quiet", url, check])
+    return io.file.read_file(check + "/" + pkgkit.index_path(name))
+}
+
+/# `auth` published at `tag` to `index`. @returns Its repository's directory. #/
+fn published(base : string, dirname : string, tag : string, index : string, home : string) -> string {
+    var url : string = pkgkit.make_git_package(base, dirname, "auth", [tag], [1], "license = \"MIT\"\n")
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = nx(["publish", "-C", base + "/" + dirname, "--repo", url, "--tag", tag, "--push", "--index", index], home, none)
+    test.assert_true(r.code == 0, "code {r.code}: " + r.both())
+    return base + "/" + dirname
+}
+
+fn test_a_yanked_version() {
+    var base : string = pkgkit.tmp()
+    var idx : array<string, 0> = index_with(base, "index.git", "")
+    var url : string = pkgkit.make_git_package(base, "auth", "auth", ["v1.0.0", "v1.0.1"], [10, 11])
+    var none : map<string, string> = {}
+    _ = nx(["publish", "-C", base + "/auth", "--repo", url, "--tag", "v1.0.0", "--push", "--index", idx[0]], base + "/home", none)
+    _ = nx(["publish", "-C", base + "/auth", "--repo", url, "--tag", "v1.0.1", "--push", "--index", idx[0]], base + "/home", none)
+    pkgkit.app_using(base + "/app", "app", "auth = \"1.0\"\n", ["auth"], "return auth.v()")
+    var r : pkgkit.Run = nx(["run", "-C", base + "/app", "--index", idx[0]], base + "/home", none)
+    test.assert_true(r.code == 11, "code {r.code}: " + r.both())
+    // 1.0.1 yanked: a new resolution takes 1.0.0; the locked project keeps 1.0.1, warned.
+    var seed : string = idx[1]
+    _ = pkgkit.git(seed, ["pull", "--quiet", "origin", "main"])
+    var text : string = io.file.read_file(seed + "/au/th/auth.toml")
+    var at : int32 = text.find("version  = \"1.0.1\"")
+    io.file.write_file(seed + "/au/th/auth.toml", text.substring(0, at) + "version  = \"1.0.1\"\nyanked   = true" + text.substring(at + 18, text.len()))
+    _ = pkgkit.git(seed, ["commit", "--quiet", "-am", "yank auth 1.0.1"])
+    _ = pkgkit.git(seed, ["push", "--quiet", "origin", "HEAD:main"])
+    // A new resolution (which fetches the index) skips 1.0.1.
+    pkgkit.app_using(base + "/app2", "app2", "auth = \"1.0\"\n", ["auth"], "return auth.v()")
+    r = nx(["run", "-C", base + "/app2", "--index", idx[0]], base + "/home", none)
+    test.assert_true(r.code == 10, "a new resolution skips 1.0.1: " + r.both())
+    // The locked project keeps 1.0.1, warned from the index's clone on this machine.
+    r = nx(["run", "-C", base + "/app", "--index", idx[0]], base + "/home", none)
+    test.assert_true(r.code == 11 and r.err.contains("warning: auth 1.0.1 is yanked: `koloq update auth` moves off it"), "code {r.code}: " + r.both())
+    fs.remove_dir(base, true)
+}
+
+/# `auth`'s archive at 1.0.0, packed (signed with `key` when it is not ""). @returns It. #/
+fn packed(dir : string, key : string, home : string) -> string {
+    var argv : array<string, 0> = ["pack", "-C", dir]
+    if key.len() > 0 {
+        argv.append("--sign")
+        argv.append(key)
+    }
+    _ = pkgkit.nxpkg_ok(argv, home, 0)
+    return dir + "/target/pack/auth-1.0.0.kqp"
+}
+
+fn test_what_publish_refuses() {
+    var base : string = pkgkit.tmp()
+    var none : map<string, string> = {}
+    var home : string = base + "/home"
+    // index.toml requires a signature.
+    var strict : array<string, 0> = index_with(base, "strict.git", "format = 1\nname = \"acme\"\nrequire-signature = true\n")
+    var repo : string = published(base, "auth", "v1.0.0", strict[0], home)
+    var archive : string = packed(repo, "", home)
+    var r : pkgkit.Run = nx(["publish", "-C", repo, "--kqp", archive, "--url", archive, "--push", "--index", strict[0]], home, none)
+    test.assert_true(r.code != 0 and r.err.contains("auth 1.0.0: index acme requires a signed .kqp (pack --sign)"), "code {r.code}: " + r.both())
+    // The official index: the first signer recorded, another refused.
+    var official : array<string, 0> = index_with(base, "official.git", "format = 1\nname = \"koloq\"\nrequire-signature = true\n")
+    var repo2 : string = published(base, "auth2", "v1.0.0", official[0], home)
+    var key : string = pkgkit.nxpkg_ok(["key", "new", base + "/k1.key"], home, 0).out.trim()
+    var first : string = packed(repo2, base + "/k1.key", home)
+    r = nx(["publish", "-C", repo2, "--kqp", first, "--url", first, "--push", "--index", official[0]], home, none)
+    test.assert_true(r.code == 0, "code {r.code}: " + r.both())
+    test.assert_true(entry_text(base, official[0], "auth").starts_with("[package]\nsigners = [\"" + key + "\"]\n"), entry_text(base, official[0], "auth"))
+    // Another ABI for the same version: a new version instead.
+    var seed : string = official[1]
+    _ = pkgkit.git(seed, ["pull", "--quiet", "origin", "main"])
+    var text : string = io.file.read_file(seed + "/au/th/auth.toml")
+    io.file.write_file(seed + "/au/th/auth.toml", text.replace("profile  = \"release\"\nabi      = \"", "profile  = \"debug\"\nabi      = \"koloq-0.0.1-"))
+    _ = pkgkit.git(seed, ["commit", "--quiet", "-am", "an old ABI"])
+    _ = pkgkit.git(seed, ["push", "--quiet", "origin", "HEAD:main"])
+    _ = pkgkit.nxpkg_ok(["key", "new", base + "/k2.key"], home, 0)
+    var other : string = packed(repo2, base + "/k1.key", home)
+    r = nx(["publish", "-C", repo2, "--kqp", other, "--url", other, "--push", "--index", official[0]], home, none)
+    test.assert_true(r.code != 0 and r.err.contains("this .kqp is for " + pkgkit.abi_prefix()) and r.err.contains(": publish it as a new version"), "code {r.code}: " + r.both())
+    // A dependency on another index.
+    pkgkit.write(base + "/dep/koloq.toml", "[package]\nname = \"dep\"\nversion = \"1.0.0\"\ntargets = [\"kqs\"]\n\n[indexes]\nacme = \"" + strict[0] + "\"\n\n[dependencies]\nauth = {{ version = \"1.0\", index = \"acme\" }}\n")
+    pkgkit.write(base + "/dep/src/lib.kq", "module dep\n\nexport fn f() -> int32 {{\n    return 1\n}}\n")
+    _ = pkgkit.git(base + "/dep", ["init", "--quiet", "-b", "main"])
+    _ = pkgkit.git(base + "/dep", ["add", "."])
+    _ = pkgkit.git(base + "/dep", ["commit", "--quiet", "-m", "dep"])
+    _ = pkgkit.git(base + "/dep", ["tag", "v1.0.0"])
+    r = nx(["publish", "-C", base + "/dep", "--repo", pkgkit.file_url(base + "/dep"), "--tag", "v1.0.0", "--push", "--index", official[0]], home, none)
+    test.assert_true(r.code != 0 and r.err.contains("dep 1.0.0 depends on 'auth' from index 'acme': a package of the official index depends on it only"), "code {r.code}: " + r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_publish_opens_a_pull_request() {
+    var base : string = pkgkit.tmp()
+    FORK = pkgkit.make_bare_index(base, "fork.git")
+    var mock : Mock = start_mock(base)
+    var idx : array<string, 0> = index_with(base, "acme/index.git", "")
+    var url : string = pkgkit.make_git_package(base, "auth", "auth", ["v1.0.0"], [1])
+    var env : map<string, string> = {"KOLOQ_GITHUB_API": mock.url, "GH_TOKEN": "test-token"}
+    var r : pkgkit.Run = nx(["publish", "-C", base + "/auth", "--repo", url, "--tag", "v1.0.0", "--pull-request", "--index", idx[0]], base + "/home", env)
+    test.assert_true(r.code == 0 and r.out.contains("Opened " + mock.url + "/pull/1 (publish auth 1.0.0)"), "code {r.code}: " + r.both())
+    var pulls : string = io.file.read_file(mock.dir + "/pulls.log")
+    test.assert_true(pulls.contains("/repos/acme/index.git/pulls") or pulls.contains("/repos/acme/index/pulls"), pulls)
+    test.assert_true(pulls.contains("\"head\":\"tester:publish/auth-1.0.0\"") and pulls.contains("\"base\":\"main\""), pulls)
+    // The branch is in the fork; the index itself is untouched.
+    test.assert_true(pkgkit.git(base, ["--git-dir", base + "/fork.git", "log", "--oneline", "publish/auth-1.0.0"]).contains("publish auth 1.0.0"), "no branch in the fork")
+    test.assert_false(pkgkit.git(base, ["--git-dir", base + "/acme/index.git", "log", "--oneline", "main"]).contains("publish auth"), "the index was pushed to")
+    var none : map<string, string> = {}
+    r = nx(["publish", "-C", base + "/auth", "--repo", url, "--tag", "v1.0.0", "--pull-request", "--push", "--index", idx[0]], base + "/home", none)
+    test.assert_true(r.code != 0 and r.err.contains("--push and --pull-request"), "code {r.code}: " + r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_index_check() {
+    var base : string = pkgkit.tmp()
+    var none : map<string, string> = {}
+    var home : string = base + "/home"
+    var idx : array<string, 0> = index_with(base, "index.git", "format = 1\nname = \"koloq\"\nrequire-signature = true\n")
+    // The official index requires a licence (spec 5.10 rule 2).
+    var unlicensed : string = pkgkit.make_git_package(base, "nolic", "nolic", ["v1.0.0"], [10])
+    var refused : pkgkit.Run = nx(["publish", "-C", base + "/nolic", "--repo", unlicensed, "--tag", "v1.0.0", "--push", "--index", idx[0]], home, none)
+    test.assert_true(refused.code != 0 and refused.err.contains("nolic 1.0.0: no license: a package of the official index declares one"), refused.both())
+    var url : string = pkgkit.make_git_package(base, "auth", "auth", ["v1.0.0", "v1.0.1"], [10, 11], "license = \"MIT\"\n")
+    _ = nx(["publish", "-C", base + "/auth", "--repo", url, "--tag", "v1.0.0", "--push", "--index", idx[0]], home, none)
+    var copy : string = base + "/clone"
+    _ = pkgkit.git(base, ["clone", "--quiet", idx[0], copy])
+    var good : pkgkit.Run = nx(["index", "check", copy], home, none)
+    test.assert_true(good.code == 0 and good.out.contains("no problem"), good.both())
+    var head : string = pkgkit.git(copy, ["rev-parse", "HEAD"])
+    // A new version that is right, then one whose checksum lies, a changed version, a
+    // reserved name and a name one edit from another.
+    _ = nx(["publish", "-C", base + "/auth", "--repo", url, "--tag", "v1.0.1", "--out", base + "/pub", "--index", idx[0]], home, none)
+    _ = pkgkit.git(copy, ["pull", "--quiet", base + "/pub", "HEAD:main"])
+    var r : pkgkit.Run = nx(["index", "check", copy, "--base", head], home, none)
+    test.assert_true(r.code == 0, "code {r.code}: " + r.both())
+    var head2 : string = pkgkit.git(copy, ["rev-parse", "HEAD"])
+    var text : string = io.file.read_file(copy + "/au/th/auth.toml")
+    io.file.write_file(copy + "/au/th/auth.toml", text.replace("kqsum2:", "kqsum2:0") .replace("\n[[versions]]\nversion  = \"1.0.1\"", "\n[[versions]]\nversion  = \"1.0.1\""))
+    pkgkit.write(copy + "/" + pkgkit.index_path("fs"), text)
+    pkgkit.write(copy + "/" + pkgkit.index_path("autj"), text)
+    pkgkit.write(copy + "/zlog.toml", text)
+    pkgkit.write(copy + "/notes.txt", "x")
+    _ = pkgkit.git(copy, ["add", "."])
+    _ = pkgkit.git(copy, ["commit", "--quiet", "-m", "bad"])
+    r = nx(["index", "check", copy, "--base", head2], home, none)
+    test.assert_true(r.code == 1, "code {r.code}: " + r.both())
+    test.assert_true(r.err.contains("auth.toml: 1.0.0 changed: a published version never changes"), "code {r.code}: " + r.both())
+    test.assert_true(r.err.contains("fs.toml: 'fs' is reserved"), "code {r.code}: " + r.both())
+    test.assert_true(r.err.contains("autj.toml: 'autj' is one edit from 'auth': a person must accept it"), "code {r.code}: " + r.both())
+    test.assert_true(r.err.contains("notes.txt: only the packages' files (at their paths), names and index.toml change in an index"), "code {r.code}: " + r.both())
+    // The layout (spec 5.4 rules 8 and 9): a file elsewhere, names not up to date.
+    test.assert_true(r.err.contains("zlog.toml: not at its path, zl/og/zlog.toml (koloq index layout moves it)"), "code {r.code}: " + r.both())
+    test.assert_true(r.err.contains("names: does not list exactly the index's packages"), "code {r.code}: " + r.both())
+    // --remote: every tag and URL.
+    r = nx(["index", "check", copy, "--remote"], home, none)
+    test.assert_true(r.out.contains("ok  auth 1.0.0  " + url + " v1.0.0"), "code {r.code}: " + r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_index_layout() {
+    // koloq spec 5.4 rules 8 and 9, 6.31 rule 5: publish writes at the path and adds
+    // the name; layout moves an older index's files, writes names, commits.
+    var base : string = pkgkit.tmp()
+    var none : map<string, string> = {}
+    var home : string = base + "/home"
+    var idx : array<string, 0> = index_with(base, "index.git", "")
+    var url : string = pkgkit.make_git_package(base, "auth", "auth", ["v1.0.0"], [10])
+    _ = nx(["publish", "-C", base + "/auth", "--repo", url, "--tag", "v1.0.0", "--push", "--index", idx[0]], home, none)
+    var copy : string = base + "/clone"
+    _ = pkgkit.git(base, ["clone", "--quiet", idx[0], copy])
+    test.assert_true(fs.is_file(copy + "/au/th/auth.toml"), "not at its path")
+    test.assert_eq<string>(io.file.read_file(copy + "/names"), "auth\n")
+    var r : pkgkit.Run = nx(["index", "layout", copy], home, none)
+    test.assert_true(r.code == 0 and r.out.contains("index layout: nothing to move"), r.both())
+    // An index of the former layout: every file at the root.
+    _ = pkgkit.git(copy, ["mv", "au/th/auth.toml", "auth.toml"])
+    pkgkit.write(copy + "/ab.toml", io.file.read_file(copy + "/auth.toml").replace("auth", "ab"))
+    fs.remove(copy + "/names")
+    _ = pkgkit.git(copy, ["add", "-A"])
+    _ = pkgkit.git(copy, ["commit", "--quiet", "-m", "old layout"])
+    r = nx(["index", "check", copy], home, none)
+    test.assert_true(r.code == 1 and r.err.contains("auth.toml: not at its path, au/th/auth.toml"), r.both())
+    r = nx(["index", "layout", copy], home, none)
+    test.assert_true(r.code == 0 and r.out.contains("index layout: 2 file(s) moved, names written"), r.both())
+    test.assert_true(fs.is_file(copy + "/au/th/auth.toml") and fs.is_file(copy + "/2/ab.toml") and not fs.exists(copy + "/auth.toml"), "not moved")
+    test.assert_eq<string>(io.file.read_file(copy + "/names"), "ab\nauth\n")
+    test.assert_eq<string>(pkgkit.git(copy, ["log", "-1", "--format=%s"]).trim(), "index layout")
+    test.assert_eq<string>(pkgkit.git(copy, ["status", "--porcelain"]).trim(), "")
+    // Two files for one name.
+    pkgkit.write(copy + "/AUTH.toml", "")
+    _ = pkgkit.git(copy, ["add", "-A"])
+    _ = pkgkit.git(copy, ["commit", "--quiet", "-m", "twice"])
+    r = nx(["index", "layout", copy], home, none)
+    test.assert_true(r.code != 0 and r.err.contains("are two files for auth"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_index_check_verify_build_takes_the_version_s_sources() {
+    // spec 6.31 rule 1: a built package without its sources is rebuilt from the
+    // version's, fetched and checked by index check, not looked up in another index.
+    var base : string = pkgkit.tmp()
+    var none : map<string, string> = {}
+    var home : string = base + "/home"
+    var idx : array<string, 0> = index_with(base, "index.git", "")
+    var url : string = pkgkit.make_git_package(base, "auth", "auth", ["v1.0.0"], [10], "description = \"Who \\\"you\\\" are\"\n")
+    _ = nx(["publish", "-C", base + "/auth", "--repo", url, "--tag", "v1.0.0", "--push", "--index", idx[0]], home, none)
+    var copy : string = base + "/clone"
+    _ = pkgkit.git(base, ["clone", "--quiet", idx[0], copy])
+    var head : string = pkgkit.git(copy, ["rev-parse", "HEAD"])
+    // What a search reads (spec 5.4 rule 1): the manifest's description, the programs.
+    test.assert_true(io.file.read_file(copy + "/au/th/auth.toml").starts_with("[package]\ndescription = \"Who \\\"you\\\" are\"\n"), io.file.read_file(copy + "/au/th/auth.toml"))
+    var archive : string = packed(base + "/auth", "", home)
+    var r : pkgkit.Run = nx(["publish", "-C", base + "/auth", "--kqp", archive, "--url", archive, "--out", base + "/pub", "--index", idx[0]], home, none)
+    test.assert_true(r.code == 0, r.both())
+    _ = pkgkit.git(copy, ["pull", "--quiet", base + "/pub", "HEAD:main"])
+    test.assert_true(io.file.read_file(copy + "/au/th/auth.toml").contains("\nprograms = []\n"), io.file.read_file(copy + "/au/th/auth.toml"))
+    r = nx(["index", "check", copy, "--base", head, "--verify-build"], home, none)
+    test.assert_true(r.code == 0 and r.out.contains("rebuilding auth 1.0.0 (release)") and r.out.contains("no problem"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_index_check_in_two_passes() {
+    // spec 6.31 rule 6: --fetch-only fetches into --work and builds nothing; --offline
+    // then builds from it with the package's repository and archive gone.
+    var base : string = pkgkit.tmp()
+    var none : map<string, string> = {}
+    var home : string = base + "/home"
+    var idx : array<string, 0> = index_with(base, "index.git", "")
+    var url : string = pkgkit.make_git_package(base, "auth", "auth", ["v1.0.0"], [10])
+    _ = nx(["publish", "-C", base + "/auth", "--repo", url, "--tag", "v1.0.0", "--push", "--index", idx[0]], home, none)
+    var copy : string = base + "/clone"
+    _ = pkgkit.git(base, ["clone", "--quiet", idx[0], copy])
+    var head : string = pkgkit.git(copy, ["rev-parse", "HEAD"])
+    var archive : string = packed(base + "/auth", "", home)
+    var r : pkgkit.Run = nx(["publish", "-C", base + "/auth", "--kqp", archive, "--url", archive, "--out", base + "/pub", "--index", idx[0]], home, none)
+    test.assert_true(r.code == 0, r.both())
+    _ = pkgkit.git(copy, ["pull", "--quiet", base + "/pub", "HEAD:main"])
+    r = nx(["index", "check", copy, "--base", head, "--verify-build", "--fetch-only"], home, none)
+    test.assert_true(r.code != 0 and r.err.contains("--fetch-only and --offline take --work <dir>"), r.both())
+    r = nx(["index", "check", copy, "--fetch-only", "--offline", "--work", base + "/w"], home, none)
+    test.assert_true(r.code != 0 and r.err.contains("--fetch-only or --offline, not both"), r.both())
+    var work : string = base + "/work"
+    r = nx(["index", "check", copy, "--base", head, "--verify-build", "--fetch-only", "--work", work], home, none)
+    test.assert_true(r.code == 0 and r.out.contains("1 package(s) fetched into " + work) and not r.out.contains("rebuilding"), r.both())
+    // Nothing left to fetch from: the repository and the archive moved away.
+    fs.rename(base + "/auth", base + "/auth.gone")
+    if fs.is_file(archive) {
+        fs.rename(archive, archive + ".gone")
+    }
+    r = nx(["index", "check", copy, "--base", head, "--verify-build", "--offline", "--work", work], home, none)
+    test.assert_true(r.code == 0 and r.out.contains("rebuilding auth 1.0.0 (release)") and r.out.contains("no problem"), r.both())
+    // An empty --work: the sources are not there, and nothing is downloaded.
+    r = nx(["index", "check", copy, "--base", head, "--verify-build", "--offline", "--work", base + "/empty"], home, none)
+    test.assert_true(r.code == 1 and r.err.contains("auth.toml: 1.0.0: its sources cannot be fetched"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_index_check_builds_each_new_version() {
+    var base : string = pkgkit.tmp()
+    var none : map<string, string> = {}
+    var home : string = base + "/home"
+    var idx : array<string, 0> = index_with(base, "index.git", "")
+    var url : string = pkgkit.make_git_package(base, "auth", "auth", ["v1.0.0"], [10])
+    _ = nx(["publish", "-C", base + "/auth", "--repo", url, "--tag", "v1.0.0", "--push", "--index", idx[0]], home, none)
+    var copy : string = base + "/clone"
+    _ = pkgkit.git(base, ["clone", "--quiet", idx[0], copy])
+    var head : string = pkgkit.git(copy, ["rev-parse", "HEAD"])
+    // A version whose sources do not compile (spec 6.31 rule 4).
+    pkgkit.write_package(base + "/auth", "auth", "1.0.1", "export fn v() -> int32 {{\n    return nope\n}}", "[\"kqs\"]", "")
+    _ = pkgkit.git(base + "/auth", ["commit", "--quiet", "-am", "broken"])
+    _ = pkgkit.git(base + "/auth", ["tag", "v1.0.1"])
+    _ = nx(["publish", "-C", base + "/auth", "--repo", url, "--tag", "v1.0.1", "--out", base + "/pub", "--index", idx[0]], home, none)
+    _ = pkgkit.git(copy, ["pull", "--quiet", base + "/pub", "HEAD:main"])
+    var r : pkgkit.Run = nx(["index", "check", copy, "--base", head], home, none)
+    test.assert_true(r.code == 1 and r.err.contains("auth.toml: 1.0.1: does not build with "), "exit {r.code}\n" + r.both())
+    // The version before it builds: no problem for it alone.
+    var first : string = pkgkit.git(copy, ["rev-list", "--max-parents=0", "HEAD"])
+    r = nx(["index", "check", copy, "--base", first], home, none)
+    test.assert_true(not r.err.contains("auth.toml: 1.0.0: does not build"), r.both())
+    // The compiler's heap is the limit given: too small, it cannot build (64K: the frame-register
+    // VM compiles this module in 1M, which no longer refuses it).
+    r = nx(["index", "check", copy, "--base", first, "--heap-size", "64K"], home, none)
+    test.assert_true(r.code == 1 and r.err.contains("auth.toml: 1.0.0: does not build with "), "exit {r.code}\n" + r.both())
+    r = nx(["index", "check", copy, "--timeout", "soon"], home, none)
+    test.assert_true(r.code != 0 and r.err.contains("--timeout soon: a number of seconds is expected"), r.both())
+    fs.remove_dir(base, true)
+}
+
+// A .kqp of the index built against another API of a dependency than the one resolved (spec
+// 9.5 rule 3): not taken, its sources are compiled, with a note that names the packages.
+fn test_a_nxp_against_another_api_compiles_its_sources() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var none : map<string, string> = {}
+    var index : string = pkgkit.make_bare_index(base)
+    // core 1.0.0, then 1.1.0 whose struct changed.
+    var core : string = base + "/core"
+    fs.mkdir_all(core)
+    _ = pkgkit.git(core, ["init", "--quiet", "-b", "main"])
+    var tags : array<string, 0> = ["v1.0.0", "v1.1.0"]
+    var fields : array<string, 0> = ["int32", "int64"]
+    var i : int32 = 0
+    while i < 2 {
+        pkgkit.write_package(core, "core", tags[i].substring(1, tags[i].len()), "export struct R {{ a : " + fields[i] + " }}\n\nexport fn make() -> struct R {{\n    return {{ a: 1 }}\n}}", "[\"kqs\"]", "license = \"MIT\"\n")
+        _ = pkgkit.git(core, ["add", "."])
+        _ = pkgkit.git(core, ["commit", "--quiet", "-m", tags[i]])
+        _ = pkgkit.git(core, ["tag", tags[i]])
+        i = i + 1
+    }
+    var r : pkgkit.Run = nx(["publish", "-C", core, "--repo", pkgkit.file_url(core), "--tag", "v1.0.0", "--push", "--index", index], home, none)
+    test.assert_true(r.code == 0, r.both())
+    // greet 0.1.0, depending on core 1.0, published with its .kqp built against core 1.0.0.
+    var greet : string = base + "/greet"
+    pkgkit.write_package(greet, "greet", "0.1.0", "import core\n\nexport fn level() -> int32 {{\n    return cast<int32>(core.make().a)\n}}", "[\"kqs\"]", "license = \"MIT\"\n\n[dependencies]\ncore = \"1.0\"\n")
+    io.file.write_file(greet + "/.gitignore", "/target/\n/.koloq/\n")
+    _ = pkgkit.git(greet, ["init", "--quiet", "-b", "main"])
+    _ = pkgkit.git(greet, ["add", "."])
+    _ = pkgkit.git(greet, ["commit", "--quiet", "-m", "v0.1.0"])
+    _ = pkgkit.git(greet, ["tag", "v0.1.0"])
+    r = nx(["publish", "-C", greet, "--repo", pkgkit.file_url(greet), "--tag", "v0.1.0", "--push", "--index", index], home, none)
+    test.assert_true(r.code == 0, r.both())
+    r = nx(["pack", "-C", greet, "--index", index], home, none)
+    test.assert_true(r.code == 0, r.both())
+    var archive : string = greet + "/target/pack/greet-0.1.0.kqp"
+    r = nx(["publish", "-C", greet, "--kqp", archive, "--url", archive, "--push", "--index", index], home, none)
+    test.assert_true(r.code == 0, r.both())
+    // Then core 1.1.0: an application now resolves it, and greet's .kqp no longer fits.
+    r = nx(["publish", "-C", core, "--repo", pkgkit.file_url(core), "--tag", "v1.1.0", "--push", "--index", index], home, none)
+    test.assert_true(r.code == 0, r.both())
+    pkgkit.app_using(base + "/app", "app", "greet = \"0.1\"\n", ["greet", "io"], "io.println(\"level {{greet.level()}}\")\n    return 0")
+    var run : pkgkit.Run = nx(["run", "-C", base + "/app", "--index", index], base + "/home-app", none)
+    test.assert_true(run.code == 0, run.both())
+    test.assert_eq<string>(run.out, "level 1\n")
+    test.assert_true(run.err.contains("note: greet 0.1.0: compiled against another API of core 1.1.0 (struct core.R changed): compiling its sources"), run.err)
+    test.assert_true(run.err.contains("Compiling greet 0.1.0"), run.err)
+    test.assert_false(run.err.contains("Prebuilt greet"), run.err)
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_a_nxp_against_another_api_compiles_its_sources", test_a_nxp_against_another_api_compiles_its_sources)
+    runner.add("test_a_yanked_version", test_a_yanked_version)
+    runner.add("test_what_publish_refuses", test_what_publish_refuses)
+    runner.add("test_publish_opens_a_pull_request", test_publish_opens_a_pull_request)
+    runner.add("test_index_check", test_index_check)
+    runner.add("test_index_layout", test_index_layout)
+    runner.add("test_index_check_verify_build_takes_the_version_s_sources", test_index_check_verify_build_takes_the_version_s_sources)
+    runner.add("test_index_check_builds_each_new_version", test_index_check_builds_each_new_version)
+    runner.add("test_index_check_in_two_passes", test_index_check_in_two_passes)
+    var status : int32 = runner.run_and_report()
+    for var p in STARTED {
+        p.stop()
+    }
+    os.exit(status)
+}

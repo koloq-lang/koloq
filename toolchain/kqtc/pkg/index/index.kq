@@ -1,0 +1,1030 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+A git-hosted package index: one `<name>.toml` per package,
+an array of `[[versions]]` (`version`, `source` -- the `git+<url>?tag=...` of a lock --,
+`resolved`, `checksum`, and the built packages of that version, `[[versions.kqp]]`:
+`url`, `checksum`, `profile`, `abi`, spec 5.4). A registry dependency (`name = "1.2"`) resolves to the highest
+published version that satisfies it, checksum-verified against the entry on first fetch.
+
+The index is kept as a working-tree clone_dir, `<home>/index/<host>/<path>/`, aligned by
+force on the remote's default branch: it is reference data, never modified there.
+@since 1.0
+#/
+module kqtc.pkg.index
+
+import root
+import kqtc.names
+import stdext
+import fs
+import fs.temp
+import io.file
+import semver
+import encoding.toml
+import kqtc.pkg.checksum
+import kqtc.pkg.errors
+import kqtc.pkg.github
+import os
+import kqtc.pkg.manifest
+import kqtc.pkg.pyrepr
+import kqtc.pkg.source
+import kqtc.pkg.store
+import kqtc.pkg.util
+import kqtc.pkg.versions
+import kqtc.abi
+
+/#
+One published version: the shape of a lock entry, so it serves as the integrity hint of a
+first fetch.
+@since 1.0
+#/
+export class IndexEntry {
+    private var _version : semver.Version
+    private var _source : string
+    private var _resolved : string
+    private var _checksum : string
+
+    /# An entry. @param version The version. @param source Its lock source. @param resolved The commit. @param checksum Its checksum. #/
+    fn init(version : semver.Version, source : string, resolved : string, checksum : string) var {
+        self._version = version
+        self._source = source
+        self._resolved = resolved
+        self._checksum = checksum
+        self.nxps = []
+        self.yanked = false
+        self.mirror = ""
+    }
+
+    /# The version. @returns It. #/
+    fn version() -> semver.Version { return self._version }
+    /# Where it comes from, as a lock writes it. @returns `git+<url>?tag=...`. #/
+    fn source() -> string { return self._source }
+    /# The commit. @returns Its id. #/
+    fn resolved() -> string { return self._resolved }
+    /# The checksum. @returns `kqsum2:<hex>` (or `nxsum1:` for an old entry). #/
+    fn checksum() -> string { return self._checksum }
+    /# The built packages of the version (spec 5.4). #/
+    var nxps : array<IndexNxp, 0>
+    /# Withdrawn (spec 5.4 rule 3): new resolutions skip it, a lock that names it keeps it. #/
+    var yanked : bool
+    /# The URL of an archive of its sources, "" for none (spec 5.4 rule 1, 5.10 rule 5). #/
+    var mirror : string
+}
+
+/# What `<name>.toml`'s `[package]` says (spec 5.4 rule 1): who may publish, their keys. #/
+export class PackageMeta {
+    var owners : array<string, 0>
+    var signers : array<string, 0>
+    /# The manifest's description of the version last published (spec 5.4 rule 1), "" for none. #/
+    var description : string
+
+    fn init() var {
+        self.owners = []
+        self.signers = []
+        self.description = ""
+    }
+}
+
+/# What an index's `index.toml` says (spec 5.4 rule 6). #/
+export class IndexMeta {
+    /# Its name; "" when it has no `index.toml`. #/
+    var name : string
+    /# `publish` and `index check` refuse a built package without a valid signature. #/
+    var require_signature : bool
+
+    fn init() var {
+        self.name = ""
+        self.require_signature = false
+    }
+
+    /# The official index (spec 5.10). @returns The flag. #/
+    fn official() -> bool {
+        return self.name == kqtc.pkg.manifest.DEFAULT_INDEX
+    }
+}
+
+/# The `index.toml` of a clone of an index (spec 5.4 rule 6). @param clone_dir The clone. @returns What it says. #/
+export fn read_meta(clone_dir : string) -> IndexMeta {
+    var out : IndexMeta = IndexMeta()
+    var file : string = kqtc.pkg.util.join(clone_dir, "index.toml")
+    if not fs.is_file(file) {
+        return out
+    }
+    var data : encoding.toml.TomlValue = encoding.toml.toml_table()
+    var valid : bool = true
+    try {
+        data = encoding.toml.parse(io.file.read_file(file))
+    } catch (e : encoding.toml.TomlException) {
+        valid = false
+    }
+    if not valid {
+        kqtc.pkg.errors.resolve_error("index.toml: the text is not TOML", file)
+    }
+    for var k in data.keys() {
+        if k == "format" {
+            if not data[k].is_int() or data[k].as_int() != 1 {
+                kqtc.pkg.errors.resolve_error("index.toml: format = 1 expected", file)
+            }
+        } else if k == "name" {
+            if not data[k].is_string() {
+                kqtc.pkg.errors.resolve_error("index.toml: name must be a string", file)
+            }
+            out.name = data[k].as_string()
+        } else if k == "require-signature" {
+            if not data[k].is_bool() {
+                kqtc.pkg.errors.resolve_error("index.toml: require-signature must be true or false", file)
+            }
+            out.require_signature = data[k].as_bool()
+        } else {
+            kqtc.pkg.errors.resolve_error("index.toml: unknown key '{k}' (expected format, name, require-signature)", file)
+        }
+    }
+    return out
+}
+
+/# The `[package]` table of an entry file (spec 5.4 rule 1). @param name The package. @param entry_path Its file. @returns What it says. #/
+export fn read_package_meta(name : string, entry_path : string) -> PackageMeta {
+    var out : PackageMeta = PackageMeta()
+    if not fs.is_file(entry_path) {
+        return out
+    }
+    var data : encoding.toml.TomlValue = encoding.toml.parse(io.file.read_bytes(entry_path).from_utf8())
+    if not data.has("package") {
+        return out
+    }
+    var p : encoding.toml.TomlValue = data["package"]
+    if p.has("description") and p["description"].is_string() {
+        out.description = p["description"].as_string()
+    }
+    for var key in ["owners", "signers"] {
+        if p.has(key) {
+            var list : encoding.toml.TomlValue = p[key]
+            var i : int32 = 0
+            while list.is_array() and i < list.len() {
+                if key == "owners" {
+                    out.owners.append(list[i].as_string())
+                } else {
+                    out.signers.append(list[i].as_string())
+                }
+                i = i + 1
+            }
+        }
+    }
+    return out
+}
+
+/# A built package of a published version (spec 5.4): `[[versions.kqp]]`. @since 1.0 #/
+export class IndexNxp {
+    /# Where it is hosted: the first of `urls`, the original. #/
+    var url : string
+    /# Where it is hosted, the original first and then its mirrors (spec 5.4 rule 1). #/
+    var urls : array<string, 0>
+    /# `sha256:<hex>` of the archive. #/
+    var checksum : string
+    /# The profile it was built with. #/
+    var profile : string
+    /# Its ABI identity. #/
+    var abi : string
+    /# The key that signed it, `ed25519:<hex>`, "" when not signed. #/
+    var signer : string
+    /# Its programs (its `kqp.toml`'s; empty: a library), when the table says (spec 5.4 rule 1). #/
+    var programs : array<string, 0>
+    /# Whether the table has `programs` (a table published before does not). #/
+    var has_programs : bool
+
+    /# A table. @param url Where. @param checksum Its checksum. @param profile Its profile. @param abi Its ABI identity. #/
+    fn init(url : string, checksum : string, profile : string, abi : string) var {
+        self.url = url
+        self.urls = [url]
+        self.checksum = checksum
+        self.profile = profile
+        self.abi = abi
+        self.signer = ""
+        self.programs = []
+        self.has_programs = false
+    }
+}
+
+/#
+The signer a version's built packages announce (spec 9.7 rule 4): the one of its
+`[[versions.kqp]]`, "" when none is signed or they name different keys.
+@param entry  The version.
+@returns      `ed25519:<hex>`, or "".
+#/
+export fn signer_of(entry : IndexEntry) -> string {
+    var found : string = ""
+    for var n in entry.nxps {
+        if n.signer.len() > 0 {
+            if found.len() > 0 and found != n.signer {
+                return ""
+            }
+            found = n.signer
+        }
+    }
+    return found
+}
+
+/#
+The built package a build takes for a version (spec 9.5 rule 2, 9.6 rule 2): one `abi` runs
+(`kqtc.abi.accepts`), of
+`profile` when the version lists one, else of `release`.
+@param entry    The version.
+@param profile  The build's profile.
+@param abi      The toolchain's ABI identity.
+@returns        It, in an array of one; empty for none.
+#/
+export fn fitting_nxp(entry : IndexEntry, profile : string, abi : string) -> array<IndexNxp, 0> {
+    var out : array<IndexNxp, 0> = []
+    for var wanted in [profile, "release"] {
+        for var n in entry.nxps {
+            if out.len() == 0 and kqtc.abi.accepts(abi, n.abi) and n.profile == wanted {
+                out.append(n)
+            }
+        }
+    }
+    return out
+}
+
+/# A registry dependency resolved: its git source and the entry it comes from. @since 1.0 #/
+export class Resolved {
+    private var _source : kqtc.pkg.source.Source
+    private var _entry : IndexEntry
+
+    /# A result. @param source The source. @param entry The entry. #/
+    fn init(source : kqtc.pkg.source.Source, entry : IndexEntry) var {
+        self._source = source
+        self._entry = entry
+    }
+
+    /# The source to fetch. @returns It. #/
+    fn source() -> kqtc.pkg.source.Source { return self._source }
+    /# The entry; its checksum is the one to verify. @returns It. #/
+    fn entry() -> IndexEntry { return self._entry }
+}
+
+/#
+Where the clone of an index is: `<home>/index/<host>/<path>`.
+@param store      The store.
+@param index_url  The index.
+@returns          The directory.
+#/
+export fn index_clone_path(store : kqtc.pkg.store.Store, index_url : string) -> string {
+    var hp : array<string> = kqtc.pkg.source.parse_git_url(index_url)
+    return kqtc.pkg.util.join(kqtc.pkg.util.join(store.index_dir(), hp[0]), hp[1])
+}
+
+/#
+Clones the index the first time, aligns it on the remote after (not offline).
+@param store      The store.
+@param index_url  The index.
+@param offline    No network.
+@returns          The clone.
+@throws SourceException  If offline with no clone, or git fails.
+#/
+export fn sync_index(store : kqtc.pkg.store.Store, index_url : string, offline : bool) -> string {
+    var clone_dir : string = index_clone_path(store, index_url)
+    if fs.is_dir(clone_dir) {
+        if not offline {
+            // Aligned by force: a pull --ff-only stopped every resolution of the machine
+            // once a local commit and someone else's push had diverged.
+            _ = kqtc.pkg.source.run_git(["-C", clone_dir, "fetch", "--quiet", "--prune", "origin"], kqtc.pkg.source.NETWORK_TIMEOUT, true)
+            _ = _align_on_remote_default(clone_dir, index_url)
+        }
+        return clone_dir
+    }
+    if offline {
+        kqtc.pkg.errors.source_error("--offline and no cached index clone of {index_url}", "")
+    }
+    fs.mkdir_all(kqtc.pkg.util.dirname(clone_dir))
+    _ = kqtc.pkg.source.run_git(["clone", "--quiet", "--no-checkout", index_url, clone_dir], kqtc.pkg.source.NETWORK_TIMEOUT, true)
+    _ = _align_on_remote_default(clone_dir, index_url)
+    return clone_dir
+}
+
+/# The working tree put on the remote's default branch, by force; that branch. #/
+fn _align_on_remote_default(clone_dir : string, index_url : string) -> string {
+    var branch : string = _remote_default_branch(clone_dir, index_url)
+    _ = kqtc.pkg.source.run_git(["-C", clone_dir, "checkout", "--quiet", "--force", "-B", branch, "origin/" + branch], kqtc.pkg.source.LOCAL_TIMEOUT, true)
+    return branch
+}
+
+/# `origin/HEAD`'s branch, or `main`, or `master`: the first the remote has. #/
+fn _remote_default_branch(clone_dir : string, index_url : string) -> string {
+    var head : kqtc.pkg.source.GitResult = kqtc.pkg.source.run_git(["-C", clone_dir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], kqtc.pkg.source.LOCAL_TIMEOUT, false)
+    var candidates : array<string> = []
+    if head.code() == 0 {
+        var b : string = head.stdout().trim()
+        if b.starts_with("refs/remotes/origin/") {
+            b = b.substring(20, b.len())
+        }
+        candidates.append(b)
+    }
+    candidates.append("main")
+    candidates.append("master")
+    for var branch in candidates {
+        var found : kqtc.pkg.source.GitResult = kqtc.pkg.source.run_git(["-C", clone_dir, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/" + branch], kqtc.pkg.source.LOCAL_TIMEOUT, false)
+        if found.code() == 0 {
+            return branch
+        }
+    }
+    kqtc.pkg.errors.source_error("package index {index_url} has no default branch (no origin/HEAD, main or master) — is it an index repository with at least one commit?", "")
+    return ""
+}
+
+/# The official index's git address: cloned, and written to by `publish` (spec 5.4 rule 2, 5.10 rule 1). #/
+export const OFFICIAL_INDEX_GIT : string = "https://github.com/koloq-lang/index.git"
+
+/# The official index's address over HTTPS, which `kqapp` reads (`kqapp` spec 4.2 rule 6). #/
+export const OFFICIAL_INDEX_HTTP : string = "https://index.koloq.org/"
+
+/#
+Whether the official index is the last default (spec 5.4 rule 2): not until it opens,
+when the language's sources are public (5.10 rule 1). Until then a dependency on the
+index without one, and `kqapp` without `--index`, are errors.
+#/
+export const OFFICIAL_INDEX_OPEN : bool = false
+
+/#
+Where a package's file is in an index (spec 5.4 rule 8), as crates.io lays out its
+index: `1/a.toml`, `2/ab.toml`, `3/a/abc.toml`, `zl/og/zlog.toml`; the name in lower case.
+@param name  The package.
+@returns     Its path, relative to the index's root, with `/`.
+#/
+export fn package_path(name : string) -> string {
+    var n : string = name.lower()
+    if n.len() <= 2 {
+        return "{n.len()}/{n}.toml"
+    }
+    if n.len() == 3 {
+        return "3/{n.substring(0, 1)}/{n}.toml"
+    }
+    return "{n.substring(0, 2)}/{n.substring(2, 4)}/{n}.toml"
+}
+
+/# The file of `name` in the index at `dir` (rule 8). @param dir The index. @param name The package. @returns It. #/
+export fn package_file(dir : string, name : string) -> string {
+    return kqtc.pkg.util.join(dir, package_path(name))
+}
+
+/#
+Every `.toml` file of an index but `index.toml`, wherever it is: path (relative, with
+`/`), then the package it names, … sorted by path. `.git` and dot directories are skipped.
+@param dir  The index.
+@returns    Path, name, path, name…
+#/
+export fn package_files(dir : string) -> array<string> {
+    var out : array<string> = []
+    _walk_toml(dir, "", out)
+    return out
+}
+
+fn _walk_toml(dir : string, prefix : string, var out : array<string>) {
+    for var f in kqtc.pkg.util.sorted_strings(fs.list_dir(dir)) {
+        if f.starts_with(".") {
+            continue
+        }
+        var full : string = kqtc.pkg.util.join(dir, f)
+        var rel : string = prefix + f
+        if fs.is_dir(full) {
+            _walk_toml(full, rel + "/", out)
+        } else if f.ends_with(".toml") and rel != "index.toml" {
+            out.append(rel)
+            out.append(f.substring(0, f.len() - 5))
+        }
+    }
+}
+
+/#
+The packages of an index laid out as rule 8 says, sorted (byte order): those whose file
+is at its path.
+@param dir  The index.
+@returns    Their names.
+#/
+export fn package_names(dir : string) -> array<string> {
+    var names : array<string> = []
+    var files : array<string> = package_files(dir)
+    var k : int32 = 0
+    while k + 1 < files.len() {
+        if files[k] == package_path(files[k + 1]) {
+            names.append(files[k + 1])
+        }
+        k = k + 2
+    }
+    return kqtc.pkg.util.sorted_strings(names)
+}
+
+/# The text of an index's `names` (rule 9): one name a line, sorted, a final line ending. @param names The packages. @returns It. #/
+export fn names_text(names : array<string>) -> string {
+    var sorted : array<string> = kqtc.pkg.util.sorted_strings(names)
+    if sorted.len() == 0 {
+        return ""
+    }
+    return sorted.join("\n") + "\n"
+}
+
+/# Adds `name` to the `names` of the index at `dir`, when it is not there. @returns Whether it was added. #/
+fn _add_name(dir : string, name : string) -> bool {
+    var file : string = kqtc.pkg.util.join(dir, "names")
+    var names : array<string> = []
+    if fs.is_file(file) {
+        for var line in io.file.read_file(file).split("\n") {
+            if line.trim().len() > 0 {
+                names.append(line.trim())
+            }
+        }
+    }
+    if names.contains(name) {
+        return false
+    }
+    names.append(name)
+    io.file.write_file(file, names_text(names))
+    return true
+}
+
+/#
+Every published version of `name`: empty if the index has no file for it (never
+published).
+@param store      The store.
+@param index_url  The index.
+@param name       The package.
+@param offline    No network.
+@returns          Its entries, in the order of the file.
+@throws ResolveException  If its file is malformed.
+@throws SourceException   As `sync_index`.
+#/
+export fn lookup(store : kqtc.pkg.store.Store, index_url : string, name : string, offline : bool) -> array<IndexEntry> {
+    var clone_dir : string = sync_index(store, index_url, offline)
+    return read_entries(name, package_file(clone_dir, name))
+}
+
+/#
+The entries of an index file.
+@param name        The package.
+@param entry_path  Its file.
+@returns           Its entries, empty if there is no such file.
+@throws ResolveException  If it is malformed (the detail of a TOML syntax error is this
+                          reader's own).
+#/
+export fn read_entries(name : string, entry_path : string) -> array<IndexEntry> {
+    var out : array<IndexEntry> = []
+    if not fs.is_file(entry_path) {
+        return out
+    }
+    var data : encoding.toml.TomlValue = encoding.toml.toml_table()
+    var valid : bool = true
+    try {
+        data = encoding.toml.parse(io.file.read_bytes(entry_path).from_utf8())
+    } catch (e : encoding.toml.TomlException) {
+        valid = false
+    }
+    if not valid {
+        kqtc.pkg.errors.resolve_error("{name}: malformed index entry: the text is not TOML", entry_path)
+    }
+    if not data.has("versions") {
+        return out
+    }
+    var versions : encoding.toml.TomlValue = data["versions"]
+    if not versions.is_array() {
+        kqtc.pkg.errors.resolve_error("{name}: index entry's [[versions]] must be an array of tables", entry_path)
+    }
+    var i : int32 = 0
+    while i < versions.len() {
+        var raw : encoding.toml.TomlValue = versions[i]
+        if not raw.is_table() {
+            kqtc.pkg.errors.resolve_error("{name}: each [[versions]] entry must be a table", entry_path)
+        }
+        out.append(_parse_entry(name, raw, entry_path))
+        i = i + 1
+    }
+    return out
+}
+
+fn _get_str(name : string, raw : encoding.toml.TomlValue, key : string, entry_path : string) -> string {
+    if not raw.has(key) or not raw[key].is_string() {
+        kqtc.pkg.errors.resolve_error("{name}: [[versions]] entry missing a string {kqtc.pkg.pyrepr.repr(key)}", entry_path)
+    }
+    return raw[key].as_string()
+}
+
+fn _parse_entry(name : string, raw : encoding.toml.TomlValue, entry_path : string) -> IndexEntry {
+    var text : string = _get_str(name, raw, "version", entry_path)
+    var problem : string = ""
+    var version : semver.Version = semver.Version.create(0, 0, 0)
+    try {
+        version = semver.parse(text)
+    } catch (e : semver.SemVerException) {
+        problem = e.message
+    }
+    if problem.len() > 0 {
+        kqtc.pkg.errors.resolve_error("{name}: invalid version in index: {problem}", entry_path)
+    }
+    // Read one after the other: a missing field is the first one
+    // named (the arguments of a call are evaluated from the last).
+    var source : string = _get_str(name, raw, "source", entry_path)
+    var resolved : string = _get_str(name, raw, "resolved", entry_path)
+    var checksum : string = (_get_str(name, raw, "checksum", entry_path))
+    var entry : IndexEntry = IndexEntry(version, source, resolved, checksum)
+    if raw.has("yanked") {
+        if not raw["yanked"].is_bool() {
+            kqtc.pkg.errors.resolve_error("{name}: [[versions]] 'yanked' must be true or false", entry_path)
+        }
+        entry.yanked = raw["yanked"].as_bool()
+    }
+    if raw.has("mirror") {
+        entry.mirror = _get_str(name, raw, "mirror", entry_path)
+    }
+    if raw.has("kqp") {
+        var list : encoding.toml.TomlValue = raw["kqp"]
+        if not list.is_array() {
+            kqtc.pkg.errors.resolve_error("{name}: [[versions.kqp]] must be an array of tables", entry_path)
+        }
+        var i : int32 = 0
+        while i < list.len() {
+            var t : encoding.toml.TomlValue = list[i]
+            var values : array<string, 0> = []
+            // `urls`, a list (2026-11-04); an index written before has one `url`.
+            var urls : array<string, 0> = []
+            if t.is_table() and t.has("urls") and t["urls"].is_array() {
+                var u : int32 = 0
+                while u < t["urls"].len() {
+                    if not t["urls"][u].is_string() {
+                        kqtc.pkg.errors.resolve_error("{name}: [[versions.kqp]] urls must be strings", entry_path)
+                    }
+                    urls.append(t["urls"][u].as_string())
+                    u = u + 1
+                }
+                if urls.len() == 0 {
+                    kqtc.pkg.errors.resolve_error("{name}: [[versions.kqp]] urls is empty", entry_path)
+                }
+                values.append(urls[0])
+            } else if t.is_table() and t.has("url") and t["url"].is_string() {
+                urls.append(t["url"].as_string())
+                values.append(urls[0])
+            } else {
+                kqtc.pkg.errors.resolve_error("{name}: [[versions.kqp]] entry missing its 'urls'", entry_path)
+            }
+            for var key in ["checksum", "profile", "abi"] {
+                if not t.is_table() or not t.has(key) or not t[key].is_string() {
+                    kqtc.pkg.errors.resolve_error("{name}: [[versions.kqp]] entry missing a string '{key}'", entry_path)
+                }
+                values.append(t[key].as_string())
+            }
+            var n : IndexNxp = IndexNxp(values[0], values[1], values[2], values[3])
+            n.urls = urls
+            if t.has("signer") and t["signer"].is_string() {
+                n.signer = t["signer"].as_string()
+            }
+            if t.has("programs") and t["programs"].is_array() {
+                n.has_programs = true
+                var list : encoding.toml.TomlValue = t["programs"]
+                var k : int32 = 0
+                while k < list.len() {
+                    n.programs.append(list[k].as_string())
+                    k = k + 1
+                }
+            }
+            entry.nxps.append(n)
+            i = i + 1
+        }
+    }
+    return entry
+}
+
+/#
+The highest published version of `dep` that satisfies its requirement (MVS: same major,
+at least the minimum), as a git source and its entry.
+@param store      The store.
+@param index_url  The index.
+@param dep        A registry dependency.
+@param offline    No network.
+@returns          The source and the entry.
+@throws ResolveException  If the requirement does not parse or nothing satisfies it.
+#/
+export fn resolve_registry_dependency(store : kqtc.pkg.store.Store, index_url : string, dep : kqtc.pkg.manifest.Dependency, offline : bool) -> Resolved {
+    var problem : string = ""
+    var requirement : kqtc.pkg.versions.Requirement = kqtc.pkg.versions.Requirement(semver.Version.create(0, 0, 0))
+    try {
+        requirement = kqtc.pkg.versions.Requirement.parse(dep.get("version"))
+    } catch (e : kqtc.pkg.errors.SemVerException) {
+        problem = e.detail()
+    }
+    if problem.len() > 0 {
+        kqtc.pkg.errors.resolve_error("{dep.name()}: {problem}", "")
+    }
+    var entries : array<IndexEntry> = lookup(store, index_url, dep.name(), offline)
+    var best : IndexEntry = IndexEntry(semver.Version.create(0, 0, 0), "", "", "")
+    var found : bool = false
+    for var e in entries {
+        // A withdrawn version is not chosen again (spec 5.4 rule 3).
+        if requirement.matches(e.version()) and not e.yanked {
+            if not found or e.version().compare(best.version()) == root.Ordering.GREATER {
+                best = e
+                found = true
+            }
+        }
+    }
+    if not found {
+        kqtc.pkg.errors.resolve_error("{dep.name()}: no published version in the index satisfies requirement {kqtc.pkg.pyrepr.repr(dep.get("version"))} ({entries.len()} version(s) published)", "")
+    }
+    var source : kqtc.pkg.source.Source = kqtc.pkg.source.from_lock_source(dep.name(), best.source(), dep.get("subdir"), dep.has("subdir"))
+    // Its copy of the sources, taken when the repository is gone (spec 5.4 rule 7).
+    source.set_mirror(best.mirror, best.resolved())
+    return Resolved(source, best)
+}
+
+/# A publication: the entry, and the clone left for review ("" when pushed). @since 1.0 #/
+export class Published {
+    private var _entry : IndexEntry
+    private var _kept : string
+
+    /# A publication. @param entry The entry. @param kept The clone, "" if none. #/
+    fn init(entry : IndexEntry, kept : string) var {
+        self._entry = entry
+        self._kept = kept
+    }
+
+    /# The entry published. @returns It. #/
+    fn entry() -> IndexEntry { return self._entry }
+    /# The clone of the index holding the commit, left for `git push`. @returns It, "" when pushed. #/
+    fn kept_clone() -> string { return self._kept }
+}
+
+/#
+`koloq publish`: fetches `git_url` at `tag` as a dependent would, checks its `koloq.toml`
+declares `name` and the tag's version, and appends the version to the index -- in a fresh
+clone_dir, never in the one the resolver reads.
+@param store       The store.
+@param index_url   The index.
+@param name        The package.
+@param git_url     Its repository.
+@param tag         The release tag.
+@param push        Push the commit (and drop the clone).
+@param subdir      The package's sub-directory.
+@param has_subdir  It is given.
+@param work_dir    Where to clone the index, "" for a directory of `tmp/`.
+@returns           The entry and the clone kept ("" when pushed).
+@throws ResolveException  If the package does not match, the version is published already,
+                          or `work_dir` exists.
+@throws SourceException   If git fails.
+#/
+export fn publish_entry(store : kqtc.pkg.store.Store, index_url : string, name : string, git_url : string, tag : string, push : bool, subdir : string, has_subdir : bool, work_dir : string) -> Published {
+    var source : kqtc.pkg.source.Source = kqtc.pkg.source.git_source(name, git_url, "tag", tag, subdir, has_subdir)
+    var materialized : kqtc.pkg.source.MaterializedSource = source.materialize(store, false, "")
+    var manifest_path : string = kqtc.pkg.util.join(materialized.path(), kqtc.names.manifest())
+    if not fs.is_file(manifest_path) {
+        kqtc.pkg.errors.resolve_error("{name}: no koloq.toml at {git_url}@{tag}", "")
+    }
+    var manifest : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(manifest_path)
+    if manifest.name() != name {
+        kqtc.pkg.errors.resolve_error("{git_url}@{tag}: koloq.toml declares [package].name = {kqtc.pkg.pyrepr.repr(manifest.name())}, not {kqtc.pkg.pyrepr.repr(name)}", "")
+    }
+    if manifest.version().compare(materialized.version()) != root.Ordering.EQUAL {
+        // An entry is immutable: it would freeze the contradiction for ever.
+        kqtc.pkg.errors.resolve_error("{git_url}@{tag}: tag declares version {materialized.version().to_string()}, but its koloq.toml declares version = \"{manifest.version().to_string()}\" — bump [package].version, re-tag, then publish", "")
+    }
+    var entry : IndexEntry = IndexEntry(materialized.version(), source.lock_source(), materialized.resolved(), materialized.checksum())
+    var dir : string = work_dir
+    if dir.len() == 0 {
+        fs.mkdir_all(store.tmp_dir())
+        dir = fs.temp.create_dir_path(".publish-", "", store.tmp_dir())
+        fs.remove_dir(dir, false)
+    } else if fs.exists(dir) {
+        kqtc.pkg.errors.resolve_error("publish: {dir} already exists — pick another --out directory", "")
+    }
+    _ = kqtc.pkg.source.run_git(["clone", "--quiet", "--no-checkout", index_url, dir], kqtc.pkg.source.NETWORK_TIMEOUT, true)
+    var failure : string = ""
+    var failure_path : string = ""
+    var failure_kind : int32 = 0
+    try {
+        _publish_in(dir, index_url, name, entry, push, manifest)
+    } catch (e : kqtc.pkg.errors.ResolveException) {
+        failure = e.detail()
+        failure_path = e.path()
+        failure_kind = 1
+    } catch (e : kqtc.pkg.errors.SourceException) {
+        failure = e.detail()
+        failure_path = e.path()
+        failure_kind = 2
+    }
+    if failure_kind != 0 {
+        fs.remove_dir(dir, true)
+        if failure_kind == 1 {
+            kqtc.pkg.errors.resolve_error(failure, failure_path)
+        }
+        kqtc.pkg.errors.source_error(failure, failure_path)
+    }
+    if push {
+        fs.remove_dir(dir, true)
+        return Published(entry, "")
+    }
+    return Published(entry, dir)
+}
+
+fn _publish_in(dir : string, index_url : string, name : string, entry : IndexEntry, push : bool, manifest : kqtc.pkg.manifest.Manifest) {
+    var branch : string = _align_on_remote_default(dir, index_url)
+    // A package of the official index depends on it only (spec 5.6 rule 3).
+    if read_meta(dir).official() {
+        for var d in manifest.dependencies() {
+            if d.has("index") {
+                kqtc.pkg.errors.resolve_error("{name} {entry.version().to_string()} depends on '{d.name()}' from index '{d.get("index")}': a package of the official index depends on it only", "")
+            }
+        }
+    }
+    // A package of the official index declares its licence (spec 5.10 rule 2).
+    if read_meta(dir).official() and manifest.license().len() == 0 {
+        kqtc.pkg.errors.resolve_error("{name} {entry.version().to_string()}: no license: a package of the official index declares one", "")
+    }
+    var entry_path : string = package_file(dir, name)
+    for var e in read_entries(name, entry_path) {
+        if e.version().compare(entry.version()) == root.Ordering.EQUAL {
+            kqtc.pkg.errors.resolve_error("{name} {entry.version().to_string()}: already published to the index", "")
+        }
+    }
+    var block : string = "[[versions]]\nversion  = \"" + entry.version().to_string() + "\"\nsource   = \"" + entry.source() + "\"\nresolved = \"" + entry.resolved() + "\"\nchecksum = \"" + entry.checksum() + "\"\n"
+    var text : string = ""
+    if fs.is_file(entry_path) {
+        text = io.file.read_bytes(entry_path).from_utf8()
+        if text.len() > 0 {
+            text = text + "\n"
+        }
+    }
+    fs.mkdir_all(kqtc.pkg.util.dirname(entry_path))
+    // What a search reads (spec 5.4 rule 1): the manifest's description, this version's.
+    io.file.write_file(entry_path, _with_description(text + block, manifest.description()))
+    _ = kqtc.pkg.source.run_git(["-C", dir, "add", package_path(name)], kqtc.pkg.source.LOCAL_TIMEOUT, true)
+    // A new package's name goes into `names` in the same commit (spec 5.4 rule 9).
+    if _add_name(dir, name) {
+        _ = kqtc.pkg.source.run_git(["-C", dir, "add", "names"], kqtc.pkg.source.LOCAL_TIMEOUT, true)
+    }
+    _ = kqtc.pkg.source.run_git(["-C", dir, "commit", "--quiet", "-m", "publish " + name + " " + entry.version().to_string()], kqtc.pkg.source.LOCAL_TIMEOUT, true)
+    if push {
+        _ = kqtc.pkg.source.run_git(["-C", dir, "push", "--quiet", "origin", "HEAD:refs/heads/" + branch], kqtc.pkg.source.NETWORK_TIMEOUT, true)
+    }
+}
+
+/#
+Adds a built package to a published version (spec 6.16, *A built package*): a
+`[[versions.kqp]]` table at the end of that version's, in a clone of the index; committed
+as `publish <name> <version> kqp <profile> <abi>`, pushed with `push`.
+@param store      The store.
+@param index_url  The index.
+@param name       The package.
+@param version    The version.
+@param checksum   Its sources' `kqsum2`, which the version must record.
+@param kqp        The table.
+@param push       Push the commit.
+@param work_dir   Where to keep the clone without `push` ("" for a temporary one).
+@returns          The clone kept, "" when pushed.
+#/
+export fn publish_nxp(store : kqtc.pkg.store.Store, index_url : string, name : string, version : semver.Version, checksum : string, kqp : IndexNxp, push : bool, work_dir : string) -> string {
+    var dir : string = work_dir
+    if dir.len() == 0 {
+        fs.mkdir_all(store.tmp_dir())
+        dir = fs.temp.create_dir_path(".publish-", "", store.tmp_dir())
+        fs.remove_dir(dir, false)
+    } else if fs.exists(dir) {
+        kqtc.pkg.errors.resolve_error("publish: {dir} already exists — pick another --out directory", "")
+    }
+    _ = kqtc.pkg.source.run_git(["clone", "--quiet", "--no-checkout", index_url, dir], kqtc.pkg.source.NETWORK_TIMEOUT, true)
+    var branch : string = _align_on_remote_default(dir, index_url)
+    var entry_path : string = package_file(dir, name)
+    var failure : string = ""
+    var meta : IndexMeta = read_meta(dir)
+    var signers : array<string, 0> = read_package_meta(name, entry_path).signers
+    try {
+        check_nxp(read_entries(name, entry_path), name, version, checksum, kqp.profile, kqp.abi)
+        // What the index requires of a built package (spec 5.4 rule 6, 5.10 rule 2).
+        if (meta.require_signature or meta.official()) and kqp.signer.len() == 0 {
+            kqtc.pkg.errors.resolve_error("{name} {version.to_string()}: index {meta.name} requires a signed .kqp (pack --sign)", "")
+        }
+        if meta.official() and signers.len() > 0 and not signers.contains(kqp.signer) {
+            kqtc.pkg.errors.resolve_error("{name} {version.to_string()}: signed by {kqp.signer}, which is not one of {name}'s signers in the official index", "")
+        }
+    } catch (e : kqtc.pkg.errors.ResolveException) {
+        failure = e.detail()
+    }
+    if failure.len() > 0 {
+        fs.remove_dir(dir, true)
+        kqtc.pkg.errors.resolve_error(failure, "")
+    }
+    var quoted : array<string, 0> = []
+    for var u in kqp.urls {
+        quoted.append("\"" + u + "\"")
+    }
+    var block : string = "[[versions.kqp]]\nurls     = [" + quoted.join(", ") + "]\nchecksum = \"" + kqp.checksum + "\"\nprofile  = \"" + kqp.profile + "\"\nabi      = \"" + kqp.abi + "\"\n"
+    if kqp.signer.len() > 0 {
+        block = block + "signer   = \"" + kqp.signer + "\"\n"
+    }
+    // Its programs, for a search (spec 5.4 rule 1): empty for a library.
+    var programs : array<string, 0> = []
+    for var prog in kqp.programs {
+        programs.append(_toml_string(prog))
+    }
+    block = block + "programs = [" + programs.join(", ") + "]\n"
+    var updated : string = _insert_in_version(io.file.read_bytes(entry_path).from_utf8(), version.to_string(), block)
+    // The first built package of a package of the official index adds its key (spec 5.10 rule 3).
+    if meta.official() and signers.len() == 0 {
+        updated = _with_signer(updated, kqp.signer)
+    }
+    io.file.write_file(entry_path, updated)
+    _ = kqtc.pkg.source.run_git(["-C", dir, "add", package_path(name)], kqtc.pkg.source.LOCAL_TIMEOUT, true)
+    _ = kqtc.pkg.source.run_git(["-C", dir, "commit", "--quiet", "-m", "publish {name} {version.to_string()} kqp {kqp.profile} {kqp.abi}"], kqtc.pkg.source.LOCAL_TIMEOUT, true)
+    if push {
+        _ = kqtc.pkg.source.run_git(["-C", dir, "push", "--quiet", "origin", "HEAD:refs/heads/" + branch], kqtc.pkg.source.NETWORK_TIMEOUT, true)
+        fs.remove_dir(dir, true)
+        return ""
+    }
+    return dir
+}
+
+/# `text` as a TOML basic string, quoted. #/
+fn _toml_string(text : string) -> string {
+    return "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t") + "\""
+}
+
+/#
+`text` (an entry file) whose `[package]` table has `description` (spec 5.4 rule 1): its
+line replaced, added, or removed when `description` is ""; the table made when there is
+none and there is a description.
+#/
+fn _with_description(text : string, description : string) -> string {
+    var line : string = "description = " + _toml_string(description)
+    var lines : array<string, 0> = text.split("\n")
+    var out : array<string, 0> = []
+    var in_package : bool = false
+    var found : bool = false
+    for var l in lines {
+        var t : string = l.trim()
+        if t.starts_with("[") {
+            in_package = t == "[package]"
+            out.append(l)
+            if in_package {
+                found = true
+                if description.len() > 0 {
+                    out.append(line)
+                }
+            }
+            continue
+        }
+        if in_package and (t.starts_with("description ") or t.starts_with("description=")) {
+            continue
+        }
+        out.append(l)
+    }
+    if found or description.len() == 0 {
+        return out.join("\n")
+    }
+    return "[package]\n" + line + "\n\n" + text
+}
+
+/# `text` (an entry file) whose `[package]` table lists `signer` in `signers`: the table made when there is none. #/
+fn _with_signer(text : string, signer : string) -> string {
+    var line : string = "signers = [\"" + signer + "\"]"
+    var lines : array<string, 0> = text.split("\n")
+    var i : int32 = 0
+    while i < lines.len() {
+        if lines[i].trim() == "[package]" {
+            var out : array<string, 0> = []
+            var k : int32 = 0
+            while k < lines.len() {
+                out.append(lines[k])
+                if k == i {
+                    out.append(line)
+                }
+                k = k + 1
+            }
+            return out.join("\n")
+        }
+        i = i + 1
+    }
+    return "[package]\n" + line + "\n\n" + text
+}
+
+/#
+`<owner>/<repo>` of an index on GitHub (spec 6.16, `--pull-request`): from a
+`https://github.com/<owner>/<repo>[.git]` or `git@github.com:<owner>/<repo>.git` URL; with
+`KOLOQ_GITHUB_API` set (a local stand-in of the API, for the tests), the last two
+components of any URL. "" when it is not on GitHub.
+#/
+export fn github_repository(index_url : string) -> string {
+    var u : string = index_url
+    if u.ends_with("/") {
+        u = u.substring(0, u.len() - 1)
+    }
+    if u.ends_with(".git") {
+        u = u.substring(0, u.len() - 4)
+    }
+    var rest : string = ""
+    if u.starts_with("https://github.com/") {
+        rest = u.substring(19, u.len())
+    } else if u.starts_with("git@github.com:") {
+        rest = u.substring(15, u.len())
+    } else if kqtc.names.env("GITHUB_API", "").len() > 0 {
+        var parts : array<string, 0> = u.replace("\\", "/").split("/")
+        if parts.len() >= 2 {
+            rest = parts[parts.len() - 2] + "/" + parts[parts.len() - 1]
+        }
+    }
+    if rest.split("/").len() != 2 {
+        return ""
+    }
+    return rest
+}
+
+/#
+Turns the commit `publish` prepared in `clone_dir` into a pull request to the index (spec
+6.16, `--pull-request`): a branch `publish/<what>` of the account's fork of the index (made
+when it has none), pushed, and the pull request opened.
+@param clone_dir  The clone holding the commit; removed at the end.
+@param index_url  The index.
+@param branch     The branch's name, `publish/<name>-<version>`.
+@param title      The pull request's title (the commit's message).
+@returns          The pull request's URL.
+#/
+export fn open_pull_request(clone_dir : string, index_url : string, branch : string, title : string) -> string {
+    var repository : string = github_repository(index_url)
+    if repository.len() == 0 {
+        fs.remove_dir(clone_dir, true)
+        kqtc.pkg.errors.resolve_error("--pull-request: {index_url} is not on GitHub: push to it (--push), or open the pull request by hand", "")
+    }
+    var parts : array<string, 0> = repository.split("/")
+    var base : string = _remote_default_branch(clone_dir, index_url)
+    var fork : kqtc.pkg.github.Fork = kqtc.pkg.github.fork(parts[0], parts[1])
+    _ = kqtc.pkg.source.run_git(["-C", clone_dir, "push", "--quiet", "--force", fork.clone_url, "HEAD:refs/heads/" + branch], kqtc.pkg.source.NETWORK_TIMEOUT, true)
+    var url : string = kqtc.pkg.github.open_pull(parts[0], parts[1], fork.owner + ":" + branch, base, title)
+    fs.remove_dir(clone_dir, true)
+    return url
+}
+
+/#
+A built package may be added to `version` (spec 6.16, *A built package*, rules 1 and 3):
+the version is published, from the sources the archive names, without a `.kqp` of that
+profile and ABI identity.
+@param entries   The package's versions.
+@param name      The package.
+@param version   The version.
+@param checksum  The `kqsum2` the archive was built from.
+@param profile   Its profile.
+@param abi       Its ABI identity.
+#/
+export fn check_nxp(entries : array<IndexEntry, 0>, name : string, version : semver.Version, checksum : string, profile : string, abi : string) {
+    for var e in entries {
+        if e.version().compare(version) == root.Ordering.EQUAL {
+            if e.checksum() != checksum {
+                kqtc.pkg.errors.resolve_error("{name} {version.to_string()}: the index records other sources ({e.checksum()}) than this .kqp was built from ({checksum})", "")
+            }
+            for var n in e.nxps {
+                if n.profile == profile and n.abi == abi {
+                    kqtc.pkg.errors.resolve_error("{name} {version.to_string()}: a .kqp of {profile} for {abi} is already published", "")
+                }
+                // The ABI is a dependency: one per version (spec 5.4 rule 1).
+                if n.abi != abi {
+                    kqtc.pkg.errors.resolve_error("{name} {version.to_string()}: built for {n.abi}; this .kqp is for {abi}: publish it as a new version", "")
+                }
+            }
+            return
+        }
+    }
+    kqtc.pkg.errors.resolve_error("{name} {version.to_string()}: not in the index — publish the version first", "")
+}
+
+/#
+`text` with `block` at the end of the `[[versions]]` table of `version` -- after its own
+`[[versions.kqp]]` tables, before the next `[[versions]]`: TOML attaches a
+`[[versions.kqp]]` to the last `[[versions]]` above it.
+#/
+fn _insert_in_version(text : string, version : string, block : string) -> string {
+    var lines : array<string, 0> = text.split("\n")
+    var start : int32 = -1
+    var end : int32 = lines.len()
+    var i : int32 = 0
+    while i < lines.len() {
+        if lines[i].trim() == "[[versions]]" {
+            if start >= 0 {
+                end = i
+                break
+            }
+            var j : int32 = i + 1
+            while j < lines.len() and not lines[j].trim().starts_with("[") {
+                if lines[j].replace(" ", "") == "version=\"" + version + "\"" {
+                    start = i
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    // The blank lines ending the version's table go after the block.
+    var cut : int32 = end
+    while cut > start + 1 and lines[cut - 1].trim().len() == 0 {
+        cut = cut - 1
+    }
+    var out : array<string, 0> = lines.slice(0, cut)
+    out.append("")
+    out.append(block.substring(0, block.len() - 1))
+    if end < lines.len() {
+        out.append("")
+        out.extend(lines.slice(end, lines.len()))
+    }
+    return out.join("\n") + "\n"
+}

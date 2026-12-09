@@ -1,0 +1,973 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The Koloq lexer: source text to tokens.
+
+Tokens:
+- identifiers (letters, digits and `_`, any script), and the keywords of
+  `kqtc.frontend.token.keyword_table()`, whose text is their spelling;
+- numbers: ASCII decimal digits, optionally `.digits` (a float); or `0x`,
+  `0o`, `0b` followed by digits of that base, converted to decimal;
+- strings `"..."` with the escapes `\n` `\r` `\t` `\\` `\'` `\"` `\0` `\a` `\b`
+  `\e` `\f` `\v`, `\xHH` (two hex digits, at most `\x7f`) and `\u<number>`
+  (the number read like a numeric literal: `\u8364`, `\u0x20ac`); inside a
+  formatted tag (`{...}`) the text is kept as written, quotes included, so
+  that `{m["k"]}` stays one string; `{{` is a literal brace;
+- characters `'x'`, with the same escapes; `''` is refused;
+- comments: `//` to the end of the line, the block comment opened by `/*`
+  and closed by `*/` (which may contain a doc-comment), and the doc-comment
+  opened by a slash and a hash and closed by a hash and a slash, and by
+  nothing else; each is a token holding its text;
+- operators and punctuation.
+
+Positions follow the character stream: a token starts at the line and column
+of its first character (both 1-based) and at its character offset. A lexer
+started with an origin (`line_offset`, `column_offset`) numbers the text as if
+it began there, for an expression taken out of a string literal.
+
+Every error is reported to the diagnostic bag and the lexer carries on after
+it, so that one bad character does not hide the rest of the file.
+
+@since 1.0
+#/
+module kqtc.frontend.lexer
+
+import unicode
+import bigint
+import text
+import kqtc.diag.span
+import kqtc.diag.diagnostic
+import kqtc.frontend.token
+import kqtc.frontend.errors
+
+/# The character value past the end of the text. #/
+const END : int32 = -1
+
+// Code points used by the lexer.
+const C_TAB : int32 = 9
+const C_NL : int32 = 10
+const C_CR : int32 = 13
+const C_SPACE : int32 = 32
+const C_BANG : int32 = 33
+const C_QUOTE : int32 = 34
+const C_HASH : int32 = 35
+const C_PERCENT : int32 = 37
+const C_AMP : int32 = 38
+const C_APOS : int32 = 39
+const C_LPAREN : int32 = 40
+const C_RPAREN : int32 = 41
+const C_STAR : int32 = 42
+const C_PLUS : int32 = 43
+const C_COMMA : int32 = 44
+const C_MINUS : int32 = 45
+const C_DOT : int32 = 46
+const C_SLASH : int32 = 47
+const C_ZERO : int32 = 48
+const C_COLON : int32 = 58
+const C_SEMI : int32 = 59
+const C_LT : int32 = 60
+const C_EQ : int32 = 61
+const C_GT : int32 = 62
+const C_QUESTION : int32 = 63
+const C_AT : int32 = 64
+const C_LBRACKET : int32 = 91
+const C_BACKSLASH : int32 = 92
+const C_RBRACKET : int32 = 93
+const C_CARET : int32 = 94
+const C_UNDERSCORE : int32 = 95
+const C_LBRACE : int32 = 123
+const C_PIPE : int32 = 124
+const C_RBRACE : int32 = 125
+const C_TILDE : int32 = 126
+
+export class Lexer {
+    var file : string
+    var source : string
+    var _cps : array<int32>
+    var _n : int32
+    var _reading : int32
+    var _position : int32
+    var _ch : int32
+    var _line : int32
+    var _column : int32
+    var _last_nl : bool
+    var _bag : kqtc.diag.diagnostic.DiagnosticBag
+    /# The text the last scanned literal or comment produced. #/
+    var _value : string
+
+    /#
+    A lexer over `source`, reporting into `bag` under the name `file`. The text
+    is numbered from line `1 + line_offset`, the first character at column
+    `1 + column_offset`.
+    #/
+    fn init(file : string, source : string, var bag : kqtc.diag.diagnostic.DiagnosticBag, line_offset : int32, column_offset : int32) var {
+        self.file = file
+        self.source = source
+        self._cps = unicode.code_points(source)
+        self._n = self._cps.len()
+        self._reading = 0
+        self._position = 0
+        self._ch = kqtc.frontend.lexer.END
+        self._line = 1 + line_offset
+        self._column = column_offset
+        self._last_nl = false
+        self._bag = bag
+        self._value = ""
+        self._read()
+    }
+
+    /# All the tokens of the text, up to and including EOF. #/
+    fn tokenize() var -> kqtc.frontend.token.Tokens {
+        var out : kqtc.frontend.token.Tokens = kqtc.frontend.token.Tokens()
+        // About one token per five characters in real code.
+        out.reserve(self._n / 5 + 16)
+        while not self._next(out) {
+        }
+        return out
+    }
+
+    // ----- characters -----
+
+    /# Move to the next character; a newline ends its line when the next one is read. #/
+    fn _read() var {
+        self._position = self._reading
+        if self._reading >= self._n {
+            self._ch = kqtc.frontend.lexer.END
+        } else {
+            self._ch = self._cps[self._reading]
+            self._reading = self._reading + 1
+        }
+        if self._last_nl {
+            self._line = self._line + 1
+            self._column = 1
+            self._last_nl = false
+        } else {
+            self._column = self._column + 1
+        }
+        if self._ch == kqtc.frontend.lexer.C_NL {
+            self._last_nl = true
+        }
+    }
+
+    /#
+    Move to the character at `end`, the characters from the current one up to
+    it containing no newline: the state `end - position` calls to `_read`
+    would leave, in one step. The scanning loops of identifiers, blanks and
+    comments use it instead of a `_read` per character.
+    #/
+    fn _skip_to(end : int32) var {
+        self._column = self._column + (end - self._position)
+        self._position = end
+        if end >= self._n {
+            self._ch = kqtc.frontend.lexer.END
+            self._reading = self._n
+        } else {
+            self._ch = self._cps[end]
+            self._reading = end + 1
+        }
+        self._last_nl = self._ch == kqtc.frontend.lexer.C_NL
+    }
+
+    fn _peek() -> int32 {
+        if self._reading >= self._n {
+            return kqtc.frontend.lexer.END
+        }
+        return self._cps[self._reading]
+    }
+
+    fn _text(start : int32, end : int32) -> string {
+        return self.source.substring(start, end)
+    }
+
+    fn _error(code : string, line : int32, column : int32, message : string) var {
+        _ = kqtc.diag.diagnostic.report(self._bag, code, kqtc.diag.span.Span(self.file, line, column, 1), message)
+    }
+
+    /# Report at the current character. #/
+    fn _error_here(code : string, message : string) var {
+        self._error(code, self._line, self._column, message)
+    }
+
+    // ----- tokens -----
+
+    /#
+    Add the next token to `out`; true once EOF is added. A comment, string,
+    character, number or identifier is scanned past its end; every other
+    token stops on its last character, which the final `_read` consumes.
+    #/
+    fn _next(var out : kqtc.frontend.token.Tokens) var -> bool {
+        while true {
+            var b : int32 = self._ch
+            match (b) {
+                kqtc.frontend.lexer.C_NL: self._read()
+                kqtc.frontend.lexer.C_SPACE, kqtc.frontend.lexer.C_TAB, kqtc.frontend.lexer.C_CR: {
+                    var j : int32 = self._position + 1
+                    while j < self._n {
+                        var d : int32 = self._cps[j]
+                        if d != kqtc.frontend.lexer.C_SPACE and d != kqtc.frontend.lexer.C_TAB and d != kqtc.frontend.lexer.C_CR {
+                            break
+                        }
+                        j = j + 1
+                    }
+                    self._skip_to(j)
+                }
+                _: break
+            }
+        }
+        var line : int32 = self._line
+        var column : int32 = self._column
+        var offset : int32 = self._position
+        var c : int32 = self._ch
+        var p : int32 = self._peek()
+        var kind : enum kqtc.frontend.token.TokenKind = kqtc.frontend.token.TokenKind.NONE
+        var text : string = ""
+        if c == kqtc.frontend.lexer.END {
+            out.add(kqtc.frontend.token.TokenKind.EOF, "", line, column, offset)
+            self._read()
+            return true
+        }
+        // A word first: the most frequent token, and the default arm of the match
+        // below, reached only after testing every punctuation arm.
+        if (c in 97..=122) or (c in 65..=90) or c == 95 {
+            self._word(out, line, column, offset)
+            return false
+        }
+        match (c) {
+            61: {
+                // `=`
+                match (p) {
+                    kqtc.frontend.lexer.C_EQ: {
+                        self._read()
+                        kind = kqtc.frontend.token.TokenKind.EQ
+                    }
+                    kqtc.frontend.lexer.C_GT: {
+                        self._read()
+                        kind = kqtc.frontend.token.TokenKind.FAT_ARROW
+                    }
+                    _: kind = kqtc.frontend.token.TokenKind.ASSIGN
+                }
+            }
+            43: {
+                // `+`
+                match (p) {
+                    kqtc.frontend.lexer.C_PLUS: {
+                        self._read()
+                        kind = kqtc.frontend.token.TokenKind.INC1
+                    }
+                    kqtc.frontend.lexer.C_EQ: {
+                        self._read()
+                        kind = kqtc.frontend.token.TokenKind.INC
+                    }
+                    _: kind = kqtc.frontend.token.TokenKind.PLUS
+                }
+            }
+            45: {
+                // `-`
+                match (p) {
+                    kqtc.frontend.lexer.C_GT: {
+                        self._read()
+                        kind = kqtc.frontend.token.TokenKind.ARROW
+                    }
+                    kqtc.frontend.lexer.C_MINUS: {
+                        self._read()
+                        kind = kqtc.frontend.token.TokenKind.DEC1
+                    }
+                    kqtc.frontend.lexer.C_EQ: {
+                        self._read()
+                        kind = kqtc.frontend.token.TokenKind.DEC
+                    }
+                    _: kind = kqtc.frontend.token.TokenKind.MINUS
+                }
+            }
+            33: {
+                // `!`
+                if p == kqtc.frontend.lexer.C_EQ {
+                    self._read()
+                    kind = kqtc.frontend.token.TokenKind.NOT_EQ
+                } else {
+                    kind = kqtc.frontend.token.TokenKind.BANG
+                }
+            }
+            42: kind = kqtc.frontend.token.TokenKind.ASTERISK
+            47: {
+                // `/`: a comment, `/:` or a division
+                match (p) {
+                    kqtc.frontend.lexer.C_SLASH: {
+                        self._read()
+                        self._read()
+                        text = self._line_comment()
+                        kind = kqtc.frontend.token.TokenKind.COMMENT
+                    }
+                    kqtc.frontend.lexer.C_STAR, kqtc.frontend.lexer.C_HASH: {
+                        var doc : bool = p == kqtc.frontend.lexer.C_HASH
+                        self._read()
+                        self._read()
+                        if self._block_comment(doc) {
+                            if doc {
+                                out.add(kqtc.frontend.token.TokenKind.MARKDOWN, self._value, line, column, offset)
+                            } else {
+                                out.add(kqtc.frontend.token.TokenKind.COMMENT, self._value, line, column, offset)
+                            }
+                        } else if doc {
+                            self._error(kqtc.frontend.errors.UNTERMINATED_DOC_COMMENT, line, column, "unterminated doc-comment: `#/` expected before the end of the file")
+                        } else {
+                            self._error(kqtc.frontend.errors.UNTERMINATED_COMMENT, line, column, "unterminated comment: `*/` expected before the end of the file")
+                        }
+                        // The comment's closing characters are consumed already.
+                        return false
+                    }
+                    kqtc.frontend.lexer.C_COLON: {
+                        self._read()
+                        kind = kqtc.frontend.token.TokenKind.FLOORDIV
+                    }
+                    _: kind = kqtc.frontend.token.TokenKind.SLASH
+                }
+            }
+            37: kind = kqtc.frontend.token.TokenKind.PERCENT
+            35: kind = kqtc.frontend.token.TokenKind.HASH
+            60: {
+                // `<`
+                match (p) {
+                    kqtc.frontend.lexer.C_EQ: {
+                        self._read()
+                        kind = kqtc.frontend.token.TokenKind.LTE
+                    }
+                    kqtc.frontend.lexer.C_LT: {
+                        self._read()
+                        kind = kqtc.frontend.token.TokenKind.SHL
+                    }
+                    _: kind = kqtc.frontend.token.TokenKind.LT
+                }
+            }
+            62: {
+                // `>`
+                match (p) {
+                    kqtc.frontend.lexer.C_EQ: {
+                        self._read()
+                        kind = kqtc.frontend.token.TokenKind.GTE
+                    }
+                    kqtc.frontend.lexer.C_GT: {
+                        self._read()
+                        kind = kqtc.frontend.token.TokenKind.SHR
+                    }
+                    _: kind = kqtc.frontend.token.TokenKind.GT
+                }
+            }
+            63: {
+                // `?`, `?.`, `??`
+                if p == kqtc.frontend.lexer.C_DOT {
+                    self._read()
+                    kind = kqtc.frontend.token.TokenKind.SAFE_DOT
+                } else if p == kqtc.frontend.lexer.C_QUESTION {
+                    self._read()
+                    kind = kqtc.frontend.token.TokenKind.COALESCE
+                } else {
+                    kind = kqtc.frontend.token.TokenKind.QUESTION_MARK
+                }
+            }
+            38: {
+                // `&`
+                if p == kqtc.frontend.lexer.C_AMP {
+                    self._read()
+                    kind = kqtc.frontend.token.TokenKind.AND
+                } else {
+                    kind = kqtc.frontend.token.TokenKind.BIT_AND
+                }
+            }
+            124: {
+                // `|`
+                if p == kqtc.frontend.lexer.C_PIPE {
+                    self._read()
+                    kind = kqtc.frontend.token.TokenKind.OR
+                } else {
+                    kind = kqtc.frontend.token.TokenKind.BIT_OR
+                }
+            }
+            94: kind = kqtc.frontend.token.TokenKind.BIT_XOR
+            126: {
+                // `~`
+                if p == kqtc.frontend.lexer.C_GT {
+                    self._read()
+                    kind = kqtc.frontend.token.TokenKind.WAVY_ARROW
+                } else {
+                    kind = kqtc.frontend.token.TokenKind.BIT_NOT
+                }
+            }
+            40: kind = kqtc.frontend.token.TokenKind.LPAREN
+            41: kind = kqtc.frontend.token.TokenKind.RPAREN
+            123: kind = kqtc.frontend.token.TokenKind.LBRACE
+            125: kind = kqtc.frontend.token.TokenKind.RBRACE
+            91: kind = kqtc.frontend.token.TokenKind.LBRACKET
+            93: kind = kqtc.frontend.token.TokenKind.RBRACKET
+            44: kind = kqtc.frontend.token.TokenKind.COMMA
+            59: kind = kqtc.frontend.token.TokenKind.SEMICOLON
+            58: kind = kqtc.frontend.token.TokenKind.COLON
+            64: kind = kqtc.frontend.token.TokenKind.PTR_ADDR
+            46: {
+                // `.`
+                if p == kqtc.frontend.lexer.C_DOT {
+                    self._read()
+                    kind = kqtc.frontend.token.TokenKind.RANGE
+                } else {
+                    kind = kqtc.frontend.token.TokenKind.DOT
+                }
+            }
+            34: {
+                // `r"..."` (the identifier `r` before it, as the parser reads a
+                // raw string): no escape sequence, no tag.
+                if kqtc.frontend.lexer._after_r(out) {
+                    if self._raw_string() {
+                        out.add(kqtc.frontend.token.TokenKind.STR, self._value, line, column, offset)
+                    }
+                } else if self._string() {
+                    out.add(kqtc.frontend.token.TokenKind.STR, self._value, line, column, offset)
+                }
+                return false
+            }
+            39: {
+                if self._char_literal() {
+                    out.add(kqtc.frontend.token.TokenKind.CHR, self._value, line, column, offset)
+                } else {
+                    self._skip_char_literal()
+                }
+                return false
+            }
+            _: {
+                if kqtc.frontend.lexer._is_digit(c) {
+                    if self._number() {
+                        out.add(kqtc.frontend.token.TokenKind.FLOAT_LIT, self._value, line, column, offset)
+                    } else {
+                        out.add(kqtc.frontend.token.TokenKind.INT_LIT, self._value, line, column, offset)
+                    }
+                    return false
+                }
+                if kqtc.frontend.lexer._is_ident_char(c) {
+                    self._word(out, line, column, offset)
+                    return false
+                }
+                self._error(kqtc.frontend.errors.INVALID_CHARACTER, line, column, "unexpected character `" + self._text(offset, offset + 1) + "`")
+                self._read()
+                return false
+            }
+        }
+        out.add(kind, text, line, column, offset)
+        self._read()
+        return kind == kqtc.frontend.token.TokenKind.EOF
+    }
+
+    /# A keyword or an identifier starting at the current character. #/
+    fn _word(var out : kqtc.frontend.token.Tokens, line : int32, column : int32, offset : int32) var {
+        var start : int32 = self._position
+        var j : int32 = start + 1
+        while j < self._n {
+            var d : int32 = self._cps[j]
+            if d < 128 {
+                if not ((d in 97..=122) or (d in 65..=90) or (d in 48..=57) or d == 95) {
+                    break
+                }
+            } else if not kqtc.frontend.lexer._is_ident_char(d) {
+                break
+            }
+            j = j + 1
+        }
+        self._skip_to(j)
+        var word : string = self._text(start, j)
+        out.add(kqtc.frontend.token.keyword_kind(word), word, line, column, offset)
+    }
+
+    /# The text of a `//` comment, up to (not including) the end of its line. #/
+    fn _line_comment() var -> string {
+        var start : int32 = self._position
+        if self._ch == kqtc.frontend.lexer.C_NL or self._ch == kqtc.frontend.lexer.END {
+            return ""
+        }
+        var j : int32 = start + 1
+        while j < self._n and self._cps[j] != kqtc.frontend.lexer.C_NL {
+            j = j + 1
+        }
+        self._skip_to(j)
+        return self._text(start, j)
+    }
+
+    /#
+    Scan a block comment whose opening pair is consumed; `_value` receives its
+    text without the delimiters. False at the end of the file. A doc-comment
+    ends only at its closing hash-slash; a plain comment ends at `*/` and may
+    contain a doc-comment, whose closing pair then does not end it.
+    #/
+    fn _block_comment(doc : bool) var -> bool {
+        var start : int32 = self._position
+        var inside_doc : bool = false
+        while true {
+            var c : int32 = self._ch
+            if c == kqtc.frontend.lexer.END {
+                return false
+            }
+            var p : int32 = self._peek()
+            if doc {
+                if c == kqtc.frontend.lexer.C_HASH and p == kqtc.frontend.lexer.C_SLASH {
+                    self._read()
+                    self._read()
+                    break
+                }
+                self._read()
+                continue
+            }
+            if c == kqtc.frontend.lexer.C_STAR and p == kqtc.frontend.lexer.C_SLASH {
+                self._read()
+                self._read()
+                break
+            }
+            if c == kqtc.frontend.lexer.C_SLASH and p == kqtc.frontend.lexer.C_HASH {
+                inside_doc = true
+                self._read()
+                self._read()
+                continue
+            }
+            if c == kqtc.frontend.lexer.C_HASH and p == kqtc.frontend.lexer.C_SLASH {
+                if not inside_doc {
+                    self._error_here(kqtc.frontend.errors.STRAY_DOC_COMMENT_END, "`#/` without an opening `/#` inside this comment")
+                } else {
+                    inside_doc = false
+                }
+                self._read()
+                self._read()
+                continue
+            }
+            self._read()
+        }
+        self._value = self._text(start, self._position - 2)
+        return true
+    }
+
+    /#
+    Scan a string literal from its opening quote; `_value` receives its decoded
+    content. False when it is not terminated. Outside formatted tags the text
+    is copied by runs of source characters, broken only by escapes.
+    #/
+    fn _string() var -> bool {
+        // An unterminated string is reported at its opening quote, not at the end
+        // of the file.
+        var opened_line : int32 = self._line
+        var opened_column : int32 = self._column
+        var depth : int32 = 0
+        self._read()
+        var run : int32 = self._position
+        var acc : string = ""
+        while not (self._ch == kqtc.frontend.lexer.C_QUOTE and depth == 0) and self._ch != kqtc.frontend.lexer.END {
+            var c : int32 = self._ch
+            if depth == 0 and c != kqtc.frontend.lexer.C_BACKSLASH and c != kqtc.frontend.lexer.C_LBRACE
+                    and c != kqtc.frontend.lexer.C_NL {
+                // A run of plain text, up to the next character that means
+                // something (a quote, an escape, a tag, a line break): one
+                // `_skip_to` instead of a `_read` per character (the
+                // per-character reads cost 70 % of the lexing of a file of long strings).
+                var p : int32 = self._position + 1
+                while p < self._n {
+                    var x : int32 = self._cps[p]
+                    if x == kqtc.frontend.lexer.C_QUOTE or x == kqtc.frontend.lexer.C_BACKSLASH
+                            or x == kqtc.frontend.lexer.C_LBRACE or x == kqtc.frontend.lexer.C_NL {
+                        break
+                    }
+                    p = p + 1
+                }
+                self._skip_to(p)
+                continue
+            }
+            if c == kqtc.frontend.lexer.C_BACKSLASH {
+                acc = acc + self._text(run, self._position)
+                self._read()
+                var e : string = self._escaped("a string literal")
+                // After an error, what follows the backslash is kept as written.
+                acc = acc + e
+                run = self._position
+                continue
+            }
+            if depth == 0 and c == kqtc.frontend.lexer.C_LBRACE {
+                if self._peek() == kqtc.frontend.lexer.C_LBRACE {
+                    // `{{` is a literal brace, not a tag.
+                    self._read()
+                } else {
+                    depth = depth + 1
+                }
+            } else if depth > 0 and c == kqtc.frontend.lexer.C_LBRACE {
+                depth = depth + 1
+            } else if depth > 0 and c == kqtc.frontend.lexer.C_RBRACE {
+                depth = depth - 1
+            } else if depth > 0 and c == kqtc.frontend.lexer.C_QUOTE {
+                // A quoted span inside a tag (`{m["k"]}`), copied as written.
+                self._read()
+                while self._ch != kqtc.frontend.lexer.C_QUOTE and self._ch != kqtc.frontend.lexer.END {
+                    if self._ch == kqtc.frontend.lexer.C_BACKSLASH {
+                        self._read()
+                        if self._ch == kqtc.frontend.lexer.END {
+                            break
+                        }
+                    }
+                    self._read()
+                }
+                if self._ch != kqtc.frontend.lexer.C_QUOTE {
+                    break
+                }
+            }
+            self._read()
+        }
+        if self._ch != kqtc.frontend.lexer.C_QUOTE {
+            self._error(kqtc.frontend.errors.UNTERMINATED_STRING, opened_line, opened_column, "unterminated string literal: `\"` expected before the end of the file")
+            return false
+        }
+        self._value = acc + self._text(run, self._position)
+        self._read()
+        return true
+    }
+
+    /#
+    Scan a raw string from its opening quote: its characters as written into
+    `_value`. A backslash is kept with the character after it, a quote included
+    (`r"a\"b"` is `a\"b`), and closes nothing; no escape, no tag.
+    #/
+    fn _raw_string() var -> bool {
+        // An unterminated string is reported at its opening quote, not at the end
+        // of the file.
+        var opened_line : int32 = self._line
+        var opened_column : int32 = self._column
+        self._read()
+        var run : int32 = self._position
+        while self._ch != kqtc.frontend.lexer.C_QUOTE and self._ch != kqtc.frontend.lexer.END {
+            if self._ch == kqtc.frontend.lexer.C_BACKSLASH {
+                self._read()
+                if self._ch == kqtc.frontend.lexer.END {
+                    break
+                }
+            }
+            self._read()
+        }
+        if self._ch != kqtc.frontend.lexer.C_QUOTE {
+            self._error(kqtc.frontend.errors.UNTERMINATED_STRING, opened_line, opened_column, "unterminated string literal: `\"` expected before the end of the file")
+            return false
+        }
+        self._value = self._text(run, self._position)
+        self._read()
+        return true
+    }
+
+    /#
+    Scan a character literal from its opening quote; `_value` receives the
+    character. False on an invalid literal (`''` included).
+    #/
+    fn _char_literal() var -> bool {
+        self._read()
+        var ch : string = ""
+        if self._ch == kqtc.frontend.lexer.C_BACKSLASH {
+            self._read()
+            ch = self._escaped("a character literal")
+            if ch == "" {
+                return false
+            }
+        } else if self._ch != kqtc.frontend.lexer.C_APOS {
+            ch = self._text(self._position, self._position + 1)
+            self._read()
+        } else {
+            // An empty character literal holds no character: refused (user decision
+            // 2026-10-23; it was accepted with no value).
+            self._error_here(kqtc.frontend.errors.BAD_CHAR_LITERAL, "empty character literal: a character literal holds one character")
+            // The literal is still a token, so the statement reports nothing more.
+            self._read()
+            self._value = ""
+            return true
+        }
+        if self._ch != kqtc.frontend.lexer.C_APOS {
+            self._error_here(kqtc.frontend.errors.BAD_CHAR_LITERAL, "character literal not terminated: `'` expected")
+            return false
+        }
+        self._read()
+        self._value = ch
+        return true
+    }
+
+    /#
+    The escape whose letter is the current character (after its backslash),
+    in `what` (a string or a character literal), decoded: the characters it is
+    made of are consumed. The empty string once an error is reported, the
+    letter not consumed. `\u<number>` and `\xHH` give a code point (`\xHH` up
+    to `\x7f`: a string holds text, not bytes); the others, a character of
+    `_escape` (decision D, 2026-10-27).
+    #/
+    fn _escaped(what : string) var -> string {
+        if self._ch == 117 {
+            // `\u<number>`
+            self._read()
+            var is_float : bool = self._number()
+            var code_text : string = self._value
+            if is_float {
+                self._error_here(kqtc.frontend.errors.BAD_UNICODE_ESCAPE, "invalid unicode escape: the code point must be an integer")
+                return ""
+            }
+            var code : int64 = kqtc.frontend.lexer._decimal_value(code_text)
+            if code < 0 or code > 0x10FFFF or (code >= 0xD800 and code <= 0xDFFF) {
+                self._error_here(kqtc.frontend.errors.BAD_UNICODE_ESCAPE, "invalid unicode code `" + code_text + "` in " + what)
+                return ""
+            }
+            return kqtc.frontend.lexer._utf8(cast<int32>(code))
+        }
+        if self._ch == 120 {
+            // `\xHH`: exactly two hexadecimal digits.
+            var high : int32 = kqtc.frontend.lexer._digit_value(self._peek())
+            if high < 0 {
+                self._error_here(kqtc.frontend.errors.UNKNOWN_ESCAPE, "invalid escape `\\x`: two hexadecimal digits must follow it (`\\x1b`)")
+                return ""
+            }
+            self._read()
+            var low : int32 = kqtc.frontend.lexer._digit_value(self._peek())
+            if low < 0 {
+                self._error_here(kqtc.frontend.errors.UNKNOWN_ESCAPE, "invalid escape `\\x`: two hexadecimal digits must follow it (`\\x1b`)")
+                return ""
+            }
+            self._read()
+            var value : int32 = high * 16 + low
+            if value > 0x7F {
+                self._error_here(kqtc.frontend.errors.UNKNOWN_ESCAPE, "escape `\\x` above `\\x7f`: write the character, or `\\u0x...` for its code point")
+                self._read()
+                return ""
+            }
+            self._read()
+            return kqtc.frontend.lexer._utf8(value)
+        }
+        var e : string = kqtc.frontend.lexer._escape(self._ch)
+        if e == "" {
+            self._error_here(kqtc.frontend.errors.UNKNOWN_ESCAPE, "unknown escape sequence `\\" + self._text(self._position, self._position + 1) + "`")
+            return ""
+        }
+        self._read()
+        return e
+    }
+
+    /# After an invalid character literal: skip to its closing quote, on the same line. #/
+    fn _skip_char_literal() var {
+        while self._ch != kqtc.frontend.lexer.C_APOS and self._ch != kqtc.frontend.lexer.C_NL and self._ch != kqtc.frontend.lexer.END {
+            self._read()
+        }
+        if self._ch == kqtc.frontend.lexer.C_APOS {
+            self._read()
+        }
+    }
+
+    /#
+    Scan a number; `_value` receives its decimal digits (a float keeps its
+    spelling, without its `_`). True for a float: a fraction, or an exponent
+    (`1.5e-3`, `1e9`). A `_` goes between two digits only (`1_000`, `0xFF_FF`).
+    With no digit at the current character (after `\u`), `_value` is that
+    character, not consumed.
+    #/
+    fn _number() var -> bool {
+        var start : int32 = self._position
+        var p : int32 = self._peek()
+        if self._ch == kqtc.frontend.lexer.C_ZERO and kqtc.frontend.lexer._base_of(p) > 0 {
+            var base : int32 = kqtc.frontend.lexer._base_of(p)
+            self._read()
+            self._read()
+            var digits_start : int32 = self._position
+            var count : int32 = self._digit_run(base)
+            var digits : string = self._text(digits_start, self._position).replace("_", "")
+            if count == 0 {
+                self._error_here(kqtc.frontend.errors.MALFORMED_NUMBER, "no digit after `" + self._text(start, digits_start) + "`")
+                self._value = "0"
+                return false
+            }
+            self._value = kqtc.frontend.lexer._to_decimal(digits, base)
+            return false
+        }
+        var is_float : bool = false
+        _ = self._digit_run(10)
+        if start == self._position {
+            self._value = self._text(self._position, self._position + 1)
+            return false
+        }
+        if self._ch == kqtc.frontend.lexer.C_DOT and kqtc.frontend.lexer._is_digit(self._peek()) {
+            is_float = true
+            self._read()
+            _ = self._digit_run(10)
+        }
+        if self._ch == 101 or self._ch == 69 {
+            // `e` or `E`: an exponent when a digit, or a sign then a digit, follows
+            var after : int32 = self._peek()
+            if kqtc.frontend.lexer._is_digit(after) {
+                is_float = true
+                self._read()
+                _ = self._digit_run(10)
+            } else if after == 43 or after == 45 {
+                is_float = true
+                self._read()
+                self._read()
+                if self._digit_run(10) == 0 {
+                    self._error_here(kqtc.frontend.errors.MALFORMED_NUMBER, "no digit in the exponent of `" + self._text(start, self._position) + "`")
+                    self._value = "0"
+                    return true
+                }
+            }
+        }
+        self._value = self._text(start, self._position).replace("_", "")
+        return is_float
+    }
+
+    /#
+    Read the digits of `base` at the current character, a `_` allowed between
+    two of them; how many digits were read. A `_` elsewhere is reported.
+    #/
+    fn _digit_run(base : int32) var -> int32 {
+        var count : int32 = 0
+        var after_digit : bool = false
+        var reported : bool = false
+        while self._ch != kqtc.frontend.lexer.END {
+            var d : int32 = kqtc.frontend.lexer._digit_value(self._ch)
+            if d >= 0 and d < base {
+                count = count + 1
+                after_digit = true
+                self._read()
+            } else if self._ch == 95 {
+                var next : int32 = kqtc.frontend.lexer._digit_value(self._peek())
+                if (not after_digit or next < 0 or next >= base) and not reported {
+                    // once a number: `1__0` is one mistake
+                    self._error_here(kqtc.frontend.errors.MALFORMED_NUMBER, "a `_` in a number goes between two digits")
+                    reported = true
+                }
+                after_digit = false
+                self._read()
+            } else {
+                break
+            }
+        }
+        return count
+    }
+}
+
+fn _is_digit(c : int32) -> bool {
+    return c in 48..=57
+}
+
+/#
+Whether `c` may be part of an identifier: `_`, an ASCII letter or digit, or a
+letter or number of another script (general category L* or N*).
+#/
+fn _is_ident_char(c : int32) -> bool {
+    if c < 128 {
+        return (c in 97..=122) or (c in 65..=90) or (c in 48..=57) or c == 95
+    }
+    var cat : string = unicode.category(c)
+    return cat.starts_with("L") or cat.starts_with("N")
+}
+
+/# The base a `0x` / `0o` / `0b` prefix letter names, or 0. #/
+fn _base_of(c : int32) -> int32 {
+    if c == 120 or c == 88 {
+        return 16
+    }
+    if c == 111 or c == 79 {
+        return 8
+    }
+    if c == 98 or c == 66 {
+        return 2
+    }
+    return 0
+}
+
+/# The value of an ASCII digit in any base up to 16, or -1. #/
+fn _digit_value(c : int32) -> int32 {
+    if c in 48..=57 {
+        return c - 48
+    }
+    if c in 97..=102 {
+        return c - 87
+    }
+    if c in 65..=70 {
+        return c - 55
+    }
+    return -1
+}
+
+/# `digits` (valid in `base`) as a decimal string, of any size. #/
+fn _to_decimal(digits : string, base : int32) -> string {
+    // Up to 63 bits: 15 hex, 21 octal or 63 binary digits always fit an int64.
+    var limit : int32 = 63
+    if base == 16 {
+        limit = 15
+    } else if base == 8 {
+        limit = 21
+    }
+    if digits.len() > limit {
+        return bigint.from_radix(digits, base).to_string()
+    }
+    var value : int64 = 0
+    var i : int32 = 0
+    var cps : array<int32> = unicode.code_points(digits)
+    while i < cps.len() {
+        value = value * cast<int64>(base) + cast<int64>(kqtc.frontend.lexer._digit_value(cps[i]))
+        i = i + 1
+    }
+    return "{value}"
+}
+
+/# The value of a decimal digit string, or -1 when it is not one (or too large). #/
+fn _decimal_value(text : string) -> int64 {
+    var cps : array<int32> = unicode.code_points(text)
+    if cps.len() == 0 or cps.len() > 12 {
+        return -1
+    }
+    var value : int64 = 0
+    var i : int32 = 0
+    while i < cps.len() {
+        if not kqtc.frontend.lexer._is_digit(cps[i]) {
+            return -1
+        }
+        value = value * 10 + cast<int64>(cps[i] - 48)
+        i = i + 1
+    }
+    return value
+}
+
+/# The character an escape letter stands for, or the empty string. #/
+fn _escape(c : int32) -> string {
+    match (c) {
+        110: return "\n"
+        114: return "\r"
+        116: return "\t"
+        92: return "\\"
+        39: return "'"
+        34: return "\""
+        // `\0` `\a` `\b` `\e` `\f` `\v` (decision D, 2026-10-27).
+        48: return "\0"
+        97: return "\a"
+        98: return "\b"
+        101: return "\e"
+        102: return "\f"
+        118: return "\v"
+        _: return ""
+    }
+}
+
+/# The one-character string for a code point (not a surrogate). #/
+fn _utf8(cp : int32) -> string {
+    var bytes : array<uint8> = []
+    if cp < 0x80 {
+        bytes.append(cast<uint8>(cp))
+    } else if cp < 0x800 {
+        bytes.append(cast<uint8>(0xC0 | (cp >> 6)))
+        bytes.append(cast<uint8>(0x80 | (cp & 0x3F)))
+    } else if cp < 0x10000 {
+        bytes.append(cast<uint8>(0xE0 | (cp >> 12)))
+        bytes.append(cast<uint8>(0x80 | ((cp >> 6) & 0x3F)))
+        bytes.append(cast<uint8>(0x80 | (cp & 0x3F)))
+    } else {
+        bytes.append(cast<uint8>(0xF0 | (cp >> 18)))
+        bytes.append(cast<uint8>(0x80 | ((cp >> 12) & 0x3F)))
+        bytes.append(cast<uint8>(0x80 | ((cp >> 6) & 0x3F)))
+        bytes.append(cast<uint8>(0x80 | (cp & 0x3F)))
+    }
+    return bytes.from_utf8()
+}
+
+/# Whether the last token of `out` is the identifier `r`: the string after it is raw (`r"..."`). #/
+fn _after_r(out : kqtc.frontend.token.Tokens) -> bool {
+    var made : int32 = out.count()
+    return made > 0 and out.kinds[made - 1] == kqtc.frontend.token.TokenKind.IDENT and out.texts[made - 1] == "r"
+}

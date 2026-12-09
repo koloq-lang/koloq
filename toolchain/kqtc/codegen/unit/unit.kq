@@ -1,0 +1,914 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The generation of the object of a compilation unit: the
+functions the unit defines, named first; its variables in the data (a constant
+value) or the bss (a value computed when the is_program starts, by the unit's
+`__init__` function); the functions; the entry of a is_program, whose `main` first
+runs the initialisation of the modules it imports and its own.
+
+What the generator does not cover yet stops the generation where it is met
+(`Session.stopped`): the driver reports the construct.
+
+@since 1.0
+#/
+module kqtc.codegen.unit
+
+import kqtc.codegen.session
+import kqtc.codegen.frame
+import kqtc.codegen.expr
+import kqtc.codegen.stmt
+import kqtc.codegen.function
+import kqtc.codegen.classes
+import kqtc.codegen.typing
+import kqtc.codegen.vmtypes
+import kqtc.codegen.names
+import kqtc.codegen.operand
+import kqtc.format.rtti
+import kqtc.format.sections
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+import kqtc.frontend.symbols
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+
+/# Generate the unit of the session `u`, as far as the generator goes. #/
+export fn generate(var u : kqtc.codegen.session.Session) {
+    var block : int32 = u.s.tree.child(u.root, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        u.stop(u.root, "unit without a block")
+        return
+    }
+    // the debug files are registered by the lines that name them (Session.debug_at): a unit is several
+    // files, and a module's own name (`_nxroot.kq`) is none of them
+    // a map is a pointer to the base library's map: its type, external, resolved by the linker against
+    // base's -- declared first, before a map nested in a struct, a tuple or a pointer type is converted
+    if u.obj.types.id_of(kqtc.codegen.vmtypes.map_pointer()) == 0 {
+        _ = u.obj.types.add_external_type(kqtc.codegen.vmtypes.map_pointer(), 8)
+    }
+    // a program says `program`, or says nothing: a source without a `program` or `module` declaration
+    // (`fn main() {...}` alone, as an assistant's tool compiles one) is a program, as it always was
+    var is_program : bool = u.s.tree.child(u.root, kqtc.frontend.ast.Role.PROGRAM) >= 0 or kqtc.codegen.unit._declared_module(u) < 0
+    var module_name : string = kqtc.codegen.unit._module_name(u, is_program)
+    // 1. the names of the unit's own functions, and its types
+    kqtc.codegen.unit._declare(u, block)
+    if not u.going() {
+        return
+    }
+    kqtc.codegen.unit._declare_extensions(u)
+    if not u.going() {
+        return
+    }
+    kqtc.codegen.unit._instance_statics(u)
+    if not u.going() {
+        return
+    }
+    // 2. the variables of the unit
+    var to_init : array<int32> = []
+    kqtc.codegen.unit._globals(u, block, to_init)
+    if not u.going() {
+        return
+    }
+    // the static variables of the classes declared in 1 that have a value
+    for var def in u.static_inits {
+        to_init.append(def)
+    }
+    // 3. the initialisation function: the modules imported first, then the variables
+    var init_name : string = "__init__" + module_name
+    kqtc.codegen.unit._init_function(u, init_name, to_init)
+    if not u.going() {
+        return
+    }
+    u.obj.export_function(init_name)
+    if not is_program and u.extra_fini.len() > 0 {
+        kqtc.codegen.unit._fini_function(u, module_name)
+        if not u.going() {
+            return
+        }
+    }
+    // 3bis. a dynamic library: the accessors of its exported variables (a program reads and writes them
+    // through these)
+    if u.typing.wrapper {
+        var wrapped : array<int32> = []
+        kqtc.codegen.unit._wrapped(u, block, wrapped)
+        for var d in wrapped {
+            kqtc.codegen.unit._accessors(u, d)
+            if not u.going() {
+                return
+            }
+        }
+    }
+    // 4. the functions
+    kqtc.codegen.unit._functions(u, block, is_program, init_name)
+    if not u.going() {
+        return
+    }
+    // 5. the functions of the extensions, and the instances of the generic ones the unit owns
+    kqtc.codegen.unit._convert_extensions(u)
+}
+
+// ----- extensions -----
+
+/# The functions of the extension table `x` written in `block`, and the instances of its generic functions this unit makes (`_extension_methods`). #/
+fn _extension_functions(var u : kqtc.codegen.session.Session, x : int32, block : int32) -> array<int32> {
+    var out : array<int32> = []
+    for var f in u.s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        if u.s.tree.kinds[f] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or u.s.tree.kinds[f] == kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+            out.append(f)
+        }
+    }
+    for var e in u.s.symbols.entries(u.s.symbols.x_symtable[x]) {
+        if u.s.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_FUNCTIONS {
+            continue
+        }
+        for var inst in u.s.symbols.f_instances[u.s.symbols.e_ref[e]] {
+            if kqtc.codegen.names.keeps_type_params(u.s, inst) and (not u.typing.is_external(inst) or u.s.id_owner.contains(inst)) and not out.contains(inst) {
+                out.append(inst)
+            }
+        }
+    }
+    return out
+}
+
+/# The extensions of the unit that are not generic (an instance made for a type is not): each function named after the type it extends. #/
+fn _extensions(var u : kqtc.codegen.session.Session, var exts : array<int32>, var fns : array<array<int32>>) {
+    for var type_name in u.s.symbols.extension_order {
+        var x : int32 = u.s.symbols.extensions[type_name]
+        for var ext in u.s.symbols.x_decls[x] {
+            if u.typing.is_external(ext) or kqtc.codegen.unit.extension_is_generic(u.typing, ext) {
+                continue
+            }
+            var block : int32 = u.s.tree.child(ext, kqtc.frontend.ast.Role.BLOCK)
+            if block < 0 {
+                continue
+            }
+            var list : array<int32> = kqtc.codegen.unit._extension_functions(u, x, block)
+            for var f in list {
+                u.typing.names.extending(f, u.s.decl_type[ext])
+            }
+            exts.append(ext)
+            fns.append(list)
+        }
+    }
+}
+
+/# Declare the names of the functions of the unit's extensions. #/
+fn _declare_extensions(var u : kqtc.codegen.session.Session) {
+    var exts : array<int32> = []
+    var fns : array<array<int32>> = []
+    kqtc.codegen.unit._extensions(u, exts, fns)
+    var i : int32 = 0
+    while i < exts.len() {
+        for var f in fns[i] {
+            u.own[u.name_of(f)] = true
+        }
+        i = i + 1
+    }
+}
+
+/# Generate the functions of the unit's extensions, each once by the name it is written under (an extension made in several files of a module is made in each); the instances of generic functions only when the code calls them (`used_instances`), until none is left: an instance may call another. #/
+fn _convert_extensions(var u : kqtc.codegen.session.Session) {
+    var exts : array<int32> = []
+    var fns : array<array<int32>> = []
+    kqtc.codegen.unit._extensions(u, exts, fns)
+    var made : map<string, bool> = {}
+    var i : int32 = 0
+    while i < exts.len() {
+        for var f in fns[i] {
+            if not u.going() {
+                return
+            }
+            var name : string = u.name_of(f)
+            if name in made or u.s.instance_of.contains(f) {
+                continue
+            }
+            made[name] = true
+            kqtc.codegen.function.convert(u, f, name, [], false)
+            if not u.going() {
+                return
+            }
+            // every function the unit defines is a symbol of its object, private ones too: an
+            // instance of a generic generated in an importer calls the library's private
+            // helpers (`test.assert_throws_t` calls `test._fail`); a generic one is not generated here
+            if u.obj.has_function(name) {
+                u.obj.export_function(name)
+            }
+        }
+        i = i + 1
+    }
+    // the instances called, and those they call in turn (no other object names them: not exported);
+    // the instances of generic classes used (`Pipe<int32>`), declared and generated with their methods
+    var made_classes : map<string, bool> = {}
+    var more : bool = true
+    while more and u.going() {
+        more = false
+        var pending : array<string> = []
+        for var name in u.used_instances.keys() {
+            if not made.contains(name) {
+                pending.append(name)
+            }
+        }
+        for var name in pending {
+            made[name] = true
+            more = true
+            kqtc.codegen.function.convert(u, u.used_instances[name], name, [], false)
+            if not u.going() {
+                return
+            }
+        }
+        var pending_shows : array<string> = []
+        for var sname in u.show_functions.keys() {
+            if not made.contains(sname) {
+                pending_shows.append(sname)
+            }
+        }
+        for var sname in pending_shows {
+            made[sname] = true
+            more = true
+            kqtc.codegen.expr.show_function(u, sname, u.show_functions[sname])
+            if not u.going() {
+                return
+            }
+        }
+        var pending_classes : array<string> = []
+        for var cname in u.used_classes.keys() {
+            if not made_classes.contains(cname) {
+                pending_classes.append(cname)
+            }
+        }
+        for var cname in pending_classes {
+            made_classes[cname] = true
+            more = true
+            kqtc.codegen.classes.declare(u, u.used_classes[cname])
+            if not u.going() {
+                return
+            }
+            kqtc.codegen.classes.convert(u, u.used_classes[cname])
+            if not u.going() {
+                return
+            }
+        }
+    }
+}
+
+/# `main` for a is_program, the module's name (dots as underscores) for a module. #/
+fn _module_name(var u : kqtc.codegen.session.Session, is_program : bool) -> string {
+    if is_program {
+        return "main"
+    }
+    var found : int32 = kqtc.codegen.unit._declared_module(u)
+    if found < 0 {
+        u.stop(u.root, "module unit without a module declaration")
+        return ""
+    }
+    return u.name_of(found).replace(".", "_")
+}
+
+/# The innermost module the unit's source declares, -1 when it declares none. #/
+fn _declared_module(u : kqtc.codegen.session.Session) -> int32 {
+    // `module a.b`: the module `b`, in the module `a` -- the innermost module declared in the
+    // source (one a library brought has no line), named as the generator's names helper names it
+    var block : int32 = u.s.tree.child(u.root, kqtc.frontend.ast.Role.BLOCK)
+    var found : int32 = -1
+    var at : int32 = block
+    while at >= 0 {
+        var inner : int32 = -1
+        for var d in u.s.tree.children(at, kqtc.frontend.ast.Role.DECLARATIONS) {
+            if u.s.tree.kinds[d] == kqtc.frontend.ast.NodeKind.MODULE_DECL and u.s.tree.lines[d] >= 0 {
+                inner = d
+            }
+        }
+        if inner < 0 {
+            for var m in u.s.tree.children(at, kqtc.frontend.ast.Role.MODULES) {
+                if u.s.tree.lines[m] >= 0 {
+                    inner = m
+                }
+            }
+        }
+        if inner < 0 {
+            break
+        }
+        found = inner
+        at = u.s.tree.child(inner, kqtc.frontend.ast.Role.BLOCK)
+    }
+    return found
+}
+
+/# The declarations of `block` and of the modules in it: the functions' names, the types. #/
+fn _declare(var u : kqtc.codegen.session.Session, block : int32) {
+    if block < 0 {
+        return
+    }
+    for var m in u.s.tree.children(block, kqtc.frontend.ast.Role.MODULES) {
+        kqtc.codegen.unit._declare(u, u.s.tree.child(m, kqtc.frontend.ast.Role.BLOCK))
+    }
+    for var d in u.s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        if not u.going() {
+            return
+        }
+        var kind : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[d]
+        match (kind) {
+            kqtc.frontend.ast.NodeKind.MODULE_DECL: kqtc.codegen.unit._declare(u, u.s.tree.child(d, kqtc.frontend.ast.Role.BLOCK))
+            kqtc.frontend.ast.NodeKind.STRUCT_DECL: {
+                if not kqtc.codegen.vmtypes.is_generic(u.typing, d) {
+                    var sid : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, d)
+                    if u.check_u1(d) {
+                        kqtc.codegen.unit._export_type(u, d, sid)
+                    }
+                }
+            }
+            kqtc.frontend.ast.NodeKind.TYPEDEF_DECL, kqtc.frontend.ast.NodeKind.ENUM_DECL: {
+                if kqtc.frontend.sema.generic_typedef(u.s, d) {
+                    // a template: its instances have types, made where they are named
+                    continue
+                }
+                var tid : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, d)
+                if u.check_u1(d) {
+                    kqtc.codegen.unit._export_type(u, d, tid)
+                }
+            }
+            kqtc.frontend.ast.NodeKind.FUNCTION_DECL: {
+                if u.s.tree.has_int(d, kqtc.frontend.ast.Attr.NATIVE) or u.typing.is_external(d) {
+                    continue
+                }
+                if u.s.tree.extra_text(d, kqtc.frontend.ast.Attr.EXTERNAL_KEY).len() > 0 {
+                    continue
+                }
+                if kqtc.codegen.vmtypes.is_generic(u.typing, d) and not u.s.instance_of.contains(d) {
+                    continue
+                }
+                u.own[u.name_of(d)] = true
+            }
+            kqtc.frontend.ast.NodeKind.CLASS_DECL: {
+                kqtc.codegen.classes.declare(u, d)
+                if u.going() and not kqtc.codegen.vmtypes.is_generic(u.typing, d) {
+                    var cid : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, d)
+                    if u.check_u1(d) {
+                        kqtc.codegen.unit._export_type(u, d, cid)
+                        kqtc.codegen.unit._export_nested_types(u, d)
+                    }
+                }
+            }
+            kqtc.frontend.ast.NodeKind.EXTENSION_DECL: {
+                // named with every extension of the unit, by the symbol tables (`_declare_extensions`)
+            }
+            _: {
+            }
+        }
+    }
+}
+
+/# A type declared with `export`: named in the object's exported types (the type's name in the object's table), for a
+   dynamic library's export table (`lang.dynlib`'s `type_by_name`, a program importing the library). One declared
+   `export required` is also a required type: the linker keeps it, and all its methods, used or not. #/
+fn _export_type(var u : kqtc.codegen.session.Session, d : int32, type_id : uint32) {
+    if not u.s.tree.flag(d, kqtc.frontend.ast.Attr.EXPORT) or type_id < 0x100 {
+        return
+    }
+    var ti : int32 = u.obj.types.table.find(type_id)
+    if ti >= 0 {
+        u.obj.export_type(u.obj.types.table.types[ti].name)
+        if u.s.tree.flag(d, kqtc.frontend.ast.Attr.REQUIRED) {
+            u.obj.require_type(u.obj.types.table.types[ti].name)
+        }
+    }
+}
+
+/# The types the exported class `cls` declares (a struct, an enum, a typedef, not `private`): a unit that imports the
+   module names them (`Shape.Point`), whether the module uses them or not. #/
+fn _export_nested_types(var u : kqtc.codegen.session.Session, cls : int32) {
+    var block : int32 = u.s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 or not u.s.tree.flag(cls, kqtc.frontend.ast.Attr.EXPORT) or u.typing.is_external(cls) {
+        return
+    }
+    for var member in u.s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var def : int32 = u.s.tree.child(member, kqtc.frontend.ast.Role.DECLARATIONS)
+        if def < 0 or u.s.tree.flag(member, kqtc.frontend.ast.Attr.PRIVATE) {
+            continue
+        }
+        var kind : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[def]
+        if kind != kqtc.frontend.ast.NodeKind.STRUCT_DECL and kind != kqtc.frontend.ast.NodeKind.ENUM_DECL and kind != kqtc.frontend.ast.NodeKind.TYPEDEF_DECL {
+            continue
+        }
+        if kqtc.codegen.vmtypes.is_generic(u.typing, def) or kqtc.frontend.sema.generic_typedef(u.s, def) {
+            continue
+        }
+        var id : uint32 = kqtc.codegen.vmtypes.convert_decl(u.typing, def)
+        if not u.check_u1(def) {
+            return
+        }
+        var ti : int32 = u.obj.types.table.find(id)
+        if ti >= 0 {
+            u.obj.export_type(u.obj.types.table.types[ti].name)
+        }
+    }
+}
+
+/# The variables of the unit: in the data with their constant value, in the bss otherwise (initialised by `__init__`). #/
+fn _globals(var u : kqtc.codegen.session.Session, block : int32, var to_init : array<int32>) {
+    if block < 0 {
+        return
+    }
+    for var m in u.s.tree.children(block, kqtc.frontend.ast.Role.MODULES) {
+        kqtc.codegen.unit._globals(u, u.s.tree.child(m, kqtc.frontend.ast.Role.BLOCK), to_init)
+    }
+    for var d in u.s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        if not u.going() {
+            return
+        }
+        var kind : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[d]
+        if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            kqtc.codegen.unit._globals(u, u.s.tree.child(d, kqtc.frontend.ast.Role.BLOCK), to_init)
+        } else if kind == kqtc.frontend.ast.NodeKind.VAR_DECL {
+            kqtc.codegen.unit._global(u, d, to_init)
+        } else if kind == kqtc.frontend.ast.NodeKind.CONST_DECL and u.s.tree.flag(d, kqtc.frontend.ast.Attr.EXPORT) and
+                  not u.typing.is_external(d) {
+            // an exported constant: no symbol of the object, an offer of its compatibility section
+            var t : int32 = u.s.type_in(u.s.decl_type, d)
+            var vm : uint32 = kqtc.codegen.expr.vm_of(u, t, d)
+            var value : string = u.values.hex(u.s, u.s.type_in(u.s.decl_value, d), t)
+            if u.going() {
+                u.compat_consts.append(u.name_of(d) + "\t{vm}\t" + value)
+            }
+        }
+    }
+}
+
+/#
+The static variables of the instances of generic classes: declared before any
+code reads one, and before `__init__` gives them their values -- the rest of
+such a class is generated at the end, with the instances that are used.
+#/
+fn _instance_statics(var u : kqtc.codegen.session.Session) {
+    for var c in u.s.class_instances {
+        if u.s.pending.contains(c) or u.typing.is_external(c) {
+            continue
+        }
+        var block : int32 = u.s.tree.child(c, kqtc.frontend.ast.Role.BLOCK)
+        if block < 0 {
+            continue
+        }
+        for var member in u.s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+            var def : int32 = u.s.tree.child(member, kqtc.frontend.ast.Role.DECLARATIONS)
+            if def < 0 or u.s.tree.kinds[def] != kqtc.frontend.ast.NodeKind.VAR_DECL or not u.s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC) {
+                continue
+            }
+            kqtc.codegen.expr.use_class(u, c)
+            kqtc.codegen.expr.declare_static(u, c, def)
+            if not u.going() {
+                return
+            }
+        }
+    }
+}
+
+/#
+The global of the module declared by `d`, and its flags: a `val` is `GLOBAL_CONSTANT` (only the
+module's `__init__` writes it), and `GLOBAL_FROZEN` too when it is a reference to plain data,
+which `__init__` freezes once it has its value (a struct held by value is not frozen: an actor
+still copies what its fields reach).
+#/
+fn _global(var u : kqtc.codegen.session.Session, d : int32, var to_init : array<int32>) {
+    kqtc.codegen.unit._global_declared(u, d, to_init)
+    if not u.going() or u.typing.is_external(d) or u.s.tree.flag(d, kqtc.frontend.ast.Attr.MUTABLE) {
+        return
+    }
+    var flags : uint8 = kqtc.format.rtti.GLOBAL_CONSTANT
+    var vm : uint32 = kqtc.codegen.expr.vm_of(u, u.s.type_in(u.s.decl_type, d), d)
+    if u.class_of(vm) == kqtc.codegen.session.CLASS_REF and kqtc.frontend.sema.plain_module_val(u.s, d) {
+        flags |= kqtc.format.rtti.GLOBAL_FROZEN
+    }
+    u.obj.mark_global(u.name_of(d), flags)
+}
+
+fn _global_declared(var u : kqtc.codegen.session.Session, d : int32, var to_init : array<int32>) {
+    var t : int32 = u.s.type_in(u.s.decl_type, d)
+    var vm : uint32 = kqtc.codegen.expr.vm_of(u, t, d)
+    if not u.going() {
+        return
+    }
+    var name : string = u.name_of(d)
+    var exported : bool = u.s.tree.flag(d, kqtc.frontend.ast.Attr.EXPORT)
+    u.compat_vals[name] = not u.s.tree.flag(d, kqtc.frontend.ast.Attr.MUTABLE)
+    if u.typing.is_external(d) {
+        // a variable of a library: in another object -- one of a dynamic library is reached through its
+        // accessors (`__get_<name>`, `__set_<name>`: imports), no data of the program names it
+        if kqtc.codegen.typing.is_dynamic_var(u.typing, d) {
+            return
+        }
+        _ = u.obj.add_bss(name, vm, false, true)
+        return
+    }
+    if u.class_of(vm) == kqtc.codegen.session.CLASS_VALUE {
+        // a struct, a tuple or a function value of a module: its bytes in the bss (sized by its type), given its value by `__init__` (`leag`, then a field of its own type at 0)
+        if u.s.tree.child(d, kqtc.frontend.ast.Role.VALUE) >= 0 {
+            to_init.append(d)
+        }
+        _ = u.obj.add_bss(name, vm, exported, false)
+        return
+    }
+    var code : uint16 = u.s.types.codes[t]
+    if code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_LIST or code == kqtc.frontend.syntax.SYN_MAP {
+        // an array: made by `__init__` (its elements, or empty)
+        to_init.append(d)
+        _ = u.obj.add_bss(name, vm, exported, false)
+        return
+    }
+    var v : int32 = u.s.type_in(u.s.decl_value, d)
+    if v < 0 {
+        if u.s.tree.child(d, kqtc.frontend.ast.Role.VALUE) >= 0 {
+            u.stop(d, "variable of a module whose value the analysis did not keep")
+            return
+        }
+        _ = u.obj.add_bss(name, vm, exported, false)
+        return
+    }
+    var kind : uint16 = u.s.values.codes[v]
+    var raw : uint8 = u.s.values.raws[v]
+    if u.is_variant(vm) {
+        // a variant: the arm's tag then the value (as the VM's `loadg`/`storeg` lay it out); given its value by `__init__`
+        to_init.append(d)
+        _ = u.obj.add_bss(name, vm, exported, false)
+        return
+    }
+    if kind == kqtc.frontend.syntax.SYN_NIL {
+        // `nil`: the zero of a reference, which the bss holds -- the data section writes
+        // values of the base types only
+        _ = u.obj.add_bss(name, vm, exported, false)
+        return
+    }
+    var at_run_time : bool = u.s.values.runtime[v] or raw == kqtc.frontend.types.RAW_NONE or raw == kqtc.frontend.types.RAW_ITEMS
+    if at_run_time {
+        to_init.append(d)
+        _ = u.obj.add_bss(name, vm, exported, false)
+        return
+    }
+    if kind == kqtc.frontend.syntax.SYN_ENUM_OPERAND {
+        _ = u.obj.add_data(name, vm, kqtc.codegen.typing.immediate_int(vm, u.s.tree.int_value(cast<int32>(u.s.values.ints[v]), kqtc.frontend.ast.Attr.VALUE_INT)).operand(), exported)
+    } else if raw == kqtc.frontend.types.RAW_INT or raw == kqtc.frontend.types.RAW_BOOL or raw == kqtc.frontend.types.RAW_BIG {
+        _ = u.obj.add_data(name, vm, kqtc.codegen.typing.immediate_int(vm, u.s.values.ints[v]).operand(), exported)
+    } else if raw == kqtc.frontend.types.RAW_FLOAT {
+        _ = u.obj.add_data(name, vm, kqtc.codegen.typing.immediate_float(vm, u.s.values.floats[v]).operand(), exported)
+    } else if raw == kqtc.frontend.types.RAW_TEXT {
+        _ = u.obj.add_data(name, vm, kqtc.codegen.typing.immediate_text(vm, u.s.values.texts[v]).operand(), exported)
+    } else {
+        to_init.append(d)
+        _ = u.obj.add_bss(name, vm, exported, false)
+    }
+}
+
+/# The modules the unit imports, each once, in order -- those every unit imports first -- named as their initialisation is. #/
+fn _imported_names(u : kqtc.codegen.session.Session) -> array<string> {
+    var out : array<string> = []
+    for var lib in u.implicit_libs {
+        var name : string = lib.replace(".", "_")
+        if not out.contains(name) {
+            out.append(name)
+        }
+    }
+    for var imp in u.s.tree.children(u.root, kqtc.frontend.ast.Role.IMPORTS) {
+        // a module of a dynamic library: its `__init__` is run by the loader when the library is loaded
+        // (its `init_offset`), never by the program
+        if kqtc.codegen.unit._dynamic_import(u, imp) {
+            continue
+        }
+        var name : string = u.s.tree.name_of(imp).replace(".", "_")
+        if not out.contains(name) {
+            out.append(name)
+        }
+    }
+    return out
+}
+
+/# Whether the import `imp` names a module read from a dynamic library (`Attr.DYNAMIC` on its declaration). #/
+fn _dynamic_import(u : kqtc.codegen.session.Session, imp : int32) -> bool {
+    var name : string = u.s.tree.name_of(imp)
+    var m : int32 = u.s.node_named(u.s.root_table, name, true)
+    if m < 0 and name.contains(".") {
+        m = u.s.node_named(u.s.root_table, name.substring(0, name.find(".")), true)
+    }
+    return m >= 0 and u.s.tree.kinds[m] == kqtc.frontend.ast.NodeKind.MODULE_DECL and u.s.tree.flag(m, kqtc.frontend.ast.Attr.DYNAMIC)
+}
+
+/# The exported variables of the unit and of its modules: those a dynamic library gives accessors. #/
+fn _wrapped(u : kqtc.codegen.session.Session, block : int32, var out : array<int32>) {
+    if block < 0 {
+        return
+    }
+    for var m in u.s.tree.children(block, kqtc.frontend.ast.Role.MODULES) {
+        kqtc.codegen.unit._wrapped(u, u.s.tree.child(m, kqtc.frontend.ast.Role.BLOCK), out)
+    }
+    for var d in u.s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        var kind : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[d]
+        if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            kqtc.codegen.unit._wrapped(u, u.s.tree.child(d, kqtc.frontend.ast.Role.BLOCK), out)
+        } else if kind == kqtc.frontend.ast.NodeKind.VAR_DECL and u.s.tree.flag(d, kqtc.frontend.ast.Attr.EXPORT) and not u.typing.is_external(d) {
+            out.append(d)
+        } else if kind == kqtc.frontend.ast.NodeKind.CLASS_DECL and u.s.tree.flag(d, kqtc.frontend.ast.Attr.EXPORT) and not u.typing.is_external(d) and not kqtc.codegen.vmtypes.is_generic(u.typing, d) {
+            // the static variables of an exported class: globals of the module, reached the same way
+            var members : int32 = u.s.tree.child(d, kqtc.frontend.ast.Role.BLOCK)
+            if members >= 0 {
+                for var member in u.s.tree.children(members, kqtc.frontend.ast.Role.MEMBERS) {
+                    var def : int32 = u.s.tree.child(member, kqtc.frontend.ast.Role.DECLARATIONS)
+                    if def >= 0 and u.s.tree.kinds[def] == kqtc.frontend.ast.NodeKind.VAR_DECL and u.s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC) {
+                        out.append(def)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/# The accessors of the variable `d` a dynamic library exports: `__get_<name>()`
+   returns its value (a struct or a tuple in slots, the caller reserving them), `__set_<name>(value)` writes it as
+   `<name> = value` would, `__addr_<name>()` returns the address of its bytes (`&name`). All exported: a program
+   imports them. A `val` has no setter: nothing assigns it, and only its module's `__init__` may write a
+   `GLOBAL_CONSTANT` global (the load-time verifier refuses any other function that does). #/
+fn _accessors(var u : kqtc.codegen.session.Session, d : int32) {
+    var t : int32 = u.s.type_in(u.s.decl_type, d)
+    var vm : uint32 = kqtc.codegen.expr.vm_of(u, t, d)
+    if not u.going() {
+        return
+    }
+    var name : string = kqtc.codegen.expr.global_name(u, d, d)
+    if not u.going() {
+        return
+    }
+    var getter : string = "__get_" + name
+    var setter : string = "__set_" + name
+    var address : string = "__addr_" + name
+    u.own[address] = true
+    u.enter(-1, address)
+    u.frame = kqtc.codegen.frame.Frame(0)
+    u.fb.return_type = kqtc.codegen.session.VM_ADDRESS
+    var at : int32 = kqtc.codegen.expr.temp(u, 1, d)
+    _ = u.fb.lea_global(at, name)
+    _ = u.fb.abc(cast<uint8>(u.op("RET")), at, 0, 0)
+    u.leave()
+    u.obj.export_function(address)
+    u.own[getter] = true
+    u.enter(-1, getter)
+    u.frame = kqtc.codegen.frame.Frame(0)
+    u.fb.return_type = vm
+    if u.class_of(vm) == kqtc.codegen.session.CLASS_VALUE {
+        u.fb.composite_result = true
+        // a composite held by the module: its bytes read whole through a field of its own type at 0
+        var a : int32 = kqtc.codegen.expr.temp(u, 1, d)
+        _ = u.fb.lea_global(a, name)
+        var c : int32 = kqtc.codegen.expr.temp_of(u, vm, d)
+        _ = u.fb.get_field(c, a, kqtc.codegen.expr.whole_field(u, vm), false)
+        _ = u.fb.abc(cast<uint8>(u.op("RET")), c, 0, 0)
+    } else {
+        var g : int32 = kqtc.codegen.expr.temp(u, 1, d)
+        _ = u.fb.load_global(g, name)
+        _ = u.fb.abc(cast<uint8>(u.op("RET")), g, 0, 0)
+    }
+    u.leave()
+    u.obj.export_function(getter)
+    if not u.typing.is_external(d) and not u.s.tree.flag(d, kqtc.frontend.ast.Attr.MUTABLE) {
+        return
+    }
+    u.own[setter] = true
+    u.enter(-1, setter)
+    var p : int32 = cast<int32>(u.fb.param("value", vm, u.slots_of(vm)))
+    u.frame = kqtc.codegen.frame.Frame(u.fb.first_local_slot())
+    u.fb.return_type = kqtc.codegen.session.VM_NONE
+    var v : kqtc.codegen.expr.Val = kqtc.codegen.expr.Val(kqtc.codegen.expr.SLOT)
+    v.slot = p
+    v.vm = vm
+    v.lang = t
+    kqtc.codegen.stmt.store(u, d, v, vm, d)
+    _ = u.fb.abc(cast<uint8>(u.op("RET0")), 0, 0, 0)
+    u.leave()
+    u.obj.export_function(setter)
+}
+
+/# `__init__<unit>`: the variables of `to_init` given their values. #/
+fn _init_function(var u : kqtc.codegen.session.Session, name : string, to_init : array<int32>) {
+    u.own[name] = true
+    u.enter(-1, name)
+    u.frame = kqtc.codegen.frame.Frame(0)
+    u.fb.return_type = kqtc.codegen.session.VM_NONE
+    if name != "__init__main" {
+        // a module's: once (a guard in its data, exported -- several importers call it), its imports' first
+        // (`encoding.markdown`'s `__init__` initialises `encoding.html`, whose tables the program
+        // never names: a nil map otherwise)
+        var guard : string = "__initialized__" + name.substring(8, cast<int32>(name.len()))
+        if not u.obj.has_global(guard) {
+            _ = u.obj.add_bss(guard, kqtc.codegen.session.VM_BOOL, true, false)
+        }
+        var g : int32 = u.frame.alloc(1)
+        _ = u.fb.load_global(g, guard)
+        var first : string = u.new_label("__init_first")
+        _ = u.fb.jump(cast<uint8>(u.op("JZ")), g, first)
+        _ = u.fb.abc(cast<uint8>(u.op("RET0")), 0, 0, 0)
+        u.fb.label(first)
+        _ = u.fb.abx(cast<uint8>(u.op("LOADK")), g, cast<uint32>(u.fb.k_int(kqtc.codegen.session.VM_BOOL, 1)))
+        _ = u.fb.store_global(g, guard)
+        for var dep in kqtc.codegen.unit._imported_names(u) {
+            var dep_init : string = "__init__" + dep
+            if dep_init == name {
+                continue
+            }
+            if not u.own.contains(dep_init) {
+                u.external_function(dep_init)
+            }
+            _ = u.fb.call(g, dep_init, 0)
+        }
+        u.frame.release_to(0)
+    }
+    for var d in to_init {
+        if not u.going() {
+            return
+        }
+        var t : int32 = u.s.type_in(u.s.decl_type, d)
+        var vm : uint32 = kqtc.codegen.expr.vm_of(u, t, d)
+        var value : int32 = u.s.tree.child(d, kqtc.frontend.ast.Role.VALUE)
+        if not u.going() {
+            return
+        }
+        var mark : int32 = u.frame.top
+        // A static variable of an instance of a generic class is one variable for
+        // every unit that makes the instance: given its value once, by the first
+        // of them to start (a guard beside it, shared like it).
+        var given : string = ""
+        var owner : int32 = kqtc.codegen.expr.owner_of(u, d)
+        if owner >= 0 and u.s.instance_of.contains(owner) {
+            var guard : string = kqtc.codegen.expr.global_name(u, d, d) + "@given"
+            if not u.going() {
+                return
+            }
+            if not u.obj.has_global(guard) {
+                _ = u.obj.add_bss(guard, kqtc.codegen.session.VM_BOOL, u.s.tree.flag(owner, kqtc.frontend.ast.Attr.EXPORT), false)
+            }
+            var gs : int32 = u.frame.alloc(1)
+            _ = u.fb.load_global(gs, guard)
+            var first : string = u.new_label("__static_first")
+            given = u.new_label("__static_given")
+            _ = u.fb.jump(cast<uint8>(u.op("JZ")), gs, first)
+            _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, given)
+            u.fb.label(first)
+            _ = u.fb.abx(cast<uint8>(u.op("LOADK")), gs, cast<uint32>(u.fb.k_int(kqtc.codegen.session.VM_BOOL, 1)))
+            _ = u.fb.store_global(gs, guard)
+        }
+        var v : kqtc.codegen.expr.Val = kqtc.codegen.expr.Val(kqtc.codegen.expr.LIT)
+        if value >= 0 {
+            kqtc.codegen.stmt.value_first(u, value)
+            if not u.going() {
+                return
+            }
+            v = kqtc.codegen.expr.compile(u, value, t)
+        } else if u.s.types.codes[t] == kqtc.frontend.syntax.SYN_MAP {
+            var made : int32 = kqtc.codegen.expr.temp(u, 1, d)
+            kqtc.codegen.expr.new_map(u, made, t, d)
+            v = kqtc.codegen.expr.Val(kqtc.codegen.expr.SLOT)
+            v.slot = made
+            v.vm = vm
+            v.temp = true
+        } else {
+            // an array declared without a value: a new one (empty, or of its size)
+            var made : int32 = kqtc.codegen.expr.temp(u, 1, d)
+            kqtc.codegen.expr.new_array(u, made, vm, d)
+            v = kqtc.codegen.expr.Val(kqtc.codegen.expr.SLOT)
+            v.slot = made
+            v.vm = vm
+            v.temp = true
+        }
+        if not u.going() {
+            return
+        }
+        if owner < 0 and kqtc.frontend.sema.plain_module_val(u.s, d) {
+            // A `val` of plain data: frozen once it has its value, so that every actor reads it in
+            // place (spec 10.6 rule 8). It holds no class instance: no `transient` to give again.
+            v = kqtc.codegen.expr.frozen_in_place(u, v, d)
+            if not u.going() {
+                return
+            }
+        }
+        kqtc.codegen.stmt.store(u, d, v, vm, d)
+        kqtc.codegen.expr.release(u, mark)
+        if given.len() > 0 {
+            u.fb.label(given)
+        }
+    }
+    if name != "__init__main" and u.extra_init.len() > 0 {
+        // `--init f` of a dynamic library: `f` once the variables have their values
+        var hook : string = kqtc.codegen.unit._hook_name(u, u.extra_init, "Init")
+        if not u.going() {
+            return
+        }
+        var hd : int32 = u.frame.alloc(1)
+        _ = u.fb.call(hd, hook, 0)
+        u.frame.release_to(0)
+    }
+    _ = u.fb.abc(cast<uint8>(u.op("RET0")), 0, 0, 0)
+    u.leave()
+}
+
+/# The symbol of the function `name` of the unit a hook (`--init`, `--fini`) names; refused when there is none
+   ("Init function 'f' not found"). #/
+fn _hook_name(var u : kqtc.codegen.session.Session, name : string, what : string) -> string {
+    var found : string = kqtc.codegen.unit._function_named(u, u.root, name)
+    if found.len() == 0 {
+        u.stop(u.root, what + " function '" + name + "' not found")
+    }
+    return found
+}
+
+fn _function_named(var u : kqtc.codegen.session.Session, n : int32, name : string) -> string {
+    var c : int32 = u.s.tree.firsts[n]
+    while c >= 0 {
+        var k : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[c]
+        if k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and u.s.name_of(c) == name and u.s.tree.child(c, kqtc.frontend.ast.Role.TYPE_PARAMS) < 0 {
+            return u.name_of(c)
+        }
+        if k == kqtc.frontend.ast.NodeKind.BLOCK or k == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            var inner : string = kqtc.codegen.unit._function_named(u, c, name)
+            if inner.len() > 0 {
+                return inner
+            }
+        }
+        c = u.s.tree.nexts[c]
+    }
+    return ""
+}
+
+/# `--fini f` of a dynamic library: `__fini__<module>`, a function calling `f`, exported (the linker names it the
+   library's fini). #/
+fn _fini_function(var u : kqtc.codegen.session.Session, module_name : string) {
+    var hook : string = kqtc.codegen.unit._hook_name(u, u.extra_fini, "Fini")
+    if not u.going() {
+        return
+    }
+    var name : string = "__fini__" + module_name
+    u.own[name] = true
+    u.enter(-1, name)
+    u.frame = kqtc.codegen.frame.Frame(0)
+    u.fb.return_type = kqtc.codegen.session.VM_NONE
+    var hd : int32 = u.frame.alloc(1)
+    _ = u.fb.call(hd, hook, 0)
+    _ = u.fb.abc(cast<uint8>(u.op("RET0")), 0, 0, 0)
+    u.leave()
+    u.obj.export_function(name)
+}
+
+/# The functions of `block` and of the modules in it. #/
+fn _functions(var u : kqtc.codegen.session.Session, block : int32, is_program : bool, init_name : string) {
+    if block < 0 {
+        return
+    }
+    for var m in u.s.tree.children(block, kqtc.frontend.ast.Role.MODULES) {
+        kqtc.codegen.unit._functions(u, u.s.tree.child(m, kqtc.frontend.ast.Role.BLOCK), is_program, init_name)
+    }
+    for var d in u.s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        if not u.going() {
+            return
+        }
+        var kind : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[d]
+        match (kind) {
+            kqtc.frontend.ast.NodeKind.MODULE_DECL: kqtc.codegen.unit._functions(u, u.s.tree.child(d, kqtc.frontend.ast.Role.BLOCK), is_program, init_name)
+            kqtc.frontend.ast.NodeKind.FUNCTION_DECL: {
+                var name : string = u.name_of(d)
+                if not u.own.contains(name) {
+                    continue
+                }
+                var prologue : array<string> = []
+                var entry : bool = is_program and u.s.name_of(d) == u.s.entry_name and u.s.tree.parents[d] == block
+                if entry {
+                    // the is_program's entry: the modules imported initialised, then its own variables
+                    for var dep in kqtc.codegen.unit._imported_names(u) {
+                        prologue.append("__init__" + dep)
+                    }
+                    prologue.append(init_name)
+                    name = u.s.entry_name     // `main`, or the function `-e` names (`-e start`: the linker's entry)
+                    u.own[name] = true
+                }
+                kqtc.codegen.function.convert(u, d, name, prologue, entry)
+                if not u.going() {
+                    return
+                }
+                // every function the unit defines is a symbol of its object (see `_convert_extensions`)
+                if u.obj.has_function(name) {
+                    u.obj.export_function(name)
+                    if u.s.tree.flag(d, kqtc.frontend.ast.Attr.REQUIRED) {
+                        u.obj.require_function(name)   // kept by the linker, called or not
+                    }
+                }
+            }
+            kqtc.frontend.ast.NodeKind.CLASS_DECL: kqtc.codegen.classes.convert(u, d)
+            _: {
+            }
+        }
+    }
+}
+
+/# Whether the extension `ext` is generic: without a type, or of a type its instances are made for -- an instance never is. #/
+export fn extension_is_generic(u : kqtc.codegen.typing.Session, ext : int32) -> bool {
+    if not u.s.decl_type.contains(ext) or u.s.decl_type[ext] < 0 {
+        return true
+    }
+    if u.s.ext_instance.contains(ext) {
+        return false
+    }
+    return kqtc.frontend.sema.extension_generic(u.s, u.s.decl_type[ext])
+}

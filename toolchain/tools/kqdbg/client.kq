@@ -1,0 +1,860 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqdbg
+
+import process
+import encoding.json
+import encoding.codecs
+import convert
+import os
+import fs
+
+// ===========================================================================
+// High-Level DAP Client
+// ===========================================================================
+
+// The C VM's DAP adapter: $KOLOQ_VM_C99_PATH when set, else the launcher the
+// C VM build installs in $KOLOQ_STD_BIN (that directory is not necessarily on
+// PATH), else koloq-dap looked up on PATH.
+fn c99_adapter_path() -> string {
+    var explicit : string = os.get_env_or("KOLOQ_VM_C99_PATH", "")
+    if explicit.len() > 0 {
+        return explicit
+    }
+    var name : string = "koloq-dap"
+    if os.platform() == "windows" {
+        name = name + ".exe"
+    }
+    var bin : string = os.get_env_or("KOLOQ_STD_BIN", "")
+    if bin.len() > 0 and fs.exists(bin + "/" + name) {
+        return bin + "/" + name
+    }
+    return name
+}
+
+// Splits a command line like a shell: spaces separate words, single and
+// double quotes group them (the quotes are removed).
+fn split_command_line(line : string) -> array<string> {
+    var words : array<string> = []
+    var cur : string = ""
+    var in_word : bool = false
+    var quote : char = ' '
+    var quoted : bool = false
+    var i : int32 = 0
+    while i < line.len() {
+        var c : char = line[i]
+        if quoted {
+            if c == quote {
+                quoted = false
+            } else {
+                cur = cur + cast<string>(c)
+            }
+        } else if c == '"' or c == '\'' {
+            quoted = true
+            quote = c
+            in_word = true
+        } else if c == ' ' or c == '\t' {
+            if in_word {
+                words.append(cur)
+                cur = ""
+                in_word = false
+            }
+        } else {
+            cur = cur + cast<string>(c)
+            in_word = true
+        }
+        i = i + 1
+    }
+    if in_word {
+        words.append(cur)
+    }
+    return words
+}
+
+class DapClient {
+    var transport : DapTransport
+    var is_connected : bool
+    var is_launched : bool
+    var is_stopped : bool
+    var is_terminated : bool
+    var last_stopped_thread_id : int32
+    var last_stop_reason : string
+    var last_stop_text : string
+    var last_hit_ids : array<int32>
+    var exit_code : int32
+    // The adapter itself died (its process exited, or its stdout closed).
+    var adapter_dead : bool
+    var capabilities : encoding.json.JsonValue
+    var initialized_seen : bool
+    var output_buffer : array<string>
+    var console_buffer : array<string>
+    var message_buffer : array<string>
+    var cached_loaded_sources : array<string>
+    var loaded_sources_fetched : bool
+    var has_new_stop : bool
+    var threads_changed : bool
+    var launch_error : string
+    // why the adapter refused the last stackTrace (a thread running native code), else ""
+    var last_stack_error : string
+
+    fn reset_state() var {
+        self.is_connected = false
+        self.is_launched = false
+        self.is_stopped = false
+        self.has_new_stop = false
+        self.is_terminated = false
+        self.adapter_dead = false
+        self.last_stopped_thread_id = 1
+        self.last_stop_reason = ""
+        self.last_stop_text = ""
+        self.last_hit_ids = []
+        self.exit_code = 0
+        self.capabilities = encoding.json.json_object()
+        self.initialized_seen = false
+        self.output_buffer = []
+        self.console_buffer = []
+        self.message_buffer = []
+        self.cached_loaded_sources = []
+        self.loaded_sources_fetched = false
+        self.threads_changed = false
+        self.launch_error = ""
+        self.last_stack_error = ""
+    }
+
+    fn init() var {
+        self.reset_state()
+    }
+
+    // The adapter command: --adapter-cmd (quotes respected), else the C VM's
+    // (c99_adapter_path()). The environment is inherited as it is.
+    fn adapter_command(adapter_cmd : string, vm_type : string) -> process.Command {
+        if adapter_cmd.len() > 0 {
+            var parts : array<string> = split_command_line(adapter_cmd)
+            if parts.len() > 0 {
+                var c : process.Command = process.Command.create(parts[0])
+                var pi : int32 = 1
+                while pi < parts.len() {
+                    _ = c.arg(parts[pi])
+                    pi = pi + 1
+                }
+                return c
+            }
+        }
+        return process.Command.create(c99_adapter_path())
+    }
+
+    // initialize + launch, then waits (2 s at most) for `initialized`: the
+    // caller sends its breakpoints, then configuration_done().
+    fn connect_and_launch(nxe_path : string, adapter_cmd : string = "", vm_type : string = "c99") var -> bool {
+        self.reset_state()
+        var cmd : process.Command = self.adapter_command(adapter_cmd, vm_type)
+        _ = cmd.stdin(process.Stdio.PIPE)
+        _ = cmd.stdout(process.Stdio.PIPE)
+        _ = cmd.stderr(process.Stdio.PIPE)
+
+        var child : process.Child
+        try {
+            child = cmd.start()
+        } catch (e : process.ProcessException) {
+            self.launch_error = "Failed to start DAP transport: cannot run the adapter"
+            return false
+        }
+        self.transport = DapTransport(child)
+        self.is_connected = true
+
+        var init_args : encoding.json.JsonValue = encoding.json.json_object()
+        init_args.set("clientID", encoding.json.json_string("koloq-dbg"))
+        init_args.set("clientName", encoding.json.json_string("koloq-dbg Visual TUI Debugger"))
+        init_args.set("adapterID", encoding.json.json_string("koloq"))
+        init_args.set("linesStartAt1", encoding.json.json_bool(true))
+        init_args.set("columnsStartAt1", encoding.json.json_bool(true))
+        init_args.set("supportsVariableType", encoding.json.json_bool(true))
+        init_args.set("supportsVariablePaging", encoding.json.json_bool(false))
+        init_args.set("supportsRunInTerminalRequest", encoding.json.json_bool(false))
+        init_args.set("locale", encoding.json.json_string("en-US"))
+        var init_seq : int32 = self.transport.send_request("initialize", init_args)
+        var init_res : encoding.json.JsonValue = self.transport.wait_for_response(init_seq, 5000)
+        if init_res.is_null() {
+            self.launch_error = "Timeout/Error during DAP initialize"
+            return false
+        }
+        if not DapClient.succeeded(init_res) {
+            self.launch_error = "DAP initialize failed: " + DapClient.message_of(init_res)
+            return false
+        }
+        if init_res.has("body") and init_res["body"].is_object() {
+            self.capabilities = init_res.get("body")
+        }
+
+        var launch_args : encoding.json.JsonValue = encoding.json.json_object()
+        launch_args.set("program", encoding.json.json_string(nxe_path))
+        launch_args.set("stopOnEntry", encoding.json.json_bool(true))
+        launch_args.set("noDebug", encoding.json.json_bool(false))
+        var launch_seq : int32 = self.transport.send_request("launch", launch_args)
+        var launch_res : encoding.json.JsonValue = self.transport.wait_for_response(launch_seq, 5000)
+        if launch_res.is_null() {
+            self.launch_error = "Timeout during DAP launch"
+            return false
+        }
+        if not DapClient.succeeded(launch_res) {
+            self.launch_error = "DAP launch failed: " + DapClient.message_of(launch_res)
+            return false
+        }
+
+        var waited : int32 = 0
+        while not self.initialized_seen and waited < 40 and self.transport.is_running {
+            self.transport.poll_incoming(50)
+            _ = self.process_events()
+            waited = waited + 1
+        }
+        self.is_launched = true
+        return true
+    }
+
+    // Exception filters the adapter marks as default, then
+    // configurationDone. With stopOnEntry the answer comes once the entry
+    // stop is reported, so the program is stopped when this returns.
+    fn configuration_done() var {
+        if not self.is_connected { return }
+        var filters : array<string> = []
+        if self.capabilities.has("exceptionBreakpointFilters") {
+            var fl : encoding.json.JsonValue = self.capabilities.get("exceptionBreakpointFilters")
+            var i : int32 = 0
+            while i < fl.len() {
+                var f : encoding.json.JsonValue = fl.at(i)
+                if f.has("filter") and f.has("default") and f["default"].as_bool() {
+                    filters.append(f["filter"].as_string())
+                }
+                i = i + 1
+            }
+        }
+        _ = self.set_exception_breakpoints(filters)
+        var done : bool = true
+        if self.capabilities.has("supportsConfigurationDoneRequest") {
+            done = self.capabilities["supportsConfigurationDoneRequest"].as_bool()
+        }
+        if done {
+            var seq : int32 = self.transport.send_request("configurationDone", encoding.json.json_object())
+            _ = self.transport.wait_for_response(seq, 5000)
+        }
+        _ = self.process_events()
+    }
+
+    static fn succeeded(res : encoding.json.JsonValue) -> bool {
+        return res.is_object() and res.has("success") and res["success"].as_bool()
+    }
+
+    static fn message_of(res : encoding.json.JsonValue) -> string {
+        if res.is_object() and res.has("message") {
+            return res["message"].as_string()
+        }
+        return "unknown error"
+    }
+
+    fn cap(name : string) -> bool {
+        return self.capabilities.has(name) and self.capabilities.get(name).as_bool()
+    }
+
+    // Handles every event the transport has buffered. Returns whether
+    // anything the UI shows changed.
+    fn process_events() var -> bool {
+        var changed : bool = false
+        var msgs : array<encoding.json.JsonValue> = self.transport.read_available_messages()
+        var i : int32 = 0
+        while i < msgs.len() {
+            var msg : encoding.json.JsonValue = msgs[i]
+            if msg.is_object() and msg.has("type") and msg["type"].as_string() == "event" and msg.has("event") {
+                self.handle_event(msg["event"].as_string(), msg)
+                changed = true
+            }
+            i = i + 1
+        }
+        return changed
+    }
+
+    fn handle_event(ev_name : string, msg : encoding.json.JsonValue) var {
+        var b : encoding.json.JsonValue = encoding.json.json_object()
+        if msg.has("body") and msg["body"].is_object() {
+            b = msg.get("body")
+        }
+        if ev_name == "initialized" {
+            self.initialized_seen = true
+        } else if ev_name == "stopped" {
+            self.is_stopped = true
+            self.has_new_stop = true
+            self.last_hit_ids = []
+            self.last_stop_text = ""
+            if b.has("threadId") {
+                self.last_stopped_thread_id = cast<int32>(b["threadId"].as_int())
+            }
+            if b.has("reason") {
+                self.last_stop_reason = b["reason"].as_string()
+            }
+            if b.has("text") {
+                self.last_stop_text = b["text"].as_string()
+            } else if b.has("description") {
+                self.last_stop_text = b["description"].as_string()
+            }
+            if b.has("hitBreakpointIds") {
+                var ids : encoding.json.JsonValue = b.get("hitBreakpointIds")
+                var k : int32 = 0
+                while k < ids.len() {
+                    self.last_hit_ids.append(cast<int32>(ids[k].as_int()))
+                    k = k + 1
+                }
+            }
+            self.message_buffer.append("[koloq-dbg] Stopped (reason: " + self.last_stop_reason + ", threadId: " + self.last_stopped_thread_id.to_string() + ")")
+        } else if ev_name == "continued" {
+            self.is_stopped = false
+        } else if ev_name == "output" {
+            var cat : string = "stdout"
+            if b.has("category") {
+                cat = b["category"].as_string()
+            }
+            if b.has("output") {
+                var out_lines : array<string> = b["output"].as_string().split("\n")
+                var oli : int32 = 0
+                while oli < out_lines.len() {
+                    var o_line : string = out_lines[oli]
+                    if o_line.len() > 0 or oli < out_lines.len() - 1 {
+                        if cat == "stdout" {
+                            self.output_buffer.append(o_line)
+                        } else if cat == "console" {
+                            // What logpoints print (DAP gives no breakpoint id).
+                            self.console_buffer.append(o_line)
+                        } else {
+                            self.message_buffer.append("[" + cat + "] " + o_line)
+                        }
+                    }
+                    oli = oli + 1
+                }
+            }
+        } else if ev_name == "thread" {
+            self.threads_changed = true
+            var reason : string = ""
+            if b.has("reason") { reason = b["reason"].as_string() }
+            var tid : int32 = 0
+            if b.has("threadId") { tid = cast<int32>(b["threadId"].as_int()) }
+            self.message_buffer.append("[koloq-dbg] Actor thread " + tid.to_string() + " " + reason)
+        } else if ev_name == "terminated" {
+            if not self.is_terminated {
+                self.message_buffer.append("[koloq-dbg] Program terminated.")
+            }
+            self.is_terminated = true
+            self.is_stopped = false
+        } else if ev_name == "exited" {
+            if b.has("exitCode") {
+                self.exit_code = cast<int32>(b["exitCode"].as_int())
+            }
+            if self.exit_code == 0 {
+                self.message_buffer.append("[koloq-dbg] Program exited with code 0.")
+            } else {
+                self.message_buffer.append("[koloq-dbg] Program crashed / exited with error code " + self.exit_code.to_string() + ".")
+            }
+            self.is_terminated = true
+            self.is_stopped = false
+        }
+    }
+
+    // Once per UI tick. Returns whether the UI must refresh: an event came,
+    // or the adapter just died. Nothing new, nothing to redo.
+    fn poll_events() var -> bool {
+        if not self.is_connected { return false }
+        var changed : bool = self.process_events()
+        if not self.transport.is_running and not self.adapter_dead {
+            self.adapter_dead = true
+            self.is_stopped = false
+            if not self.is_terminated {
+                self.is_terminated = true
+                self.exit_code = self.transport.exit_code
+                if self.exit_code == 0 {
+                    self.message_buffer.append("[koloq-dbg] Program exited with code 0.")
+                } else {
+                    self.message_buffer.append("[koloq-dbg] Program crashed / exited with error code " + self.exit_code.to_string() + ".")
+                }
+            }
+            changed = true
+        }
+        return changed
+    }
+
+    fn fetch_new_output() var -> array<string> {
+        var res : array<string> = []
+        var i : int32 = 0
+        while i < self.output_buffer.len() {
+            res.append(self.output_buffer[i])
+            i = i + 1
+        }
+        self.output_buffer.clear()
+        return res
+    }
+
+    fn fetch_new_console() var -> array<string> {
+        var res : array<string> = []
+        var i : int32 = 0
+        while i < self.console_buffer.len() {
+            res.append(self.console_buffer[i])
+            i = i + 1
+        }
+        self.console_buffer.clear()
+        return res
+    }
+
+    fn fetch_new_messages() var -> array<string> {
+        var res : array<string> = []
+        var i : int32 = 0
+        while i < self.message_buffer.len() {
+            res.append(self.message_buffer[i])
+            i = i + 1
+        }
+        self.message_buffer.clear()
+        return res
+    }
+
+    // The last lines of the adapter's stderr.
+    fn adapter_stderr() -> array<string> {
+        if not self.is_connected { return [] }
+        return self.transport.stderr_lines
+    }
+
+    fn usable() -> bool {
+        return self.is_connected and self.transport.is_running
+    }
+
+    // Sends an execution request; false (nothing sent) when the adapter is
+    // gone: a caller logs it instead of crashing.
+    fn exec_request(command : string, thread_id : int32) var -> bool {
+        if not self.usable() { return false }
+        self.is_stopped = false
+        self.has_new_stop = false
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        args.set("threadId", encoding.json.json_int(thread_id))
+        _ = self.transport.send_request(command, args)
+        return true
+    }
+
+    fn continue_execution(thread_id : int32) var -> bool {
+        return self.exec_request("continue", thread_id)
+    }
+
+    fn step_into(thread_id : int32) var -> bool {
+        return self.exec_request("stepIn", thread_id)
+    }
+
+    fn step_over(thread_id : int32) var -> bool {
+        return self.exec_request("next", thread_id)
+    }
+
+    fn step_out(thread_id : int32) var -> bool {
+        return self.exec_request("stepOut", thread_id)
+    }
+
+    fn pause(thread_id : int32) var -> bool {
+        if not self.usable() { return false }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        args.set("threadId", encoding.json.json_int(thread_id))
+        _ = self.transport.send_request("pause", args)
+        return true
+    }
+
+    fn disconnect() var {
+        if not self.is_connected { return }
+        if self.transport.is_running {
+            var args : encoding.json.JsonValue = encoding.json.json_object()
+            args.set("restart", encoding.json.json_bool(false))
+            args.set("terminateDebuggee", encoding.json.json_bool(true))
+            var seq : int32 = self.transport.send_request("disconnect", args)
+            _ = self.transport.wait_for_response(seq, 1000)
+        }
+        self.transport.stop()
+        self.reset_state()
+    }
+
+    static fn breakpoint_results(res : encoding.json.JsonValue) -> array<BreakpointResult> {
+        var out : array<BreakpointResult> = []
+        if not (res.is_object() and res.has("body") and res["body"].has("breakpoints")) {
+            return out
+        }
+        var arr : encoding.json.JsonValue = res["body"].get("breakpoints")
+        var i : int32 = 0
+        while i < arr.len() {
+            var item : encoding.json.JsonValue = arr.at(i)
+            var verified : bool = item.has("verified") and item["verified"].as_bool()
+            var line : int32 = 0
+            if item.has("line") { line = cast<int32>(item["line"].as_int()) }
+            var msg : string = ""
+            if item.has("message") { msg = item["message"].as_string() }
+            var aid : int32 = 0
+            if item.has("id") { aid = cast<int32>(item["id"].as_int()) }
+            out.append(BreakpointResult(verified, line, msg, aid))
+            i = i + 1
+        }
+        return out
+    }
+
+    // setBreakpoints for one file: its enabled line breakpoints and
+    // logpoints, in order. One result per breakpoint sent.
+    fn set_source_breakpoints_with_info(file_path : string, bps : array<BreakpointInfo>) var -> array<BreakpointResult> {
+        if not self.usable() { return [] }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        var src : encoding.json.JsonValue = encoding.json.json_object()
+        src.set("path", encoding.json.json_string(file_path))
+        args.set("source", src)
+        var bps_arr : encoding.json.JsonValue = encoding.json.json_array()
+        var i : int32 = 0
+        while i < bps.len() {
+            var bp : BreakpointInfo = bps[i]
+            var bp_obj : encoding.json.JsonValue = encoding.json.json_object()
+            bp_obj.set("line", encoding.json.json_int(bp.line))
+            if bp.condition.len() > 0 {
+                bp_obj.set("condition", encoding.json.json_string(bp.condition))
+            }
+            if bp.hit_condition.len() > 0 {
+                bp_obj.set("hitCondition", encoding.json.json_string(bp.hit_condition))
+            }
+            if bp.log_message.len() > 0 {
+                bp_obj.set("logMessage", encoding.json.json_string(bp.log_message))
+            }
+            bps_arr.push(bp_obj)
+            i = i + 1
+        }
+        args.set("breakpoints", bps_arr)
+        var seq : int32 = self.transport.send_request("setBreakpoints", args)
+        return DapClient.breakpoint_results(self.transport.wait_for_response(seq, 2000))
+    }
+
+    fn set_function_breakpoints(bps : array<BreakpointInfo>) var -> array<BreakpointResult> {
+        if not self.usable() { return [] }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        var arr : encoding.json.JsonValue = encoding.json.json_array()
+        var i : int32 = 0
+        while i < bps.len() {
+            var bp : BreakpointInfo = bps[i]
+            var o : encoding.json.JsonValue = encoding.json.json_object()
+            o.set("name", encoding.json.json_string(bp.function_name))
+            if bp.condition.len() > 0 {
+                o.set("condition", encoding.json.json_string(bp.condition))
+            }
+            if bp.hit_condition.len() > 0 {
+                o.set("hitCondition", encoding.json.json_string(bp.hit_condition))
+            }
+            arr.push(o)
+            i = i + 1
+        }
+        args.set("breakpoints", arr)
+        var seq : int32 = self.transport.send_request("setFunctionBreakpoints", args)
+        return DapClient.breakpoint_results(self.transport.wait_for_response(seq, 2000))
+    }
+
+    fn set_exception_breakpoints(filters : array<string>) var -> bool {
+        if not self.usable() { return false }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        var arr : encoding.json.JsonValue = encoding.json.json_array()
+        var i : int32 = 0
+        while i < filters.len() {
+            arr.push(encoding.json.json_string(filters[i]))
+            i = i + 1
+        }
+        args.set("filters", arr)
+        var seq : int32 = self.transport.send_request("setExceptionBreakpoints", args)
+        return DapClient.succeeded(self.transport.wait_for_response(seq, 2000))
+    }
+
+    fn data_breakpoint_info(name : string, frame_id : int32) var -> DataBreakpointTarget {
+        var t : DataBreakpointTarget = DataBreakpointTarget("", "")
+        if not self.usable() { return t }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        args.set("name", encoding.json.json_string(name))
+        if frame_id >= 0 {
+            args.set("frameId", encoding.json.json_int(frame_id))
+        }
+        var seq : int32 = self.transport.send_request("dataBreakpointInfo", args)
+        var res : encoding.json.JsonValue = self.transport.wait_for_response(seq, 2000)
+        if res.is_object() and res.has("body") {
+            var b : encoding.json.JsonValue = res.get("body")
+            if b.has("dataId") and not b["dataId"].is_null() {
+                t.data_id = b["dataId"].as_string()
+                // The address and size lead the id: "0xADDR:size[:...]".
+                var parts : array<string> = t.data_id.split(":")
+                if parts.len() > 0 { t.address = parse_address(parts[0]) }
+                if parts.len() > 1 {
+                    try { t.size = parts[1].parse_int32() } catch (e : convert.ConvertException) {}
+                }
+            }
+            if b.has("description") {
+                t.description = b["description"].as_string()
+            }
+        }
+        return t
+    }
+
+    fn set_data_breakpoints(bps : array<BreakpointInfo>) var -> array<BreakpointResult> {
+        if not self.usable() { return [] }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        var arr : encoding.json.JsonValue = encoding.json.json_array()
+        var i : int32 = 0
+        while i < bps.len() {
+            var bp : BreakpointInfo = bps[i]
+            var o : encoding.json.JsonValue = encoding.json.json_object()
+            o.set("dataId", encoding.json.json_string(bp.data_id))
+            o.set("accessType", encoding.json.json_string(bp.access_type))
+            if bp.condition.len() > 0 {
+                o.set("condition", encoding.json.json_string(bp.condition))
+            }
+            if bp.hit_condition.len() > 0 {
+                o.set("hitCondition", encoding.json.json_string(bp.hit_condition))
+            }
+            arr.push(o)
+            i = i + 1
+        }
+        args.set("breakpoints", arr)
+        var seq : int32 = self.transport.send_request("setDataBreakpoints", args)
+        return DapClient.breakpoint_results(self.transport.wait_for_response(seq, 2000))
+    }
+
+    fn exception_info(thread_id : int32) var -> ExceptionInfo {
+        var info : ExceptionInfo = ExceptionInfo()
+        if not self.usable() { return info }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        args.set("threadId", encoding.json.json_int(thread_id))
+        var seq : int32 = self.transport.send_request("exceptionInfo", args)
+        var res : encoding.json.JsonValue = self.transport.wait_for_response(seq, 2000)
+        if DapClient.succeeded(res) and res.has("body") {
+            var b : encoding.json.JsonValue = res.get("body")
+            if b.has("exceptionId") and b["exceptionId"].as_string() != "None" {
+                info.exception_id = b["exceptionId"].as_string()
+                info.thread_id = thread_id
+                if b.has("description") { info.description = b["description"].as_string() }
+                if b.has("details") and b["details"].is_object() {
+                    var d : encoding.json.JsonValue = b.get("details")
+                    if d.has("message") { info.message = d["message"].as_string() }
+                    if d.has("stackTrace") { info.stack_trace = d["stackTrace"].as_string() }
+                }
+            }
+        }
+        return info
+    }
+
+    fn get_threads() var -> array<ThreadInfo> {
+        var results : array<ThreadInfo> = []
+        if not self.usable() { return results }
+        var seq : int32 = self.transport.send_request("threads", encoding.json.json_null())
+        var res : encoding.json.JsonValue = self.transport.wait_for_response(seq, 2000)
+        if res.is_object() and res.has("body") and res["body"].has("threads") {
+            var arr : encoding.json.JsonValue = res["body"].get("threads")
+            var i : int32 = 0
+            while i < arr.len() {
+                var item : encoding.json.JsonValue = arr.at(i)
+                var tid : int32 = cast<int32>(item["id"].as_int())
+                var name : string = item["name"].as_string()
+                results.append(ThreadInfo(tid, name))
+                i = i + 1
+            }
+        }
+        self.threads_changed = false
+        return results
+    }
+
+    fn get_loaded_sources() var -> array<string> {
+        if self.loaded_sources_fetched {
+            return self.cached_loaded_sources
+        }
+        var results : array<string> = []
+        if not self.usable() { return results }
+        var seq : int32 = self.transport.send_request("loadedSources", encoding.json.json_null())
+        var res : encoding.json.JsonValue = self.transport.wait_for_response(seq, 2000)
+        if res.is_object() and res.has("body") and res["body"].has("sources") {
+            var arr : encoding.json.JsonValue = res["body"].get("sources")
+            var i : int32 = 0
+            while i < arr.len() {
+                var item : encoding.json.JsonValue = arr.at(i)
+                if item.has("path") {
+                    var p : string = item["path"].as_string()
+                    if p.len() > 0 {
+                        results.append(p)
+                    }
+                }
+                i = i + 1
+            }
+        }
+        self.cached_loaded_sources = results
+        self.loaded_sources_fetched = true
+        return results
+    }
+
+    fn get_stack_trace(thread_id : int32) var -> array<StackFrameInfo> {
+        var results : array<StackFrameInfo> = []
+        if not self.usable() { return results }
+        self.last_stack_error = ""
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        args.set("threadId", encoding.json.json_int(thread_id))
+        var seq : int32 = self.transport.send_request("stackTrace", args)
+        var res : encoding.json.JsonValue = self.transport.wait_for_response(seq, 2000)
+        if res.is_object() and res.has("success") and not res["success"].as_bool() and res.has("message") {
+            self.last_stack_error = res["message"].as_string()
+        }
+        if res.is_object() and res.has("body") and res["body"].has("stackFrames") {
+            var arr : encoding.json.JsonValue = res["body"].get("stackFrames")
+            var i : int32 = 0
+            while i < arr.len() {
+                var item : encoding.json.JsonValue = arr.at(i)
+                var fid : int32 = cast<int32>(item["id"].as_int())
+                var name : string = item["name"].as_string()
+                var line : int32 = 0
+                if item.has("line") { line = cast<int32>(item["line"].as_int()) }
+                var src_path : string = ""
+                if item.has("source") and item["source"].has("path") {
+                    src_path = item["source"]["path"].as_string()
+                }
+                var pc : int32 = -1
+                if item.has("instructionPointerReference") {
+                    var addr : int64 = parse_address(item["instructionPointerReference"].as_string())
+                    if addr >= 0 { pc = cast<int32>(addr) }
+                } else if item.has("pc") {
+                    pc = cast<int32>(item["pc"].as_int())
+                }
+                results.append(StackFrameInfo(fid, name, src_path, line, pc))
+                i = i + 1
+            }
+        }
+        return results
+    }
+
+    fn get_scopes(frame_id : int32) var -> array<ScopeInfo> {
+        var results : array<ScopeInfo> = []
+        if not self.usable() { return results }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        args.set("frameId", encoding.json.json_int(frame_id))
+        var seq : int32 = self.transport.send_request("scopes", args)
+        var res : encoding.json.JsonValue = self.transport.wait_for_response(seq, 2000)
+        if res.is_object() and res.has("body") and res["body"].has("scopes") {
+            var arr : encoding.json.JsonValue = res["body"].get("scopes")
+            var i : int32 = 0
+            while i < arr.len() {
+                var item : encoding.json.JsonValue = arr.at(i)
+                var name : string = item["name"].as_string()
+                var vref : int32 = cast<int32>(item["variablesReference"].as_int())
+                var exp : bool = false
+                if item.has("expensive") { exp = item["expensive"].as_bool() }
+                results.append(ScopeInfo(name, vref, exp))
+                i = i + 1
+            }
+        }
+        return results
+    }
+
+    fn get_variables(var_ref : int32) var -> array<VariableInfo> {
+        var results : array<VariableInfo> = []
+        if not self.usable() or var_ref <= 0 { return results }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        args.set("variablesReference", encoding.json.json_int(var_ref))
+        var seq : int32 = self.transport.send_request("variables", args)
+        var res : encoding.json.JsonValue = self.transport.wait_for_response(seq, 2000)
+        if res.is_object() and res.has("body") and res["body"].has("variables") {
+            var arr : encoding.json.JsonValue = res["body"].get("variables")
+            var i : int32 = 0
+            while i < arr.len() {
+                var item : encoding.json.JsonValue = arr.at(i)
+                var name : string = item["name"].as_string()
+                var val_str : string = item["value"].as_string()
+                if val_str == "nil" or val_str == "<unreadable>" {
+                    val_str = "n/a"
+                }
+                var type_name : string = ""
+                if item.has("type") { type_name = item["type"].as_string() }
+                var child_ref : int32 = 0
+                if item.has("variablesReference") {
+                    child_ref = cast<int32>(item["variablesReference"].as_int())
+                }
+                var v : VariableInfo = VariableInfo(name, val_str, type_name, child_ref)
+                if item.has("memoryReference") {
+                    v.memory_reference = item["memoryReference"].as_string()
+                }
+                results.append(v)
+                i = i + 1
+            }
+        }
+        return results
+    }
+
+    // evaluate in `frame_id` (-1: none). A failure reads "<error>"; the
+    // adapter's own "Error: ..." results are passed through.
+    fn evaluate(expr : string, frame_id : int32 = -1) var -> string {
+        if not self.usable() { return "<error: not connected>" }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        args.set("expression", encoding.json.json_string(expr))
+        if frame_id >= 0 {
+            args.set("frameId", encoding.json.json_int(frame_id))
+        }
+        var seq : int32 = self.transport.send_request("evaluate", args)
+        var res : encoding.json.JsonValue = self.transport.wait_for_response(seq, 2000)
+        if res.is_object() and res.has("body") and res["body"].has("result") {
+            return res["body"]["result"].as_string()
+        }
+        return "<error>"
+    }
+
+    fn read_memory(address : int64, count : int32 = 256) var -> MemoryBlock {
+        var blk : MemoryBlock = MemoryBlock(address)
+        if not self.usable() { return blk }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        args.set("memoryReference", encoding.json.json_string(hex8(address)))
+        args.set("offset", encoding.json.json_int(0))
+        args.set("count", encoding.json.json_int(count))
+        var seq : int32 = self.transport.send_request("readMemory", args)
+        var res : encoding.json.JsonValue = self.transport.wait_for_response(seq, 2000)
+        if DapClient.succeeded(res) and res.has("body") {
+            var b : encoding.json.JsonValue = res.get("body")
+            if b.has("data") {
+                try {
+                    blk.bytes = encoding.codecs.base64_decode(b["data"].as_string())
+                } catch (e : root.Exception) {}
+            }
+            if b.has("unreadableBytes") {
+                blk.unreadable = cast<int32>(b["unreadableBytes"].as_int())
+            }
+        }
+        return blk
+    }
+
+    fn disassemble(memory_reference : string, instruction_offset : int32, count : int32) var -> array<DisasmInstruction> {
+        var out : array<DisasmInstruction> = []
+        if not self.usable() { return out }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        args.set("memoryReference", encoding.json.json_string(memory_reference))
+        args.set("offset", encoding.json.json_int(0))
+        args.set("instructionOffset", encoding.json.json_int(instruction_offset))
+        args.set("instructionCount", encoding.json.json_int(count))
+        args.set("resolveSymbols", encoding.json.json_bool(true))
+        var seq : int32 = self.transport.send_request("disassemble", args)
+        var res : encoding.json.JsonValue = self.transport.wait_for_response(seq, 2000)
+        if res.is_object() and res.has("body") and res["body"].has("instructions") {
+            var arr : encoding.json.JsonValue = res["body"].get("instructions")
+            var i : int32 = 0
+            while i < arr.len() {
+                var it : encoding.json.JsonValue = arr.at(i)
+                var addr : string = ""
+                if it.has("address") { addr = it["address"].as_string() }
+                var bytes : string = ""
+                if it.has("instructionBytes") { bytes = it["instructionBytes"].as_string() }
+                var ins : string = ""
+                if it.has("instruction") { ins = it["instruction"].as_string() }
+                var sym : string = ""
+                if it.has("symbol") { sym = it["symbol"].as_string() }
+                out.append(DisasmInstruction(addr, bytes, ins, sym))
+                i = i + 1
+            }
+        }
+        return out
+    }
+
+    fn terminate_thread(thread_id : int32) var -> bool {
+        if not self.usable() { return false }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        var arr : encoding.json.JsonValue = encoding.json.json_array()
+        arr.push(encoding.json.json_int(thread_id))
+        args.set("threadIds", arr)
+        var seq : int32 = self.transport.send_request("terminateThreads", args)
+        return DapClient.succeeded(self.transport.wait_for_response(seq, 2000))
+    }
+}

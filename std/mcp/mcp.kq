@@ -1,0 +1,2292 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The Model Context Protocol: a server that gives `ai.Tool`s to an MCP client (an assistant,
+an IDE), and a client that calls the tools of an MCP server and gives them back as
+`ai.Tool`s. Explicit import: `import mcp`.
+
+The module speaks the current revision, **2026-07-28** (stateless: every request carries
+its protocol version and the client's capabilities in `_meta`; `server/discover`), and the
+previous one, **2025-11-25** (an `initialize` handshake), for the clients and servers that
+have not moved yet: the server answers both; the client asks `server/discover` first and
+falls back to `initialize` when the server does not know it.
+
+Tools, resources and prompts, over stdio -- one JSON-RPC message per line, nothing but those
+on standard output (log on standard error, `io.eprintln`) -- or over HTTP (Streamable HTTP:
+`Server.bind_http`, `serve_http`; `HttpTransport` for a client). A tool may declare the schema of its
+JSON results (`ai.Tool.set_output_schema`): its results then carry `structuredContent`. Over
+HTTP a server may be protected by OAuth 2.1 (`bind_http` with a `net.oauth.TokenVerifier`), and
+a client signs in to one (`discover_auth`, `authorize`, `HttpTransport` with a token source). No
+subscriptions, list-change notifications, logging, nor a server stream (`GET`) yet.
+
+**Experimental**: this module may change between versions of the toolchain.
+@since 1.0
+@example
+    var server : mcp.Server = mcp.Server("weather", "0.1.0")
+    server.add_tool(WeatherTool())
+    server.serve()          // until standard input ends
+#/
+module mcp
+
+import root
+import stdext
+import io
+import io.stream
+import io.lines
+import time
+import process
+import encoding.json
+import encoding.jsonrpc
+import net.oauth
+import net.http
+import net.url
+import net.sse
+import ai
+import ai.schema
+
+/# The current revision of the protocol. #/
+export const LATEST_VERSION : string = "2026-07-28"
+
+/# The handshake revision served to the clients that open with `initialize`. #/
+export const LEGACY_VERSION : string = "2025-11-25"
+
+/# The version a request names is not served (`data`: `supported`, `requested`). #/
+export const UNSUPPORTED_PROTOCOL_VERSION : int32 = -32_022
+
+/# A request needs a client capability it did not declare. #/
+export const MISSING_REQUIRED_CLIENT_CAPABILITY : int32 = -32_021
+
+const META_VERSION : string = "io.modelcontextprotocol/protocolVersion"
+const META_CAPABILITIES : string = "io.modelcontextprotocol/clientCapabilities"
+const META_CLIENT : string = "io.modelcontextprotocol/clientInfo"
+const META_SERVER : string = "io.modelcontextprotocol/serverInfo"
+
+/# @returns The revisions the server answers, the current one first. @since 1.0 #/
+export fn supported_versions() -> array<string> {
+    return [LATEST_VERSION, LEGACY_VERSION]
+}
+
+// The handshake revisions a legacy client may ask for and get as asked.
+fn __legacy_versions() -> array<string> {
+    return [LEGACY_VERSION, "2025-06-18", "2025-03-26"]
+}
+
+/#
+An error of the protocol: what the other side answered with a JSON-RPC error, or a
+message that does not follow the protocol.
+@since 1.0
+#/
+export class McpException extends root.Exception {
+    private val rpc_code : int32
+
+    /#
+    @param code     The JSON-RPC error code (`0` when there is none).
+    @param message  What happened.
+    #/
+    fn init(code : int32, message : string) {
+        super.init()
+        self.rpc_code = code
+        self.message = message
+    }
+
+    /# @returns The JSON-RPC error code, `0` when there is none. #/
+    fn code() -> int32 {
+        return self.rpc_code
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transports.
+// ---------------------------------------------------------------------------
+
+// The transports implement encoding.jsonrpc.Transport, the one interface mcp and ai.acp speak
+// through.
+
+// The next line of standard input that is not empty, or "" at the end of the input.
+// `io.read_line()` gives "" for an empty line as at the end; there, a read of
+// `io.stdin()`, which gives "" only at the end, tells them apart.
+fn __stdin_message() -> string {
+    var stdin : io.stream.Reader = io.stdin()
+    while true {
+        val line : string = io.read_line()
+        if line.len() > 0 {
+            return line
+        }
+        var piece : string = stdin.read(65_536)
+        while piece == "\n" or piece == "\r\n" {
+            piece = stdin.read(65_536)
+        }
+        if piece.len() == 0 {
+            return ""
+        }
+        if piece.ends_with("\n") {
+            var end : int32 = piece.len() - 1
+            if end > 0 and piece[end - 1] == '\r' {
+                end = end - 1
+            }
+            return piece.substring(0, end)
+        }
+        return piece + io.read_line()
+    }
+    return ""
+}
+
+/#
+The process's own standard input and output: what a server started by an MCP client uses.
+Reads line by line: the conversation ends with the input, and an empty line, which MCP
+never sends, is skipped.
+@since 1.0
+#/
+export class StdioTransport extends encoding.jsonrpc.TransportBase {
+    /# Builds the transport. #/
+    fn init() {
+        super.init()
+    }
+
+    override fn read_message() var -> string {
+        try {
+            return __stdin_message()
+        } catch (e : root.Exception) {
+            return ""
+        }
+        return ""
+    }
+
+    override fn write_message(message : string) var {
+        io.println(message)
+        io.flush()
+    }
+}
+
+/#
+A server started as a child process: its standard input and output, piped; its standard
+error goes where this process's goes.
+@since 1.0
+#/
+export class ProcessTransport extends encoding.jsonrpc.TransportBase {
+    private var child : process.Child
+    private var out : io.stream.Reader
+    private var into : io.stream.Writer
+    private var lines : io.lines.LineSplitter
+    private var closed : bool
+
+    /#
+    Starts the server.
+    @param command  The command (its standard input and output are set to pipes).
+    @throws process.ProcessException  When it cannot be started.
+    #/
+    fn init(var command : process.Command) {
+        super.init()
+        self.child = command.stdin(process.Stdio.PIPE).stdout(process.Stdio.PIPE).start()
+        self.out = self.child.stdout()
+        self.into = self.child.stdin()
+        self.lines = io.lines.LineSplitter()
+        self.closed = false
+    }
+
+    override fn read_message() var -> string {
+        while not self.lines.has_line() and not self.lines.at_end() {
+            val piece : string = self.out.read(8192)
+            if piece.len() == 0 {
+                self.lines.finish()
+            } else {
+                self.lines.push(piece)
+            }
+        }
+        if self.lines.has_line() {
+            return self.lines.next_line()
+        }
+        return ""
+    }
+
+    override fn write_message(message : string) var {
+        _ = self.into.write(message + "\n")
+        self.into.flush()
+    }
+
+    override fn ready(timeout_ms : int64) var -> bool {
+        if self.lines.has_line() or self.lines.at_end() {
+            return true
+        }
+        val start : time.Instant = time.monotonic()
+        while true {
+            var left : int64 = timeout_ms - start.elapsed().as_nanos() / 1_000_000
+            if left < 0 {
+                left = 0
+            }
+            if not self.child.stdout_ready(time.Duration.from_millis(left)) {
+                return false
+            }
+            val piece : string = self.out.read(8192)
+            if piece.len() == 0 {
+                self.lines.finish()
+                return true
+            }
+            self.lines.push(piece)
+            if self.lines.has_line() {
+                return true
+            }
+            if left == 0 {
+                return false
+            }
+        }
+        return false
+    }
+
+    /# Closes the server's standard input, waits up to two seconds for it to end, then kills it. #/
+    override fn close() var {
+        if self.closed {
+            return
+        }
+        self.closed = true
+        try {
+            self.into.close()
+        } catch (e : root.Exception) {
+        }
+        if not self.child.wait_timeout(time.Duration.from_seconds(2)) {
+            self.child.kill()
+            _ = self.child.wait()
+        }
+    }
+}
+
+/# A resource is not there (`resources/read` of an unknown URI). #/
+export const RESOURCE_NOT_FOUND : int32 = -32_002
+
+/#
+A resource a server offers: a document the client may read and give the model (a file, a
+page of documentation). `ResourceBase` holds its URI, name, description and type; a class
+that keeps them otherwise implements this interface itself.
+@since 1.0
+#/
+export interface Resource {
+    /# @returns Its URI, unique on the server. #/
+    fn uri() -> string
+    /# @returns A short name, shown by clients. #/
+    fn name() -> string
+    /# @returns What it holds, for the model; may be empty. #/
+    fn description() -> string
+    /# @returns Its MIME type (`text/markdown`, `text/plain`...). #/
+    fn mime_type() -> string
+
+    /#
+    Its text, read when a client asks for it.
+    @returns The text.
+    #/
+    fn read() var -> string
+}
+
+/#
+A `Resource` that holds its URI, name, description and type, given to `init`. A subclass
+overrides `read`.
+@since 1.0
+@example
+    class Readme extends mcp.ResourceBase {
+        fn init() { super.init("file:///README.md", "README", "The project's readme", "text/markdown") }
+        override fn read() var -> string { return io.file.read_file("README.md") }
+    }
+#/
+export class ResourceBase implements Resource {
+    private val res_uri : string
+    private val res_name : string
+    private val res_description : string
+    private val res_mime : string
+
+    /#
+    @param uri          Its URI, unique on the server.
+    @param name         A short name, shown by clients.
+    @param description  What it holds, for the model; may be empty.
+    @param mime_type    Its type (`text/markdown`, `text/plain`...).
+    #/
+    fn init(uri : string, name : string, description : string = "", mime_type : string = "text/plain") {
+        self.res_uri = uri
+        self.res_name = name
+        self.res_description = description
+        self.res_mime = mime_type
+    }
+
+    /# @returns The URI. #/
+    fn uri() -> string { return self.res_uri }
+    /# @returns The name. #/
+    fn name() -> string { return self.res_name }
+    /# @returns The description. #/
+    fn description() -> string { return self.res_description }
+    /# @returns The MIME type. #/
+    fn mime_type() -> string { return self.res_mime }
+
+    /#
+    Its text, read when a client asks for it.
+    @returns `""`: a subclass gives the text.
+    #/
+    fn read() var -> string {
+        return ""
+    }
+}
+
+/#
+An argument of a prompt.
+@since 1.0
+#/
+export class PromptArgument {
+    val name : string
+    val description : string
+    val is_required : bool
+
+    /#
+    @param name         Its name.
+    @param description  What to give, for the person or the client.
+    @param is_required  Whether `prompts/get` needs it.
+    #/
+    fn init(name : string, description : string = "", is_required : bool = false) {
+        self.name = name
+        self.description = description
+        self.is_required = is_required
+    }
+}
+
+/#
+A prompt a server offers: a message template the client shows the person (as a command),
+filled with its arguments. `PromptBase` holds its name, description and arguments; a class
+that keeps them otherwise implements this interface itself.
+@since 1.0
+#/
+export interface Prompt {
+    /# @returns Its name. #/
+    fn name() -> string
+    /# @returns What it is for; may be empty. #/
+    fn description() -> string
+    /# @returns The arguments it takes. #/
+    fn arguments() -> array<PromptArgument>
+
+    /#
+    The message, filled with `args` (its required arguments are there).
+    @param args  The arguments, by name.
+    @returns     The text of the user message the prompt makes.
+    #/
+    fn text(args : map<string, string>) var -> string
+}
+
+/#
+A `Prompt` that holds its name and description, given to `init`, and the arguments
+`add_argument` declares. A subclass overrides `text`.
+@since 1.0
+@example
+    class Summarize extends mcp.PromptBase {
+        fn init() {
+            super.init("summarize", "Summarize a text")
+            self.add_argument(mcp.PromptArgument("text", "The text", true))
+        }
+        override fn text(args : map<string, string>) var -> string {
+            return "Summarize this:\n" + args["text"]
+        }
+    }
+#/
+export class PromptBase implements Prompt {
+    private val prompt_name : string
+    private val prompt_description : string
+    private var prompt_arguments : array<PromptArgument>
+
+    /#
+    @param name         Its name.
+    @param description  What it is for; may be empty.
+    #/
+    fn init(name : string, description : string = "") {
+        self.prompt_name = name
+        self.prompt_description = description
+        self.prompt_arguments = []
+    }
+
+    /# @returns The name. #/
+    fn name() -> string { return self.prompt_name }
+    /# @returns The description. #/
+    fn description() -> string { return self.prompt_description }
+    /# @returns The arguments it takes. #/
+    fn arguments() -> array<PromptArgument> { return self.prompt_arguments }
+
+    /#
+    Declares an argument.
+    @param a  The argument.
+    #/
+    fn add_argument(a : PromptArgument) var {
+        self.prompt_arguments.append(a)
+    }
+
+    /#
+    The message, filled with `args` (its required arguments are there).
+    @param args  The arguments, by name.
+    @returns     `""`: a subclass gives the text.
+    #/
+    fn text(args : map<string, string>) var -> string {
+        return ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The server.
+// ---------------------------------------------------------------------------
+
+/#
+An MCP server of tools, resources and prompts. `serve()` answers on standard input and output until the input
+ends; `handle` answers one message, for a transport of one's own or a test.
+@since 1.0
+#/
+export class Server {
+    private val server_name : string
+    private val server_version : string
+    private val server_instructions : string
+    private var box : ai.Toolbox
+    private var resource_list : array<Resource>
+    private var prompt_list : array<Prompt>
+    // The revision a legacy client agreed on with `initialize`; "" before.
+    private var legacy : string
+    // With OAuth (`bind_http` with a verifier): the verifier, kept by the actor that
+    // serves; the URL of the resource's metadata; the scopes each tool needs.
+    private var verifiers : array<net.oauth.TokenVerifier>
+    private var metadata_address : string
+    private var tool_scopes : map<string, string>
+    // The grant of the request in progress (`AccessGrant.to_json`); "" outside one.
+    private var call_grant : string
+    // A destructive tool is confirmed by the person before it runs, but those allowed always.
+    private var confirm_on : bool
+    private var always_names : array<string>
+    // Whether the legacy client said it elicits; the transport `serve` reads, to ask it.
+    private var legacy_elicits : bool
+    private var serving : array<encoding.jsonrpc.Transport>
+    private var asked : int64
+
+    /#
+    @param name          The server's name, shown by clients.
+    @param version       Its version.
+    @param instructions  How to use its tools, for the model; may be empty.
+    #/
+    fn init(name : string, version : string, instructions : string = "") {
+        self.server_name = name
+        self.server_version = version
+        self.server_instructions = instructions
+        self.box = ai.Toolbox()
+        self.resource_list = []
+        self.prompt_list = []
+        self.legacy = ""
+        self.verifiers = []
+        self.metadata_address = ""
+        self.tool_scopes = {}
+        self.call_grant = ""
+        self.confirm_on = false
+        self.always_names = []
+        self.legacy_elicits = false
+        self.serving = []
+        self.asked = 0
+    }
+
+    /#
+    Asks the person before a destructive tool runs (MCP 16.5: every destructive call is
+    confirmed). The server asks through the client (MCP elicitation, a yes or a no): in revision
+    `2026-07-28` by answering the call with `input_required`, which the client sends again with
+    the answer; in `2025-11-25` by an `elicitation/create` request on the transport `serve`
+    reads. A client that does not elicit sees the call refused
+    (`MISSING_REQUIRED_CLIENT_CAPABILITY`). A tool is destructive unless its hints say
+    otherwise (`ai.ToolBase.set_hints`).
+    @param on  `true` to ask, `false` to run destructive tools without asking (the default).
+    @since 1.0
+    #/
+    fn confirm_destructive(on : bool = true) var {
+        self.confirm_on = on
+    }
+
+    /#
+    Lets the tool `name` run without asking, destructive or not: the person chose to allow it
+    always.
+    @param name  The tool's name.
+    @since 1.0
+    #/
+    fn always_allow(name : string) var {
+        if not self.always_names.contains(name) {
+            self.always_names.append(name)
+        }
+    }
+
+    /# @param t A tool; a tool of the same name is replaced. #/
+    fn add_tool(t : ai.Tool) var {
+        self.box.add(t)
+    }
+
+    /# @param tools The tools to add. #/
+    fn add_tools(tools : ai.Toolbox) var {
+        self.box.add_all(tools.tools())
+    }
+
+    /# @param r A resource; one of the same URI is replaced. @since 1.0 #/
+    fn add_resource(r : Resource) var {
+        var kept : array<Resource> = []
+        for var old in self.resource_list {
+            if old.uri() != r.uri() {
+                kept.append(old)
+            }
+        }
+        kept.append(r)
+        self.resource_list = kept
+    }
+
+    /# @param p A prompt; one of the same name is replaced. @since 1.0 #/
+    fn add_prompt(p : Prompt) var {
+        var kept : array<Prompt> = []
+        for var old in self.prompt_list {
+            if old.name() != p.name() {
+                kept.append(old)
+            }
+        }
+        kept.append(p)
+        self.prompt_list = kept
+    }
+
+    /#
+    Opens an HTTP endpoint for the server (Streamable HTTP), without serving yet: `POST
+    <path>` answers each message (JSON, or `202 Accepted` for a notification); `GET` and
+    `DELETE` answer `405`. A request whose `Origin` is not of this machine (nor allowed by
+    `allow_origin`) is refused `403`; with `token`, one without `Authorization: Bearer
+    <token>` is refused `401`. One server per process serves over HTTP.
+    @param addr   The listen address; `127.0.0.1:<port>` keeps it to this machine, port 0
+                  lets the system pick one.
+    @param path   The endpoint's path.
+    @param token  The bearer token clients must send; empty for none.
+    @returns      The port.
+    @throws net.http.HttpException  The address is invalid, or the port taken.
+    @since 1.0
+    #/
+    fn bind_http(addr : string, path : string = "/mcp", token : string = "") var -> uint16 {
+        __http_token = [token]
+        var hs : net.http.Server = net.http.Server()
+        hs.route(net.http.Method.POST, path, __http_post)
+        hs.route(net.http.Method.GET, path, __http_not_allowed)
+        hs.route(net.http.Method.DELETE, path, __http_not_allowed)
+        val port : uint16 = hs.bind(addr)
+        __http_listeners = [hs]
+        return port
+    }
+
+    /#
+    Opens an HTTP endpoint protected by OAuth 2.1, as the MCP authorization
+    specification asks: every `POST` carries an access token that `verifier`
+    accepts, meant for this server (its audience). The server publishes
+    `metadata` at its well-known address (RFC 9728,
+    `net.oauth.metadata_url` of its `resource`), and refuses a request
+    `401` with `WWW-Authenticate: Bearer resource_metadata="…", scope="…"` without
+    a token or with a token refused, `403 insufficient_scope` when a tool needs
+    scopes the token lacks (`require_scopes`). A tool reads the grant of its call
+    with `mcp.access_grant(args)`. The rest is as the other `bind_http`.
+    @param addr      The listen address.
+    @param path      The endpoint's path.
+    @param verifier  The verifier of the tokens: its audience is this server's
+                     `resource`, its issuer one of the metadata's authorization
+                     servers. Scopes it requires (`require_scope`) are needed for
+                     every request.
+    @param metadata  The resource's metadata document
+                     (`net.oauth.protected_resource_metadata`).
+    @returns         The port.
+    @throws McpException  When `metadata` is not a document with a `resource`.
+    @throws net.http.HttpException  The address is invalid, or the port taken.
+    @since 1.0
+    #/
+    fn bind_http(addr : string, path : string, verifier : net.oauth.TokenVerifier, metadata : string) var -> uint16 {
+        var doc : encoding.json.JsonValue = encoding.json.json_null()
+        try {
+            doc = encoding.json.parse(metadata)
+        } catch (e : root.Exception) {
+            throw McpException(0, "bind_http: the metadata is not JSON")
+        }
+        val resource : string = __str(doc, "resource")
+        if resource.len() == 0 {
+            throw McpException(0, "bind_http: the metadata has no resource")
+        }
+        self.verifiers = [verifier]
+        self.metadata_address = net.oauth.metadata_url(resource)
+        __http_token = [""]
+        __http_metadata = [metadata]
+        var hs : net.http.Server = net.http.Server()
+        hs.route(net.http.Method.POST, path, __http_post)
+        hs.route(net.http.Method.GET, path, __http_not_allowed)
+        hs.route(net.http.Method.DELETE, path, __http_not_allowed)
+        hs.route(net.http.Method.GET, net.url.parse(self.metadata_address).path(), __http_resource_metadata)
+        val port : uint16 = hs.bind(addr)
+        __http_listeners = [hs]
+        return port
+    }
+
+    /#
+    The scopes a tool needs, with `bind_http` and a verifier: a call to it with a
+    token that lacks one is refused `403 insufficient_scope`, the challenge
+    naming all of `scopes`.
+    @param tool    The tool's name.
+    @param scopes  Its scopes.
+    @since 1.0
+    #/
+    fn require_scopes(tool : string, scopes : array<string>) var {
+        self.tool_scopes[tool] = scopes.join(" ")
+    }
+
+    /#
+    Answers one message received over HTTP with its `Authorization` header: the
+    token checked first when the server is protected (`bind_http` with a
+    verifier). A refusal is `!<status>\n<WWW-Authenticate>\n<body>`.
+    #/
+    fn __handle_authorized(authorization : string, line : string) var -> string {
+        if self.verifiers.len() == 0 {
+            return self.handle(line)
+        }
+        var grant : net.oauth.AccessGrant = net.oauth.AccessGrant()
+        try {
+            grant = self.verifiers[0].verify(authorization)
+            val needed : string = self.__scopes_needed(line)
+            if needed.len() > 0 {
+                for var s in needed.split(" ") {
+                    if not grant.has_scope(s) {
+                        var e : net.oauth.OAuthException = net.oauth.OAuthException("insufficient_scope", 403, "the tool needs more scopes")
+                        e.scope = needed
+                        throw e
+                    }
+                }
+            }
+        } catch (e : net.oauth.OAuthException) {
+            var body : encoding.json.JsonValue = encoding.json.json_object()
+            var code : string = e.error
+            if code.len() == 0 {
+                code = "unauthorized"
+            }
+            body.set("error", encoding.json.json_string(code))
+            return "!" + e.status.to_string() + "\n" + net.oauth.challenge(e, self.metadata_address) + "\n" + encoding.json.stringify(body)
+        }
+        self.call_grant = grant.to_json()
+        val answer : string = self.handle(line)
+        self.call_grant = ""
+        return answer
+    }
+
+    // The scopes the tool a `tools/call` names needs, or "".
+    fn __scopes_needed(line : string) -> string {
+        if self.tool_scopes.len() == 0 {
+            return ""
+        }
+        try {
+            val m : encoding.json.JsonValue = encoding.json.parse(line.trim())
+            if __str(m, "method") == "tools/call" and m.has("params") {
+                val name : string = __str(m["params"], "name")
+                if self.tool_scopes.contains(name) {
+                    return self.tool_scopes[name]
+                }
+            }
+        } catch (e : encoding.json.JsonException) {
+            return ""
+        }
+        return ""
+    }
+
+    /# @param origin An `Origin` (`https://app.example.com`) whose browser pages may call the endpoint. @since 1.0 #/
+    fn allow_origin(origin : string) var {
+        __http_origins.append(origin)
+    }
+
+    /#
+    Serves the endpoint `bind_http` opened (a blocking call). Each connection is served
+    in an actor of its own; the messages are handled one at a time, in the order they
+    come, by one more actor this server is given to (`mov`): this object is emptied, and
+    the tools, with what they hold (a file, a process, a client), live in that actor.
+    @throws McpException  When `bind_http` was not called.
+    @since 1.0
+    #/
+    fn serve_http() var {
+        if __http_listeners.len() == 0 {
+            throw McpException(0, "serve_http: call bind_http first")
+        }
+        var hs : net.http.Server = __http_listeners[0]
+        var given : Server = self
+        var owner = spawn<__HttpOwner>(mov given)
+        __http_owners = [owner]
+        hs.serve()
+    }
+
+    /# Serves on standard input and output until the input ends. #/
+    fn serve() var {
+        var t : StdioTransport = StdioTransport()
+        self.serve(t)
+    }
+
+    /#
+    Serves on a transport until it ends.
+    @param transport  Where the messages come from and go.
+    #/
+    fn serve(var transport : encoding.jsonrpc.Transport) var {
+        self.serving = [transport]
+        while true {
+            val line : string = transport.read_message()
+            if line.len() == 0 {
+                self.serving = []
+                return
+            }
+            val answer : string = self.handle(line)
+            if answer.len() > 0 {
+                transport.write_message(answer)
+            }
+        }
+    }
+
+    /#
+    Answers one message.
+    @param line  One JSON-RPC message.
+    @returns     The message to send back, `""` for none (a notification, a response).
+    #/
+    fn handle(line : string) var -> string {
+        var m : encoding.jsonrpc.Message = encoding.jsonrpc.Message()
+        try {
+            m = encoding.jsonrpc.parse(line.trim())
+        } catch (e : encoding.jsonrpc.JsonRpcException) {
+            return encoding.jsonrpc.stringify(encoding.jsonrpc.error(encoding.json.json_null(), e.code(), e.message))
+        }
+        if not m.is_request() {
+            return ""
+        }
+        try {
+            return encoding.jsonrpc.stringify(encoding.jsonrpc.response(m.id(), self.__answer(m)))
+        } catch (e : McpException) {
+            return encoding.jsonrpc.stringify(encoding.jsonrpc.error(m.id(), e.code(), e.message))
+        } catch (e : __VersionException) {
+            var data : encoding.json.JsonValue = encoding.json.json_object()
+            var supported : encoding.json.JsonValue = encoding.json.json_array()
+            for var v in supported_versions() {
+                supported.push(encoding.json.json_string(v))
+            }
+            data.set("supported", supported)
+            data.set("requested", encoding.json.json_string(e.requested))
+            return encoding.jsonrpc.stringify(encoding.jsonrpc.error(m.id(), UNSUPPORTED_PROTOCOL_VERSION, "Unsupported protocol version", data))
+        }
+        return ""
+    }
+
+    private fn __answer(m : encoding.jsonrpc.Message) var -> encoding.json.JsonValue {
+        val method : string = m.method()
+        var params : encoding.json.JsonValue = m.params()
+        if not params.is_object() {
+            params = encoding.json.json_object()
+        }
+        if method == "initialize" {
+            return self.__initialize(params)
+        }
+        if method == "ping" {
+            return encoding.json.json_object()
+        }
+        // A request with the per-request fields is served by 2026-07-28; without them, by
+        // the revision an earlier `initialize` agreed on.
+        var modern : bool = false
+        if params.has("_meta") and params["_meta"].is_object() and params["_meta"].has(META_VERSION) {
+            val meta : encoding.json.JsonValue = params["_meta"]
+            val v : encoding.json.JsonValue = meta[META_VERSION]
+            if not v.is_string() or v.as_string() != LATEST_VERSION {
+                var requested : string = ""
+                if v.is_string() {
+                    requested = v.as_string()
+                }
+                throw __VersionException(requested)
+            }
+            if not meta.has(META_CAPABILITIES) or not meta[META_CAPABILITIES].is_object() {
+                throw McpException(encoding.jsonrpc.INVALID_PARAMS, "missing _meta." + META_CAPABILITIES)
+            }
+            modern = true
+        } else if self.legacy.len() == 0 {
+            throw McpException(encoding.jsonrpc.INVALID_PARAMS, "missing _meta." + META_VERSION + ": send it (revision " + LATEST_VERSION + "), or open with initialize (revision " + LEGACY_VERSION + ")")
+        }
+        var result : encoding.json.JsonValue = encoding.json.json_object()
+        if modern and method == "server/discover" {
+            result = self.__discover()
+        } else if method == "tools/list" {
+            if params.has("cursor") {
+                throw McpException(encoding.jsonrpc.INVALID_PARAMS, "invalid cursor")
+            }
+            result = self.__list(modern)
+        } else if method == "tools/call" {
+            result = self.__call(params, modern)
+        } else if method == "resources/list" and self.resource_list.len() > 0 {
+            result = self.__resources(modern)
+        } else if method == "resources/templates/list" and self.resource_list.len() > 0 {
+            result.set("resourceTemplates", encoding.json.json_array())
+        } else if method == "resources/read" and self.resource_list.len() > 0 {
+            result = self.__read(params)
+        } else if method == "prompts/list" and self.prompt_list.len() > 0 {
+            result = self.__prompts(modern)
+        } else if method == "prompts/get" and self.prompt_list.len() > 0 {
+            result = self.__get_prompt(params)
+        } else {
+            throw McpException(encoding.jsonrpc.METHOD_NOT_FOUND, "Method not found: " + method)
+        }
+        if modern {
+            if not result.has("resultType") {
+                result.set("resultType", encoding.json.json_string("complete"))
+            }
+            var meta_out : encoding.json.JsonValue = encoding.json.json_object()
+            meta_out.set(META_SERVER, self.__info())
+            result.set("_meta", meta_out)
+        }
+        return result
+    }
+
+    private fn __info() -> encoding.json.JsonValue {
+        var info : encoding.json.JsonValue = encoding.json.json_object()
+        info.set("name", encoding.json.json_string(self.server_name))
+        info.set("version", encoding.json.json_string(self.server_version))
+        return info
+    }
+
+    private fn __capabilities() -> encoding.json.JsonValue {
+        var caps : encoding.json.JsonValue = encoding.json.json_object()
+        caps.set("tools", encoding.json.json_object())
+        if self.resource_list.len() > 0 {
+            caps.set("resources", encoding.json.json_object())
+        }
+        if self.prompt_list.len() > 0 {
+            caps.set("prompts", encoding.json.json_object())
+        }
+        return caps
+    }
+
+    private fn __initialize(params : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        // A legacy client: answer the revision it asks for when it is a handshake one,
+        // else the latest handshake revision (the 2025-11-25 rule: never an error).
+        var asked : string = ""
+        if params.has("protocolVersion") and params["protocolVersion"].is_string() {
+            asked = params["protocolVersion"].as_string()
+        }
+        var agreed : string = LEGACY_VERSION
+        if __legacy_versions().contains(asked) {
+            agreed = asked
+        }
+        self.legacy = agreed
+        self.legacy_elicits = params.has("capabilities") and params["capabilities"].is_object() and params["capabilities"].has("elicitation")
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        r.set("protocolVersion", encoding.json.json_string(agreed))
+        r.set("capabilities", self.__capabilities())
+        r.set("serverInfo", self.__info())
+        if self.server_instructions.len() > 0 {
+            r.set("instructions", encoding.json.json_string(self.server_instructions))
+        }
+        return r
+    }
+
+    private fn __discover() -> encoding.json.JsonValue {
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        var versions : encoding.json.JsonValue = encoding.json.json_array()
+        for var v in supported_versions() {
+            versions.push(encoding.json.json_string(v))
+        }
+        r.set("supportedVersions", versions)
+        r.set("capabilities", self.__capabilities())
+        if self.server_instructions.len() > 0 {
+            r.set("instructions", encoding.json.json_string(self.server_instructions))
+        }
+        r.set("ttlMs", encoding.json.json_int(0))
+        r.set("cacheScope", encoding.json.json_string("public"))
+        return r
+    }
+
+    private fn __list(modern : bool) -> encoding.json.JsonValue {
+        var list : encoding.json.JsonValue = encoding.json.json_array()
+        for var t in self.box.tools() {
+            var d : encoding.json.JsonValue = encoding.json.json_object()
+            d.set("name", encoding.json.json_string(t.name()))
+            d.set("description", encoding.json.json_string(t.description()))
+            d.set("inputSchema", t.input_schema().to_json())
+            if t.has_output_schema() {
+                d.set("outputSchema", t.output_schema().to_json())
+            }
+            if t isfrom ai.ToolBase {
+                val base : ai.ToolBase = cast<ai.ToolBase>(t)
+                var hints : encoding.json.JsonValue = encoding.json.json_object()
+                hints.set("readOnlyHint", encoding.json.json_bool(base.is_read_only()))
+                hints.set("destructiveHint", encoding.json.json_bool(base.is_destructive()))
+                if base.may_repeat() {
+                    hints.set("idempotentHint", encoding.json.json_bool(true))
+                }
+                d.set("annotations", hints)
+            }
+            list.push(d)
+        }
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        r.set("tools", list)
+        if modern {
+            r.set("ttlMs", encoding.json.json_int(0))
+            r.set("cacheScope", encoding.json.json_string("public"))
+        }
+        return r
+    }
+
+    private fn __resources(modern : bool) -> encoding.json.JsonValue {
+        var list : encoding.json.JsonValue = encoding.json.json_array()
+        for var res in self.resource_list {
+            var d : encoding.json.JsonValue = encoding.json.json_object()
+            d.set("uri", encoding.json.json_string(res.uri()))
+            d.set("name", encoding.json.json_string(res.name()))
+            if res.description().len() > 0 {
+                d.set("description", encoding.json.json_string(res.description()))
+            }
+            d.set("mimeType", encoding.json.json_string(res.mime_type()))
+            list.push(d)
+        }
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        r.set("resources", list)
+        if modern {
+            r.set("ttlMs", encoding.json.json_int(0))
+            r.set("cacheScope", encoding.json.json_string("public"))
+        }
+        return r
+    }
+
+    private fn __read(params : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        if not params.has("uri") or not params["uri"].is_string() {
+            throw McpException(encoding.jsonrpc.INVALID_PARAMS, "resources/read: no uri")
+        }
+        val uri : string = params["uri"].as_string()
+        for var res in self.resource_list {
+            if res.uri() == uri {
+                var text : string = ""
+                try {
+                    text = res.read()
+                } catch (e : root.Exception) {
+                    throw McpException(encoding.jsonrpc.INTERNAL_ERROR, "resources/read: " + uri + ": " + e.message)
+                }
+                var item : encoding.json.JsonValue = encoding.json.json_object()
+                item.set("uri", encoding.json.json_string(uri))
+                item.set("mimeType", encoding.json.json_string(res.mime_type()))
+                item.set("text", encoding.json.json_string(text))
+                var contents : encoding.json.JsonValue = encoding.json.json_array()
+                contents.push(item)
+                var r : encoding.json.JsonValue = encoding.json.json_object()
+                r.set("contents", contents)
+                return r
+            }
+        }
+        throw McpException(RESOURCE_NOT_FOUND, "Resource not found: " + uri)
+    }
+
+    private fn __prompts(modern : bool) -> encoding.json.JsonValue {
+        var list : encoding.json.JsonValue = encoding.json.json_array()
+        for var p in self.prompt_list {
+            var d : encoding.json.JsonValue = encoding.json.json_object()
+            d.set("name", encoding.json.json_string(p.name()))
+            if p.description().len() > 0 {
+                d.set("description", encoding.json.json_string(p.description()))
+            }
+            var args : encoding.json.JsonValue = encoding.json.json_array()
+            for var a in p.arguments() {
+                var ad : encoding.json.JsonValue = encoding.json.json_object()
+                ad.set("name", encoding.json.json_string(a.name))
+                if a.description.len() > 0 {
+                    ad.set("description", encoding.json.json_string(a.description))
+                }
+                ad.set("required", encoding.json.json_bool(a.is_required))
+                args.push(ad)
+            }
+            d.set("arguments", args)
+            list.push(d)
+        }
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        r.set("prompts", list)
+        if modern {
+            r.set("ttlMs", encoding.json.json_int(0))
+            r.set("cacheScope", encoding.json.json_string("public"))
+        }
+        return r
+    }
+
+    private fn __get_prompt(params : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        if not params.has("name") or not params["name"].is_string() {
+            throw McpException(encoding.jsonrpc.INVALID_PARAMS, "prompts/get: no prompt name")
+        }
+        val name : string = params["name"].as_string()
+        for var p in self.prompt_list {
+            if p.name() == name {
+                var given : map<string, string> = {}
+                if params.has("arguments") and params["arguments"].is_object() {
+                    val a : encoding.json.JsonValue = params["arguments"]
+                    for var key in a.keys() {
+                        if a[key].is_string() {
+                            given[key] = a[key].as_string()
+                        }
+                    }
+                }
+                for var arg in p.arguments() {
+                    if arg.is_required and not given.contains(arg.name) {
+                        throw McpException(encoding.jsonrpc.INVALID_PARAMS, "prompts/get " + name + ": the argument " + arg.name + " is required")
+                    }
+                }
+                var content : encoding.json.JsonValue = encoding.json.json_object()
+                content.set("type", encoding.json.json_string("text"))
+                content.set("text", encoding.json.json_string(p.text(given)))
+                var message : encoding.json.JsonValue = encoding.json.json_object()
+                message.set("role", encoding.json.json_string("user"))
+                message.set("content", content)
+                var messages : encoding.json.JsonValue = encoding.json.json_array()
+                messages.push(message)
+                var r : encoding.json.JsonValue = encoding.json.json_object()
+                if p.description().len() > 0 {
+                    r.set("description", encoding.json.json_string(p.description()))
+                }
+                r.set("messages", messages)
+                return r
+            }
+        }
+        throw McpException(encoding.jsonrpc.INVALID_PARAMS, "Unknown prompt: " + name)
+    }
+
+    // Whether the call of `t` waits for the person: a destructive tool, under confirm_destructive.
+    private fn __to_confirm(t : ai.Tool) -> bool {
+        if not self.confirm_on or self.always_names.contains(t.name()) {
+            return false
+        }
+        if t isfrom ai.ToolBase {
+            val base : ai.ToolBase = cast<ai.ToolBase>(t)
+            return not base.is_read_only() and base.is_destructive()
+        }
+        return true
+    }
+
+    // A legacy client asked by an `elicitation/create` on the transport, the answer awaited;
+    // what else comes meanwhile is answered in turn. `true` when the person accepted.
+    private fn __ask_legacy(name : string, args : encoding.json.JsonValue) var -> bool {
+        if not self.legacy_elicits or self.serving.len() == 0 {
+            throw McpException(MISSING_REQUIRED_CLIENT_CAPABILITY, "the tool " + name + " is destructive: the client must support elicitation, for the person to confirm the call")
+        }
+        var transport : encoding.jsonrpc.Transport = self.serving[0]
+        self.asked = self.asked + 1
+        val id : string = "koloq-confirm-" + self.asked.to_string()
+        transport.write_message(encoding.jsonrpc.stringify(encoding.jsonrpc.request(encoding.json.json_string(id), "elicitation/create", __confirmation_params(name, args))))
+        while true {
+            val line : string = transport.read_message()
+            if line.len() == 0 {
+                return false
+            }
+            var m : encoding.jsonrpc.Message = encoding.jsonrpc.Message()
+            try {
+                m = encoding.jsonrpc.parse(line.trim())
+            } catch (e : encoding.jsonrpc.JsonRpcException) {
+                continue
+            }
+            if (m.is_response() or m.is_error()) and m.id().is_string() and m.id().as_string() == id {
+                return m.is_response() and __accepted(m.result())
+            }
+            val answer : string = self.handle(line)
+            if answer.len() > 0 {
+                transport.write_message(answer)
+            }
+        }
+        return false
+    }
+
+    private fn __call(params : encoding.json.JsonValue, modern : bool) var -> encoding.json.JsonValue {
+        if not params.has("name") or not params["name"].is_string() {
+            throw McpException(encoding.jsonrpc.INVALID_PARAMS, "tools/call: no tool name")
+        }
+        val name : string = params["name"].as_string()
+        if not self.box.has(name) {
+            throw McpException(encoding.jsonrpc.INVALID_PARAMS, "Unknown tool: " + name)
+        }
+        var args : encoding.json.JsonValue = encoding.json.json_object()
+        if params.has("arguments") {
+            args = params.get("arguments")
+        }
+        var out : ai.ToolResult = ai.ToolResult.error("")
+        var t : ai.Tool = self.box.get(name)
+        val problem : string = t.input_schema().validate(args)
+        var refused : bool = false
+        if problem.len() == 0 and self.__to_confirm(t) {
+            val state : string = encoding.json.stringify(args)
+            if modern {
+                val answered : string = __confirmation_in(params, state)
+                if answered == "" {
+                    if not __client_elicits(params) {
+                        throw McpException(MISSING_REQUIRED_CLIENT_CAPABILITY, "the tool " + name + " is destructive: the client must support elicitation, for the person to confirm the call")
+                    }
+                    return __input_required(name, args, state)
+                }
+                refused = answered != "yes"
+            } else {
+                refused = not self.__ask_legacy(name, args)
+            }
+        }
+        if problem.len() > 0 {
+            out = ai.ToolResult.error("invalid arguments: " + problem)
+        } else if refused {
+            out = ai.ToolResult.error("the person refused this call of " + name)
+        } else {
+            // The grant goes to the tool with its arguments; what a client put
+            // there is dropped.
+            if args.is_object() {
+                var meta : encoding.json.JsonValue = encoding.json.json_object()
+                if self.call_grant.len() > 0 {
+                    meta.set(META_GRANT, encoding.json.parse(self.call_grant))
+                }
+                args.set("_meta", meta)
+            }
+            try {
+                out = t.call(args)
+            } catch (e : root.Exception) {
+                out = ai.ToolResult.error("the tool failed: " + e.message)
+            }
+        }
+        var item : encoding.json.JsonValue = encoding.json.json_object()
+        item.set("type", encoding.json.json_string("text"))
+        item.set("text", encoding.json.json_string(out.content()))
+        var content : encoding.json.JsonValue = encoding.json.json_array()
+        content.push(item)
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        r.set("content", content)
+        if not out.is_error() and out.structured().is_object() {
+            r.set("structuredContent", out.structured())
+        }
+        r.set("isError", encoding.json.json_bool(out.is_error()))
+        return r
+    }
+}
+
+class __VersionException extends root.Exception {
+    val requested : string
+    fn init(requested : string) {
+        super.init()
+        self.requested = requested
+        self.message = "unsupported protocol version " + requested
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The client.
+// ---------------------------------------------------------------------------
+
+/#
+A connection to an MCP server. `connect` finds the server's revision: it asks
+`server/discover` (2026-07-28); a server that answers with anything but a result or an
+error of the current revision, or not within `probe_timeout_ms`, is spoken to with
+`initialize` (2025-11-25).
+@since 1.0
+@example
+    var conn : mcp.Client = mcp.Client.connect_stdio(process.Command.create("kqvm").arg("weather_mcp.kqx"))
+    var tools : ai.Toolbox = ai.Toolbox()
+    tools.add_all(conn.tools())
+#/
+// The elicitation that asks the person to confirm a call: a yes or a no.
+fn __confirmation_params(name : string, args : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    var confirm : encoding.json.JsonValue = encoding.json.json_object()
+    confirm.set("type", encoding.json.json_string("boolean"))
+    confirm.set("description", encoding.json.json_string("Allow this call"))
+    var props : encoding.json.JsonValue = encoding.json.json_object()
+    props.set("confirm", confirm)
+    var needed : encoding.json.JsonValue = encoding.json.json_array()
+    needed.push(encoding.json.json_string("confirm"))
+    var schema : encoding.json.JsonValue = encoding.json.json_object()
+    schema.set("type", encoding.json.json_string("object"))
+    schema.set("properties", props)
+    schema.set("required", needed)
+    var p : encoding.json.JsonValue = encoding.json.json_object()
+    p.set("mode", encoding.json.json_string("form"))
+    p.set("message", encoding.json.json_string("The tool " + name + " may change or delete data. Allow it to run with " + encoding.json.stringify(args) + "?"))
+    p.set("requestedSchema", schema)
+    return p
+}
+
+// Whether an elicitation's answer accepts: `action` accept and `confirm` true.
+fn __accepted(r : encoding.json.JsonValue) -> bool {
+    if not r.is_object() or __str(r, "action") != "accept" or not r.has("content") {
+        return false
+    }
+    val content : encoding.json.JsonValue = r["content"]
+    return content.is_object() and content.has("confirm") and content["confirm"].is_bool() and content["confirm"].as_bool()
+}
+
+// The person's answer a 2026-07-28 call carries again for `state`: "yes", "no", or "" when it
+// carries none (or one for other arguments).
+fn __confirmation_in(params : encoding.json.JsonValue, state : string) -> string {
+    if not params.has("inputResponses") or __str(params, "requestState") != state {
+        return ""
+    }
+    val responses : encoding.json.JsonValue = params["inputResponses"]
+    if not responses.is_object() or not responses.has("confirm") {
+        return ""
+    }
+    return __accepted(responses["confirm"]) ? "yes" : "no"
+}
+
+// Whether a 2026-07-28 request says its client elicits.
+fn __client_elicits(params : encoding.json.JsonValue) -> bool {
+    if not params.has("_meta") or not params["_meta"].is_object() {
+        return false
+    }
+    val meta : encoding.json.JsonValue = params["_meta"]
+    if not meta.has(META_CAPABILITIES) or not meta[META_CAPABILITIES].is_object() {
+        return false
+    }
+    return meta[META_CAPABILITIES].has("elicitation")
+}
+
+// The 2026-07-28 answer that asks the person: the call is sent again with the answer.
+fn __input_required(name : string, args : encoding.json.JsonValue, state : string) -> encoding.json.JsonValue {
+    var ask : encoding.json.JsonValue = encoding.json.json_object()
+    ask.set("method", encoding.json.json_string("elicitation/create"))
+    ask.set("params", __confirmation_params(name, args))
+    var requests : encoding.json.JsonValue = encoding.json.json_object()
+    requests.set("confirm", ask)
+    var r : encoding.json.JsonValue = encoding.json.json_object()
+    r.set("resultType", encoding.json.json_string("input_required"))
+    r.set("inputRequests", requests)
+    r.set("requestState", encoding.json.json_string(state))
+    return r
+}
+
+export class Client implements root.Closeable {
+    private var transport : encoding.jsonrpc.Transport
+    private var next_id : int64
+    private var modern : bool
+    private var version : string
+    private var info_name : string
+    private var info_version : string
+    private var info_instructions : string
+    private val client_name : string
+    private val client_version : string
+    // What asks the person when the server elicits; none: the client does not elicit.
+    private var elicitors : array<fn(string, ai.schema.Schema) -> encoding.json.JsonValue>
+
+    /#
+    A client over a transport, not connected yet; `connect` connects it.
+    @param transport       The transport.
+    @param client_name     The name the client gives the server.
+    @param client_version  Its version.
+    #/
+    fn init(var transport : encoding.jsonrpc.Transport, client_name : string = "koloq-mcp", client_version : string = "1.0") {
+        self.transport = transport
+        self.next_id = 0
+        self.modern = false
+        self.version = ""
+        self.info_name = ""
+        self.info_version = ""
+        self.info_instructions = ""
+        self.client_name = client_name
+        self.client_version = client_version
+        self.elicitors = []
+    }
+
+    /#
+    What answers when the server asks the person something during a call (MCP elicitation,
+    such as the confirmation of a destructive tool): `ask` is given the server's message and the
+    schema of the answer, and returns the answer (a JSON object of that schema), or JSON `null`
+    to decline. The client always tells the server it elicits; without `ask`, it declines every
+    question, and a destructive call the server confirms is refused.
+    @param ask  What asks the person.
+    @since 1.0
+    #/
+    fn on_elicitation(ask : fn(string, ai.schema.Schema) -> encoding.json.JsonValue) var {
+        self.elicitors = [ask]
+    }
+
+    // The capabilities the client declares: elicitation, in form mode (without `ask`, it
+    // declines), whichever the moment `on_elicitation` is called.
+    private fn __capabilities_out() -> encoding.json.JsonValue {
+        var caps : encoding.json.JsonValue = encoding.json.json_object()
+        var e : encoding.json.JsonValue = encoding.json.json_object()
+        e.set("form", encoding.json.json_object())
+        caps.set("elicitation", e)
+        return caps
+    }
+
+    // The answer to an `elicitation/create` of the server: the person's, or a decline.
+    private fn __elicit(params : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        if self.elicitors.len() == 0 {
+            r.set("action", encoding.json.json_string("decline"))
+            return r
+        }
+        var schema : encoding.json.JsonValue = encoding.json.json_object()
+        if params.has("requestedSchema") {
+            schema = params["requestedSchema"]
+        }
+        val ask : fn(string, ai.schema.Schema) -> encoding.json.JsonValue = self.elicitors[0]
+        val answer : encoding.json.JsonValue = ask(__str(params, "message"), ai.schema.from_json(schema))
+        if answer.is_null() {
+            r.set("action", encoding.json.json_string("decline"))
+        } else {
+            r.set("action", encoding.json.json_string("accept"))
+            r.set("content", answer)
+        }
+        return r
+    }
+
+    /#
+    Connects over a transport.
+    @param transport         The transport.
+    @param probe_timeout_ms  How long to wait for the answer to `server/discover`.
+    @returns                 The client, connected.
+    @throws McpException     When the server answers neither revision.
+    #/
+    static fn connect(var transport : encoding.jsonrpc.Transport, probe_timeout_ms : int64 = 3000) -> Client {
+        var c : Client = Client(transport)
+        c.__connect(probe_timeout_ms)
+        return c
+    }
+
+    /#
+    Starts a server as a child process and connects to it.
+    @param command           The server's command.
+    @param probe_timeout_ms  How long to wait for the answer to `server/discover`.
+    @returns                 The client, connected.
+    @throws McpException     When the server answers neither revision.
+    @throws process.ProcessException  When it cannot be started.
+    #/
+    static fn connect_stdio(var command : process.Command, probe_timeout_ms : int64 = 3000) -> Client {
+        var t : ProcessTransport = ProcessTransport(command)
+        return Client.connect(t, probe_timeout_ms)
+    }
+
+    /# @returns The revision in use (`2026-07-28`, or the one `initialize` agreed on). #/
+    fn protocol_version() -> string { return self.version }
+    /# @returns The server's name, as it gave it. #/
+    fn server_name() -> string { return self.info_name }
+    /# @returns The server's version. #/
+    fn server_version() -> string { return self.info_version }
+    /# @returns The server's instructions, `""` when none. #/
+    fn instructions() -> string { return self.info_instructions }
+
+    private fn __connect(probe_timeout_ms : int64) var {
+        val id : int64 = self.__send("server/discover", encoding.json.json_object(), true)
+        if self.transport.ready(probe_timeout_ms) {
+            var reply : encoding.jsonrpc.Message = self.__await(id)
+            if reply.is_response() {
+                val r : encoding.json.JsonValue = reply.result()
+                if __lists(r, "supportedVersions", LATEST_VERSION) {
+                    self.modern = true
+                    self.version = LATEST_VERSION
+                    self.info_name = __meta_info(r, "name")
+                    self.info_version = __meta_info(r, "version")
+                    self.info_instructions = __str(r, "instructions")
+                    return
+                }
+            } else if reply.error_code() <= -32_020 and reply.error_code() >= -32_099 {
+                // A server of the current protocol that does not take this request: no fallback.
+                throw McpException(reply.error_code(), "server/discover: " + reply.error_message())
+            }
+        }
+        self.__initialize()
+    }
+
+    private fn __initialize() var {
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("protocolVersion", encoding.json.json_string(LEGACY_VERSION))
+        p.set("capabilities", self.__capabilities_out())
+        p.set("clientInfo", self.__client_info())
+        val id : int64 = self.__send("initialize", p, false)
+        var reply : encoding.jsonrpc.Message = self.__await(id)
+        if not reply.is_response() {
+            throw McpException(reply.error_code(), "initialize: " + reply.error_message())
+        }
+        val r : encoding.json.JsonValue = reply.result()
+        val agreed : string = __str(r, "protocolVersion")
+        if not __legacy_versions().contains(agreed) {
+            throw McpException(0, "initialize: the server answers revision " + agreed + ", not one of " + __legacy_versions().join(", "))
+        }
+        self.modern = false
+        self.version = agreed
+        if r.has("serverInfo") {
+            self.info_name = __str(r["serverInfo"], "name")
+            self.info_version = __str(r["serverInfo"], "version")
+        }
+        self.info_instructions = __str(r, "instructions")
+        self.transport.write_message(encoding.jsonrpc.stringify(encoding.jsonrpc.notification("notifications/initialized")))
+    }
+
+    private fn __client_info() -> encoding.json.JsonValue {
+        var info : encoding.json.JsonValue = encoding.json.json_object()
+        info.set("name", encoding.json.json_string(self.client_name))
+        info.set("version", encoding.json.json_string(self.client_version))
+        return info
+    }
+
+    private fn __send(method : string, params : encoding.json.JsonValue, modern : bool) var -> int64 {
+        self.next_id = self.next_id + 1
+        var p : encoding.json.JsonValue = params
+        if modern {
+            // the caller's parameters stay as they are: `_meta` goes into a copy
+            p = clone params
+            var meta : encoding.json.JsonValue = encoding.json.json_object()
+            meta.set(META_VERSION, encoding.json.json_string(LATEST_VERSION))
+            meta.set(META_CAPABILITIES, self.__capabilities_out())
+            meta.set(META_CLIENT, self.__client_info())
+            p.set("_meta", meta)
+        }
+        self.transport.write_message(encoding.jsonrpc.stringify(encoding.jsonrpc.request(encoding.json.json_int(self.next_id), method, p)))
+        return self.next_id
+    }
+
+    // The answer to request `id`: notifications and answers to other ids are passed over;
+    // a request of a legacy server (ping) is answered.
+    private fn __await(id : int64) var -> encoding.jsonrpc.Message {
+        while true {
+            val line : string = self.transport.read_message()
+            if line.len() == 0 {
+                throw McpException(0, "the server ended the connection")
+            }
+            var m : encoding.jsonrpc.Message = encoding.jsonrpc.Message()
+            try {
+                m = encoding.jsonrpc.parse(line)
+            } catch (e : encoding.jsonrpc.JsonRpcException) {
+                continue
+            }
+            if m.is_request() {
+                if m.method() == "ping" {
+                    self.transport.write_message(encoding.jsonrpc.stringify(encoding.jsonrpc.response(m.id(), encoding.json.json_object())))
+                } else if m.method() == "elicitation/create" {
+                    var asked : encoding.json.JsonValue = m.params()
+                    if not asked.is_object() {
+                        asked = encoding.json.json_object()
+                    }
+                    self.transport.write_message(encoding.jsonrpc.stringify(encoding.jsonrpc.response(m.id(), self.__elicit(asked))))
+                } else {
+                    self.transport.write_message(encoding.jsonrpc.stringify(encoding.jsonrpc.error(m.id(), encoding.jsonrpc.METHOD_NOT_FOUND, "Method not found: " + m.method())))
+                }
+                continue
+            }
+            if (m.is_response() or m.is_error()) and m.id().is_int() and m.id().as_int() == id {
+                return m
+            }
+        }
+        throw McpException(0, "unreachable")
+    }
+
+    private fn __request(method : string, params : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        val id : int64 = self.__send(method, params, self.modern)
+        var reply : encoding.jsonrpc.Message = self.__await(id)
+        if not reply.is_response() {
+            throw McpException(reply.error_code(), method + ": " + reply.error_message())
+        }
+        return reply.result()
+    }
+
+    /#
+    The server's tools.
+    @returns The tools, as `ai.Tool`s whose `call` calls the server.
+    @throws McpException  On an error of the server.
+    #/
+    fn tools() var -> array<ai.Tool> {
+        var out : array<ai.Tool> = []
+        var cursor : string = ""
+        var first : bool = true
+        while first or cursor.len() > 0 {
+            first = false
+            var p : encoding.json.JsonValue = encoding.json.json_object()
+            if cursor.len() > 0 {
+                p.set("cursor", encoding.json.json_string(cursor))
+            }
+            val r : encoding.json.JsonValue = self.__request("tools/list", p)
+            if r.has("tools") and r["tools"].is_array() {
+                val list : encoding.json.JsonValue = r["tools"]
+                var i : int32 = 0
+                while i < list.len() {
+                    val d : encoding.json.JsonValue = list[i]
+                    var schema : encoding.json.JsonValue = encoding.json.json_object()
+                    if d.has("inputSchema") {
+                        schema = d["inputSchema"]
+                    }
+                    out.append(RemoteTool(self, __str(d, "name"), __str(d, "description"), schema))
+                    i = i + 1
+                }
+            }
+            cursor = __str(r, "nextCursor")
+        }
+        return out
+    }
+
+    /#
+    Calls a tool of the server.
+    @param name  The tool's name.
+    @param args  Its arguments (a JSON object).
+    @returns     Its result: the text of its content, and whether it is an error.
+    @throws McpException  On an error of the protocol (an unknown tool, a malformed call).
+    #/
+    fn call_tool(name : string, args : encoding.json.JsonValue) var -> ai.ToolResult {
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("name", encoding.json.json_string(name))
+        p.set("arguments", args)
+        var r : encoding.json.JsonValue = self.__request("tools/call", p)
+        // 2026-07-28: the server asks the person, and the call goes again with the answers.
+        var rounds : int32 = 0
+        while __str(r, "resultType") == "input_required" and rounds < 8 {
+            rounds = rounds + 1
+            var answers : encoding.json.JsonValue = encoding.json.json_object()
+            if r.has("inputRequests") and r["inputRequests"].is_object() {
+                val requests : encoding.json.JsonValue = r["inputRequests"]
+                for var key in requests.keys() {
+                    val q : encoding.json.JsonValue = requests[key]
+                    var qp : encoding.json.JsonValue = encoding.json.json_object()
+                    if q.is_object() and q.has("params") and q["params"].is_object() {
+                        qp = q["params"]
+                    }
+                    if __str(q, "method") == "elicitation/create" {
+                        answers.set(key, self.__elicit(qp))
+                    }
+                }
+            }
+            var again : encoding.json.JsonValue = clone p
+            again.set("inputResponses", answers)
+            if r.has("requestState") {
+                again.set("requestState", r["requestState"])
+            }
+            r = self.__request("tools/call", again)
+        }
+        if __str(r, "resultType") == "input_required" {
+            throw McpException(0, "tools/call: the server still asks for input after " + rounds.to_string() + " answers")
+        }
+        var parts : array<string> = []
+        if r.has("content") and r["content"].is_array() {
+            val content : encoding.json.JsonValue = r["content"]
+            var i : int32 = 0
+            while i < content.len() {
+                val b : encoding.json.JsonValue = content[i]
+                if __str(b, "type") == "text" {
+                    parts.append(__str(b, "text"))
+                } else {
+                    parts.append("[" + __str(b, "type") + "]")
+                }
+                i = i + 1
+            }
+        }
+        if parts.len() == 0 and r.has("structuredContent") {
+            parts.append(encoding.json.stringify(r["structuredContent"]))
+        }
+        var failed : bool = false
+        if r.has("isError") and r["isError"].is_bool() {
+            failed = r["isError"].as_bool()
+        }
+        var result : ai.ToolResult = ai.ToolResult(parts.join("\n"), failed)
+        if r.has("structuredContent") {
+            result.set_structured(r["structuredContent"])
+        }
+        return result
+    }
+
+    /#
+    The server's resources (`resources/list`); none when it offers none.
+    @returns The resources, as `Resource`s whose `read` asks the server.
+    @throws McpException  On an error of the server.
+    @since 1.0
+    #/
+    fn resources() var -> array<Resource> {
+        var out : array<Resource> = []
+        var cursor : string = ""
+        var first : bool = true
+        while first or cursor.len() > 0 {
+            first = false
+            var p : encoding.json.JsonValue = encoding.json.json_object()
+            if cursor.len() > 0 {
+                p.set("cursor", encoding.json.json_string(cursor))
+            }
+            val r : encoding.json.JsonValue = self.__request_or_none("resources/list", p)
+            if r.has("resources") and r["resources"].is_array() {
+                val list : encoding.json.JsonValue = r["resources"]
+                var i : int32 = 0
+                while i < list.len() {
+                    val d : encoding.json.JsonValue = list[i]
+                    var mime : string = __str(d, "mimeType")
+                    if mime.len() == 0 {
+                        mime = "text/plain"
+                    }
+                    out.append(RemoteResource(self, __str(d, "uri"), __str(d, "name"), __str(d, "description"), mime))
+                    i = i + 1
+                }
+            }
+            cursor = __str(r, "nextCursor")
+        }
+        return out
+    }
+
+    /#
+    Reads a resource of the server (`resources/read`).
+    @param uri  Its URI.
+    @returns    Its text (the texts of its contents, one after the other).
+    @throws McpException  An unknown URI (`RESOURCE_NOT_FOUND`), an error of the server.
+    @since 1.0
+    #/
+    fn read_resource(uri : string) var -> string {
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("uri", encoding.json.json_string(uri))
+        val r : encoding.json.JsonValue = self.__request("resources/read", p)
+        var parts : array<string> = []
+        if r.has("contents") and r["contents"].is_array() {
+            val contents : encoding.json.JsonValue = r["contents"]
+            var i : int32 = 0
+            while i < contents.len() {
+                parts.append(__str(contents[i], "text"))
+                i = i + 1
+            }
+        }
+        return parts.join("")
+    }
+
+    /#
+    The server's prompts (`prompts/list`); none when it offers none.
+    @returns The prompts, as `Prompt`s whose `text` asks the server.
+    @throws McpException  On an error of the server.
+    @since 1.0
+    #/
+    fn prompts() var -> array<Prompt> {
+        var out : array<Prompt> = []
+        val r : encoding.json.JsonValue = self.__request_or_none("prompts/list", encoding.json.json_object())
+        if r.has("prompts") and r["prompts"].is_array() {
+            val list : encoding.json.JsonValue = r["prompts"]
+            var i : int32 = 0
+            while i < list.len() {
+                val d : encoding.json.JsonValue = list[i]
+                var p : RemotePrompt = RemotePrompt(self, __str(d, "name"), __str(d, "description"))
+                if d.has("arguments") and d["arguments"].is_array() {
+                    val args : encoding.json.JsonValue = d["arguments"]
+                    var k : int32 = 0
+                    while k < args.len() {
+                        val a : encoding.json.JsonValue = args[k]
+                        var needed : bool = a.has("required") and a["required"].is_bool() and a["required"].as_bool()
+                        p.add_argument(PromptArgument(__str(a, "name"), __str(a, "description"), needed))
+                        k = k + 1
+                    }
+                }
+                out.append(p)
+                i = i + 1
+            }
+        }
+        return out
+    }
+
+    /#
+    Gets a prompt of the server, filled (`prompts/get`).
+    @param name  Its name.
+    @param args  Its arguments.
+    @returns     The text of its messages, one after the other.
+    @throws McpException  An unknown prompt, a required argument missing.
+    @since 1.0
+    #/
+    fn get_prompt(name : string, args : map<string, string>) var -> string {
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("name", encoding.json.json_string(name))
+        var a : encoding.json.JsonValue = encoding.json.json_object()
+        for var key in args.keys() {
+            a.set(key, encoding.json.json_string(args[key]))
+        }
+        p.set("arguments", a)
+        val r : encoding.json.JsonValue = self.__request("prompts/get", p)
+        var parts : array<string> = []
+        if r.has("messages") and r["messages"].is_array() {
+            val messages : encoding.json.JsonValue = r["messages"]
+            var i : int32 = 0
+            while i < messages.len() {
+                val m : encoding.json.JsonValue = messages[i]
+                if m.has("content") {
+                    parts.append(__str(m["content"], "text"))
+                }
+                i = i + 1
+            }
+        }
+        return parts.join("\n")
+    }
+
+    // A list request a server may not support: no result rather than an error.
+    private fn __request_or_none(method : string, params : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        val id : int64 = self.__send(method, params, self.modern)
+        var reply : encoding.jsonrpc.Message = self.__await(id)
+        if not reply.is_response() {
+            if reply.error_code() == encoding.jsonrpc.METHOD_NOT_FOUND {
+                return encoding.json.json_object()
+            }
+            throw McpException(reply.error_code(), method + ": " + reply.error_message())
+        }
+        return reply.result()
+    }
+
+    /# Ends the connection (a child process: its input closed, then waited for). Idempotent. #/
+    fn close() var {
+        self.transport.close()
+    }
+}
+
+/#
+A tool of an MCP server, as an `ai.Tool`: its schema is the server's, unchanged, and
+`call` calls the server.
+@since 1.0
+#/
+export class RemoteTool extends ai.ToolBase {
+    private var client : Client
+
+    /#
+    @param client       The connection.
+    @param name         The tool's name.
+    @param description  Its description.
+    @param input        Its `inputSchema`.
+    #/
+    fn init(client : Client, name : string, description : string, input : encoding.json.JsonValue) {
+        super.init(name, description, ai.schema.from_json(input))
+        self.client = client
+    }
+
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        return self.client.call_tool(self.name(), args)
+    }
+}
+
+
+/#
+A resource of an MCP server, as a `Resource`: `read` asks the server.
+@since 1.0
+#/
+export class RemoteResource extends ResourceBase {
+    private var client : Client
+
+    /#
+    @param client       The connection.
+    @param uri          Its URI.
+    @param name         Its name.
+    @param description  Its description.
+    @param mime_type    Its MIME type.
+    #/
+    fn init(client : Client, uri : string, name : string, description : string, mime_type : string) {
+        super.init(uri, name, description, mime_type)
+        self.client = client
+    }
+
+    override fn read() var -> string {
+        return self.client.read_resource(self.uri())
+    }
+}
+
+/#
+A prompt of an MCP server, as a `Prompt`: `text` asks the server.
+@since 1.0
+#/
+export class RemotePrompt extends PromptBase {
+    private var client : Client
+
+    /#
+    @param client       The connection.
+    @param name         Its name.
+    @param description  Its description.
+    #/
+    fn init(client : Client, name : string, description : string) {
+        super.init(name, description)
+        self.client = client
+    }
+
+    override fn text(args : map<string, string>) var -> string {
+        return self.client.get_prompt(self.name(), args)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streamable HTTP (2026-11-11): the server on net.http, the client's transport.
+// ---------------------------------------------------------------------------
+
+// net.http serves each connection in an actor of its own; the MCP server is a copy kept
+// by one more actor, which handles the messages one at a time, as they come.
+actor class __HttpOwner extends root.Actor {
+    private var servers : array<Server>
+
+    fn init(server : Server) {
+        self.servers = [server]
+    }
+
+    fn handle(line : string) var -> string {
+        return self.servers[0].handle(line)
+    }
+
+    fn handle_authorized(authorization : string, line : string) var -> string {
+        return self.servers[0].__handle_authorized(authorization, line)
+    }
+}
+
+// One MCP server per process over HTTP.
+var __http_owners : array<__HttpOwner> = []
+var __http_listeners : array<net.http.Server> = []
+var __http_token : array<string> = []
+var __http_origins : array<string> = []
+var __http_metadata : array<string> = []
+const META_GRANT : string = "io.koloq-lang/accessGrant"
+
+/#
+What the access token of a call grants (its subject, client, scopes, claims),
+for a tool of a server protected by `bind_http` with a verifier: the server puts
+the grant in the arguments it gives the tool (under `_meta`, where a client
+cannot put one). Over stdio, or without a verifier, an empty grant: no subject,
+no scope.
+@param args  The arguments `ai.Tool.call` received.
+@returns     The grant.
+@since 1.0
+@example
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        return ai.ToolResult.text("hello " + mcp.access_grant(args).subject())
+    }
+#/
+export fn access_grant(args : encoding.json.JsonValue) -> net.oauth.AccessGrant {
+    if not args.is_object() or not args.has("_meta") or not args["_meta"].is_object() or not args["_meta"].has(META_GRANT) {
+        return net.oauth.AccessGrant()
+    }
+    return net.oauth.AccessGrant.from_json(encoding.json.stringify(args["_meta"][META_GRANT]))
+}
+
+fn __http_resource_metadata(req : net.http.Request) -> net.http.Response {
+    return __http_answer(net.http.STATUS_OK, "application/json", __http_metadata[0])
+}
+
+fn __http_answer(status : int32, content_type : string, text : string) -> net.http.Response {
+    var resp : net.http.Response = net.http.Response(status)
+    if content_type.len() > 0 {
+        resp.headers().set("Content-Type", content_type)
+    }
+    if text.len() > 0 {
+        resp.set_body(text.encode_utf8())
+    }
+    return resp
+}
+
+// An Origin a browser sends from a page of this machine, or one allowed by name.
+fn __http_origin_allowed(origin : string) -> bool {
+    if __http_origins.contains(origin) {
+        return true
+    }
+    for var local in ["http://localhost", "https://localhost", "http://127.0.0.1", "https://127.0.0.1", "http://[::1]", "https://[::1]"] {
+        if origin == local or origin.starts_with(local + ":") {
+            return true
+        }
+    }
+    return false
+}
+
+fn __http_post(req : net.http.Request) -> net.http.Response {
+    if req.headers().has("Origin") and not __http_origin_allowed(req.headers().get("Origin")) {
+        return __http_answer(net.http.STATUS_FORBIDDEN, "text/plain", "origin not allowed")
+    }
+    if __http_token[0].len() > 0 {
+        var auth : string = ""
+        if req.headers().has("Authorization") {
+            auth = req.headers().get("Authorization")
+        }
+        if auth != "Bearer " + __http_token[0] {
+            var resp : net.http.Response = __http_answer(net.http.STATUS_UNAUTHORIZED, "text/plain", "a bearer token is required")
+            resp.headers().set("WWW-Authenticate", "Bearer")
+            return resp
+        }
+    }
+    var owner : __HttpOwner = __http_owners[0]
+    var authorization : string = ""
+    if req.headers().has("Authorization") {
+        authorization = req.headers().get("Authorization")
+    }
+    val answer : string = await owner.handle_authorized(authorization, req.text())
+    if answer.starts_with("!") {
+        val parts : array<string> = answer.substring(1, answer.len()).split("\n")
+        var refusal : net.http.Response = __http_answer(cast<int32>(parts[0]), "application/json", parts[2])
+        refusal.headers().set("WWW-Authenticate", parts[1])
+        return refusal
+    }
+    if answer.len() == 0 {
+        return __http_answer(202, "", "")
+    }
+    return __http_answer(net.http.STATUS_OK, "application/json", answer)
+}
+
+fn __http_not_allowed(req : net.http.Request) -> net.http.Response {
+    var resp : net.http.Response = __http_answer(405, "text/plain", "this server answers POST only")
+    resp.headers().set("Allow", "POST")
+    return resp
+}
+
+/#
+The client's side of Streamable HTTP: each message is POSTed to the server's endpoint, and
+its answer -- a JSON body, or the events of a `text/event-stream` body -- is what
+`read_message` gives next. A server's `Mcp-Session-Id` is sent back with every later
+message.
+@since 1.0
+@example
+    var conn : mcp.Client = mcp.Client.connect(mcp.HttpTransport("http://127.0.0.1:8765/mcp"))
+#/
+export class HttpTransport extends encoding.jsonrpc.TransportBase {
+    private val endpoint : string
+    private val bearer : string
+    private var client : net.http.Client
+    private var queue : array<string>
+    private var session : string
+    private var sources : array<net.oauth.TokenSource>
+
+    /#
+    @param url    The server's endpoint (`http://127.0.0.1:8765/mcp`).
+    @param token  A bearer token sent as `Authorization`, when the server asks for one.
+    #/
+    fn init(url : string, token : string = "") {
+        super.init()
+        self.endpoint = url
+        self.bearer = token
+        self.client = net.http.Client()
+        self.queue = []
+        self.session = ""
+        self.sources = []
+    }
+
+    /#
+    A transport to a server protected by OAuth: each message carries the access
+    token of `source`, renewed before it expires. A `403 insufficient_scope`
+    signs the user in again for the scopes already granted and those the server
+    names (`TokenSource.step_up`), and the message is sent again, twice at most.
+    @param url     The server's endpoint.
+    @param source  The token, from `mcp.authorize` or kept by the application.
+    @since 1.0
+    #/
+    fn init(url : string, source : net.oauth.TokenSource) {
+        super.init()
+        self.endpoint = url
+        self.bearer = ""
+        self.client = net.http.Client()
+        self.queue = []
+        self.session = ""
+        self.sources = [source]
+    }
+
+    fn __post(message : string) var -> net.http.Response {
+        var req : net.http.Request = net.http.Request(net.http.Method.POST, net.url.parse(self.endpoint))
+        req.headers().set("Content-Type", "application/json")
+        req.headers().set("Accept", "application/json, text/event-stream")
+        if self.sources.len() > 0 {
+            req.headers().set("Authorization", "Bearer " + self.sources[0].access_token())
+        } else if self.bearer.len() > 0 {
+            req.headers().set("Authorization", "Bearer " + self.bearer)
+        }
+        if self.session.len() > 0 {
+            req.headers().set("Mcp-Session-Id", self.session)
+        }
+        req.set_body(message.encode_utf8())
+        return self.client.send(req)
+    }
+
+    override fn write_message(message : string) var {
+        var resp : net.http.Response = self.__post(message)
+        var tries : int32 = 0
+        while resp.status() == 403 and self.sources.len() > 0 and tries < 2 and resp.headers().has("WWW-Authenticate") {
+            val asked : map<string, string> = net.oauth.parse_challenge(resp.headers().get("WWW-Authenticate"))
+            if not asked.contains("error") or asked["error"] != "insufficient_scope" or not asked.contains("scope") {
+                break
+            }
+            _ = self.sources[0].step_up(asked["scope"].split(" "))
+            resp = self.__post(message)
+            tries = tries + 1
+        }
+        if resp.headers().has("Mcp-Session-Id") {
+            self.session = resp.headers().get("Mcp-Session-Id")
+        }
+        val status : int32 = resp.status()
+        if status == 202 or status == 204 {
+            return
+        }
+        if status < 200 or status >= 300 {
+            var detail : string = resp.text().trim()
+            if resp.headers().has("WWW-Authenticate") {
+                detail = detail + " (WWW-Authenticate: " + resp.headers().get("WWW-Authenticate") + ")"
+            }
+            throw McpException(0, "HTTP " + status.to_string() + " from " + self.endpoint + ": " + detail)
+        }
+        var kind : string = ""
+        if resp.headers().has("Content-Type") {
+            kind = resp.headers().get("Content-Type")
+        }
+        if kind.starts_with("text/event-stream") {
+            for var ev in net.sse.parse(resp.text()) {
+                if ev.data.len() > 0 {
+                    self.queue.append(ev.data)
+                }
+            }
+            return
+        }
+        val body : string = resp.text().trim()
+        if body.len() > 0 {
+            self.queue.append(body)
+        }
+    }
+
+    override fn read_message() var -> string {
+        if self.queue.len() == 0 {
+            return ""
+        }
+        val first : string = self.queue[0]
+        var rest : array<string> = []
+        var i : int32 = 1
+        while i < self.queue.len() {
+            rest.append(self.queue[i])
+            i = i + 1
+        }
+        self.queue = rest
+        return first
+    }
+
+    override fn ready(timeout_ms : int64) var -> bool {
+        return true
+    }
+}
+
+fn __str(o : encoding.json.JsonValue, key : string) -> string {
+    if o.is_object() and o.has(key) and o[key].is_string() {
+        return o[key].as_string()
+    }
+    return ""
+}
+
+fn __lists(o : encoding.json.JsonValue, key : string, value : string) -> bool {
+    if not o.is_object() or not o.has(key) or not o[key].is_array() {
+        return false
+    }
+    val a : encoding.json.JsonValue = o[key]
+    var i : int32 = 0
+    while i < a.len() {
+        if a[i].is_string() and a[i].as_string() == value {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn __meta_info(r : encoding.json.JsonValue, key : string) -> string {
+    if r.has("_meta") and r["_meta"].is_object() and r["_meta"].has(META_SERVER) {
+        return __str(r["_meta"][META_SERVER], key)
+    }
+    return ""
+}
+
+/#
+What a server protected by OAuth asks of a client before it answers (the MCP
+authorization specification): the resource to ask a token for, the
+authorization server that issues it, and the scopes to ask. Given by
+`discover_auth`.
+@since 1.0
+#/
+export class AuthTarget {
+    private var resource_meta : net.oauth.ResourceMetadata
+    private var server_meta : net.oauth.ServerMetadata
+    private var wanted : array<string>
+
+    /#
+    @param resource  The server's resource metadata.
+    @param server    Its authorization server's metadata.
+    @param scopes    The scopes to ask.
+    #/
+    fn init(resource : net.oauth.ResourceMetadata, server : net.oauth.ServerMetadata, scopes : array<string>) {
+        self.resource_meta = resource
+        self.server_meta = server
+        self.wanted = scopes
+    }
+
+    /# The server's canonical URI, the `resource` of the token requests (RFC 8707). @returns The URI. #/
+    fn resource() -> string {
+        return self.resource_meta.resource()
+    }
+
+    /# The metadata of the authorization server, to build a `net.oauth.Client` on. @returns The metadata. #/
+    fn metadata() -> net.oauth.ServerMetadata {
+        return self.server_meta
+    }
+
+    /# The server's resource metadata (RFC 9728). @returns The metadata. #/
+    fn resource_metadata() -> net.oauth.ResourceMetadata {
+        return self.resource_meta
+    }
+
+    /# The scopes to ask: those of the server's challenge, else all it supports. @returns The scopes. #/
+    fn scopes() -> array<string> {
+        return self.wanted
+    }
+}
+
+/#
+Finds how to sign in to an MCP server protected by OAuth: a request without a
+token, its `401` and `WWW-Authenticate`; the server's resource metadata (RFC
+9728); its first authorization server's metadata (RFC 8414, OpenID Connect);
+the scopes of the challenge, else the `scopes_supported` of the metadata.
+@param url  The server's endpoint (`https://mcp.example.com/mcp`).
+@returns    What to ask a token for.
+@throws McpException  When the server answers without asking for a token.
+@throws net.oauth.OAuthException  When a metadata document cannot be read or
+                                  does not match (503).
+@since 1.0
+#/
+export fn discover_auth(url : string) -> AuthTarget {
+    var req : net.http.Request = net.http.Request(net.http.Method.POST, net.url.parse(url))
+    req.headers().set("Content-Type", "application/json")
+    req.headers().set("Accept", "application/json, text/event-stream")
+    req.set_body("{{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"ping\"}}".encode_utf8())
+    var c : net.http.Client = net.http.Client()
+    var resp : net.http.Response = c.send(req)
+    if resp.status() != 401 {
+        throw McpException(0, "the server at " + url + " answered " + resp.status().to_string() + " without a token")
+    }
+    var challenge : string = ""
+    if resp.headers().has("WWW-Authenticate") {
+        challenge = resp.headers().get("WWW-Authenticate")
+    }
+    val resource : net.oauth.ResourceMetadata = net.oauth.ResourceMetadata.discover(url, challenge)
+    val server : net.oauth.ServerMetadata = net.oauth.ServerMetadata.discover(resource.authorization_servers()[0])
+    var scopes : array<string> = []
+    val asked : map<string, string> = net.oauth.parse_challenge(challenge)
+    if asked.contains("scope") and asked["scope"].trim().len() > 0 {
+        scopes = asked["scope"].trim().split(" ")
+    } else {
+        scopes = resource.scopes_supported()
+    }
+    return AuthTarget(resource, server, scopes)
+}
+
+/#
+Signs the user in to a protected MCP server with the browser
+(`Client.authorize_in_browser`: PKCE, the issuer checked, `resource` set to
+the server's URI) and gives a token source for `HttpTransport`. The client is
+the application's: a pre-registered identifier, the HTTPS address of its
+metadata document, or one from `net.oauth.Client.register`.
+@param target  From `discover_auth`.
+@param client  A client of `target.metadata()`.
+@returns       The token source.
+@throws net.oauth.OAuthException  As `Client.authorize_in_browser`.
+@since 1.0
+#/
+export fn authorize(target : AuthTarget, client : net.oauth.Client) -> net.oauth.TokenSource {
+    val token : net.oauth.Token = client.authorize_in_browser(target.scopes(), target.resource())
+    return net.oauth.TokenSource(client, token)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Signals for an assistant: a relay that keeps them, and the tool that waits for them.
+// ---------------------------------------------------------------------------------------------
+
+/# The longest a `wait_signal` call waits, in milliseconds. @since 1.0 #/
+export const WAIT_SIGNAL_MAX_MS : int64 = 60_000
+
+/#
+Keeps the signals meant for an assistant until its `wait_signal` tool takes them: the code that
+receives a signal `push`es it, the tool takes those of a name (and a key). At most `bound` are
+kept: past it the oldest is dropped, and counted as lost for its name and key.
+@since 1.0
+#/
+export actor class SignalRelay extends root.Actor {
+    private var most : int32
+    private var names : array<string>
+    private var keys : array<string>
+    private var payloads : array<string>
+    private var lost : map<string, int64>
+
+    /# @param bound  The most signals kept; at least 1. #/
+    fn init(bound : int32 = 256) {
+        self.most = bound < 1 ? 1 : bound
+        self.names = []
+        self.keys = []
+        self.payloads = []
+        self.lost = {}
+    }
+
+    /#
+    Keeps a signal for the assistant.
+    @param signal   Its name.
+    @param key      What it is about (the key of the actor that emitted it); may be empty.
+    @param payload  Its value, given to the relay with `mov` or `clone` (it crosses to an actor).
+    #/
+    fn push(signal : string, key : string, payload : encoding.json.JsonValue) var {
+        if self.names.len() >= self.most {
+            val dropped : string = self.names[0] + "\u0000" + self.keys[0]
+            self.lost[dropped] = (self.lost.contains(dropped) ? self.lost[dropped] : 0) + 1
+            self.names.remove(0)
+            self.keys.remove(0)
+            self.payloads.remove(0)
+        }
+        self.names.append(signal)
+        self.keys.append(key)
+        self.payloads.append(encoding.json.stringify(payload))
+    }
+
+    /#
+    Takes the signals of the name `signal` (and of the key `key`, when it is not empty) kept
+    since the last take: `{"signals": [{"signal", "key", "payload"}...], "lost": n}`, as JSON
+    text; `lost` the signals of that name and key dropped meanwhile.
+    @param signal  The name.
+    @param key     The key; empty for any.
+    @returns       The JSON text.
+    #/
+    fn take(signal : string, key : string) var -> string {
+        var taken : encoding.json.JsonValue = encoding.json.json_array()
+        var names : array<string> = []
+        var keys : array<string> = []
+        var payloads : array<string> = []
+        var i : int32 = 0
+        while i < self.names.len() {
+            if self.names[i] == signal and (key.len() == 0 or self.keys[i] == key) {
+                var one : encoding.json.JsonValue = encoding.json.json_object()
+                one.set("signal", encoding.json.json_string(self.names[i]))
+                one.set("key", encoding.json.json_string(self.keys[i]))
+                one.set("payload", encoding.json.parse(self.payloads[i]))
+                taken.push(one)
+            } else {
+                names.append(self.names[i])
+                keys.append(self.keys[i])
+                payloads.append(self.payloads[i])
+            }
+            i = i + 1
+        }
+        self.names = names
+        self.keys = keys
+        self.payloads = payloads
+        var lost : int64 = 0
+        for var k in self.lost.keys() {
+            val parts : array<string> = k.split("\u0000")
+            if parts[0] == signal and (key.len() == 0 or (parts.len() > 1 and parts[1] == key)) {
+                lost = lost + self.lost[k]
+                _ = self.lost.remove(k)
+            }
+        }
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        r.set("signals", taken)
+        r.set("lost", encoding.json.json_int(lost))
+        return encoding.json.stringify(r)
+    }
+}
+
+// The tool `wait_signal` over a relay.
+class __WaitSignalTool extends ai.ToolBase {
+    private val relay : SignalRelay
+
+    fn init(relay : SignalRelay) {
+        super.init("wait_signal", "Waits for signals of a name (and of a key), at most timeout_ms milliseconds (60000 at most): returns those received since the last call, or none at the deadline, and how many were lost.", ai.schema.object().field("signal", ai.schema.text("The signal's name.")).optional("key", ai.schema.text("Only the signals of this key.")).field("timeout_ms", ai.schema.integer("How long to wait, at most 60000.")))
+        self.relay = relay
+        self.set_hints(true, false)
+    }
+
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        val signal : string = __str(args, "signal")
+        val key : string = __str(args, "key")
+        val timeout : int64 = args["timeout_ms"].as_int()
+        if timeout < 0 or timeout > WAIT_SIGNAL_MAX_MS {
+            return ai.ToolResult.error("timeout_ms must be between 0 and " + WAIT_SIGNAL_MAX_MS.to_string())
+        }
+        val started : time.Instant = time.monotonic()
+        while true {
+            var text : string = await self.relay.take(signal, key)
+            var r : encoding.json.JsonValue = encoding.json.parse(text)
+            if r["signals"].len() > 0 or r["lost"].as_int() > 0 or started.elapsed().as_millis() >= timeout {
+                var out : ai.ToolResult = ai.ToolResult(text, false)
+                out.set_structured(r)
+                return out
+            }
+            time.sleep(time.Duration.from_millis(50))
+        }
+        return ai.ToolResult.error("unreachable")
+    }
+}
+
+/#
+The tool `wait_signal` an assistant calls to wait for signals: its arguments
+are `signal`, `key` (optional) and `timeout_ms` (at most `WAIT_SIGNAL_MAX_MS`); it returns
+`{"signals": [...], "lost": n}`, the signals `relay` kept since the last call, or none at the
+deadline. It is read-only.
+@param relay  The relay the signals are pushed to.
+@returns      The tool.
+@since 1.0
+#/
+export fn wait_signal_tool(relay : SignalRelay) -> ai.Tool {
+    return __WaitSignalTool(relay)
+}

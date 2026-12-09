@@ -1,0 +1,377 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+A `var` variable given a protected reference does not change it (spec 4.1, 7.2). A
+protected reference is what a `val`, a parameter that is not `var`, a `val` attribute,
+or `self` in a method that is not `var` holds, when its type holds references: an
+instance of a class that is not an actor, a map, or a struct, a tuple or a variant that
+holds one of those -- not a string, which never changes in place, nor an array. Writing
+`var x = p` makes a second name of the object, not a copy: changing it through `x` --
+a field assigned, a `var` method called, `x` given to a `var` parameter -- changes the
+object of whoever gave `p`, which its declaration said would not change (`KQC-E344`).
+
+The variables are followed one function at a time, in the order its statements are
+written: a variable given another value no longer holds the reference -- after the
+block it was given it in, it may again, the block may not have run (a branch, a
+loop) --, one given the value of a variable that holds one holds it too. What a call
+returns and a `clone` are fresh values.
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+
+/# Diagnostic code of a `var` variable that changes a protected reference it holds. #/
+export const ALIAS_CHANGED : string = "KQC-E344"
+
+/#
+The local variable `decl` is given the value of `value_expr` (its declaration, or an
+assignment of the whole variable): it holds a protected reference when it is declared
+`var`, its type holds references, and the value is a place the function may not change
+-- or a variable that holds one. Noted only while the statements are met in order.
+#/
+export fn note_alias(var s : Sema, decl : int32, value_expr : int32) {
+    if not s.tracking or decl < 0 {
+        return
+    }
+    if s.alias_of.contains(decl) {
+        _ = s.alias_of.remove(decl)
+    }
+    if value_expr < 0 or not s.local_decl.contains(decl) or s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.VAR_DECL or not s.tree.flag(decl, kqtc.frontend.ast.Attr.MUTABLE) {
+        return
+    }
+    var t : int32 = s.type_in(s.decl_type, decl)
+    if t < 0 or not kqtc.frontend.sema.alias_kept(s, t) {
+        return
+    }
+    var parts : array<int32> = s.tree.children(value_expr, kqtc.frontend.ast.Role.PARTS)
+    var lone_self : bool = parts.len() == 1 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.SELF
+    if parts.len() == 1 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.IDENT and s.tree.children(parts[0], kqtc.frontend.ast.Role.PARTS).len() == 0 {
+        // `self` alone adds no part to its identifier
+        lone_self = true
+    }
+    if lone_self {
+        // `var me = self`: the instance, in a method that may not change it.
+        if kqtc.frontend.sema.in_plain_method(s) {
+            s.alias_of[decl] = ["self", "self", s.name_of(s.body_fn), "self"]
+        }
+        return
+    }
+    if parts.len() == 1 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.IDENT {
+        var named : array<int32> = kqtc.frontend.sema.flat_parts(s, parts[0])
+        if named.len() == 1 and s.tree.kinds[named[0]] == kqtc.frontend.ast.NodeKind.NAME and s.expr_ref.contains(parts[0]) and s.alias_of.contains(s.expr_ref[parts[0]]) {
+            // `var y = x`, `x` holding one: `y` holds it too.
+            s.alias_of[decl] = s.alias_of[s.expr_ref[parts[0]]]
+            return
+        }
+        if named.len() > 0 and s.tree.kinds[named[0]] == kqtc.frontend.ast.NodeKind.ACCESSOR and kqtc.frontend.sema.accessor_on_self(s, named[0]) {
+            // `var w = self.windows[i]`: an element of the instance.
+            if kqtc.frontend.sema.in_plain_method(s) {
+                s.alias_of[decl] = ["self", "element", s.name_of(s.body_fn), ""]
+                return
+            }
+        }
+    }
+    var fixed : array<string> = kqtc.frontend.sema._frozen_place(s, value_expr)
+    if fixed.len() < 3 or fixed[2] == "constant" or fixed[2] == "frozen" {
+        // A frozen value is refused by its type wherever it is written, not as an alias.
+        return
+    }
+    s.alias_of[decl] = [fixed[2], fixed[0], s.name_of(s.body_fn), kqtc.frontend.sema._path_text(s, value_expr)]
+}
+
+/#
+Whether a value of the type `t` is a reference the rule protects: an instance of a class
+that is not an actor (or of an interface), a map, or a struct, a tuple or a variant that
+holds one -- not a string, not an array.
+#/
+export fn alias_kept(var s : Sema, t : int32) -> bool {
+    var seen : array<int32> = []
+    return kqtc.frontend.sema._alias_holds(s, t, seen, true)
+}
+
+fn _alias_holds(var s : Sema, t : int32, var seen : array<int32>, top : bool) -> bool {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 or seen.contains(tt) {
+        return false
+    }
+    seen.append(tt)
+    var code : uint16 = s.types.codes[tt]
+    if kqtc.frontend.sema._alias_shared(s, tt) {
+        return true
+    }
+    if code == kqtc.frontend.syntax.SYN_STRUCT {
+        var decl : int32 = s.types.decls[tt]
+        if decl < 0 {
+            return false
+        }
+        for var field in s.tree.children(decl, kqtc.frontend.ast.Role.FIELDS) {
+            var ft : int32 = s.type_in(s.decl_type, field)
+            if ft >= 0 and kqtc.frontend.sema._alias_holds(s, ft, seen, false) {
+                return true
+            }
+        }
+        return false
+    }
+    if (code == kqtc.frontend.syntax.SYN_ARRAY and not top) or code == kqtc.frontend.syntax.SYN_TUPLE or code == kqtc.frontend.syntax.SYN_VARIANT or code == kqtc.frontend.syntax.SYN_ACTIVE_VARIANT {
+        var i : int32 = 0
+        while i < s.types.counts[tt] {
+            if kqtc.frontend.sema._alias_holds(s, s.types.child(tt, i), seen, false) {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+/# Whether a value of the true type `tt` is shared by whoever holds it: an instance of a class that is not an actor, a map. #/
+fn _alias_shared(s : Sema, tt : int32) -> bool {
+    var code : uint16 = s.types.codes[tt]
+    if code == kqtc.frontend.syntax.SYN_MAP {
+        return true
+    }
+    if code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND {
+        return not kqtc.frontend.sema.is_actor(s, s.types.decls[tt])
+    }
+    return false
+}
+
+/#
+The steps of the path `id` after the variable it starts at: the names of the fields,
+"[]" for an index. With `call` >= 0, the path ends at that call, its first one, and
+the steps are those of its receiver; otherwise a path with a call has none. -1 in a
+one-element list for a path the rule does not follow (through `self`, a call, an
+accessor). The first element is the head's name.
+#/
+fn _alias_steps(s : Sema, id : int32, call : int32) -> array<string> {
+    var out : array<string> = []
+    var none : array<string> = []
+    for var part in kqtc.frontend.sema.flat_parts(s, id) {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[part]
+        if kind == kqtc.frontend.ast.NodeKind.NAME {
+            out.append(s.tree.texts[part])
+        } else if kind == kqtc.frontend.ast.NodeKind.ACCESSOR {
+            var base : int32 = s.tree.child(part, kqtc.frontend.ast.Role.IDENT)
+            if base < 0 or s.tree.kinds[base] == kqtc.frontend.ast.NodeKind.CHAINED {
+                if out.len() == 0 {
+                    return none
+                }
+            } else {
+                var names : array<string> = kqtc.frontend.sema.accessor_names(s, part)
+                if names.len() == 0 {
+                    return none
+                }
+                out.extend(names)
+            }
+            var slices : int32 = s.tree.child(part, kqtc.frontend.ast.Role.SLICES)
+            for var slice in s.tree.children(slices, kqtc.frontend.ast.Role.SLICES) {
+                if s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) {
+                    // A slice is a copy.
+                    return none
+                }
+                out.append("[]")
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.CALL and part == call {
+            // The receiver: the names the method is written after.
+            var callee : int32 = s.tree.child(part, kqtc.frontend.ast.Role.FUNCTION)
+            if callee >= 0 and s.tree.kinds[callee] == kqtc.frontend.ast.NodeKind.IDENT {
+                var written : array<int32> = kqtc.frontend.sema.flat_parts(s, callee)
+                var i : int32 = 0
+                while i < written.len() - 1 {
+                    if s.tree.kinds[written[i]] != kqtc.frontend.ast.NodeKind.NAME {
+                        return none
+                    }
+                    out.append(s.tree.texts[written[i]])
+                    i = i + 1
+                }
+            } else if callee < 0 or s.tree.kinds[callee] != kqtc.frontend.ast.NodeKind.NAME {
+                return none
+            }
+            return out
+        } else {
+            return none
+        }
+    }
+    if call >= 0 {
+        return none
+    }
+    return out
+}
+
+/#
+Whether the steps `steps` (after the head's name), from a value of the type `t`, reach
+a value shared with whoever gave it: one of the values read up to the step `upto`
+(0 for the head itself) is an instance or a map -- or, with `whole`, the last value
+holds one (a struct given whole to what may change it).
+#/
+fn _alias_reaches(var s : Sema, t : int32, steps : array<string>, upto : int32, whole : bool) -> bool {
+    var cur : int32 = kqtc.frontend.sema.true_type(s, t)
+    var at : int32 = 0
+    while true {
+        if cur < 0 {
+            return false
+        }
+        if kqtc.frontend.sema._alias_shared(s, cur) {
+            return true
+        }
+        if at >= upto or at + 1 >= steps.len() {
+            break
+        }
+        at = at + 1
+        var step : string = steps[at]
+        var code : uint16 = s.types.codes[cur]
+        if step == "[]" {
+            if code != kqtc.frontend.syntax.SYN_ARRAY {
+                return false
+            }
+            cur = kqtc.frontend.sema.true_type(s, s.types.child(cur, 0))
+        } else if code == kqtc.frontend.syntax.SYN_STRUCT {
+            var field : int32 = kqtc.frontend.sema.struct_field(s, s.types.decls[cur], step)
+            if field < 0 {
+                return false
+            }
+            var ft : int32 = kqtc.frontend.sema.field_type(s, field)
+            if ft < 0 {
+                return false
+            }
+            cur = kqtc.frontend.sema.true_type(s, ft)
+        } else {
+            return false
+        }
+    }
+    return whole and at + 1 >= steps.len() and kqtc.frontend.sema.alias_kept(s, cur)
+}
+
+/#
+The modification `what` of the path `id`, which starts at the local variable `head`:
+refused when `head` holds a protected reference and the path reaches what it shares
+(`_alias_reaches`). An error at `at` (`KQC-E344`); false then.
+#/
+fn _alias_check(var s : Sema, head : int32, steps : array<string>, upto : int32, whole : bool, at : int32, what : string) -> bool {
+    if not s.tracking or head < 0 or not s.alias_of.contains(head) or steps.len() == 0 {
+        return true
+    }
+    var t : int32 = s.type_in(s.decl_type, head)
+    if t < 0 or not kqtc.frontend.sema._alias_reaches(s, t, steps, upto, whole) {
+        return true
+    }
+    var origin : array<string> = s.alias_of[head]
+    var name : string = s.name_of(head)
+    var held : string = ""
+    var fix : string = ""
+    if origin[0] == "parameter" {
+        held = "what the caller gave to '" + origin[1] + "', a parameter of '" + origin[2] + "' that is not `var`"
+        fix = "declare the parameter `var " + origin[1] + "`"
+    } else if origin[0] == "val" {
+        held = "what the `val` '" + origin[1] + "' holds"
+        fix = "declare '" + origin[1] + "' with `var`"
+    } else if origin[0] == "attribute" {
+        held = "what the `val` attribute '" + origin[1] + "' holds"
+        fix = "declare the attribute '" + origin[1] + "' with `var`"
+    } else {
+        var whole_self : string = "`self`"
+        if origin[1] == "element" {
+            whole_self = "an element of `self`"
+        }
+        held = whole_self + " in '" + origin[2] + "', a method that is not `var`"
+        fix = "declare the method '" + origin[2] + "' `var`"
+    }
+    var copy : string = "take a copy with `clone`"
+    if origin[3].len() > 0 {
+        copy = "take a copy -- `var " + name + " = clone " + origin[3] + "`"
+    }
+    s.error(at, kqtc.frontend.sema.ALIAS_CHANGED, "'" + name + "' holds " + held + ", and changes it: " + what + ". Either " + fix + ", or " + copy)
+    return false
+}
+
+/# The assignment `n` writes into the path `target`, which starts at the local variable `head`: refused when it changes a protected reference. #/
+export fn alias_assigned(var s : Sema, head : int32, target : int32, n : int32) -> bool {
+    if not s.alias_of.contains(head) {
+        return true
+    }
+    var steps : array<string> = kqtc.frontend.sema._alias_steps(s, target, -1)
+    if steps.len() < 2 {
+        return true
+    }
+    var what : string = "an element of it is assigned"
+    if steps[steps.len() - 1] != "[]" {
+        what = "its field '" + steps[steps.len() - 1] + "' is assigned"
+    }
+    return kqtc.frontend.sema._alias_check(s, head, steps, steps.len() - 2, false, n, what)
+}
+
+/# The method `called`, declared `var`, called by `call` on the path `id`: refused when it changes a protected reference held by the local variable the path starts at. #/
+export fn alias_receiver(var s : Sema, called : int32, id : int32, call : int32, at : int32) -> bool {
+    if not s.tracking or not s.expr_ref.contains(id) or not s.alias_of.contains(s.expr_ref[id]) {
+        return true
+    }
+    if s.tree.kinds[called] != kqtc.frontend.ast.NodeKind.FUNCTION_DECL or not s.tree.flag(called, kqtc.frontend.ast.Attr.MUT_SELF) or kqtc.frontend.sema.actor_method(s, called) {
+        return true
+    }
+    var steps : array<string> = kqtc.frontend.sema._alias_steps(s, id, call)
+    return kqtc.frontend.sema._alias_check(s, s.expr_ref[id], steps, steps.len(), true, at, "the `var` method '" + s.name_of(called) + "' is called on it")
+}
+
+/# The argument `value` given to the `var` parameter `formal` of `best`: refused when it is, or reaches, a protected reference a local variable holds. #/
+export fn alias_given(var s : Sema, value : int32, formal : int32, best : int32) -> bool {
+    if not s.tracking or value < 0 {
+        return true
+    }
+    var parts : array<int32> = s.tree.children(value, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.IDENT or not s.expr_ref.contains(parts[0]) {
+        return true
+    }
+    var id : int32 = parts[0]
+    var head : int32 = s.expr_ref[id]
+    if not s.alias_of.contains(head) {
+        return true
+    }
+    var steps : array<string> = kqtc.frontend.sema._alias_steps(s, id, -1)
+    return kqtc.frontend.sema._alias_check(s, head, steps, steps.len(), true, value, "it is given to the `var` parameter '" + s.name_of(formal) + "' of '" + s.name_of(best) + "'")
+}
+
+/# The text of the path `value_expr` names (`self.config.root`), "" when it is not names only. #/
+fn _path_text(s : Sema, value_expr : int32) -> string {
+    var parts : array<int32> = s.tree.children(value_expr, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.IDENT {
+        return ""
+    }
+    var out : string = ""
+    for var part in kqtc.frontend.sema.flat_parts(s, parts[0]) {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[part]
+        var word : string = ""
+        match (kind) {
+            kqtc.frontend.ast.NodeKind.NAME: word = s.tree.texts[part]
+            kqtc.frontend.ast.NodeKind.SELF: word = "self"
+            _: return ""
+        }
+        if out.len() > 0 {
+            out = out + "."
+        }
+        out = out + word
+    }
+    return out
+}
+
+/# What the variables hold before a block is met: kept, to be joined with what they hold at its end (`alias_rejoin`). #/
+export fn alias_held(s : Sema) -> map<int32, array<string>> {
+    var held : map<int32, array<string>> = {}
+    for var decl in s.alias_of.keys() {
+        held[decl] = s.alias_of[decl]
+    }
+    return held
+}
+
+/#
+The end of a block met with the variables holding `held` at its start: a block may not
+run (a branch, a loop), so a variable given another value inside it may still hold the
+protected reference after it.
+#/
+export fn alias_rejoin(var s : Sema, held : map<int32, array<string>>) {
+    for var decl in held.keys() {
+        if not s.alias_of.contains(decl) {
+            s.alias_of[decl] = held[decl]
+        }
+    }
+}

@@ -1,0 +1,384 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `pack`: the .kqp archive.
+
+import io
+import io.file
+import fs
+import semver
+import encoding.toml
+import encoding.json
+import kqtc.argparse
+import kqtc.names
+import kqtc.pkg.checksum
+import kqtc.pkg.globals
+import kqtc.pkg.github
+import kqtc.pkg.index
+import kqtc.pkg.manifest
+import kqtc.pkg.launch
+import kqtc.pkg.kqp
+import kqtc.pkg.oci
+import kqtc.pkg.config
+import kqtc.pkg.download
+import kqtc.pkg.signing
+import kqtc.pkg.resolve
+import kqtc.pkg.source
+import kqtc.pkg.util
+import kqtc.pkg.workspace
+import kqtc.pkg.build
+import kqtc.pkg.lock
+import kqtc.pkg.schema
+import kqtc.pkg.sbom
+import path
+
+// — pack (spec 6.25) —
+
+/# The packages of `name`'s graph, without itself, sorted. @param graph The resolved graph. @param name The package. @returns Their names. #/
+fn pack_closure(graph : kqtc.pkg.resolve.ResolvedGraph, name : string) -> array<string, 0> {
+    var seen : array<string, 0> = []
+    var stack : array<string, 0> = graph.edges(name)
+    while stack.len() > 0 {
+        var current : string = stack.pop()
+        if seen.contains(current) or current == name {
+            continue
+        }
+        seen.append(current)
+        stack.extend(graph.edges(current))
+    }
+    return kqtc.pkg.util.sorted_strings(seen)
+}
+
+/#
+The packages of `name`'s graph its program loads dynamically: those a package of the
+graph declares with `link = "dynamic"`, and those that build no `.kqs` (spec 2.4 rule 2).
+@param graph     The resolved graph.
+@param manifest  The package's manifest (the root or a member).
+@param closure   The packages of its graph, without itself.
+@returns         Their names, sorted.
+#/
+fn pack_dynamic(graph : kqtc.pkg.resolve.ResolvedGraph, manifest : kqtc.pkg.manifest.Manifest, closure : array<string, 0>) -> array<string, 0> {
+    var out : array<string, 0> = []
+    var manifests : array<kqtc.pkg.manifest.Manifest, 0> = [manifest]
+    for var n in closure {
+        manifests.append(graph.get(n).manifest())
+    }
+    for var m in manifests {
+        for var d in m.dependencies() {
+            if not closure.contains(d.name()) or out.contains(d.name()) {
+                continue
+            }
+            var dynamic : bool = d.link() == "dynamic"
+            if d.link().len() == 0 {
+                dynamic = not graph.get(d.name()).manifest().targets().contains("nxl")
+            }
+            if dynamic {
+                out.append(d.name())
+            }
+        }
+    }
+    return kqtc.pkg.util.sorted_strings(out)
+}
+
+/#
+Builds `manifest`'s package with the profile of `args` and packs it (spec 6.25 steps 1 to
+4); prints the two `Packed` lines, or the `artifact` event.
+@returns  The archive.
+#/
+fn pack_package(var args : kqtc.argparse.Args, root : string, project : kqtc.pkg.manifest.Manifest, manifest : kqtc.pkg.manifest.Manifest, package_dir : string, member : bool) -> kqtc.pkg.kqp.Packed {
+    var options : kqtc.pkg.build.Options = build_options(args, root, project)
+    // An Actor Mesh package is autonomous (spec 9.2 rule 6): one .kqd that links its whole graph.
+    // Refused before the build: the targets from the manifest, the links once the graph is resolved.
+    if manifest.mesh() {
+        val targets : array<string> = manifest.targets()
+        if targets.len() != 1 or targets[0] != "nxd" {
+            cli_error("{manifest.name()}: an Actor Mesh package builds one .kqd: targets = [\"kqd\"]")
+        }
+        options.graph_checks.append(| graph : kqtc.pkg.resolve.ResolvedGraph | {
+            val dynamic : array<string> = pack_dynamic(graph, manifest, pack_closure(graph, manifest.name()))
+            if dynamic.len() > 0 {
+                cli_error("{manifest.name()}: an Actor Mesh package links its whole graph into its .kqd, and {dynamic.join(", ")} would be loaded apart: link it statically")
+            }
+        })
+    }
+    var result : kqtc.pkg.build.BuildResult = pack_build(project, root, manifest.name(), options)
+    var input : kqtc.pkg.kqp.PackInput = kqtc.pkg.kqp.PackInput(manifest.name(), manifest.version().to_string(), options.profile_name)
+    input.targets = manifest.targets()
+    input.package_dir = package_dir
+    input.target_dir = result.target_dir
+    input.toolchain = result.toolchain.version_key()
+    input.toolchain_build = result.toolchain.version().to_string()
+    if args.get("sign").len() > 0 {
+        input.signing_key = kqtc.pkg.signing.read_private(kqtc.pkg.util.abspath(args.get("sign")))
+    }
+    input.with_sources = args.flag("with_sources")
+    input.policies = options.policies
+    input.extension_schemas = options.extension_schemas
+    // What the package's descriptors need, for whoever deploys it (spec 9.3, [needs]).
+    val needs : array<array<string>> = kqtc.pkg.build.runtime_needs(manifest.name(), manifest.version().to_string(), package_dir, manifest)
+    input.needs_services = needs[0]
+    input.needs_external = needs[1]
+    // The schema files `build` wrote for the package's own modules (spec 9.13): those of its
+    // library, not of its dependencies, which share the target directory.
+    if manifest.schemas() and input.has_library() {
+        for var kind in ["nxl", "nxd"] {
+            val lib : string = kqtc.pkg.util.join(result.target_dir, manifest.name() + kqtc.names.kind_ext(kind))
+            if input.schemas.len() == 0 and fs.is_file(lib) {
+                for var f in kqtc.pkg.schema.schema_files(lib) {
+                    input.schemas.append(f.module_name)
+                }
+            }
+        }
+    }
+    input.closure = pack_closure(result.graph, manifest.name())
+    for var n in input.closure {
+        input.built_with.append("{n} {result.graph.get(n).version().to_string()}")
+    }
+    input.dynamic = pack_dynamic(result.graph, manifest, input.closure)
+    input.mesh = manifest.mesh()
+    // The bill of materials (spec 9.14): the package and its graph, from the lock and the manifests.
+    var locked : map<string, kqtc.pkg.lock.LockEntry> = {}
+    for var e in result.lockfile.packages() {
+        if e.tool().len() == 0 {
+            locked[e.name()] = e
+        }
+    }
+    input.sbom_root = sbom_package(manifest.name(), manifest.version().to_string(), manifest.license(), locked)
+    if not locked.contains(manifest.name()) {
+        for var d in manifest.dependencies() {
+            if input.closure.contains(d.name()) {
+                input.sbom_root.dependencies.append("{d.name()} {result.graph.get(d.name()).version().to_string()}")
+            }
+        }
+    }
+    for var n in input.closure {
+        input.sbom_graph.append(sbom_package(n, result.graph.get(n).version().to_string(), result.graph.get(n).manifest().license(), locked))
+    }
+    input.tool_version = VERSION.split(" ")[0]
+    // What its programs, or whoever uses its library, need from the machine (spec 9.3 rule 5),
+    // and what its programs read from the environment (rule 6).
+    var packages : array<string, 0> = [manifest.name()]
+    var manifests : array<kqtc.pkg.manifest.Manifest, 0> = [manifest]
+    for var n in input.closure {
+        packages.append(n)
+        manifests.append(result.graph.get(n).manifest())
+    }
+    input.natives = kqtc.pkg.launch.graph_natives(packages, manifests)
+    if input.has_program() {
+        input.env = kqtc.pkg.launch.graph_env(packages, manifests)
+    }
+    // What whoever uses the library could not resolve (spec 6.25 step 2).
+    if input.has_library() {
+        for var d in manifest.dependencies() {
+            if d.has("path") {
+                cli_error("{manifest.name()}: depends on '{d.name()}' by path: a .kqp's dependencies must come from the index, git, or a .kqp named by its URL")
+            }
+            var kqp : string = d.get("kqp")
+            if d.has("kqp") and (not kqp.contains("://") or kqp.starts_with("file://")) {
+                cli_error("{manifest.name()}: depends on '{d.name()}' by a .kqp file: a .kqp's dependencies must come from the index, git, or a .kqp named by its URL")
+            }
+        }
+        var used : array<string, 0> = kqtc.pkg.globals.package_globals(manifest, package_dir, result.lockfile.packages())
+        if used.len() > 0 {
+            cli_error("{manifest.name()} {manifest.version().to_string()} imports global libraries ({used.join(", ")}): a packed package cannot -- make them packages and declare them")
+        }
+    }
+    var out : string = kqtc.pkg.util.join(kqtc.pkg.util.dirname(result.target_dir), "pack")
+    if args.get("out").len() > 0 {
+        out = kqtc.pkg.util.abspath(args.get("out"))
+    }
+    var dest : string = kqtc.pkg.util.join(out, kqtc.pkg.kqp.archive_name(input.name, input.version, input.profile))
+    var packed : kqtc.pkg.kqp.Packed = kqtc.pkg.kqp.pack(input, dest)
+    if kqtc.pkg.build.json_messages() {
+        var e : encoding.json.JsonValue = encoding.json.json_object()
+        e.set("reason", encoding.json.json_string("artifact"))
+        e.set("package", encoding.json.json_string(input.name))
+        e.set("version", encoding.json.json_string(input.version))
+        e.set("kind", encoding.json.json_string("kqp"))
+        e.set("path", encoding.json.json_string(packed.path))
+        e.set("member", encoding.json.json_bool(member))
+        e.set("sha256", encoding.json.json_string(packed.sha256))
+        kqtc.pkg.build.emit_event(e)
+    } else {
+        io.eprintln("      Packed {input.name} {input.version} ({input.profile}) -> {packed.path}")
+        io.eprintln("             sha256:{packed.sha256}")
+        if packed.signer.len() > 0 {
+            io.eprintln("  signed by {packed.signer}")
+        }
+        // What a debug archive carries more (spec 9.11 rule 4).
+        if manifest.resolved_profile(input.profile).debug_data() {
+            io.eprintln("note: the {input.profile} profile keeps debug data: the .kqp carries the line of each instruction and the source files' names")
+        }
+    }
+    if args.get("oci_layout").len() > 0 {
+        // An OCI layout on disk (spec 5.11 rule 5): the archive as a layer, tagged `<name>-<version>`.
+        var build : kqtc.pkg.oci.NxpBuild = kqtc.pkg.oci.NxpBuild()
+        build.name = input.name
+        build.version = input.version
+        build.abi = kqtc.pkg.kqp.toolchain_abi()
+        build.profile = input.profile
+        build.signer = packed.signer
+        build.file = kqtc.pkg.kqp.archive_name(input.name, input.version, input.profile)
+        var added : string = kqtc.pkg.oci.add_to_layout(kqtc.pkg.util.abspath(args.get("oci_layout")), packed.path, build)
+        if not kqtc.pkg.build.json_messages() {
+            io.eprintln("             added to {added}")
+        }
+    }
+    return packed
+}
+
+/# The package `name` `version` as the bill of materials describes it, its lock entry's source, checksum, index and dependencies when the lock has one. #/
+fn sbom_package(name : string, version : string, license : string, locked : map<string, kqtc.pkg.lock.LockEntry>) -> kqtc.pkg.sbom.SbomPackage {
+    var p : kqtc.pkg.sbom.SbomPackage = kqtc.pkg.sbom.SbomPackage(name, version)
+    p.license = license
+    if locked.contains(name) {
+        var e : kqtc.pkg.lock.LockEntry = locked[name]
+        p.source = e.source()
+        p.checksum = e.checksum()
+        p.index = e.index
+        p.dependencies = e.dependencies()
+    }
+    return p
+}
+
+/# The build `pack` packs: the project's, or in a workspace the member's alone. #/
+fn pack_build(project : kqtc.pkg.manifest.Manifest, root : string, name : string, var options : kqtc.pkg.build.Options) -> kqtc.pkg.build.BuildResult {
+    if kqtc.pkg.workspace.is_workspace(project) {
+        options.only = [name]
+        options.has_only = true
+        options.feature_member = name
+        return kqtc.pkg.build.build_workspace(project, root, options)
+    }
+    return kqtc.pkg.build.build(project, root, options)
+}
+
+/#
+`koloq pack`: builds the package (the selected member) with its profile, `release` unless
+said otherwise, and packs what the build made into `<out>/<name>-<version>.kqp`
+(chapter 9).
+#/
+fn cmd_pack(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = project_root(args)
+    var project : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    var member_dir : string = selected_member(args, root, project)
+    var manifest : kqtc.pkg.manifest.Manifest = project
+    var package_dir : string = root
+    if member_dir.len() > 0 {
+        manifest = load_manifest(member_dir)
+        package_dir = member_dir
+    } else if project.is_virtual() {
+        cli_error("pack: a virtual workspace is not a package — pass -p <member>")
+    }
+    if args.flag("debug") {
+        args.put("profile", "debug")
+    } else if not args.flag("release") and args.get("profile").len() == 0 {
+        args.put("profile", "release")
+    }
+    _ = pack_package(args, root, project, manifest, package_dir, member_dir.len() > 0)
+    build_finished()
+    return 0
+}
+
+/#
+Where a built package goes (spec 9.8 rule 2): `--upload`, else the default target of the
+repository (`repo`, else `origin`), which must be on GitHub.
+#/
+fn upload_target(args : kqtc.argparse.Args, dir : string, repo : string) -> kqtc.pkg.github.Target {
+    if args.get("upload").len() > 0 {
+        return kqtc.pkg.github.parse_target(args.get("upload"))
+    }
+    var where : string = repo
+    if where.len() == 0 {
+        var r : kqtc.pkg.source.GitResult = kqtc.pkg.source.run_git(["-C", dir, "remote", "get-url", "origin"], kqtc.pkg.source.LOCAL_TIMEOUT, false)
+        if r.code() == 0 {
+            where = r.stdout().trim()
+        }
+    }
+    var target : string = kqtc.pkg.github.default_target(where)
+    if target.len() == 0 {
+        var named : string = where
+        if named.len() == 0 {
+            named = "this repository (no origin)"
+        }
+        cli_error("{named} is not on GitHub: name where the .kqp goes (--upload) or where it is hosted (--url)")
+    }
+    return kqtc.pkg.github.parse_target(target)
+}
+
+/#
+`publish --kqp` (spec 6.16, *A built package*): the archive checked, uploaded (or already
+at `--url`), downloaded back and compared, then added to its version's entry.
+#/
+fn publish_nxp(args : kqtc.argparse.Args, root : string, index : string, file : string, tag_given : string, in_release : bool = false) -> int32 {
+    var toml : encoding.toml.TomlValue = kqtc.pkg.kqp.read_toml(file)
+    var name : string = toml["package"]["name"].as_string()
+    var version : semver.Version = semver.parse(toml["package"]["version"].as_string())
+    var profile : string = toml["package"]["profile"].as_string()
+    var abi : string = toml["toolchain"]["abi"].as_string()
+    var checksum : string = (toml["package"]["checksum"].as_string())
+    var data : array<uint8, 0> = io.file.read_bytes(file)
+    var sha : string = "sha256:" + kqtc.pkg.kqp.sha256_hex(data)
+    // The index first: nothing is uploaded that it would refuse (spec 6.16 rules 1 and 3).
+    kqtc.pkg.index.check_nxp(kqtc.pkg.index.lookup(store_of(args), index, name, false), name, version, checksum, profile, abi)
+    var url : string = args.get("url")
+    if url.len() == 0 and kqtc.pkg.oci.is_oci(args.get("upload")) {
+        // A registry (spec 9.8 rule 1): the tag is the version, the index records the address by tag.
+        var build : kqtc.pkg.oci.NxpBuild = kqtc.pkg.oci.NxpBuild()
+        build.name = name
+        build.version = version.to_string()
+        build.abi = abi
+        build.profile = profile
+        build.signer = kqtc.pkg.kqp.fetch(store_of(args), name, kqtc.pkg.util.abspath(file), sha, false).signer
+        build.file = path.Path.create(file).name()
+        url = kqtc.pkg.oci.push_nxp(args.get("upload"), file, build, kqtc.pkg.config.load(store_of(args).home()), kqtc.pkg.download.new_client())
+        io.println("  pushed {build.file} to {url}")
+    } else if url.len() == 0 {
+        var target : kqtc.pkg.github.Target = upload_target(args, root, args.get("repo"))
+        var tag : string = tag_given
+        if tag.len() == 0 {
+            tag = "v" + version.to_string()
+        }
+        url = kqtc.pkg.github.upload(target, tag, path.Path.create(file).name(), data, "{name} {version.to_string()}", version.is_prerelease())
+        io.println("  uploaded {path.Path.create(file).name()} to {url}")
+    } else if args.get("upload").len() > 0 {
+        cli_error("--url and --upload: the .kqp is hosted already, or sent now -- not both")
+    }
+    // An entry never names an archive others cannot fetch (spec 6.16).
+    var unpacked : kqtc.pkg.kqp.Unpacked = kqtc.pkg.kqp.fetch(store_of(args), name, url, sha, false)
+    var out : string = ""
+    if args.flag("pull_request") {
+        out = kqtc.pkg.util.join(store_of(args).tmp_dir(), ".publish-pr-{name}-{version.to_string()}-kqp-{profile}")
+        if fs.exists(out) {
+            fs.remove_dir(out, true)
+        }
+        fs.mkdir_all(store_of(args).tmp_dir())
+    } else if not args.flag("push") {
+        out = args.get("out")
+        if out.len() > 0 {
+            out = kqtc.pkg.util.abspath(out)
+        } else {
+            out = kqtc.pkg.util.join(kqtc.pkg.util.join(kqtc.pkg.util.join(root, ".koloq"), "publish"), "{name}-{version.to_string()}-kqp-{profile}")
+        }
+    }
+    var table : kqtc.pkg.index.IndexNxp = kqtc.pkg.index.IndexNxp(url, sha, profile, abi)
+    table.signer = unpacked.signer
+    table.programs = kqtc.pkg.kqp.programs_of(unpacked.dir)
+    table.has_programs = true
+    var kept : string = kqtc.pkg.index.publish_nxp(store_of(args), index, name, version, checksum, table, args.flag("push"), out)
+    if args.flag("pull_request") {
+        var pr : string = kqtc.pkg.index.open_pull_request(kept, index, "publish/{name}-{version.to_string()}-kqp-{profile}", "publish {name} {version.to_string()} kqp {profile} {abi}")
+        io.println("Opened {pr} (publish {name} {version.to_string()} kqp {profile} {abi})")
+        return 0
+    }
+    if in_release {
+        io.println("  published {name} {version.to_string()} kqp {profile} {abi}")
+    } else if args.flag("push") {
+        io.println("Published {name} {version.to_string()} kqp {profile} {abi} to {index} (pushed)")
+    } else {
+        io.println("Prepared {name} {version.to_string()} kqp {profile} {abi} for {index} — not pushed.")
+        io.println("  Review the commit in {kept}, then: git -C {kept} push origin HEAD")
+        io.println("  (or re-run with --push)")
+    }
+    return 0
+}

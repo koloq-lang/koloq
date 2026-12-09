@@ -1,0 +1,288 @@
+/*
+Two nodes of one machine, and actors called from one to the other by their identity: node-b binds
+a counter to its identity, and node-a calls it through a reference `remote` makes. node-a binds an
+actor of its own and passes a reference to it in a message: node-b receives it as a reference it
+calls back. A reference to an actor without identity does not leave node-a; an identity is bound
+to one actor at a time; an identity unbound answers that the actor is not here.
+A call that waits on node-b past its delay is given up by node-a and never runs. An await that would
+close a cycle of waits through both nodes raises ActorDeadlockException instead of waiting for good.
+A wait on node-b that reaches the deadline node-a gave ends by it, and its ActorTimeoutException says
+it was inherited, from whom, and the chain of waits.
+*/
+
+program remote_actor
+
+import io
+import os
+import fs
+import fs.temp
+import sys
+import time
+import process
+import net.socket
+import net.link
+
+actor interface Teller {
+    fn name() -> string
+}
+
+actor interface CounterApi {
+    fn add(n : int64) -> int64
+    fn ask(t : Teller) -> string
+    fn slow(ms : int64) -> int64
+    fn relay(ms : int64) -> int64
+    fn noted() -> string
+}
+
+// Sleeps on node-b, for a call that waits on it past the deadline it inherits.
+actor class Napper extends Actor {
+    fn nap(ms : int64) -> int64 {
+        time.sleep(time.Duration.from_millis(ms))
+        return ms
+    }
+}
+
+actor class Counter extends Actor implements CounterApi {
+    var total : int64 = 0
+    var note : string = ""
+
+    fn add(n : int64) var -> int64 {
+        self.total = self.total + n
+        return self.total
+    }
+
+    // calls back, through the reference it was given, the actor of the node that called it
+    fn ask(t : Teller) -> string {
+        var said : string = await t.name()
+        return "{said}, asked by node-b"
+    }
+
+    // waits on a napper of its own node, with no limit of its own: the deadline its caller gave
+    // ends the wait, and what the exception says is noted
+    fn relay(ms : int64) var -> int64 {
+        val napper : Napper = spawn<Napper>()
+        try {
+            return await napper.nap(ms)
+        } catch (e : ActorTimeoutException) {
+            var names : string = ""
+            for var name in e.chain() {
+                names = names == "" ? name : "{names} -> {name}"
+            }
+            val bounded : bool = e.limit_ms() > 0 and e.limit_ms() <= 300
+            self.note = "inherited {e.inherited()}, from {e.origin()}, within 300 ms {bounded}; chain: {names}"
+            return -1
+        }
+    }
+
+    fn noted() -> string {
+        return self.note
+    }
+
+    // keeps the counter busy for `ms` milliseconds
+    fn slow(ms : int64) -> int64 {
+        time.sleep(time.Duration.from_millis(ms))
+        return self.total
+    }
+}
+
+actor class Echo extends Actor implements Teller {
+    var who : string = ""
+
+    fn init(who : string) {
+        self.who = who
+    }
+
+    fn name() -> string {
+        return self.who
+    }
+}
+
+// Asks the counter of node-b about itself, while it waits: a cycle of waits across the nodes.
+actor class Asker extends Actor implements Teller {
+    fn name() -> string {
+        return "the asker"
+    }
+
+    fn go(c : CounterApi, me : Teller) -> string {
+        return await c.ask(me)
+    }
+}
+
+// What a link's `lost` said, kept until it is asked.
+actor class Watcher extends Actor {
+    var said : string = ""
+
+    fn watch(l : net.link.Link) var {
+        subscribe l.lost
+    }
+
+    fn on_lost(reason : string) handles net.link.Link.lost var {
+        self.said = reason
+    }
+
+    fn said_so_far() -> string {
+        return self.said
+    }
+}
+
+fn wait_for(w : Watcher) -> string {
+    // as long as node-a runs, which a loaded machine slows: the case's own time limit bounds it
+    var said : string = await w.said_so_far()
+    while said == "" {
+        time.sleep(time.Duration.from_millis(10))
+        said = await w.said_so_far()
+        // no count of tries: node-b ending first would close the link under node-a
+    }
+    return said
+}
+
+fn local_socket() -> net.socket.Socket {
+    return net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
+}
+
+fn start(args : array<string, 0>, node : string, path : string) -> process.Child {
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_CHECK_VM", "kqvm"))
+    _ = cmd.arg("--host")
+    _ = cmd.arg("--node")
+    _ = cmd.arg(node)
+    _ = cmd.arg(args[0])
+    _ = cmd.arg("peer")
+    _ = cmd.arg(path)
+    return cmd.start()
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() > 2 and args[1] == "peer" {
+        return peer(args[2])
+    }
+    var path : string = fs.temp.temp_dir() + "/nx_remote_{sys.process_id()}.sock"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    var server : net.socket.Socket = local_socket()
+    server.bind_path(path)
+    server.listen(4)
+    var c : process.Child = start(args, "node-b", path)
+    var control : net.socket.Socket = server.accept()
+    var data : net.socket.Socket = server.accept()
+    val l : net.link.Link = net.link.adopt_local("node-b", control.raw(), data.raw())
+    var ready : net.socket.Socket = server.accept()   // node-b bound its counter
+    ready.close()
+
+    val counter : CounterApi = net.link.remote<CounterApi>(l, "cnx://test/shop/counter/1", 1)
+    var a : int64 = await counter.add(5)
+    var b : int64 = await counter.add(7)
+    io.println("node-a: the counter of node-b says {a}, then {b}")
+
+    // a call that waits behind a slow one past its delay: the caller gives up, and it never runs
+    var busy : future<int64> = async counter.slow(300)
+    try {
+        _ = await counter.add(100) within 100
+        io.println("node-a: the call came back in time")
+    } catch (e : ActorTimeoutException) {
+        io.println("node-a: the call behind a slow one timed out: {e.what()}; inherited {e.inherited()}, from {e.origin()}")
+    }
+    var after : int64 = await counter.add(0)
+    var slow_said : int64 = await busy
+    io.println("node-a: the call given up never ran: {after}, {slow_said}")
+
+    // the deadline node-a gives is inherited on node-b, and its ActorTimeoutException says where from
+    try {
+        _ = await counter.relay(1000) within 300
+    } catch (e : ActorTimeoutException) {
+        // node-a's own delay and the deadline node-b inherits end within a few ms of each other
+    }
+    io.println("node-a: the relay ended by its delay")
+    var noted : string = await counter.noted()
+    io.println("node-b noted: {noted}")
+
+    val echo : Echo = spawn<Echo>("node-a's echo")
+    net.link.bind(echo, "cnx://test/shop/echo/a", 3, 3)
+    var said : string = await counter.ask(echo)
+    io.println("node-a: {said}")
+
+    val asker : Asker = spawn<Asker>()
+    net.link.bind(asker, "cnx://test/shop/asker/a", 1, 1)
+    try {
+        _ = await asker.go(counter, asker)
+        io.println("node-a: the cycle of waits across the nodes answered")
+    } catch (e : ActorDeadlockException) {
+        io.println("node-a: a cycle of waits across the nodes: ActorDeadlockException")
+    }
+
+    val stranger : Echo = spawn<Echo>("a stranger")
+    try {
+        _ = await counter.ask(stranger)
+        io.println("node-a: a reference without identity left")
+    } catch (e : NoIdentityException) {
+        io.println("node-a: a reference without identity stays: NoIdentityException")
+    }
+    try {
+        net.link.bind(stranger, "cnx://test/shop/echo/a", 4, 4)
+        io.println("node-a: two actors bound to one identity")
+    } catch (e : net.link.LinkException) {
+        io.println("node-a: {e.message}")
+    }
+
+    // the epoch of a reference against the incarnation it names (3.1 r. 15 bis)
+    for var epoch in [1, 2, 4] {
+        val known : CounterApi = net.link.remote<CounterApi>(l, "cnx://test/shop/counter/3", cast<uint64>(epoch))
+        try {
+            var n : int64 = await known.add(1)
+            io.println("node-a: epoch {epoch} of an incarnation begun at 2, bound at 3: answered {n}")
+        } catch (e : StaleReferenceException) {
+            io.println("node-a: epoch {epoch} of an incarnation begun at 2, bound at 3: StaleReferenceException")
+        } catch (e : ActorUnreachableException) {
+            io.println("node-a: epoch {epoch} of an incarnation begun at 2, bound at 3: not here")
+        }
+    }
+
+    val nobody : CounterApi = net.link.remote<CounterApi>(l, "cnx://test/shop/counter/2", 1)
+    try {
+        _ = await nobody.add(1)
+        io.println("node-a: an identity bound to nothing answered")
+    } catch (e : ActorException) {
+        io.println("node-a: an identity bound to nothing: {e.what()}")
+    }
+
+    // the identity an exception names is whole, however long
+    val long_identity : string = "cnx://test/shop/" + "n".repeat(300) + "/1"
+    val away : CounterApi = net.link.remote<CounterApi>(l, long_identity, 1)
+
+    await l.close()
+    try {
+        _ = await away.add(1)
+        io.println("node-a: a closed link answered")
+    } catch (e : ActorUnreachableException) {
+        io.println("node-a: a closed link: the identity whole: {e.target == long_identity}")
+    }
+    io.println("node-b ended: {c.wait().code()}")
+    server.close()
+    fs.remove(path)
+    return 0
+}
+
+// node-b: its counter bound to its identity, linked to node-a; 0 when its link is closed by node-a.
+fn peer(path : string) -> int32 {
+    var control : net.socket.Socket = local_socket()
+    control.connect_path(path)
+    var data : net.socket.Socket = local_socket()
+    data.connect_path(path)
+    try {
+        val l : net.link.Link = net.link.adopt_local("node-a", control.raw(), data.raw())
+        val w : Watcher = spawn<Watcher>()
+        await w.watch(l)
+        val counter : Counter = spawn<Counter>()
+        net.link.bind(counter, "cnx://test/shop/counter/1", 1, 1)
+        // an incarnation that began at epoch 2, bound at epoch 3
+        val again : Counter = spawn<Counter>()
+        net.link.bind(again, "cnx://test/shop/counter/3", 3, 2)
+        var ready : net.socket.Socket = local_socket()
+        ready.connect_path(path)
+        ready.close()
+        return wait_for(w) == "closed by the peer" ? 0 : 3
+    } catch (e : net.link.LinkException) {
+        return 4
+    }
+}

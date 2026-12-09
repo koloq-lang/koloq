@@ -1,0 +1,277 @@
+/*
+kqapp reads an index without git (spec kqapp chapter 4): a directory of the
+index's files, a private GitHub index through the API with its token, each file kept with
+its ETag and asked again with If-None-Match, --offline from what was kept; the errors of a
+git URL, an unknown name, an index never read offline; and `kqapp info` (2.8): the
+versions for this runtime, the description, the programs, the variables, a library said.
+*/
+
+program app_index
+
+import fs
+import io.file
+import os
+import time
+import net.http
+import net.url
+import test
+import test.fixture
+import encoding.json
+import pkgkit
+
+/# The stand-in of GitHub, built once. #/
+var MOCK : string = ""
+/# Every stand-in started, stopped at the end. #/
+var STARTED : array<test.fixture.Background, 0> = []
+
+/# kqapp with `--home` first, `set` added and `unset` removed. #/
+fn app(argv : array<string, 0>, home : string, set : map<string, string>, unset : array<string, 0>) -> pkgkit.Run {
+    return pkgkit.nxapp_env(argv, home, set, unset)
+}
+
+/# `app` 0.2.0 packed, declaring TOKEN (required, secret) and LEVEL (a default). @returns The archive, its sha256, its ABI identity. #/
+fn packed_app(base : string) -> array<string, 0> {
+    pkgkit.write(base + "/app/koloq.toml", "[package]\nname = \"app\"\nversion = \"0.2.0\"\ndescription = \"A tool that says hello\"\ntargets = [\"kqx\"]\n\n[env.TOKEN]\ndescription = \"The service's token\"\nrequired = true\nsecret = true\n\n[env.LEVEL]\ndescription = \"How much to say\"\ndefault = \"info\"\n")
+    pkgkit.write(base + "/app/src/main.kq", "program main\n\nimport io\nimport os\n\nfn main() {{\n    io.println(\"hello \" + os.get_env_or(\"LEVEL\", \"none\"))\n}}\n")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["pack", "-C", base + "/app"], base + "/home-pack", 0)
+    var sha : string = ""
+    for var line in pkgkit.lines(r.err) {
+        if line.trim().starts_with("sha256:") {
+            sha = line.trim()
+        }
+    }
+    var archive : string = base + "/app/target/pack/app-0.2.0.kqp"
+    var none : map<string, string> = {}
+    fs.mkdir_all(base + "/abi")
+    _ = pkgkit.run_env(["tar", "-xzf", archive, "-C", base + "/abi", "kqp.toml"], "", none, [])
+    var toml : string = io.file.read_file(base + "/abi/kqp.toml")
+    var at : int32 = toml.find("\nabi = \"") + 8
+    return [archive, sha, toml.substring(at, toml.find("\"", at))]
+}
+
+/# The index's `app.toml`: 0.1.0 for another runtime, 0.2.0 for this one, its .kqp at `url`. #/
+fn app_toml(packed : array<string, 0>, url : string) -> string {
+    var zeros : string = "0000000000000000000000000000000000000000"
+    var tail : string = "\"\nresolved = \"" + zeros + "\"\nchecksum = \"kqsum2:" + zeros + "000000000000000000000000\"\n"
+    return "[[versions]]\nversion = \"0.1.0\"\nsource = \"git+https://h/app?tag=v0.1.0" + tail + "\n[[versions.kqp]]\nurls = [\"" + url + "\"]\nchecksum = \"" + packed[1] + "\"\nprofile = \"release\"\nabi = \"koloq-0.0.1\"\n\n[[versions]]\nversion = \"0.2.0\"\nsource = \"git+https://h/app?tag=v0.2.0" + tail + "\n[[versions.kqp]]\nurls = [\"" + url + "\"]\nchecksum = \"" + packed[1] + "\"\nprofile = \"release\"\nabi = \"" + packed[2] + "\"\n"
+}
+
+/# A directory holding kqvm and bash only: a PATH without git. Under Windows the toolchain's
+own: a link to kqvm.exe would be without its DLLs, and the directory holds no git. #/
+fn bare_path(base : string) -> string {
+    if os.platform() == "windows" {
+        return os.get_env("KOLOQ_STD_BIN")
+    }
+    var bin : string = base + "/bare-bin"
+    fs.mkdir_all(bin)
+    var none : map<string, string> = {}
+    for var tool in ["kqvm", "bash", "dirname", "sh"] {
+        var found : pkgkit.Run = pkgkit.run_env(["sh", "-c", "command -v " + tool], "", none, [])
+        if found.code == 0 {
+            _ = pkgkit.run_env(["ln", "-s", found.out.trim(), bin + "/" + tool], "", none, [])
+        }
+    }
+    return bin
+}
+
+fn test_a_directory_of_files_without_git() {
+    var base : string = pkgkit.tmp()
+    var packed : array<string, 0> = packed_app(base)
+    pkgkit.write(base + "/index/3/a/app.toml", app_toml(packed, packed[0]))
+    // No git on the PATH: the index is read as files.
+    var path : map<string, string> = {"PATH": bare_path(base), "TOKEN": "t"}
+    var r : pkgkit.Run = app(["run", "app", "--index", base + "/index"], base + "/home", path, [])
+    test.assert_true(r.code == 0 and r.out.trim() == "hello info", r.both())
+    test.assert_false(fs.exists(base + "/home/index"), "no clone of the index")
+    // A version for another runtime only: said.
+    var none : map<string, string> = {"TOKEN": "t"}
+    r = app(["run", "app@=0.1.0", "--index", base + "/index"], base + "/home", none, [])
+    test.assert_true(r.code != 0 and r.err.contains("app@=0.1.0: no version with a .kqp for ") and r.err.contains("(0.1.0 is for koloq-0.0.1)"), r.both())
+    // A package the index does not have.
+    r = app(["run", "other", "--index", base + "/index"], base + "/home", none, [])
+    test.assert_true(r.code != 0 and r.err.contains("other: not in the index"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_what_is_refused() {
+    var base : string = pkgkit.tmp()
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = app(["run", "app", "--index", "https://git.acme.com/platform/koloq-index.git"], base + "/home", none, [])
+    test.assert_true(r.code != 0 and r.err.contains("a git index: kqapp reads it over HTTPS: give its address in ~/.koloq/config.toml") and r.err.contains("-/raw/<branch>/"), r.both())
+    r = app(["run", "app", "--index", "acme"], base + "/home", none, [])
+    test.assert_true(r.code != 0 and r.err.contains("--index acme: no such index in"), r.both())
+    pkgkit.write(base + "/home/config.toml", "[index.acme]\nhttp = \"https://koloq-index.acme.com\"\n")
+    r = app(["run", "app", "--index", "acme"], base + "/home", none, [])
+    test.assert_true(r.code != 0 and r.err.contains("[index.acme].http must end with /"), r.both())
+    pkgkit.write(base + "/home/config.toml", "[index.acme]\nhttp = \"https://koloq-index.acme.com/\"\n")
+    r = app(["run", "app", "--index", "acme", "--offline"], base + "/home", none, [])
+    test.assert_true(r.code != 0 and r.err.contains("app: --offline, and the index acme has not been read on this machine"), r.both())
+    fs.remove_dir(base, true)
+}
+
+/# The stand-in of GitHub started in `base/github`. @returns Its URL. #/
+fn start_mock(base : string) -> string {
+    if MOCK.len() == 0 {
+        var work : string = pkgkit.tmp()
+        var none : map<string, string> = {}
+        var r : pkgkit.Run = pkgkit.run_env(["kqc", pkgkit.repo() + "/tests/pkg/programs/github_mock/github_mock.kq", "-c", work + "/cache", "-d", work + "/out", "-kqx", "github_mock", "-l", os.get_env_or("KOLOQ_STD_LIB", ""), "-f"], "", none, [])
+        test.assert_true(r.code == 0, "the stand-in does not build: " + r.both())
+        MOCK = work + "/out/github_mock.kqx"
+    }
+    var dir : string = base + "/github"
+    fs.mkdir_all(dir)
+    // Port 0: the stand-in binds a port the system picks and announces it, so a test never
+    // reaches the stand-in of another test that drew the same port (the tests run side by side).
+    var attempt : int32 = 0
+    while attempt < 5 {
+        var env : map<string, string> = {"MOCK_DIR": dir, "MOCK_PORT": "0"}
+        var proc : test.fixture.Background = test.fixture.Background.start(["kqvm", MOCK], "", env)
+        var port : int32 = pkgkit.announced_port(proc, time.Duration.from_seconds(cast<int64>(15)))
+        if port > 0 {
+            var url : string = "http://127.0.0.1:{port}"
+            STARTED.append(proc)
+            return url
+        }
+        proc.stop()
+        attempt = attempt + 1
+    }
+    test.assert_true(false, "the stand-in never answered")
+    return ""
+}
+
+fn test_a_private_github_index_through_the_api() {
+    var base : string = pkgkit.tmp()
+    var packed : array<string, 0> = packed_app(base)
+    var mock : string = start_mock(base)
+    pkgkit.write(base + "/github/contents/acme/koloq-index/3/a/app.toml", app_toml(packed, packed[0]))
+    var gh : map<string, string> = {"KOLOQ_GITHUB_API": mock, "GH_TOKEN": "test-token", "TOKEN": "t"}
+    var r : pkgkit.Run = app(["run", "app", "--index", "https://github.com/acme/koloq-index"], base + "/home", gh, [])
+    test.assert_true(r.code == 0 and r.out.trim() == "hello info", r.both())
+    var log : string = io.file.read_file(base + "/github/contents.log")
+    test.assert_true(log.contains("200 3/a/app.toml"), log)
+    test.assert_true(fs.is_file(base + "/home/app-index/github.com/acme/koloq-index/3/a/app.toml"), "kept in the home")
+    // Asked again with its ETag: not modified.
+    r = app(["run", "app", "--index", "https://github.com/acme/koloq-index"], base + "/home", gh, [])
+    test.assert_true(r.code == 0, r.both())
+    log = io.file.read_file(base + "/github/contents.log")
+    test.assert_true(log.contains("304 3/a/app.toml"), log)
+    // Offline: what was kept, nothing asked.
+    var lines : int32 = pkgkit.lines(log).len()
+    r = app(["run", "app", "--index", "https://github.com/acme/koloq-index", "--offline"], base + "/home", gh, [])
+    test.assert_true(r.code == 0 and r.out.trim() == "hello info", r.both())
+    test.assert_eq<int32>(pkgkit.lines(io.file.read_file(base + "/github/contents.log")).len(), lines)
+    // Installed from it: install.toml records the index and its base.
+    r = app(["install", "app", "--index", "https://github.com/acme/koloq-index", "--root", base + "/root"], base + "/home", gh, [])
+    test.assert_true(r.code == 0, r.both())
+    var record : string = ""
+    for var d in fs.list_dir(base + "/root/installs/app") {
+        record = io.file.read_file(base + "/root/installs/app/" + d + "/install.toml")
+    }
+    test.assert_true(record.contains("index = \"https://github.com/acme/koloq-index\"") and record.contains("http = \"https://github.com/acme/koloq-index/\""), record)
+    fs.remove_dir(base, true)
+}
+
+fn test_info() {
+    var base : string = pkgkit.tmp()
+    var packed : array<string, 0> = packed_app(base)
+    pkgkit.write(base + "/index/3/a/app.toml", app_toml(packed, packed[0]))
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = app(["info", "app", "--index", base + "/index"], base + "/home", none, [])
+    test.assert_true(r.code == 0, r.both())
+    var lines : array<string, 0> = pkgkit.lines(r.out)
+    test.assert_eq<string>(lines[0], "app")
+    test.assert_true(lines[1].starts_with("  0.2.0  release  " + pkgkit.abi_prefix()) and lines[1].ends_with("  not signed"), r.out)
+    test.assert_eq<string>(lines[2], "  0.1.0  (for koloq-0.0.1)")
+    test.assert_eq<string>(lines[3], "app 0.2.0: A tool that says hello")
+    test.assert_eq<string>(lines[4], "  programs: app")
+    test.assert_true(r.out.contains("  TOKEN  required, secret  The service's token [app]"), r.out)
+    test.assert_true(r.out.contains("  LEVEL  optional, default \"info\"  How much to say [app]"), r.out)
+    r = app(["info", "app", "--index", base + "/index", "--json"], base + "/home", none, [])
+    // A JSON document, indented by two spaces (spec 2.7)
+    test.assert_true(r.code == 0 and r.out.starts_with("{{\n  \""), r.out)
+    var info : encoding.json.JsonValue = encoding.json.parse(r.out)
+    test.assert_eq<string>(info.get("selected").as_string(), "0.2.0")
+    test.assert_true(r.out.contains("\"secret\": true"), r.out)
+    // A file: its description; a library: said, not an error.
+    r = app(["info", packed[0]], base + "/home", none, [])
+    test.assert_true(r.code == 0 and r.out.contains("app 0.2.0: A tool that says hello"), r.both())
+    pkgkit.write_package(base + "/lib", "lib", "0.1.0", "export fn v() -> int32 {{\n    return 1\n}}", "[\"kqs\"]", "")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/lib"], base + "/home-pack", 0)
+    r = app(["info", base + "/lib/target/pack/lib-0.1.0.kqp"], base + "/home", none, [])
+    test.assert_true(r.code == 0 and r.out.contains("  a library, not an application"), r.both())
+    fs.remove_dir(base, true)
+}
+
+/# An index file: `[package] description`, one version, its .kqp of `abi` with `programs` ("-" for none written; abi "" for no .kqp). #/
+fn entry_file(description : string, version : string, abi : string, programs : string, sha : string, url : string) -> string {
+    var zeros : string = "0000000000000000000000000000000000000000"
+    var out : string = ""
+    if description.len() > 0 {
+        out = "[package]\ndescription = \"" + description + "\"\n\n"
+    }
+    out = out + "[[versions]]\nversion = \"" + version + "\"\nsource = \"git+https://h/x?tag=v" + version + "\"\nresolved = \"" + zeros + "\"\nchecksum = \"kqsum2:" + zeros + "000000000000000000000000\"\n"
+    if abi.len() > 0 {
+        out = out + "\n[[versions.kqp]]\nurls = [\"" + url + "\"]\nchecksum = \"" + sha + "\"\nprofile = \"release\"\nabi = \"" + abi + "\"\n"
+        if programs != "-" {
+            out = out + "programs = [" + programs + "]\n"
+        }
+    }
+    return out
+}
+
+fn test_search() {
+    // kqapp spec 2.9: names, then each match's file; the applications of this runtime,
+    // the others counted, --all, --json, the limit, an index without names.
+    var base : string = pkgkit.tmp()
+    var packed : array<string, 0> = packed_app(base)
+    var abi : string = packed[2]
+    var ix : string = base + "/index"
+    pkgkit.write(ix + "/" + pkgkit.index_path("app"), entry_file("A tool that says hello", "0.2.0", abi, "\"app\"", packed[1], packed[0]))
+    pkgkit.write(ix + "/" + pkgkit.index_path("lib"), entry_file("A library", "1.0.0", abi, "", packed[1], packed[0]))
+    pkgkit.write(ix + "/" + pkgkit.index_path("old"), entry_file("", "0.1.0", "koloq-0.0.1", "\"old\"", packed[1], packed[0]))
+    pkgkit.write(ix + "/" + pkgkit.index_path("src"), entry_file("", "0.3.0", "", "", "", ""))
+    pkgkit.write(ix + "/" + pkgkit.index_path("unk"), entry_file("", "0.4.0", abi, "-", packed[1], packed[0]))
+    // built for this runtime, in the debug profile only: --profile debug gives it
+    pkgkit.write(ix + "/" + pkgkit.index_path("dbg"), entry_file("", "0.5.0", abi, "\"dbg\"", packed[1], packed[0]).replace("profile = \"release\"", "profile = \"debug\""))
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = app(["search", "--index", ix], base + "/home", none, [])
+    test.assert_true(r.code != 0 and r.err.contains("has no list of names (koloq index layout writes it)"), r.both())
+    pkgkit.write(ix + "/names", "app\nlib\nold\nsrc\nunk\ndbg\n")
+    r = app(["search", "--index", ix], base + "/home", none, [])
+    test.assert_true(r.code == 0, r.both())
+    test.assert_eq<string>(r.out_lines().join("|"), "app  0.2.0  A tool that says hello|(3 not built for " + abi + ", 1 built for another profile, 1 libraries: --all shows them)")
+    r = app(["search", "A", "--index", ix], base + "/home", none, [])
+    test.assert_eq<string>(r.out_lines()[0], "app  0.2.0  A tool that says hello")
+    r = app(["search", "zz", "--index", ix], base + "/home", none, [])
+    test.assert_true(r.code == 0 and r.out.trim().ends_with("no application matches 'zz' in index " + ix), r.both())
+    r = app(["search", "--all", "--index", ix], base + "/home", none, [])
+    var lines : string = r.out_lines().join("|")
+    test.assert_true(lines.contains("lib  1.0.0  A library  (library)") and lines.contains("old  0.1.0  (not built for this runtime: 0.1.0 is for koloq-0.0.1)") and lines.contains("src  0.3.0  (sources only)") and lines.contains("unk  0.4.0  (programs unknown)") and lines.contains("dbg  0.5.0  (built for profile debug: --profile debug)"), lines)
+    r = app(["search", "--json", "--index", ix], base + "/home", none, [])
+    test.assert_true(r.out.contains("\"kind\": \"application\"") and r.out.contains("\"kind\": \"library\"") and r.out.contains("\"kind\": \"other-runtime\"") and r.out.contains("\"kind\": \"sources\"") and r.out.contains("\"kind\": \"unknown\"") and r.out.contains("\"kind\": \"other-profile\"") and r.out.contains("\"profile\": \"debug\"") and r.out.contains("\"matches\": 6"), r.out)
+    // More than 50 matching names: a longer pattern, nothing else read.
+    var many : string = ""
+    var i : int32 = 0
+    while i < 51 {
+        many = many + "pkg{i}\n"
+        i = i + 1
+    }
+    pkgkit.write(ix + "/names", many)
+    r = app(["search", "pkg", "--index", ix], base + "/home", none, [])
+    test.assert_true(r.code == 1 and r.err.contains("search: 51 names match 'pkg' in index " + ix + ": give a longer pattern"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_a_directory_of_files_without_git", test_a_directory_of_files_without_git)
+    runner.add("test_what_is_refused", test_what_is_refused)
+    runner.add("test_a_private_github_index_through_the_api", test_a_private_github_index_through_the_api)
+    runner.add("test_info", test_info)
+    runner.add("test_search", test_search)
+    var status : int32 = runner.run_and_report()
+    for var p in STARTED {
+        p.stop()
+    }
+    os.exit(status)
+}

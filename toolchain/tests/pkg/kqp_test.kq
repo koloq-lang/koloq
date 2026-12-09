@@ -1,0 +1,260 @@
+/#
+Tests of `kqtc.pkg.kqp` (`koloq` specification, chapter 9): the
+archive's name, the paths it may hold, a pack read back -- a name longer than 100 bytes
+split into the ustar prefix, the gzip header, `kqp.toml` -- text outside ASCII in
+`kqp.toml` and in the entry names (UTF-8), and a damaged archive refused. `koloq pack` itself is tested by tests/pkg/programs/pack.nx.
+#/
+program kqp_test
+
+import os
+import fs
+import fs.temp
+import io.file
+import compress
+import encoding.toml
+import test
+import kqtc.pkg.errors
+import kqtc.pkg.launch
+import kqtc.pkg.manifest
+import kqtc.pkg.kqp
+import kqtc.pkg.util
+
+fn test_the_archive_name_says_the_profile_but_release() {
+    test.assert_eq<string>(kqtc.pkg.kqp.archive_name("zlog", "1.4.0", "release"), "zlog-1.4.0.kqp")
+    test.assert_eq<string>(kqtc.pkg.kqp.archive_name("zlog", "1.4.0", "debug"), "zlog-1.4.0-debug.kqp")
+    test.assert_eq<string>(kqtc.pkg.kqp.abi_identity("1+f8;1.0.0-rc.1"), "koloq-1+f8;1.0.0-rc.1")
+    var own : string = kqtc.pkg.kqp.toolchain_abi()
+    test.assert_true(own.starts_with("koloq-") and own.contains(";") and own.contains("+f"), own)
+}
+
+fn test_the_paths_an_archive_may_hold() {
+    test.assert_eq<string>(kqtc.pkg.kqp.path_problem("lib/zlog.kqs"), "")
+    test.assert_eq<string>(kqtc.pkg.kqp.path_problem("bin/resources/zlog/é.txt"), "")
+    for var bad in ["", "/etc/passwd", "a/../b", "a//b", "a\\b", "a\"b", "a\tb"] {
+        test.assert_true(kqtc.pkg.kqp.path_problem(bad).len() > 0, "accepted: " + bad)
+    }
+}
+
+/# A package at `dir`: a manifest, a long resource path, and the "built" library in `target`. #/
+fn _package(dir : string, target : string, long : string) {
+    fs.mkdir_all(kqtc.pkg.util.join(dir, "src"))
+    io.file.write_file(kqtc.pkg.util.join(dir, "koloq.toml"), "[package]\nname = \"zlog\"\nversion = \"1.4.0\"\ntargets = [\"kqs\"]\n")
+    io.file.write_file(kqtc.pkg.util.join(dir, "src/zlog.kq"), "module zlog\n")
+    fs.mkdir_all(kqtc.pkg.util.join(target, "resources/zlog/" + kqtc.pkg.util.dirname(long)))
+    io.file.write_file(kqtc.pkg.util.join(target, "resources/zlog/" + long), "deep\n")
+    io.file.write_file(kqtc.pkg.util.join(target, "zlog.kqs"), "not really a library\n")
+}
+
+fn _input(dir : string, target : string) -> kqtc.pkg.kqp.PackInput {
+    var input : kqtc.pkg.kqp.PackInput = kqtc.pkg.kqp.PackInput("zlog", "1.4.0", "release")
+    input.targets = ["nxl"]
+    input.package_dir = dir
+    input.target_dir = target
+    input.toolchain = "1.0.0-alpha.1"
+    input.built_with = ["core 0.3.1"]
+    return input
+}
+
+fn test_a_pack_reads_back() {
+    var tmp : string = fs.temp.create_dir_path("nxptest_")
+    var long : string = "a-directory-whose-name-is-long-enough/another-directory-whose-name-is-long/and-a-file-name-to-pass-100-bytes.txt"
+    var dir : string = kqtc.pkg.util.join(tmp, "zlog")
+    var target : string = kqtc.pkg.util.join(tmp, "target")
+    _package(dir, target, long)
+    var packed : kqtc.pkg.kqp.Packed = kqtc.pkg.kqp.pack(_input(dir, target), kqtc.pkg.util.join(tmp, "out/zlog-1.4.0.kqp"))
+    test.assert_eq<int32>(packed.sha256.len(), 64)
+    var bytes : array<uint8, 0> = io.file.read_bytes(packed.path)
+    test.assert_eq<string>(kqtc.pkg.kqp.sha256_hex(bytes), packed.sha256)
+    test.assert_true(bytes[4] == 0 and bytes[5] == 0 and bytes[6] == 0 and bytes[7] == 0 and bytes[9] == 255, "gzip header: no time, system 255")
+    var archive : kqtc.pkg.kqp.Archive = kqtc.pkg.kqp.read_archive(packed.path)
+    test.assert_eq<string>(archive.names.join(","), "kqp.toml,koloq.toml,lib/zlog.kqs,resources/" + long)
+    test.assert_eq<string>(archive.content("resources/" + long).from_utf8(), "deep\n")
+    var toml : string = archive.content("kqp.toml").from_utf8()
+    test.assert_true(toml.contains("[built-with]\npackages = [\"core 0.3.1\"]\n"), toml)
+    test.assert_true(toml.contains("abi = \"" + kqtc.pkg.kqp.toolchain_abi() + "\""), toml)
+    test.assert_true(toml.contains("\n[[file]]\npath = \"lib/zlog.kqs\"\nsha256 = \"" + kqtc.pkg.kqp.sha256_hex("not really a library\n".bytes()) + "\"\n"), toml)
+    archive.remove()
+    test.assert_false(fs.is_dir(archive.dir), "read_archive's directory is removed")
+    // The same input again: the same bytes.
+    var again : kqtc.pkg.kqp.Packed = kqtc.pkg.kqp.pack(_input(dir, target), kqtc.pkg.util.join(tmp, "again/zlog-1.4.0.kqp"))
+    test.assert_eq<string>(again.sha256, packed.sha256)
+    fs.remove_dir(tmp, true)
+}
+
+/# Whether `data` holds `part` somewhere. #/
+fn _holds(data : array<uint8, 0>, part : array<uint8, 0>) -> bool {
+    var i : int32 = 0
+    while i + part.len() <= data.len() {
+        var j : int32 = 0
+        while j < part.len() and data[i + j] == part[j] {
+            j = j + 1
+        }
+        if j == part.len() {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn test_text_outside_ascii_is_utf8() {
+    // kqp.toml and the tar names are UTF-8: a description and a resource name read back
+    // as written, the tar header holding the name's UTF-8 bytes.
+    var tmp : string = fs.temp.create_dir_path("nxptest_")
+    var dir : string = kqtc.pkg.util.join(tmp, "zlog")
+    var target : string = kqtc.pkg.util.join(tmp, "target")
+    _package(dir, target, "日本/é€.txt")
+    var input : kqtc.pkg.kqp.PackInput = _input(dir, target)
+    var decl : kqtc.pkg.manifest.EnvDeclaration = kqtc.pkg.manifest.EnvDeclaration("PK_LANG")
+    decl.description = "La langue de l'interface (défaut : français)"
+    input.env = [kqtc.pkg.launch.DeclaredVar("zlog", decl)]
+    var packed : kqtc.pkg.kqp.Packed = kqtc.pkg.kqp.pack(input, kqtc.pkg.util.join(tmp, "out/zlog-1.4.0.kqp"))
+    var tar : array<uint8, 0> = compress.gzip_decompress(io.file.read_bytes(packed.path))
+    test.assert_true(_holds(tar, "resources/日本/é€.txt".encode_utf8()), "the tar name is UTF-8")
+    test.assert_true(_holds(tar, "(défaut : français)".encode_utf8()), "kqp.toml is UTF-8")
+    var toml : encoding.toml.TomlValue = kqtc.pkg.kqp.read_toml(packed.path)
+    test.assert_eq<string>(toml.get("env").at(0).get("description").as_string(), "La langue de l'interface (défaut : français)")
+    var archive : kqtc.pkg.kqp.Archive = kqtc.pkg.kqp.read_archive(packed.path)
+    test.assert_true(archive.names.contains("resources/日本/é€.txt"), archive.names.join(","))
+    archive.remove()
+    fs.remove_dir(tmp, true)
+}
+
+fn test_an_nxp_toml_not_in_utf8_is_refused_by_name() {
+    var tmp : string = fs.temp.create_dir_path("nxptest_")
+    var path : string = kqtc.pkg.util.join(tmp, "old.kqp")
+    io.file.write_bytes(path, kqtc.pkg.kqp.tar_gz(["kqp.toml"], [[100, 61, 34, 0xe9, 34, 10]]))
+    var message : string = ""
+    try {
+        _ = kqtc.pkg.kqp.read_toml(path)
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        message = e.message
+    }
+    test.assert_eq<string>(message, path + ": not a valid .kqp: its kqp.toml is not valid UTF-8")
+    fs.remove_dir(tmp, true)
+}
+
+// The reserved top-level tables of kqp.toml (spec 9.3): [[policy]] and [schemas] are accepted
+// without being read; another unknown table is still refused.
+fn test_reserved_tables_of_nxp_toml() {
+    var tmp : string = fs.temp.create_dir_path("nxptest_")
+    var path : string = kqtc.pkg.util.join(tmp, "reserved.kqp")
+    var text : string = "format = 1\n\n[[policy]]\nrule = \"signers\"\n\n[schemas]\nextension = \"mesh\"\n"
+    io.file.write_bytes(path, kqtc.pkg.kqp.tar_gz(["kqp.toml"], [text.bytes()]))
+    var t : encoding.toml.TomlValue = kqtc.pkg.kqp.read_toml(path)
+    test.assert_true(t.has("policy") and t.has("schemas"), "read")
+    var other : string = kqtc.pkg.util.join(tmp, "other.kqp")
+    var extras : string = "format = 1\n\n[extras]\n"
+    io.file.write_bytes(other, kqtc.pkg.kqp.tar_gz(["kqp.toml"], [extras.bytes()]))
+    var message : string = ""
+    try {
+        _ = kqtc.pkg.kqp.read_toml(other)
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        message = e.message
+    }
+    test.assert_eq<string>(message, other + ": not a valid .kqp: unknown key 'extras' in the top level of kqp.toml")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_a_damaged_archive_is_refused() {
+    var tmp : string = fs.temp.create_dir_path("nxptest_")
+    var path : string = kqtc.pkg.util.join(tmp, "bad.kqp")
+    io.file.write_bytes(path, compress_text("not a tar archive at all"))
+    var refused : bool = false
+    try {
+        _ = kqtc.pkg.kqp.read_archive(path)
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        refused = e.message.contains("not a valid .kqp")
+    }
+    test.assert_true(refused, "a damaged archive was read")
+    fs.remove_dir(tmp, true)
+}
+
+/# A tar of one regular file `name` of `size` zero bytes (a USTAR header, the fields unpack reads). #/
+fn _zeros_tar(name : string, size : int32) -> array<uint8, 0> {
+    var out : array<uint8, 0> = []
+    var i : int32 = 0
+    while i < 512 {
+        out.append(0)
+        i = i + 1
+    }
+    var nb : array<uint8, 0> = name.bytes()
+    i = 0
+    while i < nb.len() {
+        out[i] = nb[i]
+        i = i + 1
+    }
+    var octal : string = ""
+    var n : int32 = size
+    while n > 0 {
+        octal = cast<string>(n % 8) + octal
+        n = n / 8
+    }
+    while octal.len() < 11 {
+        octal = "0" + octal
+    }
+    var ob : array<uint8, 0> = octal.bytes()
+    i = 0
+    while i < 11 {
+        out[124 + i] = ob[i]
+        i = i + 1
+    }
+    out[156] = 48
+    i = 0
+    while i < size {
+        out.append(0)
+        i = i + 1
+    }
+    while out.len() % 512 != 0 {
+        out.append(0)
+    }
+    i = 0
+    while i < 1024 {
+        out.append(0)
+        i = i + 1
+    }
+    return out
+}
+
+fn test_unpack_by_pieces_within_a_limit() {
+    // spec 5.7 rule 6: unpacked by pieces, each file's SHA-256 computed on the way; past
+    // the limit, an error naming it, before the archive is decompressed whole.
+    var tmp : string = fs.temp.create_dir_path("nxptest_")
+    var path : string = kqtc.pkg.util.join(tmp, "zeros.tar.gz")
+    io.file.write_bytes(path, compress.gzip_compress(_zeros_tar("data.bin", 2097152), 9))
+    var archive : kqtc.pkg.kqp.Archive = kqtc.pkg.kqp.unpack(path, "zeros", kqtc.pkg.util.join(tmp, "out"), 4194304)
+    test.assert_eq<string>(archive.names.join(","), "data.bin")
+    test.assert_eq<int64>(archive.sizes[0], 2097152)
+    test.assert_eq<int64>(fs.metadata(kqtc.pkg.util.join(tmp, "out/data.bin")).size, 2097152)
+    test.assert_eq<string>(archive.sha256s[0], kqtc.pkg.kqp.sha256_hex(io.file.read_bytes(kqtc.pkg.util.join(tmp, "out/data.bin"))))
+    var message : string = ""
+    try {
+        _ = kqtc.pkg.kqp.unpack(path, "zeros 1.0.0: its .kqp", kqtc.pkg.util.join(tmp, "small"), 1048576)
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        message = e.message
+    }
+    test.assert_true(message.contains("zeros 1.0.0: its .kqp: unpacks to more than 1 MiB (KOLOQ_MAX_UNPACKED)"), message)
+    fs.remove_dir(tmp, true)
+}
+
+/# `text` padded to a 512-byte block of garbage, gzipped as an archive would be. #/
+fn compress_text(text : string) -> array<uint8, 0> {
+    var data : array<uint8, 0> = text.bytes()
+    while data.len() < 512 {
+        data.append(120)
+    }
+    return compress.gzip_compress(data, 9)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_the_archive_name_says_the_profile_but_release", test_the_archive_name_says_the_profile_but_release)
+    runner.add("test_the_paths_an_archive_may_hold", test_the_paths_an_archive_may_hold)
+    runner.add("test_a_pack_reads_back", test_a_pack_reads_back)
+    runner.add("test_text_outside_ascii_is_utf8", test_text_outside_ascii_is_utf8)
+    runner.add("test_an_nxp_toml_not_in_utf8_is_refused_by_name", test_an_nxp_toml_not_in_utf8_is_refused_by_name)
+    runner.add("test_a_damaged_archive_is_refused", test_a_damaged_archive_is_refused)
+    runner.add("test_reserved_tables_of_nxp_toml", test_reserved_tables_of_nxp_toml)
+    runner.add("test_unpack_by_pieces_within_a_limit", test_unpack_by_pieces_within_a_limit)
+    os.exit(runner.run_and_report())
+}

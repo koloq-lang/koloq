@@ -1,0 +1,277 @@
+/*
+Frozen values sent from one node to another: the node that receives one freezes it again, within
+two bounds -- its frozen region, and the share of it that the values come from other nodes may hold
+(`kqvm --frozen-remote-share`). node-b gives that share 10 % of a region of 1 MiB. A frozen argument
+past the share, then one past the region that node-b filled itself, is refused: the caller gets
+FrozenException, which says what lacked room, on which node, for which actor, and the actor called
+runs nothing. A small frozen value still fits after each refusal. The values node-b kept, once it
+lets them go and a collection releases them, give their room in the share back.
+*/
+
+program frozen_remote
+
+import io
+import os
+import fs
+import fs.temp
+import sys
+import time
+import process
+import net.socket
+import net.link
+import lang.gc
+
+actor interface KeeperApi {
+    fn take(values : frozen array<int64, 0>) -> int64
+    fn taken() -> int64
+    fn fill() -> int64
+    fn drop()
+    fn keep()
+    fn collect()
+}
+
+actor class Keeper extends Actor implements KeeperApi {
+    var calls : int64 = 0
+    var keeping : bool = true
+    var kept : array<frozen array<int64, 0>, 0> = []
+    var filler : Filler = spawn<Filler>()
+
+    // the sum of what it was given, kept until `drop`: no release gives its room back; each call
+    // that runs is counted
+    fn take(values : frozen array<int64, 0>) var -> int64 {
+        self.calls = self.calls + 1
+        if self.keeping {
+            self.kept.push(values)
+        }
+        var sum : int64 = 0
+        for var v in values {
+            sum = sum + v
+        }
+        return sum
+    }
+
+    fn taken() -> int64 {
+        return self.calls
+    }
+
+    // lets go of what it kept, and keeps nothing more; collects: the blocks no one holds are
+    // released
+    fn drop() var {
+        self.kept = []
+        self.keeping = false
+        _ = lang.gc.collect()
+    }
+
+    // keeps what it is given again: a value taken from now on holds its room
+    fn keep() var {
+        self.keeping = true
+    }
+
+    fn collect() {
+        _ = lang.gc.collect()
+    }
+
+    // fills the region by an actor of its own, which holds what it froze: this one holds no frozen
+    // value once its region is full
+    fn fill() -> int64 {
+        return await self.filler.fill()
+    }
+}
+
+// Freezes values of this node until its region has no room left, and holds them.
+actor class Filler extends Actor {
+    var kept : array<frozen array<int64, 0>, 0> = []
+
+    // how many it froze
+    fn fill() var -> int64 {
+        var count : int64 = 0
+        while count < 100000 {
+            try {
+                self.kept.push(freeze numbers(1000))
+            } catch (e : FrozenException) {
+                return count
+            }
+            count = count + 1
+        }
+        return count
+    }
+}
+
+// What a link's `lost` said, kept until it is asked.
+actor class Watcher extends Actor {
+    var said : string = ""
+
+    fn watch(l : net.link.Link) var {
+        subscribe l.lost
+    }
+
+    fn on_lost(reason : string) handles net.link.Link.lost var {
+        self.said = reason
+    }
+
+    fn said_so_far() -> string {
+        return self.said
+    }
+}
+
+fn numbers(n : int64) -> array<int64, 0> {
+    var a : array<int64, 0> = []
+    var i : int64 = 0
+    while i < n {
+        a.push(i)
+        i = i + 1
+    }
+    return a
+}
+
+fn wait_for(w : Watcher) -> string {
+    // as long as node-a runs, which a loaded machine slows: the case's own time limit bounds it
+    var said : string = await w.said_so_far()
+    while said == "" {
+        time.sleep(time.Duration.from_millis(10))
+        said = await w.said_so_far()
+        // no count of tries: node-b ending first would close the link under node-a
+    }
+    return said
+}
+
+fn local_socket() -> net.socket.Socket {
+    return net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
+}
+
+fn start(args : array<string, 0>, node : string, path : string) -> process.Child {
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_CHECK_VM", "kqvm"))
+    _ = cmd.arg("--host")
+    _ = cmd.arg("--node")
+    _ = cmd.arg(node)
+    _ = cmd.arg("--frozen-size")
+    _ = cmd.arg("1048576")
+    _ = cmd.arg("--frozen-remote-share")
+    _ = cmd.arg("10")
+    _ = cmd.arg(args[0])
+    _ = cmd.arg("peer")
+    _ = cmd.arg(path)
+    _ = cmd.env("KQVM_FROZEN_CYCLE_BYTES", "0")   // a release cycle at every full collection
+    return cmd.start()
+}
+
+// Sends `values` to the keeper: whether it was taken.
+fn taken(k : KeeperApi, values : frozen array<int64, 0>) -> bool {
+    try {
+        _ = await k.take(values)
+        return true
+    } catch (e : FrozenException) {
+        return false
+    }
+}
+
+// Sends `values` to the keeper: its sum, or what FrozenException said.
+fn send(k : KeeperApi, what : string, values : frozen array<int64, 0>) {
+    try {
+        var sum : int64 = await k.take(values)
+        io.println("node-a: {what}: taken, its sum {sum}")
+    } catch (e : FrozenException) {
+        io.println("node-a: {what}: FrozenException: {e.message}")
+    }
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() > 2 and args[1] == "peer" {
+        return peer(args[2])
+    }
+    var path : string = fs.temp.temp_dir() + "/nx_frozen_remote_{sys.process_id()}.sock"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    var server : net.socket.Socket = local_socket()
+    server.bind_path(path)
+    server.listen(4)
+    var c : process.Child = start(args, "node-b", path)
+    var control : net.socket.Socket = server.accept()
+    var data : net.socket.Socket = server.accept()
+    val l : net.link.Link = net.link.adopt_local("node-b", control.raw(), data.raw())
+    var ready : net.socket.Socket = server.accept()   // node-b bound its keeper
+    ready.close()
+
+    val keeper : KeeperApi = net.link.remote<KeeperApi>(l, "cnx://test/shop/keeper/1", 1)
+    val small : frozen array<int64, 0> = freeze numbers(100)
+    val large : frozen array<int64, 0> = freeze numbers(20000)
+    send(keeper, "a small frozen value", small)
+    send(keeper, "a frozen value past the share", large)
+    send(keeper, "a small one after it", small)
+
+    // small values kept until the share is full; let go of, their room comes back once released
+    var held : int32 = 0
+    while held < 1000 and taken(keeper, small) {
+        held = held + 1
+    }
+    io.println("node-a: the share filled with small values: {held > 0 and held < 1000}")
+    await keeper.drop()
+    var tries : int32 = 0
+    var back : bool = taken(keeper, small)
+    while not back and tries < 500 {
+        await keeper.collect()
+        time.sleep(time.Duration.from_millis(10))
+        back = taken(keeper, small)
+        tries = tries + 1
+    }
+    io.println("node-a: once released, a small one is taken again: {back}")
+
+    // node-b keeps again what it is given: a small value taken holds its room, and no collection
+    // gives it back
+    await keeper.keep()
+    var froze : int64 = await keeper.fill()
+    io.println("node-b filled its region: {froze > 0}")
+    // a collection may still release a value let go of before, and give its room back: a small
+    // value taken holds some, and the region is filled again, until a small value finds it full.
+    // The room that comes back is finite: no count of tries, the case's own time limit bounds it
+    var past : string = ""
+    var later : int64 = 0
+    while past == "" {
+        try {
+            _ = await keeper.take(small)
+            later = later + 1
+        } catch (e : FrozenException) {
+            if e.message.contains("its frozen region is full") {
+                past = e.message
+            }
+        }
+        if past == "" {
+            _ = await keeper.fill()
+        }
+    }
+    io.println("node-a: a small frozen value past the region: FrozenException: {past}")
+
+    var ran : int64 = await keeper.taken()
+    // the two small ones, the share filled, the one taken again, those that found room again: no
+    // refused call ran
+    io.println("node-a: only the calls taken ran on node-b: {ran == cast<int64>(held) + 3 + later}")
+
+    await l.close()
+    io.println("node-b ended: {c.wait().code()}")
+    server.close()
+    fs.remove(path)
+    return 0
+}
+
+// node-b: its keeper bound to its identity, linked to node-a; 0 when its link is closed by node-a.
+fn peer(path : string) -> int32 {
+    var control : net.socket.Socket = local_socket()
+    control.connect_path(path)
+    var data : net.socket.Socket = local_socket()
+    data.connect_path(path)
+    try {
+        val l : net.link.Link = net.link.adopt_local("node-a", control.raw(), data.raw())
+        val w : Watcher = spawn<Watcher>()
+        await w.watch(l)
+        val keeper : Keeper = spawn<Keeper>()
+        net.link.bind(keeper, "cnx://test/shop/keeper/1", 1, 1)
+        var ready : net.socket.Socket = local_socket()
+        ready.connect_path(path)
+        ready.close()
+        return wait_for(w) == "closed by the peer" ? 0 : 3
+    } catch (e : net.link.LinkException) {
+        return 4
+    }
+}

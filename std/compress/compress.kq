@@ -1,0 +1,683 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Compression (gzip/zlib/deflate, native) and archives (zip/tar, pure Koloq
+over the same natives). Explicit import: `import compress`.
+
+Design choices, and the reason for each:
+- **Archive files are read and written by two natives of this module**
+  (`COMPRESS_READ_FILE`/`COMPRESS_WRITE_FILE`, in the module's reserved
+  `0x1400`-`0x14FF` range): `ZipReader.open`/`ZipWriter.create`/`add_file`
+  need the raw bytes of a file,
+  but `fs` only manipulates the filesystem TREE (names/dirs/attributes - see
+  fs.kq's own header) and `io.file`'s whole-file helpers are string-based,
+  always opened in UTF-8 TEXT mode - unsafe/lossy for arbitrary binary
+  archive bytes. The natives move the bytes unchanged, with no text
+  decoding.
+- **Decompressing a stream whose ORIGINAL content was empty is
+  indistinguishable from a corrupt/truncated stream** at the top-level
+  `gzip_decompress`/`zlib_decompress`/`deflate_decompress` functions, and
+  throws `CompressException` - the natives use an empty `array<uint8,0>` as
+  their failure sentinel (same convention as `crypto`), and a valid stream
+  that decompresses to zero bytes is empty too. `ZipReader.read` does not
+  have this problem: it trusts the central directory's own recorded
+  uncompressed size instead of inferring success from the output.
+- **CRC32 is implemented in pure Koloq** (bit-by-bit, no lookup table) since
+  no CRC32 exists anywhere in the runtime (`hash` only has xxHash64/FNV-1a,
+  both non-standard for zip/gzip's checksum). A per-call table isn't cached
+  in a module-level `var`: that is a known-unreliable pattern once compiled
+  into a separate static library - recomputing the table
+  per call is simpler and safe.
+- **zip local/central headers use `version needed = 20`, made by Unix
+  (regular files, mode 0644), no extra field, no file comment, no split
+  archives** - the minimum subset needed to round-trip STORED/DEFLATE entries
+  written and read by this same module (and by common zip tools). **Entry
+  names are UTF-8** in zip and tar: a zip entry sets general-purpose flag bit
+  11 (0x0800), the "language encoding flag". Read back, a name is UTF-8 with
+  or without that flag (Info-ZIP's zip and macOS write UTF-8 without it), and
+  Latin-1 when its bytes are not valid UTF-8. **tar** is USTAR only
+  (magic `"ustar\0"`), regular files and directories (typeflag `0`/`5`), and
+  the pax `path` record (typeflag `x`): a name outside ASCII or longer than
+  100 bytes is written whole in one, and read back from one; a global pax
+  header (`g`) is skipped. No symlinks/devices/GNU long-name
+  (`@LongLink`)/sparse extensions.
+- **zip/tar entry modification times are treated as UTC**, not the
+  conventional local time DOS timestamps normally encode: this makes
+  archive creation/reading deterministic regardless of the machine's time
+  zone (no test would otherwise be reproducible across CI runners). A civil
+  (Gregorian) calendar <-> days-since-epoch conversion (Howard Hinnant's
+  well-known `civil_from_days`/`days_from_civil` algorithm, public domain)
+  backs both DOS date/time (zip) and Unix seconds (tar), since `time` has no
+  calendar decomposition of its own (that is `datetime`, not depended upon
+  here to keep `compress` at its documented dependency level).
+- **`ZipWriter` has no directory-entry method** (matching the spec's own
+  §8.1 definitions, which list only `add`/`add_file`) - `ZipReader.entries()`
+  still reports `is_dir = true` for any entry whose name ends with `/`
+  (the universal zip convention), in case an archive was produced by
+  another tool.
+@since 1.0
+#/
+module compress
+
+import root
+import os
+import time
+
+#require(library="base.kqs")
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported), implemented by the VM in
+// vm/src/native/compress_natives.c. The compress/decompress natives
+// never throw: they return a sentinel (empty array) on failure; the Koloq
+// wrappers below turn that into CompressException. COMPRESS_READ_FILE/
+// COMPRESS_WRITE_FILE are an implementation-internal deviation (see module
+// header above).
+// ---------------------------------------------------------------------------
+
+#native(function="compress_gzip", id=0x1401)
+fn __compress_gzip(data : array<uint8>, level : int32) -> array<uint8>
+
+#native(function="compress_gunzip", id=0x1402)
+fn __compress_gunzip(data : array<uint8>) -> array<uint8>
+
+#native(function="compress_deflate", id=0x1403)
+fn __compress_deflate(data : array<uint8>, level : int32) -> array<uint8>
+
+#native(function="compress_inflate", id=0x1404)
+fn __compress_inflate(data : array<uint8>) -> array<uint8>
+
+#native(function="compress_zlib_deflate", id=0x1405)
+fn __compress_zlib_deflate(data : array<uint8>, level : int32) -> array<uint8>
+
+#native(function="compress_zlib_inflate", id=0x1406)
+fn __compress_zlib_inflate(data : array<uint8>) -> array<uint8>
+
+#native(function="compress_read_file", id=0x1407)
+fn __compress_read_file(path : string) -> array<uint8>
+
+#native(function="compress_write_file", id=0x1408)
+fn __compress_write_file(path : string, data : array<uint8>) -> bool
+
+// Decompression by pieces on a handle, with a bounded output: input added to what it keeps, at
+// most `max` bytes out; state 0 running, 1 finished, -1 invalid, -2 unknown handle.
+#native(function="compress_inflater_new", id=0x1409)
+fn __compress_inflater_new(window_bits : int32) -> int64
+
+#native(function="compress_inflater_inflate", id=0x140A)
+fn __compress_inflater_inflate(handle : int64, input : array<uint8>, max : int32) -> array<uint8>
+
+#native(function="compress_inflater_state", id=0x140B)
+fn __compress_inflater_state(handle : int64) -> int32
+
+#native(function="compress_inflater_free", id=0x140C)
+fn __compress_inflater_free(handle : int64)
+
+// A file read by pieces, in binary (io.file's natives, bound here so that compress keeps
+// its dependency level).
+#native(function="__file_open", id=0x020B)
+fn __compress_file_open(path : string, mode : int32) -> int64
+
+#native(function="__file_read_bytes", id=0x0213)
+fn __compress_file_read_bytes(handle : int64, max : int32) -> array<uint8>
+
+#native(function="__file_close", id=0x020F)
+fn __compress_file_close(handle : int64)
+
+// ---------------------------------------------------------------------------
+// Errors, level.
+// ---------------------------------------------------------------------------
+
+/#
+Compression/decompression or archive error: a corrupt/truncated stream, a
+CRC mismatch, an out-of-range level, a missing archive entry, or a failed
+archive I/O operation.
+@since 1.0
+#/
+export class CompressException extends root.Exception {
+    /# Builds the compress exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Usual compression levels (`int32` 0-9, zlib convention).
+@since 1.0
+#/
+export enum Level {
+    NONE = 0,
+    FAST = 1,
+    DEFAULT = 6,
+    BEST = 9
+}
+
+fn _check_level(level : int32) {
+    if level < 0 or level > 9 {
+        throw CompressException()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decompression by pieces, with a limit (spec section 6).
+// ---------------------------------------------------------------------------
+
+/#
+The format of a compressed stream.
+@since 1.0
+#/
+export enum Format {
+    GZIP,
+    ZLIB,
+    DEFLATE
+}
+
+fn _window_bits(format : enum Format) -> int32 {
+    if format == Format.GZIP {
+        return 31
+    }
+    if format == Format.ZLIB {
+        return 15
+    }
+    return -15
+}
+
+fn _compress_error(message : string) -> CompressException {
+    var e : CompressException = CompressException()
+    e.message = message
+    return e
+}
+
+/#
+A decompressor by pieces: the input given is added to what it keeps, at most `max` bytes
+come out at each call.
+@since 1.0
+#/
+export exclusive class Inflater implements root.Closeable {
+    var _handle : int64
+
+    /#
+    A decompressor for `format`.
+    @param format  The stream's format.
+    @throws CompressException  If it cannot be created.
+    #/
+    fn init(format : enum Format) {
+        self._handle = __compress_inflater_new(_window_bits(format))
+        if self._handle < 0 {
+            throw _compress_error("cannot create a decompressor")
+        }
+    }
+
+    /#
+    Gives `input` (empty: what it keeps) and returns at most `max` decompressed bytes.
+    @param input  More of the compressed stream, or nothing.
+    @param max    The most bytes to return.
+    @returns      The decompressed bytes, possibly none.
+    @throws CompressException  If the stream is invalid, or the decompressor closed.
+    #/
+    fn inflate(input : array<uint8>, max : int32) -> array<uint8> {
+        if self._handle <= 0 {
+            throw _compress_error("the decompressor is closed")
+        }
+        var out : array<uint8> = __compress_inflater_inflate(self._handle, input, max)
+        if __compress_inflater_state(self._handle) < 0 {
+            throw _compress_error("invalid compressed data")
+        }
+        return out
+    }
+
+    /# Whether the stream ended (its end read, everything returned). @returns Whether it did. #/
+    fn finished() -> bool {
+        return self._handle > 0 and __compress_inflater_state(self._handle) == 1
+    }
+
+    /# Frees the decompressor; it is of no further use. #/
+    fn close() var {
+        if self._handle > 0 {
+            __compress_inflater_free(self._handle)
+            self._handle = -1
+        }
+    }
+}
+
+/#
+A compressed file read decompressed, by pieces, with a limit on what it decompresses to.
+@since 1.0
+#/
+export exclusive class InflateReader implements root.Closeable {
+    var _open : bool
+    var _file : int64
+    var _path : string
+    var _inflater : Inflater
+    var _limit : int64
+    var _produced : int64
+    var _eof : bool
+    var _done : bool
+
+    /#
+    A reader of the open file `file` (use `open`).
+    @param path      The file's path, for the messages.
+    @param file      Its native handle.
+    @param inflater  Its decompressor.
+    @param limit     The most bytes it may decompress to; `-1` for no limit.
+    #/
+    fn init(path : string, file : int64, inflater : Inflater, limit : int64) {
+        self._open = true
+        self._path = path
+        self._file = file
+        self._inflater = inflater
+        self._limit = limit
+        self._produced = 0
+        self._eof = false
+        self._done = false
+    }
+
+    /#
+    Opens a compressed file.
+    @param path    The file.
+    @param format  Its format.
+    @param limit   The most bytes it may decompress to; `-1` for no limit.
+    @returns       The reader.
+    @throws CompressException  If the file cannot be opened.
+    #/
+    static fn open(path : string, format : enum Format, limit : int64) -> InflateReader {
+        var inflater : Inflater = Inflater(format)
+        var file : int64 = __compress_file_open(path, 0)
+        if file < 0 {
+            inflater.close()
+            throw _compress_error("{path}: cannot be opened")
+        }
+        return InflateReader(path, file, inflater, limit)
+    }
+
+    fn _counted(out : array<uint8>) var -> array<uint8> {
+        self._produced = self._produced + cast<int64>(out.len())
+        if self._limit >= 0 and self._produced > self._limit {
+            throw _compress_error("{self._path}: decompresses to more than {self._limit} bytes")
+        }
+        return out
+    }
+
+    /#
+    At most `max` decompressed bytes; an empty array at the end of the stream.
+    @param max  The most bytes to return.
+    @returns    The bytes.
+    @throws CompressException  If the stream is invalid or cut short, its output passes the limit, or the reader is closed.
+    #/
+    fn read_bytes(max : int32) var -> array<uint8> {
+        if not self._open {
+            throw _compress_error("the reader is closed")
+        }
+        var none : array<uint8> = []
+        if self._done {
+            return none
+        }
+        while true {
+            var out : array<uint8> = self._inflater.inflate(none, max)
+            if out.len() > 0 {
+                return self._counted(out)
+            }
+            if self._inflater.finished() {
+                self._done = true
+                return none
+            }
+            if self._eof {
+                throw _compress_error("{self._path}: truncated compressed data")
+            }
+            var piece : array<uint8> = __compress_file_read_bytes(self._file, 65_536)
+            if piece.len() == 0 {
+                self._eof = true
+            } else {
+                out = self._inflater.inflate(piece, max)
+                if out.len() > 0 {
+                    return self._counted(out)
+                }
+            }
+        }
+        return none
+    }
+
+    /# The bytes returned so far. @returns Their number. #/
+    fn produced() -> int64 {
+        return self._produced
+    }
+
+    /# Closes the file and frees the decompressor. #/
+    fn close() var {
+        if not self._open {
+            return
+        }
+        self._open = false
+        if self._file > 0 {
+            __compress_file_close(self._file)
+            self._file = -1
+        }
+        self._inflater.close()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gzip / zlib / deflate (one-shot, array<uint8> <-> array<uint8>).
+// ---------------------------------------------------------------------------
+
+/#
+Compresses bytes to gzip format.
+@param data   The bytes to compress.
+@param level  Level 0-9 (default `Level.DEFAULT`).
+@returns      The compressed gzip stream.
+@throws CompressException  If `level` is out of range.
+#/
+export fn gzip_compress(data : array<uint8>, level : int32 = 6) -> array<uint8> {
+    _check_level(level)
+    return __compress_gzip(data, level)
+}
+
+/#
+Decompresses a gzip stream.
+@param data  The gzip stream.
+@returns     The decompressed bytes.
+@throws CompressException  If the stream is invalid (see module header on the
+                           empty-original-content limitation).
+#/
+export fn gzip_decompress(data : array<uint8>) -> array<uint8> {
+    if data.len() == 0 {
+        throw CompressException()
+    }
+    var out : array<uint8> = __compress_gunzip(data)
+    if out.len() == 0 {
+        throw CompressException()
+    }
+    return out
+}
+
+/#
+Compresses bytes to zlib format.
+@param data   The bytes to compress.
+@param level  Level 0-9 (default `Level.DEFAULT`).
+@returns      The compressed zlib stream.
+@throws CompressException  If `level` is out of range.
+#/
+export fn zlib_compress(data : array<uint8>, level : int32 = 6) -> array<uint8> {
+    _check_level(level)
+    return __compress_zlib_deflate(data, level)
+}
+
+/#
+Decompresses a zlib stream.
+@param data  The zlib stream.
+@returns     The decompressed bytes.
+@throws CompressException  If the stream is invalid.
+#/
+export fn zlib_decompress(data : array<uint8>) -> array<uint8> {
+    if data.len() == 0 {
+        throw CompressException()
+    }
+    var out : array<uint8> = __compress_zlib_inflate(data)
+    if out.len() == 0 {
+        throw CompressException()
+    }
+    return out
+}
+
+/#
+Compresses bytes to raw DEFLATE (no header/trailer).
+@param data   The bytes to compress.
+@param level  Level 0-9 (default `Level.DEFAULT`).
+@returns      The raw DEFLATE stream.
+@throws CompressException  If `level` is out of range.
+#/
+export fn deflate_compress(data : array<uint8>, level : int32 = 6) -> array<uint8> {
+    _check_level(level)
+    return __compress_deflate(data, level)
+}
+
+/#
+Decompresses a raw DEFLATE stream.
+@param data  The raw DEFLATE stream.
+@returns     The decompressed bytes.
+@throws CompressException  If the stream is invalid.
+#/
+export fn deflate_decompress(data : array<uint8>) -> array<uint8> {
+    if data.len() == 0 {
+        throw CompressException()
+    }
+    var out : array<uint8> = __compress_inflate(data)
+    if out.len() == 0 {
+        throw CompressException()
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Shared byte/string helpers (not exported).
+// ---------------------------------------------------------------------------
+
+fn _bytes_to_string(data : array<uint8>) -> string {
+    var out : string = ""
+    var i : int32 = 0
+    var n : int32 = data.len()
+    while i < n {
+        out = out + cast<string>(cast<char>(data[i]))
+        i = i + 1
+    }
+    return out
+}
+
+/#
+An entry name of an archive from its bytes: UTF-8, what the system's tar and zip write;
+Latin-1, one character per byte, when they are not valid UTF-8 (an older archive).
+#/
+fn _name_text(data : array<uint8>) -> string {
+    if data.is_valid_utf8() {
+        return data.from_utf8()
+    }
+    return _bytes_to_string(data)
+}
+
+/# `data` up to its first NUL. #/
+fn _until_nul(data : array<uint8>) -> array<uint8> {
+    var n : int32 = 0
+    while n < data.len() and data[n] != 0 {
+        n = n + 1
+    }
+    return data.slice(0, n)
+}
+
+fn _slice(buf : array<uint8>, start : uint64, count : uint64) -> array<uint8> {
+    var out : array<uint8> = []
+    var i : uint64 = 0
+    while i < count {
+        out.append(buf[start + i])
+        i = i + 1
+    }
+    return out
+}
+
+// index of the LAST "/" in `s`, or -1.
+fn _last_slash(s : string) -> int32 {
+    // Under Windows `\` separates too: a source file's name is its last
+    // component, never the whole path.
+    var windows : bool = os.platform() == "windows"
+    var last : int32 = -1
+    var i : int32 = 0
+    var n : int32 = s.len()
+    while i < n {
+        var c : string = s[i:i + 1]
+        if c == "/" or (windows and c == "\\") {
+            last = i
+        }
+        i = i + 1
+    }
+    return last
+}
+
+fn _dirname(s : string) -> string {
+    var last : int32 = _last_slash(s)
+    if last < 0 {
+        return ""
+    }
+    return s.substring(0, last)
+}
+
+fn _basename(s : string) -> string {
+    var last : int32 = _last_slash(s)
+    return s.substring(last + 1, s.len())
+}
+
+// ---------------------------------------------------------------------------
+// CRC-32 (ISO-HDLC / zip / gzip polynomial), pure Koloq, bit-by-bit.
+// ---------------------------------------------------------------------------
+
+const CRC32_POLY : uint32 = 0xEDB8_8320
+const CRC32_INIT : uint32 = 0xFFFF_FFFF
+
+fn _crc32(data : array<uint8>) -> uint32 {
+    var c : uint32 = CRC32_INIT
+    var one : uint32 = 1
+    var i : int32 = 0
+    var n : int32 = data.len()
+    while i < n {
+        c ^= cast<uint32>(data[i])
+        var k : int32 = 0
+        while k < 8 {
+            if (c & one) == one {
+                c = CRC32_POLY ^ (c >> 1)
+            } else {
+                c >>= 1
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return c ^ CRC32_INIT
+}
+
+// ---------------------------------------------------------------------------
+// Civil (Gregorian) calendar <-> days-since-epoch, and DOS date/time (zip) /
+// Unix seconds (tar) built on top. See module header for why this exists
+// (no calendar decomposition in `time`, and UTC-only for determinism).
+// ---------------------------------------------------------------------------
+
+// Howard Hinnant's days_from_civil (public domain). Valid for any y/m/d;
+// only ever called here with y >= 1980, so no negative-era handling needed.
+fn _days_from_civil(y : int64, m : int64, d : int64) -> int64 {
+    var yy : int64 = y
+    if m <= 2 {
+        yy = yy - 1
+    }
+    var era : int64 = yy / 400
+    var yoe : int64 = yy - era * 400
+    var mp : int64 = m - 3
+    if m <= 2 {
+        mp = m + 9
+    }
+    var doy : int64 = (153 * mp + 2) / 5 + d - 1
+    var doe : int64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146_097 + doe - 719_468
+}
+
+struct CivilDate {
+    year  : int64,
+    month : int64,
+    day   : int64
+}
+
+// Inverse of _days_from_civil (Howard Hinnant's civil_from_days). Only ever
+// called here with z corresponding to years >= 1980, so no negative-era
+// handling needed.
+fn _civil_from_days(z : int64) -> struct CivilDate {
+    var zz : int64 = z + 719_468
+    var era : int64 = zz / 146_097
+    var doe : int64 = zz - era * 146_097
+    var yoe : int64 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    var y : int64 = yoe + era * 400
+    var doy : int64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    var mp : int64 = (5 * doy + 2) / 153
+    var d : int64 = doy - (153 * mp + 2) / 5 + 1
+    var m : int64 = mp - 9
+    if mp < 10 {
+        m = mp + 3
+    }
+    if m <= 2 {
+        y = y + 1
+    }
+    var out : struct CivilDate
+    out.year = y
+    out.month = m
+    out.day = d
+    return out
+}
+
+// An entry's modification time: `seconds` since the Unix epoch (UTC), or the current time
+// for -1 (the writers' default).
+fn _modified_time(seconds : int64) -> time.WallTime {
+    if seconds == -1 {
+        return time.now()
+    }
+    return time.WallTime.from_nanos(seconds * 1_000_000_000, 0)
+}
+
+fn _dos_date(t : time.WallTime) -> uint16 {
+    var secs : int64 = t.epoch_nanos / 1_000_000_000
+    var days : int64 = secs / 86_400
+    var cd : struct CivilDate = _civil_from_days(days)
+    var y : int64 = cd.year - 1980
+    if y < 0 {
+        y = 0
+    }
+    if y > 127 {
+        y = 127
+    }
+    return cast<uint16>((y << 9) | (cd.month << 5) | cd.day)
+}
+
+fn _dos_time(t : time.WallTime) -> uint16 {
+    var secs : int64 = t.epoch_nanos / 1_000_000_000
+    var day_secs : int64 = secs % 86_400
+    if day_secs < 0 {
+        day_secs = day_secs + 86_400
+    }
+    var hour : int64 = day_secs / 3600
+    var minute : int64 = (day_secs % 3600) / 60
+    var second : int64 = day_secs % 60
+    return cast<uint16>((hour << 11) | (minute << 5) | (second / 2))
+}
+
+fn _from_dos(dos_date : uint16, dos_time : uint16) -> time.WallTime {
+    var mask15 : uint16 = 15
+    var mask31 : uint16 = 31
+    var mask63 : uint16 = 63
+    var y : int64 = cast<int64>(dos_date >> 9) + 1980
+    var m : int64 = cast<int64>((dos_date >> 5) & mask15)
+    var d : int64 = cast<int64>(dos_date & mask31)
+    if m < 1 {
+        m = 1
+    }
+    if d < 1 {
+        d = 1
+    }
+    var hour : int64 = cast<int64>(dos_time >> 11)
+    var minute : int64 = cast<int64>((dos_time >> 5) & mask63)
+    var second : int64 = cast<int64>(dos_time & mask31) * 2
+    var days : int64 = _days_from_civil(y, m, d)
+    var secs : int64 = days * 86_400 + hour * 3600 + minute * 60 + second
+    return time.WallTime.from_nanos(secs * 1_000_000_000, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Archive entry metadata.
+// ---------------------------------------------------------------------------
+
+/#
+Metadata of an entry within a zip or tar archive.
+@field name      The entry's (relative) path within the archive.
+@field size      Uncompressed size in bytes.
+@field is_dir    `true` if the entry is a directory.
+@field modified  Last modification time.
+@since 1.0
+#/
+export struct ArchiveEntry {
+    name     : string,
+    size     : int64,
+    is_dir   : bool,
+    modified : time.WallTime
+}

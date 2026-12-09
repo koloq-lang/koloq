@@ -1,0 +1,1429 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.linker.link: the types and the relocations, and the helpers of the link (a piece of `Linker`, `partial class`).
+module kqtc.linker.link
+
+import encoding.binary
+import root
+import kqtc.format.errors
+import kqtc.format.headers
+import kqtc.format.sections
+import kqtc.format.types
+import kqtc.format.strings
+import kqtc.format.debug
+import kqtc.format.opcode
+import kqtc.format.rtti
+import kqtc.format.metadata
+import kqtc.format.object_file
+import kqtc.format.object_relocation
+import kqtc.codegen.sections
+import kqtc.linker.loader
+import kqtc.linker.dynamic
+import kqtc.linker.ordering
+import kqtc.linker.rtti
+
+partial class Linker {
+
+    // ----- 3. types -----
+
+    fn _types() var {
+        var objects : array<kqtc.linker.loader.LinkObject> = []
+        var u : int32 = 0
+        while u < self.units.len() {
+            var unit : Unit = self.units[u]
+            unit.lo.set_types(unit.r.types)
+            unit.lo.reloc.exported_types = unit.r.exported_types
+            unit.lo.reloc.required_types = unit.r.required_types
+            objects.append(unit.lo)
+            u = u + 1
+        }
+        self._dyn_types.prefixes = self.dynamic_libraries.prefixes
+        self._merged = kqtc.linker.rtti.merge_type_registries(objects, 1, self._dyn_types)
+        for var conflict in self._merged.conflicts {
+            self.errors.append(conflict)
+        }
+        self._check_alias_bases()
+        self._check_receivers()
+        if not self._library {
+            var unresolved : array<string> = kqtc.linker.rtti.unresolved_externals(self._merged)
+            var i : int32 = 0
+            while i < unresolved.len() {
+                self.errors.append("KQL-E014: Unresolved external type: " + unresolved[i])
+                i = i + 1
+            }
+        }
+    }
+
+    /# An executable keeps the merged types its kept code reaches: the type sites of its units
+       (instructions and data), the types of its function records (parameters, locals,
+       constants, results), of its fields and its globals, the required types, the types a
+       dynamic library brings -- and what they are made of. #/
+    fn _drop_dead_types() var {
+        var roots : array<uint32> = []
+        var u : int32 = 0
+        while u < self.units.len() {
+            var r : kqtc.format.object_relocation.ObjectRelocation = self.units[u].r
+            for var t in r.type_refs {
+                roots.append(self._merged.remap(u, t.type_id))
+            }
+            for var x in r.external_type_refs {
+                roots.append(self._merged.remap(u, x.type_id))
+            }
+            for var name in r.required_types {
+                var at : int32 = self._merged.table.find_by_name(name)
+                if at >= 0 {
+                    roots.append(self._merged.table.types[at].type_id)
+                }
+            }
+            for var e in r.fn_sigs {
+                // a signature is kept with what holds it; the type holding it keeps its own way
+                roots.append(self._merged.remap(u, e.function_type_id))
+            }
+            for var e in r.receivers {
+                // a receiver kept by its class keeps the type that declares the signal
+                if self._receiver_function(u, e.function) >= 0 {
+                    roots.append(self._merged.remap(u, e.class_type_id))
+                    roots.append(self._merged.remap(u, e.signal_type_id))
+                }
+            }
+            u = u + 1
+        }
+        for var f in self._out.functions {
+            roots.append(f.return_type_id)
+            for var p in f.params {
+                roots.append(p.type_id)
+            }
+            for var l in f.locals {
+                roots.append(l.type_id)
+            }
+            for var c in f.constants {
+                roots.append(c.type_id)
+            }
+        }
+        for var fd in self._out.fields {
+            roots.append(fd.owner_type_id)
+            roots.append(fd.type_id)
+        }
+        for var g in self._out.globals {
+            roots.append(g.type_id)
+        }
+        for var v in self._debug.variables {
+            roots.append(v.type_id)
+        }
+        for var it in self._dyn_types.types {
+            var found : int32 = self._merged.table.find_by_name(it.name)
+            if found >= 0 {
+                roots.append(self._merged.table.types[found].type_id)
+            }
+        }
+        kqtc.linker.rtti.retain_reached(self._merged, roots)
+    }
+
+    /# The index, in the functions of unit `u` the link keeps, of the function named `name`; -1 when it is gone. #/
+    fn _receiver_function(u : int32, name : string) -> int32 {
+        var r : kqtc.format.object_relocation.ObjectRelocation = self.units[u].r
+        var i : int32 = 0
+        while i < r.functions.len() {
+            if r.pool.get(r.functions[i].name_idx) == name {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /#
+    The RTTI block `RCVR`: each unit's receivers (its block `RCVR`), their types merged and their
+    functions placed in the functions table, sorted by class (in the units' order within a
+    class). A receiver whose function the link dropped is left out.
+    #/
+    fn _receivers() -> array<kqtc.format.rtti.Receiver> {
+        var out : array<kqtc.format.rtti.Receiver> = []
+        var u : int32 = 0
+        while u < self.units.len() {
+            for var e in self.units[u].r.receivers {
+                var local : int32 = self._receiver_function(u, e.function)
+                var cls : uint32 = self._type(u, e.class_type_id)
+                var sig : uint32 = self._type(u, e.signal_type_id)
+                if local < 0 or cls == TYPE_NONE or sig == TYPE_NONE {
+                    continue
+                }
+                var rank : int64 = self._signal_rank(sig, e.signal)
+                if rank < 0 {
+                    continue                // refused by `_check_receivers`
+                }
+                var entry : kqtc.format.rtti.Receiver = kqtc.format.rtti.Receiver(cls, self.units[u].fn_base + cast<uint32>(local), sig, cast<uint32>(rank))
+                var at : int32 = out.len()
+                while at > 0 and out[at - 1].class_type_id > cls {
+                    at = at - 1
+                }
+                out.insert(at, entry)
+            }
+            u = u + 1
+        }
+        return out
+    }
+
+    /#
+    The block `fsig`: each unit's signatures of function values, their types merged; one entry
+    for a member a type of several units holds, none for a type the link dropped.
+    #/
+    fn _fn_sigs() -> array<kqtc.format.rtti.FnSig> {
+        var out : array<kqtc.format.rtti.FnSig> = []
+        var seen : map<string, bool> = {}
+        var u : int32 = 0
+        while u < self.units.len() {
+            for var e in self.units[u].r.fn_sigs {
+                var owner : uint32 = self._type(u, e.owner_type_id)
+                var sig : uint32 = self._type(u, e.function_type_id)
+                var key : string = "{owner}:{e.member}"
+                if owner == TYPE_NONE or sig == TYPE_NONE or key in seen {
+                    continue
+                }
+                seen[key] = true
+                out.append(kqtc.format.rtti.FnSig(owner, e.member, sig))
+            }
+            u = u + 1
+        }
+        return out
+    }
+
+    /#
+    The block `tnam`: each unit's written names of its types, their types merged; one entry for a
+    type several units define (the first unit's), none for a type the link dropped.
+    #/
+    fn _written_names() -> array<kqtc.format.rtti.WrittenName> {
+        var out : array<kqtc.format.rtti.WrittenName> = []
+        var seen : map<string, bool> = {}
+        var u : int32 = 0
+        while u < self.units.len() {
+            for var e in self.units[u].r.written_names {
+                var t : uint32 = self._type(u, e.type_id)
+                if t == TYPE_NONE or "{t}" in seen {
+                    continue
+                }
+                seen["{t}"] = true
+                out.append(kqtc.format.rtti.WrittenName(t, e.name))
+            }
+            u = u + 1
+        }
+        // the types the output takes from a dynamic library it links: that library's written names
+        var lib : int32 = 0
+        while lib < self._dyn_types.written.len() and lib < self._merged.imported_ids.len() {
+            var ids : map<string, uint32> = self._merged.imported_ids[lib]
+            for var key in self._dyn_types.written[lib].keys() {
+                if not ids.contains(key) or not self._merged.has(ids[key]) {
+                    continue
+                }
+                var t : uint32 = self._merged.get(ids[key]).type_id
+                if "{t}" in seen {
+                    continue
+                }
+                seen["{t}"] = true
+                out.append(kqtc.format.rtti.WrittenName(t, self._dyn_types.written[lib][key]))
+            }
+            lib = lib + 1
+        }
+        return out
+    }
+
+    /# The receivers of a static library's block `RCVR`: each unit's, their types merged, their functions by name. #/
+    fn _library_receivers() -> array<kqtc.format.object_relocation.ObjReceiver> {
+        var out : array<kqtc.format.object_relocation.ObjReceiver> = []
+        var u : int32 = 0
+        while u < self.units.len() {
+            for var e in self.units[u].r.receivers {
+                var cls : uint32 = self._type(u, e.class_type_id)
+                var sig : uint32 = self._type(u, e.signal_type_id)
+                if cls != TYPE_NONE and sig != TYPE_NONE {
+                    out.append(kqtc.format.object_relocation.ObjReceiver(cls, e.function, sig, e.signal))
+                }
+            }
+            u = u + 1
+        }
+        return out
+    }
+
+    /# The merged id of type `id` of unit `u` (a primitive as is). #/
+    fn _type(u : int32, id : uint32) -> uint32 {
+        if id < USER_TYPE_ID_START {
+            return id
+        }
+        var key : uint32 = self._merged.remap(u, id)
+        if not self._merged.has(key) {
+            return TYPE_NONE
+        }
+        return self._merged.get(key).type_id
+    }
+
+    /# A receiver names a signal its type declares (`KQL-E003`), when the link defines that type. #/
+    fn _check_receivers() var {
+        var u : int32 = 0
+        while u < self.units.len() {
+            for var e in self.units[u].r.receivers {
+                var sig : uint32 = self._type(u, e.signal_type_id)
+                if sig != TYPE_NONE and self._signal_rank(sig, e.signal) == -1 {
+                    self.errors.append("KQL-E003: " + self.units[u].name + " names the signal `" + e.signal + "` of " + self._type_text(sig) + ", which declares no signal of that name: rebuild " + self.units[u].name)
+                }
+            }
+            u = u + 1
+        }
+    }
+
+    /#
+     An external alias of a type that is not one of the six kinds keeps the type it names (a
+     base type, an array, a pointer, a tuple, a function: NXA guide 15.2): the definition the
+     link has must name a type of the same shape.
+    #/
+    fn _check_alias_bases() var {
+        var u : int32 = 0
+        while u < self.units.len() {
+            var unit : Unit = self.units[u]
+            for var t in unit.r.types.types {
+                if not kqtc.linker.rtti.is_base_alias(t) {
+                    continue
+                }
+                var target : uint32 = self._type(u, t.type_id)
+                var at : int32 = self._merged.table.find(target)
+                if at < 0 or self._merged.table.types[at].kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+                    continue                // not defined by this link: the link that defines it checks
+                }
+                var want : uint32 = self._type(u, t.base_type_id)
+                var defined : kqtc.format.types.TypeDef = self._merged.table.types[at]
+                var found : uint32 = defined.kind == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) ? defined.base_type_id : target
+                if not self._same_field_type(found, want) {
+                    self.errors.append("KQL-E002: '" + t.name + "' of " + unit.name + " stands for an alias of " + self._type_text(want) + ", the link defines " + (defined.kind == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) ? "an alias of " + self._type_text(found) : self._type_text(target)) + ": rebuild " + unit.name)
+                }
+            }
+            u = u + 1
+        }
+    }
+
+    /# The size the RTTI records for a global of the merged type `id`. #/
+    fn _size_of(id : uint32) -> uint32 {
+        if id < USER_TYPE_ID_START {
+            if id == TYPE_POOL {
+                return cast<uint32>(kqtc.format.types.prim_size(TYPE_STRING))
+            }
+            return cast<uint32>(kqtc.format.types.prim_size(id))
+        }
+        var at : int32 = self._merged.table.find(id)
+        if at < 0 {
+            return 4
+        }
+        return cast<uint32>(self._merged.table.def_size(self._merged.table.types[at]))
+    }
+
+    /# Whether the merged type `id` is still an external placeholder (a library keeps it so). #/
+    fn _is_external_type(id : uint32) -> bool {
+        var at : int32 = self._merged.table.find(id)
+        return at >= 0 and self._merged.table.types[at].kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL)
+    }
+
+    // ----- 4. relocations -----
+
+    /#
+     Whether the global `name` is one several units define and all share: a static
+     variable of an instance of a generic class (its name holds the instance's `<`),
+     kept once, in the first unit that defines it.
+    #/
+    fn _shared_global(name : string) -> bool {
+        return name.contains("<") and self._globals.contains(name)
+    }
+
+    /#
+     Whether the function `name` is one several units define and all call in one copy: a method
+     of an instance of a generic class, in a link that drops what nothing reaches (an executable,
+     a dynamic library). Every unit that makes the instance has the same code under that name
+     (two versions of a generic are refused), so the first unit's serves them all and the others'
+     are dropped. A static library keeps each unit's copy.
+    #/
+    fn _shared_function(name : string) -> bool {
+        return (not self._library or self._prune_exports) and kqtc.linker.link._of_instance(name) and self._functions.contains(name)
+    }
+
+    fn _global_index(name : string, u : int32) -> int64 {
+        var unit : Unit = self.units[u]
+        if self._shared_global(name) {
+            var shared : Def = self._globals[name]
+            return cast<int64>(self.units[shared.unit].global_base + shared.index)
+        }
+        var i : int32 = 0
+        while i < unit.r.globals.len() {
+            if unit.r.globals[i].name == name and not self._is_external(unit, name) {
+                return cast<int64>(unit.global_base) + i
+            }
+            i = i + 1
+        }
+        if self._globals.contains(name) {
+            var d : Def = self._globals[name]
+            return cast<int64>(self.units[d.unit].global_base + d.index)
+        }
+        return -1
+    }
+
+    fn _is_external(unit : Unit, name : string) -> bool {
+        var i : int32 = 0
+        while i < unit.r.externals.len() {
+            if unit.r.externals[i].name == name {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /# The address of a global: its segment base plus its offset (a library's: within the library). #/
+    fn _global_address(d : Def) -> uint64 {
+        var unit : Unit = self.units[d.unit]
+        var g : kqtc.format.object_relocation.ObjGlobal = unit.r.globals[cast<int32>(d.index)]
+        if g.in_data {
+            return cast<uint64>(unit.data_base + g.offset)
+        }
+        return cast<uint64>(self._data.len()) + cast<uint64>(self._pool_bytes.len()) + cast<uint64>(unit.bss_base + g.offset)
+    }
+
+    fn _patch_bx(var unit : Unit, word : uint32, value : uint32) var {
+        if value > 65_535 {
+            self.errors.append("KQL-E018: " + unit.name + ": an index of {value} does not fit an operand (word {word})")
+            return
+        }
+        var old : uint32 = unit.words[cast<int32>(word)]
+        unit.words[cast<int32>(word)] = kqtc.format.opcode.abx(kqtc.format.opcode.word_op(old), kqtc.format.opcode.word_a(old), value)
+    }
+
+    /#
+    A `callk` of an imported function becomes `callx` of its import index, and so does a `callb`
+    (`super<B>.m()`, `B` a class of the library): both call the function itself, without dispatch
+    (`loadfn` of one is not taken yet).
+    #/
+    fn _patch_callx(var unit : Unit, word : uint32, imp : uint32, name : string) var {
+        var old : uint32 = unit.words[cast<int32>(word)]
+        if kqtc.format.opcode.word_op(old) != cast<uint8>(kqtc.format.opcode.lookup_typed("CALLK")) and kqtc.format.opcode.word_op(old) != cast<uint8>(kqtc.format.opcode.lookup_typed("CALLB")) {
+            self.errors.append("KQL-E019: " + unit.name + ": a reference to '" + name + "' of a dynamic library other than a call is not supported yet (word {word})")
+            return
+        }
+        if imp > 65_535 {
+            self.errors.append("KQL-E018: " + unit.name + ": an import index of {imp} does not fit an operand (word {word})")
+            return
+        }
+        unit.words[cast<int32>(word)] = kqtc.format.opcode.abx(cast<uint8>(kqtc.format.opcode.lookup_typed("CALLX")), kqtc.format.opcode.word_a(old), imp)
+    }
+
+    /# A field index into the word: `C` of a getf/sgetf, `B` of a setf/ssetf, `Ax` of an extension word. #/
+    fn _patch_field(var unit : Unit, word : uint32, value : uint32) var {
+        var old : uint32 = unit.words[cast<int32>(word)]
+        var op : uint8 = kqtc.format.opcode.word_op(old)
+        var name : string = kqtc.format.opcode.typed_name(op)
+        if name == "GETFX" or name == "SETFX" or name == "SGETFX" or name == "SSETFX" {
+            unit.words[cast<int32>(word)] = kqtc.format.opcode.ax(op, value)
+            return
+        }
+        if value > 255 {
+            self.errors.append("KQL-E018: " + unit.name + ": field index {value} does not fit `" + name + "` (word {word})")
+            return
+        }
+        if name == "SETF" or name == "SSETF" {
+            unit.words[cast<int32>(word)] = kqtc.format.opcode.abc(op, kqtc.format.opcode.word_a(old), cast<uint8>(value), kqtc.format.opcode.word_c(old))
+        } else {
+            unit.words[cast<int32>(word)] = kqtc.format.opcode.abc(op, kqtc.format.opcode.word_a(old), kqtc.format.opcode.word_b(old), cast<uint8>(value))
+        }
+    }
+
+    /# The merged types as the registry encodes them: a class method under the merged id of its
+       function type (`MergedTypes.encoded_types`). The table itself keeps the library's local
+       id in each method, which the VM registers as the method's type: with the program's own
+       types before the library's, that id named another entry (a class, overwritten by a
+       function type and no longer a valid parent). #/
+    /#
+    The ids, in the type table `table` the link writes, of the exclusive classes: those
+    whose class modifiers say `exclusive` (`CLASS_EXCLUSIVE`, the object's type table):
+    the RTTI block `XCLS`.
+    #/
+    fn _exclusive_ids(table : kqtc.format.types.TypeTable) -> array<uint32> {
+        var out : array<uint32> = []
+        for var t in table.types {
+            if t.is_class_like() and t.class_modifiers.contains(kqtc.format.types.CLASS_EXCLUSIVE) and not out.contains(t.type_id) {
+                out.append(t.type_id)
+            }
+        }
+        return out
+    }
+
+    fn _encoded_table() -> kqtc.format.types.TypeTable {
+        var table : kqtc.format.types.TypeTable = kqtc.format.types.TypeTable()
+        var types : array<kqtc.format.types.TypeDef> = self._merged.encoded_types()
+        var i : int32 = 0
+        while i < types.len() {
+            table.add_keyed(self._merged.keys[i], types[i])
+            i = i + 1
+        }
+        return table
+    }
+
+    /# The vtable slot of `Class.method` in the merged types: -1 when the class or the virtual method is unknown. #/
+    fn _method_slot(name : string) -> int64 {
+        var dot : int32 = kqtc.format.types.member_dot(name)
+        if dot < 0 {
+            return -1
+        }
+        var at : int32 = self._merged.table.find_by_name(name.substring(0, dot))
+        if at < 0 or self._merged.table.types[at].kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+            return -1
+        }
+        var methods : array<string> = []
+        if not self._merged.virtual_methods(self._merged.keys[at], methods) {
+            return -1
+        }
+        return cast<int64>(methods.index_of(name.substring(dot + 1, name.len())))
+    }
+
+    /# Whether `Class` of `Class.method` is an interface or an actor interface of the merged types. #/
+    fn _names_an_interface(name : string) -> bool {
+        var dot : int32 = kqtc.format.types.member_dot(name)
+        if dot < 0 {
+            return false
+        }
+        var at : int32 = self._merged.table.find_by_name(name.substring(0, dot))
+        return at >= 0 and self._merged.table.types[at].is_interface()
+    }
+
+    /#
+    A method slot into a word: `Bx` of a `callm`, `B` of an actor call. Through an
+    interface (`through`), an actor call's constant also carries bit 59: the slot is
+    the message's rank in the interface.
+    #/
+    fn _patch_method(var unit : Unit, site : kqtc.format.object_relocation.Site, slot : uint32, through : bool) var {
+        if site.is_constant() {                                       // an actor call: the slot with bit 63, as the VM reads it
+            var value : uint64 = cast<uint64>(slot) | METHOD_SLOT_BIT
+            if through {
+                value |= INTERFACE_SLOT_BIT
+            }
+            self._apply(unit, site, value, false)
+            return
+        }
+        if not site.is_text() {
+            self.errors.append("KQL-E900: " + unit.name + ": internal: a method reference in the data")
+            return
+        }
+        var old : uint32 = unit.words[cast<int32>(site.index)]
+        var op : uint8 = kqtc.format.opcode.word_op(old)
+        if kqtc.format.opcode.typed_name(op) == "CALLM" {
+            self._patch_bx(unit, site.index, slot)
+            return
+        }
+        if slot > 255 {
+            self.errors.append("KQL-E018: " + unit.name + ": method slot {slot} does not fit an actor call (word {site.index})")
+            return
+        }
+        unit.words[cast<int32>(site.index)] = kqtc.format.opcode.abc(op, kqtc.format.opcode.word_a(old), cast<uint8>(slot), kqtc.format.opcode.word_c(old))
+    }
+
+    fn _put_u64(offset : uint32, value : uint64) var {
+        var v : uint64 = value
+        var i : int32 = 0
+        while i < 8 {
+            self._data[cast<int32>(offset) + i] = cast<uint8>(v & 0xFF)
+            v >>= 8
+            i = i + 1
+        }
+    }
+
+    /# The site at its merged place: a word of the merged text, a slot of the merged data, a constant of the merged function. #/
+    fn _merged_site(unit : Unit, site : kqtc.format.object_relocation.Site) -> kqtc.format.object_relocation.Site {
+        if site.is_text() {
+            return kqtc.format.object_relocation.Site.text(unit.text_base + site.index)
+        }
+        if site.is_constant() {
+            return kqtc.format.object_relocation.Site.constant(unit.fn_base + site.index, site.k)
+        }
+        return kqtc.format.object_relocation.Site.data(unit.data_base + site.index)
+    }
+
+    /# Applies `value` at a site of `unit`: an operand, a constant's value or a data slot. #/
+    fn _apply(var unit : Unit, site : kqtc.format.object_relocation.Site, value : uint64, field : bool) var {
+        if site.is_text() {
+            if field {
+                self._patch_field(unit, site.index, cast<uint32>(value))
+            } else {
+                self._patch_bx(unit, site.index, cast<uint32>(value))
+            }
+        } else if site.is_constant() {
+            var f : kqtc.format.rtti.Func = unit.r.functions[cast<int32>(site.index)]
+            f.constants[cast<int32>(site.k)].int_value = cast<int64>(value)
+        } else {
+            self._put_u64(unit.data_base + site.index, value)
+        }
+    }
+
+    /# A function's sites: an operand and a K[] entry take its index; a `.data` slot of an executable
+       the function reference the VM calls (`KQVM_FNREF(0, index)`, bit 60: `loadfn`'s form -- an index
+       alone read as a nil pointer); a library's slot keeps the index: its final link rewrites it,
+       or, in a dynamic library, the loader (a DATA `TEXT_BASE_OFFSET` relocation). #/
+    fn _apply_fn_sites(var unit : Unit, sites : array<kqtc.format.object_relocation.Site>, index : uint64) var {
+        for var site in sites {
+            if site.is_data() and not self._library {
+                self._apply(unit, site, (cast<uint64>(1) << 60) | index, false)
+            } else {
+                self._apply(unit, site, index, false)
+            }
+        }
+    }
+
+    fn _apply_sites(var unit : Unit, sites : array<kqtc.format.object_relocation.Site>, value : uint64, field : bool) var {
+        var i : int32 = 0
+        while i < sites.len() {
+            self._apply(unit, sites[i], value, field)
+            i = i + 1
+        }
+    }
+
+    /# Keeps the sites of `unit` under `name` in the merged list `list`. #/
+    fn _keep(var list : array<kqtc.format.object_relocation.SymbolSites>, var index : map<string, int32>, name : string, unit : Unit, sites : array<kqtc.format.object_relocation.Site>) var {
+        if not index.contains(name) {
+            index[name] = list.len()
+            list.append(kqtc.format.object_relocation.SymbolSites(name))
+        }
+        var i : int32 = 0
+        while i < sites.len() {
+            list[index[name]].sites.append(self._merged_site(unit, sites[i]))
+            i = i + 1
+        }
+    }
+
+    fn _external(name : string, kind : uint8) var {
+        if not self._externals.contains(name) {
+            self._externals[name] = true
+            self._out.externals.append(kqtc.format.object_relocation.ExternalSymbol(name, kind))
+        }
+    }
+
+    fn _relocate() var {
+        var u : int32 = 0
+        while u < self.units.len() {
+            var unit : Unit = self.units[u]
+            var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+            self._records(unit, u)
+            self._functions_of(unit, u)
+            self._globals_of(unit, u)
+            self._labels_of(unit)
+            self._fields_of(unit)
+            self._methods_of(unit)
+            self._signals_of(unit, u)
+            self._types_of(unit, u)
+            self._pool_of(unit)
+            // the words, now patched, join the text
+            var i : int32 = 0
+            while i < unit.words.len() {
+                self._text.append(unit.words[i])
+                i = i + 1
+            }
+            self._tables_of(unit, u)
+            self._debug_of(unit, u)
+            u = u + 1
+        }
+    }
+
+    /# The function records: ranges shifted, types remapped. #/
+    fn _records(unit : Unit, u : int32) var {
+        var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+        var i : int32 = 0
+        while i < r.functions.len() {
+            var f : kqtc.format.rtti.Func = r.functions[i]
+            f.start = f.start + unit.text_base
+            f.end = f.end + unit.text_base
+            f.return_type_id = self._type(u, f.return_type_id)
+            var p : int32 = 0
+            while p < f.params.len() {
+                f.params[p] = kqtc.format.rtti.Param(f.params[p].name_idx, self._type(u, f.params[p].type_id), f.params[p].slot)
+                p = p + 1
+            }
+            p = 0
+            while p < f.locals.len() {
+                var l : kqtc.format.rtti.Local = f.locals[p]
+                f.locals[p] = kqtc.format.rtti.Local(l.name_idx, self._type(u, l.type_id), l.slot, l.block_start + unit.text_base, l.block_end + unit.text_base)
+                p = p + 1
+            }
+            p = 0
+            while p < f.tries.len() {
+                var t : kqtc.format.rtti.Try = f.tries[p]
+                var fin : uint32 = t.finally_at
+                if fin != kqtc.format.rtti.NO_FINALLY {
+                    fin = fin + unit.text_base
+                }
+                f.tries[p] = kqtc.format.rtti.Try(t.start + unit.text_base, t.end + unit.text_base, t.handler + unit.text_base, fin, self._type(u, t.exception_type_id))
+                p = p + 1
+            }
+            p = 0
+            while p < f.constants.len() {
+                var c : kqtc.format.rtti.Const = f.constants[p]
+                if c.type_id >= USER_TYPE_ID_START {
+                    f.constants[p] = kqtc.format.rtti.Const.of_int(self._type(u, c.type_id), c.int_value)
+                }
+                p = p + 1
+            }
+            i = i + 1
+        }
+    }
+
+    /# Functions: this unit's by index, the others' by name; the sites kept under the name. #/
+    fn _functions_of(var unit : Unit, u : int32) var {
+        var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+        var i : int32 = 0
+        while i < r.fn_refs.len() {
+            var s : kqtc.format.object_relocation.SymbolSites = r.fn_refs[i]
+            if self._shared_function(s.name) {
+                // the one copy kept of a method of an instance of a generic class
+                var shared : Def = self._functions[s.name]
+                self._apply_fn_sites(unit, s.sites, cast<uint64>(self.units[shared.unit].fn_base + shared.index))
+                self._keep(self._out.fn_refs, self._fn_sites, s.name, unit, s.sites)
+                i = i + 1
+                continue
+            }
+            var local : int32 = -1
+            var k : int32 = 0
+            while k < r.exported_functions.len() {
+                if r.exported_functions[k].name == s.name {
+                    local = cast<int32>(r.exported_functions[k].offset)
+                }
+                k = k + 1
+            }
+            if local < 0 {
+                k = 0
+                while k < r.functions.len() {
+                    if r.pool.get(r.functions[k].name_idx) == s.name {
+                        local = k
+                    }
+                    k = k + 1
+                }
+            }
+            if local < 0 {
+                self.errors.append("KQL-E013: " + unit.name + ": function '" + s.name + "' referenced but not in the unit")
+            } else {
+                self._apply_fn_sites(unit, s.sites, cast<uint64>(unit.fn_base) + cast<uint64>(local))
+                self._keep(self._out.fn_refs, self._fn_sites, s.name, unit, s.sites)
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < r.external_fn_refs.len() {
+            var s : kqtc.format.object_relocation.SymbolSites = r.external_fn_refs[i]
+            if self._functions.contains(s.name) {
+                var d : Def = self._functions[s.name]
+                self._apply_fn_sites(unit, s.sites, cast<uint64>(self.units[d.unit].fn_base + d.index))
+                self._keep(self._out.fn_refs, self._fn_sites, s.name, unit, s.sites)
+            } else if self._dyn_exports.contains(s.name) {
+                // a function of a dynamic library: called through the imports table (`callx`), a reference
+                // to it in K[] bound by the loader (an executable's block, a library's relocation)
+                var idx : int32 = self._import_of(s.name)
+                for var site in s.sites {
+                    if site.is_text() {
+                        self._patch_callx(unit, site.index, cast<uint32>(idx), s.name)
+                    } else if site.is_constant() {
+                        self._kreloc_fn.append(unit.fn_base + site.index)
+                        self._kreloc_k.append(cast<uint32>(site.k))
+                        self._kreloc_import.append(cast<uint32>(idx))
+                    } else {
+                        self.errors.append("KQL-E019: " + unit.name + ": a data slot holds a reference to '" + s.name + "' of a dynamic library (not supported yet)")
+                    }
+                }
+            } else {
+                self._keep(self._out.external_fn_refs, self._ext_fn_sites, s.name, unit, s.sites)
+                self._external(s.name, 1)
+            }
+            i = i + 1
+        }
+    }
+
+    /# Globals: an operand holds the merged index, a data slot the address. #/
+    fn _globals_of(var unit : Unit, u : int32) var {
+        var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+        var i : int32 = 0
+        while i < r.global_refs.len() {
+            var s : kqtc.format.object_relocation.SymbolSites = r.global_refs[i]
+            var gi : int64 = self._global_index(s.name, u)
+            if gi < 0 {
+                self.errors.append("KQL-E013: " + unit.name + ": global '" + s.name + "' referenced but not defined")
+            } else {
+                var k : int32 = 0
+                while k < s.sites.len() {
+                    if s.sites[k].is_data() {
+                        if self._shared_global(s.name) {
+                            self._apply(unit, s.sites[k], self._global_address(self._globals[s.name]), false)
+                        } else {
+                            self._apply(unit, s.sites[k], self._global_address(Def(u, cast<uint32>(gi) - unit.global_base)), false)
+                        }
+                    } else {
+                        self._apply(unit, s.sites[k], cast<uint64>(gi), false)
+                    }
+                    k = k + 1
+                }
+                self._keep(self._out.global_refs, self._global_sites, s.name, unit, s.sites)
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < r.external_data_refs.len() {
+            var s : kqtc.format.object_relocation.SymbolSites = r.external_data_refs[i]
+            if self._globals.contains(s.name) {
+                var d : Def = self._globals[s.name]
+                var k : int32 = 0
+                while k < s.sites.len() {
+                    if s.sites[k].is_data() {
+                        self._apply(unit, s.sites[k], self._global_address(d), false)
+                    } else {
+                        self._apply(unit, s.sites[k], cast<uint64>(self.units[d.unit].global_base + d.index), false)
+                    }
+                    k = k + 1
+                }
+                self._keep(self._out.global_refs, self._global_sites, s.name, unit, s.sites)
+            } else {
+                self._keep(self._out.external_data_refs, self._ext_data_sites, s.name, unit, s.sites)
+                self._external(s.name, 0)
+            }
+            i = i + 1
+        }
+    }
+
+    fn _labels_of(var unit : Unit) var {
+        var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+        var i : int32 = 0
+        while i < r.external_label_refs.len() {
+            var s : kqtc.format.object_relocation.SymbolSites = r.external_label_refs[i]
+            if self._labels.contains(s.name) {
+                var d : Def = self._labels[s.name]
+                self._apply_sites(unit, s.sites, cast<uint64>(self.units[d.unit].text_base + d.index), false)
+            }
+            self._keep(self._out.external_label_refs, self._ext_label_sites, s.name, unit, s.sites)
+            if not self._labels.contains(s.name) {
+                self._external(s.name, 3)
+            }
+            i = i + 1
+        }
+    }
+
+    fn _fields_of(var unit : Unit) var {
+        var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+        var i : int32 = 0
+        while i < r.field_refs.len() {
+            var fs : kqtc.format.object_relocation.FieldSites = r.field_refs[i]
+            var merged : uint32 = unit.field_base + fs.field_index
+            self._apply_sites(unit, fs.sites, cast<uint64>(merged), true)
+            if not self._field_sites.contains(merged) {
+                self._field_sites[merged] = self._out.field_refs.len()
+                self._out.field_refs.append(kqtc.format.object_relocation.FieldSites(merged))
+            }
+            var k : int32 = 0
+            while k < fs.sites.len() {
+                self._out.field_refs[self._field_sites[merged]].sites.append(self._merged_site(unit, fs.sites[k]))
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+
+    /# Methods: the vtable slot of `Class.method`; a library keeps the ones of a class it does not have. #/
+    fn _methods_of(var unit : Unit) var {
+        var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+        var i : int32 = 0
+        while i < r.method_refs.len() {
+            var ms : kqtc.format.object_relocation.SymbolSites = r.method_refs[i]
+            var slot : int64 = self._method_slot(ms.name)
+            if slot >= 0 {
+                var through : bool = CLASS_RANKS_TRANSLATED or self._names_an_interface(ms.name)
+                var k : int32 = 0
+                while k < ms.sites.len() {
+                    self._patch_method(unit, ms.sites[k], cast<uint32>(slot), through)
+                    k = k + 1
+                }
+            } else if self._library {
+                self._keep(self._out.method_refs, self._method_sites, ms.name, unit, ms.sites)
+            } else {
+                self.errors.append("KQL-E015: " + unit.name + ": `" + ms.name + "` is not a virtual method of a class of the link")
+            }
+            i = i + 1
+        }
+    }
+
+    /#
+     Signals: the rank of `Type.signal` among the signal entries of the type that declares it
+     (`rtti.md` 5.2), bits 63 and 59, in the constants that name it; a library keeps the sites of
+     a signal of a type it does not define.
+    #/
+    fn _signals_of(var unit : Unit, u : int32) var {
+        for var g in unit.r.signal_refs {
+            var id : uint32 = self._type(u, g.type_id)
+            var rank : int64 = self._signal_rank(id, g.name)
+            if rank >= 0 {
+                self._apply_sites(unit, g.sites, 0x8800_0000_0000_0000 | cast<uint64>(rank), false)
+            } else if rank == -2 and self._library {
+                var kept : kqtc.format.object_relocation.SignalSites = kqtc.format.object_relocation.SignalSites(id, g.name)
+                for var site in g.sites {
+                    kept.sites.append(self._merged_site(unit, site))
+                }
+                self._out.signal_refs.append(kept)
+            } else {
+                self.errors.append("KQL-E003: " + unit.name + " names the signal `" + g.name + "` of " + self._type_text(id) + ", which declares no signal of that name: rebuild " + unit.name)
+            }
+        }
+    }
+
+    /# The rank of the signal `name` among the signal entries of the merged type `id`; -1 when it has none of that name, -2 when the link does not define the type. #/
+    fn _signal_rank(id : uint32, name : string) -> int64 {
+        var at : int32 = self._merged.table.find(id)
+        if at < 0 or self._merged.table.types[at].kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+            return -2
+        }
+        var rank : int64 = 0
+        for var m in self._merged.table.types[at].methods {
+            if m.modifiers.contains(32) {
+                if m.name == name {
+                    return rank
+                }
+                rank = rank + 1
+            }
+        }
+        return -1
+    }
+
+    /# Types: the merged id; a library keeps the sites of an external type by its name. #/
+    fn _types_of(var unit : Unit, u : int32) var {
+        var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+        var i : int32 = 0
+        while i < r.type_refs.len() {
+            var ts : kqtc.format.object_relocation.TypeSites = r.type_refs[i]
+            var id : uint32 = self._type(u, ts.type_id)
+            self._apply_sites(unit, ts.sites, cast<uint64>(id), false)
+            self._keep_type(id, "", unit, ts.sites)
+            self._note_type_lib(id)
+            i = i + 1
+        }
+        i = 0
+        while i < r.external_type_refs.len() {
+            var es : kqtc.format.object_relocation.ExternalTypeSites = r.external_type_refs[i]
+            var id : uint32 = self._type(u, es.type_id)
+            self._apply_sites(unit, es.sites, cast<uint64>(id), false)
+            self._keep_type(id, es.name, unit, es.sites)
+            self._note_type_lib(id)
+            i = i + 1
+        }
+    }
+
+    /#
+    The dynamic library a class or an actor class the code names comes from becomes a
+    dependency of an executable: `spawn` of a library's actor imports no function (its
+    constructor and its messages are found in the class), and the library must be loaded
+    for the class to have its methods.
+    #/
+    fn _note_type_lib(id : uint32) var {
+        if self._library or id < USER_TYPE_ID_START {
+            return
+        }
+        var at : int32 = self._merged.table.find(id)
+        if at < 0 {
+            return
+        }
+        var t : kqtc.format.types.TypeDef = self._merged.table.types[at]
+        if t.kind != cast<uint8>(kqtc.format.types.TypeKind.CLASS) and t.kind != cast<uint8>(kqtc.format.types.TypeKind.ACTOR) {
+            return
+        }
+        var n : int32 = 0
+        while n < self._dyn_types.types.len() {
+            if self._dyn_types.types[n].name == t.name {
+                self._type_libs[self._dyn_types.libs[n]] = true
+                return
+            }
+            n = n + 1
+        }
+    }
+
+    fn _keep_type(id : uint32, name : string, unit : Unit, sites : array<kqtc.format.object_relocation.Site>) var {
+        if self._is_external_type(id) {
+            if not self._ext_type_sites.contains(id) {
+                self._ext_type_sites[id] = self._out.external_type_refs.len()
+                var ename : string = name
+                if ename == "" {
+                    ename = self._merged.table.types[self._merged.table.find(id)].name
+                }
+                self._out.external_type_refs.append(kqtc.format.object_relocation.ExternalTypeSites(id, ename))
+            }
+            var k : int32 = 0
+            while k < sites.len() {
+                self._out.external_type_refs[self._ext_type_sites[id]].sites.append(self._merged_site(unit, sites[k]))
+                k = k + 1
+            }
+            return
+        }
+        if not self._type_sites.contains(id) {
+            self._type_sites[id] = self._out.type_refs.len()
+            self._out.type_refs.append(kqtc.format.object_relocation.TypeSites(id))
+        }
+        var k : int32 = 0
+        while k < sites.len() {
+            self._out.type_refs[self._type_sites[id]].sites.append(self._merged_site(unit, sites[k]))
+            k = k + 1
+        }
+    }
+
+    /# Pool strings: a constant holds the merged offset, a data slot the address (an executable) or the offset (a library). #/
+    /# The pool offsets of `unit` its sites name: a constant of one of its functions, a slot of its data. #/
+    fn _used_pool(unit : Unit) -> map<uint32, bool> {
+        var used : map<uint32, bool> = {}
+        var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+        for var site in r.pool_refs {
+            if site.is_constant() {
+                var f : kqtc.format.rtti.Func = r.functions[cast<int32>(site.index)]
+                used[cast<uint32>(f.constants[cast<int32>(site.k)].int_value)] = true
+            } else if site.is_data() and site.index + 8 <= cast<uint32>(unit.obj.data.len()) {
+                used[cast<uint32>(kqtc.linker.link._read_u64(unit.obj.data, site.index))] = true
+            }
+        }
+        return used
+    }
+
+    fn _pool_of(var unit : Unit) var {
+        var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+        var i : int32 = 0
+        while i < r.pool_refs.len() {
+            var site : kqtc.format.object_relocation.Site = r.pool_refs[i]
+            if site.is_constant() {
+                var f : kqtc.format.rtti.Func = r.functions[cast<int32>(site.index)]
+                var c : kqtc.format.rtti.Const = f.constants[cast<int32>(site.k)]
+                var old : uint32 = cast<uint32>(c.int_value)
+                if not unit.pool_map.contains(old) {
+                    self.errors.append("KQL-E900: " + unit.name + ": internal: a constant names pool offset {old}, not an entry of the unit's pool")
+                } else {
+                    c.int_value = cast<int64>(unit.pool_map[old])
+                }
+            } else if site.is_data() {
+                var at : uint32 = unit.data_base + site.index
+                var old : uint32 = cast<uint32>(kqtc.linker.link._read_u64(self._data, at))
+                if not unit.pool_map.contains(old) {
+                    self.errors.append("KQL-E900: " + unit.name + ": internal: a datum names pool offset {old}, not an entry of the unit's pool")
+                } else if self._library {
+                    self._put_u64(at, cast<uint64>(unit.pool_map[old]))
+                } else {
+                    self._put_u64(at, cast<uint64>(self._data.len()) + cast<uint64>(unit.pool_map[old]))
+                }
+            }
+            self._out.pool_refs.append(self._merged_site(unit, site))
+            i = i + 1
+        }
+    }
+
+    /# The merged block's pool index of the unit's string `idx`. #/
+    /#
+     The offset of the field `fd` that a unit names in a class or a struct of another unit
+     (`[e.message]`, offset UNPLACED): found by its name in the merged registry, of the type the
+     unit gave it. 0 and an error when the class has no such field.
+    #/
+    fn _place_field(unit : Unit, u : int32, r : kqtc.format.object_relocation.ObjectRelocation, fd : kqtc.format.rtti.Field) var -> uint32 {
+        var owner : uint32 = self._type(u, fd.owner_type_id)
+        var name : string = r.pool.get(fd.name_idx)
+        if self._library and (self._extends_external(owner) or self._merged.table.layout_unsized(owner)) {
+            // a library (`.kqs`) that does not define the parent, or a struct the class holds in
+            // place, either: the link that does places it
+            return kqtc.linker.link.UNPLACED
+        }
+        var found : array<int64> = self._merged.table.class_field(owner, name)
+        if found.len() == 0 {
+            // a struct of another unit, its fields named too (guide 15.2)
+            found = self._merged.table.struct_field(owner, name)
+        }
+        if found.len() == 0 {
+            self.errors.append("KQL-E016: " + unit.name + ": " + self._type_text(owner) + " has no field `" + name + "`")
+            return 0
+        }
+        var want : uint32 = self._type(u, fd.type_id)
+        if not self._same_field_type(cast<uint32>(found[1]), want) {
+            self.errors.append("KQL-E017: " + unit.name + ": the field `" + name + "` of " + self._type_text(owner) + " is " + self._type_text(cast<uint32>(found[1])) + ", the unit names it as " + self._type_text(want))
+        }
+        return cast<uint32>(found[0])
+    }
+
+    /#
+    Whether the field types `a` and `b` of the merged table are one type: the same id, or two
+    descriptions of it the units each made -- an alias followed to what it names, two pointers,
+    arrays or tuples of the same elements (`inline<E>` and `ptr<E>`, two `map#N` of a map).
+    #/
+    fn _same_field_type(a : uint32, b : uint32) -> bool {
+        return self._same_shape(a, b, 0)
+    }
+
+    fn _same_shape(a0 : uint32, b0 : uint32, depth : int32) -> bool {
+        var a : uint32 = self._unaliased(a0)
+        var b : uint32 = self._unaliased(b0)
+        if a == b {
+            return true
+        }
+        var ia : int32 = self._merged.table.find(a)
+        var ib : int32 = self._merged.table.find(b)
+        if ia < 0 or ib < 0 or depth > 16 {
+            return false
+        }
+        var ta : kqtc.format.types.TypeDef = self._merged.table.types[ia]
+        var tb : kqtc.format.types.TypeDef = self._merged.table.types[ib]
+        if ta.kind != tb.kind {
+            return false
+        }
+        var k : uint8 = ta.kind
+        if k == cast<uint8>(kqtc.format.types.TypeKind.POINTER) or k == cast<uint8>(kqtc.format.types.TypeKind.FUTURE) or k == cast<uint8>(kqtc.format.types.TypeKind.STREAM) {
+            return self._same_shape(ta.element_type_id, tb.element_type_id, depth + 1)
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.ARRAY) {
+            return ta.size == tb.size and self._same_shape(ta.element_type_id, tb.element_type_id, depth + 1)
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) {
+            if ta.elements.len() != tb.elements.len() {
+                return false
+            }
+            var i : int32 = 0
+            while i < ta.elements.len() {
+                if not self._same_shape(ta.elements[i], tb.elements[i], depth + 1) {
+                    return false
+                }
+                i = i + 1
+            }
+            return true
+        }
+        return false
+    }
+
+    /# The type an alias of the merged table names, followed to its end. #/
+    fn _unaliased(id : uint32) -> uint32 {
+        var t : uint32 = id
+        var hops : int32 = 0
+        while hops < 64 {
+            var at : int32 = self._merged.table.find(t)
+            if at < 0 or self._merged.table.types[at].kind != cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+                return t
+            }
+            t = self._merged.table.types[at].base_type_id
+            hops = hops + 1
+        }
+        return t
+    }
+
+    /# Whether the merged type `id` extends, itself or through its parents, a type no unit of the link defines. #/
+    fn _extends_external(id : uint32) -> bool {
+        var todo : array<uint32> = [id]
+        var hops : int32 = 0
+        while todo.len() > 0 and hops < 256 {
+            var t : uint32 = todo.pop()
+            hops = hops + 1
+            var at : int32 = self._merged.table.find(t)
+            if t < kqtc.linker.link.USER_TYPE_ID_START or at < 0 {
+                continue
+            }
+            var td : kqtc.format.types.TypeDef = self._merged.table.types[at]
+            if td.kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+                return true
+            }
+            if td.kind == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+                todo.append(td.base_type_id)
+            }
+            for var parent in td.parents {
+                todo.append(parent)
+            }
+        }
+        return false
+    }
+
+    /# The name of the merged type `id` for a message: a primitive's (`doc/format/rtti.md` 10), a user type's. #/
+    fn _type_text(id : uint32) -> string {
+        val primitives : array<string> = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float32", "float64", "bool", "char", "string", "str_value", "pool", "ptr", "wchar", "actor_ref", "future"]
+        if id < cast<uint32>(primitives.len()) {
+            return primitives[cast<int32>(id)]
+        }
+        if self._merged.all.contains("{id}") {
+            return self._merged.all["{id}"].name
+        }
+        return "type {id}"
+    }
+
+    fn _name(r : kqtc.format.object_relocation.ObjectRelocation, idx : uint32) var -> uint32 {
+        var s : string = r.pool.get(idx)
+        self._out.pool.add(s)
+        return self._out.pool.index_of(s)
+    }
+
+    /# The unit's tables join the merged block: globals, function records, fields, exports, requirements. #/
+    fn _tables_of(unit : Unit, u : int32) var {
+        var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+        var i : int32 = 0
+        while i < r.globals.len() {
+            var g : kqtc.format.object_relocation.ObjGlobal = r.globals[i]
+            var off : uint32 = g.offset
+            if g.in_data {
+                off = off + unit.data_base
+            } else {
+                off = off + unit.bss_base
+            }
+            var og : kqtc.format.object_relocation.ObjGlobal = kqtc.format.object_relocation.ObjGlobal(g.name, off, self._type(u, g.type_id), g.in_data, g.exported)
+            og.flags = g.flags
+            self._out.globals.append(og)
+            i = i + 1
+        }
+        i = 0
+        while i < r.functions.len() {
+            var f : kqtc.format.rtti.Func = r.functions[i]
+            var nf : kqtc.format.rtti.Func = kqtc.format.rtti.Func(f.start, f.end, self._name(r, f.name_idx), f.return_type_id, f.frame_size)
+            nf.flags = f.flags
+            nf.field_base = unit.field_base + f.field_base
+            var p : int32 = 0
+            while p < f.params.len() {
+                nf.params.append(kqtc.format.rtti.Param(self._name(r, f.params[p].name_idx), f.params[p].type_id, f.params[p].slot))
+                p = p + 1
+            }
+            p = 0
+            while p < f.locals.len() {
+                var l : kqtc.format.rtti.Local = f.locals[p]
+                nf.locals.append(kqtc.format.rtti.Local(self._name(r, l.name_idx), l.type_id, l.slot, l.block_start, l.block_end))
+                p = p + 1
+            }
+            nf.constants = f.constants
+            nf.tries = f.tries
+            self._out.functions.append(nf)
+            i = i + 1
+        }
+        i = 0
+        while i < r.fields.len() {
+            var fd : kqtc.format.rtti.Field = r.fields[i]
+            var offset : uint32 = fd.offset
+            if offset == kqtc.linker.link.UNPLACED {
+                offset = self._place_field(unit, u, r, fd)
+            }
+            self._out.fields.append(kqtc.format.rtti.Field(self._type(u, fd.owner_type_id), self._name(r, fd.name_idx), offset, self._type(u, fd.type_id)))
+            i = i + 1
+        }
+        i = 0
+        while i < r.exported_functions.len() {
+            var e : kqtc.format.object_relocation.NamedOffset = r.exported_functions[i]
+            self._out.exported_functions.append(kqtc.format.object_relocation.NamedOffset(e.name, unit.fn_base + e.offset))
+            i = i + 1
+        }
+        i = 0
+        while i < r.exported_labels.len() {
+            var e : kqtc.format.object_relocation.NamedOffset = r.exported_labels[i]
+            self._out.exported_labels.append(kqtc.format.object_relocation.NamedOffset(e.name, unit.text_base + e.offset))
+            i = i + 1
+        }
+        kqtc.linker.link._add_unique(self._out.exported_types, self._seen_names, "t:", r.exported_types)
+        kqtc.linker.link._add_unique(self._out.required_types, self._seen_names, "rt:", r.required_types)
+        kqtc.linker.link._add_unique(self._out.required_functions, self._seen_names, "rf:", r.required_functions)
+        // a unit's external type stays external unless a unit of the link defines it
+        i = 0
+        while i < r.externals.len() {
+            var x : kqtc.format.object_relocation.ExternalSymbol = r.externals[i]
+            if x.kind == 2 {
+                var at : int32 = self._merged.table.find_by_name(x.name)
+                if at < 0 or self._merged.table.types[at].kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+                    self._external(x.name, 2)
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    fn _debug_of(unit : Unit, u : int32) var {
+        if not unit.obj.has_debug {
+            return
+        }
+        var d : kqtc.format.debug.DebugInfo = unit.obj.debug
+        if unit.obj.debug_deferred {
+            // a library not pruned: its whole debug section
+            d = kqtc.format.debug.decode(unit.obj.debug_raw)
+        }
+        var scope_base : int32 = self._debug.scopes.len()
+        if not self._has_debug {
+            self._has_debug = true
+            self._debug.language = d.language
+            self._debug.version = d.version
+        }
+        self._debug.flags = cast<uint16>(cast<uint32>(self._debug.flags) | cast<uint32>(d.flags))
+        // the files its lines and inlines name (an executable: a file of the dead functions only is left out)
+        var every : bool = self._library and not self._prune_exports
+        var used : map<int32, bool> = {}
+        for var ul in d.lines {
+            used[cast<int32>(ul.file_idx)] = true
+        }
+        for var ux in d.inlines {
+            used[cast<int32>(ux.file)] = true
+        }
+        var file_map : map<int32, int32> = {}
+        var i : int32 = 0
+        while i < d.files.len() {
+            if not every and not used.contains(i) {
+                i = i + 1
+                continue
+            }
+            file_map[i] = self._debug.files.len()
+            self._debug.files.append(d.files[i])
+            self._debug.file_languages.append(d.file_languages[i])
+            self._debug.file_packages.append(d.file_packages[i])
+            var c : int32 = 0
+            while c < 16 {
+                if i * 16 + c < d.file_checksums.len() {
+                    self._debug.file_checksums.append(d.file_checksums[i * 16 + c])
+                } else {
+                    self._debug.file_checksums.append(0)
+                }
+                c = c + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < d.lines.len() {
+            var l : kqtc.format.debug.LineEntry = d.lines[i]
+            self._debug.lines.append(kqtc.format.debug.LineEntry(l.bc_offset + unit.text_base, cast<uint16>(file_map[cast<int32>(l.file_idx)]), l.line, l.column))
+            i = i + 1
+        }
+        i = 0
+        while i < d.scopes.len() {
+            var s : kqtc.format.debug.ScopeEntry = d.scopes[i]
+            var parent : int32 = s.parent
+            if parent >= 0 {
+                parent = parent + scope_base
+            }
+            self._debug.scopes.append(kqtc.format.debug.ScopeEntry(s.start + unit.text_base, s.end_offset + unit.text_base, parent, s.kind, s.name))
+            i = i + 1
+        }
+        i = 0
+        while i < d.variables.len() {
+            var v : kqtc.format.debug.VariableEntry = d.variables[i]
+            self._debug.variables.append(kqtc.format.debug.VariableEntry(v.name, self._type(u, v.type_id), v.scope_idx + cast<uint32>(scope_base), v.location_kind, v.location, v.start + unit.text_base, v.end_offset + unit.text_base))
+            i = i + 1
+        }
+        i = 0
+        while i < d.inlines.len() {
+            var x : kqtc.format.debug.InlineEntry = d.inlines[i]
+            self._debug.inlines.append(kqtc.format.debug.InlineEntry(x.call_site + unit.text_base, x.name, cast<uint32>(file_map[cast<int32>(x.file)]), x.line))
+            i = i + 1
+        }
+    }
+}
+
+
+/# Whether `list` has a site under `name`. #/
+fn _has_sites(list : array<kqtc.format.object_relocation.SymbolSites>, name : string) -> bool {
+    var i : int32 = 0
+    while i < list.len() {
+        if list[i].name == name and list[i].sites.len() > 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/# The function of `functions` whose range holds `word`, or -1. #/
+fn _function_of_word(functions : array<kqtc.format.rtti.Func>, word : uint32) -> int32 {
+    var i : int32 = 0
+    while i < functions.len() {
+        if word >= functions[i].start and word < functions[i].end {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# Whether one of `sites` lies in function `f` (index `fi`): a word of its range, or one of its constants. #/
+fn _sites_in(sites : array<kqtc.format.object_relocation.Site>, f : kqtc.format.rtti.Func, fi : uint32) -> bool {
+    var k : int32 = 0
+    while k < sites.len() {
+        var s : kqtc.format.object_relocation.Site = sites[k]
+        if s.is_text() and s.index >= f.start and s.index < f.end {
+            return true
+        }
+        if s.is_constant() and s.index == fi {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+/# The index of the unit's own function `name` (an export, else by its record's name), or -1. #/
+fn _local_function(r : kqtc.format.object_relocation.ObjectRelocation, name : string) -> int32 {
+    var k : int32 = 0
+    while k < r.exported_functions.len() {
+        if r.exported_functions[k].name == name {
+            return cast<int32>(r.exported_functions[k].offset)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < r.functions.len() {
+        if r.pool.get(r.functions[k].name_idx) == name {
+            return k
+        }
+        k = k + 1
+    }
+    return -1
+}
+
+/# Where word `w` lands once the dead functions are out: -1 when its function is dead. #/
+fn _moved_word(w : uint32, owner : array<int32>, fn_map : array<int32>, delta : array<int64>) -> int64 {
+    if cast<int32>(w) >= owner.len() or owner[cast<int32>(w)] < 0 {
+        return -1
+    }
+    var f : int32 = owner[cast<int32>(w)]
+    if fn_map[f] < 0 {
+        return -1
+    }
+    return cast<int64>(w) + delta[f]
+}
+
+/# The record of `f` moved by `d` words: its range, its locals' ranges, its tries. #/
+fn _shifted(f : kqtc.format.rtti.Func, d : int64) -> kqtc.format.rtti.Func {
+    var nf : kqtc.format.rtti.Func = kqtc.format.rtti.Func(cast<uint32>(cast<int64>(f.start) + d), cast<uint32>(cast<int64>(f.end) + d), f.name_idx, f.return_type_id, f.frame_size)
+    nf.flags = f.flags
+    nf.field_base = f.field_base
+    nf.params = f.params
+    var p : int32 = 0
+    while p < f.locals.len() {
+        var l : kqtc.format.rtti.Local = f.locals[p]
+        nf.locals.append(kqtc.format.rtti.Local(l.name_idx, l.type_id, l.slot, cast<uint32>(cast<int64>(l.block_start) + d), cast<uint32>(cast<int64>(l.block_end) + d)))
+        p = p + 1
+    }
+    nf.constants = f.constants
+    p = 0
+    while p < f.tries.len() {
+        var t : kqtc.format.rtti.Try = f.tries[p]
+        var fin : uint32 = t.finally_at
+        if fin != kqtc.format.rtti.NO_FINALLY {
+            fin = cast<uint32>(cast<int64>(fin) + d)
+        }
+        nf.tries.append(kqtc.format.rtti.Try(cast<uint32>(cast<int64>(t.start) + d), cast<uint32>(cast<int64>(t.end) + d), cast<uint32>(cast<int64>(t.handler) + d), fin, t.exception_type_id))
+        p = p + 1
+    }
+    return nf
+}
+
+fn _add_unique(var out : array<string>, var seen : map<string, bool>, prefix : string, names : array<string>) {
+    var i : int32 = 0
+    while i < names.len() {
+        if not seen.contains(prefix + names[i]) {
+            seen[prefix + names[i]] = true
+            out.append(names[i])
+        }
+        i = i + 1
+    }
+}
+
+fn _read_u64(bytes : array<uint8>, offset : uint32) -> uint64 {
+    var v : uint64 = 0
+    var i : int32 = 7
+    while i >= 0 {
+        v = (v << 8) | cast<uint64>(bytes[cast<int32>(offset) + i])
+        i = i - 1
+    }
+    return v
+}
+
+/# Whether `bytes` are an object or library file (`KQOF` or `KQOF`, `kqtc.names`), of any version: the link refuses one of another than `OBJECT_VERSION`, saying to rebuild it. #/
+export fn is_object_file(bytes : array<uint8>) -> bool {
+    // N X or K Q, then O F: compared as bytes, so that any file is answered without decoding it.
+    return bytes.len() >= 8 and ((bytes[0] == 78 and bytes[1] == 88) or (bytes[0] == 75 and bytes[1] == 81)) and bytes[2] == 79 and bytes[3] == 70
+}

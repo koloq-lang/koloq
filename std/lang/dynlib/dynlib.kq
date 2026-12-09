@@ -1,0 +1,240 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Runtime loading of `.kqd` dynamic libraries: load a library whose path is
+decided at execution time, inspect its exported symbols, and hand off the
+`TypeInfo` of an exported type to `lang.reflect` for active reflection.
+Explicit import: `import lang.dynlib`.
+
+The language already resolves `.kqd` dependencies implicitly before `main`
+runs (see doc/tech/IMPLICIT_DYNAMIC_LINKING.md); this module adds EXPLICIT,
+LATE loading - a path computed at runtime (an optional plugin, a reload),
+which implicit linking cannot express.
+
+`Module` only loads and inspects (`exports`/`has`/`type_by_name`). Resolving
+a symbol BY NAME - calling a function, instantiating a type, reading a
+global - is entirely in `lang.reflect`, which consumes the `TypeInfo` this
+module hands out.
+@since 1.0
+#/
+module lang.dynlib
+
+#require(library="base.kqs")
+import root
+import lang.rtti
+
+// --- Native bindings (not exported) -----------------------------------------
+
+#native(function="dynlib_load", id=0x1201)
+fn __dynlib_load(path : string) -> int64
+
+#native(function="dynlib_is_loaded", id=0x1202)
+fn __dynlib_is_loaded(path : string) -> bool
+
+#native(function="dynlib_name", id=0x1203)
+fn __dynlib_name(handle : int64) -> string
+
+#native(function="dynlib_path", id=0x1204)
+fn __dynlib_path(handle : int64) -> string
+
+#native(function="dynlib_has", id=0x1206)
+fn __dynlib_has(handle : int64, symbol : string) -> bool
+
+#native(function="dynlib_type_by_name", id=0x1207)
+fn __dynlib_type_by_name(handle : int64, type_name : string) -> uint64
+
+#native(function="dynlib_unload", id=0x1208)
+fn __dynlib_unload(handle : int64) -> bool
+
+#native(function="dynlib_last_error", id=0x1209)
+fn __dynlib_last_error() -> string
+
+// --- Exception ----------------------------------------------------------------
+
+/#
+Dynamic-loading error: file not found/unreadable, invalid `.kqd` format,
+incompatible version, a dependency could not be resolved, a symbol is not
+exported, or a module could not be unloaded.
+@since 1.0
+#/
+export class DynLibException extends root.Exception {
+    /# Builds the dynamic-loading exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// --- Export / ExportKind -------------------------------------------------------
+
+/#
+Category of an exported symbol (mirrors the `.kqd` export table).
+@since 1.0
+#/
+export enum ExportKind {
+    FUNCTION = 0,
+    TYPE = 1,
+    DATA = 2
+}
+
+/#
+Descriptor of a symbol exported by a loaded module.
+@since 1.0
+#/
+export class Export {
+    private var _name : string
+    private var _kind : enum ExportKind
+
+    /# Internal: use `Module.exports()` instead. #/
+    fn init(name : string, kind : enum ExportKind) {
+        self._name = name
+        self._kind = kind
+    }
+
+    /# Name of the exported symbol. @returns The name. #/
+    fn name() -> string {
+        return self._name
+    }
+
+    /# Category of the exported symbol. @returns The `ExportKind`. #/
+    fn kind() -> enum ExportKind {
+        return self._kind
+    }
+}
+
+typedef export_list array<Export>
+
+#native(function="dynlib_exports", id=0x1205)
+fn __dynlib_exports(handle : int64) -> export_list
+
+// --- Module ---------------------------------------------------------------------
+
+/#
+Handle to a loaded `.kqd` library. Entry point to its exports and types.
+@since 1.0
+#/
+export exclusive class Module {
+    private var _handle : int64
+    private var _loaded : bool
+
+    /# Internal: use `load()` instead. #/
+    fn init(handle : int64) {
+        self._handle = handle
+        self._loaded = true
+    }
+
+    // Declared before every accessor below, all of which call it: a method
+    // calling a SIBLING method declared LATER in the same class fails to
+    // resolve at compile time (see regex.kq's __find_from/__bound for the
+    // same documented workaround) - worked around by ordering callees
+    // before callers.
+    // A module unloaded, or emptied by `mov` (all its fields zero), refuses to be used.
+    fn __check_valid() {
+        if not self._loaded {
+            var e : DynLibException = DynLibException()
+            e.message = "the module is unloaded"
+            throw e
+        }
+    }
+
+    /# Internal: the load's handle, for `lang.reflect`'s `call` and `call_void` on a module. #/
+    fn __handle() -> int64 {
+        self.__check_valid()
+        return self._handle
+    }
+
+    /# Logical name of the library. @returns The name. #/
+    fn name() -> string {
+        self.__check_valid()
+        return __dynlib_name(self._handle)
+    }
+
+    /# File path of the loaded library. @returns The path. #/
+    fn path() -> string {
+        self.__check_valid()
+        return __dynlib_path(self._handle)
+    }
+
+    /#
+    Exported symbols (functions, types, data).
+    @returns  The export descriptors.
+    #/
+    fn exports() -> array<Export> {
+        self.__check_valid()
+        return __dynlib_exports(self._handle)
+    }
+
+    /#
+    Whether a symbol is exported by this module.
+    @param symbol  The symbol name.
+    @returns       `true` if exported.
+    #/
+    fn has(symbol : string) -> bool {
+        self.__check_valid()
+        return __dynlib_has(self._handle, symbol)
+    }
+
+    /#
+    `TypeInfo` of a type exported by this module (pass to
+    `lang.reflect.create` to instantiate it).
+    @param type_name  The exported type's name.
+    @returns          The `TypeInfo`.
+    @throws DynLibException  If the type is not exported by this module.
+    #/
+    fn type_by_name(type_name : string) -> lang.rtti.TypeInfo {
+        self.__check_valid()
+        // Every type a library defines is imported into the program's own
+        // type table when the library is loaded, with the ids inside it
+        // (fields, parents, elements) translated to program ids; a type the
+        // program already has under the same name and kind is shared rather
+        // than duplicated. The native only looks the exported name up, so
+        // the id is valid process-wide and the same on every call. The types
+        // stay after an unload (live objects may still carry their id) and
+        // are no longer found by name until the library is loaded again.
+        var id : uint64 = __dynlib_type_by_name(self._handle, type_name)
+        if id == 18_446_744_073_709_551_615 {
+            throw DynLibException()
+        }
+        return lang.rtti.TypeInfo(id)
+    }
+
+    /#
+    Unloads the library (releases its resources). Handles derived from it
+    become invalid; using them afterward throws. Otherwise unloaded
+    automatically at program exit.
+    @throws DynLibException  If already unloaded.
+    #/
+    fn unload() var {
+        self.__check_valid()
+        _ = __dynlib_unload(self._handle)
+        self._loaded = false
+    }
+}
+
+// --- Loading --------------------------------------------------------------------
+
+/#
+Loads a `.kqd` dynamic library at runtime and links its symbols.
+@param path  Path to the `.kqd` file.
+@returns     A `Module` handle to the loaded library.
+@throws DynLibException  If the file is not found/unreadable/incompatible,
+                         or a dependency cannot be resolved.
+#/
+export fn load(path : string) -> Module {
+    var handle : int64 = __dynlib_load(path)
+    if handle < 0 {
+        var e : DynLibException = DynLibException()
+        e.message = "cannot load " + path + ": " + __dynlib_last_error()
+        throw e
+    }
+    return Module(handle)
+}
+
+/#
+Whether a `.kqd` is already loaded in memory.
+@param path  Path to the `.kqd` file.
+@returns     `true` if this path was already loaded (a `load` will return
+             the cached module).
+#/
+export fn is_loaded(path : string) -> bool {
+    return __dynlib_is_loaded(path)
+}

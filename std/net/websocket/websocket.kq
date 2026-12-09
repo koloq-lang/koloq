@@ -1,0 +1,1253 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+WebSocket protocol (RFC 6455): bidirectional, message-oriented communication
+over a single TCP (or TLS) connection. Sub-module `net.websocket`. Explicit
+import: `import net.websocket`.
+
+Pure Koloq over `net.socket` / `net.tls` (via their `io.stream.Reader` /
+`io.stream.Writer` adapters) - no dedicated natives. The `Sec-WebSocket-Accept`
+hash reuses `crypto.sha1` + an inlined base64 encoder (importing
+`encoding.codecs` into net.kqs corrupts net.url at link time); client frame
+masking reuses `crypto.random_bytes`.
+
+Scope (guide chapter doc/lang/guide/105-net.websocket.md):
+- Client (`ws://` and `wss://`) and a standalone `WebSocketServer` (`ws://` only).
+- A client through an HTTP proxy (`ConnectOptions`), as `net.http.Client` goes through one,
+  with its code: a `CONNECT` tunnel for both schemes (a proxy does not relay an upgrade in
+  the absolute form reliably), TLS and the upgrade inside it; `NO_PROXY`; the credentials
+  never shown. No proxy unless the options give one: the environment only through
+  `proxy_from_environment()`.
+- Text / binary messages, receive-side reassembly of fragmented messages.
+- Automatic pong to a received ping; close handshake with status code.
+- Not in v1: permessage-deflate, sub-protocol negotiation, caller-side
+  fragmentation, server-side TLS.
+Text messages and close reasons are UTF-8 on the wire (RFC 6455 §5.6, §7.1.6): a
+received text frame that is not UTF-8 fails the connection with status 1007.
+@since 1.0
+#/
+module net.websocket
+
+#require(library="base.kqs")
+import root
+import stdext
+import net.addr
+import net.socket
+import net.url
+import net
+import net.tls
+import io
+import io.stream
+import time
+import crypto
+import text
+import convert
+import os
+import net.http
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/# Largest frame / reassembled message accepted, in bytes (64 MiB). #/
+export const MAX_MESSAGE_SIZE : int64 = 67_108_864
+
+const __WS_GUID : string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+const __OP_CONT : int32 = 0
+const __OP_TEXT : int32 = 1
+const __OP_BINARY : int32 = 2
+const __OP_CLOSE : int32 = 8
+const __OP_PING : int32 = 9
+const __OP_PONG : int32 = 10
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/#
+Kind of a received WebSocket message.
+@since 1.0
+#/
+export enum MessageKind {
+    /# Text message (UTF-8 on the wire, decoded into `Message.text`). #/
+    TEXT,
+    /# Binary message. #/
+    BINARY,
+    /# The peer closed the connection (a `close` frame was received). #/
+    CLOSE
+}
+
+/#
+A message returned by `WebSocket.receive`.
+@field kind        `TEXT`, `BINARY` or `CLOSE`.
+@field data        Raw payload (empty for a `CLOSE` with no reason).
+@field text        The payload decoded from UTF-8 (only meaningful when `kind == TEXT`).
+@field close_code  Close status code (only when `kind == CLOSE`; `1005` if the
+                   peer sent none).
+@since 1.0
+#/
+export struct Message {
+    kind       : enum MessageKind,
+    data       : array<uint8>,
+    text       : string,
+    close_code : uint16
+}
+
+/#
+WebSocket error: rejected handshake, malformed frame, oversized message, or a
+broken connection.
+@since 1.0
+#/
+export class WebSocketException extends root.Exception {
+    /# Builds the WebSocket exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+How `WebSocket.connect(url, options)` opens a connection: the time limit of each wait while
+it opens, the HTTP proxy it goes through and the hosts it reaches without it, the TLS context
+of a `wss://` URL. A new one has no limit, no proxy and the default TLS context
+(`net.tls.TlsContext.client()`).
+@since 1.0
+#/
+export class ConnectOptions {
+    private var timeout_ms : int64
+    // The proxies of ws:// and wss:// URLs ("" for none), the hosts reached directly, and
+    // whether they came from the environment.
+    private var proxy_ws : string
+    private var proxy_wss : string
+    private var no_proxy : array<string>
+    private var proxy_env : bool
+    // 0 or 1 element: the TLS context of wss://. `transient`: a context is exclusive, so a
+    // copy of the options starts without it.
+    private transient var tls : array<net.tls.TlsContext> = []
+
+    /# Options with no limit, no proxy and the default TLS context. #/
+    fn init() {
+        self.timeout_ms = 0
+        self.proxy_ws = ""
+        self.proxy_wss = ""
+        self.no_proxy = []
+        self.proxy_env = false
+    }
+
+    /#
+    The limit of each wait while the connection opens -- the TCP connection, the proxy's
+    `CONNECT`, the TLS handshake, the `Upgrade` handshake -- as `connect(url, timeout_ms)`.
+    @param timeout_ms  The limit, in milliseconds; 0: none.
+    #/
+    fn set_timeout(timeout_ms : int64) var {
+        self.timeout_ms = timeout_ms
+    }
+
+    /#
+    The proxy connections go through: `http://[user:pass@]host:port`; `""` for none. As
+    `net.http.Client.set_proxy`: an `https://` proxy is refused.
+    @param url  The proxy's URL, or `""`.
+    @throws WebSocketException  If it is not an `http://` URL with a host.
+    #/
+    fn set_proxy(url : string) var {
+        __check_ws_proxy(url)
+        self.proxy_ws = url
+        self.proxy_wss = url
+        self.proxy_env = false
+    }
+
+    /#
+    The hosts reached without the proxy: `*`, a name and its subdomains (`acme.com`,
+    `.acme.com`), an IP address, `host:port` -- as `net.http.Client.set_no_proxy`.
+    @param hosts  The rules.
+    #/
+    fn set_no_proxy(hosts : array<string>) var {
+        self.no_proxy = []
+        for var h in hosts {
+            if h.trim().len() > 0 {
+                self.no_proxy.append(h.trim().lower())
+            }
+        }
+    }
+
+    /#
+    The proxy of the environment: `HTTPS_PROXY` (else `https_proxy`) for a `wss://` URL,
+    `HTTP_PROXY` (else `http_proxy`) for a `ws://` one, the hosts of `NO_PROXY` (else
+    `no_proxy`); the loopback never goes through it. No variable: no proxy. As
+    `net.http.Client.proxy_from_environment`.
+    @throws WebSocketException  If a variable holds a URL `set_proxy` would refuse.
+    #/
+    fn proxy_from_environment() var {
+        var wss : string = os.get_env_or("HTTPS_PROXY", os.get_env_or("https_proxy", ""))
+        var ws : string = os.get_env_or("HTTP_PROXY", os.get_env_or("http_proxy", ""))
+        __check_ws_proxy(wss)
+        __check_ws_proxy(ws)
+        self.proxy_wss = wss
+        self.proxy_ws = ws
+        self.set_no_proxy(os.get_env_or("NO_PROXY", os.get_env_or("no_proxy", "")).split(","))
+        self.proxy_env = true
+    }
+
+    /#
+    The TLS context of a `wss://` URL: a company's or a hub's own authority, a client
+    certificate. Not copied: a copy of the options starts with the default.
+    @param context  The context.
+    #/
+    fn set_tls_context(context : net.tls.TlsContext) var {
+        self.tls = []
+        self.tls.append(context)
+    }
+
+    /#
+    Internal: the limit of each wait while opening, in milliseconds (0: none).
+    @returns  The limit.
+    #/
+    fn __timeout() -> int64 {
+        return self.timeout_ms
+    }
+
+    /#
+    Internal: the proxy a connection to `host:port` goes through, "" for a direct one.
+    @param secure  A `wss://` URL.
+    @param host    The server's host.
+    @param port    The server's port.
+    @returns  The proxy's URL, or "".
+    #/
+    fn __proxy_for(secure : bool, host : string, port : uint16) -> string {
+        var proxy : string = self.proxy_ws
+        if secure {
+            proxy = self.proxy_wss
+        }
+        return net.http.__proxy_route(proxy, self.no_proxy, self.proxy_env, host, cast<int32>(port))
+    }
+
+    /#
+    Internal: the TLS context of a `wss://` connection.
+    @returns  The context given, or a new default one.
+    #/
+    fn __tls_context() -> net.tls.TlsContext {
+        if self.tls.len() > 0 {
+            return self.tls[0]
+        }
+        return net.tls.TlsContext.client()
+    }
+}
+
+// Refuses what is not a proxy ConnectOptions takes, as net.http does, as a WebSocketException.
+fn __check_ws_proxy(url : string) {
+    try {
+        net.http.__check_proxy(url)
+    } catch (e : net.http.HttpException) {
+        throw __failed(e.message)
+    }
+}
+
+/#
+Thrown by `WebSocket.receive(timeout_ms)` when no whole message came in time. When
+nothing of a message had arrived, the connection is still open and the next `receive`
+reads on; when part of one had, the connection is closed (`is_open()` is `false`).
+@since 1.0
+#/
+export class WebSocketTimeoutException extends WebSocketException {
+    /# Builds the timeout exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// A WebSocketException that says what failed.
+fn __failed(message : string) -> WebSocketException {
+    var e : WebSocketException = WebSocketException()
+    e.message = message
+    return e
+}
+
+fn __timed_out(timeout_ms : int64) -> WebSocketTimeoutException {
+    var e : WebSocketTimeoutException = WebSocketTimeoutException()
+    e.message = "no message in {timeout_ms} ms"
+    return e
+}
+
+// The largest payload sent in one write with its frame's header.
+const __ONE_WRITE : int32 = 65_536
+
+// How early the system may end a socket's time limit, as time.monotonic() counts it: under
+// Windows the limit ends on a tick of the system's timer, up to a tick (15.6 ms) before it
+// when the read starts between two ticks. A read that fails this close to the end of a
+// receive(timeout_ms) is its timeout.
+const __LIMIT_SLACK_MS : int64 = 16
+
+/# Internal: one decoded frame (exported only so `WebSocket`'s metadata can
+   reference it - not part of the public API). A class, not a struct: a struct is
+   copied when it is returned, its payload with it. #/
+class __Frame {
+    var fin : bool
+    var opcode : int32
+    var payload : array<uint8>
+
+    fn init(fin : bool, opcode : int32, payload : array<uint8>) {
+        self.fin = fin
+        self.opcode = opcode
+        self.payload = payload
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket
+// ---------------------------------------------------------------------------
+
+/#
+An active WebSocket connection, from `WebSocket.connect` (client) or
+`WebSocketServer.accept` (server).
+
+The transport is an `io.stream.Reader` / `io.stream.Writer` pair (from
+`net.socket.Socket` or `net.tls.TlsSocket`); frames are carried as bytes, and the
+text in them is UTF-8.
+@since 1.0
+#/
+export class WebSocket implements root.Closeable {
+    private var reader : io.stream.Reader
+    private var writer : io.stream.Writer
+    private var rbuf : array<uint8>
+    private var rpos : int32
+    private var is_client : bool
+    private var closed : bool
+    // The TCP socket under the streams, when this side opened or accepted it: where
+    // `receive(timeout_ms)` sets the time limit of each read. Transient: a copy has none.
+    private transient var transport : array<net.socket.Socket, 0> = []
+    // The limit of the `receive(timeout_ms)` in progress (0: none), and when it began.
+    private var limit_ms : int64 = 0
+    private var since : time.Instant = time.monotonic()
+    // True while `receive` waits for the first byte of a message: a limit that runs out
+    // then leaves the connection as it was.
+    private var idle : bool = false
+
+    /#
+    Wraps a stream pair. Use `connect` / `WebSocketServer.accept` /
+    `from_server_stream`.
+    @param reader     Read side of the transport.
+    @param writer     Write side of the transport.
+    @param is_client  Whether this endpoint is the client (client frames are masked).
+    #/
+    fn init(reader : io.stream.Reader, writer : io.stream.Writer, is_client : bool) {
+        self.reader = reader
+        self.writer = writer
+        self.rbuf = []
+        self.rpos = 0
+        self.is_client = is_client
+        self.closed = false
+    }
+
+    /#
+    Opens a WebSocket connection to `url` (`ws://host[:port]/path` or `wss://...`):
+    TCP (or TLS), then the `Upgrade` handshake. Default port 80 (`ws`) / 443 (`wss`).
+    @param url  The WebSocket URL.
+    @returns  The established connection.
+    @throws WebSocketException  If the connection or handshake fails.
+    @since 1.0
+    #/
+    static fn connect(url : string) -> WebSocket {
+        return WebSocket.__open(url, ConnectOptions())
+    }
+
+    /#
+    Like `connect(url)`, with a time limit on opening the connection (milliseconds;
+    0 = none): the TCP connection, the TLS handshake (`wss://`) and the `Upgrade`
+    handshake each wait at most that long for the network. Once open, the connection has no
+    limit: `receive()` waits for the next message as long as it takes, and
+    `receive(timeout_ms)` sets one per call.
+    @param url         The WebSocket URL.
+    @param timeout_ms  The limit of each wait while the connection opens.
+    @returns  The established connection.
+    @throws WebSocketException  If the connection or handshake fails, or takes too long.
+    @since 1.0
+    #/
+    static fn connect(url : string, timeout_ms : int64) -> WebSocket {
+        return WebSocket.__do_connect(url, timeout_ms)
+    }
+
+    /#
+    Like `connect(url)`, opened as `options` say: its time limit, through its proxy (a
+    `CONNECT` tunnel, then TLS and the `Upgrade` handshake inside it), with its TLS context.
+    @param url      The WebSocket URL.
+    @param options  How to open it.
+    @returns  The established connection.
+    @throws WebSocketException  If the connection, the proxy or a handshake fails (a proxy
+                                named without its credentials), or takes too long.
+    @since 1.0
+    #/
+    static fn connect(url : string, options : ConnectOptions) -> WebSocket {
+        return WebSocket.__open(url, options)
+    }
+
+    /#
+    Internal / advanced: wraps an already-accepted server-side stream pair and
+    performs the server handshake. Used by `WebSocketServer.accept`; also the
+    hook for a future `net.http.Server` upgrade.
+    @param reader  Read side of the accepted connection.
+    @param writer  Write side of the accepted connection.
+    @returns  The handshaken server-side WebSocket.
+    @throws WebSocketException  If the client fails the handshake.
+    @since 1.0
+    #/
+    static fn from_server_stream(reader : io.stream.Reader, writer : io.stream.Writer) -> WebSocket {
+        var ws : WebSocket = WebSocket(reader, writer, false)
+        ws.__server_handshake()
+        return ws
+    }
+
+    private static fn __do_connect(url : string, timeout_ms : int64) -> WebSocket {
+        var options : ConnectOptions = ConnectOptions()
+        options.set_timeout(timeout_ms)
+        return WebSocket.__open(url, options)
+    }
+
+    private static fn __open(url : string, options : ConnectOptions) -> WebSocket {
+        var target : struct __WsTarget = __parse_ws_url(url)
+        var timeout_ms : int64 = options.__timeout()
+        var proxy : string = options.__proxy_for(target.secure, target.host, target.port)
+        var sock : net.socket.Socket = __open_tcp_or_tunnel(target.host, target.port, timeout_ms, proxy)
+        var reader : io.stream.Reader = sock.reader()
+        var writer : io.stream.Writer = sock.writer()
+        if target.secure {
+            try {
+                var ctx : net.tls.TlsContext = options.__tls_context()
+                // the handshake puts its limit on the socket again, 0 meaning none
+                var tls : net.tls.TlsSocket = net.tls.TlsSocket.wrap(sock, ctx, target.host, timeout_ms)
+                tls.handshake()
+                reader = tls.reader()
+                writer = tls.writer()
+            } catch (e : root.Exception) {
+                __close_quietly(sock)
+                throw __failed(e.message)
+            }
+        }
+
+        var ws : WebSocket = WebSocket(reader, writer, true)
+        try {
+            ws.__client_handshake(target.host, target.port, target.path)
+            // open: no limit any more, until a receive(timeout_ms) sets one
+            if timeout_ms > 0 {
+                sock.set_timeout(time.Duration.from_millis(0))
+            }
+        } catch (e : root.Exception) {
+            try {
+                reader.close()
+            } catch {
+            }
+            __close_quietly(sock)
+            if e is WebSocketException {
+                throw e
+            }
+            throw __failed(e.message)
+        }
+        ws.transport.append(sock)
+        return ws
+    }
+
+    // -- transport helpers (bytes over io.stream: read_raw, write_raw) --
+
+    // At most `max` bytes from the transport. Under a `receive(timeout_ms)`, the read waits
+    // at most what is left of its limit, and a read that fails once the limit is over (to
+    // __LIMIT_SLACK_MS) is a timeout, not a broken connection.
+    private fn __read_chunk(max : int32) var -> array<uint8> {
+        if self.limit_ms <= 0 {
+            return self.reader.read_raw(max)
+        }
+        var left : int64 = self.limit_ms - self.since.elapsed().as_millis()
+        if left <= 0 {
+            throw __timed_out(self.limit_ms)
+        }
+        self.transport[0].set_timeout(time.Duration.from_millis(left))
+        try {
+            return self.reader.read_raw(max)
+        } catch (e : root.Exception) {
+            if self.since.elapsed().as_millis() >= self.limit_ms - __LIMIT_SLACK_MS {
+                throw __timed_out(self.limit_ms)
+            }
+            throw e
+        }
+    }
+
+    private fn __fill() var {
+        // bytes as they are: a socket's text is decoded as UTF-8, a frame is not text
+        var chunk : array<uint8> = self.__read_chunk(4096)
+        if chunk.len() == 0 {
+            throw WebSocketException()
+        }
+        // Rebuild the buffer as a fresh dynamic array (drop the consumed prefix,
+        // then append the new bytes). A slice assigned back to `self.rbuf` would
+        // make the field a fixed array and break the next `.append`. What is left
+        // unconsumed is short: a payload is read by `__read_exact`, not through here.
+        var next : array<uint8> = []
+        var k : int32 = self.rpos
+        while k < self.rbuf.len() {
+            next.append(self.rbuf[k])
+            k = k + 1
+        }
+        var i : int32 = 0
+        while i < chunk.len() {
+            next.append(chunk[i])
+            i = i + 1
+        }
+        self.rbuf = next
+        self.rpos = 0
+    }
+
+    // `n` bytes: those buffered first, then the rest read straight into the result, so
+    // that a payload of S bytes costs S copies, not one copy of the buffer per read. The
+    // result is made at its size once and written in place: grown by appends, it took
+    // about twice its size while it grew.
+    private fn __read_exact(n : int32) var -> array<uint8> {
+        var out : array<uint8> = []
+        out.resize(n, 0)
+        var got : int32 = 0
+        var i : int32 = self.rpos
+        while i < self.rbuf.len() and got < n {
+            out[got] = self.rbuf[i]
+            got = got + 1
+            i = i + 1
+        }
+        self.rpos = i
+        while got < n {
+            var want : int32 = n - got
+            if want > 65_536 {
+                want = 65_536
+            }
+            var chunk : array<uint8> = self.__read_chunk(want)
+            if chunk.len() == 0 {
+                throw WebSocketException()
+            }
+            var k : int32 = 0
+            while k < chunk.len() {
+                out[got] = chunk[k]
+                got = got + 1
+                k = k + 1
+            }
+        }
+        return out
+    }
+
+    private fn __read_byte() var -> int32 {
+        if self.rpos >= self.rbuf.len() {
+            self.__fill()
+        }
+        var b : int32 = cast<int32>(self.rbuf[self.rpos])
+        self.rpos = self.rpos + 1
+        return b
+    }
+
+    private fn __read_line() var -> string {
+        var sb : text.StringBuilder = text.StringBuilder()
+        while true {
+            var c : int32 = self.__read_byte()
+            if c == 10 {
+                var s : string = sb.to_string()
+                if s.ends_with("\r") {
+                    return s.substring(0, s.len() - 1)
+                }
+                return s
+            }
+            sb.append_char(cast<char>(c))
+        }
+        return ""
+    }
+
+    private fn __write_all(data : array<uint8>) var {
+        var n : int32 = self.writer.write_raw(data)
+        if n < 0 {
+            throw WebSocketException()
+        }
+    }
+
+    // -- handshake --------------------------------------------------------
+
+    private fn __client_handshake(host : string, port : uint16, path : string) var {
+        var nonce : array<uint8> = crypto.random_bytes(16)
+        var key : string = __base64(nonce)
+        var port_str : string = port.to_string()
+        var req : string = "GET " + net.url.encode_non_ascii(path) + " HTTP/1.1\r\n" +
+            "Host: " + net.host_to_ascii(host) + ":" + port_str + "\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: " + key + "\r\n" +
+            "Sec-WebSocket-Version: 13\r\n" +
+            "\r\n"
+        var req_bytes : array<uint8> = req.bytes()
+        self.__write_all(req_bytes)
+
+        var status : string = self.__read_line()
+        if status.find(" 101") < 0 {
+            throw __failed("the server refused the upgrade: " + status)
+        }
+
+        var expected : string = __accept_key(key)
+        var got : string = ""
+        while true {
+            var line : string = self.__read_line()
+            if line.len() == 0 {
+                break
+            }
+            var lower : string = line.lower()
+            if lower.starts_with("sec-websocket-accept:") {
+                got = __header_value(line, 21)
+            }
+        }
+        if got != expected {
+            throw __failed("the server's Sec-WebSocket-Accept does not answer the key sent")
+        }
+    }
+
+    private fn __server_handshake() var {
+        var request_line : string = self.__read_line()
+        if not request_line.starts_with("GET ") {
+            var bad : array<uint8> = __bytes_of("HTTP/1.1 400 Bad Request\r\n\r\n")
+            try {
+                self.__write_all(bad)
+            } catch {
+            }
+            throw WebSocketException()
+        }
+
+        var client_key : string = ""
+        while true {
+            var line : string = self.__read_line()
+            if line.len() == 0 {
+                break
+            }
+            var lower : string = line.lower()
+            if lower.starts_with("sec-websocket-key:") {
+                client_key = __header_value(line, 18)
+            }
+        }
+        if client_key.len() == 0 {
+            var bad2 : array<uint8> = __bytes_of("HTTP/1.1 400 Bad Request\r\n\r\n")
+            try {
+                self.__write_all(bad2)
+            } catch {
+            }
+            throw WebSocketException()
+        }
+
+        var accept : string = __accept_key(client_key)
+        var resp : string = "HTTP/1.1 101 Switching Protocols\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Accept: " + accept + "\r\n" +
+            "\r\n"
+        var resp_bytes : array<uint8> = resp.bytes()
+        self.__write_all(resp_bytes)
+    }
+
+    // -- framing ---------------------------------------------------------
+
+    private fn __read_frame() var -> __Frame {
+        var h : array<uint8> = self.__read_exact(2)
+        var b0 : int32 = cast<int32>(h[0])
+        var b1 : int32 = cast<int32>(h[1])
+        var fin : bool = (b0 & 128) != 0
+        var opcode : int32 = b0 & 15
+        var masked : bool = (b1 & 128) != 0
+        var length : int64 = cast<int64>(b1 & 127)
+
+        if length == 126 {
+            var e2 : array<uint8> = self.__read_exact(2)
+            length = (cast<int64>(cast<int32>(e2[0])) << 8) | cast<int64>(cast<int32>(e2[1]))
+        } else if length == 127 {
+            var e8 : array<uint8> = self.__read_exact(8)
+            length = 0
+            var i : int32 = 0
+            while i < 8 {
+                length = (length << 8) | cast<int64>(cast<int32>(e8[i]))
+                i = i + 1
+            }
+        }
+        if length > MAX_MESSAGE_SIZE {
+            throw WebSocketException()
+        }
+
+        var mask_key : array<uint8> = []
+        if masked {
+            mask_key = self.__read_exact(4)
+        }
+        var payload : array<uint8> = self.__read_exact(cast<int32>(length))
+        if masked {
+            var j : int32 = 0
+            while j < payload.len() {
+                var mk : int32 = cast<int32>(mask_key[j & 3])
+                payload[j] = cast<uint8>(cast<int32>(payload[j]) ^ mk)
+                j = j + 1
+            }
+        }
+        return __Frame(fin, opcode, payload)
+    }
+
+    private fn __write_frame(opcode : int32, payload : array<uint8>, do_mask : bool) var {
+        var head : array<uint8> = []
+        head.append(cast<uint8>(128 | opcode))
+
+        var plen : int32 = payload.len()
+        var mbit : int32 = 0
+        if do_mask {
+            mbit = 128
+        }
+
+        if plen < 126 {
+            head.append(cast<uint8>(mbit | plen))
+        } else if plen < 65_536 {
+            head.append(cast<uint8>(mbit | 126))
+            head.append(cast<uint8>((plen >> 8) & 255))
+            head.append(cast<uint8>(plen & 255))
+        } else {
+            head.append(cast<uint8>(mbit | 127))
+            var z : int32 = 0
+            while z < 4 {
+                head.append(0)
+                z = z + 1
+            }
+            var sh : int32 = 24
+            while sh >= 0 {
+                head.append(cast<uint8>((plen >> sh) & 255))
+                sh = sh - 8
+            }
+        }
+        var key : array<uint8> = []
+        if do_mask {
+            key = crypto.random_bytes(4)
+            var q : int32 = 0
+            while q < 4 {
+                head.append(key[q])
+                q = q + 1
+            }
+        }
+
+        // A small payload goes in one write with its header. A large one is written after
+        // the header as it is (masked: one copy of its size, masked in place): an array
+        // built byte by byte grows by doubling, and took about four times the payload.
+        if plen < __ONE_WRITE {
+            var i : int32 = 0
+            while i < plen {
+                if do_mask {
+                    head.append(cast<uint8>(cast<int32>(payload[i]) ^ cast<int32>(key[i & 3])))
+                } else {
+                    head.append(payload[i])
+                }
+                i = i + 1
+            }
+            self.__write_all(head)
+            return
+        }
+        self.__write_all(head)
+        if not do_mask {
+            self.__write_all(payload)
+            return
+        }
+        var masked : array<uint8> = payload[0:plen]
+        var j : int32 = 0
+        while j < plen {
+            masked[j] = cast<uint8>(cast<int32>(masked[j]) ^ cast<int32>(key[j & 3]))
+            j = j + 1
+        }
+        self.__write_all(masked)
+    }
+
+    // -- public API -----------------------------------------------------
+
+    /#
+    Sends a text message (`0x1`, FIN; masked on the client side), encoded as UTF-8.
+    @param message  The text to send.
+    @throws WebSocketException  On a transport failure.
+    #/
+    fn send_text(message : string) var {
+        var b : array<uint8> = message.encode_utf8()
+        self.__write_frame(__OP_TEXT, b, self.is_client)
+    }
+
+    /#
+    Sends a binary message (`0x2`, FIN).
+    @param data  The bytes to send.
+    @throws WebSocketException  On a transport failure.
+    #/
+    fn send_binary(data : array<uint8>) var {
+        self.__write_frame(__OP_BINARY, data, self.is_client)
+    }
+
+    /#
+    Sends a `ping` frame (`0x9`) with `data` (<= 125 bytes).
+    @param data  The ping payload.
+    @throws WebSocketException  If `data` exceeds 125 bytes, or on a transport failure.
+    #/
+    fn send_ping(data : array<uint8>) var {
+        if data.len() > 125 {
+            throw WebSocketException()
+        }
+        self.__write_frame(__OP_PING, data, self.is_client)
+    }
+
+    /#
+    Blocks until the next data message or a close. Answers a received `ping` with
+    a `pong`, ignores `pong`, reassembles fragmented messages. A text message is
+    decoded from UTF-8; one that is not UTF-8 fails the connection: a `close` frame
+    with status 1007 is sent, the socket closed, and the call throws.
+    @returns  The message (`kind` = `TEXT` / `BINARY` / `CLOSE`).
+    @throws WebSocketException  Malformed frame, a text message that is not UTF-8,
+                                message > `MAX_MESSAGE_SIZE`, or a connection broken
+                                without a `close` frame.
+    #/
+    fn receive() var -> struct Message {
+        self.limit_ms = 0
+        return self.__receive()
+    }
+
+    /#
+    Like `receive()`, waiting at most `timeout_ms` milliseconds for the whole message
+    (`0` or less: as long as it takes). When the time runs out before anything of a message
+    has arrived, the call throws and the connection stays open: the next `receive` reads on.
+    When part of a message had arrived, it is lost and the connection is closed.
+    Needs the connection's socket: a `WebSocket` from `connect` or
+    `WebSocketServer.accept`, not one from `from_server_stream`, nor a copy.
+    @param timeout_ms  The limit, in milliseconds.
+    @returns  The message (`kind` = `TEXT` / `BINARY` / `CLOSE`).
+    @throws WebSocketTimeoutException  If no whole message came in time.
+    @throws WebSocketException  As `receive()`, or if this connection has no socket to
+                                set a limit on.
+    @since 1.0
+    #/
+    fn receive(timeout_ms : int64) var -> struct Message {
+        if timeout_ms <= 0 {
+            return self.receive()
+        }
+        if self.transport.len() == 0 {
+            throw __failed("receive(timeout_ms) needs the connection's socket: this WebSocket has none")
+        }
+        self.limit_ms = timeout_ms
+        self.since = time.monotonic()
+        self.idle = false
+        try {
+            var m : struct Message = self.__receive()
+            self.__end_limit()
+            return m
+        } catch (e : WebSocketTimeoutException) {
+            self.__end_limit()
+            if not self.idle {
+                // a message cut in the middle: what follows on the wire is not a frame's start
+                self.closed = true
+                try {
+                    self.reader.close()
+                } catch {
+                }
+            }
+            self.idle = false
+            throw e
+        } catch (e : root.Exception) {
+            self.__end_limit()
+            self.idle = false
+            throw e
+        }
+    }
+
+    // Internal: the socket under this connection's streams, kept so that
+    // `receive(timeout_ms)` can set its time limit (`WebSocketServer.accept`).
+    fn __keep_socket(sock : net.socket.Socket) var {
+        self.transport.append(sock)
+    }
+
+    // Back to no limit after a receive(timeout_ms).
+    private fn __end_limit() var {
+        self.limit_ms = 0
+        try {
+            self.transport[0].set_timeout(time.Duration.from_millis(0))
+        } catch {
+        }
+    }
+
+    private fn __receive() var -> struct Message {
+        var msg_opcode : int32 = -1
+        var acc : array<uint8> = []
+
+        while true {
+            if msg_opcode < 0 and self.rpos >= self.rbuf.len() {
+                // between two messages: nothing of the next one is read yet
+                self.idle = true
+                self.__fill()
+                self.idle = false
+            }
+            var f : __Frame = self.__read_frame()
+
+            if f.opcode == __OP_CLOSE {
+                var code : uint16 = 1005
+                if f.payload.len() >= 2 {
+                    var hi : int32 = cast<int32>(f.payload[0])
+                    var lo : int32 = cast<int32>(f.payload[1])
+                    code = cast<uint16>((hi << 8) | lo)
+                }
+                if not self.closed {
+                    try {
+                        self.__write_frame(__OP_CLOSE, f.payload, self.is_client)
+                    } catch {
+                    }
+                    self.closed = true
+                }
+                var no_data : array<uint8> = []
+                return { kind: enum MessageKind.CLOSE, data: no_data, text: "", close_code: code }
+            } else if f.opcode == __OP_PING {
+                try {
+                    self.__write_frame(__OP_PONG, f.payload, self.is_client)
+                } catch {
+                }
+            } else if f.opcode == __OP_PONG {
+                // ignored
+            } else if f.opcode == __OP_TEXT or f.opcode == __OP_BINARY {
+                msg_opcode = f.opcode
+                acc = f.payload
+                if f.fin {
+                    return self.__message(msg_opcode, acc)
+                }
+            } else if f.opcode == __OP_CONT {
+                if msg_opcode < 0 {
+                    throw WebSocketException()
+                }
+                // appended in place: `acc + f.payload` would copy the whole message per fragment
+                var p : int32 = 0
+                while p < f.payload.len() {
+                    acc.append(f.payload[p])
+                    p = p + 1
+                }
+                if cast<int64>(acc.len()) > MAX_MESSAGE_SIZE {
+                    throw WebSocketException()
+                }
+                if f.fin {
+                    return self.__message(msg_opcode, acc)
+                }
+            } else {
+                throw WebSocketException()
+            }
+        }
+        return __make_message(__OP_BINARY, acc)
+    }
+
+    // A complete data message. A text one whose payload is not UTF-8 fails the
+    // connection (RFC 6455 §8.1): close 1007 (invalid frame payload data), then throw.
+    private fn __message(opcode : int32, data : array<uint8>) var -> struct Message {
+        if opcode == __OP_TEXT and not data.is_valid_utf8() {
+            self.close_with(cast<uint16>(1007), "")
+            throw WebSocketException()
+        }
+        return __make_message(opcode, data)
+    }
+
+    /#
+    Closes cleanly: sends a `close` frame (code `1000`) then closes the socket.
+    Idempotent. Does not wait for the peer's acknowledgement in v1.
+    #/
+    fn close() var {
+        self.close_with(1000, "")
+    }
+
+    /#
+    Closes with a status code (RFC 6455 §7.4) and a reason, sent as UTF-8 and cut
+    to its first 123 bytes on a character boundary (a control frame holds 125).
+    @param code    The close code (e.g. `1000` normal, `1001` going away).
+    @param reason  The reason text (may be empty).
+    #/
+    fn close_with(code : uint16, reason : string) var {
+        if not self.closed {
+            var payload : array<uint8> = []
+            var c : int32 = cast<int32>(code)
+            payload.append(cast<uint8>((c >> 8) & 255))
+            payload.append(cast<uint8>(c & 255))
+            var rb : array<uint8> = __utf8_prefix(reason, 123)
+            var i : int32 = 0
+            while i < rb.len() {
+                payload.append(rb[i])
+                i = i + 1
+            }
+            try {
+                self.__write_frame(__OP_CLOSE, payload, self.is_client)
+            } catch {
+            }
+            self.closed = true
+        }
+        try {
+            self.reader.close()
+        } catch {
+        }
+    }
+
+    /#
+    Whether the connection is still usable (no `close` frame sent or received).
+    @returns  `true` while the connection is open.
+    #/
+    fn is_open() -> bool {
+        return not self.closed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocketServer
+// ---------------------------------------------------------------------------
+
+/#
+A listener that accepts WebSocket connections (server-side handshake included).
+Standalone - does not use `net.http.Server`. `ws://` only in v1.
+@since 1.0
+#/
+export class WebSocketServer implements root.Closeable {
+    private var listener : net.socket.Socket
+
+    /# Wraps a listening socket. Use `listen_on`. @param listener  The listening socket. #/
+    fn init(listener : net.socket.Socket) {
+        self.listener = listener
+    }
+
+    /#
+    Binds and listens on `ip:port`.
+    @param ip    The IP address to bind to.
+    @param port  The port to listen on.
+    @returns  The listener.
+    @throws WebSocketException  If the port is unavailable.
+    @since 1.0
+    #/
+    static fn listen_on(ip : string, port : uint16) -> WebSocketServer {
+        var version : enum net.addr.IpVersion = enum net.addr.IpVersion.V4
+        if ip.find(":") >= 0 {
+            version = enum net.addr.IpVersion.V6
+        }
+        var fam : enum net.socket.AddressFamily = enum net.socket.AddressFamily.INET
+        if version == enum net.addr.IpVersion.V6 {
+            fam = enum net.socket.AddressFamily.INET6
+        }
+        var addr : struct net.addr.SocketAddr = { ip: { text: ip, version: version }, port: port }
+        var s : net.socket.Socket = net.socket.Socket.create(fam, enum net.socket.SocketType.STREAM)
+        try {
+            s.listen_on(addr, 128)
+        } catch {
+            throw WebSocketException()
+        }
+        return WebSocketServer(s)
+    }
+
+    /#
+    Accepts the next connection and runs the server-side handshake. Blocking.
+    @returns  The ready WebSocket connection.
+    @throws WebSocketException  If the client fails the handshake.
+    @since 1.0
+    #/
+    fn accept() -> WebSocket {
+        var client : net.socket.Socket
+        try {
+            client = self.listener.accept()
+        } catch {
+            throw WebSocketException()
+        }
+        var ws : WebSocket = WebSocket.from_server_stream(client.reader(), client.writer())
+        ws.__keep_socket(client)
+        return ws
+    }
+
+    /#
+    The local port the server is bound to: after a bind to port 0, the one the
+    system picked.
+    @returns  The port.
+    @throws WebSocketException  If it cannot be read.
+    @since 1.0
+    #/
+    fn local_port() -> uint16 {
+        try {
+            return self.listener.local_port()
+        } catch {
+            throw WebSocketException()
+        }
+    }
+
+    /# Closes the listening socket. #/
+    fn close() {
+        try {
+            self.listener.close()
+        } catch {
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private module helpers
+// ---------------------------------------------------------------------------
+
+/# Internal: parsed ws:// target. #/
+struct __WsTarget {
+    secure : bool,
+    host   : string,
+    port   : uint16,
+    path   : string
+}
+
+// A TCP connection to `host:port`, each address in turn in the order the system gives
+// them, the first that accepts; `timeout_ms` (0: none) limits each attempt and stays on
+// the socket for the handshakes.
+fn __open_tcp(host : string, port : uint16, timeout_ms : int64) -> net.socket.Socket {
+    var addrs : array<struct net.addr.IpAddr> = net.resolve(host)
+    if addrs.len() == 0 {
+        throw __failed("no address for " + host)
+    }
+    var last_failure : string = ""
+    for var ip in addrs {
+        var fam : enum net.socket.AddressFamily = enum net.socket.AddressFamily.INET
+        if ip.version == enum net.addr.IpVersion.V6 {
+            fam = enum net.socket.AddressFamily.INET6
+        }
+        var saddr : struct net.addr.SocketAddr = { ip: ip, port: port }
+        var candidate : net.socket.Socket = net.socket.Socket.create(fam, enum net.socket.SocketType.STREAM)
+        try {
+            if timeout_ms > 0 {
+                candidate.set_timeout(time.Duration.from_millis(timeout_ms))
+            }
+            candidate.connect(saddr)
+            return candidate
+        } catch (e : net.socket.SocketException) {
+            last_failure = e.message
+            __close_quietly(candidate)
+        }
+    }
+    throw __failed("cannot connect to " + host + ": " + last_failure)
+}
+
+// A socket to `host:port`: directly, or through a `CONNECT` tunnel of `proxy` (net.http's),
+// its failures as WebSocketException.
+fn __open_tcp_or_tunnel(host : string, port : uint16, timeout_ms : int64, proxy : string) -> net.socket.Socket {
+    if proxy.len() == 0 {
+        return __open_tcp(host, port, timeout_ms)
+    }
+    try {
+        return net.http.__proxy_tunnel(proxy, host, cast<int32>(port), time.Duration.from_millis(timeout_ms))
+    } catch (e : net.http.HttpException) {
+        throw __failed(e.message)
+    }
+    throw __failed("proxy {net.http.__proxy_shown(proxy)}: cannot connect")
+}
+
+// Closes a socket that may be closed already (by the stream over it).
+fn __close_quietly(sock : net.socket.Socket) {
+    try {
+        sock.close()
+    } catch {
+    }
+}
+
+fn __bytes_of(s : string) -> array<uint8> {
+    return s.bytes()
+}
+
+// The UTF-8 bytes of `s`, cut to at most `limit` bytes without splitting a character:
+// the cut moves back over continuation bytes (10xxxxxx) to the start of a character.
+fn __utf8_prefix(s : string, limit : int32) -> array<uint8> {
+    var b : array<uint8> = s.encode_utf8()
+    if b.len() <= limit {
+        return b
+    }
+    var n : int32 = limit
+    while n > 0 and (cast<int32>(b[n]) & 0xC0) == 0x80 {
+        n = n - 1
+    }
+    return b[0:n]
+}
+
+// The message of a complete payload; a text one is decoded from UTF-8 (the caller
+// has checked it is valid).
+fn __make_message(opcode : int32, data : array<uint8>) -> struct Message {
+    if opcode == __OP_TEXT {
+        return { kind: enum MessageKind.TEXT, data: data, text: data.from_utf8(), close_code: 0 }
+    }
+    return { kind: enum MessageKind.BINARY, data: data, text: "", close_code: 0 }
+}
+
+fn __accept_key(client_key : string) -> string {
+    var combined : string = client_key + __WS_GUID
+    var raw : array<uint8> = combined.bytes()
+    var digest : array<uint8> = crypto.sha1(raw)
+    return __base64(digest)
+}
+
+// Standard base64 encoder with padding. Inlined rather than `import
+// encoding.codecs`: pulling that module into net.kqs corrupts net.url's own
+// percent-encoding at link time (a latent linker bug, see net.websocket.md).
+const __B64_ALPHABET : string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn __b64_char(index : int32) -> char {
+    var alphabet : string = __B64_ALPHABET
+    return alphabet.char_at(index)
+}
+
+fn __base64(data : array<uint8>) -> string {
+    var sb : text.StringBuilder = text.StringBuilder()
+    var n : int32 = data.len()
+    var i : int32 = 0
+    while i + 3 <= n {
+        var b0 : int32 = cast<int32>(data[i])
+        var b1 : int32 = cast<int32>(data[i + 1])
+        var b2 : int32 = cast<int32>(data[i + 2])
+        sb.append_char(__b64_char((b0 >> 2) & 63))
+        sb.append_char(__b64_char(((b0 << 4) | (b1 >> 4)) & 63))
+        sb.append_char(__b64_char(((b1 << 2) | (b2 >> 6)) & 63))
+        sb.append_char(__b64_char(b2 & 63))
+        i = i + 3
+    }
+    var rem : int32 = n - i
+    if rem == 1 {
+        var c0 : int32 = cast<int32>(data[i])
+        sb.append_char(__b64_char((c0 >> 2) & 63))
+        sb.append_char(__b64_char((c0 << 4) & 63))
+        sb.append_char('=')
+        sb.append_char('=')
+    } else if rem == 2 {
+        var d0 : int32 = cast<int32>(data[i])
+        var d1 : int32 = cast<int32>(data[i + 1])
+        sb.append_char(__b64_char((d0 >> 2) & 63))
+        sb.append_char(__b64_char(((d0 << 4) | (d1 >> 4)) & 63))
+        sb.append_char(__b64_char((d1 << 2) & 63))
+        sb.append_char('=')
+    }
+    return sb.to_string()
+}
+
+fn __header_value(line : string, name_len : int32) -> string {
+    var v : string = line.substring(name_len, line.len())
+    return v.trim()
+}
+
+fn __parse_ws_url(url : string) -> struct __WsTarget {
+    var secure : bool = false
+    var rest : string = ""
+    if url.starts_with("wss://") {
+        secure = true
+        rest = url.substring(6, url.len())
+    } else if url.starts_with("ws://") {
+        rest = url.substring(5, url.len())
+    } else {
+        throw WebSocketException()
+    }
+
+    var authority : string = rest
+    var path : string = "/"
+    var slash : int32 = cast<int32>(rest.find("/"))
+    if slash >= 0 {
+        authority = rest.substring(0, slash)
+        path = rest.substring(slash, rest.len())
+    }
+
+    var default_port : int32 = 80
+    if secure {
+        default_port = 443
+    }
+    var host : string = authority
+    var port : int32 = default_port
+    var colon : int32 = cast<int32>(authority.find(":"))
+    if colon >= 0 {
+        host = authority.substring(0, colon)
+        var port_str : string = authority.substring(colon + 1, authority.len())
+        port = port_str.parse_int32()
+    }
+    if host.len() == 0 {
+        throw WebSocketException()
+    }
+    return { secure: secure, host: host, port: cast<uint16>(port), path: path }
+}

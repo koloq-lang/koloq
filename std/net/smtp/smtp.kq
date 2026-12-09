@@ -1,0 +1,630 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+SMTP client (sub-module `net.smtp`): submit an e-mail to a mail server, with
+`AUTH` (PLAIN / LOGIN) and `STARTTLS` or implicit TLS. Explicit import:
+`import net.smtp`.
+
+Pure Koloq over `net.socket` / `net.tls` (like `net.http`), with `net.mail` for
+the message body. No dedicated natives.
+
+Scope (guide chapter doc/lang/guide/118-net.smtp.md):
+- Client submission (ports 25 / 587 / 465): `EHLO`, optional `STARTTLS`,
+  `AUTH PLAIN` / `AUTH LOGIN`, `MAIL FROM` / `RCPT TO` / `DATA`, `QUIT`.
+- No server, no pipelining, no `BDAT`/CHUNKING, no DSN, no SMTPUTF8 negotiation
+  (addresses are assumed ASCII).
+@since 1.0
+#/
+module net.smtp
+
+#require(library="base.kqs")
+import root
+import stdext
+import time
+import net.addr
+import net.socket
+import net
+import net.tls
+import net.mail
+import text
+
+/# Read timeout for a server reply, in milliseconds. #/
+const REPLY_TIMEOUT_MS : int64 = 30_000
+const CRLF : string = "\r\n"
+const __B64_ALPHABET : string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/#
+How the connection to the server is secured.
+@since 1.0
+#/
+export enum SmtpSecurity {
+    /# Plain TCP, no encryption (port 25 relaying, or a trusted local relay). #/
+    NONE,
+    /# Plain TCP, then upgrade in-band with `STARTTLS` (port 587). #/
+    STARTTLS,
+    /# TLS from the first byte (implicit TLS / SMTPS, port 465). #/
+    TLS
+}
+
+/#
+SMTP error: a connection failure, an authentication failure, or a server reply
+with a 4xx/5xx status where success was required. `code()` carries the last
+status, `what()` the server text.
+@since 1.0
+#/
+export class SmtpException extends root.Exception {
+    private var _code : int32
+
+    /# Builds the SMTP exception. #/
+    fn init() {
+        super.init()
+        self._code = 0
+    }
+
+    /# The SMTP status code that triggered the error (0 if not applicable). @returns The code. #/
+    fn code() -> int32 {
+        return self._code
+    }
+
+    // Sets the code (module-internal).
+    fn __set_code(c : int32) var {
+        self._code = c
+    }
+}
+
+// One parsed multiline SMTP reply.
+struct __Reply {
+    code : int32,
+    text : string
+}
+
+// ---------------------------------------------------------------------------
+// base64 (inlined; see net.mail / net.websocket for why not encoding.codecs)
+// ---------------------------------------------------------------------------
+
+fn __b64_char(index : int32) -> char {
+    var a : string = __B64_ALPHABET
+    return a.char_at(index)
+}
+
+fn __base64(data : array<uint8>) -> string {
+    var sb : text.StringBuilder = text.StringBuilder()
+    var n : int32 = data.len()
+    var i : int32 = 0
+    while i + 3 <= n {
+        var b0 : int32 = cast<int32>(data[i])
+        var b1 : int32 = cast<int32>(data[i + 1])
+        var b2 : int32 = cast<int32>(data[i + 2])
+        sb.append_char(__b64_char((b0 >> 2) & 63))
+        sb.append_char(__b64_char(((b0 << 4) | (b1 >> 4)) & 63))
+        sb.append_char(__b64_char(((b1 << 2) | (b2 >> 6)) & 63))
+        sb.append_char(__b64_char(b2 & 63))
+        i = i + 3
+    }
+    var rem : int32 = n - i
+    if rem == 1 {
+        var c0 : int32 = cast<int32>(data[i])
+        sb.append_char(__b64_char((c0 >> 2) & 63))
+        sb.append_char(__b64_char((c0 << 4) & 63))
+        sb.append_char('=')
+        sb.append_char('=')
+    } else if rem == 2 {
+        var d0 : int32 = cast<int32>(data[i])
+        var d1 : int32 = cast<int32>(data[i + 1])
+        sb.append_char(__b64_char((d0 >> 2) & 63))
+        sb.append_char(__b64_char(((d0 << 4) | (d1 >> 4)) & 63))
+        sb.append_char(__b64_char((d1 << 2) & 63))
+        sb.append_char('=')
+    }
+    return sb.to_string()
+}
+
+// Base64 of the UTF-8 bytes of `s`: how AUTH PLAIN (RFC 4616) and AUTH LOGIN carry
+// the user name and the password.
+fn __b64_of_utf8(s : string) -> string {
+    return __base64(s.encode_utf8())
+}
+
+fn __latin1(data : array<uint8>) -> string {
+    var sb : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < data.len() {
+        sb.append_char(cast<char>(cast<int32>(data[i]) & 255))
+        i = i + 1
+    }
+    return sb.to_string()
+}
+
+// The leading 3-digit status code of an SMTP reply line, or 0 if absent.
+fn __reply_code(line : string) -> int32 {
+    if line.len() < 3 {
+        return 0
+    }
+    var code : int32 = 0
+    var i : int32 = 0
+    while i < 3 {
+        var d : int32 = cast<int32>(line[i]) - 48
+        if d < 0 or d > 9 {
+            return 0
+        }
+        code = code * 10 + d
+        i = i + 1
+    }
+    return code
+}
+
+// Whether the EHLO reply `caps` (lower case, its lines joined by spaces) offers the
+// authentication mechanism `mechanism`: a word after `auth`, wherever it stands among the
+// mechanisms (`AUTH LOGIN PLAIN`, and the older `AUTH=LOGIN PLAIN`).
+fn __auth_offers(caps : string, mechanism : string) -> bool {
+    var words : array<string> = caps.replace("=", " ").replace("\n", " ").split(" ")
+    var at : int32 = 0
+    while at < words.len() and words[at] != "auth" {
+        at = at + 1
+    }
+    var k : int32 = at + 1
+    while k < words.len() {
+        if words[k] == mechanism {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+fn __index_of(haystack : string, needle : string, origin : int32) -> int32 {
+    var hn : int32 = haystack.len()
+    var nn : int32 = needle.len()
+    if nn == 0 {
+        return origin
+    }
+    var last : int32 = hn - nn
+    var i : int32 = origin
+    if i < 0 {
+        i = 0
+    }
+    while i <= last {
+        var k : int32 = 0
+        var matched : bool = true
+        while k < nn {
+            if cast<int32>(haystack[i + k]) != cast<int32>(needle[k]) {
+                matched = false
+                k = nn
+            } else {
+                k = k + 1
+            }
+        }
+        if matched {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// ---------------------------------------------------------------------------
+// Transport abstraction: plain socket OR TLS session behind one interface.
+// ---------------------------------------------------------------------------
+
+abstract class __Conn {
+    fn init() {
+    }
+    abstract fn read(max : int32) var -> array<uint8>
+    abstract fn write(data : array<uint8>) var -> int32
+    abstract fn close() var
+}
+
+class __PlainConn extends __Conn {
+    private var sock : net.socket.Socket
+
+    fn init(sock : net.socket.Socket) {
+        super.init()
+        self.sock = sock
+    }
+    override fn read(max : int32) -> array<uint8> {
+        return self.sock.recv(max)
+    }
+    override fn write(data : array<uint8>) -> int32 {
+        return self.sock.send(data)
+    }
+    override fn close() {
+        self.sock.close()
+    }
+}
+
+class __TlsConn extends __Conn {
+    private var tls : net.tls.TlsSocket
+
+    fn init(tls : net.tls.TlsSocket) {
+        super.init()
+        self.tls = tls
+    }
+    override fn read(max : int32) var -> array<uint8> {
+        return self.tls.recv(max)
+    }
+    override fn write(data : array<uint8>) var -> int32 {
+        return self.tls.send(data)
+    }
+    override fn close() {
+        self.tls.close()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal connect helper
+// ---------------------------------------------------------------------------
+
+fn __open_socket(host : string, port : uint16) -> net.socket.Socket {
+    var addrs : array<struct net.addr.IpAddr> = net.resolve(host)
+    if addrs.len() == 0 {
+        throw SmtpException()
+    }
+    var ip : struct net.addr.IpAddr = addrs[0]
+    var fam : enum net.socket.AddressFamily = enum net.socket.AddressFamily.INET
+    if ip.version == enum net.addr.IpVersion.V6 {
+        fam = enum net.socket.AddressFamily.INET6
+    }
+    var s : net.socket.Socket = net.socket.Socket.create(fam, enum net.socket.SocketType.STREAM)
+    var span : time.Duration = time.Duration.from_nanos(REPLY_TIMEOUT_MS * 1_000_000)
+    s.set_timeout(span)
+    var saddr : struct net.addr.SocketAddr = { ip: ip, port: port }
+    s.connect(saddr)
+    return s
+}
+
+// ---------------------------------------------------------------------------
+// SmtpClient
+// ---------------------------------------------------------------------------
+
+/#
+A live SMTP session. Open one with `SmtpClient.connect`, then drive it with
+`login` / `send` / `send_mail`, and close it with `quit`.
+@since 1.0
+#/
+export class SmtpClient {
+    private var _conn : __Conn
+    // 0 or 1 element: the plain socket, kept only until STARTTLS upgrades it.
+    private var _raw : array<net.socket.Socket>
+    private var _host : string
+    private var _rbuf : string
+    private var _caps : string
+    private var _secure : bool
+
+    private fn init(conn : __Conn, host : string) {
+        self._conn = conn
+        self._raw = []
+        self._host = host
+        self._rbuf = ""
+        self._caps = ""
+        self._secure = false
+    }
+
+    // --- low-level wire I/O ---------------------------------------------
+
+    private fn __send_line(line : string) var {
+        var raw : string = line + CRLF
+        var bytes : array<uint8> = raw.bytes()
+        var total : int32 = 0
+        while total < bytes.len() {
+            var n : int32 = self._conn.write(bytes[total:bytes.len()])
+            if n <= 0 {
+                throw SmtpException()
+            }
+            total = total + n
+        }
+    }
+
+    private fn __read_line() var -> string {
+        var nl : int32 = __index_of(self._rbuf, "\n", 0)
+        while nl < 0 {
+            var chunk : array<uint8> = self._conn.read(4096)
+            if chunk.len() == 0 {
+                throw SmtpException()
+            }
+            self._rbuf = self._rbuf + __latin1(chunk)
+            nl = __index_of(self._rbuf, "\n", 0)
+        }
+        var line : string = self._rbuf.substring(0, nl)
+        self._rbuf = self._rbuf.substring(nl + 1, self._rbuf.len())
+        if line.len() > 0 and cast<int32>(line[line.len() - 1]) == 13 {
+            line = line.substring(0, line.len() - 1)
+        }
+        return line
+    }
+
+    private fn __read_reply() var -> struct __Reply {
+        var code : int32 = 0
+        var acc : string = ""
+        var done : bool = false
+        while not done {
+            var line : string = self.__read_line()
+            var parsed : int32 = __reply_code(line)
+            if parsed > 0 {
+                code = parsed
+            }
+            if line.len() > 4 {
+                if acc.len() > 0 {
+                    acc = acc + " "
+                }
+                acc = acc + line.substring(4, line.len())
+            }
+            if line.len() < 4 or cast<int32>(line[3]) == 32 {
+                done = true
+            }
+        }
+        return { code: code, text: acc }
+    }
+
+    private fn __expect(prefix : int32) var -> struct __Reply {
+        var reply : struct __Reply = self.__read_reply()
+        var band : int32 = reply.code / 100
+        if band != prefix {
+            var e : SmtpException = SmtpException()
+            e.__set_code(reply.code)
+            e.message = "SMTP {reply.code}: {reply.text}"
+            throw e
+        }
+        return reply
+    }
+
+    private fn __command(line : string, prefix : int32) var -> struct __Reply {
+        self.__send_line(line)
+        return self.__expect(prefix)
+    }
+
+    // --- session steps -----------------------------------------------
+
+    /#
+    Sends `EHLO` and records the advertised capabilities (`HELO` fallback on a
+    5xx). Called automatically by `connect`.
+    @param domain  The client's own domain / identity.
+    @throws SmtpException  If the greeting is rejected.
+    #/
+    fn ehlo(domain : string) var {
+        self.__send_line("EHLO " + domain)
+        var reply : struct __Reply = self.__read_reply()
+        if reply.code / 100 == 2 {
+            self._caps = reply.text.lower()
+            return
+        }
+        // Legacy server: fall back to HELO.
+        var helo : struct __Reply = self.__command("HELO " + domain, 2)
+        self._caps = ""
+    }
+
+    /# Whether the server advertised `capability` in its EHLO reply. @param capability The token (e.g. `"starttls"`). @returns `true` if present. #/
+    fn supports(capability : string) -> bool {
+        return __index_of(self._caps, capability.lower(), 0) >= 0
+    }
+
+    /#
+    Upgrades the connection in-band with `STARTTLS`, then re-issues `EHLO`.
+    @param context  The TLS context (`net.tls.TlsContext.client()` verifies).
+    @param domain   The client identity for the second `EHLO`.
+    @throws SmtpException  If the server refuses `STARTTLS` or the raw socket is gone.
+    #/
+    fn starttls(context : net.tls.TlsContext, domain : string) var {
+        if self._raw.len() == 0 {
+            throw SmtpException()
+        }
+        var ok : struct __Reply = self.__command("STARTTLS", 2)
+        var upgraded : net.tls.TlsSocket = net.tls.TlsSocket.wrap(self._raw[0], context, self._host)
+        upgraded.handshake()
+        self._conn = __TlsConn(upgraded)
+        self._raw = []
+        self._secure = true
+        self._rbuf = ""
+        self.ehlo(domain)
+    }
+
+    /#
+    Authenticates with `AUTH PLAIN` if advertised, else `AUTH LOGIN`. The user name
+    and the password are sent as UTF-8 (RFC 4616), in base64.
+    @param username  The account name.
+    @param password  The account password.
+    @throws SmtpException  If authentication is rejected or unavailable.
+    #/
+    fn login(username : string, password : string) var {
+        if __auth_offers(self._caps, "plain") or (not __auth_offers(self._caps, "login")) {
+            var token : string = __b64_of_utf8("\0" + username + "\0" + password)
+            var _r : struct __Reply = self.__command("AUTH PLAIN " + token, 2)
+            return
+        }
+        var _s1 : struct __Reply = self.__command("AUTH LOGIN", 3)
+        var _s2 : struct __Reply = self.__command(__b64_of_utf8(username), 3)
+        var _s3 : struct __Reply = self.__command(__b64_of_utf8(password), 2)
+    }
+
+    /#
+    Authenticates with an OAuth access token: `AUTH OAUTHBEARER` (RFC 7628) when the server
+    offers it, else `AUTH XOAUTH2`. The token is sent in base64, as the mechanism writes it.
+    @param username      The account name.
+    @param access_token  The OAuth access token (`net.oauth`).
+    @throws SmtpException  If the server offers neither mechanism, or refuses the token
+                           (its code and text).
+    @since 1.0
+    #/
+    fn login_oauth(username : string, access_token : string) var {
+        var sep : array<uint8> = [1]
+        var payload : array<uint8> = []
+        var mechanism : string = ""
+        if __auth_offers(self._caps, "oauthbearer") {
+            // gs2 header: the user name with `,` and `=` written `=2C` and `=3D`
+            var named : string = username.replace("=", "=3D").replace(",", "=2C")
+            mechanism = "OAUTHBEARER"
+            payload = ("n,a=" + named + ",").encode_utf8() + sep + ("auth=Bearer " + access_token).encode_utf8() + sep + sep
+        } else if __auth_offers(self._caps, "xoauth2") {
+            mechanism = "XOAUTH2"
+            payload = ("user=" + username).encode_utf8() + sep + ("auth=Bearer " + access_token).encode_utf8() + sep + sep
+        } else {
+            var e : SmtpException = SmtpException()
+            e.message = "the server offers neither OAUTHBEARER nor XOAUTH2"
+            throw e
+        }
+        self.__send_line("AUTH " + mechanism + " " + __base64(payload))
+        var reply : struct __Reply = self.__read_reply()
+        if reply.code == 334 {
+            // a refusal's details (RFC 7628 3.2.2): the client answers, the server then fails
+            self.__send_line("")
+            reply = self.__read_reply()
+        }
+        if reply.code / 100 != 2 {
+            var refused : SmtpException = SmtpException()
+            refused.__set_code(reply.code)
+            refused.message = "SMTP {reply.code}: {reply.text}"
+            throw refused
+        }
+    }
+
+    /#
+    Runs one `MAIL FROM` / `RCPT TO`* / `DATA` transaction with a
+    already-rendered message.
+    @param sender      The envelope sender (bare `user@host`).
+    @param recipients  The envelope recipients (bare `user@host`).
+    @param message     The RFC 5322 message bytes (from `net.mail.Mail.render()`).
+    @throws SmtpException  If any step is rejected.
+    #/
+    fn send(sender : string, recipients : array<string>, message : array<uint8>) var {
+        var _f : struct __Reply = self.__command("MAIL FROM:<" + sender + ">", 2)
+        var i : int32 = 0
+        while i < recipients.len() {
+            var _r : struct __Reply = self.__command("RCPT TO:<" + recipients[i] + ">", 2)
+            i = i + 1
+        }
+        var _d : struct __Reply = self.__command("DATA", 3)
+        self.__send_data(message)
+        var _end : struct __Reply = self.__expect(2)
+    }
+
+    // Writes the message body with dot-stuffing, then the "." terminator.
+    private fn __send_data(message : array<uint8>) var {
+        var body : string = __latin1(message)
+        var lines : array<string> = body.split("\n")
+        var i : int32 = 0
+        while i < lines.len() {
+            var line : string = lines[i]
+            if line.len() > 0 and cast<int32>(line[line.len() - 1]) == 13 {
+                line = line.substring(0, line.len() - 1)
+            }
+            if line.starts_with(".") {
+                line = "." + line
+            }
+            self.__send_line(line)
+            i = i + 1
+        }
+        self.__send_line(".")
+    }
+
+    /#
+    Submits a `net.mail.Mail`: envelope sender / recipients are taken from the
+    message, the body from `render()`.
+    @param mail  The message to send.
+    @throws SmtpException  If submission fails.
+    @throws net.mail.MailException  If the message has no sender / recipient.
+    #/
+    fn send_mail(mail : net.mail.Mail) var {
+        self.send(mail.sender_email(), mail.recipients(), mail.render())
+    }
+
+    /# Whether the session is running over TLS. @returns `true` after implicit TLS or a successful `STARTTLS`. #/
+    fn is_secure() -> bool {
+        return self._secure
+    }
+
+    /# Sends `QUIT` and closes the connection (errors on close are ignored). #/
+    fn quit() var {
+        try {
+            self.__send_line("QUIT")
+            var _r : struct __Reply = self.__read_reply()
+        } catch (e : root.Exception) {
+        }
+        self._conn.close()
+    }
+
+    // --- construction --------------------------------------------------
+
+    /#
+    Opens a session: connects, reads the greeting, and issues `EHLO` (plus
+    `STARTTLS` + a second `EHLO` for `SmtpSecurity.STARTTLS`).
+    @param host      The mail server hostname.
+    @param port      The port (25 / 587 / 465).
+    @param security  `NONE`, `STARTTLS` or `TLS`.
+    @param context   The TLS context for `STARTTLS` / `TLS` (ignored for `NONE`).
+    @param domain    The client's `EHLO` identity (default `"localhost"`).
+    @returns  The connected client.
+    @throws SmtpException  On any connection or greeting failure.
+    @since 1.0
+    #/
+    static fn connect(host : string, port : uint16, security : enum SmtpSecurity,
+                      context : net.tls.TlsContext, domain : string = "localhost") -> SmtpClient {
+        var client : SmtpClient = SmtpClient.__dial(host, port, security, context)
+        var _greeting : struct __Reply = client.__expect(2)
+        client.ehlo(domain)
+        if security == enum SmtpSecurity.STARTTLS {
+            client.starttls(context, domain)
+        }
+        return client
+    }
+
+    private static fn __dial(host : string, port : uint16, security : enum SmtpSecurity,
+                             context : net.tls.TlsContext) -> SmtpClient {
+        if security == enum SmtpSecurity.TLS {
+            var tls : net.tls.TlsSocket = net.tls.TlsSocket.connect(host, port, context)
+            var c : SmtpClient = SmtpClient(__TlsConn(tls), host)
+            c._secure = true
+            return c
+        }
+        var sock : net.socket.Socket = __open_socket(host, port)
+        var client : SmtpClient = SmtpClient(__PlainConn(sock), host)
+        client._raw = [sock]
+        return client
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One-shot convenience
+// ---------------------------------------------------------------------------
+
+/#
+Connects, authenticates (if `username` is non-empty), submits `mail`, and
+quits — the whole exchange in one call.
+@param host      The mail server hostname.
+@param port      The port (25 / 587 / 465).
+@param security  `NONE`, `STARTTLS` or `TLS`.
+@param username  The auth account (`""` to skip `AUTH`).
+@param password  The auth password.
+@param mail      The message to send.
+@throws SmtpException  On any failure.
+@since 1.0
+#/
+export fn submit(host : string, port : uint16, security : enum SmtpSecurity,
+                 username : string, password : string, mail : net.mail.Mail) {
+    var context : net.tls.TlsContext = net.tls.TlsContext.client()
+    var client : SmtpClient = SmtpClient.connect(host, port, security, context)
+    if username.len() > 0 {
+        client.login(username, password)
+    }
+    client.send_mail(mail)
+    client.quit()
+}
+
+/#
+Sends `mail` like `submit`, authenticating with an OAuth access token
+(`SmtpClient.login_oauth`): OAUTHBEARER, else XOAUTH2.
+@param host          The mail server hostname.
+@param port          The port (25 / 587 / 465).
+@param security      `NONE`, `STARTTLS` or `TLS`.
+@param username      The account name.
+@param access_token  The OAuth access token.
+@param mail          The message to send.
+@throws SmtpException  On any failure, a refused token included.
+@since 1.0
+#/
+export fn submit_oauth(host : string, port : uint16, security : enum SmtpSecurity,
+                       username : string, access_token : string, mail : net.mail.Mail) {
+    var context : net.tls.TlsContext = net.tls.TlsContext.client()
+    var client : SmtpClient = SmtpClient.connect(host, port, security, context)
+    client.login_oauth(username, access_token)
+    client.send_mail(mail)
+    client.quit()
+}

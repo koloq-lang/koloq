@@ -1,0 +1,475 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Regular expressions: pattern compilation and matching — `is_match`/`find`/
+`find_all`/`find_iter`, substitution (`replace`/`replace_all`), splitting
+(`split`), and numbered/named capture groups. Explicit import: `import regex`.
+
+**Pattern string literals and `{n}`/`{n,m}` quantifiers**: Koloq double-quoted
+strings treat `{...}` as interpolation (see doc/lang/guide/22-formatted-
+strings.md) — a literal brace needed in a pattern (e.g. `\d{4}` to match
+exactly 4 digits) must be doubled: `"\\d{{4}}"`, not `"\\d{4}"` (the latter
+compiles and runs, but silently drops the braces, producing `\d4`, an
+entirely different — and likely invalid or wrong — pattern; not specific to
+this module, but easy to trip over here since curly-brace quantifiers are
+common in regex).
+
+Design choices, and the reason for each (the guide chapter
+doc/lang/guide/59-regex.md shows the module in use):
+- **Engine**: PCRE2, a backtracking engine (Perl-compatible syntax, named
+  groups written `(?P<name>...)`). Patterns MAY use backreferences (`\1` inside the
+  pattern itself) and lookaround, but a pathological pattern can
+  backtrack exponentially — there is no linear-time guarantee: do not
+  match an untrusted pattern against untrusted input without a bound.
+  PCRE2 also compiles a few constructs many other engines reject
+  (backtracking-control verbs such as `(*ACCEPT)`, conditional groups
+  such as `(?(1)a|b)`); portable patterns avoid them.
+- **Positions are code points**: `start()`/`end()` and `group_start()`/
+  `group_end()` of a `Match` count characters of the string, never UTF-8
+  bytes, so they feed `substring` directly.
+- **Named-group syntax**: `(?P<name>...)`. A replacement
+  template refers to groups by backslash: `\1`/`\g<1>` for a numbered group,
+  `\g<name>` for a named one, `\\` for a literal backslash.
+- **`split`** keeps what the groups capture: when the pattern has capture
+  groups, the captured text is interleaved between the pieces (a group
+  that did not take part in the match gives `""`).
+- **Errors**: a syntactically invalid pattern makes `compile` (and
+  `Regex.compile`) throw `RegexException`.
+- **Handle lifecycle**: a compiled `Regex` holds a handle into the VM's
+  table of compiled patterns, which has no finalizer and never shrinks.
+  Compiling the same pattern with the same flags again returns the
+  handle it already has, so the table grows with the number of DISTINCT
+  patterns a program compiles, not with the number of compiles: even a
+  constant pattern compiled inside a loop takes a single entry. Compile
+  once and reuse all the same. A compiled pattern is immutable and
+  may be shared by every actor.
+- `RegexFlags.UNICODE` is accepted but a no-op: `\d`, `\w` and `\b` are
+  Unicode-aware for every pattern (`\d` matches U+0660, Arabic-Indic
+  zero, as well as `0`).
+- **`flags` is typed `int32`, not `RegexFlags`**: several flags combine
+  with a bitwise `|` on their `int32` values, and the result is passed
+  as one `int32`. `compile`/`Regex.compile` default `flags`
+  to `0` (== `RegexFlags.NONE`), so a call with no flags passes none.
+  Combining flags:
+  ```koloq
+  var flags : int32 = cast<int32>(enum regex.RegexFlags.IGNORE_CASE) | cast<int32>(enum regex.RegexFlags.MULTILINE)
+  var re : regex.Regex = regex.compile(pattern, flags)
+  ```
+  A single flag needs no combination at all: `regex.compile(pattern, cast<int32>(enum regex.RegexFlags.IGNORE_CASE))`.
+@since 1.0
+#/
+module regex
+
+import root
+import stdext
+import iter
+
+#require(library="base.kqs")
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported), implemented by the VM in
+// vm/src/native/regex_natives.c. Natives never throw: they return a
+// sentinel (-1 / "" / false) on failure; the Koloq wrappers below turn that
+// into RegexException, exactly like fs.remove/io.file.open.
+// ---------------------------------------------------------------------------
+
+#native(function="regex_compile", id=0x1301)
+fn __regex_compile(pattern : string, flags : int32) -> int64
+
+#native(function="regex_match", id=0x1302)
+fn __regex_match(handle : int64, text : string) -> bool
+
+#native(function="regex_find", id=0x1303)
+fn __regex_find(handle : int64, text : string, pos : int32) -> string
+
+#native(function="regex_replace", id=0x1304)
+fn __regex_replace(handle : int64, text : string, repl : string, count : int32) -> string
+
+#native(function="regex_split", id=0x1305)
+fn __regex_split(handle : int64, text : string) -> array<string>
+
+#native(function="regex_group_count", id=0x1307)
+fn __regex_group_count(handle : int64) -> int32
+
+#native(function="regex_group_index", id=0x1308)
+fn __regex_group_index(handle : int64, name : string) -> int32
+
+// Originally worked around convert.kq's `string.parse_int32()` extension
+// failing to resolve ("Unable to resolve extension method: parse_int32")
+// on the result of an indexed access (self.parts[idx].parse_int32(), in
+// __bound() below) - fixed now. Kept as a direct native binding anyway: no
+// reason to touch already-shipped, tested code just because the bug it
+// worked around is gone.
+#native(function="__parse_int", id=0x0602)
+fn __parse_int_raw(s : string, radix : int32) -> int64
+
+// ---------------------------------------------------------------------------
+// Public types.
+// ---------------------------------------------------------------------------
+
+/#
+Flags modifying how a pattern is interpreted at compile time (values are
+powers of 2). `compile`/`Regex.compile` take flags as a plain `int32`
+bitmask, not `RegexFlags` directly — cast each member to `int32` and combine
+with `|` (see the module header for the exact pattern; combining more than
+one flag needs an intermediate local per operand, not a single expression).
+@since 1.0
+#/
+export enum RegexFlags {
+    /# No flags. #/
+    NONE = 0x00,
+    /# Case-insensitive matching. #/
+    IGNORE_CASE = 0x01,
+    /# `^`/`$` anchor at every line, not just the text's bounds. #/
+    MULTILINE = 0x02,
+    /# `.` also matches the newline `\n`. #/
+    DOTALL = 0x04,
+    /# Ignore unescaped whitespace in the pattern ("verbose"/`x` mode). #/
+    IGNORE_WS = 0x08,
+    /# Unicode-aware classes/case folding. No-op here — see the module header. #/
+    UNICODE = 0x10
+}
+
+/#
+Regex error: an invalid pattern at compile time, or access to a nonexistent or
+unmatched capture group. A failed match is NOT an error — test it via
+`Regex.is_match` or `Match.found()`.
+@since 1.0
+#/
+export class RegexException extends root.Exception {
+    /# Builds the regex exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Result of a match: matched text, position, and capture groups (numbered and
+named). Group `0` is the whole match.
+@since 1.0
+#/
+export class Match {
+    private var source : string
+    // Decimal-int tokens from REGEX_FIND's "start,end,g1start,g1end,..."
+    // encoding, split but NOT eagerly parsed — parsed lazily by __bound(),
+    // one int32 at a time, per element accessed. EMPTY when there is no
+    // match (found() derives from this, no separate bool field needed: a
+    // real match always has at least 2 tokens, group 0's own start/end).
+    private var parts : array<string>
+    // The owning Regex's native handle, needed to resolve a named group to
+    // its numbered index (regex_group_index) — see has_group_name/group_name.
+    private var handle : int64
+
+    fn init(source : string, parts : array<string>, handle : int64) {
+        self.source = source
+        self.parts = parts
+        self.handle = handle
+    }
+
+    /#
+    Whether a match was found.
+    @returns  `true` if this `Match` represents a real match.
+    #/
+    fn found() -> bool {
+        return self.parts.len() > 0
+    }
+
+    /#
+    Text of the whole match (group 0).
+    @returns  The matched text (empty string if `found()` is `false`).
+    #/
+    fn text() -> string {
+        if not self.found() {
+            return ""
+        }
+        return self.source.substring(self.__bound(0), self.__bound(1))
+    }
+
+    /#
+    Start index (string units) of the match in the source text.
+    @returns  The start index (group 0), or `-1` if not found.
+    #/
+    fn start() -> int32 {
+        return self.__bound(0)
+    }
+
+    /#
+    End (exclusive) index of the match in the source text.
+    @returns  The end index (group 0), or `-1` if not found.
+    #/
+    fn end() -> int32 {
+        return self.__bound(1)
+    }
+
+    /#
+    Whether a numbered group matched.
+    @param i  The group number (`0` = whole match).
+    @returns  `true` if the group exists AND participated in the match.
+    #/
+    fn has_group(i : int32) -> bool {
+        if i < 0 {
+            return false
+        }
+        var idx : int32 = i * 2
+        if idx + 1 >= self.parts.len() {
+            return false
+        }
+        return self.__bound(idx) >= 0
+    }
+
+    /#
+    Text captured by a numbered group.
+    @param i  The group number (`0` = whole match).
+    @returns  The captured text.
+    @throws RegexException  If the group doesn't exist or didn't participate
+                            (test `has_group(i)` first).
+    #/
+    fn group(i : int32) -> string {
+        if not self.has_group(i) {
+            throw RegexException()
+        }
+        return self.source.substring(self.__bound(i * 2), self.__bound(i * 2 + 1))
+    }
+
+    /#
+    Whether a named group matched.
+    @param name  The group's name.
+    @returns     `true` if the named group exists AND participated in the match.
+    #/
+    fn has_group_name(name : string) -> bool {
+        var idx : int32 = __regex_group_index(self.handle, name)
+        if idx < 0 {
+            return false
+        }
+        return self.has_group(idx)
+    }
+
+    /#
+    Text captured by a named group.
+    @param name  The group's name (declared with `(?P<name>...)`).
+    @returns     The captured text.
+    @throws RegexException  If the named group doesn't exist or didn't participate.
+    #/
+    fn group_name(name : string) -> string {
+        var idx : int32 = __regex_group_index(self.handle, name)
+        if idx < 0 {
+            throw RegexException()
+        }
+        return self.group(idx)
+    }
+
+    /#
+    Start index of a numbered group in the source text.
+    @param i  The group number.
+    @returns  The start index, or `-1` if the group didn't participate.
+    #/
+    fn group_start(i : int32) -> int32 {
+        if i < 0 {
+            return -1
+        }
+        return self.__bound(i * 2)
+    }
+
+    /#
+    End (exclusive) index of a numbered group in the source text.
+    @param i  The group number.
+    @returns  The end index, or `-1` if the group didn't participate.
+    #/
+    fn group_end(i : int32) -> int32 {
+        if i < 0 {
+            return -1
+        }
+        return self.__bound(i * 2 + 1)
+    }
+
+    // Lazily parses one decimal-int token from `parts` (see the field's own
+    // comment above) - shared by every accessor above.
+    private fn __bound(idx : int32) -> int32 {
+        if idx < 0 or idx >= self.parts.len() {
+            return -1
+        }
+        return cast<int32>(__parse_int_raw(self.parts[idx], 10))
+    }
+}
+
+/#
+A **compiled**, reusable regular expression pattern. Obtained via `compile(...)`
+or `Regex.compile(...)`. All methods operate on a target text.
+@since 1.0
+#/
+export class Regex {
+    // The pattern and its flags: what a copy compiles again.
+    private val pattern : string
+    private val flags : int32
+    // OPAQUE handle into this process's table of compiled patterns: `transient`, compiled
+    // again from the pattern for each copy (`clone`, a message to an actor, `deserialize`).
+    private transient val handle : int64 = __regex_compile(self.pattern, self.flags)
+
+    fn init(pattern : string, flags : int32) {
+        self.pattern = pattern
+        self.flags = flags
+    }
+
+    /#
+    Compiles a pattern (equivalent to the free function `compile`).
+    @param pattern  The pattern (PCRE2 syntax — see the module header).
+    @param flags    Compilation flags: one or more `RegexFlags` members
+                     combined with `|` (e.g.
+                     `RegexFlags.IGNORE_CASE | RegexFlags.MULTILINE`), or `0`
+                     (== `RegexFlags.NONE`) for none.
+    @returns        The compiled pattern.
+    @throws RegexException  If the pattern is syntactically invalid.
+    #/
+    static fn compile(pattern : string, flags : int32 = 0) -> Regex {
+        var r : Regex = Regex(pattern, flags)
+        if r.handle < 0 {
+            throw RegexException()
+        }
+        return r
+    }
+
+    /#
+    Whether the pattern matches any part of the text.
+    @param text  The target text.
+    @returns     `true` if at least one match exists.
+    #/
+    fn is_match(text : string) -> bool {
+        return __regex_match(self.handle, text)
+    }
+
+    /#
+    First match in the text.
+    @param text  The target text.
+    @returns     A `Match`; if there is no match, an EMPTY `Match` whose
+                 `found()` is `false` (never an exception).
+    #/
+    fn find(text : string) -> Match {
+        return self.__find_from(text, 0)
+    }
+
+    /#
+    LAZY iterator of non-overlapping matches (for large texts).
+    @param text  The target text.
+    @returns     An iterator of `Match` (needs `import iter` to chain).
+    #/
+    fn find_iter(text : string) -> iterator<Match> {
+        var pos : int32 = 0
+        var text_len : int32 = text.len()
+        while pos <= text_len {
+            var m : Match = self.__find_from(text, pos)
+            if not m.found() {
+                return
+            }
+            yield m
+            if m.end() > pos {
+                pos = m.end()
+            } else {
+                pos = pos + 1
+            }
+        }
+        return
+    }
+
+    /#
+    All non-overlapping matches, left to right (materialized).
+    @param text  The target text.
+    @returns     The array of matches (empty if none).
+    #/
+    fn find_all(text : string) -> array<Match> {
+        var out : array<Match> = []
+        var m : Match
+        for m in self.find_iter(text) {
+            out.append(m)
+        }
+        return out
+    }
+
+    /#
+    Replaces the FIRST match with the template.
+    @param text  The target text.
+    @param repl  The replacement template (group references:
+                 numbered `\1`, named `\g<name>`; `\\` for a literal
+                 backslash). A reference to an unmatched group yields an
+                 EMPTY string.
+    @returns     The resulting text (unchanged if there is no match).
+    #/
+    fn replace(text : string, repl : string) -> string {
+        return __regex_replace(self.handle, text, repl, 1)
+    }
+
+    /#
+    Replaces ALL non-overlapping matches with the template (as `replace`).
+    @param text  The target text.
+    @param repl  The replacement template.
+    @returns     The resulting text (unchanged if there is no match).
+    #/
+    fn replace_all(text : string, repl : string) -> string {
+        return __regex_replace(self.handle, text, repl, 0)
+    }
+
+    /#
+    Replaces ALL non-overlapping matches, each computed by calling `f` with
+    the `Match` (unlike `replace_all`, the replacement is not a fixed
+    template - it can depend on what was matched).
+    @param text  The target text.
+    @param f     Called once per match; its result replaces that match.
+    @returns     The resulting text (unchanged if there is no match).
+    #/
+    fn replace_all_fn(text : string, f : fn(Match) -> string) -> string {
+        // The pieces joined once (adding each to the text built so far copied it at
+        // every match: quadratic in the number of matches).
+        var out : array<string> = []
+        var last : int32 = 0
+        var m : Match
+        for m in self.find_iter(text) {
+            out.append(text.substring(last, m.start()))
+            out.append(f(m))
+            last = m.end()
+        }
+        out.append(text.substring(last, text.len()))
+        return out.join("")
+    }
+
+    /#
+    Splits the text at the pattern's matches.
+    @param text  The target text.
+    @returns     The segments between matches (the whole text as a single
+                 element if there is no match).
+    #/
+    fn split(text : string) -> array<string> {
+        return __regex_split(self.handle, text)
+    }
+
+    /#
+    Number of capture groups declared by the pattern (excludes group 0).
+    @returns  The group count.
+    #/
+    fn group_count() -> int32 {
+        return __regex_group_count(self.handle)
+    }
+
+    // Shared by find()/find_iter() (and, through find_iter(), by find_all()/
+    // replace_all_fn()): runs the underlying native search once and wraps the
+    // result into a Match.
+    private fn __find_from(text : string, pos : int32) -> Match {
+        var bounds_str : string = __regex_find(self.handle, text, pos)
+        var parts : array<string> = []
+        if bounds_str != "" {
+            parts = bounds_str.split(",")
+        }
+        return Match(text, parts, self.handle)
+    }
+}
+
+/#
+Compiles a pattern into a reusable `Regex`.
+@param pattern  The pattern (PCRE2 syntax — see the module header).
+@param flags    Compilation flags: one or more `RegexFlags` members combined
+                 with `|` (e.g. `RegexFlags.IGNORE_CASE | RegexFlags.MULTILINE`),
+                 or `0` (== `RegexFlags.NONE`) for none.
+@returns        The compiled pattern.
+@throws RegexException  If the pattern is syntactically invalid.
+#/
+export fn compile(pattern : string, flags : int32 = 0) -> Regex {
+    return Regex.compile(pattern, flags)
+}

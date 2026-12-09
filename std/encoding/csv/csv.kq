@@ -1,0 +1,528 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/*
+===================================================================
+encoding.csv module
+
+CSV reading/writing per RFC 4180, plus a configurable Dialect.
+
+Usage:
+    import encoding.csv
+    var d : encoding.csv.Dialect = encoding.csv.default_dialect()
+    d.has_header = true
+    var r : encoding.csv.Reader = encoding.csv.Reader.open(file, d)
+    for rec in r.records() { ... }
+
+Dependencies:
+    - io.stream   (Reader/Writer abstractions)
+    - iter        (iterator contract)
+    - root      (Exception hierarchy)
+
+===================================================================
+*/
+
+module encoding.csv
+
+import root
+import stdext
+import io.stream
+import iter
+
+/#
+Exception raised for CSV parsing/formatting errors.
+#/
+export class CsvException extends root.Exception {
+    fn init() { super.init() }
+}
+
+/#
+CSV format parameters. Use `default_dialect()` for the RFC 4180 defaults.
+#/
+export struct Dialect {
+    delimiter : string,
+    quote : string,
+    has_header : bool,
+    trim : bool
+}
+
+/#
+Return the default CSV dialect (comma delimiter, double quote, no header, no trim).
+@returns  The default Dialect.
+#/
+export fn default_dialect() -> struct Dialect {
+    var d : struct Dialect
+    d.delimiter = ","
+    d.quote = "\""
+    d.has_header = false
+    d.trim = false
+    return d
+}
+
+// ------------------------------------------------------------------
+// Internal helpers
+// ------------------------------------------------------------------
+
+fn __make_error(line : int32, msg : string) -> CsvException {
+    var e : CsvException = CsvException()
+    e.message = "CSV error at line " + cast<string>(line) + ": " + msg
+    return e
+}
+
+fn __is_space(c : string) -> bool {
+    return c == " " or c == "\t"
+}
+
+fn __trim_field(s : string) -> string {
+    var start : int32 = 0
+    var end : int32 = s.len()
+    while start < end and __is_space(s[start:start + 1]) {
+        start = start + 1
+    }
+    while end > start and __is_space(s[end - 1:end]) {
+    end = end - 1
+    }
+    return s[start:end]
+}
+
+// ------------------------------------------------------------------
+// In-memory stream adapters for one-shot parse/format
+// ------------------------------------------------------------------
+
+class _StringReader extends io.stream.ReaderBase {
+    var data : string
+    var consumed : bool
+
+    fn init(d : string) var {
+        super.init()
+        self.data = d
+        self.consumed = false
+    }
+
+    override fn read(max : int32) var -> string {
+        if self.consumed {
+            return ""
+        }
+        self.consumed = true
+        return self.data
+    }
+}
+
+// The records written, joined once by `text()` (adding each to the text written so
+// far copied it at every record: quadratic in the size of the output).
+class _StringWriter extends io.stream.WriterBase {
+    var parts : array<string>
+
+    fn init() var {
+        super.init()
+        self.parts = []
+    }
+
+    override fn write(data : string) var -> int32 {
+        self.parts.append(data)
+        return data.len()
+    }
+
+    fn text() -> string {
+        return self.parts.join("")
+    }
+}
+
+// ------------------------------------------------------------------
+// Record (named access)
+// ------------------------------------------------------------------
+
+export class Record {
+    var _fields : array<string>
+    var _headers : array<string>
+
+    /#
+    Create a Record bound to a header row.
+    @param fields   The raw field values.
+    @param headers  The column names, parallel to `fields`.
+    #/
+    fn init() var {
+        self._fields = []
+        self._headers = []
+    }
+
+    fn bind(fields : array<string>, headers : array<string>) var {
+        self._fields = fields
+        self._headers = headers
+    }
+
+    /#
+    Get the value of a named column.
+    @param column  The column name.
+    @returns       The corresponding field value.
+    @throws CsvException If the column is not present.
+    #/
+    fn get(column : string) -> string {
+        var i : int32 = 0
+        while i < self._headers.len() {
+            if self._headers[i] == column {
+                return self._fields[i]
+            }
+            i = i + 1
+        }
+        throw __make_error(0, "Column not found: " + column)
+    }
+
+    /#
+    Check whether a named column exists in the record.
+    @param column  The column name.
+    @returns       True if the column exists.
+    #/
+    fn has_column(column : string) -> bool {
+        var i : int32 = 0
+        while i < self._headers.len() {
+            if self._headers[i] == column {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /#
+    Return the raw field values.
+    @returns  The field array (same length as headers).
+    #/
+    fn fields() -> array<string> {
+        return self._fields
+    }
+}
+
+// ------------------------------------------------------------------
+// Reader
+// ------------------------------------------------------------------
+
+export class Reader {
+    var src : io.stream.Reader
+    var dialect : struct Dialect
+    var text : string
+    var pos : int32
+    var line_no : int32
+    var headers : array<string>
+    var header_read : bool
+
+    fn init() var {
+        self.text = ""
+        self.pos = 0
+        self.line_no = 1
+        self.headers = []
+        self.header_read = false
+    }
+
+    /#
+    Open a Reader over an input stream.
+    @param input    The source stream.
+    @param dialect  The CSV dialect.
+    @returns        A configured Reader.
+    #/
+    static fn open(input : io.stream.Reader, dialect : struct Dialect) -> Reader {
+        var r : Reader = Reader()
+        r.src = input
+        r.dialect = dialect
+        r.text = input.read_all()
+        return r
+    }
+
+    fn __is_at_end() -> bool {
+        return self.pos >= self.text.len()
+    }
+
+    fn __read_quoted() var -> string {
+        var quote : string = self.dialect.quote
+        var result : string = ""
+        self.pos = self.pos + 1
+        var closed : bool = false
+
+        while self.pos < self.text.len() and not closed {
+            var c : string = self.text[self.pos:self.pos + 1]
+            if c == quote {
+                self.pos = self.pos + 1
+                if self.pos < self.text.len() and self.text[self.pos:self.pos + 1] == quote {
+                    result = result + quote
+                    self.pos = self.pos + 1
+                } else {
+                    closed = true
+                }
+            } else {
+                if c == "\n" {
+                    self.line_no = self.line_no + 1
+                }
+                result = result + c
+                self.pos = self.pos + 1
+            }
+        }
+
+        if not closed {
+            throw __make_error(self.line_no, "Unclosed quoted CSV field")
+        }
+        return result
+    }
+
+    fn __read_unquoted() var -> string {
+        var delim : string = self.dialect.delimiter
+        var start : int32 = self.pos
+        while self.pos < self.text.len() {
+            var c : string = self.text[self.pos:self.pos + 1]
+            if c == delim or c == "\n" or c == "\r" {
+                break
+            }
+            self.pos = self.pos + 1
+        }
+        var field : string = self.text[start:self.pos]
+        if self.dialect.trim {
+            field = __trim_field(field)
+        }
+        return field
+    }
+
+    fn __read_field() var -> string {
+        if self.dialect.trim {
+            while self.pos < self.text.len() and __is_space(self.text[self.pos:self.pos + 1]) {
+                self.pos = self.pos + 1
+            }
+        }
+        if self.__is_at_end() {
+            return ""
+        }
+        var quote : string = self.dialect.quote
+        if self.text[self.pos:self.pos + 1] == quote {
+            return self.__read_quoted()
+        }
+        return self.__read_unquoted()
+    }
+
+    fn __read_record() var -> array<string> {
+        var fields : array<string> = []
+        var done : bool = false
+        while not done {
+            var field : string = self.__read_field()
+            fields.append(field)
+
+            if self.__is_at_end() {
+                done = true
+            } else {
+                var c : string = self.text[self.pos:self.pos + 1]
+                if c == self.dialect.delimiter {
+                    self.pos = self.pos + 1
+                } else if c == "\n" {
+                    self.pos = self.pos + 1
+                    self.line_no = self.line_no + 1
+                    done = true
+                } else if c == "\r" {
+                    self.pos = self.pos + 1
+                    if self.pos < self.text.len() and self.text[self.pos:self.pos + 1] == "\n" {
+                        self.pos = self.pos + 1
+                    }
+                    self.line_no = self.line_no + 1
+                    done = true
+                } else {
+                    // Should not happen; treat as end of record.
+                    done = true
+                }
+            }
+        }
+        return fields
+    }
+
+    /#
+    Read the next raw record.
+    @returns  An array of field values.
+    @throws OutOfBoundException If EOF is reached.
+    #/
+    fn read() var -> array<string> {
+        if self.__is_at_end() {
+            throw root.OutOfBoundException()
+        }
+        return self.__read_record()
+    }
+
+    /#
+    Lazy iterator over raw records.
+    @returns  An iterator yielding each record as `array<string,0>`.
+    #/
+    fn rows() var -> iterator<array<string>> {
+        while self.pos < self.text.len() {
+            yield self.read()
+        }
+        return
+    }
+
+    /#
+    Return the column headers.
+    @returns  The header row.
+    @throws CsvException If the dialect has no header.
+    #/
+
+    /#
+    Lazy iterator over named records.
+    @returns  An iterator yielding `Record` objects.
+    @throws CsvException If the dialect has no header.
+    #/
+    fn records() var -> iterator<Record> {
+        if not self.dialect.has_header {
+            throw __make_error(self.line_no, "records() requires a header")
+        }
+        if not self.header_read {
+            if self.__is_at_end() {
+                return
+            }
+            self.headers = self.__read_record()
+            self.header_read = true
+        }
+        while self.pos < self.text.len() {
+            var fields : array<string> = self.__read_record()
+            var r : Record = Record()
+            r.bind(fields, self.headers)
+            yield r
+        }
+        return
+    }
+
+    fn columns() var -> array<string> {
+        if not self.dialect.has_header {
+            throw __make_error(self.line_no, "Dialect has no header")
+        }
+        if not self.header_read {
+            if self.__is_at_end() {
+                throw __make_error(self.line_no, "Missing header")
+            }
+            self.headers = self.__read_record()
+            self.header_read = true
+        }
+        return self.headers
+    }
+
+}
+
+// ------------------------------------------------------------------
+// Writer
+// ------------------------------------------------------------------
+
+export class Writer {
+    var dst : io.stream.Writer
+    var dialect : struct Dialect
+
+    fn init() var {
+    }
+
+    /#
+    Open a Writer over an output stream.
+    @param output   The destination stream.
+    @param dialect  The CSV dialect.
+    @returns        A configured Writer.
+    #/
+    static fn open(output : io.stream.Writer, dialect : struct Dialect) -> Writer {
+        var w : Writer = Writer()
+        w.dst = output
+        w.dialect = dialect
+        return w
+    }
+
+    fn __format_field(field : string) -> string {
+        var quote : string = self.dialect.quote
+        var delim : string = self.dialect.delimiter
+        var needs_quote : bool = false
+        var i : int32 = 0
+        while i < field.len() {
+            var c : string = field[i:i + 1]
+            if c == quote or c == delim or c == "\n" or c == "\r" {
+                needs_quote = true
+            }
+            i = i + 1
+        }
+        if not needs_quote {
+            return field
+        }
+
+        var out : string = quote
+        i = 0
+        while i < field.len() {
+            var c : string = field[i:i + 1]
+            if c == quote {
+                out = out + quote + quote
+            } else {
+                out = out + c
+            }
+            i = i + 1
+        }
+        out = out + quote
+        return out
+    }
+
+    /#
+    Write a single record.
+    @param fields  The field values for the record.
+    #/
+    fn write(fields : array<string>) var {
+        var line : string = ""
+        var i : int32 = 0
+        while i < fields.len() {
+            if i > 0 {
+                line = line + self.dialect.delimiter
+            }
+            line = line + self.__format_field(fields[i])
+            i = i + 1
+        }
+        line = line + "\n"
+        _ = self.dst.write(line)
+    }
+
+    /#
+    Flush the underlying output stream.
+    #/
+    fn flush() var {
+        self.dst.flush()
+    }
+}
+
+// ------------------------------------------------------------------
+// One-shot helpers
+// ------------------------------------------------------------------
+
+/#
+Parse a CSV string into an array of records.
+@param text     The CSV text.
+@param dialect  The CSV dialect.
+@returns        An array of records.
+#/
+export fn parse(text : string, dialect : struct Dialect) -> array<Record> {
+    var input : _StringReader = _StringReader(text)
+    var r : Reader = Reader.open(input, dialect)
+    var rows : array<Record> = []
+    var headers : array<string> = []
+    if dialect.has_header and not r.__is_at_end() {
+        headers = r.__read_record()
+        var header_rec : Record = Record()
+        header_rec.bind(headers, headers)
+        rows.append(header_rec)
+    }
+    while not r.__is_at_end() {
+        var row : array<string> = r.__read_record()
+        var rec : Record = Record()
+        rec.bind(row, headers)
+        rows.append(rec)
+    }
+    return rows
+}
+
+/#
+Format an array of records into a CSV string.
+@param rows     The records to format.
+@param dialect  The CSV dialect.
+@returns        The CSV text.
+#/
+export fn format(rows : array<Record>, dialect : struct Dialect) -> string {
+    var output : _StringWriter = _StringWriter()
+    var w : Writer = Writer.open(output, dialect)
+    var rec : Record
+    for rec in rows {
+        w.write(rec.fields())
+    }
+    w.flush()
+    return output.text()
+}
+

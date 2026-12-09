@@ -1,0 +1,305 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqdbg
+
+import process
+import io.stream
+import encoding.json
+import convert
+import text
+import time
+
+// ===========================================================================
+// DAP JSON/STDIO Transport
+// ===========================================================================
+
+class DapTransport {
+    var child : process.Child
+    var stdin_writer : io.stream.Writer
+    var stdout_reader : io.stream.Reader
+    var seq_counter : int32
+    var read_buffer : string
+    var is_running : bool
+    var pending_events : array<encoding.json.JsonValue>
+    var pending_responses : array<encoding.json.JsonValue>
+    var requests_in_flight : int32
+    // The adapter's stderr, drained as it comes (a full pipe would block the
+    // adapter): the last lines are kept, shown when it dies.
+    var stderr_reader : io.stream.Reader
+    var stderr_partial : string
+    var stderr_lines : array<string>
+    var exit_code : int32
+    var exited : bool
+
+    fn init(child : process.Child) var {
+        self.child = child
+        self.stdin_writer = child.stdin()
+        self.stdout_reader = child.stdout()
+        self.stderr_reader = child.stderr()
+        self.stderr_partial = ""
+        self.stderr_lines = []
+        self.exit_code = 0
+        self.exited = false
+        self.seq_counter = 1
+        self.read_buffer = ""
+        self.is_running = true
+        self.pending_events = []
+        self.pending_responses = []
+        self.requests_in_flight = 0
+    }
+
+    fn next_seq() var -> int32 {
+        var s : int32 = self.seq_counter
+        self.seq_counter = self.seq_counter + 1
+        return s
+    }
+
+    fn send_request(command : string, args : encoding.json.JsonValue) var -> int32 {
+        var seq : int32 = self.next_seq()
+        var msg : encoding.json.JsonValue = encoding.json.json_object()
+        msg.set("seq", encoding.json.json_int(seq))
+        msg.set("type", encoding.json.json_string("request"))
+        msg.set("command", encoding.json.json_string(command))
+        if args.is_object() {
+            msg.set("arguments", args)
+        }
+
+        var payload : string = encoding.json.stringify(msg)
+        // Content-Length counts BYTES (DAP): len() counts characters, which
+        // differs as soon as a path or an expression holds a non-ASCII one.
+        var header : string = "Content-Length: " + payload.byte_len().to_string() + "\r\n\r\n"
+        var full_packet : string = header + payload
+        _ = self.stdin_writer.write(full_packet)
+        self.requests_in_flight = self.requests_in_flight + 1
+        return seq
+    }
+
+    // The number of characters of `buf` (starting at character `start`)
+    // whose UTF-8 encoding is exactly `nbytes` bytes, or -1 when fewer bytes
+    // than that are buffered yet. byte_len() grows with the character count,
+    // so a binary search finds it.
+    fn chars_for_bytes(buf : string, start : int32, nbytes : int32) -> int32 {
+        var rest : string = buf.substring(start, buf.len())
+        if rest.byte_len() < nbytes {
+            return -1
+        }
+        if rest.byte_len() == rest.len() {
+            return nbytes
+        }
+        var lo : int32 = 0
+        var hi : int32 = rest.len()
+        if hi > nbytes {
+            hi = nbytes // a character is at least one byte
+        }
+        while lo < hi {
+            var mid : int32 = (lo + hi) / 2
+            if rest.substring(0, mid).byte_len() < nbytes {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    fn parse_buffer() var {
+        while true {
+            // A header sits at the start of the buffer and is short: search
+            // only there (find() works on int16 positions, and the buffer can
+            // hold a message far longer than that).
+            var head_len : int32 = self.read_buffer.len()
+            if head_len > 256 {
+                head_len = 256
+            }
+            var head : string = self.read_buffer.substring(0, head_len)
+            var sep : string = "\r\n\r\n"
+            var header_end : int32 = head.find(sep)
+            if header_end < 0 {
+                break
+            }
+
+            var header_part : string = head.substring(0, cast<int32>(header_end))
+            var content_length : int32 = 0
+            var cl_idx : int32 = header_part.lower().find("content-length:")
+            if cl_idx >= 0 {
+                var val_start : int32 = cast<int32>(cl_idx) + 15
+                var line_end : int32 = header_part.find("\r\n", val_start)
+                var num_str : string = ""
+                if line_end >= 0 {
+                    num_str = header_part.substring(val_start, cast<int32>(line_end)).trim()
+                } else {
+                    num_str = header_part.substring(val_start, header_part.len()).trim()
+                }
+                try {
+                    content_length = num_str.parse_int32()
+                } catch (e : convert.ConvertException) {
+                    content_length = 0
+                }
+            }
+
+            var body_start : int32 = cast<int32>(header_end) + 4
+            if content_length <= 0 {
+                // Malformed header, consume separator
+                self.read_buffer = self.read_buffer.substring(body_start, self.read_buffer.len())
+                break
+            }
+
+            // Content-Length is in bytes; the buffer is a string of characters.
+            var body_chars : int32 = self.chars_for_bytes(self.read_buffer, body_start, content_length)
+            if body_chars < 0 {
+                // Payload not yet completely received
+                break
+            }
+            var body_end : int32 = body_start + body_chars
+            var body_str : string = self.read_buffer.substring(body_start, body_end)
+            self.read_buffer = self.read_buffer.substring(body_end, self.read_buffer.len())
+
+            try {
+                var parsed : encoding.json.JsonValue = encoding.json.parse(body_str)
+                if parsed.is_object() and parsed.has("type") {
+                    var t : string = parsed["type"].as_string()
+                    if t == "response" {
+                        if self.requests_in_flight > 0 {
+                            self.requests_in_flight = self.requests_in_flight - 1
+                        }
+                        self.pending_responses.append(parsed)
+                    } else {
+                        self.pending_events.append(parsed)
+                    }
+                } else {
+                    self.pending_events.append(parsed)
+                }
+            } catch (e : encoding.json.JsonException) {
+                // Ignore parse error
+            }
+        }
+    }
+
+    // Reads what the adapter sent, waiting at most `wait_ms` for it: the
+    // read only happens once stdout_ready says it will not block, so the UI
+    // loop never hangs on a quiet adapter, and every event is seen as soon
+    // as it arrives -- a `stopped` sent long after its `continue` included.
+    // A read returning "" is then the end of the stream: the adapter is gone.
+    fn poll_incoming(wait_ms : int64 = 0) var {
+        if not self.is_running { return }
+        self.drain_stderr()
+
+        if not self.child.stdout_ready(time.Duration.from_millis(wait_ms)) {
+            if self.child.wait_timeout(time.Duration.from_millis(0)) {
+                self.mark_gone()
+            }
+            return
+        }
+        var chunk : string = self.stdout_reader.read(8192)
+        if chunk.len() > 0 {
+            self.read_buffer = self.read_buffer + chunk
+            self.parse_buffer()
+        } else {
+            self.mark_gone()
+        }
+    }
+
+    // The adapter closed its stdout or exited: no more messages.
+    fn mark_gone() var {
+        if not self.is_running { return }
+        self.is_running = false
+        self.requests_in_flight = 0
+        self.drain_stderr()
+        if self.stderr_partial.len() > 0 {
+            self.keep_stderr_line(self.stderr_partial)
+            self.stderr_partial = ""
+        }
+        try {
+            if self.child.wait_timeout(time.Duration.from_millis(500)) {
+                var st : process.ExitStatus = self.child.wait()
+                self.exit_code = st.code()
+            }
+        } catch (e : root.Exception) {}
+        self.exited = true
+    }
+
+    fn drain_stderr() var {
+        var reads : int32 = 0
+        while reads < 16 and self.child.stderr_ready(time.Duration.from_millis(0)) {
+            var chunk : string = self.stderr_reader.read(4096)
+            if chunk.len() == 0 { return }
+            var text : string = self.stderr_partial + chunk
+            var parts : array<string> = text.split("\n")
+            var i : int32 = 0
+            while i < parts.len() - 1 {
+                self.keep_stderr_line(parts[i])
+                i = i + 1
+            }
+            self.stderr_partial = parts[parts.len() - 1]
+            reads = reads + 1
+        }
+    }
+
+    fn keep_stderr_line(line : string) var {
+        self.stderr_lines.append(line)
+        if self.stderr_lines.len() > 50 {
+            self.stderr_lines.remove(0)
+        }
+    }
+
+    fn read_available_messages() var -> array<encoding.json.JsonValue> {
+        self.parse_buffer()
+        // Drain what is already there (a burst of events), without waiting.
+        var reads : int32 = 0
+        while self.is_running and reads < 64 and self.child.stdout_ready(time.Duration.from_millis(0)) {
+            self.poll_incoming(0)
+            reads = reads + 1
+        }
+        var result : array<encoding.json.JsonValue> = []
+        var i : int32 = 0
+        while i < self.pending_events.len() {
+            result.append(self.pending_events[i])
+            i = i + 1
+        }
+        self.pending_events.clear()
+        return result
+    }
+
+    fn wait_for_response(req_seq : int32, timeout_ms : int32 = 5000) var -> encoding.json.JsonValue {
+        var start : time.Instant = time.monotonic()
+        var dl : int64 = cast<int64>(timeout_ms)
+
+        while self.is_running {
+            self.parse_buffer()
+            var i : int32 = 0
+            while i < self.pending_responses.len() {
+                var msg : encoding.json.JsonValue = self.pending_responses[i]
+                if msg.is_object() and msg.has("request_seq") {
+                    var rs : int64 = msg["request_seq"].as_int()
+                    if rs == cast<int64>(req_seq) {
+                        self.pending_responses.remove(i)
+                        return msg
+                    }
+                }
+                i = i + 1
+            }
+
+            var elapsed_ms : int64 = start.elapsed().as_millis()
+            if elapsed_ms >= dl {
+                break
+            }
+            var wait_ms : int64 = dl - elapsed_ms
+            if wait_ms > 50 {
+                wait_ms = 50
+            }
+            self.poll_incoming(wait_ms)
+        }
+
+        return encoding.json.json_null()
+    }
+
+    fn stop() var {
+        self.is_running = false
+        self.requests_in_flight = 0
+        self.pending_events.clear()
+        self.pending_responses.clear()
+        try {
+            self.child.kill()
+        } catch (e : root.Exception) {}
+    }
+}

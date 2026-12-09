@@ -1,0 +1,403 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+`.kqo` section-block table and constant pool.
+
+A `.kqo` file is a short `ObjectFileHeader` (see `kqtc.format.headers`) followed by
+`nb_sections` generic, typed blocks — each an 8-byte `BlockHeader` (12 bytes when
+`sequence_id == 0xFF`) plus `size` payload bytes, packed back to back with no
+inter-block alignment.
+
+`read_object_blocks` walks that table and returns every block as raw bytes + its
+header. The **constant pool** block (type `0x04`) has a simple, fully-decoded format
+(`nb_entries : int32`, then `(type_id : uint32, value)` pairs), handled by
+`ConstantPool`. The metadata (`0x01`), relocation (`0x06`) and debug (`0x07`) blocks
+have large internal formats and are returned raw.
+
+@since 1.0
+#/
+module kqtc.format.sections
+
+import encoding.binary
+import kqtc.format.binary_ext
+import kqtc.format.errors
+
+/# Section block type identifiers, valid only within a `.kqo` block table. #/
+export enum SectionType {
+    METADATA = 0x01,
+    DATA = 0x02,
+    BSS = 0x03,
+    CONSTANT_POOL = 0x04,
+    TEXT = 0x05,
+    RELOCATION = 0x06,
+    DEBUG = 0x07,
+    /# The compatibility section of an object or a static library (`doc/format/compat.md`). #/
+    COMPAT = 0x08
+}
+
+/#
+ One generic, typed block header within a `.kqo` block table (8 bytes, + 4 bytes
+ `optional` when `sequence_id == 0xFF`).
+#/
+export class BlockHeader {
+    var block_type : uint16
+    var version : uint8
+    var sequence_id : uint8
+    var size : uint32
+    var optional : uint32
+
+    fn init() var {
+        self.block_type = 0
+        self.version = 1
+        self.sequence_id = 1
+        self.size = 0
+        self.optional = 0
+    }
+
+    static fn deserialize(var r : encoding.binary.BinaryReader) -> BlockHeader {
+        var h : BlockHeader = BlockHeader()
+        h.block_type = r.get_u16()
+        h.version = r.get_u8()
+        h.sequence_id = r.get_u8()
+        h.size = r.get_u32()
+        if h.sequence_id == 0xFF {
+            h.optional = r.get_u32()
+        }
+        return h
+    }
+
+    fn serialize(var w : encoding.binary.BinaryWriter) {
+        w.put_u16(self.block_type)
+        w.put_u8(self.version)
+        w.put_u8(self.sequence_id)
+        w.put_u32(self.size)
+        if self.sequence_id == 0xFF {
+            w.put_u32(self.optional)
+        }
+    }
+}
+
+/# One section block of a `.kqo` file: its typed header plus its raw payload bytes. #/
+export class SectionBlock {
+    val header : BlockHeader
+    val data : array<uint8>
+
+    fn init(header : BlockHeader, data : array<uint8>) var {
+        self.header = header
+        self.data = data
+    }
+}
+
+/#
+ Walk the block table that follows a `.kqo` `ObjectFileHeader`: `nb_sections` blocks
+ back to back, each a `BlockHeader` (8 bytes, or 12 when `sequence_id == 0xFF`)
+ followed by `size` payload bytes. No inter-block alignment.
+
+ @param r            Reader positioned right after the 8-aligned object header.
+ @param nb_sections  Block count from `ObjectFileHeader.nb_sections`.
+ @throws InvalidSectionTypeException  On a `block_type` outside `0x01 .. 0x08`.
+#/
+export fn read_object_blocks(var r : encoding.binary.BinaryReader, nb_sections : uint8) -> array<SectionBlock> {
+    var blocks : array<SectionBlock> = []
+    var i : uint32 = 0
+    while i < cast<uint32>(nb_sections) {
+        var h : BlockHeader = BlockHeader.deserialize(r)
+        if h.block_type < 0x01 or h.block_type > 0x08 {
+            throw kqtc.format.errors.InvalidSectionTypeException(h.block_type)
+        }
+        var payload : array<uint8> = r.get_bytes(cast<uint64>(h.size))
+        blocks.append(SectionBlock(h, payload))
+        i = i + 1
+    }
+    return blocks
+}
+
+/#
+ VM value-type ids (those of the C VM), used as
+ `PoolConstant.type_id`. Ids `> 17` are user types; the pool almost always holds
+ `STR_VALUE`.
+#/
+export enum VmType {
+    INT8 = 0,
+    INT16 = 1,
+    INT32 = 2,
+    INT64 = 3,
+    UINT8 = 4,
+    UINT16 = 5,
+    UINT32 = 6,
+    UINT64 = 7,
+    FLOAT32 = 8,
+    FLOAT64 = 9,
+    BOOL = 10,
+    CHAR = 11,
+    STRING = 12,
+    STR_VALUE = 13,
+    POOL = 14,
+    ADDRESS = 15,
+    WCHAR = 16,
+    ACTOR_REF = 17
+}
+
+/#
+ One constant-pool entry: a VM `type_id` and the single value field it selects.
+ `int_value` holds INT8..INT64 and CHAR; `uint_value` holds UINT8..UINT64 plus
+ STRING, POOL, ADDRESS, ACTOR_REF and WCHAR; `float_value` holds FLOAT32/FLOAT64;
+ `bool_value` holds BOOL; `string_value` holds STR_VALUE.
+#/
+export class PoolConstant {
+    var type_id : uint32
+    var int_value : int64
+    var uint_value : uint64
+    var float_value : float64
+    var bool_value : bool
+    var string_value : string
+
+    fn init(type_id : uint32) var {
+        self.type_id = type_id
+        self.int_value = 0
+        self.uint_value = 0
+        self.float_value = 0.0
+        self.bool_value = false
+        self.string_value = ""
+    }
+}
+
+/#
+ A module's constant pool: `nb_entries : int32`, then per entry a `type_id : uint32`
+ and a type-specific value. `deserialize` / `serialize` round-trip the `.kqo` payload
+ (the form *with* the count header, not the raw `.kqx` form).
+#/
+export class ConstantPool {
+    var entries : array<PoolConstant>
+
+    /#
+     Byte offset of each entry within the pool payload. Empty after the
+     count-prefixed `deserialize` (`.kqo`, where entries are index-addressed);
+     populated by `deserialize_raw` (`.kqx` / `.kqs` / `.kqd`, where the
+     bytecode references a pool value by its byte offset).
+    #/
+    var offsets : array<uint32>
+
+    fn init() var {
+        self.entries = []
+        self.offsets = []
+    }
+
+    fn count() -> int32 {
+        return self.entries.len()
+    }
+
+    /#
+     The entry stored at byte `offset` in the raw pool, or a fresh empty
+     `PoolConstant` when there is none (a lookup that does not throw;
+     callers treat "no value" as "keep the numeric operand").
+    #/
+    fn find_by_offset(offset : uint32) -> PoolConstant {
+        var low : int32 = 0
+        var high : int32 = self.offsets.len() - 1
+        while low <= high {
+            var mid : int32 = (low + high) / 2
+            var mid_off : uint32 = self.offsets[mid]
+            if mid_off == offset {
+                return self.entries[mid]
+            }
+            if mid_off < offset {
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return PoolConstant(0)
+    }
+
+    fn has_offset(offset : uint32) -> bool {
+        var low : int32 = 0
+        var high : int32 = self.offsets.len() - 1
+        while low <= high {
+            var mid : int32 = (low + high) / 2
+            var mid_off : uint32 = self.offsets[mid]
+            if mid_off == offset {
+                return true
+            }
+            if mid_off < offset {
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return false
+    }
+
+    /#
+     Rebuild from the raw, header-less pool form (`.kqx` / `.kqs` / `.kqd`):
+     a flat sequence of length-prefixed UTF-8 strings, each entry padded to a
+     4-byte boundary. Only strings live in the pool today, so this decodes
+     `STR_VALUE` entries and records their byte offsets.
+    #/
+    static fn deserialize_raw(var r : encoding.binary.BinaryReader) -> ConstantPool {
+        var pool : ConstantPool = ConstantPool()
+        while r.remaining() > 0 {
+            var off : uint32 = cast<uint32>(r.position())
+            var s : string = kqtc.format.binary_ext.read_sized_string(r)
+            var c : PoolConstant = PoolConstant(cast<uint32>(VmType.STR_VALUE))
+            c.string_value = s
+            pool.entries.append(c)
+            pool.offsets.append(off)
+            kqtc.format.binary_ext.align_reader(r, 4)
+        }
+        return pool
+    }
+
+    /# Bounds-checked entry access. @throws InvalidConstantIndexException if out of range. #/
+    fn get(index : uint32) -> PoolConstant {
+        if index >= cast<uint32>(self.entries.len()) {
+            throw kqtc.format.errors.InvalidConstantIndexException(index)
+        }
+        return self.entries[index]
+    }
+
+    static fn deserialize(var r : encoding.binary.BinaryReader) -> ConstantPool {
+        var pool : ConstantPool = ConstantPool()
+        var nb : int32 = r.get_i32()
+        var i : int32 = 0
+        while i < nb {
+            pool.entries.append(kqtc.format.sections.read_vm_value(r))
+            i = i + 1
+        }
+        return pool
+    }
+
+    fn serialize(var w : encoding.binary.BinaryWriter) {
+        w.put_i32(self.entries.len())
+        var i : int32 = 0
+        while i < self.entries.len() {
+            kqtc.format.sections.write_vm_value(w, self.entries[i])
+            i = i + 1
+        }
+    }
+
+    /# Convenience builder for a string constant (no dedup — that is codegen's job). #/
+    fn add_string(value : string) var -> uint32 {
+        var c : PoolConstant = PoolConstant(cast<uint32>(VmType.STR_VALUE))
+        c.string_value = value
+        self.entries.append(c)
+        return cast<uint32>(self.entries.len()) - 1
+    }
+}
+
+/#
+Read a `(type_id : uint32, value)` pair — the encoding shared by constant-pool
+entries and by `IMM` / `ADR` operands in the `.text` instruction stream.
+
+@throws CorruptedHeaderException  On an unsupported / user type id.
+#/
+export fn read_vm_value(var r : encoding.binary.BinaryReader) -> PoolConstant {
+    var c : PoolConstant = PoolConstant(r.get_u32())
+    kqtc.format.sections._decode_pool_value(r, c)
+    return c
+}
+
+/#
+Write a `(type_id : uint32, value)` pair — the inverse of `read_vm_value`.
+
+@throws CorruptedHeaderException  On an unsupported / user type id.
+#/
+export fn write_vm_value(var w : encoding.binary.BinaryWriter, c : PoolConstant) {
+    w.put_u32(c.type_id)
+    kqtc.format.sections._encode_pool_value(w, c)
+}
+
+/#
+Size in bytes of the value `read_vm_value` reads after a type id, for a
+fixed-size type; 0 for STR_VALUE (a sized string: 4-byte length, then the
+bytes) and -1 for an unsupported type id.
+#/
+export fn vm_value_size(t : uint32) -> int32 {
+    if t == cast<uint32>(VmType.STR_VALUE) {
+        return 0
+    }
+    if t == cast<uint32>(VmType.INT8) or t == cast<uint32>(VmType.CHAR) or t == cast<uint32>(VmType.BOOL) or t == cast<uint32>(VmType.UINT8) {
+        return 1
+    }
+    if t == cast<uint32>(VmType.INT16) or t == cast<uint32>(VmType.UINT16) {
+        return 2
+    }
+    if t == cast<uint32>(VmType.INT32) or t == cast<uint32>(VmType.UINT32) or t == cast<uint32>(VmType.WCHAR) or t == cast<uint32>(VmType.FLOAT32) {
+        return 4
+    }
+    if t == cast<uint32>(VmType.INT64) or t == cast<uint32>(VmType.UINT64) or t == cast<uint32>(VmType.STRING) or t == cast<uint32>(VmType.POOL) or t == cast<uint32>(VmType.ADDRESS) or t == cast<uint32>(VmType.ACTOR_REF) or t == cast<uint32>(VmType.FLOAT64) {
+        return 8
+    }
+    return -1
+}
+
+/# One pool value, dispatched on `c.type_id`. Unknown / user type ids -> FormatError. #/
+fn _decode_pool_value(var r : encoding.binary.BinaryReader, var c : PoolConstant) {
+    var t : uint32 = c.type_id
+    if t == cast<uint32>(VmType.STR_VALUE) {
+        c.string_value = kqtc.format.binary_ext.read_sized_string(r)
+    } else if t == cast<uint32>(VmType.INT8) {
+        c.int_value = cast<int64>(r.get_i8())
+    } else if t == cast<uint32>(VmType.INT16) {
+        c.int_value = cast<int64>(r.get_i16())
+    } else if t == cast<uint32>(VmType.INT32) {
+        c.int_value = cast<int64>(r.get_i32())
+    } else if t == cast<uint32>(VmType.INT64) {
+        c.int_value = r.get_i64()
+    } else if t == cast<uint32>(VmType.CHAR) {
+        c.int_value = cast<int64>(r.get_u8())
+    } else if t == cast<uint32>(VmType.BOOL) {
+        c.bool_value = r.get_u8() != 0
+    } else if t == cast<uint32>(VmType.UINT8) {
+        c.uint_value = cast<uint64>(r.get_u8())
+    } else if t == cast<uint32>(VmType.UINT16) {
+        c.uint_value = cast<uint64>(r.get_u16())
+    } else if t == cast<uint32>(VmType.UINT32) or t == cast<uint32>(VmType.WCHAR) {
+        c.uint_value = cast<uint64>(r.get_u32())
+    } else if t == cast<uint32>(VmType.UINT64) or t == cast<uint32>(VmType.STRING) or t == cast<uint32>(VmType.POOL) or t == cast<uint32>(VmType.ADDRESS) or t == cast<uint32>(VmType.ACTOR_REF) {
+        c.uint_value = r.get_u64()
+    } else if t == cast<uint32>(VmType.FLOAT32) {
+        c.float_value = cast<float64>(r.get_f32())
+    } else if t == cast<uint32>(VmType.FLOAT64) {
+        c.float_value = r.get_f64()
+    } else {
+        throw kqtc.format.errors.CorruptedHeaderException("constant pool: unsupported type id")
+    }
+}
+
+fn _encode_pool_value(var w : encoding.binary.BinaryWriter, c : PoolConstant) {
+    var t : uint32 = c.type_id
+    if t == cast<uint32>(VmType.STR_VALUE) {
+        kqtc.format.binary_ext.write_sized_string(w, c.string_value)
+    } else if t == cast<uint32>(VmType.INT8) {
+        w.put_i8(cast<int8>(c.int_value))
+    } else if t == cast<uint32>(VmType.INT16) {
+        w.put_i16(cast<int16>(c.int_value))
+    } else if t == cast<uint32>(VmType.INT32) {
+        w.put_i32(cast<int32>(c.int_value))
+    } else if t == cast<uint32>(VmType.INT64) {
+        w.put_i64(c.int_value)
+    } else if t == cast<uint32>(VmType.CHAR) {
+        w.put_u8(cast<uint8>(c.int_value))
+    } else if t == cast<uint32>(VmType.BOOL) {
+        if c.bool_value {
+            w.put_u8(1)
+        } else {
+            w.put_u8(0)
+        }
+    } else if t == cast<uint32>(VmType.UINT8) {
+        w.put_u8(cast<uint8>(c.uint_value))
+    } else if t == cast<uint32>(VmType.UINT16) {
+        w.put_u16(cast<uint16>(c.uint_value))
+    } else if t == cast<uint32>(VmType.UINT32) or t == cast<uint32>(VmType.WCHAR) {
+        w.put_u32(cast<uint32>(c.uint_value))
+    } else if t == cast<uint32>(VmType.UINT64) or t == cast<uint32>(VmType.STRING) or t == cast<uint32>(VmType.POOL) or t == cast<uint32>(VmType.ADDRESS) or t == cast<uint32>(VmType.ACTOR_REF) {
+        w.put_u64(c.uint_value)
+    } else if t == cast<uint32>(VmType.FLOAT32) {
+        w.put_f32(cast<float32>(c.float_value))
+    } else if t == cast<uint32>(VmType.FLOAT64) {
+        w.put_f64(c.float_value)
+    } else {
+        throw kqtc.format.errors.CorruptedHeaderException("constant pool: unsupported type id")
+    }
+}

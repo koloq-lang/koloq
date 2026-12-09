@@ -1,0 +1,330 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The expressions of a function, generated for the frame-register VM: each
+operation writes its result in a slot (`add d, a, b`), its operands are the
+slots of the variables, temporaries taken at the top of the frame, or small
+constants. A literal travels unloaded (`Val` of kind `LIT`) until an operation
+needs it in a slot, so that it takes the type of what it meets.
+
+An expression node (`EXPR`) holds its parts in postfix order: operands push a
+value, operators pop theirs and push their result. A condition is generated as
+a fused jump when it is a comparison.
+
+@since 1.0
+#/
+module kqtc.codegen.expr
+
+import kqtc.codegen.session
+import kqtc.codegen.typing
+import kqtc.codegen.vmtypes
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+
+export const SLOT : int32 = 1
+export const LIT : int32 = 2
+
+/# What an expression computed: a slot (a variable's, or a temporary), or a literal not loaded yet. #/
+export class Val {
+    var kind : int32
+    var slot : int32
+    /# Its type for the virtual machine (`VM_NONE` for a literal whose type is still open). #/
+    var vm : uint32
+    /# Its type in the language, -1 when none is known. #/
+    var lang : int32
+    /# A temporary: given back once consumed. #/
+    var temp : bool
+    var int_value : int64
+    var float_value : float64
+    var text : string
+    var is_float : bool
+    var is_text : bool
+    var is_nil : bool
+    /# A type named where a value is expected (the right of `is`): `int_value` holds its id. #/
+    var is_type : bool
+    /# A value made here (a list, a struct or a tuple literal, a copy): the arrays it holds are its own already, a store copies nothing. #/
+    var fresh : bool
+    /# `cast<int64>` of an int32 left to the 64-bit operation that reads it (`_mark_widened`): the slot holds the int32,
+       sign-extended; `_binary` makes the CAST after all when the other operand is not an int64. #/
+    var widen : bool
+    /# The range a `in` tests against (`x in a..b`), its node; -1 for any other value. #/
+    var range_node : int32
+
+    fn init(kind : int32) var {
+        self.kind = kind
+        self.range_node = -1
+        self.slot = -1
+        self.vm = kqtc.codegen.session.VM_NONE
+        self.lang = -1
+        self.temp = false
+        self.int_value = 0
+        self.float_value = 0.0
+        self.text = ""
+        self.is_float = false
+        self.is_text = false
+        self.is_nil = false
+        self.is_type = false
+        self.fresh = false
+        self.widen = false
+    }
+}
+
+fn _slot_val(slot : int32, vm : uint32, temp : bool) -> Val {
+    var v : Val = Val(kqtc.codegen.expr.SLOT)
+    v.slot = slot
+    v.vm = vm
+    v.temp = temp
+    return v
+}
+
+fn _int_lit(value : int64, vm : uint32) -> Val {
+    var v : Val = Val(kqtc.codegen.expr.LIT)
+    v.int_value = value
+    v.vm = vm
+    return v
+}
+
+/# A temporary of `n` slots at the top of the frame. #/
+export fn temp(var u : kqtc.codegen.session.Session, n : int32, at : int32) -> int32 {
+    var s : int32 = u.frame.alloc(n)
+    if s < 0 {
+        u.stop(at, "function that needs more than 256 slots")
+        return 0
+    }
+    u.fb.touch(s + n - 1)
+    return s
+}
+
+/# A temporary for a value of type `vm`: its slot(s); a by-value composite's are declared in the function's record while it lives. #/
+export fn temp_of(var u : kqtc.codegen.session.Session, vm : uint32, at : int32) -> int32 {
+    var n : int32 = u.slots_of(vm)
+    var s : int32 = kqtc.codegen.expr.temp(u, n, at)
+    if n > 1 and u.going() {
+        u.composite_counter = u.composite_counter + 1
+        var name : string = "$c{u.composite_counter}"
+        u.fb.local(name, vm, s, n)
+        u.fb.result_of_call(s, name)
+        u.composite_temps[s] = name
+    }
+    return s
+}
+
+/# Everything from the slot `s` up given back (a call's window, an expression's temporaries): the composite temporaries there closed in the record. #/
+export fn release(var u : kqtc.codegen.session.Session, s : int32) {
+    var stale : array<int32> = []
+    for var slot in u.composite_temps.keys() {
+        if slot >= s {
+            stale.append(slot)
+        }
+    }
+    for var slot in stale {
+        u.fb.close_local(u.composite_temps[slot])
+        _ = u.composite_temps.remove(slot)
+    }
+    u.frame.release_to(s)
+}
+
+/# After a call: everything above the result's slots given back, and the result's slots (a composite's payload
+   among them) taken, whatever the arguments left the frame at. #/
+export fn settle(var u : kqtc.codegen.session.Session, s : int32) {
+    kqtc.codegen.expr.release(u, s)
+    u.frame.reserve_to(s)
+}
+
+/# A fused compare jump to `label` wherever it is: direct when the label is placed within 8 bits, else the compare jumps over a `jmp` to the label (an 8-bit `J` reaches 127 words; `opt2` relaxes it). #/
+export fn jump_far(var u : kqtc.codegen.session.Session, op : uint8, a : int32, b : int32, label : string) {
+    if u.fb.has_label(label) {
+        var off : int32 = u.fb.label_word(label) - (u.fb.here() + 1)
+        if off >= -128 and off <= 127 {
+            _ = u.fb.jump_cmp(op, a, b, label)
+            return
+        }
+    }
+    var taken : string = u.new_label("__jc_taken")
+    var over : string = u.new_label("__jc_over")
+    _ = u.fb.jump_cmp(op, a, b, taken)
+    _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, over)
+    u.fb.label(taken)
+    _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, label)
+    u.fb.label(over)
+}
+
+/# The value `v` consumed: its temporary given back (a composite's declaration closed). #/
+export fn done(var u : kqtc.codegen.session.Session, v : Val) {
+    if v.kind == kqtc.codegen.expr.SLOT and v.temp {
+        if u.composite_temps.contains(v.slot) {
+            u.fb.close_local(u.composite_temps[v.slot])
+            _ = u.composite_temps.remove(v.slot)
+        }
+        u.frame.free(v.slot, u.slots_of(v.vm))
+    }
+}
+
+// ----- helpers the generator shares with the analysis of a unit -----
+
+/# In the list of the arguments of a call: one whose value a library brought with the function, not an expression. #/
+const VALUE_BROUGHT : int32 = -2
+
+/#
+ The type a constant of the type `vm` is loaded as for a value of the type
+ `target` (`fit_type`): the target when it is a wider number of the same
+ family, an integer at least as wide, or a float for an integer.
+#/
+export fn fit(vm : int32, target : int32) -> int32 {
+    if not kqtc.codegen.expr.is_numeric(vm) or not kqtc.codegen.expr.is_numeric(target) {
+        return vm
+    }
+    var vm_float : bool = vm >= 8
+    var target_float : bool = target >= 8
+    if vm_float and target_float {
+        if kqtc.codegen.expr._width(target) > kqtc.codegen.expr._width(vm) {
+            return target
+        }
+        return vm
+    }
+    if not vm_float and not target_float {
+        if kqtc.codegen.expr._width(target) >= kqtc.codegen.expr._width(vm) {
+            return target
+        }
+        return vm
+    }
+    if not vm_float and target_float {
+        return target
+    }
+    return vm
+}
+
+fn _width(vm : int32) -> int32 {
+    if vm == 0 or vm == 4 {
+        return 8
+    }
+    if vm == 1 or vm == 5 {
+        return 16
+    }
+    if vm == 2 or vm == 6 or vm == 8 {
+        return 32
+    }
+    return 64
+}
+
+/# Whether `vm` is the type of a number of the virtual machine. #/
+export fn is_numeric(vm : int32) -> bool {
+    return vm in 0..=9
+}
+
+/# Whether a part of the identifier `id` is indexed or sliced. #/
+export fn sliced(u : kqtc.codegen.typing.Session, id : int32) -> bool {
+    var part : int32 = u.s.tree.firsts[id]
+    while part >= 0 {
+        if u.s.tree.child(part, kqtc.frontend.ast.Role.SLICES) >= 0 {
+            return true
+        }
+        part = u.s.tree.nexts[part]
+    }
+    return false
+}
+
+/#
+ The expressions of the arguments of the call `call` of the function `f`
+ (`_complete_args_with_defaults`): those written, then the values the
+ function declares for the parameters left out.
+#/
+export fn given(var u : kqtc.codegen.typing.Session, call : int32, f : int32) -> array<int32> {
+    var out : array<int32> = []
+    var params : array<int32> = u.s.tree.children(call, kqtc.frontend.ast.Role.PARAMS)
+    var formals : array<int32> = u.s.tree.children(f, kqtc.frontend.ast.Role.ARGUMENTS)
+    var names : array<string> = []
+    var named : bool = false
+    for var param in params {
+        var name : int32 = u.s.tree.child(param, kqtc.frontend.ast.Role.NAME)
+        if name >= 0 {
+            names.append(kqtc.frontend.sema.param_name(u.s, name))
+            named = true
+        } else {
+            names.append("")
+        }
+    }
+    var i : int32 = 0
+    if named {
+        // Named arguments (`_complete_args_with_defaults`): each to the parameter of its
+        // name, in the order of the declaration, one left out taking its default value.
+        var bound : array<int32> = kqtc.frontend.sema._bind_arguments(u.s, f, names, -1)
+        while i < formals.len() and i < bound.len() {
+            if bound[i] >= 0 {
+                out.append(u.s.tree.child(params[bound[i]], kqtc.frontend.ast.Role.VALUE))
+            } else {
+                var default_value : int32 = u.s.tree.child(formals[i], kqtc.frontend.ast.Role.VALUE)
+                if default_value < 0 and u.s.tree.lines[formals[i]] < 0 and u.s.decl_value.contains(formals[i]) and u.s.decl_value[formals[i]] >= 0 {
+                    default_value = VALUE_BROUGHT
+                }
+                if default_value < 0 and default_value != VALUE_BROUGHT {
+                    break
+                }
+                out.append(default_value)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    for var param in params {
+        out.append(u.s.tree.child(param, kqtc.frontend.ast.Role.VALUE))
+    }
+    i = out.len()
+    while i < formals.len() {
+        var written : int32 = u.s.tree.child(formals[i], kqtc.frontend.ast.Role.VALUE)
+        if written < 0 and u.s.tree.lines[formals[i]] < 0 and u.s.decl_value.contains(formals[i]) and u.s.decl_value[formals[i]] >= 0 {
+            written = VALUE_BROUGHT
+        }
+        if written < 0 and written != VALUE_BROUGHT {
+            break
+        }
+        out.append(written)
+        i = i + 1
+    }
+    return out
+}
+
+/# The record the captures `caps` of the lambda `f` are kept in (`_closure_context_for`): a tuple of their types, made once. #/
+export fn closure_env(var u : kqtc.codegen.typing.Session, f : int32, caps : array<int32>) -> uint32 {
+    var name : string = "__nx_closure_env_" + u.names.of(u.s, f, false)
+    if u.vm_types.contains(name) {
+        return u.vm_types[name]
+    }
+    var ids : array<uint32> = []
+    for var c in caps {
+        ids.append(kqtc.codegen.vmtypes.convert(u, u.s.type_in(u.s.decl_type, c)))
+        if not u.going() {
+            return 0
+        }
+    }
+    var id : uint32 = kqtc.codegen.vmtypes.add_tuple(u, name, ids)
+    u.vm_types[name] = id
+    return id
+}
+
+/# Whether the function `f` yields: a `yield` is written in its body, not in a lambda of it -- a stream's method excepted, whose `yield` gives its value to the reader in place. #/
+export fn is_generator(u : kqtc.codegen.typing.Session, f : int32) -> bool {
+    if kqtc.frontend.sema.returns_stream(u.s, f) {
+        return false
+    }
+    var block : int32 = u.s.tree.child(f, kqtc.frontend.ast.Role.BLOCK)
+    return block >= 0 and kqtc.codegen.expr._yields(u, block)
+}
+
+fn _yields(u : kqtc.codegen.typing.Session, n : int32) -> bool {
+    var kind : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[n]
+    if kind == kqtc.frontend.ast.NodeKind.YIELD_STMT {
+        return true
+    }
+    if kind == kqtc.frontend.ast.NodeKind.LAMBDA or kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+        return false
+    }
+    var c : int32 = u.s.tree.firsts[n]
+    while c >= 0 {
+        if kqtc.codegen.expr._yields(u, c) {
+            return true
+        }
+        c = u.s.tree.nexts[c]
+    }
+    return false
+}

@@ -1,0 +1,172 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// Koloq Interactive Debugger (Native) - Entry Point
+// ===========================================================================
+
+program kqdbg
+
+import cli
+import os
+import io
+import io.file
+import fs
+import encoding.toml
+import path
+
+const NXDBG_VERSION : string = "1.0.0-rc.1+b33.dev (build 33, dev)"
+
+// Source directories from a TOML file: [sources] dirs (or paths, or
+// source_dirs) and a top-level source_dirs, `~` expanded, relative paths
+// taken from the file's directory. A file that does not parse gives none.
+fn config_source_dirs(config_path : string) -> array<string> {
+    var out : array<string> = []
+    var doc : encoding.toml.TomlValue
+    try {
+        doc = encoding.toml.parse(io.file.read_file(config_path))
+    } catch (e : root.Exception) {
+        return out
+    }
+    var lists : array<encoding.toml.TomlValue> = []
+    if doc.has("sources") and doc.get("sources").is_table() {
+        var sec : encoding.toml.TomlValue = doc.get("sources")
+        var names : array<string> = ["dirs", "paths", "source_dirs"]
+        var ni : int32 = 0
+        var picked : bool = false
+        while ni < names.len() and not picked {
+            if sec.has(names[ni]) and sec.get(names[ni]).is_array() and sec.get(names[ni]).len() > 0 {
+                lists.append(sec.get(names[ni]))
+                picked = true
+            }
+            ni = ni + 1
+        }
+    }
+    if doc.has("source_dirs") and doc["source_dirs"].is_array() {
+        lists.append(doc.get("source_dirs"))
+    }
+    var base : string = get_dirname(config_path)
+    var home : string = os.get_env_or("HOME", "")
+    var li : int32 = 0
+    while li < lists.len() {
+        var arr : encoding.toml.TomlValue = lists[li]
+        var k : int32 = 0
+        while k < arr.len() {
+            if arr[k].is_string() {
+                var d : string = arr[k].as_string()
+                if d.starts_with("~") {
+                    d = home + d.substring(1, d.len())
+                } else if not path.Path.create(d).is_absolute() {
+                    d = base + "/" + d
+                }
+                if not out.contains(d) {
+                    out.append(d)
+                }
+            }
+            k = k + 1
+        }
+        li = li + 1
+    }
+    return out
+}
+
+// -c, then $KOLOQ_DBG_CONFIG, ./koloq-dbg.toml, ./.koloq-dbg.toml: the first that exists.
+fn find_config(explicit : string) -> string {
+    var candidates : array<string> = [explicit, os.get_env_or("KOLOQ_DBG_CONFIG", ""), "koloq-dbg.toml", ".koloq-dbg.toml"]
+    var i : int32 = 0
+    while i < candidates.len() {
+        var c : string = candidates[i]
+        if c.len() > 0 and fs.exists(c) and not fs.is_dir(c) {
+            return c
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn main() -> int32 {
+    var parser : cli.Parser = cli.Parser.create("koloq-dbg", "⚡ koloq-dbg - Visual TUI Debugger for Koloq VM Executables (.kqx)")
+    _ = parser.add_option("config", "c", cli.ArgKind.STRING, "TOML configuration file", false)
+    _ = parser.add_multi("breakpoint", "b", cli.ArgKind.STRING, "Initial breakpoint: a line (10) or a function (main)")
+    _ = parser.add_multi("watch", "w", cli.ArgKind.STRING, "Initial watch expression")
+    _ = parser.add_option("vm", "", cli.ArgKind.STRING, "VM backend: c99 (the only one)", false)
+    _ = parser.add_option("adapter-cmd", "", cli.ArgKind.STRING, "Custom DAP adapter command line", false)
+    _ = parser.add_flag("version", "", "Print the version")
+    _ = parser.add_positional("target", cli.ArgKind.STRING, "Koloq executable (.kqx)", false)
+
+    var args : cli.ParsedArgs
+    try {
+        args = parser.parse(os.args())
+    } catch (e : cli.CliHelpRequested) {
+        io.println(parser.help_text())
+        return 0
+    } catch (e : cli.CliException) {
+        io.eprintln(e.message)
+        io.eprintln(parser.usage())
+        return 2
+    }
+
+    if args.get_bool("version") {
+        io.println("koloq-dbg " + NXDBG_VERSION)
+        return 0
+    }
+
+    var target_nxe : string = ""
+    try {
+        target_nxe = args.positional("target").as_string()
+    } catch (e : cli.CliException) {
+        target_nxe = ""
+    }
+    if target_nxe.len() > 0 {
+        if not target_nxe.ends_with(".kqx") {
+            io.eprintln("Error: koloq-dbg only accepts compiled Koloq executables (.kqx).")
+            io.eprintln("Please compile your source code using 'kqa' (assembly) or 'kqc' (koloq-lang) first.")
+            return 1
+        }
+        if not fs.exists(target_nxe) {
+            io.eprintln("Error: Executable not found: " + target_nxe)
+            return 1
+        }
+    }
+
+    var vm_type : string = "c99"
+    if args.has("vm") {
+        vm_type = args.get_string("vm")
+        if vm_type != "c99" {
+            io.eprintln("koloq-dbg: --vm must be 'c99', not '" + vm_type + "'")
+            io.eprintln(parser.usage())
+            return 2
+        }
+    }
+    var adapter_cmd : string = ""
+    if args.has("adapter-cmd") {
+        adapter_cmd = args.get_string("adapter-cmd")
+    }
+
+    var bps : array<string> = []
+    var bv : array<cli.ArgValue> = args.get_multi("breakpoint")
+    var i : int32 = 0
+    while i < bv.len() {
+        bps.append(bv[i].as_string())
+        i = i + 1
+    }
+    var watches : array<string> = []
+    var wv : array<cli.ArgValue> = args.get_multi("watch")
+    i = 0
+    while i < wv.len() {
+        watches.append(wv[i].as_string())
+        i = i + 1
+    }
+
+    var explicit_cfg : string = ""
+    if args.has("config") {
+        explicit_cfg = args.get_string("config")
+    }
+    var dirs : array<string> = []
+    var cfg : string = find_config(explicit_cfg)
+    if cfg.len() > 0 {
+        dirs = config_source_dirs(cfg)
+    }
+
+    var app : NxDbgApp = NxDbgApp()
+    return app.run(target_nxe, adapter_cmd, vm_type, bps, watches, dirs)
+}

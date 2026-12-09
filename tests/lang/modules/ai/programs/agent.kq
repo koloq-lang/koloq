@@ -1,0 +1,222 @@
+/# ai.Agent: ask, start with an observer, a permission approved, cancel between two steps, status, AgentTool. #/
+program test_ai_agent
+
+import io
+import time
+import encoding.json
+import ai
+import ai.schema
+import ai.testing
+
+/# Writes a file: it only says what it would write. #/
+class WriteTool extends ai.ToolBase {
+    fn init() {
+        var input : ai.schema.Schema = ai.schema.object()
+        _ = input.field("path", ai.schema.text())
+        super.init("write", "Writes a file.", input)
+    }
+
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        return ai.ToolResult.text("wrote " + args.get("path").as_string())
+    }
+}
+
+/# Asks before every write. #/
+class AskingLoop extends ai.AgentLoop {
+    fn init(var model : ai.Model) {
+        super.init(model, "")
+    }
+
+    override fn on_tool_call(call : ai.ToolCall) var -> bool {
+        return call.name() != "write"
+    }
+}
+
+/# Records what the agent tells, and approves what it is asked when told to. #/
+actor class Recorder extends ai.AgentObserver {
+    var lines : array<string> = []
+    var agent : array<ai.Agent> = []
+    var verdict : bool = true
+
+    fn approve_with(a : ai.Agent, allow : bool) var {
+        self.agent = [a]
+        self.verdict = allow
+    }
+
+    override fn onAgentEvent(turn : int64, ev : struct ai.AgentEvent) var {
+        var what : string = ""
+        match (ev.kind) {
+            ai.AgentEventKind.TURN_START: what = "start " + ev.text
+            ai.AgentEventKind.TEXT: what = "text " + ev.text
+            ai.AgentEventKind.THINKING: what = "thinking"
+            ai.AgentEventKind.TOOL_CALL: what = "call " + ev.tool_name + " " + ev.detail
+            ai.AgentEventKind.TOOL_RESULT: what = "result " + ev.text
+            ai.AgentEventKind.PERMISSION: what = "permission " + ev.tool_name
+            ai.AgentEventKind.COMPACTION: what = "compaction"
+            ai.AgentEventKind.TURN_END: what = "end " + ev.text
+        }
+        self.lines.append("#" + turn.to_string() + " " + what)
+    }
+
+    override fn onPermission(turn : int64, call_id : string, tool : string, args : string) var {
+        self.lines.append("#" + turn.to_string() + " asked " + call_id + " " + tool + " " + args)
+        for var a in self.agent {
+            a.approve(turn, call_id, self.verdict)
+        }
+    }
+
+    override fn onTurnDone(turn : int64, result : struct ai.TurnResult) var {
+        self.lines.append("#" + turn.to_string() + " done " + ai.turn_status_name(result.status) + " [" + result.text + "] steps=" + result.steps.to_string())
+    }
+
+    fn take() var -> array<string> {
+        var out : array<string> = self.lines
+        self.lines = []
+        return mov out
+    }
+
+    fn count() -> int32 {
+        return self.lines.len()
+    }
+}
+
+fn path_arg(p : string) -> encoding.json.JsonValue {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set("path", encoding.json.json_string(p))
+    return o
+}
+
+fn print_all(lines : array<string>) {
+    for var l in lines {
+        io.println("  " + l)
+    }
+}
+
+// Waits until the recorder has a line saying the turn is done, at most 5 s.
+fn wait_done(r : Recorder, turn : int64) {
+    var tries : int32 = 0
+    while tries < 500 {
+        var lines : array<string> = await r.take()
+        var done : bool = false
+        for var l in lines {
+            io.println("  " + l)
+            if l.starts_with("#" + turn.to_string() + " done") {
+                done = true
+            }
+        }
+        if done {
+            return
+        }
+        time.sleep(time.Duration.from_millis(10))
+        tries = tries + 1
+    }
+    io.println("  (no end)")
+}
+
+// ask: a whole turn, its text as the reply; a subscriber sees its events.
+fn ask_turn() {
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_text("Paris.")
+    var loop : ai.AgentLoop = ai.AgentLoop(model, "Answer in one word.")
+    var agent : ai.Agent = spawn<ai.Agent>(mov loop)
+    var sub : Recorder = spawn<Recorder>()
+    await agent.subscribe(sub)
+    var answer : string = await agent.ask("Capital of France?")
+    io.println("ask: " + answer)
+    var st : struct ai.AgentStatus = await agent.status()
+    io.println("status: running=" + (st.running ? "yes" : "no") + " turn=" + st.turn.to_string() + " steps=" + st.steps.to_string() + " tokens=" + st.input_tokens.to_string() + "/" + st.output_tokens.to_string())
+    var seen : array<string> = await sub.take()
+    print_all(seen)
+    try {
+        _ = await agent.ask("Again?")
+    } catch (e : ai.LlmException) {
+        io.println("ask failed: " + e.message)
+    }
+    await agent.reset()
+    st = await agent.status()
+    io.println("reset: tokens=" + st.input_tokens.to_string())
+}
+
+// @decision RA7/D6: with start, a call the loop does not allow goes to the observer and waits for approve.
+fn start_with_permission() {
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_tool_call("write", path_arg("notes.md"))
+    model.add_text("Written.")
+    var loop : AskingLoop = AskingLoop(model)
+    loop.add_tool(WriteTool())
+    var agent : ai.Agent = spawn<ai.Agent>(mov loop)
+    var obs : Recorder = spawn<Recorder>()
+    await obs.approve_with(agent, true)
+    var turn : int64 = await agent.start("Write notes.md", obs)
+    io.println("start returned " + turn.to_string())
+    wait_done(obs, turn)
+}
+
+// Refused by the person: the model gets REFUSED_CALL and answers.
+fn start_refused() {
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_tool_call("write", path_arg("secret.md"))
+    model.add_text("I did not write it.")
+    var loop : AskingLoop = AskingLoop(model)
+    loop.add_tool(WriteTool())
+    var agent : ai.Agent = spawn<ai.Agent>(mov loop)
+    var obs : Recorder = spawn<Recorder>()
+    await obs.approve_with(agent, false)
+    var turn : int64 = await agent.start("Write secret.md", obs)
+    wait_done(obs, turn)
+}
+
+// cancel: handled between two steps, here while a call waits for a person; a second start is refused.
+fn cancel_turn() {
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_tool_call("write", path_arg("draft.md"))
+    model.add_text("never reached")
+    var loop : AskingLoop = AskingLoop(model)
+    loop.add_tool(WriteTool())
+    var agent : ai.Agent = spawn<ai.Agent>(mov loop)
+    var obs : Recorder = spawn<Recorder>()
+    var turn : int64 = await agent.start("Write draft.md", obs)
+    var tries : int32 = 0
+    var st : struct ai.AgentStatus = await agent.status()
+    while st.waiting == 0 and tries < 500 {
+        time.sleep(time.Duration.from_millis(10))
+        st = await agent.status()
+        tries = tries + 1
+    }
+    io.println("waiting: " + st.waiting.to_string())
+    try {
+        _ = await agent.start("Another", obs)
+    } catch (e : ai.LlmException) {
+        io.println("second start: " + e.message)
+    }
+    agent.cancel()
+    wait_done(obs, turn)
+    st = await agent.status()
+    io.println("after cancel: running=" + (st.running ? "yes" : "no") + " turn=" + st.turn.to_string())
+}
+
+// AgentTool: an agent as the tool of another.
+fn agent_as_tool() {
+    var inner_model : ai.testing.MockModel = ai.testing.MockModel()
+    inner_model.add_text("42")
+    var inner_loop : ai.AgentLoop = ai.AgentLoop(inner_model, "You compute.")
+    var inner : ai.Agent = spawn<ai.Agent>(mov inner_loop)
+    var q : encoding.json.JsonValue = encoding.json.json_object()
+    q.set("question", encoding.json.json_string("6 * 7?"))
+    var outer_model : ai.testing.MockModel = ai.testing.MockModel()
+    outer_model.add_tool_call("calculator", q)
+    outer_model.add_text("The calculator says 42.")
+    var outer_loop : ai.AgentLoop = ai.AgentLoop(outer_model, "")
+    outer_loop.add_tool(ai.AgentTool(inner, "calculator", "Computes."))
+    var outer : ai.Agent = spawn<ai.Agent>(mov outer_loop)
+    var answer : string = await outer.ask("Ask the calculator 6 * 7")
+    io.println("agent tool: " + answer)
+}
+
+fn main() {
+    ask_turn()
+    start_with_permission()
+    start_refused()
+    cancel_turn()
+    agent_as_tool()
+}

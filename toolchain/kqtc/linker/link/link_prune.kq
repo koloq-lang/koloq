@@ -1,0 +1,732 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.linker.link: the dead code elimination of an executable (a piece of `Linker`, `partial class`).
+module kqtc.linker.link
+
+import encoding.binary
+import root
+import kqtc.format.errors
+import kqtc.format.headers
+import kqtc.format.sections
+import kqtc.format.types
+import kqtc.format.strings
+import kqtc.format.debug
+import kqtc.format.opcode
+import kqtc.format.rtti
+import kqtc.format.object_file
+import kqtc.format.object_relocation
+import kqtc.codegen.sections
+import kqtc.linker.loader
+import kqtc.linker.dynamic
+import kqtc.linker.ordering
+import kqtc.linker.rtti
+import kqtc.names
+
+/# What each function of a unit refers to: for every function, the entries of the unit's
+   reference tables (types, external types, functions, external functions) that have a site
+   in it -- a word of its range, or one of its constants -- in the order of each table. Made
+   in one pass over the sites, so that following a live function does not read every site
+   of its unit again. #/
+class Reach {
+    var types : array<array<int32>>
+    var external_types : array<array<int32>>
+    var functions : array<array<int32>>
+    var external_functions : array<array<int32>>
+    var names : map<string, int32>          // `_local_function` of each name asked
+    fn init() var {
+        self.types = []
+        self.external_types = []
+        self.functions = []
+        self.external_functions = []
+        self.names = {}
+    }
+
+    /# The index of the unit's own function `name`, or -1 (`_local_function`, remembered). #/
+    fn local(r : kqtc.format.object_relocation.ObjectRelocation, name : string) var -> int32 {
+        if not self.names.contains(name) {
+            self.names[name] = kqtc.linker.link._local_function(r, name)
+        }
+        return self.names[name]
+    }
+}
+
+/# The `Reach` of the unit `r`. #/
+fn _reach_of(r : kqtc.format.object_relocation.ObjectRelocation) -> Reach {
+    var x : Reach = Reach()
+    var count : int32 = r.functions.len()
+    var words : uint32 = 0
+    var i : int32 = 0
+    while i < count {
+        x.types.append([])
+        x.external_types.append([])
+        x.functions.append([])
+        x.external_functions.append([])
+        if r.functions[i].end > words {
+            words = r.functions[i].end
+        }
+        i = i + 1
+    }
+    // the function of each word; two functions on one word, and each function reads the sites itself
+    var owner : array<int32> = []
+    var shared : bool = false
+    var w : uint32 = 0
+    while w < words {
+        owner.append(-1)
+        w = w + 1
+    }
+    i = 0
+    while i < count and not shared {
+        w = r.functions[i].start
+        while w < r.functions[i].end {
+            if owner[cast<int32>(w)] >= 0 {
+                shared = true
+                break
+            }
+            owner[cast<int32>(w)] = i
+            w = w + 1
+        }
+        i = i + 1
+    }
+    if shared {
+        i = 0
+        while i < count {
+            var f : kqtc.format.rtti.Func = r.functions[i]
+            var k : int32 = 0
+            while k < r.type_refs.len() {
+                if kqtc.linker.link._sites_in(r.type_refs[k].sites, f, cast<uint32>(i)) {
+                    x.types[i].append(k)
+                }
+                k = k + 1
+            }
+            k = 0
+            while k < r.external_type_refs.len() {
+                if kqtc.linker.link._sites_in(r.external_type_refs[k].sites, f, cast<uint32>(i)) {
+                    x.external_types[i].append(k)
+                }
+                k = k + 1
+            }
+            k = 0
+            while k < r.fn_refs.len() {
+                if kqtc.linker.link._sites_in(r.fn_refs[k].sites, f, cast<uint32>(i)) {
+                    x.functions[i].append(k)
+                }
+                k = k + 1
+            }
+            k = 0
+            while k < r.external_fn_refs.len() {
+                if kqtc.linker.link._sites_in(r.external_fn_refs[k].sites, f, cast<uint32>(i)) {
+                    x.external_functions[i].append(k)
+                }
+                k = k + 1
+            }
+            i = i + 1
+        }
+        return x
+    }
+    i = 0
+    while i < r.type_refs.len() {
+        kqtc.linker.link._spread(x.types, r.type_refs[i].sites, owner, i)
+        i = i + 1
+    }
+    i = 0
+    while i < r.external_type_refs.len() {
+        kqtc.linker.link._spread(x.external_types, r.external_type_refs[i].sites, owner, i)
+        i = i + 1
+    }
+    i = 0
+    while i < r.fn_refs.len() {
+        kqtc.linker.link._spread(x.functions, r.fn_refs[i].sites, owner, i)
+        i = i + 1
+    }
+    i = 0
+    while i < r.external_fn_refs.len() {
+        kqtc.linker.link._spread(x.external_functions, r.external_fn_refs[i].sites, owner, i)
+        i = i + 1
+    }
+    return x
+}
+
+/# Adds the entry `entry` to the list of each function that holds one of `sites`. #/
+fn _spread(var lists : array<array<int32>>, sites : array<kqtc.format.object_relocation.Site>, owner : array<int32>, entry : int32) {
+    for var s in sites {
+        var f : int32 = -1
+        if s.is_text() {
+            if s.index < cast<uint32>(owner.len()) {
+                f = owner[cast<int32>(s.index)]
+            }
+        } else if s.is_constant() and s.index < cast<uint32>(lists.len()) {
+            f = cast<int32>(s.index)
+        }
+        if f >= 0 {
+            var n : int32 = lists[f].len()
+            if n == 0 or lists[f][n - 1] != entry {
+                lists[f].append(entry)
+            }
+        }
+    }
+}
+
+partial class Linker {
+
+    // ----- 2bis. dead code elimination (an executable) -----
+
+    /# A function of an executable survives when the entry reaches it: called, loaded as a
+       reference, held by a `K[]` constant or a data slot, required (`.export required`), the
+       holder of an exported label, or a method (`Class@method`: the VM resolves vtables and
+       hooks by name) of a type that is live. A required type is live. A type is live when a live function names it
+       (an instruction, a constant, a parameter or a local), with what it is made of (its
+       parents, fields, elements, variant arms: an object read back by a native holds
+       instances of those), a global's type, or a root's (`koloq_*`, or a language module's `lang_<module>_*`: the VM makes the
+       standard exceptions by name). A method whose owner is no type of the link (an
+       extension of a primitive) stays, and every method does when `lang.reflect.create`
+       is reached (it makes an instance of any type, by name). The others leave their unit's text with every
+       site inside them, and the records, sites and debug entries that follow move up. #/
+    fn _prune(entry : string) var {
+        var kept : map<string, bool> = {}
+        var work : array<Def> = []
+        var methods : map<string, array<Def>> = {}         // the methods of a type, by the type's name
+        var defs : map<string, Def> = {}                   // where a type is defined: its unit, its index in that table
+        var live_types : map<string, bool> = {}
+        var u : int32 = 0
+        while u < self.units.len() {
+            var r : kqtc.format.object_relocation.ObjectRelocation = self.units[u].r
+            var t : int32 = 0
+            while t < r.types.types.len() {
+                var td : kqtc.format.types.TypeDef = r.types.types[t]
+                if td.kind != 0 and td.kind != 11 and td.name != "" and not defs.contains(td.name) {
+                    defs[td.name] = Def(u, cast<uint32>(t))
+                }
+                t = t + 1
+            }
+            var i : int32 = 0
+            while i < r.functions.len() {
+                var fname : string = r.pool.get(r.functions[i].name_idx)
+                var at : int32 = fname.find("@")
+                if at > 0 {
+                    var owner : string = fname.substring(0, at)
+                    if not methods.contains(owner) {
+                        methods[owner] = []
+                    }
+                    // of a method several units define and share, the one copy kept
+                    var copy : bool = false
+                    if self._shared_function(fname) {
+                        var first : Def = self._functions[fname]
+                        copy = first.unit != u or first.index != cast<uint32>(i)
+                    }
+                    if not copy {
+                        methods[owner].append(Def(u, cast<uint32>(i)))
+                    }
+                }
+                i = i + 1
+            }
+            u = u + 1
+        }
+        var owners : array<string> = methods.keys()
+        for var owner in owners {
+            if not defs.contains(owner) or owner.starts_with("koloq_") or kqtc.names.language_type(owner) {
+                for var d in methods[owner] {
+                    self._mark(kept, work, d)
+                }
+            }
+        }
+        u = 0
+        while u < self.units.len() {
+            var r : kqtc.format.object_relocation.ObjectRelocation = self.units[u].r
+            var i : int32 = 0
+            while i < r.globals.len() {
+                self._live_type(u, r.globals[i].type_id, live_types, defs, methods, kept, work)
+                i = i + 1
+            }
+            i = 0
+            while i < r.required_functions.len() {
+                if self._functions.contains(r.required_functions[i]) {
+                    self._mark(kept, work, self._functions[r.required_functions[i]])
+                }
+                i = i + 1
+            }
+            // a required type is live, and so are all its methods, its constructors among them
+            for var name in r.required_types {
+                self._live_type_named(name, live_types, defs, methods, kept, work)
+            }
+            // a function reference in a data slot, whatever holds it
+            self._mark_data_sites(kept, work, u, r.fn_refs, true)
+            self._mark_data_sites(kept, work, u, r.external_fn_refs, false)
+            u = u + 1
+        }
+        if self._functions.contains(entry) {
+            self._mark(kept, work, self._functions[entry])
+        }
+        if self._prune_exports {
+            // a dynamic library: what its own units export (its `__init__` among them), not what the libraries linked in do
+            u = 0
+            while u < self.units.len() {
+                if not self.units[u].dependency {
+                    var r : kqtc.format.object_relocation.ObjectRelocation = self.units[u].r
+                    var i : int32 = 0
+                    while i < r.exported_functions.len() {
+                        self._mark(kept, work, Def(u, r.exported_functions[i].offset))
+                        i = i + 1
+                    }
+                }
+                u = u + 1
+            }
+        }
+        var labels : array<string> = self._labels.keys()
+        var l : int32 = 0
+        while l < labels.len() {
+            var d : Def = self._labels[labels[l]]
+            var holder : int32 = kqtc.linker.link._function_of_word(self.units[d.unit].r.functions, d.index)
+            if holder >= 0 {
+                self._mark(kept, work, Def(d.unit, cast<uint32>(holder)))
+            }
+            l = l + 1
+        }
+        // what a live function reaches: the functions it calls or loads, the types it names; again with
+        // every method when `lang.reflect.create` is reached (an instance of any type, by name)
+        var all_methods : bool = false
+        var reach : map<int32, Reach> = {}                 // what each function of a unit refers to, made at the unit's first live function
+        while true {
+            while work.len() > 0 {
+                var d : Def = work.pop()
+                var r : kqtc.format.object_relocation.ObjectRelocation = self.units[d.unit].r
+                var f : kqtc.format.rtti.Func = r.functions[cast<int32>(d.index)]
+                if not reach.contains(d.unit) {
+                    reach[d.unit] = kqtc.linker.link._reach_of(r)
+                }
+                var x : Reach = reach[d.unit]
+                var fi : int32 = cast<int32>(d.index)
+                for var i in x.types[fi] {
+                    self._live_type(d.unit, r.type_refs[i].type_id, live_types, defs, methods, kept, work)
+                }
+                for var i in x.external_types[fi] {
+                    self._live_type_named(r.external_type_refs[i].name, live_types, defs, methods, kept, work)
+                }
+                for var p in f.params {
+                    self._live_type(d.unit, p.type_id, live_types, defs, methods, kept, work)
+                }
+                for var l in f.locals {
+                    self._live_type(d.unit, l.type_id, live_types, defs, methods, kept, work)
+                }
+                if f.return_type_id != 255 {
+                    self._live_type(d.unit, f.return_type_id, live_types, defs, methods, kept, work)
+                }
+                for var i in x.functions[fi] {
+                    if self._shared_function(r.fn_refs[i].name) {
+                        self._mark(kept, work, self._functions[r.fn_refs[i].name])
+                    } else {
+                        var local : int32 = x.local(r, r.fn_refs[i].name)
+                        if local >= 0 {
+                            self._mark(kept, work, Def(d.unit, cast<uint32>(local)))
+                        }
+                    }
+                }
+                for var i in x.external_functions[fi] {
+                    if self._functions.contains(r.external_fn_refs[i].name) {
+                        self._mark(kept, work, self._functions[r.external_fn_refs[i].name])
+                    }
+                }
+            }
+            // lang.reflect.create, by its flattened name
+            if all_methods or not self._reaches(kept, "lang_reflect_create") {
+                break
+            }
+            all_methods = true
+            for var owner in owners {
+                for var d in methods[owner] {
+                    self._mark(kept, work, d)
+                }
+            }
+        }
+        u = 0
+        while u < self.units.len() {
+            self._cut(self.units[u], u, kept)
+            u = u + 1
+        }
+    }
+
+    /# Whether a kept function's name starts with `prefix`. #/
+    fn _reaches(kept : map<string, bool>, prefix : string) -> bool {
+        var u : int32 = 0
+        while u < self.units.len() {
+            var r : kqtc.format.object_relocation.ObjectRelocation = self.units[u].r
+            var i : int32 = 0
+            while i < r.functions.len() {
+                if "{u}:{i}" in kept and r.pool.get(r.functions[i].name_idx).starts_with(prefix) {
+                    return true
+                }
+                i = i + 1
+            }
+            u = u + 1
+        }
+        return false
+    }
+
+    /# The type `id` of unit `u`'s table is live: its name, and through it its definition (`_live_type_named`). #/
+    fn _live_type(u : int32, id : uint32, var live : map<string, bool>, defs : map<string, Def>, methods : map<string, array<Def>>,
+                  var kept : map<string, bool>, var work : array<Def>) {
+        var types : kqtc.format.types.TypeTable = self.units[u].r.types
+        var at : int32 = types.find(id)
+        if at < 0 {
+            return
+        }
+        var td : kqtc.format.types.TypeDef = types.types[at]
+        if td.name != "" {
+            self._live_type_named(td.name, live, defs, methods, kept, work)
+        } else {
+            self._live_parts(u, td, live, defs, methods, kept, work)
+        }
+    }
+
+    /# The type named `name` is live: its methods, and the types it is made of. #/
+    fn _live_type_named(name : string, var live : map<string, bool>, defs : map<string, Def>, methods : map<string, array<Def>>,
+                        var kept : map<string, bool>, var work : array<Def>) {
+        if name in live {
+            return
+        }
+        live[name] = true
+        if name in methods {
+            for var d in methods[name] {
+                self._mark(kept, work, d)
+            }
+        }
+        if name in defs {
+            var d : Def = defs[name]
+            self._live_parts(d.unit, self.units[d.unit].r.types.types[cast<int32>(d.index)], live, defs, methods, kept, work)
+        }
+    }
+
+    /# The types the type `td` of unit `u` is made of: its parents, fields, elements, variant arms, base. #/
+    fn _live_parts(u : int32, td : kqtc.format.types.TypeDef, var live : map<string, bool>, defs : map<string, Def>,
+                   methods : map<string, array<Def>>, var kept : map<string, bool>, var work : array<Def>) {
+        for var p in td.parents {
+            self._live_type(u, p, live, defs, methods, kept, work)
+        }
+        for var f in td.fields {
+            self._live_type(u, f.type_id, live, defs, methods, kept, work)
+        }
+        for var e in td.elements {
+            self._live_type(u, e, live, defs, methods, kept, work)
+        }
+        for var v in td.variant_types {
+            self._live_type(u, v, live, defs, methods, kept, work)
+        }
+        if td.element_type_id != 0 {
+            self._live_type(u, td.element_type_id, live, defs, methods, kept, work)
+        }
+        if td.base_type_id != 0 {
+            self._live_type(u, td.base_type_id, live, defs, methods, kept, work)
+        }
+    }
+
+    fn _mark(var kept : map<string, bool>, var work : array<Def>, d : Def) {
+        var key : string = "{d.unit}:{d.index}"
+        if not kept.contains(key) {
+            kept[key] = true
+            work.append(d)
+        }
+    }
+
+    fn _mark_data_sites(var kept : map<string, bool>, var work : array<Def>, u : int32, refs : array<kqtc.format.object_relocation.SymbolSites>, local : bool) {
+        var i : int32 = 0
+        while i < refs.len() {
+            var k : int32 = 0
+            while k < refs[i].sites.len() {
+                if refs[i].sites[k].is_data() {
+                    if local and self._shared_function(refs[i].name) {
+                        self._mark(kept, work, self._functions[refs[i].name])
+                    } else if local {
+                        var idx : int32 = kqtc.linker.link._local_function(self.units[u].r, refs[i].name)
+                        if idx >= 0 {
+                            self._mark(kept, work, Def(u, cast<uint32>(idx)))
+                        }
+                    } else if self._functions.contains(refs[i].name) {
+                        self._mark(kept, work, self._functions[refs[i].name])
+                    }
+                }
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+
+    /# Removes the dead functions of `unit`: its words, records, sites and debug entries renumbered. #/
+    fn _cut(var unit : Unit, u : int32, kept : map<string, bool>) var {
+        var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+        var rd : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(unit.obj.text, encoding.binary.Endian.LITTLE)
+        var n : int32 = unit.obj.text.len() / 4
+        var words : array<uint32> = []
+        var i : int32 = 0
+        while i < n {
+            words.append(rd.get_u32())
+            i = i + 1
+        }
+        // every word belongs to a function, or the unit is left whole
+        var owner : array<int32> = []
+        i = 0
+        while i < n {
+            owner.append(-1)
+            i = i + 1
+        }
+        i = 0
+        while i < r.functions.len() {
+            var f : kqtc.format.rtti.Func = r.functions[i]
+            var w : int32 = cast<int32>(f.start)
+            while w < cast<int32>(f.end) and w < n {
+                if owner[w] >= 0 {
+                    return
+                }
+                owner[w] = i
+                w = w + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < n {
+            if owner[i] < 0 {
+                return
+            }
+            i = i + 1
+        }
+        var fn_map : array<int32> = []
+        var delta : array<int64> = []
+        var out : array<uint32> = []
+        var functions : array<kqtc.format.rtti.Func> = []
+        var all_live : bool = true
+        i = 0
+        while i < r.functions.len() {
+            var f : kqtc.format.rtti.Func = r.functions[i]
+            if "{u}:{i}" in kept {
+                var d : int64 = cast<int64>(out.len()) - cast<int64>(f.start)
+                fn_map.append(functions.len())
+                delta.append(d)
+                var w : int32 = cast<int32>(f.start)
+                while w < cast<int32>(f.end) {
+                    out.append(words[w])
+                    w = w + 1
+                }
+                functions.append(kqtc.linker.link._shifted(f, d))
+            } else {
+                fn_map.append(-1)
+                delta.append(0)
+                all_live = false
+            }
+            i = i + 1
+        }
+        if all_live {
+            return
+        }
+        // the fields table: each function reads its own block (`getf F` is entry field_base + F, the words
+        // never change); a kept function's block moves down to its new base, a dead one's goes
+        var bases : array<uint32> = []
+        for var bf in r.functions {
+            bases.append(bf.field_base)
+        }
+        bases.append(cast<uint32>(r.fields.len()))
+        var fields : array<kqtc.format.rtti.Field> = []
+        i = 0
+        var k2 : int32 = 0
+        while i < r.functions.len() {
+            if fn_map[i] >= 0 {
+                var start : uint32 = r.functions[i].field_base
+                var end : uint32 = cast<uint32>(r.fields.len())
+                for var b in bases {
+                    if b > start and b < end {
+                        end = b
+                    }
+                }
+                functions[k2].field_base = cast<uint32>(fields.len())
+                var at : uint32 = start
+                while at < end {
+                    fields.append(r.fields[cast<int32>(at)])
+                    at = at + 1
+                }
+                k2 = k2 + 1
+            }
+            i = i + 1
+        }
+        r.fields = fields
+        r.functions = functions
+        r.fn_refs = self._cut_symbol_sites(r.fn_refs, owner, fn_map, delta)
+        r.external_fn_refs = self._cut_symbol_sites(r.external_fn_refs, owner, fn_map, delta)
+        r.global_refs = self._cut_symbol_sites(r.global_refs, owner, fn_map, delta)
+        r.external_data_refs = self._cut_symbol_sites(r.external_data_refs, owner, fn_map, delta)
+        r.external_label_refs = self._cut_symbol_sites(r.external_label_refs, owner, fn_map, delta)
+        r.method_refs = self._cut_symbol_sites(r.method_refs, owner, fn_map, delta)
+        var signal_refs : array<kqtc.format.object_relocation.SignalSites> = []
+        for var g in r.signal_refs {
+            var kept : kqtc.format.object_relocation.SignalSites = kqtc.format.object_relocation.SignalSites(g.type_id, g.name)
+            kept.sites = self._cut_sites(g.sites, owner, fn_map, delta)
+            if kept.sites.len() > 0 {
+                signal_refs.append(kept)
+            }
+        }
+        r.signal_refs = signal_refs
+        var type_refs : array<kqtc.format.object_relocation.TypeSites> = []
+        i = 0
+        while i < r.type_refs.len() {
+            var t : kqtc.format.object_relocation.TypeSites = kqtc.format.object_relocation.TypeSites(r.type_refs[i].type_id)
+            t.sites = self._cut_sites(r.type_refs[i].sites, owner, fn_map, delta)
+            if t.sites.len() > 0 {
+                type_refs.append(t)
+            }
+            i = i + 1
+        }
+        r.type_refs = type_refs
+        var ext_types : array<kqtc.format.object_relocation.ExternalTypeSites> = []
+        i = 0
+        while i < r.external_type_refs.len() {
+            var x : kqtc.format.object_relocation.ExternalTypeSites = kqtc.format.object_relocation.ExternalTypeSites(r.external_type_refs[i].type_id, r.external_type_refs[i].name)
+            x.sites = self._cut_sites(r.external_type_refs[i].sites, owner, fn_map, delta)
+            ext_types.append(x)                      // kept even without a site: the type stays declared
+            i = i + 1
+        }
+        r.external_type_refs = ext_types
+        var field_refs : array<kqtc.format.object_relocation.FieldSites> = []
+        i = 0
+        while i < r.field_refs.len() {
+            var fs : kqtc.format.object_relocation.FieldSites = kqtc.format.object_relocation.FieldSites(r.field_refs[i].field_index)
+            fs.sites = self._cut_sites(r.field_refs[i].sites, owner, fn_map, delta)
+            if fs.sites.len() > 0 {
+                field_refs.append(fs)
+            }
+            i = i + 1
+        }
+        r.field_refs = field_refs
+        r.pool_refs = self._cut_sites(r.pool_refs, owner, fn_map, delta)
+        var exported : array<kqtc.format.object_relocation.NamedOffset> = []
+        i = 0
+        while i < r.exported_functions.len() {
+            var e : kqtc.format.object_relocation.NamedOffset = r.exported_functions[i]
+            if cast<int32>(e.offset) < fn_map.len() and fn_map[cast<int32>(e.offset)] >= 0 {
+                exported.append(kqtc.format.object_relocation.NamedOffset(e.name, cast<uint32>(fn_map[cast<int32>(e.offset)])))
+            }
+            i = i + 1
+        }
+        r.exported_functions = exported
+        var labels : array<kqtc.format.object_relocation.NamedOffset> = []
+        i = 0
+        while i < r.exported_labels.len() {
+            var e : kqtc.format.object_relocation.NamedOffset = r.exported_labels[i]
+            var w : int64 = kqtc.linker.link._moved_word(e.offset, owner, fn_map, delta)
+            if w >= 0 {
+                labels.append(kqtc.format.object_relocation.NamedOffset(e.name, cast<uint32>(w)))
+            }
+            i = i + 1
+        }
+        r.exported_labels = labels
+        if unit.obj.has_debug and unit.obj.debug_deferred {
+            // a library read without its debug section decoded: only what is kept is decoded
+            unit.obj.debug = kqtc.format.debug.decode_moved(unit.obj.debug_raw, owner, fn_map, delta)
+            unit.obj.debug_deferred = false
+            unit.obj.debug_raw = []
+        } else if unit.obj.has_debug {
+            self._cut_debug(unit.obj.debug, owner, fn_map, delta)
+        }
+        unit.kept_words = out
+        unit.pruned = true
+    }
+
+    fn _cut_symbol_sites(list : array<kqtc.format.object_relocation.SymbolSites>, owner : array<int32>, fn_map : array<int32>, delta : array<int64>) -> array<kqtc.format.object_relocation.SymbolSites> {
+        var out : array<kqtc.format.object_relocation.SymbolSites> = []
+        var i : int32 = 0
+        while i < list.len() {
+            var s : kqtc.format.object_relocation.SymbolSites = kqtc.format.object_relocation.SymbolSites(list[i].name)
+            s.sites = self._cut_sites(list[i].sites, owner, fn_map, delta)
+            if s.sites.len() > 0 {
+                out.append(s)
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /# The sites that survive, at their new place: a word of a live function moves with it, a
+       constant of a live function keeps its index under the function's new index, a data slot stays. #/
+    fn _cut_sites(sites : array<kqtc.format.object_relocation.Site>, owner : array<int32>, fn_map : array<int32>, delta : array<int64>) -> array<kqtc.format.object_relocation.Site> {
+        var out : array<kqtc.format.object_relocation.Site> = []
+        var i : int32 = 0
+        while i < sites.len() {
+            var s : kqtc.format.object_relocation.Site = sites[i]
+            if s.is_text() {
+                var w : int64 = kqtc.linker.link._moved_word(s.index, owner, fn_map, delta)
+                if w >= 0 {
+                    out.append(kqtc.format.object_relocation.Site.text(cast<uint32>(w)))
+                }
+            } else if s.is_constant() {
+                if cast<int32>(s.index) < fn_map.len() and fn_map[cast<int32>(s.index)] >= 0 {
+                    out.append(kqtc.format.object_relocation.Site.constant(cast<uint32>(fn_map[cast<int32>(s.index)]), s.k))
+                }
+            } else {
+                out.append(s)
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    fn _cut_debug(var d : kqtc.format.debug.DebugInfo, owner : array<int32>, fn_map : array<int32>, delta : array<int64>) {
+        var lines : array<kqtc.format.debug.LineEntry> = []
+        var i : int32 = 0
+        while i < d.lines.len() {
+            var l : kqtc.format.debug.LineEntry = d.lines[i]
+            var w : int64 = kqtc.linker.link._moved_word(l.bc_offset, owner, fn_map, delta)
+            if w >= 0 {
+                lines.append(kqtc.format.debug.LineEntry(cast<uint32>(w), l.file_idx, l.line, l.column))
+            }
+            i = i + 1
+        }
+        d.lines = lines
+        // a scope and a variable live in one function: both ends move with it; a dead function's
+        // scopes and variables go, a kept scope names its nearest kept ancestor
+        var scopes : array<kqtc.format.debug.ScopeEntry> = []
+        var scope_map : array<int32> = []
+        i = 0
+        while i < d.scopes.len() {
+            var s : kqtc.format.debug.ScopeEntry = d.scopes[i]
+            var w : int64 = kqtc.linker.link._moved_word(s.start, owner, fn_map, delta)
+            if w >= 0 {
+                var parent : int32 = s.parent
+                while parent >= 0 and parent < i and scope_map[parent] < 0 {
+                    parent = d.scopes[parent].parent
+                }
+                if parent >= 0 and parent < i {
+                    parent = scope_map[parent]
+                } else {
+                    parent = -1
+                }
+                scope_map.append(scopes.len())
+                scopes.append(kqtc.format.debug.ScopeEntry(cast<uint32>(w), cast<uint32>(cast<int64>(s.end_offset) + (w - cast<int64>(s.start))), parent, s.kind, s.name))
+            } else {
+                scope_map.append(-1)
+            }
+            i = i + 1
+        }
+        var variables : array<kqtc.format.debug.VariableEntry> = []
+        i = 0
+        while i < d.variables.len() {
+            var v : kqtc.format.debug.VariableEntry = d.variables[i]
+            var w : int64 = kqtc.linker.link._moved_word(v.start, owner, fn_map, delta)
+            var at : int32 = cast<int32>(v.scope_idx)
+            while at >= 0 and at < scope_map.len() and scope_map[at] < 0 {
+                at = d.scopes[at].parent
+            }
+            if w >= 0 and at >= 0 and at < scope_map.len() {
+                variables.append(kqtc.format.debug.VariableEntry(v.name, v.type_id, cast<uint32>(scope_map[at]), v.location_kind, v.location, cast<uint32>(w), cast<uint32>(cast<int64>(v.end_offset) + (w - cast<int64>(v.start)))))
+            }
+            i = i + 1
+        }
+        d.scopes = scopes
+        d.variables = variables
+        var inlines : array<kqtc.format.debug.InlineEntry> = []
+        i = 0
+        while i < d.inlines.len() {
+            var x : kqtc.format.debug.InlineEntry = d.inlines[i]
+            var w : int64 = kqtc.linker.link._moved_word(x.call_site, owner, fn_map, delta)
+            if w >= 0 {
+                inlines.append(kqtc.format.debug.InlineEntry(cast<uint32>(w), x.name, x.file, x.line))
+            }
+            i = i + 1
+        }
+        d.inlines = inlines
+    }
+}

@@ -1,0 +1,1436 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Linking objects (`doc/format/kqo.md`) into an executable, a **static library** or a
+dynamic library -- `kql`, objects and libraries; an executable keeps only the functions
+its entry reaches (`_prune`).
+
+ 1. the symbols: every exported function, global and label of every unit; an
+    external reference must name one of them (an executable: an error otherwise; a
+    library: the reference stays external);
+ 2. the sections: `.data` (opened by the null guard in an executable) and the
+    texts concatenated, `.bss` sizes accumulated, the pools merged (one entry per
+    distinct string) -- every function gets its merged index;
+ 3. the types: the merge (`kqtc.linker.rtti.merge_type_registries`) of the
+    units' type tables, which gives every unit's type ids their merged value;
+ 4. the relocations: every site of the units' blocks is patched -- a function by its
+    merged index (an operand `Bx`, a `K[]` entry, a `.data` slot), a global by its
+    merged index in the globals table, a field by its merged index in the fields table,
+    a type by its merged id, a method by its vtable slot, a pool string by its merged
+    offset (a `K[]` entry) or its absolute address (a `.data` slot of an executable);
+    the function records' type ids, ranges and constants follow; the merged block
+    keeps every site at its merged place, for a library;
+ 5. an executable: the RTTI section (`kqtc.format.rtti.Section`), the debug section
+    (word indexes shifted), the header with the ABI identity.
+    A **library** (`link_library`): an object file (`KQOF`, `doc/format/kqs.md`) of the
+    merged units -- their sections, the merged block with its exports, its unresolved
+    externals and every site -- that a later link takes as one unit. `.kqs` is its
+    extension.
+
+@since 1.0
+#/
+module kqtc.linker.link
+
+import encoding.binary
+import hash
+import io.file
+import kqtc.names
+import root
+import kqtc.format.errors
+import kqtc.format.headers
+import kqtc.format.sections
+import kqtc.format.types
+import kqtc.format.strings
+import kqtc.format.debug
+import kqtc.format.opcode
+import kqtc.format.rtti
+import kqtc.format.metadata
+import kqtc.format.object_file
+import kqtc.format.artifact
+import kqtc.format.compat
+import kqtc.format.object_relocation
+import kqtc.codegen.sections
+import kqtc.linker.loader
+import kqtc.linker.dynamic
+import kqtc.linker.ordering
+import kqtc.linker.rtti
+import kqtc.abi
+
+const USER_TYPE_ID_START : uint32 = 256
+const TYPE_NONE : uint32 = 255
+/#
+What `add_dynamic` takes of a dynamic library's RTTI section: the library's own types, the names
+of the types it takes from others (by id), and the names it writes for its types. Only its own
+types are kept whole: those it takes from others grow with a session of koloq-repl, each entry
+naming those of the entries before it.
+#/
+class _DynamicRtti {
+    /# The library's own types, their references made (`kqtc.linker.loader.reference_types`). #/
+    var own : array<kqtc.format.types.TypeDef>
+    /# The names of the types it takes from other libraries, by their id in it. #/
+    var external_names : map<string, string>
+    /# The names it writes for its types (`WrittenName`), by their id in it. #/
+    var written : map<string, string>
+    /# The place of each of its own types, by its id and by its name (`kqtc.linker.rtti.local_places`). #/
+    var ids : map<string, int32>
+    var names : map<string, int32>
+    /# The key of its RTTI section (`_bytes_key`). #/
+    var key : string
+
+    fn init() {
+        self.key = ""
+        self.own = []
+        self.external_names = {}
+        self.written = {}
+        self.ids = {}
+        self.names = {}
+    }
+}
+
+/# A key for the bytes `b`: their length and their checksum. #/
+fn _bytes_key(b : array<uint8>) -> string {
+    return cast<string>(b.len()) + "|" + cast<string>(hash.crc64(b))
+}
+
+/#
+The dynamic libraries a linker read, each decoded once by its bytes' length and checksum: the
+library's tables, its RTTI section, its compatibility section. A linker has one of its own; a
+caller that links again and again against the same libraries gives each linker the same one
+(`Linker.dynamic_libraries`): koloq-repl links each entry against the libraries of every entry
+before it, and decoding them each time grew with the square of the entries. What it gives is
+shared: its readers do not change it.
+#/
+export class DynamicLibraryCache {
+    var by_key : map<string, _DynamicRtti>
+    var files : map<string, kqtc.linker.loader.DynamicLibraryFile>
+    var compats : map<string, kqtc.format.compat.Section>
+    /# The merge's states after the imported types of the lists of libraries linked so far (`kqtc.linker.rtti.ImportedPrefix`). #/
+    var prefixes : kqtc.linker.rtti.ImportedPrefixes
+
+    fn init() {
+        self.by_key = {}
+        self.files = {}
+        self.compats = {}
+        self.prefixes = kqtc.linker.rtti.ImportedPrefixes()
+    }
+
+    /# The library at `path`, decoded when its bytes are not known yet; one that cannot be read or decoded throws, and is not kept. #/
+    fn file(path : string) var -> kqtc.linker.loader.DynamicLibraryFile {
+        var bytes : array<uint8> = io.file.read_bytes(path)
+        var key : string = kqtc.linker.link._bytes_key(bytes)
+        if self.files.contains(key) {
+            return self.files[key]
+        }
+        var f : kqtc.linker.loader.DynamicLibraryFile = kqtc.linker.loader.DynamicLibraryFile()
+        f.decode(bytes)
+        self.files[key] = f
+        return f
+    }
+
+    /#
+    The compatibility section of the library `file` read at `path`, as
+    `kqtc.format.artifact.library_compat` gives it: empty when the file is no library, has none,
+    or its section cannot be read.
+    #/
+    fn compat(path : string, file : kqtc.linker.loader.DynamicLibraryFile) var -> kqtc.format.compat.Section {
+        if file.compat.len() == 0 or (not path.ends_with(kqtc.names.library_ext()) and not path.ends_with(kqtc.names.dynamic_ext())) {
+            return kqtc.format.compat.Section()
+        }
+        var key : string = kqtc.linker.link._bytes_key(file.compat)
+        if self.compats.contains(key) {
+            return self.compats[key]
+        }
+        var section : kqtc.format.compat.Section = kqtc.format.compat.Section()
+        try {
+            section = kqtc.format.compat.Section.decode(file.compat)
+        } catch (e : Exception) {
+            // not a section this reader knows: none
+        }
+        self.compats[key] = section
+        return section
+    }
+
+    /#
+    The compatibility section of the library at `path`, a static or a dynamic one, as
+    `kqtc.format.artifact.library_compat` gives it, decoded when the file's bytes are not known
+    yet: empty when the file is no library, has none, or cannot be read.
+    #/
+    fn library_compat(path : string) var -> kqtc.format.compat.Section {
+        if not path.ends_with(kqtc.names.library_ext()) and not path.ends_with(kqtc.names.dynamic_ext()) {
+            return kqtc.format.compat.Section()
+        }
+        var bytes : array<uint8> = []
+        try {
+            bytes = io.file.read_bytes(path)
+        } catch (e : Exception) {
+            return kqtc.format.compat.Section()
+        }
+        var key : string = "file|" + kqtc.linker.link._bytes_key(bytes)
+        if self.compats.contains(key) {
+            return self.compats[key]
+        }
+        var section : kqtc.format.compat.Section = kqtc.format.compat.Section()
+        try {
+            var art : kqtc.format.artifact.CompiledArtifact = kqtc.format.artifact.CompiledArtifact.load_from_bytes(bytes)
+            if art.compat.len() > 0 {
+                section = kqtc.format.compat.Section.decode(art.compat)
+            }
+        } catch (e : Exception) {
+            // not a library this reader knows: no section
+        }
+        self.compats[key] = section
+        return section
+    }
+
+    /# The decoded section `rtti`, decoded when it is not known yet; a malformed one throws, and is not kept. #/
+    fn decoded(rtti : array<uint8>) var -> _DynamicRtti {
+        var key : string = kqtc.linker.link._bytes_key(rtti)
+        if self.by_key.contains(key) {
+            return self.by_key[key]
+        }
+        var section : kqtc.format.rtti.Section = kqtc.format.rtti.Section.decode(rtti)
+        var d : _DynamicRtti = _DynamicRtti()
+        for var t in kqtc.linker.loader.reference_types(section.types) {
+            if t.kind != cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+                d.own.append(t)
+            } else {
+                d.external_names["{t.type_id}"] = t.name
+            }
+        }
+        for var e in section.written_names {
+            d.written["{e.type_id}"] = e.name
+        }
+        kqtc.linker.rtti.local_places(d.own, d.ids, d.names)
+        d.key = key
+        self.by_key[key] = d
+        return d
+    }
+}
+
+/# A field offset an assembly unit leaves to the linker (`kqtc.asm.assemble.UNPLACED`). #/
+const UNPLACED : uint32 = 0xFFFF_FFFF
+const TYPE_POOL : uint32 = 14
+const TYPE_STRING : uint32 = 12
+/# The data section of an executable opens with 16 zero bytes: address 0 is never a global's. #/
+const NULL_GUARD : uint32 = 16
+const HEADER_SIZE : uint32 = 120
+/# The method of an actor call in its `K[]` entry: a vtable slot carries bit 63 (a function index does not). #/
+const METHOD_SLOT_BIT : uint64 = 0x8000_0000_0000_0000
+/# With bit 63, the slot is the rank of the message in an interface (an actor call through an `actor interface`):
+   the `K[]` entry after it holds the interface's type id (`rtti.md` §8.3). #/
+const INTERFACE_SLOT_BIT : uint64 = 0x0800_0000_0000_0000
+/#
+Whether an actor call that names a class also carries bit 59, the rank then taken in that
+class and translated by the VM into the actor's own: a later base of it ranks its methods
+otherwise (`rtti.md` 8.3). The constant after it names the class either way.
+#/
+const CLASS_RANKS_TRANSLATED : bool = true
+
+/# What follows the name of an instance of a generic class in the name of its marker function. #/
+const TEMPLATE_MARK : string = "@__template_"
+
+/#
+Whether the symbol `name` belongs to an instance of a generic class or struct: what it
+is a member of -- the part before `@` -- holds a `<`, which no identifier has and only
+the compiler writes (`collections_Stack<int32>@push_s0a606ff5da`).
+#/
+fn _of_instance(name : string) -> bool {
+    var at : int32 = name.find("@")
+    if at < 0 {
+        return false
+    }
+    return name.substring(0, at).contains("<")
+}
+
+/# The outcome of a link. #/
+export class LinkResult {
+    var ok : bool
+    var bytes : array<uint8>
+    var errors : array<string>
+    fn init() var {
+        self.ok = false
+        self.bytes = []
+        self.errors = []
+    }
+}
+
+/# Where a symbol is defined: the unit and the index (a function's, a global's) or word (a label's). #/
+class Def {
+    val unit : int32
+    val index : uint32
+    fn init(unit : int32, index : uint32) var {
+        self.unit = unit
+        self.index = index
+    }
+}
+
+/# One unit of the link -- an object or a library -- and where its parts land. #/
+class Unit {
+    var name : string
+    var obj : kqtc.format.object_file.ObjectFile
+    var r : kqtc.format.object_relocation.ObjectRelocation
+    var words : array<uint32>
+    var fn_base : uint32
+    var text_base : uint32
+    var data_base : uint32
+    var bss_base : uint32
+    var global_base : uint32
+    var field_base : uint32
+    var pool_map : map<uint32, uint32>
+    var lo : kqtc.linker.loader.LinkObject
+    var pruned : bool                         // the dead functions are out: `kept_words` is the text
+    var kept_words : array<uint32>
+    var dependency : bool                     // a library linked in (not one of the units being linked)
+    var content : array<uint8>                // its file's SHA-256, when it is one
+    fn init(name : string, obj : kqtc.format.object_file.ObjectFile) var {
+        self.name = name
+        self.obj = obj
+        self.r = obj.relocation
+        self.words = []
+        self.fn_base = 0
+        self.text_base = 0
+        self.data_base = 0
+        self.bss_base = 0
+        self.global_base = 0
+        self.field_base = 0
+        self.pool_map = {}
+        self.lo = kqtc.linker.loader.LinkObject(name, name)
+        self.pruned = false
+        self.kept_words = []
+        self.dependency = false
+        self.content = []
+    }
+}
+
+/# The link of units into an executable or a library. #/
+export partial class Linker {
+    var units : array<Unit>
+    var errors : array<string>
+    var _library : bool
+    /# A dynamic library's binding: lazy (LAZY_BINDING), or at load (`--bind-now`: BIND_NOW). #/
+    var lazy_binding : bool
+    /# A dynamic library's init and fini functions by name (`kql --init f`, `--fini f`); "" for the
+       generator's `__init__<module>` and `__fini__<module>`. #/
+    var init_function : string
+    var fini_function : string
+    /# The merged metadata block an executable carries (its block header included): the APIs it was
+       compiled against, which the loader checks a `.kqd` against at `dl_open` (L8). Empty: none. #/
+    var metadata : array<uint8>
+    var _functions : map<string, Def>
+    var _templates : map<string, Def>
+    var _template_names : map<string, string>
+    var _globals : map<string, Def>
+    var _labels : map<string, Def>
+    var _pool : kqtc.format.sections.ConstantPool
+    var _pool_by_value : map<string, uint32>
+    var _pool_next : uint32
+    var _pool_bytes : array<uint8>
+    var _merged : kqtc.linker.rtti.MergedTypes
+    var _out : kqtc.format.object_relocation.ObjectRelocation
+    var _text : array<uint32>
+    var _data : array<uint8>
+    var _bss_size : uint32
+    var _debug : kqtc.format.debug.DebugInfo
+    var _has_debug : bool
+    var _fn_sites : map<string, int32>
+    var _ext_fn_sites : map<string, int32>
+    var _global_sites : map<string, int32>
+    var _ext_data_sites : map<string, int32>
+    var _ext_label_sites : map<string, int32>
+    var _type_sites : map<uint32, int32>
+    var _ext_type_sites : map<uint32, int32>
+    var _field_sites : map<uint32, int32>
+    var _method_sites : map<string, int32>
+    var _externals : map<string, bool>
+    var _seen_names : map<string, bool>
+    // The dynamic libraries the link was given: their names, the functions they
+    // export (name -> library), their types (imported into the merged registry), and what the
+    // output imports: the function names in import order, each one's library, and the K[]
+    // entries that hold a reference to an import (function, entry, import).
+    var _dyn_names : array<string>
+    /# Each dynamic library linked against, as `path` and the ABI identity it carries. #/
+    var _dyn_abis : array<array<string>>
+    var _dyn_exports : map<string, int32>
+    /# The compatibility section of each dynamic library linked against that has one, by its module's name (`compat.md` 4.1). #/
+    var _dyn_compat : map<string, kqtc.format.compat.Section>
+    var _dyn_types : kqtc.linker.rtti.ImportedTypes
+    /# The RTTI sections of dynamic libraries already decoded; a caller may share one between linkers. #/
+    var dynamic_libraries : DynamicLibraryCache
+    var _imports : array<string>
+    var _import_index : map<string, int32>
+    var _import_lib : array<int32>
+    /# The dynamic libraries whose classes or actors the code names (a `spawn`, a `cast`): loaded though no function of theirs is imported. #/
+    var _type_libs : map<int32, bool>
+    var _kreloc_fn : array<uint32>
+    var _kreloc_k : array<uint32>
+    var _kreloc_import : array<uint32>
+    var _prune_exports : bool                 // a dynamic library: pruned from its exports, its externals checked
+
+    fn init() var {
+        self.units = []
+        self.errors = []
+        self._library = false
+        self.lazy_binding = true
+        self.init_function = ""
+        self.fini_function = ""
+        self.metadata = []
+        self._functions = {}
+        self._globals = {}
+        self._labels = {}
+        self._templates = {}
+        self._template_names = {}
+        self._pool = kqtc.format.sections.ConstantPool()
+        self._pool_by_value = {}
+        self._pool_next = 0
+        self._pool_bytes = []
+        self._merged = kqtc.linker.rtti.MergedTypes()
+        self._out = kqtc.format.object_relocation.ObjectRelocation()
+        self._text = []
+        self._data = []
+        self._bss_size = 0
+        self._debug = kqtc.format.debug.DebugInfo()
+        self._has_debug = false
+        self._fn_sites = {}
+        self._ext_fn_sites = {}
+        self._global_sites = {}
+        self._ext_data_sites = {}
+        self._ext_label_sites = {}
+        self._type_sites = {}
+        self._ext_type_sites = {}
+        self._field_sites = {}
+        self._method_sites = {}
+        self._externals = {}
+        self._seen_names = {}
+        self._dyn_abis = []
+        self._dyn_names = []
+        self._dyn_exports = {}
+        self._dyn_compat = {}
+        self._dyn_types = kqtc.linker.rtti.ImportedTypes()
+        self.dynamic_libraries = DynamicLibraryCache()
+        self._imports = []
+        self._import_index = {}
+        self._import_lib = []
+        self._type_libs = {}
+        self._kreloc_fn = []
+        self._kreloc_k = []
+        self._kreloc_import = []
+        self._prune_exports = false
+    }
+
+    /# Add a unit (an object or a library, decoded, of `OBJECT_VERSION`). #/
+    fn add(name : string, obj : kqtc.format.object_file.ObjectFile) var {
+        if not kqtc.linker.link._current(self.errors, name, obj) {
+            return
+        }
+        self.units.append(Unit(name, obj))
+    }
+
+    /#
+     Whether every dynamic library linked against runs with the ABI identity `abi` of the
+     output (`kqtc.abi.accepts`: the same identity, or from the first release candidate the
+     same major and format with a version not newer): one built for another (another revision
+     of the formats, whose names and layouts are not these) is refused, both identities said.
+    #/
+    fn _same_abi(abi : string) var -> bool {
+        var same : bool = true
+        for var d in self._dyn_abis {
+            if abi.len() > 0 and not kqtc.abi.accepts(abi, d[1]) {
+                var told : string = d[1]
+                if told.len() == 0 {
+                    told = "a format without one"
+                }
+                self.errors.append("KQL-E008: " + d[0] + ": ABI mismatch: the library was built for " + told + ", this toolchain writes " + abi + " -- rebuild it")
+                same = false
+            }
+        }
+        return same
+    }
+
+    /# Add a library linked in (an `.kqs`): a unit a dynamic library's pruning starts from no export of;
+       `content` is its file's SHA-256, listed in the output's compatibility section (`linked`). #/
+    fn add_dependency(name : string, obj : kqtc.format.object_file.ObjectFile, content : array<uint8>) var {
+        if not kqtc.linker.link._current(self.errors, name, obj) {
+            return
+        }
+        var unit : Unit = Unit(name, obj)
+        unit.dependency = true
+        unit.content = content
+        self.units.append(unit)
+    }
+
+    /# A dynamic library (`.kqd` of version 2) the output imports from, at `path`: the functions it exports are
+       reached by `callx` through the imports table, its types join the merged registry (the loader matches them
+       by name when the library is loaded). #/
+    fn add_dynamic(name : string, path : string) var {
+        var file : kqtc.linker.loader.DynamicLibraryFile = kqtc.linker.loader.DynamicLibraryFile()
+        try {
+            file = self.dynamic_libraries.file(path)
+        } catch (e : root.Exception) {
+            self.errors.append("KQL-E006: Failed to load " + path + ": " + e.what())
+            return
+        }
+        self._dyn_abis.append([path, file.abi])
+        var section : kqtc.format.compat.Section = self.dynamic_libraries.compat(path, file)
+        if not section.is_empty() {
+            self._dyn_compat[name.ends_with(kqtc.names.dynamic_ext()) ? name.substring(0, name.len() - 4) : name] = section
+        }
+        var lib : int32 = self._dyn_names.len()
+        self._dyn_names.append(name)
+        var i : int32 = 0
+        while i < file.exports.len() {
+            var ex : kqtc.linker.loader.DynamicExport = file.exports[i]
+            if ex.sym_type == kqtc.linker.loader.SymbolType.FUNCTION and not self._dyn_exports.contains(ex.name) {
+                self._dyn_exports[ex.name] = lib
+            }
+            i = i + 1
+        }
+        var names : map<string, string> = {}
+        self._dyn_types.external_names.append(names)
+        var lib_written : map<string, string> = {}
+        self._dyn_types.written.append(lib_written)
+        self._dyn_types.starts.append(self._dyn_types.types.len())
+        var no_ids : map<string, int32> = {}
+        self._dyn_types.local_ids.append(no_ids)
+        var no_names : map<string, int32> = {}
+        self._dyn_types.local_names.append(no_names)
+        // a library without types adds none: any one of them is the same to the merge
+        self._dyn_types.keys.append(file.rtti.len() == 0 ? "-" : "")
+        if file.rtti.len() == 0 {
+            return
+        }
+        var own : array<kqtc.format.types.TypeDef> = []
+        try {
+            // Decoded once for the cache this linker was given, and shared with it: the merge of
+            // the registries only reads the library's types and its tables of names and places -- it
+            // inserts a copy of each type (`_clone`) and gives that copy new lists of ids.
+            // (Frozen, the cache fills the frozen region in a long session: the frontend's
+            // metadata already takes most of it.)
+            var decoded : _DynamicRtti = self.dynamic_libraries.decoded(file.rtti)
+            own = decoded.own
+            self._dyn_types.external_names[lib] = decoded.external_names
+            self._dyn_types.written[lib] = decoded.written
+            self._dyn_types.local_ids[lib] = decoded.ids
+            self._dyn_types.local_names[lib] = decoded.names
+            self._dyn_types.keys[lib] = decoded.key
+        } catch (e : root.Exception) {
+            self.errors.append("KQL-E007: " + path + ": its RTTI section is malformed: " + e.what())
+            return
+        }
+        for var t in own {
+            self._dyn_types.types.append(t)
+            self._dyn_types.libs.append(lib)
+        }
+    }
+
+    /# The index of `name` in the imports table, given one on its first use. #/
+    fn _import_of(name : string) var -> int32 {
+        if name in self._import_index {
+            return self._import_index[name]
+        }
+        var idx : int32 = self._imports.len()
+        self._import_index[name] = idx
+        self._imports.append(name)
+        self._import_lib.append(self._dyn_exports[name])
+        return idx
+    }
+
+    /# The dynamic libraries some import comes from, or whose classes the code names, in the order they were given: what the loader loads first. #/
+    fn _dependencies() -> array<string> {
+        var out : array<string> = []
+        var l : int32 = 0
+        while l < self._dyn_names.len() {
+            if self._import_lib.contains(l) or l in self._type_libs {
+                out.append(self._dyn_names[l])
+            }
+            l = l + 1
+        }
+        return out
+    }
+
+    /# The content of the imports block of an executable (`doc/format/kqx.md` §8.1), the block `IMPT` after the
+       fields table of its RTTI section: the dependencies, the imported functions (pool indexes), the K[] references.
+       Empty without imports and dependencies. #/
+    fn _imports_block(pool : kqtc.format.strings.StringPool) -> array<uint8> {
+        var deps : array<string> = self._dependencies()
+        if self._imports.len() == 0 and deps.len() == 0 {
+            return []
+        }
+        var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        w.put_u32(cast<uint32>(deps.len()))
+        for var dep in deps {
+            w.put_u32(pool.index_of(dep))
+        }
+        w.put_u32(cast<uint32>(self._imports.len()))
+        for var name in self._imports {
+            w.put_u32(pool.index_of(name))
+        }
+        w.put_u32(cast<uint32>(self._kreloc_fn.len()))
+        var i : int32 = 0
+        while i < self._kreloc_fn.len() {
+            w.put_u32(self._kreloc_fn[i])
+            w.put_u32(self._kreloc_k[i])
+            w.put_u32(self._kreloc_import[i])
+            i = i + 1
+        }
+        return w.bytes()
+    }
+
+    /# The link's work up to the merged block; false when an error stopped it. #/
+    fn _prepare(entry : string) var -> bool {
+        if self.errors.len() > 0 {
+            return false
+        }
+        self._check_compat()
+        if self.errors.len() > 0 {
+            return false
+        }
+        self._symbols()
+        if not self._library or self._prune_exports {
+            // the dead functions leave before anything is laid out; the symbols are read again
+            self._prune(entry)
+            self._functions = {}
+            self._labels = {}
+            self._globals = {}
+            self._templates = {}
+            self._template_names = {}
+            self._symbols()
+            self._check_externals()
+        }
+        if self.errors.len() > 0 {
+            return false
+        }
+        self._sections()
+        self._types()
+        self._relocate()
+        return self.errors.len() == 0
+    }
+
+    /# Link into an executable whose entry function is `entry`. #/
+    fn link(entry : string, heap_size : uint64, stack_size : uint64, abi : string) var -> LinkResult {
+        var result : LinkResult = LinkResult()
+        if not self._same_abi(abi) {
+            result.errors = self.errors
+            return result
+        }
+        self._library = false
+        if not self._prepare(entry) {
+            result.errors = self.errors
+            return result
+        }
+        if not self._functions.contains(entry) {
+            result.errors.append("KQL-E009: Entry point '" + entry + "' not found: no unit exports that function")
+            return result
+        }
+        self._drop_dead_types()
+        var section : kqtc.format.rtti.Section = kqtc.format.rtti.Section()
+        section.pool = self._out.pool
+        section.types = self._encoded_table()
+        section.exclusives = self._exclusive_ids(section.types)
+        section.receivers = self._receivers()
+        section.fn_sigs = self._fn_sigs()
+        section.written_names = self._written_names()
+        var i : int32 = 0
+        while i < self._out.globals.len() {
+            var g : kqtc.format.object_relocation.ObjGlobal = self._out.globals[i]
+            section.pool.add(g.name)
+            var rg : kqtc.format.rtti.Global = kqtc.format.rtti.Global(g.offset, g.type_id, self._size_of(g.type_id), not g.in_data, section.pool.index_of(g.name))
+            rg.flags = g.flags
+            section.globals.append(rg)
+            i = i + 1
+        }
+        i = 0
+        while i < self._pool.entries.len() {
+            section.pool_offsets.append(self._pool.offsets[i])
+            section.pool_types.append(TYPE_POOL)
+            i = i + 1
+        }
+        section.functions = self._out.functions
+        section.fields = self._out.fields
+        for var dep in self._dependencies() {
+            section.pool.add(dep)
+        }
+        for var imp in self._imports {
+            section.pool.add(imp)
+        }
+        section.imports = self._imports_block(section.pool)
+        var rtti_bytes : array<uint8> = section.encode()
+        var debug_bytes : array<uint8> = []
+        if self._has_debug {
+            debug_bytes = self._debug.encode()
+        }
+        var text_bytes : array<uint8> = self._text_bytes()
+        var e : Def = self._functions[entry]
+        var entry_word : uint32 = self._out.functions[cast<int32>(self.units[e.unit].fn_base + e.index)].start
+        var header : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader()
+        header.version_major = 2
+        header.abi = abi
+        header.entry_point = entry_word
+        header.data_size = cast<uint32>(self._data.len())
+        header.bss_size = self._bss_size
+        header.pool_size = cast<uint32>(self._pool_bytes.len())
+        header.text_size = cast<uint32>(text_bytes.len())
+        header.rtti_size = cast<uint32>(rtti_bytes.len())
+        header.debug_size = cast<uint32>(debug_bytes.len())
+        header.heap_size = heap_size
+        header.stack_size = stack_size
+        header.data_offset = HEADER_SIZE
+        header.pool_offset = header.data_offset + header.data_size
+        header.text_offset = header.pool_offset + header.pool_size
+        header.rtti_offset = header.text_offset + header.text_size
+        header.debug_offset = header.rtti_offset + header.rtti_size
+        if self.metadata.len() > 0 {
+            header.metadata_offset = header.debug_offset + header.debug_size
+            header.metadata_size = cast<uint32>(self.metadata.len())
+        }
+        // the compatibility section, after everything else (`compat.md` 1)
+        var compat_bytes : array<uint8> = []
+        var merged : kqtc.format.compat.Section = self._merged_compat(false)
+        if not merged.is_empty() {
+            compat_bytes = merged.encode()
+            header.compat_offset = header.debug_offset + header.debug_size + cast<uint32>(self.metadata.len())
+            header.compat_size = cast<uint32>(compat_bytes.len())
+        }
+        var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        header.serialize(w)
+        result.bytes = w.bytes() + self._data + self._pool_bytes + text_bytes + rtti_bytes + debug_bytes + self.metadata + compat_bytes
+        result.ok = true
+        return result
+    }
+
+    /# Link into a static library named `name`: an object file of the merged units, with the
+       compiler's merged metadata block `metadata` (none when empty). #/
+    fn link_library(name : string, metadata : array<uint8>) var -> LinkResult {
+        var result : LinkResult = LinkResult()
+        self._library = true
+        if not self._prepare("") {
+            result.errors = self.errors
+            return result
+        }
+        var obj : kqtc.format.object_file.ObjectFile = kqtc.format.object_file.ObjectFile(name)
+        obj.has_data = true
+        obj.data = self._data
+        obj.has_bss = true
+        obj.bss_size = cast<int32>(self._bss_size)
+        obj.has_pool = true
+        obj.pool = self._pool
+        obj.has_text = true
+        obj.text = self._text_bytes()
+        obj.has_relocation = true
+        self._out.types = self._encoded_table()
+        self._out.receivers = self._library_receivers()
+        self._out.fn_sigs = self._fn_sigs()
+        self._out.written_names = self._written_names()
+        obj.relocation = self._out
+        if self._has_debug {
+            obj.has_debug = true
+            obj.debug = self._debug
+        }
+        obj.set_metadata_block(metadata)
+        var merged : kqtc.format.compat.Section = self._merged_compat(false)
+        if not merged.is_empty() {
+            obj.has_compat = true
+            obj.compat = merged
+        }
+        result.bytes = obj.encode()
+        result.ok = true
+        return result
+    }
+
+    /#
+     What each unit depends on in a library the link has (`compat.md` 4.1): every declaration it
+     uses is offered by that library with the same fingerprint, else the link fails, naming the
+     unit, the library and the first declaration that differs (`KQL-E004`), by its source's name.
+     The libraries are those linked in and the dynamic libraries linked against. A library or a
+     unit without the section is not checked.
+    #/
+    fn _check_compat() var {
+        var offered : map<string, map<string, string>> = {}     // a library -> each name it offers -> its declaration
+        var kinds : map<string, uint32> = {}                     // a library's name and an offer's -> its kind
+        for var unit in self.units {
+            if unit.obj.has_compat {
+                var names : map<string, string> = {}
+                for var o in unit.obj.compat.offers {
+                    var name : string = kqtc.format.compat.name_of(o.declaration)
+                    names[name] = o.declaration
+                    kinds[unit.name + " " + name] = o.kind
+                }
+                offered[unit.name] = names
+            }
+        }
+        for var lib in self._dyn_compat.keys() {
+            if lib in offered {
+                continue
+            }
+            var names : map<string, string> = {}
+            for var o in self._dyn_compat[lib].offers {
+                var name : string = kqtc.format.compat.name_of(o.declaration)
+                names[name] = o.declaration
+                kinds[lib + " " + name] = o.kind
+            }
+            offered[lib] = names
+        }
+        for var unit in self.units {
+            if not unit.obj.has_compat {
+                continue
+            }
+            for var d in unit.obj.compat.depends {
+                if not offered.contains(d.library) or d.library == unit.name {
+                    continue
+                }
+                var names : map<string, string> = offered[d.library]
+                for var use in d.uses {
+                    var name : string = kqtc.format.compat.name_of(use)
+                    var how : string = ""
+                    if not names.contains(name) {
+                        how = kqtc.format.compat.readable(name, d.library) + " is gone"
+                    } else if names[name] != use {
+                        how = kqtc.format.compat.kind_word(kinds[d.library + " " + name]) + " " + kqtc.format.compat.readable(name, d.library) + " changed"
+                    }
+                    if how != "" {
+                        self.errors.append("KQL-E004: " + unit.name + " was compiled against another API of " + d.library + " (" + how + "): rebuild " + unit.name)
+                        break
+                    }
+                }
+            }
+        }
+        self._check_dynamic_compat(offered, kinds)
+    }
+
+    /#
+     Whether a unit of the link was not compiled by `kqc`: its object has no `module_data`
+     record, which only `kqc` writes. The toolchain's own standard library, whose `base` and
+     `actor` are assembled from NXA, is not counted: its package is `std`.
+    #/
+    fn _has_code_not_from_nxc() -> bool {
+        for var unit in self.units {
+            if not kqtc.linker.link._compiled_by_nxc(unit.obj) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /#
+     What each dynamic library linked against shares with what this link puts in the binary,
+     as the virtual machine checks it when it loads the library (`compat.md` 4.2): a library
+     both link in has the same package version and the same offers, and what the dynamic
+     library depends on in a library linked in here is offered with the same fingerprint.
+     Either is refused now (`KQL-E004`) rather than when the program runs.
+    #/
+    fn _check_dynamic_compat(offered : map<string, map<string, string>>, kinds : map<string, uint32>) var {
+        var here : map<string, kqtc.format.compat.Linked> = {}
+        for var l in self._merged_compat(false).linked {
+            here[l.library] = l
+        }
+        for var lib in self._dyn_compat.keys() {
+            var c : kqtc.format.compat.Section = self._dyn_compat[lib]
+            for var l in c.linked {
+                if not here.contains(l.library) {
+                    continue
+                }
+                var h : kqtc.format.compat.Linked = here[l.library]
+                if h.package_version == l.package_version and h.offers == l.offers {
+                    continue
+                }
+                var why : string = h.package_version == l.package_version ? "the same version, other offers" : "two versions"
+                self.errors.append("KQL-E004: " + lib + ".kqd links `" + l.library + "` " + kqtc.linker.link._version_or(l.package_version)
+                                   + ", the link links `" + l.library + "` " + kqtc.linker.link._version_or(h.package_version) + ": " + why
+                                   + ": rebuild one against the other")
+            }
+            for var d in c.depends {
+                if not offered.contains(d.library) or d.library in self._dyn_compat {
+                    continue
+                }
+                var names : map<string, string> = offered[d.library]
+                for var use in d.uses {
+                    var name : string = kqtc.format.compat.name_of(use)
+                    var how : string = ""
+                    if not names.contains(name) {
+                        how = kqtc.format.compat.readable(name, d.library) + " is gone"
+                    } else if names[name] != use {
+                        how = kqtc.format.compat.kind_word(kinds[d.library + " " + name]) + " " + kqtc.format.compat.readable(name, d.library) + " changed"
+                    }
+                    if how != "" {
+                        self.errors.append("KQL-E004: " + lib + ".kqd was compiled against another API of " + d.library + " (" + how + "): rebuild " + lib)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    /#
+     The compatibility section of what the link writes (`compat.md` 1): the union of its units'
+     offers, and of their depends less the libraries it links in (their declarations are then
+     its own); the package of the first of its own units that names one -- a library linked in
+     names its own package, never the program's (none, for a program built without one). A dynamic library offers what its own
+     units do (`own_units_only`): the static libraries linked into it are not exported.
+    #/
+    fn _merged_compat(own_units_only : bool) -> kqtc.format.compat.Section {
+        var merged : kqtc.format.compat.Section = kqtc.format.compat.Section()
+        var own : map<string, bool> = {}
+        for var unit in self.units {
+            own[unit.name] = true
+        }
+        for var unit in self.units {
+            if not unit.obj.has_compat {
+                continue
+            }
+            var c : kqtc.format.compat.Section = unit.obj.compat
+            if merged.package_name == "" and c.package_name != "" and not unit.dependency {
+                merged.package_name = c.package_name
+                merged.package_version = c.package_version
+            }
+            if not (own_units_only and unit.dependency) {
+                merged.offers.extend(c.offers)
+            }
+            if unit.dependency {
+                // a library linked in, and those it linked in itself
+                var l : kqtc.format.compat.Linked = kqtc.format.compat.Linked(unit.name)
+                l.package_name = c.package_name
+                l.package_version = c.package_version
+                l.offers = kqtc.format.compat.offers_fingerprint(c)
+                l.content = unit.content
+                merged.linked.append(l)
+                merged.linked.extend(c.linked)
+            }
+            for var d in c.depends {
+                if d.library in own {
+                    continue
+                }
+                var into : kqtc.format.compat.Dependency = merged.dependency(d.library)
+                if into.package_name == "" {
+                    into.package_name = d.package_name
+                    into.package_version = d.package_version
+                }
+                into.optional = into.optional or d.optional
+                into.uses.extend(d.uses)
+            }
+        }
+        merged.sort()
+        return merged
+    }
+
+    /# Link into a dynamic library named `name` (`doc/format/kqd.md`; `kql -kqd`): the merged
+       units' text in words, the RTTI section an executable carries (the library's own types, globals, functions
+       with their K[] and fields: the loader imports the types into the program's table and remaps every id), the
+       functions the units export by their index in the functions table, the exported globals by their address in
+       the library's region, and the K[] relocations the loader applies once the types are imported -- `TYPE_ID`
+       for a type operand, `TEXT_BASE_OFFSET` for a function reference (it becomes `KQVM_FNREF(lib, index)`);
+       `abi` is the toolchain's ABI identity the loader checks, `metadata` the compiler's merged metadata block. #/
+    fn link_dynamic(name : string, abi : string, metadata : array<uint8>) var -> LinkResult {
+        var result : LinkResult = LinkResult()
+        if not self._same_abi(abi) {
+            result.errors = self.errors
+            return result
+        }
+        self._library = true
+        self._prune_exports = true
+        if not self._prepare("") {
+            result.errors = self.errors
+            return result
+        }
+        var section : kqtc.format.rtti.Section = kqtc.format.rtti.Section()
+        section.pool = self._out.pool
+        section.types = self._encoded_table()
+        section.exclusives = self._exclusive_ids(section.types)
+        section.receivers = self._receivers()
+        section.fn_sigs = self._fn_sigs()
+        section.written_names = self._written_names()
+        var i : int32 = 0
+        while i < self._out.globals.len() {
+            var g : kqtc.format.object_relocation.ObjGlobal = self._out.globals[i]
+            section.pool.add(g.name)
+            var rg : kqtc.format.rtti.Global = kqtc.format.rtti.Global(g.offset, g.type_id, self._size_of(g.type_id), not g.in_data, section.pool.index_of(g.name))
+            rg.flags = g.flags
+            section.globals.append(rg)
+            i = i + 1
+        }
+        i = 0
+        while i < self._pool.entries.len() {
+            section.pool_offsets.append(self._pool.offsets[i])
+            section.pool_types.append(TYPE_POOL)
+            i = i + 1
+        }
+        section.functions = self._out.functions
+        section.fields = self._out.fields
+        section.has_owned = true
+        section.owned = kqtc.linker.link.owned_types(section.types, kqtc.linker.link.owned_modules(name, metadata))
+        var dyn : kqtc.linker.dynamic.DynamicWriter = kqtc.linker.dynamic.DynamicWriter()
+        dyn.version_major = 2
+        dyn.abi = abi
+        dyn.data = self._data
+        dyn.bss_size = self._bss_size
+        dyn.pool = self._pool_bytes
+        dyn.text = self._text_bytes()
+        dyn.rtti = section.encode()
+        dyn.metadata = metadata
+        // what it offers and what it depends on (`compat.md` 1), after the metadata
+        var merged : kqtc.format.compat.Section = self._merged_compat(true)
+        if not merged.is_empty() {
+            dyn.compat = merged.encode()
+        }
+        if self._has_debug {
+            dyn.debug = self._debug.encode()
+        }
+        // the binding (`--bind-now`: BIND_NOW, lazy otherwise), as the header says it
+        dyn.flags = self.lazy_binding ? cast<uint8>(1) : cast<uint8>(4)
+        if self._has_code_not_from_nxc() {
+            dyn.flags |= kqtc.linker.dynamic.FLAG_FROM_NXA
+        }
+        // the fini: `kql --fini f`, or the generator's `__fini__<module>` (`kqc --fini f` calls f from it); its index + 1
+        var fini_name : string = "__fini__" + name.replace(".", "_")
+        if self.fini_function != "" {
+            fini_name = self.fini_function
+            if not self._functions.contains(fini_name) {
+                self.errors.append("KQL-E010: --fini " + fini_name + ": no exported function of that name")
+            }
+        }
+        if fini_name in self._functions {
+            var df : Def = self._functions[fini_name]
+            dyn.fini_offset = self.units[df.unit].fn_base + df.index + 1
+        }
+        // the init: `kql --init f`, or the module's `__init__`; its index + 1 (the loader runs it once, through
+        // the VM's nested call)
+        var init_name : string = "__init__" + name.replace(".", "_")
+        if self.init_function != "" {
+            init_name = self.init_function
+            if not self._functions.contains(init_name) {
+                self.errors.append("KQL-E010: --init " + init_name + ": no exported function of that name")
+            }
+        }
+        if init_name in self._functions {
+            var di : Def = self._functions[init_name]
+            dyn.init_offset = self.units[di.unit].fn_base + di.index + 1
+        }
+        // the exports: every function the library's own units export (not the libraries linked in), by its
+        // index in the functions table; the exported globals
+        for var fname in kqtc.linker.ordering.sorted_strings(self._functions.keys()) {
+            var d : Def = self._functions[fname]
+            if self.units[d.unit].dependency {
+                continue
+            }
+            dyn.add_export(kqtc.linker.dynamic.DynExportEntry(fname, kqtc.linker.dynamic.SYM_FUNCTION, self.units[d.unit].fn_base + d.index, 0, 0))
+        }
+        for var gname in kqtc.linker.ordering.sorted_strings(self._globals.keys()) {
+            var d : Def = self._globals[gname]
+            if self.units[d.unit].dependency {
+                continue
+            }
+            var g : kqtc.format.object_relocation.ObjGlobal = self.units[d.unit].r.globals[cast<int32>(d.index)]
+            dyn.add_export(kqtc.linker.dynamic.DynExportEntry(gname, kqtc.linker.dynamic.SYM_DATA, cast<uint32>(self._global_address(d)), self._size_of(self._type(d.unit, g.type_id)), self._type(d.unit, g.type_id)))
+        }
+        // the exported types: their merged id (the loader imports them into the program's table)
+        for var tname in kqtc.linker.ordering.sorted_strings(self._out.exported_types) {
+            var ti : int32 = self._merged.table.find_by_name(tname)
+            if ti >= 0 {
+                var tid : uint32 = self._merged.table.types[ti].type_id
+                dyn.add_export(kqtc.linker.dynamic.DynExportEntry(tname, kqtc.linker.dynamic.SYM_TYPE, 0, self._size_of(tid), tid))
+            }
+        }
+        // a data slot holding a pool string (a global's constant value): the offset of the string in the
+        // library's block (DATA then POOL), rebased by the loader (`DATA_BASE_OFFSET`)
+        for var psite in self._out.pool_refs {
+            if psite.is_data() {
+                var rel : uint64 = kqtc.linker.link._read_u64(self._data, psite.index) + cast<uint64>(self._data.len())
+                self._put_u64(psite.index, rel)
+                dyn.add_data_relocation(psite.index)
+            }
+        }
+        // a data slot holding the address of a global of the library (`p : ptr g`): written as its offset in
+        // the library's block (`_global_address`), rebased by the loader like a pool string (left
+        // as that offset, it would be a null or stray address once loaded)
+        for var gs in self._out.global_refs {
+            for var gsite in gs.sites {
+                if gsite.is_data() {
+                    dyn.add_data_relocation(gsite.index)
+                }
+            }
+        }
+        dyn.data = self._data
+        // what it imports from other dynamic libraries (`callx`), and the libraries to load before it
+        for var imp in self._imports {
+            dyn.add_import(imp, kqtc.linker.dynamic.SYM_FUNCTION)
+        }
+        for var dep in self._dependencies() {
+            dyn.add_dependency(dep + kqtc.names.dynamic_ext())
+        }
+        i = 0
+        while i < self._kreloc_fn.len() {
+            dyn.add_k_relocation(kqtc.linker.dynamic.RELOC_TEXT_BASE_OFFSET, self._kreloc_fn[i], self._kreloc_k[i], self._kreloc_import[i])
+            i = i + 1
+        }
+        // the K[] relocations: a type operand (the merged id, remapped at load), a function reference (the index)
+        i = 0
+        while i < self._out.type_refs.len() {
+            for var site in self._out.type_refs[i].sites {
+                if site.is_constant() {
+                    dyn.add_k_relocation(kqtc.linker.dynamic.RELOC_TYPE_ID, site.index, cast<uint32>(site.k), kqtc.linker.dynamic.SYMBOL_SELF)
+                }
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < self._out.external_type_refs.len() {
+            for var site in self._out.external_type_refs[i].sites {
+                if site.is_constant() {
+                    dyn.add_k_relocation(kqtc.linker.dynamic.RELOC_TYPE_ID, site.index, cast<uint32>(site.k), kqtc.linker.dynamic.SYMBOL_SELF)
+                }
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < self._out.fn_refs.len() {
+            for var site in self._out.fn_refs[i].sites {
+                if site.is_constant() {
+                    dyn.add_k_relocation(kqtc.linker.dynamic.RELOC_TEXT_BASE_OFFSET, site.index, cast<uint32>(site.k), kqtc.linker.dynamic.SYMBOL_SELF)
+                } else if site.is_data() {
+                    // a `.data` slot holding a function of the library: its index, made its reference at load
+                    dyn.add_data_fn_relocation(site.index, kqtc.linker.dynamic.SYMBOL_SELF)
+                }
+            }
+            i = i + 1
+        }
+        // every K[] relocation names an entry its function has: the loader refuses the library otherwise
+        // ("malformed .kqd file"), and the link is where the culprit has a name
+        i = 0
+        while i < dyn.reloc_sections.len() {
+            if dyn.reloc_sections[i] == kqtc.linker.dynamic.SECTION_KPOOL {
+                var fi : int32 = cast<int32>(dyn.reloc_offsets[i])
+                var ki : int32 = dyn.reloc_addends[i]
+                if fi >= section.functions.len() {
+                    self.errors.append("KQL-E900: internal: a K[] relocation names function {fi} of {section.functions.len()}")
+                } else if ki < 0 or ki >= section.functions[fi].constants.len() {
+                    var fname2 : string = section.pool.get(section.functions[fi].name_idx)
+                    self.errors.append("KQL-E900: internal: a K[] relocation names entry {ki} of function {fi} ({fname2}), which has {section.functions[fi].constants.len()}")
+                }
+            }
+            i = i + 1
+        }
+        if self.errors.len() > 0 {
+            result.errors = self.errors                     // `--init`/`--fini` naming no function
+            return result
+        }
+        result.bytes = dyn.encode()
+        result.ok = true
+        return result
+    }
+
+    fn _text_bytes() -> array<uint8> {
+        var tw : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        var i : int32 = 0
+        while i < self._text.len() {
+            tw.put_u32(self._text[i])
+            i = i + 1
+        }
+        return tw.bytes()
+    }
+
+    // ----- 1. symbols -----
+
+    fn _duplicate(name : string, first : int32, unit : Unit) var {
+        self.errors.append("KQL-E011: Duplicate symbol '" + name + "': exported by " + self.units[first].name + " and " + unit.name)
+    }
+
+    /#
+     The function `name` of the unit `u` when it is the marker of an instance of a
+     generic class (`Instance@__template_<key>`): the first unit's key is the instance's;
+     another unit that made the instance from another version of its generic is an error.
+    #/
+    fn _template_version(name : string, u : int32) var {
+        var at : int32 = name.find(kqtc.linker.link.TEMPLATE_MARK)
+        if at < 0 or not kqtc.linker.link._of_instance(name) {
+            return
+        }
+        var owner : string = name.substring(0, at)
+        if owner in self._templates {
+            var first : Def = self._templates[owner]
+            if self._template_names[owner] != name {
+                self.errors.append("KQL-E012: Two versions of a generic: '" + owner + "' is made by " + self.units[first.unit].name + " and by " + self.units[u].name + " from two versions of its generic declaration; rebuild the older one")
+            }
+            return
+        }
+        self._templates[owner] = Def(u, 0)
+        self._template_names[owner] = name
+    }
+
+    fn _symbols() var {
+        var u : int32 = 0
+        while u < self.units.len() {
+            var unit : Unit = self.units[u]
+            var r : kqtc.format.object_relocation.ObjectRelocation = unit.r
+            var i : int32 = 0
+            while i < r.exported_functions.len() {
+                var name : string = r.exported_functions[i].name
+                if name in self._functions {
+                    // An instance of a generic class is made by every unit that names it: the first
+                    // definition is the one other units see, each unit calls its own.
+                    if not kqtc.linker.link._of_instance(name) {
+                        self._duplicate(name, self._functions[name].unit, unit)
+                    }
+                } else {
+                    self._functions[name] = Def(u, r.exported_functions[i].offset)
+                    self._template_version(name, u)
+                }
+                i = i + 1
+            }
+            i = 0
+            while i < r.exported_labels.len() {
+                var name : string = r.exported_labels[i].name
+                if name in self._labels {
+                    self._duplicate(name, self._labels[name].unit, unit)
+                } else {
+                    self._labels[name] = Def(u, r.exported_labels[i].offset)
+                }
+                i = i + 1
+            }
+            i = 0
+            while i < r.globals.len() {
+                var g : kqtc.format.object_relocation.ObjGlobal = r.globals[i]
+                if g.exported {
+                    if g.name in self._globals {
+                        // A static variable of an instance of a generic class: the first unit's is the one
+                        // every unit reads and writes (`_shared_global`).
+                        if not g.name.contains("<") {
+                            self._duplicate(g.name, self._globals[g.name].unit, unit)
+                        }
+                    } else {
+                        self._globals[g.name] = Def(u, cast<uint32>(i))
+                    }
+                }
+                i = i + 1
+            }
+            u = u + 1
+        }
+    }
+
+    fn _check_externals() var {
+        var u : int32 = 0
+        while u < self.units.len() {
+            var unit : Unit = self.units[u]
+            var i : int32 = 0
+            while i < unit.r.externals.len() {
+                var x : kqtc.format.object_relocation.ExternalSymbol = unit.r.externals[i]
+                var found : bool = true
+                match (x.kind) {
+                    1: found = x.name in self._functions or x.name in self._dyn_exports or not kqtc.linker.link._has_sites(unit.r.external_fn_refs, x.name)
+                    0: found = x.name in self._globals or not kqtc.linker.link._has_sites(unit.r.external_data_refs, x.name)
+                    3: found = x.name in self._labels or not kqtc.linker.link._has_sites(unit.r.external_label_refs, x.name)
+                    _: {
+                    }
+                }
+                // kind 2, a type: resolved by the type merge; a declared external nothing live
+                // refers to (a `.extern` left over, or only used by code the pruning removed) is no error
+                if not found {
+                    self.errors.append("KQL-E013: Undefined symbol '" + x.name + "' referenced by " + unit.name)
+                }
+                i = i + 1
+            }
+            u = u + 1
+        }
+    }
+
+    // ----- 2. sections -----
+
+    fn _pool_add(value : string) var -> uint32 {
+        if value in self._pool_by_value {
+            return self._pool_by_value[value]
+        }
+        var offset : uint32 = self._pool_next
+        var c : kqtc.format.sections.PoolConstant = kqtc.format.sections.PoolConstant(cast<uint32>(kqtc.format.sections.VmType.STR_VALUE))
+        c.string_value = value
+        self._pool.entries.append(c)
+        self._pool.offsets.append(offset)
+        self._pool_by_value[value] = offset
+        var pw : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        kqtc.codegen.sections.write_value(pw, c)   // the raw pool: a length and the bytes, as the VM reads a string
+        var bytes : array<uint8> = pw.bytes()
+        // appended in place: `_pool_bytes + bytes` copied the whole pool for each string (3 GB of
+        // copies linking kqtc on kqvm)
+        self._pool_bytes.extend(bytes)
+        var n : uint32 = cast<uint32>(bytes.len())
+        while (n & 3) != 0 {
+            self._pool_bytes.append(0)
+            n = n + 1
+        }
+        self._pool_next = offset + n
+        return offset
+    }
+
+    fn _sections() var {
+        if not self._library {
+            var k : uint32 = 0
+            while k < NULL_GUARD {
+                self._data.append(0)
+                k = k + 1
+            }
+        }
+        var fn_count : uint32 = 0
+        var word_count : uint32 = 0
+        var global_count : uint32 = 0
+        var field_count : uint32 = 0
+        var u : int32 = 0
+        while u < self.units.len() {
+            var unit : Unit = self.units[u]
+            unit.data_base = cast<uint32>(self._data.len())
+            self._data.extend(unit.obj.data)
+            while (self._data.len() & 7) != 0 {
+                self._data.append(0)
+            }
+            unit.bss_base = self._bss_size
+            self._bss_size = self._bss_size + cast<uint32>(unit.obj.bss_size)
+            while (self._bss_size & 7) != 0 {
+                self._bss_size = self._bss_size + 1
+            }
+            // the pool: each distinct entry of the unit's pool, at the offset its producer
+            // gave it (`kqtc.linker.loader.pool_raw`: deduplicated, 4-aligned), to its merged offset;
+            // an executable takes only the entries a kept site names
+            var offsets : array<uint32> = []
+            var types : array<uint32> = []
+            _ = kqtc.linker.loader.pool_raw(unit.obj.pool, offsets, types)
+            var used : map<uint32, bool> = self._used_pool(unit)
+            var every : bool = self._library and not self._prune_exports
+            var seen : map<string, bool> = {}
+            var kept : int32 = 0
+            var i : int32 = 0
+            while i < unit.obj.pool.entries.len() {
+                var c : kqtc.format.sections.PoolConstant = unit.obj.pool.entries[i]
+                var key : string = "{c.type_id}:" + c.string_value
+                if not seen.contains(key) {
+                    seen[key] = true
+                    if every or offsets[kept] in used {
+                        unit.pool_map[offsets[kept]] = self._pool_add(c.string_value)
+                    }
+                    kept = kept + 1
+                }
+                i = i + 1
+            }
+            // the text
+            var n : int32 = 0
+            if unit.pruned {
+                unit.words = unit.kept_words
+                n = unit.words.len()
+            } else {
+                var rd : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(unit.obj.text, encoding.binary.Endian.LITTLE)
+                n = unit.obj.text.len() / 4
+                i = 0
+                while i < n {
+                    unit.words.append(rd.get_u32())
+                    i = i + 1
+                }
+            }
+            unit.text_base = word_count
+            word_count = word_count + cast<uint32>(n)
+            unit.fn_base = fn_count
+            fn_count = fn_count + cast<uint32>(unit.r.functions.len())
+            unit.global_base = global_count
+            global_count = global_count + cast<uint32>(unit.r.globals.len())
+            unit.field_base = field_count
+            field_count = field_count + cast<uint32>(unit.r.fields.len())
+            u = u + 1
+        }
+    }
+}
+
+/#
+ The modules whose types a dynamic library named `name` owns (the block `OWNT`, `rtti.md` §9 bis): those
+ its metadata `metadata` lists (`module_data`), each with `true`, a generic's instances taking one of them
+ as an argument then owned too; without metadata (a library of `kqa` objects), its own name, with `false`.
+#/
+export fn owned_modules(name : string, metadata : array<uint8>) -> map<string, bool> {
+    var modules : map<string, bool> = {}
+    if metadata.len() > 0 {
+        try {
+            var md : kqtc.format.metadata.Metadata = kqtc.format.metadata.decode_section(metadata)
+            for var r in md.roots {
+                if md.rec_tags[r] == kqtc.format.metadata.TAG_MODULE {
+                    modules[md.rec_names[r]] = true
+                }
+            }
+        } catch (e : root.Exception) {
+            // a metadata block the link carries as it is: the library's name is all that is known
+        }
+    }
+    if modules.len() == 0 {
+        modules[name] = false
+    }
+    return modules
+}
+
+/#
+ The type ids of `table` that a dynamic library owns (the block `OWNT`, `rtti.md` §9 bis), in increasing
+ order: the types of the modules `modules` gives (`owned_modules`), named `<module>_...` with a module's
+ dots written `_`, and, for a module given `true`, the instances of a generic with one of them among its
+ arguments. Each is a set of its own at each load of the library. A type the library only names, and the
+ types of the static libraries linked into it, are not owned: two libraries that link one static library
+ share its types by name, compared by layout when the second is loaded.
+#/
+export fn owned_types(table : kqtc.format.types.TypeTable, modules : map<string, bool>) -> array<uint32> {
+    var out : array<uint32> = []
+    for var t in table.types {
+        if t.kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+            continue
+        }
+        var owned : bool = false
+        for var m in modules.keys() {
+            var prefix : string = m.replace(".", "_") + "_"
+            if t.name.starts_with(prefix) or (modules[m] and (t.name.contains("<" + prefix) or t.name.contains("," + prefix) or t.name.contains(" " + prefix))) {
+                owned = true
+            }
+        }
+        if owned {
+            out.append(t.type_id)
+        }
+    }
+    // in increasing order, as the block is read
+    var i : int32 = 1
+    while i < out.len() {
+        var v : uint32 = out[i]
+        var j : int32 = i - 1
+        while j >= 0 and out[j] > v {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = v
+        i = i + 1
+    }
+    return out
+}
+
+/# Whether `obj` is an object of the version this linker reads; else an error naming the file and saying to rebuild it. #/
+fn _current(var errors : array<string>, name : string, obj : kqtc.format.object_file.ObjectFile) -> bool {
+    if obj.version == kqtc.format.object_file.OBJECT_VERSION {
+        return true
+    }
+    errors.append("KQL-E005: " + name + ": an object file of version {obj.version}, this linker reads version {kqtc.format.object_file.OBJECT_VERSION}: rebuild it with this toolchain")
+    return false
+}
+
+/# A package version as a message names it: `(no version)` when there is none. #/
+fn _version_or(version : string) -> string {
+    return version == "" ? "(no version)" : version
+}
+
+/# Whether the object `obj` comes from `kqc` (a `module_data` record), or from the standard library's package. #/
+fn _compiled_by_nxc(obj : kqtc.format.object_file.ObjectFile) -> bool {
+    if not obj.has_metadata {
+        return false
+    }
+    try {
+        var count : int32 = 1
+        if obj.metadata_header.sequence_id == 0xFF and obj.metadata_header.optional > 0 {
+            count = cast<int32>(obj.metadata_header.optional)
+        }
+        var md : kqtc.format.metadata.Metadata = kqtc.format.metadata.decode(obj.metadata, count)
+        for var r in md.roots {
+            if md.rec_tags[r] == kqtc.format.metadata.TAG_MODULE {
+                return true
+            }
+            if md.rec_tags[r] == kqtc.format.metadata.TAG_PACKAGE and md.rec_names[r] == "std" {
+                return true
+            }
+        }
+    } catch (e : root.Exception) {
+    }
+    return false
+}

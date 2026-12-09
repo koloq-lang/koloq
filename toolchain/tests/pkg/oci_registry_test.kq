@@ -1,0 +1,238 @@
+/#
+Tests of `kqtc.pkg.oci` against a registry (`koloq` specification 5.11, 5.8 rule 7), the
+stand-in of tests/pkg/programs/oci_mock, built here and started on a free port: a built
+package pushed then pulled, its version's index gaining a second build, the token
+authentication with an account, a blob pulled from a storage on another host (the token not
+sent there), a blob pushed in chunks, and an attestation found by the referrers API and by
+its fallback tag.
+#/
+program oci_registry_test
+
+import os
+import fs
+import fs.temp
+import io.file
+import time
+import process
+import test
+import test.fixture
+import net.http
+import kqtc.pkg.config
+import kqtc.pkg.errors
+import kqtc.pkg.oci
+import kqtc.pkg.util
+
+var MOCK : string = ""
+var STARTED : array<test.fixture.Background, 0> = []
+
+fn repo() -> string {
+    var dir : string = fs.cwd()
+    while dir.len() > 1 and not fs.is_file(kqtc.pkg.util.join(dir, "VERSION")) {
+        dir = kqtc.pkg.util.dirname(dir)
+    }
+    return dir
+}
+
+/# The stand-in, built once, started with `env`, its state in `state`. @returns Its port. #/
+fn start_mock(state : string, env : map<string, string>) -> int32 {
+    if MOCK.len() == 0 {
+        var work : string = fs.temp.create_dir_path("ocimock_")
+        var root : string = os.get_env_or("KOLOQ_REPO", repo())
+        var out : process.Output = process.Command.create("kqc").args([root + "/tests/pkg/programs/oci_mock/oci_mock.kq", "-c", work + "/cache", "-d", work + "/out", "-kqx", "oci_mock", "-l", os.get_env_or("KOLOQ_STD_LIB", ""), "-f"]).output()
+        test.assert_true(out.code == 0, "the stand-in does not build: " + out.stdout.from_utf8() + out.stderr.from_utf8())
+        MOCK = work + "/out/oci_mock.kqx"
+    }
+    var all : map<string, string> = clone env
+    all["MOCK_DIR"] = state
+    all["MOCK_LOG"] = state + ".log"
+    var proc : test.fixture.Background = test.fixture.Background.start(["kqvm", "--heap-size", "64M", MOCK], "", all)
+    test.assert_true(proc.wait_line("listening port=", time.Duration.from_seconds(30)) and proc.wait_line("\n", time.Duration.from_seconds(30)), "the stand-in never answered")
+    var text : string = proc.output()
+    var at : int32 = text.find("listening port=") + 15
+    var port : int32 = 0
+    while at < text.len() and text[at] >= '0' and text[at] <= '9' {
+        port = port * 10 + (cast<int32>(text[at]) - 48)
+        at = at + 1
+    }
+    STARTED.append(proc)
+    return port
+}
+
+fn stop_all() {
+    for var p in STARTED {
+        var q : test.fixture.Background = p
+        q.stop()
+    }
+    STARTED = []
+}
+
+fn _build(profile : string, version : string) -> kqtc.pkg.oci.NxpBuild {
+    var b : kqtc.pkg.oci.NxpBuild = kqtc.pkg.oci.NxpBuild()
+    b.name = "zlog"
+    b.version = version
+    b.abi = "koloq-1.0.0-beta.5+f7"
+    b.profile = profile
+    b.file = "zlog-{version}.kqp"
+    return b
+}
+
+fn _client() -> net.http.Client {
+    var c : net.http.Client = net.http.Client()
+    c.set_read_timeout(time.Duration.from_seconds(30))
+    return c
+}
+
+fn _config(home : string, text : string) -> kqtc.pkg.config.Config {
+    fs.mkdir_all(home)
+    io.file.write_file(kqtc.pkg.util.join(home, "config.toml"), text)
+    return kqtc.pkg.config.load(home)
+}
+
+fn test_pushed_then_pulled() {
+    var tmp : string = fs.temp.create_dir_path("ocireg_")
+    var none : map<string, string> = {}
+    var port : int32 = start_mock(tmp + "/state", none)
+    var cfg : kqtc.pkg.config.Config = _config(tmp + "/home", "[oci]\ndocker-config = false\n")
+    var release : string = tmp + "/zlog-1.4.0.kqp"
+    io.file.write_file(release, "release bytes")
+    var debug : string = tmp + "/zlog-1.4.0-debug.kqp"
+    io.file.write_file(debug, "debug bytes")
+    var at : string = kqtc.pkg.oci.push_nxp("oci://127.0.0.1:{port}/acme/zlog", release, _build("release", "1.4.0"), cfg, _client())
+    test.assert_eq<string>(at, "oci://127.0.0.1:{port}/acme/zlog:1.4.0")
+    _ = kqtc.pkg.oci.push_nxp("oci://127.0.0.1:{port}/acme/zlog", debug, _build("debug", "1.4.0"), cfg, _client())
+    // The same build again: nothing written.
+    _ = kqtc.pkg.oci.push_nxp("oci://127.0.0.1:{port}/acme/zlog", release, _build("release", "1.4.0"), cfg, _client())
+    var dest : string = tmp + "/pulled.kqp"
+    var p : kqtc.pkg.oci.Pulled = kqtc.pkg.oci.pull_nxp(at, "", "koloq-1.0.0-beta.5+f7", "debug", cfg, _client(), 1048576, dest, "")
+    test.assert_eq<string>(p.problem, "")
+    test.assert_eq<string>(io.file.read_file(dest), "debug bytes")
+    var expected : string = kqtc.pkg.oci.digest_of_file(release)
+    var q : kqtc.pkg.oci.Pulled = kqtc.pkg.oci.pull_nxp(at, expected, "koloq-1.0.0-beta.5+f7", "debug", cfg, _client(), 1048576, dest, "")
+    test.assert_eq<string>(q.problem, "")
+    test.assert_eq<string>(io.file.read_file(dest), "release bytes")
+    var other : string = tmp + "/other.kqp"
+    io.file.write_file(other, "other bytes")
+    var refused : string = ""
+    try {
+        _ = kqtc.pkg.oci.push_nxp("oci://127.0.0.1:{port}/acme/zlog", other, _build("release", "1.4.0"), cfg, _client())
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        refused = e.message
+    }
+    test.assert_true(refused.contains(":1.4.0 already has a release build for koloq-1.0.0-beta.5+f7, with other bytes"), refused)
+    var missing : kqtc.pkg.oci.Pulled = kqtc.pkg.oci.pull_nxp("oci://127.0.0.1:{port}/acme/zlog:9.0.0", "", "koloq-1.0.0-beta.5+f7", "release", cfg, _client(), 1048576, dest, "")
+    test.assert_true(missing.problem.contains("no such tag"), missing.problem)
+    stop_all()
+    fs.remove_dir(tmp, true)
+}
+
+fn test_a_token_an_account_and_a_storage_elsewhere() {
+    var tmp : string = fs.temp.create_dir_path("ocireg_")
+    var env : map<string, string> = {"MOCK_TOKEN": "t0k3n", "MOCK_USER": "jdoe", "MOCK_PASSWORD": "s3cret", "MOCK_REDIRECT": "1"}
+    var port : int32 = start_mock(tmp + "/state", env)
+    var archive : string = tmp + "/zlog-1.5.0.kqp"
+    io.file.write_file(archive, "bytes of 1.5.0")
+    // Without credentials: refused, and the message says where to give them.
+    var anonymous : kqtc.pkg.config.Config = _config(tmp + "/anon", "[oci]\ndocker-config = false\n")
+    var refused : string = ""
+    try {
+        _ = kqtc.pkg.oci.push_nxp("oci://127.0.0.1:{port}/acme/zlog", archive, _build("release", "1.5.0"), anonymous, _client())
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        refused = e.message
+    }
+    test.assert_true(refused.contains("401 (no credentials for 127.0.0.1:{port}: see [auth] in"), refused)
+    os.set_env("OCI_TEST_TOKEN", "s3cret")
+    var cfg : kqtc.pkg.config.Config = _config(tmp + "/home", "[oci]\ndocker-config = false\n\n[auth.\"127.0.0.1:{port}\"]\nusername = \"jdoe\"\ntoken-env = \"OCI_TEST_TOKEN\"\n")
+    var at : string = kqtc.pkg.oci.push_nxp("oci://127.0.0.1:{port}/acme/zlog", archive, _build("release", "1.5.0"), cfg, _client())
+    var dest : string = tmp + "/pulled.kqp"
+    var p : kqtc.pkg.oci.Pulled = kqtc.pkg.oci.pull_nxp(at, "", "koloq-1.0.0-beta.5+f7", "release", cfg, _client(), 1048576, dest, "")
+    test.assert_eq<string>(p.problem, "")
+    test.assert_eq<string>(io.file.read_file(dest), "bytes of 1.5.0")
+    var log : string = io.file.read_file(tmp + "/state.log")
+    test.assert_true(log.contains("GET /token auth=Basic"), log)
+    test.assert_true(log.contains("GET /storage/"), log)
+    test.assert_true(log.contains(" auth=none") and not log.contains("/storage/" + kqtc.pkg.oci.digest_of_file(archive).substring(7, 71) + " auth=Bearer"), "the token went to the storage: " + log)
+    // A wrong password: the refusal names the account and where its token came from.
+    os.set_env("OCI_TEST_TOKEN", "wrong")
+    var bad : kqtc.pkg.config.Config = _config(tmp + "/home", "[oci]\ndocker-config = false\n\n[auth.\"127.0.0.1:{port}\"]\nusername = \"jdoe\"\ntoken-env = \"OCI_TEST_TOKEN\"\n")
+    var q : kqtc.pkg.oci.Pulled = kqtc.pkg.oci.pull_nxp(at, "", "koloq-1.0.0-beta.5+f7", "release", bad, _client(), 1048576, dest, "")
+    test.assert_true(q.problem.contains("401 (user jdoe, token from OCI_TEST_TOKEN)"), q.problem)
+    stop_all()
+    fs.remove_dir(tmp, true)
+}
+
+fn test_a_blob_pushed_in_chunks() {
+    var tmp : string = fs.temp.create_dir_path("ocireg_")
+    var none : map<string, string> = {}
+    var port : int32 = start_mock(tmp + "/state", none)
+    var cfg : kqtc.pkg.config.Config = _config(tmp + "/home", "[oci]\ndocker-config = false\n")
+    var big : array<uint8> = []
+    var i : int32 = 0
+    while i < kqtc.pkg.oci.CHUNK_BYTES * 2 + 1000 {
+        big.append(cast<uint8>(i % 253))
+        i = i + 1
+    }
+    var archive : string = tmp + "/zlog-2.0.0.kqp"
+    io.file.write_bytes(archive, big)
+    var at : string = kqtc.pkg.oci.push_nxp("oci://127.0.0.1:{port}/acme/zlog", archive, _build("release", "2.0.0"), cfg, _client())
+    var log : string = io.file.read_file(tmp + "/state.log")
+    test.assert_true(log.contains("PATCH /v2/acme/zlog/blobs/uploads/"), log)
+    var dest : string = tmp + "/pulled.kqp"
+    var p : kqtc.pkg.oci.Pulled = kqtc.pkg.oci.pull_nxp(at, "", "koloq-1.0.0-beta.5+f7", "release", cfg, _client(), 1073741824, dest, "")
+    test.assert_eq<string>(p.problem, "")
+    test.assert_eq<string>(kqtc.pkg.oci.digest_of_file(dest), kqtc.pkg.oci.digest_of_file(archive))
+    var small : kqtc.pkg.oci.Pulled = kqtc.pkg.oci.pull_nxp(at, "", "koloq-1.0.0-beta.5+f7", "release", cfg, _client(), 1048576, dest, "")
+    test.assert_true(small.problem.contains("above the limit of 1 MB (KOLOQ_MAX_DOWNLOAD)"), small.problem)
+    stop_all()
+    fs.remove_dir(tmp, true)
+}
+
+fn _attestation(subject : string, size : int64) -> array<uint8> {
+    return ("{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":\"" + kqtc.pkg.oci.ARTIFACT_ATTESTATION + "\",\"config\":{{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"" + kqtc.pkg.oci.EMPTY_DIGEST + "\",\"size\":2}},\"layers\":[{{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"" + kqtc.pkg.oci.EMPTY_DIGEST + "\",\"size\":2}}],\"subject\":{{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"" + subject + "\",\"size\":{size}}}}").encode_utf8()
+}
+
+fn _referrers(api : string) {
+    var tmp : string = fs.temp.create_dir_path("ocireg_")
+    var env : map<string, string> = {"MOCK_REFERRERS": api}
+    var port : int32 = start_mock(tmp + "/state", env)
+    var cfg : kqtc.pkg.config.Config = _config(tmp + "/home", "[oci]\ndocker-config = false\n")
+    var archive : string = tmp + "/zlog-1.4.0.kqp"
+    io.file.write_file(archive, "release bytes")
+    var at : string = kqtc.pkg.oci.push_nxp("oci://127.0.0.1:{port}/acme/zlog", archive, _build("release", "1.4.0"), cfg, _client())
+    var reg : kqtc.pkg.oci.Registry = kqtc.pkg.oci.Registry(kqtc.pkg.oci.parse(at), cfg, _client())
+    var index : array<kqtc.pkg.oci.Manifest> = reg.manifest("1.4.0", false)
+    var subject : kqtc.pkg.oci.Descriptor = index[0].manifests[0]
+    test.assert_eq<int32>(reg.referrers(subject.digest, kqtc.pkg.oci.ARTIFACT_ATTESTATION).len(), 0)
+    var attestation : array<uint8> = _attestation(subject.digest, subject.size)
+    var digest : string = reg.push_referrer(attestation, subject.digest, kqtc.pkg.oci.ARTIFACT_ATTESTATION)
+    var found : array<kqtc.pkg.oci.Descriptor> = reg.referrers(subject.digest, kqtc.pkg.oci.ARTIFACT_ATTESTATION)
+    test.assert_eq<int32>(found.len(), 1)
+    test.assert_eq<string>(found[0].digest, digest)
+    // Pushed twice: still one.
+    _ = reg.push_referrer(attestation, subject.digest, kqtc.pkg.oci.ARTIFACT_ATTESTATION)
+    test.assert_eq<int32>(reg.referrers(subject.digest, kqtc.pkg.oci.ARTIFACT_ATTESTATION).len(), 1)
+    var log : string = io.file.read_file(tmp + "/state.log")
+    var fallback : bool = log.contains("PUT /v2/acme/zlog/manifests/" + kqtc.pkg.oci.fallback_tag(subject.digest))
+    test.assert_true(fallback == (api == "0"), "the fallback tag written only without the API: " + log)
+    stop_all()
+    fs.remove_dir(tmp, true)
+}
+
+fn test_the_referrers_api() {
+    _referrers("1")
+}
+
+fn test_the_referrers_fallback_tag() {
+    _referrers("0")
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_pushed_then_pulled", test_pushed_then_pulled)
+    runner.add("test_a_token_an_account_and_a_storage_elsewhere", test_a_token_an_account_and_a_storage_elsewhere)
+    runner.add("test_a_blob_pushed_in_chunks", test_a_blob_pushed_in_chunks)
+    runner.add("test_the_referrers_api", test_the_referrers_api)
+    runner.add("test_the_referrers_fallback_tag", test_the_referrers_fallback_tag)
+    var status : int32 = runner.run_and_report()
+    stop_all()
+    os.exit(status)
+}

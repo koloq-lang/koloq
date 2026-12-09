@@ -1,0 +1,1151 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Module `i18n` — Application internationalization, message catalogs, and linguistic pluralization.
+
+Provides message catalog management, cascading fallback resolution, Unicode CLDR
+pluralization rules, typed message interpolation, contextual disambiguation (pgettext),
+and JSON catalog loading.
+@since 1.0
+#/
+module i18n
+
+#require(library="base.kqs")
+import root
+import stdext
+import decimal
+import locale
+import encoding.json
+import fs
+import io
+import io.file
+import resources
+
+// ---------------------------------------------------------------------------
+// Exceptions
+// ---------------------------------------------------------------------------
+
+/#
+Exception raised for message catalog parsing errors, missing translation files,
+or invalid catalog operations.
+@since 1.0
+#/
+export class I18nException extends root.Exception {
+    var message : string
+
+    /#
+    Builds an internationalization exception with a descriptive error message.
+    @param message Error description.
+    #/
+    fn init(message : string) {
+        super.init()
+        self.message = message
+    }
+
+    /#
+    Builds a generic internationalization exception.
+    #/
+    fn init() {
+        super.init()
+        self.message = "I18n error"
+    }
+
+    /#
+    Returns the exception error message.
+    @returns Description of the error.
+    #/
+    fn to_string() -> string {
+        return self.message
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enumerations
+// ---------------------------------------------------------------------------
+
+/#
+Plural category according to the Unicode CLDR classification: `locale.PluralCategory`,
+the same type under this module's name.
+@since 1.0
+#/
+export typealias PluralCategory enum locale.PluralCategory
+
+// ---------------------------------------------------------------------------
+// Plural Rules (Unicode CLDR standard)
+// ---------------------------------------------------------------------------
+
+/#
+Determines the plural category of a count in a locale: the CLDR rules of its language,
+from `locale`'s dataset (`locale.plural_category`).
+@param loc Target locale.
+@param count Count value used to select the plural form.
+@returns The applicable plural category.
+@since 1.0
+#/
+export fn plural_category(loc : locale.Locale, count : int64) -> enum PluralCategory {
+    return locale.plural_category(loc, count)
+}
+
+/#
+Determines the plural category of a decimal number written as text ("1.5", "2.00"):
+its visible fraction digits count, as in CLDR.
+@param loc Target locale.
+@param number The number, in decimal digits.
+@returns The applicable plural category.
+@since 1.0
+#/
+export fn plural_category_of(loc : locale.Locale, number : string) -> enum PluralCategory {
+    return locale.plural_category_of(loc, number)
+}
+
+// ---------------------------------------------------------------------------
+// TranslationArgs
+// ---------------------------------------------------------------------------
+
+/#
+Interpolation arguments passed to translation templates.
+Stores key-value pairs formatted for localization.
+@since 1.0
+#/
+export class TranslationArgs {
+    var keys : array<string>
+    var values : array<string>
+    // The position of each key in keys
+    var index : map<string, int32>
+
+    /#
+    Builds an empty argument map.
+    #/
+    fn init() {
+        self.keys = []
+        self.values = []
+        self.index = {}
+    }
+
+    /#
+    Sets a string argument for placeholder interpolation.
+    @param key Placeholder name without braces.
+    @param value Replacement string value.
+    #/
+    fn set(key : string, value : string) var {
+        var idx : int32 = self.find_key(key)
+        if idx >= 0 {
+            self.values[idx] = value
+        } else {
+            self.index[key] = self.keys.len()
+            self.keys.append(key)
+            self.values.append(value)
+        }
+    }
+
+    /#
+    Sets an integer argument for placeholder interpolation.
+    @param key Placeholder name.
+    @param value Integer value.
+    #/
+    fn set_int(key : string, value : int64) var {
+        self.set(key, value.to_string())
+    }
+
+    /#
+    Sets an integer argument formatted according to a locale (grouping: "1 234 567").
+    @param key Placeholder name.
+    @param value Integer value.
+    @param loc Locale to use for formatting.
+    #/
+    fn set_int(key : string, value : int64, loc : locale.Locale) var {
+        self.set(key, locale.format_int(value, loc))
+    }
+
+    /#
+    Sets a floating-point argument formatted according to a locale.
+    @param key Placeholder name.
+    @param value Float value.
+    @param loc Locale to use for formatting.
+    #/
+    fn set_float(key : string, value : float64, loc : locale.Locale) var {
+        self.set(key, locale.format_float(value, loc))
+    }
+
+    /#
+    Sets a monetary currency argument formatted according to a locale.
+    @param key Placeholder name.
+    @param value Decimal amount.
+    @param currency_code ISO 4217 currency code (e.g. "EUR", "USD").
+    @param loc Locale to use for currency symbols and grouping.
+    #/
+    fn set_currency(key : string, value : decimal.Decimal, currency_code : string, loc : locale.Locale) var {
+        self.set(key, locale.format_currency(value, currency_code, loc))
+    }
+
+    /#
+    Finds the index of a key.
+    @param key Target key.
+    @returns Index in keys array, or -1 if not found.
+    #/
+    fn find_key(key : string) -> int32 {
+        if self.index.contains(key) {
+            return self.index[key]
+        }
+        return -1
+    }
+
+    /#
+    Checks whether a key is defined in the argument set.
+    @param key Target key.
+    @returns True if key exists.
+    #/
+    fn has(key : string) -> bool {
+        return self.find_key(key) >= 0
+    }
+
+    /#
+    Retrieves the value associated with a key.
+    @param key Target key.
+    @returns String value, or empty string if not found.
+    #/
+    fn get(key : string) -> string {
+        var idx : int32 = self.find_key(key)
+        if idx >= 0 {
+            return self.values[idx]
+        }
+        return ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Template Interpolation Helper
+// ---------------------------------------------------------------------------
+
+/# Whether `c` may be part of a placeholder name: letters, digits, _ . - #/
+fn _is_name_char(c : char) -> bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '.' or c == '-'
+}
+
+/#
+`template_str` with its placeholders replaced: `{name}` by the argument `name` (left as
+written when there is none); `{{` and `}}` write a brace; a `{` that does not open a
+placeholder (`a { b`) is kept as is, without taking what follows.
+#/
+fn _interpolate(template_str : string, args : TranslationArgs) -> string {
+    var result : string = ""
+    var i : int32 = 0
+    var n : int32 = template_str.len()
+    while i < n {
+        var ch : char = template_str.char_at(i)
+        if (ch == '{' or ch == '}') and i + 1 < n and template_str.char_at(i + 1) == ch {
+            result = result + cast<string>(ch)
+            i = i + 2
+            continue
+        }
+        if ch == '{' {
+            var j : int32 = i + 1
+            while j < n and _is_name_char(template_str.char_at(j)) {
+                j = j + 1
+            }
+            if j > i + 1 and j < n and template_str.char_at(j) == '}' {
+                var key_name : string = template_str[i + 1:j]
+                if args.has(key_name) {
+                    result = result + args.get(key_name)
+                } else {
+                    result = result + "{{" + key_name + "}}"
+                }
+                i = j + 1
+                continue
+            }
+        }
+        result = result + cast<string>(ch)
+        i = i + 1
+    }
+    return result
+}
+
+// ---------------------------------------------------------------------------
+// MessageBundle
+// ---------------------------------------------------------------------------
+
+/#
+Translation catalog for a specific locale.
+Stores flat messages, contextual translations, and plural categories.
+@since 1.0
+#/
+export class MessageBundle {
+    var target_locale : locale.Locale
+    var msg_keys : array<string>
+    var msg_vals : array<string>
+    var plural_keys : array<string>
+    var plural_zero : array<string>
+    var plural_one : array<string>
+    var plural_two : array<string>
+    var plural_few : array<string>
+    var plural_many : array<string>
+    var plural_other : array<string>
+    var ctx_keys : array<string>
+    var ctx_vals : array<string>
+    // The position of each message, contextual message and plural key
+    var msg_index : map<string, int32>
+    var ctx_index : map<string, int32>
+    var plural_index : map<string, int32>
+
+    /#
+    Builds an empty message bundle for the specified locale.
+    @param loc Target locale.
+    #/
+    fn init(loc : locale.Locale) {
+        self.target_locale = loc
+        self.msg_keys = []
+        self.msg_vals = []
+        self.plural_keys = []
+        self.plural_zero = []
+        self.plural_one = []
+        self.plural_two = []
+        self.plural_few = []
+        self.plural_many = []
+        self.plural_other = []
+        self.ctx_keys = []
+        self.ctx_vals = []
+        self.msg_index = {}
+        self.ctx_index = {}
+        self.plural_index = {}
+    }
+
+    /#
+    Adds or updates a simple message translation.
+    @param key Translation key.
+    @param message Translated string.
+    #/
+    fn set_message(key : string, message : string) var {
+        var idx : int32 = self.find_msg_index(key)
+        if idx >= 0 {
+            self.msg_vals[idx] = message
+        } else {
+            self.msg_index[key] = self.msg_keys.len()
+            self.msg_keys.append(key)
+            self.msg_vals.append(message)
+        }
+    }
+
+    /#
+    Checks if a message translation is defined for the given key.
+    @param key Translation key.
+    @returns True if key exists.
+    #/
+    fn has_message(key : string) -> bool {
+        return self.find_msg_index(key) >= 0
+    }
+
+    /#
+    Retrieves the translated string for a key.
+    @param key Translation key.
+    @returns Translated string or empty string.
+    #/
+    fn get_message(key : string) -> string {
+        var idx : int32 = self.find_msg_index(key)
+        if idx >= 0 {
+            return self.msg_vals[idx]
+        }
+        return ""
+    }
+
+    /#
+    Adds or updates a translation with context disambiguation.
+    @param context Context qualifier (e.g. "menu", "button").
+    @param key Translation key.
+    @param message Translated string.
+    #/
+    fn set_context_message(context : string, key : string, message : string) var {
+        var full_key : string = context + "\t" + key
+        var idx : int32 = self.find_ctx_index(full_key)
+        if idx >= 0 {
+            self.ctx_vals[idx] = message
+        } else {
+            self.ctx_index[full_key] = self.ctx_keys.len()
+            self.ctx_keys.append(full_key)
+            self.ctx_vals.append(message)
+        }
+    }
+
+    /#
+    Checks if a contextual translation exists.
+    @param context Context qualifier.
+    @param key Translation key.
+    @returns True if defined.
+    #/
+    fn has_context_message(context : string, key : string) -> bool {
+        return self.find_ctx_index(context + "\t" + key) >= 0
+    }
+
+    /#
+    Retrieves a contextual translation.
+    @param context Context qualifier.
+    @param key Translation key.
+    @returns Translated message or empty string.
+    #/
+    fn get_context_message(context : string, key : string) -> string {
+        var idx : int32 = self.find_ctx_index(context + "\t" + key)
+        if idx >= 0 {
+            return self.ctx_vals[idx]
+        }
+        return ""
+    }
+
+    /#
+    Registers a single plural category form for a key.
+    @param key Plural key.
+    @param category Plural category name ("zero", "one", "two", "few", "many", "other").
+    @param message Translated pattern with `{count}` placeholder.
+    #/
+    fn set_plural_form(key : string, category : string, message : string) var {
+        var idx : int32 = self.find_plural_index(key)
+        if idx < 0 {
+            self.plural_index[key] = self.plural_keys.len()
+            self.plural_keys.append(key)
+            self.plural_zero.append("")
+            self.plural_one.append("")
+            self.plural_two.append("")
+            self.plural_few.append("")
+            self.plural_many.append("")
+            self.plural_other.append("")
+            idx = self.plural_keys.len() - 1
+        }
+        var cat : string = category.lower()
+        if cat == "zero" {
+            self.plural_zero[idx] = message
+        } else if cat == "one" {
+            self.plural_one[idx] = message
+        } else if cat == "two" {
+            self.plural_two[idx] = message
+        } else if cat == "few" {
+            self.plural_few[idx] = message
+        } else if cat == "many" {
+            self.plural_many[idx] = message
+        } else if cat == "other" {
+            self.plural_other[idx] = message
+        }
+    }
+
+    /#
+    Registers singular and plural forms for a key.
+    @param key Plural message key.
+    @param one_msg Singular pattern ("one").
+    @param other_msg Plural pattern ("other").
+    #/
+    fn set_plural(key : string, one_msg : string, other_msg : string) var {
+        self.set_plural_form(key, "one", one_msg)
+        self.set_plural_form(key, "other", other_msg)
+    }
+
+    /#
+    Registers multiple plural category forms using a TranslationArgs container.
+    @param key Plural message key.
+    @param forms Key-value container mapping category names to patterns.
+    #/
+    fn set_plural_forms(key : string, forms : TranslationArgs) var {
+        var i : int32 = 0
+        while i < forms.keys.len() {
+            self.set_plural_form(key, forms.keys[i], forms.values[i])
+            i = i + 1
+        }
+    }
+
+    /#
+    Checks whether a plural pattern is defined for a key.
+    @param key Plural message key.
+    @returns True if defined.
+    #/
+    fn has_plural_message(key : string) -> bool {
+        return self.find_plural_index(key) >= 0
+    }
+
+    /#
+    Retrieves the plural pattern matching the requested category with fallback to other.
+    @param key Plural message key.
+    @param cat Plural category.
+    @returns Plural template string or empty string.
+    #/
+    fn get_plural_message(key : string, cat : enum PluralCategory) -> string {
+        var idx : int32 = self.find_plural_index(key)
+        if idx < 0 {
+            return ""
+        }
+        if cat == PluralCategory.ZERO and self.plural_zero[idx].len() > 0 {
+            return self.plural_zero[idx]
+        }
+        if cat == PluralCategory.ONE and self.plural_one[idx].len() > 0 {
+            return self.plural_one[idx]
+        }
+        if cat == PluralCategory.TWO and self.plural_two[idx].len() > 0 {
+            return self.plural_two[idx]
+        }
+        if cat == PluralCategory.FEW and self.plural_few[idx].len() > 0 {
+            return self.plural_few[idx]
+        }
+        if cat == PluralCategory.MANY and self.plural_many[idx].len() > 0 {
+            return self.plural_many[idx]
+        }
+        if cat == PluralCategory.OTHER and self.plural_other[idx].len() > 0 {
+            return self.plural_other[idx]
+        }
+        // Fallback to OTHER, then ONE
+        if self.plural_other[idx].len() > 0 {
+            return self.plural_other[idx]
+        }
+        if self.plural_one[idx].len() > 0 {
+            return self.plural_one[idx]
+        }
+        return ""
+    }
+
+    /#
+    Loads and parses messages from a JSON string into this bundle.
+    Supports flat, hierarchical, and plural nested JSON structures.
+    @param json_content JSON string content.
+    @throws I18nException On syntax error or non-object root.
+    #/
+    fn load_json(json_content : string) var {
+        try {
+            var root_val : encoding.json.JsonValue = encoding.json.parse(json_content)
+            if not root_val.is_object() {
+                throw I18nException("Root of translation JSON must be an object")
+            }
+            self._parse_json_node("", root_val)
+        } catch (e : encoding.json.JsonException) {
+            throw I18nException("invalid JSON translation catalog: " + e.message)
+        }
+    }
+
+    fn _parse_json_node(prefix : string, node : encoding.json.JsonValue) var {
+        if node.is_string() {
+            if prefix.len() > 0 {
+                self.set_message(prefix, node.as_string())
+            }
+            return
+        }
+        if not node.is_object() {
+            throw I18nException("translation catalog: '" + prefix + "' is not a string or an object")
+        }
+        // A plural message: an object whose keys are all plural categories, with strings
+        var plural : bool = prefix.len() > 0 and node.obj_keys.len() > 0
+        var p : int32 = 0
+        while plural and p < node.obj_keys.len() {
+            var c : string = node.obj_keys[p]
+            plural = (c == "zero" or c == "one" or c == "two" or c == "few" or c == "many" or c == "other") and node.obj_vals[p].is_string()
+            p = p + 1
+        }
+        if plural {
+            var i : int32 = 0
+            while i < node.obj_keys.len() {
+                self.set_plural_form(prefix, node.obj_keys[i], node.obj_vals[i].as_string())
+                i = i + 1
+            }
+            return
+        }
+        // General object traversal
+        var k : int32 = 0
+        while k < node.obj_keys.len() {
+            var key : string = node.obj_keys[k]
+            var child : encoding.json.JsonValue = node.obj_vals[k]
+            var next_prefix : string = key
+            if prefix.len() > 0 {
+                next_prefix = prefix + "." + key
+            }
+            self._parse_json_node(next_prefix, child)
+            k = k + 1
+        }
+    }
+
+    /#
+    The position of a message.
+    @param key Translation key.
+    @returns Its index in msg_keys, -1 when the bundle does not have it.
+    #/
+    fn find_msg_index(key : string) -> int32 {
+        if self.msg_index.contains(key) {
+            return self.msg_index[key]
+        }
+        return -1
+    }
+
+    /#
+    The position of a contextual message.
+    @param full_key The context, a tab, and the key.
+    @returns Its index in ctx_keys, -1 when the bundle does not have it.
+    #/
+    fn find_ctx_index(full_key : string) -> int32 {
+        if self.ctx_index.contains(full_key) {
+            return self.ctx_index[full_key]
+        }
+        return -1
+    }
+
+    /#
+    The position of a plural message.
+    @param key Plural message key.
+    @returns Its index in plural_keys, -1 when the bundle does not have it.
+    #/
+    fn find_plural_index(key : string) -> int32 {
+        if self.plural_index.contains(key) {
+            return self.plural_index[key]
+        }
+        return -1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I18nManager
+// ---------------------------------------------------------------------------
+
+/#
+Central manager for multilingual message catalogs and cascading fallback resolution.
+@since 1.0
+#/
+export class I18nManager {
+    var bundle_locales : array<string>
+    var bundle_list : array<MessageBundle>
+    var default_locale : locale.Locale
+    var active_locale : locale.Locale
+
+    /#
+    Builds an I18nManager with the specified default fallback locale.
+    @param default_loc Fallback locale.
+    #/
+    fn init(default_loc : locale.Locale) {
+        self.bundle_locales = []
+        self.bundle_list = []
+        self.default_locale = default_loc
+        self.active_locale = default_loc
+    }
+
+    /#
+    Registers or updates a message bundle for its target locale.
+    @param bundle Message bundle to register.
+    #/
+    fn register_bundle(bundle : MessageBundle) var {
+        var tag : string = bundle.target_locale.to_string()
+        var i : int32 = 0
+        while i < self.bundle_locales.len() {
+            if self.bundle_locales[i] == tag {
+                self.bundle_list[i] = bundle
+                return
+            }
+            i = i + 1
+        }
+        self.bundle_locales.append(tag)
+        self.bundle_list.append(bundle)
+    }
+
+    /#
+    Sets the active locale used for translations.
+    @param loc Active locale.
+    #/
+    fn set_locale(loc : locale.Locale) var {
+        self.active_locale = loc
+    }
+
+    /#
+    Sets the fallback locale, consulted after the active locale and its language.
+    @param loc Fallback locale.
+    #/
+    fn set_default_locale(loc : locale.Locale) var {
+        self.default_locale = loc
+    }
+
+    /#
+    Returns the fallback locale.
+    @returns Fallback locale.
+    #/
+    fn get_default_locale() -> locale.Locale {
+        return self.default_locale
+    }
+
+    /#
+    Returns the active locale.
+    @returns Active locale.
+    #/
+    fn get_locale() -> locale.Locale {
+        return self.active_locale
+    }
+
+    /#
+    Finds the index of a bundle by tag.
+    @param tag Tag to search for.
+    @returns Index in bundle_list or -1.
+    #/
+    fn find_bundle_for_tag(tag : string) -> int32 {
+        var lower_tag : string = tag.lower()
+        var i : int32 = 0
+        while i < self.bundle_locales.len() {
+            if self.bundle_locales[i].lower() == lower_tag {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /#
+    Returns candidate bundles according to the fallback chain.
+    @returns Ordered list of candidate message bundles.
+    #/
+    fn get_candidate_bundles() -> array<MessageBundle> {
+        var res : array<MessageBundle> = []
+        var added_tags : map<string, bool> = {}
+        // The active locale and its parents (zh-Hant-TW, zh-Hant, zh), then the default
+        // locale and its parents, then root
+        var tags : array<string> = []
+        var cur : locale.Locale = self.active_locale
+        while not cur.is_root() {
+            tags.append(cur.to_string())
+            cur = cur.parent()
+        }
+        cur = self.default_locale
+        while not cur.is_root() {
+            tags.append(cur.to_string())
+            cur = cur.parent()
+        }
+        tags.append("und")
+        tags.append("root")
+        var ti : int32 = 0
+        while ti < tags.len() {
+            var t_curr : string = tags[ti].lower()
+            if not added_tags.contains(t_curr) {
+                added_tags[t_curr] = true
+                var b_idx : int32 = self.find_bundle_for_tag(t_curr)
+                if b_idx >= 0 {
+                    res.append(self.bundle_list[b_idx])
+                }
+            }
+            ti = ti + 1
+        }
+        return res
+    }
+
+    /#
+    Translates a message key applying fallback resolution and template argument interpolation.
+    @param key Translation key.
+    @param args Interpolation arguments.
+    @returns Translated and formatted string.
+    #/
+    fn translate(key : string, args : TranslationArgs) -> string {
+        var candidates : array<MessageBundle> = self.get_candidate_bundles()
+        var i : int32 = 0
+        while i < candidates.len() {
+            var b : MessageBundle = candidates[i]
+            if b.has_message(key) {
+                return _interpolate(b.get_message(key), args)
+            }
+            i = i + 1
+        }
+        return _interpolate(key, args)
+    }
+
+    /#
+    Translates a message key without interpolation parameters.
+    @param key Translation key.
+    @returns Translated string.
+    #/
+    fn translate(key : string) -> string {
+        var empty_args : TranslationArgs = TranslationArgs()
+        return self.translate(key, empty_args)
+    }
+
+    /#
+    Translates a plural message according to count and locale plural rules.
+    @param key Plural message key.
+    @param count Numeric quantity.
+    @param args Interpolation parameters.
+    @returns Translated plural string.
+    #/
+    fn translate_plural(key : string, count : int64, args : TranslationArgs) -> string {
+        // {count} is the count, unless the arguments give it (formatted, say)
+        var filled : TranslationArgs = args
+        if not args.has("count") {
+            filled = TranslationArgs()
+            var a : int32 = 0
+            while a < args.keys.len() {
+                filled.set(args.keys[a], args.values[a])
+                a = a + 1
+            }
+            filled.set_int("count", count)
+        }
+        // The category is the one of the bundle where the message is found: a
+        // Russian 21 is ONE, its English fallback wants OTHER.
+        var candidates : array<MessageBundle> = self.get_candidate_bundles()
+        var i : int32 = 0
+        while i < candidates.len() {
+            var b : MessageBundle = candidates[i]
+            if b.has_plural_message(key) {
+                var cat : enum PluralCategory = plural_category(b.target_locale, count)
+                var msg : string = b.get_plural_message(key, cat)
+                if msg.len() > 0 {
+                    return _interpolate(msg, filled)
+                }
+            }
+            i = i + 1
+        }
+        return _interpolate(key, filled)
+    }
+
+    /#
+    Translates a message with context disambiguation.
+    @param context Context qualifier.
+    @param key Translation key.
+    @param args Interpolation parameters.
+    @returns Translated string.
+    #/
+    fn translate_context(context : string, key : string, args : TranslationArgs) -> string {
+        var candidates : array<MessageBundle> = self.get_candidate_bundles()
+        var i : int32 = 0
+        while i < candidates.len() {
+            var b : MessageBundle = candidates[i]
+            if b.has_context_message(context, key) {
+                return _interpolate(b.get_context_message(context, key), args)
+            }
+            i = i + 1
+        }
+        // Fallback to message without context
+        return self.translate(key, args)
+    }
+
+    /#
+    Translates using gettext-style singular and plural template fallback.
+    @param singular_key Singular template.
+    @param plural_key Plural template.
+    @param count Numeric quantity.
+    @param args Interpolation arguments.
+    @returns Localized string.
+    #/
+    fn ngettext(singular_key : string, plural_key : string, count : int64, args : TranslationArgs) -> string {
+        var candidates : array<MessageBundle> = self.get_candidate_bundles()
+        var i : int32 = 0
+        while i < candidates.len() {
+            var b : MessageBundle = candidates[i]
+            if b.has_plural_message(singular_key) {
+                var cat : enum PluralCategory = plural_category(b.target_locale, count)
+                var msg : string = b.get_plural_message(singular_key, cat)
+                if msg.len() > 0 {
+                    return _interpolate(msg, args)
+                }
+            }
+            i = i + 1
+        }
+        // No bundle has it: the source strings, in the source language, English (gettext).
+        if plural_category(locale.Locale("en"), count) == PluralCategory.ONE {
+            return _interpolate(singular_key, args)
+        }
+        return _interpolate(plural_key, args)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global Manager Instance & Free Functions
+// ---------------------------------------------------------------------------
+
+var _global_manager : I18nManager = I18nManager(locale.Locale("en"))
+var _global_initialized : bool = false
+// The root's manager as every actor reads it, in place: frozen when the root makes it and after
+// each change it makes to it through this module. An actor reads a module `var` by a copy of its value, which here
+// holds every message of every bundle.
+var _global_pub : frozen I18nManager = freeze I18nManager(locale.Locale("en"))
+var _global_published : bool = false
+// Written by _in_actor only.
+var _probe : array<int32> = []
+
+// The global manager falls back to English, whatever the system locale (C.UTF-8 in a
+// container): the active locale starts as the system's, set_locale changes it. Made on
+// first use; an actor that comes first gets one of its own, not remembered (11.1 rule 6).
+fn _manager() -> I18nManager {
+    if _global_initialized {
+        return _global_manager
+    }
+    var m : I18nManager = I18nManager(locale.Locale("en"))
+    m.set_locale(locale.current_locale())
+    _changed(m)
+    return m
+}
+
+/#
+Whether an actor runs this: it cannot store an object of its own heap in a module global (11.1
+rule 6). The root reads its own manager, live -- a bundle it changes after registering it
+included --, an actor the one published.
+#/
+fn _in_actor() -> bool {
+    try {
+        _probe = []
+    } catch (e : root.ActorException) {
+        return true
+    }
+    return false
+}
+
+/#
+The root's manager `m`, made or just changed, remembered and published; an actor's
+stays its own (11.1 rule 6). Each publication copies the whole manager into the frozen
+region: bundles are loaded once, at the start.
+#/
+fn _changed(m : I18nManager) {
+    try {
+        _global_manager = m
+        _global_initialized = true
+    } catch (e : root.ActorException) {
+        return
+    }
+    _global_pub = freeze m
+    _global_published = true
+}
+
+/#
+Sets the active global locale for translation functions.
+@param loc Active locale.
+@since 1.0
+#/
+export fn set_locale(loc : locale.Locale) var {
+    var m : I18nManager = _manager()
+    m.set_locale(loc)
+    _changed(m)
+}
+
+/#
+Sets the fallback locale of the global translation functions (English by default).
+@param loc Fallback locale.
+@since 1.0
+#/
+export fn set_default_locale(loc : locale.Locale) var {
+    var m : I18nManager = _manager()
+    m.set_default_locale(loc)
+    _changed(m)
+}
+
+/#
+Returns the fallback locale of the global translation functions.
+@returns Fallback locale.
+@since 1.0
+#/
+export fn get_default_locale() -> locale.Locale {
+    var m : I18nManager = _manager()
+    return m.get_default_locale()
+}
+
+/#
+Returns the active global locale.
+@returns Active locale.
+@since 1.0
+#/
+export fn get_locale() -> locale.Locale {
+    var m : I18nManager = _manager()
+    return m.get_locale()
+}
+
+/#
+Registers a message bundle into the global translation manager.
+@param bundle Message bundle to register.
+@since 1.0
+#/
+export fn register_bundle(bundle : MessageBundle) var {
+    var m : I18nManager = _manager()
+    m.register_bundle(bundle)
+    _changed(m)
+}
+
+/#
+Translates a message key in the active locale with interpolation parameters.
+@param key Translation key.
+@param args Interpolation arguments.
+@returns Translated string.
+@since 1.0
+#/
+export fn t(key : string, args : TranslationArgs) -> string {
+    if _global_published and _in_actor() {
+        return _global_pub.translate(key, args)
+    }
+    var m : I18nManager = _manager()
+    return m.translate(key, args)
+}
+
+/#
+Translates a message key in the active locale.
+@param key Translation key.
+@returns Translated string.
+@since 1.0
+#/
+export fn t(key : string) -> string {
+    var empty_args : TranslationArgs = TranslationArgs()
+    return t(key, empty_args)
+}
+
+/#
+Short alias for `t()`.
+@param key Translation key.
+@returns Translated string.
+@since 1.0
+#/
+export fn tr(key : string) -> string {
+    return t(key)
+}
+
+/#
+Short alias for `t(key, args)`.
+@param key Translation key.
+@param args Interpolation arguments.
+@returns Translated string.
+@since 1.0
+#/
+export fn tr(key : string, args : TranslationArgs) -> string {
+    return t(key, args)
+}
+
+/#
+Translates a plural message with count-based category selection.
+@param key Plural key.
+@param count Numeric quantity.
+@param args Interpolation arguments.
+@returns Translated plural string.
+@since 1.0
+#/
+export fn translate_plural(key : string, count : int64, args : TranslationArgs) -> string {
+    if _global_published and _in_actor() {
+        return _global_pub.translate_plural(key, count, args)
+    }
+    var m : I18nManager = _manager()
+    return m.translate_plural(key, count, args)
+}
+
+/#
+Translates using gettext-style singular/plural templates with arguments.
+@param singular_key Singular template.
+@param plural_key Plural template.
+@param count Numeric quantity.
+@param args Interpolation arguments.
+@returns Localized string.
+@since 1.0
+#/
+export fn ngettext(singular_key : string, plural_key : string, count : int64, args : TranslationArgs) -> string {
+    if _global_published and _in_actor() {
+        return _global_pub.ngettext(singular_key, plural_key, count, args)
+    }
+    var m : I18nManager = _manager()
+    return m.ngettext(singular_key, plural_key, count, args)
+}
+
+/#
+Translates using gettext-style singular/plural templates.
+@param singular_key Singular template.
+@param plural_key Plural template.
+@param count Numeric quantity.
+@returns Localized string.
+@since 1.0
+#/
+export fn ngettext(singular_key : string, plural_key : string, count : int64) -> string {
+    var args : TranslationArgs = TranslationArgs()
+    args.set_int("count", count)
+    return ngettext(singular_key, plural_key, count, args)
+}
+
+/#
+Translates a message with contextual disambiguation.
+@param context Context qualifier.
+@param key Translation key.
+@param args Interpolation arguments.
+@returns Translated string.
+@since 1.0
+#/
+export fn pgettext(context : string, key : string, args : TranslationArgs) -> string {
+    if _global_published and _in_actor() {
+        return _global_pub.translate_context(context, key, args)
+    }
+    var m : I18nManager = _manager()
+    return m.translate_context(context, key, args)
+}
+
+/#
+Translates a message with contextual disambiguation without extra arguments.
+@param context Context qualifier.
+@param key Translation key.
+@returns Translated string.
+@since 1.0
+#/
+export fn pgettext(context : string, key : string) -> string {
+    var empty_args : TranslationArgs = TranslationArgs()
+    return pgettext(context, key, empty_args)
+}
+
+/#
+Loads a message bundle from a JSON file and registers it into the global manager.
+@param loc Target locale.
+@param file_path File path to JSON catalog.
+@throws I18nException If file does not exist or JSON parsing fails.
+@since 1.0
+#/
+export fn load_file(loc : locale.Locale, file_path : string) var {
+    var m : I18nManager = _manager()
+    if not fs.exists(file_path) {
+        throw I18nException("Translation file does not exist: " + file_path)
+    }
+    if not fs.is_file(file_path) {
+        throw I18nException("Translation file is not a file: " + file_path)
+    }
+    var content : string = ""
+    try {
+        content = io.file.read_file(file_path)
+    } catch (e : io.IOException) {
+        throw I18nException("Translation file cannot be read: " + file_path)
+    }
+    var bundle : MessageBundle = MessageBundle(loc)
+    bundle.load_json(content)
+    m.register_bundle(bundle)
+    _changed(m)
+}
+
+/#
+Loads a message bundle from a JSON catalog shipped as a resource of `package` -- its
+`resources/<rel>`, found by the `resources` module wherever the package was deployed --
+and registers it into the global manager.
+@param loc Target locale.
+@param package The package that ships the catalog.
+@param rel The catalog's path in the package's resources, `/`-separated.
+@throws I18nException If the resource is not found or JSON parsing fails.
+@since 1.0
+#/
+export fn load_resource(loc : locale.Locale, package : string, rel : string) var {
+    var m : I18nManager = _manager()
+    var content : string = ""
+    try {
+        content = resources.read_text(package, rel)
+    } catch (e : resources.ResourceException) {
+        throw I18nException("Translation resource not found: " + e.message)
+    }
+    var bundle : MessageBundle = MessageBundle(loc)
+    bundle.load_json(content)
+    m.register_bundle(bundle)
+    _changed(m)
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic Extensions on String
+// ---------------------------------------------------------------------------
+
+/#
+Ergonomic string translation extensions.
+@typeparam S Constraint on string type.
+@since 1.0
+#/
+export extension<s : S isfrom string> {
+    /#
+    Translates the receiver string as a message key in the active locale.
+    @returns The translation, or the key when no bundle has it.
+    #/
+    fn tr() -> string {
+        var k : string = cast<string>(s)
+        return i18n.t(k)
+    }
+
+    /#
+    Translates the receiver string with interpolation arguments.
+    @param args Interpolation arguments.
+    @returns The translation, its placeholders filled.
+    #/
+    fn tr_args(args : TranslationArgs) -> string {
+        var k : string = cast<string>(s)
+        return i18n.t(k, args)
+    }
+}

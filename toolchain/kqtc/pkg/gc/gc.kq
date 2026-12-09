@@ -1,0 +1,325 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+`koloq gc`: the entries of `store/`, `build/` and `kqp/` no known
+project's lock uses any more, the clones of `git/` and `index/` no live ref names, and
+koloq-lsp's API views (`tmp/kqlsp-api/`, a cache).
+
+A project is known by the ref `Store.record_ref` wrote for it; a ref whose lock no longer
+exists is stale -- it keeps nothing alive, and is removed by a real run. While a live ref
+is in the old format (no `@git`/`@index` lines), every clone is kept.
+@since 1.0
+#/
+module kqtc.pkg.gc
+
+import root
+import kqtc.names
+import stdext
+import fs
+import io.file
+import semver
+import kqtc.pkg.errors
+import kqtc.pkg.index
+import kqtc.pkg.source
+import kqtc.pkg.store
+import kqtc.pkg.util
+
+/#
+What a collection found (and, applied, removed).
+@since 1.0
+#/
+export class GcResult {
+    /# The refs whose project's lock still exists. #/
+    var kept_refs : int32
+    /# The refs whose lock no longer exists. #/
+    var stale_refs : array<string>
+    /# The `store/<name>/<version-hash>` entries no lock uses. #/
+    var removed_sources : array<string>
+    /# The `build/<name>/<version-hash>` entries no lock uses. #/
+    var removed_build_artifacts : array<string>
+    /# The `kqp/<name>/<version-hash>` built packages no lock names (their archive beside them). #/
+    var removed_nxps : array<string>
+    /# The clones of `git/` and `index/` no live ref names. #/
+    var removed_clones : array<string>
+    /# The `tmp/kqlsp-api/<hash>` API views of koloq-lsp. #/
+    var removed_views : array<string>
+
+    /# An empty result. #/
+    fn init() var {
+        self.kept_refs = 0
+        self.stale_refs = []
+        self.removed_sources = []
+        self.removed_build_artifacts = []
+        self.removed_nxps = []
+        self.removed_clones = []
+        self.removed_views = []
+    }
+}
+
+/# A ref file read: its lock, its packages (`name version checksum` each), its clones. #/
+class _Ref {
+    var lockfile_path : string
+    var has_lockfile_path : bool
+    var packages : array<string>
+    var clones_known : bool
+    var clones : array<string>
+
+    fn init() var {
+        self.lockfile_path = ""
+        self.has_lockfile_path = false
+        self.packages = []
+        self.clones_known = false
+        self.clones = []
+    }
+}
+
+fn _read_ref(ref_path : string, store : kqtc.pkg.store.Store) -> _Ref {
+    var r : _Ref = _Ref()
+    var text : string = io.file.read_bytes(ref_path).from_utf8().replace("\r\n", "\n").replace("\r", "\n")
+    var lines : array<string> = text.split("\n")
+    var n : int32 = 0
+    while n < lines.len() {
+        var line : string = lines[n]
+        n = n + 1
+        if line.len() == 0 {
+            continue
+        }
+        if line == kqtc.pkg.store.REF_FORMAT_MARKER {
+            r.clones_known = true
+            r.clones = []
+            continue
+        }
+        if line.starts_with("# ") {
+            r.lockfile_path = line.substring(2, line.len())
+            r.has_lockfile_path = true
+            continue
+        }
+        if line.starts_with("@git ") or line.starts_with("@index ") {
+            var space : int32 = line.find(" ")
+            var kind : string = line.substring(0, space)
+            var url : string = line.substring(space + 1, line.len())
+            var clone_dir : string = ""
+            var mapped : bool = true
+            try {
+                if kind == "@git" {
+                    clone_dir = kqtc.pkg.source.bare_clone_path(store, url)
+                } else {
+                    clone_dir = kqtc.pkg.index.index_clone_path(store, url)
+                }
+            } catch (e : Exception) {
+                mapped = false
+            }
+            if not mapped {
+                // A URL this koloq cannot map: keep every clone.
+                r.clones_known = false
+                return r
+            }
+            if r.clones_known {
+                r.clones.append(kqtc.pkg.util.normpath(clone_dir))
+            }
+            continue
+        }
+        if line.split(" ").len() == 3 {
+            r.packages.append(line)
+        }
+    }
+    return r
+}
+
+/# The names of a directory, sorted. #/
+fn _names(dir : string) -> array<string> {
+    return kqtc.pkg.util.sorted_strings(fs.list_dir(dir, false))
+}
+
+/# Every `<name>/<version-hash>` directory under `root` not in `live`. #/
+fn _prune(root : string, live : array<string>) -> array<string> {
+    var out : array<string> = []
+    if not fs.is_dir(root) {
+        return out
+    }
+    for var name in _names(root) {
+        var name_dir : string = kqtc.pkg.util.join(root, name)
+        if not fs.is_dir(name_dir) {
+            continue
+        }
+        for var version_hash in _names(name_dir) {
+            var leaf : string = kqtc.pkg.util.join(name_dir, version_hash)
+            if fs.is_dir(leaf) and not live.contains(leaf) {
+                out.append(leaf)
+            }
+        }
+    }
+    return out
+}
+
+/# The clones under `dir`, top-down: a clone not in `live` is collected; a clone, a link, is not entered. #/
+fn _walk_clones(dir : string, git : bool, live : array<string>, var out : array<string>) {
+    for var d in _names(dir) {
+        var p : string = kqtc.pkg.util.normpath(kqtc.pkg.util.join(dir, d))
+        if not fs.is_dir(p) {
+            continue
+        }
+        var clone_dir : bool = false
+        if git {
+            clone_dir = p.ends_with(".git")
+        } else {
+            clone_dir = fs.is_dir(kqtc.pkg.util.join(p, ".git"))
+        }
+        if clone_dir {
+            if not live.contains(p) {
+                out.append(p)
+            }
+        } else if not fs.is_symlink(p) {
+            _walk_clones(p, git, live, out)
+        }
+    }
+}
+
+/#
+Computes the collection -- and performs it if `apply`. A dry run names exactly what an
+applied one removes.
+@param store  The store.
+@param apply  Remove what is found.
+@returns      What was found.
+@throws SemVerException, StoreException  If a ref holds a version or a checksum that does
+                                         not parse.
+#/
+export fn collect_garbage(store : kqtc.pkg.store.Store, apply : bool) -> GcResult {
+    var result : GcResult = GcResult()
+    var live : array<string> = []
+    var live_clones : array<string> = []
+    var clones_known : bool = true
+    var refs_dir : string = store.refs_dir()
+    if fs.is_dir(refs_dir) {
+        for var entry in _names(refs_dir) {
+            var ref_path : string = kqtc.pkg.util.join(refs_dir, entry)
+            if not fs.is_file(ref_path) {
+                continue
+            }
+            var r : _Ref = _read_ref(ref_path, store)
+            if r.has_lockfile_path and not fs.is_file(r.lockfile_path) {
+                result.stale_refs.append(ref_path)
+                continue
+            }
+            result.kept_refs = result.kept_refs + 1
+            if not r.clones_known {
+                clones_known = false
+            } else {
+                for var c in r.clones {
+                    live_clones.append(c)
+                }
+            }
+            for var line in r.packages {
+                var parts : array<string> = line.split(" ")
+                var version : semver.Version = semver.Version.create(0, 0, 0)
+                var problem : string = ""
+                try {
+                    version = semver.parse(parts[1])
+                } catch (e : semver.SemVerException) {
+                    problem = e.message
+                }
+                if problem.len() > 0 {
+                    kqtc.pkg.errors.semver_error(problem, "")
+                }
+                if parts[2].starts_with("sha256:") {
+                    // A built package (spec 9.5 rule 5): its unpacked archive.
+                    live.append(store.nxp_entry(parts[0], version, parts[2].substring(7, parts[2].len())))
+                    continue
+                }
+                live.append(store.source_path(parts[0], version, parts[2]))
+                live.append(store.build_package_dir(parts[0], version, parts[2]))
+            }
+        }
+    }
+    result.removed_sources = _prune(store.store_dir(), live)
+    result.removed_build_artifacts = _prune(store.build_dir(), live)
+    result.removed_nxps = _prune(store.nxp_dir(), live)
+    // An archive whose unpacked content is gone (an interrupted unpacking) goes too.
+    if fs.is_dir(store.nxp_dir()) {
+        for var name in _names(store.nxp_dir()) {
+            var name_dir : string = kqtc.pkg.util.join(store.nxp_dir(), name)
+            if fs.is_dir(name_dir) {
+                for var f in _names(name_dir) {
+                    var leaf : string = kqtc.pkg.util.join(name_dir, f)
+                    var unpacked : string = leaf.substring(0, leaf.len() - 4)
+                    if f.ends_with(kqtc.names.package_ext()) and fs.is_file(leaf) and not live.contains(unpacked) and not result.removed_nxps.contains(unpacked) {
+                        result.removed_nxps.append(unpacked)
+                    }
+                }
+            }
+        }
+        result.removed_nxps = kqtc.pkg.util.sorted_strings(result.removed_nxps)
+    }
+    var views : string = kqtc.pkg.util.join(store.tmp_dir(), "kqlsp-api")
+    if fs.is_dir(views) {
+        for var v in _names(views) {
+            result.removed_views.append(kqtc.pkg.util.join(views, v))
+        }
+    }
+    if clones_known {
+        var clones : array<string> = []
+        if fs.is_dir(store.git_dir()) {
+            _walk_clones(store.git_dir(), true, live_clones, clones)
+        }
+        if fs.is_dir(store.index_dir()) {
+            _walk_clones(store.index_dir(), false, live_clones, clones)
+        }
+        result.removed_clones = kqtc.pkg.util.sorted_strings(clones)
+    }
+    if apply {
+        var all : array<string> = []
+        for var p in result.removed_sources {
+            all.append(p)
+        }
+        for var p in result.removed_build_artifacts {
+            all.append(p)
+        }
+        for var p in result.removed_clones {
+            all.append(p)
+        }
+        for var p in result.removed_nxps {
+            all.append(p)
+            if fs.is_file(p + kqtc.names.package_ext()) {
+                _remove_file(p + kqtc.names.package_ext())
+            }
+        }
+        for var p in result.removed_views {
+            all.append(p)
+        }
+        for var p in all {
+            _remove_tree(p)
+            _remove_if_empty(kqtc.pkg.util.dirname(p))
+        }
+        for var ref_path in result.stale_refs {
+            _remove_file(ref_path)
+        }
+    }
+    return result
+}
+
+/# The tree at `p` removed, errors ignored. #/
+fn _remove_tree(p : string) {
+    try {
+        fs.remove_dir(p, true)
+    } catch (e : fs.FsException) {
+        // ignored: an entry that cannot be removed is left
+    }
+}
+
+fn _remove_file(p : string) {
+    try {
+        fs.remove(p)
+    } catch (e : fs.FsException) {
+        // ignored: an entry that cannot be removed is left
+    }
+}
+
+fn _remove_if_empty(dir : string) {
+    try {
+        if fs.list_dir(dir, false).len() == 0 {
+            fs.remove_dir(dir, false)
+        }
+    } catch (e : fs.FsException) {
+        // ignored: an entry that cannot be removed is left
+    }
+}

@@ -1,0 +1,236 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-check — the toolchain's test runner
+// ===========================================================================
+//
+// The conformance sweep of the C VM, on the engine kqtc.check: its options, its case ids,
+// its results file and its baselines (vm/bench/sweep_baseline*.json), which the gate
+// reads.
+
+program kqcheck
+
+import fs
+import kqtc.names
+import fs.temp
+import io
+import io.file
+import os
+import kqtc.check
+import kqtc.linker.ordering
+import sort
+
+/# The repository's VM: the Makefile's vm/bin on POSIX, the CMake tree on Windows. #/
+fn default_nvm(root : string) -> string {
+    if os.platform() == "windows" {
+        return kqtc.check.join(root, "vm/build/win/kqvm.exe")
+    }
+    return kqtc.check.join(root, "vm/bin/kqvm")
+}
+
+/#
+The sweep baseline: vm/bench/sweep_baseline.json, which the release VM and its
+instrumented builds (`kqvm_gcstress`, `kqvm_asan`, `kqvm_compactstress`) all meet; Windows
+keeps its own (sweep_baseline_windows.json).
+#/
+fn baseline_for(root : string) -> string {
+    var platform : string = ""
+    if os.platform() == "windows" {
+        platform = "_windows"
+    }
+    return kqtc.check.join(kqtc.check.join(root, "vm/bench"), "sweep_baseline" + platform + ".json")
+}
+
+/#
+The compiler command: `--kqc`, else the native kqc ($KOLOQ_STD_BIN/kqx/kqc.kqx) on the
+C VM ($KOLOQ_C_VM, else the repository's).
+#/
+fn nxc_command(a : Args, root : string) -> array<string> {
+    if a.nxc.len() > 0 {
+        return clone a.nxc
+    }
+    var nxe : string = kqtc.check.join(kqtc.names.env("STD_BIN", ""), "kqx/kqc.kqx")
+    var vm : string = kqtc.names.env("C_VM", default_nvm(root))
+    return [vm, "--heap-size", kqtc.names.env("KQC_HEAP_SIZE", "2G"), nxe, "--"]
+}
+
+/# A native tool of KOLOQ_STD_BIN (`<name>.exe` under Windows), as a command. #/
+fn tool_command(name : string) -> array<string> {
+    var exe : string = name
+    if os.platform() == "windows" {
+        exe = name + ".exe"
+    }
+    return [kqtc.check.join(kqtc.names.env("STD_BIN", ""), exe)]
+}
+
+/# The cases: tests/lang/modules/<module>/programs (by module), tests/vm/lang/programs,
+tests/vm/cases/programs, then tests/lang/regression/programs. #/
+fn discover(root : string) -> array<kqtc.check.Case> {
+    var cases : array<kqtc.check.Case> = []
+    var modules : string = kqtc.check.join(root, "tests/lang/modules")
+    var names : array<string> = fs.list_dir(modules)
+    sort.sort_in_place(names)
+    for var m in names {
+        var dir : string = kqtc.check.join(modules, m)
+        for var c in kqtc.check.discover(kqtc.check.join(dir, "programs"), kqtc.check.join(dir, "references"), "modules/" + m + "/") {
+            cases.append(c)
+        }
+    }
+    var vm : string = kqtc.check.join(root, "tests/vm/lang")
+    for var c in kqtc.check.discover(kqtc.check.join(vm, "programs"), kqtc.check.join(vm, "references"), "vmlang/") {
+        cases.append(c)
+    }
+    var own : string = kqtc.check.join(root, "tests/vm/cases")
+    for var c in kqtc.check.discover(kqtc.check.join(own, "programs"), kqtc.check.join(own, "references"), "vm/") {
+        cases.append(c)
+    }
+    var regression : string = kqtc.check.join(root, "tests/lang/regression")
+    for var c in kqtc.check.discover(kqtc.check.join(regression, "programs"), kqtc.check.join(regression, "references"), "lang/") {
+        cases.append(c)
+    }
+    return cases
+}
+
+/# The last component of `path`. #/
+fn base_name(path : string) -> string {
+    var p : string = path.replace("\\", "/")
+    while p.ends_with("/") and p.len() > 1 {
+        p = p.substring(0, p.len() - 1)
+    }
+    var slash : int32 = p.len() - 1
+    while slash >= 0 and p.substring(slash, slash + 1) != "/" {
+        slash = slash - 1
+    }
+    return p.substring(slash + 1, p.len())
+}
+
+/# `path` relative to `base` when it is under it. #/
+fn shown_path(path : string, base : string) -> string {
+    var b : string = kqtc.check.with_slash(base)
+    if path.starts_with(b) {
+        return path.substring(b.len(), path.len())
+    }
+    return path
+}
+
+/# `path` without repeated separators (`$TMPDIR/x` under macOS gives `.../T//x`): the VM prints the paths it is given normalized, and the cases expect them through {run} and {bin}. #/
+fn collapsed(path : string) -> string {
+    var p : string = path
+    while p.contains("//") {
+        p = p.replace("//", "/")
+    }
+    return p
+}
+
+/# `path` made absolute against `base`, without repeated separators. #/
+fn absolute(path : string, base : string) -> string {
+    if path.starts_with("/") or (path.len() > 1 and path.substring(1, 2) == ":") {
+        return collapsed(path)
+    }
+    return collapsed(kqtc.check.join(base, path))
+}
+
+fn main() {
+    var argv : array<string> = os.args()
+    var a : Args = parse_args(argv)
+    if a.help {
+        io.print(usage())
+        os.exit(0)
+    }
+    if a.version {
+        io.println("koloq-check " + NXCHECK_VERSION)
+        os.exit(0)
+    }
+    if a.error.len() > 0 {
+        io.eprintln("koloq-check: " + a.error)
+        io.eprint(usage())
+        os.exit(2)
+    }
+    var cwd : string = collapsed(fs.cwd())
+    var root : string = cwd
+    if a.root.len() > 0 {
+        root = absolute(a.root, cwd)
+    }
+    var options : kqtc.check.RunOptions = kqtc.check.RunOptions()
+    options.nvm = default_nvm(root)
+    if a.nvm.len() > 0 {
+        options.nvm = absolute(a.nvm, cwd)
+    }
+    if not fs.exists(options.nvm) {
+        io.eprintln("koloq-check: VM binary not found: " + options.nvm)
+        os.exit(1)
+    }
+    options.lib_dir = a.lib
+    if options.lib_dir.len() == 0 {
+        options.lib_dir = kqtc.names.env("STD_LIB", "")
+    }
+    if options.lib_dir.len() == 0 {
+        io.eprintln("koloq-check: KOLOQ_STD_LIB is not set and --lib was not given (the koloq-check of an installed kit has it set by its VM)")
+        os.exit(1)
+    }
+    options.kqvm_args = a.kqvm_args
+    options.env = a.env
+    options.run_timeout = a.run_timeout
+    options.nxc = nxc_command(a, root)
+    options.nxa = tool_command("kqa")
+    options.nxl = tool_command("kql")
+    var baseline : string = a.baseline
+    if baseline.len() == 0 and a.suite.len() == 0 {
+        baseline = baseline_for(root)
+    }
+    var out : string = a.out
+    if out.len() == 0 {
+        out = kqtc.check.join(cwd, "sweep_results.json")
+    }
+    // Without --build-dir, a directory of our own, removed at the end.
+    var own_build_dir : bool = a.build_dir.len() == 0
+    if own_build_dir {
+        options.build_dir = fs.temp.create_dir_path("kqcheck_", "", "")
+    } else {
+        options.build_dir = absolute(a.build_dir, cwd)
+        fs.mkdir_all(options.build_dir)
+    }
+
+    var cases : array<kqtc.check.Case> = []
+    if a.suite.len() > 0 {
+        // A suite alone (tests/pkg): its cases, judged by themselves.
+        var dir : string = absolute(a.suite, cwd)
+        if not fs.is_dir(kqtc.check.join(dir, "programs")) {
+            io.eprintln("koloq-check: no programs directory in " + dir)
+            os.exit(1)
+        }
+        cases = kqtc.check.discover(kqtc.check.join(dir, "programs"), kqtc.check.join(dir, "references"), base_name(dir) + "/")
+        io.eprintln("Discovered {cases.len()} cases in " + shown_path(dir, cwd))
+    } else {
+        cases = discover(root)
+        io.eprintln("Discovered {cases.len()} conformance programs")
+    }
+    var results : array<kqtc.check.Result> = kqtc.check.run_all(options, cases, a.workers)
+    if own_build_dir {
+        fs.remove_dir(options.build_dir, true)
+    }
+    io.file.write_file(out, kqtc.check.results_json(results, true))
+
+    io.print(kqtc.check.summary(results))
+    if baseline.len() > 0 and fs.exists(baseline) {
+        var base : array<kqtc.check.Result> = kqtc.check.read_baseline(baseline)
+        io.print(kqtc.check.changes(base, results, shown_path(baseline, cwd)))
+    }
+    if a.update_baseline and baseline.len() > 0 {
+        io.file.write_file(baseline, kqtc.check.results_json(results, false))
+        io.println("baseline updated: " + baseline)
+    }
+    io.println("results: " + out)
+    if a.suite.len() > 0 {
+        var failed : int32 = 0
+        for var r in results {
+            if r.status != "PASS" and r.status != "SKIP" {
+                failed = failed + 1
+                io.println("  FAILED " + r.id + ": " + r.status + "  " + r.detail)
+            }
+        }
+        if failed > 0 {
+            os.exit(1)
+        }
+    }
+}

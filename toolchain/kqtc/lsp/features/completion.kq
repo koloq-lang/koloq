@@ -1,0 +1,1140 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Completion (`textDocument/completion`), by what is written before the cursor:
+
+- after `import`: the modules -- the libraries of the import directories, and
+  after `<library>.` its modules (the units its documentation names); after the
+  whole path, `as` (an alias, spec 12.2 rule 5), and nothing after `as`;
+- after `emit `: the signals of the class around and of the types it extends (spec 11.13);
+  after `emit Type.`, `subscribe x.` and `unsubscribe x.`: the signals of that type only;
+- after a `.`: the members of what the path before it stands for -- the
+  attributes and methods of a class (its bases' too), the fields of a struct,
+  the values of an enum, the declarations of a module, and the methods the
+  extensions give its type;
+- elsewhere: the names visible there -- the parameters and the variables
+  declared before the cursor in the function, the members of the class around
+  it, the declarations of the document, the modules it imports -- then the
+  keywords and the types (the tables of `nxls`).
+
+What is being typed does not parse yet (`x.` cuts the line): the path before
+the cursor is read from the text and resolved by name in the scope of the
+position (`resolve_text_path`), with the analysis of the document. Only the
+names that start with the word being typed are given.
+
+@since 1.0
+#/
+module kqtc.lsp.features
+
+import fs
+import kqtc.names
+import kqtc.doc.ir
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+import kqtc.frontend.symbols
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+import kqtc.lsp.analysis
+import kqtc.lsp.workspace
+import encoding.json
+
+/# The kinds of completion item the protocol names (`CompletionItemKind`). #/
+const ITEM_METHOD : int64 = 2
+const ITEM_FUNCTION : int64 = 3
+const ITEM_FIELD : int64 = 5
+const ITEM_VARIABLE : int64 = 6
+const ITEM_CLASS : int64 = 7
+const ITEM_MODULE : int64 = 9
+const ITEM_ENUM : int64 = 13
+const ITEM_KEYWORD : int64 = 14
+const ITEM_ENUM_MEMBER : int64 = 20
+const ITEM_EVENT : int64 = 23
+const ITEM_CONSTANT : int64 = 21
+const ITEM_STRUCT : int64 = 22
+const ITEM_TYPE_PARAMETER : int64 = 25
+
+/# What a path written in the text stands for (`resolve_text_path`). #/
+export class TextTarget {
+    /# The declaration, -1 for none: a variable, a parameter, an attribute, a function, a type. #/
+    var decl : int32
+    /# The functions a name of overloads stands for, the first being `decl`. #/
+    var functions : array<int32>
+    /# The module, -1 when the path names none. #/
+    var module_decl : int32
+    /# The class whose instance `self` stands for, -1 otherwise. #/
+    var instance_of : int32
+    /# The type of the value the path reads, -1 when it reads none or it is unknown. #/
+    var value_type : int32
+
+    fn init() var {
+        self.decl = -1
+        self.functions = []
+        self.module_decl = -1
+        self.instance_of = -1
+        self.value_type = -1
+    }
+
+    fn found() -> bool {
+        return self.decl >= 0 or self.module_decl >= 0 or self.instance_of >= 0
+    }
+}
+
+/# The completion list at the character index `offset` of the analysis `a`. #/
+export fn completion(var a : kqtc.lsp.analysis.Analysis, offset : int32, var libraries : LibraryDocs) -> encoding.json.JsonValue {
+    var items : encoding.json.JsonValue = encoding.json.json_array()
+    var line_start : int32 = offset
+    while line_start > 0 and a.text.char_at(line_start - 1) != '\n' {
+        line_start = line_start - 1
+    }
+    var before : string = a.text.substring(line_start, offset)
+    // The word being typed.
+    var start : int32 = before.len()
+    while start > 0 and kqtc.lsp.features._word_char(before.char_at(start - 1)) {
+        start = start - 1
+    }
+    var prefix : string = before.substring(start, before.len())
+    var head : string = before.substring(0, start)
+    var seen : map<string, bool> = {}
+    if kqtc.lsp.features._in_doc_comment(a.text, offset) {
+        // In a doc comment: after `@`, the tags koloq-doc reads; after `@effect `, its words.
+        kqtc.lsp.features._doc_tag_items(before, items)
+        return kqtc.lsp.features._list(items)
+    }
+    var trimmed : string = head.trim()
+    if trimmed == "import" or (trimmed.starts_with("import ") and trimmed.ends_with(".")) {
+        // `import <module>`: the modules, or the modules of a library.
+        var library : string = ""
+        if trimmed.ends_with(".") {
+            library = trimmed.substring(7, trimmed.len() - 1).trim()
+        }
+        kqtc.lsp.features._module_items(a, libraries, library, prefix, items, seen)
+        return kqtc.lsp.features._list(items)
+    }
+    if kqtc.lsp.features._after_import_path(head) {
+        // `import encoding.json `: the alias's keyword (spec 12.2 rule 5); after `as`, a new name.
+        if "as".starts_with(prefix) {
+            items.push(kqtc.lsp.features._plain_item("as", kqtc.lsp.features.ITEM_KEYWORD, "import module as name"))
+        }
+        return kqtc.lsp.features._list(items)
+    }
+    if head.trim().starts_with("import ") and head.trim().ends_with(" as") {
+        return kqtc.lsp.features._list(items)
+    }
+    var statement : string = head.trim()
+    if statement == "emit" {
+        // `emit `: a signal of the class around
+        var f : int32 = kqtc.lsp.features.function_at(a, offset)
+        if f >= 0 {
+            kqtc.lsp.features._signal_items(a, kqtc.lsp.features._class_around(a, f), prefix, items, seen)
+        }
+        return kqtc.lsp.features._list(items)
+    }
+    if head.ends_with(".") and (statement.starts_with("emit ") or statement.starts_with("subscribe ") or statement.starts_with("unsubscribe ")) {
+        // `subscribe p.`, `emit PlayerApi.`: the signals of the actor or the type before the `.`
+        var signal_path : array<string> = kqtc.lsp.features.path_before(head.substring(0, head.len() - 1))
+        if signal_path.len() > 0 {
+            var target : TextTarget = kqtc.lsp.features.resolve_text_path(a, line_start + head.len() - 1, signal_path)
+            kqtc.lsp.features._signal_items(a, kqtc.lsp.features._target_class(a, target), prefix, items, seen)
+        }
+        return kqtc.lsp.features._list(items)
+    }
+    if head.ends_with(".") {
+        var parts : array<string> = kqtc.lsp.features.path_before(head.substring(0, head.len() - 1))
+        if parts.len() > 0 {
+            var target : TextTarget = kqtc.lsp.features.resolve_text_path(a, line_start + head.len() - 1, parts)
+            var around : int32 = -1
+            var f : int32 = kqtc.lsp.features.function_at(a, offset)
+            if f >= 0 {
+                around = kqtc.lsp.features._class_around(a, f)
+            }
+            kqtc.lsp.features._member_items(a, target, around, prefix, libraries, items, seen)
+        }
+        return kqtc.lsp.features._list(items)
+    }
+    kqtc.lsp.features._scope_items(a, offset, prefix, libraries, items, seen)
+    kqtc.lsp.features._keyword_items(prefix, items, seen)
+    return kqtc.lsp.features._list(items)
+}
+
+/# The class or interface a target stands for: the class of an instance, a class named, the class of a value's type; -1 for none. #/
+fn _target_class(a : kqtc.lsp.analysis.Analysis, t : TextTarget) -> int32 {
+    if t.instance_of >= 0 {
+        return t.instance_of
+    }
+    if t.decl >= 0 and a.tree.kinds[t.decl] == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        return t.decl
+    }
+    if t.value_type >= 0 {
+        return kqtc.frontend.sema.class_of(a.sema, kqtc.frontend.sema.pointee_type(a.sema, t.value_type))
+    }
+    return -1
+}
+
+/# The signals the class `cls` declares, and those of the classes and interfaces it extends, whose names start with `prefix` (spec 11.13 rule 1). #/
+fn _signal_items(a : kqtc.lsp.analysis.Analysis, cls : int32, prefix : string, var items : encoding.json.JsonValue,
+                 var seen : map<string, bool>) {
+    if cls < 0 {
+        return
+    }
+    var types : array<int32> = [cls]
+    var i : int32 = 0
+    while i < types.len() {
+        if a.sema.class_extends.contains(types[i]) {
+            for var parent in a.sema.class_extends[types[i]] {
+                if not types.contains(parent) {
+                    types.append(parent)
+                }
+            }
+        }
+        i = i + 1
+    }
+    var n : int32 = 0
+    while n < a.tree.count() {
+        if a.tree.kinds[n] == kqtc.frontend.ast.NodeKind.SIGNAL_DECL {
+            var owner : int32 = a.tree.parents[n]
+            while owner >= 0 and a.tree.kinds[owner] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+                owner = a.tree.parents[owner]
+            }
+            var name : string = a.sema.name_of(n)
+            if owner >= 0 and types.contains(owner) and name.starts_with(prefix) and not seen.contains(name) {
+                seen[name] = true
+                items.push(kqtc.lsp.features._plain_item(name, kqtc.lsp.features.ITEM_EVENT, kqtc.lsp.features.signature_of(a, n)))
+            }
+        }
+        n = n + 1
+    }
+}
+
+/# A `CompletionList` of `items`, complete. #/
+fn _list(items : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("isIncomplete", encoding.json.json_bool(false))
+    out.set("items", items)
+    return out
+}
+
+/# Whether `head`, the line before the word being typed, is an import's whole path and a space: `import a.b `. #/
+fn _after_import_path(head : string) -> bool {
+    var text : string = head.ltrim()
+    if not text.starts_with("import ") or not head.ends_with(" ") {
+        return false
+    }
+    var path : string = text.substring(7, text.len()).trim()
+    if path.len() == 0 or path.starts_with(".") or path.ends_with(".") {
+        return false
+    }
+    for var c in path.chars() {
+        if not (kqtc.lsp.features._word_char(c) or c == '.') {
+            return false
+        }
+    }
+    return true
+}
+
+fn _word_char(c : char) -> bool {
+    return c.is_alnum() or c == '_'
+}
+
+/#
+The names of the path written at the end of `text` (`a.b.c`, `self.items`,
+`f(x).name` -- the arguments of a call left out, the call kept as `name()`);
+none when it ends with no name.
+#/
+export fn path_before(text : string) -> array<string> {
+    var parts : array<string> = []
+    var i : int32 = text.len()
+    while i > 0 {
+        var called : bool = false
+        if text.char_at(i - 1) == ')' {
+            // Back over the arguments of a call.
+            var depth : int32 = 0
+            while i > 0 {
+                var c : char = text.char_at(i - 1)
+                if c == ')' {
+                    depth = depth + 1
+                } else if c == '(' {
+                    depth = depth - 1
+                    if depth == 0 {
+                        i = i - 1
+                        break
+                    }
+                }
+                i = i - 1
+            }
+            called = true
+        }
+        var end : int32 = i
+        while i > 0 and kqtc.lsp.features._word_char(text.char_at(i - 1)) {
+            i = i - 1
+        }
+        if i == end {
+            break
+        }
+        var name : string = text.substring(i, end)
+        if called {
+            name = name + "()"
+        }
+        parts.insert(0, name)
+        if i > 0 and text.char_at(i - 1) == '.' {
+            i = i - 1
+        } else {
+            break
+        }
+    }
+    return parts
+}
+
+// ----- the scope of a position -----
+
+/# The function of the document whose body holds the character index `offset`, -1 for none. #/
+export fn function_at(a : kqtc.lsp.analysis.Analysis, offset : int32) -> int32 {
+    var line : int32 = a.line_column(offset)[0] + 1
+    var best : int32 = -1
+    var n : int32 = 0
+    while n < a.own_nodes {
+        var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[n]
+        if (k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or k == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR or k == kqtc.frontend.ast.NodeKind.OPERATOR_DECL)
+                and a.tree.lines[n] > 0 and a.tree.lines[n] <= line {
+            var last : int32 = kqtc.lsp.features._last_line(a, n)
+            if line <= last and (best < 0 or a.tree.lines[n] > a.tree.lines[best]) {
+                best = n
+            }
+        }
+        n = n + 1
+    }
+    return best
+}
+
+/#
+The last line of the declaration `d`: where the parser ended it (`Attr.END`);
+for a declaration it did not end (an error in its body), the line before the
+next declaration beside it, else the end of the text.
+#/
+fn _last_line(a : kqtc.lsp.analysis.Analysis, d : int32) -> int32 {
+    if a.tree.has_position(d, kqtc.frontend.ast.Attr.END) {
+        return a.tree.position_line(d, kqtc.frontend.ast.Attr.END)
+    }
+    var next : int32 = a.tree.nexts[d]
+    while next >= 0 {
+        if a.tree.lines[next] > a.tree.lines[d] {
+            return a.tree.lines[next] - 1
+        }
+        next = a.tree.nexts[next]
+    }
+    // A member: the next member of its class.
+    var holder : int32 = a.tree.parents[d]
+    if holder >= 0 and a.tree.kinds[holder] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER {
+        return kqtc.lsp.features._last_line(a, holder)
+    }
+    return a.text_lines.len()
+}
+
+/# The class around the node `n`, -1 for none. #/
+fn _class_around(a : kqtc.lsp.analysis.Analysis, n : int32) -> int32 {
+    var p : int32 = n
+    while p >= 0 {
+        if a.tree.kinds[p] == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            return p
+        }
+        p = a.tree.parents[p]
+    }
+    return -1
+}
+
+/#
+The parameters and the variables of the function `f` declared before the
+position `line`, `column` (from 1), in their order, the later one of a name
+last.
+#/
+fn _locals_before(a : kqtc.lsp.analysis.Analysis, f : int32, line : int32, column : int32) -> array<int32> {
+    var out : array<int32> = []
+    for var arg in a.tree.children(f, kqtc.frontend.ast.Role.ARGUMENTS) {
+        out.append(arg)
+    }
+    var stack : array<int32> = [f]
+    var found : array<int32> = []
+    while stack.len() > 0 {
+        var n : int32 = stack.pop()
+        var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[n]
+        if n != f and (k == kqtc.frontend.ast.NodeKind.VAR_DECL or k == kqtc.frontend.ast.NodeKind.CONST_DECL)
+                and (a.tree.lines[n] < line or (a.tree.lines[n] == line and a.tree.columns[n] < column)) {
+            found.append(n)
+        }
+        if n != f and (k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or k == kqtc.frontend.ast.NodeKind.LAMBDA) {
+            continue
+        }
+        var c : int32 = a.tree.firsts[n]
+        while c >= 0 {
+            stack.append(c)
+            c = a.tree.nexts[c]
+        }
+    }
+    // The loop variables and the caught exceptions the analysis declared.
+    for var loop in a.sema.loop_var.keys() {
+        if loop < a.own_nodes and kqtc.lsp.features._inside(a, loop, f) and a.tree.lines[loop] <= line {
+            found.append(a.sema.loop_var[loop])
+        }
+    }
+    for var clause in a.sema.catch_var.keys() {
+        if clause < a.own_nodes and kqtc.lsp.features._inside(a, clause, f) and a.tree.lines[clause] <= line {
+            found.append(a.sema.catch_var[clause])
+        }
+    }
+    // In the order of the text.
+    var i : int32 = 1
+    while i < found.len() {
+        var v : int32 = found[i]
+        var j : int32 = i - 1
+        while j >= 0 and kqtc.lsp.features._before(a, v, found[j]) {
+            found[j + 1] = found[j]
+            j = j - 1
+        }
+        found[j + 1] = v
+        i = i + 1
+    }
+    out.extend(found)
+    return out
+}
+
+fn _before(a : kqtc.lsp.analysis.Analysis, x : int32, y : int32) -> bool {
+    return a.tree.lines[x] < a.tree.lines[y] or (a.tree.lines[x] == a.tree.lines[y] and a.tree.columns[x] < a.tree.columns[y])
+}
+
+fn _inside(a : kqtc.lsp.analysis.Analysis, n : int32, ancestor : int32) -> bool {
+    var p : int32 = n
+    while p >= 0 {
+        if p == ancestor {
+            return true
+        }
+        p = a.tree.parents[p]
+    }
+    return false
+}
+
+/# The declarations of the document at its top level: in the program or the module, not in a type or a function. #/
+fn _top_declarations(a : kqtc.lsp.analysis.Analysis) -> array<int32> {
+    var out : array<int32> = []
+    var n : int32 = 0
+    while n < a.own_nodes {
+        if a.tree.lines[n] > 0 and kqtc.lsp.analysis.is_declaration(a.tree.kinds[n]) and a.tree.kinds[n] != kqtc.frontend.ast.NodeKind.ARGUMENT
+                and a.tree.kinds[n] != kqtc.frontend.ast.NodeKind.TYPE_PARAM {
+            var p : int32 = a.tree.parents[n]
+            var top : bool = true
+            while p >= 0 {
+                var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[p]
+                if k != kqtc.frontend.ast.NodeKind.ROOT and k != kqtc.frontend.ast.NodeKind.PROGRAM_DECL and k != kqtc.frontend.ast.NodeKind.MODULE_DECL
+                        and k != kqtc.frontend.ast.NodeKind.BLOCK {
+                    top = false
+                    break
+                }
+                if k == kqtc.frontend.ast.NodeKind.BLOCK {
+                    var holder : int32 = a.tree.parents[p]
+                    if holder >= 0 and a.tree.kinds[holder] != kqtc.frontend.ast.NodeKind.PROGRAM_DECL and a.tree.kinds[holder] != kqtc.frontend.ast.NodeKind.MODULE_DECL
+                            and a.tree.kinds[holder] != kqtc.frontend.ast.NodeKind.ROOT {
+                        top = false
+                        break
+                    }
+                }
+                p = a.tree.parents[p]
+            }
+            if top {
+                out.append(n)
+            }
+        }
+        n = n + 1
+    }
+    return out
+}
+
+/# The modules the document imports, as written (`io`, `io.file`). #/
+fn _imported(a : kqtc.lsp.analysis.Analysis) -> array<string> {
+    var out : array<string> = []
+    var n : int32 = 0
+    while n < a.own_nodes {
+        if a.tree.kinds[n] == kqtc.frontend.ast.NodeKind.IMPORT_DECL and a.tree.lines[n] > 0 {
+            var name : string = a.tree.name_of(n)
+            if name.len() > 0 and not out.contains(name) {
+                out.append(name)
+            }
+        }
+        n = n + 1
+    }
+    return out
+}
+
+// ----- resolving a path of the text -----
+
+/#
+What the path `parts` written before the character index `offset` stands for:
+its first name looked up as the position sees it -- `self`, a parameter or a
+variable declared before in the function, a member of the class around it, a
+declaration of the document, a module --, each next name a member of what the
+previous one is (`name()` a call: what it returns).
+#/
+export fn resolve_text_path(var a : kqtc.lsp.analysis.Analysis, offset : int32, parts : array<string>) -> TextTarget {
+    var out : TextTarget = TextTarget()
+    if parts.len() == 0 {
+        return out
+    }
+    var f : int32 = kqtc.lsp.features.function_at(a, offset)
+    var cls : int32 = -1
+    if f >= 0 {
+        cls = kqtc.lsp.features._class_around(a, f)
+    }
+    var position : array<int32> = kqtc.lsp.features._line_column_of(a, offset)
+    var first : string = kqtc.lsp.features._bare(parts[0])
+    var called : bool = parts[0].ends_with("()")
+    var i : int32 = 1
+    if first == "self" and cls >= 0 {
+        out.instance_of = cls
+    } else {
+        var d : int32 = -1
+        if f >= 0 {
+            for var local in kqtc.lsp.features._locals_before(a, f, position[0], position[1]) {
+                if a.sema.name_of(local) == first {
+                    d = local
+                }
+            }
+        }
+        if d < 0 and cls >= 0 {
+            out = kqtc.lsp.features._member_named(a, cls, first)
+        }
+        if d < 0 and not out.found() {
+            for var top in kqtc.lsp.features._top_declarations(a) {
+                if a.sema.name_of(top) == first and d < 0 {
+                    d = top
+                }
+            }
+        }
+        if d >= 0 {
+            out = kqtc.lsp.features._target_of(a, d)
+        }
+        if not out.found() {
+            // A module, then the declarations of modules: as the analysis resolves them.
+            var m : int32 = kqtc.lsp.features._module_named(a, a.sema.root_table, first)
+            if m >= 0 {
+                out.module_decl = m
+                while i < parts.len() {
+                    var sub : int32 = -1
+                    if a.sema.owned_table.contains(out.module_decl) {
+                        sub = kqtc.lsp.features._module_named(a, a.sema.owned_table[out.module_decl], parts[i])
+                    }
+                    if sub < 0 {
+                        break
+                    }
+                    out.module_decl = sub
+                    i = i + 1
+                }
+            }
+        }
+        if not out.found() {
+            out = kqtc.lsp.features._resolved_by_sema(a, [first])
+        }
+    }
+    if called {
+        out = kqtc.lsp.features._call_result(a, out)
+    }
+    while i < parts.len() and out.found() {
+        var name : string = kqtc.lsp.features._bare(parts[i])
+        out = kqtc.lsp.features._member_of_target(a, out, name)
+        if parts[i].ends_with("()") {
+            out = kqtc.lsp.features._call_result(a, out)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn _bare(part : string) -> string {
+    if part.ends_with("()") {
+        return part.substring(0, part.len() - 2)
+    }
+    return part
+}
+
+/# The line and the column (from 1) of the character index `offset`. #/
+fn _line_column_of(a : kqtc.lsp.analysis.Analysis, offset : int32) -> array<int32> {
+    var position : array<int32> = a.line_column(offset)
+    return [position[0] + 1, position[1] + 1]
+}
+
+/# The module named `name` in the table `t`, -1 for none. #/
+fn _module_named(a : kqtc.lsp.analysis.Analysis, t : int32, name : string) -> int32 {
+    if t < 0 {
+        return -1
+    }
+    var e : int32 = a.sema.symbols.lookup(t, name, true, true)
+    if e < 0 or a.sema.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_NODE {
+        return -1
+    }
+    var m : int32 = a.sema.symbols.e_ref[e]
+    if m >= 0 and a.tree.kinds[m] == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+        return m
+    }
+    return -1
+}
+
+/# What `parts` stands for as the analysis resolves it from the top of the unit, its errors muted. #/
+fn _resolved_by_sema(var a : kqtc.lsp.analysis.Analysis, parts : array<string>) -> TextTarget {
+    var out : TextTarget = TextTarget()
+    a.sema.muted = a.sema.muted + 1
+    var path : array<int32> = []
+    try {
+        path = kqtc.frontend.sema.resolve_name(a.sema, parts, -1, a.sema.root_table, true)
+    } catch (e : root.Exception) {
+        path = []
+    }
+    a.sema.muted = a.sema.muted - 1
+    if path.len() == 0 {
+        return out
+    }
+    var last : int32 = path[path.len() - 1]
+    if last >= 0 {
+        return kqtc.lsp.features._target_of(a, last)
+    }
+    if last <= -2 and last > kqtc.frontend.sema.TYPE_SYMBOL {
+        return kqtc.lsp.features._functions_target(a, a.sema.symbols.functions(-2 - last))
+    }
+    return out
+}
+
+/# The target of the declaration `d`. #/
+fn _target_of(a : kqtc.lsp.analysis.Analysis, d : int32) -> TextTarget {
+    var out : TextTarget = TextTarget()
+    out.decl = d
+    var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[d]
+    if k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or k == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+        out.functions = [d]
+    }
+    if k == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+        out.decl = -1
+        out.module_decl = d
+    }
+    if k == kqtc.frontend.ast.NodeKind.VAR_DECL or k == kqtc.frontend.ast.NodeKind.CONST_DECL or k == kqtc.frontend.ast.NodeKind.ARGUMENT
+            or k == kqtc.frontend.ast.NodeKind.STRUCT_FIELD {
+        out.value_type = a.sema.type_in(a.sema.decl_type, d)
+        if out.value_type < 0 {
+            // Not analysed (an error in the body): the type as it is written.
+            var written : int32 = kqtc.lsp.features._written_type(a, d)
+            if written >= 0 and a.tree.kinds[written] == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+                out.instance_of = written
+            } else if written >= 0 {
+                out.decl = written
+            }
+        }
+    }
+    return out
+}
+
+/#
+The declaration of the type the declaration `d` is written with, when it names
+one (`var c : Counter`): the one the analysis resolved the name to, else the
+declaration of the document of that name. -1 otherwise.
+#/
+fn _written_type(a : kqtc.lsp.analysis.Analysis, d : int32) -> int32 {
+    var type_node : int32 = a.tree.child(d, kqtc.frontend.ast.Role.TYPE)
+    if type_node < 0 or a.tree.kinds[type_node] != kqtc.frontend.ast.NodeKind.TYPE_USER {
+        return -1
+    }
+    var name : int32 = a.tree.child(type_node, kqtc.frontend.ast.Role.NAME)
+    if name < 0 {
+        return -1
+    }
+    if a.sema.type_name_ref.contains(name) {
+        return a.sema.type_name_ref[name]
+    }
+    var text : string = a.tree.name_of(type_node)
+    for var top in kqtc.lsp.features._top_declarations(a) {
+        if a.sema.name_of(top) == text {
+            return top
+        }
+    }
+    return -1
+}
+
+fn _functions_target(a : kqtc.lsp.analysis.Analysis, functions : array<int32>) -> TextTarget {
+    var out : TextTarget = TextTarget()
+    if functions.len() > 0 {
+        out.decl = functions[0]
+        out.functions = functions
+    }
+    return out
+}
+
+/# What a call of the target returns: a value of the return type of its function, or an instance of its class. #/
+fn _call_result(a : kqtc.lsp.analysis.Analysis, t : TextTarget) -> TextTarget {
+    var out : TextTarget = TextTarget()
+    if t.decl < 0 {
+        return out
+    }
+    var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[t.decl]
+    if k == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        out.instance_of = t.decl
+        return out
+    }
+    if k == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+        out.instance_of = kqtc.lsp.features.class_of_member(a, t.decl)
+        return out
+    }
+    var r : int32 = a.sema.type_in(a.sema.fn_return, t.decl)
+    if r >= 0 {
+        out.decl = t.decl
+        out.value_type = r
+    }
+    return out
+}
+
+/# The member `name` of the class `cls` (its bases' too), as a target. #/
+fn _member_named(a : kqtc.lsp.analysis.Analysis, cls : int32, name : string) -> TextTarget {
+    var out : TextTarget = TextTarget()
+    if not a.sema.owned_table.contains(cls) {
+        return out
+    }
+    var e : int32 = a.sema.symbols.lookup(a.sema.owned_table[cls], name, false, true)
+    return kqtc.lsp.features._entry_target(a, e)
+}
+
+fn _entry_target(a : kqtc.lsp.analysis.Analysis, e : int32) -> TextTarget {
+    var out : TextTarget = TextTarget()
+    if e < 0 {
+        return out
+    }
+    if a.sema.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_NODE {
+        return kqtc.lsp.features._target_of(a, a.sema.symbols.e_ref[e])
+    }
+    if a.sema.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_FUNCTIONS {
+        return kqtc.lsp.features._functions_target(a, a.sema.symbols.functions(a.sema.symbols.e_ref[e]))
+    }
+    return out
+}
+
+/# The member `name` of what the target is. #/
+fn _member_of_target(var a : kqtc.lsp.analysis.Analysis, t : TextTarget, name : string) -> TextTarget {
+    for var table in kqtc.lsp.features.member_tables(a, t) {
+        var e : int32 = a.sema.symbols.own_entry(table, name)
+        if e >= 0 {
+            var out : TextTarget = kqtc.lsp.features._entry_target(a, e)
+            if out.found() {
+                return out
+            }
+        }
+        // A module of a module.
+        var m : int32 = kqtc.lsp.features._module_named(a, table, name)
+        if m >= 0 {
+            var sub : TextTarget = TextTarget()
+            sub.module_decl = m
+            return sub
+        }
+    }
+    return TextTarget()
+}
+
+/#
+The symbol tables the members of what the target is are in: a module's, a
+class's and its bases', a struct's, an enum's, and those of the extensions of
+its type.
+#/
+export fn member_tables(a : kqtc.lsp.analysis.Analysis, t : TextTarget) -> array<int32> {
+    var out : array<int32> = []
+    if t.module_decl >= 0 {
+        if a.sema.owned_table.contains(t.module_decl) {
+            out.append(a.sema.owned_table[t.module_decl])
+        }
+        return out
+    }
+    if t.instance_of >= 0 {
+        kqtc.lsp.features._class_tables(a, t.instance_of, out)
+        return out
+    }
+    if t.value_type >= 0 {
+        kqtc.lsp.features._type_tables(a, t.value_type, out)
+        return out
+    }
+    if t.decl >= 0 {
+        var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[t.decl]
+        if k == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            kqtc.lsp.features._class_tables(a, t.decl, out)
+        } else if (k == kqtc.frontend.ast.NodeKind.ENUM_DECL or k == kqtc.frontend.ast.NodeKind.STRUCT_DECL) and a.sema.owned_table.contains(t.decl) {
+            out.append(a.sema.owned_table[t.decl])
+        } else if k == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL {
+            var ty : int32 = a.sema.type_in(a.sema.decl_type, t.decl)
+            if ty >= 0 {
+                kqtc.lsp.features._type_tables(a, ty, out)
+            }
+        }
+    }
+    return out
+}
+
+fn _class_tables(a : kqtc.lsp.analysis.Analysis, cls : int32, var out : array<int32>) {
+    if not a.sema.owned_table.contains(cls) {
+        return
+    }
+    var pending : array<int32> = [a.sema.owned_table[cls]]
+    while pending.len() > 0 {
+        var table : int32 = pending.pop()
+        if out.contains(table) {
+            continue
+        }
+        out.append(table)
+        for var base in a.sema.symbols.t_extends[table] {
+            pending.append(base)
+        }
+    }
+}
+
+fn _type_tables(a : kqtc.lsp.analysis.Analysis, ty : int32, var out : array<int32>) {
+    var held : int32 = kqtc.frontend.sema.pointee_type(a.sema, ty)
+    var cls : int32 = kqtc.frontend.sema.class_of(a.sema, held)
+    if cls >= 0 {
+        kqtc.lsp.features._class_tables(a, cls, out)
+        return
+    }
+    var tt : int32 = kqtc.frontend.sema.true_type(a.sema, held)
+    if tt < 0 {
+        return
+    }
+    var code : uint16 = a.sema.types.codes[tt]
+    if code == kqtc.frontend.syntax.SYN_STRUCT or code == kqtc.frontend.syntax.SYN_ENUM {
+        var d : int32 = a.sema.types.decls[tt]
+        if d >= 0 and a.sema.owned_table.contains(d) {
+            out.append(a.sema.owned_table[d])
+        }
+    }
+    // The extensions of the type: of its very type, and of the templates of its family (`array<T>`).
+    var key : string = kqtc.frontend.types.type_key(a.sema.types, tt, a.tree)
+    var family : string = key
+    var angle : int32 = key.find("<")
+    if angle > 0 {
+        family = key.substring(0, angle)
+    }
+    for var name in a.sema.symbols.extension_order {
+        if name == key or name == family or name.starts_with(family + "<") {
+            var table : int32 = a.sema.symbols.x_symtable[a.sema.symbols.extensions[name]]
+            if table >= 0 and not out.contains(table) {
+                out.append(table)
+            }
+        }
+    }
+}
+
+// ----- the items -----
+
+/# The members of what the target is, whose names start with `prefix`. #/
+fn _member_items(var a : kqtc.lsp.analysis.Analysis, t : TextTarget, around : int32, prefix : string, var libraries : LibraryDocs,
+                 var items : encoding.json.JsonValue, var seen : map<string, bool>) {
+    for var table in kqtc.lsp.features.member_tables(a, t) {
+        for var e in a.sema.symbols.entries(table) {
+            var name : string = a.sema.symbols.e_name[e]
+            if not name.starts_with(prefix) or name in seen or name == "init" or name.len() == 0 {
+                continue
+            }
+            var d : int32 = -1
+            if a.sema.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_NODE {
+                d = a.sema.symbols.e_ref[e]
+            } else if a.sema.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_FUNCTIONS {
+                var functions : array<int32> = a.sema.symbols.functions(a.sema.symbols.e_ref[e])
+                if functions.len() > 0 {
+                    d = functions[0]
+                }
+            }
+            // An explicit method (`fn I.m()`) is reached through its interface, not the class.
+            if d < 0 or kqtc.lsp.features._hidden(a, d, around) or kqtc.frontend.sema.is_explicit(a.sema, d) {
+                continue
+            }
+            seen[name] = true
+            var item : encoding.json.JsonValue = kqtc.lsp.features._item(a, name, d, libraries)
+            if a.tree.kinds[d] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+                // A member: a method, an extension's too.
+                item.set("kind", encoding.json.json_int(kqtc.lsp.features.ITEM_METHOD))
+            }
+            items.push(item)
+        }
+    }
+}
+
+/# Whether the member `d` is private to its class and the cursor is not in that class (`around`). #/
+fn _hidden(a : kqtc.lsp.analysis.Analysis, d : int32, around : int32) -> bool {
+    var m : int32 = a.tree.parents[d]
+    if m < 0 or a.tree.kinds[m] != kqtc.frontend.ast.NodeKind.CLASS_MEMBER {
+        return false
+    }
+    return a.tree.flag(m, kqtc.frontend.ast.Attr.PRIVATE) and kqtc.lsp.features.class_of_member(a, d) != around
+}
+
+/# The names visible at the character index `offset`, whose names start with `prefix`. #/
+fn _scope_items(var a : kqtc.lsp.analysis.Analysis, offset : int32, prefix : string, var libraries : LibraryDocs,
+                var items : encoding.json.JsonValue, var seen : map<string, bool>) {
+    var f : int32 = kqtc.lsp.features.function_at(a, offset)
+    if f >= 0 {
+        var position : array<int32> = kqtc.lsp.features._line_column_of(a, offset)
+        var locals : array<int32> = kqtc.lsp.features._locals_before(a, f, position[0], position[1])
+        // The later declaration of a name first: it hides the earlier.
+        var i : int32 = locals.len() - 1
+        while i >= 0 {
+            kqtc.lsp.features._add(a, locals[i], prefix, libraries, items, seen)
+            i = i - 1
+        }
+        var cls : int32 = kqtc.lsp.features._class_around(a, f)
+        if cls >= 0 {
+            var self_target : TextTarget = TextTarget()
+            self_target.instance_of = cls
+            kqtc.lsp.features._member_items(a, self_target, cls, prefix, libraries, items, seen)
+            if "self".starts_with(prefix) and not seen.contains("self") {
+                seen["self"] = true
+                items.push(kqtc.lsp.features._plain_item("self", kqtc.lsp.features.ITEM_KEYWORD, a.sema.name_of(cls)))
+            }
+        }
+    }
+    for var d in kqtc.lsp.features._top_declarations(a) {
+        kqtc.lsp.features._add(a, d, prefix, libraries, items, seen)
+    }
+    for var m in kqtc.lsp.features._imported(a) {
+        var first : string = m
+        var dot : int32 = m.find(".")
+        if dot > 0 {
+            first = m.substring(0, dot)
+        }
+        if first.starts_with(prefix) and not seen.contains(first) {
+            seen[first] = true
+            items.push(kqtc.lsp.features._plain_item(first, kqtc.lsp.features.ITEM_MODULE, "module " + m))
+        }
+    }
+}
+
+fn _add(var a : kqtc.lsp.analysis.Analysis, d : int32, prefix : string, var libraries : LibraryDocs,
+        var items : encoding.json.JsonValue, var seen : map<string, bool>) {
+    var name : string = a.sema.name_of(d)
+    if name.len() == 0 or not name.starts_with(prefix) or name in seen or name.starts_with("__") {
+        return
+    }
+    seen[name] = true
+    items.push(kqtc.lsp.features._item(a, name, d, libraries))
+}
+
+/# The item of the declaration `d` named `name`: its kind, its signature, its summary. #/
+fn _item(var a : kqtc.lsp.analysis.Analysis, name : string, d : int32, var libraries : LibraryDocs) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = kqtc.lsp.features._plain_item(name, kqtc.lsp.features.item_kind(a, d), "")
+    var doc : DocLookup = kqtc.lsp.features.documentation_of(a, d, libraries)
+    var detail : string = ""
+    var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[d]
+    if doc.found and doc.symbol.signature.len() > 0 {
+        detail = doc.symbol.signature
+    } else if (k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or k == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR) and a.tree.lines[d] <= 0 {
+        // A function of a library without documentation: its signature from its declaration.
+        detail = kqtc.lsp.features.function_label(a, d)
+    } else {
+        detail = kqtc.lsp.features.signature_of(a, d)
+    }
+    if detail.len() > 0 {
+        out.set("detail", encoding.json.json_string(detail))
+    }
+    if doc.found and doc.symbol.effects.len() > 0 {
+        // what a call does, beside the signature: `@effect read-only`
+        detail = detail + "  (" + doc.symbol.effects.join(", ") + ")"
+        out.set("detail", encoding.json.json_string(detail))
+    }
+    if doc.found and doc.symbol.summary.len() > 0 {
+        var md : encoding.json.JsonValue = encoding.json.json_object()
+        md.set("kind", encoding.json.json_string("markdown"))
+        md.set("value", encoding.json.json_string(doc.symbol.summary))
+        out.set("documentation", md)
+    }
+    return out
+}
+
+/# The tags of a doc comment koloq-doc reads (`kqtc.doc.comment`), each with what it says. #/
+val DOC_TAGS : array<string> = ["param", "typeparam", "returns", "throws", "field", "example", "see", "since", "deprecated", "inheritdoc", "effect"]
+val DOC_TAG_DETAILS : array<string> = ["a parameter: its name, then what it is", "a type parameter: its name, then what it stands for", "what the function returns", "an exception it raises: its type, then when", "a field: its name, then what it holds", "an example of its use", "a declaration to read with it", "the version it came in", "it should no longer be used: why, and what replaces it", "its documentation is its parent's", "what a call does: read-only, destructive, may-repeat"]
+/# The words of `@effect`. #/
+val EFFECT_WORDS : array<string> = ["read-only", "destructive", "may-repeat"]
+
+/# Whether `offset` of `text` is inside a doc comment: one opened before it and not closed yet. #/
+fn _in_doc_comment(text : string, offset : int32) -> bool {
+    // a cursor may stand past the text's last character: read only what the text holds
+    var end : int32 = offset > text.len() ? text.len() : offset
+    var i : int32 = end - 2
+    while i >= 0 {
+        if text.char_at(i) == '#' and text.char_at(i + 1) == '/' {
+            return false
+        }
+        if text.char_at(i) == '/' and text.char_at(i + 1) == '#' {
+            return true
+        }
+        i = i - 1
+    }
+    return false
+}
+
+/# The completions of a doc comment's line `before` the cursor: a tag after `@`, a word of `@effect` after it. #/
+fn _doc_tag_items(before : string, var items : encoding.json.JsonValue) {
+    var at : int32 = before.len() - 1
+    while at >= 0 and before.char_at(at) != '@' {
+        at = at - 1
+    }
+    if at < 0 {
+        return
+    }
+    var after : string = before.substring(at + 1, before.len())
+    if not after.contains(" ") {
+        var i : int32 = 0
+        while i < DOC_TAGS.len() {
+            if DOC_TAGS[i].starts_with(after) {
+                items.push(kqtc.lsp.features._plain_item(DOC_TAGS[i], kqtc.lsp.features.ITEM_KEYWORD, DOC_TAG_DETAILS[i]))
+            }
+            i = i + 1
+        }
+        return
+    }
+    if after.starts_with("effect ") {
+        var words : array<string> = after.split(" ")
+        var typed : string = words[words.len() - 1]
+        for var w in EFFECT_WORDS {
+            if w.starts_with(typed) and not words.contains(w) {
+                items.push(kqtc.lsp.features._plain_item(w, kqtc.lsp.features.ITEM_KEYWORD, "@effect " + w))
+            }
+        }
+    }
+}
+
+fn _plain_item(label : string, kind : int64, detail : string) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("label", encoding.json.json_string(label))
+    out.set("kind", encoding.json.json_int(kind))
+    if detail.len() > 0 {
+        out.set("detail", encoding.json.json_string(detail))
+    }
+    return out
+}
+
+/# The kind of completion item of the declaration `d`. #/
+export fn item_kind(a : kqtc.lsp.analysis.Analysis, d : int32) -> int64 {
+    var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[d]
+    var member : bool = a.tree.parents[d] >= 0 and a.tree.kinds[a.tree.parents[d]] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER
+    if k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or k == kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+        if member {
+            return kqtc.lsp.features.ITEM_METHOD
+        }
+        return kqtc.lsp.features.ITEM_FUNCTION
+    }
+    if k == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        return kqtc.lsp.features.ITEM_CLASS
+    }
+    if k == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+        return kqtc.lsp.features.ITEM_STRUCT
+    }
+    if k == kqtc.frontend.ast.NodeKind.ENUM_DECL {
+        return kqtc.lsp.features.ITEM_ENUM
+    }
+    if k == kqtc.frontend.ast.NodeKind.ENUM_VALUE {
+        return kqtc.lsp.features.ITEM_ENUM_MEMBER
+    }
+    if k == kqtc.frontend.ast.NodeKind.CONST_DECL {
+        return kqtc.lsp.features.ITEM_CONSTANT
+    }
+    if k == kqtc.frontend.ast.NodeKind.STRUCT_FIELD or (k == kqtc.frontend.ast.NodeKind.VAR_DECL and member) {
+        return kqtc.lsp.features.ITEM_FIELD
+    }
+    if k == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or k == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL or k == kqtc.frontend.ast.NodeKind.TYPE_PARAM {
+        return kqtc.lsp.features.ITEM_TYPE_PARAMETER
+    }
+    if k == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+        return kqtc.lsp.features.ITEM_MODULE
+    }
+    return kqtc.lsp.features.ITEM_VARIABLE
+}
+
+/#
+The modules whose names start with `prefix`: the libraries given by their file and those
+of the import directories, or, with `library`, the modules of that library -- the units its
+documentation names (`_io_file` is `io.file`).
+#/
+fn _module_items(a : kqtc.lsp.analysis.Analysis, var libraries : LibraryDocs, library : string, prefix : string,
+                 var items : encoding.json.JsonValue, var seen : map<string, bool>) {
+    if library.len() == 0 {
+        for var dir in libraries.lib_dirs {
+            var files : array<string> = []
+            if dir.ends_with(kqtc.names.library_ext()) and fs.is_file(dir) {
+                // A library given by its file.
+                val parts : array<string> = dir.split("/")
+                files.append(parts[parts.len() - 1])
+            } else if fs.is_dir(dir) {
+                files = fs.list_dir(dir)
+            }
+            for var file in files {
+                if file.ends_with(kqtc.names.library_ext()) {
+                    var name : string = file.substring(0, file.len() - 4)
+                    if name.starts_with(prefix) and not seen.contains(name) {
+                        seen[name] = true
+                        items.push(kqtc.lsp.features._plain_item(name, kqtc.lsp.features.ITEM_MODULE, "module " + name))
+                    }
+                }
+            }
+        }
+        return
+    }
+    var docs : kqtc.doc.ir.DocFile = libraries.of_module(library)
+    var unit_prefix : string = "_" + library.replace(".", "_") + "_"
+    for var sym in docs.symbols {
+        var unit : string = sym.source.file
+        if not unit.starts_with(unit_prefix) {
+            continue
+        }
+        var rest : string = unit.substring(unit_prefix.len(), unit.len())
+        var dot : int32 = rest.find("_")
+        if dot > 0 {
+            rest = rest.substring(0, dot)
+        }
+        if rest.starts_with(prefix) and not seen.contains(rest) {
+            seen[rest] = true
+            items.push(kqtc.lsp.features._plain_item(rest, kqtc.lsp.features.ITEM_MODULE, "module " + library + "." + rest))
+        }
+    }
+}
+
+/# The keywords and the types whose names start with `prefix` (the tables of `nxls`). #/
+fn _keyword_items(prefix : string, var items : encoding.json.JsonValue, var seen : map<string, bool>) {
+    var keywords : array<string> = ["val", "var", "const", "fn", "return", "if", "else", "while", "for", "in", "match", "try",
+        "catch", "finally", "throw", "using", "class", "struct", "enum", "actor", "spawn", "await", "async", "within", "replyto", "module", "program", "import", "export",
+        "extension", "typedef", "typealias", "partial", "exclusive", "abstract", "transient", "interface", "implements", "signal", "handles", "emit", "subscribe", "unsubscribe", "true", "false", "nil", "mov", "clone", "freeze", "frozen"]
+    var details : array<string> = ["val name: Type = value", "var name: Type = value", "const NAME: Type = value",
+        "fn name(params) -> Type", "return [expr]", "if (condition) {{ ... }}", "else {{ ... }}", "while (condition) {{ ... }}",
+        "for item in iterable {{ ... }}", "in", "match (expr) {{ pattern: ... }}", "try {{ ... }} catch (e) {{ ... }}",
+        "catch (e: Exception) {{ ... }}", "finally {{ ... }}", "throw expr", "using (name = expr) {{ ... }}", "class Name {{ ... }}", "struct Name {{ ... }}",
+        "enum Name {{ ... }}", "actor class Name {{ ... }}", "spawn<T>()", "await actor.m(args)", "async actor.m(args)", "await actor.m(args) within ms", "async actor.m(args) replyto self.k", "module name", "program name", "import module",
+        "export", "extension Type {{ ... }}", "typedef Name variant<struct A {{ ... }}, struct B {{ }}>", "typealias Name = Type",
+        "partial class Name {{ ... }}", "exclusive class Name {{ ... }}", "abstract class Name {{ abstract fn m() }}", "transient var name: Type", "interface Name {{ ... }}", "class Name implements Interface {{ ... }}", "signal name(params)", "fn name(params) handles Type.signal var", "emit name(args)", "subscribe actor.signal", "unsubscribe actor.signal", "bool", "bool", "nil", "mov variable", "clone value",
+        "freeze value", "frozen Type"]
+    var i : int32 = 0
+    while i < keywords.len() {
+        if keywords[i].starts_with(prefix) and not seen.contains(keywords[i]) {
+            seen[keywords[i]] = true
+            var item : encoding.json.JsonValue = kqtc.lsp.features._plain_item(keywords[i], kqtc.lsp.features.ITEM_KEYWORD, details[i])
+            if keywords[i] == "val" or keywords[i] == "var" {
+                item.set("insertText", encoding.json.json_string(keywords[i] + " ${{1:name}} = ${{2:value}}"))
+                item.set("insertTextFormat", encoding.json.json_int(2))
+            } else if keywords[i] == "const" {
+                item.set("insertText", encoding.json.json_string("const ${{1:NAME}}: ${{2:int32}} = ${{3:value}}"))
+                item.set("insertTextFormat", encoding.json.json_int(2))
+            }
+            items.push(item)
+        }
+        i = i + 1
+    }
+    var types : array<string> = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float",
+        "float32", "float64", "bool", "char", "string", "array", "tuple", "map", "variant", "pointer", "iterator", "future"]
+    var type_details : array<string> = ["8-bit signed integer (-128..127)", "16-bit signed integer", "32-bit signed integer",
+        "64-bit signed integer", "8-bit unsigned integer (0..255)", "16-bit unsigned integer", "32-bit unsigned integer",
+        "64-bit unsigned integer", "32-bit float (alias for float32)", "32-bit IEEE 754 float", "64-bit IEEE 754 float",
+        "Boolean (true or false)", "Unicode character", "Immutable UTF-8 string", "array<T, N> — Homogeneous array",
+        "tuple<T1, T2, ...> — Heterogeneous tuple", "map<K, V> — Hash map", "variant<T1, T2, ...> — Discriminated union",
+        "pointer<T> — Raw pointer", "iterator<T> — Iterable sequence", "future<T> — Asynchronous actor result"]
+    i = 0
+    while i < types.len() {
+        if types[i].starts_with(prefix) and not seen.contains(types[i]) {
+            seen[types[i]] = true
+            items.push(kqtc.lsp.features._plain_item(types[i], kqtc.lsp.features.ITEM_CLASS, type_details[i]))
+        }
+        i = i + 1
+    }
+}

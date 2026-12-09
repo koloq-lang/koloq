@@ -1,0 +1,142 @@
+/*
+`target/<profile>/` is self-sufficient -- what `koloq build`
+produces runs without koloq, and `run` launches the toolchain's own `kqvm`.
+Replays a `.kqd` dependency scenario end to end.
+
+*/
+
+program target_dir
+
+import fs
+import io.file
+import os
+import encoding.toml
+import test
+import pkgkit
+
+/# `app` imports `dyn`, a `path` dependency built only as a dynamic library. #/
+fn dyn_project(base : string) -> string {
+    pkgkit.write(base + "/dyn/koloq.toml", "[package]\nname = \"dyn\"\nversion = \"0.1.0\"\ntargets = [\"kqd\"]\n")
+    pkgkit.write(base + "/dyn/src/lib.kq", "module dyn\n\nexport fn answer() -> int32 {{\n    return 42\n}}\n")
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "dyn = {{ path = \"../dyn\" }}\n", ["dyn"], "return dyn.answer()")
+    return app
+}
+
+/# The installed VM (the toolchain's own, as koloq's `detect().kqvm_path`). #/
+fn nvm() -> string {
+    return os.get_env_or("KOLOQ_STD_BIN", "") + "/kqvm"
+}
+
+/# The C VM of the tree, vm/bin/kqvm, looked for from the working directory up; "" when not built. #/
+fn tree_c_vm() -> string {
+    var dir : string = fs.cwd().replace("\\", "/")
+    while dir.len() > 0 {
+        var candidate : string = dir + "/vm/bin/kqvm"
+        if fs.is_executable(candidate) {
+            return candidate
+        }
+        var slash : int32 = dir.len() - 1
+        while slash >= 0 and dir.substring(slash, slash + 1) != "/" {
+            slash = slash - 1
+        }
+        if slash <= 0 {
+            return ""
+        }
+        dir = dir.substring(0, slash)
+    }
+    return ""
+}
+
+/# `app.kqx` of `target` run by `vm` with `-l target`; its run. #/
+fn run_target(vm : string, target : string) -> pkgkit.Run {
+    var none : map<string, string> = {}
+    return pkgkit.run_env([vm, "-l", target, target + "/app.kqx"], "", none, [])
+}
+
+fn test_run_finds_a_dynamic_library_dependency() {
+    var base : string = pkgkit.tmp()
+    var app : string = dyn_project(base)
+    _ = pkgkit.nxpkg_ok(["run", "-C", app], base + "/home", 42)
+    fs.remove_dir(base, true)
+}
+
+fn test_built_executable_runs_without_nxpkg() {
+    var base : string = pkgkit.tmp()
+    var app : string = dyn_project(base)
+    _ = pkgkit.nxpkg_ok(["build", "-C", app], base + "/home", 0)
+    var target : string = app + "/target/debug"
+    test.assert_true(fs.is_file(target + "/dyn.kqd"), "dyn.kqd in the target directory")
+    var r : pkgkit.Run = run_target(nvm(), target)
+    test.assert_true(r.code == 42, "exit {r.code}\n" + r.err)
+    fs.remove_dir(base, true)
+}
+
+fn test_built_executable_runs_on_the_c_vm() {
+    var vm : string = tree_c_vm()
+    if vm.len() == 0 {
+        return   // C VM not built (vm/bin/kqvm): pytest skips
+    }
+    var base : string = pkgkit.tmp()
+    var app : string = dyn_project(base)
+    _ = pkgkit.nxpkg_ok(["build", "-C", app], base + "/home", 0)
+    var r : pkgkit.Run = run_target(vm, app + "/target/debug")
+    test.assert_true(r.code == 42, "exit {r.code}\n" + r.err)
+    fs.remove_dir(base, true)
+}
+
+fn test_artifacts_toml_lists_what_the_target_directory_holds() {
+    var base : string = pkgkit.tmp()
+    var app : string = dyn_project(base)
+    _ = pkgkit.nxpkg_ok(["build", "-C", app], base + "/home", 0)
+    var target : string = app + "/target/debug"
+    var doc : encoding.toml.TomlValue = encoding.toml.parse(io.file.read_file(target + "/artifacts.toml"))
+    test.assert_eq<int64>(doc.get("schema_version").as_int(), 1)
+    test.assert_eq<string>(doc.get("profile").as_string(), "debug")
+    var artifacts : encoding.toml.TomlValue = doc.get("artifact")
+    var roles : map<string, string> = {}
+    var i : int32 = 0
+    while i < artifacts.len() {
+        var entry : encoding.toml.TomlValue = artifacts.at(i)
+        var path : string = entry.get("path").as_string()
+        roles[path] = entry.get("role").as_string()
+        test.assert_true(fs.is_file(target + "/" + path), path + " is in the target directory")
+        test.assert_true(entry.get("sha256").as_string().starts_with("sha256:"), path + ": sha256")
+        i = i + 1
+    }
+    test.assert_eq<int32>(roles.len(), 2)
+    test.assert_true(roles.contains("app.kqx") and roles.contains("dyn.kqd"), "app.kqx and dyn.kqd listed")
+    test.assert_eq<string>(roles["app.kqx"], "root")
+    test.assert_eq<string>(roles["dyn.kqd"], "dependency")
+    fs.remove_dir(base, true)
+}
+
+fn test_target_directory_survives_garbage_collection() {
+    var base : string = pkgkit.tmp()
+    var app : string = dyn_project(base)
+    _ = pkgkit.nxpkg_ok(["build", "-C", app], base + "/home", 0)
+    fs.remove_dir(base + "/home/build", true)   // what a `gc --yes` may remove
+    var r : pkgkit.Run = run_target(nvm(), app + "/target/debug")
+    test.assert_true(r.code == 42, "exit {r.code}\n" + r.err)
+    fs.remove_dir(base, true)
+}
+
+fn test_run_still_finds_the_standard_library() {
+    var base : string = pkgkit.tmp()
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "", ["io"], "io.println(\"hello from io\")\n    return 0")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["run", "-C", app], base + "/home", 0)
+    test.assert_true(r.out.contains("hello from io"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_run_finds_a_dynamic_library_dependency", test_run_finds_a_dynamic_library_dependency)
+    runner.add("test_built_executable_runs_without_nxpkg", test_built_executable_runs_without_nxpkg)
+    runner.add("test_built_executable_runs_on_the_c_vm", test_built_executable_runs_on_the_c_vm)
+    runner.add("test_artifacts_toml_lists_what_the_target_directory_holds", test_artifacts_toml_lists_what_the_target_directory_holds)
+    runner.add("test_target_directory_survives_garbage_collection", test_target_directory_survives_garbage_collection)
+    runner.add("test_run_still_finds_the_standard_library", test_run_still_finds_the_standard_library)
+    os.exit(runner.run_and_report())
+}

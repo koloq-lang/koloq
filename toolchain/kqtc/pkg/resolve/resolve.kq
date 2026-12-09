@@ -1,0 +1,927 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Minimal Version Selection: the dependency graph walked
+breadth-first, and of the versions every dependent requires of a package, the highest.
+
+A dependency names a source (a git tag, commit or branch, a path, or a registry
+requirement resolved through the index); "the minimum" is the version that source
+resolves to. Two dependents naming different sources of one package (another URL, git
+and path) cannot be reconciled and are an error, as are two majors.
+
+With a lock (`locked`), a dependency whose source is the one the lock records is taken
+from the store when it holds that exact entry (no network), else fetched and verified
+against the locked checksum. A registry dependency whose locked version still satisfies
+the manifest uses it without reading the index.
+
+Features: `[features]` maps a name to what it turns on -- another feature, or `dep:<name>`,
+which activates the optional dependency `<name>`. A dependent asks for features of a
+dependency with its `features = [...]`; the features of a package are the union of every
+request, and a package reached again with more of them is walked again.
+@since 1.0
+#/
+module kqtc.pkg.resolve
+
+import root
+import kqtc.names
+import stdext
+import fs
+import io
+import semver
+import kqtc.pkg.errors
+import kqtc.pkg.index
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.oci
+import kqtc.pkg.pyrepr
+import kqtc.pkg.source
+import kqtc.pkg.store
+import kqtc.pkg.util
+import kqtc.pkg.vendor
+import kqtc.pkg.versions
+
+/#
+A package of the graph.
+@since 1.0
+#/
+export class ResolvedPackage {
+    private var _name : string
+    private var _version : semver.Version
+    private var _source : kqtc.pkg.source.Source
+    private var _materialized : kqtc.pkg.source.MaterializedSource
+    private var _manifest : kqtc.pkg.manifest.Manifest
+    /# The key its built packages must be signed with, `ed25519:<hex>`, "" for none (spec 9.7 rule 4): the lock's, else the one first seen. #/
+    var signer : string
+    /# The URL of the index it comes from, "" for another source (spec 4.1, 5.6). #/
+    var index_url : string
+    /# The name of that index, `koloq` for the default one. #/
+    var index_name : string
+    /# The index has yanked this version (it comes from the lock, spec 5.4 rule 3). #/
+    var yanked : bool
+
+    /# A package. @param name Its name. @param source Its source. @param materialized Where it is. @param manifest Its manifest. #/
+    fn init(name : string, source : kqtc.pkg.source.Source, materialized : kqtc.pkg.source.MaterializedSource, manifest : kqtc.pkg.manifest.Manifest) var {
+        self._name = name
+        self._version = materialized.version()
+        self._source = source
+        self._materialized = materialized
+        self._manifest = manifest
+        self.signer = materialized.signer
+        self.index_url = ""
+        self.index_name = ""
+        self.yanked = false
+    }
+
+    /# Its name. @returns It. #/
+    fn name() -> string { return self._name }
+    /# The version selected. @returns It. #/
+    fn version() -> semver.Version { return self._version }
+    /# Its source. @returns It. #/
+    fn source() -> kqtc.pkg.source.Source { return self._source }
+    /# Where its files are, its checksum. @returns The materialized source. #/
+    fn materialized() -> kqtc.pkg.source.MaterializedSource { return self._materialized }
+    /# Its manifest. @returns It. #/
+    fn manifest() -> kqtc.pkg.manifest.Manifest { return self._manifest }
+}
+
+/# The direct dependencies of one package. #/
+class _Edges {
+    var from_name : string
+    var targets : array<string>
+
+    fn init(from_name : string) var {
+        self.from_name = from_name
+        self.targets = []
+    }
+}
+
+/#
+One version per package name.
+@since 1.0
+#/
+export class ResolvedGraph {
+    private var _root : kqtc.pkg.manifest.Manifest
+    private var _packages : array<ResolvedPackage>
+    private var _edges : array<_Edges>
+    private var _root_dir : string
+    private var _tools : array<ResolvedTool>
+
+    fn init(root : kqtc.pkg.manifest.Manifest, packages : array<ResolvedPackage>, edges : array<_Edges>, root_dir : string) var {
+        self._root = root
+        self._packages = packages
+        self._edges = edges
+        self._root_dir = root_dir
+        self._tools = []
+    }
+
+    /# The tools of the project (spec 3.8), each with its graph, sorted by name. @returns A fresh array. #/
+    fn tools() -> array<ResolvedTool> {
+        var out : array<ResolvedTool> = []
+        for var t in self._tools {
+            out.append(t)
+        }
+        return out
+    }
+
+    /# The same graph, with the project's tools. @param tools The tools, sorted by name. @returns The graph. #/
+    fn with_tools(tools : array<ResolvedTool>) -> ResolvedGraph {
+        var g : ResolvedGraph = ResolvedGraph(self._root, self._packages, self._edges, self._root_dir)
+        g._tools = tools
+        return g
+    }
+
+    /# The root manifest. @returns It. #/
+    fn root() -> kqtc.pkg.manifest.Manifest { return self._root }
+    /# The project root, a path source is locked relative to it. @returns The directory. #/
+    fn root_dir() -> string { return self._root_dir }
+    /# The packages, root excluded, in the order they were first selected. @returns A fresh array. #/
+    fn packages() -> array<ResolvedPackage> {
+        var out : array<ResolvedPackage> = []
+        for var p in self._packages {
+            out.append(p)
+        }
+        return out
+    }
+
+    /# A package by name. @param name The name. @returns `true` if the graph has it. #/
+    fn has(name : string) -> bool {
+        return self._index(name) >= 0
+    }
+
+    /# A package by name. @param name The name (`has` first). @returns It. #/
+    fn get(name : string) -> ResolvedPackage {
+        return self._packages[self._index(name)]
+    }
+
+    /# The direct dependencies of a package (the root's too), sorted. @param name The package. @returns Their names. #/
+    fn edges(name : string) -> array<string> {
+        for var e in self._edges {
+            if e.from_name == name {
+                return kqtc.pkg.util.sorted_strings(e.targets)
+            }
+        }
+        return []
+    }
+
+    /# The names that have edges (the root's included), in the order first walked. @returns Them. #/
+    fn edge_sources() -> array<string> {
+        var out : array<string> = []
+        for var e in self._edges {
+            out.append(e.from_name)
+        }
+        return out
+    }
+
+    /# The same graph, another root manifest (a workspace's real one). @param root The manifest. @returns The graph. #/
+    fn with_root(root : kqtc.pkg.manifest.Manifest) -> ResolvedGraph {
+        return ResolvedGraph(root, self._packages, self._edges, self._root_dir).with_tools(self._tools)
+    }
+
+    /#
+    The graph of the packages `names` only, the root kept: what a build compiles,
+    without the test dependencies it only locks (spec 4.3.3).
+    @param names The packages kept.
+    @returns The graph.
+    #/
+    fn restricted(names : array<string>) -> ResolvedGraph {
+        var packages : array<ResolvedPackage> = []
+        for var p in self._packages {
+            if names.contains(p.name()) {
+                packages.append(p)
+            }
+        }
+        var edges : array<_Edges> = []
+        for var e in self._edges {
+            if names.contains(e.from_name) or e.from_name == self._root.name() {
+                var kept : _Edges = _Edges(e.from_name)
+                for var t in e.targets {
+                    if names.contains(t) {
+                        kept.targets.append(t)
+                    }
+                }
+                edges.append(kept)
+            }
+        }
+        return ResolvedGraph(self._root, packages, edges, self._root_dir).with_tools(self._tools)
+    }
+
+    /#
+    The lock this resolution implies: an entry per package, `dependencies` its direct
+    ones (`"name version"`, sorted).
+    @returns The lock.
+    #/
+    fn to_lockfile() -> kqtc.pkg.lock.Lockfile {
+        var entries : array<kqtc.pkg.lock.LockEntry> = []
+        for var p in self._packages {
+            var deps : array<string> = []
+            for var d in self.edges(p.name()) {
+                deps.append(d + " " + self.get(d).version().to_string())
+            }
+            var entry : kqtc.pkg.lock.LockEntry = kqtc.pkg.lock.LockEntry(p.name(), p.version(), lock_source_of(p.source(), self._root_dir), _lock_resolved(p, self._root_dir), p.materialized().checksum(), deps)
+            entry.signer = p.signer
+            entry.index = p.index_url
+            entries.append(entry)
+        }
+        // The tools (spec 4.1 rule 3): each tool's graph marked with its name, the tool itself a [[tool]].
+        var tool_entries : array<kqtc.pkg.lock.ToolEntry> = []
+        for var tool in self._tools {
+            for var e in tool.graph().to_lockfile().packages() {
+                if e.name() == tool.name() {
+                    tool_entries.append(kqtc.pkg.lock.ToolEntry(e, tool.used_by()))
+                } else {
+                    entries.append(e.with_tool(tool.name()))
+                }
+            }
+        }
+        var lock : kqtc.pkg.lock.Lockfile = kqtc.pkg.lock.Lockfile(kqtc.pkg.lock.CURRENT_SCHEMA, entries)
+        lock.set_tools(tool_entries)
+        return lock
+    }
+
+    /# The position of a package in the graph. @param name The package. @returns Its index, -1 if it is not resolved. #/
+    fn _index(name : string) -> int32 {
+        var i : int32 = 0
+        while i < self._packages.len() {
+            if self._packages[i].name() == name {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+}
+
+/#
+A tool of the project resolved (spec 3.8): its own graph, whose root depends on the tool
+alone, and the packages that declare it.
+@since 1.0
+#/
+export class ResolvedTool {
+    private var _name : string
+    private var _graph : ResolvedGraph
+    private var _used_by : array<string>
+
+    /# A tool. @param name Its name. @param graph Its graph. @param used_by The packages declaring it, sorted. #/
+    fn init(name : string, graph : ResolvedGraph, used_by : array<string>) var {
+        self._name = name
+        self._graph = graph
+        self._used_by = used_by
+    }
+
+    /# The tool. @returns Its name. #/
+    fn name() -> string { return self._name }
+    /# Its graph: the tool's package and its dependencies. @returns The graph. #/
+    fn graph() -> ResolvedGraph { return self._graph }
+    /# The tool's package. @returns It. #/
+    fn package() -> ResolvedPackage { return self._graph.get(self._name) }
+    /# The packages that declare it (`(workspace)` for a virtual root). @returns A fresh array. #/
+    fn used_by() -> array<string> {
+        var out : array<string> = []
+        for var u in self._used_by {
+            out.append(u)
+        }
+        return out
+    }
+}
+
+/#
+A package of the project that may declare tools: the root package, a member, or a virtual
+workspace root (named `(workspace)`).
+@since 1.0
+#/
+export class ToolHolder {
+    /# Its name. #/
+    var name : string
+    /# Its directory: a `path` tool is relative to it. #/
+    var dir : string
+    /# Its manifest. #/
+    var manifest : kqtc.pkg.manifest.Manifest
+
+    /# A holder. @param name Its name. @param dir Its directory. @param manifest Its manifest. #/
+    fn init(name : string, dir : string, manifest : kqtc.pkg.manifest.Manifest) var {
+        self.name = name
+        self.dir = dir
+        self.manifest = manifest
+    }
+}
+
+/#
+Resolves the tools the packages `holders` declare (spec 3.8): one graph per tool name,
+its root the tool's declarations (one source, the highest version, the features added
+up), against the lock's record of that tool; no `[patch]` applies.
+@param holders   The packages of the project.
+@param root_dir  The project root: a path source is locked relative to it.
+@param options   The project's resolution options (store, lock, offline, index).
+@returns         The tools, sorted by name.
+@throws ResolveException  As `resolve`, the message prefixed `tool <name>: `; a tool that
+                          builds no program.
+#/
+export fn resolve_tools(holders : array<ToolHolder>, root_dir : string, options : Options) -> array<ResolvedTool> {
+    var names : array<string> = []
+    for var h in holders {
+        for var d in h.manifest.tool_dependencies() {
+            if not names.contains(d.name()) {
+                names.append(d.name())
+            }
+        }
+    }
+    var out : array<ResolvedTool> = []
+    for var name in kqtc.pkg.util.sorted_strings(names) {
+        var declarations : array<kqtc.pkg.manifest.Dependency> = []
+        var used_by : array<string> = []
+        for var h in holders {
+            for var d in h.manifest.tool_dependencies() {
+                if d.name() == name {
+                    // A path is the declaring package's: made absolute, as a member's test
+                    // dependencies lifted to a workspace's root are.
+                    var lifted : kqtc.pkg.manifest.Dependency = d.with_for_tests(false)
+                    if lifted.has("path") and not kqtc.pkg.util.is_absolute(lifted.get("path")) {
+                        lifted.set("path", kqtc.pkg.util.normpath(kqtc.pkg.util.join(h.dir, lifted.get("path"))))
+                    }
+                    declarations.append(lifted)
+                    if not used_by.contains(h.name) {
+                        used_by.append(h.name)
+                    }
+                }
+            }
+        }
+        var opts : Options = Options()
+        opts.store = options.store
+        opts.offline = options.offline
+        opts.index_url = options.index_url
+        opts.index_names = options.index_names
+        opts.index_urls = options.index_urls
+        if options.has_locked and options.locked.has_tool(name) {
+            opts.has_locked = true
+            opts.locked = options.locked.tool_lock(name)
+        }
+        var failure : string = ""
+        var graph : ResolvedGraph = ResolvedGraph(kqtc.pkg.manifest.Manifest(), [], [], root_dir)
+        try {
+            graph = resolve(kqtc.pkg.manifest.Manifest().with_dependencies(declarations), root_dir, opts)
+        } catch (e : kqtc.pkg.errors.ResolveException) {
+            failure = e.detail()
+        }
+        if failure.len() > 0 {
+            kqtc.pkg.errors.resolve_error("tool {name}: {failure}", "")
+        }
+        var tool : ResolvedPackage = graph.get(name)
+        if not tool.manifest().targets().contains("nxe") {
+            kqtc.pkg.errors.resolve_error("tool {kqtc.pkg.pyrepr.repr(name)} ({lock_source_of(tool.source(), root_dir)}) builds no program: its targets must include \"kqx\"", "")
+        }
+        out.append(ResolvedTool(name, graph, kqtc.pkg.util.sorted_strings(used_by)))
+    }
+    return out
+}
+
+/#
+How `koloq.lock` writes a source: a path source relative to the project root
+(`path+../core`), so the lock does not depend on where the project is checked out.
+@param source    The source.
+@param root_dir  The project root, "" for none.
+@returns         The text.
+#/
+export fn lock_source_of(source : kqtc.pkg.source.Source, root_dir : string) -> string {
+    if source.kind() == "path" and root_dir.len() > 0 {
+        return "path+" + kqtc.pkg.util.relpath(source.path(), kqtc.pkg.util.abspath(root_dir))
+    }
+    if source.kind() == "kqp" and kqtc.pkg.oci.is_layout(source.location()) and root_dir.len() > 0 {
+        return "kqp+" + kqtc.pkg.oci.layout_relative(source.location(), root_dir)
+    }
+    if source.kind() == "kqp" and not source.location().contains("://") and root_dir.len() > 0 {
+        return "kqp+" + kqtc.pkg.util.slashes(kqtc.pkg.util.relpath(source.location(), kqtc.pkg.util.abspath(root_dir)))
+    }
+    return source.lock_source()
+}
+
+fn _lock_resolved(p : ResolvedPackage, root_dir : string) -> string {
+    if p.source().kind() == "path" and root_dir.len() > 0 {
+        return lock_source_of(p.source(), root_dir).substring(5, lock_source_of(p.source(), root_dir).len())
+    }
+    return p.materialized().resolved()
+}
+
+// — Sets of names, as sorted arrays —
+
+fn _union(a : array<string>, b : array<string>) -> array<string> {
+    var out : array<string> = []
+    for var x in a {
+        if not out.contains(x) {
+            out.append(x)
+        }
+    }
+    for var x in b {
+        if not out.contains(x) {
+            out.append(x)
+        }
+    }
+    return kqtc.pkg.util.sorted_strings(out)
+}
+
+/# `a` holds every name of `b` and more. #/
+fn _grew(a : array<string>, b : array<string>) -> bool {
+    for var x in b {
+        if not a.contains(x) {
+            return false
+        }
+    }
+    return a.len() > b.len()
+}
+
+/#
+The optional dependencies a feature request activates: `requested`, plus `default` when
+the manifest declares it, expanded through `[features]`.
+@param manifest   The package.
+@param requested  The features asked.
+@returns          The names of the optional dependencies turned on.
+@throws ResolveException  If a feature is unknown.
+#/
+export fn activate_features(manifest : kqtc.pkg.manifest.Manifest, requested : array<string>) -> array<string> {
+    var features : array<kqtc.pkg.manifest.Feature> = manifest.features()
+    var to_process : array<string> = []
+    for var r in requested {
+        if not to_process.contains(r) {
+            to_process.append(r)
+        }
+    }
+    for var f in features {
+        if f.name() == "default" and not to_process.contains("default") {
+            to_process.append("default")
+        }
+    }
+    var enabled : array<string> = []
+    var activated : array<string> = []
+    // Sorted, popped from the end: a fixed order, the same on every machine.
+    var stack : array<string> = kqtc.pkg.util.sorted_strings(to_process)
+    while stack.len() > 0 {
+        var feature : string = stack.pop()
+        if enabled.contains(feature) {
+            continue
+        }
+        var found : int32 = -1
+        var i : int32 = 0
+        while i < features.len() {
+            if features[i].name() == feature {
+                found = i
+            }
+            i = i + 1
+        }
+        if found < 0 {
+            kqtc.pkg.errors.resolve_error("{manifest.name()}: unknown feature {kqtc.pkg.pyrepr.repr(feature)}", "")
+        }
+        enabled.append(feature)
+        for var entry in features[found].members() {
+            if entry.starts_with("dep:") {
+                if not activated.contains(entry.substring(4, entry.len())) {
+                    activated.append(entry.substring(4, entry.len()))
+                }
+            } else {
+                stack.append(entry)
+            }
+        }
+    }
+    return kqtc.pkg.util.sorted_strings(activated)
+}
+
+/# A walk to do: a package's dependencies. #/
+class _Step {
+    var deps : array<kqtc.pkg.manifest.Dependency>
+    var from_name : string
+    var base_dir : string
+    var activated : array<string>
+
+    fn init(deps : array<kqtc.pkg.manifest.Dependency>, from_name : string, base_dir : string, activated : array<string>) var {
+        self.deps = deps
+        self.from_name = from_name
+        self.base_dir = base_dir
+        self.activated = activated
+    }
+}
+
+/# What a fetch is checked against: a lock entry, or the index entry a registry dependency came from. #/
+class _Hint {
+    var present : bool
+    var from_lock : bool
+    var source : string
+    var version : semver.Version
+    var resolved : string
+    var checksum : string
+
+    fn init() var {
+        self.present = false
+        self.from_lock = false
+        self.source = ""
+        self.version = semver.Version.create(0, 0, 0)
+        self.resolved = ""
+        self.checksum = ""
+    }
+}
+
+/# The resolution options. @since 1.0 #/
+export class Options {
+    /# The store; `Store("", "")` by default. #/
+    var store : kqtc.pkg.store.Store
+    /# No network. #/
+    var offline : bool
+    /# The root's test dependencies join the walk (`koloq test`). #/
+    var include_tests : bool
+    /# A lock to resolve against. #/
+    var has_locked : bool
+    /# The lock (`has_locked`). #/
+    var locked : kqtc.pkg.lock.Lockfile
+    /# The root's features. #/
+    var features : array<string>
+    /# The default index of registry dependencies, "" for none. #/
+    var index_url : string
+    /# The project's `[indexes]` (spec 2.16): names and URLs. #/
+    var index_names : array<string>
+    var index_urls : array<string>
+
+    /# The defaults: no lock, no features, no index, online. #/
+    fn init() var {
+        self.store = kqtc.pkg.store.Store("", "")
+        self.offline = false
+        self.include_tests = false
+        self.has_locked = false
+        self.locked = kqtc.pkg.lock.Lockfile(kqtc.pkg.lock.CURRENT_SCHEMA, [])
+        self.features = []
+        self.index_url = ""
+        self.index_names = []
+        self.index_urls = []
+    }
+}
+
+/#
+Computes one version per package name for `root`.
+@param root      The root manifest.
+@param root_dir  The project root.
+@param options   The options.
+@returns         The graph.
+@throws ResolveException  On a conflict, an unknown feature, a mismatched manifest, a
+                          registry dependency without an index.
+@throws SourceException   If a source cannot be fetched.
+@throws StoreException    If a fetch is not the locked one.
+#/
+export fn resolve(root : kqtc.pkg.manifest.Manifest, root_dir : string, options : Options) -> ResolvedGraph {
+    var store : kqtc.pkg.store.Store = options.store
+    // The locked versions the index has yanked, `<name> <version>` each.
+    var yanked : array<string> = []
+    if options.offline and options.has_locked {
+        _ = kqtc.pkg.vendor.seed_store_from_vendor(root_dir, options.locked, store)
+    }
+    var selected : array<ResolvedPackage> = []
+    var edges : array<_Edges> = []
+    var locked : array<kqtc.pkg.lock.LockEntry> = []
+    if options.has_locked {
+        locked = options.locked.packages()
+    }
+    var requested_names : array<string> = []
+    var requested_sets : array<_Edges> = []
+
+    var root_deps : array<kqtc.pkg.manifest.Dependency> = root.dependencies()
+    if options.include_tests {
+        for var d in root.test_dependencies() {
+            root_deps.append(d)
+        }
+    }
+    var root_activated : array<string> = activate_features(root, options.features)
+    // [patch]: the root's patches replace a package's source wherever it is in the graph.
+    var patches : array<kqtc.pkg.manifest.Dependency> = root.patches()
+    var used_patches : array<string> = []
+
+    var queue : array<_Step> = [_Step(root_deps, root.name(), root_dir, root_activated)]
+    var head : int32 = 0
+    while head < queue.len() {
+        var step : _Step = queue[head]
+        head = head + 1
+        // The walk of a version replaced since it was queued: skipped.
+        var stale : bool = false
+        for var s in selected {
+            if s.name() == step.from_name and s.materialized().path() != step.base_dir {
+                stale = true
+            }
+        }
+        if stale {
+            continue
+        }
+        var direct : _Edges = _edges_of(edges, step.from_name)
+        for var dep in step.deps {
+            if dep.optional() and not step.activated.contains(dep.name()) {
+                continue
+            }
+            var requested : _Edges = _edges_of(requested_sets, dep.name())
+            var prior : array<string> = kqtc.pkg.util.sorted_strings(requested.targets)
+            var new_features : array<string> = _union(prior, dep.features())
+            var grew : bool = _grew(new_features, prior)
+            requested.targets = new_features
+
+            var lock_entry : kqtc.pkg.lock.LockEntry = kqtc.pkg.lock.LockEntry("", semver.Version.create(0, 0, 0), "", "", "", [])
+            var has_lock_entry : bool = false
+            for var e in locked {
+                if e.name() == dep.name() {
+                    lock_entry = e
+                    has_lock_entry = true
+                }
+            }
+            var source_dep : kqtc.pkg.manifest.Dependency = dep
+            var source_base : string = step.base_dir
+            var patched : bool = false
+            for var p in patches {
+                if p.name() == dep.name() {
+                    source_dep = p
+                    patched = true
+                }
+            }
+            if patched {
+                if not used_patches.contains(dep.name()) {
+                    used_patches.append(dep.name())
+                }
+                source_base = root_dir
+            }
+
+            var hint : _Hint = _Hint()
+            var source : kqtc.pkg.source.Source = kqtc.pkg.source.path_source("", "/")
+            var pinned : bool = false
+            // The signer of its built packages the index announces (spec 9.7 rule 4).
+            var announced : string = ""
+            // An index's package comes from the index it names, and it only (spec 5.6 rule 1).
+            var registry : bool = not source_dep.has("git") and not source_dep.has("path") and not source_dep.has("kqp")
+            var index_name : string = kqtc.pkg.manifest.DEFAULT_INDEX
+            var index_url : string = options.index_url
+            if registry and source_dep.has("index") {
+                index_name = source_dep.get("index")
+                var at_index : int32 = options.index_names.index_of(index_name)
+                if at_index < 0 {
+                    var who : string = step.from_name
+                    if who.len() == 0 {
+                        who = "the project"
+                    }
+                    kqtc.pkg.errors.resolve_error("{who} depends on '{source_dep.name()}' from index '{index_name}', which the project does not declare in [indexes]", "")
+                }
+                index_url = options.index_urls[at_index]
+            }
+            if has_lock_entry and registry {
+                // A lock written before indexes were recorded names none: the default one.
+                var locked_index : string = lock_entry.index
+                if locked_index.len() == 0 {
+                    locked_index = options.index_url
+                }
+                // The default index not given (no --index, no KOLOQ_INDEX_URL): the lock's
+                // stands, so that a locked build needs no index (spec 5.5 rule 2).
+                if not source_dep.has("index") and index_url.len() == 0 {
+                    index_url = locked_index
+                }
+                pinned = _registry_still_satisfied(source_dep, lock_entry) and locked_index == index_url
+            }
+            if pinned {
+                source = kqtc.pkg.source.from_lock_source(source_dep.name(), lock_entry.source(), source_dep.get("subdir"), source_dep.has("subdir"))
+                // A version withdrawn since it was locked still builds, with a warning
+                // (spec 5.4 rule 3), as the index's clone on this machine says.
+                if registry and index_url.len() > 0 {
+                    var index_clone : string = kqtc.pkg.index.index_clone_path(store, index_url)
+                    // A machine that has neither the package nor the index: the index once,
+                    // for the version's source mirror (spec 5.4 rule 7); a locked build still
+                    // needs no index (5.5 rule 2), so a failure here is not one.
+                    if not fs.is_dir(index_clone) and not options.offline and not store.has(source_dep.name(), lock_entry.version(), lock_entry.checksum()) {
+                        try {
+                            _ = kqtc.pkg.index.sync_index(store, index_url, false)
+                        } catch (e : kqtc.pkg.errors.PackageException) {
+                        }
+                    }
+                    var entries_file : string = kqtc.pkg.index.package_file(index_clone, source_dep.name())
+                    for var e in kqtc.pkg.index.read_entries(source_dep.name(), entries_file) {
+                        if e.version().compare(lock_entry.version()) != Ordering.EQUAL {
+                            continue
+                        }
+                        if e.yanked {
+                            io.eprintln("warning: {source_dep.name()} {lock_entry.version().to_string()} is yanked: `koloq update {source_dep.name()}` moves off it")
+                            yanked.append(source_dep.name() + " " + lock_entry.version().to_string())
+                        }
+                        // Its source mirror, should the repository be gone (spec 5.4 rule 7).
+                        source.set_mirror(e.mirror, lock_entry.resolved())
+                    }
+                }
+            } else if source_dep.has("git") or source_dep.has("path") or source_dep.has("kqp") {
+                source = kqtc.pkg.source.from_dependency(source_dep, source_base)
+            } else {
+                if index_url.len() == 0 {
+                    kqtc.pkg.errors.resolve_error("{source_dep.name()}: registry dependency (version = {kqtc.pkg.pyrepr.repr(source_dep.get("version"))}) needs an index to resolve against — pass --index <url> or set KOLOQ_INDEX_URL", "")
+                }
+                var r : kqtc.pkg.index.Resolved = kqtc.pkg.index.resolve_registry_dependency(store, index_url, source_dep, options.offline)
+                source = r.source()
+                announced = kqtc.pkg.index.signer_of(r.entry())
+                hint.present = true
+                hint.source = r.entry().source()
+                hint.version = r.entry().version()
+                hint.resolved = r.entry().resolved()
+                hint.checksum = r.entry().checksum()
+            }
+
+            var lock_source : string = lock_source_of(source, root_dir)
+            if has_lock_entry and lock_entry.source() == lock_source {
+                hint.present = true
+                hint.from_lock = true
+                hint.source = lock_entry.source()
+                hint.version = lock_entry.version()
+                hint.resolved = lock_entry.resolved()
+                hint.checksum = lock_entry.checksum()
+            }
+            // The first key seen is kept (spec 9.7 rule 4): only `update` (no lock) replaces it.
+            var trusted : string = ""
+            if has_lock_entry {
+                trusted = lock_entry.signer
+            }
+            source.set_trusted(trusted)
+            var materialized : kqtc.pkg.source.MaterializedSource = _materialize(dep.name(), source, store, options.offline, hint, lock_source)
+            if not direct.targets.contains(dep.name()) {
+                direct.targets.append(dep.name())
+            }
+            if patched and dep.has("version") {
+                var requirement : kqtc.pkg.versions.Requirement = kqtc.pkg.versions.Requirement.parse(dep.get("version"))
+                if not requirement.matches(materialized.version()) {
+                    var who : string = step.from_name
+                    if who.len() == 0 {
+                        who = "the workspace"
+                    }
+                    kqtc.pkg.errors.resolve_error("{dep.name()}: [patch] provides version {materialized.version().to_string()}, which doesn't satisfy {who}'s requirement {kqtc.pkg.pyrepr.repr(dep.get("version"))}", "")
+                }
+            }
+
+            var at : int32 = -1
+            var i : int32 = 0
+            while i < selected.len() {
+                if selected[i].name() == dep.name() {
+                    at = i
+                }
+                i = i + 1
+            }
+            if at >= 0 {
+                var existing : ResolvedPackage = selected[at]
+                _check_compatible(dep.name(), existing, source, materialized)
+                if materialized.version().compare(existing.version()) != Ordering.GREATER {
+                    if not grew {
+                        continue
+                    }
+                    // The same version, more of its features asked: its dependencies again.
+                    queue.append(_Step(existing.manifest().dependencies(), dep.name(), existing.materialized().path(), activate_features(existing.manifest(), new_features)))
+                    continue
+                }
+            }
+            var candidate : kqtc.pkg.manifest.Manifest = _load_candidate_manifest(dep.name(), source, materialized)
+            var resolved : ResolvedPackage = ResolvedPackage(dep.name(), source, materialized, candidate)
+            resolved.yanked = yanked.contains(dep.name() + " " + materialized.version().to_string())
+            if registry {
+                resolved.index_url = index_url
+                resolved.index_name = index_name
+            }
+            if source.kind() != "kqp" {
+                if trusted.len() > 0 and announced.len() > 0 and announced != trusted {
+                    kqtc.pkg.errors.resolve_error("{dep.name()} {materialized.version().to_string()}: the index says its .kqp are signed by {announced}, but koloq.lock trusts {trusted} for {dep.name()}: if the publisher changed their key, `koloq update {dep.name()}` trusts the new one", "")
+                }
+                resolved.signer = trusted
+                if trusted.len() == 0 {
+                    resolved.signer = announced
+                }
+            }
+            if at >= 0 {
+                // A higher version replaces the selected one: its dependencies are
+                // walked again from the new version's manifest.
+                var replaced : _Edges = _edges_of(edges, dep.name())
+                replaced.targets = []
+                selected[at] = resolved
+            } else {
+                selected.append(resolved)
+            }
+            // A built package with no library part is programs only, autonomous: its
+            // dependencies are in its bin/, not resolved (spec 9.1 rule 2, 9.5 rule 4).
+            if source.kind() == "kqp" and not fs.is_dir(kqtc.pkg.util.join(materialized.path(), "lib")) {
+                continue
+            }
+            queue.append(_Step(candidate.dependencies(), dep.name(), materialized.path(), activate_features(candidate, new_features)))
+        }
+    }
+
+    var unused : array<string> = []
+    for var p in patches {
+        if not used_patches.contains(p.name()) and not unused.contains(p.name()) {
+            unused.append(p.name())
+        }
+    }
+    if unused.len() > 0 {
+        // A warning: the patch may name an optional dependency these features leave out.
+        io.eprintln("warning: [patch] names {kqtc.pkg.util.sorted_strings(unused).join(", ")}, which this resolution doesn't use — check the name, or ignore if it's an optional dependency")
+    }
+    // Only what the versions chosen reach (spec 3.3): what only a replaced
+    // version needed is dropped, as in Go's MVS.
+    var reachable : array<string> = []
+    var stack : array<string> = []
+    for var d in _edges_of(edges, root.name()).targets {
+        stack.append(d)
+    }
+    while stack.len() > 0 {
+        var name : string = stack.pop()
+        if reachable.contains(name) {
+            continue
+        }
+        reachable.append(name)
+        for var d in _edges_of(edges, name).targets {
+            stack.append(d)
+        }
+    }
+    var kept : array<ResolvedPackage> = []
+    for var p in selected {
+        if reachable.contains(p.name()) {
+            kept.append(p)
+        }
+    }
+    reachable.append(root.name())
+    return ResolvedGraph(root, kept, edges, root_dir).restricted(reachable)
+}
+
+fn _edges_of(var all : array<_Edges>, name : string) -> _Edges {
+    for var e in all {
+        if e.from_name == name {
+            return e
+        }
+    }
+    var e : _Edges = _Edges(name)
+    all.append(e)
+    return e
+}
+
+/# A registry dependency's locked version still satisfies the manifest: the lock pins it. #/
+fn _registry_still_satisfied(dep : kqtc.pkg.manifest.Dependency, lock_entry : kqtc.pkg.lock.LockEntry) -> bool {
+    var problem : string = ""
+    var ok : bool = false
+    try {
+        ok = kqtc.pkg.versions.Requirement.parse(dep.get("version")).matches(lock_entry.version())
+    } catch (e : kqtc.pkg.errors.SemVerException) {
+        problem = e.detail()
+    }
+    if problem.len() > 0 {
+        kqtc.pkg.errors.resolve_error("{dep.name()}: {problem}", "")
+    }
+    return ok
+}
+
+fn _materialize(name : string, source : kqtc.pkg.source.Source, store : kqtc.pkg.store.Store, offline : bool, hint : _Hint, lock_source : string) -> kqtc.pkg.source.MaterializedSource {
+    if not hint.present or (hint.from_lock and hint.source != lock_source) {
+        return source.materialize(store, offline, "")
+    }
+    if source.kind() == "kqp" {
+        // Its manifest's checksum first, else the lock's (spec 9.5 rule 5).
+        return source.materialize(store, offline, hint.checksum)
+    }
+    if store.has(name, hint.version, hint.checksum) {
+        return kqtc.pkg.source.MaterializedSource(store.source_path(name, hint.version, hint.checksum), hint.checksum, hint.resolved, hint.version)
+    }
+    var fetched : kqtc.pkg.source.Source = source
+    if hint.from_lock and source.kind() == "git" and source.selector() == "branch" and hint.resolved.len() > 0 {
+        // A locked branch is fixed like a commit (spec 4.5.3): fetched at the commit
+        // the lock records, not at the branch's head; only `update` moves it. The
+        // package keeps its branch source, which the lock goes on recording.
+        fetched = kqtc.pkg.source.Source.of_git(source.name(), source.url(), "rev", hint.resolved, source.subdir(), source.has_subdir())
+    }
+    return fetched.materialize(store, offline, hint.checksum)
+}
+
+fn _load_candidate_manifest(name : string, source : kqtc.pkg.source.Source, materialized : kqtc.pkg.source.MaterializedSource) -> kqtc.pkg.manifest.Manifest {
+    var manifest_path : string = kqtc.pkg.util.join(materialized.path(), kqtc.names.manifest())
+    if not fs.is_file(manifest_path) {
+        kqtc.pkg.errors.resolve_error("{name}: no koloq.toml at {materialized.path()}", "")
+    }
+    var manifest : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(manifest_path)
+    if manifest.name() != name {
+        kqtc.pkg.errors.resolve_error("dependency declared as {kqtc.pkg.pyrepr.repr(name)} but its koloq.toml declares [package].name = {kqtc.pkg.pyrepr.repr(manifest.name())}", "")
+    }
+    if source.kind() == "git" and source.selector() == "tag" and manifest.version().compare(materialized.version()) != Ordering.EQUAL {
+        // A tag declares a version: it is the one the artifacts embed.
+        kqtc.pkg.errors.resolve_error("{name}: tag {kqtc.pkg.pyrepr.repr(source.tag())} declares version {materialized.version().to_string()}, but its koloq.toml declares version = \"{manifest.version().to_string()}\" — bump [package].version before tagging", "")
+    }
+    return manifest
+}
+
+/# What makes two sources of one package the same one, the tag or commit aside. #/
+fn _identity(source : kqtc.pkg.source.Source) -> string {
+    var nul : string = "\0"
+    if source.kind() == "git" {
+        var sub : string = "-"
+        if source.has_subdir() {
+            sub = "+" + source.subdir()
+        }
+        return "git" + nul + source.url() + nul + sub
+    }
+    if source.kind() == "kqp" {
+        return "kqp" + nul + source.location()
+    }
+    return "path" + nul + kqtc.pkg.util.normpath(fs.real_path(source.path()))
+}
+
+fn _check_compatible(name : string, existing : ResolvedPackage, source : kqtc.pkg.source.Source, materialized : kqtc.pkg.source.MaterializedSource) {
+    if _identity(existing.source()) != _identity(source) {
+        kqtc.pkg.errors.resolve_error("{name}: required from two different sources: {kqtc.pkg.pyrepr.repr(existing.source().lock_source())} and {kqtc.pkg.pyrepr.repr(source.lock_source())}", "")
+    }
+    if existing.version().major() != materialized.version().major() {
+        kqtc.pkg.errors.resolve_error("{name}: conflicting major versions required: {existing.version().to_string()} and {materialized.version().to_string()} (koloq does not support multiple majors of the same package)", "")
+    }
+}

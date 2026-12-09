@@ -1,0 +1,160 @@
+/*
+`[native]` declares the native libraries a package loads through
+`lang.ffi`; koloq checks them (presence with the VM's search, version through
+pkg-config when available) -- a warning at build, a problem in `env doctor`, a list in
+artifacts.toml.
+*/
+
+program native
+
+import fs
+import io.file
+import os
+import encoding.toml
+import test
+import pkgkit
+
+const MISSING : string = "nxpkg_test_definitely_missing_lib"
+
+/# The C math library, present on every machine: libm under POSIX, the C runtime (ucrtbase) under Windows. #/
+fn math_lib() -> string {
+    if os.platform() == "windows" {
+        return "ucrtbase"
+    }
+    return "m"
+}
+
+fn app_with_natives(base : string, natives_toml : string, deps : string = "") -> string {
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", deps, [])
+    var text : string = io.file.read_file(app + "/koloq.toml")
+    io.file.write_file(app + "/koloq.toml", text + "\n[native]\n" + natives_toml)
+    return app
+}
+
+/# The `native` array of target/debug/artifacts.toml. #/
+fn natives(app : string) -> encoding.toml.TomlValue {
+    var doc : encoding.toml.TomlValue = encoding.toml.parse(io.file.read_file(app + "/target/debug/artifacts.toml"))
+    return doc.get("native")
+}
+
+/# The PATH with a fake pkg-config in `base/fake-bin` first. #/
+fn fake_path(base : string) -> map<string, string> {
+    var sep : string = ":"
+    if os.platform() == "windows" {
+        sep = ";"
+    }
+    var set : map<string, string> = {"PATH": base + "/fake-bin" + sep + os.get_env_or("PATH", "")}
+    return set
+}
+
+/#
+A `pkg-config --modversion <name>` in `bin_dir` that knows the versions `names` /
+`versions` (a sh script: POSIX only).
+#/
+fn write_fake_pkg_config(bin_dir : string, names : array<string, 0>, versions : array<string, 0>) {
+    var cases : string = ""
+    var i : int32 = 0
+    while i < names.len() {
+        cases = cases + "  " + names[i] + ") echo \"" + versions[i] + "\"; exit 0;;\n"
+        i = i + 1
+    }
+    var script : string = bin_dir + "/pkg-config"
+    pkgkit.write(script, "#!/bin/sh\n[ \"$1\" = \"--modversion\" ] || exit 1\ncase \"$2\" in\n" + cases + "  *) exit 1;;\nesac\n")
+    fs.set_mode(script, 493)  // 0o755
+}
+
+fn test_a_present_library_is_listed_in_artifacts() {
+    var base : string = pkgkit.tmp()
+    var app : string = app_with_natives(base, math_lib() + " = {{}}\n")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["build", "-C", app], base + "/home", 0)
+    test.assert_false(r.err.contains("warning"), r.err)
+    var list : encoding.toml.TomlValue = natives(app)
+    test.assert_true(list.len() == 1, "one native entry")
+    var entry : encoding.toml.TomlValue = list.at(0)
+    test.assert_eq<string>(entry.get("name").as_string(), math_lib())
+    test.assert_eq<string>(entry.get("required_by").as_string(), "app")
+    test.assert_true(entry.get("found").as_string().len() > 0, "found")
+    fs.remove_dir(base, true)
+}
+
+fn test_a_missing_library_warns_at_build_and_fails_doctor() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var app : string = app_with_natives(base, MISSING + " = \">=1.0\"\n")
+    // the program may never reach the call
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["build", "-C", app], home, 0)
+    test.assert_true(r.err.contains("native library '" + MISSING + "' (required by app) is not installed"), r.err)
+    test.assert_eq<string>(natives(app).at(0).get("found").as_string(), "")
+    r = pkgkit.nxpkg_ok(["env", "doctor", "-C", app], home, 1)
+    test.assert_true(r.out.contains("native: native library '" + MISSING + "'"), r.out)
+    fs.remove_dir(base, true)
+}
+
+fn test_a_dependencys_native_requirement_is_collected() {
+    var base : string = pkgkit.tmp()
+    pkgkit.write_package(base + "/binding", "binding", "0.1.0", "", "[\"kqs\"]", "\n[native]\n" + MISSING + " = {{}}\n")
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "binding = {{ path = \"../binding\" }}\n", [])
+    _ = pkgkit.nxpkg_ok(["build", "-C", app], base + "/home", 0)
+    var list : encoding.toml.TomlValue = natives(app)
+    test.assert_true(list.len() == 1, "one native entry")
+    test.assert_eq<string>(list.at(0).get("name").as_string(), MISSING)
+    test.assert_eq<string>(list.at(0).get("required_by").as_string(), "binding")
+    fs.remove_dir(base, true)
+}
+
+fn test_version_is_checked_through_pkg_config() {
+    if os.platform() == "windows" {
+        return  // the fake pkg-config is a sh script
+    }
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    write_fake_pkg_config(base + "/fake-bin", [math_lib()], ["3.20.0"])
+    var set : map<string, string> = fake_path(base)
+    var app : string = app_with_natives(base, math_lib() + " = \">=3.35\"\n")
+    var r : pkgkit.Run = pkgkit.nxpkg_env(["build", "-C", app], home, set, [])
+    test.assert_true(r.code == 0, r.both())
+    test.assert_true(r.err.contains("native library '" + math_lib() + "' 3.20.0 does not satisfy >=3.35 (required by app)"), r.err)
+    r = pkgkit.nxpkg_env(["env", "doctor", "-C", app], home, set, [])
+    test.assert_true(r.code == 1, "doctor: exit {r.code}\n" + r.both())
+    // The library is upgraded: the doctor agrees.
+    write_fake_pkg_config(base + "/fake-bin", [math_lib()], ["3.45.1"])
+    r = pkgkit.nxpkg_env(["env", "doctor", "-C", app], home, set, [])
+    test.assert_true(r.code == 0, "doctor: exit {r.code}\n" + r.both())
+    // recorded at the last build
+    test.assert_eq<string>(natives(app).at(0).get("found_version").as_string(), "3.20.0")
+    fs.remove_dir(base, true)
+}
+
+fn test_unknown_version_is_a_note_not_a_failure() {
+    if os.platform() == "windows" {
+        return  // the fake pkg-config is a sh script
+    }
+    var base : string = pkgkit.tmp()
+    write_fake_pkg_config(base + "/fake-bin", [], [])  // pkg-config knows no library
+    var app : string = app_with_natives(base, math_lib() + " = \">=1.0\"\n")
+    var r : pkgkit.Run = pkgkit.nxpkg_env(["build", "-C", app], base + "/home", fake_path(base), [])
+    test.assert_true(r.code == 0, r.both())
+    test.assert_true(r.err.contains("its version can't be checked"), r.err)
+    fs.remove_dir(base, true)
+}
+
+fn test_an_invalid_native_entry_is_a_manifest_error() {
+    var base : string = pkgkit.tmp()
+    var app : string = app_with_natives(base, "m = {{ path = \"/usr/lib\" }}\n")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["lock", "-C", app], base + "/home", 1)
+    test.assert_true(r.err.contains("[native].m must be a version range"), r.err)
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_a_present_library_is_listed_in_artifacts", test_a_present_library_is_listed_in_artifacts)
+    runner.add("test_a_missing_library_warns_at_build_and_fails_doctor", test_a_missing_library_warns_at_build_and_fails_doctor)
+    runner.add("test_a_dependencys_native_requirement_is_collected", test_a_dependencys_native_requirement_is_collected)
+    runner.add("test_version_is_checked_through_pkg_config", test_version_is_checked_through_pkg_config)
+    runner.add("test_unknown_version_is_a_note_not_a_failure", test_unknown_version_is_a_note_not_a_failure)
+    runner.add("test_an_invalid_native_entry_is_a_manifest_error", test_an_invalid_native_entry_is_a_manifest_error)
+    os.exit(runner.run_and_report())
+}

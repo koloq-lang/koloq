@@ -1,0 +1,712 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Functions as values: a function named without being called, a lambda, and the
+call of a variable that holds a function (and a lambda made a
+function of its own).
+
+A function type is `fn(<parameter types>) -> <return type>`: its children are
+the return type (-1 for none) then the parameter types.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.lexer
+import kqtc.frontend.parser
+import kqtc.frontend.token
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+import kqtc.frontend.symbols
+
+/# The functions of the name the identifier `at` is: a value a function type selects one of. #/
+export fn fn_table_operand(var s : Sema, f : int32) -> int32 {
+    var v : int32 = kqtc.frontend.sema.operand(s, kqtc.frontend.syntax.SYN_FN_TABLE, s.types.add(kqtc.frontend.syntax.SYN_FN_TABLE, -1))
+    s.values.raws[v] = kqtc.frontend.types.RAW_INT
+    s.values.ints[v] = cast<int64>(f)
+    s.values.runtime[v] = true
+    return v
+}
+
+/#
+Whether the function `f` is declared in a module read from a dynamic library (`Attr.DYNAMIC` on the
+module, a `.kqd`): its code is reached by an import entry (`callx`), which a function value cannot
+point to.
+#/
+fn _in_dynamic_module(s : Sema, f : int32) -> bool {
+    var n : int32 = s.tree.parents[f]
+    var hops : int32 = 0
+    while n >= 0 and hops < 64 {
+        if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            return s.tree.flag(n, kqtc.frontend.ast.Attr.DYNAMIC)
+        }
+        n = s.tree.parents[n]
+        hops = hops + 1
+    }
+    return false
+}
+
+/#
+The functions the natives of the function table `table` are reached through
+when used as a value: a native has no
+code a function value can point to. Each free native that is not generic gets
+a private function of its table's scope, of its signature, whose body calls it
+-- `fn __native_value_<name>(a0 : ...) { <name>(a0) }` --, compiled in the unit
+that uses the value. What does not resolve leaves the native without one.
+A function of a dynamic library gets one the same way (`__dynamic_value_<name>`):
+the call in its body is bound to the library's import (as for `var f =
+twice`, `words.sort(by_length)` in an koloq-repl entry, the earlier entries being
+dynamic libraries).
+#/
+export fn prepare_native_values(var s : Sema, table : int32) {
+    for var f in s.symbols.functions(table) {
+        var native : bool = s.tree.has_int(f, kqtc.frontend.ast.Attr.NATIVE)
+        if (not native and not kqtc.frontend.sema._in_dynamic_module(s, f)) or s.value_thunk.contains(f) or s.fn_ext_type.contains(f) or kqtc.frontend.sema.member_of(s, f) >= 0 or s.tree.child(f, kqtc.frontend.ast.Role.TYPE_PARAMS) >= 0 {
+            continue
+        }
+        var args : array<int32> = s.tree.children(f, kqtc.frontend.ast.Role.ARGUMENTS)
+        var params : string = ""
+        var call : string = s.name_of(f) + "("
+        var i : int32 = 0
+        while i < args.len() {
+            if i > 0 {
+                params = params + ", "
+                call = call + ", "
+            }
+            params = params + "a{i} : int32"
+            call = call + "a{i}"
+            i = i + 1
+        }
+        call = call + ")"
+        var returns : bool = s.fn_return.contains(f) and s.fn_return[f] >= 0
+        var prefix : string = native ? "__native_value_" : "__dynamic_value_"
+        var source : string = "fn " + prefix + s.name_of(f) + "(" + params + ") {{\n    " + call + "\n}}\n"
+        if returns {
+            source = "fn " + prefix + s.name_of(f) + "(" + params + ") -> int32 {{\n    return " + call + "\n}}\n"
+        }
+        var before : int32 = s.bag.items.len()
+        var lexer : kqtc.frontend.lexer.Lexer = kqtc.frontend.lexer.Lexer(s.file, source, s.bag, 0, 0)
+        var tokens : kqtc.frontend.token.Tokens = lexer.tokenize()
+        var parser : kqtc.frontend.parser.Parser = kqtc.frontend.parser.Parser(s.file, tokens, s.bag)
+        var block : int32 = s.tree.add(kqtc.frontend.ast.NodeKind.BLOCK, 0, 0)
+        kqtc.frontend.parser.parse_declarations(parser, s.tree, block)
+        var thunk : int32 = s.tree.firsts[block]
+        if s.bag.items.len() > before or thunk < 0 {
+            continue
+        }
+        // Named in the scope of the native.
+        s.source_holder[block] = s.tree.parents[f]
+        var t : int32 = s.symbols.f_table[table]
+        // Analysed apart from the body it is met in.
+        var saved : _BodyState = _BodyState(s)
+        var mark : int32 = s.reported
+        s.muted = s.muted + 1
+        kqtc.frontend.sema.declare_function(s, t, thunk)
+        kqtc.frontend.sema.define_function(s, t, thunk)
+        // Of the signature of the native.
+        var made : array<int32> = s.tree.children(thunk, kqtc.frontend.ast.Role.ARGUMENTS)
+        i = 0
+        while i < made.len() and i < args.len() {
+            s.decl_type[made[i]] = s.type_in(s.decl_type, args[i])
+            i = i + 1
+        }
+        if returns {
+            s.fn_return[thunk] = s.fn_return[f]
+        }
+        kqtc.frontend.sema._function_body(s, thunk, t)
+        saved.restore(s)
+        if s.reported > mark or s.pending.contains(thunk) or s.body_pending.contains(thunk) {
+            s.reported = mark
+            continue
+        }
+        s.value_thunk[f] = thunk
+        s.thunks[thunk] = true
+    }
+}
+
+/# The function type of the function `n`, once its signature is resolved; -1 when a type of it is not. #/
+fn _function_type(var s : Sema, n : int32) -> int32 {
+    var kids : array<int32> = [s.type_in(s.fn_return, n)]
+    for var a in s.tree.children(n, kqtc.frontend.ast.Role.ARGUMENTS) {
+        var at : int32 = s.type_in(s.decl_type, a)
+        if at < 0 {
+            return -1
+        }
+        kids.append(at)
+    }
+    var t : int32 = s.types.add(kqtc.frontend.syntax.SYN_FUNCTION, -1)
+    s.types.set_children(t, kids)
+    return t
+}
+
+/#
+The type a variable infers from the function the operand `v` names (`var n =
+neg`): its function type. A name with several definitions, or a generic one,
+selects none -- an error, the type has to be declared.
+#/
+export fn inferred_function_type(var s : Sema, v : int32) -> int32 {
+    var f : int32 = cast<int32>(s.values.ints[v])
+    kqtc.frontend.sema._define_functions_early(s, f)
+    if s.symbols.f_functions[f].len() == 0 and s.symbols.f_generics[f].len() == 0 {
+        s.met_pending = true
+        return -1
+    }
+    if s.symbols.f_functions[f].len() != 1 or s.symbols.f_generics[f].len() > 0 {
+        s.error(s.values.nodes[v], kqtc.frontend.sema.VAR_TYPE_MISSING, "A function with several definitions gives no type to infer: declare the type of the variable")
+        return -1
+    }
+    var only : int32 = s.symbols.f_functions[f][0]
+    kqtc.frontend.sema.ensure_signature(s, only, s.symbols.f_table[f])
+    if s.pending.contains(only) {
+        s.met_pending = true
+        return -1
+    }
+    var ft : int32 = kqtc.frontend.sema._function_type(s, only)
+    if ft < 0 {
+        s.met_pending = true
+    }
+    kqtc.frontend.sema._note_function(s, v, only)
+    return ft
+}
+
+/#
+Whether one of the functions the operand `v` names has the function type `dst`
+(a function assigned to a variable, or given as an argument): the same
+parameter types and the same return type.
+#/
+export fn assignable_function(var s : Sema, v : int32, dst : int32) -> bool {
+    var f : int32 = cast<int32>(s.values.ints[v])
+    kqtc.frontend.sema._define_functions_early(s, f)
+    if s.symbols.f_functions[f].len() == 0 and s.symbols.f_generics[f].len() == 0 {
+        s.met_pending = true
+        return false
+    }
+    if s.symbols.f_generics[f].len() > 0 {
+        s.met_pending = true
+        return false
+    }
+    for var candidate in s.symbols.f_functions[f] {
+        kqtc.frontend.sema.ensure_signature(s, candidate, s.symbols.f_table[f])
+        if s.pending.contains(candidate) {
+            s.met_pending = true
+            return false
+        }
+        var ft : int32 = kqtc.frontend.sema._function_type(s, candidate)
+        if ft < 0 {
+            s.met_pending = true
+            return false
+        }
+        if kqtc.frontend.sema.same_type(s, ft, dst) {
+            kqtc.frontend.sema._note_function(s, v, candidate)
+            return true
+        }
+    }
+    return false
+}
+
+/# The function of the table `table` whose function type is `dst`, -1 for none (`assignable_function`, for the generator: which of several a value names). #/
+export fn function_of_type(var s : Sema, table : int32, dst : int32) -> int32 {
+    for var candidate in s.symbols.functions(table) {
+        var ft : int32 = kqtc.frontend.sema._function_type(s, candidate)
+        if ft >= 0 and kqtc.frontend.sema.same_type(s, ft, dst) {
+            return candidate
+        }
+    }
+    return -1
+}
+
+/# Note, for the symbol table, the function the operand `v` stands for (`function call: <id>`). #/
+fn _note_function(var s : Sema, v : int32, f : int32) {
+    if s.fn_ids.contains(f) {
+        s.notes[v] = "function call: {s.fn_ids[f]}"
+    } else {
+        s.notes[v] = "function call: None"
+    }
+}
+
+/#
+Resolve the lambda `n` met in the table `t` (`create_from_lambda`): its
+parameters are declared in a table of its own, where its body is resolved; it
+becomes the function `lambda_<n>` of `t`, with an id; the value of its body
+goes into its return type. Its function type is kept in `expr_type`. Once.
+#/
+export fn resolve_lambda(var s : Sema, n : int32, t : int32) {
+    if s.expr_type.contains(n) or s.lambda_failed.contains(n) {
+        return
+    }
+    s.lambda_failed[n] = true
+    var mark : int32 = s.reported
+    var expected : int32 = s.lambda_expected.contains(n) ? s.lambda_expected[n] : -1
+    if expected < 0 and kqtc.frontend.sema.lambda_untyped(s, n) {
+        // its types are its place's: resolved once the place is known (`complete_lambda`)
+        _ = s.lambda_failed.remove(n)
+        return
+    }
+    var ct : int32 = s.child_table(t, n)
+    var kids : array<int32> = [-1]
+    var at_param : int32 = 0
+    for var arg in s.tree.children(n, kqtc.frontend.ast.Role.ARGUMENTS) {
+        at_param = at_param + 1
+        var at : int32 = -1
+        if s.tree.child(arg, kqtc.frontend.ast.Role.TYPE) < 0 {
+            // the type the place gives its parameter of that rank
+            if expected >= 0 and at_param < s.types.counts[expected] {
+                at = s.types.child(expected, at_param)
+            }
+            if at < 0 {
+                s.error(n, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Invalid assignment: the lambda has more parameters than the function type its place has")
+                return
+            }
+            s.decl_type[arg] = at
+            kids.append(at)
+            if not s.declare(ct, s.name_of(arg), arg, false) {
+                return
+            }
+            continue
+        }
+        at = kqtc.frontend.sema.resolve_type(s, s.tree.child(arg, kqtc.frontend.ast.Role.TYPE), t, false, false)
+        if s.failed_since(mark) or s.met_pending or at < 0 {
+            if not s.failed_since(mark) {
+                s.met_pending = true
+            }
+            return
+        }
+        s.decl_type[arg] = at
+        kids.append(at)
+        if not s.declare(ct, s.name_of(arg), arg, false) {
+            return
+        }
+    }
+    var return_node : int32 = s.tree.child(n, kqtc.frontend.ast.Role.RETURN_TYPE)
+    if return_node < 0 and expected >= 0 and s.types.counts[expected] > 0 and not s.lambda_open_result.contains(n) {
+        // the result its place gives, or none
+        kids[0] = s.types.child(expected, 0)
+    }
+    if return_node >= 0 {
+        kids[0] = kqtc.frontend.sema.resolve_type(s, return_node, t, false, false)
+        if s.failed_since(mark) or s.met_pending or kids[0] < 0 {
+            if not s.failed_since(mark) {
+                s.met_pending = true
+            }
+            return
+        }
+        if kqtc.frontend.sema.true_code(s, kids[0]) == kqtc.frontend.syntax.SYN_STREAM {
+            s.error(return_node, kqtc.frontend.sema.STREAM_RESULT, "`stream<T>` is the result of an actor class's method only")
+            return
+        }
+    }
+    var name : string = "lambda_{s.next_lambda}"
+    s.next_lambda = s.next_lambda + 1
+    var body : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    var own : int32 = s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+    var called : int32 = s.tree.child(n, kqtc.frontend.ast.Role.NAME)
+    if called >= 0 and body < 0 {
+        // a local function: its name is a function in its own table, which its body calls itself by
+        var own_name : string = kqtc.frontend.sema._single_name(s, called)
+        var itself : int32 = s.symbols.add_function_table(ct, own_name)
+        _ = s.symbols.put(ct, own_name, kqtc.frontend.symbols.SYM_FUNCTIONS, itself)
+        s.symbols.add_function(itself, n, false)
+        s.fn_ids[n] = s.new_fn_id()
+        s.signatures[n] = true
+        if kids[0] >= 0 {
+            s.fn_return[n] = kids[0]
+        }
+    }
+    // It gives a value: by its written result, or the one its place gives.
+    var gives : bool = return_node >= 0 or kids[0] >= 0
+    if body < 0 and own >= 0 {
+        // a block of statements, analysed as the body of a function
+        if not kqtc.frontend.sema._long_lambda_body(s, n, own, ct, kids[0], gives) {
+            if not s.failed_since(mark) {
+                s.met_pending = true
+            }
+            return
+        }
+        own = -1
+    }
+    if own >= 0 and not kqtc.frontend.sema._block(s, own, ct) {
+        // The variables of the chains of its body, in its table.
+        if not s.failed_since(mark) {
+            s.met_pending = true
+        }
+        return
+    }
+    var made_call : bool = false
+    var body_resolved : bool = false
+    if body >= 0 and s.tree.kinds[body] == kqtc.frontend.ast.NodeKind.EXPR and s.tree.child_count(body) == 1 and s.tree.kinds[s.tree.firsts[body]] == kqtc.frontend.ast.NodeKind.IDENT {
+        var last_part : int32 = s.tree.lasts[s.tree.firsts[body]]
+        made_call = last_part >= 0 and s.tree.kinds[last_part] == kqtc.frontend.ast.NodeKind.CALL
+    }
+    if body >= 0 and not gives and (not made_call or s.lambda_open_result.contains(n)) and (expected < 0 or s.lambda_open_result.contains(n)) {
+        // No result written nor given by its place: the one its body, an expression, has.
+        kqtc.frontend.sema.resolve_expr(s, body, ct)
+        if s.failed_since(mark) or s.met_pending {
+            return
+        }
+        var bv : int32 = kqtc.frontend.sema.evaluate(s, body, false)
+        if bv < 0 or s.met_pending {
+            return
+        }
+        kids[0] = kqtc.frontend.sema._inferred_var_type(s, bv)
+        if kids[0] < 0 {
+            s.met_pending = true
+            return
+        }
+        gives = true
+        body_resolved = true
+    }
+    if body < 0 {
+        // a long body, analysed above
+    } else if not gives {
+        // A lambda that returns nothing: its body is a call, made as a statement is.
+        var made : int32 = -1
+        if body >= 0 and s.tree.kinds[body] == kqtc.frontend.ast.NodeKind.EXPR and s.tree.child_count(body) == 1 and s.tree.kinds[s.tree.firsts[body]] == kqtc.frontend.ast.NodeKind.IDENT {
+            made = s.tree.firsts[body]
+        }
+        if made < 0 {
+            s.error(n, kqtc.frontend.sema.INVALID_RETURN, "A lambda without a return type returns nothing: its body is a call; one that gives a value declares its type (`| x : T | -> R {{ ... }}`)")
+            return
+        }
+        var nothing : bool = kqtc.frontend.sema._call_statement(s, made, ct)
+        if s.failed_since(mark) or s.met_pending {
+            return
+        }
+        if not nothing {
+            s.error(n, kqtc.frontend.sema.INVALID_RETURN, "The body of this lambda gives a value: declare its return type (`| x : T | -> R {{ ... }}`)")
+            return
+        }
+    } else if not body_resolved {
+        kqtc.frontend.sema.resolve_expr(s, body, ct)
+        if s.failed_since(mark) or s.met_pending {
+            return
+        }
+    }
+    // The function the lambda is: declared where it is written.
+    s.tree.texts[n] = name
+    var f : int32 = s.symbols.add_function_table(t, name)
+    _ = s.symbols.put(t, name, kqtc.frontend.symbols.SYM_FUNCTIONS, f)
+    s.symbols.add_function(f, n, false)
+    if not s.fn_ids.contains(n) {
+        s.fn_ids[n] = s.new_fn_id()
+    }
+    s.signatures[n] = true
+    // Its parameters are the symbols of its own table.
+    s.body_table[n] = ct
+    if kids[0] >= 0 and body < 0 {
+        s.fn_return[n] = kids[0]
+    } else if kids[0] >= 0 {
+        s.fn_return[n] = kids[0]
+        var v : int32 = kqtc.frontend.sema.evaluate(s, body, false)
+        if v < 0 or s.met_pending {
+            return
+        }
+        var before : int32 = s.reported
+        s.assign_override = -1
+        var fits : bool = kqtc.frontend.sema.assignable(s, v, kids[0])
+        s.assign_override = -1
+        if not fits {
+            if not s.met_pending and not s.failed_since(before) {
+                s.error(n, kqtc.frontend.sema.INVALID_RETURN, "Returned value type does not match expected return type")
+            }
+            return
+        }
+    }
+    var ft : int32 = s.types.add(kqtc.frontend.syntax.SYN_FUNCTION, -1)
+    s.types.set_children(ft, kids)
+    s.expr_type[n] = ft
+    _ = s.lambda_failed.remove(n)
+}
+
+/#
+The statements `block` of the long lambda `n`, in its table `ct`, analysed as the body of a function that
+returns a value of the type `returned` when `returns`: every path then ends with `return` or `throw`.
+The analysis of the body around it is kept and given back.
+#/
+fn _long_lambda_body(var s : Sema, n : int32, block : int32, ct : int32, returned : int32, returns : bool) -> bool {
+    var outer_fn : int32 = s.body_fn
+    var outer_return : int32 = s.body_return
+    var outer_returns : bool = s.body_returns
+    var outer_moved : map<int32, int32> = s.moved
+    var outer_iterator : bool = s.returned_iterator
+    var outer_table : int32 = s.type_in(s.body_table, n)
+    s.body_table[n] = ct
+    if returned >= 0 {
+        s.fn_return[n] = returned
+    }
+    s.body_fn = n
+    s.body_return = returned
+    s.body_returns = returns
+    s.moved = {}
+    s.returned_iterator = false
+    var mark : int32 = s.reported
+    var ok : bool = kqtc.frontend.sema._block_define(s, block, ct) and not s.failed_since(mark) and not s.met_pending
+    if ok {
+        ok = kqtc.frontend.sema._block_validate(s, block, ct) and not s.failed_since(mark) and not s.met_pending
+    }
+    if ok and returns and not kqtc.frontend.sema._terminates(s, block) {
+        s.error(block, kqtc.frontend.sema.INVALID_RETURN, "A return statement is missing")
+        ok = false
+    }
+    s.body_fn = outer_fn
+    s.body_return = outer_return
+    s.body_returns = outer_returns
+    s.moved = outer_moved
+    s.returned_iterator = outer_iterator
+    if outer_table < 0 and not ok {
+        _ = s.body_table.remove(n)
+    }
+    return ok
+}
+
+/#
+Whether the declaration `decl`, a variable or a parameter, is one the lambda or local function `f` captures:
+of an enclosing function, not declared in `f` itself (its parameters, the variables of its body).
+#/
+export fn captured_by_lambda(s : Sema, f : int32, decl : int32) -> bool {
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[decl]
+    if kind != kqtc.frontend.ast.NodeKind.ARGUMENT and not (kind == kqtc.frontend.ast.NodeKind.VAR_DECL and s.local_decl.contains(decl)) {
+        return false
+    }
+    var up : int32 = s.tree.parents[decl]
+    while up >= 0 {
+        if up == f {
+            return false
+        }
+        up = s.tree.parents[up]
+    }
+    if s.tree.parents[decl] < 0 and s.decl_scope.contains(decl) and s.body_table.contains(f) {
+        // a variable the analysis declared (a loop's, a narrowing's): by its table
+        var t : int32 = s.decl_scope[decl]
+        while t >= 0 {
+            if t == s.body_table[f] {
+                return false
+            }
+            t = s.symbols.t_parent[t]
+        }
+    }
+    if kind == kqtc.frontend.ast.NodeKind.ARGUMENT {
+        return s.tree.parents[decl] >= 0
+    }
+    return true
+}
+
+/# The lambda `n` as an operand: a function of its type, known at run time. #/
+export fn lambda_operand(var s : Sema, n : int32, const_value : bool) -> int32 {
+    if const_value {
+        s.error(n, kqtc.frontend.sema.NOT_CONSTANT, "Expression is not a constant")
+        return -1
+    }
+    if not s.expr_type.contains(n) and not s.lambda_failed.contains(n) and kqtc.frontend.sema.lambda_untyped(s, n) and not s.lambda_expected.contains(n) {
+        // its types are given by the function type of the argument it is
+        return kqtc.frontend.sema.waiting_lambda_operand(s, n)
+    }
+    if not s.expr_type.contains(n) {
+        s.met_pending = true
+        return -1
+    }
+    var v : int32 = kqtc.frontend.sema.runtime_operand(s, s.expr_type[n])
+    // The function it is, for the symbol table.
+    s.values.nodes[v] = n
+    return v
+}
+
+/#
+Resolve the call `call` of the identifier `id` when its name is the variable,
+the attribute or the parameter `decl`, which holds a function. A variable of
+another type is not covered (a class with a call operator).
+#/
+export fn resolve_value_call(var s : Sema, id : int32, call : int32, decl : int32, t : int32) {
+    s.value_callee[id] = decl
+    kqtc.frontend.sema.actor_global(s, id, decl)
+    if s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.VAR_DECL and s.decl_scope.contains(decl) and not s.const_state.contains(decl) and not s.local_decl.contains(decl) {
+        kqtc.frontend.sema.define_var(s, decl)
+    }
+    var declared : int32 = s.type_in(s.decl_type, decl)
+    if kqtc.frontend.sema.member_of(s, decl) >= 0 {
+        // An attribute named alone, in a method of its class.
+        declared = kqtc.frontend.sema._field_type(s, decl)
+    }
+    if declared < 0 or s.pending.contains(decl) {
+        s.met_pending = true
+        return
+    }
+    var ft : int32 = kqtc.frontend.sema.true_type(s, declared)
+    if ft < 0 or s.types.codes[ft] != kqtc.frontend.syntax.SYN_FUNCTION {
+        s.met_pending = true
+        return
+    }
+    kqtc.frontend.sema.check_value_call(s, id, call, ft, t)
+}
+
+/#
+The arguments of the call `call` of the identifier `id`, made on a value of
+the function type `ft`: as many as the type has
+parameters, each of a type its parameter takes.
+#/
+export fn check_value_call(var s : Sema, id : int32, call : int32, ft : int32, t : int32) {
+    if kqtc.frontend.sema.value_arguments(s, call, ft, t) {
+        s.expr_fnvar[id] = ft
+    }
+}
+
+/# Whether the arguments of the call `call` are those the function type `ft` takes; an error, or `met_pending`, otherwise. #/
+export fn value_arguments(var s : Sema, call : int32, ft : int32, t : int32) -> bool {
+    var params : array<int32> = s.tree.children(call, kqtc.frontend.ast.Role.PARAMS)
+    if params.len() != s.types.counts[ft] - 1 {
+        s.error(call, kqtc.frontend.sema.NO_MATCHING_FUNCTION, "Parameter count does not match")
+        return false
+    }
+    var mark : int32 = s.reported
+    var i : int32 = 0
+    while i < params.len() {
+        var value : int32 = s.tree.child(params[i], kqtc.frontend.ast.Role.VALUE)
+        kqtc.frontend.sema.resolve_expr(s, value, t)
+        if s.failed_since(mark) or s.met_pending {
+            return false
+        }
+        var v : int32 = kqtc.frontend.sema.evaluate(s, value, false)
+        if v < 0 or s.met_pending {
+            return false
+        }
+        var takes : int32 = kqtc.frontend.sema.true_type(s, s.types.child(ft, i + 1))
+        var given : int32 = kqtc.frontend.sema.true_type(s, s.values.types[v])
+        // A map or struct literal goes into what it is given to, as for a named function.
+        var literal_pairs : bool = s.values.codes[v] == kqtc.frontend.syntax.SYN_KEY_VALUE and takes >= 0 and (s.types.codes[takes] == kqtc.frontend.syntax.SYN_STRUCT or s.types.codes[takes] == kqtc.frontend.syntax.SYN_MAP)
+        if literal_pairs {
+            i = i + 1
+            continue
+        }
+        if takes < 0 or given < 0 or s.values.codes[v] == kqtc.frontend.syntax.SYN_FN_TABLE or s.values.codes[v] == kqtc.frontend.syntax.SYN_KEY_VALUE {
+            s.met_pending = true
+            return false
+        }
+        if not kqtc.frontend.sema.compatible_primitive(s, takes, given) and not kqtc.frontend.sema.assignable(s, v, s.types.child(ft, i + 1)) {
+            s.error(params[i], kqtc.frontend.sema.NO_MATCHING_FUNCTION, "Parameter type does not match")
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/#
+The call of a variable that holds a function, as an operand: a value of the
+return type of its function type, known at run time. As a statement, a function
+that returns nothing is called for what it does (`NO_VALUE`), and one that
+returns a value must have it used.
+#/
+export fn value_call_operand(var s : Sema, id : int32, const_value : bool, statement : bool) -> int32 {
+    if const_value {
+        s.error(id, kqtc.frontend.sema.NOT_CONSTANT, "Expression is not a constant")
+        return -1
+    }
+    if s.late_call.contains(id) {
+        var mark : int32 = s.reported
+        kqtc.frontend.sema.check_value_call(s, id, kqtc.frontend.sema.call_part(s, id), s.expr_fnvar[id], s.late_call[id])
+        if s.failed_since(mark) or s.met_pending {
+            return -1
+        }
+    }
+    var returned : int32 = s.types.child(s.expr_fnvar[id], 0)
+    if returned < 0 {
+        if statement {
+            return kqtc.frontend.sema.NO_VALUE
+        }
+        s.error(kqtc.frontend.sema.call_part(s, id), kqtc.frontend.sema.NO_RETURN_VALUE, "Function does not return a value")
+        return -1
+    }
+    if statement {
+        s.error(id, kqtc.frontend.sema.UNUSED_RETURN, "Function return value must be used or explicitly discarded with '_ ='")
+        return -1
+    }
+    var result : int32 = kqtc.frontend.sema.runtime_operand(s, returned)
+    // The symbol table names what was called, when it has a name: the variable, or the field.
+    var called : string = kqtc.frontend.sema._single_name(s, s.tree.child(kqtc.frontend.sema.call_part(s, id), kqtc.frontend.ast.Role.FUNCTION))
+    if called.len() > 0 {
+        s.notes[result] = "function call: " + called
+    }
+    return result
+}
+
+/# The variables and parameters of enclosing functions the lambda `f` reads: what it captures. #/
+export fn lambda_captures(s : Sema, f : int32) -> array<int32> {
+    var found : array<int32> = []
+    var body : int32 = s.tree.child(f, kqtc.frontend.ast.Role.VALUE)
+    if body < 0 {
+        // a long lambda: its statements
+        body = s.tree.child(f, kqtc.frontend.ast.Role.BLOCK)
+    }
+    kqtc.frontend.sema._scan_lambda(s, f, body, found)
+    return found
+}
+
+/# Whether the declaration `decl` is a variable or a parameter of a function, not one of the lambda `f`. #/
+fn _captured_by(s : Sema, f : int32, decl : int32) -> bool {
+    if s.tree.child(f, kqtc.frontend.ast.Role.VALUE) < 0 {
+        // a long lambda: what is not declared in it
+        return kqtc.frontend.sema.captured_by_lambda(s, f, decl)
+    }
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[decl]
+    if kind == kqtc.frontend.ast.NodeKind.ARGUMENT {
+        // the hidden variable of a `?.` written in the lambda is its own
+        return s.tree.parents[decl] != f and s.tree.parents[decl] >= 0 and kqtc.frontend.sema.captured_by_lambda(s, f, decl)
+    }
+    // A chain-head variable of the lambda's own block is its own.
+    return kind == kqtc.frontend.ast.NodeKind.VAR_DECL and s.local_decl.contains(decl) and (s.tree.child(f, kqtc.frontend.ast.Role.BLOCK) < 0 or s.tree.parents[decl] != s.tree.child(f, kqtc.frontend.ast.Role.BLOCK))
+}
+
+fn _scan_lambda(s : Sema, f : int32, n : int32, var found : array<int32>) {
+    if n < 0 {
+        return
+    }
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.LAMBDA {
+        // What a lambda inside captures from above this one, this one holds too.
+        for var inner in kqtc.frontend.sema.lambda_captures(s, n) {
+            if kqtc.frontend.sema._captured_by(s, f, inner) and not found.contains(inner) {
+                found.append(inner)
+            }
+        }
+        return
+    }
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.IDENT {
+        var decl : int32 = -1
+        if s.expr_ref.contains(n) {
+            decl = s.expr_ref[n]
+        } else if s.value_callee.contains(n) {
+            decl = s.value_callee[n]
+        }
+        if decl >= 0 and kqtc.frontend.sema._captured_by(s, f, decl) and not found.contains(decl) {
+            found.append(decl)
+        }
+    }
+    var c : int32 = s.tree.firsts[n]
+    while c >= 0 {
+        kqtc.frontend.sema._scan_lambda(s, f, c, found)
+        c = s.tree.nexts[c]
+    }
+}
+
+/#
+The functions of the table `f` declared further down than a value that names
+them (`var op : fn(int32) -> int32 = twice`, `twice` below): defined now,
+before their turn in `_define_block`, which then leaves them.
+#/
+fn _define_functions_early(var s : Sema, f : int32) {
+    if s.symbols.f_functions[f].len() > 0 or s.symbols.f_generics[f].len() > 0 {
+        return
+    }
+    var t : int32 = s.symbols.f_table[f]
+    if not s.defining_block.contains(t) {
+        return
+    }
+    var holders : array<int32> = [s.defining_block[t]]
+    for var holder in holders {
+        for var n in s.tree.children(holder, kqtc.frontend.ast.Role.DECLARATIONS) {
+            if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and s.name_of(n) == s.symbols.f_name[f] and not s.functions_defined_early.contains(n) {
+                s.functions_defined_early[n] = true
+                kqtc.frontend.sema.define_symbol(s, t, n)
+            }
+        }
+    }
+}

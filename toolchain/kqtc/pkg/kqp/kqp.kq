@@ -1,0 +1,1398 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Built packages, `.kqp` (`koloq` specification, chapter 9): the archive `koloq pack` makes
+of a package as it was built -- its libraries, resources and actor descriptors, its
+programs with everything running them needs, its manifest -- and `kqp.toml`, which says
+what the archive is.
+
+The archive is a POSIX tar (ustar) in gzip, deterministic (9.2 rule 2): entries in
+code-point order of their paths, `kqp.toml` first, no directory entries, time 0, owner
+and group 0 with no names, mode 0644; a gzip header without name, time 0 and the
+"unknown" system (255), at level 9. It stays readable with tar, gzip and a SHA-256 tool
+alone (9.2 rule 5), as the toolchain's bootstrap reads it.
+@since 1.0
+#/
+module kqtc.pkg.kqp
+
+import root
+import kqtc.names
+import stdext
+import fs
+import fs.temp
+import os
+import io.file
+import compress
+import semver
+import encoding.toml
+import net.http
+import net.url
+import crypto
+import encoding.codecs
+import kqtc.abi
+import kqtc.driver
+import kqtc.sizes
+import kqtc.pkg.checksum
+import kqtc.pkg.errors
+import kqtc.pkg.config
+import kqtc.pkg.download
+import kqtc.pkg.github
+import kqtc.pkg.launch
+import kqtc.pkg.manifest
+import kqtc.pkg.policy
+import kqtc.pkg.sbom
+import kqtc.pkg.signing
+import kqtc.pkg.store
+import kqtc.pkg.util
+
+/# The schema of `kqp.toml` written. #/
+export const NXP_FORMAT : int32 = 1
+/# The name of the file that says what the archive is: always its first entry. #/
+export const NXP_TOML : string = "kqp.toml"
+/# The directory of an Actor Mesh package's `.kqd` and of its graph's files (9.2 rule 6). #/
+export const MESH_DIR : string = "mesh"
+/# A package's security descriptor, at the root of its sources and of its archive (9.2). #/
+export const SECURITY_FILE : string = "security.toml"
+
+/#
+What `pack` puts in an archive: the package, how it was built, and where the build left
+it.
+#/
+export class PackInput {
+    /# The package's name. #/
+    var name : string
+    /# Its version, as its manifest writes it. #/
+    var version : string
+    /# The profile it was built with. #/
+    var profile : string
+    /# Its targets, in the manifest's order. #/
+    var targets : array<string, 0>
+    /# Its directory: its manifest and sources. #/
+    var package_dir : string
+    /# `<target>/<profile>/`, where the build left it. #/
+    var target_dir : string
+    /# The toolchain's version without build metadata (`1.0.0-alpha.1`). #/
+    var toolchain : string
+    /# Its full version (`1.0.0-alpha.1+b5`), `[toolchain].build`. #/
+    var toolchain_build : string
+    /# The private key signing the archive, empty for none (9.7 rule 3). #/
+    var signing_key : array<uint8, 0>
+    /# The packages of its graph, without itself. #/
+    var closure : array<string, 0>
+    /# Its graph as `"<name> <version>"`, sorted: `[built-with]`. #/
+    var built_with : array<string, 0>
+    /# The packages of its graph its program loads as `.kqd`. #/
+    var dynamic : array<string, 0>
+    /# Add the sources, `src/`. #/
+    var with_sources : bool
+    /# The modules whose schema file it carries (`schema/<module>.json`, `[contents].schema`). #/
+    var schemas : array<string, 0>
+    /# What its descriptors need: services (`cnx:`) and external dependencies (`ext:`), `[needs]`. #/
+    var needs_services : array<string, 0>
+    var needs_external : array<string, 0>
+    /# The C libraries its program's graph needs (spec 9.3 rule 5). #/
+    var natives : array<kqtc.pkg.launch.GraphNative, 0>
+    /# The variables its program's graph declares (spec 9.3 rule 6). #/
+    var env : array<kqtc.pkg.launch.DeclaredVar, 0>
+    /# The package as its bill of materials describes it (9.14); its name empty: no bill. #/
+    var sbom_root : kqtc.pkg.sbom.SbomPackage
+    /# The packages of its graph, as the bill describes them, in `closure`'s order. #/
+    var sbom_graph : array<kqtc.pkg.sbom.SbomPackage, 0>
+    /# The version of `koloq`, for the bill's `metadata.tools`. #/
+    var tool_version : string
+    /# The policies the build applied (spec 9.3, `[[policy]]` under the signature), sorted by name. #/
+    var policies : array<kqtc.pkg.policy.Policy>
+    /# The configuration schemas the build applied (spec 9.3 rule 4 ter, `[schemas]`), `<name> sha256:<hex>` each. #/
+    var extension_schemas : array<string>
+    /# An Actor Mesh package: its `.kqd` and its graph's files under `mesh/` (9.2 rule 6). #/
+    var mesh : bool
+
+    /# An input for `name` at `version`, built with `profile`. @param name The package. @param version Its version. @param profile The profile. #/
+    fn init(name : string, version : string, profile : string) var {
+        self.name = name
+        self.version = version
+        self.profile = profile
+        self.targets = []
+        self.package_dir = ""
+        self.target_dir = ""
+        self.toolchain = ""
+        self.toolchain_build = ""
+        self.signing_key = []
+        self.closure = []
+        self.built_with = []
+        self.dynamic = []
+        self.with_sources = false
+        self.schemas = []
+        self.needs_services = []
+        self.needs_external = []
+        self.natives = []
+        self.env = []
+        self.sbom_root = kqtc.pkg.sbom.SbomPackage("", "")
+        self.sbom_graph = []
+        self.tool_version = ""
+        self.policies = []
+        self.extension_schemas = []
+        self.mesh = false
+    }
+
+    /# The package builds a library. @returns `true` if so. #/
+    fn has_library() -> bool {
+        return self.targets.contains("nxl") or self.targets.contains("nxd")
+    }
+
+    /# The package builds a program. @returns `true` if so. #/
+    fn has_program() -> bool {
+        return self.targets.contains("nxe")
+    }
+
+    /# The entry of an Actor Mesh package's `.kqd`, `[contents].mesh`. @returns `mesh/<name>.kqd`. #/
+    fn mesh_library() -> string {
+        return "{MESH_DIR}/{self.name}.kqd"
+    }
+
+    /# The package has a security descriptor, `security.toml` at its root (9.2). @returns `true` if so. #/
+    fn has_security() -> bool {
+        return fs.is_file(kqtc.pkg.util.join(self.package_dir, SECURITY_FILE))
+    }
+}
+
+/# What `pack` wrote: the archive and its SHA-256. #/
+export class Packed {
+    /# The archive. #/
+    var path : string
+    /# Its SHA-256, 64 lowercase hex digits. #/
+    var sha256 : string
+    /# Its signer, `ed25519:<hex>`, "" when not signed. #/
+    var signer : string
+
+    /# A result. @param path The archive. @param sha256 Its SHA-256. @param signer Its signer, "". #/
+    fn init(path : string, sha256 : string, signer : string) var {
+        self.path = path
+        self.sha256 = sha256
+        self.signer = signer
+    }
+}
+
+/#
+The ABI identity of a toolchain whose binaries carry `abi` (9.4, `kqtc.abi.package_identity`):
+the version and the format revision before 1.0 (`koloq-1.0.0-beta.5+f4`).
+@param abi  The identity its binaries carry (`kqtc.driver.NXC_ABI`).
+@returns    The identity.
+#/
+export fn abi_identity(abi : string) -> string {
+    return kqtc.abi.package_identity(abi)
+}
+
+/# The ABI identity of this toolchain (9.4): the one its linker writes into a binary. @returns The identity. #/
+export fn toolchain_abi() -> string {
+    return kqtc.pkg.kqp.abi_identity(kqtc.driver.NXC_ABI)
+}
+
+/#
+The file name of a package's archive (9.6 rule 1): `<name>-<version>.kqp`, with
+`-<profile>` before `.kqp` for a profile other than `release`.
+@param name     The package.
+@param version  Its version.
+@param profile  The profile.
+@returns        The file name.
+#/
+export fn archive_name(name : string, version : string, profile : string) -> string {
+    if profile == "release" {
+        return "{name}-{version}.kqp"
+    }
+    return "{name}-{version}-{profile}.kqp"
+}
+
+// — what goes in —
+
+/# The files of `dir` (recursively), relative and sorted; none when it is not a directory. #/
+fn _files_of(dir : string) -> array<string, 0> {
+    if not fs.is_dir(dir) {
+        return []
+    }
+    return fs.walk_files(dir)
+}
+
+/# Adds `<prefix><rel>` <- `<dir>/<rel>` for every file of `dir`, but `skip`. #/
+fn _add_tree(var names : array<string, 0>, var sources : array<string, 0>, prefix : string, dir : string, skip : string) {
+    for var rel in _files_of(dir) {
+        if rel == skip {
+            continue
+        }
+        names.append(prefix + rel)
+        sources.append(kqtc.pkg.util.join(dir, rel))
+    }
+}
+
+/# Adds `name` <- `source`, which must exist. #/
+fn _add_file(var names : array<string, 0>, var sources : array<string, 0>, name : string, source : string) {
+    if not fs.is_file(source) {
+        kqtc.pkg.errors.orchestrator_error("pack: {source} is missing: the build did not make it", "")
+    }
+    names.append(name)
+    sources.append(source)
+}
+
+/#
+A path an archive may hold (9.2 rule 4): relative, `/`-separated, without a `..`
+component, a `\`, a `"` or a control character. @returns The reason it may not, `""` when it may.
+#/
+export fn path_problem(path : string) -> string {
+    if path.len() == 0 {
+        return "an empty path"
+    }
+    if path.starts_with("/") or kqtc.pkg.util.is_absolute(path) {
+        return "an absolute path: {path}"
+    }
+    for var part in path.split("/") {
+        if part == ".." or part.len() == 0 {
+            return "a path with an empty or '..' component: {path}"
+        }
+    }
+    var i : int32 = 0
+    while i < path.len() {
+        var code : int32 = cast<int32>(path.char_at(i))
+        if code < 32 or code == 127 or code == 34 or code == 92 {
+            return "a path with a quote, a backslash or a control character: {path}"
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+/#
+The entries of the archive of `input` (9.1, 9.2), without `kqp.toml`: their names and,
+in the same order, the files they are read from; sorted by name.
+@param input  What to pack.
+@param names  Filled with the entries' names.
+@param sources  Filled with their files.
+#/
+export fn collect(input : PackInput, var names : array<string, 0>, var sources : array<string, 0>) {
+    var n : array<string, 0> = []
+    var s : array<string, 0> = []
+    _add_file(n, s, kqtc.names.manifest(), kqtc.pkg.util.join(input.package_dir, kqtc.names.manifest()))
+    for var f in kqtc.pkg.util.sorted_strings(fs.list_dir(input.package_dir)) {
+        if (f.starts_with("README") or f.starts_with("LICENSE") or f.starts_with("CHANGELOG")) and fs.is_file(kqtc.pkg.util.join(input.package_dir, f)) {
+            _add_file(n, s, f, kqtc.pkg.util.join(input.package_dir, f))
+        }
+    }
+    if input.has_security() {
+        _add_file(n, s, SECURITY_FILE, kqtc.pkg.util.join(input.package_dir, SECURITY_FILE))
+    }
+    if input.mesh {
+        // Autonomous (9.2 rule 6): its .kqd links its graph; the files of every package of the
+        // graph come with it.
+        _add_file(n, s, input.mesh_library(), kqtc.pkg.util.join(input.target_dir, "{input.name}.kqd"))
+        var graph : array<string, 0> = [input.name]
+        graph.extend(input.closure)
+        for var p in graph {
+            _add_tree(n, s, "{MESH_DIR}/resources/{p}/", kqtc.pkg.util.join(kqtc.pkg.util.join(input.target_dir, "resources"), p), "")
+            _add_tree(n, s, "{MESH_DIR}/runtime/{p}/", kqtc.pkg.util.join(kqtc.pkg.util.join(input.target_dir, "runtime"), p), "runtime.toml")
+        }
+        for var m in input.schemas {
+            _add_file(n, s, "schema/{m}.json", kqtc.pkg.util.join(kqtc.pkg.util.join(input.target_dir, "schema"), m + ".json"))
+        }
+    } else if input.has_library() {
+        for var kind in ["nxl", "nxd"] {
+            if input.targets.contains(kind) {
+                _add_file(n, s, "lib/" + input.name + kqtc.names.kind_ext(kind), kqtc.pkg.util.join(input.target_dir, input.name + kqtc.names.kind_ext(kind)))
+            }
+        }
+        _add_tree(n, s, "resources/", kqtc.pkg.util.join(kqtc.pkg.util.join(input.target_dir, "resources"), input.name), "")
+        _add_tree(n, s, "runtime/", kqtc.pkg.util.join(kqtc.pkg.util.join(input.target_dir, "runtime"), input.name), "runtime.toml")
+        for var m in input.schemas {
+            _add_file(n, s, "schema/{m}.json", kqtc.pkg.util.join(kqtc.pkg.util.join(input.target_dir, "schema"), m + ".json"))
+        }
+    }
+    if input.has_program() {
+        _add_file(n, s, "bin/{input.name}.kqx", kqtc.pkg.util.join(input.target_dir, "{input.name}.kqx"))
+        for var d in input.dynamic {
+            _add_file(n, s, "bin/{d}.kqd", kqtc.pkg.util.join(input.target_dir, "{d}.kqd"))
+        }
+        var graph : array<string, 0> = [input.name]
+        graph.extend(input.closure)
+        for var p in graph {
+            _add_tree(n, s, "bin/resources/{p}/", kqtc.pkg.util.join(kqtc.pkg.util.join(input.target_dir, "resources"), p), "")
+            _add_tree(n, s, "bin/runtime/{p}/", kqtc.pkg.util.join(kqtc.pkg.util.join(input.target_dir, "runtime"), p), "")
+        }
+    }
+    if input.with_sources {
+        for var rel in kqtc.pkg.checksum.tree_files(input.package_dir) {
+            _add_file(n, s, "src/" + rel, kqtc.pkg.util.join(input.package_dir, rel))
+        }
+    }
+    for var name in n {
+        var problem : string = path_problem(name)
+        if problem.len() > 0 {
+            kqtc.pkg.errors.orchestrator_error("pack: the archive cannot hold {problem}", "")
+        }
+    }
+    for var name in kqtc.pkg.util.sorted_strings(n) {
+        if names.contains(name) {
+            kqtc.pkg.errors.orchestrator_error("pack: two files for {name}", "")
+        }
+        names.append(name)
+        sources.append(s[n.index_of(name)])
+    }
+}
+
+// — kqp.toml —
+
+/# `["a", "b"]`. #/
+fn _list(items : array<string, 0>) -> string {
+    var quoted : array<string, 0> = []
+    for var i in items {
+        quoted.append("\"" + i + "\"")
+    }
+    return "[" + quoted.join(", ") + "]"
+}
+
+/# `text` as a TOML basic string, quotes included: `\`, `"` and control characters escaped. #/
+fn _quoted(text : string) -> string {
+    var out : string = "\""
+    var i : int32 = 0
+    while i < text.len() {
+        var c : char = text[i]
+        var n : uint32 = cast<uint32>(c)
+        if c == '"' {
+            out = out + "\\\""
+        } else if c == '\\' {
+            out = out + "\\\\"
+        } else if c == '\n' {
+            out = out + "\\n"
+        } else if c == '\t' {
+            out = out + "\\t"
+        } else if n < 32 or n == 127 {
+            var hex : string = encoding.codecs.hex_encode([cast<uint8>(n)])
+            out = out + "\\u00" + hex.upper()
+        } else {
+            out = out + cast<string>(c)
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+/# `name` as a TOML key: bare when it may be, quoted otherwise. #/
+fn _toml_key(name : string) -> string {
+    var i : int32 = 0
+    while i < name.len() {
+        var c : char = name[i]
+        var bare : bool = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-'
+        if not bare {
+            return _quoted(name)
+        }
+        i = i + 1
+    }
+    if name.len() == 0 {
+        return _quoted(name)
+    }
+    return name
+}
+
+/# The hex SHA-256 of `data`. #/
+export fn sha256_hex(data : array<uint8, 0>) -> string {
+    return encoding.codecs.hex_encode(crypto.sha256(data))
+}
+
+/#
+The text of `kqp.toml` (9.3), canonical: the same content always gives the same bytes;
+each `[[file]]` is the line `[[file]]`, then `path`, then `sha256`, one key per line, as a
+shell reads it (9.3 rule 8).
+@param input     What was packed.
+@param checksum  The `kqsum2` of its sources.
+@param names     The other entries, in the archive's order.
+@param digests   Their SHA-256, in the same order.
+@returns         The text.
+#/
+export fn nxp_toml(input : PackInput, checksum : string, names : array<string, 0>, digests : array<string, 0>) -> string {
+    var programs : array<string, 0> = []
+    if input.has_program() {
+        programs.append(input.name)
+    }
+    var out : string = "format = {NXP_FORMAT}\n\n[package]\n"
+    out = out + "name = \"{input.name}\"\nversion = \"{input.version}\"\nprofile = \"{input.profile}\"\n"
+    out = out + "targets = {_list(input.targets)}\nprograms = {_list(programs)}\nchecksum = \"{checksum}\"\n\n"
+    out = out + "[toolchain]\nversion = \"{input.toolchain}\"\nbuild = \"{input.toolchain_build}\"\nabi = \"{toolchain_abi()}\"\n\n"
+    out = out + "[built-with]\npackages = {_list(input.built_with)}\n"
+    if input.needs_services.len() > 0 or input.needs_external.len() > 0 {
+        out = out + "\n[needs]\n"
+        if input.needs_services.len() > 0 {
+            out = out + "services = {_list(input.needs_services)}\n"
+        }
+        if input.needs_external.len() > 0 {
+            out = out + "external = {_list(input.needs_external)}\n"
+        }
+    }
+    if input.mesh or input.schemas.len() > 0 or input.sbom_root.name.len() > 0 or input.has_security() {
+        out = out + "\n[contents]\n"
+        if input.mesh {
+            out = out + "mesh = \"{input.mesh_library()}\"\n"
+        }
+        if input.schemas.len() > 0 {
+            var paths : array<string, 0> = []
+            for var m in input.schemas {
+                paths.append("schema/{m}.json")
+            }
+            out = out + "schema = {_list(paths)}\n"
+        }
+        if input.sbom_root.name.len() > 0 {
+            out = out + "sbom = \"{kqtc.pkg.sbom.SBOM_FILE}\"\n"
+        }
+        if input.has_security() {
+            out = out + "security = \"{SECURITY_FILE}\"\n"
+        }
+    }
+    if input.natives.len() > 0 {
+        out = out + "\n[native]\n"
+        for var n in input.natives {
+            out = out + "{_toml_key(n.name)} = {{ version = {_quoted(n.version)}, packages = {_list(n.packages)} }}\n"
+        }
+    }
+    for var v in input.env {
+        out = out + "\n[[env]]\nname = \"{v.decl.name}\"\npackage = \"{v.package}\"\ndescription = {_quoted(v.decl.description)}\n"
+        if v.decl.kind != "string" {
+            out = out + "type = \"{v.decl.kind}\"\n"
+        }
+        if v.decl.is_required {
+            out = out + "required = true\n"
+        }
+        if v.decl.is_secret {
+            out = out + "secret = true\n"
+        }
+        if v.decl.has_default {
+            out = out + "default = {_quoted(v.decl.default_value)}\n"
+        }
+    }
+    if input.extension_schemas.len() > 0 {
+        out = out + "\n[schemas]\n"
+        for var e in input.extension_schemas {
+            var parts : array<string> = e.split(" ")
+            out = out + "{parts[0]} = {_quoted(parts[1])}\n"
+        }
+    }
+    for var p in kqtc.pkg.policy.sorted(input.policies) {
+        out = out + "\n[[policy]]\nname = {_quoted(p.name)}\nsource = {_quoted(p.source)}\nchecksum = {_quoted(p.checksum)}\n"
+    }
+    var i : int32 = 0
+    while i < names.len() {
+        out = out + "\n[[file]]\npath = \"{names[i]}\"\nsha256 = \"{digests[i]}\"\n"
+        i = i + 1
+    }
+    return out
+}
+
+// — the archive —
+
+/# `value` in octal on `width` digits, then a NUL. #/
+fn _octal(value : int64, width : int32) -> array<uint8, 0> {
+    var digits : string = ""
+    var v : int64 = value
+    while v > 0 {
+        digits = "{v % 8}" + digits
+        v = v / 8
+    }
+    while digits.len() < width {
+        digits = "0" + digits
+    }
+    if digits.len() > width {
+        kqtc.pkg.errors.orchestrator_error("pack: a file too large for a tar entry", "")
+    }
+    var out : array<uint8, 0> = digits.bytes()
+    out.append(0)
+    return out
+}
+
+/# Writes `data` into `header` at `at`. #/
+fn _put(var header : array<uint8, 0>, at : int32, data : array<uint8, 0>) {
+    var i : int32 = 0
+    while i < data.len() {
+        header[at + i] = data[i]
+        i = i + 1
+    }
+}
+
+/#
+The ustar header of an entry `name` of `size` bytes and of the type `kind` (`0` a regular
+file, `x` a pax extended header): time 0, owner and group 0 without names, mode 0644. The
+name is written in UTF-8; one longer than 100 bytes is split at a `/` into the `prefix`
+(155 bytes at most) and the name.
+#/
+fn _header(name : string, size : int64, kind : uint8) -> array<uint8, 0> {
+    var header : array<uint8, 0> = []
+    var k : int32 = 0
+    while k < 512 {
+        header.append(0)
+        k = k + 1
+    }
+    var bytes : array<uint8, 0> = name.encode_utf8()
+    var prefix : array<uint8, 0> = []
+    if bytes.len() > 100 {
+        var cut : int32 = -1
+        var i : int32 = 0
+        while i < bytes.len() {
+            if bytes[i] == 47 and i <= 155 and bytes.len() - i - 1 <= 100 {
+                cut = i
+                break
+            }
+            i = i + 1
+        }
+        if cut < 0 {
+            kqtc.pkg.errors.orchestrator_error("pack: a path too long for a tar entry: {name}", "")
+        }
+        prefix = bytes.slice(0, cut)
+        bytes = bytes.slice(cut + 1, bytes.len())
+    }
+    _put(header, 0, bytes)
+    _put(header, 100, _octal(420, 7))
+    _put(header, 108, _octal(0, 7))
+    _put(header, 116, _octal(0, 7))
+    _put(header, 124, _octal(size, 11))
+    _put(header, 136, _octal(0, 11))
+    _put(header, 148, "        ".bytes())
+    header[156] = kind
+    _put(header, 257, "ustar".bytes())
+    _put(header, 263, "00".bytes())
+    _put(header, 329, _octal(0, 7))
+    _put(header, 337, _octal(0, 7))
+    _put(header, 345, prefix)
+    var sum : int64 = 0
+    for var b in header {
+        sum = sum + cast<int64>(b)
+    }
+    var chk : array<uint8, 0> = _octal(sum, 6)
+    chk.append(32)
+    _put(header, 148, chk)
+    return header
+}
+
+/#
+Appends the entry `name` holding `data`, padded to 512 bytes. A name outside ASCII is also
+written whole in a pax `path` record before it (9.2 rule 2): a ustar field holds bytes of no
+stated encoding, which a tar reads in its own code page.
+#/
+fn _entry(var out : array<uint8, 0>, name : string, data : array<uint8, 0>) {
+    var bytes : array<uint8, 0> = name.encode_utf8()
+    for var b in bytes {
+        if b >= 128 {
+            var record : array<uint8, 0> = _pax_record("path", name)
+            _block(out, _header("PaxHeader", cast<int64>(record.len()), 120), record)
+            break
+        }
+    }
+    _block(out, _header(name, cast<int64>(data.len()), 48), data)
+}
+
+/# The pax extended record `<length> <key>=<value>\n`, in UTF-8, its length counting itself. #/
+fn _pax_record(key : string, value : string) -> array<uint8, 0> {
+    var body : array<uint8, 0> = (" " + key + "=").encode_utf8()
+    body.extend(value.encode_utf8())
+    body.append(10)
+    var total : int32 = body.len() + 1
+    while total.to_string().len() + body.len() != total {
+        total = total.to_string().len() + body.len()
+    }
+    var out : array<uint8, 0> = total.to_string().bytes()
+    out.extend(body)
+    return out
+}
+
+/# Appends `header`, then `data` padded to 512 bytes. #/
+fn _block(var out : array<uint8, 0>, header : array<uint8, 0>, data : array<uint8, 0>) {
+    out.extend(header)
+    out.extend(data)
+    var rem : int32 = data.len() % 512
+    if rem > 0 {
+        var pad : int32 = 512 - rem
+        while pad > 0 {
+            out.append(0)
+            pad = pad - 1
+        }
+    }
+}
+
+/#
+The deterministic gzip of `tar`: level 9, the header's time 0 already, its system byte
+set to 255 ("unknown"), which zlib writes per platform.
+#/
+fn _gzip(tar : array<uint8, 0>) -> array<uint8, 0> {
+    var out : array<uint8, 0> = compress.gzip_compress(tar, 9)
+    out[9] = 255
+    return out
+}
+
+/#
+Packs `input` into `dest` (9.2), through a temporary file renamed into place.
+@param input  What to pack.
+@param dest   The archive to write.
+@returns      The archive and its SHA-256.
+#/
+export fn pack(input : PackInput, dest : string) -> Packed {
+    var names : array<string, 0> = []
+    var sources : array<string, 0> = []
+    collect(input, names, sources)
+    var contents : array<array<uint8, 0>, 0> = []
+    var digests : array<string, 0> = []
+    for var s in sources {
+        var data : array<uint8, 0> = io.file.read_bytes(s)
+        contents.append(data)
+        digests.append(sha256_hex(data))
+    }
+    // The bill of materials (9.14), its libraries' and programs' SHA-256 those just read.
+    if input.sbom_root.name.len() > 0 {
+        var built : array<string, 0> = []
+        var built_digests : array<string, 0> = []
+        var i : int32 = 0
+        while i < names.len() {
+            if (names[i].starts_with("lib/") or names[i].starts_with("bin/") or names[i] == input.mesh_library()) and (names[i].ends_with(kqtc.names.library_ext()) or names[i].ends_with(kqtc.names.dynamic_ext()) or names[i].ends_with(kqtc.names.program_ext())) {
+                built.append(names[i])
+                built_digests.append(digests[i])
+            }
+            i = i + 1
+        }
+        val bill : array<uint8, 0> = (kqtc.pkg.sbom.document(input.sbom_root, input.has_program(), built, built_digests, input.sbom_graph, input.toolchain, input.tool_version) + "\n").encode_utf8()
+        // At its place in the code-point order of the entries (9.2 rule 2).
+        var at : int32 = 0
+        while at < names.len() and names[at] < kqtc.pkg.sbom.SBOM_FILE {
+            at = at + 1
+        }
+        names.insert(at, kqtc.pkg.sbom.SBOM_FILE)
+        contents.insert(at, bill)
+        digests.insert(at, sha256_hex(bill))
+    }
+    var checksum : string = kqtc.pkg.checksum.checksum_tree(input.package_dir)
+    var tar : array<uint8, 0> = []
+    // kqp.toml is UTF-8 (a description may hold any character); the signature covers these bytes.
+    var toml : array<uint8, 0> = nxp_toml(input, checksum, names, digests).encode_utf8()
+    _entry(tar, NXP_TOML, toml)
+    var signer : string = ""
+    if input.signing_key.len() > 0 {
+        // The signature second, the one entry kqp.toml does not list (9.7 rule 3).
+        _entry(tar, kqtc.pkg.signing.NXP_SIG, kqtc.pkg.signing.signature_text(input.signing_key, toml).bytes())
+        signer = kqtc.pkg.signing.short(kqtc.pkg.signing.public_of(input.signing_key))
+    }
+    var i : int32 = 0
+    while i < names.len() {
+        _entry(tar, names[i], contents[i])
+        i = i + 1
+    }
+    var k : int32 = 0
+    while k < 1024 {
+        tar.append(0)
+        k = k + 1
+    }
+    var archive : array<uint8, 0> = _gzip(tar)
+    fs.mkdir_all(kqtc.pkg.util.dirname(dest))
+    fs.write_bytes_atomic(dest, archive)
+    return Packed(dest, sha256_hex(archive), signer)
+}
+
+// — reading an archive back —
+
+/# The default limit of what an archive unpacks to: 4 GiB (spec 5.7 rule 6). #/
+export const DEFAULT_MAX_UNPACKED : int64 = 4294967296
+
+/# The limit of what an archive unpacks to: `KOLOQ_MAX_UNPACKED`, else 4 GiB (spec 5.7 rule 6). #/
+export fn max_unpacked() -> int64 {
+    var text : string = kqtc.names.env("MAX_UNPACKED", "")
+    if text.len() == 0 {
+        return DEFAULT_MAX_UNPACKED
+    }
+    var n : int64 = kqtc.sizes.parse_size(text)
+    if n <= 0 {
+        kqtc.pkg.errors.cli_error("KOLOQ_MAX_UNPACKED={text}: not a size (512M, 8G)", "")
+    }
+    return n
+}
+
+/# A size for a message: `4 GiB`, `512 MiB`, else bytes. #/
+fn _size_text(n : int64) -> string {
+    if n % 1073741824 == 0 {
+        return "{n / 1073741824} GiB"
+    }
+    if n % 1048576 == 0 {
+        return "{n / 1048576} MiB"
+    }
+    return "{n} bytes"
+}
+
+/#
+The entries of an archive unpacked into a directory (spec 9.2 rule 4): their names, sizes
+and SHA-256 in its order, their files in `dir`.
+#/
+export class Archive {
+    /# The entries' names. #/
+    var names : array<string, 0>
+    /# Their SHA-256, 64 hex digits, in the same order. #/
+    var sha256s : array<string, 0>
+    /# Their sizes, in the same order. #/
+    var sizes : array<int64, 0>
+    /# Where their files are. #/
+    var dir : string
+    /# `dir` is a temporary directory of this archive's, which `remove` deletes. #/
+    var temporary : bool
+
+    /# An empty archive in `dir`. @param dir Where its files go. @param temporary Whether `remove` deletes it. #/
+    fn init(dir : string, temporary : bool) var {
+        self.names = []
+        self.sha256s = []
+        self.sizes = []
+        self.dir = dir
+        self.temporary = temporary
+    }
+
+    /# The content of `name`, read from its file. @param name The entry. @returns Its bytes. @throws If there is none. #/
+    fn content(name : string) -> array<uint8, 0> {
+        if self.names.index_of(name) < 0 {
+            kqtc.pkg.errors.orchestrator_error("not a valid .kqp: no {name}", "")
+        }
+        return io.file.read_bytes(kqtc.pkg.util.join(self.dir, name))
+    }
+
+    /# The SHA-256 of `name`, "" when there is no such entry. @param name The entry. @returns 64 hex digits. #/
+    fn sha256_of(name : string) -> string {
+        var i : int32 = self.names.index_of(name)
+        if i < 0 {
+            return ""
+        }
+        return self.sha256s[i]
+    }
+
+    /# Deletes its directory when it is a temporary one. #/
+    fn remove() {
+        if self.temporary and fs.is_dir(self.dir) {
+            fs.remove_dir(self.dir, true)
+        }
+    }
+}
+
+/#
+Unpacks the gzip-compressed tar `file` into `dest` by pieces (spec 9.2 rule 4, 5.7 rule 6):
+every entry a regular file of a valid path, none twice, each written as it is decompressed
+and its SHA-256 computed on the way; what it unpacks to at most `limit` bytes.
+@param file   The archive.
+@param what   What begins each error: `<file>: not a valid .kqp`.
+@param dest   The directory its files go to; created.
+@param limit  The most bytes it may unpack to.
+@returns      Its entries, in its order.
+@throws kqtc.pkg.errors.OrchestratorException  A damaged archive, a path or an entry refused, the limit passed.
+#/
+export fn unpack(file : string, what : string, dest : string, limit : int64) -> Archive {
+    var archive : Archive = Archive(dest, false)
+    fs.mkdir_all(dest)
+    var failure : string = ""
+    var opened : array<compress.TarStream, 0> = []
+    try {
+        opened.append(compress.TarStream.open_gzip(file, limit))
+    } catch (e : compress.CompressException) {
+        kqtc.pkg.errors.orchestrator_error("{what}: {file} cannot be read", "")
+    }
+    var tar : compress.TarStream = opened[0]
+    // The file being written: closed when the unpacking stops in it too (past the limit), or
+    // Windows keeps it, and its directory, until the process ends.
+    var writing : array<io.file.File, 0> = []
+    try {
+        while tar.next() {
+            var name : string = tar.entry().name
+            if tar.entry().is_dir {
+                kqtc.pkg.errors.orchestrator_error("{what}: {name} is not a regular file", "")
+            }
+            var problem : string = path_problem(name)
+            if problem.len() > 0 {
+                kqtc.pkg.errors.orchestrator_error("{what}: {problem}", "")
+            }
+            if archive.names.contains(name) {
+                kqtc.pkg.errors.orchestrator_error("{what}: two entries for {name}", "")
+            }
+            var target : string = kqtc.pkg.util.join(dest, name)
+            fs.mkdir_all(kqtc.pkg.util.dirname(target))
+            var out : io.file.File = io.file.open(target, enum io.file.FileMode.WRITE)
+            writing.append(out)
+            var hasher : crypto.Hasher = crypto.Hasher(enum crypto.Algorithm.SHA256)
+            var piece : array<uint8> = tar.read_bytes(65536)
+            while piece.len() > 0 {
+                _ = out.write_bytes(piece)
+                hasher.update(piece)
+                piece = tar.read_bytes(65536)
+            }
+            out.close()
+            writing.clear()
+            archive.names.append(name)
+            archive.sha256s.append(encoding.codecs.hex_encode(hasher.finish()))
+            archive.sizes.append(tar.entry().size)
+        }
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        failure = e.detail()
+    } catch (e : compress.CompressException) {
+        // compress names the file: `<file>: <what went wrong>`.
+        var why : string = e.message
+        if why.starts_with(file + ": ") {
+            why = why.substring(file.len() + 2, why.len())
+        }
+        if why.contains("decompresses to more than") {
+            failure = "{what}: unpacks to more than {_size_text(limit)} (KOLOQ_MAX_UNPACKED)"
+        } else if why.contains("truncated") {
+            failure = "{what}: the archive is cut short"
+        } else if why.contains("invalid compressed data") {
+            failure = "{what}: not a gzip-compressed archive"
+        } else if why.contains("is not a regular file") {
+            failure = "{what}: " + why.replace(" or a directory", "")
+        } else {
+            failure = "{what}: {why}"
+        }
+    }
+    for var f in writing {
+        f.close()
+    }
+    tar.close()
+    if failure.len() > 0 {
+        kqtc.pkg.errors.orchestrator_error(failure, "")
+    }
+    return archive
+}
+
+/# The text of the field of `header` at `at`, `width` bytes, up to its first NUL. #/
+fn _field(header : array<uint8, 0>, at : int32, width : int32) -> array<uint8, 0> {
+    var out : array<uint8, 0> = []
+    var i : int32 = 0
+    while i < width and header[at + i] != 0 {
+        out.append(header[at + i])
+        i = i + 1
+    }
+    return out
+}
+
+/# The octal number of the field at `at`; `what` begins the error (`<file>: not a valid .kqp`). #/
+fn _octal_field(what : string, header : array<uint8, 0>, at : int32, width : int32) -> int64 {
+    var v : int64 = 0
+    for var b in _field(header, at, width) {
+        if b == 32 {
+            continue
+        }
+        if b < 48 or b > 55 {
+            kqtc.pkg.errors.orchestrator_error("{what}: a tar header is damaged", "")
+        }
+        v = v * 8 + cast<int64>(b - 48)
+    }
+    return v
+}
+
+/#
+A deterministic gzip-compressed tar of `names` holding `contents` (9.2 rule 2): regular
+files, time 0, owner 0, mode 0644, gzip level 9. A source mirror is written so (5.4
+rule 1, `index mirror-archive`).
+@param names     The entries, in the order to write them (sorted by the caller).
+@param contents  Their bytes, in the same order.
+@returns         The archive.
+#/
+export fn tar_gz(names : array<string, 0>, contents : array<array<uint8, 0>, 0>) -> array<uint8, 0> {
+    var tar : array<uint8, 0> = []
+    var i : int32 = 0
+    while i < names.len() {
+        _entry(tar, names[i], contents[i])
+        i = i + 1
+    }
+    var k : int32 = 0
+    while k < 1024 {
+        tar.append(0)
+        k = k + 1
+    }
+    return _gzip(tar)
+}
+
+/#
+Reads the archive `file` (9.2 rule 4): unpacked by pieces into a temporary directory, every
+entry a regular file of a valid path, none twice, `kqp.toml` first. `remove` deletes it.
+@param file  The `.kqp`.
+@returns     Its entries.
+#/
+export fn read_archive(file : string) -> Archive {
+    var dir : string = fs.temp.create_dir_path("kqp-read-", "", "")
+    var archive : Archive = Archive(dir, true)
+    var failure : string = ""
+    try {
+        archive = unpack(file, "{file}: not a valid .kqp", dir, max_unpacked())
+        archive.temporary = true
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        failure = e.detail()
+    }
+    if failure.len() > 0 {
+        fs.remove_dir(dir, true)
+        kqtc.pkg.errors.orchestrator_error(failure, "")
+    }
+    if archive.names.len() == 0 or archive.names[0] != NXP_TOML {
+        archive.remove()
+        kqtc.pkg.errors.orchestrator_error("{file}: not a valid .kqp: {NXP_TOML} is not its first entry", "")
+    }
+    return archive
+}
+
+/#
+The text of the `kqp.toml` of the archive `file`: its bytes decoded as UTF-8.
+@param file  The `.kqp`, for the message.
+@param data  The bytes of its `kqp.toml`.
+@returns     The text.
+@throws kqtc.pkg.errors.OrchestratorException  When the bytes are not valid UTF-8.
+#/
+export fn toml_text(file : string, data : array<uint8, 0>) -> string {
+    if not data.is_valid_utf8() {
+        kqtc.pkg.errors.orchestrator_error("{file}: not a valid .kqp: its {NXP_TOML} is not valid UTF-8", "")
+    }
+    return data.from_utf8()
+}
+
+/# The `kqp.toml` of the archive `file`, parsed (9.2 rule 4): the archive checked, nothing kept. @param file The `.kqp`. @returns Its table. #/
+export fn read_toml(file : string) -> encoding.toml.TomlValue {
+    var archive : Archive = read_archive(file)
+    var data : array<uint8, 0> = archive.content(NXP_TOML)
+    archive.remove()
+    var t : encoding.toml.TomlValue = encoding.toml.parse(toml_text(file, data))
+    _check_keys(file, t)
+    return t
+}
+
+// — a built package in the store (9.5 rule 5) —
+
+/# A built package checked and unpacked in the store. #/
+export class Unpacked {
+    /# The unpacked archive: its `koloq.toml`, `lib/`, `resources/`, `runtime/`, `bin/`. #/
+    var dir : string
+    /# The archive's SHA-256, 64 hex digits. #/
+    var sha256 : string
+    /# Its version, its `kqp.toml`'s. #/
+    var version : semver.Version
+    /# Its signer, `ed25519:<hex>`, "" when not signed. #/
+    var signer : string
+
+    /# A result. @param dir The unpacked archive. @param sha256 Its SHA-256. @param version Its version. @param signer Its signer, "". #/
+    fn init(dir : string, sha256 : string, version : semver.Version, signer : string) var {
+        self.dir = dir
+        self.sha256 = sha256
+        self.version = version
+        self.signer = signer
+    }
+}
+
+/# `kqp.toml` of an unpacked archive, parsed. @param dir The unpacked archive. @returns Its table. #/
+export fn info(dir : string) -> encoding.toml.TomlValue {
+    return encoding.toml.parse(io.file.read_file(kqtc.pkg.util.join(dir, NXP_TOML)))
+}
+
+/# A string of `kqp.toml`, `<table>.<key>`. #/
+fn _string_of(file : string, toml : encoding.toml.TomlValue, table : string, key : string) -> string {
+    if not toml.has(table) or not toml[table].has(key) or not toml[table][key].is_string() {
+        kqtc.pkg.errors.source_error("{file}: not a valid .kqp: {NXP_TOML} has no {table}.{key}", "")
+    }
+    return toml[table][key].as_string()
+}
+
+/# The ABI identity of an unpacked archive (9.3 rule 3). @param dir The unpacked archive. @returns It. #/
+export fn abi_of(dir : string) -> string {
+    return _string_of(dir, info(dir), "toolchain", "abi")
+}
+
+/# The `[built-with]` packages of an unpacked archive. @param dir The unpacked archive. @returns `"<name> <version>"` each. #/
+export fn built_with_of(dir : string) -> array<string, 0> {
+    var t : encoding.toml.TomlValue = info(dir)
+    var out : array<string, 0> = []
+    if t.has("built-with") and t["built-with"].has("packages") {
+        var list : encoding.toml.TomlValue = t["built-with"]["packages"]
+        var i : int32 = 0
+        while i < list.len() {
+            out.append(list[i].as_string())
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/#
+The archive `urls` name (spec 5.7), written to `dest`: a file copied, or the first URL
+that gives it -- a GitHub release asset through the API with the token (9.8 rule 5), else
+downloaded as it arrives (5.7 rule 3). Its SHA-256, 64 hex digits.
+#/
+fn _fetch_into(name : string, urls : array<string, 0>, want : string, cfg : kqtc.pkg.config.Config, dest : string, profile : string, abi : string) -> string {
+    var what : string = name
+    if what.len() == 0 {
+        what = urls[0]
+    }
+    if urls.len() == 1 and kqtc.pkg.download.local_file(urls[0]).len() > 0 {
+        var file : string = kqtc.pkg.download.local_file(urls[0])
+        if not fs.is_file(file) {
+            kqtc.pkg.errors.source_error("{what}: .kqp not found: {urls[0]}", "")
+        }
+    } else {
+        for var u in urls {
+            // A GitHub release asset, through the API with the token: a private repository's
+            // too (spec 9.8 rule 5).
+            var asset : array<uint8, 0> = kqtc.pkg.github.download_asset(u)
+            if asset.len() > 0 {
+                var sum : string = sha256_hex(asset)
+                if want.len() == 0 or sum == want {
+                    fs.write_bytes_atomic(dest, asset)
+                    return sum
+                }
+            }
+        }
+    }
+    return kqtc.pkg.download.fetch_to(what, urls, want, cfg, dest, profile, abi)
+}
+
+/#
+The signer of an unpacked archive, checked (9.7 rule 4): "" when it has no `kqp.sig`.
+@param what  What it is, for the errors (`zlog 1.4.0`).
+@param dir   The unpacked archive.
+@returns     The signer, `ed25519:<hex>`.
+#/
+export fn signer_of(what : string, dir : string) -> string {
+    var sig : string = kqtc.pkg.util.join(dir, kqtc.pkg.signing.NXP_SIG)
+    if not fs.is_file(sig) {
+        return ""
+    }
+    return kqtc.pkg.signing.check(what, io.file.read_file(sig), io.file.read_bytes(kqtc.pkg.util.join(dir, NXP_TOML)))
+}
+
+/#
+The signer an archive must have (9.7 rule 4), when one is expected.
+@param what       `<name> <version>`.
+@param found      Its signer, "" when not signed.
+@param expected   The signer expected, "" for none.
+@param from_lock  `expected` is the one the lock trusts, not the manifest's or the index's.
+#/
+export fn require_signer(what : string, found : string, expected : string, from_lock : bool) {
+    if expected.len() == 0 or found == expected {
+        return
+    }
+    var name : string = what.split(" ")[0]
+    if from_lock {
+        if found.len() == 0 {
+            kqtc.pkg.errors.source_error("{what}: not signed, but koloq.lock trusts {expected} for {name}", "")
+        }
+        kqtc.pkg.errors.source_error("{what}: signed by {found}, but koloq.lock trusts {expected} for {name}: if the publisher changed their key, `koloq update {name}` trusts the new one", "")
+    }
+    if found.len() == 0 {
+        kqtc.pkg.errors.source_error("{what}: not signed, but signer {expected} is expected", "")
+    }
+    kqtc.pkg.errors.source_error("{what}: signed by {found}, but {expected} is expected", "")
+}
+
+/# The store entry of `name` whose archive's SHA-256 begins with `short`, "" for none. #/
+fn _entry_with(store : kqtc.pkg.store.Store, name : string, short : string) -> string {
+    // By content (spec 5.7 rule 4): with no name known, any package's entry of that SHA-256.
+    if name.len() == 0 {
+        if not fs.is_dir(store.nxp_dir()) {
+            return ""
+        }
+        for var n in kqtc.pkg.util.sorted_strings(fs.list_dir(store.nxp_dir())) {
+            if fs.is_dir(kqtc.pkg.util.join(store.nxp_dir(), n)) {
+                var found : string = _entry_with(store, n, short)
+                if found.len() > 0 {
+                    return found
+                }
+            }
+        }
+        return ""
+    }
+    var dir : string = kqtc.pkg.util.join(store.nxp_dir(), name)
+    if not fs.is_dir(dir) {
+        return ""
+    }
+    for var e in kqtc.pkg.util.sorted_strings(fs.list_dir(dir)) {
+        var full : string = kqtc.pkg.util.join(dir, e)
+        if e.ends_with("-" + short) and fs.is_dir(full) and fs.is_file(kqtc.pkg.util.join(full, NXP_TOML)) {
+            return full
+        }
+    }
+    return ""
+}
+
+/# The keys of `table`, at `where` in `kqp.toml`, are among `allowed`, or `file` is not a valid `.kqp`. #/
+fn _check_table_keys(file : string, table : encoding.toml.TomlValue, where : string, allowed : array<string>) {
+    if not table.is_table() {
+        kqtc.pkg.errors.source_error("{file}: not a valid .kqp: {where} in {NXP_TOML} is not a table", "")
+    }
+    for var k in table.keys() {
+        if not allowed.contains(k) {
+            kqtc.pkg.errors.source_error("{file}: not a valid .kqp: unknown key '{k}' in {where} of {NXP_TOML}", "")
+        }
+    }
+}
+
+/# Each table of the array `key` of `t`, if there is one, has only the keys `allowed`. #/
+fn _check_array_keys(file : string, t : encoding.toml.TomlValue, key : string, allowed : array<string>) {
+    if not t.has(key) {
+        return
+    }
+    var list : encoding.toml.TomlValue = t[key]
+    var i : int32 = 0
+    while i < list.len() {
+        _check_table_keys(file, list[i], "[[{key}]]", allowed)
+        i = i + 1
+    }
+}
+
+/#
+The keys of `kqp.toml` are those of its format (9.3 rule 9): another one makes `file` an
+invalid `.kqp` -- what this reader does not know, it must not ignore.
+#/
+fn _check_keys(file : string, t : encoding.toml.TomlValue) {
+    _check_table_keys(file, t, "the top level", ["format", "package", "toolchain", "built-with", "contents", "needs", "native", "env", "file", "policy", "schemas"])
+    if t.has("needs") {
+        _check_table_keys(file, t["needs"], "[needs]", ["services", "external"])
+    }
+    if t.has("contents") {
+        _check_table_keys(file, t["contents"], "[contents]", ["mesh", "schema", "sbom", "security"])
+    }
+    if t.has("package") {
+        _check_table_keys(file, t["package"], "[package]", ["name", "version", "profile", "targets", "programs", "checksum"])
+    }
+    if t.has("toolchain") {
+        _check_table_keys(file, t["toolchain"], "[toolchain]", ["version", "build", "abi"])
+    }
+    if t.has("built-with") {
+        _check_table_keys(file, t["built-with"], "[built-with]", ["packages"])
+    }
+    if t.has("native") {
+        var native : encoding.toml.TomlValue = t["native"]
+        if not native.is_table() {
+            kqtc.pkg.errors.source_error("{file}: not a valid .kqp: [native] in {NXP_TOML} is not a table", "")
+        }
+        for var lib in native.keys() {
+            _check_table_keys(file, native[lib], "[native].{lib}", ["version", "packages"])
+        }
+    }
+    _check_array_keys(file, t, "env", ["name", "package", "description", "type", "required", "secret", "default"])
+    _check_array_keys(file, t, "file", ["path", "sha256"])
+}
+
+/#
+Checks the archive `file` (9.2 rule 4): its entries, each against `kqp.toml`'s SHA-256, and
+the package it names.
+@returns  The archive read, and its `kqp.toml` in `toml`.
+#/
+fn _checked(name : string, file : string, var toml : array<encoding.toml.TomlValue, 0>, dest : string) -> Archive {
+    // Unpacked by pieces into `dest` (5.7 rule 6), then checked against its kqp.toml.
+    var archive : Archive = unpack(file, "{file}: not a valid .kqp", dest, max_unpacked())
+    if archive.names.len() == 0 or archive.names[0] != NXP_TOML {
+        kqtc.pkg.errors.orchestrator_error("{file}: not a valid .kqp: {NXP_TOML} is not its first entry", "")
+    }
+    var t : encoding.toml.TomlValue = encoding.toml.parse(toml_text(file, archive.content(NXP_TOML)))
+    if not t.has("format") or t["format"].as_int() != cast<int64>(NXP_FORMAT) {
+        kqtc.pkg.errors.source_error("{file}: not a valid .kqp: format {NXP_FORMAT} expected", "")
+    }
+    _check_keys(file, t)
+    var listed : array<string, 0> = []
+    if t.has("file") {
+        var files : encoding.toml.TomlValue = t["file"]
+        var i : int32 = 0
+        while i < files.len() {
+            var path : string = files[i]["path"].as_string()
+            var i_entry : int32 = archive.names.index_of(path)
+            if i_entry < 0 {
+                kqtc.pkg.errors.source_error("{file}: not a valid .kqp: {path} is listed but missing", "")
+            }
+            if archive.sha256s[i_entry] != files[i]["sha256"].as_string() {
+                kqtc.pkg.errors.source_error("{file}: not a valid .kqp: {path} does not have the SHA-256 {NXP_TOML} gives", "")
+            }
+            listed.append(path)
+            i = i + 1
+        }
+    }
+    for var n in archive.names {
+        if n != NXP_TOML and n != kqtc.pkg.signing.NXP_SIG and not listed.contains(n) {
+            kqtc.pkg.errors.source_error("{file}: not a valid .kqp: {n} is not listed in {NXP_TOML}", "")
+        }
+    }
+    var packaged : string = _string_of(file, t, "package", "name")
+    // What `[contents]` names is an entry of the archive (9.3 rule 4 bis).
+    if t.has("contents") {
+        for var key in ["mesh", "sbom", "security"] {
+            if t["contents"].has(key) {
+                val entry : string = t["contents"][key].as_string()
+                if not listed.contains(entry) {
+                    kqtc.pkg.errors.source_error("{file}: not a valid .kqp: [contents].{key} names {entry}, which it does not hold", "")
+                }
+            }
+        }
+        if t["contents"].has("mesh") and t["contents"]["mesh"].as_string() != "{MESH_DIR}/{packaged}.kqd" {
+            kqtc.pkg.errors.source_error("{file}: not a valid .kqp: [contents].mesh is {MESH_DIR}/{packaged}.kqd", "")
+        }
+    }
+    if name.len() > 0 and packaged != name {
+        kqtc.pkg.errors.source_error("dependency declared as '{name}' but its .kqp is the package '{packaged}' ({file})", "")
+    }
+    toml.append(t)
+    return archive
+}
+
+/#
+Fetches the built package `location` names for the dependency `name`, checks it and
+unpacks it into the store (9.5 rule 5): the archive in `kqp/<name>/<version>-<h>.kqp`,
+its content in `kqp/<name>/<version>-<h>/`, both immutable; an entry already there is
+used without fetching anything.
+@param store     The store.
+@param name      The dependency.
+@param location  An `https://`, `ssh://` or `oci://` URL, an `oci-layout:` address, or an absolute file.
+@param expected  `sha256:<hex>`, "" for none (a local file without a checksum).
+@param offline   No network: a URL needs its store entry.
+@param locked    `expected` is the lock's, not the manifest's.
+@param profile   The build an `oci://` or `oci-layout:` version index gives, without `expected` (5.11 rule 4).
+@param abi       The ABI identity of that build, "" for this toolchain's (`kqapp`: the runtime's).
+@returns         The unpacked archive.
+#/
+export fn fetch(store : kqtc.pkg.store.Store, name : string, location : string, expected : string, offline : bool, locked : bool = false, profile : string = "release", abi : string = "") -> Unpacked {
+    return fetch_urls(store, name, [location], expected, offline, locked, profile, abi)
+}
+
+/#
+As `fetch`, from the first of `urls` that gives the archive (spec 5.7 rule 7): an index's
+original, then its mirrors.
+#/
+export fn fetch_urls(store : kqtc.pkg.store.Store, name : string, urls : array<string, 0>, expected : string, offline : bool, locked : bool = false, profile : string = "release", abi : string = "") -> Unpacked {
+    var location : string = urls[0]
+    var want : string = ""
+    if expected.len() > 0 {
+        if not expected.starts_with("sha256:") or expected.len() != 71 {
+            kqtc.pkg.errors.source_error("{name}: a .kqp checksum is sha256:<64 hex digits>, got '{expected}'", "")
+        }
+        want = expected.substring(7, expected.len())
+        var existing : string = _entry_with(store, name, want.substring(0, 16))
+        if existing.len() > 0 and fs.is_file(existing + kqtc.names.package_ext()) and sha256_hex(io.file.read_bytes(existing + kqtc.names.package_ext())) == want {
+            var have : string = _string_of(existing, info(existing), "package", "version")
+            return Unpacked(existing, want, semver.parse(have), signer_of("{name} {have}", existing))
+        }
+    }
+    if offline and location.contains("://") and not location.starts_with("file://") {
+        kqtc.pkg.errors.source_error("{name}: --offline, and its .kqp is not in the store: {location}", "")
+    }
+    fs.mkdir_all(store.tmp_dir())
+    var work : string = fs.temp.create_dir_path(".kqp-", "", store.tmp_dir())
+    var file : string = kqtc.pkg.util.join(work, "archive.kqp")
+    var got : string = ""
+    var failure : string = ""
+    try {
+        got = _fetch_into(name, urls, want, kqtc.pkg.config.load(store.home()), file, profile, abi)
+    } catch (e : kqtc.pkg.errors.SourceException) {
+        failure = e.detail()
+    }
+    if failure.len() > 0 {
+        fs.remove_dir(work, true)
+        kqtc.pkg.errors.source_error(failure, "")
+    }
+    if want.len() > 0 and got != want {
+        fs.remove_dir(work, true)
+        var hint : string = ""
+        if locked and not location.contains("://") {
+            hint = "\nhint: the archive changed since it was locked: `koloq update {name}` takes the new one"
+        }
+        kqtc.pkg.errors.store_error("{name}: checksum mismatch: expected sha256:{want}, downloaded sha256:{got} ({location}){hint}", "")
+    }
+    var tomls : array<encoding.toml.TomlValue, 0> = []
+    var staged : string = kqtc.pkg.util.join(work, "content")
+    try {
+        _ = _checked(name, file, tomls, staged)
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        fs.remove_dir(work, true)
+        // The message names the archive as it was given, not its copy in `work`.
+        e.describe(e.detail().replace(file, location), e.path())
+        throw e
+    }
+    var version : semver.Version = semver.parse(_string_of(file, tomls[0], "package", "version"))
+    var named : string = _string_of(file, tomls[0], "package", "name")
+    var dest : string = store.nxp_entry(named, version, got)
+    if not fs.is_dir(dest) {
+        fs.mkdir_all(kqtc.pkg.util.dirname(dest))
+        if not fs.is_file(dest + kqtc.names.package_ext()) {
+            fs.rename(file, dest + kqtc.names.package_ext())
+        }
+        // Two processes may unpack the same entry at once: the second rename loses, and
+        // the entry, keyed by content, is the same (5.2 rule 3).
+        try {
+            fs.rename(staged, dest)
+        } catch (e : fs.FsException) {
+            if not fs.is_dir(dest) {
+                throw e
+            }
+        }
+    }
+    fs.remove_dir(work, true)
+    return Unpacked(dest, got, version, signer_of("{named} {version.to_string()}", dest))
+}
+
+/# A list of strings of `kqp.toml`, `<table>.<key>`; empty when absent. #/
+fn _strings_of(toml : encoding.toml.TomlValue, table : string, key : string) -> array<string, 0> {
+    var out : array<string, 0> = []
+    if toml.has(table) and toml[table].has(key) {
+        var list : encoding.toml.TomlValue = toml[table][key]
+        var i : int32 = 0
+        while i < list.len() {
+            out.append(list[i].as_string())
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/# The name of an unpacked archive. @param dir The unpacked archive. @returns It. #/
+export fn name_of(dir : string) -> string {
+    return _string_of(dir, info(dir), "package", "name")
+}
+
+/# An unpacked archive is an Actor Mesh package's (9.2 rule 6). @param dir The unpacked archive. @returns `true` if so. #/
+export fn is_mesh(dir : string) -> bool {
+    val t : encoding.toml.TomlValue = info(dir)
+    return t.has("contents") and t["contents"].has("mesh")
+}
+
+/# The programs of an unpacked archive's `bin/` (9.3 rule 2). @param dir The unpacked archive. @returns Their names, sorted. #/
+export fn programs_of(dir : string) -> array<string, 0> {
+    return _strings_of(info(dir), "package", "programs")
+}
+
+/# The variables an unpacked archive declares, `[[env]]` (9.3 rule 6). @param dir The unpacked archive. @returns Them. #/
+export fn env_of(dir : string) -> array<kqtc.pkg.launch.DeclaredVar, 0> {
+    var t : encoding.toml.TomlValue = info(dir)
+    var out : array<kqtc.pkg.launch.DeclaredVar, 0> = []
+    if t.has("env") {
+        var list : encoding.toml.TomlValue = t["env"]
+        var i : int32 = 0
+        while i < list.len() {
+            var e : encoding.toml.TomlValue = list[i]
+            var d : kqtc.pkg.manifest.EnvDeclaration = kqtc.pkg.manifest.EnvDeclaration(e["name"].as_string())
+            d.description = e["description"].as_string()
+            if e.has("type") {
+                d.kind = e["type"].as_string()
+            }
+            d.is_required = e.has("required") and e["required"].as_bool()
+            d.is_secret = e.has("secret") and e["secret"].as_bool()
+            if e.has("default") {
+                d.default_value = e["default"].as_string()
+                d.has_default = true
+            }
+            out.append(kqtc.pkg.launch.DeclaredVar(e["package"].as_string(), d))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/# The C libraries an unpacked archive's programs need, `[native]` (9.3 rule 5). @param dir The unpacked archive. @returns Them, sorted. #/
+export fn natives_of(dir : string) -> array<kqtc.pkg.launch.GraphNative, 0> {
+    var t : encoding.toml.TomlValue = info(dir)
+    var out : array<kqtc.pkg.launch.GraphNative, 0> = []
+    if t.has("native") {
+        var table : encoding.toml.TomlValue = t["native"]
+        for var name in kqtc.pkg.util.sorted_strings(table.keys()) {
+            var g : kqtc.pkg.launch.GraphNative = kqtc.pkg.launch.GraphNative(name)
+            g.version = table[name]["version"].as_string()
+            var list : encoding.toml.TomlValue = table[name]["packages"]
+            var i : int32 = 0
+            while i < list.len() {
+                g.packages.append(list[i].as_string())
+                i = i + 1
+            }
+            out.append(g)
+        }
+    }
+    return out
+}

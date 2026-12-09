@@ -1,0 +1,923 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+API fingerprints (L8, `koloq` specification 9.9): what a unit took of a
+library it was compiled against, and the SHA-256 that names it.
+
+A declaration is named by its module path and its name (`module.sub.Name`);
+the records that carry it -- its overloads, or the generic snippets that
+declare it -- are encoded canonically: their tags, names, modifiers, types
+(a declaration of the same metadata by its qualified name, never by its local
+id), values, items and members, and a generic's source. Ids, native numbers,
+external keys and source positions are left out: they move when a library
+adds a declaration, which changes no API.
+
+The compiler records, for each library a unit imports, the declarations it
+used, each with the first 16 hexadecimal digits of its own fingerprint, and
+the fingerprint of them all (`api_data`); whoever links the unit with
+the library recomputes them over the library at hand (`api_change`).
+The same functions serve both sides.
+
+@since 1.0
+#/
+module kqtc.format.metadata
+
+import crypto
+import encoding.codecs
+import text
+
+/# The fingerprints of the declarations of an index already computed (`declaration_fingerprint`), by qualified name. #/
+export class FingerprintMemo {
+    var known : map<string, string>
+
+    fn init() var {
+        self.known = {}
+    }
+
+    fn put(qualified : string, fingerprint : string) var {
+        self.known[qualified] = fingerprint
+    }
+}
+
+/# The declarations of a metadata section, by qualified name: their records, and the sources of the generics of that name. #/
+export class ApiIndex {
+    var records : map<string, array<int32>>
+    var generics : map<string, array<string>>
+    /# The qualified name of each declaration id of the section (`rec_ids`), for its local types, members of a class included. #/
+    var by_id : map<int32, string>
+    /# The record of each inline struct or enum (`typedef P struct { ... }`, named `struct#<typedef>`): no declaration, its content counts where it is named. #/
+    var inline : map<int32, int32>
+    /# A declaration's fingerprint is computed once: the units of a module name the same declarations of a library. #/
+    var memo : FingerprintMemo
+    /#
+    The members of the API, each an entry of its own (`members`): a method, a constructor or
+    an operator of a class by its signature key (`geo.Shape.area_s…`), a field by its name
+    (`geo.Shape.name`), an overload of a function of a module by its key (`geo.area_s…`), a
+    value of an enum by its name (`geo.Color.RED`). The record of each (`members`), its item for
+    an enum's value (`member_items`, -1 otherwise), its kind (`member_kinds`); and the entry of
+    each record (`entry_of`) and of each value of an enum record (`value_entries`), which an
+    importer looks up.
+    #/
+    var members : map<string, int32>
+    var member_items : map<string, int32>
+    var member_kinds : map<string, string>
+    var entry_of : map<int32, string>
+    var value_entries : map<int32, array<string>>
+
+    fn init() var {
+        self.records = {}
+        self.generics = {}
+        self.by_id = {}
+        self.inline = {}
+        self.memo = FingerprintMemo()
+        self.members = {}
+        self.member_items = {}
+        self.member_kinds = {}
+        self.entry_of = {}
+        self.value_entries = {}
+    }
+
+    /# Note the member `entry`, of the record `r` (its item `item` for an enum's value, else -1), of the kind `kind`. #/
+    fn add_member(entry : string, r : int32, item : int32, kind : string) var {
+        self.members[entry] = r
+        self.member_items[entry] = item
+        self.member_kinds[entry] = kind
+        if item < 0 {
+            self.entry_of[r] = entry
+        }
+    }
+}
+
+/# The index of the metadata `md`: each block's records, under the modules its `module` records open. #/
+export fn api_index(md : Metadata) -> ApiIndex {
+    var index : ApiIndex = ApiIndex()
+    var at : int32 = 0
+    var block : int32 = 0
+    while block < md.block_ends.len() {
+        var path : array<string> = []
+        while at < md.block_ends[block] {
+            var r : int32 = md.roots[at]
+            at = at + 1
+            var tag : uint16 = md.rec_tags[r]
+            if tag == TAG_MODULE {
+                path.append(md.rec_names[r])
+                continue
+            }
+            if tag == TAG_GENERIC {
+                var k : int32 = 0
+                while k < md.rec_item_counts[r] {
+                    var source : string = md.snippet_sources[md.item(r, k)]
+                    var declared : string = kqtc.format.metadata.snippet_name(source)
+                    if declared.len() > 0 {
+                        var key : string = kqtc.format.metadata._qualified(path, declared)
+                        if not index.generics.contains(key) {
+                            index.generics[key] = []
+                        }
+                        index.generics[key].append(source)
+                    }
+                    k = k + 1
+                }
+                continue
+            }
+            if not kqtc.format.metadata._declaration_tag(tag) or md.rec_names[r].len() == 0 {
+                continue
+            }
+            if kqtc.format.metadata._inline_name(md.rec_names[r]) {
+                if md.rec_ids[r] != 0 {
+                    index.inline[cast<int32>(md.rec_ids[r])] = r
+                }
+                continue
+            }
+            var qualified : string = kqtc.format.metadata._qualified(path, md.rec_names[r])
+            if not index.records.contains(qualified) {
+                index.records[qualified] = []
+            }
+            index.records[qualified].append(r)
+            kqtc.format.metadata._note_ids(md, index, r, qualified)
+        }
+        block = block + 1
+    }
+    kqtc.format.metadata._index_members(md, index)
+    return index
+}
+
+/#
+The members of the declarations of `index` (`ApiIndex.members`), named once every
+declaration is known: a signature key names the types of the parameters by their
+declarations' qualified names.
+#/
+fn _index_members(md : Metadata, var index : ApiIndex) {
+    var names : array<string> = index.records.keys()
+    names.sort()
+    for var qualified in names {
+        for var r in index.records[qualified] {
+            var tag : uint16 = md.rec_tags[r]
+            if tag == TAG_FUNCTION or tag == TAG_OPERATOR {
+                index.add_member(qualified + "_" + kqtc.format.metadata._signature_key(md, index, r), r, -1, "function")
+            } else if tag == TAG_ENUM {
+                var entries : array<string> = []
+                var k : int32 = 0
+                while k < md.rec_item_counts[r] {
+                    var entry : string = qualified + "." + md.item_names[md.item(r, k)]
+                    index.add_member(entry, r, k, "enum value")
+                    entries.append(entry)
+                    k = k + 1
+                }
+                index.value_entries[r] = entries
+            } else if tag == TAG_CLASS {
+                var i : int32 = 0
+                while i < md.rec_member_counts[r] {
+                    var m : int32 = md.member(r, i)
+                    var mtag : uint16 = md.rec_tags[m]
+                    if mtag == TAG_FUNCTION or mtag == TAG_CONSTRUCTOR or mtag == TAG_OPERATOR {
+                        var name : string = mtag == TAG_CONSTRUCTOR ? "init" : md.rec_names[m]
+                        var kind : string = mtag == TAG_CONSTRUCTOR ? "constructor" : (mtag == TAG_OPERATOR ? "operator" : "method")
+                        index.add_member(qualified + "." + name + "_" + kqtc.format.metadata._signature_key(md, index, m), m, -1, kind)
+                    } else if mtag == TAG_VAR or mtag == TAG_CONST {
+                        index.add_member(qualified + "." + md.rec_names[m], m, -1, "field")
+                    }
+                    i = i + 1
+                }
+            }
+        }
+    }
+}
+
+/#
+The signature key of the function, constructor or operator record `r`: `s` and the first ten
+hexadecimal digits of the SHA-256 of its parameters' types and its result's, as the API
+names them -- the same text in the library and in the unit that imports it.
+#/
+fn _signature_key(md : Metadata, index : ApiIndex, r : int32) -> string {
+    var parts : array<string> = []
+    var k : int32 = 0
+    while k < md.rec_item_counts[r] {
+        parts.append(kqtc.format.metadata._type_text(md, index, md.item_types[md.item(r, k)], []))
+        k = k + 1
+    }
+    var text : string = parts.join("|") + "->" + kqtc.format.metadata._type_text(md, index, md.rec_types[r], [])
+    return "s" + encoding.codecs.hex_encode(crypto.sha256(text.encode_utf8())).substring(0, 10)
+}
+
+/# Whether `name` is the one an inline struct or enum gets from its typedef: it is no declaration of the API. #/
+export fn inline_name(name : string) -> bool {
+    return kqtc.format.metadata._inline_name(name)
+}
+
+fn _inline_name(name : string) -> bool {
+    return name.find("#") >= 0
+}
+
+/# The ids of the record `r`, named `qualified`, and of the types its class declares. #/
+fn _note_ids(md : Metadata, var index : ApiIndex, r : int32, qualified : string) {
+    if md.rec_ids[r] != 0 {
+        index.by_id[cast<int32>(md.rec_ids[r])] = qualified
+    }
+    var i : int32 = 0
+    while i < md.rec_member_counts[r] {
+        var member : int32 = md.member(r, i)
+        i = i + 1
+        if md.rec_ids[member] == 0 or md.rec_tags[member] == TAG_FUNCTION or md.rec_tags[member] == TAG_CONSTRUCTOR or md.rec_tags[member] == TAG_OPERATOR {
+            continue
+        }
+        if kqtc.format.metadata._inline_name(md.rec_names[member]) {
+            index.inline[cast<int32>(md.rec_ids[member])] = member
+        } else {
+            kqtc.format.metadata._note_ids(md, index, member, qualified + "." + md.rec_names[member])
+        }
+    }
+}
+
+/#
+The name a generic snippet declares: the identifier after its keyword (`fn`,
+`class`, `interface`, `struct`, `typedef`, `enum`); for an extension, `extension<` the type
+it extends `>` (`extension<a : A isfrom array<T>>` declares `extension<array<T>>`); empty for
+what it does not recognize.
+#/
+export fn snippet_name(source : string) -> string {
+    var words : array<string> = kqtc.format.metadata._leading_words(source, 4)
+    var i : int32 = 0
+    while i < words.len() {
+        var w : string = words[i]
+        if w == "export" or w == "actor" or w == "static" {
+            i = i + 1
+            continue
+        }
+        if (w == "fn" or w == "class" or w == "interface" or w == "struct" or w == "typedef" or w == "enum") and i + 1 < words.len() {
+            return words[i + 1]
+        }
+        if w == "extension" {
+            return kqtc.format.metadata._extension_type_name(source)
+        }
+        return ""
+    }
+    return ""
+}
+
+/#
+The name an extension's snippet declares in the API: `extension<` the type it extends `>`,
+as its head writes it after `is` or `isfrom` (`extension<a : A isfrom array<T>>` declares
+`extension<array<T>>`, `extension<m : M isfrom Model>` declares `extension<Model>`), blanks
+reduced to one; empty when there is none.
+#/
+fn _extension_type_name(source : string) -> string {
+    var head : int32 = source.find("extension<")
+    if head < 0 {
+        return ""
+    }
+    var colon : int32 = source.find(":", head)
+    if colon < 0 {
+        return ""
+    }
+    // after the receiver's type parameter, `is` or `isfrom`
+    var i : int32 = colon + 1
+    while i < source.len() and source.char_at(i) == ' ' {
+        i = i + 1
+    }
+    while i < source.len() and kqtc.format.metadata._word_char(source.char_at(i)) {
+        i = i + 1
+    }
+    while i < source.len() and source.char_at(i) == ' ' {
+        i = i + 1
+    }
+    var start : int32 = i
+    while i < source.len() and kqtc.format.metadata._word_char(source.char_at(i)) {
+        i = i + 1
+    }
+    var word : string = source.substring(start, i)
+    if word != "is" and word != "isfrom" {
+        return ""
+    }
+    // the type, up to the `>` that closes the head
+    var depth : int32 = 1
+    var out : string = ""
+    var blank : bool = false
+    while i < source.len() {
+        var c : char = source.char_at(i)
+        if c == '<' {
+            depth = depth + 1
+        } else if c == '>' {
+            depth = depth - 1
+            if depth == 0 {
+                break
+            }
+        }
+        if c == ' ' or c == '\n' or c == '\t' {
+            blank = true
+        } else {
+            if blank and out.len() > 0 {
+                out = out + " "
+            }
+            blank = false
+            out = out + "{c}"
+        }
+        i = i + 1
+    }
+    if depth != 0 or out.len() == 0 {
+        return ""
+    }
+    return "extension<" + out + ">"
+}
+
+/# The fingerprint of the declaration `qualified` of the library indexed by `index` (its records, or its generic sources), in hexadecimal; empty when the library has no such declaration. It is kept in the memo of `index`. #/
+export fn declaration_fingerprint(md : Metadata, var index : ApiIndex, qualified : string) -> string {
+    if qualified in index.memo.known {
+        return index.memo.known[qualified]
+    }
+    var fingerprint : string = ""
+    var text : string = kqtc.format.metadata._declaration_text(md, index, qualified)
+    if text.len() > 0 {
+        fingerprint = encoding.codecs.hex_encode(crypto.sha256(text.encode_utf8()))
+    }
+    var memo : FingerprintMemo = index.memo
+    memo.put(qualified, fingerprint)
+    return fingerprint
+}
+
+/# The items of an `api_data` record for the declarations `names` (sorted, each once): `qualified#` and the first 16 digits of its fingerprint. #/
+export fn api_items(md : Metadata, var index : ApiIndex, names : array<string>) -> array<string> {
+    var items : array<string> = []
+    for var qualified in names {
+        var own : string = kqtc.format.metadata.declaration_fingerprint(md, index, qualified)
+        if own.len() == 0 {
+            continue
+        }
+        items.append(qualified + "#" + own.substring(0, 16))
+    }
+    return items
+}
+
+/# The fingerprint of an API: the SHA-256 of its items, one per line, in hexadecimal. #/
+export fn api_fingerprint(items : array<string>) -> string {
+    return encoding.codecs.hex_encode(crypto.sha256(items.join("\n").encode_utf8()))
+}
+
+/#
+What changed in the library indexed by `index` against the API recorded
+as `items` and `fingerprint`: empty when it is the same; otherwise the kind and
+name of the first declaration that differs (`struct core.Record changed`, `fn core.f
+is gone`) -- or, when a member of it differs too, that member (`field
+core.Box.v changed`), which says why, as the virtual machine names it.
+#/
+export fn api_change(md : Metadata, var index : ApiIndex, items : array<string>, fingerprint : string) -> string {
+    var names : array<string> = []
+    for var item in items {
+        var hash_at : int32 = item.find("#")
+        if hash_at < 0 {
+            names.append(item)
+        } else {
+            names.append(item.substring(0, hash_at))
+        }
+    }
+    var now : array<string> = kqtc.format.metadata.api_items(md, index, names)
+    if now.len() == items.len() and kqtc.format.metadata.api_fingerprint(now) == fingerprint {
+        return ""
+    }
+    var first : string = ""
+    var said : string = ""
+    for var item in items {
+        var hash_at : int32 = item.find("#")
+        if hash_at < 0 {
+            continue
+        }
+        var qualified : string = item.substring(0, hash_at)
+        var own : string = kqtc.format.metadata.declaration_fingerprint(md, index, qualified)
+        var text : string = ""
+        if own.len() == 0 {
+            text = kqtc.format.metadata._shown(qualified) + " is gone"
+        } else if own.substring(0, 16) != item.substring(hash_at + 1, item.len()) {
+            text = kqtc.format.metadata._kind_of(md, index, qualified) + " " + kqtc.format.metadata._shown(qualified) + " changed"
+        }
+        if text.len() == 0 {
+            continue
+        }
+        if first.len() == 0 {
+            first = qualified
+            said = text
+        } else if qualified.starts_with(first + ".") {
+            // a member of the declaration first found: it says why the declaration changed
+            return text
+        }
+    }
+    if said.len() > 0 {
+        return said
+    }
+    return "the API changed"
+}
+
+/# The entry `qualified` as a message names it: a member without its signature key (`geo.Shape.area`). #/
+fn _shown(qualified : string) -> string {
+    var at : int32 = qualified.len() - 12
+    if at > 0 and qualified.substring(at, at + 2) == "_s" {
+        return qualified.substring(0, at)
+    }
+    return qualified
+}
+
+/#
+The `api_index_data` record of a library (`doc/format/kqo.md`): every
+declaration it offers, sorted, each as an `api_data` item, with its kind.
+#/
+export fn api_index_record(md : Metadata) -> Metadata {
+    var index : ApiIndex = kqtc.format.metadata.api_index(md)
+    var names : array<string> = index.records.keys()
+    for var generic in index.generics.keys() {
+        if not index.records.contains(generic) {
+            names.append(generic)
+        }
+    }
+    // each member an entry of its own, with its kind (`method`, `field`, `enum value`...)
+    names.extend(index.members.keys())
+    names.sort()
+    var out : Metadata = Metadata()
+    var r : int32 = out.add_record(TAG_API_INDEX)
+    var kinds : array<string> = []
+    for var qualified in names {
+        var own : string = kqtc.format.metadata.declaration_fingerprint(md, index, qualified)
+        if own.len() == 0 {
+            continue
+        }
+        out.add_item(r, qualified + "#" + own.substring(0, 16), -1, -1)
+        kinds.append(kqtc.format.metadata._kind_of(md, index, qualified))
+    }
+    out.rec_keys[r] = kinds.join(",")
+    out.roots.append(r)
+    out.block_ends.append(1)
+    return out
+}
+
+/# The canonical text of the declaration `qualified`; empty when there is none. #/
+fn _declaration_text(md : Metadata, index : ApiIndex, qualified : string) -> string {
+    if qualified in index.members {
+        var mr : int32 = index.members[qualified]
+        var item : int32 = index.member_items[qualified]
+        if item >= 0 {
+            var k : int32 = md.item(mr, item)
+            return qualified + "\nenum value " + md.item_names[k] + " {md.item_values[k]}"
+        }
+        return qualified + "\n" + kqtc.format.metadata._record_text(md, index, mr, [])
+    }
+    var parts : array<string> = []
+    if qualified in index.records {
+        for var r in index.records[qualified] {
+            var inside : array<int32> = []
+            if md.rec_tags[r] == TAG_CLASS {
+                parts.append(kqtc.format.metadata._class_shape_text(md, index, r, inside))
+            } else if md.rec_tags[r] == TAG_ENUM {
+                // its values are members of their own: one added refuses nothing
+                parts.append(kqtc.format.metadata._header_text(md, index, r, inside))
+            } else {
+                parts.append(kqtc.format.metadata._record_text(md, index, r, inside))
+            }
+        }
+    }
+    if qualified in index.generics {
+        for var source in index.generics[qualified] {
+            parts.append("generic " + source)
+        }
+    }
+    if parts.len() == 0 {
+        return ""
+    }
+    return qualified + "\n" + parts.join("\n")
+}
+
+/# The kind of the declaration `qualified`, for a message: `struct`, `enum`, `class`, `fn`... #/
+export fn declaration_kind(md : Metadata, index : ApiIndex, qualified : string) -> string {
+    return kqtc.format.metadata._kind_of(md, index, qualified)
+}
+
+fn _kind_of(md : Metadata, index : ApiIndex, qualified : string) -> string {
+    if qualified in index.member_kinds {
+        return index.member_kinds[qualified]
+    }
+    if not index.records.contains(qualified) or index.records[qualified].len() == 0 {
+        if qualified in index.generics and index.generics[qualified].len() > 0 {
+            return kqtc.format.metadata._generic_kind(index.generics[qualified][0])
+        }
+        return "generic"
+    }
+    var tag : uint16 = md.rec_tags[index.records[qualified][0]]
+    if tag == TAG_STRUCT {
+        return "struct"
+    }
+    if tag == TAG_ENUM {
+        return "enum"
+    }
+    if tag == TAG_CLASS {
+        var record : int32 = index.records[qualified][0]
+        if md.flag(record, FLAG_INTERFACE) {
+            return md.flag(record, FLAG_ACTOR) ? "actor interface" : "interface"
+        }
+        return "class"
+    }
+    if tag == TAG_CONST {
+        return "const"
+    }
+    if tag == TAG_VAR {
+        return "var"
+    }
+    if tag == TAG_TYPEDEF {
+        return "typedef"
+    }
+    if tag == TAG_ALIAS {
+        return "typealias"
+    }
+    if tag == TAG_EXTENSION {
+        return "extension"
+    }
+    return "function"
+}
+
+/# Whether a record of the tag `tag` is a declaration an importer can use. #/
+fn _declaration_tag(tag : uint16) -> bool {
+    return tag == TAG_VAR or tag == TAG_CONST or tag == TAG_STRUCT or tag == TAG_ENUM or tag == TAG_FUNCTION or tag == TAG_TYPEDEF or tag == TAG_ALIAS or tag == TAG_CLASS or tag == TAG_OPERATOR or tag == TAG_EXTENSION
+}
+
+fn _qualified(path : array<string>, name : string) -> string {
+    if path.len() == 0 {
+        return name
+    }
+    return path.join(".") + "." + name
+}
+
+/# The canonical text of the record `r` itself: its tag, name, modifiers, types and value, without its items and members. #/
+fn _header_text(md : Metadata, index : ApiIndex, r : int32, inside : array<int32>) -> string {
+    var shown : string = md.rec_names[r]
+    if kqtc.format.metadata._inline_name(shown) {
+        shown = "inline"
+    }
+    var text : string = "{md.rec_tags[r]} " + shown + " access={md.rec_access[r]} flags={kqtc.format.metadata._api_flags(md, r)} symbol={md.rec_symbols[r]} text=" + md.rec_texts[r]
+    text = text + " type=" + kqtc.format.metadata._type_text(md, index, md.rec_types[r], inside)
+    text = text + " value=" + kqtc.format.metadata._value_text(md, md.rec_values[r])
+    return text + " receiver=" + kqtc.format.metadata._type_text(md, index, md.rec_extension_types[r], inside)
+}
+
+/#
+The canonical text of the shape of the class record `r`: what an importer's code depends on
+whatever members it uses -- its header, its parents, its fields that are not `static` in
+order, its virtual methods in order (by their entries; for an interface, all its methods), and
+its nested types. A method that
+is not virtual, a constructor, a `static` member added refuse nothing: an importer that uses
+one records its own entry.
+#/
+fn _class_shape_text(md : Metadata, index : ApiIndex, r : int32, inside : array<int32>) -> string {
+    var text : string = kqtc.format.metadata._header_text(md, index, r, inside)
+    var i : int32 = 0
+    while i < md.rec_item_counts[r] {
+        var k : int32 = md.item(r, i)
+        text = text + "\n  parent " + kqtc.format.metadata._type_text(md, index, md.item_types[k], inside)
+        i = i + 1
+    }
+    i = 0
+    while i < md.rec_member_counts[r] {
+        var m : int32 = md.member(r, i)
+        var tag : uint16 = md.rec_tags[m]
+        var access : uint8 = md.rec_access[m]
+        var is_static : bool = (access & MEMBER_STATIC) != 0
+        if tag == TAG_VAR and not is_static {
+            text = text + "\n  field " + md.rec_names[m] + " " + kqtc.format.metadata._type_text(md, index, md.rec_types[m], inside) + " access={access}"
+        } else if (tag == TAG_FUNCTION or tag == TAG_OPERATOR) and ((access & (MEMBER_VIRTUAL | MEMBER_OVERRIDE)) != 0 or md.flag(r, FLAG_INTERFACE)) {
+            // an interface's methods are all its shape: the table a view of it calls through
+            var entry : string = m in index.entry_of ? index.entry_of[m] : md.rec_names[m]
+            text = text + "\n  virtual " + entry + " access={access}"
+        } else if tag == TAG_STRUCT or tag == TAG_ENUM or tag == TAG_CLASS or tag == TAG_TYPEDEF or tag == TAG_ALIAS {
+            text = text + "\n  member " + kqtc.format.metadata._record_text(md, index, m, inside)
+        }
+        i = i + 1
+    }
+    return text
+}
+
+/# The canonical text of the record `r` and of its members. #/
+fn _record_text(md : Metadata, index : ApiIndex, r : int32, inside : array<int32>) -> string {
+    var shown : string = md.rec_names[r]
+    if kqtc.format.metadata._inline_name(shown) {
+        shown = "inline"
+    }
+    var text : string = "{md.rec_tags[r]} " + shown + " access={md.rec_access[r]} flags={kqtc.format.metadata._api_flags(md, r)} symbol={md.rec_symbols[r]} text=" + md.rec_texts[r]
+    text = text + " type=" + kqtc.format.metadata._type_text(md, index, md.rec_types[r], inside)
+    text = text + " value=" + kqtc.format.metadata._value_text(md, md.rec_values[r])
+    text = text + " receiver=" + kqtc.format.metadata._type_text(md, index, md.rec_extension_types[r], inside)
+    var i : int32 = 0
+    while i < md.rec_item_counts[r] {
+        var k : int32 = md.item(r, i)
+        // The values of an enum are their integers; any other item's, an index of the value table.
+        var value : string = "{md.item_values[k]}"
+        if md.rec_tags[r] != TAG_ENUM {
+            value = kqtc.format.metadata._value_text(md, md.item_values[k])
+        }
+        text = text + "\n  item " + md.item_names[k] + " " + kqtc.format.metadata._type_text(md, index, md.item_types[k], inside) + " " + value
+        if md.item_flags[k] != 0 {
+            // A parameter that becomes `var`, or stops being one, changes the API.
+            text = text + " flags={md.item_flags[k]}"
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < md.rec_member_counts[r] {
+        text = text + "\n  member " + kqtc.format.metadata._record_text(md, index, md.member(r, i), inside)
+        i = i + 1
+    }
+    return text
+}
+
+/# The canonical text of the type `t`: a declaration by its qualified name. #/
+fn _type_text(md : Metadata, index : ApiIndex, t : int32, inside : array<int32>) -> string {
+    if t < 0 {
+        return "-"
+    }
+    var code : uint16 = md.type_codes[t]
+    if code == EXTERNAL_TYPE_REF {
+        return md.type_modules[t] + "." + md.type_names[t]
+    }
+    if code == INSTANCE_TYPE_REF {
+        var made_for : array<string> = []
+        var arg : int32 = 0
+        while arg < md.type_counts[t] {
+            made_for.append(kqtc.format.metadata._type_text(md, index, md.type_child(t, arg), inside))
+            arg = arg + 1
+        }
+        return md.type_modules[t] + "." + md.type_names[t] + "<" + made_for.join(",") + ">"
+    }
+    if code >= FIRST_LOCAL_ID {
+        var id : int32 = cast<int32>(code)
+        if id in index.by_id {
+            return index.by_id[id]
+        }
+        if id in index.inline {
+            if inside.contains(id) {
+                // A struct that names itself (`typedef T struct { next : pointer<T> }`): written once.
+                return "(itself)"
+            }
+            var enclosing : array<int32> = inside
+            enclosing.append(id)
+            return "(" + kqtc.format.metadata._record_text(md, index, index.inline[id], enclosing) + ")"
+        }
+        return "local?"
+    }
+    var parts : array<string> = []
+    var i : int32 = 0
+    while i < md.type_counts[t] {
+        parts.append(kqtc.format.metadata._type_text(md, index, md.type_child(t, i), inside))
+        i = i + 1
+    }
+    return "{code}[{md.type_sizes[t]}](" + parts.join(",") + ")"
+}
+
+/# The canonical text of the value `v`. #/
+fn _value_text(md : Metadata, v : int32) -> string {
+    if v < 0 {
+        return "-"
+    }
+    var parts : array<string> = []
+    var i : int32 = 0
+    while i < md.value_counts[v] {
+        parts.append(kqtc.format.metadata._value_text(md, md.value_child(v, i)))
+        i = i + 1
+    }
+    return "{md.value_codes[v]}:{md.value_bits[v]}:" + md.value_texts[v] + "(" + parts.join(",") + ")"
+}
+
+/# The first `count` words of `source`, past its comments, annotations and spaces: identifiers and keywords only. #/
+fn _leading_words(source : string, count : int32) -> array<string> {
+    var words : array<string> = []
+    var i : int32 = 0
+    var n : int32 = source.len()
+    while i < n and words.len() < count {
+        var c : char = source.char_at(i)
+        if c == ' ' or c == '\t' or c == '\n' or c == '\r' {
+            i = i + 1
+            continue
+        }
+        if source.substring(i, kqtc.format.metadata._min(i + 2, n)) == "//" {
+            while i < n and source.char_at(i) != '\n' {
+                i = i + 1
+            }
+            continue
+        }
+        if source.substring(i, kqtc.format.metadata._min(i + 2, n)) == "/#" or source.substring(i, kqtc.format.metadata._min(i + 2, n)) == "/*" {
+            var closing : string = "#/"
+            if source.substring(i, i + 2) == "/*" {
+                closing = "*/"
+            }
+            i = i + 2
+            while i < n and source.substring(i, kqtc.format.metadata._min(i + 2, n)) != closing {
+                i = i + 1
+            }
+            i = i + 2
+            continue
+        }
+        if c == '@' {
+            // An annotation: its name, then what it is given in parentheses.
+            i = i + 1
+            while i < n and kqtc.format.metadata._word_char(source.char_at(i)) {
+                i = i + 1
+            }
+            if i < n and source.char_at(i) == '(' {
+                var depth : int32 = 0
+                while i < n {
+                    if source.char_at(i) == '(' {
+                        depth = depth + 1
+                    } else if source.char_at(i) == ')' {
+                        depth = depth - 1
+                        if depth == 0 {
+                            i = i + 1
+                            break
+                        }
+                    }
+                    i = i + 1
+                }
+            }
+            continue
+        }
+        if kqtc.format.metadata._word_char(c) {
+            var start : int32 = i
+            while i < n and kqtc.format.metadata._word_char(source.char_at(i)) {
+                i = i + 1
+            }
+            words.append(source.substring(start, i))
+            continue
+        }
+        // Anything else ends the words a declaration starts with.
+        break
+    }
+    return words
+}
+
+fn _word_char(c : char) -> bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+}
+
+fn _min(a : int32, b : int32) -> int32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+/#
+The kind of a generic the index lists, from its source: `generic`, what it declares
+(`class`, `actor class`, `interface`, `actor interface`, `struct`, `function`, `extension`),
+then the number of its type parameters (`generic class 2`) -- what a reader that makes an
+instance of each exported generic needs (the VM's probe of the layouts).
+#/
+fn _generic_kind(source : string) -> string {
+    var words : array<string> = kqtc.format.metadata._leading_words(source, 4)
+    var what : string = ""
+    var name : string = ""
+    var actor : bool = false
+    var i : int32 = 0
+    while i < words.len() and what.len() == 0 {
+        var w : string = words[i]
+        if w == "actor" {
+            actor = true
+        } else if w == "class" or w == "interface" or w == "struct" or w == "fn" or w == "extension" {
+            what = w == "fn" ? "function" : w
+            if actor and (w == "class" or w == "interface") {
+                what = "actor " + w
+            }
+            name = i + 1 < words.len() ? words[i + 1] : ""
+        }
+        i = i + 1
+    }
+    if what.len() == 0 {
+        return "generic"
+    }
+    return "generic " + what + " {kqtc.format.metadata._type_parameter_count(source, what == \"extension\" ? \"extension\" : name)}"
+}
+
+/# The number of type parameters written after `name` in `source` (`Box<K, V>` gives 2; a parameter written again with another constraint counts once). #/
+fn _type_parameter_count(source : string, name : string) -> int32 {
+    if name.len() == 0 {
+        return 0
+    }
+    var at : int32 = source.find(name + "<")
+    if at < 0 {
+        return 0
+    }
+    var i : int32 = at + name.len() + 1
+    var depth : int32 = 1
+    var piece : string = ""
+    var names : array<string> = []
+    while i < source.len() and depth > 0 {
+        var c : char = source.char_at(i)
+        if c == '<' {
+            depth = depth + 1
+        } else if c == '>' {
+            depth = depth - 1
+        }
+        if depth == 0 or (depth == 1 and c == ',') {
+            var first : string = piece.trim().split(" ")[0]
+            if first.len() > 0 and not names.contains(first) {
+                names.append(first)
+            }
+            piece = ""
+        } else {
+            piece = piece + cast<string>(c)
+        }
+        i = i + 1
+    }
+    return names.len()
+}
+
+/#
+The flags of the record `r` an API fingerprint reads: an initializer is not part of the API, nor
+whether a function is deterministic (a function that stops being one breaks no link).
+#/
+fn _api_flags(md : Metadata, r : int32) -> uint8 {
+    var tag : uint16 = md.rec_tags[r]
+    if tag == TAG_VAR {
+        return md.rec_flags[r] & (0xFF ^ FLAG_INITIALIZED)
+    }
+    if tag == TAG_FUNCTION or tag == TAG_CONSTRUCTOR or tag == TAG_OPERATOR {
+        return md.rec_flags[r] & (0xFF ^ FLAG_DETERMINISTIC)
+    }
+    return md.rec_flags[r]
+}
+
+/#
+The classes and interfaces the class record `r` extends or implements, as their declarations
+name them (`mesh.Resident`, `cart_api.CartApi`), in their order.
+@param md     The metadata.
+@param index  Its index (`api_index`): built once for every record of `md` a caller reads, since
+              building it fingerprints each member of the library.
+@param r      A class record.
+@returns      Their names.
+#/
+export fn class_parents(md : Metadata, index : ApiIndex, r : int32) -> array<string> {
+    var out : array<string> = []
+    var i : int32 = 0
+    while i < md.rec_item_counts[r] {
+        val item : int32 = md.item(r, i)
+        out.append(kqtc.format.metadata._type_text(md, index, md.item_types[item], []))
+        i = i + 1
+    }
+    return out
+}
+
+/#
+The signature of the function record `r`, as a schema writes it: `fn (string, int32) -> cart.Cart`
+(`fn (string)` without a result).
+@param md     The metadata.
+@param index  Its index (`api_index`), built once for every record of `md` a caller reads.
+@param r      A function record.
+@returns      The signature.
+#/
+export fn function_signature(md : Metadata, index : ApiIndex, r : int32) -> string {
+    var args : array<string> = []
+    var i : int32 = 0
+    while i < md.rec_item_counts[r] {
+        val item : int32 = md.item(r, i)
+        args.append(kqtc.format.metadata.type_display(md, index, md.item_types[item]))
+        i = i + 1
+    }
+    var out : string = "fn (" + args.join(", ") + ")"
+    val result : string = kqtc.format.metadata.type_display(md, index, md.rec_types[r])
+    if result.len() > 0 and result != "void" {
+        out = out + " -> " + result
+    }
+    return out
+}
+
+/#
+The type `t` as the source writes it, for a message: `int32`, `string`, `array<string>`,
+`map<string,int32>`, `cart.Cart`; another type in the API's own text.
+@param md     The metadata.
+@param index  Its index (`api_index`).
+@param t      A type.
+@returns      The text.
+#/
+export fn type_display(md : Metadata, index : ApiIndex, t : int32) -> string {
+    if t < 0 {
+        return ""
+    }
+    var code : uint16 = md.type_codes[t]
+    var names : array<string> = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
+        "float32", "float64", "char", "string", "bool"]
+    if code >= CODE_INT8 and code <= CODE_BOOL {
+        return names[cast<int32>(code) - cast<int32>(CODE_INT8)]
+    }
+    if code == CODE_NIL {
+        return "void"
+    }
+    var parts : array<string> = []
+    var i : int32 = 0
+    while i < md.type_counts[t] {
+        parts.append(kqtc.format.metadata.type_display(md, index, md.type_child(t, i)))
+        i = i + 1
+    }
+    if code == CODE_ARRAY or code == CODE_LIST {
+        return "array<" + parts.join(", ") + ">"
+    }
+    if code == CODE_MAP {
+        return "map<" + parts.join(", ") + ">"
+    }
+    if code == EXTERNAL_TYPE_REF {
+        return md.type_modules[t] + "." + md.type_names[t]
+    }
+    if code >= FIRST_LOCAL_ID and cast<int32>(code) in index.by_id {
+        return index.by_id[cast<int32>(code)]
+    }
+    return kqtc.format.metadata._type_text(md, index, t, [])
+}

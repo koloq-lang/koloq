@@ -1,0 +1,236 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `key` and `verify-build`.
+
+import io
+import kqtc.names
+import os
+import fs
+import encoding.toml
+import kqtc.argparse
+import kqtc.pkg.errors
+import kqtc.pkg.extschema
+import kqtc.pkg.index
+import kqtc.pkg.checksum
+import kqtc.pkg.config
+import kqtc.pkg.manifest
+import kqtc.pkg.policy
+import kqtc.pkg.kqp
+import kqtc.pkg.signing
+import kqtc.pkg.source
+import kqtc.pkg.store
+import kqtc.pkg.toolchain
+import kqtc.pkg.util
+import fs.temp
+
+// — key, verify (spec 6.26, 6.27) —
+
+/# `koloq key new|show <file>`: an Ed25519 signing key in PEM (spec 6.27). #/
+fn cmd_key(var args : kqtc.argparse.Args) -> int32 {
+    var file : string = kqtc.pkg.util.abspath(args.get("file"))
+    if args.get("action") == "new" {
+        var public_key : array<uint8, 0> = kqtc.pkg.signing.new_key(file)
+        io.println(kqtc.pkg.signing.short(public_key))
+        return 0
+    }
+    var public_key : array<uint8, 0> = kqtc.pkg.signing.public_of(kqtc.pkg.signing.read_private(file))
+    if args.flag("pem") {
+        io.print(kqtc.pkg.signing.public_pem(public_key))
+    } else {
+        io.println(kqtc.pkg.signing.short(public_key))
+    }
+    return 0
+}
+
+/#
+`koloq verify <file.kqp>` (spec 6.26): the archive checked, unpacked in a store of its own;
+its signature; with `--rebuild`, its sources packed again and `lib/`, `bin/` compared.
+#/
+/# `verify-build <file>` (spec 6.26): the archive checked, then rebuilt from its sources and compared. #/
+fn cmd_verify_build(var args : kqtc.argparse.Args) -> int32 {
+    check_limits(args)
+    return verify_archive(args, kqtc.pkg.util.abspath(args.get("file")), true)
+}
+
+/# `verify <file>` (spec 6.26), with `--rebuild` when `rebuild`. @returns Its status. #/
+fn verify_archive(var args : kqtc.argparse.Args, file : string, rebuild : bool) -> int32 {
+    if not fs.is_file(file) {
+        cli_error("{file}: no such file")
+    }
+    var archive : kqtc.pkg.kqp.Archive = kqtc.pkg.kqp.read_archive(file)
+    var toml : encoding.toml.TomlValue = encoding.toml.parse(kqtc.pkg.kqp.toml_text(file, archive.content(kqtc.pkg.kqp.NXP_TOML)))
+    var name : string = toml["package"]["name"].as_string()
+    var version : string = toml["package"]["version"].as_string()
+    var profile : string = toml["package"]["profile"].as_string()
+    var checksum : string = (toml["package"]["checksum"].as_string())
+    var work : string = fs.temp.create_dir_path("koloq-verify-", "", "")
+    var status : int32 = 0
+    try {
+        var unpacked : kqtc.pkg.kqp.Unpacked = kqtc.pkg.kqp.fetch(kqtc.pkg.store.Store(kqtc.pkg.util.join(work, "home"), ""), name, file, "", true)
+        var files : int32 = 0
+        if toml.has("file") {
+            files = toml.get("file").len()
+        }
+        io.println("{name} {version} ({profile}, {toml.get("toolchain").get("abi").as_string()}): {files} files, their SHA-256 verified")
+        if unpacked.signer.len() > 0 {
+            io.println("  signed by {unpacked.signer}")
+        }
+        if args.get("signer").len() > 0 {
+            kqtc.pkg.kqp.require_signer("{name} {version}", unpacked.signer, args.get("signer"), false)
+        }
+        if rebuild {
+            status = verify_rebuild(args, unpacked, archive, toml, work)
+        }
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        fs.remove_dir(work, true)
+        archive.remove()
+        throw e
+    }
+    fs.remove_dir(work, true)
+    archive.remove()
+    return status
+}
+
+/# The sources of `name` `version` whose `kqsum2` is `checksum` (spec 6.26 rule 3), "" for none. #/
+fn verify_sources(args : kqtc.argparse.Args, unpacked : kqtc.pkg.kqp.Unpacked, name : string, version : string, checksum : string) -> string {
+    var inside : string = kqtc.pkg.util.join(unpacked.dir, "src")
+    if fs.is_dir(inside) {
+        return inside
+    }
+    var index : string = index_url(args)
+    if index.len() > 0 {
+        for var e in kqtc.pkg.index.lookup(store_of(args), index, name, args.flag("offline")) {
+            if e.version().to_string() == version and e.checksum() == checksum {
+                var source : kqtc.pkg.source.Source = kqtc.pkg.source.from_lock_source(name, e.source(), "", false)
+                return source.materialize(store_of(args), args.flag("offline"), checksum).path()
+            }
+        }
+    }
+    if args.get("source").len() > 0 {
+        return kqtc.pkg.util.abspath(args.get("source"))
+    }
+    return ""
+}
+
+/# `verify --rebuild`: 0 when every file of `lib/` and `bin/` is the same, 1 otherwise. #/
+/#
+The policies `kqp.toml` records (spec 9.3, `[[policy]]`), each found on this machine and
+compared: `std:` in this standard library, `config:` in this machine's configuration,
+`package:` in the sources. A policy that is not here, or differs, is a refusal.
+@param args         The command line: the machine's home.
+@param toml         The archive's `kqp.toml`.
+@param package_dir  The sources, copied.
+@param name         The package, for the messages.
+@param version      Its version.
+@returns            The policies, read from their files here.
+#/
+fn recorded_policies(args : kqtc.argparse.Args, toml : encoding.toml.TomlValue, package_dir : string, name : string, version : string) -> array<kqtc.pkg.policy.Policy> {
+    var cfg : kqtc.pkg.config.Config = config_of(args)
+    var out : array<kqtc.pkg.policy.Policy> = []
+    for var r in kqtc.pkg.policy.from_toml(toml["policy"], "{name} {version}: kqp.toml") {
+        var path : string = ""
+        if r.source.starts_with(kqtc.pkg.policy.SOURCE_STD) {
+            path = kqtc.pkg.policy.profile_path(r.source.substring(kqtc.pkg.policy.SOURCE_STD.len(), r.source.len()))
+        } else if r.source.starts_with(kqtc.pkg.policy.SOURCE_CONFIG) {
+            path = kqtc.pkg.config.policy_path(cfg, r.source.substring(kqtc.pkg.policy.SOURCE_CONFIG.len(), r.source.len()))
+        } else if r.source.starts_with(kqtc.pkg.policy.SOURCE_PACKAGE) {
+            path = kqtc.pkg.util.join(package_dir, r.source.substring(kqtc.pkg.policy.SOURCE_PACKAGE.len(), r.source.len()))
+        } else {
+            cli_error("verify-build: the policy {r.name} has an unknown source ({r.source})")
+        }
+        if path.len() == 0 or not fs.is_file(path) {
+            cli_error("verify-build: the policy {r.name} ({r.source}) is not on this machine")
+        }
+        var here : kqtc.pkg.policy.Policy = kqtc.pkg.policy.read_file(path, r.source)
+        if here.name != r.name or here.checksum != r.checksum {
+            cli_error("verify-build: the policy {r.name} differs ({r.checksum} recorded, {here.checksum} here)")
+        }
+        out.append(here)
+    }
+    return out
+}
+
+fn verify_rebuild(var args : kqtc.argparse.Args, unpacked : kqtc.pkg.kqp.Unpacked, archive : kqtc.pkg.kqp.Archive, toml : encoding.toml.TomlValue, work : string) -> int32 {
+    var name : string = toml["package"]["name"].as_string()
+    var version : string = toml["package"]["version"].as_string()
+    var checksum : string = (toml["package"]["checksum"].as_string())
+    var sources : string = verify_sources(args, unpacked, name, version, checksum)
+    if sources.len() == 0 {
+        cli_error("verify-build: no sources for {name} {version}: the archive has no src/ (pack --with-sources), the index lists no version with them, and no --source was given")
+    }
+    if kqtc.pkg.checksum.checksum_tree(sources) != checksum {
+        cli_error("verify-build: the sources at {sources} are not those {name} {version} was built from ({checksum})")
+    }
+    var package_dir : string = kqtc.pkg.util.join(work, "package")
+    fs.copy_tree(sources, package_dir)
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(package_dir)
+    // No tool runs unless asked (spec 6.26 rule 4): steps may make part of bin/.
+    if manifest.build_before().len() + manifest.build_after().len() > 0 and not args.flag("run_steps") {
+        cli_error("{name} {version} has build steps: rebuilding it runs its tools: --run-steps to accept that, on a machine you trust")
+    }
+    if not args.flag("run_steps") {
+        args.put("_no_steps", "true")
+    }
+    start_check_clock(args)
+    var built_with : string = toml["toolchain"]["build"].as_string()
+    var toolchain : kqtc.pkg.toolchain.ToolchainIdentity = kqtc.pkg.toolchain.detect()
+    if toolchain.version().to_string() != built_with {
+        io.eprintln("note: rebuilt with {toolchain.version().to_string()}, the .kqp was built with {built_with}: a difference may come from the toolchain")
+    }
+    if toml.has("policy") {
+        args.put("_policies", encode_policies(recorded_policies(args, toml, package_dir, name, version)))
+    }
+    // The configuration schemas it was checked with (spec 9.3 rule 4 ter): this toolchain's must be the same.
+    if toml.has("schemas") and toml["schemas"].is_table() {
+        var shipped : array<kqtc.pkg.extschema.Schema> = kqtc.pkg.extschema.shipped(kqtc.names.env("STD_LIB", ""))
+        for var schema_name in kqtc.pkg.util.sorted_strings(toml["schemas"].keys()) {
+            var recorded : string = toml["schemas"][schema_name].as_string()
+            var here : string = ""
+            for var s in shipped {
+                if s.name == schema_name {
+                    here = s.checksum
+                }
+            }
+            if here.len() == 0 {
+                cli_error("verify-build: the configuration schema {schema_name} is not in this standard library")
+            }
+            if here != recorded {
+                cli_error("verify-build: the configuration schema {schema_name} differs ({recorded} recorded, {here} here)")
+            }
+        }
+    }
+    args.put("profile", toml["package"]["profile"].as_string())
+    args.put("out", kqtc.pkg.util.join(work, "out"))
+    args.put("with_sources", "")
+    args.put("sign", "")
+    args.put("target_dir", kqtc.pkg.util.join(work, "target"))
+    var rebuilt : kqtc.pkg.kqp.Archive = kqtc.pkg.kqp.read_archive(pack_package(args, package_dir, manifest, manifest, package_dir, false).path)
+    var compared : array<string, 0> = []
+    var differ : array<string, 0> = []
+    for var side in [archive, rebuilt] {
+        for var n in side.names {
+            if (n.starts_with("lib/") or n.starts_with("bin/") or n.starts_with(kqtc.pkg.kqp.MESH_DIR + "/")) and not compared.contains(n) {
+                compared.append(n)
+            }
+        }
+    }
+    for var n in kqtc.pkg.util.sorted_strings(compared) {
+        var a : int32 = archive.names.index_of(n)
+        var b : int32 = rebuilt.names.index_of(n)
+        if a < 0 or b < 0 or archive.sha256s[a] != rebuilt.sha256s[b] {
+            differ.append(n)
+        }
+    }
+    rebuilt.remove()
+    if differ.len() > 0 {
+        for var n in differ {
+            io.println("  differs: {n}")
+        }
+        io.eprintln("error: {name} {version}: rebuilt from its sources, {differ.len()} of {compared.len()} files differ")
+        return 1
+    }
+    io.println("  rebuilt: {compared.len()} files identical")
+    return 0
+}

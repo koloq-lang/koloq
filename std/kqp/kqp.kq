@@ -1,0 +1,283 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+A built package (`.kqp`, `koloq` specification chapter 9) read by a program: its name and
+version, who signed it, and the C libraries it needs -- what a host checks before it loads a
+provider without the toolchain. Explicit import
+(`import kqp`).
+
+`read` checks the archive as `koloq` does (9.2 rule 4): a gzip-compressed tar of regular files,
+each listed by `kqp.toml` with its SHA-256; its signature (`kqp.sig`, Ed25519 over `kqp.toml`,
+9.7) is checked when there is one. `verify` also requires a signer among those trusted.
+`missing_natives` says which C libraries of its `[native]` this machine lacks.
+@since 1.0
+#/
+module kqp
+
+import root
+import stdext
+import io.file
+import compress
+import text
+import crypto
+import crypto.sign
+import encoding.codecs
+import encoding.pem
+import encoding.toml
+import lang.ffi
+
+/#
+A package's archive refused: not a `.kqp`, changed after it was built or signed, or signed by
+no one trusted.
+@since 1.0
+#/
+export class PackageException extends root.Exception {
+    /# @param message  What is wrong. #/
+    fn init(message : string) {
+        super.init()
+        self.message = message
+    }
+}
+
+/#
+A C library a package loads through `lang.ffi` (`[native]` of `kqp.toml`).
+@field name     Its name, as `lang.ffi.load` takes it (`sqlite3`).
+@field version  The version required (`">=3.40"`), `""` for its presence only.
+@since 1.0
+#/
+export struct NativeNeed {
+    name : string,
+    version : string
+}
+
+/#
+What a built package says of itself, checked.
+@since 1.0
+#/
+export class PackageInfo {
+    private val package_name : string
+    private val package_version : string
+    private val package_signer : string
+    private val package_natives : array<struct NativeNeed>
+
+    fn init(name : string, version : string, signer : string, natives : array<struct NativeNeed>) {
+        self.package_name = name
+        self.package_version = version
+        self.package_signer = signer
+        self.package_natives = natives
+    }
+
+    /# @returns Its name. #/
+    fn name() -> string { return self.package_name }
+    /# @returns Its version. #/
+    fn version() -> string { return self.package_version }
+    /# @returns Who signed it, `ed25519:<hex>`; `""` when it is not signed. #/
+    fn signer() -> string { return self.package_signer }
+    /# @returns The C libraries it needs (`[native]`), by name. #/
+    fn natives() -> array<struct NativeNeed> { return self.package_natives }
+}
+
+/#
+Reads the built package `nxp_file`, checked: every file listed by `kqp.toml` with its SHA-256,
+none other, its signature when it has one.
+@param nxp_file  The `.kqp`.
+@returns         What it says of itself.
+@throws PackageException  When the file is no `.kqp`, a file differs from `kqp.toml`, or the
+                          signature does not verify.
+@since 1.0
+#/
+export fn read(nxp_file : string) -> PackageInfo {
+    var names : array<string> = []
+    var contents : array<array<uint8>> = []
+    __untar(nxp_file, names, contents)
+    if names.len() == 0 or names[0] != "kqp.toml" {
+        throw PackageException(nxp_file + ": not a valid .kqp: kqp.toml is not its first entry")
+    }
+    val toml_bytes : array<uint8> = contents[0]
+    var doc : encoding.toml.TomlValue = encoding.toml.toml_table()
+    try {
+        doc = encoding.toml.parse(toml_bytes.from_utf8())
+    } catch (e : root.Exception) {
+        throw PackageException(nxp_file + ": not a valid .kqp: kqp.toml does not read: " + e.message)
+    }
+    // Each entry but kqp.toml and kqp.sig listed, with its SHA-256.
+    var listed : map<string, string> = {}
+    if doc.has("file") {
+        val files : encoding.toml.TomlValue = doc["file"]
+        var i : int32 = 0
+        while i < files.len() {
+            listed[files[i]["path"].as_string()] = files[i]["sha256"].as_string()
+            i = i + 1
+        }
+    }
+    var signature : string = ""
+    var k : int32 = 1
+    while k < names.len() {
+        val n : string = names[k]
+        if n == "kqp.sig" {
+            signature = contents[k].from_utf8()
+        } else {
+            if not listed.contains(n) {
+                throw PackageException(nxp_file + ": not a valid .kqp: " + n + " is not listed by kqp.toml")
+            }
+            if listed[n] != encoding.codecs.hex_encode(crypto.sha256(contents[k])) {
+                throw PackageException(nxp_file + ": not a valid .kqp: " + n + " differs from what kqp.toml lists")
+            }
+            _ = listed.remove(n)
+        }
+        k = k + 1
+    }
+    if listed.len() > 0 {
+        throw PackageException(nxp_file + ": not a valid .kqp: " + listed.keys()[0] + " is listed but missing")
+    }
+    var signer : string = ""
+    if signature.len() > 0 {
+        signer = __check_signature(nxp_file, signature, toml_bytes)
+    }
+    var natives : array<struct NativeNeed> = []
+    if doc.has("native") {
+        val native : encoding.toml.TomlValue = doc["native"]
+        for var lib in native.keys() {
+            var version : string = ""
+            if native[lib].has("version") {
+                version = native[lib]["version"].as_string()
+            }
+            natives.append({ name: lib, version: version })
+        }
+    }
+    val pkg : encoding.toml.TomlValue = doc["package"]
+    return PackageInfo(pkg["name"].as_string(), pkg["version"].as_string(), signer, natives)
+}
+
+/#
+Reads the built package `nxp_file`, as `read`, and requires it signed by one of `trusted`:
+a provider of an unknown signer is refused.
+@param nxp_file  The `.kqp`.
+@param trusted   The signers trusted, `ed25519:<hex>` (as `koloq` writes them).
+@returns         What it says of itself.
+@throws PackageException  As `read`, or when it is not signed, or signed by no one trusted.
+@since 1.0
+#/
+export fn verify(nxp_file : string, trusted : array<string>) -> PackageInfo {
+    val info : PackageInfo = read(nxp_file)
+    if info.signer().len() == 0 {
+        throw PackageException(nxp_file + ": " + info.name() + " " + info.version() + " is not signed")
+    }
+    if not trusted.contains(info.signer()) {
+        throw PackageException(nxp_file + ": " + info.name() + " " + info.version() + " is signed by " + info.signer() + ", whom no one trusts here")
+    }
+    return info
+}
+
+/#
+The C libraries of `info` this machine lacks: those `lang.ffi` cannot load. The version a
+library requires is not checked here (a library has no standard way to say its version).
+@param info  A package read.
+@returns     Their names, in `info.natives()`'s order; empty when none is missing.
+@since 1.0
+#/
+export fn missing_natives(info : PackageInfo) -> array<string> {
+    var out : array<string> = []
+    for var n in info.natives() {
+        if not lang.ffi.is_available(n.name) {
+            out.append(n.name)
+        }
+    }
+    return out
+}
+
+// The signer of `kqp.sig` (`text`) over `message`, checked: `ed25519:<hex>`.
+fn __check_signature(nxp_file : string, text : string, message : array<uint8>) -> string {
+    val prefix : array<uint8> = encoding.codecs.hex_decode("302a300506032b6570032100")
+    var key : array<uint8> = []
+    var signature : array<uint8> = []
+    try {
+        val der : array<uint8> = encoding.pem.decode_label(text, "PUBLIC KEY").der
+        if der.len() == prefix.len() + 32 and der.slice(0, prefix.len()) == prefix {
+            key = der.slice(prefix.len(), der.len())
+        }
+        signature = encoding.pem.decode_label(text, "SIGNATURE").der
+    } catch (e : root.Exception) {
+        key = []
+    }
+    if key.len() != 32 or signature.len() != 64 {
+        throw PackageException(nxp_file + ": kqp.sig is not an Ed25519 PUBLIC KEY and SIGNATURE in PEM")
+    }
+    if not crypto.sign.ed25519_verify(key, message, signature) {
+        throw PackageException(nxp_file + ": kqp.sig does not verify: the archive was changed after it was signed")
+    }
+    return "ed25519:" + encoding.codecs.hex_encode(key)
+}
+
+// The regular files of the gzip-compressed ustar archive `file`, in order; a pax `path` record
+// names the entry after it.
+fn __untar(file : string, var names : array<string>, var contents : array<array<uint8>>) {
+    var raw : array<uint8> = []
+    try {
+        raw = io.file.read_bytes(file)
+    } catch (e : root.Exception) {
+        throw PackageException(e.message)
+    }
+    var data : array<uint8> = []
+    try {
+        data = compress.gzip_decompress(raw)
+    } catch (e : root.Exception) {
+        throw PackageException(file + ": not a valid .kqp: not a gzip-compressed archive")
+    }
+    var at : int32 = 0
+    var long_name : string = ""
+    while at + 512 <= data.len() {
+        val header : array<uint8> = data.slice(at, at + 512)
+        if header[0] == 0 {
+            return
+        }
+        val size : int32 = __octal(header, 124, 12)
+        val flag : uint8 = header[156]
+        var name : string = __text(header, 0, 100)
+        val prefix : string = __text(header, 345, 155)
+        if prefix.len() > 0 {
+            name = prefix + "/" + name
+        }
+        val body_at : int32 = at + 512
+        if body_at + size > data.len() {
+            throw PackageException(file + ": not a valid .kqp: an entry is cut short")
+        }
+        val body : array<uint8> = data.slice(body_at, body_at + size)
+        if flag == cast<uint8>('x') {
+            for var record in body.from_utf8().split("\n") {
+                val eq : int32 = record.find(" path=")
+                if eq >= 0 {
+                    long_name = record.substring(eq + 6, record.len())
+                }
+            }
+        } else if flag == cast<uint8>('0') or flag == 0 {
+            if long_name.len() > 0 {
+                name = long_name
+                long_name = ""
+            }
+            names.append(name)
+            contents.append(body)
+        } else {
+            throw PackageException(file + ": not a valid .kqp: " + name + " is not a regular file")
+        }
+        at = body_at + ((size + 511) / 512) * 512
+    }
+}
+
+fn __text(b : array<uint8>, at : int32, len : int32) -> string {
+    var end : int32 = at
+    while end < at + len and b[end] != 0 {
+        end = end + 1
+    }
+    return b.slice(at, end).from_utf8()
+}
+
+fn __octal(b : array<uint8>, at : int32, len : int32) -> int32 {
+    var v : int32 = 0
+    var i : int32 = at
+    while i < at + len and b[i] >= cast<uint8>('0') and b[i] <= cast<uint8>('7') {
+        v = v * 8 + cast<int32>(b[i] - cast<uint8>('0'))
+        i = i + 1
+    }
+    return v
+}

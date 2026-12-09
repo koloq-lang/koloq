@@ -1,0 +1,228 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqapp
+
+// kqapp: `search`: finding an application in an index.
+
+import io
+import io.file
+import fs
+import encoding.json
+import kqtc.argparse
+import kqtc.pkg.appindex
+import kqtc.pkg.index
+import kqtc.pkg.toolchain
+import kqtc.abi
+
+// — Finding an application (spec 2.9) —
+
+/# The most package files a search reads (spec 2.9 rule 2). #/
+const SEARCH_LIMIT : int32 = 50
+
+/# What a search found of one package (spec 2.9 rules 3 and 5). #/
+class Found {
+    var name : string
+    var description : string
+    /# `application`, `library`, `other-profile`, `other-runtime`, `sources`, `unknown`. #/
+    var kind : string
+    /# The version shown: the application's, else the latest. #/
+    var version : string
+    var programs : array<string, 0>
+    /# For `other-runtime`: the ABI of the latest built package. #/
+    var abi : string
+    /# For `other-profile`: the profile its built package for this runtime has. #/
+    var profile : string
+
+    fn init(name : string) var {
+        self.name = name
+        self.description = ""
+        self.kind = "sources"
+        self.version = ""
+        self.programs = []
+        self.abi = ""
+        self.profile = ""
+    }
+}
+
+/# What `name` is for this runtime and profile (spec 2.9 rule 3). #/
+fn found_in(var ix : kqtc.pkg.appindex.AppIndex, name : string, abi : string, profile : string) -> Found {
+    var f : Found = Found(name)
+    var entries : array<kqtc.pkg.index.IndexEntry> = newest_first(ix.entries(name))
+    f.description = kqtc.pkg.index.read_package_meta(name, ix.file(kqtc.pkg.index.package_path(name))).description
+    var first_other : string = ""
+    var other_abi : string = ""
+    var library : string = ""
+    var unknown : string = ""
+    var profile_version : string = ""
+    var built_profile : string = ""
+    for var e in entries {
+        if e.yanked {
+            continue
+        }
+        if f.version.len() == 0 {
+            f.version = e.version().to_string()
+        }
+        for var n in e.nxps {
+            if kqtc.abi.accepts(abi, n.abi) and n.profile != profile {
+                // built for this runtime, in another profile: --profile gives it
+                if profile_version.len() == 0 {
+                    profile_version = e.version().to_string()
+                    built_profile = n.profile
+                }
+                continue
+            }
+            if not kqtc.abi.accepts(abi, n.abi) {
+                if first_other.len() == 0 {
+                    first_other = e.version().to_string()
+                    other_abi = n.abi
+                }
+                continue
+            }
+            if not n.has_programs {
+                if unknown.len() == 0 {
+                    unknown = e.version().to_string()
+                }
+            } else if n.programs.len() == 0 {
+                if library.len() == 0 {
+                    library = e.version().to_string()
+                }
+            } else {
+                f.kind = "application"
+                f.version = e.version().to_string()
+                f.programs = n.programs
+                return f
+            }
+        }
+    }
+    if library.len() > 0 {
+        f.kind = "library"
+        f.version = library
+    } else if unknown.len() > 0 {
+        f.kind = "unknown"
+        f.version = unknown
+    } else if profile_version.len() > 0 {
+        f.kind = "other-profile"
+        f.version = profile_version
+        f.profile = built_profile
+    } else if first_other.len() > 0 {
+        f.kind = "other-runtime"
+        f.version = first_other
+        f.abi = other_abi
+    }
+    return f
+}
+
+/# `kqapp search` (spec 2.9). #/
+fn cmd_search(var args : kqtc.argparse.Args) -> int32 {
+    var ix : kqtc.pkg.appindex.AppIndex = index_of(args)
+    var names_file : string = ix.file("names")
+    if not fs.is_file(names_file) {
+        cli_error("search: index {index_label(ix)} has no list of names (koloq index layout writes it)")
+    }
+    var pattern : string = args.get("pattern").lower()
+    var names : array<string> = []
+    for var line in io.file.read_file(names_file).split("\n") {
+        var n : string = line.trim()
+        if n.len() > 0 and (pattern.len() == 0 or n.lower().contains(pattern)) {
+            names.append(n)
+        }
+    }
+    if names.len() > SEARCH_LIMIT {
+        io.eprintln("error: search: {names.len()} names match '{args.get("pattern")}' in index {index_label(ix)}: give a longer pattern")
+        return 1
+    }
+    var abi : string = kqtc.pkg.toolchain.runtime_abi(runtime_nvm())
+    var profile : string = args.get("profile")
+    if profile.len() == 0 {
+        profile = "release"
+    }
+    var all : array<Found, 0> = []
+    for var n in names {
+        all.append(found_in(ix, n, abi, profile))
+    }
+    if args.flag("json") {
+        var list : encoding.json.JsonValue = encoding.json.json_array()
+        for var f in all {
+            var o : encoding.json.JsonValue = encoding.json.json_object()
+            o.set("name", encoding.json.json_string(f.name))
+            o.set("description", encoding.json.json_string(f.description))
+            o.set("version", encoding.json.json_string(f.version))
+            o.set("programs", json_strings(f.programs))
+            o.set("kind", encoding.json.json_string(f.kind))
+            o.set("profile", encoding.json.json_string(f.profile))
+            list.push(o)
+        }
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        out.set("schema_version", encoding.json.json_int(1))
+        out.set("index", encoding.json.json_string(ix.name))
+        out.set("base", encoding.json.json_string(ix.base))
+        out.set("matches", encoding.json.json_int(cast<int64>(names.len())))
+        out.set("packages", list)
+        io.println(encoding.json.stringify_pretty(out, 2))
+        return 0
+    }
+    var shown : array<Found, 0> = []
+    var others : int32 = 0
+    var profiles : int32 = 0
+    var libraries : int32 = 0
+    for var f in all {
+        if f.kind == "application" or args.flag("all") {
+            shown.append(f)
+        } else if f.kind == "library" {
+            libraries = libraries + 1
+        } else if f.kind == "other-profile" {
+            profiles = profiles + 1
+        } else {
+            others = others + 1
+        }
+    }
+    if shown.len() == 0 and others == 0 and profiles == 0 and libraries == 0 {
+        io.println("no application matches '{args.get("pattern")}' in index {index_label(ix)}")
+        return 0
+    }
+    var wn : int32 = 0
+    var wv : int32 = 0
+    for var f in shown {
+        if f.name.len() > wn {
+            wn = f.name.len()
+        }
+        if f.version.len() > wv {
+            wv = f.version.len()
+        }
+    }
+    for var f in shown {
+        var line : string = f.name + " ".repeat(wn - f.name.len()) + "  " + f.version + " ".repeat(wv - f.version.len())
+        if f.description.len() > 0 {
+            line = line + "  " + f.description
+        }
+        if f.kind == "library" {
+            line = line + "  (library)"
+        } else if f.kind == "other-profile" {
+            line = line + "  (built for profile {f.profile}: --profile {f.profile})"
+        } else if f.kind == "other-runtime" {
+            line = line + "  (not built for this runtime: {f.version} is for {f.abi})"
+        } else if f.kind == "sources" {
+            line = line + "  (sources only)"
+        } else if f.kind == "unknown" {
+            line = line + "  (programs unknown)"
+        }
+        io.println(line.trim())
+    }
+    if shown.len() == 0 {
+        io.println("no application matches '{args.get("pattern")}' in index {index_label(ix)}")
+    }
+    if not args.flag("all") and others + profiles + libraries > 0 {
+        var parts : array<string> = []
+        if others > 0 {
+            parts.append("{others} not built for {abi}")
+        }
+        if profiles > 0 {
+            parts.append("{profiles} built for another profile")
+        }
+        if libraries > 0 {
+            parts.append("{libraries} libraries")
+        }
+        io.println("({parts.join(", ")}: --all shows them)")
+    }
+    return 0
+}

@@ -1,0 +1,792 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Unit-testing framework: assertions, test cases, suites, a runner (execution +
+pass/fail/error collection + text report), and per-case duration measurement.
+Explicit import (`import test`); no symbol is flattened to the root namespace.
+Only mode A (manual registration via `TestRunner.add`/`add_suite`) is provided -
+the spec's proposed `#test` annotation (mode B, tooling-driven discovery) is a
+`kqc` feature, out of this module's scope.
+
+Pure Koloq, no natives: built over `time` (per-case duration via
+`time.monotonic()`/`Instant.elapsed()`), `io` (text report), and `root`
+(`Exception`, `Ordering`).
+
+Also provides mutation-based fuzz testing (`Fuzzer`/
+`FuzzResult`, below §7) over `random` (`Rng`, for the seeded, reproducible
+mutation sequence) - hence the `#require(library="base.kqs")` this pulls in
+(`random`'s own `RandomException` needs it). Still no natives of its own.
+
+`assert_eq` and `assert_ne` compare by `==` and take an `Equatable` type (the language
+specification, 15.12): there is no form with a comparator.
+
+@since 1.0
+#/
+module test
+
+#require(library="base.kqs")
+import root
+import stdext
+import time
+import io
+import random
+
+/#
+Raised by any failed assertion (§3). The descriptive message (expected vs.
+obtained) is carried by the inherited `message` field, readable via `what()`.
+@since 1.0
+#/
+export class AssertException extends root.Exception {
+    /# Builds the assertion exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Raised by `skip` to end a test case without a verdict: `TestRunner` records it as
+`TestStatus.SKIP`, with the reason in `TestResult.message`.
+@since 1.0
+#/
+export class SkipException extends root.Exception {
+    /# Builds the skip exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// Builds and throws an AssertException carrying `msg`. Centralizes the
+// construct-then-set-field-then-throw pattern used by every assertion below.
+fn _fail(msg : string) {
+    var e : AssertException = AssertException()
+    e.message = msg
+    throw e
+}
+
+// A do-nothing placeholder body, used by TestRunner as the setup/teardown for
+// a case that did not register one (see TestSuite/TestRunner below).
+fn _noop() {
+}
+
+// ---------------------------------------------------------------------------
+// Assertions (§3). All throw AssertException on failure; return normally
+// (void) otherwise. Meant to be called from the body of a test case.
+// ---------------------------------------------------------------------------
+
+/# Checks that a condition is true. @param cond Expected true. @param msg Failure message. @throws AssertException If `cond` is false. #/
+export fn assert_true(cond : bool, msg : string = "") {
+    if not cond {
+        if msg.len() > 0 {
+            _fail(msg)
+        } else {
+            _fail("assert_true failed")
+        }
+    }
+}
+
+/# Checks that a condition is false. @param cond Expected false. @param msg Failure message. @throws AssertException If `cond` is true. #/
+export fn assert_false(cond : bool, msg : string = "") {
+    if cond {
+        if msg.len() > 0 {
+            _fail(msg)
+        } else {
+            _fail("assert_false failed")
+        }
+    }
+}
+
+/#
+Checks equality of two values by `T`'s `==`. `T` is `Equatable`: a number, a string, a
+`char`, a `bool`, a class that implements it, an enum or a `struct` that holds it by an
+extension; a tuple or an array is refused at the call (compare its parts).
+@typeparam T  Type of the operands, `Equatable<T>`.
+@param a  Obtained value.
+@param b  Expected value.
+@throws AssertException  If `a != b`.
+#/
+export fn assert_eq<T isfrom root.Equatable<T>>(a : T, b : T) {
+    if not (a == b) {
+        _fail("assert_eq failed: values are not equal")
+    }
+}
+
+/# Checks inequality of two values (`==`). @typeparam T Type of the operands, `Equatable<T>`. @param a First value. @param b Second value, expected different. @throws AssertException If `a == b`. #/
+export fn assert_ne<T isfrom root.Equatable<T>>(a : T, b : T) {
+    if a == b {
+        _fail("assert_ne failed: values are equal")
+    }
+}
+
+/# Checks approximate equality of two floats (absolute tolerance). @param a Obtained. @param b Expected. @param eps Absolute tolerance (>= 0); success iff `|a - b| <= eps`. @throws AssertException If `|a - b| > eps`. #/
+export fn assert_near(a : float64, b : float64, eps : float64) {
+    var diff : float64 = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    if diff > eps {
+        _fail("assert_near failed: difference exceeds tolerance")
+    }
+}
+
+/#
+Checks that running `body` throws (of any exception type). `body` is a named
+function value (Koloq has first-class functions but no closures/lambdas).
+@param body  Function expected to throw.
+@throws AssertException  If `body()` returns without throwing.
+#/
+export fn assert_throws(body : fn()) {
+    var threw : bool = false
+    try {
+        body()
+    } catch (e : root.Exception) {
+        threw = true
+    }
+    if not threw {
+        _fail("assert_throws failed: body did not throw")
+    }
+}
+
+/#
+Checks that running `body` throws an exception assignable to `E` specifically
+(not just any exception - see `assert_throws` for the type-agnostic form). An
+exception of an unrelated type propagates uncaught, exactly like any other
+exception not caught by a narrower handler.
+@typeparam E  Expected exception type.
+@param body  Function expected to throw an `E`.
+@throws AssertException  If `body()` returns without throwing.
+#/
+export fn assert_throws_t<E>(body : fn()) {
+    try {
+        body()
+    } catch (e : E) {
+        return
+    }
+    _fail("assert_throws_t failed: body did not throw the expected exception type")
+}
+
+/# Unconditional failure of a test case. @param msg Failure message. @throws AssertException Always. #/
+export fn fail(msg : string) {
+    _fail(msg)
+}
+
+/#
+Ends the current test case as skipped: the runner counts it as SKIP, neither a
+success nor a failure.
+@param reason  Why the case does not run (shown in the report).
+@throws SkipException Always.
+#/
+export fn skip(reason : string = "") {
+    var e : SkipException = SkipException()
+    e.message = reason
+    throw e
+}
+
+// ---------------------------------------------------------------------------
+// TestStatus / TestResult (§4-5).
+// ---------------------------------------------------------------------------
+
+/# Outcome of a test case. @since 1.0 #/
+export enum TestStatus {
+    PASS = 0,
+    FAIL = 1,
+    ERROR = 2,
+    SKIP = 3
+}
+
+/#
+Captured outcome of one executed case: name, status, duration, failure
+message.
+@since 1.0
+#/
+export class TestResult {
+    var name : string
+    var status : enum TestStatus
+    var duration : time.Duration
+    var message : string
+
+    /# Builds an empty (PASS, zero-duration) result. #/
+    fn init() var {
+        self.name = ""
+        self.status = TestStatus.PASS
+        self.duration = time.Duration()
+        self.message = ""
+    }
+
+    /# @returns `true` iff `status == TestStatus.PASS`. #/
+    fn passed() -> bool {
+        return self.status == TestStatus.PASS
+    }
+
+    // Accessor kept for encapsulation, used by TestRunner._count_status
+    // instead of a direct `results[i].status` field read.
+    fn get_status() -> enum TestStatus {
+        return self.status
+    }
+
+    /#
+    Text representation of one report line.
+    @returns  `"[PASS] name (N ms)"`, `"[FAIL] name : message"`,
+              `"[ERROR] name : message"`, `"[SKIP] name"` or `"[SKIP] name : reason"`.
+    #/
+    fn to_string() -> string {
+        if self.status == TestStatus.PASS {
+            var ms : int64 = self.duration.as_millis()
+            return "[PASS] {self.name} ({ms} ms)"
+        }
+        if self.status == TestStatus.FAIL {
+            return "[FAIL] {self.name} : {self.message}"
+        }
+        if self.status == TestStatus.ERROR {
+            return "[ERROR] {self.name} : {self.message}"
+        }
+        if self.message.is_empty() {
+            return "[SKIP] {self.name}"
+        }
+        return "[SKIP] {self.name} : {self.message}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TestSuite (§6).
+// ---------------------------------------------------------------------------
+
+/#
+Named grouping of test cases, with optional per-case setup/teardown.
+Registration unit for `TestRunner.add_suite` (mode A).
+@since 1.0
+#/
+export class TestSuite {
+    var name : string
+    var case_names : array<string>
+    var case_bodies : array<fn()>
+    // 0 or 1 element - the net.http Router's own "optional function value"
+    // pattern (array<fn(...)->..., 0>), since a bare `fn()` field cannot be
+    // left conditionally unset.
+    var setup_bodies : array<fn()>
+    var teardown_bodies : array<fn()>
+
+    /# Builds an empty suite. @param name Suite name (logical grouping). #/
+    fn init(name : string = "") var {
+        self.name = name
+        self.case_names = []
+        self.case_bodies = []
+        self.setup_bodies = []
+        self.teardown_bodies = []
+    }
+
+    /# Registers a case. @param name Readable case name. @param body Case function, `fn()`, that throws on failure. #/
+    fn add(name : string, body : fn()) var {
+        self.case_names.append(name)
+        self.case_bodies.append(body)
+    }
+
+    /# Sets the function run before EACH case of this suite. @param body `fn()` (no shared state: Koloq has no closures). #/
+    fn set_setup(body : fn()) var {
+        self.setup_bodies = [body]
+    }
+
+    /# Sets the function run after EACH case of this suite (even on failure). @param body `fn()`. #/
+    fn set_teardown(body : fn()) var {
+        self.teardown_bodies = [body]
+    }
+
+    /# @returns The number of registered cases. #/
+    fn count() -> int32 {
+        return self.case_names.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TestRunner (§7).
+// ---------------------------------------------------------------------------
+
+/#
+Executes cases (from one or more suites, or directly registered), isolating
+and timing each one, and produces a report. Counts PASS/FAIL/ERROR/SKIP.
+@since 1.0
+#/
+export class TestRunner {
+    var case_names : array<string>
+    var case_bodies : array<fn()>
+    var case_setups : array<fn()>
+    var case_teardowns : array<fn()>
+    var results : array<TestResult>
+
+    /# Builds an empty runner. #/
+    fn init() var {
+        self.case_names = []
+        self.case_bodies = []
+        self.case_setups = []
+        self.case_teardowns = []
+        self.results = []
+    }
+
+    /# Adds a suite to run. @param suite The suite of cases. #/
+    fn add_suite(suite : TestSuite) var {
+        var setup : fn() = _noop
+        if suite.setup_bodies.len() > 0 {
+            setup = suite.setup_bodies[0]
+        }
+        var teardown : fn() = _noop
+        if suite.teardown_bodies.len() > 0 {
+            teardown = suite.teardown_bodies[0]
+        }
+        var names : array<string> = suite.case_names
+        var bodies : array<fn()> = suite.case_bodies
+        var i : int32 = 0
+        var n : int32 = names.len()
+        while i < n {
+            self.case_names.append(names[i])
+            self.case_bodies.append(bodies[i])
+            self.case_setups.append(setup)
+            self.case_teardowns.append(teardown)
+            i = i + 1
+        }
+    }
+
+    /# Registers a case directly (shortcut without an explicit suite; mode A). @param name Readable case name. @param body Case function, `fn()`. #/
+    fn add(name : string, body : fn()) var {
+        self.case_names.append(name)
+        self.case_bodies.append(body)
+        self.case_setups.append(_noop)
+        self.case_teardowns.append(_noop)
+    }
+
+    /#
+    Runs every registered case, isolating and timing each, and collects the
+    results. Does not stop the series on a failure.
+    @returns  The array of results, one per executed case.
+    #/
+    fn run() var -> array<TestResult> {
+        self.results = []
+        var i : int32 = 0
+        var n : int32 = self.case_names.len()
+        while i < n {
+            var result : TestResult = TestResult()
+            result.name = self.case_names[i]
+            var setup : fn() = self.case_setups[i]
+            var body : fn() = self.case_bodies[i]
+            var teardown : fn() = self.case_teardowns[i]
+            setup()
+            var t0 : time.Instant = time.monotonic()
+            try {
+                body()
+                result.status = TestStatus.PASS
+            } catch (e : AssertException) {
+                result.status = TestStatus.FAIL
+                result.message = e.what()
+            } catch (e : SkipException) {
+                result.status = TestStatus.SKIP
+                result.message = e.message
+            } catch (e : root.Exception) {
+                result.status = TestStatus.ERROR
+                result.message = e.what()
+            }
+            result.duration = t0.elapsed()
+            teardown()
+            self.results.append(result)
+            i = i + 1
+        }
+        return self.results
+    }
+
+    // Counts results (valid after run()) matching `status`. Declared before
+    // run_and_report/passed/failed/errored/skipped (its callers) so every
+    // caller satisfies the stdext generic "reparse" declaration-order
+    // requirement documented in bigint.kq/xml.kq/config.kq.
+    fn _count_status(status : enum TestStatus) -> int32 {
+        var count : int32 = 0
+        var i : int32 = 0
+        var n : int32 = self.results.len()
+        while i < n {
+            if self.results[i].get_status() == status {
+                count = count + 1
+            }
+            i = i + 1
+        }
+        return count
+    }
+
+    /# @returns Number of PASS cases (valid after `run`). #/
+    fn passed() -> int32 {
+        return self._count_status(TestStatus.PASS)
+    }
+
+    /# @returns Number of FAIL cases (valid after `run`). #/
+    fn failed() -> int32 {
+        return self._count_status(TestStatus.FAIL)
+    }
+
+    /# @returns Number of ERROR cases (valid after `run`). #/
+    fn errored() -> int32 {
+        return self._count_status(TestStatus.ERROR)
+    }
+
+    /# @returns Number of SKIP cases (valid after `run`). #/
+    fn skipped() -> int32 {
+        return self._count_status(TestStatus.SKIP)
+    }
+
+    /# @returns Total number of registered cases. #/
+    fn total() -> int32 {
+        return self.case_names.len()
+    }
+
+    /#
+    Runs every case then prints the report (per-case lines + summary) via
+    `io`.
+    @returns  The advised exit code: `0` if everything passes, `1` otherwise
+              (to feed `halt`/`os.exit`).
+    #/
+    fn run_and_report() var -> int32 {
+        var results : array<TestResult> = self.run()
+        var i : int32 = 0
+        var n : int32 = results.len()
+        while i < n {
+            io.println(results[i].to_string())
+            i = i + 1
+        }
+        var p : int32 = self.passed()
+        var f : int32 = self.failed()
+        var e : int32 = self.errored()
+        var s : int32 = self.skipped()
+        var t : int32 = self.total()
+        io.println("{t} cases: {p} PASS, {f} FAIL, {e} ERROR, {s} SKIP")
+        if f > 0 or e > 0 {
+            return 1
+        }
+        return 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fuzzing (mode A only - manual invocation from a regular
+// test case, exactly like the rest of this module; there is no tooling-driven
+// discovery of `Fuzz*` functions the way `go test -fuzz` has). Targets a
+// single `string` input: the overwhelmingly common shape for a fuzz target in
+// this stdlib (parsers/encoders: encoding.json, encoding.yaml, path.fnmatch,
+// text, ...). A target throwing ANY root.Exception - not just AssertException
+// - counts as a failure, since fuzzing's whole point is to catch both
+// assertion failures AND unexpected crashes on adversarial input.
+// ---------------------------------------------------------------------------
+
+// Random character used to grow/mutate a fuzz input: mostly printable ASCII,
+// occasionally whitespace/control, rarely a multi-byte code point - enough to
+// exercise both ASCII edge cases and basic UTF-8 handling without the full
+// complexity of arbitrary binary/Unicode fuzzing (deliberately out of scope).
+fn __fuzz_random_char(var rng : random.Rng) -> char {
+    var bucket : int64 = rng.int_range(0, 100)
+    if bucket < 80 {
+        var code : int64 = rng.int_range(32, 127)
+        return cast<char>(cast<int32>(code))
+    }
+    if bucket < 92 {
+        var controls : array<int32> = [10, 9, 13, 0]
+        var idx : int64 = rng.int_range(0, cast<int64>(controls.len()))
+        return cast<char>(controls[cast<int32>(idx)])
+    }
+    var points : array<int32> = [233, 0x4E2D, 0x1F600]
+    var idx2 : int64 = rng.int_range(0, cast<int64>(points.len()))
+    return cast<char>(points[cast<int32>(idx2)])
+}
+
+// A fresh random string of length in [0, max_len].
+fn __fuzz_random_string(var rng : random.Rng, max_len : int32) -> string {
+    var n : int64 = rng.int_range(0, cast<int64>(max_len) + 1)
+    var out : string = ""
+    var i : int64 = 0
+    while i < n {
+        var c : char = __fuzz_random_char(rng)
+        out = out + cast<string>(c)
+        i = i + 1
+    }
+    return out
+}
+
+// The hardcoded seed corpus every Fuzzer starts with, on top of whatever the
+// caller adds via `Fuzzer.add`. Covers the classic "interesting" edge cases
+// for a text-ish parser/encoder target: empty, whitespace-only, quoting/
+// bracket punctuation, common literals, and a longer ASCII string for length
+// variety - not an attempt at exhaustive coverage, just useful defaults.
+fn __fuzz_builtin_seeds() -> array<string> {
+    return ["", "a", " ", "\n", "\t", "\"", "\\", "{{}}", "[]", "null", "true", "0", "-1", "3.14", "abcdefghijklmnopqrstuvwxyz0123456789"]
+}
+
+// Applies one small random mutation to `s` (insert/delete/replace one char,
+// duplicate the whole string, or truncate) - the standard mutation-based
+// fuzzing move set. Grows a would-be-empty seed via a fresh random string
+// instead, so mutation always has something to work with.
+fn __fuzz_mutate(var rng : random.Rng, s : string, max_len : int32) -> string {
+    var n : int32 = s.len()
+    if n == 0 {
+        return __fuzz_random_string(rng, 8)
+    }
+    var op : int64 = rng.int_range(0, 5)
+    var pos : int64 = rng.int_range(0, cast<int64>(n))
+    var ipos : int32 = cast<int32>(pos)
+    if op == 0 {
+        var c : char = __fuzz_random_char(rng)
+        var left : string = s.substring(0, ipos)
+        var right : string = s.substring(ipos, n)
+        return left + cast<string>(c) + right
+    }
+    if op == 1 {
+        var left2 : string = s.substring(0, ipos)
+        var right2 : string = s.substring(ipos + 1, n)
+        return left2 + right2
+    }
+    if op == 2 {
+        var c2 : char = __fuzz_random_char(rng)
+        var left3 : string = s.substring(0, ipos)
+        var right3 : string = s.substring(ipos + 1, n)
+        return left3 + cast<string>(c2) + right3
+    }
+    if op == 3 {
+        if n * 2 <= max_len {
+            return s + s
+        }
+        return s.substring(0, n / 2)
+    }
+    var cut : int64 = rng.int_range(0, cast<int64>(n) + 1)
+    return s.substring(0, cast<int32>(cut))
+}
+
+// True iff running `target` on `s` throws any root.Exception.
+fn __fuzz_still_fails(target : fn(string), s : string) -> bool {
+    try {
+        target(s)
+    } catch (e : root.Exception) {
+        return true
+    }
+    return false
+}
+
+// The exception message from running `target` on `s`, or "" if it did not
+// throw. Only ever called once the caller already knows `s` fails, to fetch
+// the message for the report without threading an extra out-parameter
+// through the whole search.
+fn __fuzz_capture_message(target : fn(string), s : string) -> string {
+    try {
+        target(s)
+    } catch (e : root.Exception) {
+        return e.what()
+    }
+    return ""
+}
+
+// Reduces a known-failing input to a smaller (not necessarily minimal)
+// failing input: repeatedly tries dropping the front half, the back half, or
+// a single character from either end, keeping the first reduction that still
+// reproduces the failure, until none of those four moves helps any more. A
+// simplified, single-pass-per-round delta-debugging - not full ddmin - but
+// effective at stripping irrelevant leading/trailing bytes, which is the
+// overwhelming majority of what a mutation-based fuzzer's failing inputs
+// actually look like (e.g. a "doubled" or truncated seed with one bad byte
+// buried in it). Bounded by `guard` so a pathological target can't hang this.
+fn __fuzz_shrink(target : fn(string), failing : string) -> string {
+    var current : string = failing
+    var changed : bool = true
+    var guard : int32 = 0
+    while changed and guard < 500 {
+        changed = false
+        guard = guard + 1
+        var n : int32 = current.len()
+        if n == 0 {
+            return current
+        }
+        var half : int32 = n / 2
+        if half > 0 {
+            var back_half : string = current.substring(half, n)
+            if __fuzz_still_fails(target, back_half) {
+                current = back_half
+                changed = true
+                continue
+            }
+            var front_half : string = current.substring(0, half)
+            if __fuzz_still_fails(target, front_half) {
+                current = front_half
+                changed = true
+                continue
+            }
+        }
+        var trimmed_front : string = current.substring(1, n)
+        if __fuzz_still_fails(target, trimmed_front) {
+            current = trimmed_front
+            changed = true
+            continue
+        }
+        var trimmed_back : string = current.substring(0, n - 1)
+        if __fuzz_still_fails(target, trimmed_back) {
+            current = trimmed_back
+            changed = true
+            continue
+        }
+    }
+    return current
+}
+
+// Replaces control characters with a visible escape so a failing input can be
+// printed on one report line regardless of its content. Any code point below
+// 32 other than \n/\t/\r renders as "\x00" - exact for everything this
+// module's own generator ever produces (its only such code point is NUL, in
+// __fuzz_random_char's control pool); a caller-supplied seed containing some
+// other raw control byte would render it the same way, which is a
+// simplification but not a correctness issue for a display-only helper.
+fn __fuzz_escape(s : string) -> string {
+    var out : string = ""
+    var chars : array<char> = s.chars()
+    var i : int32 = 0
+    var n : int32 = chars.len()
+    while i < n {
+        var c : char = chars[i]
+        var code : int32 = cast<int32>(c)
+        if code == 10 {
+            out = out + "\\n"
+        } else {
+            if code == 9 {
+                out = out + "\\t"
+            } else {
+                if code == 13 {
+                    out = out + "\\r"
+                } else {
+                    if code < 32 {
+                        out = out + "\\x00"
+                    } else {
+                        out = out + cast<string>(c)
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/#
+Outcome of a `Fuzzer.fuzz` run: whether a failure was found, how many trials
+that took, and - if one was - the shrunk failing input plus the exception
+message it raised.
+@since 1.0
+#/
+export class FuzzResult {
+    var iterations : int32
+    var failed : bool
+    var failing_input : string
+    var message : string
+
+    /# Builds an empty (not-failed, zero-iteration) result. #/
+    fn init() var {
+        self.iterations = 0
+        self.failed = false
+        self.failing_input = ""
+        self.message = ""
+    }
+
+    /#
+    Text report line.
+    @returns  `"FUZZ OK (N iterations)"`, or `"FUZZ FAILED after N
+              iterations, input=\"...\" : message"` with control characters
+              in the input escaped for single-line display.
+    #/
+    fn to_string() -> string {
+        if self.failed {
+            var esc : string = __fuzz_escape(self.failing_input)
+            return "FUZZ FAILED after {self.iterations} iterations, input=\"{esc}\" : {self.message}"
+        }
+        return "FUZZ OK ({self.iterations} iterations)"
+    }
+}
+
+/#
+Mutation-based fuzz-testing driver, fuzzing over `string`
+inputs. Seeded (`init(seed)`) for a fully reproducible sequence given the same
+seed, corpus, and target - the standard requirement for a fuzz failure to be
+debuggable and its regression test replayable. Starts from a small built-in
+seed corpus of "interesting" strings (`__fuzz_builtin_seeds`) plus whatever
+`add` contributes; runs every corpus entry once, then fills the rest of the
+iteration budget with random mutations of a randomly-picked corpus entry.
+On the first failing input, shrinks it (`__fuzz_shrink`) before reporting -
+matching the point of fuzzing: a small, comprehensible repro case, not the
+raw (and possibly large) input that happened to trigger it.
+
+Deliberately out of scope: on-disk corpus persistence (Go's `testdata/fuzz/`)
+and coverage-guided input selection - both need build/discovery tooling this
+module has never had (see the module doc-comment: mode A only). Also out of
+scope: fuzzing anything other than `string` (bytes, ints, structured/multi-arg
+targets) - `string` covers the module's primary intended use (stress-testing
+the many text parsers/encoders already in this stdlib) without the added
+complexity of a per-type generator/shrinker.
+@since 1.0
+#/
+export class Fuzzer {
+    var corpus : array<string>
+    var rng : random.Rng
+    var iterations : int32
+    var max_len : int32
+
+    /#
+    Builds a fuzzer with the built-in seed corpus.
+    @param seed  PRNG seed; `0` draws one from the global generator instead
+                 (see `random.Rng.init`), for a fuzzer whose sequence differs
+                 run to run when reproducibility is not needed.
+    #/
+    fn init(seed : uint64 = 0) var {
+        if seed == 0 {
+            self.rng = random.Rng()
+        } else {
+            self.rng = random.Rng.with_seed(seed)
+        }
+        self.corpus = __fuzz_builtin_seeds()
+        self.iterations = 200
+        self.max_len = 64
+    }
+
+    /# Adds a seed input to the corpus (always tried at least once, before any generated mutation). @param input Seed string. #/
+    fn add(input : string) var {
+        self.corpus.append(input)
+    }
+
+    /# Sets the number of trials `fuzz` runs (corpus entries + generated mutations). @param n Trial budget; must be positive. #/
+    fn set_iterations(n : int32) var {
+        self.iterations = n
+    }
+
+    /# Sets the maximum length of a generated or mutated input. @param n Maximum length in characters. #/
+    fn set_max_len(n : int32) var {
+        self.max_len = n
+    }
+
+    /#
+    Runs `target` against the corpus, then against random mutations, up to
+    the configured iteration budget - stopping early and shrinking on the
+    first input that makes `target` throw.
+    @param target  Function under test; throws (any `root.Exception`) on
+                    a failing input, returns normally otherwise.
+    @returns        The outcome (see `FuzzResult`).
+    #/
+    fn fuzz(target : fn(string)) var -> FuzzResult {
+        var result : FuzzResult = FuzzResult()
+        var i : int32 = 0
+        while i < self.iterations {
+            var candidate : string = ""
+            if i < self.corpus.len() {
+                candidate = self.corpus[i]
+            } else {
+                var base : string = self.corpus[self.rng.int_range(0, cast<int64>(self.corpus.len()))]
+                candidate = __fuzz_mutate(self.rng, base, self.max_len)
+            }
+            i = i + 1
+            if __fuzz_still_fails(target, candidate) {
+                var minimal : string = __fuzz_shrink(target, candidate)
+                result.failed = true
+                result.iterations = i
+                result.failing_input = minimal
+                result.message = __fuzz_capture_message(target, minimal)
+                return result
+            }
+        }
+        result.failed = false
+        result.iterations = self.iterations
+        return result
+    }
+}

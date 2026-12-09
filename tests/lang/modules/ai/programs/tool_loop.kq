@@ -1,0 +1,147 @@
+/*
+Test for `ai.run_tools` with `ai.testing.MockModel`: several calls in one turn answered
+in one message, each result tied to its call; an unknown tool, arguments that do not fit
+the schema and an exception of `call` sent back as error results; `max_turns` reached;
+a provider error going through; a model of its own that cannot stream, reached through
+the short form `stream`.
+*/
+
+program test_ai_tool_loop
+
+import io
+import ai
+import ai.schema
+import ai.testing
+import encoding.json
+
+// A model that answers but never streams.
+class NoStream implements ai.Model {
+    fn init() {
+    }
+    fn name() -> string {
+        return "nostream"
+    }
+    fn complete_with(chat : ai.Chat, tools : ai.Toolbox, format : array<ai.schema.Schema>, settings : struct ai.Settings) var -> ai.Reply {
+        throw ai.LlmException("nostream: no reply")
+    }
+    fn stream_with(chat : ai.Chat, tools : ai.Toolbox, settings : struct ai.Settings) var -> ai.Stream {
+        throw ai.LlmException("cannot stream")
+    }
+}
+
+class AddTool extends ai.ToolBase {
+    fn init() {
+        super.init("add", "Adds two integers.",
+                   ai.schema.object().field("a", ai.schema.integer()).field("b", ai.schema.integer()))
+    }
+
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        val sum : int64 = args.get("a").as_int() + args.get("b").as_int()
+        return ai.ToolResult.text(sum.to_string())
+    }
+}
+
+class DiskFull extends root.Exception {
+    fn init() {
+        super.init()
+        self.message = "disk full"
+    }
+}
+
+class BrokenTool extends ai.ToolBase {
+    fn init() {
+        super.init("broken", "Always fails.", ai.schema.object())
+    }
+
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        throw DiskFull()
+    }
+}
+
+fn add_args(a : int64, b : string) -> encoding.json.JsonValue {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set("a", encoding.json.json_int(a))
+    if b.len() > 0 {
+        o.set("b", encoding.json.parse(b))
+    }
+    return o
+}
+
+fn show_results(chat : ai.Chat) {
+    for var m in chat.messages() {
+        for var blk in m.blocks() {
+            if blk.kind() == ai.BlockKind.TOOL_RESULT {
+                val r : ai.ToolResult = blk.result()
+                io.println("  [" + r.call_id() + "] " + r.content() + (r.is_error() ? " (error)" : ""))
+            }
+        }
+    }
+}
+
+fn main() -> int32 {
+    var tools : ai.Toolbox = ai.Toolbox()
+    tools.add(AddTool())
+    tools.add(BrokenTool())
+
+    // Two turns of calls, then an answer.
+    var mock : ai.testing.MockModel = ai.testing.MockModel()
+    var two : ai.Message = ai.Message(ai.Role.ASSISTANT, [
+        ai.Block.of_call(ai.ToolCall("t1", "add", add_args(2, "3"))),
+        ai.Block.of_call(ai.ToolCall("t2", "add", add_args(10, "-4")))])
+    mock.add_reply(ai.Reply(two, ai.StopReason.TOOL_USE, ai.Usage(1, 1), encoding.json.json_null()))
+    var bad : ai.Message = ai.Message(ai.Role.ASSISTANT, [
+        ai.Block.of_call(ai.ToolCall("t3", "multiply", encoding.json.json_object())),
+        ai.Block.of_call(ai.ToolCall("t4", "add", add_args(1, ""))),
+        ai.Block.of_call(ai.ToolCall("t5", "add", add_args(1, "\"2\""))),
+        ai.Block.of_call(ai.ToolCall("t6", "broken", encoding.json.json_object()))])
+    mock.add_reply(ai.Reply(bad, ai.StopReason.TOOL_USE, ai.Usage(1, 1), encoding.json.json_null()))
+    mock.add_text("5 and 6.")
+    var model : ai.Model = mock
+    var chat : ai.Chat = ai.Chat()
+    chat.user("Add things.")
+    var reply : ai.Reply = ai.run_tools(model, chat, tools)
+    io.println("answer: " + reply.text())
+    io.println("calls: " + mock.calls().to_string() + ", messages per call: " + mock.messages_per_call().len().to_string())
+    var counts : array<string> = []
+    for var n in mock.messages_per_call() {
+        counts.append(n.to_string())
+    }
+    io.println("messages seen: " + counts.join(","))
+    io.println("chat messages: " + chat.messages().len().to_string())
+    io.println("tools offered: " + mock.last_tools().join(","))
+    show_results(chat)
+
+    // A model that never stops calling tools.
+    var loop : ai.testing.MockModel = ai.testing.MockModel()
+    var i : int32 = 0
+    while i < 5 {
+        loop.add_tool_call("add", add_args(1, "1"))
+        i = i + 1
+    }
+    var lm : ai.Model = loop
+    var chat2 : ai.Chat = ai.Chat()
+    chat2.user("Loop.")
+    try {
+        _ = ai.run_tools(lm, chat2, tools, max_turns=3)
+    } catch (e : ai.LlmException) {
+        io.println("max_turns: " + e.message + " (calls: " + loop.calls().to_string() + ")")
+    }
+
+    // A failure of the model call itself is not caught by the loop.
+    var empty : ai.testing.MockModel = ai.testing.MockModel()
+    var em : ai.Model = empty
+    try {
+        _ = ai.run_tools(em, chat2, tools)
+    } catch (e : ai.LlmException) {
+        io.println("model failure: " + e.message)
+    }
+
+    // A model of its own, without a base: it cannot stream, and says so through `stream`.
+    var plain : ai.Model = NoStream()
+    try {
+        _ = plain.stream(chat2)
+    } catch (e : ai.LlmException) {
+        io.println(plain.name() + ": " + e.message)
+    }
+    return 0
+}

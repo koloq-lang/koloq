@@ -1,0 +1,237 @@
+/#
+Tests of `koloq gc`, `kqtc.pkg.gc`: liveness-based pruning of `store/` and `build/`
+against every project's recorded lock
+references.
+#/
+program gc_test
+
+import os
+import fs
+import fs.temp
+import io.file
+import test
+import semver
+import kqtc.pkg.gc
+import kqtc.pkg.lock
+import kqtc.pkg.store
+import kqtc.pkg.util
+
+fn _v(text : string) -> semver.Version {
+    return semver.parse(text)
+}
+
+fn _store(tmp : string) -> kqtc.pkg.store.Store {
+    return kqtc.pkg.store.Store(kqtc.pkg.util.join(tmp, "home"), "")
+}
+
+/# Materializes a one-file package; returns its checksum. #/
+fn _materialize(store : kqtc.pkg.store.Store, name : string, version : string, content : string) -> string {
+    var src_dir : string = kqtc.pkg.util.join(store.tmp_dir(), "src-{name}-{version}")
+    fs.mkdir_all(src_dir)
+    io.file.write_file(kqtc.pkg.util.join(src_dir, "lib.kq"), content)
+    return store.materialize(name, _v(version), src_dir, "").checksum()
+}
+
+fn _lockfile(name : string, version : semver.Version, checksum : string) -> kqtc.pkg.lock.Lockfile {
+    var entry : kqtc.pkg.lock.LockEntry = kqtc.pkg.lock.LockEntry(name, version, "git+https://example.com/o/r?tag=v" + version.to_string(), "deadbeef", checksum, [])
+    return kqtc.pkg.lock.Lockfile(cast<int64>(2), [entry])
+}
+
+fn _touch_build_dir(store : kqtc.pkg.store.Store, name : string, version : semver.Version, checksum : string, profile : string, tc : string) -> string {
+    var path : string = kqtc.pkg.util.join(store.build_package_dir(name, version, checksum), "{profile}-{tc}")
+    fs.mkdir_all(path)
+    var zero : array<uint8, 0> = [cast<uint8>(0)]
+    io.file.write_bytes(kqtc.pkg.util.join(path, "{name}.kqs"), zero)
+    return path
+}
+
+/# A lock file on disk at `<tmp>/<dir>/koloq.lock`. #/
+fn _write_lock(tmp : string, dir : string) -> string {
+    var p : string = kqtc.pkg.util.join(kqtc.pkg.util.join(tmp, dir), "koloq.lock")
+    fs.mkdir_all(kqtc.pkg.util.dirname(p))
+    io.file.write_file(p, "# lock\n")
+    return p
+}
+
+fn _same_list(a : array<string, 0>, b : array<string, 0>) -> bool {
+    return a.join("\n") == b.join("\n") and a.len() == b.len()
+}
+
+// --- basic liveness ---
+
+fn test_empty_store_collects_nothing() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var result : kqtc.pkg.gc.GcResult = kqtc.pkg.gc.collect_garbage(store, true)
+    var dry : kqtc.pkg.gc.GcResult = kqtc.pkg.gc.collect_garbage(store, false)
+    test.assert_eq<int32>(result.kept_refs, dry.kept_refs)
+    test.assert_true(_same_list(result.stale_refs, dry.stale_refs), "stale_refs equal")
+    test.assert_true(_same_list(result.removed_sources, dry.removed_sources), "removed_sources equal")
+    test.assert_true(_same_list(result.removed_build_artifacts, dry.removed_build_artifacts), "removed_build_artifacts equal")
+    test.assert_true(_same_list(result.removed_clones, dry.removed_clones), "removed_clones equal")
+    test.assert_eq<int32>(result.removed_sources.len(), 0)
+    test.assert_eq<int32>(result.removed_build_artifacts.len(), 0)
+    test.assert_eq<int32>(result.stale_refs.len(), 0)
+    test.assert_eq<int32>(result.kept_refs, 0)
+    fs.remove_dir(tmp, true)
+}
+
+fn test_unreferenced_source_is_reported_and_removed() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var checksum : string = _materialize(store, "orphan", "1.0.0", "// v1\n")
+    var path : string = store.source_path("orphan", _v("1.0.0"), checksum)
+    test.assert_true(fs.is_dir(path), "materialized")
+
+    var dry : kqtc.pkg.gc.GcResult = kqtc.pkg.gc.collect_garbage(store, false)
+    test.assert_true(_same_list(dry.removed_sources, [path]), "dry: {dry.removed_sources.join(",")}")
+    test.assert_true(fs.is_dir(path), "dry run: untouched")
+
+    var real : kqtc.pkg.gc.GcResult = kqtc.pkg.gc.collect_garbage(store, true)
+    test.assert_true(_same_list(real.removed_sources, [path]), "real: {real.removed_sources.join(",")}")
+    test.assert_false(fs.exists(path), "removed")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_referenced_source_is_kept() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var checksum : string = _materialize(store, "kept", "1.0.0", "// v1\n")
+    var path : string = store.source_path("kept", _v("1.0.0"), checksum)
+
+    var lockfile_path : string = _write_lock(tmp, "project")
+    store.record_ref(lockfile_path, _lockfile("kept", _v("1.0.0"), checksum), "")
+
+    var result : kqtc.pkg.gc.GcResult = kqtc.pkg.gc.collect_garbage(store, true)
+    test.assert_false(result.removed_sources.contains(path), "not removed")
+    test.assert_true(fs.is_dir(path), "kept")
+    test.assert_eq<int32>(result.kept_refs, 1)
+    fs.remove_dir(tmp, true)
+}
+
+fn test_ref_with_missing_lockfile_is_stale_and_does_not_keep_content_alive() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var checksum : string = _materialize(store, "gone-project-dep", "1.0.0", "// v1\n")
+    var path : string = store.source_path("gone-project-dep", _v("1.0.0"), checksum)
+
+    // Never created on disk.
+    var lockfile_path : string = kqtc.pkg.util.join(kqtc.pkg.util.join(tmp, "project"), "koloq.lock")
+    store.record_ref(lockfile_path, _lockfile("gone-project-dep", _v("1.0.0"), checksum), "")
+    var ref_path : string = kqtc.pkg.util.join(store.refs_dir(), fs.list_dir(store.refs_dir(), false)[0])
+
+    var dry : kqtc.pkg.gc.GcResult = kqtc.pkg.gc.collect_garbage(store, false)
+    test.assert_true(_same_list(dry.stale_refs, [ref_path]), "stale: {dry.stale_refs.join(",")}")
+    test.assert_true(dry.removed_sources.contains(path), "content not kept alive")
+    test.assert_eq<int32>(dry.kept_refs, 0)
+    test.assert_true(fs.is_file(ref_path), "dry run: ref file untouched")
+
+    _ = kqtc.pkg.gc.collect_garbage(store, true)
+    test.assert_false(fs.exists(path), "content removed")
+    test.assert_false(fs.exists(ref_path), "stale ref itself is cleaned up")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_two_projects_sharing_content_both_must_go_before_it_is_pruned() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var checksum : string = _materialize(store, "shared", "1.0.0", "// v1\n")
+    var path : string = store.source_path("shared", _v("1.0.0"), checksum)
+
+    var lock_a : string = _write_lock(tmp, "a")
+    store.record_ref(lock_a, _lockfile("shared", _v("1.0.0"), checksum), "")
+    var lock_b : string = _write_lock(tmp, "b")
+    store.record_ref(lock_b, _lockfile("shared", _v("1.0.0"), checksum), "")
+
+    _ = kqtc.pkg.gc.collect_garbage(store, true)
+    test.assert_true(fs.is_dir(path), "both still reference it")
+
+    fs.remove(lock_a)
+    var result : kqtc.pkg.gc.GcResult = kqtc.pkg.gc.collect_garbage(store, true)
+    test.assert_true(fs.is_dir(path), "b still references it")
+    test.assert_eq<int32>(result.kept_refs, 1)
+
+    fs.remove(lock_b)
+    result = kqtc.pkg.gc.collect_garbage(store, true)
+    test.assert_false(fs.exists(path), "pruned")
+    test.assert_eq<int32>(result.kept_refs, 0)
+    fs.remove_dir(tmp, true)
+}
+
+// --- build artifacts ---
+
+fn test_unreferenced_build_artifact_is_pruned() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var checksum : string = _materialize(store, "buildorphan", "1.0.0", "// v1\n")
+    var artifact_dir : string = _touch_build_dir(store, "buildorphan", _v("1.0.0"), checksum, "debug", "0.1.0")
+    var package_dir : string = store.build_package_dir("buildorphan", _v("1.0.0"), checksum)
+    test.assert_true(fs.is_dir(artifact_dir), "artifact dir")
+
+    var result : kqtc.pkg.gc.GcResult = kqtc.pkg.gc.collect_garbage(store, true)
+    test.assert_true(result.removed_build_artifacts.contains(package_dir), "reported: {result.removed_build_artifacts.join(",")}")
+    test.assert_false(fs.exists(package_dir), "removed")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_referenced_build_artifact_is_kept_regardless_of_profile() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var checksum : string = _materialize(store, "buildkept", "1.0.0", "// v1\n")
+    _ = _touch_build_dir(store, "buildkept", _v("1.0.0"), checksum, "release", "0.1.0")
+    var package_dir : string = store.build_package_dir("buildkept", _v("1.0.0"), checksum)
+
+    var lockfile_path : string = _write_lock(tmp, "project")
+    store.record_ref(lockfile_path, _lockfile("buildkept", _v("1.0.0"), checksum), "")
+
+    _ = kqtc.pkg.gc.collect_garbage(store, true)
+    test.assert_true(fs.is_dir(package_dir), "kept")
+    fs.remove_dir(tmp, true)
+}
+
+// --- housekeeping ---
+
+fn test_removing_the_only_version_prunes_the_empty_name_directory_too() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    _ = _materialize(store, "onlyversion", "1.0.0", "// v1\n")
+    var name_dir : string = kqtc.pkg.util.join(store.store_dir(), "onlyversion")
+    test.assert_true(fs.is_dir(name_dir), "name dir")
+
+    _ = kqtc.pkg.gc.collect_garbage(store, true)
+    test.assert_false(fs.exists(name_dir), "pruned")
+    fs.remove_dir(tmp, true)
+}
+
+// Revision 3: clones are collected like store entries -- a clone no known project's
+// ref names is garbage (they used to be kept forever).
+fn test_an_unreferenced_clone_is_pruned_but_not_in_a_dry_run() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    fs.mkdir_all(store.git_dir())
+    var clone_dir : string = kqtc.pkg.util.join(kqtc.pkg.util.join(kqtc.pkg.util.join(store.git_dir(), "example.com"), "o"), "r.git")
+    fs.mkdir_all(clone_dir)
+
+    var dry : kqtc.pkg.gc.GcResult = kqtc.pkg.gc.collect_garbage(store, false)
+    test.assert_true(_same_list(dry.removed_clones, [kqtc.pkg.util.normpath(clone_dir)]), "dry: {dry.removed_clones.join(",")}")
+    test.assert_true(fs.is_dir(clone_dir), "dry run: untouched")
+    _ = kqtc.pkg.gc.collect_garbage(store, true)
+    test.assert_false(fs.exists(clone_dir), "pruned")
+    fs.remove_dir(tmp, true)
+}
+
+fn main() {
+    var suite : test.TestSuite = test.TestSuite("kqtc.pkg.gc")
+    suite.add("empty_store_collects_nothing", test_empty_store_collects_nothing)
+    suite.add("unreferenced_source_is_reported_and_removed", test_unreferenced_source_is_reported_and_removed)
+    suite.add("referenced_source_is_kept", test_referenced_source_is_kept)
+    suite.add("ref_with_missing_lockfile_is_stale_and_does_not_keep_content_alive", test_ref_with_missing_lockfile_is_stale_and_does_not_keep_content_alive)
+    suite.add("two_projects_sharing_content_both_must_go_before_it_is_pruned", test_two_projects_sharing_content_both_must_go_before_it_is_pruned)
+    suite.add("unreferenced_build_artifact_is_pruned", test_unreferenced_build_artifact_is_pruned)
+    suite.add("referenced_build_artifact_is_kept_regardless_of_profile", test_referenced_build_artifact_is_kept_regardless_of_profile)
+    suite.add("removing_the_only_version_prunes_the_empty_name_directory_too", test_removing_the_only_version_prunes_the_empty_name_directory_too)
+    suite.add("an_unreferenced_clone_is_pruned_but_not_in_a_dry_run", test_an_unreferenced_clone_is_pruned_but_not_in_a_dry_run)
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add_suite(suite)
+    os.exit(runner.run_and_report())
+}

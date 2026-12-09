@@ -1,0 +1,1031 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module kqtc.frontend.parser
+
+import convert
+import kqtc.frontend.token
+import kqtc.frontend.ast
+import kqtc.frontend.errors
+import unicode
+
+// Expressions. An `expr` node holds its operands and operators as a flat list
+// of parts in evaluation order (operands first, then the operator: `a b +`),
+// except `and`/`or` (a `expr_logical` tree, the right side evaluated only when
+// needed), the ternary and lambdas.
+//
+// Levels, loosest first: `and` `or` `&` `|` `^` (one level, left to right),
+// then `== != < > <= >= is isfrom in`, then `..`, then `<< >>`, then `+ -`,
+// then `* / /: %`, then prefix `- not ~` and the operands.
+
+/#
+An expression that runs only sometimes or again and again (`p.lazy_depth`): the head of a
+chain in it (`(10 / x).to_string()`) gets its value there, each time it runs.
+#/
+fn parse_lazy_expression(var p : Parser) -> int32 {
+    var mark : int32 = p.lazy_pending.len()
+    var e : int32 = -1
+    p.enter_lazy()
+    try {
+        e = kqtc.frontend.parser.parse_expression(p)
+    } finally {
+        p.exit_lazy()
+    }
+    kqtc.frontend.parser.close_lazy(p, mark, e)
+    return e
+}
+
+/#
+The chain-head variables taken out since `mark` in a part of an expression that runs only
+sometimes or again and again: `root`, that part, gives them their values (`Attr.LAZY_ROOT`).
+#/
+fn close_lazy(var p : Parser, mark : int32, root : int32) {
+    var i : int32 = mark
+    while i < p.lazy_pending.len() {
+        p.tree.set_int(p.lazy_pending[i], kqtc.frontend.ast.Attr.LAZY_ROOT, cast<int64>(root))
+        i = i + 1
+    }
+    p.lazy_pending.truncate(mark)
+}
+
+/# `<expression>` #/
+fn parse_expression(var p : Parser) -> int32 {
+    var e : int32 = p.here(kqtc.frontend.ast.NodeKind.EXPR)
+    if p.at(kqtc.frontend.token.TokenKind.NEW) {
+        kqtc.frontend.parser._new(p, e)
+        return e
+    }
+    if p.at(kqtc.frontend.token.TokenKind.SPAWN) {
+        kqtc.frontend.parser._spawn(p, e)
+        return e
+    }
+    kqtc.frontend.parser._main(p, e)
+    return e
+}
+
+/#
+The expression of a format tag: the whole token stream is one expression, whose
+nodes go to `tree` -- the tree of the unit the string belongs to. -1 after an
+error (reported); what follows the expression is an error.
+#/
+export fn parse_tag_expression(var p : Parser, tree : kqtc.frontend.ast.Ast) -> int32 {
+    p.tree = tree
+    var e : int32 = -1
+    try {
+        e = kqtc.frontend.parser.parse_expression(p)
+        if not p.at(kqtc.frontend.token.TokenKind.EOF) {
+            p.report(kqtc.frontend.errors.UNEXPECTED_TOKEN, "unexpected " + p.describe_current() + " after the expression of a format tag")
+            e = -1
+        }
+    } catch (err : ParseError) {
+        e = -1
+    }
+    return e
+}
+
+/# `<value_expression>`: an arithmetic expression (array sizes, enum values, the keys of a `{ }` literal). #/
+fn value_expression(var p : Parser) -> int32 {
+    var e : int32 = p.here(kqtc.frontend.ast.NodeKind.EXPR)
+    kqtc.frontend.parser._arith(p, e)
+    return e
+}
+
+fn _parts(var p : Parser, dst : int32, src : int32) {
+    p.tree.move_children(src, kqtc.frontend.ast.Role.PARTS, dst)
+}
+
+fn _part(var p : Parser, e : int32, part : int32) {
+    p.attach(e, kqtc.frontend.ast.Role.PARTS, part)
+}
+
+/# An operator node positioned at the current token (an operator takes the position after its token). #/
+fn _op(var p : Parser, kind : enum kqtc.frontend.ast.NodeKind) -> int32 {
+    return p.here(kind)
+}
+
+/#
+The logic level (appendix C of the guide): `or` under `and`, under `not`,
+under the comparisons, under `|`, `^`, `&` -- `and`/`or` short-circuit trees,
+the bitwise operators flat folds into their comparison operand; then `? :`.
+#/
+fn _main(var p : Parser, main : int32) {
+    var acc : int32 = kqtc.frontend.parser._coalesce_level(p)
+    if p.consumed(kqtc.frontend.token.TokenKind.QUESTION_MARK) {
+        var ternary : int32 = p.here(kqtc.frontend.ast.NodeKind.EXPR_TERNARY)
+        p.attach(ternary, kqtc.frontend.ast.Role.CONDITION, acc)
+        // Only one branch runs.
+        p.attach(ternary, kqtc.frontend.ast.Role.THEN, kqtc.frontend.parser.parse_lazy_expression(p))
+        if not p.consumed(kqtc.frontend.token.TokenKind.COLON) {
+            return
+        }
+        p.attach(ternary, kqtc.frontend.ast.Role.ELSE, kqtc.frontend.parser.parse_lazy_expression(p))
+        kqtc.frontend.parser._part(p, main, ternary)
+        return
+    }
+    if p.tree.kinds[acc] == kqtc.frontend.ast.NodeKind.EXPR_LOGICAL {
+        kqtc.frontend.parser._part(p, main, acc)
+    } else {
+        kqtc.frontend.parser._parts(p, main, acc)
+    }
+}
+
+/# The `or` level: `and` levels joined by `or`. #/
+fn _or_level(var p : Parser) -> int32 {
+    var acc : int32 = kqtc.frontend.parser._and_level(p)
+    while p.consumed(kqtc.frontend.token.TokenKind.OR) {
+        var op : int32 = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_OR)
+        acc = kqtc.frontend.parser._logical(p, op, acc, false)
+    }
+    return acc
+}
+
+/# The expression a level gave, `acc`, as an `EXPR` node: itself, or one that holds it. #/
+fn _as_expression(var p : Parser, acc : int32) -> int32 {
+    if p.tree.kinds[acc] == kqtc.frontend.ast.NodeKind.EXPR {
+        return acc
+    }
+    var e : int32 = p.node(kqtc.frontend.ast.NodeKind.EXPR, p.tree.lines[acc], p.tree.columns[acc])
+    kqtc.frontend.parser._part(p, e, acc)
+    return e
+}
+
+/# The `??` level, under the conditional: `or` levels joined by `??`, from the right (`a ?? b ?? c` is `a ?? (b ?? c)`). #/
+fn _coalesce_level(var p : Parser) -> int32 {
+    var acc : int32 = kqtc.frontend.parser._or_level(p)
+    if not p.at(kqtc.frontend.token.TokenKind.COALESCE) {
+        return acc
+    }
+    var c : int32 = p.here(kqtc.frontend.ast.NodeKind.EXPR_COALESCE)
+    p.next()
+    p.attach(c, kqtc.frontend.ast.Role.LEFT, kqtc.frontend.parser._as_expression(p, acc))
+    // The right operand runs only when the left one is nil.
+    var mark : int32 = p.lazy_pending.len()
+    var right : int32 = -1
+    p.enter_lazy()
+    try {
+        right = kqtc.frontend.parser._coalesce_level(p)
+    } finally {
+        p.exit_lazy()
+    }
+    var operand : int32 = kqtc.frontend.parser._as_expression(p, right)
+    kqtc.frontend.parser.close_lazy(p, mark, operand)
+    p.attach(c, kqtc.frontend.ast.Role.RIGHT, operand)
+    var holder : int32 = p.node(kqtc.frontend.ast.NodeKind.EXPR, p.tree.lines[c], p.tree.columns[c])
+    kqtc.frontend.parser._part(p, holder, c)
+    return holder
+}
+
+/#
+`left op right`, `op` an `and` (its right operand a `not` level) or an `or`
+(an `and` level): the right operand may not run (`p.lazy_depth`); a logical right operand is
+carried by a flat expression.
+#/
+fn _logical(var p : Parser, op : int32, left : int32, is_and : bool) -> int32 {
+    var mark : int32 = p.lazy_pending.len()
+    var right : int32 = -1
+    p.enter_lazy()
+    try {
+        if is_and {
+            right = kqtc.frontend.parser._not_level(p)
+        } else {
+            right = kqtc.frontend.parser._and_level(p)
+        }
+    } finally {
+        p.exit_lazy()
+    }
+    if p.tree.kinds[right] == kqtc.frontend.ast.NodeKind.EXPR_LOGICAL {
+        var carrier : int32 = p.node(kqtc.frontend.ast.NodeKind.EXPR, p.tree.lines[right], p.tree.columns[right])
+        kqtc.frontend.parser._part(p, carrier, right)
+        right = carrier
+    }
+    kqtc.frontend.parser.close_lazy(p, mark, right)
+    var logical : int32 = p.node(kqtc.frontend.ast.NodeKind.EXPR_LOGICAL, p.tree.lines[op], p.tree.columns[op])
+    p.attach(logical, kqtc.frontend.ast.Role.OP, op)
+    p.attach(logical, kqtc.frontend.ast.Role.LEFT, left)
+    p.attach(logical, kqtc.frontend.ast.Role.RIGHT, right)
+    return logical
+}
+
+/# `<not> { and <not> }` #/
+fn _and_level(var p : Parser) -> int32 {
+    var acc : int32 = kqtc.frontend.parser._not_level(p)
+    while p.consumed(kqtc.frontend.token.TokenKind.AND) {
+        var op : int32 = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_AND)
+        acc = kqtc.frontend.parser._logical(p, op, acc, true)
+    }
+    return acc
+}
+
+/# `[ not ] <relational>` #/
+fn _not_level(var p : Parser) -> int32 {
+    var operand : int32 = p.here(kqtc.frontend.ast.NodeKind.EXPR)
+    var neg : bool = p.consumed(kqtc.frontend.token.TokenKind.NOT)
+    kqtc.frontend.parser._relational(p, operand)
+    if neg {
+        kqtc.frontend.parser._part(p, operand, kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_NOT))
+    }
+    return operand
+}
+
+/# The relational level: `== != > < >= <= is isfrom in`, left to right. #/
+fn _relational(var p : Parser, e : int32) {
+    var op : int32 = -1
+    var tested : bool = false
+    while true {
+        if tested and kqtc.frontend.parser._type_follows(p) {
+            // A type only a type test reads: `<` is no comparison there, `fn` and `variant` start no value.
+            var to : int32 = p.here(kqtc.frontend.ast.NodeKind.TYPE_OF)
+            p.attach(to, kqtc.frontend.ast.Role.TYPE, kqtc.frontend.parser.parse_type(p))
+            kqtc.frontend.parser._part(p, e, to)
+        } else {
+            kqtc.frontend.parser._bit_or(p, e)
+        }
+        if op >= 0 {
+            kqtc.frontend.parser._part(p, e, op)
+        }
+        var kind : enum kqtc.frontend.ast.NodeKind = kqtc.frontend.parser._relational_kind(p.t.cur_kind)
+        if kind == kqtc.frontend.ast.NodeKind.ROOT {
+            break
+        }
+        p.next()
+        op = kqtc.frontend.parser._op(p, kind)
+        tested = kind == kqtc.frontend.ast.NodeKind.OP_IS or kind == kqtc.frontend.ast.NodeKind.OP_ISFROM
+    }
+}
+
+/#
+Whether a type written for a test comes next: `variant<...>`, `fn(...)`,
+`future<...>`, or a generic `G<...>`, `module.G<...>` -- a dotted name right
+before `<`. The tokens read to see it are given back.
+#/
+fn _type_follows(var p : Parser) -> bool {
+    if p.at(kqtc.frontend.token.TokenKind.VARIANT) or p.at(kqtc.frontend.token.TokenKind.FN) or p.at(kqtc.frontend.token.TokenKind.FUTURE) {
+        return true
+    }
+    if not p.at(kqtc.frontend.token.TokenKind.IDENT) {
+        return false
+    }
+    if not p.peek_is(kqtc.frontend.token.TokenKind.DOT) {
+        return p.peek_is(kqtc.frontend.token.TokenKind.LT)
+    }
+    var saved : TokenState = p.save()
+    var generic : bool = false
+    while p.at(kqtc.frontend.token.TokenKind.IDENT) {
+        if p.peek_is(kqtc.frontend.token.TokenKind.LT) {
+            generic = true
+            break
+        }
+        if not p.peek_is(kqtc.frontend.token.TokenKind.DOT) {
+            break
+        }
+        p.next()
+        p.next()
+    }
+    p.restore(saved)
+    return generic
+}
+
+fn _relational_kind(kind : enum kqtc.frontend.token.TokenKind) -> enum kqtc.frontend.ast.NodeKind {
+    if kind == kqtc.frontend.token.TokenKind.EQ {
+        return kqtc.frontend.ast.NodeKind.OP_EQ
+    }
+    if kind == kqtc.frontend.token.TokenKind.NOT_EQ {
+        return kqtc.frontend.ast.NodeKind.OP_NOT_EQ
+    }
+    if kind == kqtc.frontend.token.TokenKind.GT {
+        return kqtc.frontend.ast.NodeKind.OP_GT
+    }
+    if kind == kqtc.frontend.token.TokenKind.LT {
+        return kqtc.frontend.ast.NodeKind.OP_LT
+    }
+    if kind == kqtc.frontend.token.TokenKind.GTE {
+        return kqtc.frontend.ast.NodeKind.OP_GTE
+    }
+    if kind == kqtc.frontend.token.TokenKind.LTE {
+        return kqtc.frontend.ast.NodeKind.OP_LTE
+    }
+    if kind == kqtc.frontend.token.TokenKind.IS {
+        return kqtc.frontend.ast.NodeKind.OP_IS
+    }
+    if kind == kqtc.frontend.token.TokenKind.ISFROM {
+        return kqtc.frontend.ast.NodeKind.OP_ISFROM
+    }
+    if kind == kqtc.frontend.token.TokenKind.IN {
+        return kqtc.frontend.ast.NodeKind.OP_IN
+    }
+    return kqtc.frontend.ast.NodeKind.ROOT
+}
+
+/# `<bit_xor> { | <bit_xor> }` #/
+fn _bit_or(var p : Parser, e : int32) {
+    var op : int32 = -1
+    while true {
+        kqtc.frontend.parser._bit_xor(p, e)
+        if op >= 0 {
+            kqtc.frontend.parser._part(p, e, op)
+        }
+        if p.consumed(kqtc.frontend.token.TokenKind.BIT_OR) {
+            op = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_BIT_OR)
+        } else {
+            break
+        }
+    }
+}
+
+/# `<bit_and> { ^ <bit_and> }` #/
+fn _bit_xor(var p : Parser, e : int32) {
+    var op : int32 = -1
+    while true {
+        kqtc.frontend.parser._bit_and(p, e)
+        if op >= 0 {
+            kqtc.frontend.parser._part(p, e, op)
+        }
+        if p.consumed(kqtc.frontend.token.TokenKind.BIT_XOR) {
+            op = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_BIT_XOR)
+        } else {
+            break
+        }
+    }
+}
+
+/# `<range> { & <range> }` #/
+fn _bit_and(var p : Parser, e : int32) {
+    var op : int32 = -1
+    while true {
+        kqtc.frontend.parser._range(p, e)
+        if op >= 0 {
+            kqtc.frontend.parser._part(p, e, op)
+        }
+        if p.consumed(kqtc.frontend.token.TokenKind.BIT_AND) {
+            op = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_BIT_AND)
+        } else {
+            break
+        }
+    }
+}
+
+/# `<shift> [ .. <shift> ]`: a range operator holding both bounds, or the shift's parts. #/
+fn _range(var p : Parser, e : int32) {
+    var low : int32 = p.here(kqtc.frontend.ast.NodeKind.EXPR)
+    kqtc.frontend.parser._shift(p, low)
+    if p.consumed(kqtc.frontend.token.TokenKind.RANGE) {
+        // `a..=b`, its upper bound included: the range `a..b + 1` of integers
+        var inclusive : bool = p.consumed(kqtc.frontend.token.TokenKind.ASSIGN)
+        var high : int32 = p.here(kqtc.frontend.ast.NodeKind.EXPR)
+        kqtc.frontend.parser._shift(p, high)
+        var high_parts : array<int32> = p.tree.children(high, kqtc.frontend.ast.Role.PARTS)
+        if inclusive and high_parts.len() == 1 and p.tree.kinds[high_parts[0]] == kqtc.frontend.ast.NodeKind.LIT_CHAR {
+            // `'a'..='z'`: a character takes no arithmetic, the bound is the character after it
+            var written : array<int32> = unicode.code_points(p.tree.texts[high_parts[0]])
+            if written.len() == 1 {
+                p.tree.texts[high_parts[0]] = cast<string>(cast<char>(written[0] + 1))
+            }
+        } else if inclusive {
+            kqtc.frontend.parser._part(p, high, p.tree.add_text(kqtc.frontend.ast.NodeKind.LIT_INT, p.tree.lines[high], p.tree.columns[high], "1"))
+            kqtc.frontend.parser._part(p, high, kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_PLUS))
+        }
+        var r : int32 = p.here(kqtc.frontend.ast.NodeKind.RANGE)
+        p.attach(r, kqtc.frontend.ast.Role.MIN, low)
+        p.attach(r, kqtc.frontend.ast.Role.MAX, high)
+        kqtc.frontend.parser._part(p, e, r)
+    } else {
+        kqtc.frontend.parser._parts(p, e, low)
+    }
+}
+
+/# `<arith> { (<< | >>) <arith> }` #/
+fn _shift(var p : Parser, e : int32) {
+    var op : int32 = -1
+    while true {
+        kqtc.frontend.parser._arith(p, e)
+        if op >= 0 {
+            kqtc.frontend.parser._part(p, e, op)
+        }
+        if p.consumed(kqtc.frontend.token.TokenKind.SHL) {
+            op = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_SHL)
+        } else if p.consumed(kqtc.frontend.token.TokenKind.SHR) {
+            op = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_SHR)
+        } else {
+            break
+        }
+    }
+}
+
+/#
+Whether the `-` ahead begins a line and a negative number a `:` or a `,` follows: the pattern of
+a match's next branch (`-1: ...`), which ends the expression before it.
+#/
+fn _negative_pattern_ahead(var p : Parser) -> bool {
+    if p.t.cur_line <= p.last_line {
+        return false
+    }
+    var saved : TokenState = p.save()
+    var last : int32 = p.last_line
+    p.next()
+    var number : bool = p.at(kqtc.frontend.token.TokenKind.INT_LIT) or p.at(kqtc.frontend.token.TokenKind.FLOAT_LIT)
+    var pattern : bool = false
+    if number {
+        p.next()
+        pattern = p.at(kqtc.frontend.token.TokenKind.COLON) or p.at(kqtc.frontend.token.TokenKind.COMMA)
+    }
+    p.restore(saved)
+    p.last_line = last
+    return pattern
+}
+
+/# `<term> { (+ | -) <term> }` #/
+fn _arith(var p : Parser, e : int32) {
+    var op : int32 = -1
+    while true {
+        kqtc.frontend.parser._term(p, e)
+        if op >= 0 {
+            kqtc.frontend.parser._part(p, e, op)
+        }
+        if p.at(kqtc.frontend.token.TokenKind.MINUS) and kqtc.frontend.parser._negative_pattern_ahead(p) {
+            // `-1:` on a line of its own: the pattern of the next branch of a match
+            break
+        }
+        if p.consumed(kqtc.frontend.token.TokenKind.PLUS) {
+            op = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_PLUS)
+        } else if p.consumed(kqtc.frontend.token.TokenKind.MINUS) {
+            op = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_MINUS)
+        } else {
+            break
+        }
+    }
+}
+
+/# `<factor> { (* | / | /: | %) <factor> }` #/
+fn _term(var p : Parser, e : int32) {
+    var op : int32 = -1
+    while true {
+        kqtc.frontend.parser.factor(p, e)
+        if op >= 0 {
+            kqtc.frontend.parser._part(p, e, op)
+        }
+        if p.consumed(kqtc.frontend.token.TokenKind.ASTERISK) {
+            op = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_MUL)
+        } else if p.consumed(kqtc.frontend.token.TokenKind.SLASH) {
+            op = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_DIV)
+        } else if p.consumed(kqtc.frontend.token.TokenKind.FLOORDIV) {
+            op = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_FLOORDIV)
+        } else if p.consumed(kqtc.frontend.token.TokenKind.PERCENT) {
+            op = kqtc.frontend.parser._op(p, kqtc.frontend.ast.NodeKind.OP_MOD)
+        } else {
+            break
+        }
+    }
+}
+
+/# Whether the token starts a type used as an operand (`int8 is signed`, `array<int8> is ...`). #/
+fn _is_type_operand(kind : enum kqtc.frontend.token.TokenKind) -> bool {
+    return kqtc.frontend.parser._primitive(kind) != kqtc.frontend.ast.NodeKind.ROOT
+        or kind == kqtc.frontend.token.TokenKind.STRING or kind == kqtc.frontend.token.TokenKind.ARRAY
+        or kind == kqtc.frontend.token.TokenKind.MAP or kind == kqtc.frontend.token.TokenKind.POINTER
+        or kind == kqtc.frontend.token.TokenKind.ITERATOR or kind == kqtc.frontend.token.TokenKind.TUPLE
+        or kqtc.frontend.parser._is_family(kind)
+}
+
+/#
+`<factor>`: prefix operators (`-` `not` `~`, `+` ignored), then an operand:
+a path, a literal, a parenthesized expression or tuple, a list, a map or struct
+literal, a lambda, an address, a type, a cast, `new`, `spawn`, `mov`, `clone`, `freeze`.
+The prefix operators follow the operand.
+#/
+fn factor(var p : Parser, e : int32) {
+    var prefix : array<int32> = []
+    while p.at(kqtc.frontend.token.TokenKind.PLUS) or p.at(kqtc.frontend.token.TokenKind.MINUS) or p.at(kqtc.frontend.token.TokenKind.NOT) or p.at(kqtc.frontend.token.TokenKind.BIT_NOT) {
+        if p.at(kqtc.frontend.token.TokenKind.MINUS) {
+            prefix.append(p.here(kqtc.frontend.ast.NodeKind.OP_NEG))
+        } else if p.at(kqtc.frontend.token.TokenKind.NOT) {
+            prefix.append(p.here(kqtc.frontend.ast.NodeKind.OP_NOT))
+        } else if p.at(kqtc.frontend.token.TokenKind.BIT_NOT) {
+            prefix.append(p.here(kqtc.frontend.ast.NodeKind.OP_BIT_NOT))
+        }
+        p.next()
+    }
+    var k : enum kqtc.frontend.token.TokenKind = p.t.cur_kind
+    if k == kqtc.frontend.token.TokenKind.BANG {
+        // `!x`: the negation of another language; an operand that starts nowhere
+        // would end the expression silently, and the error fall on what follows.
+        p.fail_suggest(kqtc.frontend.errors.UNEXPECTED_TOKEN, "`!` is no operator in Koloq", "write `not` for a negation (`not done`); `!=` compares")
+    }
+    if k == kqtc.frontend.token.TokenKind.IDENT or k == kqtc.frontend.token.TokenKind.ACTOR {
+        var id : int32 = kqtc.frontend.parser.path(p, true)
+        if kqtc.frontend.parser.dotted(p, id) == "r" and p.at(kqtc.frontend.token.TokenKind.STR) {
+            // `r"..."`: a raw string (the prefix operators are dropped).
+            var verbatim : string = p.t.cur_text
+            var raw_line : int32 = p.t.cur_line
+            var raw_column : int32 = p.t.cur_column
+            var raw : int32 = kqtc.frontend.parser.literal(p)
+            p.flag(raw, kqtc.frontend.ast.Attr.RAW)
+            p.tree.texts[raw] = verbatim
+            // A chain after it, as after any literal.
+            kqtc.frontend.parser._part(p, e, kqtc.frontend.parser._chain_on_literal(p, raw, raw_line, raw_column))
+            return
+        }
+        if p.at(kqtc.frontend.token.TokenKind.LBRACE) and kqtc.frontend.parser._qualified_literal_ahead(p, id) {
+            // `Shape.Circle { r: 2.0 }`: a struct literal of the case its path names
+            var line4 : int32 = p.tree.lines[id]
+            var column4 : int32 = p.tree.columns[id]
+            p.consume(kqtc.frontend.token.TokenKind.LBRACE)
+            var typed : int32 = kqtc.frontend.parser._key_values(p)
+            p.consume(kqtc.frontend.token.TokenKind.RBRACE)
+            var named : int32 = p.node(kqtc.frontend.ast.NodeKind.TYPE_USER, line4, column4)
+            p.attach(named, kqtc.frontend.ast.Role.NAME, id)
+            p.attach(typed, kqtc.frontend.ast.Role.TYPE, named)
+            kqtc.frontend.parser._part(p, e, kqtc.frontend.parser._chain_on_literal(p, typed, line4, column4))
+            kqtc.frontend.parser._prefix(p, e, prefix)
+            return
+        }
+        kqtc.frontend.parser._part(p, e, id)
+        kqtc.frontend.parser._prefix(p, e, prefix)
+        return
+    }
+    if k == kqtc.frontend.token.TokenKind.SELF or k == kqtc.frontend.token.TokenKind.SUPER or k == kqtc.frontend.token.TokenKind.GLOBAL {
+        kqtc.frontend.parser._part(p, e, kqtc.frontend.parser.path(p, true))
+    } else if k == kqtc.frontend.token.TokenKind.SPAWN {
+        kqtc.frontend.parser._spawn(p, e)
+    } else if k == kqtc.frontend.token.TokenKind.AWAIT or k == kqtc.frontend.token.TokenKind.ASYNC {
+        p.fail(kqtc.frontend.errors.UNEXPECTED_TOKEN, "`" + p.t.cur_text + "` starts a statement or the value of a declaration or an assignment (`var x = await a.m()`), not part of an expression: assign it to a variable first")
+    } else if k == kqtc.frontend.token.TokenKind.NEW {
+        kqtc.frontend.parser._new(p, e)
+    } else if k == kqtc.frontend.token.TokenKind.MOV or k == kqtc.frontend.token.TokenKind.CLONE or k == kqtc.frontend.token.TokenKind.FREEZE {
+        // `mov x` / `clone x` / `freeze x`: the operand wrapped.
+        var line : int32 = p.t.cur_line
+        var column : int32 = p.t.cur_column
+        p.next()
+        var inner : int32 = p.node(kqtc.frontend.ast.NodeKind.EXPR, line, column)
+        kqtc.frontend.parser.factor(p, inner)
+        var wrap : int32 = match (k) {
+            kqtc.frontend.token.TokenKind.MOV: p.node(kqtc.frontend.ast.NodeKind.MOVE, line, column)
+            kqtc.frontend.token.TokenKind.FREEZE: p.node(kqtc.frontend.ast.NodeKind.FREEZE, line, column)
+            _: p.node(kqtc.frontend.ast.NodeKind.CLONE, line, column)
+        }
+        p.attach(wrap, kqtc.frontend.ast.Role.VALUE, inner)
+        kqtc.frontend.parser._part(p, e, wrap)
+    } else if k == kqtc.frontend.token.TokenKind.LPAREN {
+        kqtc.frontend.parser._parenthesized(p, e)
+    } else if k == kqtc.frontend.token.TokenKind.LBRACKET {
+        var line2 : int32 = p.t.cur_line
+        var column2 : int32 = p.t.cur_column
+        p.consume(kqtc.frontend.token.TokenKind.LBRACKET)
+        var list : int32 = kqtc.frontend.parser._list(p)
+        p.consume(kqtc.frontend.token.TokenKind.RBRACKET)
+        kqtc.frontend.parser._part(p, e, kqtc.frontend.parser._chain_on_literal(p, list, line2, column2))
+    } else if k == kqtc.frontend.token.TokenKind.LBRACE {
+        var line3 : int32 = p.t.cur_line
+        var column3 : int32 = p.t.cur_column
+        p.consume(kqtc.frontend.token.TokenKind.LBRACE)
+        var kv : int32 = kqtc.frontend.parser._key_values(p)
+        p.consume(kqtc.frontend.token.TokenKind.RBRACE)
+        kqtc.frontend.parser._part(p, e, kqtc.frontend.parser._chain_on_literal(p, kv, line3, column3))
+    } else if k == kqtc.frontend.token.TokenKind.BIT_OR or k == kqtc.frontend.token.TokenKind.OR {
+        kqtc.frontend.parser._part(p, e, kqtc.frontend.parser._lambda(p))
+    } else if k == kqtc.frontend.token.TokenKind.BIT_AND or k == kqtc.frontend.token.TokenKind.PTR_ADDR {
+        kqtc.frontend.parser._part(p, e, kqtc.frontend.parser.path(p, true))
+    } else if kqtc.frontend.parser._is_type_operand(k) and p.peek_is(kqtc.frontend.token.TokenKind.DOT) {
+        // `string.hash(s)`, `int32.abs(n)`: a method the language gives the type, called
+        // with the value first. A path headed by the type's name, which the analysis
+        // turns into a call on the value (`qualified_calls`).
+        kqtc.frontend.parser._part(p, e, kqtc.frontend.parser.path(p, true))
+    } else if kqtc.frontend.parser._is_type_operand(k) {
+        var to : int32 = p.here(kqtc.frontend.ast.NodeKind.TYPE_OF)
+        p.attach(to, kqtc.frontend.ast.Role.TYPE, kqtc.frontend.parser.parse_type(p))
+        kqtc.frontend.parser._part(p, e, to)
+    } else if k == kqtc.frontend.token.TokenKind.CAST {
+        var line4 : int32 = p.t.cur_line
+        var column4 : int32 = p.t.cur_column
+        var c : int32 = kqtc.frontend.parser.cast_expr(p)
+        var part : int32 = c
+        if p.at(kqtc.frontend.token.TokenKind.DOT) or p.at(kqtc.frontend.token.TokenKind.LBRACKET) {
+            var wrapper : int32 = p.node(kqtc.frontend.ast.NodeKind.EXPR, line4, column4)
+            kqtc.frontend.parser._part(p, wrapper, c)
+            var chain : int32 = kqtc.frontend.parser.hoist_chain_head(p, wrapper, line4, column4)
+            if chain < 0 {
+                p.fail(kqtc.frontend.errors.CHAIN_ON_EXPRESSION, "a member access or call cannot follow a `cast<T>(...)` here; assign it to a variable first")
+            }
+            part = chain
+        }
+        kqtc.frontend.parser._part(p, e, part)
+    } else if k == kqtc.frontend.token.TokenKind.ENUM or k == kqtc.frontend.token.TokenKind.STRUCT {
+        // `x is enum E`: the keyword is skipped.
+        p.next()
+        kqtc.frontend.parser._part(p, e, kqtc.frontend.parser.path(p, true))
+    } else {
+        var line5 : int32 = p.t.cur_line
+        var column5 : int32 = p.t.cur_column
+        var lit : int32 = kqtc.frontend.parser.literal(p)
+        if lit >= 0 {
+            if p.tree.kinds[lit] == kqtc.frontend.ast.NodeKind.LIT_STRING {
+                kqtc.frontend.parser._parse_tags(p, lit)
+            }
+            kqtc.frontend.parser._part(p, e, kqtc.frontend.parser._chain_on_literal(p, lit, line5, column5))
+        } else if p.peek_is(kqtc.frontend.token.TokenKind.LPAREN) {
+            // `<type>(<expr>)`: a conversion (the type is not kept).
+            var conv : int32 = p.here(kqtc.frontend.ast.NodeKind.CAST)
+            _ = kqtc.frontend.parser.parse_type(p)
+            p.consume(kqtc.frontend.token.TokenKind.LPAREN)
+            p.attach(conv, kqtc.frontend.ast.Role.VALUE, kqtc.frontend.parser.parse_expression(p))
+            p.consume(kqtc.frontend.token.TokenKind.RPAREN)
+            kqtc.frontend.parser._part(p, e, conv)
+            return
+        }
+    }
+    kqtc.frontend.parser._prefix(p, e, prefix)
+}
+
+fn _prefix(var p : Parser, e : int32, prefix : array<int32>) {
+    kqtc.frontend.parser._safe_chains(p, e)
+    var i : int32 = 0
+    while i < prefix.len() {
+        kqtc.frontend.parser._part(p, e, prefix[i])
+        i = i + 1
+    }
+}
+
+/#
+`r?.m...`: the operand `e` ends with, `r`, is the receiver of the `?.` that follows it;
+each `?.` makes an `EXPR_SAFE` of what comes before it.
+#/
+fn _safe_chains(var p : Parser, e : int32) {
+    while p.at(kqtc.frontend.token.TokenKind.SAFE_DOT) {
+        var parts : array<int32> = p.tree.children(e, kqtc.frontend.ast.Role.PARTS)
+        if parts.len() == 0 {
+            return
+        }
+        var last : int32 = parts[parts.len() - 1]
+        var line : int32 = p.tree.lines[last]
+        var column : int32 = p.tree.columns[last]
+        p.tree.remove(last)
+        var receiver : int32 = p.node(kqtc.frontend.ast.NodeKind.EXPR, line, column)
+        kqtc.frontend.parser._part(p, receiver, last)
+        kqtc.frontend.parser._part(p, e, kqtc.frontend.parser.safe_member(p, receiver, line, column))
+    }
+}
+
+/#
+At `?.`, after its receiver `receiver` (an expression): the `EXPR_SAFE` whose chain
+(RIGHT, an expression) reads the members after `?.` from a hidden variable (DECL) that
+holds the receiver, which is evaluated once.
+#/
+fn safe_member(var p : Parser, receiver : int32, line : int32, column : int32) -> int32 {
+    var safe : int32 = p.here(kqtc.frontend.ast.NodeKind.EXPR_SAFE)
+    p.consume(kqtc.frontend.token.TokenKind.SAFE_DOT)
+    var name : string = "__safe_{p.chain_counter}"
+    p.chain_counter = p.chain_counter + 1
+    // Read as a parameter is: a value of its type, given once.
+    var hidden : int32 = p.tree.add_text(kqtc.frontend.ast.NodeKind.ARGUMENT, line, column, name)
+    p.attach(safe, kqtc.frontend.ast.Role.LEFT, receiver)
+    p.attach(safe, kqtc.frontend.ast.Role.DECL, hidden)
+    var chain : int32 = p.node(kqtc.frontend.ast.NodeKind.IDENT, line, column)
+    var head : int32 = p.node(kqtc.frontend.ast.NodeKind.IDENT, line, column)
+    p.attach(head, kqtc.frontend.ast.Role.PARTS, p.tree.add_text(kqtc.frontend.ast.NodeKind.NAME, line, column, name))
+    kqtc.frontend.parser.continue_part(p, chain, head, true)
+    kqtc.frontend.parser.parse_part(p, chain, true)
+    while p.consumed(kqtc.frontend.token.TokenKind.DOT) {
+        kqtc.frontend.parser.parse_part(p, chain, true)
+    }
+    var body : int32 = p.node(kqtc.frontend.ast.NodeKind.EXPR, line, column)
+    kqtc.frontend.parser._part(p, body, chain)
+    p.attach(safe, kqtc.frontend.ast.Role.RIGHT, body)
+    return safe
+}
+
+/#
+The text of a string literal that is not raw: a doubled brace is one brace.
+A string holding both kinds of braces is a formatted string, whose tags'
+evaluation reduces them; one holding a single kind has no tag, and is reduced
+here.
+#/
+fn _unescape_braces(text : string) -> string {
+    var opening : string = "{{"
+    var closing : string = "}}"
+    var has_opening : bool = text.contains(opening)
+    var has_closing : bool = text.contains(closing)
+    if has_opening == has_closing {
+        return text
+    }
+    if has_opening {
+        return text.replace(opening + opening, opening)
+    }
+    return text.replace(closing + closing, closing)
+}
+
+/# A literal at the current token (consumed), or -1: numbers, strings (with slices), characters, booleans, `nil`. #/
+fn literal(var p : Parser) -> int32 {
+    var k : enum kqtc.frontend.token.TokenKind = p.t.cur_kind
+    var n : int32 = -1
+    match (k) {
+        kqtc.frontend.token.TokenKind.INT_LIT: n = p.tree.add_text(kqtc.frontend.ast.NodeKind.LIT_INT, p.t.cur_line, p.t.cur_column, kqtc.frontend.parser._canonical_int(p.t.cur_text))
+        kqtc.frontend.token.TokenKind.FLOAT_LIT: {
+            n = p.here(kqtc.frontend.ast.NodeKind.LIT_FLOAT)
+            p.tree.set_float(n, p.t.cur_text.parse_float64())
+        }
+        kqtc.frontend.token.TokenKind.STR: {
+            n = p.tree.add_text(kqtc.frontend.ast.NodeKind.LIT_STRING, p.t.cur_line, p.t.cur_column, kqtc.frontend.parser._unescape_braces(p.t.cur_text))
+            if p.peek_is(kqtc.frontend.token.TokenKind.LBRACKET) {
+                // `"abc"[1:2]`: a slice of the literal.
+                p.next()
+                p.next()
+                p.attach(n, kqtc.frontend.ast.Role.SLICES, kqtc.frontend.parser.slices(p, p.t.cur_line, p.t.cur_column))
+                return n
+            }
+        }
+        kqtc.frontend.token.TokenKind.CHR: n = p.tree.add_text(kqtc.frontend.ast.NodeKind.LIT_CHAR, p.t.cur_line, p.t.cur_column, p.t.cur_text)
+        kqtc.frontend.token.TokenKind.TRUE: {
+            n = p.here(kqtc.frontend.ast.NodeKind.LIT_BOOL)
+            p.flag(n, kqtc.frontend.ast.Attr.VALUE_BOOL)
+        }
+        kqtc.frontend.token.TokenKind.FALSE, kqtc.frontend.token.TokenKind.BOOL: n = p.here(kqtc.frontend.ast.NodeKind.LIT_BOOL)
+        kqtc.frontend.token.TokenKind.NIL: n = p.here(kqtc.frontend.ast.NodeKind.LIT_NIL)
+        _: {
+        }
+    }
+    if n >= 0 {
+        p.next()
+    }
+    return n
+}
+
+/# A decimal integer without its leading zeros ("0" stays). #/
+fn _canonical_int(text : string) -> string {
+    var i : int32 = 0
+    while i < text.len() - 1 and text.char_at(i) == '0' {
+        i = i + 1
+    }
+    if i == 0 {
+        return text
+    }
+    return text.substring(i, text.len())
+}
+
+/# A literal followed by `.` -- or `[`, after a list or a map --: rewritten into a chain on a synthetic variable (or an error). #/
+fn _chain_on_literal(var p : Parser, value : int32, line : int32, column : int32) -> int32 {
+    var indexed : bool = p.at(kqtc.frontend.token.TokenKind.LBRACKET) and (p.tree.kinds[value] == kqtc.frontend.ast.NodeKind.LIST or p.tree.kinds[value] == kqtc.frontend.ast.NodeKind.KEY_VALUES)
+    if not p.at(kqtc.frontend.token.TokenKind.DOT) and not indexed {
+        return value
+    }
+    var wrapper : int32 = p.node(kqtc.frontend.ast.NodeKind.EXPR, line, column)
+    kqtc.frontend.parser._part(p, wrapper, value)
+    // A number, a character, a boolean or a string without tags computes nothing: taken out
+    // before the statement even where the chain runs only sometimes.
+    var k : enum kqtc.frontend.ast.NodeKind = p.tree.kinds[value]
+    var plain : bool = k == kqtc.frontend.ast.NodeKind.LIT_INT or k == kqtc.frontend.ast.NodeKind.LIT_FLOAT or k == kqtc.frontend.ast.NodeKind.LIT_CHAR or k == kqtc.frontend.ast.NodeKind.LIT_BOOL or (k == kqtc.frontend.ast.NodeKind.LIT_STRING and p.tree.child(value, kqtc.frontend.ast.Role.TAGS) < 0)
+    var chain : int32 = kqtc.frontend.parser.hoist_chain_head(p, wrapper, line, column, plain)
+    if chain < 0 {
+        p.fail(kqtc.frontend.errors.CHAIN_ON_EXPRESSION, "a member access or call cannot follow a literal here; assign it to a variable first")
+    }
+    return chain
+}
+
+/#
+Whether the `{` after the path `id` opens the literal of a case it names (`Shape.Circle { r: 2.0 }`,
+`Shape.Empty { }`): a path of two names or more, then `}` or a field name and `:`. A block after a
+condition starts with a statement, never with `name:`.
+#/
+fn _qualified_literal_ahead(p : Parser, id : int32) -> bool {
+    if p.before_block {
+        return false
+    }
+    // The names of the path, an identifier part's own names with them (`Result<int32>.Ok`).
+    var parts : array<int32> = []
+    for var top in p.tree.children(id, kqtc.frontend.ast.Role.PARTS) {
+        if p.tree.kinds[top] == kqtc.frontend.ast.NodeKind.IDENT {
+            parts.extend(p.tree.children(top, kqtc.frontend.ast.Role.PARTS))
+        } else {
+            parts.append(top)
+        }
+    }
+    if parts.len() < 2 {
+        return false
+    }
+    for var part in parts {
+        if p.tree.kinds[part] != kqtc.frontend.ast.NodeKind.NAME {
+            return false
+        }
+    }
+    if p.peek_is(kqtc.frontend.token.TokenKind.RBRACE) {
+        return true
+    }
+    return p.peek_is(kqtc.frontend.token.TokenKind.IDENT) and p.kind_after_peek() == kqtc.frontend.token.TokenKind.COLON
+}
+
+/# `( <expr> )` (its parts, or a chain from it) or a tuple `( <expr>, <expr>, ... )`. #/
+fn _parenthesized(var p : Parser, e : int32) {
+    var line : int32 = p.t.cur_line
+    var column : int32 = p.t.cur_column
+    p.consume(kqtc.frontend.token.TokenKind.LPAREN)
+    var first : int32 = p.node(kqtc.frontend.ast.NodeKind.EXPR, line, column)
+    // between parentheses, a `{` after a path is a case's literal again (`if s == (Shape.Empty { })`)
+    var outer : bool = p.before_block
+    p.before_block = false
+    try {
+        kqtc.frontend.parser._main(p, first)
+    } finally {
+        p.before_block = outer
+    }
+    if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+        if not p.consumed(kqtc.frontend.token.TokenKind.RPAREN) {
+            p.fail(kqtc.frontend.errors.EXPECTED_TOKEN, "expected `)` to close the parenthesis, found " + p.describe_current())
+        }
+        if p.at(kqtc.frontend.token.TokenKind.DOT) or p.at(kqtc.frontend.token.TokenKind.LBRACKET) {
+            var chain : int32 = kqtc.frontend.parser.hoist_chain_head(p, first, line, column)
+            if chain >= 0 {
+                kqtc.frontend.parser._part(p, e, chain)
+                return
+            }
+            p.fail(kqtc.frontend.errors.CHAIN_ON_EXPRESSION, "a member access or call cannot follow a parenthesized expression here; assign it to a variable first")
+        }
+        kqtc.frontend.parser._parts(p, e, first)
+        return
+    }
+    var tup : int32 = p.node(kqtc.frontend.ast.NodeKind.TUPLE, line, column)
+    p.attach(tup, kqtc.frontend.ast.Role.ITEMS, first)
+    while true {
+        var item : int32 = p.here(kqtc.frontend.ast.NodeKind.EXPR)
+        kqtc.frontend.parser._main(p, item)
+        p.attach(tup, kqtc.frontend.ast.Role.ITEMS, item)
+        if p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+            continue
+        }
+        break
+    }
+    if not p.consumed(kqtc.frontend.token.TokenKind.RPAREN) {
+        // The tuple is dropped silently here.
+        return
+    }
+    if p.at(kqtc.frontend.token.TokenKind.DOT) or p.at(kqtc.frontend.token.TokenKind.LBRACKET) {
+        // An element or a member of a tuple literal (`(1, 2)[0]`): hoisted
+        // into a synthetic variable, as a parenthesized expression is.
+        var wrapper : int32 = p.node(kqtc.frontend.ast.NodeKind.EXPR, line, column)
+        kqtc.frontend.parser._part(p, wrapper, tup)
+        var chain : int32 = kqtc.frontend.parser.hoist_chain_head(p, wrapper, line, column)
+        if chain >= 0 {
+            kqtc.frontend.parser._part(p, e, chain)
+            return
+        }
+        p.fail(kqtc.frontend.errors.CHAIN_ON_EXPRESSION, "a member access or call cannot follow a parenthesized expression here; assign it to a variable first")
+    }
+    kqtc.frontend.parser._part(p, e, tup)
+}
+
+/# `[ [<expression>, ...] ]` after `[` (consumed): each element a whole expression, a comparison or a `?:` included. #/
+fn _list(var p : Parser) -> int32 {
+    var list : int32 = p.here(kqtc.frontend.ast.NodeKind.LIST)
+    if p.at(kqtc.frontend.token.TokenKind.RBRACKET) {
+        return list
+    }
+    while true {
+        p.attach(list, kqtc.frontend.ast.Role.VALUES, kqtc.frontend.parser.parse_expression(p))
+        if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+            break
+        }
+    }
+    return list
+}
+
+/#
+`{ [<key> : <value>, ...] }` after `{` (consumed): a bare `name :` key stays a name. A key is
+a value expression -- the `:` of a `?:` would end it --, a value a whole expression.
+#/
+fn _key_values(var p : Parser) -> int32 {
+    var kv : int32 = p.here(kqtc.frontend.ast.NodeKind.KEY_VALUES)
+    if p.at(kqtc.frontend.token.TokenKind.RBRACE) {
+        return kv
+    }
+    while true {
+        var key : int32 = -1
+        if (p.at(kqtc.frontend.token.TokenKind.IDENT) or p.at(kqtc.frontend.token.TokenKind.ACTOR)) and p.peek_is(kqtc.frontend.token.TokenKind.COLON) {
+            key = kqtc.frontend.parser.ident(p)
+        } else {
+            key = kqtc.frontend.parser.value_expression(p)
+        }
+        p.consume(kqtc.frontend.token.TokenKind.COLON)
+        var value : int32 = kqtc.frontend.parser.parse_expression(p)
+        var pair : int32 = p.node(kqtc.frontend.ast.NodeKind.PAIR, -1, -1)
+        p.attach(pair, kqtc.frontend.ast.Role.KEY, key)
+        p.attach(pair, kqtc.frontend.ast.Role.VALUE, value)
+        p.attach(kv, kqtc.frontend.ast.Role.PAIRS, pair)
+        if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+            break
+        }
+    }
+    return kv
+}
+
+/# `| <arguments> | [-> <type>] { <expr> }`, the arguments optional: `| |` or `||`. #/
+fn _lambda(var p : Parser) -> int32 {
+    var l : int32 = p.here(kqtc.frontend.ast.NodeKind.LAMBDA)
+    if not p.consumed(kqtc.frontend.token.TokenKind.OR) {
+        p.consume(kqtc.frontend.token.TokenKind.BIT_OR)
+        if not p.at(kqtc.frontend.token.TokenKind.BIT_OR) {
+            kqtc.frontend.parser.argument_list(p, l, kqtc.frontend.ast.Role.ARGUMENTS, true)
+        }
+        p.consume(kqtc.frontend.token.TokenKind.BIT_OR)
+    }
+    if p.consumed(kqtc.frontend.token.TokenKind.ARROW) {
+        p.attach(l, kqtc.frontend.ast.Role.RETURN_TYPE, kqtc.frontend.parser.parse_type(p))
+    }
+    // The body runs on each call, in a block of its own: a chain head in it is taken out into
+    // that block, wherever the lambda is written.
+    var outer_lazy : int32 = p.lazy_depth
+    var outer_constant : int32 = p.constant_depth
+    p.lazy_depth = 0
+    p.constant_depth = 0
+    try {
+        return kqtc.frontend.parser._lambda_body(p, l)
+    } finally {
+        p.lazy_depth = outer_lazy
+        p.constant_depth = outer_constant
+    }
+}
+
+/# The body of the lambda `l`, from its `{`: one expression, or the statements of a block. #/
+fn _lambda_body(var p : Parser, l : int32) -> int32 {
+    var opening : TokenState = p.save()
+    p.consume(kqtc.frontend.token.TokenKind.LBRACE)
+    if not kqtc.frontend.parser._statement_ahead(p) {
+        // One expression and nothing else: the body of a short lambda, its value returned. Its body
+        // runs per call: a chain-head variable in it is the lambda's own, declared in a block of its
+        // own, kept when it holds one.
+        var reported : int32 = p.bag.items.len()
+        var own : int32 = p.node(kqtc.frontend.ast.NodeKind.BLOCK, p.tree.lines[l], p.tree.columns[l])
+        var value : int32 = -1
+        p.block_stack.append(own)
+        try {
+            value = kqtc.frontend.parser.parse_expression(p)
+        } catch (e : ParseError) {
+            value = -1
+        } finally {
+            p.block_stack.remove(p.block_stack.len() - 1)
+        }
+        if value >= 0 and p.at(kqtc.frontend.token.TokenKind.RBRACE) {
+            p.attach(l, kqtc.frontend.ast.Role.VALUE, value)
+            if p.tree.child(own, kqtc.frontend.ast.Role.DECLARATIONS) >= 0 {
+                p.attach(l, kqtc.frontend.ast.Role.BLOCK, own)
+            }
+            p.consume(kqtc.frontend.token.TokenKind.RBRACE)
+            return l
+        }
+        // more than one expression: the statements of a long lambda, read again as a block
+        p.bag.items.truncate(reported)
+    }
+    p.restore(opening)
+    var body : int32 = p.node(kqtc.frontend.ast.NodeKind.BLOCK, p.t.cur_line, p.t.cur_column)
+    kqtc.frontend.parser.block(p, body)
+    p.attach(l, kqtc.frontend.ast.Role.BLOCK, body)
+    return l
+}
+
+/# Whether the token after a lambda's `{` begins a statement no expression begins (`val`, `if`, `return`...): its body is a block. #/
+fn _statement_ahead(p : Parser) -> bool {
+    var k : enum kqtc.frontend.token.TokenKind = p.t.cur_kind
+    return k == kqtc.frontend.token.TokenKind.VAL or k == kqtc.frontend.token.TokenKind.VAR or k == kqtc.frontend.token.TokenKind.CONST
+        or k == kqtc.frontend.token.TokenKind.IF or k == kqtc.frontend.token.TokenKind.FOR or k == kqtc.frontend.token.TokenKind.WHILE
+        or k == kqtc.frontend.token.TokenKind.RETURN or k == kqtc.frontend.token.TokenKind.THROW or k == kqtc.frontend.token.TokenKind.TRY
+        or k == kqtc.frontend.token.TokenKind.MATCH or k == kqtc.frontend.token.TokenKind.FN or k == kqtc.frontend.token.TokenKind.BREAK
+        or k == kqtc.frontend.token.TokenKind.CONTINUE or k == kqtc.frontend.token.TokenKind.RBRACE or k == kqtc.frontend.token.TokenKind.UNDERSCORE
+}
+
+/# `new <type> [ ( [<name> =] <expr>, ... ) ]` into `e`. #/
+fn _new(var p : Parser, e : int32) {
+    var n : int32 = p.here(kqtc.frontend.ast.NodeKind.NEW)
+    p.consume(kqtc.frontend.token.TokenKind.NEW)
+    p.attach(n, kqtc.frontend.ast.Role.TYPE, kqtc.frontend.parser.parse_type(p))
+    if p.consumed(kqtc.frontend.token.TokenKind.LPAREN) {
+        kqtc.frontend.parser.call_params(p, n)
+    }
+    kqtc.frontend.parser._part(p, e, n)
+}
+
+/# `spawn < <type> > [ ( <expr>, ... [<word>: <expr>, ...] ) ]` into `e`: each `<word>:` is an option (`pool:`, `name:`), which the analysis checks. #/
+fn _spawn(var p : Parser, e : int32) {
+    var s : int32 = p.here(kqtc.frontend.ast.NodeKind.SPAWN)
+    p.consume(kqtc.frontend.token.TokenKind.SPAWN)
+    p.consume(kqtc.frontend.token.TokenKind.LT)
+    p.attach(s, kqtc.frontend.ast.Role.TYPE, kqtc.frontend.parser.parse_type(p))
+    _ = p.consume_rangle()
+    if p.consumed(kqtc.frontend.token.TokenKind.LPAREN) {
+        while true {
+            if p.consumed(kqtc.frontend.token.TokenKind.RPAREN) {
+                break
+            }
+            var param : int32 = p.here(kqtc.frontend.ast.NodeKind.CALL_PARAM)
+            if p.at(kqtc.frontend.token.TokenKind.IDENT) and p.peek_is(kqtc.frontend.token.TokenKind.COLON) {
+                // an option, `pool: "io"`, `name: "worker-1"`: kept in the order written
+                p.attach(param, kqtc.frontend.ast.Role.NAME, kqtc.frontend.parser.ident(p))
+                p.consume(kqtc.frontend.token.TokenKind.COLON)
+                p.attach(param, kqtc.frontend.ast.Role.VALUE, kqtc.frontend.parser.parse_expression(p))
+                p.attach(s, kqtc.frontend.ast.Role.OPTIONS, param)
+            } else {
+                p.attach(param, kqtc.frontend.ast.Role.VALUE, kqtc.frontend.parser.parse_expression(p))
+                p.attach(s, kqtc.frontend.ast.Role.PARAMS, param)
+            }
+            if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+                p.consume(kqtc.frontend.token.TokenKind.RPAREN)
+                break
+            }
+        }
+    }
+    kqtc.frontend.parser._part(p, e, s)
+}

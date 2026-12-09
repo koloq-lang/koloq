@@ -1,0 +1,1393 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The assembler (the NXA guide, `doc/asm/guide/`): a parsed program whose declarations
+the analyzer has checked (`Analyzer.analyze_declarations`) becomes an object through
+`kqtc.codegen.object`.
+
+Everything works on the slots of a frame: a parameter or a local **is** a slot, a
+temporary `r<k>` names a free slot and takes the type of its first write, the generic
+mnemonics are typed by the assembler from the slots' types, jumps are fused, a call
+places its arguments in `d+1..d+n`. This module resolves the names, assigns the slots,
+picks the typed opcodes, checks the types, and drives one `FunctionBuilder` per function.
+
+`KQA-E225` refuses what the format has no place for: a label in a datum (labels live
+inside functions).
+
+@since 1.0
+#/
+module kqtc.asm.assemble
+
+import unicode
+import kqtc.diag.span
+import kqtc.diag.diagnostic
+import kqtc.format.object_relocation
+import kqtc.format.errors
+import kqtc.format.natives
+import kqtc.format.opcode
+import kqtc.format.sections
+import kqtc.format.types
+import kqtc.format.object_file
+import kqtc.codegen.operand
+import kqtc.codegen.types
+import kqtc.codegen.object
+import kqtc.format.debug
+import kqtc.asm.errors
+import kqtc.asm.lexer
+import kqtc.asm.parser
+import kqtc.asm.ast
+import kqtc.asm.analyzer
+
+const T_INT32 : uint32 = 2
+const T_INT64 : uint32 = 3
+const T_UINT32 : uint32 = 6
+const T_UINT64 : uint32 = 7
+const T_FLOAT32 : uint32 = 8
+const T_FLOAT64 : uint32 = 9
+const T_BOOL : uint32 = 10
+const T_CHAR : uint32 = 11
+const T_STRING : uint32 = 12
+const T_STR_VALUE : uint32 = 13
+const T_ADDRESS : uint32 = 15
+const T_WCHAR : uint32 = 16
+const T_ACTOR_REF : uint32 = 17
+const T_FUTURE : uint32 = 18
+const T_NONE : uint32 = 255
+/# The offset of a field a class of another unit gives: the linker places it by its name (`doc/format/rtti.md` 9). #/
+export const UNPLACED : uint32 = 0xFFFF_FFFF
+
+/# The class of a slot's type, which picks the typed opcode. #/
+enum Class {
+    INT,        // int32 and the narrow integers, char, bool, enums
+    LONG,       // int64, uint64
+    FLOAT,      // float64, float32
+    STRING,     // strings
+    REF,        // references: classes, actors, pointers, arrays, futures, functions
+    VALUE,      // by-value composites: structs, tuples
+    NONE        // unknown (an untyped temporary)
+}
+
+/# A named slot: a parameter or a local in scope. #/
+/# The rank `name` writes (`0`, `12`), -1 when it is not a decimal number. #/
+fn _rank(name : string) -> int32 {
+    if name.len() == 0 or name.len() > 9 {
+        return -1
+    }
+    var r : int32 = 0
+    for var c in unicode.code_points(name) {
+        if c < 48 or c > 57 {
+            return -1
+        }
+        r = r * 10 + (cast<int32>(c) - 48)
+    }
+    return r
+}
+
+class Named {
+    val name : string
+    val slot : int32
+    val type_id : uint32
+    val slots : int32
+    val is_param : bool
+    fn init(name : string, slot : int32, type_id : uint32, slots : int32, is_param : bool) var {
+        self.name = name
+        self.slot = slot
+        self.type_id = type_id
+        self.slots = slots
+        self.is_param = is_param
+    }
+}
+
+/# A resolved operand: a slot (with its type) or an immediate. #/
+class Val {
+    var is_slot : bool
+    var slot : int32
+    var type_id : uint32
+    var imm : kqtc.asm.ast.Operand
+    var tok : kqtc.asm.lexer.Token
+    fn init(tok : kqtc.asm.lexer.Token) var {
+        self.is_slot = false
+        self.slot = -1
+        self.type_id = 255
+        self.imm = kqtc.asm.ast.Operand(kqtc.asm.ast.OperandKind.IMM, tok)
+        self.tok = tok
+    }
+}
+
+/# A try region open in the function: its index and its finally label. #/
+class OpenTry {
+    val index : uint32
+    val end_label : string
+    val finally_label : string
+    fn init(index : uint32, end_label : string, finally_label : string) var {
+        self.index = index
+        self.end_label = end_label
+        self.finally_label = finally_label
+    }
+}
+
+/# A `finally` word waiting for its region: the label placed at it. #/
+class FinallyWord {
+    val word : int32
+    val label : string
+    val tok : kqtc.asm.lexer.Token
+    fn init(word : int32, label : string, tok : kqtc.asm.lexer.Token) var {
+        self.word = word
+        self.label = label
+        self.tok = tok
+    }
+}
+
+/# A jump of the function being assembled: its word, its label, its instruction; checked at the
+   function's end (an unknown label, a target out of the form's reach), before the object is made. #/
+class JumpSite {
+    val word : int32
+    val label : string
+    val tok : kqtc.asm.lexer.Token
+    val wide : bool
+    val scope : int32           // the scope of the jump (a function or a `.block`)
+    fn init(word : int32, label : string, tok : kqtc.asm.lexer.Token, wide : bool, scope : int32) var {
+        self.word = word
+        self.label = label
+        self.tok = tok
+        self.wide = wide
+        self.scope = scope
+    }
+}
+
+/# A value the emitter gives up on (reported already). #/
+class Bail extends root.Exception {
+    fn init() var {
+        super.init()
+    }
+}
+
+export partial class Assembler {
+    var tree : kqtc.asm.ast.Program
+    var obj : kqtc.codegen.object.ObjectBuilder
+    var _bag : kqtc.diag.diagnostic.DiagnosticBag
+    var _debug : bool
+    /# The directories where a `.uses` without its fingerprint finds its library (`kqa -L`). #/
+    var lib_paths : array<string>
+    var _natives : map<string, uint32>
+    var _extern_fns : map<string, bool>
+    // the function being assembled
+    var _fb : kqtc.codegen.object.FunctionBuilder
+    var _fn : kqtc.asm.ast.Function
+    var _named : map<string, Named>
+    var _scope_names : array<array<string>>
+    var _next_slot : int32
+    var _temp_types : map<int32, uint32>
+    var _temp_toks : map<int32, kqtc.asm.lexer.Token>
+    var _scratch : int32
+    var _tries : array<OpenTry>
+    var _try_labels : array<string>
+    var _finallies : array<FinallyWord>
+    var _last_label : string
+    var _last_label_word : int32
+    var _label_count : int32
+    var _jump_sites : array<JumpSite>
+    /# The scope whose items are being assembled. #/
+    var _scope_at : int32
+    /# The `.extern T type X` whose X is a type of `.type`: given its id once that section is made. #/
+    var _late_aliases : array<kqtc.asm.ast.TypeDef>
+    /# The members of a function type written `fnobj(...)`: their owner's id, their rank, the type written; resolved once `.type` is made. #/
+    var _fnobj_owners : array<uint32>
+    var _fnobj_ranks : array<uint32>
+    var _fnobj_types : array<int32>
+    /# The temporaries a `newobj` of a struct or a tuple wrote: a reference to it on the heap, whose fields `getf` and `setf` reach. #/
+    var _boxed : map<int32, bool>
+
+    fn init(tree : kqtc.asm.ast.Program, bag : kqtc.diag.diagnostic.DiagnosticBag, debug : bool) var {
+        self.tree = tree
+        self._bag = bag
+        self._debug = debug
+        self.lib_paths = []
+        self.obj = kqtc.codegen.object.ObjectBuilder(debug, cast<uint32>(kqtc.format.debug.SourceLanguage.NXA))
+        self._natives = {}
+        self._extern_fns = {}
+        self._fb = kqtc.codegen.object.FunctionBuilder("", kqtc.codegen.object.Opcodes())
+        self._fn = kqtc.asm.ast.Function("", kqtc.asm.lexer.Token(kqtc.asm.lexer.TokenKind.EOF, "", 0, 0, 0))
+        self._named = {}
+        self._scope_names = []
+        self._next_slot = 0
+        self._temp_types = {}
+        self._temp_toks = {}
+        self._scratch = 0
+        self._tries = []
+        self._try_labels = []
+        self._finallies = []
+        self._last_label = ""
+        self._last_label_word = -1
+        self._label_count = 0
+        self._jump_sites = []
+        self._scope_at = -1
+        self._late_aliases = []
+        self._fnobj_owners = []
+        self._fnobj_ranks = []
+        self._fnobj_types = []
+        self._boxed = {}
+    }
+
+    fn _error(code : string, t : kqtc.asm.lexer.Token, message : string) var -> kqtc.diag.diagnostic.Diagnostic {
+        return kqtc.diag.diagnostic.report(self._bag, code, t.span(self.tree.file), message)
+    }
+
+    fn _bail(code : string, t : kqtc.asm.lexer.Token, message : string) var {
+        _ = self._error(code, t, message)
+        throw Bail()
+    }
+
+    /# Assemble the whole program; the object file when there is no error. #/
+    fn assemble(source : string) var -> kqtc.format.object_file.ObjectFile {
+        if self._debug {
+            self.obj.set_source_file(source, "")
+        }
+        self._types()
+        self._externs()
+        self._globals()
+        var i : int32 = 0
+        while i < self.tree.function_order.len() {
+            var f : kqtc.asm.ast.Function = self.tree.functions[self.tree.function_order[i]]
+            if not f.extern {
+                self._function(f)
+            }
+            i = i + 1
+        }
+        self._exports()
+        for var name in self.tree.global_flags.keys() {
+            self.obj.mark_global(name, self.tree.global_flags[name])
+        }
+        if self._bag.has_errors() {
+            return kqtc.format.object_file.ObjectFile("")
+        }
+        var o : kqtc.format.object_file.ObjectFile = self.obj.object_file(self.tree.file)
+        self._compat(o)
+        return o
+    }
+
+    // ----- types (the type table, on the object builder) -----
+
+    fn _tid(idx : int32) -> uint32 {
+        if idx < 0 {
+            return 255
+        }
+        return self.tree.types[idx].id
+    }
+
+    /#
+     The id of the type `idx` as a member's: `__nx_funcobj` for `fnobj(...)` (the tuple of an
+     environment and a code, the one `.type` declares or a new one), else its own.
+    #/
+    fn _value_tid(idx : int32) var -> uint32 {
+        if idx >= 0 and self.tree.types[idx].fnobj {
+            var at : int32 = self.obj.types.table.find_by_name("__nx_funcobj")
+            if at >= 0 {
+                return self.obj.types.table.types[at].type_id
+            }
+            return self.obj.types.add_tuple("__nx_funcobj", [15, 3])
+        }
+        return self._tid(idx)
+    }
+
+    /# The member `rank` of the type `owner`, of the type `idx`: noted when it is `fnobj(...)`, for the block `fsig`. #/
+    fn _note_fnobj(owner : uint32, rank : int32, idx : int32) var {
+        if idx >= 0 and self.tree.types[idx].fnobj {
+            self._fnobj_owners.append(owner)
+            self._fnobj_ranks.append(cast<uint32>(rank))
+            self._fnobj_types.append(idx)
+        }
+    }
+
+    fn _types() var {
+        // a type gets its id at its first line of `.type`, a `forward` included (NXA guide 5):
+        // a `forward` declares it where it stands, its definition builds it where it stands
+        var i : int32 = 0
+        while i < self.tree.type_order.len() {
+            var at : int32 = self.tree.type_order[i]
+            i = i + 1
+            if at < 0 {
+                var f : kqtc.asm.ast.TypeDef = self.tree.types[-at - 1]
+                if f.kind == kqtc.asm.ast.TypeKind.STRUCT {
+                    f.id = self.obj.types.declare_struct(f.name)
+                } else {
+                    f.id = self._declare_class_like(f)
+                }
+                continue
+            }
+            var t : kqtc.asm.ast.TypeDef = self.tree.types[at]
+            if t.forward and not t.defined {
+                continue
+            }
+            self._type(t)
+        }
+        for var a in self._late_aliases {
+            self.obj.types.expect_alias(a.id, self._shaped(a))
+        }
+        // the signatures of `fnobj(...)`: the FUNCTION type `.type` declares under its name, or a new one
+        var k : int32 = 0
+        while k < self._fnobj_types.len() {
+            var sig : kqtc.asm.ast.TypeDef = self.tree.types[self._fnobj_types[k]]
+            var fn_id : uint32 = self.obj.types.function_value_signature(self._ids(sig.members), self._tid(sig.ret))
+            self.obj.types.note_fn_sig(self._fnobj_owners[k], self._fnobj_ranks[k], fn_id)
+            k = k + 1
+        }
+        // the written names (`T written "…"`), checked by the analyzer
+        for var w in self.tree.written {
+            if self.tree.type_names.contains(w.type_name) {
+                self.obj.types.note_written_name(self.tree.types[self.tree.type_names[w.type_name]].id, w.text)
+            }
+        }
+    }
+
+    /#
+     The type an `.extern T type <spec>` names: the unit's type of that shape -- the one `.type`
+     declares, as `kqdis` lists the table --, or a new one when the unit has none.
+    #/
+    fn _shaped(a : kqtc.asm.ast.TypeDef) var -> uint32 {
+        var spec : kqtc.asm.ast.TypeDef = self.tree.types[a.target]
+        var k : enum kqtc.asm.ast.TypeKind = spec.kind
+        var want : kqtc.format.types.TypeDef = kqtc.format.types.TypeDef(0, 0, "")
+        match (k) {
+            kqtc.asm.ast.TypeKind.ARRAY: {
+                want.kind = cast<uint8>(kqtc.format.types.TypeKind.ARRAY)
+                want.element_type_id = self._tid(spec.target)
+                want.size = cast<uint32>(spec.size)
+            }
+            kqtc.asm.ast.TypeKind.POINTER: {
+                want.kind = cast<uint8>(kqtc.format.types.TypeKind.POINTER)
+                want.element_type_id = self._tid(spec.target)
+            }
+            kqtc.asm.ast.TypeKind.FUTURE: {
+                want.kind = cast<uint8>(kqtc.format.types.TypeKind.FUTURE)
+                want.element_type_id = self._tid(spec.target)
+            }
+            kqtc.asm.ast.TypeKind.STREAM: {
+                want.kind = cast<uint8>(kqtc.format.types.TypeKind.STREAM)
+                want.element_type_id = self._tid(spec.target)
+            }
+            kqtc.asm.ast.TypeKind.TUPLE: {
+                want.kind = cast<uint8>(kqtc.format.types.TypeKind.TUPLE)
+                want.elements = self._ids(spec.members)
+            }
+            kqtc.asm.ast.TypeKind.FUNCTION: {
+                want.kind = cast<uint8>(kqtc.format.types.TypeKind.FUNCTION)
+                want.params = self._ids(spec.members)
+                want.return_type = self._tid(spec.ret)
+            }
+            _: {
+            }
+        }
+        for var t in self.obj.types.table.types {
+            if t.kind == want.kind and t.element_type_id == want.element_type_id and t.size == want.size and kqtc.asm.assemble._same_ids(t.elements, want.elements) and kqtc.asm.assemble._same_ids(t.params, want.params) and t.return_type == want.return_type {
+                return t.type_id
+            }
+        }
+        spec.name = a.name + "#named"
+        self._type(spec)
+        return spec.id
+    }
+
+    /#
+     `handles I.s, …` on `.fn Class@method`: one entry of the block `RCVR` per signal -- the
+     class, the function by its name, the type that declares the signal and its name, whose
+     rank the linker gives (`kqo.md` 10.4).
+    #/
+    fn _receives(f : kqtc.asm.ast.Function) var {
+        if f.handles.len() == 0 {
+            return
+        }
+        if f.class_name == "" or not self.tree.type_names.contains(f.class_name) {
+            _ = self._error(kqtc.asm.errors.BAD_OPERAND, f.tok, "`handles` is for a method `Class@method` of a class of this file: `" + f.name + "` is not one")
+            return
+        }
+        var cls : uint32 = self._tid(self.tree.type_names[f.class_name])
+        for var sig in f.handles {
+            var name : string = sig.text
+            var dot : int32 = kqtc.format.types.member_dot(name)
+            var tname : string = name.substring(0, dot)
+            if not self.tree.type_names.contains(tname) {
+                _ = self._error(kqtc.asm.errors.UNDEFINED_TYPE, sig, "`" + tname + "` is not a type of this file nor an `.extern " + tname + " type`")
+                continue
+            }
+            self.obj.receivers.append(kqtc.format.object_relocation.ObjReceiver(cls, f.name, self._tid(self.tree.type_names[tname]), name.substring(dot + 1, name.len())))
+        }
+    }
+
+    fn _inline(owner : string, ptr : int32) var -> uint32 {
+        var name : string = "inline<" + owner + ">"
+        var id : uint32 = self.obj.types.id_of(name)
+        if id == 0 {
+            id = self.obj.types.add_pointer(name, self._tid(self.tree.types[ptr].target))
+        }
+        return id
+    }
+
+    fn _member(owner : string, idx : int32) var -> uint32 {
+        var t : kqtc.asm.ast.TypeDef = self.tree.types[idx]
+        if t.kind == kqtc.asm.ast.TypeKind.POINTER and t.inline {
+            return self._inline(owner, idx)
+        }
+        return self._value_tid(idx)
+    }
+
+    /# The ids of the types `xs`, each as a member's (`fnobj(...)` its storage). #/
+    fn _value_ids(xs : array<int32>) var -> array<uint32> {
+        var out : array<uint32> = []
+        for var x in xs {
+            out.append(self._value_tid(x))
+        }
+        return out
+    }
+
+    fn _ids(xs : array<int32>) -> array<uint32> {
+        var out : array<uint32> = []
+        var i : int32 = 0
+        while i < xs.len() {
+            out.append(self._tid(xs[i]))
+            i = i + 1
+        }
+        return out
+    }
+
+    fn _modifiers(words : array<string>) -> array<uint32> {
+        var out : array<uint32> = []
+        var i : int32 = 0
+        while i < words.len() {
+            out.append(kqtc.asm.assemble._modifier(words[i]))
+            i = i + 1
+        }
+        return out
+    }
+
+    fn _type(var t : kqtc.asm.ast.TypeDef) var {
+        var k : enum kqtc.asm.ast.TypeKind = t.kind
+        if k == kqtc.asm.ast.TypeKind.EXTERN {
+            t.id = self.obj.types.add_external_type(t.name, 0)
+            if t.target >= 0 and t.named_later {
+                // an alias of a type written in place: the unit's type of that shape, once `.type` is made
+                self._late_aliases.append(t)
+            } else if t.target >= 0 {
+                // an alias of another unit, by the base type it names (`.extern UserId type int32`)
+                self.obj.types.expect_alias(t.id, self._tid(t.target))
+            } else if t.expected != 0 {
+                self.obj.types.expect_kind(t.id, cast<uint8>(t.expected))
+            }
+            if t.exported {
+                self.obj.export_type(t.name)            // re-exported
+            }
+            return
+        }
+        if t.exported {
+            self.obj.export_type(t.name)
+        }
+        match (k) {
+            kqtc.asm.ast.TypeKind.TYPEDEF: t.id = self.obj.types.add_typedef(t.name, self._tid(t.target))
+            kqtc.asm.ast.TypeKind.ARRAY: {
+                t.id = self.obj.types.add_array(t.name, self._value_tid(t.target), cast<uint32>(t.size))
+                self._note_fnobj(t.id, 0, t.target)
+            }
+            kqtc.asm.ast.TypeKind.POINTER: t.id = self.obj.types.add_pointer(t.name, self._tid(t.target))
+            kqtc.asm.ast.TypeKind.FUTURE: t.id = self.obj.types.add_future(t.name, self._tid(t.target))
+            kqtc.asm.ast.TypeKind.STREAM: t.id = self.obj.types.add_stream(t.name, self._tid(t.target))
+            kqtc.asm.ast.TypeKind.STRUCT: {
+                if not t.forward {
+                    t.id = self.obj.types.declare_struct(t.name)
+                }
+                var names : array<string> = []
+                var ids : array<uint32> = []
+                var i : int32 = 0
+                while i < t.fields.len() {
+                    names.append(t.fields[i].name)
+                    ids.append(self._member(t.name, t.fields[i].type_ref))
+                    i = i + 1
+                }
+                self.obj.types.define_struct(t.id, names, ids)
+                i = 0
+                while i < t.fields.len() {
+                    self._note_fnobj(t.id, i, t.fields[i].type_ref)
+                    i = i + 1
+                }
+            }
+            kqtc.asm.ast.TypeKind.ENUM: {
+                var names : array<string> = []
+                var values : array<int32> = []
+                var i : int32 = 0
+                while i < t.values.len() {
+                    names.append(t.values[i].name)
+                    values.append(cast<int32>(t.values[i].value))
+                    i = i + 1
+                }
+                t.id = self.obj.types.add_enum(t.name, names, values)
+            }
+            kqtc.asm.ast.TypeKind.VARIANT: {
+                var tags : array<uint32> = []
+                var ids : array<uint32> = []
+                var i : int32 = 0
+                while i < t.items.len() {
+                    tags.append(cast<uint32>(t.items[i].tag))
+                    ids.append(self._value_tid(t.items[i].type_ref))
+                    i = i + 1
+                }
+                t.id = self.obj.types.add_variant(t.name, tags, ids)
+                i = 0
+                while i < t.items.len() {
+                    self._note_fnobj(t.id, i, t.items[i].type_ref)
+                    i = i + 1
+                }
+            }
+            kqtc.asm.ast.TypeKind.TUPLE: {
+                t.id = self.obj.types.add_tuple(t.name, self._value_ids(t.members))
+                var m : int32 = 0
+                while m < t.members.len() {
+                    self._note_fnobj(t.id, m, t.members[m])
+                    m = m + 1
+                }
+            }
+            kqtc.asm.ast.TypeKind.FUNCTION: t.id = self.obj.types.add_function(t.name, self._ids(t.members), self._tid(t.ret))
+            kqtc.asm.ast.TypeKind.CLASS: self._class(t)
+            kqtc.asm.ast.TypeKind.STRING: t.id = self.obj.types.add_string(t.name, cast<uint32>(t.size))
+            _: {
+            }
+        }
+    }
+
+    /# The type id of a class, an actor class, an interface or an actor interface, declared now. #/
+    fn _declare_class_like(t : kqtc.asm.ast.TypeDef) var -> uint32 {
+        if t.is_actor and t.is_interface {
+            return self.obj.types.declare_actor_interface(t.name)
+        }
+        if t.is_interface {
+            return self.obj.types.declare_interface(t.name)
+        }
+        if t.is_actor {
+            return self.obj.types.declare_actor(t.name)
+        }
+        return self.obj.types.declare_class(t.name)
+    }
+
+    fn _class(var t : kqtc.asm.ast.TypeDef) var {
+        if not t.forward {
+            t.id = self._declare_class_like(t)
+        }
+        var parents : array<uint32> = []
+        var i : int32 = 0
+        while i < t.parents.len() {
+            parents.append(self._tid(self.tree.type_names[t.parents[i].name]))
+            i = i + 1
+        }
+        var fields : array<kqtc.format.types.FieldDef> = []
+        i = 0
+        while i < t.fields.len() {
+            var f : kqtc.asm.ast.Field = t.fields[i]
+            var fd : kqtc.format.types.FieldDef = kqtc.format.types.FieldDef(f.name, self._member(t.name, f.type_ref))
+            fd.modifiers = self._modifiers(f.mods)
+            fields.append(fd)
+            i = i + 1
+        }
+        var methods : array<kqtc.codegen.types.MethodSpec> = []
+        i = 0
+        while i < t.methods.len() {
+            var m : kqtc.asm.ast.Method = t.methods[i]
+            var ft : kqtc.asm.ast.TypeDef = self.tree.types[m.fn_type]
+            var params : array<uint32> = []
+            var j : int32 = 0
+            while j < ft.members.len() {
+                params.append(self._member(t.name, ft.members[j]))
+                j = j + 1
+            }
+            var spec : kqtc.codegen.types.MethodSpec = kqtc.codegen.types.MethodSpec(m.name, self._tid(ft.ret))
+            spec.modifiers = self._modifiers(m.mods)
+            if t.is_interface {
+                // an interface's method is public and virtual by rule (written so by the compiler);
+                // a signal is public, without a slot of the virtual method table
+                var by_rule : array<uint32> = spec.modifiers.contains(32) ? [8] : [8, 1]
+                by_rule.extend(spec.modifiers)
+                spec.modifiers = by_rule
+            }
+            spec.params = params
+            methods.append(spec)
+            i = i + 1
+        }
+        self.obj.types.define_class(t.id, parents, fields, methods)
+        i = 0
+        while i < t.fields.len() {
+            self._note_fnobj(t.id, i, t.fields[i].type_ref)
+            i = i + 1
+        }
+        if t.exclusive {
+            // `exclusive class`: its class modifier, which the linker lists in the RTTI block XCLS
+            var at : int32 = self.obj.types.table.find(t.id)
+            if at >= 0 and not self.obj.types.table.types[at].class_modifiers.contains(kqtc.format.types.CLASS_EXCLUSIVE) {
+                self.obj.types.table.types[at].class_modifiers.append(kqtc.format.types.CLASS_EXCLUSIVE)
+            }
+        }
+    }
+
+    // ----- externals, globals, exports -----
+
+    fn _externs() var {
+        var i : int32 = 0
+        while i < self.tree.externs.len() {
+            var x : kqtc.asm.ast.Extern = self.tree.externs[i]
+            if x.kind == kqtc.asm.ast.ExternKind.FUNCTION {
+                if x.native {
+                    self._natives[x.name] = cast<uint32>(kqtc.format.natives.native_id(x.name))
+                } else {
+                    self.obj.add_external(x.name, 1)
+                    self._extern_fns[x.name] = true
+                }
+            } else if x.kind == kqtc.asm.ast.ExternKind.LABEL {
+                self.obj.add_external(x.name, 3)
+            }
+            // a type (`.extern T type`) is a place of the type table, no external symbol
+            i = i + 1
+        }
+    }
+
+    fn _globals() var {
+        var i : int32 = 0
+        while i < self.tree.bss_order.len() {
+            var d : kqtc.asm.ast.DataDecl = self.tree.data[self.tree.bss_order[i]]
+            _ = self.obj.add_bss(d.name, self._tid(d.type_ref), self.tree.exported.contains(d.name), d.extern)
+            i = i + 1
+        }
+        i = 0
+        while i < self.tree.data_order.len() {
+            var d : kqtc.asm.ast.DataDecl = self.tree.data[self.tree.data_order[i]]
+            var type_id : uint32 = self._tid(d.type_ref)
+            var value : kqtc.codegen.operand.Operand = kqtc.codegen.operand.reg(0)
+            var v : kqtc.asm.ast.Operand = d.value
+            match (v.kind) {
+                kqtc.asm.ast.OperandKind.DATA: {
+                    var target : kqtc.asm.ast.DataDecl = self.tree.data[v.ref]
+                    if target.extern {
+                        value = kqtc.codegen.operand.address(0, "", target.name)
+                    } else {
+                        value = kqtc.codegen.operand.address(0, target.name, "")
+                    }
+                }
+                kqtc.asm.ast.OperandKind.FUNCTION: {
+                    var f : kqtc.codegen.operand.Function = kqtc.codegen.operand.Function(self.tree.functions[v.ref].name)
+                    f.extern = self.tree.functions[v.ref].extern
+                    value = kqtc.codegen.operand.function(f)
+                }
+                kqtc.asm.ast.OperandKind.LABEL: {
+                    _ = self._error(kqtc.asm.errors.UNSUPPORTED, v.tok, "a datum cannot hold a label (labels live inside functions)")
+                    i = i + 1
+                    continue
+                }
+                _: value = kqtc.codegen.operand.imm(self._constant(type_id, v))
+            }
+            _ = self.obj.add_data(d.name, type_id, value, self.tree.exported.contains(d.name))
+            i = i + 1
+        }
+    }
+
+    /# A constant of type `type_id` holding the literal `v` (a `.data` value or an immediate). #/
+    fn _constant(type_id : uint32, v : kqtc.asm.ast.Operand) -> kqtc.format.sections.PoolConstant {
+        var c : kqtc.format.sections.PoolConstant = kqtc.format.sections.PoolConstant(type_id)
+        var k : enum kqtc.asm.ast.ValueKind = v.value_kind
+        if k == kqtc.asm.ast.ValueKind.BOOL {
+            c.bool_value = v.bool_value
+            c.int_value = 0
+            if v.bool_value {
+                c.int_value = 1
+            }
+            c.uint_value = cast<uint64>(c.int_value)
+        } else if k == kqtc.asm.ast.ValueKind.FLOAT {
+            c.float_value = v.float_value
+        } else if type_id == T_FLOAT32 or type_id == T_FLOAT64 {
+            c.float_value = kqtc.asm.assemble._to_float(v.magnitude)
+            if v.negative {
+                c.float_value *= -1.0
+            }
+        } else if k == kqtc.asm.ast.ValueKind.STRING {
+            c.string_value = v.string_value
+        } else if k == kqtc.asm.ast.ValueKind.CHAR {
+            c.int_value = cast<int64>(v.char_code)
+            c.uint_value = cast<uint64>(v.char_code)
+        } else if k == kqtc.asm.ast.ValueKind.NULL {
+            c.int_value = 0
+            c.uint_value = 0
+        } else {
+            c.int_value = v.int_value()
+            if v.negative {
+                c.uint_value = 0 - v.magnitude
+            } else {
+                c.uint_value = v.magnitude
+            }
+        }
+        return c
+    }
+
+    fn _exports() var {
+        var i : int32 = 0
+        while i < self.tree.export_order.len() {
+            var name : string = self.tree.export_order[i]
+            i = i + 1
+            if self.tree.function_names.contains(name) {
+                self.obj.export_function(name)
+            } else if self.tree.type_names.contains(name) {
+                var prefix : string = name + "@"
+                var j : int32 = 0
+                while j < self.tree.function_order.len() {
+                    var fname : string = self.tree.functions[self.tree.function_order[j]].name
+                    if fname.starts_with(prefix) {
+                        self.obj.export_function(fname)
+                    }
+                    j = j + 1
+                }
+            }
+            // an exported global is marked on the global itself; a label cannot be exported
+        }
+        i = 0
+        while i < self.tree.required_order.len() {
+            var name : string = self.tree.required_order[i]
+            if self.tree.type_names.contains(name) {
+                self.obj.require_type(name)
+            } else {
+                self.obj.require_function(name)
+            }
+            i = i + 1
+        }
+    }
+
+    // ----- types of slots -----
+
+    /# The kind of the type `id` in the type table (0 for a primitive). #/
+    fn _kind(id : uint32) -> uint8 {
+        if id < 0x100 {
+            return 0
+        }
+        return self.obj.types.declared_kind_of(id)
+    }
+
+    /# The root of a typedef chain. #/
+    fn _root(id : uint32) -> uint32 {
+        var t : uint32 = id
+        var hops : int32 = 0
+        while t >= 0x100 and hops < 64 and self._kind(t) == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            t = self.obj.types.get(t).base_type_id
+            hops = hops + 1
+        }
+        return t
+    }
+
+    fn _class_of(id : uint32) -> enum Class {
+        var t : uint32 = self._root(id)
+        if t == T_NONE {
+            return Class.NONE
+        }
+        if t < 0x100 {
+            if t == T_INT64 or t == T_UINT64 {
+                return Class.LONG
+            }
+            if t == T_FLOAT32 or t == T_FLOAT64 {
+                return Class.FLOAT
+            }
+            if t == T_STRING or t == T_STR_VALUE {
+                return Class.STRING
+            }
+            if t == T_ADDRESS or t == T_ACTOR_REF {
+                return Class.REF
+            }
+            return Class.INT
+        }
+        var k : uint8 = self._kind(t)
+        if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) or k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) {
+            return Class.VALUE
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+            return Class.INT
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.STRING) {
+            return Class.STRING
+        }
+        return Class.REF
+    }
+
+    fn _is_unsigned(id : uint32) -> bool {
+        var t : uint32 = self._root(id)
+        return t == 4 or t == 5 or t == T_UINT32 or t == T_UINT64
+    }
+
+    /# A narrow type: computed as int32 / float64 and wrapped by `narrow`. #/
+    fn _narrow(id : uint32) -> uint32 {
+        var t : uint32 = self._root(id)
+        if t == 0 or t == 1 or t == 4 or t == 5 or t == T_UINT32 or t == T_FLOAT32 {
+            return t
+        }
+        return T_NONE
+    }
+
+    /# The slots a value of type `id` takes: 1, or 1 + the payload slots of a by-value composite. #/
+    fn _slots_of(id : uint32) -> int32 {
+        if self._class_of(id) != Class.VALUE {
+            return 1
+        }
+        var size : int32 = self.obj.types.table.type_size(id)
+        return 1 + (size + 15) / 16
+    }
+
+    fn _type_name(id : uint32) -> string {
+        if id == T_NONE {
+            return "an untyped slot"
+        }
+        if id < 0x100 {
+            return kqtc.asm.analyzer.type_name(id)
+        }
+        if self.obj.types.exists(id) {
+            return self.obj.types.get(id).name
+        }
+        return "type {id}"
+    }
+
+    // ----- the frame -----
+
+    fn _open_scope() var {
+        self._scope_names.append([])
+    }
+
+    fn _close_scope() var {
+        var names : array<string> = self._scope_names[self._scope_names.len() - 1]
+        var i : int32 = 0
+        while i < names.len() {
+            var n : Named = self._named[names[i]]
+            if not n.is_param {
+                self._fb.close_local(names[i])
+            }
+            _ = self._named.remove(names[i])
+            i = i + 1
+        }
+        self._scope_names.remove(self._scope_names.len() - 1)
+    }
+
+    fn _declare(d : kqtc.asm.ast.DataDecl, is_param : bool) var {
+        var type_id : uint32 = self._tid(d.type_ref)
+        var slots : int32 = self._slots_of(type_id)
+        if d.name in self._named {
+            _ = self._error(kqtc.asm.errors.REDEFINED, d.tok, "`" + d.name + "` is already a slot of this function")
+            return
+        }
+        var slot : int32 = self._next_slot
+        if d.at_slot >= 0 {
+            // `at r<k>`: where the compiler placed it, never over a live parameter or local
+            slot = d.at_slot
+            var names : array<string> = self._named.keys()
+            var i : int32 = 0
+            while i < names.len() {
+                var n : Named = self._named[names[i]]
+                if slot < n.slot + n.slots and n.slot < slot + slots {
+                    _ = self._error(kqtc.asm.errors.SLOT_TAKEN, d.tok, "`" + d.name + "` at r{slot} overlaps `" + n.name + "`, which holds r{n.slot}" + (n.slots > 1 ? " to r{n.slot + n.slots - 1}" : ""))
+                    return
+                }
+                i = i + 1
+            }
+        }
+        if slot + slots > 256 {
+            _ = self._error(kqtc.asm.errors.VALUE_RANGE, d.tok, "`" + d.name + "` would take slot {slot + slots - 1}: a frame has 256 slots")
+            return
+        }
+        if is_param {
+            _ = self._fb.param(d.name, type_id, slots)
+        } else {
+            self._fb.local(d.name, type_id, slot, slots)
+        }
+        self._named[d.name] = Named(d.name, slot, type_id, slots, is_param)
+        self._scope_names[self._scope_names.len() - 1].append(d.name)
+        if slot + slots > self._next_slot {
+            self._next_slot = slot + slots           // the next local without `at` follows the highest one
+        }
+    }
+
+    /# The highest slot the function's text names explicitly (`r<k>`), for the scratch slots above it. #/
+    fn _max_temp(scope : int32) -> int32 {
+        var sc : kqtc.asm.ast.Scope = self.tree.scopes[scope]
+        var best : int32 = -1
+        var i : int32 = 0
+        while i < sc.items.len() {
+            var it : kqtc.asm.ast.Item = sc.items[i]
+            if it.kind == kqtc.asm.ast.ItemKind.INSTRUCTION {
+                var ins : kqtc.asm.ast.Instruction = self.tree.instructions[it.index]
+                var j : int32 = 0
+                while j < ins.operands.len() {
+                    var op : kqtc.asm.ast.Operand = ins.operands[j]
+                    if op.kind == kqtc.asm.ast.OperandKind.REG and op.reg > best {
+                        best = op.reg
+                    }
+                    var p : int32 = 0
+                    while p < op.parts.len() {
+                        if op.parts[p].kind == kqtc.asm.ast.OperandKind.REG and op.parts[p].reg > best {
+                            best = op.parts[p].reg
+                        }
+                        p = p + 1
+                    }
+                    j = j + 1
+                }
+            } else if it.kind == kqtc.asm.ast.ItemKind.BLOCK {
+                var b : int32 = self._max_temp(self.tree.blocks[it.index].scope)
+                if b > best {
+                    best = b
+                }
+            }
+            i = i + 1
+        }
+        return best
+    }
+
+    /# The slots a scope's locals take, nested blocks included (for the scratch slots); a local
+       `at r<k>` counts up to its last slot, above the parameters (`params_end`). #/
+    fn _scope_slots(scope : int32, params_end : int32) -> int32 {
+        var sc : kqtc.asm.ast.Scope = self.tree.scopes[scope]
+        var own : int32 = 0
+        var i : int32 = 0
+        while i < sc.local_order.len() {
+            var d : kqtc.asm.ast.DataDecl = self.tree.data[sc.local_order[i]]
+            var n : int32 = self._slots_of(self._tid(d.type_ref))
+            own = own + n
+            if d.at_slot >= 0 and d.at_slot + n - params_end > own {
+                own = d.at_slot + n - params_end
+            }
+            i = i + 1
+        }
+        var deepest : int32 = 0
+        i = 0
+        while i < sc.items.len() {
+            if sc.items[i].kind == kqtc.asm.ast.ItemKind.BLOCK {
+                var b : int32 = self._scope_slots(self.tree.blocks[sc.items[i].index].scope, params_end)
+                if b > deepest {
+                    deepest = b
+                }
+            }
+            i = i + 1
+        }
+        return own + deepest
+    }
+
+    fn _function(f : kqtc.asm.ast.Function) var {
+        self._fb = self.obj.function(f.name)
+        self._fn = f
+        self._boxed = {}
+        self._receives(f)
+        self._named = {}
+        self._scope_names = []
+        self._next_slot = 0
+        self._temp_types = {}
+        self._temp_toks = {}
+        self._tries = []
+        self._try_labels = []
+        self._finallies = []
+        self._last_label = ""
+        self._last_label_word = -1
+        self._label_count = 0
+        self._jump_sites = []
+        self._scope_at = -1
+        var sc : kqtc.asm.ast.Scope = self.tree.scopes[f.scope]
+        self._open_scope()
+        var i : int32 = 0
+        while i < sc.param_order.len() {
+            self._declare(self.tree.data[sc.param_order[i]], true)
+            i = i + 1
+        }
+        var params_end : int32 = self._next_slot
+        i = 0
+        while i < sc.local_order.len() {
+            self._declare(self.tree.data[sc.local_order[i]], false)
+            i = i + 1
+        }
+        self._fb.return_type = self._tid(f.ret)
+        if f.ret >= 0 and self._class_of(self._fb.return_type) == Class.VALUE {
+            self._fb.composite_result = true
+        }
+        // the scratch slots the immediates that fit no operand need: above every named slot and every r<k>
+        var top : int32 = params_end + self._scope_slots(f.scope, params_end) - 1
+        var mt : int32 = self._max_temp(f.scope)
+        if mt > top {
+            top = mt
+        }
+        self._scratch = top + 1
+        self._items(sc, f.scope)
+        self._close_scope()
+        self._resolve_finallies()
+        self._check_jumps()
+        self._check_end(f)
+        if f.frame > 0 {
+            if f.frame < self._fb.frame_size() {
+                _ = self._error(kqtc.asm.errors.VALUE_RANGE, f.tok, "`.frame {f.frame}`: the function touches {self._fb.frame_size()} slots")
+            } else {
+                self._fb.touch(f.frame - 1)
+            }
+        }
+        if self._tries.len() > 0 {
+            _ = self._error(kqtc.asm.errors.HANDLER_SCOPE, f.tok, "`" + f.name + "` ends inside a `try` without its `try_end`")
+        }
+    }
+
+    /# Every jump of the function reaches a placed label within its form: 8 bits for a fused compare
+       (127 words forward, 128 back), 16 for `jmp`, `jz`, `jnz`, `jnil`, `jnnil`. #/
+    fn _check_jumps() var {
+        for var j in self._jump_sites {
+            if not self._fb.has_label(j.label) {
+                _ = self._error(kqtc.asm.errors.UNDEFINED_SYMBOL, j.tok, "unknown label `" + j.label + "` in `" + self._fn.name + "`")
+                continue
+            }
+            // A jump may enter a block, as it may leave one: a block has no run-time effect
+            // (guide 8.3; KQA-E211 is no longer given -- the
+            // compiler's code jumps into the live ranges of its locals, its loops first).
+            var off : int32 = self._fb.label_word(j.label) - (j.word + 1)
+            if j.wide and (off < -32_767 or off > 32_768) {
+                _ = self._error(kqtc.asm.errors.JUMP_RANGE, j.tok, "the jump to `" + j.label + "` is {off} words away: beyond the 16-bit reach of the instruction")
+            } else if not j.wide and (off < -128 or off > 127) {
+                _ = self._error(kqtc.asm.errors.JUMP_RANGE, j.tok, "the jump to `" + j.label + "` is {off} words away: a compare-and-jump reaches 127 words forward and 128 back; compare to a nearer label that does `jmp " + j.label + "`")
+            }
+        }
+    }
+
+    /# A function with a result does not run past its last word: it ends on `ret`, `halt`, `jmp`,
+       `throw` or `rethrow` (the VM would execute whatever follows it). #/
+    fn _check_end(f : kqtc.asm.ast.Function) var {
+        if f.ret < 0 or self._fb.return_type == T_NONE or self._gives_stream(f.ret) {
+            return                             // a stream's method ends with a bare `ret`
+        }
+        var last : string = ""
+        if self._fb.words.len() > 0 {
+            last = kqtc.format.opcode.typed_name(kqtc.format.opcode.word_op(self._fb.words[self._fb.words.len() - 1]))
+        }
+        if last != "RET" and last != "RET0" and last != "HALT" and last != "JMP" and last != "THROW" and last != "RETHROW" {
+            _ = self._error(kqtc.asm.errors.FALLS_OFF_END, f.tok, "`" + f.name + "` has a result but can run past its last instruction: end it with `ret`")
+        }
+    }
+
+    /# Whether the type of the file at `idx` is a `stream<T>` (a function giving it gives a stream). #/
+    fn _gives_stream(idx : int32) -> bool {
+        return idx >= 0 and idx < self.tree.types.len() and self.tree.types[idx].kind == kqtc.asm.ast.TypeKind.STREAM
+    }
+
+    fn _items(sc : kqtc.asm.ast.Scope, scope : int32) var {
+        var outer : int32 = self._scope_at
+        self._scope_at = scope
+        var i : int32 = 0
+        while i < sc.items.len() {
+            var it : kqtc.asm.ast.Item = sc.items[i]
+            match (it.kind) {
+                kqtc.asm.ast.ItemKind.LABEL: {
+                    var lab : kqtc.asm.ast.Label = self.tree.labels[it.index]
+                    if self._fb.has_label(lab.name) {
+                        _ = self._error(kqtc.asm.errors.REDEFINED, lab.name_tok, "label `" + lab.name + "` is already placed in `" + self._fn.name + "`")
+                    } else {
+                        self._fb.label(lab.name)
+                        self._last_label = lab.name
+                        self._last_label_word = self._fb.here()
+                    }
+                }
+                kqtc.asm.ast.ItemKind.BLOCK: {
+                    var b : kqtc.asm.ast.Block = self.tree.blocks[it.index]
+                    var bsc : kqtc.asm.ast.Scope = self.tree.scopes[b.scope]
+                    var saved : int32 = self._next_slot
+                    self._open_scope()
+                    var j : int32 = 0
+                    while j < bsc.local_order.len() {
+                        self._declare(self.tree.data[bsc.local_order[j]], false)
+                        j = j + 1
+                    }
+                    self._items(bsc, b.scope)
+                    self._scope_at = scope
+                    self._close_scope()
+                    self._next_slot = saved
+                }
+                _: {
+                    var ins : kqtc.asm.ast.Instruction = self.tree.instructions[it.index]
+                    if self._debug {
+                        self._fb.line(cast<uint32>(ins.tok.line), cast<uint16>(ins.tok.debug_column))
+                    }
+                    try {
+                        self._instruction(ins)
+                    } catch (e : Bail) {
+                        // reported
+                    }
+                }
+            }
+            i = i + 1
+        }
+        self._scope_at = outer
+    }
+
+    // ----- operands -----
+
+    fn _op(typed : string) -> uint8 {
+        return cast<uint8>(kqtc.format.opcode.lookup_typed(typed))
+    }
+
+    fn _count(ins : kqtc.asm.ast.Instruction, n : int32) var {
+        if ins.operands.len() != n {
+            self._bail(kqtc.asm.errors.OPERAND_COUNT, ins.tok, "`" + ins.mnemonic + "` takes {n} operand" + kqtc.asm.assemble._plural(n) + ", found {ins.operands.len()}")
+        }
+    }
+
+    /# The declared type of a slot operand (`(T)` modifier first), 255 for an untyped temporary. #/
+    fn _slot_type(op : kqtc.asm.ast.Operand) -> uint32 {
+        if op.mem_type_ref >= 0 {
+            return self._tid(op.mem_type_ref)
+        }
+        if op.mem_type != 255 {
+            return op.mem_type
+        }
+        if op.kind == kqtc.asm.ast.OperandKind.REG {
+            if op.reg in self._temp_types {
+                return self._temp_types[op.reg]
+            }
+            return T_NONE
+        }
+        return self._named[op.name].type_id
+    }
+
+    /# A slot operand read: a parameter, a local or a typed temporary. #/
+    fn _read(op : kqtc.asm.ast.Operand) var -> Val {
+        var v : Val = Val(op.tok)
+        if op.kind == kqtc.asm.ast.OperandKind.REG {
+            self._check_temp(op)
+            v.is_slot = true
+            v.slot = op.reg
+            v.type_id = self._slot_type(op)
+            if v.type_id == T_NONE {
+                var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.SLOT_TYPE, op.tok, "`r{op.reg}` is read before any write typed it")
+                d.set_suggestion("a native's, an external function's or `callr`'s result is untyped: read it as `(T) r{op.reg}`")
+                throw Bail()
+            }
+            if op.mem_type != 255 or op.mem_type_ref >= 0 {
+                self._temp_types[op.reg] = v.type_id
+            }
+            return v
+        }
+        if op.kind == kqtc.asm.ast.OperandKind.NAME and op.name in self._named {
+            var n : Named = self._named[op.name]
+            v.is_slot = true
+            v.slot = n.slot
+            v.type_id = self._slot_type(op)
+            return v
+        }
+        self._bail(kqtc.asm.errors.NOT_A_SLOT, op.tok, self._describe(op) + " is not a slot (a parameter, a local or `r<k>`)")
+        return v
+    }
+
+    /# A slot operand written: a temporary takes the type `type_id` on its first write. #/
+    fn _write(op : kqtc.asm.ast.Operand, type_id : uint32) var -> Val {
+        var v : Val = Val(op.tok)
+        if op.kind == kqtc.asm.ast.OperandKind.REG {
+            if op.reg in self._boxed {
+                _ = self._boxed.remove(op.reg)      // `newobj` marks it again after the write
+            }
+            self._check_temp(op)
+            v.is_slot = true
+            v.slot = op.reg
+            var declared : uint32 = self._slot_type(op)
+            if op.mem_type != 255 or op.mem_type_ref >= 0 {
+                self._temp_types[op.reg] = declared
+                self._temp_toks[op.reg] = op.tok
+                v.type_id = declared
+            } else if declared == T_NONE {
+                // an unknown result (a native, an external function, `callr`) leaves the
+                // temporary untyped: a read needs the modifier `(T) r<k>` first
+                if type_id != T_NONE {
+                    self._temp_types[op.reg] = type_id
+                    self._temp_toks[op.reg] = op.tok
+                }
+                v.type_id = type_id
+            } else {
+                if type_id != T_NONE and not self._same(declared, type_id) {
+                    // the line of the write that typed it, when a write did (a type from
+                    // elsewhere has no line, and the message must not depend on one)
+                    var since : string = ""
+                    if op.reg in self._temp_toks {
+                        since = " since line {self._temp_toks[op.reg].line}"
+                    }
+                    var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.SLOT_TYPE, op.tok, "`r{op.reg}` is " + self._type_name(declared) + since + ", written here as " + self._type_name(type_id))
+                    d.set_suggestion("retype it with a modifier: `(" + self._type_name(type_id) + ") r{op.reg}`")
+                    throw Bail()
+                }
+                v.type_id = declared
+            }
+            self._fb.touch(op.reg + self._slots_of(v.type_id) - 1)
+            return v
+        }
+        if op.kind == kqtc.asm.ast.OperandKind.NAME and op.name in self._named {
+            var n : Named = self._named[op.name]
+            v.is_slot = true
+            v.slot = n.slot
+            v.type_id = self._slot_type(op)
+            if type_id != T_NONE and not self._same(v.type_id, type_id) {
+                self._bail(kqtc.asm.errors.SLOT_TYPE, op.tok, "`" + op.name + "` is " + self._type_name(v.type_id) + ", written here as " + self._type_name(type_id))
+            }
+            return v
+        }
+        self._bail(kqtc.asm.errors.NOT_A_SLOT, op.tok, self._describe(op) + " is not a slot (a parameter, a local or `r<k>`)")
+        return v
+    }
+
+    /#
+     Two types a slot may hold alike: the same, the same class of integers or floats, or
+     two references (a derived class into a base-typed slot: the VM tags the slot with the
+     object's own class, the assembler does not check the hierarchy).
+    #/
+    fn _same(a : uint32, b : uint32) -> bool {
+        if a == b {
+            return true
+        }
+        var ca : enum Class = self._class_of(a)
+        var cb : enum Class = self._class_of(b)
+        if ca != cb {
+            return false
+        }
+        return ca == Class.INT or ca == Class.LONG or ca == Class.FLOAT or ca == Class.REF
+    }
+
+    /# `r<k>` must not name a parameter or a live local. #/
+    fn _check_temp(op : kqtc.asm.ast.Operand) var {
+        var names : array<string> = self._named.keys()
+        var i : int32 = 0
+        while i < names.len() {
+            var n : Named = self._named[names[i]]
+            if op.reg >= n.slot and op.reg < n.slot + n.slots {
+                var d : kqtc.diag.diagnostic.Diagnostic = self._error(kqtc.asm.errors.SLOT_TAKEN, op.tok, "`r{op.reg}` is the slot of `" + n.name + "`")
+                d.set_suggestion("name it `" + n.name + "`, or use a slot from r{self._next_slot}")
+                throw Bail()
+            }
+            i = i + 1
+        }
+    }
+
+    fn _describe(op : kqtc.asm.ast.Operand) -> string {
+        if op.kind == kqtc.asm.ast.OperandKind.NAME {
+            return "`" + op.name + "`"
+        }
+        return kqtc.asm.lexer.describe(op.tok)
+    }
+
+    /# An operand that is a slot or an immediate (the right operand of an arithmetic or compare). #/
+    fn _value(op : kqtc.asm.ast.Operand) var -> Val {
+        if op.kind == kqtc.asm.ast.OperandKind.IMM {
+            var v : Val = Val(op.tok)
+            v.imm = op
+            v.type_id = op.imm_type
+            return v
+        }
+        return self._read(op)
+    }
+
+    /# An integer immediate that fits a signed 8-bit constant. #/
+    fn _small(v : Val) -> bool {
+        if v.is_slot or v.imm.value_kind != kqtc.asm.ast.ValueKind.INT {
+            return false
+        }
+        if v.imm.negative {
+            return v.imm.magnitude <= 128
+        }
+        return v.imm.magnitude <= 127
+    }
+
+    fn _k_of(v : Val) -> int32 {
+        return cast<int32>(v.imm.int_value())
+    }
+
+    /# Loads an immediate into a scratch slot above the frame's named slots; returns the slot. #/
+    fn _load_scratch(v : Val, type_id : uint32, which : int32) var -> int32 {
+        var slot : int32 = self._scratch + which
+        if slot > 255 {
+            self._bail(kqtc.asm.errors.VALUE_RANGE, v.tok, "no slot left above the frame for this immediate")
+        }
+        self._load_immediate(slot, type_id, v.imm)
+        return slot
+    }
+
+    /# `mov slot, immediate` as `LOADI` (an int32 that fits 16 bits) or `LOADK` typed `type_id`. #/
+    fn _load_immediate(slot : int32, type_id : uint32, imm : kqtc.asm.ast.Operand) var {
+        var t : uint32 = self._root(type_id)
+        var k : enum kqtc.asm.ast.ValueKind = imm.value_kind
+        var cls : enum Class = self._class_of(t)
+        if k == kqtc.asm.ast.ValueKind.NULL {
+            // a function value's nil (spec 4.2, 7.5): the VM's `__nx_funcobj`, a tuple, takes
+            // `null` as the compiler loads it; no other by-value type does
+            var fn_nil : bool = t >= 0x100 and self.obj.types.exists(t) and self.obj.types.get(t).name == "__nx_funcobj"
+            if cls != Class.REF and cls != Class.STRING and not fn_nil {
+                self._bail(kqtc.asm.errors.VALUE_TYPE, imm.tok, "`null` is a reference: the slot is " + self._type_name(type_id))
+            }
+            if t >= 0x100 {
+                // the nil of the type the slot is written as, an alias kept (the compiler's constant)
+                var nil_t : uint32 = type_id >= 0x100 ? type_id : t
+                _ = self._fb.abx(self._op("LOADK"), slot, cast<uint32>(self._fb.k_nil(nil_t)))
+            } else {
+                _ = self._fb.asbx(self._op("LOADI"), slot, 0)
+            }
+            return
+        }
+        if k == kqtc.asm.ast.ValueKind.STRING {
+            if cls != Class.STRING {
+                self._bail(kqtc.asm.errors.VALUE_TYPE, imm.tok, "a string literal cannot be written into " + self._type_name(type_id))
+            }
+            _ = self._fb.abx(self._op("LOADK"), slot, cast<uint32>(self._fb.k_string(self.obj.string_constant(imm.string_value))))
+            return
+        }
+        if cls == Class.FLOAT {
+            var f : float64 = imm.float_value
+            if k == kqtc.asm.ast.ValueKind.INT {
+                f = kqtc.asm.assemble._to_float(imm.magnitude)
+                if imm.negative {
+                    f *= -1.0
+                }
+            } else if k != kqtc.asm.ast.ValueKind.FLOAT {
+                self._bail(kqtc.asm.errors.VALUE_TYPE, imm.tok, kqtc.asm.lexer.describe(imm.tok) + " cannot be written into " + self._type_name(type_id))
+            }
+            _ = self._fb.abx(self._op("LOADK"), slot, cast<uint32>(self._fb.k_float(t, f)))
+            return
+        }
+        if cls != Class.INT and cls != Class.LONG {
+            self._bail(kqtc.asm.errors.VALUE_TYPE, imm.tok, kqtc.asm.lexer.describe(imm.tok) + " cannot be written into " + self._type_name(type_id))
+        }
+        var value : int64 = 0
+        match (k) {
+            kqtc.asm.ast.ValueKind.INT: {
+                if imm.negative and imm.magnitude > 0x8000_0000_0000_0000 {
+                    self._bail(kqtc.asm.errors.VALUE_RANGE, imm.tok, "the integer does not fit in 64 bits")
+                }
+                value = imm.int_value()
+            }
+            kqtc.asm.ast.ValueKind.BOOL: {
+                if imm.bool_value {
+                    value = 1
+                }
+            }
+            kqtc.asm.ast.ValueKind.CHAR: value = cast<int64>(imm.char_code)
+            _: self._bail(kqtc.asm.errors.VALUE_TYPE, imm.tok, kqtc.asm.lexer.describe(imm.tok) + " cannot be written into " + self._type_name(type_id))
+        }
+        if not kqtc.asm.assemble._fits(value, t) {
+            self._bail(kqtc.asm.errors.VALUE_RANGE, imm.tok, "{value} does not fit in " + self._type_name(type_id))
+        }
+        if (t == T_INT32 or t == T_WCHAR or t >= 0x100) and value >= -32_767 and value <= 32_768 {
+            // as the compiler loads it: a wide character or an enum member has no `K[]`
+            // constant of its type -- the number by LOADI, its tag by the `cast` that follows
+            // (so `mov c, 0` into a `wchar` assembles too)
+            _ = self._fb.asbx(self._op("LOADI"), slot, cast<int32>(value))
+            return
+        }
+        var kt : uint32 = t
+        if t >= 0x100 or t == T_WCHAR {
+            kt = T_INT32   // an enum, a wide character: an int32 constant
+        }
+        _ = self._fb.abx(self._op("LOADK"), slot, cast<uint32>(self._fb.k_int(kt, value)))
+    }
+}
+
+fn _same_ids(a : array<uint32>, b : array<uint32>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i : int32 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}

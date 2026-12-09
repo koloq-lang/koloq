@@ -1,0 +1,324 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `metadata`: the project as JSON.
+
+import io
+import kqtc.names
+import fs
+import encoding.json
+import kqtc.argparse
+import kqtc.pkg.errors
+import kqtc.pkg.globals
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.project
+import kqtc.pkg.store
+import kqtc.pkg.toolchain
+import kqtc.pkg.policy
+import kqtc.pkg.util
+import kqtc.pkg.workspace
+import kqtc.pkg.build
+
+/# A dependency, as `metadata` describes it (spec 6.21). #/
+fn dependency_metadata(dep : kqtc.pkg.manifest.Dependency) -> encoding.json.JsonValue {
+    var ref : string = ""
+    for var k in ["tag", "rev", "branch"] {
+        if ref.len() == 0 and dep.has(k) {
+            ref = k + ":" + dep.get(k)
+        }
+    }
+    var source : string = dep.source_kind()
+    if source == "registry" {
+        source = "index"
+    }
+    var kind : string = "normal"
+    if dep.for_tests() {
+        kind = "test"
+    }
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("name", encoding.json.json_string(dep.name()))
+    out.set("kind", encoding.json.json_string(kind))
+    out.set("source", encoding.json.json_string(source))
+    out.set("version", encoding.json.json_string(dep.get("version")))
+    out.set("git", encoding.json.json_string(dep.get("git")))
+    out.set("ref", encoding.json.json_string(ref))
+    out.set("subdir", encoding.json.json_string(dep.get("subdir")))
+    out.set("path", encoding.json.json_string(dep.get("path")))
+    out.set("kqp", encoding.json.json_string(dep.get("kqp")))
+    out.set("checksum", encoding.json.json_string(dep.get("checksum")))
+    out.set("signer", encoding.json.json_string(dep.get("signer")))
+    out.set("optional", encoding.json.json_bool(dep.optional()))
+    out.set("link", encoding.json.json_string(dep.link()))
+    return out
+}
+
+/# A package of the project, as `metadata` describes it (spec 6.21). #/
+/# What `metadata` needs for the library directories of each package (spec 6.21). #/
+class MetadataBuild {
+    var entries : array<kqtc.pkg.lock.LockEntry> = []
+    var store : kqtc.pkg.store.Store
+    /# The toolchain's version key and standard library identity. #/
+    var toolchain : array<string> = ["", ""]
+    var with_store : bool = false
+    var roots : array<string> = []
+    /# The lock on disk: its tools (spec 6.21). #/
+    var lock : kqtc.pkg.lock.Lockfile = kqtc.pkg.lock.Lockfile(kqtc.pkg.lock.CURRENT_SCHEMA, [])
+
+    fn init(store : kqtc.pkg.store.Store) var {
+        self.store = store
+    }
+}
+
+/# A package's `[tool-dependencies]`, as `metadata` describes them (spec 6.21), sorted by name. #/
+fn tools_metadata(manifest : kqtc.pkg.manifest.Manifest, build : MetadataBuild) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = encoding.json.json_array()
+    var names : array<string> = []
+    for var d in manifest.tool_dependencies() {
+        names.append(d.name())
+    }
+    for var n in kqtc.pkg.util.sorted_strings(names) {
+        for var d in manifest.tool_dependencies() {
+            if d.name() != n {
+                continue
+            }
+            var dep : encoding.json.JsonValue = dependency_metadata(d)
+            var item : encoding.json.JsonValue = encoding.json.json_object()
+            for var key in ["name", "source", "version", "git", "ref", "subdir", "path", "kqp", "checksum", "signer"] {
+                item.set(key, dep.get(key))
+            }
+            item.set("features", json_strings(d.features()))
+            var locked : string = ""
+            var nxe_path : string = ""
+            for var t in build.lock.tools() {
+                if t.name() == n {
+                    locked = t.entry().version().to_string()
+                    if build.with_store {
+                        var dir : string = kqtc.pkg.build.tool_entry(build.store, n, t.entry().version(), t.entry().checksum(), build.toolchain[0], build.toolchain[1])
+                        nxe_path = kqtc.pkg.util.join(dir, n + kqtc.names.program_ext())
+                    }
+                }
+            }
+            item.set("locked_version", encoding.json.json_string(locked))
+            item.set("program", encoding.json.json_string(nxe_path))
+            out.push(item)
+        }
+    }
+    return out
+}
+
+fn steps_metadata(steps : array<kqtc.pkg.manifest.BuildStep>) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = encoding.json.json_array()
+    for var s in steps {
+        var item : encoding.json.JsonValue = encoding.json.json_object()
+        item.set("tool", encoding.json.json_string(s.tool()))
+        item.set("args", json_strings(s.args()))
+        item.set("inputs", json_strings(s.inputs()))
+        item.set("outputs", json_strings(s.outputs()))
+        out.push(item)
+    }
+    return out
+}
+
+/#
+Where the store keeps what `manifest`'s package is built with: its profile, and its policies
+(spec 2.17), as a build of it sets them. A policy that cannot be read leaves the profile alone:
+the build will say why.
+#/
+fn store_key(args : kqtc.argparse.Args, manifest : kqtc.pkg.manifest.Manifest, dir : string, ws : kqtc.pkg.manifest.Manifest, ws_dir : string, profile : string) -> string {
+    var policies : array<kqtc.pkg.policy.Policy> = []
+    try {
+        policies = kqtc.pkg.policy.gather_project([manifest], [dir], ws, ws_dir, config_of(args))
+    } catch (e : Exception) {
+        return profile
+    }
+    return kqtc.pkg.policy.store_profile(profile, policies)
+}
+
+fn package_metadata(manifest : kqtc.pkg.manifest.Manifest, dir : string, target_dir : string, profile : string, store_profile : string, build : MetadataBuild) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("name", encoding.json.json_string(manifest.name()))
+    out.set("version", encoding.json.json_string(manifest.version().to_string()))
+    out.set("dir", encoding.json.json_string(dir))
+    out.set("manifest", encoding.json.json_string(kqtc.pkg.util.join(dir, kqtc.names.manifest())))
+    out.set("language", encoding.json.json_string(kqtc.names.public_language(manifest.language())))
+    out.set("targets", json_strings(public_kinds(manifest.targets())))
+    out.set("source_dir", encoding.json.json_string(kqtc.pkg.util.normpath(kqtc.pkg.util.join(dir, manifest.effective_source_dir()))))
+    out.set("tests_dir", encoding.json.json_string(kqtc.pkg.util.normpath(kqtc.pkg.util.join(dir, manifest.effective_tests_dir()))))
+    var artifacts : encoding.json.JsonValue = encoding.json.json_object()
+    for var kind in manifest.targets() {
+        artifacts.set(kqtc.names.public_kind(kind), encoding.json.json_string(kqtc.pkg.util.join(kqtc.pkg.util.join(target_dir, profile), manifest.name() + kqtc.names.kind_ext(kind))))
+    }
+    out.set("artifacts", artifacts)
+    var deps : encoding.json.JsonValue = encoding.json.json_array()
+    for var for_tests in [false, true] {
+        var names : array<string> = []
+        for var d in manifest.all_dependencies() {
+            if d.for_tests() == for_tests {
+                names.append(d.name())
+            }
+        }
+        for var n in kqtc.pkg.util.sorted_strings(names) {
+            for var d in manifest.all_dependencies() {
+                if d.for_tests() == for_tests and d.name() == n {
+                    deps.push(dependency_metadata(d))
+                }
+            }
+        }
+    }
+    out.set("dependencies", deps)
+    var features : encoding.json.JsonValue = encoding.json.json_object()
+    var feature_names : array<string> = []
+    for var f in manifest.features() {
+        feature_names.append(f.name())
+    }
+    for var n in kqtc.pkg.util.sorted_strings(feature_names) {
+        for var f in manifest.features() {
+            if f.name() == n {
+                features.set(n, json_strings(f.members()))
+            }
+        }
+    }
+    out.set("features", features)
+    var profile_dir : string = kqtc.pkg.util.join(target_dir, profile)
+    out.set("lib_dirs", json_strings(kqtc.pkg.build.metadata_lib_dirs(manifest, build.roots)))
+    out.set("test_lib_dirs", json_strings(kqtc.pkg.build.metadata_lib_dirs(manifest, build.roots)))
+    out.set("libs", json_strings(kqtc.pkg.build.metadata_libs(manifest, build.entries, build.store, store_profile, build.toolchain, build.with_store, build.roots, profile_dir, false)))
+    out.set("test_libs", json_strings(kqtc.pkg.build.metadata_libs(manifest, build.entries, build.store, store_profile, build.toolchain, build.with_store, build.roots, profile_dir, true)))
+    out.set("allow_global_libs", encoding.json.json_bool(manifest.allow_global_libs()))
+    out.set("global_libs", json_strings(kqtc.pkg.globals.package_globals(manifest, dir, build.entries)))
+    out.set("tools", tools_metadata(manifest, build))
+    var steps : encoding.json.JsonValue = encoding.json.json_object()
+    steps.set("before", steps_metadata(manifest.build_before()))
+    steps.set("after", steps_metadata(manifest.build_after()))
+    out.set("build_steps", steps)
+    return out
+}
+
+/# `koloq metadata`: the project as JSON, writing and fetching nothing (spec 6.21). #/
+fn cmd_metadata(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = project_root(args)
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    var profile : string = profile_of(args)
+    _ = manifest.resolved_profile(profile)
+    var target_dir : string = kqtc.pkg.project.resolve_target_dir(manifest, root, args.get("target_dir"))[0]
+    var build : MetadataBuild = MetadataBuild(store_of(args))
+    var on_disk : kqtc.pkg.lock.Lockfile = kqtc.pkg.lock.Lockfile(kqtc.pkg.lock.CURRENT_SCHEMA, [])
+    if fs.is_file(lock_path(root)) {
+        try {
+            on_disk = kqtc.pkg.lock.Lockfile.load(lock_path(root))
+            build.entries = on_disk.packages()
+            build.lock = on_disk
+        } catch (e : kqtc.pkg.errors.OutdatedLockfileException) {
+            build.entries = []
+        }
+    }
+    try {
+        var identity : kqtc.pkg.toolchain.ToolchainIdentity = kqtc.pkg.toolchain.detect()
+        build.toolchain = [identity.build_key(), identity.stdlib()]
+        build.with_store = true
+    } catch (e : kqtc.pkg.errors.ToolchainException) {
+        // No toolchain on PATH: no store directory (spec 6.21).
+    }
+    var members : array<kqtc.pkg.workspace.WorkspaceMember> = []
+    if kqtc.pkg.workspace.is_workspace(manifest) {
+        members = kqtc.pkg.workspace.discover_members(manifest, root)
+    }
+    if not manifest.is_virtual() {
+        build.roots.append(manifest.name())
+    }
+    for var m in members {
+        build.roots.append(m.manifest().name())
+    }
+    var packages : encoding.json.JsonValue = encoding.json.json_array()
+    if not manifest.is_virtual() {
+        packages.push(package_metadata(manifest, root, target_dir, profile, store_key(args, manifest, root, manifest, "", profile), build))
+    }
+    for var m in members {
+        packages.push(package_metadata(m.manifest(), m.dir(), target_dir, profile, store_key(args, m.manifest(), m.dir(), manifest, root, profile), build))
+    }
+    var locked : encoding.json.JsonValue = encoding.json.json_array()
+    for var e in on_disk.all_packages() {
+        var entry : encoding.json.JsonValue = encoding.json.json_object()
+        entry.set("name", encoding.json.json_string(e.name()))
+        entry.set("version", encoding.json.json_string(e.version().to_string()))
+        entry.set("source", encoding.json.json_string(e.source()))
+        entry.set("resolved", encoding.json.json_string(e.resolved()))
+        entry.set("checksum", encoding.json.json_string(e.checksum()))
+        entry.set("dependencies", json_strings(e.dependencies()))
+        entry.set("source_dir", encoding.json.json_string(kqtc.pkg.build.locked_source_dir(build.store, e)))
+        entry.set("tool", encoding.json.json_string(e.tool()))
+        // Built packages (spec 6.21, 2026-10-30).
+        entry.set("signer", encoding.json.json_string(e.signer))
+        var kqp : array<string> = kqtc.pkg.build.locked_nxp(build.store, e)
+        entry.set("archive", encoding.json.json_string(kqp[0]))
+        entry.set("profile", encoding.json.json_string(kqp[1]))
+        entry.set("abi", encoding.json.json_string(kqp[2]))
+        var prebuilt : string = ""
+        if build.with_store {
+            prebuilt = kqtc.pkg.build.prebuilt_from(build.store, e, profile, build.toolchain)
+        }
+        entry.set("prebuilt", encoding.json.json_string(prebuilt))
+        locked.push(entry)
+    }
+    var locked_tools : encoding.json.JsonValue = encoding.json.json_array()
+    for var t in on_disk.tools() {
+        var e : kqtc.pkg.lock.LockEntry = t.entry()
+        var entry : encoding.json.JsonValue = encoding.json.json_object()
+        entry.set("name", encoding.json.json_string(e.name()))
+        entry.set("version", encoding.json.json_string(e.version().to_string()))
+        entry.set("source", encoding.json.json_string(e.source()))
+        entry.set("resolved", encoding.json.json_string(e.resolved()))
+        entry.set("checksum", encoding.json.json_string(e.checksum()))
+        entry.set("dependencies", json_strings(e.dependencies()))
+        entry.set("used_by", json_strings(t.used_by()))
+        locked_tools.push(entry)
+    }
+    var profiles : array<string> = ["debug", "release"]
+    for var n in manifest.profile_names() {
+        if n != "debug" and n != "release" {
+            profiles.append(n)
+        }
+    }
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("schema_version", encoding.json.json_int(1))
+    out.set("root", encoding.json.json_string(root))
+    out.set("virtual", encoding.json.json_bool(manifest.is_virtual()))
+    out.set("target_dir", encoding.json.json_string(target_dir))
+    out.set("profile", encoding.json.json_string(profile))
+    out.set("profiles", json_strings(kqtc.pkg.util.sorted_strings(profiles)))
+    out.set("packages", packages)
+    if manifest.is_virtual() {
+        out.set("root_tools", tools_metadata(manifest, build))
+    } else {
+        out.set("root_tools", encoding.json.json_array())
+    }
+    out.set("lock", lock_state(args, root, manifest))
+    out.set("global_lib_dirs", json_strings(kqtc.pkg.globals.global_dirs()))
+    var globals : encoding.json.JsonValue = encoding.json.json_array()
+    for var g in kqtc.pkg.globals.locked_statuses(on_disk) {
+        var item : encoding.json.JsonValue = encoding.json.json_object()
+        item.set("name", encoding.json.json_string(g.name))
+        item.set("location", encoding.json.json_string(g.location))
+        item.set("path", encoding.json.json_string(g.path))
+        item.set("checksum", encoding.json.json_string(g.checksum))
+        item.set("used_by", json_strings(g.used_by))
+        item.set("status", encoding.json.json_string(g.status))
+        globals.push(item)
+    }
+    out.set("globals", globals)
+    out.set("locked", locked)
+    out.set("locked_tools", locked_tools)
+    io.println(encoding.json.stringify_pretty(out, 2))
+    return 0
+}
+
+/# The target kinds `kinds` as their user names them (kqx, kqs, kqd). #/
+fn public_kinds(kinds : array<string>) -> array<string> {
+    var out : array<string> = []
+    for var k in kinds {
+        out.append(kqtc.names.public_kind(k))
+    }
+    return out
+}

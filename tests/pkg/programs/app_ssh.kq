@@ -1,0 +1,376 @@
+/*
+kqapp over SSH (spec kqapp 2.1, 4.2; koloq 5.7 rule 10): an ssh:// file, pinned, with its
+checksum; a delivery folder, ssh://…/, trusted by its signer, for install and upgrade;
+an index whose files are read over SSH, by the ssh key of [index.<name>] or an
+ssh:// --index, for install and upgrade; what is refused. The client is a stand-in of
+OpenSSH's sftp (KOLOQ_SFTP): a shell script serving the "remote" files from a directory,
+refusing a host named denied…, and noting its arguments.
+*/
+
+program app_ssh
+
+import fs
+import io.file
+import os
+import test
+import pkgkit
+
+/# The stand-in of sftp: `sftp -b - [options] [-P port] destination`, its commands on standard input. #/
+const FAKE_SFTP : string = "#!/bin/sh\n# the arguments of each call\necho \"$*\" >> \"$FAKE_SFTP_LOG\"\nfor last; do :; done\ncase \"$last\" in *denied*) echo \"$last: Permission denied (publickey).\" >&2; exit 255;; esac\nremote() {{ case \"$1\" in /*) printf '%s%s' \"$FAKE_SFTP_ROOT\" \"$1\";; *) printf '%s/home/%s' \"$FAKE_SFTP_ROOT\" \"$1\";; esac; }}\nwhile IFS= read -r line; do\n  cmd=${{line%% *}}\n  a=$(printf '%s' \"$line\" | sed -n 's/^[a-z]* \\(-[a-z0-9]* \\)\\{{0,1\\}}\"\\([^\"]*\\)\".*$/\\2/p')\n  b=$(printf '%s' \"$line\" | sed -n 's/^[a-z]* \"[^\"]*\" \"\\([^\"]*\\)\"$/\\1/p')\n  f=$(remote \"$a\")\n  case \"$cmd\" in\n    ls) if [ -f \"$f\" ]; then size=$(wc -c < \"$f\" | tr -d ' '); echo \"sftp> $line\"; echo \"-rw-r--r--    1 1000     1000     $size Nov 21 10:00 $a\"; elif [ -d \"$f\" ]; then echo \"sftp> $line\"; for e in \"$f\"/*; do [ -e \"$e\" ] && echo \"$a/${{e##*/}}\"; done; else echo \"Can't ls: \\\"$a\\\" not found\" >&2; exit 1; fi;;\n    get) if [ -f \"$f\" ]; then cp \"$f\" \"$b\"; else echo \"File \\\"$a\\\" not found.\" >&2; exit 1; fi;;\n  esac\ndone\nexit 0\n"
+
+/# The stand-in written in `base`, and the environment that names it: [script, root, log]. #/
+fn fake_sftp(base : string) -> array<string, 0> {
+    var script : string = base + "/fake-sftp"
+    pkgkit.write(script, FAKE_SFTP)
+    var none : map<string, string> = {}
+    _ = pkgkit.run_env(["chmod", "+x", script], "", none, [])
+    fs.mkdir_all(base + "/remote/home")
+    return [script, base + "/remote", base + "/sftp.log"]
+}
+
+/# The environment of kqapp with the stand-in. #/
+fn env_of(fake : array<string, 0>) -> map<string, string> {
+    var env : map<string, string> = {"KOLOQ_SFTP": fake[0], "FAKE_SFTP_ROOT": fake[1], "FAKE_SFTP_LOG": fake[2], "TOKEN": "t"}
+    return env
+}
+
+/# `app` packed at `version`, saying `hello <version>`. @returns The archive, its sha256, its ABI identity. #/
+fn packed_app(base : string, version : string) -> array<string, 0> {
+    var dir : string = base + "/app-" + version
+    pkgkit.write(dir + "/koloq.toml", "[package]\nname = \"app\"\nversion = \"" + version + "\"\ntargets = [\"kqx\"]\n")
+    pkgkit.write(dir + "/src/main.kq", "program main\n\nimport io\n\nfn main() {{\n    io.println(\"hello " + version + "\")\n}}\n")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["pack", "-C", dir], base + "/home-pack", 0)
+    var sha : string = ""
+    for var line in pkgkit.lines(r.err) {
+        if line.trim().starts_with("sha256:") {
+            sha = line.trim()
+        }
+    }
+    var archive : string = dir + "/target/pack/app-" + version + ".kqp"
+    var none : map<string, string> = {}
+    var abi_dir : string = base + "/abi-" + version
+    fs.mkdir_all(abi_dir)
+    _ = pkgkit.run_env(["tar", "-xzf", archive, "-C", abi_dir, "kqp.toml"], "", none, [])
+    var toml : string = io.file.read_file(abi_dir + "/kqp.toml")
+    var at : int32 = toml.find("\nabi = \"") + 8
+    return [archive, sha, toml.substring(at, toml.find("\"", at))]
+}
+
+/# A version of the index's `app.toml`, its .kqp at `url`. #/
+fn version_entry(packed : array<string, 0>, version : string, url : string) -> string {
+    var zeros : string = "0000000000000000000000000000000000000000"
+    return "[[versions]]\nversion = \"" + version + "\"\nsource = \"git+https://h/app?tag=v" + version + "\"\nresolved = \"" + zeros + "\"\nchecksum = \"kqsum2:" + zeros + "000000000000000000000000\"\n\n[[versions.kqp]]\nurls = [\"" + url + "\"]\nchecksum = \"" + packed[1] + "\"\nprofile = \"release\"\nabi = \"" + packed[2] + "\"\n\n"
+}
+
+/# Copies `archive` to the stand-in's remote `path`. #/
+fn put(fake : array<string, 0>, archive : string, path : string) {
+    var dest : string = fake[1] + path
+    var parts : array<string> = dest.split("/")
+    fs.mkdir_all(dest.substring(0, dest.len() - parts[parts.len() - 1].len()))
+    io.file.write_bytes(dest, io.file.read_bytes(archive))
+}
+
+fn test_a_file_over_ssh() {
+    if os.platform() == "windows" {
+        return
+    }
+    var base : string = pkgkit.tmp()
+    var fake : array<string, 0> = fake_sftp(base)
+    var packed : array<string, 0> = packed_app(base, "0.2.0")
+    put(fake, packed[0], "/srv/dist/app-0.2.0.kqp")
+    put(fake, packed[0], "/home/dist/app-0.2.0.kqp")
+    var env : map<string, string> = env_of(fake)
+    var url : string = "ssh://build-01/srv/dist/app-0.2.0.kqp"
+    // Its checksum or its signer first: an application runs code on this machine.
+    var r : pkgkit.Run = pkgkit.nxapp_env(["run", url], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains(url + ": give its --checksum or its --signer"), r.both())
+    r = pkgkit.nxapp_env(["run", url, "--checksum", packed[1]], base + "/home", env, [])
+    test.assert_true(r.code == 0 and r.out.trim() == "hello 0.2.0", r.both())
+    // The client in batch mode, asking nothing, the host's key checked by SSH.
+    var log : string = io.file.read_file(fake[2])
+    test.assert_true(log.contains("-b - -o BatchMode=yes -o ConnectTimeout=30") and log.contains("build-01"), log)
+    // /~/ is the remote home; a user and a port go to sftp.
+    r = pkgkit.nxapp_env(["run", "ssh://deploy@build-01:2222/~/dist/app-0.2.0.kqp", "--checksum", packed[1]], base + "/home2", env, [])
+    test.assert_true(r.code == 0 and r.out.trim() == "hello 0.2.0", r.both())
+    log = io.file.read_file(fake[2])
+    test.assert_true(log.contains("-P 2222 deploy@build-01"), log)
+    // A file the remote machine does not have.
+    r = pkgkit.nxapp_env(["run", "ssh://build-01/srv/dist/app-9.9.9.kqp", "--checksum", packed[1]], base + "/home3", env, [])
+    test.assert_true(r.code != 0 and r.err.contains("ssh://build-01/srv/dist/app-9.9.9.kqp: no such file"), r.both())
+    // Installed, the origin pinned: upgrade leaves it.
+    r = pkgkit.nxapp_env(["install", url, "--checksum", packed[1], "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code == 0, r.both())
+    test.assert_true(io.file.read_file(base + "/root/installs/app/0.2.0-" + packed[1].substring(7, 23) + "/install.toml").contains("origin = \"" + url + "\""), "the origin kept")
+    r = pkgkit.nxapp_env(["upgrade", "app", "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code == 0 and r.err.contains("app: pinned, not upgraded"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_what_is_refused() {
+    if os.platform() == "windows" {
+        return
+    }
+    var base : string = pkgkit.tmp()
+    var fake : array<string, 0> = fake_sftp(base)
+    var packed : array<string, 0> = packed_app(base, "0.2.0")
+    put(fake, packed[0], "/srv/dist/app-0.2.0.kqp")
+    var env : map<string, string> = env_of(fake)
+    // What SSH refuses, said as it says it.
+    var r : pkgkit.Run = pkgkit.nxapp_env(["run", "ssh://denied.example/srv/dist/app-0.2.0.kqp", "--checksum", packed[1]], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains("Permission denied (publickey)"), r.both())
+    // No client.
+    var missing : map<string, string> = env_of(fake)
+    missing["KOLOQ_SFTP"] = base + "/no-such-sftp"
+    r = pkgkit.nxapp_env(["run", "ssh://build-01/srv/dist/app-0.2.0.kqp", "--checksum", packed[1]], base + "/home", missing, [])
+    test.assert_true(r.code != 0 and r.err.contains("cannot start KOLOQ_SFTP=" + base + "/no-such-sftp"), r.both())
+    // Above the size limit: refused before it is copied.
+    var small : map<string, string> = env_of(fake)
+    small["KOLOQ_MAX_DOWNLOAD"] = "1k"
+    r = pkgkit.nxapp_env(["run", "ssh://build-01/srv/dist/app-0.2.0.kqp", "--checksum", packed[1]], base + "/home", small, [])
+    test.assert_true(r.code != 0 and r.err.contains("above the limit of") and r.err.contains("KOLOQ_MAX_DOWNLOAD"), r.both())
+    test.assert_false(io.file.read_file(fake[2]).contains("get "), "nothing copied")
+    // A URL without a path, a time limit that is not one.
+    r = pkgkit.nxapp_env(["run", "ssh://build-01", "--checksum", packed[1]], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains("an ssh:// URL names a file: ssh://[user@]host[:port]/path"), r.both())
+    var slow : map<string, string> = env_of(fake)
+    slow["KOLOQ_SSH_TIMEOUT"] = "soon"
+    r = pkgkit.nxapp_env(["run", "ssh://build-01/srv/dist/app-0.2.0.kqp", "--checksum", packed[1]], base + "/home", slow, [])
+    test.assert_true(r.code != 0 and r.err.contains("KOLOQ_SSH_TIMEOUT=soon: not a number of seconds"), r.both())
+    // An index: a git repository is not its files; http and ssh in one table.
+    r = pkgkit.nxapp_env(["install", "app", "--index", "ssh://git@git.acme.com/platform/koloq-index.git"], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains("a git repository: kqapp reads an index's files: give the path of a checkout"), r.both())
+    pkgkit.write(base + "/home/config.toml", "[index.acme]\nhttp = \"https://koloq-index.acme.com/\"\nssh = \"ssh://build-01/srv/koloq-index/\"\n")
+    r = pkgkit.nxapp_env(["install", "app", "--index", "acme"], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains("[index.acme]: http and ssh: give the index's files one way"), r.both())
+    pkgkit.write(base + "/home/config.toml", "[index.acme]\nssh = \"ssh://build-01/srv/koloq-index\"\n")
+    r = pkgkit.nxapp_env(["install", "app", "--index", "acme"], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains("[index.acme].ssh must be an ssh:// URL ending with /"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_an_index_over_ssh_install_and_upgrade() {
+    if os.platform() == "windows" {
+        return
+    }
+    var base : string = pkgkit.tmp()
+    var fake : array<string, 0> = fake_sftp(base)
+    var first : array<string, 0> = packed_app(base, "0.2.0")
+    put(fake, first[0], "/srv/dist/app-0.2.0.kqp")
+    var entries : string = version_entry(first, "0.2.0", "ssh://build-01/srv/dist/app-0.2.0.kqp")
+    pkgkit.write(fake[1] + "/srv/koloq-index/3/a/app.toml", entries)
+    var env : map<string, string> = env_of(fake)
+    pkgkit.write(base + "/home/config.toml", "[index.acme]\nssh = \"ssh://build-01/srv/koloq-index/\"\n")
+    var r : pkgkit.Run = pkgkit.nxapp_env(["install", "app", "--index", "acme", "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code == 0, r.both())
+    var installed : string = io.file.read_file(base + "/root/installs/app/0.2.0-" + first[1].substring(7, 23) + "/install.toml")
+    test.assert_true(installed.contains("index = \"acme\"") and installed.contains("ssh = \"ssh://build-01/srv/koloq-index/\"") and not installed.contains("http ="), installed)
+    // A newer version in the index: upgrade reads the index again, over SSH.
+    var second : array<string, 0> = packed_app(base, "0.3.0")
+    put(fake, second[0], "/srv/dist/app-0.3.0.kqp")
+    pkgkit.write(fake[1] + "/srv/koloq-index/3/a/app.toml", entries + version_entry(second, "0.3.0", "ssh://build-01/srv/dist/app-0.3.0.kqp"))
+    r = pkgkit.nxapp_env(["upgrade", "app", "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code == 0 and fs.is_dir(base + "/root/installs/app/0.3.0-" + second[1].substring(7, 23)), r.both())
+    var none : map<string, string> = {}
+    var ran : pkgkit.Run = pkgkit.run_env([base + "/root/bin/app"], "", none, [])
+    test.assert_true(ran.out.trim() == "hello 0.3.0", ran.both())
+    // The same index named by its URL.
+    r = pkgkit.nxapp_env(["run", "app@=0.2.0", "--index", "ssh://build-01/srv/koloq-index/"], base + "/home4", env, [])
+    test.assert_true(r.code == 0 and r.out.trim() == "hello 0.2.0", r.both())
+    // A package the index does not have: its file is missing over SSH too.
+    r = pkgkit.nxapp_env(["run", "other", "--index", "acme"], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains("other: not in the index"), r.both())
+    fs.remove_dir(base, true)
+}
+
+/# A library packed, then a program that depends on its .kqp over SSH (koloq 2.4, 5.7 rule 10). #/
+fn test_an_nxp_dependency_over_ssh() {
+    if os.platform() == "windows" {
+        return
+    }
+    var base : string = pkgkit.tmp()
+    var fake : array<string, 0> = fake_sftp(base)
+    pkgkit.write(base + "/geo/koloq.toml", "[package]\nname = \"geo\"\nversion = \"0.1.0\"\ntargets = [\"kqs\"]\n")
+    pkgkit.write(base + "/geo/src/geo.kq", "module geo\n\nexport fn answer() -> int32 {{\n    return 42\n}}\n")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["pack", "-C", base + "/geo"], base + "/home-pack", 0)
+    var sha : string = ""
+    for var line in pkgkit.lines(r.err) {
+        if line.trim().starts_with("sha256:") {
+            sha = line.trim()
+        }
+    }
+    put(fake, base + "/geo/target/pack/geo-0.1.0.kqp", "/srv/dist/geo-0.1.0.kqp")
+    pkgkit.write(base + "/app/koloq.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\ntargets = [\"kqx\"]\n")
+    pkgkit.write(base + "/app/src/main.kq", "program app\n\nimport io\nimport geo\n\nfn main() {{\n    io.println(\"answer {{geo.answer()}}\")\n}}\n")
+    var env : map<string, string> = env_of(fake)
+    r = pkgkit.nxpkg_env(["add", "geo", "--kqp", "ssh://build-01/srv/dist/geo-0.1.0.kqp", "--checksum", sha, "-C", base + "/app"], base + "/home", env, [])
+    test.assert_true(r.code == 0, r.both())
+    test.assert_true(io.file.read_file(base + "/app/koloq.toml").contains("kqp = \"ssh://build-01/srv/dist/geo-0.1.0.kqp\""), io.file.read_file(base + "/app/koloq.toml"))
+    r = pkgkit.nxpkg_env(["run", "-C", base + "/app"], base + "/home", env, [])
+    test.assert_true(r.code == 0 and r.out.contains("answer 42"), r.both())
+    fs.remove_dir(base, true)
+}
+
+/# A new key in `file`; its public key, `ed25519:<hex>`. #/
+fn new_key(base : string, file : string) -> string {
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["key", "new", file], base + "/home-pack", 0)
+    return r.out.trim()
+}
+
+/# `name` packed at `version`, saying `hello <version>`, signed with `key` unless it is "". @returns The archive. #/
+fn packed(base : string, name : string, version : string, key : string) -> string {
+    var dir : string = base + "/src-" + name + "-" + version
+    if fs.is_dir(dir) {
+        fs.remove_dir(dir, true)
+    }
+    pkgkit.write(dir + "/koloq.toml", "[package]\nname = \"" + name + "\"\nversion = \"" + version + "\"\ntargets = [\"kqx\"]\n")
+    pkgkit.write(dir + "/src/main.kq", "program main\n\nimport io\n\nfn main() {{\n    io.println(\"hello " + version + "\")\n}}\n")
+    var args : array<string> = ["pack", "-C", dir]
+    if key.len() > 0 {
+        args.append("--sign")
+        args.append(key)
+    }
+    _ = pkgkit.nxpkg_ok(args, base + "/home-pack", 0)
+    return dir + "/target/pack/" + name + "-" + version + ".kqp"
+}
+
+/# `archive` copied to `dest`, its kqp.toml naming another toolchain, without a signature. #/
+fn foreign(base : string, archive : string, dest : string) {
+    var x : string = base + "/foreign"
+    if fs.is_dir(x) {
+        fs.remove_dir(x, true)
+    }
+    fs.mkdir_all(x)
+    var none : map<string, string> = {}
+    _ = pkgkit.run_env(["tar", "-xzf", archive, "-C", x], "", none, [])
+    var toml : string = io.file.read_file(x + "/kqp.toml")
+    var at : int32 = toml.find("\nabi = \"")
+    var end : int32 = toml.find("\"", at + 8)
+    io.file.write_file(x + "/kqp.toml", toml.substring(0, at) + "\nabi = \"koloq-0.0.1" + toml.substring(end, toml.len()))
+    var r : pkgkit.Run = pkgkit.run_env(["sh", "-c", "cd \"$1\" && tar --format=ustar -czf \"$2\" kqp.toml $(tar -tzf \"$3\" | grep -v -e '^kqp.toml$' -e '^kqp.sig$' -e '/$')", "sh", x, dest, archive], "", none, [])
+    test.assert_true(r.code == 0, r.both())
+}
+
+fn test_a_folder_install_and_upgrade() {
+    if os.platform() == "windows" {
+        return
+    }
+    var base : string = pkgkit.tmp()
+    var fake : array<string, 0> = fake_sftp(base)
+    var signer : string = new_key(base, base + "/a.key")
+    put(fake, packed(base, "app", "0.2.0", base + "/a.key"), "/srv/dist/app/app-0.2.0.kqp")
+    var env : map<string, string> = env_of(fake)
+    var folder : string = "ssh://build-01/srv/dist/app/"
+    var zeros : string = "sha256:" + "0".repeat(64)
+    // A folder brings new versions: its signer, not a checksum.
+    var r : pkgkit.Run = pkgkit.nxapp_env(["run", folder], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains(folder + ": give its --signer: a folder brings new versions"), r.both())
+    r = pkgkit.nxapp_env(["run", folder, "--checksum", zeros], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains(folder + ": give its --signer"), r.both())
+    r = pkgkit.nxapp_env(["run", folder, "--signer", signer, "--checksum", zeros], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains(folder + ": --checksum names one archive, not a folder"), r.both())
+    r = pkgkit.nxapp_env(["run", folder, "--signer", signer], base + "/home", env, [])
+    test.assert_true(r.code == 0 and r.out.trim() == "hello 0.2.0", r.both())
+    test.assert_true(io.file.read_file(fake[2]).contains("build-01"), "listed over SSH")
+    // Installed: the folder, its profile and the signer kept; the origin floats.
+    r = pkgkit.nxapp_env(["install", folder, "--signer", signer, "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code == 0, r.both())
+    var installed : string = ""
+    for var d in fs.list_dir(base + "/root/installs/app") {
+        installed = io.file.read_file(base + "/root/installs/app/" + d + "/install.toml")
+    }
+    test.assert_true(installed.contains("origin = \"" + folder + "\"") and installed.contains("profile = \"release\"") and installed.contains("signer = \"" + signer + "\""), installed)
+    r = pkgkit.nxapp_env(["list", "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code == 0 and r.out.contains("app 0.2.0") and not r.out.contains("pinned"), r.both())
+    r = pkgkit.nxapp_env(["upgrade", "app", "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code == 0 and r.err.contains("app 0.2.0 is up to date"), r.both())
+    // A newer version put into the folder: upgrade takes it, with no option.
+    put(fake, packed(base, "app", "0.3.0", base + "/a.key"), "/srv/dist/app/app-0.3.0.kqp")
+    r = pkgkit.nxapp_env(["upgrade", "app", "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code == 0 and r.err.contains("Upgraded app 0.2.0 -> 0.3.0"), r.both())
+    var none : map<string, string> = {}
+    var ran : pkgkit.Run = pkgkit.run_env([base + "/root/bin/app"], "", none, [])
+    test.assert_true(ran.out.trim() == "hello 0.3.0", ran.both())
+    // A newer one signed by another key: refused, until install --force trusts it.
+    var other : string = new_key(base, base + "/b.key")
+    put(fake, packed(base, "app", "0.4.0", base + "/b.key"), "/srv/dist/app/app-0.4.0.kqp")
+    r = pkgkit.nxapp_env(["upgrade", "app", "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains("app 0.4.0 (" + folder + "app-0.4.0.kqp): signed by " + other + ", but " + signer + " is expected") and r.err.contains("--force trusts the new one"), r.both())
+    r = pkgkit.nxapp_env(["install", folder, "--signer", other, "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains("but the installed app 0.3.0 trusts " + signer), r.both())
+    r = pkgkit.nxapp_env(["install", folder, "--signer", other, "--force", "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code == 0 and r.err.contains("now trusting " + other), r.both())
+    // An unsigned one: refused.
+    put(fake, packed(base, "app", "0.5.0", ""), "/srv/dist/app/app-0.5.0.kqp")
+    r = pkgkit.nxapp_env(["upgrade", "app", "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains("app 0.5.0 (" + folder + "app-0.5.0.kqp): not signed, but signer " + other + " is expected"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_a_folder_of_several_packages() {
+    if os.platform() == "windows" {
+        return
+    }
+    var base : string = pkgkit.tmp()
+    var fake : array<string, 0> = fake_sftp(base)
+    var signer : string = new_key(base, base + "/a.key")
+    put(fake, packed(base, "app", "0.2.0", base + "/a.key"), "/srv/dist/app-0.2.0.kqp")
+    put(fake, packed(base, "app-2", "1.0.0", base + "/a.key"), "/srv/dist/app-2-1.0.0.kqp")
+    pkgkit.write(fake[1] + "/srv/dist/README", "not an archive\n")
+    var env : map<string, string> = env_of(fake)
+    var folder : string = "ssh://build-01/srv/dist/"
+    var r : pkgkit.Run = pkgkit.nxapp_env(["install", folder, "--signer", signer, "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains(folder + ": a folder of several packages (app, app-2): name one with --package"), r.both())
+    r = pkgkit.nxapp_env(["install", folder, "--package", "nope", "--signer", signer, "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains(folder + ": no nope .kqp (the folder holds app, app-2)"), r.both())
+    r = pkgkit.nxapp_env(["install", folder, "--package", "app-2", "--signer", signer, "--root", base + "/root"], base + "/home", env, [])
+    test.assert_true(r.code == 0 and r.err.contains("Installed app-2 1.0.0"), r.both())
+    // info lists the versions, then describes the one chosen.
+    r = pkgkit.nxapp_env(["info", folder, "--package", "app", "--signer", signer], base + "/home", env, [])
+    test.assert_true(r.code == 0 and r.out.contains("app\n  0.2.0\n") and r.out.contains("programs: app"), r.both())
+    // --package names a package of a folder only.
+    r = pkgkit.nxapp_env(["run", "ssh://build-01/srv/dist/app-0.2.0.kqp", "--package", "app", "--signer", signer], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains("--package: for a folder, ssh://<host>/<path>/"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_what_a_folder_skips_and_refuses() {
+    if os.platform() == "windows" {
+        return
+    }
+    var base : string = pkgkit.tmp()
+    var fake : array<string, 0> = fake_sftp(base)
+    var signer : string = new_key(base, base + "/a.key")
+    var env : map<string, string> = env_of(fake)
+    var folder : string = "ssh://build-01/srv/dist/app/"
+    // An empty folder, a missing one.
+    fs.mkdir_all(fake[1] + "/srv/dist/app")
+    var r : pkgkit.Run = pkgkit.nxapp_env(["run", folder, "--signer", signer], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains(folder + ": no .kqp in this folder"), r.both())
+    r = pkgkit.nxapp_env(["run", "ssh://build-01/srv/none/", "--signer", signer], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains("ssh://build-01/srv/none/: no such folder"), r.both())
+    // A newer version built for another runtime: passed over, the newest of this runtime taken.
+    put(fake, packed(base, "app", "0.2.0", base + "/a.key"), "/srv/dist/app/app-0.2.0.kqp")
+    foreign(base, packed(base, "app", "0.9.0", ""), fake[1] + "/srv/dist/app/app-0.9.0.kqp")
+    r = pkgkit.nxapp_env(["run", folder, "--signer", signer], base + "/home", env, [])
+    test.assert_true(r.code == 0 and r.out.trim() == "hello 0.2.0", r.both())
+    // None for this runtime.
+    fs.remove(fake[1] + "/srv/dist/app/app-0.2.0.kqp")
+    r = pkgkit.nxapp_env(["run", folder, "--signer", signer], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains(folder + ": no app .kqp for " + pkgkit.abi_prefix()) and r.err.contains("(0.9.0 is for koloq-0.0.1)"), r.both())
+    // Another profile: only its archives.
+    r = pkgkit.nxapp_env(["run", folder, "--signer", signer, "--profile", "debug"], base + "/home", env, [])
+    test.assert_true(r.code != 0 and r.err.contains(folder + ": no debug .kqp in this folder"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_a_file_over_ssh", test_a_file_over_ssh)
+    runner.add("test_what_is_refused", test_what_is_refused)
+    runner.add("test_an_index_over_ssh_install_and_upgrade", test_an_index_over_ssh_install_and_upgrade)
+    runner.add("test_an_nxp_dependency_over_ssh", test_an_nxp_dependency_over_ssh)
+    runner.add("test_a_folder_install_and_upgrade", test_a_folder_install_and_upgrade)
+    runner.add("test_a_folder_of_several_packages", test_a_folder_of_several_packages)
+    runner.add("test_what_a_folder_skips_and_refuses", test_what_a_folder_skips_and_refuses)
+    os.exit(runner.run_and_report())
+}

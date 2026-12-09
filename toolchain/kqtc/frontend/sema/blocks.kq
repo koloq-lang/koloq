@@ -1,0 +1,692 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.frontend.sema: the blocks of a body: defined, validated, their locals and what no path reaches.
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.names
+import kqtc.frontend.parser
+import kqtc.frontend.syntax
+
+/#
+Define the body of the function `n` declared in `t`: its parameters are declared
+in a table of its own, where the variables of its block are declared and given
+their types.
+#/
+fn _body_define(var s : Sema, n : int32, t : int32) {
+    var outer_pending : bool = s.met_pending
+    s.met_pending = false
+    if not s.instance_of.contains(n) {
+        // The body of an instance is analysed, not listed: its generic is what the source declares.
+        s.bodies.append(n)
+    }
+    s.body_fn = n
+    var mark : int32 = s.reported
+    var ft : int32 = s.child_table(t, n)
+    if s.body_fallback.contains(n) {
+        s.symbols.t_fallback[ft] = s.body_fallback[n]
+    }
+    s.body_table[n] = ft
+    kqtc.frontend.sema.ensure_signature(s, n, t)
+    // The signature was resolved when the function was defined.
+    if s.pending.contains(n) {
+        s.met_pending = true
+    }
+    if s.ext_receiver.contains(n) {
+        // An instantiated method of an extension: its receiver is a variable of the body.
+        _ = s.declare(ft, s.name_of(s.ext_receiver[n]), s.ext_receiver[n], false)
+    }
+    var duplicated : bool = false
+    for var arg in s.tree.children(n, kqtc.frontend.ast.Role.ARGUMENTS) {
+        if not s.decl_type.contains(arg) or s.decl_type[arg] < 0 {
+            // A type that did not resolve: its error is reported already.
+            s.met_pending = true
+            if s.decl_type.contains(arg) {
+                _ = s.decl_type.remove(arg)
+            }
+        }
+        // A name two parameters share is reported with the signature, and
+        // again by the body of a method; the variables of the body are
+        // declared all the same, and its statements are not validated.
+        if not s.declare(ft, s.name_of(arg), arg, kqtc.frontend.sema.member_of(s, n) < 0) {
+            duplicated = true
+            break
+        }
+    }
+    if duplicated {
+        _ = kqtc.frontend.sema._block_define(s, s.tree.child(n, kqtc.frontend.ast.Role.BLOCK), ft)
+    } else if not s.failed_since(mark) and not s.met_pending {
+        if kqtc.frontend.sema._block_define(s, s.tree.child(n, kqtc.frontend.ast.Role.BLOCK), ft) {
+            s.body_ready[n] = true
+        }
+    }
+    if s.met_pending {
+        // The body, not the function: a call to it needs its signature only.
+        s.body_pending[n] = true
+    }
+    s.met_pending = outer_pending
+}
+
+/#
+The default values of the parameters of the function `n`:
+each goes into the type of its parameter. False once one does not,
+reported at the parameter, or for what is not covered yet (`met_pending`).
+#/
+fn _default_values(var s : Sema, n : int32) -> bool {
+    var ok : bool = true
+    for var arg in s.tree.children(n, kqtc.frontend.ast.Role.ARGUMENTS) {
+        var value : int32 = s.tree.child(arg, kqtc.frontend.ast.Role.VALUE)
+        if value < 0 or not s.decl_type.contains(arg) {
+            continue
+        }
+        var mark : int32 = s.reported
+        kqtc.frontend.sema.resolve_expr(s, value, s.body_table[n])
+        if s.failed_since(mark) or s.met_pending {
+            return false
+        }
+        if kqtc.frontend.sema._calls_in(s, value) {
+            // A literal, a constant or a constant expression (guide 27.2): a
+            // call would not survive in an exported function's metadata.
+            s.error(value, kqtc.frontend.sema.DEFAULT_CALLS, "A default value must be constant: it cannot call a function")
+            ok = false
+            continue
+        }
+        var given : int32 = kqtc.frontend.sema.evaluate(s, value, false)
+        if given < 0 {
+            return false
+        }
+        var fits : bool = kqtc.frontend.sema.assignable(s, given, s.decl_type[arg])
+        s.assign_override = -1
+        var held : uint16 = kqtc.frontend.sema.true_code(s, s.decl_type[arg])
+        if s.values.codes[given] == kqtc.frontend.syntax.SYN_NIL and (held == kqtc.frontend.syntax.SYN_ARRAY or held == kqtc.frontend.syntax.SYN_MAP) {
+            // An array or a map is never `nil` (spec 7.2).
+            s.error(arg, kqtc.frontend.sema.INVALID_ASSIGNMENT, "An array or a map has no `nil` value")
+            return false
+        }
+        if not fits {
+            if not s.failed_since(mark) and not s.met_pending {
+                s.error(arg, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Expression type does not match declared argument type")
+            }
+            return false
+        }
+        s.decl_value[arg] = given
+    }
+    return ok
+}
+
+/# Code of a default value that calls a function. #/
+export const DEFAULT_CALLS : string = "KQC-E309"
+
+/# Whether the expression `n` calls a function or a constructor, or makes an object (`new`, `spawn`); a lambda's body is its own. #/
+fn _calls_in(s : Sema, n : int32) -> bool {
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.CALL or s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.NEW or s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.SPAWN {
+        return true
+    }
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.LAMBDA {
+        return false
+    }
+    var c : int32 = s.tree.firsts[n]
+    while c >= 0 {
+        if kqtc.frontend.sema._calls_in(s, c) {
+            return true
+        }
+        c = s.tree.nexts[c]
+    }
+    return false
+}
+
+/# Validate the statements of the body of the function `n`, once defined without an error. #/
+fn _body_validate(var s : Sema, n : int32) {
+    if not s.body_ready.contains(n) {
+        return
+    }
+    var outer_pending : bool = s.met_pending
+    s.met_pending = false
+    s.body_fn = n
+    s.body_return = s.type_in(s.fn_return, n)
+    s.body_returns = s.tree.child(n, kqtc.frontend.ast.Role.RETURN_TYPE) >= 0
+    s.moved = {}
+    s.same_object = {}
+    s.stored_at = {}
+    s.alias_of = {}
+    s.moved_with = {}
+    s.returned_iterator = false
+    var body : int32 = s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+    var holder : int32 = kqtc.frontend.sema._class_holding(s, n)
+    var ahead : bool = true
+    if body >= 0 and (s.instance_of.contains(n) or (holder >= 0 and s.instance_of.contains(holder))) {
+        // A body made from a generic one -- a function, a method of an
+        // extension, a method of a class: it is copied block by
+        // block, each block validated as it is copied -- the innermost
+        // first. What the blocks inside it instantiate is made before what
+        // its own statements do.
+        // its own statements do. An error met there ends the instance:
+        // the analysis stops at the first one.
+        for var step in s.tree.children(body, kqtc.frontend.ast.Role.STATEMENTS) {
+            if not kqtc.frontend.sema._blocks_first(s, step, s.body_table[n]) {
+                ahead = false
+                break
+            }
+        }
+    }
+    if ahead and kqtc.frontend.sema._default_values(s, n) and kqtc.frontend.sema._block_validate(s, body, s.body_table[n]) and s.body_returns {
+        // The end of a generator's body ends its iterator (spec 7.6).
+        var gives_iterator : bool = s.body_return >= 0 and kqtc.frontend.sema._yielded(s, s.body_return) >= 0
+        if gives_iterator and kqtc.frontend.sema._yields(s, body) {
+            // A generator.
+        } else if kqtc.frontend.sema.stream_element(s, s.body_return) >= 0 {
+            // A stream's method: the end of its body ends the stream.
+        } else if not kqtc.frontend.sema._terminates(s, body) {
+            s.error(body, kqtc.frontend.sema.INVALID_RETURN, "A return statement is missing")
+        } else if gives_iterator and not s.returned_iterator {
+            s.error(body, kqtc.frontend.sema.INVALID_RETURN, "A yield statement is missing")
+        }
+    }
+    if s.met_pending {
+        s.body_pending[n] = true
+    }
+    kqtc.frontend.sema._shape_unreached(s, n, body)
+    s.met_pending = outer_pending
+}
+
+/#
+Analyse ahead the blocks under the statement `n`, whose table is `t`: the blocks
+of an `if`, a loop, a `match`, a `try` (the duplication of a statement
+calls it for each block it holds). False once one of
+them reports an error.
+#/
+fn _blocks_first(var s : Sema, n : int32, t : int32) -> bool {
+    var child : int32 = s.tree.firsts[n]
+    while child >= 0 {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[child]
+        if kind == kqtc.frontend.ast.NodeKind.BLOCK {
+            if not kqtc.frontend.sema._block_ahead(s, child, n, t) {
+                return false
+            }
+        } else if kind != kqtc.frontend.ast.NodeKind.LAMBDA and kind != kqtc.frontend.ast.NodeKind.FUNCTION_DECL and kind != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            if not kqtc.frontend.sema._blocks_first(s, child, t) {
+                return false
+            }
+        }
+        child = s.tree.nexts[child]
+    }
+    return true
+}
+
+/#
+Analyse a copy of the block `block` of the statement `owner` before its turn,
+for what it instantiates only: the blocks inside it first, then its statements.
+Nothing else is kept of it -- its errors are not reported, its variables are
+those of a table of its own under `t`, and the block itself is analysed again
+where the statements of the body reach it. The variable a `for` declares is an
+integer there, declared before the elements are known.
+False when something it instantiates reported an error: those are reported.
+#/
+fn _block_ahead(var s : Sema, block : int32, owner : int32, t : int32) -> bool {
+    var copy : int32 = s.tree.copy_subtree(block)
+    s.tree.parents[copy] = owner
+    var table : int32 = s.symbols.add_table(-1, t)
+    if s.tree.kinds[owner] == kqtc.frontend.ast.NodeKind.FOR_STMT and s.tree.flag(owner, kqtc.frontend.ast.Attr.DECLARE) {
+        var loop_var : int32 = s.tree.add(kqtc.frontend.ast.NodeKind.VAR_DECL, s.tree.lines[owner], s.tree.columns[owner])
+        s.tree.set_flag(loop_var, kqtc.frontend.ast.Attr.MUTABLE, true)
+        s.decl_type[loop_var] = kqtc.frontend.sema.primitive(s, kqtc.frontend.syntax.SYN_INT32)
+        _ = s.declare(table, kqtc.frontend.sema._single_name(s, s.tree.child(owner, kqtc.frontend.ast.Role.VARIABLE)), loop_var, true)
+    }
+    var saved : _BodyState = _BodyState(s)
+    var reported : int32 = s.reported
+    var stopped : bool = s.uncovered_at.contains(s.body_fn)
+    var shown : int32 = s.bag.items.len()
+    s.muted = s.muted + 1
+    s.ahead = s.ahead + 1
+    s.met_pending = false
+    if kqtc.frontend.sema._block_define(s, copy, table) {
+        var inner : bool = true
+        for var step in s.tree.children(copy, kqtc.frontend.ast.Role.STATEMENTS) {
+            if not kqtc.frontend.sema._blocks_first(s, step, table) {
+                inner = false
+                break
+            }
+        }
+        if inner {
+            s.met_pending = false
+            _ = kqtc.frontend.sema._block_validate(s, copy, table)
+        }
+    }
+    if not stopped and s.uncovered_at.contains(s.body_fn) {
+        _ = s.uncovered_at.remove(s.body_fn)
+    }
+    s.assign_override = -1
+    s.ahead = s.ahead - 1
+    s.report_next = false
+    saved.restore(s)
+    // What an instance made here reported is an error of the program.
+    var real : int32 = s.bag.items.len() - shown
+    s.reported = reported + real
+    return real == 0
+}
+
+/# Whether the position of the node `a` comes before the one of `b`. #/
+fn _before(s : Sema, a : int32, b : int32) -> bool {
+    if s.tree.lines[a] != s.tree.lines[b] {
+        return s.tree.lines[a] < s.tree.lines[b]
+    }
+    return s.tree.columns[a] < s.tree.columns[b]
+}
+
+/#
+Declare, define and validate the block `block` in the table `t`
+(`declare_and_validate`). False once an error is reported or a construct is not
+covered: the function's analysis ends there.
+#/
+export fn _block(var s : Sema, block : int32, t : int32) -> bool {
+    var held : map<int32, array<string>> = kqtc.frontend.sema.alias_held(s)
+    var ok : bool = kqtc.frontend.sema._block_define(s, block, t) and kqtc.frontend.sema._block_validate(s, block, t)
+    kqtc.frontend.sema.alias_rejoin(s, held)
+    return ok
+}
+
+/# Declare the variables of the block `block` in the table `t` and give them their types; false to end the analysis there. #/
+fn _block_define(var s : Sema, block : int32, t : int32) -> bool {
+    if block < 0 {
+        return true
+    }
+    var mark : int32 = s.reported
+    var locals : array<int32> = []
+    var local_types : array<int32> = []
+    // declare
+    for var d in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[d]
+        if kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL or kind == kqtc.frontend.ast.NodeKind.ENUM_DECL or kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+            // A type of the block: declared as a type of the unit is.
+            kqtc.frontend.sema.declare_symbol(s, t, d)
+            s.decl_scope[d] = t
+            local_types.append(d)
+            continue
+        }
+        if kind != kqtc.frontend.ast.NodeKind.VAR_DECL and kind != kqtc.frontend.ast.NodeKind.CONST_DECL {
+            // A function, a class declared in a body: not covered yet.
+            s.met_pending = true
+            return false
+        }
+        // A name declared twice is an error, and the block's variables are
+        // still given their types: its statements are not validated.
+        _ = s.declare(t, s.name_of(d), d, false)
+        s.decl_scope[d] = t
+        s.local_decl[d] = true
+        locals.append(d)
+    }
+    var twice : bool = s.failed_since(mark)
+    for var d in local_types {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[d]
+        match (kind) {
+            kqtc.frontend.ast.NodeKind.TYPEDEF_DECL: kqtc.frontend.sema.define_typedef(s, d)
+            kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL: kqtc.frontend.sema.define_alias(s, d)
+            kqtc.frontend.ast.NodeKind.ENUM_DECL: kqtc.frontend.sema.define_enum(s, d, t)
+            kqtc.frontend.ast.NodeKind.STRUCT_DECL: kqtc.frontend.sema.define_struct(s, d)
+            _: {
+            }
+        }
+    }
+    // define: every variable, so that one whose value is not covered yet does
+    // not hide the declared types of those that follow it.
+    var uncovered : bool = false
+    for var d in locals {
+        s.met_pending = false
+        if s.tree.kinds[d] == kqtc.frontend.ast.NodeKind.CONST_DECL {
+            kqtc.frontend.sema.define_const(s, d)
+            if s.pending.contains(d) {
+                s.met_pending = true
+            }
+        } else {
+            kqtc.frontend.sema._define_local(s, d, t)
+        }
+        if s.met_pending and not s.uncovered_at.contains(s.body_fn) {
+            s.uncovered_at[s.body_fn] = d
+        }
+        uncovered = uncovered or s.met_pending
+    }
+    if twice {
+        return false
+    }
+    if uncovered {
+        s.met_pending = true
+        return false
+    }
+    return true
+}
+
+/# Validate the statements of the block `block`, and the first values of its variables, in source order. #/
+fn _block_validate(var s : Sema, block : int32, t : int32) -> bool {
+    if block < 0 {
+        return true
+    }
+    var locals : array<int32> = s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS)
+    var steps : array<int32> = s.tree.children(block, kqtc.frontend.ast.Role.STATEMENTS)
+    for var d in locals {
+        if s.tree.kinds[d] == kqtc.frontend.ast.NodeKind.VAR_DECL {
+            var at : int32 = 0
+            while at < steps.len() and kqtc.frontend.sema._before(s, steps[at], d) {
+                at = at + 1
+            }
+            steps.insert(at, d)
+        }
+    }
+    // A variable whose definition failed has no type: its validation says so,
+    // and the first error among the statements ends the function. Moves are
+    // tracked from here: the statements are met in the order they run.
+    var tracked : bool = s.tracking
+    s.tracking = true
+    var done : bool = true
+    for var step in steps {
+        var step_mark : int32 = s.reported
+        if not kqtc.frontend.sema._statement(s, step, t) or s.failed_since(step_mark) or s.met_pending {
+            if s.met_pending and not s.uncovered_at.contains(s.body_fn) {
+                s.uncovered_at[s.body_fn] = step
+            }
+            done = false
+            break
+        }
+    }
+    s.tracking = tracked
+    if done {
+        kqtc.frontend.sema._unreachable(s, steps)
+    }
+    return done
+}
+
+/#
+The statements of `steps` no path reaches (`check_unreachable_code`): those
+after the first one that ends its block -- warned about one by one, a variable
+at its name when it is given a value (one declared without a value is no
+statement).
+#/
+fn _unreachable(var s : Sema, steps : array<int32>) {
+    var ended : bool = false
+    for var step in steps {
+        if ended {
+            var at : int32 = step
+            if s.tree.kinds[step] == kqtc.frontend.ast.NodeKind.VAR_DECL {
+                if s.tree.child(step, kqtc.frontend.ast.Role.VALUE) < 0 {
+                    continue
+                }
+                if s.name_of(step).starts_with("__chain_tmp_") {
+                    // The head of a chain the parser hoisted out of an expression of the
+                    // statement (a `cast<...>(v).field` in an interpolation): it runs with that
+                    // statement, placed after its start only because the expression is.
+                    continue
+                }
+                at = s.tree.child(step, kqtc.frontend.ast.Role.NAME)
+            }
+            if at >= 0 {
+                s.warn(at, kqtc.frontend.sema.UNREACHABLE, "Unreachable code detected")
+            }
+        } else if kqtc.frontend.sema._ends_block(s, step) {
+            ended = true
+        }
+    }
+}
+
+/#
+Whether the statement `n` ends the block it is in (`is_terminal_statement`): a
+`return`, a `throw`, a `break`, a `continue`, or an `if` whose two branches
+each hold such a statement.
+#/
+fn _ends_block(s : Sema, n : int32) -> bool {
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+    if kind == kqtc.frontend.ast.NodeKind.RETURN_STMT or kind == kqtc.frontend.ast.NodeKind.THROW_STMT or kind == kqtc.frontend.ast.NodeKind.RETHROW_STMT or kind == kqtc.frontend.ast.NodeKind.BREAK_STMT or kind == kqtc.frontend.ast.NodeKind.CONTINUE_STMT {
+        return true
+    }
+    if kind == kqtc.frontend.ast.NodeKind.IF_STMT {
+        var otherwise : int32 = s.tree.child(n, kqtc.frontend.ast.Role.ELSE)
+        return otherwise >= 0 and kqtc.frontend.sema._all_paths_end(s, s.tree.child(n, kqtc.frontend.ast.Role.THEN)) and kqtc.frontend.sema._all_paths_end(s, otherwise)
+    }
+    return false
+}
+
+/# Whether one of the statements of the block `block` ends it (`all_paths_return`); an `else if` is its `if`. #/
+fn _all_paths_end(s : Sema, block : int32) -> bool {
+    if block < 0 {
+        return false
+    }
+    if s.tree.kinds[block] == kqtc.frontend.ast.NodeKind.IF_STMT {
+        return kqtc.frontend.sema._ends_block(s, block)
+    }
+    for var step in s.tree.children(block, kqtc.frontend.ast.Role.STATEMENTS) {
+        if kqtc.frontend.sema._ends_block(s, step) {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+Define the local variable `n`: its type
+-- declared, or inferred from the value it is given --, in `decl_type`. Its
+value is not kept: it is assigned where the variable is declared.
+#/
+fn _define_local(var s : Sema, n : int32, t : int32) {
+    var mark : int32 = s.reported
+    var value_expr : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    var type_node : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TYPE)
+    if value_expr >= 0 {
+        kqtc.frontend.sema.resolve_expr(s, value_expr, t)
+        if type_node < 0 and not s.failed_since(mark) and not s.met_pending {
+            // A `{ ... }` literal that gives the variable its type is a map: its keys are resolved now.
+            kqtc.frontend.sema.resolve_map_keys(s, value_expr)
+        }
+        if s.failed_since(mark) {
+            // The analysis stops before the first assignment exists: the
+            // statements that follow are still validated.
+            kqtc.frontend.sema.keep_shape(s, n, type_node, t)
+            s.skipped_init[n] = true
+            // Its uses are not reported in their turn: the declaration said why.
+            s.const_state[n] = kqtc.frontend.sema.FAILED
+            return
+        }
+        if s.met_pending {
+            return
+        }
+    }
+    if type_node >= 0 {
+        var declared : int32 = kqtc.frontend.sema.resolve_type(s, type_node, t, false, false)
+        if s.failed_since(mark) or s.met_pending or declared < 0 {
+            // An error, or a type one of whose parts is not covered yet. A type made
+            // in spite of its error (a class given a type its constraint refuses) is kept.
+            if s.failed_since(mark) {
+                if declared >= 0 {
+                    s.decl_type[n] = declared
+                }
+                s.const_state[n] = kqtc.frontend.sema.FAILED
+            }
+            return
+        }
+        s.decl_type[n] = declared
+        s.const_state[n] = kqtc.frontend.sema.DEFINED
+        if not kqtc.frontend.sema._valid_variant(s, type_node, declared) or not kqtc.frontend.sema.no_family(s, type_node, declared) {
+            // A variant with a type twice, a variant in a variant; a family of numbers.
+            return
+        }
+        if value_expr < 0 {
+            kqtc.frontend.sema.zero_value_check(s, n, declared)
+        }
+        return
+    }
+    s.const_state[n] = kqtc.frontend.sema.DEFINED
+    if value_expr < 0 {
+        return
+    }
+    _ = s.const_state.remove(n)
+    // Only the type is inferred here: a `mov` in the value moves its variable
+    // when the statement is met, in the order the statements run.
+    var tracked : bool = s.tracking
+    var moved : map<int32, int32> = s.moved
+    s.tracking = false
+    var v : int32 = kqtc.frontend.sema.evaluate(s, value_expr, false)
+    s.tracking = tracked
+    s.moved = moved
+    s.const_state[n] = kqtc.frontend.sema.DEFINED
+    if v < 0 {
+        if not s.failed_since(mark) and not s.met_pending {
+            // `var n = later`, `later` declared further down: no type to infer from it.
+            _ = kqtc.frontend.sema.read_before_declared(s, value_expr)
+        }
+        return
+    }
+    if not kqtc.frontend.sema.not_a_range(s, v, value_expr) {
+        // `var r = 1..3`: no type to infer from a range.
+        s.skipped_init[n] = true
+        return
+    }
+    if kqtc.frontend.sema._untyped_list(s, s.values.types[v]) {
+        s.error(n, kqtc.frontend.sema.VAR_TYPE_MISSING, "Variable type is not defined")
+        return
+    }
+    if kqtc.frontend.sema.mixed_list(s, n, v) {
+        return
+    }
+    var inferred : int32 = kqtc.frontend.sema._inferred_var_type(s, v)
+    var pattern : int32 = s.tree.child(n, kqtc.frontend.ast.Role.PATTERN)
+    if inferred < 0 and pattern >= 0 and s.values.runtime[v] {
+        // the value destructured: of the type it has, whatever a declaration would infer from it
+        inferred = kqtc.frontend.sema.operand_type(s, v)
+    }
+    if inferred < 0 {
+        if not s.failed_since(mark) {
+            s.met_pending = true
+        }
+        return
+    }
+    s.decl_type[n] = inferred
+    if kqtc.frontend.sema.using_name(s, n) and not kqtc.frontend.sema._closeable(s, n, inferred, t) {
+        // the hidden variable too: the `close()` of its `finally` is not reported in its turn
+        s.const_state[n] = kqtc.frontend.sema.FAILED
+        var held : int32 = s.tree.firsts[s.tree.child(n, kqtc.frontend.ast.Role.VALUE)]
+        if s.expr_ref.contains(held) {
+            s.const_state[s.expr_ref[held]] = kqtc.frontend.sema.FAILED
+        }
+        return
+    }
+    if pattern >= 0 and not kqtc.frontend.sema.destructures(s, pattern, inferred) {
+        // `val (a, b) = e`: its names are not reported in their turn, the declaration said why
+        s.const_state[n] = kqtc.frontend.sema.FAILED
+    }
+}
+
+/#
+Whether a value of the type `t` takes the destructuring `pattern`: a tuple of as many elements as
+it names (`KQC-E363`), nested ones each in turn, or a struct (`KQC-E364` for anything else).
+#/
+export fn destructures(var s : Sema, pattern : int32, t : int32) -> bool {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 {
+        s.met_pending = true
+        return false
+    }
+    var code : uint16 = s.types.codes[tt]
+    if s.tree.kinds[pattern] == kqtc.frontend.ast.NodeKind.PATTERN_STRUCT {
+        if code != kqtc.frontend.syntax.SYN_STRUCT {
+            s.error(pattern, kqtc.frontend.sema.NOT_DESTRUCTURED, "Only a tuple or a struct is destructured: `{{ … }}` names the fields of a struct, the value is {kqtc.frontend.sema.type_label(s, tt)}")
+            return false
+        }
+        for var field in s.tree.children(pattern, kqtc.frontend.ast.Role.FIELDS) {
+            var named : string = s.tree.texts[field]
+            if s.types.decls[tt] >= 0 and kqtc.frontend.sema.struct_field(s, s.types.decls[tt], named) < 0 {
+                s.error(field, kqtc.frontend.sema.NOT_DEFINED, "'" + named + "' is no field of " + kqtc.frontend.sema.type_label(s, tt))
+                return false
+            }
+        }
+        return true
+    }
+    if code != kqtc.frontend.syntax.SYN_TUPLE {
+        s.error(pattern, kqtc.frontend.sema.NOT_DESTRUCTURED, "Only a tuple or a struct is destructured: `( … )` names the elements of a tuple, the value is {kqtc.frontend.sema.type_label(s, tt)}")
+        return false
+    }
+    var items : array<int32> = s.tree.children(pattern, kqtc.frontend.ast.Role.ITEMS)
+    if items.len() != s.types.counts[tt] {
+        s.error(pattern, kqtc.frontend.sema.DESTRUCTURING_SIZE, "The destructuring does not have the tuple's size: {items.len()} names for {s.types.counts[tt]} elements")
+        return false
+    }
+    var i : int32 = 0
+    while i < items.len() {
+        var k : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[items[i]]
+        if (k == kqtc.frontend.ast.NodeKind.PATTERN_TUPLE or k == kqtc.frontend.ast.NodeKind.PATTERN_STRUCT) and not kqtc.frontend.sema.destructures(s, items[i], s.types.child(tt, i)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/# Whether the variable `decl` is the name a `using` declares (`using (f = e)`): its value is the hidden variable that holds `e`. #/
+export fn using_name(s : Sema, decl : int32) -> bool {
+    if s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.VAR_DECL {
+        return false
+    }
+    var value : int32 = s.tree.child(decl, kqtc.frontend.ast.Role.VALUE)
+    if value < 0 or s.tree.child_count(value) != 1 or s.tree.kinds[s.tree.firsts[value]] != kqtc.frontend.ast.NodeKind.IDENT {
+        return false
+    }
+    return kqtc.frontend.sema._single_name(s, s.tree.firsts[value]).starts_with(kqtc.frontend.parser.USING_PREFIX)
+}
+
+/# Whether a value of the type `t`, which `using` holds at `n`, holds `Closeable`; `KQC-E367` otherwise. #/
+fn _closeable(var s : Sema, n : int32, t : int32, scope : int32) -> bool {
+    var closeable : int32 = -1
+    var root : int32 = s.node_named(scope, kqtc.names.root_library(), true)
+    if root >= 0 and s.owned_table.contains(root) {
+        closeable = s.node_named(s.owned_table[root], "Closeable", false)
+    }
+    if closeable < 0 {
+        // the kernel's names are the unit's own as well
+        closeable = s.node_named(scope, "Closeable", true)
+    }
+    var cls : int32 = kqtc.frontend.sema.class_of(s, kqtc.frontend.sema.true_type(s, t))
+    if closeable >= 0 and cls >= 0 and kqtc.frontend.sema.derives(s, cls, closeable) {
+        return true
+    }
+    s.error(n, kqtc.frontend.sema.NOT_CLOSEABLE, "What using holds is not Closeable: {kqtc.frontend.sema.type_label(s, t)} does not implement root.Closeable, whose close() using calls when its block is left")
+    return false
+}
+
+/# `using` on a value whose type does not hold `Closeable` (spec 6.9). #/
+export const NOT_CLOSEABLE : string = "KQC-E367"
+
+/# A tuple destructured with another number of names than it has elements (spec 4.6). #/
+export const DESTRUCTURING_SIZE : string = "KQC-E363"
+/# A destructuring of a value that is no tuple and no struct (spec 4.6). #/
+export const NOT_DESTRUCTURED : string = "KQC-E364"
+
+/# Whether one of the parts of a target takes a slice (`a[1:3]`, `a[1:3][0]`). #/
+fn _names_slice(s : Sema, parts : array<int32>) -> bool {
+    for var part in parts {
+        if s.tree.kinds[part] != kqtc.frontend.ast.NodeKind.ACCESSOR {
+            continue
+        }
+        var slices : int32 = s.tree.child(part, kqtc.frontend.ast.Role.SLICES)
+        if slices < 0 {
+            continue
+        }
+        for var slice in s.tree.children(slices, kqtc.frontend.ast.Role.SLICES) {
+            if s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/#
+Whether the parts of a target name a variable as a whole: its name alone, or
+its name at the top of the unit (`global.x`).
+#/
+export fn whole_target(s : Sema, parts : array<int32>) -> bool {
+    if parts.len() == 1 {
+        return s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.NAME
+    }
+    return parts.len() == 2 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.GLOBAL and s.tree.kinds[parts[1]] == kqtc.frontend.ast.NodeKind.NAME
+}
+
+/# Whether the identifier `n` is `global.name`, a variable of the module named whole. #/
+export fn global_name(s : Sema, n : int32) -> bool {
+    return kqtc.frontend.sema.whole_target(s, kqtc.frontend.sema.flat_parts(s, n))
+}

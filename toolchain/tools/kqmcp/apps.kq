@@ -1,0 +1,376 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-mcp — packages and applications: koloq_search (2.10), koloq_info (2.11),
+// kqapp_info (2.12), kqapp_verify (2.13), kqapp_run (2.14)
+// ===========================================================================
+//
+// Each goes through `koloq` or `kqapp` of the toolchain, their JSON read as they write
+// it (`kqapp verify --json`, kqapp specification 2.7 rule 6, included). `kqapp_run` asks
+// `kqapp run --print --json` how it would run the
+// program — the fetching, the trust and the choice of the program are kqapp's — then
+// runs it in a fresh directory, with the environment of 4.2 and kqapp's variables (4.6).
+
+program kqmcp
+
+import fs
+import kqtc.names
+import os
+import time
+import process
+import encoding.json
+import ai
+import ai.schema
+
+/# The `kqapp` of the toolchain. #/
+fn nxapp_path(ctx : Context) -> string {
+    var path : string = ctx.bin_dir + "/kqapp"
+    if fs.is_file(path) {
+        return path
+    }
+    return "kqapp"
+}
+
+/# Where a tool of the index runs: the project root (its index configuration), else koloq-mcp's current directory. #/
+fn index_dir(ctx : Context) -> string {
+    if ctx.project != "" {
+        return ctx.project
+    }
+    return fs.cwd()
+}
+
+/# `--index` and `--offline` (1.1) for a tool of the index. #/
+fn index_options(ctx : Context, args : encoding.json.JsonValue) -> array<string> {
+    var out : array<string> = []
+    var index : string = arg_string(args, "index", "")
+    if index != "" {
+        out.append("--index")
+        out.append(index)
+    }
+    if ctx.options.offline {
+        out.append("--offline")
+    }
+    return out
+}
+
+/# What a command wrote on its standard error, for an error of the call. #/
+fn failure_text(out : NxpkgOutput, what : string) -> string {
+    var text : string = out.other.join("\n").trim()
+    if out.timed_out {
+        return what + " did not finish"
+    }
+    if text == "" {
+        text = what + " failed (status " + out.status.to_string() + ")"
+    }
+    return cut(text)
+}
+
+/# The JSON a command wrote on its standard output; an error of the call when it failed. #/
+fn json_of(out : NxpkgOutput, what : string) -> encoding.json.JsonValue {
+    if out.status != 0 {
+        throw CallError(failure_text(out, what))
+    }
+    try {
+        return encoding.json.parse(out.stdout)
+    } catch (e : root.Exception) {
+        throw CallError(what + " gave no result: " + cut(out.stdout))
+    }
+    return encoding.json.json_object()
+}
+
+class SearchPackagesTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_search", "List the packages of the package index, as `koloq search` does: each name, latest version and description. Then describe one with koloq_info.",
+            ai.schema.object()
+                .optional("pattern", ai.schema.text("Keep the packages whose name contains it, ignoring case (default: all)."))
+                .optional("index", ai.schema.text("The index: a name of config.toml or an URL (default: the project's, else KOLOQ_INDEX_URL).")))
+        // it reads, and changes nothing: no confirmation asked for it
+        self.set_hints(true, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var argv : array<string> = ["search", "--json"]
+        argv.extend(index_options(self.ctx, args))
+        var pattern : string = arg_string(args, "pattern", "")
+        if pattern != "" {
+            argv.append(pattern)
+        }
+        return json_of(run_tool_in(self.ctx, nxpkg_path(self.ctx), argv, index_dir(self.ctx)), "koloq search")
+    }
+}
+
+class PackageInfoTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_info", "Describe a package of the index before adding it, as `koloq info` does: its published versions, and with a requirement the version it selects. Then add it with koloq_add.",
+            ai.schema.object()
+                .field("name", ai.schema.text("The package."))
+                .optional("requirement", ai.schema.text("A requirement, a bare version as koloq takes it (1.2: the highest 1.x from 1.2): the version it selects is described."))
+                .optional("index", ai.schema.text("The index: a name of config.toml or an URL (default: the project's, else KOLOQ_INDEX_URL).")))
+        // it reads, and changes nothing: no confirmation asked for it
+        self.set_hints(true, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var name : string = arg_string(args, "name", "").trim()
+        if name == "" {
+            throw CallError("name is empty")
+        }
+        var requirement : string = arg_string(args, "requirement", "").trim()
+        if requirement != "" {
+            name = name + "@" + requirement
+        }
+        var argv : array<string> = ["info", "--json"]
+        argv.extend(index_options(self.ctx, args))
+        argv.append(name)
+        return json_of(run_tool_in(self.ctx, nxpkg_path(self.ctx), argv, index_dir(self.ctx)), "koloq info")
+    }
+}
+
+/# The application of a call in kqapp's forms (2.12): a file relative to the project root (else koloq-mcp's directory), an URL, `github:`, a name. #/
+fn application_of(ctx : Context, args : encoding.json.JsonValue, key : string) -> string {
+    var app : string = arg_string(args, key, "").trim()
+    if app == "" {
+        throw CallError(key + " is empty")
+    }
+    if app.starts_with("https://") or app.starts_with("http://") or app.starts_with("github:") or app.starts_with("/") {
+        return app
+    }
+    if app.ends_with(kqtc.names.package_ext()) or app.contains("/") {
+        return index_dir(ctx) + "/" + app
+    }
+    return app
+}
+
+/# `--checksum`, `--signer` and the index options of an application (2.12). #/
+fn trust_options(ctx : Context, args : encoding.json.JsonValue) -> array<string> {
+    var out : array<string> = []
+    var checksum : string = arg_string(args, "checksum", "")
+    if checksum != "" {
+        out.append("--checksum")
+        out.append(checksum)
+    }
+    var signer : string = arg_string(args, "signer", "")
+    if signer != "" {
+        out.append("--signer")
+        out.append(signer)
+    }
+    out.extend(index_options(ctx, args))
+    return out
+}
+
+/# The schema of an application and its trust (2.12). #/
+fn application_schema() -> ai.schema.Schema {
+    return ai.schema.object()
+        .field("application", ai.schema.text("A .kqp file (relative to the project root), an https:// URL, github:<owner>/<repo>[@<tag>], or <name>[@<requirement>] of the index."))
+        .optional("checksum", ai.schema.text("For an URL or github: form: the archive's sha256:<hex>."))
+        .optional("signer", ai.schema.text("For an URL or github: form: the key that must have signed it, ed25519:<hex>."))
+        .optional("index", ai.schema.text("The index of a <name> form."))
+}
+
+class AppInfoTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "kqapp_info", "Describe a Koloq application before running it, as `kqapp info` does: its versions, and for the one selected its description, programs, the environment variables it declares and the C libraries it needs. An URL or github: form needs checksum or signer.",
+            application_schema())
+        // it reads, and changes nothing: no confirmation asked for it
+        self.set_hints(true, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var argv : array<string> = ["info", "--json"]
+        argv.extend(trust_options(self.ctx, args))
+        argv.append(application_of(self.ctx, args, "application"))
+        return json_of(run_tool_in(self.ctx, nxapp_path(self.ctx), argv, index_dir(self.ctx)), "kqapp info")
+    }
+}
+
+/#
+The object of `kqapp verify --json` (kqapp specification, 2.7 rule 6; 2.13): written
+even when a check fails, with the status of the text form. When kqapp writes none (an
+archive it cannot even start on), a result whose `problems` are its standard error.
+#/
+fn verify_result(out : NxpkgOutput) -> encoding.json.JsonValue {
+    try {
+        var j : encoding.json.JsonValue = encoding.json.parse(out.stdout)
+        if j.is_object() and j.has("ok") {
+            return j
+        }
+    } catch (e : root.Exception) {
+        // no object: the lines of standard error say why
+    }
+    var problems : encoding.json.JsonValue = encoding.json.json_array()
+    for var raw in out.other {
+        if raw.trim() != "" {
+            problems.push(encoding.json.json_string(raw.trim()))
+        }
+    }
+    if problems.len() == 0 {
+        problems.push(encoding.json.json_string(failure_text(out, "kqapp verify")))
+    }
+    var j : encoding.json.JsonValue = encoding.json.json_object()
+    j.set("ok", encoding.json.json_bool(false))
+    j.set("problems", problems)
+    return j
+}
+
+class AppVerifyTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "kqapp_verify", "Check a built package (.kqp) without installing nor running it, as `kqapp verify` does: its files and signature, its programs, whether it runs on this runtime.",
+            ai.schema.object()
+                .field("file", ai.schema.text("The .kqp, relative to the project root."))
+                .optional("signer", ai.schema.text("Require this key's signature, ed25519:<hex>.")))
+        // it reads, and changes nothing: no confirmation asked for it
+        self.set_hints(true, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var file : string = application_of(self.ctx, args, "file")
+        if not fs.is_file(file) {
+            throw CallError(arg_string(args, "file", "") + " is not a file")
+        }
+        var argv : array<string> = ["verify", "--json"]
+        var signer : string = arg_string(args, "signer", "")
+        if signer != "" {
+            argv.append("--signer")
+            argv.append(signer)
+        }
+        if self.ctx.options.offline {
+            argv.append("--offline")
+        }
+        argv.append(file)
+        return verify_result(run_tool_in(self.ctx, nxapp_path(self.ctx), argv, index_dir(self.ctx)))
+    }
+}
+
+/# The names the application declares secret (kqapp specification, 3.5), from `kqapp info --json`. #/
+fn secret_names(info : encoding.json.JsonValue) -> array<string> {
+    var out : array<string> = []
+    if info.has("env") and info["env"].is_array() {
+        var list : encoding.json.JsonValue = info.get("env")
+        var i : int32 = 0
+        while i < list.len() {
+            var v : encoding.json.JsonValue = list.at(i)
+            if v.is_object() and v.has("secret") and v["secret"].is_bool() and v["secret"].as_bool() {
+                out.append(field(v, "name"))
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+class AppRunTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "kqapp_run", "Run a program of a Koloq application once, as `kqapp run` does, in a fresh directory, its data in a temporary directory, with a time and output limit: its exit code, standard output and error. An URL or github: form needs checksum or signer; a secret variable cannot be given.",
+            application_schema()
+                .optional("program", ai.schema.text("The program, when the application has several."))
+                .optional("args", ai.schema.list(ai.schema.text(), "The program's arguments."))
+                .optional("stdin", ai.schema.text("The program's standard input; it ends after this text."))
+                .optional("env", ai.schema.from_json(encoding.json.parse("{{\"type\":\"object\",\"description\":\"The variables the application declares, from name to value.\",\"additionalProperties\":{{\"type\":\"string\"}}}}")))
+                .optional("timeout_ms", ai.schema.integer("The longest run, in milliseconds (default 10000).")))
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var timeout_ms : int64 = timeout_of(self.ctx, args, 10000)
+        var app : string = application_of(self.ctx, args, "application")
+        // What it declares, through kqapp's own trust checks (rule 1).
+        var info_argv : array<string> = ["info", "--json"]
+        info_argv.extend(trust_options(self.ctx, args))
+        info_argv.append(app)
+        var info : encoding.json.JsonValue = json_of(run_tool_in(self.ctx, nxapp_path(self.ctx), info_argv, index_dir(self.ctx)), "kqapp info")
+        var secrets : array<string> = secret_names(info)
+        var env_args : array<string> = []
+        if args.has("env") and args["env"].is_object() {
+            var env : encoding.json.JsonValue = args.get("env")
+            for var k in env.keys() {
+                if secrets.contains(k) {
+                    throw CallError(k + " is a secret: set it in the environment that starts koloq-mcp")
+                }
+                if not env.get(k).is_string() {
+                    throw CallError("env." + k + " must be a string")
+                }
+                env_args.append("--env")
+                env_args.append(k + "=" + env.get(k).as_string())
+            }
+        }
+        var dir : fs.temp.TempDir = call_dir()
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        try {
+            var work : string = dir.path_in("run")
+            fs.mkdir_all(work)
+            var argv : array<string> = ["run", "--print", "--json", "--data", dir.path_in("data")]
+            argv.extend(trust_options(self.ctx, args))
+            var chosen : string = arg_string(args, "program", "")
+            if chosen != "" {
+                argv.append("--program")
+                argv.append(chosen)
+            }
+            argv.extend(env_args)
+            argv.append(app)
+            argv.append("--")
+            argv.extend(arg_strings(args, "args"))
+            var plan : encoding.json.JsonValue = json_of(run_tool_in(self.ctx, nxapp_path(self.ctx), argv, work), "kqapp run")
+            run_app_plan(self.ctx, plan, work, arg_string(args, "stdin", ""), timeout_ms, out)
+        } finally {
+            dir.remove()
+        }
+        return out
+    }
+}
+
+/#
+Run the command `kqapp run --print --json` gave (4.6): in `work`, with the environment of
+4.2 and the variables kqapp sets, the VM options it gives (the heap the program
+declares, rule 3), the limits of 4.3.
+#/
+fn run_app_plan(ctx : Context, plan : encoding.json.JsonValue, work : string, stdin : string, timeout_ms : int64, var out : encoding.json.JsonValue) {
+    var argv : array<string> = strings_of(plan, "vm_args")
+    argv.append(field(plan, "program"))
+    argv.extend(strings_of(plan, "args"))
+    var vm : string = field(plan, "vm")
+    if vm == "" {
+        vm = ctx.nvm()
+    }
+    var cmd : process.Command = process.Command.create(vm)
+    _ = cmd.args(argv)
+    _ = cmd.current_dir(work)
+    _ = cmd.env_clear()
+    _ = cmd.env("PATH", os.get_env_or("PATH", "/usr/bin:/bin"))
+    _ = cmd.env("HOME", work)
+    _ = cmd.env("TMPDIR", work)
+    _ = cmd.env("LANG", os.get_env_or("LANG", "C.UTF-8"))
+    _ = cmd.env("KOLOQ_STD_LIB", ctx.lib_dir)
+    _ = cmd.env("KOLOQ_STD_BIN", ctx.bin_dir)
+    if plan.has("env") and plan["env"].is_object() {
+        var env : encoding.json.JsonValue = plan.get("env")
+        for var k in env.keys() {
+            if not env.get(k).is_string() {
+                continue
+            }
+            var value : string = env.get(k).as_string()
+            if value.starts_with("<secret") {
+                // A secret kqapp does not give in clear (4.6 rule 2, 2.14 rule 3).
+                throw CallError(k + " is a secret the application needs: run it with kqapp, outside the assistant")
+            }
+            _ = cmd.env(k, value)
+        }
+    }
+    _ = cmd.input(stdin)
+    var start : time.Instant = time.monotonic()
+    try {
+        var res : process.Output = cmd.output_timeout(time.Duration.from_millis(timeout_ms))
+        var so : string = process.stdout_string(res)
+        var se : string = process.stderr_string(res)
+        out.set("exit_code", encoding.json.json_int(cast<int64>(res.code)))
+        out.set("stdout", encoding.json.json_string(cut(so)))
+        out.set("stderr", encoding.json.json_string(cut(se)))
+        out.set("timed_out", encoding.json.json_bool(false))
+        out.set("truncated", encoding.json.json_bool(so.len() > OUTPUT_MAX_CHARS or se.len() > OUTPUT_MAX_CHARS))
+    } catch (e : process.ProcessTimeoutException) {
+        out.set("exit_code", encoding.json.json_null())
+        out.set("stdout", encoding.json.json_string(""))
+        out.set("stderr", encoding.json.json_string(""))
+        out.set("timed_out", encoding.json.json_bool(true))
+        out.set("truncated", encoding.json.json_bool(false))
+    }
+    out.set("duration_ms", encoding.json.json_int(start.elapsed().as_millis()))
+}

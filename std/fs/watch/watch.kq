@@ -1,0 +1,242 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Filesystem watching: observe create / modify / delete events on a file or a
+directory tree (sub-module `fs.watch`). Explicit import: `import fs.watch`.
+
+A `Watcher` opens a watch on a path and yields `Change` events. Typical use is a
+build tool or a live-reload loop:
+
+```koloq
+var w : fs.watch.Watcher = fs.watch.Watcher.watch("src")
+while true {
+    var changes : array<struct fs.watch.Change, 0> = w.next()
+    // ... rebuild ...
+}
+```
+
+**Mechanism.** The runtime polls the tree on a background thread (default every
+500 ms) and diffs snapshots — portable, with no OS-specific backend. Events are
+therefore coalesced to the poll interval and a rapid create-then-delete between
+two polls is not observed. Adequate for build / reload workflows; not a
+low-latency audit trail.
+@since 1.0
+#/
+module fs.watch
+
+// fs provides FsException (FsWatchException's base); base.kqs backs the
+// FS_WATCH_* natives; time.Duration expresses the poll interval and poll timeout.
+#require(library="base.kqs")
+import root
+import fs
+import time
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported). FS_WATCH_OPEN returns -1 on failure;
+// FS_WATCH_POLL returns "\n"-joined "<kind>\t<path>" lines ("" if none).
+// ---------------------------------------------------------------------------
+// Why the last native that called the system failed, "" when it gave no cause.
+#native(function="os_error", id=0x0908)
+fn __watch_os_error() -> string
+
+#native(function="fs_watch_open", id=0x0A13)
+fn __fs_watch_open(path : string, interval_ms : int64, recursive : bool) -> int64
+#native(function="fs_watch_poll", id=0x0A14)
+fn __fs_watch_poll(handle : int64, timeout_ms : int64) -> string
+#native(function="fs_watch_close", id=0x0A15)
+fn __fs_watch_close(handle : int64) -> bool
+#native(function="fs_watch_is_open", id=0x0A16)
+fn __fs_watch_is_open(handle : int64) -> bool
+
+const __DEFAULT_INTERVAL_MS : int64 = 500
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/#
+The nature of a filesystem change.
+@since 1.0
+#/
+export enum ChangeKind {
+    /# A path appeared. #/
+    CREATED,
+    /# A path's contents or size changed. #/
+    MODIFIED,
+    /# A path disappeared. #/
+    DELETED
+}
+
+/#
+A single observed change.
+@field kind  What happened.
+@field path  The watched path joined with the affected entry's name (absolute only if the watched path is).
+@since 1.0
+#/
+export struct Change {
+    kind : enum ChangeKind,
+    path : string
+}
+
+/#
+Filesystem-watching error: the watched path does not exist or cannot be opened.
+@since 1.0
+#/
+export class FsWatchException extends fs.FsException {
+    /# Builds the filesystem-watching exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing of the native's "<kind>\t<path>" line protocol
+// ---------------------------------------------------------------------------
+
+fn __kind_of(name : string) -> enum ChangeKind {
+    if name == "created" {
+        return enum ChangeKind.CREATED
+    }
+    if name == "deleted" {
+        return enum ChangeKind.DELETED
+    }
+    return enum ChangeKind.MODIFIED
+}
+
+fn __parse(text : string) -> array<struct Change> {
+    var out : array<struct Change> = []
+    if text == "" {
+        return out
+    }
+    var lines : array<string> = text.split("\n")
+    var i : int32 = 0
+    while i < lines.len() {
+        var line : string = lines[i]
+        if line != "" {
+            var parts : array<string> = line.split("\t")
+            if parts.len() == 2 {
+                out.append({ kind: __kind_of(parts[0]), path: parts[1] })
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Watcher
+// ---------------------------------------------------------------------------
+
+/#
+An open watch on a path. Create one with `Watcher.watch` / `Watcher.watch_with`,
+read events with `next` / `poll` / `drain`, and release it with `close`.
+@since 1.0
+#/
+export exclusive class Watcher implements root.Closeable {
+    // Native watcher handle; -1 once closed.
+    private var handle : int64
+
+    /#
+    Wraps a native watcher handle. Use `Watcher.watch` instead.
+    @param handle  The native handle.
+    #/
+    fn init(handle : int64) {
+        self.handle = handle
+    }
+
+    /#
+    Starts watching `path` — a file, or a directory tree (recursive), at the
+    default poll interval.
+    @param path  The path to watch (must exist).
+    @returns     The watcher.
+    @throws FsWatchException  If `path` does not exist or cannot be watched.
+    #/
+    static fn watch(path : string) -> Watcher {
+        return Watcher.__open(path, __DEFAULT_INTERVAL_MS, true)
+    }
+
+    /#
+    Starts watching `path` with an explicit poll interval and recursion choice.
+    @param path           The path to watch (must exist).
+    @param poll_interval  How often the tree is re-scanned (floored at ~20 ms).
+    @param recursive      Whether to watch a directory's whole subtree.
+    @returns              The watcher.
+    @throws FsWatchException  If `path` does not exist or cannot be watched.
+    #/
+    static fn watch_with(path : string, poll_interval : time.Duration, recursive : bool) -> Watcher {
+        return Watcher.__open(path, poll_interval.as_millis(), recursive)
+    }
+
+    private static fn __open(path : string, interval_ms : int64, recursive : bool) -> Watcher {
+        var h : int64 = __fs_watch_open(path, interval_ms, recursive)
+        if h < 0 {
+            var e : FsWatchException = FsWatchException()
+            e.message = "cannot watch " + path
+            var cause : string = __watch_os_error()
+            if cause != "" {
+                e.message = e.message + ": " + cause
+            }
+            throw e
+        }
+        return Watcher(h)
+    }
+
+    /#
+    Blocks until at least one change is available, then returns every change
+    currently pending (coalesced). Blocks forever if the path never changes —
+    use `poll` when that is a concern.
+    @returns  The pending changes, in observation order.
+    #/
+    fn next() -> array<struct Change> {
+        self._check_open()
+        return __parse(__fs_watch_poll(self.handle, cast<int64>(0 - 1)))
+    }
+
+    /#
+    Returns every pending change, waiting at most `timeout` for the first one.
+    Returns an empty array if nothing changed in time.
+    @param timeout  The most time to wait for the first change.
+    @returns        The pending changes (possibly empty).
+    #/
+    fn poll(timeout : time.Duration) -> array<struct Change> {
+        var ms : int64 = timeout.as_millis()
+        if ms < 0 {
+            ms = 0
+        }
+        self._check_open()
+        return __parse(__fs_watch_poll(self.handle, ms))
+    }
+
+    /#
+    Returns the changes queued right now, without waiting.
+    @returns  The pending changes (possibly empty).
+    #/
+    fn drain() -> array<struct Change> {
+        self._check_open()
+        return __parse(__fs_watch_poll(self.handle, 0))
+    }
+
+    /#
+    Stops the watch and releases its resources. Closing it again does nothing;
+    `next`, `poll` and `drain` then raise `FsWatchException`.
+    #/
+    fn close() {
+        _ = __fs_watch_close(self.handle)
+    }
+
+    /#
+    Whether the watch is still open.
+    @returns  `true` until `close` is called.
+    #/
+    fn is_open() -> bool {
+        return __fs_watch_is_open(self.handle)
+    }
+    // A watcher closed, or emptied by `mov` (its handle zero), refuses to be read.
+    fn _check_open() {
+        if not __fs_watch_is_open(self.handle) {
+            var e : FsWatchException = FsWatchException()
+            e.message = "the watcher is closed"
+            throw e
+        }
+    }
+}

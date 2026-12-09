@@ -1,0 +1,224 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `build`: the options and limits of a build, its events and report.
+
+import io
+import kqtc.names
+import os
+import encoding.json
+import kqtc.argparse
+import kqtc.pkg.manifest
+import kqtc.pkg.policy
+import kqtc.pkg.project
+import kqtc.pkg.util
+import kqtc.pkg.workspace
+import kqtc.pkg.build
+import time
+import kqtc.sizes
+
+// — build / run / test —
+
+fn compile_mode(args : kqtc.argparse.Args) -> string {
+    var mode : string = args.get("compile_mode")
+    if mode.len() == 0 {
+        mode = os.get_env_or("KOLOQ_COMPILE_MODE", "")
+    }
+    if mode.len() == 0 {
+        mode = "in-process"
+    }
+    if mode != "subprocess" and mode != "in-process" {
+        cli_error("KOLOQ_COMPILE_MODE={mode}: expected in-process or subprocess")
+    }
+    return mode
+}
+
+fn build_options(args : kqtc.argparse.Args, root : string, manifest : kqtc.pkg.manifest.Manifest) -> kqtc.pkg.build.Options {
+    var o : kqtc.pkg.build.Options = kqtc.pkg.build.Options()
+    o.store = store_of(args)
+    o.profile_name = profile_of(args)
+    o.features = features_of(args)
+    o.offline = args.flag("offline")
+    o.no_implicit_libs = args.flag("no_implicit_libs")
+    o.from_source = args.flag("from_source")
+    o.locked = args.flag("locked")
+    o.index_url = index_url(args)
+    project_indexes(args, manifest, o.index_names, o.index_urls)
+    o.config = config_of(args)
+    o.target_root = kqtc.pkg.project.resolve_target_dir(manifest, root, args.get("target_dir"))[0]
+    o.compile_mode = compile_mode(args)
+    o.verbose = args.flag("verbose")
+    o.force_steps = args.flag("_force_steps")
+    // A package checked, not built for its author (spec 6.26 rule 4, 6.31 rule 4).
+    o.no_steps = args.flag("_no_steps")
+    // `verify-build`: the policies `kqp.toml` records, found on this machine (spec 6.26).
+    if args.get("_policies").len() > 0 {
+        o.policies = decode_policies(args.get("_policies"))
+        o.policies_given = true
+    }
+    if args.get("_deadline_ns").len() > 0 {
+        o.deadline_ns = args.get("_deadline_ns").parse_int64()
+        o.timeout_seconds = args.get("_timeout_s").parse_int64()
+        o.compiler_heap = args.get("_heap")
+        o.compile_mode = "subprocess"
+    }
+    return o
+}
+
+/# The limits of a check's build (spec 6.31 rule 4): `--timeout` (600 s) and `--heap-size` (2G), checked. #/
+fn check_limits(var args : kqtc.argparse.Args) {
+    var seconds : int64 = 600
+    var given : string = args.get("timeout")
+    if given.len() > 0 {
+        var valid : bool = true
+        try {
+            seconds = given.trim().parse_int64()
+        } catch (e : Exception) {
+            valid = false
+        }
+        if not valid or seconds <= 0 {
+            cli_error("--timeout {given}: a number of seconds is expected")
+        }
+    }
+    var heap : string = args.get("heap_size")
+    if heap.len() == 0 {
+        heap = "2G"
+    } else if kqtc.sizes.parse_size(heap) <= 0 {
+        cli_error("--heap-size {heap}: a size is expected (512M, 2G)")
+    }
+    args.put("_timeout_s", "{seconds}")
+    args.put("_heap", heap)
+}
+
+/# Starts the clock of a check's build: its deadline, `--timeout` from now. #/
+fn start_check_clock(var args : kqtc.argparse.Args) {
+    args.put("_deadline_ns", "{time.now().epoch_nanos + args.get("_timeout_s").parse_int64() * 1000000000}")
+}
+
+fn member_name(dir : string) -> string {
+    if dir.len() == 0 {
+        return ""
+    }
+    return kqtc.pkg.manifest.Manifest.load(manifest_path(dir)).name()
+}
+
+/# `--message-format json`: an `artifact` event. #/
+fn artifact_event(name : string, a : kqtc.pkg.build.BuiltArtifact, member : bool) {
+    var e : encoding.json.JsonValue = encoding.json.json_object()
+    e.set("reason", encoding.json.json_string("artifact"))
+    e.set("package", encoding.json.json_string(name))
+    e.set("version", encoding.json.json_string(a.version.to_string()))
+    e.set("kind", encoding.json.json_string(kqtc.names.public_kind(a.kind)))
+    e.set("path", encoding.json.json_string(a.path))
+    e.set("member", encoding.json.json_bool(member))
+    kqtc.pkg.build.emit_event(e)
+}
+
+/# `--message-format json`: the build is over (spec 6.10), before any program runs. #/
+fn build_finished() {
+    if kqtc.pkg.build.json_messages() {
+        var e : encoding.json.JsonValue = encoding.json.json_object()
+        e.set("reason", encoding.json.json_string("finished"))
+        e.set("success", encoding.json.json_bool(true))
+        e.set("message", encoding.json.json_string(""))
+        kqtc.pkg.build.emit_event(e)
+    }
+}
+
+fn report_build(result : kqtc.pkg.build.BuildResult, workspace : bool) {
+    // Progress, not a result: stderr.
+    if not workspace {
+        for var g in result.roots {
+            for var a in g.artifacts {
+                if kqtc.pkg.build.json_messages() {
+                    artifact_event(a.name, a, false)
+                } else {
+                    io.eprintln("    Finished {a.name} {a.version.to_string()} [{kqtc.names.public_kind(a.kind)}] -> {a.path}")
+                }
+            }
+        }
+        return
+    }
+    var names : array<string> = []
+    for var g in result.roots {
+        names.append(g.name)
+    }
+    for var n in kqtc.pkg.util.sorted_strings(names) {
+        for var a in result.artifacts_of(n) {
+            if kqtc.pkg.build.json_messages() {
+                artifact_event(n, a, true)
+            } else {
+                io.eprintln("    Finished {n} {a.version.to_string()} [{kqtc.names.public_kind(a.kind)}] -> {a.path} (member)")
+            }
+        }
+    }
+}
+
+fn cmd_build(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = project_root(args)
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    var options : kqtc.pkg.build.Options = build_options(args, root, manifest)
+    if kqtc.pkg.workspace.is_workspace(manifest) {
+        var member : string = member_name(selected_member(args, root, manifest))
+        if member.len() > 0 {
+            options.only = [member]
+            options.has_only = true
+            options.feature_member = member
+        }
+        report_build(kqtc.pkg.build.build_workspace(manifest, root, options), true)
+        build_finished()
+        return 0
+    }
+    report_build(kqtc.pkg.build.build(manifest, root, options), false)
+    build_finished()
+    return 0
+}
+
+/#
+The variables koloq sets for a program it runs, on top of its own environment, as
+name, value, name, value…, sorted by name. The program finds the build's resources
+through KOLOQ_RESOURCE_PATH; `data_home`, when given, is its KOLOQ_DATA_HOME.
+#/
+fn program_env(target_dir : string, data_home : string) -> array<string> {
+    var out : array<string> = []
+    if data_home.len() > 0 {
+        out.append("KOLOQ_DATA_HOME")
+        out.append(data_home)
+    }
+    var roots : string = kqtc.pkg.util.join(target_dir, "resources")
+    var existing : string = kqtc.names.env("RESOURCE_PATH", "")
+    if existing.len() > 0 {
+        // The separator `resources` reads, as os.pathsep: `;` under Windows, where
+        // `:` is in every absolute path (`C:\`), `:` elsewhere.
+        var separator : string = ":"
+        if os.platform() == "windows" {
+            separator = ";"
+        }
+        roots = roots + separator + existing
+    }
+    out.append("KOLOQ_RESOURCE_PATH")
+    out.append(roots)
+    return out
+}
+
+/# The policies `verify-build` gives the build, as an internal argument: `<source>\t<file>` a line. #/
+fn encode_policies(policies : array<kqtc.pkg.policy.Policy>) -> string {
+    var lines : array<string> = []
+    for var p in policies {
+        lines.append(p.source + "\t" + p.path)
+    }
+    return lines.join("\n")
+}
+
+/# The policies of `encode_policies`, read again from their files. #/
+fn decode_policies(text : string) -> array<kqtc.pkg.policy.Policy> {
+    var out : array<kqtc.pkg.policy.Policy> = []
+    for var line in text.split("\n") {
+        var parts : array<string> = line.split("\t")
+        if parts.len() == 2 {
+            out.append(kqtc.pkg.policy.read_file(parts[1], parts[0]))
+        }
+    }
+    return out
+}

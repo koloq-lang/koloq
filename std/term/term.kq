@@ -1,0 +1,1411 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module term
+
+#require(library="base.kqs")
+#require(library="process.kqs")
+import root
+import os
+import io
+import unicode
+import process
+
+// ---------------------------------------------------------------------------
+// Native Bindings (the VM's term natives, 0x1901-0x1907)
+// ---------------------------------------------------------------------------
+
+#native(function="term_is_atty", id=0x1901)
+fn _native_is_atty(fd : int32) -> bool
+
+#native(function="term_get_size", id=0x1902)
+fn _native_get_size() -> string
+
+#native(function="term_is_utf8", id=0x1903)
+fn _native_is_utf8() -> bool
+
+#native(function="term_char_width", id=0x1904)
+fn _native_char_width(ch_code : int32) -> int32
+
+#native(function="term_raw_enter", id=0x1905)
+fn _native_raw_enter() -> int64
+
+#native(function="term_raw_exit", id=0x1906)
+fn _native_raw_exit(handle : int64) -> int32
+
+#native(function="term_read_raw", id=0x1907)
+fn _native_read_raw(timeout_ms : int32) -> string
+
+// ---------------------------------------------------------------------------
+// Internal Escape Sequence Helpers
+// ---------------------------------------------------------------------------
+
+fn _esc() -> string {
+    return "\e"
+}
+
+fn _csi() -> string {
+    return _esc() + "["
+}
+
+fn _reset() -> string {
+    return _csi() + "0m"
+}
+
+// ---------------------------------------------------------------------------
+// Enumerations & Types
+// ---------------------------------------------------------------------------
+
+/#
+Standard stream identifiers for terminal capability checks.
+@since 1.0
+#/
+export enum Stream {
+    STDIN,
+    STDOUT,
+    STDERR
+}
+
+/#
+Border styles for box drawing and panels.
+@since 1.0
+#/
+export enum BorderStyle {
+    ROUNDED,
+    SINGLE,
+    DOUBLE,
+    HEAVY,
+    ASCII
+}
+
+/#
+Terminal color capability level, from no color to 24-bit TrueColor.
+@since 1.0
+#/
+export enum ColorDepth {
+    NONE,
+    ANSI16,
+    ANSI256,
+    TRUECOLOR
+}
+
+/#
+Keys captured in interactive raw mode.
+@since 1.0
+#/
+export enum Key {
+    CHAR,
+    ENTER,
+    TAB,
+    BACKSPACE,
+    ESCAPE,
+    UP,
+    DOWN,
+    LEFT,
+    RIGHT,
+    PAGE_UP,
+    PAGE_DOWN,
+    HOME,
+    END,
+    DELETE,
+    INSERT,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    CTRL_C,
+    MOUSE,
+    BACKTAB,
+    UNKNOWN
+}
+
+/#
+Terminal dimensions in columns and rows.
+@since 1.0
+#/
+export class TermSize {
+    var cols : int32
+    var rows : int32
+
+    /#
+    Constructs a TermSize instance.
+    @param cols  Column count.
+    @param rows  Row count.
+    #/
+    fn init(cols : int32, rows : int32) var {
+        self.cols = cols
+        self.rows = rows
+    }
+}
+
+/#
+Keyboard event decoded from raw mode input.
+@since 1.0
+#/
+export class KeyEvent {
+    var key : enum Key
+    var ch : char
+    var text : string
+    var ctrl : bool
+    var alt : bool
+
+    /#
+    Constructs a KeyEvent instance.
+    @param key   The detected key kind.
+    @param ch    Character representation.
+    @param text  Raw text of the key.
+    @param ctrl  True if Ctrl was held.
+    @param alt   True if Alt was held.
+    #/
+    fn init(key : enum Key, ch : char, text : string, ctrl : bool, alt : bool) var {
+        self.key = key
+        self.ch = ch
+        self.text = text
+        self.ctrl = ctrl
+        self.alt = alt
+    }
+}
+
+/#
+Custom border definition for box drawing.
+@since 1.0
+#/
+export class BoxBorder {
+    var top_left : string
+    var top_right : string
+    var bottom_left : string
+    var bottom_right : string
+    var horizontal : string
+    var vertical : string
+
+    /#
+    Constructs a BoxBorder instance.
+    @param tl  Top-left character.
+    @param tr  Top-right character.
+    @param bl  Bottom-left character.
+    @param br  Bottom-right character.
+    @param h   Horizontal border character.
+    @param v   Vertical border character.
+    #/
+    fn init(tl : string, tr : string, bl : string, br : string, h : string, v : string) var {
+        self.top_left = tl
+        self.top_right = tr
+        self.bottom_left = bl
+        self.bottom_right = br
+        self.horizontal = h
+        self.vertical = v
+    }
+}
+
+/#
+Exception raised on terminal configuration or I/O failure.
+@since 1.0
+#/
+export class TermException extends root.Exception {
+    /# Constructs the exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+RAII guard restoring terminal state upon exit.
+@since 1.0
+#/
+export exclusive class RawModeGuard {
+    private var _handle : int64
+    private var _active : bool
+
+    /#
+    Initializes the guard with the native session handle.
+    @param handle  Native handle.
+    #/
+    fn init(handle : int64) var {
+        self._handle = handle
+        self._active = true
+    }
+
+    /# Restores the original terminal state. Safe to call multiple times. #/
+    fn exit() var {
+        if self._active {
+            _ = _native_raw_exit(self._handle)
+            self._active = false
+        }
+    }
+
+    /# Returns true if raw mode is currently active on this guard. #/
+    fn is_active() -> bool {
+        return self._active
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Introspection & Environment
+// ---------------------------------------------------------------------------
+
+/#
+Checks whether the given stream is connected to an interactive terminal (TTY).
+@param stream  The stream to query (STDIN, STDOUT, or STDERR).
+@returns       True if the stream is a TTY.
+#/
+export fn is_atty(stream : enum Stream) -> bool {
+    var fd : int32 = 1
+    if stream == Stream.STDIN {
+        fd = 0
+    } else if stream == Stream.STDOUT {
+        fd = 1
+    } else if stream == Stream.STDERR {
+        fd = 2
+    }
+    return _native_is_atty(fd)
+}
+
+/#
+Checks whether standard output (stdout) is connected to a TTY.
+@returns True if stdout is a TTY.
+#/
+export fn is_stdout_atty() -> bool {
+    return is_atty(Stream.STDOUT)
+}
+
+#native(function="__parse_int", id=0x0602)
+fn _native_parse_int(s : string, radix : int32) -> int64
+
+/#
+Returns the current terminal window dimensions (columns and rows).
+@returns Current TermSize.
+#/
+export fn size() -> TermSize {
+    var s : string = _native_get_size()
+    var comma : int32 = s.find(",", 0, s.len())
+    if comma < 0 {
+        return TermSize(80, 24)
+    }
+    var cols_str : string = s[0:comma]
+    var rows_str : string = s[comma + 1:s.len()]
+    var c : int32 = 80
+    var r : int32 = 24
+    try {
+        c = cast<int32>(_native_parse_int(cols_str, 10))
+    } catch {
+        c = 80
+    }
+    try {
+        r = cast<int32>(_native_parse_int(rows_str, 10))
+    } catch {
+        r = 24
+    }
+    return TermSize(c, r)
+}
+
+/#
+Returns the current terminal width in columns (shortcut for `size().cols`).
+@returns Column count (fallback 80 when unavailable).
+#/
+export fn width() -> int32 {
+    var s : TermSize = size()
+    return s.cols
+}
+
+/#
+Returns the current terminal height in rows (shortcut for `size().rows`).
+@returns Row count (fallback 24 when unavailable).
+#/
+export fn height() -> int32 {
+    var s : TermSize = size()
+    return s.rows
+}
+
+/#
+Checks whether ANSI colors are supported and enabled.
+Respects NO_COLOR, FORCE_COLOR, and dumb terminal specifications.
+@returns True if colored output is appropriate.
+#/
+export fn is_color_enabled() -> bool {
+    if os.has_env("NO_COLOR") {
+        var no_col : string = os.get_env("NO_COLOR")
+        if no_col.len() > 0 {
+            return false
+        }
+    }
+    if os.has_env("FORCE_COLOR") {
+        var force_col : string = os.get_env("FORCE_COLOR")
+        if force_col != "0" {
+            return true
+        }
+    }
+    if os.has_env("TERM") {
+        if os.get_env("TERM") == "dumb" {
+            return false
+        }
+    }
+    if not is_stdout_atty() {
+        return false
+    }
+    return true
+}
+
+/#
+Returns the color capability level of stdout: NONE, ANSI16, ANSI256, or TRUECOLOR.
+Detection uses the `COLORTERM` (`truecolor` / `24bit`) and `TERM` (`*256col*`)
+environment variables, and is gated by `is_color_enabled()` (so `NO_COLOR`, a
+non-TTY stdout, or `TERM=dumb` all yield `NONE`).
+@returns The detected ColorDepth.
+#/
+export fn color_depth() -> enum ColorDepth {
+    if not is_color_enabled() {
+        return ColorDepth.NONE
+    }
+    if os.has_env("COLORTERM") {
+        var ct : string = os.get_env("COLORTERM")
+        if ct == "truecolor" or ct == "24bit" {
+            return ColorDepth.TRUECOLOR
+        }
+    }
+    if os.has_env("TERM") {
+        var t : string = os.get_env("TERM")
+        if t.find("256") >= 0 {
+            return ColorDepth.ANSI256
+        }
+    }
+    return ColorDepth.ANSI16
+}
+
+/#
+Checks whether the terminal background is detected as dark (vs light).
+Checks environment hints in order:
+1. `COLORFGBG` (e.g. "15;0" -> 0 is dark; "0;15" -> 15 is light)
+2. `ITERM_PROFILE` (if name contains "light" -> false, "dark" -> true)
+3. `TERM_BACKGROUND` (explicit "light"/"white" -> false, "dark"/"black" -> true)
+Defaults to `true` (dark background) when indeterminate.
+@returns True for dark background, false for light background.
+#/
+export fn is_dark_background() -> bool {
+    if os.has_env("COLORFGBG") {
+        var cfg : string = os.get_env("COLORFGBG")
+        var parts : array<string> = cfg.split(";")
+        if parts.len() >= 2 {
+            var bg_part : string = parts[parts.len() - 1]
+            try {
+                var bg_code : int32 = cast<int32>(_native_parse_int(bg_part, 10))
+                if bg_code == 7 or (bg_code >= 9 and bg_code <= 15) {
+                    return false
+                }
+                return true
+            } catch {}
+        }
+    }
+
+    if os.has_env("ITERM_PROFILE") {
+        var prof : string = unicode.to_lower(os.get_env("ITERM_PROFILE"))
+        if prof.find("light") >= 0 {
+            return false
+        }
+        if prof.find("dark") >= 0 {
+            return true
+        }
+    }
+
+    if os.has_env("TERM_BACKGROUND") {
+        var tb : string = unicode.to_lower(os.get_env("TERM_BACKGROUND"))
+        if tb == "light" or tb == "white" {
+            return false
+        }
+        if tb == "dark" or tb == "black" {
+            return true
+        }
+    }
+
+    // 4. On macOS, query system appearance (AppleInterfaceStyle)
+    if os.platform() == "darwin" {
+        try {
+            var cmd : process.Command = process.Command.create("defaults")
+            _ = cmd.arg("read").arg("-g").arg("AppleInterfaceStyle")
+            _ = cmd.stdout(process.Stdio.NULL)
+            _ = cmd.stderr(process.Stdio.NULL)
+            var st : process.ExitStatus = cmd.run()
+            if not st.success() {
+                // Key absent indicates macOS is in Light Mode
+                return false
+            }
+            return true
+        } catch {}
+    }
+
+    return true
+}
+
+/#
+Checks whether the terminal background is detected as light (vs dark).
+@returns True for light background, false for dark background.
+#/
+export fn is_light_background() -> bool {
+    return not is_dark_background()
+}
+
+// ---------------------------------------------------------------------------
+// Measurement & Width
+// ---------------------------------------------------------------------------
+
+/#
+Returns the display column width of a character according to POSIX wcwidth.
+- 0: control characters and zero-width combiners.
+- 1: ASCII characters, latin letters, digits, and standard symbols.
+- 2: emojis (e.g. rocket, fire) and wide East Asian CJK characters.
+@param ch  The character to measure.
+@returns   Column width (0, 1, or 2).
+#/
+export fn char_width(ch : char) -> int32 {
+    return _native_char_width(cast<int32>(ch))
+}
+
+/#
+Strips ANSI escape sequences from a string: CSI sequences (`ESC [ ... final`,
+covers SGR colors, cursor moves and clears) and OSC sequences (`ESC ] ...`
+terminated by BEL or `ESC \`).
+@param s  The input string with ANSI codes.
+@returns  Plain text without escape sequences.
+#/
+export fn strip_ansi(s : string) -> string {
+    // The runs between escapes copied as one slice each, the pieces joined once (a
+    // character at a time copied the text built so far: quadratic).
+    var out : array<string> = []
+    var run : int32 = 0
+    var i : int32 = 0
+    var n : int32 = s.len()
+    while i < n {
+        var c : char = s[i]
+        if cast<int32>(c) == 27 { // ESC
+            if i > run {
+                out.append(s[run:i])
+            }
+            if i + 1 < n and s[i + 1:i + 2] == "[" {
+                // CSI: ESC [ ... <final byte 0x40-0x7E>
+                i = i + 2
+                while i < n {
+                    var ch_code : int32 = cast<int32>(s[i])
+                    if ch_code >= 64 and ch_code <= 126 {
+                        i = i + 1
+                        break
+                    }
+                    i = i + 1
+                }
+            } else if i + 1 < n and s[i + 1:i + 2] == "]" {
+                // OSC: ESC ] ... <BEL | ESC \>
+                i = i + 2
+                while i < n {
+                    var oc : int32 = cast<int32>(s[i])
+                    if oc == 7 { // BEL
+                        i = i + 1
+                        break
+                    }
+                    if oc == 27 and i + 1 < n and s[i + 1:i + 2] == "\\" {
+                        i = i + 2
+                        break
+                    }
+                    i = i + 1
+                }
+            } else {
+                i = i + 1
+            }
+            run = i
+        } else {
+            i = i + 1
+        }
+    }
+    if run == 0 {
+        return s
+    }
+    if run < n {
+        out.append(s[run:n])
+    }
+    return out.join("")
+}
+
+/#
+Returns the real visible column width of a string in a terminal grid.
+Accounts for stripped ANSI escapes, double-width characters/CJK ideographs,
+and multi-code-point emoji sequences (a ZWJ-joined family emoji, a flag made
+of two regional-indicator letters, a skin-tone modifier, or a symbol forced
+to emoji presentation by `U+FE0F`) measured as ONE grapheme cluster - not as
+the sum of each of its code points' own individual width (see
+`unicode.graphemes`/`unicode.grapheme_width`, Unicode Standard Annex 29, UAX 29).
+@param s  The string to measure.
+@returns  Visible display width in columns.
+#/
+export fn visible_len(s : string) -> int32 {
+    var clean : string = strip_ansi(s)
+    var clusters : array<string> = unicode.graphemes(clean)
+    var total : int32 = 0
+    var i : int32 = 0
+    var n : int32 = clusters.len()
+    while i < n {
+        total = total + unicode.grapheme_width(clusters[i])
+        i = i + 1
+    }
+    return total
+}
+
+// ---------------------------------------------------------------------------
+// ANSI Styling Functions
+// ---------------------------------------------------------------------------
+
+/# Styles string with red foreground. @param s Input text. @returns Styled text. #/
+export fn red(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "31m" + s + _reset()
+}
+
+/# Styles string with green foreground. @param s Input text. @returns Styled text. #/
+export fn green(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "32m" + s + _reset()
+}
+
+/# Styles string with yellow foreground. @param s Input text. @returns Styled text. #/
+export fn yellow(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "33m" + s + _reset()
+}
+
+/# Styles string with blue foreground. @param s Input text. @returns Styled text. #/
+export fn blue(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "34m" + s + _reset()
+}
+
+/# Styles string with magenta foreground. @param s Input text. @returns Styled text. #/
+export fn magenta(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "35m" + s + _reset()
+}
+
+/# Styles string with cyan foreground. @param s Input text. @returns Styled text. #/
+export fn cyan(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "36m" + s + _reset()
+}
+
+/# Styles string with white foreground. @param s Input text. @returns Styled text. #/
+export fn white(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "37m" + s + _reset()
+}
+
+/# Styles string with gray / bright black foreground. @param s Input text. @returns Styled text. #/
+export fn gray(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "90m" + s + _reset()
+}
+
+/# Styles string with bold attribute. @param s Input text. @returns Styled text. #/
+export fn bold(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "1m" + s + _reset()
+}
+
+/# Styles string with dim / faint attribute. @param s Input text. @returns Styled text. #/
+export fn dim(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "2m" + s + _reset()
+}
+
+/# Styles string with italic attribute. @param s Input text. @returns Styled text. #/
+export fn italic(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "3m" + s + _reset()
+}
+
+/# Styles string with underline attribute. @param s Input text. @returns Styled text. #/
+export fn underline(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "4m" + s + _reset()
+}
+
+/# Styles string with inverse / reverse attribute. @param s Input text. @returns Styled text. #/
+export fn inverse(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "7m" + s + _reset()
+}
+
+/# Styles string with strikethrough attribute. @param s Input text. @returns Styled text. #/
+export fn strikethrough(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "9m" + s + _reset()
+}
+
+/# Styles string with red background. @param s Input text. @returns Styled text. #/
+export fn bg_red(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "41m" + s + _reset()
+}
+
+/# Styles string with green background. @param s Input text. @returns Styled text. #/
+export fn bg_green(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "42m" + s + _reset()
+}
+
+/# Styles string with yellow background. @param s Input text. @returns Styled text. #/
+export fn bg_yellow(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "43m" + s + _reset()
+}
+
+/# Styles string with blue background. @param s Input text. @returns Styled text. #/
+export fn bg_blue(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "44m" + s + _reset()
+}
+
+/# Styles string with magenta background. @param s Input text. @returns Styled text. #/
+export fn bg_magenta(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "45m" + s + _reset()
+}
+
+/# Styles string with cyan background. @param s Input text. @returns Styled text. #/
+export fn bg_cyan(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "46m" + s + _reset()
+}
+
+/# Styles string with white background. @param s Input text. @returns Styled text. #/
+export fn bg_white(s : string) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "47m" + s + _reset()
+}
+
+/#
+Applies 256-color foreground ANSI code.
+@param s     Input text.
+@param code  Color code (0-255).
+@returns     Styled text.
+#/
+export fn color256(s : string, code : int32) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "38;5;" + code.to_string() + "m" + s + _reset()
+}
+
+/#
+Applies 256-color background ANSI code.
+@param s     Input text.
+@param code  Color code (0-255).
+@returns     Styled text.
+#/
+export fn bg_color256(s : string, code : int32) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "48;5;" + code.to_string() + "m" + s + _reset()
+}
+
+/#
+Applies 24-bit TrueColor RGB foreground.
+@param s  Input text.
+@param r  Red (0-255).
+@param g  Green (0-255).
+@param b  Blue (0-255).
+@returns  Styled text.
+#/
+export fn rgb(s : string, r : int32, g : int32, b : int32) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "38;2;" + r.to_string() + ";" + g.to_string() + ";" + b.to_string() + "m" + s + _reset()
+}
+
+/#
+Applies 24-bit TrueColor RGB background.
+@param s  Input text.
+@param r  Red (0-255).
+@param g  Green (0-255).
+@param b  Blue (0-255).
+@returns  Styled text.
+#/
+export fn bg_rgb(s : string, r : int32, g : int32, b : int32) -> string {
+    if not is_color_enabled() { return s }
+    return _csi() + "48;2;" + r.to_string() + ";" + g.to_string() + ";" + b.to_string() + "m" + s + _reset()
+}
+
+// ---------------------------------------------------------------------------
+// Screen & Cursor Control
+// ---------------------------------------------------------------------------
+
+/# Clears the entire screen and moves cursor to (1,1). @returns ANSI sequence. #/
+export fn clear_screen() -> string {
+    return _csi() + "2J" + _csi() + "H"
+}
+
+/# Clears the entire current line. @returns ANSI sequence. #/
+export fn clear_line() -> string {
+    return _csi() + "2K"
+}
+
+/# Clears from the cursor position to the end of the line. @returns ANSI sequence. #/
+export fn clear_to_line_end() -> string {
+    return _csi() + "K"
+}
+
+/# Moves cursor to absolute row and column (1-indexed). @param row Row. @param col Col. @returns ANSI sequence. #/
+export fn cursor_to(row : int32, col : int32) -> string {
+    return _csi() + row.to_string() + ";" + col.to_string() + "H"
+}
+
+/# Moves cursor up by n lines. @param n Line count. @returns ANSI sequence. #/
+export fn cursor_up(n : int32 = 1) -> string {
+    return _csi() + n.to_string() + "A"
+}
+
+/# Moves cursor down by n lines. @param n Line count. @returns ANSI sequence. #/
+export fn cursor_down(n : int32 = 1) -> string {
+    return _csi() + n.to_string() + "B"
+}
+
+/# Moves cursor forward (right) by n columns. @param n Column count. @returns ANSI sequence. #/
+export fn cursor_forward(n : int32 = 1) -> string {
+    return _csi() + n.to_string() + "C"
+}
+
+/# Moves cursor back (left) by n columns. @param n Column count. @returns ANSI sequence. #/
+export fn cursor_back(n : int32 = 1) -> string {
+    return _csi() + n.to_string() + "D"
+}
+
+/# Hides the terminal cursor. @returns ANSI sequence. #/
+export fn cursor_hide() -> string {
+    return _csi() + "?25l"
+}
+
+/# Shows the terminal cursor. @returns ANSI sequence. #/
+export fn cursor_show() -> string {
+    return _csi() + "?25h"
+}
+
+/# Enables SGR 1006 extended mouse tracking. @returns ANSI sequence. #/
+export fn enable_mouse() -> string {
+    return _csi() + "?1000h" + _csi() + "?1002h" + _csi() + "?1006h"
+}
+
+/# Disables SGR 1006 extended mouse tracking. @returns ANSI sequence. #/
+export fn disable_mouse() -> string {
+    return _csi() + "?1006l" + _csi() + "?1003l" + _csi() + "?1002l" + _csi() + "?1000l"
+}
+
+// ---------------------------------------------------------------------------
+// Symbols & Icons
+// ---------------------------------------------------------------------------
+
+/#
+Standard terminal symbols with automatic UTF-8 or ASCII fallback.
+@since 1.0
+#/
+export class Symbols {
+    fn init() var {}
+
+    /# Success check mark ("✔" or "[v]"). @returns Symbol string. #/
+    static fn tick() -> string {
+        if _native_is_utf8() {
+            return "✔"
+        }
+        return "[v]"
+    }
+
+    /# Failure cross mark ("✖" or "[x]"). @returns Symbol string. #/
+    static fn cross() -> string {
+        if _native_is_utf8() {
+            return "✖"
+        }
+        return "[x]"
+    }
+
+    /# Warning triangle ("⚠" or "[!]"). @returns Symbol string. #/
+    static fn warning() -> string {
+        if _native_is_utf8() {
+            return "⚠"
+        }
+        return "[!]"
+    }
+
+    /# Info icon ("ℹ" or "[i]"). @returns Symbol string. #/
+    static fn info() -> string {
+        if _native_is_utf8() {
+            return "ℹ"
+        }
+        return "[i]"
+    }
+
+    /# Right arrow ("➔" or "->"). @returns Symbol string. #/
+    static fn arrow() -> string {
+        if _native_is_utf8() {
+            return "➔"
+        }
+        return "->"
+    }
+
+    /# Bullet point ("●" or "*"). @returns Symbol string. #/
+    static fn bullet() -> string {
+        if _native_is_utf8() {
+            return "●"
+        }
+        return "*"
+    }
+
+    /# Ellipsis ("…" or "..."). @returns Symbol string. #/
+    static fn ellipsis() -> string {
+        if _native_is_utf8() {
+            return "…"
+        }
+        return "..."
+    }
+
+    /# Spinner animation frames. @returns Array of frame glyphs. #/
+    static fn spinner_frames() -> array<string> {
+        return ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline Markup Formatter
+// ---------------------------------------------------------------------------
+
+fn _translate_tag(tag : string) -> string {
+    if tag == "/" or tag.starts_with("/") {
+        return _reset()
+    }
+    var parts : array<string> = tag.split(" ")
+    var out : string = ""
+    var i : int32 = 0
+    while i < parts.len() {
+        var p : string = parts[i]
+        if p == "bold" or p == "b" {
+            out = out + _csi() + "1m"
+        } else if p == "dim" or p == "d" {
+            out = out + _csi() + "2m"
+        } else if p == "italic" or p == "i" {
+            out = out + _csi() + "3m"
+        } else if p == "underline" or p == "u" {
+            out = out + _csi() + "4m"
+        } else if p == "inverse" or p == "rev" {
+            out = out + _csi() + "7m"
+        } else if p == "strike" or p == "s" {
+            out = out + _csi() + "9m"
+        } else if p == "red" {
+            out = out + _csi() + "31m"
+        } else if p == "green" {
+            out = out + _csi() + "32m"
+        } else if p == "yellow" {
+            out = out + _csi() + "33m"
+        } else if p == "blue" {
+            out = out + _csi() + "34m"
+        } else if p == "magenta" {
+            out = out + _csi() + "35m"
+        } else if p == "cyan" {
+            out = out + _csi() + "36m"
+        } else if p == "white" {
+            out = out + _csi() + "37m"
+        } else if p == "dark_green" {
+            out = out + _csi() + "38;5;28m"
+        } else if p == "dark_blue" {
+            out = out + _csi() + "38;5;18m"
+        } else if p == "dark_cyan" {
+            out = out + _csi() + "38;5;23m"
+        } else if p == "dark_red" {
+            out = out + _csi() + "38;5;88m"
+        } else if p == "dark_magenta" {
+            out = out + _csi() + "38;5;53m"
+        } else if p == "gray" or p == "bright_black" {
+            out = out + _csi() + "90m"
+        } else if p == "bright_red" {
+            out = out + _csi() + "91m"
+        } else if p == "bright_green" {
+            out = out + _csi() + "92m"
+        } else if p == "bright_yellow" {
+            out = out + _csi() + "93m"
+        } else if p == "bright_blue" {
+            out = out + _csi() + "94m"
+        } else if p == "bright_magenta" {
+            out = out + _csi() + "95m"
+        } else if p == "bright_cyan" {
+            out = out + _csi() + "96m"
+        } else if p == "bright_white" {
+            out = out + _csi() + "97m"
+        } else if p == "bg_black" {
+            out = out + _csi() + "40m"
+        } else if p == "bg_red" {
+            out = out + _csi() + "41m"
+        } else if p == "bg_green" {
+            out = out + _csi() + "42m"
+        } else if p == "bg_yellow" {
+            out = out + _csi() + "43m"
+        } else if p == "bg_blue" {
+            out = out + _csi() + "44m"
+        } else if p == "bg_magenta" {
+            out = out + _csi() + "45m"
+        } else if p == "bg_cyan" {
+            out = out + _csi() + "46m"
+        } else if p == "bg_white" {
+            out = out + _csi() + "47m"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/#
+Renders one `[...]` tag body.
+- Closing tags (`[/]`, `[/red]`, `[/bold]`, ...) all reset every active attribute.
+- A recognized tag yields its ANSI codes (or "" when color is disabled).
+- An unrecognized tag is returned verbatim as `[body]`, so log prefixes
+  (`[INFO]`), array notation (`a[0]`) and citations survive untouched.
+#/
+fn _render_tag(tag : string, color_ok : bool) -> string {
+    if tag == "/" or tag.starts_with("/") {
+        if color_ok {
+            return _reset()
+        }
+        return ""
+    }
+    var codes : string = _translate_tag(tag)
+    if codes.len() == 0 {
+        return "[" + tag + "]"
+    }
+    if color_ok {
+        return codes
+    }
+    return ""
+}
+
+/#
+Parses and renders inline markup tags:
+- Styling: `[bold red]Important[/] message`
+- Semantic icons: `{tick}`, `{cross}`, `{warn}`, `{info}`, `{arrow}`, `{bullet}`
+- Escaping: `\[not a tag]`
+- Unrecognized `[...]` tags are left verbatim, not dropped.
+When color is disabled, recognized tags are stripped and the rest is left as-is.
+@param markup  Text with inline markup.
+@returns       ANSI-styled rendered string.
+#/
+export fn format(markup : string) -> string {
+    // The plain runs copied as one slice each, the pieces joined once (a character
+    // at a time copied the text built so far: quadratic).
+    var out : array<string> = []
+    var run : int32 = 0
+    var i : int32 = 0
+    var n : int32 = markup.len()
+    var color_ok : bool = is_color_enabled()
+
+    while i < n {
+        var c : char = markup[i]
+        // Escape sequence for literal bracket: \[
+        if cast<int32>(c) == 92 and i + 1 < n and markup[i + 1:i + 2] == "[" {
+            out.append(markup[run:i])
+            out.append("[")
+            i = i + 2
+            run = i
+            continue
+        }
+        // Bracket tag: [...]
+        if markup[i:i + 1] == "[" {
+            var close_idx : int32 = markup.find("]", i + 1, n)
+            if close_idx > i {
+                var tag : string = markup[i + 1:close_idx]
+                out.append(markup[run:i])
+                out.append(_render_tag(tag, color_ok))
+                i = close_idx + 1
+                run = i
+                continue
+            }
+        }
+        // Icon tag: {name}
+        if markup[i:i + 1] == "{{" {
+            var close_brace : int32 = markup.find("}}", i + 1, n)
+            if close_brace > i {
+                var icon_name : string = markup[i + 1:close_brace]
+                var icon_val : string = ""
+                if icon_name == "tick" {
+                    icon_val = Symbols.tick()
+                } else if icon_name == "cross" {
+                    icon_val = Symbols.cross()
+                } else if icon_name == "warn" or icon_name == "warning" {
+                    icon_val = Symbols.warning()
+                } else if icon_name == "info" {
+                    icon_val = Symbols.info()
+                } else if icon_name == "arrow" {
+                    icon_val = Symbols.arrow()
+                } else if icon_name == "bullet" {
+                    icon_val = Symbols.bullet()
+                } else if icon_name == "ellipsis" {
+                    icon_val = Symbols.ellipsis()
+                }
+                if icon_val.len() > 0 {
+                    out.append(markup[run:i])
+                    out.append(icon_val)
+                    i = close_brace + 1
+                    run = i
+                    continue
+                }
+            }
+        }
+        i = i + 1
+    }
+    out.append(markup[run:n])
+    return out.join("")
+}
+
+// ---------------------------------------------------------------------------
+// Box Drawing & Panels
+// ---------------------------------------------------------------------------
+
+/#
+Draws a stylized box around content with a custom BoxBorder instance.
+@param content    The content text (may be multi-line).
+@param border     Custom BoxBorder configuration.
+@param title      Optional header title in top border.
+@param padding_x  Horizontal padding spaces on left and right.
+@returns          Boxed multi-line text string.
+#/
+export fn box_custom(content : string, border : BoxBorder, title : string = "", padding_x : int32 = 1) -> string {
+    var tl : string = border.top_left
+    var tr : string = border.top_right
+    var bl : string = border.bottom_left
+    var br : string = border.bottom_right
+    var h  : string = border.horizontal
+    var v  : string = border.vertical
+
+    var lines : array<string> = content.split("\n")
+    var max_w : int32 = 0
+    var i : int32 = 0
+    while i < lines.len() {
+        var l : int32 = visible_len(lines[i])
+        if l > max_w {
+            max_w = l
+        }
+        i = i + 1
+    }
+
+    var title_len : int32 = 0
+    if title.len() > 0 {
+        title_len = visible_len(title)
+        if title_len + 4 > max_w {
+            max_w = title_len + 4
+        }
+    }
+
+    var total_inner : int32 = max_w + (padding_x * 2)
+    var top : string = ""
+    if title.len() == 0 {
+        top = tl + h.repeat(total_inner) + tr
+    } else {
+        var right_h_count : int32 = total_inner - (title_len + 4)
+        if right_h_count < 0 {
+            right_h_count = 0
+        }
+        top = tl + h.repeat(2) + " " + title + " " + h.repeat(right_h_count) + tr
+    }
+
+    var pad_spaces : string = " ".repeat(padding_x)
+    var out : string = top + "\n"
+
+    i = 0
+    while i < lines.len() {
+        var line : string = lines[i]
+        var line_vis : int32 = visible_len(line)
+        var fill_count : int32 = max_w - line_vis
+        if fill_count < 0 {
+            fill_count = 0
+        }
+        var fill : string = " ".repeat(fill_count)
+        out = out + v + pad_spaces + line + fill + pad_spaces + v + "\n"
+        i = i + 1
+    }
+
+    var bottom : string = bl + h.repeat(total_inner) + br
+    out = out + bottom
+    return out
+}
+
+/#
+Draws a stylized box around content with optional title, border style, and padding.
+On a non-UTF-8 terminal every style degrades to `ASCII` so the frame never turns
+into mojibake.
+@param content    The content text (may be multi-line).
+@param title      Optional header title in top border.
+@param border     Border style (ROUNDED, SINGLE, DOUBLE, HEAVY, ASCII).
+@param padding_x  Horizontal padding spaces on left and right.
+@returns          Boxed multi-line text string.
+#/
+export fn box(content : string, title : string = "", border : enum BorderStyle = BorderStyle.ROUNDED, padding_x : int32 = 1) -> string {
+    var eff : enum BorderStyle = border
+    if not _native_is_utf8() {
+        eff = BorderStyle.ASCII
+    }
+
+    // ASCII default; overridden below for the Unicode styles.
+    var tl : string = "+"
+    var tr : string = "+"
+    var bl : string = "+"
+    var br : string = "+"
+    var h  : string = "-"
+    var v  : string = "|"
+
+    if eff == BorderStyle.ROUNDED {
+        tl = "╭"
+        tr = "╮"
+        bl = "╰"
+        br = "╯"
+        h  = "─"
+        v  = "│"
+    } else if eff == BorderStyle.SINGLE {
+        tl = "┌"
+        tr = "┐"
+        bl = "└"
+        br = "┘"
+        h  = "─"
+        v  = "│"
+    } else if eff == BorderStyle.DOUBLE {
+        tl = "╔"
+        tr = "╗"
+        bl = "╚"
+        br = "╝"
+        h  = "═"
+        v  = "║"
+    } else if eff == BorderStyle.HEAVY {
+        tl = "┏"
+        tr = "┓"
+        bl = "┗"
+        br = "┛"
+        h  = "━"
+        v  = "┃"
+    }
+
+    var b : BoxBorder = BoxBorder(tl, tr, bl, br, h, v)
+    return box_custom(content, b, title, padding_x)
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Raw Mode & Keyboard Reading
+// ---------------------------------------------------------------------------
+
+/#
+Switches stdin into raw mode (no echo, unbuffered input).
+Returns a RawModeGuard that restores original mode on exit().
+@returns RawModeGuard.
+@throws TermException If stdin is not a TTY or configuration fails.
+#/
+export fn enable_raw_mode() -> RawModeGuard {
+    var handle : int64 = _native_raw_enter()
+    if handle < 0 {
+        var e : TermException = TermException()
+        e.message = "Failed to enable raw mode: stdin is not a TTY or termios configuration failed"
+        throw e
+    }
+    return RawModeGuard(handle)
+}
+
+/#
+Reads a keyboard event in raw mode.
+
+Known limitations: sequences are matched exactly against a single native read, so
+a chorded or very fast keypress may decode as `Key.CHAR`; a lone `ESC` is only
+reported as `Key.ESCAPE` when it arrives alone. Both the CSI (`ESC [ X`) and the
+application-cursor (`ESC O X`) arrow encodings are recognized.
+@param timeout_ms  Timeout in ms (-1 for indefinite wait).
+@returns           KeyEvent. `Key.UNKNOWN` when the timeout elapses with no input.
+#/
+// The function key number (1-12) an escape sequence encodes, 0 for none.
+fn _function_key_number(raw_s : string, esc_s : string) -> int32 {
+    var ss3 : array<string> = ["OP", "OQ", "OR", "OS"]
+    var csi_pqs : array<string> = ["[P", "[Q", "[R", "[S"]
+    var csi_mod : array<string> = ["[1;2P", "[1;2Q", "[1;2R", "[1;2S"]
+    var linux : array<string> = ["[[A", "[[B", "[[C", "[[D", "[[E"]
+    var csi : array<string> = ["[11~", "[12~", "[13~", "[14~", "[15~", "[17~", "[18~", "[19~", "[20~", "[21~", "[23~", "[24~"]
+    var i : int32 = 0
+    while i < ss3.len() {
+        if raw_s == esc_s + ss3[i] {
+            return i + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < csi_pqs.len() {
+        if raw_s == esc_s + csi_pqs[i] {
+            return i + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < csi_mod.len() {
+        if raw_s == esc_s + csi_mod[i] {
+            return i + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < linux.len() {
+        if raw_s == esc_s + linux[i] {
+            return i + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < csi.len() {
+        if raw_s == esc_s + csi[i] {
+            return i + 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+export fn read_key(timeout_ms : int32 = -1) -> KeyEvent {
+    var raw_s : string = _native_read_raw(timeout_ms)
+    if raw_s.len() == 0 {
+        return KeyEvent(Key.UNKNOWN, '\0', "", false, false)
+    }
+
+    var space_ch : char = ' '
+    var esc_s : string = _esc()
+
+    if raw_s.len() >= 6 and raw_s[0] == esc_s[0] and raw_s[1] == '[' and raw_s[2] == '<' and (raw_s.ends_with("M") or raw_s.ends_with("m")) {
+        return KeyEvent(Key.MOUSE, space_ch, raw_s, false, false)
+    }
+
+    if raw_s == esc_s + "[A" or raw_s == esc_s + "OA" {
+        return KeyEvent(Key.UP, space_ch, raw_s, false, false)
+    }
+    if raw_s == esc_s + "[B" or raw_s == esc_s + "OB" {
+        return KeyEvent(Key.DOWN, space_ch, raw_s, false, false)
+    }
+    if raw_s == esc_s + "[C" or raw_s == esc_s + "OC" {
+        return KeyEvent(Key.RIGHT, space_ch, raw_s, false, false)
+    }
+    if raw_s == esc_s + "[D" or raw_s == esc_s + "OD" {
+        return KeyEvent(Key.LEFT, space_ch, raw_s, false, false)
+    }
+    if raw_s == esc_s + "[H" or raw_s == esc_s + "[1~" {
+        return KeyEvent(Key.HOME, space_ch, raw_s, false, false)
+    }
+    if raw_s == esc_s + "[F" or raw_s == esc_s + "[4~" {
+        return KeyEvent(Key.END, space_ch, raw_s, false, false)
+    }
+    if raw_s == esc_s + "[5~" {
+        return KeyEvent(Key.PAGE_UP, space_ch, raw_s, false, false)
+    }
+    if raw_s == esc_s + "[6~" {
+        return KeyEvent(Key.PAGE_DOWN, space_ch, raw_s, false, false)
+    }
+    if raw_s == esc_s + "[3~" {
+        return KeyEvent(Key.DELETE, space_ch, raw_s, false, false)
+    }
+    if raw_s == esc_s + "[2~" {
+        return KeyEvent(Key.INSERT, space_ch, raw_s, false, false)
+    }
+    if raw_s == esc_s + "[Z" {
+        return KeyEvent(Key.BACKTAB, '\t', raw_s, false, false)
+    }
+    // Function keys: SS3 (xterm F1-F4), CSI n~ (F1-F12), and the Linux
+    // console's CSI [A-[E. The enum always had F1-F12; nothing produced them.
+    var fkey : int32 = _function_key_number(raw_s, esc_s)
+    if fkey > 0 {
+        var fkeys : array<enum Key> = [Key.F1, Key.F2, Key.F3, Key.F4, Key.F5, Key.F6, Key.F7, Key.F8, Key.F9, Key.F10, Key.F11, Key.F12]
+        return KeyEvent(fkeys[fkey - 1], space_ch, raw_s, false, false)
+    }
+    if raw_s == esc_s {
+        return KeyEvent(Key.ESCAPE, space_ch, raw_s, false, false)
+    }
+
+    if raw_s.len() == 2 and raw_s[0] == esc_s[0] {
+        var alt_ch : char = raw_s[1]
+        var alt_code : int32 = cast<int32>(alt_ch)
+        if alt_code == 13 or alt_code == 10 {
+            return KeyEvent(Key.ENTER, '\n', raw_s, false, true)
+        }
+        if alt_code == 9 {
+            return KeyEvent(Key.TAB, '\t', raw_s, false, true)
+        }
+        if alt_code == 127 or alt_code == 8 {
+            return KeyEvent(Key.BACKSPACE, space_ch, raw_s, false, true)
+        }
+        return KeyEvent(Key.CHAR, alt_ch, raw_s, false, true)
+    }
+
+    var c : char = raw_s[0]
+    var code : int32 = cast<int32>(c)
+
+    if code == 13 or code == 10 { // CR or LF
+        return KeyEvent(Key.ENTER, '\n', raw_s, false, false)
+    }
+    if code == 9 { // TAB
+        return KeyEvent(Key.TAB, '\t', raw_s, false, false)
+    }
+    if code == 127 or code == 8 { // Backspace
+        return KeyEvent(Key.BACKSPACE, space_ch, raw_s, false, false)
+    }
+    if code == 3 { // Ctrl-C
+        return KeyEvent(Key.CTRL_C, 'c', raw_s, true, false)
+    }
+    if code >= 1 and code <= 26 {
+        var letter : char = cast<char>(code + 96)
+        return KeyEvent(Key.CHAR, letter, raw_s, true, false)
+    }
+
+    return KeyEvent(Key.CHAR, c, raw_s, false, false)
+}
+
+/#
+Reads a password securely from standard input without echo.
+
+If stdin is not a TTY, falls back to a plain line read. Otherwise stdin is put
+into raw mode for the duration: Backspace edits the buffer, Enter submits, and
+the terminal is always restored on the way out (including on error). Pressing
+Ctrl-C aborts and raises `TermException` rather than returning a partial secret.
+@param prompt  Optional prompt displayed on stdout before reading.
+@returns       The entered secret string (without the trailing newline).
+@throws TermException  If the user aborts with Ctrl-C, or raw mode cannot be set.
+#/
+export fn read_password(prompt : string = "") -> string {
+    if prompt.len() > 0 {
+        io.print(prompt)
+        io.flush()
+    }
+
+    if not is_atty(Stream.STDIN) {
+        return io.read_line()
+    }
+
+    var guard : RawModeGuard = enable_raw_mode()
+    var out : string = ""
+    var aborted : bool = false
+    try {
+        var reading : bool = true
+        while reading {
+            var ev : KeyEvent = read_key(-1)
+            if ev.key == Key.ENTER {
+                reading = false
+            } else if ev.key == Key.CTRL_C {
+                aborted = true
+                reading = false
+            } else if ev.key == Key.BACKSPACE {
+                if out.len() > 0 {
+                    out = out[0:out.len() - 1]
+                }
+            } else if ev.key == Key.CHAR {
+                out = out + ev.text
+            }
+        }
+    } finally {
+        guard.exit()
+    }
+
+    io.println("")
+    if aborted {
+        var e : TermException = TermException()
+        e.message = "read_password aborted (Ctrl-C)"
+        throw e
+    }
+    return out
+}

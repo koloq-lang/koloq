@@ -1,0 +1,1 @@
+Write a Koloq program that reads dates `YYYY-MM-DD` from standard input, one per line, until the end of input (no blank line), and prints for each: `DATE WEEKDAY DAY_OF_YEAR`, where WEEKDAY is the English day name in lower case (`monday` … `sunday`) and DAY_OF_YEAR counts from 1. A line that is not a valid date prints `DATE invalid`. Use the `datetime` module.

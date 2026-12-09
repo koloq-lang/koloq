@@ -1,0 +1,1112 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module kqtc.frontend.modules
+
+import fs
+import kqtc.names
+import kqtc.libpath
+import io.file
+import kqtc.format.artifact
+import kqtc.format.metadata
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+import kqtc.frontend.symbols
+import kqtc.policy
+
+/# Where the libraries of a unit's imports are searched, and what every unit imports. #/
+export class ImportOptions {
+    /# Searched first: libraries given by their file (`--lib`), each found under its file's name, `.kqs` before `.kqd`. #/
+    var lib_files : array<string>
+    /# Then the module directory, unless it is empty (`--no-source-modules`). #/
+    var module_dir : string
+    /# Then these directories, in order (`lib_dir`, the standard library last). #/
+    var lib_dirs : array<string>
+    /# The modules imported by every unit before its own imports, in order. #/
+    var implicit_libs : array<string>
+    /# Those of them whose symbols are also flattened into the root table. #/
+    var implicit_root_libs : array<string>
+    /#
+    Those of the root ones whose names the unit's own declarations mask: a name the unit
+    declares at its top level is not flattened from them, so the declaration takes it
+    instead of being an error; and a name one of them flattens replaces the one an earlier of them
+    did. koloq-repl gives its previous entries here,
+    oldest first -- a library after those whose types it names --, so the newest
+    declaration wins: `var x = 2` after `var x = 1`. Empty for every other unit, whose rule does
+    not change.
+    #/
+    var masked_root_libs : array<string>
+    /#
+    The module being built and the directory of its object files, empty
+    outside a module build: a module of it is imported from its object file
+    (`building_module`, `building_object_dir`).
+    #/
+    var building_module : string
+    var building_object_dir : string
+    /#
+    Whether a module of the build may be imported from its metadata file
+    (`<object>.nxm`: an object file that carries its metadata only), which a
+    unit compiled side by side with others writes as soon as its metadata is
+    exported, before its code is generated (`kqtc.driver.parallel`).
+    #/
+    var building_metadata_files : bool
+    /#
+    Whether the generic snippets of the libraries are parsed once for the process and shared
+    by its units (`snippet_image`): a process that compiles several units gains by it; one
+    that compiles a single unit parses each snippet once anyway, and keeps it in its own tree
+    (`BuildOptions.share_snippets`).
+    #/
+    var share_snippets : bool
+    /# The compilation policies every import of the unit is judged by; empty: none, nothing is checked. #/
+    var policies : kqtc.policy.PolicySet
+    /# The library files of `module_dir` and `lib_dirs`, listed once by the build; one not built asks the disk. #/
+    var libraries : kqtc.libpath.Index
+
+    fn init() var {
+        self.libraries = kqtc.libpath.Index()
+        self.building_module = ""
+        self.building_object_dir = ""
+        self.building_metadata_files = false
+        self.share_snippets = false
+        self.policies = kqtc.policy.PolicySet()
+        self.lib_files = []
+        self.module_dir = "./modules"
+        self.lib_dirs = ["./lib"]
+        self.implicit_libs = [kqtc.names.root_library(), kqtc.names.extension_library()]
+        self.implicit_root_libs = [kqtc.names.root_library()]
+        self.masked_root_libs = []
+    }
+}
+
+/# Codes of the import diagnostics. #/
+export const LIBRARY_NOT_FOUND : string = "KQC-E301"
+export const SUB_MODULE_NOT_FOUND : string = "KQC-E302"
+export const LIBRARY_UNREADABLE : string = "KQC-E303"
+export const NO_OBJECT_FILE : string = "KQC-E304"
+export const PROGRAM_IMPORTS_OWN_NAME : string = "KQC-E307"
+export const OTHER_MAJOR_VERSION : string = "KQC-E308"
+/# An import alias that cannot be given (spec 12.2 rule 5): a name the file has already, a module imported twice, an implicit module. #/
+export const INVALID_ALIAS : string = "KQC-E315"
+
+/#
+The imports of a compilation unit, done before the
+unit declares its own symbols:
+the implicit imports first, then the unit's
+own. A library is found in the module directory then the library directories;
+the libraries it depends on are imported before it, each once; the module an
+import names becomes visible with every module nested in it, and a root import
+flattens its symbols into the root table. A library that cannot be imported
+ends the imports (a fatal error).
+
+During the build of a module, a module of it (itself, or one of its
+sub-modules) is imported from its object file, built already: the whole
+library does not exist yet (`_try_self_build_import`).
+#/
+export class UnitImporter {
+    var options : ImportOptions
+    /# The modules imported (`_imported_modules`), the library files read (`_imported_libs`), those being read (`_importing`). #/
+    var imported_modules : array<string>
+    var imported_libs : map<string, bool>
+    var importing : map<string, bool>
+    /# The libraries the unit is linked with, in order (`get_module_libs`). #/
+    var libs : array<string>
+    /#
+    The library each file name resolved to on the library path, in the order
+    they were chosen, with its package identity (`_chosen`): its path, then its
+    package name and version, empty without one. And the versions the libraries
+    and objects read were built against (`_built_against`): library file name,
+    package, version, and what was built against it.
+    #/
+    var chosen_names : array<string>
+    var chosen : map<string, array<string>>
+    var built_against : array<array<string>>
+    /# Set once a library could not be imported. #/
+    var failed : bool
+    /# The name of the unit's program (empty for a module), found at the first import: the tree only grows with what is imported. #/
+    var program_name : string
+    var program_name_known : bool
+    /# The metadata of each library read, by its file name (L8). #/
+    var library_metadata : map<string, kqtc.format.metadata.Metadata>
+    /# The file `find` gave for each name, "" for none: the library path does not change during a unit's imports, and each library's dependencies ask again for names already found. #/
+    var found : map<string, string>
+    /# The names the unit declares at its top level, when a root library is masked (`masked_root_libs`). #/
+    var own_names : map<string, string>
+    /# The root names an koloq-repl entry flattened (`masked_root_libs`): a later entry replaces them. #/
+    var repl_flattened : map<string, bool>
+    /# The names each library offers the targets of the policies, read once; the rules already warned about (`KQC-W006`). #/
+    var policy_names : map<string, kqtc.policy.LibraryNames>
+    var policy_warned : map<string, bool>
+
+    fn init(options : ImportOptions) var {
+        self.options = options
+        self.imported_modules = []
+        self.imported_libs = {}
+        self.importing = {}
+        self.libs = []
+        self.chosen_names = []
+        self.chosen = {}
+        self.built_against = []
+        self.failed = false
+        self.program_name = ""
+        self.program_name_known = false
+        self.own_names = {}
+        self.repl_flattened = {}
+        self.library_metadata = {}
+        self.found = {}
+        self.policy_names = {}
+        self.policy_warned = {}
+    }
+
+    /#
+    The APIs the unit used of the libraries it read (L8, `koloq`
+    specification 9.9), once it is defined: per library, its file name, its
+    fingerprint, then its items (`api_items`). A declaration is used when
+    the analysis refers to it, or to one of its members, from the unit. A member
+    used or redefined (a method, a constructor, an operator, a field, an overload of a
+    module's function, a value of an enum) is recorded by its own entry; the class
+    or the enum it belongs to by its shape.
+    #/
+    fn used_apis(s : kqtc.frontend.sema.Sema) -> array<array<string>> {
+        var candidates : array<int32> = []
+        for var k in s.expr_ref.keys() {
+            candidates.append(s.expr_ref[k])
+        }
+        for var k in s.member_ref.keys() {
+            candidates.append(s.member_ref[k])
+        }
+        for var k in s.used_nodes.keys() {
+            candidates.append(k)
+        }
+        for var k in s.type_name_ref.keys() {
+            candidates.append(s.type_name_ref[k])
+        }
+        for var k in s.expr_call.keys() {
+            candidates.append(s.expr_call[k])
+            candidates.append(-2 - s.expr_call[k])
+        }
+        for var k in s.call_fn.keys() {
+            candidates.append(s.call_fn[k])
+        }
+        for var k in s.expr_ctor.keys() {
+            candidates.append(s.expr_ctor[k])
+        }
+        for var k in s.expr_method.keys() {
+            candidates.append(s.expr_method[k])
+        }
+        for var k in s.new_ctor.keys() {
+            candidates.append(s.new_ctor[k])
+        }
+        for var k in s.chosen_operator.keys() {
+            candidates.append(s.chosen_operator[k])
+        }
+        for var k in s.instance_of.keys() {
+            candidates.append(s.instance_of[k])
+        }
+        for var k in s.expr_class.keys() {
+            candidates.append(s.expr_class[k])
+        }
+        candidates.extend(s.types.decls)
+        for var k in s.overridden.keys() {
+            candidates.append(s.overridden[k])
+        }
+        var used : map<string, map<string, bool>> = {}
+        // per library, the members used: record * 2^20 + item + 1 (item -1 but for an enum's value)
+        var members : map<string, map<int64, bool>> = {}
+        var count : int32 = s.tree.count()
+        for var n in candidates {
+            var cur : int32 = n
+            var hops : int32 = 0
+            while cur >= 0 and cur < count and hops < 256 {
+                var as_member : bool = s.import_record.contains(cur)
+                if as_member {
+                    var mlib : string = s.import_record_lib[cur]
+                    if not members.contains(mlib) {
+                        members[mlib] = {}
+                    }
+                    var item : int32 = s.import_item.contains(cur) ? s.import_item[cur] : -1
+                    members[mlib][cast<int64>(s.import_record[cur]) * 1_048_576 + cast<int64>(item + 1)] = true
+                }
+                if as_member and s.import_qname.contains(cur) {
+                    // an overload of a module's function: its entry alone
+                    break
+                }
+                if s.import_qname.contains(cur) {
+                    var lib : string = s.import_lib[cur]
+                    if not used.contains(lib) {
+                        used[lib] = {}
+                    }
+                    used[lib][s.import_qname[cur]] = true
+                    break
+                }
+                cur = s.tree.parents[cur]
+                hops = hops + 1
+            }
+        }
+        var libs : array<string> = used.keys()
+        for var mlib in members.keys() {
+            if not used.contains(mlib) {
+                libs.append(mlib)
+            }
+        }
+        libs.sort()
+        var apis : array<array<string>> = []
+        for var lib in libs {
+            if not self.library_metadata.contains(lib) {
+                continue
+            }
+            var names : array<string> = lib in used ? used[lib].keys() : []
+            var md : kqtc.format.metadata.Metadata = self.library_metadata[lib]
+            var index : kqtc.format.metadata.ApiIndex = kqtc.format.metadata.api_index(md)
+            if lib in members {
+                for var key in members[lib].keys() {
+                    var r : int32 = cast<int32>(key / 1_048_576)
+                    var item : int32 = cast<int32>(key % 1_048_576) - 1
+                    var entry : string = ""
+                    if item >= 0 and index.value_entries.contains(r) and item < index.value_entries[r].len() {
+                        entry = index.value_entries[r][item]
+                    } else if item < 0 and index.entry_of.contains(r) {
+                        entry = index.entry_of[r]
+                    }
+                    if entry.len() > 0 and not names.contains(entry) {
+                        names.append(entry)
+                    }
+                }
+            }
+            names.sort()
+            var items : array<string> = kqtc.format.metadata.api_items(md, index, names)
+            if items.len() == 0 {
+                continue
+            }
+            var entry : array<string> = [lib, kqtc.format.metadata.api_fingerprint(items)]
+            entry.extend(items)
+            apis.append(entry)
+        }
+        return apis
+    }
+
+    /#
+    Import into `s` the implicit modules, then the imports of the unit's tree
+    (the `IMPORT_DECL` children of `root`), skipping those an implicit one
+    already brings (`_inject_implicit_imports`).
+    #/
+    fn run(var s : kqtc.frontend.sema.Sema, root : int32) var {
+        if self.options.masked_root_libs.len() > 0 {
+            kqtc.frontend.modules._file_names(s, s.tree.child(root, kqtc.frontend.ast.Role.BLOCK), self.own_names)
+        }
+        for var lib in self.options.masked_root_libs {
+            // koloq-repl's earlier entries: parts of the session, whose extensions are its own.
+            s.unit_libraries[lib] = true
+        }
+        var i : int32 = 0
+        while i < self.options.implicit_libs.len() and not self.failed {
+            var name : string = self.options.implicit_libs[i]
+            if not self.options.masked_root_libs.contains(name) {
+                self.import_module(s, name, -1, true, self.options.implicit_root_libs.contains(name))
+            }
+            i = i + 1
+        }
+        var imports : array<int32> = s.tree.children(root, kqtc.frontend.ast.Role.IMPORTS)
+        i = 0
+        while i < imports.len() and not self.failed {
+            var name : string = s.name_of(imports[i])
+            if not self.options.implicit_libs.contains(name) {
+                self.import_module(s, name, imports[i], false, false)
+            }
+            i = i + 1
+        }
+        // koloq-repl's earlier entries after the modules the entry imports: their metadata names
+        // instances of those modules' generics (`collections.Set<int32>`), made once they are read.
+        i = 0
+        while i < self.options.implicit_libs.len() and not self.failed {
+            var name : string = self.options.implicit_libs[i]
+            if self.options.masked_root_libs.contains(name) {
+                self.import_module(s, name, -1, true, self.options.implicit_root_libs.contains(name))
+            }
+            i = i + 1
+        }
+        if not self.failed {
+            self.give_aliases(s, root, imports)
+        }
+        if not self.failed {
+            self.check_requires(s, s.tree.child(root, kqtc.frontend.ast.Role.BLOCK), "")
+        }
+    }
+
+    /#
+    The aliases of the imports `imports` (`import log as std_log`, spec 12.2 rule 5): each a name of the
+    root table for its module -- the submodule for a dotted path. An alias is a new name of
+    the file: not one of another import, of a declaration of the top level, of the program
+    or of the module itself; a module given an alias is imported once in the file; the
+    implicit modules take none. The module keeps its own name in the table (the types its
+    metadata names are found by it); written in the source, that name is an error
+    (`Sema.module_alias`, `resolve_name`).
+    #/
+    fn give_aliases(var s : kqtc.frontend.sema.Sema, root : int32, imports : array<int32>) var {
+        var taken : map<string, string> = {}
+        kqtc.frontend.modules._file_names(s, s.tree.child(root, kqtc.frontend.ast.Role.BLOCK), taken)
+        if self.program_name.len() > 0 {
+            taken[self.program_name] = "the program"
+        }
+        var plain : map<string, bool> = {}
+        var aliased : map<string, bool> = {}
+        for var imp in imports {
+            var alias_node : int32 = s.tree.child(imp, kqtc.frontend.ast.Role.ALIAS)
+            var name : string = s.name_of(imp)
+            if alias_node < 0 {
+                plain[name] = true
+                taken[name.split(".")[0]] = "an import"
+                continue
+            }
+            if name in aliased {
+                self.fail(s, alias_node, kqtc.frontend.modules.INVALID_ALIAS, "The module '" + name + "' is imported twice in this file: give it one name")
+                return
+            }
+            aliased[name] = true
+        }
+        for var imp in imports {
+            var alias_node : int32 = s.tree.child(imp, kqtc.frontend.ast.Role.ALIAS)
+            if alias_node < 0 {
+                continue
+            }
+            var name : string = s.name_of(imp)
+            var alias : string = kqtc.frontend.modules._alias_text(s, alias_node)
+            if self.options.implicit_libs.contains(name) {
+                self.fail(s, alias_node, kqtc.frontend.modules.INVALID_ALIAS, "'" + name + "' is imported implicitly, its symbols named without a prefix: it takes no alias")
+                return
+            }
+            if name in plain {
+                self.fail(s, alias_node, kqtc.frontend.modules.INVALID_ALIAS, "The module '" + name + "' is imported twice in this file: give it one name")
+                return
+            }
+            if alias in taken {
+                self.fail(s, alias_node, kqtc.frontend.modules.INVALID_ALIAS, "'" + alias + "' already names " + taken[alias] + " in this file: give the module another name")
+                return
+            }
+            var m : int32 = kqtc.frontend.modules._module_path(s, name)
+            if m < 0 {
+                return
+            }
+            taken[alias] = "an import"
+            _ = s.symbols.put(s.root_table, alias, kqtc.frontend.symbols.SYM_NODE, m)
+            s.module_alias[m] = alias
+        }
+    }
+
+    /# A library `#require` names must exist, as one an `import` names does: but the module `own` itself. #/
+    fn check_requires(var s : kqtc.frontend.sema.Sema, block : int32, own : string) var {
+        if block < 0 {
+            return
+        }
+        for var d in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+            if s.tree.kinds[d] == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+                self.check_requires(s, s.tree.child(d, kqtc.frontend.ast.Role.BLOCK), s.name_of(d))
+            } else if s.tree.kinds[d] == kqtc.frontend.ast.NodeKind.DIRECTIVE_DECL and s.tree.extra_text(d, kqtc.frontend.ast.Attr.KEY) == "require" {
+                var library : string = kqtc.frontend.sema.directive_text(s, d, "library")
+                var name : string = library
+                if name.ends_with(kqtc.names.library_ext()) or name.ends_with(kqtc.names.dynamic_ext()) {
+                    name = name.substring(0, name.len() - 4)
+                }
+                // A nested module is in the library of its root (`encoding.kqs` for `encoding.binary`).
+                while name.find(".") >= 0 and self.find(name).len() == 0 {
+                    var dot : int32 = name.len() - 1
+                    while name.char_at(dot) != '.' {
+                        dot = dot - 1
+                    }
+                    name = name.substring(0, dot)
+                }
+                if name != own and self.find(name).len() == 0 {
+                    self.fail(s, d, kqtc.frontend.modules.LIBRARY_NOT_FOUND, "Unable to find the library '" + library + "' this annotation requires: not on the library path")
+                    return
+                }
+            }
+        }
+    }
+
+    /# Report an import error at the import `n` (-1: an implicit one, at 0:0) and end the imports. #/
+    fn fail(var s : kqtc.frontend.sema.Sema, n : int32, code : string, message : string) var {
+        if n >= 0 {
+            s.error(n, code, message)
+        } else {
+            s.error_at(0, 0, code, message)
+        }
+        self.failed = true
+    }
+
+    /#
+    One import: `name` may be dotted,
+    its library being the one of its first segment.
+    #/
+    fn import_module(var s : kqtc.frontend.sema.Sema, name : string, n : int32, implicit : bool, root_import : bool) var {
+        // A program shares one namespace with what it imports: it can't be named as a module it imports.
+        if not self.program_name_known {
+            self.program_name = kqtc.frontend.modules._program_name(s)
+            self.program_name_known = true
+        }
+        var program_name : string = self.program_name
+        if program_name.len() > 0 and name.split(".")[0] == program_name {
+            self.fail(s, n, kqtc.frontend.modules.PROGRAM_IMPORTS_OWN_NAME, "program '" + program_name + "' imports the module '" + name + "': a program can't share its name with a module it imports — rename the program")
+            return
+        }
+        if self.imported_modules.contains(name) {
+            self.mark_visible(s, kqtc.frontend.modules._module_path(s, name))
+            if root_import {
+                self.flatten(s, name)
+            }
+            return
+        }
+        if self.self_build(s, name, n, root_import) {
+            return
+        }
+        var parts : array<string> = name.split(".")
+        if parts.len() > 1 {
+            _ = self.import_library(s, parts[0], n, implicit)
+            if self.failed {
+                return
+            }
+            var current : int32 = kqtc.frontend.modules._module_path(s, name)
+            if current < 0 {
+                self.fail(s, n, kqtc.frontend.modules.SUB_MODULE_NOT_FOUND, "Sub-module '" + name + "' not found in module '" + parts[0] + "'")
+                return
+            }
+            if s.tree.kinds[current] != kqtc.frontend.ast.NodeKind.MODULE_DECL {
+                // `import m.T` names a type or a function of `m`, not a module: an import takes a
+                // module, whose symbols are then named through it
+                val owner : string = name.substring(0, name.len() - parts[parts.len() - 1].len() - 1)
+                self.fail(s, n, kqtc.frontend.modules.SUB_MODULE_NOT_FOUND, "'" + name + "' is not a module but a symbol of module '" + owner + "': import '" + owner + "' and name it '" + name + "'")
+                return
+            }
+            self.mark_visible(s, current)
+            self.imported_modules.append(name)
+            self.judge(s, name, n, implicit)
+            if root_import {
+                self.flatten(s, name)
+            }
+            return
+        }
+        var path : string = self.import_library(s, name, n, implicit)
+        if self.failed {
+            return
+        }
+        self.mark_visible(s, s.node_named(s.root_table, name, false))
+        self.imported_modules.append(name)
+        self.judge(s, name, n, implicit)
+        if root_import and path.len() > 0 {
+            self.flatten(s, name)
+        }
+    }
+
+    /#
+    Judge the import of the module `name` at `n` by the policies (`KQC-E376` for each that
+    refuses it); nothing without a policy, nor for an implicit import.
+    #/
+    fn judge(var s : kqtc.frontend.sema.Sema, name : string, n : int32, implicit : bool) var {
+        if self.options.policies.is_empty() or implicit {
+            return
+        }
+        var user : string = self.program_name
+        if user.len() == 0 {
+            user = self.options.building_module
+        }
+        var deps : map<string, array<string>> = self.library_imports()
+        // On the name imported, not on the keyword.
+        var at : int32 = n
+        if n >= 0 and s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.IMPORT_DECL and s.tree.child(n, kqtc.frontend.ast.Role.NAME) >= 0 {
+            at = s.tree.child(n, kqtc.frontend.ast.Role.NAME)
+        }
+        for var p in self.options.policies.policies {
+            var r : kqtc.policy.Refusal = kqtc.policy.judge_module(p, name, user, deps, self.options.implicit_libs)
+            if r.policy.len() > 0 {
+                kqtc.frontend.sema.report_refusal(s, at, r)
+            }
+        }
+        self.warn_unnamed_targets(s, name, at)
+    }
+
+    /#
+    Warn about the targets of the policies' rules on the library of the module `name`, read
+    for its import, that name nothing in it (`KQC-W006`, at the import `at`): a misspelt
+    `log.FileSnk` refuses nothing. Once a rule; a library no rule names is not read.
+    #/
+    fn warn_unnamed_targets(var s : kqtc.frontend.sema.Sema, name : string, at : int32) var {
+        var library : string = name.split(".")[0]
+        for var p in self.options.policies.policies {
+            for var rule in p.rules {
+                var key : string = p.file + ":" + rule.line.to_string()
+                if rule.target.split(".")[0] != library or key in self.policy_warned {
+                    continue
+                }
+                if not self.policy_names.contains(library) {
+                    var file : string = library + kqtc.names.library_ext()
+                    if not self.library_metadata.contains(file) {
+                        file = library + kqtc.names.dynamic_ext()
+                    }
+                    if not self.library_metadata.contains(file) {
+                        return
+                    }
+                    self.policy_names[library] = kqtc.policy.LibraryNames(library, self.library_metadata[file])
+                }
+                self.policy_warned[key] = true
+                var why : string = self.policy_names[library].fault(rule.target)
+                if why.len() > 0 {
+                    s.warn(at, kqtc.policy.NAMES_NOTHING, "the target `" + rule.target + "` of the policy `" + p.name + "` (" + key + ") " + why)
+                }
+            }
+        }
+    }
+
+    /# The libraries each library read imports, by name (`zcache` -> `[fs]`): what a policy deduces from. #/
+    fn library_imports() -> map<string, array<string>> {
+        var out : map<string, array<string>> = {}
+        for var file in self.library_metadata.keys() {
+            var md : kqtc.format.metadata.Metadata = self.library_metadata[file]
+            var names : array<string> = []
+            for var r in md.roots {
+                if md.rec_tags[r] != kqtc.format.metadata.TAG_IMPORT or not (md.rec_names[r].ends_with(kqtc.names.library_ext()) or md.rec_names[r].ends_with(kqtc.names.dynamic_ext())) {
+                    continue
+                }
+                var base : string = kqtc.frontend.modules._basename(md.rec_names[r])
+                if base != "base.kqs" {
+                    names.append(base.substring(0, base.len() - 4))
+                }
+            }
+            out[file.substring(0, file.len() - 4)] = names
+        }
+        return out
+    }
+
+    /#
+    An import of the module being built or of one of its sub-modules
+    (`_try_self_build_import`): read from its object file -- none is a fatal
+    error, never an installed copy of the library. False when `name` is not
+    part of the module being built.
+    #/
+    fn self_build(var s : kqtc.frontend.sema.Sema, name : string, n : int32, root_import : bool) var -> bool {
+        var building : string = self.options.building_module
+        if building.len() == 0 or self.options.building_object_dir.len() == 0 {
+            return false
+        }
+        if name != building and not name.starts_with(building + ".") {
+            return false
+        }
+        if not self.object_import(s, name) {
+            self.fail(s, n, kqtc.frontend.modules.NO_OBJECT_FILE, "Module '" + name + "' of '" + building + "' has no object file (it failed to compile, or is not built yet)")
+            return true
+        }
+        self.mark_visible(s, kqtc.frontend.modules._module_path(s, name))
+        if root_import {
+            self.flatten(s, name)
+        }
+        return true
+    }
+
+    /#
+    Read the object file of the module `name` of the module being built
+    (`_self_build_import_nxo`), once: first the libraries it depends on, then
+    the other modules of the build its declarations name in a type. False when
+    it has no object file.
+    #/
+    fn object_import(var s : kqtc.frontend.sema.Sema, name : string) var -> bool {
+        if self.imported_modules.contains(name) {
+            return true
+        }
+        var base : string = name.replace(".", "_")
+        var path : string = ""
+        // The metadata file first: the object of a unit compiled side by side comes later.
+        var candidates : array<string> = []
+        if self.options.building_metadata_files {
+            candidates = [base + ".nxm", "_" + base + ".nxm"]
+        }
+        candidates.append(base + kqtc.names.object_ext())
+        candidates.append("_" + base + kqtc.names.object_ext())
+        for var candidate in candidates {
+            var file : string = kqtc.frontend.modules._join(self.options.building_object_dir, candidate)
+            if fs.is_file(file) {
+                path = file
+                break
+            }
+        }
+        if path.len() == 0 {
+            return false
+        }
+        self.imported_modules.append(name)
+        var md : kqtc.format.metadata.Metadata = kqtc.frontend.modules.section_of(path)
+        if md.block_count() == 0 {
+            return true
+        }
+        // Named by its object in a message, whichever of the two files was read.
+        var shown : string = path
+        if shown.ends_with(".nxm") {
+            shown = shown.substring(0, shown.len() - 4) + kqtc.names.object_ext()
+        }
+        self.require(s, md, shown, -1)
+        if self.failed {
+            return true
+        }
+        // `import_submodule_nxo`: the .kqs dependencies (by module name), then
+        // the sibling modules named in a type, then the object's own metadata.
+        for var r in md.roots {
+            if md.rec_tags[r] != kqtc.format.metadata.TAG_IMPORT or not md.rec_names[r].ends_with(kqtc.names.library_ext()) {
+                continue
+            }
+            var dep_base : string = kqtc.frontend.modules._basename(md.rec_names[r])
+            if dep_base == "base.kqs" {
+                continue
+            }
+            var dep : string = dep_base.substring(0, dep_base.len() - 4)
+            if dep in self.importing {
+                continue
+            }
+            self.importing[dep] = true
+            var ignored : array<string> = []
+            _ = self.read_library(s, dep, -1, false, ignored)
+            _ = self.importing.remove(dep)
+            if self.failed {
+                return true
+            }
+        }
+        var prefix : string = ""
+        var dot : int32 = kqtc.frontend.modules._last_dot(name)
+        if dot >= 0 {
+            prefix = name.substring(0, dot)
+        }
+        for var ref in kqtc.frontend.modules._type_module_refs(md) {
+            var candidates : array<string> = [ref]
+            if prefix.len() > 0 and not ref.contains(".") {
+                candidates.append(prefix + "." + ref)
+            }
+            for var candidate in candidates {
+                var building : string = self.options.building_module
+                if candidate == building or candidate.starts_with(building + ".") {
+                    _ = self.object_import(s, candidate)
+                    break
+                }
+            }
+        }
+        var importer : kqtc.frontend.modules.Importer = kqtc.frontend.modules.Importer(md, false)
+        importer.share_snippets = self.options.share_snippets
+        importer.run(s)
+        var deps : array<string> = importer.nxl_libs
+        deps.extend(importer.nxd_libs)
+        for var dep in deps {
+            if not self.libs.contains(dep) {
+                self.libs.append(dep)
+            }
+        }
+        return true
+    }
+
+    /# Record the library `md`, at `path`, chosen for the file name `lib_name`; check what was built against it (`_choose`). #/
+    fn choose(var s : kqtc.frontend.sema.Sema, lib_name : string, path : string, md : kqtc.format.metadata.Metadata, n : int32) var {
+        var entry : array<string> = [path, "", ""]
+        for var r in md.roots {
+            if md.rec_tags[r] == kqtc.format.metadata.TAG_PACKAGE {
+                entry = [path, md.rec_names[r], md.rec_texts[r]]
+                break
+            }
+        }
+        if not self.chosen.contains(lib_name) {
+            self.chosen_names.append(lib_name)
+        }
+        self.chosen[lib_name] = entry
+        for var against in self.built_against {
+            if against[0] == lib_name {
+                self.check_major(s, against, n)
+            }
+        }
+    }
+
+    /# Record the versions the library or object `md`, at `dependent`, was built against; check them against the libraries chosen (`_require`). #/
+    fn require(var s : kqtc.frontend.sema.Sema, md : kqtc.format.metadata.Metadata, dependent : string, n : int32) var {
+        for var r in md.roots {
+            if md.rec_tags[r] != kqtc.format.metadata.TAG_DEPENDENCY {
+                continue
+            }
+            var against : array<string> = [md.rec_names[r], md.rec_texts[r], md.rec_keys[r], dependent]
+            self.built_against.append(against)
+            self.check_major(s, against, n)
+        }
+    }
+
+    /#
+    `against` was built against a package of a version: the library chosen for
+    its file name, the same package, must have the same major (`_check_major`,
+    an error KQC-E308 otherwise).
+    #/
+    fn check_major(var s : kqtc.frontend.sema.Sema, against : array<string>, n : int32) var {
+        if self.failed or not self.chosen.contains(against[0]) {
+            return
+        }
+        var found : array<string> = self.chosen[against[0]]
+        if found[1] == "" or found[1] != against[1] {
+            return
+        }
+        var built : int64 = kqtc.frontend.modules.semver_major(against[2])
+        var have : int64 = kqtc.frontend.modules.semver_major(found[2])
+        if built < 0 or have < 0 or built == have {
+            return
+        }
+        var name : string = against[1]
+        self.fail(s, n, kqtc.frontend.modules.OTHER_MAJOR_VERSION, kqtc.frontend.modules._basename(against[3]) + " was built against " + name + " " + against[2] + ", " + name + " " + found[2] + " found first on the library path (" + found[0] + "): another major version")
+    }
+
+    /# The `{library, name, version}` of each library chosen that carries a package identity (`get_dependency_versions`). #/
+    fn dependency_versions() -> array<array<string>> {
+        var out : array<array<string>> = []
+        for var lib in self.chosen_names {
+            var entry : array<string> = self.chosen[lib]
+            if entry[1] != "" {
+                out.append([lib, entry[1], entry[2]])
+            }
+        }
+        return out
+    }
+
+    /# Import the library `name` once (`_import_library`); its path, empty when already imported. #/
+    fn import_library(var s : kqtc.frontend.sema.Sema, name : string, n : int32, implicit : bool) var -> string {
+        if self.imported_modules.contains(name) {
+            return ""
+        }
+        var deps : array<string> = []
+        var path : string = self.read_library(s, name, n, implicit, deps)
+        if path.len() > 0 {
+            self.libs.append(path)
+        }
+        for var dep in deps {
+            if not self.libs.contains(dep) {
+                self.libs.append(dep)
+            }
+        }
+        self.imported_modules.append(name)
+        return path
+    }
+
+    /#
+    Read the library of the module `name` into `s`:
+    found in the search directories, read once, its own `.kqs` dependencies first.
+    Returns its path (empty when it cannot be found) and adds the libraries it
+    is linked with to `deps`.
+    #/
+    fn read_library(var s : kqtc.frontend.sema.Sema, name : string, n : int32, implicit : bool, var deps : array<string>) var -> string {
+        var path : string = self.find(name)
+        if path.len() == 0 {
+            if implicit {
+                self.fail(s, n, kqtc.frontend.modules.LIBRARY_NOT_FOUND, "Unable to import implicit module '" + name + "': its library is not on the library path")
+            } else {
+                self.fail(s, n, kqtc.frontend.modules.LIBRARY_NOT_FOUND, "Unable to import module '" + name + "': no library '" + name + ".kqs' or '" + name + ".kqd' on the library path")
+            }
+            return ""
+        }
+        if path in self.imported_libs {
+            return path
+        }
+        var md : kqtc.format.metadata.Metadata = kqtc.format.metadata.Metadata()
+        try {
+            var section : array<uint8> = kqtc.format.artifact.metadata_section(io.file.read_bytes(path))
+            if section.len() < 2 {
+                // A library assembled from NXA only: nothing to import.
+                return path
+            }
+            md = clone kqtc.frontend.modules.library_section(path, section)
+        } catch (e : Exception) {
+            self.fail(s, n, kqtc.frontend.modules.LIBRARY_UNREADABLE, "Unable to import module '" + name + "': " + e.what())
+            return ""
+        }
+        self.imported_libs[path] = true
+        self.choose(s, kqtc.frontend.modules._basename(path), path, md, n)
+        self.require(s, md, path, n)
+        if self.failed {
+            return ""
+        }
+        // The libraries it depends on, by module name, before it (`_preimport_dependencies`): static
+        // or dynamic, their declarations are what its own name.
+        for var r in md.roots {
+            if md.rec_tags[r] != kqtc.format.metadata.TAG_IMPORT or not (md.rec_names[r].ends_with(kqtc.names.library_ext()) or md.rec_names[r].ends_with(kqtc.names.dynamic_ext())) {
+                continue
+            }
+            var base : string = kqtc.frontend.modules._basename(md.rec_names[r])
+            if base == "base.kqs" {
+                continue
+            }
+            var dep : string = base.substring(0, base.len() - 4)
+            if dep in self.importing {
+                continue
+            }
+            // Already imported, with its own dependencies: nothing to ask again. A library's
+            // dependencies name those of the libraries before it, again and again in nxrepl.
+            if dep in self.found and self.found[dep] in self.imported_libs {
+                continue
+            }
+            self.importing[dep] = true
+            var ignored : array<string> = []
+            _ = self.read_library(s, dep, n, false, ignored)
+            _ = self.importing.remove(dep)
+            if self.failed {
+                return ""
+            }
+        }
+        var importer : kqtc.frontend.modules.Importer = kqtc.frontend.modules.Importer(md, path.ends_with(kqtc.names.dynamic_ext()))
+        importer.library = kqtc.frontend.modules._basename(path)
+        importer.share_snippets = self.options.share_snippets
+        self.library_metadata[importer.library] = md
+        importer.run(s)
+        deps.extend(importer.nxl_libs)
+        deps.extend(importer.nxd_libs)
+        return path
+    }
+
+    /# The file of the library `name`, empty when none; asked of the library path once per name. #/
+    fn find(name : string) var -> string {
+        if name in self.found {
+            return self.found[name]
+        }
+        var path : string = self._find(name)
+        self.found[name] = path
+        return path
+    }
+
+    fn _find(name : string) -> string {
+        for var ext in [kqtc.names.library_ext(), kqtc.names.dynamic_ext()] {
+            for var file in self.options.lib_files {
+                if kqtc.frontend.modules._basename(file.replace("\\", "/")) == name + ext {
+                    return file
+                }
+            }
+        }
+        var dirs : array<string> = []
+        if self.options.module_dir.len() > 0 {
+            dirs.append(self.options.module_dir)
+        }
+        dirs.extend(self.options.lib_dirs)
+        for var ext in [kqtc.names.library_ext(), kqtc.names.dynamic_ext()] {
+            for var dir in dirs {
+                if kqtc.libpath.has_file(self.options.libraries, dir, name + ext) {
+                    return kqtc.frontend.modules._join(dir, name + ext)
+                }
+            }
+        }
+        return ""
+    }
+
+    /# Make the module `m` and every module nested in it visible (`_mark_module_visible`). #/
+    fn mark_visible(var s : kqtc.frontend.sema.Sema, m : int32) {
+        if m < 0 or s.tree.kinds[m] != kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            return
+        }
+        s.tree.set_flag(m, kqtc.frontend.ast.Attr.VISIBLE, true)
+        if not s.owned_table.contains(m) {
+            return
+        }
+        for var e in s.symbols.entries(s.owned_table[m]) {
+            if s.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_NODE {
+                var sub : int32 = s.symbols.e_ref[e]
+                if sub != m and s.tree.kinds[sub] == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+                    self.mark_visible(s, sub)
+                }
+            }
+        }
+    }
+
+    /# Copy the symbols of the module `name` into the root table, keeping the names it has (`flatten_module`). #/
+    fn flatten(var s : kqtc.frontend.sema.Sema, name : string) var {
+        var masked : bool = self.options.masked_root_libs.contains(name)
+        var e : int32 = s.symbols.own_entry(s.root_table, name)
+        if e < 0 or s.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_NODE {
+            return
+        }
+        var m : int32 = s.symbols.e_ref[e]
+        if not s.owned_table.contains(m) {
+            return
+        }
+        for var entry in s.symbols.entries(s.owned_table[m]) {
+            var symbol : string = s.symbols.e_name[entry]
+            if masked and symbol in self.own_names {
+                continue                      // the unit declares it: its declaration takes the name
+            }
+            // The first flattened name wins, but an koloq-repl entry, flattened oldest first (a
+            // library after those its types name), replaces a name an earlier entry
+            // put: the newest declaration is the one the unit sees.
+            if s.symbols.own_entry(s.root_table, symbol) < 0 or (masked and symbol in self.repl_flattened) {
+                _ = s.symbols.put(s.root_table, symbol, s.symbols.e_kind[entry], s.symbols.e_ref[entry])
+                if masked {
+                    self.repl_flattened[symbol] = true
+                }
+            }
+        }
+    }
+}
+
+/# The module node of a dotted module name, from the root table, or -1. #/
+fn _module_path(s : kqtc.frontend.sema.Sema, name : string) -> int32 {
+    var parts : array<string> = name.split(".")
+    var m : int32 = s.node_named(s.root_table, parts[0], false)
+    var i : int32 = 1
+    while i < parts.len() {
+        if m < 0 or not s.owned_table.contains(m) {
+            return -1
+        }
+        m = s.node_named(s.owned_table[m], parts[i], false)
+        i = i + 1
+    }
+    return m
+}
+
+/# `dir` joined with `file` by a `/` (none added after a trailing one; `file` alone for an empty `dir`). #/
+fn _join(dir : string, file : string) -> string {
+    if dir.len() == 0 or dir.ends_with("/") {
+        return dir + file
+    }
+    return dir + "/" + file
+}
+
+/# The last component of a path. #/
+fn _basename(path : string) -> string {
+    var i : int32 = path.len() - 1
+    while i >= 0 and path.char_at(i) != '/' {
+        i = i - 1
+    }
+    return path.substring(i + 1, path.len())
+}
+
+/#
+The modules a metadata section names in a type of another module (its external
+references), sorted (`extract_dependencies`' module type references).
+#/
+fn _type_module_refs(md : kqtc.format.metadata.Metadata) -> array<string> {
+    var seen : map<string, bool> = {}
+    var out : array<string> = []
+    var i : int32 = 0
+    while i < md.type_codes.len() {
+        if (md.type_codes[i] == kqtc.format.metadata.EXTERNAL_TYPE_REF or md.type_codes[i] == kqtc.format.metadata.INSTANCE_TYPE_REF) and md.type_modules[i].len() > 0 and not seen.contains(md.type_modules[i]) {
+            seen[md.type_modules[i]] = true
+            out.append(md.type_modules[i])
+        }
+        i = i + 1
+    }
+    // Sorted by code unit (the `>` of strings), an insertion sort.
+    var a : int32 = 1
+    while a < out.len() {
+        var v : string = out[a]
+        var b : int32 = a - 1
+        while b >= 0 and out[b] > v {
+            out[b + 1] = out[b]
+            b = b - 1
+        }
+        out[b + 1] = v
+        a = a + 1
+    }
+    return out
+}
+
+/# The name of the program the unit is, empty for a module. #/
+fn _program_name(s : kqtc.frontend.sema.Sema) -> string {
+    var n : int32 = 0
+    while n < s.tree.count() {
+        if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.PROGRAM_DECL and s.tree.parents[n] >= 0 {
+            return s.name_of(n)
+        }
+        n = n + 1
+    }
+    return ""
+}
+
+/#
+The major of the version `text` when it is a SemVer version
+(`MAJOR.MINOR.PATCH[-prerelease][+build]`, as `koloq.pkg.semver.SemVer.parse`
+reads it); -1 when it is not one.
+#/
+export fn semver_major(text : string) -> int64 {
+    var v : string = text.trim()
+    var build : string = ""
+    var plus : int32 = v.find("+")
+    if plus >= 0 {
+        build = v.substring(plus + 1, v.len())
+        v = v.substring(0, plus)
+        if not kqtc.frontend.modules._ids_ok(build, false) {
+            return -1
+        }
+    }
+    var dash : int32 = v.find("-")
+    if dash >= 0 {
+        if not kqtc.frontend.modules._ids_ok(v.substring(dash + 1, v.len()), true) {
+            return -1
+        }
+        v = v.substring(0, dash)
+    }
+    var core : array<string> = v.split(".")
+    if core.len() != 3 {
+        return -1
+    }
+    for var part in core {
+        if not kqtc.frontend.modules._numeric_id(part) {
+            return -1
+        }
+    }
+    return cast<int64>(core[0])
+}
+
+/# `0`, or digits not starting with `0`. #/
+fn _numeric_id(part : string) -> bool {
+    if part.len() == 0 {
+        return false
+    }
+    for var c in part.chars() {
+        if c < '0' or c > '9' {
+            return false
+        }
+    }
+    return part == "0" or part.char_at(0) != '0'
+}
+
+/# Dot-separated identifiers of `[0-9A-Za-z-]`; for a prerelease, a numeric one has no leading zero. #/
+fn _ids_ok(text : string, prerelease : bool) -> bool {
+    for var id in text.split(".") {
+        if id.len() == 0 {
+            return false
+        }
+        var digits : bool = true
+        for var c in id.chars() {
+            var digit : bool = c >= '0' and c <= '9'
+            if not digit and not (c >= 'a' and c <= 'z') and not (c >= 'A' and c <= 'Z') and c != '-' {
+                return false
+            }
+            if not digit {
+                digits = false
+            }
+        }
+        if prerelease and digits and not kqtc.frontend.modules._numeric_id(id) {
+            return false
+        }
+    }
+    return true
+}
+
+/#
+The names the block `block` of the file declares at its top level, into `taken` with what
+they name: its declarations, and the modules the file is in (`module foo.log` names `foo`
+and `log`) with theirs -- what an import alias may not be (spec 12.2 rule 5).
+#/
+fn _file_names(s : kqtc.frontend.sema.Sema, block : int32, var taken : map<string, string>) {
+    if block < 0 {
+        return
+    }
+    for var d in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        var k : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[d]
+        if k == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            taken[s.name_of(d)] = "the module itself"
+            kqtc.frontend.modules._file_names(s, s.tree.child(d, kqtc.frontend.ast.Role.BLOCK), taken)
+        } else if k != kqtc.frontend.ast.NodeKind.DIRECTIVE_DECL {
+            var name : string = s.name_of(d)
+            if name.len() > 0 and not taken.contains(name) {
+                taken[name] = "a declaration"
+            }
+        }
+    }
+}
+
+/# The name the identifier node `alias` of an import writes (`import log as std_log`): its one part. #/
+fn _alias_text(s : kqtc.frontend.sema.Sema, alias : int32) -> string {
+    var parts : array<int32> = s.tree.children(alias, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 {
+        return ""
+    }
+    return s.tree.texts[parts[0]]
+}

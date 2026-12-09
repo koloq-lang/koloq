@@ -1,0 +1,393 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `lock`, `update`, `fetch`, and `--locked`'s check of the lockfile.
+
+import io
+import fs
+import encoding.json
+import kqtc.argparse
+import kqtc.pkg.errors
+import kqtc.pkg.globals
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.resolve
+import kqtc.pkg.util
+
+// — lock / update / fetch —
+
+/# The entry of `lock` named `name`, as its index; -1 if none. #/
+fn lock_entry_index(lock : kqtc.pkg.lock.Lockfile, name : string) -> int32 {
+    var entries : array<kqtc.pkg.lock.LockEntry> = lock.packages()
+    var i : int32 = 0
+    while i < entries.len() {
+        if entries[i].name() == name {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# Two lock entries record the same thing. #/
+fn same_lock_entry(a : kqtc.pkg.lock.LockEntry, b : kqtc.pkg.lock.LockEntry) -> bool {
+    return a.version().to_string() == b.version().to_string() and a.source() == b.source() and a.resolved() == b.resolved() and a.checksum() == b.checksum() and a.dependencies().join("\n") == b.dependencies().join("\n")
+}
+
+/#
+What `after` adds (`name version`) and changes (`name`) relative to `before`, each sorted
+by name; with the two swapped, the added are the removed.
+#/
+fn lock_differences(before : kqtc.pkg.lock.Lockfile, after : kqtc.pkg.lock.Lockfile, var added : array<string>, var changed : array<string>) {
+    var a : array<string> = []
+    var c : array<string> = []
+    for var e in after.packages() {
+        var k : int32 = lock_entry_index(before, e.name())
+        if k < 0 {
+            a.append(e.name() + " " + e.version().to_string())
+        } else if not same_lock_entry(before.packages()[k], e) {
+            c.append(e.name())
+        }
+    }
+    for var x in kqtc.pkg.util.sorted_strings(a) {
+        added.append(x)
+    }
+    for var x in kqtc.pkg.util.sorted_strings(c) {
+        changed.append(x)
+    }
+    // The global libraries (spec 4.1), after the packages: `global <name>`.
+    var ga : array<string> = []
+    var gc : array<string> = []
+    for var g in after.globals() {
+        var same : bool = false
+        var present : bool = false
+        for var h in before.globals() {
+            if h.name() == g.name() {
+                present = true
+                same = h.location() == g.location() and h.checksum() == g.checksum() and h.used_by().join("\n") == g.used_by().join("\n")
+            }
+        }
+        if not present {
+            ga.append("global " + g.name())
+        } else if not same {
+            gc.append("global " + g.name())
+        }
+    }
+    // The tools (spec 4.1 rule 3), before the global libraries: their graphs' packages
+    // (`json 1.1.0 (tool nxgen)`, by tool then name), then the tools (`tool nxgen 1.2.0`).
+    var nul : string = "\0"
+    var pa : array<string> = []
+    var pc : array<string> = []
+    for var e in after.all_packages() {
+        if e.tool().len() == 0 {
+            continue
+        }
+        var present : bool = false
+        var same : bool = false
+        for var f in before.all_packages() {
+            if f.tool() == e.tool() and f.name() == e.name() {
+                present = true
+                same = same_lock_entry(f, e)
+            }
+        }
+        if not present {
+            pa.append(e.tool() + nul + e.name() + nul + e.name() + " " + e.version().to_string() + " (tool " + e.tool() + ")")
+        } else if not same {
+            pc.append(e.tool() + nul + e.name() + nul + e.name() + " (tool " + e.tool() + ")")
+        }
+    }
+    for var x in kqtc.pkg.util.sorted_strings(pa) {
+        added.append(x.substring(x.find(nul, x.find(nul) + 1) + 1, x.len()))
+    }
+    for var x in kqtc.pkg.util.sorted_strings(pc) {
+        changed.append(x.substring(x.find(nul, x.find(nul) + 1) + 1, x.len()))
+    }
+    var ta : array<string> = []
+    var tc : array<string> = []
+    for var t in after.tools() {
+        var present : bool = false
+        var same : bool = false
+        for var u in before.tools() {
+            if u.name() == t.name() {
+                present = true
+                same = same_lock_entry(u.entry(), t.entry()) and u.used_by().join("\n") == t.used_by().join("\n")
+            }
+        }
+        if not present {
+            ta.append("tool " + t.name() + " " + t.entry().version().to_string())
+        } else if not same {
+            tc.append("tool " + t.name())
+        }
+    }
+    added.extend(ta)
+    changed.extend(tc)
+    added.extend(ga)
+    changed.extend(gc)
+}
+
+/# Strings as a JSON array. #/
+fn json_strings(items : array<string>) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = encoding.json.json_array()
+    for var x in items {
+        out.push(encoding.json.json_string(x))
+    }
+    return out
+}
+
+/#
+The lock as it is before a command rewrites it: empty when there is none, or one of an
+older koloq (which the command re-resolves anyway).
+#/
+fn lock_before(root : string) -> kqtc.pkg.lock.Lockfile {
+    var out : kqtc.pkg.lock.Lockfile = kqtc.pkg.lock.Lockfile(kqtc.pkg.lock.CURRENT_SCHEMA, [])
+    if fs.is_file(lock_path(root)) {
+        try {
+            out = kqtc.pkg.lock.Lockfile.load(lock_path(root))
+        } catch (e : kqtc.pkg.errors.LockfileException) {
+            out = kqtc.pkg.lock.Lockfile(kqtc.pkg.lock.CURRENT_SCHEMA, [])
+        }
+    }
+    return out
+}
+
+/# `--json` of add / remove / update / lock (spec 6.3-6.6): what the command changed. #/
+fn print_changes(command : string, root : string, manifest : string, before : kqtc.pkg.lock.Lockfile, after : kqtc.pkg.lock.Lockfile) {
+    var added : array<string> = []
+    var changed : array<string> = []
+    var removed : array<string> = []
+    var unused : array<string> = []
+    lock_differences(before, after, added, changed)
+    lock_differences(after, before, removed, unused)
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("schema_version", encoding.json.json_int(1))
+    out.set("command", encoding.json.json_string(command))
+    out.set("manifest", encoding.json.json_string(manifest))
+    out.set("lock", encoding.json.json_string(lock_path(root)))
+    out.set("added", json_strings(added))
+    out.set("removed", json_strings(removed))
+    out.set("changed", json_strings(changed))
+    io.println(encoding.json.stringify_pretty(out, 2))
+}
+
+/#
+Whether koloq.lock is what resolving against it gives, offline, writing nothing: the
+object of `lock --check --json` (spec 6.5) without its `schema_version`, `path` naming
+the lock.
+#/
+fn lock_state(var args : kqtc.argparse.Args, root : string, manifest : kqtc.pkg.manifest.Manifest) -> encoding.json.JsonValue {
+    var path : string = lock_path(root)
+    var status : string = "in-sync"
+    var message : string = ""
+    var added : array<string> = []
+    var removed : array<string> = []
+    var changed : array<string> = []
+    var existing : kqtc.pkg.lock.Lockfile = kqtc.pkg.lock.Lockfile(kqtc.pkg.lock.CURRENT_SCHEMA, [])
+    var loaded : bool = false
+    if not fs.is_file(path) {
+        status = "missing"
+        message = "no koloq.lock"
+    } else {
+        try {
+            existing = kqtc.pkg.lock.Lockfile.load(path)
+            loaded = true
+        } catch (e : kqtc.pkg.errors.OutdatedLockfileException) {
+            status = "out-of-date"
+            message = "koloq.lock was written by an older koloq"
+        }
+    }
+    if loaded {
+        args.put("offline", "true")
+        var lockfile : kqtc.pkg.lock.Lockfile = existing
+        var failure : string = ""
+        try {
+            lockfile = kqtc.pkg.globals.lockfile(resolve_graph(args, root, manifest, true, existing))
+        } catch (e : kqtc.pkg.errors.ResolveException) {
+            failure = e.message
+        } catch (e : kqtc.pkg.errors.SourceException) {
+            failure = e.message
+        } catch (e : kqtc.pkg.errors.StoreException) {
+            failure = e.message
+        }
+        if failure.len() > 0 {
+            status = "unknown"
+            message = "cannot resolve offline: " + failure
+        } else if existing.dumps() != lockfile.dumps() {
+            status = "out-of-date"
+            lock_differences(existing, lockfile, added, changed)
+            var unused : array<string> = []
+            lock_differences(lockfile, existing, removed, unused)
+        }
+    }
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("path", encoding.json.json_string(path))
+    out.set("status", encoding.json.json_string(status))
+    out.set("message", encoding.json.json_string(message))
+    out.set("added", json_strings(added))
+    out.set("removed", json_strings(removed))
+    out.set("changed", json_strings(changed))
+    return out
+}
+
+/#
+`lock --check`: resolves against the lock, offline, and says whether the lock is what
+that gives -- writing nothing (spec 6.5).
+#/
+fn check_lock(var args : kqtc.argparse.Args, root : string, manifest : kqtc.pkg.manifest.Manifest) -> int32 {
+    var state : encoding.json.JsonValue = lock_state(args, root, manifest)
+    var status : string = state["status"].as_string()
+    var message : string = state["message"].as_string()
+    if args.flag("json") {
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        out.set("schema_version", encoding.json.json_int(1))
+        out.set("lock", state.get("path"))
+        for var k in ["status", "message", "added", "removed", "changed"] {
+            out.set(k, state.get(k))
+        }
+        io.println(encoding.json.stringify_pretty(out, 2))
+    } else if status == "in-sync" {
+        io.println("koloq.lock is up to date")
+    } else {
+        var text : string = "koloq.lock cannot be checked"
+        if status == "missing" {
+            text = "koloq.lock is missing"
+        } else if status == "out-of-date" {
+            text = "koloq.lock is out of date"
+        }
+        if message.len() > 0 and status != "missing" {
+            text = text + ": " + message
+        }
+        io.println(text + " — run `koloq lock`")
+        var keys : array<string> = ["added", "removed", "changed"]
+        var marks : array<string> = ["+", "-", "~"]
+        var k : int32 = 0
+        while k < keys.len() {
+            var items : encoding.json.JsonValue = state.get(keys[k])
+            var i : int32 = 0
+            while i < items.len() {
+                io.println("  " + marks[k] + " " + items[i].as_string())
+                i = i + 1
+            }
+            k = k + 1
+        }
+    }
+    if status == "in-sync" {
+        return 0
+    }
+    return 1
+}
+
+fn cmd_lock(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = project_root(args)
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    if args.flag("check") {
+        return check_lock(args, root, manifest)
+    }
+    var before : kqtc.pkg.lock.Lockfile = lock_before(root)
+    var has : array<bool> = []
+    var lock : kqtc.pkg.lock.Lockfile = current_lock(root, true, has)
+    var graph : kqtc.pkg.resolve.ResolvedGraph = resolve_graph(args, root, manifest, has[0], lock)
+    judge_resolution(args, root, graph)
+    var lockfile : kqtc.pkg.lock.Lockfile = kqtc.pkg.globals.lockfile(graph)
+    write_lockfile(args, root, lockfile)
+    if args.flag("json") {
+        print_changes("lock", root, "", before, lockfile)
+        return 0
+    }
+    io.println("Locked {lockfile.packages().len()} package(s) -> koloq.lock")
+    return 0
+}
+
+fn cmd_update(var args : kqtc.argparse.Args) -> int32 {
+    // Never against the lock -- but `update <name>...` releases only those packages.
+    var root : string = project_root(args)
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    var has_lock : bool = false
+    var locked : kqtc.pkg.lock.Lockfile = kqtc.pkg.lock.Lockfile(kqtc.pkg.lock.CURRENT_SCHEMA, [])
+    var names : array<string> = args.list("names")
+    if names.len() > 0 {
+        var has : array<bool> = []
+        var current : kqtc.pkg.lock.Lockfile = current_lock(root, true, has)
+        if has[0] {
+            // A name is looked for in every graph (spec 6.6 rule 2): a tool's name
+            // releases the tool and its graph; a package of a tool's graph, in each graph.
+            var locked_names : array<string> = []
+            for var e in current.all_packages() {
+                locked_names.append(e.name())
+            }
+            for var t in current.tools() {
+                locked_names.append(t.name())
+            }
+            var unknown : array<string> = []
+            for var n in kqtc.pkg.util.sorted_strings(names) {
+                if not locked_names.contains(n) and not unknown.contains(n) {
+                    unknown.append(n)
+                }
+            }
+            if unknown.len() > 0 {
+                cli_error("update: not in koloq.lock: {unknown.join(", ")}")
+            }
+            var kept : array<kqtc.pkg.lock.LockEntry> = []
+            for var e in current.all_packages() {
+                if not names.contains(e.name()) and not names.contains(e.tool()) {
+                    kept.append(e)
+                }
+            }
+            var kept_tools : array<kqtc.pkg.lock.ToolEntry> = []
+            for var t in current.tools() {
+                if not names.contains(t.name()) {
+                    kept_tools.append(t)
+                }
+            }
+            locked = kqtc.pkg.lock.Lockfile(current.schema_version(), kept)
+            locked.set_tools(kept_tools)
+            has_lock = true
+        } else {
+            // Nothing is locked: no package can be released from the lock.
+            cli_error("update <name>: there is no koloq.lock to update packages of — run `koloq lock` first")
+        }
+    }
+    var before : kqtc.pkg.lock.Lockfile = lock_before(root)
+    var graph : kqtc.pkg.resolve.ResolvedGraph = resolve_graph(args, root, manifest, has_lock, locked)
+    judge_resolution(args, root, graph)
+    var lockfile : kqtc.pkg.lock.Lockfile = kqtc.pkg.globals.lockfile(graph)
+    write_lockfile(args, root, lockfile)
+    // A key replaced is said (spec 9.7 rule 4).
+    for var e in lockfile.all_packages() {
+        for var old in before.all_packages() {
+            if old.name() == e.name() and old.tool() == e.tool() and old.signer.len() > 0 and e.signer != old.signer {
+                var now : string = e.signer
+                if now.len() == 0 {
+                    now = "no key"
+                }
+                io.eprintln("note: {e.name()}: now trusting {now} (was {old.signer})")
+            }
+        }
+    }
+    if args.flag("json") {
+        print_changes("update", root, "", before, lockfile)
+        return 0
+    }
+    io.println("Locked {lockfile.packages().len()} package(s) -> koloq.lock")
+    return 0
+}
+
+fn cmd_fetch(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = project_root(args)
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    var has : array<bool> = []
+    var lock : kqtc.pkg.lock.Lockfile = current_lock(root, false, has)
+    var graph : kqtc.pkg.resolve.ResolvedGraph = resolve_graph(args, root, manifest, has[0], lock)
+    if args.flag("locked") {
+        enforce_locked(args, root, kqtc.pkg.globals.lockfile(graph))
+    }
+    io.println("Fetched {graph.packages().len()} package(s):")
+    var names : array<string> = []
+    for var p in graph.packages() {
+        names.append(p.name())
+    }
+    for var n in kqtc.pkg.util.sorted_strings(names) {
+        io.println("  {n} {graph.get(n).version().to_string()}")
+    }
+    return 0
+}

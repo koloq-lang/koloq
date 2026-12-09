@@ -1,0 +1,343 @@
+/#
+Tests of workspaces, `kqtc.pkg.workspace`: `[workspace].members` discovery, one unified
+resolve (a `path` dependency between members plus a shared external dependency unified
+to one version), one shared `koloq.lock`, and every member built into one shared
+`target/<profile>/`, called as a
+library.
+#/
+program workspace_test
+
+import os
+import fs
+import fs.temp
+import io.file
+import process
+import test
+import kqtc.pkg.build
+import kqtc.pkg.errors
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.resolve
+import kqtc.pkg.store
+import kqtc.pkg.util
+import kqtc.pkg.workspace
+
+fn _join(a : string, b : string) -> string {
+    return kqtc.pkg.util.join(a, b)
+}
+
+/# A fresh temporary directory, normalized (`create_dir_path` may give `T//pkgtest_...`). #/
+fn _tmp() -> string {
+    return kqtc.pkg.util.normpath(fs.temp.create_dir_path("pkgtest_"))
+}
+
+/# `git -C dir args...`, a fixed identity, no prompt; its output, trimmed. #/
+fn _git(dir : string, args : array<string, 0>) -> string {
+    var all : array<string, 0> = ["-C", dir]
+    for var a in args {
+        all.append(a)
+    }
+    var out : process.Output = process.Command.create("git").args(all).env("GIT_AUTHOR_NAME", "Test").env("GIT_AUTHOR_EMAIL", "test@example.com").env("GIT_COMMITTER_NAME", "Test").env("GIT_COMMITTER_EMAIL", "test@example.com").env("GIT_TERMINAL_PROMPT", "0").stdin(process.Stdio.NULL).output()
+    test.assert_true(out.code == 0, "git {all.join(" ")} failed: {process.stderr_string(out)}")
+    return process.stdout_string(out).trim()
+}
+
+/# `package_dir/src/filename`, `src/` created if missing. #/
+fn _src_file(package_dir : string, filename : string) -> string {
+    var src : string = _join(package_dir, "src")
+    fs.mkdir_all(src)
+    return _join(src, filename)
+}
+
+/#
+A git repository at `tmp/dirname`, `[package].name = name`, `targets = ["kql"]`; one
+tagged commit per (tag, body) of `lib.kq`. @returns Its `file://` URL.
+#/
+fn _make_git_repo(tmp : string, dirname : string, name : string, tags : array<string, 0>, bodies : array<string, 0>) -> string {
+    var repo : string = _join(tmp, dirname)
+    fs.mkdir(repo)
+    _ = _git(repo, ["init", "--quiet", "-b", "main"])
+    var i : int32 = 0
+    while i < tags.len() {
+        var tag : string = tags[i]
+        io.file.write_file(_join(repo, "koloq.toml"), "[package]\nname = \"{name}\"\nversion = \"{tag.substring(1, tag.len())}\"\ntargets = [\"kqs\"]\n")
+        io.file.write_file(_src_file(repo, "lib.kq"), bodies[i])
+        _ = _git(repo, ["add", "."])
+        _ = _git(repo, ["commit", "--quiet", "-m", tag])
+        _ = _git(repo, ["tag", tag])
+        i = i + 1
+    }
+    return kqtc.pkg.util.file_url(repo)
+}
+
+fn _write_member(root : string, dirname : string, name : string, deps_toml : string, body : string) {
+    var member_dir : string = _join(root, dirname)
+    fs.mkdir_all(member_dir)
+    io.file.write_file(_join(member_dir, "koloq.toml"), "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\ntargets = [\"kqs\"]\n\n{deps_toml}")
+    io.file.write_file(_src_file(member_dir, "lib.kq"), "module {name}\n\n{body}\n")
+}
+
+fn _write_workspace_root(root : string, name : string, members : array<string, 0>) {
+    fs.mkdir_all(root)
+    var quoted : array<string, 0> = []
+    for var m in members {
+        quoted.append("\"" + m + "\"")
+    }
+    io.file.write_file(_join(root, "koloq.toml"), "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\ntargets = [\"kqs\"]\n\n[workspace]\nmembers = [{quoted.join(", ")}]\n")
+    io.file.write_file(_src_file(root, "lib.kq"), "module {name}\n")
+}
+
+fn _std_lib_available() -> bool {
+    var std_lib : string = os.get_env_or("KOLOQ_STD_LIB", "")
+    return std_lib.len() > 0 and fs.is_file(_join(std_lib, "root.kqs"))
+}
+
+fn _load(ws_dir : string) -> kqtc.pkg.manifest.Manifest {
+    return kqtc.pkg.manifest.Manifest.load(_join(ws_dir, "koloq.toml"))
+}
+
+/# The member names, sorted and joined (a set comparison). #/
+fn _names(members : array<kqtc.pkg.workspace.WorkspaceMember, 0>) -> string {
+    var names : array<string, 0> = []
+    for var m in members {
+        names.append(m.name())
+    }
+    return kqtc.pkg.util.sorted_strings(names).join(",")
+}
+
+fn _sorted(items : array<string, 0>) -> string {
+    return kqtc.pkg.util.sorted_strings(items).join(",")
+}
+
+fn _discover_error(manifest : kqtc.pkg.manifest.Manifest, root_dir : string) -> string {
+    try {
+        _ = kqtc.pkg.workspace.discover_members(manifest, root_dir)
+    } catch (e : kqtc.pkg.errors.WorkspaceException) {
+        return e.message
+    }
+    return ""
+}
+
+fn _build_options(store : kqtc.pkg.store.Store, no_implicit_libs : bool) -> kqtc.pkg.build.Options {
+    var opts : kqtc.pkg.build.Options = kqtc.pkg.build.Options()
+    opts.store = store
+    opts.no_implicit_libs = no_implicit_libs
+    return opts
+}
+
+// --- discovery ---
+
+fn test_discover_members() {
+    var tmp : string = _tmp()
+    var ws_dir : string = _join(tmp, "ws")
+    _write_workspace_root(ws_dir, "ws", ["core", "app"])
+    _write_member(ws_dir, "core", "core", "", "")
+    _write_member(ws_dir, "app", "app", "", "")
+
+    var manifest : kqtc.pkg.manifest.Manifest = _load(ws_dir)
+    test.assert_true(kqtc.pkg.workspace.is_workspace(manifest), "a workspace")
+    var members : array<kqtc.pkg.workspace.WorkspaceMember, 0> = kqtc.pkg.workspace.discover_members(manifest, ws_dir)
+    test.assert_eq<string>(_names(members), "app,core")
+    for var m in members {
+        test.assert_true(kqtc.pkg.util.is_absolute(m.dir()), "absolute: {m.dir()}")
+    }
+    fs.remove_dir(tmp, true)
+}
+
+fn test_discover_members_glob() {
+    var tmp : string = _tmp()
+    var ws_dir : string = _join(tmp, "ws")
+    _write_workspace_root(ws_dir, "ws", ["libs/*"])
+    _write_member(ws_dir, "libs/a", "a", "", "")
+    _write_member(ws_dir, "libs/b", "b", "", "")
+
+    var members : array<kqtc.pkg.workspace.WorkspaceMember, 0> = kqtc.pkg.workspace.discover_members(_load(ws_dir), ws_dir)
+    test.assert_eq<string>(_names(members), "a,b")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_non_workspace_manifest_rejected() {
+    var tmp : string = _tmp()
+    var ws_dir : string = _join(tmp, "ws")
+    fs.mkdir(ws_dir)
+    io.file.write_file(_join(ws_dir, "koloq.toml"), "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n")
+    var err : string = _discover_error(_load(ws_dir), ws_dir)
+    test.assert_true(err.contains("not a workspace"), "'{err}'")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_member_pattern_matching_nothing_errors() {
+    var tmp : string = _tmp()
+    var ws_dir : string = _join(tmp, "ws")
+    _write_workspace_root(ws_dir, "ws", ["does-not-exist"])
+    var err : string = _discover_error(_load(ws_dir), ws_dir)
+    test.assert_true(err.contains("matched no directory"), "'{err}'")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_duplicate_member_name_errors() {
+    var tmp : string = _tmp()
+    var ws_dir : string = _join(tmp, "ws")
+    _write_workspace_root(ws_dir, "ws", ["a", "b"])
+    _write_member(ws_dir, "a", "a", "", "")
+    _write_member(ws_dir, "b", "b", "", "")
+    io.file.write_file(_join(_join(ws_dir, "b"), "koloq.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\ntargets = [\"kqs\"]\n")
+    var err : string = _discover_error(_load(ws_dir), ws_dir)
+    test.assert_true(err.contains("both declare"), "'{err}'")
+    fs.remove_dir(tmp, true)
+}
+
+// --- unified resolve: internal path dep + shared external dep ---
+
+fn test_workspace_unifies_shared_external_dependency_and_builds() {
+    var tmp : string = _tmp()
+    var ws_dir : string = _join(tmp, "ws")
+    var store : kqtc.pkg.store.Store = kqtc.pkg.store.Store(_join(tmp, "home"), "")
+    var ext_url : string = _make_git_repo(tmp, "extlib", "extlib", ["v1.0.0", "v1.1.0"], ["module extlib\n\nexport fn v() -> int32 {{\n    return 1\n}", "module extlib\n\nexport fn v() -> int32 {{\n    return 2\n}"])
+    _write_workspace_root(ws_dir, "ws", ["core", "app"])
+    _write_member(ws_dir, "core", "core", "[dependencies]\nextlib = {{ git = \"{ext_url}\", tag = \"v1.1.0\" }}\n", "import extlib\n\nexport fn v() -> int32 {{\n    return extlib.v()\n}")
+    _write_member(ws_dir, "app", "app", "[dependencies]\ncore = {{ path = \"../core\" }}\nextlib = {{ git = \"{ext_url}\", tag = \"v1.0.0\" }}\n", "import core\nimport extlib\n\nexport fn v() -> int32 {{\n    return core.v() + extlib.v()\n}")
+
+    var root_manifest : kqtc.pkg.manifest.Manifest = _load(ws_dir)
+    var ropts : kqtc.pkg.resolve.Options = kqtc.pkg.resolve.Options()
+    ropts.store = store
+    var ws : kqtc.pkg.workspace.ResolvedWorkspace = kqtc.pkg.workspace.resolve_workspace(root_manifest, ws_dir, ropts, "", "")
+    var graph : kqtc.pkg.resolve.ResolvedGraph = ws.graph()
+
+    test.assert_eq<string>(_names(ws.members()), "app,core")
+    // `graph.root is root_manifest`: the real root, not the synthetic one (which has
+    // a path dependency per member).
+    test.assert_eq<string>(graph.root().name(), "ws")
+    test.assert_true(graph.root().has_workspace(), "the real root manifest")
+    test.assert_eq<int32>(graph.root().dependencies().len(), 0)
+    // MVS unification: app asked for v1.0.0, core for v1.1.0 of the SAME repository
+    // -> exactly one version is selected for the whole workspace.
+    test.assert_eq<string>(graph.get("extlib").version().to_string(), "1.1.0")
+    test.assert_eq<string>(_sorted(graph.edges("app")), "core,extlib")
+    test.assert_eq<string>(_sorted(graph.edges("core")), "extlib")
+
+    var result : kqtc.pkg.build.BuildResult = kqtc.pkg.build.build_workspace(root_manifest, ws_dir, _build_options(store, true))
+    // Revision 3: the root's own package is built too when it has sources.
+    var member_names : array<string, 0> = []
+    for var g in result.roots {
+        member_names.append(g.name)
+    }
+    test.assert_eq<string>(_sorted(member_names), "app,core,ws")
+    var dep_names : array<string, 0> = []
+    for var g in result.dependencies {
+        dep_names.append(g.name)
+    }
+    test.assert_eq<string>(_sorted(dep_names), "extlib")
+    for var g in result.roots {
+        for var a in g.artifacts {
+            test.assert_true(fs.is_file(a.path), "{g.name}: {a.path}")
+        }
+    }
+    for var g in result.dependencies {
+        for var a in g.artifacts {
+            test.assert_true(fs.is_file(a.path), "{g.name}: {a.path}")
+        }
+    }
+
+    // One shared lock, one shared target/ directory.
+    var lock_path : string = _join(ws_dir, "koloq.lock")
+    test.assert_true(fs.is_file(lock_path), "koloq.lock written")
+    var locked : array<string, 0> = []
+    for var e in kqtc.pkg.lock.Lockfile.load(lock_path).packages() {
+        locked.append(e.name())
+    }
+    test.assert_eq<string>(_sorted(locked), "app,core,extlib")
+    var target_dir : string = _join(_join(ws_dir, "target"), "debug")
+    test.assert_true(fs.is_file(_join(target_dir, "core.kqs")), "target/debug/core.kqs")
+    test.assert_true(fs.is_file(_join(target_dir, "app.kqs")), "target/debug/app.kqs")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_workspace_root_cannot_share_a_members_name() {
+    var tmp : string = _tmp()
+    var ws_dir : string = _join(tmp, "ws")
+    _write_workspace_root(ws_dir, "dup", ["dup_member"])
+    var member_dir : string = _join(ws_dir, "dup_member")
+    fs.mkdir(member_dir)
+    io.file.write_file(_join(member_dir, "koloq.toml"), "[package]\nname = \"dup\"\nversion = \"0.1.0\"\ntargets = [\"kqs\"]\n")
+    io.file.write_file(_src_file(member_dir, "lib.kq"), "module dup\n")
+    var err : string = _discover_error(_load(ws_dir), ws_dir)
+    test.assert_true(err.contains("the same as the workspace root"), "'{err}'")
+    fs.remove_dir(tmp, true)
+}
+
+// --- a member's change propagates to what depends on it, not elsewhere ---
+
+/# Runs an executable on the `kqvm` of PATH; its exit code, then its output trimmed. #/
+fn _first_path(result : kqtc.pkg.build.BuildResult, name : string) -> string {
+    var arts : array<kqtc.pkg.build.BuiltArtifact, 0> = result.artifacts_of(name)
+    test.assert_true(arts.len() > 0, "{name} has an artifact")
+    var a : kqtc.pkg.build.BuiltArtifact = arts[0]
+    return a.path
+}
+
+fn _run_nvm(exe : string) -> array<string, 0> {
+    var out : process.Output = process.Command.create("kqvm").arg(exe).stdin(process.Stdio.NULL).output()
+    return [cast<string>(out.code), process.stdout_string(out).trim()]
+}
+
+// "app" is an executable member: only running it shows whether core's new behaviour
+// was picked up. No `no_implicit_libs`: linking a real .kqx needs the implicit
+// root/stdext chain. The reference skips without a built standard library; so does
+// this test (it returns).
+fn test_member_change_propagates_to_dependent_not_unrelated() {
+    if not _std_lib_available() {
+        return
+    }
+    var tmp : string = _tmp()
+    var ws_dir : string = _join(tmp, "ws")
+    var store : kqtc.pkg.store.Store = kqtc.pkg.store.Store(_join(tmp, "home"), "")
+    _write_workspace_root(ws_dir, "ws", ["core", "app", "other"])
+    _write_member(ws_dir, "core", "core", "", "export fn v() -> int32 {{\n    return 1\n}")
+    var app_dir : string = _join(ws_dir, "app")
+    fs.mkdir(app_dir)
+    io.file.write_file(_join(app_dir, "koloq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\ntargets = [\"kqx\"]\n\n[dependencies]\ncore = {{ path = \"../core\" }}\n")
+    io.file.write_file(_src_file(app_dir, "main.kq"), "program app\n\nimport io\nimport core\n\nfn main() {{\n    io.println(\"v={{core.v()}}\")\n}\n")
+    _write_member(ws_dir, "other", "other", "", "export fn v() -> int32 {{\n    return 99\n}")
+
+    var root_manifest : kqtc.pkg.manifest.Manifest = _load(ws_dir)
+    var first : kqtc.pkg.build.BuildResult = kqtc.pkg.build.build_workspace(root_manifest, ws_dir, _build_options(store, false))
+    var other_before : array<uint8, 0> = io.file.read_bytes(_first_path(first, "other"))
+    var run1 : array<string, 0> = _run_nvm(_first_path(first, "app"))
+    test.assert_eq<string>(run1[0], "0")
+    test.assert_eq<string>(run1[1], "v=1")
+
+    // core's exported value changes: app depends on core; "other" on neither (it
+    // must come out byte-identical).
+    io.file.write_file(_src_file(_join(ws_dir, "core"), "lib.kq"), "module core\n\nexport fn v() -> int32 {{\n    return 2\n}\n")
+
+    var second : kqtc.pkg.build.BuildResult = kqtc.pkg.build.build_workspace(root_manifest, ws_dir, _build_options(store, false))
+    var other_after : array<uint8, 0> = io.file.read_bytes(_first_path(second, "other"))
+    var run2 : array<string, 0> = _run_nvm(_first_path(second, "app"))
+    test.assert_eq<string>(run2[0], "0")
+    test.assert_eq<string>(run2[1], "v=2")
+    test.assert_eq<int32>(other_after.len(), other_before.len())
+    var same : bool = other_after.len() == other_before.len()
+    var i : int32 = 0
+    while same and i < other_after.len() {
+        same = other_after[i] == other_before[i]
+        i = i + 1
+    }
+    test.assert_true(same, "other.kqs byte-identical")
+    fs.remove_dir(tmp, true)
+}
+
+fn main() {
+    var suite : test.TestSuite = test.TestSuite("kqtc.pkg.workspace")
+    suite.add("discover_members", test_discover_members)
+    suite.add("discover_members_glob", test_discover_members_glob)
+    suite.add("non_workspace_manifest_rejected", test_non_workspace_manifest_rejected)
+    suite.add("member_pattern_matching_nothing_errors", test_member_pattern_matching_nothing_errors)
+    suite.add("duplicate_member_name_errors", test_duplicate_member_name_errors)
+    suite.add("workspace_unifies_shared_external_dependency_and_builds", test_workspace_unifies_shared_external_dependency_and_builds)
+    suite.add("workspace_root_cannot_share_a_members_name", test_workspace_root_cannot_share_a_members_name)
+    suite.add("member_change_propagates_to_dependent_not_unrelated", test_member_change_propagates_to_dependent_not_unrelated)
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add_suite(suite)
+    os.exit(runner.run_and_report())
+}

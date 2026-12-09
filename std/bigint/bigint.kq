@@ -1,0 +1,1181 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Signed arbitrary-precision integers. Explicit import (`import bigint`); nothing is
+flattened to the root namespace.
+
+First cut, pure Koloq (per the spec's own decision #1): `BigInt` is a sign (`-1`/`0`/`1`)
+plus a magnitude stored as `array<uint32, 0>` limbs in base `2^32`, least-significant limb
+first, canonical form (no high zero limb; zero has an empty limb array and sign `0`). This
+representation is an implementation detail, not part of the contract (no public method
+exposes the limbs) — which is exactly why the deviations below are safe.
+
+Deviations from the spec's literal draft:
+- The spec's `BigInt` shows a FIELD named `sign` (`@field sign`) *and* a METHOD named
+  `sign()` (§5) — a name collision plain field/method declarations cannot express. The
+  internal fields are named `_sign`/`_limbs` instead (never part of the public contract);
+  `sign()` is a real method reading `_sign`.
+- `from_radix`'s `0x`/`0b`/`0o` recognition (decision #8) is interpreted as: strip a
+  prefix that MATCHES the caller's own `radix` argument (`0x` only when `radix == 16`,
+  etc.) — not auto-detection of a different radix from the prefix, which would contradict
+  taking an explicit `radix` parameter at all.
+- `and`/`or` (§6) are reserved keywords (logical `and`/`or`) and cannot be declared as
+  method names — confirmed directly ("Identifier 'and' is a reserved keyword"). Named
+  `bit_and`/`bit_or` instead; `xor` is not reserved and keeps its spec name unchanged.
+
+@since 1.0
+#/
+module bigint
+
+import root
+import stdext
+
+// --- Magnitude helpers (private) ------------------------------------------------
+//
+// Operate on plain `array<uint32, 0>` values representing a NON-NEGATIVE magnitude in
+// base 2^32, least-significant limb first, canonical (no high zero limb; zero is the
+// empty array). None of these throw or know about sign — `BigInt`'s own methods apply
+// sign rules on top.
+
+const _LIMB_MASK : uint64 = 4_294_967_295     // 2^32 - 1, as a widening mask
+const _LIMB_MASK32 : uint32 = 4_294_967_295   // same mask, limb width (all-ones limb)
+
+fn _mag_trim(m : array<uint32>) -> array<uint32> {
+    var n : int32 = m.len()
+    while n > 0 {
+        var top : uint32 = m[n - 1]
+        if top != 0 {
+            break
+        }
+        n = n - 1
+    }
+    return m[0:n]
+}
+
+fn _mag_is_zero(m : array<uint32>) -> bool {
+    return m.len() == 0
+}
+
+fn _mag_cmp(a : array<uint32>, b : array<uint32>) -> int32 {
+    var la : int32 = a.len()
+    var lb : int32 = b.len()
+    if la != lb {
+        if la < lb {
+            return -1
+        }
+        return 1
+    }
+    var i : int32 = la - 1
+    while i >= 0 {
+        var av : uint32 = a[i]
+        var bv : uint32 = b[i]
+        if av != bv {
+            if av < bv {
+                return -1
+            }
+            return 1
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+fn _mag_add(a : array<uint32>, b : array<uint32>) -> array<uint32> {
+    var la : int32 = a.len()
+    var lb : int32 = b.len()
+    var n : int32 = la
+    if lb > n {
+        n = lb
+    }
+    var result : array<uint32> = []
+    var carry : uint64 = 0
+    var i : int32 = 0
+    while i < n {
+        var av : uint64 = 0
+        if i < la {
+            av = cast<uint64>(a[i])
+        }
+        var bv : uint64 = 0
+        if i < lb {
+            bv = cast<uint64>(b[i])
+        }
+        var s : uint64 = av + bv + carry
+        result.append(cast<uint32>(s & _LIMB_MASK))
+        carry = s >> 32
+        i = i + 1
+    }
+    if carry > 0 {
+        result.append(cast<uint32>(carry))
+    }
+    return result
+}
+
+// Assumes |a| >= |b| (caller's responsibility — every call site below compares first).
+fn _mag_sub(a : array<uint32>, b : array<uint32>) -> array<uint32> {
+    var la : int32 = a.len()
+    var lb : int32 = b.len()
+    var result : array<uint32> = []
+    var borrow : int64 = 0
+    var i : int32 = 0
+    while i < la {
+        var av : int64 = cast<int64>(a[i])
+        var bv : int64 = 0
+        if i < lb {
+            bv = cast<int64>(b[i])
+        }
+        var d : int64 = av - bv - borrow
+        if d < 0 {
+            d = d + cast<int64>(_LIMB_MASK) + 1
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        result.append(cast<uint32>(d))
+        i = i + 1
+    }
+    return _mag_trim(result)
+}
+
+fn _mag_mul(a : array<uint32>, b : array<uint32>) -> array<uint32> {
+    var la : int32 = a.len()
+    var lb : int32 = b.len()
+    var result : array<uint32> = []
+    if la == 0 or lb == 0 {
+        return result
+    }
+    var n : int32 = la + lb
+    var z : int32 = 0
+    while z < n {
+        result.append(0)
+        z = z + 1
+    }
+    var ai : int32 = 0
+    while ai < la {
+        var av : uint64 = cast<uint64>(a[ai])
+        var carry : uint64 = 0
+        var bi : int32 = 0
+        while bi < lb {
+            var bv : uint64 = cast<uint64>(b[bi])
+            var idx : int32 = ai + bi
+            var cur : uint64 = cast<uint64>(result[idx])
+            var t : uint64 = cur + av * bv + carry
+            result[idx] = cast<uint32>(t & _LIMB_MASK)
+            carry = t >> 32
+            bi = bi + 1
+        }
+        var k : int32 = ai + lb
+        while carry > 0 {
+            var cur2 : uint64 = cast<uint64>(result[k])
+            var t2 : uint64 = cur2 + carry
+            result[k] = cast<uint32>(t2 & _LIMB_MASK)
+            carry = t2 >> 32
+            k = k + 1
+        }
+        ai = ai + 1
+    }
+    return _mag_trim(result)
+}
+
+fn _mag_bit_length(m : array<uint32>) -> int32 {
+    var n : int32 = m.len()
+    if n == 0 {
+        return 0
+    }
+    var top : uint32 = m[n - 1]
+    var bits : int32 = 0
+    while top > 0 {
+        top >>= 1
+        bits = bits + 1
+    }
+    return (n - 1) * 32 + bits
+}
+
+fn _mag_get_bit(m : array<uint32>, i : int32) -> uint32 {
+    var limb_idx : int32 = i /: 32
+    if limb_idx >= m.len() {
+        return 0
+    }
+    var bit_idx : int32 = i % 32
+    var limb : uint32 = m[limb_idx]
+    return (limb >> bit_idx) & 1
+}
+
+fn _mag_low_bits_nonzero(m : array<uint32>, n : int32) -> bool {
+    var i : int32 = 0
+    while i < n {
+        if _mag_get_bit(m, i) != 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// n >= 0, arbitrary bit count.
+fn _mag_shl(m : array<uint32>, n : int32) -> array<uint32> {
+    if _mag_is_zero(m) or n == 0 {
+        return m
+    }
+    var limb_shift : int32 = n /: 32
+    var bit_shift : int32 = n % 32
+    var result : array<uint32> = []
+    var z : int32 = 0
+    while z < limb_shift {
+        result.append(0)
+        z = z + 1
+    }
+    if bit_shift == 0 {
+        var j : int32 = 0
+        while j < m.len() {
+            result.append(m[j])
+            j = j + 1
+        }
+    } else {
+        var carry : uint32 = 0
+        var j2 : int32 = 0
+        while j2 < m.len() {
+            var v : uint32 = m[j2]
+            var shifted : uint32 = (v << bit_shift) | carry
+            result.append(shifted)
+            carry = v >> (32 - bit_shift)
+            j2 = j2 + 1
+        }
+        if carry != 0 {
+            result.append(carry)
+        }
+    }
+    return _mag_trim(result)
+}
+
+// n >= 0, arbitrary bit count. Truncating (floor, since magnitudes are non-negative).
+fn _mag_shr(m : array<uint32>, n : int32) -> array<uint32> {
+    var limb_shift : int32 = n /: 32
+    var bit_shift : int32 = n % 32
+    var src_len : int32 = m.len()
+    if limb_shift >= src_len {
+        return []
+    }
+    var out_len : int32 = src_len - limb_shift
+    var result : array<uint32> = []
+    var i : int32 = 0
+    while i < out_len {
+        var lo : uint32 = m[i + limb_shift]
+        if bit_shift > 0 {
+            var hi : uint32 = 0
+            if i + limb_shift + 1 < src_len {
+                hi = m[i + limb_shift + 1]
+            }
+            var v : uint32 = lo >> bit_shift
+            if hi != 0 {
+                v |= hi << (32 - bit_shift)
+            }
+            result.append(v)
+        } else {
+            result.append(lo)
+        }
+        i = i + 1
+    }
+    return _mag_trim(result)
+}
+
+// (quotient, remainder) of a magnitude division — a private pair type stands in for a
+// tuple return: `tuple<array<uint32,0>, array<uint32,0>>` element access on a returned
+// tuple fails to resolve the array element's generic extensions ("Extension function not
+// found") — confirmed with a minimal isolated repro; a plain class field does not have
+// this problem.
+class _MagPair {
+    var q : array<uint32>
+    var r : array<uint32>
+    fn init() {
+        self.q = []
+        self.r = []
+    }
+}
+
+// Binary long division (shift-subtract), O(bits^2) — simplicity over speed, matching the
+// module's own "first cut, pure Koloq, no performance requirement" scope. Caller ensures
+// b is not zero (BigInt.div/rem/div_euclid/mod_euclid check first and throw
+// DivisionByZeroException themselves).
+fn _mag_divmod(a : array<uint32>, b : array<uint32>) -> _MagPair {
+    var result : _MagPair = _MagPair()
+    if _mag_cmp(a, b) < 0 {
+        result.r = a
+        return result
+    }
+    var bits : int32 = _mag_bit_length(a)
+    var quotient : array<uint32> = []
+    var qn : int32 = (bits + 31) /: 32
+    var z : int32 = 0
+    while z < qn {
+        quotient.append(0)
+        z = z + 1
+    }
+    var remainder : array<uint32> = []
+    var bit : int32 = bits - 1
+    while bit >= 0 {
+        remainder = _mag_shl(remainder, 1)
+        var abit : uint32 = _mag_get_bit(a, bit)
+        if abit != 0 {
+            if remainder.len() == 0 {
+                remainder.append(1)
+            } else {
+                remainder[0] |= 1
+            }
+        }
+        if _mag_cmp(remainder, b) >= 0 {
+            remainder = _mag_sub(remainder, b)
+            var limb_idx : int32 = bit /: 32
+            var bit_idx : int32 = bit % 32
+            quotient[limb_idx] |= cast<uint32>(1) << bit_idx
+        }
+        bit = bit - 1
+    }
+    result.q = _mag_trim(quotient)
+    result.r = remainder
+    return result
+}
+
+// (quotient, remainder) of a magnitude divided by a SMALL (< 2^32) divisor — same
+// mismatched-return-type reasoning as `_MagPair` above (a class instead of a tuple).
+class _SmallDivResult {
+    var q : array<uint32>
+    var r : uint32
+    fn init() {
+        self.q = []
+        self.r = 0
+    }
+}
+
+// Single pass, most-significant limb to least (the standard "long division by one
+// digit" algorithm), O(limbs) rather than `_mag_divmod`'s O(bits) bit-by-bit scan.
+// `to_radix`/`to_string` call `_mag_divmod` once per OUTPUT DIGIT — with the general
+// bit-by-bit division that is O(bits) per digit, i.e. O(bits * digits) overall, slow
+// enough (compounded by the VM being an interpreter, and every division doing several
+// nested Koloq function calls of its own) to make formatting a ~20-digit BigInt take
+// several seconds; this dedicated small-divisor routine is O(limbs) per digit instead.
+fn _mag_divmod_small(m : array<uint32>, divisor : uint32) -> _SmallDivResult {
+    var result : _SmallDivResult = _SmallDivResult()
+    var n : int32 = m.len()
+    if n == 0 {
+        return result
+    }
+    var divisor64 : uint64 = cast<uint64>(divisor)
+    var rem : uint64 = 0
+    var q_msb_first : array<uint32> = []
+    var i : int32 = n - 1
+    while i >= 0 {
+        var cur : uint64 = (rem << 32) | cast<uint64>(m[i])
+        var qd : uint64 = cur /: divisor64
+        rem = cur % divisor64
+        q_msb_first.append(cast<uint32>(qd))
+        i = i - 1
+    }
+    var q : array<uint32> = []
+    var j : int32 = q_msb_first.len() - 1
+    while j >= 0 {
+        q.append(q_msb_first[j])
+        j = j - 1
+    }
+    result.q = _mag_trim(q)
+    result.r = cast<uint32>(rem)
+    return result
+}
+
+fn _mag_from_uint64(v : uint64) -> array<uint32> {
+    var result : array<uint32> = []
+    if v == 0 {
+        return result
+    }
+    result.append(cast<uint32>(v & _LIMB_MASK))
+    var hi : uint32 = cast<uint32>(v >> 32)
+    if hi != 0 {
+        result.append(hi)
+    }
+    return result
+}
+
+// Assumes m.len() <= 2 (caller checks via fits_int64()/bit length before calling).
+fn _mag_to_uint64(m : array<uint32>) -> uint64 {
+    if m.len() == 0 {
+        return 0
+    }
+    var result : uint64 = cast<uint64>(m[0])
+    if m.len() > 1 {
+        result |= cast<uint64>(m[1]) << 32
+    }
+    return result
+}
+
+// --- Digit <-> char (private, for from_radix/to_radix) ---------------------------
+
+fn _digit_value(c : char) -> int32 {
+    var code : int32 = cast<int32>(c)
+    if code >= 48 and code <= 57 {
+        return code - 48
+    }
+    if code >= 97 and code <= 122 {
+        return code - 97 + 10
+    }
+    if code >= 65 and code <= 90 {
+        return code - 65 + 10
+    }
+    return -1
+}
+
+fn _digit_char(d : int32) -> string {
+    if d < 10 {
+        return cast<string>(cast<char>(48 + d))
+    }
+    return cast<string>(cast<char>(97 + (d - 10)))
+}
+
+// --- BigInt ------------------------------------------------------------------------
+
+/#
+Signed integer of arbitrary precision — bounded only by available memory.
+
+Immutable: every operation returns a new `BigInt`.
+@since 1.0
+#/
+export class BigInt implements root.Comparable<BigInt>, root.Equatable<BigInt>, root.Printable {
+    var _sign : int32
+    var _limbs : array<uint32>
+
+    // Internal constructor: canonicalizes (an empty/all-trimmed-away magnitude always
+    // forces sign 0). Callers go through from_int/from_string/from_radix.
+    fn init(s : int32, m : array<uint32>) {
+        var trimmed : array<uint32> = _mag_trim(m)
+        if trimmed.len() == 0 {
+            self._sign = 0
+        } else {
+            self._sign = s
+        }
+        self._limbs = trimmed
+    }
+
+    /#
+    Sign of the value.
+    @returns  `-1` if negative, `0` if zero, `1` if positive.
+    #/
+    fn sign() -> int32 {
+        return self._sign
+    }
+
+    /# @returns The absolute value `|this|`. #/
+    fn abs() -> BigInt {
+        if self._sign < 0 {
+            return BigInt(1, self._limbs)
+        }
+        return self
+    }
+
+    /# @returns The opposite `-this`. #/
+    fn negate() -> BigInt {
+        return BigInt(-self._sign, self._limbs)
+    }
+
+    /# @returns `-self` (= `negate`). #/
+    operator - () -> BigInt {
+        return self.negate()
+    }
+
+    /# @returns `~self`, the complement in infinite two's complement: `-self - 1`. #/
+    operator ~ () -> BigInt {
+        return self.negate().sub(from_int(1))
+    }
+
+    // --- Arithmetic ---
+
+    /# @param rhs The right-hand operand. @returns `this + rhs`. #/
+    fn add(rhs : BigInt) -> BigInt {
+        if self._sign == 0 {
+            return rhs
+        }
+        if rhs._sign == 0 {
+            return self
+        }
+        if self._sign == rhs._sign {
+            return BigInt(self._sign, _mag_add(self._limbs, rhs._limbs))
+        }
+        var c : int32 = _mag_cmp(self._limbs, rhs._limbs)
+        if c == 0 {
+            var empty : array<uint32> = []
+            return BigInt(0, empty)
+        }
+        if c > 0 {
+            return BigInt(self._sign, _mag_sub(self._limbs, rhs._limbs))
+        }
+        return BigInt(rhs._sign, _mag_sub(rhs._limbs, self._limbs))
+    }
+
+    /# @param rhs The right-hand operand. @returns `this - rhs`. #/
+    fn sub(rhs : BigInt) -> BigInt {
+        return self.add(rhs.negate())
+    }
+
+    /# @param rhs The right-hand operand. @returns `this * rhs`. #/
+    fn mul(rhs : BigInt) -> BigInt {
+        if self._sign == 0 or rhs._sign == 0 {
+            var empty : array<uint32> = []
+            return BigInt(0, empty)
+        }
+        var s : int32 = 1
+        if self._sign != rhs._sign {
+            s = -1
+        }
+        return BigInt(s, _mag_mul(self._limbs, rhs._limbs))
+    }
+
+    /#
+    Integer division truncated toward zero.
+    @param rhs  The divisor.
+    @returns    The quotient `this / rhs`.
+    @throws DivisionByZeroException  If `rhs` is zero.
+    #/
+    fn div(rhs : BigInt) -> BigInt {
+        if rhs._sign == 0 {
+            var e : root.DivisionByZeroException = root.DivisionByZeroException()
+            e.message = "division by zero"
+            throw e
+        }
+        if self._sign == 0 {
+            var empty : array<uint32> = []
+            return BigInt(0, empty)
+        }
+        var dm : _MagPair = _mag_divmod(self._limbs, rhs._limbs)
+        if dm.q.len() == 0 {
+            var empty2 : array<uint32> = []
+            return BigInt(0, empty2)
+        }
+        var s : int32 = 1
+        if self._sign != rhs._sign {
+            s = -1
+        }
+        return BigInt(s, dm.q)
+    }
+
+    /#
+    Remainder of the truncated integer division (same sign as `this`).
+    @param rhs  The divisor.
+    @returns    The remainder `this % rhs`.
+    @throws DivisionByZeroException  If `rhs` is zero.
+    #/
+    fn rem(rhs : BigInt) -> BigInt {
+        if rhs._sign == 0 {
+            var e : root.DivisionByZeroException = root.DivisionByZeroException()
+            e.message = "division by zero"
+            throw e
+        }
+        if self._sign == 0 {
+            var empty : array<uint32> = []
+            return BigInt(0, empty)
+        }
+        var dm : _MagPair = _mag_divmod(self._limbs, rhs._limbs)
+        if dm.r.len() == 0 {
+            var empty2 : array<uint32> = []
+            return BigInt(0, empty2)
+        }
+        return BigInt(self._sign, dm.r)
+    }
+
+    // The value 1, for internal use (pow/div_euclid/mod_pow below). NOT `from_int(1)`:
+    // `from_int` is a free function that constructs `BigInt`, and `BigInt`'s own methods
+    // calling back into it is the exact same "Cycle between symbols" the class-level
+    // _bi_to_twos/_twos_to_bi rework below already had to avoid — a same-class
+    // constructor call from a private instance method is not a cross-declaration cycle.
+    fn _bi_one() -> BigInt {
+        var m : array<uint32> = []
+        m.append(1)
+        return BigInt(1, m)
+    }
+
+    /#
+    Euclidean division (quotient such that the euclidean remainder is always `>= 0`).
+    @param rhs  The divisor.
+    @returns    The euclidean quotient.
+    @throws DivisionByZeroException  If `rhs` is zero.
+    #/
+    fn div_euclid(rhs : BigInt) -> BigInt {
+        var q : BigInt = self.div(rhs)
+        var r : BigInt = self.rem(rhs)
+        if r.sign() < 0 {
+            if rhs._sign > 0 {
+                return q.sub(self._bi_one())
+            }
+            return q.add(self._bi_one())
+        }
+        return q
+    }
+
+    /#
+    Euclidean remainder (always `>= 0`).
+    @param rhs  The divisor.
+    @returns    The euclidean remainder, in `[0, |rhs|)`.
+    @throws DivisionByZeroException  If `rhs` is zero.
+    #/
+    fn mod_euclid(rhs : BigInt) -> BigInt {
+        var r : BigInt = self.rem(rhs)
+        if r.sign() < 0 {
+            return r.add(rhs.abs())
+        }
+        return r
+    }
+
+    /#
+    Exponentiation. The exponent is a non-negative machine integer (the `uint64` type
+    already excludes any negative exponent).
+    @param exponent  The exponent.
+    @returns         `this` raised to `exponent`.
+    #/
+    fn pow(exponent : uint64) -> BigInt {
+        var result : BigInt = self._bi_one()
+        var base : BigInt = self
+        var e : uint64 = exponent
+        while e > 0 {
+            if (e & 1) != 0 {
+                result = result.mul(base)
+            }
+            base = base.mul(base)
+            e >>= 1
+        }
+        return result
+    }
+
+    /#
+    Modular exponentiation `(this ^ exponent) mod modulus`, without ever materializing
+    the full power.
+    @param exponent  The exponent (non-negative `BigInt`).
+    @param modulus   The modulus.
+    @returns         The result reduced modulo `modulus`, in `[0, modulus)`.
+    @throws DivisionByZeroException  If `modulus` is zero.
+    @throws BigIntException          If `exponent` is negative.
+    #/
+    fn mod_pow(exponent : BigInt, modulus : BigInt) -> BigInt {
+        if modulus._sign == 0 {
+            var e : root.DivisionByZeroException = root.DivisionByZeroException()
+            e.message = "mod_pow with a modulus of zero"
+            throw e
+        }
+        if exponent._sign < 0 {
+            var e : BigIntException = BigIntException()
+            e.message = "mod_pow with a negative exponent"
+            throw e
+        }
+        var result : BigInt = self._bi_one().mod_euclid(modulus)
+        var base : BigInt = self.mod_euclid(modulus)
+        var bits : int32 = _mag_bit_length(exponent._limbs)
+        var i : int32 = 0
+        while i < bits {
+            var bit : uint32 = _mag_get_bit(exponent._limbs, i)
+            if bit != 0 {
+                result = result.mul(base).mod_euclid(modulus)
+            }
+            base = base.mul(base).mod_euclid(modulus)
+            i = i + 1
+        }
+        return result
+    }
+
+    /#
+    Greatest common divisor (always non-negative; `gcd(0,0) == 0`).
+    @param rhs  The right-hand operand.
+    @returns    The GCD of `|this|` and `|rhs|`.
+    #/
+    fn gcd(rhs : BigInt) -> BigInt {
+        var a : BigInt = self.abs()
+        var b : BigInt = rhs.abs()
+        while b.sign() != 0 {
+            var t : BigInt = b
+            b = a.rem(b)
+            a = t
+        }
+        return a
+    }
+
+    // --- Comparison ---
+
+    /#
+    Three-way comparison.
+    @param rhs  The value to compare against.
+    @returns    `Ordering.LESS`, `Ordering.EQUAL`, or `Ordering.GREATER`.
+    #/
+    fn compare(rhs : BigInt) -> enum root.Ordering {
+        if self._sign != rhs._sign {
+            if self._sign < rhs._sign {
+                return root.Ordering.LESS
+            }
+            return root.Ordering.GREATER
+        }
+        if self._sign == 0 {
+            return root.Ordering.EQUAL
+        }
+        var c : int32 = _mag_cmp(self._limbs, rhs._limbs)
+        if self._sign < 0 {
+            c = -c
+        }
+        if c < 0 {
+            return root.Ordering.LESS
+        }
+        if c > 0 {
+            return root.Ordering.GREATER
+        }
+        return root.Ordering.EQUAL
+    }
+
+    /#
+    Whether this integer is less than `rhs` (`Comparable`).
+    @param rhs  The other integer.
+    @returns    `true` if `self < rhs`.
+    #/
+    operator <(rhs : BigInt) -> bool {
+        return self.compare(rhs) == root.Ordering.LESS
+    }
+
+    /#
+    Whether this integer equals `rhs` (`Equatable`).
+    @param rhs  The other integer.
+    @returns    `true` if they are the same value.
+    #/
+    operator ==(rhs : BigInt) -> bool {
+        return self.compare(rhs) == root.Ordering.EQUAL
+    }
+
+    /# @param rhs The value to compare against. @returns True if `this == rhs`. #/
+    fn equals(rhs : BigInt) -> bool {
+        return self.compare(rhs) == root.Ordering.EQUAL
+    }
+
+    // --- Bit-ops (infinite two's complement, arithmetic shifts) ---
+
+    /#
+    Left shift (multiplication by `2^n`). Preserves the sign (multiplying by a positive
+    power of 2 never changes the sign).
+    @param n  The number of positions.
+    @returns  `this << n`.
+    #/
+    fn shl(n : uint64) -> BigInt {
+        var ni : int32 = cast<int32>(n)
+        return BigInt(self._sign, _mag_shl(self._limbs, ni))
+    }
+
+    /#
+    Arithmetic right shift (integer division by `2^n`, rounded toward `-∞`).
+    @param n  The number of positions.
+    @returns  `this >> n`.
+    #/
+    fn shr(n : uint64) -> BigInt {
+        var ni : int32 = cast<int32>(n)
+        if self._sign >= 0 {
+            return BigInt(self._sign, _mag_shr(self._limbs, ni))
+        }
+        var truncated : array<uint32> = _mag_shr(self._limbs, ni)
+        var sticky : bool = _mag_low_bits_nonzero(self._limbs, ni)
+        if sticky {
+            return BigInt(-1, _mag_add(truncated, _mag_from_uint64(1)))
+        }
+        return BigInt(-1, truncated)
+    }
+
+    // Two's complement bridge for bit_and/bit_or/xor below (private instance methods,
+    // not free functions: a free function returning `BigInt` while `BigInt`'s own
+    // methods call it back is a genuine circular declaration dependency the compiler
+    // rejects outright ("Cycle between symbols") — as opposed to every OTHER private
+    // helper in this file, which BigInt's methods call but which never themselves
+    // construct a `BigInt`, so no cycle. Operate on the value's infinite-precision
+    // two's complement form (Java `BigInteger` semantics, per the spec's decision #7):
+    // pad both operands to `width = max(len_a, len_b) + 1` limbs — sign-extended with
+    // all-zero limbs for a non-negative value, all-one limbs for a negative one —
+    // apply the bitwise op limb by limb, then read the result's sign back off its own
+    // top (width-1) limb (which, by construction, already equals the op applied to
+    // each operand's pure extension value, since index width-1 lies beyond both
+    // operands' real limbs) and convert back to sign-magnitude.
+
+    fn _bi_to_twos(sign : int32, limbs : array<uint32>, width : int32) -> array<uint32> {
+        var result : array<uint32> = []
+        var i : int32 = 0
+        while i < width {
+            var v : uint32 = 0
+            if i < limbs.len() {
+                v = limbs[i]
+            }
+            result.append(v)
+            i = i + 1
+        }
+        if sign >= 0 {
+            return result
+        }
+        var j : int32 = 0
+        while j < width {
+            result[j] = ~result[j]
+            j = j + 1
+        }
+        var carry : uint64 = 1
+        var k : int32 = 0
+        while k < width and carry > 0 {
+            var s : uint64 = cast<uint64>(result[k]) + carry
+            result[k] = cast<uint32>(s & _LIMB_MASK)
+            carry = s >> 32
+            k = k + 1
+        }
+        return result
+    }
+
+    fn _twos_to_bi(t : array<uint32>, width : int32) -> BigInt {
+        var negative : bool = t[width - 1] == _LIMB_MASK32
+        if not negative {
+            return BigInt(1, _mag_trim(t))
+        }
+        var result : array<uint32> = []
+        var i : int32 = 0
+        while i < width {
+            result.append(~t[i])
+            i = i + 1
+        }
+        var carry : uint64 = 1
+        var k : int32 = 0
+        while k < width and carry > 0 {
+            var s : uint64 = cast<uint64>(result[k]) + carry
+            result[k] = cast<uint32>(s & _LIMB_MASK)
+            carry = s >> 32
+            k = k + 1
+        }
+        return BigInt(-1, _mag_trim(result))
+    }
+
+    /# Bitwise AND (two's complement). @param rhs The operand. @returns `this & rhs`. #/
+    fn bit_and(rhs : BigInt) -> BigInt {
+        var width : int32 = self._limbs.len()
+        if rhs._limbs.len() > width {
+            width = rhs._limbs.len()
+        }
+        width = width + 1
+        var ta : array<uint32> = self._bi_to_twos(self._sign, self._limbs, width)
+        var tb : array<uint32> = self._bi_to_twos(rhs._sign, rhs._limbs, width)
+        var result : array<uint32> = []
+        var i : int32 = 0
+        while i < width {
+            result.append(ta[i] & tb[i])
+            i = i + 1
+        }
+        return self._twos_to_bi(result, width)
+    }
+
+    /# Bitwise OR (two's complement). @param rhs The operand. @returns `this | rhs`. #/
+    fn bit_or(rhs : BigInt) -> BigInt {
+        var width : int32 = self._limbs.len()
+        if rhs._limbs.len() > width {
+            width = rhs._limbs.len()
+        }
+        width = width + 1
+        var ta : array<uint32> = self._bi_to_twos(self._sign, self._limbs, width)
+        var tb : array<uint32> = self._bi_to_twos(rhs._sign, rhs._limbs, width)
+        var result : array<uint32> = []
+        var i : int32 = 0
+        while i < width {
+            result.append(ta[i] | tb[i])
+            i = i + 1
+        }
+        return self._twos_to_bi(result, width)
+    }
+
+    /# Exclusive OR (two's complement). @param rhs The operand. @returns `this ^ rhs`. #/
+    fn xor(rhs : BigInt) -> BigInt {
+        var width : int32 = self._limbs.len()
+        if rhs._limbs.len() > width {
+            width = rhs._limbs.len()
+        }
+        width = width + 1
+        var ta : array<uint32> = self._bi_to_twos(self._sign, self._limbs, width)
+        var tb : array<uint32> = self._bi_to_twos(rhs._sign, rhs._limbs, width)
+        var result : array<uint32> = []
+        var i : int32 = 0
+        while i < width {
+            result.append(ta[i] ^ tb[i])
+            i = i + 1
+        }
+        return self._twos_to_bi(result, width)
+    }
+
+    // --- Operators (delegate to the named methods) ---
+
+    /# @returns `this + rhs`. #/
+    /# @param rhs The right-hand operand. @returns `self & rhs` (= `bit_and`). #/
+    operator & (rhs : BigInt) -> BigInt {
+        return self.bit_and(rhs)
+    }
+
+    /# @param rhs The right-hand operand. @returns `self | rhs` (= `bit_or`). #/
+    operator | (rhs : BigInt) -> BigInt {
+        return self.bit_or(rhs)
+    }
+
+    /# @param rhs The right-hand operand. @returns `self ^ rhs` (= `xor`). #/
+    operator ^ (rhs : BigInt) -> BigInt {
+        return self.xor(rhs)
+    }
+
+    /# @param n The number of positions. @returns `self << n` (= `shl`). #/
+    operator << (n : uint64) -> BigInt {
+        return self.shl(n)
+    }
+
+    /# @param n The number of positions. @returns `self >> n` (= `shr`), rounded toward `-∞`. #/
+    operator >> (n : uint64) -> BigInt {
+        return self.shr(n)
+    }
+
+    operator +(rhs : BigInt) -> BigInt {
+        return self.add(rhs)
+    }
+
+    /# @returns `this - rhs`. #/
+    operator -(rhs : BigInt) -> BigInt {
+        return self.sub(rhs)
+    }
+
+    /# @returns `this * rhs`. #/
+    operator *(rhs : BigInt) -> BigInt {
+        return self.mul(rhs)
+    }
+
+    /# @returns `this / rhs`. @throws DivisionByZeroException if `rhs == 0`. #/
+    operator /(rhs : BigInt) -> BigInt {
+        return self.div(rhs)
+    }
+
+    /# @returns `this % rhs`. @throws DivisionByZeroException if `rhs == 0`. #/
+    operator %(rhs : BigInt) -> BigInt {
+        return self.rem(rhs)
+    }
+
+    // --- Outgoing conversion ---
+
+    /#
+    Representation in an arbitrary base (digits `0`-`9` then `a`-`z`).
+    @param radix  The base, in `[2, 36]`.
+    @returns      The string in the requested base.
+    @throws BigIntException  If `radix` is outside `[2, 36]`.
+    #/
+    fn to_radix(radix : int32) -> string {
+        if radix < 2 or radix > 36 {
+            var e : BigIntException = BigIntException()
+            e.message = "to_radix({radix}): the base is from 2 to 36"
+            throw e
+        }
+        if self._sign == 0 {
+            return "0"
+        }
+        var digits : array<uint32> = []
+        var mag : array<uint32> = self._limbs
+        var radix32 : uint32 = cast<uint32>(radix)
+        while mag.len() > 0 {
+            var dm : _SmallDivResult = _mag_divmod_small(mag, radix32)
+            mag = dm.q
+            digits.append(dm.r)
+        }
+        // The digits joined once (a digit at a time added to the text copied it every
+        // time, quadratic in the number of digits).
+        var result : array<string> = []
+        if self._sign < 0 {
+            result.append("-")
+        }
+        var i : int32 = digits.len() - 1
+        while i >= 0 {
+            var dv : int32 = cast<int32>(digits[i])
+            result.append(_digit_char(dv))
+            i = i - 1
+        }
+        return result.join("")
+    }
+
+    /#
+    Signed decimal representation.
+    @returns  The string in base 10 (e.g. `"-255"`).
+    #/
+    fn to_string() -> string {
+        return self.to_radix(10)
+    }
+
+    /#
+    Indicates whether the value fits in an `int64` (test before `to_int64` to avoid the
+    exception).
+    @returns  `true` if the value is in `[int64.MIN, int64.MAX]`.
+    #/
+    fn fits_int64() -> bool {
+        var bits : int32 = _mag_bit_length(self._limbs)
+        if bits < 64 {
+            return true
+        }
+        if bits > 64 {
+            return false
+        }
+        if self._sign >= 0 {
+            return false
+        }
+        if self._limbs.len() != 2 {
+            return false
+        }
+        if self._limbs[0] != 0 {
+            return false
+        }
+        if self._limbs[1] != 2_147_483_648 {
+            return false
+        }
+        return true
+    }
+
+    /#
+    Conversion to a signed 64-bit machine integer.
+    @returns  The value as `int64`.
+    @throws BigIntException  If the value overflows `[int64.MIN, int64.MAX]` (test
+                             `fits_int64()` beforehand).
+    #/
+    fn to_int64() -> int64 {
+        if not self.fits_int64() {
+            var e : BigIntException = BigIntException()
+            e.message = "to_int64: the value is beyond int64"
+            throw e
+        }
+        var mag : uint64 = _mag_to_uint64(self._limbs)
+        if self._sign < 0 {
+            var m2 : uint64 = mag - 1
+            return -cast<int64>(m2) - 1
+        }
+        return cast<int64>(mag)
+    }
+    /#
+    The text of this value, its `to_string()`: `"{x}"` and `cast<string>(x)` write it.
+    @returns The text.
+    @since 1.0
+    #/
+    operator string () -> string {
+        return self.to_string()
+    }
+}
+
+// --- Construction ------------------------------------------------------------------
+
+/#
+Builds a `BigInt` from a signed machine integer.
+@param i  The source value.
+@returns  The `BigInt` with value `i`.
+#/
+export fn from_int(i : int64) -> BigInt {
+    var empty : array<uint32> = []
+    if i == 0 {
+        return BigInt(0, empty)
+    }
+    var s : int32 = 1
+    var mag : uint64 = cast<uint64>(i)
+    if i < 0 {
+        s = -1
+        // Avoid negating int64.MIN directly (overflows int64): -i == -(i+1)+1, and
+        // i+1 always fits (int64.MIN + 1 is representable).
+        var mag_minus_1 : int64 = -(i + 1)
+        mag = cast<uint64>(mag_minus_1) + 1
+    }
+    return BigInt(s, _mag_from_uint64(mag))
+}
+
+/#
+Parses a string in an arbitrary base (2 to 36). Digits `0`-`9` then letters `a`-`z`
+(case-insensitive); a leading sign is accepted. A `0x`/`0b`/`0o` prefix MATCHING the
+requested base (`radix == 16`/`2`/`8` respectively) is accepted and skipped.
+@param s      The representation in base `radix`.
+@param radix  The base, in `[2, 36]`.
+@returns      The parsed `BigInt`.
+@throws BigIntException  If `radix` is outside `[2, 36]`, or the string is malformed
+                         for that base.
+#/
+// Declared before from_string (which calls it): a free function calling a sibling
+// free function declared later still fails to resolve during a generic extension's
+// re-parse (`.len()` used inside this function's own body), even though the analogous
+// issue for class methods calling a later sibling method has been fixed.
+export fn from_radix(s : string, radix : int32) -> BigInt {
+    if radix < 2 or radix > 36 {
+        var e : BigIntException = BigIntException()
+        e.message = "from_radix: the base {radix} is not from 2 to 36"
+        throw e
+    }
+    var slen : int32 = s.len()
+    if slen == 0 {
+        var e : BigIntException = BigIntException()
+        e.message = "from_radix: an empty string is not a number"
+        throw e
+    }
+    var idx : int32 = 0
+    var neg : bool = false
+    var c0 : char = s[0]
+    if c0 == '+' {
+        idx = 1
+    } else {
+        if c0 == '-' {
+            neg = true
+            idx = 1
+        }
+    }
+    if radix == 16 and idx + 1 < slen and s[idx] == '0' and (s[idx + 1] == 'x' or s[idx + 1] == 'X') {
+        idx = idx + 2
+    } else {
+        if radix == 2 and idx + 1 < slen and s[idx] == '0' and (s[idx + 1] == 'b' or s[idx + 1] == 'B') {
+            idx = idx + 2
+        } else {
+            if radix == 8 and idx + 1 < slen and s[idx] == '0' and (s[idx + 1] == 'o' or s[idx + 1] == 'O') {
+                idx = idx + 2
+            }
+        }
+    }
+    if idx >= slen {
+        var e : BigIntException = BigIntException()
+        e.message = "from_radix: '" + s + "' has no digit"
+        throw e
+    }
+    var mag : array<uint32> = []
+    var radix_mag : array<uint32> = _mag_from_uint64(cast<uint64>(radix))
+    var i : int32 = idx
+    while i < slen {
+        var ch : char = s[i]
+        var d : int32 = _digit_value(ch)
+        if d < 0 or d >= radix {
+            var e : BigIntException = BigIntException()
+            e.message = "from_radix: '" + s + "' is not a number in base {radix}"
+            throw e
+        }
+        mag = _mag_mul(mag, radix_mag)
+        mag = _mag_add(mag, _mag_from_uint64(cast<uint64>(d)))
+        i = i + 1
+    }
+    if mag.len() == 0 {
+        var empty : array<uint32> = []
+        return BigInt(0, empty)
+    }
+    var sgn : int32 = 1
+    if neg {
+        sgn = -1
+    }
+    return BigInt(sgn, mag)
+}
+
+/#
+Parses a signed decimal (base 10) string, e.g. `"-123456789012345678901234567890"`.
+A leading `+`/`-` sign is accepted, followed by digits `0`-`9`.
+@param s  The decimal representation.
+@returns  The parsed `BigInt`.
+@throws BigIntException  If the string is empty or contains an invalid character.
+#/
+export fn from_string(s : string) -> BigInt {
+    return from_radix(s, 10)
+}
+
+// --- Exception -----------------------------------------------------------------------
+
+/#
+Error specific to the `bigint` module: unparsable input, base outside `[2, 36]`,
+negative exponent, or `to_int64` overflow.
+@since 1.0
+#/
+export class BigIntException extends root.Exception {
+    fn init() {
+        super.init()
+    }
+}

@@ -1,0 +1,763 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module datetime
+
+import time
+import root
+import stdext
+
+// Instants and calendar events written as systemd.time(7) writes them. A duration is
+// `time.span`'s grammar; the forms below are the page's "PARSING TIMESTAMPS" and
+// "CALENDAR EVENTS", with what Koloq leaves out said where it is refused.
+
+fn _cal_fail(message : string) -> DateTimeException {
+    var e : DateTimeException = DateTimeException()
+    e.message = message
+    return e
+}
+
+// The digits of `s` as a number, or -1 when `s` is empty or holds anything else.
+fn _cal_int(s : string) -> int32 {
+    if s.len() == 0 or s.len() > 9 {
+        return -1
+    }
+    var n : int32 = 0
+    for var c in s.chars() {
+        var d : int32 = cast<int32>(c) - 48
+        if d < 0 or d > 9 {
+            return -1
+        }
+        n = n * 10 + d
+    }
+    return n
+}
+
+// The digits of `s` as an int64, or -1 when `s` is empty, longer than 18 digits, or holds
+// anything else.
+fn _cal_int64(s : string) -> int64 {
+    if s.len() == 0 or s.len() > 18 {
+        return -1
+    }
+    var n : int64 = 0
+    for var c in s.chars() {
+        var d : int64 = cast<int64>(c) - 48
+        if d < 0 or d > 9 {
+            return -1
+        }
+        n = n * 10 + d
+    }
+    return n
+}
+
+// The words of `s`, blanks between them.
+fn _cal_words(s : string) -> array<string> {
+    var out : array<string> = []
+    for var w in s.replace("\t", " ").split(" ") {
+        if w.len() > 0 {
+            out.append(w)
+        }
+    }
+    return out
+}
+
+// The weekday of a name, 1 (Monday) to 7, short or long, any case; 0 for none.
+fn _cal_weekday(name : string) -> int32 {
+    var n : string = name.lower()
+    var short : array<string> = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    var long : array<string> = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    var i : int32 = 0
+    while i < 7 {
+        if n == short[i] or n == long[i] {
+            return i + 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+// Whether `w` names a time zone: `UTC`, `Z`, an IANA name (`Europe/Paris`), or an offset
+// `+01:00`, `-0530`.
+fn _cal_is_zone(w : string) -> bool {
+    if w == "UTC" or w == "Z" or w.contains("/") {
+        return true
+    }
+    return _cal_offset_minutes(w) != -100_000
+}
+
+// An offset `+hh:mm`, `-hh:mm`, `+hhmm` or `+hh` in minutes; -100000 for none.
+fn _cal_offset_minutes(w : string) -> int32 {
+    if w.len() < 3 or not (w.starts_with("+") or w.starts_with("-")) {
+        return -100_000
+    }
+    var body : string = w.substring(1, w.len()).replace(":", "")
+    var h : int32 = -1
+    var m : int32 = 0
+    if body.len() == 2 {
+        h = _cal_int(body)
+    } else if body.len() == 4 {
+        h = _cal_int(body.substring(0, 2))
+        m = _cal_int(body.substring(2, 4))
+    }
+    if h < 0 or h > 23 or m < 0 or m > 59 {
+        return -100_000
+    }
+    if w.starts_with("-") {
+        return 0 - (h * 60 + m)
+    }
+    return h * 60 + m
+}
+
+fn _cal_zone(w : string) -> TimeZone {
+    if w == "UTC" or w == "Z" {
+        return TimeZone.utc()
+    }
+    var minutes : int32 = _cal_offset_minutes(w)
+    if minutes != -100_000 {
+        return TimeZone(time.Duration.from_seconds(cast<int64>(minutes) * 60), w)
+    }
+    return TimeZone.named(w)
+}
+
+fn _cal_now_ms() -> int64 {
+    return time.now().since_epoch().as_millis()
+}
+
+/#
+Reads an instant written as systemd.time(7) writes one, in milliseconds since 1970 (UTC),
+what `Actor.scheduleAt` takes.
+
+- `now`; `@1764576000` (seconds since 1970, a fraction allowed);
+- relative to now: `+3h`, `-3h`, `3h ago`, `3h left` (a duration of `time.span`);
+- a date and a time, each optional but one of them there: an optional weekday (`Mon`,
+  `Monday`, which must be the date's), the date `2026-12-01`, or `today`, `yesterday`,
+  `tomorrow`; the time `09:00` or `09:00:30.5` (midnight when absent; today when the date
+  is); then an optional zone: `UTC`, an IANA name (`Europe/Paris`), an offset (`+01:00`);
+  the local zone when absent;
+- RFC 3339: `2026-12-01T09:00:00Z`, `2026-12-01T09:00:00.250+01:00`.
+
+The local zone is the system's offset now; name the zone where daylight saving time
+matters.
+@param text  The instant: `"2026-12-01 09:00:00 Europe/Paris"`, `"tomorrow 09:00"`, `"+3h"`.
+@returns     The instant, in milliseconds since 1970-01-01 00:00:00 UTC.
+@throws DateTimeException  When the text is no instant: an unknown word, a date or time
+                           out of range, a weekday that is not the date's, an unknown zone.
+@example
+```koloq
+io.println("{datetime.instant("2026-12-01 09:00:00 UTC")}")   // prints 1796115600000
+```
+@since 1.0
+#/
+export fn instant(text : string) -> int64 {
+    var t : string = text.trim()
+    if t.len() == 0 {
+        throw _cal_fail("not an instant: the text is empty")
+    }
+    if t == "now" {
+        return _cal_now_ms()
+    }
+    if t.starts_with("@") {
+        var body : string = t.substring(1, t.len())
+        var dot : int32 = body.find(".")
+        var whole : string = body
+        var frac : string = ""
+        if dot >= 0 {
+            whole = body.substring(0, dot)
+            frac = body.substring(dot + 1, body.len())
+        }
+        var s : int64 = _cal_int64(whole)
+        if s < 0 or (dot >= 0 and _cal_int64(frac) < 0) {
+            throw _cal_fail("not an instant: '" + text + "' (`@` takes seconds since 1970: \"@1764576000\")")
+        }
+        var ms : int64 = s * 1000
+        var digits : int32 = 0
+        var scale : int64 = 100
+        for var c in frac.chars() {
+            if digits < 3 {
+                ms = ms + (cast<int64>(c) - 48) * scale
+                scale /= 10
+            }
+            digits += 1
+        }
+        return ms
+    }
+    try {
+        if t.starts_with("+") {
+            return _cal_now_ms() + time.span(t.substring(1, t.len()))
+        }
+        if t.starts_with("-") {
+            return _cal_now_ms() - time.span(t.substring(1, t.len()))
+        }
+        if t.ends_with(" ago") {
+            return _cal_now_ms() - time.span(t.substring(0, t.len() - 4))
+        }
+        if t.ends_with(" left") {
+            return _cal_now_ms() + time.span(t.substring(0, t.len() - 5))
+        }
+    } catch (e : time.TimeException) {
+        throw _cal_fail("not an instant: '" + text + "' (a relative instant is a duration: \"+3h\", \"3h ago\")")
+    }
+    var words : array<string> = _cal_words(t)
+    // RFC 3339: one word, the date and the time joined by `T`, the zone stuck to it
+    if words.len() == 1 and t.find("T") == 10 {
+        var rest : string = t.substring(11, t.len())
+        var zone_at : int32 = -1
+        var i : int32 = 0
+        for var c in rest.chars() {
+            if c == 'Z' or c == '+' or c == '-' {
+                zone_at = i
+                break
+            }
+            i += 1
+        }
+        if zone_at < 0 {
+            words = [t.substring(0, 10), rest]
+        } else {
+            words = [t.substring(0, 10), rest.substring(0, zone_at), rest.substring(zone_at, rest.len())]
+        }
+    }
+    var zone : TimeZone = TimeZone.local()
+    if words.len() > 1 and _cal_is_zone(words[words.len() - 1]) {
+        zone = _cal_zone(words[words.len() - 1])
+        words.remove(words.len() - 1)
+    }
+    var weekday : int32 = 0
+    if words.len() > 0 and _cal_weekday(words[0]) > 0 {
+        weekday = _cal_weekday(words[0])
+        words.remove(0)
+    }
+    if words.len() == 0 or words.len() > 2 {
+        throw _cal_fail("not an instant: '" + text + "' (a date, a time, or both: \"2026-12-01 09:00\")")
+    }
+    var today : Date = DateTime.from_walltime(time.now(), zone).date()
+    var date : Date = today
+    var clock : Time = Time(0, 0, 0, 0)
+    var has_date : bool = false
+    for var w in words {
+        if w.contains(":") {
+            clock = _cal_clock(w, text)
+        } else if has_date {
+            throw _cal_fail("not an instant: '" + text + "' (two dates)")
+        } else {
+            date = _cal_date(w, today, text)
+            has_date = true
+        }
+    }
+    if weekday != 0 and cast<int32>(date.weekday()) != weekday {
+        throw _cal_fail("not an instant: '" + text + "': " + words[0] + " is no " + _cal_weekday_name(weekday))
+    }
+    return DateTime(date, clock, zone)._to_utc_epoch_nanos() /: 1_000_000
+}
+
+fn _cal_weekday_name(d : int32) -> string {
+    var names : array<string> = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    return names[d - 1]
+}
+
+// `today`, `yesterday`, `tomorrow` or `YYYY-MM-DD`.
+fn _cal_date(w : string, today : Date, text : string) -> Date {
+    if w == "today" {
+        return today
+    }
+    if w == "yesterday" {
+        return today._add_period(Period(0, 0, -1))
+    }
+    if w == "tomorrow" {
+        return today._add_period(Period(0, 0, 1))
+    }
+    var parts : array<string> = w.split("-")
+    if parts.len() == 3 and parts[0].len() == 4 {
+        var y : int32 = _cal_int(parts[0])
+        var m : int32 = _cal_int(parts[1])
+        var d : int32 = _cal_int(parts[2])
+        if y >= 0 and m >= 0 and d >= 0 and Date.is_valid(y, m, d) {
+            return Date(y, m, d)
+        }
+    }
+    throw _cal_fail("not an instant: '" + text + "' ('" + w + "' is no date: \"2026-12-01\", \"today\", \"tomorrow\")")
+}
+
+// `HH:MM`, `HH:MM:SS` or `HH:MM:SS.fraction`.
+fn _cal_clock(w : string, text : string) -> Time {
+    var parts : array<string> = w.split(":")
+    if parts.len() == 2 or parts.len() == 3 {
+        var h : int32 = _cal_int(parts[0])
+        var m : int32 = _cal_int(parts[1])
+        var s : int32 = 0
+        var micro : int32 = 0
+        if parts.len() == 3 {
+            var sec : string = parts[2]
+            var dot : int32 = sec.find(".")
+            if dot >= 0 {
+                var frac : string = sec.substring(dot + 1, sec.len())
+                if _cal_int(frac) < 0 {
+                    s = -1
+                } else {
+                    var scale : int32 = 100_000
+                    var digits : int32 = 0
+                    for var c in frac.chars() {
+                        if digits < 6 {
+                            micro = micro + (cast<int32>(c) - 48) * scale
+                            scale /= 10
+                        }
+                        digits += 1
+                    }
+                    s = _cal_int(sec.substring(0, dot))
+                }
+            } else {
+                s = _cal_int(sec)
+            }
+        }
+        if h >= 0 and m >= 0 and s >= 0 and Time.is_valid(h, m, s, micro) {
+            return Time(h, m, s, micro)
+        }
+    }
+    throw _cal_fail("not an instant: '" + text + "' ('" + w + "' is no time: \"09:00\", \"09:00:30\")")
+}
+
+// One item of a calendar component: the values from `first` to `last` (inclusive) every
+// `step`; `star` when written `*`, `open` when written `first/step` (to the component's end).
+class _CalRange {
+    var first : int32
+    var last : int32
+    var step : int32
+    var star : bool
+    var open : bool
+
+    fn init(first : int32, last : int32, step : int32, star : bool) {
+        self.first = first
+        self.last = last
+        self.step = step
+        self.star = star
+        self.open = false
+    }
+
+    fn holds(v : int32) -> bool {
+        return v >= self.first and v <= self.last and (v - self.first) % self.step == 0
+    }
+}
+
+/#
+A calendar event written as systemd.time(7) writes one: the instants it names, of which
+`next_after` gives the next.
+
+`[weekdays] [year-month-day] [hour:minute[:second]] [zone]`, each part optional: the
+weekdays absent, any day; the date absent, every day (`*-*-*`); the time absent, midnight
+(`00:00:00`); the zone absent, the local zone (`TimeZone.local`, read when the event is made). Each component is `*`, a value, a list
+`a,b`, a range `a..b`, a repetition `a/step` or `a..b/step`; the weekdays are names and
+ranges (`Mon..Fri`, `Sat,Sun`); a `~` in place of the `-` before the day counts from the
+end of the month (`*-02~01`, the last day of February). The shorthands: `minutely`,
+`hourly`, `daily`, `weekly`, `monthly`, `yearly` (`annually`), `quarterly`,
+`semiannually`. A second is whole: a fraction is refused.
+@example
+```koloq
+var e : datetime.CalendarEvent = datetime.CalendarEvent.parse("Mon..Fri 08:00")
+io.println(e.to_string())   // prints Mon..Fri *-*-* 08:00:00
+```
+@since 1.0
+#/
+export class CalendarEvent {
+    var _weekdays : array<_CalRange>
+    var _years : array<_CalRange>
+    var _months : array<_CalRange>
+    var _days : array<_CalRange>
+    var _from_end : bool
+    var _hours : array<_CalRange>
+    var _minutes : array<_CalRange>
+    var _seconds : array<_CalRange>
+    var _zone : TimeZone
+    var _zone_text : string
+
+    fn init() {
+        self._weekdays = []
+        self._years = []
+        self._months = []
+        self._days = []
+        self._from_end = false
+        self._hours = []
+        self._minutes = []
+        self._seconds = []
+        self._zone = TimeZone.local()
+        self._zone_text = ""
+    }
+
+    /#
+    Reads a calendar event.
+    @param text  The event: `"Mon..Fri 08:00"`, `"*-*-01 00:00:00"`, `"daily"`,
+                 `"Sat,Sun 10:00 Europe/Paris"`.
+    @returns     The event.
+    @throws DateTimeException  When the text is no calendar event: an unknown word, a value
+                               out of its range, a fraction of a second, an unknown zone.
+    #/
+    static fn parse(text : string) -> CalendarEvent {
+        var e : CalendarEvent = CalendarEvent()
+        var words : array<string> = _cal_words(text)
+        if words.len() > 1 and _cal_is_zone(words[words.len() - 1]) {
+            e._zone_text = words[words.len() - 1]
+            e._zone = _cal_zone(e._zone_text)
+            words.remove(words.len() - 1)
+        }
+        if words.len() == 1 {
+            var expanded : string = _cal_shorthand(words[0])
+            if expanded.len() > 0 {
+                words = _cal_words(expanded)
+            }
+        }
+        if words.len() == 0 {
+            throw _cal_fail("not a calendar event: '" + text + "' (\"Mon..Fri 08:00\", \"daily\")")
+        }
+        var date : string = "*-*-*"
+        var clock : string = "00:00:00"
+        var i : int32 = 0
+        if not words[0].contains("-") and not words[0].contains("~") and not words[0].contains(":") {
+            e._weekdays = _cal_weekdays(words[0], text)
+            i = 1
+        }
+        var has_date : bool = false
+        var has_time : bool = false
+        while i < words.len() {
+            var w : string = words[i]
+            if w.contains(":") and not has_time {
+                clock = w
+                has_time = true
+            } else if (w.contains("-") or w.contains("~")) and not has_date and not has_time {
+                date = w
+                has_date = true
+            } else {
+                throw _cal_fail("not a calendar event: '" + text + "' ('" + w + "' is out of place: weekdays, then a date, then a time, then a zone)")
+            }
+            i += 1
+        }
+        e._read_date(date, text)
+        e._read_clock(clock, text)
+        return e
+    }
+
+    fn _read_date(date : string, text : string) var {
+        var sep : int32 = date.find("~")
+        var head : string = date
+        var day : string = ""
+        if sep >= 0 {
+            self._from_end = true
+            head = date.substring(0, sep)
+            day = date.substring(sep + 1, date.len())
+        } else {
+            var last : int32 = -1
+            var i : int32 = 0
+            for var c in date.chars() {
+                if c == '-' {
+                    last = i
+                }
+                i += 1
+            }
+            if last < 0 {
+                throw _cal_fail("not a calendar event: '" + text + "' ('" + date + "' is no date: \"*-*-01\", \"*-02~01\")")
+            }
+            head = date.substring(0, last)
+            day = date.substring(last + 1, date.len())
+        }
+        var ym : array<string> = head.split("-")
+        if ym.len() == 1 {
+            self._years = [_CalRange(0, 9999, 1, true)]
+            self._months = _cal_component(ym[0], 1, 12, text)
+        } else if ym.len() == 2 {
+            self._years = _cal_component(ym[0], 1970, 9999, text)
+            self._months = _cal_component(ym[1], 1, 12, text)
+        } else {
+            throw _cal_fail("not a calendar event: '" + text + "' ('" + date + "' is no date)")
+        }
+        self._days = _cal_component(day, 1, 31, text)
+    }
+
+    fn _read_clock(clock : string, text : string) var {
+        var parts : array<string> = clock.split(":")
+        if parts.len() != 2 and parts.len() != 3 {
+            throw _cal_fail("not a calendar event: '" + text + "' ('" + clock + "' is no time: \"08:00\", \"*:00:00\")")
+        }
+        self._hours = _cal_component(parts[0], 0, 23, text)
+        self._minutes = _cal_component(parts[1], 0, 59, text)
+        if parts.len() == 3 {
+            if parts[2].contains(".") {
+                throw _cal_fail("not a calendar event: '" + text + "' (a second is whole in Koloq: no fraction)")
+            }
+            self._seconds = _cal_component(parts[2], 0, 59, text)
+        } else {
+            self._seconds = [_CalRange(0, 0, 1, false)]
+        }
+    }
+
+    /#
+    The first instant of the event after `at_ms`, to the second.
+
+    The event names local times of its zone; when the zone changes its offset, a local time is
+    not always one instant, and the event follows `DateTime`:
+    - a time the clocks jump over (daylight saving time begins) comes **moved forward by the
+      length of the jump**: `02:30` daily, on the day Europe/Paris jumps from 02:00 to 03:00,
+      comes at 03:30 (+02:00) -- the event is not lost that day;
+    - a time the clocks go back over (daylight saving time ends) comes **once, at its first
+      occurrence**: `02:30` daily, on the day Europe/Paris goes back from 03:00 to 02:00, comes
+      at 02:30 (+02:00), and not again an hour later. An event that names every hour comes once
+      in the hour repeated.
+    The next instant is the earliest of the instants so named after `at_ms`: no instant of the
+    event is skipped, around a change of offset or not.
+    @param at_ms  An instant, in milliseconds since 1970 (UTC): `datetime.instant("now")`,
+                  or the instant the event last came.
+    @returns      The next instant of the event after `at_ms`, in milliseconds since 1970;
+                  `-1` when there is none (`2025-*-* 00:00` after 2025, `*-02-30`).
+    #/
+    fn next_after(at_ms : int64) -> int64 {
+        var from_s : int64 = at_ms /: 1000 + 1
+        var start : DateTime = DateTime._from_utc_epoch_nanos(from_s * 1_000_000_000, self._zone)
+        var y0 : int32 = start.date().year()
+        var m0 : int32 = cast<int32>(start.date().month())
+        var d0 : int32 = start.date().day()
+        var h0 : int32 = start.time().hour()
+        var mi0 : int32 = start.time().minute()
+        var s0 : int32 = start.time().second()
+        var y : int32 = y0
+        while y <= y0 + 400 and y <= 9999 {
+            if _cal_holds(self._years, y) {
+                var m : int32 = 1
+                if y == y0 {
+                    m = m0
+                }
+                while m <= 12 {
+                    if _cal_holds(self._months, m) {
+                        var dim : int32 = _days_in_month(cast<int64>(y), m)
+                        var d : int32 = 1
+                        if y == y0 and m == m0 {
+                            d = d0
+                        }
+                        while d <= dim {
+                            var dv : int32 = d
+                            if self._from_end {
+                                dv = dim - d + 1
+                            }
+                            var today : bool = y == y0 and m == m0 and d == d0
+                            if _cal_holds(self._days, dv) and (self._weekdays.len() == 0 or _cal_holds(self._weekdays, cast<int32>(Date(y, m, d).weekday()))) {
+                                var found : int64 = self._first_in_day(y, m, d, today, h0, mi0, s0, from_s)
+                                if found >= 0 {
+                                    return found
+                                }
+                            }
+                            d += 1
+                        }
+                    }
+                    m += 1
+                }
+            }
+            y += 1
+        }
+        return -1
+    }
+
+    // The first instant of the event on the day y-m-d, from h0:mi0:s0 when it is the first
+    // day, at or after `from_s` (seconds since 1970); -1 for none. On a day the zone changes
+    // its offset, the local times do not come in the order of their instants (a time the
+    // clocks jump over is moved forward, a time they go back over is its first occurrence):
+    // every time of the day is weighed and the earliest instant kept. Any other day, the
+    // first time found is the earliest.
+    fn _first_in_day(y : int32, m : int32, d : int32, first_day : bool, h0 : int32, mi0 : int32, s0 : int32, from_s : int64) -> int64 {
+        var midnight : int64 = _days_from_civil(cast<int64>(y), m, d) * 86_400_000_000_000
+        var day : int64 = 86_400_000_000_000
+        var regular : bool = self._zone.offset_at(time.WallTime.from_nanos(midnight - day, 0)).as_nanos() == self._zone.offset_at(time.WallTime.from_nanos(midnight + 2 * day, 0)).as_nanos()
+        var best : int64 = -1
+        // On a day the offset changes, from midnight: a time before h0:mi0:s0 may come after it.
+        var from_start : bool = first_day and regular
+        var h : int32 = 0
+        if from_start {
+            h = h0
+        }
+        while h <= 23 {
+            if _cal_holds(self._hours, h) {
+                var mi : int32 = 0
+                if from_start and h == h0 {
+                    mi = mi0
+                }
+                while mi <= 59 {
+                    if _cal_holds(self._minutes, mi) {
+                        var s : int32 = 0
+                        if from_start and h == h0 and mi == mi0 {
+                            s = s0
+                        }
+                        while s <= 59 {
+                            if _cal_holds(self._seconds, s) {
+                                var ns : int64 = DateTime(Date(y, m, d), Time(h, mi, s, 0), self._zone)._to_utc_epoch_nanos()
+                                if ns /: 1_000_000_000 >= from_s and (best < 0 or ns /: 1_000_000 < best) {
+                                    best = ns /: 1_000_000
+                                    if regular {
+                                        return best
+                                    }
+                                }
+                            }
+                            s += 1
+                        }
+                    }
+                    mi += 1
+                }
+            }
+            h += 1
+        }
+        return best
+    }
+
+    /#
+    The event in its normalized form, as `parse` reads it back: the weekdays, then
+    `year-month-day` (`~` before a day counted from the end), then `hour:minute:second`,
+    then the zone given to `parse`: `"Mon..Fri *-*-* 08:00:00"`, `"*-*-01 00:00:00"`.
+    @returns  The text of the event.
+    #/
+    fn to_string() -> string {
+        var out : string = ""
+        if self._weekdays.len() > 0 {
+            var items : array<string> = []
+            for var r in self._weekdays {
+                if r.first == r.last {
+                    items.append(_cal_weekday_name(r.first))
+                } else {
+                    items.append(_cal_weekday_name(r.first) + ".." + _cal_weekday_name(r.last))
+                }
+            }
+            out = items.join(",") + " "
+        }
+        var sep : string = "-"
+        if self._from_end {
+            sep = "~"
+        }
+        out = out + _cal_show(self._years, 4) + "-" + _cal_show(self._months, 2) + sep + _cal_show(self._days, 2)
+        out = out + " " + _cal_show(self._hours, 2) + ":" + _cal_show(self._minutes, 2) + ":" + _cal_show(self._seconds, 2)
+        if self._zone_text.len() > 0 {
+            out = out + " " + self._zone_text
+        }
+        return out
+    }
+}
+
+fn _cal_holds(ranges : array<_CalRange>, v : int32) -> bool {
+    for var r in ranges {
+        if r.holds(v) {
+            return true
+        }
+    }
+    return false
+}
+
+fn _cal_pad(n : int32, width : int32) -> string {
+    var s : string = "{n}"
+    while s.len() < width {
+        s = "0" + s
+    }
+    return s
+}
+
+fn _cal_show(ranges : array<_CalRange>, width : int32) -> string {
+    var items : array<string> = []
+    for var r in ranges {
+        if r.star and r.step == 1 {
+            items.append("*")
+        } else if r.star {
+            items.append("*/{r.step}")
+        } else {
+            var item : string = _cal_pad(r.first, width)
+            if r.last != r.first and not r.open {
+                item = item + ".." + _cal_pad(r.last, width)
+            }
+            if r.step > 1 {
+                item = item + "/{r.step}"
+            }
+            items.append(item)
+        }
+    }
+    return items.join(",")
+}
+
+// The expansion of a shorthand, or "" when `w` is none.
+fn _cal_shorthand(w : string) -> string {
+    if w == "minutely" {
+        return "*-*-* *:*:00"
+    }
+    if w == "hourly" {
+        return "*-*-* *:00:00"
+    }
+    if w == "daily" {
+        return "*-*-* 00:00:00"
+    }
+    if w == "weekly" {
+        return "Mon *-*-* 00:00:00"
+    }
+    if w == "monthly" {
+        return "*-*-01 00:00:00"
+    }
+    if w == "yearly" or w == "annually" {
+        return "*-01-01 00:00:00"
+    }
+    if w == "quarterly" {
+        return "*-01,04,07,10-01 00:00:00"
+    }
+    if w == "semiannually" {
+        return "*-01,07-01 00:00:00"
+    }
+    return ""
+}
+
+// A component: `*`, `*/step`, values, lists, ranges, repetitions, within [low, high].
+fn _cal_component(spec : string, low : int32, high : int32, text : string) -> array<_CalRange> {
+    var out : array<_CalRange> = []
+    for var item in spec.split(",") {
+        var step : int32 = 1
+        var body : string = item
+        var slash : int32 = item.find("/")
+        if slash >= 0 {
+            step = _cal_int(item.substring(slash + 1, item.len()))
+            body = item.substring(0, slash)
+            if step < 1 {
+                throw _cal_fail("not a calendar event: '" + text + "' ('" + item + "': a repetition is a positive number)")
+            }
+        }
+        if body == "*" {
+            out.append(_CalRange(low, high, step, true))
+            continue
+        }
+        var dots : int32 = body.find("..")
+        var first : int32 = -1
+        var last : int32 = -1
+        if dots >= 0 {
+            first = _cal_int(body.substring(0, dots))
+            last = _cal_int(body.substring(dots + 2, body.len()))
+        } else {
+            first = _cal_int(body)
+            last = first
+            if slash >= 0 {
+                last = high
+            }
+        }
+        if first < low or last > high or first < 0 or last < first {
+            throw _cal_fail("not a calendar event: '" + text + "' ('" + item + "' is out of {low}..{high})")
+        }
+        var r : _CalRange = _CalRange(first, last, step, false)
+        r.open = slash >= 0 and dots < 0
+        out.append(r)
+    }
+    return out
+}
+
+// Weekdays: names and ranges, comma-separated.
+fn _cal_weekdays(spec : string, text : string) -> array<_CalRange> {
+    var out : array<_CalRange> = []
+    for var item in spec.split(",") {
+        var dots : int32 = item.find("..")
+        var first : int32 = 0
+        var last : int32 = 0
+        if dots >= 0 {
+            first = _cal_weekday(item.substring(0, dots))
+            last = _cal_weekday(item.substring(dots + 2, item.len()))
+        } else {
+            first = _cal_weekday(item)
+            last = first
+        }
+        if first == 0 or last == 0 or last < first {
+            throw _cal_fail("not a calendar event: '" + text + "' ('" + item + "' is no weekday: \"Mon\", \"Mon..Fri\")")
+        }
+        out.append(_CalRange(first, last, 1, false))
+    }
+    return out
+}

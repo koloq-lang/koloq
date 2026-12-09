@@ -1,0 +1,533 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-mcp — snippets: koloq_check_snippet (2.3), koloq_run_snippet (2.4), the diagnostic object (3.2)
+// ===========================================================================
+
+program kqmcp
+
+import io
+import kqtc.names
+import io.file
+import os
+import fs
+import fs.temp
+import sort
+import text
+import time
+import process
+import ai
+import ai.schema
+import encoding.json
+import kqtc.diag.diagnostic
+import kqtc.driver
+
+/# The limits of a snippet (2.2 rule 1) and of a run's outputs (4.3). #/
+const SNIPPET_MAX_BYTES : int32 = 1048576
+const SNIPPET_MAX_FILES : int32 = 64
+const OUTPUT_MAX_CHARS : int32 = 65536
+
+/# The schema of a snippet's files: an object from path to text. #/
+fn files_schema() -> ai.schema.Schema {
+    return ai.schema.from_json(encoding.json.parse("{{\"type\":\"object\",\"description\":\"Several files: each key a relative path ending in .kq, with /, without .. nor a leading /; each value the file's text.\",\"additionalProperties\":{{\"type\":\"string\"}}}}"))
+}
+
+/# Whether `path` is a snippet path (2.2): relative, `/`, ending in `.kq`, no `..`, no empty part. #/
+fn valid_snippet_path(path : string) -> bool {
+    if not path.ends_with(kqtc.names.source_ext()) or path.starts_with("/") or path.contains("\\") or path.contains(":") {
+        return false
+    }
+    for var part in path.split("/") {
+        if part == "" or part == "." or part == ".." {
+            return false
+        }
+    }
+    return true
+}
+
+/# The snippet of `args` (2.2): its paths, in order, and their texts; a broken rule is an error of the call. #/
+class Snippet {
+    var paths : array<string>
+    var texts : array<string>
+
+    fn init(args : encoding.json.JsonValue) var {
+        self.paths = []
+        self.texts = []
+        var has_source : bool = args.is_object() and args.has("source")
+        var has_files : bool = args.is_object() and args.has("files")
+        if has_source == has_files {
+            throw CallError("give the code as source or as files, not both and not neither")
+        }
+        if has_source {
+            if not args["source"].is_string() {
+                throw CallError("source must be a string")
+            }
+            self.paths.append("main.kq")
+            self.texts.append(args["source"].as_string())
+        } else {
+            var f : encoding.json.JsonValue = args.get("files")
+            if not f.is_object() {
+                throw CallError("files must be an object, from path to text")
+            }
+            for var key in f.keys() {
+                if not valid_snippet_path(key) {
+                    throw CallError("invalid path in files: " + key + " (relative, with /, ending in .kq, without ..)")
+                }
+                if not f.get(key).is_string() {
+                    throw CallError("the text of " + key + " must be a string")
+                }
+                self.paths.append(key)
+                self.texts.append(f.get(key).as_string())
+            }
+            if self.paths.len() == 0 {
+                throw CallError("files is empty")
+            }
+        }
+        if self.paths.len() > SNIPPET_MAX_FILES {
+            throw CallError("a snippet holds at most 64 files")
+        }
+        // The limit is on the text as written to the files: its UTF-8 bytes.
+        var total : int32 = 0
+        for var t in self.texts {
+            total = total + t.encode_utf8().len()
+        }
+        if total > SNIPPET_MAX_BYTES {
+            throw CallError("a snippet holds at most 1 MiB of text")
+        }
+    }
+
+    /# The module a `module` snippet declares: the name after `module` on the first line that has one, "" when none. #/
+    fn module_name() -> string {
+        for var t in self.texts {
+            for var line in t.split("\n") {
+                var s : string = line.trim()
+                if s.starts_with("module ") {
+                    return s.substring(7, s.len()).trim()
+                }
+            }
+        }
+        return ""
+    }
+}
+
+/# A snippet compiled in its own directory (4.1): the diagnostics, and where the program is when it built. #/
+class Compiled {
+    var ok : bool
+    var diagnostics : encoding.json.JsonValue
+    var nxe_path : string
+
+    fn init() var {
+        self.ok = false
+        self.diagnostics = encoding.json.json_array()
+        self.nxe_path = ""
+    }
+}
+
+/# The severity's name in the diagnostic object (3.2). #/
+fn severity_name(s : enum kqtc.diag.diagnostic.Severity) -> string {
+    if s == kqtc.diag.diagnostic.Severity.ERROR {
+        return "error"
+    }
+    if s == kqtc.diag.diagnostic.Severity.WARNING {
+        return "warning"
+    }
+    return "note"
+}
+
+/# `path` without the directory `root` it is in (2.2 rule 4): the snippet's own path. Under
+Windows a path may come with `\` (the debugger's are native) and a drive of either case. #/
+fn relative_to(path : string, root : string) -> string {
+    var prefix : string = root + "/"
+    if path.starts_with(prefix) {
+        return path.substring(prefix.len(), path.len())
+    }
+    if os.platform() == "windows" {
+        var p : string = path.replace("\\", "/")
+        var r : string = root.replace("\\", "/") + "/"
+        if p.lower().starts_with(r.lower()) {
+            return p.substring(r.len(), p.len())
+        }
+    }
+    if path.starts_with("./") {
+        return path.substring(2, path.len())
+    }
+    return path
+}
+
+/# The diagnostic object (3.2) of `d`, its file relative to `root`. #/
+fn diagnostic_json(var ctx : Context, d : kqtc.diag.diagnostic.Diagnostic, root : string) -> encoding.json.JsonValue {
+    var j : encoding.json.JsonValue = encoding.json.json_object()
+    var file : string = ""
+    if d.span.file != "" {
+        file = relative_to(d.span.file, root)
+    }
+    j.set("file", encoding.json.json_string(file))
+    j.set("line", encoding.json.json_int(cast<int64>(d.span.line)))
+    j.set("column", encoding.json.json_int(cast<int64>(d.span.column)))
+    j.set("end_line", encoding.json.json_int(cast<int64>(d.span.line)))
+    j.set("end_column", encoding.json.json_int(cast<int64>(d.span.column + d.span.length)))
+    j.set("severity", encoding.json.json_string(severity_name(d.severity)))
+    j.set("code", encoding.json.json_string(d.code))
+    j.set("message", encoding.json.json_string(d.message))
+    var notes : encoding.json.JsonValue = encoding.json.json_array()
+    for var n in d.notes {
+        var nj : encoding.json.JsonValue = encoding.json.json_object()
+        var nfile : string = ""
+        if n.span.file != "" {
+            nfile = relative_to(n.span.file, root)
+        }
+        nj.set("file", encoding.json.json_string(nfile))
+        nj.set("line", encoding.json.json_int(cast<int64>(n.span.line)))
+        nj.set("column", encoding.json.json_int(cast<int64>(n.span.column)))
+        nj.set("message", encoding.json.json_string(n.message))
+        notes.push(nj)
+    }
+    j.set("notes", notes)
+    var suggestion : string = d.suggestion
+    if suggestion == "" {
+        suggestion = ctx.library.close_names_for(d.code, d.message)
+    }
+    j.set("suggestion", encoding.json.json_string(suggestion))
+    j.set("guide", encoding.json.json_string(ctx.guide.code_entry(d.code)))
+    return j
+}
+
+/# A diagnostic object without a place: an error of the build that is not the compiler's (a link error). #/
+fn plain_error_json(message : string, severity : string = "error") -> encoding.json.JsonValue {
+    var j : encoding.json.JsonValue = encoding.json.json_object()
+    j.set("file", encoding.json.json_string(""))
+    j.set("line", encoding.json.json_int(0))
+    j.set("column", encoding.json.json_int(0))
+    j.set("end_line", encoding.json.json_int(0))
+    j.set("end_column", encoding.json.json_int(0))
+    j.set("severity", encoding.json.json_string(severity))
+    j.set("code", encoding.json.json_string(""))
+    j.set("message", encoding.json.json_string(message))
+    j.set("notes", encoding.json.json_array())
+    j.set("suggestion", encoding.json.json_string(""))
+    j.set("guide", encoding.json.json_string(""))
+    return j
+}
+
+/#
+Compile `snippet` in the directory `dir` (4.1): a program (`-kqx`) or, `kind` "module", a
+library (`-kqs`) whose files are the module they declare. `warn_doc` as `kqc --warn-doc`.
+#/
+fn compile_snippet(var ctx : Context, snippet : Snippet, dir : string, kind : string, warn_doc : string) -> Compiled {
+    var c : Compiled = Compiled()
+    var source_root : string = dir + "/src"
+    var root : string = source_root
+    var module_name : string = ""
+    if kind == "module" {
+        module_name = snippet.module_name()
+        if module_name == "" {
+            throw CallError("a module snippet declares its module (module <name>) in one of its files")
+        }
+        root = source_root + "/" + module_name.replace(".", "/")
+    }
+    var files : array<string> = []
+    var i : int32 = 0
+    while i < snippet.paths.len() {
+        var path : string = root + "/" + snippet.paths[i]
+        fs.mkdir_all(kqtc.driver.dir_name(path))
+        io.file.write_file(path, snippet.texts[i])
+        if not snippet.paths[i].contains("/") {
+            files.append(path)
+        }
+        i = i + 1
+    }
+    var options : kqtc.driver.BuildOptions = kqtc.driver.BuildOptions()
+    options.source_dir = source_root
+    options.debug_root = root
+    options.output_dir = dir + "/out"
+    options.cache_dir = dir + "/cache"
+    options.lib_dirs = [ctx.lib_dir]
+    options.warn_doc = warn_doc
+    options.jobs = 1
+    fs.mkdir_all(options.output_dir)
+    var result : kqtc.driver.BuildResult = kqtc.driver.BuildResult()
+    if kind == "module" {
+        result = kqtc.driver.build_module(options, module_name)
+    } else {
+        if files.len() == 0 {
+            throw CallError("a program snippet has at least one file at its top level (main.kq)")
+        }
+        // the modules of its directories first, as libraries the program imports (2.2 rule 2)
+        var failed : array<kqtc.driver.BuildResult> = build_local_modules(ctx, root, dir, warn_doc)
+        if failed.len() > 0 {
+            for var r in failed {
+                add_diagnostics(ctx, c, r, root)
+            }
+            return c
+        }
+        options.lib_dirs = [dir + "/libs", ctx.lib_dir]
+        result = kqtc.driver.build_program(options, "main", files)
+    }
+    add_diagnostics(ctx, c, result, root)
+    c.ok = result.ok
+    if result.ok and kind != "module" {
+        c.nxe_path = options.output_dir + "/main.kqx"
+    }
+    return c
+}
+
+/# The diagnostics of the build `result` into `c`, their files relative to `root`. #/
+fn add_diagnostics(var ctx : Context, var c : Compiled, result : kqtc.driver.BuildResult, root : string) {
+    for var u in result.units {
+        for var d in u.bag.sorted() {
+            c.diagnostics.push(diagnostic_json(ctx, d, root))
+        }
+        if u.bag.truncated {
+            // The line kqc prints when a unit hit its limit, a last note (3.2 rule 2).
+            var hidden : int32 = u.bag.error_count() + u.bag.warning_count() - u.bag.count()
+            c.diagnostics.push(plain_error_json("({hidden} more not shown)", "note"))
+        }
+    }
+    for var e in result.errors {
+        c.diagnostics.push(plain_error_json(e.replace(root + "/", "")))
+    }
+}
+
+/#
+Build the modules of the directories of a program snippet (`root/<name>/`) into
+`dir/libs`, as libraries: a module that imports another is built after it (passes until
+none builds any more). The builds that still fail, empty when all built.
+#/
+fn build_local_modules(var ctx : Context, root : string, dir : string, warn_doc : string) -> array<kqtc.driver.BuildResult> {
+    var pending : array<string> = []
+    for var name in sort.sorted<string>(fs.list_dir(root)) {
+        if fs.is_dir(root + "/" + name) and kqtc.driver.tree_nx_files(root + "/" + name).len() > 0 {
+            pending.append(name)
+        }
+    }
+    var failed : array<kqtc.driver.BuildResult> = []
+    var progress : bool = true
+    while pending.len() > 0 and progress {
+        progress = false
+        failed = []
+        var still : array<string> = []
+        for var name in pending {
+            var o : kqtc.driver.BuildOptions = kqtc.driver.BuildOptions()
+            o.source_dir = root
+            o.debug_root = root
+            o.output_dir = dir + "/libs"
+            o.cache_dir = dir + "/cache"
+            o.lib_dirs = [dir + "/libs", ctx.lib_dir]
+            o.warn_doc = warn_doc
+            o.jobs = 1
+            fs.mkdir_all(o.output_dir)
+            var r : kqtc.driver.BuildResult = kqtc.driver.build_module(o, name)
+            if r.ok {
+                progress = true
+            } else {
+                still.append(name)
+                failed.append(r)
+            }
+        }
+        pending = still
+    }
+    return failed
+}
+
+/# Whether `c` has a diagnostic of severity `error`. #/
+fn has_error(c : Compiled) -> bool {
+    var i : int32 = 0
+    while i < c.diagnostics.len() {
+        if c.diagnostics[i]["severity"].as_string() == "error" {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/# A fresh private directory for one call (4.1), removed when the call ends. #/
+fn call_dir() -> fs.temp.TempDir {
+    return fs.temp.create_dir("nxmcp_", "", "", true)
+}
+
+class CheckTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_check_snippet", "Compile Koloq code without running it and return its diagnostics (errors and warnings, with the guide's section for each code). The code sees the standard library only.",
+            ai.schema.object()
+                .optional("source", ai.schema.text("One file, named main.kq."))
+                .optional("files", files_schema())
+                .optional("kind", ai.schema.enumeration(["program", "module"], "A program (default), or a library: its files form the module their module declaration names."))
+                .optional("warn_doc", ai.schema.enumeration(["off", "basic", "strict"], "Check the documentation comments, as kqc --warn-doc (default off).")))
+        // it reads, and changes nothing: no confirmation asked for it
+        self.set_hints(true, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var snippet : Snippet = Snippet(args)
+        var dir : fs.temp.TempDir = call_dir()
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        try {
+            var c : Compiled = compile_snippet(self.ctx, snippet, dir.path, arg_string(args, "kind", "program"), arg_string(args, "warn_doc", "off"))
+            out.set("ok", encoding.json.json_bool(c.ok and not has_error(c)))
+            out.set("diagnostics", c.diagnostics)
+        } finally {
+            dir.remove()
+        }
+        return out
+    }
+}
+
+/# The sandbox of macOS: everything allowed but the network. #/
+const MACOS_NO_NETWORK : string = "(version 1)(allow default)(deny network*)"
+
+/#
+How a program is started without network here (4.5 rule 1), as the words put before it:
+`unshare -rn` under Linux (unprivileged user namespaces), `sandbox-exec -p <profile>` under
+macOS; none elsewhere, or when the probe fails.
+#/
+fn network_isolation() -> array<string> {
+    if can_isolate(["unshare", "-rn"]) {
+        return ["unshare", "-rn"]
+    }
+    if can_isolate(["sandbox-exec", "-p", MACOS_NO_NETWORK]) {
+        return ["sandbox-exec", "-p", MACOS_NO_NETWORK]
+    }
+    return []
+}
+
+/# The program `prog` with `argv`, started under the isolation of the context. #/
+fn isolated(ctx : Context, prog : string, argv : array<string>) -> process.Command {
+    var cmd : process.Command = process.Command.create(ctx.isolation[0])
+    var all : array<string> = []
+    var i : int32 = 1
+    while i < ctx.isolation.len() {
+        all.append(ctx.isolation[i])
+        i = i + 1
+    }
+    all.append(prog)
+    all.extend(argv)
+    _ = cmd.args(all)
+    return cmd
+}
+
+/# Whether `true` runs under the words `prefix`. #/
+fn can_isolate(prefix : array<string>) -> bool {
+    try {
+        var probe : process.Command = process.Command.create(prefix[0])
+        var rest : array<string> = []
+        var i : int32 = 1
+        while i < prefix.len() {
+            rest.append(prefix[i])
+            i = i + 1
+        }
+        rest.append("true")
+        _ = probe.args(rest)
+        var out : process.Output = probe.output_timeout(time.Duration.from_seconds(5))
+        return out.code == 0
+    } catch (e : Exception) {
+        return false
+    }
+    return false
+}
+
+/# `text` cut after OUTPUT_MAX_CHARS characters (4.3), and whether it was. #/
+fn cut(text : string) -> string {
+    if text.len() > OUTPUT_MAX_CHARS {
+        return text.substring(0, OUTPUT_MAX_CHARS)
+    }
+    return text
+}
+
+/#
+Run the program `nxe` (4.2, 4.3): in `dir`, its HOME and TMPDIR, with only PATH, LANG and
+the toolchain's variables, `stdin` as its whole input, ended after `timeout_ms`; the
+result's run fields (2.4) set in `out`.
+#/
+fn run_program(ctx : Context, nxe : string, dir : string, args : array<string>, stdin : string, timeout_ms : int64, var out : encoding.json.JsonValue) {
+    var argv : array<string> = ["--heap-size", ctx.options.run_heap, nxe]
+    argv.extend(args)
+    var cmd : process.Command = process.Command.create(ctx.nvm())
+    if ctx.no_network {
+        cmd = isolated(ctx, ctx.nvm(), argv)
+    } else {
+        _ = cmd.args(argv)
+    }
+    _ = cmd.current_dir(dir)
+    _ = cmd.env_clear()
+    _ = cmd.env("PATH", os.get_env_or("PATH", "/usr/bin:/bin"))
+    _ = cmd.env("HOME", dir)
+    _ = cmd.env("TMPDIR", dir)
+    _ = cmd.env("LANG", os.get_env_or("LANG", "C.UTF-8"))
+    _ = cmd.env("KOLOQ_STD_LIB", ctx.lib_dir)
+    _ = cmd.env("KOLOQ_STD_BIN", ctx.bin_dir)
+    _ = cmd.input(stdin)
+    var start : time.Instant = time.monotonic()
+    try {
+        var res : process.Output = cmd.output_timeout(time.Duration.from_millis(timeout_ms))
+        var so : string = process.stdout_string(res)
+        var se : string = process.stderr_string(res)
+        out.set("exit_code", encoding.json.json_int(cast<int64>(res.code)))
+        out.set("stdout", encoding.json.json_string(cut(so)))
+        out.set("stderr", encoding.json.json_string(cut(se)))
+        out.set("timed_out", encoding.json.json_bool(false))
+        out.set("truncated", encoding.json.json_bool(so.len() > OUTPUT_MAX_CHARS or se.len() > OUTPUT_MAX_CHARS))
+    } catch (e : process.ProcessTimeoutException) {
+        out.set("exit_code", encoding.json.json_null())
+        out.set("stdout", encoding.json.json_string(""))
+        out.set("stderr", encoding.json.json_string(""))
+        out.set("timed_out", encoding.json.json_bool(true))
+        out.set("truncated", encoding.json.json_bool(false))
+    }
+    out.set("duration_ms", encoding.json.json_int(start.elapsed().as_millis()))
+}
+
+/# The `timeout_ms` of `args`, at most `--run-timeout` (4.3). Absent, `fallback` capped at `--run-timeout`. #/
+fn timeout_of(ctx : Context, args : encoding.json.JsonValue, fallback : int64) -> int64 {
+    var t : int64 = arg_int(args, "timeout_ms", fallback)
+    if not (args.is_object() and args.has("timeout_ms")) and t > ctx.options.run_timeout_ms {
+        t = ctx.options.run_timeout_ms
+    }
+    if t <= 0 {
+        throw CallError("timeout_ms must be positive")
+    }
+    if t > ctx.options.run_timeout_ms {
+        throw CallError("timeout_ms is at most " + ctx.options.run_timeout_ms.to_string() + " (koloq-mcp --run-timeout)")
+    }
+    return t
+}
+
+class RunTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_run_snippet", "Compile a Koloq program and run it: its exit code, standard output and error. The code sees the standard library only; it runs in a fresh directory, without the server's environment, with a time and memory limit.",
+            ai.schema.object()
+                .optional("source", ai.schema.text("One file, named main.kq."))
+                .optional("files", files_schema())
+                .optional("args", ai.schema.list(ai.schema.text(), "The program's arguments."))
+                .optional("stdin", ai.schema.text("The program's standard input; it ends after this text."))
+                .optional("timeout_ms", ai.schema.integer("The longest run, in milliseconds (default 10000).")))
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var snippet : Snippet = Snippet(args)
+        var timeout_ms : int64 = timeout_of(self.ctx, args, 10000)
+        var dir : fs.temp.TempDir = call_dir()
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        try {
+            var c : Compiled = compile_snippet(self.ctx, snippet, dir.path, "program", "off")
+            var built : bool = c.ok and not has_error(c)
+            out.set("compiled", encoding.json.json_bool(built))
+            out.set("diagnostics", c.diagnostics)
+            if built {
+                var work : string = dir.path_in("run")
+                fs.mkdir_all(work)
+                run_program(self.ctx, c.nxe_path, work, arg_strings(args, "args"), arg_string(args, "stdin", ""), timeout_ms, out)
+            } else {
+                out.set("exit_code", encoding.json.json_null())
+                out.set("stdout", encoding.json.json_string(""))
+                out.set("stderr", encoding.json.json_string(""))
+                out.set("timed_out", encoding.json.json_bool(false))
+                out.set("truncated", encoding.json.json_bool(false))
+                out.set("duration_ms", encoding.json.json_int(0))
+            }
+        } finally {
+            dir.remove()
+        }
+        return out
+    }
+}

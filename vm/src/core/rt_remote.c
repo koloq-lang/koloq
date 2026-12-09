@@ -1,0 +1,1495 @@
+/* Copyright (c) 2026 Koloq contributors
+ * SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* rt_remote.c -- a call between two nodes (remote.h): MESSAGE written for a call through a proxy,
+ * read for an actor of this node, REPLY written for its answer and read for the call that waits.
+ *
+ * The frames come on the links' reader threads, which hold no CPU: what a frame carries is read in
+ * a transit heap typed by the program's types (kqvm_value_transfer_blank), and handed to the actor
+ * or to the waiter as a value in transit, as a message of this process hands its arguments. The
+ * tables -- the identities bound, the calls waiting, the sequences -- are under one mutex. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "blake3.h"
+#include "kqvm/actor.h"
+#include "kqvm/actor_glue.h"
+#include "kqvm/call_context.h"
+#include "kqvm/cpu.h"
+#include "kqvm/determinism.h"
+#include "kqvm/frame.h"
+#include "kqvm/frozen.h"
+#include "kqvm/link.h"
+#include "kqvm/native.h"
+#include "kqvm/remote.h"
+#include "kqvm/vm.h"
+#include "runtime_internal.h"
+
+#define KQVM_REMOTE_NAME_MAX 512u
+#define KQVM_REMOTE_CALLER_ACTOR 1u     /* mesh.CallerKind */
+#define KQVM_REMOTE_CALLER_PROGRAM 2u
+
+/* An actor of this node known by its identity. */
+typedef struct kqvm_remote_binding {
+    char* url;
+    uint64_t epoch;
+    uint64_t since;              /* the epoch its incarnation began at (3.1 r. 15 bis) */
+    uint64_t actor_id;
+    struct kqvm_remote_binding* next;
+} kqvm_remote_binding_t;
+
+/* A call gone out that waits for its reply: its correlation (the MESSAGE carries it), its link and
+ * the number of its frame there, which a REFUSAL or a NOT-HERE names. */
+typedef struct kqvm_remote_call {
+    uint64_t correlation;
+    uint64_t link;
+    uint64_t frame;
+    char* target;                /* the actor's identity, for the exceptions */
+    uint64_t proxy;              /* the proxy it went through, which a NOT-HERE moves */
+    uint8_t* bytes;              /* its MESSAGE as written, sent again after a NOT-HERE (malloc'd) */
+    size_t len;
+    uint8_t redirects;           /* how many NOT-HEREs moved it already */
+    struct kqvm_remote_call* next;
+} kqvm_remote_call_t;
+
+/* The sequence of a pair: going out, a sender and a proxy, the next number; coming in, a link, a
+ * sender's identity and epoch, and an actor of this node, the last number taken. */
+typedef struct kqvm_remote_seq {
+    uint64_t a, b;               /* out: sender, proxy; in: link, actor */
+    char* sender;                /* in: the sender's identity ("" without one) */
+    uint64_t epoch;              /* in: the sender's epoch */
+    uint64_t number;
+    struct kqvm_remote_seq* next;
+} kqvm_remote_seq_t;
+
+/* A call from another node that its caller may cancel: the link and the call id it came with, and
+ * the token of its message (a reference held); or, `token` NULL, a cancellation that came before
+ * its message, kept until `keep_until_ns` (A.9 r. 35). */
+typedef struct kqvm_remote_cancel {
+    uint64_t link;
+    char* call_id;
+    kqvm_cancel_token_t* token;
+    uint64_t keep_until_ns;
+    struct kqvm_remote_cancel* next;
+} kqvm_remote_cancel_t;
+
+/* How long, and how many, cancellations that came before their message are kept: the caller's
+ * delay is not known before the message comes. */
+#define KQVM_REMOTE_EARLY_CANCEL_MS 60000u
+#define KQVM_REMOTE_EARLY_CANCEL_MAX 1024u
+
+/* How many NOT-HEREs may move one call to another node before it fails (a loop of moves ends). */
+#define KQVM_REMOTE_REDIRECTS_MAX 4u
+
+static pal_mutex_t* g_mutex = NULL;
+static kqvm_actor_registry_t* g_reg = NULL;
+static const kqvm_rtti_table_t* g_rtti = NULL;
+static const kqvm_globals_t* g_globals = NULL;
+static kqvm_remote_binding_t* g_bindings = NULL;
+static kqvm_remote_call_t* g_calls = NULL;
+static kqvm_remote_seq_t* g_out_seqs = NULL;
+static kqvm_remote_seq_t* g_in_seqs = NULL;
+static uint64_t g_late = 0;
+static uint64_t g_expired = 0;
+static kqvm_remote_cancel_t* g_cancels = NULL;
+static uint32_t g_early_cancels = 0;
+static uint32_t g_chained = 0;   /* the actors whose message from another node came with a chain */
+
+static void remote_on_frame(uint64_t link, int lane, uint8_t kind, const uint8_t* body, size_t len, void* arg);
+static void remote_on_lost(uint64_t link, int status, void* arg);
+static void write_control(uint64_t link, kqvm_frame_buf_t* b);
+
+void kqvm_remote_start(kqvm_cpu_t* cpu) {
+    /* the first call is the VM's, on the thread that adopts the first link */
+    if (g_mutex != NULL || cpu == NULL || cpu->actor_registry == NULL) return;
+    g_mutex = pal_mutex_create();
+    g_reg = cpu->actor_registry;
+    g_rtti = cpu->rtti;
+    g_globals = cpu->mem->globals;
+    kqvm_link_set_frame_handler(remote_on_frame, NULL);
+    kqvm_link_set_lost_handler(remote_on_lost, NULL);
+}
+
+uint64_t kqvm_remote_late_dropped(void) {
+    if (g_mutex == NULL) return 0;
+    pal_mutex_lock(g_mutex);
+    uint64_t n = g_late;
+    pal_mutex_unlock(g_mutex);
+    return n;
+}
+
+uint64_t kqvm_remote_expired_dropped(void) {
+    if (g_mutex == NULL) return 0;
+    pal_mutex_lock(g_mutex);
+    uint64_t n = g_expired;
+    pal_mutex_unlock(g_mutex);
+    return n;
+}
+
+void kqvm_remote_note_expired(void) {
+    if (g_mutex == NULL) return;
+    pal_mutex_lock(g_mutex);
+    g_expired++;
+    pal_mutex_unlock(g_mutex);
+}
+
+/* ---- The cancellations ------------------------------------------------------------------------ */
+
+static void cancel_free(kqvm_remote_cancel_t* e) {
+    if (e->token == NULL && g_early_cancels > 0) g_early_cancels--;
+    kqvm_cancel_token_release(e->token);
+    free(e->call_id);
+    free(e);
+}
+
+/* Under g_mutex: the entries no longer needed taken out -- a message gone (its token held by the
+ * table only), a cancellation kept past its time, or every entry of `link` when it is not 0. */
+static void cancels_purge_locked(uint64_t now_ns, uint64_t link) {
+    for (kqvm_remote_cancel_t** at = &g_cancels; *at != NULL;) {
+        kqvm_remote_cancel_t* e = *at;
+        int done = (link != 0 && e->link == link) ||
+                   (e->token != NULL ? !kqvm_cancel_token_shared(e->token) : now_ns >= e->keep_until_ns);
+        if (done) {
+            *at = e->next;
+            cancel_free(e);
+        } else {
+            at = &e->next;
+        }
+    }
+}
+
+/* Under g_mutex: the entry of `call_id` from `link`, taken out of the table; NULL for none. */
+static kqvm_remote_cancel_t* cancel_take_locked(uint64_t link, const kqvm_frame_str_t* call_id) {
+    for (kqvm_remote_cancel_t** at = &g_cancels; *at != NULL; at = &(*at)->next) {
+        kqvm_remote_cancel_t* e = *at;
+        if (e->link == link && strlen(e->call_id) == call_id->len &&
+            memcmp(e->call_id, call_id->bytes, call_id->len) == 0) {
+            *at = e->next;
+            return e;
+        }
+    }
+    return NULL;
+}
+
+/* Under g_mutex: `token` (a reference taken; NULL: a cancellation come first) kept under `call_id`
+ * from `link`; 0 when out of memory or, for a cancellation, when as many are kept already. */
+static int cancel_keep_locked(uint64_t link, const kqvm_frame_str_t* call_id, kqvm_cancel_token_t* token,
+                              uint64_t keep_until_ns) {
+    if (token == NULL && g_early_cancels >= KQVM_REMOTE_EARLY_CANCEL_MAX) return 0;
+    kqvm_remote_cancel_t* e = (kqvm_remote_cancel_t*)calloc(1, sizeof *e);
+    char* id = (char*)malloc(call_id->len + 1u);
+    if (e == NULL || id == NULL) {
+        free(e);
+        free(id);
+        return 0;
+    }
+    memcpy(id, call_id->bytes, call_id->len);
+    id[call_id->len] = '\0';
+    e->link = link;
+    e->call_id = id;
+    e->token = token;
+    e->keep_until_ns = keep_until_ns;
+    e->next = g_cancels;
+    g_cancels = e;
+    if (token == NULL) g_early_cancels++;
+    return 1;
+}
+
+/* A CANCEL: the message of its call cancelled -- not run if it still waits, seen at its next
+ * `await` if it runs; kept for its message when that has not come yet (A.9 r. 35). */
+static void on_cancel(uint64_t link, const uint8_t* body, size_t len) {
+    kqvm_frame_str_t call_id;
+    if (kqvm_frame_read_cancel(body, len, &call_id) != KQVM_FRAME_OK) return;
+    uint64_t now = kqvm_clock_monotonic_ns();
+    pal_mutex_lock(g_mutex);
+    cancels_purge_locked(now, 0);
+    kqvm_remote_cancel_t* e = cancel_take_locked(link, &call_id);
+    if (e == NULL) {
+        (void)cancel_keep_locked(link, &call_id, NULL, now + (uint64_t)KQVM_REMOTE_EARLY_CANCEL_MS * 1000000u);
+    } else if (e->token == NULL) {
+        e->next = g_cancels;   /* a second one: the first is kept as it was */
+        g_cancels = e;
+    } else {
+        (void)kqvm_cancel_token_cancel(e->token);
+        cancel_free(e);
+    }
+    pal_mutex_unlock(g_mutex);
+}
+
+int kqvm_remote_bind(kqvm_actor_registry_t* reg, uint64_t actor_id, const char* url, uint64_t epoch, uint64_t since) {
+    (void)reg;
+    if (g_mutex == NULL || url == NULL) return KQVM_REMOTE_BIND_FAILED;
+    kqvm_remote_binding_t* b = (kqvm_remote_binding_t*)calloc(1, sizeof *b);
+    char* u = strdup(url);
+    if (b == NULL || u == NULL) {
+        free(b);
+        free(u);
+        return KQVM_REMOTE_BIND_FAILED;
+    }
+    b->url = u;
+    b->epoch = epoch;
+    b->since = since;
+    b->actor_id = actor_id;
+    pal_mutex_lock(g_mutex);
+    for (kqvm_remote_binding_t* o = g_bindings; o != NULL; o = o->next) {
+        if (strcmp(o->url, url) == 0) {
+            /* one actor to an identity (3.1 r. 16) */
+            pal_mutex_unlock(g_mutex);
+            free(b);
+            free(u);
+            return KQVM_REMOTE_BIND_TAKEN;
+        }
+    }
+    b->next = g_bindings;
+    g_bindings = b;
+    pal_mutex_unlock(g_mutex);
+    return KQVM_REMOTE_BIND_OK;
+}
+
+int kqvm_remote_unbind(const char* url) {
+    if (g_mutex == NULL || url == NULL) return 0;
+    kqvm_remote_binding_t* gone = NULL;
+    pal_mutex_lock(g_mutex);
+    for (kqvm_remote_binding_t** at = &g_bindings; *at != NULL; at = &(*at)->next) {
+        if (strcmp((*at)->url, url) == 0) {
+            gone = *at;
+            *at = gone->next;
+            break;
+        }
+    }
+    pal_mutex_unlock(g_mutex);
+    if (gone == NULL) return 0;
+    free(gone->url);
+    free(gone);
+    return 1;
+}
+
+/* ---- A reference by its identity (3.4 r. 12) --------------------------------------------------- */
+
+int kqvm_remote_identity_of(kqvm_actor_registry_t* reg, uint64_t id, char* url, size_t cap, uint64_t* epoch) {
+    if (id == KQVM_ACTOR_NIL) return 0;
+    if ((id & KQVM_ACTOR_REMOTE_BIT) != 0) return kqvm_actor_proxy_describe(reg, id, url, cap, epoch);
+    if (g_mutex == NULL) return 0;   /* nothing bound yet */
+    int found = 0;
+    pal_mutex_lock(g_mutex);
+    for (kqvm_remote_binding_t* b = g_bindings; b != NULL && !found; b = b->next) {
+        if (b->actor_id == id) {
+            snprintf(url, cap, "%s", b->url);
+            *epoch = b->epoch;
+            found = 1;
+        }
+    }
+    pal_mutex_unlock(g_mutex);
+    return found;
+}
+
+uint64_t kqvm_remote_bound(const char* url) {
+    uint64_t local = KQVM_ACTOR_NIL;
+    if (g_mutex == NULL || url == NULL) return local;   /* nothing bound yet */
+    pal_mutex_lock(g_mutex);
+    for (kqvm_remote_binding_t* b = g_bindings; b != NULL && local == KQVM_ACTOR_NIL; b = b->next) {
+        if (strcmp(b->url, url) == 0) local = b->actor_id;
+    }
+    pal_mutex_unlock(g_mutex);
+    return local;
+}
+
+uint64_t kqvm_remote_reference(kqvm_actor_registry_t* reg, uint64_t link, const char* url, uint64_t epoch,
+                              const char* contract) {
+    if (reg == NULL) reg = g_reg;   /* read on a link's thread, for the program it runs */
+    if (reg == NULL) return KQVM_ACTOR_NIL;
+    uint64_t local = kqvm_remote_bound(url);
+    if (local != KQVM_ACTOR_NIL) return local;   /* the actor is on this node: itself */
+    uint64_t proxy = kqvm_actor_proxy_open(reg, url, epoch, contract);
+    if (proxy != 0 && link != 0) {
+        /* a proxy already open keeps its link; a new one goes by the link the reference came by */
+        uint64_t had = 0, had_epoch = 0;
+        char u[8], c[8];
+        if (kqvm_actor_proxy_route(reg, proxy, &had, u, c, sizeof u, &had_epoch) && had == 0) {
+            kqvm_actor_proxy_set_link(reg, proxy, link);
+        }
+    }
+    return proxy;
+}
+/* ---- A method by three names (3.4 r. 8) -------------------------------------------------------- */
+
+static const char* type_name(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type) {
+    const kqvm_type_desc_t* d = kqvm_rtti_get(rtti, type);
+    return d != NULL ? kqvm_rtti_string(rtti, d->name_idx) : NULL;
+}
+
+/* The rank of the method named `name` among the virtual slots of `type`, or -1. */
+static int64_t slot_of(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type, const char* name) {
+    uint32_t count = 0;
+    uint32_t* slots = kqvm_rtti_virtual_method_slots(rtti, type, &count);
+    int64_t rank = -1;
+    for (uint32_t i = 0; slots != NULL && i < count && rank < 0; i++) {
+        const char* s = kqvm_rtti_string(rtti, slots[i]);
+        if (s != NULL && strcmp(s, name) == 0) rank = (int64_t)i;
+    }
+    pal_free(slots);
+    return rank;
+}
+
+/* The name of the type `id` in a signature's name, as the compiler writes it (`fnobj(...)`): a
+ * primitive's, or the registry's name of the type. */
+static void signature_part(const kqvm_rtti_table_t* rtti, kqvm_type_id_t id, blake3_hasher* h) {
+    static const char* const primitives[] = {"int8",   "int16",  "int32",   "int64",   "uint8", "uint16", "uint32",
+                                             "uint64", "float32", "float64", "bool",    "char",  "string", "string",
+                                             "string", "ptr",    "wchar",   "actor",   "future"};
+    if (id < KQVM_USER_TYPE_ID_START) {
+        char number[24];
+        const char* text = number;
+        if (id < sizeof primitives / sizeof primitives[0]) {
+            text = primitives[id];
+        } else {
+            snprintf(number, sizeof number, "type%u", (unsigned)id);
+        }
+        blake3_hasher_update(h, text, strlen(text));
+        return;
+    }
+    const kqvm_type_desc_t* d = kqvm_rtti_get_true(rtti, id);
+    const char* name = d != NULL ? kqvm_rtti_string(rtti, d->name_idx) : NULL;
+    if (name == NULL) name = "unknown";
+    blake3_hasher_update(h, name, strlen(name));
+}
+
+/* The fingerprint of the signature of the method `name` of `type`: the first 16 bytes of
+ * the BLAKE3 of the canonical name of its function type, `fnobj(T,...)->R` -- the names of its
+ * parameters' types and of its result's, without `self`, without `var` nor `mov`, no `->R` for
+ * none -- as the binary's `fsig` names a function value's signature. */
+static void signature_of(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type, const char* name, uint8_t out[16]) {
+    const kqvm_type_desc_t* d = kqvm_rtti_get(rtti, type);
+    const kqvm_type_desc_t* f = NULL;
+    for (uint32_t i = 0; d != NULL && i < d->method_count && f == NULL; i++) {
+        const char* m = kqvm_rtti_string(rtti, d->methods[i].name_idx);
+        const kqvm_type_desc_t* s = d->methods[i].signature_type_id != 0 ? kqvm_rtti_get(rtti, d->methods[i].signature_type_id)
+                                                                       : NULL;
+        if (m != NULL && strcmp(m, name) == 0 && s != NULL && s->kind == KQVM_TDK_FUNCTION) f = s;
+    }
+    /* hashed piece by piece: the names whole, however long */
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, "fnobj(", 6u);
+    for (uint32_t p = 0; f != NULL && p < f->field_count; p++) {
+        if (p > 0) blake3_hasher_update(&h, ",", 1u);
+        signature_part(rtti, f->fields[p].type_id, &h);
+    }
+    blake3_hasher_update(&h, ")", 1u);
+    if (f != NULL && f->element_type_id != KQVM_TYPE_NONE) {
+        blake3_hasher_update(&h, "->", 2u);
+        signature_part(rtti, f->element_type_id, &h);
+    }
+    blake3_hasher_finalize(&h, out, 16);
+}
+
+/* The type that declares the method `name` that `type` has: the furthest of its first parents that
+ * has it too. */
+static kqvm_type_id_t declaring_type(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type, const char* name) {
+    for (int depth = 0; depth < 64; depth++) {
+        const kqvm_type_desc_t* d = kqvm_rtti_get(rtti, type);
+        if (d == NULL || d->parent_count == 0 || slot_of(rtti, d->parent_type_ids[0], name) < 0) break;
+        type = d->parent_type_ids[0];
+    }
+    return type;
+}
+
+/* The three names of `method` (a method id of kqvm_vm_actor_post) of the contract `contract`: 1, or
+ * 0 when it has none this VM can give. */
+static int method_names(const kqvm_rtti_table_t* rtti, const char* contract, uint64_t method, char* type, char* name,
+                        uint8_t sig[16]) {
+    kqvm_type_id_t named = 0;
+    uint32_t rank = 0;
+    if ((method & KQVM_METHOD_SLOT_BIT) && (method & KQVM_METHOD_VIA_BIT)) {
+        named = KQVM_METHOD_VIA_TYPE(method);
+        rank = KQVM_METHOD_VIA_RANK(method);
+    } else if (method & KQVM_METHOD_SLOT_BIT) {
+        named = kqvm_rtti_find_type_by_name(rtti, contract);
+        rank = (uint32_t)(method & ~KQVM_METHOD_SLOT_BIT);
+    } else {
+        return 0;   /* a function bound by the linker: no slot names it */
+    }
+    uint32_t count = 0;
+    uint32_t* slots = named != 0 ? kqvm_rtti_virtual_method_slots(rtti, named, &count) : NULL;
+    const char* m = slots != NULL && rank < count ? kqvm_rtti_string(rtti, slots[rank]) : NULL;
+    if (m != NULL) snprintf(name, KQVM_REMOTE_NAME_MAX, "%s", m);
+    pal_free(slots);
+    if (m == NULL) return 0;
+    kqvm_type_id_t owner = declaring_type(rtti, named, name);
+    const char* t = type_name(rtti, owner);
+    if (t == NULL) return 0;
+    snprintf(type, KQVM_REMOTE_NAME_MAX, "%s", t);
+    signature_of(rtti, owner, name, sig);
+    return 1;
+}
+
+/* The method id of the method named so in the class `cls`: KQVM_METHOD_VIA of its declaring type;
+ * 0 when the class has no such method, or one of another signature. */
+static uint64_t method_found(const kqvm_rtti_table_t* rtti, kqvm_type_id_t cls, const kqvm_frame_str_t* type,
+                             const kqvm_frame_str_t* name, const uint8_t sig[16]) {
+    char t[KQVM_REMOTE_NAME_MAX], m[KQVM_REMOTE_NAME_MAX];
+    if (type->len >= sizeof t || name->len >= sizeof m) return 0;
+    memcpy(t, type->bytes, type->len);
+    t[type->len] = '\0';
+    memcpy(m, name->bytes, name->len);
+    m[name->len] = '\0';
+    kqvm_type_id_t named = kqvm_rtti_find_type_by_name(rtti, t);
+    uint32_t sub = 0;
+    if (named == 0 || (named != cls && !kqvm_rtti_subobject_offset(rtti, cls, named, &sub))) return 0;
+    int64_t rank = slot_of(rtti, named, m);
+    if (rank < 0) return 0;
+    uint8_t mine[16];
+    signature_of(rtti, named, m, mine);
+    if (memcmp(mine, sig, 16) != 0) return 0;
+    return KQVM_METHOD_VIA(named, (uint32_t)rank);
+}
+
+/* ---- Values read in transit heaps -------------------------------------------------------------- */
+
+/* Why a value of a message could not be frozen again: no refusal, the region full, or the
+ * share of the messages from other nodes full. */
+enum { FROZEN_ROOM = 0, FROZEN_REGION_FULL = 1, FROZEN_SHARE_FULL = 2 };
+
+/* The `n` values of `bytes`, come by `link`, read each in transit (`out`); 0 with why, and in
+ * `*frozen` what a frozen value lacked room in, when that is why. */
+static int values_in_transit(uint64_t link, const uint8_t* bytes, size_t len, uint32_t n, kqvm_val_t* out, char* why,
+                             size_t cap, int* frozen) {
+    *frozen = FROZEN_ROOM;
+    size_t heap = (size_t)1 << 16;
+    while (heap < len * 4 && heap < ((size_t)1 << 28)) heap <<= 3;
+    for (; heap <= ((size_t)1 << 28); heap <<= 3) {
+        kqvm_value_transfer_t* t = kqvm_value_transfer_blank(g_rtti, g_globals, heap);
+        if (t == NULL) break;
+        kqvm_cpu_t* tc = kqvm_value_transfer_cpu(t);
+        tc->frozen_remote = 1;   /* what it freezes again counts in the remote share */
+        tc->frozen_refused = (uint8_t)KQVM_FROZEN_OK;
+        kqvm_val_t vals[KQVM_MAX_ACTOR_MSG_ARGS];
+        if (n <= KQVM_MAX_ACTOR_MSG_ARGS && kqvm_frame_values_read(tc, link, bytes, len, n, vals, why, cap)) {
+            tc->frozen_remote = 0;
+            if (n == 1) {
+                out[0] = kqvm_value_transfer_finish(t, vals[0]);   /* the heap it was read in, given as it is */
+                return 1;
+            }
+            for (uint32_t i = 0; i < n; i++) out[i] = kqvm_value_transfer_wrap(tc, vals[i]);
+            kqvm_value_transfer_free(t);
+            return 1;
+        }
+        uint8_t refused = tc->frozen_refused;
+        kqvm_value_transfer_free(t);
+        if (refused == (uint8_t)KQVM_FROZEN_FULL || refused == (uint8_t)KQVM_FROZEN_SHARE_FULL) {
+            *frozen = refused == (uint8_t)KQVM_FROZEN_FULL ? FROZEN_REGION_FULL : FROZEN_SHARE_FULL;
+            return 0;
+        }
+        if (strstr(why, "heap") == NULL) return 0;   /* not for want of room */
+    }
+    if (why[0] == '\0') snprintf(why, cap, "out of memory");
+    return 0;
+}
+
+/* The text of a frozen value refused for want of room (`frozen`), on this node, in a message to
+ * `target` (`target_len` bytes); `kind` names the message ("call" or "reply"). */
+static void frozen_full_text(char* text, size_t cap, int frozen, const char* kind, const uint8_t* target,
+                             size_t target_len) {
+    const char* node = kqvm_link_node();
+    if (node == NULL) node = "";
+    int shown = (int)(target_len < 200u ? target_len : 200u);
+    if (frozen == FROZEN_SHARE_FULL) {
+        snprintf(text, cap,
+                 "a frozen value of the %s to '%.*s' finds no room on the node '%s': the share of its frozen region "
+                 "for messages from other nodes (%u %%) is full (`kqvm --frozen-remote-share` gives it more)",
+                 kind, shown, (const char*)target, node, kqvm_frozen_remote_share());
+    } else {
+        snprintf(text, cap,
+                 "a frozen value of the %s to '%.*s' finds no room on the node '%s': its frozen region is full "
+                 "(`kqvm --frozen-size` gives it more)",
+                 kind, shown, (const char*)target, node);
+    }
+}
+
+/* An exception of `type_name` (root), in transit as a callee's failure is (a transfer's address in
+ * a UINT64), for the call that waits; NONE when it cannot be made. */
+static kqvm_val_t failure_in_transit(const char* type_name_, const char* message, const char* target,
+                                    const char* detail) {
+    kqvm_value_transfer_t* t = kqvm_value_transfer_blank(g_rtti, g_globals, (size_t)1 << 16);
+    if (t == NULL) return kqvm_val_none();
+    uint64_t exc = kqvm_actor_new_remote_exception(kqvm_value_transfer_cpu(t), type_name_, message, target, detail);
+    if (exc == 0) {
+        kqvm_value_transfer_free(t);
+        return kqvm_val_none();
+    }
+    kqvm_val_t v = kqvm_value_transfer_finish(t, kqvm_val_address(KQVM_TYPE_ADDRESS, exc));
+    return kqvm_val_u64(KQVM_TYPE_UINT64, v.as.u64);
+}
+
+/* ---- The calls waiting ----------------------------------------------------------------------- */
+
+/* Under g_mutex: the call waiting under `correlation`, taken out of the table; NULL for none. */
+static kqvm_remote_call_t* call_take_locked(uint64_t correlation, uint64_t link, uint64_t frame) {
+    for (kqvm_remote_call_t** at = &g_calls; *at != NULL; at = &(*at)->next) {
+        kqvm_remote_call_t* c = *at;
+        if (c->link == link && (correlation != 0 ? c->correlation == correlation : c->frame == frame)) {
+            *at = c->next;
+            return c;
+        }
+    }
+    return NULL;
+}
+
+static void call_free(kqvm_remote_call_t* c) {
+    free(c->target);
+    free(c->bytes);
+    free(c);
+}
+
+static void call_fail(kqvm_remote_call_t* c, const char* type, const char* message, const char* detail) {
+    kqvm_val_t failure = failure_in_transit(type, message, c->target, detail);
+    if (failure.tag == KQVM_TYPE_UINT64) {
+        kqvm_actor_registry_fail_reply_with(g_reg, c->correlation, failure);
+    } else {
+        kqvm_actor_registry_fail_reply(g_reg, c->correlation);
+    }
+    call_free(c);
+}
+
+static void remote_on_lost(uint64_t link, int status, void* arg) {
+    (void)status;
+    (void)arg;
+    if (g_mutex == NULL) return;
+    char reason[KQVM_LINK_REASON_MAX];
+    if (!kqvm_link_reason(link, reason, sizeof reason)) reason[0] = '\0';
+    pal_mutex_lock(g_mutex);
+    cancels_purge_locked(kqvm_clock_monotonic_ns(), link);   /* their callers are gone with the link */
+    pal_mutex_unlock(g_mutex);
+    for (;;) {
+        pal_mutex_lock(g_mutex);
+        kqvm_remote_call_t* c = NULL;
+        for (kqvm_remote_call_t** at = &g_calls; *at != NULL; at = &(*at)->next) {
+            if ((*at)->link == link) {
+                c = *at;
+                *at = c->next;
+                break;
+            }
+        }
+        pal_mutex_unlock(g_mutex);
+        if (c == NULL) break;
+        call_fail(c, "root_ActorUnreachableException", "the link to the actor's node was lost", reason);
+    }
+}
+
+
+/* ---- The wait chain ----------------------------------------------------------------------------- */
+
+/* A chain as a message from another node keeps it: a first line, the origin of its deadline -- the
+ * name of the actor whose own delay set it, a tab, that delay in ms --, then one line per key of
+ * the chain, the first caller first: the key, a tab, the name it shows by. Each line ends by '\n'. */
+#define KQVM_REMOTE_ORIGIN_MAX (KQVM_REMOTE_URL_MAX + 32u)   /* an origin line, its '\n' apart */
+#define KQVM_REMOTE_CHAIN_LINES_MAX (KQVM_FRAME_MAX_CHAIN * 2u * (KQVM_REMOTE_URL_MAX + 1u))
+#define KQVM_REMOTE_CHAIN_CAP (KQVM_REMOTE_ORIGIN_MAX + 1u + KQVM_REMOTE_CHAIN_LINES_MAX)
+
+void kqvm_remote_set_chain(kqvm_actor_t* actor, const char* chain) {
+    if (actor->msg_chain == NULL && chain == NULL) return;   /* the common case: nothing to lock */
+    char* copy = chain != NULL ? strdup(chain) : NULL;
+    if (g_mutex != NULL) pal_mutex_lock(g_mutex);
+    char* old = actor->msg_chain;
+    actor->msg_chain = copy;
+    if (old != NULL && copy == NULL && g_chained > 0) g_chained--;
+    if (old == NULL && copy != NULL) g_chained++;
+    if (g_mutex != NULL) pal_mutex_unlock(g_mutex);
+    free(old);
+}
+
+/* The line at `s` of a chain: its two parts, split at its tab (`b` empty without one); the next
+ * line, or NULL at the end. */
+static const char* chain_line(const char* s, const char** a, size_t* alen, const char** b, size_t* blen) {
+    if (s == NULL || *s == '\0') return NULL;
+    const char* end = strchr(s, '\n');
+    size_t len = end != NULL ? (size_t)(end - s) : strlen(s);
+    const char* tab = memchr(s, '\t', len);
+    *a = s;
+    *alen = tab != NULL ? (size_t)(tab - s) : len;
+    *b = tab != NULL ? tab + 1 : s + len;
+    *blen = tab != NULL ? len - *alen - 1u : 0;
+    return s + len + (end != NULL ? 1u : 0u);
+}
+
+/* The key of the actor `id` in a wait chain: its identity's URL, else its name in this process. */
+static int chain_key(kqvm_actor_registry_t* reg, uint64_t id, char* out, size_t cap) {
+    uint64_t epoch = 0;
+    if (kqvm_remote_identity_of(reg, id, out, cap, &epoch)) return 1;
+    return kqvm_actor_local_name(id, out, cap) > 0;
+}
+
+/* The name the actor `id` shows by: its identity's URL, else its class's canonical name -- never
+ * its name in its process (2.4 r. 10); the program, which has neither, as "the program". */
+static void chain_name(kqvm_actor_registry_t* reg, const kqvm_rtti_table_t* rtti, uint64_t id, char* out, size_t cap) {
+    uint64_t epoch = 0;
+    if (kqvm_remote_identity_of(reg, id, out, cap, &epoch)) return;
+    kqvm_actor_t* a = id != KQVM_ACTOR_ROOT_ID ? kqvm_actor_lookup(reg, id) : NULL;
+    const char* cls = a != NULL ? type_name(rtti, a->class_type_id) : NULL;
+    snprintf(out, cap, "%s", cls != NULL ? cls : "the program");
+}
+
+/* A line `a`, a tab, `b` added to the chain in `buf` (`*used` bytes, `*count` keys). */
+static void chain_add(char* buf, size_t* used, uint16_t* count, const char* a, size_t alen, const char* b, size_t blen) {
+    if (alen == 0 || *count >= KQVM_FRAME_MAX_CHAIN || *used + alen + blen + 3u > KQVM_REMOTE_CHAIN_LINES_MAX) return;
+    memcpy(buf + *used, a, alen);
+    buf[*used + alen] = '\t';
+    memcpy(buf + *used + alen + 1u, b, blen);
+    buf[*used + alen + 1u + blen] = '\n';
+    *used += alen + blen + 2u;
+    buf[*used] = '\0';
+    (*count)++;
+}
+
+/* The wait chain of `sender` (3.5 r. 20) into `buf` (KQVM_REMOTE_CHAIN_CAP bytes), as a message keeps
+ * it: for each actor that waits on the sender, directly or through others, the first caller first,
+ * the chain its message came with from another node, then the actor's own key -- unless
+ * `received_only`, which keeps the chains come from other nodes only. Its origin line is the
+ * nearest such chain's: the deadline the sender runs under came with it. Its count of keys. */
+static uint16_t chain_build(kqvm_actor_registry_t* reg, const kqvm_rtti_table_t* rtti, uint64_t sender, int received_only, char* buf) {
+    uint64_t ids[KQVM_FRAME_MAX_CHAIN];
+    size_t n = kqvm_actor_registry_waiters_of(reg, sender, ids, KQVM_FRAME_MAX_CHAIN);
+    char origin[KQVM_REMOTE_ORIGIN_MAX] = "\t0";
+    char* lines = buf + KQVM_REMOTE_ORIGIN_MAX + 1u;   /* the keys, after room left for the origin */
+    size_t used = 0;
+    uint16_t count = 0;
+    lines[0] = '\0';
+    for (size_t i = n; i-- > 0;) {
+        kqvm_actor_t* a = ids[i] != KQVM_ACTOR_ROOT_ID ? kqvm_actor_lookup(reg, ids[i]) : NULL;
+        if (a != NULL) {
+            if (g_mutex != NULL) pal_mutex_lock(g_mutex);
+            const char *x, *y;
+            size_t xl, yl;
+            const char* s = chain_line(a->msg_chain, &x, &xl, &y, &yl);   /* its origin line */
+            if (s != NULL) {
+                snprintf(origin, sizeof origin, "%.*s\t%.*s", (int)xl, x, (int)yl, y);
+                for (const char* t; (t = chain_line(s, &x, &xl, &y, &yl)) != NULL; s = t) {
+                    chain_add(lines, &used, &count, x, xl, y, yl);
+                }
+            }
+            if (g_mutex != NULL) pal_mutex_unlock(g_mutex);
+        }
+        char key[KQVM_REMOTE_URL_MAX], name[KQVM_REMOTE_URL_MAX];
+        if (!received_only && chain_key(reg, ids[i], key, sizeof key)) {
+            chain_name(reg, rtti, ids[i], name, sizeof name);
+            chain_add(lines, &used, &count, key, strlen(key), name, strlen(name));
+        }
+    }
+    size_t olen = strlen(origin);
+    memmove(buf + olen + 1u, lines, used + 1u);
+    memcpy(buf, origin, olen);
+    buf[olen] = '\n';
+    return count;
+}
+
+/* The origin of the chain `buf`: its name into `out` (empty for none), its delay in ms. */
+static uint64_t chain_origin(const char* buf, char* out, size_t cap) {
+    const char *a, *b;
+    size_t al, bl;
+    out[0] = '\0';
+    if (chain_line(buf, &a, &al, &b, &bl) == NULL) return 0;
+    snprintf(out, cap, "%.*s", (int)al, a);
+    return strtoull(b, NULL, 10);
+}
+
+/* 1 when `key` is one of the keys of the chain `buf`. */
+static int chain_has(const char* buf, const char* key) {
+    size_t klen = strlen(key);
+    const char *a, *b;
+    size_t al, bl;
+    const char* s = chain_line(buf, &a, &al, &b, &bl);   /* past its origin line */
+    for (const char* t; s != NULL && (t = chain_line(s, &a, &al, &b, &bl)) != NULL; s = t) {
+        if (al == klen && memcmp(a, key, al) == 0) return 1;
+    }
+    return 0;
+}
+
+/* The names of the chain `buf`, then `target`, joined by " -> " into `out`. */
+static void chain_text(const char* buf, const char* target, char* out, size_t cap) {
+    size_t used = 0;
+    out[0] = '\0';
+    const char *a, *b;
+    size_t al, bl;
+    const char* s = chain_line(buf, &a, &al, &b, &bl);   /* past its origin line */
+    for (const char* t; s != NULL && used < cap && (t = chain_line(s, &a, &al, &b, &bl)) != NULL; s = t) {
+        used += (size_t)snprintf(out + used, cap - used, "%.*s -> ", (int)bl, b);
+    }
+    if (used < cap) (void)snprintf(out + used, cap - used, "%s", target);
+}
+
+/* The deadlock the chain `buf` closes on `target` (shown as `target_name`): its text into
+ * `cpu->crossing_refused`. */
+static void chain_refuse(kqvm_cpu_t* cpu, const char* buf, const char* target_name) {
+    char text[sizeof cpu->crossing_refused];
+    chain_text(buf, target_name, text, sizeof text);
+    snprintf(cpu->crossing_refused, sizeof cpu->crossing_refused, "deadlock: %s", text);
+    cpu->post_refusal = KQVM_REFUSAL_DEADLOCK;
+}
+
+char* kqvm_remote_timeout_describe(kqvm_cpu_t* cpu, uint64_t target, uint32_t limit_ms, int inherited, char* text,
+                                  size_t text_cap, char* origin, size_t origin_cap) {
+    kqvm_actor_registry_t* reg = cpu->actor_registry;
+    text[0] = '\0';
+    origin[0] = '\0';
+    if (reg == NULL) return NULL;
+    char* buf = (char*)malloc(KQVM_REMOTE_CHAIN_CAP);
+    char* names = (char*)malloc(KQVM_REMOTE_CHAIN_LINES_MAX + KQVM_REMOTE_URL_MAX + 2u);
+    if (buf == NULL || names == NULL) {
+        free(buf);
+        free(names);
+        return NULL;
+    }
+    uint64_t sender = cpu->actor_id != 0 ? cpu->actor_id : KQVM_ACTOR_ROOT_ID;
+    (void)chain_build(reg, cpu->rtti, sender, 0, buf);
+    char target_name[KQVM_REMOTE_URL_MAX] = "";
+    if (target != 0) chain_name(reg, cpu->rtti, target, target_name, sizeof target_name);
+    uint64_t origin_ms = limit_ms;
+    if (inherited) {
+        origin_ms = chain_origin(buf, origin, origin_cap);
+    } else {
+        chain_name(reg, cpu->rtti, sender, origin, origin_cap);
+    }
+    /* chain(): the names, the first caller first, then the actor called */
+    size_t used = 0;
+    const char *a, *b;
+    size_t al, bl;
+    const char* s = chain_line(buf, &a, &al, &b, &bl);   /* past its origin line */
+    for (const char* t; s != NULL && (t = chain_line(s, &a, &al, &b, &bl)) != NULL; s = t) {
+        memcpy(names + used, b, bl);
+        used += bl;
+        names[used++] = '\n';
+    }
+    if (target_name[0] != '\0') used += (size_t)snprintf(names + used, KQVM_REMOTE_URL_MAX + 1u, "%s\n", target_name);
+    names[used] = '\0';
+    char shown[KQVM_REMOTE_NAME_MAX];
+    chain_text(buf, target_name[0] != '\0' ? target_name : "?", shown, sizeof shown);
+    if (inherited) {
+        snprintf(text, text_cap, "call timed out after %u ms: a deadline inherited from %s (within %llu ms); chain: %s",
+                 (unsigned)limit_ms, origin[0] != '\0' ? origin : "the chain of callers", (unsigned long long)origin_ms,
+                 shown);
+    } else {
+        snprintf(text, text_cap, "call timed out after %u ms (its own limit); chain: %s", (unsigned)limit_ms, shown);
+    }
+    free(buf);
+    return names;
+}
+
+int kqvm_remote_closes_chain(kqvm_cpu_t* cpu, uint64_t target_id) {
+    if (g_mutex == NULL) return 0;
+    if (g_mutex != NULL) pal_mutex_lock(g_mutex);
+    uint32_t chained = g_chained;
+    pal_mutex_unlock(g_mutex);
+    if (chained == 0) return 0;   /* no handling from another node runs: a cycle is the local graph's */
+    char key[KQVM_REMOTE_URL_MAX];
+    if (!chain_key(g_reg, target_id, key, sizeof key)) return 0;
+    char* buf = (char*)malloc(KQVM_REMOTE_CHAIN_CAP);
+    if (buf == NULL) return 0;
+    uint64_t sender = cpu->actor_id != 0 ? cpu->actor_id : KQVM_ACTOR_ROOT_ID;
+    (void)chain_build(g_reg, g_rtti, sender, 1, buf);
+    int closes = chain_has(buf, key);
+    if (closes) {
+        char name[KQVM_REMOTE_URL_MAX];
+        chain_name(g_reg, g_rtti, target_id, name, sizeof name);
+        chain_refuse(cpu, buf, name);
+    }
+    free(buf);
+    return closes;
+}
+
+/* ---- Going out --------------------------------------------------------------------------------- */
+
+/* The call id of this node's call `correlation`: "<node>#<correlation>". */
+static void call_id_of(uint64_t correlation, char* out, size_t cap) {
+    snprintf(out, cap, "%s#%llu", kqvm_link_node(), (unsigned long long)correlation);
+}
+
+void kqvm_remote_abandon(uint64_t correlation) {
+    if (g_mutex == NULL || correlation == 0) return;
+    pal_mutex_lock(g_mutex);
+    kqvm_remote_call_t* c = NULL;
+    for (kqvm_remote_call_t** at = &g_calls; *at != NULL; at = &(*at)->next) {
+        if ((*at)->correlation == correlation) {
+            c = *at;
+            *at = c->next;
+            break;
+        }
+    }
+    pal_mutex_unlock(g_mutex);
+    if (c == NULL) return;   /* not a call to another node, or answered already */
+    char call_id[KQVM_LINK_NODE_MAX + 24];
+    call_id_of(correlation, call_id, sizeof call_id);
+    kqvm_frame_buf_t b;
+    kqvm_frame_buf_init(&b);
+    kqvm_frame_write_cancel(&b, call_id, strlen(call_id));
+    write_control(c->link, &b);
+    call_free(c);
+}
+
+/* Under g_mutex: the next number of the sequence of `sender` (0: the senders without identity) to
+ * `proxy` (from 1). */
+static uint64_t seq_next_locked(uint64_t sender, uint64_t proxy) {
+    for (kqvm_remote_seq_t* s = g_out_seqs; s != NULL; s = s->next) {
+        if (s->a == sender && s->b == proxy) return ++s->number;
+    }
+    kqvm_remote_seq_t* s = (kqvm_remote_seq_t*)calloc(1, sizeof *s);
+    if (s == NULL) return 0;
+    s->a = sender;
+    s->b = proxy;
+    s->sender = NULL;
+    s->epoch = 0;
+    s->number = 1;
+    s->next = g_out_seqs;
+    g_out_seqs = s;
+    return 1;
+}
+
+static int refuse(kqvm_cpu_t* cpu, uint8_t refusal, const char* url) {
+    cpu->post_refusal = refusal;
+    snprintf(cpu->crossing_refused, sizeof cpu->crossing_refused, "%s", url);
+    return KQVM_POST_UNCROSSABLE;
+}
+
+int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char* url, uint64_t epoch,
+                    const char* contract, uint64_t method, const kqvm_val_t* vals, uint32_t n,
+                    kqvm_actor_msg_kind_t kind, uint64_t* out_correlation) {
+    kqvm_remote_start(cpu);
+    if (out_correlation != NULL) *out_correlation = 0;
+    char type[KQVM_REMOTE_NAME_MAX], name[KQVM_REMOTE_NAME_MAX];
+    kqvm_frame_message_t m;
+    memset(&m, 0, sizeof m);
+    if (!method_names(cpu->rtti, contract, method, type, name, m.signature)) {
+        snprintf(cpu->crossing_refused, sizeof cpu->crossing_refused,
+                 "the method has no name another node can read (a call through `%s`)", contract);
+        cpu->post_refusal = KQVM_REFUSAL_CROSSING;
+        return KQVM_POST_UNCROSSABLE;
+    }
+    /* an await carries its wait chain (3.5 r. 20), and one whose target is in it is not sent: it would
+     * close a cycle of waits across nodes (2.4 r. 11); an async goes without. Both carry the origin
+     * of their deadline: the sender when its own delay set it, else the one it inherits. */
+    uint64_t waiting = cpu->actor_id != 0 ? cpu->actor_id : KQVM_ACTOR_ROOT_ID;   /* the sender, which will wait */
+    char* chain = NULL;
+    char origin[KQVM_REMOTE_URL_MAX];
+    origin[0] = '\0';
+    if (kind != KQVM_ACTOR_MSG_CALL) {
+        chain = (char*)malloc(KQVM_REMOTE_CHAIN_CAP);
+        if (chain == NULL) return KQVM_POST_FAILED;
+        uint16_t keys = chain_build(g_reg, g_rtti, waiting, 0, chain);
+        if (kind == KQVM_ACTOR_MSG_WAIT && chain_has(chain, url)) {
+            chain_refuse(cpu, chain, url);
+            free(chain);
+            return KQVM_POST_UNCROSSABLE;
+        }
+        uint32_t own = kind == KQVM_ACTOR_MSG_WAIT ? cpu->post_own_ms : 0;
+        uint32_t limit = kind == KQVM_ACTOR_MSG_WAIT ? cpu->post_delay_ms : kqvm_cpu_call_limit_ms(cpu, 0);
+        if (own != 0 && own <= limit) {
+            chain_name(g_reg, g_rtti, waiting, origin, sizeof origin);
+            m.origin_ms = own;
+        } else {
+            m.origin_ms = chain_origin(chain, origin, sizeof origin);
+        }
+        m.origin.bytes = origin;
+        m.origin.len = (uint32_t)strlen(origin);
+        if (kind == KQVM_ACTOR_MSG_WAIT) {
+            const char *a, *b;
+            size_t al, bl;
+            const char* s = chain_line(chain, &a, &al, &b, &bl);   /* past its origin line */
+            uint16_t i = 0;
+            for (const char* t; s != NULL && i < keys && (t = chain_line(s, &a, &al, &b, &bl)) != NULL; s = t, i++) {
+                m.chain[i].bytes = a;
+                m.chain[i].len = (uint32_t)al;
+                m.names[i].bytes = b;
+                m.names[i].len = (uint32_t)bl;
+            }
+            m.chain_count = i;
+            m.name_count = i;
+        }
+    }
+    /* the arguments written first: one without a writing fails the call, nothing sent (A.9 r. 21) */
+    uint8_t* args = NULL;
+    size_t args_len = 0;
+    char why[160];
+    cpu->post_refusal = KQVM_REFUSAL_CROSSING;   /* the writer says when a reference has no identity */
+    if (!kqvm_frame_values_write(cpu, vals, n, &args, &args_len, why, sizeof why)) {
+        snprintf(cpu->crossing_refused, sizeof cpu->crossing_refused, "%s", why);
+        free(chain);
+        return KQVM_POST_UNCROSSABLE;
+    }
+    uint64_t sender = cpu->actor_id != 0 ? cpu->actor_id : KQVM_ACTOR_ROOT_ID;
+    uint64_t correlation = 0;
+    if (kind != KQVM_ACTOR_MSG_CALL) {
+        correlation = kqvm_actor_registry_new_correlation_id(cpu->actor_registry);
+        if (correlation == 0) {
+            pal_free(args);
+            free(chain);
+            return KQVM_POST_FAILED;
+        }
+        kqvm_actor_registry_set_reply_target(cpu->actor_registry, correlation, proxy);
+    }
+    /* a sender with an identity goes by it, under its own sequence; the senders without one share
+     * their node's, one per proxy (3.5 r. 16 octies) */
+    char sender_url[KQVM_REMOTE_URL_MAX];
+    uint64_t sender_epoch = 0;
+    int identified = sender != KQVM_ACTOR_ROOT_ID &&
+                     kqvm_remote_identity_of(g_reg, sender, sender_url, sizeof sender_url, &sender_epoch);
+    if (!identified) {
+        sender_url[0] = '\0';
+        sender_epoch = 0;
+    }
+    pal_mutex_lock(g_mutex);
+    uint64_t sequence = seq_next_locked(identified ? sender : 0, proxy);
+    pal_mutex_unlock(g_mutex);
+    const char* node = kqvm_link_node();
+    m.frame = 0;   /* the link numbers it */
+    m.target.bytes = url;
+    m.target.len = (uint32_t)strlen(url);
+    m.target_epoch = epoch;
+    m.sender.bytes = sender_url;
+    m.sender.len = (uint32_t)strlen(sender_url);
+    m.sender_epoch = sender_epoch;
+    m.sequence = sequence;
+    m.type.bytes = type;
+    m.type.len = (uint32_t)strlen(type);
+    m.method.bytes = name;
+    m.method.len = (uint32_t)strlen(name);
+    m.call_kind = kind == KQVM_ACTOR_MSG_WAIT ? 2u : kind == KQVM_ACTOR_MSG_ASYNC ? 3u : 1u;
+    m.correlation = correlation;
+    /* the delay its caller waits, as a duration; and a call id for a call with a reply, which its
+     * CANCEL names: this node and the correlation, unique among this node's calls */
+    m.delay_ms = kind == KQVM_ACTOR_MSG_WAIT    ? cpu->post_delay_ms
+                 : kind == KQVM_ACTOR_MSG_ASYNC ? kqvm_cpu_call_limit_ms(cpu, 0)
+                                               : 0;
+    char call_id[KQVM_LINK_NODE_MAX + 24];
+    call_id[0] = '\0';
+    if (correlation != 0) call_id_of(correlation, call_id, sizeof call_id);
+    m.call_id.bytes = call_id;
+    m.call_id.len = (uint32_t)strlen(call_id);
+    m.caller.kind = sender == KQVM_ACTOR_ROOT_ID ? KQVM_REMOTE_CALLER_PROGRAM : KQVM_REMOTE_CALLER_ACTOR;
+    m.caller.node.bytes = node;
+    m.caller.node.len = (uint32_t)strlen(node);
+    m.arg_count = n;
+    m.args = args;
+    m.args_len = args_len;
+    kqvm_frame_buf_t b;
+    kqvm_frame_buf_init(&b);
+    kqvm_frame_write_message(&b, &m);
+    pal_free(args);
+    free(chain);
+    int result = KQVM_POST_DONE;
+    if (b.failed) {
+        kqvm_frame_buf_free(&b);
+        result = KQVM_POST_FAILED;
+    } else if (b.len > KQVM_LINK_MESSAGE_MAX) {
+        kqvm_frame_buf_free(&b);
+        result = refuse(cpu, KQVM_REFUSAL_TOO_LARGE, url);
+    } else {
+        /* the call waiting is known before its MESSAGE can be answered */
+        kqvm_remote_call_t* c = NULL;
+        if (correlation != 0) {
+            c = (kqvm_remote_call_t*)calloc(1, sizeof *c);
+            char* target = strdup(url);
+            if (c == NULL || target == NULL) {
+                free(c);
+                free(target);
+                kqvm_frame_buf_free(&b);
+                kqvm_actor_registry_discard_reply(cpu->actor_registry, correlation);
+                return KQVM_POST_FAILED;
+            }
+            c->correlation = correlation;
+            c->link = link;
+            c->frame = 0;
+            c->target = target;
+            c->proxy = proxy;
+            c->bytes = (uint8_t*)malloc(b.len);   /* kept to be sent again after a NOT-HERE; none, no redirect */
+            if (c->bytes != NULL) {
+                memcpy(c->bytes, b.data, b.len);
+                c->len = b.len;
+            }
+            c->redirects = 0;
+        }
+        /* Known and numbered before any answer is looked up: once the frame is queued, its REPLY may
+         * free the call, and its REFUSAL names it by the number. The link never calls back here. */
+        pal_mutex_lock(g_mutex);
+        if (c != NULL) {
+            c->next = g_calls;
+            g_calls = c;
+        }
+        uint64_t number = 0;
+        int posted = kqvm_link_post(link, b.data, b.len, &number);   /* the bytes are the link's now */
+        if (posted == KQVM_LINK_POST_QUEUED && c != NULL) c->frame = number;
+        pal_mutex_unlock(g_mutex);
+        if (posted != KQVM_LINK_POST_QUEUED) {
+            if (c != NULL) {
+                pal_mutex_lock(g_mutex);
+                kqvm_remote_call_t* mine = call_take_locked(correlation, link, 0);
+                pal_mutex_unlock(g_mutex);
+                if (mine != NULL) {
+                    call_free(mine);
+                    kqvm_actor_registry_discard_reply(cpu->actor_registry, correlation);
+                } else {
+                    correlation = 0;   /* the link was lost meanwhile: the call is failed already */
+                }
+            }
+            if (posted == KQVM_LINK_POST_SATURATED) {
+                result = kind == KQVM_ACTOR_MSG_CALL ? KQVM_POST_REFUSED : refuse(cpu, KQVM_REFUSAL_SATURATED, url);
+                if (kind == KQVM_ACTOR_MSG_CALL) (void)kqvm_actor_proxy_count_dropped(cpu->actor_registry, proxy);
+            } else if (correlation != 0 || kind == KQVM_ACTOR_MSG_CALL) {
+                result = kind == KQVM_ACTOR_MSG_CALL ? KQVM_POST_REFUSED : refuse(cpu, KQVM_REFUSAL_UNREACHABLE, url);
+                if (kind == KQVM_ACTOR_MSG_CALL) (void)kqvm_actor_proxy_count_dropped(cpu->actor_registry, proxy);
+            }
+            if (result != KQVM_POST_DONE) correlation = 0;
+        }
+    }
+    if (result == KQVM_POST_DONE && out_correlation != NULL) *out_correlation = correlation;
+    return result;
+}
+
+/* ---- Coming in --------------------------------------------------------------------------------- */
+
+static void write_control(uint64_t link, kqvm_frame_buf_t* b) {
+    if (!b->failed) (void)kqvm_link_send(link, b->data, b->len);
+    kqvm_frame_buf_free(b);
+}
+
+static void send_refusal(uint64_t link, uint64_t frame, uint8_t reason, const char* text) {
+    kqvm_frame_buf_t b;
+    kqvm_frame_buf_init(&b);
+    kqvm_frame_write_refusal(&b, frame, reason, text, strlen(text));
+    write_control(link, &b);
+}
+
+/* Under g_mutex: whether the message `sequence` of `sender` at `epoch` to `actor` by `link` comes
+ * in order -- then taken as the last one; a later epoch opens a sequence anew (3.5 r. 16 octies). */
+static int seq_in_order_locked(uint64_t link, const kqvm_frame_str_t* sender, uint64_t epoch, uint64_t actor,
+                               uint64_t sequence) {
+    for (kqvm_remote_seq_t* s = g_in_seqs; s != NULL; s = s->next) {
+        if (s->a != link || s->b != actor || strlen(s->sender) != sender->len ||
+            memcmp(s->sender, sender->bytes, sender->len) != 0) {
+            continue;
+        }
+        if (epoch > s->epoch) {
+            s->epoch = epoch;
+            s->number = sequence;
+            return 1;
+        }
+        if (epoch < s->epoch || sequence <= s->number) return 0;
+        s->number = sequence;
+        return 1;
+    }
+    kqvm_remote_seq_t* s = (kqvm_remote_seq_t*)calloc(1, sizeof *s);
+    char* who = (char*)malloc(sender->len + 1u);
+    if (s == NULL || who == NULL) {
+        free(s);
+        free(who);
+        return 1;   /* not kept: taken as it comes */
+    }
+    memcpy(who, sender->bytes, sender->len);
+    who[sender->len] = '\0';
+    s->a = link;
+    s->b = actor;
+    s->sender = who;
+    s->epoch = epoch;
+    s->number = sequence;
+    s->next = g_in_seqs;
+    g_in_seqs = s;
+    return 1;
+}
+
+static void on_message(uint64_t link, const uint8_t* body, size_t len) {
+    kqvm_frame_message_t* m = (kqvm_frame_message_t*)malloc(sizeof *m);
+    if (m == NULL) return;
+    if (kqvm_frame_read_message(body, len, m) != KQVM_FRAME_OK) {
+        uint64_t frame = len >= 8 ? (uint64_t)body[0] | ((uint64_t)body[1] << 8) | ((uint64_t)body[2] << 16) |
+                                        ((uint64_t)body[3] << 24) | ((uint64_t)body[4] << 32) |
+                                        ((uint64_t)body[5] << 40) | ((uint64_t)body[6] << 48) |
+                                        ((uint64_t)body[7] << 56)
+                                  : 0;
+        send_refusal(link, frame, KQVM_REFUSED_UNREADABLE, "the message cannot be read");
+        free(m);
+        return;
+    }
+    /* the caller is the node the link proved (A.9 r. 20) */
+    char peer[KQVM_LINK_NODE_MAX + 1];
+    if (!kqvm_link_peer(link, peer, sizeof peer) || strlen(peer) != m->caller.node.len ||
+        memcmp(peer, m->caller.node.bytes, m->caller.node.len) != 0) {
+        send_refusal(link, m->frame, KQVM_REFUSED_RIGHT, "the caller is not the node of the link");
+        free(m);
+        return;
+    }
+    /* the actor, by its identity */
+    uint64_t actor_id = 0, bound_epoch = 0, bound_since = 0;
+    int bound = 0;
+    pal_mutex_lock(g_mutex);
+    for (kqvm_remote_binding_t* b = g_bindings; b != NULL; b = b->next) {
+        if (strlen(b->url) == m->target.len && memcmp(b->url, m->target.bytes, m->target.len) == 0) {
+            actor_id = b->actor_id;
+            bound_epoch = b->epoch;
+            bound_since = b->since;
+            bound = 1;
+            break;
+        }
+    }
+    pal_mutex_unlock(g_mutex);
+    kqvm_actor_t* actor = bound ? kqvm_actor_lookup(g_reg, actor_id) : NULL;
+    if (actor == NULL) {
+        kqvm_frame_buf_t b;
+        kqvm_frame_buf_init(&b);
+        kqvm_frame_write_not_here(&b, m->frame, "", 0);
+        write_control(link, &b);
+        free(m);
+        return;
+    }
+    /* its epoch against the incarnation here (3.1 r. 15, 15 bis): before it began, the reference is
+     * stale; after this binding, the actor is elsewhere now -- NOT-HERE, and its proxy redirects */
+    if (m->target_epoch < bound_since) {
+        send_refusal(link, m->frame, KQVM_REFUSED_STALE, "the reference names an incarnation of the actor before this one");
+        free(m);
+        return;
+    }
+    if (m->target_epoch > bound_epoch) {
+        kqvm_frame_buf_t b;
+        kqvm_frame_buf_init(&b);
+        kqvm_frame_write_not_here(&b, m->frame, "", 0);
+        write_control(link, &b);
+        free(m);
+        return;
+    }
+    uint64_t method = method_found(g_rtti, actor->class_type_id, &m->type, &m->method, m->signature);
+    if (method == 0) {
+        send_refusal(link, m->frame, KQVM_REFUSED_UNKNOWN_METHOD, "the actor has no such method");
+        free(m);
+        return;
+    }
+    pal_mutex_lock(g_mutex);
+    int in_order = seq_in_order_locked(link, &m->sender, m->sender_epoch, actor_id, m->sequence);
+    if (!in_order) g_late++;
+    pal_mutex_unlock(g_mutex);
+    if (!in_order) {
+        /* came after a later one of its sender: dropped and counted (3.5 r. 16 ter) */
+        send_refusal(link, m->frame, KQVM_REFUSED_STALE, "the message came after a later one of its sender");
+        free(m);
+        return;
+    }
+    kqvm_val_t vals[KQVM_MAX_ACTOR_MSG_ARGS];
+    char why[160] = "";
+    int frozen = FROZEN_ROOM;
+    if (m->arg_count > KQVM_MAX_ACTOR_MSG_ARGS ||
+        !values_in_transit(link, m->args, m->args_len, m->arg_count, vals, why, sizeof why, &frozen)) {
+        if (frozen != FROZEN_ROOM) {
+            /* a frozen argument finds no room here: refused, nothing runs (A.9 r. 31) */
+            char text[KQVM_REMOTE_NAME_MAX];
+            frozen_full_text(text, sizeof text, frozen, "call", (const uint8_t*)m->target.bytes, m->target.len);
+            send_refusal(link, m->frame, KQVM_REFUSED_FROZEN_FULL, text);
+        } else {
+            send_refusal(link, m->frame, KQVM_REFUSED_UNREADABLE, why[0] != '\0' ? why : "too many arguments");
+        }
+        free(m);
+        return;
+    }
+    kqvm_actor_msg_kind_t kind = m->call_kind == 2u ? KQVM_ACTOR_MSG_WAIT
+                                : m->call_kind == 3u ? KQVM_ACTOR_MSG_ASYNC : KQVM_ACTOR_MSG_CALL;
+    /* the delay, a duration: its deadline counted from now on this node's clock (A.9 r. 19) */
+    uint64_t now = kqvm_clock_monotonic_ns();
+    uint64_t delay_ms = m->delay_ms < UINT64_MAX / 2000000u ? m->delay_ms : UINT64_MAX / 2000000u;
+    uint64_t deadline = delay_ms != 0 ? now + delay_ms * 1000000u : 0;
+    /* a call its caller may cancel: a token of its own, kept under its call id */
+    kqvm_cancel_token_t* token = NULL;
+    if (kind != KQVM_ACTOR_MSG_CALL && m->call_id.len > 0) {
+        pal_mutex_lock(g_mutex);
+        cancels_purge_locked(now, 0);
+        kqvm_remote_cancel_t* early = cancel_take_locked(link, &m->call_id);
+        if (early != NULL && early->token == NULL) {
+            /* cancelled before it came: not run, nothing to answer (A.9 r. 35) */
+            cancel_free(early);
+            pal_mutex_unlock(g_mutex);
+            for (uint32_t i = 0; i < m->arg_count; i++) kqvm_value_transfer_drop(vals[i]);
+            free(m);
+            return;
+        }
+        if (early != NULL) cancel_free(early);   /* an id given twice: the later call is the one */
+        token = kqvm_cancel_token_new(NULL, 0);
+        if (token != NULL) {
+            kqvm_cancel_token_retain(token);
+            if (!cancel_keep_locked(link, &m->call_id, token, 0)) kqvm_cancel_token_release(token);
+        }
+        pal_mutex_unlock(g_mutex);
+    }
+    /* an await's wait chain and the origin of its deadline, kept with its message as a chain is kept
+     * (the wait chain section): its handling's own calls carry them on. A key or a name that holds a
+     * tab or a line end is dropped; a key without its name shows by itself when it is a URL. */
+    char* chain = NULL;
+    if (kind != KQVM_ACTOR_MSG_CALL && (m->chain_count > 0 || m->delay_ms != 0)) {
+        size_t total = m->origin.len + 32u;
+        for (uint16_t i = 0; i < m->chain_count; i++) total += m->chain[i].len + 2u * (KQVM_REMOTE_URL_MAX + 2u);
+        chain = (char*)malloc(total);
+        if (chain != NULL) {
+            int clean = memchr(m->origin.bytes, '\n', m->origin.len) == NULL &&
+                        memchr(m->origin.bytes, '\t', m->origin.len) == NULL;
+            size_t used = (size_t)snprintf(chain, total, "%.*s\t%llu\n", clean ? (int)m->origin.len : 0,
+                                           m->origin.bytes, (unsigned long long)m->origin_ms);
+            uint16_t count = 0;
+            for (uint16_t i = 0; kind == KQVM_ACTOR_MSG_WAIT && i < m->chain_count; i++) {
+                const kqvm_frame_str_t* k = &m->chain[i];
+                if (memchr(k->bytes, '\n', k->len) != NULL || memchr(k->bytes, '\t', k->len) != NULL) continue;
+                char name[KQVM_REMOTE_URL_MAX];
+                const kqvm_frame_str_t* n = m->name_count == m->chain_count ? &m->names[i] : NULL;
+                if (n != NULL && n->len < sizeof name && memchr(n->bytes, '\n', n->len) == NULL) {
+                    snprintf(name, sizeof name, "%.*s", (int)n->len, n->bytes);
+                } else if (k->len >= 6 && memcmp(k->bytes, "local:", 6) == 0) {
+                    snprintf(name, sizeof name, "an actor without identity");
+                } else {
+                    snprintf(name, sizeof name, "%.*s", (int)(k->len < sizeof name ? k->len : sizeof name - 1u), k->bytes);
+                }
+                chain_add(chain + used, &(size_t){0}, &count, k->bytes, k->len, name, strlen(name));
+                used += strlen(chain + used);
+            }
+        }
+    }
+    if (!kqvm_actor_mailbox_post_remote(kqvm_actor_dispatch_scheduler(g_reg, actor), actor, method, vals, m->arg_count,
+                                       kind, link, kind == KQVM_ACTOR_MSG_CALL ? 0 : m->correlation, deadline,
+                                       token, chain)) {
+        for (uint32_t i = 0; i < m->arg_count; i++) kqvm_value_transfer_drop(vals[i]);
+        send_refusal(link, m->frame, KQVM_REFUSED_MAILBOX_FULL, "out of memory");
+    }
+    free(m);
+}
+
+static void on_reply(uint64_t link, const uint8_t* body, size_t len) {
+    kqvm_frame_reply_t r;
+    if (kqvm_frame_read_reply(body, len, &r) != KQVM_FRAME_OK) return;
+    pal_mutex_lock(g_mutex);
+    kqvm_remote_call_t* c = call_take_locked(r.correlation, link, 0);
+    pal_mutex_unlock(g_mutex);
+    if (c == NULL) return;   /* no call waits for it any more */
+    char why[160] = "";
+    int frozen = FROZEN_ROOM;
+    if (r.outcome == 0) {
+        kqvm_val_t v;
+        if (r.value_len == 0) {
+            /* no value: the method has no result */
+            kqvm_actor_registry_resolve_reply(g_reg, c->correlation, kqvm_val_none());
+            call_free(c);
+        } else if (values_in_transit(link, r.value, r.value_len, 1, &v, why, sizeof why, &frozen)) {
+            kqvm_actor_registry_resolve_reply(g_reg, c->correlation, v);
+            call_free(c);
+        } else if (frozen != FROZEN_ROOM) {
+            /* a frozen value of the reply finds no room on this node, the caller's */
+            char text[KQVM_REMOTE_NAME_MAX];
+            const char* t = c->target != NULL ? c->target : "";
+            frozen_full_text(text, sizeof text, frozen, "reply", (const uint8_t*)t, strlen(t));
+            call_fail(c, "koloq_frozen_exception", text, "");
+        } else {
+            call_fail(c, "root_RemoteFailureException", "the reply cannot be read", why);
+        }
+        return;
+    }
+    /* an exception: its own class when this program has it, else RemoteFailureException (3.4 r. 16) */
+    kqvm_val_t v;
+    if (r.value_len > 0 && values_in_transit(link, r.value, r.value_len, 1, &v, why, sizeof why, &frozen) &&
+        v.tag == KQVM_TYPE_TRANSFER) {
+        kqvm_actor_registry_fail_reply_with(g_reg, c->correlation, kqvm_val_u64(KQVM_TYPE_UINT64, v.as.u64));
+        call_free(c);
+        return;
+    }
+    char cls[KQVM_REMOTE_NAME_MAX], text[KQVM_REMOTE_NAME_MAX];
+    snprintf(cls, sizeof cls, "%.*s", (int)r.class_name.len, r.class_name.bytes);
+    snprintf(text, sizeof text, "%.*s", (int)r.text.len, r.text.bytes);
+    /* an exception whose object has no writing (a field of a pointer: a VM's own, as ActorException's
+     * `cause`) comes back by its class and its text when this program has that class */
+    kqvm_type_id_t known = cls[0] != '\0' ? kqvm_rtti_find_type_by_name(g_rtti, cls) : 0;
+    kqvm_type_id_t root = known != 0 ? kqvm_rtti_find_type_by_name(g_rtti, "koloq_exception") : 0;
+    if (root != 0 && kqvm_rtti_is_from(g_rtti, known, root)) {
+        call_fail(c, cls, text, "");
+        return;
+    }
+    call_fail(c, "root_RemoteFailureException", text[0] != '\0' ? text : "the call failed on the actor's node", cls);
+}
+
+static void on_refusal(uint64_t link, const uint8_t* body, size_t len) {
+    uint64_t frame = 0;
+    uint8_t reason = 0;
+    kqvm_frame_str_t text;
+    if (kqvm_frame_read_refusal(body, len, &frame, &reason, &text) != KQVM_FRAME_OK) return;
+    pal_mutex_lock(g_mutex);
+    kqvm_remote_call_t* c = call_take_locked(0, link, frame);
+    pal_mutex_unlock(g_mutex);
+    if (c == NULL) return;
+    char detail[KQVM_REMOTE_NAME_MAX];
+    snprintf(detail, sizeof detail, "%.*s", (int)text.len, text.bytes);
+    const char* type = "root_ArrivalRefusedException";
+    const char* message = "the call was refused on the actor's node";
+    switch (reason) {
+    case KQVM_REFUSED_UNKNOWN_METHOD:
+        type = "root_UnknownMessageException";
+        message = "the actor's node knows no such method";
+        break;
+    case KQVM_REFUSED_TOO_LARGE:
+        type = "root_MessageTooLargeException";
+        message = "the message is larger than the actor's node reads";
+        break;
+    case KQVM_REFUSED_STALE:
+        type = "root_StaleReferenceException";
+        message = "the reference names no actor any more";
+        break;
+    case KQVM_REFUSED_MAILBOX_FULL:
+        type = "koloq_mailbox_full_exception";
+        message = "the mailbox is full";
+        break;
+    case KQVM_REFUSED_FROZEN_FULL:
+        /* the actor's node says what lacked room, where, for which actor: its text is the message */
+        type = "koloq_frozen_exception";
+        message = detail[0] != '\0' ? detail : "a frozen value of the call finds no room on the actor's node";
+        break;
+    default:
+        break;
+    }
+    call_fail(c, type, message, detail);
+}
+
+static void on_not_here(uint64_t link, const uint8_t* body, size_t len) {
+    uint64_t frame = 0;
+    kqvm_frame_str_t node;
+    if (kqvm_frame_read_not_here(body, len, &frame, &node) != KQVM_FRAME_OK) return;
+    pal_mutex_lock(g_mutex);
+    kqvm_remote_call_t* c = call_take_locked(0, link, frame);
+    pal_mutex_unlock(g_mutex);
+    if (c == NULL) return;
+    char detail[KQVM_LINK_NODE_MAX + 1];
+    snprintf(detail, sizeof detail, "%.*s", (int)node.len, node.bytes);
+    /* the node that has the actor, when it is named and a link to it is open: the proxy goes there,
+     * and the MESSAGE goes again, at most a few times -- its caller sees only a delay (3.5 r. 17) */
+    uint64_t to = detail[0] != '\0' ? kqvm_link_to(detail) : 0;
+    if (to != 0 && to != link && c->bytes != NULL && c->redirects < KQVM_REMOTE_REDIRECTS_MAX) {
+        uint8_t* again = (uint8_t*)malloc(c->len);
+        if (again != NULL) {
+            memcpy(again, c->bytes, c->len);
+            (void)kqvm_actor_proxy_set_link(g_reg, c->proxy, to);
+            c->redirects++;
+            pal_mutex_lock(g_mutex);
+            c->link = to;
+            c->frame = 0;
+            c->next = g_calls;
+            g_calls = c;
+            /* numbered under the lock, as in kqvm_remote_post: its REPLY may free the call */
+            uint64_t number = 0;
+            if (kqvm_link_post(to, again, c->len, &number) == KQVM_LINK_POST_QUEUED) {
+                c->frame = number;
+                pal_mutex_unlock(g_mutex);
+                return;
+            }
+            kqvm_remote_call_t* back = call_take_locked(c->correlation, to, 0);
+            pal_mutex_unlock(g_mutex);
+            if (back == NULL) return;   /* the link lost meanwhile: failed there already */
+            c = back;
+        }
+    }
+    call_fail(c, "root_ActorUnreachableException", "the actor is not on the node of the link", detail);
+}
+
+static void remote_on_frame(uint64_t link, int lane, uint8_t kind, const uint8_t* body, size_t len, void* arg) {
+    (void)lane;
+    (void)arg;
+    switch (kind) {
+    case KQVM_FRAME_MESSAGE: on_message(link, body, len); break;
+    case KQVM_FRAME_REPLY: on_reply(link, body, len); break;
+    case KQVM_FRAME_REFUSAL: on_refusal(link, body, len); break;
+    case KQVM_FRAME_NOT_HERE: on_not_here(link, body, len); break;
+    case KQVM_FRAME_CANCEL: on_cancel(link, body, len); break;
+    default: break;
+    }
+}
+
+/* ---- The reply --------------------------------------------------------------------------------- */
+
+uint64_t kqvm_remote_reply_write(kqvm_actor_t* actor, int failed, kqvm_val_t value, uint64_t exception, uint8_t** frame,
+                                size_t* frame_len) {
+    *frame = NULL;
+    *frame_len = 0;
+    uint64_t link = actor->msg_remote_link;
+    kqvm_frame_reply_t r;
+    memset(&r, 0, sizeof r);
+    r.frame = 0;   /* the link numbers it */
+    r.correlation = actor->msg_remote_correlation;
+    r.call_id.bytes = "";
+    r.call_id.len = 0;
+    r.outcome = failed ? 1u : 0u;
+    char why[160] = "";
+    uint8_t* bytes = NULL;
+    size_t bytes_len = 0;
+    char cls[KQVM_REMOTE_NAME_MAX] = "";
+    char text[KQVM_REMOTE_NAME_MAX] = "";
+    kqvm_cpu_t* cpu = &actor->cpu;
+    if (failed) {
+        kqvm_val_t exc = kqvm_val_address(KQVM_TYPE_ADDRESS, exception);
+        kqvm_type_id_t etype = 0;
+        if (exception != 0 && !kqvm_heap_object_type_at(cpu->mem, exception, &etype)) etype = 0;
+        const char* name = etype != 0 ? type_name(cpu->rtti, etype) : NULL;
+        snprintf(cls, sizeof cls, "%s", name != NULL ? name : "");
+        int64_t off = -1;
+        if (etype != 0 && kqvm_rtti_field_offset_by_name(cpu->rtti, etype, "message", &off)) {
+            uint64_t str = 0;
+            memcpy(&str, kqvm_mem_ptr(cpu->mem, exception + (uint64_t)off), sizeof str);
+            uint32_t slen = 0;
+            const uint8_t* s = str != 0 ? kqvm_string_bytes(cpu->mem, str, &slen) : NULL;
+            if (s != NULL) snprintf(text, sizeof text, "%.*s", (int)slen, (const char*)s);
+        }
+        /* the exception as a value when it has a writing; its class and its text otherwise */
+        if (exception == 0 || !kqvm_frame_values_write(cpu, &exc, 1, &bytes, &bytes_len, why, sizeof why)) {
+            bytes = NULL;
+            bytes_len = 0;
+        }
+    } else if (value.tag == KQVM_TYPE_NONE) {
+        /* a method without a result: a reply without a value, which its caller only waits for */
+        bytes = NULL;
+        bytes_len = 0;
+    } else if (!kqvm_frame_values_write(cpu, &value, 1, &bytes, &bytes_len, why, sizeof why)) {
+        /* a reply with no writing: the caller gets the failure, the call was handled */
+        r.outcome = 1;
+        snprintf(cls, sizeof cls, "root_RemoteFailureException");
+        snprintf(text, sizeof text, "the reply cannot be written: %s", why);
+        bytes = NULL;
+        bytes_len = 0;
+    }
+    cpu->post_refusal = KQVM_REFUSAL_CROSSING;   /* what the writer noted is for a send, not a reply */
+    r.class_name.bytes = cls;
+    r.class_name.len = (uint32_t)strlen(cls);
+    r.text.bytes = text;
+    r.text.len = (uint32_t)strlen(text);
+    r.value = bytes;
+    r.value_len = bytes_len;
+    kqvm_frame_buf_t b;
+    kqvm_frame_buf_init(&b);
+    kqvm_frame_write_reply(&b, &r);
+    pal_free(bytes);
+    if (!b.failed && b.len > KQVM_LINK_MESSAGE_MAX) {
+        /* too large: the failure, which says the call was handled (A.9 r. 24) */
+        kqvm_frame_buf_free(&b);
+        kqvm_frame_buf_init(&b);
+        static const char large[] = "mesh.ReplyTooLargeException";
+        static const char said[] = "the reply is larger than a link carries; the call was handled";
+        r.outcome = 1;
+        r.class_name.bytes = large;
+        r.class_name.len = (uint32_t)(sizeof large - 1);
+        r.text.bytes = said;
+        r.text.len = (uint32_t)(sizeof said - 1);
+        r.value = NULL;
+        r.value_len = 0;
+        kqvm_frame_write_reply(&b, &r);
+    }
+    if (b.failed) {
+        kqvm_frame_buf_free(&b);
+        return 0;
+    }
+    *frame = b.data;   /* the caller's now */
+    *frame_len = b.len;
+    return link;
+}
+
+void kqvm_remote_reply_send(uint64_t link, uint8_t* frame, size_t frame_len) {
+    if (link == 0 || frame == NULL) {
+        free(frame);
+        return;
+    }
+    /* a link lost meanwhile: its caller is failed there; a queue full: the reply is lost, and the
+     * caller's own delay ends its wait (3.4 r. 17) */
+    (void)kqvm_link_post(link, frame, frame_len, NULL);
+}

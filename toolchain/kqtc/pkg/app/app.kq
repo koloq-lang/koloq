@@ -1,0 +1,461 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+What `koloq run` and `kqapp` share to start a program (`kqapp` spec chapter 3): the
+variables given on the command line, the deployment overrides a built package's run
+removes, the `--dynlib-allow` list of a `bin/`, the C libraries checked, and how a launch
+is printed for an editor (`--print [--json]`). It imports neither the compiler nor the
+resolver: `kqapp` is built on it.
+@since 1.0
+#/
+module kqtc.pkg.app
+
+import root
+import kqtc.names
+import stdext
+import io
+import io.file
+import fs
+import os
+import process
+import kqtc.pkg.errors
+import kqtc.pkg.launch
+import kqtc.pkg.native
+import kqtc.pkg.kqp
+import kqtc.pkg.util
+
+/# The deployment overrides a built package's run removes (`kqapp` spec 3.4 step 1). #/
+export const REMOVED_VARIABLES : string = "KOLOQ_RESOURCE_PATH KOLOQ_RUNTIME_DIR KOLOQ_RUNTIME_CONFIG KOLOQ_LIB_DIR"
+
+/#
+The `NAME=VALUE` lines of a `.env` file (the `env` module's format).
+@param file  The file.
+@returns     Name, value, name, value…
+@throws kqtc.pkg.errors.CliException  No such file, or a line that is not `NAME=VALUE`.
+#/
+export fn read_env_file(file : string) -> array<string> {
+    if not fs.is_file(file) {
+        kqtc.pkg.errors.cli_error("--env-file {file}: no such file", "")
+    }
+    var out : array<string> = []
+    var n : int32 = 0
+    for var raw in io.file.read_file(file).replace("\r\n", "\n").split("\n") {
+        n = n + 1
+        var line : string = raw.trim()
+        if line.len() == 0 or line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("export ") {
+            line = line.substring(7, line.len()).trim()
+        }
+        var eq : int32 = line.find("=")
+        if eq <= 0 {
+            kqtc.pkg.errors.cli_error("{file}:{n}: expected NAME=VALUE", "")
+        }
+        var value : string = line.substring(eq + 1, line.len()).trim()
+        if value.len() >= 2 and ((value.starts_with("\"") and value.ends_with("\"")) or (value.starts_with("'") and value.ends_with("'"))) {
+            value = value.substring(1, value.len() - 1)
+        }
+        out.append(line.substring(0, eq).trim())
+        out.append(value)
+    }
+    return out
+}
+
+/# `NAME=VALUE` of `--env`. @param text The option's value. @returns Name, value. #/
+export fn env_pair(text : string) -> array<string> {
+    var eq : int32 = text.find("=")
+    if eq <= 0 {
+        kqtc.pkg.errors.cli_error("--env {text}: expected NAME=VALUE", "")
+    }
+    return [text.substring(0, eq), text.substring(eq + 1, text.len())]
+}
+
+/# Sets `name` to `value` in `pairs` (name, value, …), replacing an earlier value. #/
+export fn set_pair(var pairs : array<string>, name : string, value : string) {
+    var k : int32 = 0
+    while k + 1 < pairs.len() {
+        if pairs[k] == name {
+            pairs[k + 1] = value
+            return
+        }
+        k = k + 2
+    }
+    pairs.append(name)
+    pairs.append(value)
+}
+
+/#
+The variables of `--env-file`, then of `--env` (a later one wins).
+@param env_file  The `--env-file`, "" for none.
+@param env       The `--env` values, `NAME=VALUE`.
+@returns         Name, value, …
+#/
+export fn given_env(env_file : string, env : array<string>) -> array<string> {
+    var given : array<string> = []
+    if env_file.len() > 0 {
+        var pairs : array<string> = read_env_file(env_file)
+        var k : int32 = 0
+        while k + 1 < pairs.len() {
+            set_pair(given, pairs[k], pairs[k + 1])
+            k = k + 2
+        }
+    }
+    for var e in env {
+        var pair : array<string> = env_pair(e)
+        set_pair(given, pair[0], pair[1])
+    }
+    return given
+}
+
+/# Names and values (`name, value, …`) sorted by name. #/
+export fn sorted_pairs(pairs : array<string>) -> array<string> {
+    var names : array<string> = []
+    var k : int32 = 0
+    while k + 1 < pairs.len() {
+        names.append(pairs[k])
+        k = k + 2
+    }
+    var out : array<string> = []
+    for var n in kqtc.pkg.util.sorted_strings(names) {
+        out.append(n)
+        out.append(pairs[names.index_of(n) * 2 + 1])
+    }
+    return out
+}
+
+/# The `--dynlib-allow` list of a built package's `bin/` (`kqapp` spec 3.6): each `.kqd`, by both its names; "" for none. #/
+export fn dynlib_allow(bin : string) -> string {
+    var libraries : array<string> = []
+    for var f in kqtc.pkg.util.sorted_strings(fs.list_dir(bin)) {
+        if f.ends_with(kqtc.names.dynamic_ext()) {
+            libraries.append(f.substring(0, f.len() - 4))
+            libraries.append(f)
+        }
+    }
+    return libraries.join(",")
+}
+
+/# The C libraries of an unpacked built package checked: a warning for each one missing (`kqapp` spec 3.8). #/
+export fn warn_natives(label : string, dir : string) {
+    var requirements : array<kqtc.pkg.native.NativeRequirement> = []
+    for var n in kqtc.pkg.kqp.natives_of(dir) {
+        requirements.append(kqtc.pkg.native.NativeRequirement(n.name, n.version, n.version.len() > 0, n.packages.join(", ")))
+    }
+    for var s in kqtc.pkg.native.check(requirements) {
+        if not s.present() {
+            var range : string = ""
+            if s.requirement().has_version() {
+                range = " " + s.requirement().version()
+            }
+            io.eprintln("warning: {label}: needs the C library {s.requirement().name()}{range}, not found on this machine")
+        }
+    }
+}
+
+/# `word` quoted for a POSIX shell: as is when only ASCII letters, digits and `_@%+=:,./-`, `''` when empty, else between single quotes with each `'` written `'"'"'`. #/
+export fn shell_quote(word : string) -> string {
+    if word.len() == 0 {
+        return "''"
+    }
+    var punctuation : string = "_@%+=:,./-"
+    var safe : bool = true
+    var i : int32 = 0
+    while i < word.len() {
+        var n : uint32 = cast<uint32>(word[i])
+        var ok : bool = (n >= 48 and n <= 57) or (n >= 65 and n <= 90) or (n >= 97 and n <= 122)
+        if not ok and not punctuation.contains(cast<string>(word[i])) {
+            safe = false
+        }
+        i = i + 1
+    }
+    if safe {
+        return word
+    }
+    return "'" + word.replace("'", "'\"'\"'") + "'"
+}
+
+/# A JSON string literal, ASCII only: `"` and `\` escaped, `\n \r \t \b \f` by name, every other code point outside 32-126 as `\uXXXX`. #/
+export fn json_string(s : string) -> string {
+    var parts : array<string> = ["\""]
+    var i : int32 = 0
+    while i < s.len() {
+        var c : char = s[i]
+        var n : uint32 = cast<uint32>(c)
+        if n == 34 {
+            parts.append("\\\"")
+        } else if n == 92 {
+            parts.append("\\\\")
+        } else if n == 10 {
+            parts.append("\\n")
+        } else if n == 13 {
+            parts.append("\\r")
+        } else if n == 9 {
+            parts.append("\\t")
+        } else if n == 8 {
+            parts.append("\\b")
+        } else if n == 12 {
+            parts.append("\\f")
+        } else if n < 32 or n > 126 {
+            parts.append(_json_escape(n))
+        } else {
+            parts.append(cast<string>(c))
+        }
+        i = i + 1
+    }
+    parts.append("\"")
+    return parts.join("")
+}
+
+/# `\uXXXX` (lower-case hex) for a code point, a surrogate pair above the BMP. #/
+fn _json_escape(n : uint32) -> string {
+    if n > 65535 {
+        var m : uint32 = n - 65536
+        return _json_unit(55296 + (m >> 10)) + _json_unit(56320 + (m & 1023))
+    }
+    return _json_unit(n)
+}
+
+fn _json_unit(n : uint32) -> string {
+    var digits : string = "0123456789abcdef"
+    var out : string = "\\u"
+    var shift : int32 = 12
+    while shift >= 0 {
+        var d : int32 = cast<int32>((n >> cast<uint32>(shift)) & 15)
+        out = out + digits.substring(d, d + 1)
+        shift = shift - 4
+    }
+    return out
+}
+
+/# Strings as a JSON list at nesting level 1 of a two-space indented document: one item a line, four spaces before it, `]` after two. #/
+export fn json_list(items : array<string>) -> string {
+    if items.len() == 0 {
+        return "[]"
+    }
+    var lines : array<string> = []
+    for var s in items {
+        lines.append("    " + json_string(s))
+    }
+    return "[\n" + lines.join(",\n") + "\n  ]"
+}
+
+/#
+How a program would start (`--print`), on standard output.
+@param argv       `[vm, <vm_count options>…, program, args…]`.
+@param variables  What is set for it: name, value, … sorted by name (a secret's value
+                  already `<secret>`).
+@param as_json    `--json`: an object; else one shell line.
+@param roots      The directory of each package's sources, name then directory; `["-"]`
+                  for no such key (`koloq exec`).
+@param vm_count   How many VM options follow the VM in `argv`.
+@param removed    The variables taken out of the environment (`env_remove`).
+@param cwd        The directory it runs in.
+#/
+export fn print_launch(argv : array<string>, variables : array<string>, as_json : bool, roots : array<string>, vm_count : int32, removed : array<string>, cwd : string) {
+    if as_json {
+        var args : array<string> = []
+        var i : int32 = vm_count + 2
+        while i < argv.len() {
+            args.append(argv[i])
+            i = i + 1
+        }
+        var env : array<string> = []
+        var k : int32 = 0
+        while k < variables.len() {
+            env.append("    " + json_string(variables[k]) + ": " + json_string(variables[k + 1]))
+            k = k + 2
+        }
+        var lines : array<string> = []
+        lines.append("  \"schema_version\": 1")
+        lines.append("  \"vm\": " + json_string(argv[0]))
+        var vm_args : array<string> = []
+        var v : int32 = 1
+        while v <= vm_count {
+            vm_args.append(argv[v])
+            v = v + 1
+        }
+        lines.append("  \"vm_args\": " + json_list(vm_args))
+        lines.append("  \"program\": " + json_string(argv[vm_count + 1]))
+        lines.append("  \"args\": " + json_list(args))
+        lines.append("  \"cwd\": " + json_string(cwd))
+        if env.len() == 0 {
+            lines.append("  \"env\": {{}}")
+        } else {
+            lines.append("  \"env\": {{\n" + env.join(",\n") + "\n  }}")
+        }
+        if removed.len() > 0 {
+            lines.append("  \"env_remove\": " + json_list(removed))
+        }
+        var root_lines : array<string> = []
+        var r : int32 = 0
+        while roots.len() != 1 and r < roots.len() {
+            root_lines.append("    " + json_string(roots[r]) + ": " + json_string(roots[r + 1]))
+            r = r + 2
+        }
+        if roots.len() == 1 {
+            // `exec`: no sources to find.
+        } else if root_lines.len() == 0 {
+            lines.append("  \"source_roots\": {{}}")
+        } else {
+            lines.append("  \"source_roots\": {{\n" + root_lines.join(",\n") + "\n  }}")
+        }
+        io.println("{{\n" + lines.join(",\n") + "\n}}")
+        return
+    }
+    var words : array<string> = []
+    if removed.len() > 0 {
+        words.append("env")
+        for var r in removed {
+            words.append("-u")
+            words.append(r)
+        }
+    }
+    var k : int32 = 0
+    while k < variables.len() {
+        words.append(variables[k] + "=" + shell_quote(variables[k + 1]))
+        k = k + 2
+    }
+    for var w in argv {
+        words.append(shell_quote(w))
+    }
+    io.println(words.join(" "))
+}
+
+// — Secrets given by reference (`kqapp` spec 3.5) —
+
+/#
+The form of a secret's reference (spec 3.5 rule 2).
+@param reference  `env:<VARIABLE>`, `file:<path>` or `command:<command line>`.
+@returns          `env`, `file` or `command`; "" for anything else.
+#/
+export fn reference_form(reference : string) -> string {
+    for var form in ["env", "file", "command"] {
+        if reference.starts_with(form + ":") and reference.len() > form.len() + 1 {
+            return form
+        }
+    }
+    return ""
+}
+
+/#
+The `--secret NAME=<reference>` values (spec 2.2, 2.3, 3.5 rule 2), each checked: the
+name is one the archive declares `secret`, the reference has one of the three forms. A
+malformed one is never quoted: it may be the value itself.
+@param label  The application, for the messages (`notes 1.0.0`).
+@param texts  The option's values.
+@param vars   The variables the archive declares.
+@returns      Name, reference, … sorted by name; a later one for a name wins.
+@throws kqtc.pkg.errors.CliException  A malformed value, or a name that is not a secret.
+#/
+export fn secret_references(label : string, texts : array<string>, vars : array<kqtc.pkg.launch.DeclaredVar, 0>) -> array<string> {
+    var out : array<string> = []
+    for var text in texts {
+        var eq : int32 = text.find("=")
+        if eq <= 0 {
+            kqtc.pkg.errors.cli_error("--secret: expected NAME=<reference> (env:<VARIABLE>, file:<path> or command:<command line>)", "")
+        }
+        var name : string = text.substring(0, eq)
+        var reference : string = text.substring(eq + 1, text.len())
+        if reference_form(reference).len() == 0 {
+            kqtc.pkg.errors.cli_error("--secret {name}: not a reference: a reference is env:<VARIABLE>, file:<path> or command:<command line>", "")
+        }
+        var declared : bool = false
+        for var v in vars {
+            declared = declared or (v.decl.name == name and v.decl.is_secret)
+        }
+        if not declared {
+            kqtc.pkg.errors.cli_error("--secret {name}: not a secret of {label}: give it with --env", "")
+        }
+        set_pair(out, name, reference)
+    }
+    return sorted_pairs(out)
+}
+
+/# `text` without one final line ending (`\n` or `\r\n`). #/
+fn _without_line_ending(text : string) -> string {
+    if text.ends_with("\r\n") {
+        return text.substring(0, text.len() - 2)
+    }
+    if text.ends_with("\n") {
+        return text.substring(0, text.len() - 1)
+    }
+    return text
+}
+
+/#
+The value of a secret's reference (spec 3.5 rules 2 and 5), for `kqapp run`; the
+launcher does the same in `sh` (`kqtc.pkg.install`).
+@param label      The application (`notes 1.0.0`).
+@param name       The variable.
+@param reference  Its reference.
+@param variables  The program's environment so far, beyond the caller's: name, value…
+@returns          Its value.
+@throws kqtc.pkg.errors.CliException  It cannot be had: the message names the variable and the form only.
+#/
+export fn resolve_secret(label : string, name : string, reference : string, variables : array<string>) -> string {
+    var form : string = reference_form(reference)
+    var rest : string = reference.substring(form.len() + 1, reference.len())
+    var lead : string = "{label}: {name} (secret) not found: not in the environment, and "
+    if form == "env" {
+        var k : int32 = 0
+        while k + 1 < variables.len() {
+            if variables[k] == rest {
+                return variables[k + 1]
+            }
+            k = k + 2
+        }
+        if not os.has_env(rest) {
+            kqtc.pkg.errors.cli_error(lead + "the variable of its reference is not set", "")
+        }
+        return os.get_env(rest)
+    }
+    if form == "file" {
+        var file : string = kqtc.pkg.util.expanduser(rest)
+        if not fs.is_file(file) {
+            kqtc.pkg.errors.cli_error(lead + "the file of its reference cannot be read", "")
+        }
+        if os.platform() != "windows" {
+            var mode : int32 = 0
+            try {
+                mode = fs.mode(file)
+            } catch (e : fs.FsException) {
+                kqtc.pkg.errors.cli_error(lead + "the file of its reference cannot be read", "")
+            }
+            if mode % 64 != 0 {
+                kqtc.pkg.errors.cli_error(lead + "the file of its reference is readable by others (it must be readable by its owner only, as with chmod 600)", "")
+            }
+        }
+        var content : string = ""
+        try {
+            content = io.file.read_file(file)
+        } catch (e : io.IOException) {
+            kqtc.pkg.errors.cli_error(lead + "the file of its reference cannot be read", "")
+        }
+        return _without_line_ending(content)
+    }
+    var cmd : process.Command = process.Command.shell(rest).stdin(process.Stdio.NULL)
+    var k : int32 = 0
+    while k + 1 < variables.len() {
+        cmd = cmd.env(variables[k], variables[k + 1])
+        k = k + 2
+    }
+    var got : process.Output = process.Output()
+    try {
+        got = cmd.output()
+    } catch (e : process.ProcessException) {
+        kqtc.pkg.errors.cli_error(lead + "the command of its reference failed (it could not start)", "")
+    }
+    var err : string = process.stderr_string(got)
+    if err.len() > 0 {
+        io.eprint(err)
+    }
+    if got.code != 0 {
+        kqtc.pkg.errors.cli_error(lead + "the command of its reference failed (status {got.code})", "")
+    }
+    var value : string = _without_line_ending(process.stdout_string(got))
+    if value.len() == 0 {
+        kqtc.pkg.errors.cli_error(lead + "the command of its reference gave nothing", "")
+    }
+    return value
+}

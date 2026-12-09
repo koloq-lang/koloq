@@ -1,0 +1,1366 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The type side of an executable link: the type registries merged, the RTTI
+section built, the dead types eliminated, the type references and the method
+ids of `CALC` patched.
+
+Every object numbers its user types from 256 on its own. The merged registry
+renumbers them: each object's defined types in id order, then one entry per
+unresolved external type name. Its RTTI section then describes the globals, the
+functions and the pool constants of every object with the merged ids, the types
+nothing refers to are dropped, and the code is patched with the merged ids and
+the packed method identifiers of `CALC`.
+
+The registry keeps two details of the object model that show in the
+output: a sized string type is kept as the object's own entry (it keeps its
+local id, stored under the merged one), and a class method refers to the merged
+function type it was remapped to — still described after that type is dropped.
+
+@since 1.0
+#/
+module kqtc.linker.rtti
+
+import encoding.binary
+import kqtc.format.binary_ext
+import kqtc.format.types
+import kqtc.format.strings
+import kqtc.format.object_relocation
+import kqtc.linker.loader
+import kqtc.linker.ordering
+
+const USER_TYPE_ID_START : uint32 = 256
+const TYPE_NONE : uint32 = 255
+const TYPE_STRING : uint32 = 12
+const TYPE_POOL : uint32 = 14
+const TYPE_UINT64 : uint32 = 7
+const MODIFIER_VIRTUAL : uint32 = 1
+/# Bit 63 of a packed method identifier: the payload is a vtable slot. #/
+const VIRTUAL_BIT : uint64 = 9_223_372_036_854_775_808
+
+/#
+Whether `name` is the name of a synthetic type, a position in its library (`array#3`,
+`variant#1`, `map#2_map_def`): a `#` with a digit after it. The struct or the enum a typedef
+declares in place has a name of its own (`shapes_struct#Point`), the same in every library.
+#/
+fn _positional(name : string) -> bool {
+    var at : int32 = name.find("#")
+    if at < 0 or at + 1 >= name.len() {
+        return false
+    }
+    var c : char = name.char_at(at + 1)
+    return c >= '0' and c <= '9'
+}
+
+/#
+Whether `name` designates a type the same way in every library: a named type, a primitive
+(`#p{id}`), or a synthetic type by its structural key in brackets (`_imp_ref`, `_obj_ref`). A bare
+synthetic name (`array#3`) is only a position in its library.
+#/
+fn _stable_name(name : string) -> bool {
+    return name.len() > 0 and (not kqtc.linker.rtti._positional(name) or name.starts_with("#p") or name.starts_with("["))
+}
+
+/# How deep a synthetic type's key follows the synthetic types it is made of. #/
+const KEY_DEPTH : int32 = 16
+
+/#
+The structural identity of a synthetic pointer, array or future (`ptr#1`, `array#2`: names that
+are positions in their library): its kind, the stable name of its element (a named
+type, a primitive, or a synthetic element's own key), its sizes. "" when it has none.
+#/
+fn _synthetic_key(t : kqtc.format.types.TypeDef, element_name : string) -> string {
+    var k : uint8 = t.kind
+    if k != cast<uint8>(kqtc.format.types.TypeKind.POINTER) and k != cast<uint8>(kqtc.format.types.TypeKind.ARRAY) and k != cast<uint8>(kqtc.format.types.TypeKind.FUTURE) and k != cast<uint8>(kqtc.format.types.TypeKind.STREAM) {
+        return ""
+    }
+    if not kqtc.linker.rtti._positional(t.name) or not kqtc.linker.rtti._stable_name(element_name) {
+        return ""
+    }
+    return "{k}|{element_name}|{t.size}|{t.max_size}"
+}
+
+/#
+The structural key of a synthetic tuple (`tuple#2`, `map#1_map_def`) from its elements' stable
+names: two libraries' `tuple<int32, int32>` are the same type. Without it, each koloq-repl entry,
+importing the earlier ones, would carry their tuples again with those they had carried: the types
+would double with every entry (109 329 types in the 17th entry declaring maps). An
+element synthetic too is named by its own key (else `map<int32, array<int32>>`'s
+companion, `array<array<string>>`, kept apart, would double the same way once a module is imported).
+#/
+fn _tuple_key(t : kqtc.format.types.TypeDef, names : array<string>) -> string {
+    if t.kind != cast<uint8>(kqtc.format.types.TypeKind.TUPLE) or not kqtc.linker.rtti._positional(t.name) or names.len() == 0 {
+        return ""
+    }
+    for var n in names {
+        if not kqtc.linker.rtti._stable_name(n) {
+            return ""
+        }
+    }
+    return "tuple|" + names.join(",")
+}
+
+/#
+The structural key of a synthetic variant (`variant#1`) from its tags and the stable names of
+the types it holds: two libraries' `variant<int16, bool>` are the same type. Without it, each
+library that names a variant of another carries it again, with those that one had carried.
+#/
+fn _variant_key(t : kqtc.format.types.TypeDef, names : array<string>) -> string {
+    if t.kind != cast<uint8>(kqtc.format.types.TypeKind.VARIANT) or not kqtc.linker.rtti._positional(t.name) or names.len() == 0 or names.len() != t.variant_tags.len() {
+        return ""
+    }
+    var parts : array<string> = []
+    var i : int32 = 0
+    while i < names.len() {
+        if not kqtc.linker.rtti._stable_name(names[i]) {
+            return ""
+        }
+        parts.append("{t.variant_tags[i]}:" + names[i])
+        i = i + 1
+    }
+    return "variant|" + parts.join(",")
+}
+
+/#
+The key of a synthetic alias `map#N` (a typedef of the map pointer): its base's name and the key
+of its companion tuple `map#N_map_def` (its key and value types), so that map<string, int32>
+and map<int32, string> stay apart. "" when either has none.
+#/
+fn _alias_key(t : kqtc.format.types.TypeDef, base_name : string, companion_key : string) -> string {
+    if t.kind != cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) or not kqtc.linker.rtti._positional(t.name) {
+        return ""
+    }
+    if base_name.len() == 0 or kqtc.linker.rtti._positional(base_name) or companion_key.len() == 0 {
+        return ""
+    }
+    return "alias|" + base_name + "|" + companion_key
+}
+
+/#
+The stable name of the type `id` of imported library `lib` (`_stable_name`): `#p{id}` for a
+primitive and a string, a named type's name, a synthetic type's key in brackets; "" when it has
+none. The type is found among its library's own (`ImportedTypes.at_id`).
+#/
+fn _imp_ref(imported : ImportedTypes, lib : int32, id : uint32, depth : int32) -> string {
+    if id < USER_TYPE_ID_START {
+        return "#p{id}"
+    }
+    var n : int32 = imported.at_id(lib, id)
+    if n < 0 {
+        return ""
+    }
+    var t : kqtc.format.types.TypeDef = imported.types[n]
+    if kqtc.linker.rtti._is_kind(t, kqtc.format.types.TypeKind.STRING) {
+        return "#p{TYPE_STRING}"
+    }
+    if not kqtc.linker.rtti._positional(t.name) {
+        return t.name
+    }
+    if depth >= KEY_DEPTH {
+        return ""
+    }
+    var key : string = kqtc.linker.rtti._imp_key(imported, n, depth + 1)
+    return key.len() > 0 ? "[" + key + "]" : ""
+}
+
+/# The structural key of the imported type at `n` (pointer, array, future, tuple, map alias); "" when it has none. #/
+fn _imp_key(imported : ImportedTypes, n : int32, depth : int32) -> string {
+    var it : kqtc.format.types.TypeDef = imported.types[n]
+    var lib : int32 = imported.libs[n]
+    if not kqtc.linker.rtti._positional(it.name) {
+        return ""
+    }
+    var key : string = kqtc.linker.rtti._synthetic_key(it, kqtc.linker.rtti._imp_ref(imported, lib, it.element_type_id, depth))
+    if key.len() > 0 {
+        return key
+    }
+    if kqtc.linker.rtti._is_kind(it, kqtc.format.types.TypeKind.TUPLE) {
+        var names : array<string> = []
+        for var e in it.elements {
+            names.append(kqtc.linker.rtti._imp_ref(imported, lib, e, depth))
+        }
+        return kqtc.linker.rtti._tuple_key(it, names)
+    }
+    if kqtc.linker.rtti._is_kind(it, kqtc.format.types.TypeKind.VARIANT) {
+        var held : array<string> = []
+        for var e in it.variant_types {
+            held.append(kqtc.linker.rtti._imp_ref(imported, lib, e, depth))
+        }
+        return kqtc.linker.rtti._variant_key(it, held)
+    }
+    var companion_at : int32 = kqtc.linker.rtti._is_kind(it, kqtc.format.types.TypeKind.TYPEDEF) ? imported.at_name(lib, it.name + "_map_def") : -1
+    if companion_at >= 0 {
+        var companion : string = kqtc.linker.rtti._imp_key(imported, companion_at, depth)
+        return kqtc.linker.rtti._alias_key(it, kqtc.linker.rtti._imp_ref(imported, lib, it.base_type_id, depth), companion)
+    }
+    return ""
+}
+
+/#
+The key a type is merged by. A map's companion tuple (`map#N_map_def`) is merged by its alias's
+key, not by its own: two maps of the same key and value types share one alias and one companion,
+and an alias never keeps another map's companion -- an alias without its companion has no key,
+and each library that imports it would carry it again.
+#/
+fn _imp_merge_key(imported : ImportedTypes, n : int32) -> string {
+    var it : kqtc.format.types.TypeDef = imported.types[n]
+    if kqtc.linker.rtti._is_kind(it, kqtc.format.types.TypeKind.TUPLE) and it.name.ends_with("_map_def") {
+        var alias_at : int32 = imported.at_name(imported.libs[n], it.name.substring(0, it.name.len() - 8))
+        if alias_at >= 0 {
+            var k : string = kqtc.linker.rtti._imp_key(imported, alias_at, 0)
+            return k.len() > 0 ? "def|" + k : ""
+        }
+    }
+    return kqtc.linker.rtti._imp_key(imported, n, 0)
+}
+
+/# `_imp_merge_key`, for a type of a unit being linked. #/
+fn _obj_merge_key(obj : kqtc.linker.loader.LinkObject, ids : array<uint32>, t : kqtc.format.types.TypeDef) -> string {
+    if kqtc.linker.rtti._is_kind(t, kqtc.format.types.TypeKind.TUPLE) and t.name.ends_with("_map_def") {
+        var alias_t : kqtc.format.types.TypeDef = kqtc.linker.rtti._obj_type_named(obj, ids, t.name.substring(0, t.name.len() - 8))
+        if alias_t.name.len() > 0 {
+            var k : string = kqtc.linker.rtti._obj_key(obj, ids, alias_t, 0)
+            return k.len() > 0 ? "def|" + k : ""
+        }
+    }
+    return kqtc.linker.rtti._obj_key(obj, ids, t, 0)
+}
+
+/# The stable name of the type `id` of `obj` (`_imp_ref`, for a unit being linked). #/
+fn _obj_ref(obj : kqtc.linker.loader.LinkObject, ids : array<uint32>, id : uint32, depth : int32) -> string {
+    if id < USER_TYPE_ID_START {
+        return "#p{id}"
+    }
+    if not obj.type_index.contains("{id}") {
+        return ""
+    }
+    var t : kqtc.format.types.TypeDef = kqtc.linker.rtti._obj_type(obj, id)
+    if kqtc.linker.rtti._is_kind(t, kqtc.format.types.TypeKind.STRING) {
+        return "#p{TYPE_STRING}"
+    }
+    if not kqtc.linker.rtti._positional(t.name) {
+        return t.name
+    }
+    if depth >= KEY_DEPTH {
+        return ""
+    }
+    var key : string = kqtc.linker.rtti._obj_key(obj, ids, t, depth + 1)
+    return key.len() > 0 ? "[" + key + "]" : ""
+}
+
+/# The structural key of `t`, a type of `obj` (`_imp_key`, for a unit being linked). #/
+fn _obj_key(obj : kqtc.linker.loader.LinkObject, ids : array<uint32>, t : kqtc.format.types.TypeDef, depth : int32) -> string {
+    if not kqtc.linker.rtti._positional(t.name) {
+        return ""
+    }
+    var key : string = kqtc.linker.rtti._synthetic_key(t, kqtc.linker.rtti._obj_ref(obj, ids, t.element_type_id, depth))
+    if key.len() > 0 {
+        return key
+    }
+    if kqtc.linker.rtti._is_kind(t, kqtc.format.types.TypeKind.TUPLE) {
+        var names : array<string> = []
+        for var e in t.elements {
+            names.append(kqtc.linker.rtti._obj_ref(obj, ids, e, depth))
+        }
+        return kqtc.linker.rtti._tuple_key(t, names)
+    }
+    if kqtc.linker.rtti._is_kind(t, kqtc.format.types.TypeKind.VARIANT) {
+        var held : array<string> = []
+        for var e in t.variant_types {
+            held.append(kqtc.linker.rtti._obj_ref(obj, ids, e, depth))
+        }
+        return kqtc.linker.rtti._variant_key(t, held)
+    }
+    if kqtc.linker.rtti._is_kind(t, kqtc.format.types.TypeKind.TYPEDEF) {
+        var companion_t : kqtc.format.types.TypeDef = kqtc.linker.rtti._obj_type_named(obj, ids, t.name + "_map_def")
+        if companion_t.name.len() > 0 {
+            return kqtc.linker.rtti._alias_key(t, kqtc.linker.rtti._obj_ref(obj, ids, t.base_type_id, depth), kqtc.linker.rtti._obj_key(obj, ids, companion_t, depth))
+        }
+    }
+    return ""
+}
+
+/# The type of `obj` (among `ids`) named `name`; one with an empty name when there is none. #/
+fn _obj_type_named(obj : kqtc.linker.loader.LinkObject, ids : array<uint32>, name : string) -> kqtc.format.types.TypeDef {
+    if obj.name_index.contains(name) {
+        return obj.types[obj.name_index[name]]
+    }
+    return kqtc.format.types.TypeDef(cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL), 0, "")
+}
+
+fn _k(obj_idx : int32, type_id : uint32) -> string {
+    return "{obj_idx}:{type_id}"
+}
+
+/# A copy of `t` under the id `type_id` (fields and methods copied, so remapping one leaves the other). #/
+fn _clone(t : kqtc.format.types.TypeDef, type_id : uint32) -> kqtc.format.types.TypeDef {
+    var c : kqtc.format.types.TypeDef = kqtc.format.types.TypeDef(t.kind, type_id, t.name)
+    c.base_type_id = t.base_type_id
+    c.element_type_id = t.element_type_id
+    c.size = t.size
+    c.max_size = t.max_size
+    var i : int32 = 0
+    while i < t.fields.len() {
+        var f : kqtc.format.types.FieldDef = kqtc.format.types.FieldDef(t.fields[i].name, t.fields[i].type_id)
+        f.modifiers = t.fields[i].modifiers
+        c.fields.append(f)
+        i = i + 1
+    }
+    c.enum_names = t.enum_names
+    c.enum_values = t.enum_values
+    c.variant_tags = t.variant_tags
+    c.variant_types = t.variant_types
+    c.elements = t.elements
+    i = 0
+    while i < t.methods.len() {
+        var src : kqtc.format.types.MethodDef = t.methods[i]
+        var m : kqtc.format.types.MethodDef = kqtc.format.types.MethodDef(src.name, src.type_id)
+        m.modifiers = src.modifiers
+        m.params = src.params
+        m.return_type = src.return_type
+        c.methods.append(m)
+        i = i + 1
+    }
+    c.parents = t.parents
+    c.params = t.params
+    c.return_type = t.return_type
+    c.class_modifiers = t.class_modifiers
+    return c
+}
+
+// ---------------------------------------------------------------------------
+// Merged registry
+// ---------------------------------------------------------------------------
+
+/#
+The types of the dynamic libraries a program links implicitly
+(`kqtc.linker.implicit.imported_types`): each with the index of its library, and for
+each library the names of its external types by their id there. The ids a type
+refers to are that library's own; the merge gives them their merged ids.
+#/
+export class ImportedTypes {
+    var types : array<kqtc.format.types.TypeDef>
+    /# The library of `types[i]`: an index into `external_names`. #/
+    var libs : array<int32>
+    /# Per library, "{local id}" -> the name of each of its external types. #/
+    var external_names : array<map<string, string>>
+    /# Per library, "{local id}" -> the name the source writes for the type (its block `tnam`). #/
+    var written : array<map<string, string>>
+    /# Per library, the index in `types` of its first type. #/
+    var starts : array<int32>
+    /# Per library, "{local id}" -> the place of the type among the library's own (the last one of an id). #/
+    var local_ids : array<map<string, int32>>
+    /# Per library, a type's name -> the same place (the last one of a name). #/
+    var local_names : array<map<string, int32>>
+    /# Per library, a key of its RTTI section (its bytes' length and checksum); "" when it has none to share. #/
+    var keys : array<string>
+    /# The states of the merge kept after the types of earlier lists of libraries, shared by the links of a session. #/
+    var prefixes : ImportedPrefixes
+
+    fn init() var {
+        self.types = []
+        self.libs = []
+        self.external_names = []
+        self.written = []
+        self.starts = []
+        self.local_ids = []
+        self.local_names = []
+        self.keys = []
+        self.prefixes = ImportedPrefixes()
+    }
+
+    /# The index in `types` of the type `id` of library `lib`; -1 when it has none. #/
+    fn at_id(lib : int32, id : uint32) -> int32 {
+        if lib < 0 or lib >= self.local_ids.len() or not self.local_ids[lib].contains("{id}") {
+            return -1
+        }
+        return self.starts[lib] + self.local_ids[lib]["{id}"]
+    }
+
+    /# The index in `types` of the type named `name` of library `lib`; -1 when it has none. #/
+    fn at_name(lib : int32, name : string) -> int32 {
+        if lib < 0 or lib >= self.local_names.len() or not self.local_names[lib].contains(name) {
+            return -1
+        }
+        return self.starts[lib] + self.local_names[lib][name]
+    }
+}
+
+/#
+The merge's state once the imported types of a list of libraries are placed: what a link of
+the same libraries and more starts from, so that it places only the types of the libraries it
+adds. A session of koloq-repl links each entry against the libraries of every entry before it,
+and the types of the first ones would be placed again at each link otherwise.
+#/
+export class ImportedPrefix {
+    /# The libraries it covers, by their key (`ImportedTypes.keys`), in link order. #/
+    var libraries : array<string>
+    /# How many imported types those libraries hold. #/
+    var count : int32
+    /# The first merged id after theirs. #/
+    var next_id : uint32
+    /# The index in `ImportedTypes.types` of each type the merge inserted, in order, and its merged id. #/
+    var inserted : array<int32>
+    var inserted_ids : array<uint32>
+    /# The merge's tables after those types (never changed once kept: a link works on copies). #/
+    var exported : map<string, uint32>
+    var synthetic : map<string, uint32>
+    var imported_names : map<string, bool>
+    /# Per library, the merged id of each of its types by its id there (complete once its types are placed: shared). #/
+    var own : array<map<string, uint32>>
+
+    fn init() var {
+        self.libraries = []
+        self.count = 0
+        self.next_id = kqtc.linker.rtti.USER_TYPE_ID_START
+        self.inserted = []
+        self.inserted_ids = []
+        self.exported = {}
+        self.synthetic = {}
+        self.imported_names = {}
+        self.own = []
+    }
+}
+
+fn _same_strings(a : array<string>, b : array<string>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i : int32 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/# The last few `ImportedPrefix` of a session, the newest last. #/
+export class ImportedPrefixes {
+    var kept : array<ImportedPrefix>
+
+    fn init() var {
+        self.kept = []
+    }
+
+    /# The index of the kept state covering the longest first part of `libraries`; -1 when none does. #/
+    fn longest(libraries : array<string>) -> int32 {
+        var best : int32 = -1
+        var best_len : int32 = 0
+        var i : int32 = 0
+        while i < self.kept.len() {
+            var p : ImportedPrefix = self.kept[i]
+            var n : int32 = p.libraries.len()
+            if n > best_len and n <= libraries.len() {
+                var same : bool = true
+                var j : int32 = 0
+                while j < n and same {
+                    same = p.libraries[j].len() > 0 and p.libraries[j] == libraries[j]
+                    j = j + 1
+                }
+                if same {
+                    best = i
+                    best_len = n
+                }
+            }
+            i = i + 1
+        }
+        return best
+    }
+
+    /# Keep `p`, in place of one covering the same libraries, dropping the oldest past four. #/
+    fn keep(p : ImportedPrefix) var {
+        var i : int32 = 0
+        while i < self.kept.len() {
+            if kqtc.linker.rtti._same_strings(self.kept[i].libraries, p.libraries) {
+                self.kept.remove(i)
+            } else {
+                i = i + 1
+            }
+        }
+        self.kept.append(p)
+        if self.kept.len() > 4 {
+            self.kept.remove(0)
+        }
+    }
+}
+
+/#
+The places of the types `own` of one library, by their id (`"{id}"`) and by their name, as
+`ImportedTypes.local_ids` and `local_names` keep them: the last one of an id or a name.
+#/
+export fn local_places(own : array<kqtc.format.types.TypeDef>, var ids : map<string, int32>, var names : map<string, int32>) {
+    var i : int32 = 0
+    while i < own.len() {
+        ids["{own[i].type_id}"] = i
+        names[own[i].name] = i
+        i = i + 1
+    }
+}
+
+/# The merged type registry of a link and the mapping of every object's local ids. #/
+export class MergedTypes {
+    /# The live types, looked up by merged id, in insertion order. #/
+    var table : kqtc.format.types.TypeTable
+    /# The merged id of each entry of `table`. #/
+    var keys : array<uint32>
+    /# Every type ever inserted, by merged id (a dropped type stays reachable from a method). #/
+    var all : map<string, kqtc.format.types.TypeDef>
+    var next_id : uint32
+    /# "{object}:{local id}" -> merged id. #/
+    var mapping : map<string, uint32>
+    /# "{class id}:{method index}" -> merged id of the function type the method refers to. #/
+    var method_links : map<string, uint32>
+    /# Merged id of a type defined by an object -> that object's index. #/
+    var defining : map<string, int32>
+    /# The instances of generic classes and structs two objects define with two layouts: each a message. #/
+    var conflicts : array<string>
+    /# Per library linked implicitly, "{its type id}" -> the merged id it was given. #/
+    var imported_ids : array<map<string, uint32>>
+
+    fn init() var {
+        self.table = kqtc.format.types.TypeTable()
+        self.keys = []
+        self.all = {}
+        self.next_id = kqtc.linker.rtti.USER_TYPE_ID_START
+        self.mapping = {}
+        self.method_links = {}
+        self.defining = {}
+        self.conflicts = []
+        self.imported_ids = []
+    }
+
+    fn allocate() var -> uint32 {
+        var id : uint32 = self.next_id
+        self.next_id = self.next_id + 1
+        return id
+    }
+
+    fn insert(key : uint32, t : kqtc.format.types.TypeDef) var {
+        self.table.add_keyed(key, t)
+        self.keys.append(key)
+        self.all["{key}"] = t
+    }
+
+    fn has(key : uint32) -> bool {
+        return self.table.find(key) >= 0
+    }
+
+    fn get(key : uint32) -> kqtc.format.types.TypeDef {
+        return self.table.types[self.table.find(key)]
+    }
+
+    /# The merged id of `(obj_idx, local id)`, or `type_id` itself when unmapped. #/
+    fn remap(obj_idx : int32, type_id : uint32) -> uint32 {
+        var k : string = kqtc.linker.rtti._k(obj_idx, type_id)
+        if k in self.mapping {
+            return self.mapping[k]
+        }
+        return type_id
+    }
+
+    fn _remap_user(obj_idx : int32, type_id : uint32) -> uint32 {
+        if type_id >= kqtc.linker.rtti.USER_TYPE_ID_START {
+            return self.remap(obj_idx, type_id)
+        }
+        return type_id
+    }
+
+    fn _remap_list(obj_idx : int32, ids : array<uint32>) -> array<uint32> {
+        var out : array<uint32> = []
+        var i : int32 = 0
+        while i < ids.len() {
+            out.append(self._remap_user(obj_idx, ids[i]))
+            i = i + 1
+        }
+        return out
+    }
+
+    /# Drop every type whose merged id is not in `live` (order kept). #/
+    fn retain(live : map<string, bool>) var {
+        var table : kqtc.format.types.TypeTable = kqtc.format.types.TypeTable()
+        var keys : array<uint32> = []
+        var i : int32 = 0
+        while i < self.keys.len() {
+            if "{self.keys[i]}" in live {
+                table.add_keyed(self.keys[i], self.table.types[i])
+                keys.append(self.keys[i])
+            }
+            i = i + 1
+        }
+        self.table = table
+        self.keys = keys
+    }
+
+    /# Method `m` of the class stored under `class_key` as the registry encodes it. #/
+    fn method_view(class_key : uint32, m : int32) -> kqtc.format.types.MethodDef {
+        var t : kqtc.format.types.TypeDef = self.get(class_key)
+        var md : kqtc.format.types.MethodDef = t.methods[m]
+        var link : string = "{class_key}:{m}"
+        if not self.method_links.contains(link) {
+            return md
+        }
+        var fn_type : kqtc.format.types.TypeDef = self.all["{self.method_links[link]}"]
+        var view : kqtc.format.types.MethodDef = kqtc.format.types.MethodDef(fn_type.name, fn_type.type_id)
+        view.modifiers = md.modifiers
+        view.params = fn_type.params
+        view.return_type = fn_type.return_type
+        return view
+    }
+
+    /# The live types as the registry encodes them (class methods resolved to what they refer to). #/
+    fn encoded_types() -> array<kqtc.format.types.TypeDef> {
+        var out : array<kqtc.format.types.TypeDef> = []
+        var i : int32 = 0
+        while i < self.keys.len() {
+            var t : kqtc.format.types.TypeDef = self.table.types[i]
+            if t.is_class_like() and t.methods.len() > 0 {
+                var view : kqtc.format.types.TypeDef = kqtc.linker.rtti._clone(t, t.type_id)
+                var m : int32 = 0
+                while m < t.methods.len() {
+                    view.methods[m] = self.method_view(self.keys[i], m)
+                    m = m + 1
+                }
+                out.append(view)
+            } else {
+                out.append(t)
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /# Virtual method names of a class, parents' first; false when a parent cannot be resolved. #/
+    fn virtual_methods(key : uint32, var out : array<string>) -> bool {
+        if not self.has(key) {
+            return false
+        }
+        var t : kqtc.format.types.TypeDef = self.get(key)
+        if t.kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+            // a class of another library (`koloq_actor` of base.kqs for every actor): its
+            // virtual methods are not in this link, so no slot after them is known
+            return false
+        }
+        if not t.is_class_like() {
+            return true
+        }
+        var p : int32 = 0
+        while p < t.parents.len() {
+            var inherited : array<string> = []
+            if t.parents[p] < kqtc.linker.rtti.USER_TYPE_ID_START or not self.virtual_methods(t.parents[p], inherited) {
+                return false
+            }
+            var i : int32 = 0
+            while i < inherited.len() {
+                if not out.contains(inherited[i]) {
+                    out.append(inherited[i])
+                }
+                i = i + 1
+            }
+            p = p + 1
+        }
+        var m : int32 = 0
+        while m < t.methods.len() {
+            var md : kqtc.format.types.MethodDef = self.method_view(key, m)
+            if md.modifiers.contains(kqtc.linker.rtti.MODIFIER_VIRTUAL) and not out.contains(md.name) {
+                out.append(md.name)
+            }
+            m = m + 1
+        }
+        return true
+    }
+}
+
+/# The type ids of an object in id order, each with the type kept for it (the last of that id). #/
+fn _object_ids(obj : kqtc.linker.loader.LinkObject) -> array<uint32> {
+    var ids : array<uint32> = []
+    var seen : map<string, bool> = {}
+    var i : int32 = 0
+    while i < obj.types.len() {
+        var id : uint32 = obj.types[i].type_id
+        if not seen.contains("{id}") {
+            seen["{id}"] = true
+            ids.append(id)
+        }
+        i = i + 1
+    }
+    return kqtc.linker.ordering.sorted_u32(ids)
+}
+
+fn _obj_type(obj : kqtc.linker.loader.LinkObject, id : uint32) -> kqtc.format.types.TypeDef {
+    return obj.types[obj.type_index["{id}"]]
+}
+
+/# How the ids one imported library's types refer to become merged ids (sub-pass C). #/
+class _ImportedRefs {
+    var own : map<string, uint32>
+    var names : map<string, string>
+
+    fn init(own : map<string, uint32>, names : map<string, string>) var {
+        self.own = own
+        self.names = names
+    }
+
+    /#
+    The merged id of `id`: a built-in id is kept; a type of the library maps to its
+    merged copy; an external one to the type of that name, defined or exported by
+    another, else to the one placeholder of that name.
+    #/
+    fn ref(var merged : MergedTypes, exported : map<string, uint32>, var external : map<string, uint32>, id : uint32) -> uint32 {
+        if id < kqtc.linker.rtti.USER_TYPE_ID_START {
+            return id
+        }
+        var key : string = "{id}"
+        if key in self.own {
+            return self.own[key]
+        }
+        if not self.names.contains(key) {
+            return id
+        }
+        var name : string = self.names[key]
+        if name in exported {
+            return exported[name]
+        }
+        var at : int32 = merged.table.find_by_name(name)
+        if at >= 0 and not kqtc.linker.rtti._is_kind(merged.table.types[at], kqtc.format.types.TypeKind.EXTERNAL) {
+            return merged.table.types[at].type_id
+        }
+        if name in external {
+            return external[name]
+        }
+        var target : uint32 = merged.allocate()
+        merged.insert(target, kqtc.format.types.TypeDef(cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL), target, name))
+        external[name] = target
+        return target
+    }
+
+    fn refs(var merged : MergedTypes, exported : map<string, uint32>, var external : map<string, uint32>, ids : array<uint32>) -> array<uint32> {
+        var out : array<uint32> = []
+        for var id in ids {
+            out.append(self.ref(merged, exported, external, id))
+        }
+        return out
+    }
+}
+
+fn _is_kind(t : kqtc.format.types.TypeDef, kind : enum kqtc.format.types.TypeKind) -> bool {
+    return t.kind == cast<uint8>(kind)
+}
+
+/#
+Merge the objects' type registries, after the `imported` types of the
+dynamic libraries linked implicitly; the state after those is kept in
+`imported.prefixes`, for the next link of the same libraries and more.
+`struct_passes` is the number of times the field ids of a struct are remapped: they are remapped once per
+merge on field objects the copies share with the objects, so a dynamic
+library, whose registries are merged twice, gets them remapped twice.
+#/
+/#
+Whether the two definitions `a` and `b` of one instance of a generic class or struct
+hold the same things: the same kind, the same fields in the same order, the same
+methods in the same order -- by name: their types are ids of two objects.
+#/
+fn _same_layout(a : kqtc.format.types.TypeDef, b : kqtc.format.types.TypeDef) -> bool {
+    if a.kind != b.kind or a.fields.len() != b.fields.len() or a.methods.len() != b.methods.len() or a.parents.len() != b.parents.len() {
+        return false
+    }
+    var i : int32 = 0
+    while i < a.fields.len() {
+        if a.fields[i].name != b.fields[i].name {
+            return false
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < a.methods.len() {
+        if a.methods[i].name != b.methods[i].name {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+export fn merge_type_registries(objects : array<kqtc.linker.loader.LinkObject>, struct_passes : int32, var imported : ImportedTypes) -> MergedTypes {
+    var merged : MergedTypes = MergedTypes()
+    var exported : map<string, uint32> = {}
+    var external : map<string, uint32> = {}
+    // The types of the dynamic libraries linked implicitly come first, as exported types.
+    // `own[l]`: the merged id of each type of library `l`, by its id there.
+    var own : array<map<string, uint32>> = []
+    var inserted : array<int32> = []           // the imported types inserted (not the same as one placed before), in order
+    var inserted_ids : array<uint32> = []      // the merged id of each
+    var imported_names : map<string, bool> = {}   // the names of the imported types, for the first pass
+    var synthetic : map<string, uint32> = {}      // a synthetic type's structural key: its merged id
+    var unified : map<string, bool> = {}          // the units' types mapped onto one already there (sub-pass B skips them)
+    var instances : map<string, uint32> = {}      // an instance of a generic class or struct, by its name: its merged id
+    var instance_of : map<string, int32> = {}     // the same name: the object that defined it first
+    var helpers : map<string, uint32> = {}       // a helper type of the compiler (`_unit_helper`), by its name: its merged id
+    var n : int32 = 0
+    // The libraries a link of this session placed already: their types as it placed them, the
+    // rest placed below. Each inserted type is copied again, since the passes below change it.
+    var prefix_at : int32 = imported.keys.len() == imported.external_names.len() ? imported.prefixes.longest(imported.keys) : -1
+    if prefix_at >= 0 {
+        var p : ImportedPrefix = imported.prefixes.kept[prefix_at]
+        var i : int32 = 0
+        while i < p.inserted.len() {
+            merged.insert(p.inserted_ids[i], kqtc.linker.rtti._clone(imported.types[p.inserted[i]], p.inserted_ids[i]))
+            i = i + 1
+        }
+        merged.next_id = p.next_id
+        inserted = p.inserted
+        inserted_ids = p.inserted_ids
+        exported = clone p.exported
+        synthetic = clone p.synthetic
+        imported_names = clone p.imported_names
+        own = p.own
+        n = p.count
+    }
+    var l : int32 = own.len()
+    while l < imported.external_names.len() {
+        var ids : map<string, uint32> = {}
+        own.append(ids)
+        l = l + 1
+    }
+    while n < imported.types.len() {
+        var it : kqtc.format.types.TypeDef = imported.types[n]
+        // A named type a library linked before brought already is the same type: a library keeps the
+        // types of those it depends on, so without this each one linked again would double them
+        // (54, 108, 216, 432 types along a chain of four). A synthetic name (`array#2`) is only
+        // a position in its library: those stay apart.
+        if it.name in exported and not kqtc.linker.rtti._positional(it.name) {
+            var same : map<string, uint32> = own[imported.libs[n]]
+            same["{it.type_id}"] = exported[it.name]
+            n = n + 1
+            continue
+        }
+        var ikey : string = kqtc.linker.rtti._imp_merge_key(imported, n)
+        if ikey.len() > 0 and ikey in synthetic {
+            var same2 : map<string, uint32> = own[imported.libs[n]]
+            same2["{it.type_id}"] = synthetic[ikey]
+            n = n + 1
+            continue
+        }
+        var id : uint32 = merged.allocate()
+        merged.insert(id, kqtc.linker.rtti._clone(it, id))
+        exported[it.name] = id
+        var lib_ids : map<string, uint32> = own[imported.libs[n]]
+        lib_ids["{it.type_id}"] = id
+        inserted.append(n)
+        inserted_ids.append(id)
+        imported_names[it.name] = true
+        if ikey.len() > 0 {
+            synthetic[ikey] = id
+        }
+        n = n + 1
+    }
+    if imported.keys.len() == imported.external_names.len() and imported.keys.len() > 0 and (prefix_at < 0 or imported.prefixes.kept[prefix_at].libraries.len() < imported.keys.len()) {
+        var kept : ImportedPrefix = ImportedPrefix()
+        kept.libraries = imported.keys
+        kept.count = imported.types.len()
+        kept.next_id = merged.next_id
+        kept.inserted = inserted
+        kept.inserted_ids = inserted_ids
+        kept.exported = clone exported
+        kept.synthetic = clone synthetic
+        kept.imported_names = clone imported_names
+        kept.own = own
+        imported.prefixes.keep(kept)
+    }
+    // The type ids of each object, in id order.
+    var object_ids : array<array<uint32>> = []
+    var o : int32 = 0
+    while o < objects.len() {
+        object_ids.append(kqtc.linker.rtti._object_ids(objects[o]))
+        o = o + 1
+    }
+    // First pass: every defined type gets a merged id.
+    o = 0
+    while o < objects.len() {
+        var obj : kqtc.linker.loader.LinkObject = objects[o]
+        var ids : array<uint32> = object_ids[o]
+        var i : int32 = 0
+        while i < ids.len() {
+            var t : kqtc.format.types.TypeDef = kqtc.linker.rtti._obj_type(obj, ids[i])
+            i = i + 1
+            if kqtc.linker.rtti._is_kind(t, kqtc.format.types.TypeKind.EXTERNAL) {
+                continue
+            }
+            // A named type a linked library brought already (root's, a function type named by its
+            // signature) is that type: the unit's copy is not kept a second time.
+            if t.name in imported_names and not kqtc.linker.rtti._positional(t.name) {
+                merged.mapping[kqtc.linker.rtti._k(o, t.type_id)] = exported[t.name]
+                unified[kqtc.linker.rtti._k(o, t.type_id)] = true
+                continue
+            }
+            var okey : string = kqtc.linker.rtti._obj_merge_key(obj, ids, t)
+            if okey.len() > 0 and okey in synthetic {
+                merged.mapping[kqtc.linker.rtti._k(o, t.type_id)] = synthetic[okey]
+                unified[kqtc.linker.rtti._k(o, t.type_id)] = true
+                continue
+            }
+            // An instance of a generic class or struct is made by every unit that names it, under one
+            // name (the `<` of its types is in no other name): one type, the first defined, as long as
+            // the units agree on what it holds.
+            var of_generic : bool = t.name.contains("<") and (t.is_class_like() or kqtc.linker.rtti._is_kind(t, kqtc.format.types.TypeKind.STRUCT))
+            if of_generic and t.name in instances {
+                var first : kqtc.format.types.TypeDef = merged.get(instances[t.name])
+                if not kqtc.linker.rtti._same_layout(first, t) {
+                    merged.conflicts.append("KQL-E012: Two definitions of '" + t.name + "': " + objects[instance_of[t.name]].name + " and " + obj.name + " made it from two versions of its generic declaration; rebuild the older one")
+                }
+                merged.mapping[kqtc.linker.rtti._k(o, t.type_id)] = instances[t.name]
+                unified[kqtc.linker.rtti._k(o, t.type_id)] = true
+                continue
+            }
+            // A helper type the compiler declares in each unit that needs it, under one name for one
+            // shape (a function value's pair, the iterator over a type): one type, the first defined.
+            var helper : bool = kqtc.linker.rtti._unit_helper(t.name)
+            if helper and t.name in helpers and kqtc.linker.rtti._same_helper(merged.get(helpers[t.name]), t) {
+                merged.mapping[kqtc.linker.rtti._k(o, t.type_id)] = helpers[t.name]
+                unified[kqtc.linker.rtti._k(o, t.type_id)] = true
+                continue
+            }
+            var id : uint32 = merged.allocate()
+            if helper and not (t.name in helpers) {
+                helpers[t.name] = id
+            }
+            if kqtc.linker.rtti._is_kind(t, kqtc.format.types.TypeKind.STRING) {
+                merged.insert(id, t)
+            } else {
+                merged.insert(id, kqtc.linker.rtti._clone(t, id))
+            }
+            merged.mapping[kqtc.linker.rtti._k(o, t.type_id)] = id
+            merged.defining["{id}"] = o
+            if okey.len() > 0 {
+                // the next unit's type of the same structure is this one
+                synthetic[okey] = id
+            }
+            if of_generic {
+                instances[t.name] = id
+                instance_of[t.name] = o
+            }
+            if obj.reloc.exported_types.contains(t.name) {
+                exported[t.name] = id
+            }
+        }
+        o = o + 1
+    }
+    // Sub-pass A: the external types, resolved by name or given one entry per name.
+    o = 0
+    while o < objects.len() {
+        var obj : kqtc.linker.loader.LinkObject = objects[o]
+        var ids : array<uint32> = object_ids[o]
+        var i : int32 = 0
+        while i < ids.len() {
+            var t : kqtc.format.types.TypeDef = kqtc.linker.rtti._obj_type(obj, ids[i])
+            i = i + 1
+            if not kqtc.linker.rtti._is_kind(t, kqtc.format.types.TypeKind.EXTERNAL) {
+                continue
+            }
+            var resolved : bool = false
+            var target : uint32 = 0
+            if t.name in exported {
+                resolved = true
+                target = exported[t.name]
+            } else {
+                var at : int32 = merged.table.find_by_name(t.name)
+                if at >= 0 and not kqtc.linker.rtti._is_kind(merged.table.types[at], kqtc.format.types.TypeKind.EXTERNAL) {
+                    resolved = true
+                    target = merged.table.types[at].type_id
+                }
+            }
+            if resolved and not kqtc.linker.rtti._kind_fits(t.expected_kind, kqtc.linker.rtti._named_kind(merged, target)) {
+                // The placeholder says what it stands for (`rtti.md` 5.2): a class placed as one parent, an
+                // interface as another; a definition of another kind is not the type it was compiled against.
+                merged.conflicts.append("KQL-E001: '" + t.name + "' of " + obj.name + " stands for " + kqtc.linker.rtti._kind_word(t.expected_kind) + ", the link defines " + kqtc.linker.rtti._kind_word(merged.get(target).kind) + ": rebuild " + obj.name)
+            }
+            if not resolved {
+                if t.name in external {
+                    target = external[t.name]
+                } else {
+                    target = merged.allocate()
+                    var placeholder : kqtc.format.types.TypeDef = kqtc.format.types.TypeDef(cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL), target, t.name)
+                    placeholder.expected_kind = t.expected_kind
+                    placeholder.base_type_id = t.base_type_id
+                    if t.base_type_id >= 0x100 {
+                        // the type it names, in merged ids once the merge renumbers the unit's
+                        placeholder.base_type_id = kqtc.linker.rtti._unit_base(merged, o, t.base_type_id)
+                    }
+                    merged.insert(target, placeholder)
+                    external[t.name] = target
+                }
+            }
+            merged.mapping[kqtc.linker.rtti._k(o, t.type_id)] = target
+        }
+        o = o + 1
+    }
+    // Sub-pass C: what an imported type refers to, in merged ids: a type
+    // of its own library by its id there, an external one of that library by its name.
+    // Left in the library's numbering, a class's parent named another type of the
+    // program (`class extends init`) and an instance was not `isfrom` its base.
+    var f_at : int32 = 0
+    while f_at < inserted.len() {
+        n = inserted[f_at]
+        var lib : int32 = imported.libs[n]
+        var r : _ImportedRefs = _ImportedRefs(own[lib], imported.external_names[lib])
+        var t : kqtc.format.types.TypeDef = merged.get(inserted_ids[f_at])
+        t.base_type_id = r.ref(merged, exported, external, t.base_type_id)
+        t.element_type_id = r.ref(merged, exported, external, t.element_type_id)
+        t.return_type = r.ref(merged, exported, external, t.return_type)
+        t.parents = r.refs(merged, exported, external, t.parents)
+        t.params = r.refs(merged, exported, external, t.params)
+        t.variant_types = r.refs(merged, exported, external, t.variant_types)
+        t.elements = r.refs(merged, exported, external, t.elements)
+        var f : int32 = 0
+        while f < t.fields.len() {
+            var fd : kqtc.format.types.FieldDef = t.fields[f]
+            fd.type_id = r.ref(merged, exported, external, fd.type_id)
+            f = f + 1
+        }
+        var m : int32 = 0
+        while m < t.methods.len() {
+            var md : kqtc.format.types.MethodDef = t.methods[m]
+            md.type_id = r.ref(merged, exported, external, md.type_id)
+            md.params = r.refs(merged, exported, external, md.params)
+            md.return_type = r.ref(merged, exported, external, md.return_type)
+            m = m + 1
+        }
+        f_at = f_at + 1
+    }
+    // Sub-pass B: the member and element ids of the merged copies.
+    o = 0
+    while o < objects.len() {
+        var obj : kqtc.linker.loader.LinkObject = objects[o]
+        var ids : array<uint32> = object_ids[o]
+        var i : int32 = 0
+        while i < ids.len() {
+            var src : kqtc.format.types.TypeDef = kqtc.linker.rtti._obj_type(obj, ids[i])
+            i = i + 1
+            var k : uint8 = src.kind
+            if k == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) or k == cast<uint8>(kqtc.format.types.TypeKind.STRING) or k == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+                continue
+            }
+            var key : uint32 = merged.mapping[kqtc.linker.rtti._k(o, src.type_id)]
+            var t : kqtc.format.types.TypeDef = merged.get(key)
+            if kqtc.linker.rtti._k(o, src.type_id) in unified {
+                // The type it was mapped onto: already in merged ids
+                // (sub-pass C); a class keeps the unit's methods as its implementations.
+                if t.is_class_like() {
+                    var um : int32 = 0
+                    while um < src.methods.len() and um < t.methods.len() {
+                        var umk : string = kqtc.linker.rtti._k(o, src.methods[um].type_id)
+                        if umk in merged.mapping and merged.has(merged.mapping[umk]) {
+                            merged.method_links["{key}:{um}"] = merged.mapping[umk]
+                        }
+                        um = um + 1
+                    }
+                }
+                continue
+            }
+            if k == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+                t.base_type_id = merged._remap_user(o, t.base_type_id)
+            } else if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) {
+                var f : int32 = 0
+                while f < t.fields.len() {
+                    var fd : kqtc.format.types.FieldDef = t.fields[f]
+                    var pass : int32 = 0
+                    while pass < struct_passes {
+                        fd.type_id = merged._remap_user(o, fd.type_id)
+                        pass = pass + 1
+                    }
+                    f = f + 1
+                }
+            } else if k == cast<uint8>(kqtc.format.types.TypeKind.POINTER) or k == cast<uint8>(kqtc.format.types.TypeKind.FUTURE) or k == cast<uint8>(kqtc.format.types.TypeKind.STREAM) or k == cast<uint8>(kqtc.format.types.TypeKind.ARRAY) {
+                t.element_type_id = merged._remap_user(o, t.element_type_id)
+            } else if k == cast<uint8>(kqtc.format.types.TypeKind.VARIANT) {
+                t.variant_types = merged._remap_list(o, t.variant_types)
+            } else if k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) {
+                t.elements = merged._remap_list(o, t.elements)
+            } else if k == cast<uint8>(kqtc.format.types.TypeKind.FUNCTION) {
+                t.params = merged._remap_list(o, t.params)
+                t.return_type = merged._remap_user(o, t.return_type)
+            } else if t.is_class_like() {
+                t.parents = merged._remap_list(o, t.parents)
+                var f : int32 = 0
+                while f < t.fields.len() {
+                    var fd : kqtc.format.types.FieldDef = t.fields[f]
+                    fd.type_id = merged._remap_user(o, fd.type_id)
+                    f = f + 1
+                }
+                var m : int32 = 0
+                while m < t.methods.len() {
+                    var mk : string = kqtc.linker.rtti._k(o, t.methods[m].type_id)
+                    if mk in merged.mapping and merged.has(merged.mapping[mk]) {
+                        merged.method_links["{key}:{m}"] = merged.mapping[mk]
+                    }
+                    m = m + 1
+                }
+            }
+        }
+        o = o + 1
+    }
+    merged.imported_ids = own
+    return merged
+}
+
+// ---------------------------------------------------------------------------
+// RTTI section
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Dead type elimination
+// ---------------------------------------------------------------------------
+
+fn _mark(var live : map<string, bool>, var work : array<uint32>, id : uint32) {
+    if id >= kqtc.linker.rtti.USER_TYPE_ID_START and not live.contains("{id}") {
+        live["{id}"] = true
+        work.append(id)
+    }
+}
+
+/# The ids a type refers to (not a class's method types). #/
+fn _dependencies(t : kqtc.format.types.TypeDef) -> array<uint32> {
+    var out : array<uint32> = []
+    var k : uint8 = t.kind
+    if k == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+        out.append(t.base_type_id)
+    } else if k == cast<uint8>(kqtc.format.types.TypeKind.ARRAY) or k == cast<uint8>(kqtc.format.types.TypeKind.POINTER) or k == cast<uint8>(kqtc.format.types.TypeKind.FUTURE) or k == cast<uint8>(kqtc.format.types.TypeKind.STREAM) {
+        out.append(t.element_type_id)
+    } else if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) or t.is_class_like() {
+        var i : int32 = 0
+        while i < t.parents.len() {
+            out.append(t.parents[i])
+            i = i + 1
+        }
+        i = 0
+        while i < t.fields.len() {
+            out.append(t.fields[i].type_id)
+            i = i + 1
+        }
+    } else if k == cast<uint8>(kqtc.format.types.TypeKind.VARIANT) {
+        out = t.variant_types
+    } else if k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) {
+        out = t.elements
+    } else if k == cast<uint8>(kqtc.format.types.TypeKind.FUNCTION) {
+        out = t.params
+        out.append(t.return_type)
+    }
+    return out
+}
+
+/#
+Keep every `pointer<T>` whose T is kept and stored by value (struct, tuple,
+variant, enum) or is a scalar: `alloc R, T` tags R with it (R3 step 2), though
+no instruction names it. A pointer to a reference type (a class, or the
+primitive string/address/none) is still dropped when nothing reaches it --
+see `_keep_alloc_pointers`.
+#/
+fn _keep_alloc_pointers(merged : MergedTypes, var live : map<string, bool>) {
+    var i : int32 = 0
+    while i < merged.keys.len() {
+        var key : uint32 = merged.keys[i]
+        var t : kqtc.format.types.TypeDef = merged.table.types[i]
+        if t.kind == cast<uint8>(kqtc.format.types.TypeKind.POINTER) and not live.contains("{key}") {
+            var pointee : uint32 = t.element_type_id
+            if pointee < kqtc.linker.rtti.USER_TYPE_ID_START {
+                // string 12, str_value 13, address 15, none 255: references
+                if pointee != 12 and pointee != 13 and pointee != 15 and pointee != 255 {
+                    live["{key}"] = true
+                }
+            } else if "{pointee}" in live and "{pointee}" in merged.all {
+                var target : kqtc.format.types.TypeDef = merged.all["{pointee}"]
+                var hops : int32 = 0
+                while target.kind == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) and hops < 64 and "{target.base_type_id}" in merged.all {
+                    target = merged.all["{target.base_type_id}"]
+                    hops = hops + 1
+                }
+                var k : uint8 = target.kind
+                if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) or k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) or k == cast<uint8>(kqtc.format.types.TypeKind.VARIANT) or k == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+                    live["{key}"] = true
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+/#
+The companion tuples of the merged table (`map#N_map_def`: a map's key and value types), by
+their name: several libraries may each bring a `map#7`, so a name may give several.
+#/
+fn _companions(merged : MergedTypes) -> map<string, array<uint32>> {
+    var out : map<string, array<uint32>> = {}
+    var i : int32 = 0
+    while i < merged.keys.len() {
+        var name : string = merged.table.types[i].name
+        if name.ends_with("_map_def") {
+            var ids : array<uint32> = []
+            if name in out {
+                ids = out[name]
+            }
+            ids.append(merged.keys[i])
+            out[name] = ids
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/#
+Follow the dependencies of the marked types, then drop every type left unmarked. A map's alias
+(`map#N`) names its companion tuple (`map#N_map_def`) by name only: it is kept with the alias,
+which without it has no structural key -- each library that imports the alias would then carry
+it again, with the copies the earlier ones carried.
+#/
+fn _close_and_retain(var merged : MergedTypes, var live : map<string, bool>, var work : array<uint32>) {
+    var companions : map<string, array<uint32>> = kqtc.linker.rtti._companions(merged)
+    while work.len() > 0 {
+        var id : uint32 = work[work.len() - 1]
+        work.remove(work.len() - 1)
+        if not merged.has(id) {
+            continue
+        }
+        var t : kqtc.format.types.TypeDef = merged.get(id)
+        var deps : array<uint32> = kqtc.linker.rtti._dependencies(t)
+        var d : int32 = 0
+        while d < deps.len() {
+            kqtc.linker.rtti._mark(live, work, deps[d])
+            d = d + 1
+        }
+        if t.kind == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) and t.name + "_map_def" in companions {
+            for var c in companions[t.name + "_map_def"] {
+                kqtc.linker.rtti._mark(live, work, c)
+            }
+        }
+    }
+    kqtc.linker.rtti._keep_alloc_pointers(merged, live)
+    merged.retain(live)
+}
+
+/# Drop the merged types nothing in `roots` reaches, their dependencies followed. #/
+export fn retain_reached(var merged : MergedTypes, roots : array<uint32>) {
+    var live : map<string, bool> = {}
+    var work : array<uint32> = []
+    for var id in roots {
+        kqtc.linker.rtti._mark(live, work, id)
+    }
+    kqtc.linker.rtti._close_and_retain(merged, live, work)
+}
+
+/# The names of the external types left unresolved, sorted and deduplicated. #/
+export fn unresolved_externals(merged : MergedTypes) -> array<string> {
+    var names : array<string> = []
+    var i : int32 = 0
+    while i < merged.table.types.len() {
+        var t : kqtc.format.types.TypeDef = merged.table.types[i]
+        if kqtc.linker.rtti._is_kind(t, kqtc.format.types.TypeKind.EXTERNAL) and not names.contains(t.name) {
+            names.append(t.name)
+        }
+        i = i + 1
+    }
+    return kqtc.linker.ordering.sorted_strings(names)
+}
+
+// ---------------------------------------------------------------------------
+// Code patches
+// ---------------------------------------------------------------------------
+
+
+/# Whether a definition of kind `found` is what a placeholder expecting `expected` stands for: 0 expects nothing; a typedef or an external is not judged here. #/
+fn _kind_fits(expected : uint8, found : uint8) -> bool {
+    if expected == 0 or expected == found {
+        return true
+    }
+    if expected == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+        // an alias keeps the type it names, whose shape the linker compares after the merge
+        return true
+    }
+    // a placeholder found (resolved later) is not judged here
+    return found == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL)
+}
+
+/#
+The kind of the type `id` of the merged table as an external placeholder says it: an alias
+followed to what it names (a struct, a class...); an alias of a base type is an alias.
+#/
+fn _named_kind(merged : MergedTypes, id : uint32) -> uint8 {
+    var at : uint32 = id
+    var t : kqtc.format.types.TypeDef = merged.get(at)
+    var hops : int32 = 0
+    while t.kind == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) and t.base_type_id >= 0x100 and hops < 64 {
+        at = kqtc.linker.rtti._merged_base(merged, at, t.base_type_id)
+        if not merged.has(at) {
+            // named by a library the link does not merge (a dynamic one already loaded): not judged here
+            return cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL)
+        }
+        t = merged.get(at)
+        hops = hops + 1
+    }
+    return t.kind
+}
+
+/#
+The merged id of the base `base` of the alias `id`: an entry a unit defined is copied with that
+unit's ids until the merge renumbers it, its base taken through the unit's mapping.
+#/
+fn _merged_base(merged : MergedTypes, id : uint32, base : uint32) -> uint32 {
+    if "{id}" in merged.defining {
+        var key : string = kqtc.linker.rtti._k(merged.defining["{id}"], base)
+        if key in merged.mapping {
+            return merged.mapping[key]
+        }
+    }
+    return base
+}
+
+/# The external type `t` stands for an alias of a base type, whose base it keeps (`kqo.md` 10.1). #/
+export fn is_base_alias(t : kqtc.format.types.TypeDef) -> bool {
+    return t.kind == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) and t.expected_kind == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF)
+}
+
+/# The merged id of the type a unit's id names (it is given one by the first pass), or the id itself. #/
+fn _unit_base(merged : MergedTypes, o : int32, id : uint32) -> uint32 {
+    var key : string = kqtc.linker.rtti._k(o, id)
+    if key in merged.mapping {
+        return merged.mapping[key]
+    }
+    return id
+}
+
+/# The kind `k` in a message: `a class`, `an interface`... #/
+fn _kind_word(k : uint8) -> string {
+    if k == cast<uint8>(kqtc.format.types.TypeKind.CLASS) {
+        return "a class"
+    }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.ACTOR) {
+        return "an actor class"
+    }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.INTERFACE) {
+        return "an interface"
+    }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.ACTOR_INTERFACE) {
+        return "an actor interface"
+    }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) {
+        return "a struct"
+    }
+    if k == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+        return "an enum"
+    }
+    return "a type of kind {k}"
+}
+
+/#
+Whether `name` is a helper type the compiler declares, under that one name, in every unit that
+needs it: the pair a function value is made of (`__nx_funcobj`), the iterator over a type
+(`__nx_iter_<type>`). The other helper types are named after something of their unit.
+#/
+fn _unit_helper(name : string) -> bool {
+    return name == "__nx_funcobj" or name.starts_with("__nx_iter_")
+}
+
+/# Whether the two definitions `a` and `b` of one helper type have the same shape: kind, fields and methods by name, elements by count. #/
+fn _same_helper(a : kqtc.format.types.TypeDef, b : kqtc.format.types.TypeDef) -> bool {
+    return kqtc.linker.rtti._same_layout(a, b) and a.elements.len() == b.elements.len()
+}

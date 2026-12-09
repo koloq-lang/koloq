@@ -1,0 +1,238 @@
+/#
+Tests of `kqtc.pkg.github` and of the built packages of the index (`koloq` specification
+5.4, 9.6 rule 2, 9.8): the upload targets, the default one of a
+repository, and which `[[versions.kqp]]` a build takes. The upload itself is tested by
+tests/pkg/programs/kqp_publish.kq, against a local stand-in of the API.
+#/
+program github_test
+
+import os
+import fs
+import fs.temp
+import io.file
+import net
+import semver
+import test
+import text
+import time
+import kqtc.pkg.errors
+import kqtc.pkg.github
+import kqtc.pkg.index
+import kqtc.pkg.util
+
+fn test_upload_targets() {
+    var t : kqtc.pkg.github.Target = kqtc.pkg.github.parse_target("github:acme/zlog")
+    test.assert_eq<string>(t.owner + " " + t.repo + " [" + t.tag + "]", "acme zlog []")
+    var b : kqtc.pkg.github.Target = kqtc.pkg.github.parse_target("github:koloq-lang/koloq@b5")
+    test.assert_eq<string>(b.text(), "github:koloq-lang/koloq@b5")
+    for var bad in ["ftp:acme/zlog", "github:acme", "github:/zlog", "github:acme/zlog@", "github:a/b/c"] {
+        var refused : bool = false
+        try {
+            _ = kqtc.pkg.github.parse_target(bad)
+        } catch (e : kqtc.pkg.errors.PackageException) {
+            refused = e.message.contains("unknown upload target")
+        }
+        test.assert_true(refused, "accepted: " + bad)
+    }
+}
+
+fn test_the_default_target_of_a_repository() {
+    test.assert_eq<string>(kqtc.pkg.github.default_target("https://github.com/acme/zlog"), "github:acme/zlog")
+    test.assert_eq<string>(kqtc.pkg.github.default_target("https://github.com/acme/zlog.git"), "github:acme/zlog")
+    test.assert_eq<string>(kqtc.pkg.github.default_target("git@github.com:acme/zlog.git"), "github:acme/zlog")
+    test.assert_eq<string>(kqtc.pkg.github.default_target("ssh://git@github.com/acme/zlog.git"), "github:acme/zlog")
+    test.assert_eq<string>(kqtc.pkg.github.default_target("https://gitlab.com/acme/zlog.git"), "")
+    test.assert_eq<string>(kqtc.pkg.github.default_target("file:///srv/zlog"), "")
+}
+
+fn test_which_built_package_a_build_takes() {
+    var tmp : string = fs.temp.create_dir_path("ghtest_")
+    var file : string = kqtc.pkg.util.join(tmp, "zlog.toml")
+    io.file.write_file(file, "[[versions]]\nversion  = \"1.4.0\"\nsource   = \"git+https://h/zlog?tag=v1.4.0\"\nresolved = \"abc\"\nchecksum = \"kqsum2:x\"\n\n"
+        + "[[versions.kqp]]\nurl      = \"https://h/zlog-1.4.0.kqp\"\nchecksum = \"sha256:r\"\nprofile  = \"release\"\nabi      = \"koloq-1.0.0-alpha.1\"\n\n"
+        + "[[versions.kqp]]\nurl      = \"https://h/zlog-1.4.0-debug.kqp\"\nchecksum = \"sha256:d\"\nprofile  = \"debug\"\nabi      = \"koloq-1.0.0-alpha.1\"\n\n"
+        + "[[versions]]\nversion  = \"1.5.0\"\nsource   = \"git+https://h/zlog?tag=v1.5.0\"\nresolved = \"def\"\nchecksum = \"kqsum2:y\"\n")
+    var entries : array<kqtc.pkg.index.IndexEntry, 0> = kqtc.pkg.index.read_entries("zlog", file)
+    test.assert_eq<int32>(entries.len(), 2)
+    test.assert_eq<int32>(entries[0].nxps.len(), 2)
+    test.assert_eq<int32>(entries[1].nxps.len(), 0)
+    test.assert_eq<string>(kqtc.pkg.index.fitting_nxp(entries[0], "debug", "koloq-1.0.0-alpha.1")[0].checksum, "sha256:d")
+    test.assert_eq<string>(kqtc.pkg.index.fitting_nxp(entries[0], "release", "koloq-1.0.0-alpha.1")[0].checksum, "sha256:r")
+    // Another profile without its own: the release one.
+    test.assert_eq<string>(kqtc.pkg.index.fitting_nxp(entries[0], "bench", "koloq-1.0.0-alpha.1")[0].checksum, "sha256:r")
+    // Another toolchain: none.
+    test.assert_eq<int32>(kqtc.pkg.index.fitting_nxp(entries[0], "release", "koloq-1.0.0-alpha.2").len(), 0)
+    fs.remove_dir(tmp, true)
+}
+
+
+/#
+A stand-in for the API on 127.0.0.1, in an actor so that the client can wait for it: it
+answers requests one at a time, each from the list it is given, and keeps what each
+asked. A JSON body that is not UTF-8 is refused with 400, as the API refuses it, and
+ends the requests.
+#/
+actor class FakeApi extends Actor {
+    private var listeners : array<net.TcpListener, 0> = []
+
+    /# Binds a port the system picks. @returns It. #/
+    fn start() var -> int32 {
+        var listener : net.TcpListener = net.TcpListener.bind(net.parse_addr("127.0.0.1:0"))
+        listeners.append(listener)
+        return cast<int32>(listener.local_port())
+    }
+
+    /#
+    Answers one request per entry of `answers` (`<status> <JSON>`).
+    @returns  Each request: its first line, then its body as text, `(not UTF-8)` when it is not.
+    #/
+    fn serve(answers : array<string, 0>) -> array<string, 0> {
+        var seen : array<string, 0> = []
+        for var answer in answers {
+            var conn : net.TcpStream = listeners[0].accept()
+            conn.set_timeout(time.Duration.from_seconds(cast<int64>(30)))
+            var data : array<uint8, 0> = []
+            var head : int32 = -1
+            var length : int32 = 0
+            while head < 0 or data.len() < head + length {
+                var more : array<uint8, 0> = conn.read(65536)
+                if more.len() == 0 {
+                    break
+                }
+                data.extend(more)
+                if head < 0 {
+                    head = header_end(data)
+                    if head >= 0 {
+                        length = content_length(latin1(data, 0, head))
+                    }
+                }
+            }
+            var headers : string = latin1(data, 0, head)
+            var body : array<uint8, 0> = data[head:data.len()]
+            var line : string = headers.substring(0, headers.find("\r\n"))
+            var status : string = answer.substring(0, answer.find(" "))
+            var reply : string = answer.substring(answer.find(" ") + 1, answer.len())
+            var refused : bool = body.len() > 0 and not body.is_valid_utf8()
+            if refused {
+                seen.append(line + " (not UTF-8)")
+                status = "400"
+                reply = "{{\"message\":\"Problems parsing JSON\"}}"
+            } else {
+                seen.append(line + " " + body.from_utf8())
+            }
+            var bytes : array<uint8, 0> = reply.encode_utf8()
+            var response : string = "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {bytes.len()}\r\nConnection: close\r\n\r\n"
+            _ = conn.write(response.encode_utf8())
+            _ = conn.write(bytes)
+            conn.close()
+            if refused {
+                // The client stops at the error: no other request comes.
+                break
+            }
+        }
+        listeners[0].close()
+        return mov seen
+    }
+}
+
+/# The bytes `start` to `end` of `data`, one character each (the head of an HTTP message is ASCII). #/
+fn latin1(data : array<uint8, 0>, start : int32, end : int32) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = start
+    while i < end {
+        out.append_char(cast<char>(data[i]))
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+/# Where the body of the HTTP message `data` starts, -1 before the end of its head. #/
+fn header_end(data : array<uint8, 0>) -> int32 {
+    var i : int32 = 3
+    while i < data.len() {
+        if data[i - 3] == 13 and data[i - 2] == 10 and data[i - 1] == 13 and data[i] == 10 {
+            return i + 1
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# The Content-Length of the head `headers`, 0 without one. #/
+fn content_length(headers : string) -> int32 {
+    for var line in headers.split("\r\n") {
+        if line.lower().starts_with("content-length:") {
+            var n : int32 = 0
+            for var c in line.substring(15, line.len()).trim().bytes() {
+                n = n * 10 + cast<int32>(c) - 48
+            }
+            return n
+        }
+    }
+    return 0
+}
+
+/# The API set to 127.0.0.1:`port`, with a token. @returns The environment it replaced, for `restore_api`. #/
+fn use_api(port : int32) -> array<string, 0> {
+    var saved : array<string, 0> = [os.get_env_or("KOLOQ_GITHUB_API", ""), os.get_env_or("GH_TOKEN", "")]
+    os.set_env("KOLOQ_GITHUB_API", "http://127.0.0.1:{port}")
+    os.set_env("GH_TOKEN", "test-token")
+    return saved
+}
+
+/# The environment `use_api` replaced. #/
+fn restore_api(saved : array<string, 0>) {
+    os.set_env("KOLOQ_GITHUB_API", saved[0])
+    os.set_env("GH_TOKEN", saved[1])
+}
+
+fn test_a_release_title_goes_out_as_utf8() {
+    var api = spawn<FakeApi>()
+    var port : int32 = await api.start()
+    var release : string = "{{\"upload_url\":\"http://127.0.0.1:{port}/upload/v1{{?name,label}}\",\"assets\":[]}}"
+    var asset : string = "{{\"browser_download_url\":\"http://127.0.0.1:{port}/download/v1/a.kqp\"}}"
+    var served = async api.serve(["404 {{\"message\":\"Not Found\"}}", "201 " + release, "201 " + asset])
+    var url : string = ""
+    var failure : string = ""
+    var saved : array<string, 0> = use_api(port)
+    try {
+        url = kqtc.pkg.github.upload(kqtc.pkg.github.parse_target("github:acme/zlog"), "v1", "a.kqp", [1, 2, 3], "Café 0.1 — 日本", false)
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        failure = e.message
+    }
+    restore_api(saved)
+    var seen : array<string, 0> = await served
+    test.assert_eq<string>(failure, "")
+    test.assert_eq<string>(url, "http://127.0.0.1:{port}/download/v1/a.kqp")
+    test.assert_true(seen[1].starts_with("POST /repos/acme/zlog/releases HTTP/1.1 {{"), seen[1])
+    test.assert_true(seen[1].contains("\"name\":\"Café 0.1 — 日本\""), seen[1])
+}
+
+fn test_a_pull_request_title_goes_out_as_utf8() {
+    var api = spawn<FakeApi>()
+    var port : int32 = await api.start()
+    var served = async api.serve(["201 {{\"html_url\":\"http://127.0.0.1:{port}/pull/1\"}}"])
+    var url : string = ""
+    var failure : string = ""
+    var saved : array<string, 0> = use_api(port)
+    try {
+        url = kqtc.pkg.github.open_pull("acme", "index", "tester:publish/café", "main", "publish café 0.1.0 日本")
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        failure = e.message
+    }
+    restore_api(saved)
+    var seen : array<string, 0> = await served
+    test.assert_eq<string>(failure, "")
+    test.assert_eq<string>(url, "http://127.0.0.1:{port}/pull/1")
+    test.assert_true(seen[0].contains("\"title\":\"publish café 0.1.0 日本\""), seen[0])
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_upload_targets", test_upload_targets)
+    runner.add("test_the_default_target_of_a_repository", test_the_default_target_of_a_repository)
+    runner.add("test_which_built_package_a_build_takes", test_which_built_package_a_build_takes)
+    runner.add("test_a_release_title_goes_out_as_utf8", test_a_release_title_goes_out_as_utf8)
+    runner.add("test_a_pull_request_title_goes_out_as_utf8", test_a_pull_request_title_goes_out_as_utf8)
+    os.exit(runner.run_and_report())
+}

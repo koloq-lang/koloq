@@ -1,0 +1,2216 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+In-memory builder of an object file (`doc/format/kqo.md`): the entry point a
+producer -- the assembler `kqa`, then the compiler -- drives to build a
+`.kqo` whose text is 32-bit words, whose functions carry their frame, constants and
+tries, and whose relocations are sites.
+
+A producer declares its types (`types`, the type table's builder,
+`kqtc.codegen.types`), its data and bss globals (`.data` is bytes), then each
+function in order -- parameters, locals, words, constants, labels and jumps, tries,
+debug lines, the fields its instructions name (its block of the fields table: a `getf`
+names a field by its index in the block, the record carries the block's start) -- and
+calls `object_file`. The order of the calls fixes the function indexes, the globals'
+indexes, the type ids and the constant pool.
+
+What a word refers to is resolved when the object is finished: a function by name (this
+object's: its index patched in; an external: a site for the linker), a global by name
+(its index in the object's globals table), a type by its id, a string by its pool
+offset; a field needs no resolution. The references of `.data` (function pointers, addresses of
+other globals, pool strings) come from the data encoder (`kqtc.codegen.reloc`) and
+become sites of the `.data` kind.
+
+@since 1.0
+#/
+module kqtc.codegen.object
+
+import encoding.binary
+import kqtc.format.errors
+import kqtc.format.sections
+import kqtc.format.types
+import kqtc.format.opcode
+import kqtc.format.rtti
+import kqtc.format.debug
+import kqtc.format.object_file
+import kqtc.format.object_relocation
+import kqtc.codegen.operand
+import kqtc.codegen.reloc
+import kqtc.codegen.sections
+import kqtc.codegen.types
+
+/# Type id of a function without a result. #/
+export const NO_RESULT : uint32 = 255
+
+/# The largest function index, global index or constant index an operand field holds. #/
+const MAX_BX : int32 = 65_535
+
+// ---------------------------------------------------------------------------
+// References
+// ---------------------------------------------------------------------------
+
+/# What a word or a constant refers to. #/
+export enum RefKind {
+    FUNCTION,
+    GLOBAL,
+    FIELD,
+    TYPE,
+    POOL,
+    METHOD,
+    /# A signal by its type (`id`) and its name: the linker writes its rank (the block `SGNL`). #/
+    SIGNAL
+}
+
+/# Which operand field of a word holds the value (`Bx` for most; `C`/`B` for a field index; the extension word's `Ax`). #/
+export enum RefField {
+    BX,
+    B,
+    C,
+    AX
+}
+
+/# One reference: a word of the function (`word` >= 0) or a constant (`k`). #/
+export class Ref {
+    val kind : enum RefKind
+    val name : string
+    val id : uint32
+    val word : int32
+    val k : int32
+    val field : enum RefField
+    fn init(kind : enum RefKind, name : string, id : uint32, word : int32, k : int32, field : enum RefField) var {
+        self.kind = kind
+        self.name = name
+        self.id = id
+        self.word = word
+        self.k = k
+        self.field = field
+    }
+}
+
+/# A jump to patch once its label is placed. #/
+class Jump {
+    val word : int32
+    val label : string
+    val wide : bool          // the offset in sBx (iAsBx), else in C (iABC)
+    fn init(word : int32, label : string, wide : bool) var {
+        self.word = word
+        self.label = label
+        self.wide = wide
+    }
+}
+
+/# A try region by its labels, resolved at the end of the function. #/
+class TryRegion {
+    val start_label : string
+    val end_label : string
+    val handler_label : string
+    val finally_label : string
+    val exception_type_id : uint32
+    fn init(start_label : string, end_label : string, handler_label : string, finally_label : string, exception_type_id : uint32) var {
+        self.start_label = start_label
+        self.end_label = end_label
+        self.handler_label = handler_label
+        self.finally_label = finally_label
+        self.exception_type_id = exception_type_id
+    }
+}
+
+/# A parameter or a local of the function being built. #/
+export class Slot {
+    val name : string
+    val type_id : uint32
+    val slot : uint8
+    var start : int32        // the first word of the local's live range (a parameter: 0)
+    var end : int32          // -1 while open: closed at the function's end
+    fn init(name : string, type_id : uint32, slot : uint8, start : int32) var {
+        self.name = name
+        self.type_id = type_id
+        self.slot = slot
+        self.start = start
+        self.end = -1
+    }
+}
+
+/# A debug line: the word it starts at and its source position. #/
+class Line {
+    val word : int32
+    val line : uint32
+    val column : uint16
+    val file : uint16           // the object's debug file the line is in (ObjectBuilder.source_file)
+    fn init(word : int32, line : uint32, column : uint16, file : uint16) var {
+        self.word = word
+        self.line = line
+        self.column = column
+        self.file = file
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One function
+// ---------------------------------------------------------------------------
+
+/# A field a function's instructions name: an entry of the fields table, in the function's block. #/
+class FieldKey {
+    val owner_type_id : uint32
+    val name : string
+    val offset : uint32
+    val type_id : uint32
+    fn init(owner_type_id : uint32, name : string, offset : uint32, type_id : uint32) var {
+        self.owner_type_id = owner_type_id
+        self.name = name
+        self.offset = offset
+        self.type_id = type_id
+    }
+}
+
+/# The opcodes a function builder emits by their name, looked up once per object: `lookup_typed`
+   searches the opcode table, and it ran at every call, global access and relaxation (2 % of
+   `kqc` on `kqtc`). #/
+export class Opcodes {
+    val callr : uint8
+    val callk : uint8
+    val callb : uint8
+    val callm : uint8
+    val loadfn : uint8
+    val calln : uint8
+    val loadg : uint8
+    val leag : uint8
+    val storeg : uint8
+    val jmp : uint8
+    val ret : uint8
+    val ret0 : uint8
+    val throw_op : uint8
+    val rethrow_op : uint8
+    fn init() var {
+        self.callr = kqtc.codegen.object._op("CALLR")
+        self.callk = kqtc.codegen.object._op("CALLK")
+        self.callb = kqtc.codegen.object._op("CALLB")
+        self.callm = kqtc.codegen.object._op("CALLM")
+        self.loadfn = kqtc.codegen.object._op("LOADFN")
+        self.calln = kqtc.codegen.object._op("CALLN")
+        self.loadg = kqtc.codegen.object._op("LOADG")
+        self.leag = kqtc.codegen.object._op("LEAG")
+        self.storeg = kqtc.codegen.object._op("STOREG")
+        self.jmp = kqtc.codegen.object._op("JMP")
+        self.ret = kqtc.codegen.object._op("RET")
+        self.ret0 = kqtc.codegen.object._op("RET0")
+        self.throw_op = kqtc.codegen.object._op("THROW")
+        self.rethrow_op = kqtc.codegen.object._op("RETHROW")
+    }
+}
+
+/#
+A function under construction: its slots, words, constants, labels, tries and
+debug lines, with word indexes **relative to the function** until the object is
+finished. The frame size is the highest slot touched plus one; `touch` declares a
+slot an instruction uses without going through the builder's helpers.
+#/
+export class FunctionBuilder {
+    val name : string
+    val ops : Opcodes                         // the opcodes it emits by name, shared by the object's functions
+    var return_type : uint32
+    /# Bit 0 of the record's flags: a by-value composite result (the caller reserves its slots). #/
+    var composite_result : bool
+    var params : array<Slot>
+    var locals : array<Slot>
+    var words : array<uint32>
+    var constants : array<kqtc.format.rtti.Const>
+    var refs : array<Ref>
+    var _k_keys : map<string, int32>
+    var _labels : map<string, int32>
+    var _jumps : array<Jump>
+    var _tries : array<TryRegion>
+    var _lines : array<Line>
+    var _max_slot : int32
+    var _next_param : int32
+    var _local_index : map<string, int32>
+    var _call_results : map<int32, string>    // a composite temporary a call writes, by its slot: lives from that call
+    var _ended_at_call : map<string, bool>    // a composite argument a call consumed: its range ends at the call
+    var fields : array<FieldKey>              // the fields the function names, in order of first use: its block of the module's table
+    var _field_index : map<string, int32>
+    var field_base : uint32                   // where that block starts in the object's table (set when the object is built)
+    var _last_op : int32                      // the first word of the last instruction (-1: none; an extension word is not one)
+    var _last_label : int32                   // the word the last label was placed at
+    var _extension : array<bool>              // by word: an extension word, not the first of an instruction
+    var _low : map<int32, int32>              // a constant copied below 256 for an 8-bit operand (`low`), by its index
+
+    fn init(name : string, ops : Opcodes) var {
+        self.name = name
+        self.ops = ops
+        self.return_type = 255
+        self.composite_result = false
+        self.params = []
+        self.locals = []
+        self.words = []
+        self.constants = []
+        self.refs = []
+        self._k_keys = {}
+        self._labels = {}
+        self._jumps = []
+        self._tries = []
+        self._lines = []
+        self._max_slot = -1
+        self._next_param = 0
+        self._local_index = {}
+        self._call_results = {}
+        self._ended_at_call = {}
+        self.fields = []
+        self._field_index = {}
+        self.field_base = 0
+        self._last_op = -1
+        self._last_label = -1
+        self._extension = []
+        self._low = {}
+    }
+
+    // ----- the frame -----
+
+    /# Declares the next parameter, of `slots` slots (1, or 1 + the payload slots of a by-value composite); returns its slot. #/
+    fn param(name : string, type_id : uint32, slots : int32) var -> uint8 {
+        if self._next_param + slots > 255 {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: parameters beyond slot 255")
+        }
+        var s : uint8 = cast<uint8>(self._next_param)
+        self.params.append(Slot(name, type_id, s, 0))
+        self._next_param = self._next_param + slots
+        self.touch(self._next_param - 1)
+        return s
+    }
+
+    /# The slot after the parameters: the first a local may take. #/
+    fn first_local_slot() -> int32 {
+        return self._next_param
+    }
+
+    /# Declares a local at `slot` (of `slots` slots), live from the current word until `close_local` or the end. #/
+    fn local(name : string, type_id : uint32, slot : int32, slots : int32) var {
+        if slot < self._next_param {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: local {name} at slot {slot}, inside the parameters")
+        }
+        if slot + slots > 256 {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: local {name} beyond slot 255")
+        }
+        self._local_index[name] = self.locals.len()
+        self.locals.append(Slot(name, type_id, cast<uint8>(slot), self.words.len()))
+        self.touch(slot + slots - 1)
+    }
+
+    /# Starts the live range of the local `name` at the current word (its declaration, after its slot was given at its block's start); nothing when there is none. #/
+    fn reopen_local(name : string) var {
+        if not self._local_index.contains(name) {
+            return
+        }
+        var l : Slot = self.locals[self._local_index[name]]
+        l.start = self.words.len()
+        self.locals[self._local_index[name]] = l
+    }
+
+    /#
+    The composite temporary `name` at `slot` is a call's result: its live range starts at the
+    call that writes it (`_call_writes`), not where its slots were taken -- before the call
+    they hold its arguments (`d+1..d+n`), which a listing writes as `r<k>`.
+    #/
+    fn result_of_call(slot : int32, name : string) var {
+        self._call_results[slot] = name
+    }
+
+    /# The call about to be written at the current word writes `d` and takes its arguments from
+       `d+1` up: a composite temporary at `d` starts its live range here, and the composite
+       arguments there end theirs (the call consumes them; the result may take their slots).
+       `n` counts the arguments, not their slots: a struct takes several, so every composite
+       temporary above `d` is in the window. #/
+    fn _call_writes(d : int32, n : int32) var {
+        var here : int32 = self.words.len()
+        var slots : array<int32> = self._call_results.keys()
+        for var s in slots {
+            if s <= d {
+                continue
+            }
+            var arg : string = self._call_results[s]
+            _ = self._call_results.remove(s)
+            if arg in self._local_index {
+                var la : Slot = self.locals[self._local_index[arg]]
+                if la.end < 0 {
+                    la.end = here
+                    self.locals[self._local_index[arg]] = la
+                    self._ended_at_call[arg] = true
+                }
+            }
+        }
+        if not self._call_results.contains(d) {
+            return
+        }
+        var name : string = self._call_results[d]
+        _ = self._call_results.remove(d)
+        if not self._local_index.contains(name) {
+            return
+        }
+        var l : Slot = self.locals[self._local_index[name]]
+        if l.end < 0 and l.start < here {
+            l.start = here
+            self.locals[self._local_index[name]] = l
+        }
+    }
+
+    /# A call by reference (`callr d, f, 0`): its result written in `d`. #/
+    fn call_ref(d : int32, f : int32) var -> int32 {
+        self._call_writes(d, 0)
+        return self.abc_slots(self.ops.callr, d, f, 0, true, false)
+    }
+
+    /# Whether the local `name` was declared and its live range has ended (its block is over). #/
+    fn local_closed(name : string) -> bool {
+        if not self._local_index.contains(name) {
+            return false
+        }
+        return self.locals[self._local_index[name]].end >= 0
+    }
+
+    /# Ends the live range of a local at the current word (a block's end). #/
+    fn close_local(name : string) var {
+        if not self._local_index.contains(name) {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: no local {name} to close")
+        }
+        if name in self._ended_at_call {
+            _ = self._ended_at_call.remove(name)          // ended at the call that consumed it
+            return
+        }
+        var l : Slot = self.locals[self._local_index[name]]
+        l.end = self.words.len()
+        self.locals[self._local_index[name]] = l
+        if cast<int32>(l.slot) in self._call_results and self._call_results[cast<int32>(l.slot)] == name {
+            _ = self._call_results.remove(cast<int32>(l.slot))
+        }
+    }
+
+    /# Declares that an instruction uses `slot` (the frame grows to hold it). #/
+    fn touch(slot : int32) var {
+        if slot > 255 {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: slot {slot} beyond 255")
+        }
+        if slot > self._max_slot {
+            self._max_slot = slot
+        }
+    }
+
+    /# The frame size so far: the highest slot touched plus one (at least 1). #/
+    fn frame_size() -> int32 {
+        if self._max_slot < 0 {
+            return 1
+        }
+        return self._max_slot + 1
+    }
+
+    // ----- words -----
+
+    /# The index the next word takes. #/
+    fn here() -> int32 {
+        return self.words.len()
+    }
+
+    /# Appends a word; returns its index. #/
+    fn emit(word : uint32) var -> int32 {
+        self.words.append(word)
+        self._extension.append(false)
+        self._last_op = self.words.len() - 1
+        return self.words.len() - 1
+    }
+
+    /# `op A B C` with the slots touched. #/
+    fn abc(op : uint8, a : int32, b : int32, c : int32) var -> int32 {
+        self.touch(a)
+        self.touch(b)
+        self.touch(c)
+        return self.emit(kqtc.format.opcode.abc(op, cast<uint8>(a), cast<uint8>(b), cast<uint8>(c)))
+    }
+
+    /# `op A B k` (a small signed constant in C) with the slots touched. #/
+    fn abk(op : uint8, a : int32, b : int32, k : int32) var -> int32 {
+        self.touch(a)
+        self.touch(b)
+        return self.emit(kqtc.format.opcode.abk(op, cast<uint8>(a), cast<uint8>(b), k))
+    }
+
+    /# `op A Bx` with the slot touched. #/
+    fn abx(op : uint8, a : int32, bx : uint32) var -> int32 {
+        self.touch(a)
+        return self.emit(kqtc.format.opcode.abx(op, cast<uint8>(a), bx))
+    }
+
+    /# `op A B C` where only the slots named by `touch_b`/`touch_c` are slots (a field index, a K index, a type id or a count is not). #/
+    fn abc_slots(op : uint8, a : int32, b : int32, c : int32, touch_b : bool, touch_c : bool) var -> int32 {
+        self.touch(a)
+        if touch_b {
+            self.touch(b)
+        }
+        if touch_c {
+            self.touch(c)
+        }
+        return self.emit(kqtc.format.opcode.abc(op, cast<uint8>(a), cast<uint8>(b), cast<uint8>(c)))
+    }
+
+    /# `op A sBx` with the slot touched. #/
+    fn asbx(op : uint8, a : int32, sbx : int32) var -> int32 {
+        self.touch(a)
+        return self.emit(kqtc.format.opcode.asbx(op, cast<uint8>(a), sbx))
+    }
+
+    /# An extension word `op Ax`. #/
+    fn ax(op : uint8, value : uint32) var -> int32 {
+        var last : int32 = self._last_op
+        var w : int32 = self.emit(kqtc.format.opcode.ax(op, value))
+        self._extension[w] = true
+        self._last_op = last
+        return w
+    }
+
+    /# `opt2`: when the last word is an instruction that computes into `src` alone (arithmetic, logic, a
+       comparison: 0x20..0x7E, one word, no label since), it computes into `dst` instead and true is returned --
+       the `move dst, src` that would follow is not needed. `src` must hold nothing else afterwards (a temporary
+       consumed). #/
+    fn retarget_last(src : int32, dst : int32) var -> bool {
+        var w : int32 = self.words.len() - 1
+        if w < 0 or self._last_op != w or self._last_label == self.words.len() or src < 0 or dst < 0 or dst > 255 {
+            return false
+        }
+        var word : uint32 = self.words[w]
+        var op : uint8 = kqtc.format.opcode.word_op(word)
+        if op < 0x20 or op > 0x7E or cast<int32>(kqtc.format.opcode.word_a(word)) != src {
+            return false
+        }
+        var form : enum kqtc.format.opcode.Form = kqtc.format.opcode.form(op)
+        if form != kqtc.format.opcode.Form.ABC and form != kqtc.format.opcode.Form.ABK {
+            return false
+        }
+        self.touch(dst)
+        self.words[w] = (word & 0xFFFF_00FF) | (cast<uint32>(dst) << 8)
+        return true
+    }
+
+    // ----- calls, globals, fields: words that refer to a symbol -----
+
+    /# `callk d, f, n`: the arguments are in `d+1..d+n`; `f` is resolved to its index (this object's) or left to the linker. #/
+    fn call(d : int32, function : string, n : int32) var -> int32 {
+        self.touch(d + n)
+        self._call_writes(d, n)
+        var w : int32 = self.abx(self.ops.callk, d, cast<uint32>(0))
+        self.refs.append(Ref(RefKind.FUNCTION, function, 0, w, -1, RefField.BX))
+        return w
+    }
+
+    /# `callb d, f, n`: a base method called without dispatch. #/
+    fn call_base(d : int32, function : string, n : int32) var -> int32 {
+        self.touch(d + n)
+        self._call_writes(d, n)
+        var w : int32 = self.abx(self.ops.callb, d, cast<uint32>(0))
+        self.refs.append(Ref(RefKind.FUNCTION, function, 0, w, -1, RefField.BX))
+        return w
+    }
+
+    /# `callm d, Class.method, n`: a virtual call, the slot of the method written by the linker in Bx. #/
+    fn call_method(d : int32, method : string, n : int32) var -> int32 {
+        self.touch(d + n)
+        self._call_writes(d, n)
+        var w : int32 = self.abx(self.ops.callm, d, cast<uint32>(0))
+        self.refs.append(Ref(RefKind.METHOD, method, 0, w, -1, RefField.BX))
+        return w
+    }
+
+    /# `actor_call a, Class.method, n` (`ACALL`, `ACALLW`, `ACALLA`): the method's slot written by the linker in B. #/
+    /# `actor_call a, Class.method, n` (and the wait/async forms): the method is a `K[]` entry (`k_method`). #/
+    fn actor_call(typed : string, a : int32, method : string, n : int32, class_type_id : uint32) var -> int32 {
+        self.touch(a + n)
+        return self.abc_k(typed, a, self.k_method(method, class_type_id), 2, n, false)
+    }
+
+    /# `actor_call a, Class@method, n` (and the wait/async forms): a method that is not virtual,
+       bound to its function, as the compiler binds it (`k_function`). #/
+    fn actor_call_function(typed : string, a : int32, function : string, n : int32) var -> int32 {
+        self.touch(a + n)
+        return self.abc_k(typed, a, self.k_function(function, cast<uint32>(kqtc.format.sections.VmType.UINT64)), 1, n, false)
+    }
+
+    /# `loadfn d, f`: a reference to the function. #/
+    fn load_function(d : int32, function : string) var -> int32 {
+        var w : int32 = self.abx(self.ops.loadfn, d, cast<uint32>(0))
+        self.refs.append(Ref(RefKind.FUNCTION, function, 0, w, -1, RefField.BX))
+        return w
+    }
+
+    /# `calln d, N, n`: a native by its catalogue id, then the extension word with the argument count. #/
+    fn call_native(d : int32, native_id : uint32, n : int32) var -> int32 {
+        self.touch(d + n)
+        self._call_writes(d, n)
+        var w : int32 = self.abx(self.ops.calln, d, native_id)
+        _ = self.ax(self.ops.calln, cast<uint32>(n))
+        return w
+    }
+
+    /# `loadg d, g`: the global named `g` (this object's, or an external). #/
+    fn load_global(d : int32, name : string) var -> int32 {
+        var w : int32 = self.abx(self.ops.loadg, d, cast<uint32>(0))
+        self.refs.append(Ref(RefKind.GLOBAL, name, 0, w, -1, RefField.BX))
+        return w
+    }
+
+    /# `leag d, g`: the address of the global's bytes (a composite held by a module: read and written through a field of its own type at offset 0). #/
+    fn lea_global(d : int32, name : string) var -> int32 {
+        var w : int32 = self.abx(self.ops.leag, d, cast<uint32>(0))
+        self.refs.append(Ref(RefKind.GLOBAL, name, 0, w, -1, RefField.BX))
+        return w
+    }
+
+    /# `storeg s, g`. #/
+    fn store_global(s : int32, name : string) var -> int32 {
+        var w : int32 = self.abx(self.ops.storeg, s, cast<uint32>(0))
+        self.refs.append(Ref(RefKind.GLOBAL, name, 0, w, -1, RefField.BX))
+        return w
+    }
+
+    /# The index, in this function's block of the fields table, of `name` at `offset` in `owner_type_id` (added on first use): what `getf`/`setf` name. The VM adds the function's `field_base`; the linker only moves the base, never the words. #/
+    fn field(owner_type_id : uint32, name : string, offset : uint32, type_id : uint32) var -> uint32 {
+        var key : string = "{owner_type_id}:{name}:{offset}:{type_id}"
+        if key in self._field_index {
+            return cast<uint32>(self._field_index[key])
+        }
+        var idx : int32 = self.fields.len()
+        self.fields.append(FieldKey(owner_type_id, name, offset, type_id))
+        self._field_index[key] = idx
+        return cast<uint32>(idx)
+    }
+
+    /#
+     The function's fields in the order the text first names them, those it no longer names
+     left out (a generator registers its frame's fields ahead; the optimiser removes words):
+     the order `kqa` gives them when it reads the listing back. The words follow.
+    #/
+    fn rank_fields() var {
+        val getf : uint8 = kqtc.codegen.object._op("GETF")
+        val sgetf : uint8 = kqtc.codegen.object._op("SGETF")
+        val setf : uint8 = kqtc.codegen.object._op("SETF")
+        val ssetf : uint8 = kqtc.codegen.object._op("SSETF")
+        val getfx : uint8 = kqtc.codegen.object._op("GETFX")
+        val sgetfx : uint8 = kqtc.codegen.object._op("SGETFX")
+        val setfx : uint8 = kqtc.codegen.object._op("SETFX")
+        val ssetfx : uint8 = kqtc.codegen.object._op("SSETFX")
+        var order : array<int32> = []
+        var moved : map<int32, int32> = {}
+        var same_key : map<string, int32> = {}
+        var w : int32 = 0
+        while w < self.words.len() {
+            var word : uint32 = self.words[w]
+            var op : uint8 = kqtc.format.opcode.word_op(word)
+            var at : int32 = -1
+            if not self._extension[w] {
+                if op == getf or op == sgetf {
+                    at = cast<int32>(kqtc.format.opcode.word_c(word))
+                } else if op == setf or op == ssetf {
+                    at = cast<int32>(kqtc.format.opcode.word_b(word))
+                } else if (op == getfx or op == sgetfx or op == setfx or op == ssetfx) and w + 1 < self.words.len() {
+                    at = cast<int32>(kqtc.format.opcode.word_ax(self.words[w + 1]))
+                }
+            }
+            if at >= 0 and not moved.contains(at) {
+                // two entries alike (one field named twice, of its declared type) are one
+                var fk : FieldKey = self.fields[at]
+                var key : string = "{fk.owner_type_id}:{fk.name}:{fk.offset}:{fk.type_id}"
+                if key in same_key {
+                    moved[at] = same_key[key]
+                } else {
+                    moved[at] = order.len()
+                    same_key[key] = order.len()
+                    order.append(at)
+                }
+            }
+            w = w + 1
+        }
+        var same : bool = order.len() == self.fields.len()
+        var i : int32 = 0
+        while same and i < order.len() {
+            same = order[i] == i and moved[i] == i
+            i = i + 1
+        }
+        if same {
+            return
+        }
+        for var old in moved.keys() {
+            if (old > 255) != (moved[old] > 255) {
+                return              // a field would change its form (`getf` / `getfx`): left as written
+            }
+        }
+        w = 0
+        while w < self.words.len() {
+            var word : uint32 = self.words[w]
+            var op : uint8 = kqtc.format.opcode.word_op(word)
+            if not self._extension[w] {
+                if op == getf or op == sgetf {
+                    var c : uint8 = cast<uint8>(moved[cast<int32>(kqtc.format.opcode.word_c(word))])
+                    self.words[w] = (word & 0x00FF_FFFF) | (cast<uint32>(c) << 24)
+                } else if op == setf or op == ssetf {
+                    var b : uint8 = cast<uint8>(moved[cast<int32>(kqtc.format.opcode.word_b(word))])
+                    self.words[w] = (word & 0xFF00_FFFF) | (cast<uint32>(b) << 16)
+                } else if (op == getfx or op == sgetfx or op == setfx or op == ssetfx) and w + 1 < self.words.len() {
+                    var x : uint32 = self.words[w + 1]
+                    self.words[w + 1] = kqtc.format.opcode.ax(kqtc.format.opcode.word_op(x), cast<uint32>(moved[cast<int32>(kqtc.format.opcode.word_ax(x))]))
+                }
+            }
+            w = w + 1
+        }
+        var fields : array<FieldKey> = []
+        self._field_index = {}
+        for var old in order {
+            var fk : FieldKey = self.fields[old]
+            self._field_index["{fk.owner_type_id}:{fk.name}:{fk.offset}:{fk.type_id}"] = fields.len()
+            fields.append(fk)
+        }
+        self.fields = fields
+    }
+
+    /#
+     A field named by the type that declares it is written of the type it declares (`id : Id`,
+     not the `int32` an alias names): `kqa` gives a named field the declared type. Only a type
+     of the same root is replaced; a field by offset keeps the type of its access. A name its
+     owner does not have is the field's offset, `@<d>`, as NXA names what it reaches by offset.
+    #/
+    fn declared_field_types(table : kqtc.format.types.TypeTable) var {
+        var i : int32 = 0
+        while i < self.fields.len() {
+            var fk : FieldKey = self.fields[i]
+            i = i + 1
+            if fk.name == "" or fk.name.starts_with("@") or fk.offset == 0xFFFF_FFFF {
+                continue
+            }
+            var found : array<int64> = []
+            if not fk.name.contains(".") and not fk.name.starts_with("==") {
+                found = table.struct_field(fk.owner_type_id, fk.name)
+                if found.len() == 0 {
+                    found = table.class_field(fk.owner_type_id, fk.name)
+                }
+                if found.len() == 0 and kqtc.codegen.object._all_digits(fk.name) {
+                    found = table.tuple_element(fk.owner_type_id, cast<int32>(fk.name.parse_int64()))
+                    if found.len() > 0 {
+                        continue                    // a tuple's element by its rank, as NXA names it
+                    }
+                }
+            }
+            if found.len() == 0 or cast<uint32>(found[0]) != fk.offset {
+                // a name its owner does not have (a leaf of a nested struct, a compare's leaf):
+                // reached by its offset, and named so, as NXA writes it (`(T) [p + d]`)
+                self.fields[i - 1] = FieldKey(fk.owner_type_id, "@{fk.offset}", fk.offset, fk.type_id)
+                continue
+            }
+            if cast<uint32>(found[1]) == fk.type_id {
+                continue
+            }
+            if kqtc.codegen.object._root_of(table, cast<uint32>(found[1])) == kqtc.codegen.object._root_of(table, fk.type_id) {
+                self.fields[i - 1] = FieldKey(fk.owner_type_id, fk.name, fk.offset, cast<uint32>(found[1]))
+            }
+        }
+    }
+
+    /#
+     Live ranges that cross (one starts inside another and ends after it: a temporary read from
+     the one before, `$c20` from `$c19`) made to nest, as a listing's blocks do: the earlier one
+     ends where the later one does, when no word of what it gains writes a slot of its own
+     (nothing else holds them meanwhile, so what the collector reads there is still its value)
+     and no other local lives on them then. `sizes` gives each local's slots.
+    #/
+    fn nest_locals(sizes : array<int32>) var {
+        var tries : int32 = 0
+        while tries < 64 {
+            tries = tries + 1
+            var changed : bool = false
+            var i : int32 = 0
+            while i < self.locals.len() and not changed {
+                var a : Slot = self.locals[i]
+                var j : int32 = 0
+                while j < self.locals.len() and not changed {
+                    var b : Slot = self.locals[j]
+                    if i != j and a.end >= 0 and b.end >= 0 and a.start < b.start and b.start < a.end and a.end < b.end {
+                        if not self._written_in(a, sizes[i], a.end, b.end) and not self._held_by_another(i, sizes, a.end, b.end) {
+                            a.end = b.end
+                            self.locals[i] = a
+                            changed = true
+                        }
+                    }
+                    j = j + 1
+                }
+                i = i + 1
+            }
+            if not changed {
+                return
+            }
+        }
+    }
+
+    /# Whether a word in [lo, hi) names, as its first operand, a slot of the local `l` (of `n` slots). #/
+    fn _written_in(l : Slot, n : int32, lo : int32, hi : int32) -> bool {
+        var w : int32 = lo
+        while w < hi and w < self.words.len() {
+            if not self._extension[w] {
+                var a : int32 = cast<int32>(kqtc.format.opcode.word_a(self.words[w]))
+                if a >= cast<int32>(l.slot) and a < cast<int32>(l.slot) + (n > 0 ? n : 1) {
+                    return true
+                }
+            }
+            w = w + 1
+        }
+        return false
+    }
+
+    /# Whether another local whose slots meet those of local `at` lives in [lo, hi). #/
+    fn _held_by_another(at : int32, sizes : array<int32>, lo : int32, hi : int32) -> bool {
+        var a0 : int32 = cast<int32>(self.locals[at].slot)
+        var a1 : int32 = a0 + (sizes[at] > 0 ? sizes[at] : 1)
+        var i : int32 = 0
+        while i < self.locals.len() {
+            var l : Slot = self.locals[i]
+            var b0 : int32 = cast<int32>(l.slot)
+            var b1 : int32 = b0 + (sizes[i] > 0 ? sizes[i] : 1)
+            var e : int32 = l.end >= 0 ? l.end : self.words.len()
+            if i != at and b0 < a1 and a0 < b1 and l.start < hi and e > lo {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /#
+     The function's locals in the order of the words where they start, a stable sort (those of
+     one start keep their order): the order `kqa` declares them in when it reads the listing
+     back, each at the head of its block.
+    #/
+    fn rank_locals() var {
+        var sorted : array<Slot> = []
+        for var l in self.locals {
+            var at : int32 = sorted.len()
+            while at > 0 and sorted[at - 1].start > l.start {
+                at = at - 1
+            }
+            sorted.insert(at, l)
+        }
+        self.locals = sorted
+        self._local_index = {}
+        var i : int32 = 0
+        while i < sorted.len() {
+            self._local_index[sorted[i].name] = i
+            i = i + 1
+        }
+    }
+
+    /# `getf d, p, F` (`sgetf` when `by_value`): field `field` of the function's block; above 255, `getfx` and its extension word. #/
+    fn get_field(d : int32, p : int32, field : uint32, by_value : bool) var -> int32 {
+        if field > 255 {
+            var wide : string = by_value ? "SGETFX" : "GETFX"
+            var w : int32 = self.abc_slots(kqtc.codegen.object._op(wide), d, p, 0, true, false)
+            _ = self.ax(kqtc.codegen.object._op(wide), field)
+            return w
+        }
+        var typed : string = "GETF"
+        if by_value {
+            typed = "SGETF"
+        }
+        return self.abc_slots(kqtc.codegen.object._op(typed), d, p, cast<int32>(field), true, false)
+    }
+
+    /# `setf p, F, v` (`ssetf` when `by_value`); above 255, `setfx` and its extension word. #/
+    fn set_field(p : int32, field : uint32, v : int32, by_value : bool) var -> int32 {
+        if field > 255 {
+            var wide : string = by_value ? "SSETFX" : "SETFX"
+            var w : int32 = self.abc_slots(kqtc.codegen.object._op(wide), p, v, 0, true, false)
+            _ = self.ax(kqtc.codegen.object._op(wide), field)
+            return w
+        }
+        var typed : string = "SETF"
+        if by_value {
+            typed = "SSETF"
+        }
+        return self.abc_slots(kqtc.codegen.object._op(typed), p, cast<int32>(field), v, false, true)
+    }
+
+    // ----- constants -----
+
+    fn _k(key : string, c : kqtc.format.rtti.Const) var -> int32 {
+        if key in self._k_keys {
+            return self._k_keys[key]
+        }
+        if self.constants.len() >= 65_535 {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: more than 65535 constants")
+        }
+        var k : int32 = self.constants.len()
+        self.constants.append(c)
+        self._k_keys[key] = k
+        return k
+    }
+
+    /# An integer, bool or char constant of type `type_id`; returns its `K[]` index. #/
+    fn k_int(type_id : uint32, value : int64) var -> int32 {
+        if kqtc.format.rtti.k_width(type_id) == 0 or type_id >= 0x100 or type_id == cast<uint32>(kqtc.format.sections.VmType.POOL) {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: a constant of type id {type_id} is not an integer")
+        }
+        return self._k("i:{type_id}:{value}", kqtc.format.rtti.Const.of_int(type_id, value))
+    }
+
+    /# A float32 or float64 constant. #/
+    fn k_float(type_id : uint32, value : float64) var -> int32 {
+        if type_id != cast<uint32>(kqtc.format.sections.VmType.FLOAT32) and type_id != cast<uint32>(kqtc.format.sections.VmType.FLOAT64) {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: a constant of type id {type_id} is not a float")
+        }
+        return self._k("f:{type_id}:{value}", kqtc.format.rtti.Const.of_float(type_id, value))
+    }
+
+    /# A string constant: `pool_offset` from the object's pool (`ObjectBuilder.string_constant`); the linker relocates it. #/
+    fn k_string(pool_offset : uint32) var -> int32 {
+        var key : string = "s:{pool_offset}"
+        var fresh : bool = not self._k_keys.contains(key)
+        var k : int32 = self._k(key, kqtc.format.rtti.Const.of_int(cast<uint32>(kqtc.format.sections.VmType.POOL), cast<int64>(pool_offset)))
+        if fresh {
+            self.refs.append(Ref(RefKind.POOL, "", 0, -1, k, RefField.BX))
+        }
+        return k
+    }
+
+    /# A function reference: `fn_type_id` is the function type (a registry type of kind FUNCTION); the value is the function's index. #/
+    fn k_function(function : string, fn_type_id : uint32) var -> int32 {
+        var key : string = "fn:{function}"
+        var fresh : bool = not self._k_keys.contains(key)
+        var k : int32 = self._k(key, kqtc.format.rtti.Const.of_int(fn_type_id, 0))
+        if fresh {
+            self.refs.append(Ref(RefKind.FUNCTION, function, 0, -1, k, RefField.BX))
+        }
+        return k
+    }
+
+    /# The method of an actor call: a UINT64 constant the linker fills with the method's rank in the class or
+       interface named, bits 63 and 59 set, followed by that type's id (the VM also accepts a function index there:
+       a compiler may bind a known method directly). #/
+    fn k_method(method : string, class_type_id : uint32) var -> int32 {
+        var key : string = "m:{method}"
+        var fresh : bool = not self._k_keys.contains(key)
+        var k : int32 = self._k(key, kqtc.format.rtti.Const.of_int(cast<uint32>(kqtc.format.sections.VmType.UINT64), 0))
+        if fresh {
+            self.refs.append(Ref(RefKind.METHOD, method, 0, -1, k, RefField.BX))
+            // K[k + 1]: the type the rank is taken in (`rtti.md` 8.3), which the VM translates into the
+            // actor's own class -- a later base of it, or an interface, ranks its methods otherwise.
+            var t : int32 = self._k("mt:{method}", kqtc.format.rtti.Const.of_int(cast<uint32>(kqtc.format.sections.VmType.UINT32), cast<int64>(class_type_id)))
+            if class_type_id >= 0x100 {
+                self.refs.append(Ref(RefKind.TYPE, "", class_type_id, -1, t, RefField.BX))
+            }
+        }
+        return k
+    }
+
+    /# The signal of `emit`, `subscribe`, `unsubscribe`: a UINT64 constant holding its rank among its type's
+       signals, bits 63 and 59 set, followed by the id of the type that declares it (`rtti.md` 5.2). #/
+    fn k_signal(signal : string, type_id : uint32) var -> int32 {
+        var key : string = "sg:{type_id}:" + signal
+        var fresh : bool = not self._k_keys.contains(key)
+        // the rank, bits 63 and 59, which the linker writes by the signal's name (`kqo.md` 10.4, `SGNL`)
+        var k : int32 = self._k(key, kqtc.format.rtti.Const.of_int(cast<uint32>(kqtc.format.sections.VmType.UINT64), cast<int64>(0x8800_0000_0000_0000)))
+        if fresh {
+            self.refs.append(Ref(RefKind.SIGNAL, signal, type_id, -1, k, RefField.BX))
+            var t : int32 = self._k("sgt:{type_id}:" + signal, kqtc.format.rtti.Const.of_int(cast<uint32>(kqtc.format.sections.VmType.UINT32), cast<int64>(type_id)))
+            if type_id >= 0x100 {
+                self.refs.append(Ref(RefKind.TYPE, "", type_id, -1, t, RefField.BX))
+            }
+        }
+        return k
+    }
+
+    /# A nil reference of the user type `type_id`: a constant of that type with the value 0 (the loader tags the slot with the type). #/
+    fn k_nil(type_id : uint32) var -> int32 {
+        if type_id < 0x100 {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: a nil constant needs a reference type, not type id {type_id}")
+        }
+        return self._k("nil:{type_id}", kqtc.format.rtti.Const.of_int(type_id, 0))
+    }
+
+    /# The number of try regions declared so far. #/
+    fn try_count() -> int32 {
+        return self._tries.len()
+    }
+
+    /# The finally label of try region `index` ("" when it has none). #/
+    fn try_finally_label(index : int32) -> string {
+        return self._tries[index].finally_label
+    }
+
+    /#
+     The constants `k` .. `k + count - 1` at an index below 256, for an operand of 8 bits
+     (`B` of `newarr`, `actor_spawn`, an actor call): `k` itself when it is below 256, else
+     a copy, with its relocations, in slots freed for it -- the integer, float and string
+     constants there, which only `loadk` reads, move to the end of the table, their `loadk`
+     words and a string's relocation with them. -1 when no such slots are left.
+    #/
+    fn low(k : int32, count : int32) var -> int32 {
+        if k < 256 {
+            return k
+        }
+        if k in self._low {
+            return self._low[k]
+        }
+        var by_index : map<int32, string> = {}
+        for var key in self._k_keys.keys() {
+            by_index[self._k_keys[key]] = key
+        }
+        var v : int32 = 0
+        var found : int32 = -1
+        while v < 256 and found < 0 {
+            var free : bool = true
+            var i : int32 = 0
+            while i < count and free {
+                var key : string = v + i in by_index ? by_index[v + i] : ""
+                free = key.starts_with("i:") or key.starts_with("f:") or key.starts_with("s:")
+                i = i + 1
+            }
+            if free {
+                found = v
+            }
+            v = v + 1
+        }
+        if found < 0 {
+            return -1
+        }
+        var loadk : uint8 = kqtc.codegen.object._op("LOADK")
+        var i : int32 = 0
+        while i < count {
+            var at : int32 = found + i
+            // the integer or float constant leaves for the end, its loadk words with it
+            var moved : int32 = self.constants.len()
+            self.constants.append(self.constants[at])
+            self._k_keys[by_index[at]] = moved
+            // a string's relocation follows it
+            var q : int32 = 0
+            while q < self.refs.len() {
+                if self.refs[q].word < 0 and self.refs[q].k == at {
+                    self.refs[q] = Ref(self.refs[q].kind, self.refs[q].name, self.refs[q].id, -1, moved, self.refs[q].field)
+                }
+                q = q + 1
+            }
+            var w : int32 = 0
+            while w < self.words.len() {
+                if not self._extension[w] and kqtc.format.opcode.word_op(self.words[w]) == loadk and cast<int32>(kqtc.format.opcode.word_bx(self.words[w])) == at {
+                    self.words[w] = kqtc.format.opcode.abx(loadk, kqtc.format.opcode.word_a(self.words[w]), cast<uint32>(moved))
+                }
+                w = w + 1
+            }
+            // the copy, and the relocations of the original
+            self.constants[at] = self.constants[k + i]
+            var r : int32 = 0
+            var n : int32 = self.refs.len()
+            while r < n {
+                if self.refs[r].word < 0 and self.refs[r].k == k + i {
+                    self.refs.append(Ref(self.refs[r].kind, self.refs[r].name, self.refs[r].id, -1, at, self.refs[r].field))
+                }
+                r = r + 1
+            }
+            i = i + 1
+        }
+        self._low[k] = found
+        return found
+    }
+
+    /#
+     `typed a, K, c`, the constants `k` .. `k + count - 1` named by an 8-bit `B` when `low` gives
+     them an index below 256; else the wide form `typed` + `X`: `c` in `B` and `k` in the iAx
+     extension word that follows. `c_slot` when `c` is a slot (`newarr`'s length).
+    #/
+    fn abc_k(typed : string, a : int32, k : int32, count : int32, c : int32, c_slot : bool) var -> int32 {
+        var low : int32 = self.low(k, count)
+        if low >= 0 {
+            return self.abc_slots(kqtc.codegen.object._op(typed), a, low, c, false, c_slot)
+        }
+        var wide : uint8 = kqtc.codegen.object._op(typed + "X")
+        var w : int32 = self.abc_slots(wide, a, c, 0, c_slot, false)
+        _ = self.ax(wide, cast<uint32>(k))
+        return w
+    }
+
+    /# A type operand (`newobj`, `cast`, `istype`, `isfrom`, `newarr`, `narrow`): the type id as a UINT32 constant. #/
+    fn k_type(type_id : uint32) var -> int32 {
+        var key : string = "t:{type_id}"
+        var fresh : bool = not self._k_keys.contains(key)
+        var k : int32 = self._k(key, kqtc.format.rtti.Const.of_int(cast<uint32>(kqtc.format.sections.VmType.UINT32), cast<int64>(type_id)))
+        if fresh and type_id >= 0x100 {
+            self.refs.append(Ref(RefKind.TYPE, "", type_id, -1, k, RefField.BX))
+        }
+        return k
+    }
+
+    // ----- labels and jumps -----
+
+    /# Places `label` at the next word. #/
+    fn label(name : string) var {
+        if name in self._labels {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: label {name} placed twice")
+        }
+        self._labels[name] = self.words.len()
+        self._last_label = self.words.len()
+    }
+
+    fn has_label(name : string) -> bool {
+        return name in self._labels
+    }
+
+    /# The word of a placed label. #/
+    fn label_word(name : string) -> int32 {
+        if not self._labels.contains(name) {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: label {name} is not placed")
+        }
+        return self._labels[name]
+    }
+
+    /# A jump of the `iAsBx` form (`jmp`, `jz`, `jnz`, `jnil`, `jnnil`): `a` the slot tested (0 for `jmp`). #/
+    fn jump(op : uint8, a : int32, label : string) var -> int32 {
+        var w : int32 = self.asbx(op, a, 0)
+        self._jumps.append(Jump(w, label, true))
+        return w
+    }
+
+    /# A fused compare-and-jump of the `iABC` form: the offset in C. `b` is a slot, or a small constant for the `K` forms. #/
+    fn jump_cmp(op : uint8, a : int32, b : int32, label : string) var -> int32 {
+        self.touch(a)
+        var form : enum kqtc.format.opcode.Form = kqtc.format.opcode.form(op)
+        var w : int32 = 0
+        if kqtc.format.opcode.operands(op) == "s k J" {
+            w = self.emit(kqtc.format.opcode.abk(op, cast<uint8>(a), cast<uint8>(b & 0xFF), 0))
+        } else {
+            self.touch(b)
+            w = self.emit(kqtc.format.opcode.abc(op, cast<uint8>(a), cast<uint8>(b), 0))
+        }
+        self._jumps.append(Jump(w, label, false))
+        return w
+    }
+
+    // ----- tries -----
+
+    /# A try region by its labels (`finally_label` "" when none; `exception_type_id` 0 for a catch-all); returns its index for `try T`. #/
+    fn try_region(start_label : string, end_label : string, handler_label : string, finally_label : string, exception_type_id : uint32) var -> uint32 {
+        if self._tries.len() >= 65_535 {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: more than 65535 tries")
+        }
+        self._tries.append(TryRegion(start_label, end_label, handler_label, finally_label, exception_type_id))
+        return cast<uint32>(self._tries.len() - 1)
+    }
+
+    // ----- debug -----
+
+    /# The next word comes from source line `line`, column `column`. #/
+    fn line(line : uint32, column : uint16) var {
+        self._lines.append(Line(self.words.len(), line, column, 0))
+    }
+
+    /# The next word comes from line `line`, column `column` of the object's debug file `file`. #/
+    fn line_in(file : uint16, line : uint32, column : uint16) var {
+        self._lines.append(Line(self.words.len(), line, column, file))
+    }
+
+    // ----- resolution -----
+
+    fn _offset(j : Jump) -> int32 {
+        if not self._labels.contains(j.label) {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: jump to an unplaced label {j.label}")
+        }
+        var off : int32 = self._labels[j.label] - (j.word + 1)
+        if j.wide {
+            if off < -32_767 or off > 32_768 {
+                throw kqtc.format.errors.InvalidOperandException("function {self.name}: jump to {j.label} of {off} words, beyond 16 bits")
+            }
+        } else if off < -128 or off > 127 {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: jump to {j.label} of {off} words, beyond 8 bits")
+        }
+        return off
+    }
+
+    // ----- relaxation (`opt2`, -O 1 and above) -----
+
+    /# The jumps made shorter, before they are patched: a compare that jumps over a `jmp` to a `jmp` (`jump_far`'s
+       long form, its label unplaced when it was emitted) becomes the compare to the label when it reaches it in
+       8 bits; a jump to a `jmp` goes where that one goes; a `jmp` to the next word is removed, and so is a `jmp`
+       no path reaches any more (`_remove_unreached`). Rounds until
+       nothing changes: a removal only brings a jump nearer its label, so what fitted still fits. #/
+    fn relax(pinned : array<string>) var {
+        var jmp_op : uint8 = self.ops.jmp
+        var changed : bool = true
+        var rounds : int32 = 0
+        while changed and rounds < 64 {
+            changed = false
+            rounds = rounds + 1
+            // the jump at each word
+            var at : map<int32, int32> = {}
+            var i : int32 = 0
+            while i < self._jumps.len() {
+                at[self._jumps[i].word] = i
+                i = i + 1
+            }
+            var removed : array<bool> = []
+            var w : int32 = 0
+            while w < self.words.len() {
+                removed.append(false)
+                w = w + 1
+            }
+            i = 0
+            while i < self._jumps.len() {
+                var j : Jump = self._jumps[i]
+                if removed[j.word] or not self._labels.contains(j.label) {
+                    i = i + 1
+                    continue
+                }
+                var target : int32 = self._labels[j.label]
+                // the long form: `jcc taken; jmp over; taken: jmp L; over:`
+                if not j.wide and j.word + 1 in at and j.word + 2 in at and target == j.word + 2 {
+                    var over : Jump = self._jumps[at[j.word + 1]]
+                    var far : Jump = self._jumps[at[j.word + 2]]
+                    if over.wide and far.wide and self._is_jmp(over.word, jmp_op) and self._is_jmp(far.word, jmp_op) and over.label in self._labels and far.label in self._labels and self._labels[over.label] == j.word + 3 and not removed[over.word] and not removed[far.word] and not self._targeted(far.word, i, j.label) {
+                        var off : int32 = self._labels[far.label] - (j.word + 1)
+                        if off > 0 {
+                            off = off - 2
+                        }
+                        if off >= -128 and off <= 127 {
+                            self._jumps[i] = Jump(j.word, far.label, false)
+                            removed[over.word] = true
+                            removed[far.word] = true
+                            changed = true
+                            i = i + 1
+                            continue
+                        }
+                    }
+                }
+                // a jump to a `jmp`: to where that one goes (a compare only when it still reaches it in 8 bits)
+                if target in at and target != j.word {
+                    var next : Jump = self._jumps[at[target]]
+                    if next.wide and self._is_jmp(next.word, jmp_op) and next.label != j.label and next.label in self._labels and self._labels[next.label] != target {
+                        var off2 : int32 = self._labels[next.label] - (j.word + 1)
+                        if j.wide or (off2 >= -128 and off2 <= 127) {
+                            self._jumps[i] = Jump(j.word, next.label, j.wide)
+                            changed = true
+                            i = i + 1
+                            continue
+                        }
+                    }
+                }
+                // a `jmp` to the next word
+                if j.wide and self._is_jmp(j.word, jmp_op) and target == j.word + 1 {
+                    removed[j.word] = true
+                    changed = true
+                }
+                i = i + 1
+            }
+            if self._remove_unreached(removed, pinned, jmp_op) {
+                changed = true
+            }
+            self._remove(removed)
+        }
+    }
+
+    /# A `jmp` no path reaches: it follows an instruction that does not fall through
+       (`jmp`, `ret`, `ret0`, `throw`, `rethrow`), and no jump left, no try and no label in `pinned` names a label
+       placed on it -- the jumps that went through it were sent where it goes. Marked in `removed`; whether one was. #/
+    fn _remove_unreached(var removed : array<bool>, pinned : array<string>, jmp_op : uint8) var -> bool {
+        var ret_op : uint8 = self.ops.ret
+        var ret0_op : uint8 = self.ops.ret0
+        var throw_op : uint8 = self.ops.throw_op
+        var rethrow_op : uint8 = self.ops.rethrow_op
+        // the words a label still leads to
+        var reached : map<int32, bool> = {}
+        for var j in self._jumps {
+            if not removed[j.word] and j.label in self._labels {
+                reached[self._labels[j.label]] = true
+            }
+        }
+        for var t in self._tries {
+            for var name in [t.start_label, t.end_label, t.handler_label, t.finally_label] {
+                if name != "" and name in self._labels {
+                    reached[self._labels[name]] = true
+                }
+            }
+        }
+        for var name in pinned {
+            if name in self._labels {
+                reached[self._labels[name]] = true
+            }
+        }
+        var any : bool = false
+        var prev : int32 = -1      // the first word of the instruction before, kept
+        var w : int32 = 0
+        while w < self.words.len() {
+            if self._extension[w] {
+                w = w + 1
+                continue
+            }
+            if not removed[w] {
+                if prev >= 0 and self._is_jmp(w, jmp_op) and not reached.contains(w) {
+                    var op : uint8 = kqtc.format.opcode.word_op(self.words[prev])
+                    if op == jmp_op or op == ret_op or op == ret0_op or op == throw_op or op == rethrow_op {
+                        removed[w] = true
+                        any = true
+                        w = w + 1
+                        continue
+                    }
+                }
+                prev = w
+            }
+            w = w + 1
+        }
+        return any
+    }
+
+    fn _is_jmp(w : int32, jmp_op : uint8) -> bool {
+        return kqtc.format.opcode.word_op(self.words[w]) == jmp_op
+    }
+
+    /# Whether word `w` is reached otherwise than by the jump `except` to its label `label`: another jump, or
+       another label placed there (a try's, an exported one) -- such a `jmp` stays. #/
+    fn _targeted(w : int32, except : int32, label : string) -> bool {
+        var i : int32 = 0
+        while i < self._jumps.len() {
+            var j : Jump = self._jumps[i]
+            if i != except and j.label in self._labels and self._labels[j.label] == w {
+                return true
+            }
+            i = i + 1
+        }
+        for var name in self._labels.keys() {
+            if self._labels[name] == w and name != label {
+                return true
+            }
+        }
+        return false
+    }
+
+    /# Takes out the words marked in `removed` (jumps only: no reference, no extension word), every word index
+       moved: the jumps, the labels (a label on a removed word goes to the next one kept), the lines, the locals' ranges. #/
+    fn _remove(removed : array<bool>) var {
+        var any : bool = false
+        for var r in removed {
+            if r {
+                any = true
+            }
+        }
+        if not any {
+            return
+        }
+        // where each old index goes (an index past the end too: a label placed last)
+        var to : array<int32> = []
+        var kept : array<uint32> = []
+        var kept_ext : array<bool> = []
+        var n : int32 = 0
+        var w : int32 = 0
+        while w < self.words.len() {
+            to.append(n)
+            if not removed[w] {
+                kept.append(self.words[w])
+                kept_ext.append(self._extension[w])
+                n = n + 1
+            }
+            w = w + 1
+        }
+        to.append(n)
+        self.words = kept
+        self._extension = kept_ext
+        var jumps : array<Jump> = []
+        for var j in self._jumps {
+            if not removed[j.word] {
+                jumps.append(Jump(to[j.word], j.label, j.wide))
+            }
+        }
+        self._jumps = jumps
+        for var name in self._labels.keys() {
+            self._labels[name] = to[self._labels[name]]
+        }
+        var refs : array<Ref> = []
+        for var r in self.refs {
+            refs.append(Ref(r.kind, r.name, r.id, r.word >= 0 ? to[r.word] : r.word, r.k, r.field))
+        }
+        self.refs = refs
+        var lines : array<Line> = []
+        for var l in self._lines {
+            lines.append(Line(to[l.word], l.line, l.column, l.file))
+        }
+        self._lines = lines
+        var i : int32 = 0
+        while i < self.locals.len() {
+            var s : Slot = self.locals[i]
+            s.start = to[s.start]
+            if s.end >= 0 {
+                s.end = to[s.end]
+            }
+            self.locals[i] = s
+            i = i + 1
+        }
+    }
+
+    /# Patches the jumps: every label must be placed. #/
+    fn resolve_jumps() var {
+        var i : int32 = 0
+        while i < self._jumps.len() {
+            var j : Jump = self._jumps[i]
+            var off : int32 = self._offset(j)
+            var w : uint32 = self.words[j.word]
+            var op : uint8 = kqtc.format.opcode.word_op(w)
+            var a : uint8 = kqtc.format.opcode.word_a(w)
+            if j.wide {
+                self.words[j.word] = kqtc.format.opcode.asbx(op, a, off)
+            } else {
+                self.words[j.word] = kqtc.format.opcode.abk(op, a, kqtc.format.opcode.word_b(w), off)
+            }
+            i = i + 1
+        }
+    }
+
+    fn _try_word(label : string, what : string) -> uint32 {
+        if not self._labels.contains(label) {
+            throw kqtc.format.errors.InvalidOperandException("function {self.name}: the {what} of a try is the unplaced label {label}")
+        }
+        return cast<uint32>(self._labels[label])
+    }
+
+    /# The function record, word indexes relative to `base` (the function's first word in the object's text); the names are pool indexes. #/
+    fn record(base : uint32, name_idx : uint32, param_names : array<uint32>, local_names : array<uint32>) -> kqtc.format.rtti.Func {
+        var count : uint32 = cast<uint32>(self.words.len())
+        var f : kqtc.format.rtti.Func = kqtc.format.rtti.Func(base, base + count, name_idx, self.return_type, cast<uint8>(self.frame_size()))
+        if self.composite_result {
+            f.flags = kqtc.format.rtti.FLAG_COMPOSITE_RESULT
+        }
+        f.field_base = self.field_base
+        var i : int32 = 0
+        while i < self.params.len() {
+            f.params.append(kqtc.format.rtti.Param(param_names[i], self.params[i].type_id, self.params[i].slot))
+            i = i + 1
+        }
+        i = 0
+        while i < self.locals.len() {
+            var l : Slot = self.locals[i]
+            var end : uint32 = count
+            if l.end >= 0 {
+                end = cast<uint32>(l.end)
+            }
+            f.locals.append(kqtc.format.rtti.Local(local_names[i], l.type_id, l.slot, base + cast<uint32>(l.start), base + end))
+            i = i + 1
+        }
+        f.constants = self.constants
+        i = 0
+        while i < self._tries.len() {
+            var t : TryRegion = self._tries[i]
+            var fin : uint32 = kqtc.format.rtti.NO_FINALLY
+            if t.finally_label != "" {
+                fin = base + self._try_word(t.finally_label, "finally")
+            }
+            f.tries.append(kqtc.format.rtti.Try(base + self._try_word(t.start_label, "start"), base + self._try_word(t.end_label, "end"), base + self._try_word(t.handler_label, "handler"), fin, t.exception_type_id))
+            i = i + 1
+        }
+        return f
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The object
+// ---------------------------------------------------------------------------
+
+/# An exported label: the function and the label that give its word. #/
+class ExportedLabel {
+    val name : string
+    val function : string
+    val label : string
+    fn init(name : string, function : string, label : string) var {
+        self.name = name
+        self.function = function
+        self.label = label
+    }
+}
+
+
+/# Builds one object file. #/
+export class ObjectBuilder {
+    var types : kqtc.codegen.types.TypeBuilder
+    var pool : kqtc.codegen.sections.PoolBuilder
+    var data : kqtc.codegen.sections.DataSection
+    var bss : kqtc.codegen.sections.BssSection
+    var functions : array<FunctionBuilder>
+    var debug_enabled : bool
+    var debug : kqtc.format.debug.DebugInfo
+    var _reloc1 : kqtc.codegen.reloc.RelocBuilder
+    var _function_index : map<string, int32>
+    var _externals : map<string, uint8>
+    var _external_order : array<string>
+    var _exported_functions : array<string>
+    var _exported_labels : array<ExportedLabel>
+    var _ops : Opcodes                        // looked up once, shared by its functions' builders
+    var _exported_types : array<string>
+    var _required_types : array<string>
+    var _required_functions : array<string>
+    /# The methods that receive signals: the block `RCVR` of the object. #/
+    var receivers : array<kqtc.format.object_relocation.ObjReceiver>
+    var _file_index : map<string, int32>
+    /# `opt2` (-O 1 and above): the functions' jumps relaxed before they are patched (`FunctionBuilder.relax`),
+       a result written where it goes (`FunctionBuilder.retarget_last`). #/
+    var opt2 : bool
+
+    fn init(debug_enabled : bool, language : uint32) var {
+        self.types = kqtc.codegen.types.TypeBuilder()
+        self.pool = kqtc.codegen.sections.PoolBuilder()
+        self.data = kqtc.codegen.sections.DataSection()
+        self.bss = kqtc.codegen.sections.BssSection()
+        self.functions = []
+        self.debug_enabled = debug_enabled
+        self.debug = kqtc.format.debug.DebugInfo()
+        self.debug.language = language
+        self._reloc1 = kqtc.codegen.reloc.RelocBuilder()
+        self._function_index = {}
+        self._externals = {}
+        self._external_order = []
+        self._exported_functions = []
+        self._exported_labels = []
+        self._ops = Opcodes()
+        self._exported_types = []
+        self._required_types = []
+        self.receivers = []
+        self._required_functions = []
+        self.opt2 = false
+        self._file_index = {}
+    }
+
+    // ----- globals -----
+
+    /# A `.data` global with its initial value (a string value goes to the pool). #/
+    fn add_data(name : string, type_id : uint32, value : kqtc.codegen.operand.Operand, exported : bool) var -> kqtc.codegen.sections.DataAtom {
+        return self.data.add(self.types, self.pool, self._reloc1, name, type_id, value, exported)
+    }
+
+    /# Give the global `name`, declared already, the flags `flags` (`kqtc.format.rtti.GLOBAL_CONSTANT`, `GLOBAL_FROZEN`). #/
+    fn mark_global(name : string, flags : uint8) var {
+        self._reloc1.mark_global(name, flags)
+    }
+
+    /# A `.bss` global, or an external one (`external`: declared elsewhere, named here). #/
+    fn add_bss(name : string, type_id : uint32, exported : bool, external : bool) var -> kqtc.codegen.sections.DataAtom {
+        if external {
+            self.add_external(name, 0)
+        }
+        return self.bss.add(self.types, self._reloc1, name, type_id, exported, external)
+    }
+
+    fn has_global(name : string) -> bool {
+        return self.data.has(name) or self.bss.has(name)
+    }
+
+    /# The pool offset of a string constant (added on first use). #/
+    fn string_constant(s : string) var -> uint32 {
+        return self.pool.add_string(s)
+    }
+
+    // ----- functions -----
+
+    /# Declares the next function (its index is its rank) and returns its builder; a second call with the same name returns it. #/
+    fn function(name : string) var -> FunctionBuilder {
+        if name in self._function_index {
+            return self.functions[self._function_index[name]]
+        }
+        self._function_index[name] = self.functions.len()
+        self.functions.append(FunctionBuilder(name, self._ops))
+        return self.functions[self.functions.len() - 1]
+    }
+
+    fn has_function(name : string) -> bool {
+        return name in self._function_index
+    }
+
+    /# The index of a function of this object. #/
+    fn function_index(name : string) -> int32 {
+        if not self._function_index.contains(name) {
+            return -1
+        }
+        return self._function_index[name]
+    }
+
+    // ----- symbols -----
+
+    /# An external symbol: `kind` 0 data, 1 function, 2 type, 3 label. #/
+    fn add_external(name : string, kind : uint8) var {
+        if not self._externals.contains(name) {
+            self._external_order.append(name)
+        }
+        self._externals[name] = kind
+    }
+
+    fn is_external(name : string) -> bool {
+        return name in self._externals
+    }
+
+    fn export_function(name : string) var {
+        self._exported_functions.append(name)
+    }
+
+    /# An exported label: `function` and `label` give its word once the object is finished. #/
+    fn export_label(name : string, function : string, label : string) var {
+        self._exported_labels.append(ExportedLabel(name, function, label))
+    }
+
+    fn export_type(name : string) var {
+        self._exported_types.append(name)
+    }
+
+    fn require_type(name : string) var {
+        self._required_types.append(name)
+    }
+
+    fn require_function(name : string) var {
+        self._required_functions.append(name)
+    }
+
+    // ----- debug -----
+
+    /# The source file of the object (`package` "" when none is known). #/
+    fn set_source_file(path : string, package : string) var {
+        _ = self.source_file(path, package)
+    }
+
+    /# The index of the debug file `path` of `package` (added on first use): a unit is several files,
+       and a generic instance's lines are those of its template's file, another module's. #/
+    fn source_file(path : string, package : string) var -> uint16 {
+        var key : string = path + "\t" + package
+        if key in self._file_index {
+            return cast<uint16>(self._file_index[key])
+        }
+        self._file_index[key] = self.debug.files.len()
+        self.debug.files.append(path)
+        self.debug.file_languages.append(cast<uint8>(self.debug.language))
+        self.debug.file_packages.append(package)
+        if package.len() > 0 {
+            self.debug.flags = cast<uint16>(cast<uint32>(self.debug.flags) | cast<uint32>(kqtc.format.debug.DebugFlag.HAS_PACKAGES))
+        }
+        var i : int32 = 0
+        while i < 16 {
+            self.debug.file_checksums.append(0)
+            i = i + 1
+        }
+        return cast<uint16>(self.debug.files.len() - 1)
+    }
+
+    // ----- output -----
+
+    /# The object's own globals (the data encoder's list has the externals too): the globals table. #/
+    fn _own_globals() -> array<kqtc.format.object_relocation.ObjGlobal> {
+        var out : array<kqtc.format.object_relocation.ObjGlobal> = []
+        var all : array<kqtc.format.object_relocation.ObjGlobal> = self._reloc1.model.globals
+        var i : int32 = 0
+        while i < all.len() {
+            if not self._externals.contains(all[i].name) {
+                out.append(all[i])
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    fn _global_index(name : string) -> int32 {
+        var globals : array<kqtc.format.object_relocation.ObjGlobal> = self._own_globals()
+        var i : int32 = 0
+        while i < globals.len() {
+            if globals[i].name == name {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn _patch_bx(var words : array<uint32>, w : int32, value : int32) {
+        if value > MAX_BX {
+            throw kqtc.format.errors.InvalidOperandException("an index of {value} does not fit an operand")
+        }
+        var old : uint32 = words[w]
+        words[w] = kqtc.format.opcode.abx(kqtc.format.opcode.word_op(old), kqtc.format.opcode.word_a(old), cast<uint32>(value))
+    }
+
+    /#
+     Encode every section and assemble the object file named `name` (`OBJECT_VERSION`).
+     @throws FormatError  On an unresolved symbol, a jump out of range, an index too large.
+    #/
+    fn object_file(name : string) var -> kqtc.format.object_file.ObjectFile {
+        var delayed : kqtc.codegen.sections.DelayedFunctions = kqtc.codegen.sections.DelayedFunctions()
+        var obj : kqtc.format.object_file.ObjectFile = kqtc.format.object_file.ObjectFile(name)
+        obj.has_data = true
+        obj.data = self.data.encode(self._reloc1, delayed)
+        obj.has_bss = true
+        obj.bss_size = self.bss.size()
+        obj.has_pool = true
+        obj.pool = self.pool.pool
+
+        var model : kqtc.format.object_relocation.ObjectRelocation = kqtc.format.object_relocation.ObjectRelocation()
+        model.types = self.types.table
+        model.globals = self._own_globals()
+        model.receivers = self.receivers
+        model.fn_sigs = self.types.fn_sigs
+        // the written names of the types the unit defines: one it only names (an external type) is its library's to write
+        for var e in self.types.written_names {
+            var at : int32 = self.types.table.find(e.type_id)
+            if at >= 0 and self.types.table.types[at].kind != cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+                model.written_names.append(e)
+            }
+        }
+
+        // the names of the function records first: they are indexes; the locals ranked first,
+        // as the records list them
+        var fi : int32 = 0
+        while fi < self.functions.len() {
+            var f : FunctionBuilder = self.functions[fi]
+            f.rank_locals()
+            model.pool.add(f.name)
+            var i : int32 = 0
+            while i < f.params.len() {
+                model.pool.add(f.params[i].name)
+                i = i + 1
+            }
+            i = 0
+            while i < f.locals.len() {
+                model.pool.add(f.locals[i].name)
+                i = i + 1
+            }
+            fi = fi + 1
+        }
+
+        // the text: the functions' words in order, their references resolved
+        var tw : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        var base : uint32 = 0
+        var fn_sites : map<string, int32> = {}
+        var ext_fn_sites : map<string, int32> = {}
+        var global_sites : map<string, int32> = {}
+        var ext_data_sites : map<string, int32> = {}
+        var type_sites : map<uint32, int32> = {}
+        var ext_type_sites : map<uint32, int32> = {}
+        var method_sites : map<string, int32> = {}
+        var signal_sites : map<string, int32> = {}
+        fi = 0
+        while fi < self.functions.len() {
+            var f : FunctionBuilder = self.functions[fi]
+            if self.opt2 {
+                // the labels exported from this function stay where they are
+                var pinned : array<string> = []
+                for var el in self._exported_labels {
+                    if el.function == f.name {
+                        pinned.append(el.label)
+                    }
+                }
+                f.relax(pinned)
+            }
+            f.resolve_jumps()
+            f.declared_field_types(self.types.table)
+            f.rank_fields()
+            var sizes : array<int32> = []
+            for var lc in f.locals {
+                sizes.append(kqtc.codegen.object._slots_of(self.types.table, lc.type_id))
+            }
+            f.nest_locals(sizes)
+            var r : int32 = 0
+            while r < f.refs.len() {
+                var ref : Ref = f.refs[r]
+                var site : kqtc.format.object_relocation.Site = kqtc.format.object_relocation.Site.constant(cast<uint32>(fi), cast<uint16>(ref.k))
+                if ref.word >= 0 {
+                    site = kqtc.format.object_relocation.Site.text(base + cast<uint32>(ref.word))
+                }
+                match (ref.kind) {
+                    RefKind.FUNCTION: {
+                        var idx : int32 = self.function_index(ref.name)
+                        if idx >= 0 {
+                            if ref.word >= 0 {
+                                self._patch_bx(f.words, ref.word, idx)
+                            } else {
+                                f.constants[ref.k].int_value = cast<int64>(idx)
+                            }
+                            kqtc.codegen.object._add_site(model.fn_refs, fn_sites, ref.name, site)
+                        } else if ref.name in self._externals {
+                            kqtc.codegen.object._add_site(model.external_fn_refs, ext_fn_sites, ref.name, site)
+                        } else {
+                            throw kqtc.format.errors.InvalidOperandException("function {f.name}: {ref.name} is neither a function of the object nor an external")
+                        }
+                    }
+                    RefKind.GLOBAL: {
+                        var gi : int32 = self._global_index(ref.name)
+                        if gi >= 0 and not self._externals.contains(ref.name) {
+                            self._patch_bx(f.words, ref.word, gi)
+                            kqtc.codegen.object._add_site(model.global_refs, global_sites, ref.name, site)
+                        } else if ref.name in self._externals {
+                            kqtc.codegen.object._add_site(model.external_data_refs, ext_data_sites, ref.name, site)
+                        } else {
+                            throw kqtc.format.errors.InvalidOperandException("function {f.name}: {ref.name} is neither a global of the object nor an external")
+                        }
+                    }
+                    RefKind.METHOD: kqtc.codegen.object._add_site(model.method_refs, method_sites, ref.name, site)
+                    RefKind.SIGNAL: {
+                        var skey : string = "{ref.id}:" + ref.name
+                        if not signal_sites.contains(skey) {
+                            signal_sites[skey] = model.signal_refs.len()
+                            model.signal_refs.append(kqtc.format.object_relocation.SignalSites(ref.id, ref.name))
+                        }
+                        model.signal_refs[signal_sites[skey]].sites.append(site)
+                    }
+                    RefKind.TYPE: {
+                        if self.types.kind_of(ref.id) == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) {
+                            if not ext_type_sites.contains(ref.id) {
+                                ext_type_sites[ref.id] = model.external_type_refs.len()
+                                model.external_type_refs.append(kqtc.format.object_relocation.ExternalTypeSites(ref.id, self.types.get(ref.id).name))
+                            }
+                            model.external_type_refs[ext_type_sites[ref.id]].sites.append(site)
+                        } else {
+                            if not type_sites.contains(ref.id) {
+                                type_sites[ref.id] = model.type_refs.len()
+                                model.type_refs.append(kqtc.format.object_relocation.TypeSites(ref.id))
+                            }
+                            model.type_refs[type_sites[ref.id]].sites.append(site)
+                        }
+                    }
+                    _: model.pool_refs.append(site)
+                }
+                r = r + 1
+            }
+            var w : int32 = 0
+            while w < f.words.len() {
+                tw.put_u32(f.words[w])
+                w = w + 1
+            }
+            // the record
+            var param_names : array<uint32> = []
+            var i : int32 = 0
+            while i < f.params.len() {
+                param_names.append(model.pool.index_of(f.params[i].name))
+                i = i + 1
+            }
+            var local_names : array<uint32> = []
+            i = 0
+            while i < f.locals.len() {
+                local_names.append(model.pool.index_of(f.locals[i].name))
+                i = i + 1
+            }
+            // the function's block of the fields table, then its record
+            f.field_base = cast<uint32>(model.fields.len())
+            i = 0
+            while i < f.fields.len() {
+                var fk : FieldKey = f.fields[i]
+                model.pool.add(fk.name)
+                model.fields.append(kqtc.format.rtti.Field(fk.owner_type_id, model.pool.index_of(fk.name), fk.offset, fk.type_id))
+                i = i + 1
+            }
+            model.functions.append(f.record(base, model.pool.index_of(f.name), param_names, local_names))
+            // debug
+            if self.debug_enabled {
+                i = 0
+                while i < f._lines.len() {
+                    var l : Line = f._lines[i]
+                    self.debug.lines.append(kqtc.format.debug.LineEntry(base + cast<uint32>(l.word), l.file, l.line, l.column))
+                    if l.column > 0 {
+                        // the columns are written only under the flag (the reader gives 0 without it)
+                        self.debug.flags = cast<uint16>(cast<uint32>(self.debug.flags) | cast<uint32>(kqtc.format.debug.DebugFlag.HAS_COLUMNS))
+                    }
+                    i = i + 1
+                }
+                var scope : int32 = self.debug.scopes.len()
+                self.debug.scopes.append(kqtc.format.debug.ScopeEntry(base, base + cast<uint32>(f.words.len()), -1, 0, f.name))
+                self.debug.flags = cast<uint16>(cast<uint32>(self.debug.flags) | cast<uint32>(kqtc.format.debug.DebugFlag.HAS_SCOPES) | cast<uint32>(kqtc.format.debug.DebugFlag.HAS_VARIABLES))
+                var rec : kqtc.format.rtti.Func = model.functions[model.functions.len() - 1]
+                i = 0
+                while i < f.params.len() {
+                    self.debug.variables.append(kqtc.format.debug.VariableEntry(f.params[i].name, f.params[i].type_id, cast<uint32>(scope), 1, cast<int32>(f.params[i].slot), base, base + cast<uint32>(f.words.len())))
+                    i = i + 1
+                }
+                i = 0
+                while i < f.locals.len() {
+                    var lr : kqtc.format.rtti.Local = rec.locals[i]
+                    self.debug.variables.append(kqtc.format.debug.VariableEntry(f.locals[i].name, lr.type_id, cast<uint32>(scope), 1, cast<int32>(lr.slot), lr.block_start, lr.block_end))
+                    i = i + 1
+                }
+            }
+            base = base + cast<uint32>(f.words.len())
+            fi = fi + 1
+        }
+        obj.has_text = true
+        obj.text = tw.bytes()
+
+        // the data side's references, from the data encoder: data sites; a
+        // function pointer in .data holds the function's index
+        var r1 : kqtc.format.object_relocation.ReferenceTable = self._reloc1.model
+        var i : int32 = 0
+        while i < r1.fn_refs.len() {
+            var s : kqtc.format.object_relocation.SymbolRefs = r1.fn_refs[i]
+            var d : int32 = 0
+            while d < s.data_offsets.len() {
+                kqtc.codegen.object._add_site(model.fn_refs, fn_sites, s.name, kqtc.format.object_relocation.Site.data(s.data_offsets[d]))
+                kqtc.codegen.object._put_u64(obj.data, s.data_offsets[d], cast<uint64>(self.function_index(s.name)))
+                d = d + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < delayed.entries.len() {
+            var e : kqtc.codegen.sections.DelayedEntry = delayed.entries[i]
+            var idx : int32 = self.function_index(e.function.name)
+            if idx < 0 {
+                throw kqtc.format.errors.InvalidOperandException("a datum refers to the function {e.function.name}, not in the object")
+            }
+            var d : int32 = 0
+            while d < e.positions.len() {
+                kqtc.codegen.object._add_site(model.fn_refs, fn_sites, e.function.name, kqtc.format.object_relocation.Site.data(e.positions[d]))
+                kqtc.codegen.object._put_u64(obj.data, e.positions[d], cast<uint64>(idx))
+                d = d + 1
+            }
+            i = i + 1
+        }
+        kqtc.codegen.object._data_sites(model.external_fn_refs, ext_fn_sites, r1.external_fn_refs)
+        // a pointer in .data to a global of the object: its address, patched by the linker, never dropped
+        kqtc.codegen.object._data_sites(model.global_refs, global_sites, r1.global_refs)
+        kqtc.codegen.object._data_sites(model.external_data_refs, ext_data_sites, r1.external_data_refs)
+        var lbl_sites : map<string, int32> = {}
+        kqtc.codegen.object._data_sites(model.external_label_refs, lbl_sites, r1.external_label_refs)
+        i = 0
+        while i < r1.pool_refs_data.len() {
+            model.pool_refs.append(kqtc.format.object_relocation.Site.data(r1.pool_refs_data[i]))
+            i = i + 1
+        }
+        i = 0
+        while i < r1.external_type_refs.len() {
+            var et : kqtc.format.object_relocation.ExternalTypeRef = r1.external_type_refs[i]
+            var d : int32 = 0
+            while d < et.offsets.len() {
+                if not et.in_text[d] {
+                    if not ext_type_sites.contains(et.type_id) {
+                        ext_type_sites[et.type_id] = model.external_type_refs.len()
+                        model.external_type_refs.append(kqtc.format.object_relocation.ExternalTypeSites(et.type_id, et.name))
+                    }
+                    model.external_type_refs[ext_type_sites[et.type_id]].sites.append(kqtc.format.object_relocation.Site.data(et.offsets[d]))
+                }
+                d = d + 1
+            }
+            i = i + 1
+        }
+
+        // symbols
+        i = 0
+        while i < self._exported_functions.len() {
+            var fname : string = self._exported_functions[i]
+            var idx : int32 = self.function_index(fname)
+            if idx < 0 {
+                throw kqtc.format.errors.InvalidOperandException("exported function {fname} is not in the object")
+            }
+            model.exported_functions.append(kqtc.format.object_relocation.NamedOffset(fname, cast<uint32>(idx)))
+            i = i + 1
+        }
+        i = 0
+        while i < self._exported_labels.len() {
+            var el : ExportedLabel = self._exported_labels[i]
+            var fidx : int32 = self.function_index(el.function)
+            if fidx < 0 {
+                throw kqtc.format.errors.InvalidOperandException("exported label {el.name}: no function {el.function}")
+            }
+            var fb : FunctionBuilder = self.functions[fidx]
+            model.exported_labels.append(kqtc.format.object_relocation.NamedOffset(el.name, model.functions[fidx].start + cast<uint32>(fb.label_word(el.label))))
+            i = i + 1
+        }
+        model.exported_types = self._exported_types
+        model.required_types = self._required_types
+        model.required_functions = self._required_functions
+        i = 0
+        while i < self._external_order.len() {
+            var ename : string = self._external_order[i]
+            // a function named external before the object defined it (a method of a generic
+            // instance this unit makes) is the object's own: no external symbol
+            if not (self._externals[ename] == 1 and self.function_index(ename) >= 0) {
+                model.externals.append(kqtc.format.object_relocation.ExternalSymbol(ename, self._externals[ename]))
+            }
+            i = i + 1
+        }
+
+        obj.has_relocation = true
+        obj.relocation = model
+        if self.debug_enabled {
+            obj.has_debug = true
+            obj.debug = self.debug
+        }
+        kqtc.codegen.object._externals_first(obj)
+        return obj
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/# The opcode of a typed name. #/
+fn _op(typed : string) -> uint8 {
+    return cast<uint8>(kqtc.format.opcode.lookup_typed(typed))
+}
+
+fn _add_site(var list : array<kqtc.format.object_relocation.SymbolSites>, var index : map<string, int32>, name : string, site : kqtc.format.object_relocation.Site) {
+    if not index.contains(name) {
+        index[name] = list.len()
+        list.append(kqtc.format.object_relocation.SymbolSites(name))
+    }
+    list[index[name]].sites.append(site)
+}
+
+fn _data_sites(var list : array<kqtc.format.object_relocation.SymbolSites>, var index : map<string, int32>, refs : array<kqtc.format.object_relocation.SymbolRefs>) {
+    var i : int32 = 0
+    while i < refs.len() {
+        var d : int32 = 0
+        while d < refs[i].data_offsets.len() {
+            kqtc.codegen.object._add_site(list, index, refs[i].name, kqtc.format.object_relocation.Site.data(refs[i].data_offsets[d]))
+            d = d + 1
+        }
+        i = i + 1
+    }
+}
+
+fn _put_u64(var bytes : array<uint8>, offset : uint32, value : uint64) {
+    var v : uint64 = value
+    var i : int32 = 0
+    while i < 8 {
+        bytes[cast<int32>(offset) + i] = cast<uint8>(v & 0xFF)
+        v >>= 8
+        i = i + 1
+    }
+}
+
+/#
+ The rank of the type table (NXA guide 5.15): the order an assembler numbers the types in when
+ it reads the object's listing back (`kqtc.format.types.listing_plan`, which kqdis lists by) --
+ the external types first, then each line of `.type` as it comes, each definition followed by
+ the types it makes. The ids keep their set and follow that order; a type an instruction, a
+ constant, a record, a site or a receiver names is renamed with it.
+#/
+fn _externals_first(var obj : kqtc.format.object_file.ObjectFile) {
+    // ranked as a listing numbers it again; ranking moves what the plan reads, so until it holds
+    var round : int32 = 0
+    while round < 4 {
+        if not kqtc.codegen.object._rank_once(obj) {
+            return
+        }
+        round = round + 1
+    }
+}
+
+/# One ranking of the table by its listing plan; false when it was already so ranked. #/
+fn _rank_once(var obj : kqtc.format.object_file.ObjectFile) -> bool {
+    var r : kqtc.format.object_relocation.ObjectRelocation = obj.relocation
+    var plan : kqtc.format.types.ListingPlan = kqtc.format.types.listing_plan(r.types)
+    var order : array<kqtc.format.types.TypeDef> = []
+    var ids : array<uint32> = []
+    for var t in r.types.types {
+        ids.append(t.type_id)
+    }
+    for var at in plan.rank {
+        order.append(r.types.types[at])
+    }
+    var moved : map<uint32, uint32> = {}
+    var i : int32 = 0
+    while i < order.len() {
+        if order[i].type_id != ids[i] {
+            moved[order[i].type_id] = ids[i]
+        }
+        i = i + 1
+    }
+    if moved.len() == 0 {
+        return false
+    }
+    var m : Renaming = Renaming(moved)
+    // the table, in its new order
+    var table : kqtc.format.types.TypeTable = kqtc.format.types.TypeTable()
+    for var t in order {
+        t.type_id = m.id(t.type_id)
+        t.base_type_id = m.id(t.base_type_id)
+        t.element_type_id = m.id(t.element_type_id)
+        t.return_type = m.id(t.return_type)
+        t.parents = m.ids(t.parents)
+        t.params = m.ids(t.params)
+        t.variant_types = m.ids(t.variant_types)
+        t.elements = m.ids(t.elements)
+        for var f in t.fields {
+            f.type_id = m.id(f.type_id)
+        }
+        for var md in t.methods {
+            md.type_id = m.id(md.type_id)
+            md.params = m.ids(md.params)
+            md.return_type = m.id(md.return_type)
+        }
+        table.add(t)
+    }
+    for var k in r.types.imported_instances.keys() {
+        table.imported_instances[m.id(k)] = r.types.imported_instances[k]
+    }
+    r.types = table
+    for var g in r.globals {
+        g.type_id = m.id(g.type_id)
+    }
+    // the functions' records: their signature, locals, constants and try clauses
+    for var f in r.functions {
+        f.return_type_id = m.id(f.return_type_id)
+        var params : array<kqtc.format.rtti.Param> = []
+        for var p in f.params {
+            params.append(kqtc.format.rtti.Param(p.name_idx, m.id(p.type_id), p.slot))
+        }
+        f.params = params
+        var locals : array<kqtc.format.rtti.Local> = []
+        for var l in f.locals {
+            locals.append(kqtc.format.rtti.Local(l.name_idx, m.id(l.type_id), l.slot, l.block_start, l.block_end))
+        }
+        f.locals = locals
+        var constants : array<kqtc.format.rtti.Const> = []
+        for var c in f.constants {
+            var c2 : kqtc.format.rtti.Const = kqtc.format.rtti.Const(m.id(c.type_id))
+            c2.int_value = c.int_value
+            c2.float_value = c.float_value
+            constants.append(c2)
+        }
+        f.constants = constants
+        var tries : array<kqtc.format.rtti.Try> = []
+        for var t in f.tries {
+            tries.append(kqtc.format.rtti.Try(t.start, t.end, t.handler, t.finally_at, m.id(t.exception_type_id)))
+        }
+        f.tries = tries
+    }
+    var fields : array<kqtc.format.rtti.Field> = []
+    for var fd in r.fields {
+        fields.append(kqtc.format.rtti.Field(m.id(fd.owner_type_id), fd.name_idx, fd.offset, m.id(fd.type_id)))
+    }
+    r.fields = fields
+    // the sites of a type hold its id: a constant's value, a slot of .data
+    var type_refs : array<kqtc.format.object_relocation.TypeSites> = []
+    for var ts in r.type_refs {
+        var moved_ts : kqtc.format.object_relocation.TypeSites = kqtc.format.object_relocation.TypeSites(m.id(ts.type_id))
+        moved_ts.sites = ts.sites
+        kqtc.codegen.object._rename_sites(obj, ts.sites, m)
+        type_refs.append(moved_ts)
+    }
+    r.type_refs = type_refs
+    var external_type_refs : array<kqtc.format.object_relocation.ExternalTypeSites> = []
+    for var es in r.external_type_refs {
+        var moved_es : kqtc.format.object_relocation.ExternalTypeSites = kqtc.format.object_relocation.ExternalTypeSites(m.id(es.type_id), es.name)
+        moved_es.sites = es.sites
+        kqtc.codegen.object._rename_sites(obj, es.sites, m)
+        external_type_refs.append(moved_es)
+    }
+    r.external_type_refs = external_type_refs
+    // the receivers: the class and the type that declares the signal
+    var receivers : array<kqtc.format.object_relocation.ObjReceiver> = []
+    for var e in r.receivers {
+        receivers.append(kqtc.format.object_relocation.ObjReceiver(m.id(e.class_type_id), e.function, m.id(e.signal_type_id), e.signal))
+    }
+    r.receivers = receivers
+    // the signatures of function values: the type holding one and its signature
+    var fn_sigs : array<kqtc.format.rtti.FnSig> = []
+    for var e in r.fn_sigs {
+        fn_sigs.append(kqtc.format.rtti.FnSig(m.id(e.owner_type_id), e.member, m.id(e.function_type_id)))
+    }
+    r.fn_sigs = fn_sigs
+    // the written names: the type each one names
+    var written : array<kqtc.format.rtti.WrittenName> = []
+    for var e in r.written_names {
+        written.append(kqtc.format.rtti.WrittenName(m.id(e.type_id), e.name))
+    }
+    r.written_names = written
+    var signal_refs : array<kqtc.format.object_relocation.SignalSites> = []
+    for var g in r.signal_refs {
+        var moved_g : kqtc.format.object_relocation.SignalSites = kqtc.format.object_relocation.SignalSites(m.id(g.type_id), g.name)
+        moved_g.sites = g.sites
+        signal_refs.append(moved_g)
+    }
+    r.signal_refs = signal_refs
+    if obj.has_debug {
+        for var v in obj.debug.variables {
+            v.type_id = m.id(v.type_id)
+        }
+    }
+    return true
+}
+
+/# The ids `_externals_first` gives anew. #/
+class Renaming {
+    val moved : map<uint32, uint32>
+    fn init(moved : map<uint32, uint32>) var {
+        self.moved = moved
+    }
+    fn id(t : uint32) -> uint32 {
+        if t in self.moved {
+            return self.moved[t]
+        }
+        return t
+    }
+    fn ids(ts : array<uint32>) -> array<uint32> {
+        var out : array<uint32> = []
+        for var t in ts {
+            out.append(self.id(t))
+        }
+        return out
+    }
+}
+
+fn _rename_sites(var obj : kqtc.format.object_file.ObjectFile, sites : array<kqtc.format.object_relocation.Site>, m : Renaming) {
+    for var s in sites {
+        if s.is_constant() {
+            var c : kqtc.format.rtti.Const = obj.relocation.functions[cast<int32>(s.index)].constants[cast<int32>(s.k)]
+            c.int_value = cast<int64>(m.id(cast<uint32>(c.int_value)))
+        } else if s.is_data() {
+            var v : uint64 = kqtc.codegen.object._get_u64(obj.data, s.index)
+            kqtc.codegen.object._put_u64(obj.data, s.index, cast<uint64>(m.id(cast<uint32>(v))))
+        } else {
+            throw kqtc.format.errors.InvalidOperandException("a type site in the text: no instruction holds a type id")
+        }
+    }
+}
+
+fn _get_u64(bytes : array<uint8>, offset : uint32) -> uint64 {
+    var v : uint64 = 0
+    var i : int32 = 7
+    while i >= 0 {
+        v = (v << 8) | cast<uint64>(bytes[cast<int32>(offset) + i])
+        i = i - 1
+    }
+    return v
+}
+
+/# The type `id` names through its aliases. #/
+fn _root_of(table : kqtc.format.types.TypeTable, id : uint32) -> uint32 {
+    var t : uint32 = id
+    var hops : int32 = 0
+    while t >= 0x100 and hops < 64 {
+        var at : int32 = table.find(t)
+        if at < 0 or table.types[at].kind != cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            return t
+        }
+        t = table.types[at].base_type_id
+        hops = hops + 1
+    }
+    return t
+}
+
+/# The slots a local of the type `id` takes in a frame: a struct or a tuple held by value its tag and its payload, anything else one. #/
+fn _slots_of(table : kqtc.format.types.TypeTable, id : uint32) -> int32 {
+    var r : uint32 = kqtc.codegen.object._root_of(table, id)
+    if r < 0x100 {
+        return 1
+    }
+    var at : int32 = table.find(r)
+    if at < 0 {
+        return 1
+    }
+    var k : uint8 = table.types[at].kind
+    if k != cast<uint8>(kqtc.format.types.TypeKind.STRUCT) and k != cast<uint8>(kqtc.format.types.TypeKind.TUPLE) {
+        return 1
+    }
+    return 1 + (table.type_size(r) + 15) / 16
+}
+
+/# Whether `s` is a rank: one or more decimal digits, nothing else. #/
+fn _all_digits(s : string) -> bool {
+    if s.len() == 0 or s.len() > 9 {
+        return false
+    }
+    var i : int32 = 0
+    while i < s.len() {
+        var c : char = s.char_at(i)
+        if c < '0' or c > '9' {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}

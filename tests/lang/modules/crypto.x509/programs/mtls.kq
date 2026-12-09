@@ -1,0 +1,113 @@
+/*
+Certificates made by crypto.x509 in a TLS connection where both sides authenticate: a root
+(an Ed25519 key of crypto.sign), a server and a client certified by it (ECDSA P-256), written
+as PEM files. The server requires a client certificate and trusts only the root; the client
+trusts only the root. Each side reads the other's certificate. Then a client certified by
+another root is refused.
+*/
+
+program mtls
+
+import io
+import fs
+import fs.temp
+import time
+import encoding.pem
+import crypto.sign
+import crypto.pkey
+import crypto.x509
+import net.tls
+
+actor class Server extends Actor {
+    var listener : net.tls.TlsServerSocket
+
+    fn init() {
+    }
+
+    fn listen(dir : string) var -> int32 {
+        var ctx : net.tls.TlsContext = net.tls.TlsContext.server(dir + "/server.pem", dir + "/server.key")
+        ctx.set_verify_mode(enum net.tls.VerifyMode.REQUIRED)
+        ctx.load_verify_locations(dir + "/root.pem")
+        self.listener = net.tls.TlsServerSocket.listen_on("127.0.0.1", cast<uint16>(0), ctx)
+        return cast<int32>(self.listener.local_addr().port)
+    }
+
+    fn serve() -> string {
+        try {
+            var conn : net.tls.TlsSocket = self.listener.accept()
+            var who : string = conn.peer_certificate().subject
+            _ = conn.send_string("hello " + conn.recv_string(64))
+            conn.close()
+            return "the server saw " + who
+        } catch (e : net.tls.TlsException) {
+            return "the server refused the client"
+        }
+    }
+}
+
+fn spec(subject : string, ca : bool) -> struct crypto.x509.CertificateSpec {
+    var ku : array<string, 0> = ["digital_signature"]
+    if ca {
+        ku = ["key_cert_sign", "crl_sign"]
+    }
+    return {
+        subject: subject, san: [], not_before: "2026-01-01T00:00:00Z", not_after: "2036-01-01T00:00:00Z",
+        is_ca: ca, path_length: -1, key_usage: ku, extended_key_usage: [], permitted_dns: []
+    }
+}
+
+fn write_pair(dir : string, name : string, cert : crypto.x509.Certificate, key : array<uint8>) {
+    fs.write_text_atomic(dir + "/" + name + ".pem", encoding.pem.encode("CERTIFICATE", cert.der()))
+    fs.write_text_atomic(dir + "/" + name + ".key", encoding.pem.encode("PRIVATE KEY", key))
+}
+
+fn make(dir : string) {
+    var raw : struct crypto.sign.KeyPair = crypto.sign.ed25519_keypair()
+    var root_key : array<uint8> = crypto.x509.ed25519_private_key(raw.private_key)
+    var root : crypto.x509.Certificate = crypto.x509.self_signed(spec("CN=Test Root", true), root_key)
+    fs.write_text_atomic(dir + "/root.pem", encoding.pem.encode("CERTIFICATE", root.der()))
+
+    var server_kp : struct crypto.pkey.KeyPair = crypto.pkey.generate_ec(enum crypto.pkey.EcCurve.P256)
+    var server_spec : struct crypto.x509.CertificateSpec = spec("CN=server", false)
+    server_spec.san = ["dns:localhost", "ip:127.0.0.1"]
+    server_spec.extended_key_usage = ["server_auth"]
+    write_pair(dir, "server", crypto.x509.issue(server_spec, server_kp.public_key, root, root_key), server_kp.private_key)
+
+    var client_kp : struct crypto.pkey.KeyPair = crypto.pkey.generate_ec(enum crypto.pkey.EcCurve.P256)
+    var csr : array<uint8> = crypto.x509.request("CN=client-1", [], client_kp.private_key)
+    var client_spec : struct crypto.x509.CertificateSpec = spec("", false)
+    client_spec.extended_key_usage = ["client_auth"]
+    write_pair(dir, "client", crypto.x509.issue_from_request(csr, client_spec, root, root_key), client_kp.private_key)
+
+    var other_raw : struct crypto.sign.KeyPair = crypto.sign.ed25519_keypair()
+    var other_key : array<uint8> = crypto.x509.ed25519_private_key(other_raw.private_key)
+    write_pair(dir, "stranger", crypto.x509.self_signed(spec("CN=stranger", false), other_key), other_key)
+}
+
+fn call(dir : string, name : string) {
+    var server : Server = spawn<Server>()
+    var port : int32 = await server.listen(dir)
+    var seen : future<string> = async server.serve()
+    var ctx : net.tls.TlsContext = net.tls.TlsContext.client()
+    ctx.load_verify_locations(dir + "/root.pem")
+    ctx.load_cert_chain(dir + "/" + name + ".pem", dir + "/" + name + ".key")
+    try {
+        var s : net.tls.TlsSocket = net.tls.TlsSocket.connect("127.0.0.1", cast<uint16>(port), ctx)
+        io.println("{name} saw {s.peer_certificate().subject}")
+        _ = s.send_string(name)
+        io.println("{name} read: {s.recv_string(64)}")
+        s.close()
+    } catch (e : net.tls.TlsException) {
+        io.println("{name} was refused")
+    }
+    var said : string = await seen
+    io.println(said)
+}
+
+fn main() {
+    var dir : string = fs.temp.create_dir_path("nx_mtls_")
+    make(dir)
+    call(dir, "client")
+    call(dir, "stranger")
+    fs.remove_dir(dir, true)
+}

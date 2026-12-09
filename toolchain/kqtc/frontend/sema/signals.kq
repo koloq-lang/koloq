@@ -1,0 +1,565 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Signals: what an actor tells those who listen, without knowing them (spec 11.13).
+
+`signal <name>(<params>)` declares one in an actor class or an actor interface: a signature
+only, public, never overloaded -- one name, one signal, in a type and the types it extends.
+A method receives signals by `handles <Type>.<signal>, ...`, written after its parameters:
+it returns nothing and its parameters are the signal's. A class has one method per signal.
+
+A signal is identified by the type that declares it and its rank: its order among the
+signals that type declares. The binary keeps the same pair (the RTTI's `signal` method
+entries, the block `RCVR`).
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.names
+import kqtc.frontend.syntax
+
+/# A signal declared where none may be, with a modifier, or twice under one name. #/
+export const SIGNAL_DECLARATION : string = "KQC-E336"
+/# A `handles` that names no signal, or a method that cannot receive the one it names. #/
+export const HANDLES_FORM : string = "KQC-E337"
+/# An `emit` outside an actor, of a signal its class does not hold, or with arguments that do not fit. #/
+export const EMIT_FORM : string = "KQC-E339"
+/# A `subscribe` or `unsubscribe` outside an actor, of no signal, without a method to receive it, or from a name of no known form. #/
+export const SUBSCRIBE_FORM : string = "KQC-E340"
+
+/# The signals the class `cls` declares itself, in order. #/
+export fn own_signals(s : Sema, cls : int32) -> array<int32> {
+    var out : array<int32> = []
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return out
+    }
+    for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var decl : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+        if decl >= 0 and s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.SIGNAL_DECL {
+            out.append(decl)
+        }
+    }
+    return out
+}
+
+/# The rank of the signal `sig` among the signals its class declares. #/
+export fn signal_rank(s : Sema, sig : int32) -> int32 {
+    var cls : int32 = kqtc.frontend.sema.signal_owner(s, sig)
+    var rank : int32 = 0
+    for var d in kqtc.frontend.sema.own_signals(s, cls) {
+        if d == sig {
+            return rank
+        }
+        rank = rank + 1
+    }
+    return -1
+}
+
+/# The class or actor interface that declares the signal `sig`. #/
+export fn signal_owner(s : Sema, sig : int32) -> int32 {
+    var n : int32 = sig
+    while n >= 0 and s.tree.kinds[n] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        n = s.tree.parents[n]
+    }
+    return n
+}
+
+/# The signal named `name` that the class `cls` declares or inherits, -1 when none. #/
+export fn find_signal(s : Sema, cls : int32, name : string) -> int32 {
+    return kqtc.frontend.sema._find_signal(s, cls, name, [])
+}
+
+fn _find_signal(s : Sema, cls : int32, name : string, seen : array<int32>) -> int32 {
+    if cls < 0 or seen.contains(cls) {
+        return -1
+    }
+    for var d in kqtc.frontend.sema.own_signals(s, cls) {
+        if s.name_of(d) == name {
+            return d
+        }
+    }
+    if not s.class_extends.contains(cls) {
+        return -1
+    }
+    var inside : array<int32> = seen
+    inside.append(cls)
+    for var parent in s.class_extends[cls] {
+        var found : int32 = kqtc.frontend.sema._find_signal(s, parent, name, inside)
+        if found >= 0 {
+            return found
+        }
+    }
+    return -1
+}
+
+/# The types of the parameters of the signal `sig`, resolved in its class's table once. #/
+export fn signal_parameters(var s : Sema, sig : int32) -> array<int32> {
+    var out : array<int32> = []
+    var cls : int32 = kqtc.frontend.sema.signal_owner(s, sig)
+    for var a in s.tree.children(sig, kqtc.frontend.ast.Role.ARGUMENTS) {
+        if not s.decl_type.contains(a) and cls >= 0 and s.owned_table.contains(cls) {
+            s.decl_type[a] = kqtc.frontend.sema.resolve_type(s, s.tree.child(a, kqtc.frontend.ast.Role.TYPE), s.owned_table[cls], false, false)
+        }
+        out.append(s.type_in(s.decl_type, a))
+    }
+    return out
+}
+
+/# The checks of the signals the class `cls` declares and of the methods that receive them. #/
+export fn validate_signals(var s : Sema, cls : int32) {
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return
+    }
+    var received : map<string, int32> = {}
+    for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var decl : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+        if decl < 0 {
+            continue
+        }
+        if s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.SIGNAL_DECL {
+            kqtc.frontend.sema._signal_declaration(s, cls, m, decl)
+            continue
+        }
+        if s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+            continue
+        }
+        // One name, one signal, in the types the class extends too: a method of a subclass
+        // named as a signal its parent declares is refused, as one of the parent would be.
+        if s.class_extends.contains(cls) {
+            for var parent in s.class_extends[cls] {
+                var inherited : int32 = kqtc.frontend.sema.find_signal(s, parent, s.name_of(decl))
+                if inherited >= 0 {
+                    s.error(decl, kqtc.frontend.sema.SIGNAL_DECLARATION, "the method '" + s.name_of(decl) + "' has the name of the signal '" + s.name_of(inherited) + "' that '" + s.name_of(kqtc.frontend.sema.signal_owner(s, inherited)) + "' declares: `subscribe` and `emit` would not know which")
+                    break
+                }
+            }
+        }
+        if s.tree.children(decl, kqtc.frontend.ast.Role.HANDLES).len() > 0 {
+            kqtc.frontend.sema._receiver(s, cls, m, decl, received)
+        }
+    }
+}
+
+fn _signal_declaration(var s : Sema, cls : int32, m : int32, decl : int32) {
+    var name : string = s.name_of(decl)
+    if not kqtc.frontend.sema.is_actor(s, cls) {
+        s.error(decl, kqtc.frontend.sema.SIGNAL_DECLARATION, "the signal '" + name + "' is declared in a class that is no actor: an actor class or an actor interface declares signals")
+        return
+    }
+    if s.tree.flag(m, kqtc.frontend.ast.Attr.PRIVATE) or s.tree.flag(m, kqtc.frontend.ast.Attr.PROTECTED) or s.tree.flag(m, kqtc.frontend.ast.Attr.STATIC) or s.tree.flag(m, kqtc.frontend.ast.Attr.VIRTUAL) or s.tree.flag(m, kqtc.frontend.ast.Attr.OVERRIDE) {
+        s.error(m, kqtc.frontend.sema.SIGNAL_DECLARATION, "the signal '" + name + "' has no modifier: a signal is public, and a subclass inherits it without redefining it")
+        return
+    }
+    // One name, one signal: in the class, among its methods, and in the types it extends.
+    for var other in kqtc.frontend.sema.own_signals(s, cls) {
+        if other == decl {
+            break
+        }
+        if s.name_of(other) == name {
+            s.error(decl, kqtc.frontend.sema.SIGNAL_DECLARATION, "the signal '" + name + "' is declared twice: a signal has one declaration, never overloaded")
+            return
+        }
+    }
+    if s.class_extends.contains(cls) {
+        for var parent in s.class_extends[cls] {
+            if kqtc.frontend.sema.find_signal(s, parent, name) >= 0 {
+                s.error(decl, kqtc.frontend.sema.SIGNAL_DECLARATION, "the signal '" + name + "' is declared by a type '" + s.name_of(cls) + "' extends: a subclass inherits a signal, it does not declare it again")
+                return
+            }
+        }
+    }
+    if s.owned_table.contains(cls) and s.symbols.lookup(s.owned_table[cls], name, false, true) >= 0 {
+        s.error(decl, kqtc.frontend.sema.SIGNAL_DECLARATION, "the signal '" + name + "' has the name of a member of '" + s.name_of(cls) + "': `subscribe` and `emit` would not know which")
+        return
+    }
+    var types : array<int32> = kqtc.frontend.sema.signal_parameters(s, decl)
+    var args : array<int32> = s.tree.children(decl, kqtc.frontend.ast.Role.ARGUMENTS)
+    var i : int32 = 0
+    while i < args.len() {
+        var a : int32 = args[i]
+        if s.tree.child(a, kqtc.frontend.ast.Role.VALUE) >= 0 {
+            s.error(a, kqtc.frontend.sema.SIGNAL_DECLARATION, "the parameter '" + s.name_of(a) + "' of the signal '" + name + "' has no default value: every subscriber receives what `emit` gives")
+        } else if s.tree.flag(a, kqtc.frontend.ast.Attr.MUTABLE) {
+            s.error(a, kqtc.frontend.sema.SIGNAL_DECLARATION, "the parameter '" + s.name_of(a) + "' of the signal '" + name + "' is not `var`: each subscriber receives its own copy")
+        } else if types[i] >= 0 {
+            var why : string = kqtc.frontend.sema.refusal(s, types[i], kqtc.frontend.sema.PORT_MESSAGE)
+            if why.len() > 0 {
+                s.error(a, kqtc.frontend.sema.NOT_PORTABLE, "the parameter '" + s.name_of(a) + "' of the signal '" + name + "' is " + why + ": a signal carries portable values only")
+            }
+        }
+        i = i + 1
+    }
+}
+
+/# The method `decl` of the class `cls` that receives the signals its `handles` names. #/
+fn _receiver(var s : Sema, cls : int32, m : int32, decl : int32, var received : map<string, int32>) {
+    var name : string = s.name_of(decl)
+    if not kqtc.frontend.sema.is_actor(s, cls) or kqtc.frontend.sema.is_interface(s, cls) {
+        s.error(decl, kqtc.frontend.sema.HANDLES_FORM, "the method '" + name + "' receives signals in a class that is no actor class: only an actor receives a signal")
+        return
+    }
+    if s.tree.flag(m, kqtc.frontend.ast.Attr.STATIC) {
+        s.error(decl, kqtc.frontend.sema.HANDLES_FORM, "the method '" + name + "' is static and receives a signal: a signal arrives to an actor, not to its class")
+        return
+    }
+    if s.tree.child(decl, kqtc.frontend.ast.Role.RETURN_TYPE) >= 0 {
+        s.error(s.tree.child(decl, kqtc.frontend.ast.Role.RETURN_TYPE), kqtc.frontend.sema.HANDLES_FORM, "the method '" + name + "' that receives a signal returns nothing: no one waits for it")
+        return
+    }
+    var parts : array<int32> = s.tree.children(decl, kqtc.frontend.ast.Role.HANDLES)
+    var k : int32 = 0
+    while k + 1 < parts.len() {
+        var sig : int32 = kqtc.frontend.sema.handled_signal(s, cls, parts[k], parts[k + 1])
+        if sig < 0 {
+            k = k + 2
+            continue
+        }
+        var key : string = "{sig}"
+        var inherited : int32 = kqtc.frontend.sema._inherited_receiver(s, cls, sig, name, [])
+        if key in received {
+            s.error(parts[k + 1], kqtc.frontend.sema.HANDLES_FORM, "the signal '" + s.name_of(sig) + "' is received by two methods of '" + s.name_of(cls) + "', '" + s.name_of(received[key]) + "' and '" + name + "': a class has one method per signal")
+        } else if inherited >= 0 {
+            s.error(parts[k + 1], kqtc.frontend.sema.HANDLES_FORM, "the signal '" + s.name_of(sig) + "' is received by two methods of '" + s.name_of(cls) + "', '" + s.name_of(inherited) + "' (inherited) and '" + name + "': a class has one method per signal -- redefine '" + s.name_of(inherited) + "' instead")
+        } else {
+            received[key] = decl
+            kqtc.frontend.sema._same_parameters_as_signal(s, decl, sig, parts[k + 1])
+            if not s.handled.contains(decl) {
+                s.handled[decl] = []
+            }
+            var list : array<int32> = s.handled[decl]
+            list.append(sig)
+            s.handled[decl] = list
+        }
+        k = k + 2
+    }
+}
+
+/#
+The signal a `handles` entry names -- the type written `ty`, the signal's name `at` -- seen from
+the class `cls`; reported and -1 when it names none.
+#/
+export fn handled_signal(var s : Sema, cls : int32, ty : int32, at : int32) -> int32 {
+    var mark : int32 = s.reported
+    var table : int32 = s.owned_table.contains(cls) ? s.owned_table[cls] : -1
+    var t : int32 = kqtc.frontend.sema.resolve_type(s, ty, table, false, false)
+    if s.failed_since(mark) {
+        return -1
+    }
+    var type_decl : int32 = t >= 0 ? s.types.decls[t] : -1
+    var written : string = kqtc.frontend.sema.name_parts(s, ty).join(".")
+    if s.tree.kinds[ty] == kqtc.frontend.ast.NodeKind.TYPE_USER {
+        // a generic actor interface's instance, written with its arguments
+        written = t >= 0 ? kqtc.frontend.sema._type_label(s, t) : kqtc.frontend.sema.name_parts(s, s.tree.child(ty, kqtc.frontend.ast.Role.NAME)).join(".")
+    }
+    if type_decl < 0 or s.tree.kinds[type_decl] != kqtc.frontend.ast.NodeKind.CLASS_DECL or not kqtc.frontend.sema.is_actor(s, type_decl) {
+        s.error(ty, kqtc.frontend.sema.HANDLES_FORM, "'" + written + "' is no actor class or actor interface: a signal is declared by one")
+        return -1
+    }
+    var sig : int32 = kqtc.frontend.sema.find_signal(s, type_decl, s.tree.texts[at])
+    if sig < 0 {
+        s.error(at, kqtc.frontend.sema.HANDLES_FORM, "'" + written + "' declares no signal '" + s.tree.texts[at] + "'")
+        return -1
+    }
+    return sig
+}
+
+fn _same_parameters_as_signal(var s : Sema, f : int32, sig : int32, at : int32) {
+    var want : array<int32> = kqtc.frontend.sema.signal_parameters(s, sig)
+    var have : array<int32> = s.tree.children(f, kqtc.frontend.ast.Role.ARGUMENTS)
+    var same : bool = want.len() == have.len()
+    var i : int32 = 0
+    while same and i < have.len() {
+        var t : int32 = s.type_in(s.decl_type, have[i])
+        if t >= 0 and want[i] >= 0 and not kqtc.frontend.sema.same_type(s, t, want[i]) {
+            same = false
+        }
+        i = i + 1
+    }
+    if not same {
+        s.error(at, kqtc.frontend.sema.HANDLES_FORM, "the method '" + s.name_of(f) + "' does not take the parameters of the signal '" + s.name_of(sig) + "': a method receives the signals of its own parameters")
+    }
+}
+
+/# The actor class whose method is being analysed, -1 outside one. #/
+fn _running_actor(s : Sema) -> int32 {
+    if s.body_fn < 0 or not s.body_owner.contains(s.body_fn) {
+        return -1
+    }
+    var cls : int32 = s.body_owner[s.body_fn]
+    if cls < 0 or not kqtc.frontend.sema.is_actor(s, cls) or kqtc.frontend.sema.is_interface(s, cls) {
+        return -1
+    }
+    // a static method runs in no actor: it has no `self` to emit from
+    var member : int32 = kqtc.frontend.sema.member_of(s, s.body_fn)
+    if member >= 0 and s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC) {
+        return -1
+    }
+    return cls
+}
+
+/# The signals named `name` that the class `cls` declares or inherits, each once. #/
+fn _signals_named(s : Sema, cls : int32, name : string, var seen : array<int32>, var out : array<int32>) {
+    if cls < 0 or seen.contains(cls) {
+        return
+    }
+    seen.append(cls)
+    for var d in kqtc.frontend.sema.own_signals(s, cls) {
+        if s.name_of(d) == name and not out.contains(d) {
+            out.append(d)
+        }
+    }
+    if s.class_extends.contains(cls) {
+        for var parent in s.class_extends[cls] {
+            kqtc.frontend.sema._signals_named(s, parent, name, seen, out)
+        }
+    }
+}
+
+/# Whether the class `cls` is the class `other` or extends it, through classes or interfaces. #/
+fn _holds_type(s : Sema, cls : int32, other : int32, var seen : array<int32>) -> bool {
+    if cls < 0 or seen.contains(cls) {
+        return false
+    }
+    if cls == other {
+        return true
+    }
+    seen.append(cls)
+    if s.class_extends.contains(cls) {
+        for var parent in s.class_extends[cls] {
+            if kqtc.frontend.sema._holds_type(s, parent, other, seen) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/#
+`emit <name>(<args>)`: in a method of an actor class, a signal its class declares or inherits
+-- named with its type when two of its types declare one of that name. Each argument goes in
+a place of the parameter's type; a reference is written `clone x`, a literal or a slice, as in a
+message, and never `mov`: every subscriber receives its own copy.
+#/
+export fn emit_statement(var s : Sema, n : int32, t : int32) -> bool {
+    var path : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TARGET)
+    var names : array<string> = kqtc.frontend.sema.name_parts(s, path)
+    var written : string = names.join(".")
+    var cls : int32 = kqtc.frontend.sema._running_actor(s)
+    if cls < 0 {
+        s.error(n, kqtc.frontend.sema.EMIT_FORM, "`emit " + written + "` is written outside an actor: an actor class emits its signals in its methods")
+        return false
+    }
+    var sig : int32 = -1
+    var name : string = names[names.len() - 1]
+    if names.len() == 1 {
+        var found : array<int32> = []
+        var seen : array<int32> = []
+        kqtc.frontend.sema._signals_named(s, cls, name, seen, found)
+        if found.len() > 1 {
+            s.error(path, kqtc.frontend.sema.EMIT_FORM, "two types of '" + s.name_of(cls) + "' declare a signal '" + name + "': name it with its type, `emit " + s.name_of(kqtc.frontend.sema.signal_owner(s, found[0])) + "." + name + "(...)`")
+            return false
+        }
+        if found.len() == 1 {
+            sig = found[0]
+        }
+    } else {
+        // `emit CartApi.changed(n)`: the type named, which the class holds
+        var ty : int32 = s.tree.add(kqtc.frontend.ast.NodeKind.IDENT, s.tree.lines[path], s.tree.columns[path])
+        var i : int32 = 0
+        while i < names.len() - 1 {
+            s.tree.append(ty, kqtc.frontend.ast.Role.PARTS, s.tree.add_text(kqtc.frontend.ast.NodeKind.NAME, s.tree.lines[path], s.tree.columns[path], names[i]))
+            i = i + 1
+        }
+        var at : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.NAME, s.tree.lines[path], s.tree.columns[path], name)
+        sig = kqtc.frontend.sema.handled_signal(s, cls, ty, at)
+        if sig < 0 {
+            return false
+        }
+        var seen : array<int32> = []
+        if not kqtc.frontend.sema._holds_type(s, cls, kqtc.frontend.sema.signal_owner(s, sig), seen) {
+            s.error(path, kqtc.frontend.sema.EMIT_FORM, "'" + s.name_of(cls) + "' does not hold '" + names.slice(0, names.len() - 1).join(".") + "': an actor emits the signals of its own types")
+            return false
+        }
+    }
+    if sig < 0 {
+        s.error(path, kqtc.frontend.sema.EMIT_FORM, "'" + s.name_of(cls) + "' has no signal '" + written + "': an actor emits the signals its class declares or inherits")
+        return false
+    }
+    var types : array<int32> = kqtc.frontend.sema.signal_parameters(s, sig)
+    var formals : array<int32> = s.tree.children(sig, kqtc.frontend.ast.Role.ARGUMENTS)
+    var given : array<int32> = s.tree.children(n, kqtc.frontend.ast.Role.PARAMS)
+    if given.len() != types.len() {
+        s.error(n, kqtc.frontend.sema.EMIT_FORM, "the signal '" + s.name_of(sig) + "' takes {types.len()} argument(s), {given.len()} given")
+        return false
+    }
+    var i : int32 = 0
+    while i < given.len() {
+        var value : int32 = s.tree.child(given[i], kqtc.frontend.ast.Role.VALUE)
+        var v : int32 = kqtc.frontend.sema._statement_value(s, value, t)
+        if v < 0 {
+            return false
+        }
+        if not kqtc.frontend.sema._assign_into(s, given[i], types[i], v) {
+            return false
+        }
+        var wrap : int32 = kqtc.frontend.sema._wrap(s, value, types[i])
+        if wrap == WRAP_MOVE {
+            s.error(given[i], kqtc.frontend.sema.EMIT_FORM, "`mov` gives a value to one actor, and a signal goes to every subscriber: give `clone " + s.name_of(formals[i]) + "`, or a literal")
+            return false
+        }
+        var seen : array<int32> = []
+        if kqtc.frontend.sema._ownership(s, types[i], seen, true) == OWN_REFERENCE and wrap == WRAP_NONE {
+            s.error(given[i], kqtc.frontend.sema.EMIT_FORM, "the argument '" + s.name_of(formals[i]) + "' of the signal '" + s.name_of(sig) + "' is a reference: write `clone` before it, or give a literal -- every subscriber receives its own copy")
+            return false
+        }
+        i = i + 1
+    }
+    s.signal_of[n] = sig
+    return true
+}
+
+/#
+`subscribe p.changed`: the running actor listens to that signal of the actor `p`; `subscribe
+PlayerApi.changed from "name:player"`: to the actor the program names so, now or later. The class
+receives the signal in a method marked `handles`. `unsubscribe` takes the same forms. A name
+written as a literal has the prefix `name:`; any other is refused here, at run time otherwise.
+#/
+export fn subscribe_statement(var s : Sema, n : int32, t : int32) -> bool {
+    var word : string = s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.SUBSCRIBE_STMT ? "subscribe" : "unsubscribe"
+    var operand : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TARGET)
+    var at : int32 = s.tree.child(n, kqtc.frontend.ast.Role.NAME)
+    var source : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    var name : string = s.tree.texts[at]
+    var cls : int32 = kqtc.frontend.sema._running_actor(s)
+    if cls < 0 {
+        s.error(n, kqtc.frontend.sema.SUBSCRIBE_FORM, "`" + word + "` is written outside an actor: the actor whose method runs is the subscriber")
+        return false
+    }
+    var emitter : int32 = -1
+    if source >= 0 {
+        // the operand names a type: an actor class or an actor interface
+        var parts : array<int32> = s.tree.children(operand, kqtc.frontend.ast.Role.PARTS)
+        var sig : int32 = parts.len() == 1 ? kqtc.frontend.sema.handled_signal(s, cls, parts[0], at) : -1
+        if sig < 0 {
+            if parts.len() != 1 {
+                s.error(operand, kqtc.frontend.sema.SUBSCRIBE_FORM, "before `from`, `" + word + "` names a signal by its type: `" + word + " PlayerApi.changed from \"name:player\"`")
+            }
+            return false
+        }
+        var v : int32 = kqtc.frontend.sema._statement_value(s, source, t)
+        if v < 0 {
+            return false
+        }
+        if kqtc.frontend.sema.true_code(s, s.values.types[v]) != kqtc.frontend.syntax.SYN_STRING {
+            s.error(source, kqtc.frontend.sema.SUBSCRIBE_FORM, "`from` takes a string: the name of an actor of the program, `\"name:player\"`")
+            return false
+        }
+        var lit : array<int32> = s.tree.children(source, kqtc.frontend.ast.Role.PARTS)
+        if lit.len() == 1 and s.tree.kinds[lit[0]] == kqtc.frontend.ast.NodeKind.LIT_STRING and not kqtc.frontend.sema._formatted(s, lit[0]) and not s.tree.texts[lit[0]].starts_with("name:") {
+            s.error(source, kqtc.frontend.sema.SUBSCRIBE_FORM, "'" + s.tree.texts[lit[0]] + "' names no actor: the form is `\"name:<name>\"`, the name of an actor of the program")
+            return false
+        }
+        emitter = sig
+    } else {
+        var named : array<int32> = s.tree.children(operand, kqtc.frontend.ast.Role.PARTS)
+        if named.len() == 1 and s.tree.kinds[named[0]] == kqtc.frontend.ast.NodeKind.IDENT {
+            var written : array<string> = kqtc.frontend.sema.name_parts(s, named[0])
+            var found : int32 = written.len() == 1 ? s.node_named(t, written[0], true) : -1
+            if found >= 0 and s.tree.kinds[found] == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+                s.error(operand, kqtc.frontend.sema.SUBSCRIBE_FORM, "`" + word + " " + written[0] + "." + name + "` names a signal by its type: say which actor emits it, `from \"name:player\"`, or listen to a reference, `p." + name + "`")
+                return false
+            }
+        }
+        var v : int32 = kqtc.frontend.sema._statement_value(s, operand, t)
+        if v < 0 {
+            return false
+        }
+        var ot : int32 = kqtc.frontend.sema.true_type(s, s.values.types[v])
+        var decl : int32 = -1
+        if ot >= 0 and (s.types.codes[ot] == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or s.types.codes[ot] == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND) {
+            decl = s.types.decls[ot]
+        }
+        if decl < 0 or not kqtc.frontend.sema.is_actor(s, decl) {
+            s.error(operand, kqtc.frontend.sema.SUBSCRIBE_FORM, "`" + word + "` listens to an actor: the operand before `." + name + "` is no actor reference; a type is followed by `from`")
+            return false
+        }
+        emitter = kqtc.frontend.sema.find_signal(s, decl, name)
+        if emitter < 0 {
+            s.error(at, kqtc.frontend.sema.SUBSCRIBE_FORM, "'" + s.name_of(decl) + "' has no signal '" + name + "'")
+            return false
+        }
+    }
+    if word == "subscribe" and not kqtc.frontend.sema._receives(s, cls, emitter, []) {
+        s.error(at, kqtc.frontend.sema.SUBSCRIBE_FORM, "'" + s.name_of(cls) + "' has no method that receives '" + s.name_of(kqtc.frontend.sema.signal_owner(s, emitter)) + "." + s.name_of(emitter) + "': mark one `handles " + s.name_of(kqtc.frontend.sema.signal_owner(s, emitter)) + "." + s.name_of(emitter) + "`")
+        return false
+    }
+    s.signal_of[n] = emitter
+    return true
+}
+
+/# Whether the class `cls` or a class it extends has a method that receives the signal `sig`; a class of another module is taken at its word. #/
+fn _receives(s : Sema, cls : int32, sig : int32, seen : array<int32>) -> bool {
+    if cls < 0 or seen.contains(cls) {
+        return false
+    }
+    if s.external.contains(cls) and s.external[cls] != kqtc.names.root_library() {
+        // its methods' `handles` travel in its object, not in what the module tells; the root
+        // types receive no signal
+        return true
+    }
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block >= 0 {
+        for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+            var decl : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+            if decl >= 0 and s.handled.contains(decl) and s.handled[decl].contains(sig) {
+                return true
+            }
+        }
+    }
+    var inside : array<int32> = seen
+    inside.append(cls)
+    if s.class_extends.contains(cls) {
+        for var parent in s.class_extends[cls] {
+            if kqtc.frontend.sema._receives(s, parent, sig, inside) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/#
+The method of a class `cls` extends that receives the signal `sig`, other than one named
+`name` (which the method of `cls` redefines); -1 when none does. Reads what each parent's own
+analysis recorded (`s.handled`).
+#/
+fn _inherited_receiver(s : Sema, cls : int32, sig : int32, name : string, seen : array<int32>) -> int32 {
+    if not s.class_extends.contains(cls) {
+        return -1
+    }
+    for var parent in s.class_extends[cls] {
+        if seen.contains(parent) {
+            continue
+        }
+        var block : int32 = s.tree.child(parent, kqtc.frontend.ast.Role.BLOCK)
+        if block >= 0 {
+            for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+                var decl : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+                if decl >= 0 and s.handled.contains(decl) and s.handled[decl].contains(sig) and s.name_of(decl) != name {
+                    return decl
+                }
+            }
+        }
+        var more : array<int32> = clone seen
+        more.append(parent)
+        var up : int32 = kqtc.frontend.sema._inherited_receiver(s, parent, sig, name, more)
+        if up >= 0 {
+            return up
+        }
+    }
+    return -1
+}

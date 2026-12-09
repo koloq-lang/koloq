@@ -1,0 +1,229 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.pkg.extschema: what `for` and `reference` read of a package's code (koloq spec 2.19
+// rule 8) -- its classes, what they extend, the members of interfaces, its functions -- from
+// the metadata of the libraries a build made and of those it links.
+module kqtc.pkg.extschema
+
+import fs
+import io.file
+import kqtc.names
+import kqtc.format.artifact
+import kqtc.format.metadata
+import kqtc.pkg.util
+
+/# A class, as the metadata gives it. #/
+export class ClassFact {
+    /# `<module>.<Class>`. #/
+    var name : string
+    var is_actor : bool
+    var is_interface : bool
+    /# What it extends and implements, qualified. #/
+    var parents : array<string>
+    /# Its public, non-static methods (an interface's members). #/
+    var members : array<string>
+    /# It is a class of the package checked (not of a dependency). #/
+    var own : bool
+
+    fn init(name : string) var {
+        self.name = name
+        self.is_actor = false
+        self.is_interface = false
+        self.parents = []
+        self.members = []
+        self.own = false
+    }
+}
+
+/# The code facts of a package and what it links. #/
+export class CodeFacts {
+    var classes : array<ClassFact>
+    /# The package's own functions, `<module>.<fn>`, and their signatures. #/
+    var functions : array<string>
+    var signatures : array<string>
+    /# The modules the package's libraries declare. #/
+    var modules : array<string>
+
+    fn init() var {
+        self.classes = []
+        self.functions = []
+        self.signatures = []
+        self.modules = []
+    }
+
+    /# The class `name`, its index; -1 when none. #/
+    fn class_index(name : string) -> int32 {
+        var i : int32 = 0
+        while i < self.classes.len() {
+            if self.classes[i].name == name {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /# Whether the class `name` is `base` or derives from it, through every library read. #/
+    fn derives(name : string, base : string) -> bool {
+        var seen : array<string> = [name]
+        var at : int32 = 0
+        while at < seen.len() {
+            if seen[at] == base {
+                return true
+            }
+            var i : int32 = self.class_index(seen[at])
+            if i >= 0 {
+                for var p in self.classes[i].parents {
+                    if not seen.contains(p) {
+                        seen.append(p)
+                    }
+                }
+            }
+            at = at + 1
+        }
+        return false
+    }
+}
+
+// `name` qualified by `module` when it is not already.
+fn _qualified(module_name : string, name : string) -> string {
+    if name.contains(".") or module_name.len() == 0 {
+        return name
+    }
+    return module_name + "." + name
+}
+
+/#
+The code facts the libraries `own` (the package's) and `linked` (its dependencies') give, with
+those of the standard library they need; a file that is not a library, or has no metadata, is
+skipped.
+@param own      The package's libraries.
+@param linked   The libraries it links, the standard library's directory excepted.
+@param std_dir  The standard library's directory (`KOLOQ_STD_LIB`), or "".
+@param imports  The modules the package imports.
+@returns        The facts.
+#/
+export fn read_code(own : array<string>, linked : array<string>, std_dir : string = "", imports : array<string> = []) -> CodeFacts {
+    var out : CodeFacts = CodeFacts()
+    var read : array<string> = []
+    for var file in own {
+        _read_once(out, read, file, true)
+    }
+    for var file in linked {
+        _read_once(out, read, file, false)
+    }
+    if std_dir.len() == 0 {
+        return out
+    }
+    // Of the standard library, only what the facts can reach -- the implicit libraries, those the
+    // package imports, then those declaring an ancestor of a class read, until none is missing --
+    // so that the cost does not grow with what is installed. A module's library is named after
+    // its first segment (`encoding.json` -> the library encoding).
+    var roots : array<string> = ["root", "stdext"]
+    for var name in imports {
+        _add_root(roots, name)
+    }
+    var scanned : int32 = 0
+    var r : int32 = 0
+    while r < roots.len() {
+        val file : string = kqtc.pkg.util.join(std_dir, roots[r] + kqtc.names.library_ext())
+        r = r + 1
+        if fs.is_file(file) {
+            _read_once(out, read, file, false)
+        }
+        if r == roots.len() {
+            while scanned < out.classes.len() {
+                for var p in out.classes[scanned].parents {
+                    _add_root(roots, p)
+                }
+                scanned = scanned + 1
+            }
+        }
+    }
+    return out
+}
+
+// Adds to `roots` the first segment of the qualified name `name`, when it is not there yet.
+fn _add_root(var roots : array<string>, name : string) {
+    var root : string = name
+    val dot : int32 = name.find(".")
+    if dot > 0 {
+        root = name.substring(0, dot)
+    }
+    if root.len() > 0 and not roots.contains(root) {
+        roots.append(root)
+    }
+}
+
+// Reads the facts of the library `file` into `out`, once (`read` keeps the files read).
+fn _read_once(var out : CodeFacts, var read : array<string>, file : string, mine : bool) {
+    if read.contains(file) {
+        return
+    }
+    read.append(file)
+    _read_library(out, file, mine)
+}
+
+// Reads the facts of the library `file` into `out`; `mine` when it is one of the package's.
+fn _read_library(var out : CodeFacts, file : string, mine : bool) {
+    if not file.ends_with(kqtc.names.library_ext()) and not file.ends_with(kqtc.names.dynamic_ext()) {
+        return
+    }
+    var section : array<uint8> = []
+    try {
+        section = kqtc.format.artifact.metadata_section(io.file.read_bytes(file))
+    } catch (e : Exception) {
+        return
+    }
+    if section.len() == 0 {
+        return
+    }
+    val md : kqtc.format.metadata.Metadata = kqtc.format.metadata.decode_section(section)
+    // The library's index, built at its first class or function, once: building it
+    // fingerprints every member, and a library may have thousands of classes.
+    var index : kqtc.format.metadata.ApiIndex = kqtc.format.metadata.ApiIndex()
+    var indexed : bool = false
+    var module_name : string = ""
+    for var root in md.roots {
+        val tag : uint16 = md.rec_tags[root]
+        if tag == kqtc.format.metadata.TAG_MODULE {
+            module_name = md.rec_names[root]
+            if mine and not out.modules.contains(module_name) {
+                out.modules.append(module_name)
+            }
+        } else if tag == kqtc.format.metadata.TAG_CLASS {
+            var c : ClassFact = ClassFact(_qualified(module_name, md.rec_names[root]))
+            val flags : uint8 = md.rec_flags[root]
+            c.is_actor = (flags & kqtc.format.metadata.FLAG_ACTOR) != 0
+            c.is_interface = (flags & kqtc.format.metadata.FLAG_INTERFACE) != 0
+            c.own = mine
+            if not indexed {
+                index = kqtc.format.metadata.api_index(md)
+                indexed = true
+            }
+            for var p in kqtc.format.metadata.class_parents(md, index, root) {
+                c.parents.append(_qualified(module_name, p))
+            }
+            var m : int32 = 0
+            while m < md.rec_member_counts[root] {
+                val member : int32 = md.member(root, m)
+                val access : uint8 = md.rec_access[member]
+                if md.rec_tags[member] == kqtc.format.metadata.TAG_FUNCTION
+                        and (access & (kqtc.format.metadata.MEMBER_PRIVATE | kqtc.format.metadata.MEMBER_STATIC)) == 0 {
+                    c.members.append(md.rec_names[member])
+                }
+                m = m + 1
+            }
+            if out.class_index(c.name) < 0 {
+                out.classes.append(c)
+            }
+        } else if tag == kqtc.format.metadata.TAG_FUNCTION and mine {
+            out.functions.append(_qualified(module_name, md.rec_names[root]))
+            if not indexed {
+                index = kqtc.format.metadata.api_index(md)
+                indexed = true
+            }
+            out.signatures.append(kqtc.format.metadata.function_signature(md, index, root))
+        }
+    }
+}

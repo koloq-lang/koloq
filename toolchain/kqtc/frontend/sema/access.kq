@@ -1,0 +1,634 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Indexes and slices of a value: `"Hello"[0]`, `name[2:4]`: the type and,
+for a constant, the value of an index or a slice, and the part of the
+evaluation of a data path that walks them,
+for strings and tuples.
+
+A string is indexed and sliced by characters: an index gives a `char`, a slice
+a string. An index counts from the end when negative.
+A tuple is indexed by an integer constant, which gives the item, and has no
+slice.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import text
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+
+/#
+Resolve the expressions of the slices `slices`, seen from `t`
+(`resolve_compound_identifier`, the slices of an accessor). An index without an
+expression is an error at `at`.
+#/
+export fn resolve_slices(var s : Sema, slices : int32, at : int32, t : int32) {
+    var mark : int32 = s.reported
+    for var slice in s.tree.children(slices, kqtc.frontend.ast.Role.SLICES) {
+        var low : int32 = s.tree.child(slice, kqtc.frontend.ast.Role.MIN)
+        var high : int32 = s.tree.child(slice, kqtc.frontend.ast.Role.MAX)
+        if low >= 0 {
+            kqtc.frontend.sema.resolve_expr(s, low, t)
+        }
+        if high >= 0 and not s.failed_since(mark) {
+            kqtc.frontend.sema.resolve_expr(s, high, t)
+        }
+        if s.failed_since(mark) {
+            return
+        }
+        if not s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) and low < 0 {
+            s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "Index must be a number")
+            return
+        }
+    }
+}
+
+/# The offsets of the characters of the UTF-8 bytes `bytes`, then their length: one more entry than characters. #/
+fn _char_offsets(bytes : array<uint8>) -> array<int32> {
+    var offsets : array<int32> = []
+    var i : int32 = 0
+    while i < bytes.len() {
+        offsets.append(i)
+        i = i + kqtc.frontend.sema._utf8_length(bytes[i])
+    }
+    offsets.append(bytes.len())
+    return offsets
+}
+
+/# The characters `first` (included) to `last` (excluded) of a text given by its bytes and character offsets. #/
+fn _characters(bytes : array<uint8>, offsets : array<int32>, first : int32, last : int32) -> string {
+    if first >= last {
+        return ""
+    }
+    return bytes.slice(offsets[first], offsets[last]).from_utf8()
+}
+
+/# The integer of the bound expression `expr` of a slice, into `bound`; false once an error is reported -- at `within` when it is not an integer -- or it is not a constant. #/
+fn _bound(var s : Sema, site : int32, expr : int32, const_value : bool, var bound : array<int64>) -> bool {
+    var v : int32 = kqtc.frontend.sema.evaluate(s, expr, const_value)
+    if v < 0 {
+        return false
+    }
+    if s.values.raws[v] == kqtc.frontend.types.RAW_NONE {
+        // Known at run time only.
+        s.met_pending = true
+        return false
+    }
+    if s.values.raws[v] != kqtc.frontend.types.RAW_INT {
+        // A float, a text.
+        s.error(site, kqtc.frontend.sema.INVALID_ACCESS, "An index must be an integer")
+        return false
+    }
+    bound.append(s.values.ints[v])
+    return true
+}
+
+/# A bound of a slice brought into `0..n`, counting from the end when negative. #/
+fn _clamped(bound : int64, n : int32) -> int32 {
+    var b : int64 = bound
+    if b < 0 {
+        b = b + cast<int64>(n)
+    }
+    if b < 0 {
+        return 0
+    }
+    if b > cast<int64>(n) {
+        return n
+    }
+    return cast<int32>(b)
+}
+
+/#
+The item the slice `slice` reads out of the tuple `cur` (the
+tuple case): which item decides the type, so the index is an integer constant
+within the tuple. A tuple known at run time only gives an operand of the
+item's type.
+#/
+fn _tuple_item(var s : Sema, at : int32, cur : int32, slice : int32, const_value : bool) -> int32 {
+    if s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) {
+        s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "Invalid data access")
+        return -1
+    }
+    // What is not a constant there is said at the tuple, as an index that is no integer.
+    var v : int32 = kqtc.frontend.sema.evaluate(s, s.tree.child(slice, kqtc.frontend.ast.Role.MIN), false)
+    if v < 0 {
+        return -1
+    }
+    if s.values.raws[v] != kqtc.frontend.types.RAW_INT {
+        s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "A tuple index must be a constant")
+        return -1
+    }
+    var t : int32 = kqtc.frontend.sema.true_type(s, s.values.types[cur])
+    var i : int64 = s.values.ints[v]
+    if i < 0 or i >= cast<int64>(s.types.counts[t]) {
+        s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "Index out of range")
+        return -1
+    }
+    if s.values.raws[cur] == kqtc.frontend.types.RAW_ITEMS {
+        var item : int32 = s.values.child(cur, cast<int32>(i))
+        if s.values.codes[item] == kqtc.frontend.syntax.SYN_LIST {
+            // A list read out of a tuple: the type inferred from it keeps its item type.
+            var list_type : int32 = s.types.add(kqtc.frontend.syntax.SYN_LIST, -1)
+            if s.types.counts[s.values.types[item]] > 0 {
+                s.types.set_children(list_type, [s.types.child(s.values.types[item], 0)])
+            }
+            s.pseudo_types[list_type] = true
+            s.cascade_types[list_type] = true
+            var list : int32 = kqtc.frontend.sema.operand(s, kqtc.frontend.syntax.SYN_LIST, list_type)
+            var values : array<int32> = []
+            var j : int32 = 0
+            while j < s.values.counts[item] {
+                values.append(s.values.child(item, j))
+                j = j + 1
+            }
+            s.values.set_children(list, values)
+            s.values.raws[list] = kqtc.frontend.types.RAW_ITEMS
+            return list
+        }
+        return kqtc.frontend.sema.value_operand(s, item)
+    }
+    return kqtc.frontend.sema.runtime_operand(s, s.types.child(t, cast<int32>(i)))
+}
+
+/# Whether the bounds of the slice `slice` are all known when compiling. #/
+fn _constant_bounds(var s : Sema, slice : int32) -> bool {
+    for var role in [kqtc.frontend.ast.Role.MIN, kqtc.frontend.ast.Role.MAX] {
+        var bound : int32 = s.tree.child(slice, role)
+        if bound < 0 {
+            continue
+        }
+        var mark : int32 = s.reported
+        var v : int32 = kqtc.frontend.sema.evaluate(s, bound, false)
+        if v < 0 {
+            return s.failed_since(mark)
+        }
+        if s.values.raws[v] == kqtc.frontend.types.RAW_NONE {
+            return false
+        }
+    }
+    return true
+}
+
+/# Whether the slice `slice` has no bound -- a bound written 0 counts for none: it is then a copy of the whole. #/
+fn _whole_copy(var s : Sema, slice : int32) -> bool {
+    for var role in [kqtc.frontend.ast.Role.MIN, kqtc.frontend.ast.Role.MAX] {
+        var bound : int32 = s.tree.child(slice, role)
+        if bound < 0 {
+            continue
+        }
+        var v : int32 = kqtc.frontend.sema.evaluate(s, bound, false)
+        if v < 0 or s.values.raws[v] != kqtc.frontend.types.RAW_INT or s.values.ints[v] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+/#
+The slice `slice` of the values `given` an array of a module, of the type
+`container`, was declared with (a list): a list of
+the values between its bounds. Without a bound -- 0 counts as none -- the list is
+the whole of the values and keeps the size of the array; with one it has no
+fixed size. A bound outside the array is an error at `at`. -1 once an error is
+reported, or for a bound known at run time only.
+#/
+fn _slice_of_values(var s : Sema, expr : int32, at : int32, slice : int32, given : int32, container : int32, const_value : bool) -> int32 {
+    var low : int32 = s.tree.child(slice, kqtc.frontend.ast.Role.MIN)
+    var high : int32 = s.tree.child(slice, kqtc.frontend.ast.Role.MAX)
+    var first : array<int64> = []
+    var last : array<int64> = []
+    if low >= 0 and not kqtc.frontend.sema._bound(s, low, low, const_value, first) {
+        return -1
+    }
+    if high >= 0 and not kqtc.frontend.sema._bound(s, high, high, const_value, last) {
+        return -1
+    }
+    var has_first : bool = first.len() > 0 and first[0] != 0
+    var has_last : bool = last.len() > 0 and last[0] != 0
+    var size : int64 = kqtc.frontend.sema._array_size(s, container)
+    if (has_first and first[0] < 0) or (has_last and last[0] < 0) or (has_last and size > 0 and last[0] > size) or (has_first and has_last and first[0] > last[0]) {
+        s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "Invalid range")
+        return -1
+    }
+    var n : int32 = s.values.counts[given]
+    var start : int32 = 0
+    var stop : int32 = n
+    if has_first {
+        start = kqtc.frontend.sema._clamped(first[0], n)
+    }
+    if has_last {
+        stop = kqtc.frontend.sema._clamped(last[0], n)
+    }
+    var list_type : int32 = s.types.add(kqtc.frontend.syntax.SYN_LIST, -1)
+    s.types.set_children(list_type, [s.types.child(container, 0)])
+    if not has_first and not has_last {
+        s.types.sizes[list_type] = size
+    }
+    s.pseudo_types[list_type] = true
+    s.cascade_types[list_type] = true
+    var list : int32 = kqtc.frontend.sema.operand(s, kqtc.frontend.syntax.SYN_LIST, list_type)
+    var values : array<int32> = []
+    var i : int32 = start
+    while i < stop {
+        values.append(s.values.child(given, i))
+        i = i + 1
+    }
+    s.values.set_children(list, values)
+    s.values.raws[list] = kqtc.frontend.types.RAW_ITEMS
+    s.values.nodes[list] = at
+    return list
+}
+
+/#
+Apply the slices `slices` to the operand `head` (the index and range parts
+of a data path). `expr` is the expression
+being evaluated, `at` the node the access is written at; `decl` is the constant
+the head names, -1 for a literal. -1 once an error is reported.
+#/
+export fn access(var s : Sema, expr : int32, at : int32, head : int32, slices : int32, decl : int32, const_value : bool) -> int32 {
+    // An element of a frozen value is frozen.
+    return kqtc.frontend.sema.through_frozen(s, head, kqtc.frontend.sema._access_step(s, expr, at, head, slices, decl, const_value))
+}
+
+fn _access_step(var s : Sema, expr : int32, at : int32, head : int32, slices : int32, decl : int32, const_value : bool) -> int32 {
+    var cur : int32 = head
+    var indexed : bool = false
+    // An array that cannot change (a `val` of a module) is read through the
+    // value it is declared with: a list of values, followed from element to element.
+    var of_module : bool = decl >= 0 and not s.local_decl.contains(decl) and s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.ARGUMENT
+    var given : int32 = -1
+    var held_by : int32 = -1
+    if of_module {
+        held_by = kqtc.frontend.sema.member_of(s, decl)
+    }
+    // A `static val` of a class too, named through its class.
+    if of_module and (held_by < 0 or s.tree.flag(held_by, kqtc.frontend.ast.Attr.STATIC)) and kqtc.frontend.sema.follows_value(s, decl) {
+        given = s.type_in(s.decl_value, decl)
+        if given >= 0 and s.values.raws[given] != kqtc.frontend.types.RAW_ITEMS {
+            given = -1
+        }
+    }
+    for var slice in s.tree.children(slices, kqtc.frontend.ast.Role.SLICES) {
+        var code : uint16 = kqtc.frontend.sema.true_code(s, s.values.types[cur])
+        if code == kqtc.frontend.syntax.SYN_POINTER {
+            // A pointer stands for what it points to.
+            cur = kqtc.frontend.sema.runtime_operand(s, kqtc.frontend.sema.pointee_type(s, s.values.types[cur]))
+            code = kqtc.frontend.sema.true_code(s, s.values.types[cur])
+            if code == kqtc.frontend.syntax.SYN_POINTER {
+                // A pointer is gone through once (spec 3.9): a pointer to a pointer is read first.
+                s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "An index goes through one pointer: read the pointer this one points to first (`var q = pp`)")
+                return -1
+            }
+        }
+        if code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE and not s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) {
+            // an object read by its class's indexer (spec 8.9 rule 8)
+            cur = kqtc.frontend.sema._indexer_read(s, at, cur, slice)
+            if cur < 0 {
+                return -1
+            }
+            indexed = true
+            continue
+        }
+        if s.tree.children(slice, kqtc.frontend.ast.Role.ARGUMENTS).len() > 0 {
+            // `a[i, j]`: several indices are an indexer's; an array, a map, a string take one
+            s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "An index is one value: `a[i]`; several, `m[i, j]`, are the indices of a class's `operator []`")
+            return -1
+        }
+        if code == kqtc.frontend.syntax.SYN_TUPLE {
+            cur = kqtc.frontend.sema._tuple_item(s, at, cur, slice, const_value)
+            if cur < 0 {
+                return -1
+            }
+            indexed = true
+            continue
+        }
+        if (code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_MAP) and s.values.raws[cur] != kqtc.frontend.types.RAW_ITEMS {
+            // An array or a map known at run time: the element at an index,
+            // the value at a key -- a value of that type, known at run time.
+            var container : int32 = kqtc.frontend.sema.true_type(s, s.values.types[cur])
+            if s.types.counts[container] == 0 {
+                s.met_pending = true
+                return -1
+            }
+            if s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) {
+                // A slice of an array: an array of its elements, of no fixed size.
+                if code == kqtc.frontend.syntax.SYN_MAP {
+                    // A slice of a map.
+                    s.met_pending = true
+                    return -1
+                }
+                if of_module and kqtc.frontend.sema.member_of(s, decl) >= 0 {
+                    // A slice of a field.
+                    s.met_pending = true
+                    return -1
+                }
+                if given >= 0 {
+                    // The values of the slice.
+                    cur = kqtc.frontend.sema._slice_of_values(s, expr, at, slice, given, container, const_value)
+                    if cur < 0 {
+                        return -1
+                    }
+                    given = -1
+                    continue
+                }
+                if not kqtc.frontend.sema._positions(s, slice) {
+                    return -1
+                }
+                if not kqtc.frontend.sema._fixed_range(s, at, slice, container) {
+                    return -1
+                }
+                if kqtc.frontend.sema._whole_copy(s, slice) {
+                    // `a[:]`: a copy of the whole array, of its type -- its size with it.
+                    cur = kqtc.frontend.sema.runtime_operand(s, container)
+                    continue
+                }
+                var part : int32 = s.types.add(kqtc.frontend.syntax.SYN_ARRAY, -1)
+                s.types.set_children(part, [s.types.child(container, 0)])
+                s.types.sizes[part] = 0
+                cur = kqtc.frontend.sema.runtime_operand(s, part)
+                continue
+            }
+            var where : int32 = kqtc.frontend.sema.evaluate(s, s.tree.child(slice, kqtc.frontend.ast.Role.MIN), false)
+            if where < 0 {
+                return -1
+            }
+            if code == kqtc.frontend.syntax.SYN_ARRAY and not kqtc.frontend.sema.is_int(kqtc.frontend.sema.true_code(s, s.values.types[where])) {
+                s.error(s.tree.child(slice, kqtc.frontend.ast.Role.MIN), kqtc.frontend.sema.INVALID_ACCESS, "An index must be an integer")
+                return -1
+            }
+            var element : int32 = s.types.child(container, 0)
+            if code == kqtc.frontend.syntax.SYN_MAP {
+                if s.types.counts[container] < 2 {
+                    s.met_pending = true
+                    return -1
+                }
+                var before : int32 = s.reported
+                if not kqtc.frontend.sema.assignable(s, where, s.types.child(container, 0)) {
+                    if not s.met_pending and not s.failed_since(before) {
+                        s.error(s.tree.child(slice, kqtc.frontend.ast.Role.MIN), kqtc.frontend.sema.INVALID_KEY, "Invalid map key type")
+                    }
+                    return -1
+                }
+                s.assign_override = -1
+                element = s.types.child(container, 1)
+            }
+            if given < 0 and code == kqtc.frontend.syntax.SYN_ARRAY and s.types.sizes[container] > 0 and s.values.raws[where] == kqtc.frontend.types.RAW_INT
+                    and (s.values.ints[where] < 0 or s.values.ints[where] >= s.types.sizes[container]) {
+                // A constant index of an array of a fixed size: within its size.
+                s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "Index out of range")
+                return -1
+            }
+            if given >= 0 and code == kqtc.frontend.syntax.SYN_ARRAY and s.values.raws[where] == kqtc.frontend.types.RAW_INT and (s.values.ints[where] < 0 or s.values.ints[where] >= cast<int64>(s.values.counts[given])) {
+                // An array that cannot change has the values it is declared with, and no other.
+                s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "Index out of range")
+                return -1
+            }
+            cur = kqtc.frontend.sema.runtime_operand(s, element)
+            indexed = true
+            if given >= 0 {
+                // The element of an array of arrays of a module: an array named
+                // whole, as the array of a module is, and its values.
+                var held : int32 = -1
+                if code == kqtc.frontend.syntax.SYN_ARRAY and s.values.raws[where] == kqtc.frontend.types.RAW_INT and s.values.ints[where] >= 0 and s.values.ints[where] < cast<int64>(s.values.counts[given]) {
+                    held = s.values.child(given, cast<int32>(s.values.ints[where]))
+                }
+                given = -1
+                if kqtc.frontend.sema.true_code(s, element) == kqtc.frontend.syntax.SYN_ARRAY {
+                    s.module_array[cur] = at
+                    if held >= 0 and s.values.raws[held] == kqtc.frontend.types.RAW_ITEMS {
+                        given = held
+                    }
+                }
+            }
+            continue
+        }
+        if code == kqtc.frontend.syntax.SYN_LIST and s.values.raws[cur] == kqtc.frontend.types.RAW_ITEMS and s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) {
+            // A slice of a list read out of a tuple (`t[0][0:2]`): the list of the values
+            // between its bounds, as the slice of a module's array.
+            var part : int32 = kqtc.frontend.sema._slice_of_values(s, expr, at, slice, cur, s.values.types[cur], const_value)
+            if part < 0 {
+                return -1
+            }
+            cur = part
+            continue
+        }
+        if code == kqtc.frontend.syntax.SYN_LIST and s.values.raws[cur] == kqtc.frontend.types.RAW_ITEMS and not s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) {
+            // The value of a list read out of a tuple.
+            var position : array<int64> = []
+            if not kqtc.frontend.sema._bound(s, at, s.tree.child(slice, kqtc.frontend.ast.Role.MIN), const_value, position) {
+                return -1
+            }
+            if position[0] < 0 or position[0] >= cast<int64>(s.values.counts[cur]) {
+                s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "Index out of range")
+                return -1
+            }
+            var list_type : int32 = s.values.types[cur]
+            cur = kqtc.frontend.sema.value_operand(s, s.values.child(cur, cast<int32>(position[0])))
+            // A number read out of a list has the list's item type: the wider of its values'.
+            var item_type : int32 = s.types.child(list_type, 0)
+            var item_code : uint16 = kqtc.frontend.sema.true_code(s, item_type)
+            if kqtc.frontend.sema.is_numeric(item_code) and kqtc.frontend.sema.is_numeric(kqtc.frontend.sema.true_code(s, s.values.types[cur])) {
+                if kqtc.frontend.sema.is_float(item_code) and s.values.raws[cur] != kqtc.frontend.types.RAW_FLOAT {
+                    cur = kqtc.frontend.sema.float_operand(s, kqtc.frontend.syntax.SYN_FLOAT_OPERAND, item_type, kqtc.frontend.sema._as_float(s, cur))
+                } else {
+                    s.values.types[cur] = item_type
+                }
+            }
+            indexed = true
+            continue
+        }
+        if code != kqtc.frontend.syntax.SYN_STRING {
+            if code == kqtc.frontend.syntax.SYN_LIST or code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_MAP or code == kqtc.frontend.syntax.SYN_POINTER {
+                s.met_pending = true
+            } else {
+                s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "Invalid data access")
+            }
+            return -1
+        }
+        if s.values.raws[cur] != kqtc.frontend.types.RAW_TEXT or not kqtc.frontend.sema._constant_bounds(s, slice) {
+            // A string known at run time only, or a text indexed or sliced at
+            // a position known when the program runs: a character at an
+            // index, a string for a slice, known then.
+            if not kqtc.frontend.sema._positions(s, slice) {
+                return -1
+            }
+            if s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) {
+                cur = kqtc.frontend.sema.runtime_operand(s, kqtc.frontend.sema.primitive(s, kqtc.frontend.syntax.SYN_STRING))
+            } else {
+                cur = kqtc.frontend.sema.runtime_operand(s, kqtc.frontend.sema.primitive(s, kqtc.frontend.syntax.SYN_CHAR))
+                indexed = true
+            }
+            continue
+        }
+        var bytes : array<uint8> = s.values.texts[cur].encode_utf8()
+        var offsets : array<int32> = kqtc.frontend.sema._char_offsets(bytes)
+        var n : int32 = offsets.len() - 1
+        var low : int32 = s.tree.child(slice, kqtc.frontend.ast.Role.MIN)
+        var high : int32 = s.tree.child(slice, kqtc.frontend.ast.Role.MAX)
+        if not s.tree.flag(slice, kqtc.frontend.ast.Attr.RANGE) {
+            var index : array<int64> = []
+            if not kqtc.frontend.sema._bound(s, at, low, const_value, index) {
+                return -1
+            }
+            var i : int64 = index[0]
+            if i < 0 {
+                i = i + cast<int64>(n)
+            }
+            if i < 0 or i >= cast<int64>(n) {
+                s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "Index out of range")
+                return -1
+            }
+            var at_char : int32 = cast<int32>(i)
+            cur = kqtc.frontend.sema.text_operand(s, kqtc.frontend.syntax.SYN_CHAR_OPERAND, kqtc.frontend.sema.primitive(s, kqtc.frontend.syntax.SYN_CHAR), kqtc.frontend.sema._characters(bytes, offsets, at_char, at_char + 1))
+            indexed = true
+            continue
+        }
+        // A range: a bound of 0 counts as no bound.
+        var first : array<int64> = []
+        var last : array<int64> = []
+        if low >= 0 and not kqtc.frontend.sema._bound(s, expr, low, const_value, first) {
+            return -1
+        }
+        if high >= 0 and not kqtc.frontend.sema._bound(s, expr, high, const_value, last) {
+            return -1
+        }
+        var has_first : bool = first.len() > 0 and first[0] != 0
+        var has_last : bool = last.len() > 0 and last[0] != 0
+        if (has_first and first[0] < 0) or (has_last and last[0] < 0) or (has_first and has_last and first[0] > last[0]) {
+            s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "Invalid range")
+            return -1
+        }
+        var start : int32 = 0
+        var stop : int32 = n
+        if has_first {
+            start = kqtc.frontend.sema._clamped(first[0], n)
+        }
+        if has_last {
+            stop = kqtc.frontend.sema._clamped(last[0], n)
+        }
+        cur = kqtc.frontend.sema.text_operand(s, kqtc.frontend.syntax.SYN_STRING_OPERAND, kqtc.frontend.sema.primitive(s, kqtc.frontend.syntax.SYN_STRING), kqtc.frontend.sema._characters(bytes, offsets, start, stop))
+    }
+    if not indexed and decl >= 0 {
+        // A slice of a constant keeps the constant's type.
+        var declared : int32 = s.type_in(s.decl_type, decl)
+        if declared >= 0 and s.types.codes[declared] == kqtc.frontend.syntax.SYN_STRING {
+            s.values.types[cur] = declared
+        }
+    }
+    return cur
+}
+
+/#
+The constant bounds of the slice `slice` of an array of a fixed size
+(`container`): within its size, the first not after the last -- a bound of 0
+counts as none. An error at `at` otherwise.
+#/
+fn _fixed_range(var s : Sema, at : int32, slice : int32, container : int32) -> bool {
+    var size : int64 = s.types.sizes[container]
+    if size <= 0 {
+        return true
+    }
+    var bounds : array<int64> = []
+    var known : array<bool> = []
+    for var role in [kqtc.frontend.ast.Role.MIN, kqtc.frontend.ast.Role.MAX] {
+        var expr : int32 = s.tree.child(slice, role)
+        var v : int32 = -1
+        if expr >= 0 {
+            v = kqtc.frontend.sema.evaluate(s, expr, false)
+            if v < 0 {
+                return false
+            }
+        }
+        if v >= 0 and s.values.raws[v] == kqtc.frontend.types.RAW_INT and s.values.ints[v] != 0 {
+            bounds.append(s.values.ints[v])
+            known.append(true)
+        } else {
+            bounds.append(0)
+            known.append(false)
+        }
+    }
+    var limit : int64 = size
+    if (known[0] and (bounds[0] < 0 or bounds[0] > limit)) or (known[1] and (bounds[1] < 0 or bounds[1] > limit)) or (known[0] and known[1] and bounds[0] > bounds[1]) {
+        s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "Invalid range")
+        return false
+    }
+    return true
+}
+
+/#
+The positions the slice `slice` is written with -- its index, or the bounds of
+its range -- read where the value is known at run time only: each is an
+integer. False once an error is reported or one is not covered.
+#/
+fn _positions(var s : Sema, slice : int32) -> bool {
+    for var role in [kqtc.frontend.ast.Role.MIN, kqtc.frontend.ast.Role.MAX] {
+        var expr : int32 = s.tree.child(slice, role)
+        if expr < 0 {
+            continue
+        }
+        var v : int32 = kqtc.frontend.sema.evaluate(s, expr, false)
+        if v < 0 {
+            return false
+        }
+        if not kqtc.frontend.sema.is_int(kqtc.frontend.sema.true_code(s, s.values.types[v])) {
+            s.error(expr, kqtc.frontend.sema.INVALID_ACCESS, "An index must be an integer")
+            return false
+        }
+    }
+    return true
+}
+
+/# Diagnostic code of an invalid index or slice. #/
+export const INVALID_ACCESS : string = "KQC-E231"
+export const INVALID_KEY : string = "KQC-E232"
+
+/# The indices written in `slice` (`m[i]`, `m[i, j]`), in their order. #/
+export fn slice_indices(s : Sema, slice : int32) -> array<int32> {
+    var out : array<int32> = [s.tree.child(slice, kqtc.frontend.ast.Role.MIN)]
+    for var more in s.tree.children(slice, kqtc.frontend.ast.Role.ARGUMENTS) {
+        out.append(more)
+    }
+    return out
+}
+
+/# The value `obj[i, ...]` read by the `operator []` of its class: the indices checked as the arguments of a call, the
+   operator kept for the generator (`chosen_operator`, at the slice); a value of what it returns. #/
+fn _indexer_read(var s : Sema, at : int32, obj : int32, slice : int32) -> int32 {
+    var cls : int32 = kqtc.frontend.sema.class_of(s, s.values.types[obj])
+    var candidates : array<int32> = kqtc.frontend.sema.own_operators(s, cls, "[]")
+    if candidates.len() == 0 {
+        s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "'" + s.name_of(cls) + "' declares no operator `[]`: an object is read by an index through its class's indexer")
+        return -1
+    }
+    var given : array<int32> = kqtc.frontend.sema.indexer_values(s, slice)
+    if given.len() == 0 {
+        return -1
+    }
+    var decl : int32 = kqtc.frontend.sema.choose_indexer(s, candidates, given)
+    if decl < 0 {
+        s.error(at, kqtc.frontend.sema.INVALID_ACCESS, "no operator `[]` of '" + s.name_of(cls) + "' takes these indices ({given.len()} given)")
+        return -1
+    }
+    if not s.fn_return.contains(decl) or s.fn_return[decl] < 0 {
+        s.met_pending = true
+        return -1
+    }
+    s.chosen_operator[slice] = decl
+    return kqtc.frontend.sema.runtime_operand(s, s.fn_return[decl])
+}
+
+/# The values of the indices written in `slice`, evaluated; empty when one of them is not known. #/
+export fn indexer_values(var s : Sema, slice : int32) -> array<int32> {
+    var out : array<int32> = []
+    for var index in kqtc.frontend.sema.slice_indices(s, slice) {
+        var v : int32 = kqtc.frontend.sema.evaluate(s, index, false)
+        if v < 0 {
+            return []
+        }
+        out.append(v)
+    }
+    return out
+}

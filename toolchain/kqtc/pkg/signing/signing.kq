@@ -1,0 +1,158 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Signing built packages (`koloq` specification 9.7 rules 3 and 4): Ed25519 keys in PEM --
+the private key as PKCS#8, the public key as SubjectPublicKeyInfo (RFC 8410), the files
+OpenSSL reads and writes -- and `kqp.sig`, the signer's `PUBLIC KEY` and a `SIGNATURE`
+block of the 64 bytes signing `kqp.toml`. A key is written short where a file names one:
+`ed25519:<the 32 bytes of the public key, 64 hex>`.
+@since 1.0
+#/
+module kqtc.pkg.signing
+
+import root
+import stdext
+import fs
+import io.file
+import crypto.sign
+import encoding.codecs
+import encoding.pem
+import kqtc.pkg.errors
+
+/# The DER of an Ed25519 private key before its 32 bytes (PKCS#8, RFC 8410). #/
+const PKCS8_PREFIX : string = "302e020100300506032b657004220420"
+/# The DER of an Ed25519 public key before its 32 bytes (SubjectPublicKeyInfo, RFC 8410). #/
+const SPKI_PREFIX : string = "302a300506032b6570032100"
+/# The label of the signature block of `kqp.sig`. #/
+const SIGNATURE_LABEL : string = "SIGNATURE"
+/# The entry of an archive holding its signature (9.7 rule 3). #/
+export const NXP_SIG : string = "kqp.sig"
+
+/# `prefix` (hex) then `key`. #/
+fn _der(prefix : string, key : array<uint8, 0>) -> array<uint8, 0> {
+    var out : array<uint8, 0> = encoding.codecs.hex_decode(prefix)
+    out.extend(key)
+    return out
+}
+
+/# The 32 bytes after `prefix` in `der`, empty when `der` is not of that shape. #/
+fn _key_of(der : array<uint8, 0>, prefix : string) -> array<uint8, 0> {
+    var head : array<uint8, 0> = encoding.codecs.hex_decode(prefix)
+    var none : array<uint8, 0> = []
+    if der.len() != head.len() + 32 or der.slice(0, head.len()) != head {
+        return none
+    }
+    return der.slice(head.len(), der.len())
+}
+
+/# The short form of a public key: `ed25519:<64 hex>`. @param public_key Its 32 bytes. @returns The text. #/
+export fn short(public_key : array<uint8, 0>) -> string {
+    return "ed25519:" + encoding.codecs.hex_encode(public_key)
+}
+
+/# A short form is well formed: `ed25519:` and 64 lowercase hex digits. @param text The text. @returns `true` if so. #/
+export fn is_short(text : string) -> bool {
+    if not text.starts_with("ed25519:") or text.len() != 72 {
+        return false
+    }
+    var i : int32 = 8
+    while i < text.len() {
+        var c : int32 = cast<int32>(text.char_at(i))
+        if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/# A public key as a `PUBLIC KEY` PEM block. @param public_key Its 32 bytes. @returns The text. #/
+export fn public_pem(public_key : array<uint8, 0>) -> string {
+    return encoding.pem.encode("PUBLIC KEY", _der(SPKI_PREFIX, public_key))
+}
+
+/#
+Makes a key pair and writes its private key to `file` (PKCS#8 PEM), readable by its owner
+only; a file that exists is refused.
+@param file  The private key's file.
+@returns     The public key's 32 bytes.
+#/
+export fn new_key(file : string) -> array<uint8, 0> {
+    if fs.exists(file) {
+        kqtc.pkg.errors.orchestrator_error("key new: {file} exists: a key is never overwritten", "")
+    }
+    var pair : struct crypto.sign.KeyPair = crypto.sign.ed25519_keypair()
+    // The file is made unreadable to others before the key is in it.
+    io.file.write_file(file, "")
+    try {
+        fs.set_mode(file, 384)
+    } catch (e : fs.FsException) {
+        // Windows: the file's default rights.
+    }
+    io.file.write_file(file, encoding.pem.encode("PRIVATE KEY", _der(PKCS8_PREFIX, pair.private_key)))
+    return pair.public_key
+}
+
+/#
+The private key of `file`: an Ed25519 key in PKCS#8 PEM (as `key new` or OpenSSL's
+`genpkey -algorithm ed25519` writes it).
+@param file  The file.
+@returns     Its 32 bytes.
+#/
+export fn read_private(file : string) -> array<uint8, 0> {
+    if not fs.is_file(file) {
+        kqtc.pkg.errors.orchestrator_error("{file}: no such key", "")
+    }
+    var key : array<uint8, 0> = []
+    try {
+        key = _key_of(encoding.pem.decode_label(io.file.read_file(file), "PRIVATE KEY").der, PKCS8_PREFIX)
+    } catch (e : encoding.pem.PemException) {
+        key = []
+    }
+    if key.len() != 32 {
+        kqtc.pkg.errors.orchestrator_error("{file}: not an Ed25519 private key in PEM (PKCS#8, -----BEGIN PRIVATE KEY-----)", "")
+    }
+    return key
+}
+
+/# The public key of a private key. @param private_key Its 32 bytes. @returns The public key's. #/
+export fn public_of(private_key : array<uint8, 0>) -> array<uint8, 0> {
+    return crypto.sign.ed25519_public_key(private_key)
+}
+
+/#
+The text of `kqp.sig` for `message` (9.7 rule 3): the signer's `PUBLIC KEY`, then the
+`SIGNATURE` of `message`.
+@param private_key  The signer's private key.
+@param message      `kqp.toml`'s bytes.
+@returns            The text.
+#/
+export fn signature_text(private_key : array<uint8, 0>, message : array<uint8, 0>) -> string {
+    var signature : array<uint8, 0> = crypto.sign.ed25519_sign(private_key, message)
+    return public_pem(public_of(private_key)) + encoding.pem.encode(SIGNATURE_LABEL, signature)
+}
+
+/#
+Checks `kqp.sig` (`text`) against `message` (9.7 rule 4).
+@param what     What it signs, for the errors (`zlog 1.4.0`).
+@param text     The text of `kqp.sig`.
+@param message  `kqp.toml`'s bytes.
+@returns        The signer, its short form.
+#/
+export fn check(what : string, text : string, message : array<uint8, 0>) -> string {
+    var public_key : array<uint8, 0> = []
+    var signature : array<uint8, 0> = []
+    try {
+        public_key = _key_of(encoding.pem.decode_label(text, "PUBLIC KEY").der, SPKI_PREFIX)
+        signature = encoding.pem.decode_label(text, SIGNATURE_LABEL).der
+    } catch (e : encoding.pem.PemException) {
+        public_key = []
+    }
+    if public_key.len() != 32 or signature.len() != 64 {
+        kqtc.pkg.errors.source_error("{what}: {NXP_SIG} is not an Ed25519 PUBLIC KEY and SIGNATURE in PEM", "")
+    }
+    if not crypto.sign.ed25519_verify(public_key, message, signature) {
+        kqtc.pkg.errors.source_error("{what}: {NXP_SIG} does not verify: the archive was changed after it was signed", "")
+    }
+    return short(public_key)
+}

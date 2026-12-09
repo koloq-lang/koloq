@@ -1,0 +1,269 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `release` and `publish`.
+
+import io
+import io.file
+import os
+import fs
+import kqtc.argparse
+import kqtc.pkg.errors
+import kqtc.pkg.globals
+import kqtc.pkg.index
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.kqp
+import kqtc.pkg.release
+import kqtc.pkg.source
+import kqtc.pkg.util
+import os.signal
+
+// — release / publish —
+
+/#
+Ctrl-C while `release` writes and commits its files (spec 6.15): they are put back
+first, then as `Interrupt` does.
+#/
+actor class ReleaseInterrupt extends Actor {
+    var plan : kqtc.pkg.release.ReleasePlan
+    var snap : kqtc.pkg.release.Snapshot
+
+    fn init(plan : kqtc.pkg.release.ReleasePlan, snap : kqtc.pkg.release.Snapshot) {
+        self.plan = plan
+        self.snap = snap
+    }
+
+    virtual fn on_os_signal(sig : enum os.signal.Signal) {
+        kqtc.pkg.release.restore(plan, snap)
+        io.eprintln("koloq: interrupted")
+        os.exit(130)
+    }
+}
+
+fn cmd_release(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = project_root(args)
+    var project : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    var member_dir : string = selected_member(args, root, project)
+    var manifest : kqtc.pkg.manifest.Manifest = project
+    var package_dir : string = root
+    if member_dir.len() > 0 {
+        manifest = load_manifest(member_dir)
+        package_dir = member_dir
+    } else if project.is_virtual() {
+        cli_error("release: a virtual workspace has no version of its own — pass -p <member>")
+    }
+    if args.flag("publish") and not args.flag("push") {
+        cli_error("release --publish needs --push: an index entry must name a tag others can fetch")
+    }
+    if args.get("against").len() > 0 and not args.flag("publish") {
+        cli_error("release --against needs --publish: it names the version the contract is compared with")
+    }
+    if args.get("upload").len() > 0 and not (args.flag("pack") and args.flag("publish")) {
+        cli_error("release --upload needs --pack and --publish: it says where the .kqp goes")
+    }
+    if fs.is_file(lock_path(root)) {
+        var has : array<bool> = []
+        var lock : kqtc.pkg.lock.Lockfile = current_lock(root, false, has)
+        enforce_locked(args, root, kqtc.pkg.globals.lockfile(resolve_graph(args, root, project, has[0], lock)))
+    }
+    var plan : kqtc.pkg.release.ReleasePlan = kqtc.pkg.release.plan_release(manifest.name(), manifest.version(), args.get("version"), package_dir, lock_path(root))
+    io.println("Releasing {plan.name} {plan.current.to_string()} -> {plan.new_version.to_string()} (tag {plan.tag})")
+    // The contract against the version published before, before anything is written (spec 6.34 rule 4).
+    if args.flag("publish") and index_url(args).len() > 0 and declares_actor_interface(package_dir) {
+        check_contract_before_publish(args, index_url(args), plan.name, plan.new_version, package_dir, own_libraries(args, root, project, manifest.name()))
+    }
+    if args.flag("dry_run") {
+        io.println("  dry run: nothing written, nothing tagged")
+        return 0
+    }
+    // The generated sources checked (spec 6.15): the build reruns every `before` step.
+    var generated : array<string> = []
+    for var step in manifest.build_before() {
+        generated.extend(step.outputs())
+    }
+    if generated.len() > 0 {
+        args.put("_force_steps", "true")
+    }
+    if not args.flag("no_test") {
+        var saved_filter : string = args.get("filter")
+        if cmd_test(args) != 0 {
+            cli_error("release: tests failed — nothing was released")
+        }
+        args.put("filter", saved_filter)
+    } else if generated.len() > 0 and cmd_build(args) != 0 {
+        cli_error("release: the build failed — nothing was released")
+    }
+    if generated.len() > 0 {
+        args.put("_force_steps", "")
+        var changed : array<string> = kqtc.pkg.release.changed_generated(package_dir, generated)
+        if changed.len() > 0 {
+            cli_error("the build steps changed {changed.join(", ")}: commit the generated sources, then release")
+        }
+    }
+    var snap : kqtc.pkg.release.Snapshot = kqtc.pkg.release.snapshot(plan)
+    var guard : ReleaseInterrupt = spawn<ReleaseInterrupt>(clone plan, clone snap)
+    os.signal.notify(os.signal.Signal.SIGINT, guard)
+    var failed : bool = false
+    var failure : string = ""
+    var failure_path : string = ""
+    var failure_kind : string = ""
+    try {
+        var manifest_file : string = manifest_path(package_dir)
+        fs.write_text_atomic(manifest_file, kqtc.pkg.release.set_manifest_version(io.file.read_bytes(manifest_file).from_utf8(), plan.new_version))
+        var has : array<bool> = []
+        var lock : kqtc.pkg.lock.Lockfile = current_lock(root, false, has)
+        var graph : kqtc.pkg.resolve.ResolvedGraph = resolve_graph(args, root, load_manifest(root), has[0], lock)
+        judge_resolution(args, root, graph)
+        write_lockfile(args, root, kqtc.pkg.globals.lockfile(graph))
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        failed = true
+        failure = e.detail()
+        failure_path = e.path()
+        failure_kind = kind_of(e)
+    } catch (e : Exception) {
+        failed = true
+        failure = e.what()
+    }
+    if failed {
+        kqtc.pkg.release.restore(plan, snap)
+        catch_interrupts()
+        raise_again(failure_kind, failure, failure_path)
+    }
+    kqtc.pkg.release.commit(plan, snap)
+    catch_interrupts()
+    // The pack before anything leaves the machine (spec 6.15 step 10).
+    var packed : array<kqtc.pkg.kqp.Packed, 0> = []
+    if args.flag("pack") {
+        var saved_profile : string = args.get("profile")
+        args.put("profile", "release")
+        // The manifests as committed: the new version.
+        packed.append(pack_package(args, root, load_manifest(root), load_manifest(package_dir), package_dir, member_dir.len() > 0))
+        args.put("profile", saved_profile)
+    }
+    kqtc.pkg.release.tag(plan, args.flag("push"))
+    var commit : string = ""
+    if plan.new_version.compare(plan.current) != Ordering.EQUAL {
+        commit = " on commit \"release {plan.name} {plan.new_version.to_string()}\""
+    }
+    io.println("  tagged {plan.tag}{commit}")
+    if not args.flag("push") {
+        io.println("  not pushed: git -C {plan.repo_root} push origin HEAD {plan.tag}  (or re-run with --push)")
+        if packed.len() > 0 {
+            // Once the tag is pushed, the archive can be published (spec 6.15 step 12).
+            io.println("  publish it: koloq publish --kqp {packed[0].path}")
+        }
+        return 0
+    }
+    io.println("  pushed")
+    if args.flag("publish") {
+        var url : string = index_url(args)
+        if url.len() == 0 {
+            cli_error("release --publish: no index configured — pass --index or set KOLOQ_INDEX_URL")
+        }
+        var repo : string = args.get("repo")
+        if repo.len() == 0 {
+            repo = kqtc.pkg.release.origin_url(plan.repo_root)
+        }
+        _ = kqtc.pkg.index.publish_entry(store_of(args), url, plan.name, repo, plan.tag, true, plan.subdir, plan.subdir.len() > 0, "")
+        io.println("  published {plan.name} {plan.new_version.to_string()} to {url}")
+        if packed.len() > 0 {
+            // The tag is pushed: its GitHub release can be made (spec 6.15 step 12, 9.8).
+            args.put("push", "true")
+            _ = publish_nxp(args, plan.repo_root, url, packed[0].path, plan.tag, true)
+        }
+    } else if packed.len() > 0 {
+        io.println("  publish it: koloq publish --kqp {packed[0].path}")
+    }
+    return 0
+}
+
+fn cmd_publish(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = project_root(args)
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    var url : string = index_url(args)
+    if url.len() == 0 {
+        cli_error("no index configured — pass --index or set KOLOQ_INDEX_URL")
+    }
+    if args.flag("push") and args.flag("pull_request") {
+        cli_error("--push and --pull-request: push to the index, or open a pull request to it -- not both")
+    }
+    if args.get("kqp").len() > 0 and args.get("against").len() > 0 {
+        cli_error("--against and --kqp: a built package is added to a version published already, whose contract was compared then")
+    }
+    if args.get("kqp").len() > 0 {
+        return publish_nxp(args, root, url, kqtc.pkg.util.abspath(args.get("kqp")), args.get("tag"))
+    }
+    for var k in ["url", "upload"] {
+        if args.get(k).len() > 0 {
+            cli_error("--{k} is only valid with --kqp")
+        }
+    }
+    var missing : array<string, 0> = []
+    for var k in ["repo", "tag"] {
+        if args.get(k).len() == 0 {
+            missing.append("--" + k)
+        }
+    }
+    if missing.len() > 0 {
+        cli_error("publish needs {missing.join(" and ")} (or --kqp <file> for a built package)")
+    }
+    var out : string = ""
+    if args.get("out").len() > 0 {
+        out = kqtc.pkg.util.abspath(args.get("out"))
+    }
+    if not args.flag("push") and out.len() == 0 {
+        out = kqtc.pkg.util.join(kqtc.pkg.util.join(kqtc.pkg.util.join(root, ".koloq"), "publish"), manifest.name() + "-" + args.get("tag"))
+    }
+    var work : string = out
+    if args.flag("push") {
+        work = ""
+    }
+    // A package that imports a global library cannot be published: as a dependency it is
+    // built in the store, which does not see them (spec 6.16, 2.8 rule 5).
+    var tagged : kqtc.pkg.source.MaterializedSource = kqtc.pkg.source.git_source(manifest.name(), args.get("repo"), "tag", args.get("tag"), args.get("subdir"), args.has("subdir")).materialize(store_of(args), false, "")
+    if fs.is_file(manifest_path(tagged.path())) {
+        var published : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(manifest_path(tagged.path()))
+        var used : array<string> = kqtc.pkg.globals.package_globals(published, tagged.path(), [])
+        if used.len() > 0 {
+            cli_error("{published.name()} {published.version().to_string()} imports global libraries ({used.join(", ")}): a published package cannot -- make them packages and declare them")
+        }
+        // A dependency runs no build step (spec 6.16, 2.14 rule 6): what the `before`
+        // steps generate must be at the tag.
+        for var step in published.build_before() {
+            for var output in step.outputs() {
+                if not fs.exists(kqtc.pkg.util.join(tagged.path(), output)) {
+                    cli_error("{published.name()} {published.version().to_string()} generates {output} by a build step, not committed at {args.get("tag")}: a dependency runs no step -- commit it")
+                }
+            }
+        }
+    }
+    // The contract against the version published before (spec 6.34 rule 4).
+    if fs.is_file(manifest_path(tagged.path())) {
+        var at_tag : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(manifest_path(tagged.path()))
+        check_contract_before_publish(args, url, at_tag.name(), at_tag.version(), tagged.path(), [])
+    }
+    if args.flag("pull_request") {
+        work = kqtc.pkg.util.join(store_of(args).tmp_dir(), ".publish-pr-" + manifest.name() + "-" + args.get("tag").replace("/", "-"))
+        if fs.exists(work) {
+            fs.remove_dir(work, true)
+        }
+        fs.mkdir_all(store_of(args).tmp_dir())
+    }
+    var pub : kqtc.pkg.index.Published = kqtc.pkg.index.publish_entry(store_of(args), url, manifest.name(), args.get("repo"), args.get("tag"), args.flag("push"), args.get("subdir"), args.has("subdir"), work)
+    if args.flag("pull_request") {
+        var version_text : string = pub.entry().version().to_string()
+        var pr : string = kqtc.pkg.index.open_pull_request(pub.kept_clone(), url, "publish/{manifest.name()}-{version_text}", "publish {manifest.name()} {version_text}")
+        io.println("Opened {pr} (publish {manifest.name()} {version_text})")
+        return 0
+    }
+    if args.flag("push") {
+        io.println("Published {manifest.name()} {pub.entry().version().to_string()} to {url} (pushed)")
+    } else {
+        io.println("Prepared {manifest.name()} {pub.entry().version().to_string()} for {url} — not pushed.")
+        io.println("  Review the commit in {pub.kept_clone()}, then: git -C {pub.kept_clone()} push origin HEAD")
+        io.println("  (or re-run with --push)")
+    }
+    return 0
+}

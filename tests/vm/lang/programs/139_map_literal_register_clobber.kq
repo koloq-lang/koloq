@@ -1,0 +1,74 @@
+/*
+A `struct` (not `class`) with a `map<K,V>` field crashed the VM outright
+("Fatal error while running the program", no Python exception) as soon as
+it was CONSTRUCTED - not just assigned to. The equivalent with a `class`
+worked fine, which pointed at something specific to how a struct literal's
+LATER fields are compiled while an EARLIER field's own construction (or the
+struct's own base address) is still held live in a register.
+
+Root cause: MapOperand's compiled calls to the native map-support functions
+(__koloq_map_create for `{}`, __koloq_map_set for each `k: v` entry) never
+saved/restored the caller's live registers around the call - unlike EVERY
+other call site in the compiler (FunctionOperand, ConstructorOperand,
+ActorCallOperand, this same file's OWN _require_found/get_map_value
+helpers, ...), which all wrap their calls in
+RegisterAllocator.save_all()/restore_all(). Since physical VM registers are
+shared/global (not virtualized per function), a callee is free to reuse ANY
+register number for its own locals - and __koloq_map_create's very first
+instruction is `alloc R0, Map`. A struct literal (StructOperand.compile)
+holds its own freshly-allocated base address live in a register (R0, most
+of the time) for the ENTIRE duration of populating its fields, including
+while compiling a LATER field's own value expression - so a `m: {...}` (or
+`m: {k: v}`) field anywhere but the FIRST one silently clobbered the
+struct's own base address in R0 with the callee's OWN Map object address.
+The next field write then landed at [<wrong object>+offset], resolving
+against whatever type THAT object actually was (e.g. Map's own `capacity`
+field, itself an int32) instead of the struct's real field - producing
+either silent corruption or, as here, a genuine type-check crash.
+
+An array-typed field never triggered this (array literals are built with
+pure inline array_create/array_set instructions, no call involved), and a
+class field didn't either (a class's own base is not held in a
+register across a nested call the same way).
+
+Fixed by wrapping both __koloq_map_create call sites and the
+__koloq_map_set call with save_all()/restore_all(), matching every other
+call site in the compiler.
+*/
+
+program map_literal_register_clobber
+
+import stdext
+import io
+
+class Box {
+    var v : int32
+    fn init(v : int32) { self.v = v }
+}
+
+struct Inner {
+    x : int32,
+    y : int32
+}
+
+struct Outer {
+    name : string,
+    inner : struct Inner,
+    m : map<string, int32>,
+    b : Box
+}
+
+fn main() {
+    // The map field is neither first nor last: an earlier field (inner)
+    // and the struct's OWN base address must both survive compiling it.
+    var o : struct Outer = { name: "a", inner: { x: 1, y: 2 }, m: { "k": 42 }, b: Box(0) }
+    io.println("name={o.name}")
+    io.println("inner={o.inner.x},{o.inner.y}")
+    io.println("m={o.m.get_or(\"k\", -1)}")
+    io.println("b={o.b.v}")
+
+    // Terminal write of a NEW map literal to an already-constructed struct's
+    // field, with the struct's base address again live across the call.
+    o.m = { "k2": 100 }
+    io.println("m2={o.m.get_or(\"k2\", -1)}")
+}

@@ -1,0 +1,260 @@
+/*
+ * An API protected by OAuth 2.1 access tokens (net.oauth)
+ *
+ * The orders API of a shop accepts the access tokens its identity provider
+ * issues. Each route says the scope it needs; a TokenVerifier checks the
+ * request's Authorization header; a refusal is answered with the status and the
+ * WWW-Authenticate header of RFC 6750, which points the client at the API's
+ * metadata (RFC 9728), served at its well-known address.
+ *
+ * Run as it is, the demo calls its handlers itself with a set of requests, and
+ * the verifier is given the provider's key: no network, the same output every
+ * run. With `--serve <port>` it serves the same routes over HTTP; set
+ * OAUTH_ISSUER to your provider (Keycloak, Auth0, Entra ID…) and the verifier
+ * finds its keys from its metadata. With `--sign-in <issuer> <client id>` it
+ * plays the other side: a command-line client that signs its user in with a
+ * device code and prints the token it would keep.
+ */
+
+program net_oauth_demo
+
+import io
+import os
+import crypto.jwt
+import encoding.json
+import net.url
+import net.http
+import net.oauth
+
+const RESOURCE : string = "https://shop.example.com/api"
+const ISSUER : string = "https://id.example.com"
+// The demo's clock, fixed for a reproducible run.
+const NOW : int64 = 1800003600
+
+// The identity provider's signing key. Only its public half is the API's
+// business; the private half signs the demo's tokens.
+fn provider_key() -> crypto.jwt.Jwk {
+    return crypto.jwt.Jwk.parse("{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"id-2026\"," +
+        "\"d\":\"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A\"," +
+        "\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}}")
+}
+
+// The verifier. It keeps the provider's keys between requests, so the server
+// keeps one, in an actor: the handlers run concurrently, the actor checks one
+// token at a time.
+fn make_verifier() -> net.oauth.TokenVerifier {
+    var issuer : string = os.get_env_or("OAUTH_ISSUER", "")
+    var v : net.oauth.TokenVerifier = net.oauth.TokenVerifier(ISSUER, RESOURCE)
+    if issuer.len() > 0 {
+        v = net.oauth.TokenVerifier(issuer, RESOURCE)
+    } else {
+        var keys : crypto.jwt.JwkSet = crypto.jwt.JwkSet()
+        keys.add(crypto.jwt.Jwk.from_json(provider_key().to_json(false)))
+        v.set_keys(keys)
+        v.set_time(NOW)
+    }
+    return v
+}
+
+// What the gate found: who, with which scopes, or why not.
+class Outcome {
+    var granted : bool
+    var subject : string
+    var scopes : array<string>
+    var status : int32
+    var error : string
+    var message : string
+
+    fn init() {
+        self.granted = false
+        self.subject = ""
+        self.scopes = []
+        self.status = 0
+        self.error = ""
+        self.message = ""
+    }
+}
+
+actor class Gate extends root.Actor {
+    private var verifiers : array<net.oauth.TokenVerifier>
+
+    fn init() {
+        self.verifiers = [make_verifier()]
+    }
+
+    fn check(authorization : string) var -> Outcome {
+        var out : Outcome = Outcome()
+        try {
+            var grant : net.oauth.AccessGrant = self.verifiers[0].verify(authorization)
+            out.granted = true
+            out.subject = grant.subject()
+            out.scopes = grant.scopes()
+        } catch (e : net.oauth.OAuthException) {
+            out.status = e.status
+            out.error = e.error
+            out.message = e.message
+        }
+        return mov out
+    }
+}
+
+var gates : array<Gate> = []
+
+fn json(status : int32, doc : encoding.json.JsonValue) -> net.http.Response {
+    var resp : net.http.Response = net.http.Response(status)
+    resp.headers().set("Content-Type", "application/json")
+    resp.set_body(encoding.json.stringify(doc).bytes())
+    return resp
+}
+
+// GET /.well-known/oauth-protected-resource/api: where the tokens come from.
+fn metadata(req : net.http.Request) -> net.http.Response {
+    var resp : net.http.Response = net.http.Response(200)
+    resp.headers().set("Content-Type", "application/json")
+    var servers : array<string> = [ISSUER]
+    var scopes : array<string> = ["orders:read", "orders:write"]
+    var doc : string = net.oauth.protected_resource_metadata(RESOURCE, servers, scopes)
+    resp.set_body(doc.bytes())
+    return resp
+}
+
+// A protected route: who, if the token is valid and grants `scope`; else the
+// refusal as RFC 6750 asks, in `refusal`.
+fn guarded(req : net.http.Request, scope : string, var refusal : array<net.http.Response>) -> string {
+    var authorization : string = ""
+    if req.headers().has("Authorization") {
+        authorization = req.headers().get("Authorization")
+    }
+    var gate : Gate = gates[0]
+    var out : Outcome = await gate.check(authorization)
+    var e : net.oauth.OAuthException = net.oauth.OAuthException(out.error, out.status, out.message)
+    if out.granted and not out.scopes.contains(scope) {
+        e = net.oauth.OAuthException("insufficient_scope", 403, "a scope is missing")
+        e.scope = scope
+    } else if out.granted {
+        return out.subject
+    }
+    refusal.append(net.oauth.error_response(e, net.oauth.metadata_url(RESOURCE)))
+    return ""
+}
+
+fn list_orders(customer : string) -> net.http.Response {
+    var doc : encoding.json.JsonValue = encoding.json.json_object()
+    doc.set("customer", encoding.json.json_string(customer))
+    var orders : encoding.json.JsonValue = encoding.json.json_array()
+    orders.push(encoding.json.json_string("A-1001"))
+    orders.push(encoding.json.json_string("A-1002"))
+    doc.set("orders", orders)
+    return json(200, doc)
+}
+
+fn create_order(customer : string) -> net.http.Response {
+    var doc : encoding.json.JsonValue = encoding.json.json_object()
+    doc.set("created", encoding.json.json_string("A-1003"))
+    doc.set("by", encoding.json.json_string(customer))
+    return json(201, doc)
+}
+
+fn get_orders(req : net.http.Request) -> net.http.Response {
+    var refusal : array<net.http.Response> = []
+    var who : string = guarded(req, "orders:read", refusal)
+    if refusal.len() > 0 {
+        return refusal[0]
+    }
+    return list_orders(who)
+}
+
+fn post_orders(req : net.http.Request) -> net.http.Response {
+    var refusal : array<net.http.Response> = []
+    var who : string = guarded(req, "orders:write", refusal)
+    if refusal.len() > 0 {
+        return refusal[0]
+    }
+    return create_order(who)
+}
+
+// ---------------------------------------------------------------------------
+// The demo's requests
+// ---------------------------------------------------------------------------
+
+fn token(sub : string, scope : string, audience : string, exp : int64) -> string {
+    var c : encoding.json.JsonValue = encoding.json.json_object()
+    c.set("iss", encoding.json.json_string(ISSUER))
+    c.set("sub", encoding.json.json_string(sub))
+    c.set("aud", encoding.json.json_string(audience))
+    c.set("client_id", encoding.json.json_string("shop-web"))
+    c.set("exp", encoding.json.json_int(exp))
+    c.set("scope", encoding.json.json_string(scope))
+    return crypto.jwt.encode(c, provider_key(), crypto.jwt.JwsAlgorithm.EdDSA)
+}
+
+fn request(method : enum net.http.Method, path : string, authorization : string) -> net.http.Request {
+    var req : net.http.Request = net.http.Request(method, net.url.parse("https://shop.example.com" + path))
+    if authorization.len() > 0 {
+        req.headers().set("Authorization", authorization)
+    }
+    return req
+}
+
+fn show(what : string, resp : net.http.Response) {
+    io.println(what)
+    io.println("  -> " + resp.status().to_string() + " " + resp.text())
+    if resp.headers().has("WWW-Authenticate") {
+        io.println("     WWW-Authenticate: " + resp.headers().get("WWW-Authenticate"))
+    }
+}
+
+fn simulate() {
+    var reader : string = token("alice", "orders:read", RESOURCE, NOW + 900)
+    var writer : string = token("bob", "orders:read orders:write", RESOURCE, NOW + 900)
+    show("GET  /api/orders, no token", get_orders(request(net.http.Method.GET, "/api/orders", "")))
+    show("GET  /.well-known/oauth-protected-resource/api", metadata(request(net.http.Method.GET, "/.well-known/oauth-protected-resource/api", "")))
+    show("GET  /api/orders, alice (orders:read)", get_orders(request(net.http.Method.GET, "/api/orders", "Bearer " + reader)))
+    show("POST /api/orders, alice (orders:read)", post_orders(request(net.http.Method.POST, "/api/orders", "Bearer " + reader)))
+    show("POST /api/orders, bob (orders:read orders:write)", post_orders(request(net.http.Method.POST, "/api/orders", "Bearer " + writer)))
+    show("GET  /api/orders, a token for another API", get_orders(request(net.http.Method.GET, "/api/orders", "Bearer " + token("alice", "orders:read", "https://blog.example.com", NOW + 900))))
+    show("GET  /api/orders, an expired token", get_orders(request(net.http.Method.GET, "/api/orders", "Bearer " + token("alice", "orders:read", RESOURCE, NOW - 600))))
+    show("GET  /api/orders, Basic credentials", get_orders(request(net.http.Method.GET, "/api/orders", "Basic YWxpY2U6c2VjcmV0")))
+}
+
+// ---------------------------------------------------------------------------
+// The client side: signing in to a real provider
+// ---------------------------------------------------------------------------
+
+fn show_code(code : net.oauth.DeviceCode) {
+    io.println("To sign in, open " + code.verification_uri + " and type the code " + code.user_code)
+}
+
+// `--sign-in <issuer> <client id>`: the device flow, as a command-line tool would
+// sign its user in, then the token kept as JSON (the application's to store).
+fn sign_in(issuer : string, client_id : string) {
+    var meta : net.oauth.ServerMetadata = net.oauth.ServerMetadata.discover(issuer)
+    var client : net.oauth.Client = net.oauth.Client(meta, client_id, "")
+    var scopes : array<string> = ["openid", "orders:read"]
+    var token : net.oauth.Token = client.authorize_device(scopes, RESOURCE, show_code)
+    io.println("signed in; the token to keep: " + token.to_json())
+}
+
+fn main() {
+    gates = [spawn<Gate>()]
+    var args : array<string> = os.args()
+    if args.len() >= 3 and args[args.len() - 3] == "--sign-in" {
+        try {
+            sign_in(args[args.len() - 2], args[args.len() - 1])
+        } catch (e : net.oauth.OAuthException) {
+            io.println("sign-in failed: " + e.message)
+        }
+        return
+    }
+    if args.len() >= 2 and args[args.len() - 2] == "--serve" {
+        var srv : net.http.Server = net.http.Server()
+        srv.route(net.http.Method.GET, "/.well-known/oauth-protected-resource/api", metadata)
+        srv.route(net.http.Method.GET, "/api/orders", get_orders)
+        srv.route(net.http.Method.POST, "/api/orders", post_orders)
+        var port : uint16 = srv.bind("127.0.0.1:" + args[args.len() - 1])
+        io.println("orders API on http://127.0.0.1:{port}/api/orders")
+        srv.serve()
+        return
+    }
+    simulate()
+}

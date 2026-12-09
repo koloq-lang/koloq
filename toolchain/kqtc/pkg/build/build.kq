@@ -1,0 +1,1344 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The build: the graph resolved and locked, every
+dependency built into the store unless a fresh artifact is there, the root (or each
+member of a workspace) built into `target/<profile>/`, and that directory made
+self-sufficient -- the dependencies' `.kqd`, the packages' `resources/` and
+`runtime/`, and `artifacts.toml` saying what it holds.
+
+A package with `language = "nx"` goes through `kqc` (`compile_mode`: `subprocess`, the
+`kqc` the toolchain check found, as a process; `in-process`,
+`kqtc.driver` in this process -- the same options, the lines kqc would print kept); `language = "nxa"` through `kqa` then `kql`, as processes. A package
+built into `target/` is recompiled only when one of its inputs changed (its fingerprint).
+@since 1.0
+#/
+module kqtc.pkg.build
+
+import fs
+import kqtc.names
+import io
+import os
+import time
+import encoding.json
+import semver
+import runtime
+import kqtc.pkg.environment
+import kqtc.pkg.extschema
+import kqtc.pkg.globals
+import kqtc.pkg.errors
+import kqtc.pkg.config
+import kqtc.pkg.graph
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.native
+import kqtc.pkg.policy
+import kqtc.pkg.project
+import kqtc.pkg.resolve
+import kqtc.pkg.store
+import kqtc.pkg.toolchain
+import kqtc.pkg.util
+import kqtc.pkg.workspace
+import kqtc.diag.diagnostic
+
+/# The file in the target directory that lists what a build wrote. #/
+export const ARTIFACTS_FILE : string = "artifacts.toml"
+/# In a build entry seeded from a built package of the index: its checksum (spec 9.5 rule 2). #/
+const NXP_MARK : string = ".from-kqp"
+/# The `schema_version` written in `artifacts.toml`. #/
+export const ARTIFACTS_SCHEMA : int64 = 1
+/# The target sub-directory the packages' resources are copied to, one directory per package. #/
+export const RESOURCES_DIR : string = "resources"
+/# The directory of a package's runtime descriptors (flat), and its copy in the target directory. #/
+export const RUNTIME_DIR : string = "runtime"
+/# The runtime descriptor that configures a program; only an executable's package may hold it. #/
+export const RUNTIME_CONFIG_FILE : string = "runtime.toml"
+
+// — Results —
+
+/# A built (or reused) artifact. @since 1.0 #/
+export class BuiltArtifact {
+    /# The package. #/
+    var name : string
+    /# Its version. #/
+    var version : semver.Version
+    /# `nxe`, `nxl` or `nxd`. #/
+    var kind : string
+    /# The file. #/
+    var path : string
+
+    /# An artifact. @param name The package. @param version Its version. @param kind Its kind. @param path The file. #/
+    fn init(name : string, version : semver.Version, kind : string, path : string) var {
+        self.name = name
+        self.version = version
+        self.kind = kind
+        self.path = path
+    }
+}
+
+/# The artifacts of one package. @since 1.0 #/
+export class ArtifactGroup {
+    /# The package. #/
+    var name : string
+    /# Its artifacts, in the order built. #/
+    var artifacts : array<BuiltArtifact>
+
+    /# A group. @param name The package. @param artifacts Its artifacts. #/
+    fn init(name : string, artifacts : array<BuiltArtifact>) var {
+        self.name = name
+        self.artifacts = artifacts
+    }
+}
+
+/# The options of a build. @since 1.0 #/
+export class Options {
+    /# The store. #/
+    var store : kqtc.pkg.store.Store
+    /# The profile, `debug` by default. #/
+    var profile_name : string
+    /# The root's features. #/
+    var features : array<string>
+    /# No network. #/
+    var offline : bool
+    /# `kqc --no_implicit_libs` for every nx build. #/
+    var no_implicit_libs : bool
+    /# Compile the root's test dependencies too (`koloq test`); they are always resolved and locked (spec 4.3.3). #/
+    var include_tests : bool
+    /# Fail rather than change `koloq.lock`. #/
+    var locked : bool
+    /# The index of registry dependencies, "" for none. #/
+    var index_url : string
+    /# The project's `[indexes]` (spec 2.16), names and URLs. #/
+    var index_names : array<string>
+    var index_urls : array<string>
+    /# The machine's configuration (spec 7.4): whom each index must be signed by. #/
+    var config : kqtc.pkg.config.Config
+    /# The target directory, "" for `[build].target-dir` or `target` under the root. #/
+    var target_root : string
+    /# `in-process` (`kqtc.driver`) or `subprocess` (the `kqc` on PATH). #/
+    var compile_mode : string
+    /# Show the compiler's full output. #/
+    var verbose : bool
+    /# A workspace: build only these members and what they need (`-p`). #/
+    var only : array<string>
+    /# `only` is given. #/
+    var has_only : bool
+    /# A workspace: the member whose test dependencies join the graph (`test -p`), "" for none. #/
+    var tested_member : string
+    /# A workspace: the member the features are of (`-p`), "" for the root. #/
+    var feature_member : string
+    /# Every `before` step runs, whatever its record (`release`, spec 6.15). #/
+    var force_steps : bool
+    /# A tool built in the store (spec 6.11 *Tools*): no global library, `Compiling … (tool)`. #/
+    var in_store : bool
+    /# The part of the next package's fingerprint its steps' tools give (`_steps_part`), "" for none. #/
+    /# `--from-source`: never a built package of the index (spec 6.10). #/
+    var from_source : bool
+    var steps_part : string
+    /# No build step runs, as a dependency's build (spec 6.26 rule 4, 6.31 rule 4). #/
+    var no_steps : bool
+    /# When the build must be over, `time.now().epoch_nanos`; 0 for no limit (6.31 rule 4). #/
+    var deadline_ns : int64
+    /# The limit it comes from, in seconds, for the message. #/
+    var timeout_seconds : int64
+    /# The compiler's heap (`KOLOQ_KQC_HEAP_SIZE`) in subprocess mode, "" for its default. #/
+    var compiler_heap : string
+    /# The policies the build applies (spec 2.17): gathered by `build`, or given (`policies_given`). #/
+    var policies : array<kqtc.pkg.policy.Policy>
+    /# `policies` is given (`verify-build`: those `kqp.toml` records), not gathered. #/
+    var policies_given : bool
+    /# The configuration schemas the build applied (spec 2.19), `<name> sha256:<hex>` each, sorted. #/
+    var extension_schemas : array<string>
+    /# The configuration schemas the standard library ships, read once by the build (`shipped_read`). #/
+    var shipped_schemas : array<kqtc.pkg.extschema.Schema>
+    /# `shipped_schemas` is read: the checks after the first one take it instead of reading the files again. #/
+    var shipped_read : bool
+    /# Checks of the resolved graph, run before anything is compiled: a refusal that needs only the graph comes at once. #/
+    var graph_checks : array<fn(kqtc.pkg.resolve.ResolvedGraph)>
+
+    /# The defaults. #/
+    fn init() var {
+        self.from_source = false
+        self.store = kqtc.pkg.store.Store("", "")
+        self.profile_name = "debug"
+        self.features = []
+        self.offline = false
+        self.no_implicit_libs = false
+        self.include_tests = false
+        self.locked = false
+        self.index_url = ""
+        self.index_names = []
+        self.index_urls = []
+        self.config = kqtc.pkg.config.Config("")
+        self.target_root = ""
+        self.compile_mode = "subprocess"
+        self.verbose = false
+        self.only = []
+        self.has_only = false
+        self.tested_member = ""
+        self.feature_member = ""
+        self.force_steps = false
+        self.in_store = false
+        self.steps_part = ""
+        self.no_steps = false
+        self.deadline_ns = 0
+        self.timeout_seconds = 0
+        self.compiler_heap = ""
+        self.policies = []
+        self.policies_given = false
+        self.extension_schemas = []
+        self.shipped_schemas = []
+        self.shipped_read = false
+        self.graph_checks = []
+    }
+}
+
+/# What a build did. @since 1.0 #/
+export class BuildResult {
+    /# The graph. #/
+    var graph : kqtc.pkg.resolve.ResolvedGraph
+    /# The toolchain. #/
+    var toolchain : kqtc.pkg.toolchain.ToolchainIdentity
+    /# The lock written. #/
+    var lockfile : kqtc.pkg.lock.Lockfile
+    /# The dependencies' artifacts (external ones, for a workspace), in build order. #/
+    var dependencies : array<ArtifactGroup>
+    /# The root's artifacts, or each member's (a workspace). #/
+    var roots : array<ArtifactGroup>
+    /# The workspace's members (empty for a single package). #/
+    var members : array<kqtc.pkg.workspace.WorkspaceMember>
+    /# The environment. #/
+    var environment : kqtc.pkg.environment.ProjectEnvironment
+    /# `target/<profile>/`: what was built, ready to run. #/
+    var target_dir : string
+
+    fn init(graph : kqtc.pkg.resolve.ResolvedGraph, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, lockfile : kqtc.pkg.lock.Lockfile, environment : kqtc.pkg.environment.ProjectEnvironment, target_dir : string) var {
+        self.graph = graph
+        self.toolchain = toolchain
+        self.lockfile = lockfile
+        self.dependencies = []
+        self.roots = []
+        self.members = []
+        self.environment = environment
+        self.target_dir = target_dir
+    }
+
+    /# The artifacts of a root or member. @param name Its name. @returns Them, empty if none. #/
+    fn artifacts_of(name : string) -> array<BuiltArtifact> {
+        for var g in self.roots {
+            if g.name == name {
+                return g.artifacts
+            }
+        }
+        return []
+    }
+}
+
+// `--message-format json` (spec 6.10): progress and diagnostics as events.
+var _json_messages : bool = false
+
+// While a dependency is built: the compiler's warnings are its author's, shown with `-v` only.
+var _dependency_build : bool = false
+
+// The warnings already shown, by their first line: each once, whatever builds give it again.
+var _warned : map<string, bool> = {}
+
+/# `--message-format`: `json` turns progress and diagnostics into events (spec 6.10). @param format `human` or `json`. #/
+export fn set_message_format(format : string) {
+    _json_messages = format == "json"
+}
+
+/# Whether the build reports as JSON events. @returns It. #/
+export fn json_messages() -> bool {
+    return _json_messages
+}
+
+/# One `--message-format json` event: a compact JSON object on a line of stderr. @param event The event. #/
+export fn emit_event(event : encoding.json.JsonValue) {
+    io.eprintln(encoding.json.stringify(event))
+}
+
+/#
+A `diagnostic` event.
+@param file      The file, "" when none.
+@param line      The line (1-based), 0 when unknown.
+@param column    The column (1-based), 0 when unknown.
+@param severity  `error`, `warning` or `info`.
+@param code      `KQC-E240`, or "".
+@param message   The message.
+@returns         The event.
+#/
+export fn diagnostic_event(file : string, line : int32, column : int32, severity : string, code : string, message : string) -> encoding.json.JsonValue {
+    var e : encoding.json.JsonValue = encoding.json.json_object()
+    e.set("reason", encoding.json.json_string("diagnostic"))
+    e.set("file", encoding.json.json_string(file))
+    e.set("line", encoding.json.json_int(cast<int64>(line)))
+    e.set("column", encoding.json.json_int(cast<int64>(column)))
+    // Where the span ends (spec 6.10): its start when its length is unknown.
+    e.set("end_line", encoding.json.json_int(cast<int64>(line)))
+    e.set("end_column", encoding.json.json_int(cast<int64>(column)))
+    e.set("severity", encoding.json.json_string(severity))
+    e.set("code", encoding.json.json_string(code))
+    e.set("message", encoding.json.json_string(message))
+    e.set("notes", encoding.json.json_array())
+    e.set("suggestion", encoding.json.json_string(""))
+    return e
+}
+
+/# The event's severity of a diagnostic's: `error`, `warning`, else `info` (spec 6.10). #/
+fn _severity_of(s : enum kqtc.diag.diagnostic.Severity) -> string {
+    if s == kqtc.diag.diagnostic.Severity.ERROR {
+        return "error"
+    }
+    if s == kqtc.diag.diagnostic.Severity.WARNING {
+        return "warning"
+    }
+    return "info"
+}
+
+/#
+The `diagnostic` event of a diagnostic of kqc in this process (spec 6.10):
+the span's end, its notes and its suggestion with it.
+#/
+fn _event_of(d : kqtc.diag.diagnostic.Diagnostic) -> encoding.json.JsonValue {
+    var e : encoding.json.JsonValue = diagnostic_event(d.span.file, d.span.line, d.span.column, _severity_of(d.severity), d.code, d.message)
+    if d.span.length > 0 {
+        e.set("end_column", encoding.json.json_int(cast<int64>(d.span.column + d.span.length)))
+    }
+    var notes : encoding.json.JsonValue = encoding.json.json_array()
+    for var n in d.notes {
+        var nj : encoding.json.JsonValue = encoding.json.json_object()
+        nj.set("file", encoding.json.json_string(n.span.file))
+        nj.set("line", encoding.json.json_int(cast<int64>(n.span.line)))
+        nj.set("column", encoding.json.json_int(cast<int64>(n.span.column)))
+        nj.set("message", encoding.json.json_string(n.message))
+        notes.push(nj)
+    }
+    e.set("notes", notes)
+    e.set("suggestion", encoding.json.json_string(d.suggestion))
+    return e
+}
+
+/#
+The `diagnostic` event of a line of `kqc --diagnostics=json` (spec 6.10, kqc 6.4 rule 4),
+none when the line is not one of its objects.
+#/
+fn _event_of_json(line : string) -> array<encoding.json.JsonValue> {
+    var out : array<encoding.json.JsonValue> = []
+    var o : encoding.json.JsonValue = encoding.json.json_null()
+    try {
+        o = encoding.json.parse(line)
+    } catch (e : Exception) {
+        return out
+    }
+    if not o.is_object() or not o.has("message") or not o.has("severity") {
+        return out
+    }
+    var severity : string = o["severity"].as_string()
+    if severity == "note" {
+        severity = "info"
+    }
+    var e : encoding.json.JsonValue = diagnostic_event(o["file"].as_string(), cast<int32>(o["line"].as_int()), cast<int32>(o["column"].as_int()), severity, o["code"].as_string(), o["message"].as_string())
+    if o["end_line"].as_int() > 0 {
+        e.set("end_line", encoding.json.json_int(o["end_line"].as_int()))
+        e.set("end_column", encoding.json.json_int(o["end_column"].as_int()))
+    }
+    var notes : encoding.json.JsonValue = encoding.json.json_array()
+    if o.has("notes") {
+        var i : int32 = 0
+        while i < o["notes"].len() {
+            var n : encoding.json.JsonValue = o["notes"][i]
+            var nj : encoding.json.JsonValue = encoding.json.json_object()
+            nj.set("file", encoding.json.json_string(n["file"].as_string()))
+            nj.set("line", encoding.json.json_int(n["line"].as_int()))
+            nj.set("column", encoding.json.json_int(n["column"].as_int()))
+            nj.set("message", encoding.json.json_string(n["message"].as_string()))
+            notes.push(nj)
+            i = i + 1
+        }
+    }
+    e.set("notes", notes)
+    if o.has("suggestion") {
+        e.set("suggestion", encoding.json.json_string(o["suggestion"].as_string()))
+    }
+    out.append(e)
+    return out
+}
+
+/# The text line kqc would have written for its JSON object `e` (an event), for the messages of a failure. #/
+fn _text_of_event(e : encoding.json.JsonValue) -> string {
+    var head : string = ""
+    if e["file"].as_string().len() > 0 {
+        head = "{e["file"].as_string()}:{e["line"].as_int()}:{e["column"].as_int()}: "
+    }
+    var code : string = ""
+    if e["code"].as_string().len() > 0 {
+        code = "[" + e["code"].as_string() + "]"
+    }
+    var severity : string = e["severity"].as_string()
+    if severity == "info" {
+        severity = "note"
+    }
+    return head + severity + code + ": " + e["message"].as_string()
+}
+
+// The index of the last ':' of `s`, -1 when none.
+fn _last_colon(s : string) -> int32 {
+    var i : int32 = s.len() - 1
+    while i >= 0 {
+        if s[i] == ':' {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+// A string of digits only (and at least one).
+fn _all_digits(s : string) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    var i : int32 = 0
+    while i < s.len() {
+        if s[i] < '0' or s[i] > '9' {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/#
+The diagnostics in kqc's text, `file:line:column: severity[CODE]: message`.
+@param output  kqc's output.
+@returns       Their `diagnostic` events.
+#/
+export fn nxc_diagnostics(output : string) -> array<encoding.json.JsonValue> {
+    var events : array<encoding.json.JsonValue> = []
+    for var raw in output.split("\n") {
+        var line : string = raw.trim()
+        for var severity in ["error", "warning", "info", "note"] {
+            var at : int32 = line.find(": " + severity)
+            if at < 0 {
+                continue
+            }
+            var rest : string = line.substring(at + 2 + severity.len(), line.len())
+            var code : string = ""
+            if rest.starts_with("[") and rest.find("]") > 0 {
+                code = rest.substring(1, rest.find("]"))
+                rest = rest.substring(rest.find("]") + 1, rest.len())
+            }
+            if not rest.starts_with(": ") {
+                continue
+            }
+            // `file:line:column` before it.
+            var head : string = line.substring(0, at)
+            var c : int32 = _last_colon(head)
+            if c <= 0 {
+                continue
+            }
+            var l : int32 = _last_colon(head.substring(0, c))
+            if l <= 0 or not _all_digits(head.substring(l + 1, c)) or not _all_digits(head.substring(c + 1, head.len())) {
+                continue
+            }
+            var shown : string = severity
+            if severity == "note" {
+                shown = "info"
+            }
+            events.append(diagnostic_event(head.substring(0, l), head.substring(l + 1, c).parse_int32(), head.substring(c + 1, head.len()).parse_int32(), shown, code, rest.substring(2, rest.len()).trim()))
+            break
+        }
+    }
+    return events
+}
+
+fn _log(message : string) {
+    if _json_messages {
+        var words : array<string> = []
+        for var w in message.trim().split(" ") {
+            if w.len() > 0 {
+                words.append(w)
+            }
+        }
+        if (words.len() == 3 or (words.len() == 4 and words[3] == "(tool)")) and words[0] == "Compiling" {
+            var e : encoding.json.JsonValue = encoding.json.json_object()
+            e.set("reason", encoding.json.json_string("compiling"))
+            e.set("package", encoding.json.json_string(words[1]))
+            e.set("version", encoding.json.json_string(words[2]))
+            emit_event(e)
+        } else {
+            var severity : string = "info"
+            var text : string = message
+            if message.starts_with("warning: ") {
+                severity = "warning"
+                text = message.substring(9, message.len())
+            } else if message.starts_with("note: ") {
+                text = message.substring(6, message.len())
+            }
+            emit_event(diagnostic_event("", 0, 0, severity, "", text))
+        }
+        return
+    }
+    io.eprintln(message)
+}
+
+// — Entry points —
+
+fn _target_root(manifest : kqtc.pkg.manifest.Manifest, root_dir : string, target_root : string) -> string {
+    if target_root.len() > 0 {
+        return target_root
+    }
+    var dir : string = manifest.target_dir()
+    if not manifest.has_target_dir() or dir.len() == 0 {
+        dir = "target"
+    }
+    return kqtc.pkg.util.join(root_dir, dir)
+}
+
+/# The toolchain on PATH, checked against `[toolchain].required`. #/
+fn _check_toolchain(manifest : kqtc.pkg.manifest.Manifest) -> kqtc.pkg.toolchain.ToolchainIdentity {
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = kqtc.pkg.toolchain.detect()
+    kqtc.pkg.toolchain.verify(identity, manifest, "")
+    // The standard library, marked `std` at this toolchain's version (spec 2.8 rule 2).
+    var problem : string = kqtc.pkg.globals.std_mark_problem(_std_version(identity))
+    if problem.len() > 0 {
+        kqtc.pkg.errors.orchestrator_error(problem, "")
+    }
+    return identity
+}
+
+/# The toolchain's version without its build metadata: the standard library's identity carries it. #/
+fn _std_version(toolchain : kqtc.pkg.toolchain.ToolchainIdentity) -> string {
+    return kqtc.pkg.globals.without_build(toolchain.version().to_string())
+}
+
+/# The `warning: ...` lines of a check, logged. #/
+fn _log_warnings(check : kqtc.pkg.globals.BuildCheck) {
+    for var w in check.warnings {
+        _log(w)
+    }
+}
+
+fn _existing_lock(lock_path : string, var found : array<bool>) -> kqtc.pkg.lock.Lockfile {
+    found.append(fs.is_file(lock_path))
+    if found[0] {
+        return kqtc.pkg.lock.Lockfile.load(lock_path)
+    }
+    return kqtc.pkg.lock.Lockfile(kqtc.pkg.lock.CURRENT_SCHEMA, [])
+}
+
+/#
+The policies of the build (spec 2.17, 4.2): gathered for each package built from the project
+(`members`, the root alone outside a workspace), their union recorded in the lock; a lock
+whose policies differ is refused, as a stale lock is. A tool built in the store applies none:
+it is not part of the program. `KOLOQ_POLICY` is not passed on (the lock could not name it).
+@param members     The packages of the project.
+@param dirs        Their directories.
+@param ws          The workspace root's manifest (the root's own outside a workspace).
+@param ws_dir      The workspace root's directory, "" outside a workspace.
+@param existing    The lock on disk.
+@param had_lock    There is one.
+@param graph       The resolved graph: its binaries without sources are refused under rules on the code.
+@param lockfile    The lock to write: its policies are set.
+@param options     The options: `policies` is set.
+#/
+fn _apply_policies(members : array<kqtc.pkg.manifest.Manifest>, dirs : array<string>, ws : kqtc.pkg.manifest.Manifest, ws_dir : string, existing : kqtc.pkg.lock.Lockfile, had_lock : bool, graph : kqtc.pkg.resolve.ResolvedGraph, var lockfile : kqtc.pkg.lock.Lockfile, var options : Options) {
+    var warning : string = kqtc.pkg.policy.ignored_env_warning()
+    if warning.len() > 0 {
+        _log(warning)
+        os.set_env("KOLOQ_POLICY", "")
+    }
+    if options.in_store {
+        return
+    }
+    if not options.policies_given {
+        options.policies = kqtc.pkg.policy.gather_project(members, dirs, ws, ws_dir, options.config)
+        if had_lock {
+            var diff : string = kqtc.pkg.policy.difference(existing.policies(), options.policies, "changed since koloq.lock", "locked", "now")
+            if diff.len() > 0 {
+                kqtc.pkg.errors.orchestrator_error("{diff}: run koloq lock", "")
+            }
+        }
+    }
+    lockfile.set_policies(options.policies)
+}
+
+/#
+The packages of a resolution as `[packages]` judges them (spec 2.18): each with its version,
+its license, where it comes from, the key of the built package taken for it, whether it is
+yanked, and what it depends on. The project's own packages are `root`.
+@param graph   The resolution.
+@param roots   The project's packages: the root, a workspace's members.
+@returns       The facts.
+#/
+export fn package_facts(graph : kqtc.pkg.resolve.ResolvedGraph, roots : array<string>) -> array<kqtc.pkg.policy.PackageFacts> {
+    var out : array<kqtc.pkg.policy.PackageFacts> = []
+    for var p in graph.packages() {
+        var kind : string = p.source().kind()
+        if roots.contains(p.name()) {
+            kind = "root"
+        } else if p.index_name.len() > 0 {
+            kind = "index"
+        }
+        var f : kqtc.pkg.policy.PackageFacts = kqtc.pkg.policy.PackageFacts(p.name(), p.version().to_string(), kind)
+        if p.manifest().has_license() {
+            f.license = p.manifest().license()
+        }
+        f.index = p.index_name
+        f.url = p.source().url()
+        if p.source().kind() == "path" {
+            f.dir = kqtc.pkg.util.abspath(p.materialized().path())
+        }
+        f.signer = p.signer
+        f.yanked = p.yanked
+        f.deps = graph.edges(p.name())
+        out.append(f)
+    }
+    return out
+}
+
+/#
+Judges a resolution by the `[packages]` of the policies that apply at each resolution
+(`when = "lock"`, spec 2.18): the warnings said, a refusal stops it before the lock is written.
+@param graph    The resolution.
+@param roots    The project's packages.
+@param ws_dir   The project's directory (a workspace's root).
+@param options  The options: their policies.
+#/
+fn _judge_packages(graph : kqtc.pkg.resolve.ResolvedGraph, roots : array<string>, ws_dir : string, options : Options) {
+    if options.in_store or options.policies.len() == 0 {
+        return
+    }
+    var root : string = roots[0]
+    var refused : int32 = 0
+    for var f in kqtc.pkg.policy.check_packages(options.policies, package_facts(graph, roots), root, ws_dir, true) {
+        if f.refused {
+            refused = refused + 1
+            io.eprintln(f.text())
+        } else {
+            _log(f.text())
+        }
+    }
+    if refused > 0 {
+        kqtc.pkg.errors.orchestrator_error("the policies refuse {refused} package(s) of the resolution: koloq.lock is not written", "")
+    }
+}
+
+// The modules the sources of the package at `dir` import (`[applies] modules`, spec 2.19 rule 4).
+fn _imports_of(manifest : kqtc.pkg.manifest.Manifest, dir : string) -> array<string> {
+    var out : array<string> = []
+    var root : string = manifest.source_root(dir)
+    if not fs.is_dir(root) {
+        return out
+    }
+    for var ref in kqtc.pkg.globals.scan_sources(kqtc.pkg.globals.nx_files(root)).imports {
+        if not out.contains(ref.name) {
+            out.append(ref.name)
+        }
+    }
+    return out
+}
+
+/#
+After the package `manifest` (at `dir`) is compiled: what its configuration schemas ask of its code --
+`for`, `reference` (spec 2.19 rule 8) -- checked against the metadata of `own` (what the build
+made of it), of the libraries it links (`linked`), and of the standard library's that its imports
+reach. Read only when a schema that applies asks it. An error stops the build.
+@param manifest  The package.
+@param dir       Its directory.
+@param own       Its artifacts.
+@param linked    The libraries it links: their files, and directories.
+@param options   The options.
+#/
+fn _check_extension_facts(manifest : kqtc.pkg.manifest.Manifest, dir : string, own : array<BuiltArtifact>, linked : array<string>, options : Options) {
+    if options.in_store or options.extension_schemas.len() == 0 {
+        return
+    }
+    var std_lib : string = kqtc.names.env("STD_LIB", "")
+    var schemas : array<kqtc.pkg.extschema.Schema> = options.shipped_schemas
+    if not options.shipped_read {
+        schemas = kqtc.pkg.extschema.shipped(std_lib)
+    }
+    var imports : array<string> = _imports_of(manifest, dir)
+    var needs : bool = false
+    for var s in schemas {
+        for var a in kqtc.pkg.extschema.applying([s], kqtc.pkg.extschema.manifest_of(dir), imports, dir) {
+            for var t in a.tables {
+                if t.for_classes.len() > 0 or t.references.len() > 0 {
+                    needs = true
+                }
+            }
+        }
+    }
+    if not needs {
+        return
+    }
+    var own_files : array<string> = []
+    for var a in own {
+        own_files.append(a.path)
+    }
+    // The dependencies' libraries; of the standard library's directory, read_code reads only
+    // what the package's imports reach.
+    var linked_files : array<string> = []
+    for var d in linked {
+        if std_lib.len() > 0 and kqtc.pkg.util.abspath(d) == kqtc.pkg.util.abspath(std_lib) {
+            continue
+        }
+        if d.ends_with(kqtc.names.library_ext()) and fs.is_file(d) {
+            linked_files.append(d)
+            continue
+        }
+        if not fs.is_dir(d) {
+            continue
+        }
+        for var f in fs.list_dir(d) {
+            if f.ends_with(kqtc.names.library_ext()) {
+                linked_files.append(kqtc.pkg.util.join(d, f))
+            }
+        }
+    }
+    var facts : kqtc.pkg.extschema.CodeFacts = kqtc.pkg.extschema.read_code(own_files, linked_files, std_lib, imports)
+    var runtime_dir : string = ""
+    if manifest.has_runtime() or fs.is_dir(kqtc.pkg.util.join(dir, kqtc.pkg.manifest.DEFAULT_RUNTIME_DIR)) {
+        runtime_dir = manifest.runtime_dir()
+    }
+    var check : kqtc.pkg.extschema.PackageCheck = kqtc.pkg.extschema.check_package(dir, runtime_dir, schemas, imports, facts, true)
+    for var f in check.findings {
+        io.eprintln(f.text())
+    }
+    if check.failed() {
+        kqtc.pkg.errors.orchestrator_error("{check.findings.len()} error(s) in what the configuration schemas ask of the code of {manifest.name()}", "")
+    }
+}
+
+/#
+The files of the project's packages checked against the configuration schemas the standard library
+ships (spec 2.19), before anything is compiled: the warnings said, an error stops the build.
+The schemas that applied are recorded in `options.extension_schemas`, for `kqp.toml`.
+@param manifests  The project's packages.
+@param dirs       Their directories.
+@param options    The options.
+#/
+fn _check_extensions(manifests : array<kqtc.pkg.manifest.Manifest>, dirs : array<string>, var options : Options) {
+    if options.in_store {
+        return
+    }
+    if not options.shipped_read {
+        options.shipped_schemas = kqtc.pkg.extschema.shipped(kqtc.names.env("STD_LIB", ""))
+        options.shipped_read = true
+    }
+    var schemas : array<kqtc.pkg.extschema.Schema> = options.shipped_schemas
+    if schemas.len() == 0 {
+        return
+    }
+    var errors : int32 = 0
+    var applied : array<string> = []
+    var i : int32 = 0
+    while i < manifests.len() {
+        var runtime_dir : string = ""
+        if manifests[i].has_runtime() or fs.is_dir(kqtc.pkg.util.join(dirs[i], kqtc.pkg.manifest.DEFAULT_RUNTIME_DIR)) {
+            runtime_dir = manifests[i].runtime_dir()
+        }
+        var check : kqtc.pkg.extschema.PackageCheck = kqtc.pkg.extschema.check_package(dirs[i], runtime_dir, schemas, _imports_of(manifests[i], dirs[i]), kqtc.pkg.extschema.CodeFacts(), false)
+        for var f in check.findings {
+            var shown : kqtc.pkg.extschema.Finding = f
+            if manifests.len() > 1 {
+                shown.file = kqtc.pkg.util.join(kqtc.pkg.util.relpath(dirs[i], dirs[0]), f.file)
+            }
+            if f.error {
+                errors = errors + 1
+                io.eprintln(shown.text())
+            } else {
+                _log(shown.text())
+            }
+        }
+        for var s in check.applied {
+            var entry : string = s.name + " " + s.checksum
+            if not applied.contains(entry) {
+                applied.append(entry)
+            }
+            // An extension's checks hold its base's keys: the base it extends is recorded with it.
+            for var base in schemas {
+                var base_entry : string = base.name + " " + base.checksum
+                if base.is_base and base.name == s.extends_name and not applied.contains(base_entry) {
+                    applied.append(base_entry)
+                }
+            }
+        }
+        i = i + 1
+    }
+    if errors > 0 {
+        kqtc.pkg.errors.orchestrator_error("{errors} error(s) in the tables the configuration schemas describe", "")
+    }
+    options.extension_schemas = kqtc.pkg.util.sorted_strings(applied)
+}
+
+/#
+The policies of the project rooted at `root` (spec 2.17): its members' in a workspace, else its
+own -- what a build applies and the lock records.
+@param root      The root manifest.
+@param root_dir  Its directory.
+@param cfg       The machine's configuration.
+@returns         The policies, sorted by name.
+#/
+export fn project_policies(root : kqtc.pkg.manifest.Manifest, root_dir : string, cfg : kqtc.pkg.config.Config) -> array<kqtc.pkg.policy.Policy> {
+    if not root.has_workspace() {
+        return kqtc.pkg.policy.gather_project([root], [root_dir], root, "", cfg)
+    }
+    var manifests : array<kqtc.pkg.manifest.Manifest> = []
+    var dirs : array<string> = []
+    for var m in kqtc.pkg.workspace.discover_members(root, root_dir) {
+        manifests.append(m.manifest())
+        dirs.append(m.dir())
+    }
+    return kqtc.pkg.policy.gather_project(manifests, dirs, root, root_dir, cfg)
+}
+
+/# The policies of each package a workspace builds: its members', its root's, and the sets its dependencies are built under. #/
+class WorkspacePolicies {
+    var names : array<string>
+    var sets : array<array<kqtc.pkg.policy.Policy>>
+    // For each set: the packages it compiles (its members and their closures).
+    var scopes : array<array<string>>
+    var distinct : array<array<kqtc.pkg.policy.Policy>>
+
+    fn init() var {
+        self.names = []
+        self.sets = []
+        self.scopes = []
+        self.distinct = []
+    }
+
+    /# The policies of the member (or root) `name`. @param name It. @returns Its policies (none when not a member). #/
+    fn of(name : string) -> array<kqtc.pkg.policy.Policy> {
+        var at : int32 = self.names.index_of(name)
+        if at < 0 {
+            return []
+        }
+        return self.sets[at]
+    }
+
+    /# The distinct sets of policies of the members whose closure holds the dependency `name`. @param name It. @returns The sets. #/
+    fn sets_needing(name : string) -> array<array<kqtc.pkg.policy.Policy>> {
+        var out : array<array<kqtc.pkg.policy.Policy>> = []
+        var i : int32 = 0
+        while i < self.distinct.len() {
+            if self.scopes[i].contains(name) {
+                out.append(self.distinct[i])
+            }
+            i = i + 1
+        }
+        if out.len() == 0 {
+            out.append([])
+        }
+        return out
+    }
+}
+
+/#
+The policies of each package of the workspace rooted at `root`: a member has the machine's, the
+root's `[policy]` and its own (spec 2.17); the root package, the machine's and its own. Each
+member's binaries without sources are judged under its own policies, within its closure.
+#/
+fn _workspace_policies(root : kqtc.pkg.manifest.Manifest, root_dir : string, members : array<kqtc.pkg.workspace.WorkspaceMember>, builds_root : bool, graph : kqtc.pkg.resolve.ResolvedGraph, lockfile : kqtc.pkg.lock.Lockfile, var options : Options) -> WorkspacePolicies {
+    var out : WorkspacePolicies = WorkspacePolicies()
+    var keys : array<string> = []
+    var owners : array<string> = []
+    var owner_sets : array<array<kqtc.pkg.policy.Policy>> = []
+    for var m in members {
+        owners.append(m.name())
+        owner_sets.append(kqtc.pkg.policy.gather_project([m.manifest()], [m.dir()], root, root_dir, options.config))
+    }
+    if builds_root {
+        owners.append(root.name())
+        owner_sets.append(kqtc.pkg.policy.gather_project([root], [root_dir], root, "", options.config))
+    }
+    var i : int32 = 0
+    while i < owners.len() {
+        var pset : array<kqtc.pkg.policy.Policy> = owner_sets[i]
+        if options.in_store or options.policies_given {
+            pset = options.policies
+        }
+        out.names.append(owners[i])
+        out.sets.append(pset)
+        var scope : array<string> = [owners[i]]
+        if graph.has(owners[i]) {
+            for var c in _closure(graph, owners[i], false, []) {
+                scope.append(c)
+            }
+        }
+        options.policies = pset
+        _refuse_binaries(graph, lockfile, options, scope)
+        var key : string = kqtc.pkg.policy.fingerprint_part(pset)
+        var at : int32 = keys.index_of(key)
+        if at < 0 {
+            keys.append(key)
+            out.distinct.append(pset)
+            out.scopes.append(scope)
+        } else {
+            var merged : array<string> = out.scopes[at]
+            for var s in scope {
+                if not merged.contains(s) {
+                    merged.append(s)
+                }
+            }
+            out.scopes[at] = merged
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn _uses_any(used_by : array<string>, scope : array<string>) -> bool {
+    for var u in used_by {
+        if scope.contains(u) {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+Under a policy with rules on the code: every dependency is compiled from its sources,
+never taken built from the index; a dependency without sources -- a `.kqp` named by `kqp =`,
+a global library -- is refused.
+@param graph     The resolved graph.
+@param lockfile  The lock: its global libraries.
+@param options   The options: `from_source` is set.
+@param scope     The packages judged: a workspace member and its closure; empty: the whole graph.
+#/
+fn _refuse_binaries(graph : kqtc.pkg.resolve.ResolvedGraph, lockfile : kqtc.pkg.lock.Lockfile, var options : Options, scope : array<string>) {
+    var strict : array<kqtc.pkg.policy.Policy> = []
+    for var p in options.policies {
+        if p.code_rules {
+            strict.append(p)
+        }
+    }
+    if strict.len() == 0 {
+        return
+    }
+    options.from_source = true
+    // A binary is trusted only when every policy with rules on the code trusts it:
+    // no policy relaxes another's refusal.
+    for var pkg in graph.packages() {
+        if pkg.source().kind() != "kqp" or (scope.len() > 0 and not scope.contains(pkg.name())) {
+            continue
+        }
+        var location : string = pkg.source().location()
+        var checksum : string = pkg.source().nxp_checksum()
+        if checksum.len() == 0 and fs.is_file(location) {
+            checksum = kqtc.pkg.globals.file_checksum(location)
+        }
+        for var p in strict {
+            var refusal : string = "{pkg.name()} {pkg.version().to_string()} has no sources (kqp = \"{location}\"), and the policy {p.name} has rules on the code: depend on its sources, or trust it in [[packages.binary]] of {p.name}"
+            var problem : string = kqtc.pkg.policy.trust(p, pkg.name(), pkg.version().to_string(), checksum, refusal)
+            if problem.len() > 0 {
+                kqtc.pkg.errors.orchestrator_error(problem, "")
+            }
+        }
+    }
+    for var g in lockfile.globals() {
+        if scope.len() > 0 and not _uses_any(g.used_by(), scope) {
+            continue
+        }
+        for var p in strict {
+            var refusal : string = "the global library {g.name()} has no sources, and the policy {p.name} has rules on the code: trust it in [[packages.binary]] of {p.name}"
+            var problem : string = kqtc.pkg.policy.trust(p, g.name(), "", g.checksum(), refusal)
+            if problem.len() > 0 {
+                kqtc.pkg.errors.orchestrator_error(problem, "")
+            }
+        }
+    }
+}
+
+fn _write_lock(lock_path : string, var lockfile : kqtc.pkg.lock.Lockfile, existing : kqtc.pkg.lock.Lockfile, had_lock : bool, options : Options) {
+    lockfile.keep_policies_from(existing)
+    if options.locked and (not had_lock or existing.dumps() != lockfile.dumps()) {
+        kqtc.pkg.errors.orchestrator_error("resolution would change koloq.lock, but --locked was given — run `koloq lock` (or `koloq update`) and commit the result", "")
+    }
+    for var w in kqtc.pkg.globals.changed_since(existing, lockfile) {
+        _log(w)
+    }
+    lockfile.dump(lock_path)
+    options.store.record_ref(lock_path, lockfile, options.index_url)
+}
+
+// The checks of `options.graph_checks`, on the graph about to be built.
+fn _run_graph_checks(options : Options, graph : kqtc.pkg.resolve.ResolvedGraph) {
+    var i : int32 = 0
+    while i < options.graph_checks.len() {
+        var check : fn(kqtc.pkg.resolve.ResolvedGraph) = options.graph_checks[i]
+        check(graph)
+        i = i + 1
+    }
+}
+
+/#
+Resolves and builds `root` (at `root_dir`) end to end; writes `koloq.lock` and
+`.koloq/context.toml`.
+@param root      The root manifest.
+@param root_dir  Its directory.
+@param options   The options.
+@returns         What was built.
+@throws PackageException  On a resolution, a build or a check that fails.
+#/
+export fn build(root : kqtc.pkg.manifest.Manifest, root_dir : string, var options : Options) -> BuildResult {
+    var target_dir : string = kqtc.pkg.util.join(_target_root(root, root_dir, options.target_root), options.profile_name)
+    var toolchain : kqtc.pkg.toolchain.ToolchainIdentity = _check_toolchain(root)
+    var lock_path : string = kqtc.pkg.util.join(root_dir, kqtc.names.lock())
+    var had : array<bool> = []
+    var existing : kqtc.pkg.lock.Lockfile = _existing_lock(lock_path, had)
+    var ropts : kqtc.pkg.resolve.Options = kqtc.pkg.resolve.Options()
+    ropts.store = options.store
+    ropts.offline = options.offline
+    // The test dependencies are always resolved and locked (spec 4.3.3), so that the
+    // lock does not depend on the last command; they are compiled only for `test`.
+    ropts.include_tests = true
+    ropts.has_locked = had[0]
+    ropts.locked = existing
+    ropts.features = options.features
+    ropts.index_url = options.index_url
+    ropts.index_names = options.index_names
+    ropts.index_urls = options.index_urls
+    var resolved : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.project.with_tools(kqtc.pkg.resolve.resolve(root, root_dir, ropts), root, root_dir, ropts)
+    var lockfile : kqtc.pkg.lock.Lockfile = kqtc.pkg.globals.lockfile(resolved)
+    _apply_policies([root], [root_dir], root, "", existing, had[0], resolved, lockfile, options)
+    _refuse_binaries(resolved, lockfile, options, [])
+    _judge_packages(resolved, [root.name()], root_dir, options)
+    _check_extensions([root], [root_dir], options)
+    _write_lock(lock_path, lockfile, existing, had[0], options)
+
+    // What is compiled: the root's dependencies and theirs -- and, for `test`
+    // (`include_tests`), its test dependencies and theirs. The rest is only locked.
+    var direct : array<string> = resolved.edges(root.name())
+    var starts : array<string> = []
+    for var d in root.dependencies() {
+        if direct.contains(d.name()) and not starts.contains(d.name()) {
+            starts.append(d.name())
+        }
+    }
+    if options.include_tests {
+        for var d in root.test_dependencies() {
+            if direct.contains(d.name()) and not starts.contains(d.name()) {
+                starts.append(d.name())
+            }
+        }
+    }
+    var compiled : array<string> = []
+    for var s in starts {
+        if not compiled.contains(s) {
+            compiled.append(s)
+        }
+        for var c in _closure(resolved, s, false, []) {
+            if not compiled.contains(c) {
+                compiled.append(c)
+            }
+        }
+    }
+    var graph : kqtc.pkg.resolve.ResolvedGraph = resolved.restricted(compiled)
+    _run_graph_checks(options, graph)
+
+    var order : array<string> = kqtc.pkg.graph.topo_sort(graph)
+    var result : BuildResult = BuildResult(graph, toolchain, lockfile, kqtc.pkg.environment.compute(root, lockfile, toolchain.build_key(), options.profile_name, options.features, kqtc.pkg.util.sorted_strings(root.targets()).join(",")), target_dir)
+    for var name in order {
+        if name == root.name() {
+            continue
+        }
+        var dep_links : array<string> = _declared_links(graph.get(name).manifest())
+        var dep_dirs : array<string> = _lib_dirs_for(graph, options.store, kqtc.pkg.policy.store_profile(options.profile_name, options.policies), toolchain, graph.edges(name), [], "", dep_links)
+        result.dependencies.append(ArtifactGroup(name, _ensure_package_built(graph.get(name), options, toolchain, dep_dirs, graph)))
+    }
+    var root_links : array<string> = _declared_links(root)
+    var root_dirs : array<string> = _lib_dirs_for(graph, options.store, kqtc.pkg.policy.store_profile(options.profile_name, options.policies), toolchain, starts, [], "", root_links)
+    var target_root : string = _target_root(root, root_dir, options.target_root)
+    var ran_tools : string = _announce_tools(target_root, [root], graph.tools(), root_dir)
+    var root_profile : kqtc.pkg.manifest.Profile = root.resolved_profile(options.profile_name)
+    var root_built : array<BuiltArtifact> = _build_with_steps(root, root_dir, graph, options, toolchain, root_dirs, target_dir, root_profile, false, [], root_dir)
+    _check_extension_facts(root, root_dir, root_built, root_dirs, options)
+    result.roots.append(ArtifactGroup(root.name(), root_built))
+    _record_tools(target_root, ran_tools)
+    var roots : array<kqtc.pkg.manifest.Manifest> = [root]
+    var dirs : array<string> = [root_dir]
+    // Checked in this fixed order (the arguments of a call are evaluated from the last).
+    var natives : array<kqtc.pkg.native.NativeStatus> = _check_natives(root, graph)
+    var deployed : array<PackageResources> = _graph_resources(graph, roots, dirs)
+    var described : array<PackageRuntime> = _graph_runtime(graph, roots, dirs, "")
+    check_relations(described, _built_paths(result.roots, result.dependencies))
+    _finalize_target_dir(target_dir, options.profile_name, result.roots, "root", result.dependencies, natives, deployed, described, false)
+    kqtc.pkg.environment.write_context_toml(result.environment, kqtc.pkg.util.join(kqtc.pkg.util.join(root_dir, ".koloq"), "context.toml"))
+    return result
+}
+
+// The files of what was built, the roots' and their graph's.
+fn _built_paths(roots : array<ArtifactGroup>, dependencies : array<ArtifactGroup>) -> array<string> {
+    var out : array<string> = []
+    for var g in roots {
+        for var a in g.artifacts {
+            out.append(a.path)
+        }
+    }
+    for var g in dependencies {
+        for var a in g.artifacts {
+            out.append(a.path)
+        }
+    }
+    return out
+}
+
+/#
+Builds every member of the workspace rooted at `root`: one lock, one `target/<profile>/`
+every member's artifacts land in, one `.koloq/context.toml`.
+@param root      The workspace root's manifest.
+@param root_dir  Its directory.
+@param options   The options (`only`, `tested_member`, `feature_member` for `-p`).
+@returns         What was built.
+#/
+export fn build_workspace(root : kqtc.pkg.manifest.Manifest, root_dir : string, var options : Options) -> BuildResult {
+    var toolchain : kqtc.pkg.toolchain.ToolchainIdentity = _check_toolchain(root)
+    var lock_path : string = kqtc.pkg.util.join(root_dir, kqtc.names.lock())
+    var had : array<bool> = []
+    var existing : kqtc.pkg.lock.Lockfile = _existing_lock(lock_path, had)
+    var ropts : kqtc.pkg.resolve.Options = kqtc.pkg.resolve.Options()
+    ropts.store = options.store
+    ropts.offline = options.offline
+    ropts.has_locked = had[0]
+    ropts.locked = existing
+    ropts.features = options.features
+    ropts.index_url = options.index_url
+    ropts.index_names = options.index_names
+    ropts.index_urls = options.index_urls
+    var ws : kqtc.pkg.workspace.ResolvedWorkspace = kqtc.pkg.workspace.resolve_workspace(root, root_dir, ropts, options.tested_member, options.feature_member)
+    var graph : kqtc.pkg.resolve.ResolvedGraph = ws.graph()
+    var members : array<kqtc.pkg.workspace.WorkspaceMember> = ws.members()
+    var lockfile : kqtc.pkg.lock.Lockfile = kqtc.pkg.globals.lockfile(graph)
+    var member_manifests : array<kqtc.pkg.manifest.Manifest> = []
+    var member_dirs : array<string> = []
+    for var m in members {
+        member_manifests.append(m.manifest())
+        member_dirs.append(m.dir())
+    }
+    _apply_policies(member_manifests, member_dirs, root, root_dir, existing, had[0], graph, lockfile, options)
+    var ws_roots : array<string> = [root.name()]
+    for var m in members {
+        ws_roots.append(m.name())
+    }
+    _judge_packages(graph, ws_roots, root_dir, options)
+    var ext_manifests : array<kqtc.pkg.manifest.Manifest> = []
+    var ext_dirs : array<string> = []
+    if workspace_root_builds(root, root_dir) {
+        ext_manifests.append(root)
+        ext_dirs.append(root_dir)
+    }
+    for var m in members {
+        ext_manifests.append(m.manifest())
+        ext_dirs.append(m.dir())
+    }
+    _check_extensions(ext_manifests, ext_dirs, options)
+    _write_lock(lock_path, lockfile, existing, had[0], options)
+
+    var member_names : array<string> = []
+    for var m in members {
+        member_names.append(m.name())
+    }
+    var target_dir : string = kqtc.pkg.util.join(_target_root(root, root_dir, options.target_root), options.profile_name)
+    fs.mkdir_all(target_dir)
+
+    // One build policy for the whole workspace: the root's profiles.
+    var profile : kqtc.pkg.manifest.Profile = root.resolved_profile(options.profile_name)
+    for var m in members {
+        if m.manifest().profile_names().len() > 0 or m.manifest().has_toolchain_required() {
+            _log("warning: workspace member '{m.name()}' declares [profile]/[toolchain]: ignored — the workspace root's apply to every member")
+        }
+    }
+    // `-p <member>`: those members and what they need.
+    var needed : array<string> = []
+    if options.has_only {
+        for var n in options.only {
+            needed.append(n)
+        }
+        if options.tested_member.len() > 0 {
+            for var m in members {
+                if m.name() == options.tested_member {
+                    for var d in m.manifest().test_dependencies() {
+                        if graph.has(d.name()) and not needed.contains(d.name()) {
+                            needed.append(d.name())
+                        }
+                    }
+                }
+            }
+        }
+        var start : array<string> = []
+        for var n in needed {
+            start.append(n)
+        }
+        for var n in start {
+            for var c in _closure(graph, n, false, []) {
+                if not needed.contains(c) {
+                    needed.append(c)
+                }
+            }
+        }
+    } else {
+        // Every member and the root's dependencies, and theirs; the test dependencies,
+        // lifted to the root to be locked (spec 4.3.3), are not compiled.
+        var direct : array<string> = graph.edges(root.name())
+        for var d in root.dependencies() {
+            if direct.contains(d.name()) and not needed.contains(d.name()) {
+                needed.append(d.name())
+            }
+        }
+        for var n in member_names {
+            if not needed.contains(n) {
+                needed.append(n)
+            }
+        }
+        var start : array<string> = []
+        for var n in needed {
+            start.append(n)
+        }
+        for var n in start {
+            for var c in _closure(graph, n, false, []) {
+                if not needed.contains(c) {
+                    needed.append(c)
+                }
+            }
+        }
+    }
+    graph = graph.restricted(needed)
+    _run_graph_checks(options, graph)
+    var order : array<string> = kqtc.pkg.graph.topo_sort(graph)
+    var builds_root : bool = workspace_root_builds(root, root_dir)
+    // What a package declares, and what that needs: never another member or a
+    // dependency it does not declare.
+    var roots_built : array<string> = [root.name()]
+    for var n in member_names {
+        roots_built.append(n)
+    }
+    var result : BuildResult = BuildResult(graph, toolchain, lockfile, kqtc.pkg.environment.compute(root, lockfile, toolchain.build_key(), options.profile_name, options.features, kqtc.pkg.util.sorted_strings(root.targets()).join(",")), target_dir)
+    result.members = members
+    // The tools the steps of what this build compiles will run, said first (spec 6.11).
+    var stepped : array<kqtc.pkg.manifest.Manifest> = []
+    for var m in members {
+        if needed.contains(m.name()) {
+            stepped.append(m.manifest())
+        }
+    }
+    if builds_root and (not options.has_only or options.only.contains(root.name())) {
+        stepped.append(root)
+    }
+    var target_root : string = _target_root(root, root_dir, options.target_root)
+    var ran_tools : string = _announce_tools(target_root, stepped, graph.tools(), root_dir)
+    // The policies of each package of the project (spec 2.17): a member has the machine's,
+    // the workspace root's and its own; a dependency is built once per set of policies of
+    // the members that need it, the store keeping each set apart.
+    var ws_policies : WorkspacePolicies = _workspace_policies(root, root_dir, members, builds_root, graph, lockfile, options)
+    for var name in order {
+        if name == root.name() or not needed.contains(name) {
+            continue
+        }
+        var resolved : kqtc.pkg.resolve.ResolvedPackage = graph.get(name)
+        if member_names.contains(name) {
+            options.policies = ws_policies.of(name)
+            var declared : array<string> = []
+            for var d in resolved.manifest().dependencies() {
+                declared.append(d.name())
+            }
+            var member_links : array<string> = _declared_links(resolved.manifest())
+            var member_dirs : array<string> = _lib_dirs_for(graph, options.store, kqtc.pkg.policy.store_profile(options.profile_name, options.policies), toolchain, declared, roots_built, target_dir, member_links)
+            var member_built : array<BuiltArtifact> = _build_with_steps(resolved.manifest(), resolved.materialized().path(), graph, options, toolchain, member_dirs, target_dir, profile, false, [], root_dir)
+            _check_extension_facts(resolved.manifest(), resolved.materialized().path(), member_built, member_dirs, options)
+            result.roots.append(ArtifactGroup(name, member_built))
+        } else {
+            for var pset in ws_policies.sets_needing(name) {
+                options.policies = pset
+                var dep_links : array<string> = _declared_links(resolved.manifest())
+                var dep_dirs : array<string> = _lib_dirs_for(graph, options.store, kqtc.pkg.policy.store_profile(options.profile_name, options.policies), toolchain, graph.edges(name), roots_built, target_dir, dep_links)
+                result.dependencies.append(ArtifactGroup(name, _ensure_package_built(resolved, options, toolchain, dep_dirs, graph)))
+            }
+        }
+    }
+    // The root's own package, built like a member when it has sources.
+    options.policies = ws_policies.of(root.name())
+    if builds_root and (not options.has_only or options.only.contains(root.name())) {
+        var direct : array<string> = []
+        for var d in root.dependencies() {
+            if not direct.contains(d.name()) {
+                direct.append(d.name())
+            }
+        }
+        var root_links : array<string> = _declared_links(root)
+        var root_dirs : array<string> = _lib_dirs_for(graph, options.store, kqtc.pkg.policy.store_profile(options.profile_name, options.policies), toolchain, direct, roots_built, target_dir, root_links)
+        var root_built : array<BuiltArtifact> = _build_with_steps(root, root_dir, graph, options, toolchain, root_dirs, target_dir, profile, true, direct, root_dir)
+        _check_extension_facts(root, root_dir, root_built, root_dirs, options)
+        result.roots.append(ArtifactGroup(root.name(), root_built))
+        }
+    // What the caller reads after the build (`pack -p`, `test -p`): the one member's
+    // policies, else those the lock records.
+    options.policies = lockfile.policies()
+    if options.has_only and options.only.len() == 1 {
+        options.policies = ws_policies.of(options.only[0])
+    }
+    _record_tools(target_root, ran_tools)
+    // What is deployed beside the artifacts: the resources and descriptors of what this
+    // build compiled -- with `-p`, not those of the other members.
+    var roots : array<kqtc.pkg.manifest.Manifest> = []
+    var dirs : array<string> = []
+    for var m in members {
+        if needed.contains(m.name()) {
+            roots.append(m.manifest())
+            dirs.append(m.dir())
+        }
+    }
+    var virtual_root : string = root_dir
+    if builds_root {
+        virtual_root = ""
+    }
+    if builds_root and (not options.has_only or options.only.contains(root.name())) {
+        roots.append(root)
+        dirs.append(root_dir)
+    }
+    // Checked in this fixed order (the arguments of a call are evaluated from the last).
+    var natives : array<kqtc.pkg.native.NativeStatus> = _check_natives(root, graph)
+    var deployed : array<PackageResources> = _graph_resources(graph, roots, dirs)
+    var described : array<PackageRuntime> = _graph_runtime(graph, roots, dirs, virtual_root)
+    check_relations(described, _built_paths(result.roots, result.dependencies))
+    _finalize_target_dir(target_dir, options.profile_name, result.roots, "member", result.dependencies, natives, deployed, described, options.has_only)
+    kqtc.pkg.environment.write_context_toml(result.environment, kqtc.pkg.util.join(kqtc.pkg.util.join(root_dir, ".koloq"), "context.toml"))
+    return result
+}
+
+/#
+A workspace root's own package is built when it is a real package with sources: not a
+virtual root, nor a root kept for grouping only (no `src/`, no explicit `source-dir`).
+@param root      The root manifest.
+@param root_dir  Its directory.
+@returns         `true` if it is built.
+#/
+export fn workspace_root_builds(root : kqtc.pkg.manifest.Manifest, root_dir : string) -> bool {
+    if root.is_virtual() or root.targets().len() == 0 {
+        return false
+    }
+    if root.has_source_dir() {
+        return true
+    }
+    return fs.is_dir(kqtc.pkg.util.join(root_dir, root.effective_source_dir()))
+}
+
+// — [native] —
+
+fn _check_natives(root : kqtc.pkg.manifest.Manifest, graph : kqtc.pkg.resolve.ResolvedGraph) -> array<kqtc.pkg.native.NativeStatus> {
+    var manifests : array<kqtc.pkg.manifest.Manifest> = [root]
+    for var p in graph.packages() {
+        manifests.append(p.manifest())
+    }
+    var statuses : array<kqtc.pkg.native.NativeStatus> = kqtc.pkg.native.check(kqtc.pkg.native.collect(manifests))
+    for var st in statuses {
+        if st.problem().len() > 0 {
+            _log("warning: " + st.problem())
+        } else if st.unverified() {
+            _log("note: native library '{st.requirement().name()}' found, but its version can't be checked against {st.requirement().version()} (no pkg-config entry)")
+        }
+    }
+    return statuses
+}

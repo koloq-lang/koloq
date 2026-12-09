@@ -1,0 +1,908 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+E-mail messages (sub-module `net.mail`): build an RFC 5322 / MIME message and
+parse one back. Explicit import: `import net.mail`.
+
+Pure Koloq — no dedicated natives. Base64 is inlined (importing `encoding.codecs`
+into `net.kqs` corrupts `net.url` at link time; same workaround as
+`net.websocket`). A `Date:` header is emitted only if the caller supplies one
+via `set_date` — otherwise the submitting MTA adds it (RFC 5322 §3.6.1 allows a
+message with no originator date to be dated on receipt).
+
+Scope (guide chapter doc/lang/guide/117-net.mail.md):
+- Build: sender/recipients, subject, a plain-text body, an optional HTML
+  alternative, file attachments, extra headers. `render()` produces the wire
+  bytes for `net.smtp`.
+- Parse: headers (with unfolding), the text/HTML body, and attachments — one
+  level of `multipart/*` nesting is walked (mixed-wrapping-alternative is the
+  common shape and is handled).
+- Not in v1: RFC 2047 encoded-words in headers (headers are emitted as UTF-8
+  and parsed verbatim), S/MIME, inline `Content-ID` images, deep nesting.
+@since 1.0
+#/
+module net.mail
+
+#require(library="base.kqs")
+import root
+import stdext
+import crypto
+import text
+
+/#
+Malformed message, or a build with no sender / no recipient.
+@since 1.0
+#/
+export class MailException extends root.Exception {
+    /# Builds the mail exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+A parsed e-mail address: an optional display name and the `local@domain` part.
+@field name   The display name (`""` if the address was bare).
+@field email  The `addr-spec` (`user@host`).
+@since 1.0
+#/
+export struct Address {
+    name  : string,
+    email : string
+}
+
+/#
+One attachment or body part pulled out of a parsed message.
+@field filename      The `filename` parameter, or `""`.
+@field content_type  The MIME type (`"application/octet-stream"` if absent).
+@field data          The decoded bytes.
+@since 1.0
+#/
+export struct Attachment {
+    filename     : string,
+    content_type : string,
+    data         : array<uint8>
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (defined before their callers).
+// ---------------------------------------------------------------------------
+
+const CRLF : string = "\r\n"
+const __B64_ALPHABET : string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const __HEX_ALPHABET : string = "0123456789abcdef"
+
+fn __b64_char(index : int32) -> char {
+    var a : string = __B64_ALPHABET
+    return a.char_at(index)
+}
+
+// Base64 of `data`, wrapped into `wrap`-character lines (0 = single line).
+fn __base64(data : array<uint8>, wrap : int32) -> string {
+    var sb : text.StringBuilder = text.StringBuilder()
+    var n : int32 = data.len()
+    var col : int32 = 0
+    var i : int32 = 0
+    while i + 3 <= n {
+        var b0 : int32 = cast<int32>(data[i])
+        var b1 : int32 = cast<int32>(data[i + 1])
+        var b2 : int32 = cast<int32>(data[i + 2])
+        sb.append_char(__b64_char((b0 >> 2) & 63))
+        sb.append_char(__b64_char(((b0 << 4) | (b1 >> 4)) & 63))
+        sb.append_char(__b64_char(((b1 << 2) | (b2 >> 6)) & 63))
+        sb.append_char(__b64_char(b2 & 63))
+        i = i + 3
+        col = col + 4
+        if wrap > 0 and col >= wrap {
+            sb.append(CRLF)
+            col = 0
+        }
+    }
+    var rem : int32 = n - i
+    if rem == 1 {
+        var c0 : int32 = cast<int32>(data[i])
+        sb.append_char(__b64_char((c0 >> 2) & 63))
+        sb.append_char(__b64_char((c0 << 4) & 63))
+        sb.append_char('=')
+        sb.append_char('=')
+    } else if rem == 2 {
+        var d0 : int32 = cast<int32>(data[i])
+        var d1 : int32 = cast<int32>(data[i + 1])
+        sb.append_char(__b64_char((d0 >> 2) & 63))
+        sb.append_char(__b64_char(((d0 << 4) | (d1 >> 4)) & 63))
+        sb.append_char(__b64_char((d1 << 2) & 63))
+        sb.append_char('=')
+    }
+    return sb.to_string()
+}
+
+fn __b64_value(c : int32) -> int32 {
+    if c >= 65 and c <= 90 {
+        return c - 65
+    }
+    if c >= 97 and c <= 122 {
+        return c - 97 + 26
+    }
+    if c >= 48 and c <= 57 {
+        return c - 48 + 52
+    }
+    if c == 43 {
+        return 62
+    }
+    if c == 47 {
+        return 63
+    }
+    return -1
+}
+
+// Decode a base64 string (whitespace tolerated).
+fn __base64_decode(s : string) -> array<uint8> {
+    var out : array<uint8> = []
+    var acc : int32 = 0
+    var bits : int32 = 0
+    var i : int32 = 0
+    var n : int32 = s.len()
+    while i < n {
+        var c : int32 = cast<int32>(s[i])
+        var v : int32 = __b64_value(c)
+        if v >= 0 {
+            acc = (acc << 6) | v
+            bits = bits + 6
+            if bits >= 8 {
+                bits = bits - 8
+                out.append(cast<uint8>((acc >> bits) & 255))
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn __hex_char(v : int32) -> char {
+    var a : string = __HEX_ALPHABET
+    return a.char_at(v)
+}
+
+fn __hex(data : array<uint8>) -> string {
+    var sb : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < data.len() {
+        var b : int32 = cast<int32>(data[i])
+        sb.append_char(__hex_char((b >> 4) & 15))
+        sb.append_char(__hex_char(b & 15))
+        i = i + 1
+    }
+    return sb.to_string()
+}
+
+fn __hex_digit(c : int32) -> int32 {
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    if c >= 65 and c <= 70 {
+        return c - 65 + 10
+    }
+    if c >= 97 and c <= 102 {
+        return c - 97 + 10
+    }
+    return -1
+}
+
+// Quoted-printable decode (RFC 2045 §6.7).
+fn __qp_decode(s : string) -> array<uint8> {
+    var out : array<uint8> = []
+    var i : int32 = 0
+    var n : int32 = s.len()
+    while i < n {
+        var c : int32 = cast<int32>(s[i])
+        if c == 61 and i + 2 < n {
+            var h1 : int32 = __hex_digit(cast<int32>(s[i + 1]))
+            var h2 : int32 = __hex_digit(cast<int32>(s[i + 2]))
+            if h1 >= 0 and h2 >= 0 {
+                out.append(cast<uint8>(h1 * 16 + h2))
+                i = i + 3
+            } else {
+                // soft line break "=\r\n" / "=\n"
+                i = i + 1
+                if i < n and cast<int32>(s[i]) == 13 {
+                    i = i + 1
+                }
+                if i < n and cast<int32>(s[i]) == 10 {
+                    i = i + 1
+                }
+            }
+        } else if c == 61 {
+            i = i + 1
+        } else {
+            out.append(cast<uint8>(c & 255))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// First index of `needle` in `haystack` at/after `origin`, or -1 (int32-safe).
+fn __index_of(haystack : string, needle : string, origin : int32) -> int32 {
+    var hn : int32 = haystack.len()
+    var nn : int32 = needle.len()
+    if nn == 0 {
+        return origin
+    }
+    var last : int32 = hn - nn
+    var i : int32 = origin
+    if i < 0 {
+        i = 0
+    }
+    while i <= last {
+        var k : int32 = 0
+        var matched : bool = true
+        while k < nn {
+            if cast<int32>(haystack[i + k]) != cast<int32>(needle[k]) {
+                matched = false
+                k = nn
+            } else {
+                k = k + 1
+            }
+        }
+        if matched {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Latin-1 view of bytes (for header scanning; MIME headers are ASCII).
+fn __to_latin1(data : array<uint8>) -> string {
+    var sb : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < data.len() {
+        sb.append_char(cast<char>(cast<int32>(data[i])))
+        i = i + 1
+    }
+    return sb.to_string()
+}
+
+fn __random_boundary() -> string {
+    return "----=_KoloqPart_" + __hex(crypto.random_bytes(16))
+}
+
+// Parse "Display Name <user@host>" or a bare "user@host".
+fn __parse_address(raw : string) -> struct Address {
+    var s : string = raw.trim()
+    var lt : int32 = __index_of(s, "<", 0)
+    if lt >= 0 {
+        var gt : int32 = __index_of(s, ">", lt)
+        if gt < 0 {
+            gt = s.len()
+        }
+        var email : string = s.substring(lt + 1, gt).trim()
+        var name : string = s.substring(0, lt).trim()
+        name = __strip_quotes(name)
+        return { name: name, email: email }
+    }
+    return { name: "", email: s }
+}
+
+fn __strip_quotes(s : string) -> string {
+    if s.len() >= 2 and s.starts_with("\"") and s.ends_with("\"") {
+        return s.substring(1, s.len() - 1)
+    }
+    return s
+}
+
+fn __address_line(a : struct Address) -> string {
+    if a.name.len() > 0 {
+        return "\"" + a.name + "\" <" + a.email + ">"
+    }
+    return a.email
+}
+
+// ---------------------------------------------------------------------------
+// Public address helpers
+// ---------------------------------------------------------------------------
+
+/#
+Parses a single address (`"Name <a@b>"` or `"a@b"`).
+@param raw  The address text.
+@returns    The parsed `Address` (`name` empty for a bare address).
+@since 1.0
+#/
+export fn parse_address(raw : string) -> struct Address {
+    return __parse_address(raw)
+}
+
+/#
+Splits a comma-separated address list and parses each entry.
+@param raw  The header value.
+@returns    One `Address` per entry (empty input yields an empty array).
+@since 1.0
+#/
+export fn parse_address_list(raw : string) -> array<struct Address> {
+    var out : array<struct Address> = []
+    var parts : array<string> = raw.split(",")
+    var i : int32 = 0
+    while i < parts.len() {
+        var p : string = parts[i].trim()
+        if p.len() > 0 {
+            out.append(__parse_address(p))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Body portion of a rendered message: the extra top-level Content-Type header
+// (if any) and the body text that follows the blank line. `export`ed only
+// because a private method returns it (a non-exported struct cannot be a
+// method return type); the `__` name keeps it internal by convention, as with
+// `net.url.__QueryParam`.
+struct __Rendered {
+    headers : string,
+    body    : string
+}
+
+// ---------------------------------------------------------------------------
+// Mail — builder
+// ---------------------------------------------------------------------------
+
+/#
+An outgoing e-mail. Set the sender, at least one recipient and a body, then
+`render()` for the wire bytes (feed those to `net.smtp`).
+@since 1.0
+#/
+export class Mail {
+    private var _from : string
+    private var _to : array<string>
+    private var _cc : array<string>
+    private var _bcc : array<string>
+    private var _subject : string
+    private var _date : string
+    private var _text : string
+    private var _html : string
+    private var _header_names : array<string>
+    private var _header_values : array<string>
+    private var _att_names : array<string>
+    private var _att_types : array<string>
+    private var _att_data : array<array<uint8>>
+
+    /# Builds an empty message. #/
+    fn init() var {
+        self._from = ""
+        self._to = []
+        self._cc = []
+        self._bcc = []
+        self._subject = ""
+        self._date = ""
+        self._text = ""
+        self._html = ""
+        self._header_names = []
+        self._header_values = []
+        self._att_names = []
+        self._att_types = []
+        self._att_data = []
+    }
+
+    /# Sets the `From:` address. @param addr An address string. #/
+    fn set_from(addr : string) var {
+        self._from = addr
+    }
+
+    /# Adds a `To:` recipient. @param addr An address string. #/
+    fn add_to(addr : string) var {
+        self._to.append(addr)
+    }
+
+    /# Adds a `Cc:` recipient. @param addr An address string. #/
+    fn add_cc(addr : string) var {
+        self._cc.append(addr)
+    }
+
+    /# Adds a blind recipient (delivered to, never written into a header). @param addr An address string. #/
+    fn add_bcc(addr : string) var {
+        self._bcc.append(addr)
+    }
+
+    /# Sets the `Subject:` line. @param subject The subject text (UTF-8). #/
+    fn set_subject(subject : string) var {
+        self._subject = subject
+    }
+
+    /#
+    Sets the `Date:` header verbatim (RFC 5322 format, e.g.
+    `"Wed, 10 Sep 2026 14:05:32 +0200"`). If never called, no `Date:` header is
+    emitted and the submitting server supplies one.
+    @param rfc5322  The formatted date string.
+    #/
+    fn set_date(rfc5322 : string) var {
+        self._date = rfc5322
+    }
+
+    /# Sets the plain-text body. @param body The UTF-8 text. #/
+    fn set_text(body : string) var {
+        self._text = body
+    }
+
+    /# Sets an HTML alternative body (adds a `multipart/alternative`). @param html The HTML source. #/
+    fn set_html(html : string) var {
+        self._html = html
+    }
+
+    /#
+    Adds an extra header (`X-*`, `Reply-To:`, `In-Reply-To:`, ...).
+    @param name   The header name.
+    @param value  The header value.
+    #/
+    fn add_header(name : string, value : string) var {
+        self._header_names.append(name)
+        self._header_values.append(value)
+    }
+
+    /#
+    Adds a file attachment.
+    @param filename      The name shown to the recipient.
+    @param content_type  The MIME type (e.g. `"application/pdf"`).
+    @param data          The file bytes.
+    #/
+    fn add_attachment(filename : string, content_type : string, data : array<uint8>) var {
+        self._att_names.append(filename)
+        self._att_types.append(content_type)
+        self._att_data.append(data)
+    }
+
+    /# The sender's bare `user@host`. @returns The addr-spec. #/
+    fn sender_email() -> string {
+        var a : struct Address = __parse_address(self._from)
+        return a.email
+    }
+
+    /#
+    Every envelope recipient (To + Cc + Bcc), as bare `user@host` — the list to
+    hand to `net.smtp` for `RCPT TO`.
+    @returns  The recipient addr-specs.
+    #/
+    fn recipients() -> array<string> {
+        var out : array<string> = []
+        self.__collect_into(self._to, out)
+        self.__collect_into(self._cc, out)
+        self.__collect_into(self._bcc, out)
+        return out
+    }
+
+    // Appends the bare addr-spec of every entry in `src` to `dst`. `dst` is a
+    // local array of the caller (same-module reference-passing works here; the
+    // cross-module return restriction does not apply to an in-out parameter).
+    private fn __collect_into(src : array<string>, var dst : array<string>) {
+        var i : int32 = 0
+        while i < src.len() {
+            var a : struct Address = __parse_address(src[i])
+            if a.email.len() > 0 {
+                dst.append(a.email)
+            }
+            i = i + 1
+        }
+    }
+
+    private fn __address_header(label : string, src : array<string>) -> string {
+        if src.len() == 0 {
+            return ""
+        }
+        var line : string = label + ": "
+        var i : int32 = 0
+        while i < src.len() {
+            if i > 0 {
+                line = line + ", "
+            }
+            line = line + __address_line(__parse_address(src[i]))
+            i = i + 1
+        }
+        return line + CRLF
+    }
+
+    private fn __part_text(body : string, mime : string) -> string {
+        var b : array<uint8> = body.encode_utf8()
+        return "Content-Type: " + mime + "; charset=utf-8" + CRLF
+            + "Content-Transfer-Encoding: base64" + CRLF + CRLF
+            + __base64(b, 76) + CRLF
+    }
+
+    private fn __attachments_block(boundary : string) -> string {
+        var sb : text.StringBuilder = text.StringBuilder()
+        var i : int32 = 0
+        while i < self._att_names.len() {
+            sb.append("--" + boundary + CRLF)
+            sb.append("Content-Type: " + self._att_types[i] + CRLF)
+            sb.append("Content-Transfer-Encoding: base64" + CRLF)
+            sb.append("Content-Disposition: attachment; filename=\"" + self._att_names[i] + "\"" + CRLF + CRLF)
+            var data : array<uint8> = self._att_data[i]
+            sb.append(__base64(data, 76) + CRLF)
+            i = i + 1
+        }
+        return sb.to_string()
+    }
+
+    // The body portion (everything after the top-level headers): a single part,
+    // a multipart/alternative, or a multipart/mixed wrapping either.
+    private fn __render_body() -> struct __Rendered {
+        var has_html : bool = self._html.len() > 0
+        var has_att : bool = self._att_names.len() > 0
+
+        if not has_html and not has_att {
+            // Single part: the part's own Content-Type / CTE ARE the top-level
+            // headers (no MIME wrapper), and the body is just the base64.
+            var b : array<uint8> = self._text.encode_utf8()
+            var h : string = "Content-Type: text/plain; charset=utf-8" + CRLF
+                + "Content-Transfer-Encoding: base64" + CRLF
+            return { headers: h, body: __base64(b, 76) + CRLF }
+        }
+
+        if has_html and not has_att {
+            var alt : string = __random_boundary()
+            var body : string = "--" + alt + CRLF + self.__part_text(self._text, "text/plain")
+                + "--" + alt + CRLF + self.__part_text(self._html, "text/html")
+                + "--" + alt + "--" + CRLF
+            return { headers: "Content-Type: multipart/alternative; boundary=\"" + alt + "\"" + CRLF, body: body }
+        }
+
+        var mixed : string = __random_boundary()
+        var sb : text.StringBuilder = text.StringBuilder()
+        sb.append("--" + mixed + CRLF)
+        if has_html {
+            var alt2 : string = __random_boundary()
+            sb.append("Content-Type: multipart/alternative; boundary=\"" + alt2 + "\"" + CRLF + CRLF)
+            sb.append("--" + alt2 + CRLF + self.__part_text(self._text, "text/plain"))
+            sb.append("--" + alt2 + CRLF + self.__part_text(self._html, "text/html"))
+            sb.append("--" + alt2 + "--" + CRLF)
+        } else {
+            sb.append(self.__part_text(self._text, "text/plain"))
+        }
+        sb.append(self.__attachments_block(mixed))
+        sb.append("--" + mixed + "--" + CRLF)
+        return { headers: "Content-Type: multipart/mixed; boundary=\"" + mixed + "\"" + CRLF, body: sb.to_string() }
+    }
+
+    /#
+    Renders the full RFC 5322 / MIME message as wire bytes (CRLF line endings).
+    @returns  The message bytes.
+    @throws MailException  If there is no sender or no recipient.
+    @since 1.0
+    #/
+    fn render() -> array<uint8> {
+        if self.sender_email().len() == 0 {
+            throw MailException()
+        }
+        if self._to.len() == 0 and self._cc.len() == 0 and self._bcc.len() == 0 {
+            throw MailException()
+        }
+        var rendered : struct __Rendered = self.__render_body()
+        var sb : text.StringBuilder = text.StringBuilder()
+        if self._date.len() > 0 {
+            sb.append("Date: " + self._date + CRLF)
+        }
+        sb.append("From: " + __address_line(__parse_address(self._from)) + CRLF)
+        sb.append(self.__address_header("To", self._to))
+        sb.append(self.__address_header("Cc", self._cc))
+        sb.append("Subject: " + self._subject + CRLF)
+        sb.append("MIME-Version: 1.0" + CRLF)
+        var i : int32 = 0
+        while i < self._header_names.len() {
+            sb.append(self._header_names[i] + ": " + self._header_values[i] + CRLF)
+            i = i + 1
+        }
+        sb.append(rendered.headers)
+        sb.append(CRLF)
+        sb.append(rendered.body)
+        return sb.to_string().encode_utf8()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ParsedMail — reader
+// ---------------------------------------------------------------------------
+
+/#
+A parsed inbound message: header access plus the decoded text / HTML body and
+attachments. Build with `ParsedMail.parse`.
+@since 1.0
+#/
+export class ParsedMail {
+    private var _header_names : array<string>
+    private var _header_values : array<string>
+    private var _text : string
+    private var _html : string
+    private var _att_names : array<string>
+    private var _att_types : array<string>
+    private var _att_data : array<array<uint8>>
+
+    /# Builds an empty parsed message. Use `parse`. #/
+    fn init() var {
+        self._header_names = []
+        self._header_values = []
+        self._text = ""
+        self._html = ""
+        self._att_names = []
+        self._att_types = []
+        self._att_data = []
+    }
+
+    /#
+    Parses a raw message (headers + body, CRLF or LF line endings).
+    @param data  The message bytes.
+    @returns     The parsed message.
+    @throws MailException  If no header/body separator is found.
+    @since 1.0
+    #/
+    static fn parse(data : array<uint8>) -> ParsedMail {
+        var raw : string = __to_latin1(data)
+        raw = raw.replace("\r\n", "\n")
+        var sep : int32 = __index_of(raw, "\n\n", 0)
+        if sep < 0 {
+            throw MailException()
+        }
+        var head : string = raw.substring(0, sep)
+        var body : string = raw.substring(sep + 2, raw.len())
+
+        var pm : ParsedMail = ParsedMail()
+        pm.__parse_headers(head)
+
+        var ctype : string = pm.__header_ci("content-type")
+        var cte : string = pm.__header_ci("content-transfer-encoding")
+        var boundary : string = __ct_param(ctype, "boundary")
+
+        if boundary.len() > 0 {
+            pm.__parse_multipart(body, boundary)
+        } else {
+            pm.__place_part(ctype, cte, "", body)
+        }
+        return pm
+    }
+
+    private fn __parse_headers(head : string) var {
+        var lines : array<string> = head.split("\n")
+        var name : string = ""
+        var value : string = ""
+        var i : int32 = 0
+        while i < lines.len() {
+            var line : string = lines[i]
+            if line.len() > 0 and (cast<int32>(line[0]) == 32 or cast<int32>(line[0]) == 9) {
+                value = value + " " + line.trim()
+            } else {
+                if name.len() > 0 {
+                    self._header_names.append(name)
+                    self._header_values.append(value)
+                }
+                var colon : int32 = __index_of(line, ":", 0)
+                if colon >= 0 {
+                    name = line.substring(0, colon).trim()
+                    value = line.substring(colon + 1, line.len()).trim()
+                } else {
+                    name = ""
+                    value = ""
+                }
+            }
+            i = i + 1
+        }
+        if name.len() > 0 {
+            self._header_names.append(name)
+            self._header_values.append(value)
+        }
+    }
+
+    private fn __header_ci(lower_name : string) -> string {
+        var i : int32 = 0
+        while i < self._header_names.len() {
+            var n : string = self._header_names[i]
+            if n.lower() == lower_name {
+                return self._header_values[i]
+            }
+            i = i + 1
+        }
+        return ""
+    }
+
+    private fn __parse_multipart(body : string, boundary : string) var {
+        var marker : string = "--" + boundary
+        var pos : int32 = __index_of(body, marker, 0)
+        if pos < 0 {
+            return
+        }
+        pos = pos + marker.len()
+        var searching : bool = true
+        while searching {
+            // skip CRLF after the boundary
+            if pos < body.len() and cast<int32>(body[pos]) == 13 {
+                pos = pos + 1
+            }
+            if pos < body.len() and cast<int32>(body[pos]) == 10 {
+                pos = pos + 1
+            }
+            var next : int32 = __index_of(body, marker, pos)
+            if next < 0 {
+                searching = false
+            } else {
+                var chunk : string = body.substring(pos, next)
+                self.__parse_part(chunk, boundary)
+                pos = next + marker.len()
+                // "--" after the marker means the final boundary
+                if pos + 1 < body.len() and cast<int32>(body[pos]) == 45 and cast<int32>(body[pos + 1]) == 45 {
+                    searching = false
+                }
+            }
+        }
+    }
+
+    private fn __parse_part(chunk : string, parent_boundary : string) var {
+        var sep : int32 = __index_of(chunk, "\n\n", 0)
+        var phead : string = ""
+        var pbody : string = chunk
+        if sep >= 0 {
+            phead = chunk.substring(0, sep)
+            pbody = chunk.substring(sep + 2, chunk.len())
+        }
+        var ctype : string = __scan_header(phead, "content-type")
+        var cte : string = __scan_header(phead, "content-transfer-encoding")
+        var cdisp : string = __scan_header(phead, "content-disposition")
+        var inner : string = __ct_param(ctype, "boundary")
+        if inner.len() > 0 {
+            self.__parse_multipart(pbody, inner)
+            return
+        }
+        var filename : string = __ct_param(cdisp, "filename")
+        if filename.len() == 0 {
+            filename = __ct_param(ctype, "name")
+        }
+        self.__place_part(ctype, cte, filename, pbody)
+    }
+
+    private fn __place_part(ctype : string, cte : string, filename : string, body : string) var {
+        var mime : string = ctype
+        var semi : int32 = __index_of(mime, ";", 0)
+        if semi >= 0 {
+            mime = mime.substring(0, semi)
+        }
+        mime = mime.trim().lower()
+        if mime.len() == 0 {
+            mime = "text/plain"
+        }
+        var enc : string = cte.trim().lower()
+
+        if filename.len() > 0 {
+            var bytes : array<uint8> = __decode_body(body, enc)
+            self._att_names.append(filename)
+            self._att_types.append(mime)
+            self._att_data.append(bytes)
+            return
+        }
+        var decoded : array<uint8> = __decode_body(body, enc)
+        var texted : string = __utf8_or_latin1(decoded)
+        if mime == "text/html" and self._html.len() == 0 {
+            self._html = texted
+        } else if self._text.len() == 0 {
+            self._text = texted
+        }
+    }
+
+    /#
+    The raw value of header `name` (case-insensitive), or `""`.
+    @param name  The header name.
+    @returns     The value.
+    #/
+    fn header(name : string) -> string {
+        return self.__header_ci(name.lower())
+    }
+
+    /# The `Subject:` header. @returns The subject. #/
+    fn subject() -> string {
+        return self.header("subject")
+    }
+
+    /# The parsed `From:` address. @returns The sender. #/
+    fn sender() -> struct Address {
+        return __parse_address(self.header("from"))
+    }
+
+    /# The parsed `To:` addresses. @returns The recipients. #/
+    fn recipients() -> array<struct Address> {
+        return parse_address_list(self.header("to"))
+    }
+
+    /# The decoded plain-text body (`""` if none). @returns The text. #/
+    fn text() -> string {
+        return self._text
+    }
+
+    /# The decoded HTML body (`""` if none). @returns The HTML. #/
+    fn html() -> string {
+        return self._html
+    }
+
+    /# Number of attachments. @returns The count. #/
+    fn attachment_count() -> int32 {
+        return self._att_names.len()
+    }
+
+    /#
+    Attachment `i` (0-based).
+    @param i  The index.
+    @returns  The attachment.
+    @throws MailException  If `i` is out of range.
+    #/
+    fn attachment_at(i : int32) -> struct Attachment {
+        if i < 0 or i >= self._att_names.len() {
+            throw MailException()
+        }
+        return { filename: self._att_names[i], content_type: self._att_types[i], data: self._att_data[i] }
+    }
+}
+
+// A header value scanned straight out of an unparsed header block (parts).
+fn __scan_header(head : string, lower_name : string) -> string {
+    var lines : array<string> = head.split("\n")
+    var i : int32 = 0
+    while i < lines.len() {
+        var line : string = lines[i]
+        var colon : int32 = __index_of(line, ":", 0)
+        if colon >= 0 {
+            var n : string = line.substring(0, colon).trim().lower()
+            if n == lower_name {
+                var v : string = line.substring(colon + 1, line.len()).trim()
+                // fold following continuation lines
+                var j : int32 = i + 1
+                while j < lines.len() and lines[j].len() > 0 and (cast<int32>(lines[j][0]) == 32 or cast<int32>(lines[j][0]) == 9) {
+                    v = v + " " + lines[j].trim()
+                    j = j + 1
+                }
+                return v
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// Extract a `name=value` (or `name="value"`) parameter from a header value.
+fn __ct_param(header_value : string, param : string) -> string {
+    var lower : string = header_value.lower()
+    var key : string = param.lower() + "="
+    var at : int32 = __index_of(lower, key, 0)
+    if at < 0 {
+        return ""
+    }
+    var start : int32 = at + key.len()
+    if start < header_value.len() and cast<int32>(header_value[start]) == 34 {
+        var end : int32 = __index_of(header_value, "\"", start + 1)
+        if end < 0 {
+            end = header_value.len()
+        }
+        return header_value.substring(start + 1, end)
+    }
+    var e : int32 = start
+    while e < header_value.len() and cast<int32>(header_value[e]) != 59 and cast<int32>(header_value[e]) != 32 {
+        e = e + 1
+    }
+    return header_value.substring(start, e)
+}
+
+fn __decode_body(body : string, enc : string) -> array<uint8> {
+    if enc == "base64" {
+        return __base64_decode(body)
+    }
+    if enc == "quoted-printable" {
+        return __qp_decode(body)
+    }
+    // 7bit / 8bit / binary / absent: latin-1 bytes as-is
+    var out : array<uint8> = []
+    var i : int32 = 0
+    while i < body.len() {
+        out.append(cast<uint8>(cast<int32>(body[i]) & 255))
+        i = i + 1
+    }
+    return out
+}
+
+fn __utf8_or_latin1(data : array<uint8>) -> string {
+    if data.is_valid_utf8() {
+        return data.from_utf8()
+    }
+    return __to_latin1(data)
+}

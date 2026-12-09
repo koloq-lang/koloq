@@ -1,0 +1,593 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Time measurement: clocks (wall and monotonic), durations, interval measurement,
+deadlines and execution pause.
+
+`time` covers instants, durations and deadlines only; calendar handling (dates,
+time zones, ISO-8601 formatting/parsing) belongs to the `datetime` module
+(level 4), which consumes a `WallTime`. Explicit import: `import time`.
+
+`Deadline` is the cooperative alternative to an ambient `context`-style
+cancellation object: it is passed explicitly and checked at suspension points
+(the actor runtime has no substrate to enforce ambient cancellation).
+@since 1.0
+#/
+module time
+
+import root
+import stdext
+
+// Clock/sleep are provided by the runtime via SYS_* natives (nanoseconds int64).
+#require(library="base.kqs")
+
+// ---------------------------------------------------------------------------
+// Raw native clock bindings (nanoseconds int64). Not exported: the public API
+// wraps them in Duration / Instant / WallTime.
+// ---------------------------------------------------------------------------
+#native(function="sys_time", id=0x0402)
+fn sys_time() -> int64
+
+#native(function="sys_monotonic", id=0x0404)
+fn sys_monotonic() -> int64
+
+#native(function="sys_sleep", id=0x0403)
+fn sys_sleep(ns : int64)
+
+#native(function="sys_utc_offset", id=0x0405)
+fn sys_utc_offset() -> int64
+
+// Nanoseconds per larger unit (kept as module constants for clarity).
+const NANOS_PER_MICRO  : int64 = 1000
+const NANOS_PER_MILLI  : int64 = 1_000_000
+const NANOS_PER_SECOND : int64 = 1_000_000_000
+
+/#
+A duration (span of time), independent of any instant. Stored internally in
+nanoseconds for precision.
+@since 1.0
+#/
+export class Duration implements root.Comparable<Duration>, root.Equatable<Duration> {
+    // Internal representation: total nanoseconds.
+    var nanos : int64
+
+    /# Creates a zero duration. #/
+    fn init() var {
+        self.nanos = 0
+    }
+
+    // — Constructors (static factory methods) —
+
+    /#
+    Duration from a nanosecond count.
+    @param ns  The number of nanoseconds.
+    @returns   The duration.
+    #/
+    static fn from_nanos(ns : int64) -> Duration {
+        var d : Duration = Duration()
+        d.nanos = ns
+        return d
+    }
+
+    /#
+    Duration from a microsecond count.
+    @param us  The number of microseconds.
+    @returns   The duration.
+    #/
+    static fn from_micros(us : int64) -> Duration {
+        var d : Duration = Duration()
+        d.nanos = us * NANOS_PER_MICRO
+        return d
+    }
+
+    /#
+    Duration from a millisecond count.
+    @param ms  The number of milliseconds.
+    @returns   The duration.
+    #/
+    static fn from_millis(ms : int64) -> Duration {
+        var d : Duration = Duration()
+        d.nanos = ms * NANOS_PER_MILLI
+        return d
+    }
+
+    /#
+    Duration from a whole-second count.
+    @param s  The number of seconds.
+    @returns  The duration.
+    #/
+    static fn from_seconds(s : int64) -> Duration {
+        var d : Duration = Duration()
+        d.nanos = s * NANOS_PER_SECOND
+        return d
+    }
+
+    // — Accessors (conversions) —
+
+    /# @returns The duration in nanoseconds. #/
+    fn as_nanos() -> int64 {
+        return self.nanos
+    }
+
+    /# @returns The duration in milliseconds (truncated toward zero). #/
+    fn as_millis() -> int64 {
+        return self.nanos / NANOS_PER_MILLI
+    }
+
+    /# @returns The duration in seconds (fractional). #/
+    fn as_seconds() -> float64 {
+        return cast<float64>(self.nanos) / cast<float64>(NANOS_PER_SECOND)
+    }
+
+    /#
+    Reads a duration written as systemd.time(7) writes one: one or more
+    `<number><unit>`, blanks between them allowed, a number with an optional fraction.
+    The units: `ns`, `us` (`µs`), `ms`, `s`, `min` (`m`), `h`, `d`, `w`, `M` (a month,
+    30.44 days), `y` (a year, 365.25 days), each with its long names (`sec`, `seconds`,
+    `minutes`, `hr`, `hours`, `days`, `weeks`, `months`, `years`, …); case counts (`M` is
+    a month, `m` a minute). A fraction beyond nine digits is cut.
+    @param text  The duration: `"55s"`, `"5day 20s"`, `"1h 30min"`, `"1.5h"`, `"500ms"`.
+    @returns     The duration.
+    @throws TimeException  When the text is no duration: empty, a number without a unit
+                           (systemd reads seconds; Koloq asks for the unit), a sign, an
+                           unknown unit, `infinity`, or longer than an `int64` of
+                           nanoseconds (some 292 years).
+    @example
+    ```koloq
+    io.println("{time.Duration.parse("1h 30min").as_millis()}")   // prints 5400000
+    ```
+    #/
+    static fn parse(text : string) -> Duration {
+        var ns : int64 = __span_ns(text)
+        if ns < 0 {
+            throw TimeException("not a duration: '" + text + "' (a number and its unit: \"30s\", \"1h 30min\")")
+        }
+        return Duration.from_nanos(ns)
+    }
+
+    /#
+    The duration written as `parse` reads it, largest unit first, each unit once:
+    `"1h 30min"`, `"2d 3h"`, `"500ms"`, `"0s"`. A negative duration is written with a
+    `-` before it, which `parse` does not read back.
+    @returns  The text of the duration.
+    #/
+    fn to_span() -> string {
+        if self.nanos == 0 {
+            return "0s"
+        }
+        var rest : int64 = self.nanos
+        var sign : string = ""
+        if rest < 0 {
+            sign = "-"
+            rest = 0 - rest
+        }
+        var names : array<string> = ["y", "month", "w", "d", "h", "min", "s", "ms", "us", "ns"]
+        var sizes : array<int64> = [31_557_600_000_000_000, 2_629_800_000_000_000, 604_800_000_000_000, 86_400_000_000_000,
+                                    3_600_000_000_000, 60_000_000_000, 1_000_000_000, 1_000_000, 1000, 1]
+        var parts : array<string> = []
+        var i : int32 = 0
+        while i < names.len() {
+            var n : int64 = rest / sizes[i]
+            if n > 0 {
+                parts.append("{n}" + names[i])
+                rest = rest - n * sizes[i]
+            }
+            i += 1
+        }
+        return sign + parts.join(" ")
+    }
+
+    // — Arithmetic and comparison (overloaded operators, guide §34) —
+
+    /#
+    Sum of two durations.
+    @param other  The other duration.
+    @returns      `self + other`.
+    #/
+    operator +(other : Duration) -> Duration {
+        return Duration.from_nanos(self.nanos + other.nanos)
+    }
+
+    /#
+    Difference of two durations.
+    @param other  The other duration.
+    @returns      `self - other`.
+    #/
+    operator -(other : Duration) -> Duration {
+        return Duration.from_nanos(self.nanos - other.nanos)
+    }
+
+    /#
+    Strictly-less-than comparison.
+    @param other  The other duration.
+    @returns      `self < other`.
+    #/
+    operator <(other : Duration) -> bool {
+        return self.nanos < other.nanos
+    }
+
+    /#
+    Strictly-greater-than comparison.
+    @param other  The other duration.
+    @returns      `self > other`.
+    #/
+    operator >(other : Duration) -> bool {
+        return self.nanos > other.nanos
+    }
+
+    /#
+    Equality comparison.
+    @param other  The other duration.
+    @returns      `self == other`.
+    #/
+    operator ==(other : Duration) -> bool {
+        return self.nanos == other.nanos
+    }
+}
+
+/#
+A point on the monotonic clock (never goes backwards), used to measure an
+interval. The difference of two instants is a `Duration`. Distinct from
+`Duration` on purpose (no accidental mixing of instant and span).
+@since 1.0
+#/
+export class Instant {
+    // Monotonic clock reading in nanoseconds.
+    var nanos : int64
+
+    /# Creates an instant at the monotonic-clock origin (zero). #/
+    fn init() var {
+        self.nanos = 0
+    }
+
+    /#
+    Creates an instant from a raw monotonic nanosecond reading.
+    @param ns  The monotonic reading in nanoseconds.
+    @returns   The instant.
+    #/
+    static fn from_nanos(ns : int64) -> Instant {
+        var i : Instant = Instant()
+        i.nanos = ns
+        return i
+    }
+
+    /#
+    Time elapsed since this instant.
+    @returns  The duration between this instant and now.
+    #/
+    fn elapsed() -> Duration {
+        return Duration.from_nanos(sys_monotonic() - self.nanos)
+    }
+
+    /#
+    Duration between this instant and an earlier one.
+    @param earlier  The earlier instant.
+    @returns        The elapsed duration (`self - earlier`).
+    #/
+    fn since(earlier : Instant) -> Duration {
+        return Duration.from_nanos(self.nanos - earlier.nanos)
+    }
+}
+
+/#
+A point in time by which an operation is expected to complete, on the monotonic
+clock. Built from a `Duration` (relative — `Deadline.after`) or an `Instant`
+(absolute — `Deadline.at`), and passed **explicitly** down a call chain: each
+layer bounds its own waits with `deadline.remaining_millis()` (feeding
+`net.socket`'s `set_timeout` or the `all_responses` / `first_response` timeout overloads)
+and stops once `expired()`.
+
+**Cooperative only.** A `Deadline` carries no signal: it never interrupts a
+blocked system call or a running loop — callers test it at their own suspension
+points. It replaces an ambient `context`-style cancellation object, which the
+actor runtime has no substrate to enforce.
+@since 1.0
+#/
+export class Deadline {
+    // Absolute monotonic-clock reading, in nanoseconds, at which the deadline falls.
+    var nanos : int64
+
+    /# Creates a deadline at the monotonic-clock origin — already expired. #/
+    fn init() var {
+        self.nanos = 0
+    }
+
+    /#
+    A deadline `span` from now.
+    @param span  How far in the future the deadline falls.
+    @returns     The deadline.
+    #/
+    static fn after(span : Duration) -> Deadline {
+        var d : Deadline = Deadline()
+        d.nanos = sys_monotonic() + span.as_nanos()
+        return d
+    }
+
+    /#
+    A deadline at a specific monotonic instant.
+    @param instant  The instant the deadline falls on.
+    @returns        The deadline.
+    #/
+    static fn at(instant : Instant) -> Deadline {
+        var d : Deadline = Deadline()
+        d.nanos = instant.nanos
+        return d
+    }
+
+    /#
+    The monotonic instant this deadline falls on.
+    @returns  The instant.
+    #/
+    fn instant() -> Instant {
+        return Instant.from_nanos(self.nanos)
+    }
+
+    /#
+    Whether the deadline has passed.
+    @returns  `true` once now is at or past the deadline.
+    #/
+    fn expired() -> bool {
+        return sys_monotonic() >= self.nanos
+    }
+
+    /#
+    Time left until the deadline, clamped to zero once it has passed (never
+    negative).
+    @returns  The remaining duration.
+    #/
+    fn remaining() -> Duration {
+        var left : int64 = self.nanos - sys_monotonic()
+        if left < 0 {
+            return Duration.from_nanos(0)
+        }
+        return Duration.from_nanos(left)
+    }
+
+    /#
+    Milliseconds left until the deadline (`0` once it has passed) — the form
+    expected by `net.socket`'s `set_timeout` and the `all_responses` / `first_response`
+    timeout overloads.
+    @returns  The remaining milliseconds.
+    #/
+    fn remaining_millis() -> int64 {
+        return self.remaining().as_millis()
+    }
+}
+
+/#
+A calendar instant on the wall clock (since the Unix epoch), with the local
+time-zone offset. Returned by `now()`. Bridges to the `datetime` module
+(level 4), which performs the full calendar analysis.
+@since 1.0
+#/
+export class WallTime {
+    // Wall-clock nanoseconds since the Unix epoch (1970-01-01 UTC).
+    var epoch_nanos : int64
+    // Local time-zone offset from UTC, in nanoseconds (positive east of UTC).
+    var offset_nanos : int64
+
+    /# Creates a wall time at the Unix epoch with a zero offset. #/
+    fn init() var {
+        self.epoch_nanos = 0
+        self.offset_nanos = 0
+    }
+
+    /#
+    Creates a wall time from raw epoch and offset nanosecond values.
+    @param epoch_nanos   Nanoseconds since the Unix epoch (UTC).
+    @param offset_nanos  Local time-zone offset from UTC, in nanoseconds.
+    @returns             The wall time.
+    #/
+    static fn from_nanos(epoch_nanos : int64, offset_nanos : int64) -> WallTime {
+        var w : WallTime = WallTime()
+        w.epoch_nanos = epoch_nanos
+        w.offset_nanos = offset_nanos
+        return w
+    }
+
+    /#
+    Time elapsed since the Unix epoch (1970-01-01 UTC).
+    @returns  The duration since the epoch.
+    #/
+    fn since_epoch() -> Duration {
+        return Duration.from_nanos(self.epoch_nanos)
+    }
+
+    /#
+    Local time-zone offset from UTC.
+    @returns  The offset (positive east of UTC).
+    #/
+    fn utc_offset() -> Duration {
+        return Duration.from_nanos(self.offset_nanos)
+    }
+
+    /#
+    Difference between two wall-clock instants.
+    @param earlier  The earlier instant.
+    @returns        The elapsed duration (`self - earlier`).
+    #/
+    fn since(earlier : WallTime) -> Duration {
+        return Duration.from_nanos(self.epoch_nanos - earlier.epoch_nanos)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clock and pause functions.
+// ---------------------------------------------------------------------------
+
+/#
+Current wall-clock instant (since the Unix epoch, with the local time-zone
+offset). Not monotonic — may jump if the system clock is adjusted; use
+`monotonic()` to measure intervals.
+@returns  The current wall-clock instant.
+#/
+export fn now() -> WallTime {
+    return WallTime.from_nanos(sys_time(), sys_utc_offset())
+}
+
+/#
+Reads the monotonic clock (never goes backwards; for measuring intervals).
+@returns  A monotonic instant.
+#/
+export fn monotonic() -> Instant {
+    return Instant.from_nanos(sys_monotonic())
+}
+
+/#
+Suspends execution for the given duration. A duration <= 0 is a no-op.
+@param d  The pause duration.
+#/
+export fn sleep(d : Duration) {
+    sys_sleep(d.as_nanos())
+}
+
+/#
+Reads a duration written as systemd.time(7) writes one, in milliseconds: the grammar of
+`Duration.parse`, the part below a millisecond cut. A timer's delay and a calendar's
+period are written so, as are the times of an actor's descriptor.
+@param text  The duration: `"5day 20s"`, `"1h 30min"`, `"500ms"`.
+@returns     The duration in milliseconds.
+@throws TimeException  When the text is no duration (see `Duration.parse`).
+@example
+```koloq
+io.println("{time.span("5day 20s")}")   // prints 432020000
+```
+@since 1.0
+#/
+export fn span(text : string) -> int64 {
+    return Duration.parse(text).as_millis()
+}
+
+/#
+A text that is no duration (`Duration.parse`, `span`).
+@since 1.0
+#/
+export class TimeException extends root.Exception {
+    /#
+    Creates the exception.
+    @param message  What the text was, and the form expected.
+    #/
+    fn init(message : string) {
+        super.init()
+        self.message = message
+    }
+}
+
+// The units of a duration, each name matched whole (`m` is no prefix of `ms`): the same
+// table as the VM's descriptors read (vm/src/core/timespan.c). Both are tested on
+// tests/lang/modules/time/data/spans.txt.
+fn __span_unit(name : string) -> int64 {
+    // `µs` is the MICRO SIGN, U+00B5; `μs` the GREEK SMALL LETTER MU, U+03BC
+    if name == "nsec" or name == "ns" {
+        return 1
+    }
+    if name == "usec" or name == "us" or name == "µs" or name == "μs" {
+        return 1000
+    }
+    if name == "msec" or name == "ms" {
+        return 1_000_000
+    }
+    if name == "seconds" or name == "second" or name == "sec" or name == "s" {
+        return 1_000_000_000
+    }
+    if name == "minutes" or name == "minute" or name == "min" or name == "m" {
+        return 60_000_000_000
+    }
+    if name == "hours" or name == "hour" or name == "hr" or name == "h" {
+        return 3_600_000_000_000
+    }
+    if name == "days" or name == "day" or name == "d" {
+        return 86_400_000_000_000
+    }
+    if name == "weeks" or name == "week" or name == "w" {
+        return 604_800_000_000_000
+    }
+    if name == "months" or name == "month" or name == "M" {
+        return 2_629_800_000_000_000
+    }
+    if name == "years" or name == "year" or name == "y" {
+        return 31_557_600_000_000_000
+    }
+    return 0
+}
+
+// The duration `text` in nanoseconds, or -1 when it is none. It reads code points, the VM
+// bytes: the two micro signs are letters to both (a code point, or a byte, from 128).
+fn __span_ns(text : string) -> int64 {
+    var limit : int64 = 9_223_372_036_854_775_807
+    var b : array<int32> = []
+    for var c in text.chars() {
+        b.append(cast<int32>(c))
+    }
+    var n : int32 = b.len()
+    var total : int64 = 0
+    var i : int32 = 0
+    var parts : int32 = 0
+    while i < n and (b[i] == 32 or b[i] == 9) {
+        i += 1
+    }
+    while i < n {
+        var whole : int64 = 0
+        var digits : int32 = 0
+        while i < n and b[i] >= 48 and b[i] <= 57 {
+            var d : int64 = cast<int64>(b[i]) - 48
+            if whole > (limit - d) / 10 {
+                return -1
+            }
+            whole = whole * 10 + d
+            digits += 1
+            i += 1
+        }
+        var frac : int64 = 0
+        var scale : int64 = 1
+        var frac_digits : int32 = 0
+        if i < n and b[i] == 46 {
+            i += 1
+            while i < n and b[i] >= 48 and b[i] <= 57 {
+                if frac_digits < 9 {
+                    frac = frac * 10 + (cast<int64>(b[i]) - 48)
+                    scale *= 10
+                }
+                frac_digits += 1
+                i += 1
+            }
+            if frac_digits == 0 {
+                return -1
+            }
+        }
+        if digits == 0 and frac_digits == 0 {
+            return -1
+        }
+        while i < n and (b[i] == 32 or b[i] == 9) {
+            i += 1
+        }
+        var start : int32 = i
+        while i < n and ((b[i] >= 97 and b[i] <= 122) or (b[i] >= 65 and b[i] <= 90) or b[i] >= 128) {
+            i += 1
+        }
+        var unit : int64 = __span_unit(text.substring(start, i))
+        if unit == 0 {
+            return -1
+        }
+        if whole > limit / unit {
+            return -1
+        }
+        var fraction : int64 = (unit / scale) * frac + ((unit % scale) * frac) / scale
+        if whole * unit > limit - fraction {
+            return -1
+        }
+        var part : int64 = whole * unit + fraction
+        if part > limit - total {
+            return -1
+        }
+        total = total + part
+        parts += 1
+        while i < n and (b[i] == 32 or b[i] == 9) {
+            i += 1
+        }
+    }
+    if parts == 0 {
+        return -1
+    }
+    return total
+}

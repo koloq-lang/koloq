@@ -1,0 +1,334 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.frontend.sema: the flow of a body: what terminates, breaks, yields; the variables of loops.
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+
+/#
+Whether `v`, returned or put where it outlives the function -- an attribute, a
+variable of the module --, is the address of one of the function's own
+variables or parameters, gone when it returns: an error then.
+#/
+fn _refuses_escape(var s : Sema, n : int32, v : int32) -> bool {
+    if s.values.codes[v] != kqtc.frontend.syntax.SYN_ADDRESS_OF_OPERAND or not s.addressed.contains(v) {
+        return false
+    }
+    var held : int32 = s.addressed[v]
+    var held_kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[held]
+    if held_kind != kqtc.frontend.ast.NodeKind.ARGUMENT and not (held_kind == kqtc.frontend.ast.NodeKind.VAR_DECL and s.local_decl.contains(held) and kqtc.frontend.sema.member_of(s, held) < 0) {
+        return false
+    }
+    s.error(n, kqtc.frontend.sema.INVALID_ADDRESS, "The address of '" + s.name_of(held) + "' cannot leave its function: the variable is gone when the function returns")
+    return true
+}
+
+/#
+Whether every path through the block `block` ends in a `return` or a `throw`
+(a `return` at any depth is not enough: a function falling off
+its end would give back what its frame held). An `if` ends with its `else`, a `match`
+with its default or every member of its enum or variant, a `while true` with no `break` of its own, a `try` with its
+`catch` clauses.
+#/
+/# Whether every path of `block` ends by a `return` or a `throw` (spec 6.6 rule 3): the code
+   generator then writes no `ret` after it in a function with a result. #/
+export fn terminates(s : Sema, block : int32) -> bool {
+    return kqtc.frontend.sema._terminates(s, block)
+}
+
+fn _terminates(s : Sema, block : int32) -> bool {
+    if block < 0 {
+        return false
+    }
+    for var n in s.tree.children(block, kqtc.frontend.ast.Role.STATEMENTS) {
+        if kqtc.frontend.sema._statement_terminates(s, n) {
+            return true
+        }
+    }
+    return false
+}
+
+fn _statement_terminates(s : Sema, n : int32) -> bool {
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+    if kind == kqtc.frontend.ast.NodeKind.RETURN_STMT or kind == kqtc.frontend.ast.NodeKind.THROW_STMT or kind == kqtc.frontend.ast.NodeKind.RETHROW_STMT {
+        return true
+    }
+    if kind == kqtc.frontend.ast.NodeKind.BLOCK {
+        return kqtc.frontend.sema._terminates(s, n)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.IF_STMT {
+        var other : int32 = s.tree.child(n, kqtc.frontend.ast.Role.ELSE)
+        return other >= 0 and kqtc.frontend.sema._terminates(s, s.tree.child(n, kqtc.frontend.ast.Role.THEN)) and kqtc.frontend.sema._terminates(s, other)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.WHILE_STMT {
+        // `while true` with no `break` of its own never ends but by a return.
+        var condition : int32 = s.tree.child(n, kqtc.frontend.ast.Role.CONDITION)
+        var lit : int32 = condition
+        if condition >= 0 and s.tree.kinds[condition] != kqtc.frontend.ast.NodeKind.LIT_BOOL {
+            var parts : array<int32> = s.tree.children(condition, kqtc.frontend.ast.Role.PARTS)
+            lit = -1
+            if parts.len() == 1 {
+                lit = parts[0]
+            }
+        }
+        var endless : bool = lit >= 0 and s.tree.kinds[lit] == kqtc.frontend.ast.NodeKind.LIT_BOOL and s.tree.flag(lit, kqtc.frontend.ast.Attr.VALUE_BOOL)
+        return endless and not kqtc.frontend.sema._breaks(s, s.tree.child(n, kqtc.frontend.ast.Role.BLOCK))
+    }
+    if kind == kqtc.frontend.ast.NodeKind.MATCH_STMT {
+        var branches : array<int32> = s.tree.children(n, kqtc.frontend.ast.Role.CASES)
+        var defaulted : bool = false
+        for var branch in branches {
+            if not kqtc.frontend.sema._terminates(s, s.tree.child(branch, kqtc.frontend.ast.Role.BLOCK)) {
+                return false
+            }
+            var pattern : int32 = s.tree.child(branch, kqtc.frontend.ast.Role.PATTERN)
+            // a guarded `_` may not run: it is no default
+            if pattern >= 0 and s.tree.child(branch, kqtc.frontend.ast.Role.CONDITION) < 0 {
+                for var item in s.tree.children(pattern, kqtc.frontend.ast.Role.ITEMS) {
+                    if s.tree.kinds[item] == kqtc.frontend.ast.NodeKind.PATTERN_DEFAULT {
+                        defaulted = true
+                    }
+                }
+            }
+        }
+        // complete: `_`, or every member of its enum or variant (match.kq)
+        return branches.len() > 0 and (defaulted or s.complete_matches.contains(n))
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TRY_STMT {
+        if not kqtc.frontend.sema._terminates(s, s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)) {
+            return false
+        }
+        for var clause in s.tree.children(n, kqtc.frontend.ast.Role.CATCHES) {
+            if not kqtc.frontend.sema._terminates(s, s.tree.child(clause, kqtc.frontend.ast.Role.BLOCK)) {
+                return false
+            }
+        }
+        return true
+    }
+    return false
+}
+
+/# Whether the block `block` holds a `break` of the loop it is the body of (not one of a loop nested in it). #/
+fn _breaks(s : Sema, block : int32) -> bool {
+    if block < 0 {
+        return false
+    }
+    for var n in s.tree.children(block, kqtc.frontend.ast.Role.STATEMENTS) {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+        if kind == kqtc.frontend.ast.NodeKind.BREAK_STMT {
+            return true
+        }
+        if kind == kqtc.frontend.ast.NodeKind.WHILE_STMT or kind == kqtc.frontend.ast.NodeKind.FOR_STMT {
+            continue
+        }
+        if kind == kqtc.frontend.ast.NodeKind.BLOCK and kqtc.frontend.sema._breaks(s, n) {
+            return true
+        }
+        if kind == kqtc.frontend.ast.NodeKind.IF_STMT and (kqtc.frontend.sema._breaks(s, s.tree.child(n, kqtc.frontend.ast.Role.THEN)) or kqtc.frontend.sema._breaks(s, s.tree.child(n, kqtc.frontend.ast.Role.ELSE))) {
+            return true
+        }
+        if kind == kqtc.frontend.ast.NodeKind.MATCH_STMT {
+            for var branch in s.tree.children(n, kqtc.frontend.ast.Role.CASES) {
+                if kqtc.frontend.sema._breaks(s, s.tree.child(branch, kqtc.frontend.ast.Role.BLOCK)) {
+                    return true
+                }
+            }
+        }
+        if kind == kqtc.frontend.ast.NodeKind.TRY_STMT {
+            if kqtc.frontend.sema._breaks(s, s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)) {
+                return true
+            }
+            for var clause in s.tree.children(n, kqtc.frontend.ast.Role.CATCHES) {
+                if kqtc.frontend.sema._breaks(s, s.tree.child(clause, kqtc.frontend.ast.Role.BLOCK)) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+/# Whether the block `block` holds a `yield`, at any depth of its `if`, loop, `match` and `try` blocks (`has_yield_statement`). #/
+fn _yields(s : Sema, block : int32) -> bool {
+    if block < 0 {
+        return false
+    }
+    for var n in s.tree.children(block, kqtc.frontend.ast.Role.STATEMENTS) {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+        if kind == kqtc.frontend.ast.NodeKind.YIELD_STMT {
+            return true
+        }
+        if kind == kqtc.frontend.ast.NodeKind.IF_STMT {
+            if kqtc.frontend.sema._yields(s, s.tree.child(n, kqtc.frontend.ast.Role.THEN)) or kqtc.frontend.sema._yields(s, s.tree.child(n, kqtc.frontend.ast.Role.ELSE)) {
+                return true
+            }
+        } else if (kind == kqtc.frontend.ast.NodeKind.WHILE_STMT or kind == kqtc.frontend.ast.NodeKind.FOR_STMT) and kqtc.frontend.sema._yields(s, s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)) {
+            return true
+        } else if kind == kqtc.frontend.ast.NodeKind.MATCH_STMT {
+            for var branch in s.tree.children(n, kqtc.frontend.ast.Role.CASES) {
+                if kqtc.frontend.sema._yields(s, s.tree.child(branch, kqtc.frontend.ast.Role.BLOCK)) {
+                    return true
+                }
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.TRY_STMT {
+            // Its block and its handlers: a `yield` there still makes a generator.
+            if kqtc.frontend.sema._yields(s, s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)) {
+                return true
+            }
+            for var clause in s.tree.children(n, kqtc.frontend.ast.Role.CATCHES) {
+                if kqtc.frontend.sema._yields(s, s.tree.child(clause, kqtc.frontend.ast.Role.BLOCK)) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+/# The type a generator gives at each turn: the element type of the iterator `t`, -1 when `t` is no iterator. #/
+fn _yielded(s : Sema, t : int32) -> int32 {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 or s.types.codes[tt] != kqtc.frontend.syntax.SYN_ITERATOR or s.types.counts[tt] == 0 {
+        return -1
+    }
+    return s.types.child(tt, 0)
+}
+
+/# `yield <value>`: in a function that returns an iterator, whose element type the value goes into. #/
+fn _yield(var s : Sema, n : int32, t : int32) -> bool {
+    var value_expr : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    if value_expr < 0 {
+        s.error(n, kqtc.frontend.sema.INVALID_RETURN, "Yield expression is missing")
+        return false
+    }
+    // A generator's `yield` leaves its function: the handlers of a `try` around it would not follow.
+    // A stream's waits in place, as an `await` does.
+    var streams : bool = s.body_returns and kqtc.frontend.sema.stream_element(s, s.body_return) >= 0
+    var up : int32 = s.tree.parents[n]
+    while not streams and up >= 0 and up != s.body_fn {
+        if s.tree.kinds[up] == kqtc.frontend.ast.NodeKind.TRY_STMT {
+            s.error(n, kqtc.frontend.sema.INVALID_RETURN, "A yield cannot be inside a try")
+            return false
+        }
+        up = s.tree.parents[up]
+    }
+    var v : int32 = kqtc.frontend.sema._statement_value(s, value_expr, t)
+    if v < 0 {
+        return false
+    }
+    if s.body_returns and s.body_return < 0 {
+        s.met_pending = true
+        return false
+    }
+    var element : int32 = -1
+    if s.body_returns {
+        element = kqtc.frontend.sema._yielded(s, s.body_return)
+        if streams {
+            element = kqtc.frontend.sema.stream_element(s, s.body_return)
+        }
+    }
+    if element < 0 {
+        s.error(n, kqtc.frontend.sema.INVALID_RETURN, "Yield statement is only allowed in a function returning an iterator, or in an actor method returning a stream")
+        return false
+    }
+    var before : int32 = s.reported
+    s.assign_override = -1
+    var fits : bool = kqtc.frontend.sema.assignable(s, v, element)
+    s.assign_override = -1
+    if not fits {
+        if not s.met_pending and not s.failed_since(before) {
+            s.error(n, kqtc.frontend.sema.INVALID_RETURN, "Returned value type does not match expected return type")
+        }
+        return false
+    }
+    if streams {
+        // a value given to the stream's reader crosses the actor's boundary, as a reply does
+        return kqtc.frontend.sema.handler_return(s, n, value_expr, element)
+    }
+    return true
+}
+
+/# Diagnostic codes of the statements of a body. #/
+export const INVALID_ASSIGNMENT : string = "KQC-E240"
+export const IMMUTABLE : string = "KQC-E241"
+export const INVALID_RETURN : string = "KQC-E242"
+export const SLICE_TARGET : string = "KQC-E243"
+
+/# Record that the variable `decl` is read at the node `id`, in a loop body being analysed. #/
+export fn note_loop_read(var s : Sema, decl : int32, id : int32) {
+    if s.tracking and s.loop_depth > 0 {
+        s.loop_reads.append(decl)
+        s.loop_read_nodes.append(id)
+    }
+}
+
+/# Record that the variable `decl` is assigned at the node `n`, in a loop body being analysed. #/
+export fn note_loop_assign(var s : Sema, decl : int32, n : int32) {
+    if s.tracking and s.loop_depth > 0 {
+        s.loop_assigns.append(decl)
+        s.loop_assign_nodes.append(n)
+    }
+}
+
+/# Whether the node `a` is written before the node `b`. #/
+fn _written_before(s : Sema, a : int32, b : int32) -> bool {
+    return s.tree.lines[a] < s.tree.lines[b] or (s.tree.lines[a] == s.tree.lines[b] and s.tree.columns[a] < s.tree.columns[b])
+}
+
+/#
+The body `block` of a loop, in the table `t`. A variable declared before the
+loop and moved in its body, still moved at its end, is moved when the next
+round starts: a read of it written before its `mov` in the body, with no
+assignment before that read, uses a moved value -- the
+statements are otherwise met once, in the order they are written.
+#/
+export fn loop_body(var s : Sema, block : int32, t : int32) -> bool {
+    var moved_before : map<int32, int32> = {}
+    for var d in s.moved.keys() {
+        moved_before[d] = s.moved[d]
+    }
+    var reads_mark : int32 = s.loop_reads.len()
+    var assigns_mark : int32 = s.loop_assigns.len()
+    s.loop_depth = s.loop_depth + 1
+    var ok : bool = kqtc.frontend.sema._block(s, block, t)
+    s.loop_depth = s.loop_depth - 1
+    if ok and s.tracking and block >= 0 {
+        for var decl in s.moved.keys() {
+            if decl in moved_before or not kqtc.frontend.sema._written_before(s, decl, block) {
+                continue
+            }
+            var mov_node : int32 = s.moved[decl]
+            var r : int32 = reads_mark
+            while r < s.loop_reads.len() {
+                var read : int32 = s.loop_read_nodes[r]
+                if s.loop_reads[r] == decl and kqtc.frontend.sema._written_before(s, read, mov_node) {
+                    var reloaded : bool = false
+                    var k : int32 = assigns_mark
+                    while k < s.loop_assigns.len() {
+                        if s.loop_assigns[k] == decl and kqtc.frontend.sema._written_before(s, s.loop_assign_nodes[k], read) {
+                            reloaded = true
+                        }
+                        k = k + 1
+                    }
+                    if not reloaded {
+                        kqtc.frontend.sema.report_moved(s, read, decl)
+                        ok = false
+                        break
+                    }
+                }
+                r = r + 1
+            }
+            if not ok {
+                break
+            }
+        }
+    }
+    if s.loop_depth == 0 {
+        s.loop_reads = []
+        s.loop_read_nodes = []
+        s.loop_assigns = []
+        s.loop_assign_nodes = []
+    }
+    return ok
+}

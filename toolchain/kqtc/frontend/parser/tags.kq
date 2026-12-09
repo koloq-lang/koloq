@@ -1,0 +1,195 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module kqtc.frontend.parser
+
+import text
+import kqtc.diag.diagnostic
+import kqtc.frontend.token
+import kqtc.frontend.ast
+import kqtc.frontend.lexer
+
+// The tags of a formatted string, read where the string is written: the
+// chain-head rewrite needs the block it is in.
+
+/# The parts of a formatted string, in order: a text, or the source of a tag and where it starts in the string. #/
+export class FormatParts {
+    var is_tag : array<bool>
+    var texts : array<string>
+    var starts : array<int32>
+
+    fn init() var {
+        self.is_tag = []
+        self.texts = []
+        self.starts = []
+    }
+
+    fn add(tag : bool, content : string, start : int32) var {
+        self.is_tag.append(tag)
+        self.texts.append(content)
+        self.starts.append(start)
+    }
+}
+
+/#
+Split a formatted string into texts and tags (`_split_fmt_string`). A doubled
+brace in a text is one brace; braces nest inside a tag; a tag the string ends
+in is kept as a tag.
+#/
+export fn split_format(source : string) -> FormatParts {
+    var parts : FormatParts = FormatParts()
+    var current : text.StringBuilder = text.StringBuilder()
+    var filled : bool = false
+    var in_tag : bool = false
+    var depth : int32 = 0
+    var start : int32 = 0
+    var n : int32 = source.len()
+    var i : int32 = 0
+    while i < n {
+        var c : char = source.char_at(i)
+        if not in_tag {
+            if c == '{' {
+                if i + 1 < n and source.char_at(i + 1) == '{' {
+                    current.append(cast<string>(c))
+                    filled = true
+                    i = i + 2
+                    continue
+                }
+                if filled {
+                    parts.add(false, current.to_string(), start)
+                    current = text.StringBuilder()
+                    filled = false
+                }
+                in_tag = true
+                start = i + 1
+                depth = 1
+                i = i + 1
+                continue
+            }
+            if c == '}' and i + 1 < n and source.char_at(i + 1) == '}' {
+                current.append(cast<string>(c))
+                filled = true
+                i = i + 2
+                continue
+            }
+            current.append(cast<string>(c))
+            filled = true
+            i = i + 1
+            continue
+        }
+        if c == '{' {
+            depth = depth + 1
+        } else if c == '}' {
+            depth = depth - 1
+            if depth == 0 {
+                parts.add(true, current.to_string().trim(), start)
+                current = text.StringBuilder()
+                filled = false
+                in_tag = false
+                start = i + 1
+                i = i + 1
+                continue
+            }
+        }
+        current.append(cast<string>(c))
+        filled = true
+        i = i + 1
+    }
+    if filled {
+        parts.add(in_tag, current.to_string(), start)
+    }
+    return parts
+}
+
+/#
+Where the format of a tag starts (`_split_expr`): the first `:` outside
+parentheses and brackets -- a slice has one -- that is not the one of `/:`;
+-1 for a tag without a format.
+#/
+export fn format_colon(tag : string) -> int32 {
+    var depth : int32 = 0
+    var i : int32 = 0
+    while i < tag.len() {
+        var c : char = tag.char_at(i)
+        if c == '(' or c == '[' {
+            depth = depth + 1
+        } else if c == ')' or c == ']' {
+            if depth > 0 {
+                depth = depth - 1
+            }
+        } else if c == ':' and depth == 0 {
+            if i == 0 or tag.char_at(i - 1) != '/' {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# The source of the expression of the tag `tag`: before its format, if it has one. #/
+export fn tag_source(tag : string) -> string {
+    var trimmed : string = tag.trim()
+    var colon : int32 = kqtc.frontend.parser.format_colon(trimmed)
+    if colon >= 0 {
+        return trimmed.substring(0, colon).trim()
+    }
+    return trimmed
+}
+
+/#
+Read the tags of the string literal `n` (not raw) as the analysis reads them,
+each an expression under `n` (role `tags`), in the block being parsed: a
+chain on a literal in a tag gets its variable there. When a tag does not
+parse, none is kept and nothing is reported: the analysis reads them again
+and reports what it finds, as before.
+#/
+fn _parse_tags(var p : Parser, n : int32) {
+    var source : string = p.tree.texts[n]
+    if not source.contains("{{") {
+        return
+    }
+    var parts : FormatParts = kqtc.frontend.parser.split_format(source)
+    var exprs : array<int32> = []
+    var decls : array<int32> = []
+    var lazies : array<int32> = []
+    var counter : int32 = p.chain_counter
+    var i : int32 = 0
+    while i < parts.texts.len() {
+        if not parts.is_tag[i] {
+            i = i + 1
+            continue
+        }
+        var bag : kqtc.diag.diagnostic.DiagnosticBag = kqtc.diag.diagnostic.DiagnosticBag(kqtc.diag.diagnostic.DEFAULT_LIMIT)
+        var lexer : kqtc.frontend.lexer.Lexer = kqtc.frontend.lexer.Lexer(p.file, kqtc.frontend.parser.tag_source(parts.texts[i]), bag, p.tree.lines[n] - 1, p.tree.columns[n] + parts.starts[i])
+        var tokens : kqtc.frontend.token.Tokens = lexer.tokenize()
+        if bag.items.len() > 0 {
+            return
+        }
+        var sub : Parser = Parser(p.file, tokens, bag)
+        sub.block_stack = p.block_stack
+        sub.lazy_depth = p.lazy_depth
+        sub.constant_depth = p.constant_depth
+        sub.chain_counter = counter
+        sub.deferring = true
+        var e : int32 = kqtc.frontend.parser.parse_tag_expression(sub, p.tree)
+        if e < 0 or bag.items.len() > 0 {
+            return
+        }
+        counter = sub.chain_counter
+        exprs.append(e)
+        decls.extend(sub.deferred)
+        lazies.extend(sub.lazy_pending)
+        i = i + 1
+    }
+    // Every tag read: the variables of their chains in their blocks, the tags under the string.
+    p.chain_counter = counter
+    p.lazy_pending.extend(lazies)
+    var k : int32 = 0
+    while k + 1 < decls.len() {
+        p.attach(decls[k + 1], kqtc.frontend.ast.Role.DECLARATIONS, decls[k])
+        k = k + 2
+    }
+    for var e in exprs {
+        p.attach(n, kqtc.frontend.ast.Role.TAGS, e)
+    }
+}

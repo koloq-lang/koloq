@@ -1,0 +1,257 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Micro-benchmarking (sub-module `test.bench`): measure the per-operation cost of
+a piece of code by running it many times and dividing. The counterpart of Go's
+`testing.B` / Rust's `#[bench]` / JMH. Explicit import: `import test.bench`.
+
+Pure Koloq, no natives — built over `time` (`time.monotonic()` /
+`Instant.elapsed()`) and `io` (the text report).
+
+The benchmark body is a named `fn()` performing **one** unit of work; the
+framework calls it an automatically-tuned number of times so the whole run
+lasts about `min_millis` (default 1000 ms), then reports `ns/op`. Because Koloq
+has no closures, per-iteration inputs must be reachable from globals or rebuilt
+inside the body (keep that setup cheap, or it dominates the measurement).
+@since 1.0
+#/
+module test.bench
+
+import root
+import stdext
+import time
+import io
+
+/# Default target wall-clock time for one benchmark, in milliseconds. #/
+export const DEFAULT_MIN_MILLIS : int64 = 1000
+// Hard cap on the iteration count, so a near-zero-cost body still terminates.
+const MAX_ITERATIONS : int64 = 1_000_000_000
+// Cap on how fast the iteration count may grow between rounds.
+const MAX_GROWTH : int64 = 100
+const NANOS_PER_MILLI : int64 = 1_000_000
+
+/#
+Outcome of one benchmark run.
+@field name         The benchmark name.
+@field iterations   How many times the body was called in the timed round.
+@field total_nanos  Wall-clock nanoseconds for that round.
+@field ns_per_op    `total_nanos / iterations` — the headline figure.
+@since 1.0
+#/
+export struct BenchResult {
+    name        : string,
+    iterations  : int64,
+    total_nanos : int64,
+    ns_per_op   : int64
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (defined before their callers).
+// ---------------------------------------------------------------------------
+
+// Call `body` `n` times; return the elapsed nanoseconds.
+fn __measure(body : fn(), n : int64) -> int64 {
+    var t0 : time.Instant = time.monotonic()
+    var i : int64 = 0
+    while i < n {
+        body()
+        i = i + 1
+    }
+    var d : time.Duration = t0.elapsed()
+    return d.as_nanos()
+}
+
+// Predict the iteration count for the next round from the last (n, elapsed),
+// aiming for `target_ns` total, with +20% headroom and a growth cap.
+fn __next_n(n : int64, elapsed_ns : int64, target_ns : int64) -> int64 {
+    var cap : int64 = n * MAX_GROWTH
+    var next : int64 = cap
+    if elapsed_ns > 0 {
+        var est : int64 = (target_ns * n) / elapsed_ns
+        est = est + est / 5
+        if est < cap {
+            next = est
+        }
+    }
+    if next <= n {
+        next = n + 1
+    }
+    if next > MAX_ITERATIONS {
+        next = MAX_ITERATIONS
+    }
+    return next
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark
+// ---------------------------------------------------------------------------
+
+/#
+A single named benchmark. Build one with a name and a `fn()` body, optionally
+lower the target time, then `run()`.
+@since 1.0
+#/
+export class Benchmark {
+    /# The benchmark name (appears in the report). #/
+    var name : string
+    private var _body : fn()
+    private var _min_millis : int64
+
+    /#
+    Builds a benchmark.
+    @param name  The benchmark name.
+    @param body  A `fn()` doing one unit of the work to measure.
+    #/
+    fn init(name : string, body : fn()) var {
+        self.name = name
+        self._body = body
+        self._min_millis = DEFAULT_MIN_MILLIS
+    }
+
+    /#
+    Sets the target total wall-clock time for the timed round (default
+    `DEFAULT_MIN_MILLIS`). Lower it for a quick estimate, raise it for a stabler
+    figure.
+    @param ms  The target time in milliseconds (>= 1).
+    #/
+    fn set_min_millis(ms : int64) var {
+        if ms < 1 {
+            self._min_millis = 1
+        } else {
+            self._min_millis = ms
+        }
+    }
+
+    /#
+    Runs the benchmark: repeatedly calls the body with a growing iteration
+    count until a timed round reaches the target time, then reports that round.
+    @returns  The `BenchResult` for the final (timed) round.
+    @since 1.0
+    #/
+    fn run() -> struct BenchResult {
+        var target_ns : int64 = self._min_millis * NANOS_PER_MILLI
+        var n : int64 = 1
+        var elapsed_ns : int64 = 0
+        var settled : bool = false
+        while not settled {
+            elapsed_ns = __measure(self._body, n)
+            if elapsed_ns >= target_ns or n >= MAX_ITERATIONS {
+                settled = true
+            } else {
+                n = __next_n(n, elapsed_ns, target_ns)
+            }
+        }
+        var per_op : int64 = 0
+        if n > 0 {
+            per_op = elapsed_ns / n
+        }
+        return { name: self.name, iterations: n, total_nanos: elapsed_ns, ns_per_op: per_op }
+    }
+}
+
+/#
+One-shot: build and run a benchmark with the default target time.
+@param name  The benchmark name.
+@param body  A `fn()` doing one unit of the work.
+@returns     The `BenchResult`.
+@since 1.0
+#/
+export fn bench(name : string, body : fn()) -> struct BenchResult {
+    var b : Benchmark = Benchmark(name, body)
+    return b.run()
+}
+
+/#
+Formats a `BenchResult` as a Go-style report line:
+`"<name>\t<iterations>\t<ns_per_op> ns/op"`.
+@param result  The result to format.
+@returns       The report line (no trailing newline).
+@since 1.0
+#/
+export fn format_result(result : struct BenchResult) -> string {
+    return "{result.name}\t{result.iterations}\t{result.ns_per_op} ns/op"
+}
+
+// ---------------------------------------------------------------------------
+// BenchRunner
+// ---------------------------------------------------------------------------
+
+/#
+Runs a set of benchmarks and prints one report line each. Registration mirrors
+`test.TestRunner` (manual `add`; a lambda captures by value: a result goes to a global).
+@since 1.0
+#/
+export class BenchRunner {
+    private var _names : array<string>
+    private var _bodies : array<fn()>
+    private var _min_millis : int64
+    /# Results of the last `run()` (empty before the first run). #/
+    var results : array<struct BenchResult>
+
+    /# Builds an empty runner. #/
+    fn init() var {
+        self._names = []
+        self._bodies = []
+        self._min_millis = DEFAULT_MIN_MILLIS
+        self.results = []
+    }
+
+    /#
+    Sets the target wall-clock time per benchmark. Read at `run()` time, so it
+    applies to every registered benchmark regardless of registration order.
+    @param ms  The target time in milliseconds (>= 1).
+    #/
+    fn set_min_millis(ms : int64) var {
+        if ms < 1 {
+            self._min_millis = 1
+        } else {
+            self._min_millis = ms
+        }
+    }
+
+    /#
+    Registers a benchmark.
+    @param name  The benchmark name.
+    @param body  A `fn()` doing one unit of the work.
+    #/
+    fn add(name : string, body : fn()) var {
+        self._names.append(name)
+        self._bodies.append(body)
+    }
+
+    /#
+    Runs every registered benchmark and collects the results.
+    @returns  One `BenchResult` per benchmark, in registration order.
+    @since 1.0
+    #/
+    fn run() var -> array<struct BenchResult> {
+        self.results = []
+        var i : int32 = 0
+        var n : int32 = self._names.len()
+        while i < n {
+            var b : Benchmark = Benchmark(self._names[i], self._bodies[i])
+            b.set_min_millis(self._min_millis)
+            self.results.append(b.run())
+            i = i + 1
+        }
+        return self.results
+    }
+
+    /#
+    Runs every benchmark, then prints each result line via `io`.
+    @returns  `0` (there is no failure notion for a benchmark; the value is for
+              symmetry with `test.TestRunner.run_and_report`).
+    @since 1.0
+    #/
+    fn run_and_report() var -> int32 {
+        var rs : array<struct BenchResult> = self.run()
+        var i : int32 = 0
+        var n : int32 = rs.len()
+        while i < n {
+            var r : struct BenchResult = rs[i]
+            io.println(format_result(r))
+            i = i + 1
+        }
+        return 0
+    }
+}

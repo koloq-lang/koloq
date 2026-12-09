@@ -1,0 +1,481 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+`.debug` section: a lossless model of the section
+(`doc/format/kqo.md`; `encode` /
+`decode`), able to re-encode what it decodes byte for byte.
+
+Layout (little-endian; a string is a u32 length followed by UTF-8 bytes):
+
+  magic "DBUG" (4) | version u16 | flags u16 | language u32 | line_count u32
+  string pool : see `kqtc.format.strings` (the section owns its pool)
+  file table  : n × (path_idx u32, language u8, [16-byte checksum when HAS_CHECKSUMS],
+                [package_idx u32 when HAS_PACKAGES])
+  line table  : n × (bc_offset u32, file_idx u16, line u32, [column u16 when HAS_COLUMNS])
+  scopes      : when HAS_SCOPES, n × (start u32, end u32, parent i32, kind u8, name_idx u32)
+  variables   : when HAS_VARIABLES, n × (name_idx u32, type_id u32, scope_idx u32,
+                location_kind u8, location i32, start u32, end u32)
+  inlines     : when HAS_INLINE, n × (call_site u32, name_idx u32, file u32, line u32)
+
+A scope with no name stores index 0. The pool keeps the order in which the
+producer added its strings (not derivable from the tables), so `encode` only
+appends the strings still missing, in the order `add_strings` adds them.
+
+@since 1.0
+#/
+module kqtc.format.debug
+
+import encoding.binary
+import kqtc.format.errors
+import kqtc.format.strings
+
+/# The language of the source, in the `language` field. #/
+export enum SourceLanguage {
+    UNKNOWN = 0,
+    NXA = 1,
+    KOLOQ_LANG = 2
+}
+
+/# The flags of a debug section header. #/
+export enum DebugFlag {
+    HAS_COLUMNS = 1,
+    HAS_SCOPES = 2,
+    HAS_VARIABLES = 4,
+    HAS_INLINE = 8,
+    HAS_CHECKSUMS = 16,
+    HAS_PACKAGES = 32
+}
+
+/# One source-line record: the byte offset of an instruction and the source
+   position it came from. #/
+export class LineEntry {
+    val bc_offset : uint32
+    val file_idx : uint16
+    val line : uint32
+    val column : uint16
+    fn init(bc_offset : uint32, file_idx : uint16, line : uint32, column : uint16) var {
+        self.bc_offset = bc_offset
+        self.file_idx = file_idx
+        self.line = line
+        self.column = column
+    }
+}
+
+/# A lexical scope: its bytecode range, parent scope index (-1 for none), kind and name. #/
+export class ScopeEntry {
+    var start : uint32
+    var end_offset : uint32
+    var parent : int32
+    var kind : uint8
+    var name : string
+    fn init(start : uint32, end_offset : uint32, parent : int32, kind : uint8, name : string) var {
+        self.start = start
+        self.end_offset = end_offset
+        self.parent = parent
+        self.kind = kind
+        self.name = name
+    }
+}
+
+/# Where a variable lives over a bytecode range. #/
+export class VariableEntry {
+    var name : string
+    var type_id : uint32
+    var scope_idx : uint32
+    var location_kind : uint8
+    var location : int32
+    var start : uint32
+    var end_offset : uint32
+    fn init(name : string, type_id : uint32, scope_idx : uint32, location_kind : uint8, location : int32, start : uint32, end_offset : uint32) var {
+        self.name = name
+        self.type_id = type_id
+        self.scope_idx = scope_idx
+        self.location_kind = location_kind
+        self.location = location
+        self.start = start
+        self.end_offset = end_offset
+    }
+}
+
+/# An inlined call site and the source position of the inlined function. #/
+export class InlineEntry {
+    var call_site : uint32
+    var name : string
+    var file : uint32
+    var line : uint32
+    fn init(call_site : uint32, name : string, file : uint32, line : uint32) var {
+        self.call_site = call_site
+        self.name = name
+        self.file = file
+        self.line = line
+    }
+}
+
+/# A `.debug` section. #/
+export class DebugInfo {
+    var version : uint16
+    var flags : uint16
+    var language : uint32
+    var pool : kqtc.format.strings.StringPool
+    /# Source path per file index (`""` when the stored index was out of range). #/
+    var files : array<string>
+    var file_languages : array<uint8>
+    /# 16 bytes per file, concatenated (all zero when the section has no checksums). #/
+    var file_checksums : array<uint8>
+    /# The package of each file's unit, `""` when none is known. #/
+    var file_packages : array<string>
+    var lines : array<LineEntry>
+    var scopes : array<ScopeEntry>
+    var variables : array<VariableEntry>
+    var inlines : array<InlineEntry>
+
+    fn init() var {
+        self.version = 0x0100
+        self.flags = 0
+        self.language = 0
+        self.pool = kqtc.format.strings.StringPool()
+        self.files = []
+        self.file_languages = []
+        self.file_checksums = []
+        self.file_packages = []
+        self.lines = []
+        self.scopes = []
+        self.variables = []
+        self.inlines = []
+    }
+
+    /# Source path for a file index, or "" when out of range. #/
+    fn file_path(idx : uint16) -> string {
+        if cast<int32>(idx) < self.files.len() {
+            return self.files[cast<int32>(idx)]
+        }
+        return ""
+    }
+
+    fn has_flag(flag : enum DebugFlag) -> bool {
+        return (cast<uint32>(self.flags) & cast<uint32>(flag)) != 0
+    }
+
+    /#
+     Add the strings the tables refer to, in this order (file paths,
+     named scopes, variable names, inlined function names).
+    #/
+    fn add_strings() var {
+        var i : int32 = 0
+        while i < self.files.len() {
+            self.pool.add(self.files[i])
+            i = i + 1
+        }
+        if self.has_flag(DebugFlag.HAS_PACKAGES) {
+            i = 0
+            while i < self.file_packages.len() {
+                self.pool.add(self.file_packages[i])
+                i = i + 1
+            }
+        }
+        i = 0
+        while i < self.scopes.len() {
+            if self.scopes[i].name != "" {
+                self.pool.add(self.scopes[i].name)
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < self.variables.len() {
+            self.pool.add(self.variables[i].name)
+            i = i + 1
+        }
+        i = 0
+        while i < self.inlines.len() {
+            self.pool.add(self.inlines[i].name)
+            i = i + 1
+        }
+    }
+
+    /# Encode the section, completing the string pool first. #/
+    fn encode() var -> array<uint8> {
+        self.add_strings()
+        var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        w.put_bytes("DBUG".encode_utf8())
+        w.put_u16(self.version)
+        w.put_u16(self.flags)
+        w.put_u32(self.language)
+        w.put_u32(cast<uint32>(self.lines.len()))
+        self.pool.encode(w)
+
+        var checksums : bool = self.has_flag(DebugFlag.HAS_CHECKSUMS)
+        var packages : bool = self.has_flag(DebugFlag.HAS_PACKAGES)
+        w.put_u32(cast<uint32>(self.files.len()))
+        var i : int32 = 0
+        while i < self.files.len() {
+            w.put_u32(self.pool.index_of(self.files[i]))
+            w.put_u8(self.file_languages[i])
+            if checksums {
+                w.put_bytes(self.file_checksums.slice(i * 16, i * 16 + 16))
+            }
+            if packages {
+                w.put_u32(self.pool.index_of(self.file_packages[i]))
+            }
+            i = i + 1
+        }
+
+        var columns : bool = self.has_flag(DebugFlag.HAS_COLUMNS)
+        w.put_u32(cast<uint32>(self.lines.len()))
+        i = 0
+        while i < self.lines.len() {
+            var e : LineEntry = self.lines[i]
+            w.put_u32(e.bc_offset)
+            w.put_u16(e.file_idx)
+            w.put_u32(e.line)
+            if columns {
+                w.put_u16(e.column)
+            }
+            i = i + 1
+        }
+
+        if self.has_flag(DebugFlag.HAS_SCOPES) {
+            w.put_u32(cast<uint32>(self.scopes.len()))
+            i = 0
+            while i < self.scopes.len() {
+                var s : ScopeEntry = self.scopes[i]
+                w.put_u32(s.start)
+                w.put_u32(s.end_offset)
+                w.put_i32(s.parent)
+                w.put_u8(s.kind)
+                if s.name == "" {
+                    w.put_u32(0)
+                } else {
+                    w.put_u32(self.pool.index_of(s.name))
+                }
+                i = i + 1
+            }
+        }
+
+        if self.has_flag(DebugFlag.HAS_VARIABLES) {
+            w.put_u32(cast<uint32>(self.variables.len()))
+            i = 0
+            while i < self.variables.len() {
+                var v : VariableEntry = self.variables[i]
+                w.put_u32(self.pool.index_of(v.name))
+                w.put_u32(v.type_id)
+                w.put_u32(v.scope_idx)
+                w.put_u8(v.location_kind)
+                w.put_i32(v.location)
+                w.put_u32(v.start)
+                w.put_u32(v.end_offset)
+                i = i + 1
+            }
+        }
+
+        if self.has_flag(DebugFlag.HAS_INLINE) {
+            w.put_u32(cast<uint32>(self.inlines.len()))
+            i = 0
+            while i < self.inlines.len() {
+                var n : InlineEntry = self.inlines[i]
+                w.put_u32(n.call_site)
+                w.put_u32(self.pool.index_of(n.name))
+                w.put_u32(n.file)
+                w.put_u32(n.line)
+                i = i + 1
+            }
+        }
+        return w.bytes()
+    }
+}
+
+/# Decode a `.debug` section (an empty or sub-magic-sized input gives an empty model).
+   @throws CorruptedHeaderException on a bad magic. #/
+export fn decode(bytes : array<uint8>) -> DebugInfo {
+    return kqtc.format.debug._decode(bytes, false, [], [], [])
+}
+
+/#
+Decode a `.debug` section as the linker keeps it once a unit is pruned: only what lies in a
+function it keeps, moved where that function moved -- a word `w` of the function `owner[w]`
+goes to `w + delta[owner[w]]` when `fn_map[owner[w]]` is not negative, and is dropped otherwise.
+A scope kept names its nearest kept ancestor; a variable, its nearest kept scope. The model is
+the one `decode` gives once cut so, without building the entries that are dropped.
+@throws CorruptedHeaderException on a bad magic.
+#/
+export fn decode_moved(bytes : array<uint8>, owner : array<int32>, fn_map : array<int32>, delta : array<int64>) -> DebugInfo {
+    return kqtc.format.debug._decode(bytes, true, owner, fn_map, delta)
+}
+
+/# Where the word `w` moved to, -1 when its function is dropped (`decode_moved`). #/
+fn _moved(w : uint32, owner : array<int32>, fn_map : array<int32>, delta : array<int64>) -> int64 {
+    if cast<int32>(w) >= owner.len() or owner[cast<int32>(w)] < 0 {
+        return -1
+    }
+    var f : int32 = owner[cast<int32>(w)]
+    if fn_map[f] < 0 {
+        return -1
+    }
+    return cast<int64>(w) + delta[f]
+}
+
+fn _decode(bytes : array<uint8>, moving : bool, owner : array<int32>, fn_map : array<int32>, delta : array<int64>) -> DebugInfo {
+    var info : DebugInfo = DebugInfo()
+    if bytes.len() < 4 {
+        return info
+    }
+    var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(bytes, encoding.binary.Endian.LITTLE)
+
+    var magic : array<uint8> = r.get_bytes(4)
+    if magic.from_utf8() != "DBUG" {
+        throw kqtc.format.errors.CorruptedHeaderException("debug section: bad magic")
+    }
+    info.version = r.get_u16()
+    info.flags = r.get_u16()
+    info.language = r.get_u32()
+    // The header line count is rewritten from the line table on encode.
+    var _header_line_count : uint32 = r.get_u32()
+    info.pool = kqtc.format.strings.StringPool.decode(r)
+
+    var checksums : bool = info.has_flag(DebugFlag.HAS_CHECKSUMS)
+    var packages : bool = info.has_flag(DebugFlag.HAS_PACKAGES)
+    var nfiles : uint32 = r.get_u32()
+    var fi : uint32 = 0
+    while fi < nfiles {
+        var path_idx : uint32 = r.get_u32()
+        info.file_languages.append(r.get_u8())
+        if checksums {
+            info.file_checksums.extend(r.get_bytes(16))
+        } else {
+            var z : int32 = 0
+            while z < 16 {
+                info.file_checksums.append(0)
+                z = z + 1
+            }
+        }
+        var package : string = ""
+        if packages {
+            var package_idx : uint32 = r.get_u32()
+            if package_idx < cast<uint32>(info.pool.len()) {
+                package = info.pool.get(package_idx)
+            }
+        }
+        info.file_packages.append(package)
+        var path : string = ""
+        if path_idx < cast<uint32>(info.pool.len()) {
+            path = info.pool.get(path_idx)
+        }
+        info.files.append(path)
+        fi = fi + 1
+    }
+
+    var columns : bool = info.has_flag(DebugFlag.HAS_COLUMNS)
+    var nlines : uint32 = r.get_u32()
+    var li : uint32 = 0
+    while li < nlines {
+        var bc_offset : uint32 = r.get_u32()
+        var file_idx : uint16 = r.get_u16()
+        var line : uint32 = r.get_u32()
+        var col : uint16 = 0
+        if columns {
+            col = r.get_u16()
+        }
+        if not moving {
+            info.lines.append(LineEntry(bc_offset, file_idx, line, col))
+        } else {
+            var w : int64 = kqtc.format.debug._moved(bc_offset, owner, fn_map, delta)
+            if w >= 0 {
+                info.lines.append(LineEntry(cast<uint32>(w), file_idx, line, col))
+            }
+        }
+        li = li + 1
+    }
+    // When moving: each scope's parent as written, and where it went (-1: dropped).
+    var parents : array<int32> = []
+    var scope_map : array<int32> = []
+
+    if info.has_flag(DebugFlag.HAS_SCOPES) {
+        var n : uint32 = r.get_u32()
+        var i : uint32 = 0
+        while i < n {
+            var start : uint32 = r.get_u32()
+            var end_offset : uint32 = r.get_u32()
+            var parent : int32 = r.get_i32()
+            var kind : uint8 = r.get_u8()
+            var name_idx : uint32 = r.get_u32()
+            if not moving {
+                var name : string = ""
+                if name_idx > 0 {
+                    name = info.pool.get(name_idx)
+                }
+                info.scopes.append(ScopeEntry(start, end_offset, parent, kind, name))
+            } else {
+                var at : int32 = cast<int32>(i)
+                parents.append(parent)
+                var w : int64 = kqtc.format.debug._moved(start, owner, fn_map, delta)
+                if w >= 0 {
+                    var kept : int32 = parent
+                    while kept >= 0 and kept < at and scope_map[kept] < 0 {
+                        kept = parents[kept]
+                    }
+                    if kept >= 0 and kept < at {
+                        kept = scope_map[kept]
+                    } else {
+                        kept = -1
+                    }
+                    var name : string = ""
+                    if name_idx > 0 {
+                        name = info.pool.get(name_idx)
+                    }
+                    scope_map.append(info.scopes.len())
+                    info.scopes.append(ScopeEntry(cast<uint32>(w), cast<uint32>(cast<int64>(end_offset) + (w - cast<int64>(start))), kept, kind, name))
+                } else {
+                    scope_map.append(-1)
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    if info.has_flag(DebugFlag.HAS_VARIABLES) {
+        var n : uint32 = r.get_u32()
+        var i : uint32 = 0
+        while i < n {
+            var name_idx : uint32 = r.get_u32()
+            var type_id : uint32 = r.get_u32()
+            var scope_idx : uint32 = r.get_u32()
+            var location_kind : uint8 = r.get_u8()
+            var location : int32 = r.get_i32()
+            var start : uint32 = r.get_u32()
+            var end_offset : uint32 = r.get_u32()
+            if not moving {
+                info.variables.append(VariableEntry(info.pool.get(name_idx), type_id, scope_idx, location_kind, location, start, end_offset))
+            } else {
+                var w : int64 = kqtc.format.debug._moved(start, owner, fn_map, delta)
+                var at : int32 = cast<int32>(scope_idx)
+                while at >= 0 and at < scope_map.len() and scope_map[at] < 0 {
+                    at = parents[at]
+                }
+                if w >= 0 and at >= 0 and at < scope_map.len() {
+                    info.variables.append(VariableEntry(info.pool.get(name_idx), type_id, cast<uint32>(scope_map[at]), location_kind, location, cast<uint32>(w), cast<uint32>(cast<int64>(end_offset) + (w - cast<int64>(start)))))
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    if info.has_flag(DebugFlag.HAS_INLINE) {
+        var n : uint32 = r.get_u32()
+        var i : uint32 = 0
+        while i < n {
+            var call_site : uint32 = r.get_u32()
+            var name_idx : uint32 = r.get_u32()
+            var file : uint32 = r.get_u32()
+            var line : uint32 = r.get_u32()
+            if not moving {
+                info.inlines.append(InlineEntry(call_site, info.pool.get(name_idx), file, line))
+            } else {
+                var w : int64 = kqtc.format.debug._moved(call_site, owner, fn_map, delta)
+                if w >= 0 {
+                    info.inlines.append(InlineEntry(cast<uint32>(w), info.pool.get(name_idx), file, line))
+                }
+            }
+            i = i + 1
+        }
+    }
+    return info
+}

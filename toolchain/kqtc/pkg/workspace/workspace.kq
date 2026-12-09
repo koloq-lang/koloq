@@ -1,0 +1,273 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Workspaces: one lock and one environment for several member
+packages. The root is a package that also declares `[workspace] members = [...]` (glob
+patterns relative to it), or a virtual root (`[workspace]` and no `[package]`).
+
+Resolution needs no second algorithm: a synthetic copy of the root manifest gets one
+`path` dependency per member, and `resolve` runs on it -- a member is a path dependency,
+a dependency between members comes for free, and MVS unifies what they share.
+
+A member pattern is expanded by `fs.glob_in`, where `**` crosses directories
+(any depth of them).
+@since 1.0
+#/
+module kqtc.pkg.workspace
+
+import root
+import kqtc.names
+import stdext
+import fs
+import kqtc.pkg.errors
+import kqtc.pkg.manifest
+import kqtc.pkg.pyrepr
+import kqtc.pkg.resolve
+import kqtc.pkg.util
+
+/#
+A member of a workspace.
+@since 1.0
+#/
+export class WorkspaceMember {
+    private var _name : string
+    private var _dir : string
+    private var _manifest : kqtc.pkg.manifest.Manifest
+
+    /# A member. @param name Its package. @param dir Its directory, absolute. @param manifest Its manifest. #/
+    fn init(name : string, dir : string, manifest : kqtc.pkg.manifest.Manifest) var {
+        self._name = name
+        self._dir = dir
+        self._manifest = manifest
+    }
+
+    /# Its package name. @returns It. #/
+    fn name() -> string { return self._name }
+    /# Its directory. @returns It, absolute. #/
+    fn dir() -> string { return self._dir }
+    /# Its manifest. @returns It. #/
+    fn manifest() -> kqtc.pkg.manifest.Manifest { return self._manifest }
+}
+
+/# The manifest declares `[workspace]`. @param manifest The manifest. @returns `true` if so. #/
+/# How a virtual workspace root is named where a package's name would be (`used_by`, `tree`). #/
+export const VIRTUAL_ROOT : string = "(workspace)"
+
+export fn is_workspace(manifest : kqtc.pkg.manifest.Manifest) -> bool {
+    return manifest.has_workspace()
+}
+
+/# `glob.glob(join(root, pattern))`: the matches, prefixed with `root`. #/
+fn _glob(root : string, pattern : string) -> array<string> {
+    if kqtc.pkg.util.is_absolute(pattern) {
+        return fs.glob(pattern)
+    }
+    return fs.glob_in(root, pattern)
+}
+
+/#
+The workspace root that has the package of `package_dir` as a member, found in the
+directories above it: a command run in a member uses the workspace's lock.
+@param package_dir  The package.
+@returns            The root's directory, "" if there is none.
+#/
+export fn find_workspace_root(package_dir : string) -> string {
+    var target : string = kqtc.pkg.util.abspath(package_dir)
+    var current : string = kqtc.pkg.util.dirname(target)
+    while true {
+        var manifest_path : string = kqtc.pkg.util.join(current, kqtc.names.manifest())
+        if fs.is_file(manifest_path) {
+            var manifest : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest()
+            var readable : bool = true
+            try {
+                manifest = kqtc.pkg.manifest.Manifest.load(manifest_path)
+            } catch (e : Exception) {
+                // A broken manifest above, not ours: not a workspace of this package.
+                readable = false
+            }
+            if readable and is_workspace(manifest) {
+                for var pattern in manifest.workspace_members() {
+                    for var matched in _glob(current, pattern) {
+                        if kqtc.pkg.util.abspath(matched) == target {
+                            return current
+                        }
+                    }
+                }
+            }
+        }
+        var parent : string = kqtc.pkg.util.dirname(current)
+        if parent == current {
+            return ""
+        }
+        current = parent
+    }
+    return ""
+}
+
+/#
+The members of a workspace: its patterns expanded, each member's manifest read, sorted by
+directory within a pattern.
+@param root      The root manifest.
+@param root_dir  Its directory.
+@returns         The members.
+@throws WorkspaceException  If the root is not a workspace, a pattern matches no
+                            directory, a member has no `koloq.toml`, or a name is twice.
+#/
+export fn discover_members(root : kqtc.pkg.manifest.Manifest, root_dir : string) -> array<WorkspaceMember> {
+    if not is_workspace(root) {
+        kqtc.pkg.errors.workspace_error("{root.name()}: not a workspace (no [workspace] table)", "")
+    }
+    var members : array<WorkspaceMember> = []
+    var owner_names : array<string> = []
+    var owner_dirs : array<string> = []
+    for var pattern in root.workspace_members() {
+        var dirs : array<string> = []
+        for var p in _glob(root_dir, pattern) {
+            if fs.is_dir(p) {
+                dirs.append(p)
+            }
+        }
+        dirs = kqtc.pkg.util.sorted_strings(dirs)
+        if dirs.len() == 0 {
+            kqtc.pkg.errors.workspace_error("[workspace].members pattern {kqtc.pkg.pyrepr.repr(pattern)} matched no directory", "")
+        }
+        for var member_dir in dirs {
+            var manifest_path : string = kqtc.pkg.util.join(member_dir, kqtc.names.manifest())
+            if not fs.is_file(manifest_path) {
+                kqtc.pkg.errors.workspace_error("workspace member {kqtc.pkg.pyrepr.repr(member_dir)} has no koloq.toml", "")
+            }
+            var manifest : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(manifest_path)
+            // One set of indexes for the workspace: its root's (spec 2.16 rule 2).
+            if manifest.index_names().len() > 0 {
+                kqtc.pkg.errors.workspace_error("workspace member {kqtc.pkg.pyrepr.repr(member_dir)}: [indexes] belongs to the workspace root", "")
+            }
+            if manifest.name() == root.name() {
+                kqtc.pkg.errors.workspace_error("workspace member {kqtc.pkg.pyrepr.repr(member_dir)} declares [package].name = {kqtc.pkg.pyrepr.repr(manifest.name())}, the same as the workspace root's own", "")
+            }
+            var k : int32 = 0
+            var owner : int32 = -1
+            while k < owner_names.len() {
+                if owner_names[k] == manifest.name() {
+                    owner = k
+                }
+                k = k + 1
+            }
+            if owner >= 0 and owner_dirs[owner] != member_dir {
+                kqtc.pkg.errors.workspace_error("workspace members {kqtc.pkg.pyrepr.repr(owner_dirs[owner])} and {kqtc.pkg.pyrepr.repr(member_dir)} both declare [package].name = {kqtc.pkg.pyrepr.repr(manifest.name())}", "")
+            }
+            if owner >= 0 {
+                owner_dirs[owner] = member_dir
+            } else {
+                owner_names.append(manifest.name())
+                owner_dirs.append(member_dir)
+            }
+            members.append(WorkspaceMember(manifest.name(), kqtc.pkg.util.abspath(member_dir), manifest))
+        }
+    }
+    return members
+}
+
+/# A resolved workspace: the graph (its root the real manifest) and the members. @since 1.0 #/
+export class ResolvedWorkspace {
+    private var _graph : kqtc.pkg.resolve.ResolvedGraph
+    private var _members : array<WorkspaceMember>
+
+    /# A result. @param graph The graph. @param members The members. #/
+    fn init(graph : kqtc.pkg.resolve.ResolvedGraph, members : array<WorkspaceMember>) var {
+        self._graph = graph
+        self._members = members
+    }
+
+    /# The graph. @returns It. #/
+    fn graph() -> kqtc.pkg.resolve.ResolvedGraph { return self._graph }
+    /# The members. @returns A fresh array. #/
+    fn members() -> array<WorkspaceMember> {
+        var out : array<WorkspaceMember> = []
+        for var m in self._members {
+            out.append(m)
+        }
+        return out
+    }
+}
+
+/#
+Resolves the whole workspace as one graph.
+@param root            The root manifest.
+@param root_dir        Its directory.
+@param options         The resolution's options; its features are the root's -- or, with
+                       `feature_member`, that member's.
+@param tested_member      The member tested (`koloq test -p`), "" for none: checked to be a
+                       member. The test dependencies of the root and of every member are
+                       always resolved (spec 4.3.3).
+@param feature_member  The member the features are of (`-p <member>`), "" for the root.
+@returns               The graph and the members.
+@throws WorkspaceException  As `discover_members`, or `tested_member` is no member.
+@throws ResolveException    As `resolve`.
+#/
+export fn resolve_workspace(root : kqtc.pkg.manifest.Manifest, root_dir : string, options : kqtc.pkg.resolve.Options, tested_member : string, feature_member : string) -> ResolvedWorkspace {
+    var members : array<WorkspaceMember> = discover_members(root, root_dir)
+    var features : array<string> = options.features
+    var deps : array<kqtc.pkg.manifest.Dependency> = root.dependencies()
+    for var m in members {
+        if m.name() != root.name() {
+            var d : kqtc.pkg.manifest.Dependency = kqtc.pkg.manifest.Dependency(m.name(), false)
+            d.set("path", m.dir())
+            if m.name() == feature_member {
+                d.set_features(features)
+            }
+            deps.append(d)
+        }
+    }
+    if tested_member.len() > 0 {
+        var found : bool = false
+        for var m in members {
+            if m.name() == tested_member {
+                found = true
+            }
+        }
+        if not found {
+            kqtc.pkg.errors.workspace_error("no workspace member named {kqtc.pkg.pyrepr.repr(tested_member)}", "")
+        }
+    }
+    // Every member's test dependencies are resolved and locked (spec 4.3.3); only
+    // `koloq test -p <member>` compiles that member's. Lifted to the synthetic root,
+    // a relative path made absolute (it is the member's).
+    for var member in members {
+        for var dep in member.manifest().test_dependencies() {
+            var lifted : kqtc.pkg.manifest.Dependency = dep.with_for_tests(false)
+            if lifted.has("path") and not kqtc.pkg.util.is_absolute(lifted.get("path")) {
+                lifted.set("path", kqtc.pkg.util.normpath(kqtc.pkg.util.join(member.dir(), lifted.get("path"))))
+            }
+            deps.append(lifted)
+        }
+    }
+    // The caller's options unchanged: a copy, the root's features dropped for `-p`.
+    var opts : kqtc.pkg.resolve.Options = kqtc.pkg.resolve.Options()
+    opts.store = options.store
+    opts.offline = options.offline
+    // The root's own test dependencies too.
+    opts.include_tests = true
+    opts.has_locked = options.has_locked
+    opts.locked = options.locked
+    opts.index_url = options.index_url
+    opts.index_names = options.index_names
+    opts.index_urls = options.index_urls
+    if feature_member.len() == 0 {
+        opts.features = features
+    }
+    var graph : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(root.with_dependencies(deps), root_dir, opts)
+    // The tools of the root (a virtual one's for `exec` at the root) and of every member (spec 3.8).
+    var holders : array<kqtc.pkg.resolve.ToolHolder> = []
+    if root.is_virtual() {
+        holders.append(kqtc.pkg.resolve.ToolHolder(VIRTUAL_ROOT, root_dir, root))
+    } else {
+        holders.append(kqtc.pkg.resolve.ToolHolder(root.name(), root_dir, root))
+    }
+    for var m in members {
+        if m.name() != root.name() {
+            holders.append(kqtc.pkg.resolve.ToolHolder(m.name(), m.dir(), m.manifest()))
+        }
+    }
+    var tools : array<kqtc.pkg.resolve.ResolvedTool> = kqtc.pkg.resolve.resolve_tools(holders, root_dir, options)
+    return ResolvedWorkspace(graph.with_root(root).with_tools(tools), members)
+}

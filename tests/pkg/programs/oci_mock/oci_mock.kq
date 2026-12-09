@@ -1,0 +1,311 @@
+/*
+A stand-in OCI registry for koloq's oci:// addresses (oci_registry; spec 5.11, 5.8 rule 7),
+on 127.0.0.1, a port the system picks, announced (`listening port=<n>`). Its content is
+kept under MOCK_DIR: `blobs/<hex>`, `manifests/<hex>` with `<hex>.type`, `tags/<repo>/<tag>`,
+`uploads/<id>`. The Distribution API it serves:
+- `GET`/`HEAD /v2/<repo>/manifests/<tag or digest>`, `PUT` (with `OCI-Subject` when
+  MOCK_REFERRERS is not `0`);
+- `GET`/`HEAD /v2/<repo>/blobs/<digest>`: a `GET` redirected to `/storage/<hex>` on
+  `localhost` (another host than the 127.0.0.1 a client was given) when MOCK_REDIRECT is `1`;
+- `POST /v2/<repo>/blobs/uploads/`, `PATCH` and `PUT ...?digest=` of `/v2/<repo>/blobs/uploads/<id>`;
+- `GET /v2/<repo>/referrers/<digest>`: 404 when MOCK_REFERRERS is `0`.
+With MOCK_TOKEN set, every `/v2/` request needs `Authorization: Bearer <MOCK_TOKEN>`, else
+a 401 whose challenge names the realm `/token`; `/token` gives that token to the Basic
+account MOCK_USER:MOCK_PASSWORD (anyone when MOCK_USER is unset). Each request is written to
+MOCK_LOG: its method, its path, and the scheme of its `Authorization` (never its value).
+Each connection is served in an actor of its own, whose heap holds a chunk of an upload:
+start it with `kqvm --heap-size 64M`.
+*/
+
+program oci_mock
+
+import io
+import io.file
+import os
+import fs
+import crypto
+import encoding.codecs
+import net.http
+import net.url
+
+fn dir() -> string {
+    return os.get_env("MOCK_DIR")
+}
+
+fn log(line : string) {
+    var file : string = os.get_env_or("MOCK_LOG", "")
+    if file.len() > 0 {
+        var before : string = ""
+        if fs.exists(file) {
+            before = io.file.read_file(file)
+        }
+        io.file.write_file(file, before + line + "\n")
+    }
+}
+
+fn answer(status : int32, body : string) -> net.http.Response {
+    var r : net.http.Response = net.http.Response(status)
+    r.set_body(body.encode_utf8())
+    return r
+}
+
+fn bytes_answer(status : int32, body : array<uint8>, content_type : string, digest : string, head : bool) -> net.http.Response {
+    var r : net.http.Response = net.http.Response(status)
+    r.headers().set("Content-Type", content_type)
+    r.headers().set("Docker-Content-Digest", digest)
+    r.headers().set("Content-Length", body.len().to_string())
+    if not head {
+        r.set_body(body)
+    }
+    return r
+}
+
+fn digest_of(data : array<uint8>) -> string {
+    return "sha256:" + encoding.codecs.hex_encode(crypto.sha256(data))
+}
+
+fn hex(digest : string) -> string {
+    return digest.substring(7, digest.len())
+}
+
+fn port() -> string {
+    return io.file.read_file(dir() + "/port").trim()
+}
+
+fn scheme_of(request : net.http.Request) -> string {
+    if not request.headers().has("Authorization") {
+        return "none"
+    }
+    var value : string = request.headers().get("Authorization")
+    var space : int32 = value.find(" ")
+    if space < 0 {
+        return value
+    }
+    return value.substring(0, space)
+}
+
+/# The 401 of a request without the token: the challenge of `scope`. #/
+fn challenge(scope : string) -> net.http.Response {
+    var r : net.http.Response = answer(401, "{{\"errors\":[{{\"code\":\"UNAUTHORIZED\"}]}")
+    r.headers().set("WWW-Authenticate", "Bearer realm=\"http://127.0.0.1:{port()}/token\",service=\"mock\",scope=\"{scope}\"")
+    return r
+}
+
+fn token(request : net.http.Request) -> net.http.Response {
+    var user : string = os.get_env_or("MOCK_USER", "")
+    if user.len() > 0 {
+        var expected : string = "Basic " + encoding.codecs.base64_encode("{user}:{os.get_env_or("MOCK_PASSWORD", "")}".encode_utf8())
+        if not request.headers().has("Authorization") or request.headers().get("Authorization") != expected {
+            return answer(401, "")
+        }
+    }
+    return answer(200, "{{\"token\":\"{os.get_env("MOCK_TOKEN")}\"}")
+}
+
+fn storage(request : net.http.Request, path : string) -> net.http.Response {
+    var file : string = dir() + "/blobs/" + path.substring(9, path.len())
+    if not fs.is_file(file) {
+        return answer(404, "")
+    }
+    var data : array<uint8> = io.file.read_bytes(file)
+    return bytes_answer(200, data, "application/octet-stream", digest_of(data), false)
+}
+
+fn tag_file(repo : string, tag : string) -> string {
+    return dir() + "/tags/" + repo.replace("/", "%") + "/" + tag
+}
+
+fn manifest_get(repo : string, reference : string, head : bool) -> net.http.Response {
+    var digest : string = reference
+    if not reference.starts_with("sha256:") {
+        var file : string = tag_file(repo, reference)
+        if not fs.is_file(file) {
+            return answer(404, "{{\"errors\":[{{\"code\":\"MANIFEST_UNKNOWN\"}]}")
+        }
+        digest = io.file.read_file(file)
+    }
+    var file : string = dir() + "/manifests/" + hex(digest)
+    if not fs.is_file(file) {
+        return answer(404, "{{\"errors\":[{{\"code\":\"MANIFEST_UNKNOWN\"}]}")
+    }
+    return bytes_answer(200, io.file.read_bytes(file), io.file.read_file(file + ".type"), digest, head)
+}
+
+fn manifest_put(request : net.http.Request, repo : string, reference : string) -> net.http.Response {
+    var data : array<uint8> = request.body()
+    var digest : string = digest_of(data)
+    if reference.starts_with("sha256:") and reference != digest {
+        return answer(400, "{{\"errors\":[{{\"code\":\"DIGEST_INVALID\"}]}")
+    }
+    var file : string = dir() + "/manifests/" + hex(digest)
+    io.file.write_bytes(file, data)
+    io.file.write_file(file + ".type", request.headers().get("Content-Type"))
+    if not reference.starts_with("sha256:") {
+        fs.mkdir_all(dir() + "/tags/" + repo.replace("/", "%"))
+        io.file.write_file(tag_file(repo, reference), digest)
+    }
+    var r : net.http.Response = answer(201, "")
+    r.headers().set("Location", "/v2/{repo}/manifests/{digest}")
+    r.headers().set("Docker-Content-Digest", digest)
+    if os.get_env_or("MOCK_REFERRERS", "1") != "0" and data.from_utf8().contains("\"subject\"") {
+        r.headers().set("OCI-Subject", "present")
+    }
+    return r
+}
+
+fn blob_get(repo : string, digest : string, head : bool) -> net.http.Response {
+    var file : string = dir() + "/blobs/" + hex(digest)
+    if not fs.is_file(file) {
+        return answer(404, "{{\"errors\":[{{\"code\":\"BLOB_UNKNOWN\"}]}")
+    }
+    if not head and os.get_env_or("MOCK_REDIRECT", "0") == "1" {
+        var r : net.http.Response = answer(307, "")
+        r.headers().set("Location", "http://localhost:{port()}/storage/{hex(digest)}")
+        return r
+    }
+    var data : array<uint8> = io.file.read_bytes(file)
+    return bytes_answer(200, data, "application/octet-stream", digest, head)
+}
+
+fn upload_start(repo : string) -> net.http.Response {
+    fs.mkdir_all(dir() + "/uploads")
+    var id : string = encoding.codecs.hex_encode(crypto.random_bytes(8))
+    io.file.write_bytes(dir() + "/uploads/" + id, [])
+    var r : net.http.Response = answer(202, "")
+    r.headers().set("Location", "/v2/{repo}/blobs/uploads/{id}")
+    r.headers().set("Range", "0-0")
+    return r
+}
+
+fn upload_more(request : net.http.Request, repo : string, id : string, finish : bool) -> net.http.Response {
+    var file : string = dir() + "/uploads/" + id
+    if not fs.is_file(file) {
+        return answer(404, "{{\"errors\":[{{\"code\":\"BLOB_UPLOAD_UNKNOWN\"}]}")
+    }
+    var data : array<uint8> = io.file.read_bytes(file)
+    var body : array<uint8> = request.body()
+    if request.headers().has("Content-Range") {
+        var start : int64 = request.headers().get("Content-Range").split("-")[0].parse_int64()
+        if start != cast<int64>(data.len()) {
+            return answer(416, "")
+        }
+    }
+    data.extend(body)
+    io.file.write_bytes(file, data)
+    if not finish {
+        var r : net.http.Response = answer(202, "")
+        r.headers().set("Location", "/v2/{repo}/blobs/uploads/{id}")
+        r.headers().set("Range", "0-{data.len() - 1}")
+        return r
+    }
+    var expected : string = request.url().query().query_param("digest")
+    if digest_of(data) != expected {
+        return answer(400, "{{\"errors\":[{{\"code\":\"DIGEST_INVALID\"}]}")
+    }
+    io.file.write_bytes(dir() + "/blobs/" + hex(expected), data)
+    fs.remove(file)
+    var r : net.http.Response = answer(201, "")
+    r.headers().set("Location", "/v2/{repo}/blobs/{expected}")
+    r.headers().set("Docker-Content-Digest", expected)
+    return r
+}
+
+fn referrers(repo : string, digest : string) -> net.http.Response {
+    if os.get_env_or("MOCK_REFERRERS", "1") == "0" {
+        return answer(404, "")
+    }
+    var entries : array<string> = []
+    for var name in fs.list_dir(dir() + "/manifests") {
+        if name.ends_with(".type") {
+            continue
+        }
+        var text : string = io.file.read_file(dir() + "/manifests/" + name)
+        if text.contains("\"subject\":{{") and text.contains(digest) and text.contains("\"artifactType\"") {
+            var at : int32 = text.find("\"artifactType\":\"") + 16
+            var kind : string = text.substring(at, text.find("\"", at))
+            entries.append("{{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:{name}\",\"size\":{text.encode_utf8().len()},\"artifactType\":\"{kind}\"}")
+        }
+    }
+    var r : net.http.Response = answer(200, "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{entries.join(",")}]}")
+    r.headers().set("Content-Type", "application/vnd.oci.image.index.v1+json")
+    return r
+}
+
+fn method_name(m : enum net.http.Method) -> string {
+    if m == enum net.http.Method.GET {
+        return "GET"
+    } else if m == enum net.http.Method.HEAD {
+        return "HEAD"
+    } else if m == enum net.http.Method.PUT {
+        return "PUT"
+    } else if m == enum net.http.Method.POST {
+        return "POST"
+    } else if m == enum net.http.Method.PATCH {
+        return "PATCH"
+    }
+    return "OTHER"
+}
+
+fn handle(request : net.http.Request) -> net.http.Response {
+    var path : string = request.url().path()
+    var method : string = method_name(request.method())
+    log("{method} {path} auth={scheme_of(request)}")
+    if path == "/token" {
+        return token(request)
+    }
+    if path.starts_with("/storage/") {
+        return storage(request, path)
+    }
+    if not path.starts_with("/v2/") {
+        return answer(404, "")
+    }
+    var rest : string = path.substring(4, path.len())
+    var kinds : array<string> = ["/manifests/", "/blobs/uploads/", "/blobs/", "/referrers/"]
+    for var kind in kinds {
+        var at : int32 = rest.find(kind)
+        if at <= 0 {
+            continue
+        }
+        var repo : string = rest.substring(0, at)
+        var arg : string = rest.substring(at + kind.len(), rest.len())
+        var mock_token : string = os.get_env_or("MOCK_TOKEN", "")
+        if mock_token.len() > 0 {
+            var push : bool = method != "GET" and method != "HEAD"
+            var scope : string = "repository:{repo}:pull"
+            if push {
+                scope = "repository:{repo}:pull,push"
+            }
+            if not request.headers().has("Authorization") or request.headers().get("Authorization") != "Bearer " + mock_token {
+                return challenge(scope)
+            }
+        }
+        if kind == "/manifests/" {
+            if method == "PUT" {
+                return manifest_put(request, repo, arg)
+            }
+            return manifest_get(repo, arg, method == "HEAD")
+        }
+        if kind == "/blobs/uploads/" {
+            if arg.len() == 0 and method == "POST" {
+                return upload_start(repo)
+            }
+            return upload_more(request, repo, arg, method == "PUT")
+        }
+        if kind == "/blobs/" {
+            return blob_get(repo, arg, method == "HEAD")
+        }
+        return referrers(repo, arg)
+    }
+    return answer(404, "")
+}
+
+fn main() {
+    fs.mkdir_all(dir() + "/blobs")
+    fs.mkdir_all(dir() + "/manifests")
+    var server : net.http.Server = net.http.Server()
+    server.fallback(handle)
+    var bound : uint16 = server.bind("127.0.0.1:0")
+    io.file.write_file(dir() + "/port", bound.to_string())
+    io.println("listening port={bound}")
+    server.serve()
+}

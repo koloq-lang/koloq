@@ -1,0 +1,154 @@
+/*
+Execution test for `net.oauth`'s client side against issuer_server.kq: the
+metadata discovered; the browser flow with PKCE and state (the "browser" is an
+actor that follows the redirections, as a real one would, while the client
+waits on 127.0.0.1); a sign-in refused; an answer from another issuer
+(RFC 9207) refused; a server without PKCE refused; the device flow (one poll pending, then
+the token); client credentials, with a wrong secret; refresh, the old refresh
+token kept; revocation, after which refresh is refused; a public client
+registered; Token kept and read back; TokenSource renewing before expiry.
+*/
+
+program test_net_oauth_client
+
+import io
+import os
+import net.http
+import encoding.json
+import net.url
+import net.oauth
+
+actor class Browser extends root.Actor {
+    fn init() {
+    }
+
+    // Visits the sign-in page and follows its redirection back to the client.
+    fn visit(url : string) {
+        var client : net.http.Client = net.http.Client()
+        client.set_follow_redirects(3)
+        try {
+            _ = client.get(net.url.parse(url))
+        } catch (e : root.Exception) {
+            io.println("browser: " + e.message)
+        }
+    }
+}
+
+var browsers : array<Browser> = []
+
+fn yes(b : bool) -> string {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+fn browse(url : string) {
+    io.println("browser opens the sign-in page, PKCE S256: " + yes(url.contains("code_challenge_method=S256")))
+    var b : Browser = spawn<Browser>()
+    browsers.append(b)
+    b.visit(url)
+}
+
+var refreshed : array<string> = []
+
+fn keep(token : net.oauth.Token) {
+    refreshed.append(token.access_token)
+}
+
+fn show_code(code : net.oauth.DeviceCode) {
+    io.println("device: type " + code.user_code + " at " + code.verification_uri.substring(code.verification_uri.len() - 9, code.verification_uri.len()) + ", valid " + code.expires_in.to_string() + " s")
+}
+
+fn describe(name : string, token : net.oauth.Token) {
+    io.println(name + ": " + token.access_token + ", refresh " + token.refresh_token + ", scopes " + token.scopes.join(",") + ", expires in " + (token.expires_at - 1800000000).to_string() + " s")
+}
+
+fn refused(name : string, e : net.oauth.OAuthException) {
+    io.println(name + ": " + e.status.to_string() + " [" + e.error + "] " + e.message)
+}
+
+fn main() {
+    var issuer : string = "http://127.0.0.1:" + os.get_env_or("KOLOQ_OAUTH_TEST_PORT", "19960")
+    var meta : net.oauth.ServerMetadata = net.oauth.ServerMetadata.discover(issuer)
+    io.println("issuer found: " + yes(meta.issuer() == issuer) + ", token endpoint " + yes(meta.token_endpoint().ends_with("/token")))
+
+    var cli : net.oauth.Client = net.oauth.Client(meta, "cli", "")
+    cli.set_time(1800000000)
+    cli.set_browser(browse)
+    var scopes : array<string> = ["orders:read"]
+    var user : net.oauth.Token = cli.authorize_in_browser(scopes, "https://api.example.com")
+    describe("browser flow", user)
+    try {
+        var deny : array<string> = ["deny"]
+        _ = cli.authorize_in_browser(deny, "")
+    } catch (e : net.oauth.OAuthException) {
+        refused("sign-in refused", e)
+    }
+
+    // Another server answering in the issuer's place (a mix-up): its `iss` is not
+    // the one recorded, and the code is not used.
+    var other : encoding.json.JsonValue = encoding.json.parse(encoding.json.stringify(meta.document()))
+    other.set("issuer", encoding.json.json_string("https://honest.example"))
+    var mixed : net.oauth.Client = net.oauth.Client(net.oauth.ServerMetadata.from_json(other), "cli", "")
+    mixed.set_browser(browse)
+    try {
+        _ = mixed.authorize_in_browser(scopes, "")
+    } catch (e : net.oauth.OAuthException) {
+        refused("answer from another issuer", e)
+    }
+    // A server that does not announce PKCE: the client does not start.
+    var plain : encoding.json.JsonValue = encoding.json.parse(encoding.json.stringify(meta.document()))
+    plain.set("code_challenge_methods_supported", encoding.json.json_array())
+    try {
+        _ = net.oauth.Client(net.oauth.ServerMetadata.from_json(plain), "cli", "").authorize_in_browser(scopes, "")
+    } catch (e : net.oauth.OAuthException) {
+        refused("no PKCE", e)
+    }
+
+    var renewed : net.oauth.Token = cli.refresh(user)
+    describe("refreshed", renewed)
+    io.println("refreshed for: " + renewed.resource)
+
+    var kept : string = user.to_json()
+    var back : net.oauth.Token = net.oauth.Token.from_json(kept)
+    io.println("kept and read back: " + yes(back.to_json() == kept))
+
+    var source : net.oauth.TokenSource = net.oauth.TokenSource(cli, user)
+    source.on_refresh(keep)
+    source.set_time(1800000000)
+    io.println("source, fresh: " + source.access_token())
+    source.set_time(1800003570)
+    io.println("source, 30 s before expiry: " + source.access_token() + ", listeners told " + refreshed.len().to_string())
+
+    cli.revoke(user)
+    try {
+        _ = cli.refresh(user)
+    } catch (e : net.oauth.OAuthException) {
+        refused("refresh after revoke", e)
+    }
+
+    var device : net.oauth.Token = cli.authorize_device(scopes, "", show_code)
+    describe("device flow", device)
+
+    var service : net.oauth.Client = net.oauth.Client(meta, "api", "s3cret")
+    service.set_time(1800000000)
+    var report : array<string> = ["reports"]
+    describe("client credentials", service.client_credentials(report, ""))
+    var bad : net.oauth.Client = net.oauth.Client(meta, "api", "wrong")
+    try {
+        _ = bad.client_credentials(report, "")
+    } catch (e : net.oauth.OAuthException) {
+        refused("wrong secret", e)
+    }
+
+    var uris : array<string> = ["http://127.0.0.1/callback"]
+    var registered : net.oauth.Client = net.oauth.Client.register(meta, "Koloq test", uris)
+    io.println("registered: " + registered.client_id())
+
+    try {
+        _ = net.oauth.Token.from_json("{{}}")
+    } catch (e : net.oauth.OAuthException) {
+        refused("not a token", e)
+    }
+}

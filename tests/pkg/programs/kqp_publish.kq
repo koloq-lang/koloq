@@ -1,0 +1,267 @@
+/*
+Built packages through the index (spec 5.4, 6.15, 6.16, 9.5 rule 2, 9.8):
+`publish --kqp` uploads an archive to a GitHub release and adds it to its
+version's entry; a consumer of the index then takes it instead of compiling, unless
+`--from-source`; `release --pack --publish` does it all. GitHub is a local stand-in
+(github_mock/github_mock.kq, built here, reached through KOLOQ_GITHUB_API).
+*/
+
+program kqp_publish
+
+import fs
+import io.file
+import os
+import time
+import net.http
+import net.url
+import test
+import test.fixture
+import pkgkit
+
+/# The stand-in, built once. #/
+var MOCK : string = ""
+/# Every stand-in started, stopped at the end even when a test failed before stopping it. #/
+var STARTED : array<test.fixture.Background, 0> = []
+
+/# A running stand-in: its process, its URL and its state directory. #/
+class Mock {
+    var proc : test.fixture.Background
+    var url : string
+    var dir : string
+
+    fn init(proc : test.fixture.Background, url : string, dir : string) var {
+        self.proc = proc
+        self.url = url
+        self.dir = dir
+    }
+}
+
+fn build_mock() -> string {
+    var work : string = pkgkit.tmp()
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = pkgkit.run_env(["kqc", pkgkit.repo() + "/tests/pkg/programs/github_mock/github_mock.kq", "-c", work + "/cache", "-d", work + "/out", "-kqx", "github_mock", "-l", os.get_env_or("KOLOQ_STD_LIB", ""), "-f"], "", none, [])
+    test.assert_true(r.code == 0, "the stand-in does not build: " + r.both())
+    return work + "/out/github_mock.kqx"
+}
+
+/# The stand-in started in `base/github`, on a free port. #/
+fn start_mock(base : string) -> Mock {
+    if MOCK.len() == 0 {
+        MOCK = build_mock()
+    }
+    var dir : string = base + "/github"
+    fs.mkdir_all(dir)
+    // Port 0: the stand-in binds a port the system picks and announces it, so a test never
+    // reaches the stand-in of another test that drew the same port (the tests run side by side).
+    var attempt : int32 = 0
+    while attempt < 5 {
+        var env : map<string, string> = {"MOCK_DIR": dir, "MOCK_PORT": "0"}
+        var proc : test.fixture.Background = test.fixture.Background.start(["kqvm", MOCK], "", env)
+        var port : int32 = pkgkit.announced_port(proc, time.Duration.from_seconds(cast<int64>(15)))
+        if port > 0 {
+            var url : string = "http://127.0.0.1:{port}"
+            STARTED.append(proc)
+            return Mock(proc, url, dir)
+        }
+        proc.stop()
+        attempt = attempt + 1
+    }
+    test.assert_true(false, "the stand-in never answered")
+    return Mock(test.fixture.Background(), "", "")
+}
+
+/# What koloq needs to reach the stand-in, with a token. #/
+fn github_env(mock : Mock) -> map<string, string> {
+    return {"KOLOQ_GITHUB_API": mock.url, "GH_TOKEN": "test-token"}
+}
+
+fn nxpkg_gh(mock : Mock, argv : array<string, 0>, home : string, status : int32) -> pkgkit.Run {
+    var r : pkgkit.Run = pkgkit.nxpkg_env(argv, home, github_env(mock), [])
+    test.assert_true(r.code == status, "koloq {argv.join(" ")}: exit {r.code}, expected {status}\n" + r.both())
+    return r
+}
+
+/# A git repository `base/<name>` holding the library `name` at 0.1.0, tagged v0.1.0. #/
+fn tagged_library(base : string, name : string) -> string {
+    var repo : string = base + "/" + name
+    pkgkit.write_package(repo, name, "0.1.0", "export fn hello() -> string {{\n    return \"hello from " + name + "\"\n}}", "[\"kqs\"]", "")
+    pkgkit.write(repo + "/resources/data.txt", "data\n")
+    io.file.write_file(repo + "/.gitignore", "/target/\n/.koloq/\n")
+    _ = pkgkit.git(repo, ["init", "--quiet", "-b", "main"])
+    _ = pkgkit.git(repo, ["add", "."])
+    _ = pkgkit.git(repo, ["commit", "--quiet", "-m", "initial"])
+    _ = pkgkit.git(repo, ["tag", "v0.1.0"])
+    return repo
+}
+
+/# The library published from its tag to `index`, then packed. @returns The archive. #/
+fn published_and_packed(base : string, repo : string, index : string) -> string {
+    _ = pkgkit.nxpkg_ok(["publish", "-C", repo, "--repo", pkgkit.file_url(repo), "--tag", "v0.1.0", "--push", "--index", index], base + "/home", 0)
+    _ = pkgkit.nxpkg_ok(["pack", "-C", repo], base + "/home", 0)
+    return repo + "/target/pack/greet-0.1.0.kqp"
+}
+
+/# The text of `name`.toml in the index `index`. #/
+fn index_file(base : string, index : string, name : string) -> string {
+    var check : string = base + "/index-check"
+    if fs.exists(check) {
+        fs.remove_dir(check, true)
+    }
+    _ = pkgkit.git(base, ["clone", "--quiet", index, check])
+    return io.file.read_file(check + "/" + pkgkit.index_path(name))
+}
+
+fn test_publish_nxp_then_a_consumer_takes_it() {
+    var base : string = pkgkit.tmp()
+    var mock : Mock = start_mock(base)
+    var index : string = pkgkit.make_bare_index(base)
+    var repo : string = tagged_library(base, "greet")
+    var archive : string = published_and_packed(base, repo, index)
+    // Signed: the index records its signer, the consumer's lock trusts it (spec 9.7 rule 4).
+    var signer : string = pkgkit.nxpkg_ok(["key", "new", base + "/publisher.key"], base + "/home", 0).out.trim()
+    _ = pkgkit.nxpkg_ok(["pack", "-C", repo, "--sign", base + "/publisher.key"], base + "/home", 0)
+    var r : pkgkit.Run = nxpkg_gh(mock, ["publish", "-C", repo, "--kqp", archive, "--upload", "github:acme/greet", "--push", "--index", index], base + "/home", 0)
+    var url : string = mock.url + "/download/v0.1.0/greet-0.1.0.kqp"
+    test.assert_true(r.out.contains("  uploaded greet-0.1.0.kqp to " + url), r.out)
+    test.assert_true(r.out.contains("Published greet 0.1.0 kqp release " + pkgkit.abi_prefix()), r.out)
+    var entry : string = index_file(base, index, "greet")
+    test.assert_true(entry.contains("\n[[versions.kqp]]\nurls     = [\"" + url + "\"]\nchecksum = \"sha256:"), entry)
+    test.assert_true(entry.contains("\nprofile  = \"release\"\nabi      = \"" + pkgkit.abi_prefix()), entry)
+    test.assert_true(entry.contains("\nsigner   = \"" + signer + "\"\n"), entry)
+    test.assert_true(io.file.read_file(mock.dir + "/auth.log").contains("Bearer test-token"), "the token is sent")
+    // Once per profile and ABI identity.
+    var again : pkgkit.Run = nxpkg_gh(mock, ["publish", "-C", repo, "--kqp", archive, "--upload", "github:acme/greet", "--push", "--index", index], base + "/home", 1)
+    test.assert_true(again.err.contains("greet 0.1.0: a .kqp of release for " + pkgkit.abi_prefix()), again.err)
+    test.assert_true(again.err.contains("is already published"), again.err)
+    // A consumer of the index: taken, not compiled.
+    pkgkit.app_using(base + "/app", "app", "greet = \"0.1\"\n", ["greet", "io"], "io.println(greet.hello())\n    return 0")
+    var run : pkgkit.Run = nxpkg_gh(mock, ["run", "-C", base + "/app", "--index", index], base + "/home-app", 0)
+    test.assert_eq<string>(run.out, "hello from greet\n")
+    test.assert_true(run.err.contains("Prebuilt greet 0.1.0 (release .kqp)"), run.err)
+    test.assert_true(io.file.read_file(base + "/app/koloq.lock").contains("signer = \"" + signer + "\""), "the lock trusts the index's signer")
+    // An editor can tell it was not compiled (spec 6.21).
+    var meta : string = nxpkg_gh(mock, ["metadata", "-C", base + "/app", "--index", index], base + "/home-app", 0).out
+    test.assert_true(meta.contains("\"prebuilt\": \"sha256:"), meta)
+    test.assert_true(meta.contains("\"signer\": \"" + signer + "\""), meta)
+    test.assert_false(run.err.contains("Compiling greet"), run.err)
+    var from_source : pkgkit.Run = nxpkg_gh(mock, ["build", "-C", base + "/app", "--index", index, "--from-source"], base + "/home-app", 0)
+    test.assert_true(from_source.err.contains("Compiling greet 0.1.0"), from_source.err)
+    mock.proc.stop()
+    fs.remove_dir(base, true)
+}
+
+fn test_an_asset_with_other_bytes_is_never_replaced() {
+    var base : string = pkgkit.tmp()
+    var mock : Mock = start_mock(base)
+    var index : string = pkgkit.make_bare_index(base)
+    var repo : string = tagged_library(base, "greet")
+    var archive : string = published_and_packed(base, repo, index)
+    _ = nxpkg_gh(mock, ["publish", "-C", repo, "--kqp", archive, "--upload", "github:acme/greet", "--index", index, "--out", base + "/out1"], base + "/home", 0)
+    // The same name, other bytes: the archive with its sources.
+    _ = pkgkit.nxpkg_ok(["pack", "-C", repo, "--with-sources"], base + "/home", 0)
+    var r : pkgkit.Run = nxpkg_gh(mock, ["publish", "-C", repo, "--kqp", archive, "--upload", "github:acme/greet", "--index", index, "--out", base + "/out2"], base + "/home", 1)
+    test.assert_true(r.err.contains("github:acme/greet: release v0.1.0 already has greet-0.1.0.kqp, with other bytes"), r.err)
+    mock.proc.stop()
+    fs.remove_dir(base, true)
+}
+
+fn test_the_index_is_checked_before_anything_is_uploaded() {
+    var base : string = pkgkit.tmp()
+    var mock : Mock = start_mock(base)
+    var index : string = pkgkit.make_bare_index(base)
+    var repo : string = tagged_library(base, "greet")
+    _ = pkgkit.nxpkg_ok(["publish", "-C", repo, "--repo", pkgkit.file_url(repo), "--tag", "v0.1.0", "--push", "--index", index], base + "/home", 0)
+    // Packed from sources the index does not record.
+    pkgkit.write(repo + "/src/extra.kq", "module greet\n")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", repo], base + "/home", 0)
+    var r : pkgkit.Run = nxpkg_gh(mock, ["publish", "-C", repo, "--kqp", repo + "/target/pack/greet-0.1.0.kqp", "--upload", "github:acme/greet", "--index", index], base + "/home", 1)
+    test.assert_true(r.err.contains("greet 0.1.0: the index records other sources (kqsum2:"), r.err)
+    test.assert_false(fs.exists(mock.dir + "/assets"), "nothing uploaded")
+    mock.proc.stop()
+    fs.remove_dir(base, true)
+}
+
+fn test_a_repository_off_github_needs_a_target() {
+    var base : string = pkgkit.tmp()
+    var mock : Mock = start_mock(base)
+    var index : string = pkgkit.make_bare_index(base)
+    var repo : string = tagged_library(base, "greet")
+    _ = pkgkit.git(repo, ["remote", "add", "origin", "https://example.invalid/greet.git"])
+    var archive : string = published_and_packed(base, repo, index)
+    var r : pkgkit.Run = nxpkg_gh(mock, ["publish", "-C", repo, "--kqp", archive, "--index", index], base + "/home", 1)
+    test.assert_true(r.err.contains("https://example.invalid/greet.git is not on GitHub: name where the .kqp goes (--upload) or where it is hosted (--url)"), r.err)
+    mock.proc.stop()
+    fs.remove_dir(base, true)
+}
+
+fn test_release_pack_publish_does_it_all() {
+    var base : string = pkgkit.tmp()
+    var mock : Mock = start_mock(base)
+    var index : string = pkgkit.make_bare_index(base)
+    var repo : string = tagged_library(base, "greet")
+    var origin : string = base + "/origin.git"
+    _ = pkgkit.git(base, ["init", "--quiet", "--bare", "-b", "main", origin])
+    _ = pkgkit.git(repo, ["remote", "add", "origin", pkgkit.file_url(origin)])
+    _ = pkgkit.git(repo, ["push", "--quiet", "origin", "main"])
+    var r : pkgkit.Run = nxpkg_gh(mock, ["release", "-C", repo, "patch", "--push", "--publish", "--pack", "--upload", "github:acme/greet", "--allow-no-tests", "--index", index], base + "/home", 0)
+    test.assert_true(r.err.contains("Packed greet 0.1.1 (release)"), r.err)
+    test.assert_true(r.out.contains("  published greet 0.1.1 to "), r.out)
+    test.assert_true(r.out.contains("  uploaded greet-0.1.1.kqp to " + mock.url + "/download/v0.1.1/greet-0.1.1.kqp"), r.out)
+    test.assert_true(r.out.contains("  published greet 0.1.1 kqp release " + pkgkit.abi_prefix()), r.out)
+    var entry : string = index_file(base, index, "greet")
+    test.assert_true(entry.contains("version  = \"0.1.1\""), entry)
+    test.assert_true(entry.contains("urls     = [\"" + mock.url + "/download/v0.1.1/greet-0.1.1.kqp\"]"), entry)
+    mock.proc.stop()
+    fs.remove_dir(base, true)
+}
+
+/# A tool `gen` writing a module `app`, at 0.1.0 in a git repository tagged v0.1.0. #/
+fn tagged_tool(base : string) -> string {
+    var repo : string = base + "/gen"
+    pkgkit.write(repo + "/koloq.toml", "[package]\nname = \"gen\"\nversion = \"0.1.0\"\ntargets = [\"kqx\"]\n")
+    pkgkit.write(repo + "/src/main.kq", "program gen\n\nimport io.file\nimport os\n\nfn main() {{\n    io.file.write_file(os.args()[1], \"module app\\n\\nexport fn answer() -> int32 {{{{\\n    return 7\\n}}}}\\n\")\n}}\n")
+    io.file.write_file(repo + "/.gitignore", "/target/\n/.koloq/\n")
+    _ = pkgkit.git(repo, ["init", "--quiet", "-b", "main"])
+    _ = pkgkit.git(repo, ["add", "."])
+    _ = pkgkit.git(repo, ["commit", "--quiet", "-m", "initial"])
+    _ = pkgkit.git(repo, ["tag", "v0.1.0"])
+    return repo
+}
+
+fn test_a_tool_of_the_index_is_taken_from_its_nxp() {
+    var base : string = pkgkit.tmp()
+    var mock : Mock = start_mock(base)
+    var index : string = pkgkit.make_bare_index(base)
+    var repo : string = tagged_tool(base)
+    _ = pkgkit.nxpkg_ok(["publish", "-C", repo, "--repo", pkgkit.file_url(repo), "--tag", "v0.1.0", "--push", "--index", index], base + "/home", 0)
+    _ = pkgkit.nxpkg_ok(["pack", "-C", repo], base + "/home", 0)
+    _ = nxpkg_gh(mock, ["publish", "-C", repo, "--kqp", repo + "/target/pack/gen-0.1.0.kqp", "--upload", "github:acme/gen", "--push", "--index", index], base + "/home", 0)
+    var app : string = base + "/app"
+    pkgkit.write(app + "/koloq.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\ntargets = [\"kqx\", \"kqs\"]\n\n[tool-dependencies]\ngen = \"0.1\"\n\n[[build.before]]\ntool = \"gen\"\nargs = [\"src/generated.kq\"]\noutputs = [\"src/generated.kq\"]\n")
+    pkgkit.write(app + "/src/main.kq", "program main\n\nimport io\nimport app\n\nfn main() {{\n    io.println(\"answer {{app.answer()}}\")\n}}\n")
+    var r : pkgkit.Run = nxpkg_gh(mock, ["run", "-C", app, "--index", index], base + "/home-app", 0)
+    test.assert_eq<string>(r.out, "answer 7\n")
+    test.assert_true(r.err.contains("Prebuilt gen 0.1.0 (tool, release .kqp)"), r.err)
+    test.assert_false(r.err.contains("Compiling gen"), r.err)
+    // The step runs again (its output removed), its tool compiled this time.
+    fs.remove(app + "/src/generated.kq")
+    var again : pkgkit.Run = nxpkg_gh(mock, ["build", "-C", app, "--index", index, "--from-source"], base + "/home-app", 0)
+    test.assert_true(again.err.contains("Compiling gen 0.1.0 (tool)"), again.err)
+    mock.proc.stop()
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_publish_nxp_then_a_consumer_takes_it", test_publish_nxp_then_a_consumer_takes_it)
+    runner.add("test_an_asset_with_other_bytes_is_never_replaced", test_an_asset_with_other_bytes_is_never_replaced)
+    runner.add("test_the_index_is_checked_before_anything_is_uploaded", test_the_index_is_checked_before_anything_is_uploaded)
+    runner.add("test_a_repository_off_github_needs_a_target", test_a_repository_off_github_needs_a_target)
+    runner.add("test_release_pack_publish_does_it_all", test_release_pack_publish_does_it_all)
+    runner.add("test_a_tool_of_the_index_is_taken_from_its_nxp", test_a_tool_of_the_index_is_taken_from_its_nxp)
+    var status : int32 = runner.run_and_report()
+    for var p in STARTED {
+        p.stop()
+    }
+    os.exit(status)
+}

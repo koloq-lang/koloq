@@ -1,0 +1,429 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// net.http: multipart/form-data (RFC 7578): parsing, and a client-side builder.
+module net.http
+
+import crypto
+import text
+
+// ===========================================================================
+// multipart/form-data (RFC 7578) - parsing + a client-side builder.
+// ===========================================================================
+
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/#
+One part of a parsed `multipart/form-data` body.
+@field name          Field name (from `Content-Disposition: form-data; name=...`),
+                     decoded from UTF-8 (Latin-1 when its bytes are not UTF-8).
+@field filename      Original file name, or the empty string for a plain field;
+                     decoded like `name`.
+@field content_type  The part's declared `Content-Type`, or the empty string.
+@field data          The part's raw bytes.
+@since 1.0
+#/
+export struct FormPart {
+    name         : string,
+    filename     : string,
+    content_type : string,
+    data         : array<uint8>
+}
+
+/#
+A parsed `multipart/form-data` body: an ordered list of `FormPart`s.
+@since 1.0
+#/
+export class MultipartForm {
+    private var items : array<struct FormPart>
+
+    /# Wraps a list of parts. Use `parse_multipart`. @param items  The parsed parts. #/
+    fn init(items : array<struct FormPart>) {
+        self.items = items
+    }
+
+    /#
+    All parts, in wire order.
+    @returns  The parts.
+    #/
+    fn parts() -> array<struct FormPart> {
+        return self.items
+    }
+
+    /#
+    The distinct field names present (first-seen order).
+    @returns  The names.
+    #/
+    fn names() -> array<string> {
+        var out : array<string> = []
+        var i : int32 = 0
+        while i < self.items.len() {
+            var n : string = self.items[i].name
+            if not out.contains(n) {
+                out.append(n)
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /#
+    Whether a field is present.
+    @param name  The field name.
+    @returns  `true` if at least one part has this name.
+    #/
+    fn has(name : string) -> bool {
+        var i : int32 = 0
+        while i < self.items.len() {
+            if self.items[i].name == name {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /#
+    First value of a text field, decoded from UTF-8 (Latin-1 when its bytes are not
+    UTF-8).
+    @param name  The field name.
+    @returns  The value, or the empty string if the field is absent.
+    #/
+    fn field(name : string) -> string {
+        var i : int32 = 0
+        while i < self.items.len() {
+            if self.items[i].name == name {
+                return __mp_bytes_str(self.items[i].data)
+            }
+            i = i + 1
+        }
+        return ""
+    }
+
+    /#
+    First part with the given name.
+    @param name  The field name.
+    @returns  The part.
+    @throws HttpException  If no part has this name.
+    #/
+    fn part(name : string) -> struct FormPart {
+        var i : int32 = 0
+        while i < self.items.len() {
+            if self.items[i].name == name {
+                return self.items[i]
+            }
+            i = i + 1
+        }
+        throw HttpException()
+    }
+
+    /#
+    Whether the first part with this name is a file (has a filename).
+    @param name  The field name.
+    @returns  `true` for a file part.
+    #/
+    fn is_file(name : string) -> bool {
+        var i : int32 = 0
+        while i < self.items.len() {
+            if self.items[i].name == name {
+                return self.items[i].filename.len() > 0
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+/#
+Parses the `multipart/form-data` body of `request`. The request's `Content-Type`
+must be `multipart/form-data` with a `boundary` parameter.
+@param request  The request to parse.
+@returns  The parsed form (empty if the body or content type is not multipart).
+@throws HttpException  If the `Content-Type` is multipart but the body is malformed.
+@since 1.0
+#/
+export fn parse_multipart(request : Request) -> MultipartForm {
+    var parts : array<struct FormPart> = []
+
+    if not request.headers().has("Content-Type") {
+        return MultipartForm(parts)
+    }
+    var ct : string = request.headers().get("Content-Type")
+    if ct.lower().find("multipart/form-data") < 0 {
+        return MultipartForm(parts)
+    }
+    var boundary : string = __mp_boundary(ct)
+    if boundary.len() == 0 {
+        throw HttpException()
+    }
+
+    var body : array<uint8> = request.body()
+    var first_delim : array<uint8> = __mp_bytes("--" + boundary)
+    var next_delim : array<uint8> = __mp_bytes("\r\n--" + boundary)
+
+    var pos : int32 = __mp_find(body, first_delim, 0)
+    if pos < 0 {
+        throw HttpException()
+    }
+    pos = pos + first_delim.len()
+
+    var running : bool = true
+    while running {
+        // Terminator "--" right after the boundary?
+        if pos + 2 <= body.len() and body[pos] == 45 and body[pos + 1] == 45 {
+            running = false
+        } else {
+            // Skip the CRLF after the boundary.
+            if pos + 2 <= body.len() and body[pos] == 13 and body[pos + 1] == 10 {
+                pos = pos + 2
+            }
+            var end : int32 = __mp_find(body, next_delim, pos)
+            if end < 0 {
+                throw HttpException()
+            }
+            var raw : array<uint8> = body[pos:end]
+            parts.append(__mp_parse_part(raw))
+            pos = end + next_delim.len()
+        }
+    }
+
+    return MultipartForm(parts)
+}
+
+fn __mp_parse_part(raw : array<uint8>) -> struct FormPart {
+    var sep : array<uint8> = __mp_bytes("\r\n\r\n")
+    var h : int32 = __mp_find(raw, sep, 0)
+    if h < 0 {
+        throw HttpException()
+    }
+    var header_str : string = __mp_bytes_str(raw[0:h])
+    var data : array<uint8> = raw[h + 4:raw.len()]
+
+    var name : string = ""
+    var filename : string = ""
+    var ptype : string = ""
+
+    var lines : array<string> = header_str.split("\r\n")
+    var i : int32 = 0
+    while i < lines.len() {
+        var line : string = lines[i]
+        var low : string = line.lower()
+        if low.starts_with("content-disposition:") {
+            name = __mp_param(line, "name")
+            filename = __mp_param(line, "filename")
+        } else if low.starts_with("content-type:") {
+            var v : string = line.substring(13, line.len())
+            ptype = v.trim()
+        }
+        i = i + 1
+    }
+
+    return { name: name, filename: filename, content_type: ptype, data: data }
+}
+
+// ---------------------------------------------------------------------------
+// Building (client side)
+// ---------------------------------------------------------------------------
+
+/#
+Builds a `multipart/form-data` body for a client request.
+@since 1.0
+#/
+export class MultipartBuilder {
+    private var boundary : string
+    private var buf : array<uint8>
+
+    /# Creates a builder with a fresh random boundary. #/
+    fn init() {
+        var rnd : array<uint8> = crypto.random_bytes(12)
+        self.boundary = "----KoloqBoundary" + __mp_hex(rnd)
+        self.buf = []
+    }
+
+    /#
+    Adds a plain text field. The name and the value are written as UTF-8 (what a
+    browser sends for a form in a UTF-8 page).
+    @param name   The field name.
+    @param value  The field value.
+    #/
+    fn add_field(name : string, value : string) var {
+        self.__line("--" + self.boundary)
+        self.__line("Content-Disposition: form-data; name=\"" + name + "\"")
+        self.__line("")
+        var b : array<uint8> = value.encode_utf8()
+        self.__data_line(b)
+    }
+
+    /#
+    Adds a file part. The name and the file name are written as UTF-8.
+    @param name          The field name.
+    @param filename      The file name to report.
+    @param content_type  The part's `Content-Type` (empty -> `application/octet-stream`).
+    @param data          The file's bytes.
+    #/
+    fn add_file(name : string, filename : string, content_type : string, data : array<uint8>) var {
+        self.__line("--" + self.boundary)
+        self.__line("Content-Disposition: form-data; name=\"" + name + "\"; filename=\"" + filename + "\"")
+        var ct : string = content_type
+        if ct.len() == 0 {
+            ct = "application/octet-stream"
+        }
+        self.__line("Content-Type: " + ct)
+        self.__line("")
+        self.__data_line(data)
+    }
+
+    /#
+    The `Content-Type` header value for the built body (includes the boundary).
+    @returns  `multipart/form-data; boundary=...`.
+    #/
+    fn content_type() -> string {
+        return "multipart/form-data; boundary=" + self.boundary
+    }
+
+    /#
+    The encoded body bytes (with the closing boundary).
+    @returns  The body.
+    #/
+    fn body() -> array<uint8> {
+        var closing : array<uint8> = __mp_bytes("--" + self.boundary + "--\r\n")
+        return self.buf + closing
+    }
+
+    /#
+    Sets `request`'s `Content-Type` header and body from this builder.
+    @param request  The request to populate.
+    #/
+    fn apply_to(var request : Request) {
+        request.headers().set("Content-Type", self.content_type())
+        request.set_body(self.body())
+    }
+
+    // A header line and its CRLF; the text is written as UTF-8.
+    private fn __line(s : string) var {
+        var b : array<uint8> = s.encode_utf8()
+        var i : int32 = 0
+        while i < b.len() {
+            self.buf.append(b[i])
+            i = i + 1
+        }
+        self.buf.append(13)
+        self.buf.append(10)
+    }
+
+    private fn __data_line(b : array<uint8>) var {
+        var i : int32 = 0
+        while i < b.len() {
+            self.buf.append(b[i])
+            i = i + 1
+        }
+        self.buf.append(13)
+        self.buf.append(10)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers (prefixed __mp_ to avoid clashing with http.kq's own __*)
+// ---------------------------------------------------------------------------
+
+const __MP_HEXD : string = "0123456789abcdef"
+
+fn __mp_hex(data : array<uint8>) -> string {
+    var hexd : string = __MP_HEXD
+    var sb : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < data.len() {
+        var b : int32 = cast<int32>(data[i])
+        sb.append_char(hexd.char_at((b >> 4) & 15))
+        sb.append_char(hexd.char_at(b & 15))
+        i = i + 1
+    }
+    return sb.to_string()
+}
+
+fn __mp_bytes(s : string) -> array<uint8> {
+    return s.bytes()
+}
+
+// Text of a part's bytes: UTF-8, or Latin-1 (one character per byte) when they are not
+// valid UTF-8, as from a client that sent the form in a Latin-1 page.
+fn __mp_bytes_str(data : array<uint8>) -> string {
+    if data.is_valid_utf8() {
+        return data.from_utf8()
+    }
+    var sb : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < data.len() {
+        sb.append_char(cast<char>(data[i]))
+        i = i + 1
+    }
+    return sb.to_string()
+}
+
+fn __mp_find(hay : array<uint8>, needle : array<uint8>, start_at : int32) -> int32 {
+    var n : int32 = needle.len()
+    if n == 0 {
+        return start_at
+    }
+    var limit : int32 = hay.len() - n
+    var i : int32 = start_at
+    while i <= limit {
+        var matched : bool = true
+        var j : int32 = 0
+        while j < n {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j = j + 1
+        }
+        if matched {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn __mp_boundary(content_type : string) -> string {
+    var lower : string = content_type.lower()
+    var idx : int32 = cast<int32>(lower.find("boundary="))
+    if idx < 0 {
+        return ""
+    }
+    var rest : string = content_type.substring(idx + 9, content_type.len())
+    if rest.starts_with("\"") {
+        var body : string = rest.substring(1, rest.len())
+        var close : int32 = cast<int32>(body.find("\""))
+        if close < 0 {
+            return ""
+        }
+        return body.substring(0, close)
+    }
+    var semi : int32 = cast<int32>(rest.find(";"))
+    if semi >= 0 {
+        rest = rest.substring(0, semi)
+    }
+    return rest.trim()
+}
+
+fn __mp_param(line : string, key : string) -> string {
+    var needle : string = key + "=\""
+    var idx : int32 = cast<int32>(line.find(needle))
+    if idx < 0 {
+        return ""
+    }
+    var start : int32 = idx + needle.len()
+    var rest : string = line.substring(start, line.len())
+    var close : int32 = cast<int32>(rest.find("\""))
+    if close < 0 {
+        return ""
+    }
+    return rest.substring(0, close)
+}

@@ -1,0 +1,627 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+How `koloq` downloads a built package (spec 5.7): HTTPS only, redirections followed
+without a step down to HTTP, a time limit without a byte and a size limit, retries on a
+network error or a 5xx, the URLs of a list tried in order. An `ssh://` URL is read with
+`sftp` (`kqtc.pkg.ssh`, spec 5.7 rule 10), an `oci://` or `oci-layout:` address with
+`kqtc.pkg.oci` (spec 5.11), with the same size limit and checksum.
+@since 1.0
+#/
+module kqtc.pkg.download
+
+import root
+import kqtc.names
+import stdext
+import io
+import io.file
+import fs
+import fs.temp
+import os
+import convert
+import time
+import term
+import crypto
+import encoding.codecs
+import net.http
+import net.url
+import kqtc.abi
+import kqtc.sizes
+import kqtc.pkg.config
+import kqtc.pkg.credentials
+import kqtc.pkg.errors
+import kqtc.pkg.ssh
+import kqtc.pkg.oci
+import kqtc.driver
+
+/# The default time limit without a byte received, in seconds (spec 5.7 rule 5). #/
+export const DEFAULT_TIMEOUT_SECONDS : int64 = 60
+
+/# The default time limit to connect, in seconds (spec 5.7 rule 5). #/
+export const DEFAULT_CONNECT_SECONDS : int64 = 30
+
+/# The default size limit: 1 GiB (spec 5.7 rule 6). #/
+export const DEFAULT_MAX_BYTES : int64 = 1073741824
+
+/# At most this many redirections (spec 5.7 rule 2). #/
+const _MAX_REDIRECTS : int32 = 5
+
+/# The size limit: `KOLOQ_MAX_DOWNLOAD`, else 1 GiB. #/
+export fn max_bytes() -> int64 {
+    var text : string = kqtc.names.env("MAX_DOWNLOAD", "")
+    if text.len() == 0 {
+        return DEFAULT_MAX_BYTES
+    }
+    var n : int64 = kqtc.sizes.parse_size(text)
+    if n <= 0 {
+        kqtc.pkg.errors.cli_error("KOLOQ_MAX_DOWNLOAD={text}: not a size (512M, 1G)", "")
+    }
+    return n
+}
+
+/#
+A client for downloads (spec 5.7 rules 5 and 9): 30 s to connect and 60 s without a byte,
+both `KOLOQ_HTTP_TIMEOUT` when it is set; the proxy of the environment (`HTTPS_PROXY`,
+`NO_PROXY`), the loopback reached directly.
+@returns  The client.
+@throws kqtc.pkg.errors.CliException  A variable is not a time or a proxy.
+#/
+export fn new_client() -> net.http.Client {
+    var c : net.http.Client = net.http.Client()
+    if kqtc.names.env("HTTP_TIMEOUT", "").len() > 0 {
+        c.set_timeout(time.Duration.from_seconds(timeout_seconds()))
+    } else {
+        c.set_connect_timeout(time.Duration.from_seconds(DEFAULT_CONNECT_SECONDS))
+        c.set_read_timeout(time.Duration.from_seconds(DEFAULT_TIMEOUT_SECONDS))
+    }
+    var problem : string = ""
+    try {
+        c.proxy_from_environment()
+    } catch (e : net.http.HttpException) {
+        problem = e.message
+    }
+    if problem.len() > 0 {
+        kqtc.pkg.errors.cli_error("the environment's proxy: {problem}", "")
+    }
+    return c
+}
+
+/# The time limit, in seconds: `KOLOQ_HTTP_TIMEOUT`, else 60. #/
+export fn timeout_seconds() -> int64 {
+    var text : string = kqtc.names.env("HTTP_TIMEOUT", "")
+    if text.len() == 0 {
+        return DEFAULT_TIMEOUT_SECONDS
+    }
+    var n : int64 = -1
+    try {
+        n = text.trim().parse_int64()
+    } catch (e : convert.ConvertException) {
+        n = -1
+    }
+    if n <= 0 {
+        kqtc.pkg.errors.cli_error("KOLOQ_HTTP_TIMEOUT={text}: not a number of seconds", "")
+    }
+    return n
+}
+
+/#
+Why `location` may not be downloaded (spec 5.7 rules 1 and 10): HTTPS or SSH only, HTTP to
+the loopback (the tests).
+@param location  The URL.
+@returns         The problem, "" when it may.
+#/
+export fn scheme_problem(location : string) -> string {
+    if location.starts_with("https://") or kqtc.pkg.ssh.is_ssh(location) or kqtc.pkg.oci.is_oci(location) or kqtc.pkg.oci.is_layout(location) {
+        return ""
+    }
+    if location.starts_with("http://") {
+        var host : string = net.url.parse(location).host()
+        if host == "localhost" or host == "127.0.0.1" or host == "::1" or host == "[::1]" {
+            return ""
+        }
+        return "only https is used to download"
+    }
+    return "not an https://, ssh:// or oci:// URL"
+}
+
+/# One try: its bytes, or why it failed and whether to try again. #/
+class _Attempt {
+    var bytes : array<uint8, 0>
+    var problem : string
+    var retry : bool
+    var status : int32
+    /# The response's `ETag`, "" for none. #/
+    var etag : string
+    /# The SHA-256 of the body written to a file, 64 hex digits ("" when kept in `bytes`). #/
+    var sha256 : string
+
+    fn init() var {
+        self.sha256 = ""
+        self.bytes = []
+        self.problem = ""
+        self.retry = false
+        self.status = 0
+        self.etag = ""
+    }
+}
+
+fn _megabytes(n : int64) -> string {
+    return "{n / 1048576} MB"
+}
+
+/# The response to a GET of `location`, its body not read; none, and the reason in `errors`, when it failed. #/
+fn _open(client : net.http.Client, location : string, sent : array<kqtc.pkg.credentials.Credential>, headers : array<string, 0>, var errors : array<string, 0>) -> array<net.http.StreamingResponse, 0> {
+    var out : array<net.http.StreamingResponse, 0> = []
+    try {
+        var request : net.http.Request = net.http.Request(enum net.http.Method.GET, net.url.parse(location))
+        for var c in sent {
+            request.headers().set(c.header, c.value)
+        }
+        var h : int32 = 0
+        while h + 1 < headers.len() {
+            request.headers().set(headers[h], headers[h + 1])
+            h = h + 2
+        }
+        out.append(client.send_streaming(request))
+    } catch (e : net.http.HttpException) {
+        var why : string = e.message
+        if why.len() == 0 {
+            why = "the connection failed"
+        }
+        errors.append(why)
+    }
+    return out
+}
+
+/# The file a path or a `file://` URL names, "" for another URL (spec 5.7 rule 1). #/
+export fn local_file(location : string) -> string {
+    if kqtc.pkg.oci.is_layout(location) {
+        return ""
+    }
+    if location.starts_with("file://") {
+        var file : string = location.substring(7, location.len())
+        if file.len() > 2 and file[0] == '/' and file[2] == ':' {
+            file = file.substring(1, file.len())
+        }
+        return file
+    }
+    if location.contains("://") {
+        return ""
+    }
+    return location
+}
+
+/#
+Downloads `location` once, following redirections (spec 5.7 rules 2, 5, 6, 8), with the
+request headers `headers` (name, value, …); `conditional`: a 304 or a 404 is an answer, not
+a failure (an index's file, `kqapp` spec 4.4). With a `dest`, the body is written to that
+file as it arrives, its SHA-256 computed on the way (spec 5.7 rule 3), and not kept in
+memory; the file is removed when the try fails.
+#/
+fn _attempt(what : string, location : string, limit : int64, cfg : kqtc.pkg.config.Config, headers : array<string, 0>, conditional : bool, dest : string = "") -> _Attempt {
+    var out : _Attempt = _Attempt()
+    var current : string = location
+    // The credentials of the URL's host (spec 5.8): sent to it only, over HTTPS (or to
+    // the loopback, the tests), never past a redirection to another host.
+    var origin : string = net.url.parse(location).host()
+    var credentials : array<kqtc.pkg.credentials.Credential> = []
+    if scheme_problem(location).len() == 0 {
+        credentials = kqtc.pkg.credentials.for_host(cfg, origin)
+    }
+    var client : net.http.Client = new_client()
+    var hops : int32 = 0
+    while true {
+        var problem : string = scheme_problem(current)
+        if problem.len() > 0 {
+            out.problem = problem
+            return out
+        }
+        var errors : array<string, 0> = []
+        var sent : array<kqtc.pkg.credentials.Credential> = []
+        if net.url.parse(current).host() == origin {
+            sent = credentials
+        }
+        var opened : array<net.http.StreamingResponse, 0> = _open(client, current, sent, headers, errors)
+        if opened.len() == 0 {
+            out.problem = errors[0]
+            out.retry = true
+            return out
+        }
+        var response : net.http.StreamingResponse = opened[0]
+        var failure : string = ""
+        var status : int32 = response.status()
+        if status >= 300 and status < 400 and response.headers().has("Location") {
+            response.close()
+            hops = hops + 1
+            if hops > _MAX_REDIRECTS {
+                out.problem = "more than {_MAX_REDIRECTS} redirections"
+                return out
+            }
+            var next : string = net.url.resolve(net.url.parse(current), response.headers().get("Location")).to_string()
+            if current.starts_with("https://") and next.starts_with("http://") {
+                out.problem = "redirected from https to http ({next}): refused"
+                return out
+            }
+            current = next
+            continue
+        }
+        out.status = status
+        if response.headers().has("ETag") {
+            out.etag = response.headers().get("ETag")
+        }
+        if conditional and (status == 304 or status == 404) {
+            response.close()
+            return out
+        }
+        if status != 200 {
+            response.close()
+            out.problem = "HTTP {status}"
+            // A refusal says where the token came from, without showing it (spec 5.8 rule 5).
+            if status == 401 or status == 403 or (status == 404 and sent.len() > 0) {
+                out.problem = "{status} {kqtc.pkg.credentials.refusal_hint(cfg, net.url.parse(current).host(), sent)}"
+            }
+            out.retry = status >= 500
+            return out
+        }
+        if response.headers().has("Content-Length") {
+            var announced : int64 = -1
+            try {
+                announced = response.headers().get("Content-Length").trim().parse_int64()
+            } catch (e : convert.ConvertException) {
+                announced = -1
+            }
+            if announced > limit {
+                response.close()
+                out.problem = "{_megabytes(announced)}, above the limit of {_megabytes(limit)} (KOLOQ_MAX_DOWNLOAD)"
+                return out
+            }
+        }
+        var progress : bool = term.is_atty(enum term.Stream.STDERR)
+        var shown : int64 = 0
+        var bytes : array<uint8, 0> = []
+        var received : int64 = 0
+        var to_file : bool = dest.len() > 0
+        var hasher : crypto.Hasher = crypto.Hasher(enum crypto.Algorithm.SHA256)
+        var files : array<io.file.File, 0> = []
+        if to_file {
+            try {
+                files.append(io.file.open(dest, enum io.file.FileMode.WRITE))
+            } catch (e : io.IOException) {
+                response.close()
+                out.problem = "cannot write {dest}"
+                return out
+            }
+        }
+        var over : bool = false
+        try {
+            var piece : array<uint8> = response.read_bytes(65536)
+            while piece.len() > 0 {
+                received = received + cast<int64>(piece.len())
+                if received > limit {
+                    over = true
+                    break
+                }
+                if to_file {
+                    _ = files[0].write_bytes(piece)
+                    hasher.update(piece)
+                } else {
+                    bytes.extend(piece)
+                }
+                if progress and received - shown >= 1048576 {
+                    shown = received
+                    io.eprint("\r Downloading {what} {_megabytes(shown)}")
+                }
+                piece = response.read_bytes(65536)
+            }
+        } catch (e : net.http.HttpException) {
+            failure = e.message
+        } catch (e : io.IOException) {
+            failure = "cannot write {dest}"
+        }
+        if to_file {
+            files[0].close()
+        }
+        if shown > 0 {
+            io.eprint("\r")
+        }
+        if over {
+            response.close()
+            out.problem = "above the limit of {_megabytes(limit)} (KOLOQ_MAX_DOWNLOAD)"
+        } else if failure.len() > 0 {
+            out.problem = failure
+            out.retry = not failure.starts_with("cannot write ")
+        }
+        if out.problem.len() > 0 {
+            if to_file and fs.is_file(dest) {
+                fs.remove(dest)
+            }
+            return out
+        }
+        if to_file {
+            out.sha256 = encoding.codecs.hex_encode(hasher.finish())
+        } else {
+            out.bytes = bytes
+        }
+        return out
+    }
+    return out
+}
+
+/#
+Fetches `location`, an `ssh://` URL, into `dest` (spec 5.7 rule 10): its size asked first,
+refused above `limit` before anything is copied, then the file copied by `sftp` and its
+SHA-256 computed. A missing file is a 404; nothing is tried again (a refusal of SSH is not
+a passing failure).
+#/
+fn _ssh_attempt(location : string, limit : int64, dest : string) -> _Attempt {
+    var out : _Attempt = _Attempt()
+    var remote : kqtc.pkg.ssh.Remote = kqtc.pkg.ssh.parse(location)
+    if remote.problem.len() > 0 {
+        out.problem = remote.problem
+        return out
+    }
+    var size : kqtc.pkg.ssh.Answer = kqtc.pkg.ssh.size_of(remote)
+    if size.missing {
+        out.status = 404
+        out.problem = "no such file"
+        return out
+    }
+    if size.problem.len() > 0 {
+        out.problem = size.problem
+        return out
+    }
+    if size.size > limit {
+        out.problem = "{_megabytes(size.size)}, above the limit of {_megabytes(limit)} (KOLOQ_MAX_DOWNLOAD)"
+        return out
+    }
+    var got : kqtc.pkg.ssh.Answer = kqtc.pkg.ssh.get(remote, dest)
+    if got.missing {
+        out.status = 404
+        out.problem = "no such file"
+        return out
+    }
+    if got.problem.len() > 0 {
+        out.problem = got.problem
+        return out
+    }
+    if got.size > limit {
+        fs.remove(dest)
+        out.problem = "above the limit of {_megabytes(limit)} (KOLOQ_MAX_DOWNLOAD)"
+        return out
+    }
+    out.status = 200
+    out.sha256 = _hash_file(dest)
+    return out
+}
+
+/# The SHA-256 of a file, read in pieces; 64 hex digits. #/
+fn _hash_file(file : string) -> string {
+    var hasher : crypto.Hasher = crypto.Hasher(enum crypto.Algorithm.SHA256)
+    var source : io.file.File = io.file.open(file)
+    var piece : array<uint8> = source.read_bytes(65536)
+    while piece.len() > 0 {
+        hasher.update(piece)
+        piece = source.read_bytes(65536)
+    }
+    source.close()
+    return encoding.codecs.hex_encode(hasher.finish())
+}
+
+/# Copies a local file to `dest` in pieces; its SHA-256, 64 hex digits. #/
+fn _copy_file(file : string, dest : string) -> string {
+    var hasher : crypto.Hasher = crypto.Hasher(enum crypto.Algorithm.SHA256)
+    var source : io.file.File = io.file.open(file)
+    var out : io.file.File = io.file.open(dest, enum io.file.FileMode.WRITE)
+    var piece : array<uint8> = source.read_bytes(65536)
+    while piece.len() > 0 {
+        _ = out.write_bytes(piece)
+        hasher.update(piece)
+        piece = source.read_bytes(65536)
+    }
+    source.close()
+    out.close()
+    return encoding.codecs.hex_encode(hasher.finish())
+}
+
+/#
+Fetches `location`, an `oci://` or `oci-layout:` address, into `dest` (spec 5.11): the
+build whose layer is `expected` (64 hex digits), else the one of this toolchain's ABI
+identity and of `profile`; the layer pulled by pieces, its digest checked.
+#/
+fn _oci_attempt(location : string, expected : string, profile : string, abi : string, limit : int64, cfg : kqtc.pkg.config.Config, dest : string) -> _Attempt {
+    var out : _Attempt = _Attempt()
+    var want : string = ""
+    if expected.len() > 0 {
+        want = "sha256:" + expected
+    }
+    var identity : string = abi
+    if identity.len() == 0 {
+        identity = kqtc.abi.package_identity(kqtc.driver.NXC_ABI)
+    }
+    var pulled : kqtc.pkg.oci.Pulled = kqtc.pkg.oci.pull_nxp(location, want, identity, profile, cfg, new_client(), limit, dest, "")
+    if pulled.problem.len() > 0 {
+        // The address is in the problem already: the caller puts it first.
+        var problem : string = pulled.problem
+        if problem.starts_with(location + ": ") {
+            problem = problem.substring(location.len() + 2, problem.len())
+        }
+        out.problem = problem
+        out.retry = pulled.retry
+        return out
+    }
+    out.sha256 = pulled.digest.substring(7, pulled.digest.len())
+    return out
+}
+
+/# One try of `location`, whatever its scheme. #/
+fn _one(what : string, location : string, expected : string, profile : string, abi : string, limit : int64, cfg : kqtc.pkg.config.Config, part : string) -> _Attempt {
+    if kqtc.pkg.oci.is_oci(location) or kqtc.pkg.oci.is_layout(location) {
+        return _oci_attempt(location, expected, profile, abi, limit, cfg, part)
+    }
+    var file : string = local_file(location)
+    if file.len() > 0 {
+        var attempt : _Attempt = _Attempt()
+        if fs.is_file(file) {
+            attempt.sha256 = _copy_file(file, part)
+        } else {
+            attempt.problem = "no such file"
+        }
+        return attempt
+    }
+    if kqtc.pkg.ssh.is_ssh(location) {
+        return _ssh_attempt(location, limit, part)
+    }
+    return _attempt(what, location, limit, cfg, [], false, part)
+}
+
+/#
+Downloads one of `urls`, in order (spec 5.7 rules 3, 7), into the file `dest`: the body is
+written to `<dest>.part` as it arrives, its SHA-256 computed on the way, then renamed to
+`dest`; a file whose checksum is not `expected` is removed. A network error or a 5xx is
+tried again twice, after 1 s then 4 s; then, as after a 4xx or a checksum that is not
+`expected`, the next URL. The last URL's file is kept even when its checksum is not the
+one expected: the caller reports the mismatch.
+@param what      What it is, for the messages (`zlog 1.4.0`).
+@param urls      The URLs, the original first.
+@param expected  The SHA-256 expected, 64 hex digits; "" for none.
+@param cfg       The machine's configuration (credentials).
+@param dest      The file to write; its directory exists.
+@param profile   The build an `oci://` or `oci-layout:` version index gives, without `expected` (spec 5.11 rule 4).
+@param abi       The ABI identity of that build, "" for this toolchain's.
+@returns         The file's SHA-256, 64 hex digits.
+@throws kqtc.pkg.errors.SourceException  None could be downloaded: every URL named.
+#/
+export fn fetch_to(what : string, urls : array<string, 0>, expected : string, cfg : kqtc.pkg.config.Config, dest : string, profile : string = "release", abi : string = "") -> string {
+    var limit : int64 = max_bytes()
+    var part : string = dest + ".part"
+    var failures : array<string, 0> = []
+    var u : int32 = 0
+    while u < urls.len() {
+        var location : string = urls[u]
+        var last : bool = u == urls.len() - 1
+        var attempt : _Attempt = _one(what, location, expected, profile, abi, limit, cfg, part)
+        var waits : array<int64, 0> = [1, 4]
+        var w : int32 = 0
+        while attempt.problem.len() > 0 and attempt.retry and w < waits.len() {
+            time.sleep(time.Duration.from_seconds(waits[w]))
+            attempt = _one(what, location, expected, profile, abi, limit, cfg, part)
+            w = w + 1
+        }
+        if attempt.problem.len() == 0 {
+            var got : string = attempt.sha256
+            if expected.len() == 0 or got == expected or last {
+                fs.rename(part, dest)
+                return got
+            }
+            fs.remove(part)
+            failures.append("{location}: checksum sha256:{got}, not the one expected")
+        } else {
+            failures.append("{location}: {attempt.problem}")
+        }
+        u = u + 1
+    }
+    if failures.len() == 1 {
+        kqtc.pkg.errors.source_error("{what}: cannot download {failures[0]}", "")
+    }
+    kqtc.pkg.errors.source_error("{what}: none of its URLs could be downloaded:\n  " + failures.join("\n  "), "")
+    return ""
+}
+
+/#
+As `fetch_to`, the bytes returned (a source mirror, unpacked from memory): written to a
+temporary file as they arrive, then read.
+@param what      What it is, for the messages (`zlog 1.4.0`).
+@param urls      The URLs, the original first.
+@param expected  The SHA-256 expected, 64 hex digits; "" for none.
+@param cfg       The machine's configuration (credentials).
+@returns         The bytes.
+@throws kqtc.pkg.errors.SourceException  None could be downloaded: every URL named.
+#/
+export fn fetch(what : string, urls : array<string, 0>, expected : string, cfg : kqtc.pkg.config.Config) -> array<uint8, 0> {
+    var dir : string = fs.temp.create_dir_path("koloq-download-")
+    var file : string = dir + "/download"
+    var out : array<uint8, 0> = []
+    var failure : string = ""
+    try {
+        _ = fetch_to(what, urls, expected, cfg, file)
+        out = io.file.read_bytes(file)
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        failure = e.detail()
+    }
+    fs.remove_dir(dir, true)
+    if failure.len() > 0 {
+        kqtc.pkg.errors.source_error(failure, "")
+    }
+    return out
+}
+
+/# A file downloaded conditionally: its status (200, 304, 404), its bytes when 200, its `ETag`. #/
+export class Fetched {
+    var status : int32
+    var bytes : array<uint8, 0>
+    var etag : string
+
+    /# An answer. @param status The status. #/
+    fn init(status : int32) var {
+        self.status = status
+        self.bytes = []
+        self.etag = ""
+    }
+}
+
+/#
+Downloads one file of an index (`kqapp` spec 4.3, 4.4): as `fetch` does for one URL (HTTPS,
+the host's credentials, redirections, retries, the size limit), with the request headers
+`headers` (name, value, …: `If-None-Match`, `Accept`); a 304 (not modified) and a 404 (no
+such file) are answers, not failures. A path or a `file://` URL is read, 404 when missing;
+an `ssh://` URL is read with `sftp`, 404 when missing (no `ETag`: never a 304).
+@param what      What it is, for the messages.
+@param location  The URL.
+@param headers   The request headers.
+@param cfg       The machine's configuration (credentials).
+@returns         The answer.
+@throws kqtc.pkg.errors.SourceException  It could not be downloaded.
+#/
+export fn fetch_file(what : string, location : string, headers : array<string, 0>, cfg : kqtc.pkg.config.Config) -> Fetched {
+    var file : string = local_file(location)
+    if file.len() > 0 {
+        if not fs.is_file(file) {
+            return Fetched(404)
+        }
+        var local : Fetched = Fetched(200)
+        local.bytes = io.file.read_bytes(file)
+        return local
+    }
+    var limit : int64 = max_bytes()
+    if kqtc.pkg.ssh.is_ssh(location) {
+        var dir : string = fs.temp.create_dir_path("koloq-ssh-")
+        var copied : _Attempt = _ssh_attempt(location, limit, dir + "/file")
+        var answer : Fetched = Fetched(copied.status)
+        if copied.problem.len() == 0 {
+            answer.bytes = io.file.read_bytes(dir + "/file")
+        }
+        fs.remove_dir(dir, true)
+        if copied.status == 404 {
+            return Fetched(404)
+        }
+        if copied.problem.len() > 0 {
+            kqtc.pkg.errors.source_error("{what}: cannot download {location}: {copied.problem}", "")
+        }
+        return answer
+    }
+    var attempt : _Attempt = _attempt(what, location, limit, cfg, headers, true)
+    var waits : array<int64, 0> = [1, 4]
+    var w : int32 = 0
+    while attempt.problem.len() > 0 and attempt.retry and w < waits.len() {
+        time.sleep(time.Duration.from_seconds(waits[w]))
+        attempt = _attempt(what, location, limit, cfg, headers, true)
+        w = w + 1
+    }
+    if attempt.problem.len() > 0 {
+        kqtc.pkg.errors.source_error("{what}: cannot download {location}: {attempt.problem}", "")
+    }
+    var out : Fetched = Fetched(attempt.status)
+    out.bytes = attempt.bytes
+    out.etag = attempt.etag
+    return out
+}

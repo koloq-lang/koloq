@@ -1,0 +1,192 @@
+/*
+`kqsum2` hashes a package's content and nothing tools generate
+around it; lock schema 2 records a git `subdir`, and a
+schema-1 lock is refused, never migrated silently, then
+rewritten by `koloq lock`.
+
+The legacy `nxsum1` checksum an older koloq recorded is computed here as
+earlier versions of koloq defined it: SHA-256 over every file but those
+under `.git`, `.hg`, `.svn` or `.koloq`, in sorted path order, each as its `/`-separated
+relative path, a 0 byte, its length (8 bytes, big-endian) and its bytes.
+*/
+
+program checksum_and_lock
+
+import fs
+import io.file
+import os
+import crypto
+import encoding.binary
+import encoding.codecs
+import encoding.toml
+import test
+import pkgkit
+
+/# The local path of a `file://` URL made by pkgkit.file_url. #/
+fn file_url_path(url : string) -> string {
+    if os.platform() == "windows" {
+        return url.substring(8, url.len())   // file:///C:/...
+    }
+    return url.substring(7, url.len())
+}
+
+/# The `nxsum1:<hex>` checksum of the tree at `root`. #/
+fn nxsum1(root : string) -> string {
+    var excluded : array<string, 0> = [".git", ".hg", ".svn", ".koloq"]
+    var h : crypto.Hasher = crypto.Hasher(crypto.Algorithm.SHA256)
+    for var rel in fs.walk_files(root) {
+        var skip : bool = false
+        for var part in rel.split("/") {
+            if pkgkit.has(excluded, part) {
+                skip = true
+            }
+        }
+        if skip {
+            continue
+        }
+        var data : array<uint8, 0> = io.file.read_bytes(root + "/" + rel)
+        var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.BIG)
+        w.put_bytes(rel.bytes())
+        w.put_u8(0)
+        w.put_u64(cast<uint64>(data.len()))
+        h.update(w.bytes())
+        h.update(data)
+    }
+    return "nxsum1:" + encoding.codecs.hex_encode(h.finish())
+}
+
+/# The `[[package]]` entries of `directory/koloq.lock`. #/
+fn lock_of(directory : string) -> encoding.toml.TomlValue {
+    return encoding.toml.parse(io.file.read_file(directory + "/koloq.lock"))
+}
+
+/# The review's scenario: `prog` depends on `../util`; building `util` on its own writes util/target/ and util/koloq.lock -- that is not a change of `util`. #/
+fn test_building_a_path_dependency_alone_keeps_the_consumers_lock_valid() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    pkgkit.write_local_package(base + "/util", "util", "export fn k() -> int32 {{\n    return 5\n}}", "[\"kqs\"]")
+    var prog : string = base + "/prog"
+    pkgkit.app_using(prog, "prog", "util = {{ path = \"../util\" }}\n", ["util"], "return util.k()")
+    _ = pkgkit.nxpkg_ok(["build", "-C", prog], home, 0)
+    _ = pkgkit.nxpkg_ok(["build", "-C", base + "/util"], home, 0)
+    test.assert_true(fs.is_dir(base + "/util/target") and fs.is_file(base + "/util/koloq.lock"), "util built on its own")
+    _ = pkgkit.nxpkg_ok(["build", "-C", prog, "--locked"], home, 0)
+    fs.remove_dir(base, true)
+}
+
+fn test_two_packages_of_one_monorepo_at_one_tag_have_distinct_lock_sources() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var mono : string = base + "/mono"
+    fs.mkdir_all(mono)
+    _ = pkgkit.git(mono, ["init", "--quiet", "-b", "main"])
+    pkgkit.write_package(mono + "/libs/foo", "foo", "2.0.0", "export fn f() -> int32 {{\n    return 1\n}}", "[\"kqs\"]", "")
+    pkgkit.write_package(mono + "/libs/bar", "bar", "2.0.0", "export fn b() -> int32 {{\n    return 2\n}}", "[\"kqs\"]", "")
+    _ = pkgkit.git(mono, ["add", "."])
+    _ = pkgkit.git(mono, ["commit", "--quiet", "-m", "mono"])
+    _ = pkgkit.git(mono, ["tag", "v2.0.0"])
+
+    var app : string = base + "/app"
+    var url : string = pkgkit.file_url(mono)
+    var deps : string = "foo = {{ git = \"" + url + "\", tag = \"v2.0.0\", subdir = \"libs/foo\" }}\n"
+    deps = deps + "bar = {{ git = \"" + url + "\", tag = \"v2.0.0\", subdir = \"libs/bar\" }}\n"
+    pkgkit.app_using(app, "app", deps, ["foo", "bar"], "return foo.f() + bar.b()")
+    _ = pkgkit.nxpkg_ok(["run", "-C", app], home, 3)
+    var packages : encoding.toml.TomlValue = lock_of(app).get("package")
+    var sources : map<string, string> = {}
+    var i : int32 = 0
+    while i < packages.len() {
+        sources[packages.at(i).get("name").as_string()] = packages.at(i).get("source").as_string()
+        i = i + 1
+    }
+    test.assert_eq<string>(sources["foo"], "git+" + url + "?tag=v2.0.0&subdir=libs/foo")
+    test.assert_eq<string>(sources["bar"], "git+" + url + "?tag=v2.0.0&subdir=libs/bar")
+    // ...and the lock alone is enough to rebuild offline.
+    _ = pkgkit.nxpkg_ok(["build", "-C", app, "--locked", "--offline"], home, 0)
+    fs.remove_dir(base, true)
+}
+
+fn test_schema_1_lock_is_refused_then_rewritten_by_lock() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = pkgkit.make_git_package(base, "greet", "greet", ["v1.0.0"], [1])
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "greet = {{ git = \"" + url + "\", tag = \"v1.0.0\" }}\n", [], "return 0")
+    var lock : string = "version = 1\n\n[[package]]\nname = \"greet\"\nversion = \"1.0.0\"\n"
+    lock = lock + "source = \"git+" + url + "?tag=v1.0.0\"\nresolved = \"x\"\nchecksum = \"nxsum1:" + "0".repeat(64) + "\"\ndependencies = []\n"
+    io.file.write_file(app + "/koloq.lock", lock)
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["build", "-C", app], home, 1)
+    test.assert_true(r.err.contains("run `koloq lock`"), r.err)
+
+    _ = pkgkit.nxpkg_ok(["lock", "-C", app], home, 0)
+    var doc : encoding.toml.TomlValue = lock_of(app)
+    test.assert_eq<int64>(doc.get("version").as_int(), 2)
+    var checksum : string = doc.get("package").at(0).get("checksum").as_string()
+    test.assert_true(checksum.starts_with("kqsum2:"), checksum)
+    fs.remove_dir(base, true)
+}
+
+fn test_a_checksum_of_another_name_is_refused_then_rewritten_by_lock() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = pkgkit.make_git_package(base, "greet", "greet", ["v1.0.0"], [1])
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "greet = {{ git = \"" + url + "\", tag = \"v1.0.0\" }}\n", [], "return 0")
+    _ = pkgkit.nxpkg_ok(["lock", "-C", app], home, 0)
+    var written : string = io.file.read_file(app + "/koloq.lock")
+    io.file.write_file(app + "/koloq.lock", written.replace("checksum = \"kqsum2:", "checksum = \"nxsum2:"))
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["build", "-C", app], home, 1)
+    test.assert_true(r.err.contains("an algorithm this koloq does not know") and r.err.contains("run `koloq lock`"), r.err)
+
+    _ = pkgkit.nxpkg_ok(["lock", "-C", app], home, 0)
+    test.assert_true(io.file.read_file(app + "/koloq.lock").contains("checksum = \"kqsum2:"), "rewritten")
+    fs.remove_dir(base, true)
+}
+
+fn test_index_entry_published_with_nxsum1_still_verifies() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = pkgkit.make_git_package(base, "greet", "greet", ["v1.0.0"], [1])
+    var index : string = pkgkit.make_bare_index(base, "index.git")
+    _ = pkgkit.nxpkg_ok(["publish", "-C", base + "/greet", "--repo", url, "--tag", "v1.0.0", "--index", index, "--push"], home, 0)
+
+    // Rewrite the published entry as an older koloq would have recorded it.
+    var work : string = base + "/index-work"
+    _ = pkgkit.git(base, ["clone", "--quiet", file_url_path(index), work])
+    var entry : string = io.file.read_file(work + "/gr/ee/greet.toml")
+    var legacy : string = nxsum1(base + "/greet")
+    var current : string = ""
+    for var line in pkgkit.lines(entry) {
+        if current.len() == 0 and line.starts_with("checksum") {
+            current = line.split("\"")[1]
+        }
+    }
+    test.assert_true(current.len() > 0, "no checksum in the entry:\n" + entry)
+    io.file.write_file(work + "/gr/ee/greet.toml", entry.replace(current, legacy))
+    _ = pkgkit.git(work, ["commit", "--quiet", "-am", "legacy checksum"])
+    _ = pkgkit.git(work, ["push", "--quiet", "origin", "HEAD:main"])
+
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "greet = \"1\"\n", ["greet"], "return greet.v()")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["run", "-C", app, "--index", index], base + "/fresh-home", 1)
+    test.assert_false(r.err.contains("checksum"), "the legacy checksum " + legacy + " refused:\n" + r.err)
+
+    // A tampered legacy entry is still caught.
+    io.file.write_file(work + "/gr/ee/greet.toml", entry.replace(current, "nxsum1:" + "0".repeat(64)))
+    _ = pkgkit.git(work, ["commit", "--quiet", "-am", "tampered"])
+    _ = pkgkit.git(work, ["push", "--quiet", "origin", "HEAD:main"])
+    var app2 : string = base + "/app2"
+    pkgkit.app_using(app2, "app2", "greet = \"1\"\n", [], "return 0")
+    _ = pkgkit.nxpkg_ok(["lock", "-C", app2, "--index", index], base + "/other-home", 1)
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_building_a_path_dependency_alone_keeps_the_consumers_lock_valid", test_building_a_path_dependency_alone_keeps_the_consumers_lock_valid)
+    runner.add("test_two_packages_of_one_monorepo_at_one_tag_have_distinct_lock_sources", test_two_packages_of_one_monorepo_at_one_tag_have_distinct_lock_sources)
+    runner.add("test_schema_1_lock_is_refused_then_rewritten_by_lock", test_schema_1_lock_is_refused_then_rewritten_by_lock)
+    runner.add("test_a_checksum_of_another_name_is_refused_then_rewritten_by_lock", test_a_checksum_of_another_name_is_refused_then_rewritten_by_lock)
+    runner.add("test_index_entry_published_with_nxsum1_still_verifies", test_index_entry_published_with_nxsum1_still_verifies)
+    os.exit(runner.run_and_report())
+}

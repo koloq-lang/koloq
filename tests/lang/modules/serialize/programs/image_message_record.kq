@@ -1,0 +1,203 @@
+/*
+A message waiting in an actor's image is a record that starts with its length (image.md 7): a
+reader skips the fields after those it knows, and refuses a record shorter than its fields, a
+caller of no kind and a context of more than 8 values; a message whose deadline has passed is
+dropped. Each case changes the root record of the image and names it again by its hash.
+Run on one worker (cases.toml): the asker posts its two calls, then keeps the worker, so the
+calls wait in the box's mailbox while the box is captured.
+*/
+
+program test_serialize_image_message_record
+
+import crypto
+import io
+import serialize
+import time
+
+actor class Box extends Actor {
+    var total : int32 = 0
+
+    fn hit(n : int32) var {
+        self.total = self.total + n
+    }
+
+    fn sum() -> int32 {
+        return self.total
+    }
+}
+
+actor class Asker extends Actor {
+    fn ask(b : Box) {
+        b.hit(1)
+        b.hit(10)
+        var sum : int64 = 0
+        var i : int64 = 0
+        while i < 40000000 {
+            sum = sum + i
+            i = i + 1
+        }
+    }
+}
+
+fn u32_at(data : array<uint8>, at : int32) -> int32 {
+    return cast<int32>(data[at]) + cast<int32>(data[at + 1]) * 256 + cast<int32>(data[at + 2]) * 65536 +
+        cast<int32>(data[at + 3]) * 16777216
+}
+
+fn set_u32(var data : array<uint8>, at : int32, v : int32) {
+    var x = v
+    var k : int32 = 0
+    while k < 4 {
+        data[at + k] = cast<uint8>(x % 256)
+        x = x / 256
+        k = k + 1
+    }
+}
+
+fn slice(data : array<uint8>, start : int32, stop : int32) -> array<uint8> {
+    var out : array<uint8> = []
+    var i = start
+    while i < stop {
+        out.push(data[i])
+        i = i + 1
+    }
+    return out
+}
+
+fn append(var out : array<uint8>, more : array<uint8>) {
+    var i : int32 = 0
+    while i < cast<int32>(more.len()) {
+        out.push(more[i])
+        i = i + 1
+    }
+}
+
+// Where the root record's bytes start in the bundle (after its hash and its length).
+fn root_at(image : array<uint8>) -> int32 {
+    var count = u32_at(image, 0)
+    var at : int32 = 4
+    var k : int32 = 0
+    while k < count - 1 {
+        at = at + 16 + 4 + u32_at(image, at + 16)
+        k = k + 1
+    }
+    return at + 20
+}
+
+fn root_of(image : array<uint8>) -> array<uint8> {
+    var at = root_at(image)
+    return slice(image, at, at + u32_at(image, at - 4))
+}
+
+// The bundle with `root` as its root record, named by its hash.
+fn with_root(image : array<uint8>, root : array<uint8>) -> array<uint8> {
+    var at = root_at(image)
+    var hash = slice(crypto.blake3(root), 0, 16)
+    var out = slice(image, 0, at - 20)
+    append(out, hash)
+    var len : array<uint8> = [0, 0, 0, 0]
+    set_u32(len, 0, cast<int32>(root.len()))
+    append(out, len)
+    append(out, root)
+    append(out, hash)
+    return out
+}
+
+// The place of the section `mailbox`'s name in the root.
+fn mailbox_at(root : array<uint8>) -> int32 {
+    var wanted = "mailbox".bytes()
+    var i : int32 = 4
+    while i + 7 <= cast<int32>(root.len()) {
+        var j : int32 = 0
+        while j < 7 && root[i + j] == wanted[j] {
+            j = j + 1
+        }
+        if j == 7 && u32_at(root, i - 4) == 7 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// The first message's length field, in the root.
+fn first_message(root : array<uint8>) -> int32 {
+    return mailbox_at(root) + 7 + 4 + 4
+}
+
+// The first message's caller, in the root.
+fn first_caller(root : array<uint8>) -> int32 {
+    var p = first_message(root) + 4
+    p = p + 4 + u32_at(root, p)                  // method
+    p = p + 1                                    // kind
+    if root[p] == cast<uint8>(5) {
+        p = p + 1
+        p = p + 4 + u32_at(root, p)              // sender
+        p = p + 8                                // its epoch
+    } else {
+        p = p + 1
+    }
+    return p + 8                                 // correlation
+}
+
+fn spawn_from(label : string, image : array<uint8>) {
+    var probe : array<Box> = []
+    try {
+        var b : Box = serialize.__image_spawn(image, probe)
+        var total = await b.sum()
+        io.println("{label}: read, the calls made {total}")
+    } catch (e : serialize.SerializeException) {
+        var why : array<string> = serialize.__serialize_last_refusal().split("\t")
+        io.println("{label}: refused, reason {why[0]}")
+    }
+}
+
+fn main() {
+    var box : Box = spawn<Box>()
+    var asker : Asker = spawn<Asker>()
+    var ready = await box.sum()
+    asker.ask(box)
+    time.sleep(time.Duration.from_millis(50))
+    var image : array<uint8> = []
+    while image.len() == 0 {
+        try {
+            image = serialize.__image_capture_actor<Box>(box)
+        } catch (e : serialize.SerializeException) {
+            time.sleep(time.Duration.from_millis(1))
+        }
+    }
+    spawn_from("as captured", image)
+
+    var root = root_of(image)
+    var caller = first_caller(root)
+    io.println("the first call's caller: kind {root[caller]}")
+
+    // a field a later version adds at the end of the first message: skipped
+    var m = first_message(root)
+    var end = m + 4 + u32_at(root, m)
+    var longer = slice(root, 0, end)
+    append(longer, [7, 7, 7, 7])
+    append(longer, slice(root, end, cast<int32>(root.len())))
+    set_u32(longer, m, u32_at(root, m) + 4)
+    var section = mailbox_at(root) + 7
+    set_u32(longer, section, u32_at(root, section) + 4)
+    spawn_from("a field added at the end", with_root(image, longer))
+
+    // a length that leaves out the first arrival: truncated
+    var shorter = clone root
+    set_u32(shorter, m, u32_at(root, m) - 8)
+    spawn_from("a message shorter than its fields", with_root(image, shorter))
+
+    var no_kind = clone root
+    no_kind[caller] = cast<uint8>(9)
+    spawn_from("a caller of kind 9", with_root(image, no_kind))
+
+    // the context's count of values: after the caller's nine fields, the deadline and the call id
+    var crowded = clone root
+    crowded[caller + 1 + 32 + 8 + 4 + 1] = cast<uint8>(9)
+    spawn_from("a context of 9 values", with_root(image, crowded))
+
+    var expired = clone root
+    expired[caller + 1 + 32] = cast<uint8>(1)
+    spawn_from("the first call's deadline passed", with_root(image, expired))
+}

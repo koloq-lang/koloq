@@ -1,0 +1,735 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module kqtc.frontend.sema
+
+import kqtc.diag.diagnostic
+import kqtc.frontend.ast
+import kqtc.format.natives
+import kqtc.policy
+
+/#
+The uses of declarations of other libraries a policy refuses (`KQC-E376`): a type written,
+a function, a constructor or a method called, a name read -- once the unit is analysed,
+by what each name resolved to. Only the libraries a rule names below the module are
+looked at: the imports themselves were judged when they were made. `user` is the program
+or the module compiled, for the rules' exceptions.
+#/
+export fn judge_uses(var s : Sema, policies : kqtc.policy.PolicySet, user : string) {
+    var reported : map<int32, bool> = {}
+    for var n in s.expr_ref.keys() {
+        kqtc.frontend.sema._judge_use(s, policies, user, n, s.expr_ref[n], reported)
+    }
+    // A method called on a value: at its name, the function the call selected.
+    for var n in s.expr_method.keys() {
+        var call : int32 = s.expr_method[n]
+        if call in s.call_fn {
+            kqtc.frontend.sema._judge_use(s, policies, user, n, s.call_fn[call], reported)
+            reported[call] = true
+        }
+    }
+    for var call in s.call_fn.keys() {
+        var callee : int32 = s.call_fn[call]
+        // A constructor is judged as its class, where the class is named (`expr_ctor`).
+        if callee >= 0 and s.tree.kinds[callee] != kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+            kqtc.frontend.sema._judge_use(s, policies, user, call, callee, reported)
+        }
+    }
+    for var n in s.expr_ctor.keys() {
+        kqtc.frontend.sema._judge_use(s, policies, user, n, s.expr_ctor[n], reported)
+    }
+    for var calls in [s.expr_call, s.expr_fn] {
+        for var n in calls.keys() {
+            var ft : int32 = calls[n]
+            if ft >= 0 and ft < s.symbols.f_functions.len() and s.symbols.f_functions[ft].len() > 0 {
+                kqtc.frontend.sema._judge_use(s, policies, user, n, s.symbols.f_functions[ft][0], reported)
+            }
+        }
+    }
+    for var ty in s.type_at.keys() {
+        if ty >= 0 and ty < s.types.decls.len() {
+            kqtc.frontend.sema._judge_use(s, policies, user, s.type_at[ty], s.types.decls[ty], reported)
+        }
+    }
+}
+
+/# Judge the use at the node `at` of the declaration `decl`; one diagnostic a node. #/
+fn _judge_use(var s : Sema, policies : kqtc.policy.PolicySet, user : string, at : int32, decl : int32, var reported : map<int32, bool>) {
+    if at < 0 or decl < 0 or at in reported or not s.external.contains(decl) {
+        return
+    }
+    var owner : string = s.external[decl]
+    var name : string = kqtc.frontend.sema.policy_name(s, decl, owner)
+    var library : string = owner.split(".")[0]
+    if name.len() == 0 or not (policies.names_declarations_of(library) or policies.names_declarations_of(name.split(".")[0])) {
+        return
+    }
+    if kqtc.frontend.sema._in_library(s, at) {
+        return
+    }
+    for var p in policies.policies {
+        var i : int32 = p.rule_for(owner, name, user)
+        if name.split(".")[0] != library {
+            // An extension of a language type (`string.find`): its name is the type's, not its module's.
+            i = p.rule_for(name.split(".")[0], name, user)
+        }
+        if i < 0 {
+            continue
+        }
+        var rule : kqtc.policy.Rule = p.rules[i]
+        // A rule on the whole module was applied at the import.
+        if not rule.refuses() or rule.target == owner or rule.tree_root().len() > 0 {
+            continue
+        }
+        var r : kqtc.policy.Refusal = kqtc.policy.Refusal(p.name, name)
+        r.message = rule.message
+        r.use = rule.use
+        kqtc.frontend.sema.report_refusal(s, at, r)
+        reported[at] = true
+        return
+    }
+}
+
+/#
+The name a policy gives the declaration `decl` of the module `owner`: `owner.Type`,
+`owner.Type.method`, `owner.function`; a method an extension adds to a language type is
+named by that type (`string.find`). "" for what a policy cannot name (a local, a parameter).
+#/
+export fn policy_name(s : Sema, decl : int32, owner : string) -> string {
+    var parts : array<string> = []
+    var cur : int32 = decl
+    while cur >= 0 {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[cur]
+        if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            break
+        }
+        if kind == kqtc.frontend.ast.NodeKind.EXTENSION_DECL {
+            var key : string = kqtc.frontend.sema.extension_key(s, s.type_in(s.decl_type, cur), false)
+            if key.len() == 0 {
+                return ""
+            }
+            parts.insert(0, key)
+            return parts.join(".")
+        }
+        if kqtc.frontend.sema._named_kind(kind) {
+            if s.name_of(cur).len() > 0 {
+                parts.insert(0, s.name_of(cur))
+            }
+        } else if kind != kqtc.frontend.ast.NodeKind.BLOCK and kind != kqtc.frontend.ast.NodeKind.CLASS_BLOCK {
+            return ""
+        }
+        cur = s.tree.parents[cur]
+    }
+    if parts.len() == 0 {
+        return ""
+    }
+    return owner + "." + parts.join(".")
+}
+
+/# The kinds of declaration a policy names: a type, a function, a method, a constant, a variable of a module. #/
+fn _named_kind(kind : enum kqtc.frontend.ast.NodeKind) -> bool {
+    return kind == kqtc.frontend.ast.NodeKind.CLASS_DECL or kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL or kind == kqtc.frontend.ast.NodeKind.ENUM_DECL or kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL or kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or kind == kqtc.frontend.ast.NodeKind.OPERATOR_DECL or kind == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR or kind == kqtc.frontend.ast.NodeKind.CONST_DECL or kind == kqtc.frontend.ast.NodeKind.VAR_DECL or kind == kqtc.frontend.ast.NodeKind.CLASS_MEMBER or kind == kqtc.frontend.ast.NodeKind.STRUCT_FIELD or kind == kqtc.frontend.ast.NodeKind.ENUM_VALUE
+}
+
+/# Whether the node `n` is inside a declaration a library brought (its source analysed for an instance): not the unit's own text. #/
+fn _in_library(s : Sema, n : int32) -> bool {
+    var cur : int32 = n
+    while cur >= 0 {
+        if s.external.contains(cur) {
+            return true
+        }
+        cur = s.tree.parents[cur]
+    }
+    return false
+}
+
+/# Report the refusal `r` of a policy at the node `n` (-1: at 0:0): `KQC-E376`, with what to use instead when the rule says. #/
+export fn report_refusal(var s : Sema, n : int32, r : kqtc.policy.Refusal) {
+    var before : int32 = s.bag.items.len()
+    if n >= 0 {
+        s.error(n, kqtc.policy.REFUSED, r.text())
+    } else {
+        s.error_at(0, 0, kqtc.policy.REFUSED, r.text())
+    }
+    if r.use.len() > 0 and s.bag.items.len() > before {
+        var d : kqtc.diag.diagnostic.Diagnostic = s.bag.items[s.bag.items.len() - 1]
+        d.set_suggestion("use {r.use}")
+    }
+}
+
+/#
+The generic rules of the policies on the unit's own code (spec 16.4): a module `var`, a
+`pointer<T>`, the cast of an integer to a pointer, the classes derived from a base, the
+exported actor classes. A policy whose rule permits the unit's module itself (`allow`,
+`host`) does not apply them to it.
+#/
+export fn judge_code(var s : Sema, policies : kqtc.policy.PolicySet, user : string) {
+    var applied : array<kqtc.policy.Policy> = []
+    for var p in policies.policies {
+        if p.generics.len() == 0 and p.derived.len() == 0 and p.exports.len() == 0 {
+            continue
+        }
+        var i : int32 = p.rule_for(user, user, user)
+        if i >= 0 and not p.rules[i].refuses() {
+            continue
+        }
+        applied.append(p)
+    }
+    if applied.len() == 0 {
+        return
+    }
+    var library : map<int32, bool> = {}
+    var n : int32 = 0
+    while n < s.tree.kinds.len() {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+        var wanted : bool = kind == kqtc.frontend.ast.NodeKind.VAR_DECL or kind == kqtc.frontend.ast.NodeKind.TYPE_POINTER or kind == kqtc.frontend.ast.NodeKind.CAST or kind == kqtc.frontend.ast.NodeKind.CLASS_DECL
+        if wanted and not kqtc.frontend.sema._library_node(s, n, library) {
+            for var p in applied {
+                kqtc.frontend.sema._judge_node(s, p, n)
+            }
+        }
+        n = n + 1
+    }
+}
+
+/# Whether the node `n` belongs to what a library brought, `memo` keeping what was found. #/
+fn _library_node(s : Sema, n : int32, var memo : map<int32, bool>) -> bool {
+    var path : array<int32> = []
+    var cur : int32 = n
+    var found : bool = false
+    while cur >= 0 {
+        if cur in memo {
+            found = memo[cur]
+            break
+        }
+        if s.external.contains(cur) {
+            found = true
+            break
+        }
+        path.append(cur)
+        cur = s.tree.parents[cur]
+    }
+    for var p in path {
+        memo[p] = found
+    }
+    return found
+}
+
+fn _generic(p : kqtc.policy.Policy, table : string, name : string) -> int32 {
+    var i : int32 = 0
+    while i < p.generics.len() {
+        if p.generics[i].table == table and p.generics[i].name == name {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn _refuse(var s : Sema, at : int32, p : kqtc.policy.Policy, what : string, detail : string, message : string, use : string) {
+    var r : kqtc.policy.Refusal = kqtc.policy.Refusal(p.name, what)
+    r.described = true
+    r.detail = detail
+    r.message = message
+    r.use = use
+    kqtc.frontend.sema.report_refusal(s, at, r)
+}
+
+fn _judge_node(var s : Sema, p : kqtc.policy.Policy, n : int32) {
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+    if kind == kqtc.frontend.ast.NodeKind.VAR_DECL {
+        var g : int32 = kqtc.frontend.sema._generic(p, "construction", "module-var")
+        if g >= 0 and s.tree.flag(n, kqtc.frontend.ast.Attr.MUTABLE) and kqtc.frontend.sema._module_level(s, n) {
+            kqtc.frontend.sema._refuse(s, n, p, "the module variable `" + s.name_of(n) + "`", "", p.generics[g].message, p.generics[g].use)
+        }
+        var rule : int32 = kqtc.frontend.sema._generic(p, "construction", "nondeterministic-val-initializer")
+        var value : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+        if rule >= 0 and value >= 0 and not s.tree.flag(n, kqtc.frontend.ast.Attr.MUTABLE) and kqtc.frontend.sema._module_level(s, n) {
+            var found : string = kqtc.frontend.sema._nondeterministic_call(s, value)
+            if found.len() > 0 {
+                kqtc.frontend.sema._refuse(s, n, p, "the module value `" + s.name_of(n) + "`", "its initializer calls " + found, p.generics[rule].message, p.generics[rule].use)
+            }
+        }
+    } else if kind == kqtc.frontend.ast.NodeKind.TYPE_POINTER {
+        var g : int32 = kqtc.frontend.sema._generic(p, "type", "pointer")
+        if g >= 0 {
+            kqtc.frontend.sema._refuse(s, n, p, "a pointer type", "", p.generics[g].message, p.generics[g].use)
+        }
+    } else if kind == kqtc.frontend.ast.NodeKind.CAST {
+        var g : int32 = kqtc.frontend.sema._generic(p, "conversion", "int-to-pointer")
+        var target : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TYPE)
+        var value : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+        if g >= 0 and target >= 0 and s.tree.kinds[target] == kqtc.frontend.ast.NodeKind.TYPE_POINTER and kqtc.frontend.sema._integer_value(s, value) {
+            kqtc.frontend.sema._refuse(s, n, p, "the cast of an integer to a pointer", "", p.generics[g].message, p.generics[g].use)
+        }
+    } else if kind == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        for var d in p.derived {
+            if kqtc.frontend.sema._derives_from(s, n, d.base) {
+                var wrong : string = kqtc.frontend.sema._derived_fault(s, n, d)
+                if wrong.len() > 0 {
+                    kqtc.frontend.sema._refuse(s, n, p, "the class `" + s.name_of(n) + "`", wrong, d.message, "")
+                }
+            }
+        }
+        for var x in p.exports {
+            if s.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT) and kqtc.frontend.sema.is_actor(s, n) and not kqtc.frontend.sema.is_interface(s, n) {
+                var wrong : string = ""
+                if x.derive_from.len() > 0 and not kqtc.frontend.sema._derives_from(s, n, x.derive_from) {
+                    wrong = "it does not derive from " + x.derive_from
+                } else if x.implement_actor_interface and not kqtc.frontend.sema._implements_actor_interface(s, n) {
+                    wrong = "it implements no actor interface"
+                }
+                if wrong.len() > 0 {
+                    kqtc.frontend.sema._refuse(s, n, p, "the exported actor class `" + s.name_of(n) + "`", wrong, x.message, "")
+                }
+            }
+        }
+    }
+}
+
+/#
+What the code under `root` does that is not deterministic (`deterministic_functions`), ""
+when nothing: the first call of a function that is not, read of a module `var`, call through
+a function value.
+#/
+fn _nondeterministic_call(var s : Sema, root : int32) -> string {
+    kqtc.frontend.sema.deterministic_functions(s)
+    // An operand may be made before the node that holds it: every node is looked at.
+    var n : int32 = 0
+    var last : int32 = s.tree.kinds.len()
+    while n < last {
+        if kqtc.frontend.sema._inside(s, n, root) {
+            var why : string = kqtc.frontend.sema._node_fault(s, n)
+            if why.len() > 0 {
+                return why
+            }
+        }
+        n = n + 1
+    }
+    return ""
+}
+
+/# Whether the function, constructor or operator `n` is deterministic (`deterministic_functions`). #/
+export fn is_deterministic(var s : Sema, n : int32) -> bool {
+    kqtc.frontend.sema.deterministic_functions(s)
+    return s.deterministic.contains(n)
+}
+
+/#
+Deduce which functions, constructors and operators of the unit are deterministic -- their
+result depends on their arguments and receiver alone -- into `s.deterministic`, once: each is
+until one of its nodes is not (`_node_fault`), the greatest fixed point (a recursion among
+deterministic functions stays one). A class is too when the initializers of its fields are: its
+constructors depend on it. A generic declaration, whose body is not analysed, a function
+without a body that is not a deterministic native, a method of an actor, are not.
+#/
+export fn deterministic_functions(var s : Sema) {
+    if s.deterministic_known {
+        return
+    }
+    s.deterministic_known = true
+    var candidates : array<int32> = []
+    var spawns : array<int32> = []
+    var n : int32 = 0
+    var count : int32 = s.tree.kinds.len()
+    while n < count {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+        if kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or kind == kqtc.frontend.ast.NodeKind.OPERATOR_DECL or kind == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR or kind == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            if kqtc.frontend.sema._candidate(s, n) {
+                candidates.append(n)
+                s.deterministic[n] = true
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.SPAWN {
+            spawns.append(n)
+        }
+        n = n + 1
+    }
+    if candidates.len() == 0 {
+        return
+    }
+    // The nodes of each candidate that may make it not deterministic: the calls, the
+    // constructions, the reads of a variable, the spawns.
+    var facts : map<int32, array<int32>> = {}
+    var memo : map<int32, int32> = {}
+    var nodes : array<int32> = spawns
+    nodes.extend(s.call_fn.keys())
+    nodes.extend(s.expr_call.keys())
+    nodes.extend(s.expr_fn.keys())
+    nodes.extend(s.expr_ctor.keys())
+    for var r in s.expr_ref.keys() {
+        var d : int32 = s.expr_ref[r]
+        if d >= 0 and s.tree.kinds[d] == kqtc.frontend.ast.NodeKind.VAR_DECL and s.tree.flag(d, kqtc.frontend.ast.Attr.MUTABLE) {
+            nodes.append(r)
+        }
+    }
+    for var k in nodes {
+        var owner : int32 = kqtc.frontend.sema._owner(s, k, memo)
+        if owner >= 0 and owner in s.deterministic and not s.external.contains(owner) {
+            if not facts.contains(owner) {
+                facts[owner] = []
+            }
+            facts[owner].append(k)
+        }
+    }
+    var changed : bool = true
+    while changed {
+        changed = false
+        for var c in candidates {
+            if not s.deterministic.contains(c) {
+                continue
+            }
+            var holder : int32 = kqtc.frontend.sema.class_holding(s, c)
+            var wrong : bool = s.tree.kinds[c] == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR and holder >= 0 and not s.deterministic.contains(holder)
+            if not wrong and c in facts {
+                for var k in facts[c] {
+                    if kqtc.frontend.sema._node_fault(s, k).len() > 0 {
+                        wrong = true
+                        break
+                    }
+                }
+            }
+            if wrong {
+                _ = s.deterministic.remove(c)
+                changed = true
+            }
+        }
+    }
+}
+
+/# Whether the declaration `n` of the unit is one `deterministic_functions` judges, and may be found deterministic. #/
+fn _candidate(s : Sema, n : int32) -> bool {
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+    var function : bool = kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or kind == kqtc.frontend.ast.NodeKind.OPERATOR_DECL or kind == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR
+    if (not function and kind != kqtc.frontend.ast.NodeKind.CLASS_DECL) or s.external.contains(n) {
+        return false
+    }
+    if s.tree.child(n, kqtc.frontend.ast.Role.TYPE_PARAMS) >= 0 {
+        return false
+    }
+    var holder : int32 = kind == kqtc.frontend.ast.NodeKind.CLASS_DECL ? n : kqtc.frontend.sema.class_holding(s, n)
+    if holder >= 0 and (s.tree.child(holder, kqtc.frontend.ast.Role.TYPE_PARAMS) >= 0 or kqtc.frontend.sema.is_actor(s, holder)) {
+        return false
+    }
+    if not function {
+        return true
+    }
+    if s.tree.has_int(n, kqtc.frontend.ast.Attr.NATIVE) {
+        return kqtc.format.natives.deterministic_native(kqtc.format.natives.native_name(cast<uint32>(s.tree.int_value(n, kqtc.frontend.ast.Attr.NATIVE))))
+    }
+    if s.tree.child(n, kqtc.frontend.ast.Role.BLOCK) >= 0 {
+        return true
+    }
+    // A function of the base library, bound by `#extern`.
+    var key : string = s.tree.extra_text(n, kqtc.frontend.ast.Attr.EXTERNAL_KEY)
+    return key.len() > 0 and kqtc.format.natives.deterministic_extern(key)
+}
+
+/#
+The declaration whose code holds the node `n`: its function, constructor or operator, its
+class for the initializer of a field; -1 in a lambda (it runs when its value is called) or
+outside any. `memo` keeps what was found.
+#/
+fn _owner(s : Sema, n : int32, var memo : map<int32, int32>) -> int32 {
+    var path : array<int32> = []
+    var cur : int32 = s.tree.parents[n]
+    var found : int32 = -1
+    while cur >= 0 {
+        if cur in memo {
+            found = memo[cur]
+            break
+        }
+        path.append(cur)
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[cur]
+        if kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or kind == kqtc.frontend.ast.NodeKind.OPERATOR_DECL or kind == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR or kind == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            found = cur
+            break
+        }
+        if kind == kqtc.frontend.ast.NodeKind.LAMBDA {
+            break
+        }
+        cur = s.tree.parents[cur]
+    }
+    for var p in path {
+        memo[p] = found
+    }
+    return found
+}
+
+/# Why the node `n` is not deterministic, "" when it is: a call, a construction, a read, a spawn. #/
+fn _node_fault(s : Sema, n : int32) -> string {
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.SPAWN {
+        return "spawn"
+    }
+    if n in s.expr_ref {
+        var d : int32 = s.expr_ref[n]
+        if d >= 0 and s.tree.kinds[d] == kqtc.frontend.ast.NodeKind.VAR_DECL and s.tree.flag(d, kqtc.frontend.ast.Attr.MUTABLE) {
+            var shared : bool = s.external.contains(d) ? kqtc.frontend.sema.member_of(s, d) < 0 : kqtc.frontend.sema._module_level(s, d)
+            if shared {
+                return "the module variable `" + s.name_of(d) + "`"
+            }
+        }
+    }
+    if n in s.call_fn {
+        var why : string = kqtc.frontend.sema._callee_fault(s, s.call_fn[n])
+        if why.len() > 0 {
+            return why
+        }
+    }
+    for var calls in [s.expr_call, s.expr_fn] {
+        if n in calls {
+            var ft : int32 = calls[n]
+            if ft < 0 or ft >= s.symbols.f_functions.len() or s.symbols.f_functions[ft].len() == 0 {
+                return "a function value"
+            }
+            var why : string = kqtc.frontend.sema._callee_fault(s, s.symbols.f_functions[ft][0])
+            if why.len() > 0 {
+                return why
+            }
+        }
+    }
+    if n in s.expr_ctor {
+        var cls : int32 = s.expr_ctor[n]
+        if cls >= 0 and not s.external.contains(cls) and not s.deterministic.contains(cls) {
+            return "the constructor of `" + s.name_of(cls) + "`"
+        }
+    }
+    return ""
+}
+
+/# Why a call of the function `d` is not deterministic, "" when it is. #/
+fn _callee_fault(s : Sema, d : int32) -> string {
+    if d < 0 {
+        return ""
+    }
+    var external : bool = s.external.contains(d)
+    var name : string = external ? kqtc.frontend.sema.policy_name(s, d, s.external[d]) : s.name_of(d)
+    if name.len() == 0 {
+        name = s.name_of(d)
+    }
+    if s.tree.has_int(d, kqtc.frontend.ast.Attr.NATIVE) {
+        var native : string = kqtc.format.natives.native_name(cast<uint32>(s.tree.int_value(d, kqtc.frontend.ast.Attr.NATIVE)))
+        if kqtc.format.natives.deterministic_native(native) {
+            return ""
+        }
+        return external ? "`" + name + "`" : "the native `" + native + "`"
+    }
+    var m : int32 = kqtc.frontend.sema.member_of(s, d)
+    if m >= 0 {
+        var holder : int32 = kqtc.frontend.sema.class_holding(s, d)
+        if s.tree.flag(m, kqtc.frontend.ast.Attr.VIRTUAL) or s.tree.flag(m, kqtc.frontend.ast.Attr.OVERRIDE) or s.tree.flag(m, kqtc.frontend.ast.Attr.ABSTRACT) or s.held_virtual.contains(d) or (holder >= 0 and kqtc.frontend.sema.is_interface(s, holder)) {
+            return "the method `" + name + "`, which a subclass may redefine"
+        }
+        if holder >= 0 and kqtc.frontend.sema.is_actor(s, holder) {
+            return "a message to an actor"
+        }
+    }
+    if s.deterministic.contains(d) {
+        return ""
+    }
+    if s.tree.kinds[d] == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+        var holder : int32 = kqtc.frontend.sema.class_holding(s, d)
+        return "the constructor of `" + (holder >= 0 ? s.name_of(holder) : name) + "`"
+    }
+    return "`" + name + "`"
+}
+
+/# Whether the node `n` is `root` or under it. #/
+fn _inside(s : Sema, n : int32, root : int32) -> bool {
+    var cur : int32 = n
+    while cur >= 0 {
+        if cur == root {
+            return true
+        }
+        cur = s.tree.parents[cur]
+    }
+    return false
+}
+
+/#
+Whether the declaration `n` is one of the program or of a module, not of a function, a
+lambda, a class or an extension: only the root, the program, the modules and their blocks are
+above it. The
+body of a generic function is not analysed, its locals not known as such: the tree says it.
+#/
+fn _module_level(s : Sema, n : int32) -> bool {
+    var cur : int32 = s.tree.parents[n]
+    // A loop's or a catch's variable has no parent of its own.
+    if cur < 0 {
+        return false
+    }
+    while cur >= 0 {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[cur]
+        var up : int32 = s.tree.parents[cur]
+        if kind == kqtc.frontend.ast.NodeKind.BLOCK {
+            // The block of the file or of a module holds its declarations; any other, a body.
+            if up < 0 or not kqtc.frontend.sema._unit_level(s.tree.kinds[up]) {
+                return false
+            }
+        } else if not kqtc.frontend.sema._unit_level(kind) {
+            return false
+        }
+        cur = up
+    }
+    return true
+}
+
+fn _unit_level(kind : enum kqtc.frontend.ast.NodeKind) -> bool {
+    return kind == kqtc.frontend.ast.NodeKind.ROOT or kind == kqtc.frontend.ast.NodeKind.PROGRAM_DECL or kind == kqtc.frontend.ast.NodeKind.MODULE_DECL
+}
+
+/#
+Whether a value of the type `t` holds a `frozen` value: `t` is frozen, or one of its
+parameters (an array's elements, a map's keys and values...), or a field of a class it names
+that is neither `static` nor `transient`, at any depth. `seen` holds the classes entered.
+#/
+fn _holds_frozen(s : Sema, t : int32, var seen : map<int32, bool>) -> bool {
+    if t < 0 {
+        return false
+    }
+    if kqtc.frontend.sema.is_frozen(s, t) {
+        return true
+    }
+    var i : int32 = 0
+    while i < s.types.counts[t] {
+        if kqtc.frontend.sema._holds_frozen(s, s.types.child(t, i), seen) {
+            return true
+        }
+        i = i + 1
+    }
+    var decl : int32 = s.types.decls[t]
+    if decl < 0 or decl in seen or s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        return false
+    }
+    seen[decl] = true
+    var block : int32 = s.tree.child(decl, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return false
+    }
+    for var member in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var def : int32 = s.tree.child(member, kqtc.frontend.ast.Role.DECLARATIONS)
+        if def < 0 or s.tree.kinds[def] != kqtc.frontend.ast.NodeKind.VAR_DECL or s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC) or kqtc.frontend.sema.is_transient(s, def) {
+            continue
+        }
+        if kqtc.frontend.sema._holds_frozen(s, s.type_in(s.decl_type, def), seen) {
+            return true
+        }
+    }
+    return false
+}
+
+/# Whether the expression `e` gives an integer. #/
+fn _integer_value(s : Sema, e : int32) -> bool {
+    if e < 0 {
+        return false
+    }
+    if s.tree.kinds[e] == kqtc.frontend.ast.NodeKind.LIT_INT {
+        return true
+    }
+    return s.expr_type.contains(e) and kqtc.frontend.sema.is_int(kqtc.frontend.sema.true_code(s, s.expr_type[e]))
+}
+
+/# The name a policy gives the class `cls`: its module's for a class of a library, the unit's own name otherwise. #/
+fn _class_name(s : Sema, cls : int32) -> string {
+    if s.external.contains(cls) {
+        return kqtc.frontend.sema.policy_name(s, cls, s.external[cls])
+    }
+    return s.name_of(cls)
+}
+
+/# Whether the class `cls` derives from the type named `base` (`acme.Entity`), at any depth. #/
+fn _derives_from(s : Sema, cls : int32, base : string) -> bool {
+    var todo : array<int32> = [cls]
+    var seen : map<int32, bool> = {}
+    while todo.len() > 0 {
+        var c : int32 = todo.pop()
+        if c in seen or not s.class_extends.contains(c) {
+            continue
+        }
+        seen[c] = true
+        for var parent in s.class_extends[c] {
+            if parent < 0 {
+                continue
+            }
+            if kqtc.frontend.sema._class_name(s, parent) == base {
+                return true
+            }
+            todo.append(parent)
+        }
+    }
+    return false
+}
+
+/# Whether the class `cls` implements an actor interface, itself or through a parent. #/
+fn _implements_actor_interface(s : Sema, cls : int32) -> bool {
+    var todo : array<int32> = [cls]
+    var seen : map<int32, bool> = {}
+    while todo.len() > 0 {
+        var c : int32 = todo.pop()
+        if c in seen or not s.class_extends.contains(c) {
+            continue
+        }
+        seen[c] = true
+        for var parent in s.class_extends[c] {
+            if parent >= 0 and kqtc.frontend.sema.is_interface(s, parent) and kqtc.frontend.sema.is_actor(s, parent) {
+                return true
+            }
+            if parent >= 0 {
+                todo.append(parent)
+            }
+        }
+    }
+    return false
+}
+
+/# What the class `cls` breaks of the requirements of `d`, "" when nothing. #/
+fn _derived_fault(var s : Sema, cls : int32, d : kqtc.policy.Derived) -> string {
+    if d.requirements.contains("exported") and not s.tree.flag(cls, kqtc.frontend.ast.Attr.EXPORT) {
+        return "it is not exported"
+    }
+    if d.requirements.contains("implements-actor-interface") and not kqtc.frontend.sema._implements_actor_interface(s, cls) {
+        return "it implements no actor interface"
+    }
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    var constructors : int32 = 0
+    var with_arguments : bool = false
+    if block >= 0 {
+        for var member in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+            var def : int32 = s.tree.child(member, kqtc.frontend.ast.Role.DECLARATIONS)
+            if def < 0 {
+                continue
+            }
+            if s.tree.kinds[def] == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR and not s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC) {
+                constructors = constructors + 1
+                if s.tree.children(def, kqtc.frontend.ast.Role.ARGUMENTS).len() > 0 {
+                    with_arguments = true
+                }
+                continue
+            }
+            if s.tree.kinds[def] != kqtc.frontend.ast.NodeKind.VAR_DECL or s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC) or kqtc.frontend.sema.is_transient(s, def) {
+                continue
+            }
+            var ft : int32 = s.type_in(s.decl_type, def)
+            if ft < 0 {
+                continue
+            }
+            if d.requirements.contains("no-exclusive-fields") and kqtc.frontend.sema.exclusive_in(s, ft) >= 0 {
+                return "its field `" + s.name_of(def) + "` holds the exclusive class '" + s.name_of(kqtc.frontend.sema.exclusive_in(s, ft)) + "'"
+            }
+            if d.requirements.contains("no-frozen-fields") {
+                var seen : map<int32, bool> = {}
+                if kqtc.frontend.sema._holds_frozen(s, ft, seen) {
+                    return "its field `" + s.name_of(def) + "` holds a frozen value"
+                }
+            }
+            if d.requirements.contains("portable-fields") {
+                var held : string = kqtc.frontend.sema.refusal(s, ft, kqtc.frontend.sema.PORT_SERIALIZE)
+                if held.len() > 0 {
+                    return "its field `" + s.name_of(def) + "` is not portable: " + held
+                }
+            }
+        }
+    }
+    if d.requirements.contains("no-argument-constructor") and (constructors > 1 or with_arguments) {
+        return "its constructor must be one, without arguments"
+    }
+    return ""
+}

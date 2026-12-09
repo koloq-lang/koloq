@@ -1,0 +1,713 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The test engine of the toolchain and of `koloq test` (C2 harness port, design
+`C2_HARNESS_PORT_DESIGN.md` §4): declarative cases, run side by side, compared with a
+reference and classified.
+
+A **case** is a program and what it must print: `programs/<name>.kq` and
+`references/<name>.ref` beside it (`<name>.windows.ref` under Windows when there is
+one). How its local libraries are built comes from the `import` lines of its sources
+and from `programs/cases.toml`:
+
+```toml
+[build]
+# Libraries of this directory (programs/<name>/) built as <name>.kqd, not .kqs:
+# a program that imports one, or names "<name>.kqd" in its source, links it dynamically.
+dynamic = ["dynlib", "dynlib_types"]
+# Fixtures (../fixtures/<name>/) built as <name>.kqd before every program.
+fixtures = ["plugin"]
+```
+
+@since 1.0
+#/
+module kqtc.check
+
+import fs
+import kqtc.names
+import io.file
+import os
+import sort
+import encoding.toml
+import kqtc.linker.ordering
+
+/# A library a case builds before its program: a Koloq one (`{ lib, kind, flags }`), or a
+C one for the native interface (`{ c, name, flags }`). #/
+export class BuildStep {
+    /# A directory of the programs directory, or `fixtures/<dir>`. #/
+    var lib : string
+    /# `nxl` or `nxd`, the toolchain's names of `kqs` and `kqd`; `c` for a C library. #/
+    var kind : string
+    /# The kind as the case writes it (`kqs`), for a message when it is not one. #/
+    var kind_written : string
+    var flags : array<string>
+    /# The C source, relative to the suite, and the library's name: built as
+    `<name>.dylib` (`.dll` under Windows) in the case's work directory (`{work}`). #/
+    var c_source : string
+    var name : string
+
+    fn init() var {
+        self.lib = ""
+        self.kind = "nxl"
+        self.kind_written = "kqs"
+        self.flags = []
+        self.c_source = ""
+        self.name = ""
+    }
+}
+
+/# What an explicit case expects (`[case.expect]`); an implicit case expects its reference only. #/
+export class Expect {
+    /# `compile = "fail"`: the build must fail. #/
+    var compile_fail : bool
+    /# `compile = "only"`: the build must succeed, and the program is not run. #/
+    var compile_only : bool
+    /# What the builds (every step) must write, or not, on their standard output and error;
+    `build_stderr_text` exactly, trimmed, when `build_stderr_set`. #/
+    var build_stdout_contains : array<string>
+    var build_stdout_lacks : array<string>
+    var build_stderr_contains : array<string>
+    var build_stderr_lacks : array<string>
+    var build_stderr_set : bool
+    var build_stderr_text : string
+    /# The exit status, when `code_set`: `code`, or any but 0 with `code_nonzero` (`code = "nonzero"`). #/
+    var code_set : bool
+    var code : int32
+    var code_nonzero : bool
+    /# The standard output: a reference file (`stdout`), or the text (`stdout_text`), when `stdout_set`. #/
+    var stdout_set : bool
+    var stdout : string
+    var stdout_contains : array<string>
+    var stdout_lacks : array<string>
+    /# Only the lines starting with one of these are compared with `stdout` (`stdout_prefix`). #/
+    var stdout_prefix : array<string>
+    /# The error output exactly, trimmed (`stderr_text`), when `stderr_set`. #/
+    var stderr_set : bool
+    var stderr_text : string
+    var stderr_contains : array<string>
+    var stderr_lacks : array<string>
+    /# Files the run must leave, byte for byte: `PRODUCED=FIXTURE`, relative to the run directory and to the suite. #/
+    var files : array<string>
+    /# How many lines of the output must be exactly `count_lines[i]`: `count_values[i]`, or at least it when `count_at_least[i]`. #/
+    var count_lines : array<string>
+    var count_values : array<int32>
+    var count_at_least : array<bool>
+
+    fn init() var {
+        self.compile_fail = false
+        self.compile_only = false
+        self.build_stdout_contains = []
+        self.build_stdout_lacks = []
+        self.build_stderr_contains = []
+        self.build_stderr_lacks = []
+        self.build_stderr_set = false
+        self.build_stderr_text = ""
+        self.code_set = false
+        self.code = 0
+        self.code_nonzero = false
+        self.stdout_set = false
+        self.stdout = ""
+        self.stdout_contains = []
+        self.stdout_lacks = []
+        self.stdout_prefix = []
+        self.stderr_set = false
+        self.stderr_text = ""
+        self.stderr_contains = []
+        self.stderr_lacks = []
+        self.files = []
+        self.count_lines = []
+        self.count_values = []
+        self.count_at_least = []
+    }
+}
+
+/# One case: the program `name` of `programs_dir`, how it is built and run, and what it must produce. #/
+export class Case {
+    /# The case's identifier in reports and baselines (`vmlang/04_array`). #/
+    var id : string
+    /# The directory of the program's sources, ending with `/`. #/
+    var programs_dir : string
+    /# The program's name: `programs_dir + name + "." + source_ext`. #/
+    var name : string
+    /# `nx`, or `kqa` for a program written in assembly (assembled and linked, not compiled). #/
+    var source_ext : string
+    /# The expected standard output of an implicit case. #/
+    var ref : string
+    /# The local libraries built as `.kqd` (`[build] dynamic`). #/
+    var dynamic : array<string>
+    /# The fixtures built as `.kqd` before the program (`[build] fixtures`), from `fixtures_dir`. #/
+    var fixtures : array<string>
+    var fixtures_dir : string
+    /# An explicit case (`[[case]]`): `expect` says what it must produce, not `ref` alone. #/
+    var explicit : bool
+    var builds : array<BuildStep>
+    var kqc_flags : array<string>
+    var vm_args : array<string>
+    var args : array<string>
+    var env : array<string>
+    var env_unset : array<string>
+    /# The run's standard input (`stdin`), when `stdin_set`; else none (closed). #/
+    var stdin : string
+    var stdin_set : bool
+    /# Seconds, 0 for the runner's. #/
+    var timeout : int32
+    /# Files placed in the run directory before the run: `DEST=SOURCE`, the source relative to `suite_dir`. #/
+    var files : array<string>
+    /# The run's directory, relative to the run directory ("" for the programs directory). #/
+    var cwd : string
+    /# The directory holding `programs/`, `references/` and `fixtures/`. #/
+    var suite_dir : string
+    var expect : Expect
+    /# Built by the caller (`koloq test`): the engine builds nothing, and runs `nxe`, or checks `build_failure`, kqc's message. #/
+    var built : bool
+    var nxe : string
+    var build_failure : string
+    /# The run's directory when the case gives no `cwd` ("" for the programs directory). #/
+    var default_cwd : string
+    /# `[case.server]`: a program started before the case's and stopped after it -- its
+    name (`server`, "" for none), the line it prints once ready, the seconds it is given
+    to print it, its own `env` (`K=V`, with the case's) and `args`. #/
+    var server : string
+    var server_ready : string
+    var server_timeout : int32
+    var server_env : array<string>
+    var server_args : array<string>
+    /# What the server must have printed once the program is done (`stdout_contains`):
+    it waits for the server to end, then reads its output -- a sink that records what it got. #/
+    var server_stdout_contains : array<string>
+    /# `retry = { times, on }`: the program run again, up to `retry_times` runs, when it
+    fails and its output has one of `retry_on` (a connection the server was not ready for). #/
+    var retry_times : int32
+    var retry_on : array<string>
+    /# `before = [{ tool, args }]`: tools of KOLOQ_STD_BIN run in the run directory before
+    the program, in order, each `tool` followed by its `args` (as `TOOL<TAB>ARG<TAB>...`);
+    `dirs`: directories created there first. #/
+    var before : array<string>
+    var dirs : array<string>
+
+    fn init() var {
+        self.id = ""
+        self.programs_dir = ""
+        self.name = ""
+        self.source_ext = "nx"
+        self.ref = ""
+        self.dynamic = []
+        self.fixtures = []
+        self.fixtures_dir = ""
+        self.explicit = false
+        self.builds = []
+        self.kqc_flags = []
+        self.vm_args = []
+        self.args = []
+        self.env = []
+        self.env_unset = []
+        self.stdin = ""
+        self.stdin_set = false
+        self.timeout = 0
+        self.files = []
+        self.cwd = ""
+        self.suite_dir = ""
+        self.expect = Expect()
+        self.built = false
+        self.nxe = ""
+        self.build_failure = ""
+        self.default_cwd = ""
+        self.server = ""
+        self.server_ready = ""
+        self.server_timeout = 15
+        self.server_env = []
+        self.server_args = []
+        self.server_stdout_contains = []
+        self.retry_times = 1
+        self.retry_on = []
+        self.before = []
+        self.dirs = []
+    }
+}
+
+/# The settings of `cases.toml` in a programs directory (`[build]`), and its explicit cases' tables. #/
+export class Settings {
+    var dynamic : array<string>
+    var fixtures : array<string>
+    var cases : encoding.toml.TomlValue
+    var has_cases : bool
+
+    fn init() var {
+        self.dynamic = []
+        self.fixtures = []
+        self.cases = encoding.toml.toml_array()
+        self.has_cases = false
+    }
+}
+
+/# `programs_dir/cases.toml`, or empty settings when there is none. #/
+export fn read_settings(programs_dir : string) -> Settings {
+    var settings : Settings = Settings()
+    var file : string = kqtc.check.join(programs_dir, "cases.toml")
+    if not fs.is_file(file) {
+        return settings
+    }
+    var doc : encoding.toml.TomlValue = encoding.toml.parse(io.file.read_bytes(file).from_utf8())
+    if doc.has("build") {
+        var build : encoding.toml.TomlValue = doc.get("build")
+        settings.dynamic = kqtc.check._strings(build, "dynamic")
+        settings.fixtures = kqtc.check._strings(build, "fixtures")
+    }
+    if doc.has("case") {
+        settings.cases = doc.get("case")
+        settings.has_cases = true
+    }
+    return settings
+}
+
+fn _strings(table : encoding.toml.TomlValue, key : string) -> array<string> {
+    var out : array<string> = []
+    if not table.has(key) {
+        return out
+    }
+    var list : encoding.toml.TomlValue = table.get(key)
+    if list.is_string() {
+        out.append(list.as_string())
+        return out
+    }
+    var i : int32 = 0
+    while i < list.len() {
+        out.append(list.at(i).as_string())
+        i = i + 1
+    }
+    return out
+}
+
+fn _string(table : encoding.toml.TomlValue, key : string, fallback : string) -> string {
+    if table.has(key) {
+        return table.get(key).as_string()
+    }
+    return fallback
+}
+
+/# `{ KEY = "value" }` as `KEY=value` strings. #/
+fn _pairs(table : encoding.toml.TomlValue, key : string) -> array<string> {
+    var out : array<string> = []
+    if not table.has(key) {
+        return out
+    }
+    var t : encoding.toml.TomlValue = table.get(key)
+    for var k in t.keys() {
+        out.append(k + "=" + t.get(k).as_string())
+    }
+    return out
+}
+
+/# A case of `programs_dir` with the settings of its directory. #/
+fn _base_case(programs_dir : string, settings : Settings) -> Case {
+    var c : Case = Case()
+    c.programs_dir = kqtc.check.with_slash(programs_dir)
+    c.dynamic = clone settings.dynamic
+    c.fixtures = clone settings.fixtures
+    c.fixtures_dir = kqtc.check.join(kqtc.check.parent(programs_dir), "fixtures")
+    return c
+}
+
+/# The expectations of a `[[case]]` table (`[case.expect]`), file names relative to the suite. #/
+fn _expect(table : encoding.toml.TomlValue, suite_dir : string) -> Expect {
+    var e : Expect = Expect()
+    if not table.has("expect") {
+        return e
+    }
+    var x : encoding.toml.TomlValue = table.get("expect")
+    e.compile_fail = kqtc.check._string(x, "compile", "") == "fail"
+    e.compile_only = kqtc.check._string(x, "compile", "") == "only"
+    e.build_stdout_contains = kqtc.check._strings(x, "build_stdout_contains")
+    e.build_stdout_lacks = kqtc.check._strings(x, "build_stdout_lacks")
+    e.build_stderr_contains = kqtc.check._strings(x, "build_stderr_contains")
+    e.build_stderr_lacks = kqtc.check._strings(x, "build_stderr_lacks")
+    if x.has("build_stderr_text") {
+        e.build_stderr_set = true
+        e.build_stderr_text = kqtc.check._string(x, "build_stderr_text", "")
+    }
+    if x.has("code") {
+        e.code_set = true
+        var code : encoding.toml.TomlValue = x.get("code")
+        if code.is_string() {
+            e.code_nonzero = code.as_string() == "nonzero"
+        } else {
+            e.code = cast<int32>(code.as_int())
+        }
+    }
+    if x.has("stdout") {
+        e.stdout_set = true
+        e.stdout = io.file.read_bytes(kqtc.check.join(suite_dir, x.get("stdout").as_string())).from_utf8()
+    } else if x.has("stdout_text") {
+        e.stdout_set = true
+        e.stdout = x.get("stdout_text").as_string()
+    }
+    e.stdout_contains = kqtc.check._strings(x, "stdout_contains")
+    e.stdout_lacks = kqtc.check._strings(x, "stdout_lacks")
+    e.stdout_prefix = kqtc.check._strings(x, "stdout_prefix")
+    if x.has("stderr_text") {
+        e.stderr_set = true
+        e.stderr_text = x.get("stderr_text").as_string()
+    }
+    e.stderr_contains = kqtc.check._strings(x, "stderr_contains")
+    e.stderr_lacks = kqtc.check._strings(x, "stderr_lacks")
+    e.files = kqtc.check._pairs(x, "files")
+    if x.has("line_count") {
+        var counts : encoding.toml.TomlValue = x.get("line_count")
+        var k : int32 = 0
+        while k < counts.len() {
+            var one : encoding.toml.TomlValue = counts.at(k)
+            e.count_lines.append(one.get("line").as_string())
+            if one.has("at_least") {
+                e.count_values.append(cast<int32>(one.get("at_least").as_int()))
+                e.count_at_least.append(true)
+            } else {
+                e.count_values.append(cast<int32>(one.get("count").as_int()))
+                e.count_at_least.append(false)
+            }
+            k = k + 1
+        }
+    }
+    return e
+}
+
+/# The explicit cases of `settings` (`[[case]]`): one per program of `programs`, or one for `program`. #/
+fn _explicit_cases(programs_dir : string, suite_dir : string, prefix : string, settings : Settings, implicit : array<string>) -> array<Case> {
+    var out : array<Case> = []
+    if not settings.has_cases {
+        return out
+    }
+    var i : int32 = 0
+    while i < settings.cases.len() {
+        var t : encoding.toml.TomlValue = settings.cases.at(i)
+        var id : string = kqtc.check._string(t, "id", "")
+        var programs : array<string> = kqtc.check._strings(t, "programs")
+        // `programs = "*"`: every program of the directory that has a reference.
+        if programs.len() == 1 and programs[0] == "*" {
+            programs = clone implicit
+        }
+        var each : bool = programs.len() > 0
+        if not each {
+            programs.append(kqtc.check._string(t, "program", id))
+        }
+        for var source in programs {
+            var c : Case = kqtc.check._base_case(programs_dir, settings)
+            c.explicit = true
+            c.id = prefix + id
+            if each {
+                c.id = c.id + "/" + source
+            }
+            c.name = source
+            if source.ends_with(kqtc.names.assembly_ext()) {
+                c.name = source.substring(0, source.len() - 4)
+                c.source_ext = "nxa"
+            }
+            if t.has("build") {
+                var steps : encoding.toml.TomlValue = t.get("build")
+                var k : int32 = 0
+                while k < steps.len() {
+                    var s : encoding.toml.TomlValue = steps.at(k)
+                    var step : BuildStep = BuildStep()
+                    step.lib = kqtc.check._string(s, "lib", "")
+                    step.kind_written = kqtc.check._string(s, "kind", "kqs")
+                    step.kind = kqtc.names.kind_read(step.kind_written)
+                    step.flags = kqtc.check._strings(s, "flags")
+                    step.c_source = kqtc.check._string(s, "c", "")
+                    if step.c_source.len() > 0 {
+                        step.kind = "c"
+                        step.name = kqtc.check._string(s, "name", "")
+                    }
+                    c.builds.append(step)
+                    k = k + 1
+                }
+            }
+            c.kqc_flags = kqtc.check._strings(t, "kqc_flags")
+            c.vm_args = kqtc.check._strings(t, "vm_args")
+            c.args = kqtc.check._strings(t, "args")
+            c.env = kqtc.check._pairs(t, "env")
+            c.env_unset = kqtc.check._strings(t, "env_unset")
+            if t.has("stdin") {
+                c.stdin = t.get("stdin").as_string()
+                c.stdin_set = true
+            }
+            c.files = kqtc.check._pairs(t, "files")
+            c.cwd = kqtc.check._string(t, "cwd", "")
+            c.suite_dir = suite_dir
+            if t.has("timeout") {
+                c.timeout = cast<int32>(t.get("timeout").as_int())
+            }
+            if t.has("server") {
+                var srv : encoding.toml.TomlValue = t.get("server")
+                c.server = kqtc.check._string(srv, "program", "")
+                c.server_ready = kqtc.check._string(srv, "ready", "")
+                if srv.has("timeout") {
+                    c.server_timeout = cast<int32>(srv.get("timeout").as_int())
+                }
+                c.server_env = kqtc.check._pairs(srv, "env")
+                c.server_args = kqtc.check._strings(srv, "args")
+                c.server_stdout_contains = kqtc.check._strings(srv, "stdout_contains")
+            }
+            c.dirs = kqtc.check._strings(t, "dirs")
+            if t.has("before") {
+                var steps_before : encoding.toml.TomlValue = t.get("before")
+                var b : int32 = 0
+                while b < steps_before.len() {
+                    var one : encoding.toml.TomlValue = steps_before.at(b)
+                    var line : string = kqtc.check._string(one, "tool", "")
+                    for var a in kqtc.check._strings(one, "args") {
+                        line = line + "\t" + a
+                    }
+                    c.before.append(line)
+                    b = b + 1
+                }
+            }
+            if t.has("retry") {
+                var retry : encoding.toml.TomlValue = t.get("retry")
+                if retry.has("times") {
+                    c.retry_times = cast<int32>(retry.get("times").as_int())
+                }
+                c.retry_on = kqtc.check._strings(retry, "on")
+            }
+            c.expect = kqtc.check._expect(t, suite_dir)
+            // An implicit expectation: the program's reference, when it has one and the case says nothing of stdout.
+            if not c.expect.stdout_set and not c.expect.compile_fail {
+                var ref : string = kqtc.check.reference_path(kqtc.check.join(suite_dir, "references"), c.name)
+                if fs.exists(ref) {
+                    c.expect.stdout_set = true
+                    c.expect.stdout = io.file.read_bytes(ref).from_utf8()
+                }
+            }
+            out.append(c)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/#
+The cases of `programs_dir`: each `<name>.kq` with a reference in `references_dir`,
+by name, identified as `prefix + name`; then the explicit cases of its `cases.toml`.
+#/
+export fn discover(programs_dir : string, references_dir : string, prefix : string) -> array<Case> {
+    var out : array<Case> = []
+    if not fs.is_dir(programs_dir) {
+        return out
+    }
+    var settings : Settings = kqtc.check.read_settings(programs_dir)
+    var names : array<string> = fs.list_dir(programs_dir)
+    sort.sort_in_place(names)
+    var implicit : array<string> = []
+    for var file in names {
+        if not file.ends_with(kqtc.names.source_ext()) {
+            continue
+        }
+        var base : string = file.substring(0, file.len() - 3)
+        var ref : string = kqtc.check.reference_path(references_dir, base)
+        if not fs.exists(ref) {
+            continue
+        }
+        var c : Case = kqtc.check._base_case(programs_dir, settings)
+        c.id = prefix + base
+        c.name = base
+        c.ref = ref
+        out.append(c)
+        implicit.append(base)
+    }
+    // An explicit case named as an implicit one replaces it: a client run with its server
+    // keeps the name, and the status, of the program alone.
+    var explicit : array<Case> = kqtc.check._explicit_cases(programs_dir, kqtc.check.parent(programs_dir), prefix, settings, implicit)
+    var replaced : array<string> = []
+    for var c in explicit {
+        replaced.append(c.id)
+    }
+    var kept : array<Case> = []
+    for var c in out {
+        if not replaced.contains(c.id) {
+            kept.append(c)
+        }
+    }
+    for var c in explicit {
+        kept.append(c)
+    }
+    return kept
+}
+
+/#
+The explicit cases of `programs_dir/cases.toml`, whose files are relative to `suite_dir`
+and references in `suite_dir/references` (a package's `tests/` is both: `koloq test`).
+#/
+export fn explicit_cases(programs_dir : string, suite_dir : string, prefix : string) -> array<Case> {
+    // `programs = "*"`: the programs of the directory that have a reference.
+    var implicit : array<string> = []
+    if fs.is_dir(programs_dir) {
+        var names : array<string> = fs.list_dir(programs_dir)
+        sort.sort_in_place(names)
+        for var file in names {
+            if file.ends_with(kqtc.names.source_ext()) {
+                var base : string = file.substring(0, file.len() - 3)
+                if fs.exists(kqtc.check.reference_path(kqtc.check.join(suite_dir, "references"), base)) {
+                    implicit.append(base)
+                }
+            }
+        }
+    }
+    return kqtc.check._explicit_cases(programs_dir, suite_dir, prefix, kqtc.check.read_settings(programs_dir), implicit)
+}
+
+/# `<base>.ref` in `dir`, or `<base>.windows.ref` under Windows when there is one. #/
+export fn reference_path(dir : string, base : string) -> string {
+    if os.platform() == "windows" {
+        var windows_ref : string = kqtc.check.join(dir, base + ".windows.ref")
+        if fs.exists(windows_ref) {
+            return windows_ref
+        }
+    }
+    return kqtc.check.join(dir, base + ".ref")
+}
+
+/#
+The local libraries the source `nx_path` imports, transitively, deepest first: an
+`import <name>` (or `import <name>.<sub>`, the library being its root) whose `<name>`
+is a directory of `programs_dir`. The other imports are the standard library's.
+#/
+export fn local_libraries(programs_dir : string, nx_path : string) -> array<string> {
+    var seen : array<string> = []
+    var order : array<string> = []
+    kqtc.check._local_libraries(programs_dir, nx_path, seen, order)
+    return order
+}
+
+fn _local_libraries(programs_dir : string, nx_path : string, var seen : array<string>, var order : array<string>) {
+    if not fs.is_file(nx_path) {
+        return
+    }
+    var text : string = io.file.read_bytes(nx_path).from_utf8()
+    for var line in text.split("\n") {
+        var name : string = kqtc.check.imported_root(line)
+        if name.len() == 0 or seen.contains(name) {
+            continue
+        }
+        var dir : string = kqtc.check.join(programs_dir, name)
+        if not fs.is_dir(dir) {
+            continue
+        }
+        seen.append(name)
+        var files : array<string> = fs.list_dir(dir)
+        sort.sort_in_place(files)
+        for var f in files {
+            if f.ends_with(kqtc.names.source_ext()) {
+                kqtc.check._local_libraries(programs_dir, kqtc.check.join(dir, f), seen, order)
+            }
+        }
+        order.append(name)
+    }
+}
+
+/# The root of the module a line `import a.b.c` names (`a`), or "" for any other line. #/
+export fn imported_root(line : string) -> string {
+    var s : string = line.trim()
+    if not s.starts_with("import") or s.len() <= 6 {
+        return ""
+    }
+    var gap : string = s.substring(6, 7)
+    if gap != " " and gap != "\t" {
+        return ""
+    }
+    var rest : string = s.substring(6, s.len()).trim()
+    if rest.len() == 0 {
+        return ""
+    }
+    // `import a.b as x`: the path is what comes before ` as `.
+    var as_at : int32 = rest.find(" as ", 0, rest.len())
+    if as_at > 0 and kqtc.check._is_identifier(rest.substring(as_at + 4, rest.len()).trim()) {
+        rest = rest.substring(0, as_at).trim()
+    }
+    // Identifiers joined by dots, nothing else.
+    var parts : array<string> = rest.split(".")
+    for var part in parts {
+        if not kqtc.check._is_identifier(part) {
+            return ""
+        }
+    }
+    return parts[0]
+}
+
+fn _is_identifier(s : string) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    var first : bool = true
+    for var c in s.chars() {
+        var ok : bool = c.is_alpha() or c == '_' or (not first and c.is_digit())
+        if not ok {
+            return false
+        }
+        first = false
+    }
+    return true
+}
+
+/# The names `"<name>.kqd"` the source text `text` holds, as a program loading a library by path writes them. #/
+export fn named_nxd(text : string) -> array<string> {
+    var out : array<string> = []
+    var parts : array<string> = text.split(".kqd\"")
+    var i : int32 = 0
+    while i < parts.len() - 1 {
+        var before : string = parts[i]
+        var quote : int32 = kqtc.check._last_quote(before)
+        if quote >= 0 {
+            var name : string = before.substring(quote + 1, before.len())
+            if kqtc.check._is_identifier(name) and not out.contains(name) {
+                out.append(name)
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn _last_quote(s : string) -> int32 {
+    var i : int32 = s.len() - 1
+    while i >= 0 {
+        if s.substring(i, i + 1) == "\"" {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+/# `a/b`, with one `/` between them. #/
+export fn join(a : string, b : string) -> string {
+    if a.len() == 0 {
+        return b
+    }
+    if a.ends_with("/") or a.ends_with("\\") {
+        return a + b
+    }
+    return a + "/" + b
+}
+
+/# `dir` ending with `/`. #/
+export fn with_slash(dir : string) -> string {
+    if dir.ends_with("/") or dir.ends_with("\\") {
+        return dir
+    }
+    return dir + "/"
+}
+
+/# The directory holding `dir` (`a/b/` and `a/b` give `a`). #/
+export fn parent(dir : string) -> string {
+    var d : string = dir
+    while d.len() > 1 and (d.ends_with("/") or d.ends_with("\\")) {
+        d = d.substring(0, d.len() - 1)
+    }
+    var i : int32 = d.len() - 1
+    while i >= 0 {
+        var c : string = d.substring(i, i + 1)
+        if c == "/" or c == "\\" {
+            return d.substring(0, i)
+        }
+        i = i - 1
+    }
+    return "."
+}

@@ -1,0 +1,604 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Editing `koloq.toml` in place: `koloq add` / `remove` change the one entry they are about
+and leave the rest of the file -- comments, order, layout -- as it was written. The text
+written keeps TOML's usual form (`key = value`, inline values on one line), with two differences
+on purpose: a file with CRLF line ends keeps them, and a section written
+inline (`dependencies = { ... }`) is refused instead of being declared a second time.
+
+The caller parses the edited text again, so what is resolved is exactly what is written.
+@since 1.0
+#/
+module kqtc.pkg.edit
+
+import root
+import stdext
+import encoding.toml
+import kqtc.pkg.errors
+import kqtc.pkg.manifest
+
+const _BLANK : int32 = 0
+const _COMMENT : int32 = 1
+const _HEADER : int32 = 2
+const _KEYVAL : int32 = 3
+
+/# One logical line of the text: a header, a `key = value` (its value may span lines), a comment, a blank. #/
+class _Line {
+    var start : int32
+    var end : int32
+    var kind : int32
+    var array_header : bool
+    var path : array<string>
+    var value_start : int32
+    var value_end : int32
+
+    fn init(start : int32) var {
+        self.start = start
+        self.end = start
+        self.kind = _BLANK
+        self.array_header = false
+        self.path = []
+        self.value_start = start
+        self.value_end = start
+    }
+}
+
+fn _hex_value(c : char) -> int32 {
+    var n : int32 = cast<int32>(cast<uint32>(c))
+    if n >= 48 and n <= 57 {
+        return n - 48
+    }
+    if n >= 97 and n <= 102 {
+        return n - 87
+    }
+    if n >= 65 and n <= 70 {
+        return n - 55
+    }
+    return 0
+}
+
+fn _is_bare(c : char) -> bool {
+    var n : uint32 = cast<uint32>(c)
+    return (n >= 65 and n <= 90) or (n >= 97 and n <= 122) or (n >= 48 and n <= 57) or n == 95 or n == 45
+}
+
+fn _is_space(c : char) -> bool {
+    return c == ' ' or c == '\t'
+}
+
+/# Reads the logical lines of a TOML text (one that parses). #/
+class _Scanner {
+    private var _text : string
+    private var _pos : int32
+
+    fn init(text : string) var {
+        self._text = text
+        self._pos = 0
+    }
+
+    fn _at(offset : int32) -> char {
+        var p : int32 = self._pos + offset
+        if p >= self._text.len() {
+            return '\0'
+        }
+        return self._text[p]
+    }
+
+    fn _done() -> bool {
+        return self._pos >= self._text.len()
+    }
+
+    fn _skip_space() var {
+        while not self._done() and _is_space(self._at(0)) {
+            self._pos = self._pos + 1
+        }
+    }
+
+    /# Past the end of the physical line (its `\n` included). #/
+    fn _skip_line() var {
+        while not self._done() and self._at(0) != '\n' {
+            self._pos = self._pos + 1
+        }
+        if not self._done() {
+            self._pos = self._pos + 1
+        }
+    }
+
+    /# A dotted key, each part unquoted. #/
+    fn _key_path() var -> array<string> {
+        var parts : array<string> = []
+        while true {
+            self._skip_space()
+            var c : char = self._at(0)
+            if c == '"' {
+                parts.append(self._basic_key())
+            } else if c == '\'' {
+                self._pos = self._pos + 1
+                var start : int32 = self._pos
+                while not self._done() and self._at(0) != '\'' {
+                    self._pos = self._pos + 1
+                }
+                parts.append(self._text.substring(start, self._pos))
+                self._pos = self._pos + 1
+            } else {
+                var start : int32 = self._pos
+                while not self._done() and _is_bare(self._at(0)) {
+                    self._pos = self._pos + 1
+                }
+                parts.append(self._text.substring(start, self._pos))
+            }
+            self._skip_space()
+            if self._at(0) != '.' {
+                return parts
+            }
+            self._pos = self._pos + 1
+        }
+        return parts
+    }
+
+    fn _basic_key() var -> string {
+        self._pos = self._pos + 1
+        var out : array<string> = []
+        while not self._done() and self._at(0) != '"' {
+            var c : char = self._at(0)
+            if c == '\\' {
+                var e : char = self._at(1)
+                self._pos = self._pos + 2
+                if e == 'b' {
+                    out.append("\b")
+                } else if e == 't' {
+                    out.append("\t")
+                } else if e == 'n' {
+                    out.append("\n")
+                } else if e == 'f' {
+                    out.append("\f")
+                } else if e == 'r' {
+                    out.append("\r")
+                } else if e == 'u' or e == 'U' {
+                    var width : int32 = 4
+                    if e == 'U' {
+                        width = 8
+                    }
+                    var code : int32 = 0
+                    var i : int32 = 0
+                    while i < width {
+                        code = code * 16 + _hex_value(self._at(0))
+                        self._pos = self._pos + 1
+                        i = i + 1
+                    }
+                    out.append(cast<string>(cast<char>(cast<uint32>(code))))
+                } else {
+                    out.append(cast<string>(e))
+                }
+            } else {
+                out.append(cast<string>(c))
+                self._pos = self._pos + 1
+            }
+        }
+        self._pos = self._pos + 1
+        return out.join("")
+    }
+
+    /# Past a string starting here (`"`, `'`, or their triple forms). #/
+    fn _skip_string() var {
+        var q : char = self._at(0)
+        var escapes : bool = q == '"'
+        var triple : bool = self._at(1) == q and self._at(2) == q
+        if triple {
+            self._pos = self._pos + 3
+            while not self._done() {
+                if escapes and self._at(0) == '\\' {
+                    self._pos = self._pos + 2
+                } else if self._at(0) == q and self._at(1) == q and self._at(2) == q {
+                    self._pos = self._pos + 3
+                    // A closing delimiter may follow one or two quotes of the content.
+                    var extra : int32 = 0
+                    while extra < 2 and self._at(0) == q {
+                        self._pos = self._pos + 1
+                        extra = extra + 1
+                    }
+                    return
+                } else {
+                    self._pos = self._pos + 1
+                }
+            }
+            return
+        }
+        self._pos = self._pos + 1
+        while not self._done() and self._at(0) != q {
+            if escapes and self._at(0) == '\\' {
+                self._pos = self._pos + 1
+            }
+            self._pos = self._pos + 1
+        }
+        self._pos = self._pos + 1
+    }
+
+    /# Past a value; its end, before the blanks and the comment that follow it. #/
+    fn _value() var -> int32 {
+        var depth : int32 = 0
+        var last : int32 = self._pos
+        while not self._done() {
+            var c : char = self._at(0)
+            if c == '"' or c == '\'' {
+                self._skip_string()
+                last = self._pos
+            } else if c == '[' or c == '{' {
+                depth = depth + 1
+                self._pos = self._pos + 1
+                last = self._pos
+            } else if c == ']' or c == '}' {
+                depth = depth - 1
+                self._pos = self._pos + 1
+                last = self._pos
+            } else if c == '#' {
+                if depth == 0 {
+                    return last
+                }
+                while not self._done() and self._at(0) != '\n' {
+                    self._pos = self._pos + 1
+                }
+            } else if c == '\n' or c == '\r' {
+                if depth == 0 {
+                    return last
+                }
+                self._pos = self._pos + 1
+            } else if _is_space(c) {
+                self._pos = self._pos + 1
+            } else {
+                self._pos = self._pos + 1
+                last = self._pos
+            }
+        }
+        return last
+    }
+
+    fn lines() var -> array<_Line> {
+        var out : array<_Line> = []
+        while not self._done() {
+            var line : _Line = _Line(self._pos)
+            self._skip_space()
+            var c : char = self._at(0)
+            if c == '#' {
+                line.kind = _COMMENT
+            } else if c == '[' {
+                line.kind = _HEADER
+                self._pos = self._pos + 1
+                if self._at(0) == '[' {
+                    line.array_header = true
+                    self._pos = self._pos + 1
+                }
+                line.path = self._key_path()
+            } else if c != '\n' and c != '\r' and not self._done() {
+                line.kind = _KEYVAL
+                line.path = self._key_path()
+                self._pos = self._pos + 1
+                self._skip_space()
+                line.value_start = self._pos
+                line.value_end = self._value()
+            }
+            self._skip_line()
+            line.end = self._pos
+            out.append(line)
+        }
+        return out
+    }
+}
+
+/# `path` is `[section, name, ...]`. #/
+fn _under(path : array<string>, section : string, name : string) -> bool {
+    return path.len() >= 2 and path[0] == section and path[1] == name
+}
+
+fn _hex4(code : uint32) -> string {
+    var digits : string = "0123456789abcdef"
+    var out : string = ""
+    var n : uint32 = code
+    var i : int32 = 0
+    while i < 4 {
+        out = digits.substring(cast<int32>(n % 16), cast<int32>(n % 16) + 1) + out
+        n = n / 16
+        i = i + 1
+    }
+    return out
+}
+
+/# A basic string: `"` and `\` escaped, `\b \t \n \f \r` by name, the other controls and DEL as `\uXXXX`. #/
+fn _quote(s : string) -> string {
+    var parts : array<string> = ["\""]
+    var i : int32 = 0
+    while i < s.len() {
+        var c : char = s[i]
+        var n : uint32 = cast<uint32>(c)
+        if n == 34 {
+            parts.append("\\\"")
+        } else if n == 92 {
+            parts.append("\\\\")
+        } else if n == 8 {
+            parts.append("\\b")
+        } else if n == 9 {
+            parts.append("\\t")
+        } else if n == 10 {
+            parts.append("\\n")
+        } else if n == 12 {
+            parts.append("\\f")
+        } else if n == 13 {
+            parts.append("\\r")
+        } else if n < 32 or n == 127 {
+            parts.append("\\u" + _hex4(n))
+        } else {
+            parts.append(cast<string>(c))
+        }
+        i = i + 1
+    }
+    parts.append("\"")
+    return parts.join("")
+}
+
+/# A key: bare when it can be, else quoted. #/
+fn _key(s : string) -> string {
+    if s.len() == 0 {
+        return _quote(s)
+    }
+    var i : int32 = 0
+    while i < s.len() {
+        if not _is_bare(s[i]) {
+            return _quote(s)
+        }
+        i = i + 1
+    }
+    return s
+}
+
+/# A value written inline: a string quoted, a boolean, `[a, b]`, `{k = v, ...}`. #/
+fn _inline(v : encoding.toml.TomlValue) -> string {
+    if v.is_string() {
+        return _quote(v.as_string())
+    }
+    if v.is_bool() {
+        if v.as_bool() {
+            return "true"
+        }
+        return "false"
+    }
+    var parts : array<string> = []
+    if v.is_array() {
+        var i : int32 = 0
+        while i < v.len() {
+            parts.append(_inline(v[i]))
+            i = i + 1
+        }
+        return "[" + parts.join(", ") + "]"
+    }
+    for var k in v.keys() {
+        parts.append(_key(k) + " = " + _inline(v[k]))
+    }
+    return "{{" + parts.join(", ") + "}}"
+}
+
+/# The line end of the text: CRLF if its first line ends so, else LF. #/
+fn _eol(text : string) -> string {
+    var nl : int32 = text.find("\n")
+    if nl > 0 and text[nl - 1] == '\r' {
+        return "\r\n"
+    }
+    return "\n"
+}
+
+fn _lines(text : string) -> array<_Line> {
+    var valid : bool = true
+    try {
+        _ = encoding.toml.parse(text)
+    } catch (e : encoding.toml.TomlException) {
+        valid = false
+    }
+    if not valid {
+        kqtc.pkg.errors.manifest_error("invalid TOML: the text is not TOML", "")
+    }
+    var scanner : _Scanner = _Scanner(text)
+    return scanner.lines()
+}
+
+/# The section written inline (`dependencies = { ... }`, `dependencies.x = ...`): refused, not declared a second time. #/
+fn _refuse_inline(lines : array<_Line>, section : string) {
+    for var line in lines {
+        if line.kind == _HEADER {
+            return
+        }
+        if line.kind == _KEYVAL and line.path[0] == section {
+            kqtc.pkg.errors.manifest_error("[{section}] is written inline in koloq.toml: edit it there", "")
+        }
+    }
+}
+
+/# The index of the header `[section]`, or -1. #/
+fn _header(lines : array<_Line>, section : string) -> int32 {
+    var i : int32 = 0
+    while i < lines.len() {
+        var line : _Line = lines[i]
+        if line.kind == _HEADER and not line.array_header and line.path.len() == 1 and line.path[0] == section {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# Marks, in `drop`, the tables `[section.name...]`: each header and the lines up to the next one. #/
+fn _drop_subtables(lines : array<_Line>, section : string, name : string, var drop : array<bool>) -> bool {
+    var any : bool = false
+    var inside : bool = false
+    var i : int32 = 0
+    while i < lines.len() {
+        var line : _Line = lines[i]
+        if line.kind == _HEADER {
+            inside = not line.array_header and _under(line.path, section, name)
+        }
+        if inside {
+            drop[i] = true
+            any = true
+        }
+        i = i + 1
+    }
+    return any
+}
+
+/# Marks, in `drop`, the entries `name = ...` and `name.x = ...` of the table starting after `header`. #/
+fn _drop_entries(lines : array<_Line>, header : int32, name : string, var drop : array<bool>) -> bool {
+    var any : bool = false
+    var i : int32 = header + 1
+    while i < lines.len() and lines[i].kind != _HEADER {
+        if lines[i].kind == _KEYVAL and lines[i].path[0] == name {
+            drop[i] = true
+            any = true
+        }
+        i = i + 1
+    }
+    return any
+}
+
+fn _join(text : string, lines : array<_Line>, drop : array<bool>) -> string {
+    var parts : array<string> = []
+    var i : int32 = 0
+    while i < lines.len() {
+        if not drop[i] {
+            parts.append(text.substring(lines[i].start, lines[i].end))
+        }
+        i = i + 1
+    }
+    return parts.join("")
+}
+
+/#
+The manifest with a dependency added to `[dependencies]` (or `[test-dependencies]`):
+`name = "1.2"` for a plain registry requirement, else an inline table -- at the end of
+the table (a blank line kept before a `[dependencies.x]` that follows), or in place of
+a declaration of the same name (`koloq add` refuses a name already declared, so this
+case only arises from another caller).
+@param text  The manifest.
+@param dep   The dependency.
+@returns     The edited text.
+@throws ManifestException  If the text is not TOML, or the section is written inline.
+#/
+export fn add_dependency(text : string, dep : kqtc.pkg.manifest.Dependency) -> string {
+    var section : string = "dependencies"
+    if dep.for_tests() {
+        section = "test-dependencies"
+    }
+    return add_to(text, dep, section)
+}
+
+/#
+`add_dependency` into the table `section`: `dependencies`, `test-dependencies` or
+`tool-dependencies` (`koloq add --tool`, spec 6.3).
+@param text     The manifest.
+@param dep      The dependency.
+@param section  The table.
+@returns        The edited text.
+@throws ManifestException  As `add_dependency`.
+#/
+export fn add_to(text : string, dep : kqtc.pkg.manifest.Dependency, section : string) -> string {
+    var lines : array<_Line> = _lines(text)
+    _refuse_inline(lines, section)
+    var eol : string = _eol(text)
+    var value : string = _inline(dep.to_toml())
+    var entry : string = _key(dep.name()) + " = " + value
+    var h : int32 = _header(lines, section)
+    if h < 0 {
+        // A table [section.x] only: [section] is declared before the first of them.
+        var i : int32 = 0
+        while i < lines.len() {
+            var line : _Line = lines[i]
+            if line.kind == _HEADER and not line.array_header and line.path.len() >= 2 and line.path[0] == section {
+                return text.substring(0, line.start) + "[" + section + "]" + eol + entry + eol + eol + text.substring(line.start, text.len())
+            }
+            i = i + 1
+        }
+        return text + eol + "[" + section + "]" + eol + entry + eol
+    }
+    var j : int32 = h + 1
+    while j < lines.len() and lines[j].kind != _HEADER {
+        var line : _Line = lines[j]
+        if line.kind == _KEYVAL and line.path.len() == 1 and line.path[0] == dep.name() {
+            return text.substring(0, line.value_start) + value + text.substring(line.value_end, text.len())
+        }
+        j = j + 1
+    }
+    var drop : array<bool> = []
+    for var line in lines {
+        drop.append(false)
+    }
+    _ = _drop_entries(lines, h, dep.name(), drop)
+    _ = _drop_subtables(lines, section, dep.name(), drop)
+    // After the table's last line that is not blank (a comment is kept above the entry).
+    var after : int32 = h
+    var k : int32 = h + 1
+    while k < lines.len() and lines[k].kind != _HEADER {
+        if not drop[k] and lines[k].kind != _BLANK {
+            after = k
+        }
+        k = k + 1
+    }
+    // Before a table [section.x] that follows with no blank line, one is added.
+    var next : int32 = after + 1
+    while next < lines.len() and drop[next] {
+        next = next + 1
+    }
+    var spaced : bool = false
+    if next < lines.len() and lines[next].kind == _HEADER and not lines[next].array_header and lines[next].path.len() >= 2 and lines[next].path[0] == section {
+        spaced = true
+    }
+    var parts : array<string> = []
+    var i : int32 = 0
+    while i < lines.len() {
+        if not drop[i] {
+            var piece : string = text.substring(lines[i].start, lines[i].end)
+            parts.append(piece)
+            if i == after {
+                if not piece.ends_with("\n") {
+                    parts.append(eol)
+                }
+                parts.append(entry + eol)
+                if spaced {
+                    parts.append(eol)
+                }
+            }
+        }
+        i = i + 1
+    }
+    return parts.join("")
+}
+
+/#
+The manifest without the dependency `name`, from whichever of `[dependencies]` and
+`[test-dependencies]` declares it -- inline (`name = ...`, `name.x = ...`) or as its own
+`[dependencies.name]` table.
+@param text  The manifest.
+@param name  The dependency.
+@returns     The edited text.
+@throws ManifestException  If neither declares it (`'<name>' is not a dependency`), the
+                           text is not TOML, or a section is written inline.
+#/
+export fn remove_dependency(text : string, name : string) -> string {
+    var lines : array<_Line> = _lines(text)
+    var drop : array<bool> = []
+    for var line in lines {
+        drop.append(false)
+    }
+    var removed : bool = false
+    for var section in ["dependencies", "test-dependencies", "tool-dependencies"] {
+        _refuse_inline(lines, section)
+        var h : int32 = _header(lines, section)
+        if h >= 0 and _drop_entries(lines, h, name, drop) {
+            removed = true
+        }
+        if _drop_subtables(lines, section, name, drop) {
+            removed = true
+        }
+    }
+    if not removed {
+        kqtc.pkg.errors.manifest_error("'{name}' is not a dependency", "")
+    }
+    return _join(text, lines, drop)
+}

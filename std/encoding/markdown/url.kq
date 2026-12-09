@@ -1,0 +1,547 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Link destinations, titles and reference labels: unescaping (`unescapeAll`),
+label normalization (`normalizeReference`), and the URL normalization and
+validation of markdown-it (`normalizeLink`, `normalizeLinkText`, `validateLink`)
+with the `mdurl` functions they use (`parse`, `format`, `encode`, `decode`).
+@since 1.0
+#/
+module encoding.markdown
+
+// ---------------------------------------------------------------------------
+// unescapeAll / normalizeReference
+// ---------------------------------------------------------------------------
+
+// `s` with its backslash escapes and its entity references replaced
+// (markdown-it's unescapeAll).
+fn __unescape_all(s : string) -> string {
+    if not (s.contains("\\") or s.contains("&")) {
+        return s
+    }
+    var cps : array<int32> = unicode.code_points(s)
+    var n : int32 = cps.len()
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < n {
+        var c : int32 = cps[i]
+        if c == 92 and i + 1 < n and __is_ascii_punct(cps[i + 1]) {
+            out.append(s.substring(i + 1, i + 2))
+            i = i + 2
+            continue
+        }
+        if c == 38 and i + 1 < n and (__is_letter(cps[i + 1]) or cps[i + 1] == 35) {
+            // `&([a-z#][a-z0-9]{1,31});`
+            var k : int32 = i + 2
+            while k < n and k - (i + 2) < 31 and (__is_letter(cps[k]) or __is_digit(cps[k])) {
+                k = k + 1
+            }
+            if k > i + 2 and k < n and cps[k] == 59 {
+                var name : string = s.substring(i + 1, k)
+                out.append(__entity_pattern(s.substring(i, k + 1), name))
+                i = k + 1
+                continue
+            }
+        }
+        out.append(s.substring(i, i + 1))
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+// The text of the entity reference `&name;` (`matched`), as replaceEntityPattern
+// decides: a named entity, a valid decimal or hexadecimal one, else unchanged.
+fn __entity_pattern(matched : string, name : string) -> string {
+    if encoding.html.has_entity(name) {
+        return encoding.html.entity(name)
+    }
+    var cps : array<int32> = unicode.code_points(name)
+    if cps.len() < 2 or cps[0] != 35 {
+        return matched
+    }
+    var code : int64 = -1
+    if cps[1] == 120 or cps[1] == 88 {
+        // `#x([a-f0-9]{1,8})`, the whole name
+        if cps.len() >= 3 and cps.len() <= 10 {
+            var v : int64 = 0
+            var ok : bool = true
+            var k : int32 = 2
+            while k < cps.len() {
+                if not __is_hex(cps[k]) {
+                    ok = false
+                }
+                v = v * 16 + cast<int64>(__hex_value(cps[k]))
+                k = k + 1
+            }
+            if ok {
+                code = v
+            }
+        }
+    } else if cps.len() <= 9 {
+        // `#([0-9]{1,8})`, the whole name
+        var dv : int64 = 0
+        var dok : bool = true
+        var dk : int32 = 1
+        while dk < cps.len() {
+            if not __is_digit(cps[dk]) {
+                dok = false
+            }
+            dv = dv * 10 + cast<int64>(cps[dk] - 48)
+            dk = dk + 1
+        }
+        if dok {
+            code = dv
+        }
+    }
+    if code >= 0 and __is_valid_entity_code(code) {
+        return __chr(cast<int32>(code))
+    }
+    return matched
+}
+
+// markdown-it's isValidEntityCode.
+fn __is_valid_entity_code(c : int64) -> bool {
+    if c >= 55_296 and c <= 57_343 {
+        return false
+    }
+    if c >= 64_976 and c <= 65_007 {
+        return false
+    }
+    if (c & 65_535) == 65_535 or (c & 65_535) == 65_534 {
+        return false
+    }
+    if c >= 0 and c <= 8 {
+        return false
+    }
+    if c == 11 {
+        return false
+    }
+    if c >= 14 and c <= 31 {
+        return false
+    }
+    if c >= 127 and c <= 159 {
+        return false
+    }
+    if c > 1_114_111 {
+        return false
+    }
+    return true
+}
+
+// A reference label normalized for lookup: stripped, each run of whitespace one
+// space, then lower- and uppercased (markdown-it's normalizeReference).
+fn __normalize_reference(label : string) -> string {
+    var s : string = __strip(label)
+    var cps : array<int32> = unicode.code_points(s)
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < cps.len() {
+        if __is_py_space(cps[i]) {
+            out.append(" ")
+            while i < cps.len() and __is_py_space(cps[i]) {
+                i = i + 1
+            }
+            continue
+        }
+        out.append(s.substring(i, i + 1))
+        i = i + 1
+    }
+    return unicode.to_upper(unicode.to_lower(out.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// normalizeLink / normalizeLinkText / validateLink
+// ---------------------------------------------------------------------------
+
+// A link destination normalized: its host name in ASCII (punycode) for
+// `http:`, `https:`, `mailto:` and protocol-less URLs, then percent-encoded.
+fn __normalize_link(url : string) -> string {
+    var u : __Url = __url_parse(url)
+    if u.hostname != "" and (u.protocol == "" or u.protocol == "http:" or u.protocol == "https:" or u.protocol == "mailto:") {
+        u.hostname = __map_domain(u.hostname, true)
+    }
+    return __url_encode(__url_format(u), ";/?:@&=+$,-_.!~*'()#", true)
+}
+
+// The text of an autolink: its host name in Unicode, then percent-decoded.
+fn __normalize_link_text(url : string) -> string {
+    var u : __Url = __url_parse(url)
+    if u.hostname != "" and (u.protocol == "" or u.protocol == "http:" or u.protocol == "https:" or u.protocol == "mailto:") {
+        u.hostname = __map_domain(u.hostname, false)
+    }
+    return __url_decode(__url_format(u), ";/?:@&=+$,#%")
+}
+
+// markdown-it's map_domain with to_ascii / to_unicode: only what follows the
+// first `@` (and precedes a second one) is a domain. A label that is not
+// Punycode leaves the whole name unchanged.
+fn __map_domain(name : string, to_ascii : bool) -> string {
+    var parts : array<string> = name.split("@")
+    var prefix : string = ""
+    var domain : string = name
+    if parts.len() > 1 {
+        prefix = parts[0] + "@"
+        domain = parts[1]
+    }
+    if to_ascii {
+        return prefix + unicode.domain_to_ascii(domain)
+    }
+    try {
+        return prefix + unicode.domain_to_unicode(domain)
+    } catch (e : unicode.UnicodeException) {
+        return name
+    }
+}
+
+// Whether a normalized destination may be a link: not `javascript:`,
+// `vbscript:`, `file:` or `data:` (but `data:image/gif|png|jpeg|webp;`).
+fn __validate_link(url : string) -> bool {
+    var s : string = __ascii_lower(__strip(url))
+    if s.starts_with("vbscript:") or s.starts_with("javascript:") or s.starts_with("file:") {
+        return false
+    }
+    if s.starts_with("data:") {
+        return s.starts_with("data:image/gif;") or s.starts_with("data:image/png;")
+            or s.starts_with("data:image/jpeg;") or s.starts_with("data:image/webp;")
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// mdurl
+// ---------------------------------------------------------------------------
+
+// The parts of a URL (mdurl's URL); an absent part is "".
+class __Url {
+    var protocol : string
+    var slashes : bool
+    var auth : string
+    var port : string
+    var hostname : string
+    var hash : string
+    var search : string
+    var pathname : string
+
+    // Every part absent.
+    fn init() var {
+        self.protocol = ""
+        self.slashes = false
+        self.auth = ""
+        self.port = ""
+        self.hostname = ""
+        self.hash = ""
+        self.search = ""
+        self.pathname = ""
+    }
+}
+
+// mdurl.parse(url, slashes_denote_host=True).
+fn __url_parse(url : string) -> __Url {
+    var u : __Url = __Url()
+    var rest : string = __strip(url)
+    // PROTOCOL_PATTERN: ^([a-z0-9.+-]+:)
+    var cps : array<int32> = unicode.code_points(rest)
+    var p : int32 = 0
+    while p < cps.len() and (__is_letter(cps[p]) or __is_digit(cps[p]) or cps[p] == 46 or cps[p] == 43 or cps[p] == 45) {
+        p = p + 1
+    }
+    var proto : string = ""
+    if p > 0 and p < cps.len() and cps[p] == 58 {
+        proto = rest.substring(0, p + 1)
+        u.protocol = proto
+        rest = rest.substring(p + 1, cps.len())
+    }
+    var hostless : bool = proto == "javascript:"
+    var slashes : bool = rest.starts_with("//")
+    if slashes and not hostless {
+        rest = rest.substring(2, rest.len())
+        u.slashes = true
+    }
+    var slashed : bool = proto == "http:" or proto == "https:" or proto == "ftp:" or proto == "gopher:" or proto == "file:"
+    if not hostless and (slashes or (proto != "" and not slashed)) {
+        var host_end : int32 = __first_of(rest, "/?#")
+        var at_sign : int32 = -1
+        var rcps : array<int32> = unicode.code_points(rest)
+        var limit : int32 = rcps.len()
+        if host_end != -1 {
+            limit = host_end + 1
+            if limit > rcps.len() {
+                limit = rcps.len()
+            }
+        }
+        var k : int32 = limit - 1
+        while k >= 0 and at_sign == -1 {
+            if rcps[k] == 64 {
+                at_sign = k
+            }
+            k = k - 1
+        }
+        if at_sign != -1 {
+            u.auth = rest.substring(0, at_sign)
+            rest = rest.substring(at_sign + 1, rcps.len())
+        }
+        host_end = __first_of(rest, "%/?;#'{{}}|\\^`<>\" \r\n\t")
+        var rlen : int32 = rest.len()
+        if host_end == -1 {
+            host_end = rlen
+        }
+        if host_end > 0 and rest.substring(host_end - 1, host_end) == ":" {
+            host_end = host_end - 1
+        }
+        var host : string = rest.substring(0, host_end)
+        rest = rest.substring(host_end, rlen)
+        __parse_host(u, host)
+        var ipv6 : bool = u.hostname.starts_with("[") and u.hostname.ends_with("]")
+        if not ipv6 {
+            var hostparts : array<string> = u.hostname.split(".")
+            var i : int32 = 0
+            var cut : bool = false
+            while i < hostparts.len() and not cut {
+                var part : string = hostparts[i]
+                if part != "" and not __host_part_ok(part, false) and not __host_part_ok(part, true) {
+                    var valid : array<string> = hostparts.slice(0, i)
+                    var not_host : array<string> = hostparts.slice(i + 1, hostparts.len())
+                    // HOSTNAME_PART_START: ^([+a-z0-9A-Z_-]{0,63})(.*)$
+                    var pc : array<int32> = unicode.code_points(part)
+                    var lead : int32 = 0
+                    while lead < pc.len() and lead < 63 and __host_char(pc[lead]) {
+                        lead = lead + 1
+                    }
+                    valid.append(part.substring(0, lead))
+                    not_host.insert(0, part.substring(lead, pc.len()))
+                    if not_host.len() > 0 {
+                        rest = not_host.join(".") + rest
+                    }
+                    u.hostname = valid.join(".")
+                    cut = true
+                }
+                i = i + 1
+            }
+        }
+        if u.hostname.len() > 255 {
+            u.hostname = ""
+        }
+        if ipv6 {
+            u.hostname = u.hostname.substring(1, u.hostname.len() - 1)
+        }
+    }
+    var h : int32 = rest.find("#")
+    if h != -1 {
+        u.hash = rest.substring(h, rest.len())
+        rest = rest.substring(0, h)
+    }
+    var qm : int32 = rest.find("?")
+    if qm != -1 {
+        u.search = rest.substring(qm, rest.len())
+        rest = rest.substring(0, qm)
+    }
+    u.pathname = rest
+    return u
+}
+
+// The index of the first character of `s` that is among `chars`, or -1.
+fn __first_of(s : string, chars : string) -> int32 {
+    var set : array<int32> = unicode.code_points(chars)
+    var cps : array<int32> = unicode.code_points(s)
+    var i : int32 = 0
+    while i < cps.len() {
+        if set.contains(cps[i]) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// A character of a host name part: `+`, `-`, `_`, ASCII letter or digit.
+fn __host_char(c : int32) -> bool {
+    return __is_letter(c) or __is_digit(c) or c == 43 or c == 45 or c == 95
+}
+
+// HOSTNAME_PART_PATTERN on `part` (with each non-ASCII character as `x` when `masked`).
+fn __host_part_ok(part : string, masked : bool) -> bool {
+    var cps : array<int32> = unicode.code_points(part)
+    if cps.len() > 63 {
+        return false
+    }
+    var i : int32 = 0
+    while i < cps.len() {
+        var c : int32 = cps[i]
+        if masked and c > 127 {
+            c = 120
+        }
+        if not __host_char(c) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// mdurl's parse_host: a trailing `:digits` is the port.
+fn __parse_host(var u : __Url, host : string) {
+    var cps : array<int32> = unicode.code_points(host)
+    var j : int32 = cps.len()
+    while j > 0 and __is_digit(cps[j - 1]) {
+        j = j - 1
+    }
+    var h : string = host
+    if j > 0 and cps[j - 1] == 58 {
+        var port : string = host.substring(j - 1, cps.len())
+        if port != ":" {
+            u.port = port.substring(1, port.len())
+        }
+        h = host.substring(0, j - 1)
+    }
+    if h != "" {
+        u.hostname = h
+    }
+}
+
+// mdurl.format.
+fn __url_format(u : __Url) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    out.append(u.protocol)
+    if u.slashes {
+        out.append("//")
+    }
+    if u.auth != "" {
+        out.append(u.auth + "@")
+    }
+    if u.hostname != "" and u.hostname.contains(":") {
+        out.append("[" + u.hostname + "]")
+    } else {
+        out.append(u.hostname)
+    }
+    if u.port != "" {
+        out.append(":" + u.port)
+    }
+    out.append(u.pathname)
+    out.append(u.search)
+    out.append(u.hash)
+    return out.to_string()
+}
+
+// mdurl.encode: a character other than an ASCII letter, digit or one of
+// `exclude` percent-encoded (UTF-8, upper-case hex); with `keep_escaped`, an
+// existing `%XX` kept.
+fn __url_encode(s : string, exclude : string, keep_escaped : bool) -> string {
+    var ex : array<int32> = unicode.code_points(exclude)
+    var cps : array<int32> = unicode.code_points(s)
+    var n : int32 = cps.len()
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < n {
+        var c : int32 = cps[i]
+        if keep_escaped and c == 37 and i + 2 < n and __is_hex(cps[i + 1]) and __is_hex(cps[i + 2]) {
+            out.append(s.substring(i, i + 3))
+            i = i + 3
+            continue
+        }
+        if c < 128 {
+            if __is_letter(c) or __is_digit(c) or ex.contains(c) {
+                out.append(s.substring(i, i + 1))
+            } else {
+                out.append(__percent(c))
+            }
+        } else {
+            var bytes : array<uint8> = s.substring(i, i + 1).encode_utf8()
+            var b : int32 = 0
+            while b < bytes.len() {
+                out.append(__percent(cast<int32>(bytes[b])))
+                b = b + 1
+            }
+        }
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+// `%XX` of a byte, upper-case.
+fn __percent(b : int32) -> string {
+    var digits : string = "0123456789ABCDEF"
+    return "%" + digits.substring(b / 16, b / 16 + 1) + digits.substring(b % 16, b % 16 + 1)
+}
+
+// mdurl.decode: each run of `%XX` decoded as UTF-8 (an invalid sequence as
+// U+FFFD), the characters of `exclude` left encoded (`%XX`, upper-case).
+fn __url_decode(s : string, exclude : string) -> string {
+    if not s.contains("%") {
+        return s
+    }
+    var ex : array<int32> = unicode.code_points(exclude)
+    var cps : array<int32> = unicode.code_points(s)
+    var n : int32 = cps.len()
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < n {
+        if not (cps[i] == 37 and i + 2 < n and __is_hex(cps[i + 1]) and __is_hex(cps[i + 2])) {
+            out.append(s.substring(i, i + 1))
+            i = i + 1
+            continue
+        }
+        // The run of `%XX`.
+        var bytes : array<int32> = []
+        while i + 2 < n and cps[i] == 37 and __is_hex(cps[i + 1]) and __is_hex(cps[i + 2]) {
+            bytes.append(__hex_value(cps[i + 1]) * 16 + __hex_value(cps[i + 2]))
+            i = i + 3
+        }
+        out.append(__decode_run(bytes, ex))
+    }
+    return out.to_string()
+}
+
+// One run of percent-decoded bytes, as mdurl's repl_func_with_cache.
+fn __decode_run(bytes : array<int32>, ex : array<int32>) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var l : int32 = bytes.len()
+    var i : int32 = 0
+    while i < l {
+        var b1 : int32 = bytes[i]
+        if b1 < 128 {
+            if ex.contains(b1) {
+                out.append(__percent(b1))
+            } else {
+                out.append(__chr(b1))
+            }
+            i = i + 1
+            continue
+        }
+        if (b1 & 224) == 192 and i + 1 < l and (bytes[i + 1] & 192) == 128 {
+            var b2 : int32 = bytes[i + 1]
+            if b1 >= 194 {
+                out.append(__chr(((b1 & 31) << 6) | (b2 & 63)))
+            } else {
+                out.append(__chr(65_533) + __chr(65_533))
+            }
+            i = i + 2
+            continue
+        }
+        if (b1 & 240) == 224 and i + 2 < l and (bytes[i + 1] & 192) == 128 and (bytes[i + 2] & 192) == 128 {
+            var b2 : int32 = bytes[i + 1]
+            var b3 : int32 = bytes[i + 2]
+            var cp : int32 = ((b1 & 15) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+            if cp >= 2048 and not (cp >= 55_296 and cp <= 57_343) {
+                out.append(__chr(cp))
+            } else {
+                out.append(__chr(65_533) + __chr(65_533) + __chr(65_533))
+            }
+            i = i + 3
+            continue
+        }
+        if (b1 & 248) == 240 and i + 3 < l and (bytes[i + 1] & 192) == 128 and (bytes[i + 2] & 192) == 128
+                and (bytes[i + 3] & 192) == 128 {
+            var cp : int32 = ((b1 & 7) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63)
+            if cp >= 65_536 and cp <= 1_114_111 {
+                out.append(__chr(cp))
+            } else {
+                out.append(__chr(65_533) + __chr(65_533) + __chr(65_533) + __chr(65_533))
+            }
+            i = i + 4
+            continue
+        }
+        out.append(__chr(65_533))
+        i = i + 1
+    }
+    return out.to_string()
+}

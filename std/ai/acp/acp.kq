@@ -1,0 +1,1239 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The Agent Client Protocol (ACP, version 1): a client that drives an agent started as a child
+process (`agy acp`, an editor's agent), and a server that makes an `ai.Agent` an ACP agent,
+for the editors and hubs that speak it. Explicit import: `import ai.acp`.
+
+ACP links a **client** (an editor, a hub) to an **agent**: the client opens sessions
+(`session/new`, with the MCP servers the agent must use), sends prompts
+(`session/prompt`), receives the agent's work as it goes (`session/update`), answers its
+permission requests (`session/request_permission`) and stops a turn (`session/cancel`).
+JSON-RPC 2.0 over stdio, one message per line; logs go to standard error.
+
+- `Client` speaks to an agent: `Client.start(command)` starts it and opens the
+  conversation (`initialize`); `new_session`, `prompt` (the updates and the permission
+  requests go to a `ClientHandler`, which can also stop the turn), `cancel`, `close`.
+  The client offers no file system and no terminal (`fs` and `terminal` are `false`): the
+  agent keeps its own.
+- `Server` serves `ai.Agent`s: one agent per session, made by the factory given to
+  `agents`; a prompt is `Agent.start`, the agent's events are `session/update`s, a tool
+  call its loop does not allow becomes a `session/request_permission`, and `session/cancel`
+  is `Agent.cancel`. The MCP servers of a session are in its `SessionInfo`: the factory
+  connects them (with `mcp.Client`) and gives their tools to the agent's loop.
+
+**Experimental**: this module may change between versions of the toolchain.
+@since 1.0
+@example
+    var agent : ai.acp.Client = ai.acp.Client.start(process.Command.create("agy").arg("acp"))
+    var session : string = agent.new_session("/work/project", [])
+    var handler : Printer = Printer()               // extends ai.acp.ClientHandler
+    var stop : string = agent.prompt(session, "Summarize README.md", handler)
+    agent.close()
+#/
+module ai.acp
+
+import root
+import stdext
+import io
+import io.stream
+import io.lines
+import time
+import process
+import encoding.json
+import encoding.jsonrpc
+import convert
+import ai
+
+/# The protocol's version this module speaks. #/
+export const PROTOCOL_VERSION : int32 = 1
+
+/# How long `Client` waits for a message before it looks at `ClientHandler.should_stop` again, in milliseconds. #/
+export const POLL_MS : int64 = 200
+
+/#
+An error of the protocol: an error answer of the other side (`code` is its JSON-RPC code), or
+the other side gone (`code` 0).
+@since 1.0
+#/
+export class AcpException extends root.Exception {
+    private val error_code : int32
+
+    /#
+    @param code     The JSON-RPC error code, or 0.
+    @param message  What happened.
+    #/
+    fn init(code : int32, message : string) {
+        super.init()
+        self.error_code = code
+        self.message = message
+    }
+
+    /# The JSON-RPC error code. @returns The code, 0 when the other side is gone. #/
+    fn code() -> int32 {
+        return self.error_code
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Transports.
+// ---------------------------------------------------------------------------------------
+
+// The transports implement encoding.jsonrpc.Transport, the one interface mcp and ai.acp speak
+// through.
+
+/#
+An agent started as a child process: its standard input and output, piped; its standard
+error goes where this process's goes.
+@since 1.0
+#/
+export class ProcessTransport extends encoding.jsonrpc.TransportBase {
+    private var child : process.Child
+    private var out : io.stream.Reader
+    private var into : io.stream.Writer
+    private var lines : io.lines.LineSplitter
+    private var closed : bool
+
+    /#
+    Starts the agent.
+    @param command  The command (its standard input and output are set to pipes).
+    @throws process.ProcessException  When it cannot be started.
+    #/
+    fn init(var command : process.Command) {
+        super.init()
+        self.child = command.stdin(process.Stdio.PIPE).stdout(process.Stdio.PIPE).start()
+        self.out = self.child.stdout()
+        self.into = self.child.stdin()
+        self.lines = io.lines.LineSplitter()
+        self.closed = false
+    }
+
+    /# The agent's process id. @returns The pid. #/
+    fn pid() -> int32 {
+        return self.child.pid()
+    }
+
+    override fn read_message() var -> string {
+        while not self.lines.has_line() and not self.lines.at_end() {
+            val piece : string = self.out.read(65_536)
+            if piece.len() == 0 {
+                self.lines.finish()
+            } else {
+                self.lines.push(piece)
+            }
+        }
+        if self.lines.has_line() {
+            return self.lines.next_line()
+        }
+        return ""
+    }
+
+    override fn write_message(message : string) var {
+        if self.closed {
+            return
+        }
+        try {
+            _ = self.into.write(message + "\n")
+            self.into.flush()
+        } catch (e : root.Exception) {
+        }
+    }
+
+    override fn ready(timeout_ms : int64) var -> bool {
+        if self.lines.has_line() or self.lines.at_end() {
+            return true
+        }
+        val start : time.Instant = time.monotonic()
+        while true {
+            var left : int64 = timeout_ms - start.elapsed().as_nanos() / 1_000_000
+            if left < 0 {
+                left = 0
+            }
+            if not self.child.stdout_ready(time.Duration.from_millis(left)) {
+                return false
+            }
+            val piece : string = self.out.read(65_536)
+            if piece.len() == 0 {
+                self.lines.finish()
+                return true
+            }
+            self.lines.push(piece)
+            if self.lines.has_line() {
+                return true
+            }
+            if left == 0 {
+                return false
+            }
+        }
+        return false
+    }
+
+    /# Closes the agent's standard input, waits up to two seconds for it to end, then kills it. #/
+    override fn close() var {
+        if self.closed {
+            return
+        }
+        self.closed = true
+        try {
+            self.into.close()
+        } catch (e : root.Exception) {
+        }
+        if not self.child.wait_timeout(time.Duration.from_seconds(2)) {
+            self.child.kill()
+            _ = self.child.wait()
+        }
+    }
+}
+
+/#
+Messages in memory, for tests: the lines the other side "sends" are queued by `add`, and
+what is written is kept in `sent`. Reading an empty queue is the end of the conversation.
+@since 1.0
+#/
+export class MemoryTransport extends encoding.jsonrpc.TransportBase {
+    private var incoming : array<string>
+    private var outgoing : array<string>
+
+    /# An empty transport. #/
+    fn init() {
+        super.init()
+        self.incoming = []
+        self.outgoing = []
+    }
+
+    /# Queues a line from the other side. @param line The message. #/
+    fn add(line : string) var {
+        self.incoming.append(line)
+    }
+
+    /# What was written. @returns The lines, in order. #/
+    fn sent() -> array<string> {
+        return self.outgoing
+    }
+
+    override fn read_message() var -> string {
+        if self.incoming.len() == 0 {
+            return ""
+        }
+        val line : string = self.incoming[0]
+        self.incoming.remove(0)
+        return line
+    }
+
+    override fn write_message(message : string) var {
+        self.outgoing.append(message)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// What both sides share.
+// ---------------------------------------------------------------------------------------
+
+/#
+An MCP server an agent must use in a session (the stdio form of `mcpServers`): a command,
+its arguments, its environment.
+@since 1.0
+@example
+    var koloq-mcp : ai.acp.McpServer = ai.acp.McpServer("koloq", "koloq-mcp")
+    _ = nxmcp.arg("--read-only")
+#/
+export class McpServer {
+    /# The name the agent knows it by. #/
+    val name : string
+    /# The program. #/
+    val command : string
+    /# Its arguments. #/
+    var args : array<string>
+    /# Its environment: names. #/
+    var env_names : array<string>
+    /# Its environment: values, in the order of `env_names`. #/
+    var env_values : array<string>
+
+    /#
+    @param name     The server's name.
+    @param command  The program to run.
+    #/
+    fn init(name : string, command : string) {
+        self.name = name
+        self.command = command
+        self.args = []
+        self.env_names = []
+        self.env_values = []
+    }
+
+    /# Adds an argument. @param a The argument. @returns This server. #/
+    fn arg(a : string) var -> McpServer {
+        self.args.append(a)
+        return self
+    }
+
+    /#
+    Adds a variable of its environment.
+    @param name   The variable.
+    @param value  Its value.
+    @returns      This server.
+    #/
+    fn env(name : string, value : string) var -> McpServer {
+        self.env_names.append(name)
+        self.env_values.append(value)
+        return self
+    }
+
+    /# The server as ACP writes it. @returns `{name, command, args, env: [{name, value}]}`. #/
+    fn to_json() -> encoding.json.JsonValue {
+        var o : encoding.json.JsonValue = encoding.json.json_object()
+        o.set("name", encoding.json.json_string(self.name))
+        o.set("command", encoding.json.json_string(self.command))
+        var a : encoding.json.JsonValue = encoding.json.json_array()
+        for var x in self.args {
+            a.push(encoding.json.json_string(x))
+        }
+        o.set("args", a)
+        var e : encoding.json.JsonValue = encoding.json.json_array()
+        var i : int32 = 0
+        while i < self.env_names.len() {
+            var v : encoding.json.JsonValue = encoding.json.json_object()
+            v.set("name", encoding.json.json_string(self.env_names[i]))
+            v.set("value", encoding.json.json_string(self.env_values[i]))
+            e.push(v)
+            i = i + 1
+        }
+        o.set("env", e)
+        return o
+    }
+
+    /#
+    A server read from ACP's JSON.
+    @param o  `{name, command, args, env}`.
+    @returns  The server; one with no `command` (an HTTP server) has an empty command.
+    #/
+    static fn from_json(o : encoding.json.JsonValue) -> McpServer {
+        var s : McpServer = McpServer(__str(o, "name"), __str(o, "command"))
+        if o.has("args") {
+            var a : encoding.json.JsonValue = o["args"]
+            var i : int32 = 0
+            while i < a.len() {
+                s.args.append(a[i].as_string())
+                i = i + 1
+            }
+        }
+        if o.has("env") {
+            var e : encoding.json.JsonValue = o["env"]
+            var i : int32 = 0
+            while i < e.len() {
+                s.env_names.append(__str(e[i], "name"))
+                s.env_values.append(__str(e[i], "value"))
+                i = i + 1
+            }
+        }
+        return s
+    }
+}
+
+// A string member, "" when absent or not a string.
+fn __str(o : encoding.json.JsonValue, key : string) -> string {
+    if o.is_object() and o.has(key) and o[key].is_string() {
+        return o[key].as_string()
+    }
+    return ""
+}
+
+// The text of a list of content blocks (text blocks, and the text of embedded resources).
+fn __blocks_text(blocks : encoding.json.JsonValue) -> string {
+    var parts : array<string> = []
+    if not blocks.is_array() {
+        return ""
+    }
+    var i : int32 = 0
+    while i < blocks.len() {
+        var b : encoding.json.JsonValue = blocks[i]
+        val kind : string = __str(b, "type")
+        if kind == "text" {
+            parts.append(__str(b, "text"))
+        } else if kind == "resource" and b.has("resource") {
+            parts.append("[" + __str(b["resource"], "uri") + "]\n" + __str(b["resource"], "text"))
+        } else if kind == "resource_link" {
+            parts.append("[" + __str(b, "uri") + "]")
+        } else if kind == "content" and b.has("content") {
+            var inner : encoding.json.JsonValue = encoding.json.json_array()
+            inner.push(b["content"])
+            parts.append(__blocks_text(inner))
+        }
+        i = i + 1
+    }
+    return parts.join("\n")
+}
+
+// ---------------------------------------------------------------------------------------
+// The client.
+// ---------------------------------------------------------------------------------------
+
+/#
+One `session/update` of the agent. `kind` is its `sessionUpdate`: `agent_message_chunk`,
+`agent_thought_chunk`, `user_message_chunk`, `tool_call`, `tool_call_update`, `plan`,
+`available_commands_update`, `current_mode_update`... and `raw` the whole update.
+@since 1.0
+#/
+export class Update {
+    private val session : string
+    private val update : encoding.json.JsonValue
+
+    /#
+    @param session_id  The session.
+    @param update      The `update` object.
+    #/
+    fn init(session_id : string, update : encoding.json.JsonValue) {
+        self.session = session_id
+        self.update = update
+    }
+
+    /# The session. @returns Its id. #/
+    fn session_id() -> string { return self.session }
+
+    /# What it tells. @returns Its `sessionUpdate`. #/
+    fn kind() -> string { return __str(self.update, "sessionUpdate") }
+
+    /#
+    Its text: a chunk's text, a tool call's content as text, a plan's entries one per line.
+    @returns The text, or "".
+    #/
+    fn text() -> string {
+        val k : string = self.kind()
+        if self.update.has("content") {
+            var c : encoding.json.JsonValue = self.update["content"]
+            if c.is_array() {
+                return __blocks_text(c)
+            }
+            var one : encoding.json.JsonValue = encoding.json.json_array()
+            one.push(c)
+            return __blocks_text(one)
+        }
+        if k == "plan" and self.update.has("entries") {
+            var lines : array<string> = []
+            var e : encoding.json.JsonValue = self.update["entries"]
+            var i : int32 = 0
+            while i < e.len() {
+                lines.append("[" + __str(e[i], "status") + "] " + __str(e[i], "content"))
+                i = i + 1
+            }
+            return lines.join("\n")
+        }
+        return ""
+    }
+
+    /# A tool call's id. @returns `toolCallId`, or "". #/
+    fn tool_call_id() -> string { return __str(self.update, "toolCallId") }
+
+    /# A tool call's title. @returns `title`, or "". #/
+    fn title() -> string { return __str(self.update, "title") }
+
+    /# A tool call's status. @returns `status` (pending, in_progress, completed, failed), or "". #/
+    fn status() -> string { return __str(self.update, "status") }
+
+    /# A tool call's kind. @returns `kind` (read, edit, delete, move, search, execute, think, fetch, other), or "". #/
+    fn tool_kind() -> string { return __str(self.update, "kind") }
+
+    /# The whole update. @returns The JSON object. #/
+    fn raw() -> encoding.json.JsonValue { return self.update }
+}
+
+/#
+One choice of a permission request.
+@since 1.0
+#/
+export class PermissionOption {
+    /# The id to answer with. #/
+    val id : string
+    /# What the person reads. #/
+    val name : string
+    /# `allow_once`, `allow_always`, `reject_once` or `reject_always`. #/
+    val kind : string
+
+    /#
+    @param id    The option's id.
+    @param name  Its label.
+    @param kind  Its kind.
+    #/
+    fn init(id : string, name : string, kind : string) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+    }
+}
+
+/#
+A `session/request_permission` of the agent: a tool call it wants to make, and the options it
+offers.
+@since 1.0
+#/
+export class PermissionRequest {
+    private val session : string
+    private val request : encoding.json.JsonValue
+    private var choices : array<PermissionOption>
+
+    /#
+    @param session_id  The session.
+    @param params      The request's params.
+    #/
+    fn init(session_id : string, params : encoding.json.JsonValue) {
+        self.session = session_id
+        self.request = params
+        self.choices = []
+        if params.has("options") {
+            var o : encoding.json.JsonValue = params["options"]
+            var i : int32 = 0
+            while i < o.len() {
+                self.choices.append(PermissionOption(__str(o[i], "optionId"), __str(o[i], "name"), __str(o[i], "kind")))
+                i = i + 1
+            }
+        }
+    }
+
+    /# The session. @returns Its id. #/
+    fn session_id() -> string { return self.session }
+
+    /# The tool call. @returns Its `toolCall` object (`toolCallId`, `title`, `kind`, `rawInput`...). #/
+    fn tool_call() -> encoding.json.JsonValue {
+        return self.request.has("toolCall") ? self.request["toolCall"] : encoding.json.json_object()
+    }
+
+    /# The tool call's id. @returns Its id. #/
+    fn tool_call_id() -> string { return __str(self.tool_call(), "toolCallId") }
+
+    /# The tool call's title. @returns Its title. #/
+    fn title() -> string { return __str(self.tool_call(), "title") }
+
+    /# The options. @returns In the agent's order. #/
+    fn options() -> array<PermissionOption> { return self.choices }
+
+    /#
+    The first option of a kind.
+    @param kind  `allow_once`, `allow_always`, `reject_once`, `reject_always`.
+    @returns     Its id, or "".
+    #/
+    fn option_of(kind : string) -> string {
+        for var o in self.choices {
+            if o.kind == kind {
+                return o.id
+            }
+        }
+        return ""
+    }
+
+    /# The whole request. @returns Its params. #/
+    fn raw() -> encoding.json.JsonValue { return self.request }
+}
+
+/#
+What a client does with what the agent sends during a call: override the methods you need.
+@since 1.0
+#/
+export class ClientHandler {
+    /# Builds a handler that ignores the updates and refuses every permission. #/
+    fn init() {
+    }
+
+    /# A `session/update`. @param update The update. #/
+    virtual fn on_update(update : Update) var {
+    }
+
+    /#
+    A permission request: the answer is one of its options.
+    @param request  The request.
+    @returns        The chosen option's id; "" to answer `cancelled`.
+    #/
+    virtual fn on_permission(request : PermissionRequest) var -> string {
+        return ""
+    }
+
+    /#
+    Asked every `POLL_MS` during a prompt: `true` sends `session/cancel` once. Asked too when
+    `on_permission` answers `""`: the cancel then goes before that answer, so that the agent
+    stops instead of running the refusal.
+    @returns  Whether to stop the turn.
+    #/
+    virtual fn should_stop() var -> bool {
+        return false
+    }
+}
+
+/#
+A client of an ACP agent.
+@since 1.0
+#/
+export class Client implements root.Closeable {
+    private var transport : encoding.jsonrpc.Transport
+    private var next_id : int64
+    private var name : string
+    private var version : string
+    private var agent_version_number : int32
+    private var info_name : string
+    private var info_version : string
+    private var caps : encoding.json.JsonValue
+    private var auth : encoding.json.JsonValue
+    private var closed : bool
+
+    /#
+    A client on a transport; `initialize` opens the conversation.
+    @param transport       The transport.
+    @param client_name     The name sent in `clientInfo`.
+    @param client_version  The version sent in `clientInfo`.
+    #/
+    fn init(var transport : encoding.jsonrpc.Transport, client_name : string = "koloq-acp", client_version : string = "1.0") {
+        self.transport = transport
+        self.next_id = 0
+        self.name = client_name
+        self.version = client_version
+        self.agent_version_number = 0
+        self.info_name = ""
+        self.info_version = ""
+        self.caps = encoding.json.json_object()
+        self.auth = encoding.json.json_array()
+        self.closed = false
+    }
+
+    /#
+    Starts an agent and opens the conversation.
+    @param command         The agent's command (`agy acp`).
+    @param client_name     The name sent in `clientInfo`.
+    @param client_version  The version sent in `clientInfo`.
+    @returns               The client.
+    @throws AcpException   When the agent does not answer `initialize`.
+    #/
+    static fn start(var command : process.Command, client_name : string = "koloq-acp", client_version : string = "1.0") -> Client {
+        var t : encoding.jsonrpc.Transport = ProcessTransport(command)
+        var c : Client = Client(t, client_name, client_version)
+        c.initialize()
+        return c
+    }
+
+    /#
+    Opens the conversation: `initialize`, with no file system and no terminal offered.
+    @throws AcpException  When the agent answers with an error, or a version other than 1.
+    #/
+    fn initialize() var {
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("protocolVersion", encoding.json.json_int(cast<int64>(PROTOCOL_VERSION)))
+        var fs : encoding.json.JsonValue = encoding.json.json_object()
+        fs.set("readTextFile", encoding.json.json_bool(false))
+        fs.set("writeTextFile", encoding.json.json_bool(false))
+        var cc : encoding.json.JsonValue = encoding.json.json_object()
+        cc.set("fs", fs)
+        cc.set("terminal", encoding.json.json_bool(false))
+        p.set("clientCapabilities", cc)
+        var info : encoding.json.JsonValue = encoding.json.json_object()
+        info.set("name", encoding.json.json_string(self.name))
+        info.set("version", encoding.json.json_string(self.version))
+        p.set("clientInfo", info)
+        var h : ClientHandler = ClientHandler()
+        var r : encoding.json.JsonValue = self.__call("initialize", p, h, "")
+        self.agent_version_number = r.has("protocolVersion") ? cast<int32>(r["protocolVersion"].as_int()) : 0
+        if self.agent_version_number != PROTOCOL_VERSION {
+            throw AcpException(0, "the agent speaks version " + self.agent_version_number.to_string() + ", not " + PROTOCOL_VERSION.to_string())
+        }
+        if r.has("agentInfo") {
+            self.info_name = __str(r["agentInfo"], "name")
+            self.info_version = __str(r["agentInfo"], "version")
+        }
+        if r.has("agentCapabilities") {
+            self.caps = r["agentCapabilities"]
+        }
+        if r.has("authMethods") {
+            self.auth = r["authMethods"]
+        }
+    }
+
+    /# The version the agent answered. @returns The version. #/
+    fn protocol_version() -> int32 { return self.agent_version_number }
+
+    /# The agent's name. @returns Its `agentInfo.name`, or "". #/
+    fn agent_name() -> string { return self.info_name }
+
+    /# The agent's version. @returns Its `agentInfo.version`, or "". #/
+    fn agent_version() -> string { return self.info_version }
+
+    /# The agent's capabilities. @returns Its `agentCapabilities`. #/
+    fn capabilities() -> encoding.json.JsonValue { return self.caps }
+
+    /# Whether the agent resumes a session. @returns Its `loadSession`. #/
+    fn can_load_session() -> bool {
+        return self.caps.has("loadSession") and self.caps["loadSession"].is_bool() and self.caps["loadSession"].as_bool()
+    }
+
+    /# The agent's ways to log in. @returns The ids of its `authMethods`. #/
+    fn auth_methods() -> array<string> {
+        var out : array<string> = []
+        var i : int32 = 0
+        while i < self.auth.len() {
+            out.append(__str(self.auth[i], "id"))
+            i = i + 1
+        }
+        return out
+    }
+
+    /#
+    Logs in with one of the agent's methods.
+    @param method_id  The method's id.
+    @throws AcpException  When the agent refuses.
+    #/
+    fn authenticate(method_id : string) var {
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("methodId", encoding.json.json_string(method_id))
+        var h : ClientHandler = ClientHandler()
+        _ = self.__call("authenticate", p, h, "")
+    }
+
+    /#
+    Opens a session.
+    @param cwd      Its working directory (absolute).
+    @param servers  The MCP servers the agent must use.
+    @returns        The session's id.
+    @throws AcpException  When the agent refuses.
+    #/
+    fn new_session(cwd : string, servers : array<McpServer>) var -> string {
+        var h : ClientHandler = ClientHandler()
+        var r : encoding.json.JsonValue = self.__call("session/new", __session_params("", cwd, servers), h, "")
+        return __str(r, "sessionId")
+    }
+
+    /#
+    Resumes a session (when `can_load_session`): the agent replays it as updates.
+    @param session_id  The session.
+    @param cwd         Its working directory.
+    @param servers     The MCP servers.
+    @param handler     Gets the replayed updates.
+    @throws AcpException  When the agent refuses.
+    #/
+    fn load_session(session_id : string, cwd : string, servers : array<McpServer>, var handler : ClientHandler) var {
+        _ = self.__call("session/load", __session_params(session_id, cwd, servers), handler, "")
+    }
+
+    /#
+    Sets a session's mode (one of its `availableModes`).
+    @param session_id  The session.
+    @param mode_id     The mode.
+    @throws AcpException  When the agent refuses.
+    #/
+    fn set_mode(session_id : string, mode_id : string) var {
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("sessionId", encoding.json.json_string(session_id))
+        p.set("modeId", encoding.json.json_string(mode_id))
+        var h : ClientHandler = ClientHandler()
+        _ = self.__call("session/set_mode", p, h, "")
+    }
+
+    /#
+    Runs a turn with a text prompt.
+    @param session_id  The session.
+    @param text        The prompt.
+    @param handler     Gets the updates and the permission requests, and can stop the turn.
+    @returns           The stop reason: `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`.
+    @throws AcpException  When the agent fails, or ends.
+    #/
+    fn prompt(session_id : string, text : string, var handler : ClientHandler) var -> string {
+        var b : encoding.json.JsonValue = encoding.json.json_object()
+        b.set("type", encoding.json.json_string("text"))
+        b.set("text", encoding.json.json_string(text))
+        var blocks : encoding.json.JsonValue = encoding.json.json_array()
+        blocks.push(b)
+        return self.prompt_blocks(session_id, blocks, handler)
+    }
+
+    /#
+    Runs a turn with content blocks (text, resource links, embedded resources).
+    @param session_id  The session.
+    @param blocks      The prompt's blocks.
+    @param handler     Gets the updates and the permission requests, and can stop the turn.
+    @returns           The stop reason.
+    @throws AcpException  When the agent fails, or ends.
+    #/
+    fn prompt_blocks(session_id : string, blocks : encoding.json.JsonValue, var handler : ClientHandler) var -> string {
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("sessionId", encoding.json.json_string(session_id))
+        p.set("prompt", blocks)
+        var r : encoding.json.JsonValue = self.__call("session/prompt", p, handler, session_id)
+        return __str(r, "stopReason")
+    }
+
+    /#
+    Stops a session's turn (a notification: the turn's `prompt` returns `cancelled`).
+    @param session_id  The session.
+    #/
+    fn cancel(session_id : string) var {
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("sessionId", encoding.json.json_string(session_id))
+        self.transport.write_message(encoding.jsonrpc.stringify(encoding.jsonrpc.notification("session/cancel", p)))
+    }
+
+    /# Ends the conversation and the agent. Idempotent. #/
+    fn close() var {
+        if not self.closed {
+            self.closed = true
+            self.transport.close()
+        }
+    }
+
+    // A request, then the messages until its answer: the agent's updates and requests meanwhile.
+    private fn __call(method : string, params : encoding.json.JsonValue, var handler : ClientHandler, session_id : string) var -> encoding.json.JsonValue {
+        if self.closed {
+            throw AcpException(0, "the client is closed")
+        }
+        self.next_id = self.next_id + 1
+        val id : int64 = self.next_id
+        self.transport.write_message(encoding.jsonrpc.stringify(encoding.jsonrpc.request(encoding.json.json_int(id), method, params)))
+        var cancel_sent : bool = false
+        while true {
+            if session_id.len() > 0 and not cancel_sent and handler.should_stop() {
+                cancel_sent = true
+                self.cancel(session_id)
+            }
+            if not self.transport.ready(POLL_MS) {
+                continue
+            }
+            val line : string = self.transport.read_message()
+            if line.len() == 0 {
+                throw AcpException(0, "the agent ended during " + method)
+            }
+            var m : encoding.jsonrpc.Message = encoding.jsonrpc.notification("none")
+            try {
+                m = encoding.jsonrpc.parse(line)
+            } catch (e : root.Exception) {
+                continue
+            }
+            if m.is_response() or m.is_error() {
+                if m.id().is_number() and m.id().as_int() == id {
+                    if m.is_error() {
+                        throw AcpException(m.error_code(), m.error_message())
+                    }
+                    return m.result()
+                }
+            } else if m.is_notification() {
+                if m.method() == "session/update" {
+                    var p : encoding.json.JsonValue = m.params()
+                    var u : Update = Update(__str(p, "sessionId"), p.has("update") ? p["update"] : encoding.json.json_object())
+                    handler.on_update(u)
+                }
+            } else if m.is_request() {
+                if self.__answer(m, handler, cancel_sent, session_id) {
+                    cancel_sent = true
+                }
+            }
+        }
+        return encoding.json.json_null()
+    }
+
+    // A request of the agent: a permission is the handler's; nothing else is offered. True
+    // when the handler stopped the turn while it answered: session/cancel went first.
+    private fn __answer(m : encoding.jsonrpc.Message, var handler : ClientHandler, cancelled : bool, session_id : string) var -> bool {
+        if m.method() != "session/request_permission" {
+            self.transport.write_message(encoding.jsonrpc.stringify(encoding.jsonrpc.error(m.id(), encoding.jsonrpc.METHOD_NOT_FOUND, "the client does not offer " + m.method())))
+            return false
+        }
+        var p : encoding.json.JsonValue = m.params()
+        var option : string = ""
+        var stopped : bool = false
+        if not cancelled {
+            var req : PermissionRequest = PermissionRequest(__str(p, "sessionId"), p)
+            option = handler.on_permission(req)
+            if option.len() == 0 and session_id.len() > 0 and handler.should_stop() {
+                // the cancel before the answer: the agent stops rather than runs a refusal
+                self.cancel(session_id)
+                stopped = true
+            }
+        }
+        var outcome : encoding.json.JsonValue = encoding.json.json_object()
+        if option.len() > 0 {
+            outcome.set("outcome", encoding.json.json_string("selected"))
+            outcome.set("optionId", encoding.json.json_string(option))
+        } else {
+            outcome.set("outcome", encoding.json.json_string("cancelled"))
+        }
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        r.set("outcome", outcome)
+        self.transport.write_message(encoding.jsonrpc.stringify(encoding.jsonrpc.response(m.id(), r)))
+        return stopped
+    }
+}
+
+// The params of session/new (no id) and session/load.
+fn __session_params(session_id : string, cwd : string, servers : array<McpServer>) -> encoding.json.JsonValue {
+    var p : encoding.json.JsonValue = encoding.json.json_object()
+    if session_id.len() > 0 {
+        p.set("sessionId", encoding.json.json_string(session_id))
+    }
+    p.set("cwd", encoding.json.json_string(cwd))
+    var list : encoding.json.JsonValue = encoding.json.json_array()
+    for var s in servers {
+        list.push(s.to_json())
+    }
+    p.set("mcpServers", list)
+    return p
+}
+
+// ---------------------------------------------------------------------------------------
+// The server.
+// ---------------------------------------------------------------------------------------
+
+/#
+A session a client opened: what the factory of `Server.agents` gets.
+@since 1.0
+#/
+export class SessionInfo {
+    private val id : string
+    private val dir : string
+    private val servers : array<McpServer>
+
+    /#
+    @param session_id  The session's id.
+    @param cwd         Its working directory.
+    @param servers     The MCP servers the client gave.
+    #/
+    fn init(session_id : string, cwd : string, servers : array<McpServer>) {
+        self.id = session_id
+        self.dir = cwd
+        self.servers = servers
+    }
+
+    /# The session's id. @returns The id. #/
+    fn session_id() -> string { return self.id }
+
+    /# Its working directory. @returns The path. #/
+    fn cwd() -> string { return self.dir }
+
+    /# The MCP servers the agent must use. @returns The servers (stdio ones; HTTP ones have no command). #/
+    fn mcp_servers() -> array<McpServer> { return self.servers }
+}
+
+// Writes the server's messages: one actor, so that lines from the main loop and from the
+// sessions' observers never mix.
+actor class __AcpWriter extends root.Actor {
+    fn send(line : string) {
+        io.println(line)
+        io.flush()
+    }
+}
+
+// One session's observer: the agent's events as session/update, its permission requests,
+// and the answer to the prompt at the end of the turn.
+actor class __AcpSession extends ai.AgentObserver {
+    var session : string
+    var writer : __AcpWriter
+    var prompt_id : string
+
+    fn init(session : string, writer : __AcpWriter) var {
+        self.session = session
+        self.writer = writer
+        self.prompt_id = ""
+    }
+
+    fn expect(id : string) var {
+        self.prompt_id = id
+    }
+
+    override fn onAgentEvent(turn : int64, ev : struct ai.AgentEvent) var {
+        var u : encoding.json.JsonValue = encoding.json.json_object()
+        if ev.kind == ai.AgentEventKind.TEXT or ev.kind == ai.AgentEventKind.THINKING {
+            u.set("sessionUpdate", encoding.json.json_string(ev.kind == ai.AgentEventKind.TEXT ? "agent_message_chunk" : "agent_thought_chunk"))
+            u.set("content", __text_block(ev.text))
+        } else if ev.kind == ai.AgentEventKind.TOOL_CALL {
+            u.set("sessionUpdate", encoding.json.json_string("tool_call"))
+            u.set("toolCallId", encoding.json.json_string(ev.tool_id))
+            u.set("title", encoding.json.json_string(ev.tool_name))
+            u.set("kind", encoding.json.json_string("other"))
+            u.set("status", encoding.json.json_string("pending"))
+            u.set("rawInput", __parsed(ev.detail))
+        } else if ev.kind == ai.AgentEventKind.TOOL_RESULT {
+            u.set("sessionUpdate", encoding.json.json_string("tool_call_update"))
+            u.set("toolCallId", encoding.json.json_string(ev.tool_id))
+            u.set("status", encoding.json.json_string(ev.detail == "error" ? "failed" : "completed"))
+            var c : encoding.json.JsonValue = encoding.json.json_object()
+            c.set("type", encoding.json.json_string("content"))
+            c.set("content", __text_block(ev.text))
+            var list : encoding.json.JsonValue = encoding.json.json_array()
+            list.push(c)
+            u.set("content", list)
+        } else {
+            return
+        }
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("sessionId", encoding.json.json_string(self.session))
+        p.set("update", u)
+        self.writer.send(encoding.jsonrpc.stringify(encoding.jsonrpc.notification("session/update", p)))
+    }
+
+    override fn onPermission(turn : int64, call_id : string, tool : string, args : string) var {
+        var call : encoding.json.JsonValue = encoding.json.json_object()
+        call.set("toolCallId", encoding.json.json_string(call_id))
+        call.set("title", encoding.json.json_string(tool))
+        call.set("kind", encoding.json.json_string("other"))
+        call.set("status", encoding.json.json_string("pending"))
+        call.set("rawInput", __parsed(args))
+        var options : encoding.json.JsonValue = encoding.json.json_array()
+        options.push(__option("allow_once", "Allow", "allow_once"))
+        options.push(__option("allow_always", "Always allow " + tool, "allow_always"))
+        options.push(__option("reject_once", "Reject", "reject_once"))
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("sessionId", encoding.json.json_string(self.session))
+        p.set("toolCall", call)
+        p.set("options", options)
+        // the id carries what the answer must reach: the turn and the call
+        var id : encoding.json.JsonValue = encoding.json.json_string("permission/" + self.session + "/" + turn.to_string() + "/" + call_id)
+        self.writer.send(encoding.jsonrpc.stringify(encoding.jsonrpc.request(id, "session/request_permission", p)))
+    }
+
+    override fn onTurnDone(turn : int64, result : struct ai.TurnResult) var {
+        if self.prompt_id.len() == 0 {
+            return
+        }
+        var id : encoding.json.JsonValue = encoding.json.parse(self.prompt_id)
+        self.prompt_id = ""
+        if result.status == ai.TurnStatus.FAILED {
+            self.writer.send(encoding.jsonrpc.stringify(encoding.jsonrpc.error(id, encoding.jsonrpc.INTERNAL_ERROR, result.error)))
+            return
+        }
+        var stop : string = "end_turn"
+        if result.status == ai.TurnStatus.CANCELLED {
+            stop = "cancelled"
+        } else if result.status == ai.TurnStatus.BUDGET {
+            stop = "max_tokens"
+        } else if result.status == ai.TurnStatus.MAX_STEPS {
+            stop = "max_turn_requests"
+        }
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        r.set("stopReason", encoding.json.json_string(stop))
+        self.writer.send(encoding.jsonrpc.stringify(encoding.jsonrpc.response(id, r)))
+    }
+}
+
+fn __text_block(text : string) -> encoding.json.JsonValue {
+    var b : encoding.json.JsonValue = encoding.json.json_object()
+    b.set("type", encoding.json.json_string("text"))
+    b.set("text", encoding.json.json_string(text))
+    return b
+}
+
+fn __option(id : string, name : string, kind : string) -> encoding.json.JsonValue {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set("optionId", encoding.json.json_string(id))
+    o.set("name", encoding.json.json_string(name))
+    o.set("kind", encoding.json.json_string(kind))
+    return o
+}
+
+fn __parsed(text : string) -> encoding.json.JsonValue {
+    try {
+        return encoding.json.parse(text)
+    } catch (e : root.Exception) {
+        return encoding.json.json_string(text)
+    }
+    return encoding.json.json_null()
+}
+
+// The next line of standard input that is not empty, or "" at the end of the input.
+// `io.read_line()` gives "" for an empty line as at the end; there, a read of
+// `io.stdin()`, which gives "" only at the end, tells them apart.
+fn __stdin_message() -> string {
+    var stdin : io.stream.Reader = io.stdin()
+    while true {
+        val line : string = io.read_line()
+        if line.len() > 0 {
+            return line
+        }
+        var piece : string = stdin.read(65_536)
+        while piece == "\n" or piece == "\r\n" {
+            piece = stdin.read(65_536)
+        }
+        if piece.len() == 0 {
+            return ""
+        }
+        if piece.ends_with("\n") {
+            var end : int32 = piece.len() - 1
+            if end > 0 and piece[end - 1] == '\r' {
+                end = end - 1
+            }
+            return piece.substring(0, end)
+        }
+        return piece + io.read_line()
+    }
+    return ""
+}
+
+/#
+An ACP agent made of `ai.Agent`s, on standard input and output: one agent per session, made
+by the factory given to `agents`.
+@since 1.0
+@example
+    var server : ai.acp.Server = ai.acp.Server("support", "0.1.0")
+    server.agents(| s : ai.acp.SessionInfo | -> ai.Agent { make_agent(s) })
+    server.serve()                    // until standard input ends
+#/
+export class Server {
+    private val name : string
+    private val version : string
+    private var factory : array<fn(SessionInfo) -> ai.Agent>
+    private var sessions : map<string, ai.Agent>
+    private var observers : map<string, __AcpSession>
+    private var count : int32
+
+    /#
+    @param name     The agent's name (`agentInfo`).
+    @param version  Its version.
+    #/
+    fn init(name : string, version : string) {
+        self.name = name
+        self.version = version
+        self.factory = []
+        self.sessions = {}
+        self.observers = {}
+        self.count = 0
+    }
+
+    /#
+    How an agent is made for a new session.
+    @param make  The factory: it spawns the session's agent (and connects its MCP servers).
+    #/
+    fn agents(make : fn(SessionInfo) -> ai.Agent) var {
+        self.factory = [make]
+    }
+
+    /# Serves on standard input and output until the input ends; an empty line is skipped. #/
+    fn serve() var {
+        var writer : __AcpWriter = spawn<__AcpWriter>()
+        while true {
+            var line : string = ""
+            try {
+                line = __stdin_message()
+            } catch (e : root.Exception) {
+                return
+            }
+            if line.len() == 0 {
+                return
+            }
+            self.__handle(line, writer)
+        }
+    }
+
+    private fn __handle(line : string, writer : __AcpWriter) var {
+        var m : encoding.jsonrpc.Message = encoding.jsonrpc.notification("none")
+        try {
+            m = encoding.jsonrpc.parse(line)
+        } catch (e : root.Exception) {
+            writer.send(encoding.jsonrpc.stringify(encoding.jsonrpc.error(encoding.json.json_null(), encoding.jsonrpc.PARSE_ERROR, "not a JSON-RPC message")))
+            return
+        }
+        if m.is_response() or m.is_error() {
+            self.__permission_answer(m)
+            return
+        }
+        var p : encoding.json.JsonValue = m.params()
+        val method : string = m.method()
+        if m.is_notification() {
+            if method == "session/cancel" and self.sessions.contains(__str(p, "sessionId")) {
+                self.sessions[__str(p, "sessionId")].cancel()
+            }
+            return
+        }
+        try {
+            if method == "initialize" {
+                writer.send(encoding.jsonrpc.stringify(encoding.jsonrpc.response(m.id(), self.__initialize())))
+            } else if method == "authenticate" or method == "session/set_mode" {
+                writer.send(encoding.jsonrpc.stringify(encoding.jsonrpc.response(m.id(), encoding.json.json_object())))
+            } else if method == "session/new" {
+                writer.send(encoding.jsonrpc.stringify(encoding.jsonrpc.response(m.id(), self.__new_session(p, writer))))
+            } else if method == "session/prompt" {
+                self.__prompt(m.id(), p)
+            } else {
+                writer.send(encoding.jsonrpc.stringify(encoding.jsonrpc.error(m.id(), encoding.jsonrpc.METHOD_NOT_FOUND, "unknown method " + method)))
+            }
+        } catch (e : root.Exception) {
+            writer.send(encoding.jsonrpc.stringify(encoding.jsonrpc.error(m.id(), encoding.jsonrpc.INVALID_PARAMS, e.message)))
+        }
+    }
+
+    private fn __initialize() -> encoding.json.JsonValue {
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        r.set("protocolVersion", encoding.json.json_int(cast<int64>(PROTOCOL_VERSION)))
+        var prompt_caps : encoding.json.JsonValue = encoding.json.json_object()
+        prompt_caps.set("image", encoding.json.json_bool(false))
+        prompt_caps.set("audio", encoding.json.json_bool(false))
+        prompt_caps.set("embeddedContext", encoding.json.json_bool(true))
+        var mcp_caps : encoding.json.JsonValue = encoding.json.json_object()
+        mcp_caps.set("http", encoding.json.json_bool(false))
+        mcp_caps.set("sse", encoding.json.json_bool(false))
+        var caps : encoding.json.JsonValue = encoding.json.json_object()
+        caps.set("loadSession", encoding.json.json_bool(false))
+        caps.set("promptCapabilities", prompt_caps)
+        caps.set("mcpCapabilities", mcp_caps)
+        r.set("agentCapabilities", caps)
+        var info : encoding.json.JsonValue = encoding.json.json_object()
+        info.set("name", encoding.json.json_string(self.name))
+        info.set("version", encoding.json.json_string(self.version))
+        r.set("agentInfo", info)
+        r.set("authMethods", encoding.json.json_array())
+        return r
+    }
+
+    private fn __new_session(p : encoding.json.JsonValue, writer : __AcpWriter) var -> encoding.json.JsonValue {
+        if self.factory.len() == 0 {
+            throw AcpException(encoding.jsonrpc.INTERNAL_ERROR, "the server has no agent factory")
+        }
+        self.count = self.count + 1
+        val id : string = "session-" + self.count.to_string()
+        var servers : array<McpServer> = []
+        if p.has("mcpServers") {
+            var list : encoding.json.JsonValue = p["mcpServers"]
+            var i : int32 = 0
+            while i < list.len() {
+                servers.append(McpServer.from_json(list[i]))
+                i = i + 1
+            }
+        }
+        var info : SessionInfo = SessionInfo(id, __str(p, "cwd"), servers)
+        var make : fn(SessionInfo) -> ai.Agent = self.factory[0]
+        var agent : ai.Agent = make(info)
+        self.sessions[id] = agent
+        self.observers[id] = spawn<__AcpSession>(id, writer)
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        r.set("sessionId", encoding.json.json_string(id))
+        return r
+    }
+
+    private fn __prompt(id : encoding.json.JsonValue, p : encoding.json.JsonValue) var {
+        val session : string = __str(p, "sessionId")
+        if not self.sessions.contains(session) {
+            throw AcpException(encoding.jsonrpc.INVALID_PARAMS, "no session " + session)
+        }
+        val text : string = __blocks_text(p.has("prompt") ? p["prompt"] : encoding.json.json_array())
+        var obs : __AcpSession = self.observers[session]
+        await obs.expect(encoding.json.stringify(id))
+        var agent : ai.Agent = self.sessions[session]
+        _ = await agent.start(text, obs)
+    }
+
+    // The client's answer to a permission request: its id names the session, the turn and the call.
+    private fn __permission_answer(m : encoding.jsonrpc.Message) var {
+        if not m.id().is_string() or not m.id().as_string().starts_with("permission/") {
+            return
+        }
+        val id : string = m.id().as_string()
+        var parts : array<string> = id.split("/")
+        if parts.len() < 4 or not self.sessions.contains(parts[1]) {
+            return
+        }
+        var turn : int64 = 0
+        try {
+            turn = parts[2].parse_int64()
+        } catch (e : root.Exception) {
+            return
+        }
+        val call_id : string = id.substring(("permission/" + parts[1] + "/" + parts[2] + "/").len(), id.len())
+        var option : string = ""
+        if m.is_response() and m.result().has("outcome") {
+            var o : encoding.json.JsonValue = m.result()["outcome"]
+            if __str(o, "outcome") == "selected" {
+                option = __str(o, "optionId")
+            }
+        }
+        self.sessions[parts[1]].approve(turn, call_id, option.starts_with("allow"), option == "allow_always")
+    }
+}

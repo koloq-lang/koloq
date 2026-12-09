@@ -1,0 +1,166 @@
+/*
+A mock UDP DNS server for dns.kq (cases.toml: [case.server]; was tests.py's Python
+thread): it answers each query with canned RFC 1035 records -- A, MX (out of order, for
+the module's sort), TXT, CNAME, SRV for example.com and its names, NXDOMAIN for a name
+under `nx.`, no answer otherwise. Listens on 127.0.0.1:KOLOQ_DNS_TEST_PORT, until the
+run stops it.
+*/
+
+program dns_server
+
+import io
+import env
+import net
+import net.addr
+
+const A : int32 = 1
+const CNAME : int32 = 5
+const MX : int32 = 15
+const TXT : int32 = 16
+const SRV : int32 = 33
+
+fn add16(var out : array<uint8, 0>, v : int32) {
+    out.append(cast<uint8>((v >> 8) & 255))
+    out.append(cast<uint8>(v & 255))
+}
+
+fn add_all(var out : array<uint8, 0>, more : array<uint8, 0>) {
+    for var b in more {
+        out.append(b)
+    }
+}
+
+fn add_text(var out : array<uint8, 0>, s : string) {
+    add_all(out, s.bytes())
+}
+
+/# A name as labels, ended by the root. #/
+fn name(s : string) -> array<uint8, 0> {
+    var out : array<uint8, 0> = []
+    for var label in s.split(".") {
+        if label.len() > 0 {
+            out.append(cast<uint8>(label.len()))
+            add_text(out, label)
+        }
+    }
+    out.append(cast<uint8>(0))
+    return out
+}
+
+/# A record for the question's name (a pointer to offset 12), class IN, TTL 300. #/
+fn rr(rtype : int32, rdata : array<uint8, 0>) -> array<uint8, 0> {
+    var out : array<uint8, 0> = [cast<uint8>(0xC0), cast<uint8>(0x0C)]
+    add16(out, rtype)
+    add16(out, 1)
+    add16(out, 0)
+    add16(out, 300)
+    add16(out, rdata.len())
+    add_all(out, rdata)
+    return out
+}
+
+fn ipv4(a : int32, b : int32, c : int32, d : int32) -> array<uint8, 0> {
+    return [cast<uint8>(a), cast<uint8>(b), cast<uint8>(c), cast<uint8>(d)]
+}
+
+fn mx(pref : int32, host : string) -> array<uint8, 0> {
+    var out : array<uint8, 0> = []
+    add16(out, pref)
+    add_all(out, name(host))
+    return out
+}
+
+/# The response code for `qname`: 3 (NXDOMAIN) for a name under `nx.`, else 0. #/
+fn rcode_of(qname : string) -> int32 {
+    if qname.starts_with("nx.") {
+        return 3
+    }
+    return 0
+}
+
+/# The canned answers of (qname, qtype). #/
+fn answers(qname : string, qtype : int32) -> array<array<uint8, 0>, 0> {
+    var out : array<array<uint8, 0>, 0> = []
+    if rcode_of(qname) != 0 {
+        return out
+    }
+    if qtype == A and qname == "example.com" {
+        out.append(rr(A, ipv4(93, 184, 216, 34)))
+        out.append(rr(A, ipv4(93, 184, 216, 35)))
+    } else if qtype == MX and qname == "example.com" {
+        out.append(rr(MX, mx(20, "mx2.example.com")))
+        out.append(rr(MX, mx(10, "mx1.example.com")))
+    } else if qtype == TXT and qname == "example.com" {
+        var txt : string = "v=spf1 include:_spf.example.com ~all"
+        var data : array<uint8, 0> = [cast<uint8>(txt.len())]
+        add_text(data, txt)
+        out.append(rr(TXT, data))
+    } else if qtype == CNAME and qname == "www.example.com" {
+        out.append(rr(CNAME, name("example.com")))
+    } else if qtype == SRV and qname == "_imap._tcp.example.com" {
+        var data : array<uint8, 0> = []
+        add16(data, 5)
+        add16(data, 60)
+        add16(data, 993)
+        add_all(data, name("imap.example.com"))
+        out.append(rr(SRV, data))
+    }
+    return out
+}
+
+/# The response to `query`, or an empty array for a packet too short to answer. #/
+fn respond(query : array<uint8, 0>) -> array<uint8, 0> {
+    var pos : int32 = 12
+    var labels : array<string, 0> = []
+    while pos < query.len() and cast<int32>(query[pos]) != 0 {
+        var n : int32 = cast<int32>(query[pos])
+        var label : array<uint8, 0> = []
+        var i : int32 = pos + 1
+        while i < pos + 1 + n and i < query.len() {
+            label.append(query[i])
+            i = i + 1
+        }
+        labels.append(label.from_utf8())
+        pos = pos + 1 + n
+    }
+    var after : int32 = pos + 1
+    if after + 4 > query.len() {
+        return []
+    }
+    var qtype : int32 = (cast<int32>(query[after]) << 8) | cast<int32>(query[after + 1])
+    var qname : string = labels.join(".")
+    var rcode : int32 = rcode_of(qname)
+    var records : array<array<uint8, 0>, 0> = answers(qname, qtype)
+    var out : array<uint8, 0> = [query[0], query[1]]
+    add16(out, 0x8180 | rcode)      // QR | RD | RA | rcode
+    add16(out, 1)
+    add16(out, records.len())
+    add16(out, 0)
+    add16(out, 0)
+    var i : int32 = 12
+    while i < after + 4 {
+        out.append(query[i])
+        i = i + 1
+    }
+    for var r in records {
+        add_all(out, r)
+    }
+    return out
+}
+
+fn main() {
+    var at : struct net.addr.SocketAddr = {
+        ip: { text: "127.0.0.1", version: enum net.addr.IpVersion.V4 },
+        port: cast<uint16>(env.require_int("KOLOQ_DNS_TEST_PORT"))
+    }
+    var sock : net.UdpSocket = net.UdpSocket.bind(at)
+    // Bound to the port koloq-check gives (0: the system picks it), then announced.
+    io.println("listening port={sock.local_port()}")
+    while true {
+        var d : struct net.addr.Datagram = sock.recv_from(4096)
+        var reply : array<uint8, 0> = respond(d.data)
+        if reply.len() > 0 {
+            _ = sock.send_to(reply, d.source)
+        }
+    }
+}

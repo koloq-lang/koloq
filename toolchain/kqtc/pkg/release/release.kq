@@ -1,0 +1,342 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+`koloq release`: a version cut in git, consistently -- the
+version line of `[package]` bumped, the lock rewritten, committed and tagged with an
+annotated tag (`v1.2.0`, `<subdir>/v1.2.0` in a sub-directory), after checking the tree
+is clean, the version not lower, the tag free. If a step fails before the commit, the
+files are restored byte for byte. Nothing is pushed unless asked.
+@since 1.0
+#/
+module kqtc.pkg.release
+
+import root
+import kqtc.names
+import stdext
+import fs
+import io.file
+import semver
+import kqtc.pkg.errors
+import kqtc.pkg.pyrepr
+import kqtc.pkg.source
+import kqtc.pkg.util
+
+/# What a release does. @since 1.0 #/
+export class ReleasePlan {
+    /# The package. #/
+    var name : string
+    /# Its current version. #/
+    var current : semver.Version
+    /# The version released. #/
+    var new_version : semver.Version
+    /# The tag. #/
+    var tag : string
+    /# The repository's root. #/
+    var repo_root : string
+    /# The package's directory. #/
+    var package_dir : string
+    /# The package's directory in the repository, "" at its root. #/
+    var subdir : string
+    /# What the release commit changes (absolute paths). #/
+    var files : array<string>
+
+    /# A plan; `plan_release` fills it. #/
+    fn init() var {
+        self.name = ""
+        self.current = semver.Version.create(0, 0, 0)
+        self.new_version = self.current
+        self.tag = ""
+        self.repo_root = ""
+        self.package_dir = ""
+        self.subdir = ""
+        self.files = []
+    }
+}
+
+/#
+`patch`, `minor`, `major` from `current` (a pre-release becomes the version it prepares
+when the bump aims at it), or an explicit version.
+@param current  The current version.
+@param bump     The bump, or a version.
+@returns        The new version.
+@throws ReleaseException  If `bump` is neither.
+#/
+export fn next_version(current : semver.Version, bump : string) -> semver.Version {
+    if bump == "major" {
+        return current.bump_major()
+    }
+    if bump == "minor" {
+        return current.bump_minor()
+    }
+    if bump == "patch" {
+        return current.bump_patch()
+    }
+    var v : semver.Version = current
+    var bad : bool = false
+    try {
+        v = semver.parse(bump)
+    } catch (e : semver.SemVerException) {
+        bad = true
+    }
+    if bad {
+        kqtc.pkg.errors.release_error("release: {kqtc.pkg.pyrepr.repr(bump)} is neither patch, minor, major nor a version", "")
+    }
+    return v
+}
+
+/#
+Checks the project can be released and says how.
+@param name          The package.
+@param current       Its version.
+@param bump          The bump, or a version.
+@param package_dir   Its directory.
+@param lock_path     The project's lock, "" for none.
+@returns             The plan.
+@throws ReleaseException  If the version is lower, the directory not in git, the tree
+                          dirty or the tag taken.
+#/
+export fn plan_release(name : string, current : semver.Version, bump : string, package_dir : string, lock_path : string) -> ReleasePlan {
+    var plan : ReleasePlan = ReleasePlan()
+    plan.name = name
+    plan.current = current
+    plan.new_version = next_version(current, bump)
+    if plan.new_version.compare(current) == root.Ordering.LESS {
+        kqtc.pkg.errors.release_error("release: {plan.new_version.to_string()} is lower than the current version {current.to_string()}", "")
+    }
+    var top : kqtc.pkg.source.GitResult = kqtc.pkg.source.run_git(["-C", package_dir, "rev-parse", "--show-toplevel"], kqtc.pkg.source.LOCAL_TIMEOUT, false)
+    if top.code() != 0 {
+        kqtc.pkg.errors.release_error("release: {package_dir} is not in a git repository — a version is a git tag", "")
+    }
+    // `/` throughout: fs.real_path writes `\` under Windows.
+    plan.repo_root = kqtc.pkg.util.slashes(fs.real_path(top.stdout().trim()))
+    var dirty : string = kqtc.pkg.source.run_git(["-C", plan.repo_root, "status", "--porcelain"], kqtc.pkg.source.LOCAL_TIMEOUT, true).stdout().trim()
+    if dirty.len() > 0 {
+        kqtc.pkg.errors.release_error("release: the working tree has uncommitted changes — commit or stash them first, so the tag names exactly what was tested:\n" + dirty, "")
+    }
+    var rel : string = kqtc.pkg.util.relpath(kqtc.pkg.util.slashes(fs.real_path(package_dir)), plan.repo_root)
+    if rel != "." {
+        plan.subdir = rel
+    }
+    plan.tag = kqtc.pkg.source.release_tag(plan.new_version, plan.subdir, plan.subdir.len() > 0)
+    var exists : kqtc.pkg.source.GitResult = kqtc.pkg.source.run_git(["-C", plan.repo_root, "rev-parse", "--verify", "--quiet", "refs/tags/" + plan.tag], kqtc.pkg.source.LOCAL_TIMEOUT, false)
+    if exists.code() == 0 {
+        kqtc.pkg.errors.release_error("release: tag {plan.tag} already exists", "")
+    }
+    plan.package_dir = package_dir
+    plan.files = [kqtc.pkg.util.join(package_dir, kqtc.names.manifest())]
+    if lock_path.len() > 0 and kqtc.pkg.util.slashes(fs.real_path(lock_path)).starts_with(plan.repo_root + "/") {
+        plan.files.append(lock_path)
+    }
+    return plan
+}
+
+/#
+The manifest with only the `version` line of `[package]` rewritten.
+@param text  The manifest.
+@param new_version  The version.
+@returns     The text.
+@throws ReleaseException  If `[package]` has no `version = "..."` line.
+#/
+export fn set_manifest_version(text : string, new_version : semver.Version) -> string {
+    // Lines with their ends, as `splitlines(keepends=True)`.
+    var lines : array<string> = []
+    var start : int32 = 0
+    var i : int32 = 0
+    while i < text.len() {
+        if text[i] == '\n' {
+            lines.append(text.substring(start, i + 1))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < text.len() {
+        lines.append(text.substring(start, text.len()))
+    }
+    var in_package : bool = false
+    var k : int32 = 0
+    while k < lines.len() {
+        var stripped : string = lines[k].trim()
+        if stripped.starts_with("[") {
+            in_package = stripped == "[package]"
+        } else if in_package {
+            var replaced : string = _replace_version(lines[k], new_version.to_string())
+            if replaced.len() > 0 {
+                lines[k] = replaced
+                return lines.join("")
+            }
+        }
+        k = k + 1
+    }
+    kqtc.pkg.errors.release_error("release: no `version = \"...\"` line in the [package] table of koloq.toml", "")
+    return text
+}
+
+/# `^(\s*version\s*=\s*)(["'])[^"']*\2(.*)$` with the version replaced, "" if no match. #/
+fn _replace_version(line : string, v : string) -> string {
+    var p : int32 = 0
+    while p < line.len() and (line[p] == ' ' or line[p] == '\t') {
+        p = p + 1
+    }
+    if not line.substring(p, line.len()).starts_with("version") {
+        return ""
+    }
+    p = p + 7
+    while p < line.len() and (line[p] == ' ' or line[p] == '\t') {
+        p = p + 1
+    }
+    if p >= line.len() or line[p] != '=' {
+        return ""
+    }
+    p = p + 1
+    while p < line.len() and (line[p] == ' ' or line[p] == '\t') {
+        p = p + 1
+    }
+    if p >= line.len() or (line[p] != '"' and line[p] != '\'') {
+        return ""
+    }
+    var q : char = line[p]
+    var e : int32 = p + 1
+    while e < line.len() and line[e] != '"' and line[e] != '\'' {
+        e = e + 1
+    }
+    if e >= line.len() or line[e] != q {
+        return ""
+    }
+    return line.substring(0, p + 1) + v + line.substring(e, line.len())
+}
+
+/# The files of a release as they were, to put back if a step fails before the commit. @since 1.0 #/
+export class Snapshot {
+    private var _texts : array<string>
+    private var _existed : array<bool>
+
+    /# A snapshot. @param texts The contents. @param existed Which files existed. #/
+    fn init(texts : array<string>, existed : array<bool>) var {
+        self._texts = texts
+        self._existed = existed
+    }
+
+    /# The content of file `i`. @param i Its index. @returns It. #/
+    fn text(i : int32) -> string { return self._texts[i] }
+    /# File `i` existed. @param i Its index. @returns The flag. #/
+    fn existed(i : int32) -> bool { return self._existed[i] }
+}
+
+/# The release's files as they are. @param plan The plan. @returns The snapshot. #/
+export fn snapshot(plan : ReleasePlan) -> Snapshot {
+    var texts : array<string> = []
+    var existed : array<bool> = []
+    for var f in plan.files {
+        existed.append(fs.is_file(f))
+        if fs.is_file(f) {
+            texts.append(io.file.read_bytes(f).from_utf8())
+        } else {
+            texts.append("")
+        }
+    }
+    return Snapshot(texts, existed)
+}
+
+/# Puts the release's files back and unstages them. @param plan The plan. @param snap The snapshot. #/
+export fn restore(plan : ReleasePlan, snap : Snapshot) {
+    var i : int32 = 0
+    while i < plan.files.len() {
+        if snap.existed(i) {
+            io.file.write_file(plan.files[i], snap.text(i))
+        } else if fs.exists(plan.files[i]) {
+            fs.remove(plan.files[i])
+        }
+        i = i + 1
+    }
+    var reset : array<string> = ["-C", plan.repo_root, "reset", "--quiet", "--"]
+    for var f in plan.files {
+        reset.append(kqtc.pkg.util.relpath(f, plan.repo_root))
+    }
+    _ = kqtc.pkg.source.run_git(reset, kqtc.pkg.source.LOCAL_TIMEOUT, false)
+}
+
+/#
+Commits the files the caller wrote (when they changed) and tags; restores them if the
+commit fails.
+@param plan  The plan.
+@param snap  The files as they were before.
+@param push  Push the commit and the tag.
+@throws SourceException  If git fails.
+#/
+export fn commit_and_tag(plan : ReleasePlan, snap : Snapshot, push : bool) {
+    commit(plan, snap)
+    tag(plan, push)
+}
+
+/#
+Commits the files the caller wrote, when they changed; restores them if the commit fails,
+whatever the failure.
+@param plan  The plan.
+@param snap  The files as they were before.
+@throws SourceException  If git fails.
+#/
+export fn commit(plan : ReleasePlan, snap : Snapshot) {
+    var failure : string = ""
+    try {
+        var add : array<string> = ["-C", plan.repo_root, "add", "--"]
+        for var f in plan.files {
+            if fs.is_file(f) {
+                add.append(kqtc.pkg.util.relpath(f, plan.repo_root))
+            }
+        }
+        _ = kqtc.pkg.source.run_git(add, kqtc.pkg.source.LOCAL_TIMEOUT, true)
+        var staged : kqtc.pkg.source.GitResult = kqtc.pkg.source.run_git(["-C", plan.repo_root, "diff", "--cached", "--quiet"], kqtc.pkg.source.LOCAL_TIMEOUT, false)
+        if staged.code() != 0 {
+            _ = kqtc.pkg.source.run_git(["-C", plan.repo_root, "commit", "--quiet", "-m", "release " + plan.name + " " + plan.new_version.to_string()], kqtc.pkg.source.LOCAL_TIMEOUT, true)
+        }
+    } catch (e : kqtc.pkg.errors.SourceException) {
+        failure = e.detail()
+    } catch (e : Exception) {
+        failure = e.what()
+    }
+    if failure.len() > 0 {
+        restore(plan, snap)
+        kqtc.pkg.errors.source_error(failure, "")
+    }
+}
+
+/#
+Tags the release (`HEAD`), and pushes the commit and the tag when asked.
+@param plan  The plan.
+@param push  Push the commit and the tag.
+@throws SourceException  If git fails.
+#/
+export fn tag(plan : ReleasePlan, push : bool) {
+    _ = kqtc.pkg.source.run_git(["-C", plan.repo_root, "tag", "-a", plan.tag, "-m", plan.name + " " + plan.new_version.to_string()], kqtc.pkg.source.LOCAL_TIMEOUT, true)
+    if push {
+        _ = kqtc.pkg.source.run_git(["-C", plan.repo_root, "push", "--quiet", "origin", "HEAD", "refs/tags/" + plan.tag], kqtc.pkg.source.NETWORK_TIMEOUT, true)
+    }
+}
+
+/# The `origin` remote's URL. @param repo_root The repository. @returns It. @throws ReleaseException If there is none. #/
+/#
+What the build steps changed among the files they generate (spec 6.15): the paths `git
+status --porcelain` names under `outputs`, run in the package's directory.
+@param package_dir  The package.
+@param outputs      Its `before` steps' outputs, relative to it.
+@returns            The paths changed, as git names them; empty when the committed ones are up to date.
+#/
+export fn changed_generated(package_dir : string, outputs : array<string>) -> array<string> {
+    var argv : array<string> = ["-C", package_dir, "status", "--porcelain", "--"]
+    argv.extend(outputs)
+    var out : array<string> = []
+    for var line in kqtc.pkg.source.run_git(argv, kqtc.pkg.source.LOCAL_TIMEOUT, true).stdout().split("\n") {
+        if line.trim().len() > 3 {
+            out.append(line.substring(3, line.len()).trim())
+        }
+    }
+    return out
+}
+
+export fn origin_url(repo_root : string) -> string {
+    var r : kqtc.pkg.source.GitResult = kqtc.pkg.source.run_git(["-C", repo_root, "remote", "get-url", "origin"], kqtc.pkg.source.LOCAL_TIMEOUT, false)
+    if r.code() != 0 {
+        kqtc.pkg.errors.release_error("release --publish: the repository has no `origin` remote — pass --repo <url>", "")
+    }
+    return r.stdout().trim()
+}

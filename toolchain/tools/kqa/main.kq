@@ -1,0 +1,291 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// kqa — the native NXA assembler: Driver and Entry Point
+// ===========================================================================
+
+program kqa
+
+import io
+import kqtc.names
+import root
+import io.file
+import os
+import fs
+import path
+import kqtc.diag.span
+import kqtc.diag.diagnostic
+import kqtc.diag.render
+import kqtc.asm.errors
+import kqtc.asm.session
+
+const RULE : string = "----------------------------------------"
+
+/#
+A path normalized lexically: empty and `.` components dropped,
+`..` kept. The debug section records the source path in this form.
+#/
+fn clean_path(raw : string) -> string {
+    // `/` on every platform: under Windows the system's `\`
+    // becomes `/`, and a drive (`C:`) stays the first component.
+    var p : string = raw
+    if path.Path.create(p).is_windows() {
+        p = p.replace("\\", "/")
+    }
+    var absolute : bool = p.starts_with("/")
+    var parts : array<string> = p.split("/")
+    var kept : string = ""
+    var i : int32 = 0
+    while i < parts.len() {
+        var c : string = parts[i]
+        if c != "" and c != "." {
+            if kept != "" {
+                kept = kept + "/"
+            }
+            kept = kept + c
+        }
+        i = i + 1
+    }
+    if absolute {
+        return "/" + kept
+    }
+    if kept == "" {
+        return "."
+    }
+    return kept
+}
+
+fn has_wildcard(p : string) -> bool {
+    return p.contains("*") or p.contains("?") or p.contains("[")
+}
+
+fn only_files(xs : array<string>) -> array<string> {
+    var out : array<string> = []
+    var i : int32 = 0
+    while i < xs.len() {
+        if fs.is_file(xs[i]) {
+            out.append(clean_path(xs[i]))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/#
+The files an input names: itself when it is a file; the files a glob pattern
+matches (only `.kqa` ones if the pattern has no extension), sorted; every
+`.kqa` under a directory; `<name>.kqa` for a name without an extension.
+#/
+fn expand_input(pattern : string) -> array<string> {
+    if fs.is_file(pattern) {
+        return [clean_path(pattern)]
+    }
+    var pp : path.Path = path.Path.create(pattern)
+    if has_wildcard(pattern) {
+        var files : array<string> = only_files(fs.glob(pattern))
+        if pp.ext() != "" {
+            return files
+        }
+        var nxa : array<string> = []
+        var i : int32 = 0
+        while i < files.len() {
+            if path.Path.create(files[i]).ext() == kqtc.names.assembly_ext() {
+                nxa.append(files[i])
+            }
+            i = i + 1
+        }
+        return nxa
+    }
+    if fs.is_dir(pattern) {
+        return only_files(fs.glob_in(pattern, "**/*.kqa"))
+    }
+    if pp.ext() == "" and fs.is_file(pattern + kqtc.names.assembly_ext()) {
+        return [clean_path(pattern + kqtc.names.assembly_ext())]
+    }
+    return []
+}
+
+/# The object name recorded in the header: the output file name without `.kqo`. #/
+fn object_name(output : string) -> string {
+    return path.Path.create(output).name().replace(kqtc.names.object_ext(), "")
+}
+
+/# Report an I/O problem on `file` in the diagnostics format. #/
+/#
+Why `file` could not be read (or written, when `writing`): the exception's own
+message, or, when it has none (an `io.IOException` thrown without one), what the
+file system says about the path.
+#/
+fn io_reason(e : root.Exception, file : string, writing : bool) -> string {
+    if e.what() != "" {
+        return e.what()
+    }
+    if fs.is_dir(file) {
+        return "it is a directory"
+    }
+    if not writing and not fs.exists(file) {
+        return "no such file"
+    }
+    if writing {
+        return "the file cannot be created or written (permission denied?)"
+    }
+    return "the file exists but cannot be opened (permission denied?)"
+}
+
+fn io_error(file : string, message : string) -> string {
+    var bag : kqtc.diag.diagnostic.DiagnosticBag = kqtc.diag.diagnostic.DiagnosticBag(1)
+    _ = kqtc.diag.diagnostic.report(bag, kqtc.asm.errors.IO_ERROR, kqtc.diag.span.whole_file(file), message)
+    return kqtc.diag.render.render_bag(bag, kqtc.diag.render.SourceMap())
+}
+
+/# Assemble one file; true on success. #/
+fn assemble_file(input : string, output : string, debug : bool, silent : bool, lib_paths : array<string>) -> bool {
+    if not silent {
+        io.println("Compiling: " + input)
+        io.println("  Output:  " + output)
+        if debug {
+            io.println("  Debug:   enabled")
+        }
+    }
+    var source : string = ""
+    try {
+        source = io.file.read_bytes(input).from_utf8()
+    } catch (e : root.Exception) {
+        if not silent {
+            io.println("  Status:  FAILED (1 error)")
+            io.eprint(io_error(input, "cannot read the file: " + io_reason(e, input, false)))
+        }
+        return false
+    }
+    var result : kqtc.asm.session.Assembly = kqtc.asm.session.assemble_with(input, source, object_name(output), debug, lib_paths)
+    if not result.ok {
+        if not silent {
+            io.println("  Status:  FAILED (" + kqtc.diag.render.summary(result.bag) + ")")
+            var sources : kqtc.diag.render.SourceMap = kqtc.diag.render.SourceMap()
+            sources.add(input, source)
+            io.eprint(kqtc.diag.render.render_bag(result.bag, sources))
+        }
+        return false
+    }
+    try {
+        var parent : string = path.Path.create(output).parent().raw
+        if parent != "" and parent != "." and not fs.is_dir(parent) {
+            fs.mkdir_all(parent)
+        }
+        io.file.write_bytes(output, result.object.encode())
+    } catch (e : root.Exception) {
+        if not silent {
+            io.println("  Status:  FAILED (1 error)")
+            io.eprint(io_error(output, "cannot write the object file: " + io_reason(e, output, true)))
+        }
+        return false
+    }
+    if not silent {
+        io.println("  Status:  OK")
+    }
+    return true
+}
+
+/# Print a command-line problem (unless silent) and give its exit code, 1. #/
+fn fail(message : string, silent : bool) -> int32 {
+    if not silent {
+        io.eprintln("Error: " + message)
+    }
+    return 1
+}
+
+fn run(argv : array<string>) -> int32 {
+    var a : Args = parse_args(argv)
+    if a.help {
+        io.println(help_text())
+        return 0
+    }
+    if a.version {
+        io.println("kqa " + NXA_VERSION)
+        return 0
+    }
+    if a.error != "" {
+        io.eprintln(usage())
+        io.eprintln("kqa: error: " + a.error)
+        return EXIT_USAGE
+    }
+    var silent : bool = a.silent
+    var inputs : array<string> = []
+    var i : int32 = 0
+    while i < a.inputs.len() {
+        var found : array<string> = expand_input(a.inputs[i])
+        if found.len() == 0 {
+            if not silent {
+                io.eprintln("Warning: No matching files found for '" + a.inputs[i] + "'")
+            }
+        }
+        var j : int32 = 0
+        while j < found.len() {
+            inputs.append(found[j])
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if inputs.len() == 0 {
+        return fail("No matching files found", silent)
+    }
+    if a.output != "" and a.directory != "" {
+        return fail("Options -o and -d are incompatible. Use -o for single file or -d for multiple files.", silent)
+    }
+    if a.output != "" and inputs.len() > 1 {
+        return fail("Option -o can only be used with a single input file.", silent)
+    }
+    if a.output != "" and path.Path.create(a.output).ext().lower() != kqtc.names.object_ext() {
+        return fail("Output file must have .kqo extension.", silent)
+    }
+    if not silent {
+        io.println(RULE)
+        io.println("    Koloq Assembly Language Compiler")
+        io.println(RULE)
+        io.println("Files to compile: {inputs.len()}")
+        io.println("")
+    }
+    var succeeded : int32 = 0
+    var failed : int32 = 0
+    i = 0
+    while i < inputs.len() {
+        var input : string = inputs[i]
+        i = i + 1
+        var ip : path.Path = path.Path.create(input)
+        if ip.ext().lower() != kqtc.names.assembly_ext() {
+            if not silent {
+                io.eprintln("Warning: Skipping '" + input + "' - not a .kqa file")
+            }
+            continue
+        }
+        var output : string = a.output
+        if output == "" {
+            var name : string = ip.stem() + kqtc.names.object_ext()
+            if a.directory != "" {
+                output = clean_path(a.directory + "/" + name)
+            } else {
+                output = clean_path(fs.cwd() + "/" + name)
+            }
+        }
+        if assemble_file(input, output, a.debug, silent, a.lib_paths) {
+            succeeded = succeeded + 1
+        } else {
+            failed = failed + 1
+        }
+        if not silent {
+            io.println("")
+        }
+    }
+    if not silent {
+        io.println(RULE)
+        io.println("Compilation complete: {succeeded} succeeded, {failed} failed")
+    }
+    if failed > 0 {
+        return 1
+    }
+    return 0
+}
+
+fn main() {
+    os.exit(run(os.args()))
+}

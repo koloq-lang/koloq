@@ -1,0 +1,484 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The resources of packages: the non-code files a package ships in its `resources/`
+directory, found by package name.
+
+`koloq build` deploys the resources of every package of the graph into
+`target/<profile>/resources/<package>/`, and an `nxdeploy` archive keeps them in the
+same place beside its executables; this module finds them there, never relative to the
+current directory. The roots it searches are, in order: each entry of
+`KOLOQ_RESOURCE_PATH` (separated by `:`, `;` on Windows), the `resources` directory
+beside the running executable, and `$KOLOQ_STD_LIB/resources` for the standard
+modules. The first root holding a directory for the package provides it whole.
+
+A program run by a host -- the runtime of a cluster -- may have its resources served
+by that host instead: the same functions read the files of the package's version the
+program runs, and a resource has then no path of the machine (`roots`, `package_dir`
+and `path` raise `ResourceException`).
+
+@since 1.0
+#/
+module resources
+
+import root
+import stdext
+import os
+import fs
+import io.file
+import text
+
+/#
+The error of the module: a resource not found, an invalid resource path or an
+invalid package name.
+@since 1.0
+#/
+export class ResourceException extends root.Exception {
+    /# A resource error, `message` saying what failed. #/
+    fn init(message : string) var {
+        super.init()
+        self.message = message
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The host
+// ---------------------------------------------------------------------------
+
+// Whether a host serves this process's resources (attached by the program that embeds the
+// VM, never by Koloq code).
+#native(function="resource_host_attached", id=0x1E01)
+fn __host_attached() -> bool
+
+// The size of a file of the package, -1 absent, -2 a directory, -3 when the host could not tell.
+#native(function="resource_host_stat", id=0x1E02)
+fn __host_stat(package : string, rel : string) -> int64
+
+// At most `length` bytes of a file of the package from `offset`; fewer at its end, none on an error.
+#native(function="resource_host_read", id=0x1E03)
+fn __host_read(package : string, rel : string, offset : int64, length : int32) -> array<uint8>
+
+// The entries of a directory of the package, each followed by a line feed, a directory's by `/`.
+#native(function="resource_host_list", id=0x1E04)
+fn __host_list(package : string, rel : string) -> string
+
+/# Throw: under a host, `what` has no path of the machine to give. #/
+fn __no_path(what : string) {
+    throw ResourceException("resources." + what + ": the resources are served by the host, which gives no path of the machine")
+}
+
+/# The size of the file `rel` (its `components`) of `package`, served by the host; throws when it is no file of the package. #/
+fn __host_size(package : string, components : array<string>, rel : string) -> int64 {
+    val size : int64 = resources.__host_stat(package, components.join("/"))
+    if size == -1 {
+        throw ResourceException("resource '" + rel + "' not found in package '" + package + "'")
+    }
+    if size == -2 {
+        throw ResourceException("resource '" + rel + "' of package '" + package + "' is a directory")
+    }
+    if size < 0 {
+        throw ResourceException("the host could not read resource '" + rel + "' of package '" + package + "'")
+    }
+    return size
+}
+
+/# `length` bytes of the file `rel` (its `components`) of `package` from `offset`, served by the host; throws unless all of them are read. #/
+fn __host_bytes(package : string, components : array<string>, rel : string, offset : int64, length : int32) -> array<uint8> {
+    if length == 0 {
+        return []
+    }
+    val bytes : array<uint8> = resources.__host_read(package, components.join("/"), offset, length)
+    if bytes.len() != length {
+        throw ResourceException("the host could not read resource '" + rel + "' of package '" + package + "'")
+    }
+    return bytes
+}
+
+/# The whole file `rel` of `package`, served by the host. #/
+fn __host_whole(package : string, rel : string) -> array<uint8> {
+    val components : array<string> = resources.__components(rel, false)
+    resources.__check_package(package)
+    val size : int64 = resources.__host_size(package, components, rel)
+    if size > 2147483647 {
+        throw ResourceException("resource '" + rel + "' of package '" + package + "' is too large to read at once")
+    }
+    return resources.__host_bytes(package, components, rel, 0, cast<int32>(size))
+}
+
+// ---------------------------------------------------------------------------
+// Roots
+// ---------------------------------------------------------------------------
+
+/# The separator of the entries of `KOLOQ_RESOURCE_PATH`: `;` on Windows, `:` elsewhere. #/
+fn __list_separator() -> string {
+    if os.platform() == "windows" {
+        return ";"
+    }
+    return ":"
+}
+
+/# The last index of `/` or `\` in `s`, or -1. #/
+fn __last_separator(s : string) -> int32 {
+    var i : int32 = s.len() - 1
+    while i >= 0 {
+        var c : string = s[i:i+1]
+        if c == "/" or c == "\\" {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+/# The directory of the running program: `os.args()[0]` up to its last separator, or `.`. #/
+fn __program_dir() -> string {
+    var argv : array<string> = os.args()
+    if argv.len() == 0 {
+        return "."
+    }
+    var cut : int32 = resources.__last_separator(argv[0])
+    if cut < 0 {
+        return "."
+    }
+    if cut == 0 {
+        return argv[0].substring(0, 1)
+    }
+    return argv[0].substring(0, cut)
+}
+
+/#
+The roots the resources are searched in, in order: each entry of
+`KOLOQ_RESOURCE_PATH`, then the `resources` directory beside the running executable,
+then `$KOLOQ_STD_LIB/resources` when `KOLOQ_STD_LIB` is set. The environment is read
+at each call.
+@returns  The roots.
+@throws ResourceException  When a host serves the resources: they have no root of the machine.
+@since 1.0
+#/
+export fn roots() -> array<string> {
+    if resources.__host_attached() {
+        resources.__no_path("roots")
+    }
+    var out : array<string> = []
+    var env : string = os.get_env_or("KOLOQ_RESOURCE_PATH", "")
+    if env != "" {
+        var entries : array<string> = env.split(resources.__list_separator())
+        var i : int32 = 0
+        while i < entries.len() {
+            if entries[i] != "" {
+                out.append(entries[i])
+            }
+            i = i + 1
+        }
+    }
+    out.append(resources.__program_dir() + "/resources")
+    var std_lib : string = os.get_env_or("KOLOQ_STD_LIB", "")
+    if std_lib != "" {
+        out.append(std_lib + "/resources")
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Names and paths
+// ---------------------------------------------------------------------------
+
+/# Throw unless `package` is a package name: not empty, without `/`, `\` or `..`. #/
+fn __check_package(package : string) {
+    if package == "" or package.contains("/") or package.contains("\\") or package.contains("..") {
+        throw ResourceException("invalid package name: '" + package + "'")
+    }
+}
+
+/#
+The components of the resource path `rel`, `.` and empty ones dropped; throws when it
+is absolute or goes up (`..`). `allow_root`: an empty path (the package's directory).
+#/
+fn __components(rel : string, allow_root : bool) -> array<string> {
+    if rel.starts_with("/") or rel.starts_with("\\") or (rel.len() > 1 and rel[1:2] == ":") {
+        throw ResourceException("a resource path is relative to its package: '" + rel + "'")
+    }
+    var out : array<string> = []
+    var parts : array<string> = rel.replace("\\", "/").split("/")
+    var i : int32 = 0
+    while i < parts.len() {
+        var part : string = parts[i]
+        if part == ".." {
+            throw ResourceException("a resource path stays inside its package: '" + rel + "'")
+        }
+        if part != "" and part != "." {
+            out.append(part)
+        }
+        i = i + 1
+    }
+    if out.len() == 0 and not allow_root {
+        throw ResourceException("empty resource path")
+    }
+    return out
+}
+
+/# `dir` followed by each of `components`, joined with `/`. #/
+fn __join(dir : string, components : array<string>) -> string {
+    var out : string = dir
+    var i : int32 = 0
+    while i < components.len() {
+        out = out + "/" + components[i]
+        i = i + 1
+    }
+    return out
+}
+
+/# The roots, quoted and separated by commas, for a message. #/
+fn __tried() -> string {
+    var r : array<string> = resources.roots()
+    var out : string = ""
+    var i : int32 = 0
+    while i < r.len() {
+        if i > 0 {
+            out = out + ", "
+        }
+        out = out + "'" + r[i] + "'"
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Lookup
+// ---------------------------------------------------------------------------
+
+/#
+The directory of the resources of `package`: the first `<root>/<package>` of `roots()`
+that is a directory.
+@param package  The package name.
+@returns        The directory.
+@throws ResourceException  When the name is invalid, or no root has the package, or a
+                           host serves the resources.
+@since 1.0
+#/
+export fn package_dir(package : string) -> string {
+    resources.__check_package(package)
+    if resources.__host_attached() {
+        resources.__no_path("package_dir")
+    }
+    var r : array<string> = resources.roots()
+    var i : int32 = 0
+    while i < r.len() {
+        var dir : string = r[i] + "/" + package
+        if fs.is_dir(dir) {
+            return dir
+        }
+        i = i + 1
+    }
+    throw ResourceException("no resources for package '" + package + "' (tried " + resources.__tried() + ")")
+}
+
+/#
+The path of the resource `rel` of `package`: a file of the package's directory (see
+`package_dir`).
+@param package  The package name.
+@param rel      The resource's path in the package, `/`-separated.
+@returns        Its path.
+@throws ResourceException  When the name or the path is invalid, or the resource is not a
+                           file of the package's directory, or a host serves the resources.
+@since 1.0
+#/
+export fn path(package : string, rel : string) -> string {
+    var components : array<string> = resources.__components(rel, false)
+    if resources.__host_attached() {
+        resources.__check_package(package)
+        resources.__no_path("path")
+    }
+    var dir : string = resources.package_dir(package)
+    var file : string = resources.__join(dir, components)
+    if not fs.is_file(file) {
+        throw ResourceException("resource '" + rel + "' not found in package '" + package + "' (" + dir + ")")
+    }
+    return file
+}
+
+/#
+Whether `package` has the resource `rel` (a file).
+@param package  The package name.
+@param rel      The resource's path in the package.
+@returns        `true` when `path` would find it.
+@throws ResourceException  When the name or the path is invalid.
+@since 1.0
+#/
+export fn exists(package : string, rel : string) -> bool {
+    var components : array<string> = resources.__components(rel, false)
+    resources.__check_package(package)
+    if resources.__host_attached() {
+        return resources.__host_stat(package, components.join("/")) >= 0
+    }
+    try {
+        var dir : string = resources.package_dir(package)
+        return fs.is_file(resources.__join(dir, components))
+    } catch (e : ResourceException) {
+        return false
+    }
+    return false
+}
+
+/#
+The text of the resource `rel` of `package`, decoded as UTF-8.
+@param package  The package name.
+@param rel      The resource's path in the package.
+@returns        Its text.
+@throws ResourceException  As `path` does.
+@since 1.0
+#/
+export fn read_text(package : string, rel : string) -> string {
+    if resources.__host_attached() {
+        val bytes : array<uint8> = resources.__host_whole(package, rel)
+        if not bytes.is_valid_utf8() {
+            throw ResourceException("resource '" + rel + "' of package '" + package + "' is not UTF-8 text")
+        }
+        return bytes.from_utf8()
+    }
+    return io.file.read_file(resources.path(package, rel))
+}
+
+/#
+The bytes of the resource `rel` of `package`.
+@param package  The package name.
+@param rel      The resource's path in the package.
+@returns        Its bytes.
+@throws ResourceException  As `path` does.
+@since 1.0
+#/
+export fn read_bytes(package : string, rel : string) -> array<uint8> {
+    if resources.__host_attached() {
+        return resources.__host_whole(package, rel)
+    }
+    return io.file.read_bytes(resources.path(package, rel))
+}
+
+/#
+`length` bytes of the resource `rel` of `package`, from the byte `offset`: a part of a
+large file, read without reading the rest.
+@param package  The package name.
+@param rel      The resource's path in the package.
+@param offset   The first byte, from 0.
+@param length   How many bytes.
+@returns        Those bytes, `length` of them.
+@throws ResourceException  As `path` does (but for the host), when `offset` or `length` is
+                           negative, or when the range ends past the end of the file.
+@since 1.0
+#/
+export fn read_range(package : string, rel : string, offset : int64, length : int32) -> array<uint8> {
+    if offset < 0 or length < 0 {
+        throw ResourceException("invalid range of resource '" + rel + "': offset " + offset.to_string() + ", length " + length.to_string())
+    }
+    if resources.__host_attached() {
+        val components : array<string> = resources.__components(rel, false)
+        resources.__check_package(package)
+        val size : int64 = resources.__host_size(package, components, rel)
+        resources.__check_range(package, rel, offset, length, size)
+        return resources.__host_bytes(package, components, rel, offset, length)
+    }
+    val file : string = resources.path(package, rel)
+    resources.__check_range(package, rel, offset, length, fs.metadata(file).size)
+    if length == 0 {
+        return []
+    }
+    var f : io.file.File = io.file.open(file, io.file.FileMode.READ)
+    try {
+        val bytes : array<uint8> = f.read_at(offset, length)
+        if bytes.len() != length {
+            throw ResourceException("resource '" + rel + "' of package '" + package + "' changed while it was read")
+        }
+        return bytes
+    } finally {
+        f.close()
+    }
+    return []
+}
+
+/# Throw unless `[offset, offset + length)` lies within a file of `size` bytes. #/
+fn __check_range(package : string, rel : string, offset : int64, length : int32, size : int64) {
+    if offset + cast<int64>(length) > size {
+        throw ResourceException("range " + offset.to_string() + "+" + length.to_string() + " is past the end of resource '" + rel + "' of package '" + package + "' (" + size.to_string() + " bytes)")
+    }
+}
+
+/# Whether `a` sorts before `b`, code point by code point. #/
+fn __before(a : string, b : string) -> bool {
+    var n : int32 = a.len()
+    if b.len() < n {
+        n = b.len()
+    }
+    var i : int32 = 0
+    while i < n {
+        var x : char = a.char_at(i)
+        var y : char = b.char_at(i)
+        if x.to_code() != y.to_code() {
+            return x.to_code() < y.to_code()
+        }
+        i = i + 1
+    }
+    return a.len() < b.len()
+}
+
+/#
+The entries of the resource directory `rel` of `package` (`""`: the package's
+directory), sorted by code point, a directory followed by `/`; hidden entries (`.x`)
+are left out.
+@param package  The package name.
+@param rel      The directory's path in the package, or `""`.
+@returns        The names of its entries.
+@throws ResourceException  When the name or the path is invalid, or `rel` is not a
+                           directory of the package.
+@since 1.0
+#/
+export fn list(package : string, rel : string) -> array<string> {
+    var components : array<string> = resources.__components(rel, true)
+    if resources.__host_attached() {
+        resources.__check_package(package)
+        val joined : string = components.join("/")
+        if resources.__host_stat(package, joined) != -2 {
+            throw ResourceException("resource directory '" + rel + "' not found in package '" + package + "'")
+        }
+        var served : array<string> = []
+        for var entry in resources.__host_list(package, joined).split("\n") {
+            if entry != "" and not entry.starts_with(".") {
+                served.append(entry)
+            }
+        }
+        return resources.__sorted(served)
+    }
+    var dir : string = resources.__join(resources.package_dir(package), components)
+    if not fs.is_dir(dir) {
+        throw ResourceException("resource directory '" + rel + "' not found in package '" + package + "'")
+    }
+    var names : array<string> = []
+    var entries : array<string> = fs.list_dir(dir)
+    var i : int32 = 0
+    while i < entries.len() {
+        var name : string = entries[i]
+        if not name.starts_with(".") {
+            if fs.is_dir(dir + "/" + name) {
+                name = name + "/"
+            }
+            names.append(name)
+        }
+        i = i + 1
+    }
+    return resources.__sorted(names)
+}
+
+/# `names` sorted by code point: an insertion sort, a directory of resources holds a handful of entries. #/
+fn __sorted(var names : array<string>) -> array<string> {
+    var k : int32 = 1
+    while k < names.len() {
+        var v : string = names[k]
+        var j : int32 = k - 1
+        while j >= 0 and resources.__before(v, names[j]) {
+            names[j + 1] = names[j]
+            j = j - 1
+        }
+        names[j + 1] = v
+        k = k + 1
+    }
+    return names
+}

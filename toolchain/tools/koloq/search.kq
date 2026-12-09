@@ -1,0 +1,199 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `search` and `info`: the packages of an index.
+
+import io
+import kqtc.names
+import encoding.json
+import kqtc.argparse
+import kqtc.pkg.index
+import kqtc.pkg.manifest
+import kqtc.pkg.source
+import kqtc.pkg.store
+import kqtc.pkg.util
+
+fn required_index(args : kqtc.argparse.Args) -> string {
+    var url : string = index_url(args)
+    if url.len() == 0 {
+        cli_error("no package index: pass --index <url> or set KOLOQ_INDEX_URL")
+    }
+    return url
+}
+
+/# Index entries, highest version first. #/
+fn by_version_desc(entries : array<kqtc.pkg.index.IndexEntry>) -> array<kqtc.pkg.index.IndexEntry> {
+    var out : array<kqtc.pkg.index.IndexEntry> = []
+    for var e in entries {
+        var i : int32 = 0
+        while i < out.len() and out[i].version().compare(e.version()) != root.Ordering.LESS {
+            i = i + 1
+        }
+        var next : array<kqtc.pkg.index.IndexEntry> = []
+        var k : int32 = 0
+        while k < out.len() {
+            if k == i {
+                next.append(e)
+            }
+            next.append(out[k])
+            k = k + 1
+        }
+        if i == out.len() {
+            next.append(e)
+        }
+        out = next
+    }
+    return out
+}
+
+/# `koloq search [<pattern>]` (spec 6.22): the packages of the index. #/
+fn cmd_search(var args : kqtc.argparse.Args) -> int32 {
+    var url : string = required_index(args)
+    var store : kqtc.pkg.store.Store = store_of(args)
+    var index_dir : string = kqtc.pkg.index.sync_index(store, url, args.flag("offline"))
+    var pattern : string = args.get("pattern").lower()
+    var packages : encoding.json.JsonValue = encoding.json.json_array()
+    var lines : array<string> = []
+    for var name in kqtc.pkg.index.package_names(index_dir) {
+        if pattern.len() > 0 and not name.lower().contains(pattern) {
+            continue
+        }
+        var entries : array<kqtc.pkg.index.IndexEntry> = kqtc.pkg.index.lookup(store, url, name, true)
+        if entries.len() == 0 {
+            continue
+        }
+        var sorted : array<kqtc.pkg.index.IndexEntry> = by_version_desc(entries)
+        var latest : string = sorted[0].version().to_string()
+        var p : encoding.json.JsonValue = encoding.json.json_object()
+        p.set("name", encoding.json.json_string(name))
+        p.set("latest", encoding.json.json_string(latest))
+        p.set("versions", encoding.json.json_int(cast<int64>(entries.len())))
+        var description : string = kqtc.pkg.index.read_package_meta(name, kqtc.pkg.index.package_file(index_dir, name)).description
+        p.set("description", encoding.json.json_string(description))
+        packages.push(p)
+        if description.len() > 0 {
+            lines.append(name + " " + latest + "  " + description)
+        } else {
+            lines.append(name + " " + latest)
+        }
+    }
+    if args.flag("json") {
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        out.set("schema_version", encoding.json.json_int(1))
+        out.set("index", encoding.json.json_string(url))
+        out.set("packages", packages)
+        io.println(encoding.json.stringify_pretty(out, 2))
+    } else if lines.len() == 0 {
+        io.println("no package matches '" + args.get("pattern") + "'")
+    } else {
+        for var l in lines {
+            io.println(l)
+        }
+    }
+    return 0
+}
+
+/# `koloq info <name>[@<requirement>]` (spec 6.23): a package of the index. #/
+fn cmd_info(var args : kqtc.argparse.Args) -> int32 {
+    var url : string = required_index(args)
+    var spec : string = args.get("name")
+    var name : string = spec
+    var requirement : string = ""
+    var at : int32 = spec.find("@")
+    if at >= 0 {
+        name = spec.substring(0, at)
+        requirement = spec.substring(at + 1, spec.len())
+    }
+    var store : kqtc.pkg.store.Store = store_of(args)
+    var entries : array<kqtc.pkg.index.IndexEntry> = by_version_desc(kqtc.pkg.index.lookup(store, url, name, args.flag("offline")))
+    if entries.len() == 0 {
+        cli_error("no package '" + name + "' in the index " + url)
+    }
+    var selected : encoding.json.JsonValue = encoding.json.json_null()
+    if requirement.len() > 0 {
+        var dep : kqtc.pkg.manifest.Dependency = kqtc.pkg.manifest.Dependency(name, false)
+        dep.set("version", requirement)
+        var r : kqtc.pkg.index.Resolved = kqtc.pkg.index.resolve_registry_dependency(store, url, dep, true)
+        var fetched : kqtc.pkg.source.MaterializedSource = r.source().materialize(store, args.flag("offline"), r.entry().checksum())
+        var manifest : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(kqtc.pkg.util.join(fetched.path(), kqtc.names.manifest()))
+        selected = encoding.json.json_object()
+        selected.set("version", encoding.json.json_string(r.entry().version().to_string()))
+        var description : string = ""
+        if manifest.has_description() {
+            description = manifest.description()
+        }
+        var license : string = ""
+        if manifest.has_license() {
+            license = manifest.license()
+        }
+        selected.set("description", encoding.json.json_string(description))
+        selected.set("license", encoding.json.json_string(license))
+        selected.set("targets", json_strings(public_kinds(manifest.targets())))
+        // Features and dependencies as `metadata` describes them.
+        var described : encoding.json.JsonValue = package_metadata(manifest, fetched.path(), "", "", "", MetadataBuild(store_of(args)))
+        selected.set("features", described.get("features"))
+        selected.set("dependencies", described.get("dependencies"))
+    }
+    if args.flag("json") {
+        var versions : encoding.json.JsonValue = encoding.json.json_array()
+        for var e in entries {
+            var v : encoding.json.JsonValue = encoding.json.json_object()
+            v.set("version", encoding.json.json_string(e.version().to_string()))
+            v.set("source", encoding.json.json_string(e.source()))
+            v.set("resolved", encoding.json.json_string(e.resolved()))
+            v.set("checksum", encoding.json.json_string(e.checksum()))
+            versions.push(v)
+        }
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        out.set("schema_version", encoding.json.json_int(1))
+        out.set("index", encoding.json.json_string(url))
+        out.set("name", encoding.json.json_string(name))
+        out.set("versions", versions)
+        out.set("selected", selected)
+        io.println(encoding.json.stringify_pretty(out, 2))
+        return 0
+    }
+    io.println(name)
+    for var e in entries {
+        io.println("  " + e.version().to_string() + "  " + e.source())
+    }
+    if not selected.is_null() {
+        io.println("Selected " + selected["version"].as_string() + ":")
+        if selected["description"].as_string().len() > 0 {
+            io.println("  description: " + selected["description"].as_string())
+        }
+        var targets : array<string> = []
+        var t : int32 = 0
+        while t < selected.get("targets").len() {
+            targets.append(selected["targets"][t].as_string())
+            t = t + 1
+        }
+        io.println("  targets: " + targets.join(", "))
+        var features : encoding.json.JsonValue = selected.get("features")
+        for var f in features.keys() {
+            var members : array<string> = []
+            var k : int32 = 0
+            while k < features.get(f).len() {
+                members.append(features.get(f)[k].as_string())
+                k = k + 1
+            }
+            var shown : string = members.join(", ")
+            if shown.len() == 0 {
+                shown = "(none)"
+            }
+            io.println("  feature " + f + ": " + shown)
+        }
+        var deps : encoding.json.JsonValue = selected.get("dependencies")
+        var d : int32 = 0
+        while d < deps.len() {
+            var kind : string = ""
+            if deps[d]["kind"].as_string() == "test" {
+                kind = "test "
+            }
+            io.println("  " + kind + "dependency " + deps[d]["name"].as_string() + " (" + deps[d]["source"].as_string() + ")")
+            d = d + 1
+        }
+    }
+    return 0
+}

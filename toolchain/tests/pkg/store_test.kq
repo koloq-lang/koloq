@@ -1,0 +1,293 @@
+/#
+Tests of the global content-addressed store `kqtc.pkg.store` (kqsum2 checksums, atomic
+materialize, build-artifact paths,
+refs).
+#/
+program store_test
+
+import os
+import fs
+import fs.temp
+import io.file
+import test
+import semver
+import kqtc.pkg.checksum
+import kqtc.pkg.errors
+import kqtc.pkg.lock
+import kqtc.pkg.store
+import kqtc.pkg.util
+
+fn _v(text : string) -> semver.Version {
+    return semver.parse(text)
+}
+
+fn _zeros(c : string) -> string {
+    var s : string = ""
+    var i : int32 = 0
+    while i < 64 {
+        s = s + c
+        i = i + 1
+    }
+    return s
+}
+
+/# Writes `content` at `root/rel`, creating the parents. #/
+fn _write(root : string, rel : string, content : string) {
+    var p : string = kqtc.pkg.util.join(root, rel)
+    fs.mkdir_all(kqtc.pkg.util.dirname(p))
+    io.file.write_file(p, content)
+}
+
+fn _store(tmp : string) -> kqtc.pkg.store.Store {
+    return kqtc.pkg.store.Store(kqtc.pkg.util.join(tmp, "home"), "")
+}
+
+// --- checksum_tree ---
+
+fn test_checksum_deterministic_across_creation_order() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var a : string = kqtc.pkg.util.join(tmp, "a")
+    var b : string = kqtc.pkg.util.join(tmp, "b")
+    _write(a, "koloq.toml", "x")
+    _write(a, "src/main.kq", "y")
+    _write(a, "src/util.kq", "z")
+    // Same content, files created in a different order.
+    _write(b, "src/util.kq", "z")
+    _write(b, "src/main.kq", "y")
+    _write(b, "koloq.toml", "x")
+    test.assert_eq<string>(kqtc.pkg.checksum.checksum_tree(a), kqtc.pkg.checksum.checksum_tree(b))
+    fs.remove_dir(tmp, true)
+}
+
+fn test_checksum_sensitive_to_content_and_path() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var root : string = kqtc.pkg.util.join(tmp, "pkg")
+    _write(root, "koloq.toml", "v1")
+    var original : string = kqtc.pkg.checksum.checksum_tree(root)
+
+    _write(root, "koloq.toml", "v2")
+    test.assert_true(kqtc.pkg.checksum.checksum_tree(root) != original, "content change")
+
+    _write(root, "koloq.toml", "v1")
+    _write(root, "extra.kq", "v1")
+    test.assert_true(kqtc.pkg.checksum.checksum_tree(root) != original, "extra file")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_checksum_ignores_vcs_directories() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var root : string = kqtc.pkg.util.join(tmp, "pkg")
+    _write(root, "koloq.toml", "x")
+    var before : string = kqtc.pkg.checksum.checksum_tree(root)
+    _write(root, ".git/HEAD", "ref: refs/heads/main")
+    _write(root, ".git/config", "junk")
+    test.assert_eq<string>(kqtc.pkg.checksum.checksum_tree(root), before)
+    fs.remove_dir(tmp, true)
+}
+
+fn test_checksum_has_algorithm_prefix() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var root : string = kqtc.pkg.util.join(tmp, "pkg")
+    _write(root, "koloq.toml", "x")
+    test.assert_true(kqtc.pkg.checksum.checksum_tree(root).starts_with("kqsum2:"), "kqsum2: prefix")
+    fs.remove_dir(tmp, true)
+}
+
+// --- default_home ---
+
+fn test_default_home_uses_koloq_home_env() {
+    var saved : string = os.get_env_or("KOLOQ_HOME", "")
+    os.set_env("KOLOQ_HOME", "/custom/home")
+    var got : string = kqtc.pkg.store.default_home()
+    os.set_env("KOLOQ_HOME", saved)
+    test.assert_eq<string>(got, "/custom/home")
+}
+
+// No `unset_env` in the stdlib: an empty KOLOQ_HOME is what native treats as unset.
+fn test_default_home_falls_back_when_unset() {
+    var saved : string = os.get_env_or("KOLOQ_HOME", "")
+    os.set_env("KOLOQ_HOME", "")
+    var got : string = kqtc.pkg.store.default_home()
+    os.set_env("KOLOQ_HOME", saved)
+    test.assert_eq<string>(got, "~/.koloq")
+}
+
+// --- materialize / has / source_path ---
+
+fn test_materialize_copies_and_checksums() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var source : string = kqtc.pkg.util.join(tmp, "src")
+    _write(source, "koloq.toml", "x")
+    _write(source, "lib.kq", "y")
+
+    var result : kqtc.pkg.store.MaterializeResult = store.materialize("acme-log", _v("1.4.0"), source, "")
+
+    test.assert_eq<string>(result.checksum(), kqtc.pkg.checksum.checksum_tree(source))
+    test.assert_true(fs.is_dir(result.path()), "the entry is a directory")
+    test.assert_eq<string>(io.file.read_file(kqtc.pkg.util.join(result.path(), "koloq.toml")), "x")
+    test.assert_true(store.has("acme-log", _v("1.4.0"), result.checksum()), "has")
+    test.assert_eq<string>(store.source_path("acme-log", _v("1.4.0"), result.checksum()), result.path())
+    fs.remove_dir(tmp, true)
+}
+
+fn test_materialize_is_a_no_op_reuse_on_identical_content() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var source : string = kqtc.pkg.util.join(tmp, "src")
+    _write(source, "koloq.toml", "x")
+
+    var first : kqtc.pkg.store.MaterializeResult = store.materialize("pkg", _v("1.0.0"), source, "")
+    var marker : string = kqtc.pkg.util.join(first.path(), "sentinel")
+    io.file.write_file(marker, "do-not-touch")
+
+    var second : kqtc.pkg.store.MaterializeResult = store.materialize("pkg", _v("1.0.0"), source, "")
+
+    test.assert_eq<string>(second.path(), first.path())
+    test.assert_true(fs.exists(marker), "not overwritten by the second materialize")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_materialize_distinct_content_lands_at_distinct_paths() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var source : string = kqtc.pkg.util.join(tmp, "src")
+
+    _write(source, "koloq.toml", "v1")
+    var first : kqtc.pkg.store.MaterializeResult = store.materialize("pkg", _v("1.0.0"), source, "")
+
+    _write(source, "koloq.toml", "v2")
+    var second : kqtc.pkg.store.MaterializeResult = store.materialize("pkg", _v("1.0.0"), source, "")
+
+    test.assert_true(first.path() != second.path(), "distinct paths")
+    test.assert_true(fs.is_dir(first.path()) and fs.is_dir(second.path()), "both exist")
+    fs.remove_dir(tmp, true)
+}
+
+fn _materialize_error(store : kqtc.pkg.store.Store, source : string, expected : string) -> string {
+    try {
+        _ = store.materialize("pkg", _v("1.0.0"), source, expected)
+    } catch (e : kqtc.pkg.errors.StoreException) {
+        return e.message
+    }
+    return ""
+}
+
+fn test_materialize_verifies_expected_checksum() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var source : string = kqtc.pkg.util.join(tmp, "src")
+    _write(source, "koloq.toml", "x")
+    var actual : string = kqtc.pkg.checksum.checksum_tree(source)
+
+    test.assert_eq<string>(_materialize_error(store, source, actual), "")
+    var err : string = _materialize_error(store, source, "kqsum2:" + _zeros("0"))
+    test.assert_true(err.contains("checksum mismatch"), "mismatch: '{err}'")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_has_is_false_before_materialize() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    test.assert_false(store.has("pkg", _v("1.0.0"), "kqsum2:" + _zeros("0")), "not there")
+    fs.remove_dir(tmp, true)
+}
+
+// --- build_artifact_path / has_build_artifact ---
+
+fn test_build_artifact_path_keys_on_toolchain_version() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var checksum : string = "kqsum2:" + _zeros("a")
+
+    var path_a : string = store.build_artifact_path("pkg", _v("1.0.0"), checksum, "debug", "0.2.0", "")
+    var path_b : string = store.build_artifact_path("pkg", _v("1.0.0"), checksum, "debug", "0.3.0", "")
+
+    test.assert_true(path_a != path_b, "distinct toolchains, distinct paths")
+    test.assert_true(path_a.contains("0.2.0"), path_a)
+    test.assert_true(path_b.contains("0.3.0"), path_b)
+    fs.remove_dir(tmp, true)
+}
+
+fn test_has_build_artifact_requires_nonempty_directory() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var checksum : string = "kqsum2:" + _zeros("a")
+
+    test.assert_false(store.has_build_artifact("pkg", _v("1.0.0"), checksum, "debug", "0.2.0", ""), "absent")
+
+    var path : string = store.build_artifact_path("pkg", _v("1.0.0"), checksum, "debug", "0.2.0", "")
+    fs.mkdir_all(path)
+    test.assert_false(store.has_build_artifact("pkg", _v("1.0.0"), checksum, "debug", "0.2.0", ""), "empty")
+
+    var zero : array<uint8, 0> = [cast<uint8>(0)]
+    io.file.write_bytes(kqtc.pkg.util.join(path, "pkg.kqs"), zero)
+    test.assert_true(store.has_build_artifact("pkg", _v("1.0.0"), checksum, "debug", "0.2.0", ""), "not empty")
+    fs.remove_dir(tmp, true)
+}
+
+// --- record_ref ---
+
+fn _lockfile() -> kqtc.pkg.lock.Lockfile {
+    var entry : kqtc.pkg.lock.LockEntry = kqtc.pkg.lock.LockEntry("log", _v("1.4.0"), "git+https://example.com/acme/log?tag=v1.4.0", "1b77c0d", "kqsum2:aa0122", [])
+    return kqtc.pkg.lock.Lockfile(cast<int64>(2), [entry])
+}
+
+fn test_record_ref_writes_a_ref_file() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var lockfile_path : string = kqtc.pkg.util.join(kqtc.pkg.util.join(tmp, "project"), "koloq.lock")
+
+    store.record_ref(lockfile_path, _lockfile(), "")
+
+    var refs : array<string, 0> = fs.list_dir(store.refs_dir(), false)
+    test.assert_eq<int32>(refs.len(), 1)
+    var content : string = io.file.read_file(kqtc.pkg.util.join(store.refs_dir(), refs[0]))
+    test.assert_true(content.contains("log 1.4.0 kqsum2:aa0122"), content)
+    test.assert_true(content.contains(kqtc.pkg.util.abspath(lockfile_path)), content)
+    fs.remove_dir(tmp, true)
+}
+
+fn test_record_ref_is_idempotent_per_project() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    var lockfile_path : string = kqtc.pkg.util.join(kqtc.pkg.util.join(tmp, "project"), "koloq.lock")
+
+    store.record_ref(lockfile_path, _lockfile(), "")
+    store.record_ref(lockfile_path, _lockfile(), "")
+
+    test.assert_eq<int32>(fs.list_dir(store.refs_dir(), false).len(), 1)
+    fs.remove_dir(tmp, true)
+}
+
+fn test_record_ref_distinguishes_projects() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var store : kqtc.pkg.store.Store = _store(tmp)
+    store.record_ref(kqtc.pkg.util.join(kqtc.pkg.util.join(tmp, "a"), "koloq.lock"), _lockfile(), "")
+    store.record_ref(kqtc.pkg.util.join(kqtc.pkg.util.join(tmp, "b"), "koloq.lock"), _lockfile(), "")
+    test.assert_eq<int32>(fs.list_dir(store.refs_dir(), false).len(), 2)
+    fs.remove_dir(tmp, true)
+}
+
+fn main() {
+    var suite : test.TestSuite = test.TestSuite("kqtc.pkg.store")
+    suite.add("checksum_deterministic_across_creation_order", test_checksum_deterministic_across_creation_order)
+    suite.add("checksum_sensitive_to_content_and_path", test_checksum_sensitive_to_content_and_path)
+    suite.add("checksum_ignores_vcs_directories", test_checksum_ignores_vcs_directories)
+    suite.add("checksum_has_algorithm_prefix", test_checksum_has_algorithm_prefix)
+    suite.add("default_home_uses_koloq_home_env", test_default_home_uses_koloq_home_env)
+    suite.add("default_home_falls_back_when_unset", test_default_home_falls_back_when_unset)
+    suite.add("materialize_copies_and_checksums", test_materialize_copies_and_checksums)
+    suite.add("materialize_is_a_no_op_reuse_on_identical_content", test_materialize_is_a_no_op_reuse_on_identical_content)
+    suite.add("materialize_distinct_content_lands_at_distinct_paths", test_materialize_distinct_content_lands_at_distinct_paths)
+    suite.add("materialize_verifies_expected_checksum", test_materialize_verifies_expected_checksum)
+    suite.add("has_is_false_before_materialize", test_has_is_false_before_materialize)
+    suite.add("build_artifact_path_keys_on_toolchain_version", test_build_artifact_path_keys_on_toolchain_version)
+    suite.add("has_build_artifact_requires_nonempty_directory", test_has_build_artifact_requires_nonempty_directory)
+    suite.add("record_ref_writes_a_ref_file", test_record_ref_writes_a_ref_file)
+    suite.add("record_ref_is_idempotent_per_project", test_record_ref_is_idempotent_per_project)
+    suite.add("record_ref_distinguishes_projects", test_record_ref_distinguishes_projects)
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add_suite(suite)
+    os.exit(runner.run_and_report())
+}

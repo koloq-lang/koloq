@@ -1,0 +1,1197 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.codegen.expr: the arithmetic, bitwise and logical operators.
+module kqtc.codegen.expr
+
+import kqtc.codegen.frame
+import kqtc.codegen.session
+import kqtc.codegen.vmtypes
+import kqtc.format.natives
+import kqtc.format.opcode
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+import kqtc.frontend.syntax
+import kqtc.names
+
+// ----- operators -----
+
+/# The wider of two VM types for an operation on both (`promote_type`). #/
+fn _promote(u : kqtc.codegen.session.Session, left : uint32, right : uint32) -> uint32 {
+    if left == kqtc.codegen.session.VM_NONE {
+        if right == kqtc.codegen.session.VM_NONE {
+            return kqtc.codegen.session.VM_INT32
+        }
+        return right
+    }
+    if right == kqtc.codegen.session.VM_NONE {
+        return left
+    }
+    var lc : int32 = u.class_of(left)
+    var rc : int32 = u.class_of(right)
+    if lc == kqtc.codegen.session.CLASS_FLOAT or rc == kqtc.codegen.session.CLASS_FLOAT {
+        if left == kqtc.codegen.session.VM_FLOAT64 or right == kqtc.codegen.session.VM_FLOAT64 {
+            return kqtc.codegen.session.VM_FLOAT64
+        }
+        if lc == kqtc.codegen.session.CLASS_FLOAT {
+            return left
+        }
+        return right
+    }
+    if lc == kqtc.codegen.session.CLASS_LONG {
+        return left
+    }
+    if rc == kqtc.codegen.session.CLASS_LONG {
+        return right
+    }
+    if left >= 0x100 {
+        return left
+    }
+    if right >= 0x100 {
+        return right
+    }
+    // the widest integer: int8 < uint8 < int16 < uint16 < int32 < uint32
+    var ranks : array<int32> = [0, 2, 4, 6, 1, 3, 5, 7]
+    var li : int32 = cast<int32>(left)
+    var ri : int32 = cast<int32>(right)
+    if li > 7 { li = 2 }
+    if ri > 7 { ri = 2 }
+    if ranks[ri] > ranks[li] {
+        return right
+    }
+    return left
+}
+
+fn _is_small(v : Val) -> bool {
+    return v.kind == kqtc.codegen.expr.LIT and not v.is_float and not v.is_text and not v.is_nil and v.int_value >= -128 and v.int_value <= 127
+}
+
+fn _generic(kind : enum kqtc.frontend.ast.NodeKind) -> string {
+    if kind == kqtc.frontend.ast.NodeKind.OP_PLUS { return "ADD" }
+    if kind == kqtc.frontend.ast.NodeKind.OP_MINUS { return "SUB" }
+    if kind == kqtc.frontend.ast.NodeKind.OP_MUL { return "MUL" }
+    if kind == kqtc.frontend.ast.NodeKind.OP_DIV { return "DIV" }
+    if kind == kqtc.frontend.ast.NodeKind.OP_FLOORDIV { return "FDIV" }
+    if kind == kqtc.frontend.ast.NodeKind.OP_MOD { return "MOD" }
+    if kind == kqtc.frontend.ast.NodeKind.OP_SHL { return "SHL" }
+    if kind == kqtc.frontend.ast.NodeKind.OP_SHR { return "SHR" }
+    if kind == kqtc.frontend.ast.NodeKind.OP_BIT_AND { return "AND" }
+    if kind == kqtc.frontend.ast.NodeKind.OP_BIT_OR { return "OR" }
+    if kind == kqtc.frontend.ast.NodeKind.OP_BIT_XOR { return "XOR" }
+    return ""
+}
+
+/# `left op right` for a statement (`x += v`): the operation on two values. #/
+export fn binary_public(var u : kqtc.codegen.session.Session, at : int32, kind : enum kqtc.frontend.ast.NodeKind, var left : Val, var right : Val, want : int32) -> Val {
+    return kqtc.codegen.expr._binary(u, at, kind, left, right, want)
+}
+
+/# A character joined with a string (`out + digits.char_at(n)`, a `char` -- WCHAR -- or a byte character): the string of that character, as `cast<string>` makes it. #/
+fn _char_as_string(var u : kqtc.codegen.session.Session, v : Val, at : int32) -> Val {
+    if v.kind != kqtc.codegen.expr.SLOT or (v.vm != kqtc.codegen.session.VM_WCHAR and v.vm != kqtc.codegen.session.VM_CHAR) {
+        return v
+    }
+    var d : int32 = v.slot
+    if not v.temp {
+        d = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), d, v.slot, 0)
+    }
+    var k : int32 = u.fb.k_type(kqtc.codegen.session.VM_STRING)
+    _ = u.fb.abx(cast<uint8>(u.op("CAST")), d, cast<uint32>(k))
+    return kqtc.codegen.expr._slot_val(d, kqtc.codegen.session.VM_STRING, true)
+}
+
+/# `left op right` for an arithmetic, bitwise or comparison operator. #/
+fn _binary(var u : kqtc.codegen.session.Session, at : int32, kind : enum kqtc.frontend.ast.NodeKind, var left_given : Val, var right_given : Val, want : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var lw : Val = kqtc.codegen.expr._widened(u, left_given, right_given, kind, at)
+    var rw : Val = kqtc.codegen.expr._widened(u, right_given, left_given, kind, at)
+    if not u.going() {
+        return none
+    }
+    // a pointer or a variant in a calculation is the number it points to or holds (guide 12)
+    var left : Val = kqtc.codegen.expr._as_number(u, lw, rw, at)
+    var right : Val = kqtc.codegen.expr._as_number(u, rw, left, at)
+    if not u.going() {
+        return none
+    }
+    if u.s.chosen_operator.contains(at) and u.s.fn_ext_type.contains(u.s.chosen_operator[at]) {
+        // An operator an extension gives a struct or an enum.
+        return kqtc.codegen.expr._extension_operator(u, at, kind, u.s.chosen_operator[at], left, right)
+    }
+    if left.lang >= 0 and left.kind == kqtc.codegen.expr.SLOT {
+        var cls : int32 = kqtc.frontend.sema.class_of(u.s, kqtc.codegen.expr.through_pointer(u, left.lang))
+        if cls >= 0 and (u.s.chosen_operator.contains(at) or not kqtc.codegen.expr._is_comparison(kind) or (right.lang >= 0 and kqtc.frontend.sema.class_of(u.s, kqtc.codegen.expr.through_pointer(u, right.lang)) < 0)) {
+            return kqtc.codegen.expr._class_operator(u, at, kind, cls, left, right)
+        }
+    }
+    if kqtc.codegen.expr._is_comparison(kind) {
+        return kqtc.codegen.expr._compare(u, at, kind, left, right)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.OP_PLUS and left.lang >= 0 and right.lang >= 0 and (kqtc.codegen.expr.code_of(u, left.lang) == kqtc.frontend.syntax.SYN_ARRAY or kqtc.codegen.expr.code_of(u, left.lang) == kqtc.frontend.syntax.SYN_LIST) {
+        // `a + b` on arrays: a copy of `a`, `b` appended to it (base's `__koloq_array_extend`)
+        var a : Val = kqtc.codegen.expr.in_slot(u, left, kqtc.codegen.session.VM_NONE, at)
+        var b : Val = kqtc.codegen.expr.in_slot(u, right, kqtc.codegen.session.VM_NONE, at)
+        // the sum grows (a slice of a fixed array is fixed: `aclone` would keep it so): a growing array of the element type, `a`'s elements copied in
+        var grown : int32 = u.s.types.add(kqtc.frontend.syntax.SYN_ARRAY, -1)
+        u.s.types.set_children(grown, [u.s.types.child(kqtc.frontend.sema.true_type(u.s, left.lang), 0)])
+        var gvm : uint32 = kqtc.codegen.expr.vm_of(u, grown, at)
+        if not u.going() {
+            return none
+        }
+        var d : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        var count : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abc(cast<uint8>(u.op("LEN")), count, a.slot, 0)
+        _ = u.fb.abc_k("NEWARR", d, u.fb.k_type(gvm), 1, count, true)
+        _ = u.fb.abc(cast<uint8>(u.op("ACOPY")), d, a.slot, 0)
+        kqtc.codegen.expr.release(u, d + 1)
+        kqtc.codegen.expr.done(u, a)
+        var w : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), w + 1, d, 0)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), w + 2, b.slot, 0)
+        u.fb.touch(w + 2)
+        kqtc.codegen.expr.done(u, b)
+        u.external_function("__koloq_array_extend")
+        _ = u.fb.call(w, "__koloq_array_extend", 2)
+        kqtc.codegen.expr.release(u, d + 1)
+        var out : Val = kqtc.codegen.expr._slot_val(d, gvm, true)
+        out.lang = grown
+        return out
+    }
+    // the type of the operation: the analysis's (spec 5.3: two integers of different signs take the
+    // smallest signed type holding both -- `u8 * i8` is an int16, -600, not a uint8); else the wider
+    // operand, a literal taking the other's type
+    var t : uint32 = kqtc.codegen.expr._promote(u, left.vm, right.vm)
+    var analysed : int32 = -1
+    if left.kind == kqtc.codegen.expr.SLOT and right.kind == kqtc.codegen.expr.SLOT and left.lang >= 0 and right.lang >= 0 and not kqtc.codegen.expr._is_comparison(kind) and kind != kqtc.frontend.ast.NodeKind.OP_SHL and kind != kqtc.frontend.ast.NodeKind.OP_SHR {
+        var lc : uint16 = kqtc.codegen.expr.code_of(u, left.lang)
+        var rc : uint16 = kqtc.codegen.expr.code_of(u, right.lang)
+        var holding : uint16 = kqtc.frontend.sema.NO_TYPE
+        if kqtc.frontend.sema.is_signed_int(lc) and kqtc.frontend.sema.is_unsigned_int(rc) {
+            holding = kqtc.frontend.sema.signed_holding(lc, rc)
+        } else if kqtc.frontend.sema.is_unsigned_int(lc) and kqtc.frontend.sema.is_signed_int(rc) {
+            holding = kqtc.frontend.sema.signed_holding(rc, lc)
+        }
+        if holding != kqtc.frontend.sema.NO_TYPE {
+            analysed = kqtc.frontend.sema.primitive(u.s, holding)
+            var avm : uint32 = kqtc.codegen.expr.vm_of(u, analysed, at)
+            if not u.going() {
+                return none
+            }
+            t = avm
+        }
+    }
+    if left.kind == kqtc.codegen.expr.LIT and right.kind == kqtc.codegen.expr.SLOT and not left.is_text and analysed < 0 {
+        t = right.vm
+        if left.is_float and u.class_of(t) != kqtc.codegen.session.CLASS_FLOAT {
+            t = kqtc.codegen.expr._promote(u, left.vm, right.vm)
+        }
+    } else if right.kind == kqtc.codegen.expr.LIT and left.kind == kqtc.codegen.expr.SLOT and not right.is_text and analysed < 0 {
+        t = left.vm
+        if right.is_float and u.class_of(t) != kqtc.codegen.session.CLASS_FLOAT {
+            t = kqtc.codegen.expr._promote(u, left.vm, right.vm)
+        }
+    }
+    if (kind == kqtc.frontend.ast.NodeKind.OP_SHL or kind == kqtc.frontend.ast.NodeKind.OP_SHR) and left.kind == kqtc.codegen.expr.SLOT {
+        // a shift has the type of the value shifted, whatever the count's (spec 5.3): `u8 << 1` wraps to 8 bits
+        t = left.vm
+    } else if (kind == kqtc.frontend.ast.NodeKind.OP_SHL or kind == kqtc.frontend.ast.NodeKind.OP_SHR) and left.kind == kqtc.codegen.expr.LIT and not left.is_float and right.kind == kqtc.codegen.expr.SLOT {
+        // a literal shifted too, in its own type (a cast's, or the one its context wants): `cast<int64>(1) << bits`
+        // took the int32 of `bits`, and 1 << 32 was 1 (every enum member cast by the compiler run on kqvm came out -1)
+        if left.vm <= kqtc.codegen.session.VM_UINT64 {
+            t = left.vm
+        }
+    }
+    var cls : int32 = u.class_of(t)
+    if kind == kqtc.frontend.ast.NodeKind.OP_MUL and ((left.is_text or u.class_of(left.vm) == kqtc.codegen.session.CLASS_STRING) or (right.is_text or u.class_of(right.vm) == kqtc.codegen.session.CLASS_STRING)) {
+        return kqtc.codegen.expr._repeat_string(u, at, left, right)
+    }
+    if cls == kqtc.codegen.session.CLASS_STRING {
+        if kind != kqtc.frontend.ast.NodeKind.OP_PLUS {
+            u.stop(at, "operator on strings other than +")
+            return none
+        }
+        if left.kind == kqtc.codegen.expr.LIT and left.is_text and right.kind == kqtc.codegen.expr.LIT and right.is_text {
+            // two literals joined at compile time: a constant written over many lines (`const _TABLE : string = "..." + "..."`)
+            // is one string, not a SCAT per line at each of its reads
+            var joined : Val = Val(kqtc.codegen.expr.LIT)
+            joined.is_text = true
+            joined.text = left.text + right.text
+            joined.vm = kqtc.codegen.session.VM_STRING
+            return joined
+        }
+        var a : Val = kqtc.codegen.expr._char_as_string(u, kqtc.codegen.expr.in_slot(u, left, kqtc.codegen.session.VM_STRING, at), at)
+        var b : Val = kqtc.codegen.expr._char_as_string(u, kqtc.codegen.expr.in_slot(u, right, kqtc.codegen.session.VM_STRING, at), at)
+        if u.class_of(a.vm) != kqtc.codegen.session.CLASS_STRING or u.class_of(b.vm) != kqtc.codegen.session.CLASS_STRING {
+            u.stop(at, "a string joined with a value that is not one")
+            return none
+        }
+        var d : int32 = kqtc.codegen.expr._result_slot(u, a, b, at)
+        _ = u.fb.abc(cast<uint8>(u.op("SCAT")), d, a.slot, b.slot)
+        return kqtc.codegen.expr._slot_val(d, kqtc.codegen.session.VM_STRING, true)
+    }
+    if cls != kqtc.codegen.session.CLASS_INT and cls != kqtc.codegen.session.CLASS_LONG and cls != kqtc.codegen.session.CLASS_FLOAT {
+        u.stop(at, "arithmetic on values of a type that is not a number")
+        return none
+    }
+    if left.kind == kqtc.codegen.expr.LIT and right.kind == kqtc.codegen.expr.LIT {
+        // both constant: folded
+        return kqtc.codegen.expr._fold(u, at, kind, left, right, t)
+    }
+    var base : string = kqtc.codegen.expr._generic(kind)
+    if (kind == kqtc.frontend.ast.NodeKind.OP_DIV or kind == kqtc.frontend.ast.NodeKind.OP_MOD) and u.is_unsigned(t) and cls != kqtc.codegen.session.CLASS_FLOAT {
+        base = base + "U"
+    }
+    if kind == kqtc.frontend.ast.NodeKind.OP_SHR and u.is_unsigned(t) {
+        base = "SHRU"
+    }
+    var a : Val = kqtc.codegen.expr.as_type(u, left, t, at)
+    var typed : int32 = -1
+    if base == "DIVU" or base == "MODU" {
+        typed = u.op(base + "32")
+        if cls == kqtc.codegen.session.CLASS_LONG {
+            typed = u.op(base + "64")
+        }
+    } else {
+        typed = u.op_for(base, t)
+    }
+    if typed < 0 {
+        u.stop(at, "operator " + base + " on this type")
+        return none
+    }
+    if kqtc.codegen.expr._is_small(right) and cls != kqtc.codegen.session.CLASS_FLOAT and base != "DIVU" and base != "MODU" and base != "SHRU" {
+        var k_op : int32 = u.op_for(base, t)
+        var k_typed : int32 = -1
+        if k_op >= 0 {
+            k_typed = kqtc.format.opcode.lookup_typed(kqtc.format.opcode.typed_name(cast<uint8>(k_op)) + "K")
+        }
+        if k_typed >= 0 {
+            var d : int32 = kqtc.codegen.expr._result_slot(u, a, Val(kqtc.codegen.expr.LIT), at)
+            _ = u.fb.abk(cast<uint8>(k_typed), d, a.slot, cast<int32>(right.int_value))
+            kqtc.codegen.expr._narrow(u, d, t)
+            return kqtc.codegen.expr._slot_val(d, t, true)
+        }
+    }
+    var b : Val = kqtc.codegen.expr.as_type(u, right, t, at)
+    var d : int32 = kqtc.codegen.expr._result_slot(u, a, b, at)
+    _ = u.fb.abc(cast<uint8>(typed), d, a.slot, b.slot)
+    kqtc.codegen.expr._narrow(u, d, t)
+    return kqtc.codegen.expr._slot_val(d, t, true)
+}
+
+/# `v`, an operand of a calculation beside `other`: a pointer to a number read through (`q * 10`), a variant read as
+   the number it holds (`3 * fixed`), each by `cast` to that number's type; any other value as it is. #/
+fn _as_number(var u : kqtc.codegen.session.Session, v : Val, other : Val, at : int32) -> Val {
+    if v.kind != kqtc.codegen.expr.SLOT or v.vm == kqtc.codegen.session.VM_NONE {
+        return v
+    }
+    var to : uint32 = kqtc.codegen.session.VM_NONE
+    var lang : int32 = -1
+    var other_pointer : bool = other.is_nil or (other.lang >= 0 and kqtc.codegen.expr.code_of(u, other.lang) == kqtc.frontend.syntax.SYN_POINTER)
+    if v.lang >= 0 and kqtc.codegen.expr.code_of(u, v.lang) == kqtc.frontend.syntax.SYN_POINTER and not other_pointer {
+        // (two pointers, or a pointer and nil, compare as addresses)
+        var pointee : int32 = kqtc.codegen.expr.through_pointer(u, v.lang)
+        var pvm : uint32 = kqtc.codegen.expr.vm_of(u, pointee, at)
+        var pc : int32 = u.class_of(pvm)
+        if pc == kqtc.codegen.session.CLASS_INT or pc == kqtc.codegen.session.CLASS_LONG or pc == kqtc.codegen.session.CLASS_FLOAT {
+            to = pvm
+            lang = pointee
+        }
+    } else if u.is_variant(v.vm) {
+        var ovm : uint32 = other.vm
+        if other.kind == kqtc.codegen.expr.LIT {
+            ovm = kqtc.codegen.expr._literal_vm(other)
+        }
+        var analysed : int32 = u.s.type_in(u.s.expr_type, at)
+        if analysed >= 0 {
+            var avm : uint32 = kqtc.codegen.expr.vm_of(u, kqtc.frontend.sema.true_type(u.s, analysed), at)
+            var ac : int32 = u.class_of(avm)
+            if ac == kqtc.codegen.session.CLASS_INT or ac == kqtc.codegen.session.CLASS_LONG or ac == kqtc.codegen.session.CLASS_FLOAT {
+                ovm = avm
+            }
+        }
+        var oc : int32 = u.class_of(ovm)
+        if oc == kqtc.codegen.session.CLASS_INT or oc == kqtc.codegen.session.CLASS_LONG or oc == kqtc.codegen.session.CLASS_FLOAT {
+            to = ovm
+        }
+    }
+    if to == kqtc.codegen.session.VM_NONE {
+        return v
+    }
+    var d : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), d, v.slot, 0)
+    _ = u.fb.abx(cast<uint8>(u.op("CAST")), d, cast<uint32>(u.fb.k_type(to)))
+    kqtc.codegen.expr.done(u, v)
+    var out : Val = kqtc.codegen.expr._slot_val(d, to, true)
+    out.lang = lang
+    return out
+}
+
+/# The slot of a result: the first temporary operand reused, the temporaries given back, or a new one. #/
+fn _result_slot(var u : kqtc.codegen.session.Session, a : Val, b : Val, at : int32) -> int32 {
+    // the temporaries are at the top: both given back, the result takes the lowest
+    var lowest : int32 = -1
+    if b.kind == kqtc.codegen.expr.SLOT and b.temp {
+        kqtc.codegen.expr.done(u, b)
+        lowest = b.slot
+    }
+    if a.kind == kqtc.codegen.expr.SLOT and a.temp {
+        kqtc.codegen.expr.done(u, a)
+        lowest = a.slot
+    }
+    var d : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    return d
+}
+
+fn _narrow(var u : kqtc.codegen.session.Session, d : int32, t : uint32) {
+    var n : uint32 = u.narrow_of(t)
+    if n != kqtc.codegen.session.VM_NONE {
+        _ = u.fb.abc_slots(cast<uint8>(u.op("NARROW")), d, d, cast<int32>(n), true, false)
+    }
+}
+
+/# `s * n`, `n * s`: the string repeated `n` times (a loop of `str_cat` into a new string). #/
+fn _repeat_string(var u : kqtc.codegen.session.Session, at : int32, left : Val, right : Val) -> Val {
+    var sv : Val = left
+    var nv : Val = right
+    if not (left.is_text or u.class_of(left.vm) == kqtc.codegen.session.CLASS_STRING) {
+        sv = right
+        nv = left
+    }
+    var s : Val = kqtc.codegen.expr.in_slot(u, sv, kqtc.codegen.session.VM_STRING, at)
+    var count : Val = kqtc.codegen.expr.in_slot(u, nv, kqtc.codegen.session.VM_INT32, at)
+    var d : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    var empty : Val = Val(kqtc.codegen.expr.LIT)
+    empty.is_text = true
+    empty.text = ""
+    kqtc.codegen.expr._load_literal(u, empty, d, kqtc.codegen.session.VM_STRING)
+    var i : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.asbx(cast<uint8>(u.op("LOADI")), i, 0)
+    var top : string = u.new_label("__rep_top")
+    var end : string = u.new_label("__rep_end")
+    u.fb.label(top)
+    kqtc.codegen.expr.jump_far(u, cast<uint8>(u.op("JLEI")), count.slot, i, end)
+    _ = u.fb.abc(cast<uint8>(u.op("SCAT")), d, d, s.slot)
+    _ = u.fb.abk(cast<uint8>(u.op("ADDIK")), i, i, 1)
+    _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, top)
+    u.fb.label(end)
+    kqtc.codegen.expr.release(u, d + 1)
+    kqtc.codegen.expr.done(u, count)
+    kqtc.codegen.expr.done(u, s)
+    var out : Val = kqtc.codegen.expr._slot_val(d, kqtc.codegen.session.VM_STRING, true)
+    out.fresh = true
+    return out
+}
+
+/# Two literals combined at compile time. #/
+fn _fold(var u : kqtc.codegen.session.Session, at : int32, kind : enum kqtc.frontend.ast.NodeKind, left : Val, right : Val, t : uint32) -> Val {
+    var out : Val = Val(kqtc.codegen.expr.LIT)
+    out.vm = t
+    if u.class_of(t) == kqtc.codegen.session.CLASS_FLOAT or left.is_float or right.is_float {
+        var a : float64 = left.float_value
+        if not left.is_float { a = cast<float64>(left.int_value) }
+        var b : float64 = right.float_value
+        if not right.is_float { b = cast<float64>(right.int_value) }
+        out.is_float = true
+        if kind == kqtc.frontend.ast.NodeKind.OP_PLUS { out.float_value = a + b }
+        else if kind == kqtc.frontend.ast.NodeKind.OP_MINUS { out.float_value = a - b }
+        else if kind == kqtc.frontend.ast.NodeKind.OP_MUL { out.float_value = a * b }
+        else if kind == kqtc.frontend.ast.NodeKind.OP_DIV and b != 0.0 { out.float_value = a / b }
+        else if kind == kqtc.frontend.ast.NodeKind.OP_FLOORDIV and b != 0.0 {
+            var q : float64 = a / b
+            var fl : float64 = cast<float64>(cast<int64>(q))
+            if fl > q { fl = fl - 1.0 }
+            out.float_value = fl
+        }
+        else if kind == kqtc.frontend.ast.NodeKind.OP_MOD and b != 0.0 { out.float_value = a % b }   // the VM's `%` on floats: C's fmod, exact (`1e17 % 3.0` is 1.0)
+        else {
+            u.stop(at, "constant float operation the generator does not fold")
+        }
+        if u.class_of(t) != kqtc.codegen.session.CLASS_FLOAT {
+            out.vm = kqtc.codegen.session.VM_FLOAT64
+        } else if t == kqtc.codegen.session.VM_FLOAT32 {
+            out.float_value = cast<float64>(cast<float32>(out.float_value))   // computed as float32 values are (`G + G`)
+        }
+        return out
+    }
+    var a : int64 = left.int_value
+    var b : int64 = right.int_value
+    if kind == kqtc.frontend.ast.NodeKind.OP_PLUS { out.int_value = a + b }
+    else if kind == kqtc.frontend.ast.NodeKind.OP_MINUS { out.int_value = a - b }
+    else if kind == kqtc.frontend.ast.NodeKind.OP_MUL { out.int_value = a * b }
+    else if kind == kqtc.frontend.ast.NodeKind.OP_DIV and b != 0 { out.int_value = a / b }
+    else if kind == kqtc.frontend.ast.NodeKind.OP_MOD and b != 0 { out.int_value = a % b }
+    else if kind == kqtc.frontend.ast.NodeKind.OP_FLOORDIV and b != 0 {
+        var q : int64 = a / b
+        if a % b != 0 and ((a < 0) != (b < 0)) { q = q - 1 }
+        out.int_value = q
+    }
+    else if kind == kqtc.frontend.ast.NodeKind.OP_SHL { out.int_value = a << b }
+    else if kind == kqtc.frontend.ast.NodeKind.OP_SHR and u.is_unsigned(t) { out.int_value = cast<int64>(cast<uint64>(a) >> cast<uint64>(b)) }   // logical: `m >> 60` of a uint64 is 15
+    else if kind == kqtc.frontend.ast.NodeKind.OP_SHR { out.int_value = a >> b }
+    else if kind == kqtc.frontend.ast.NodeKind.OP_BIT_AND { out.int_value = a & b }
+    else if kind == kqtc.frontend.ast.NodeKind.OP_BIT_OR { out.int_value = a | b }
+    else if kind == kqtc.frontend.ast.NodeKind.OP_BIT_XOR { out.int_value = a ^ b }
+    else {
+        u.stop(at, "constant operation the generator does not fold")
+    }
+    return out
+}
+
+fn _unary(var u : kqtc.codegen.session.Session, at : int32, kind : enum kqtc.frontend.ast.NodeKind, var v : Val) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    if v.kind == kqtc.codegen.expr.LIT {
+        var out : Val = v
+        match (kind) {
+            kqtc.frontend.ast.NodeKind.OP_NEG: {
+                if v.is_float {
+                    out.float_value = 0.0 - v.float_value
+                } else {
+                    out.int_value = 0 - v.int_value
+                }
+            }
+            kqtc.frontend.ast.NodeKind.OP_NOT: {
+                if v.int_value != 0 { out.int_value = 0 } else { out.int_value = 1 }
+                out.vm = kqtc.codegen.session.VM_BOOL
+            }
+            _: out.int_value = -1 - v.int_value
+        }
+        return out
+    }
+    if u.s.chosen_operator.contains(at) and (kind == kqtc.frontend.ast.NodeKind.OP_NEG or kind == kqtc.frontend.ast.NodeKind.OP_BIT_NOT) {
+        // an object's own `-` or `~` (spec 8.9 rule 7)
+        var decl : int32 = u.s.chosen_operator[at]
+        var cls : int32 = v.lang >= 0 ? kqtc.frontend.sema.class_of(u.s, v.lang) : -1
+        if cls < 0 {
+            cls = kqtc.codegen.expr.owner_of(u, decl)
+        }
+        var rvm : uint32 = kqtc.codegen.expr.vm_of(u, u.s.fn_return[decl], at)
+        if not u.going() {
+            return none
+        }
+        var made : Val = kqtc.codegen.expr.object_unary(u, at, decl, cls, v, rvm)
+        made.lang = u.s.fn_return[decl]
+        return made
+    }
+    var t : uint32 = v.vm
+    var d : int32 = -1
+    if v.temp {
+        d = v.slot
+    } else {
+        d = kqtc.codegen.expr.temp(u, 1, at)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.OP_NOT {
+        // a boolean: 1 - v leaves a bool-tagged slot through XOR with 1 on an int: write it as `eq d, v, 0`
+        var zero : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abx(cast<uint8>(u.op("LOADK")), zero, cast<uint32>(u.fb.k_int(kqtc.codegen.session.VM_BOOL, 0)))
+        _ = u.fb.abc(cast<uint8>(u.op("EQI")), d, v.slot, zero)
+        u.frame.free(zero, 1)
+        return kqtc.codegen.expr._slot_val(d, kqtc.codegen.session.VM_BOOL, true)
+    }
+    var typed : int32 = -1
+    if kind == kqtc.frontend.ast.NodeKind.OP_NEG {
+        typed = u.op_for("NEG", t)
+    } else {
+        typed = u.op_for("NOT", t)
+    }
+    if typed < 0 {
+        u.stop(at, "unary operator on this type")
+        return none
+    }
+    _ = u.fb.abc(cast<uint8>(typed), d, v.slot, 0)
+    kqtc.codegen.expr._narrow(u, d, t)
+    return kqtc.codegen.expr._slot_val(d, t, true)
+}
+
+/# `cast<T>(v)`: the value of the node's operand converted in a temporary. #/
+/# The bits of the VM integer type `t` (VM_INT8..VM_UINT64), 0 for another type. #/
+fn _int_bits(t : uint32) -> int32 {
+    if t > kqtc.codegen.session.VM_UINT64 {
+        return 0
+    }
+    var w : uint32 = t % 4
+    if w == 0 { return 8 }
+    if w == 1 { return 16 }
+    if w == 2 { return 32 }
+    return 64
+}
+
+/# Whether the expression `n` is an integer written in the source (`5`, `-1`): not a name of a typed constant. #/
+fn _written_int(u : kqtc.codegen.session.Session, n : int32) -> bool {
+    if n < 0 {
+        return false
+    }
+    var k : enum kqtc.frontend.ast.NodeKind = u.s.tree.kinds[n]
+    if k == kqtc.frontend.ast.NodeKind.LIT_INT {
+        return true
+    }
+    if k != kqtc.frontend.ast.NodeKind.EXPR {
+        return false
+    }
+    var parts : array<int32> = u.s.tree.children(n, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() == 1 {
+        return kqtc.codegen.expr._written_int(u, parts[0])
+    }
+    return parts.len() == 2 and u.s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.LIT_INT and u.s.tree.kinds[parts[1]] == kqtc.frontend.ast.NodeKind.OP_NEG
+}
+
+/# The integer `value` of the VM type `from` cast to the integer VM type `to`, as the VM does it (guide 8.2): the other signedness of the same width reinterprets the bits, anything else saturates to the bounds of `to`. #/
+fn _fold_int_cast(src : uint32, to : uint32, value : int64) -> int64 {
+    var bits : int32 = kqtc.codegen.expr._int_bits(to)
+    if bits == 0 {
+        return value
+    }
+    var to_signed : bool = to <= kqtc.codegen.session.VM_INT64
+    if bits == 64 {
+        // a negative value of a narrower signed type into uint64 saturates to 0 (`cast<uint64>(E.LOW)`);
+        // anything else keeps its bits (a uint64 literal above int64)
+        if not to_signed and value < 0 and kqtc.codegen.expr._int_bits(src) < 64 and src <= kqtc.codegen.session.VM_INT64 {
+            return 0
+        }
+        return value
+    }
+    var span : int64 = cast<int64>(1) << bits
+    if kqtc.codegen.expr._int_bits(src) == bits and src <= kqtc.codegen.session.VM_UINT64 and (src <= kqtc.codegen.session.VM_INT64) != to_signed {
+        var low : int64 = value & (span - 1)
+        if to_signed and low >= span / 2 {
+            return low - span
+        }
+        return low
+    }
+    var lo : int64 = 0
+    var hi : int64 = span - 1
+    if to_signed {
+        lo = -(span / 2)
+        hi = span / 2 - 1
+    }
+    if value < lo { return lo }
+    if value > hi { return hi }
+    return value
+}
+
+fn _cast(var u : kqtc.codegen.session.Session, at : int32) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var to_lang : int32 = u.s.type_in(u.s.expr_type, at)
+    if to_lang < 0 {
+        u.stop(at, "cast whose type the analysis did not resolve")
+        return none
+    }
+    var to : uint32 = kqtc.codegen.expr.vm_of(u, kqtc.frontend.sema.true_type(u.s, to_lang), at)
+    if not u.going() {
+        return none
+    }
+    // the operand in its own type (a constant `U : uint8` cast to int8 shares its bits: compiled as an int8
+    // it saturated to 127), the destination's when the analysis typed it by the cast alone (a literal)
+    var operand : int32 = u.s.tree.child(at, kqtc.frontend.ast.Role.VALUE)
+    var from_lang : int32 = u.s.type_in(u.s.expr_type, operand)
+    if (from_lang < 0 or kqtc.codegen.expr.code_of(u, from_lang) == kqtc.frontend.syntax.SYN_LIST) and kqtc.codegen.expr._has_list(u, operand) {
+        from_lang = to_lang     // a list is built as the array it is cast to (`cast<array<int32>>([1, 2, 3])`)
+    }
+    var v : Val = kqtc.codegen.expr.compile(u, operand, from_lang)
+    if not u.going() {
+        return none
+    }
+    if u.s.key_text_casts.contains(at) {
+        // a map's bool or enum key, read back from its text (`keys()` of stdext)
+        if to == kqtc.codegen.session.VM_BOOL {
+            var word : Val = Val(kqtc.codegen.expr.LIT)
+            word.is_text = true
+            word.text = "true"
+            word.vm = kqtc.codegen.session.VM_STRING
+            var said : Val = kqtc.codegen.expr._compare(u, at, kqtc.frontend.ast.NodeKind.OP_EQ, v, word)
+            said.lang = to_lang
+            return said
+        }
+        // an enum: the number the text holds, then the member it is
+        var held : Val = kqtc.codegen.expr.in_slot(u, v, kqtc.codegen.session.VM_NONE, at)
+        var k : int32 = held.slot
+        if not held.temp {
+            k = kqtc.codegen.expr.temp(u, 1, at)
+            _ = u.fb.abc(cast<uint8>(u.op("MOVE")), k, held.slot, 0)
+        }
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), k, cast<uint32>(u.fb.k_type(kqtc.codegen.session.VM_INT32)))
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), k, cast<uint32>(u.fb.k_type(to)))
+        var member : Val = kqtc.codegen.expr._slot_val(k, to, true)
+        member.lang = to_lang
+        return member
+    }
+    if u.s.composite_texts.contains(at) {
+        // `cast<string>(v)` of a struct, a tuple, an array: its text, part by part
+        var whole : Val = kqtc.codegen.expr.value_text(u, v, u.s.composite_texts[at], at, false)
+        whole.lang = to_lang
+        return whole
+    }
+    if u.s.text_operators.contains(at) {
+        // `cast<string>(o)`: the text its class's `operator string` gives
+        var text : Val = kqtc.codegen.expr.object_text(u, at, u.s.text_operators[at], u.s.text_classes[at], v)
+        text.lang = to_lang
+        return text
+    }
+    if u.s.enum_text_casts.contains(at) {
+        var from_true : int32 = u.s.enum_text_casts[at]
+        // `cast<string>(e)`: the name of its member, as `"{e}"` shows it
+        var held_e : Val = kqtc.codegen.expr.in_slot(u, v, kqtc.codegen.session.VM_NONE, at)
+        var te : int32 = held_e.slot
+        if not held_e.temp {
+            te = kqtc.codegen.expr.temp(u, 1, at)
+            _ = u.fb.abc(cast<uint8>(u.op("MOVE")), te, held_e.slot, 0)
+        }
+        kqtc.codegen.expr.enum_text(u, te, from_true, at)
+        var named : Val = kqtc.codegen.expr._slot_val(te, kqtc.codegen.session.VM_STRING, true)
+        named.lang = to_lang
+        return named
+    }
+    // a literal the analysis did not type, and an enum member, convert as the int32 they are to the
+    // VM (`cast<uint32>(-1)` shares the bits: 4294967295; `cast<uint8>(-1)` narrows: 0)
+    var src_vm : uint32 = v.vm
+    if v.kind == kqtc.codegen.expr.LIT and not v.is_float and (src_vm >= 0x100 or src_vm == kqtc.codegen.session.VM_NONE or (kqtc.codegen.expr._written_int(u, operand) and kqtc.codegen.expr._int_bits(src_vm) < 32)) {
+        src_vm = kqtc.codegen.session.VM_INT32
+    }
+    if v.kind == kqtc.codegen.expr.LIT and not v.is_text and not v.is_nil and u.class_of(to) != kqtc.codegen.session.CLASS_STRING {
+        var out : Val = v
+        if u.class_of(to) == kqtc.codegen.session.CLASS_FLOAT and not v.is_float {
+            out.is_float = true
+            out.float_value = cast<float64>(v.int_value)
+        } else if u.class_of(to) != kqtc.codegen.session.CLASS_FLOAT and v.is_float {
+            out.is_float = false
+            out.int_value = cast<int64>(v.float_value)
+            if to == kqtc.codegen.session.VM_UINT64 and v.float_value >= 9223372036854775808.0 and v.float_value < 18446744073709551616.0 {
+                // past the int64 range: the uint64's bits (`cast<uint64>(1e19 as float32)` = 9999999980506447872)
+                out.int_value = cast<int64>(v.float_value - 9223372036854775808.0) ^ (-9_223_372_036_854_775_807 - 1)
+                src_vm = kqtc.codegen.session.VM_UINT64
+            }
+        }
+        if out.is_float and (to == kqtc.codegen.session.VM_FLOAT32 or v.vm == kqtc.codegen.session.VM_FLOAT32) {
+            // through a float32: its value rounds to one (`cast<float64>(cast<float32>(0.1))`)
+            out.float_value = cast<float64>(cast<float32>(out.float_value))
+        }
+        if not out.is_float and to <= kqtc.codegen.session.VM_UINT64 {
+            // folded as the VM converts (guide 8.2): a narrowing cast saturates, a cast to the other
+            // signedness of the same width reinterprets (`cast<uint8>(257)` = 255, `cast<int8>(200)` = 127)
+            out.int_value = kqtc.codegen.expr._fold_int_cast(src_vm, to, out.int_value)
+        }
+        out.vm = to
+        return out
+    }
+    var s : Val = kqtc.codegen.expr.in_slot(u, v, kqtc.codegen.session.VM_NONE, at)
+    if u.widened.contains(at) and s.vm == kqtc.codegen.session.VM_INT32 and to == kqtc.codegen.session.VM_INT64 and (s.temp or u.widened[at]) {
+        // read by the int64 operation it feeds as it is (`_mark_widened`): no copy, no CAST -- unless the other
+        // operand is no int64 (`_binary` makes the CAST then); a variable only when the other operand runs no code
+        // that could change it before the operation reads it
+        var as_long : Val = s
+        as_long.vm = to
+        as_long.lang = to_lang
+        as_long.widen = true
+        return as_long
+    }
+    var d : int32 = s.slot
+    if not s.temp {
+        d = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), d, s.slot, 0)
+    }
+    var cast_type : uint32 = to
+    var to_true : int32 = kqtc.frontend.sema.true_type(u.s, to_lang)
+    if to == kqtc.codegen.session.VM_ACTOR_REF and to_true >= 0 and u.s.types.codes[to_true] == kqtc.frontend.syntax.SYN_CLASS_INSTANCE {
+        // a cast to an actor class (`cast<Peer>(a)`): the VM checks the actor's class through the registry, the reference stays one
+        cast_type = kqtc.codegen.vmtypes.convert_decl(u.typing, kqtc.frontend.sema.class_of(u.s, to_true))
+        if not u.check_u1(at) {
+            return none
+        }
+    }
+    if u.s.variant_casts.contains(at) {
+        // `cast<T>(v)` of a variant: TypeCastException when it holds another member
+        kqtc.codegen.expr._check_variant_member(u, d, to, at)
+    }
+    if u.s.enum_casts.contains(at) {
+        // `cast<E>(n)` of an integer: TypeCastException when no member of E has that value
+        kqtc.codegen.expr._check_enum_value(u, d, to_true, at)
+    }
+    if u.is_variant(s.vm) and u.class_of(to) == kqtc.codegen.session.CLASS_VALUE and not u.is_variant(to) {
+        // a struct or a tuple a variant holds: the pointer to its block, read into slots of its own (`cast` of a
+        // pointer to the value it points to)
+        _ = u.obj.types.pointer_to(to, "")      // the type a variant's slot holds it by (the VM tags a load with it)
+        var held : int32 = kqtc.codegen.expr.temp_of(u, to, at)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), held, d, 0)
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), held, cast<uint32>(u.fb.k_type(to)))
+        var whole : Val = kqtc.codegen.expr._slot_val(held, to, true)
+        whole.lang = to_lang
+        return whole
+    }
+    if (s.vm != to or cast_type != to) and not u.is_variant(to) and not u.is_variant(s.vm) {
+        // a cast to a variant, or of a variant to the member it holds: the value as it is, tagged by its type
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), d, cast<uint32>(u.fb.k_type(cast_type)))
+    }
+    var out : Val = kqtc.codegen.expr._slot_val(d, to, true)
+    out.lang = to_lang
+    return out
+}
+
+/# The value in `slot`, read from a variant as the member `t`: tested with `is`, `root_type_cast_failed` throws
+   TypeCastException when the variant holds another member. #/
+fn _check_variant_member(var u : kqtc.codegen.session.Session, slot : int32, t : uint32, at : int32) {
+    var probe : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), probe, slot, 0)
+    var derives : bool = t >= 0x100 and u.class_of(t) == kqtc.codegen.session.CLASS_REF
+    _ = u.fb.abx(cast<uint8>(u.op(derives ? "ISFROM" : "ISTYPE")), probe, cast<uint32>(u.fb.k_type(t)))
+    var ok : string = u.new_label("__variant_cast_ok")
+    _ = u.fb.jump(cast<uint8>(u.op("JNZ")), probe, ok)
+    // the native throws: it never returns
+    _ = u.fb.call_native(probe, cast<uint32>(kqtc.format.natives.native_id("root_type_cast_failed")), 0)
+    u.fb.label(ok)
+    kqtc.codegen.expr.release(u, probe)
+}
+
+/# The integer in `slot` cast to the enum `t` (a language type): compared with each member's value,
+   `root_enum_cast_failed(value, name)` throws TypeCastException naming both when none has it. #/
+/# The value of the enum `t` in `slot` made its text in place: the name of its member, or its number when no member has
+   it (`cast<E>(7)`). Each member compared in turn, its name a constant. #/
+export fn enum_text(var u : kqtc.codegen.session.Session, slot : int32, t : int32, at : int32) {
+    var done : string = u.new_label("__enum_text_done")
+    var probe : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    var k : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), probe, slot, 0)
+    _ = u.fb.abx(cast<uint8>(u.op("CAST")), probe, cast<uint32>(u.fb.k_type(kqtc.codegen.session.VM_INT64)))
+    var named : array<string> = []
+    var labels : array<string> = []
+    if t >= 0 and u.s.types.decls[t] >= 0 {
+        for var member in u.s.tree.children(u.s.types.decls[t], kqtc.frontend.ast.Role.VALUES) {
+            if u.s.tree.kinds[member] == kqtc.frontend.ast.NodeKind.ENUM_VALUE and u.s.tree.has_int(member, kqtc.frontend.ast.Attr.VALUE_INT) {
+                var here : string = u.new_label("__enum_text_member")
+                _ = u.fb.abx(cast<uint8>(u.op("LOADK")), k, cast<uint32>(u.fb.k_int(kqtc.codegen.session.VM_INT64, u.s.tree.int_value(member, kqtc.frontend.ast.Attr.VALUE_INT))))
+                kqtc.codegen.expr.jump_far(u, cast<uint8>(u.op("JEQI")), probe, k, here)
+                named.append(u.s.tree.name_of(member))
+                labels.append(here)
+            }
+        }
+    }
+    // no member has it: its number
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), slot, probe, 0)
+    _ = u.fb.abx(cast<uint8>(u.op("CAST")), slot, cast<uint32>(u.fb.k_type(kqtc.codegen.session.VM_STRING)))
+    _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, done)
+    var i : int32 = 0
+    while i < labels.len() {
+        u.fb.label(labels[i])
+        _ = u.fb.abx(cast<uint8>(u.op("LOADK")), slot, cast<uint32>(u.fb.k_string(u.obj.string_constant(named[i]))))
+        _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, done)
+        i = i + 1
+    }
+    u.fb.label(done)
+    kqtc.codegen.expr.release(u, probe)
+}
+
+/# The type pattern `item` of a `match` tested on the subject `tested`: as `is` on a variant, as `isfrom` on an instance. #/
+export fn pattern_test(var u : kqtc.codegen.session.Session, item : int32, tested : Val, derives : bool) -> Val {
+    var named : Val = kqtc.codegen.expr.compile(u, item, -1)
+    if not u.going() {
+        return named
+    }
+    return kqtc.codegen.expr._type_test(u, item, tested, named, derives)
+}
+
+/# The subject in `slot` (of VM type `source_vm`) read as the type `to_lang` its branch narrowed it to: a member a
+   variant holds (a struct or a tuple read into slots of its own), or the instance as its class. #/
+export fn narrowed(var u : kqtc.codegen.session.Session, slot : int32, source_vm : uint32, to_lang : int32, at : int32) -> Val {
+    var to : uint32 = kqtc.codegen.expr.vm_of(u, kqtc.frontend.sema.true_type(u.s, to_lang), at)
+    var d : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), d, slot, 0)
+    if u.is_variant(source_vm) and u.class_of(to) == kqtc.codegen.session.CLASS_VALUE and not u.is_variant(to) {
+        _ = u.obj.types.pointer_to(to, "")
+        var held : int32 = kqtc.codegen.expr.temp_of(u, to, at)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), held, d, 0)
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), held, cast<uint32>(u.fb.k_type(to)))
+        var whole : Val = kqtc.codegen.expr._slot_val(held, to, true)
+        whole.lang = to_lang
+        return whole
+    }
+    if source_vm != to and not u.is_variant(to) and not u.is_variant(source_vm) {
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), d, cast<uint32>(u.fb.k_type(to)))
+    }
+    var out : Val = kqtc.codegen.expr._slot_val(d, to, true)
+    out.lang = to_lang
+    return out
+}
+
+/# A complete `match` on a variant whose value no branch took: `root_type_cast_failed` throws
+   TypeCastException. #/
+export fn raise_variant_unmatched(var u : kqtc.codegen.session.Session, at : int32) {
+    var w : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.call_native(w, cast<uint32>(kqtc.format.natives.native_id("root_type_cast_failed")), 0)
+    kqtc.codegen.expr.release(u, w)
+}
+
+/# A complete `match` on the enum `t` whose value in `slot` no branch took -- a member no
+   longer the enum's, from a native or another build: `root_enum_cast_failed(value, name)`
+   throws TypeCastException naming both. #/
+export fn raise_enum_unmatched(var u : kqtc.codegen.session.Session, slot : int32, t : int32, at : int32) {
+    var w : int32 = kqtc.codegen.expr.temp(u, 3, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), w + 1, slot, 0)
+    var named : string = "?"
+    if t >= 0 and u.s.types.decls[t] >= 0 {
+        named = u.s.tree.name_of(u.s.types.decls[t])
+    }
+    _ = u.fb.abx(cast<uint8>(u.op("LOADK")), w + 2, cast<uint32>(u.fb.k_string(u.obj.string_constant(named))))
+    _ = u.fb.call_native(w, cast<uint32>(kqtc.format.natives.native_id("root_enum_cast_failed")), 2)
+    kqtc.codegen.expr.release(u, w)
+}
+
+fn _check_enum_value(var u : kqtc.codegen.session.Session, slot : int32, t : int32, at : int32) {
+    if t < 0 or u.s.types.decls[t] < 0 {
+        return
+    }
+    var ok : string = u.new_label("__enum_cast_ok")
+    var k : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    var probe : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), probe, slot, 0)
+    _ = u.fb.abx(cast<uint8>(u.op("CAST")), probe, cast<uint32>(u.fb.k_type(kqtc.codegen.session.VM_INT64)))
+    for var member in u.s.tree.children(u.s.types.decls[t], kqtc.frontend.ast.Role.VALUES) {
+        if u.s.tree.kinds[member] == kqtc.frontend.ast.NodeKind.ENUM_VALUE and u.s.tree.has_int(member, kqtc.frontend.ast.Attr.VALUE_INT) {
+            _ = u.fb.abx(cast<uint8>(u.op("LOADK")), k, cast<uint32>(u.fb.k_int(kqtc.codegen.session.VM_INT64, u.s.tree.int_value(member, kqtc.frontend.ast.Attr.VALUE_INT))))
+            kqtc.codegen.expr.jump_far(u, cast<uint8>(u.op("JEQI")), probe, k, ok)
+        }
+    }
+    // the native throws: the value first (on top of the native stack), then the enum's name
+    var w : int32 = kqtc.codegen.expr.temp(u, 3, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), w + 1, slot, 0)
+    var name : uint32 = u.obj.string_constant(u.s.tree.name_of(u.s.types.decls[t]))
+    _ = u.fb.abx(cast<uint8>(u.op("LOADK")), w + 2, cast<uint32>(u.fb.k_string(name)))
+    _ = u.fb.call_native(w, cast<uint32>(kqtc.format.natives.native_id("root_enum_cast_failed")), 2)
+    u.fb.label(ok)
+    kqtc.codegen.expr.release(u, k)
+}
+
+// ----- the text of a value (spec 5.11): what `"{x}"` and `cast<string>(x)` write -----
+
+/# The text `piece` appended to the text in `acc` (`acc` taken when it is -1): the slot holding the whole. #/
+fn _text_join(var u : kqtc.codegen.session.Session, acc : int32, piece : int32) -> int32 {
+    if acc < 0 {
+        return piece
+    }
+    _ = u.fb.abc(cast<uint8>(u.op("SCAT")), acc, acc, piece)
+    kqtc.codegen.expr.release(u, acc + 1)
+    return acc
+}
+
+/# A constant text appended to `acc`. #/
+fn _text_word(var u : kqtc.codegen.session.Session, acc : int32, word : string, at : int32) -> int32 {
+    var w : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abx(cast<uint8>(u.op("LOADK")), w, cast<uint32>(u.fb.k_string(u.obj.string_constant(word))))
+    return kqtc.codegen.expr._text_join(u, acc, w)
+}
+
+/# The text of the value `v`, of the language type `lang`: a number, a bool as itself; a string as itself, or
+   quoted and escaped inside a composite (`quoted`), a char between single quotes there; an enum by its member's
+   name; an object by its `operator string`; a struct, a tuple, an array part by part. A string in a temporary. #/
+export fn value_text(var u : kqtc.codegen.session.Session, v : Val, lang : int32, at : int32, quoted : bool) -> Val {
+    var none : Val = Val(kqtc.codegen.expr.LIT)
+    var tt : int32 = kqtc.frontend.sema.true_type(u.s, lang)
+    var code : uint16 = tt >= 0 ? u.s.types.codes[tt] : kqtc.frontend.syntax.SYN_STRING
+    if code == kqtc.frontend.syntax.SYN_STRUCT or code == kqtc.frontend.syntax.SYN_ENUM or code == kqtc.frontend.syntax.SYN_VARIANT {
+        // an extension's `operator string` replaces the display by default
+        var ext : int32 = kqtc.frontend.sema.extension_string_operator(u.s, tt)
+        if ext >= 0 {
+            return kqtc.codegen.expr.extension_text(u, at, ext, v)
+        }
+    }
+    if code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE {
+        var cls : int32 = kqtc.frontend.sema.class_of(u.s, tt)
+        return kqtc.codegen.expr.object_text(u, at, kqtc.frontend.sema.string_operator(u.s, cls), cls, v)
+    }
+    if code == kqtc.frontend.syntax.SYN_STRUCT or code == kqtc.frontend.syntax.SYN_TUPLE {
+        var held : Val = kqtc.codegen.expr.in_slot(u, v, kqtc.codegen.session.VM_NONE, at)
+        var text : int32 = kqtc.codegen.expr._composite_text(u, held.slot, held.vm, 0, tt, at)
+        kqtc.codegen.expr.done(u, held)
+        return kqtc.codegen.expr._slot_val(text, kqtc.codegen.session.VM_STRING, true)
+    }
+    if code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_LIST {
+        return kqtc.codegen.expr._array_text(u, v, tt, at)
+    }
+    if code == kqtc.frontend.syntax.SYN_VARIANT and kqtc.frontend.sema.variant_shown(u.s, tt) {
+        for var outer in u.showing {
+            if kqtc.frontend.sema.same_type(u.s, outer, tt) {
+                // a variant inside itself (through an array): its function, which calls itself in turn
+                return kqtc.codegen.expr._show_call(u, v, tt, at)
+            }
+        }
+        u.showing.append(tt)
+        var shown : Val = kqtc.codegen.expr._variant_text(u, v, tt, at)
+        _ = u.showing.pop()
+        return shown
+    }
+    if code == kqtc.frontend.syntax.SYN_MAP {
+        return kqtc.codegen.expr._map_text(u, v, tt, at)
+    }
+    var s : Val = kqtc.codegen.expr.in_slot(u, v, kqtc.codegen.session.VM_NONE, at)
+    var d : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), d, s.slot, 0)
+    kqtc.codegen.expr.done(u, s)
+    if code == kqtc.frontend.syntax.SYN_ENUM {
+        kqtc.codegen.expr.enum_text(u, d, tt, at)
+    } else if code == kqtc.frontend.syntax.SYN_STRING and quoted {
+        var w : int32 = kqtc.codegen.expr.temp(u, 2, at)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), w + 1, d, 0)
+        _ = u.fb.call_native(w, cast<uint32>(kqtc.codegen.expr._native_id("root_text_quote")), 1)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), d, w, 0)
+        kqtc.codegen.expr.release(u, w)
+    } else {
+        if u.class_of(s.vm) != kqtc.codegen.session.CLASS_STRING {
+            _ = u.fb.abx(cast<uint8>(u.op("CAST")), d, cast<uint32>(u.fb.k_type(kqtc.codegen.session.VM_STRING)))
+        }
+        if code == kqtc.frontend.syntax.SYN_CHAR and quoted {
+            var q : int32 = kqtc.codegen.expr._text_word(u, -1, "'", at)
+            q = kqtc.codegen.expr._text_join(u, q, d)
+            q = kqtc.codegen.expr._text_word(u, q, "'", at)
+            return kqtc.codegen.expr._slot_val(q, kqtc.codegen.session.VM_STRING, true)
+        }
+    }
+    return kqtc.codegen.expr._slot_val(d, kqtc.codegen.session.VM_STRING, true)
+}
+
+/# The name of the function that writes the text of the variant `tt`. #/
+export fn show_function_name(var u : kqtc.codegen.session.Session, tt : int32) -> string {
+    return "__show_" + u.typing.names.of_type(u.s, tt, true)
+}
+
+/# The text of the variant `v` of the type `tt` by its function (`show_function`), queued for the unit. #/
+fn _show_call(var u : kqtc.codegen.session.Session, v : Val, tt : int32, at : int32) -> Val {
+    var name : string = kqtc.codegen.expr.show_function_name(u, tt)
+    u.show_functions[name] = tt
+    var held : Val = kqtc.codegen.expr.in_slot(u, v, kqtc.codegen.session.VM_NONE, at)
+    var w : int32 = kqtc.codegen.expr.temp(u, 2, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), w + 1, held.slot, 0)
+    _ = u.fb.call(w, name, 1)
+    kqtc.codegen.expr.release(u, w + 1)
+    kqtc.codegen.expr.done(u, held)
+    return kqtc.codegen.expr._slot_val(w, kqtc.codegen.session.VM_STRING, true)
+}
+
+/# The function `name` of the unit that gives the text of its one parameter, a variant of the type `tt`. #/
+export fn show_function(var u : kqtc.codegen.session.Session, name : string, tt : int32) {
+    u.enter(-1, name)
+    var vm : uint32 = kqtc.codegen.expr.vm_of(u, tt, -1)
+    var slot : int32 = cast<int32>(u.fb.param("v", vm, 1))
+    u.frame = kqtc.codegen.frame.Frame(u.fb.first_local_slot())
+    u.fb.return_type = kqtc.codegen.session.VM_STRING
+    var outer : array<int32> = u.showing
+    u.showing = [tt]
+    var shown : Val = kqtc.codegen.expr._variant_text(u, kqtc.codegen.expr._slot_val(slot, vm, false), tt, -1)
+    u.showing = outer
+    if u.going() {
+        _ = u.fb.abc(cast<uint8>(u.op("RET")), shown.slot, 0, 0)
+    }
+    u.leave()
+}
+
+/# The text of the variant `v` of the type `tt`: the text of the member it holds, tested member by member for
+   those the VM's conversion does not write (`Circle { r: 2.0 }`), converted by the VM otherwise. #/
+fn _variant_text(var u : kqtc.codegen.session.Session, v : Val, tt : int32, at : int32) -> Val {
+    var held : Val = kqtc.codegen.expr.in_slot(u, v, kqtc.codegen.session.VM_NONE, at)
+    var out : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    var end : string = u.new_label("__variant_text_end")
+    var e : int32 = 0
+    while e < u.s.types.counts[tt] {
+        var member : int32 = u.s.types.child(tt, e)
+        if kqtc.frontend.sema.shown_apart(u.s, member) {
+            var mvm : uint32 = kqtc.codegen.expr.vm_of(u, kqtc.frontend.sema.true_type(u.s, member), at)
+            if u.class_of(mvm) == kqtc.codegen.session.CLASS_VALUE {
+                _ = u.obj.types.pointer_to(mvm, "")    // a struct a variant holds: by a pointer to it
+            }
+            var next : string = u.new_label("__variant_text_next")
+            var probe : int32 = kqtc.codegen.expr.temp(u, 1, at)
+            _ = u.fb.abc(cast<uint8>(u.op("MOVE")), probe, held.slot, 0)
+            _ = u.fb.abx(cast<uint8>(u.op("ISTYPE")), probe, cast<uint32>(u.fb.k_type(mvm)))
+            _ = u.fb.jump(cast<uint8>(u.op("JZ")), probe, next)
+            kqtc.codegen.expr.release(u, probe)
+            var as_member : Val = kqtc.codegen.expr.narrowed(u, held.slot, held.vm, member, at)
+            var shown : Val = kqtc.codegen.expr.value_text(u, as_member, member, at, false)
+            _ = u.fb.abc(cast<uint8>(u.op("MOVE")), out, shown.slot, 0)
+            kqtc.codegen.expr.release(u, out + 1)
+            _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, end)
+            u.fb.label(next)
+        }
+        e = e + 1
+    }
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), out, held.slot, 0)
+    _ = u.fb.abx(cast<uint8>(u.op("CAST")), out, cast<uint32>(u.fb.k_type(kqtc.codegen.session.VM_STRING)))
+    u.fb.label(end)
+    kqtc.codegen.expr.release(u, out + 1)
+    kqtc.codegen.expr.done(u, held)
+    return kqtc.codegen.expr._slot_val(out, kqtc.codegen.session.VM_STRING, true)
+}
+
+/# The text of the struct or tuple of the type `tt` that starts `base` bytes into the value in `src` (of the VM
+   type `top`): `Name { a: 1, b: "x" }`, `(1, "x")`. The slot of the text. #/
+fn _composite_text(var u : kqtc.codegen.session.Session, src : int32, top : uint32, base : int64, tt : int32, at : int32) -> int32 {
+    var vm : uint32 = kqtc.codegen.expr.vm_of(u, tt, at)
+    var is_struct : bool = u.s.types.codes[tt] == kqtc.frontend.syntax.SYN_STRUCT
+    var names : array<string> = []
+    var langs : array<int32> = []
+    var places : array<int64> = []
+    if is_struct {
+        var decl : int32 = u.s.types.decls[tt]
+        for var field in u.s.tree.children(decl, kqtc.frontend.ast.Role.FIELDS) {
+            var name : string = u.s.name_of(field)
+            var place : array<int64> = u.obj.types.table.struct_field(vm, name)
+            if place.len() > 0 {
+                names.append(name)
+                langs.append(kqtc.frontend.sema.field_type(u.s, field))
+                places.append(place[0])
+            }
+        }
+    } else {
+        var e : int32 = 0
+        while e < u.s.types.counts[tt] {
+            var place : array<int64> = u.obj.types.table.tuple_element(vm, e)
+            if place.len() > 0 {
+                names.append("")
+                langs.append(u.s.types.child(tt, e))
+                places.append(place[0])
+            }
+            e = e + 1
+        }
+    }
+    var acc : int32 = kqtc.codegen.expr._text_word(u, -1, is_struct ? u.s.tree.name_of(u.s.types.decls[tt]) + " {{" : "(", at)
+    var i : int32 = 0
+    while i < names.len() {
+        var lead : string = i == 0 ? "" : ","
+        var gap : string = i == 0 ? "" : ", "
+        if is_struct {
+            gap = lead + " " + names[i] + ": "
+        }
+        acc = kqtc.codegen.expr._text_word(u, acc, gap, at)
+        var pt : int32 = kqtc.frontend.sema.true_type(u.s, langs[i])
+        var piece : int32 = -1
+        if pt >= 0 and (u.s.types.codes[pt] == kqtc.frontend.syntax.SYN_STRUCT or u.s.types.codes[pt] == kqtc.frontend.syntax.SYN_TUPLE) {
+            piece = kqtc.codegen.expr._composite_text(u, src, top, base + places[i], pt, at)
+        } else {
+            var pvm : uint32 = kqtc.codegen.expr.vm_of(u, langs[i], at)
+            var x : int32 = kqtc.codegen.expr.temp_of(u, pvm, at)
+            var f : uint32 = u.fb.field(top, "show{base + places[i]}", cast<uint32>(base + places[i]), pvm)
+            _ = u.fb.get_field(x, src, f, true)
+            var shown : Val = kqtc.codegen.expr.value_text(u, kqtc.codegen.expr._slot_val(x, pvm, true), langs[i], at, true)
+            piece = shown.slot
+        }
+        acc = kqtc.codegen.expr._text_join(u, acc, piece)
+        i = i + 1
+    }
+    var close : string = ")"
+    if is_struct {
+        close = names.len() > 0 ? " }}" : "}}"
+    }
+    return kqtc.codegen.expr._text_word(u, acc, close, at)
+}
+
+/# The text of the array `v` of the type `tt`: its elements between brackets, `[1, 2]`, `[]`. #/
+fn _array_text(var u : kqtc.codegen.session.Session, v : Val, tt : int32, at : int32) -> Val {
+    var arr : Val = kqtc.codegen.expr.in_slot(u, v, kqtc.codegen.session.VM_NONE, at)
+    var acc : int32 = kqtc.codegen.expr._text_word(u, -1, "[", at)
+    var length : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("LEN")), length, arr.slot, 0)
+    var i : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.asbx(cast<uint8>(u.op("LOADI")), i, 0)
+    var start : string = u.new_label("__show_start")
+    var first : string = u.new_label("__show_first")
+    var end : string = u.new_label("__show_end")
+    u.fb.label(start)
+    kqtc.codegen.expr.jump_far(u, cast<uint8>(u.op("JLEI")), length, i, end)
+    var zero : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.asbx(cast<uint8>(u.op("LOADI")), zero, 0)
+    kqtc.codegen.expr.jump_far(u, cast<uint8>(u.op("JEQI")), i, zero, first)
+    var comma : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abx(cast<uint8>(u.op("LOADK")), comma, cast<uint32>(u.fb.k_string(u.obj.string_constant(", "))))
+    _ = u.fb.abc(cast<uint8>(u.op("SCAT")), acc, acc, comma)
+    u.fb.label(first)
+    kqtc.codegen.expr.release(u, zero)
+    var element : int32 = kqtc.codegen.expr.element_of(u, tt)
+    var evm : uint32 = kqtc.codegen.expr.vm_of(u, element, at)
+    var x : int32 = kqtc.codegen.expr.temp_of(u, evm, at)
+    _ = u.fb.abc(cast<uint8>(u.op("GETI")), x, arr.slot, i)
+    var shown : Val = kqtc.codegen.expr.value_text(u, kqtc.codegen.expr._slot_val(x, evm, true), element, at, true)
+    _ = u.fb.abc(cast<uint8>(u.op("SCAT")), acc, acc, shown.slot)
+    kqtc.codegen.expr.release(u, x)
+    _ = u.fb.abk(cast<uint8>(u.op("ADDIK")), i, i, 1)
+    _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, start)
+    u.fb.label(end)
+    kqtc.codegen.expr.done(u, arr)
+    var whole : int32 = kqtc.codegen.expr._text_word(u, acc, "]", at)
+    return kqtc.codegen.expr._slot_val(whole, kqtc.codegen.session.VM_STRING, true)
+}
+
+/# The text of the map `v` of the type `tt`: `{"a": 1, "b": 2}`, its keys in the order of `keys()`, each written as
+   a part (a string quoted, an enum by its name), then its value. The map keeps a key as text or as an integer
+   (`_map_key`): read back from the text of `keys()` to look its value up. #/
+fn _map_text(var u : kqtc.codegen.session.Session, v : Val, tt : int32, at : int32) -> Val {
+    var key_t : int32 = u.s.types.child(tt, 0)
+    var value_t : int32 = u.s.types.child(tt, 1)
+    var kt : int32 = kqtc.frontend.sema.true_type(u.s, key_t)
+    var kcode : uint16 = kt >= 0 ? u.s.types.codes[kt] : kqtc.frontend.syntax.SYN_STRING
+    var kvm : uint32 = kqtc.codegen.expr.vm_of(u, key_t, at)
+    var vvm : uint32 = kqtc.codegen.expr.vm_of(u, value_t, at)
+    var kbase : uint32 = kvm
+    while kbase >= 0x100 and u.obj.types.declared_kind_of(kbase) == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+        kbase = u.obj.types.get(kbase).base_type_id
+    }
+    var m : Val = kqtc.codegen.expr.in_slot(u, v, kqtc.codegen.session.VM_NONE, at)
+    var acc : int32 = kqtc.codegen.expr._text_word(u, -1, "{{", at)
+    var keys : int32 = kqtc.codegen.expr.temp(u, 2, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), keys + 1, m.slot, 0)
+    _ = u.fb.call_native(keys, cast<uint32>(kqtc.codegen.expr._native_id("root_map_keys")), 1)
+    kqtc.codegen.expr.release(u, keys + 1)
+    var length : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("LEN")), length, keys, 0)
+    var i : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.asbx(cast<uint8>(u.op("LOADI")), i, 0)
+    var start : string = u.new_label("__show_map_start")
+    var first : string = u.new_label("__show_map_first")
+    var end : string = u.new_label("__show_map_end")
+    u.fb.label(start)
+    kqtc.codegen.expr.jump_far(u, cast<uint8>(u.op("JLEI")), length, i, end)
+    var zero : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.asbx(cast<uint8>(u.op("LOADI")), zero, 0)
+    kqtc.codegen.expr.jump_far(u, cast<uint8>(u.op("JEQI")), i, zero, first)
+    var comma : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abx(cast<uint8>(u.op("LOADK")), comma, cast<uint32>(u.fb.k_string(u.obj.string_constant(", "))))
+    _ = u.fb.abc(cast<uint8>(u.op("SCAT")), acc, acc, comma)
+    u.fb.label(first)
+    kqtc.codegen.expr.release(u, zero)
+    // the key as the map keeps it: its text, an integer read from it, an enum's int32
+    var text : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("GETI")), text, keys, i)
+    var stored : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abc(cast<uint8>(u.op("MOVE")), stored, text, 0)
+    var stored_vm : uint32 = kqtc.codegen.session.VM_STRING
+    if kbase <= kqtc.codegen.session.VM_UINT64 {
+        stored_vm = kbase
+    } else if kcode == kqtc.frontend.syntax.SYN_ENUM {
+        stored_vm = kqtc.codegen.session.VM_INT32
+    }
+    if stored_vm != kqtc.codegen.session.VM_STRING {
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), stored, cast<uint32>(u.fb.k_type(stored_vm)))
+    }
+    // the key written as a part
+    var shown_key : Val = Val(kqtc.codegen.expr.LIT)
+    if kcode == kqtc.frontend.syntax.SYN_ENUM {
+        var named : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), named, stored, 0)
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), named, cast<uint32>(u.fb.k_type(kvm)))
+        kqtc.codegen.expr.enum_text(u, named, kt, at)
+        shown_key = kqtc.codegen.expr._slot_val(named, kqtc.codegen.session.VM_STRING, true)
+    } else {
+        // a string or a char quoted; a number, a bool written as its text
+        var quoted_key : bool = kcode == kqtc.frontend.syntax.SYN_STRING or kcode == kqtc.frontend.syntax.SYN_CHAR
+        shown_key = kqtc.codegen.expr.value_text(u, kqtc.codegen.expr._slot_val(text, kqtc.codegen.session.VM_STRING, false), quoted_key ? key_t : -1, at, quoted_key)
+    }
+    _ = u.fb.abc(cast<uint8>(u.op("SCAT")), acc, acc, shown_key.slot)
+    var colon : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    _ = u.fb.abx(cast<uint8>(u.op("LOADK")), colon, cast<uint32>(u.fb.k_string(u.obj.string_constant(": "))))
+    _ = u.fb.abc(cast<uint8>(u.op("SCAT")), acc, acc, colon)
+    // its value
+    var got : Val = kqtc.codegen.expr.map_get(u, m, kqtc.codegen.expr._slot_val(stored, stored_vm, false), vvm, at)
+    var shown : Val = kqtc.codegen.expr.value_text(u, got, value_t, at, true)
+    _ = u.fb.abc(cast<uint8>(u.op("SCAT")), acc, acc, shown.slot)
+    kqtc.codegen.expr.release(u, text)
+    _ = u.fb.abk(cast<uint8>(u.op("ADDIK")), i, i, 1)
+    _ = u.fb.jump(cast<uint8>(u.op("JMP")), 0, start)
+    u.fb.label(end)
+    kqtc.codegen.expr.done(u, m)
+    var whole : int32 = kqtc.codegen.expr._text_word(u, acc, "}}", at)
+    return kqtc.codegen.expr._slot_val(whole, kqtc.codegen.session.VM_STRING, true)
+}

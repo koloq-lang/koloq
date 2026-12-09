@@ -1,0 +1,315 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Authenticated symmetric encryption (sub-module `crypto.cipher`): AEAD with
+AES-256-GCM, ChaCha20-Poly1305 and XChaCha20-Poly1305, and envelope encryption
+(`envelope_seal`). Confidentiality AND integrity in one call.
+Explicit import: `import crypto.cipher`.
+
+Backed by native functions (`CRYPTO_CIPHER_*`, 0x0F30-0x0F3F) over the
+system's OpenSSL 3 library.
+
+Rules (the guide chapter doc/lang/guide/108-crypto.cipher.md shows them in use):
+- The key is exactly 32 bytes, from `crypto.random_bytes(32)` or a KDF.
+- The nonce is `nonce_size(algorithm)` bytes -- 12, or 24 for XChaCha20-Poly1305 --
+  and MUST NEVER be reused with the same key (use `random_nonce(algorithm)` or a
+  strictly increasing counter). XChaCha20-Poly1305's 24 random bytes make a
+  collision negligible whatever the number of messages.
+- `open` throws `CipherException` on a bad tag - never use unauthenticated data.
+- The AAD is authenticated but not encrypted; it must be identical for
+  `seal` and `open` (pass an empty array for none).
+@since 1.0
+#/
+module crypto.cipher
+
+#require(library="base.kqs")
+import root
+import stdext
+import crypto
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported), over OpenSSL's EVP AEAD ciphers.
+// An empty result means failure. algo: 0 = AES-256-GCM,
+// 1 = ChaCha20-Poly1305.
+// ---------------------------------------------------------------------------
+
+#native(function="crypto_cipher_aead_seal", id=0x0F30)
+fn __aead_seal(algo : int32, key : array<uint8>, nonce : array<uint8>, pt : array<uint8>, aad : array<uint8>) -> array<uint8>
+
+#native(function="crypto_cipher_aead_open", id=0x0F31)
+fn __aead_open(algo : int32, key : array<uint8>, nonce : array<uint8>, ct : array<uint8>, aad : array<uint8>) -> array<uint8>
+
+// ---------------------------------------------------------------------------
+// Types & constants
+// ---------------------------------------------------------------------------
+
+/#
+AEAD algorithm.
+@since 1.0
+#/
+export enum AeadAlgorithm {
+    /# AES-256 in Galois/Counter Mode. #/
+    AES_256_GCM,
+    /# ChaCha20 with Poly1305 (RFC 8439). #/
+    CHACHA20_POLY1305,
+    /#
+    ChaCha20 with Poly1305 and a 24-byte nonce (draft-irtf-cfrg-xchacha): a subkey
+    is derived from the key and the nonce's first 16 bytes (HChaCha20), then
+    ChaCha20-Poly1305 seals under it with the nonce's last 8 bytes.
+    #/
+    XCHACHA20_POLY1305
+}
+
+/# Required key size in bytes (32). #/
+export const KEY_SIZE : int32 = 32
+/# Required nonce size in bytes of AES-256-GCM and ChaCha20-Poly1305 (12); `nonce_size` gives each algorithm's. #/
+export const NONCE_SIZE : int32 = 12
+/# Required nonce size in bytes of XChaCha20-Poly1305 (24). #/
+export const XNONCE_SIZE : int32 = 24
+/# Authentication tag size in bytes (16), appended to the ciphertext. #/
+export const TAG_SIZE : int32 = 16
+
+/#
+Cipher error: an invalid key/nonce size, or - for `open` - an authentication
+failure (tampered ciphertext, wrong key, wrong nonce, wrong AAD).
+@since 1.0
+#/
+export class CipherException extends crypto.CryptoException {
+    /# Builds the cipher exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+
+/#
+Encrypts and authenticates `plaintext`. The 16-byte tag is appended to the
+result (so `len(result) == len(plaintext) + 16`).
+@param algorithm  The AEAD algorithm.
+@param key        The key, exactly 32 bytes.
+@param nonce      The nonce, `nonce_size(algorithm)` bytes, unique per (key, message).
+@param plaintext  The plaintext (may be empty).
+@param aad        Associated data: authenticated, not encrypted (empty if unused).
+@returns          The ciphertext with the tag appended.
+@throws CipherException  If `key` or `nonce` has the wrong size.
+@since 1.0
+#/
+export fn seal(algorithm : enum AeadAlgorithm, key : array<uint8>, nonce : array<uint8>,
+               plaintext : array<uint8>, aad : array<uint8>) -> array<uint8> {
+    if algorithm == AeadAlgorithm.XCHACHA20_POLY1305 {
+        __check_xchacha(key, nonce)
+        return seal(AeadAlgorithm.CHACHA20_POLY1305, __hchacha20(key, nonce), __xchacha_nonce(nonce), plaintext, aad)
+    }
+    var algo : int32 = cast<int32>(algorithm)
+    var out : array<uint8> = __aead_seal(algo, key, nonce, plaintext, aad)
+    if out.len() == 0 {
+        throw CipherException()
+    }
+    return out
+}
+
+/#
+Verifies then decrypts `ciphertext` (which includes the 16-byte tag at the end).
+@param algorithm   The AEAD algorithm (the one used for `seal`).
+@param key         The key, exactly 32 bytes.
+@param nonce       The nonce used for `seal`, `nonce_size(algorithm)` bytes.
+@param ciphertext  The ciphertext with its tag (>= 16 bytes).
+@param aad         The AAD used for `seal` (identical; empty if none).
+@returns           The plaintext.
+@throws CipherException  On a wrong size, or if authentication fails (tampered
+                         ciphertext, wrong key / nonce / AAD).
+@since 1.0
+#/
+export fn open(algorithm : enum AeadAlgorithm, key : array<uint8>, nonce : array<uint8>,
+               ciphertext : array<uint8>, aad : array<uint8>) -> array<uint8> {
+    if algorithm == AeadAlgorithm.XCHACHA20_POLY1305 {
+        __check_xchacha(key, nonce)
+        return open(AeadAlgorithm.CHACHA20_POLY1305, __hchacha20(key, nonce), __xchacha_nonce(nonce), ciphertext, aad)
+    }
+    var algo : int32 = cast<int32>(algorithm)
+    var r : array<uint8> = __aead_open(algo, key, nonce, ciphertext, aad)
+    if r.len() == 0 {
+        throw CipherException()
+    }
+    var status : int32 = cast<int32>(r[0])
+    if status != 1 {
+        throw CipherException()
+    }
+    return r[1:r.len()]
+}
+
+/#
+Generates a random 12-byte nonce (CSPRNG). Safe as long as the number of
+messages under one key stays well below 2^32.
+@returns  12 random bytes.
+@since 1.0
+#/
+export fn random_nonce() -> array<uint8> {
+    return crypto.random_bytes(cast<uint64>(NONCE_SIZE))
+}
+
+/#
+The nonce size of `algorithm`, in bytes: 12, or 24 for XChaCha20-Poly1305.
+@param algorithm  The AEAD algorithm.
+@returns          Its nonce size.
+@since 1.0
+#/
+export fn nonce_size(algorithm : enum AeadAlgorithm) -> int32 {
+    if algorithm == AeadAlgorithm.XCHACHA20_POLY1305 {
+        return XNONCE_SIZE
+    }
+    return NONCE_SIZE
+}
+
+/#
+Generates a random nonce of `algorithm`'s size (CSPRNG).
+@param algorithm  The AEAD algorithm.
+@returns          `nonce_size(algorithm)` random bytes.
+@since 1.0
+#/
+export fn random_nonce(algorithm : enum AeadAlgorithm) -> array<uint8> {
+    return crypto.random_bytes(cast<uint64>(nonce_size(algorithm)))
+}
+
+// ---------------------------------------------------------------------------
+// Envelope encryption
+// ---------------------------------------------------------------------------
+
+/#
+A message sealed under a fresh data key, itself sealed under a key-encryption key
+(KEK): `envelope_seal` makes it, `envelope_open` reads it. Rotating the KEK means
+sealing `wrapped_key` again, the message untouched. It is a value: it serializes,
+and another process opens it with the same KEK.
+@since 1.0
+#/
+export struct Envelope {
+    /# The algorithm of both seals. #/
+    algorithm : enum AeadAlgorithm,
+    /# The data key sealed under the KEK, its nonce first. #/
+    wrapped_key : array<uint8>,
+    /# The message's nonce. #/
+    nonce : array<uint8>,
+    /# The message sealed under the data key, its tag appended. #/
+    ciphertext : array<uint8>
+}
+
+/#
+Seals `plaintext` under a fresh random data key, and the data key under `kek`.
+@param kek        The key-encryption key, exactly 32 bytes.
+@param plaintext  The message (may be empty).
+@param aad        Associated data of the message: authenticated, not encrypted.
+@param algorithm  The AEAD algorithm of both seals.
+@returns          The envelope.
+@throws CipherException  If `kek` is not 32 bytes.
+@since 1.0
+#/
+export fn envelope_seal(kek : array<uint8>, plaintext : array<uint8>, aad : array<uint8> = [],
+                        algorithm : enum AeadAlgorithm = AeadAlgorithm.XCHACHA20_POLY1305) -> struct Envelope {
+    if kek.len() != KEY_SIZE {
+        throw CipherException()
+    }
+    var dek : array<uint8> = crypto.random_bytes(cast<uint64>(KEY_SIZE))
+    var key_nonce : array<uint8> = random_nonce(algorithm)
+    var no_aad : array<uint8> = []
+    var wrapped : array<uint8> = key_nonce + seal(algorithm, kek, key_nonce, dek, no_aad)
+    var nonce : array<uint8> = random_nonce(algorithm)
+    var sealed : array<uint8> = seal(algorithm, dek, nonce, plaintext, aad)
+    return { algorithm: algorithm, wrapped_key: wrapped, nonce: nonce, ciphertext: sealed }
+}
+
+/#
+Opens an envelope: the data key under `kek`, then the message under the data key.
+@param kek       The key-encryption key the envelope was sealed under, 32 bytes.
+@param envelope  The envelope.
+@param aad       The message's associated data, identical to `envelope_seal`'s.
+@returns         The message.
+@throws CipherException  If `kek` is not 32 bytes, or the envelope was altered, or
+                         `kek` or `aad` is not the one it was sealed with.
+@since 1.0
+#/
+export fn envelope_open(kek : array<uint8>, envelope : struct Envelope, aad : array<uint8> = []) -> array<uint8> {
+    if kek.len() != KEY_SIZE {
+        throw CipherException()
+    }
+    var n : int32 = nonce_size(envelope.algorithm)
+    if envelope.wrapped_key.len() < n {
+        throw CipherException()
+    }
+    var no_aad : array<uint8> = []
+    var key_nonce : array<uint8> = envelope.wrapped_key[0:n]
+    var dek : array<uint8> = open(envelope.algorithm, kek, key_nonce, envelope.wrapped_key[n:envelope.wrapped_key.len()], no_aad)
+    return open(envelope.algorithm, dek, envelope.nonce, envelope.ciphertext, aad)
+}
+
+// ---------------------------------------------------------------------------
+// XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha): the subkey (HChaCha20), the nonce
+// ---------------------------------------------------------------------------
+
+fn __check_xchacha(key : array<uint8>, nonce : array<uint8>) {
+    if key.len() != KEY_SIZE or nonce.len() != XNONCE_SIZE {
+        throw CipherException()
+    }
+}
+
+// The 12-byte nonce of the inner ChaCha20-Poly1305: four zero bytes, then the last 8 of `nonce`.
+fn __xchacha_nonce(nonce : array<uint8>) -> array<uint8> {
+    var out : array<uint8> = [0, 0, 0, 0]
+    return out + nonce[16:24]
+}
+
+fn __word(b : array<uint8>, at : int32) -> uint32 {
+    return cast<uint32>(b[at]) | (cast<uint32>(b[at + 1]) << 8) | (cast<uint32>(b[at + 2]) << 16) | (cast<uint32>(b[at + 3]) << 24)
+}
+
+fn __rotl(v : uint32, c : uint32) -> uint32 {
+    return (v << c) | (v >> (32 - c))
+}
+
+fn __quarter(var s : array<uint32>, a : int32, b : int32, c : int32, d : int32) {
+    s[a] = s[a] + s[b]
+    s[d] = __rotl(s[d] ^ s[a], 16)
+    s[c] = s[c] + s[d]
+    s[b] = __rotl(s[b] ^ s[c], 12)
+    s[a] = s[a] + s[b]
+    s[d] = __rotl(s[d] ^ s[a], 8)
+    s[c] = s[c] + s[d]
+    s[b] = __rotl(s[b] ^ s[c], 7)
+}
+
+// HChaCha20: the 32-byte subkey of `key` and the first 16 bytes of `nonce`.
+fn __hchacha20(key : array<uint8>, nonce : array<uint8>) -> array<uint8> {
+    var s : array<uint32> = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]
+    var i : int32 = 0
+    while i < 8 {
+        s.append(__word(key, i * 4))
+        i = i + 1
+    }
+    i = 0
+    while i < 4 {
+        s.append(__word(nonce, i * 4))
+        i = i + 1
+    }
+    var round : int32 = 0
+    while round < 10 {
+        __quarter(s, 0, 4, 8, 12)
+        __quarter(s, 1, 5, 9, 13)
+        __quarter(s, 2, 6, 10, 14)
+        __quarter(s, 3, 7, 11, 15)
+        __quarter(s, 0, 5, 10, 15)
+        __quarter(s, 1, 6, 11, 12)
+        __quarter(s, 2, 7, 8, 13)
+        __quarter(s, 3, 4, 9, 14)
+        round = round + 1
+    }
+    var out : array<uint8> = []
+    for var w in [s[0], s[1], s[2], s[3], s[12], s[13], s[14], s[15]] {
+        out.append(cast<uint8>(w & 0xff))
+        out.append(cast<uint8>((w >> 8) & 0xff))
+        out.append(cast<uint8>((w >> 16) & 0xff))
+        out.append(cast<uint8>((w >> 24) & 0xff))
+    }
+    return out
+}

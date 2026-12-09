@@ -1,0 +1,280 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `contract check`, and the contract's check before `publish` and `release --publish`.
+
+import io
+import kqtc.names
+import io.file
+import fs
+import fs.temp
+import semver
+import kqtc.argparse
+import kqtc.pkg.build
+import kqtc.pkg.contract
+import kqtc.pkg.errors
+import kqtc.pkg.index
+import kqtc.pkg.manifest
+import kqtc.pkg.kqp
+import kqtc.pkg.source
+import kqtc.pkg.util
+import kqtc.pkg.workspace
+
+// — contract (spec 6.34) —
+
+/# `koloq contract check [--against <version>]`: the contract compared with a published version (spec 6.34). #/
+fn cmd_contract(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = project_root(args)
+    var project : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    var member_dir : string = selected_member(args, root, project)
+    var manifest : kqtc.pkg.manifest.Manifest = project
+    var package_dir : string = root
+    if member_dir.len() > 0 {
+        manifest = load_manifest(member_dir)
+        package_dir = member_dir
+    } else if project.is_virtual() {
+        cli_error("contract check: a virtual workspace has no contract of its own -- pass -p <member>")
+    }
+    val has_interface : bool = declares_actor_interface(package_dir)
+    val has_actor : bool = declares_actor_class(package_dir)
+    if not has_interface and not has_actor {
+        io.println("{manifest.name()}: no actor interface: no contract to compare")
+        return 0
+    }
+    var url : string = index_url(args)
+    if url.len() == 0 {
+        cli_error("contract check: no index configured -- pass --index or set KOLOQ_INDEX_URL")
+    }
+    var current_libs : array<string> = own_libraries(args, root, project, manifest.name())
+    var current : kqtc.pkg.contract.Contract = kqtc.pkg.contract.of_libraries(current_libs, manifest.name())
+    var work : string = fs.temp.create_dir_path("koloq-contract-", "", "")
+    var status : int32 = 0
+    try {
+        var found : array<kqtc.pkg.index.IndexEntry> = previous_entry(args, url, manifest.name(), manifest.version(), args.get("against"))
+        if found.len() == 0 {
+            io.println("{manifest.name()}: no version published before {manifest.version().to_string()}: nothing to compare")
+        } else {
+            val previous : semver.Version = found[0].version()
+            var previous_libs : array<string> = published_libraries(args, url, manifest.name(), found[0], work)
+            var before : kqtc.pkg.contract.Contract = kqtc.pkg.contract.of_libraries(previous_libs, manifest.name())
+            var verdict : kqtc.pkg.contract.Verdict = kqtc.pkg.contract.compare(before, current)
+            if has_actor {
+                var lines : array<string> = new_fields_refusal(previous_libs, current_libs, manifest.name(), manifest.version(), previous)
+                if lines.len() == 0 {
+                    io.println("{manifest.name()}: every field new since {previous.to_string()} has a value")
+                }
+                for var line in lines {
+                    io.eprintln("error: " + line)
+                    status = 1
+                }
+            }
+            if not has_interface {
+                // no contract: only the fields
+            } else if verdict.needed == "none" {
+                io.println("{manifest.name()}: the contract is that of {previous.to_string()} ({current.keys.len()} messages and signals)")
+            } else {
+                val lowest : semver.Version = kqtc.pkg.contract.lowest_allowed(previous, verdict)
+                var how : string = "changed"
+                if verdict.needed == "minor" {
+                    how = "grew"
+                }
+                io.println("{manifest.name()}: the contract {how} since {previous.to_string()} ({verdict.key} is {verdict.what}): the next version is {lowest.to_string()} or later")
+                var refused : string = kqtc.pkg.contract.refusal(manifest.name(), manifest.version(), previous, verdict)
+                if manifest.version().compare(previous) != Ordering.GREATER {
+                    refused = "{manifest.name()} {manifest.version().to_string()}: published already, its contract changed since ({verdict.key} is {verdict.what}): release {lowest.to_string()} or later"
+                }
+                if refused.len() > 0 {
+                    io.eprintln("error: " + refused)
+                    status = 1
+                }
+            }
+        }
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        fs.remove_dir(work, true)
+        throw e
+    }
+    fs.remove_dir(work, true)
+    return status
+}
+
+/#
+The check of `publish` and `release --publish` (spec 6.34 rule 4): `name` `next`, whose
+libraries are `libraries` (built already) or built from `package_dir` (`libraries` empty),
+against the version published before it on `url`, or `--against`; refused with the key that
+requires more.
+#/
+fn check_contract_before_publish(var args : kqtc.argparse.Args, url : string, name : string, next : semver.Version, package_dir : string, libraries : array<string>) {
+    val has_interface : bool = declares_actor_interface(package_dir)
+    val has_actor : bool = declares_actor_class(package_dir)
+    if not has_interface and not has_actor {
+        return
+    }
+    var found : array<kqtc.pkg.index.IndexEntry> = previous_entry(args, url, name, next, args.get("against"))
+    if found.len() == 0 {
+        return
+    }
+    var work : string = fs.temp.create_dir_path("koloq-contract-", "", "")
+    var refused : string = ""
+    try {
+        var libs : array<string> = libraries
+        if libs.len() == 0 {
+            libs = built_copy(args, package_dir, kqtc.pkg.util.join(work, "next"), name)
+        }
+        var previous_libs : array<string> = published_libraries(args, url, name, found[0], work)
+        if has_interface {
+            var current : kqtc.pkg.contract.Contract = kqtc.pkg.contract.of_libraries(libs, name)
+            var before : kqtc.pkg.contract.Contract = kqtc.pkg.contract.of_libraries(previous_libs, name)
+            refused = kqtc.pkg.contract.refusal(name, next, found[0].version(), kqtc.pkg.contract.compare(before, current))
+        }
+        if refused.len() == 0 and has_actor {
+            refused = new_fields_refusal(previous_libs, libs, name, next, found[0].version()).join("\nerror: ")
+        }
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        fs.remove_dir(work, true)
+        throw e
+    }
+    fs.remove_dir(work, true)
+    if refused.len() > 0 {
+        cli_error(refused)
+    }
+}
+
+/#
+The version of `name` to compare `version` with (spec 6.34 rule 2): `against` when given, else
+the highest published at or below `version` that is no pre-release; in an array of one, empty
+for none.
+#/
+fn previous_entry(args : kqtc.argparse.Args, url : string, name : string, version : semver.Version, against : string) -> array<kqtc.pkg.index.IndexEntry> {
+    var entries : array<kqtc.pkg.index.IndexEntry> = kqtc.pkg.index.lookup(store_of(args), url, name, args.flag("offline"))
+    var out : array<kqtc.pkg.index.IndexEntry> = []
+    if against.len() > 0 {
+        val wanted : semver.Version = semver.parse(against)
+        for var e in entries {
+            if e.version().compare(wanted) == Ordering.EQUAL {
+                out.append(e)
+                return out
+            }
+        }
+        cli_error("--against {against}: {name} {against} is not in the index")
+    }
+    for var e in entries {
+        if e.version().is_prerelease() or e.version().compare(version) == Ordering.GREATER {
+            continue
+        }
+        if out.len() == 0 {
+            out.append(e)
+        } else if e.version().compare(out[0].version()) == Ordering.GREATER {
+            out[0] = e
+        }
+    }
+    return out
+}
+
+/#
+The libraries of the published version `entry` of `name`: from its built package when the
+index lists one this toolchain runs, else built from its sources in `work` (spec 6.34 rule 3).
+#/
+fn published_libraries(var args : kqtc.argparse.Args, url : string, name : string, entry : kqtc.pkg.index.IndexEntry, work : string) -> array<string> {
+    var fitting : array<kqtc.pkg.index.IndexNxp, 0> = kqtc.pkg.index.fitting_nxp(entry, "release", kqtc.pkg.kqp.toolchain_abi())
+    if fitting.len() > 0 {
+        var unpacked : kqtc.pkg.kqp.Unpacked = kqtc.pkg.kqp.fetch_urls(store_of(args), name, fitting[0].urls, fitting[0].checksum, args.flag("offline"))
+        return files_under(kqtc.pkg.util.join(unpacked.dir, "lib"))
+    }
+    var source : kqtc.pkg.source.Source = kqtc.pkg.source.from_lock_source(name, entry.source(), "", false)
+    var dir : string = source.materialize(store_of(args), args.flag("offline"), entry.checksum()).path()
+    return built_copy(args, dir, kqtc.pkg.util.join(work, "previous"), name)
+}
+
+/# The libraries of `name` built from a copy of `package_dir` in `work`, as a dependency is: no build step. #/
+fn built_copy(var args : kqtc.argparse.Args, package_dir : string, work : string, name : string) -> array<string> {
+    var copy : string = kqtc.pkg.util.join(work, "package")
+    fs.copy_tree(package_dir, copy)
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(copy)
+    var saved_target : string = args.get("target_dir")
+    var saved_steps : string = args.get("_no_steps")
+    args.put("target_dir", kqtc.pkg.util.join(work, "target"))
+    args.put("_no_steps", "true")
+    var options : kqtc.pkg.build.Options = build_options(args, copy, manifest)
+    args.put("target_dir", saved_target)
+    args.put("_no_steps", saved_steps)
+    return libraries_of(kqtc.pkg.build.build(manifest, copy, options), name)
+}
+
+/# The libraries of `name` in the project at `root`, built there. #/
+fn own_libraries(var args : kqtc.argparse.Args, root : string, project : kqtc.pkg.manifest.Manifest, name : string) -> array<string> {
+    var options : kqtc.pkg.build.Options = build_options(args, root, project)
+    if kqtc.pkg.workspace.is_workspace(project) {
+        options.only = [name]
+        options.has_only = true
+        options.feature_member = name
+        return libraries_of(kqtc.pkg.build.build_workspace(project, root, options), name)
+    }
+    return libraries_of(kqtc.pkg.build.build(project, root, options), name)
+}
+
+fn libraries_of(result : kqtc.pkg.build.BuildResult, name : string) -> array<string> {
+    var out : array<string> = []
+    for var g in result.roots {
+        for var a in g.artifacts {
+            if a.name == name and (a.kind == "nxl" or a.kind == "nxd") {
+                out.append(a.path)
+            }
+        }
+    }
+    return out
+}
+
+fn files_under(dir : string) -> array<string> {
+    var out : array<string> = []
+    if not fs.is_dir(dir) {
+        return out
+    }
+    for var f in fs.walk_files(dir) {
+        out.append(kqtc.pkg.util.join(dir, f))
+    }
+    return kqtc.pkg.util.sorted_strings(out)
+}
+
+/#
+Whether the sources of the package at `dir` (`src/`) declare an actor interface: a package
+without one has no contract, and is not built to find it out.
+#/
+fn declares_actor_interface(dir : string) -> bool {
+    var src : string = kqtc.pkg.util.join(dir, "src")
+    if not fs.is_dir(src) {
+        return false
+    }
+    for var f in fs.walk_files(src) {
+        if f.ends_with(kqtc.names.source_ext()) and io.file.read_bytes(kqtc.pkg.util.join(src, f)).from_utf8().contains("actor interface") {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+Whether the sources of the package at `dir` (`src/`) declare an actor class: its fields are a
+state a later version takes up (Actor Mesh specification 6.7 rule 8 bis).
+#/
+fn declares_actor_class(dir : string) -> bool {
+    var src : string = kqtc.pkg.util.join(dir, "src")
+    if not fs.is_dir(src) {
+        return false
+    }
+    for var f in fs.walk_files(src) {
+        if f.ends_with(kqtc.names.source_ext()) and io.file.read_bytes(kqtc.pkg.util.join(src, f)).from_utf8().contains("actor class") {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+The refusal of the fields of `name` `next` (libraries `after`) new since `previous` (libraries
+`before`) that nothing gives a value, a line each; empty when every new field has one.
+#/
+fn new_fields_refusal(before : array<string>, after : array<string>, name : string, next : semver.Version, previous : semver.Version) -> array<string> {
+    var fields : array<string> = kqtc.pkg.contract.new_fields_without_value(kqtc.pkg.contract.fields_of_libraries(before, name), kqtc.pkg.contract.fields_of_libraries(after, name))
+    return kqtc.pkg.contract.fields_refusal(name, next, previous, fields)
+}

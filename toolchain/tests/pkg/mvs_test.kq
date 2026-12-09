@@ -1,0 +1,230 @@
+/#
+Tests of Minimal Version Selection (`kqtc.pkg.resolve`): max-of-mins, unrelated
+dependencies don't bump others, conflicting majors, diamonds, source-identity
+conflicts -- against real local git/path
+fixtures.
+#/
+program mvs_test
+
+import os
+import fs
+import fs.temp
+import io
+import io.file
+import process
+import test
+import kqtc.pkg.errors
+import kqtc.pkg.manifest
+import kqtc.pkg.resolve
+import kqtc.pkg.store
+import kqtc.pkg.util
+
+fn _git(repo : string, args : array<string, 0>) -> string {
+    var all : array<string, 0> = ["-C", repo]
+    for var a in args {
+        all.append(a)
+    }
+    var out : process.Output = process.Command.create("git").args(all).env("GIT_AUTHOR_NAME", "Test").env("GIT_AUTHOR_EMAIL", "test@example.com").env("GIT_COMMITTER_NAME", "Test").env("GIT_COMMITTER_EMAIL", "test@example.com").env("GIT_TERMINAL_PROMPT", "0").stdin(process.Stdio.NULL).output()
+    if out.code != 0 {
+        io.eprintln("git {all.join(" ")} failed: {process.stderr_string(out)}")
+    }
+    return process.stdout_string(out).trim()
+}
+
+/#
+A git repo at `tmp/dirname` whose `koloq.toml` declares `[package].name = name`; each of
+`tags` (with its `bodies`, appended to `lib.kq`) a distinct tagged commit. The `file://` URL.
+#/
+fn _make_repo(tmp : string, dirname : string, name : string, tags : array<string, 0>, bodies : array<string, 0>, deps_toml : string) -> string {
+    var repo : string = kqtc.pkg.util.join(tmp, dirname)
+    fs.mkdir(repo)
+    _ = _git(repo, ["init", "--quiet", "-b", "main"])
+    var i : int32 = 0
+    while i < tags.len() {
+        var tag : string = tags[i]
+        io.file.write_file(kqtc.pkg.util.join(repo, "koloq.toml"), "[package]\nname = \"{name}\"\nversion = \"{tag.substring(1, tag.len())}\"\n{deps_toml}")
+        io.file.write_file(kqtc.pkg.util.join(repo, "lib.kq"), bodies[i])
+        _ = _git(repo, ["add", "."])
+        _ = _git(repo, ["commit", "--quiet", "-m", tag])
+        _ = _git(repo, ["tag", tag])
+        i = i + 1
+    }
+    return kqtc.pkg.util.file_url(repo)
+}
+
+fn _make_path_package(tmp : string, dirname : string, name : string, version : string) -> string {
+    var root : string = kqtc.pkg.util.join(tmp, dirname)
+    fs.mkdir_all(root)
+    io.file.write_file(kqtc.pkg.util.join(root, "koloq.toml"), "[package]\nname = \"{name}\"\nversion = \"{version}\"\n")
+    io.file.write_file(kqtc.pkg.util.join(root, "lib.kq"), "// body\n")
+    return root
+}
+
+/# A fresh directory (its real path: no symbolic link in it), with `app/` in it. #/
+fn _tmp() -> string {
+    var tmp : string = fs.real_path(fs.temp.create_dir_path("pkgtest_"))
+    fs.mkdir(kqtc.pkg.util.join(tmp, "app"))
+    return tmp
+}
+
+fn _app(tmp : string) -> string {
+    return kqtc.pkg.util.join(tmp, "app")
+}
+
+fn _options(tmp : string) -> kqtc.pkg.resolve.Options {
+    var o : kqtc.pkg.resolve.Options = kqtc.pkg.resolve.Options()
+    o.store = kqtc.pkg.store.Store(kqtc.pkg.util.join(tmp, "home"), "")
+    return o
+}
+
+fn _root_manifest(name : string, deps_toml : string) -> kqtc.pkg.manifest.Manifest {
+    return kqtc.pkg.manifest.Manifest.parse("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n{deps_toml}", "")
+}
+
+/# The message `resolve` fails with, "" when it succeeds. #/
+fn _resolve_error(root : kqtc.pkg.manifest.Manifest, tmp : string) -> string {
+    try {
+        _ = kqtc.pkg.resolve.resolve(root, _app(tmp), _options(tmp))
+    } catch (e : kqtc.pkg.errors.ResolveException) {
+        return e.message
+    }
+    return ""
+}
+
+fn _set(items : array<string, 0>) -> string {
+    return kqtc.pkg.util.sorted_strings(items).join(",")
+}
+
+// --- max of mins ---
+
+fn test_picks_maximum_of_required_minimums() {
+    var tmp : string = _tmp()
+    var log_url : string = _make_repo(tmp, "log", "log", ["v1.0.0", "v1.4.0"], ["// 1.0.0\n", "// 1.4.0\n"], "")
+    var http_url : string = _make_repo(tmp, "http", "http", ["v0.3.0"], ["// http\n"], "[dependencies]\nlog = {{ git = \"{log_url}\", tag = \"v1.4.0\" }}\n")
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", "[dependencies]\nlog = {{ git = \"{log_url}\", tag = \"v1.0.0\" }}\nhttp = {{ git = \"{http_url}\", tag = \"v0.3.0\" }}\n")
+    var graph : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(root, _app(tmp), _options(tmp))
+    test.assert_eq<string>(graph.get("log").version().to_string(), "1.4.0")
+    test.assert_eq<string>(graph.get("http").version().to_string(), "0.3.0")
+    test.assert_eq<string>(_set(graph.edges("app")), "http,log")
+    test.assert_eq<string>(_set(graph.edges("http")), "log")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_unrelated_dependency_does_not_bump_others() {
+    var tmp : string = _tmp()
+    var log_url : string = _make_repo(tmp, "log", "log", ["v1.0.0"], ["// 1.0.0\n"], "")
+    var extra_url : string = _make_repo(tmp, "extra", "extra", ["v1.0.0"], ["// extra\n"], "")
+    var without_extra : kqtc.pkg.manifest.Manifest = _root_manifest("app", "[dependencies]\nlog = {{ git = \"{log_url}\", tag = \"v1.0.0\" }}\n")
+    var with_extra : kqtc.pkg.manifest.Manifest = _root_manifest("app", "[dependencies]\nlog = {{ git = \"{log_url}\", tag = \"v1.0.0\" }}\nextra = {{ git = \"{extra_url}\", tag = \"v1.0.0\" }}\n")
+    var graph_without : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(without_extra, _app(tmp), _options(tmp))
+    var graph_with : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(with_extra, _app(tmp), _options(tmp))
+    test.assert_eq<string>(graph_without.get("log").version().to_string(), graph_with.get("log").version().to_string())
+    test.assert_eq<string>(graph_without.get("log").materialized().checksum(), graph_with.get("log").materialized().checksum())
+    test.assert_false(graph_without.has("extra"), "no extra without it")
+    test.assert_true(graph_with.has("extra"), "extra with it")
+    fs.remove_dir(tmp, true)
+}
+
+// --- diamond ---
+
+fn test_diamond_dependency_resolves_to_one_version() {
+    var tmp : string = _tmp()
+    var log_url : string = _make_repo(tmp, "log", "log", ["v1.4.0"], ["// 1.4.0\n"], "")
+    var log_dep : string = "[dependencies]\nlog = {{ git = \"{log_url}\", tag = \"v1.4.0\" }}\n"
+    var a_url : string = _make_repo(tmp, "a", "a", ["v1.0.0"], ["// a\n"], log_dep)
+    var b_url : string = _make_repo(tmp, "b", "b", ["v1.0.0"], ["// b\n"], log_dep)
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", "[dependencies]\na = {{ git = \"{a_url}\", tag = \"v1.0.0\" }}\nb = {{ git = \"{b_url}\", tag = \"v1.0.0\" }}\n")
+    var graph : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(root, _app(tmp), _options(tmp))
+    var names : array<string, 0> = []
+    for var p in graph.packages() {
+        names.append(p.name())
+    }
+    test.assert_eq<string>(_set(names), "a,b,log")
+    test.assert_eq<string>(graph.get("log").version().to_string(), "1.4.0")
+    test.assert_eq<string>(_set(graph.edges("a")), "log")
+    test.assert_eq<string>(_set(graph.edges("b")), "log")
+    fs.remove_dir(tmp, true)
+}
+
+// --- conflicts ---
+
+fn test_conflicting_majors_raise() {
+    var tmp : string = _tmp()
+    var log_url : string = _make_repo(tmp, "log", "log", ["v1.0.0", "v2.0.0"], ["// 1\n", "// 2\n"], "")
+    var http_url : string = _make_repo(tmp, "http", "http", ["v0.3.0"], ["// http\n"], "[dependencies]\nlog = {{ git = \"{log_url}\", tag = \"v2.0.0\" }}\n")
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", "[dependencies]\nlog = {{ git = \"{log_url}\", tag = \"v1.0.0\" }}\nhttp = {{ git = \"{http_url}\", tag = \"v0.3.0\" }}\n")
+    var message : string = _resolve_error(root, tmp)
+    test.assert_true(message.contains("conflicting major"), "message: {message}")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_conflicting_sources_for_same_name_raise() {
+    var tmp : string = _tmp()
+    var log_url : string = _make_repo(tmp, "log", "log", ["v1.0.0"], ["// 1\n"], "")
+    var log2_url : string = _make_repo(tmp, "log2", "log", ["v1.0.0"], ["// 1, different repo\n"], "")
+    var other_url : string = _make_repo(tmp, "other", "other", ["v1.0.0"], ["// other\n"], "[dependencies]\nlog = {{ git = \"{log2_url}\", tag = \"v1.0.0\" }}\n")
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", "[dependencies]\nlog = {{ git = \"{log_url}\", tag = \"v1.0.0\" }}\nother = {{ git = \"{other_url}\", tag = \"v1.0.0\" }}\n")
+    var message : string = _resolve_error(root, tmp)
+    test.assert_true(message.contains("different sources"), "message: {message}")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_dependency_name_must_match_its_own_manifest() {
+    var tmp : string = _tmp()
+    var url : string = _make_repo(tmp, "mismatched", "actual-name", ["v1.0.0"], ["// x\n"], "")
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", "[dependencies]\ndeclared-name = {{ git = \"{url}\", tag = \"v1.0.0\" }}\n")
+    var message : string = _resolve_error(root, tmp)
+    test.assert_true(message.contains("declares"), "message: {message}")
+    fs.remove_dir(tmp, true)
+}
+
+// --- path dependencies ---
+
+fn test_path_dependency_resolves() {
+    var tmp : string = _tmp()
+    var utils_path : string = _make_path_package(tmp, "utils", "utils", "3.2.1")
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", "[dependencies]\nutils = {{ path = \"../utils\" }}\n")
+    var graph : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(root, _app(tmp), _options(tmp))
+    test.assert_eq<string>(graph.get("utils").version().to_string(), "3.2.1")
+    test.assert_eq<string>(graph.get("utils").materialized().path(), kqtc.pkg.util.normpath(utils_path))
+    fs.remove_dir(tmp, true)
+}
+
+// --- test dependencies ---
+
+fn test_dev_dependencies_excluded_by_default() {
+    var tmp : string = _tmp()
+    _ = _make_path_package(tmp, "devtool", "devtool", "1.0.0")
+    var root : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[test-dependencies]\ndevtool = {{ path = \"../devtool\" }}\n", "")
+    test.assert_false(kqtc.pkg.resolve.resolve(root, _app(tmp), _options(tmp)).has("devtool"), "excluded by default")
+    var with_dev : kqtc.pkg.resolve.Options = _options(tmp)
+    with_dev.include_tests = true
+    test.assert_true(kqtc.pkg.resolve.resolve(root, _app(tmp), with_dev).has("devtool"), "included with include_tests")
+    fs.remove_dir(tmp, true)
+}
+
+// --- optional dependencies ---
+
+fn test_optional_dependencies_excluded() {
+    var tmp : string = _tmp()
+    _ = _make_path_package(tmp, "featurelib", "featurelib", "1.0.0")
+    var root : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfeaturelib = {{ path = \"../featurelib\", optional = true }}\n", "")
+    test.assert_false(kqtc.pkg.resolve.resolve(root, _app(tmp), _options(tmp)).has("featurelib"), "optional excluded")
+    fs.remove_dir(tmp, true)
+}
+
+fn main() {
+    var suite : test.TestSuite = test.TestSuite("kqtc.pkg.mvs")
+    suite.add("picks_maximum_of_required_minimums", test_picks_maximum_of_required_minimums)
+    suite.add("unrelated_dependency_does_not_bump_others", test_unrelated_dependency_does_not_bump_others)
+    suite.add("diamond_dependency_resolves_to_one_version", test_diamond_dependency_resolves_to_one_version)
+    suite.add("conflicting_majors_raise", test_conflicting_majors_raise)
+    suite.add("conflicting_sources_for_same_name_raise", test_conflicting_sources_for_same_name_raise)
+    suite.add("dependency_name_must_match_its_own_manifest", test_dependency_name_must_match_its_own_manifest)
+    suite.add("path_dependency_resolves", test_path_dependency_resolves)
+    suite.add("dev_dependencies_excluded_by_default", test_dev_dependencies_excluded_by_default)
+    suite.add("optional_dependencies_excluded", test_optional_dependencies_excluded)
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add_suite(suite)
+    os.exit(runner.run_and_report())
+}

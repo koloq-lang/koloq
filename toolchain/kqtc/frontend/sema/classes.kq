@@ -1,0 +1,1239 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Classes seen from the code that uses them: the instance a constructor call
+makes, the fields and the methods reached through a value, the access a member
+allows (the signatures of a class, and the class cases of the evaluation
+and of the resolution of a dotted name).
+
+A class is covered when it is not generic -- one of the unit's
+own source, or one imported with its members' types --: anything else leaves
+what uses it `pending`.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+import kqtc.frontend.symbols
+
+/# Whether the class `decl` is one the analysis covers. #/
+export fn covered_class(s : Sema, decl : int32) -> bool {
+    if decl < 0 or s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.CLASS_DECL or not s.owned_table.contains(decl) {
+        return false
+    }
+    if s.tree.children(decl, kqtc.frontend.ast.Role.TYPE_PARAMS).len() > 0 {
+        return false
+    }
+    return true
+}
+
+/# The class a value of the type `t` is an instance of, -1 when `t` is no instance of a covered class. #/
+export fn class_of(s : Sema, t : int32) -> int32 {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 or (s.types.codes[tt] != kqtc.frontend.syntax.SYN_CLASS_INSTANCE and s.types.codes[tt] != kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND) {
+        return -1
+    }
+    var decl : int32 = s.types.decls[tt]
+    if not kqtc.frontend.sema.covered_class(s, decl) {
+        return -1
+    }
+    return decl
+}
+
+/# Whether the class `cls` is `base`, or extends it, directly or not. #/
+export fn derives(s : Sema, cls : int32, base : int32) -> bool {
+    if cls == base {
+        return true
+    }
+    if not s.class_extends.contains(cls) {
+        return false
+    }
+    for var parent in s.class_extends[cls] {
+        if kqtc.frontend.sema.derives(s, parent, base) {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+Whether the class `base` is reached from the class `cls` through first bases
+only (`cls`, its first base, the first base of that one...): a reference
+converted to such a base points at the start of the object; one converted to
+another ancestor is that base's part of it, which the generator gives as a view
+of the object.
+#/
+export fn on_first_base_chain(s : Sema, cls : int32, base : int32) -> bool {
+    var current : int32 = cls
+    while current >= 0 {
+        if current == base {
+            return true
+        }
+        if not s.class_extends.contains(current) or s.class_extends[current].len() == 0 {
+            return false
+        }
+        // the first parent in the type: an interface implemented explicitly is never it
+        current = kqtc.frontend.sema.first_parent(s, current)
+    }
+    return false
+}
+
+/# The class member node (its modifiers) the declaration `decl` belongs to, -1 for a declaration outside a class. #/
+export fn member_of(s : Sema, decl : int32) -> int32 {
+    var m : int32 = s.tree.parents[decl]
+    if m < 0 or s.tree.kinds[m] != kqtc.frontend.ast.NodeKind.CLASS_MEMBER {
+        if m < 0 and s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and s.instance_of.contains(decl) and s.instance_of[decl] != decl {
+            // An instance of a generic method: a member like the method it is made from.
+            return kqtc.frontend.sema.member_of(s, s.instance_of[decl])
+        }
+        return -1
+    }
+    return m
+}
+
+/#
+The class member node whose modifiers the declaration `decl` is shown with: its
+own, or the one of the typedef that declares it in place (`private typedef T
+struct { ... }`: the struct is a member as its typedef is). -1 outside a class.
+#/
+export fn shown_member(s : Sema, decl : int32) -> int32 {
+    var m : int32 = kqtc.frontend.sema.member_of(s, decl)
+    if m >= 0 {
+        return m
+    }
+    var written : int32 = s.tree.parents[decl]
+    if written < 0 or (s.tree.kinds[written] != kqtc.frontend.ast.NodeKind.TYPE_STRUCT and s.tree.kinds[written] != kqtc.frontend.ast.NodeKind.TYPE_ENUM) {
+        return -1
+    }
+    var holder : int32 = s.tree.parents[written]
+    if holder < 0 or s.tree.kinds[holder] != kqtc.frontend.ast.NodeKind.TYPEDEF_DECL {
+        return -1
+    }
+    return kqtc.frontend.sema.member_of(s, holder)
+}
+
+/# The class the member declaration `decl` belongs to, -1 outside a class. #/
+export fn class_holding(s : Sema, decl : int32) -> int32 {
+    var m : int32 = kqtc.frontend.sema.member_of(s, decl)
+    if m < 0 {
+        return -1
+    }
+    return kqtc.frontend.sema._class_holding(s, m)
+}
+
+/# The class the member node `m` is declared in. #/
+fn _class_holding(s : Sema, m : int32) -> int32 {
+    var n : int32 = s.tree.parents[m]
+    while n >= 0 and s.tree.kinds[n] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        n = s.tree.parents[n]
+    }
+    return n
+}
+
+/#
+Define the field `m` of a class of the unit, declared in the class table `ct`
+(a class member): its declared type, or the one its
+default value infers. Once.
+#/
+export fn define_field(var s : Sema, m : int32, ct : int32) {
+    if s.const_state.contains(m) {
+        return
+    }
+    s.const_state[m] = kqtc.frontend.sema.DEFINING
+    var outer_pending : bool = s.met_pending
+    s.met_pending = false
+    var outer_field : int32 = s.field_class
+    var outer_class : int32 = s.body_class
+    var outer_value : bool = s.in_field_value
+    s.field_class = kqtc.frontend.sema._class_holding(s, m)
+    var member : int32 = kqtc.frontend.sema.member_of(s, m)
+    s.in_field_value = member >= 0 and not s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC)
+    if s.in_field_value {
+        // The value of an attribute is given on `self` (`Class@__init_fields__`): it reads the other
+        // attributes from there, whichever body asked for the attribute's type first.
+        s.body_class = s.field_class
+    }
+    kqtc.frontend.sema._define_var(s, m, ct, true)
+    s.body_class = outer_class
+    s.in_field_value = outer_value
+    s.field_class = outer_field
+    if s.met_pending {
+        s.pending[m] = true
+    }
+    s.met_pending = outer_pending
+    s.const_state[m] = kqtc.frontend.sema.DEFINED
+}
+
+/#
+The type of the field `field` of a class of the unit: defined now when the
+definition pass has not reached its class. -1 when it has none or is not
+covered.
+#/
+fn _field_type(var s : Sema, field : int32) -> int32 {
+    var m : int32 = kqtc.frontend.sema.member_of(s, field)
+    if m < 0 {
+        return -1
+    }
+    var cls : int32 = kqtc.frontend.sema._class_holding(s, m)
+    if cls < 0 or not s.owned_table.contains(cls) {
+        return -1
+    }
+    if s.tree.lines[field] <= 0 {
+        // An attribute of an imported class: its type was read with the class.
+        return s.type_in(s.decl_type, field)
+    }
+    kqtc.frontend.sema.define_field(s, field, s.owned_table[cls])
+    if s.pending.contains(field) {
+        return -1
+    }
+    return s.type_in(s.decl_type, field)
+}
+
+/# The constant `name` of the class `cls` or of a class it extends; -1 for none. #/
+export fn class_constant(s : Sema, cls : int32, name : string) -> int32 {
+    for var decl in kqtc.frontend.sema._members(s, cls) {
+        if s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.CONST_DECL and s.name_of(decl) == name {
+            return decl
+        }
+    }
+    if s.class_extends.contains(cls) {
+        for var base in s.class_extends[cls] {
+            var found : int32 = kqtc.frontend.sema.class_constant(s, base, name)
+            if found >= 0 {
+                return found
+            }
+        }
+    }
+    return -1
+}
+
+/#
+Whether the member `decl` of the class `cls` may be used from the function being
+analysed (`_check_member_access`): a private member only from its own class, a
+protected one from that class and those that extend it. An error at `at`
+otherwise.
+#/
+export fn accessible(var s : Sema, decl : int32, at : int32) -> bool {
+    var m : int32 = kqtc.frontend.sema.member_of(s, decl)
+    if m < 0 {
+        return true
+    }
+    var holder : int32 = kqtc.frontend.sema._class_holding(s, m)
+    var enclosing : int32 = s.body_class
+    if s.tree.flag(m, kqtc.frontend.ast.Attr.PRIVATE) and enclosing != holder {
+        s.error(at, kqtc.frontend.sema.NO_ACCESS, "Cannot access private member '" + s.name_of(decl) + "' of class '" + s.name_of(holder) + "'")
+        return false
+    }
+    if s.tree.flag(m, kqtc.frontend.ast.Attr.PROTECTED) and (enclosing < 0 or not kqtc.frontend.sema.derives(s, enclosing, holder)) {
+        s.error(at, kqtc.frontend.sema.NO_ACCESS, "Cannot access protected member '" + s.name_of(decl) + "' of class '" + s.name_of(holder) + "'")
+        return false
+    }
+    return true
+}
+
+/# Whether the attribute `field` is declared `transient`: left out of a copy, given again by its initializer. #/
+export fn is_transient(s : Sema, field : int32) -> bool {
+    var m : int32 = field >= 0 ? s.tree.parents[field] : -1
+    return m >= 0 and s.tree.kinds[m] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER and s.tree.flag(m, kqtc.frontend.ast.Attr.TRANSIENT)
+}
+
+/# Diagnostic code of a `transient` field the constructor of its class gives or reads. #/
+export const TRANSIENT_IN_CONSTRUCTOR : string = "KQC-E327"
+
+/# Whether the body being analysed is the one of a constructor: where the attributes are given their values. #/
+export fn in_constructor(s : Sema) -> bool {
+    return s.body_fn >= 0 and s.tree.kinds[s.body_fn] == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR
+}
+
+/# Whether the body being analysed is the one of a method that may not change its instance: not declared `var`. #/
+export fn in_plain_method(s : Sema) -> bool {
+    return s.body_fn >= 0 and s.tree.kinds[s.body_fn] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and kqtc.frontend.sema.member_of(s, s.body_fn) >= 0 and not s.tree.flag(s.body_fn, kqtc.frontend.ast.Attr.MUT_SELF)
+}
+
+/#
+Whether the body being analysed is a constructor of the class that declares the
+attribute `field`: the only place a `val` attribute is assigned (spec 8.3 rules
+2 and 3): a constructor of a subclass does not assign a `val` of its base.
+#/
+export fn in_constructor_of(s : Sema, field : int32) -> bool {
+    if not kqtc.frontend.sema.in_constructor(s) {
+        return false
+    }
+    var at : int32 = s.tree.parents[field]
+    while at >= 0 and s.tree.kinds[at] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        at = s.tree.parents[at]
+    }
+    // The constructor of an instance of a generic class assigns the attributes of the class it is made from.
+    return at < 0 or at == s.body_class or (s.instance_of.contains(s.body_class) and s.instance_of[s.body_class] == at)
+}
+
+/# The attribute `field` is on the path being read: a `val` one, outside a constructor of its class, freezes what follows it. #/
+fn _on_path(var s : Sema, field : int32) {
+    s.last_member = field
+    if s.frozen_at < 0 and not s.tree.flag(field, kqtc.frontend.ast.Attr.MUTABLE) and not kqtc.frontend.sema.in_constructor_of(s, field) {
+        s.frozen_at = field
+    }
+}
+
+/#
+The type the field `field` of an instance is read as at the node `at` -- the
+type a typedef names, for a typedef -- once the field is known to be reached
+from there and noted as read. -1 when it is not accessible (an error) or when
+its type is not known yet.
+#/
+fn _read_field_type(var s : Sema, field : int32, at : int32) -> int32 {
+    if not kqtc.frontend.sema.accessible(s, field, at) {
+        return -1
+    }
+    if kqtc.frontend.sema.is_transient(s, field) and kqtc.frontend.sema.in_constructor_of(s, field) {
+        // given by its initializer once the constructor's body has run: not before
+        s.error(at, kqtc.frontend.sema.TRANSIENT_IN_CONSTRUCTOR, "'" + s.name_of(field) + "' is `transient`: the constructor neither gives nor reads it -- its initializer gives it, once the constructor's body has run")
+        return -1
+    }
+    var ft : int32 = kqtc.frontend.sema._field_type(s, field)
+    if ft < 0 {
+        s.met_pending = true
+        return -1
+    }
+    kqtc.frontend.sema._on_path(s, field)
+    if s.types.codes[ft] == kqtc.frontend.syntax.SYN_TYPEDEF_OPERAND and s.types.counts[ft] > 0 {
+        ft = s.types.child(ft, 0)
+    }
+    return ft
+}
+
+/#
+The field `name` of the instance of the class `cls`, read at the node `at`: a
+value of the field's type, known at run time. A name the class and those it
+extends have no member of is an error, as is a method named without its call.
+#/
+export fn class_field(var s : Sema, cls : int32, at : int32, name : string) -> int32 {
+    var e : int32 = s.symbols.lookup(s.owned_table[cls], name, false, true)
+    if e < 0 {
+        s.error_near(at, kqtc.frontend.sema.NOT_DEFINED, "Identifier '" + name + "' is not defined" + kqtc.frontend.sema.not_narrowed_at(s, at), name, kqtc.frontend.sema.member_names(s, s.owned_table[cls], 1))
+        return -1
+    }
+    kqtc.frontend.sema.check_inherited(s, s.owned_table[cls], at, name)
+    if s.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_FUNCTIONS or s.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_NODE and s.tree.kinds[s.symbols.e_ref[e]] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+        // a method is called; only a named function is a value (spec 7.5)
+        s.error(at, kqtc.frontend.sema.INVALID_OPERATION, "'" + name + "' is a method: call it, `" + name + "()`; a method is no value, a lambda that calls it is one")
+        return -1
+    }
+    if s.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_NODE {
+        s.met_pending = true
+        return -1
+    }
+    var field : int32 = s.symbols.e_ref[e]
+    var m : int32 = kqtc.frontend.sema.member_of(s, field)
+    if s.tree.kinds[field] == kqtc.frontend.ast.NodeKind.VAR_DECL and m >= 0 and s.tree.flag(m, kqtc.frontend.ast.Attr.STATIC) {
+        // A static attribute is named by its class, not through an instance.
+        var holder : int32 = kqtc.frontend.sema._class_holding(s, m)
+        s.error(at, kqtc.frontend.sema.NO_ACCESS, "Cannot access static member '" + name + "' via instance. Use '" + s.name_of(holder) + "." + name + "' instead")
+        return -1
+    }
+    if s.tree.kinds[field] != kqtc.frontend.ast.NodeKind.VAR_DECL or m < 0 {
+        // A nested type.
+        s.met_pending = true
+        return -1
+    }
+    var ft : int32 = kqtc.frontend.sema._read_field_type(s, field, at)
+    if ft < 0 {
+        return -1
+    }
+    return kqtc.frontend.sema._field_read(s, field, ft)
+}
+
+/#
+The value of the attribute `field`, of the type `ft`: the one it is declared
+with when it cannot change (a `static val`) -- a number, a text, a boolean --,
+else a value known when the program runs.
+#/
+fn _field_read(var s : Sema, field : int32, ft : int32) -> int32 {
+    if kqtc.frontend.sema.follows_value(s, field) and s.decl_value.contains(field) {
+        var given : int32 = s.decl_value[field]
+        var raw : uint8 = s.values.raws[given]
+        if raw == kqtc.frontend.types.RAW_INT or raw == kqtc.frontend.types.RAW_FLOAT or raw == kqtc.frontend.types.RAW_TEXT or raw == kqtc.frontend.types.RAW_BOOL {
+            return kqtc.frontend.sema.value_operand(s, given)
+        }
+    }
+    return kqtc.frontend.sema.field_operand(s, ft)
+}
+
+/#
+The static field `field` read through its class (`Counter.made`): a value of its
+type, known at run time. -1 when it is not a static field of a covered class.
+#/
+export fn static_field(var s : Sema, field : int32, at : int32) -> int32 {
+    var m : int32 = kqtc.frontend.sema.member_of(s, field)
+    if m < 0 or not s.tree.flag(m, kqtc.frontend.ast.Attr.STATIC) or not kqtc.frontend.sema.covered_class(s, kqtc.frontend.sema._class_holding(s, m)) {
+        s.met_pending = true
+        return -1
+    }
+    // An access that is not allowed is reported at the name of the field, the last one written.
+    var written : array<int32> = kqtc.frontend.sema.flat_parts(s, at)
+    var where : int32 = at
+    if written.len() > 0 {
+        where = written[written.len() - 1]
+    }
+    if not kqtc.frontend.sema.accessible(s, field, where) {
+        return -1
+    }
+    var ft : int32 = kqtc.frontend.sema._field_type(s, field)
+    if ft < 0 {
+        s.met_pending = true
+        return -1
+    }
+    kqtc.frontend.sema._on_path(s, field)
+    return kqtc.frontend.sema._field_read(s, field, ft)
+}
+
+/#
+The field `field` named alone in a method (`count` for `self.count`): a value of
+its type, known at run time. Outside a method of its class or of one that
+extends it, a field has no instance to be read from: not covered.
+#/
+export fn own_field(var s : Sema, field : int32, at : int32) -> int32 {
+    var m : int32 = kqtc.frontend.sema.member_of(s, field)
+    var holder : int32 = kqtc.frontend.sema._class_holding(s, m)
+    if s.body_class < 0 or not kqtc.frontend.sema.covered_class(s, holder) or not kqtc.frontend.sema.derives(s, s.body_class, holder) {
+        s.met_pending = true
+        return -1
+    }
+    if s.tree.flag(m, kqtc.frontend.ast.Attr.STATIC) {
+        return kqtc.frontend.sema.static_field(s, field, at)
+    }
+    if not kqtc.frontend.sema.on_instance(s) {
+        // A static method, or a body outside the class, has no instance.
+        s.met_pending = true
+        return -1
+    }
+    var ft : int32 = kqtc.frontend.sema._read_field_type(s, field, at)
+    if ft < 0 {
+        return -1
+    }
+    return kqtc.frontend.sema.field_operand(s, ft)
+}
+
+/#
+An instance of the class `cls` at the node `at`, for `self` (the class whose
+method is analysed) or `super` (a class it extends). A static method has no
+instance; outside a method, not covered.
+#/
+export fn instance_operand(var s : Sema, at : int32, cls : int32, const_value : bool) -> int32 {
+    if const_value {
+        s.error(at, kqtc.frontend.sema.NOT_CONSTANT, "Expression is not a constant")
+        return -1
+    }
+    if s.body_class < 0 or not kqtc.frontend.sema.on_instance(s) or not kqtc.frontend.sema.covered_class(s, cls) {
+        s.met_pending = true
+        return -1
+    }
+    return kqtc.frontend.sema.runtime_operand(s, s.types.add(kqtc.frontend.syntax.SYN_CLASS_INSTANCE, cls))
+}
+
+/# `self` at the node `at`: an instance of the class whose method is analysed. #/
+export fn self_operand(var s : Sema, at : int32, const_value : bool) -> int32 {
+    return kqtc.frontend.sema.instance_operand(s, at, s.body_class, const_value)
+}
+
+/#
+The class `super` stands for at the node `node`: the one the class of the method
+extends, or the one named by `super<Base>` among those it extends. -1 when there
+is none, several without a name, or it is not covered.
+#/
+export fn super_class(s : Sema, node : int32) -> int32 {
+    if s.body_class < 0 or not s.class_extends.contains(s.body_class) {
+        return -1
+    }
+    var bases : array<int32> = s.class_extends[s.body_class]
+    var base : int32 = -1
+    var named : int32 = s.tree.child(node, kqtc.frontend.ast.Role.PARENT)
+    if named >= 0 {
+        var names : array<string> = kqtc.frontend.sema.name_parts(s, s.tree.child(named, kqtc.frontend.ast.Role.NAME))
+        if names.len() == 0 or s.tree.children(named, kqtc.frontend.ast.Role.TYPE_ARGS).len() > 0 {
+            return -1
+        }
+        for var candidate in bases {
+            if s.name_of(candidate) == names[names.len() - 1] {
+                base = candidate
+            }
+        }
+    } else {
+        // The interfaces it implements are no `super`: they hold no code.
+        var classes : array<int32> = []
+        for var candidate in bases {
+            if not kqtc.frontend.sema.is_interface(s, candidate) {
+                classes.append(candidate)
+            }
+        }
+        if classes.len() == 1 {
+            base = classes[0]
+        }
+    }
+    if kqtc.frontend.sema.is_interface(s, base) or not kqtc.frontend.sema.covered_class(s, base) {
+        return -1
+    }
+    return base
+}
+
+/#
+The virtual methods the class `cls` inherits (the
+overlapping signatures): one of the same name and parameters -- their names,
+their types, whether they have a default value -- in two of the classes it
+extends is an error at the class, which cannot tell which one it takes -- the
+first such method only, and whether the class overrides it or not.
+#/
+export fn inherited_conflicts(var s : Sema, cls : int32) {
+    if not s.class_extends.contains(cls) or s.class_extends[cls].len() < 2 {
+        return
+    }
+    var order : array<string> = []
+    var holders : map<string, string> = {}
+    var shared : map<string, bool> = {}
+    for var parent in s.class_extends[cls] {
+        if parent < 0 or not s.owned_table.contains(parent) {
+            continue
+        }
+        for var signature in _virtual_signatures(s, parent) {
+            if signature in holders {
+                holders[signature] = holders[signature] + ", " + s.name_of(parent)
+                shared[signature] = true
+            } else {
+                holders[signature] = s.name_of(parent)
+                order.push(signature)
+            }
+        }
+    }
+    for var signature in order {
+        if signature in shared {
+            // The first one ends the check of the class.
+            s.error(cls, kqtc.frontend.sema.BAD_OVERRIDE, "Virtual function signature '" + signature + "' conflicts between inherited classes: " + holders[signature] + ". Rename the method in one of them.")
+            return
+        }
+    }
+}
+
+/# The signatures of the virtual methods the class `cls` declares, each once. #/
+fn _virtual_signatures(s : Sema, cls : int32) -> array<string> {
+    var out : array<string> = []
+    for var e in s.symbols.entries(s.owned_table[cls]) {
+        if s.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_FUNCTIONS {
+            continue
+        }
+        for var f in s.symbols.functions(s.symbols.e_ref[e]) {
+            var m : int32 = kqtc.frontend.sema.member_of(s, f)
+            if m >= 0 and s.tree.flag(m, kqtc.frontend.ast.Attr.VIRTUAL) {
+                var signature : string = _signature(s, f)
+                if not out.contains(signature) {
+                    out.push(signature)
+                }
+            }
+        }
+    }
+    return out
+}
+
+/# The name and the parameters of the function `f`, as two classes are compared on them: `name(p: type, ...)`. #/
+fn _signature(s : Sema, f : int32) -> string {
+    var out : string = s.name_of(f) + "("
+    var first : bool = true
+    for var a in s.tree.children(f, kqtc.frontend.ast.Role.ARGUMENTS) {
+        if not first {
+            out = out + ", "
+        }
+        first = false
+        var written : string = kqtc.frontend.types.type_key(s.types, s.type_in(s.decl_type, a), s.tree)
+        out = out + s.name_of(a) + ": " + written
+        var value : int32 = s.tree.child(a, kqtc.frontend.ast.Role.VALUE)
+        if value >= 0 {
+            // A literal or a name is written; another expression is only said to be there.
+            out = out + " = " + (s.tree.texts[value].len() > 0 ? s.tree.texts[value] : "...")
+        }
+    }
+    return out + ")"
+}
+
+/#
+The `override` methods of the class `cls` (`validate_virtual_override`): each
+overrides a method of a class it extends that has its parameter types -- a
+virtual one, whose id it takes (the slot of the virtual table). A class that
+extends none has nothing to override; a name a parent has, under other
+parameter types, is an error too.
+#/
+export fn validate_overrides(var s : Sema, cls : int32) {
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return
+    }
+    for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var decl : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+        if decl < 0 or not s.tree.flag(m, kqtc.frontend.ast.Attr.OVERRIDE) {
+            continue
+        }
+        if not s.class_extends.contains(cls) or s.class_extends[cls].len() == 0 {
+            s.error(m, kqtc.frontend.sema.BAD_OVERRIDE, "Override function must override a virtual function")
+            continue
+        }
+        var matched : bool = false
+        var named : bool = false
+        var unknown : bool = false
+        for var parent in s.class_extends[cls] {
+            if not kqtc.frontend.sema.covered_class(s, parent) {
+                unknown = true
+                continue
+            }
+            var f : int32 = kqtc.frontend.sema.methods(s, parent, s.name_of(decl))
+            if f < 0 {
+                continue
+            }
+            named = true
+            for var candidate in s.symbols.f_functions[f] {
+                kqtc.frontend.sema.ensure_signature(s, candidate, s.symbols.f_table[f])
+                if not kqtc.frontend.sema._same_parameters(s, decl, candidate) {
+                    continue
+                }
+                matched = true
+                s.overridden[decl] = candidate
+                var holder : int32 = kqtc.frontend.sema.member_of(s, candidate)
+                // A redefinition (`override`) is virtual too, and is redefined in its turn.
+                if holder < 0 or not kqtc.frontend.sema.virtual_member(s, holder) {
+                    s.error(m, kqtc.frontend.sema.BAD_OVERRIDE, "Override function must override a virtual function")
+                } else if kqtc.frontend.sema.var_over_non_var(s, decl, candidate) {
+                    s.error(m, kqtc.frontend.sema.VAR_OVER_NON_VAR, "'" + s.name_of(cls) + "." + s.name_of(decl) + "' is declared `var` and redefines '" + s.name_of(kqtc.frontend.sema.class_holding(s, candidate)) + "." + s.name_of(candidate) + "', which is not: a call through the base would change a value it may not change")
+                } else if s.fn_ids.contains(candidate) {
+                    s.fn_ids[decl] = s.fn_ids[candidate]
+                }
+                break
+            }
+        }
+        if not matched and named and not unknown {
+            s.error(m, kqtc.frontend.sema.BAD_OVERRIDE, "override of '" + s.name_of(decl) + "' must match the inherited virtual signature")
+        } else if not named and not unknown {
+            // No parent has a method of that name: nothing is overridden (L8 b:
+            // it was accepted).
+            s.error(m, kqtc.frontend.sema.BAD_OVERRIDE, "Override function must override a virtual function")
+        }
+    }
+    kqtc.frontend.sema._redefined_virtuals(s, cls, block)
+    kqtc.frontend.sema._actor_constructor_ids(s, cls)
+}
+
+/#
+The constructors of the actor class `cls` take the ids of those of the actor
+classes it extends, matched by their number of parameters: the runtime finds
+`init` by name in the virtual table at spawn, and a fresh id gave the class a
+second slot, behind its parent's.
+#/
+fn _actor_constructor_ids(var s : Sema, cls : int32) {
+    if not kqtc.frontend.sema.is_actor(s, cls) or not s.class_extends.contains(cls) {
+        return
+    }
+    var own : int32 = kqtc.frontend.sema.constructors(s, cls)
+    if own < 0 {
+        return
+    }
+    var inherited : array<int32> = []
+    for var parent in s.class_extends[cls] {
+        if not kqtc.frontend.sema.is_actor(s, parent) or not kqtc.frontend.sema.covered_class(s, parent) {
+            continue
+        }
+        var f : int32 = kqtc.frontend.sema.methods(s, parent, "init")
+        if f >= 0 {
+            inherited.extend(s.symbols.f_functions[f])
+        }
+    }
+    for var ctor in s.symbols.f_functions[own] {
+        for var candidate in inherited {
+            if s.tree.children(ctor, kqtc.frontend.ast.Role.ARGUMENTS).len() == s.tree.children(candidate, kqtc.frontend.ast.Role.ARGUMENTS).len() {
+                if s.fn_ids.contains(candidate) {
+                    s.fn_ids[ctor] = s.fn_ids[candidate]
+                }
+                break
+            }
+        }
+    }
+}
+
+/#
+A method of the class `cls` that redefines a virtual method of a class it
+extends -- one of its parameters, `virtual` or `override` there -- is marked
+`override` (spec 8.8 rule 2): without it, it would hide the virtual
+method and be chosen by the static type.
+#/
+fn _redefined_virtuals(var s : Sema, cls : int32, block : int32) {
+    if not s.class_extends.contains(cls) {
+        return
+    }
+    for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var decl : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+        if decl < 0 or s.tree.flag(m, kqtc.frontend.ast.Attr.OVERRIDE) or s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+            continue
+        }
+        var found : bool = false
+        for var parent in s.class_extends[cls] {
+            // Holding an interface's method is no redefinition: only a class's method is redefined.
+            if found or not kqtc.frontend.sema.covered_class(s, parent) or kqtc.frontend.sema.is_interface(s, parent) {
+                continue
+            }
+            var f : int32 = kqtc.frontend.sema.methods(s, parent, s.name_of(decl))
+            if f < 0 {
+                continue
+            }
+            for var candidate in s.symbols.f_functions[f] {
+                kqtc.frontend.sema.ensure_signature(s, candidate, s.symbols.f_table[f])
+                if not kqtc.frontend.sema._same_parameters(s, decl, candidate) {
+                    continue
+                }
+                var holder : int32 = kqtc.frontend.sema.member_of(s, candidate)
+                if holder >= 0 and kqtc.frontend.sema.virtual_member(s, holder) and not kqtc.frontend.sema.is_interface(s, kqtc.frontend.sema._class_holding(s, holder)) {
+                    s.error(m, kqtc.frontend.sema.NOT_OVERRIDE, "The method '" + s.name_of(decl) + "' redefines a virtual method: mark it `override`")
+                    found = true
+                }
+                break
+            }
+        }
+    }
+}
+
+/# Whether the functions `a` and `b` have the same number of parameters, of the same types; a type that did not resolve is not held against them. #/
+fn _same_parameters(s : Sema, a : int32, b : int32) -> bool {
+    var pa : array<int32> = s.tree.children(a, kqtc.frontend.ast.Role.ARGUMENTS)
+    var pb : array<int32> = s.tree.children(b, kqtc.frontend.ast.Role.ARGUMENTS)
+    if pa.len() != pb.len() {
+        return false
+    }
+    var i : int32 = 0
+    while i < pa.len() {
+        var ta : int32 = s.type_in(s.decl_type, pa[i])
+        var tb : int32 = s.type_in(s.decl_type, pb[i])
+        if ta >= 0 and tb >= 0 and not kqtc.frontend.sema.same_type(s, ta, tb) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/# The symbol an operator of a class is declared with, for the operation `op`; "" for an operation no class declares. #/
+fn _operator_symbol(op : uint16) -> string {
+    if op == kqtc.frontend.syntax.SYN_BITWISE_AND {
+        return "&"
+    }
+    if op == kqtc.frontend.syntax.SYN_BITWISE_OR {
+        return "|"
+    }
+    if op == kqtc.frontend.syntax.SYN_BITWISE_XOR {
+        return "^"
+    }
+    if op == kqtc.frontend.syntax.SYN_SHL {
+        return "<<"
+    }
+    if op == kqtc.frontend.syntax.SYN_SHR {
+        return ">>"
+    }
+    if op == kqtc.frontend.syntax.SYN_PLUS {
+        return "+"
+    }
+    if op == kqtc.frontend.syntax.SYN_MINUS {
+        return "-"
+    }
+    if op == kqtc.frontend.syntax.SYN_MUL {
+        return "*"
+    }
+    if op == kqtc.frontend.syntax.SYN_DIV {
+        return "/"
+    }
+    if op == kqtc.frontend.syntax.SYN_FLOORDIV {
+        return "/:"
+    }
+    if op == kqtc.frontend.syntax.SYN_PERCENT {
+        return "%"
+    }
+    if op == kqtc.frontend.syntax.SYN_EQ {
+        return "=="
+    }
+    if op == kqtc.frontend.syntax.SYN_NOT_EQ {
+        return "!="
+    }
+    if op == kqtc.frontend.syntax.SYN_LT {
+        return "<"
+    }
+    if op == kqtc.frontend.syntax.SYN_LTE {
+        return "<="
+    }
+    if op == kqtc.frontend.syntax.SYN_GT {
+        return ">"
+    }
+    if op == kqtc.frontend.syntax.SYN_GTE {
+        return ">="
+    }
+    return ""
+}
+
+/# The code of the token of the operator written `symbol` (`+`, `==`, ...), as its declaration is exported; 0 for none. #/
+export fn operator_code(symbol : string) -> uint16 {
+    var symbols : array<string> = ["+", "-", "*", "/", "/:", "%", "==", "!=", "<", ">", "<=", ">=", "string", "[]", "[]=", "neg", "~", "&", "|", "^", "<<", ">>"]
+    var codes : array<uint16> = [131, 132, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153]
+    var i : int32 = 0
+    while i < symbols.len() {
+        if symbols[i] == symbol {
+            return codes[i]
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+/# The symbol of the operator declaration `decl` (`<`, `==`, ...), whether it is written in the unit or read from a library. #/
+export fn operator_symbol(s : Sema, decl : int32) -> string {
+    if not s.tree.has_int(decl, kqtc.frontend.ast.Attr.SYMBOL) {
+        return s.tree.extra_text(decl, kqtc.frontend.ast.Attr.SYMBOL)
+    }
+    var code : uint16 = cast<uint16>(s.tree.int_value(decl, kqtc.frontend.ast.Attr.SYMBOL))
+    var symbols : array<string> = ["+", "-", "*", "/", "/:", "%", "==", "!=", "<", ">", "<=", ">=", "string", "[]", "[]=", "neg", "~", "&", "|", "^", "<<", ">>"]
+    for var symbol in symbols {
+        if kqtc.frontend.sema.operator_code(symbol) == code {
+            return symbol
+        }
+    }
+    return ""
+}
+
+/#
+The type of the operation `op` between an instance of the class `cls` and a
+value of the type `other` (`check_class_operator`): the return type of the
+first operator of the class, declared for that operation, whose parameter takes
+the value -- a compatible primitive type, or the same type; an integer constant
+must also fit the parameter's type, as for a function call (`has_const`,
+`const_value`). -1 when the class declares none: the operation is not valid.
+Operators are inherited, as methods are (spec 8.9 rule 3).
+#/
+export fn class_operator(var s : Sema, cls : int32, other : int32, op : uint16, has_const : bool, const_value : int64) -> int32 {
+    var decl : int32 = kqtc.frontend.sema.class_operator_decl(s, cls, other, op, has_const, const_value)
+    if decl < 0 {
+        return -1
+    }
+    s.last_operator = decl
+    var returned : int32 = s.type_in(s.fn_return, decl)
+    if returned < 0 {
+        s.met_pending = true
+    }
+    // What is called to make the value: said by the symbol table.
+    s.operator_note = "operator call: None"
+    if s.fn_ids.contains(decl) {
+        s.operator_note = "operator call: {s.fn_ids[decl]}"
+    }
+    return returned
+}
+
+/#
+The operator `class_operator` chooses: its declaration, -1 for none. The code
+generator asks again, with the constant it holds: both make the same choice.
+#/
+export fn class_operator_decl(var s : Sema, cls : int32, other : int32, op : uint16, has_const : bool, const_value : int64) -> int32 {
+    s.ambiguous_operator = ""
+    s.negated_operator = false
+    var seen : array<int32> = []
+    var chosen : int32 = kqtc.frontend.sema._operator_in_hierarchy(s, cls, other, op, has_const, const_value, seen)
+    if chosen < 0 and op == kqtc.frontend.syntax.SYN_NOT_EQ and s.ambiguous_operator.len() == 0 and not s.met_pending {
+        // `!=` without an operator of its own is the negation of `==` (spec 8.9 rule 3).
+        var again : array<int32> = []
+        chosen = kqtc.frontend.sema._operator_in_hierarchy(s, cls, other, kqtc.frontend.syntax.SYN_EQ, has_const, const_value, again)
+        s.negated_operator = chosen >= 0
+    }
+    if chosen < 0 and (op == kqtc.frontend.syntax.SYN_GT or op == kqtc.frontend.syntax.SYN_LTE or op == kqtc.frontend.syntax.SYN_GTE) and s.ambiguous_operator.len() == 0 and not s.met_pending {
+        // `>`, `<=`, `>=` without an operator of their own come from `<` (spec 8.9
+        // rule 3): `a >= b` is `not (a < b)`; `a > b` is `b < a` and `a <= b` is
+        // `not (b < a)`, the `<` of the right operand's class given the left one. They
+        // suppose a total order: of two values, one is less, or they are equivalent.
+        var again : array<int32> = []
+        if op == kqtc.frontend.syntax.SYN_GTE {
+            chosen = kqtc.frontend.sema._operator_in_hierarchy(s, cls, other, kqtc.frontend.syntax.SYN_LT, has_const, const_value, again)
+        } else {
+            var right_cls : int32 = kqtc.frontend.sema.class_of(s, other)
+            if right_cls >= 0 {
+                chosen = kqtc.frontend.sema._operator_in_hierarchy(s, right_cls, s.types.add(kqtc.frontend.syntax.SYN_CLASS_INSTANCE, cls), kqtc.frontend.syntax.SYN_LT, false, 0, again)
+            }
+        }
+        s.negated_operator = chosen >= 0 and op != kqtc.frontend.syntax.SYN_GT
+    }
+    return chosen
+}
+
+/# The operator chosen in the class `cls`, else in the classes it extends, in their order: an operator is inherited as a method is (spec 8.9 rule 3). #/
+fn _operator_in_hierarchy(var s : Sema, cls : int32, other : int32, op : uint16, has_const : bool, const_value : int64, var seen : array<int32>) -> int32 {
+    if cls < 0 or seen.contains(cls) {
+        return -1
+    }
+    seen.append(cls)
+    var chosen : int32 = kqtc.frontend.sema._operator_in_class(s, cls, other, op, has_const, const_value)
+    if chosen >= 0 or s.ambiguous_operator.len() > 0 or s.met_pending {
+        return chosen
+    }
+    if s.class_extends.contains(cls) {
+        for var base in s.class_extends[cls] {
+            chosen = kqtc.frontend.sema._operator_in_hierarchy(s, base, other, op, has_const, const_value, seen)
+            if chosen >= 0 or s.ambiguous_operator.len() > 0 or s.met_pending {
+                return chosen
+            }
+        }
+    }
+    return -1
+}
+
+/# The operator the class `cls` itself declares for the operation (see `class_operator_decl`). #/
+fn _operator_in_class(var s : Sema, cls : int32, other : int32, op : uint16, has_const : bool, const_value : int64) -> int32 {
+    var symbol : string = kqtc.frontend.sema._operator_symbol(op)
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    var other_true : int32 = kqtc.frontend.sema.true_type(s, other)
+    if symbol.len() == 0 or block < 0 or other_true < 0 {
+        return -1
+    }
+    // Chosen as a call of a function overloaded on one parameter (spec 8.9 rule 4): the
+    // operator that takes the operand's type exactly, else the only one that
+    // takes it; several and none exactly is ambiguous.
+    var fits_found : array<int32> = []
+    var exact_found : array<int32> = []
+    var other_exact : uint16 = s.types.codes[other_true]
+    if other_exact == kqtc.frontend.syntax.SYN_INT and has_const {
+        // A number written is of the smallest signed type that holds it.
+        for var sized in [kqtc.frontend.syntax.SYN_INT8, kqtc.frontend.syntax.SYN_INT16, kqtc.frontend.syntax.SYN_INT32, kqtc.frontend.syntax.SYN_INT64] {
+            if kqtc.frontend.sema.int_fits(const_value, false, sized) {
+                other_exact = sized
+                break
+            }
+        }
+    }
+    for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var decl : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+        if decl < 0 or s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+            continue
+        }
+        // An operator a library declares is known by the code of its token, one written by its symbol.
+        var imported : bool = s.tree.has_int(decl, kqtc.frontend.ast.Attr.SYMBOL)
+        if imported and cast<uint16>(s.tree.int_value(decl, kqtc.frontend.ast.Attr.SYMBOL)) != kqtc.frontend.sema.operator_code(symbol) {
+            continue
+        }
+        if not imported and s.tree.extra_text(decl, kqtc.frontend.ast.Attr.SYMBOL) != symbol {
+            continue
+        }
+        kqtc.frontend.sema.ensure_signature(s, decl, s.owned_table[cls])
+        var params : array<int32> = s.tree.children(decl, kqtc.frontend.ast.Role.ARGUMENTS)
+        if s.pending.contains(decl) or params.len() == 0 or s.type_in(s.decl_type, params[0]) < 0 {
+            s.met_pending = true
+            return -1
+        }
+        var takes : int32 = s.decl_type[params[0]]
+        var fits : bool = false
+        if kqtc.frontend.sema.is_primitive(s.types.codes[other_true]) {
+            fits = kqtc.frontend.sema.compatible_primitive(s, other_true, takes)
+            var takes_true : int32 = kqtc.frontend.sema.true_type(s, takes)
+            var other_code : uint16 = s.types.codes[other_true]
+            var other_int : bool = kqtc.frontend.sema.is_int(other_code) or other_code == kqtc.frontend.syntax.SYN_INT
+            if fits and has_const and takes_true >= 0 and other_int and kqtc.frontend.sema.is_int(s.types.codes[takes_true]) {
+                // `a * 300` for an `int8` parameter: 300 does not fit, the
+                // operator does not take it (spec 8.9 rule 2: it would wrap to 44).
+                fits = kqtc.frontend.sema.int_fits(const_value, false, s.types.codes[takes_true])
+            }
+            if fits and not has_const and takes_true >= 0 and not kqtc.frontend.sema._takes_without_loss(other_code, s.types.codes[takes_true]) {
+                // `a * big` for an `int8` parameter, `big` an int32: refused as
+                // an argument is (it would arrive as 0).
+                fits = false
+            }
+        } else {
+            fits = kqtc.frontend.sema.same_type(s, takes, other_true)
+        }
+        var subclass : bool = false
+        if not fits and s.types.codes[other_true] == kqtc.frontend.syntax.SYN_CLASS_INSTANCE {
+            // An instance of a subclass, as an argument of a call takes it (spec
+            // 8.7 rule 4): `a + w` for `W extends V` goes in.
+            var takes_class_type : int32 = kqtc.frontend.sema.true_type(s, takes)
+            if takes_class_type >= 0 and s.types.codes[takes_class_type] == kqtc.frontend.syntax.SYN_CLASS_INSTANCE {
+                var from_class : int32 = kqtc.frontend.sema.class_of(s, other_true)
+                var to_class : int32 = kqtc.frontend.sema.class_of(s, takes_class_type)
+                subclass = from_class >= 0 and to_class >= 0 and kqtc.frontend.sema.derives(s, from_class, to_class)
+                fits = subclass
+            }
+        }
+        if fits {
+            fits_found.append(decl)
+            var takes_code : int32 = -1
+            var takes_true_type : int32 = kqtc.frontend.sema.true_type(s, takes)
+            if takes_true_type >= 0 {
+                takes_code = cast<int32>(s.types.codes[takes_true_type])
+            }
+            if not subclass and (not kqtc.frontend.sema.is_primitive(s.types.codes[other_true]) or takes_code == cast<int32>(other_exact)) {
+                exact_found.append(decl)
+            }
+        }
+    }
+    if exact_found.len() > 0 {
+        return exact_found[0]
+    }
+    if fits_found.len() == 1 {
+        return fits_found[0]
+    }
+    if fits_found.len() > 1 {
+        s.ambiguous_operator = "Ambiguous operator call: several `" + symbol + "` operators of `" + s.name_of(cls) + "` take this operand and none exactly"
+    }
+    return -1
+}
+
+/# Whether a number of the type `src` goes to a parameter of the type `dst` as an argument does: no narrower type, no change of sign that may lose the value (spec 3.14 rule 1). #/
+fn _takes_without_loss(src : uint16, dst : uint16) -> bool {
+    if src < kqtc.frontend.syntax.SYN_INT8 or src > kqtc.frontend.syntax.SYN_FLOAT64 or dst < kqtc.frontend.syntax.SYN_INT8 or dst > kqtc.frontend.syntax.SYN_FLOAT64 {
+        return true
+    }
+    if kqtc.frontend.sema.width(dst) < kqtc.frontend.sema.width(src) {
+        return false
+    }
+    if kqtc.frontend.sema.is_signed_int(src) and kqtc.frontend.sema.is_unsigned_int(dst) {
+        return false
+    }
+    if kqtc.frontend.sema.is_unsigned_int(src) and kqtc.frontend.sema.is_signed_int(dst) {
+        return kqtc.frontend.sema.width(dst) > kqtc.frontend.sema.width(src)
+    }
+    return true
+}
+
+/#
+The function table of the constructors of the class `cls` (`init`), -1 when the
+class is not covered or declares none.
+#/
+export fn constructors(s : Sema, cls : int32) -> int32 {
+    if not kqtc.frontend.sema.covered_class(s, cls) {
+        return -1
+    }
+    var e : int32 = s.symbols.own_entry(s.owned_table[cls], "init")
+    if e < 0 or s.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_FUNCTIONS {
+        return -1
+    }
+    return s.symbols.e_ref[e]
+}
+
+/#
+The function table of the methods named `name` of the class `cls`, those it
+inherits included; -1 when it has none, -2 when the name is another member.
+#/
+/# The class table that declares `name`, reached from the table `t` as `lookup` reaches it: its own symbols, then its bases in order; -1 for none. #/
+fn _holder_table(s : Sema, t : int32, name : string) -> int32 {
+    if s.symbols.lookup(t, name, false, false) >= 0 {
+        return t
+    }
+    for var parent in s.symbols.t_extends[t] {
+        var holder : int32 = kqtc.frontend.sema._holder_table(s, parent, name)
+        if holder >= 0 {
+            return holder
+        }
+    }
+    return -1
+}
+
+/#
+The two bases of the class table `t` through which `name` is inherited,
+written `'A' and 'B'`, when the class does not declare it (spec 8.7
+rule 6); empty when it is not ambiguous. A base that reaches it through
+a single base of its own is followed. `init` and the members of the root
+classes (the exceptions', the actors') are never ambiguous.
+#/
+fn _ambiguous_bases(s : Sema, t : int32, name : string) -> string {
+    if name == "init" or s.symbols.lookup(t, name, false, false) >= 0 {
+        return ""
+    }
+    var roots : array<int32> = []
+    for var role in ["exception_root", "actor_root"] {
+        if s.kqc_defs.contains(role) and s.owned_table.contains(s.kqc_defs[role]) {
+            roots.append(s.owned_table[s.kqc_defs[role]])
+        }
+    }
+    var holders : array<int32> = []
+    for var parent in s.symbols.t_extends[t] {
+        var holder : int32 = kqtc.frontend.sema._holder_table(s, parent, name)
+        if holder >= 0 and not roots.contains(holder) {
+            holders.append(parent)
+        }
+    }
+    if holders.len() >= 2 {
+        return "'" + s.name_of(s.symbols.t_scope[holders[0]]) + "' and '" + s.name_of(s.symbols.t_scope[holders[1]]) + "'"
+    }
+    if holders.len() == 1 {
+        return kqtc.frontend.sema._ambiguous_bases(s, holders[0], name)
+    }
+    return ""
+}
+
+/#
+Report `name`, named at the node `at` and looked up from the table `t`, when
+it is inherited through two bases (spec 8.7 rule 6), not taken from the first.
+The class table is the one `t` reaches through its parents, unless a nearer
+table declares the name. Once for a node.
+#/
+export fn check_inherited(var s : Sema, t : int32, at : int32, name : string) {
+    if t < 0 or s.ambiguous_reported.contains(at) {
+        return
+    }
+    var table : int32 = t
+    var bases : string = ""
+    while table >= 0 {
+        if s.symbols.lookup(table, name, false, false) >= 0 {
+            return
+        }
+        if s.symbols.t_extends[table].len() > 0 {
+            bases = kqtc.frontend.sema._ambiguous_bases(s, table, name)
+            break
+        }
+        if s.symbols.t_close[table] or s.symbols.t_ext_type[table].len() > 0 {
+            return
+        }
+        table = s.symbols.t_parent[table]
+    }
+    if bases.len() == 0 {
+        return
+    }
+    if s.muted == 0 or s.report_next {
+        s.ambiguous_reported[at] = true
+    }
+    s.error(at, kqtc.frontend.sema.AMBIGUOUS_MEMBER, "'" + name + "' is inherited from both " + bases + ": name it through one base")
+}
+
+export fn methods(s : Sema, cls : int32, name : string) -> int32 {
+    var e : int32 = s.symbols.lookup(s.owned_table[cls], name, false, true)
+    if e < 0 {
+        return -1
+    }
+    if s.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_FUNCTIONS {
+        return -2
+    }
+    return s.symbols.e_ref[e]
+}
+
+/# Diagnostic codes of classes. #/
+export const NO_ACCESS : string = "KQC-E270"
+export const NO_CONSTRUCTOR : string = "KQC-E271"
+export const BAD_OVERRIDE : string = "KQC-E272"
+export const BAD_OPERATOR : string = "KQC-E273"
+export const STATIC_CONSTRUCTOR : string = "KQC-E274"
+export const STRUCT_CALLED : string = "KQC-E275"
+export const NOT_OVERRIDE : string = "KQC-E276"
+export const AMBIGUOUS_MEMBER : string = "KQC-E277"
+
+/#
+Whether what is analysed has an instance of `s.body_class` as `self`: the body of a
+method that is not static, or the value of an attribute of an instance, which is
+given on the new object (`define_field`).
+#/
+export fn on_instance(s : Sema) -> bool {
+    if s.in_field_value {
+        return true
+    }
+    if s.body_fn < 0 {
+        return false
+    }
+    var own : int32 = kqtc.frontend.sema.member_of(s, s.body_fn)
+    return own >= 0 and not s.tree.flag(own, kqtc.frontend.ast.Attr.STATIC)
+}
+
+/# The `operator string` of the class `cls` or of a class it extends, nearest first; -1 when none declares one. #/
+export fn string_operator(var s : Sema, cls : int32) -> int32 {
+    return kqtc.frontend.sema.own_operator(s, cls, "string")
+}
+
+/# The operator `symbol` (`string`, `neg`, `~`: one that takes no operand) of the class `cls` or of a class it extends,
+   nearest first; -1 when none declares it. #/
+export fn own_operator(var s : Sema, cls : int32, symbol : string) -> int32 {
+    var seen : array<int32> = []
+    return kqtc.frontend.sema._own_operator_in(s, cls, symbol, seen)
+}
+
+fn _own_operator_in(var s : Sema, cls : int32, symbol : string, var seen : array<int32>) -> int32 {
+    if cls < 0 or seen.contains(cls) {
+        return -1
+    }
+    seen.append(cls)
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block >= 0 {
+        for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+            var decl : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+            if decl >= 0 and s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.OPERATOR_DECL and kqtc.frontend.sema.operator_symbol(s, decl) == symbol {
+                kqtc.frontend.sema.ensure_signature(s, decl, s.owned_table[cls])
+                return decl
+            }
+        }
+    }
+    if s.class_extends.contains(cls) {
+        for var base in s.class_extends[cls] {
+            var found : int32 = kqtc.frontend.sema._own_operator_in(s, base, symbol, seen)
+            if found >= 0 {
+                return found
+            }
+        }
+    }
+    return -1
+}
+
+/# Every operator `symbol` of the class `cls` and of the classes it extends, nearest first: the overloads an indexer is
+   chosen among. #/
+export fn own_operators(var s : Sema, cls : int32, symbol : string) -> array<int32> {
+    var out : array<int32> = []
+    var seen : array<int32> = []
+    kqtc.frontend.sema._own_operators_in(s, cls, symbol, seen, out)
+    return out
+}
+
+fn _own_operators_in(var s : Sema, cls : int32, symbol : string, var seen : array<int32>, var out : array<int32>) {
+    if cls < 0 or seen.contains(cls) {
+        return
+    }
+    seen.append(cls)
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block >= 0 {
+        for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+            var decl : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+            if decl >= 0 and s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.OPERATOR_DECL and kqtc.frontend.sema.operator_symbol(s, decl) == symbol {
+                kqtc.frontend.sema.ensure_signature(s, decl, s.owned_table[cls])
+                out.append(decl)
+            }
+        }
+    }
+    if s.class_extends.contains(cls) {
+        for var base in s.class_extends[cls] {
+            kqtc.frontend.sema._own_operators_in(s, base, symbol, seen, out)
+        }
+    }
+}
+
+/# Among the indexers `candidates`, the first whose parameters take the values `given` (as the arguments of a call:
+   the count, then each value), -1 for none. #/
+export fn choose_indexer(var s : Sema, candidates : array<int32>, given : array<int32>) -> int32 {
+    for var decl in candidates {
+        var formals : array<int32> = s.tree.children(decl, kqtc.frontend.ast.Role.ARGUMENTS)
+        if formals.len() != given.len() {
+            continue
+        }
+        var fits : bool = true
+        var i : int32 = 0
+        while i < given.len() and fits {
+            var ft : int32 = s.type_in(s.decl_type, formals[i])
+            if ft < 0 {
+                fits = false
+            } else {
+                var before : int32 = s.reported
+                s.muted = s.muted + 1
+                fits = kqtc.frontend.sema.assignable(s, given[i], ft)
+                s.muted = s.muted - 1
+                s.assign_override = -1
+                if s.failed_since(before) {
+                    fits = false
+                }
+            }
+            i = i + 1
+        }
+        if fits {
+            return decl
+        }
+    }
+    return -1
+}

@@ -1,0 +1,307 @@
+/#
+Tests of the git source of `kqtc.pkg.source`: tag/rev/branch resolution, tree export,
+checksum stability and the offline failure path, against a real local repository
+(`file://`
+URL).
+#/
+program git_source_test
+
+import os
+import fs
+import fs.temp
+import io.file
+import process
+import test
+import semver
+import kqtc.pkg.errors
+import kqtc.pkg.manifest
+import kqtc.pkg.source
+import kqtc.pkg.store
+import kqtc.pkg.util
+
+fn _join(a : string, b : string) -> string {
+    return kqtc.pkg.util.join(a, b)
+}
+
+/# A fresh temporary directory, normalized (`create_dir_path` may give `T//pkgtest_...`). #/
+fn _tmp() -> string {
+    return kqtc.pkg.util.normpath(fs.temp.create_dir_path("pkgtest_"))
+}
+
+/# `git -C dir args...`, a fixed identity, no prompt; its output, trimmed. #/
+fn _git(dir : string, args : array<string, 0>) -> string {
+    var all : array<string, 0> = ["-C", dir]
+    for var a in args {
+        all.append(a)
+    }
+    var out : process.Output = process.Command.create("git").args(all).env("GIT_AUTHOR_NAME", "Test").env("GIT_AUTHOR_EMAIL", "test@example.com").env("GIT_COMMITTER_NAME", "Test").env("GIT_COMMITTER_EMAIL", "test@example.com").env("GIT_TERMINAL_PROMPT", "0").stdin(process.Stdio.NULL).output()
+    test.assert_true(out.code == 0, "git {all.join(" ")} failed: {process.stderr_string(out)}")
+    return process.stdout_string(out).trim()
+}
+
+/#
+The `origin` fixture: a working repository with a tagged commit (v1.4.0), a later commit
+on main, a branch `feature` at the tagged commit, and a sub-directory package `sub/`.
+#/
+class Origin {
+    var tmp : string
+    var dir : string
+    var url : string
+    var tagged_sha : string
+    var main_sha : string
+
+    fn init(tmp : string) var {
+        self.tmp = tmp
+        var repo : string = _join(tmp, "origin")
+        fs.mkdir(repo)
+        _ = _git(repo, ["init", "--quiet", "-b", "main"])
+
+        io.file.write_file(_join(repo, "koloq.toml"), "[package]\nname = \"acme-log\"\nversion = \"1.4.0\"\n")
+        io.file.write_file(_join(repo, "lib.kq"), "// v1\n")
+        _ = _git(repo, ["add", "."])
+        _ = _git(repo, ["commit", "--quiet", "-m", "v1"])
+        _ = _git(repo, ["tag", "v1.4.0"])
+        self.tagged_sha = _git(repo, ["rev-parse", "HEAD"])
+        _ = _git(repo, ["branch", "feature"])
+
+        io.file.write_file(_join(repo, "lib.kq"), "// v2\n")
+        _ = _git(repo, ["commit", "--quiet", "-am", "v2 on main"])
+        self.main_sha = _git(repo, ["rev-parse", "HEAD"])
+
+        io.file.write_file(_join(repo, "ROOT_ONLY.txt"), "only at the repo root\n")
+        var sub : string = _join(repo, "sub")
+        fs.mkdir(sub)
+        io.file.write_file(_join(sub, "koloq.toml"), "[package]\nname = \"nested\"\nversion = \"0.0.0\"\n")
+        io.file.write_file(_join(sub, "lib.kq"), "// nested\n")
+        _ = _git(repo, ["add", "."])
+        _ = _git(repo, ["commit", "--quiet", "-m", "add sub/"])
+
+        self.dir = repo
+        self.url = kqtc.pkg.util.file_url(repo)
+    }
+
+    /# The `store` fixture. #/
+    fn store() -> kqtc.pkg.store.Store {
+        return kqtc.pkg.store.Store(_join(self.tmp, "home"), "")
+    }
+
+    fn done() {
+        fs.remove_dir(self.tmp, true)
+    }
+}
+
+fn _src(name : string, url : string, selector : string, value : string) -> kqtc.pkg.source.Source {
+    return kqtc.pkg.source.git_source(name, url, selector, value, "", false)
+}
+
+/# The message `materialize` fails with (a `SourceException`), or "" when it succeeds. #/
+fn _materialize_error(src : kqtc.pkg.source.Source, store : kqtc.pkg.store.Store, offline : bool) -> string {
+    try {
+        _ = src.materialize(store, offline, "")
+    } catch (e : kqtc.pkg.errors.SourceException) {
+        return e.message
+    }
+    return ""
+}
+
+fn _from_dependency_error(dep : kqtc.pkg.manifest.Dependency) -> string {
+    try {
+        _ = kqtc.pkg.source.from_dependency(dep, "")
+    } catch (e : kqtc.pkg.errors.SourceException) {
+        return e.message
+    }
+    return ""
+}
+
+// --- tag / rev / branch resolution ---
+
+fn test_tag_resolves_to_semver_and_sha() {
+    var origin : Origin = Origin(_tmp())
+    var store : kqtc.pkg.store.Store = origin.store()
+    var result : kqtc.pkg.source.MaterializedSource = _src("acme-log", origin.url, "tag", "v1.4.0").materialize(store, false, "")
+
+    test.assert_eq<string>(result.version().to_string(), "1.4.0")
+    test.assert_eq<string>(result.resolved(), origin.tagged_sha)
+    test.assert_true(fs.exists(_join(result.path(), "lib.kq")), "lib.kq exported")
+    test.assert_true(store.has("acme-log", result.version(), result.checksum()), "in the store")
+    origin.done()
+}
+
+fn test_rev_resolves_to_pseudo_version() {
+    var origin : Origin = Origin(_tmp())
+    var result : kqtc.pkg.source.MaterializedSource = _src("acme-log", origin.url, "rev", origin.main_sha).materialize(origin.store(), false, "")
+
+    test.assert_eq<string>(result.resolved(), origin.main_sha)
+    var v : semver.Version = result.version()
+    test.assert_true(v.major() == cast<uint64>(0) and v.minor() == cast<uint64>(0) and v.patch() == cast<uint64>(0), "0.0.0 core: {v.to_string()}")
+    test.assert_true(v.is_prerelease(), "a pre-release: {v.to_string()}")
+    test.assert_true(v.to_string().contains(origin.main_sha.substring(0, 12)), "the short sha in {v.to_string()}")
+    origin.done()
+}
+
+fn test_branch_resolves_to_head_at_fetch_time() {
+    var origin : Origin = Origin(_tmp())
+    var result : kqtc.pkg.source.MaterializedSource = _src("acme-log", origin.url, "branch", "feature").materialize(origin.store(), false, "")
+
+    // `feature` was branched from the tagged commit, before the "v2 on main" commit.
+    test.assert_eq<string>(result.resolved(), origin.tagged_sha)
+    test.assert_true(result.version().is_prerelease(), "a pre-release: {result.version().to_string()}")
+    origin.done()
+}
+
+fn test_invalid_tag_format_raises() {
+    var origin : Origin = Origin(_tmp())
+    var msg : string = _materialize_error(_src("acme-log", origin.url, "tag", "1.4.0"), origin.store(), false)
+    test.assert_true(msg.contains("v<SemVer>"), "message: '{msg}'")
+    origin.done()
+}
+
+fn test_unresolvable_tag_raises() {
+    var origin : Origin = Origin(_tmp())
+    var msg : string = _materialize_error(_src("acme-log", origin.url, "tag", "v9.9.9"), origin.store(), false)
+    test.assert_true(msg.contains("could not resolve"), "message: '{msg}'")
+    origin.done()
+}
+
+// --- subdir ---
+
+fn test_subdir_extracts_only_that_directory() {
+    var origin : Origin = Origin(_tmp())
+    var src : kqtc.pkg.source.Source = kqtc.pkg.source.git_source("nested", origin.url, "branch", "main", "sub", true)
+    var result : kqtc.pkg.source.MaterializedSource = src.materialize(origin.store(), false, "")
+
+    test.assert_true(fs.is_file(_join(result.path(), "koloq.toml")), "koloq.toml")
+    test.assert_true(fs.is_file(_join(result.path(), "lib.kq")), "sub/'s own file")
+    test.assert_false(fs.exists(_join(result.path(), "ROOT_ONLY.txt")), "no file of the root")
+    origin.done()
+}
+
+fn test_missing_subdir_raises() {
+    var origin : Origin = Origin(_tmp())
+    var src : kqtc.pkg.source.Source = kqtc.pkg.source.git_source("nested", origin.url, "branch", "main", "does-not-exist", true)
+    var msg : string = _materialize_error(src, origin.store(), false)
+    test.assert_true(msg.contains("subdir"), "message: '{msg}'")
+    origin.done()
+}
+
+// --- checksum stability / store reuse ---
+
+fn test_repeated_materialize_is_stable_and_reused() {
+    var origin : Origin = Origin(_tmp())
+    var store : kqtc.pkg.store.Store = origin.store()
+    var src : kqtc.pkg.source.Source = _src("acme-log", origin.url, "tag", "v1.4.0")
+    var first : kqtc.pkg.source.MaterializedSource = src.materialize(store, false, "")
+    var second : kqtc.pkg.source.MaterializedSource = src.materialize(store, false, "")
+
+    test.assert_eq<string>(first.path(), second.path())
+    test.assert_eq<string>(first.checksum(), second.checksum())
+    test.assert_eq<string>(first.resolved(), second.resolved())
+    origin.done()
+}
+
+// --- offline ---
+
+fn test_offline_without_cache_raises() {
+    var origin : Origin = Origin(_tmp())
+    var msg : string = _materialize_error(_src("acme-log", origin.url, "tag", "v1.4.0"), origin.store(), true)
+    test.assert_true(msg.contains("offline"), "message: '{msg}'")
+    origin.done()
+}
+
+fn test_offline_reuses_existing_clone() {
+    var origin : Origin = Origin(_tmp())
+    var store : kqtc.pkg.store.Store = origin.store()
+    var src : kqtc.pkg.source.Source = _src("acme-log", origin.url, "tag", "v1.4.0")
+    var online_result : kqtc.pkg.source.MaterializedSource = src.materialize(store, false, "")
+
+    var offline_result : kqtc.pkg.source.MaterializedSource = src.materialize(store, true, "")
+
+    test.assert_eq<string>(offline_result.path(), online_result.path())
+    test.assert_eq<string>(offline_result.resolved(), online_result.resolved())
+    origin.done()
+}
+
+// --- lock_source / from_dependency ---
+
+fn test_lock_source_formats() {
+    test.assert_eq<string>(_src("a", "https://example.com/o/r", "tag", "v1.0.0").lock_source(), "git+https://example.com/o/r?tag=v1.0.0")
+    test.assert_eq<string>(_src("a", "https://example.com/o/r", "rev", "abc123").lock_source(), "git+https://example.com/o/r?rev=abc123")
+    test.assert_eq<string>(_src("a", "https://example.com/o/r", "branch", "main").lock_source(), "git+https://example.com/o/r?branch=main")
+}
+
+fn test_from_dependency() {
+    var dep : kqtc.pkg.manifest.Dependency = kqtc.pkg.manifest.Dependency("log", false)
+    dep.set("git", "https://example.com/acme/log")
+    dep.set("tag", "v1.4.0")
+    var src : kqtc.pkg.source.Source = kqtc.pkg.source.from_dependency(dep, "")
+    test.assert_eq<string>(src.name(), "log")
+    test.assert_eq<string>(src.url(), "https://example.com/acme/log")
+    test.assert_eq<string>(src.tag(), "v1.4.0")
+}
+
+// The native `git_source` takes its one selector as a parameter: the check lives in
+// `from_dependency`, which builds a source from what a dependency declares.
+fn test_requires_exactly_one_selector() {
+    var none : kqtc.pkg.manifest.Dependency = kqtc.pkg.manifest.Dependency("a", false)
+    none.set("git", "https://example.com/o/r")
+    var msg : string = _from_dependency_error(none)
+    test.assert_true(msg.contains("exactly one"), "no selector: '{msg}'")
+
+    var two : kqtc.pkg.manifest.Dependency = kqtc.pkg.manifest.Dependency("a", false)
+    two.set("git", "https://example.com/o/r")
+    two.set("tag", "v1.0.0")
+    two.set("rev", "abc")
+    msg = _from_dependency_error(two)
+    test.assert_true(msg.contains("exactly one"), "two selectors: '{msg}'")
+}
+
+// --- missing git binary ---
+
+// No git on PATH: PATH names an empty directory.
+fn test_missing_git_binary_raises() {
+    var origin : Origin = Origin(_tmp())
+    var empty : string = _join(origin.tmp, "empty-bin")
+    fs.mkdir(empty)
+    var saved : string = os.get_env_or("PATH", "")
+    os.set_env("PATH", empty)
+    var msg : string = _materialize_error(_src("acme-log", origin.url, "tag", "v1.4.0"), origin.store(), false)
+    os.set_env("PATH", saved)
+    test.assert_true(msg.contains("not installed"), "message: '{msg}'")
+    origin.done()
+}
+
+// Revision 3: `file:///a/b/../origin` used to name a bare clone outside KOLOQ_HOME/git/.
+fn test_dot_dot_in_a_file_url_stays_inside_the_git_cache() {
+    var origin : Origin = Origin(_tmp())
+    var store : kqtc.pkg.store.Store = origin.store()
+    var parent : string = _join(origin.tmp, "elsewhere")
+    fs.mkdir(parent)
+    var url : string = kqtc.pkg.util.file_url(parent) + "/../origin"
+    _ = _src("acme-log", url, "tag", "v1.4.0").materialize(store, false, "")
+    var clones : array<string, 0> = fs.list_dir(store.git_dir(), false)
+    test.assert_true(clones.len() == 1 and clones[0] == "local", "clones: {clones.join(", ")}")
+    test.assert_false(fs.exists(_join(origin.tmp, "origin.git")), "no clone beside the origin")
+    origin.done()
+}
+
+fn main() {
+    var suite : test.TestSuite = test.TestSuite("kqtc.pkg.source (git)")
+    suite.add("tag_resolves_to_semver_and_sha", test_tag_resolves_to_semver_and_sha)
+    suite.add("rev_resolves_to_pseudo_version", test_rev_resolves_to_pseudo_version)
+    suite.add("branch_resolves_to_head_at_fetch_time", test_branch_resolves_to_head_at_fetch_time)
+    suite.add("invalid_tag_format_raises", test_invalid_tag_format_raises)
+    suite.add("unresolvable_tag_raises", test_unresolvable_tag_raises)
+    suite.add("subdir_extracts_only_that_directory", test_subdir_extracts_only_that_directory)
+    suite.add("missing_subdir_raises", test_missing_subdir_raises)
+    suite.add("repeated_materialize_is_stable_and_reused", test_repeated_materialize_is_stable_and_reused)
+    suite.add("offline_without_cache_raises", test_offline_without_cache_raises)
+    suite.add("offline_reuses_existing_clone", test_offline_reuses_existing_clone)
+    suite.add("lock_source_formats", test_lock_source_formats)
+    suite.add("from_dependency", test_from_dependency)
+    suite.add("requires_exactly_one_selector", test_requires_exactly_one_selector)
+    suite.add("missing_git_binary_raises", test_missing_git_binary_raises)
+    suite.add("dot_dot_in_a_file_url_stays_inside_the_git_cache", test_dot_dot_in_a_file_url_stays_inside_the_git_cache)
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add_suite(suite)
+    os.exit(runner.run_and_report())
+}

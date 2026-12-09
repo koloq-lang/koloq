@@ -1,0 +1,241 @@
+/*
+The fuzzing driver of the standard library's parsers (run by
+tests/fuzz/run_parser_fuzz.sh): mutates seed documents and feeds
+them to encoding.json, encoding.toml or encoding.markdown.
+
+    kqvm fuzz_parsers.kqx <json|toml|markdown|nx> <seed-list> <out-dir> <iterations> <seed>
+
+<seed-list> is a text file naming one seed document per line. Each input is
+written to <out-dir>/current.txt before it is parsed: a VM fault or a hang
+leaves it there. A finding is written to <out-dir>/finding-<n>.txt and named on
+the output:
+- json, toml: an exception other than the parser's own (JsonException,
+  TomlException); a document that parses but whose stringified form does not
+  parse again, or does not stringify to itself;
+- markdown: any exception (every input is a Markdown document).
+With `nx`, nothing is parsed: the inputs are written as <out-dir>/input-<i>.kq, and
+run_nxc_fuzz.sh runs kqc on each.
+The run is reproducible: the same seed draws the same mutations.
+*/
+
+program fuzz_parsers
+
+import io
+import os
+import random
+import encoding.json
+import encoding.toml
+import encoding.markdown
+
+var g_out : string = ""
+var g_findings : int32 = 0
+
+fn tokens_for(target : string) -> array<string, 0> {
+    var t : array<string, 0> = ["\"", "\\", "\\u", "\\ud800", "\n", " ", "", "0", "-", "1e999", "\u0x1", "é", "\u0x1F600"]
+    if target == "json" {
+        t.append("{{")
+        t.append("}}")
+        t.append("[")
+        t.append("]")
+        t.append(",")
+        t.append(":")
+        t.append("null")
+        t.append("true")
+        t.append("-0.0e-0")
+        t.append("[[[[[[[[[[[[[[[[[[[[")
+    } else if target == "toml" {
+        t.append("=")
+        t.append("[")
+        t.append("[[")
+        t.append("]]")
+        t.append("{{")
+        t.append("}}")
+        t.append("'''")
+        t.append("\"\"\"")
+        t.append("#")
+        t.append("1979-05-27T07:32:00Z")
+        t.append("a.b.c")
+        t.append("inf")
+        t.append("0x_1")
+    } else if target == "nx" {
+        for var w in ["fn ", "var ", "class ", "struct ", "enum ", "actor ", "match ", "=> ", "return ", "if ", "else ",
+                      "while ", "for var i in 0..3 ", "try ", "catch (e : Exception) ", "throw ", "cast<int32>(",
+                      "array<int32, 0>", "map<string, int32>", "{{", "}}", "(", ")", "<", ">", "[", "]", ",", ".",
+                      ":", "=", "+", "?", "'", "\"{{x}}\"", "0x", "1e9", "//", "/*", "*/", "/#", "#/", "import ",
+                      "self", "spawn ", "await ", "override ", "<T>", "where "] {
+            t.append(w)
+        }
+    } else {
+        t.append("*")
+        t.append("**")
+        t.append("_")
+        t.append("`")
+        t.append("```")
+        t.append("[")
+        t.append("](")
+        t.append("<")
+        t.append(">")
+        t.append("<div>")
+        t.append("&amp;")
+        t.append("&#x0;")
+        t.append("    ")
+        t.append("|")
+        t.append("- ")
+        t.append("1. ")
+        t.append("# ")
+        t.append("~~")
+        t.append("[x]: /u")
+        t.append("<!--")
+    }
+    return t
+}
+
+fn pick(n : int32) -> int32 {
+    if n <= 0 {
+        return 0
+    }
+    return cast<int32>(random.rand_int(0, cast<int64>(n)))
+}
+
+/* one mutation of `s`: a range deleted, duplicated or replaced, a token or a slice of another seed inserted */
+fn mutate(s : string, tokens : array<string, 0>, seeds : array<string, 0>) -> string {
+    var n : int32 = s.len()
+    var a : int32 = pick(n + 1)
+    var b : int32 = a + pick(n - a + 1)
+    var kind : int32 = pick(6)
+    if kind == 0 {
+        return s.substring(0, a) + s.substring(b, n)
+    }
+    if kind == 1 {
+        return s.substring(0, b) + s.substring(a, b) + s.substring(b, n)
+    }
+    var tok : string = tokens[pick(tokens.len())]
+    if kind == 2 {
+        return s.substring(0, a) + tok + s.substring(a, n)
+    }
+    if kind == 3 {
+        return s.substring(0, a) + tok + s.substring(b, n)
+    }
+    if kind == 4 {
+        var other : string = seeds[pick(seeds.len())]
+        var m : int32 = other.len()
+        var c : int32 = pick(m + 1)
+        var d : int32 = c + pick(m - c + 1)
+        return s.substring(0, a) + other.substring(c, d) + s.substring(a, n)
+    }
+    var k : int32 = 1 + pick(8)
+    var out : string = s.substring(0, a)
+    for var i in 0..k {
+        out = out + tok
+    }
+    return out + s.substring(a, n)
+}
+
+fn finding(target : string, kind : string, text : string, detail : string) {
+    g_findings = g_findings + 1
+    var path : string = "{g_out}/finding-{g_findings}.txt"
+    io.file.write_file(path, text)
+    io.println("FINDING {g_findings} ({target}, {kind}): {detail} -> {path}")
+}
+
+fn check_json(text : string) {
+    var doc : encoding.json.JsonValue
+    try {
+        doc = encoding.json.parse(text)
+    } catch (e : encoding.json.JsonException) {
+        return
+    } catch (e : Exception) {
+        finding("json", "exception", text, e.message)
+        return
+    }
+    try {
+        var once : string = encoding.json.stringify(doc)
+        var twice : string = encoding.json.stringify(encoding.json.parse(once))
+        if once != twice {
+            finding("json", "round trip", text, "stringify, parse, stringify differs")
+        }
+    } catch (e : Exception) {
+        finding("json", "round trip", text, e.message)
+    }
+}
+
+fn check_toml(text : string) {
+    var doc : encoding.toml.TomlValue
+    try {
+        doc = encoding.toml.parse(text)
+    } catch (e : encoding.toml.TomlException) {
+        return
+    } catch (e : Exception) {
+        finding("toml", "exception", text, e.message)
+        return
+    }
+    try {
+        var once : string = encoding.toml.stringify(doc)
+        var twice : string = encoding.toml.stringify(encoding.toml.parse(once))
+        if once != twice {
+            finding("toml", "round trip", text, "stringify, parse, stringify differs")
+        }
+    } catch (e : Exception) {
+        finding("toml", "round trip", text, e.message)
+    }
+}
+
+fn check_markdown(text : string) {
+    try {
+        _ = encoding.markdown.to_html(text)
+    } catch (e : Exception) {
+        finding("markdown", "exception", text, e.message)
+    }
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() != 6 {
+        io.println("usage: fuzz_parsers <json|toml|markdown|nx> <seed-list> <out-dir> <iterations> <seed>")
+        return 2
+    }
+    var target : string = args[1]
+    g_out = args[3]
+    var iterations : int64 = cast<int64>(args[4])
+    random.seed(cast<uint64>(args[5]))
+    var seeds : array<string, 0> = []
+    for var line in io.file.read_file(args[2]).split("\n") {
+        if line.len() > 0 {
+            seeds.append(io.file.read_file(line))
+        }
+    }
+    if seeds.len() == 0 {
+        io.println("no seed documents")
+        return 2
+    }
+    var tokens : array<string, 0> = tokens_for(target)
+    var current : string = "{g_out}/current.txt"
+    var i : int64 = 0
+    while i < iterations {
+        var text : string = seeds[pick(seeds.len())]
+        var rounds : int32 = 1 + pick(4)
+        for var r in 0..rounds {
+            text = mutate(text, tokens, seeds)
+        }
+        if text.len() > 65536 {
+            text = text.substring(0, 65536)
+        }
+        if target == "nx" {
+            // the compiler runs outside: the inputs are written, one file each (run_nxc_fuzz.sh)
+            io.file.write_file("{g_out}/input-{i}.kq", text)
+            i = i + 1
+            continue
+        }
+        io.file.write_file(current, text)
+        if target == "json" {
+            check_json(text)
+        } else if target == "toml" {
+            check_toml(text)
+        } else {
+            check_markdown(text)
+        }
+        i = i + 1
+    }
+    io.println("{target}: {iterations} inputs, {g_findings} finding(s)")
+    return 0
+}

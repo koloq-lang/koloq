@@ -1,0 +1,551 @@
+/#
+Tests of the git-hosted package index (`kqtc.pkg.index`): sync/lookup against a real
+local git repository (`file://` URL), registry-form dependency resolution (MVS "highest
+satisfying"), checksum-verified materialization through `kqtc.pkg.resolve.resolve` end to
+end, and
+`publish_entry`.
+#/
+program index_test
+
+import os
+import fs
+import fs.temp
+import io.file
+import process
+import test
+import semver
+import kqtc.pkg.errors
+import kqtc.pkg.index
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.resolve
+import kqtc.pkg.source
+import kqtc.pkg.store
+import kqtc.pkg.util
+
+fn _join(a : string, b : string) -> string {
+    return kqtc.pkg.util.join(a, b)
+}
+
+/# A fresh temporary directory, normalized (`create_dir_path` may give `T//pkgtest_...`). #/
+fn _tmp() -> string {
+    return kqtc.pkg.util.normpath(fs.temp.create_dir_path("pkgtest_"))
+}
+
+/# `git -C dir args...`, a fixed identity, no prompt; its output, trimmed. #/
+fn _git(dir : string, args : array<string, 0>) -> string {
+    var all : array<string, 0> = ["-C", dir]
+    for var a in args {
+        all.append(a)
+    }
+    var out : process.Output = process.Command.create("git").args(all).env("GIT_AUTHOR_NAME", "Test").env("GIT_AUTHOR_EMAIL", "test@example.com").env("GIT_COMMITTER_NAME", "Test").env("GIT_COMMITTER_EMAIL", "test@example.com").env("GIT_TERMINAL_PROMPT", "0").stdin(process.Stdio.NULL).output()
+    test.assert_true(out.code == 0, "git {all.join(" ")} failed: {process.stderr_string(out)}")
+    return process.stdout_string(out).trim()
+}
+
+fn _write(file : string, text : string) {
+    fs.mkdir_all(kqtc.pkg.util.dirname(file))
+    io.file.write_file(file, text)
+}
+
+fn _read(file : string) -> string {
+    return io.file.read_bytes(file).from_utf8()
+}
+
+/#
+A tag is a version declaration: `[package].version` kept in step with it (the
+manifests here are `[package]` name and version only, so each is written whole),
+`src/lib.kq` changed, committed, tagged.
+#/
+fn _tag_commit(repo : string, name : string, tag : string, content : string) {
+    _write(_join(repo, "koloq.toml"), "[package]\nname = \"{name}\"\nversion = \"{tag.substring(1, tag.len())}\"\n")
+    fs.mkdir_all(_join(repo, "src"))
+    _write(_join(_join(repo, "src"), "lib.kq"), content)
+    _ = _git(repo, ["add", "."])
+    _ = _git(repo, ["commit", "--quiet", "-m", tag])
+    _ = _git(repo, ["tag", tag])
+}
+
+/# A package repository `name`, tagged with each of `tags` in turn. #/
+fn _package_repo(dir : string, name : string, tags : array<string, 0>) -> string {
+    fs.mkdir(dir)
+    _ = _git(dir, ["init", "--quiet", "-b", "main"])
+    _write(_join(dir, "koloq.toml"), "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\n")
+    for var t in tags {
+        _tag_commit(dir, name, t, "// " + t + "\n")
+    }
+    return kqtc.pkg.util.file_url(dir)
+}
+
+fn _index_block(version : string, source : string, resolved : string, checksum : string) -> string {
+    return "[[versions]]\nversion  = \"{version}\"\nsource   = \"{source}\"\nresolved = \"{resolved}\"\nchecksum = \"{checksum}\"\n\n"
+}
+
+/#
+The fixtures: `origin` (greetlog tagged v1.0.0, v1.1.0, v2.0.0), the `store`, and
+`index_repo` -- a working repository whose `greetlog.toml` names v1.0.0 and v1.1.0 with
+their real resolved commits and checksums (v2.0.0 left unpublished: the same-major
+ceiling), pushable (`receive.denyCurrentBranch updateInstead`).
+#/
+class Fixture {
+    var tmp : string
+    var store : kqtc.pkg.store.Store
+    var origin_dir : string
+    var origin : string
+    var index_dir : string
+    var index_url : string
+    var resolved_110 : string
+    var checksum_110 : string
+
+    fn init() var {
+        self.tmp = _tmp()
+        self.store = kqtc.pkg.store.Store(_join(self.tmp, "home"), "")
+        self.origin_dir = _join(self.tmp, "origin")
+        self.origin = _package_repo(self.origin_dir, "greetlog", ["v1.0.0", "v1.1.0", "v2.0.0"])
+
+        var m100 : kqtc.pkg.source.MaterializedSource = self._real_entry("v1.0.0")
+        var m110 : kqtc.pkg.source.MaterializedSource = self._real_entry("v1.1.0")
+        self.resolved_110 = m110.resolved()
+        self.checksum_110 = m110.checksum()
+
+        self.index_dir = _join(self.tmp, "index")
+        fs.mkdir(self.index_dir)
+        _ = _git(self.index_dir, ["init", "--quiet", "-b", "main"])
+        _write(_join(self.index_dir, kqtc.pkg.index.package_path("greetlog")), _index_block("1.0.0", "git+" + self.origin + "?tag=v1.0.0", m100.resolved(), m100.checksum()) + _index_block("1.1.0", "git+" + self.origin + "?tag=v1.1.0", m110.resolved(), m110.checksum()))
+        _ = _git(self.index_dir, ["add", "."])
+        _ = _git(self.index_dir, ["commit", "--quiet", "-m", "publish greetlog 1.0.0, 1.1.0"])
+        _ = _git(self.index_dir, ["config", "receive.denyCurrentBranch", "updateInstead"])
+        self.index_url = kqtc.pkg.util.file_url(self.index_dir)
+    }
+
+    /# `tag` materialized for real, as a real `koloq publish` would compute its entry. #/
+    fn _real_entry(tag : string) -> kqtc.pkg.source.MaterializedSource {
+        return kqtc.pkg.source.git_source("greetlog", self.origin, "tag", tag, "", false).materialize(self.store, false, "")
+    }
+
+    /# The `other_origin` fixture: an unrelated package `newpkg`, tagged v1.2.0. #/
+    fn other_origin() -> string {
+        return _package_repo(_join(self.tmp, "other-origin"), "newpkg", ["v1.2.0"])
+    }
+
+    /# A file added to the index repository and committed. #/
+    /# `file`, `<package>.toml`, written at its path in the index (spec 5.4 rule 8) and committed. #/
+    fn commit_index_file(file : string, text : string, message : string) {
+        _write(_join(self.index_dir, kqtc.pkg.index.package_path(file.substring(0, file.len() - 5))), text)
+        _ = _git(self.index_dir, ["add", "."])
+        _ = _git(self.index_dir, ["commit", "--quiet", "-m", message])
+    }
+
+    fn done() {
+        fs.remove_dir(self.tmp, true)
+    }
+}
+
+fn _registry_dep(name : string, req : string) -> kqtc.pkg.manifest.Dependency {
+    var dep : kqtc.pkg.manifest.Dependency = kqtc.pkg.manifest.Dependency(name, false)
+    dep.set("version", req)
+    return dep
+}
+
+/# The reference's `_manifest(name, [Dependency(name=dep, version_req=req)])`. #/
+fn _manifest(name : string, dep : string, req : string) -> kqtc.pkg.manifest.Manifest {
+    return kqtc.pkg.manifest.Manifest.parse("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dep} = \"{req}\"\n", "koloq.toml")
+}
+
+fn _options(store : kqtc.pkg.store.Store, index_url : string) -> kqtc.pkg.resolve.Options {
+    var o : kqtc.pkg.resolve.Options = kqtc.pkg.resolve.Options()
+    o.store = store
+    o.index_url = index_url
+    return o
+}
+
+fn _app_dir(tmp : string) -> string {
+    var root_dir : string = _join(tmp, "app")
+    fs.mkdir(root_dir)
+    return root_dir
+}
+
+fn _versions(entries : array<kqtc.pkg.index.IndexEntry, 0>) -> array<string, 0> {
+    var out : array<string, 0> = []
+    for var e in entries {
+        out.append(e.version().to_string())
+    }
+    return out
+}
+
+fn _sync_error(store : kqtc.pkg.store.Store, url : string, offline : bool) -> string {
+    try {
+        _ = kqtc.pkg.index.sync_index(store, url, offline)
+    } catch (e : kqtc.pkg.errors.SourceException) {
+        return e.message
+    }
+    return ""
+}
+
+fn _lookup_error(store : kqtc.pkg.store.Store, url : string, name : string) -> string {
+    try {
+        _ = kqtc.pkg.index.lookup(store, url, name, false)
+    } catch (e : kqtc.pkg.errors.ResolveException) {
+        return e.message
+    }
+    return ""
+}
+
+fn _registry_error(store : kqtc.pkg.store.Store, url : string, dep : kqtc.pkg.manifest.Dependency) -> string {
+    try {
+        _ = kqtc.pkg.index.resolve_registry_dependency(store, url, dep, false)
+    } catch (e : kqtc.pkg.errors.ResolveException) {
+        return e.message
+    }
+    return ""
+}
+
+/# The failure of `resolve`, as `<exception class>: <message>`, or "". #/
+fn _resolve_error(root : kqtc.pkg.manifest.Manifest, root_dir : string, options : kqtc.pkg.resolve.Options) -> string {
+    try {
+        _ = kqtc.pkg.resolve.resolve(root, root_dir, options)
+    } catch (e : kqtc.pkg.errors.ResolveException) {
+        return "ResolveException: " + e.message
+    } catch (e : kqtc.pkg.errors.StoreException) {
+        return "StoreException: " + e.message
+    }
+    return ""
+}
+
+fn _publish_error(store : kqtc.pkg.store.Store, url : string, name : string, git_url : string, tag : string) -> string {
+    try {
+        _ = kqtc.pkg.index.publish_entry(store, url, name, git_url, tag, false, "", false, "")
+    } catch (e : kqtc.pkg.errors.ResolveException) {
+        return e.message
+    }
+    return ""
+}
+
+fn _same_entry(a : kqtc.pkg.index.IndexEntry, b : kqtc.pkg.index.IndexEntry) -> bool {
+    return a.version().to_string() == b.version().to_string() and a.source() == b.source() and a.resolved() == b.resolved() and a.checksum() == b.checksum()
+}
+
+// --- sync_index ---
+
+fn test_sync_index_clones_then_fast_forwards() {
+    var f : Fixture = Fixture()
+    var path : string = kqtc.pkg.index.sync_index(f.store, f.index_url, false)
+    test.assert_true(fs.is_file(_join(path, "gr/ee/greetlog.toml")), "greetlog.toml in the clone")
+
+    f.commit_index_file("another.toml", "[[versions]]\nversion=\"1.0.0\"\n", "publish another")
+
+    var path_again : string = kqtc.pkg.index.sync_index(f.store, f.index_url, false)
+    test.assert_eq<string>(path_again, path)
+    test.assert_true(fs.is_file(_join(path, "an/ot/another.toml")), "another.toml after the second sync")
+    f.done()
+}
+
+fn test_sync_index_offline_without_cache_raises() {
+    var f : Fixture = Fixture()
+    var msg : string = _sync_error(f.store, f.index_url, true)
+    test.assert_true(msg.contains("offline"), "message: '{msg}'")
+    f.done()
+}
+
+fn test_sync_index_offline_reuses_cache() {
+    var f : Fixture = Fixture()
+    var online_path : string = kqtc.pkg.index.sync_index(f.store, f.index_url, false)
+    var offline_path : string = kqtc.pkg.index.sync_index(f.store, f.index_url, true)
+    test.assert_eq<string>(offline_path, online_path)
+    f.done()
+}
+
+// --- lookup ---
+
+fn test_lookup_returns_published_versions() {
+    var f : Fixture = Fixture()
+    var versions : array<string, 0> = kqtc.pkg.util.sorted_strings(_versions(kqtc.pkg.index.lookup(f.store, f.index_url, "greetlog", false)))
+    test.assert_eq<string>(versions.join(","), "1.0.0,1.1.0")
+    f.done()
+}
+
+fn test_lookup_never_published_returns_empty() {
+    var f : Fixture = Fixture()
+    test.assert_eq<int32>(kqtc.pkg.index.lookup(f.store, f.index_url, "does-not-exist", false).len(), 0)
+    f.done()
+}
+
+fn test_lookup_malformed_toml_raises() {
+    var f : Fixture = Fixture()
+    f.commit_index_file("broken.toml", "not [ valid toml", "broken")
+    var msg : string = _lookup_error(f.store, f.index_url, "broken")
+    test.assert_true(msg.contains("malformed"), "message: '{msg}'")
+    f.done()
+}
+
+fn test_lookup_missing_field_raises() {
+    var f : Fixture = Fixture()
+    f.commit_index_file("incomplete.toml", "[[versions]]\nversion = \"1.0.0\"\n", "incomplete")
+    var msg : string = _lookup_error(f.store, f.index_url, "incomplete")
+    test.assert_true(msg.contains("source"), "message: '{msg}'")
+    f.done()
+}
+
+// --- resolve_registry_dependency ---
+
+fn test_resolve_registry_dependency_picks_highest_satisfying() {
+    var f : Fixture = Fixture()
+    var r : kqtc.pkg.index.Resolved = kqtc.pkg.index.resolve_registry_dependency(f.store, f.index_url, _registry_dep("greetlog", "1"), false)
+
+    test.assert_eq<string>(r.entry().version().to_string(), "1.1.0")
+    test.assert_eq<string>(r.source().kind(), "git")
+    test.assert_eq<string>(r.source().tag(), "v1.1.0")
+    test.assert_eq<string>(r.entry().resolved(), f.resolved_110)
+    test.assert_eq<string>(r.entry().checksum(), f.checksum_110)
+    f.done()
+}
+
+fn test_resolve_registry_dependency_respects_minimum() {
+    var f : Fixture = Fixture()
+    var r : kqtc.pkg.index.Resolved = kqtc.pkg.index.resolve_registry_dependency(f.store, f.index_url, _registry_dep("greetlog", "1.1"), false)
+    test.assert_eq<string>(r.entry().version().to_string(), "1.1.0")
+    f.done()
+}
+
+// v2.0.0 exists on `origin` but was never published to the index: a "2" requirement must
+// not silently fall back to the highest major-1 version.
+fn test_resolve_registry_dependency_same_major_ceiling() {
+    var f : Fixture = Fixture()
+    var msg : string = _registry_error(f.store, f.index_url, _registry_dep("greetlog", "2"))
+    test.assert_true(msg.contains("no published version"), "message: '{msg}'")
+    f.done()
+}
+
+fn test_resolve_registry_dependency_unpublished_name_raises() {
+    var f : Fixture = Fixture()
+    var msg : string = _registry_error(f.store, f.index_url, _registry_dep("nope", "1"))
+    test.assert_true(msg.contains("no published version"), "message: '{msg}'")
+    f.done()
+}
+
+// --- end to end through kqtc.pkg.resolve.resolve ---
+
+fn test_resolve_end_to_end_with_registry_dependency() {
+    var f : Fixture = Fixture()
+    var root_dir : string = _app_dir(f.tmp)
+    var graph : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(_manifest("app", "greetlog", "1"), root_dir, _options(f.store, f.index_url))
+
+    test.assert_true(graph.has("greetlog"), "greetlog in the graph")
+    var resolved : kqtc.pkg.resolve.ResolvedPackage = graph.get("greetlog")
+    test.assert_eq<string>(resolved.version().to_string(), "1.1.0")
+    test.assert_eq<string>(resolved.materialized().checksum(), f.checksum_110)
+    f.done()
+}
+
+fn test_resolve_without_index_url_raises() {
+    var f : Fixture = Fixture()
+    var root_dir : string = _app_dir(f.tmp)
+    var msg : string = _resolve_error(_manifest("app", "greetlog", "1"), root_dir, _options(f.store, ""))
+    test.assert_true(msg.starts_with("ResolveException: ") and msg.contains("needs an index"), "got: '{msg}'")
+    f.done()
+}
+
+// The index's recorded checksum for 1.1.0 corrupted: materialize must catch the mismatch
+// rather than trust whatever the index says.
+fn test_resolve_detects_tampered_index_checksum() {
+    var f : Fixture = Fixture()
+    var file : string = _join(f.index_dir, "gr/ee/greetlog.toml")
+    var text : string = _read(file)
+    var zeros : string = ""
+    var i : int32 = 0
+    while i < 64 {
+        zeros = zeros + "0"
+        i = i + 1
+    }
+    var tampered : string = text.replace(f.checksum_110, "kqsum2:" + zeros)
+    test.assert_true(tampered != text, "the checksum is in the index file")
+    f.commit_index_file("greetlog.toml", tampered, "tamper")
+
+    var root_dir : string = _app_dir(f.tmp)
+    var msg : string = _resolve_error(_manifest("app", "greetlog", "1"), root_dir, _options(f.store, f.index_url))
+    test.assert_true(msg.starts_with("StoreException: ") and msg.contains("checksum mismatch"), "got: '{msg}'")
+    f.done()
+}
+
+// A committed lock entry that still matches what the index resolves to takes priority;
+// observably, resolution still lands on the version the index would give.
+fn test_resolve_prefers_matching_lock_over_index() {
+    var f : Fixture = Fixture()
+    var root_dir : string = _app_dir(f.tmp)
+    var r : kqtc.pkg.index.Resolved = kqtc.pkg.index.resolve_registry_dependency(f.store, f.index_url, _registry_dep("greetlog", "1"), false)
+    var entry : kqtc.pkg.index.IndexEntry = r.entry()
+    var locked : kqtc.pkg.lock.Lockfile = kqtc.pkg.lock.Lockfile(cast<int64>(2), [kqtc.pkg.lock.LockEntry("greetlog", entry.version(), entry.source(), entry.resolved(), entry.checksum(), [])])
+
+    var options : kqtc.pkg.resolve.Options = _options(f.store, f.index_url)
+    options.has_locked = true
+    options.locked = locked
+    var graph : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(_manifest("app", "greetlog", "1"), root_dir, options)
+    test.assert_eq<string>(graph.get("greetlog").version().to_string(), "1.1.0")
+    f.done()
+}
+
+// --- publish_entry ---
+
+fn test_publish_entry_creates_new_package_file() {
+    var f : Fixture = Fixture()
+    var other : string = f.other_origin()
+    var p : kqtc.pkg.index.Published = kqtc.pkg.index.publish_entry(f.store, f.index_url, "newpkg", other, "v1.2.0", true, "", false, "")
+
+    test.assert_eq<string>(p.kept_clone(), "")
+    test.assert_eq<string>(p.entry().version().to_string(), "1.2.0")
+    var found : array<kqtc.pkg.index.IndexEntry, 0> = kqtc.pkg.index.lookup(f.store, f.index_url, "newpkg", false)
+    test.assert_true(found.len() == 1 and _same_entry(found[0], p.entry()), "lookup == [entry]: {_versions(found).join(",")}")
+    f.done()
+}
+
+fn test_publish_entry_appends_to_existing_package_file() {
+    var f : Fixture = Fixture()
+    _tag_commit(f.origin_dir, "greetlog", "v1.2.0", "// v1.2.0\n")
+    var p : kqtc.pkg.index.Published = kqtc.pkg.index.publish_entry(f.store, f.index_url, "greetlog", f.origin, "v1.2.0", true, "", false, "")
+
+    var versions : array<string, 0> = kqtc.pkg.util.sorted_strings(_versions(kqtc.pkg.index.lookup(f.store, f.index_url, "greetlog", false)))
+    test.assert_eq<string>(versions.join(","), "1.0.0,1.1.0,1.2.0")
+    test.assert_eq<string>(p.entry().version().to_string(), "1.2.0")
+    f.done()
+}
+
+fn test_publish_entry_rejects_already_published_version() {
+    var f : Fixture = Fixture()
+    var msg : string = _publish_error(f.store, f.index_url, "greetlog", f.origin, "v1.1.0")
+    test.assert_true(msg.contains("already published"), "message: '{msg}'")
+    f.done()
+}
+
+fn test_publish_entry_rejects_name_mismatch() {
+    var f : Fixture = Fixture()
+    var other : string = f.other_origin()
+    var msg : string = _publish_error(f.store, f.index_url, "wrong-name", other, "v1.2.0")
+    test.assert_true(msg.contains("not 'wrong-name'"), "message: '{msg}'")
+    f.done()
+}
+
+// Revision 3 (review 7.3): only a pushed entry is resolvable.
+fn test_pushed_entry_is_immediately_resolvable() {
+    var f : Fixture = Fixture()
+    var other : string = f.other_origin()
+    _ = kqtc.pkg.index.publish_entry(f.store, f.index_url, "newpkg", other, "v1.2.0", true, "", false, "")
+
+    var root_dir : string = _app_dir(f.tmp)
+    var graph : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(_manifest("app", "newpkg", "1"), root_dir, _options(f.store, f.index_url))
+    test.assert_eq<string>(graph.get("newpkg").version().to_string(), "1.2.0")
+    f.done()
+}
+
+fn test_unpushed_entry_is_not_resolvable_and_leaves_the_cache_alone() {
+    var f : Fixture = Fixture()
+    var other : string = f.other_origin()
+    _ = kqtc.pkg.index.sync_index(f.store, f.index_url, false)
+    var review : string = _join(f.tmp, "review")
+    var p : kqtc.pkg.index.Published = kqtc.pkg.index.publish_entry(f.store, f.index_url, "newpkg", other, "v1.2.0", false, "", false, review)
+    test.assert_eq<string>(p.kept_clone(), review)
+    var subject : string = _git(review, ["log", "-1", "--format=%s"])
+    test.assert_true(subject.contains("newpkg 1.2.0"), "commit subject: '{subject}'")
+
+    test.assert_eq<int32>(kqtc.pkg.index.lookup(f.store, f.index_url, "newpkg", false).len(), 0)
+    var root_dir : string = _app_dir(f.tmp)
+    var msg : string = _resolve_error(_manifest("app", "newpkg", "1"), root_dir, _options(f.store, f.index_url))
+    test.assert_true(msg.starts_with("ResolveException: ") and msg.contains("no published version"), "got: '{msg}'")
+    f.done()
+}
+
+// The review's scenario: an index cache that diverged from the remote stopped every
+// registry resolution ("Not possible to fast-forward").
+fn test_cache_follows_the_remote_even_after_a_concurrent_push() {
+    var f : Fixture = Fixture()
+    var other : string = f.other_origin()
+    _ = kqtc.pkg.index.sync_index(f.store, f.index_url, false)
+    var cache : string = kqtc.pkg.index.sync_index(f.store, f.index_url, false)
+    _write(_join(cache, "local-only.toml"), "# a stray local commit\n")
+    _ = _git(cache, ["add", "."])
+    _ = _git(cache, ["commit", "--quiet", "-m", "local only"])
+
+    _ = kqtc.pkg.index.publish_entry(f.store, f.index_url, "newpkg", other, "v1.2.0", true, "", false, "")
+    test.assert_eq<string>(_versions(kqtc.pkg.index.lookup(f.store, f.index_url, "newpkg", false)).join(","), "1.2.0")
+    test.assert_false(fs.exists(_join(cache, "local-only.toml")), "the stray local commit is gone")
+    f.done()
+}
+
+// A bare index whose HEAD points at a branch that doesn't exist (the entries live on
+// `main`): the cache falls back on origin/main instead of failing.
+fn test_index_whose_remote_head_names_no_branch_still_resolves() {
+    var f : Fixture = Fixture()
+    var other : string = f.other_origin()
+    var bare : string = _join(f.tmp, "odd-index.git")
+    _ = _git(f.tmp, ["init", "--quiet", "--bare", "-b", "main", bare])
+    var seed : string = _join(f.tmp, "odd-seed")
+    _ = _git(f.tmp, ["clone", "--quiet", bare, seed])
+    _write(_join(seed, ".gitkeep"), "")
+    _ = _git(seed, ["add", "."])
+    _ = _git(seed, ["commit", "--quiet", "-m", "init"])
+    _ = _git(seed, ["push", "--quiet", "origin", "HEAD:main"])
+    _ = _git(bare, ["symbolic-ref", "HEAD", "refs/heads/trunk"])
+    var url : string = kqtc.pkg.util.file_url(bare)
+
+    _ = kqtc.pkg.index.publish_entry(f.store, url, "newpkg", other, "v1.2.0", true, "", false, "")
+    test.assert_eq<string>(_versions(kqtc.pkg.index.lookup(f.store, url, "newpkg", false)).join(","), "1.2.0")
+    // The entry went onto `main`, on top of what was there: no stray branch.
+    test.assert_eq<string>(_git(bare, ["branch", "--list"]), "main")
+    var files : array<string, 0> = _git(bare, ["ls-tree", "-r", "--name-only", "main"]).split("\n")
+    test.assert_true(files.contains("ne/wp/newpkg.toml"), "newpkg.toml on main: {files.join(" ")}")
+    test.assert_true(files.contains("names"), "names on main: {files.join(" ")}")
+    test.assert_true(files.contains(".gitkeep"), ".gitkeep on main: {files.join(" ")}")
+    f.done()
+}
+
+fn test_empty_index_repository_is_a_clear_error() {
+    var tmp : string = _tmp()
+    var store : kqtc.pkg.store.Store = kqtc.pkg.store.Store(_join(tmp, "home"), "")
+    var bare : string = _join(tmp, "empty-index.git")
+    _ = _git(tmp, ["init", "--quiet", "--bare", bare])
+    var msg : string = _sync_error(store, kqtc.pkg.util.file_url(bare), false)
+    test.assert_true(msg.contains("has no default branch"), "message: '{msg}'")
+    fs.remove_dir(tmp, true)
+}
+
+fn main() {
+    // publish_entry commits in this process's environment: a git identity for the tests,
+    // unless the environment has one (a container's git guesses none).
+    for var key in ["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"] {
+        if os.get_env_or(key, "").len() == 0 {
+            os.set_env(key, "koloq tests")
+        }
+    }
+    for var key in ["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"] {
+        if os.get_env_or(key, "").len() == 0 {
+            os.set_env(key, "nxpkg-tests@example.invalid")
+        }
+    }
+    var suite : test.TestSuite = test.TestSuite("kqtc.pkg.index")
+    suite.add("sync_index_clones_then_fast_forwards", test_sync_index_clones_then_fast_forwards)
+    suite.add("sync_index_offline_without_cache_raises", test_sync_index_offline_without_cache_raises)
+    suite.add("sync_index_offline_reuses_cache", test_sync_index_offline_reuses_cache)
+    suite.add("lookup_returns_published_versions", test_lookup_returns_published_versions)
+    suite.add("lookup_never_published_returns_empty", test_lookup_never_published_returns_empty)
+    suite.add("lookup_malformed_toml_raises", test_lookup_malformed_toml_raises)
+    suite.add("lookup_missing_field_raises", test_lookup_missing_field_raises)
+    suite.add("resolve_registry_dependency_picks_highest_satisfying", test_resolve_registry_dependency_picks_highest_satisfying)
+    suite.add("resolve_registry_dependency_respects_minimum", test_resolve_registry_dependency_respects_minimum)
+    suite.add("resolve_registry_dependency_same_major_ceiling", test_resolve_registry_dependency_same_major_ceiling)
+    suite.add("resolve_registry_dependency_unpublished_name_raises", test_resolve_registry_dependency_unpublished_name_raises)
+    suite.add("resolve_end_to_end_with_registry_dependency", test_resolve_end_to_end_with_registry_dependency)
+    suite.add("resolve_without_index_url_raises", test_resolve_without_index_url_raises)
+    suite.add("resolve_detects_tampered_index_checksum", test_resolve_detects_tampered_index_checksum)
+    suite.add("resolve_prefers_matching_lock_over_index", test_resolve_prefers_matching_lock_over_index)
+    suite.add("publish_entry_creates_new_package_file", test_publish_entry_creates_new_package_file)
+    suite.add("publish_entry_appends_to_existing_package_file", test_publish_entry_appends_to_existing_package_file)
+    suite.add("publish_entry_rejects_already_published_version", test_publish_entry_rejects_already_published_version)
+    suite.add("publish_entry_rejects_name_mismatch", test_publish_entry_rejects_name_mismatch)
+    suite.add("pushed_entry_is_immediately_resolvable", test_pushed_entry_is_immediately_resolvable)
+    suite.add("unpushed_entry_is_not_resolvable_and_leaves_the_cache_alone", test_unpushed_entry_is_not_resolvable_and_leaves_the_cache_alone)
+    suite.add("cache_follows_the_remote_even_after_a_concurrent_push", test_cache_follows_the_remote_even_after_a_concurrent_push)
+    suite.add("index_whose_remote_head_names_no_branch_still_resolves", test_index_whose_remote_head_names_no_branch_still_resolves)
+    suite.add("empty_index_repository_is_a_clear_error", test_empty_index_repository_is_a_clear_error)
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add_suite(suite)
+    os.exit(runner.run_and_report())
+}

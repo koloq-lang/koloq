@@ -1,0 +1,505 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.pkg.build: the library directories a package compiles against, its shape, its dependencies into the store.
+module kqtc.pkg.build
+
+import root
+import kqtc.names
+import fs
+import io
+import io.file
+import os
+import encoding.toml
+import kqtc.pkg.globals
+import kqtc.pkg.errors
+import kqtc.pkg.lock
+import kqtc.pkg.policy
+import kqtc.pkg.manifest
+import kqtc.pkg.kqp
+import kqtc.pkg.pyrepr
+import kqtc.pkg.resolve
+import kqtc.pkg.store
+import kqtc.pkg.toolchain
+import kqtc.pkg.util
+
+// — The libraries a package compiles against —
+
+/#
+The libraries of a package whose declared dependencies are `start`, as kqc is given them:
+those and what they need to compile (their closure), never the rest of the graph, each by
+its file -- a package of `roots` (the root, a member) built into `target_dir`, the others by
+their build in the store; then the standard library's directory.
+#/
+fn _lib_dirs_for(graph : kqtc.pkg.resolve.ResolvedGraph, store : kqtc.pkg.store.Store, profile_name : string, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, start : array<string>, roots : array<string>, target_dir : string, links : array<string>) -> array<string> {
+    var present : array<string> = []
+    for var n in start {
+        if graph.has(n) and not present.contains(n) {
+            present.append(n)
+        }
+    }
+    var out : array<string> = []
+    for var n in kqtc.pkg.util.sorted_strings(_closure(graph, "", true, present)) {
+        var directory : string = ""
+        if roots.contains(n) {
+            directory = target_dir
+        } else {
+            var p : kqtc.pkg.resolve.ResolvedPackage = graph.get(n)
+            directory = store.build_artifact_path(n, p.version(), p.materialized().checksum(), profile_name, toolchain.build_key(), toolchain.stdlib())
+        }
+        var link : string = ""
+        var k : int32 = 0
+        while k + 1 < links.len() {
+            if links[k] == n {
+                link = links[k + 1]
+            }
+            k = k + 2
+        }
+        out.append(_linked_as(directory, n, link))
+    }
+    var std_lib : string = kqtc.names.env("STD_LIB", "")
+    if std_lib.len() > 0 {
+        out.append(std_lib)
+    }
+    return out
+}
+
+/# Whether `entry` of a list of libraries is a library's file (`.kqs`, `.kqd`), not a directory. #/
+fn _is_library_file(entry : string) -> bool {
+    return entry.ends_with(kqtc.names.library_ext()) or entry.ends_with(kqtc.names.dynamic_ext())
+}
+
+/# The kqc options giving the libraries `entries`: `--lib` for a file, `-l` for a directory. #/
+fn _library_argv(entries : array<string>) -> array<string> {
+    var out : array<string> = []
+    for var e in entries {
+        if _is_library_file(e) {
+            out.append("--lib")
+        } else {
+            out.append("-l")
+        }
+        out.append(e)
+    }
+    return out
+}
+
+/# The kqc options giving the libraries `entries` (`_library_argv`). @param entries Files and directories. @returns The options. #/
+export fn library_argv(entries : array<string>) -> array<string> {
+    return _library_argv(entries)
+}
+
+/# The directories of the libraries `entries`, for kql's `-L`: a file's directory, each once. #/
+fn _library_dirs(entries : array<string>) -> array<string> {
+    var out : array<string> = []
+    for var e in entries {
+        var d : string = e
+        if _is_library_file(e) {
+            d = kqtc.pkg.util.dirname(e)
+        }
+        if not out.contains(d) {
+            out.append(d)
+        }
+    }
+    return out
+}
+
+/#
+The library directories `koloq metadata` gives a package (spec 6.21, `lib_dirs`): what a build
+gives kqc as directories besides the files of `metadata_libs` -- the standard library, then the
+global libraries for a package of the project that allows them.
+@param manifest  The package.
+@param roots     The packages of the project (the root, the members).
+#/
+export fn metadata_lib_dirs(manifest : kqtc.pkg.manifest.Manifest, roots : array<string>) -> array<string> {
+    var out : array<string> = []
+    var std_lib : string = kqtc.names.env("STD_LIB", "")
+    if std_lib.len() > 0 {
+        out.append(std_lib)
+    }
+    // A package of the project that allows global libraries sees them after (spec 2.8 rule 4).
+    if manifest.allow_global_libs() and roots.contains(manifest.name()) {
+        out.extend(kqtc.pkg.globals.global_dirs())
+    }
+    return out
+}
+
+/# The lock's entries by name. #/
+fn _locked_by_name(entries : array<kqtc.pkg.lock.LockEntry>) -> map<string, kqtc.pkg.lock.LockEntry> {
+    var by_name : map<string, kqtc.pkg.lock.LockEntry> = {}
+    for var e in entries {
+        by_name[e.name()] = e
+    }
+    return by_name
+}
+
+/#
+What `manifest`'s package imports to compile, read from the lock: its dependencies (and its test
+dependencies for `for_tests`) and what they need, the packages of the project (`roots`) included,
+sorted by name.
+#/
+fn _metadata_closure(manifest : kqtc.pkg.manifest.Manifest, by_name : map<string, kqtc.pkg.lock.LockEntry>, roots : array<string>, for_tests : bool) -> array<string> {
+    var stack : array<string> = []
+    for var d in manifest.all_dependencies() {
+        if (for_tests or not d.for_tests()) and (by_name.contains(d.name()) or roots.contains(d.name())) {
+            stack.append(d.name())
+        }
+    }
+    var seen : array<string> = []
+    while stack.len() > 0 {
+        var current : string = stack.pop()
+        if seen.contains(current) {
+            continue
+        }
+        seen.append(current)
+        if by_name.contains(current) {
+            for var dep in by_name[current].dependencies() {
+                var space : int32 = dep.find(" ")
+                var name : string = dep
+                if space >= 0 {
+                    name = dep.substring(0, space)
+                }
+                if by_name.contains(name) or roots.contains(name) {
+                    stack.append(name)
+                }
+            }
+        }
+    }
+    return kqtc.pkg.util.sorted_strings(seen)
+}
+
+/#
+The library file of `name` built in `directory`: its `.kqd` when it is linked dynamically, or
+when it has only one; else its `.kqs`, built or not yet.
+#/
+fn _library_file(directory : string, name : string, link : string) -> string {
+    val nxl : string = kqtc.pkg.util.join(directory, name + kqtc.names.library_ext())
+    val nxd : string = kqtc.pkg.util.join(directory, name + kqtc.names.dynamic_ext())
+    if link == "dynamic" or (not fs.is_file(nxl) and fs.is_file(nxd)) {
+        return nxd
+    }
+    return nxl
+}
+
+/#
+The library files `koloq metadata` gives a package (spec 6.21, `libs`): those a build gives kqc
+by `--lib` -- its own library first, when it builds one, for its test programs or when it also
+builds a program; then each package it imports, from the target directory for a package of the
+project, else from its build in the store. Neither the standard library nor the global
+libraries: they stay directories (`metadata_lib_dirs`).
+@param entries      The lock's entries.
+@param toolchain    The toolchain's version key and standard library identity.
+@param roots        The packages of the project (the root, the members).
+@param profile_dir  `<target>/<profile>`.
+@param for_tests    Those of its test programs: test dependencies included.
+#/
+export fn metadata_libs(manifest : kqtc.pkg.manifest.Manifest, entries : array<kqtc.pkg.lock.LockEntry>, store : kqtc.pkg.store.Store, profile : string, toolchain : array<string>, with_store : bool, roots : array<string>, profile_dir : string, for_tests : bool) -> array<string> {
+    var out : array<string> = []
+    // Its own library, when it builds one: a program alone has none to import.
+    val targets : array<string> = manifest.targets()
+    if (for_tests or _is_split(manifest)) and (targets.contains("nxl") or targets.contains("nxd")) {
+        var kind : string = "nxl"
+        if not targets.contains("nxl") {
+            kind = "nxd"
+        }
+        out.append(kqtc.pkg.util.join(profile_dir, manifest.name() + kqtc.names.kind_ext(kind)))
+    }
+    var by_name : map<string, kqtc.pkg.lock.LockEntry> = _locked_by_name(entries)
+    var links : array<string> = _declared_links(manifest)
+    for var n in _metadata_closure(manifest, by_name, roots, for_tests) {
+        var directory : string = ""
+        if roots.contains(n) {
+            directory = profile_dir
+        } else if with_store {
+            var e : kqtc.pkg.lock.LockEntry = by_name[n]
+            directory = store.build_artifact_path(n, e.version(), e.checksum(), profile, toolchain[0], toolchain[1])
+        } else {
+            continue
+        }
+        var link : string = ""
+        var k : int32 = 0
+        while k + 1 < links.len() {
+            if links[k] == n {
+                link = links[k + 1]
+            }
+            k = k + 2
+        }
+        out.append(_library_file(directory, n, link))
+    }
+    return out
+}
+
+/# The sources of a locked package in the store, "" when it is not there (spec 6.21). #/
+export fn locked_source_dir(store : kqtc.pkg.store.Store, entry : kqtc.pkg.lock.LockEntry) -> string {
+    // A built package has no sources (spec 6.21).
+    if entry.source().starts_with("kqp+") {
+        return ""
+    }
+    if not store.has(entry.name(), entry.version(), entry.checksum()) {
+        return ""
+    }
+    var directory : string = store.source_path(entry.name(), entry.version(), entry.checksum())
+    try {
+        var m : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(kqtc.pkg.util.join(directory, kqtc.names.manifest()))
+        return kqtc.pkg.util.normpath(kqtc.pkg.util.join(directory, m.effective_source_dir()))
+    } catch (e : root.Exception) {
+        // A stored manifest that does not read: its default sources.
+    }
+    return kqtc.pkg.util.join(directory, "src")
+}
+
+/#
+A locked built package in the store (spec 6.21): its archive, its profile and its ABI
+identity; `["", "", ""]` for another source, `[""…]` but for the archive when it is not
+unpacked.
+@param store  The store.
+@param entry  The lock's entry.
+@returns      `[archive, profile, abi]`.
+#/
+export fn locked_nxp(store : kqtc.pkg.store.Store, entry : kqtc.pkg.lock.LockEntry) -> array<string> {
+    if not entry.source().starts_with("kqp+") or not entry.checksum().starts_with("sha256:") {
+        return ["", "", ""]
+    }
+    var dir : string = store.nxp_entry(entry.name(), entry.version(), entry.checksum().substring(7, entry.checksum().len()))
+    if not fs.is_file(dir + kqtc.names.package_ext()) or not fs.is_file(kqtc.pkg.util.join(dir, kqtc.pkg.kqp.NXP_TOML)) {
+        return ["", "", ""]
+    }
+    var info : encoding.toml.TomlValue = kqtc.pkg.kqp.info(dir)
+    return [dir + kqtc.names.package_ext(), info["package"]["profile"].as_string(), info["toolchain"]["abi"].as_string()]
+}
+
+/#
+The built package a build of `profile` took for a package of the index (spec 9.5 rule 2,
+6.21): the `sha256:` its build entry records, "" when it was compiled or not built.
+@param store      The store.
+@param entry      The lock's entry.
+@param profile    The profile.
+@param toolchain  The toolchain's version key and standard library identity.
+@returns          The checksum, or "".
+#/
+export fn prebuilt_from(store : kqtc.pkg.store.Store, entry : kqtc.pkg.lock.LockEntry, profile : string, toolchain : array<string>) -> string {
+    if entry.checksum().starts_with("sha256:") {
+        return ""
+    }
+    var mark : string = kqtc.pkg.util.join(store.build_artifact_path(entry.name(), entry.version(), entry.checksum(), profile, toolchain[0], toolchain[1]), NXP_MARK)
+    if not fs.is_file(mark) {
+        return ""
+    }
+    return io.file.read_file(mark).trim()
+}
+
+/# The declared dependencies of `manifest` that say how they are linked: name, link, name, link… (spec 2.4). #/
+fn _declared_links(manifest : kqtc.pkg.manifest.Manifest) -> array<string> {
+    var out : array<string> = []
+    for var d in manifest.all_dependencies() {
+        if d.link().len() > 0 {
+            out.append(d.name())
+            out.append(d.link())
+        }
+    }
+    return out
+}
+
+/#
+The library file kqc is given for the dependency `name` built in `directory`: its `.kqd` for
+`link = "dynamic"` (kqc links a `.kqd` given by its file dynamically), else its `.kqs` when
+it builds one (`_library_file`). Checks that the dependency builds the kind asked (spec 2.4).
+#/
+fn _linked_as(directory : string, name : string, link : string) -> string {
+    if link == "static" and not fs.is_file(kqtc.pkg.util.join(directory, name + kqtc.names.library_ext())) {
+        kqtc.pkg.errors.orchestrator_error("dependency '{name}' is linked statically (link = \"static\") but builds no kql", "")
+    }
+    if link == "dynamic" {
+        if not fs.is_file(kqtc.pkg.util.join(directory, name + kqtc.names.dynamic_ext())) {
+            kqtc.pkg.errors.orchestrator_error("dependency '{name}' is linked dynamically (link = \"dynamic\") but builds no nxd", "")
+        }
+        var std_lib : string = kqtc.names.env("STD_LIB", "")
+        if std_lib.len() > 0 and fs.is_file(kqtc.pkg.util.join(std_lib, name + kqtc.names.library_ext())) {
+            // The program would load a library of the name of a module it links statically.
+            kqtc.pkg.errors.orchestrator_error("dependency '{name}' has the name of a module of the standard library: it cannot be linked dynamically (link = \"dynamic\")", "")
+        }
+    }
+    return _library_file(directory, name, link)
+}
+
+/# `[link]` (spec 2.13) as options of what links an artifact of `kind`: kqc and kql take the same ones. #/
+fn _link_flags(manifest : kqtc.pkg.manifest.Manifest, kind : string) -> array<string> {
+    var link : array<string> = manifest.link_options()
+    var out : array<string> = []
+    if kind == "nxe" and link[0].len() > 0 {
+        out.append("-e")
+        out.append(link[0])
+    }
+    if kind == "nxd" {
+        if link[1] == "now" {
+            out.append("--bind-now")
+        } else if link[1] == "lazy" {
+            out.append("--lazy")
+        }
+        if link[2].len() > 0 {
+            out.append("--init")
+            out.append(link[2])
+        }
+        if link[3].len() > 0 {
+            out.append("--fini")
+            out.append(link[3])
+        }
+    }
+    return out
+}
+
+/#
+The libraries of the test programs of `manifest` (the package tested): its own library's
+file when it builds one, then its dependencies and test dependencies with their closure (`_lib_dirs_for`).
+@param roots  The packages built into the target directory (the root, the members).
+#/
+export fn test_lib_dirs_for(result : BuildResult, manifest : kqtc.pkg.manifest.Manifest, store : kqtc.pkg.store.Store, profile_name : string, roots : array<string>) -> array<string> {
+    var start : array<string> = []
+    for var d in manifest.all_dependencies() {
+        start.append(d.name())
+    }
+    var out : array<string> = []
+    // A program alone has no library to give them.
+    val own : string = _library_file(result.target_dir, manifest.name(), "")
+    if fs.is_file(own) {
+        out.append(own)
+    }
+    for var d in _lib_dirs_for(result.graph, store, profile_name, result.toolchain, start, roots, result.target_dir, _declared_links(manifest)) {
+        out.append(d)
+    }
+    if manifest.allow_global_libs() {
+        out.extend(kqtc.pkg.globals.global_dirs())
+    }
+    return out
+}
+
+// — Package shape —
+
+fn _is_library_kind(kind : string) -> bool {
+    return kind == "nxl" or kind == "nxd"
+}
+
+/# A package that builds an executable and a library: two parts. #/
+fn _is_split(manifest : kqtc.pkg.manifest.Manifest) -> bool {
+    var exe : bool = false
+    var lib : bool = false
+    for var t in manifest.targets() {
+        if t == "nxe" {
+            exe = true
+        }
+        if _is_library_kind(t) {
+            lib = true
+        }
+    }
+    return exe and lib
+}
+
+fn _program_file(manifest : kqtc.pkg.manifest.Manifest) -> string {
+    if manifest.language() == "nx" {
+        return "main.kq"
+    }
+    return "main.kqa"
+}
+
+/# The targets, the libraries first: a two-part package's program is built against them. #/
+fn _ordered_targets(targets : array<string>) -> array<string> {
+    var out : array<string> = []
+    for var t in targets {
+        if _is_library_kind(t) {
+            out.append(t)
+        }
+    }
+    for var t in targets {
+        if not _is_library_kind(t) {
+            out.append(t)
+        }
+    }
+    return out
+}
+
+fn _check_program(manifest : kqtc.pkg.manifest.Manifest, source_root : string) {
+    if not fs.is_file(kqtc.pkg.util.join(source_root, _program_file(manifest))) {
+        kqtc.pkg.errors.orchestrator_error("{manifest.name()}: targets = {kqtc.pkg.pyrepr.list_repr(manifest.targets())} build a library and an executable: the program must be {manifest.effective_source_dir()}/{_program_file(manifest)}, the library is the rest of {manifest.effective_source_dir()}/", "")
+    }
+}
+
+// — Dependencies, into the store —
+
+fn _ensure_package_built(resolved : kqtc.pkg.resolve.ResolvedPackage, options : Options, toolchain : kqtc.pkg.toolchain.ToolchainIdentity, lib_dirs : array<string>, graph : kqtc.pkg.resolve.ResolvedGraph) -> array<BuiltArtifact> {
+    var manifest : kqtc.pkg.manifest.Manifest = resolved.manifest()
+    if manifest.allow_global_libs() {
+        _log("warning: dependency '{resolved.name()}' declares [resolution] allow_global_libs: ignored -- only the root package and the workspace members may use global libraries")
+    }
+    var store : kqtc.pkg.store.Store = options.store
+    var checksum : string = resolved.materialized().checksum()
+    var kinds : array<string> = []
+    for var t in manifest.targets() {
+        if _is_library_kind(t) {
+            kinds.append(t)
+        }
+    }
+    if kinds.len() == 0 {
+        kqtc.pkg.errors.orchestrator_error("{resolved.name()}: package declares no nxl/nxd target (targets={kqtc.pkg.pyrepr.list_repr(manifest.targets())}) so it can't be linked as a dependency", "")
+    }
+    // A built package is not compiled (spec 9.5 rule 4): its unpacked `lib/`.
+    if resolved.source().kind() == "kqp" {
+        return _nxp_artifacts(resolved, kinds, options.store, toolchain, graph, lib_dirs)
+    }
+    // A dependency runs no build step (spec 2.14 rule 6): what its `before` steps write
+    // must be in its sources.
+    for var step in manifest.build_before() {
+        for var output in step.outputs() {
+            if not fs.exists(kqtc.pkg.util.join(resolved.materialized().path(), output)) {
+                var where : string = "missing at v{resolved.version().to_string()}"
+                if resolved.source().kind() == "path" {
+                    where = "missing in {resolved.materialized().path()}"
+                }
+                kqtc.pkg.errors.orchestrator_error("dependency '{resolved.name()}' generates {output} by a build step, {where}: dependencies run no step -- its author must commit it", "")
+            }
+        }
+    }
+    var artifact_dir : string = store.build_artifact_path(resolved.name(), resolved.version(), checksum, kqtc.pkg.policy.store_profile(options.profile_name, options.policies), toolchain.build_key(), toolchain.stdlib())
+    // `--from-source` compiles what a built package seeded (spec 6.10).
+    if options.from_source and fs.is_file(kqtc.pkg.util.join(artifact_dir, NXP_MARK)) {
+        fs.remove_dir(artifact_dir, true)
+    }
+    if store.has_build_artifact(resolved.name(), resolved.version(), checksum, kqtc.pkg.policy.store_profile(options.profile_name, options.policies), toolchain.build_key(), toolchain.stdlib()) {
+        var reused : array<BuiltArtifact> = []
+        for var k in kinds {
+            reused.append(BuiltArtifact(resolved.name(), resolved.version(), k, kqtc.pkg.util.join(artifact_dir, resolved.name() + kqtc.names.kind_ext(k))))
+        }
+        return reused
+    }
+    // A package of the index may be taken from a built package of it (spec 9.5 rule 2).
+    var prebuilt : array<BuiltArtifact, 0> = _index_nxp(resolved, kinds, artifact_dir, options, toolchain, graph, lib_dirs)
+    if prebuilt.len() > 0 {
+        return prebuilt
+    }
+    // Built in the store: never a global library (spec 2.8 rule 5).
+    _log_warnings(kqtc.pkg.globals.check_build(manifest, resolved.materialized().path(), _closure(graph, resolved.name(), false, []), [], true, false, _std_version(toolchain)))
+    fs.mkdir_all(artifact_dir)
+    _log("   Compiling {resolved.name()} {resolved.version().to_string()}")
+    var identity : array<string> = [resolved.name(), resolved.version().to_string(), checksum]
+    var profile : kqtc.pkg.manifest.Profile = manifest.resolved_profile(options.profile_name)
+    var source_root : string = manifest.source_root(resolved.materialized().path())
+    // A dependency is linked through its library part only.
+    var without : string = ""
+    if _is_split(manifest) {
+        without = _program_file(manifest)
+    }
+    if manifest.language() == "nx" {
+        var asm_work : string = kqtc.pkg.util.join(kqtc.pkg.util.join(artifact_dir, resolved.name()), "asm")
+        if not _asm_objects(manifest, resolved.materialized().path(), asm_work, toolchain, profile) {
+            asm_work = ""
+        }
+        var outer : bool = _dependency_build
+        _dependency_build = true
+        try {
+            var made : array<BuiltArtifact> = _build_nx_library(source_root, artifact_dir, kinds, profile, lib_dirs, identity, options, toolchain, manifest, without, asm_work)
+            _dependency_build = outer
+            return made
+        } catch (e : Exception) {
+            _dependency_build = outer
+            throw e
+        }
+    }
+    return _build_nxa_library(resolved.name(), resolved.version(), source_root, artifact_dir, kinds, toolchain, identity, profile, without, manifest)
+}

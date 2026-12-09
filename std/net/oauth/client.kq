@@ -1,0 +1,1249 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module net.oauth
+
+// ---------------------------------------------------------------------------
+// The client side of OAuth 2.1: obtaining access tokens from an authorization
+// server, for a user (the browser, the device code) or for the program itself
+// (client credentials), and keeping them fresh. The tokens are the caller's
+// to store: `Token.to_json` / `Token.from_json`.
+// ---------------------------------------------------------------------------
+
+/#
+What an authorization server publishes about itself (RFC 8414, or OpenID
+Connect discovery): its endpoints.
+@since 1.0
+#/
+export class ServerMetadata {
+    private var _doc : encoding.json.JsonValue
+
+    /# Builds empty metadata. Use `discover` or `from_json`. #/
+    fn init() {
+        self._doc = encoding.json.json_object()
+    }
+
+    /#
+    Reads an issuer's metadata from its well-known address: for
+    `https://auth.example.com/tenant`,
+    `https://auth.example.com/.well-known/oauth-authorization-server/tenant`, else
+    `https://auth.example.com/.well-known/openid-configuration/tenant`, else
+    `https://auth.example.com/tenant/.well-known/openid-configuration`.
+    @param issuer  The issuer's identifier, an HTTPS URL.
+    @returns       Its metadata.
+    @throws OAuthException  503 if it cannot be read, is not HTTPS, or names another issuer.
+    @since 1.0
+    #/
+    static fn discover(issuer : string) -> ServerMetadata {
+        var meta : ServerMetadata = ServerMetadata()
+        meta._doc = __discover(issuer)
+        return meta
+    }
+
+    /#
+    Metadata given as a JSON object, for a server without a well-known document.
+    @param doc  The object, with at least `issuer` and `token_endpoint`.
+    @returns    The metadata.
+    @since 1.0
+    #/
+    static fn from_json(doc : encoding.json.JsonValue) -> ServerMetadata {
+        var meta : ServerMetadata = ServerMetadata()
+        meta._doc = doc
+        return meta
+    }
+
+    /# The issuer. @returns Its identifier. #/
+    fn issuer() -> string {
+        return __string_claim(self._doc, "issuer")
+    }
+
+    /# Where a user signs in (`authorization_endpoint`), or `""`. @returns The URL. #/
+    fn authorization_endpoint() -> string {
+        return __string_claim(self._doc, "authorization_endpoint")
+    }
+
+    /# Where tokens are obtained (`token_endpoint`). @returns The URL. #/
+    fn token_endpoint() -> string {
+        return __string_claim(self._doc, "token_endpoint")
+    }
+
+    /# Where a device code is asked for (RFC 8628), or `""`. @returns The URL. #/
+    fn device_authorization_endpoint() -> string {
+        return __string_claim(self._doc, "device_authorization_endpoint")
+    }
+
+    /# Where a client registers itself (RFC 7591), or `""`. @returns The URL. #/
+    fn registration_endpoint() -> string {
+        return __string_claim(self._doc, "registration_endpoint")
+    }
+
+    /# Where a token is revoked (RFC 7009), or `""`. @returns The URL. #/
+    fn revocation_endpoint() -> string {
+        return __string_claim(self._doc, "revocation_endpoint")
+    }
+
+    /# The issuer's key set (`jwks_uri`), or `""`. @returns The URL. #/
+    fn jwks_uri() -> string {
+        return __string_claim(self._doc, "jwks_uri")
+    }
+
+    /# Whether the server accepts PKCE with S256 (`code_challenge_methods_supported`). @returns `true` if it does. #/
+    fn supports_pkce() -> bool {
+        if not self._doc.has("code_challenge_methods_supported") {
+            return false
+        }
+        var methods : encoding.json.JsonValue = self._doc["code_challenge_methods_supported"]
+        var i : int32 = 0
+        while methods.is_array() and i < methods.len() {
+            if methods[i].is_string() and methods[i].as_string() == "S256" {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /# Whether the server names itself in its redirections (`iss`, RFC 9207). @returns `true` if it says so. #/
+    fn sends_issuer() -> bool {
+        return self._doc.has("authorization_response_iss_parameter_supported") and
+            self._doc["authorization_response_iss_parameter_supported"].is_bool() and
+            self._doc["authorization_response_iss_parameter_supported"].as_bool()
+    }
+
+    /# The whole document. @returns The JSON object. #/
+    fn document() -> encoding.json.JsonValue {
+        return self._doc
+    }
+}
+
+/#
+An access token as the authorization server gave it, with its refresh token.
+Keep it with `to_json` (encrypted, if it is kept on disk), read it back with
+`from_json`.
+@since 1.0
+#/
+export class Token {
+    /# The access token, to send as `Authorization: Bearer <access_token>`. #/
+    var access_token : string
+    /# Its type, `"Bearer"`. #/
+    var token_type : string
+    /# The refresh token, or `""` when the server gave none. #/
+    var refresh_token : string
+    /# When the access token expires, in seconds since the Unix epoch; 0 when unknown. #/
+    var expires_at : int64
+    /# The scopes granted. #/
+    var scopes : array<string>
+    /# The OpenID Connect ID token, or `""`. #/
+    var id_token : string
+    /# The service the token was asked for (RFC 8707), or `""`; a renewal asks for it again. #/
+    var resource : string
+
+    /# Builds an empty token. #/
+    fn init() {
+        self.access_token = ""
+        self.token_type = "Bearer"
+        self.refresh_token = ""
+        self.expires_at = 0
+        self.scopes = []
+        self.id_token = ""
+        self.resource = ""
+    }
+
+    /#
+    Whether the access token expires within `seconds` of `now`.
+    @param now      The time, in seconds since the Unix epoch.
+    @param seconds  The margin.
+    @returns        `false` when the expiry is unknown.
+    #/
+    fn expires_within(now : int64, seconds : int64) -> bool {
+        return self.expires_at != 0 and now + seconds >= self.expires_at
+    }
+
+    /# The token as JSON text, for the caller to keep. @returns The text. #/
+    fn to_json() -> string {
+        var doc : encoding.json.JsonValue = encoding.json.json_object()
+        doc.set("access_token", encoding.json.json_string(self.access_token))
+        doc.set("token_type", encoding.json.json_string(self.token_type))
+        if self.refresh_token.len() > 0 {
+            doc.set("refresh_token", encoding.json.json_string(self.refresh_token))
+        }
+        if self.expires_at != 0 {
+            doc.set("expires_at", encoding.json.json_int(self.expires_at))
+        }
+        doc.set("scope", encoding.json.json_string(self.scopes.join(" ")))
+        if self.id_token.len() > 0 {
+            doc.set("id_token", encoding.json.json_string(self.id_token))
+        }
+        if self.resource.len() > 0 {
+            doc.set("resource", encoding.json.json_string(self.resource))
+        }
+        return encoding.json.stringify(doc)
+    }
+
+    /#
+    A token kept with `to_json`.
+    @param text  The JSON text.
+    @returns     The token.
+    @throws OAuthException  If the text is not a kept token.
+    @since 1.0
+    #/
+    static fn from_json(text : string) -> Token {
+        var doc : encoding.json.JsonValue = encoding.json.json_null()
+        try {
+            doc = encoding.json.parse(text)
+        } catch (e : root.Exception) {
+            throw OAuthException("invalid_request", 400, "not a kept token")
+        }
+        if not doc.is_object() or __string_claim(doc, "access_token").len() == 0 {
+            throw OAuthException("invalid_request", 400, "not a kept token")
+        }
+        var token : Token = Token()
+        token.access_token = __string_claim(doc, "access_token")
+        token.token_type = __string_claim(doc, "token_type")
+        token.refresh_token = __string_claim(doc, "refresh_token")
+        if doc.has("expires_at") and doc["expires_at"].is_int() {
+            token.expires_at = doc["expires_at"].as_int()
+        }
+        token.scopes = __split_scopes(__string_claim(doc, "scope"))
+        token.id_token = __string_claim(doc, "id_token")
+        token.resource = __string_claim(doc, "resource")
+        return token
+    }
+}
+
+/#
+What a user is shown in the device flow (RFC 8628): a code to type at an
+address, on any device that has a browser.
+@since 1.0
+#/
+export class DeviceCode {
+    /# The code the user types, such as `"WDJB-MJHT"`. #/
+    var user_code : string
+    /# Where the user types it. #/
+    var verification_uri : string
+    /# The same address with the code in it, or `""` (for a QR code, a link). #/
+    var verification_uri_complete : string
+    /# How long the code is valid, in seconds. #/
+    var expires_in : int64
+
+    /# Builds an empty code. #/
+    fn init() {
+        self.user_code = ""
+        self.verification_uri = ""
+        self.verification_uri_complete = ""
+        self.expires_in = 0
+    }
+}
+
+fn __clock() -> int64 {
+    return time.now().since_epoch().as_nanos() / 1_000_000_000
+}
+
+/#
+Opens `url` in the user's browser: `open` on macOS, the URL handler of Windows,
+`xdg-open` elsewhere.
+@param url  The address.
+@returns    `true` if the command succeeded, or still runs after three seconds
+            (an opener that stays in the foreground).
+@since 1.0
+#/
+export fn open_browser(url : string) -> bool {
+    var platform : string = os.platform()
+    var command : process.Command = process.Command.create("xdg-open")
+    if platform == "darwin" {
+        command = process.Command.create("open")
+        _ = command.arg(url)
+    } else if platform == "windows" {
+        command = process.Command.create("rundll32")
+        _ = command.arg("url.dll,FileProtocolHandler")
+        _ = command.arg(url)
+    } else {
+        _ = command.arg(url)
+    }
+    _ = command.stdout(process.Stdio.NULL)
+    _ = command.stderr(process.Stdio.NULL)
+    // An opener usually hands the address over and ends at once; one that stays in
+    // the foreground (a browser started directly) must not hold the caller, who
+    // has the browser's redirection to wait for.
+    try {
+        var child : process.Child = command.start()
+        if child.wait_timeout(time.Duration.from_seconds(3)) {
+            return child.wait().success()
+        }
+        return true
+    } catch (e : root.Exception) {
+        return false
+    }
+}
+
+// The default way to show the sign-in page: the browser, else the URL printed.
+fn __default_browser(url : string) {
+    if not open_browser(url) {
+        io.println("Open this address in a browser to sign in:")
+        io.println(url)
+    }
+}
+
+
+/#
+A server's authorization request (`Client.authorization_request`): the URL to send the user
+to, its `state`, which the redirect must bring back, and the PKCE `verifier` that
+`exchange_code` needs. Keep `state` and `verifier` on the server, never in the browser.
+@since 1.0
+#/
+export struct AuthorizationRequest {
+    /# The URL to send the user to. #/
+    url : string,
+    /# The value the redirect must bring back as `state`. #/
+    state : string,
+    /# The PKCE verifier `exchange_code` needs. #/
+    verifier : string
+}
+
+/# Token type (RFC 8693): an OAuth access token. @since 1.0 #/
+export const ACCESS_TOKEN_TYPE : string = "urn:ietf:params:oauth:token-type:access_token"
+/# Token type (RFC 8693): an OAuth refresh token. @since 1.0 #/
+export const REFRESH_TOKEN_TYPE : string = "urn:ietf:params:oauth:token-type:refresh_token"
+/# Token type (RFC 8693): an OpenID Connect ID token. @since 1.0 #/
+export const ID_TOKEN_TYPE : string = "urn:ietf:params:oauth:token-type:id_token"
+/# Token type (RFC 8693): a JWT. @since 1.0 #/
+export const JWT_TOKEN_TYPE : string = "urn:ietf:params:oauth:token-type:jwt"
+
+/#
+A client of one authorization server: the flows that obtain an access token,
+its renewal and its revocation.
+@since 1.0
+#/
+export class Client {
+    private var _meta : ServerMetadata
+    private var _client_id : string
+    private var _client_secret : string
+    private var _browsers : array<fn(string)>
+    private var _port : uint16
+    private var _now : int64
+
+    /#
+    A client registered at `metadata`'s server.
+    @param metadata       The server's metadata (`ServerMetadata.discover`).
+    @param client_id      This client's identifier there.
+    @param client_secret  Its secret, or `""` for a public client (a CLI, a desktop
+                          application), which proves itself with PKCE instead.
+    #/
+    fn init(metadata : ServerMetadata, client_id : string, client_secret : string) {
+        self._meta = metadata
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._browsers = []
+        self._port = cast<uint16>(0)
+        self._now = 0
+    }
+
+    /#
+    Registers a new public client at the server (RFC 7591), for the browser flow.
+    @param metadata       The server's metadata; it must have a registration endpoint.
+    @param name           The client's name, shown to the user.
+    Its `application_type` is `native` when every address is on this machine
+    (`127.0.0.1`, `localhost`, `[::1]`), else `web`. A client may instead use the
+    HTTPS address of its own metadata document as its identifier, at a server
+    that accepts it (`client_id_metadata_document_supported`).
+    @param redirect_uris  Its redirection addresses (`http://127.0.0.1/callback`).
+    @returns              The client, with the identifier the server gave.
+    @throws OAuthException  If the server refuses or has no registration endpoint.
+    @since 1.0
+    #/
+    static fn register(metadata : ServerMetadata, name : string, redirect_uris : array<string>) -> Client {
+        var endpoint : string = metadata.registration_endpoint()
+        if endpoint.len() == 0 {
+            throw OAuthException("invalid_request", 400, "the server has no registration endpoint")
+        }
+        var doc : encoding.json.JsonValue = encoding.json.json_object()
+        doc.set("client_name", encoding.json.json_string(name))
+        var uris : encoding.json.JsonValue = encoding.json.json_array()
+        var i : int32 = 0
+        while i < redirect_uris.len() {
+            uris.push(encoding.json.json_string(redirect_uris[i]))
+            i = i + 1
+        }
+        doc.set("redirect_uris", uris)
+        var grants : encoding.json.JsonValue = encoding.json.json_array()
+        grants.push(encoding.json.json_string("authorization_code"))
+        grants.push(encoding.json.json_string("refresh_token"))
+        doc.set("grant_types", grants)
+        var responses : encoding.json.JsonValue = encoding.json.json_array()
+        responses.push(encoding.json.json_string("code"))
+        doc.set("response_types", responses)
+        doc.set("token_endpoint_auth_method", encoding.json.json_string("none"))
+        doc.set("application_type", encoding.json.json_string(__application_type(redirect_uris)))
+        var request : net.http.Request = net.http.Request(net.http.Method.POST, __check_url(endpoint, "registration endpoint"))
+        request.headers().set("Content-Type", "application/json")
+        request.set_body(encoding.json.stringify(doc).bytes())
+        var answer : encoding.json.JsonValue = __send(request, "registration endpoint", 201)
+        var id : string = __string_claim(answer, "client_id")
+        if id.len() == 0 {
+            throw __unavailable("the registration gave no client_id")
+        }
+        return Client(metadata, id, __string_claim(answer, "client_secret"))
+    }
+
+    /# This client's identifier. @returns The identifier. #/
+    fn client_id() -> string {
+        return self._client_id
+    }
+
+    /#
+    Shows the sign-in page with `open` instead of the browser: an application's
+    own window, or a test.
+    @param open  Called with the address of the sign-in page.
+    #/
+    fn set_browser(open : fn(string)) var {
+        self._browsers = [open]
+    }
+
+    /#
+    Listens for the browser's redirection on this port of `127.0.0.1` instead of
+    one the system picks, for a server that wants the exact address registered.
+    @param port  The port.
+    #/
+    fn set_redirect_port(port : uint16) var {
+        self._port = port
+    }
+
+    /#
+    Takes the time from here instead of the clock, for tests.
+    @param unix_seconds  The time, in seconds since the Unix epoch; 0 uses the clock.
+    #/
+    fn set_time(unix_seconds : int64) var {
+        self._now = unix_seconds
+    }
+
+    fn __now() -> int64 {
+        if self._now != 0 {
+            return self._now
+        }
+        return __clock()
+    }
+
+    // The request to the token endpoint, with this client's credentials.
+    fn __token_request(form : map<string, string>) -> net.http.Request {
+        var url : net.url.Url = __check_url(self._meta.token_endpoint(), "token endpoint")
+        return self.__form_request(url, form)
+    }
+
+    fn __form_request(url : net.url.Url, form : map<string, string>) -> net.http.Request {
+        var fields : map<string, string> = clone form
+        var request : net.http.Request = net.http.Request(net.http.Method.POST, url)
+        if self._client_secret.len() > 0 {
+            var credentials : string = net.url.encode_component(self._client_id) + ":" +
+                net.url.encode_component(self._client_secret)
+            request.headers().set("Authorization", "Basic " + encoding.codecs.base64_encode(credentials.bytes()))
+        } else {
+            fields["client_id"] = self._client_id
+        }
+        request.headers().set("Content-Type", "application/x-www-form-urlencoded")
+        request.headers().set("Accept", "application/json")
+        request.set_body(net.url.encode_form(fields).bytes())
+        return request
+    }
+
+    // A token from the token endpoint's answer.
+    fn __token(form : map<string, string>, asked : array<string>) -> Token {
+        var answer : encoding.json.JsonValue = __send(self.__token_request(form), "token endpoint", 200)
+        var token : Token = __token_of(answer, asked, self.__now())
+        if form.contains("resource") {
+            token.resource = form["resource"]
+        }
+        return token
+    }
+
+    /#
+    Signs the user in with the browser: the authorization code flow with PKCE
+    (S256) and a random `state`, the browser sent back to `127.0.0.1` (RFC 8252).
+    It returns once the user has signed in, or refused.
+    @param scopes    The scopes asked for.
+    @param resource  The service the token is for (RFC 8707), or `""`.
+    @returns         The token.
+    @throws OAuthException  If the server does not announce PKCE with S256, the
+                            user refuses, the `state` does not match, the answer
+                            comes from another issuer (RFC 9207), or the server
+                            refuses the code.
+    #/
+    fn authorize_in_browser(scopes : array<string>, resource : string) -> Token {
+        var endpoint : string = self._meta.authorization_endpoint()
+        if endpoint.len() == 0 {
+            throw OAuthException("invalid_request", 400, "the server has no authorization endpoint")
+        }
+        _ = __check_url(endpoint, "authorization endpoint")
+        if not self._meta.supports_pkce() {
+            throw OAuthException("invalid_request", 400, "the server does not announce PKCE with S256")
+        }
+        var verifier : string = encoding.codecs.base64_encode_url(crypto.random_bytes(32), false)
+        var challenge : string = encoding.codecs.base64_encode_url(crypto.sha256(verifier.bytes()), false)
+        var state : string = encoding.codecs.base64_encode_url(crypto.random_bytes(16), false)
+        var listener : net.TcpListener = net.TcpListener.bind(net.parse_addr("127.0.0.1:" + self._port.to_string()))
+        var redirect : string = "http://127.0.0.1:" + listener.local_port().to_string() + "/callback"
+        var query : map<string, string> = {}
+        query["response_type"] = "code"
+        query["client_id"] = self._client_id
+        query["redirect_uri"] = redirect
+        query["scope"] = scopes.join(" ")
+        query["state"] = state
+        query["code_challenge"] = challenge
+        query["code_challenge_method"] = "S256"
+        if resource.len() > 0 {
+            query["resource"] = resource
+        }
+        var separator : string = "?"
+        if endpoint.contains("?") {
+            separator = "&"
+        }
+        var url : string = endpoint + separator + net.url.encode_query(query)
+        if self._browsers.len() > 0 {
+            self._browsers[0](url)
+        } else {
+            __default_browser(url)
+        }
+        var code : string = __wait_for_code(listener, state, self._meta.issuer(), self._meta.sends_issuer())
+        listener.close()
+        var form : map<string, string> = {}
+        form["grant_type"] = "authorization_code"
+        form["code"] = code
+        form["redirect_uri"] = redirect
+        form["code_verifier"] = verifier
+        if resource.len() > 0 {
+            form["resource"] = resource
+        }
+        return self.__token(form, scopes)
+    }
+
+    /#
+    A server's authorization request: the authorization code flow with PKCE (S256) and a
+    random `state`, the browser sent back to `redirect_uri`, the server's own address. Send
+    the user to `url`; when the redirect brings `code` and `state`, check that `state` is the
+    one of this request, then call `exchange_code` with `verifier`.
+    @param redirect_uri  Where the server receives the code, as registered for this client.
+    @param scopes        The scopes asked for.
+    @param resource      The service the token is for (RFC 8707), or `""`.
+    @param offline       Asks a refresh token too, for access out of the user's session
+                         (the scope `offline_access`).
+    @returns             The URL, the `state` and the PKCE `verifier`.
+    @throws OAuthException  If the server has no authorization endpoint or does not
+                            announce PKCE with S256.
+    @since 1.0
+    #/
+    fn authorization_request(redirect_uri : string, scopes : array<string>, resource : string = "", offline : bool = false) -> struct AuthorizationRequest {
+        var endpoint : string = self._meta.authorization_endpoint()
+        if endpoint.len() == 0 {
+            throw OAuthException("invalid_request", 400, "the server has no authorization endpoint")
+        }
+        _ = __check_url(endpoint, "authorization endpoint")
+        if not self._meta.supports_pkce() {
+            throw OAuthException("invalid_request", 400, "the server does not announce PKCE with S256")
+        }
+        var asked : array<string> = clone scopes
+        if offline and not asked.contains("offline_access") {
+            asked.append("offline_access")
+        }
+        var verifier : string = encoding.codecs.base64_encode_url(crypto.random_bytes(32), false)
+        var challenge : string = encoding.codecs.base64_encode_url(crypto.sha256(verifier.bytes()), false)
+        var state : string = encoding.codecs.base64_encode_url(crypto.random_bytes(16), false)
+        var query : map<string, string> = {}
+        query["response_type"] = "code"
+        query["client_id"] = self._client_id
+        query["redirect_uri"] = redirect_uri
+        query["scope"] = asked.join(" ")
+        query["state"] = state
+        query["code_challenge"] = challenge
+        query["code_challenge_method"] = "S256"
+        if resource.len() > 0 {
+            query["resource"] = resource
+        }
+        var separator : string = "?"
+        if endpoint.contains("?") {
+            separator = "&"
+        }
+        return { url: endpoint + separator + net.url.encode_query(query), state: state, verifier: verifier }
+    }
+
+    /#
+    Exchanges the code the redirect of an `authorization_request` brought for a token, with
+    its refresh token when `offline` was asked and the server gives one.
+    @param code          The code the redirect brought.
+    @param verifier      The `verifier` of the authorization request.
+    @param redirect_uri  The `redirect_uri` of the authorization request.
+    @returns             The token.
+    @throws OAuthException  If the server refuses the code (`invalid_grant`...).
+    @since 1.0
+    #/
+    fn exchange_code(code : string, verifier : string, redirect_uri : string) -> Token {
+        var form : map<string, string> = {}
+        form["grant_type"] = "authorization_code"
+        form["code"] = code
+        form["redirect_uri"] = redirect_uri
+        form["code_verifier"] = verifier
+        var none_asked : array<string> = []
+        return self.__token(form, none_asked)
+    }
+
+    /#
+    Token exchange (RFC 8693): a token for `audience` or `resource`, in exchange for
+    `subject_token` -- a token kept for one recipient never goes to another.
+    @param subject_token         The token exchanged.
+    @param subject_token_type    Its type (`ACCESS_TOKEN_TYPE`, `JWT_TOKEN_TYPE`...).
+    @param audience              The service the new token is for, by its name, or `""`.
+    @param resource              The service the new token is for, by its URL, or `""`.
+    @param scopes                The scopes asked for, or none.
+    @param requested_token_type  The type wanted, or `""` for the server's choice.
+    @returns                     The new token.
+    @throws OAuthException  If the server refuses the exchange.
+    @since 1.0
+    #/
+    fn exchange_token(subject_token : string, subject_token_type : string, audience : string = "", resource : string = "", scopes : array<string> = [], requested_token_type : string = "") -> Token {
+        var form : map<string, string> = {}
+        form["grant_type"] = "urn:ietf:params:oauth:grant-type:token-exchange"
+        form["subject_token"] = subject_token
+        form["subject_token_type"] = subject_token_type
+        if audience.len() > 0 {
+            form["audience"] = audience
+        }
+        if resource.len() > 0 {
+            form["resource"] = resource
+        }
+        if scopes.len() > 0 {
+            form["scope"] = scopes.join(" ")
+        }
+        if requested_token_type.len() > 0 {
+            form["requested_token_type"] = requested_token_type
+        }
+        return self.__token(form, scopes)
+    }
+
+    /#
+    Signs the user in on another device (RFC 8628): `show` is given a code to
+    type at an address; the client then asks the server, at the interval it
+    gives, until the user has signed in. For a command-line tool, or a machine
+    without a browser. The request carries a PKCE challenge too, which
+    some servers require.
+    @param scopes    The scopes asked for.
+    @param resource  The service the token is for, or `""`.
+    @param show      Shows the code and the address to the user.
+    @returns         The token.
+    @throws OAuthException  If the user refuses or the code expires.
+    #/
+    fn authorize_device(scopes : array<string>, resource : string, show : fn(DeviceCode)) -> Token {
+        var endpoint : string = self._meta.device_authorization_endpoint()
+        if endpoint.len() == 0 {
+            throw OAuthException("invalid_request", 400, "the server has no device authorization endpoint")
+        }
+        // PKCE here too: a server that requires it of the client asks for it on this
+        // request as well, and the others pass over it.
+        var verifier : string = encoding.codecs.base64_encode_url(crypto.random_bytes(32), false)
+        var form : map<string, string> = {}
+        form["scope"] = scopes.join(" ")
+        if resource.len() > 0 {
+            form["resource"] = resource
+        }
+        form["code_challenge"] = encoding.codecs.base64_encode_url(crypto.sha256(verifier.bytes()), false)
+        form["code_challenge_method"] = "S256"
+        var answer : encoding.json.JsonValue = __send(self.__form_request(__check_url(endpoint, "device authorization endpoint"), form), "device authorization endpoint", 200)
+        var device_code : string = __string_claim(answer, "device_code")
+        var code : DeviceCode = DeviceCode()
+        code.user_code = __string_claim(answer, "user_code")
+        code.verification_uri = __string_claim(answer, "verification_uri")
+        code.verification_uri_complete = __string_claim(answer, "verification_uri_complete")
+        code.expires_in = __int_member(answer, "expires_in", 600)
+        var interval : int64 = __int_member(answer, "interval", 5)
+        if device_code.len() == 0 or code.user_code.len() == 0 or code.verification_uri.len() == 0 {
+            throw __unavailable("the device authorization answer is incomplete")
+        }
+        show(code)
+        var waited : int64 = 0
+        while waited < code.expires_in {
+            time.sleep(time.Duration.from_seconds(interval))
+            waited = waited + interval
+            var poll : map<string, string> = {}
+            poll["grant_type"] = "urn:ietf:params:oauth:grant-type:device_code"
+            poll["device_code"] = device_code
+            poll["code_verifier"] = verifier
+            if resource.len() > 0 {
+                poll["resource"] = resource
+            }
+            try {
+                return self.__token(poll, scopes)
+            } catch (e : OAuthException) {
+                if e.error == "slow_down" {
+                    interval = interval + 5
+                } else if e.error != "authorization_pending" {
+                    throw e
+                }
+            }
+        }
+        throw OAuthException("expired_token", 400, "the device code expired")
+    }
+
+    /#
+    A token for the program itself, not a user (`client_credentials`): a
+    service calling another. Needs a client secret.
+    @param scopes    The scopes asked for.
+    @param resource  The service the token is for, or `""`.
+    @returns         The token.
+    @throws OAuthException  If the server refuses.
+    #/
+    fn client_credentials(scopes : array<string>, resource : string) -> Token {
+        var form : map<string, string> = {}
+        form["grant_type"] = "client_credentials"
+        if scopes.len() > 0 {
+            form["scope"] = scopes.join(" ")
+        }
+        if resource.len() > 0 {
+            form["resource"] = resource
+        }
+        return self.__token(form, scopes)
+    }
+
+    /#
+    A new access token from a token's refresh token. A server that gives no new
+    refresh token leaves the old one in the result.
+    @param token  The token to renew.
+    @returns      The new token.
+    @throws OAuthException  If the token has no refresh token, or the server refuses it.
+    #/
+    fn refresh(token : Token) -> Token {
+        if token.refresh_token.len() == 0 {
+            throw OAuthException("invalid_grant", 400, "the token has no refresh token")
+        }
+        var form : map<string, string> = {}
+        form["grant_type"] = "refresh_token"
+        form["refresh_token"] = token.refresh_token
+        if token.resource.len() > 0 {
+            form["resource"] = token.resource
+        }
+        var renewed : Token = self.__token(form, token.scopes)
+        if renewed.refresh_token.len() == 0 {
+            renewed.refresh_token = token.refresh_token
+        }
+        return renewed
+    }
+
+    /#
+    Revokes a token at the server (RFC 7009): its refresh token if it has one
+    (which ends the access token too at most servers), else its access token.
+    @param token  The token.
+    @throws OAuthException  If the server has no revocation endpoint or cannot be reached.
+    #/
+    fn revoke(token : Token) {
+        var endpoint : string = self._meta.revocation_endpoint()
+        if endpoint.len() == 0 {
+            throw OAuthException("invalid_request", 400, "the server has no revocation endpoint")
+        }
+        var form : map<string, string> = {}
+        if token.refresh_token.len() > 0 {
+            form["token"] = token.refresh_token
+            form["token_type_hint"] = "refresh_token"
+        } else {
+            form["token"] = token.access_token
+            form["token_type_hint"] = "access_token"
+        }
+        _ = __send(self.__form_request(__check_url(endpoint, "revocation endpoint"), form), "revocation endpoint", 200)
+    }
+}
+
+fn __int_member(doc : encoding.json.JsonValue, name : string, otherwise : int64) -> int64 {
+    if doc.has(name) and doc[name].is_int() {
+        return doc[name].as_int()
+    }
+    return otherwise
+}
+
+// Sends a request and reads its JSON answer: `expected` gives the object; an
+// OAuth error answer (RFC 6749 5.2) is thrown with its code.
+fn __send(request : net.http.Request, what : string, expected : int32) -> encoding.json.JsonValue {
+    var response : net.http.Response = net.http.Response(0)
+    try {
+        response = __client().send(request)
+    } catch (e : root.Exception) {
+        throw __unavailable("cannot reach the " + what)
+    }
+    var status : int32 = response.status()
+    if status == expected or (status >= 200 and status < 300 and response.body().len() == 0) {
+        if response.body().len() == 0 {
+            return encoding.json.json_object()
+        }
+        return __json_answer_status(response, what, status)
+    }
+    // The server's reason (`error_description`, RFC 6749 §5.2) goes into the message.
+    var error : string = ""
+    var reason : string = ""
+    try {
+        var refusal : encoding.json.JsonValue = encoding.json.parse(response.text())
+        error = __string_claim(refusal, "error")
+        reason = __string_claim(refusal, "error_description")
+    } catch (e : root.Exception) {
+        error = ""
+    }
+    if error.len() == 0 {
+        throw __unavailable("the " + what + " answered " + status.to_string())
+    }
+    if reason.len() > 0 {
+        throw OAuthException(error, status, "the " + what + " refused: " + error + " (" + reason + ")")
+    }
+    throw OAuthException(error, status, "the " + what + " refused: " + error)
+}
+
+fn __json_answer_status(response : net.http.Response, what : string, status : int32) -> encoding.json.JsonValue {
+    var value : encoding.json.JsonValue = encoding.json.json_null()
+    try {
+        value = encoding.json.parse(response.text())
+    } catch (e : root.Exception) {
+        throw __unavailable("the " + what + " is not JSON")
+    }
+    if not value.is_object() {
+        throw __unavailable("the " + what + " is not a JSON object")
+    }
+    return value
+}
+
+// A token from a token endpoint's answer (RFC 6749 5.1).
+fn __token_of(answer : encoding.json.JsonValue, asked : array<string>, now : int64) -> Token {
+    var token : Token = Token()
+    token.access_token = __string_claim(answer, "access_token")
+    if token.access_token.len() == 0 {
+        throw __unavailable("the token endpoint gave no access token")
+    }
+    token.token_type = __string_claim(answer, "token_type")
+    if token.token_type.lower() != "bearer" {
+        throw __unavailable("the token endpoint gave a token that is not a bearer token")
+    }
+    token.refresh_token = __string_claim(answer, "refresh_token")
+    if answer.has("expires_in") and answer["expires_in"].is_int() {
+        token.expires_at = now + answer["expires_in"].as_int()
+    }
+    if answer.has("scope") {
+        token.scopes = __split_scopes(__string_claim(answer, "scope"))
+    } else {
+        token.scopes = asked
+    }
+    token.id_token = __string_claim(answer, "id_token")
+    return token
+}
+
+// Waits on the loopback listener for the browser's redirection to /callback,
+// answers it, and gives the code; other requests (a favicon) get a 404. The
+// redirection's `iss` must be the issuer, compared as it is (RFC 9207 §2.4),
+// before anything in it is used, an error included: another server's answer
+// is a mix-up attack.
+fn __wait_for_code(listener : net.TcpListener, state : string, issuer : string, sends_issuer : bool) -> string {
+    while true {
+        var stream : net.TcpStream = listener.accept()
+        stream.set_timeout(time.Duration.from_seconds(10))
+        var target : string = __request_target(stream)
+        if not target.starts_with("/callback") {
+            __answer(stream, 404, "Not found.")
+            continue
+        }
+        var query : net.url.Query = net.url.decode_query("")
+        var mark : int32 = target.find("?")
+        if mark >= 0 {
+            query = net.url.decode_query(target.substring(mark + 1, target.len()))
+        }
+        if not query.has_query_param("state") or query.query_param("state") != state {
+            __answer(stream, 400, "This sign-in was not started here.")
+            throw OAuthException("invalid_request", 400, "the redirection's state does not match")
+        }
+        if query.has_query_param("iss") {
+            if query.query_param("iss") != issuer {
+                __answer(stream, 400, "This answer comes from another server.")
+                throw OAuthException("invalid_request", 400, "the redirection comes from another issuer")
+            }
+        } else if sends_issuer {
+            __answer(stream, 400, "This answer does not name its server.")
+            throw OAuthException("invalid_request", 400, "the redirection does not name its issuer")
+        }
+        if query.has_query_param("error") {
+            __answer(stream, 200, "Sign-in refused. You can close this window.")
+            throw OAuthException(query.query_param("error"), 400, "the sign-in was refused: " + query.query_param("error"))
+        }
+        if not query.has_query_param("code") {
+            __answer(stream, 400, "No authorization code.")
+            throw OAuthException("invalid_request", 400, "the redirection has no code")
+        }
+        __answer(stream, 200, "Signed in. You can close this window.")
+        return query.query_param("code")
+    }
+    return ""
+}
+
+// The target of the HTTP request on `stream` (`/callback?code=…`), or "".
+fn __request_target(stream : net.TcpStream) -> string {
+    var head : array<uint8> = []
+    var done : bool = false
+    while not done and head.len() < 16_384 {
+        var chunk : array<uint8> = []
+        try {
+            chunk = stream.read(4096)
+        } catch (e : root.Exception) {
+            done = true
+        }
+        if chunk.len() == 0 {
+            done = true
+        }
+        head.extend(chunk)
+        var n : int32 = head.len()
+        if n >= 4 and head[n - 4] == 13 and head[n - 3] == 10 and head[n - 2] == 13 and head[n - 1] == 10 {
+            done = true
+        }
+    }
+    var text : string = ""
+    try {
+        text = head.from_utf8()
+    } catch (e : root.Exception) {
+        return ""
+    }
+    var line : string = text.split("\r\n")[0]
+    var parts : array<string> = line.split(" ")
+    if parts.len() < 2 or parts[0] != "GET" {
+        return ""
+    }
+    return parts[1]
+}
+
+fn __answer(stream : net.TcpStream, status : int32, message : string) {
+    var reason : string = "OK"
+    if status == 404 {
+        reason = "Not Found"
+    } else if status == 400 {
+        reason = "Bad Request"
+    }
+    var body : string = "<!doctype html><html><body><p>" + message + "</p></body></html>"
+    var head : string = "HTTP/1.1 " + status.to_string() + " " + reason + "\r\n" +
+        "Content-Type: text/html; charset=utf-8\r\nContent-Length: " + body.len().to_string() +
+        "\r\nConnection: close\r\n\r\n"
+    try {
+        _ = stream.write((head + body).bytes())
+    } catch (e : root.Exception) {
+    }
+    stream.close()
+}
+
+/#
+An access token that stays valid: `access_token()` renews it with its refresh
+token shortly before it expires, and tells the listeners of `on_refresh`, so
+that the application keeps the new one.
+@since 1.0
+#/
+export class TokenSource {
+    private var _client : Client
+    private var _token : Token
+    private var _listeners : array<fn(Token)>
+    private var _now : int64
+
+    /#
+    A source over a token obtained from `client`.
+    @param client  The client that obtained it.
+    @param token   The token.
+    #/
+    fn init(client : Client, token : Token) {
+        self._client = client
+        self._token = token
+        self._listeners = []
+        self._now = 0
+    }
+
+    /#
+    Calls `f` with each renewed token.
+    @param f  The listener.
+    #/
+    fn on_refresh(f : fn(Token)) var {
+        self._listeners.append(f)
+    }
+
+    /#
+    Takes the time from here instead of the clock, for tests.
+    @param unix_seconds  The time, in seconds since the Unix epoch; 0 uses the clock.
+    #/
+    fn set_time(unix_seconds : int64) var {
+        self._now = unix_seconds
+    }
+
+    /# The current token. @returns The token. #/
+    fn token() -> Token {
+        return self._token
+    }
+
+    /#
+    A valid access token, renewed first if it expires within a minute.
+    @returns  The access token.
+    @throws OAuthException  If it must be renewed and cannot be.
+    #/
+    fn access_token() var -> string {
+        var now : int64 = self._now
+        if now == 0 {
+            now = __clock()
+        }
+        if self._token.expires_within(now, 60) and self._token.refresh_token.len() > 0 {
+            self._token = self._client.refresh(self._token)
+            var i : int32 = 0
+            while i < self._listeners.len() {
+                self._listeners[i](self._token)
+                i = i + 1
+            }
+        }
+        return self._token.access_token
+    }
+
+    /#
+    Signs the user in again, in the browser, for more scopes: the answer to a
+    `403 insufficient_scope` (RFC 6750 §3.1). The token asked for holds the scopes
+    already granted and `scopes`, for the same service (`Token.resource`); the
+    listeners of `on_refresh` are told.
+    @param scopes  The scopes the resource asked for.
+    @returns       The new access token.
+    @throws OAuthException  As `Client.authorize_in_browser`.
+    @since 1.0
+    #/
+    fn step_up(scopes : array<string>) var -> string {
+        var wanted : array<string> = []
+        var i : int32 = 0
+        while i < self._token.scopes.len() {
+            if not wanted.contains(self._token.scopes[i]) {
+                wanted.append(self._token.scopes[i])
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < scopes.len() {
+            if not wanted.contains(scopes[i]) {
+                wanted.append(scopes[i])
+            }
+            i = i + 1
+        }
+        self._token = self._client.authorize_in_browser(wanted, self._token.resource)
+        i = 0
+        while i < self._listeners.len() {
+            self._listeners[i](self._token)
+            i = i + 1
+        }
+        return self._token.access_token
+    }
+}
+
+// The `application_type` of a registration (OpenID Connect registration §2):
+// `native` when every redirection stays on this machine, else `web`.
+fn __application_type(redirect_uris : array<string>) -> string {
+    var i : int32 = 0
+    while i < redirect_uris.len() {
+        var uri : string = redirect_uris[i]
+        if not (uri.starts_with("http://127.0.0.1") or uri.starts_with("http://localhost") or uri.starts_with("http://[::1]")) {
+            return "web"
+        }
+        i = i + 1
+    }
+    return "native"
+}
+
+/#
+The parameters of a `WWW-Authenticate: Bearer …` challenge (RFC 6750 §3), by
+lowercase name: `resource_metadata`, `scope`, `error`, `error_description`…
+@param header  The header's value.
+@returns       The parameters, unquoted; empty for another scheme.
+@since 1.0
+@example
+    var p : map<string, string> = net.oauth.parse_challenge("Bearer resource_metadata=\"https://api.example.com/.well-known/oauth-protected-resource\", scope=\"files:read\"")
+    // p["scope"] is "files:read"
+#/
+export fn parse_challenge(header : string) -> map<string, string> {
+    var params : map<string, string> = {}
+    var text : string = header.trim()
+    var space : int32 = text.find(" ")
+    var scheme : string = text
+    if space >= 0 {
+        scheme = text.substring(0, space)
+    }
+    if scheme.lower() != "bearer" or space < 0 {
+        return params
+    }
+    var n : int32 = text.len()
+    var i : int32 = space + 1
+    while i < n {
+        while i < n and (text.substring(i, i + 1) == " " or text.substring(i, i + 1) == ",") {
+            i = i + 1
+        }
+        var start : int32 = i
+        while i < n and text.substring(i, i + 1) != "=" and text.substring(i, i + 1) != "," {
+            i = i + 1
+        }
+        var name : string = text.substring(start, i).trim().lower()
+        if i >= n or text.substring(i, i + 1) != "=" {
+            continue
+        }
+        i = i + 1
+        while i < n and text.substring(i, i + 1) == " " {
+            i = i + 1
+        }
+        var value : string = ""
+        if i < n and text.substring(i, i + 1) == "\"" {
+            i = i + 1
+            while i < n and text.substring(i, i + 1) != "\"" {
+                if text.substring(i, i + 1) == "\\" and i + 1 < n {
+                    i = i + 1
+                }
+                value = value + text.substring(i, i + 1)
+                i = i + 1
+            }
+            i = i + 1
+        } else {
+            var first : int32 = i
+            while i < n and text.substring(i, i + 1) != "," {
+                i = i + 1
+            }
+            value = text.substring(first, i).trim()
+        }
+        if name.len() > 0 {
+            params[name] = value
+        }
+    }
+    return params
+}
+
+/#
+What a protected resource publishes about itself (RFC 9728): which
+authorization servers issue its tokens, and the scopes it understands. A
+client reads it after a `401` to find where to sign in.
+@since 1.0
+#/
+export class ResourceMetadata {
+    private var _doc : encoding.json.JsonValue
+
+    /# Builds empty metadata. Use `discover` or `from_json`. #/
+    fn init() {
+        self._doc = encoding.json.json_object()
+    }
+
+    /#
+    Reads the metadata of the resource at `resource_url`: from the
+    `resource_metadata` of the challenge when it has one, else at the well-known
+    path inserted before the URL's path, else at the host's root. Its `resource`
+    must be `resource_url` or a prefix of it on the same host, and it must name
+    at least one authorization server.
+    @param resource_url  The address that answered `401` (`https://api.example.com/mcp`).
+    @param challenge     That answer's `WWW-Authenticate`, or `""`.
+    @returns             The metadata.
+    @throws OAuthException  503 if no document can be read, is not HTTPS, or names
+                            another resource.
+    @since 1.0
+    #/
+    static fn discover(resource_url : string, challenge : string) -> ResourceMetadata {
+        var asked : map<string, string> = parse_challenge(challenge)
+        var tries : array<string> = []
+        if asked.contains("resource_metadata") and asked["resource_metadata"].len() > 0 {
+            tries.append(asked["resource_metadata"])
+        } else {
+            tries.append(metadata_url(resource_url))
+            var root : string = __origin_of(resource_url) + "/.well-known/oauth-protected-resource"
+            if not tries.contains(root) {
+                tries.append(root)
+            }
+        }
+        var i : int32 = 0
+        while i < tries.len() {
+            try {
+                var doc : encoding.json.JsonValue = __get_json(tries[i], "resource metadata")
+                var meta : ResourceMetadata = ResourceMetadata.from_json(doc)
+                if not __resource_covers(meta.resource(), resource_url) {
+                    throw __unavailable("the resource metadata names another resource")
+                }
+                if meta.authorization_servers().len() == 0 {
+                    throw __unavailable("the resource metadata names no authorization server")
+                }
+                return meta
+            } catch (e : OAuthException) {
+                if i == tries.len() - 1 or e.message.starts_with("the resource metadata names") {
+                    throw e
+                }
+            }
+            i = i + 1
+        }
+        throw __unavailable("no resource metadata")
+    }
+
+    /#
+    Metadata given as a JSON object.
+    @param doc  The object.
+    @returns    The metadata.
+    @since 1.0
+    #/
+    static fn from_json(doc : encoding.json.JsonValue) -> ResourceMetadata {
+        var meta : ResourceMetadata = ResourceMetadata()
+        meta._doc = doc
+        return meta
+    }
+
+    /# The resource's identifier (`resource`): the `resource` to ask tokens for (RFC 8707). @returns The URL. #/
+    fn resource() -> string {
+        return __string_claim(self._doc, "resource")
+    }
+
+    /# The issuers of its tokens (`authorization_servers`). @returns Their identifiers. #/
+    fn authorization_servers() -> array<string> {
+        return __strings_of(self._doc, "authorization_servers")
+    }
+
+    /# The scopes it understands (`scopes_supported`), possibly none. @returns The scopes. #/
+    fn scopes_supported() -> array<string> {
+        return __strings_of(self._doc, "scopes_supported")
+    }
+
+    /# The whole document. @returns The JSON object. #/
+    fn document() -> encoding.json.JsonValue {
+        return self._doc
+    }
+}
+
+// The strings of a JSON array member, or none.
+fn __strings_of(doc : encoding.json.JsonValue, name : string) -> array<string> {
+    var out : array<string> = []
+    if not doc.is_object() or not doc.has(name) or not doc[name].is_array() {
+        return out
+    }
+    var items : encoding.json.JsonValue = doc[name]
+    var i : int32 = 0
+    while i < items.len() {
+        if items[i].is_string() {
+            out.append(items[i].as_string())
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// `https://host:port` of a URL, its scheme and host lowercase; "" if it is not one.
+fn __origin_of(url : string) -> string {
+    var base : string = url
+    while base.ends_with("/") {
+        base = base.substring(0, base.len() - 1)
+    }
+    var path : string = ""
+    try {
+        path = net.url.parse(base).path()
+    } catch (e : root.Exception) {
+        return ""
+    }
+    var cut : int32 = base.find("?")
+    if cut >= 0 {
+        base = base.substring(0, cut)
+    }
+    return base.substring(0, base.len() - path.len()).lower()
+}
+
+// Whether a resource identifier covers a URL: the same origin, and the URL's
+// path is the identifier's or below it.
+fn __resource_covers(resource : string, url : string) -> bool {
+    var origin : string = __origin_of(resource)
+    if origin.len() == 0 or origin != __origin_of(url) {
+        return false
+    }
+    var rpath : string = net.url.parse(resource).path()
+    var upath : string = net.url.parse(url).path()
+    while rpath.ends_with("/") {
+        rpath = rpath.substring(0, rpath.len() - 1)
+    }
+    return rpath.len() == 0 or upath == rpath or upath.starts_with(rpath + "/")
+}

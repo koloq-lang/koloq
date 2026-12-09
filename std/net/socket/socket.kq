@@ -1,0 +1,854 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Low-level sockets (close to the BSD sockets API): families, types, and the
+`Socket` descriptor. Low-level layer under the `net` module (high-level,
+ergonomic TCP/UDP). Explicit import: `import net.socket`.
+
+Design choices, and the reason for each (the guide chapter
+doc/lang/guide/81-net.socket.md shows the module in use):
+- The `#native(...)` are FREE FUNCTIONS at module level (a convention already
+  followed by `hash`/`fs`/`io.file` in this codebase), not `#native` methods
+  directly on `class Socket` as the spec shows — no native anywhere else in the
+  current stdlib annotates a class method. `Socket.create`/`accept` remain PURE
+  Koloq methods that call the free native and then build the instance via the
+  ordinary constructor (`Socket(fd)`), in the style of `io.file.open`.
+- `bind`/`connect` decompose `net.addr.SocketAddr` into primitives (IP text, V4/V6,
+  port) before calling the native — a native does not receive a struct directly.
+- `RawSocket` has no `as_native_ptr()`: its handle is not an OS descriptor, so a
+  native pointer to it would mean nothing to C code; `RawSocket.value()` gives the
+  handle as an integer.
+- Text (`send_string`/`recv_string`, the stream reader and writer) is UTF-8: sent with
+  `text`'s `encode_utf8`; received and decoded, a read that ends inside a character
+  reading the 1 to 3 bytes that complete it (so a text read may hold up to 3 bytes more
+  than asked). Bytes that are not UTF-8 are decoded one character per byte (Latin-1),
+  as `process` decodes a child's output.
+- The `SOL_SOCKET`/`SO_*` constants are NOT provided by this module (the spec says
+  they are "provided by the runtime" without defining them): `set_option` remains
+  usable with numeric values supplied by the caller.
+- A non-blocking socket (`set_blocking(false)`) never waits and never takes a worker
+  thread: a call that would have waited answers at once (`[]`, `0`) and `would_block()`
+  says so; that is no failure. The mode is read at each call, so a socket may switch.
+  `recv_string` and the stream adapters assume the wait (a character cut by a read is
+  completed at once, a stream's empty read is its end) and refuse a non-blocking socket.
+- `Socket.send_to`/`recv_from` (`sendto(2)`/`recvfrom(2)`) exist for
+  `net.UdpSocket` (guide chapter doc/lang/guide/78-net.md), which needs to send
+  to a different address on every call and to know the sender of each received
+  datagram — impossible with `send`/`recv` alone (bound to a peer `connect()`ed
+  once and for all). Hence also the new `Socket.family` field (retained from
+  `create()`, propagated by `accept()`), needed to reconstruct the source address's
+  `IpVersion` in `recv_from` (the native only returns the IP as text).
+@since 1.0
+#/
+module net.socket
+
+import time
+import root
+import net.addr
+import io
+import io.stream
+import stdext
+import text
+
+#require(library="base.kqs")
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported), implemented by the VM in
+// vm/src/native/net_natives.c. Natives never throw: they return a
+// sentinel (-1 / false / empty array) on failure; the Koloq wrappers below
+// turn that into SocketException, exactly like fs.remove/io.file.open.
+// ---------------------------------------------------------------------------
+
+#native(function="net_socket_create", id=0x0E10)
+fn __net_socket_create(family : int32, sock_type : int32) -> int64
+
+#native(function="net_socket_bind", id=0x0E11)
+fn __net_socket_bind(fd : int64, ip_text : string, ip_v4 : bool, port : uint16) -> bool
+
+#native(function="net_socket_listen", id=0x0E12)
+fn __net_socket_listen(fd : int64, backlog : int32) -> bool
+
+#native(function="net_socket_accept", id=0x0E13)
+fn __net_socket_accept(fd : int64) -> int64
+
+#native(function="net_socket_connect", id=0x0E14)
+fn __net_socket_connect(fd : int64, ip_text : string, ip_v4 : bool, port : uint16) -> bool
+
+#native(function="net_socket_send", id=0x0E15)
+fn __net_socket_send(fd : int64, data : array<uint8>) -> int32
+
+#native(function="net_socket_recv", id=0x0E16)
+fn __net_socket_recv(fd : int64, max : int32) -> array<uint8>
+
+#native(function="net_socket_recv_failed", id=0x0E1B)
+fn __net_socket_recv_failed(fd : int64) -> bool
+
+// Bit 1: the last receive, send or accept would have waited; bit 8: the socket is non-blocking.
+#native(function="net_socket_io_state", id=0x0E28)
+fn __net_socket_io_state(fd : int64) -> int32
+
+#native(function="net_socket_setopt", id=0x0E17)
+fn __net_socket_setopt(fd : int64, level : int32, option : int32, value : int32) -> bool
+
+#native(function="net_socket_close", id=0x0E18)
+fn __net_socket_close(fd : int64) -> bool
+
+// An object that holds a socket handle owns the socket: the collector closes it at the last owner
+// that dies without `close()` (finaliser kind 3, KQVM_GC_FINAL_NET_SOCKET).
+#native(function="root_native_own", id=0x0527)
+fn __own_socket(owner : Socket, kind : int32, handle : int64)
+#native(function="root_native_own", id=0x0527)
+fn __own_socket_reader(owner : __SocketReader, kind : int32, handle : int64)
+#native(function="root_native_own", id=0x0527)
+fn __own_socket_writer(owner : __SocketWriter, kind : int32, handle : int64)
+const __NATIVE_SOCKET : int32 = 3
+
+#native(function="net_socket_set_blocking", id=0x0E19)
+fn __net_socket_set_blocking(fd : int64, blocking : bool) -> bool
+
+#native(function="net_socket_set_timeout", id=0x0E1A)
+fn __net_socket_set_timeout(fd : int64, millis : int64) -> bool
+
+#native(function="net_socket_sendto", id=0x0E1C)
+fn __net_socket_sendto(fd : int64, data : array<uint8>, ip_text : string, ip_v4 : bool, port : uint16) -> int32
+
+#native(function="net_socket_recvfrom", id=0x0E1D)
+fn __net_socket_recvfrom(fd : int64, max : int32) -> array<uint8>
+
+#native(function="net_socket_recvfrom_ip", id=0x0E1E)
+fn __net_socket_recvfrom_ip(fd : int64) -> string
+
+#native(function="net_socket_recvfrom_port", id=0x0E1F)
+fn __net_socket_recvfrom_port(fd : int64) -> uint16
+
+#native(function="net_socket_local_port", id=0x0E20)
+fn __net_socket_local_port(fd : int64) -> uint16
+
+#native(function="net_socket_peer_identity", id=0x0E21)
+fn __net_socket_peer_identity(fd : int64) -> string
+
+#native(function="net_socket_set_inheritable", id=0x0E22)
+fn __net_socket_set_inheritable(fd : int64, on : bool) -> bool
+
+#native(function="net_socket_handle_text", id=0x0E23)
+fn __net_socket_handle_text(fd : int64) -> string
+
+#native(function="net_socket_from_text", id=0x0E24)
+fn __net_socket_from_text(text : string) -> int64
+
+#native(function="net_socket_send_socket", id=0x0E25)
+fn __net_socket_send_socket(over : int64, sock : int64) -> bool
+
+#native(function="net_socket_recv_socket", id=0x0E26)
+fn __net_socket_recv_socket(over : int64) -> int64
+
+#native(function="net_socket_family", id=0x0E27)
+fn __net_socket_family(fd : int64) -> int32
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/#
+Address family of a socket (equivalent of the `AF_*` constants).
+@since 1.0
+#/
+export enum AddressFamily {
+    /# IPv4 (`AF_INET`). #/
+    INET,
+    /# IPv6 (`AF_INET6`). #/
+    INET6,
+    /# A local socket, addressed by a path (`AF_UNIX`): `bind_path`, `connect_path`. On
+    Windows a stream only (Windows 10 1803 and after); a path of at most 103 bytes. #/
+    LOCAL
+}
+
+/#
+Type (transport semantics) of a socket.
+@since 1.0
+#/
+export enum SocketType {
+    /# Reliable, connection-oriented stream (`SOCK_STREAM`, typically TCP). #/
+    STREAM,
+    /# Unreliable, connectionless datagrams (`SOCK_DGRAM`, typically UDP). #/
+    DGRAM
+}
+
+/#
+Low-level network error: connection failure, port unavailable, closed socket…
+@since 1.0
+#/
+export class SocketException extends root.Exception {
+    /# Builds the socket exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// The family of a socket this process got (inherited, received): AddressFamily's ordinal.
+fn __family_of(fd : int64) -> enum AddressFamily {
+    var f : int32 = __net_socket_family(fd)
+    if f == 1 {
+        return enum AddressFamily.INET6
+    }
+    if f == 2 {
+        return enum AddressFamily.LOCAL
+    }
+    return enum AddressFamily.INET
+}
+
+// The exception of a failed operation, its message saying what failed and why it may have.
+fn __failed(message : string) -> SocketException {
+    var e : SocketException = SocketException()
+    e.message = message
+    return e
+}
+
+// Why the last native that called the system failed, "" when it gave no cause.
+#native(function="os_error", id=0x0908)
+fn __socket_os_error() -> string
+
+// The exception of a failed system call: what failed, then the system's cause when the
+// native gave one, else what it may have been ("the connection failed: connection refused
+// (ECONNREFUSED)").
+fn __failed_os(what : string, guess : string) -> SocketException {
+    var cause : string = __socket_os_error()
+    if cause != "" {
+        return __failed(what + ": " + cause)
+    }
+    if guess == "" {
+        return __failed(what)
+    }
+    return __failed(what + ": " + guess)
+}
+
+/#
+**Portable** socket descriptor handle (POSIX `fd` or Windows `SOCKET`). Exclusive, as the
+socket it names: never copied, given by `mov` -- to `net.link.adopt_local`, which takes the
+socket.
+@since 1.0
+#/
+export exclusive class RawSocket {
+    private var raw : int64
+
+    fn init(raw : int64) {
+        self.raw = raw
+    }
+
+    /# Descriptor value as an integer, for interop. @returns The handle value. #/
+    fn value() -> int64 {
+        return self.raw
+    }
+}
+
+/#
+Who is at the other end of a connected local socket, as the system says it.
+@since 1.0
+#/
+export struct PeerIdentity {
+    /# The peer's user: a number on POSIX, a SID on Windows -- to compare, never to read. #/
+    user_id : string,
+    /# The peer's process; -1 on a system that does not say it. #/
+    process_id : int64
+}
+
+// The longest path a local socket takes on every system (macOS's sun_path holds 104 bytes).
+const __LOCAL_PATH_MAX : int32 = 103
+
+/#
+Low-level socket descriptor (close to the BSD sockets API).
+Wraps a file descriptor; must be closed via `close()`.
+@since 1.0
+#/
+export exclusive class Socket implements root.Closeable {
+    // OPAQUE handle (an index into the natives' socket table, not the OS fd),
+    // built only by `create()`/`accept()`, never directly by the caller.
+    private var fd : int64
+    // Retained to reconstruct the source address's `IpVersion` in
+    // `recv_from` (the native only returns the IP as text, never the family).
+    private var family : enum AddressFamily
+
+    fn init(fd : int64, family : enum AddressFamily) {
+        self.fd = fd
+        self.family = family
+        __own_socket(self, __NATIVE_SOCKET, fd)
+    }
+
+    /#
+    Creates a socket of a given family and type (`socket(2)`).
+    @param family  Address family (IPv4/IPv6/UNIX).
+    @param sock_type    Transport type (stream or datagram).
+    @returns       The created socket (not yet bound or connected).
+    @throws SocketException  If creation fails.
+    #/
+    static fn create(family : enum AddressFamily, sock_type : enum SocketType) -> Socket {
+        var fd : int64 = __net_socket_create(cast<int32>(family), cast<int32>(sock_type))
+        if fd < 0 {
+            throw __failed_os("the socket cannot be created", "")
+        }
+        return Socket(fd, family)
+    }
+
+    /#
+    Binds the socket to a local address (`bind(2)`).
+    @param addr  The local address (host + port) to reserve.
+    @throws SocketException  If the address is unavailable or already in use.
+    #/
+    fn bind(addr : struct net.addr.SocketAddr) {
+        var is_v4 : bool = addr.ip.version == enum net.addr.IpVersion.V4
+        var ok : bool = __net_socket_bind(self.fd, addr.ip.text, is_v4, addr.port)
+        if not ok {
+            throw __failed_os("the socket cannot be bound to that address", "it is in use, or not available")
+        }
+    }
+
+    /#
+    The local port the socket is bound to (`getsockname(2)`): after a bind to port 0,
+    the one the system picked.
+    @returns  The port.
+    @throws SocketException  If the socket is not bound.
+    #/
+    fn local_port() -> uint16 {
+        var port : uint16 = __net_socket_local_port(self.fd)
+        if port == 0 {
+            throw __failed_os("the socket has no local port", "it is closed, or not bound")
+        }
+        return port
+    }
+
+    /#
+    Puts the socket into listening mode for incoming connections (`listen(2)`).
+    @param backlog  Maximum size of the queue of pending connections.
+    @throws SocketException  If listening fails.
+    #/
+    fn listen(backlog : int32) {
+        var ok : bool = __net_socket_listen(self.fd, backlog)
+        if not ok {
+            throw __failed_os("the socket cannot listen", "it is closed, or not bound")
+        }
+    }
+
+    /#
+    Helper: `bind(addr)` then `listen(backlog)` in a single call.
+    @param addr     The local listening address.
+    @param backlog  Queue size.
+    @throws SocketException  If binding or listening fails.
+    #/
+    fn listen_on(addr : struct net.addr.SocketAddr, backlog : int32) {
+        self.bind(addr)
+        self.listen(backlog)
+    }
+
+    /#
+    Accepts an incoming connection (`accept(2)`). Blocking by default; on a non-blocking
+    listener, a connection already waiting or none (`would_block()` then true). The
+    connection is blocking, whatever the listener.
+    @returns  A new `Socket` connected to the peer.
+    @throws SocketException  If accepting fails, or no connection waits on a non-blocking
+                             listener.
+    #/
+    fn accept() -> Socket {
+        var new_fd : int64 = __net_socket_accept(self.fd)
+        if new_fd < 0 {
+            if self.would_block() {
+                throw __failed("accept: no connection is waiting")
+            }
+            throw __failed_os("accept failed", "the socket is closed, or not listening")
+        }
+        return Socket(new_fd, self.family)
+    }
+
+    /#
+    Establishes a connection to a remote address (`connect(2)`).
+    @param addr  The remote address (host + port).
+    @throws SocketException  If the connection fails (refused, timed out, unreachable).
+    #/
+    fn connect(addr : struct net.addr.SocketAddr) {
+        var is_v4 : bool = addr.ip.version == enum net.addr.IpVersion.V4
+        var ok : bool = __net_socket_connect(self.fd, addr.ip.text, is_v4, addr.port)
+        if not ok {
+            throw __failed_os("the connection failed", "refused, timed out or unreachable")
+        }
+    }
+
+    /#
+    Sends bytes over the socket (`send(2)`).
+    @param data  The bytes to send.
+    @returns     The number of bytes actually sent (may be < `data.len()`); on a non-blocking
+                 socket, 0 when it would have waited (`would_block()`).
+    @throws SocketException  If sending fails or the socket is closed.
+    #/
+    fn send(data : array<uint8>) -> int32 {
+        var n : int32 = __net_socket_send(self.fd, data)
+        if n < 0 {
+            throw __failed_os("send failed", "the socket is closed, or the connection was lost")
+        }
+        return n
+    }
+
+    /#
+    Receives bytes from the socket (`recv(2)`). Blocking by default; on a non-blocking socket,
+    what is there, nothing (`[]`) with `would_block()` true when nothing is.
+    @param max  Maximum number of bytes to read.
+    @returns    The bytes read (empty array at end of stream / connection closed by peer, or
+                when a non-blocking read would have waited).
+    @throws SocketException  If receiving fails.
+    #/
+    fn recv(max : int32) -> array<uint8> {
+        var data : array<uint8> = __net_socket_recv(self.fd, max)
+        if __net_socket_recv_failed(self.fd) {
+            throw __failed_os("receive failed", "the socket is closed, or the connection was lost")
+        }
+        return data
+    }
+
+    /#
+    Sends a datagram to an explicit address, without a prior connection
+    (`sendto(2)`) — for a `SocketType.DGRAM` socket.
+    @param data  The bytes to send.
+    @param addr  The destination address.
+    @returns     The number of bytes actually sent.
+    @throws SocketException  If sending fails.
+    #/
+    fn send_to(data : array<uint8>, addr : struct net.addr.SocketAddr) -> int32 {
+        var is_v4 : bool = addr.ip.version == enum net.addr.IpVersion.V4
+        var n : int32 = __net_socket_sendto(self.fd, data, addr.ip.text, is_v4, addr.port)
+        if n < 0 {
+            throw __failed_os("send_to failed", "the socket is closed, or the address is unreachable")
+        }
+        return n
+    }
+
+    /#
+    Receives the next datagram, with the sender's address (`recvfrom(2)`)
+    — for a `SocketType.DGRAM` socket. Blocking by default.
+    @param max  Maximum number of bytes to read.
+    @returns    The received datagram (data + source address).
+    @throws SocketException  If receiving fails.
+    #/
+    fn recv_from(max : int32) -> struct net.addr.Datagram {
+        var data : array<uint8> = __net_socket_recvfrom(self.fd, max)
+        if __net_socket_recv_failed(self.fd) {
+            throw __failed_os("recv_from failed", "the socket is closed")
+        }
+        var source_ip : string = __net_socket_recvfrom_ip(self.fd)
+        var source_port : uint16 = __net_socket_recvfrom_port(self.fd)
+        var version : enum net.addr.IpVersion = enum net.addr.IpVersion.V4
+        if self.family == enum AddressFamily.INET6 {
+            version = enum net.addr.IpVersion.V6
+        }
+        return {
+            data: data,
+            source: { ip: { text: source_ip, version: version }, port: source_port }
+        }
+    }
+
+    /#
+    Sends a string, encoded as UTF-8. Ergonomic overload of `send`.
+    @param data  The string to send.
+    @returns     The number of bytes sent.
+    @throws SocketException  If sending fails.
+    #/
+    fn send_string(data : string) -> int32 {
+        return __socket_send_string(self.fd, data)
+    }
+
+    /#
+    Receives at most `max` bytes and decodes them as UTF-8 (a character cut at the end
+    is completed: up to 3 bytes more; see the notes at the top of the file).
+    @param max  Maximum number of bytes to read.
+    @returns    The received string.
+    @throws SocketException  If receiving fails, or the socket is non-blocking (use `recv` and
+                             decode the bytes yourself).
+    #/
+    fn recv_string(max : int32) -> string {
+        return __socket_recv_string(self.fd, max)
+    }
+
+    /#
+    Sets a socket option (`setsockopt(2)`, close to the system).
+    @param level   Protocol level (e.g. `SOL_SOCKET`).
+    @param option  Option identifier (e.g. `SO_REUSEADDR`).
+    @param value   Integer value of the option.
+    @throws SocketException  If the option is invalid or rejected.
+    #/
+    fn set_option(level : int32, option : int32, value : int32) {
+        var ok : bool = __net_socket_setopt(self.fd, level, option, value)
+        if not ok {
+            throw __failed_os("the socket option was refused", "the socket is closed, or the option is invalid")
+        }
+    }
+
+    /#
+    Enables/disables **non-blocking** mode (`O_NONBLOCK`). By default, the socket
+    is blocking. A non-blocking socket's `accept`, `send`, `recv`, `send_to` and `recv_from`
+    never wait: one that would have waited answers at once, `would_block()` true. A TLS
+    session over the socket follows its mode (`net.tls`).
+    @param blocking  `true` = blocking (default), `false` = non-blocking.
+    @throws SocketException  If setting it fails.
+    #/
+    fn set_blocking(blocking : bool) {
+        var ok : bool = __net_socket_set_blocking(self.fd, blocking)
+        if not ok {
+            throw __failed_os("the blocking mode cannot be set", "the socket is closed")
+        }
+    }
+
+    /#
+    Whether the last `accept`, `send`, `recv`, `send_to` or `recv_from` stopped because it
+    would have waited -- on a non-blocking socket only; never a failure.
+    @returns  `true` when it would have waited.
+    #/
+    fn would_block() -> bool {
+        return (__net_socket_io_state(self.fd) & 1) != 0
+    }
+
+    /#
+    Sets the timeout for blocking operations (receive/send).
+    @param d  The maximum duration (≤ 0 = infinite).
+    @throws SocketException  If setting it fails.
+    #/
+    fn set_timeout(d : time.Duration) {
+        var ok : bool = __net_socket_set_timeout(self.fd, d.as_millis())
+        if not ok {
+            throw __failed_os("the time limit cannot be set", "the socket is closed")
+        }
+    }
+
+    /#
+    Binds a local socket to a path (`bind(2)` with `AF_UNIX`). The path must not exist yet: a
+    file left by an earlier server is removed first by the caller.
+    @param path  The socket's path, at most 103 bytes.
+    @throws SocketException  If the socket is not `LOCAL`, the path is too long, or the system
+                             refuses it (the path exists, a directory is missing).
+    #/
+    fn bind_path(path : string) {
+        self.__check_local("bind_path", path)
+        if not __net_socket_bind(self.fd, path, false, 0) {
+            throw __failed_os("the socket cannot be bound to " + path, "the path is in use, or its directory is missing")
+        }
+    }
+
+    /#
+    Connects a local socket to the server listening at a path (`connect(2)` with `AF_UNIX`).
+    @param path  The server's path, at most 103 bytes.
+    @throws SocketException  If the socket is not `LOCAL`, the path is too long, or no server
+                             listens there.
+    #/
+    fn connect_path(path : string) {
+        self.__check_local("connect_path", path)
+        if not __net_socket_connect(self.fd, path, false, 0) {
+            throw __failed_os("the connection to " + path + " failed", "no server listens there")
+        }
+    }
+
+    // A local socket and a path that fits, or the typed refusal.
+    private fn __check_local(what : string, path : string) {
+        if self.family != enum AddressFamily.LOCAL {
+            throw __failed(what + ": the socket is not LOCAL")
+        }
+        if path.len() == 0 or path.encode_utf8().len() > __LOCAL_PATH_MAX {
+            throw __failed(what + ": a local socket's path has 1 to {__LOCAL_PATH_MAX} bytes: " + path)
+        }
+    }
+
+    /#
+    Who is at the other end of this connected local socket, as the system says it: the user
+    and the process. It replaces a certificate between two programs of one machine.
+    @returns  The peer's identity.
+    @throws SocketException  If the socket is not a connected `LOCAL` one (a TCP peer has no
+                             such identity), or, on macOS, once the peer has closed
+                             its end: read it when the connection is accepted.
+    #/
+    fn peer_identity() -> struct PeerIdentity {
+        if self.family != enum AddressFamily.LOCAL {
+            throw __failed("peer_identity: only a LOCAL socket has a peer identity")
+        }
+        var text : string = __net_socket_peer_identity(self.fd)
+        var bar : int32 = text.find("|")
+        if text.len() == 0 or bar < 0 {
+            throw __failed_os("the peer's identity cannot be read", "the socket is closed, or not connected")
+        }
+        var user : string = text.substring(0, bar)
+        var pid : int64 = cast<int64>(text.substring(bar + 1, text.len()))
+        return { user_id: user, process_id: pid }
+    }
+
+    /#
+    Whether the processes this program starts from now on get this socket (`false` by
+    default). The socket stays open here; give the child `handle_for_child()`.
+    @param on  `true` to pass it on, `false` to keep it private again.
+    @throws SocketException  If the socket is closed.
+    #/
+    fn inheritable(on : bool) {
+        if not __net_socket_set_inheritable(self.fd, on) {
+            throw __failed_os("the socket cannot be made inheritable", "the socket is closed")
+        }
+    }
+
+    /#
+    What a child started after `inheritable(true)` is given -- an argument or a variable of its
+    environment -- to take the socket with `Socket.from_inherited`.
+    @returns  The socket's handle as text.
+    @throws SocketException  If the socket is closed.
+    #/
+    fn handle_for_child() -> string {
+        var text : string = __net_socket_handle_text(self.fd)
+        if text.len() == 0 {
+            throw __failed("handle_for_child: the socket is closed")
+        }
+        return text
+    }
+
+    /#
+    The socket a parent gave this process (`handle_for_child`), now this program's.
+    @param handle  The text the parent gave.
+    @returns  The socket, of the family it has.
+    @throws SocketException  If the text names no socket of this process.
+    #/
+    static fn from_inherited(handle : string) -> Socket {
+        var fd : int64 = __net_socket_from_text(handle)
+        if fd < 0 {
+            throw __failed_os("no inherited socket " + handle, "the parent did not make it inheritable")
+        }
+        return Socket(fd, __family_of(fd))
+    }
+
+    /#
+    Passes `sock` to the process at the other end of this connected local socket; it stays
+    open here (close it when it is the other process's now).
+    @param sock  The socket to pass (a listening one, a connection).
+    @throws SocketException  If this socket is not a connected `LOCAL` one, or the system refuses.
+    #/
+    fn send_socket(sock : Socket) {
+        if self.family != enum AddressFamily.LOCAL {
+            throw __failed("send_socket: a socket passes over a LOCAL socket only")
+        }
+        if not __net_socket_send_socket(self.fd, sock.fd) {
+            throw __failed_os("the socket cannot be passed", "the connection was lost")
+        }
+    }
+
+    /#
+    Receives a socket the process at the other end of this connected local socket passes
+    (`send_socket`); blocks until one comes.
+    @returns  The socket, of the family it has.
+    @throws SocketException  If this socket is not a connected `LOCAL` one, or the peer closed.
+    #/
+    fn recv_socket() -> Socket {
+        if self.family != enum AddressFamily.LOCAL {
+            throw __failed("recv_socket: a socket passes over a LOCAL socket only")
+        }
+        var fd : int64 = __net_socket_recv_socket(self.fd)
+        if fd < 0 {
+            throw __failed_os("no socket was received", "the connection was lost")
+        }
+        return Socket(fd, __family_of(fd))
+    }
+
+    /#
+    Closes the socket and releases the descriptor (`close(2)`). Idempotent.
+    @throws SocketException  If closing fails.
+    #/
+    fn close() {
+        var ok : bool = __net_socket_close(self.fd)
+        if not ok {
+            throw __failed("close failed: the socket is already closed")
+        }
+    }
+
+    /#
+    Portable raw descriptor of the socket (interop / multiplexing).
+    @returns  The `RawSocket` handle.
+    #/
+    fn raw() -> RawSocket {
+        return RawSocket(self.fd)
+    }
+
+    /#
+    Adapts the socket into an `io.stream.Reader` (for `io.stream.copy` etc.). Its reads
+    refuse a non-blocking socket: a stream's empty read is its end.
+    @returns  A stream reader backed by this socket.
+    #/
+    fn reader() -> io.stream.Reader {
+        return __SocketReader(self.fd)
+    }
+
+    /#
+    Adapts the socket into an `io.stream.Writer` (for `io.stream.copy` etc.). Its writes
+    refuse a non-blocking socket.
+    @returns  A stream writer backed by this socket.
+    #/
+    fn writer() -> io.stream.Writer {
+        return __SocketWriter(self.fd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// io.stream adapters. Hold the raw fd (not a `Socket`) to avoid a class-type
+// cycle between `Socket` and its own adapter classes.
+// ---------------------------------------------------------------------------
+
+exclusive class __SocketReader extends io.stream.ReaderBase {
+    private var fd : int64
+
+    fn init(fd : int64) {
+        super.init()
+        self.fd = fd
+        __own_socket_reader(self, __NATIVE_SOCKET, fd)
+    }
+
+    override fn read(max : int32) -> string {
+        return __socket_recv_string(self.fd, max)
+    }
+
+    override fn read_raw(max : int32) -> array<uint8> {
+        __socket_refuse_nonblocking(self.fd, "a stream reader", "use recv")
+        var data : array<uint8> = __net_socket_recv(self.fd, max)
+        if __net_socket_recv_failed(self.fd) {
+            throw __failed_os("receive failed", "the socket is closed, or the connection was lost")
+        }
+        return data
+    }
+
+    override fn close() {
+        var ok : bool = __net_socket_close(self.fd)
+        if not ok {
+            throw __failed("close failed: the socket is already closed")
+        }
+    }
+}
+
+exclusive class __SocketWriter extends io.stream.WriterBase {
+    private var fd : int64
+
+    fn init(fd : int64) {
+        super.init()
+        self.fd = fd
+        __own_socket_writer(self, __NATIVE_SOCKET, fd)
+    }
+
+    override fn write(data : string) -> int32 {
+        __socket_refuse_nonblocking(self.fd, "a stream writer", "use send")
+        return __socket_send_string(self.fd, data)
+    }
+
+    override fn write_raw(data : array<uint8>) -> int32 {
+        __socket_refuse_nonblocking(self.fd, "a stream writer", "use send")
+        var n : int32 = __net_socket_send(self.fd, data)
+        if n < 0 {
+            throw __failed_os("send failed", "the socket is closed, or the connection was lost")
+        }
+        return n
+    }
+
+    override fn close() {
+        var ok : bool = __net_socket_close(self.fd)
+        if not ok {
+            throw __failed("close failed: the socket is already closed")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared fd-based helpers for send_string/recv_string.
+// ---------------------------------------------------------------------------
+
+fn __socket_send_string(fd : int64, data : string) -> int32 {
+    var b : array<uint8> = data.encode_utf8()
+    var n : int32 = __net_socket_send(fd, b)
+    if n < 0 {
+        throw __failed_os("send failed", "the socket is closed, or the connection was lost")
+    }
+    return n
+}
+
+// At most `max` bytes, decoded as UTF-8. A read that ends inside a sequence reads
+// the 1 to 3 bytes that complete it at once (the sender wrote the character whole),
+// so no state is carried between two reads: the text returned may hold up to 3
+// bytes more than `max`.
+fn __socket_recv_string(fd : int64, max : int32) -> string {
+    __socket_refuse_nonblocking(fd, "a text read", "use recv and decode the bytes yourself")
+    var data : array<uint8> = __net_socket_recv(fd, max)
+    if __net_socket_recv_failed(fd) {
+        throw __failed_os("receive failed", "the socket is closed, or the connection was lost")
+    }
+    var cut : int32 = __socket_utf8_prefix(data)
+    while cut < data.len() and data[0:cut].is_valid_utf8() {
+        var need : int32 = __socket_utf8_length(cast<int32>(data[cut])) - (data.len() - cut)
+        var more : array<uint8> = __net_socket_recv(fd, need)
+        if __net_socket_recv_failed(fd) {
+            throw __failed_os("receive failed", "the socket is closed, or the connection was lost")
+        }
+        if more.len() == 0 {
+            break
+        }
+        data.extend(more)
+        cut = __socket_utf8_prefix(data)
+    }
+    return __socket_text(data, cut)
+}
+
+// A call that assumes the wait, refused on a non-blocking socket, saying what to use instead.
+fn __socket_refuse_nonblocking(fd : int64, what : string, instead : string) {
+    if (__net_socket_io_state(fd) & 8) != 0 {
+        throw __failed(what + " waits for its bytes: the socket is non-blocking (" + instead + ")")
+    }
+}
+
+// The length of the longest prefix of `data` that does not end inside a UTF-8
+// sequence: a lead byte in the last three bytes whose sequence is not complete
+// marks the cut, so a character split across two reads is decoded whole.
+fn __socket_utf8_prefix(data : array<uint8>) -> int32 {
+    var n : int32 = data.len()
+    var back : int32 = 1
+    while back <= 3 and back <= n {
+        var b : int32 = cast<int32>(data[n - back])
+        if b < 0x80 {
+            return n
+        }
+        if b >= 0xC0 {
+            if back < __socket_utf8_length(b) {
+                return n - back
+            }
+            return n
+        }
+        back = back + 1
+    }
+    return n
+}
+
+// The length of the sequence a UTF-8 lead byte starts.
+fn __socket_utf8_length(lead : int32) -> int32 {
+    if lead >= 0xF0 {
+        return 4
+    }
+    if lead >= 0xE0 {
+        return 3
+    }
+    return 2
+}
+
+// Received bytes as text: UTF-8, its first `cut` bytes when a sequence is left
+// cut at the end (the end of the stream came first), and one character per byte
+// (Latin-1) for what is not UTF-8, as `process` decodes a child's output.
+fn __socket_text(data : array<uint8>, cut : int32) -> string {
+    var head : array<uint8> = data[0:cut]
+    if not head.is_valid_utf8() {
+        return __socket_latin1(data, 0)
+    }
+    if cut == data.len() {
+        return head.from_utf8()
+    }
+    return head.from_utf8() + __socket_latin1(data, cut)
+}
+
+fn __socket_latin1(data : array<uint8>, start : int32) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = start
+    while i < data.len() {
+        out.append_char(cast<char>(data[i]))
+        i = i + 1
+    }
+    return out.to_string()
+}

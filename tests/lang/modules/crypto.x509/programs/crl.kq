@@ -1,0 +1,167 @@
+/*
+Revocation in a TLS connection where both sides authenticate: an authority's revocation list,
+made by crypto.x509.revocation_list, given to the server's context. A revoked client is
+refused, the message saying so; so is any client while the list is past its next update.
+With an intermediate authority, the default check (LEAF) needs its list only; CHAIN needs the
+root's as well. A list that cannot be read, and a list that cannot be made, are refused.
+*/
+
+program crl
+
+import io
+import fs
+import fs.temp
+import io.file
+import encoding.pem
+import crypto.pkey
+import crypto.x509
+import net.tls
+
+actor class Server extends Actor {
+    var listener : net.tls.TlsServerSocket
+
+    fn init() {
+    }
+
+    // `check`: -1 the default, else a CrlCheck ordinal.
+    fn listen(dir : string, crls : array<string>, check : int32) var -> int32 {
+        var ctx : net.tls.TlsContext = net.tls.TlsContext.server(dir + "/server.pem", dir + "/server.key")
+        ctx.set_verify_mode(enum net.tls.VerifyMode.REQUIRED)
+        ctx.load_verify_locations(dir + "/root.pem")
+        for var crl in crls {
+            ctx.load_crl(dir + "/" + crl)
+        }
+        if check == 0 {
+            ctx.set_crl_check(enum net.tls.CrlCheck.NONE)
+        } else if check == 2 {
+            ctx.set_crl_check(enum net.tls.CrlCheck.CHAIN)
+        }
+        self.listener = net.tls.TlsServerSocket.listen_on("127.0.0.1", cast<uint16>(0), ctx)
+        return cast<int32>(self.listener.local_addr().port)
+    }
+
+    fn serve() -> string {
+        try {
+            var conn : net.tls.TlsSocket = self.listener.accept()
+            var who : string = conn.peer_certificate().subject
+            _ = conn.send_string("hello " + conn.recv_string(64))
+            conn.close()
+            self.listener.close()
+            return "the server accepted " + who
+        } catch (e : net.tls.TlsVerificationException) {
+            self.listener.close()
+            return "the server refused: " + e.message
+        } catch (e : net.tls.TlsException) {
+            self.listener.close()
+            return "the server failed: " + e.message
+        }
+    }
+}
+
+fn spec(subject : string, ca : bool, purpose : string) -> struct crypto.x509.CertificateSpec {
+    var ku : array<string, 0> = ["digital_signature"]
+    var eku : array<string, 0> = [purpose]
+    if ca {
+        ku = ["key_cert_sign", "crl_sign"]
+        eku = []
+    }
+    return {
+        subject: subject, san: [], not_before: "2026-01-01T00:00:00Z", not_after: "2036-01-01T00:00:00Z",
+        is_ca: ca, path_length: -1, key_usage: ku, extended_key_usage: eku, permitted_dns: []
+    }
+}
+
+fn leaf(dir : string, name : string, issuer : crypto.x509.Certificate, issuer_key : array<uint8>, chain : string) -> crypto.x509.Certificate {
+    var kp : struct crypto.pkey.KeyPair = crypto.pkey.generate_ec(enum crypto.pkey.EcCurve.P256)
+    var cert : crypto.x509.Certificate = crypto.x509.issue(spec("CN=" + name, false, "client_auth"), kp.public_key, issuer, issuer_key)
+    io.file.write_file(dir + "/" + name + ".pem", cert.to_pem() + chain)
+    io.file.write_file(dir + "/" + name + ".key", crypto.x509.private_key_pem(kp.private_key))
+    return cert
+}
+
+fn call(dir : string, name : string, crls : array<string>, check : int32) {
+    var server : Server = spawn<Server>()
+    var port : int32 = await server.listen(dir, clone(crls), check)
+    var seen : future<string> = async server.serve()
+    var ctx : net.tls.TlsContext = net.tls.TlsContext.client(false)
+    ctx.add_anchors(io.file.read_bytes(dir + "/root.pem"))
+    ctx.load_cert_chain(dir + "/" + name + ".pem", dir + "/" + name + ".key")
+    var outcome : string = "refused"
+    try {
+        var s : net.tls.TlsSocket = net.tls.TlsSocket.connect("127.0.0.1", cast<uint16>(port), ctx)
+        _ = s.send_string(name)
+        var read : string = s.recv_string(64)
+        if read.len() > 0 {
+            outcome = "read: " + read
+        }
+        s.close()
+    } catch (e : net.tls.TlsException) {
+    }
+    var said : string = await seen
+    io.println("{name}: {outcome}; {said}")
+}
+
+fn main() {
+    var dir : string = fs.temp.create_dir_path("kq_crl_")
+    var root_kp : struct crypto.pkey.KeyPair = crypto.pkey.generate_ec(enum crypto.pkey.EcCurve.P256)
+    var root : crypto.x509.Certificate = crypto.x509.self_signed(spec("CN=Hub Root", true, ""), root_kp.private_key)
+    io.file.write_file(dir + "/root.pem", root.to_pem())
+
+    var server_kp : struct crypto.pkey.KeyPair = crypto.pkey.generate_ec(enum crypto.pkey.EcCurve.P256)
+    var server_spec : struct crypto.x509.CertificateSpec = spec("CN=server", false, "server_auth")
+    server_spec.san = ["dns:localhost", "ip:127.0.0.1"]
+    var server_cert : crypto.x509.Certificate = crypto.x509.issue(server_spec, server_kp.public_key, root, root_kp.private_key)
+    io.file.write_file(dir + "/server.pem", server_cert.to_pem())
+    io.file.write_file(dir + "/server.key", crypto.x509.private_key_pem(server_kp.private_key))
+
+    var mid_kp : struct crypto.pkey.KeyPair = crypto.pkey.generate_ec(enum crypto.pkey.EcCurve.P256)
+    var mid : crypto.x509.Certificate = crypto.x509.issue(spec("CN=Machines CA", true, ""), mid_kp.public_key, root, root_kp.private_key)
+
+    _ = leaf(dir, "client-1", root, root_kp.private_key, "")
+    var lost : crypto.x509.Certificate = leaf(dir, "client-2", root, root_kp.private_key, "")
+    _ = leaf(dir, "client-3", mid, mid_kp.private_key, mid.to_pem())
+
+    // The root's list revokes client-2, in PEM; the machines' authority's revokes nothing, in DER.
+    var revoked : array<string, 0> = [lost.serial_number]
+    var root_crl : array<uint8> = crypto.x509.revocation_list(root, root_kp.private_key, revoked, "2026-06-01", "2036-06-01")
+    io.file.write_file(dir + "/root.crl", encoding.pem.encode("X509 CRL", root_crl))
+    var none : array<string, 0> = []
+    io.file.write_bytes(dir + "/mid.crl", crypto.x509.revocation_list(mid, mid_kp.private_key, none, "2026-06-01", "2036-06-01"))
+    io.file.write_bytes(dir + "/old.crl", crypto.x509.revocation_list(root, root_kp.private_key, none, "2026-01-01", "2026-01-02"))
+
+    call(dir, "client-1", ["root.crl"], -1)
+    call(dir, "client-2", ["root.crl"], -1)
+    call(dir, "client-2", ["root.crl"], 0)
+    call(dir, "client-1", ["old.crl"], -1)
+    call(dir, "client-3", ["mid.crl"], -1)
+    call(dir, "client-3", ["mid.crl"], 2)
+    call(dir, "client-3", ["mid.crl", "root.crl"], 2)
+
+    var ctx : net.tls.TlsContext = net.tls.TlsContext.client()
+    try {
+        ctx.add_crl("not a list".encode_utf8())
+        io.println("garbage: accepted")
+    } catch (e : net.tls.TlsException) {
+        io.println("garbage: {e.message}")
+    }
+    try {
+        ctx.load_crl(dir + "/missing.crl")
+        io.println("a missing file: accepted")
+    } catch (e : net.tls.TlsException) {
+        io.println("a missing file: names the file {e.message.contains("missing.crl")}")
+    }
+    try {
+        var bad : array<string, 0> = ["not-hex"]
+        _ = crypto.x509.revocation_list(root, root_kp.private_key, bad, "2026-06-01", "2036-06-01")
+        io.println("a bad serial: accepted")
+    } catch (e : crypto.x509.X509Exception) {
+        io.println("a bad serial: {e.message}")
+    }
+    try {
+        _ = crypto.x509.revocation_list(root, mid_kp.private_key, none, "2026-06-01", "2036-06-01")
+        io.println("another key: accepted")
+    } catch (e : crypto.x509.X509Exception) {
+        io.println("another key: {e.message}")
+    }
+    fs.remove_dir(dir, true)
+}

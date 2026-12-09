@@ -1,0 +1,302 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.pkg.oci: a registry's credentials (`[auth]` of config.toml, then Docker's
+// configuration, then none) and its challenges (Bearer through a token realm, or Basic).
+module kqtc.pkg.oci
+
+import root
+import stdext
+import os
+import fs
+import io.file
+import time
+import process
+import encoding.codecs
+import encoding.json
+import kqtc.pkg.config
+import kqtc.pkg.credentials
+import kqtc.pkg.errors
+import kqtc.pkg.util
+
+/# What a registry is logged in with: an account and its password, or a registry token. #/
+export class Login {
+    /# The account, "" for none. #/
+    var username : string
+    /# Its password or access token: never shown. #/
+    var password : string
+    /# A registry token sent as it is (`Bearer`), when no account is given: never shown. #/
+    var bearer : string
+    /# Where it came from, for the messages: `user jdoe, token from GHCR_TOKEN`. #/
+    var source : string
+
+    /# Anonymous. #/
+    fn init() var {
+        self.username = ""
+        self.password = ""
+        self.bearer = ""
+        self.source = ""
+    }
+
+    /# Whether there is nothing to send. @returns The answer. #/
+    fn anonymous() -> bool {
+        return self.password.len() == 0 and self.bearer.len() == 0
+    }
+
+    /# The `Basic` value of the account and its password. @returns It. #/
+    fn basic() -> string {
+        return "Basic " + encoding.codecs.base64_encode("{self.username}:{self.password}".encode_utf8())
+    }
+}
+
+/# Docker's configuration file: `$DOCKER_CONFIG/config.json`, else `~/.docker/config.json`. #/
+fn _docker_config_file() -> string {
+    var dir : string = os.get_env_or("DOCKER_CONFIG", "")
+    if dir.len() == 0 {
+        dir = kqtc.pkg.util.expanduser("~/.docker")
+    }
+    return kqtc.pkg.util.join(dir, "config.json")
+}
+
+/# The key Docker files a registry under: `https://index.docker.io/v1/` for Docker Hub. #/
+fn _docker_key(registry : string) -> string {
+    if registry == "docker.io" or registry == "index.docker.io" or registry == "registry-1.docker.io" {
+        return "https://index.docker.io/v1/"
+    }
+    return registry
+}
+
+fn _jstr(value : encoding.json.JsonValue, key : string) -> string {
+    if value.is_object() and value.has(key) and value[key].is_string() {
+        return value[key].as_string()
+    }
+    return ""
+}
+
+/# What `docker-credential-<helper> get` gives `key`, or anonymous when it knows nothing. #/
+fn _docker_helper(registry : string, helper : string, key : string) -> Login {
+    var out : Login = Login()
+    var helper_program : string = "docker-credential-" + helper
+    var output : process.Output = process.Output()
+    var ran : bool = true
+    try {
+        output = process.Command.create(helper_program).input(key).output_timeout(time.Duration.from_seconds(60))
+    } catch (e : process.ProcessException) {
+        ran = false
+    }
+    if not ran {
+        kqtc.pkg.errors.source_error("{registry}: Docker's configuration names the helper {helper}, and {helper_program} cannot be run", "")
+    }
+    if output.code != 0 {
+        // A helper that has nothing for this registry says so on its output: anonymous.
+        return out
+    }
+    var value : encoding.json.JsonValue = encoding.json.json_null()
+    try {
+        value = encoding.json.parse(output.stdout.from_utf8())
+    } catch (e : encoding.json.JsonException) {
+        kqtc.pkg.errors.source_error("{registry}: {helper_program} gave no credentials it can read", "")
+    }
+    var user : string = _jstr(value, "Username")
+    var secret : string = _jstr(value, "Secret")
+    if secret.len() == 0 {
+        return out
+    }
+    if user == "<token>" {
+        // An identity token: exchanged at the realm as a refresh token.
+        out.username = "<token>"
+    } else {
+        out.username = user
+    }
+    out.password = secret
+    out.source = "credentials from {_docker_config_file()}, helper {helper}"
+    return out
+}
+
+/# What Docker's configuration gives `registry`, anonymous when nothing. #/
+fn _docker_login(registry : string) -> Login {
+    var out : Login = Login()
+    var file : string = _docker_config_file()
+    if not fs.is_file(file) {
+        return out
+    }
+    var value : encoding.json.JsonValue = encoding.json.json_null()
+    try {
+        value = encoding.json.parse(io.file.read_file(file))
+    } catch (e : encoding.json.JsonException) {
+        kqtc.pkg.errors.source_error("{file}: not JSON: {e.message}", "")
+    }
+    var key : string = _docker_key(registry)
+    if value.has("credHelpers") and value["credHelpers"].is_object() {
+        var helper : string = _jstr(value["credHelpers"], key)
+        if helper.len() > 0 {
+            return _docker_helper(registry, helper, key)
+        }
+    }
+    if value.has("auths") and value["auths"].is_object() and value["auths"].has(key) {
+        var entry : encoding.json.JsonValue = value["auths"][key]
+        var identity : string = _jstr(entry, "identitytoken")
+        if identity.len() > 0 {
+            out.username = "<token>"
+            out.password = identity
+            out.source = "credentials from {file}"
+            return out
+        }
+        var encoded : string = _jstr(entry, "auth")
+        if encoded.len() > 0 {
+            var pair : string = ""
+            try {
+                pair = encoding.codecs.base64_decode(encoded).from_utf8()
+            } catch (e : root.Exception) {
+                kqtc.pkg.errors.source_error("{file}: the auth of {key} is not base64", "")
+            }
+            var colon : int32 = pair.find(":")
+            if colon > 0 {
+                out.username = pair.substring(0, colon)
+                out.password = pair.substring(colon + 1, pair.len())
+                out.source = "credentials from {file}"
+                return out
+            }
+        }
+    }
+    var store : string = _jstr(value, "credsStore")
+    if store.len() > 0 {
+        return _docker_helper(registry, store, key)
+    }
+    return out
+}
+
+/#
+How to log in to `registry` (`koloq` spec 5.8 rule 7): its `[auth]` table (an account
+with `username`, or a registry token), else Docker's configuration (unless `[oci]
+docker-config = false`), else anonymously.
+@param cfg       The machine's configuration.
+@param registry  The registry, with its port when the address has one.
+@returns         The login.
+#/
+export fn login_for(cfg : kqtc.pkg.config.Config, registry : string) -> Login {
+    var out : Login = Login()
+    if cfg.has_auth(registry) {
+        var a : kqtc.pkg.config.AuthConfig = cfg.auth(registry)
+        var sent : array<kqtc.pkg.credentials.Credential> = kqtc.pkg.credentials.for_host(cfg, registry)
+        if sent.len() == 0 {
+            return out
+        }
+        var value : string = sent[0].value
+        if a.netrc {
+            // `Basic <base64 of login:password>`: the account and its password.
+            var pair : string = encoding.codecs.base64_decode(value.substring(6, value.len())).from_utf8()
+            var colon : int32 = pair.find(":")
+            out.username = pair.substring(0, colon)
+            out.password = pair.substring(colon + 1, pair.len())
+            out.source = "user {out.username}, from ~/.netrc"
+            return out
+        }
+        var token : string = value
+        var space : int32 = value.find(" ")
+        if a.header == "Authorization" and space > 0 {
+            token = value.substring(space + 1, value.len())
+        }
+        if a.username.len() > 0 {
+            out.username = a.username
+            out.password = token
+            out.source = "user {a.username}, token from {sent[0].source}"
+        } else {
+            out.bearer = token
+            out.source = "token from {sent[0].source}"
+        }
+        return out
+    }
+    if cfg.docker_config {
+        return _docker_login(registry)
+    }
+    return out
+}
+
+/# What a refusal says of the login (`koloq` spec 5.8 rule 5). @param login The login. @param registry The registry. @param cfg The configuration. @returns The hint, in parentheses. #/
+export fn login_hint(login : Login, registry : string, cfg : kqtc.pkg.config.Config) -> string {
+    if not login.anonymous() {
+        return "({login.source})"
+    }
+    return "(no credentials for {registry}: see [auth] in {cfg.file}, or docker login)"
+}
+
+/# A `WWW-Authenticate` challenge: its scheme and its parameters. #/
+export class Challenge {
+    /# `bearer` or `basic`, in lower case. #/
+    var scheme : string
+    /# The `realm`. #/
+    var realm : string
+    /# The `service`. #/
+    var service : string
+    /# The `scope`. #/
+    var scope : string
+
+    /# Empty. #/
+    fn init() var {
+        self.scheme = ""
+        self.realm = ""
+        self.service = ""
+        self.scope = ""
+    }
+}
+
+/#
+Reads a `WWW-Authenticate` header: `Bearer realm="…",service="…",scope="…"` or `Basic
+realm="…"`.
+@param header  The header's value.
+@returns       The challenge.
+#/
+export fn parse_challenge(header : string) -> Challenge {
+    var c : Challenge = Challenge()
+    var text : string = header.trim()
+    var space : int32 = text.find(" ")
+    if space < 0 {
+        c.scheme = text.lower()
+        return c
+    }
+    c.scheme = text.substring(0, space).lower()
+    var rest : string = text.substring(space + 1, text.len())
+    var i : int32 = 0
+    while i < rest.len() {
+        while i < rest.len() and (rest.char_at(i) == ' ' or rest.char_at(i) == ',') {
+            i = i + 1
+        }
+        var eq : int32 = i
+        while eq < rest.len() and rest.char_at(eq) != '=' {
+            eq = eq + 1
+        }
+        if eq >= rest.len() {
+            break
+        }
+        var key : string = rest.substring(i, eq).trim().lower()
+        var j : int32 = eq + 1
+        var value : string = ""
+        if j < rest.len() and rest.char_at(j) == '"' {
+            j = j + 1
+            var start : int32 = j
+            while j < rest.len() and rest.char_at(j) != '"' {
+                if rest.char_at(j) == '\\' {
+                    j = j + 1
+                }
+                j = j + 1
+            }
+            value = rest.substring(start, j).replace("\\\"", "\"")
+            j = j + 1
+        } else {
+            var start : int32 = j
+            while j < rest.len() and rest.char_at(j) != ',' {
+                j = j + 1
+            }
+            value = rest.substring(start, j).trim()
+        }
+        if key == "realm" {
+            c.realm = value
+        } else if key == "service" {
+            c.service = value
+        } else if key == "scope" {
+            c.scope = value
+        }
+        i = j
+    }
+    return c
+}

@@ -1,0 +1,233 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+`r?.m` and `a ?? b` (spec 5.6 bis).
+
+`r?.m` reads the members after `?.` from a hidden variable that holds the receiver,
+evaluated once; when the receiver is `nil`, nothing after `?.` runs, and the chain is
+`nil`. A chain whose last member is of a type that is never `nil` has no value then: it
+is the left operand of `??`, which gives that value, or a call made as a statement.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+
+/# Diagnostic code of `?.` on a receiver that is never `nil`, or on an actor reference. #/
+export const SAFE_RECEIVER_NEVER_NIL : string = "KQC-E368"
+/# Diagnostic code of a chain with `?.` of a type that is never `nil`, not followed by `??`. #/
+export const SAFE_VALUE_WITHOUT_DEFAULT : string = "KQC-E369"
+/# Diagnostic code of a left operand of `??` that is never `nil`. #/
+export const COALESCE_NEVER_NIL : string = "KQC-E371"
+
+/# Whether a value of the type `t` may be `nil`: a reference to an object of a class or of an interface, a pointer. #/
+fn _may_be_nil(s : Sema, t : int32) -> bool {
+    return t >= 0 and (kqtc.frontend.sema.class_of(s, t) >= 0 or kqtc.frontend.sema.true_code(s, t) == kqtc.frontend.syntax.SYN_POINTER)
+}
+
+/# Whether the type `t` is a pointer to a native library's memory (`lang.ffi.NativeAddress`): compared with `nil`, never gone through (spec 3.9 rule 9). #/
+fn _native_address(s : Sema, t : int32) -> bool {
+    var tt : int32 = t >= 0 ? kqtc.frontend.sema.true_type(s, t) : -1
+    if tt < 0 or s.types.codes[tt] != kqtc.frontend.syntax.SYN_POINTER or s.types.counts[tt] == 0 {
+        return false
+    }
+    var held : int32 = kqtc.frontend.sema.true_type(s, s.types.child(tt, 0))
+    return held >= 0 and s.types.codes[held] == kqtc.frontend.syntax.SYN_STRUCT and s.types.decls[held] >= 0 and s.name_of(s.types.decls[held]) == "__ffi_native"
+}
+
+/# Whether the receiver of the `?.` at `n`, of the type `t`, may be `nil` and is no actor; reported when it is not. #/
+fn _safe_receiver(var s : Sema, n : int32, t : int32) -> bool {
+    if not kqtc.frontend.sema._may_be_nil(s, t) {
+        s.error(n, kqtc.frontend.sema.SAFE_RECEIVER_NEVER_NIL, "the receiver of `?.` is never nil: it is " + kqtc.frontend.sema.type_label(s, t) + " -- write `.`")
+        return false
+    }
+    if kqtc.frontend.sema._native_address(s, t) {
+        s.error(n, kqtc.frontend.sema.SAFE_RECEIVER_NEVER_NIL, "the receiver of `?.` is a native address, never gone through -- test it with `== nil`")
+        return false
+    }
+    var cls : int32 = kqtc.frontend.sema.class_of(s, t)
+    if cls >= 0 and kqtc.frontend.sema.is_actor(s, cls) {
+        s.error(n, kqtc.frontend.sema.SAFE_RECEIVER_NEVER_NIL, "the receiver of `?.` is an actor reference: a call on it is a message -- test it with `== nil`")
+        return false
+    }
+    return true
+}
+
+/#
+Whether the receiver `receiver` of a `?.` may be changed by a method declared `var`, as
+the same chain written with `.` may: not when it starts at a variable or a parameter
+declared without `var`.
+#/
+fn _receiver_mutable(s : Sema, receiver : int32) -> bool {
+    var parts : array<int32> = s.tree.children(receiver, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 {
+        return true
+    }
+    var part : int32 = parts[0]
+    if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.EXPR_SAFE {
+        return s.tree.flag(s.tree.child(part, kqtc.frontend.ast.Role.DECL), kqtc.frontend.ast.Attr.MUTABLE)
+    }
+    if s.tree.kinds[part] != kqtc.frontend.ast.NodeKind.IDENT or not s.expr_ref.contains(part) {
+        return true
+    }
+    var head : int32 = s.expr_ref[part]
+    if head < 0 or (s.tree.kinds[head] != kqtc.frontend.ast.NodeKind.VAR_DECL and s.tree.kinds[head] != kqtc.frontend.ast.NodeKind.ARGUMENT) or kqtc.frontend.sema.member_of(s, head) >= 0 {
+        return true
+    }
+    return s.tree.flag(head, kqtc.frontend.ast.Attr.MUTABLE) or s.tree.flag(head, kqtc.frontend.ast.Attr.DYNAMIC)
+}
+
+/#
+The receiver of the `?.` at `n` evaluated, and its hidden variable declared with its
+type in a table of its own, under `t`, where the chain after it is resolved: that table,
+-1 after an error.
+#/
+fn _safe_scope(var s : Sema, n : int32, t : int32) -> int32 {
+    var receiver : int32 = s.tree.child(n, kqtc.frontend.ast.Role.LEFT)
+    var v : int32 = kqtc.frontend.sema.evaluate(s, receiver, false)
+    if v < 0 or s.met_pending {
+        return -1
+    }
+    var rt : int32 = s.values.types[v]
+    if not kqtc.frontend.sema._safe_receiver(s, n, rt) {
+        return -1
+    }
+    s.expr_type[receiver] = rt
+    var hidden : int32 = s.tree.child(n, kqtc.frontend.ast.Role.DECL)
+    s.decl_type[hidden] = rt
+    s.tree.set_flag(hidden, kqtc.frontend.ast.Attr.MUTABLE, kqtc.frontend.sema._receiver_mutable(s, receiver))
+    var scope : int32 = s.symbols.add_table(n, t)
+    _ = s.declare(scope, s.name_of(hidden), hidden, true)
+    return scope
+}
+
+/# Resolve the receiver of the `?.` at `n` in `t`; the chain after it is resolved once the receiver's type is known. #/
+export fn resolve_safe(var s : Sema, n : int32, t : int32) {
+    s.safe_scopes[n] = t
+    kqtc.frontend.sema.resolve_expr(s, s.tree.child(n, kqtc.frontend.ast.Role.LEFT), t)
+}
+
+/# Whether the `?.` at `n` is the left operand of a `??`, alone. #/
+fn _coalesced(s : Sema, n : int32) -> bool {
+    var holder : int32 = s.tree.parents[n]
+    if holder < 0 or s.tree.children(holder, kqtc.frontend.ast.Role.PARTS).len() != 1 {
+        return false
+    }
+    var c : int32 = s.tree.parents[holder]
+    return c >= 0 and s.tree.kinds[c] == kqtc.frontend.ast.NodeKind.EXPR_COALESCE and s.tree.child(c, kqtc.frontend.ast.Role.LEFT) == holder
+}
+
+/# Whether the `?.` at `n` is the whole value of `_ = ...`: its value is dropped. #/
+export fn safe_discarded(s : Sema, n : int32) -> bool {
+    var holder : int32 = s.tree.parents[n]
+    if holder < 0 or s.tree.children(holder, kqtc.frontend.ast.Role.PARTS).len() != 1 {
+        return false
+    }
+    var d : int32 = s.tree.parents[holder]
+    return d >= 0 and s.tree.kinds[d] == kqtc.frontend.ast.NodeKind.DISCARD_STMT
+}
+
+/# The value of `r?.m` (`n`, an `EXPR_SAFE` part): of the type of the chain; -1 after an error. #/
+export fn safe_value(var s : Sema, n : int32) -> int32 {
+    var scope : int32 = kqtc.frontend.sema._safe_scope(s, n, s.safe_scopes.contains(n) ? s.safe_scopes[n] : s.root_table)
+    if scope < 0 {
+        return -1
+    }
+    var chain : int32 = s.tree.child(n, kqtc.frontend.ast.Role.RIGHT)
+    var mark : int32 = s.reported
+    kqtc.frontend.sema.resolve_expr(s, chain, scope)
+    if s.failed_since(mark) or s.met_pending {
+        return -1
+    }
+    var v : int32 = kqtc.frontend.sema.evaluate(s, chain, false)
+    if v < 0 or s.met_pending {
+        return -1
+    }
+    var ct : int32 = s.values.types[v]
+    s.expr_type[n] = ct
+    if not kqtc.frontend.sema._may_be_nil(s, ct) {
+        if not kqtc.frontend.sema._coalesced(s, n) and not kqtc.frontend.sema.safe_discarded(s, n) {
+            s.error(n, kqtc.frontend.sema.SAFE_VALUE_WITHOUT_DEFAULT, "the chain after `?.` is " + kqtc.frontend.sema.type_label(s, ct) + ", which is never nil: give its value when the receiver is nil with `??`")
+            return -1
+        }
+        s.safe_values[n] = true
+    }
+    var out : int32 = kqtc.frontend.sema.runtime_operand(s, ct)
+    s.values.nodes[out] = n
+    return out
+}
+
+/# `r?.m(...)` as a statement (`n`): the call made, in the table `t`, only when the receiver is not `nil`. #/
+export fn safe_statement(var s : Sema, n : int32, t : int32) -> bool {
+    var mark : int32 = s.reported
+    kqtc.frontend.sema.resolve_expr(s, s.tree.child(n, kqtc.frontend.ast.Role.LEFT), t)
+    if s.failed_since(mark) or s.met_pending {
+        return false
+    }
+    var scope : int32 = kqtc.frontend.sema._safe_scope(s, n, t)
+    if scope < 0 {
+        return false
+    }
+    return kqtc.frontend.sema._call_statement(s, s.tree.child(n, kqtc.frontend.ast.Role.RIGHT), scope)
+}
+
+/# Resolve both operands of `a ?? b` (`n`) in `t`. #/
+export fn resolve_coalesce(var s : Sema, n : int32, t : int32) {
+    var mark : int32 = s.reported
+    kqtc.frontend.sema.resolve_expr(s, s.tree.child(n, kqtc.frontend.ast.Role.LEFT), t)
+    if s.failed_since(mark) {
+        return
+    }
+    kqtc.frontend.sema.resolve_expr(s, s.tree.child(n, kqtc.frontend.ast.Role.RIGHT), t)
+}
+
+/# Whether the expression `e` is a `?.` alone whose chain is of a type that is never `nil`. #/
+fn _safe_value_alone(s : Sema, e : int32) -> bool {
+    var parts : array<int32> = s.tree.children(e, kqtc.frontend.ast.Role.PARTS)
+    return parts.len() == 1 and s.safe_values.contains(parts[0])
+}
+
+/# The value of `a ?? b` (`n`): of the type of `a`; -1 after an error. #/
+export fn coalesce_value(var s : Sema, n : int32) -> int32 {
+    var left : int32 = s.tree.child(n, kqtc.frontend.ast.Role.LEFT)
+    var lv : int32 = kqtc.frontend.sema.evaluate(s, left, false)
+    if lv < 0 or s.met_pending {
+        return -1
+    }
+    var lt : int32 = s.values.types[lv]
+    if not kqtc.frontend.sema._may_be_nil(s, lt) and not kqtc.frontend.sema._safe_value_alone(s, left) {
+        s.error(n, kqtc.frontend.sema.COALESCE_NEVER_NIL, "the left operand of `??` is never nil: it is " + kqtc.frontend.sema.type_label(s, lt))
+        return -1
+    }
+    var right : int32 = s.tree.child(n, kqtc.frontend.ast.Role.RIGHT)
+    var rv : int32 = kqtc.frontend.sema.evaluate(s, right, false)
+    if rv < 0 or s.met_pending {
+        return -1
+    }
+    var lt_true : int32 = kqtc.frontend.sema.true_type(s, lt)
+    var right_address : bool = s.values.codes[rv] == kqtc.frontend.syntax.SYN_NIL or s.values.codes[rv] == kqtc.frontend.syntax.SYN_ADDRESS_OF_OPERAND or kqtc.frontend.sema.true_code(s, s.values.types[rv]) == kqtc.frontend.syntax.SYN_POINTER
+    if lt_true >= 0 and s.types.codes[lt_true] == kqtc.frontend.syntax.SYN_POINTER and s.types.counts[lt_true] > 0 and not right_address and not kqtc.frontend.sema._safe_value_alone(s, left) {
+        // `p ?? 0`: the value `p` points to, or the right one when `p` is `nil`
+        var pointed : int32 = s.types.child(lt_true, 0)
+        if not kqtc.frontend.sema._assign_into(s, n, pointed, rv) {
+            return -1
+        }
+        s.coalesce_through[n] = true
+        s.expr_type[n] = pointed
+        s.expr_type[left] = lt
+        var through : int32 = kqtc.frontend.sema.runtime_operand(s, pointed)
+        s.values.nodes[through] = n
+        return through
+    }
+    if not kqtc.frontend.sema._assign_into(s, n, lt, rv) {
+        return -1
+    }
+    s.expr_type[n] = lt
+    s.expr_type[left] = lt
+    var out : int32 = kqtc.frontend.sema.runtime_operand(s, lt)
+    s.values.nodes[out] = n
+    return out
+}

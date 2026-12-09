@@ -1,0 +1,159 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module kqtc.policy
+
+import fs
+import kqtc.names
+import io.file
+import kqtc.format.artifact
+import kqtc.format.metadata
+
+/# The language's types a library may extend: a target `string.find` names an extension method. #/
+fn _language_types() -> array<string> {
+    return ["bool", "char", "string", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float32", "float64", "array", "map"]
+}
+
+/# Whether `name` is a type of the language (`string`, `int32`, `array`...). #/
+export fn language_type(name : string) -> bool {
+    return kqtc.policy._language_types().contains(name)
+}
+
+/#
+What a library offers a rule's target, read from its metadata: its modules, and the index of
+its declarations and their members.
+#/
+export class LibraryNames {
+    var library : string
+    var modules : map<string, bool>
+    var md : kqtc.format.metadata.Metadata
+    var index : kqtc.format.metadata.ApiIndex
+
+    fn init(library : string, md : kqtc.format.metadata.Metadata) {
+        self.library = library
+        self.md = md
+        self.index = kqtc.format.metadata.api_index(md)
+        self.modules = {}
+        self.modules[library] = true
+        var at : int32 = 0
+        var block : int32 = 0
+        while block < md.block_ends.len() {
+            var path : array<string> = []
+            while at < md.block_ends[block] {
+                var r : int32 = md.roots[at]
+                at = at + 1
+                if md.rec_tags[r] == kqtc.format.metadata.TAG_MODULE {
+                    path.append(md.rec_names[r])
+                    self.modules[path.join(".")] = true
+                }
+            }
+            block = block + 1
+        }
+    }
+
+    /#
+    Why the target `target` names nothing in this library, "" when it names a module, a
+    declaration or a member of one (`log`, `net.*`, `log.FileSink`, `io.file.File.write`), or a
+    method an extension of the library adds to a type of the language (`string.find`).
+    #/
+    fn fault(target : string) -> string {
+        var name : string = target.ends_with(".*") ? target.substring(0, target.len() - 2) : target
+        if self.modules.contains(name) {
+            return ""
+        }
+        if target.ends_with(".*") {
+            return "names no module of " + self.library
+        }
+        var parts : array<string> = name.split(".")
+        if kqtc.policy.language_type(parts[0]) and parts.len() == 2 {
+            return self.extension_fault(parts[0], parts[1])
+        }
+        if self.index.records.contains(name) or self.index.generics.contains(name) or self.index.members.contains(name) {
+            return ""
+        }
+        // A member of a type: its name, whatever its signature.
+        if parts.len() < 2 {
+            return "names nothing in " + self.library
+        }
+        var member : string = parts[parts.len() - 1]
+        var owner : string = name.substring(0, name.len() - member.len() - 1)
+        if self.index.records.contains(owner) {
+            for var r in self.index.records[owner] {
+                var i : int32 = 0
+                while i < self.md.rec_member_counts[r] {
+                    var m : int32 = self.md.member(r, i)
+                    var mname : string = self.md.rec_tags[m] == kqtc.format.metadata.TAG_CONSTRUCTOR ? "init" : self.md.rec_names[m]
+                    if mname == member {
+                        return ""
+                    }
+                    i = i + 1
+                }
+            }
+        }
+        var inner : string = self.library
+        for var m in self.modules.keys() {
+            if name.starts_with(m + ".") and m.len() > inner.len() {
+                inner = m
+            }
+        }
+        return "names nothing in " + inner
+    }
+
+    /# Why no extension of this library adds the method `method` to the language's type `ty`, "" when one does. #/
+    fn extension_fault(ty : string, method : string) -> string {
+        for var r in self.md.roots {
+            if self.md.rec_tags[r] != kqtc.format.metadata.TAG_EXTENSION {
+                continue
+            }
+            var i : int32 = 0
+            while i < self.md.rec_member_counts[r] {
+                if self.md.rec_names[self.md.member(r, i)] == method {
+                    return ""
+                }
+                i = i + 1
+            }
+        }
+        return "names no method that " + self.library + " adds to " + ty
+    }
+}
+
+/# The library `library` of the directories `dirs` (`<dir>/<library>.kqs`, then `.kqd`), "" when none has it. #/
+export fn find_library(library : string, dirs : array<string>) -> string {
+    for var d in dirs {
+        for var ext in [kqtc.names.library_ext(), kqtc.names.dynamic_ext()] {
+            var path : string = d.ends_with("/") ? d + library + ext : d + "/" + library + ext
+            if fs.is_file(path) {
+                return path
+            }
+        }
+    }
+    return ""
+}
+
+/#
+The targets of the rules of `p` that name nothing in the libraries of the directories `dirs`:
+for each, its line, the target and why. A target of a library no directory holds names
+nothing either. Each library is read once (`read`).
+#/
+export fn unnamed_targets(p : Policy, dirs : array<string>, var read : map<string, LibraryNames>) -> array<string> {
+    var out : array<string> = []
+    for var rule in p.rules {
+        var first : string = rule.target.split(".")[0]
+        var library : string = kqtc.policy.language_type(first) ? kqtc.names.extension_library() : first
+        if not read.contains(library) {
+            var path : string = kqtc.policy.find_library(library, dirs)
+            if path.len() == 0 {
+                out.append("{rule.line}: `{rule.target}` names nothing: no library {library}")
+                continue
+            }
+            var section : array<uint8> = kqtc.format.artifact.metadata_section(io.file.read_bytes(path))
+            // A library assembled from NXA alone has no metadata: it names nothing.
+            var md : kqtc.format.metadata.Metadata = section.len() < 2 ? kqtc.format.metadata.Metadata() : kqtc.format.metadata.decode_section(section)
+            read[library] = LibraryNames(library, md)
+        }
+        var why : string = read[library].fault(rule.target)
+        if why.len() > 0 {
+            out.append("{rule.line}: `{rule.target}` {why}")
+        }
+    }
+    return out
+}

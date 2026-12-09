@@ -1,0 +1,337 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The global content-addressed store: `KOLOQ_HOME`, or
+`~/.koloq`.
+
+```
+<home>/store/<name>/<version>-<hash>/                 materialized sources, immutable
+<home>/build/<name>/<version>-<hash>/<profile>-<tc>/  compiled artifacts, immutable
+<home>/git/  bare clones      <home>/index/  index clones
+<home>/refs/ the projects' locks, for `koloq gc`      <home>/tmp/  staging
+```
+
+`<hash>` is the first 16 hex digits of the `kqsum2` checksum: the same content always
+lands at the same path, and materializing it again is a reuse, not a copy.
+@since 1.0
+#/
+module kqtc.pkg.store
+
+import root
+import kqtc.names
+import stdext
+import fs
+import os
+import crypto
+import uuid
+import encoding.codecs
+import semver
+import kqtc.pkg.checksum
+import kqtc.pkg.errors
+import kqtc.pkg.lock
+import kqtc.pkg.pyrepr
+import kqtc.pkg.util
+
+/# The package manager's home when `KOLOQ_HOME` is not set; it holds the store. #/
+export const DEFAULT_HOME : string = "~/.koloq"
+
+/# The first line of a ref file in the format that lists the clones (`@git`, `@index`). #/
+export const REF_FORMAT_MARKER : string = "#refs 2"
+
+const _PATH_HASH_LEN : int32 = 16
+
+/# The store's home: `KOLOQ_HOME`, or `~/.koloq`. @returns It, as written. #/
+export fn default_home() -> string {
+    var home : string = kqtc.names.env("HOME", "")
+    if home.len() == 0 {
+        return DEFAULT_HOME
+    }
+    return home
+}
+
+/# The 16 hex digits of a checksum that name its directory. #/
+fn _short(checksum : string) -> string {
+    var colon : int32 = checksum.find(":")
+    var ok : bool = colon > 0
+    var prefix : string = ""
+    var digest : string = ""
+    if ok {
+        prefix = checksum.substring(0, colon)
+        digest = checksum.substring(colon + 1, checksum.len())
+        ok = (prefix == kqtc.pkg.checksum.ALGORITHM or prefix == kqtc.pkg.checksum.LEGACY_ALGORITHM) and digest.len() > 0
+    }
+    if not ok {
+        kqtc.pkg.errors.store_error("not a valid {kqtc.pkg.checksum.ALGORITHM} checksum: {kqtc.pkg.pyrepr.repr(checksum)}", "")
+    }
+    if digest.len() <= _PATH_HASH_LEN {
+        return digest
+    }
+    return digest.substring(0, _PATH_HASH_LEN)
+}
+
+/# The name of a project's ref file: 16 hex digits of the SHA-256 of its lock's absolute path. #/
+fn _ref_file_name(lockfile_path : string) -> string {
+    var digest : string = encoding.codecs.hex_encode(crypto.sha256(kqtc.pkg.util.abspath(lockfile_path).encode_utf8()))
+    return digest.substring(0, 16) + ".refs"
+}
+
+/#
+A package put in the store: where, and its checksum.
+@since 1.0
+#/
+export class MaterializeResult {
+    private var _path : string
+    private var _checksum : string
+
+    /# A result. @param path The store entry. @param checksum Its `kqsum2:<hex>`. #/
+    fn init(path : string, checksum : string) var {
+        self._path = path
+        self._checksum = checksum
+    }
+
+    /# The store entry. @returns Its directory. #/
+    fn path() -> string { return self._path }
+    /# The checksum, as `koloq.lock` records it. @returns `kqsum2:<hex>`. #/
+    fn checksum() -> string { return self._checksum }
+}
+
+/#
+One global store.
+@since 1.0
+#/
+export class Store {
+    private var _home : string
+    private var _build_dir : string
+
+    /#
+    A store.
+    @param home         Its home, "" for `default_home()`.
+    @param build_cache  Where the compiled artifacts go, "" for `KOLOQ_BUILD_CACHE`, else
+                        `<home>/build` (a CI may keep one and drop the other).
+    #/
+    fn init(home : string, build_cache : string) var {
+        var h : string = home
+        if h.len() == 0 {
+            h = default_home()
+        }
+        self._home = kqtc.pkg.util.abspath(kqtc.pkg.util.expanduser(h))
+        var cache : string = build_cache
+        if cache.len() == 0 {
+            cache = kqtc.names.env("BUILD_CACHE", "")
+        }
+        self._build_dir = ""
+        if cache.len() > 0 {
+            self._build_dir = kqtc.pkg.util.abspath(kqtc.pkg.util.expanduser(cache))
+        }
+    }
+
+    // — Layout —
+
+    /# Its home. @returns The absolute directory. #/
+    fn home() -> string { return self._home }
+    /# `store/`. @returns The directory. #/
+    fn store_dir() -> string { return kqtc.pkg.util.join(self._home, "store") }
+    /# Where the compiled artifacts go. @returns The directory. #/
+    fn build_dir() -> string {
+        if self._build_dir.len() > 0 {
+            return self._build_dir
+        }
+        return kqtc.pkg.util.join(self._home, "build")
+    }
+    /# `git/`, the bare clones. @returns The directory. #/
+    fn git_dir() -> string { return kqtc.pkg.util.join(self._home, "git") }
+    /# `index/`, the index clones. @returns The directory. #/
+    fn index_dir() -> string { return kqtc.pkg.util.join(self._home, "index") }
+    /# `kqp/`: the built packages (spec 9.5 rule 5). @returns The directory. #/
+    fn nxp_dir() -> string { return kqtc.pkg.util.join(self._home, "kqp") }
+    /#
+    `kqp/<name>/<version>-<h>/`, a built package unpacked (`<h>`: 16 hex digits of its
+    archive's SHA-256), the archive beside it as `<…>.kqp` (spec 9.5 rule 5).
+    @param name     The package.
+    @param version  Its version.
+    @param sha256   The archive's SHA-256, hex.
+    @returns        The directory.
+    #/
+    fn nxp_entry(name : string, version : semver.Version, sha256 : string) -> string {
+        return kqtc.pkg.util.join(kqtc.pkg.util.join(self.nxp_dir(), name), version.to_string() + "-" + sha256.substring(0, 16))
+    }
+    /# `toolchains/` (reserved). @returns The directory. #/
+    fn toolchains_dir() -> string { return kqtc.pkg.util.join(self._home, "toolchains") }
+    /# `refs/`, the projects' locks. @returns The directory. #/
+    fn refs_dir() -> string { return kqtc.pkg.util.join(self._home, "refs") }
+    /# `tmp/`, the staging area. @returns The directory. #/
+    fn tmp_dir() -> string { return kqtc.pkg.util.join(self._home, "tmp") }
+
+    // — Sources —
+
+    /#
+    Puts `source_dir` in the store, unless an entry of the same content is there.
+    @param name               The package.
+    @param version            Its version.
+    @param source_dir         Its files.
+    @param expected_checksum  The checksum it must have (a lock's, an index's), "" for none;
+                              checked with the algorithm it was written with.
+    @returns                  The entry and its checksum.
+    @throws StoreException  If the checksum is not the expected one (nothing written).
+    #/
+    fn materialize(name : string, version : semver.Version, source_dir : string, expected_checksum : string) -> MaterializeResult {
+        var checksum : string = kqtc.pkg.checksum.checksum_tree(source_dir)
+        if expected_checksum.len() > 0 {
+            var actual : string = checksum
+            if not expected_checksum.starts_with(kqtc.pkg.checksum.ALGORITHM + ":") {
+                actual = kqtc.pkg.checksum.checksum_with(source_dir, expected_checksum)
+            }
+            if actual != expected_checksum {
+                kqtc.pkg.errors.store_error("{name} {version.to_string()}: checksum mismatch: locked {expected_checksum}, computed {actual}", source_dir)
+            }
+        }
+        var dest : string = self._store_path(name, version, checksum)
+        if not fs.is_dir(dest) {
+            self._atomic_copy(source_dir, dest)
+        }
+        return MaterializeResult(dest, checksum)
+    }
+
+    /# The entry is in the store. @param name The package. @param version Its version. @param checksum Its checksum. @returns `true` if it is. #/
+    fn has(name : string, version : semver.Version, checksum : string) -> bool {
+        return fs.is_dir(self._store_path(name, version, checksum))
+    }
+
+    /# Where the entry is, or would be. @param name The package. @param version Its version. @param checksum Its checksum. @returns The directory. #/
+    fn source_path(name : string, version : semver.Version, checksum : string) -> string {
+        return self._store_path(name, version, checksum)
+    }
+
+    // — Build artifacts —
+
+    /#
+    Where a package's artifact compiled under `profile` by a toolchain lives: distinct
+    toolchains never share it.
+    @param name               The package.
+    @param version            Its version.
+    @param checksum           Its checksum.
+    @param profile            The profile.
+    @param toolchain_version  The toolchain's version.
+    @param stdlib             The standard library's identity, "" for none.
+    @returns                  The directory.
+    #/
+    fn build_artifact_path(name : string, version : semver.Version, checksum : string, profile : string, toolchain_version : string, stdlib : string) -> string {
+        // A built package (`sha256:` of its archive, spec 9.5 rule 4): its unpacked
+        // `lib/`, whatever the profile -- nothing of it is compiled.
+        if checksum.starts_with("sha256:") {
+            return kqtc.pkg.util.join(self.nxp_entry(name, version, checksum.substring(7, checksum.len())), "lib")
+        }
+        var flavour : string = profile + "-" + toolchain_version
+        if stdlib.len() > 0 {
+            flavour = flavour + "-std" + stdlib
+        }
+        return kqtc.pkg.util.join(self.build_package_dir(name, version, checksum), flavour)
+    }
+
+    /# `build/<name>/<version>-<hash>/`, the parent of every artifact of the package. @param name The package. @param version Its version. @param checksum Its checksum. @returns The directory. #/
+    fn build_package_dir(name : string, version : semver.Version, checksum : string) -> string {
+        return kqtc.pkg.util.join(kqtc.pkg.util.join(self.build_dir(), name), version.to_string() + "-" + _short(checksum))
+    }
+
+    /# The artifact exists and is not empty. @param name The package. @param version Its version. @param checksum Its checksum. @param profile The profile. @param toolchain_version The toolchain's version. @param stdlib The standard library's identity. @returns `true` if so. #/
+    fn has_build_artifact(name : string, version : semver.Version, checksum : string, profile : string, toolchain_version : string, stdlib : string) -> bool {
+        var p : string = self.build_artifact_path(name, version, checksum, profile, toolchain_version, stdlib)
+        return fs.is_dir(p) and fs.list_dir(p, false).len() > 0
+    }
+
+    // — References, for `koloq gc` —
+
+    /#
+    Records that the project of `lockfile_path` uses the packages of `lockfile`, the git
+    repositories they come from and the index (format 2), replacing its previous record.
+    @param lockfile_path  The project's lock.
+    @param lockfile       The lock.
+    @param index_url      The index it was resolved with, "" for none.
+    #/
+    fn record_ref(lockfile_path : string, lockfile : kqtc.pkg.lock.Lockfile, index_url : string) {
+        fs.mkdir_all(self.refs_dir())
+        var lines : array<string> = ["# " + kqtc.pkg.util.abspath(lockfile_path) + "\n", REF_FORMAT_MARKER + "\n"]
+        var urls : array<string> = []
+        var keys : array<string> = []
+        var rows : array<string> = []
+        // The tools and their graphs too (spec 4.1 rule 3): a package in several graphs once.
+        var entries : array<kqtc.pkg.lock.LockEntry> = lockfile.all_packages()
+        for var t in lockfile.tools() {
+            entries.append(t.entry())
+        }
+        for var e in entries {
+            if e.source().starts_with("git+") {
+                var url : string = e.source().substring(4, e.source().len())
+                var q : int32 = url.find("?")
+                if q >= 0 {
+                    url = url.substring(0, q)
+                }
+                if not urls.contains(url) {
+                    urls.append(url)
+                }
+            }
+            var key : string = e.name() + "\0" + e.version().to_string() + "\x01" + "{e.name()} {e.version().to_string()} {e.checksum()}"
+            if not keys.contains(key) {
+                keys.append(key)
+            }
+        }
+        for var url in kqtc.pkg.util.sorted_strings(urls) {
+            lines.append("@git " + url + "\n")
+        }
+        // Every index the lock names (spec 4.1, 5.6), the default one too.
+        var indexes : array<string> = []
+        if index_url.len() > 0 {
+            indexes.append(index_url)
+        }
+        for var e in entries {
+            if e.index.len() > 0 and not indexes.contains(e.index) {
+                indexes.append(e.index)
+            }
+        }
+        for var url in kqtc.pkg.util.sorted_strings(indexes) {
+            lines.append("@index " + url + "\n")
+        }
+        for var k in kqtc.pkg.util.sorted_strings(keys) {
+            lines.append(k.substring(k.find("\x01") + 1, k.len()) + "\n")
+        }
+        fs.write_text_atomic(kqtc.pkg.util.join(self.refs_dir(), _ref_file_name(lockfile_path)), lines.join(""))
+    }
+
+    // — Internals —
+
+    /#
+    Where a package version lives in the store: `<store>/<name>/<version>-<short checksum>`.
+    @param name      The package.
+    @param version   Its version.
+    @param checksum  Its tree checksum.
+    @returns         The directory.
+    #/
+    fn _store_path(name : string, version : semver.Version, checksum : string) -> string {
+        return kqtc.pkg.util.join(kqtc.pkg.util.join(self.store_dir(), name), version.to_string() + "-" + _short(checksum))
+    }
+
+    /#
+    A copy through `tmp/` and a rename: a concurrent identical materialize may win the race.
+    @param source_dir  The tree to copy.
+    @param dest        Its directory in the store.
+    #/
+    fn _atomic_copy(source_dir : string, dest : string) {
+        fs.mkdir_all(self.tmp_dir())
+        var staging : string = kqtc.pkg.util.join(self.tmp_dir(), ".materialize-" + uuid.v4().to_string().replace("-", ""))
+        fs.copy_tree(source_dir, staging)
+        fs.mkdir_all(kqtc.pkg.util.dirname(dest))
+        var renamed : bool = true
+        try {
+            fs.rename(staging, dest)
+        } catch (e : fs.FsException) {
+            renamed = false
+        }
+        if not renamed {
+            // Content-addressed: whoever won the race wrote the same tree.
+            fs.remove_dir(staging, true)
+            if not fs.is_dir(dest) {
+                kqtc.pkg.errors.store_error("cannot move the materialized copy to {dest}", staging)
+            }
+        }
+    }
+}

@@ -1,0 +1,492 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Data-side sections of the object being generated: the constant pool, the `.data`
+and `.bss` sections, and the stack scopes (function frames and blocks) that give
+parameters and locals their frame offsets. Layout and relocation rules are
+those of `doc/format/kqo.md` (the pool, `.data`, `.bss`, the frames
+and their blocks).
+
+@since 1.0
+#/
+module kqtc.codegen.sections
+
+import encoding.binary
+import kqtc.format.errors
+import kqtc.format.sections
+import kqtc.format.types
+import kqtc.codegen.operand
+import kqtc.codegen.reloc
+import kqtc.codegen.types
+
+// ---------------------------------------------------------------------------
+// Constant pool
+// ---------------------------------------------------------------------------
+
+/#
+The constant pool under construction. Only string values go into the pool; each
+distinct value is stored once, at a 4-byte aligned offset, in first-use order.
+#/
+export class PoolBuilder {
+    var pool : kqtc.format.sections.ConstantPool
+    var _offsets : array<uint32>
+    var _by_value : map<string, int32>
+    var _next : uint32
+
+    fn init() var {
+        self.pool = kqtc.format.sections.ConstantPool()
+        self._offsets = []
+        self._by_value = {}
+        self._next = 0
+    }
+
+    /# True for a value the pool holds (a string value). #/
+    fn is_eligible(type_id : uint32) -> bool {
+        return type_id == cast<uint32>(kqtc.format.sections.VmType.STR_VALUE)
+    }
+
+    /# Pool offset of a string value, adding it on first use. #/
+    fn add_string(s : string) var -> uint32 {
+        var key : string = "13:" + s
+        if key in self._by_value {
+            return self._offsets[self._by_value[key]]
+        }
+        var offset : uint32 = self._next
+        self._next = kqtc.codegen.sections.align4(self._next + cast<uint32>(s.encode_utf8().len()) + 4)
+        self._by_value[key] = self._offsets.len()
+        self._offsets.append(offset)
+        var ignored : uint32 = self.pool.add_string(s)
+        return offset
+    }
+}
+
+/# Round up to a multiple of 4. #/
+export fn align4(n : uint32) -> uint32 {
+    var mask : uint32 = 0xFFFF_FFFC
+    return (n + 3) & mask
+}
+
+// ---------------------------------------------------------------------------
+// .data / .bss
+// ---------------------------------------------------------------------------
+
+/#
+One `.data` or `.bss` entry. `value` is the initial value of a `.data` entry:
+an IMM operand (a constant; a string is already a POOL offset here), a FUNCTION
+operand (a function pointer) or an ADDRESS operand (the address of another
+datum). `root_type` is the primitive the value is encoded as.
+#/
+export class DataAtom {
+    var name : string
+    var addr : int32
+    var type_id : uint32
+    var root_type : uint32
+    var root_is_function : bool
+    var size : int32
+    var value : kqtc.codegen.operand.Operand
+    var external : bool
+    fn init(name : string, addr : int32, type_id : uint32, size : int32) var {
+        self.name = name
+        self.addr = addr
+        self.type_id = type_id
+        self.root_type = type_id
+        self.root_is_function = false
+        self.size = size
+        self.value = kqtc.codegen.operand.Operand(kqtc.codegen.operand.OperandKind.IMM)
+        self.external = false
+    }
+}
+
+/# The `.data` section. #/
+export class DataSection {
+    var atoms : array<DataAtom>
+    var _by_name : map<string, int32>
+    var _next : uint32
+
+    fn init() var {
+        self.atoms = []
+        self._by_name = {}
+        self._next = 0
+    }
+
+    fn has(name : string) -> bool {
+        return name in self._by_name
+    }
+
+    fn get(name : string) -> DataAtom {
+        return self.atoms[self._by_name[name]]
+    }
+
+    /#
+     Declare an initialised datum. A string value (of a string type or a typedef
+     of one) is stored in the pool and the datum becomes a POOL offset.
+    #/
+    fn add(var types : kqtc.codegen.types.TypeBuilder, var pool : PoolBuilder, var reloc : kqtc.codegen.reloc.RelocBuilder, name : string, type_id : uint32, value : kqtc.codegen.operand.Operand, exported : bool) var -> DataAtom {
+        var root : uint32 = kqtc.codegen.sections.root_type(types, type_id)
+        var data_type : uint32 = type_id
+        var v : kqtc.codegen.operand.Operand = value
+        var value_type : uint32 = type_id
+        if root == cast<uint32>(kqtc.format.sections.VmType.STRING) {
+            value_type = cast<uint32>(kqtc.format.sections.VmType.STR_VALUE)
+        }
+        if pool.is_eligible(value_type) {
+            v = kqtc.codegen.operand.imm_uint(cast<uint32>(kqtc.format.sections.VmType.POOL), cast<uint64>(pool.add_string(value.value.string_value)))
+            data_type = cast<uint32>(kqtc.format.sections.VmType.POOL)
+        }
+        var size : int32 = types.table.type_size(data_type)
+        var atom : DataAtom = DataAtom(name, cast<int32>(self._next), data_type, size)
+        atom.root_type = root
+        atom.root_is_function = type_id >= 0x100 and kqtc.codegen.sections._root_kind(types, type_id) == cast<uint8>(kqtc.format.types.TypeKind.FUNCTION)
+        atom.value = v
+        kqtc.codegen.sections._put_atom(self.atoms, self._by_name, atom)
+        reloc.add_global(name, data_type, self._next, true, exported)
+        self._next = kqtc.codegen.sections.align4(self._next + cast<uint32>(size))
+        return atom
+    }
+
+    /# Encode every datum, recording its relocations (pool offsets, function pointers, external addresses). #/
+    fn encode(var reloc : kqtc.codegen.reloc.RelocBuilder, var delayed : DelayedFunctions) var -> array<uint8> {
+        var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        var i : int32 = 0
+        while i < self.atoms.len() {
+            var a : DataAtom = self.atoms[i]
+            if not a.external {
+                if a.type_id == cast<uint32>(kqtc.format.sections.VmType.POOL) {
+                    reloc.add_pool_ref_data(cast<uint32>(a.addr))
+                }
+                var start : int32 = w.len()
+                kqtc.codegen.sections._encode_atom(w, reloc, delayed, a, cast<uint32>(start))
+                kqtc.codegen.sections._pad4(w)
+            }
+            i = i + 1
+        }
+        return w.bytes()
+    }
+}
+
+/# The `.bss` section: named, sized, uninitialised globals. #/
+export class BssSection {
+    var atoms : array<DataAtom>
+    var _by_name : map<string, int32>
+    var _next : uint32
+
+    fn init() var {
+        self.atoms = []
+        self._by_name = {}
+        self._next = 0
+    }
+
+    fn has(name : string) -> bool {
+        return name in self._by_name
+    }
+
+    fn get(name : string) -> DataAtom {
+        return self.atoms[self._by_name[name]]
+    }
+
+    /#
+     Declare a `.bss` global. A type of unknown size takes an address slot; an
+     external global takes no space and is declared as an external data.
+    #/
+    fn add(var types : kqtc.codegen.types.TypeBuilder, var reloc : kqtc.codegen.reloc.RelocBuilder, name : string, type_id : uint32, exported : bool, external : bool) var -> DataAtom {
+        var size : int32 = types.table.type_size(type_id)
+        if size == 0 and not external {
+            size = 8
+        }
+        var addr : int32 = cast<int32>(self._next)
+        if external {
+            addr = 0
+        }
+        var atom : DataAtom = DataAtom(name, addr, type_id, size)
+        atom.external = external
+        kqtc.codegen.sections._put_atom(self.atoms, self._by_name, atom)
+        reloc.add_global(name, type_id, self._next, false, exported)
+        if external {
+            reloc.add_external(name, 0)
+        } else {
+            self._next = kqtc.codegen.sections.align4(self._next + cast<uint32>(size))
+        }
+        return atom
+    }
+
+    /# The encoded section: its total size. #/
+    fn size() -> int32 {
+        return cast<int32>(self._next)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stack scopes
+// ---------------------------------------------------------------------------
+
+/#
+The frame of a function (`block_name` empty) or of one of its blocks: parameters
+at positive offsets from FP (the first value at FP+26: 24 bytes of saved FP and
+return address, then the 2-byte type tag of each stack entry), locals at
+negative offsets, all slots 4-byte aligned. A block's locals continue below the
+locals of the scope it is opened in; a name not found in a block is looked up in
+its parent scopes.
+#/
+export class StackScope {
+    var function_name : string
+    var block_name : string
+    var parent : int32
+    var atoms : array<DataAtom>
+    var is_param : array<bool>
+    var _next_param : int32
+    var _next_local : int32
+
+    fn init(function_name : string, block_name : string, parent : int32, start_local : int32) var {
+        self.function_name = function_name
+        self.block_name = block_name
+        self.parent = parent
+        self.atoms = []
+        self.is_param = []
+        self._next_param = 26
+        self._next_local = start_local
+    }
+
+    fn is_block() -> bool {
+        return self.block_name != ""
+    }
+
+    fn next_local() -> int32 {
+        return self._next_local
+    }
+
+    /# Offset from FP of the slot after the last parameter: where a function's return value goes. #/
+    fn next_param() -> int32 {
+        return self._next_param
+    }
+
+    /#
+     Add a parameter (function scopes only) or a local. One whose type is a
+     class or an actor holds the address of the instance: an address slot,
+     whatever the layout of the class.
+    #/
+    fn add(var types : kqtc.codegen.types.TypeBuilder, name : string, type_id : uint32, param : bool) var -> DataAtom {
+        var size : int32 = types.table.type_size(type_id)
+        if types.is_instance(type_id) {
+            size = 8
+        }
+        var addr : int32 = 0
+        if param {
+            addr = self._next_param
+            self._next_param = ((self._next_param + size + 3) & (0 - 4)) + 2
+        } else {
+            self._next_local = (self._next_local + size + 3) & (0 - 4)
+            addr = 0 - self._next_local
+        }
+        var atom : DataAtom = DataAtom(name, addr, type_id, size)
+        self.atoms.append(atom)
+        self.is_param.append(param)
+        return atom
+    }
+
+    /# Size of the locals declared in this scope (each rounded up to 4). #/
+    fn locals_size() -> int32 {
+        var total : int32 = 0
+        var i : int32 = 0
+        while i < self.atoms.len() {
+            if not self.is_param[i] {
+                total = total + ((self.atoms[i].size + 3) & (0 - 4))
+            }
+            i = i + 1
+        }
+        return total
+    }
+
+    /# Position of `name` among this scope's own atoms, or -1. #/
+    fn find(name : string) -> int32 {
+        var i : int32 = 0
+        while i < self.atoms.len() {
+            if self.atoms[i].name == name {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Delayed function resolutions
+// ---------------------------------------------------------------------------
+
+/#
+Function references written before the function was placed: resolved (and
+recorded as relocations) once the text section is encoded, per function in
+first-reference order.
+#/
+/# The delayed references to one function. #/
+export class DelayedEntry {
+    var function : kqtc.codegen.operand.Function
+    var positions : array<uint32>
+    var in_text : array<bool>
+    fn init(function : kqtc.codegen.operand.Function) var {
+        self.function = function
+        self.positions = []
+        self.in_text = []
+    }
+}
+
+export class DelayedFunctions {
+    var entries : array<DelayedEntry>
+    var _by_name : map<string, int32>
+
+    fn init() var {
+        self.entries = []
+        self._by_name = {}
+    }
+
+    fn add(f : kqtc.codegen.operand.Function, position : uint32, text : bool) var {
+        if not self._by_name.contains(f.name) {
+            self._by_name[f.name] = self.entries.len()
+            self.entries.append(DelayedEntry(f))
+        }
+        var e : DelayedEntry = self.entries[self._by_name[f.name]]
+        e.positions.append(position)
+        e.in_text.append(text)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/#
+The primitive a value of this type is stored as (its root type,
+restricted to what a datum can be): a typedef's base, INT32 for an enum,
+ADDRESS for a pointer / array / future / function, STRING for a sized string;
+the type itself otherwise.
+#/
+export fn root_type(var types : kqtc.codegen.types.TypeBuilder, type_id : uint32) -> uint32 {
+    var id : uint32 = type_id
+    while id >= 0x100 and types.exists(id) {
+        var t : kqtc.format.types.TypeDef = types.get(id)
+        // a library's type is external here: its declared kind says what it is stored as (an
+        // enum as an int32, a typedef as its base)
+        var k : uint8 = types.declared_kind_of(id)
+        if k == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            id = t.base_type_id
+        } else if k == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+            return cast<uint32>(kqtc.format.sections.VmType.INT32)
+        } else if k == cast<uint8>(kqtc.format.types.TypeKind.POINTER) or k == cast<uint8>(kqtc.format.types.TypeKind.ARRAY) or k == cast<uint8>(kqtc.format.types.TypeKind.FUTURE) or k == cast<uint8>(kqtc.format.types.TypeKind.STREAM) {
+            return cast<uint32>(kqtc.format.sections.VmType.ADDRESS)
+        } else if k == cast<uint8>(kqtc.format.types.TypeKind.STRING) {
+            return cast<uint32>(kqtc.format.sections.VmType.STRING)
+        } else {
+            return id
+        }
+    }
+    return id
+}
+
+/# Kind of the type a typedef chain ends at. #/
+fn _root_kind(var types : kqtc.codegen.types.TypeBuilder, type_id : uint32) -> uint8 {
+    var id : uint32 = type_id
+    while id >= 0x100 and types.exists(id) {
+        var t : kqtc.format.types.TypeDef = types.get(id)
+        if t.kind != cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            return t.kind
+        }
+        id = t.base_type_id
+    }
+    return 0
+}
+
+fn _put_atom(var atoms : array<DataAtom>, var index : map<string, int32>, atom : DataAtom) {
+    if atom.name in index {
+        atoms[index[atom.name]] = atom
+    } else {
+        index[atom.name] = atoms.len()
+        atoms.append(atom)
+    }
+}
+
+fn _pad4(var w : encoding.binary.BinaryWriter) {
+    while (w.len() & 3) != 0 {
+        w.put_u8(0)
+    }
+}
+
+/#
+Encode one datum at `offset` in `.data`. A function pointer is written as 0 and
+recorded for the linker; an external address is recorded as a reference (with
+the quirk, kept by the format, of flagging the slot at offset 0 as a text slot).
+#/
+fn _encode_atom(var w : encoding.binary.BinaryWriter, var reloc : kqtc.codegen.reloc.RelocBuilder, var delayed : DelayedFunctions, a : DataAtom, offset : uint32) {
+    var v : kqtc.codegen.operand.Operand = a.value
+    if v.kind == kqtc.codegen.operand.OperandKind.FUNCTION {
+        var f : kqtc.codegen.operand.Function = v.function
+        if f.offset < 0 {
+            if f.extern {
+                reloc.add_external_function_ref(f.name, offset, false)
+            } else {
+                delayed.add(f, offset, false)
+            }
+        } else {
+            if f.extern {
+                reloc.add_external_function_ref(f.name, offset, false)
+            } else {
+                reloc.add_function_reference(offset, f.name, false)
+            }
+        }
+        w.put_i64(0)
+        return
+    }
+    // The address of another global, external or of this object: resolved by
+    // name at link time, always as a DATA-section slot.
+    if v.kind == kqtc.codegen.operand.OperandKind.ADDRESS {
+        if v.ext_ref != "" {
+            reloc.add_external_data_ref(v.ext_ref, offset, false)
+        } else if v.global_ref != "" {
+            // the object's own global, exported or not: a global reference the linker resolves in
+            // this unit (as an external one, a global not exported would stay 0)
+            reloc.add_global_data_ref(v.global_ref, offset)
+        }
+    }
+    var c : kqtc.format.sections.PoolConstant = kqtc.format.sections.PoolConstant(a.root_type)
+    if a.root_is_function {
+        c = kqtc.format.sections.PoolConstant(cast<uint32>(kqtc.format.sections.VmType.ADDRESS))
+    }
+    c.int_value = v.value.int_value
+    c.uint_value = v.value.uint_value
+    c.float_value = v.value.float_value
+    c.bool_value = v.value.bool_value
+    c.string_value = v.value.string_value
+    kqtc.codegen.sections.write_value(w, c)
+}
+
+/#
+Write a value encoded by its own type: the integer
+fields hold a value of either signedness, taken from whichever is set.
+#/
+export fn write_value(var w : encoding.binary.BinaryWriter, c : kqtc.format.sections.PoolConstant) {
+    var t : uint32 = c.type_id
+    var u : uint64 = c.uint_value
+    if c.int_value != 0 {
+        u = cast<uint64>(c.int_value)
+    }
+    match (t) {
+        0, 4, 11: w.put_u8(cast<uint8>(u & 0xFF))
+        1, 5: w.put_u16(cast<uint16>(u & 0xFFFF))
+        2, 6, 16: w.put_u32(cast<uint32>(u & 0xFFFF_FFFF))
+        3, 7, 12, 14, 15, 17: w.put_u64(u)
+        8: w.put_f32(cast<float32>(c.float_value))
+        9: w.put_f64(c.float_value)
+        10: {
+            if c.bool_value {
+                w.put_u8(1)
+            } else {
+                w.put_u8(0)
+            }
+        }
+        13: {
+            var raw : array<uint8> = c.string_value.encode_utf8()
+            w.put_u32(cast<uint32>(raw.len()))
+            w.put_bytes(raw)
+        }
+        _: throw kqtc.format.errors.CorruptedHeaderException("unsupported value type {t}")
+    }
+}

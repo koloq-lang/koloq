@@ -1,0 +1,195 @@
+/*
+A non-blocking TLS server and its three clients, all on one thread: every socket is
+non-blocking, so each handshake advances by handshake_step and says what it waits for
+(wants_read, wants_write), and the reads and writes answer at once -- never an exception for
+a wait. A character the network cut ("é" is C3 A9, sent in two parts) is kept by
+recv_string for its next call; a large send into a peer that does not read leaves in part,
+and the rest is sent again from where it stopped; the calls that assume the wait are refused.
+
+The server's certificate and key come from the environment (cases.toml).
+*/
+
+program nonblocking_server
+
+import io
+import env
+import net.addr
+import net.socket
+import net.tls
+
+fn any_port() -> struct net.addr.SocketAddr {
+    var addr : struct net.addr.SocketAddr = {
+        ip: { text: "127.0.0.1", version: enum net.addr.IpVersion.V4 },
+        port: cast<uint16>(0)
+    }
+    return addr
+}
+
+fn main() {
+    var server_ctx : net.tls.TlsContext = net.tls.TlsContext.server(env.require("KOLOQ_TLS_TEST_CERT"), env.require("KOLOQ_TLS_TEST_KEY"))
+    var client_ctx : net.tls.TlsContext = net.tls.TlsContext.client_insecure()
+
+    var listener : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+    listener.bind(any_port())
+    listener.listen(8)
+    listener.set_blocking(false)
+    var to : struct net.addr.SocketAddr = any_port()
+    to.port = listener.local_port()
+
+    // Three clients: connected while blocking, then non-blocking for the handshake.
+    var clients : array<net.tls.TlsSocket, 0> = []
+    var c : int32 = 0
+    while c < 3 {
+        var raw : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+        raw.connect(to)
+        raw.set_blocking(false)
+        clients.append(net.tls.TlsSocket.wrap(raw, client_ctx, "localhost"))
+        c = c + 1
+    }
+    var first : bool = clients[0].handshake_step()
+    io.println("client's first step: done {first}, would_block {clients[0].would_block()}, wants_read {clients[0].wants_read()}")
+
+    // Before its handshake ends, a non-blocking session's read and send answer at once.
+    io.println("recv before the handshake: {clients[0].recv(16).len()} bytes, would_block {clients[0].would_block()}")
+    io.println("send before the handshake: {clients[0].send("x".encode_utf8())} bytes")
+
+    // One loop drives every socket: accept what waits, advance each handshake, read, answer.
+    var conns : array<net.tls.TlsSocket, 0> = []
+    var inbox : array<string> = ["", "", ""]
+    var sent_hello : array<bool> = [false, false, false]
+    var answered : int32 = 0
+    var turns : int32 = 0
+    while answered < 3 and turns < 500000 {
+        turns = turns + 1
+        if conns.len() < 3 {
+            try {
+                var raw : net.socket.Socket = listener.accept()
+                raw.set_blocking(false)
+                conns.append(net.tls.TlsSocket.wrap(raw, server_ctx))
+            } catch (e : net.socket.SocketException) {
+                if not listener.would_block() {
+                    throw e
+                }
+            }
+        }
+        var i : int32 = 0
+        while i < 3 {
+            if not sent_hello[i] and clients[i].handshake_step() {
+                if clients[i].send("hello {i}\n".encode_utf8()) > 0 {
+                    sent_hello[i] = true
+                }
+            }
+            if i < conns.len() and conns[i].handshake_step() {
+                var got : string = conns[i].recv_string(64)
+                inbox[i] = inbox[i] + got
+                if got.len() > 0 and inbox[i].ends_with("\n") {
+                    _ = conns[i].send(("echo " + inbox[i]).encode_utf8())
+                    answered = answered + 1
+                }
+            }
+            i = i + 1
+        }
+    }
+    io.println("answered {answered} clients")
+    var k : int32 = 0
+    while k < 3 {
+        var reply : string = ""
+        var spins : int32 = 0
+        while not reply.ends_with("\n") and spins < 500000 {
+            spins = spins + 1
+            reply = reply + clients[k].recv_string(64)
+        }
+        io.println("client {k} got: {reply.trim()}")
+        k = k + 1
+    }
+
+    // "é" in two parts: the first read keeps C3 for the next call.
+    _ = clients[1].send([cast<uint8>(0xC3)])
+    var part : string = ""
+    var spins : int32 = 0
+    while spins < 200 {
+        spins = spins + 1
+        part = conns[1].recv_string(64)
+    }
+    io.println("half a character: \"{part}\", would_block {conns[1].would_block()}")
+    _ = clients[1].send([cast<uint8>(0xA9), cast<uint8>(0x21)])
+    var whole : string = ""
+    spins = 0
+    while not whole.ends_with("!") and spins < 500000 {
+        spins = spins + 1
+        whole = whole + conns[1].recv_string(64)
+    }
+    io.println("completed: \"{whole}\"")
+
+    // A peer that does not read: a send leaves in part or waits, the rest again from where it
+    // stopped. The bytes are (offset % 253), made a chunk at a time.
+    var total : int32 = 1000000
+    var offset : int32 = 0
+    var chunk : array<uint8> = []
+    var chunk_at : int32 = -1
+    var waited : bool = false
+    var received : int32 = 0
+    var check_ok : bool = true
+    var rounds : int32 = 0
+    while (offset < total or received < total) and rounds < 2000000 {
+        rounds = rounds + 1
+        if offset < total {
+            // After a wait, the next send starts with the same bytes: the chunk is made again
+            // only once the offset moved.
+            if chunk_at != offset {
+                chunk = []
+                var b : int32 = offset
+                while b < total and b < offset + 16384 {
+                    chunk.append(cast<uint8>(b % 253))
+                    b = b + 1
+                }
+                chunk_at = offset
+            }
+            var n : int32 = conns[2].send(chunk)
+            if n == 0 and conns[2].would_block() {
+                waited = true
+            }
+            offset = offset + n
+        }
+        // The client reads only once the server had to wait.
+        if waited {
+            var got : array<uint8> = clients[2].recv(65536)
+            var g : int32 = 0
+            while g < got.len() {
+                if got[g] != cast<uint8>((received + g) % 253) {
+                    check_ok = false
+                }
+                g = g + 1
+            }
+            received = received + got.len()
+        }
+    }
+    io.println("large send: waited {waited}, {received} bytes received in order {check_ok}")
+
+    // The calls that assume the wait refuse a non-blocking socket.
+    try {
+        _ = conns[0].recv_exact(4)
+        io.println("recv_exact: returned")
+    } catch (e : net.tls.TlsException) {
+        io.println("recv_exact: {e.message}")
+    }
+    try {
+        _ = conns[0].reader()
+        io.println("reader: returned")
+    } catch (e : net.tls.TlsException) {
+        io.println("reader: {e.message}")
+    }
+
+    // The mode is read at each call: blocking again, recv_exact waits for its bytes.
+    conns[0].raw_socket().set_blocking(true)
+    _ = clients[0].send("WXYZ".encode_utf8())
+    io.println("blocking recv_exact: {conns[0].recv_exact(4).from_utf8()}")
+
+    var j : int32 = 0
+    while j < 3 {
+        clients[j].close()
+        conns[j].close()
+        j = j + 1
+    }
+    listener.close()
+}

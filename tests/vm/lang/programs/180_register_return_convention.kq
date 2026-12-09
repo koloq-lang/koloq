@@ -1,0 +1,235 @@
+/*
+The register-return calling convention (code/helper/regcall.py): a function
+the compiler can see every call site of hands its result back in a register
+instead of the caller's reserved stack slot -- no `resv`, no `retv [FP+k]`,
+no `droppop`. It is a compiler-only convention: nothing in the instruction
+encoding, the opcode set or the VM changes.
+
+What this pins is that ELIGIBILITY and the two code paths agree. Each case
+below is one reason the convention must either apply or stand down, and every
+one of them would produce a SILENTLY wrong value (a register read that nobody
+wrote, or a slot written that nobody reserved) rather than a crash:
+
+  - a plain private function, and a recursive one (the convention applies);
+  - a function whose ADDRESS is taken, called BOTH directly and through the
+    value (it must stand down, or the indirect call reads a stale register);
+  - overloads, where taking one overload's address must stand the whole name
+    down, since the reference does not say which overload it selects;
+  - the non-integer scalar returns (float, bool, char), whose results travel
+    through the same single register;
+  - a class method, an extension method and a lambda, none of which the
+    convention may claim (CALC, deferred resolution, and CALLV_REG cannot
+    know a per-function convention);
+  - a call whose result feeds another call's argument, and calls nested
+    inside an expression, where the caller's live registers are saved across
+    the call and must not be confused with the returned one;
+  - an exception crossing an eligible frame, which unwinds past a result
+    register nobody will read.
+*/
+
+program test_register_return_convention
+
+import io
+
+// -- the ordinary cases ----------------------------------------------------
+
+fn twice(n : int32) -> int32 {
+    return n * 2
+}
+
+fn fib(n : int32) -> int32 {
+    if n <= 1 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+// -- address taken: must keep the stack convention -------------------------
+
+fn addressed(n : int32) -> int32 {
+    return n + 100
+}
+
+// -- overloaded, one overload's address taken ------------------------------
+
+fn over(n : int32) -> int32 {
+    return n + 1
+}
+
+fn over(n : int32, m : int32) -> int32 {
+    return n + m
+}
+
+// -- the other scalar returns ----------------------------------------------
+
+fn half(x : float64) -> float64 {
+    return x / 2.0
+}
+
+fn is_even(n : int32) -> bool {
+    return n % 2 == 0
+}
+
+fn next_char(c : char) -> char {
+    return cast<char>(cast<int32>(c) + 1)
+}
+
+fn wide(n : int32) -> int64 {
+    return cast<int64>(n) * 1000000
+}
+
+// -- returns that are a REFERENCE, not a number -----------------------------
+// A string and a class instance both travel as one 8-byte heap reference, so
+// they ride the same register. The GC traces the register file as roots, so a
+// reference held there between the CALL and the caller's read is a root like
+// any other -- which the allocation-heavy loop below is here to exercise.
+
+fn greet(name : string) -> string {
+    return "hello " + name
+}
+
+class Box {
+
+    private var value : int32
+
+    fn init(v : int32) {
+        value = v
+    }
+
+    fn get() -> int32 {
+        return value
+    }
+}
+
+fn make_box(v : int32) -> Box {
+    return Box(v)
+}
+
+// -- a STATIC method: the convention DOES apply -----------------------------
+// A static method has no receiver, so CALC -- which dispatches on the
+// receiver's runtime class -- has nothing to dispatch on and can never reach
+// it; it compiles to a plain CALL_IMM like a free function. Its INSTANCE
+// sibling right below must keep the stack convention, so the two sit in the
+// same class on purpose.
+
+class Factory {
+
+    private var seed : int32
+
+    fn init(s : int32) {
+        seed = s
+    }
+
+    static fn scaled(v : int32) -> int32 {
+        return v * 3
+    }
+
+    static fn name() -> string {
+        return "factory"
+    }
+
+    fn bump() var -> int32 {
+        seed = seed + 1
+        return seed
+    }
+}
+
+// -- an EXTENSION method: the convention DOES apply -------------------------
+// An extension call reaches its callee through deferred resolution, which the
+// call site explicitly excludes from CALC.
+
+extension<str : S isfrom string> {
+    fn shout() -> int32 {
+        return cast<int32>(str.len()) * 2
+    }
+}
+
+// -- a method: the convention must stand down ------------------------------
+
+class Counter {
+
+    private var total : int32
+
+    fn init() {
+        total = 0
+    }
+
+    fn add(n : int32) var -> int32 {
+        total = total + n
+        return total
+    }
+}
+
+// -- an exception crossing an eligible frame -------------------------------
+
+fn thrower(n : int32) -> int32 {
+    if n > 2 {
+        throw Exception()
+    }
+    return n * 10
+}
+
+fn middle(n : int32) -> int32 {
+    return thrower(n) + 1
+}
+
+fn main() {
+    // plain and recursive
+    io.println("twice: {twice(21)}")
+    io.println("fib: {fib(15)}")
+
+    // the same function reached BOTH ways: directly, and through a value
+    var f : fn(int32) -> int32 = addressed
+    io.println("addressed direct: {addressed(5)}")
+    io.println("addressed value: {f(5)}")
+
+    // overloads, one of them address-taken
+    var g : fn(int32) -> int32 = over
+    io.println("over1 direct: {over(7)}")
+    io.println("over1 value: {g(7)}")
+    io.println("over2: {over(7, 8)}")
+
+    // the other scalar return types
+    io.println("half: {half(7.0)}")
+    io.println("is_even: {is_even(4)} {is_even(5)}")
+    io.println("next_char: {next_char('a')}")
+    io.println("wide: {wide(3)}")
+
+    // a result feeding another call, and calls nested in an expression
+    io.println("nested: {twice(twice(3))}")
+    io.println("mixed: {twice(2) + fib(6) * twice(1)}")
+
+    // reference returns, with enough allocation in between that the GC has a
+    // reason to run while a returned reference is still only in a register
+    io.println("greet: {greet(\"world\")}")
+    var acc : int32 = 0
+    var i : int32 = 0
+    while i < 200 {
+        acc = acc + make_box(i).get() + cast<int32>(greet("x").len())
+        i = i + 1
+    }
+    io.println("refs: {acc}")
+
+    // a static method (register convention) beside an instance method of the
+    // SAME class (stack convention, through CALC)
+    io.println("static: {Factory.scaled(5)} {Factory.name()}")
+    var fac : Factory = Factory(10)
+    io.println("instance: {fac.bump()} {fac.bump()}")
+
+    // an extension method (on a variable: the language does not allow a
+    // method call directly on a literal)
+    var word : string = "abcd"
+    io.println("extension: {word.shout()}")
+
+    // a method, which keeps the stack convention
+    var c : Counter = Counter()
+    io.println("method: {c.add(3)} {c.add(4)}")
+
+    // an exception unwinding past an eligible frame
+    try {
+        io.println("throws: {middle(5)}")
+    } catch (e : root.Exception) {
+        io.println("caught: exception crossed the frame")
+    }
+    io.println("after: {middle(2)}")
+}

@@ -1,0 +1,1599 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The language server: its state, the messages it answers, and its loop.
+
+The life of a server, as the protocol sets it: `initialize` first -- before it a
+request is refused (`ServerNotInitialized`) and a notification dropped, `exit`
+aside --, then any request, then `shutdown`, after which a request is an
+`InvalidRequest`, and `exit`, which ends the process: code 0 after `shutdown`,
+1 without it. The end of the input ends it the same way. A request the server
+does not know is answered `MethodNotFound`; a notification it does not know is
+dropped.
+
+The messages are handled one at a time, in their order. A failure while
+handling a request answers it with `InternalError` and the server goes on.
+
+The analyses belong to units (`kqtc.lsp.unit`, each the files the type check
+checks at once): each open document is routed to the unit of its directory and header, which
+answers the requests that need an analysis with the JSON of the response, encoded; the
+server keeps the documents, the routing and the protocol's life. With `--sync` a unit is
+called in place; otherwise each lives in an actor of its own (`UnitActor`), started at
+the first request on one of its documents, a new actor per version of its texts, and only strings cross: the texts and the
+requests to it, the answers and the diagnostics back. At most `max_units` units are
+alive (the least recently used stopped, analysed again when needed) and at most
+`max_analyses` analyse at once.
+
+@since 1.0
+#/
+module kqtc.lsp.server
+
+import io.file
+import kqtc.names
+import os
+import sys
+import kqtc.driver
+import kqtc.lsp.analysis
+import kqtc.lsp.features
+import kqtc.lsp.rpc
+import kqtc.lsp.unit
+import kqtc.lsp.workspace
+import encoding.json
+
+/# What the server is started with (`tools/kqlsp`). #/
+export class ServerOptions {
+    /# Each change analysed before the next message is read: what the tests need to be repeatable. #/
+    var sync : bool
+    /# A file every message read and written is appended to, "" for none. #/
+    var log : string
+
+    fn init() var {
+        self.sync = false
+        self.log = ""
+    }
+}
+
+/#
+An actor of a unit: one version of the unit's analyses (`UnitActor`), and the documents
+it has the text of -- an analysis of each sent to it, or taken from its analysis.
+#/
+export class UnitVersion {
+    /# Its number among the actors the server started: what its messages name it by. #/
+    var id : string
+    var actor : UnitActor
+    var known : map<string, bool>
+
+    fn init(id : string, actor : UnitActor) var {
+        self.id = id
+        self.actor = actor
+        self.known = {}
+    }
+}
+
+/#
+A unit as the server holds it. With `--sync`, the unit itself (`unit`), called in place,
+and the documents it has analysed (`known`). Otherwise its versions:
+`current`, the actor that answers; `next`, an actor analysing a newer text -- requests
+that edit or move by positions wait for it in its mailbox, the others go on to `current`
+--; the documents changed while `next` analyses (`late`: the newest text of each, in
+one more version once it is done); the documents being added to a version (`adding`);
+and the requests the server holds until one of those is sent.
+#/
+export class UnitRef {
+    var key : string
+    var unit : kqtc.lsp.unit.Unit
+    var known : map<string, bool>
+    var current : UnitVersion
+    var has_current : bool
+    var next : UnitVersion
+    var has_next : bool
+    var late : array<string>
+    var adding : map<string, bool>
+    /# The requests held, encoded, in their order, and their ids (encoded): what a cancellation names. #/
+    var held : array<string>
+    var held_ids : array<string>
+    /# When it was last used, on the server's clock: the least recently used is stopped first. #/
+    var used : int64
+    /# Out of the server's units: its actors stopped. #/
+    var retired : bool
+
+    fn init(key : string, unit : kqtc.lsp.unit.Unit) var {
+        self.key = key
+        self.unit = unit
+        self.known = {}
+        self.has_current = false
+        self.has_next = false
+        self.late = []
+        self.adding = {}
+        self.held = []
+        self.held_ids = []
+        self.used = 0
+        self.retired = false
+    }
+
+    /# Whether a version of the unit has the text of the document `uri`. #/
+    fn knows(uri : string) -> bool {
+        return (self.has_current and uri in self.current.known) or (self.has_next and uri in self.next.known)
+    }
+
+    /# The actor of the version analysing (`next` true, `has_next` first), or of the current one. #/
+    fn actor_of(next : bool) -> UnitActor {
+        if next {
+            return self.next.actor
+        }
+        return self.current.actor
+    }
+
+    /# Whether nothing of the unit is under way: no analysis, no document waiting or being added, no request held. #/
+    fn idle() -> bool {
+        return not self.has_next and self.late.len() == 0 and self.adding.len() == 0 and self.held.len() == 0
+    }
+}
+
+/#
+A request of references fanned out to other units: the locations
+found so far, the answers still expected, and the search's object file (removed once
+all are in). A cancelled one answers nothing more; its parts still come back.
+#/
+export class Fanout {
+    var locations : encoding.json.JsonValue
+    var expected : int32
+    var fresh : string
+    var cancelled : bool
+    /# The search, as the units take it: the declaration's key (`key_to_json`) and the module of `fresh`. #/
+    var key : string
+    var building_module : string
+
+    fn init(locations : encoding.json.JsonValue, key : string, fresh : string, building_module : string) var {
+        self.locations = locations
+        self.expected = 0
+        self.fresh = fresh
+        self.cancelled = false
+        self.key = key
+        self.building_module = building_module
+    }
+}
+
+/#
+The state of the server: the open documents, the units that own their analyses
+(`UnitRef`), each document routed to its unit, and what is left to write.
+#/
+export class Server {
+    var options : ServerOptions
+    var initialized : bool
+    var shutdown : bool
+    var exited : bool
+    var exit_code : int32
+    var documents : kqtc.lsp.workspace.Documents
+    /# The most consecutive blank lines formatting keeps: `initializationOptions.koloq.format.keepConsecutiveBlankLines`, 1 by default. #/
+    var blank_lines : int32
+    /# The messages to write, in order, encoded. #/
+    var outgoing : array<string>
+    /# What every unit answers with: the encoding, the documentation, the libraries. #/
+    var context : kqtc.lsp.unit.UnitContext
+    /# The units alive, by key (`unit_key`), and the key of the unit of each open document, by URI. #/
+    var units : map<string, UnitRef>
+    var unit_of : map<string, string>
+    /# The unit of each actor that may still send something, by the actor's id. #/
+    var by_id : map<string, UnitRef>
+    var next_id : int64
+    var clock : int64
+    /# At most this many units alive: `initializationOptions.koloq.maxUnits`, 4 by default. #/
+    var max_units : int32
+    /# At most this many units analysing at once: the processors but one, left to the server's actor. #/
+    var max_analyses : int32
+    var analyses_running : int32
+    /# The keys of the units waiting for a place to analyse, in order. #/
+    var queued : array<string>
+    /# The diagnostics last published, by URI. #/
+    var published : map<string, string>
+    /# The diagnostics published on each policy file that does not read (`KQC-E377`), by URI. #/
+    var policy_published : map<string, string>
+    /#
+     The documents analysed again without having changed (a unit started again, the other
+     files of a unit analysed in a new version): their diagnostics published only if they
+     changed.
+    #/
+    var quiet : map<string, bool>
+    /# The ids (encoded) of the requests sent to a unit's actor not answered yet, and of those cancelled since. #/
+    var outstanding : map<string, bool>
+    var cancelled : map<string, bool>
+    /# The libraries of the documents' projects, for the code actions. #/
+    var lib_dirs : kqtc.lsp.unit.LibDirs
+    /#
+     The references requests fanned out, by request id (encoded); and the units not alive
+     to search for them, each by a short-lived actor (`ScanActor`) when a place frees:
+     the request and the unit's first file.
+    #/
+    var fanouts : map<string, Fanout>
+    var scan_requests : array<string>
+    var scan_files : array<string>
+    /#
+     Whether the editor watches the files the server registers (`client/registerCapability`,
+     `workspace.didChangeWatchedFiles.dynamicRegistration`): set by `initialize`, used at
+     `initialized`.
+    #/
+    var watch_files : bool
+    /# Without `--sync`: the server's actor, where the units' actors answer. #/
+    var reply_to : ServerActor
+    var has_reply : bool
+
+    fn init(options : ServerOptions) var {
+        self.options = options
+        self.initialized = false
+        self.shutdown = false
+        self.exited = false
+        self.exit_code = 0
+        self.documents = kqtc.lsp.workspace.Documents()
+        self.blank_lines = 1
+        self.watch_files = false
+        self.outgoing = []
+        self.context = kqtc.lsp.unit.UnitContext()
+        self.units = {}
+        self.unit_of = {}
+        self.by_id = {}
+        self.next_id = 0
+        self.clock = 0
+        self.max_units = 4
+        self.max_analyses = sys.cpu_count() - 1
+        if self.max_analyses < 1 {
+            self.max_analyses = 1
+        }
+        self.analyses_running = 0
+        self.queued = []
+        self.published = {}
+        self.policy_published = {}
+        self.quiet = {}
+        self.outstanding = {}
+        self.cancelled = {}
+        self.lib_dirs = kqtc.lsp.unit.LibDirs()
+        self.fanouts = {}
+        self.scan_requests = []
+        self.scan_files = []
+        self.has_reply = false
+        for var d in kqtc.names.env("LIB_SRC", "").split(kqtc.driver.list_separator()) {
+            if d.len() > 0 {
+                self.context.library_sources.append(d)
+            }
+        }
+    }
+
+    /# Write the message `m` (after the ones before it). #/
+    fn _out(m : encoding.json.JsonValue) var {
+        self.outgoing.append(encoding.json.stringify(m))
+    }
+
+    /#
+     The policy files of the open documents' packages that do not read or are not valid: the
+     error at its line in the file (`KQC-E377`), published when it is new or changed, and
+     taken back once the file reads (the documents are checked without it meanwhile).
+    #/
+    fn _policy_diagnostics() var {
+        for var uri in self.documents.uris() {
+            _ = self.lib_dirs.policies(kqtc.lsp.workspace.path_of(uri))
+        }
+        var now : map<string, bool> = {}
+        for var file in self.lib_dirs.unreadable.keys() {
+            var uri : string = kqtc.lsp.workspace.uri_of(file)
+            now[uri] = true
+            var lines : array<string> = []
+            try {
+                lines = io.file.read_file(file).split("\n")
+            } catch (e : root.Exception) {
+                // a file gone: the diagnostic on its first line
+            }
+            var m : string = encoding.json.stringify(kqtc.lsp.features.policy_diagnostics(uri, lines, self.lib_dirs.unreadable_lines[file], self.lib_dirs.unreadable[file], self.context.position_encoding))
+            if not (uri in self.policy_published and self.policy_published[uri] == m) {
+                self.policy_published[uri] = m
+                self.outgoing.append(m)
+            }
+        }
+        for var uri in self.policy_published.keys() {
+            if not now.contains(uri) {
+                _ = self.policy_published.remove(uri)
+                self._out(kqtc.lsp.features.no_diagnostics(uri))
+            }
+        }
+    }
+
+    /# Whether the units live in actors: without `--sync`, once the server runs in its own. #/
+    fn _actors() -> bool {
+        return not self.options.sync and self.has_reply
+    }
+
+    /#
+     Publish the diagnostics `m` of the open document `uri` (encoded; "" for none) -- for
+     a document analysed again without having changed (`quiet`), only if they changed.
+    #/
+    fn _publish(uri : string, m : string) var {
+        if m.len() == 0 or not self.documents.has(uri) {
+            return
+        }
+        if uri in self.quiet {
+            _ = self.quiet.remove(uri)
+            if uri in self.published and self.published[uri] == m {
+                return
+            }
+        }
+        self.published[uri] = m
+        self.outgoing.append(m)
+    }
+
+    /#
+     The unit of the open document `uri` as its text is now (`unit_key`), made when there
+     is none -- the least recently used then stopped past `max_units` --: a document whose
+     header changed leaves the unit it was in.
+    #/
+    fn _unit(uri : string) var -> UnitRef {
+        var doc : kqtc.lsp.workspace.Document = self.documents.get(uri)
+        var key : string = kqtc.lsp.unit.unit_key(kqtc.lsp.workspace.path_of(uri), doc.text)
+        if uri in self.unit_of and self.unit_of[uri] != key {
+            self._leave(uri)
+        }
+        self.unit_of[uri] = key
+        if not self.units.contains(key) {
+            self.units[key] = UnitRef(key, kqtc.lsp.unit.Unit(key, self.context))
+            self._bound(key)
+        }
+        var ref : UnitRef = self.units[key]
+        self.clock = self.clock + 1
+        ref.used = self.clock
+        return ref
+    }
+
+    /#
+     At most `max_units` units alive, `kept` aside: the least recently used stopped -- not
+     one with something under way (`UnitRef.idle`), which stays until it is done.
+    #/
+    fn _bound(kept : string) var {
+        while self.units.len() > self.max_units {
+            var oldest : string = ""
+            var at : int64 = 0
+            for var key in self.units.keys() {
+                var ref : UnitRef = self.units[key]
+                if key != kept and ref.idle() and (oldest.len() == 0 or ref.used < at) {
+                    oldest = key
+                    at = ref.used
+                }
+            }
+            if oldest.len() == 0 {
+                return
+            }
+            self._retire(oldest)
+        }
+    }
+
+    /#
+     The unit `key` out of the units alive, its actors stopped after the messages sent to
+     them before -- an analysis running still sends its end, which frees its place. Its
+     documents go to a new unit when one is needed.
+    #/
+    fn _retire(key : string) var {
+        var ref : UnitRef = self.units[key]
+        _ = self.units.remove(key)
+        ref.retired = true
+        if ref.has_current {
+            self._stop(ref.current)
+            ref.has_current = false
+        }
+        if ref.has_next {
+            ref.next.actor.finish()
+        }
+    }
+
+    /# The actor of the version `v` stopped, after the messages sent to it before. #/
+    fn _stop(v : UnitVersion) var {
+        if v.id in self.by_id {
+            _ = self.by_id.remove(v.id)
+        }
+        v.actor.finish()
+    }
+
+    /# The document `uri` out of its unit (the unit stays, for the bound `max_units` to stop). #/
+    fn _leave(uri : string) var {
+        if not self.unit_of.contains(uri) {
+            return
+        }
+        var key : string = self.unit_of[uri]
+        _ = self.unit_of.remove(uri)
+        if not self.units.contains(key) {
+            return
+        }
+        var ref : UnitRef = self.units[key]
+        if not self._actors() {
+            if uri in ref.known {
+                _ = ref.known.remove(uri)
+            }
+            ref.unit.close(uri)
+            return
+        }
+        if uri in ref.adding {
+            _ = ref.adding.remove(uri)
+        }
+        if ref.has_current and uri in ref.current.known {
+            _ = ref.current.known.remove(uri)
+            ref.current.actor.close(clone uri)
+        }
+        if ref.has_next and uri in ref.next.known {
+            _ = ref.next.known.remove(uri)
+            ref.next.actor.close(clone uri)
+        }
+    }
+
+    /#
+     Analyse the open document `uri` as it is now: in place with `--sync`; otherwise in a
+     new version of its unit (`_version`) -- once the one analysing is done, or a place
+     frees (`max_analyses`), the newest text then.
+    #/
+    fn analyse(uri : string) var {
+        if not self.documents.has(uri) {
+            return
+        }
+        var ref : UnitRef = self._unit(uri)
+        if not self._actors() {
+            var doc : kqtc.lsp.workspace.Document = self.documents.get(uri)
+            ref.known[uri] = true
+            self._publish(uri, ref.unit.analyse(uri, doc.version, doc.text, self._open_texts()))
+            // The unit analysed again: the other documents of it it has, as a new version has them (`_version`).
+            var again : bool = not ref.unit.reused
+            for var other in self.documents.uris() {
+                if again and other != uri and other in ref.known and other in self.unit_of and self.unit_of[other] == ref.key {
+                    var o : kqtc.lsp.workspace.Document = self.documents.get(other)
+                    self.quiet[other] = true
+                    self._publish(other, ref.unit.analyse(other, o.version, o.text, self._open_texts()))
+                }
+            }
+            return
+        }
+        if ref.has_next or ref.late.len() > 0 or self.analyses_running >= self.max_analyses {
+            if not ref.late.contains(uri) {
+                ref.late.append(uri)
+            }
+            if not ref.has_next and not self.queued.contains(ref.key) {
+                self.queued.append(ref.key)
+            }
+            return
+        }
+        var changed : array<string> = [uri]
+        self._version(ref, changed)
+    }
+
+    /#
+     Analyse the open documents `uris` as they are now, one version per unit: each of a
+     unit's documents in it.
+    #/
+    fn _analyse_all(uris : array<string>) var {
+        if not self._actors() {
+            for var uri in uris {
+                self.analyse(uri)
+            }
+            return
+        }
+        var keys : array<string> = []
+        var by_key : map<string, array<string>> = {}
+        for var uri in uris {
+            if self.documents.has(uri) {
+                var ref : UnitRef = self._unit(uri)
+                if not by_key.contains(ref.key) {
+                    keys.append(ref.key)
+                    by_key[ref.key] = []
+                }
+                var group : array<string> = by_key[ref.key]
+                group.append(uri)
+                by_key[ref.key] = group
+            }
+        }
+        for var key in keys {
+            if not self.units.contains(key) {
+                continue
+            }
+            var ref : UnitRef = self.units[key]
+            if ref.has_next or ref.late.len() > 0 or self.analyses_running >= self.max_analyses {
+                for var uri in by_key[key] {
+                    if not ref.late.contains(uri) {
+                        ref.late.append(uri)
+                    }
+                }
+                if not ref.has_next and not self.queued.contains(key) {
+                    self.queued.append(key)
+                }
+            } else {
+                self._version(ref, by_key[key])
+            }
+        }
+    }
+
+    /#
+     A new version of the unit `ref`: an actor that analyses the documents `changed`, then
+     the other open documents of the unit a version has (taken from that analysis, their
+     diagnostics published only if they changed), and says when it is done
+     (`UnitActor.ready`). Each gets the texts of the open documents: copies, its own.
+    #/
+    fn _version(var ref : UnitRef, changed : array<string>) var {
+        self.next_id = self.next_id + 1
+        var id : string = "{self.next_id}"
+        var actor : UnitActor = spawn<UnitActor>(clone id, clone ref.key, self.context.position_encoding, clone self.context.docs_base_url,
+                                                  clone self.context.library_sources, self.reply_to)
+        var v : UnitVersion = UnitVersion(id, actor)
+        var docs : array<string> = []
+        for var uri in changed {
+            if self.documents.has(uri) and not docs.contains(uri) {
+                docs.append(uri)
+            }
+        }
+        for var uri in self.documents.uris() {
+            if not docs.contains(uri) and uri in self.unit_of and self.unit_of[uri] == ref.key and ref.knows(uri) {
+                self.quiet[uri] = true
+                docs.append(uri)
+            }
+        }
+        for var uri in docs {
+            v.known[uri] = true
+            var doc : kqtc.lsp.workspace.Document = self.documents.get(uri)
+            var name : string = clone uri
+            var text : string = clone doc.text
+            var open : map<string, string> = clone self._open_texts()
+            v.actor.analyse(mov name, doc.version, mov text, mov open)
+        }
+        v.actor.ready()
+        ref.next = v
+        ref.has_next = true
+        self.by_id[id] = ref
+        self.analyses_running = self.analyses_running + 1
+    }
+
+    /#
+     Add the open document `uri` to the version of the unit `ref` that will answer --
+     the one analysing, else the current --: it takes it from its analysis when it covers
+     the same text (`Unit.reuse`, the bodies of the file added), else analyses it
+     (`added` when done). A unit with no version analyses it in a new one.
+    #/
+    fn _add(var ref : UnitRef, uri : string) var {
+        if not ref.has_next and not ref.has_current {
+            self.analyse(uri)
+            return
+        }
+        ref.adding[uri] = true
+        var doc : kqtc.lsp.workspace.Document = self.documents.get(uri)
+        var name : string = clone uri
+        var text : string = clone doc.text
+        var open : map<string, string> = clone self._open_texts()
+        var target : UnitActor = ref.actor_of(ref.has_next)
+        target.add(mov name, doc.version, mov text, mov open)
+    }
+
+    /# The diagnostics `m` of the document `uri` from the actor `id`: published when its unit still holds the document. #/
+    fn diagnostics(id : string, uri : string, m : string) var {
+        if not self.by_id.contains(id) {
+            return
+        }
+        var ref : UnitRef = self.by_id[id]
+        if ref.retired or not self.unit_of.contains(uri) or self.unit_of[uri] != ref.key {
+            return
+        }
+        self._publish(uri, m)
+    }
+
+    /# The document `uri` added by the actor `id` (`_add`): that version has it. #/
+    fn added(id : string, uri : string) var {
+        if not self.by_id.contains(id) {
+            return
+        }
+        var ref : UnitRef = self.by_id[id]
+        if ref.retired {
+            return
+        }
+        if uri in ref.adding {
+            _ = ref.adding.remove(uri)
+        }
+        if ref.has_current and ref.current.id == id {
+            ref.current.known[uri] = true
+        } else if ref.has_next and ref.next.id == id {
+            ref.next.known[uri] = true
+        }
+        self._release(ref)
+    }
+
+    /#
+     The actor `id` has analysed its version: it becomes the unit's current one, the
+     previous one stopped after the requests it was sent; the documents changed meanwhile
+     go to one more version; its place goes to them, or to the next unit waiting.
+    #/
+    fn ready(id : string) var {
+        if not self.by_id.contains(id) {
+            return
+        }
+        var ref : UnitRef = self.by_id[id]
+        self.analyses_running = self.analyses_running - 1
+        if ref.retired or not ref.has_next or ref.next.id != id {
+            _ = self.by_id.remove(id)
+        } else {
+            if ref.has_current {
+                self._stop(ref.current)
+            }
+            ref.current = ref.next
+            ref.has_current = true
+            ref.has_next = false
+            if ref.late.len() > 0 {
+                var late : array<string> = ref.late
+                ref.late = []
+                self._version(ref, late)
+            }
+            self._release(ref)
+        }
+        self._start_waiting()
+    }
+
+    /# The places free (`max_analyses`) given to the units waiting, then to the searches of references waiting. #/
+    fn _start_waiting() var {
+        while self.queued.len() > 0 and self.analyses_running < self.max_analyses {
+            var key : string = self.queued[0]
+            self.queued = self.queued[1:]
+            if key in self.units and not self.units[key].has_next and self.units[key].late.len() > 0 {
+                var waiting : UnitRef = self.units[key]
+                var late : array<string> = waiting.late
+                waiting.late = []
+                self._version(waiting, late)
+                self._release(waiting)
+            }
+        }
+        while self.scan_requests.len() > 0 and self.analyses_running < self.max_analyses {
+            var request : string = self.scan_requests[0]
+            var file : string = self.scan_files[0]
+            self.scan_requests = self.scan_requests[1:]
+            self.scan_files = self.scan_files[1:]
+            if not self.fanouts.contains(request) or self.fanouts[request].cancelled {
+                self._part_done(request)
+                continue
+            }
+            var f : Fanout = self.fanouts[request]
+            self.analyses_running = self.analyses_running + 1
+            var actor : ScanActor = spawn<ScanActor>(self.reply_to)
+            var open : map<string, string> = clone self._open_texts()
+            actor.scan(clone request, clone file, clone f.key, clone f.fresh, clone f.building_module, mov open, self.context.position_encoding)
+        }
+    }
+
+    /#
+     The answer `m` of a unit's actor to the references request `key`, with the search
+     to make in the other units (`plan`, `Unit.plan`): the units alive search their own
+     analysis (`UnitActor.search`), the others are searched by short-lived actors; the
+     request is answered when all are in (`found`).
+    #/
+    fn fan_out(key : string, m : string, plan : string) var {
+        var p : encoding.json.JsonValue = encoding.json.parse(plan)
+        if key in self.cancelled {
+            _ = self.cancelled.remove(key)
+            kqtc.lsp.features.remove_fresh(p.get("fresh").as_string())
+            return
+        }
+        if key in self.outstanding {
+            _ = self.outstanding.remove(key)
+        }
+        var answer : encoding.json.JsonValue = encoding.json.parse(m)
+        if not answer.has("result") or not answer.get("result").is_array() {
+            self.outgoing.append(m)
+            kqtc.lsp.features.remove_fresh(p.get("fresh").as_string())
+            return
+        }
+        var f : Fanout = Fanout(answer.get("result"), p.get("key").as_string(), p.get("fresh").as_string(), p.get("module").as_string())
+        self.fanouts[key] = f
+        var units : encoding.json.JsonValue = p.get("units")
+        var files : encoding.json.JsonValue = p.get("files")
+        var i : int32 = 0
+        while i < units.len() {
+            var unit : string = units.at(i).as_string()
+            f.expected = f.expected + 1
+            if unit in self.units and self.units[unit].has_current {
+                self.units[unit].current.actor.search(clone key, clone f.key)
+            } else {
+                self.scan_requests.append(key)
+                self.scan_files.append(files.at(i).as_string())
+            }
+            i = i + 1
+        }
+        self._start_waiting()
+    }
+
+    /#
+     The locations `m` (encoded) of a part of the references request `key`: from a unit
+     alive, or from a short-lived actor (`scan`, its place freed; `failure` when its unit
+     could not be searched: the answer partial, said in the log).
+    #/
+    fn found(key : string, m : string, scan : bool, failure : string) var {
+        if scan {
+            self.analyses_running = self.analyses_running - 1
+        }
+        if failure.len() > 0 {
+            self._log("references: a unit not searched: " + failure)
+        }
+        if key in self.fanouts and not self.fanouts[key].cancelled {
+            var f : Fanout = self.fanouts[key]
+            f.locations = kqtc.lsp.unit.merged_locations(f.locations, encoding.json.parse(m))
+        }
+        self._part_done(key)
+        if scan {
+            self._start_waiting()
+        }
+    }
+
+    /# A part of the references request `key` in: answered when it was the last, its object file removed. #/
+    fn _part_done(key : string) var {
+        if not self.fanouts.contains(key) {
+            return
+        }
+        var f : Fanout = self.fanouts[key]
+        f.expected = f.expected - 1
+        if f.expected > 0 {
+            return
+        }
+        _ = self.fanouts.remove(key)
+        kqtc.lsp.features.remove_fresh(f.fresh)
+        if not f.cancelled {
+            self._out(kqtc.lsp.rpc.response(encoding.json.parse(key), f.locations))
+        }
+    }
+
+    /# Take again the requests the unit `ref` held: each goes on, or is held again. #/
+    fn _release(var ref : UnitRef) var {
+        if ref.held.len() == 0 {
+            return
+        }
+        var held : array<string> = ref.held
+        ref.held = []
+        ref.held_ids = []
+        for var body in held {
+            self.handle(encoding.json.parse(body))
+        }
+    }
+
+    /# The answer `m` of a unit's actor to the request `key` (its id, encoded): written, unless it was cancelled. #/
+    fn answered(key : string, m : string) var {
+        if key in self.cancelled {
+            _ = self.cancelled.remove(key)
+            return
+        }
+        if key in self.outstanding {
+            _ = self.outstanding.remove(key)
+        }
+        self.outgoing.append(m)
+    }
+
+    /#
+     `$/cancelRequest` of the request `id`: answered at once `RequestCancelled` when a
+     unit has it -- held, or sent and not answered (its answer then dropped). A request
+     answered already, or unknown, is left alone.
+    #/
+    fn cancel(id : encoding.json.JsonValue) var {
+        var key : string = encoding.json.stringify(id)
+        if key in self.outstanding {
+            _ = self.outstanding.remove(key)
+            self.cancelled[key] = true
+            self._out(kqtc.lsp.rpc.error(id, kqtc.lsp.rpc.REQUEST_CANCELLED, "the request was cancelled"))
+            return
+        }
+        if key in self.fanouts and not self.fanouts[key].cancelled {
+            self.fanouts[key].cancelled = true
+            self._out(kqtc.lsp.rpc.error(id, kqtc.lsp.rpc.REQUEST_CANCELLED, "the request was cancelled"))
+            return
+        }
+        for var k in self.units.keys() {
+            var ref : UnitRef = self.units[k]
+            var at : int32 = -1
+            var j : int32 = 0
+            while j < ref.held_ids.len() {
+                if ref.held_ids[j] == key {
+                    at = j
+                }
+                j = j + 1
+            }
+            if at >= 0 {
+                var held : array<string> = []
+                var ids : array<string> = []
+                var i : int32 = 0
+                while i < ref.held.len() {
+                    if i != at {
+                        held.append(ref.held[i])
+                        ids.append(ref.held_ids[i])
+                    }
+                    i = i + 1
+                }
+                ref.held = held
+                ref.held_ids = ids
+                self._out(kqtc.lsp.rpc.error(id, kqtc.lsp.rpc.REQUEST_CANCELLED, "the request was cancelled"))
+                return
+            }
+        }
+    }
+
+    /# Whether the document `uri` has been analysed: for the tests, in place. #/
+    fn has_analysis(uri : string) -> bool {
+        return uri in self.unit_of and self.unit_of[uri] in self.units and self.units[self.unit_of[uri]].unit.has_analysis(uri)
+    }
+
+    /# The analysis the document `uri` is answered from (`has_analysis` first): for the tests, in place. #/
+    fn analysis_for(uri : string) -> kqtc.lsp.analysis.Analysis {
+        return self.units[self.unit_of[uri]].unit.analysis_for(uri)
+    }
+
+    /# Handle the message `message`; what it gives to write goes to `outgoing`. #/
+    fn handle(message : encoding.json.JsonValue) var {
+        var method : string = kqtc.lsp.rpc.method_of(message)
+        var request : bool = kqtc.lsp.rpc.is_request(message)
+        if method.len() == 0 {
+            // An answer to a request of ours (none yet), or no message at all.
+            if message.is_object() and not message.has("result") and not message.has("error") {
+                self._out(kqtc.lsp.rpc.error(encoding.json.json_null(), kqtc.lsp.rpc.INVALID_REQUEST, "a message has a method"))
+            }
+            return
+        }
+        if method == "exit" {
+            self.exited = true
+            self.exit_code = 1
+            if self.shutdown {
+                self.exit_code = 0
+            }
+            return
+        }
+        if not self.initialized and method != "initialize" {
+            if request {
+                self._out(kqtc.lsp.rpc.error(message.get("id"), kqtc.lsp.rpc.SERVER_NOT_INITIALIZED, "the server is not initialized"))
+            }
+            return
+        }
+        if self.shutdown {
+            if request {
+                self._out(kqtc.lsp.rpc.error(message.get("id"), kqtc.lsp.rpc.INVALID_REQUEST, "the server is shut down"))
+            }
+            return
+        }
+        var params : encoding.json.JsonValue = kqtc.lsp.rpc.params_of(message)
+        if request {
+            self._answer(message, method, params)
+        } else {
+            try {
+                self._notification(method, params)
+            } catch (e : root.Exception) {
+                self._log("error in " + method + ": " + e.what())
+            }
+        }
+    }
+
+    /# Answer the request `message` (`method`, `params`): a failure is answered `InternalError`. #/
+    fn _answer(message : encoding.json.JsonValue, method : string, params : encoding.json.JsonValue) var {
+        try {
+            self._request(message, method, params)
+        } catch (e : root.Exception) {
+            self._out(kqtc.lsp.rpc.error(message.get("id"), kqtc.lsp.rpc.INTERNAL_ERROR, method + ": " + e.what()))
+        }
+    }
+
+    /#
+     Hand the request `message` (`method`, `params`) to the unit of its open document, which
+     answers it from its analysis -- the document added to the unit first when no version
+     has its text (its first request, or the unit stopped since). In an actor
+     (a unit's version): a request that edits or moves by positions (`needs_current_analysis`) goes
+     to the version analysing, if any, and waits in its mailbox -- an older analysis would
+     name the lines an older text had --, and is held while the unit has documents changed
+     that no version analyses yet; hover, completion, signature help and the others, asked
+     while typing, go to the current version, answered at once from the last analysis. A
+     request on a document being added waits for it.
+    #/
+    fn _route(message : encoding.json.JsonValue, method : string, params : encoding.json.JsonValue) var {
+        var id : encoding.json.JsonValue = message.get("id")
+        var uri : string = kqtc.lsp.unit.text_document_uri(params)
+        if not self.documents.has(uri) {
+            if method == "textDocument/prepareRename" or method == "textDocument/rename" {
+                self._out(kqtc.lsp.rpc.error(id, kqtc.lsp.rpc.REQUEST_FAILED, "The document is not open"))
+            } else {
+                self._out(kqtc.lsp.rpc.response(id, encoding.json.json_null()))
+            }
+            return
+        }
+        var ref : UnitRef = self._unit(uri)
+        if not self._actors() {
+            if not ref.known.contains(uri) {
+                self.quiet[uri] = true
+                self.analyse(uri)
+            }
+            self.outgoing.append(ref.unit.answer(id, method, params))
+            return
+        }
+        if not ref.knows(uri) and not ref.adding.contains(uri) and not ref.late.contains(uri) {
+            self.quiet[uri] = true
+            self._add(ref, uri)
+        }
+        var key : string = encoding.json.stringify(id)
+        var body : string = encoding.json.stringify(message)
+        var current : bool = ref.has_current and uri in ref.current.known
+        var next : bool = ref.has_next and uri in ref.next.known
+        if kqtc.lsp.unit.needs_current_analysis(method) {
+            current = current and not ref.has_next
+            if ref.late.len() > 0 {
+                current = false
+                next = false
+            }
+        }
+        if uri in ref.adding or (not current and not next) {
+            ref.held.append(body)
+            ref.held_ids.append(key)
+            return
+        }
+        self.outstanding[key] = true
+        var target : UnitActor = ref.actor_of(not current or (kqtc.lsp.unit.needs_current_analysis(method) and next))
+        target.request(mov body)
+    }
+
+    /# Where the imports of the open document `uri` are searched: its project's libraries, then the server's. #/
+    fn _lib_dirs(uri : string) var -> array<string> {
+        var dirs : array<string> = []
+        dirs.extend(self.lib_dirs.of(kqtc.lsp.workspace.path_of(uri)))
+        for var d in self.context.imports.lib_dirs {
+            if not dirs.contains(d) {
+                dirs.append(d)
+            }
+        }
+        return dirs
+    }
+
+    /# Answer the request `message` (`method`) with its parameters `params`. #/
+    fn _request(message : encoding.json.JsonValue, method : string, params : encoding.json.JsonValue) var {
+        var id : encoding.json.JsonValue = message.get("id")
+        if method == "initialize" {
+            if self.initialized {
+                self._out(kqtc.lsp.rpc.error(id, kqtc.lsp.rpc.INVALID_REQUEST, "the server is already initialized"))
+                return
+            }
+            self._out(kqtc.lsp.rpc.response(id, self._initialize(params)))
+            self.initialized = true
+            return
+        }
+        if method == "shutdown" {
+            self.shutdown = true
+            self._out(kqtc.lsp.rpc.response(id, encoding.json.json_null()))
+            return
+        }
+        if method == "nxlsp/text" {
+            // For the tests: the text of an open document as the server has it.
+            var uri : string = kqtc.lsp.unit.text_document_uri(params)
+            var answer : encoding.json.JsonValue = encoding.json.json_null()
+            if self.documents.has(uri) {
+                answer = encoding.json.json_string(self.documents.get(uri).text)
+            }
+            self._out(kqtc.lsp.rpc.response(id, answer))
+            return
+        }
+        if kqtc.lsp.unit.needs_analysis(method) or method == "nxlsp/analysis" or method == "nxlsp/nodeAt" {
+            // Answered by the unit of the document, from its analysis.
+            self._route(message, method, params)
+            return
+        }
+        if method == "textDocument/codeAction" {
+            // On the text as it is now and the diagnostics the editor sends back.
+            var uri : string = kqtc.lsp.unit.text_document_uri(params)
+            var answer : encoding.json.JsonValue = encoding.json.json_array()
+            if self.documents.has(uri) {
+                answer = kqtc.lsp.features.code_actions(uri, self.documents.get(uri).text, params, self._lib_dirs(uri), self.context.position_encoding)
+            }
+            self._out(kqtc.lsp.rpc.response(id, answer))
+            return
+        }
+        if method == "textDocument/formatting" or method == "textDocument/rangeFormatting" {
+            // On the text as it is now: no analysis needed. None on a syntax error.
+            var uri : string = kqtc.lsp.unit.text_document_uri(params)
+            var answer : encoding.json.JsonValue = encoding.json.json_null()
+            if self.documents.has(uri) {
+                var text : string = self.documents.get(uri).text
+                var unit : string = "    "
+                if params.has("options") and params.get("options").is_object() {
+                    var o : encoding.json.JsonValue = params.get("options")
+                    if o.has("insertSpaces") and o.get("insertSpaces").is_bool() and not o.get("insertSpaces").as_bool() {
+                        unit = "\t"
+                    } else if o.has("tabSize") and o.get("tabSize").is_number() and o.get("tabSize").as_int() > 0 {
+                        unit = " ".repeat(cast<int32>(o.get("tabSize").as_int()))
+                    }
+                }
+                var first : int32 = 0
+                var last : int32 = -1
+                if method == "textDocument/rangeFormatting" and params.has("range") {
+                    var range : encoding.json.JsonValue = params.get("range")
+                    first = cast<int32>(range.get("start").get("line").as_int())
+                    last = cast<int32>(range.get("end").get("line").as_int())
+                    if last > first and range.get("end").get("character").as_int() == 0 {
+                        // A selection of whole lines ends at the start of the next one.
+                        last = last - 1
+                    }
+                }
+                var formatted : kqtc.lsp.features.Formatted = kqtc.lsp.features.format_text(text, unit, self.blank_lines)
+                if formatted.ok {
+                    answer = kqtc.lsp.features.formatting_edits(formatted, text.split("\n"), first, last, self.context.position_encoding)
+                }
+            }
+            self._out(kqtc.lsp.rpc.response(id, answer))
+            return
+        }
+        self._out(kqtc.lsp.rpc.error(id, kqtc.lsp.rpc.METHOD_NOT_FOUND, "unknown method " + method))
+    }
+
+    /# The texts of the open documents, by path: the other files of a unit are read from them. #/
+    fn _open_texts() -> map<string, string> {
+        var open : map<string, string> = {}
+        for var other in self.documents.uris() {
+            open[kqtc.lsp.workspace.path_of(other)] = self.documents.get(other).text
+        }
+        return open
+    }
+
+    /# Take the notification `method` with its parameters `params`. #/
+    fn _notification(method : string, params : encoding.json.JsonValue) var {
+        if method == "initialized" {
+            // The files whose changes change what the imports find, watched by the editor:
+            // VS Code's extension watches them itself, other editors only what is registered.
+            if self.watch_files {
+                var registration : encoding.json.JsonValue = kqtc.lsp.server.watch_registration()
+                self._out(kqtc.lsp.rpc.request(encoding.json.json_string("nxlsp/watch"), "client/registerCapability", registration))
+            }
+        } else if method == "textDocument/didOpen" {
+            var doc : encoding.json.JsonValue = params.get("textDocument")
+            var opened : string = doc.get("uri").as_string()
+            self.documents.open(opened, doc.get("version").as_int(), doc.get("text").as_string())
+            // In an actor, a unit starts at the first request on one of its documents: ten
+            // files opened at once start no ten analyses. Its unit alive, a document is
+            // added at once.
+            if not self._actors() {
+                self.analyse(opened)
+            } else if kqtc.lsp.unit.unit_key(kqtc.lsp.workspace.path_of(opened), self.documents.get(opened).text) in self.units {
+                // Taken from the unit's analysis, the bodies of the file added (point 6).
+                var ref : UnitRef = self._unit(opened)
+                if not ref.knows(opened) and not ref.adding.contains(opened) and not ref.late.contains(opened) {
+                    self._add(ref, opened)
+                }
+            } else if self.analyses_running == 0 and self.queued.len() == 0 {
+                // An editor that asks nothing of a document it opens (Neovim, Helix, eglot)
+                // still gets its diagnostics: a document opened while no analysis runs or
+                // waits starts its unit. The others of a burst opened at once wait for a
+                // request, as above.
+                self._add(self._unit(opened), opened)
+            }
+            self._policy_diagnostics()
+        } else if method == "textDocument/didChange" {
+            var uri : string = kqtc.lsp.unit.text_document_uri(params)
+            if not self.documents.has(uri) {
+                return
+            }
+            var document : kqtc.lsp.workspace.Document = self.documents.get(uri)
+            var changes : encoding.json.JsonValue = params.get("contentChanges")
+            var i : int32 = 0
+            while i < changes.len() {
+                var change : encoding.json.JsonValue = changes.at(i)
+                if change.has("range") {
+                    var range : encoding.json.JsonValue = change.get("range")
+                    var start : encoding.json.JsonValue = range.get("start")
+                    var end : encoding.json.JsonValue = range.get("end")
+                    document.replace(cast<int32>(start.get("line").as_int()), cast<int32>(start.get("character").as_int()),
+                                     cast<int32>(end.get("line").as_int()), cast<int32>(end.get("character").as_int()),
+                                     change.get("text").as_string(), self.context.position_encoding)
+                } else {
+                    document.text = change.get("text").as_string()
+                }
+                i = i + 1
+            }
+            if params.get("textDocument").has("version") {
+                document.version = params.get("textDocument").get("version").as_int()
+            }
+            self.analyse(uri)
+        } else if method == "textDocument/didClose" {
+            var closed : string = kqtc.lsp.unit.text_document_uri(params)
+            self.documents.close(closed)
+            self._out(kqtc.lsp.features.no_diagnostics(closed))
+            if closed in self.published {
+                _ = self.published.remove(closed)
+            }
+            if closed in self.quiet {
+                _ = self.quiet.remove(closed)
+            }
+            self._leave(closed)
+        } else if method == "workspace/didChangeWatchedFiles" and kqtc.lsp.server.changes_imports(params) {
+            // A build, a lock, a manifest: what the imports see may have changed.
+            // The units made again: their libraries, their workspace, their analyses -- the
+            // documents of the units alive analysed again, the requests waiting taken again.
+            self.context.libraries = kqtc.lsp.features.LibraryDocs(self.context.imports.lib_dirs)
+            self.lib_dirs = kqtc.lsp.unit.LibDirs()
+            var again : array<string> = []
+            for var uri in self.documents.uris() {
+                if uri in self.unit_of and self.unit_of[uri] in self.units {
+                    again.append(uri)
+                }
+            }
+            var held : array<string> = []
+            for var key in self.units.keys() {
+                var ref : UnitRef = self.units[key]
+                held.extend(ref.held)
+                ref.held = []
+                ref.held_ids = []
+                ref.adding = {}
+                ref.late = []
+                self._retire(key)
+            }
+            self.queued = []
+            self.unit_of = {}
+            self._analyse_all(again)
+            self._policy_diagnostics()
+            for var body in held {
+                self.handle(encoding.json.parse(body))
+            }
+        } else if method == "$/cancelRequest" and params.has("id") {
+            self.cancel(params.get("id"))
+        }
+        // didSave, initialized, $/setTrace and the others: nothing to do.
+    }
+
+    /# The answer to `initialize`: the encoding chosen, the options kept, what the server can do. #/
+    fn _initialize(params : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        self.context.position_encoding = kqtc.lsp.server.chosen_encoding(params)
+        self.watch_files = kqtc.lsp.server.watching_capability(params, "dynamicRegistration")
+        if params.has("initializationOptions") and params.get("initializationOptions").is_object() {
+            var o : encoding.json.JsonValue = params.get("initializationOptions")
+            if o.has("koloq") and o.get("koloq").is_object() and o.get("koloq").has("librarySources") {
+                var given : encoding.json.JsonValue = o.get("koloq").get("librarySources")
+                if given.is_array() {
+                    self.context.library_sources = []
+                    var i : int32 = 0
+                    while i < given.len() {
+                        if given.at(i).is_string() {
+                            self.context.library_sources.append(given.at(i).as_string())
+                        }
+                        i = i + 1
+                    }
+                }
+            }
+            if o.has("koloq") and o.get("koloq").is_object() and o.get("koloq").has("format") and o.get("koloq").get("format").is_object() {
+                var format : encoding.json.JsonValue = o.get("koloq").get("format")
+                if format.has("keepConsecutiveBlankLines") and format.get("keepConsecutiveBlankLines").is_number() {
+                    var kept : int32 = cast<int32>(format.get("keepConsecutiveBlankLines").as_int())
+                    if kept >= 0 {
+                        self.blank_lines = kept
+                    }
+                }
+            }
+            if o.has("koloq") and o.get("koloq").is_object() and o.get("koloq").has("maxUnits") and o.get("koloq").get("maxUnits").is_number() {
+                var most : int32 = cast<int32>(o.get("koloq").get("maxUnits").as_int())
+                if most >= 1 {
+                    self.max_units = most
+                }
+            }
+            if o.has("koloq") and o.get("koloq").is_object() and o.get("koloq").has("docs") {
+                var docs : encoding.json.JsonValue = o.get("koloq").get("docs")
+                if docs.is_object() and docs.has("baseUrl") and docs.get("baseUrl").is_string() {
+                    self.context.docs_base_url = docs.get("baseUrl").as_string()
+                    while self.context.docs_base_url.ends_with("/") {
+                        self.context.docs_base_url = self.context.docs_base_url.substring(0, self.context.docs_base_url.len() - 1)
+                    }
+                }
+            }
+        }
+        var sync : encoding.json.JsonValue = encoding.json.json_object()
+        sync.set("openClose", encoding.json.json_bool(true))
+        sync.set("change", encoding.json.json_int(2))
+        var save : encoding.json.JsonValue = encoding.json.json_object()
+        save.set("includeText", encoding.json.json_bool(false))
+        sync.set("save", save)
+        var capabilities : encoding.json.JsonValue = encoding.json.json_object()
+        capabilities.set("positionEncoding", encoding.json.json_string(kqtc.lsp.workspace.encoding_name(self.context.position_encoding)))
+        capabilities.set("textDocumentSync", sync)
+        capabilities.set("hoverProvider", encoding.json.json_bool(true))
+        capabilities.set("definitionProvider", encoding.json.json_bool(true))
+        capabilities.set("referencesProvider", encoding.json.json_bool(true))
+        capabilities.set("documentSymbolProvider", encoding.json.json_bool(true))
+        capabilities.set("documentFormattingProvider", encoding.json.json_bool(true))
+        capabilities.set("documentRangeFormattingProvider", encoding.json.json_bool(true))
+        var actions : encoding.json.JsonValue = encoding.json.json_object()
+        var action_kinds : encoding.json.JsonValue = encoding.json.json_array()
+        action_kinds.push(encoding.json.json_string("quickfix"))
+        action_kinds.push(encoding.json.json_string("refactor.rewrite"))
+        actions.set("codeActionKinds", action_kinds)
+        capabilities.set("codeActionProvider", actions)
+        var rename : encoding.json.JsonValue = encoding.json.json_object()
+        rename.set("prepareProvider", encoding.json.json_bool(true))
+        capabilities.set("renameProvider", rename)
+        var completion : encoding.json.JsonValue = encoding.json.json_object()
+        var dot : encoding.json.JsonValue = encoding.json.json_array()
+        dot.push(encoding.json.json_string("."))
+        completion.set("triggerCharacters", dot)
+        completion.set("resolveProvider", encoding.json.json_bool(false))
+        capabilities.set("completionProvider", completion)
+        var signature : encoding.json.JsonValue = encoding.json.json_object()
+        var call : encoding.json.JsonValue = encoding.json.json_array()
+        call.push(encoding.json.json_string("("))
+        call.push(encoding.json.json_string(","))
+        signature.set("triggerCharacters", call)
+        capabilities.set("signatureHelpProvider", signature)
+        var info : encoding.json.JsonValue = encoding.json.json_object()
+        info.set("name", encoding.json.json_string("koloq-lsp"))
+        info.set("version", encoding.json.json_string(kqtc.driver.NXC_VERSION))
+        var result : encoding.json.JsonValue = encoding.json.json_object()
+        result.set("capabilities", capabilities)
+        result.set("serverInfo", info)
+        return result
+    }
+
+    /# Append `line` to the log file, when there is one. #/
+    fn _log(line : string) {
+        if self.options.log.len() > 0 {
+            var f : io.file.File = io.file.open(self.options.log, io.file.FileMode.APPEND)
+            _ = f.write(line + "\n")
+            f.close()
+        }
+    }
+}
+
+/#
+Whether the editor declares `capabilities.workspace.didChangeWatchedFiles.<name>` true, in the
+parameters `params` of `initialize`.
+#/
+export fn watching_capability(params : encoding.json.JsonValue, name : string) -> bool {
+    var path : array<string> = ["capabilities", "workspace", "didChangeWatchedFiles"]
+    var at : encoding.json.JsonValue = params
+    for var key in path {
+        if not at.is_object() or not at.has(key) {
+            return false
+        }
+        at = at.get(key)
+    }
+    return at.is_object() and at.has(name) and at.get(name).is_bool() and at.get(name).as_bool()
+}
+
+/#
+The registration of the files the server needs the changes of (`changes_imports`): in each
+folder of the workspace, the manifests, locks, libraries, target directories, build contexts
+and policy files. Not the machine's `config.toml`: a pattern under koloq's home makes an
+editor that watches every directory below a pattern's base (eglot under macOS, one file
+descriptor each) watch the whole store.
+#/
+export fn watch_registration() -> encoding.json.JsonValue {
+    var watchers : encoding.json.JsonValue = encoding.json.json_array()
+    for var glob in ["**/koloq.toml", "**/koloq.lock", "**/*.kqs", "**/*.kqd", "**/target", "**/.koloq/context.toml", "**/*.policy.toml"] {
+        var w : encoding.json.JsonValue = encoding.json.json_object()
+        w.set("globPattern", encoding.json.json_string(glob))
+        watchers.push(w)
+    }
+    var options : encoding.json.JsonValue = encoding.json.json_object()
+    options.set("watchers", watchers)
+    var one : encoding.json.JsonValue = encoding.json.json_object()
+    one.set("id", encoding.json.json_string("nxlsp-imports"))
+    one.set("method", encoding.json.json_string("workspace/didChangeWatchedFiles"))
+    one.set("registerOptions", options)
+    var registrations : encoding.json.JsonValue = encoding.json.json_array()
+    registrations.push(one)
+    var params : encoding.json.JsonValue = encoding.json.json_object()
+    params.set("registrations", registrations)
+    return params
+}
+
+/#
+The encoding the server takes among those the client offers
+(`capabilities.general.positionEncodings`, in its order of preference): UTF-8
+when the client puts it first, UTF-16 otherwise -- the protocol's default.
+#/
+export fn chosen_encoding(params : encoding.json.JsonValue) -> enum kqtc.lsp.workspace.PositionEncoding {
+    if params.has("capabilities") and params.get("capabilities").is_object() {
+        var c : encoding.json.JsonValue = params.get("capabilities")
+        if c.has("general") and c.get("general").is_object() and c.get("general").has("positionEncodings") {
+            var offered : encoding.json.JsonValue = c.get("general").get("positionEncodings")
+            if offered.is_array() and offered.len() > 0 and offered.at(0).is_string() and offered.at(0).as_string() == "utf-8" {
+                return kqtc.lsp.workspace.PositionEncoding.UTF8
+            }
+        }
+    }
+    return kqtc.lsp.workspace.PositionEncoding.UTF16
+}
+
+/#
+Serve: read each message from the standard input, handle it, write what it
+gives, until `exit` or the end of the input. The exit code of the process.
+#/
+export fn run(var server : Server) -> int32 {
+    while not server.exited {
+        var body : string = kqtc.lsp.rpc.read_message()
+        if body.len() == 0 {
+            kqtc.lsp.server.end(server)
+            break
+        }
+        kqtc.lsp.server.take(server, body)
+        kqtc.lsp.server.flush(server)
+    }
+    return server.exit_code
+}
+
+/#
+A version of a unit in an actor of its own: it owns the
+unit's analyses at one version and answers from them. Only strings come in -- the texts
+to analyse, the requests as they were read -- and go back to the server's actor: the
+answers and the diagnostics, encoded, a document added or not, and the end of its
+analyses (`ready`). Its messages are handled in their order: a request sent behind an
+analysis is answered from it.
+#/
+export actor class UnitActor extends Actor {
+    var id : string
+    var unit : kqtc.lsp.unit.Unit
+    var reply : ServerActor
+
+    fn init(id : string, key : string, position_encoding : enum kqtc.lsp.workspace.PositionEncoding, docs_base_url : string,
+            library_sources : array<string>, reply : ServerActor) {
+        var context : kqtc.lsp.unit.UnitContext = kqtc.lsp.unit.UnitContext()
+        context.position_encoding = position_encoding
+        context.docs_base_url = docs_base_url
+        context.library_sources = library_sources
+        self.id = id
+        self.unit = kqtc.lsp.unit.Unit(key, context)
+        self.unit.fan_out = true
+        self.reply = reply
+    }
+
+    /# Analyse the document `uri` (`Unit.analyse`); its diagnostics to the server. #/
+    fn analyse(uri : string, version : int64, text : string, open : map<string, string>) var {
+        var m : string = ""
+        try {
+            m = self.unit.analyse(uri, version, text, open)
+        } catch (e : root.Exception) {
+            m = ""
+        }
+        if m.len() > 0 {
+            self.reply.diagnostics(clone self.id, clone uri, mov m)
+        }
+    }
+
+    /#
+     Add the document `uri` (`Unit.analyse`: taken from the unit's analysis when it covers
+     the same text, the bodies of the file added; else analysed): its diagnostics, and its
+     end, to the server.
+    #/
+    fn add(uri : string, version : int64, text : string, open : map<string, string>) var {
+        self.analyse(uri, version, text, open)
+        self.reply.added(clone self.id, clone uri)
+    }
+
+    /# The analyses sent before are done: said to the server. #/
+    fn ready() {
+        self.reply.ready(clone self.id)
+    }
+
+    /# Answer the request `body` (`Unit.answer`), with its id (encoded): what a cancellation names. #/
+    fn request(body : string) var {
+        var answer : string = ""
+        var key : string = ""
+        try {
+            var message : encoding.json.JsonValue = encoding.json.parse(body)
+            key = encoding.json.stringify(message.get("id"))
+            answer = self.unit.answer(message.get("id"), kqtc.lsp.rpc.method_of(message), kqtc.lsp.rpc.params_of(message))
+        } catch (e : root.Exception) {
+            answer = encoding.json.stringify(kqtc.lsp.rpc.error(encoding.json.json_null(), kqtc.lsp.rpc.INTERNAL_ERROR, e.what()))
+        }
+        if self.unit.plan.len() > 0 {
+            var plan : string = self.unit.plan
+            self.unit.plan = ""
+            self.reply.fan_out(clone key, clone answer, mov plan)
+            return
+        }
+        self.reply.write(mov key, mov answer)
+    }
+
+    /# Search the references of the declaration `declaration` (`key_to_json`) in the unit, for the request `key` of another (`Unit.search`). #/
+    fn search(key : string, declaration : string) var {
+        var m : string = "[]"
+        try {
+            m = self.unit.search(declaration)
+        } catch (e : root.Exception) {
+            m = "[]"
+        }
+        self.reply.found(clone key, mov m, false, "")
+    }
+
+    /# The document `uri` closed (`Unit.close`). #/
+    fn close(uri : string) var {
+        self.unit.close(uri)
+    }
+
+    /# Stop, after the messages sent before. #/
+    fn finish() var {
+        self.stop()
+    }
+}
+
+/#
+A short-lived actor: it searches the references of a declaration in
+one unit of the workspace not alive, analysed from its texts, sends them to the server,
+and stops.
+#/
+export actor class ScanActor extends Actor {
+    var reply : ServerActor
+
+    fn init(reply : ServerActor) {
+        self.reply = reply
+    }
+
+    /#
+     Search the unit of the file `file` for the request `key`: the declaration
+     `declaration` (`key_to_json`), against the object `fresh` of the module
+     `building_module` when there is one (`references_in_unit`).
+    #/
+    fn scan(key : string, file : string, declaration : string, fresh : string, building_module : string, open : map<string, string>,
+            position_encoding : enum kqtc.lsp.workspace.PositionEncoding) var {
+        var m : string = "[]"
+        var failure : string = ""
+        try {
+            var found : encoding.json.JsonValue = kqtc.lsp.features.references_in_unit(file, kqtc.lsp.features.key_from_json(declaration), kqtc.lsp.analysis.default_imports(),
+                                                                                         fresh, building_module, open, position_encoding)
+            m = encoding.json.stringify(found)
+        } catch (e : root.Exception) {
+            failure = file + ": " + e.what()
+        }
+        self.reply.found(mov key, mov m, true, mov failure)
+        self.stop()
+    }
+}
+
+/#
+The server in an actor: it takes the messages `main` reads, in order, routes the
+requests to the units' actors, and writes every message out -- the only writer: its own
+answers, and the units' as they come back (the protocol lets answers come in any order).
+#/
+export actor class ServerActor extends Actor {
+    var server : Server
+
+    fn init(options : ServerOptions) {
+        self.server = Server(options)
+    }
+
+    /# Its own reference, given by `main`: where the units' actors answer. #/
+    fn attach(me : ServerActor) var {
+        self.server.reply_to = me
+        self.server.has_reply = true
+    }
+
+    /# Take the message `body`, read by `main`. #/
+    fn receive(body : string) var {
+        kqtc.lsp.server.take(self.server, body)
+        kqtc.lsp.server.flush(self.server)
+    }
+
+    /# The answer `m` of a unit to the request `key` (its id, encoded). #/
+    fn write(key : string, m : string) var {
+        self.server.answered(key, m)
+        kqtc.lsp.server.flush(self.server)
+    }
+
+    /# The answer `m` of a unit to the references request `key`, with the search to make in the other units. #/
+    fn fan_out(key : string, m : string, plan : string) var {
+        self.server.fan_out(key, m, plan)
+        kqtc.lsp.server.flush(self.server)
+    }
+
+    /# Locations of a part of the references request `key` (`Server.found`). #/
+    fn found(key : string, m : string, scan : bool, failure : string) var {
+        self.server.found(key, m, scan, failure)
+        kqtc.lsp.server.flush(self.server)
+    }
+
+    /# The diagnostics `m` of the document `uri`, from the actor `id`. #/
+    fn diagnostics(id : string, uri : string, m : string) var {
+        self.server.diagnostics(id, uri, m)
+        kqtc.lsp.server.flush(self.server)
+    }
+
+    /# The document `uri` added by the actor `id`. #/
+    fn added(id : string, uri : string) var {
+        self.server.added(id, uri)
+        kqtc.lsp.server.flush(self.server)
+    }
+
+    /# The actor `id` has analysed its version. #/
+    fn ready(id : string) var {
+        self.server.ready(id)
+        kqtc.lsp.server.flush(self.server)
+    }
+
+    /# The end of the input: the editor is gone. #/
+    fn end_of_input() var {
+        kqtc.lsp.server.end(self.server)
+    }
+
+    /# The exit code, once every message before was taken. #/
+    fn finish() -> int32 {
+        return self.server.exit_code
+    }
+}
+
+/#
+Run the server in an actor, its units in actors of their own: `main` reads the
+messages -- the reader, blocked on the input while the actors work -- and hands them to
+the server's actor; the exit code once the editor sent `exit` or closed the input.
+#/
+export fn run_async(options : ServerOptions) -> int32 {
+    var actor = spawn<ServerActor>(clone options)
+    actor.attach(actor)
+    while true {
+        var body : string = kqtc.lsp.rpc.read_message()
+        if body.len() == 0 {
+            actor.end_of_input()
+            break
+        }
+        var exiting : bool = false
+        if body.len() < 256 and body.contains("\"exit\"") {
+            try {
+                exiting = kqtc.lsp.rpc.method_of(encoding.json.parse(body)) == "exit"
+            } catch (e : root.Exception) {
+                exiting = false
+            }
+        }
+        actor.receive(mov body)
+        if exiting {
+            break
+        }
+    }
+    var code = await actor.finish()
+    return code
+}
+
+/# Take the message `body`: parsed, then handled -- a message that does not parse is answered `ParseError`. #/
+export fn take(var server : Server, body : string) {
+    server._log("<- " + body)
+    var message : encoding.json.JsonValue = encoding.json.json_null()
+    var parsed : bool = true
+    try {
+        message = encoding.json.parse(body)
+    } catch (e : root.Exception) {
+        parsed = false
+        server._out(kqtc.lsp.rpc.error(encoding.json.json_null(), kqtc.lsp.rpc.PARSE_ERROR, e.what()))
+    }
+    if parsed {
+        server.handle(message)
+    }
+}
+
+/# Write the messages the server has to send. #/
+export fn flush(var server : Server) {
+    for var m in server.outgoing {
+        server._log("-> " + m)
+        kqtc.lsp.rpc.write_body(m)
+    }
+    server.outgoing = []
+}
+
+/# The end of the input: exit code 0 after `shutdown`, 1 without. #/
+export fn end(var server : Server) {
+    server.exited = true
+    server.exit_code = 1
+    if server.shutdown {
+        server.exit_code = 0
+    }
+}
+
+/#
+`workspace/didChangeWatchedFiles` names a manifest, a lock, a library (`.kqs`,
+`.kqd`), a target directory, `.koloq/context.toml`, a policy (`*.policy.toml`) or the
+machine's `config.toml`, which names policies: a change that may change what the imports
+of a document find, or what they may use. A first build creates `target/` with everything in it, and an
+editor may report only the directory, before the libraries are written -- and miss them
+after; `koloq` writes `.koloq/context.toml` last, when the build ends (koloq 6.11 rule
+9). An editor watching the sources too sends their changes, which do not.
+#/
+export fn changes_imports(params : encoding.json.JsonValue) -> bool {
+    if not params.has("changes") or not params.get("changes").is_array() {
+        return false
+    }
+    var changes : encoding.json.JsonValue = params.get("changes")
+    var i : int32 = 0
+    while i < changes.len() {
+        var change : encoding.json.JsonValue = changes.at(i)
+        if change.has("uri") and change.get("uri").is_string() {
+            var uri : string = change.get("uri").as_string()
+            if uri.ends_with("/koloq.toml") or uri.ends_with("/koloq.lock") or uri.ends_with(kqtc.names.library_ext()) or uri.ends_with(kqtc.names.dynamic_ext()) or uri.ends_with("/target")
+                    or uri.ends_with("/.koloq/context.toml") or uri.ends_with(".policy.toml") or uri.ends_with("/.koloq/config.toml") {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}

@@ -1,0 +1,470 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq skills (spec 6.33): the skills of an agent that writes Koloq, shipped with the kit
+// in $KOLOQ_STD_DOC/skills/, made visible to coding agents. Each skill is linked into the
+// directories the agents read -- ~/.claude/skills and ~/.agents/skills (--user), or a
+// project's (--project) -- and copied only where a symbolic link cannot be made (Windows
+// without the right to). Nothing records what was made: a link koloq made is an `koloq-*`
+// link to a `skills/<same name>` directory, a copy holds the file `.koloq-skill`, and a file `install`
+// writes is recognised by its content -- so `koloq clean` cannot lose the
+// record, and `remove` takes away only what `install` made.
+
+import io
+import kqtc.names
+import os
+import fs
+import sys
+import io.file
+import encoding.json
+import kqtc.argparse
+import kqtc.pkg.checksum
+import kqtc.pkg.project
+import kqtc.pkg.util
+
+const COPY_MARK : string = ".koloq-skill"
+
+/# The mark of the copy `entry`: its file `.koloq-skill`. #/
+fn mark_file(entry : string) -> string {
+    return kqtc.pkg.util.join(entry, COPY_MARK)
+}
+
+const GITIGNORE_TEXT : string = "# Links `koloq skills install` made to the skills of the installed Koloq kit:\n# they name this machine's paths, do not commit them.\nkoloq-*\n"
+
+const ENTRY_TEXT : string = "# A Koloq project\n\nThis project is written in Koloq. Load the skill `koloq-project` first: it says how to\nbuild, run and test, and where to read the documentation. The skills `koloq-syntax` and\n`koloq-pitfalls` say how Koloq is written, and the MCP server `koloq-mcp` (`.mcp.json`) gives the\ncompiler, the VM and the documentation as tools: check code with it before giving it.\n"
+
+/# The kit's skills: `$KOLOQ_STD_DOC/skills`, the directory `build_doc.sh` fills. #/
+fn kit_dir() -> string {
+    var doc : string = kqtc.names.env("STD_DOC", "")
+    if doc.len() == 0 {
+        cli_error("skills: KOLOQ_STD_DOC is not set -- the skills come with the kit's documentation, which the VM of an installed kit finds")
+    }
+    var dir : string = kqtc.pkg.util.join(kqtc.pkg.util.abspath(doc), "skills")
+    if not fs.is_dir(dir) {
+        cli_error("skills: no skills in this kit ({dir}): its documentation was installed without them")
+    }
+    return dir
+}
+
+/# The names of the kit's skills (a directory holding a SKILL.md), sorted. #/
+fn kit_skills(kit : string) -> array<string> {
+    var names : array<string> = []
+    for var name in fs.list_dir(kit) {
+        if fs.is_file(kqtc.pkg.util.join(kqtc.pkg.util.join(kit, name), "SKILL.md")) {
+            names.append(name)
+        }
+    }
+    return kqtc.pkg.util.sorted_strings(names)
+}
+
+/# The last part of a path, either separator. #/
+fn last_part(p : string) -> string {
+    var s : string = kqtc.pkg.util.slashes(p)
+    while s.len() > 1 and s.ends_with("/") {
+        s = s.substring(0, s.len() - 1)
+    }
+    var i : int32 = s.len() - 1
+    while i >= 0 {
+        if s.substring(i, i + 1) == "/" {
+            return s.substring(i + 1, s.len())
+        }
+        i = i - 1
+    }
+    return s
+}
+
+/# Whether `entry` (a path in an agent's skills directory) was made by `install`: a link `koloq-*` to a `skills/<same name>`, or a copy that holds the mark. #/
+fn is_ours(entry : string) -> bool {
+    var name : string = last_part(entry)
+    if not name.starts_with("koloq-") {
+        return false
+    }
+    if fs.is_symlink(entry) {
+        var target : string = fs.read_link(entry)
+        return last_part(target) == name and last_part(kqtc.pkg.util.dirname(kqtc.pkg.util.slashes(target))) == "skills"
+    }
+    return fs.is_file(mark_file(entry))
+}
+
+/# Removes an entry `install` made: the link alone (never what it points to), or the copy. #/
+fn remove_entry(entry : string) {
+    if fs.is_symlink(entry) {
+        try {
+            fs.remove(entry)
+        } catch (e : fs.FsException) {
+            fs.remove_dir(entry)            // a directory link under Windows
+        }
+        return
+    }
+    fs.remove_dir(entry, true)
+}
+
+/# The agents' skills directories under `base` for `--target`. #/
+fn target_dirs(base : string, target : string) -> array<string> {
+    var dirs : array<string> = []
+    if target == "claude" or target == "all" {
+        dirs.append(kqtc.pkg.util.join(kqtc.pkg.util.join(base, ".claude"), "skills"))
+    }
+    if target == "agents" or target == "all" {
+        dirs.append(kqtc.pkg.util.join(kqtc.pkg.util.join(base, ".agents"), "skills"))
+    }
+    return dirs
+}
+
+/# The user's home: where ~/.claude and ~/.agents are. #/
+fn user_base() -> string {
+    try {
+        return sys.home_dir()
+    } catch (e : sys.SysException) {
+        cli_error("skills: the user's home directory cannot be found (HOME)")
+    }
+    return ""
+}
+
+/# The project of the current directory (or -C, --manifest-path), "" when there is none. #/
+fn project_base(var args : kqtc.argparse.Args) -> string {
+    if args.get("manifest_path").len() > 0 {
+        return project_root(args)
+    }
+    return kqtc.pkg.project.find_project_root(start_dir(args))
+}
+
+/# The bases the command acts on: the user's (default, --user), the project's (--project). #/
+fn bases(var args : kqtc.argparse.Args) -> array<string> {
+    if args.flag("user") and args.flag("project") {
+        cli_error("skills: --user or --project, not both")
+    }
+    if args.flag("project") {
+        var root : string = project_base(args)
+        if root.len() == 0 {
+            cli_error("skills --project: no koloq.toml in {start_dir(args)} or any parent directory")
+        }
+        return [root]
+    }
+    return [user_base()]
+}
+
+fn target_of(args : kqtc.argparse.Args) -> string {
+    var t : string = args.get("target")
+    if t.len() == 0 {
+        return "all"
+    }
+    return t
+}
+
+/# The copy's mark: what it was copied from, and the source's checksum then. #/
+fn mark_text(source : string) -> string {
+    return "# A copy `koloq skills install` made instead of a link.\nsource = " + source + "\nchecksum = " + kqtc.pkg.checksum.checksum_tree(source) + "\n"
+}
+
+/# A value of the copy's mark ("" when absent). #/
+fn mark_value(entry : string, key : string) -> string {
+    var file : string = mark_file(entry)
+    if not fs.is_file(file) {
+        return ""
+    }
+    for var line in io.file.read_file(file).split("\n") {
+        if line.starts_with(key + " = ") {
+            return line.substring(key.len() + 3, line.len())
+        }
+    }
+    return ""
+}
+
+/# Writes `path` with `text` when it does not exist; says what was done, or the line to add when it exists. #/
+fn write_new(path : string, text : string, present : string, advice : string) {
+    if not fs.exists(path) {
+        io.file.write_file(path, text)
+        io.println("  wrote {path}")
+    } else if not io.file.read_file(path).contains(present) {
+        io.println("  kept {path} (not written by koloq skills): " + advice)
+    }
+}
+
+/# The `.mcp.json` `install --project` writes: koloq-mcp, on the project of its directory. #/
+fn mcp_json_text() -> string {
+    var server : encoding.json.JsonValue = encoding.json.json_object()
+    server.set("command", encoding.json.json_string("koloq-mcp"))
+    server.set("args", encoding.json.json_array())
+    var servers : encoding.json.JsonValue = encoding.json.json_object()
+    servers.set("koloq-mcp", server)
+    var top : encoding.json.JsonValue = encoding.json.json_object()
+    top.set("mcpServers", servers)
+    return encoding.json.stringify_pretty(top, 2) + "\n"
+}
+
+fn cmd_skills(var args : kqtc.argparse.Args) -> int32 {
+    var action : string = args.get("action")
+    if action == "install" {
+        return cmd_skills_install(args)
+    }
+    if action == "check" {
+        return skills_report(skills_problems(args, bases_to_check(args)))
+    }
+    if action == "list" {
+        return cmd_skills_list(args)
+    }
+    return cmd_skills_remove(args)
+}
+
+fn cmd_skills_install(var args : kqtc.argparse.Args) -> int32 {
+    var kit : string = kit_dir()
+    var names : array<string> = kit_skills(kit)
+    var target : string = target_of(args)
+    var copied_any : bool = false
+    for var base in bases(args) {
+        for var dir in target_dirs(base, target) {
+            fs.mkdir_all(dir)
+            var linked : int32 = 0
+            var copied : int32 = 0
+            for var name in names {
+                var entry : string = kqtc.pkg.util.join(dir, name)
+                var source : string = kqtc.pkg.util.join(kit, name)
+                if fs.exists(entry) or fs.is_symlink(entry) {
+                    if not is_ours(entry) {
+                        io.println("  skipped {entry}: not made by koloq skills, left as it is")
+                        continue
+                    }
+                    remove_entry(entry)
+                }
+                var made_link : bool = false
+                if not args.flag("copy") {
+                    try {
+                        fs.symlink(source, entry)
+                        made_link = true
+                    } catch (e : fs.FsException) {
+                        made_link = false
+                    }
+                }
+                if made_link {
+                    linked = linked + 1
+                } else {
+                    fs.copy_tree(source, entry)
+                    io.file.write_file(kqtc.pkg.util.join(entry, COPY_MARK), mark_text(source))
+                    copied = copied + 1
+                    copied_any = true
+                }
+            }
+            if copied > 0 {
+                io.println("Copied {copied} skill(s) into {dir} (a copy: run `koloq skills install` again after the kit changes)")
+            }
+            if linked > 0 or copied == 0 {
+                io.println("Linked {linked} skill(s) into {dir} from {kit}")
+            }
+        }
+        if args.flag("project") {
+            install_project_files(base, target)
+        }
+    }
+    if copied_any {
+        io.println("note: `koloq skills check` says when a copy no longer matches the kit")
+    }
+    return 0
+}
+
+/# What --project adds: the agents' entry files, koloq-mcp's declaration, the skills directories' .gitignore. #/
+fn install_project_files(root : string, target : string) {
+    for var dir in target_dirs(root, target) {
+        write_new(kqtc.pkg.util.join(dir, ".gitignore"), GITIGNORE_TEXT, "koloq-*", "add the line `koloq-*` to it, the links name this machine's paths")
+    }
+    if target == "claude" or target == "all" {
+        write_new(kqtc.pkg.util.join(root, "CLAUDE.md"), ENTRY_TEXT, "koloq-project", "add a line saying to load the skill `koloq-project` first")
+        write_new(kqtc.pkg.util.join(root, ".mcp.json"), mcp_json_text(), "koloq-mcp", "declare the server koloq-mcp in it (\"command\": \"koloq-mcp\")")
+    }
+    if target == "agents" or target == "all" {
+        write_new(kqtc.pkg.util.join(root, "AGENTS.md"), ENTRY_TEXT, "koloq-project", "add a line saying to load the skill `koloq-project` first")
+    }
+    if not fs.is_file(kqtc.pkg.util.join(root, kqtc.names.lock())) {
+        io.println("  note: no koloq.lock -- run `koloq lock`: koloq-mcp never writes it")
+    }
+}
+
+/# The bases `check` looks at: those given; by default the user's, and the project's when there is one. #/
+fn bases_to_check(var args : kqtc.argparse.Args) -> array<string> {
+    if args.flag("user") or args.flag("project") {
+        return bases(args)
+    }
+    var all : array<string> = [user_base()]
+    var root : string = project_base(args)
+    if root.len() > 0 {
+        all.append(root)
+    }
+    return all
+}
+
+/#
+What is wrong with the skills installed under `base_dirs`, each problem a line. A directory
+where `install` made nothing is not looked at: the skills are optional.
+#/
+fn skills_problems(var args : kqtc.argparse.Args, base_dirs : array<string>) -> array<string> {
+    var problems : array<string> = []
+    var doc : string = kqtc.names.env("STD_DOC", "")
+    var kit : string = ""
+    if doc.len() > 0 {
+        kit = kqtc.pkg.util.join(kqtc.pkg.util.abspath(doc), "skills")
+    }
+    var names : array<string> = []
+    if kit.len() > 0 and fs.is_dir(kit) {
+        names = kit_skills(kit)
+    }
+    for var base in base_dirs {
+        for var dir in target_dirs(base, target_of(args)) {
+            if not fs.is_dir(dir) {
+                continue
+            }
+            var ours : array<string> = []
+            for var name in kqtc.pkg.util.sorted_strings(fs.list_dir(dir)) {
+                if is_ours(kqtc.pkg.util.join(dir, name)) {
+                    ours.append(name)
+                }
+            }
+            if ours.len() == 0 {
+                continue
+            }
+            if names.len() == 0 {
+                problems.append("{dir}: skills are installed, but this kit has none (KOLOQ_STD_DOC/skills)")
+                continue
+            }
+            for var name in ours {
+                var entry : string = kqtc.pkg.util.join(dir, name)
+                var source : string = kqtc.pkg.util.join(kit, name)
+                if not names.contains(name) {
+                    problems.append("{entry}: no longer in the kit -- `koloq skills remove`, then `install`")
+                } else if fs.is_symlink(entry) {
+                    // the target as the native tools write paths: `/` everywhere, Windows included
+                    val target : string = kqtc.pkg.util.slashes(fs.read_link(entry))
+                    if kqtc.pkg.util.normpath(target) != kqtc.pkg.util.normpath(kqtc.pkg.util.slashes(source)) {
+                        problems.append("{entry}: links to {target}, not to this kit's -- run `koloq skills install`")
+                    }
+                } else if mark_value(entry, "checksum") != kqtc.pkg.checksum.checksum_tree(source) {
+                    problems.append("{entry}: a copy that no longer matches the kit -- run `koloq skills install`")
+                }
+            }
+            for var name in names {
+                if not ours.contains(name) and not fs.exists(kqtc.pkg.util.join(dir, name)) {
+                    problems.append("{kqtc.pkg.util.join(dir, name)}: in the kit but not installed -- run `koloq skills install`")
+                }
+            }
+        }
+    }
+    return problems
+}
+
+fn skills_report(problems : array<string>) -> int32 {
+    if problems.len() == 0 {
+        io.println("koloq skills check: no problems found")
+        return 0
+    }
+    io.println("koloq skills check: {problems.len()} problem(s) found")
+    for var p in problems {
+        io.println("  - {p}")
+    }
+    return 1
+}
+
+/# The description of a skill: its SKILL.md's `description:`, to its first sentence. #/
+fn description_of(file : string) -> string {
+    for var line in io.file.read_file(file).split("\n") {
+        if line.starts_with("description:") {
+            var d : string = line.substring(12, line.len()).trim()
+            var stop : int32 = d.find(". ")
+            if stop > 0 {
+                d = d.substring(0, stop + 1)
+            }
+            if d.len() > 100 {
+                var cut : int32 = 100
+                while cut > 0 and d.substring(cut, cut + 1) != " " {
+                    cut = cut - 1
+                }
+                d = d.substring(0, cut) + "..."
+            }
+            return d
+        }
+    }
+    return ""
+}
+
+fn cmd_skills_list(var args : kqtc.argparse.Args) -> int32 {
+    var kit : string = kit_dir()
+    io.println("The kit's skills ({kit}):")
+    for var name in kit_skills(kit) {
+        io.println("  {name}  " + description_of(kqtc.pkg.util.join(kqtc.pkg.util.join(kit, name), "SKILL.md")))
+    }
+    var shown : bool = false
+    for var base in bases_to_check(args) {
+        for var dir in target_dirs(base, target_of(args)) {
+            if not fs.is_dir(dir) {
+                continue
+            }
+            var count : int32 = 0
+            for var name in fs.list_dir(dir) {
+                if is_ours(kqtc.pkg.util.join(dir, name)) {
+                    count = count + 1
+                }
+            }
+            if count > 0 {
+                if not shown {
+                    io.println("Installed:")
+                    shown = true
+                }
+                io.println("  {dir}: {count} skill(s)")
+            }
+        }
+    }
+    if not shown {
+        io.println("Installed nowhere yet: `koloq skills install` (--user, the default) or `--project`")
+    }
+    return 0
+}
+
+/# Removes `path` when its content is `text`, or what a beta wrote for it (`install` wrote it, nobody changed it). #/
+fn remove_if_ours(path : string, text : string) {
+    // The betas wrote the same texts with the language's former name.
+    if fs.is_file(path) and io.file.read_file(path).replace("Koloq", "Koloq") == text.replace("Koloq", "Koloq") {
+        fs.remove(path)
+        io.println("  removed {path}")
+    } else if fs.exists(path) {
+        io.println("  kept {path}")
+    }
+}
+
+fn cmd_skills_remove(var args : kqtc.argparse.Args) -> int32 {
+    var target : string = target_of(args)
+    for var base in bases(args) {
+        for var dir in target_dirs(base, target) {
+            if not fs.is_dir(dir) {
+                continue
+            }
+            var removed : int32 = 0
+            for var name in fs.list_dir(dir) {
+                var entry : string = kqtc.pkg.util.join(dir, name)
+                if is_ours(entry) {
+                    remove_entry(entry)
+                    removed = removed + 1
+                }
+            }
+            io.println("Removed {removed} skill(s) from {dir}")
+            if args.flag("project") {
+                remove_if_ours(kqtc.pkg.util.join(dir, ".gitignore"), GITIGNORE_TEXT)
+            }
+            if fs.list_dir(dir).len() == 0 {
+                fs.remove_dir(dir)
+                var parent : string = kqtc.pkg.util.dirname(dir)
+                if fs.list_dir(parent).len() == 0 {
+                    fs.remove_dir(parent)
+                }
+            }
+        }
+        if args.flag("project") {
+            if target == "claude" or target == "all" {
+                remove_if_ours(kqtc.pkg.util.join(base, "CLAUDE.md"), ENTRY_TEXT)
+                remove_if_ours(kqtc.pkg.util.join(base, ".mcp.json"), mcp_json_text())
+            }
+            if target == "agents" or target == "all" {
+                remove_if_ours(kqtc.pkg.util.join(base, "AGENTS.md"), ENTRY_TEXT)
+            }
+        }
+    }
+    return 0
+}

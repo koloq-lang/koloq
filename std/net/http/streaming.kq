@@ -1,0 +1,335 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// net.http: the streaming responses: a body read from the socket as it is asked for.
+module net.http
+
+import root
+import net
+import io
+import io.stream
+import text
+
+// ---------------------------------------------------------------------------
+// Streaming responses: the body read from the socket as it is asked for.
+// ---------------------------------------------------------------------------
+
+// How a streamed body ends (RFC 9112 6.3).
+enum __BodyMode {
+    NONE,          // no body: HEAD, 1xx, 204, 304
+    LENGTH,        // Content-Length bytes
+    CHUNKED,       // Transfer-Encoding: chunked
+    UNTIL_CLOSE    // neither: the body is everything until the server closes
+}
+
+// A body read lazily from a connection. `read_bytes` never reads past the body;
+// once the body is read to its end, the connection is closed.
+class __BodySource {
+    private var conn : __HttpConn
+    private var stream : __BufferedStream
+    private var mode : enum __BodyMode
+    // LENGTH: the bytes left; CHUNKED: the bytes left in the current chunk.
+    private var left : int64
+    // CHUNKED: a chunk was read, so its CRLF comes before the next size line.
+    private var after_chunk : bool
+    private var done : bool
+
+    fn init(conn : __HttpConn, stream : __BufferedStream, mode : enum __BodyMode, length : int64) {
+        self.conn = conn
+        self.stream = stream
+        self.mode = mode
+        self.left = length
+        self.after_chunk = false
+        self.done = false
+        if mode == __BodyMode.NONE or (mode == __BodyMode.LENGTH and length <= 0) {
+            self.__end()
+        }
+    }
+
+    fn at_end() -> bool {
+        return self.done
+    }
+
+    // At most `max` bytes of the body; an empty array at its end.
+    fn read_bytes(max : int32) var -> array<uint8> {
+        if self.done or max <= 0 {
+            return []
+        }
+        if self.mode == __BodyMode.UNTIL_CLOSE {
+            var piece : array<uint8> = self.stream.read_some(max)
+            if piece.len() == 0 {
+                self.__end()
+            }
+            return piece
+        }
+        if self.mode == __BodyMode.CHUNKED and self.left == 0 {
+            if not self.__next_chunk() {
+                return []
+            }
+        }
+        var want : int32 = max
+        if cast<int64>(want) > self.left {
+            want = cast<int32>(self.left)
+        }
+        var got : array<uint8> = self.stream.read_some(want)
+        if got.len() == 0 {
+            // The server closed before the end it announced: a cut body, not a
+            // short one.
+            self.close()
+            throw HttpException()
+        }
+        self.left = self.left - cast<int64>(got.len())
+        if self.mode == __BodyMode.LENGTH and self.left == 0 {
+            self.__end()
+        }
+        return got
+    }
+
+    // Reads the next chunk's size line (after the previous chunk's CRLF). `false` and
+    // the body ended at the last chunk, its trailer fields read and ignored.
+    private fn __next_chunk() var -> bool {
+        if self.after_chunk {
+            if __read_line(self.stream).len() != 0 {
+                self.close()
+                throw HttpException()
+            }
+        }
+        var line : string = __read_line(self.stream)
+        var semi : int32 = line.find(";")
+        if semi >= 0 {
+            line = line.substring(0, semi)
+        }
+        var size : int32 = 0
+        try {
+            size = __parse_hex(line.trim())
+        } catch (e : HttpException) {
+            self.close()
+            throw HttpException()
+        }
+        if size == 0 {
+            while __read_line(self.stream).len() > 0 {
+            }
+            self.__end()
+            return false
+        }
+        self.left = cast<int64>(size)
+        self.after_chunk = true
+        return true
+    }
+
+    private fn __end() var {
+        self.done = true
+        self.close()
+    }
+
+    // Idempotent: the VM's socket and TLS handles close once, a second close does
+    // nothing. Not `var`, so that a reader's `close` can call it.
+    fn close() var {
+        try {
+            self.conn.close()
+        } catch {
+        }
+    }
+}
+
+// Decodes UTF-8 that arrives in pieces: a sequence cut between two pieces is kept
+// until its last bytes come.
+class __Utf8Pieces {
+    private var carry : array<uint8>
+
+    fn init() {
+        self.carry = []
+    }
+
+    // The text of `piece` (after what was carried), less a cut sequence at its end.
+    fn decode(piece : array<uint8>) var -> string {
+        var data : array<uint8> = self.carry
+        data.extend(piece)
+        var cut : int32 = __utf8_complete_prefix(data)
+        if cut < data.len() {
+            self.carry = data[cut:data.len()]
+        } else {
+            self.carry = []
+        }
+        var whole : array<uint8> = data[0:cut]
+        if not whole.is_valid_utf8() {
+            throw HttpException()
+        }
+        return whole.from_utf8()
+    }
+
+    // `true` when no cut sequence is waiting.
+    fn is_empty() -> bool {
+        return self.carry.len() == 0
+    }
+}
+
+// The length of the longest prefix of `data` that does not end inside a UTF-8
+// sequence: a lead byte in the last three bytes whose sequence is not complete
+// marks the cut.
+fn __utf8_complete_prefix(data : array<uint8>) -> int32 {
+    var n : int32 = data.len()
+    var back : int32 = 1
+    while back <= 3 and back <= n {
+        var b : int32 = cast<int32>(data[n - back])
+        if b < 0x80 {
+            return n
+        }
+        if b >= 0xC0 {
+            var need : int32 = 2
+            if b >= 0xF0 {
+                need = 4
+            } else if b >= 0xE0 {
+                need = 3
+            }
+            if back < need {
+                return n - back
+            }
+            return n
+        }
+        back = back + 1
+    }
+    return n
+}
+
+// The text reader of a streaming response's body.
+class __StreamBodyReader extends io.stream.ReaderBase {
+    private var source : __BodySource
+    private var decoder : __Utf8Pieces
+
+    fn init(source : __BodySource) {
+        super.init()
+        self.source = source
+        self.decoder = __Utf8Pieces()
+    }
+
+    // At least one character, unless the body ended: a read that only brings the
+    // start of a sequence reads again.
+    override fn read(max : int32) var -> string {
+        while true {
+            var piece : array<uint8> = self.source.read_bytes(max)
+            if piece.len() == 0 {
+                if not self.decoder.is_empty() {
+                    throw HttpException()
+                }
+                return ""
+            }
+            var text : string = self.decoder.decode(piece)
+            if text.len() > 0 {
+                return text
+            }
+        }
+        return ""
+    }
+
+    override fn close() var {
+        self.source.close()
+    }
+}
+
+/#
+An HTTP response whose body is **read from the connection as it is asked for**, given
+by `Client.send_streaming`: the status and the headers are read, the body is not.
+
+Read the body once, either as text (`body_reader()`: UTF-8, decoded as it arrives, a
+sequence cut between two network reads kept until it is complete) or as bytes
+(`read_bytes`). The connection closes by itself when the body has been read to its
+end; `close()` closes it before (a stream the caller stops reading: open it with
+`using`). The client's timeout (`Client.set_timeout`) bounds each read of the
+socket, not the whole body: a stream that goes quiet longer than that throws.
+@since 1.0
+@example
+    using (resp = client.send_streaming(req)) {
+        for var ev in net.sse.events(resp.body_reader()) {
+            io.print(ev.data)
+        }
+    }
+#/
+export class StreamingResponse implements root.Closeable {
+    private var response_status : int32
+    private var response_headers : Headers
+    private var source : __BodySource
+    private var reader_taken : bool
+
+    fn init(status : int32, headers : Headers, source : __BodySource) {
+        self.response_status = status
+        self.response_headers = headers
+        self.source = source
+        self.reader_taken = false
+    }
+
+    /# The status code (`200`, `404`…). @returns The status. #/
+    fn status() -> int32 {
+        return self.response_status
+    }
+
+    /# The response's headers. @returns The headers. #/
+    fn headers() -> Headers {
+        return self.response_headers
+    }
+
+    /#
+    The body as text, read as it arrives. SINGLE-USE, and not to be mixed with
+    `read_bytes`.
+    @returns  A reader over the body; `read` returns `""` at its end.
+    @throws HttpException  If the reader was already taken. The reader throws
+                           `HttpException` when the body is not UTF-8, when the server
+                           closes before the end it announced, or when a chunk is
+                           malformed.
+    #/
+    fn body_reader() var -> io.stream.Reader {
+        if self.reader_taken {
+            throw HttpException()
+        }
+        self.reader_taken = true
+        return __StreamBodyReader(self.source)
+    }
+
+    /#
+    Reads at most `max` bytes of the body: what the connection has, without waiting
+    for more than one read of the socket.
+    @param max  The most bytes to return; at least 1.
+    @returns    The bytes; an empty array at the end of the body.
+    @throws HttpException  When the server closes before the end it announced, when a
+                           chunk is malformed, or on a timeout.
+    #/
+    fn read_bytes(max : int32) var -> array<uint8> {
+        return self.source.read_bytes(max)
+    }
+
+    /#
+    Reads the rest of the body, as bytes.
+    @returns  The remaining bytes.
+    @throws HttpException  As `read_bytes`.
+    #/
+    fn read_all_bytes() var -> array<uint8> {
+        var out : array<uint8> = []
+        var piece : array<uint8> = self.source.read_bytes(__READ_BUFFER_SIZE)
+        while piece.len() > 0 {
+            out.extend(piece)
+            piece = self.source.read_bytes(__READ_BUFFER_SIZE)
+        }
+        return out
+    }
+
+    /#
+    Reads the rest of the body, as text: UTF-8 when the bytes are well formed, one
+    character per byte (Latin-1) otherwise, as `Response.text()` decodes. For an error
+    response's body, read whole before closing.
+    @returns  The remaining body.
+    @throws HttpException  As `read_bytes`.
+    @since 1.0
+    #/
+    fn read_all() var -> string {
+        return __body_to_text(self.read_all_bytes())
+    }
+
+    /# @returns `true` once the body has been read to its end. #/
+    fn at_end() -> bool {
+        return self.source.at_end()
+    }
+
+    /# Closes the connection; the rest of the body is not read. Idempotent. #/
+    fn close() var {
+        self.source.close()
+    }
+}

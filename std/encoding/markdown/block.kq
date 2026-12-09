@@ -1,0 +1,1533 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The block parser: markdown-it's `ParserBlock` and `StateBlock` with the block
+rules of the `commonmark` preset, in their order — code, fence, blockquote, hr,
+list, reference, html_block, heading, lheading, paragraph.
+@since 1.0
+#/
+module encoding.markdown
+
+// The rules, by their place in the chain.
+const __R_CODE : int32 = 0
+const __R_FENCE : int32 = 1
+const __R_BLOCKQUOTE : int32 = 2
+const __R_HR : int32 = 3
+const __R_LIST : int32 = 4
+const __R_REFERENCE : int32 = 5
+const __R_HTML_BLOCK : int32 = 6
+const __R_HEADING : int32 = 7
+const __R_LHEADING : int32 = 8
+const __R_PARAGRAPH : int32 = 9
+
+// The state of the block parser (StateBlock).
+class __BlockState {
+    var src : string
+    var cps : array<int32>
+    var env : __Env
+    var tokens : array<__Token>
+    var b_marks : array<int32>
+    var e_marks : array<int32>
+    var t_shift : array<int32>
+    var s_count : array<int32>
+    var bs_count : array<int32>
+    var blk_indent : int32
+    var line : int32
+    var line_max : int32
+    var tight : bool
+    var list_indent : int32
+    var parent_type : string
+    var level : int32
+    // Bumped whenever a rule rewrites the line marks (a block quote, a list
+    // item) and when it restores them: the reference rule's window (below)
+    // holds only while the marks it was read with stand.
+    var marks_version : int32
+    // The window of the reference rule: a run of lines from `ref_start` up to
+    // `ref_next` (excluded), its text joined (`ref_cps`, each line's start in
+    // `ref_offsets`, its whitespace-stripped end `ref_end`), read with the
+    // marks of `ref_version` and the indents and end it was scanned with.
+    var ref_valid : bool
+    var ref_start : int32
+    var ref_next : int32
+    var ref_version : int32
+    var ref_blk_indent : int32
+    var ref_list_indent : int32
+    var ref_line_max : int32
+    var ref_str : string
+    var ref_cps : array<int32>
+    var ref_offsets : array<int32>
+    var ref_end : int32
+
+    // The state of `src`: the line marks (begin, end, indentation) of every line.
+    fn init(src : string, env : __Env) var {
+        self.src = src
+        self.cps = unicode.code_points(src)
+        self.env = env
+        self.tokens = []
+        self.b_marks = []
+        self.e_marks = []
+        self.t_shift = []
+        self.s_count = []
+        self.bs_count = []
+        self.blk_indent = 0
+        self.line = 0
+        self.line_max = 0
+        self.tight = false
+        self.list_indent = -1
+        self.parent_type = "root"
+        self.level = 0
+        self.marks_version = 0
+        self.ref_valid = false
+        self.ref_start = 0
+        self.ref_next = 0
+        self.ref_version = 0
+        self.ref_blk_indent = 0
+        self.ref_list_indent = 0
+        self.ref_line_max = 0
+        self.ref_str = ""
+        self.ref_cps = []
+        self.ref_offsets = []
+        self.ref_end = 0
+        // The line marks: the indentation of each line, then a run to its end. A
+        // last line made of spaces alone gets no mark, as in the reference.
+        var length : int32 = self.cps.len()
+        var pos : int32 = 0
+        while pos < length {
+            var start : int32 = pos
+            var indent : int32 = 0
+            var offset : int32 = 0
+            while pos < length and (self.cps[pos] == 32 or self.cps[pos] == 9) {
+                indent = indent + 1
+                if self.cps[pos] == 9 {
+                    offset = offset + 4 - offset % 4
+                } else {
+                    offset = offset + 1
+                }
+                pos = pos + 1
+            }
+            if pos >= length {
+                break
+            }
+            while pos < length and self.cps[pos] != 10 {
+                pos = pos + 1
+            }
+            self.b_marks.append(start)
+            self.e_marks.append(pos)
+            self.t_shift.append(indent)
+            self.s_count.append(offset)
+            self.bs_count.append(0)
+            pos = pos + 1
+        }
+        self.b_marks.append(length)
+        self.e_marks.append(length)
+        self.t_shift.append(0)
+        self.s_count.append(0)
+        self.bs_count.append(0)
+        self.line_max = self.b_marks.len() - 1
+    }
+
+    // Push a block token.
+    fn push(type : string, tag : string, nesting : int32) var -> __Token {
+        var token : __Token = __Token(type, tag, nesting)
+        token.block = true
+        if nesting < 0 {
+            self.level = self.level - 1
+        }
+        token.level = self.level
+        if nesting > 0 {
+            self.level = self.level + 1
+        }
+        self.tokens.append(token)
+        return token
+    }
+
+    // Whether `line` holds only spaces.
+    fn is_empty(line : int32) -> bool {
+        return self.b_marks[line] + self.t_shift[line] >= self.e_marks[line]
+    }
+
+    // The first line from `from_line` that is not empty.
+    fn skip_empty_lines(from_line : int32) -> int32 {
+        var l : int32 = from_line
+        while l < self.line_max {
+            if self.b_marks[l] + self.t_shift[l] < self.e_marks[l] {
+                break
+            }
+            l = l + 1
+        }
+        return l
+    }
+
+    // Past the tabs and spaces at `pos`.
+    fn skip_spaces(pos : int32) -> int32 {
+        var p : int32 = pos
+        while p < self.cps.len() and (self.cps[p] == 32 or self.cps[p] == 9) {
+            p = p + 1
+        }
+        return p
+    }
+
+    // Back over the tabs and spaces before `pos`, not below `minimum`.
+    fn skip_spaces_back(pos : int32, minimum : int32) -> int32 {
+        if pos <= minimum {
+            return pos
+        }
+        var p : int32 = pos
+        while p > minimum {
+            p = p - 1
+            if not (self.cps[p] == 32 or self.cps[p] == 9) {
+                return p + 1
+            }
+        }
+        return p
+    }
+
+    // Past the run of `c` at `pos`.
+    fn skip_chars(pos : int32, c : int32) -> int32 {
+        var p : int32 = pos
+        while p < self.cps.len() and self.cps[p] == c {
+            p = p + 1
+        }
+        return p
+    }
+
+    // Back over the run of `c` before `pos`, not below `minimum`.
+    fn skip_chars_back(pos : int32, c : int32, minimum : int32) -> int32 {
+        if pos <= minimum {
+            return pos
+        }
+        var p : int32 = pos
+        while p > minimum {
+            p = p - 1
+            if self.cps[p] != c {
+                return p + 1
+            }
+        }
+        return p
+    }
+
+    // The code point at `pos`, or -1.
+    fn ch(pos : int32) -> int32 {
+        return __at(self.cps, pos)
+    }
+
+    // The source from `a` to `b` (empty when `a >= b`).
+    fn slice(a : int32, b : int32) -> string {
+        if a >= b {
+            return ""
+        }
+        return self.src.substring(a, b)
+    }
+
+    // getLines: the lines `begin` to `end`, `indent` columns of indentation removed.
+    fn get_lines(begin : int32, end : int32, indent : int32, keep_last_lf : bool) -> string {
+        if begin >= end {
+            return ""
+        }
+        var out : text.StringBuilder = text.StringBuilder()
+        var line : int32 = begin
+        while line < end {
+            var line_indent : int32 = 0
+            var line_start : int32 = self.b_marks[line]
+            var first : int32 = line_start
+            var last : int32 = self.e_marks[line]
+            if line + 1 < end or keep_last_lf {
+                last = self.e_marks[line] + 1
+            }
+            while first < last and line_indent < indent {
+                var c : int32 = self.cps[first]
+                if c == 32 or c == 9 {
+                    if c == 9 {
+                        line_indent = line_indent + 4 - (line_indent + self.bs_count[line]) % 4
+                    } else {
+                        line_indent = line_indent + 1
+                    }
+                } else if first - line_start < self.t_shift[line] {
+                    line_indent = line_indent + 1
+                } else {
+                    break
+                }
+                first = first + 1
+            }
+            var upto : int32 = last
+            if upto > self.cps.len() {
+                upto = self.cps.len()
+            }
+            if line_indent > indent {
+                out.append(" ".repeat(line_indent - indent))
+            }
+            out.append(self.slice(first, upto))
+            line = line + 1
+        }
+        return out.to_string()
+    }
+
+    // Whether `line` is indented enough to be code (4 columns past the block's indentation).
+    fn is_code_block(line : int32) -> bool {
+        return self.s_count[line] - self.blk_indent >= 4
+    }
+}
+
+// The block tokens of `src`.
+fn __block_parse(src : string, env : __Env) -> array<__Token> {
+    if src == "" {
+        return []
+    }
+    var s : __BlockState = __BlockState(src, env)
+    __block_tokenize(s, s.line, s.line_max)
+    return s.tokens
+}
+
+// ParserBlock.tokenize: the blocks of lines `start` to `end`.
+fn __block_tokenize(var s : __BlockState, start : int32, end : int32) {
+    var line : int32 = start
+    var has_empty_lines : bool = false
+    while line < end {
+        line = s.skip_empty_lines(line)
+        s.line = line
+        if line >= end {
+            break
+        }
+        if s.s_count[line] < s.blk_indent {
+            break
+        }
+        if s.level >= s.env.options.max_nesting {
+            s.line = end
+            break
+        }
+        // `table` (an option, GFM) comes before every other rule.
+        var matched : bool = s.env.options.tables and __rule_table(s, line, end, false)
+        var r : int32 = 0
+        while not matched and r <= __R_PARAGRAPH {
+            matched = __block_rule(r, s, line, end, false)
+            r = r + 1
+        }
+        s.tight = not has_empty_lines
+        line = s.line
+        if line - 1 < end and s.is_empty(line - 1) {
+            has_empty_lines = true
+        }
+        if line < end and s.is_empty(line) {
+            has_empty_lines = true
+            line = line + 1
+            s.line = line
+        }
+    }
+}
+
+// Rule `r` on line `start`.
+fn __block_rule(r : int32, var s : __BlockState, start : int32, end : int32, silent : bool) -> bool {
+    if r == __R_CODE {
+        return __rule_code(s, start, end, silent)
+    } else if r == __R_FENCE {
+        return __rule_fence(s, start, end, silent)
+    } else if r == __R_BLOCKQUOTE {
+        return __rule_blockquote(s, start, end, silent)
+    } else if r == __R_HR {
+        return __rule_hr(s, start, end, silent)
+    } else if r == __R_LIST {
+        return __rule_list(s, start, end, silent)
+    } else if r == __R_REFERENCE {
+        return __rule_reference(s, start, end, silent)
+    } else if r == __R_HTML_BLOCK {
+        return __rule_html_block(s, start, end, silent)
+    } else if r == __R_HEADING {
+        return __rule_heading(s, start, end, silent)
+    } else if r == __R_LHEADING {
+        return __rule_lheading(s, start, end, silent)
+    }
+    return __rule_paragraph(s, start, end, silent)
+}
+
+// Whether a rule of the chain `chain` (paragraph, reference, blockquote, list)
+// starts at `line`: what terminates a block of that kind.
+fn __terminates(var s : __BlockState, chain : string, line : int32, end : int32) -> bool {
+    // A table (an option) interrupts a paragraph or a reference definition.
+    if s.env.options.tables and (chain == "paragraph" or chain == "reference") and __rule_table(s, line, end, true) {
+        return true
+    }
+    var rules : array<int32> = [__R_FENCE, __R_BLOCKQUOTE, __R_HR, __R_LIST, __R_HTML_BLOCK, __R_HEADING]
+    if chain == "list" {
+        rules = [__R_FENCE, __R_BLOCKQUOTE, __R_HR]
+    }
+    var i : int32 = 0
+    while i < rules.len() {
+        if __block_rule(rules[i], s, line, end, true) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// The rules
+// ---------------------------------------------------------------------------
+
+// table (GFM, the `tables` option): a header row, a delimiter row (`|---|:-:|`)
+// that sets the columns and their alignment, then the body rows, as markdown-it
+// 3.0's `table` rule.
+fn __rule_table(var s : __BlockState, start : int32, end : int32, silent : bool) -> bool {
+    if start + 2 > end {
+        return false
+    }
+    var next : int32 = start + 1
+    if s.s_count[next] < s.blk_indent {
+        return false
+    }
+    if s.is_code_block(next) {
+        return false
+    }
+    // The delimiter row: `[-:|][-:|\s]*`, and not `- ` (a list).
+    var pos : int32 = s.b_marks[next] + s.t_shift[next]
+    if pos >= s.e_marks[next] {
+        return false
+    }
+    var first : int32 = s.cps[pos]
+    pos = pos + 1
+    if first != 124 and first != 45 and first != 58 {
+        return false
+    }
+    if pos >= s.e_marks[next] {
+        return false
+    }
+    var second : int32 = s.cps[pos]
+    pos = pos + 1
+    if second != 124 and second != 45 and second != 58 and not __is_str_space(second) {
+        return false
+    }
+    if first == 45 and __is_str_space(second) {
+        return false
+    }
+    while pos < s.e_marks[next] {
+        var c : int32 = s.cps[pos]
+        if c != 124 and c != 45 and c != 58 and not __is_str_space(c) {
+            return false
+        }
+        pos = pos + 1
+    }
+    var columns : array<string> = __table_line(s, next).split("|")
+    var aligns : array<string> = []
+    var i : int32 = 0
+    while i < columns.len() {
+        var cell : string = __strip(columns[i])
+        if cell == "" {
+            // Empty columns before and after the table, not between two.
+            if i == 0 or i == columns.len() - 1 {
+                i = i + 1
+                continue
+            }
+            return false
+        }
+        if not __is_delimiter_cell(cell) {
+            return false
+        }
+        if cell.ends_with(":") {
+            if cell.starts_with(":") {
+                aligns.append("center")
+            } else {
+                aligns.append("right")
+            }
+        } else if cell.starts_with(":") {
+            aligns.append("left")
+        } else {
+            aligns.append("")
+        }
+        i = i + 1
+    }
+    var header : string = __strip(__table_line(s, start))
+    if not header.contains("|") {
+        return false
+    }
+    if s.is_code_block(start) {
+        return false
+    }
+    var cells : array<string> = __table_row(header)
+    var count : int32 = cells.len()
+    if count == 0 or count != aligns.len() {
+        return false
+    }
+    if silent {
+        return true
+    }
+    var old_parent : string = s.parent_type
+    s.parent_type = "table"
+    var open : __Token = s.push("table_open", "table", 1)
+    open.map_begin = start
+    var thead : __Token = s.push("thead_open", "thead", 1)
+    thead.map_begin = start
+    thead.map_end = start + 1
+    var tr : __Token = s.push("tr_open", "tr", 1)
+    tr.map_begin = start
+    tr.map_end = start + 1
+    i = 0
+    while i < count {
+        __table_cell(s, "th", aligns[i], __strip(cells[i]), start)
+        i = i + 1
+    }
+    _ = s.push("tr_close", "tr", -1)
+    _ = s.push("thead_close", "thead", -1)
+    next = start + 2
+    var tbody : __Token = __Token("", "", 0)
+    var has_body : bool = false
+    while next < end {
+        if s.s_count[next] < s.blk_indent {
+            break
+        }
+        // What terminates a block quote terminates a table.
+        if __terminates(s, "blockquote", next, end) {
+            break
+        }
+        var line_text : string = __strip(__table_line(s, next))
+        if line_text == "" {
+            break
+        }
+        if s.is_code_block(next) {
+            break
+        }
+        var row : array<string> = __table_row(line_text)
+        if next == start + 2 {
+            tbody = s.push("tbody_open", "tbody", 1)
+            tbody.map_begin = start + 2
+            has_body = true
+        }
+        var row_open : __Token = s.push("tr_open", "tr", 1)
+        row_open.map_begin = next
+        row_open.map_end = next + 1
+        i = 0
+        while i < count {
+            var content : string = ""
+            if i < row.len() {
+                content = __strip(row[i])
+            }
+            __table_cell(s, "td", aligns[i], content, next)
+            i = i + 1
+        }
+        _ = s.push("tr_close", "tr", -1)
+        next = next + 1
+    }
+    if has_body {
+        _ = s.push("tbody_close", "tbody", -1)
+        tbody.map_end = next
+    }
+    _ = s.push("table_close", "table", -1)
+    open.map_end = next
+    s.parent_type = old_parent
+    s.line = next
+    return true
+}
+
+// A header or body cell: its tag, its alignment style, and its inline text.
+fn __table_cell(var s : __BlockState, tag : string, align : string, content : string, line : int32) {
+    var cell : __Token = s.push(tag + "_open", tag, 1)
+    if align != "" {
+        cell.attr_set("style", "text-align:" + align)
+    }
+    var inline : __Token = s.push("inline", "", 0)
+    inline.map_begin = line
+    inline.map_end = line + 1
+    inline.content = content
+    _ = s.push(tag + "_close", tag, -1)
+}
+
+// The text of `line` past its indentation (getLine).
+fn __table_line(s : __BlockState, line : int32) -> string {
+    return s.slice(s.b_marks[line] + s.t_shift[line], s.e_marks[line])
+}
+
+// The cells of a row: split at its pipes but escaped ones (`\|` keeps a `|`), the
+// empty cell before a leading pipe and after a trailing one dropped (escapedSplit).
+fn __table_row(text : string) -> array<string> {
+    var cps : array<int32> = unicode.code_points(text)
+    var result : array<string> = []
+    var current : string = ""
+    var last : int32 = 0
+    var escaped : bool = false
+    var pos : int32 = 0
+    while pos < cps.len() {
+        var c : int32 = cps[pos]
+        if c == 124 {
+            if not escaped {
+                result.append(current + text.substring(last, pos))
+                current = ""
+                last = pos + 1
+            } else {
+                current = current + text.substring(last, pos - 1)
+                last = pos
+            }
+        }
+        escaped = c == 92
+        pos = pos + 1
+    }
+    result.append(current + text.substring(last, cps.len()))
+    if result.len() > 0 and result[0] == "" {
+        result.remove(0)
+    }
+    if result.len() > 0 and result[result.len() - 1] == "" {
+        _ = result.pop()
+    }
+    return result
+}
+
+// Whether a cell of the delimiter row reads `^:?-+:?$`.
+fn __is_delimiter_cell(cell : string) -> bool {
+    var cps : array<int32> = unicode.code_points(cell)
+    var a : int32 = 0
+    var b : int32 = cps.len()
+    if a < b and cps[a] == 58 {
+        a = a + 1
+    }
+    if b > a and cps[b - 1] == 58 {
+        b = b - 1
+    }
+    if a >= b {
+        return false
+    }
+    while a < b {
+        if cps[a] != 45 {
+            return false
+        }
+        a = a + 1
+    }
+    return true
+}
+
+// isStrSpace: a space or a tab.
+fn __is_str_space(c : int32) -> bool {
+    return c == 32 or c == 9
+}
+
+// code: an indented code block.
+fn __rule_code(var s : __BlockState, start : int32, end : int32, silent : bool) -> bool {
+    if not s.is_code_block(start) {
+        return false
+    }
+    var next : int32 = start + 1
+    var last : int32 = next
+    while next < end {
+        if s.is_empty(next) {
+            next = next + 1
+            continue
+        }
+        if s.is_code_block(next) {
+            next = next + 1
+            last = next
+            continue
+        }
+        break
+    }
+    s.line = last
+    var token : __Token = s.push("code_block", "code", 0)
+    token.content = s.get_lines(start, last, 4 + s.blk_indent, false) + "\n"
+    token.map_begin = start
+    token.map_end = s.line
+    return true
+}
+
+// fence: a code block between ``` or ~~~ fences.
+fn __rule_fence(var s : __BlockState, start : int32, end : int32, silent : bool) -> bool {
+    var pos : int32 = s.b_marks[start] + s.t_shift[start]
+    var maximum : int32 = s.e_marks[start]
+    if s.is_code_block(start) {
+        return false
+    }
+    if pos + 3 > maximum {
+        return false
+    }
+    var marker : int32 = s.ch(pos)
+    if marker != 126 and marker != 96 {
+        return false
+    }
+    var mem : int32 = pos
+    pos = s.skip_chars(pos, marker)
+    var length : int32 = pos - mem
+    if length < 3 {
+        return false
+    }
+    var markup : string = s.slice(mem, pos)
+    var params : string = s.slice(pos, maximum)
+    if marker == 96 and params.contains("`") {
+        return false
+    }
+    if silent {
+        return true
+    }
+    var next : int32 = start
+    var have_end : bool = false
+    var scanning : bool = true
+    while scanning {
+        next = next + 1
+        if next >= end {
+            break
+        }
+        pos = s.b_marks[next] + s.t_shift[next]
+        mem = pos
+        maximum = s.e_marks[next]
+        if pos < maximum and s.s_count[next] < s.blk_indent {
+            break
+        }
+        if pos >= s.cps.len() {
+            break
+        }
+        if s.cps[pos] != marker {
+            continue
+        }
+        if s.is_code_block(next) {
+            continue
+        }
+        pos = s.skip_chars(pos, marker)
+        if pos - mem < length {
+            continue
+        }
+        pos = s.skip_spaces(pos)
+        if pos < maximum {
+            continue
+        }
+        have_end = true
+        scanning = false
+    }
+    length = s.s_count[start]
+    s.line = next
+    if have_end {
+        s.line = next + 1
+    }
+    var token : __Token = s.push("fence", "code", 0)
+    token.info = params
+    token.content = s.get_lines(start + 1, next, length, true)
+    token.markup = markup
+    token.map_begin = start
+    token.map_end = s.line
+    return true
+}
+
+// hr: a thematic break (3 or more `*`, `-` or `_`).
+fn __rule_hr(var s : __BlockState, start : int32, end : int32, silent : bool) -> bool {
+    var pos : int32 = s.b_marks[start] + s.t_shift[start]
+    var maximum : int32 = s.e_marks[start]
+    if s.is_code_block(start) {
+        return false
+    }
+    var marker : int32 = s.ch(pos)
+    if marker < 0 {
+        return false
+    }
+    pos = pos + 1
+    if marker != 42 and marker != 45 and marker != 95 {
+        return false
+    }
+    var cnt : int32 = 1
+    while pos < maximum {
+        var c : int32 = s.cps[pos]
+        pos = pos + 1
+        if c != marker and not __is_space(c) {
+            return false
+        }
+        if c == marker {
+            cnt = cnt + 1
+        }
+    }
+    if cnt < 3 {
+        return false
+    }
+    if silent {
+        return true
+    }
+    s.line = start + 1
+    var token : __Token = s.push("hr", "hr", 0)
+    token.map_begin = start
+    token.map_end = s.line
+    token.markup = __chr(marker).repeat(cnt + 1)
+    return true
+}
+
+// heading: an ATX heading (`#` to `######`).
+fn __rule_heading(var s : __BlockState, start : int32, end : int32, silent : bool) -> bool {
+    var pos : int32 = s.b_marks[start] + s.t_shift[start]
+    var maximum : int32 = s.e_marks[start]
+    if s.is_code_block(start) {
+        return false
+    }
+    var c : int32 = s.ch(pos)
+    if c != 35 or pos >= maximum {
+        return false
+    }
+    var level : int32 = 1
+    pos = pos + 1
+    c = s.ch(pos)
+    while c == 35 and pos < maximum and level <= 6 {
+        level = level + 1
+        pos = pos + 1
+        c = s.ch(pos)
+    }
+    if level > 6 or (pos < maximum and not __is_space(c)) {
+        return false
+    }
+    if silent {
+        return true
+    }
+    maximum = s.skip_spaces_back(maximum, pos)
+    var tmp : int32 = s.skip_chars_back(maximum, 35, pos)
+    if tmp > pos and __is_space(s.ch(tmp - 1)) {
+        maximum = tmp
+    }
+    s.line = start + 1
+    var token : __Token = s.push("heading_open", "h{level}", 1)
+    token.markup = "########".substring(0, level)
+    token.map_begin = start
+    token.map_end = s.line
+    token = s.push("inline", "", 0)
+    token.content = __strip(s.slice(pos, maximum))
+    token.map_begin = start
+    token.map_end = s.line
+    token = s.push("heading_close", "h{level}", -1)
+    token.markup = "########".substring(0, level)
+    return true
+}
+
+// lheading: a Setext heading (a paragraph underlined with `=` or `-`).
+fn __rule_lheading(var s : __BlockState, start : int32, end : int32, silent : bool) -> bool {
+    var level : int32 = 0
+    var marker : int32 = 0
+    var next : int32 = start + 1
+    if s.is_code_block(start) {
+        return false
+    }
+    var old_parent : string = s.parent_type
+    s.parent_type = "paragraph"
+    while next < end and not s.is_empty(next) {
+        if s.s_count[next] - s.blk_indent > 3 {
+            next = next + 1
+            continue
+        }
+        if s.s_count[next] >= s.blk_indent {
+            var pos : int32 = s.b_marks[next] + s.t_shift[next]
+            var maximum : int32 = s.e_marks[next]
+            if pos < maximum {
+                marker = s.cps[pos]
+                if marker == 45 or marker == 61 {
+                    pos = s.skip_chars(pos, marker)
+                    pos = s.skip_spaces(pos)
+                    if pos >= maximum {
+                        if marker == 61 {
+                            level = 1
+                        } else {
+                            level = 2
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if s.s_count[next] < 0 {
+            next = next + 1
+            continue
+        }
+        if __terminates(s, "paragraph", next, end) {
+            break
+        }
+        next = next + 1
+    }
+    if level == 0 {
+        // (the parent type stays "paragraph", as in the reference)
+        return false
+    }
+    var content : string = __strip(s.get_lines(start, next, s.blk_indent, false))
+    s.line = next + 1
+    var token : __Token = s.push("heading_open", "h{level}", 1)
+    token.markup = __chr(marker)
+    token.map_begin = start
+    token.map_end = s.line
+    token = s.push("inline", "", 0)
+    token.content = content
+    token.map_begin = start
+    token.map_end = s.line - 1
+    token = s.push("heading_close", "h{level}", -1)
+    token.markup = __chr(marker)
+    s.parent_type = old_parent
+    return true
+}
+
+// paragraph: the lines up to a blank line or a block that interrupts it.
+fn __rule_paragraph(var s : __BlockState, start : int32, end_line : int32, silent : bool) -> bool {
+    var next : int32 = start + 1
+    var end : int32 = s.line_max
+    var old_parent : string = s.parent_type
+    s.parent_type = "paragraph"
+    while next < end {
+        if s.is_empty(next) {
+            break
+        }
+        if s.s_count[next] - s.blk_indent > 3 {
+            next = next + 1
+            continue
+        }
+        if s.s_count[next] < 0 {
+            next = next + 1
+            continue
+        }
+        if __terminates(s, "paragraph", next, end) {
+            break
+        }
+        next = next + 1
+    }
+    var content : string = __strip(s.get_lines(start, next, s.blk_indent, false))
+    s.line = next
+    var token : __Token = s.push("paragraph_open", "p", 1)
+    token.map_begin = start
+    token.map_end = s.line
+    token = s.push("inline", "", 0)
+    token.content = content
+    token.map_begin = start
+    token.map_end = s.line
+    token = s.push("paragraph_close", "p", -1)
+    s.parent_type = old_parent
+    return true
+}
+
+// blockquote: `>` lines (and lazy continuation lines), parsed as blocks in their turn.
+fn __rule_blockquote(var s : __BlockState, start : int32, end : int32, silent : bool) -> bool {
+    var old_line_max : int32 = s.line_max
+    var pos : int32 = s.b_marks[start] + s.t_shift[start]
+    var max : int32 = s.e_marks[start]
+    if s.is_code_block(start) {
+        return false
+    }
+    if s.ch(pos) != 62 {
+        return false
+    }
+    pos = pos + 1
+    if silent {
+        return true
+    }
+    var initial : int32 = s.s_count[start] + 1
+    var offset : int32 = initial
+    var adjust_tab : bool = false
+    var space_after : bool = false
+    var second : int32 = s.ch(pos)
+    if second == 32 {
+        pos = pos + 1
+        initial = initial + 1
+        offset = offset + 1
+        space_after = true
+    } else if second == 9 {
+        space_after = true
+        if (s.bs_count[start] + offset) % 4 == 3 {
+            pos = pos + 1
+            initial = initial + 1
+            offset = offset + 1
+        } else {
+            adjust_tab = true
+        }
+    }
+    var old_b : array<int32> = [s.b_marks[start]]
+    s.marks_version = s.marks_version + 1
+    s.b_marks[start] = pos
+    while pos < max {
+        var c : int32 = s.cps[pos]
+        if c == 32 or c == 9 {
+            if c == 9 {
+                var adj : int32 = 0
+                if adjust_tab {
+                    adj = 1
+                }
+                offset = offset + 4 - (offset + s.bs_count[start] + adj) % 4
+            } else {
+                offset = offset + 1
+            }
+        } else {
+            break
+        }
+        pos = pos + 1
+    }
+    var old_bs : array<int32> = [s.bs_count[start]]
+    var extra : int32 = 0
+    if space_after {
+        extra = 1
+    }
+    s.bs_count[start] = s.s_count[start] + 1 + extra
+    var last_empty : bool = pos >= max
+    var old_s : array<int32> = [s.s_count[start]]
+    s.s_count[start] = offset - initial
+    var old_t : array<int32> = [s.t_shift[start]]
+    s.t_shift[start] = pos - s.b_marks[start]
+    var old_parent : string = s.parent_type
+    s.parent_type = "blockquote"
+    var next : int32 = start + 1
+    while next < end {
+        var outdented : bool = s.s_count[next] < s.blk_indent
+        pos = s.b_marks[next] + s.t_shift[next]
+        max = s.e_marks[next]
+        if pos >= max {
+            break
+        }
+        var quoted : bool = s.cps[pos] == 62 and not outdented
+        pos = pos + 1
+        if quoted {
+            initial = s.s_count[next] + 1
+            offset = initial
+            adjust_tab = false
+            space_after = false
+            var nc : int32 = s.ch(pos)
+            if nc == 32 {
+                pos = pos + 1
+                initial = initial + 1
+                offset = offset + 1
+                space_after = true
+            } else if nc == 9 {
+                space_after = true
+                if (s.bs_count[next] + offset) % 4 == 3 {
+                    pos = pos + 1
+                    initial = initial + 1
+                    offset = offset + 1
+                } else {
+                    adjust_tab = true
+                }
+            }
+            old_b.append(s.b_marks[next])
+            s.b_marks[next] = pos
+            while pos < max {
+                var c : int32 = s.cps[pos]
+                if c == 32 or c == 9 {
+                    if c == 9 {
+                        var adj : int32 = 0
+                        if adjust_tab {
+                            adj = 1
+                        }
+                        offset = offset + 4 - (offset + s.bs_count[next] + adj) % 4
+                    } else {
+                        offset = offset + 1
+                    }
+                } else {
+                    break
+                }
+                pos = pos + 1
+            }
+            last_empty = pos >= max
+            old_bs.append(s.bs_count[next])
+            extra = 0
+            if space_after {
+                extra = 1
+            }
+            s.bs_count[next] = s.s_count[next] + 1 + extra
+            old_s.append(s.s_count[next])
+            s.s_count[next] = offset - initial
+            old_t.append(s.t_shift[next])
+            s.t_shift[next] = pos - s.b_marks[next]
+            next = next + 1
+            continue
+        }
+        if last_empty {
+            break
+        }
+        if __terminates(s, "blockquote", next, end) {
+            s.line_max = next
+            if s.blk_indent != 0 {
+                old_b.append(s.b_marks[next])
+                old_bs.append(s.bs_count[next])
+                old_t.append(s.t_shift[next])
+                old_s.append(s.s_count[next])
+                s.s_count[next] = s.s_count[next] - s.blk_indent
+            }
+            break
+        }
+        old_b.append(s.b_marks[next])
+        old_bs.append(s.bs_count[next])
+        old_t.append(s.t_shift[next])
+        old_s.append(s.s_count[next])
+        s.s_count[next] = -1
+        next = next + 1
+    }
+    var old_indent : int32 = s.blk_indent
+    s.blk_indent = 0
+    var open : __Token = s.push("blockquote_open", "blockquote", 1)
+    open.markup = ">"
+    open.map_begin = start
+    open.map_end = 0
+    __block_tokenize(s, start, next)
+    var close : __Token = s.push("blockquote_close", "blockquote", -1)
+    close.markup = ">"
+    s.line_max = old_line_max
+    s.parent_type = old_parent
+    open.map_end = s.line
+    var i : int32 = 0
+    while i < old_t.len() {
+        s.b_marks[i + start] = old_b[i]
+        s.t_shift[i + start] = old_t[i]
+        s.s_count[i + start] = old_s[i]
+        s.bs_count[i + start] = old_bs[i]
+        i = i + 1
+    }
+    s.blk_indent = old_indent
+    s.marks_version = s.marks_version + 1
+    return true
+}
+
+// skipBulletListMarker: the position after a `*`, `-` or `+` marker, or -1.
+fn __skip_bullet(s : __BlockState, line : int32) -> int32 {
+    var pos : int32 = s.b_marks[line] + s.t_shift[line]
+    var maximum : int32 = s.e_marks[line]
+    var marker : int32 = s.ch(pos)
+    if marker < 0 {
+        return -1
+    }
+    pos = pos + 1
+    if marker != 42 and marker != 45 and marker != 43 {
+        return -1
+    }
+    if pos < maximum and not __is_space(s.cps[pos]) {
+        return -1
+    }
+    return pos
+}
+
+// skipOrderedListMarker: the position after `1.` or `1)` (1 to 9 digits), or -1.
+fn __skip_ordered(s : __BlockState, line : int32) -> int32 {
+    var start : int32 = s.b_marks[line] + s.t_shift[line]
+    var pos : int32 = start
+    var maximum : int32 = s.e_marks[line]
+    if pos + 1 >= maximum {
+        return -1
+    }
+    var c : int32 = s.cps[pos]
+    pos = pos + 1
+    if c < 48 or c > 57 {
+        return -1
+    }
+    var reading : bool = true
+    while reading {
+        if pos >= maximum {
+            return -1
+        }
+        c = s.cps[pos]
+        pos = pos + 1
+        if c >= 48 and c <= 57 {
+            if pos - start >= 10 {
+                return -1
+            }
+            continue
+        }
+        if c == 41 or c == 46 {
+            reading = false
+        } else {
+            return -1
+        }
+    }
+    if pos < maximum and not __is_space(s.cps[pos]) {
+        return -1
+    }
+    return pos
+}
+
+// list: the items of a bullet or ordered list, each parsed as blocks.
+fn __rule_list(var s : __BlockState, start_line : int32, end : int32, silent : bool) -> bool {
+    var start : int32 = start_line
+    var terminating_paragraph : bool = false
+    var tight : bool = true
+    if s.is_code_block(start) {
+        return false
+    }
+    if s.list_indent >= 0 and s.s_count[start] - s.list_indent >= 4 and s.s_count[start] < s.blk_indent {
+        return false
+    }
+    if silent and s.parent_type == "paragraph" and s.s_count[start] >= s.blk_indent {
+        terminating_paragraph = true
+    }
+    var ordered : bool = false
+    var marker_value : int32 = 0
+    var marker_start : int32 = 0
+    var after : int32 = __skip_ordered(s, start)
+    if after >= 0 {
+        ordered = true
+        marker_start = s.b_marks[start] + s.t_shift[start]
+        marker_value = __decimal(s.slice(marker_start, after - 1))
+        if terminating_paragraph and marker_value != 1 {
+            return false
+        }
+    } else {
+        after = __skip_bullet(s, start)
+        if after < 0 {
+            return false
+        }
+    }
+    if terminating_paragraph and s.skip_spaces(after) >= s.e_marks[start] {
+        return false
+    }
+    var marker_char : int32 = s.cps[after - 1]
+    if silent {
+        return true
+    }
+    var list_tok_idx : int32 = s.tokens.len()
+    var list_open : __Token = s.push("bullet_list_open", "ul", 1)
+    if ordered {
+        list_open.type = "ordered_list_open"
+        list_open.tag = "ol"
+        if marker_value != 1 {
+            list_open.attr_set("start", "{marker_value}")
+        }
+    }
+    list_open.map_begin = start
+    list_open.map_end = 0
+    list_open.markup = __chr(marker_char)
+    var next : int32 = start
+    var prev_empty_end : bool = false
+    var old_parent : string = s.parent_type
+    s.parent_type = "list"
+    while next < end {
+        var pos : int32 = after
+        var maximum : int32 = s.e_marks[next]
+        var initial : int32 = s.s_count[next] + after - (s.b_marks[start] + s.t_shift[start])
+        var offset : int32 = initial
+        while pos < maximum {
+            var c : int32 = s.cps[pos]
+            if c == 9 {
+                offset = offset + 4 - (offset + s.bs_count[next]) % 4
+            } else if c == 32 {
+                offset = offset + 1
+            } else {
+                break
+            }
+            pos = pos + 1
+        }
+        var content_start : int32 = pos
+        var indent_after : int32 = offset - initial
+        if content_start >= maximum {
+            indent_after = 1
+        }
+        if indent_after > 4 {
+            indent_after = 1
+        }
+        var indent : int32 = initial + indent_after
+        var item : __Token = s.push("list_item_open", "li", 1)
+        item.markup = __chr(marker_char)
+        item.map_begin = start
+        item.map_end = 0
+        if ordered {
+            item.info = s.slice(marker_start, after - 1)
+        }
+        var old_tight : bool = s.tight
+        var old_t : int32 = s.t_shift[start]
+        var old_s : int32 = s.s_count[start]
+        var old_list_indent : int32 = s.list_indent
+        s.list_indent = s.blk_indent
+        s.blk_indent = indent
+        s.tight = true
+        s.marks_version = s.marks_version + 1
+        s.t_shift[start] = content_start - s.b_marks[start]
+        s.s_count[start] = offset
+        if content_start >= maximum and s.is_empty(start + 1) {
+            s.line = s.line + 2
+            if s.line > end {
+                s.line = end
+            }
+        } else {
+            __block_tokenize(s, start, end)
+        }
+        if not s.tight or prev_empty_end {
+            tight = false
+        }
+        prev_empty_end = s.line - start > 1 and s.is_empty(s.line - 1)
+        s.blk_indent = s.list_indent
+        s.list_indent = old_list_indent
+        s.t_shift[start] = old_t
+        s.s_count[start] = old_s
+        s.marks_version = s.marks_version + 1
+        s.tight = old_tight
+        var item_close : __Token = s.push("list_item_close", "li", -1)
+        item_close.markup = __chr(marker_char)
+        start = s.line
+        next = start
+        item.map_end = next
+        if next >= end {
+            break
+        }
+        if s.s_count[next] < s.blk_indent {
+            break
+        }
+        if s.is_code_block(start) {
+            break
+        }
+        if __terminates(s, "list", next, end) {
+            break
+        }
+        if ordered {
+            after = __skip_ordered(s, next)
+            if after < 0 {
+                break
+            }
+            marker_start = s.b_marks[next] + s.t_shift[next]
+        } else {
+            after = __skip_bullet(s, next)
+            if after < 0 {
+                break
+            }
+        }
+        if marker_char != s.cps[after - 1] {
+            break
+        }
+    }
+    var list_close : __Token = s.push("bullet_list_close", "ul", -1)
+    if ordered {
+        list_close.type = "ordered_list_close"
+        list_close.tag = "ol"
+    }
+    list_close.markup = __chr(marker_char)
+    list_open.map_end = next
+    s.line = next
+    s.parent_type = old_parent
+    if tight {
+        // markTightParagraphs
+        var level : int32 = s.level + 2
+        var i : int32 = list_tok_idx + 2
+        var length : int32 = s.tokens.len() - 2
+        while i < length {
+            if s.tokens[i].level == level and s.tokens[i].type == "paragraph_open" {
+                s.tokens[i + 2].hidden = true
+                s.tokens[i].hidden = true
+                i = i + 2
+            }
+            i = i + 1
+        }
+    }
+    return true
+}
+
+// reference: a link reference definition `[label]: destination "title"`.
+// Read the window of the reference rule: the lines from `start` to `next`
+// (excluded) joined as `get_lines` joins them, each line's start, and where the
+// text ends once stripped of trailing whitespace.
+fn __read_reference_window(var s : __BlockState, start : int32, next : int32) {
+    var out : text.StringBuilder = text.StringBuilder()
+    var offsets : array<int32> = []
+    var at : int32 = 0
+    var line : int32 = start
+    while line < next {
+        offsets.append(at)
+        var piece : string = s.get_lines(line, line + 1, s.blk_indent, line + 1 < next)
+        out.append(piece)
+        at = at + piece.len()
+        line = line + 1
+    }
+    s.ref_str = out.to_string()
+    s.ref_cps = unicode.code_points(s.ref_str)
+    s.ref_offsets = offsets
+    var stripped_end : int32 = s.ref_cps.len()
+    while stripped_end > 0 and __is_py_space(s.ref_cps[stripped_end - 1]) {
+        stripped_end = stripped_end - 1
+    }
+    s.ref_end = stripped_end
+    s.ref_start = start
+    s.ref_next = next
+    s.ref_version = s.marks_version
+    s.ref_blk_indent = s.blk_indent
+    s.ref_list_indent = s.list_indent
+    s.ref_line_max = s.line_max
+    s.ref_valid = true
+}
+
+fn __rule_reference(var s : __BlockState, start : int32, end_line : int32, silent : bool) -> bool {
+    var lines : int32 = 0
+    var pos : int32 = s.b_marks[start] + s.t_shift[start]
+    var maximum : int32 = s.e_marks[start]
+    var next : int32 = start + 1
+    if s.is_code_block(start) {
+        return false
+    }
+    if s.ch(pos) != 91 {
+        return false
+    }
+    while pos < maximum {
+        if s.cps[pos] == 93 and s.ch(pos - 1) != 92 {
+            if pos + 1 == maximum {
+                return false
+            }
+            if s.cps[pos + 1] != 58 {
+                return false
+            }
+            break
+        }
+        pos = pos + 1
+    }
+    var end : int32 = s.line_max
+    var old_parent : string = s.parent_type
+    s.parent_type = "reference"
+    // The run of lines the definition may span, and its text, are those of
+    // every line of the run: they are read once for the run (reading them
+    // again at each definition would be quadratic over thousands of
+    // consecutive ones). A line's end and
+    // text depend on the line and the marks alone, so a start inside the
+    // window of an earlier one, with the same marks, has the same end and a
+    // suffix of its text.
+    if not (s.ref_valid and start >= s.ref_start and start < s.ref_next and s.ref_version == s.marks_version
+            and s.ref_blk_indent == s.blk_indent and s.ref_list_indent == s.list_indent and s.ref_line_max == end) {
+        while next < end and not s.is_empty(next) {
+            if s.s_count[next] - s.blk_indent > 3 {
+                next = next + 1
+                continue
+            }
+            if s.s_count[next] < 0 {
+                next = next + 1
+                continue
+            }
+            if __terminates(s, "reference", next, end) {
+                break
+            }
+            next = next + 1
+        }
+        __read_reference_window(s, start, next)
+    }
+    // The definition's text: the window's from this line, stripped as the
+    // reference strips it (Unicode whitespace), as positions in the window's text.
+    // `s.ref_cps` read in place: a local copy of it would copy the whole
+    // window at every definition.
+    var str : string = s.ref_str
+    var base : int32 = s.ref_offsets[start - s.ref_start]
+    while base < s.ref_end and __is_py_space(s.ref_cps[base]) {
+        base = base + 1
+    }
+    maximum = s.ref_end
+    var label_end : int32 = -1
+    pos = base + 1
+    while pos < maximum {
+        var c : int32 = s.ref_cps[pos]
+        if c == 91 {
+            return false
+        } else if c == 93 {
+            label_end = pos
+            break
+        } else if c == 10 {
+            lines = lines + 1
+        } else if c == 92 {
+            pos = pos + 1
+            if pos < maximum and s.ref_cps[pos] == 10 {
+                lines = lines + 1
+            }
+        }
+        pos = pos + 1
+    }
+    if label_end < 0 or __at(s.ref_cps, label_end + 1) != 58 {
+        return false
+    }
+    pos = label_end + 2
+    while pos < maximum {
+        var c : int32 = s.ref_cps[pos]
+        if c == 10 {
+            lines = lines + 1
+        } else if not __is_space(c) {
+            break
+        }
+        pos = pos + 1
+    }
+    var dest : __LinkResult = __parse_link_destination(str, s.ref_cps, pos, maximum)
+    if not dest.ok {
+        return false
+    }
+    var href : string = __normalize_link(dest.str)
+    if not __validate_link(href) {
+        return false
+    }
+    pos = dest.pos
+    lines = lines + dest.lines
+    var dest_end_pos : int32 = pos
+    var dest_end_lines : int32 = lines
+    var title_start : int32 = pos
+    while pos < maximum {
+        var c : int32 = s.ref_cps[pos]
+        if c == 10 {
+            lines = lines + 1
+        } else if not __is_space(c) {
+            break
+        }
+        pos = pos + 1
+    }
+    var res : __LinkResult = __parse_link_title(str, s.ref_cps, pos, maximum)
+    var title : string = ""
+    if pos < maximum and title_start != pos and res.ok {
+        title = res.str
+        pos = res.pos
+        lines = lines + res.lines
+    } else {
+        pos = dest_end_pos
+        lines = dest_end_lines
+    }
+    while pos < maximum {
+        if not __is_space(s.ref_cps[pos]) {
+            break
+        }
+        pos = pos + 1
+    }
+    if pos < maximum and s.ref_cps[pos] != 10 and title != "" {
+        title = ""
+        pos = dest_end_pos
+        lines = dest_end_lines
+        while pos < maximum {
+            if not __is_space(s.ref_cps[pos]) {
+                break
+            }
+            pos = pos + 1
+        }
+    }
+    if pos < maximum and s.ref_cps[pos] != 10 {
+        return false
+    }
+    var label : string = __normalize_reference(str.substring(base + 1, label_end))
+    if label == "" {
+        return false
+    }
+    if silent {
+        return true
+    }
+    s.env.has_references = true
+    s.line = start + lines + 1
+    if not s.env.references.contains(label) {
+        s.env.references[label] = __Reference(href, title)
+    }
+    s.parent_type = old_parent
+    return true
+}
+
+// html_block: raw HTML up to the end condition of its start condition.
+fn __rule_html_block(var s : __BlockState, start : int32, end : int32, silent : bool) -> bool {
+    var pos : int32 = s.b_marks[start] + s.t_shift[start]
+    var maximum : int32 = s.e_marks[start]
+    if s.is_code_block(start) {
+        return false
+    }
+    if not s.env.options.html {
+        return false
+    }
+    if s.ch(pos) != 60 {
+        return false
+    }
+    var line_text : array<int32> = s.cps.slice(pos, maximum)
+    var kind : int32 = __html_block_start(line_text)
+    if kind == 0 {
+        return false
+    }
+    if silent {
+        return __html_block_interrupts(kind)
+    }
+    var next : int32 = start + 1
+    if not __html_block_ends(kind, line_text) {
+        while next < end {
+            if s.s_count[next] < s.blk_indent {
+                break
+            }
+            pos = s.b_marks[next] + s.t_shift[next]
+            maximum = s.e_marks[next]
+            line_text = s.cps.slice(pos, maximum)
+            if __html_block_ends(kind, line_text) {
+                if line_text.len() != 0 {
+                    next = next + 1
+                }
+                break
+            }
+            next = next + 1
+        }
+    }
+    s.line = next
+    var token : __Token = s.push("html_block", "", 0)
+    token.map_begin = start
+    token.map_end = next
+    token.content = s.get_lines(start, next, s.blk_indent, true)
+    return true
+}

@@ -1,0 +1,219 @@
+/*
+Test for ai.acp: the client against a scripted agent (a MemoryTransport), then the client
+against this same program started again as an ACP agent (`agent` mode: an ai.acp.Server of
+ai.Agents on mock models): a session with an MCP server, a prompt, a permission allowed,
+one rejected, a turn cancelled while a permission waits, an unknown session.
+*/
+
+program test_ai_acp
+
+import io
+import os
+import process
+import encoding.json
+import encoding.jsonrpc
+import ai
+import ai.schema
+import ai.testing
+import ai.acp
+
+/# Writes a file: it only says what it would write. #/
+class WriteTool extends ai.ToolBase {
+    fn init() {
+        var input : ai.schema.Schema = ai.schema.object()
+        _ = input.field("path", ai.schema.text())
+        super.init("write", "Writes a file.", input)
+    }
+
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        return ai.ToolResult.text("wrote " + args.get("path").as_string())
+    }
+}
+
+/# Asks before every write. #/
+class AskingLoop extends ai.AgentLoop {
+    fn init(var model : ai.Model) {
+        super.init(model, "")
+    }
+
+    override fn on_tool_call(call : ai.ToolCall) var -> bool {
+        return call.name() != "write"
+    }
+}
+
+fn path_arg(p : string) -> encoding.json.JsonValue {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set("path", encoding.json.json_string(p))
+    return o
+}
+
+// The agent of a session: its first answer tells what the factory was given.
+fn make_agent(s : ai.acp.SessionInfo) -> ai.Agent {
+    var names : array<string> = []
+    for var m in s.mcp_servers() {
+        names.append(m.name + "=" + m.command + " " + m.args.join(" ") + " env=" + m.env_names.join(","))
+    }
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_text("session " + s.session_id() + " in " + s.cwd() + " with " + names.join("; "))
+    model.add_tool_call("write", path_arg("a.md"))
+    model.add_text("Wrote a.md.")
+    model.add_tool_call("write", path_arg("b.md"))
+    model.add_text("Did not write b.md.")
+    model.add_tool_call("write", path_arg("c.md"))
+    model.add_text("never reached")
+    var loop : AskingLoop = AskingLoop(model)
+    loop.add_tool(WriteTool())
+    return spawn<ai.Agent>(mov loop)
+}
+
+fn serve_agent() {
+    var server : ai.acp.Server = ai.acp.Server("test-agent", "0.1.0")
+    server.agents(| s : ai.acp.SessionInfo | -> ai.Agent { make_agent(s) })
+    server.serve()
+}
+
+/# Records what the agent sends; answers permissions with `answer`; stops at a tool call when asked. #/
+class Recorder extends ai.acp.ClientHandler {
+    var lines : array<string>
+    var answer : string
+    var stop_at_call : bool
+    var stopping : bool
+
+    fn init(answer : string, stop_at_call : bool) {
+        super.init()
+        self.lines = []
+        self.answer = answer
+        self.stop_at_call = stop_at_call
+        self.stopping = false
+    }
+
+    override fn on_update(u : ai.acp.Update) var {
+        var what : string = u.kind()
+        if u.kind() == "tool_call" {
+            what = what + " " + u.tool_call_id() + " " + u.title() + " " + u.status() + " " + encoding.json.stringify(u.raw().get("rawInput"))
+            if self.stop_at_call {
+                self.stopping = true
+            }
+        } else if u.kind() == "tool_call_update" {
+            what = what + " " + u.tool_call_id() + " " + u.status() + " [" + u.text() + "]"
+        } else {
+            what = what + " [" + u.text() + "]"
+        }
+        self.lines.append(what)
+    }
+
+    override fn on_permission(r : ai.acp.PermissionRequest) var -> string {
+        var ids : array<string> = []
+        for var o in r.options() {
+            ids.append(o.id + ":" + o.kind)
+        }
+        self.lines.append("permission " + r.tool_call_id() + " " + r.title() + " " + ids.join(","))
+        return r.option_of(self.answer)
+    }
+
+    override fn should_stop() var -> bool {
+        return self.stopping
+    }
+}
+
+fn print_lines(h : Recorder) {
+    for var l in h.lines {
+        io.println("  " + l)
+    }
+}
+
+// The client against a scripted agent: what it sends, and how it reads the answers.
+fn scripted() {
+    var t : ai.acp.MemoryTransport = ai.acp.MemoryTransport()
+    t.add("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":true}},\"agentInfo\":{{\"name\":\"scripted\",\"version\":\"9.1\"}},\"authMethods\":[{{\"id\":\"api-key\",\"name\":\"Key\"}}]}}}}")
+    t.add("{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"s-1\"}}}}")
+    t.add("not json at all")
+    t.add("{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"s-1\",\"update\":{{\"sessionUpdate\":\"plan\",\"entries\":[{{\"content\":\"Read\",\"status\":\"completed\"}},{{\"content\":\"Write\",\"status\":\"pending\"}}]}}}}}}")
+    t.add("{{\"jsonrpc\":\"2.0\",\"id\":\"fs-1\",\"method\":\"fs/read_text_file\",\"params\":{{\"sessionId\":\"s-1\",\"path\":\"/etc/hosts\"}}}}")
+    t.add("{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"s-1\",\"toolCall\":{{\"toolCallId\":\"t1\",\"title\":\"Edit a.md\"}},\"options\":[{{\"optionId\":\"yes\",\"name\":\"Allow\",\"kind\":\"allow_once\"}},{{\"optionId\":\"no\",\"name\":\"Reject\",\"kind\":\"reject_once\"}}]}}}}")
+    t.add("{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"stopReason\":\"end_turn\"}}}}")
+    t.add("{{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{{\"code\":-32602,\"message\":\"no such mode\"}}}}")
+    var tr : encoding.jsonrpc.Transport = t
+    var c : ai.acp.Client = ai.acp.Client(tr, "test-client", "2.0")
+    c.initialize()
+    io.println("scripted: " + c.agent_name() + " " + c.agent_version() + " v" + c.protocol_version().to_string() + " load=" + (c.can_load_session() ? "yes" : "no") + " auth=" + c.auth_methods().join(","))
+    var koloq : ai.acp.McpServer = ai.acp.McpServer("koloq", "koloq-mcp")
+    _ = koloq.arg("--read-only")
+    _ = koloq.env("KOLOQ_STD_LIB", "/lib")
+    io.println("session: " + c.new_session("/work", [koloq]))
+    var h : Recorder = Recorder("allow_once", false)
+    io.println("stop: " + c.prompt("s-1", "Plan and write", h))
+    print_lines(h)
+    try {
+        c.set_mode("s-1", "fast")
+    } catch (e : ai.acp.AcpException) {
+        io.println("set_mode: " + e.code().to_string() + " " + e.message)
+    }
+    try {
+        _ = c.new_session("/work", [])
+    } catch (e : ai.acp.AcpException) {
+        io.println("ended: " + e.code().to_string() + " " + e.message)
+    }
+    for var line in t.sent() {
+        io.println("  sent " + line)
+    }
+
+    var old : ai.acp.MemoryTransport = ai.acp.MemoryTransport()
+    old.add("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":2}}}}")
+    var otr : encoding.jsonrpc.Transport = old
+    var oc : ai.acp.Client = ai.acp.Client(otr)
+    try {
+        oc.initialize()
+    } catch (e : ai.acp.AcpException) {
+        io.println("version: " + e.message)
+    }
+}
+
+// The client against this program as an ACP agent.
+fn end_to_end() {
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_TEST_NVM", "kqvm")).arg(os.args()[0]).arg("agent")
+    var c : ai.acp.Client = ai.acp.Client.start(cmd, "test-client", "2.0")
+    io.println("agent: " + c.agent_name() + " " + c.agent_version() + " load=" + (c.can_load_session() ? "yes" : "no"))
+    var koloq : ai.acp.McpServer = ai.acp.McpServer("koloq", "koloq-mcp")
+    _ = koloq.arg("--read-only")
+    _ = koloq.env("KOLOQ_STD_LIB", "/lib")
+    var s : string = c.new_session("/work/project", [koloq])
+    io.println("session: " + s)
+
+    var first : Recorder = Recorder("", false)
+    io.println("answer: " + c.prompt(s, "Who are you?", first))
+    print_lines(first)
+
+    // @decision RA7/D4: the client chooses among the agent's own options; the choice goes back as it is.
+    var allowed : Recorder = Recorder("allow_once", false)
+    io.println("allowed: " + c.prompt(s, "Write a.md", allowed))
+    print_lines(allowed)
+
+    var rejected : Recorder = Recorder("reject_once", false)
+    io.println("rejected: " + c.prompt(s, "Write b.md", rejected))
+    print_lines(rejected)
+
+    var stopped : Recorder = Recorder("allow_once", true)
+    io.println("stopped: " + c.prompt(s, "Write c.md", stopped))
+    print_lines(stopped)
+
+    var lost : Recorder = Recorder("", false)
+    try {
+        _ = c.prompt("session-9", "Anyone?", lost)
+    } catch (e : ai.acp.AcpException) {
+        io.println("unknown session: " + e.code().to_string() + " " + e.message)
+    }
+    c.close()
+    io.println("closed")
+}
+
+fn main() -> int32 {
+    val args : array<string> = os.args()
+    if args.len() > 1 and args[1] == "agent" {
+        serve_agent()
+        return 0
+    }
+    scripted()
+    end_to_end()
+    return 0
+}

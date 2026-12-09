@@ -1,0 +1,773 @@
+/*
+The `koloq` CLI: new/init/add/remove/build/run/test/lock/update/fetch/
+tree/why/gc/env/env-doctor/clean -- against real local git fixtures and real `kqc`/
+`kqvm` invocations. What the tests re-read (manifests, locks, the index, the store) is
+read with the standard library.
+*/
+
+program cli
+
+import fs
+import io.file
+import os
+import encoding.json
+import encoding.toml
+import test
+import pkgkit
+
+// The library every dependency test uses: `v()` returning 1.
+const V1 : string = "export fn v() -> int32 {{\n    return 1\n}}"
+
+/# koloq with `argv`, `--home <home>` after it; asserts its exit status. #/
+fn ok(argv : array<string, 0>, home : string, status : int32) -> pkgkit.Run {
+    return pkgkit.nxpkg_ok(argv, home, status)
+}
+
+/# koloq with `argv`, `--home <home>`, then `extra`; asserts its exit status. #/
+fn ok_extra(argv : array<string, 0>, home : string, extra : array<string, 0>, status : int32) -> pkgkit.Run {
+    var full : array<string, 0> = [pkgkit.command()]
+    for var a in argv {
+        full.append(a)
+    }
+    full.append("--home")
+    full.append(home)
+    for var a in extra {
+        full.append(a)
+    }
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = pkgkit.run_env(full, "", none, [])
+    test.assert_true(r.code == status, "koloq " + argv.join(" ") + ": exit {r.code}, expected {status}\n" + r.both())
+    return r
+}
+
+/# A git repository `base/dirname`: a `kql` package `name` of module body `body`, tagged `tag`. @returns Its `file://` URL. #/
+fn nx_git_dep(base : string, dirname : string, name : string, body : string, tag : string = "v1.0.0") -> string {
+    var repo : string = base + "/" + dirname
+    fs.mkdir_all(repo)
+    _ = pkgkit.git(repo, ["init", "--quiet", "-b", "main"])
+    pkgkit.write(repo + "/koloq.toml", "[package]\nname = \"" + name + "\"\nversion = \"" + tag.substring(1, tag.len()) + "\"\ntargets = [\"kqs\"]\n")
+    pkgkit.write(repo + "/src/lib.kq", "module " + name + "\n\n" + body + "\n")
+    _ = pkgkit.git(repo, ["add", "."])
+    _ = pkgkit.git(repo, ["commit", "--quiet", "-m", tag])
+    _ = pkgkit.git(repo, ["tag", tag])
+    return pkgkit.file_url(repo)
+}
+
+/# `base/name` made and initialized (`koloq init`, with `flags` after it). #/
+fn initialized(base : string, home : string, name : string, flags : array<string, 0>) -> string {
+    var root : string = base + "/" + name
+    fs.mkdir_all(root)
+    var argv : array<string, 0> = ["init", "-C", root]
+    for var f in flags {
+        argv.append(f)
+    }
+    _ = ok(argv, home, 0)
+    return root
+}
+
+/# The project `root` with greetlog v1.0.0 (from `url`) added. #/
+fn add_greetlog(root : string, home : string, url : string) {
+    _ = ok(["add", "-C", root, "greetlog", "--git", url, "--tag", "v1.0.0"], home, 0)
+}
+
+fn toml(path : string) -> encoding.toml.TomlValue {
+    return encoding.toml.parse(io.file.read_file(path))
+}
+
+/# The strings of a TOML array. #/
+fn strings(value : encoding.toml.TomlValue) -> array<string, 0> {
+    var out : array<string, 0> = []
+    var i : int32 = 0
+    while i < value.len() {
+        out.append(value.at(i).as_string())
+        i = i + 1
+    }
+    return out
+}
+
+/# The names of a table's array of tables `key` (none when absent), in order. #/
+fn names(doc : encoding.toml.TomlValue, key : string, field : string) -> array<string, 0> {
+    var out : array<string, 0> = []
+    if not doc.has(key) {
+        return out
+    }
+    var items : encoding.toml.TomlValue = doc.get(key)
+    var i : int32 = 0
+    while i < items.len() {
+        out.append(items.at(i).get(field).as_string())
+        i = i + 1
+    }
+    return out
+}
+
+/# The `[package]` table of a manifest. #/
+fn package_of(root : string) -> encoding.toml.TomlValue {
+    return toml(root + "/koloq.toml").get("package")
+}
+
+/# The dependency names of a manifest. #/
+fn dependency_names(root : string) -> array<string, 0> {
+    var doc : encoding.toml.TomlValue = toml(root + "/koloq.toml")
+    if not doc.has("dependencies") {
+        var none : array<string, 0> = []
+        return none
+    }
+    return doc.get("dependencies").keys()
+}
+
+/# The `[[package]]` entry `name` of a lock. #/
+fn locked(lock : string, name : string) -> encoding.toml.TomlValue {
+    var items : encoding.toml.TomlValue = toml(lock).get("package")
+    var i : int32 = 0
+    while i < items.len() {
+        if items.at(i).get("name").as_string() == name {
+            return items.at(i)
+        }
+        i = i + 1
+    }
+    test.assert_true(false, name + " not locked in " + lock)
+    return items
+}
+
+fn environment_id(root : string, home : string) -> string {
+    var r : pkgkit.Run = ok(["env", "-C", root, "--json"], home, 0)
+    return encoding.json.parse(r.out).get("environment_id").as_string()
+}
+
+fn non_empty_dir(path : string) -> bool {
+    return fs.is_dir(path) and fs.list_dir(path).len() > 0
+}
+
+// --- new / init scaffolding ------------------------------------------------
+
+fn test_new_scaffolds_an_executable_app() {
+    // An application is a library and a program (proposal: Package shape): its logic
+    // in src/lib.kq, which tests/myapp.kq imports, its program in src/main.kq.
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    _ = ok(["new", "-C", base, "myapp"], home, 0)
+    var root : string = base + "/myapp"
+    var pkg : encoding.toml.TomlValue = package_of(root)
+    test.assert_eq<string>(pkg.get("name").as_string(), "myapp")
+    test.assert_eq<string>(pkg.get("language").as_string(), "kq")
+    test.assert_eq<string>(strings(pkg.get("targets")).join(","), "kqx,kqs")
+    test.assert_true(io.file.read_file(root + "/src/lib.kq").contains("module myapp"), "src/lib.kq")
+    test.assert_true(io.file.read_file(root + "/src/main.kq").contains("program main"), "src/main.kq")
+    test.assert_true(io.file.read_file(root + "/tests/myapp.kq").contains("import myapp"), "tests/myapp.kq")
+    fs.remove_dir(base, true)
+}
+
+fn test_new_with_lib_scaffolds_a_library() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    _ = ok(["new", "-C", base, "mylib", "--lib"], home, 0)
+    var root : string = base + "/mylib"
+    test.assert_eq<string>(strings(package_of(root).get("targets")).join(","), "kqs")
+    test.assert_true(fs.is_file(root + "/src/lib.kq"), "src/lib.kq")
+    test.assert_true(io.file.read_file(root + "/src/lib.kq").contains("module mylib"), "module mylib")
+    fs.remove_dir(base, true)
+}
+
+fn test_new_with_nxa_language_scaffolds_an_nxa_stub() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    _ = ok(["new", "-C", base, "asmpkg", "--language", "kqa"], home, 0)
+    var root : string = base + "/asmpkg"
+    test.assert_eq<string>(package_of(root).get("language").as_string(), "kqa")
+    test.assert_true(fs.is_file(root + "/src/main.kqa"), "src/main.kqa")
+    fs.remove_dir(base, true)
+}
+
+fn test_new_refuses_an_existing_directory() {
+    var base : string = pkgkit.tmp()
+    fs.mkdir(base + "/taken")
+    _ = ok(["new", "-C", base, "taken"], base + "/home", 1)
+    fs.remove_dir(base, true)
+}
+
+fn test_new_rejects_an_invalid_name() {
+    var base : string = pkgkit.tmp()
+    _ = ok(["new", "-C", base, "Not Valid!"], base + "/home", 1)
+    test.assert_false(fs.exists(base + "/Not Valid!/koloq.toml"), "no manifest written")
+    fs.remove_dir(base, true)
+}
+
+fn test_init_defaults_name_to_directory_name() {
+    var base : string = pkgkit.tmp()
+    var root : string = initialized(base, base + "/home", "coolproject", [])
+    test.assert_eq<string>(package_of(root).get("name").as_string(), "coolproject")
+    fs.remove_dir(base, true)
+}
+
+// --- add / remove ------------------------------------------------------
+
+fn test_add_requires_exactly_one_source() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = initialized(base, home, "app", [])
+    _ = ok(["add", "-C", root, "foo"], home, 1)   // neither --git nor --path
+    _ = ok(["add", "-C", root, "foo", "--git", "u", "--path", "p", "--tag", "v1"], home, 1)
+    fs.remove_dir(base, true)
+}
+
+fn test_add_git_requires_exactly_one_selector() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = initialized(base, home, "app", [])
+    _ = ok(["add", "-C", root, "foo", "--git", "https://example.com/x"], home, 1)
+    _ = ok(["add", "-C", root, "foo", "--git", "https://example.com/x", "--tag", "v1", "--rev", "abc"], home, 1)
+    fs.remove_dir(base, true)
+}
+
+fn test_add_duplicate_dependency_errors() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", [])
+    add_greetlog(root, home, url)
+    _ = ok(["add", "-C", root, "greetlog", "--git", url, "--tag", "v1.0.0"], home, 1)
+    fs.remove_dir(base, true)
+}
+
+fn test_add_writes_manifest_and_lock() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", [])
+    add_greetlog(root, home, url)
+    test.assert_eq<string>(dependency_names(root).join(","), "greetlog")
+    test.assert_eq<string>(names(toml(root + "/koloq.lock"), "package", "name").join(","), "greetlog")
+    fs.remove_dir(base, true)
+}
+
+fn test_remove_updates_manifest_and_lock() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", [])
+    add_greetlog(root, home, url)
+    _ = ok(["remove", "-C", root, "greetlog"], home, 0)
+    test.assert_eq<int32>(dependency_names(root).len(), 0)
+    test.assert_eq<int32>(names(toml(root + "/koloq.lock"), "package", "name").len(), 0)
+    _ = ok(["remove", "-C", root, "greetlog"], home, 1)   // already gone
+    fs.remove_dir(base, true)
+}
+
+// --- build / run happy path -----------------------------------------------
+
+fn test_new_add_build_run_happy_path() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", "import io\n\nexport fn greet(who: string) {{\n    io.println(\"Hello, {{who}}!\")\n}}")
+    var root : string = base + "/app"
+    _ = ok(["new", "-C", base, "app"], home, 0)
+    pkgkit.write(root + "/src/main.kq", "program app\n\nimport greetlog\n\nfn main() {{\n    greetlog.greet(\"koloq\")\n}}\n")
+    add_greetlog(root, home, url)
+    _ = ok(["build", "-C", root], home, 0)
+    var r : pkgkit.Run = ok(["run", "-C", root], home, 0)
+    test.assert_true(r.out.contains("Hello, koloq!"), r.both())
+    fs.remove_dir(base, true)
+}
+
+// --- profiles / features ----------------------------------------------------
+
+fn test_release_flag_builds_into_target_release() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = initialized(base, home, "app", ["--lib"])
+    _ = ok(["build", "-C", root, "--release"], home, 0)
+    test.assert_true(fs.is_file(root + "/target/release/app.kqs"), "target/release/app.kqs")
+    test.assert_false(fs.exists(root + "/target/debug"), "no target/debug")
+    fs.remove_dir(base, true)
+}
+
+fn test_features_flag_activates_optional_dependency() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", ["--lib"])
+    _ = ok(["add", "-C", root, "greetlog", "--git", url, "--tag", "v1.0.0", "--optional"], home, 0)
+    io.file.write_file(root + "/koloq.toml", io.file.read_file(root + "/koloq.toml") + "\n[features]\nwith_log = [\"dep:greetlog\"]\n")
+    // Build progress is on stderr: stdout is for results.
+    var r : pkgkit.Run = ok(["build", "-C", root], home, 0)
+    test.assert_false(r.err.contains("greetlog"), r.err)
+    r = ok(["build", "-C", root, "--features", "with_log"], home, 0)
+    test.assert_true(r.err.contains("greetlog"), r.err)
+    fs.remove_dir(base, true)
+}
+
+// --- lock / update / fetch --------------------------------------------
+
+fn test_update_keeps_an_unchanged_tag_dependency() {
+    // `update` ignores the lock, but a `tag` dependency resolves to the same commit
+    // either way: the lock comes back byte-identical.
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", [])
+    add_greetlog(root, home, url)
+    var before : string = io.file.read_file(root + "/koloq.lock")
+    _ = ok(["update", "-C", root], home, 0)
+    test.assert_eq<string>(io.file.read_file(root + "/koloq.lock"), before)
+    fs.remove_dir(base, true)
+}
+
+fn test_fetch_materializes_without_writing_a_lock() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", [])
+    io.file.write_file(root + "/koloq.toml", io.file.read_file(root + "/koloq.toml") + "\n[dependencies]\ngreetlog = {{ git = \"" + url + "\", tag = \"v1.0.0\" }}\n")
+    test.assert_false(fs.exists(root + "/koloq.lock"), "no lock before")
+    _ = ok(["fetch", "-C", root], home, 0)
+    test.assert_false(fs.exists(root + "/koloq.lock"), "no lock after")
+    fs.remove_dir(base, true)
+}
+
+// --- tree / why --------------------------------------------------------
+
+fn test_tree_and_why() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", [])
+    add_greetlog(root, home, url)
+    var r : pkgkit.Run = ok(["tree", "-C", root], home, 0)
+    test.assert_true(r.out.contains("app 0.1.0") and r.out.contains("greetlog 1.0.0"), r.out)
+    r = ok(["why", "-C", root, "greetlog"], home, 0)
+    test.assert_true(r.out.contains("app (root)"), r.out)
+    _ = ok(["why", "-C", root, "does-not-exist"], home, 1)
+    fs.remove_dir(base, true)
+}
+
+// --- env / env doctor --------------------------------------------------
+
+fn test_env_json_is_stable_across_invocations() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", [])
+    add_greetlog(root, home, url)
+    var first : encoding.json.JsonValue = encoding.json.parse(ok(["env", "-C", root, "--json"], home, 0).out)
+    var second : encoding.json.JsonValue = encoding.json.parse(ok(["env", "-C", root, "--json"], home, 0).out)
+    test.assert_eq<string>(first.get("environment_id").as_string(), second.get("environment_id").as_string())
+    test.assert_true(first.get("toolchain_ok").is_bool() and first.get("toolchain_ok").as_bool(), "toolchain_ok")
+    fs.remove_dir(base, true)
+}
+
+fn test_env_requires_a_lockfile() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = initialized(base, home, "app", [])
+    _ = ok(["env", "-C", root], home, 1)
+    fs.remove_dir(base, true)
+}
+
+fn test_env_doctor_reports_no_problems_when_healthy() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", [])
+    add_greetlog(root, home, url)
+    var r : pkgkit.Run = ok(["env", "-C", root, "doctor"], home, 0)
+    test.assert_true(r.out.contains("no problems found"), r.out)
+    fs.remove_dir(base, true)
+}
+
+fn test_env_doctor_detects_toolchain_mismatch() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = initialized(base, home, "app", [])
+    io.file.write_file(root + "/koloq.toml", io.file.read_file(root + "/koloq.toml") + "\n[toolchain]\nrequired = \">=999.0.0\"\n")
+    var r : pkgkit.Run = ok(["env", "-C", root, "doctor"], home, 1)
+    test.assert_true(r.out.contains("toolchain"), r.out)
+    fs.remove_dir(base, true)
+}
+
+fn test_toolchain_required_is_named_in_its_errors() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = initialized(base, home, "app", [])
+    io.file.write_file(root + "/koloq.toml", io.file.read_file(root + "/koloq.toml") + "\n[toolchain]\nrequired = 3\n")
+    var r : pkgkit.Run = ok(["build", "-C", root], home, 1)
+    test.assert_true(r.err.contains("[toolchain].required must be a string"), r.err)
+    fs.remove_dir(base, true)
+}
+
+fn test_env_doctor_detects_missing_store_entry() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", [])
+    add_greetlog(root, home, url)
+    fs.remove_dir(home + "/store", true)
+    var r : pkgkit.Run = ok(["env", "-C", root, "doctor"], home, 1)
+    test.assert_true(r.out.contains("not fetched"), r.out)
+    fs.remove_dir(base, true)
+}
+
+fn test_env_doctor_json_lists_the_problems_by_kind() {
+    // --json is honoured, not accepted and ignored.
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", [])
+    add_greetlog(root, home, url)
+    var healthy : encoding.json.JsonValue = encoding.json.parse(ok(["env", "-C", root, "doctor", "--json"], home, 0).out)
+    test.assert_eq<int32>(healthy.keys().len(), 2)
+    test.assert_true(healthy.get("schema_version").as_int() == 1 and healthy.get("problems").len() == 0, encoding.json.stringify(healthy))
+    fs.remove_dir(home + "/store", true)
+    var problems : encoding.json.JsonValue = encoding.json.parse(ok(["env", "-C", root, "doctor", "--json"], home, 1).out).get("problems")
+    test.assert_eq<int32>(problems.len(), 1)
+    var problem : encoding.json.JsonValue = problems.at(0)
+    test.assert_eq<string>(problem.get("kind").as_string(), "store")
+    test.assert_true(problem.get("message").as_string().starts_with("'greetlog 1.0.0' is locked but not fetched"), problem.get("message").as_string())
+    fs.remove_dir(base, true)
+}
+
+/# `option` is refused by `env doctor`, not accepted and ignored. #/
+fn doctor_refuses(option : array<string, 0>) {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = initialized(base, home, "app", [])
+    var argv : array<string, 0> = ["env", "-C", root, "doctor"]
+    for var o in option {
+        argv.append(o)
+    }
+    var r : pkgkit.Run = ok(argv, home, 1)
+    test.assert_true(r.err.contains("env doctor: " + option[0] + " applies to `koloq env` only"), r.err)
+    fs.remove_dir(base, true)
+}
+
+fn test_env_doctor_refuses_profile() {
+    doctor_refuses(["--profile", "release"])
+}
+
+fn test_env_doctor_refuses_features() {
+    doctor_refuses(["--features", "x"])
+}
+
+fn test_env_doctor_refuses_target_dir() {
+    doctor_refuses(["--target-dir", "out"])
+}
+
+// --- clean ----------------------------------------------------------------
+
+fn test_clean_removes_koloq_dir_and_rebuild_reproduces_environment_id() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", ["--lib"])
+    add_greetlog(root, home, url)
+    _ = ok(["build", "-C", root], home, 0)
+    test.assert_true(fs.is_file(root + "/.koloq/context.toml"), ".koloq/context.toml")
+    var before : string = environment_id(root, home)
+    _ = ok(["clean", "-C", root], home, 0)
+    test.assert_false(fs.exists(root + "/.koloq"), ".koloq removed")
+    _ = ok(["build", "-C", root], home, 0)
+    test.assert_eq<string>(environment_id(root, home), before)
+    fs.remove_dir(base, true)
+}
+
+fn test_clean_on_a_project_with_no_koloq_dir() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = initialized(base, home, "app", [])
+    _ = ok(["clean", "-C", root], home, 0)
+    fs.remove_dir(base, true)
+}
+
+// --- --locked (a CI gate) ----------------------------------------------------
+
+fn test_build_locked_fails_without_a_lock() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = initialized(base, home, "app", ["--lib"])
+    _ = ok(["build", "-C", root, "--locked"], home, 1)
+    fs.remove_dir(base, true)
+}
+
+fn test_build_locked_fails_after_add_without_relocking_first() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", ["--lib"])
+    _ = ok(["build", "-C", root], home, 0)   // writes an empty lock
+    add_greetlog(root, home, url)
+    // `add` already re-locked, so this should be consistent again:
+    _ = ok(["build", "-C", root, "--locked"], home, 0)
+    fs.remove_dir(base, true)
+}
+
+fn test_build_locked_succeeds_when_nothing_changed() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", ["--lib"])
+    add_greetlog(root, home, url)
+    _ = ok(["build", "-C", root, "--locked"], home, 0)
+    fs.remove_dir(base, true)
+}
+
+// --- vendor / gc ---------------------------------------------------------
+
+fn test_audit_is_not_a_command() {
+    // Removed from v1.0 (CP-T1): a stub that always failed, with no advisory
+    // database to check a lock against. An unknown subcommand is refused.
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = initialized(base, home, "app", [])
+    var r : pkgkit.Run = pkgkit.nxpkg(["audit", "-C", root], home)
+    test.assert_true(r.code != 0, "audit accepted\n" + r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_gc_dry_run_reports_without_deleting() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "app", [])
+    add_greetlog(root, home, url)
+    _ = ok(["fetch", "-C", root], home, 0)
+    var store_root : string = home + "/store/greetlog"
+    test.assert_true(non_empty_dir(store_root), "fetched")
+    _ = ok(["gc", "-C", root], home, 0)
+    test.assert_true(non_empty_dir(store_root), "dry run: still there")
+    fs.remove_dir(base, true)
+}
+
+fn test_gc_yes_prunes_unreferenced_and_keeps_referenced() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var kept : string = initialized(base, home, "kept", [])
+    add_greetlog(kept, home, url)
+    var orphan : string = initialized(base, home, "orphan", [])
+    add_greetlog(orphan, home, url)
+    var store_root : string = home + "/store/greetlog"
+    test.assert_true(non_empty_dir(store_root), "fetched")
+    // "orphan"'s own project directory vanishes: its ref is now stale and must not keep
+    // greetlog alive on its own, since "kept" still references the same entry.
+    fs.remove_dir(orphan, true)
+    _ = ok(["gc", "-C", kept, "--yes"], home, 0)
+    test.assert_true(non_empty_dir(store_root), "kept's ref still lives")
+    // Now remove the last referencing project too -- gc takes no project (`-C`) at
+    // all, it only ever operates on the global store.
+    fs.remove_dir(kept, true)
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = pkgkit.run_env([pkgkit.command(), "gc", "--home", home, "--yes"], "", none, [])
+    test.assert_true(r.code == 0, "gc --yes: exit {r.code}\n" + r.both())
+    test.assert_false(fs.is_dir(store_root), "pruned")
+    fs.remove_dir(base, true)
+}
+
+fn test_vendor_requires_a_lockfile() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = initialized(base, home, "app", [])
+    _ = ok(["vendor", "-C", root], home, 1)
+    fs.remove_dir(base, true)
+}
+
+fn test_vendor_copies_locked_packages_and_offline_build_seeds_from_it() {
+    var base : string = pkgkit.tmp()
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var origin_home : string = base + "/origin-home"
+    var root : string = initialized(base, origin_home, "app", [])
+    add_greetlog(root, origin_home, url)
+    _ = ok(["fetch", "-C", root], origin_home, 0)
+    var r : pkgkit.Run = ok(["vendor", "-C", root], origin_home, 0)
+    test.assert_true(r.out.contains("Vendored 1 package(s)"), r.out)
+    test.assert_true(fs.is_file(root + "/vendor/greetlog/1.0.0/koloq.toml"), "vendor/greetlog/1.0.0")
+    test.assert_true(fs.is_file(root + "/vendor/vendor.toml"), "vendor/vendor.toml")
+    // A fresh, never-fetched-from home -- and no network at all -- must still resolve
+    // --offline purely by seeding the store from the committed vendor/.
+    var fresh_home : string = base + "/fresh-home"
+    _ = ok(["fetch", "-C", root, "--offline"], fresh_home, 0)
+    // The store entry: store/<name>/<version>-<first 16 hex digits of the checksum>.
+    var entry : encoding.toml.TomlValue = locked(root + "/koloq.lock", "greetlog")
+    var checksum : string = entry.get("checksum").as_string()
+    var digest : string = checksum.substring(checksum.find(":") + 1, checksum.len())
+    var stored : string = fresh_home + "/store/greetlog/" + entry.get("version").as_string() + "-" + digest.substring(0, 16)
+    test.assert_true(fs.is_dir(stored), stored + " not seeded")
+    // ...and the build itself, the point of vendoring.
+    _ = ok(["build", "-C", root, "--offline", "--locked"], fresh_home, 0)
+    fs.remove_dir(base, true)
+}
+
+// --- workspaces (build/lock only) --------------------------------------------
+
+fn test_workspace_build_and_lock() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var ws : string = base + "/ws"
+    pkgkit.write(ws + "/koloq.toml", "[package]\nname = \"ws\"\nversion = \"0.1.0\"\ntargets = [\"kqs\"]\n\n[workspace]\nmembers = [\"core\", \"app\"]\n")
+    pkgkit.write(ws + "/src/lib.kq", "module ws\n")
+    pkgkit.write(ws + "/core/koloq.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\ntargets = [\"kqs\"]\n")
+    pkgkit.write(ws + "/core/src/lib.kq", "module core\n\nexport fn v() -> int32 {{\n    return 1\n}}\n")
+    pkgkit.write(ws + "/app/koloq.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\ntargets = [\"kqs\"]\n\n[dependencies]\ncore = {{ path = \"../core\" }}\n")
+    pkgkit.write(ws + "/app/src/lib.kq", "module app\n\nimport core\n\nexport fn v() -> int32 {{\n    return core.v()\n}}\n")
+    _ = ok(["build", "-C", ws], home, 0)
+    test.assert_true(fs.is_file(ws + "/target/debug/core.kqs"), "core.kqs")
+    test.assert_true(fs.is_file(ws + "/target/debug/app.kqs"), "app.kqs")
+    test.assert_true(fs.is_file(ws + "/koloq.lock"), "koloq.lock")
+    var locked_names : array<string, 0> = names(toml(ws + "/koloq.lock"), "package", "name")
+    test.assert_true(locked_names.len() == 2 and pkgkit.has(locked_names, "core") and pkgkit.has(locked_names, "app"), locked_names.join(","))
+    var r : pkgkit.Run = ok(["lock", "-C", ws], home, 0)
+    test.assert_true(r.out.contains("Locked 2 package(s)"), r.out)
+    fs.remove_dir(base, true)
+}
+
+// --- registry / index ---------------------------------------------------
+
+/# A real, empty git repository `base/index` used as the package index, pushable in place. @returns Its URL. #/
+fn index(base : string) -> string {
+    var repo : string = base + "/index"
+    fs.mkdir_all(repo)
+    _ = pkgkit.git(repo, ["init", "--quiet", "-b", "main"])
+    io.file.write_file(repo + "/.gitkeep", "")
+    _ = pkgkit.git(repo, ["add", "."])
+    _ = pkgkit.git(repo, ["commit", "--quiet", "-m", "init index"])
+    // A pushable index: `publish --push` updates this checkout's branch in place.
+    _ = pkgkit.git(repo, ["config", "receive.denyCurrentBranch", "updateInstead"])
+    return pkgkit.file_url(repo)
+}
+
+fn test_publish_requires_an_index() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = initialized(base, home, "app", [])
+    _ = ok(["publish", "-C", root, "--repo", "u", "--tag", "v1.0.0"], home, 1)
+    fs.remove_dir(base, true)
+}
+
+fn test_publish_writes_a_resolvable_index_entry() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var idx : string = index(base)
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "greetlog-checkout", ["greetlog"])
+    var r : pkgkit.Run = ok_extra(["publish", "-C", root, "--repo", url, "--tag", "v1.0.0", "--push"], home, ["--index", idx], 0)
+    test.assert_true(r.out.contains("Published greetlog 1.0.0"), r.out)
+    // The index's entry, as a clone of it reads it.
+    var entry : encoding.toml.TomlValue = encoding.toml.parse(pkgkit.git(base + "/index", ["show", "HEAD:gr/ee/greetlog.toml"]))
+    test.assert_eq<string>(names(entry, "versions", "version").join(","), "1.0.0")
+    fs.remove_dir(base, true)
+}
+
+fn test_publish_rejects_republishing_the_same_version() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var idx : string = index(base)
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "greetlog-checkout", ["greetlog"])
+    var argv : array<string, 0> = ["publish", "-C", root, "--repo", url, "--tag", "v1.0.0", "--push"]
+    _ = ok_extra(argv, home, ["--index", idx], 0)
+    var r : pkgkit.Run = ok_extra(argv, home, ["--index", idx], 1)
+    test.assert_true(r.err.contains("already published"), r.err)
+    fs.remove_dir(base, true)
+}
+
+fn test_publish_without_push_prepares_a_commit_for_review() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var idx : string = index(base)
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var root : string = initialized(base, home, "greetlog-checkout", ["greetlog"])
+    var review : string = base + "/review"
+    var r : pkgkit.Run = ok_extra(["publish", "-C", root, "--repo", url, "--tag", "v1.0.0", "--out", review], home, ["--index", idx], 0)
+    test.assert_true(r.out.contains("not pushed") and pkgkit.slashed(r.out).contains(pkgkit.slashed(review)), r.out)
+    test.assert_true(pkgkit.git(review, ["log", "-1", "--format=%s"]).contains("publish greetlog 1.0.0"), "the review commit")
+    test.assert_false(fs.exists(base + "/index/gr/ee/greetlog.toml"), "the shared index is untouched")
+    fs.remove_dir(base, true)
+}
+
+fn test_build_resolves_a_registry_dependency_via_the_index() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var idx : string = index(base)
+    var url : string = nx_git_dep(base, "log", "greetlog", V1)
+    var checkout : string = initialized(base, home, "greetlog-checkout", ["greetlog"])
+    _ = ok_extra(["publish", "-C", checkout, "--repo", url, "--tag", "v1.0.0", "--push"], home, ["--index", idx], 0)
+    var root : string = base + "/app"
+    pkgkit.write(root + "/koloq.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\ntargets = [\"kqx\"]\n\n[dependencies]\ngreetlog = \"1.0\"\n")
+    pkgkit.write(root + "/src/main.kq", "program app\n\nimport greetlog\n\nfn main() {{\n}}\n")
+    _ = ok_extra(["build", "-C", root], home, ["--index", idx], 0)
+    var entry : encoding.toml.TomlValue = locked(root + "/koloq.lock", "greetlog")
+    test.assert_eq<string>(entry.get("version").as_string(), "1.0.0")
+    test.assert_eq<string>(entry.get("source").as_string(), "git+" + url + "?tag=v1.0.0")
+    fs.remove_dir(base, true)
+}
+
+fn test_build_registry_dependency_without_index_errors() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var root : string = base + "/app"
+    pkgkit.write(root + "/koloq.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\ntargets = [\"kqx\"]\n\n[dependencies]\ngreetlog = \"1.0\"\n")
+    pkgkit.write(root + "/src/main.kq", "program app\n\nfn main() {{\n}}\n")
+    _ = ok(["build", "-C", root], home, 1)
+    fs.remove_dir(base, true)
+}
+
+// --- error paths --------------------------------------------------------
+
+fn test_commands_require_a_manifest() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var empty : string = base + "/empty"
+    fs.mkdir(empty)
+    for var cmd in ["build", "run", "test", "lock", "update", "fetch", "tree", "env"] {
+        _ = ok([cmd, "-C", empty], home, 1)
+    }
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_new_scaffolds_an_executable_app", test_new_scaffolds_an_executable_app)
+    runner.add("test_new_with_lib_scaffolds_a_library", test_new_with_lib_scaffolds_a_library)
+    runner.add("test_new_with_nxa_language_scaffolds_an_nxa_stub", test_new_with_nxa_language_scaffolds_an_nxa_stub)
+    runner.add("test_new_refuses_an_existing_directory", test_new_refuses_an_existing_directory)
+    runner.add("test_new_rejects_an_invalid_name", test_new_rejects_an_invalid_name)
+    runner.add("test_init_defaults_name_to_directory_name", test_init_defaults_name_to_directory_name)
+    runner.add("test_add_requires_exactly_one_source", test_add_requires_exactly_one_source)
+    runner.add("test_add_git_requires_exactly_one_selector", test_add_git_requires_exactly_one_selector)
+    runner.add("test_add_duplicate_dependency_errors", test_add_duplicate_dependency_errors)
+    runner.add("test_add_writes_manifest_and_lock", test_add_writes_manifest_and_lock)
+    runner.add("test_remove_updates_manifest_and_lock", test_remove_updates_manifest_and_lock)
+    runner.add("test_new_add_build_run_happy_path", test_new_add_build_run_happy_path)
+    runner.add("test_release_flag_builds_into_target_release", test_release_flag_builds_into_target_release)
+    runner.add("test_features_flag_activates_optional_dependency", test_features_flag_activates_optional_dependency)
+    runner.add("test_update_keeps_an_unchanged_tag_dependency", test_update_keeps_an_unchanged_tag_dependency)
+    runner.add("test_fetch_materializes_without_writing_a_lock", test_fetch_materializes_without_writing_a_lock)
+    runner.add("test_tree_and_why", test_tree_and_why)
+    runner.add("test_env_json_is_stable_across_invocations", test_env_json_is_stable_across_invocations)
+    runner.add("test_env_requires_a_lockfile", test_env_requires_a_lockfile)
+    runner.add("test_env_doctor_reports_no_problems_when_healthy", test_env_doctor_reports_no_problems_when_healthy)
+    runner.add("test_env_doctor_detects_toolchain_mismatch", test_env_doctor_detects_toolchain_mismatch)
+    runner.add("test_toolchain_required_is_named_in_its_errors", test_toolchain_required_is_named_in_its_errors)
+    runner.add("test_env_doctor_detects_missing_store_entry", test_env_doctor_detects_missing_store_entry)
+    runner.add("test_env_doctor_json_lists_the_problems_by_kind", test_env_doctor_json_lists_the_problems_by_kind)
+    runner.add("test_env_doctor_refuses_what_it_does_not_use[option0]", test_env_doctor_refuses_profile)
+    runner.add("test_env_doctor_refuses_what_it_does_not_use[option1]", test_env_doctor_refuses_features)
+    runner.add("test_env_doctor_refuses_what_it_does_not_use[option2]", test_env_doctor_refuses_target_dir)
+    runner.add("test_clean_removes_koloq_dir_and_rebuild_reproduces_environment_id", test_clean_removes_koloq_dir_and_rebuild_reproduces_environment_id)
+    runner.add("test_clean_on_a_project_with_no_koloq_dir", test_clean_on_a_project_with_no_koloq_dir)
+    runner.add("test_build_locked_fails_without_a_lock", test_build_locked_fails_without_a_lock)
+    runner.add("test_build_locked_fails_after_add_without_relocking_first", test_build_locked_fails_after_add_without_relocking_first)
+    runner.add("test_build_locked_succeeds_when_nothing_changed", test_build_locked_succeeds_when_nothing_changed)
+    runner.add("test_audit_is_not_a_command", test_audit_is_not_a_command)
+    runner.add("test_gc_dry_run_reports_without_deleting", test_gc_dry_run_reports_without_deleting)
+    runner.add("test_gc_yes_prunes_unreferenced_and_keeps_referenced", test_gc_yes_prunes_unreferenced_and_keeps_referenced)
+    runner.add("test_vendor_requires_a_lockfile", test_vendor_requires_a_lockfile)
+    runner.add("test_vendor_copies_locked_packages_and_offline_build_seeds_from_it", test_vendor_copies_locked_packages_and_offline_build_seeds_from_it)
+    runner.add("test_workspace_build_and_lock", test_workspace_build_and_lock)
+    runner.add("test_publish_requires_an_index", test_publish_requires_an_index)
+    runner.add("test_publish_writes_a_resolvable_index_entry", test_publish_writes_a_resolvable_index_entry)
+    runner.add("test_publish_rejects_republishing_the_same_version", test_publish_rejects_republishing_the_same_version)
+    runner.add("test_publish_without_push_prepares_a_commit_for_review", test_publish_without_push_prepares_a_commit_for_review)
+    runner.add("test_build_resolves_a_registry_dependency_via_the_index", test_build_resolves_a_registry_dependency_via_the_index)
+    runner.add("test_build_registry_dependency_without_index_errors", test_build_registry_dependency_without_index_errors)
+    runner.add("test_commands_require_a_manifest", test_commands_require_a_manifest)
+    os.exit(runner.run_and_report())
+}

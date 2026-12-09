@@ -1,0 +1,619 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-prof — reading a profile file (doc/tools/spec/koloq-prof/03-profile-file.md)
+// ===========================================================================
+
+program kqprof
+
+import io.file
+import encoding.json
+import kqtc.format.natives
+
+/# A profile that cannot be read: its message says why. #/
+class ProfileError extends root.Exception {
+    fn init(message : string) {
+        super.init()
+        self.message = message
+    }
+}
+
+class ThreadRow {
+    var id : int64
+    var charged_ns : int64
+    var cpu_ns : int64
+    var runs : int64
+    var calls : int64
+
+    fn init(id : int64, charged_ns : int64, cpu_ns : int64, runs : int64, calls : int64) {
+        self.id = id
+        self.charged_ns = charged_ns
+        self.cpu_ns = cpu_ns
+        self.runs = runs
+        self.calls = calls
+    }
+}
+
+class NativeRow {
+    var id : int64
+    var calls : int64
+    var ns : int64
+    var cpu_ns : int64
+
+    fn init(id : int64, calls : int64, ns : int64, cpu_ns : int64) {
+        self.id = id
+        self.calls = calls
+        self.ns = ns
+        self.cpu_ns = cpu_ns
+    }
+}
+
+class OpcodeRow {
+    var name : string
+    var count : int64
+
+    fn init(name : string, count : int64) {
+        self.name = name
+        self.count = count
+    }
+}
+
+/# A profile in memory: the head, the functions, the calling context tree as parallel arrays
+(node 0 the root), the threads, natives and opcodes. #/
+/# Where live objects at the heap's peak were born (sampled): a function and a line (file -1: none), the bytes and the samples found alive. #/
+class BirthRow {
+    var function : string
+    var file : int32
+    var line : int64
+    var bytes : int64
+    var objects : int64
+
+    fn init(function : string, file : int32, line : int64, bytes : int64, objects : int64) {
+        self.function = function
+        self.file = file
+        self.line = line
+        self.bytes = bytes
+        self.objects = objects
+    }
+}
+
+/# A type at the heap's peak: its live objects and their payload bytes. #/
+class HeapTypeRow {
+    var name : string
+    var objects : int64
+    var bytes : int64
+
+    fn init(name : string, objects : int64, bytes : int64) {
+        self.name = name
+        self.objects = objects
+        self.bytes = bytes
+    }
+}
+
+/# A site of `freeze` (the frozen region): its function and line (file -1: none), how many times it froze, and the payload bytes and objects it copied. #/
+class FrozenSiteRow {
+    var function : string
+    var file : int32
+    var line : int64
+    var freezes : int64
+    var bytes : int64
+    var objects : int64
+
+    fn init(function : string, file : int32, line : int64, freezes : int64, bytes : int64, objects : int64) {
+        self.function = function
+        self.file = file
+        self.line = line
+        self.freezes = freezes
+        self.bytes = bytes
+        self.objects = objects
+    }
+}
+
+class Profile {
+    var path : string
+    var program_path : string
+    var vm : string
+    var platform : string
+    var mode : string
+    /# the sampling period in a sampled profile, 0 in an instrumented one #/
+    var sample_period_ns : int64
+    var wall_ns : int64
+    var native_cpu : bool
+    var fn_names : array<string>
+    var fn_kinds : array<string>
+    var node_fn : array<int32>
+    var node_parent : array<int32>
+    var node_self : array<int64>
+    var node_instrs : array<int64>
+    var node_calls : array<int64>
+    var node_allocs : array<int64>
+    var node_bytes : array<int64>
+    var threads : array<ThreadRow>
+    var natives : array<NativeRow>
+    var opcodes : array<OpcodeRow>
+    /# the timeline (KQVM_PROFILE_TIMELINE), flat: thread, function, start ns, length ns per span #/
+    var timeline : array<int64>
+    var has_timeline : bool
+    /# the source files the lines name (sampled), by index #/
+    var files : array<string>
+    /# each file's package, "" when the program's debug information names none #/
+    var file_packages : array<string>
+    /# where each package's sources were when it ran (koloq-prof run --source-root <package>=<dir>, koloq profile) #/
+    var source_roots : map<string, string>
+    /# the source lines (sampled), flat: file, line, self ns, self+nat ns, inclusive ns, samples, allocated bytes #/
+    var lines : array<int64>
+    /# the heap after each collection, flat: time ns, thread, heap, kind (0 young, 1 mature, 2 old, 3 full, 4 compact), live bytes, high-water bytes #/
+    var heap_points : array<int64>
+    var has_heap : bool
+    /# the heap's peak walked (old or full collection): when, where, its live bytes and types; peak_live 0 when none #/
+    var peak_t_ns : int64
+    var peak_thread : int64
+    var peak_heap : int64
+    var peak_live : int64
+    var peak_types : array<HeapTypeRow>
+    var peak_births : array<BirthRow>
+    /# the frozen region, when a `freeze` copied a value: its reserved and used bytes (whole pages), its blocks, the payload bytes of its objects, those by type and each freeze's site #/
+    var has_frozen : bool
+    var frozen_reserved : int64
+    var frozen_used : int64
+    var frozen_blocks : int64
+    var frozen_bytes : int64
+    var frozen_types : array<HeapTypeRow>
+    var frozen_sites : array<FrozenSiteRow>
+
+    fn init(path : string) {
+        self.path = path
+        self.program_path = ""
+        self.vm = ""
+        self.platform = ""
+        self.mode = ""
+        self.sample_period_ns = 0
+        self.wall_ns = 0
+        self.native_cpu = false
+        self.fn_names = []
+        self.fn_kinds = []
+        self.node_fn = []
+        self.node_parent = []
+        self.node_self = []
+        self.node_instrs = []
+        self.node_calls = []
+        self.node_allocs = []
+        self.node_bytes = []
+        self.threads = []
+        self.natives = []
+        self.opcodes = []
+        self.timeline = []
+        self.has_timeline = false
+        self.files = []
+        self.file_packages = []
+        self.source_roots = {}
+        self.lines = []
+        self.heap_points = []
+        self.has_heap = false
+        self.peak_t_ns = 0
+        self.peak_thread = 0
+        self.peak_heap = 0
+        self.peak_live = 0
+        self.peak_types = []
+        self.peak_births = []
+        self.has_frozen = false
+        self.frozen_reserved = 0
+        self.frozen_used = 0
+        self.frozen_blocks = 0
+        self.frozen_bytes = 0
+        self.frozen_types = []
+        self.frozen_sites = []
+    }
+
+    fn node_count() -> int32 {
+        return self.node_fn.len()
+    }
+
+    /# A sampled profile: a node's count is its samples, no instruction or allocation is counted. #/
+    fn sampled() -> bool {
+        return self.mode == "sampled"
+    }
+}
+
+// The bytes of `data` from `start` to `end`, as text (the parts around `nodes` are small).
+fn text_of(data : array<uint8>, start : int32, end : int32) -> string {
+    var part : array<uint8> = data[start:end]
+    return part.from_utf8()
+}
+
+// The index of `"nodes"` used as a key of the top-level object, then of the `[` of its value;
+// -1 when there is none. A key is a string followed by `:`; the file's own writer puts it on
+// one line, but any whitespace JSON allows is accepted.
+fn find_array(data : array<uint8>, name : string) -> int32 {
+    var key : array<uint8> = ("\"" + name + "\"").bytes()
+    var i : int32 = 0
+    var n : int32 = data.len()
+    while i + key.len() <= n {
+        var k : int32 = 0
+        while k < key.len() and data[i + k] == key[k] {
+            k = k + 1
+        }
+        if k == key.len() {
+            var j : int32 = i + key.len()
+            while j < n and (data[j] == cast<uint8>(32) or data[j] == cast<uint8>(10) or data[j] == cast<uint8>(13) or data[j] == cast<uint8>(9)) {
+                j = j + 1
+            }
+            if j < n and data[j] == cast<uint8>(58) {
+                j = j + 1
+                while j < n and (data[j] == cast<uint8>(32) or data[j] == cast<uint8>(10) or data[j] == cast<uint8>(13) or data[j] == cast<uint8>(9)) {
+                    j = j + 1
+                }
+                if j < n and data[j] == cast<uint8>(91) {
+                    return j
+                }
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Reads the `nodes` array from its `[` at `start`: arrays of seven integers. Returns the index
+// just past its closing `]`. The tree is read by hand: a general JSON reader turns 1.2 million
+// nodes (8 million numbers) into a tree of values, 30 s and 3 GB; this reads them in 2 s.
+fn read_nodes(data : array<uint8>, start : int32, var p : Profile) -> int32 {
+    var i : int32 = start + 1
+    var n : int32 = data.len()
+    var depth : int32 = 1
+    var row : array<int64> = []
+    var cur : int64 = 0
+    var neg : bool = false
+    var in_num : bool = false
+    while i < n and depth > 0 {
+        var c : int32 = cast<int32>(data[i])
+        if c >= 48 and c <= 57 {
+            cur = cur * 10 + cast<int64>(c - 48)
+            in_num = true
+        } else {
+            if in_num {
+                if neg {
+                    cur = 0 - cur
+                }
+                row.append(cur)
+                cur = 0
+                neg = false
+                in_num = false
+            }
+            if c == 45 {
+                neg = true
+            } else if c == 91 {
+                depth = depth + 1
+                row = []
+            } else if c == 93 {
+                depth = depth - 1
+                if depth == 1 {
+                    if row.len() != 7 {
+                        throw ProfileError("{p.path}: node {p.node_fn.len()} has {row.len()} numbers, not 7")
+                    }
+                    p.node_fn.append(cast<int32>(row[0]))
+                    p.node_parent.append(cast<int32>(row[1]))
+                    p.node_self.append(row[2])
+                    p.node_instrs.append(row[3])
+                    p.node_calls.append(row[4])
+                    p.node_allocs.append(row[5])
+                    p.node_bytes.append(row[6])
+                }
+            } else if c != 44 and c != 32 and c != 10 and c != 13 and c != 9 {
+                throw ProfileError("{p.path}: unexpected character in nodes at byte {i}")
+            }
+        }
+        i = i + 1
+    }
+    if depth != 0 {
+        throw ProfileError("{p.path}: the nodes array is not closed")
+    }
+    return i
+}
+
+// Reads an array of arrays of `width` integers from its `[` at `start` into `flat`; returns the
+// index just past its closing `]` (the timeline: as the nodes, read by hand).
+fn read_int_rows(data : array<uint8>, start : int32, width : int32, what : string, path : string, var flat : array<int64>) -> int32 {
+    var i : int32 = start + 1
+    var n : int32 = data.len()
+    var depth : int32 = 1
+    var row : int32 = 0
+    var cur : int64 = 0
+    var neg : bool = false
+    var in_num : bool = false
+    while i < n and depth > 0 {
+        var c : int32 = cast<int32>(data[i])
+        if c >= 48 and c <= 57 {
+            cur = cur * 10 + cast<int64>(c - 48)
+            in_num = true
+        } else {
+            if in_num {
+                if neg {
+                    cur = 0 - cur
+                }
+                flat.append(cur)
+                row = row + 1
+                cur = 0
+                neg = false
+                in_num = false
+            }
+            if c == 45 {
+                neg = true
+            } else if c == 91 {
+                depth = depth + 1
+                row = 0
+            } else if c == 93 {
+                depth = depth - 1
+                if depth == 1 and row != width {
+                    throw ProfileError("{path}: an entry of {what} has {row} numbers, not {width}")
+                }
+            } else if c != 44 and c != 32 and c != 10 and c != 13 and c != 9 {
+                throw ProfileError("{path}: unexpected character in {what} at byte {i}")
+            }
+        }
+        i = i + 1
+    }
+    if depth != 0 {
+        throw ProfileError("{path}: the {what} array is not closed")
+    }
+    return i
+}
+
+fn int_of(v : encoding.json.JsonValue, key : string) -> int64 {
+    if v.has(key) and v.get(key).is_int() {
+        return v.get(key).as_int()
+    }
+    return 0
+}
+
+fn string_of(v : encoding.json.JsonValue, key : string) -> string {
+    if v.has(key) and v.get(key).is_string() {
+        return v.get(key).as_string()
+    }
+    return ""
+}
+
+/# Reads the profile file at `path` (format 1). @throws ProfileError If it cannot be read, is not a profile, or is of another version. #/
+fn load_profile(path : string) -> Profile {
+    var p : Profile = Profile(path)
+    var data : array<uint8> = []
+    try {
+        data = io.file.read_bytes(path)
+    } catch (e : root.Exception) {
+        throw ProfileError("{path}: cannot read it")
+    }
+    // the two big arrays read by hand, the rest (with them as []) by encoding.json
+    var at : int32 = find_array(data, "nodes")
+    var after : int32 = -1
+    if at >= 0 {
+        after = read_nodes(data, at, p)
+    }
+    var tl_at : int32 = find_array(data, "timeline")
+    var tl_after : int32 = -1
+    if tl_at >= 0 {
+        tl_after = read_int_rows(data, tl_at, 4, "timeline", path, p.timeline)
+        p.has_timeline = true
+    }
+    var ln_at : int32 = find_array(data, "lines")
+    var ln_after : int32 = -1
+    if ln_at >= 0 {
+        ln_after = read_int_rows(data, ln_at, 7, "lines", path, p.lines)
+    }
+    var hp_at : int32 = find_array(data, "collections")
+    var hp_after : int32 = -1
+    if hp_at >= 0 {
+        hp_after = read_int_rows(data, hp_at, 6, "heap collections", path, p.heap_points)
+        p.has_heap = true
+    }
+    // the parts read by hand, in the file's order (start, end pairs)
+    var cuts : array<int32> = []
+    var parts : array<int32> = [at, after, tl_at, tl_after, ln_at, ln_after, hp_at, hp_after]
+    var q : int32 = 0
+    while q < parts.len() {
+        var start : int32 = parts[q]
+        var end : int32 = parts[q + 1]
+        q = q + 2
+        if start < 0 {
+            continue
+        }
+        var k : int32 = 0
+        while k < cuts.len() and cuts[k] < start {
+            k = k + 2
+        }
+        cuts.insert(k, end)
+        cuts.insert(k, start)
+    }
+    var rest : string = ""
+    var pos : int32 = 0
+    var c : int32 = 0
+    while c < cuts.len() {
+        rest = rest + text_of(data, pos, cuts[c]) + "[]"
+        pos = cuts[c + 1]
+        c = c + 2
+    }
+    rest = rest + text_of(data, pos, data.len())
+    var doc : encoding.json.JsonValue = encoding.json.json_null()
+    try {
+        doc = encoding.json.parse(rest)
+    } catch (e : root.Exception) {
+        throw ProfileError("{path}: not JSON")
+    }
+    if not doc.is_object() or string_of(doc, "format") != "kqprof" {
+        throw ProfileError("{path}: not a Koloq profile")
+    }
+    if int_of(doc, "version") != cast<int64>(1) {
+        throw ProfileError("{path}: profile format version {int_of(doc, "version")}, this koloq-prof reads version 1")
+    }
+    p.program_path = string_of(doc, "program")
+    p.vm = string_of(doc, "vm")
+    p.platform = string_of(doc, "platform")
+    p.mode = string_of(doc, "mode")
+    p.sample_period_ns = int_of(doc, "sample_period_ns")
+    p.wall_ns = int_of(doc, "wall_ns")
+    p.native_cpu = doc.has("native_cpu") and doc["native_cpu"].is_bool() and doc["native_cpu"].as_bool()
+    if doc.has("functions") {
+        var fns : encoding.json.JsonValue = doc.get("functions")
+        var i : int32 = 0
+        while i < fns.len() {
+            var kind : string = string_of(fns.at(i), "kind")
+            var name : string = string_of(fns.at(i), "name")
+            if (kind == "native" or kind == "wait") and fns[i].has("native_id") {
+                name = "[{kind} {native_display(int_of(fns.at(i), "native_id"))}]"
+            }
+            p.fn_names.append(name)
+            p.fn_kinds.append(kind)
+            i = i + 1
+        }
+    }
+    if doc.has("heap") and doc["heap"].has("peak") {
+        var pk : encoding.json.JsonValue = doc["heap"].get("peak")
+        p.peak_t_ns = int_of(pk, "t_ns")
+        p.peak_thread = int_of(pk, "thread")
+        p.peak_heap = int_of(pk, "heap")
+        p.peak_live = int_of(pk, "live_bytes")
+        if pk.has("sites") {
+            var ss : encoding.json.JsonValue = pk.get("sites")
+            var i : int32 = 0
+            while i < ss.len() {
+                var s : encoding.json.JsonValue = ss.at(i)
+                p.peak_births.append(BirthRow(string_of(s, "function"), cast<int32>(int_of(s, "file")), int_of(s, "line"), int_of(s, "bytes"), int_of(s, "objects")))
+                i = i + 1
+            }
+        }
+        if pk.has("types") {
+            var ts : encoding.json.JsonValue = pk.get("types")
+            var i : int32 = 0
+            while i < ts.len() {
+                p.peak_types.append(HeapTypeRow(string_of(ts.at(i), "name"), int_of(ts.at(i), "objects"), int_of(ts.at(i), "bytes")))
+                i = i + 1
+            }
+        }
+    }
+    if doc.has("frozen") {
+        var fz : encoding.json.JsonValue = doc.get("frozen")
+        p.has_frozen = true
+        p.frozen_reserved = int_of(fz, "reserved_bytes")
+        p.frozen_used = int_of(fz, "used_bytes")
+        p.frozen_blocks = int_of(fz, "blocks")
+        p.frozen_bytes = int_of(fz, "bytes")
+        if fz.has("types") {
+            var ts : encoding.json.JsonValue = fz.get("types")
+            var i : int32 = 0
+            while i < ts.len() {
+                p.frozen_types.append(HeapTypeRow(string_of(ts.at(i), "name"), int_of(ts.at(i), "objects"), int_of(ts.at(i), "bytes")))
+                i = i + 1
+            }
+        }
+        if fz.has("sites") {
+            var ss : encoding.json.JsonValue = fz.get("sites")
+            var i : int32 = 0
+            while i < ss.len() {
+                var s : encoding.json.JsonValue = ss.at(i)
+                p.frozen_sites.append(FrozenSiteRow(string_of(s, "function"), cast<int32>(int_of(s, "file")), int_of(s, "line"), int_of(s, "freezes"), int_of(s, "bytes"), int_of(s, "objects")))
+                i = i + 1
+            }
+        }
+    }
+    if doc.has("source_roots") and doc["source_roots"].is_object() {
+        var sr : encoding.json.JsonValue = doc.get("source_roots")
+        for var k in sr.keys() {
+            if sr.get(k).is_string() {
+                p.source_roots[k] = sr.get(k).as_string()
+            }
+        }
+    }
+    if doc.has("files") {
+        var fs : encoding.json.JsonValue = doc.get("files")
+        var i : int32 = 0
+        while i < fs.len() {
+            p.files.append(string_of(fs.at(i), "path"))
+            p.file_packages.append(string_of(fs.at(i), "package"))
+            i = i + 1
+        }
+    }
+    if doc.has("threads") {
+        var ts : encoding.json.JsonValue = doc.get("threads")
+        var i : int32 = 0
+        while i < ts.len() {
+            var t : encoding.json.JsonValue = ts.at(i)
+            p.threads.append(ThreadRow(int_of(t, "id"), int_of(t, "charged_ns"), int_of(t, "cpu_ns"), int_of(t, "runs"), int_of(t, "calls")))
+            i = i + 1
+        }
+    }
+    if doc.has("natives") {
+        var ns : encoding.json.JsonValue = doc.get("natives")
+        var i : int32 = 0
+        while i < ns.len() {
+            var t : encoding.json.JsonValue = ns.at(i)
+            p.natives.append(NativeRow(int_of(t, "id"), int_of(t, "calls"), int_of(t, "ns"), int_of(t, "cpu_ns")))
+            i = i + 1
+        }
+    }
+    if doc.has("opcodes") {
+        var os : encoding.json.JsonValue = doc.get("opcodes")
+        var i : int32 = 0
+        while i < os.len() {
+            p.opcodes.append(OpcodeRow(string_of(os.at(i), "name"), int_of(os.at(i), "count")))
+            i = i + 1
+        }
+    }
+    // a node's function and parent must be in range, its parent before it
+    var k : int32 = 1
+    while k < p.node_fn.len() {
+        if p.node_fn[k] < 0 or p.node_fn[k] >= p.fn_names.len() or p.node_parent[k] < 0 or p.node_parent[k] >= k {
+            throw ProfileError("{path}: node {k} names a function or a parent out of range")
+        }
+        k = k + 1
+    }
+    var t : int32 = 0
+    while t + 3 < p.timeline.len() {
+        if p.timeline[t + 1] < cast<int64>(0) or p.timeline[t + 1] >= cast<int64>(p.fn_names.len()) {
+            throw ProfileError("{path}: a timeline span names a function out of range")
+        }
+        t = t + 4
+    }
+    if p.node_fn.len() == 0 {
+        // a profile with no node still has the root
+        p.node_fn.append(-1)
+        p.node_parent.append(-1)
+        p.node_self.append(0)
+        p.node_instrs.append(0)
+        p.node_calls.append(0)
+        p.node_allocs.append(0)
+        p.node_bytes.append(0)
+    }
+    return p
+}
+
+/# The name a report shows: a Koloq symbol without the module suffix the compiler adds (`work_s70bcb78fcd` is `work`). #/
+fn display_name(name : string) -> string {
+    var at : int32 = name.len() - 1
+    var hex : int32 = 0
+    while at >= 0 {
+        var c : char = name[at]
+        if (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') {
+            hex = hex + 1
+            at = at - 1
+        } else {
+            break
+        }
+    }
+    if hex > 0 and at >= 1 and name[at] == 's' and name[at - 1] == '_' {
+        return name.substring(0, at - 1)
+    }
+    return name
+}
+
+/# A native's name from the toolchain's catalog (`kqtc.format.natives`: `time_sleep`,
+`actor_await_all`...), or its id as `0x0403` when the catalog does not know it. The VM
+writes the id only: it has no names. #/
+fn native_display(id : int64) -> string {
+    var name : string = kqtc.format.natives.native_name(cast<uint32>(id))
+    if name.len() > 0 {
+        return name
+    }
+    var hex : string = id.to_hex().upper()
+    while hex.len() < 4 {
+        hex = "0" + hex
+    }
+    return "0x" + hex
+}

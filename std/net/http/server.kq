@@ -1,0 +1,333 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// net.http: the server.
+module net.http
+
+import net
+import net.url
+import net.tls
+
+// ---------------------------------------------------------------------------
+// Server.
+// ---------------------------------------------------------------------------
+
+fn __default_fallback(req : Request) -> Response {
+    return Response(STATUS_NOT_FOUND)
+}
+
+fn __write_response(var stream : __HttpConn, var resp : Response) {
+    var status_str : string = resp.status().to_string()
+    var reason : string = __reason_phrase(resp.status())
+    __write_line(stream, "HTTP/1.1 " + status_str + " " + reason)
+
+    var body : array<uint8> = resp.body()
+    if not resp.headers().has("Content-Length") {
+        resp.headers().set("Content-Length", body.len().to_string())
+    }
+
+    __write_headers(stream, resp.headers())
+    __write_line(stream, "")
+
+    if body.len() > 0 {
+        __write_bytes(stream, body)
+    }
+}
+
+// A request read from the connection; a body over `max_body` bytes (0: no bound) raises
+// BodyTooLargeException before it is read.
+fn __read_request(raw_stream : __HttpConn, max_body : int64) -> Request {
+    var stream : __BufferedStream = __BufferedStream(raw_stream)
+    var line : string = __read_line(stream)
+    var sp1 : int32 = line.find(" ")
+    if sp1 < 0 {
+        throw HttpException()
+    }
+    var method_text : string = line.substring(0, cast<int32>(sp1))
+    var rest : string = line.substring(cast<int32>(sp1) + 1, line.len())
+    var sp2 : int32 = rest.find(" ")
+    if sp2 < 0 {
+        throw HttpException()
+    }
+    var target : string = rest.substring(0, cast<int32>(sp2))
+
+    var method : enum Method = method_from_string(method_text)
+
+    var headers : Headers = __read_headers(stream)
+
+    var host_header : string = "localhost"
+    if headers.has("Host") {
+        host_header = headers.get("Host")
+    }
+    var base : net.url.Url = net.url.parse("http://" + host_header + "/")
+    var url : net.url.Url = net.url.resolve(base, target)
+
+    var req : Request = Request(method, url)
+    __copy_headers(headers, req.headers())
+
+    var body : array<uint8> = __read_body(stream, headers, max_body)
+    if body.len() > 0 {
+        req.set_body(body)
+    }
+
+    return req
+}
+
+fn __dispatch(
+    req : Request,
+    methods : array<enum Method>,
+    paths : array<string>,
+    handlers : array<fn(Request) -> Response, 0>,
+    fallback : array<fn(Request) -> Response, 0>
+) -> Response {
+    var req_method : enum Method = req.method()
+    var req_path : string = req.url().path()
+    var i : int32 = 0
+    while i < methods.len() {
+        if methods[i] == req_method and paths[i] == req_path {
+            var h : fn(Request) -> Response = handlers[i]
+            return h(req)
+        }
+        i = i + 1
+    }
+    var fb : fn(Request) -> Response = fallback[0]
+    return fb(req)
+}
+
+// Handles one accepted connection to completion, in an actor of its own: `serve`
+// spawns one per connection (spec §8), so a slow or silent client
+// holds its actor, not the server, which keeps accepting meanwhile. Each actor
+// receives the array of handlers whole: an array of functions crosses the actor
+// boundary like any other value. The design holds under real concurrent load
+// (13 800 requests, 60 at once, on every variant of the VM): connections are
+// never served one after the other.
+fn __handle_connection(
+    var stream : __HttpConn,
+    methods : array<enum Method>,
+    paths : array<string>,
+    handlers : array<fn(Request) -> Response, 0>,
+    fallback : array<fn(Request) -> Response, 0>,
+    max_body : int64
+) {
+    try {
+        var req : Request = __read_request(stream, max_body)
+        var resp : Response = __dispatch(req, methods, paths, handlers, fallback)
+        __write_response(stream, resp)
+    } catch (e : BodyTooLargeException) {
+        // Answered before the body is read; the connection closes, the rest unread.
+        try {
+            var too_large : Response = Response(413)
+            too_large.headers().set("Content-Type", "text/plain; charset=utf-8")
+            too_large.headers().set("Connection", "close")
+            too_large.set_body("Payload Too Large: the body is over {max_body} bytes\n".bytes())
+            __write_response(stream, too_large)
+        } catch {
+        }
+    } catch {
+        try {
+            var err_resp : Response = Response(STATUS_INTERNAL_ERROR)
+            __write_response(stream, err_resp)
+        } catch {
+        }
+    }
+    stream.close()
+}
+
+// The actor one connection is served in; it stops when the connection is closed.
+actor class __Connection extends root.Actor {
+    fn serve_tcp(stream : net.TcpStream, methods : array<enum Method>, paths : array<string>, handlers : array<fn(Request) -> Response, 0>, fallback : array<fn(Request) -> Response, 0>, max_body : int64) var {
+        __handle_connection(__TcpConn(stream), methods, paths, handlers, fallback, max_body)
+        self.stop()
+    }
+
+    fn serve_tls(stream : net.tls.TlsSocket, methods : array<enum Method>, paths : array<string>, handlers : array<fn(Request) -> Response, 0>, fallback : array<fn(Request) -> Response, 0>, max_body : int64) var {
+        __handle_connection(__TlsConn(stream), methods, paths, handlers, fallback, max_body)
+        self.stop()
+    }
+}
+
+/#
+HTTP server. Listens for incoming connections and dispatches each request to a
+registered handler.
+@since 1.0
+#/
+export class Server {
+    private var route_methods : array<enum Method>
+    private var route_paths : array<string>
+    private var route_handlers : array<fn(Request) -> Response, 0>
+    private var fallback_handler : fn(Request) -> Response
+    // 0 or 1 element: a server TLS context makes `listen` terminate HTTPS.
+    // (`array` as the "optional" carrier — Koloq has no nullable class ref.)
+    private var tls : array<net.tls.TlsContext>
+    // 0 or 1 element each: the listener `bind` opened, which `serve` accepts on.
+    private var tcp_listener : array<net.TcpListener>
+    private var tls_listener : array<net.tls.TlsServerSocket>
+    // The most bytes a request's body may have; 0: no bound.
+    private var max_body : int64
+
+    /# Creates a server with no routes. #/
+    fn init() {
+        self.route_methods = []
+        self.route_paths = []
+        self.route_handlers = []
+        self.fallback_handler = __default_fallback
+        self.tls = []
+        self.tcp_listener = []
+        self.tls_listener = []
+        self.max_body = 0
+    }
+
+    /#
+    Bounds the body of a request: one whose `Content-Length` is over `n` bytes, or sent in chunks
+    that add up to more, is answered `413 Payload Too Large` before the rest is read, and the
+    connection is closed; the handler does not run. Without a bound (the default), the whole
+    body is read in the heap of the connection's actor (`--heap-size`, 1 MiB by default), and a
+    body near that size fails the actor without an answer: a server that accepts uploads sets
+    a bound under its heap.
+    @param n  The most bytes; 0 or less for no bound.
+    @since 1.0
+    #/
+    fn set_max_body(n : int64) var {
+        self.max_body = n < 0 ? 0 : n
+    }
+
+    /#
+    Enables HTTPS: `listen` then terminates TLS with `context` (a server context
+    carrying a certificate chain and private key, e.g.
+    `net.tls.TlsContext.server("cert.pem", "key.pem")`).
+    @param context  The server TLS context.
+    #/
+    fn enable_tls(context : net.tls.TlsContext) var {
+        self.tls = []
+        self.tls.append(context)
+    }
+
+    /#
+    Registers a handler for a **method + path** pair (exact routing).
+    @param method   The HTTP verb.
+    @param path     The path (e.g. `"/health"`).
+    @param handler  The function called: `fn(Request) -> Response`.
+    #/
+    fn route(method : enum Method, path : string, handler : fn(Request) -> Response) var {
+        self.route_methods.append(method)
+        self.route_paths.append(path)
+        self.route_handlers.append(handler)
+    }
+
+    /#
+    Registers a default handler, called when no route matches.
+    @param handler  The fallback function: `fn(Request) -> Response`.
+    #/
+    fn fallback(handler : fn(Request) -> Response) var {
+        self.fallback_handler = handler
+    }
+
+    /#
+    Starts listening (a **blocking** call) on the given address: `bind`, then
+    `serve`. The server loops on `accept()` and serves each connection in an actor of
+    its own, so the handlers run concurrently: one that touches a module global
+    shares it with the others (guide 39.7).
+    @param addr  The listen address (e.g. `"0.0.0.0:8080"`).
+    @throws HttpException  If the address is invalid or the port unavailable.
+    #/
+    fn listen(addr : string) var {
+        _ = self.bind(addr)
+        self.serve()
+    }
+
+    /#
+    Binds the listener (HTTPS when `enable_tls` was called) without serving yet:
+    `serve` then accepts on it. Port 0 lets the system pick a free port, which is
+    returned -- what a test needs to start a server and tell its client where it is.
+    @param addr  The listen address (e.g. `"127.0.0.1:0"`).
+    @returns  The port the listener is bound to.
+    @throws HttpException  If the address is invalid, the port unavailable, or the
+    server is already bound.
+    #/
+    fn bind(addr : string) var -> uint16 {
+        if self.tcp_listener.len() > 0 or self.tls_listener.len() > 0 {
+            throw HttpException()
+        }
+        var saddr : struct net.SocketAddr
+        try {
+            saddr = net.parse_addr(addr)
+        } catch {
+            throw HttpException()
+        }
+        if self.tls.len() > 0 {
+            var tls_server : net.tls.TlsServerSocket
+            try {
+                tls_server = net.tls.TlsServerSocket.bind(saddr, self.tls[0])
+            } catch {
+                throw HttpException()
+            }
+            self.tls_listener.append(tls_server)
+            return tls_server.local_addr().port
+        }
+        var listener : net.TcpListener
+        try {
+            listener = net.TcpListener.bind(saddr)
+        } catch {
+            throw HttpException()
+        }
+        self.tcp_listener.append(listener)
+        return listener.local_port()
+    }
+
+    /#
+    Serves on `listener`, a socket already listening that the program received -- from its
+    parent (`net.socket.Socket.from_inherited`) or over a local socket (`recv_socket`) -- with
+    TLS when `enable_tls` was called: `serve` then accepts on it, as after `bind`.
+    @param listener  The listening socket.
+    @returns  The port it listens on.
+    @throws HttpException  If the server is already bound, or the socket has no port.
+    @since 1.0
+    #/
+    fn adopt(listener : net.socket.Socket) var -> uint16 {
+        if self.tcp_listener.len() > 0 or self.tls_listener.len() > 0 {
+            throw HttpException()
+        }
+        var port : uint16 = 0
+        try {
+            port = listener.local_port()
+        } catch {
+            throw HttpException()
+        }
+        if self.tls.len() > 0 {
+            var at : struct net.SocketAddr = { ip: { text: "", version: enum net.addr.IpVersion.V4 }, port: port }
+            self.tls_listener.append(net.tls.TlsServerSocket(listener, self.tls[0], at))
+            return port
+        }
+        self.tcp_listener.append(net.TcpListener(listener))
+        return port
+    }
+
+    /#
+    Serves (a **blocking** call) on the listener `bind` opened: accepts each
+    connection and serves it in an actor of its own, as `listen` does. Each
+    connection's actor runs the handlers: a handler is a function that reads its request,
+    not one that holds a resource. Keep a file, a socket or a process in an actor of its
+    own, and call that actor from the handler.
+    @throws HttpException  If `bind` was not called.
+    #/
+    fn serve() {
+        var fb : array<fn(Request) -> Response, 0> = []
+        fb.append(self.fallback_handler)
+        if self.tls_listener.len() > 0 {
+            var tls_server : net.tls.TlsServerSocket = self.tls_listener[0]
+            while true {
+                var tls_sock : net.tls.TlsSocket = tls_server.accept()
+                var conn = spawn<__Connection>()
+                conn.serve_tls(mov tls_sock, clone self.route_methods, clone self.route_paths, clone self.route_handlers, clone fb, self.max_body)
+            }
+        }
+        if self.tcp_listener.len() == 0 {
+            throw HttpException()
+        }
+        var listener : net.TcpListener = self.tcp_listener[0]
+        while true {
+            var stream : net.TcpStream = listener.accept()
+            var conn = spawn<__Connection>()
+            conn.serve_tcp(mov stream, clone self.route_methods, clone self.route_paths, clone self.route_handlers, clone fb, self.max_body)
+        }
+    }
+}

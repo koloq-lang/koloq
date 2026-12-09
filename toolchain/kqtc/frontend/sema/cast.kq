@@ -1,0 +1,602 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Casts: `cast<T>(<expression>)`: which casts are allowed, the type of a cast
+and the value of a cast of a constant,
+for primitive types.
+
+A cast of a constant gives what the same cast of a variable gives at run time:
+an integer outside the destination's range becomes its nearest bound, two
+integer types of one width and different signs share their bits.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import convert
+import kqtc.names
+import text
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+
+/# Whether a value of the primitive type `src` casts to the primitive type `dst`. #/
+fn _castable(src : uint16, dst : uint16) -> bool {
+    if src == dst {
+        return true
+    }
+    if kqtc.frontend.sema.is_numeric(src) and kqtc.frontend.sema.is_numeric(dst) {
+        return true
+    }
+    if src == kqtc.frontend.syntax.SYN_CHAR {
+        return dst == kqtc.frontend.syntax.SYN_STRING or kqtc.frontend.sema.is_int(dst)
+    }
+    if src == kqtc.frontend.syntax.SYN_STRING {
+        return dst == kqtc.frontend.syntax.SYN_CHAR or kqtc.frontend.sema.is_numeric(dst)
+    }
+    if dst == kqtc.frontend.syntax.SYN_STRING {
+        return kqtc.frontend.sema.is_numeric(src) or src == kqtc.frontend.syntax.SYN_BOOLEAN
+    }
+    return kqtc.frontend.sema.is_int(src) and dst == kqtc.frontend.syntax.SYN_CHAR
+}
+
+/# Whether the expression `expr` is made of written integers and operators only. #/
+fn _written_number(s : Sema, expr : int32) -> bool {
+    if expr < 0 {
+        return false
+    }
+    for var part in s.tree.children(expr, kqtc.frontend.ast.Role.PARTS) {
+        if s.tree.kinds[part] != kqtc.frontend.ast.NodeKind.LIT_INT and kqtc.frontend.sema.operation_code(s.tree.kinds[part]) == kqtc.frontend.sema.NO_TYPE {
+            return false
+        }
+    }
+    return true
+}
+
+/# Whether the type code `c` is a composite: an array, a map, a tuple, a struct, a list or braces. #/
+fn _composite_code(c : uint16) -> bool {
+    return c == kqtc.frontend.syntax.SYN_ARRAY or c == kqtc.frontend.syntax.SYN_MAP or c == kqtc.frontend.syntax.SYN_TUPLE or c == kqtc.frontend.syntax.SYN_STRUCT or c == kqtc.frontend.syntax.SYN_LIST or c == kqtc.frontend.syntax.SYN_KEY_VALUE or c == kqtc.frontend.syntax.SYN_CLASS_INSTANCE
+}
+
+/#
+The cast node `n`: a `cast` operand of the type cast to,
+holding the converted value; known at run time only when the value is.
+#/
+export fn cast_operand(var s : Sema, n : int32, const_value : bool) -> int32 {
+    var inner : int32 = kqtc.frontend.sema.evaluate(s, s.tree.child(n, kqtc.frontend.ast.Role.VALUE), const_value)
+    if inner < 0 {
+        return -1
+    }
+    var target : int32 = s.type_in(s.expr_type, n)
+    if target < 0 {
+        s.met_pending = true
+        return -1
+    }
+    var cs : uint16 = kqtc.frontend.sema.true_code(s, s.values.types[inner])
+    var cd : uint16 = kqtc.frontend.sema.true_code(s, target)
+    var from_class : bool = cs == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or cs == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND
+    var to_class : bool = cd == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or cd == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND
+    if (cs == kqtc.frontend.syntax.SYN_STREAM or cd == kqtc.frontend.syntax.SYN_STREAM) and not kqtc.frontend.sema.same_type(s, s.values.types[inner], target) {
+        s.error(n, kqtc.frontend.sema.INVALID_CAST, "Invalid type cast: a stream is made by calling an actor method and read by `for await`, never converted")
+        return -1
+    }
+    if (cs == kqtc.frontend.syntax.SYN_FUTURE or cd == kqtc.frontend.syntax.SYN_FUTURE) and not kqtc.frontend.sema.same_type(s, s.values.types[inner], target) {
+        // a future is opaque: it is made by `async` only and read by `await` only
+        s.error(n, kqtc.frontend.sema.INVALID_CAST, "Invalid type cast: a future is made by `async` and read by `await`, never converted")
+        return -1
+    }
+    if from_class and cd == kqtc.frontend.syntax.SYN_STRING {
+        // `cast<string>(o)`: the text its class's `operator string` gives
+        var shown_by : int32 = kqtc.frontend.sema.string_operator(s, kqtc.frontend.sema.class_of(s, s.values.types[inner]))
+        if shown_by < 0 {
+            var param_why : string = kqtc.frontend.sema.archetype_text_refused(s, n, s.values.types[inner])
+            if param_why.len() > 0 {
+                s.error(n, kqtc.frontend.sema.INVALID_CAST, "Invalid type cast: " + param_why)
+                return -1
+            }
+            s.error(n, kqtc.frontend.sema.INVALID_CAST, "Invalid type cast: the class declares no `operator string () -> string` (root.Printable)")
+            return -1
+        }
+        s.text_operators[n] = shown_by
+        s.text_classes[n] = kqtc.frontend.sema.class_of(s, s.values.types[inner])
+        return kqtc.frontend.sema.runtime_operand(s, target)
+    }
+    if from_class and to_class {
+        // An instance seen as one of a class its own extends; a frozen one stays frozen.
+        var cast_to : int32 = target
+        if kqtc.frontend.sema.is_frozen(s, s.values.types[inner]) or s.frozen_made.contains(inner) {
+            cast_to = kqtc.frontend.sema.frozen_of(s, target)
+        }
+        var source : int32 = kqtc.frontend.sema.class_of(s, s.values.types[inner])
+        var wanted : int32 = kqtc.frontend.sema.class_of(s, target)
+        if source < 0 or wanted < 0 {
+            s.met_pending = true
+            return -1
+        }
+        if kqtc.frontend.sema.self_as_actor(s, s.tree.child(n, kqtc.frontend.ast.Role.VALUE), wanted, n) {
+            return -1
+        }
+        if not kqtc.frontend.sema.derives(s, source, wanted) {
+            if kqtc.frontend.sema.derives(s, wanted, source) and kqtc.frontend.sema.is_actor(s, source) == kqtc.frontend.sema.is_actor(s, wanted) {
+                // A reference held as one of the classes or interfaces its class extends,
+                // cast back to the class it may be: checked when the program runs, a
+                // TypeCastException otherwise (spec 11.9 for an actor, 8 for an object).
+                s.checked_casts[n] = true
+                return kqtc.frontend.sema.runtime_operand(s, cast_to)
+            }
+            if kqtc.frontend.sema.is_actor(s, source) and kqtc.frontend.sema.is_actor(s, wanted) and kqtc.frontend.sema.is_interface(s, wanted) {
+                // An actor reference seen as an actor interface its class may implement: checked
+                // when the program runs, as `lang.actor.find<I>` checks it (spec 11.9 rule 1).
+                s.checked_casts[n] = true
+                return kqtc.frontend.sema.runtime_operand(s, cast_to)
+            }
+            s.error(n, kqtc.frontend.sema.INVALID_CAST, "Invalid type cast")
+            return -1
+        }
+        return kqtc.frontend.sema.runtime_operand(s, cast_to)
+    }
+    if (cs == kqtc.frontend.syntax.SYN_ENUM and kqtc.frontend.sema.is_int(cd)) or (kqtc.frontend.sema.is_int(cs) and cd == kqtc.frontend.syntax.SYN_ENUM) {
+        // An enum is an integer underneath, both ways. The value of a constant is not folded here yet.
+        if const_value {
+            s.met_pending = true
+            return -1
+        }
+        if cd == kqtc.frontend.syntax.SYN_ENUM and kqtc.frontend.sema.has_value(s, inner) and s.values.raws[inner] == kqtc.frontend.types.RAW_INT and not kqtc.frontend.sema.enum_has_value(s, kqtc.frontend.sema.true_type(s, target), s.values.ints[inner]) {
+            // An integer constant no member of the enum has.
+            s.error(n, kqtc.frontend.sema.INVALID_CAST, "{s.values.ints[inner]} is no value of the enum")
+            return -1
+        }
+        if cd == kqtc.frontend.syntax.SYN_ENUM {
+            // Checked when the program runs: a TypeCastException for a value no member has.
+            s.enum_casts[n] = true
+        }
+        if not kqtc.frontend.sema.has_value(s, inner) {
+            return kqtc.frontend.sema.runtime_operand(s, target)
+        }
+        var held : int32 = kqtc.frontend.sema.operand(s, kqtc.frontend.syntax.SYN_CAST, target)
+        var member : int32 = cast<int32>(s.values.ints[inner])
+        if cs == kqtc.frontend.syntax.SYN_ENUM and s.values.codes[inner] == kqtc.frontend.syntax.SYN_ENUM_OPERAND and s.tree.has_int(member, kqtc.frontend.ast.Attr.VALUE_INT) {
+            // A member converted to an integer: its number, which an operator
+            // folds (the value read through the cast).
+            s.values.raws[held] = kqtc.frontend.types.RAW_INT
+            s.values.ints[held] = kqtc.frontend.sema.enum_number_as(s.tree.int_value(member, kqtc.frontend.ast.Attr.VALUE_INT), cd)
+            return held
+        }
+        s.values.runtime[held] = true
+        return held
+    }
+    if cs == kqtc.frontend.syntax.SYN_VARIANT or cs == kqtc.frontend.syntax.SYN_ACTIVE_VARIANT {
+        // A variant as one of its types: checked when the program runs.
+        var vt : int32 = kqtc.frontend.sema.true_type(s, s.values.types[inner])
+        if cs == kqtc.frontend.syntax.SYN_ACTIVE_VARIANT {
+            s.met_pending = true
+            return -1
+        }
+        var k : int32 = 0
+        while k < s.types.counts[vt] {
+            if kqtc.frontend.sema.same_type(s, s.types.child(vt, k), target) {
+                // The generator checks the type it holds, a TypeCastException otherwise.
+                s.variant_casts[n] = true
+                return kqtc.frontend.sema.runtime_operand(s, target)
+            }
+            k = k + 1
+        }
+        s.error(n, kqtc.frontend.sema.INVALID_CAST, "Invalid type cast")
+        return -1
+    }
+    if cd == kqtc.frontend.syntax.SYN_VARIANT or ((cd == kqtc.frontend.syntax.SYN_ARRAY or cd == kqtc.frontend.syntax.SYN_MAP or cd == kqtc.frontend.syntax.SYN_TUPLE) and (cs == kqtc.frontend.syntax.SYN_LIST or cs == kqtc.frontend.syntax.SYN_KEY_VALUE or cs == kqtc.frontend.syntax.SYN_TUPLE_OPERAND or kqtc.frontend.sema.same_type(s, s.values.types[inner], target))) {
+        // A value cast to a variant it goes in, a literal to the container it is
+        // written for: the value itself, as an assignment takes it.
+        var muted_pending : bool = s.met_pending
+        s.muted = s.muted + 1
+        s.assign_override = -1
+        var fits : bool = kqtc.frontend.sema.assignable(s, inner, target)
+        s.assign_override = -1
+        s.muted = s.muted - 1
+        s.met_pending = muted_pending
+        if not fits {
+            s.error(n, kqtc.frontend.sema.INVALID_CAST, "Invalid type cast")
+            return -1
+        }
+        s.identity_casts[n] = true
+        if cd == kqtc.frontend.syntax.SYN_VARIANT {
+            return inner
+        }
+        return kqtc.frontend.sema.runtime_operand(s, target)
+    }
+    if cs == kqtc.frontend.syntax.SYN_STRING and (cd == kqtc.frontend.syntax.SYN_ENUM or cd == kqtc.frontend.syntax.SYN_BOOLEAN) and s.body_fn >= 0 and kqtc.frontend.sema.extension_origin(s, s.body_fn) == kqtc.names.extension_library() {
+        // a map's key read back from the text the map keeps it as (`keys()`): the generator
+        // writes the conversion -- `"true"` for a bool, the number read then made a member for
+        // an enum; the language has no such cast
+        s.key_text_casts[n] = true
+        return kqtc.frontend.sema.runtime_operand(s, target)
+    }
+    if (cs == kqtc.frontend.syntax.SYN_ENUM or cs == kqtc.frontend.syntax.SYN_STRUCT) and cd == kqtc.frontend.syntax.SYN_STRING and kqtc.frontend.sema.extension_string_operator(s, kqtc.frontend.sema.true_type(s, s.values.types[inner])) >= 0 {
+        // the text an extension's `operator string` gives it (spec 8.9 rule 6)
+        s.composite_texts[n] = s.values.types[inner]
+        return kqtc.frontend.sema.runtime_operand(s, target)
+    }
+    if cs == kqtc.frontend.syntax.SYN_ENUM and cd == kqtc.frontend.syntax.SYN_STRING {
+        // the name of its member, as `"{e}"` shows it (spec 5.9)
+        s.enum_text_casts[n] = kqtc.frontend.sema.true_type(s, s.values.types[inner])
+        return kqtc.frontend.sema.runtime_operand(s, target)
+    }
+    if cs == kqtc.frontend.syntax.SYN_STRING and cd == kqtc.frontend.syntax.SYN_ENUM {
+        // a text is no member: an enum is made from an integer
+        s.error(n, kqtc.frontend.sema.INVALID_CAST, "Invalid type cast: an enum is made from an integer (`cast<E>(n)`), not from a string")
+        return -1
+    }
+    if cd == kqtc.frontend.syntax.SYN_STRING and (cs == kqtc.frontend.syntax.SYN_STRUCT or cs == kqtc.frontend.syntax.SYN_TUPLE or cs == kqtc.frontend.syntax.SYN_ARRAY or cs == kqtc.frontend.syntax.SYN_MAP) {
+        // `cast<string>(v)` of a struct, a tuple, an array: its text, as `"{v}"` writes it (spec 5.11)
+        var seen_types : array<int32> = []
+        var why : string = kqtc.frontend.sema.archetype_text_refused(s, n, s.values.types[inner])
+        if why.len() == 0 {
+            why = kqtc.frontend.sema.shown_why(s, s.values.types[inner], seen_types)
+        }
+        if why.len() > 0 {
+            s.error(n, kqtc.frontend.sema.INVALID_CAST, "Invalid type cast: a value without a text, " + why)
+            return -1
+        }
+        s.composite_texts[n] = s.values.types[inner]
+        return kqtc.frontend.sema.runtime_operand(s, target)
+    }
+    var enum_and_float : bool =(cs == kqtc.frontend.syntax.SYN_ENUM and kqtc.frontend.sema.is_float(cd)) or (kqtc.frontend.sema.is_float(cs) and cd == kqtc.frontend.syntax.SYN_ENUM)
+    var number_and_pointer : bool = (cs == kqtc.frontend.syntax.SYN_POINTER and kqtc.frontend.sema.is_primitive(cd)) or (kqtc.frontend.sema.is_primitive(cs) and cd == kqtc.frontend.syntax.SYN_POINTER)
+    if enum_and_float or number_and_pointer or (kqtc.frontend.sema._composite_code(cs) != kqtc.frontend.sema._composite_code(cd) and cs != kqtc.frontend.syntax.SYN_POINTER and cd != kqtc.frontend.syntax.SYN_POINTER) {
+        // A composite and a number, a string or an enum, an enum and a float: no conversion.
+        s.error(n, kqtc.frontend.sema.INVALID_CAST, "Invalid type cast")
+        return -1
+    }
+    if (cs == kqtc.frontend.syntax.SYN_STRUCT or cs == kqtc.frontend.syntax.SYN_TUPLE) and kqtc.frontend.sema.same_type(s, kqtc.frontend.sema.true_type(s, s.values.types[inner]), kqtc.frontend.sema.true_type(s, target)) {
+        // a struct or a tuple cast to its own type (a variant narrowed to it by `is`, then read with `cast`): itself
+        s.identity_casts[n] = true
+        return kqtc.frontend.sema.runtime_operand(s, target)
+    }
+    if not (kqtc.frontend.sema.is_primitive(cs) and kqtc.frontend.sema.is_primitive(cd)) {
+        // Pointers, containers.
+        s.met_pending = true
+        return -1
+    }
+    if not kqtc.frontend.sema._castable(cs, cd) {
+        s.error(n, kqtc.frontend.sema.INVALID_CAST, "Invalid type cast")
+        return -1
+    }
+    if not kqtc.frontend.sema.has_value(s, inner) {
+        return kqtc.frontend.sema.runtime_operand(s, target)
+    }
+    var v : int32 = kqtc.frontend.sema.operand(s, kqtc.frontend.syntax.SYN_CAST, target)
+    s.values.runtime[v] = s.values.runtime[inner]
+    if kqtc.frontend.sema.is_int(cd) {
+        var read_as : uint16 = cs
+        if kqtc.frontend.sema.is_int(cs) and kqtc.frontend.sema.width(cs) < 32 and kqtc.frontend.sema._written_number(s, s.tree.child(n, kqtc.frontend.ast.Role.VALUE)) {
+            // A number written in the cast is read as without a context: `cast<uint8>(-5)` is what the same `const` gives.
+            read_as = kqtc.frontend.syntax.SYN_INT32
+        }
+        if not kqtc.frontend.sema._to_int(s, n, inner, read_as, cd, v) {
+            return -1
+        }
+    } else if kqtc.frontend.sema.is_float(cd) {
+        if not kqtc.frontend.sema._to_float(s, n, inner, cs, v) {
+            return -1
+        }
+    } else if cd == kqtc.frontend.syntax.SYN_STRING {
+        s.values.raws[v] = kqtc.frontend.types.RAW_TEXT
+        s.values.texts[v] = kqtc.frontend.sema._to_text(s, inner)
+    } else if cd == kqtc.frontend.syntax.SYN_CHAR {
+        if not kqtc.frontend.sema._to_char(s, n, inner, cs, v) {
+            return -1
+        }
+    } else {
+        // bool -> bool
+        s.values.raws[v] = s.values.raws[inner]
+        s.values.ints[v] = s.values.ints[inner]
+    }
+    return v
+}
+
+/#
+The number `value` of a member of an enum, an `int32`, cast to the integer type
+`cd`, as a cast of a variable gives it (spec 3.14): the bits for a `uint32`,
+else brought into the range of the type.
+#/
+export fn enum_number_as(value : int64, cd : uint16) -> int64 {
+    if cd == kqtc.frontend.syntax.SYN_UINT32 {
+        return value & 0xFFFF_FFFF
+    }
+    if value < 0 and kqtc.frontend.sema.is_unsigned_int(cd) {
+        return 0
+    }
+    if value < 0 {
+        return value.max(-cast<int64>(kqtc.frontend.sema._min_magnitude(cd).min(2_147_483_648)))
+    }
+    return value.min(cast<int64>(kqtc.frontend.sema._max_magnitude(cd).min(4_294_967_295)))
+}
+
+/# Give `v` the integer `-magnitude` or `magnitude`. #/
+fn _set_int(var s : Sema, v : int32, negative : bool, magnitude : uint64) {
+    if negative and magnitude != 0 {
+        s.values.raws[v] = kqtc.frontend.types.RAW_INT
+        s.values.ints[v] = cast<int64>(~magnitude + 1)
+        return
+    }
+    s.values.raws[v] = kqtc.frontend.types.RAW_INT
+    if magnitude > 9_223_372_036_854_775_807 {
+        s.values.raws[v] = kqtc.frontend.types.RAW_BIG
+    }
+    s.values.ints[v] = cast<int64>(magnitude)
+}
+
+/# The bounds of the integer type `c`, as magnitudes: of its minimum (0 for an unsigned type), of its maximum. #/
+fn _min_magnitude(c : uint16) -> uint64 {
+    match (cast<int32>(c)) {
+        40: return 128
+        41: return 32_768
+        42: return 2_147_483_648
+        43: return 9_223_372_036_854_775_808
+        _: return 0
+    }
+}
+
+fn _max_magnitude(c : uint16) -> uint64 {
+    match (cast<int32>(c)) {
+        40: return 127
+        41: return 32_767
+        42: return 2_147_483_647
+        43: return 9_223_372_036_854_775_807
+        44: return 255
+        45: return 65_535
+        46: return 4_294_967_295
+        _: return 18_446_744_073_709_551_615
+    }
+}
+
+/# Give `v` the integer `-magnitude` or `magnitude` brought into the range of the type `c`. #/
+fn _set_saturated(var s : Sema, v : int32, c : uint16, negative : bool, magnitude : uint64) {
+    var bound : uint64 = kqtc.frontend.sema._max_magnitude(c)
+    if negative {
+        bound = kqtc.frontend.sema._min_magnitude(c)
+    }
+    if magnitude > bound {
+        kqtc.frontend.sema._set_int(s, v, negative, bound)
+    } else {
+        kqtc.frontend.sema._set_int(s, v, negative, magnitude)
+    }
+}
+
+/# The integer `source` holds: spaces around, a sign, ASCII digits, within 64 bits. False when it is not one. #/
+fn _parse_int(source : string, var negative : array<bool>, var magnitude : array<uint64>) -> bool {
+    var t : string = source.trim()
+    var i : int32 = 0
+    var neg : bool = false
+    if t.len() > 0 and (t.char_at(0) == '-' or t.char_at(0) == '+') {
+        neg = t.char_at(0) == '-'
+        i = 1
+    }
+    if i >= t.len() {
+        return false
+    }
+    var m : uint64 = 0
+    while i < t.len() {
+        var d : int32 = cast<int32>(cast<uint8>(t.char_at(i))) - 48
+        if d < 0 or d > 9 {
+            return false
+        }
+        // Above 64 bits: no type holds it.
+        if m > 1_844_674_407_370_955_161 or (m == 1_844_674_407_370_955_161 and d > 5) {
+            return false
+        }
+        m = m * 10 + cast<uint64>(d)
+        i = i + 1
+    }
+    negative.append(neg)
+    magnitude.append(m)
+    return true
+}
+
+/# The conversion of `inner` (of type `cs`) to the integer type `cd`, into `v`. False once an error is reported. #/
+fn _to_int(var s : Sema, at : int32, inner : int32, cs : uint16, cd : uint16, v : int32) -> bool {
+    if cs == kqtc.frontend.syntax.SYN_CHAR {
+        kqtc.frontend.sema._set_int(s, v, false, cast<uint64>(kqtc.frontend.sema._first_code_point(s.values.texts[inner])))
+        return true
+    }
+    if cs == kqtc.frontend.syntax.SYN_STRING {
+        var negative : array<bool> = []
+        var magnitude : array<uint64> = []
+        if not kqtc.frontend.sema._parse_int(s.values.texts[inner], negative, magnitude) {
+            s.error(at, kqtc.frontend.sema.INVALID_CAST, "Cannot cast '" + s.values.texts[inner] + "' to an integer type")
+            return false
+        }
+        // A number the type cannot hold: what the program would raise (spec 3.14).
+        var limit : uint64 = kqtc.frontend.sema._max_magnitude(cd)
+        if negative[0] {
+            limit = kqtc.frontend.sema._min_magnitude(cd)
+        }
+        if magnitude[0] > limit {
+            s.error(at, kqtc.frontend.sema.INVALID_CAST, "Cannot cast '" + s.values.texts[inner] + "' to " + kqtc.frontend.types.primitive_name(cd))
+            return false
+        }
+        kqtc.frontend.sema._set_saturated(s, v, cd, negative[0], magnitude[0])
+        return true
+    }
+    if s.values.raws[inner] == kqtc.frontend.types.RAW_FLOAT {
+        // Truncated toward zero, then brought into the range.
+        var f : float64 = s.values.floats[inner]
+        var neg : bool = f < 0.0
+        var a : float64 = f.abs().floor()
+        var m : uint64 = 18_446_744_073_709_551_615
+        if a < 18446744073709551615.0 {
+            m = cast<uint64>(a)
+        }
+        kqtc.frontend.sema._set_saturated(s, v, cd, neg, m)
+        return true
+    }
+    var same_width : bool = kqtc.frontend.sema.is_int(cs) and kqtc.frontend.sema.width(cs) == kqtc.frontend.sema.width(cd)
+    if same_width and kqtc.frontend.sema.is_signed_int(cs) != kqtc.frontend.sema.is_signed_int(cd) {
+        // The same bits, read with the destination's signedness.
+        var w : int32 = kqtc.frontend.sema.width(cs)
+        var bits : uint64 = cast<uint64>(s.values.ints[inner])
+        if w < 64 {
+            bits &= ((1 << cast<uint64>(w)) - 1)
+        }
+        var sign_bit : uint64 = 1 << cast<uint64>(w - 1)
+        if kqtc.frontend.sema.is_signed_int(cd) and (bits & sign_bit) != 0 {
+            // bits - 2^w: its magnitude is 2^w - bits.
+            var magnitude : uint64 = ~bits + 1
+            if w < 64 {
+                magnitude = (1 << cast<uint64>(w)) - bits
+            }
+            kqtc.frontend.sema._set_int(s, v, true, magnitude)
+        } else {
+            kqtc.frontend.sema._set_int(s, v, false, bits)
+        }
+        return true
+    }
+    kqtc.frontend.sema._set_saturated(s, v, cd, kqtc.frontend.sema.int_negative(s, inner), kqtc.frontend.sema.int_magnitude(s, inner))
+    return true
+}
+
+/# The conversion of `inner` (of type `cs`) to a float, into `v`. False once an error is reported. #/
+fn _to_float(var s : Sema, at : int32, inner : int32, cs : uint16, v : int32) -> bool {
+    s.values.raws[v] = kqtc.frontend.types.RAW_FLOAT
+    if cs == kqtc.frontend.syntax.SYN_STRING {
+        var number : string = s.values.texts[inner].trim()
+        if not kqtc.frontend.sema._is_float_text(number) {
+            s.error(at, kqtc.frontend.sema.INVALID_CAST, "Cannot cast '" + s.values.texts[inner] + "' to a float type")
+            return false
+        }
+        s.values.floats[v] = kqtc.frontend.sema.as_type(s, s.values.types[v], number.parse_float64())
+        return true
+    }
+    s.values.floats[v] = kqtc.frontend.sema.as_type(s, s.values.types[v], kqtc.frontend.sema._as_float(s, inner))
+    return true
+}
+
+/# Whether `number` reads as a decimal number: a sign, digits, a point, an exponent. #/
+fn _is_float_text(number : string) -> bool {
+    var digits : int32 = 0
+    var points : int32 = 0
+    var i : int32 = 0
+    while i < number.len() {
+        var c : char = number.char_at(i)
+        if c >= '0' and c <= '9' {
+            digits = digits + 1
+        } else if c == '.' {
+            points = points + 1
+        } else if c == '-' or c == '+' {
+            if i != 0 and number.char_at(i - 1) != 'e' and number.char_at(i - 1) != 'E' {
+                return false
+            }
+        } else if c == 'e' or c == 'E' {
+            if digits == 0 or i + 1 >= number.len() {
+                return false
+            }
+        } else {
+            return false
+        }
+        i = i + 1
+    }
+    return digits > 0 and points <= 1
+}
+
+/# The text of the value of `inner`: a string as is, a float as its shortest text, `true` or `false`, an integer in decimal. #/
+fn _to_text(s : Sema, inner : int32) -> string {
+    var raw : uint8 = s.values.raws[inner]
+    if raw == kqtc.frontend.types.RAW_TEXT {
+        return s.values.texts[inner]
+    }
+    if raw == kqtc.frontend.types.RAW_FLOAT {
+        if kqtc.frontend.sema.true_code(s, s.values.types[inner]) == kqtc.frontend.syntax.SYN_FLOAT32 {
+            // The shortest text that reads back as that float32, as the VM writes it.
+            return "{cast<float32>(s.values.floats[inner])}"
+        }
+        return "{s.values.floats[inner]}"
+    }
+    if raw == kqtc.frontend.types.RAW_BOOL {
+        if s.values.ints[inner] != 0 {
+            return "true"
+        }
+        return "false"
+    }
+    if raw == kqtc.frontend.types.RAW_BIG {
+        return "{cast<uint64>(s.values.ints[inner])}"
+    }
+    return "{s.values.ints[inner]}"
+}
+
+/# The conversion of `inner` (of type `cs`) to a char, into `v`. False once an error is reported. #/
+fn _to_char(var s : Sema, at : int32, inner : int32, cs : uint16, v : int32) -> bool {
+    s.values.raws[v] = kqtc.frontend.types.RAW_TEXT
+    if cs == kqtc.frontend.syntax.SYN_CHAR {
+        s.values.texts[v] = s.values.texts[inner]
+        return true
+    }
+    if cs == kqtc.frontend.syntax.SYN_STRING {
+        var source : string = s.values.texts[inner]
+        if source.len() == 0 {
+            s.error(at, kqtc.frontend.sema.INVALID_CAST, "Cannot cast an empty string to a char type")
+            return false
+        }
+        s.values.texts[v] = kqtc.frontend.sema._first_char(source)
+        return true
+    }
+    // An integer: a code point (spec 3.14).
+    var code : uint64 = kqtc.frontend.sema.int_magnitude(s, inner)
+    if kqtc.frontend.sema.int_negative(s, inner) or code > 0x10FFFF or (code >= 0xD800 and code <= 0xDFFF) {
+        s.error(at, kqtc.frontend.sema.INVALID_CAST, "Integer value out of range for char")
+        return false
+    }
+    s.values.texts[v] = cast<string>(cast<char>(cast<uint32>(code)))
+    return true
+}
+
+/# The number of bytes of the UTF-8 character that starts with the byte `lead`. #/
+fn _utf8_length(lead : uint8) -> int32 {
+    if lead < 128 {
+        return 1
+    }
+    if lead < 224 {
+        return 2
+    }
+    if lead < 240 {
+        return 3
+    }
+    return 4
+}
+
+/# The first character of `source`, not empty. #/
+fn _first_char(source : string) -> string {
+    var bytes : array<uint8> = source.encode_utf8()
+    var n : int32 = kqtc.frontend.sema._utf8_length(bytes[0])
+    if n > bytes.len() {
+        n = bytes.len()
+    }
+    return bytes.slice(0, n).from_utf8()
+}
+
+/# The code point of the first character of `source`, 0 for an empty text. #/
+fn _first_code_point(source : string) -> uint32 {
+    var bytes : array<uint8> = source.encode_utf8()
+    if bytes.len() == 0 {
+        return 0
+    }
+    var lead : uint32 = cast<uint32>(bytes[0])
+    var n : int32 = kqtc.frontend.sema._utf8_length(bytes[0])
+    if n == 1 or n > bytes.len() {
+        return lead
+    }
+    var code : uint32 = lead & 31
+    if n == 3 {
+        code = lead & 15
+    } else if n == 4 {
+        code = lead & 7
+    }
+    var i : int32 = 1
+    while i < n {
+        code = (code << 6) | (cast<uint32>(bytes[i]) & 63)
+        i = i + 1
+    }
+    return code
+}
+
+/# Diagnostic code of an invalid cast. #/
+export const INVALID_CAST : string = "KQC-E230"

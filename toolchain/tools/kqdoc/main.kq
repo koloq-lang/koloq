@@ -1,0 +1,279 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-doc — Main Driver and Entry Point
+// ===========================================================================
+//
+// `koloq-doc build <path>`: the documentation site of the `.kq` files of a
+// directory (or of one file), in Markdown or HTML (guide appendix F,
+// doc/lang/guide/appendix-f-koloq-doc.md). Each sub-directory holding
+// `.kq` files is a sub-module, listed in the index and documented by a site
+// of its own, built separately.
+//
+// `koloq-doc guides --out DIR`: the guides and portals of the documentation
+// (kqtc.doc.guides), as the documentation site publishes them.
+//
+// `koloq-doc markdown --out FILE`: the Markdown sources of the user guide and the
+// language specification in one zip (koloq-doc-md.zip), which koloq-mcp reads
+// (koloq-mcp specification 2.21).
+
+program kqdoc
+
+import io
+import os
+import fs
+import kqtc.diag.diagnostic
+import kqtc.frontend.ast
+import kqtc.doc.ir
+import kqtc.doc.extract
+import kqtc.doc.inherit
+import kqtc.doc.render
+import kqtc.doc.guides
+import compress
+
+// The directories below a package that are never sub-modules.
+fn is_skipped_dir(name : string) -> bool {
+    return name.starts_with(".") or name.starts_with("_") or name == "doc" or name == "assets"
+        or name == "tests" or name == "target" or name == "build"
+}
+
+// The sub-modules of the package in `dir`, in order.
+fn submodules(dir : string, package : string) -> array<kqtc.doc.ir.DocSymbol> {
+    var result : array<kqtc.doc.ir.DocSymbol> = []
+    var names : array<string> = kqtc.doc.extract.sorted_entries(dir)
+    var i : int32 = 0
+    while i < names.len() {
+        var sub : string = kqtc.doc.extract.py_join(dir, names[i])
+        if fs.is_dir(sub) and not is_skipped_dir(names[i]) {
+            var found : array<kqtc.doc.ir.DocSymbol> = kqtc.doc.extract.extract_submodule(sub, package)
+            if found.len() > 0 {
+                result.append(found[0])
+            }
+        }
+        i = i + 1
+    }
+    return result
+}
+
+// `koloq-doc build`: the exit status.
+fn build(a : Args) -> int32 {
+    if not fs.exists(a.path) {
+        io.eprintln("koloq-doc: error: path not found: " + kqtc.doc.extract.py_path(a.path))
+        return 1
+    }
+    var files : array<string> = []
+    var subs : array<kqtc.doc.ir.DocSymbol> = []
+    if fs.is_dir(a.path) {
+        files = kqtc.doc.extract.nx_files(a.path)
+        subs = submodules(a.path, a.package)
+    } else {
+        files.append(kqtc.doc.extract.py_path(a.path))
+    }
+    if files.len() == 0 and subs.len() == 0 {
+        io.eprintln("koloq-doc: no .kq files found in " + kqtc.doc.extract.py_path(a.path))
+        return 1
+    }
+
+    var combined : kqtc.doc.ir.DocFile = kqtc.doc.ir.DocFile(a.package, a.version)
+    var sources : array<kqtc.doc.extract.ParsedSource> = []
+    for var file in files {
+        sources.append(kqtc.doc.extract.parse_source(file))
+    }
+    // A `partial class` in several files of the module: exported when one of its pieces says so (`actor` is
+    // written on every piece).
+    var exported : map<string, bool> = {}
+    for var source in sources {
+        for var name in source.partials {
+            var c : int32 = kqtc.doc.extract.top_class(source.tree, source.root, name)
+            if c >= 0 and source.tree.flag(c, kqtc.frontend.ast.Attr.EXPORT) {
+                exported[name] = true
+            }
+        }
+    }
+    // The symbol of each such class, by id: one for all its pieces.
+    var pieces : map<string, int32> = {}
+    // a file that does not parse is reported, the others documented, and the status is 1
+    var failed : bool = false
+    var i : int32 = 0
+    while i < files.len() {
+        var parsed : kqtc.doc.extract.ParsedSource = sources[i]
+        for var name in parsed.partials {
+            var c : int32 = kqtc.doc.extract.top_class(parsed.tree, parsed.root, name)
+            if c >= 0 {
+                parsed.tree.set_flag(c, kqtc.frontend.ast.Attr.EXPORT, exported.contains(name))
+            }
+        }
+        if parsed.bag.items.len() > 0 {
+            failed = true
+            var d : int32 = 0
+            while d < parsed.bag.items.len() {
+                var item : kqtc.diag.diagnostic.Diagnostic = parsed.bag.items[d]
+                io.eprintln("koloq-doc: parse error in " + files[i] + ": " + item.span.line.to_string() + ":"
+                    + item.span.column.to_string() + ": " + item.code + " " + item.message)
+                d = d + 1
+            }
+        } else {
+            var x : kqtc.doc.extract.Extraction = kqtc.doc.extract.extract(parsed.tree, parsed.root, files[i],
+                a.package, a.version, a.include_private)
+            kqtc.doc.inherit.apply(x)
+            var s : int32 = 0
+            while s < x.file.symbols.len() {
+                var sym : kqtc.doc.ir.DocSymbol = x.file.symbols[s]
+                if not sym.has_parent and (sym.kind == "class" or sym.kind == "actor") and parsed.partials.contains(sym.name) {
+                    if pieces.contains(sym.id) {
+                        merge_piece(combined.symbols[pieces[sym.id]], sym)
+                        s = s + 1
+                        continue
+                    }
+                    pieces[sym.id] = combined.symbols.len()
+                }
+                combined.symbols.append(sym)
+                s = s + 1
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < subs.len() {
+        combined.symbols.append(subs[i])
+        i = i + 1
+    }
+    if combined.symbols.len() == 0 {
+        io.eprintln("koloq-doc: no documented symbols found.")
+        return failed ? 1 : 0
+    }
+
+    var written : array<string> = []
+    if a.format == "html" {
+        var options : kqtc.doc.render.HtmlOptions = kqtc.doc.render.HtmlOptions()
+        options.package = a.package
+        options.doc_dir = a.doc_dir
+        options.ancestor_names = a.ancestor_names
+        options.ancestor_urls = a.ancestor_urls
+        options.link_packages = a.link_packages
+        options.link_urls = a.link_urls
+        options.css = a.css
+        options.assets = a.assets
+        written = kqtc.doc.render.build_html(combined, a.out, options)
+    } else {
+        written = kqtc.doc.render.build_markdown(combined, a.out, a.package)
+    }
+    io.println("koloq-doc: wrote " + written.len().to_string() + " file(s) to " + fs.real_path(a.out))
+    return failed ? 1 : 0
+}
+
+/#
+A piece of a `partial class` merged into the symbol of its class (`into`): its members added; the
+signature written with `extends`, and the documentation, of the piece that has them.
+#/
+fn merge_piece(var into : kqtc.doc.ir.DocSymbol, piece : kqtc.doc.ir.DocSymbol) {
+    into.children.extend(piece.children)
+    if piece.signature.len() > into.signature.len() {
+        into.signature = piece.signature
+    }
+    if into.summary == "" and into.description_md == "" and (piece.summary != "" or piece.description_md != "") {
+        into.summary = piece.summary
+        into.description_md = piece.description_md
+        into.typeparams = piece.typeparams
+        into.fields = piece.fields
+        into.examples = piece.examples
+        into.see = piece.see
+        into.since = piece.since
+        into.is_deprecated = piece.is_deprecated
+        into.deprecated_message = piece.deprecated_message
+        into.has_deprecated_message = piece.has_deprecated_message
+        into.source = piece.source
+    }
+}
+
+// `koloq-doc guides`: the exit status.
+fn guides(a : Args) -> int32 {
+    var options : kqtc.doc.guides.GuidesOptions = kqtc.doc.guides.GuidesOptions(a.root, a.out)
+    options.plain = a.no_highlight
+    options.source_url = a.source_url
+    try {
+        var pages : int32 = kqtc.doc.guides.build_guides(options)
+        io.println("koloq-doc: wrote " + pages.to_string() + " page(s) of guides to " + fs.real_path(a.out))
+    } catch (e : kqtc.doc.guides.GuideException) {
+        io.eprintln("koloq-doc: error: " + e.message)
+        return 1
+    }
+    return 0
+}
+
+// The parts of the Markdown archive: the directory of the repository, the path in the zip.
+fn markdown_parts() -> array<string> {
+    return ["doc/lang/guide", "doc/lang/spec"]
+}
+
+/#
+`koloq-doc markdown`: write the `.md` files of each part (markdown_parts), directly in its
+directory, sorted by name, into the zip `a.out` as `lang/<part>/<file>`; the exit status.
+A part missing is an error (status 1), and nothing is written.
+#/
+fn markdown(a : Args) -> int32 {
+    var names : array<string> = []
+    var paths : array<string> = []
+    for var part in markdown_parts() {
+        var dir : string = kqtc.doc.extract.py_join(a.root, part)
+        if not fs.is_dir(dir) {
+            io.eprintln("koloq-doc: error: " + dir + " is not a directory (--root is the Koloq repository)")
+            return 1
+        }
+        for var f in kqtc.doc.extract.sorted_entries(dir) {
+            var path : string = kqtc.doc.extract.py_join(dir, f)
+            if f.ends_with(".md") and fs.is_file(path) {
+                names.append(part.substring(4, part.len()) + "/" + f)
+                paths.append(path)
+            }
+        }
+    }
+    try {
+        // One fixed time for every entry, so that the archive is the same bytes at every
+        // build: SOURCE_DATE_EPOCH (seconds) when it is set, else the first time a zip
+        // date can hold, 1980-01-01 00:00 UTC.
+        var stamp : int64 = 315532800
+        var epoch : string = os.get_env_or("SOURCE_DATE_EPOCH", "")
+        if epoch.len() > 0 {
+            try {
+                stamp = cast<int64>(epoch)
+            } catch (e : Exception) {
+                stamp = 315532800
+            }
+        }
+        using (zw = compress.ZipWriter.create(a.out)) {
+            for var i in 0..names.len() {
+                zw.add_file(names[i], paths[i], modified=stamp)
+            }
+        }
+    } catch (e : Exception) {
+        io.eprintln("koloq-doc: error: " + a.out + ": " + e.message)
+        return 1
+    }
+    io.println("koloq-doc: wrote " + names.len().to_string() + " file(s) to " + fs.real_path(a.out))
+    return 0
+}
+
+// Run `koloq-doc`: the help, a build or the guides, and exit with its status.
+fn main() {
+    var a : Args = parse_args(os.args())
+    if a.top_help {
+        io.print(top_help())
+        os.exit(0)
+    }
+    if a.help {
+        io.print(help())
+        os.exit(0)
+    }
+    if a.command == "guides" {
+        os.exit(guides(a))
+    }
+    if a.command == "markdown" {
+        os.exit(markdown(a))
+    }
+    if a.command != "build" {
+        io.print(top_help())
+        os.exit(1)
+    }
+    os.exit(build(a))
+}

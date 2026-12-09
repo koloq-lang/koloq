@@ -1,0 +1,431 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The SQLite driver of `db`: `libsqlite3` through `lang.ffi` (the module header says how).
+#/
+module db
+
+import root
+import stdext
+import lang.ffi
+
+// SQLite result/status codes this driver checks by value (subset - see
+// https://www.sqlite.org/rescode.html). Named here purely for readability
+// at each call site below; not exposed to Koloq callers.
+const _SQLITE_ROW : int64 = 100
+const _SQLITE_DONE : int64 = 101
+const _SQLITE_NULL : int64 = 5
+
+// SQLITE_TRANSIENT ((sqlite3_destructor_type)-1): tells sqlite3_bind_text to
+// copy the string immediately rather than retain the marshaled
+// buffer, which is only guaranteed to live for the duration of the call
+// itself. All 64 bits set is `-1` reinterpreted as the address a function
+// pointer would occupy - a plain NativePtr, not a real callback.
+const _SQLITE_TRANSIENT_ADDR : uint64 = 0xFFFF_FFFF_FFFF_FFFF
+
+
+// ---------------------------------------------------------------------------
+// Shared SQL-level free functions (private) - see the module header for why
+// these take `h : struct SqlHandles`: the driver's objects share them.
+// ---------------------------------------------------------------------------
+
+fn _raise(h : struct SqlHandles, code : int32) {
+    var msg_val : lang.ffi.CValue = h.sym_errmsg.call([lang.ffi.cptr(h.db)])
+    throw _sqlite_error("db: " + msg_val.as_string(), code)
+}
+
+// SQLite's error `code` (extended): SQLITE_BUSY (5) and SQLITE_LOCKED (6), and their extended
+// codes, may succeed if run again.
+fn _sqlite_error(message : string, code : int32) -> DbException {
+    val primary : int32 = code & 255
+    return _db_error(message, "{code}", cast<uint32>(code), primary == 5 or primary == 6)
+}
+
+// Throws DbException (with SQLite's own result code and errmsg) if
+// rc_val's int value isn't SQLITE_OK (0).
+fn _check_ok(h : struct SqlHandles, rc_val : lang.ffi.CValue) {
+    var rc : int64 = rc_val.as_int()
+    if rc != 0 {
+        _raise(h, cast<int32>(rc))
+    }
+}
+
+// Runs one sqlite3_step, returning SQLITE_ROW/SQLITE_DONE - anything else
+// throws.
+fn _step_once(h : struct SqlHandles, stmt : lang.ffi.CValue) -> int64 {
+    var rc_val : lang.ffi.CValue = h.sym_step.call([stmt])
+    var rc : int64 = rc_val.as_int()
+    if rc != _SQLITE_ROW and rc != _SQLITE_DONE {
+        _raise(h, cast<int32>(rc))
+    }
+    return rc
+}
+
+// Prepares `sql`, returning the live sqlite3_stmt* handle.
+fn _prepare(h : struct SqlHandles, sql : string) -> lang.ffi.NativePtr {
+    var out_stmt : lang.ffi.CValue = lang.ffi.out_param(lang.ffi.CType.PTR)
+    var rc_val : lang.ffi.CValue = h.sym_prepare.call([
+        lang.ffi.cptr(h.db),
+        lang.ffi.cstring(sql),
+        lang.ffi.cint(-1, lang.ffi.CType.I32),
+        out_stmt,
+        lang.ffi.cptr(lang.ffi.null_ptr())
+    ])
+    _check_ok(h, rc_val)
+    return out_stmt.as_ptr()
+}
+
+fn _bind_one(h : struct SqlHandles, stmt : lang.ffi.CValue, idx : int32, v : Value) {
+    if v.kind_id == 0 {
+        _check_ok(h, h.sym_bind_int64.call([stmt, lang.ffi.cint(idx, lang.ffi.CType.I32), lang.ffi.cint(v.int_v, lang.ffi.CType.I64)]))
+    } else if v.kind_id == 1 {
+        _check_ok(h, h.sym_bind_double.call([stmt, lang.ffi.cint(idx, lang.ffi.CType.I32), lang.ffi.cfloat(v.float_v, lang.ffi.CType.F64)]))
+    } else if v.kind_id == 2 {
+        var transient : lang.ffi.NativePtr = lang.ffi.NativePtr(_SQLITE_TRANSIENT_ADDR)
+        _check_ok(h, h.sym_bind_text.call([stmt, lang.ffi.cint(idx, lang.ffi.CType.I32), lang.ffi.cstring(v.string_v), lang.ffi.cint(-1, lang.ffi.CType.I32), lang.ffi.cptr(transient)]))
+    } else if v.kind_id == 3 {
+        var iv : int64 = 0
+        if v.bool_v {
+            iv = 1
+        }
+        _check_ok(h, h.sym_bind_int64.call([stmt, lang.ffi.cint(idx, lang.ffi.CType.I32), lang.ffi.cint(iv, lang.ffi.CType.I64)]))
+    } else if v.kind_id == 5 {
+        var blob_transient : lang.ffi.NativePtr = lang.ffi.NativePtr(_SQLITE_TRANSIENT_ADDR)
+        _check_ok(h, h.sym_bind_blob.call([stmt, lang.ffi.cint(idx, lang.ffi.CType.I32), lang.ffi.carray(v.bytes_v), lang.ffi.cint(v.bytes_v.len(), lang.ffi.CType.I32), lang.ffi.cptr(blob_transient)]))
+    } else {
+        _check_ok(h, h.sym_bind_null.call([stmt, lang.ffi.cint(idx, lang.ffi.CType.I32)]))
+    }
+}
+
+fn _bind_all(h : struct SqlHandles, stmt : lang.ffi.CValue, params : array<Value>) {
+    var i : int32 = 0
+    var n : int32 = params.len()
+    while i < n {
+        _bind_one(h, stmt, i + 1, params[i])
+        i = i + 1
+    }
+}
+
+// sqlite3_reset/clear_bindings are safe no-ops on a fresh or already-reset
+// statement, so this is correct whether `stmt` has never run, ran to
+// completion, or was abandoned mid-iteration.
+fn _reset_and_bind(h : struct SqlHandles, stmt : lang.ffi.CValue, params : array<Value>) {
+    _check_ok(h, h.sym_reset.call([stmt]))
+    _check_ok(h, h.sym_clear_bindings.call([stmt]))
+    _bind_all(h, stmt, params)
+}
+
+// Column names of `stmt`, available immediately after prepare/reset -
+// independent of whether any row was ever fetched.
+fn _read_columns(h : struct SqlHandles, stmt : lang.ffi.CValue) -> array<string> {
+    var n_val : lang.ffi.CValue = h.sym_column_count.call([stmt])
+    var n : int64 = n_val.as_int()
+    var cols : array<string> = []
+    var i : int64 = 0
+    while i < n {
+        var name_val : lang.ffi.CValue = h.sym_column_name.call([stmt, lang.ffi.cint(i, lang.ffi.CType.I32)])
+        cols.append(name_val.as_string())
+        i = i + 1
+    }
+    return cols
+}
+
+fn _changes(h : struct SqlHandles) -> int64 {
+    var v : lang.ffi.CValue = h.sym_changes.call([lang.ffi.cptr(h.db)])
+    return v.as_int()
+}
+
+fn _last_insert_rowid(h : struct SqlHandles) -> int64 {
+    var v : lang.ffi.CValue = h.sym_last_insert_rowid.call([lang.ffi.cptr(h.db)])
+    return v.as_int()
+}
+
+// Runs `sql` (no params, no result) to completion - BEGIN/COMMIT/ROLLBACK.
+fn _exec_simple(h : struct SqlHandles, sql : string) {
+    var stmt : lang.ffi.CValue = lang.ffi.cptr(_prepare(h, sql))
+    try {
+        var code : int64 = _step_once(h, stmt)
+        while code == _SQLITE_ROW {
+            code = _step_once(h, stmt)
+        }
+    } finally {
+        _ = h.sym_finalize.call([stmt])
+    }
+}
+
+// A command run to completion: the driver's exec, in or out of a transaction.
+fn _do_exec(h : struct SqlHandles, sql : string, params : array<Value>) -> struct ExecResult {
+    var stmt : lang.ffi.CValue = lang.ffi.cptr(_prepare(h, sql))
+    var result : struct ExecResult
+    result.rows_affected = 0
+    result.last_insert_id = 0
+    try {
+        _bind_all(h, stmt, params)
+        var code : int64 = _step_once(h, stmt)
+        while code == _SQLITE_ROW {
+            code = _step_once(h, stmt)
+        }
+        result.rows_affected = _changes(h)
+        result.last_insert_id = _last_insert_rowid(h)
+    } finally {
+        _ = h.sym_finalize.call([stmt])
+    }
+    return result
+}
+
+// ---------------------------------------------------------------------------
+// The driver's objects: a cursor over a live sqlite3_stmt*, a prepared
+// statement, the connection. Each keeps its statement as the call argument it
+// is (`cptr`), built once: each native call costs its arguments.
+// ---------------------------------------------------------------------------
+
+class _SqliteCursor implements _Cursor {
+    var _h : struct SqlHandles
+    var _stmt : lang.ffi.CValue
+    var _columns : array<string>
+    // true for a query's own ad-hoc statement (finalized by release); false for
+    // a prepared statement's, owned by the statement and outliving the cursor.
+    var _owns_stmt : bool
+
+    fn init(h : struct SqlHandles, stmt : lang.ffi.CValue, columns : array<string>, owns_stmt : bool) var {
+        self._h = h
+        self._stmt = stmt
+        self._columns = columns
+        self._owns_stmt = owns_stmt
+    }
+
+    fn advance() var -> bool {
+        return _step_once(self._h, self._stmt) == _SQLITE_ROW
+    }
+
+    fn column_names() -> array<string> {
+        return self._columns
+    }
+
+    // SQLite reads a NULL as 0, 0.0, an empty text or no bytes: a reader asks the type
+    // only after such a value.
+    fn null_reads_as_empty() -> bool {
+        return true
+    }
+
+    fn null_at(i : int32) -> bool {
+        var t : lang.ffi.CValue = self._h.sym_column_type.call([self._stmt, lang.ffi.cint(i, lang.ffi.CType.I32)])
+        return t.as_int() == _SQLITE_NULL
+    }
+
+    fn int_at(i : int32) -> int64 {
+        var v : lang.ffi.CValue = self._h.sym_column_int64.call([self._stmt, lang.ffi.cint(i, lang.ffi.CType.I32)])
+        return v.as_int()
+    }
+
+    fn float_at(i : int32) -> float64 {
+        var v : lang.ffi.CValue = self._h.sym_column_double.call([self._stmt, lang.ffi.cint(i, lang.ffi.CType.I32)])
+        return v.as_float()
+    }
+
+    fn text_at(i : int32) -> string {
+        var v : lang.ffi.CValue = self._h.sym_column_text.call([self._stmt, lang.ffi.cint(i, lang.ffi.CType.I32)])
+        return v.as_string()
+    }
+
+    // sqlite3_column_blob's pointer is only valid until the next step/reset/
+    // finalize on this statement: read at once, with sqlite3_column_bytes' length.
+    fn bytes_at(i : int32) -> array<uint8> {
+        var col : lang.ffi.CValue = lang.ffi.cint(i, lang.ffi.CType.I32)
+        var ptr_val : lang.ffi.CValue = self._h.sym_column_blob.call([self._stmt, col])
+        var len_val : lang.ffi.CValue = self._h.sym_column_bytes.call([self._stmt, col])
+        return lang.ffi.read_bytes(ptr_val.as_ptr(), cast<int32>(len_val.as_int()))
+    }
+
+    fn release() var {
+        if self._owns_stmt {
+            _ = self._h.sym_finalize.call([self._stmt])
+        }
+    }
+}
+
+class _SqlitePrepared implements _Prepared {
+    var _h : struct SqlHandles
+    var _stmt : lang.ffi.CValue
+    // the names of the result's columns, read once: they are known from the prepare
+    var _columns : array<string>
+
+    fn init(h : struct SqlHandles, stmt : lang.ffi.NativePtr) var {
+        self._h = h
+        self._stmt = lang.ffi.cptr(stmt)
+        self._columns = _read_columns(h, self._stmt)
+    }
+
+    fn run_query(params : array<Value>) var -> _Cursor {
+        _reset_and_bind(self._h, self._stmt, params)
+        return _SqliteCursor(self._h, self._stmt, self._columns, false)
+    }
+
+    fn run_exec(params : array<Value>) var -> struct ExecResult {
+        _reset_and_bind(self._h, self._stmt, params)
+        var code : int64 = _step_once(self._h, self._stmt)
+        while code == _SQLITE_ROW {
+            code = _step_once(self._h, self._stmt)
+        }
+        var result : struct ExecResult
+        result.rows_affected = _changes(self._h)
+        result.last_insert_id = _last_insert_rowid(self._h)
+        return result
+    }
+
+    fn release() var {
+        _ = self._h.sym_finalize.call([self._stmt])
+    }
+}
+
+class _SqliteDriver implements _Driver {
+    var _lib : lang.ffi.Library
+    var _h : struct SqlHandles
+    var _read_only : bool
+
+    fn init() var {
+        self._read_only = false
+    }
+
+    fn run_query(sql : string, params : array<Value>) var -> _Cursor {
+        var stmt : lang.ffi.CValue = lang.ffi.cptr(_prepare(self._h, sql))
+        var columns : array<string> = []
+        try {
+            _bind_all(self._h, stmt, params)
+            columns = _read_columns(self._h, stmt)
+        } catch {
+            _ = self._h.sym_finalize.call([stmt])
+            rethrow
+        }
+        return _SqliteCursor(self._h, stmt, columns, true)
+    }
+
+    fn run_exec(sql : string, params : array<Value>) var -> struct ExecResult {
+        return _do_exec(self._h, sql, params)
+    }
+
+    fn compile(sql : string) var -> _Prepared {
+        return _SqlitePrepared(self._h, _prepare(self._h, sql))
+    }
+
+    // A read-only transaction is held so by `PRAGMA query_only`, set off when it ends.
+    fn run_begin(read_only : bool, serializable : bool) var {
+        _exec_simple(self._h, "BEGIN")
+        if read_only {
+            _exec_simple(self._h, "PRAGMA query_only = ON")
+            self._read_only = true
+        }
+    }
+
+    fn run_commit() var {
+        try {
+            _exec_simple(self._h, "COMMIT")
+        } finally {
+            self.__writable()
+        }
+    }
+
+    fn run_rollback() var {
+        try {
+            _exec_simple(self._h, "ROLLBACK")
+        } finally {
+            self.__writable()
+        }
+    }
+
+    fn __writable() var {
+        if self._read_only {
+            self._read_only = false
+            _exec_simple(self._h, "PRAGMA query_only = OFF")
+        }
+    }
+
+    fn describe() -> struct DbFeatures {
+        return { driver: "sqlite", read_only: true, serializable: true, isolation: "serializable" }
+    }
+
+    fn shut() var {
+        var rc_val : lang.ffi.CValue = self._h.sym_close.call([lang.ffi.cptr(self._h.db)])
+        var rc : int64 = rc_val.as_int()
+        if rc != 0 {
+            // sqlite3_close closes only on success (SQLITE_BUSY while a
+            // statement is still open): the handle and errmsg are still valid.
+            var msg_val : lang.ffi.CValue = self._h.sym_errmsg.call([lang.ffi.cptr(self._h.db)])
+            var e : DbException = _sqlite_error("db: " + msg_val.as_string(), cast<int32>(rc))
+            self._lib.close()
+            throw e
+        }
+        self._lib.close()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opening: libsqlite3 loaded, its symbols resolved, the database opened.
+// ---------------------------------------------------------------------------
+
+fn _sqlite_open(dsn : string) -> _SqliteDriver {
+
+    var lib : lang.ffi.Library
+    try {
+        lib = lang.ffi.load("sqlite3")
+    } catch (e : lang.ffi.FfiException) {
+        _fail("db: failed to load the sqlite3 native library (is it installed?)")
+    }
+
+    var h : struct SqlHandles
+    try {
+        h.sym_close = lib.symbol("sqlite3_close", lang.ffi.CType.I32, [lang.ffi.CType.PTR])
+        h.sym_prepare = lib.symbol("sqlite3_prepare_v2", lang.ffi.CType.I32, [lang.ffi.CType.PTR, lang.ffi.CType.STRING, lang.ffi.CType.I32, lang.ffi.CType.OUT, lang.ffi.CType.PTR])
+        h.sym_bind_int64 = lib.symbol("sqlite3_bind_int64", lang.ffi.CType.I32, [lang.ffi.CType.PTR, lang.ffi.CType.I32, lang.ffi.CType.I64])
+        h.sym_bind_double = lib.symbol("sqlite3_bind_double", lang.ffi.CType.I32, [lang.ffi.CType.PTR, lang.ffi.CType.I32, lang.ffi.CType.F64])
+        h.sym_bind_text = lib.symbol("sqlite3_bind_text", lang.ffi.CType.I32, [lang.ffi.CType.PTR, lang.ffi.CType.I32, lang.ffi.CType.STRING, lang.ffi.CType.I32, lang.ffi.CType.PTR])
+        h.sym_bind_blob = lib.symbol("sqlite3_bind_blob", lang.ffi.CType.I32, [lang.ffi.CType.PTR, lang.ffi.CType.I32, lang.ffi.CType.ARRAY, lang.ffi.CType.I32, lang.ffi.CType.PTR])
+        h.sym_bind_null = lib.symbol("sqlite3_bind_null", lang.ffi.CType.I32, [lang.ffi.CType.PTR, lang.ffi.CType.I32])
+        h.sym_step = lib.symbol("sqlite3_step", lang.ffi.CType.I32, [lang.ffi.CType.PTR])
+        h.sym_reset = lib.symbol("sqlite3_reset", lang.ffi.CType.I32, [lang.ffi.CType.PTR])
+        h.sym_clear_bindings = lib.symbol("sqlite3_clear_bindings", lang.ffi.CType.I32, [lang.ffi.CType.PTR])
+        h.sym_column_count = lib.symbol("sqlite3_column_count", lang.ffi.CType.I32, [lang.ffi.CType.PTR])
+        h.sym_column_name = lib.symbol("sqlite3_column_name", lang.ffi.CType.STRING, [lang.ffi.CType.PTR, lang.ffi.CType.I32])
+        h.sym_column_type = lib.symbol("sqlite3_column_type", lang.ffi.CType.I32, [lang.ffi.CType.PTR, lang.ffi.CType.I32])
+        h.sym_column_int64 = lib.symbol("sqlite3_column_int64", lang.ffi.CType.I64, [lang.ffi.CType.PTR, lang.ffi.CType.I32])
+        h.sym_column_double = lib.symbol("sqlite3_column_double", lang.ffi.CType.F64, [lang.ffi.CType.PTR, lang.ffi.CType.I32])
+        h.sym_column_text = lib.symbol("sqlite3_column_text", lang.ffi.CType.STRING, [lang.ffi.CType.PTR, lang.ffi.CType.I32])
+        h.sym_column_blob = lib.symbol("sqlite3_column_blob", lang.ffi.CType.PTR, [lang.ffi.CType.PTR, lang.ffi.CType.I32])
+        h.sym_column_bytes = lib.symbol("sqlite3_column_bytes", lang.ffi.CType.I32, [lang.ffi.CType.PTR, lang.ffi.CType.I32])
+        h.sym_finalize = lib.symbol("sqlite3_finalize", lang.ffi.CType.I32, [lang.ffi.CType.PTR])
+        h.sym_errmsg = lib.symbol("sqlite3_errmsg", lang.ffi.CType.STRING, [lang.ffi.CType.PTR])
+        h.sym_changes = lib.symbol("sqlite3_changes", lang.ffi.CType.I32, [lang.ffi.CType.PTR])
+        h.sym_last_insert_rowid = lib.symbol("sqlite3_last_insert_rowid", lang.ffi.CType.I64, [lang.ffi.CType.PTR])
+    } catch (e : lang.ffi.FfiException) {
+        lib.close()
+        _fail("db: the sqlite3 native library is missing an expected symbol (unsupported version?)")
+    }
+
+    var open_sym : lang.ffi.Symbol = lib.symbol("sqlite3_open", lang.ffi.CType.I32, [lang.ffi.CType.STRING, lang.ffi.CType.OUT])
+    var out_db : lang.ffi.CValue = lang.ffi.out_param(lang.ffi.CType.PTR)
+    var rc_val : lang.ffi.CValue = open_sym.call([lang.ffi.cstring(dsn), out_db])
+    h.db = out_db.as_ptr()
+    var rc : int64 = rc_val.as_int()
+    if rc != 0 {
+        var msg : string = "db: failed to open database"
+        if not h.db.is_null() {
+            var msg_val : lang.ffi.CValue = h.sym_errmsg.call([lang.ffi.cptr(h.db)])
+            msg = "db: " + msg_val.as_string()
+            _ = h.sym_close.call([lang.ffi.cptr(h.db)])
+        }
+        lib.close()
+        throw _sqlite_error(msg, cast<int32>(rc))
+    }
+
+    // The extended result codes (`DbException.code`); a library without the call keeps the primary ones.
+    try {
+        var extended : lang.ffi.Symbol = lib.symbol("sqlite3_extended_result_codes", lang.ffi.CType.I32, [lang.ffi.CType.PTR, lang.ffi.CType.I32])
+        _ = extended.call([lang.ffi.cptr(h.db), lang.ffi.cint(1, lang.ffi.CType.I32)])
+    } catch (e : lang.ffi.FfiException) {
+    }
+
+    var d : _SqliteDriver = _SqliteDriver()
+    d._lib = lib
+    d._h = h
+    return d
+}

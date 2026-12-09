@@ -1,0 +1,386 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Leveled logging: ordered severity levels, a filtering/formatting/dispatching
+`Logger`, pluggable output `Sink`s (console, file), and structured contextual
+fields via `with_field`. Pure Koloq, built on `io` (console/file output) and
+`time` (timestamps). Explicit import: `import log`.
+
+`root()` and the module-level convenience functions (`trace`/`debug`/.../
+`fatal`) share a single persistent `Logger` instance, built once at module
+load (level `INFO`, one `ConsoleSink`) and reused on every call — see the
+doc-comment on `root()`.
+@since 1.0
+#/
+module log
+
+#require(library="base.kqs")
+import root
+import stdext
+import io
+import io.file
+import time
+
+/#
+Severity of a log entry, ordered by increasing severity. Filtering compares
+values: an entry of level `l` is emitted if `l >= logger's threshold`.
+@since 1.0
+#/
+export enum Level {
+    TRACE = 0,
+    DEBUG = 1,
+    INFO = 2,
+    WARN = 3,
+    ERROR = 4,
+    FATAL = 5
+}
+
+/#
+Logging/configuration error: an unrecoverable sink error (e.g. a `FileSink`
+opened on an invalid path). Writing to a sink that merely fails transiently is
+not, in general, expected to raise — logging should not crash the application.
+@since 1.0
+#/
+export class LogException extends root.Exception {
+    /# Builds the log exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Destination of a log entry (console, file, ...): a class `implements` it and gives its three
+methods.
+@since 1.0
+#/
+export interface Sink extends root.Closeable {
+    /#
+    Writes an already-formatted entry.
+    @param level  The entry's level (allows formatting by severity).
+    @param line   The full line, ready to write (no trailing newline implied).
+    @throws LogException  If writing fails unrecoverably.
+    #/
+    fn emit(level : enum Level, line : string)
+
+    /# Flushes any buffered output. #/
+    fn flush()
+
+    /# Closes the sink. #/
+    fn close() var
+}
+
+/#
+Console output: `WARN`/`ERROR`/`FATAL` go to stderr, the rest to stdout (usual
+convention). Built on `io`.
+@since 1.0
+#/
+export class ConsoleSink implements Sink {
+    /# Builds a console sink. #/
+    fn init() {
+    }
+
+    /# Writes to stdout or stderr depending on `level` (`Sink.emit`). #/
+    fn emit(level : enum Level, line : string) {
+        if level >= Level.WARN {
+            io.eprintln(line)
+        } else {
+            io.println(line)
+        }
+    }
+
+    /# Flushes stdout/stderr (`Sink.flush`). #/
+    fn flush() {
+        io.flush()
+    }
+
+    /# No-op: closing the console is meaningless (`Sink.close`). #/
+    fn close() {
+    }
+}
+
+/#
+File output (append mode). Built on `io.file.File`.
+@since 1.0
+#/
+export class FileSink implements Sink {
+    // The open destination file.
+    var file : io.file.File
+
+    /#
+    Opens (or creates) the file in append mode.
+    @param path  Path of the log file.
+    @throws LogException  If the file cannot be opened.
+    #/
+    fn init(path : string) {
+        var f : io.file.File
+        try {
+            f = io.file.open(path, io.file.FileMode.APPEND)
+        } catch (e : io.IOException) {
+            throw LogException()
+        }
+        self.file = f
+    }
+
+    /# Writes the line, followed by a newline (`Sink.emit`). #/
+    fn emit(level : enum Level, line : string) {
+        _ = self.file.write(line + "\n")
+    }
+
+    /# Flushes buffered output to the file (`Sink.flush`). #/
+    fn flush() {
+        self.file.flush()
+    }
+
+    /# Closes the file (`Sink.close`). #/
+    fn close() var {
+        self.file.close()
+    }
+}
+
+/#
+Log emitter: filters by level, formats, and dispatches to its sinks.
+
+Holds a severity threshold, a list of sinks, and its contextual fields (added by
+`with_field`) as key and value pairs; `fields_prefix` is their formatted form. When a host
+takes this process's entries (an embedder of the virtual machine), each entry
+goes to it first, before any formatting: its level, its time, its fields and its message.
+A line is formatted only for the sinks: a logger with none formats nothing.
+@since 1.0
+#/
+export class Logger {
+    var level : enum Level
+    var sinks : array<Sink>
+    // Pre-formatted "key1=value1 key2=value2 " prefix (empty if no fields).
+    var fields_prefix : string
+    // The contextual fields as pairs, in the order they were added: keys and values.
+    private var field_keys : array<string>
+    private var field_values : array<string>
+
+    /# Creates a logger at level `INFO`, with no sink (configure via `add_sink`). #/
+    fn init() {
+        self.level = Level.INFO
+        self.sinks = []
+        self.fields_prefix = ""
+        self.field_keys = []
+        self.field_values = []
+    }
+
+    // ─────────────── Configuration ───────────────
+
+    /#
+    Sets the threshold: only entries of level `>= level` are emitted.
+    @param level  The minimal threshold.
+    #/
+    fn set_level(level : enum Level) var {
+        self.level = level
+    }
+
+    /#
+    Whether an entry of the given level would be emitted (fast filter check,
+    to avoid building an expensive message needlessly).
+    @param level  The level to test.
+    @returns      `true` if `level >= threshold`.
+    #/
+    fn is_enabled(level : enum Level) -> bool {
+        return level >= self.level
+    }
+
+    /#
+    Adds an output destination.
+    @param sink  The destination to add.
+    #/
+    fn add_sink(sink : Sink) var {
+        self.sinks.append(sink)
+    }
+
+    /#
+    Returns a NEW logger enriched with a contextual key/value field (structured
+    logging). The original logger is left unmodified (enrichment semantics, in
+    the style of `slog.With`), and shares this logger's sinks and threshold.
+    @param key    The field's key.
+    @param value  The field's value (already converted to a string).
+    @returns      A logger inheriting the sinks/level, with the field added.
+    #/
+    fn with_field(key : string, value : string) -> Logger {
+        var l : Logger = Logger()
+        l.level = self.level
+        l.sinks = self.sinks
+        l.fields_prefix = self.fields_prefix + key + "=" + value + " "
+        l.field_keys = self.field_keys + [key]
+        l.field_values = self.field_values + [value]
+        return l
+    }
+
+    // ─────────────── Emission ───────────────
+
+    /#
+    Emits an entry at an explicit level.
+    @param level  The entry's level.
+    @param msg    The message (already formatted by the caller — see the guide's
+                  note on string interpolation, no varargs in Koloq).
+    #/
+    fn log(level : enum Level, msg : string) {
+        if not self.is_enabled(level) {
+            return
+        }
+        if __log_host_attached() {
+            __log_host_take(cast<int32>(level), time.now().since_epoch().as_millis(), self.field_keys, self.field_values, msg)
+        }
+        if self.sinks.len() == 0 {
+            return
+        }
+        var line : string = __format_line(level, self.fields_prefix, msg)
+        var i : int32 = 0
+        var n : int32 = self.sinks.len()
+        while i < n {
+            self.sinks[i].emit(level, line)
+            i = i + 1
+        }
+    }
+
+    /# Emits at level `TRACE`. @param msg The message. #/
+    fn trace(msg : string) {
+        self.log(Level.TRACE, msg)
+    }
+
+    /# Emits at level `DEBUG`. @param msg The message. #/
+    fn debug(msg : string) {
+        self.log(Level.DEBUG, msg)
+    }
+
+    /# Emits at level `INFO`. @param msg The message. #/
+    fn info(msg : string) {
+        self.log(Level.INFO, msg)
+    }
+
+    /# Emits at level `WARN`. @param msg The message. #/
+    fn warn(msg : string) {
+        self.log(Level.WARN, msg)
+    }
+
+    /# Emits at level `ERROR`. @param msg The message. #/
+    fn error(msg : string) {
+        self.log(Level.ERROR, msg)
+    }
+
+    /#
+    Emits at level `FATAL`. Does NOT terminate the process (any shutdown is left
+    to the application, via `os.exit`) — `fatal` only logs.
+    @param msg  The message.
+    #/
+    fn fatal(msg : string) {
+        self.log(Level.FATAL, msg)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Module-level convenience: a single shared root logger.
+// ---------------------------------------------------------------------------
+
+// Builds the root logger's default configuration: level `INFO`, and one `ConsoleSink` unless
+// a host takes the entries -- they go to it then. Used exactly once, as `__root`'s
+// module-init initializer.
+fn __make_root() -> Logger {
+    var l : Logger = Logger()
+    if not __log_host_attached() {
+        l.add_sink(ConsoleSink())
+    }
+    return l
+}
+
+// The shared root logger, built once when the module is loaded and reused by
+// every `root()` call and by every module-level convenience function below.
+var __root : Logger = __make_root()
+
+/#
+The program's shared root logger.
+@returns  The root logger (built once at module load: level `INFO`, one
+          `ConsoleSink` -- none when a host takes the entries; further configured
+          via `set_level`/`add_sink` below, or directly on the returned instance --
+          every caller shares it).
+#/
+export fn root() -> Logger {
+    return __root
+}
+
+/# Sets the threshold of the root logger. @param level The minimal threshold. #/
+export fn set_level(level : enum Level) {
+    __root.set_level(level)
+}
+
+/# Adds a sink to the root logger. @param sink The destination to add. #/
+export fn add_sink(sink : Sink) {
+    __root.add_sink(sink)
+}
+
+/# Emits `TRACE` on the root logger. @param msg The message. #/
+export fn trace(msg : string) {
+    __root.trace(msg)
+}
+
+/# Emits `DEBUG` on the root logger. @param msg The message. #/
+export fn debug(msg : string) {
+    __root.debug(msg)
+}
+
+/# Emits `INFO` on the root logger. @param msg The message. #/
+export fn info(msg : string) {
+    __root.info(msg)
+}
+
+/# Emits `WARN` on the root logger. @param msg The message. #/
+export fn warn(msg : string) {
+    __root.warn(msg)
+}
+
+/# Emits `ERROR` on the root logger. @param msg The message. #/
+export fn error(msg : string) {
+    __root.error(msg)
+}
+
+/# Emits `FATAL` on the root logger (does not terminate the process). @param msg The message. #/
+export fn fatal(msg : string) {
+    __root.fatal(msg)
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers (not exported).
+// ---------------------------------------------------------------------------
+
+// Whether a host takes this process's entries: one an embedder attaches from C, never from
+// Koloq (the virtual machine's `kqvm_log_host_attach`).
+#native(function="log_host_attached", id=0x1C01)
+fn __log_host_attached() -> bool
+
+// Hands an entry to the host, before any formatting; the virtual machine adds the actor that
+// writes it. Without a host, it does nothing.
+#native(function="log_host_take", id=0x1C02)
+fn __log_host_take(level : int32, epoch_ms : int64, keys : array<string>, values : array<string>, message : string)
+
+// Formats one log line: "<epoch_ms> <LEVEL> <fields>msg". Timestamps are the
+// raw Unix-epoch millisecond count (not a calendar ISO-8601 string): `time`
+// deliberately performs no calendar breakdown (that belongs to `datetime`,
+// not yet delivered), and implementing one from scratch here is out of scope.
+fn __format_line(level : enum Level, fields_prefix : string, msg : string) -> string {
+    var epoch_ms : int64 = time.now().since_epoch().as_millis()
+    var level_name : string = __level_name(level)
+    return "{epoch_ms} {level_name} {fields_prefix}{msg}"
+}
+
+// Fixed-width-ish level name for line formatting.
+fn __level_name(level : enum Level) -> string {
+    if level == Level.TRACE {
+        return "TRACE"
+    } else if level == Level.DEBUG {
+        return "DEBUG"
+    } else if level == Level.INFO {
+        return "INFO"
+    } else if level == Level.WARN {
+        return "WARN"
+    } else if level == Level.ERROR {
+        return "ERROR"
+    } else if level == Level.FATAL {
+        return "FATAL"
+    }
+    return "UNKNOWN"
+}

@@ -1,0 +1,136 @@
+/*
+ai.AgentLoop driven one call at a time, as an actor that sends the call to a service does:
+next_request gives what to send (the conversation, the tools as values, a compaction first
+when one is due), take_reply and take_failure take the answer, step runs the tools. Also
+ToolBase's hints and spec, ai.schema's one_of, int64_text and bytes, and tool_specs on a
+schema file.
+*/
+
+program test_ai_split_loop
+
+import io
+import fs
+import io.file
+import encoding.json
+import ai
+import ai.schema
+import ai.testing
+import fs.temp
+
+class AddTool extends ai.ToolBase {
+    fn init() {
+        super.init("add", "Adds two integers.", ai.schema.object().field("a", ai.schema.integer()).field("b", ai.schema.integer()))
+        self.set_hints(true, false, true)
+    }
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        val sum : int64 = args.get("a").as_int() + args.get("b").as_int()
+        return ai.ToolResult.text(sum.to_string())
+    }
+}
+
+class EraseTool extends ai.ToolBase {
+    fn init() {
+        super.init("erase", "Erases a note.", ai.schema.object().field("id", ai.schema.int64_text()))
+    }
+}
+
+fn text_reply(text : string) -> ai.Reply {
+    return ai.Reply(ai.Message(ai.Role.ASSISTANT, [ai.Block.of_text(text)]), ai.StopReason.END_TURN, ai.Usage(10, 5), encoding.json.json_null())
+}
+
+fn call_reply(name : string, args : string) -> ai.Reply {
+    var c : ai.ToolCall = ai.ToolCall("c1", name, encoding.json.parse(args))
+    return ai.Reply(ai.Message(ai.Role.ASSISTANT, [ai.Block.of_call(c)]), ai.StopReason.TOOL_USE, ai.Usage(10, 5), encoding.json.json_null())
+}
+
+fn show(r : struct ai.ModelRequest) {
+    var names : array<string> = []
+    for var t in r.tools {
+        names.append("{t.name} read_only={t.read_only} destructive={t.destructive}")
+    }
+    io.println("request: compaction={r.compaction}, {r.chat.messages().len()} messages, tools [" + names.join("; ") + "]")
+}
+
+fn loop_by_hand() {
+    io.println("== one call at a time")
+    var loop : ai.AgentLoop = ai.AgentLoop(ai.testing.MockModel(), "You add.")
+    loop.add_tool(AddTool())
+    loop.add_tool(EraseTool())
+    loop.begin("2 + 3?")
+    show(loop.next_request())
+    loop.take_reply(call_reply("add", "{{\"a\":2,\"b\":3}}"))
+    io.println("state after the reply: {loop.state()}")
+    var done : bool = loop.step()
+    io.println("after the tools: done={done}, state {loop.state()}")
+    show(loop.next_request())
+    loop.take_reply(text_reply("5"))
+    var r : struct ai.TurnResult = loop.result(0)
+    io.println("turn: " + ai.turn_status_name(r.status) + ", text " + r.text + ", steps {r.steps}, tokens {r.input_tokens}/{r.output_tokens}")
+    try {
+        _ = loop.next_request()
+    } catch (e : ai.LlmException) {
+        io.println("next_request when done: " + e.message)
+    }
+
+    io.println("== a failed call")
+    loop.begin("again?")
+    loop.take_failure(ai.LlmException("the service is down"))
+    var f : struct ai.TurnResult = loop.result(0)
+    io.println("turn: " + ai.turn_status_name(f.status) + ", error " + f.error)
+
+    io.println("== a compaction first")
+    loop.set_compaction(2, 1)
+    loop.begin("and 4 + 4?")
+    var first : struct ai.ModelRequest = loop.next_request()
+    show(first)
+    io.println("compaction asks: " + first.chat.system())
+    loop.take_reply(text_reply("The person asked sums."))
+    show(loop.next_request())
+    loop.take_reply(text_reply("8"))
+    io.println("turn: " + ai.turn_status_name(loop.result(0).status) + ", text " + loop.result(0).text)
+}
+
+fn schemas() {
+    io.println("== ai.schema")
+    var id : ai.schema.Schema = ai.schema.int64_text("A row id.")
+    io.println(encoding.json.stringify(id.to_json()))
+    io.println("'-9223372036854775808': '" + id.validate(encoding.json.json_string("-9223372036854775808")) + "'")
+    io.println("'9223372036854775808': '" + id.validate(encoding.json.json_string("9223372036854775808")) + "'")
+    var data : ai.schema.Schema = ai.schema.bytes()
+    io.println(encoding.json.stringify(data.to_json()) + " 'aGk=': '" + data.validate(encoding.json.json_string("aGk=")) + "' 'a*': '" + data.validate(encoding.json.json_string("a*")) + "'")
+    var shape : ai.schema.Schema = ai.schema.one_of([ai.schema.object().field("case", ai.schema.enumeration(["circle"])).field("value", ai.schema.number()), ai.schema.object().field("case", ai.schema.enumeration(["square"])).field("value", ai.schema.number())])
+    io.println(encoding.json.stringify(shape.to_json()))
+    io.println("circle: '" + shape.validate(encoding.json.parse("{{\"case\":\"circle\",\"value\":1.5}}")) + "'")
+    io.println("triangle: '" + shape.validate(encoding.json.parse("{{\"case\":\"triangle\",\"value\":1}}")) + "'")
+}
+
+fn specs() {
+    io.println("== spec and tool_specs")
+    var add : AddTool = AddTool()
+    var s : struct ai.ToolSpec = add.spec()
+    io.println(s.name + " " + s.input_schema + " read_only={s.read_only} may_repeat={s.may_repeat}")
+    var dir : string = fs.temp.create_dir_path("tool_specs_")
+    fs.mkdir_all(dir)
+    var file : string = dir + "/media.json"
+    io.file.write_file(file, "{{\"format\": 1, \"module\": \"media\", \"interfaces\": [{{\"name\": \"media.Player\", \"messages\": [{{\"name\": \"play\", \"description\": \"Starts the track.\", \"input\": {{\"type\": \"object\", \"properties\": {{\"track\": {{\"type\": \"string\"}}}}, \"required\": [\"track\"]}}, \"output\": {{\"type\": \"boolean\"}}, \"read_only\": false, \"destructive\": true, \"may_repeat\": true}}]}}]}}")
+    for var t in ai.tool_specs(file, "media.Player") {
+        io.println(t.name + ": " + t.description + " " + t.input_schema + " -> " + t.output_schema + " destructive={t.destructive} may_repeat={t.may_repeat}")
+    }
+    try {
+        _ = ai.tool_specs(file, "media.Recorder")
+    } catch (e : ai.LlmException) {
+        io.println("unknown interface: " + e.message.replace(dir, "<dir>"))
+    }
+    try {
+        _ = ai.tool_specs(dir + "/none.json", "media.Player")
+    } catch (e : ai.LlmException) {
+        io.println("no file: " + e.message.replace(dir, "<dir>"))
+    }
+    fs.remove_dir(dir, true)
+}
+
+fn main() {
+    loop_by_hand()
+    schemas()
+    specs()
+}

@@ -1,0 +1,734 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Generic database interface: open a connection, run parameterized queries and
+commands, walk results via a cursor, prepare reusable statements, and manage
+transactions. Explicit import (`import db`); no symbol is flattened to the
+root namespace.
+
+The "sqlite" driver is a real FFI driver over `libsqlite3` (`lang.ffi`), not
+a CLI-shim: previously, SQLite's C API being built entirely around
+OUT-POINTER parameters (`sqlite3_open(path, sqlite3** ppDb)`,
+`sqlite3_prepare_v2(db, sql, n, sqlite3_stmt** ppStmt, ...)`) was a hard
+blocker - `lang.ffi` had no way for a native call to write a value back
+into memory the Koloq caller provides. That gap is closed
+(`CType.OUT`/`out_param(...)`, see
+doc/lang/guide/90-lang.ffi.md), so this driver
+now talks to `libsqlite3` directly: `sqlite3_open`/`sqlite3_prepare_v2`'s
+out-pointers via `lang.ffi.out_param`, everything else (bind/step/column
+accessors/finalize) via ordinary scalar/`PTR` marshalling, already
+supported.
+
+Two drivers: `"sqlite"` and `"postgres"` (`postgres.kq`: PostgreSQL's protocol, version 3,
+in Koloq, without libpq). Each keeps the placeholders of its database -- `?` for SQLite,
+`$1`, `$2`... for PostgreSQL --: `db` never rewrites the SQL.
+
+The public classes are written once over what a driver gives -- a cursor over a result, a
+prepared statement, a connection (the private interfaces `_Cursor`, `_Prepared`, `_Driver`) --
+and add the checks and the messages every driver shares; the SQLite driver is `sqlite.kq`, its
+connection's handles and resolved `sqlite3_*` symbols in one `struct SqlHandles`, which the
+driver's objects share by value.
+Real prepared statements (`sqlite3_prepare_v2`/`sqlite3_reset`/
+`sqlite3_finalize`) mean two of the previous CLI-shim's documented
+limitations are now fixed rather than inherent:
+- `Statement.query`/`exec` reuse a real, persistent `sqlite3_stmt*` handle
+  (`sqlite3_reset`+`sqlite3_clear_bindings` before each re-bind) instead of
+  reissuing the full SQL text every call.
+- `Rows.columns()` reflects the prepared statement's own column metadata
+  (`sqlite3_column_count`/`sqlite3_column_name`), available immediately
+  after `prepare`/`reset` - independent of whether any row was ever
+  fetched, unlike the old CLI's header-line-only-on-data-rows behavior.
+
+BLOB support is real: `bytes_val`/`Rows.get_bytes*` bind/read actual
+`sqlite3_bind_blob`/`sqlite3_column_blob` bytes via `lang.ffi`'s STRUCT/
+ARRAY call-path integration (write direction: `carray<uint8,0>` passed as a
+`CType.ARRAY` argument, no different from any other marshaled call argument
+- turns out the originally-suspected GC-safety question never applied here,
+since `carray<T>` already copies the bytes into an independent buffer
+before the call) and the new `lang.ffi.read_bytes(ptr, length)` (read
+direction: `sqlite3_column_blob`'s pointer paired with
+`sqlite3_column_bytes`' length, copied out immediately - the pointer is
+only valid until the statement's next step/reset/finalize).
+
+Still deliberately out of scope:
+- **No connection pooling** - matches the spec's own §11 point 5 (out of
+  scope for the first cut).
+
+No `DB_*` natives (matches the spec's own §9.1/§10 decision - `db` remains
+"Koloq pur", entirely on top of `lang.ffi`, no bespoke native functions of
+its own).
+@since 1.0
+#/
+module db
+
+import root
+import stdext
+import lang.ffi
+
+/#
+Database error: unknown driver, connection/SQL failure, constraint violation,
+incompatible column type, access outside the result, closed transaction...
+`code` says which error of the database it is, when the database gave one: PostgreSQL's
+SQLSTATE (`"23505"` a unique violation, `"25006"` a write in a read-only transaction), or
+SQLite's extended result code in decimal (`"2067"`); `""` for an error of `db` itself.
+`retryable` says that the same work may succeed if run again: a serialization failure
+(`40001`) or a deadlock (`40P01`) of PostgreSQL, a busy or locked database of SQLite.
+`error_code()` carries SQLite's result code as a number.
+@since 1.0
+#/
+export class DbException extends root.Exception {
+    /# The database's code of the error; `""` when it gave none. #/
+    var code : string
+    /# Whether the same work may succeed if run again. #/
+    var retryable : bool
+
+    /# Builds the database exception. #/
+    fn init() {
+        super.init()
+        self.code = ""
+        self.retryable = false
+    }
+}
+
+/#
+What a connection's database offers (`Connection.features`).
+@field driver        The driver: `"sqlite"` or `"postgres"`.
+@field read_only     A transaction can be read-only, held so by the database (`begin(true)`).
+@field serializable  A transaction can ask the serializable isolation (`begin(false, true)`).
+@field isolation     The isolation of a transaction that asks none: `"serializable"` (SQLite),
+                     `"read committed"` (PostgreSQL's default).
+@since 1.0
+#/
+export struct DbFeatures {
+    driver : string,
+    read_only : bool,
+    serializable : bool,
+    isolation : string
+}
+
+fn _fail(msg : string) {
+    var e : DbException = DbException()
+    e.message = msg
+    throw e
+}
+
+// ---------------------------------------------------------------------------
+// Value - typed binding box for query parameters.
+// ---------------------------------------------------------------------------
+
+// Kind discriminant (mirrors encoding.json/toml.TomlValue's own kind_id
+// pattern): 0=int, 1=float, 2=string, 3=bool, 4=null, 5=bytes.
+/#
+Bound parameter value passed to a query (heterogeneous typed box).
+@since 1.0
+#/
+export class Value {
+    var kind_id : int32
+    var int_v : int64
+    var float_v : float64
+    var string_v : string
+    var bool_v : bool
+    var bytes_v : array<uint8>
+
+    /# Builds a NULL value (overwritten by the factories below). #/
+    fn init() var {
+        self.kind_id = 4
+        self.int_v = 0
+        self.float_v = 0.0
+        self.string_v = ""
+        self.bool_v = false
+        self.bytes_v = []
+    }
+
+    /# @returns `true` if this value is SQL `NULL`. #/
+    fn is_null() -> bool {
+        return self.kind_id == 4
+    }
+}
+
+/# Binds an integer. @param v The value. @returns A `Value` parameter. #/
+export fn int_val(v : int64) -> Value {
+    var box : Value = Value()
+    box.kind_id = 0
+    box.int_v = v
+    return box
+}
+
+/# Binds a float. @param v The value. @returns A `Value` parameter. #/
+export fn float_val(v : float64) -> Value {
+    var box : Value = Value()
+    box.kind_id = 1
+    box.float_v = v
+    return box
+}
+
+/# Binds a string. @param v The value. @returns A `Value` parameter. #/
+export fn string_val(v : string) -> Value {
+    var box : Value = Value()
+    box.kind_id = 2
+    box.string_v = v
+    return box
+}
+
+/# Binds a boolean (as SQLite integer 0/1). @param v The value. @returns A `Value` parameter. #/
+export fn bool_val(v : bool) -> Value {
+    var box : Value = Value()
+    box.kind_id = 3
+    box.bool_v = v
+    return box
+}
+
+/# Binds bytes (blob). @param v The bytes. @returns A `Value` parameter. #/
+export fn bytes_val(v : array<uint8>) -> Value {
+    var box : Value = Value()
+    box.kind_id = 5
+    box.bytes_v = v
+    return box
+}
+
+/# Binds SQL `NULL`. @returns A null `Value` parameter. #/
+export fn null_val() -> Value {
+    return Value()
+}
+
+// ---------------------------------------------------------------------------
+// ExecResult.
+// ---------------------------------------------------------------------------
+
+/#
+Outcome of a non-SELECT command.
+@field rows_affected   Number of rows inserted/updated/deleted.
+@field last_insert_id  Row id of the last insert (driver-dependent; `0` if
+                       not applicable).
+@since 1.0
+#/
+export struct ExecResult {
+    rows_affected : int64,
+    last_insert_id : int64
+}
+
+// ---------------------------------------------------------------------------
+// SqlHandles - the connection's db handle + every resolved sqlite3_* Symbol.
+// Connection/Statement/Rows/Transaction each hold one of these as a single
+// field, and the shared SQL-level free functions below take it by value.
+// ---------------------------------------------------------------------------
+
+struct SqlHandles {
+    db : lang.ffi.NativePtr,
+    sym_close : lang.ffi.Symbol,
+    sym_prepare : lang.ffi.Symbol,
+    sym_bind_int64 : lang.ffi.Symbol,
+    sym_bind_double : lang.ffi.Symbol,
+    sym_bind_text : lang.ffi.Symbol,
+    sym_bind_blob : lang.ffi.Symbol,
+    sym_bind_null : lang.ffi.Symbol,
+    sym_step : lang.ffi.Symbol,
+    sym_reset : lang.ffi.Symbol,
+    sym_clear_bindings : lang.ffi.Symbol,
+    sym_column_count : lang.ffi.Symbol,
+    sym_column_name : lang.ffi.Symbol,
+    sym_column_type : lang.ffi.Symbol,
+    sym_column_int64 : lang.ffi.Symbol,
+    sym_column_double : lang.ffi.Symbol,
+    sym_column_text : lang.ffi.Symbol,
+    sym_column_blob : lang.ffi.Symbol,
+    sym_column_bytes : lang.ffi.Symbol,
+    sym_finalize : lang.ffi.Symbol,
+    sym_errmsg : lang.ffi.Symbol,
+    sym_changes : lang.ffi.Symbol,
+    sym_last_insert_rowid : lang.ffi.Symbol
+}
+
+// ---------------------------------------------------------------------------
+// What a driver gives: a cursor over a result, a prepared statement, a
+// connection. The public classes below hold one and add the checks and the
+// messages every driver shares.
+// ---------------------------------------------------------------------------
+
+interface _Cursor {
+    // Steps to the next row: true when there is one.
+    fn advance() var -> bool
+    fn column_names() -> array<string>
+    // Whether a NULL reads as an empty value (0, 0.0, "", no bytes) without failing: the
+    // readers then read first and ask `null_at` only after such a value.
+    fn null_reads_as_empty() -> bool
+    // The value at `i` of the current row (`i` checked, not NULL for the readers).
+    fn null_at(i : int32) -> bool
+    fn int_at(i : int32) -> int64
+    fn float_at(i : int32) -> float64
+    fn text_at(i : int32) -> string
+    fn bytes_at(i : int32) -> array<uint8>
+    fn release() var
+}
+
+interface _Prepared {
+    fn run_query(params : array<Value>) var -> _Cursor
+    fn run_exec(params : array<Value>) var -> struct ExecResult
+    fn release() var
+}
+
+interface _Driver {
+    fn run_query(sql : string, params : array<Value>) var -> _Cursor
+    fn run_exec(sql : string, params : array<Value>) var -> struct ExecResult
+    fn compile(sql : string) var -> _Prepared
+    fn run_begin(read_only : bool, serializable : bool) var
+    fn describe() -> struct DbFeatures
+    fn run_commit() var
+    fn run_rollback() var
+    fn shut() var
+}
+
+// ---------------------------------------------------------------------------
+// Rows - a forward cursor over a result.
+// ---------------------------------------------------------------------------
+
+/#
+Forward cursor over a query's result. Advance with `next()`, read the
+current row via the typed accessors. Always `close()` when done (it releases
+the query's own statement; a `Statement.query` result leaves the statement
+open for reuse).
+@since 1.0
+#/
+export class Rows implements root.Closeable {
+    var _cursor : _Cursor
+    var _columns : array<string>
+    var _has_row : bool
+    var _finished : bool
+    var _closed : bool
+    // the driver reads a NULL as an empty value: values are read before the NULL test
+    var _read_first : bool
+
+    /# Builds a cursor over what a driver returned (made by `Connection.query`/`Statement.query`). #/
+    fn init(cursor : _Cursor) var {
+        self._cursor = cursor
+        self._columns = cursor.column_names()
+        self._read_first = cursor.null_reads_as_empty()
+        self._has_row = false
+        self._finished = false
+        self._closed = false
+    }
+
+    /# Advances to the next row. @returns `true` if a row is available, `false` at the end of the result. @throws DbException On a stepping failure. #/
+    fn next() var -> bool {
+        if self._closed or self._finished {
+            self._has_row = false
+            return false
+        }
+        if self._cursor.advance() {
+            self._has_row = true
+            return true
+        }
+        self._has_row = false
+        self._finished = true
+        return false
+    }
+
+    fn _check_row_and_index(i : int32) {
+        if not self._has_row {
+            _fail("db: no current row (call next() first)")
+        }
+        if i < 0 or i >= self._columns.len() {
+            _fail("db: column index out of range")
+        }
+    }
+
+    // The index of the column `col`, checked.
+    fn _index(col : string) -> int32 {
+        var idx : int32 = self._columns.index_of(col)
+        if idx < 0 {
+            _fail("db: unknown column '{col}'")
+        }
+        self._check_row_and_index(idx)
+        return idx
+    }
+
+    // Fails when the value at `i` is NULL, naming the column by `col`, or by its index when
+    // `col` is empty.
+    fn _not_null(i : int32, col : string) {
+        if self._cursor.null_at(i) {
+            if col.len() > 0 {
+                _fail("db: column '{col}' is NULL")
+            }
+            _fail("db: column at index {i} is NULL")
+        }
+    }
+
+    // The readers, `i` checked. A driver that reads a NULL as an empty value is read first,
+    // and asked whether the value is NULL only when it is empty: one native call per value
+    // instead of two. Another is asked first.
+    fn _int(i : int32, col : string) -> int64 {
+        if not self._read_first {
+            self._not_null(i, col)
+            return self._cursor.int_at(i)
+        }
+        var v : int64 = self._cursor.int_at(i)
+        if v == 0 {
+            self._not_null(i, col)
+        }
+        return v
+    }
+
+    fn _float(i : int32, col : string) -> float64 {
+        if not self._read_first {
+            self._not_null(i, col)
+            return self._cursor.float_at(i)
+        }
+        var v : float64 = self._cursor.float_at(i)
+        if v == 0.0 {
+            self._not_null(i, col)
+        }
+        return v
+    }
+
+    fn _text(i : int32, col : string) -> string {
+        if not self._read_first {
+            self._not_null(i, col)
+            return self._cursor.text_at(i)
+        }
+        var v : string = self._cursor.text_at(i)
+        if v.len() == 0 {
+            self._not_null(i, col)
+        }
+        return v
+    }
+
+    fn _bytes(i : int32, col : string) -> array<uint8> {
+        if not self._read_first {
+            self._not_null(i, col)
+            return self._cursor.bytes_at(i)
+        }
+        var v : array<uint8> = self._cursor.bytes_at(i)
+        if v.len() == 0 {
+            self._not_null(i, col)
+        }
+        return v
+    }
+
+    /# Whether the named column is `NULL` on the current row. @param col The column name. @returns `true` if `NULL`. @throws DbException If the column is unknown or there is no current row. #/
+    fn is_null(col : string) -> bool {
+        return self._cursor.null_at(self._index(col))
+    }
+
+    /# Reads a text column. @param col The column name. @returns The string. @throws DbException Unknown column, `NULL` value, or no current row. #/
+    fn get_string(col : string) -> string {
+        return self._text(self._index(col), col)
+    }
+
+    /# Reads an integer column. @param col The column name. @returns The integer. @throws DbException Unknown column, `NULL`, or no current row. #/
+    fn get_int(col : string) -> int64 {
+        return self._int(self._index(col), col)
+    }
+
+    /# Reads a float column. @param col The column name. @returns The float. @throws DbException Unknown column, `NULL`, or no current row. #/
+    fn get_float(col : string) -> float64 {
+        return self._float(self._index(col), col)
+    }
+
+    /# Reads a boolean column (0/1, as stored by `bool_val`). @param col The column name. @returns The boolean. @throws DbException Unknown column, `NULL`, or no current row. #/
+    fn get_bool(col : string) -> bool {
+        return self.get_int(col) != 0
+    }
+
+    /# Reads a blob column. @param col The column name. @returns The bytes. @throws DbException Unknown column, `NULL` value, or no current row. #/
+    fn get_bytes(col : string) -> array<uint8> {
+        return self._bytes(self._index(col), col)
+    }
+
+    /# Whether the column at `i` is `NULL` on the current row. @param i 0-based index. @returns `true` if `NULL`. @throws DbException If there is no current row or the index is out of range. #/
+    fn is_null_at(i : int32) -> bool {
+        self._check_row_and_index(i)
+        return self._cursor.null_at(i)
+    }
+
+    /# Reads an integer column by index. @param i 0-based index. @returns The integer. @throws DbException. #/
+    fn get_int_at(i : int32) -> int64 {
+        self._check_row_and_index(i)
+        return self._int(i, "")
+    }
+
+    /# Reads a float column by index. @param i 0-based index. @returns The float. @throws DbException. #/
+    fn get_float_at(i : int32) -> float64 {
+        self._check_row_and_index(i)
+        return self._float(i, "")
+    }
+
+    /# Reads a text column by index. @param i 0-based index. @returns The string. @throws DbException. #/
+    fn get_string_at(i : int32) -> string {
+        self._check_row_and_index(i)
+        return self._text(i, "")
+    }
+
+    /# Reads a boolean column by index. @param i 0-based index. @returns The boolean. @throws DbException. #/
+    fn get_bool_at(i : int32) -> bool {
+        return self.get_int_at(i) != 0
+    }
+
+    /# Reads a blob column by index. @param i 0-based index. @returns The bytes. @throws DbException. #/
+    fn get_bytes_at(i : int32) -> array<uint8> {
+        self._check_row_and_index(i)
+        return self._bytes(i, "")
+    }
+
+    /# Column names of the result, in order - available as soon as the statement is prepared, independent of row count. @returns The column names. #/
+    fn columns() -> array<string> {
+        return self._columns
+    }
+
+    /# Releases the cursor: the query's own statement is released; a `Statement.query` result leaves its statement open for reuse. #/
+    fn close() var {
+        if self._closed {
+            return
+        }
+        self._closed = true
+        self._cursor.release()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection.
+// ---------------------------------------------------------------------------
+
+/#
+Open connection to a database. Factory for queries, prepared statements, and
+transactions. Close with `close()`.
+@since 1.0
+#/
+export class Connection implements root.Closeable {
+    var _driver : _Driver
+    var _closed : bool
+
+    /# Builds a connection over a driver's (made by `open`). #/
+    fn init(driver : _Driver) var {
+        self._driver = driver
+        self._closed = false
+    }
+
+    /#
+    Runs a parameterized query (SELECT) and returns a result cursor.
+    @param sql     The SQL text, with the driver's placeholders (`?` for SQLite).
+    @param params  The bound values, in placeholder order.
+    @returns       The `Rows` cursor to walk.
+    @throws DbException  If the SQL is invalid or execution fails.
+    #/
+    fn query(sql : string, params : array<Value>) var -> Rows {
+        return Rows(self._driver.run_query(sql, params))
+    }
+
+    /#
+    Runs a parameterized command (INSERT/UPDATE/DELETE/DDL), no cursor.
+    @param sql     The SQL text, with the driver's placeholders (`?` for SQLite).
+    @param params  The bound values, in order.
+    @returns       The execution outcome (rows affected, last insert id).
+    @throws DbException  If the SQL is invalid, a constraint is violated, or execution fails.
+    #/
+    fn exec(sql : string, params : array<Value>) var -> struct ExecResult {
+        return self._driver.run_exec(sql, params)
+    }
+
+    /#
+    Compiles a reusable statement, prepared once by the database.
+    @param sql  The SQL text, with the driver's placeholders (`?` for SQLite).
+    @returns    The prepared statement.
+    @throws DbException  If the SQL is invalid.
+    #/
+    fn prepare(sql : string) var -> Statement {
+        return Statement(self._driver.compile(sql))
+    }
+
+    /#
+    Starts a transaction on this connection.
+    @returns  The open transaction (to `commit` or `rollback`).
+    @throws DbException  If a transaction cannot be started.
+    #/
+    fn begin() var -> Transaction {
+        self._driver.run_begin(false, false)
+        return Transaction(self)
+    }
+
+    /#
+    Starts a transaction that the database holds read-only, and that may ask the serializable
+    isolation. A write in a read-only transaction fails by the database (PostgreSQL's
+    `READ ONLY`, SQLite's `query_only`), whatever the SQL hides it in: a `DbException` whose
+    `code` is the database's (`25006` under PostgreSQL).
+    @param read_only     `true` for a read-only transaction.
+    @param serializable  `true` to ask the serializable isolation.
+    @returns             The open transaction.
+    @throws DbException  If it cannot be started, or the database cannot give what is asked
+                         (`features()` says what it gives).
+    #/
+    fn begin(read_only : bool, serializable : bool = false) var -> Transaction {
+        val offered : struct DbFeatures = self._driver.describe()
+        if read_only and not offered.read_only {
+            _fail("db: the {offered.driver} driver cannot hold a transaction read-only")
+        }
+        if serializable and not offered.serializable {
+            _fail("db: the {offered.driver} driver cannot give the serializable isolation")
+        }
+        self._driver.run_begin(read_only, serializable)
+        return Transaction(self)
+    }
+
+    /# What the database of this connection offers: its driver, read-only and serializable transactions, its default isolation. @returns The features. #/
+    fn features() -> struct DbFeatures {
+        return self._driver.describe()
+    }
+
+    /#
+    Closes the connection and releases its resources.
+    @throws DbException  If closing fails (e.g. a `Statement`/`Rows` opened
+                         on this connection was never closed).
+    #/
+    fn close() var {
+        if self._closed {
+            return
+        }
+        self._closed = true
+        self._driver.shut()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statement.
+// ---------------------------------------------------------------------------
+
+/#
+Compiled statement, prepared once by the database, reusable with different
+parameters. Obtained via `Connection.prepare`. Close with `close()`.
+@since 1.0
+#/
+export class Statement implements root.Closeable {
+    var _prepared : _Prepared
+    var _closed : bool
+
+    /# Builds a statement over a driver's (made by `Connection.prepare`). #/
+    fn init(prepared : _Prepared) var {
+        self._prepared = prepared
+        self._closed = false
+    }
+
+    /# Runs the statement as a query with parameters. @param params The bound values, in order. @returns The result cursor. @throws DbException On execution failure. #/
+    fn query(params : array<Value>) var -> Rows {
+        return Rows(self._prepared.run_query(params))
+    }
+
+    /# Runs the statement as a command with parameters. @param params The bound values, in order. @returns The execution outcome. @throws DbException On execution failure. #/
+    fn exec(params : array<Value>) var -> struct ExecResult {
+        return self._prepared.run_exec(params)
+    }
+
+    /# Releases the statement. #/
+    fn close() var {
+        if self._closed {
+            return
+        }
+        self._closed = true
+        self._prepared.release()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transaction.
+// ---------------------------------------------------------------------------
+
+/#
+Transaction on a connection. Queries/commands run through this handle
+participate in the transaction, made permanent by `commit()` or undone by
+`rollback()`.
+@since 1.0
+#/
+export class Transaction {
+    var _conn : Connection
+    var _closed : bool
+
+    /# Builds a transaction on `conn` (made by `Connection.begin`). #/
+    fn init(conn : Connection) var {
+        self._conn = conn
+        self._closed = false
+    }
+
+    /# Runs a query inside the transaction. @param sql The SQL text. @param params The bound values. @returns The result cursor. @throws DbException Invalid SQL, closed transaction, or failure. #/
+    fn query(sql : string, params : array<Value>) var -> Rows {
+        if self._closed {
+            _fail("db: transaction already closed")
+        }
+        return self._conn.query(sql, params)
+    }
+
+    /# Runs a command inside the transaction. @param sql The SQL text. @param params The bound values. @returns The execution outcome. @throws DbException Invalid SQL, constraint violated, closed transaction, or failure. #/
+    fn exec(sql : string, params : array<Value>) var -> struct ExecResult {
+        if self._closed {
+            _fail("db: transaction already closed")
+        }
+        return self._conn.exec(sql, params)
+    }
+
+    /# Commits the transaction (makes its changes permanent). The transaction is then closed. @throws DbException If commit fails or the transaction is already closed. #/
+    fn commit() var {
+        if self._closed {
+            _fail("db: transaction already closed")
+        }
+        self._closed = true
+        self._conn._driver.run_commit()
+    }
+
+    /# Rolls back the transaction (undoes its changes). The transaction is then closed. @throws DbException If rollback fails or the transaction is already closed. #/
+    fn rollback() var {
+        if self._closed {
+            _fail("db: transaction already closed")
+        }
+        self._closed = true
+        self._conn._driver.run_rollback()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// open - the single entry point.
+// ---------------------------------------------------------------------------
+
+/#
+Opens a connection to a database via the named driver.
+@param driver  Logical driver name. Only `"sqlite"` is supported (a real FFI
+               driver over `libsqlite3` - see the module header).
+@param dsn     Data source (a file path for sqlite; `":memory:"` for an
+               in-memory database).
+@returns       An open connection.
+@throws DbException  If the driver is unknown, the native library cannot be
+                     loaded, or the connection cannot be established.
+#/
+export fn open(driver : string, dsn : string) -> Connection {
+    return open(driver, dsn, "")
+}
+
+/#
+Opens a connection with a password, which a data source never holds (its owner keeps it among its
+secrets): PostgreSQL's, for SCRAM-SHA-256, or in clear under TLS only.
+@param driver    `"sqlite"` (the password is not used) or `"postgres"`.
+@param dsn       The data source: a SQLite file, or `postgres://user@host[:port]/database`
+                 with `sslmode` (`disable`, `require` -- the default --, `verify-full`) and
+                 `sslrootcert=<file>` (the authorities `verify-full` trusts, PEM) as its query.
+@param password  The password; `""` for none.
+@returns         An open connection.
+@throws DbException  If the driver is unknown, or the connection cannot be established.
+@since 1.0
+#/
+export fn open(driver : string, dsn : string, password : string) -> Connection {
+    if driver == "sqlite" {
+        return Connection(_sqlite_open(dsn))
+    }
+    if driver == "postgres" {
+        return Connection(_pg_open(dsn, password))
+    }
+    _fail("db: unknown driver '{driver}'")
+    return Connection(_sqlite_open(dsn))
+}
+
+// The exception of an error the database reported: its message, its code, whether running
+// again may succeed.
+fn _db_error(message : string, code : string, number : uint32, retryable : bool) -> DbException {
+    var e : DbException = DbException()
+    e.message = message
+    e.code = code
+    e.error_code = number
+    e.retryable = retryable
+    return e
+}

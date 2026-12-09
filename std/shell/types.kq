@@ -1,0 +1,381 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module shell
+
+/#
+Interactive shell engine, REPL, and command execution framework.
+Provides line editing with history, completion, live syntax highlighting,
+UNIX man-style formatted help pages with interactive pager, and command
+pipelines with I/O redirection and external process execution fallback.
+@since 1.0
+#/
+
+#require(library="base.kqs")
+#require(library="stdext.kqs")
+#require(library="io.kqs")
+#require(library="os.kqs")
+#require(library="fs.kqs")
+#require(library="path.kqs")
+#require(library="env.kqs")
+#require(library="time.kqs")
+#require(library="text.kqs")
+#require(library="term.kqs")
+#require(library="cli.kqs")
+#require(library="process.kqs")
+#require(library="convert.kqs")
+#require(library="collections.kqs")
+
+import root
+import stdext
+import term
+import process
+import os.signal
+import cli
+import fs
+import path
+import env
+import os
+import io
+import io.stream
+import io.file
+import text
+import collections
+import time
+import convert
+
+// Helpers
+// ---------------------------------------------------------------------------
+
+/#
+Returns the current user home directory.
+#/
+fn _user_home() -> string {
+    var h : string = os.get_env_or("HOME", "")
+    if h.is_empty() {
+        h = os.get_env_or("USERPROFILE", "")
+    }
+    return h
+}
+
+/#
+Locates an executable binary in the system PATH.
+@param cmd  The command or executable name.
+@returns    The full path to the executable, or empty string if not found.
+#/
+fn _which(cmd : string) -> string {
+    if cmd.is_empty() {
+        return ""
+    }
+    var windows : bool = os.platform() == "windows"
+    // Under Windows: only a program the system can start, `cmd`
+    // with one of PATHEXT's extensions.
+    var names : array<string> = [cmd]
+    if windows {
+        names = _with_pathext(cmd)
+    }
+    if cmd.contains("/") or (windows and cmd.contains("\\")) {
+        for var n in names {
+            if fs.exists(n) and fs.is_file(n) {
+                return n
+            }
+        }
+        return ""
+    }
+    var path_var : string = os.get_env_or("PATH", "")
+    if path_var.is_empty() {
+        return ""
+    }
+    var sep : string = ":"
+    if windows {
+        sep = ";"
+    }
+    var dirs : array<string> = path_var.split(sep)
+    var d : string
+    for d in dirs {
+        if not d.is_empty() {
+            for var n in names {
+                var full : string = d.ends_with("/") ? (d + n) : (d + "/" + n)
+                if fs.exists(full) and fs.is_file(full) {
+                    return full
+                }
+            }
+        }
+    }
+    return ""
+}
+
+/# `name` as tried under Windows: as it is when it ends with one of
+PATHEXT's extensions, else with each of them. #/
+fn _with_pathext(name : string) -> array<string> {
+    var exts : array<string> = []
+    for var e in os.get_env_or("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") {
+        if e.len() > 0 {
+            exts.append(e.lower())
+        }
+    }
+    var lower : string = name.lower()
+    for var e in exts {
+        if lower.ends_with(e) {
+            return [name]
+        }
+    }
+    var out : array<string> = []
+    for var e in exts {
+        out.append(name + e)
+    }
+    return out
+}
+
+fn _read_file_text(target_file : string) -> string {
+    return io.file.read_file(target_file)
+}
+
+fn _write_file_text(target_file : string, content : string) {
+    io.file.write_file(target_file, content)
+}
+
+fn _append_file_text(target_file : string, content : string) {
+    var f : io.file.File = io.file.open(target_file, io.file.FileMode.APPEND)
+    _ = f.write(content)
+    f.close()
+}
+
+// ---------------------------------------------------------------------------
+// Exceptions
+// ---------------------------------------------------------------------------
+
+/#
+Root exception for the shell module.
+@since 1.0
+#/
+export class ShellException extends root.Exception {
+    /# Builds a default ShellException. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Raised to request clean termination of the interactive shell loop.
+@since 1.0
+#/
+export class ExitRequestedException extends ShellException {
+    var exit_code : int32
+
+    /#
+    Builds an ExitRequestedException with an exit status code.
+    @param code  Numeric exit code (default is 0).
+    #/
+    fn init(code : int32 = 0) var {
+        super.init()
+        self.exit_code = code
+    }
+}
+
+// Ctrl-C at the prompt: `LineReader.read_line` raises it and `Shell.run` calls
+// `Shell.on_interrupt`.
+class __InterruptedException extends ShellException {
+    fn init() var {
+        super.init()
+        self.message = "interrupted"
+    }
+}
+
+/#
+Raised when a syntax error is encountered during command line parsing.
+@since 1.0
+#/
+export class ShellSyntaxException extends ShellException {
+    var position : int32
+
+    /#
+    Builds a ShellSyntaxException with the character index of the error.
+    @param pos  Character offset in the input line where parsing failed.
+    #/
+    fn init(pos : int32) var {
+        super.init()
+        self.position = pos
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+/#
+Lexical token type produced during command line tokenization.
+@since 1.0
+#/
+export enum TokenType {
+    WORD,
+    PIPE,              // |
+    REDIRECT_OUT,      // >
+    REDIRECT_APPEND,   // >>
+    REDIRECT_IN,       // <
+    REDIRECT_ERR,      // 2>
+    REDIRECT_MERGE,    // 2>&1
+    AND_IF,            // &&
+    OR_IF,             // ||
+    SEMICOLON,         // ;
+    AMPERSAND          // &
+}
+
+// ---------------------------------------------------------------------------
+// Core Data Structures
+// ---------------------------------------------------------------------------
+
+/#
+Single record in the shell command history.
+@since 1.0
+#/
+export class HistoryItem {
+    var command : string
+    var timestamp : int64
+    var duration_ms : int64
+    var exit_code : int32
+
+    /#
+    Builds a history entry.
+    @param command      The executed command line string.
+    @param timestamp    Epoch timestamp in milliseconds.
+    @param duration_ms  Execution duration in milliseconds.
+    @param exit_code    Exit status code produced by the command.
+    #/
+    fn init(command : string, timestamp : int64, duration_ms : int64, exit_code : int32) var {
+        self.command = command
+        self.timestamp = timestamp
+        self.duration_ms = duration_ms
+        self.exit_code = exit_code
+    }
+}
+
+/#
+Auto-completion proposal offered to the user.
+@since 1.0
+#/
+export class Completion {
+    var text : string
+    var display : string
+    var description : string
+
+    /#
+    Builds a completion proposal.
+    @param text         Actual text inserted into the line buffer.
+    @param display      Visual label displayed in suggestions (defaults to text).
+    @param description  Optional explanatory description.
+    #/
+    fn init(text : string, display : string = "", description : string = "") var {
+        self.text = text
+        self.display = display.is_empty() ? text : display
+        self.description = description
+    }
+}
+
+/#
+Context provided to completion engines when the user presses Tab.
+@since 1.0
+#/
+export class CompletionContext {
+    var line : string
+    var cursor_pos : int32
+    var word : string
+    var word_index : int32
+    var args : array<string>
+
+    /#
+    Builds a completion context.
+    @param line        Full raw line being edited.
+    @param cursor_pos  Current cursor position within the line.
+    @param word        Word currently under the cursor.
+    @param word_index  0-based token index of the word under the cursor.
+    @param args        List of tokens extracted up to the cursor.
+    #/
+    fn init(line : string, cursor_pos : int32, word : string, word_index : int32, args : array<string>) var {
+        self.line = line
+        self.cursor_pos = cursor_pos
+        self.word = word
+        self.word_index = word_index
+        self.args = args
+    }
+}
+
+/#
+Descriptor for stream redirection.
+@since 1.0
+#/
+export class Redirection {
+    var kind : enum TokenType
+    var target : string
+
+    /#
+    Builds a redirection descriptor.
+    @param kind    Type of redirection (REDIRECT_OUT, REDIRECT_APPEND, etc.).
+    @param target  Target filename or descriptor name.
+    #/
+    fn init(kind : enum TokenType, target : string) var {
+        self.kind = kind
+        self.target = target
+    }
+}
+
+/#
+Parsed single command with arguments and redirections.
+@since 1.0
+#/
+export class ParsedCommand {
+    var args : array<string>
+    var redirections : array<Redirection>
+
+    /#
+    Builds a parsed command.
+    @param args          Command arguments (with executable at index 0).
+    @param redirections  List of stream redirections attached to the command.
+    #/
+    fn init(args : array<string>, redirections : array<Redirection>) var {
+        self.args = args
+        self.redirections = redirections
+    }
+}
+
+/#
+Pipeline comprising one or more commands chained with pipes (|).
+@since 1.0
+#/
+export class Pipeline {
+    var commands : array<ParsedCommand>
+    var is_background : bool
+
+    /#
+    Builds a pipeline.
+    @param commands    Ordered sequence of piped commands.
+    @param background  True if execution should run in the background (&).
+    #/
+    fn init(commands : array<ParsedCommand>, background : bool = false) var {
+        self.commands = commands
+        self.is_background = background
+    }
+}
+
+/#
+Execution plan consisting of multiple pipelines separated by control operators.
+@since 1.0
+#/
+export class ExecutionPlan {
+    var pipelines : array<Pipeline>
+    var operators : array<enum TokenType>
+
+    /#
+    Builds an execution plan.
+    @param pipelines  Sequence of pipelines to execute.
+    @param operators  Logical operators between pipelines (AND_IF, OR_IF, SEMICOLON).
+    #/
+    fn init(pipelines : array<Pipeline>, operators : array<enum TokenType>) var {
+        self.pipelines = pipelines
+        self.operators = operators
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream Adapters
+// ---------------------------------------------------------------------------
+

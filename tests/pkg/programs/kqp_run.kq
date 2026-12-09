@@ -1,0 +1,327 @@
+/*
+`koloq run --kqp` (spec 6.12.2, 9.12):
+a program of a built package runs on the runtime, with no project and nothing
+compiled -- from a file, a URL or the index; its environment (the deployment overrides
+removed, --env-file, --env, the declared defaults and required variables), the VM's
+options, the runtime's ABI identity; text outside ASCII in the archive.
+*/
+
+program kqp_run
+
+import compress
+import fs
+import io.file
+import os
+import test
+import text
+import unicode
+import pkgkit
+
+/#
+A library `greet`, dynamic, with a resource; a program `app` on it that prints the
+resource, LOG_LEVEL and TOKEN, and declares them. Packed. @returns The archive.
+#/
+fn packed_app(base : string) -> string {
+    pkgkit.write_package(base + "/greet", "greet", "0.1.0", "import resources\n\nexport fn hello() -> string {{\n    return resources.read_text(\"greet\", \"hello.txt\").trim()\n}}", "[\"kqs\", \"kqd\"]", "")
+    pkgkit.write(base + "/greet/resources/hello.txt", "hello from the archive\n")
+    pkgkit.write(base + "/app/koloq.toml", "[package]\nname = \"app\"\nversion = \"0.2.0\"\ntargets = [\"kqx\"]\n\n[dependencies]\ngreet = {{ path = \"../greet\", link = \"dynamic\" }}\n\n[env.LOG_LEVEL]\ndescription = \"How much to log\"\ndefault = \"info\"\n\n[env.TOKEN]\ndescription = \"The service's token\"\nrequired = true\nsecret = true\n")
+    pkgkit.write(base + "/app/src/main.kq", "program main\n\nimport greet\nimport io\nimport os\n\nfn main() -> int32 {{\n    io.println(greet.hello() + \" | \" + os.get_env_or(\"LOG_LEVEL\", \"none\") + \" | \" + os.get_env_or(\"TOKEN\", \"none\") + \" | \" + os.get_env_or(\"KOLOQ_DATA_HOME\", \"no data home\"))\n    return 3\n}}\n")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/app"], base + "/home", 0)
+    return base + "/app/target/pack/app-0.2.0.kqp"
+}
+
+/# koloq in `cwd` (not a project), with `set` and `unset`. #/
+fn nxpkg_in(cwd : string, argv : array<string, 0>, home : string, set : map<string, string>, unset : array<string, 0>) -> pkgkit.Run {
+    // --home before the command: after `--`, an argument is the program's.
+    var full : array<string, 0> = [pkgkit.command(), "--home", home]
+    for var a in argv {
+        full.append(a)
+    }
+    return pkgkit.run_env(full, cwd, set, unset)
+}
+
+fn app_nxpkg_in(cwd : string, argv : array<string, 0>, home : string, set : map<string, string>, unset : array<string, 0>) -> pkgkit.Run {
+    // --home before the command: after `--`, an argument is the program's.
+    var full : array<string, 0> = [pkgkit.app_command(), "--home", home]
+    for var a in argv {
+        full.append(a)
+    }
+    return pkgkit.run_env(full, cwd, set, unset)
+}
+
+fn test_a_file_runs_with_its_graph_and_its_environment() {
+    var base : string = pkgkit.tmp()
+    var archive : string = packed_app(base)
+    fs.mkdir_all(base + "/elsewhere")
+    var none : map<string, string> = {}
+    // The required variable missing: named with its package, nothing runs.
+    var r : pkgkit.Run = app_nxpkg_in(base + "/elsewhere", ["run", archive], base + "/home", none, ["TOKEN", "LOG_LEVEL", "KOLOQ_DATA_HOME"])
+    test.assert_true(r.code == 1, r.both())
+    test.assert_true(r.err.contains("app 0.2.0: needs TOKEN (app: The service's token): set it, or --env TOKEN=…"), r.err)
+    // Given with --env: the program runs from another directory, its .kqd and resource
+    // beside it, the default given, its status kept, KOLOQ_DATA_HOME left alone.
+    r = app_nxpkg_in(base + "/elsewhere", ["run", archive, "--env", "TOKEN=s3cret", "--", "x"], base + "/home", none, ["LOG_LEVEL", "KOLOQ_DATA_HOME"])
+    test.assert_true(r.code == 3, r.both())
+    test.assert_eq<string>(r.out.trim(), "hello from the archive | info | s3cret | no data home")
+    test.assert_true(r.err.contains("Running app 0.2.0 (sha256:"), r.err)
+    // A deployment override inherited is removed: the archive's resource is read.
+    fs.mkdir_all(base + "/other/greet")
+    pkgkit.write(base + "/other/greet/hello.txt", "hello from another program\n")
+    var set : map<string, string> = {"KOLOQ_RESOURCE_PATH": base + "/other", "LOG_LEVEL": "debug"}
+    pkgkit.write(base + "/vars.env", "# variables\nexport TOKEN=\"from-file\"\n")
+    r = app_nxpkg_in(base + "/elsewhere", ["run", archive, "--env-file", base + "/vars.env", "--data", base + "/data"], base + "/home", set, [])
+    test.assert_eq<string>(r.out.trim(), "hello from the archive | debug | from-file | " + base + "/data")
+    // --env wins over --env-file.
+    r = app_nxpkg_in(base + "/elsewhere", ["run", archive, "--env-file", base + "/vars.env", "--env", "TOKEN=from-option"], base + "/home", none, ["LOG_LEVEL"])
+    test.assert_true(r.out.contains("| from-option |"), r.out)
+    fs.remove_dir(base, true)
+}
+
+fn test_print_shows_the_run_and_hides_a_secret() {
+    var base : string = pkgkit.tmp()
+    var archive : string = packed_app(base)
+    var set : map<string, string> = {"KOLOQ_RUNTIME_DIR": base + "/x"}
+    var r : pkgkit.Run = app_nxpkg_in(base, ["run", archive, "--env", "TOKEN=s3cret", "--heap-size", "64M", "--print", "--json", "--", "a1"], base + "/home", set, ["LOG_LEVEL"])
+    test.assert_true(r.code == 0, r.both())
+    test.assert_false(r.out.contains("s3cret"), r.out)
+    test.assert_true(r.out.contains("\"TOKEN\": \"<secret>\""), r.out)
+    test.assert_true(r.out.contains("\"LOG_LEVEL\": \"info\""), r.out)
+    test.assert_true(r.out.contains("\"env_remove\": [\n    \"KOLOQ_RUNTIME_DIR\"\n  ]"), r.out)
+    test.assert_true(r.out.contains("/bin\",\n    \"--dynlib-allow\",\n    \"greet,greet.kqd\",\n    \"--heap-size\",\n    \"64M\"\n  ]"), r.out)
+    test.assert_true(r.out.contains("\"program\": \"" + base + "/home/kqp/app/"), r.out)
+    test.assert_true(r.out.contains("\"args\": [\n    \"a1\"\n  ]"), r.out)
+    r = app_nxpkg_in(base, ["run", archive, "--env", "TOKEN=s3cret", "--print"], base + "/home", set, ["LOG_LEVEL"])
+    test.assert_true(r.out.starts_with("env -u KOLOQ_RUNTIME_DIR "), r.out)
+    test.assert_true(r.out.contains("TOKEN='<secret>'"), r.out)
+    fs.remove_dir(base, true)
+}
+
+fn test_what_is_refused() {
+    var base : string = pkgkit.tmp()
+    var archive : string = packed_app(base)
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = app_nxpkg_in(base, ["run", "https://example.com/app-0.2.0.kqp"], base + "/home", none, [])
+    test.assert_true(r.code != 0 and r.err.contains("give its --checksum or its --signer: an application runs code on this machine"), r.err)
+    r = app_nxpkg_in(base, ["run", archive, "--program", "other", "--env", "TOKEN=t"], base + "/home", none, [])
+    test.assert_true(r.code != 0 and r.err.contains("app 0.2.0 has no program 'other' (it has app)"), r.err)
+    // koloq runs the project only: no --env (spec koloq 6.12, kqapp 2.2).
+    r = nxpkg_in(base + "/app", ["run", "--env", "TOKEN=t"], base + "/home", none, [])
+    test.assert_true(r.code == 2 and r.err.contains("unrecognized arguments: --env"), r.err)
+    // A library is not an application (spec kqapp 1.1 rule 2), nor for verify an error.
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/greet"], base + "/home", 0)
+    r = app_nxpkg_in(base, ["run", base + "/greet/target/pack/greet-0.1.0.kqp"], base + "/home", none, [])
+    test.assert_true(r.code != 0 and r.err.contains("greet 0.1.0: a library, not an application: kqapp installs and runs programs"), r.err)
+    r = app_nxpkg_in(base, ["verify", base + "/greet/target/pack/greet-0.1.0.kqp"], base + "/home", none, [])
+    test.assert_true(r.code == 0 and r.out.contains("  a library, not an application"), r.both())
+    // An archive for another ABI identity: its kqp.toml says so (the files are unchanged).
+    fs.mkdir_all(base + "/x")
+    _ = pkgkit.run_env(["tar", "-xzf", archive, "-C", base + "/x"], "", none, [])
+    var toml : string = io.file.read_file(base + "/x/kqp.toml")
+    var at : int32 = toml.find("\nabi = \"")
+    var end : int32 = toml.find("\"\n", at + 8)
+    io.file.write_file(base + "/x/kqp.toml", toml.substring(0, at) + "\nabi = \"koloq-0.0.1" + toml.substring(end, toml.len()))
+    var listed : pkgkit.Run = pkgkit.run_env(["tar", "-tzf", archive], "", none, [])
+    var argv : array<string, 0> = ["tar", "--format=ustar", "-czf", base + "/old.kqp", "-C", base + "/x"]
+    for var e in listed.out_lines() {
+        argv.append(e)
+    }
+    _ = pkgkit.run_env(argv, "", none, [])
+    r = app_nxpkg_in(base, ["run", base + "/old.kqp", "--env", "TOKEN=t"], base + "/home", none, [])
+    test.assert_true(r.code != 0 and r.err.contains("app 0.2.0: " + pkgkit.built_for("koloq-0.0.1") + ", this runtime is " + pkgkit.abi_prefix()), r.err)
+    test.assert_true(r.err.contains(": take a .kqp built for it"), r.err)
+    fs.remove_dir(base, true)
+}
+
+fn test_a_version_of_the_index_built_for_this_runtime() {
+    var base : string = pkgkit.tmp()
+    var archive : string = packed_app(base)
+    var none : map<string, string> = {}
+    var sha : string = ""
+    var p : pkgkit.Run = pkgkit.nxpkg_ok(["pack", "-C", base + "/app"], base + "/home", 0)
+    for var line in pkgkit.lines(p.err) {
+        if line.trim().starts_with("sha256:") {
+            sha = line.trim()
+        }
+    }
+    fs.mkdir_all(base + "/x")
+    _ = pkgkit.run_env(["tar", "-xzf", archive, "-C", base + "/x", "kqp.toml"], "", none, [])
+    var toml : string = io.file.read_file(base + "/x/kqp.toml")
+    var at : int32 = toml.find("\nabi = \"") + 8
+    var abi : string = toml.substring(at, toml.find("\"", at))
+    var index : string = pkgkit.make_bare_index(base)
+    var seed : string = base + "/index.git-seed"
+    var zeros : string = "0000000000000000000000000000000000000000"
+    var entry : string = "[[versions]]\nversion = \"0.1.0\"\nsource = \"git+https://h/app?tag=v0.1.0\"\nresolved = \"" + zeros + "\"\nchecksum = \"kqsum2:" + zeros + "000000000000000000000000\"\n\n[[versions.kqp]]\nurl = \"" + base + "/elsewhere.kqp\"\nchecksum = \"" + sha + "\"\nprofile = \"release\"\nabi = \"koloq-0.0.1\"\n\n"
+    entry = entry + "[[versions]]\nversion = \"0.2.0\"\nsource = \"git+https://h/app?tag=v0.2.0\"\nresolved = \"" + zeros + "\"\nchecksum = \"kqsum2:" + zeros + "000000000000000000000000\"\n\n[[versions.kqp]]\nurl = \"" + archive + "\"\nchecksum = \"" + sha + "\"\nprofile = \"release\"\nabi = \"" + abi + "\"\n"
+    pkgkit.write(seed + "/3/a/app.toml", entry)
+    _ = pkgkit.git(seed, ["add", "."])
+    _ = pkgkit.git(seed, ["commit", "--quiet", "-m", "app"])
+    _ = pkgkit.git(seed, ["push", "--quiet", "origin", "HEAD:main"])
+    var r : pkgkit.Run = app_nxpkg_in(base, ["run", "app@0.2", "--index", seed, "--env", "TOKEN=t"], base + "/home", none, ["LOG_LEVEL"])
+    test.assert_true(r.code == 3, r.both())
+    test.assert_true(r.out.contains("hello from the archive | info | t"), r.out)
+    // `0.1` is the requirement of spec 3.2 (0.2.0 fits it); `=0.1.0` that version only.
+    r = app_nxpkg_in(base, ["run", "app@0.1", "--index", seed, "--env", "TOKEN=t"], base + "/home", none, ["LOG_LEVEL"])
+    test.assert_true(r.code == 3 and r.err.contains("Running app 0.2.0"), r.both())
+    r = app_nxpkg_in(base, ["run", "app@=0.1.0", "--index", seed, "--env", "TOKEN=t"], base + "/home", none, [])
+    test.assert_true(r.code != 0 and r.err.contains("app@=0.1.0: no version with a .kqp for " + abi + " (0.1.0 is for koloq-0.0.1)"), r.err)
+    fs.remove_dir(base, true)
+}
+
+fn test_a_secret_given_by_reference() {
+    // kqapp spec 3.5: --secret NAME=env:|file:|command:, the environment first, a failure
+    // naming the variable and the form only, --print not resolving it.
+    var base : string = pkgkit.tmp()
+    var archive : string = packed_app(base)
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = app_nxpkg_in(base, ["run", archive, "--secret", "TOKEN=command:echo from-command"], base + "/home", none, ["TOKEN", "LOG_LEVEL"])
+    test.assert_true(r.code == 3, r.both())
+    test.assert_true(r.out.contains("| from-command |"), r.out)
+    var set : map<string, string> = {"OTHER_TOKEN": "from-variable"}
+    r = app_nxpkg_in(base, ["run", archive, "--secret", "TOKEN=env:OTHER_TOKEN"], base + "/home", set, ["TOKEN"])
+    test.assert_true(r.out.contains("| from-variable |"), r.both())
+    // The caller's environment wins: the command is not run.
+    set = {"TOKEN": "from-caller"}
+    r = app_nxpkg_in(base, ["run", archive, "--secret", "TOKEN=command:exit 9"], base + "/home", set, [])
+    test.assert_true(r.code == 3 and r.out.contains("| from-caller |"), r.both())
+    // A file: readable by its owner only, one final line ending taken off. Windows has no
+    // such mode: not checked there (kqapp spec 3.10).
+    var file : string = base + "/token"
+    pkgkit.write(file, "from-file\n")
+    if os.platform() != "windows" {
+        fs.set_mode(file, 420)
+        r = app_nxpkg_in(base, ["run", archive, "--secret", "TOKEN=file:" + file], base + "/home", none, ["TOKEN"])
+        test.assert_true(r.code == 1 and r.err.contains("app 0.2.0: TOKEN (secret) not found: not in the environment, and the file of its reference is readable by others"), r.both())
+        test.assert_false(r.err.contains(file), r.err)
+        fs.set_mode(file, 384)
+    }
+    r = app_nxpkg_in(base, ["run", archive, "--secret", "TOKEN=file:" + file], base + "/home", none, ["TOKEN"])
+    test.assert_true(r.code == 3 and r.out.contains("| from-file |"), r.both())
+    // Failures: the variable and the form named, never the command, the path nor a value.
+    // The command lines: sh's, cmd.exe's under Windows.
+    var leak : string = "echo leaked >&2; exit 2"
+    var nothing : string = "true"
+    if os.platform() == "windows" {
+        leak = "echo leaked 1>&2 & exit 2"
+        nothing = "rem"
+    }
+    r = app_nxpkg_in(base, ["run", archive, "--secret", "TOKEN=command:" + leak], base + "/home", none, ["TOKEN"])
+    test.assert_true(r.code == 1 and r.err.contains("app 0.2.0: TOKEN (secret) not found: not in the environment, and the command of its reference failed (status 2)"), r.both())
+    test.assert_false(r.err.contains("exit 2"), r.err)
+    r = app_nxpkg_in(base, ["run", archive, "--secret", "TOKEN=command:" + nothing], base + "/home", none, ["TOKEN"])
+    test.assert_true(r.code == 1 and r.err.contains("the command of its reference gave nothing"), r.both())
+    r = app_nxpkg_in(base, ["run", archive, "--secret", "TOKEN=env:NOT_THERE"], base + "/home", none, ["TOKEN", "NOT_THERE"])
+    test.assert_true(r.code == 1 and r.err.contains("the variable of its reference is not set"), r.both())
+    r = app_nxpkg_in(base, ["run", archive, "--secret", "TOKEN=file:" + base + "/missing"], base + "/home", none, ["TOKEN"])
+    test.assert_true(r.code == 1 and r.err.contains("the file of its reference cannot be read"), r.both())
+    // Refused before anything runs: not a reference (never quoted), not a secret.
+    r = app_nxpkg_in(base, ["run", archive, "--secret", "TOKEN=hunter2"], base + "/home", none, ["TOKEN"])
+    test.assert_true(r.code != 0 and r.err.contains("--secret TOKEN: not a reference: a reference is env:<VARIABLE>, file:<path> or command:<command line>"), r.both())
+    test.assert_false(r.err.contains("hunter2"), r.err)
+    r = app_nxpkg_in(base, ["run", archive, "--secret", "LOG_LEVEL=env:X"], base + "/home", none, ["TOKEN"])
+    test.assert_true(r.code != 0 and r.err.contains("--secret LOG_LEVEL: not a secret of app 0.2.0: give it with --env"), r.both())
+    // --print: the reference's form, not resolved (the command would fail).
+    r = app_nxpkg_in(base, ["run", archive, "--secret", "TOKEN=command:exit 9", "--print"], base + "/home", none, ["TOKEN", "LOG_LEVEL"])
+    test.assert_true(r.code == 0 and r.out.contains("TOKEN='<secret: command>'"), r.both())
+    fs.remove_dir(base, true)
+}
+
+/# `name` as tar lists it where the locale is not UTF-8: each byte past 127 as a backslash and three octal digits. #/
+fn octal_escaped(name : string) -> string {
+    var out : string = ""
+    for var b in name.encode_utf8() {
+        if b < 128 {
+            out = out + [b].from_utf8()
+        } else {
+            var v : int32 = cast<int32>(b)
+            out = out + "\\{v / 64}{(v / 8) % 8}{v % 8}"
+        }
+    }
+    return out
+}
+
+fn test_text_outside_ascii_in_the_archive() {
+    // kqp.toml and the tar entry names are UTF-8: a description and a resource name
+    // outside ASCII pack, verify, show and run, and the system's tar reads the name. Windows's
+    // tar (bsdtar) converts every name to the system's code page: it skips `日本.txt` (and exits
+    // 1 for it) and lists in that code page, not in UTF-8. There it extracts the archive, and
+    // `résumé/a.txt` must come out under its name; `日本.txt` is read by the run, which kqapp
+    // extracted.
+    var base : string = pkgkit.tmp()
+    pkgkit.write(base + "/app/koloq.toml", "[package]\nname = \"app\"\nversion = \"0.2.0\"\ntargets = [\"kqx\"]\n\n[env.PK_LANG]\ndescription = \"La langue de l'interface (défaut : français)\"\ndefault = \"fr\"\n")
+    pkgkit.write(base + "/app/resources/résumé/日本.txt", "é€\n")
+    pkgkit.write(base + "/app/resources/résumé/a.txt", "a\n")
+    pkgkit.write(base + "/app/src/main.kq", "program main\n\nimport io\nimport os\nimport resources\n\nfn main() -> int32 {{\n    io.println(os.get_env_or(\"PK_LANG\", \"none\") + \" \" + resources.read_text(\"app\", \"résumé/日本.txt\").trim())\n    return 0\n}}\n")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/app"], base + "/home", 0)
+    var archive : string = base + "/app/target/pack/app-0.2.0.kqp"
+    var none : map<string, string> = {}
+    if os.platform() == "windows" {
+        var into : string = base + "/extracted"
+        fs.mkdir_all(into)
+        var extracted : pkgkit.Run = pkgkit.run_env(["tar", "-xzf", archive, "-C", into], "", none, [])
+        var a : string = into + "/bin/resources/app/résumé/a.txt"
+        test.assert_true(fs.is_file(a) and io.file.read_file(a) == "a\n", extracted.both())
+    } else {
+        var listed : pkgkit.Run = pkgkit.run_env(["tar", "-tzf", archive], "", none, [])
+        // tar writes a name outside ASCII as it is, or -- where the locale is not UTF-8 -- each of
+        // its bytes as `\ooo`; macOS's bsdtar decomposes the name of a pax record first (NFD)
+        var entry : string = "bin/resources/app/résumé/日本.txt"
+        var decomposed : string = unicode.normalize(enum unicode.NormalizationForm.NFD, entry)
+        var shown : string = unicode.normalize(enum unicode.NormalizationForm.NFC, listed.out)
+        test.assert_true(listed.code == 0 and (shown.contains(entry) or listed.out.contains(octal_escaped(entry)) or listed.out.contains(octal_escaped(decomposed))), listed.both())
+    }
+    var r : pkgkit.Run = pkgkit.nxapp_ok(["verify", archive], base + "/home", 0)
+    r = pkgkit.nxapp_ok(["info", archive], base + "/home", 0)
+    test.assert_true(r.out.contains("La langue de l'interface (défaut : français)"), r.both())
+    r = app_nxpkg_in(base, ["run", archive], base + "/home", none, ["PK_LANG"])
+    test.assert_true(r.code == 0, r.both())
+    test.assert_eq<string>(r.out.trim(), "fr é€")
+    fs.remove_dir(base, true)
+}
+
+fn test_an_nxp_toml_not_in_utf8_is_named() {
+    // An archive whose kqp.toml is not UTF-8 (Latin-1, as an older koloq wrote it): every
+    // command says which archive and why, with its usual status.
+    var base : string = pkgkit.tmp()
+    var tar : compress.TarWriter = compress.TarWriter.create(base + "/old.tar")
+    tar.add("kqp.toml", [100, 61, 34, 0xe9, 34, 10])
+    tar.close()
+    io.file.write_bytes(base + "/old.kqp", compress.gzip_compress(io.file.read_bytes(base + "/old.tar"), 9))
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = pkgkit.Run(0, "", "")
+    for var command in ["verify", "info", "run"] {
+        r = app_nxpkg_in(base, [command, base + "/old.kqp"], base + "/home", none, [])
+        test.assert_true(r.code == 1, command + ": " + r.both())
+        test.assert_true(r.err.contains("error: " + base + "/old.kqp: not a valid .kqp: its kqp.toml is not valid UTF-8"), command + ": " + r.err)
+    }
+    fs.remove_dir(base, true)
+}
+
+fn test_an_unknown_key_of_nxp_toml_is_refused() {
+    // A key the format does not have (spec 9.3 rule 9): every reader names it.
+    var base : string = pkgkit.tmp()
+    var tar : compress.TarWriter = compress.TarWriter.create(base + "/odd.tar")
+    tar.add("kqp.toml", "format = 1\nbogus = 1\n".encode_utf8())
+    tar.close()
+    io.file.write_bytes(base + "/odd.kqp", compress.gzip_compress(io.file.read_bytes(base + "/odd.tar"), 9))
+    var none : map<string, string> = {}
+    for var command in ["verify", "info", "run"] {
+        var r : pkgkit.Run = app_nxpkg_in(base, [command, base + "/odd.kqp"], base + "/home", none, [])
+        test.assert_true(r.code == 1, command + ": " + r.both())
+        test.assert_true(r.err.contains("error: " + base + "/odd.kqp: not a valid .kqp: unknown key 'bogus' in the top level of kqp.toml"), command + ": " + r.err)
+    }
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_a_file_runs_with_its_graph_and_its_environment", test_a_file_runs_with_its_graph_and_its_environment)
+    runner.add("test_print_shows_the_run_and_hides_a_secret", test_print_shows_the_run_and_hides_a_secret)
+    runner.add("test_a_secret_given_by_reference", test_a_secret_given_by_reference)
+    runner.add("test_what_is_refused", test_what_is_refused)
+    runner.add("test_a_version_of_the_index_built_for_this_runtime", test_a_version_of_the_index_built_for_this_runtime)
+    runner.add("test_text_outside_ascii_in_the_archive", test_text_outside_ascii_in_the_archive)
+    runner.add("test_an_nxp_toml_not_in_utf8_is_named", test_an_nxp_toml_not_in_utf8_is_named)
+    runner.add("test_an_unknown_key_of_nxp_toml_is_refused", test_an_unknown_key_of_nxp_toml_is_refused)
+    os.exit(runner.run_and_report())
+}

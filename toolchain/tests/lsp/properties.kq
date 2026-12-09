@@ -1,0 +1,397 @@
+/#
+The properties of milestone D on one source file, through the services as the
+server answers them (their JSON):
+
+- definition: every name the analysis gives a declaration of the document has a
+  definition, on the declaration's line, that covers the declaration's name;
+- references: every declaration named in the document has references (its own
+  name included) that cover its name, each name the analysis gives it among
+  them;
+- symbols: every declaration of the file outside a function body -- at the top
+  level or a member -- is a symbol whose selected range covers its name, inside
+  its range;
+- renaming (`--rename <dir>`, a program free of errors): a few declarations of
+  different kinds the server accepts to rename are renamed to a fresh name, the
+  edits applied, and each renamed program written to `<dir>/<k>.kq`, the old
+  and the new name to `<dir>/<k>.names` -- the bench compiles and runs it, its
+  output must be the original's.
+
+A file whose analysis has errors (a module file analysed without its siblings)
+is skipped. Prints `ok <file> names=<n> declarations=<n> symbols=<n> renamed=<n>`,
+`skip <file> <why>`, or a `FAILURE <file> ...` line for each failed check.
+
+Usage: properties [--rename <dir>] <file.kq>
+#/
+program properties
+
+import io
+import io.file
+import os
+import text
+import kqtc.frontend.ast
+import kqtc.lsp.analysis
+import kqtc.lsp.features
+import kqtc.lsp.workspace
+import encoding.json
+
+/# How many declarations of a program are renamed, at most. #/
+const MAX_RENAMES : int32 = 4
+
+fn main() {
+    var argv : array<string, 0> = os.args()
+    var rename_dir : string = ""
+    var path : string = ""
+    var i : int32 = 1
+    while i < argv.len() {
+        if argv[i] == "--rename" and i + 1 < argv.len() {
+            rename_dir = argv[i + 1]
+            i = i + 2
+        } else {
+            path = argv[i]
+            i = i + 1
+        }
+    }
+    if path.len() == 0 {
+        io.println("usage: properties [--rename <dir>] <file.kq>")
+        os.exit(2)
+    }
+    try {
+        check(path, rename_dir)
+    } catch (e : root.Exception) {
+        io.println("FAILURE " + path + " exception: " + e.message)
+    }
+}
+
+/# The failures found, in order. #/
+class Report {
+    var path : string
+    var failures : int32
+
+    fn init(path : string) var {
+        self.path = path
+        self.failures = 0
+    }
+
+    fn fail(why : string) var {
+        self.failures = self.failures + 1
+        if self.failures <= 20 {
+            io.println("FAILURE " + self.path + " " + why)
+        }
+    }
+}
+
+fn check(path : string, rename_dir : string) {
+    var written : string = io.file.read_bytes(path).from_utf8()
+    var uri : string = kqtc.lsp.workspace.uri_of(path)
+    var none : map<string, string> = {}
+    // A file of a module: with the other files of its unit, the file's own lines checked.
+    var a : kqtc.lsp.analysis.Analysis = kqtc.lsp.analysis.analyse_document(uri, 1, written, path, kqtc.lsp.analysis.default_imports(), none)
+    var source : string = a.text
+    var first_line : int32 = 1
+    var last_line : int32 = a.text_lines.len()
+    if a.in_unit() {
+        first_line = a.unit_starts[a.document] + 1
+        last_line = a.unit_ends[a.document]
+    }
+    if not a.complete {
+        io.println("skip " + path + " analysis incomplete: " + a.failure)
+        return
+    }
+    if a.error_count() > 0 {
+        io.println("skip " + path + " errors={a.error_count()}")
+        return
+    }
+    var r : Report = Report(path)
+    var e : enum kqtc.lsp.workspace.PositionEncoding = kqtc.lsp.workspace.PositionEncoding.UTF16
+    var starts : array<int32, 0> = line_starts(source)
+    var libraries : kqtc.lsp.features.LibraryDocs = kqtc.lsp.features.LibraryDocs(kqtc.lsp.analysis.default_imports().lib_dirs)
+    var no_sources : array<string, 0> = []
+
+    // Definition, and the names of each declaration of the document.
+    var names : int32 = 0
+    var named : map<int32, array<int64, 0>> = {}
+    var order : array<int32, 0> = []
+    for var n in a.names_in_order() {
+        if a.tree.lines[n] < first_line or a.tree.lines[n] > last_line {
+            continue
+        }
+        var d : int32 = kqtc.lsp.features.named_declaration(a, n)
+        if d < 0 or not kqtc.lsp.features.in_document(a, d) {
+            continue
+        }
+        names = names + 1
+        var key : int64 = (cast<int64>(a.tree.lines[n] - 1) << 32) | cast<int64>(a.name_column_of(n))
+        if not named.contains(d) {
+            named[d] = []
+            order.append(d)
+        }
+        var list : array<int64, 0> = named[d]
+        list.append(key)
+        named[d] = list
+        var offset : int32 = starts[a.tree.lines[n] - 1] + a.name_column_of(n)
+        var target : int32 = a.declaration_of(n)
+        var loc : encoding.json.JsonValue = kqtc.lsp.features.definition(a, offset, e, libraries, no_sources)
+        if loc.is_null() {
+            r.fail("definition: none for '" + a.tree.texts[n] + "' at {a.tree.lines[n]}:{a.tree.columns[n]}")
+            continue
+        }
+        var range : encoding.json.JsonValue = loc.get("range")
+        var at_line : int64 = range.get("start").get("line").as_int()
+        if at_line != cast<int64>(a.tree.lines[target] - 1) or covered(source, starts, range) != a.sema.name_of(target) {
+            r.fail("definition: '" + a.tree.texts[n] + "' at {a.tree.lines[n]}:{a.tree.columns[n]} goes to line {at_line + 1} '" + covered(source, starts, range) + "', not '" + a.sema.name_of(target) + "' line {a.tree.lines[target]}")
+        }
+    }
+
+    // References.
+    for var d in order {
+        var first : int64 = named[d][0]
+        var offset : int32 = starts[cast<int32>(first >> 32)] + cast<int32>(first & 0xFFFFFFFF)
+        var refs : encoding.json.JsonValue = kqtc.lsp.features.references(a, offset, e, true)
+        if refs.is_null() {
+            r.fail("references: none for '" + a.sema.name_of(d) + "'")
+            continue
+        }
+        var given : map<int64, bool> = {}
+        var j : int32 = 0
+        while j < refs.len() {
+            var range : encoding.json.JsonValue = refs.at(j).get("range")
+            var start : encoding.json.JsonValue = range.get("start")
+            var line : int32 = cast<int32>(start.get("line").as_int())
+            if covered(source, starts, range) != a.sema.name_of(d) {
+                r.fail("references: of '" + a.sema.name_of(d) + "' covers '" + covered(source, starts, range) + "' at line {line + 1}")
+            }
+            var column : int32 = position_offset(source, starts, start) - starts[line]
+            given[(cast<int64>(line) << 32) | cast<int64>(column)] = true
+            j = j + 1
+        }
+        for var key in named[d] {
+            if not given.contains(key) {
+                r.fail("references: of '" + a.sema.name_of(d) + "' miss line {(key >> 32) + 1}")
+            }
+        }
+    }
+
+    // Symbols.
+    var symbols : encoding.json.JsonValue = kqtc.lsp.features.document_symbols(a, e)
+    var selected : map<int32, string> = {}
+    var count : int32 = collect_symbols(source, starts, symbols, selected, r)
+    var declarations : int32 = 0
+    var n : int32 = 0
+    while n < a.own_nodes {
+        if expected_symbol(a, n) and a.tree.lines[n] >= first_line and a.tree.lines[n] <= last_line {
+            declarations = declarations + 1
+            var name : string = kqtc.lsp.features.symbol_name(a, n)
+            var line : int32 = a.tree.lines[n] - 1
+            var at : int32 = -1
+            if line < starts.len() {
+                at = kqtc.lsp.analysis.word_at(line_text(source, starts, line), kqtc.lsp.features.selected_name(name), a.tree.columns[n] - 1)
+            }
+            if at < 0 or not selected.contains(starts[line] + at) or selected[starts[line] + at] != name {
+                r.fail("symbols: '" + name + "' of line {line + 1} is not a symbol")
+            }
+        }
+        n = n + 1
+    }
+
+    // Renaming.
+    var renamed : int32 = 0
+    if rename_dir.len() > 0 and is_program(a) {
+        renamed = rename_some(a, source, starts, order, named, rename_dir, r)
+    }
+    if r.failures == 0 {
+        io.println("ok " + path + " names={names} declarations={declarations} symbols={count} renamed={renamed}")
+    }
+}
+
+/# Whether the document is a program. #/
+fn is_program(a : kqtc.lsp.analysis.Analysis) -> bool {
+    var n : int32 = 0
+    while n < a.own_nodes {
+        if a.tree.kinds[n] == kqtc.frontend.ast.NodeKind.PROGRAM_DECL {
+            return true
+        }
+        n = n + 1
+    }
+    return false
+}
+
+/# The character each line of `source` starts at. #/
+fn line_starts(source : string) -> array<int32, 0> {
+    var out : array<int32, 0> = [0]
+    var i : int32 = 0
+    while i < source.len() {
+        if source.char_at(i) == '\n' {
+            out.append(i + 1)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/# The line `line` (from 0) of `source`, without its end. #/
+fn line_text(source : string, starts : array<int32, 0>, line : int32) -> string {
+    var end : int32 = source.len()
+    if line + 1 < starts.len() {
+        end = starts[line + 1] - 1
+    }
+    return source.substring(starts[line], end)
+}
+
+/# The text of `source` a protocol range covers (its positions in UTF-16). #/
+fn covered(source : string, starts : array<int32, 0>, range : encoding.json.JsonValue) -> string {
+    var first : int32 = position_offset(source, starts, range.get("start"))
+    var last : int32 = position_offset(source, starts, range.get("end"))
+    if last < first {
+        return "<backwards>"
+    }
+    return source.substring(first, last)
+}
+
+/# Note the selected range of each symbol of `symbols` and its children (by the character it starts at); check it is inside the range; how many symbols. #/
+fn collect_symbols(source : string, starts : array<int32, 0>, symbols : encoding.json.JsonValue, var selected : map<int32, string>, var r : Report) -> int32 {
+    var count : int32 = 0
+    var i : int32 = 0
+    while i < symbols.len() {
+        var s : encoding.json.JsonValue = symbols.at(i)
+        var name : string = s.get("name").as_string()
+        var sel : encoding.json.JsonValue = s.get("selectionRange")
+        var whole : encoding.json.JsonValue = s.get("range")
+        var sel_first : int32 = position_offset(source, starts, sel.get("start"))
+        var sel_last : int32 = position_offset(source, starts, sel.get("end"))
+        if sel_first < position_offset(source, starts, whole.get("start")) or sel_last > position_offset(source, starts, whole.get("end")) {
+            r.fail("symbols: the selection of '" + name + "' is outside its range")
+        }
+        if covered(source, starts, sel) != kqtc.lsp.features.selected_name(name) {
+            r.fail("symbols: '" + name + "' selects '" + covered(source, starts, sel) + "'")
+        }
+        selected[sel_first] = name
+        count = count + 1
+        if s.has("children") {
+            count = count + collect_symbols(source, starts, s.get("children"), selected, r)
+        }
+        i = i + 1
+    }
+    return count
+}
+
+/# The character a protocol position (UTF-16) is at in `source`, its lines starting at `starts`. #/
+fn position_offset(source : string, starts : array<int32, 0>, p : encoding.json.JsonValue) -> int32 {
+    var line : int32 = cast<int32>(p.get("line").as_int())
+    var units : int32 = cast<int32>(p.get("character").as_int())
+    if line >= starts.len() {
+        return source.len()
+    }
+    var at : int32 = starts[line]
+    var counted : int32 = 0
+    while at < source.len() and counted < units and source.char_at(at) != '\n' {
+        counted = counted + kqtc.lsp.workspace.units_of(source.char_at(at), kqtc.lsp.workspace.PositionEncoding.UTF16)
+        at = at + 1
+    }
+    return at
+}
+
+/# Whether the node `n` is a declaration the symbols must show: of the file, outside any function body, named. #/
+fn expected_symbol(a : kqtc.lsp.analysis.Analysis, n : int32) -> bool {
+    if a.tree.lines[n] <= 0 or kqtc.lsp.features.symbol_kind(a, n) == 0 {
+        return false
+    }
+    var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[n]
+    if (k == kqtc.frontend.ast.NodeKind.STRUCT_DECL or k == kqtc.frontend.ast.NodeKind.ENUM_DECL) and a.tree.child(n, kqtc.frontend.ast.Role.NAME) < 0 {
+        return false
+    }
+    var p : int32 = a.tree.parents[n]
+    while p >= 0 {
+        var pk : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[p]
+        if pk == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or pk == kqtc.frontend.ast.NodeKind.OPERATOR_DECL
+                or pk == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR or pk == kqtc.frontend.ast.NodeKind.LAMBDA {
+            return false
+        }
+        if pk != kqtc.frontend.ast.NodeKind.ROOT and pk != kqtc.frontend.ast.NodeKind.PROGRAM_DECL and pk != kqtc.frontend.ast.NodeKind.MODULE_DECL
+                and pk != kqtc.frontend.ast.NodeKind.BLOCK and pk != kqtc.frontend.ast.NodeKind.CLASS_BLOCK and pk != kqtc.frontend.ast.NodeKind.CLASS_MEMBER
+                and pk != kqtc.frontend.ast.NodeKind.CLASS_DECL and pk != kqtc.frontend.ast.NodeKind.STRUCT_DECL and pk != kqtc.frontend.ast.NodeKind.ENUM_DECL
+                and pk != kqtc.frontend.ast.NodeKind.TYPEDEF_DECL and pk != kqtc.frontend.ast.NodeKind.TYPE_STRUCT and pk != kqtc.frontend.ast.NodeKind.TYPE_ENUM
+                and pk != kqtc.frontend.ast.NodeKind.EXTENSION_DECL {
+            // Inside an expression or a type: not a declaration of the file.
+            return false
+        }
+        p = a.tree.parents[p]
+    }
+    return true
+}
+
+/# The kind of renaming a declaration stands for: one of each is tried. #/
+fn rename_kind(a : kqtc.lsp.analysis.Analysis, d : int32) -> string {
+    var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[d]
+    if kqtc.lsp.features.class_of_member(a, d) >= 0 {
+        return "member"
+    }
+    if k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+        return "function"
+    }
+    if k == kqtc.frontend.ast.NodeKind.VAR_DECL or k == kqtc.frontend.ast.NodeKind.ARGUMENT {
+        return "variable"
+    }
+    return "type"
+}
+
+/#
+Rename up to `MAX_RENAMES` declarations of the program, one of each kind, as
+the server would, and write each renamed program to `<dir>/<k>.kq`.
+#/
+fn rename_some(var a : kqtc.lsp.analysis.Analysis, source : string, starts : array<int32, 0>, order : array<int32, 0>,
+               named : map<int32, array<int64, 0>>, dir : string, var r : Report) -> int32 {
+    var done : int32 = 0
+    var kinds : map<string, bool> = {}
+    for var d in order {
+        if done >= MAX_RENAMES {
+            break
+        }
+        var kind : string = rename_kind(a, d)
+        if kinds.contains(kind) {
+            continue
+        }
+        var first : int64 = named[d][0]
+        var offset : int32 = starts[cast<int32>(first >> 32)] + cast<int32>(first & 0xFFFFFFFF)
+        var target : kqtc.lsp.features.RenameTarget = kqtc.lsp.features.rename_target(a, offset)
+        if target.refusal.len() > 0 or target.declaration != d {
+            continue
+        }
+        var fresh : string = "zz" + a.sema.name_of(d) + "_r"
+        if kqtc.lsp.features.new_name_refusal(a, d, fresh).len() > 0 {
+            continue
+        }
+        var edit : encoding.json.JsonValue = kqtc.lsp.features.rename_edit(a, d, fresh, kqtc.lsp.workspace.PositionEncoding.UTF16)
+        var edits : encoding.json.JsonValue = edit.get("changes").get(a.uri)
+        var out : string = apply_edits(source, edits)
+        var file : io.file.File = io.file.open(dir + "/{done}.kq", io.file.FileMode.WRITE)
+        _ = file.write(out)
+        file.close()
+        // The names, for the output: a program may print its own source (a stack trace).
+        var names : io.file.File = io.file.open(dir + "/{done}.names", io.file.FileMode.WRITE)
+        _ = names.write(a.sema.name_of(d) + " " + fresh + "\n")
+        names.close()
+        io.println("renamed {done} " + kind + " '" + a.sema.name_of(d) + "' -> '" + fresh + "' ({edits.len()} edits)")
+        kinds[kind] = true
+        done = done + 1
+    }
+    return done
+}
+
+/# `source` with the text edits `edits` applied (each on one line, in the order of the text). #/
+fn apply_edits(source : string, edits : encoding.json.JsonValue) -> string {
+    var starts : array<int32, 0> = line_starts(source)
+    var parts : array<string, 0> = []
+    var at : int32 = 0
+    var i : int32 = 0
+    while i < edits.len() {
+        var range : encoding.json.JsonValue = edits.at(i).get("range")
+        var first : int32 = position_offset(source, starts, range.get("start"))
+        var last : int32 = position_offset(source, starts, range.get("end"))
+        parts.append(source.substring(at, first))
+        parts.append(edits.at(i).get("newText").as_string())
+        at = last
+        i = i + 1
+    }
+    parts.append(source.substring(at, source.len()))
+    return parts.join("")
+}

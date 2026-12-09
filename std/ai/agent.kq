@@ -1,0 +1,1117 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Agents: `AgentLoop`, the plumbing every agent needs (history, tools, a bounded loop, a token
+budget, compaction of the context, approval of tool calls, events), and `Agent`, the actor
+that runs one.
+
+`AgentLoop` is an ordinary class: a script or a test runs a whole turn with `run`, and
+customizes it by overriding its hooks (`on_tool_call`, `on_reply`, `on_budget_exceeded`,
+`on_compaction`). `Agent` is an actor that holds an `AgentLoop`, given at spawn with `mov`:
+`ask` runs a turn and replies with its text; `start` replies at once with a turn id and
+runs the turn one step per message, so that `cancel`, `status` and `approve` are handled
+between two steps, and sends what happens to an `AgentObserver`.
+
+The hooks are on the loop, not on the actor: every method of an actor class is a message
+(spec 11.1), so an actor cannot ask itself a question and use the answer in the same step.
+A subclass of `Agent` adds messages; a subclass of `AgentLoop` changes behavior.
+
+**Experimental**: this part of the module may change between versions of the toolchain.
+@since 1.0
+@example
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    model.add_text("Four.")
+    var loop : ai.AgentLoop = ai.AgentLoop(model, "Answer in one word.")
+    var agent : ai.Agent = spawn<ai.Agent>(mov loop)
+    var answer : string = await agent.ask("2 + 2?")     // "Four."
+#/
+module ai
+
+import root
+import stdext
+import encoding.json
+import ai.schema
+
+/# What an `AgentEvent` tells. @since 1.0 #/
+export enum AgentEventKind {
+    /# A turn began. #/
+    TURN_START,
+    /# The model wrote text. #/
+    TEXT,
+    /# The model reasoned. #/
+    THINKING,
+    /# The model called a tool. #/
+    TOOL_CALL,
+    /# A tool call gave its result. #/
+    TOOL_RESULT,
+    /# A tool call waits for a person's decision. #/
+    PERMISSION,
+    /# The older messages were replaced by a summary. #/
+    COMPACTION,
+    /# The turn ended. #/
+    TURN_END
+}
+
+/#
+One thing that happened during a turn. Strings only, so that it crosses to an observer as
+it is.
+@since 1.0
+#/
+export struct AgentEvent {
+    /# What happened. #/
+    kind : enum AgentEventKind,
+    /# TURN_START: the question; TEXT, THINKING: the text; TOOL_RESULT: the result; COMPACTION: the summary; TURN_END: the status's name. #/
+    text : string,
+    /# TOOL_CALL, TOOL_RESULT, PERMISSION: the call's id. #/
+    tool_id : string,
+    /# TOOL_CALL, TOOL_RESULT, PERMISSION: the tool's name. #/
+    tool_name : string,
+    /# TOOL_CALL, PERMISSION: the arguments as JSON; TOOL_RESULT: "error" when the tool failed. #/
+    detail : string
+}
+
+/# How a turn ended. @since 1.0 #/
+export enum TurnStatus {
+    /# The model answered without a tool call. #/
+    DONE,
+    /# Stopped by `cancel`. #/
+    CANCELLED,
+    /# The model failed (`error` says why). #/
+    FAILED,
+    /# The token budget was used up. #/
+    BUDGET,
+    /# The model still called tools after the most steps allowed. #/
+    MAX_STEPS
+}
+
+/#
+The name of a turn's status.
+@param s  A status.
+@returns  Its name: "done", "cancelled", "failed", "budget", "max_steps".
+@since 1.0
+#/
+export fn turn_status_name(s : enum TurnStatus) -> string {
+    match (s) {
+        TurnStatus.DONE: return "done"
+        TurnStatus.CANCELLED: return "cancelled"
+        TurnStatus.FAILED: return "failed"
+        TurnStatus.BUDGET: return "budget"
+        TurnStatus.MAX_STEPS: return "max_steps"
+    }
+    return "done"
+}
+
+/# The end of a turn. @since 1.0 #/
+export struct TurnResult {
+    /# The turn's id (`Agent`: the one `start` returned; `AgentLoop.run`: 0). #/
+    turn : int64,
+    /# How it ended. #/
+    status : enum TurnStatus,
+    /# The model's last text. #/
+    text : string,
+    /# Why it failed, or "". #/
+    error : string,
+    /# Calls to the model in the turn. #/
+    steps : int32,
+    /# Tokens read in the turn. #/
+    input_tokens : int64,
+    /# Tokens written in the turn. #/
+    output_tokens : int64
+}
+
+/# Where an agent stands. @since 1.0 #/
+export struct AgentStatus {
+    /# `true` during a turn. #/
+    running : bool,
+    /# The current or last turn's id; 0 before the first. #/
+    turn : int64,
+    /# Calls to the model in the current or last turn. #/
+    steps : int32,
+    /# Tool calls waiting for an approval. #/
+    waiting : int32,
+    /# Tokens read since the agent started (or `reset`). #/
+    input_tokens : int64,
+    /# Tokens written since the agent started (or `reset`). #/
+    output_tokens : int64
+}
+
+/# Where an `AgentLoop` is in its turn. @since 1.0 #/
+export enum LoopState {
+    /# No turn: `begin` starts one. #/
+    IDLE,
+    /# The next step calls the model. #/
+    CALL_MODEL,
+    /# The next step runs the tool calls of the last reply. #/
+    RUN_TOOLS,
+    /# Tool calls wait for `decide`. #/
+    WAITING,
+    /# The turn is over: `result` tells how. #/
+    DONE
+}
+
+/#
+A call to the model that an `AgentLoop` waits for: what to send, to the model at hand or to a
+service (`next_request`). Its answer comes back by `take_reply`, or `take_failure`.
+@field chat        The conversation to complete.
+@field tools       The tools offered, as values.
+@field settings    The settings of the call.
+@field compaction  The call summarizes the older history (no tool is offered); its reply
+                   replaces that history.
+@since 1.0
+#/
+export struct ModelRequest {
+    chat : Chat,
+    tools : array<struct ToolSpec>,
+    settings : struct Settings,
+    compaction : bool
+}
+
+/# The default most calls to the model in one turn. @since 1.0 #/
+export const DEFAULT_MAX_STEPS : int32 = 16
+
+/# What a refused tool call gives the model. @since 1.0 #/
+export const REFUSED_CALL : string = "The person refused this tool call."
+
+/#
+The loop of an agent: its conversation, its tools, and a turn run step by step (`begin`,
+then `step` until it returns `true`) or at once (`run`). Each step calls the model once, or
+runs the tool calls of its last reply. A tool call runs when `on_tool_call` allows it, or a
+`decide` does; refused, it gives the model `REFUSED_CALL`.
+@since 1.0
+@example
+    var loop : ai.AgentLoop = ai.AgentLoop(model, "You are terse.")
+    loop.add_tool(WeatherTool())
+    var r : struct ai.TurnResult = loop.run("Weather in Paris?")
+    io.println(r.text)
+#/
+export class AgentLoop {
+    private var model : Model
+    private var history : Chat
+    private var box : Toolbox
+    private var current : enum LoopState
+    private var pending : array<ToolCall>
+    private var decided : array<bool>
+    private var allowed : array<bool>
+    private var announced : array<bool>
+    private var events : array<struct AgentEvent>
+    private var ask_mode : bool
+    private var always : array<string>
+    private var steps : int32
+    private var most_steps : int32
+    private var budget : int64
+    private var compact_after : int32
+    private var compact_keep : int32
+    private var total_in : int64
+    private var total_out : int64
+    private var turn_in : int64
+    private var turn_out : int64
+    private var last_text : string
+    private var end_status : enum TurnStatus
+    private var end_error : string
+    // A compaction due: the conversation that asks for the summary, and where the kept
+    // history starts; `compact_cut` is 0 when none is due.
+    private var compact_asking : Chat
+    private var compact_cut : int32
+
+    /#
+    @param model   The model; the loop keeps it (a `var` parameter: calls change it).
+    @param system  The system prompt.
+    #/
+    fn init(var model : Model, system : string = "") {
+        self.model = model
+        self.history = Chat(system)
+        self.box = Toolbox()
+        self.current = LoopState.IDLE
+        self.pending = []
+        self.decided = []
+        self.allowed = []
+        self.announced = []
+        self.events = []
+        self.ask_mode = false
+        self.always = []
+        self.steps = 0
+        self.most_steps = DEFAULT_MAX_STEPS
+        self.budget = 0
+        self.compact_after = 0
+        self.compact_keep = 0
+        self.total_in = 0
+        self.total_out = 0
+        self.turn_in = 0
+        self.turn_out = 0
+        self.last_text = ""
+        self.end_status = TurnStatus.DONE
+        self.end_error = ""
+        self.compact_asking = Chat("")
+        self.compact_cut = 0
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hooks.
+    // -----------------------------------------------------------------------------------
+
+    /#
+    Whether a tool call may run without asking. The default allows every call. Refused here,
+    the call waits for `decide` when the loop asks (`set_ask(true)`, what `Agent.start`
+    does), and is refused otherwise.
+    @param call  The call.
+    @returns     `true` to run it.
+    #/
+    virtual fn on_tool_call(call : ToolCall) var -> bool {
+        return true
+    }
+
+    /#
+    Called with each reply of the model, once it is in the history.
+    @param reply  The reply.
+    #/
+    virtual fn on_reply(reply : Reply) var {
+    }
+
+    /# Called when a turn stops because the token budget is used up. #/
+    virtual fn on_budget_exceeded() var {
+    }
+
+    /#
+    Called when the older messages were replaced by a summary.
+    @param summary  The summary.
+    #/
+    virtual fn on_compaction(summary : string) var {
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Settings.
+    // -----------------------------------------------------------------------------------
+
+    /# The conversation. @returns The history. #/
+    fn chat() -> Chat { return self.history }
+
+    /# The tools. @returns The toolbox. #/
+    fn tools() -> Toolbox { return self.box }
+
+    /# The model's name. @returns Its name. #/
+    fn model_name() -> string { return self.model.name() }
+
+    /#
+    Adds a tool; one of the same name is replaced.
+    @param t  The tool.
+    #/
+    fn add_tool(t : Tool) var {
+        self.box.add(t)
+    }
+
+    /#
+    Adds tools.
+    @param tools  The tools.
+    #/
+    fn add_tools(tools : array<Tool>) var {
+        self.box.add_all(tools)
+    }
+
+    /#
+    The most calls to the model in one turn (`DEFAULT_MAX_STEPS`).
+    @param n  The number, at least 1.
+    #/
+    fn set_max_steps(n : int32) var {
+        self.most_steps = n < 1 ? 1 : n
+    }
+
+    /#
+    A budget of tokens, read and written, from now on: a turn stops before a call that would
+    start beyond it. 0 (the default) is no budget.
+    @param tokens  The budget.
+    #/
+    fn set_budget(tokens : int64) var {
+        self.budget = tokens
+    }
+
+    /#
+    Compaction: when a turn begins with more than `max_messages` messages, the older ones are
+    summarized by the model, and the summary replaces them; the last `keep` messages or so
+    stay as they are (the cut is moved to a question of the person, so that no tool result
+    is left without its call). 0 (the default) never compacts.
+    @param max_messages  The most messages before a turn.
+    @param keep          How many to keep at least.
+    #/
+    fn set_compaction(max_messages : int32, keep : int32) var {
+        self.compact_after = max_messages
+        self.compact_keep = keep
+    }
+
+    /#
+    Whether a call `on_tool_call` refuses waits for `decide` (`true`) or is refused (`false`,
+    the default).
+    @param on  The choice.
+    #/
+    fn set_ask(on : bool) var {
+        self.ask_mode = on
+    }
+
+    /#
+    Allows every later call of a tool without asking (an "always allow").
+    @param tool  The tool's name.
+    #/
+    fn allow_always(tool : string) var {
+        if not self.always.contains(tool) {
+            self.always.append(tool)
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // The turn.
+    // -----------------------------------------------------------------------------------
+
+    /# Where the turn is. @returns The state. #/
+    fn state() -> enum LoopState { return self.current }
+
+    /# The calls to the model in the current or last turn. @returns Their number. #/
+    fn step_count() -> int32 { return self.steps }
+
+    /# The tokens read since the start or `reset`. @returns Their number. #/
+    fn input_tokens() -> int64 { return self.total_in }
+
+    /# The tokens written since the start or `reset`. @returns Their number. #/
+    fn output_tokens() -> int64 { return self.total_out }
+
+    /#
+    Starts a turn: compacts the history if it is due, then adds the question.
+    @param question  The person's message.
+    @throws LlmException  When a turn is under way.
+    #/
+    fn begin(question : string) var {
+        if self.current != LoopState.IDLE and self.current != LoopState.DONE {
+            throw LlmException("a turn is under way")
+        }
+        self.steps = 0
+        self.turn_in = 0
+        self.turn_out = 0
+        self.last_text = ""
+        self.end_status = TurnStatus.DONE
+        self.end_error = ""
+        self.pending = []
+        self.__event(AgentEventKind.TURN_START, question, "", "", "")
+        self.__prepare_compaction()
+        self.history.user(question)
+        self.__enter_call()
+    }
+
+    /#
+    Runs one step: a call to the model, or the tool calls of its last reply.
+    @returns  `true` when the turn is over (`result`); `false` when there is more to do, or
+              when calls wait for `decide` (`state()` is then `WAITING`).
+    #/
+    fn step() var -> bool {
+        if self.current == LoopState.CALL_MODEL {
+            if self.compact_cut > 0 {
+                self.__call_now()
+            }
+            if self.current == LoopState.CALL_MODEL {
+                self.__call_now()
+            }
+            return self.current == LoopState.DONE
+        }
+        if self.current == LoopState.RUN_TOOLS or self.current == LoopState.WAITING {
+            return self.__run_tools()
+        }
+        return self.current == LoopState.DONE
+    }
+
+    /#
+    The call to the model the loop waits for, in state `CALL_MODEL`: to send to the model, or
+    to a service whose answer comes back in a message. The answer is given to `take_reply`
+    (or `take_failure`); `step` then goes on. A due compaction of the history comes first, as
+    a request of its own (`compaction`). `step` does all this itself with the loop's model.
+    @returns  The request.
+    @throws LlmException  When the loop is not in state `CALL_MODEL`.
+    #/
+    fn next_request() -> struct ModelRequest {
+        if self.current != LoopState.CALL_MODEL {
+            throw LlmException("the loop calls no model now: its state is not CALL_MODEL")
+        }
+        if self.compact_cut > 0 {
+            return { chat: self.compact_asking, tools: [], settings: settings(), compaction: true }
+        }
+        var specs : array<struct ToolSpec> = []
+        for var t in self.box.tools() {
+            specs.append(__spec_of(t))
+        }
+        return { chat: self.history, tools: specs, settings: settings(), compaction: false }
+    }
+
+    /#
+    The answer to `next_request`: a summary replaces the older history, or the reply goes on
+    the turn -- its text, and the tool calls `step` then runs.
+    @param reply  The model's reply.
+    @throws LlmException  When the loop is not in state `CALL_MODEL`.
+    #/
+    fn take_reply(reply : Reply) var {
+        if self.current != LoopState.CALL_MODEL {
+            throw LlmException("the loop waits for no reply: its state is not CALL_MODEL")
+        }
+        if self.compact_cut > 0 {
+            self.__count(reply.usage())
+            self.__apply_compaction(reply.text())
+            return
+        }
+        self.steps = self.steps + 1
+        self.__take(reply)
+    }
+
+    /#
+    The call of `next_request` failed: a compaction is given up (the history stays whole), a
+    call of the turn ends it, `FAILED`, with the exception's message.
+    @param e  What the call raised.
+    @throws LlmException  When the loop is not in state `CALL_MODEL`.
+    #/
+    fn take_failure(e : LlmException) var {
+        if self.current != LoopState.CALL_MODEL {
+            throw LlmException("the loop waits for no reply: its state is not CALL_MODEL")
+        }
+        if self.compact_cut > 0 {
+            self.compact_cut = 0
+            return
+        }
+        self.steps = self.steps + 1
+        self.__fail_call(e)
+    }
+
+    /#
+    The calls that wait for a decision.
+    @returns  Their ids.
+    #/
+    fn waiting_calls() -> array<string> {
+        var out : array<string> = []
+        if self.current != LoopState.WAITING {
+            return out
+        }
+        var i : int32 = 0
+        while i < self.pending.len() {
+            if not self.decided[i] {
+                out.append(self.pending[i].id())
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /#
+    The tool of a waiting call.
+    @param call_id  The call's id.
+    @returns        Its tool's name, or "".
+    #/
+    fn tool_of(call_id : string) -> string {
+        for var c in self.pending {
+            if c.id() == call_id {
+                return c.name()
+            }
+        }
+        return ""
+    }
+
+    /#
+    Decides a waiting call.
+    @param call_id  The call's id.
+    @param allow    `true` to run it.
+    @returns        `false` when no call waits with that id.
+    #/
+    fn decide(call_id : string, allow : bool) var -> bool {
+        var i : int32 = 0
+        while i < self.pending.len() {
+            if self.pending[i].id() == call_id and not self.decided[i] {
+                self.decided[i] = true
+                self.allowed[i] = allow
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /#
+    Ends the turn now (`CANCELLED`). Calls of the last reply that did not run get a result
+    that says so, so that the history stays one the model accepts.
+    #/
+    fn cancel() var {
+        if self.current == LoopState.IDLE or self.current == LoopState.DONE {
+            return
+        }
+        if self.current == LoopState.RUN_TOOLS or self.current == LoopState.WAITING {
+            var results : array<ToolResult> = []
+            for var c in self.pending {
+                var r : ToolResult = ToolResult.error("The turn was cancelled before this call ran.")
+                r.set_call_id(c.id())
+                results.append(r)
+            }
+            self.history.tool_results(results)
+        }
+        self.__finish(TurnStatus.CANCELLED, "")
+    }
+
+    /#
+    The events since the last call, in order.
+    @returns  The events; the loop forgets them.
+    #/
+    fn drain_events() var -> array<struct AgentEvent> {
+        var out : array<struct AgentEvent> = self.events
+        self.events = []
+        return out
+    }
+
+    /#
+    How the last turn ended.
+    @param turn  The id to give it.
+    @returns     The result.
+    #/
+    fn result(turn : int64) -> struct TurnResult {
+        return { turn: turn, status: self.end_status, text: self.last_text, error: self.end_error, steps: self.steps, input_tokens: self.turn_in, output_tokens: self.turn_out }
+    }
+
+    /#
+    Runs a whole turn. A call `on_tool_call` refuses is refused (no one is asked).
+    @param question  The person's message.
+    @returns         How it ended (`turn` is 0).
+    #/
+    fn run(question : string) var -> struct TurnResult {
+        var asking : bool = self.ask_mode
+        self.ask_mode = false
+        self.begin(question)
+        while not self.step() {
+        }
+        self.ask_mode = asking
+        return self.result(0)
+    }
+
+    /#
+    Runs a whole turn and gives its text.
+    @param question  The person's message.
+    @returns         The model's last text.
+    @throws LlmException  When the turn did not end with an answer.
+    #/
+    fn ask(question : string) var -> string {
+        var r : struct TurnResult = self.run(question)
+        if r.status != TurnStatus.DONE {
+            var why : string = r.error.len() > 0 ? r.error : turn_status_name(r.status)
+            throw LlmException("the turn ended: " + why)
+        }
+        return r.text
+    }
+
+    /# Forgets the conversation (the system prompt stays) and the token counts. #/
+    fn reset() var {
+        self.history = Chat(self.history.system())
+        self.current = LoopState.IDLE
+        self.pending = []
+        self.events = []
+        self.steps = 0
+        self.total_in = 0
+        self.total_out = 0
+        self.turn_in = 0
+        self.turn_out = 0
+        self.last_text = ""
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Inside.
+    // -----------------------------------------------------------------------------------
+
+    private fn __event(kind : enum AgentEventKind, text : string, id : string, tool : string, detail : string) var {
+        self.events.append({ kind: kind, text: text, tool_id: id, tool_name: tool, detail: detail })
+    }
+
+    private fn __finish(status : enum TurnStatus, error : string) var {
+        self.end_status = status
+        self.end_error = error
+        self.current = LoopState.DONE
+        self.pending = []
+        self.__event(AgentEventKind.TURN_END, turn_status_name(status), "", "", error)
+    }
+
+    private fn __count(u : Usage) var {
+        self.total_in = self.total_in + u.input_tokens
+        self.total_out = self.total_out + u.output_tokens
+        self.turn_in = self.turn_in + u.input_tokens
+        self.turn_out = self.turn_out + u.output_tokens
+    }
+
+    // The turn goes to the model, unless its steps or its budget are used up.
+    private fn __enter_call() var {
+        if self.steps >= self.most_steps {
+            self.__finish(TurnStatus.MAX_STEPS, "the model still calls tools after " + self.most_steps.to_string() + " steps")
+            return
+        }
+        if self.budget > 0 and self.total_in + self.total_out >= self.budget {
+            self.on_budget_exceeded()
+            self.__finish(TurnStatus.BUDGET, "the budget of " + self.budget.to_string() + " tokens is used up")
+            return
+        }
+        self.current = LoopState.CALL_MODEL
+    }
+
+    // `next_request` sent to the loop's own model, its answer taken.
+    private fn __call_now() var {
+        val request : struct ModelRequest = self.next_request()
+        var reply : Reply = Reply(Message(Role.ASSISTANT, []), StopReason.OTHER, Usage(0, 0), encoding.json.json_null())
+        try {
+            if request.compaction {
+                reply = self.model.complete(request.chat)
+            } else {
+                reply = self.model.complete(request.chat, self.box)
+            }
+        } catch (e : root.Exception) {
+            if request.compaction {
+                self.compact_cut = 0
+                return
+            }
+            self.steps = self.steps + 1
+            var why : string = e.message
+            if why.len() == 0 {
+                why = e.to_string()
+            }
+            self.__finish(TurnStatus.FAILED, why)
+            return
+        }
+        self.take_reply(reply)
+    }
+
+    private fn __fail_call(e : LlmException) var {
+        var why : string = e.message
+        if why.len() == 0 {
+            why = e.to_string()
+        }
+        self.__finish(TurnStatus.FAILED, why)
+    }
+
+    // A reply of the turn: counted, kept, its text and its tool calls.
+    private fn __take(reply : Reply) var {
+        self.__count(reply.usage())
+        self.history.append(reply)
+        self.on_reply(reply)
+        for var b in reply.message().blocks() {
+            if b.kind() == BlockKind.THINKING {
+                self.__event(AgentEventKind.THINKING, b.text(), "", "", "")
+            }
+        }
+        val text : string = reply.text()
+        if text.len() > 0 {
+            self.last_text = text
+            self.__event(AgentEventKind.TEXT, text, "", "", "")
+        }
+        var calls : array<ToolCall> = reply.tool_calls()
+        if calls.len() == 0 {
+            self.__finish(TurnStatus.DONE, "")
+            return
+        }
+        self.pending = calls
+        self.decided = []
+        self.allowed = []
+        self.announced = []
+        for var c in calls {
+            self.decided.append(false)
+            self.allowed.append(false)
+            self.announced.append(false)
+            self.__event(AgentEventKind.TOOL_CALL, "", c.id(), c.name(), encoding.json.stringify(c.args()))
+        }
+        self.current = LoopState.RUN_TOOLS
+    }
+
+    private fn __run_tools() var -> bool {
+        var asked : bool = false
+        var i : int32 = 0
+        while i < self.pending.len() {
+            if not self.decided[i] {
+                var c : ToolCall = self.pending[i]
+                if self.always.contains(c.name()) or self.on_tool_call(c) {
+                    self.decided[i] = true
+                    self.allowed[i] = true
+                } else if self.ask_mode {
+                    asked = true
+                    if not self.announced[i] {
+                        self.announced[i] = true
+                        self.__event(AgentEventKind.PERMISSION, "", c.id(), c.name(), encoding.json.stringify(c.args()))
+                    }
+                } else {
+                    self.decided[i] = true
+                    self.allowed[i] = false
+                }
+            }
+            i = i + 1
+        }
+        if asked {
+            self.current = LoopState.WAITING
+            return false
+        }
+        var results : array<ToolResult> = []
+        i = 0
+        while i < self.pending.len() {
+            var c : ToolCall = self.pending[i]
+            var r : ToolResult = ToolResult.error(REFUSED_CALL)
+            if self.allowed[i] {
+                r = __agent_run_tool(self.box, c)
+            }
+            r.set_call_id(c.id())
+            results.append(r)
+            self.__event(AgentEventKind.TOOL_RESULT, r.content(), c.id(), c.name(), r.is_error() ? "error" : "")
+            i = i + 1
+        }
+        self.history.tool_results(results)
+        self.pending = []
+        self.__enter_call()
+        return self.current == LoopState.DONE
+    }
+
+    // A compaction prepared when the history is longer than allowed: the conversation that
+    // asks for a summary of the older messages, and where the kept history starts.
+    private fn __prepare_compaction() var {
+        self.compact_cut = 0
+        var all : array<Message> = self.history.messages()
+        if self.compact_after <= 0 or all.len() <= self.compact_after {
+            return
+        }
+        var cut : int32 = all.len() - self.compact_keep
+        if cut < 1 {
+            cut = 1
+        }
+        // keep from a question of the person: a tool result never loses its call
+        while cut < all.len() and not __is_question(all[cut]) {
+            cut = cut + 1
+        }
+        if cut >= all.len() {
+            return
+        }
+        var transcript : array<string> = []
+        var i : int32 = 0
+        while i < cut {
+            val who : string = all[i].role() == Role.USER ? "Person" : "Assistant"
+            val text : string = all[i].text()
+            if text.len() > 0 {
+                transcript.append(who + ": " + text)
+            }
+            i = i + 1
+        }
+        var asking : Chat = Chat("Summarize this conversation for the assistant that will continue it: the facts, the decisions, what is left to do. Plain text, short.")
+        asking.user(transcript.join("\n\n"))
+        self.compact_asking = asking
+        self.compact_cut = cut
+    }
+
+    // The older messages replaced by `summary`.
+    private fn __apply_compaction(summary : string) var {
+        var all : array<Message> = self.history.messages()
+        var kept : Chat = Chat(self.history.system())
+        kept.user("[A summary of the earlier conversation]\n" + summary)
+        kept.add(Message(Role.ASSISTANT, [Block.of_text("Understood.")]))
+        var i : int32 = self.compact_cut
+        while i < all.len() {
+            kept.add(all[i])
+            i = i + 1
+        }
+        self.compact_cut = 0
+        self.history = kept
+        self.on_compaction(summary)
+        self.__event(AgentEventKind.COMPACTION, summary, "", "", "")
+    }
+}
+
+// The description of the tool `t`: a `ToolBase` gives its marks, another tool is destructive.
+fn __spec_of(t : Tool) -> struct ToolSpec {
+    if t isfrom ToolBase {
+        return cast<ToolBase>(t).spec()
+    }
+    return __spec_with(t, false, true, false)
+}
+
+// A message of the person with text: where a kept history may start.
+fn __is_question(m : Message) -> bool {
+    if m.role() != Role.USER {
+        return false
+    }
+    for var b in m.blocks() {
+        if b.kind() == BlockKind.TOOL_RESULT {
+            return false
+        }
+    }
+    return true
+}
+
+// One tool call, as run_tools runs it: an error result rather than an exception.
+fn __agent_run_tool(tools : Toolbox, c : ToolCall) -> ToolResult {
+    if not tools.has(c.name()) {
+        return ToolResult.error("no tool named " + c.name())
+    }
+    var t : Tool = tools.get(c.name())
+    var problem : string = t.input_schema().validate(c.args())
+    if problem.len() > 0 {
+        return ToolResult.error("invalid arguments: " + problem)
+    }
+    try {
+        return t.call(c.args())
+    } catch (e : root.Exception) {
+        return ToolResult.error("the tool failed: " + e.message)
+    }
+    return ToolResult.error("the tool failed")
+}
+
+// ---------------------------------------------------------------------------------------
+// The actors.
+// ---------------------------------------------------------------------------------------
+
+/#
+Receives what an `Agent` does: its events, the tool calls that wait for a person, and the
+end of the turns it started. Override the handlers you need.
+@since 1.0
+#/
+export actor class AgentObserver extends root.Actor {
+    /#
+    An event of a turn.
+    @param turn  The turn's id.
+    @param ev    The event.
+    #/
+    virtual fn onAgentEvent(turn : int64, ev : struct AgentEvent) {
+    }
+
+    /#
+    A tool call waits for a decision: answer with `Agent.approve`.
+    @param turn     The turn's id.
+    @param call_id  The call's id.
+    @param tool     The tool's name.
+    @param args     Its arguments, as JSON.
+    #/
+    virtual fn onPermission(turn : int64, call_id : string, tool : string, args : string) {
+    }
+
+    /#
+    A turn started by `start` is over.
+    @param turn    The turn's id.
+    @param result  How it ended.
+    #/
+    virtual fn onTurnDone(turn : int64, result : struct TurnResult) {
+    }
+}
+
+/#
+An agent: an actor that runs an `AgentLoop`, given at spawn (`spawn<ai.Agent>(mov loop)`).
+
+- `ask` runs a whole turn and replies with its text. The agent handles nothing else during
+  the turn, and a call the loop does not allow is refused.
+- `start` replies at once with a turn id; the turn then runs one step per message. Between
+  two steps the agent handles `cancel`, `status`, `approve`, `subscribe`. A call the loop
+  does not allow goes to the observer (`onPermission`) and waits for `approve`. The end
+  goes to `onTurnDone`.
+@since 1.0
+@example
+    var agent : ai.Agent = spawn<ai.Agent>(mov loop)
+    var watcher : Printer = spawn<Printer>()        // extends ai.AgentObserver
+    var turn : int64 = await agent.start("Summarize the file", watcher)
+    agent.cancel()                                  // handled between two steps
+#/
+export actor class Agent extends root.Actor {
+    /# The loop. #/
+    protected var loop : AgentLoop
+    /# The observers of every turn (`subscribe`). #/
+    protected var watchers : array<AgentObserver>
+    /# The observer of the turn `start` began: 0 or 1 element. #/
+    protected var starter : array<AgentObserver>
+    /# The current or last turn's id. #/
+    protected var turn_id : int64
+    /# `true` during a turn started by `start`. #/
+    protected var running : bool
+    /# `cancel` came during the turn. #/
+    protected var cancelled : bool
+
+    /#
+    @param loop  The loop to run (moved into the actor: `spawn<ai.Agent>(mov loop)`).
+    #/
+    fn init(loop : AgentLoop) var {
+        self.loop = loop
+        self.watchers = []
+        self.starter = []
+        self.turn_id = 0
+        self.running = false
+        self.cancelled = false
+    }
+
+    /#
+    Runs a whole turn.
+    @param question  The person's message.
+    @returns         The model's answer.
+    @throws LlmException  When a turn started by `start` is under way, or the turn did not end with an answer.
+    #/
+    fn ask(question : string) var -> string {
+        if self.running {
+            throw LlmException("the agent is in turn " + self.turn_id.to_string())
+        }
+        self.turn_id = self.turn_id + 1
+        self.loop.set_ask(false)
+        var r : struct TurnResult = self.loop.run(question)
+        self.__publish()
+        if r.status != TurnStatus.DONE {
+            var why : string = r.error.len() > 0 ? r.error : turn_status_name(r.status)
+            throw LlmException("the turn ended: " + why)
+        }
+        return r.text
+    }
+
+    /#
+    Starts a turn and replies at once.
+    @param question  The person's message.
+    @param observer  Gets the turn's events, its permission requests and its end.
+    @returns         The turn's id.
+    @throws LlmException  When a turn is under way.
+    #/
+    fn start(question : string, observer : AgentObserver) var -> int64 {
+        if self.running {
+            throw LlmException("the agent is in turn " + self.turn_id.to_string())
+        }
+        self.turn_id = self.turn_id + 1
+        self.running = true
+        self.cancelled = false
+        self.starter = [observer]
+        self.loop.set_ask(true)
+        self.loop.begin(question)
+        self.__publish()
+        self()._step(self.turn_id)
+        return self.turn_id
+    }
+
+    /#
+    One step of a turn (sent by the agent to itself; not for other callers).
+    @param turn  The turn's id.
+    #/
+    fn _step(turn : int64) var {
+        if turn != self.turn_id or not self.running {
+            return
+        }
+        if self.cancelled {
+            self.loop.cancel()
+            self.__publish()
+            self.__end()
+            return
+        }
+        var over : bool = self.loop.step()
+        self.__publish()
+        if over {
+            self.__end()
+        } else if self.loop.state() != LoopState.WAITING {
+            self()._step(turn)
+        }
+    }
+
+    /#
+    Decides a tool call that waits.
+    @param turn     The turn's id.
+    @param call_id  The call's id.
+    @param allow    `true` to run it.
+    @param always   With `allow`, every later call of the same tool runs without asking.
+    #/
+    fn approve(turn : int64, call_id : string, allow : bool, always : bool = false) var {
+        if turn != self.turn_id or not self.running {
+            return
+        }
+        if allow and always {
+            self.loop.allow_always(self.loop.tool_of(call_id))
+        }
+        if self.loop.decide(call_id, allow) and self.loop.waiting_calls().len() == 0 {
+            self()._step(turn)
+        }
+    }
+
+    /# Stops the turn under way, between two steps; its end says `CANCELLED`. #/
+    fn cancel() var {
+        if not self.running {
+            return
+        }
+        self.cancelled = true
+        if self.loop.state() == LoopState.WAITING {
+            self()._step(self.turn_id)
+        }
+    }
+
+    /# Where the agent stands. @returns Its status. #/
+    fn status() -> struct AgentStatus {
+        return { running: self.running, turn: self.turn_id, steps: self.loop.step_count(), waiting: self.loop.waiting_calls().len(), input_tokens: self.loop.input_tokens(), output_tokens: self.loop.output_tokens() }
+    }
+
+    /#
+    Sends the events of every later turn to an observer too.
+    @param observer  The observer.
+    #/
+    fn subscribe(observer : AgentObserver) var {
+        self.watchers.append(observer)
+    }
+
+    /#
+    Adds a tool to the loop.
+    @param t  The tool (`mov` or `clone`).
+    #/
+    fn add_tool(t : Tool) var {
+        self.loop.add_tool(t)
+    }
+
+    /# Forgets the conversation and the token counts; refused during a turn. #/
+    fn reset() var {
+        if not self.running {
+            self.loop.reset()
+        }
+    }
+
+    // The loop's events to the observers; a permission request to the turn's observer.
+    private fn __publish() var {
+        var evs : array<struct AgentEvent> = self.loop.drain_events()
+        for var ev in evs {
+            for var w in self.starter {
+                w.onAgentEvent(self.turn_id, ev)
+                if ev.kind == AgentEventKind.PERMISSION {
+                    w.onPermission(self.turn_id, ev.tool_id, ev.tool_name, ev.detail)
+                }
+            }
+            for var w in self.watchers {
+                w.onAgentEvent(self.turn_id, ev)
+            }
+        }
+    }
+
+    private fn __end() var {
+        self.running = false
+        val r : struct TurnResult = self.loop.result(self.turn_id)
+        for var w in self.starter {
+            w.onTurnDone(self.turn_id, r)
+        }
+        self.starter = []
+    }
+}
+
+/#
+An agent as a tool of another: its one argument, `question`, is asked to the agent, and its
+answer is the result. Several run together when the model calls them in one reply.
+@since 1.0
+#/
+export class AgentTool extends ToolBase {
+    private var agent : Agent
+
+    /#
+    @param agent        The agent.
+    @param name         The tool's name.
+    @param description  What the agent knows how to do, for the model.
+    #/
+    fn init(agent : Agent, name : string, description : string) {
+        var input : ai.schema.Schema = ai.schema.object()
+        _ = input.field("question", ai.schema.text("What to ask the agent."))
+        super.init(name, description, input)
+        self.agent = agent
+    }
+
+    /#
+    Asks the agent.
+    @param args  `{"question": ...}`.
+    @returns     Its answer, or an error result when its turn failed.
+    #/
+    override fn call(args : encoding.json.JsonValue) var -> ToolResult {
+        val question : string = args["question"].as_string()
+        try {
+            var answer : string = await self.agent.ask(question)
+            return ToolResult.text(answer)
+        } catch (e : root.Exception) {
+            return ToolResult.error(e.message)
+        }
+        return ToolResult.error("the agent did not answer")
+    }
+}

@@ -1,0 +1,244 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The files of a package, as `koloq-doc build` reads them
+(each package directory and sub-module): the `.kq` files of a
+directory in order, a text file read as UTF-8 with `\n` line ends, a source read and parsed,
+and the symbol of a sub-module — a directory of `.kq` files below the package,
+documented by a site of its own.
+
+Paths are written normalized (`./a//b.kq` is `a/b.kq`, see `py_path`), since
+they end up in the IR (`source.file`) and on the pages.
+@since 1.0
+#/
+module kqtc.doc.extract
+
+import fs
+import kqtc.names
+import io.file
+import sort
+import kqtc.diag.diagnostic
+import kqtc.frontend.ast
+import kqtc.frontend.token
+import kqtc.frontend.lexer
+import kqtc.frontend.parser
+import kqtc.linker.ordering
+import kqtc.doc.comment
+import kqtc.doc.ir
+import path
+
+/#
+`p` normalized: no empty component nor `.`, no trailing `/`, `/` for `\` on Windows;
+`.` for an empty path.
+@param p  A path.
+@returns  The same path, normalized (`..` is kept, a leading `//` too).
+#/
+export fn py_path(given : string) -> string {
+    // `/` on every platform: the system's `\` becomes `/`.
+    var p : string = given
+    if path.Path.create(p).is_windows() {
+        p = p.replace("\\", "/")
+    }
+    var lead : string = ""
+    if p.starts_with("//") and not p.starts_with("///") {
+        lead = "//"
+    } else if p.starts_with("/") {
+        lead = "/"
+    }
+    var parts : array<string> = []
+    var raw : array<string> = p.split("/")
+    var i : int32 = 0
+    while i < raw.len() {
+        if raw[i] != "" and raw[i] != "." {
+            parts.append(raw[i])
+        }
+        i = i + 1
+    }
+    if lead == "" and parts.len() == 0 {
+        return "."
+    }
+    return lead + parts.join("/")
+}
+
+/#
+`dir` and `name` joined by `/`, then normalized as `py_path` does.
+@param dir   A directory.
+@param name  A name in it.
+#/
+export fn py_join(dir : string, name : string) -> string {
+    return kqtc.doc.extract.py_path(dir + "/" + name)
+}
+
+/#
+The names of the entries of `dir` (`.` and `..` left out), in code point order.
+@param dir  A directory.
+#/
+export fn sorted_entries(dir : string) -> array<string> {
+    var names : array<string> = []
+    var all : array<string> = fs.list_dir(dir)
+    var i : int32 = 0
+    while i < all.len() {
+        if all[i] != "." and all[i] != ".." {
+            names.append(all[i])
+        }
+        i = i + 1
+    }
+    // sorted in place by the code-point order of the names.
+    sort.sort_in_place(names)
+    return names
+}
+
+/#
+The `.kq` files directly in `dir`, in code point order (hidden
+ones included), each joined to `dir`.
+@param dir  A directory.
+#/
+export fn nx_files(dir : string) -> array<string> {
+    var files : array<string> = []
+    var names : array<string> = kqtc.doc.extract.sorted_entries(dir)
+    var i : int32 = 0
+    while i < names.len() {
+        var p : string = kqtc.doc.extract.py_join(dir, names[i])
+        if names[i].ends_with(kqtc.names.source_ext()) and fs.is_file(p) {
+            files.append(p)
+        }
+        i = i + 1
+    }
+    return files
+}
+
+/#
+A text file read as UTF-8, its `\r\n` and
+`\r` line breaks turned into `\n`.
+@param path  The file.
+@returns     Its text.
+#/
+export fn read_text(path : string) -> string {
+    var s : string = io.file.read_bytes(path).from_utf8()
+    if s.contains("\r") {
+        s = s.replace("\r\n", "\n").replace("\r", "\n")
+    }
+    return s
+}
+
+/# A source file read and parsed: its tree and root, and the diagnostics of the lexer and the parser. #/
+export class ParsedSource {
+    var path : string
+    var tree : kqtc.frontend.ast.Ast
+    var root : int32
+    var bag : kqtc.diag.diagnostic.DiagnosticBag
+    /# The classes the file writes as `partial class`: a piece of each, the other pieces maybe in other files of its module. #/
+    var partials : array<string>
+
+    /# The source `path` parsed: its tree, its root and its diagnostics. #/
+    fn init(path : string, tree : kqtc.frontend.ast.Ast, root : int32, bag : kqtc.diag.diagnostic.DiagnosticBag) var {
+        self.path = path
+        self.tree = tree
+        self.root = root
+        self.bag = bag
+        self.partials = []
+    }
+}
+
+/#
+Read the source `path` as a text file (UTF-8, `\r\n` and `\r` as
+`\n`), and parse it.
+@param path  The source file.
+@returns     Its tree; the file is refused when its `bag` has an item.
+#/
+export fn parse_source(path : string) -> ParsedSource {
+    var source : string = kqtc.doc.extract.read_text(path)
+    var bag : kqtc.diag.diagnostic.DiagnosticBag = kqtc.diag.diagnostic.DiagnosticBag(1000)
+    var lexer : kqtc.frontend.lexer.Lexer = kqtc.frontend.lexer.Lexer(path, source, bag, 0, 0)
+    var tokens : kqtc.frontend.token.Tokens = lexer.tokenize()
+    var parser : kqtc.frontend.parser.Parser = kqtc.frontend.parser.Parser(path, tokens, bag)
+    var root : int32 = kqtc.frontend.parser.parse_file(parser)
+    var parsed : ParsedSource = ParsedSource(path, parser.tree, root, bag)
+    var names : array<string> = []
+    for var key in parser.partials.keys() {
+        names.append(key[key.find(":") + 1:key.len()])
+    }
+    parsed.partials = kqtc.linker.ordering.sorted_strings(names)
+    return parsed
+}
+
+/# The class `name` the file declares at the top of its module, -1 if none. #/
+export fn top_class(tree : kqtc.frontend.ast.Ast, root : int32, name : string) -> int32 {
+    var block : int32 = tree.child(root, kqtc.frontend.ast.Role.BLOCK)
+    var m : int32 = kqtc.doc.extract.file_module(tree, root)
+    if m >= 0 {
+        block = tree.child(m, kqtc.frontend.ast.Role.BLOCK)
+    }
+    if block < 0 {
+        return -1
+    }
+    for var d in tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        if tree.kinds[d] == kqtc.frontend.ast.NodeKind.CLASS_DECL and tree.name_of(d) == name {
+            return d
+        }
+    }
+    return -1
+}
+
+/#
+The symbol of the sub-module in `sub_dir` (kind `module`, linked to the site
+`<name>/index.html` built for it), named by the first of its files that
+declares a module and summed up by that module's doc-comment.
+@param sub_dir         The sub-module's directory.
+@param parent_package  The package it belongs to (`""`: none), which prefixes its name.
+@returns               The symbol, or none when the directory has no `.kq` file.
+#/
+export fn extract_submodule(sub_dir : string, parent_package : string) -> array<kqtc.doc.ir.DocSymbol> {
+    var result : array<kqtc.doc.ir.DocSymbol> = []
+    var files : array<string> = kqtc.doc.extract.nx_files(sub_dir)
+    if files.len() == 0 {
+        return result
+    }
+    var dir : string = kqtc.doc.extract.py_path(sub_dir)
+    var dir_parts : array<string> = dir.split("/")
+    var sub_name : string = dir_parts[dir_parts.len() - 1]
+    var mod_name : string = sub_name
+    var summary : string = "Sub-module `" + sub_name + "`."
+    if parent_package != "" {
+        mod_name = parent_package + "." + sub_name
+        summary = "Sub-module `" + mod_name + "` of `" + parent_package + "`."
+    }
+    var description_md : string = ""
+    var since : string = ""
+    var source_file : string = files[0]
+    var i : int32 = 0
+    var found : bool = false
+    while i < files.len() and not found {
+        var parsed : ParsedSource = kqtc.doc.extract.parse_source(files[i])
+        var m : int32 = kqtc.doc.extract.file_module(parsed.tree, parsed.root)
+        if m >= 0 {
+            found = true
+            var raw_name : string = parsed.tree.name_of(m)
+            mod_name = raw_name
+            if parent_package != "" and not raw_name.starts_with(parent_package + ".") {
+                mod_name = parent_package + "." + raw_name
+            }
+            source_file = files[i]
+            if parsed.tree.has_extra_text(m, kqtc.frontend.ast.Attr.DOC) {
+                var c : kqtc.doc.comment.DocComment = kqtc.doc.comment.parse(parsed.tree.extra_text(m, kqtc.frontend.ast.Attr.DOC))
+                if c.summary != "" {
+                    summary = c.summary
+                }
+                description_md = c.description_md
+                since = c.since
+            }
+        }
+        i = i + 1
+    }
+    if parent_package != "" and not mod_name.starts_with(parent_package + ".") {
+        mod_name = parent_package + "." + mod_name
+    }
+    var sym : kqtc.doc.ir.DocSymbol = kqtc.doc.ir.DocSymbol(mod_name, "module", mod_name, "module " + mod_name, "public",
+        kqtc.doc.ir.DocSource(source_file, 1), summary, description_md)
+    sym.since = since
+    sym.is_submodule = true
+    sym.url = sub_name + "/index.html"
+    sym.has_url = true
+    result.append(sym)
+    return result
+}

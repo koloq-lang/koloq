@@ -1,0 +1,1350 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The inline parser: markdown-it's `ParserInline` and `StateInline` with the
+inline rules of the `commonmark` preset, in their order — text, newline,
+escape, backticks, emphasis, link, image, autolink, html_inline, entity — then
+balance_pairs, emphasis and fragments_join; and the link helpers
+(parseLinkLabel, parseLinkDestination, parseLinkTitle).
+@since 1.0
+#/
+module encoding.markdown
+
+// An emphasis delimiter (`*` or `_`).
+class __Delimiter {
+    var marker : int32
+    var length : int32
+    var token : int32
+    var end : int32
+    var open : bool
+    var close : bool
+
+    // A delimiter of a run of `length` markers, its token at `token`.
+    fn init(marker : int32, length : int32, token : int32, open : bool, close : bool) var {
+        self.marker = marker
+        self.length = length
+        self.token = token
+        self.end = -1
+        self.open = open
+        self.close = close
+    }
+}
+
+// A list of delimiters shared by reference (a token's meta).
+class __Delims {
+    var items : array<__Delimiter>
+
+    // An empty list.
+    fn init() var {
+        self.items = []
+    }
+}
+
+// The state of the inline parser (StateInline).
+class __InlineState {
+    var src : string
+    var cps : array<int32>
+    var env : __Env
+    var tokens : array<__Token>
+    var metas : array<__Delims>
+    var pos : int32
+    var pos_max : int32
+    var level : int32
+    var pending : text.StringBuilder
+    var pending_len : int32
+    var pending_level : int32
+    var cache : map<int32, int32>
+    var delimiters : __Delims
+    var prev_delimiters : array<__Delims>
+    var backticks : map<int32, int32>
+    var backticks_scanned : bool
+    var link_level : int32
+
+    // The state at the start of `src`.
+    fn init(src : string, env : __Env) var {
+        self.src = src
+        self.cps = unicode.code_points(src)
+        self.env = env
+        self.tokens = []
+        self.metas = []
+        self.pos = 0
+        self.pos_max = self.cps.len()
+        self.level = 0
+        self.pending = text.StringBuilder()
+        self.pending_len = 0
+        self.pending_level = 0
+        self.cache = {}
+        self.delimiters = __Delims()
+        self.prev_delimiters = []
+        self.backticks = {}
+        self.backticks_scanned = false
+        self.link_level = 0
+    }
+
+    // The code point at `pos`, or -1.
+    fn ch(pos : int32) -> int32 {
+        return __at(self.cps, pos)
+    }
+
+    // The source from `a` to `b` (clamped to its end).
+    fn slice(a : int32, b : int32) -> string {
+        if a >= b {
+            return ""
+        }
+        var upto : int32 = b
+        if upto > self.cps.len() {
+            upto = self.cps.len()
+        }
+        return self.src.substring(a, upto)
+    }
+
+    // Add `s` to the pending text.
+    fn add_pending(s : string) var {
+        self.pending.append(s)
+        self.pending_len = self.pending_len + unicode.code_points(s).len()
+    }
+
+    // Add the character at `pos` to the pending text.
+    fn add_pending_char(pos : int32) var {
+        self.pending.append(self.src.substring(pos, pos + 1))
+        self.pending_len = self.pending_len + 1
+    }
+
+    // Flush the pending text as a text token.
+    fn push_pending() var -> __Token {
+        var token : __Token = __Token("text", "", 0)
+        token.content = self.pending.to_string()
+        token.level = self.pending_level
+        self.tokens.append(token)
+        self.pending = text.StringBuilder()
+        self.pending_len = 0
+        return token
+    }
+
+    // Push an inline token (the pending text first); an opening one starts a new delimiter list.
+    fn push(type : string, tag : string, nesting : int32) var -> __Token {
+        if self.pending_len > 0 {
+            _ = self.push_pending()
+        }
+        var token : __Token = __Token(type, tag, nesting)
+        var meta : __Delims = __Delims()
+        var has_meta : bool = false
+        if nesting < 0 {
+            self.level = self.level - 1
+            self.delimiters = self.prev_delimiters.pop()
+        }
+        token.level = self.level
+        if nesting > 0 {
+            self.level = self.level + 1
+            self.prev_delimiters.append(self.delimiters)
+            self.delimiters = __Delims()
+            meta = self.delimiters
+            has_meta = true
+        }
+        self.pending_level = self.level
+        self.tokens.append(token)
+        if has_meta {
+            self.metas.append(meta)
+        }
+        return token
+    }
+}
+
+// The inline tokens of `src`.
+fn __inline_parse(src : string, env : __Env) -> array<__Token> {
+    var s : __InlineState = __InlineState(src, env)
+    __inline_tokenize(s)
+    __balance_pairs(s)
+    if s.env.options.strikethrough {
+        __strikethrough_post(s)
+    }
+    __emphasis_post(s)
+    __fragments_join(s)
+    return s.tokens
+}
+
+// ParserInline.tokenize.
+fn __inline_tokenize(var s : __InlineState) {
+    var ok : bool = false
+    var end : int32 = s.pos_max
+    var max_nesting : int32 = s.env.options.max_nesting
+    while s.pos < end {
+        if s.level < max_nesting {
+            ok = __inline_rules(s, false)
+        }
+        if ok {
+            if s.pos >= end {
+                break
+            }
+            continue
+        }
+        s.add_pending_char(s.pos)
+        s.pos = s.pos + 1
+    }
+    if s.pending_len > 0 {
+        _ = s.push_pending()
+    }
+}
+
+// The rules in order; whether one matched.
+fn __inline_rules(var s : __InlineState, silent : bool) -> bool {
+    if __rule_text(s, silent) {
+        return true
+    }
+    if __rule_newline(s, silent) {
+        return true
+    }
+    if __rule_escape(s, silent) {
+        return true
+    }
+    if __rule_backticks(s, silent) {
+        return true
+    }
+    if s.env.options.strikethrough and __rule_strikethrough(s, silent) {
+        return true
+    }
+    if __rule_emphasis(s, silent) {
+        return true
+    }
+    if __rule_link(s, silent) {
+        return true
+    }
+    if __rule_image(s, silent) {
+        return true
+    }
+    if __rule_autolink(s, silent) {
+        return true
+    }
+    if __rule_html_inline(s, silent) {
+        return true
+    }
+    return __rule_entity(s, silent)
+}
+
+// ParserInline.skipToken: past one token, in validation mode, with a cache.
+fn __skip_token(var s : __InlineState) {
+    var pos : int32 = s.pos
+    if s.cache.contains(pos) {
+        s.pos = s.cache[pos]
+        return
+    }
+    var ok : bool = false
+    if s.level < s.env.options.max_nesting {
+        // Each rule runs one level deeper, the way the reference counts it.
+        s.level = s.level + 1
+        ok = __inline_rules(s, true)
+        s.level = s.level - 1
+    } else {
+        s.pos = s.pos_max
+    }
+    if not ok {
+        s.pos = s.pos + 1
+    }
+    s.cache[pos] = s.pos
+}
+
+// ---------------------------------------------------------------------------
+// The rules
+// ---------------------------------------------------------------------------
+
+// The characters that end a run of plain text.
+// By ranges, letters first: most characters of a text are letters (the
+// profile's hottest function when it was one chain of comparisons).
+fn __is_terminator(c : int32) -> bool {
+    if c >= 97 {
+        return c == 123 or c == 125 or c == 126      // a-z, | and the rest: no
+    }
+    if c >= 65 {
+        return c >= 91                               // [ \ ] ^ _ `  (A-Z: no)
+    }
+    if c >= 48 {
+        return c == 58 or c == 60 or c == 61 or c == 62 or c == 64    // : < = > @
+    }
+    return c == 10 or c == 33 or (c >= 35 and c <= 38) or c == 42 or c == 43 or c == 45
+}
+
+// text: a run of characters that no rule starts with.
+fn __rule_text(var s : __InlineState, silent : bool) -> bool {
+    var pos : int32 = s.pos
+    while pos < s.pos_max and not __is_terminator(s.cps[pos]) {
+        pos = pos + 1
+    }
+    if pos == s.pos {
+        return false
+    }
+    if not silent {
+        s.add_pending(s.slice(s.pos, pos))
+    }
+    s.pos = pos
+    return true
+}
+
+// newline: a soft break, or a hard one after two spaces.
+fn __rule_newline(var s : __InlineState, silent : bool) -> bool {
+    var pos : int32 = s.pos
+    if s.ch(pos) != 10 {
+        return false
+    }
+    var maximum : int32 = s.pos_max
+    if not silent {
+        var pending : string = s.pending.to_string()
+        var pc : array<int32> = unicode.code_points(pending)
+        var pmax : int32 = pc.len() - 1
+        if pmax >= 0 and pc[pmax] == 32 {
+            if pmax >= 1 and pc[pmax - 1] == 32 {
+                var ws : int32 = pmax - 1
+                while ws >= 1 and pc[ws - 1] == 32 {
+                    ws = ws - 1
+                }
+                s.pending = text.StringBuilder()
+                s.pending.append(pending.substring(0, ws))
+                s.pending_len = ws
+                _ = s.push("hardbreak", "br", 0)
+            } else {
+                s.pending = text.StringBuilder()
+                s.pending.append(pending.substring(0, pmax))
+                s.pending_len = pmax
+                _ = s.push("softbreak", "br", 0)
+            }
+        } else {
+            _ = s.push("softbreak", "br", 0)
+        }
+    }
+    pos = pos + 1
+    while pos < maximum and __is_space(s.cps[pos]) {
+        pos = pos + 1
+    }
+    s.pos = pos
+    return true
+}
+
+// escape: a backslash before ASCII punctuation, or before a line break.
+fn __rule_escape(var s : __InlineState, silent : bool) -> bool {
+    var pos : int32 = s.pos
+    var maximum : int32 = s.pos_max
+    if s.ch(pos) != 92 {
+        return false
+    }
+    pos = pos + 1
+    if pos >= maximum {
+        return false
+    }
+    var c : int32 = s.cps[pos]
+    if c == 10 {
+        if not silent {
+            _ = s.push("hardbreak", "br", 0)
+        }
+        pos = pos + 1
+        while pos < maximum and __is_space(s.cps[pos]) {
+            pos = pos + 1
+        }
+        s.pos = pos
+        return true
+    }
+    var escaped : string = s.slice(pos, pos + 1)
+    var orig : string = "\\" + escaped
+    if not silent {
+        var token : __Token = s.push("text_special", "", 0)
+        if __is_ascii_punct(c) {
+            token.content = escaped
+        } else {
+            token.content = orig
+        }
+        token.markup = orig
+        token.info = "escape"
+    }
+    s.pos = pos + 1
+    return true
+}
+
+// backticks: a code span between runs of backticks of the same length.
+fn __rule_backticks(var s : __InlineState, silent : bool) -> bool {
+    var pos : int32 = s.pos
+    if s.ch(pos) != 96 {
+        return false
+    }
+    var start : int32 = pos
+    pos = pos + 1
+    var maximum : int32 = s.pos_max
+    while pos < maximum and s.cps[pos] == 96 {
+        pos = pos + 1
+    }
+    var marker : string = s.slice(start, pos)
+    var opener_length : int32 = pos - start
+    var seen : int32 = 0
+    if s.backticks.contains(opener_length) {
+        seen = s.backticks[opener_length]
+    }
+    if s.backticks_scanned and seen <= start {
+        if not silent {
+            s.add_pending(marker)
+        }
+        s.pos = s.pos + opener_length
+        return true
+    }
+    var match_start : int32 = pos
+    var match_end : int32 = pos
+    var searching : bool = true
+    while searching {
+        // state.src.index("`", matchEnd): the whole source, past posMax too
+        match_start = -1
+        var k : int32 = match_end
+        while k < s.cps.len() and match_start < 0 {
+            if s.cps[k] == 96 {
+                match_start = k
+            }
+            k = k + 1
+        }
+        if match_start < 0 {
+            searching = false
+        } else {
+            match_end = match_start + 1
+            while match_end < maximum and s.cps[match_end] == 96 {
+                match_end = match_end + 1
+            }
+            var closer_length : int32 = match_end - match_start
+            if closer_length == opener_length {
+                if not silent {
+                    var token : __Token = s.push("code_inline", "code", 0)
+                    token.markup = marker
+                    token.content = __newlines_to_spaces(s.slice(pos, match_start))
+                    var cc : array<int32> = unicode.code_points(token.content)
+                    if cc.len() > 0 and cc[0] == 32 and cc[cc.len() - 1] == 32 and __strip(token.content) != "" {
+                        token.content = token.content.substring(1, cc.len() - 1)
+                    }
+                }
+                s.pos = match_end
+                return true
+            }
+            s.backticks[closer_length] = match_start
+        }
+    }
+    s.backticks_scanned = true
+    if not silent {
+        s.add_pending(marker)
+    }
+    s.pos = s.pos + opener_length
+    return true
+}
+
+// The run of `marker` at `start`, and whether it may open and close a pair
+// (scanDelims): `can_split_word` false (`_`) also forbids the inside of a word.
+class __Scan {
+    var count : int32
+    var can_open : bool
+    var can_close : bool
+
+    // A run of `count` characters.
+    fn init(count : int32, can_open : bool, can_close : bool) var {
+        self.count = count
+        self.can_open = can_open
+        self.can_close = can_close
+    }
+}
+
+// scanDelims.
+fn __scan_delims(s : __InlineState, start : int32, can_split_word : bool) -> __Scan {
+    var marker : int32 = s.cps[start]
+    var pos : int32 = start
+    var maximum : int32 = s.pos_max
+    var last_char : int32 = 32
+    if start > 0 {
+        last_char = s.cps[start - 1]
+    }
+    while pos < maximum and s.cps[pos] == marker {
+        pos = pos + 1
+    }
+    var count : int32 = pos - start
+    var next_char : int32 = 32
+    if pos < maximum {
+        next_char = s.cps[pos]
+    }
+    var last_punct : bool = __is_ascii_punct(last_char) or __is_punct_char(last_char)
+    var next_punct : bool = __is_ascii_punct(next_char) or __is_punct_char(next_char)
+    var last_white : bool = __is_white_space(last_char)
+    var next_white : bool = __is_white_space(next_char)
+    var left : bool = not (next_white or (next_punct and not (last_white or last_punct)))
+    var right : bool = not (last_white or (last_punct and not (next_white or next_punct)))
+    if can_split_word {
+        return __Scan(count, left, right)
+    }
+    return __Scan(count, left and (not right or last_punct), right and (not left or next_punct))
+}
+
+// emphasis: a run of `*` or `_`, each character a text token and a delimiter.
+fn __rule_emphasis(var s : __InlineState, silent : bool) -> bool {
+    var start : int32 = s.pos
+    var marker : int32 = s.ch(start)
+    if silent {
+        return false
+    }
+    if marker != 95 and marker != 42 {
+        return false
+    }
+    var scan : __Scan = __scan_delims(s, start, marker == 42)
+    var i : int32 = 0
+    while i < scan.count {
+        var token : __Token = s.push("text", "", 0)
+        token.content = __chr(marker)
+        s.delimiters.items.append(__Delimiter(marker, scan.count, s.tokens.len() - 1, scan.can_open, scan.can_close))
+        i = i + 1
+    }
+    s.pos = s.pos + scan.count
+    return true
+}
+
+// strikethrough (GFM, the `strikethrough` option): a run of two or more `~`, as
+// text tokens of `~~` (and one `~` first for an odd run), each pair a delimiter
+// without the emphasis "rule of 3" (length 0).
+fn __rule_strikethrough(var s : __InlineState, silent : bool) -> bool {
+    var start : int32 = s.pos
+    if silent {
+        return false
+    }
+    if s.ch(start) != 126 {
+        return false
+    }
+    var scan : __Scan = __scan_delims(s, start, true)
+    var length : int32 = scan.count
+    if length < 2 {
+        return false
+    }
+    if length % 2 == 1 {
+        var lone : __Token = s.push("text", "", 0)
+        lone.content = "~"
+        length = length - 1
+    }
+    var i : int32 = 0
+    while i < length {
+        var token : __Token = s.push("text", "", 0)
+        token.content = "~~"
+        s.delimiters.items.append(__Delimiter(126, 0, s.tokens.len() - 1, scan.can_open, scan.can_close))
+        i = i + 2
+    }
+    s.pos = s.pos + scan.count
+    return true
+}
+
+// The s tags of every delimiter list (strikethrough.postProcess).
+fn __strikethrough_post(var s : __InlineState) {
+    __strikethrough_list(s, s.delimiters)
+    var i : int32 = 0
+    while i < s.metas.len() {
+        __strikethrough_list(s, s.metas[i])
+        i = i + 1
+    }
+}
+
+// The s tags of one delimiter list; a lone `~` left before a closing pair moves
+// after the `s_close` tokens that follow it.
+fn __strikethrough_list(var s : __InlineState, list : __Delims) {
+    var lone : array<int32> = []
+    var i : int32 = 0
+    while i < list.items.len() {
+        var start : __Delimiter = list.items[i]
+        if start.marker == 126 and start.end != -1 {
+            var end : __Delimiter = list.items[start.end]
+            var t : __Token = s.tokens[start.token]
+            t.type = "s_open"
+            t.tag = "s"
+            t.nesting = 1
+            t.markup = "~~"
+            t.content = ""
+            t = s.tokens[end.token]
+            t.type = "s_close"
+            t.tag = "s"
+            t.nesting = -1
+            t.markup = "~~"
+            t.content = ""
+            var before : __Token = s.tokens[end.token - 1]
+            if before.type == "text" and before.content == "~" {
+                lone.append(end.token - 1)
+            }
+        }
+        i = i + 1
+    }
+    while lone.len() > 0 {
+        var at : int32 = lone.pop()
+        var j : int32 = at + 1
+        while j < s.tokens.len() and s.tokens[j].type == "s_close" {
+            j = j + 1
+        }
+        j = j - 1
+        if at != j {
+            var moved : __Token = s.tokens[j]
+            s.tokens[j] = s.tokens[at]
+            s.tokens[at] = moved
+        }
+    }
+}
+
+// link: `[text](destination "title")` or `[text][label]`.
+fn __rule_link(var s : __InlineState, silent : bool) -> bool {
+    var href : string = ""
+    var title : string = ""
+    var label : string = ""
+    var has_label : bool = false
+    var old_pos : int32 = s.pos
+    var maximum : int32 = s.pos_max
+    var parse_reference : bool = true
+    if s.ch(s.pos) != 91 {
+        return false
+    }
+    var label_start : int32 = s.pos + 1
+    var label_end : int32 = __parse_link_label(s, s.pos, true)
+    if label_end < 0 {
+        return false
+    }
+    var pos : int32 = label_end + 1
+    if pos < maximum and s.cps[pos] == 40 {
+        parse_reference = false
+        pos = pos + 1
+        while pos < maximum and (__is_space(s.cps[pos]) or s.cps[pos] == 10) {
+            pos = pos + 1
+        }
+        if pos >= maximum {
+            return false
+        }
+        var start : int32 = pos
+        var res : __LinkResult = __parse_link_destination(s.src, s.cps, pos, s.pos_max)
+        if res.ok {
+            href = __normalize_link(res.str)
+            if __validate_link(href) {
+                pos = res.pos
+            } else {
+                href = ""
+            }
+            start = pos
+            while pos < maximum and (__is_space(s.cps[pos]) or s.cps[pos] == 10) {
+                pos = pos + 1
+            }
+            res = __parse_link_title(s.src, s.cps, pos, s.pos_max)
+            if pos < maximum and start != pos and res.ok {
+                title = res.str
+                pos = res.pos
+                while pos < maximum and (__is_space(s.cps[pos]) or s.cps[pos] == 10) {
+                    pos = pos + 1
+                }
+            }
+        }
+        if pos >= maximum or s.cps[pos] != 41 {
+            parse_reference = true
+        }
+        pos = pos + 1
+    }
+    if parse_reference {
+        if not s.env.has_references {
+            return false
+        }
+        if pos < maximum and s.cps[pos] == 91 {
+            var start : int32 = pos + 1
+            pos = __parse_link_label(s, pos, false)
+            if pos >= 0 {
+                label = s.slice(start, pos)
+                has_label = true
+                pos = pos + 1
+            } else {
+                pos = label_end + 1
+            }
+        } else {
+            pos = label_end + 1
+        }
+        if not has_label or label == "" {
+            label = s.slice(label_start, label_end)
+        }
+        label = __normalize_reference(label)
+        if not s.env.references.contains(label) {
+            s.pos = old_pos
+            return false
+        }
+        var ref : __Reference = s.env.references[label]
+        href = ref.href
+        title = ref.title
+    }
+    if not silent {
+        s.pos = label_start
+        s.pos_max = label_end
+        var token : __Token = s.push("link_open", "a", 1)
+        token.attr_set("href", href)
+        if title != "" {
+            token.attr_set("title", title)
+        }
+        s.link_level = s.link_level + 1
+        __inline_tokenize(s)
+        s.link_level = s.link_level - 1
+        _ = s.push("link_close", "a", -1)
+    }
+    s.pos = pos
+    s.pos_max = maximum
+    return true
+}
+
+// image: `![description](source "title")` or by reference.
+fn __rule_image(var s : __InlineState, silent : bool) -> bool {
+    var href : string = ""
+    var title : string = ""
+    var label : string = ""
+    var has_label : bool = false
+    var old_pos : int32 = s.pos
+    var max : int32 = s.pos_max
+    if s.ch(s.pos) != 33 {
+        return false
+    }
+    if s.pos + 1 < s.pos_max and s.cps[s.pos + 1] != 91 {
+        return false
+    }
+    var label_start : int32 = s.pos + 2
+    var label_end : int32 = __parse_link_label(s, s.pos + 1, false)
+    if label_end < 0 {
+        return false
+    }
+    var pos : int32 = label_end + 1
+    if pos < max and s.cps[pos] == 40 {
+        pos = pos + 1
+        while pos < max and (__is_space(s.cps[pos]) or s.cps[pos] == 10) {
+            pos = pos + 1
+        }
+        if pos >= max {
+            return false
+        }
+        var start : int32 = pos
+        var res : __LinkResult = __parse_link_destination(s.src, s.cps, pos, s.pos_max)
+        if res.ok {
+            href = __normalize_link(res.str)
+            if __validate_link(href) {
+                pos = res.pos
+            } else {
+                href = ""
+            }
+        }
+        start = pos
+        while pos < max and (__is_space(s.cps[pos]) or s.cps[pos] == 10) {
+            pos = pos + 1
+        }
+        res = __parse_link_title(s.src, s.cps, pos, s.pos_max)
+        if pos < max and start != pos and res.ok {
+            title = res.str
+            pos = res.pos
+            while pos < max and (__is_space(s.cps[pos]) or s.cps[pos] == 10) {
+                pos = pos + 1
+            }
+        } else {
+            title = ""
+        }
+        if pos >= max or s.cps[pos] != 41 {
+            s.pos = old_pos
+            return false
+        }
+        pos = pos + 1
+    } else {
+        if not s.env.has_references {
+            return false
+        }
+        if pos < max and s.cps[pos] == 91 {
+            var start : int32 = pos + 1
+            pos = __parse_link_label(s, pos, false)
+            if pos >= 0 {
+                label = s.slice(start, pos)
+                has_label = true
+                pos = pos + 1
+            } else {
+                pos = label_end + 1
+            }
+        } else {
+            pos = label_end + 1
+        }
+        if not has_label or label == "" {
+            label = s.slice(label_start, label_end)
+        }
+        label = __normalize_reference(label)
+        if not s.env.references.contains(label) {
+            s.pos = old_pos
+            return false
+        }
+        var ref : __Reference = s.env.references[label]
+        href = ref.href
+        title = ref.title
+    }
+    if not silent {
+        var content : string = s.slice(label_start, label_end)
+        var children : array<__Token> = __inline_parse(content, s.env)
+        var token : __Token = s.push("image", "img", 0)
+        token.attr_set("src", href)
+        token.attr_set("alt", "")
+        token.children = children
+        token.content = content
+        if title != "" {
+            token.attr_set("title", title)
+        }
+    }
+    s.pos = pos
+    s.pos_max = max
+    return true
+}
+
+// `^([a-zA-Z][a-zA-Z0-9+.\-]{1,31}):([^<>\x00-\x20]*)$` on the text of `url`.
+fn __is_autolink_url(cps : array<int32>) -> bool {
+    if cps.len() == 0 or not __is_letter(cps[0]) {
+        return false
+    }
+    var p : int32 = 1
+    while p < cps.len() and (__is_letter(cps[p]) or __is_digit(cps[p]) or cps[p] == 43 or cps[p] == 46 or cps[p] == 45) {
+        p = p + 1
+    }
+    if p - 1 < 1 or p - 1 > 31 or p >= cps.len() or cps[p] != 58 {
+        return false
+    }
+    p = p + 1
+    while p < cps.len() {
+        var c : int32 = cps[p]
+        if c == 60 or c == 62 or c <= 32 {
+            return false
+        }
+        p = p + 1
+    }
+    return true
+}
+
+// EMAIL_RE on the text of `url`.
+fn __is_autolink_email(cps : array<int32>) -> bool {
+    var at : int32 = cps.index_of(64)
+    if at <= 0 {
+        return false
+    }
+    var local : string = "!#$%&'*+/=?^_`{{|}}~-."
+    var lc : array<int32> = unicode.code_points(local)
+    var i : int32 = 0
+    while i < at {
+        if not (__is_letter(cps[i]) or __is_digit(cps[i]) or lc.contains(cps[i])) {
+            return false
+        }
+        i = i + 1
+    }
+    // [a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])? labels separated by `.`
+    var p : int32 = at + 1
+    var first : bool = true
+    while first or p < cps.len() {
+        if not first {
+            if cps[p] != 46 {
+                return false
+            }
+            p = p + 1
+        }
+        first = false
+        var label_start : int32 = p
+        while p < cps.len() and (__is_letter(cps[p]) or __is_digit(cps[p]) or cps[p] == 45) {
+            p = p + 1
+        }
+        var n : int32 = p - label_start
+        if n < 1 or n > 63 {
+            return false
+        }
+        if cps[label_start] == 45 or cps[p - 1] == 45 {
+            return false
+        }
+    }
+    return true
+}
+
+// autolink: `<scheme:…>` or `<address@domain>`.
+fn __rule_autolink(var s : __InlineState, silent : bool) -> bool {
+    var pos : int32 = s.pos
+    if s.ch(pos) != 60 {
+        return false
+    }
+    var start : int32 = s.pos
+    var maximum : int32 = s.pos_max
+    var looking : bool = true
+    while looking {
+        pos = pos + 1
+        if pos >= maximum {
+            return false
+        }
+        var c : int32 = s.cps[pos]
+        if c == 60 {
+            return false
+        }
+        if c == 62 {
+            looking = false
+        }
+    }
+    var url : string = s.slice(start + 1, pos)
+    var uc : array<int32> = s.cps.slice(start + 1, pos)
+    // The pattern's `$` also matches before a final line feed: that one is not checked.
+    var checked : array<int32> = uc
+    if uc.len() > 0 and uc[uc.len() - 1] == 10 {
+        checked = uc.slice(0, uc.len() - 1)
+    }
+    var full : string = ""
+    if __is_autolink_url(checked) {
+        full = __normalize_link(url)
+    } else if __is_autolink_email(checked) {
+        full = __normalize_link("mailto:" + url)
+    } else {
+        return false
+    }
+    if not __validate_link(full) {
+        return false
+    }
+    if not silent {
+        var token : __Token = s.push("link_open", "a", 1)
+        token.attr_set("href", full)
+        token.markup = "autolink"
+        token.info = "auto"
+        token = s.push("text", "", 0)
+        token.content = __normalize_link_text(url)
+        token = s.push("link_close", "a", -1)
+        token.markup = "autolink"
+        token.info = "auto"
+    }
+    s.pos = s.pos + uc.len() + 2
+    return true
+}
+
+// html_inline: a raw HTML tag, comment, declaration or CDATA.
+fn __rule_html_inline(var s : __InlineState, silent : bool) -> bool {
+    var pos : int32 = s.pos
+    if not s.env.options.html {
+        return false
+    }
+    var maximum : int32 = s.pos_max
+    if s.ch(pos) != 60 or pos + 2 >= maximum {
+        return false
+    }
+    var c : int32 = s.cps[pos + 1]
+    if c != 33 and c != 63 and c != 47 and not __is_letter(c | 32) {
+        return false
+    }
+    // HTML_TAG_RE on src[pos:]: the whole source, past posMax too
+    var end : int32 = __match_html_tag(s.cps, pos)
+    if end < 0 {
+        return false
+    }
+    if not silent {
+        var token : __Token = s.push("html_inline", "", 0)
+        token.content = s.slice(pos, end)
+        var cc : array<int32> = s.cps.slice(pos, end)
+        // isLinkOpen ^<a[>\s] / isLinkClose ^</a\s*>
+        if __at(cc, 0) == 60 and __lower_code(__at(cc, 1)) == 97 and (__at(cc, 2) == 62 or __is_py_space(__at(cc, 2))) {
+            s.link_level = s.link_level + 1
+        }
+        if __at(cc, 0) == 60 and __at(cc, 1) == 47 and __lower_code(__at(cc, 2)) == 97 {
+            var q : int32 = __skip_py_spaces(cc, 3)
+            if __at(cc, q) == 62 {
+                s.link_level = s.link_level - 1
+            }
+        }
+    }
+    s.pos = end
+    return true
+}
+
+// entity: a named, decimal or hexadecimal character reference.
+fn __rule_entity(var s : __InlineState, silent : bool) -> bool {
+    var pos : int32 = s.pos
+    var maximum : int32 = s.pos_max
+    if s.ch(pos) != 38 {
+        return false
+    }
+    if pos + 1 >= maximum {
+        return false
+    }
+    // The regexes run on src[pos:]: the whole source, past posMax too.
+    if s.cps[pos + 1] == 35 {
+        // ^&#((?:x[a-f0-9]{1,6}|[0-9]{1,7}));
+        var p : int32 = pos + 2
+        var code : int64 = 0
+        var digits : int32 = 0
+        if __lower_code(s.ch(p)) == 120 {
+            p = p + 1
+            while digits < 6 and __is_hex(s.ch(p)) {
+                code = code * 16 + cast<int64>(__hex_value(s.cps[p]))
+                p = p + 1
+                digits = digits + 1
+            }
+        } else {
+            while digits < 7 and __is_digit(s.ch(p)) {
+                code = code * 10 + cast<int64>(s.cps[p] - 48)
+                p = p + 1
+                digits = digits + 1
+            }
+        }
+        if digits == 0 or s.ch(p) != 59 {
+            return false
+        }
+        if not silent {
+            var token : __Token = s.push("text_special", "", 0)
+            if __is_valid_entity_code(code) {
+                token.content = __chr(cast<int32>(code))
+            } else {
+                token.content = __chr(65_533)
+            }
+            token.markup = s.slice(pos, p + 1)
+            token.info = "entity"
+        }
+        s.pos = p + 1
+        return true
+    }
+    // ^&([a-z][a-z0-9]{1,31});
+    if not __is_letter(s.cps[pos + 1]) {
+        return false
+    }
+    var p : int32 = pos + 2
+    while p < s.cps.len() and p - (pos + 2) < 31 and (__is_letter(s.cps[p]) or __is_digit(s.cps[p])) {
+        p = p + 1
+    }
+    if p == pos + 2 or s.ch(p) != 59 {
+        return false
+    }
+    var name : string = s.slice(pos + 1, p)
+    if not encoding.html.has_entity(name) {
+        return false
+    }
+    if not silent {
+        var token : __Token = s.push("text_special", "", 0)
+        token.content = encoding.html.entity(name)
+        token.markup = s.slice(pos, p + 1)
+        token.info = "entity"
+    }
+    s.pos = p + 1
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Post-processing
+// ---------------------------------------------------------------------------
+
+// balance_pairs: match each closing delimiter with an opening one.
+fn __balance_pairs(var s : __InlineState) {
+    __process_delimiters(s.delimiters)
+    var i : int32 = 0
+    while i < s.metas.len() {
+        __process_delimiters(s.metas[i])
+        i = i + 1
+    }
+}
+
+// processDelimiters: pair the openers and closers of one delimiter list.
+fn __process_delimiters(var list : __Delims) {
+    var delimiters : array<__Delimiter> = list.items
+    var maximum : int32 = delimiters.len()
+    if maximum == 0 {
+        return
+    }
+    var bottoms : map<int32, array<int32>> = {}
+    var header : int32 = 0
+    var last_token : int32 = -2
+    var jumps : array<int32> = []
+    var closer_idx : int32 = 0
+    while closer_idx < maximum {
+        var closer : __Delimiter = delimiters[closer_idx]
+        jumps.append(0)
+        if delimiters[header].marker != closer.marker or last_token != closer.token - 1 {
+            header = closer_idx
+        }
+        last_token = closer.token
+        if not closer.close {
+            closer_idx = closer_idx + 1
+            continue
+        }
+        if not bottoms.contains(closer.marker) {
+            bottoms[closer.marker] = [-1, -1, -1, -1, -1, -1]
+        }
+        var slot : int32 = closer.length % 3
+        if closer.open {
+            slot = slot + 3
+        }
+        var min_opener : int32 = bottoms[closer.marker][slot]
+        var opener_idx : int32 = header - jumps[header] - 1
+        var new_min : int32 = opener_idx
+        while opener_idx > min_opener {
+            var opener : __Delimiter = delimiters[opener_idx]
+            if opener.marker != closer.marker {
+                opener_idx = opener_idx - (jumps[opener_idx] + 1)
+                continue
+            }
+            if opener.open and opener.end < 0 {
+                var odd : bool = false
+                if (opener.close or closer.open) and (opener.length + closer.length) % 3 == 0
+                        and (opener.length % 3 != 0 or closer.length % 3 != 0) {
+                    odd = true
+                }
+                if not odd {
+                    var last_jump : int32 = 0
+                    if opener_idx > 0 and not delimiters[opener_idx - 1].open {
+                        last_jump = jumps[opener_idx - 1] + 1
+                    }
+                    jumps[closer_idx] = closer_idx - opener_idx + last_jump
+                    jumps[opener_idx] = last_jump
+                    closer.open = false
+                    opener.end = closer_idx
+                    opener.close = false
+                    new_min = -1
+                    last_token = -2
+                    break
+                }
+            }
+            opener_idx = opener_idx - (jumps[opener_idx] + 1)
+        }
+        if new_min != -1 {
+            slot = closer.length % 3
+            if closer.open {
+                slot = slot + 3
+            }
+            var b : array<int32> = bottoms[closer.marker]
+            b[slot] = new_min
+            bottoms[closer.marker] = b
+        }
+        closer_idx = closer_idx + 1
+    }
+}
+
+// emphasis postProcess: the matched delimiters become em/strong tags.
+fn __emphasis_post(var s : __InlineState) {
+    __emphasis_list(s, s.delimiters)
+    var i : int32 = 0
+    while i < s.metas.len() {
+        __emphasis_list(s, s.metas[i])
+        i = i + 1
+    }
+}
+
+// The em/strong tags of one delimiter list.
+fn __emphasis_list(var s : __InlineState, list : __Delims) {
+    var delimiters : array<__Delimiter> = list.items
+    var i : int32 = delimiters.len() - 1
+    while i >= 0 {
+        var start : __Delimiter = delimiters[i]
+        if (start.marker != 95 and start.marker != 42) or start.end == -1 {
+            i = i - 1
+            continue
+        }
+        var end : __Delimiter = delimiters[start.end]
+        var strong : bool = i > 0 and delimiters[i - 1].end == start.end + 1 and delimiters[i - 1].marker == start.marker
+            and delimiters[i - 1].token == start.token - 1 and delimiters[start.end + 1].token == end.token + 1
+        var ch : string = __chr(start.marker)
+        var tag : string = "em"
+        var markup : string = ch
+        if strong {
+            tag = "strong"
+            markup = ch + ch
+        }
+        var t : __Token = s.tokens[start.token]
+        t.type = tag + "_open"
+        t.tag = tag
+        t.nesting = 1
+        t.markup = markup
+        t.content = ""
+        t = s.tokens[end.token]
+        t.type = tag + "_close"
+        t.tag = tag
+        t.nesting = -1
+        t.markup = markup
+        t.content = ""
+        if strong {
+            s.tokens[delimiters[i - 1].token].content = ""
+            s.tokens[delimiters[start.end + 1].token].content = ""
+            i = i - 1
+        }
+        i = i - 1
+    }
+}
+
+// fragments_join: merge adjacent text tokens, recompute the levels.
+fn __fragments_join(var s : __InlineState) {
+    var level : int32 = 0
+    var out : array<__Token> = []
+    var maximum : int32 = s.tokens.len()
+    var curr : int32 = 0
+    while curr < maximum {
+        var t : __Token = s.tokens[curr]
+        if t.nesting < 0 {
+            level = level - 1
+        }
+        t.level = level
+        if t.nesting > 0 {
+            level = level + 1
+        }
+        if t.type == "text" and curr + 1 < maximum and s.tokens[curr + 1].type == "text" {
+            // A run of text tokens: joined at once into its last one (the
+            // reference concatenates pairwise, which is quadratic in a long run).
+            var joined : text.StringBuilder = text.StringBuilder()
+            joined.append(t.content)
+            var last : int32 = curr + 1
+            while last + 1 < maximum and s.tokens[last + 1].type == "text" {
+                joined.append(s.tokens[last].content)
+                s.tokens[last].level = level
+                last = last + 1
+            }
+            joined.append(s.tokens[last].content)
+            s.tokens[last].content = joined.to_string()
+            curr = last
+            continue
+        } else {
+            out.append(t)
+        }
+        curr = curr + 1
+    }
+    s.tokens = out
+}
+
+// ---------------------------------------------------------------------------
+// Link helpers
+// ---------------------------------------------------------------------------
+
+// What parseLinkDestination and parseLinkTitle find.
+class __LinkResult {
+    var ok : bool
+    var pos : int32
+    var lines : int32
+    var str : string
+
+    // Nothing found yet.
+    fn init() var {
+        self.ok = false
+        self.pos = 0
+        self.lines = 0
+        self.str = ""
+    }
+}
+
+// parseLinkLabel: the end of the label opened at `start` (`[`), or -1.
+fn __parse_link_label(var s : __InlineState, start : int32, disable_nested : bool) -> int32 {
+    var label_end : int32 = -1
+    var old_pos : int32 = s.pos
+    var found : bool = false
+    s.pos = start + 1
+    var level : int32 = 1
+    while s.pos < s.pos_max {
+        var marker : int32 = s.cps[s.pos]
+        if marker == 93 {
+            level = level - 1
+            if level == 0 {
+                found = true
+                break
+            }
+        }
+        var prev : int32 = s.pos
+        __skip_token(s)
+        if marker == 91 {
+            if prev == s.pos - 1 {
+                level = level + 1
+            } else if disable_nested {
+                s.pos = old_pos
+                return -1
+            }
+        }
+    }
+    if found {
+        label_end = s.pos
+    }
+    s.pos = old_pos
+    return label_end
+}
+
+// parseLinkDestination: `<…>` or a run without spaces and with balanced parentheses.
+fn __parse_link_destination(str : string, cps : array<int32>, start : int32, maximum : int32) -> __LinkResult {
+    var result : __LinkResult = __LinkResult()
+    var pos : int32 = start
+    if __at(cps, pos) == 60 {
+        pos = pos + 1
+        while pos < maximum {
+            var c : int32 = cps[pos]
+            if c == 10 or c == 60 {
+                return result
+            }
+            if c == 62 {
+                result.pos = pos + 1
+                result.str = __unescape_all(str.substring(start + 1, pos))
+                result.ok = true
+                return result
+            }
+            if c == 92 and pos + 1 < maximum {
+                pos = pos + 2
+                continue
+            }
+            pos = pos + 1
+        }
+        return result
+    }
+    var level : int32 = 0
+    while pos < maximum {
+        var c : int32 = __at(cps, pos)
+        if c < 0 or c == 32 {
+            break
+        }
+        if c < 32 or c == 127 {
+            break
+        }
+        if c == 92 and pos + 1 < maximum {
+            if __at(cps, pos + 1) == 32 {
+                break
+            }
+            pos = pos + 2
+            continue
+        }
+        if c == 40 {
+            level = level + 1
+            if level > 32 {
+                return result
+            }
+        }
+        if c == 41 {
+            if level == 0 {
+                break
+            }
+            level = level - 1
+        }
+        pos = pos + 1
+    }
+    if start == pos {
+        return result
+    }
+    if level != 0 {
+        return result
+    }
+    result.str = __unescape_all(str.substring(start, pos))
+    result.lines = 0
+    result.pos = pos
+    result.ok = true
+    return result
+}
+
+// parseLinkTitle: a title between `"`, `'` or `( )`.
+fn __parse_link_title(str : string, cps : array<int32>, start : int32, maximum : int32) -> __LinkResult {
+    var result : __LinkResult = __LinkResult()
+    var lines : int32 = 0
+    var pos : int32 = start
+    if pos >= maximum {
+        return result
+    }
+    var marker : int32 = __at(cps, pos)
+    if marker != 34 and marker != 39 and marker != 40 {
+        return result
+    }
+    pos = pos + 1
+    if marker == 40 {
+        marker = 41
+    }
+    while pos < maximum {
+        var c : int32 = __at(cps, pos)
+        if c == marker {
+            result.pos = pos + 1
+            result.lines = lines
+            result.str = __unescape_all(str.substring(start + 1, pos))
+            result.ok = true
+            return result
+        } else if c == 40 and marker == 41 {
+            return result
+        } else if c == 10 {
+            lines = lines + 1
+        } else if c == 92 and pos + 1 < maximum {
+            pos = pos + 1
+            if __at(cps, pos) == 10 {
+                lines = lines + 1
+            }
+        }
+        pos = pos + 1
+    }
+    return result
+}

@@ -1,0 +1,198 @@
+name: kqvm (WebAssembly)
+
+# The VM built for WebAssembly (make -C vm wasm) and the gate's step 5b on it
+# (tests/wasm/run.sh): kqc.kqx on the WebAssembly VM under Node must give the native kqc's .kqx,
+# byte for byte, and its programs must run as on the native VM. The gate runs the step at N2 and
+# N3 wherever Emscripten is installed and skips it elsewhere; this job is the place it always
+# runs, with Emscripten pinned below. A skip fails the job: here a skip is never a pass.
+# Then the playground's check (playground/check.sh, the gate's step 5c) in Playwright's Chromium
+# and Firefox. Chromium must run it: its skip or a failure fails the job. Firefox's result is
+# shown, as a warning when it fails, without failing the job. The page's build (bin/wasm/web)
+# is the run's artifact.
+#
+# With the input `deploy`, the site the check just ran (playground/build.sh) is then published
+# to Cloudflare Pages (play.koloq.org) by the job `deploy`. Never on a push: by hand (the input
+# deploy=true) or from the release workflow on the tag of a build b<N>.
+#
+# Runs by hand only while the repositories are private (Actions minutes are counted, see
+# kqvm-c99.yml), and from the release workflow on the tag of a build b<N>.
+on:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: 'Publish the playground to Cloudflare Pages (play.koloq.org)'
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      deploy:
+        description: 'Publish the playground to Cloudflare Pages (play.koloq.org)'
+        type: boolean
+        default: false
+
+env:
+  # The Emscripten the step was written against; a change of it is checked by this job first.
+  EMSDK_VERSION: 7.0.3
+  # The Playwright whose Chromium and Firefox run the playground's check.
+  PLAYWRIGHT_VERSION: 1.65.2
+  # Cloudflare's wrangler, which publishes the playground, and the Pages project it goes to.
+  WRANGLER_VERSION: 4.171.0
+  PAGES_PROJECT: koloq-playground
+
+jobs:
+  wasm:
+    runs-on: ubuntu-24.04
+    # OpenSSL >= 3.2 for the development VM that builds the toolchain (kqvm-c99.yml).
+    container: ubuntu:26.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential git gh ca-certificates \
+              pkg-config libpcre2-dev libssl-dev libffi-dev zlib1g-dev python3 xz-utils perl
+      # The whole history and the tags: the seed's version is read at its build's tag.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Emscripten (cached between runs)
+        id: emsdk-cache
+        uses: actions/cache@v6
+        with:
+          path: /opt/emsdk
+          key: emsdk-${{ runner.arch }}-${{ env.EMSDK_VERSION }}
+      - name: Emscripten
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone -q https://github.com/emscripten-core/emsdk.git /opt/emsdk
+          /opt/emsdk/emsdk install "$EMSDK_VERSION"
+          /opt/emsdk/emsdk activate "$EMSDK_VERSION"
+      - name: Toolchain (the published seed, then the standard library and the tools)
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          build/devenv.sh setup --prefix /opt/koloq-devenv --yes
+          . /opt/koloq-devenv/koloq.source
+          build/build.sh all
+      - name: The gate's step 5b (tests/wasm/run.sh)
+        run: |
+          . /opt/koloq-devenv/koloq.source
+          KQ_EMSDK=/opt/emsdk bash tests/wasm/run.sh "$RUNNER_TEMP/wasm" | tee "$RUNNER_TEMP/wasm.out"
+          grep -q '^wasm: [0-9]* programs compiled and run, 0 that differ$' "$RUNNER_TEMP/wasm.out"
+      # Playwright with its Chromium and Firefox and their system libraries (apt, as root in the
+      # container), under /opt/playwright; npm and Node are Emscripten's. emsdk_env.sh finds its
+      # directory only under bash: the container's sh (dash) cannot source it.
+      - name: Playwright, Chromium and Firefox
+        shell: bash
+        run: |
+          . /opt/emsdk/emsdk_env.sh > /dev/null
+          npm install --prefix /opt/playwright "playwright@$PLAYWRIGHT_VERSION"
+          PLAYWRIGHT_BROWSERS_PATH=/opt/playwright/ms-playwright \
+              /opt/playwright/node_modules/.bin/playwright install --with-deps chromium firefox
+      # Firefox refuses to start as root with a HOME another user owns (the container's
+      # /github/home): HOME=/root, as Playwright's own message asks.
+      - name: The gate's step 5c (playground/check.sh) in Chromium and Firefox
+        shell: bash
+        run: |
+          . /opt/koloq-devenv/koloq.source
+          . /opt/emsdk/emsdk_env.sh > /dev/null
+          export HOME=/root
+          export PLAYWRIGHT_BROWSERS_PATH=/opt/playwright/ms-playwright
+          KQ_CHROME="$(cd /opt/playwright && node -e 'console.log(require("playwright").chromium.executablePath())')"
+          out="$RUNNER_TEMP/playground.out"
+          KQ_CHROME="$KQ_CHROME" KQ_CHROME_FLAGS=--no-sandbox KQ_PLAYWRIGHT=/opt/playwright \
+              bash playground/check.sh "$RUNNER_TEMP/playground" | tee "$out" || true
+          # Chromium blocks: it must run, and nothing may fail but Firefox's cases (a site that
+          # does not build or is not served fails every browser, and the job).
+          grep -q '^playground: [0-9]* cases in [0-9]* browser(s), [0-9]* that differ$' "$out" \
+              || { echo "playground: the check did not finish"; exit 1; }
+          ! grep -Eq '^playground: SKIP( chrome| \()' "$out" || { echo "playground: Chromium was skipped"; exit 1; }
+          ! grep '^playground: FAILED: ' "$out" | grep -vq '^playground: FAILED: firefox: ' \
+              || { echo "playground: Chromium or the site failed"; exit 1; }
+          # Firefox does not block: its skip or its failures are a warning on the run.
+          if grep -Eq '^playground: (SKIP firefox|FAILED: firefox: )' "$out"; then
+              echo "::warning title=playground in Firefox::$(grep -Ec '^playground: FAILED: firefox: ' "$out") failure(s), see the wasm-logs artifact"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nvm-wasm-web
+          path: |
+            vm/bin/wasm/web/kqvm.js
+            vm/bin/wasm/web/kqvm.wasm
+          retention-days: 7
+      # The site the check ran, for the job deploy (copied into the workspace, as the logs are).
+      - if: inputs.deploy
+        shell: bash
+        run: cp -R "$RUNNER_TEMP/playground/site" playground-site
+      - if: inputs.deploy
+        uses: actions/upload-artifact@v7
+        with:
+          name: playground-site
+          path: playground-site
+          retention-days: 7
+      # The logs, copied into the workspace: in a container job, runner.temp names the host's
+      # directory, where upload-artifact finds the steps' files only in part.
+      - if: failure()
+        shell: bash
+        run: |
+          mkdir -p ci-logs/playground
+          cp -R "$RUNNER_TEMP/wasm" ci-logs/ 2> /dev/null || true
+          cd "$RUNNER_TEMP/playground" 2> /dev/null \
+              && cp -R native *.out *.page *.log *.json "$GITHUB_WORKSPACE/ci-logs/playground/" 2> /dev/null || true
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: wasm-logs
+          path: ci-logs
+          retention-days: 7
+
+  # The playground on Cloudflare Pages: the site the job wasm checked, as it is, to the project
+  # PAGES_PROJECT, created on the first run if the account does not have it. The secrets
+  # CLOUDFLARE_API_TOKEN (a token allowed to edit Pages) and CLOUDFLARE_ACCOUNT_ID are read by
+  # wrangler from its environment and never printed; without them the job says so and
+  # publishes nothing.
+  deploy:
+    needs: wasm
+    if: inputs.deploy
+    runs-on: ubuntu-24.04
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: playground-site
+          path: site
+      - name: Cloudflare Pages (play.koloq.org)
+        shell: bash
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+              echo "deploy: SKIP (no CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID secret): nothing published"
+              echo "::warning title=playground not published::no Cloudflare secrets"
+              exit 0
+          fi
+          test -f site/index.html && test -f site/_headers && test -f site/manifest.json
+          wrangler() { npx --yes "wrangler@$WRANGLER_VERSION" "$@"; }
+          # The Pages project, created once (the dashboard creates Workers, not Direct Upload
+          # projects): its name among the account's projects, read from `project list --json`
+          # (any field of an entry; text before the JSON array is skipped). A list that cannot
+          # be read fails the job rather than creating a project blindly.
+          projects="$(wrangler pages project list --json)"
+          found=0
+          printf '%s' "$projects" | node -e '
+            let text = "";
+            process.stdin.on("data", (d) => { text += d; });
+            process.stdin.on("end", () => {
+              let list;
+              try { list = JSON.parse(text.slice(text.indexOf("["))); } catch { process.exit(2); }
+              if (!Array.isArray(list)) process.exit(2);
+              process.exit(list.some((p) => p && Object.values(p).includes(process.argv[1])) ? 0 : 1);
+            });' "$PAGES_PROJECT" || found=$?
+          case "$found" in
+              0) echo "deploy: the Pages project $PAGES_PROJECT exists" ;;
+              1) echo "deploy: creating the Pages project $PAGES_PROJECT (production branch main)"
+                 wrangler pages project create "$PAGES_PROJECT" --production-branch main ;;
+              *) echo "deploy: FAILED: the list of Pages projects cannot be read"; exit 1 ;;
+          esac
+          wrangler pages deploy site --project-name "$PAGES_PROJECT" \
+              --branch main --commit-hash "$GITHUB_SHA" --commit-message "$GITHUB_REF_NAME $GITHUB_SHA"

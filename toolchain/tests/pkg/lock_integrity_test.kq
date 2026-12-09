@@ -1,0 +1,254 @@
+/#
+Tests of integrity and lock-aware resolution (`kqtc.pkg.resolve`, `kqtc.pkg.build`): an
+existing `koloq.lock` is consulted so a repeat resolve needs no network when the store
+already has what is locked, a moved tag is a hard error rather than silent drift, and
+`locked` turns "resolution would change the lock" into a build
+failure.
+#/
+program lock_integrity_test
+
+import os
+import fs
+import fs.temp
+import io
+import io.file
+import process
+import test
+import kqtc.pkg.build
+import kqtc.pkg.errors
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.resolve
+import kqtc.pkg.store
+import kqtc.pkg.util
+
+fn _git(repo : string, args : array<string, 0>) -> string {
+    var all : array<string, 0> = ["-C", repo]
+    for var a in args {
+        all.append(a)
+    }
+    var out : process.Output = process.Command.create("git").args(all).env("GIT_AUTHOR_NAME", "Test").env("GIT_AUTHOR_EMAIL", "test@example.com").env("GIT_COMMITTER_NAME", "Test").env("GIT_COMMITTER_EMAIL", "test@example.com").env("GIT_TERMINAL_PROMPT", "0").stdin(process.Stdio.NULL).output()
+    if out.code != 0 {
+        io.eprintln("git {all.join(" ")} failed: {process.stderr_string(out)}")
+    }
+    return process.stdout_string(out).trim()
+}
+
+/# `package_dir/src/filename`, creating `src/` -- the default source layout. #/
+fn _src_file(package_dir : string, filename : string) -> string {
+    var src : string = kqtc.pkg.util.join(package_dir, "src")
+    fs.mkdir_all(src)
+    return kqtc.pkg.util.join(src, filename)
+}
+
+/# A git repo `tmp/dirname`: one commit tagged `v1.0.0` of a library `name`. The `file://` URL. #/
+fn _make_repo(tmp : string, dirname : string, name : string) -> string {
+    var repo : string = kqtc.pkg.util.join(tmp, dirname)
+    fs.mkdir(repo)
+    _ = _git(repo, ["init", "--quiet", "-b", "main"])
+    io.file.write_file(kqtc.pkg.util.join(repo, "koloq.toml"), "[package]\nname = \"{name}\"\nversion = \"1.0.0\"\ntargets = [\"kqs\"]\n")
+    io.file.write_file(_src_file(repo, "lib.kq"), "module {name}\n\nexport fn v() -> int32 {{\n    return 1\n}}\n")
+    _ = _git(repo, ["add", "."])
+    _ = _git(repo, ["commit", "--quiet", "-m", "v1.0.0"])
+    _ = _git(repo, ["tag", "v1.0.0"])
+    return kqtc.pkg.util.file_url(repo)
+}
+
+fn _root_manifest(name : string, deps_toml : string) -> kqtc.pkg.manifest.Manifest {
+    return kqtc.pkg.manifest.Manifest.parse("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\ntargets = [\"kqs\"]\n\n{deps_toml}", "")
+}
+
+fn _dep_on(url : string, tag : string) -> string {
+    return "[dependencies]\ngreetlog = {{ git = \"{url}\", tag = \"{tag}\" }}\n"
+}
+
+/# A fresh directory (its real path), with `app/` in it. #/
+fn _tmp() -> string {
+    var tmp : string = fs.real_path(fs.temp.create_dir_path("pkgtest_"))
+    fs.mkdir(kqtc.pkg.util.join(tmp, "app"))
+    return tmp
+}
+
+fn _app(tmp : string) -> string {
+    return kqtc.pkg.util.join(tmp, "app")
+}
+
+fn _store(tmp : string) -> kqtc.pkg.store.Store {
+    return kqtc.pkg.store.Store(kqtc.pkg.util.join(tmp, "home"), "")
+}
+
+fn _options(tmp : string) -> kqtc.pkg.resolve.Options {
+    var o : kqtc.pkg.resolve.Options = kqtc.pkg.resolve.Options()
+    o.store = _store(tmp)
+    return o
+}
+
+fn _locked_options(tmp : string, lockfile : kqtc.pkg.lock.Lockfile) -> kqtc.pkg.resolve.Options {
+    var o : kqtc.pkg.resolve.Options = _options(tmp)
+    o.has_locked = true
+    o.locked = lockfile
+    return o
+}
+
+fn _build_options(tmp : string, locked : bool) -> kqtc.pkg.build.Options {
+    var o : kqtc.pkg.build.Options = kqtc.pkg.build.Options()
+    o.store = _store(tmp)
+    o.locked = locked
+    o.no_implicit_libs = true
+    return o
+}
+
+/# The message any exception of `resolve` carries, "" when it succeeds. #/
+fn _any_resolve_error(root : kqtc.pkg.manifest.Manifest, tmp : string) -> string {
+    try {
+        _ = kqtc.pkg.resolve.resolve(root, _app(tmp), _options(tmp))
+    } catch (e : Exception) {
+        if e.message.len() == 0 {
+            return "(an exception without a message)"
+        }
+        return e.message
+    }
+    return ""
+}
+
+fn _store_error(root : kqtc.pkg.manifest.Manifest, tmp : string, options : kqtc.pkg.resolve.Options) -> string {
+    try {
+        _ = kqtc.pkg.resolve.resolve(root, _app(tmp), options)
+    } catch (e : kqtc.pkg.errors.StoreException) {
+        return e.message
+    }
+    return ""
+}
+
+fn _build_error(root : kqtc.pkg.manifest.Manifest, tmp : string, locked : bool) -> string {
+    try {
+        _ = kqtc.pkg.build.build(root, _app(tmp), _build_options(tmp, locked))
+    } catch (e : kqtc.pkg.errors.OrchestratorException) {
+        return e.message
+    }
+    return ""
+}
+
+// --- lock-aware resolve: no network when the store already has it ---
+
+fn test_locked_resolve_skips_network_when_store_has_the_entry() {
+    var tmp : string = _tmp()
+    var log_url : string = _make_repo(tmp, "log", "greetlog")
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", _dep_on(log_url, "v1.0.0"))
+
+    var graph1 : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(root, _app(tmp), _options(tmp))
+    var lockfile : kqtc.pkg.lock.Lockfile = graph1.to_lockfile()
+
+    fs.remove_dir(kqtc.pkg.util.join(tmp, "log"), true)  // the "origin" is gone
+
+    // Without the lock, resolution needs the (now-gone) origin to sync and fails.
+    test.assert_true(_any_resolve_error(root, tmp).len() > 0, "an unlocked resolve fails without the origin")
+
+    // With the lock, the store already has exactly what's pinned -- no fetch needed.
+    var graph2 : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(root, _app(tmp), _locked_options(tmp, lockfile))
+    test.assert_eq<string>(graph2.get("greetlog").materialized().checksum(), graph1.get("greetlog").materialized().checksum())
+    test.assert_eq<string>(graph2.get("greetlog").materialized().resolved(), graph1.get("greetlog").materialized().resolved())
+    fs.remove_dir(tmp, true)
+}
+
+fn test_locked_resolve_reflects_a_changed_dependency_source() {
+    var tmp : string = _tmp()
+    var log_url : string = _make_repo(tmp, "log", "greetlog")
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", _dep_on(log_url, "v1.0.0"))
+    var lockfile : kqtc.pkg.lock.Lockfile = kqtc.pkg.resolve.resolve(root, _app(tmp), _options(tmp)).to_lockfile()
+
+    // The manifest now points at a different tag -- the lock entry's `source` string no
+    // longer matches, so it must be ignored, not misapplied.
+    var repo : string = kqtc.pkg.util.join(tmp, "log")
+    var manifest : string = kqtc.pkg.util.join(repo, "koloq.toml")
+    io.file.write_file(manifest, io.file.read_bytes(manifest).from_utf8().replace("version = \"1.0.0\"", "version = \"2.0.0\""))
+    _ = _git(repo, ["commit", "--quiet", "-am", "v2"])
+    _ = _git(repo, ["tag", "v2.0.0"])
+    var root_v2 : kqtc.pkg.manifest.Manifest = _root_manifest("app", _dep_on(log_url, "v2.0.0"))
+
+    var graph : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(root_v2, _app(tmp), _locked_options(tmp, lockfile))
+    test.assert_eq<string>(graph.get("greetlog").version().to_string(), "2.0.0")
+    fs.remove_dir(tmp, true)
+}
+
+// --- tampering / drift is a hard error, not silent ---
+
+fn test_moved_tag_is_a_checksum_error_on_refetch() {
+    var tmp : string = _tmp()
+    var log_url : string = _make_repo(tmp, "log", "greetlog")
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", _dep_on(log_url, "v1.0.0"))
+
+    var graph1 : kqtc.pkg.resolve.ResolvedGraph = kqtc.pkg.resolve.resolve(root, _app(tmp), _options(tmp))
+    var entry : kqtc.pkg.resolve.ResolvedPackage = graph1.get("greetlog")
+    var lockfile : kqtc.pkg.lock.Lockfile = graph1.to_lockfile()
+
+    // Force-move the tag to different content (an upstream re-tagging a "release").
+    var repo : string = kqtc.pkg.util.join(tmp, "log")
+    io.file.write_file(_src_file(repo, "lib.kq"), "module greetlog\n\nexport fn v() -> int32 {{\n    return 2\n}}\n")
+    _ = _git(repo, ["add", "."])
+    _ = _git(repo, ["commit", "--quiet", "-m", "tampered"])
+    _ = _git(repo, ["tag", "-f", "v1.0.0"])
+
+    // Evict the store entry so resolution is actually forced to re-fetch.
+    fs.remove_dir(_store(tmp).source_path("greetlog", entry.version(), entry.materialized().checksum()), true)
+
+    var message : string = _store_error(root, tmp, _locked_options(tmp, lockfile))
+    test.assert_true(message.contains("checksum mismatch"), "a checksum mismatch: '{message}'")
+    fs.remove_dir(tmp, true)
+}
+
+// --- build(locked=True): the CI gate ---
+
+fn test_build_locked_fails_with_no_lock_at_all() {
+    var tmp : string = _tmp()
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", "")
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n")
+    var message : string = _build_error(root, tmp, true)
+    test.assert_true(message.contains("--locked"), "refused under --locked: '{message}'")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_build_locked_fails_when_a_dependency_was_added() {
+    var tmp : string = _tmp()
+    var log_url : string = _make_repo(tmp, "log", "greetlog")
+    var root_v1 : kqtc.pkg.manifest.Manifest = _root_manifest("app", "")
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n")
+    _ = kqtc.pkg.build.build(root_v1, _app(tmp), _build_options(tmp, false))  // writes an empty koloq.lock
+
+    var root_v2 : kqtc.pkg.manifest.Manifest = _root_manifest("app", _dep_on(log_url, "v1.0.0"))
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n\nimport greetlog\n")
+    var message : string = _build_error(root_v2, tmp, true)
+    test.assert_true(message.contains("--locked"), "refused under --locked: '{message}'")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_build_locked_succeeds_when_resolution_matches() {
+    var tmp : string = _tmp()
+    var log_url : string = _make_repo(tmp, "log", "greetlog")
+    var root : kqtc.pkg.manifest.Manifest = _root_manifest("app", _dep_on(log_url, "v1.0.0"))
+    io.file.write_file(_src_file(_app(tmp), "lib.kq"), "module app\n\nimport greetlog\n")
+
+    _ = kqtc.pkg.build.build(root, _app(tmp), _build_options(tmp, false))  // the first build writes the lock
+    var result : kqtc.pkg.build.BuildResult = kqtc.pkg.build.build(root, _app(tmp), _build_options(tmp, true))  // matches: no error
+    var found : bool = false
+    for var g in result.dependencies {
+        if g.name == "greetlog" {
+            found = true
+        }
+    }
+    test.assert_true(found, "greetlog among the dependency artifacts")
+    fs.remove_dir(tmp, true)
+}
+
+fn main() {
+    var suite : test.TestSuite = test.TestSuite("kqtc.pkg.lock_integrity")
+    suite.add("locked_resolve_skips_network_when_store_has_the_entry", test_locked_resolve_skips_network_when_store_has_the_entry)
+    suite.add("locked_resolve_reflects_a_changed_dependency_source", test_locked_resolve_reflects_a_changed_dependency_source)
+    suite.add("moved_tag_is_a_checksum_error_on_refetch", test_moved_tag_is_a_checksum_error_on_refetch)
+    suite.add("build_locked_fails_with_no_lock_at_all", test_build_locked_fails_with_no_lock_at_all)
+    suite.add("build_locked_fails_when_a_dependency_was_added", test_build_locked_fails_when_a_dependency_was_added)
+    suite.add("build_locked_succeeds_when_resolution_matches", test_build_locked_succeeds_when_resolution_matches)
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add_suite(suite)
+    os.exit(runner.run_and_report())
+}

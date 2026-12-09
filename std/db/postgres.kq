@@ -1,0 +1,833 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The PostgreSQL driver of `db`: the frontend/backend protocol, version 3, in Koloq over
+`net.socket` and `net.tls`, without libpq. Authentication by SCRAM-SHA-256 (RFC 5802, RFC
+7677), or a password in clear under TLS only; MD5 is refused. Queries by the extended protocol,
+their parameters bound, never written into the SQL; the results in text, read by the OID of
+their column.
+#/
+module db
+
+import root
+import stdext
+import io.file
+import convert
+import text
+import time
+import crypto
+import crypto.kdf
+import encoding.codecs
+import net
+import net.socket
+import net.tls
+
+// The OIDs of the types read as other than text.
+const _PG_BOOL : int32 = 16
+const _PG_BYTEA : int32 = 17
+
+/# The connection's wire: a TCP socket, and TLS over it once the server agreed. #/
+class _PgWire {
+    var plain : net.socket.Socket
+    var secure : array<net.tls.TlsSocket>
+    var pending : array<uint8>
+
+    fn init(sock : net.socket.Socket) var {
+        self.plain = sock
+        self.secure = []
+        self.pending = []
+    }
+
+    fn upgrade(t : net.tls.TlsSocket) var {
+        self.secure = [t]
+    }
+
+    fn send(data : array<uint8>) var {
+        var sent : int32 = 0
+        while sent < data.len() {
+            var piece : array<uint8> = data
+            if sent > 0 {
+                piece = data.slice(sent, data.len())
+            }
+            var n : int32 = 0
+            if self.secure.len() > 0 {
+                n = self.secure[0].send(piece)
+            } else {
+                n = self.plain.send(piece)
+            }
+            if n <= 0 {
+                _fail("db: the PostgreSQL server closed the connection")
+            }
+            sent = sent + n
+        }
+    }
+
+    // Exactly `n` bytes.
+    fn take(n : int32) var -> array<uint8> {
+        while self.pending.len() < n {
+            var got : array<uint8> = []
+            if self.secure.len() > 0 {
+                got = self.secure[0].recv(65_536)
+            } else {
+                got = self.plain.recv(65_536)
+            }
+            if got.len() == 0 {
+                _fail("db: the PostgreSQL server closed the connection")
+            }
+            self.pending.extend(got)
+        }
+        var out : array<uint8> = self.pending.slice(0, n)
+        self.pending = self.pending.slice(n, self.pending.len())
+        return out
+    }
+
+    fn close() var {
+        try {
+            self.plain.close()
+        } catch {
+        }
+    }
+}
+
+/# A message of the server: its type and its payload. #/
+class _PgMessage {
+    val kind : char
+    val body : array<uint8>
+    var at : int32
+
+    fn init(kind : char, body : array<uint8>) var {
+        self.kind = kind
+        self.body = body
+        self.at = 0
+    }
+
+    fn take32() var -> int32 {
+        val b : array<uint8> = self.body
+        val v : int32 = (cast<int32>(b[self.at]) << 24) | (cast<int32>(b[self.at + 1]) << 16) | (cast<int32>(b[self.at + 2]) << 8) | cast<int32>(b[self.at + 3])
+        self.at = self.at + 4
+        return v
+    }
+
+    fn take16() var -> int32 {
+        val v : int32 = (cast<int32>(self.body[self.at]) << 8) | cast<int32>(self.body[self.at + 1])
+        self.at = self.at + 2
+        return v
+    }
+
+    fn cstring() var -> string {
+        var end : int32 = self.at
+        while end < self.body.len() and self.body[end] != 0 {
+            end = end + 1
+        }
+        val s : string = self.body.slice(self.at, end).from_utf8()
+        self.at = end + 1
+        return s
+    }
+
+    fn bytes(n : int32) var -> array<uint8> {
+        val out : array<uint8> = self.body.slice(self.at, self.at + n)
+        self.at = self.at + n
+        return out
+    }
+
+    fn rest() -> array<uint8> {
+        return self.body.slice(self.at, self.body.len())
+    }
+}
+
+// The bytes of a frontend message: its type (0: none, the startup), its length, its payload.
+fn _pg_frame(kind : char, payload : array<uint8>) -> array<uint8> {
+    var out : array<uint8> = []
+    if kind != '\0' {
+        out.append(cast<uint8>(kind))
+    }
+    _pg_put32(out, payload.len() + 4)
+    out.extend(payload)
+    return out
+}
+
+fn _pg_put32(var out : array<uint8>, v : int32) {
+    out.append(cast<uint8>((v >> 24) & 255))
+    out.append(cast<uint8>((v >> 16) & 255))
+    out.append(cast<uint8>((v >> 8) & 255))
+    out.append(cast<uint8>(v & 255))
+}
+
+fn _pg_put16(var out : array<uint8>, v : int32) {
+    out.append(cast<uint8>((v >> 8) & 255))
+    out.append(cast<uint8>(v & 255))
+}
+
+fn _pg_cstr(var out : array<uint8>, s : string) {
+    out.extend(s.bytes())
+    out.append(0)
+}
+
+// A value bound as text: its bytes, or none for NULL.
+fn _pg_param_text(v : Value) -> array<uint8> {
+    if v.kind_id == 0 {
+        return "{v.int_v}".bytes()
+    }
+    if v.kind_id == 1 {
+        return "{v.float_v}".bytes()
+    }
+    if v.kind_id == 2 {
+        return v.string_v.bytes()
+    }
+    if v.kind_id == 3 {
+        return v.bool_v ? "true".bytes() : "false".bytes()
+    }
+    // bytes: bytea's hex form
+    var hex : string = "\\x"
+    val digits : string = "0123456789abcdef"
+    for var b in v.bytes_v {
+        hex = hex + "{digits.char_at(cast<int32>(b >> 4))}{digits.char_at(cast<int32>(b & 15))}"
+    }
+    return hex.bytes()
+}
+
+// bytea's hex form (`\x0a1b`) read back.
+fn _pg_unhex(t : string) -> array<uint8> {
+    var out : array<uint8> = []
+    if not t.starts_with("\\x") {
+        return t.bytes()
+    }
+    var i : int32 = 2
+    while i + 1 < t.len() {
+        out.append(cast<uint8>(_pg_nibble(t.char_at(i)) * 16 + _pg_nibble(t.char_at(i + 1))))
+        i = i + 2
+    }
+    return out
+}
+
+fn _pg_nibble(c : char) -> int32 {
+    if c >= '0' and c <= '9' {
+        return cast<int32>(c) - cast<int32>('0')
+    }
+    if c >= 'a' and c <= 'f' {
+        return cast<int32>(c) - cast<int32>('a') + 10
+    }
+    return cast<int32>(c) - cast<int32>('A') + 10
+}
+
+// An ErrorResponse's fields made an exception: its message and its SQLSTATE.
+fn _pg_error(var m : _PgMessage) -> DbException {
+    var code : string = ""
+    var message : string = ""
+    var detail : string = ""
+    while m.at < m.body.len() and m.body[m.at] != 0 {
+        val field : char = cast<char>(m.body[m.at])
+        m.at = m.at + 1
+        val value : string = m.cstring()
+        if field == 'C' {
+            code = value
+        } else if field == 'M' {
+            message = value
+        } else if field == 'D' {
+            detail = value
+        }
+    }
+    var text_out : string = "db: " + message
+    if detail.len() > 0 {
+        text_out = text_out + " (" + detail + ")"
+    }
+    if code.len() > 0 {
+        text_out = text_out + " [" + code + "]"
+    }
+    return _db_error(text_out, code, 0, code == "40001" or code == "40P01")
+}
+
+/# The rows of a result, read whole: their text, their NULLs, the OIDs of their columns. #/
+class _PgResult {
+    var columns : array<string>
+    var oids : array<int32>
+    var rows : array<array<string>>
+    var nulls : array<array<bool>>
+    var tag : string
+
+    fn init() var {
+        self.columns = []
+        self.oids = []
+        self.rows = []
+        self.nulls = []
+        self.tag = ""
+    }
+
+    // The count a command's tag ends with (`INSERT 0 3`, `UPDATE 2`); 0 for none.
+    fn affected() -> int64 {
+        val words : array<string> = self.tag.split(" ")
+        if words.len() < 2 {
+            return 0
+        }
+        try {
+            return words[words.len() - 1].parse_int64()
+        } catch {
+        }
+        return 0
+    }
+}
+
+class _PgCursor implements _Cursor {
+    var result : _PgResult
+    var row : int32
+
+    fn init(result : _PgResult) var {
+        self.result = result
+        self.row = -1
+    }
+
+    fn advance() var -> bool {
+        self.row = self.row + 1
+        return self.row < self.result.rows.len()
+    }
+
+    fn column_names() -> array<string> {
+        return self.result.columns
+    }
+
+    // a NULL fails the readers here (an integer read from no text): asked first
+    fn null_reads_as_empty() -> bool {
+        return false
+    }
+
+    fn null_at(i : int32) -> bool {
+        return self.result.nulls[self.row][i]
+    }
+
+    fn int_at(i : int32) -> int64 {
+        val t : string = self.result.rows[self.row][i]
+        if self.result.oids[i] == _PG_BOOL {
+            return t == "t" ? 1 : 0
+        }
+        try {
+            return t.parse_int64()
+        } catch {
+            _fail("db: column {self.result.columns[i]} is not an integer: '{t}'")
+        }
+        return 0
+    }
+
+    fn float_at(i : int32) -> float64 {
+        val t : string = self.result.rows[self.row][i]
+        try {
+            return t.parse_float64()
+        } catch {
+            _fail("db: column {self.result.columns[i]} is not a number: '{t}'")
+        }
+        return 0.0
+    }
+
+    fn text_at(i : int32) -> string {
+        return self.result.rows[self.row][i]
+    }
+
+    fn bytes_at(i : int32) -> array<uint8> {
+        val t : string = self.result.rows[self.row][i]
+        if self.result.oids[i] == _PG_BYTEA {
+            return _pg_unhex(t)
+        }
+        return t.bytes()
+    }
+
+    fn release() var {
+    }
+}
+
+class _PgPrepared implements _Prepared {
+    var driver : _PgDriver
+    val name : string
+
+    fn init(driver : _PgDriver, name : string) var {
+        self.driver = driver
+        self.name = name
+    }
+
+    fn run_query(params : array<Value>) var -> _Cursor {
+        return _PgCursor(self.driver.extended(self.name, "", params))
+    }
+
+    fn run_exec(params : array<Value>) var -> struct ExecResult {
+        val r : _PgResult = self.driver.extended(self.name, "", params)
+        return { rows_affected: r.affected(), last_insert_id: 0 }
+    }
+
+    fn release() var {
+        var p : array<uint8> = []
+        p.append(cast<uint8>('S'))
+        _pg_cstr(p, self.name)
+        var out : array<uint8> = _pg_frame('C', p)
+        out.extend(_pg_frame('S', []))
+        self.driver.wire.send(out)
+        _ = self.driver.until_ready()
+    }
+}
+
+class _PgDriver implements _Driver {
+    var wire : _PgWire
+    var statements : int64
+
+    fn init(wire : _PgWire) var {
+        self.wire = wire
+        self.statements = 0
+    }
+
+    fn read() var -> _PgMessage {
+        val head : array<uint8> = self.wire.take(5)
+        val n : int32 = (cast<int32>(head[1]) << 24) | (cast<int32>(head[2]) << 16) | (cast<int32>(head[3]) << 8) | cast<int32>(head[4])
+        var body : array<uint8> = []
+        if n > 4 {
+            body = self.wire.take(n - 4)
+        }
+        return _PgMessage(cast<char>(head[0]), body)
+    }
+
+    // Reads up to ReadyForQuery, gathering a result; the first error raised after it.
+    fn until_ready() var -> _PgResult {
+        var result : _PgResult = _PgResult()
+        var errors : array<DbException> = []
+        while true {
+            var m : _PgMessage = self.read()
+            if m.kind == 'Z' {
+                break
+            } else if m.kind == 'E' {
+                errors.append(_pg_error(m))
+            } else if m.kind == 'T' {
+                val count : int32 = m.take16()
+                var k : int32 = 0
+                while k < count {
+                    result.columns.append(m.cstring())
+                    _ = m.take32()
+                    _ = m.take16()
+                    result.oids.append(m.take32())
+                    _ = m.take16()
+                    _ = m.take32()
+                    _ = m.take16()
+                    k = k + 1
+                }
+            } else if m.kind == 'D' {
+                val count : int32 = m.take16()
+                var values : array<string> = []
+                var nulls : array<bool> = []
+                var k : int32 = 0
+                while k < count {
+                    val len : int32 = m.take32()
+                    if len < 0 {
+                        values.append("")
+                        nulls.append(true)
+                    } else {
+                        values.append(m.bytes(len).from_utf8())
+                        nulls.append(false)
+                    }
+                    k = k + 1
+                }
+                result.rows.append(values)
+                result.nulls.append(nulls)
+            } else if m.kind == 'C' {
+                result.tag = m.cstring()
+            }
+            // '1' '2' '3' 'n' 'I' 'S' 'N': nothing to keep
+        }
+        if errors.len() > 0 {
+            throw errors[0]
+        }
+        return result
+    }
+
+    // One statement by the extended protocol: parsed (when `sql` is given) into `name`, bound,
+    // described, run; the whole result read.
+    fn extended(name : string, sql : string, params : array<Value>) var -> _PgResult {
+        var out : array<uint8> = []
+        if sql.len() > 0 {
+            var p : array<uint8> = []
+            _pg_cstr(p, name)
+            _pg_cstr(p, sql)
+            _pg_put16(p, 0)
+            out.extend(_pg_frame('P', p))
+        }
+        var b : array<uint8> = []
+        _pg_cstr(b, "")
+        _pg_cstr(b, name)
+        _pg_put16(b, 0)
+        _pg_put16(b, params.len())
+        for var v in params {
+            if v.is_null() {
+                _pg_put32(b, -1)
+            } else {
+                val bytes : array<uint8> = _pg_param_text(v)
+                _pg_put32(b, bytes.len())
+                b.extend(bytes)
+            }
+        }
+        _pg_put16(b, 0)
+        out.extend(_pg_frame('B', b))
+        var d : array<uint8> = []
+        d.append(cast<uint8>('P'))
+        _pg_cstr(d, "")
+        out.extend(_pg_frame('D', d))
+        var e : array<uint8> = []
+        _pg_cstr(e, "")
+        _pg_put32(e, 0)
+        out.extend(_pg_frame('E', e))
+        out.extend(_pg_frame('S', []))
+        self.wire.send(out)
+        return self.until_ready()
+    }
+
+    // A statement by the simple protocol (BEGIN, COMMIT...).
+    fn simple(sql : string) var {
+        var q : array<uint8> = []
+        _pg_cstr(q, sql)
+        self.wire.send(_pg_frame('Q', q))
+        _ = self.until_ready()
+    }
+
+    fn run_query(sql : string, params : array<Value>) var -> _Cursor {
+        return _PgCursor(self.extended("", sql, params))
+    }
+
+    fn run_exec(sql : string, params : array<Value>) var -> struct ExecResult {
+        val r : _PgResult = self.extended("", sql, params)
+        return { rows_affected: r.affected(), last_insert_id: 0 }
+    }
+
+    fn compile(sql : string) var -> _Prepared {
+        self.statements = self.statements + 1
+        val name : string = "koloq_{self.statements}"
+        var p : array<uint8> = []
+        _pg_cstr(p, name)
+        _pg_cstr(p, sql)
+        _pg_put16(p, 0)
+        var out : array<uint8> = _pg_frame('P', p)
+        out.extend(_pg_frame('S', []))
+        self.wire.send(out)
+        _ = self.until_ready()
+        return _PgPrepared(self, name)
+    }
+
+    fn run_begin(read_only : bool, serializable : bool) var {
+        var sql : string = "BEGIN"
+        if serializable {
+            sql = sql + " ISOLATION LEVEL SERIALIZABLE"
+        }
+        if read_only {
+            sql = sql + " READ ONLY"
+        }
+        self.simple(sql)
+    }
+
+    fn run_commit() var {
+        self.simple("COMMIT")
+    }
+
+    fn run_rollback() var {
+        self.simple("ROLLBACK")
+    }
+
+    fn shut() var {
+        try {
+            self.wire.send(_pg_frame('X', []))
+        } catch {
+        }
+        self.wire.close()
+    }
+
+    fn describe() -> struct DbFeatures {
+        return { driver: "postgres", read_only: true, serializable: true, isolation: "read committed" }
+    }
+}
+
+/# What a `postgres://` data source says. #/
+class _PgTarget {
+    var user : string
+    var host : string
+    var port : uint16
+    var database : string
+    var sslmode : string
+    var rootcert : string
+
+    fn init() var {
+        self.user = ""
+        self.host = "localhost"
+        self.port = 5432
+        self.database = ""
+        self.sslmode = "require"
+        self.rootcert = ""
+    }
+}
+
+// `postgres://user@host[:port]/database[?sslmode=...&sslrootcert=...]`; a password in it is refused.
+fn _pg_target(dsn : string) -> _PgTarget {
+    var t : _PgTarget = _PgTarget()
+    var rest : string = ""
+    if dsn.starts_with("postgres://") {
+        rest = dsn.substring(11, dsn.len())
+    } else if dsn.starts_with("postgresql://") {
+        rest = dsn.substring(13, dsn.len())
+    } else {
+        _fail("db: a PostgreSQL data source is postgres://user@host[:port]/database, not '{dsn}'")
+    }
+    var query : string = ""
+    val q : int32 = rest.find("?")
+    if q >= 0 {
+        query = rest.substring(q + 1, rest.len())
+        rest = rest.substring(0, q)
+    }
+    val slash : int32 = rest.find("/")
+    var authority : string = rest
+    if slash >= 0 {
+        authority = rest.substring(0, slash)
+        t.database = rest.substring(slash + 1, rest.len())
+    }
+    val at : int32 = authority.find("@")
+    if at >= 0 {
+        t.user = authority.substring(0, at)
+        authority = authority.substring(at + 1, authority.len())
+        if t.user.find(":") >= 0 {
+            _fail("db: a password is never in the data source: give it to db.open(\"postgres\", dsn, password)")
+        }
+    }
+    val colon : int32 = authority.find(":")
+    if colon >= 0 {
+        try {
+            t.port = cast<uint16>(authority.substring(colon + 1, authority.len()).parse_int32())
+        } catch {
+            _fail("db: the port of '{dsn}' is not a number")
+        }
+        authority = authority.substring(0, colon)
+    }
+    if authority.len() > 0 {
+        t.host = authority
+    }
+    if t.user.len() == 0 {
+        _fail("db: a PostgreSQL data source names its user: postgres://user@host/database")
+    }
+    if t.database.len() == 0 {
+        t.database = t.user
+    }
+    for var pair in query.split("&") {
+        val eq : int32 = pair.find("=")
+        if eq < 0 {
+            continue
+        }
+        val key : string = pair.substring(0, eq)
+        val value : string = pair.substring(eq + 1, pair.len())
+        if key == "sslmode" {
+            if value != "disable" and value != "require" and value != "verify-full" {
+                _fail("db: sslmode is disable, require or verify-full, not '{value}'")
+            }
+            t.sslmode = value
+        } else if key == "sslrootcert" {
+            t.rootcert = value
+        } else {
+            _fail("db: unknown parameter '{key}' in the data source (sslmode, sslrootcert)")
+        }
+    }
+    return t
+}
+
+// A TCP connection to the first address of `host` that accepts.
+fn _pg_socket(host : string, port : uint16) -> net.socket.Socket {
+    var addresses : array<struct net.IpAddr> = []
+    try {
+        addresses = net.resolve(host)
+    } catch (e : root.Exception) {
+        _fail("db: cannot resolve the PostgreSQL host '{host}'")
+    }
+    for var ip in addresses {
+        var family : enum net.socket.AddressFamily = enum net.socket.AddressFamily.INET
+        if ip.version == enum net.IpVersion.V6 {
+            family = enum net.socket.AddressFamily.INET6
+        }
+        var sock : net.socket.Socket = net.socket.Socket.create(family, enum net.socket.SocketType.STREAM)
+        try {
+            sock.set_timeout(time.Duration.from_seconds(30))
+            sock.connect({ ip: ip, port: port })
+            return sock
+        } catch {
+            sock.close()
+        }
+    }
+    _fail("db: cannot connect to the PostgreSQL server {host}:{port}")
+    return net.socket.Socket.create(enum net.socket.AddressFamily.INET, enum net.socket.SocketType.STREAM)
+}
+
+// TLS asked of the server (SSLRequest), then the handshake: `require` encrypts without checking
+// the certificate, `verify-full` checks it and the host's name.
+fn _pg_tls(var wire : _PgWire, t : _PgTarget) {
+    var request : array<uint8> = []
+    _pg_put32(request, 8)
+    _pg_put32(request, 80_877_103)
+    wire.send(request)
+    val answer : array<uint8> = wire.take(1)
+    if answer[0] != cast<uint8>('S') {
+        _fail("db: the PostgreSQL server {t.host} does not accept TLS (sslmode={t.sslmode}): use sslmode=disable on a trusted network only")
+    }
+    var ctx : net.tls.TlsContext = net.tls.TlsContext.client()
+    if t.sslmode == "require" {
+        ctx.set_verify_mode(enum net.tls.VerifyMode.NONE)
+    } else if t.rootcert.len() > 0 {
+        ctx.add_anchors(io.file.read_bytes(t.rootcert))
+    }
+    try {
+        var secure : net.tls.TlsSocket = net.tls.TlsSocket.wrap(wire.plain, ctx, t.host, 30_000)
+        secure.handshake()
+        wire.upgrade(secure)
+    } catch (e : root.Exception) {
+        var why : string = e.message
+        if why.len() == 0 {
+            why = t.sslmode == "verify-full" ? "its certificate is not trusted, or does not name the host" : "the handshake failed"
+        }
+        _fail("db: TLS with the PostgreSQL server {t.host} failed (sslmode={t.sslmode}): {why}")
+    }
+}
+
+/#
+The SCRAM-SHA-256 exchange (RFC 5802, RFC 7677) of `password`, `client_nonce` and the server's
+messages: what the client sends at each step, and the signature it expects of the server.
+#/
+export class __ScramClient {
+    private val bare : string
+    private val password : string
+    private var auth_message : string
+    private var server_key : array<uint8>
+
+    fn init(user : string, password : string, client_nonce : string) {
+        self.bare = "n=" + user + ",r=" + client_nonce
+        self.password = password
+        self.auth_message = ""
+        self.server_key = []
+    }
+
+    /# The client-first message. #/
+    fn first() -> string {
+        return "n,," + self.bare
+    }
+
+    /# The client-final message, from the server-first one. #/
+    fn final(server_first : string) var -> string {
+        var nonce : string = ""
+        var salt : string = ""
+        var iterations : int32 = 0
+        for var part in server_first.split(",") {
+            if part.starts_with("r=") {
+                nonce = part.substring(2, part.len())
+            } else if part.starts_with("s=") {
+                salt = part.substring(2, part.len())
+            } else if part.starts_with("i=") {
+                iterations = part.substring(2, part.len()).parse_int32()
+            }
+        }
+        val without_proof : string = "c=biws,r=" + nonce
+        val salted : array<uint8> = crypto.kdf.pbkdf2(enum crypto.kdf.KdfHash.SHA256, self.password.bytes(), encoding.codecs.base64_decode(salt), iterations, 32)
+        val client_key : array<uint8> = crypto.hmac_sha256(salted, "Client Key".bytes())
+        val stored_key : array<uint8> = crypto.sha256(client_key)
+        self.auth_message = self.bare + "," + server_first + "," + without_proof
+        val signature : array<uint8> = crypto.hmac_sha256(stored_key, self.auth_message.bytes())
+        var proof : array<uint8> = []
+        var i : int32 = 0
+        while i < client_key.len() {
+            proof.append(client_key[i] ^ signature[i])
+            i = i + 1
+        }
+        self.server_key = crypto.hmac_sha256(salted, "Server Key".bytes())
+        return without_proof + ",p=" + encoding.codecs.base64_encode(proof)
+    }
+
+    /# The server-final message a server that knows the password sends, after `final`. #/
+    fn server_final() -> string {
+        return "v=" + encoding.codecs.base64_encode(crypto.hmac_sha256(self.server_key, self.auth_message.bytes()))
+    }
+
+    /# Whether the server-final message proves the server knows the password. #/
+    fn verified(server_final : string) -> bool {
+        if not server_final.starts_with("v=") {
+            return false
+        }
+        val expected : array<uint8> = crypto.hmac_sha256(self.server_key, self.auth_message.bytes())
+        return crypto.constant_time_equals(encoding.codecs.base64_decode(server_final.substring(2, server_final.len())), expected)
+    }
+}
+
+// The startup and the authentication, up to ReadyForQuery.
+fn _pg_start(var driver : _PgDriver, t : _PgTarget, password : string) {
+    var startup : array<uint8> = []
+    _pg_put32(startup, 196_608)
+    _pg_cstr(startup, "user")
+    _pg_cstr(startup, t.user)
+    _pg_cstr(startup, "database")
+    _pg_cstr(startup, t.database)
+    _pg_cstr(startup, "client_encoding")
+    _pg_cstr(startup, "UTF8")
+    startup.append(0)
+    driver.wire.send(_pg_frame('\0', startup))
+    var scram : array<__ScramClient> = []
+    while true {
+        var m : _PgMessage = driver.read()
+        if m.kind == 'E' {
+            throw _pg_error(m)
+        }
+        if m.kind == 'Z' {
+            return
+        }
+        if m.kind != 'R' {
+            continue
+        }
+        val code : int32 = m.take32()
+        if code == 0 {
+            continue
+        }
+        if code == 3 {
+            if driver.wire.secure.len() == 0 {
+                _fail("db: the PostgreSQL server asks the password in clear over a connection without TLS: refused (use sslmode=require, or SCRAM on the server)")
+            }
+            var p : array<uint8> = []
+            _pg_cstr(p, password)
+            driver.wire.send(_pg_frame('p', p))
+        } else if code == 5 {
+            _fail("db: the PostgreSQL server asks MD5 authentication, which this driver refuses: set password_encryption = scram-sha-256 on the server, and the user's password again")
+        } else if code == 10 {
+            var mechanisms : array<string> = []
+            while m.at < m.body.len() and m.body[m.at] != 0 {
+                mechanisms.append(m.cstring())
+            }
+            if not mechanisms.contains("SCRAM-SHA-256") {
+                _fail("db: the PostgreSQL server offers {mechanisms.join(", ")}, not SCRAM-SHA-256")
+            }
+            var client : __ScramClient = __ScramClient("", password, encoding.codecs.base64_encode(crypto.random_bytes(18)))
+            scram = [client]
+            val first : array<uint8> = client.first().bytes()
+            var p : array<uint8> = []
+            _pg_cstr(p, "SCRAM-SHA-256")
+            _pg_put32(p, first.len())
+            p.extend(first)
+            driver.wire.send(_pg_frame('p', p))
+        } else if code == 11 {
+            val server_first : string = m.rest().from_utf8()
+            driver.wire.send(_pg_frame('p', scram[0].final(server_first).bytes()))
+        } else if code == 12 {
+            if not scram[0].verified(m.rest().from_utf8()) {
+                _fail("db: the PostgreSQL server's SCRAM signature is wrong: it does not know the password")
+            }
+        } else {
+            _fail("db: the PostgreSQL server asks an authentication this driver does not speak (code {code})")
+        }
+    }
+}
+
+// A connection to the server `dsn` names, authenticated with `password`.
+fn _pg_open(dsn : string, password : string) -> _PgDriver {
+    val t : _PgTarget = _pg_target(dsn)
+    var wire : _PgWire = _PgWire(_pg_socket(t.host, t.port))
+    try {
+        if t.sslmode != "disable" {
+            _pg_tls(wire, t)
+        }
+        var driver : _PgDriver = _PgDriver(wire)
+        _pg_start(driver, t, password)
+        return driver
+    } catch {
+        wire.close()
+        rethrow
+    }
+    return _PgDriver(wire)
+}

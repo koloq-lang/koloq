@@ -1,0 +1,572 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The generation of one compilation unit: what its analysis
+left (`Sema`), the object being made (`kqtc.codegen.object`), the function
+being generated and its frame of slots.
+
+The types of the virtual machine and the names of the declarations come from
+the generator's helpers (`kqtc.codegen.vmtypes`, `kqtc.codegen.names`):
+they work on the typing session (`typing`) whose type builder the object shares.
+
+When the generator meets what it does not cover yet, it says where and stops
+(`stop`): nothing after that point is generated, and the driver reports the
+construct (`not supported yet`).
+
+@since 1.0
+#/
+module kqtc.codegen.session
+
+import kqtc.codegen.object
+import kqtc.format.debug
+import kqtc.format.errors
+import kqtc.codegen.typing
+import kqtc.codegen.names
+import kqtc.codegen.frame
+import kqtc.format.opcode
+import kqtc.format.types
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+import kqtc.frontend.metadata
+
+/# Type ids of the virtual machine the generator names. #/
+export const VM_INT8 : uint32 = 0
+export const VM_INT16 : uint32 = 1
+export const VM_INT32 : uint32 = 2
+export const VM_INT64 : uint32 = 3
+export const VM_UINT8 : uint32 = 4
+export const VM_UINT16 : uint32 = 5
+export const VM_UINT32 : uint32 = 6
+export const VM_UINT64 : uint32 = 7
+export const VM_FLOAT32 : uint32 = 8
+export const VM_FLOAT64 : uint32 = 9
+export const VM_BOOL : uint32 = 10
+export const VM_CHAR : uint32 = 11
+export const VM_STRING : uint32 = 12
+export const VM_STR_VALUE : uint32 = 13
+export const VM_POOL : uint32 = 14
+export const VM_ADDRESS : uint32 = 15
+export const VM_WCHAR : uint32 = 16
+export const VM_ACTOR_REF : uint32 = 17
+export const VM_FUTURE : uint32 = 18
+export const VM_NONE : uint32 = 255
+
+/# The class of a type for the typed opcodes: an int32 or narrower, an int64, a float, a string, a reference, a composite by value. #/
+export const CLASS_NONE : int32 = 0
+export const CLASS_INT : int32 = 1
+export const CLASS_LONG : int32 = 2
+export const CLASS_FLOAT : int32 = 3
+export const CLASS_STRING : int32 = 4
+export const CLASS_REF : int32 = 5
+export const CLASS_VALUE : int32 = 6
+
+/# A loop being generated: where `continue` and `break` go, and the slot mark its body opened at. #/
+export class Loop {
+    val continue_label : string
+    val break_label : string
+    val finally_depth : int32                 // the `finally` blocks open when the loop began: a `break` or a `continue` runs the ones opened since
+    fn init(continue_label : string, break_label : string, finally_depth : int32) var {
+        self.continue_label = continue_label
+        self.break_label = break_label
+        self.finally_depth = finally_depth
+    }
+}
+
+export class Session {
+    var s : kqtc.frontend.sema.Sema
+    var root : int32
+    /# For the compatibility section (`compat.md` 3): per function converted, what each of its
+       declared parameters adds to its type -- `var `, ` = <value>` --; per global, whether it is
+       a `val`; the constants the unit exports, each with its type and value. #/
+    var compat_params : map<string, array<string>>
+    var compat_vals : map<string, bool>
+    var compat_consts : array<string>
+    var values : kqtc.frontend.metadata.ValueWriter
+    /# The typing session the type and name helpers work on: its type builder is the object's. #/
+    var typing : kqtc.codegen.typing.Session
+    var obj : kqtc.codegen.object.ObjectBuilder
+    /# The function being generated, its builder, its frame. #/
+    var fb : kqtc.codegen.object.FunctionBuilder
+    var frame : kqtc.codegen.frame.Frame
+    var in_function : bool
+    var function : int32
+    var function_name : string
+    /# The slot of each parameter and local declared, by its declaration node. #/
+    var slots : map<int32, int32>
+    /# The locals of the function whose address it takes and whose slot could not serve it (a float32: the slot holds
+       a double; a variant: the slot is not laid out as a variant in memory): each lives in a cell of the heap, its slot
+       holding the pointer to it -- the VM type of the value, and of the pointer. #/
+    var boxed : map<int32, uint32>
+    var boxed_ptr : map<int32, uint32>
+    /# The cell type of a boxed local when it is not the value's own type (a reference, a string: `vmtypes.cell`, a
+       field `0` holding it, as `new` makes one). #/
+    var boxed_cell : map<int32, uint32>
+    /# Past 255 slots: the locals kept in one block of the heap, the spill block, whose pointer the slot `spill_slot`
+       holds (its type `spill_type`): each by its field (an entry of the fields table). #/
+    var spilled : map<int32, uint32>
+    var spill_slot : int32
+    var spill_type : uint32
+    /# A `match` used as a value, compiled before the statement that reads it: its result [slot, VM type, language type], by the match. #/
+    var match_slots : map<int32, array<int64>>
+    /# Where each `try` used as a value is computed: its slot, VM type and language type, as `match_slots`. #/
+    var try_slots : map<int32, array<int64>>
+    /# The `try` used as a value whose blocks are being compiled, innermost last: where a `GIVE_STMT` puts its value. #/
+    var giving : array<array<int64>>
+    /# An expression whose value a statement computed before it [slot, VM type]: a `for` over a map gives its key and its value to the declarations of its names (`for val (k, v) in m`). #/
+    var given_values : map<int32, array<int64>>
+    /# The chain-head variables a part of an expression computes each time it runs (a branch of `? :`, a
+       `while` condition...: `kqtc.frontend.ast.Attr.LAZY_ROOT`), by that part; and those computed at least once. #/
+    var lazy_at : map<int32, array<int32>>
+    var lazy_computed : map<int32, bool>
+    /# The locals that take, as their own, the slot a statement computed their value in (the key and the value of `for val (k, v) in m`). #/
+    var slot_of_value : map<int32, int32>
+    /# A declaration's slot (and its type) a struct or tuple literal is built in, instead of a temporary of its own
+       copied there (-1: none): a function near 255 slots (290's struct of 600 fields beside a tuple of 300). #/
+    /# A dynamic library's `--init` and `--fini` functions ("": none). #/
+    var extra_init : string
+    var extra_fini : string
+    var build_into : int32
+    var build_into_vm : uint32
+    /# In a method: the slot `self` is in (-1 outside one), and the class the method belongs to. #/
+    var self_slot : int32
+    var method_class : int32
+    /# The `cast<int64>` nodes of an int32 whose value the 64-bit operation reading it takes as it is: no CAST
+       emitted (an int32 slot holds its value sign-extended). #/
+    var widened : map<int32, bool>
+    /# The names the function's own functions have in the object: those the unit defines. #/
+    var own : map<string, bool>
+    /# The functions of other objects named so far (declared external once). #/
+    var externals : map<string, bool>
+    /# The instances of generic extension functions the unit's code calls, by name: generated after the functions, those only (an instance the unit owns but never calls may use what the generator does not cover yet). #/
+    var used_instances : map<string, int32>
+    /# The variants whose text is being written (`value_text`), outermost first: one met again inside itself is
+       written by a function of its own, which calls itself (`Add { args: [Num { v: 1 }] }`). #/
+    var showing : array<int32>
+    /# Those functions the unit calls, by name: the variant each writes. #/
+    var show_functions : map<string, int32>
+    var used_classes : map<string, int32>       // the instances of generic classes used (`Pipe<int32>`): generated at the end with their methods
+    /# The open loops, innermost last. #/
+    var loops : array<Loop>
+    /# The slots holding the exception each enclosing `catch` handles, innermost last: a `throw` in a handler records it as its cause (spec 9.3). #/
+    var catch_held : array<int32>
+    /# The `try` statements with a `finally` the code being generated is inside (a `return` there is not covered yet). #/
+    var open_finallies : int32
+    var finally_blocks : array<int32>          // the `finally` blocks of the open `try`s, outermost first: a `return` runs them in line
+    var static_inits : array<int32>            // the static variables of the unit's classes that have a value: given it by `__init__`
+    var actor_mode : int32                     // how the message being generated is sent: 0 alone, 1 waited for (`await`), 2 for a future (`async`)
+    var actor_within : int32                   // the `within` of the `await` being generated, its time limit's node; -1 for none
+    /# In a lambda: the variables it captured (the declarations of the enclosing functions), the slot of its environment (an array of one tuple of their values) and that tuple's type. #/
+    var closure_caps : array<int32>
+    var closure_env_slot : int32
+    var closure_env_type : uint32
+    /# In the `next` function of a generator: the slot of its state object, the fields of the variables it keeps (by their declaration, or by a loop's hidden key), the type of each, the resume labels, and the label its end goes to. #/
+    var gen_active : bool
+    var gen_it_slot : int32
+    var gen_class : uint32
+    var gen_fields : map<int32, uint32>
+    var gen_field_vm : map<int32, uint32>
+    var gen_resume : array<string>
+    var gen_finished : string
+    var gen_true_slot : int32
+    /# The temporaries holding a by-value composite, by their first slot: declared in the function's record while they live (the collector reads the payload slots by it). #/
+    var composite_temps : map<int32, string>
+    /# An index of an object written (`obj[i] = v`): the value's expression (-1 for `++`, -2 for none), its operation
+       (`ROOT` for a plain assignment), the node; `_index_step_on` calls the class's `operator []=` at the last slice. #/
+    var write_value : int32
+    var write_op : enum kqtc.frontend.ast.NodeKind
+    var write_at : int32
+    var composite_counter : int32
+    var label_counter : int32
+    /# The modules every unit imports (`-l`): named as their initialisation is. #/
+    var implicit_libs : array<string>
+    var debug : bool
+    /# What the generator stopped on; empty while it goes on. #/
+    var stopped : string
+    var stopped_line : int32
+    var stopped_column : int32
+    var stopped_file : string
+    var stopped_what : string
+    /# The code the stop is reported with: "" for a construct the generator does not cover (`KQC-E900`). #/
+    var stopped_code : string
+    /# Every typed opcode by its name (`"ADDI"`), made once: `op` is asked at each instruction emitted,
+     and a table search there would cost 3.6 % of a module's compile. #/
+    var _ops : map<string, int32>
+
+    fn init(s : kqtc.frontend.sema.Sema, root : int32, debug : bool) var {
+        self.s = s
+        self.root = root
+        self.compat_params = {}
+        self.compat_vals = {}
+        self.compat_consts = []
+        self.values = kqtc.frontend.metadata.ValueWriter(s)
+        self._ops = {}
+        var code : int32 = 0
+        while code < 256 {
+            var typed : string = kqtc.format.opcode.typed_name(cast<uint8>(code))
+            if typed != "" {
+                self._ops[typed] = code
+            }
+            code = code + 1
+        }
+        self.typing = kqtc.codegen.typing.Session(s, root, debug, false)
+        self.obj = kqtc.codegen.object.ObjectBuilder(debug, cast<uint32>(kqtc.format.debug.SourceLanguage.KOLOQ_LANG))
+        // one type builder for the type helpers and the object
+        self.obj.types = self.typing.types
+        self.typing.fn_values_by_value = true
+        self.fb = kqtc.codegen.object.FunctionBuilder("", kqtc.codegen.object.Opcodes())
+        self.frame = kqtc.codegen.frame.Frame(0)
+        self.in_function = false
+        self.function = -1
+        self.function_name = ""
+        self.slots = {}
+        self.boxed = {}
+        self.boxed_ptr = {}
+        self.boxed_cell = {}
+        self.spilled = {}
+        self.spill_slot = -1
+        self.spill_type = 0
+        self.match_slots = {}
+        self.try_slots = {}
+        self.giving = []
+        self.given_values = {}
+        self.lazy_at = {}
+        self.lazy_computed = {}
+        self.slot_of_value = {}
+        self.build_into = -1
+        self.extra_init = ""
+        self.extra_fini = ""
+        self.build_into_vm = 0
+        self.self_slot = -1
+        self.method_class = -1
+        self.widened = {}
+        self.own = {}
+        self.externals = {}
+        self.used_instances = {}
+        self.showing = []
+        self.show_functions = {}
+        self.used_classes = {}
+        self.loops = []
+        self.catch_held = []
+        self.open_finallies = 0
+        self.finally_blocks = []
+        self.static_inits = []
+        self.actor_mode = 0
+        self.actor_within = -1
+        self.gen_active = false
+        self.gen_it_slot = -1
+        self.gen_class = kqtc.codegen.session.VM_NONE
+        self.gen_fields = {}
+        self.gen_field_vm = {}
+        self.gen_resume = []
+        self.gen_finished = ""
+        self.gen_true_slot = -1
+        self.closure_caps = []
+        self.closure_env_slot = -1
+        self.closure_env_type = kqtc.codegen.session.VM_NONE
+        self.composite_temps = {}
+        self.write_value = -2
+        self.write_op = kqtc.frontend.ast.NodeKind.ROOT
+        self.write_at = -1
+        self.composite_counter = 0
+        self.label_counter = 0
+        self.implicit_libs = []
+        self.debug = debug
+        self.stopped = ""
+        self.stopped_line = 0
+        self.stopped_column = 0
+        self.stopped_file = ""
+        self.stopped_what = ""
+        self.stopped_code = ""
+    }
+
+    fn going() -> bool {
+        return self.stopped.len() == 0 and self.typing.going()
+    }
+
+    /# Stop at the node `n` on the construct `what`. #/
+    fn stop(n : int32, what : string) var {
+        if self.stopped.len() > 0 {
+            return
+        }
+        var at : int32 = n
+        var hops : int32 = 0
+        while at >= 0 and self.s.tree.lines[at] < 0 and hops < 64 {
+            at = self.s.tree.parents[at]
+            hops = hops + 1
+        }
+        self.stopped = what
+        self.stopped_what = what
+        if at >= 0 {
+            self.stopped_line = self.s.tree.lines[at]
+            self.stopped_column = self.s.tree.columns[at]
+        }
+    }
+
+    /# Stop at `n` with an error of the program, of the code `code`, that the analysis could only leave to the generator. #/
+    fn refuse(n : int32, code : string, what : string) var {
+        if self.stopped.len() > 0 {
+            return
+        }
+        self.stop(n, what)
+        self.stopped_code = code
+    }
+
+    /# The type helpers may have stopped the typing session: carried over. #/
+    fn check_u1(n : int32) var -> bool {
+        if not self.typing.going() {
+            self.stop(n, self.typing.stopped_what)
+            return false
+        }
+        return true
+    }
+
+    fn new_label(prefix : string) var -> string {
+        self.label_counter = self.label_counter + 1
+        return "{prefix}_{self.label_counter}"
+    }
+
+    /# The function `f` is the one being generated: the analysis evaluates its body's expressions as it did. #/
+    fn enter(f : int32, name : string) var {
+        if f >= 0 {
+            self.typing.enter(f)
+        }
+        self.function = f
+        self.function_name = name
+        self.fb = self.obj.function(name)
+        self.frame = kqtc.codegen.frame.Frame(0)
+        self.in_function = true
+        self.slots = {}
+        self.boxed = {}
+        self.boxed_ptr = {}
+        self.boxed_cell = {}
+        self.spilled = {}
+        self.spill_slot = -1
+        self.spill_type = 0
+        self.match_slots = {}
+        self.try_slots = {}
+        self.giving = []
+        self.given_values = {}
+        self.lazy_at = {}
+        self.lazy_computed = {}
+        self.slot_of_value = {}
+        self.build_into = -1
+        self.build_into_vm = 0
+        self.loops = []
+        self.catch_held = []
+        self.composite_temps = {}
+    }
+
+    fn leave() var {
+        self.typing.leave()
+        self.function = -1
+        self.function_name = ""
+        self.in_function = false
+    }
+
+    /# The name of the declaration `n` in the object. #/
+    fn name_of(n : int32) var -> string {
+        return self.typing.names.of(self.s, n, false)
+    }
+
+    /# The debug line of the next word: `line` is a line of the unit's concatenated sources, numbered from the
+       first line of the file it falls in (the `#koloq_file` directives give each
+       file's first line; a trace or the debugger then names the line of the file). #/
+    /# What follows was written where the node `n` is: its line in its file -- a unit is several files
+       one after the other, and a generic instance's node is in its template's file, another
+       module's. #/
+    fn debug_at(n : int32) var {
+        var line : int32 = self.s.tree.lines[n]
+        var column : int32 = self.s.tree.columns[n]
+        var origin : int32 = kqtc.codegen.names.source_origin(self.s, n)
+        if origin >= 0 and self.s.source_files.contains(origin) {
+            var package : string = ""
+            if self.s.source_packages.contains(origin) {
+                package = self.s.source_packages[origin]
+            }
+            var gf : uint16 = self.obj.source_file(self.s.source_files[origin], package)
+            self.fb.line_in(gf, cast<uint32>(line), cast<uint16>(column))
+            return
+        }
+        var file : string = ""
+        var start : int32 = -1
+        var k : int32 = 0
+        while k < self.typing.files.len() {
+            if line >= self.typing.file_lines[k] and self.typing.file_lines[k] > start {
+                start = self.typing.file_lines[k]
+                file = self.typing.files[k]
+            }
+            k = k + 1
+        }
+        if start < 0 {
+            start = 0
+            file = self.s.file
+        }
+        var uf : uint16 = self.obj.source_file(file, self.typing.debug_package)   // the unit's own package (`--package-name`)
+        self.fb.line_in(uf, cast<uint32>(line - start), cast<uint16>(column))
+    }
+
+    /# The function `name` of another object: declared external once. #/
+    fn external_function(name : string) var {
+        if name in self.own or name in self.externals {
+            return
+        }
+        self.externals[name] = true
+        self.obj.add_external(name, 1)
+    }
+
+    // ----- the typed opcodes -----
+
+    /# The class of the type `t` of the virtual machine. #/
+    fn class_of(t : uint32) -> int32 {
+        if t == kqtc.codegen.session.VM_NONE {
+            return kqtc.codegen.session.CLASS_NONE
+        }
+        if t < 0x100 {
+            if t == kqtc.codegen.session.VM_INT64 or t == kqtc.codegen.session.VM_UINT64 {
+                return kqtc.codegen.session.CLASS_LONG
+            }
+            if t == kqtc.codegen.session.VM_FLOAT32 or t == kqtc.codegen.session.VM_FLOAT64 {
+                return kqtc.codegen.session.CLASS_FLOAT
+            }
+            if t == kqtc.codegen.session.VM_STRING or t == kqtc.codegen.session.VM_STR_VALUE or t == kqtc.codegen.session.VM_POOL {
+                return kqtc.codegen.session.CLASS_STRING
+            }
+            if t == kqtc.codegen.session.VM_ADDRESS or t == kqtc.codegen.session.VM_ACTOR_REF or t == kqtc.codegen.session.VM_FUTURE {
+                return kqtc.codegen.session.CLASS_REF
+            }
+            return kqtc.codegen.session.CLASS_INT
+        }
+        // a library's struct or tuple is external here, and still stored by value: its declared kind decides
+        var k : uint8 = self.obj.types.declared_kind_of(t)
+        if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) or k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) {
+            return kqtc.codegen.session.CLASS_VALUE
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.ENUM) {
+            return kqtc.codegen.session.CLASS_INT
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.STRING) {
+            return kqtc.codegen.session.CLASS_STRING
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            return self.class_of(self.obj.types.get(t).base_type_id)
+        }
+        return kqtc.codegen.session.CLASS_REF
+    }
+
+    /# `t` seen through its typedefs (`typedef myfloat float64` is a float64 to the VM's constants). #/
+    fn base_vm(t : uint32) -> uint32 {
+        var cur : uint32 = t
+        var guard : int32 = 0
+        while cur >= 0x100 and guard < 16 and self.obj.types.declared_kind_of(cur) == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            cur = self.obj.types.get(cur).base_type_id
+            guard = guard + 1
+        }
+        return cur
+    }
+
+    /# Whether `t` is an unsigned integer type. #/
+    fn is_unsigned(t : uint32) -> bool {
+        return t == kqtc.codegen.session.VM_UINT8 or t == kqtc.codegen.session.VM_UINT16 or t == kqtc.codegen.session.VM_UINT32 or t == kqtc.codegen.session.VM_UINT64
+    }
+
+    /# The narrow type `t` is, for the `narrow` that follows an operation on it; `VM_NONE` for a wide one. #/
+    fn narrow_of(t : uint32) -> uint32 {
+        if t == kqtc.codegen.session.VM_INT8 or t == kqtc.codegen.session.VM_INT16 or t == kqtc.codegen.session.VM_UINT8 or t == kqtc.codegen.session.VM_UINT16 or t == kqtc.codegen.session.VM_UINT32 or t == kqtc.codegen.session.VM_FLOAT32 {
+            return t
+        }
+        return kqtc.codegen.session.VM_NONE
+    }
+
+    /# The slots a value of type `t` takes: 1, or 1 + the payload slots of a composite by value. #/
+    fn slots_of(t : uint32) -> int32 {
+        if self.class_of(t) != kqtc.codegen.session.CLASS_VALUE {
+            return 1
+        }
+        var size : int32 = self.obj.types.table.type_size(t)
+        return 1 + (size + 15) / 16
+    }
+
+    /# Whether `t` is a variant type: a slot holding a value of one of its members, tagged by that member's own type (one slot: a struct or a tuple does not go in). #/
+    fn is_variant(t : uint32) -> bool {
+        if t < 0x100 {
+            return false
+        }
+        var k : uint8 = self.obj.types.kind_of(t)
+        if k == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            return self.is_variant(self.obj.types.get(t).base_type_id)
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) and self.obj.types.declared_kind_of(t) == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            // a typedef of another module, of the base it names (`geo.Shape`, a variant)
+            return self.is_variant(self.obj.types.get(t).base_type_id)
+        }
+        return k == cast<uint8>(kqtc.format.types.TypeKind.VARIANT)
+    }
+
+    /# Whether a value of type `t` holds arrays: an array, or a struct, a tuple or a variant with one inside (09-arrays.md 9.1: written somewhere, the arrays are copied -- `aown`). #/
+    fn holds_arrays(t : uint32) -> bool {
+        return self._holds_arrays(t, 0)
+    }
+    fn _holds_arrays(t : uint32, depth : int32) -> bool {
+        if t < 0x100 or depth > 16 {
+            return false
+        }
+        var k : uint8 = self.obj.types.kind_of(t)
+        if k == cast<uint8>(kqtc.format.types.TypeKind.ARRAY) {
+            return true
+        }
+        var d : kqtc.format.types.TypeDef = self.obj.types.get(t)
+        if k == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+            return self._holds_arrays(d.base_type_id, depth + 1)
+        }
+        // a struct another unit declares is an EXTERNAL type brought with its fields
+        if k == cast<uint8>(kqtc.format.types.TypeKind.STRUCT) or k == cast<uint8>(kqtc.format.types.TypeKind.TUPLE) or (k == cast<uint8>(kqtc.format.types.TypeKind.EXTERNAL) and d.fields.len() > 0) {
+            // a struct names its fields, a tuple lists its elements
+            var i : int32 = 0
+            while i < d.fields.len() {
+                if self._holds_arrays(d.fields[i].type_id, depth + 1) {
+                    return true
+                }
+                i = i + 1
+            }
+            var e : int32 = 0
+            while e < d.elements.len() {
+                if self._holds_arrays(d.elements[e], depth + 1) {
+                    return true
+                }
+                e = e + 1
+            }
+            return false
+        }
+        if k == cast<uint8>(kqtc.format.types.TypeKind.VARIANT) {
+            var j : int32 = 0
+            while j < d.variant_types.len() {
+                if self._holds_arrays(d.variant_types[j], depth + 1) {
+                    return true
+                }
+                j = j + 1
+            }
+        }
+        return false
+    }
+
+    /# The typed opcode `typed`; -1 when the table has none. #/
+    fn op(typed : string) -> int32 {
+        if typed in self._ops {
+            return self._ops[typed]
+        }
+        return -1
+    }
+
+    /# The typed opcode of the generic `base` (ADD, SUB, EQ, JLT...) on the class of `t`; -1 when none. #/
+    fn op_for(base : string, t : uint32) -> int32 {
+        var cls : int32 = self.class_of(t)
+        var letter : string = ""
+        match (cls) {
+            kqtc.codegen.session.CLASS_INT: letter = "I"
+            kqtc.codegen.session.CLASS_LONG: letter = "L"
+            kqtc.codegen.session.CLASS_FLOAT: letter = "F"
+            _: return -1
+        }
+        return kqtc.format.opcode.lookup_typed(base + letter)
+    }
+}

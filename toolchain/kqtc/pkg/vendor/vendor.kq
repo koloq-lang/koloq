@@ -1,0 +1,146 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+`koloq vendor`: every package of the lock copied from the store
+into the project's `vendor/<name>/<version>/`, with `vendor/vendor.toml` saying what is
+there -- so an `--offline` build works on a machine whose store never fetched anything.
+`vendor/` only ever seeds the store (`seed_store_from_vendor`), through the checksum check
+of a real fetch.
+@since 1.0
+#/
+module kqtc.pkg.vendor
+
+import root
+import kqtc.names
+import stdext
+import fs
+import io.file
+import kqtc.pkg.errors
+import kqtc.pkg.lock
+import kqtc.pkg.kqp
+import kqtc.pkg.store
+import kqtc.pkg.util
+
+/# The directory, at the project root, the vendored packages are copied to. #/
+export const VENDOR_DIR_NAME : string = "vendor"
+/# The file in the vendor directory that lists the vendored packages. #/
+export const VENDOR_MANIFEST_NAME : string = "vendor.toml"
+
+/#
+Copies every package of `lockfile` (but the path ones, part of the project already) from
+the store into `<root_dir>/vendor/<name>/<version>/`, replacing what was there, and
+rewrites `vendor/vendor.toml`.
+@param root_dir  The project.
+@param lockfile  Its lock.
+@param store     The store.
+@returns         The names of the packages copied (not the path packages), sorted.
+@throws VendorException  If a package is not in the store (`koloq fetch` first).
+#/
+export fn vendor(root_dir : string, lockfile : kqtc.pkg.lock.Lockfile, store : kqtc.pkg.store.Store) -> array<string> {
+    var vendor_dir : string = kqtc.pkg.util.join(root_dir, VENDOR_DIR_NAME)
+    fs.mkdir_all(vendor_dir)
+    // The tools and their graphs' packages too (spec 6.17), each package once.
+    var entries : array<kqtc.pkg.lock.LockEntry> = []
+    var keys : array<string> = []
+    var all : array<kqtc.pkg.lock.LockEntry> = lockfile.all_packages()
+    for var t in lockfile.tools() {
+        all.append(t.entry())
+    }
+    for var e in all {
+        var key : string = "{e.name()} {e.version().to_string()} {e.checksum()}"
+        if not keys.contains(key) {
+            keys.append(key)
+            entries.append(e)
+        }
+    }
+    // The packages copied: a path package is not.
+    var names : array<string> = []
+    for var e in entries {
+        if not e.source().starts_with("path+") {
+            names.append(e.name())
+        }
+    }
+    // By name, each name once (a stable sort: two entries of one name in the lock's order).
+    var unique : array<string> = []
+    for var name in kqtc.pkg.util.sorted_strings(names) {
+        if not unique.contains(name) {
+            unique.append(name)
+        }
+    }
+    var blocks : array<string> = []
+    for var name in unique {
+        for var entry in entries {
+            if entry.name() != name or entry.source().starts_with("path+") {
+                continue
+            }
+            if entry.source().starts_with("kqp+") {
+                // A built package is vendored as its archive (spec 6.17 rule 3).
+                var archive : string = store.nxp_entry(entry.name(), entry.version(), entry.checksum().substring(7, entry.checksum().len())) + kqtc.names.package_ext()
+                if not fs.is_file(archive) {
+                    kqtc.pkg.errors.vendor_error("{entry.name()} {entry.version().to_string()}: not in the store — run `koloq fetch` first", "")
+                }
+                var file : string = kqtc.pkg.util.join(kqtc.pkg.util.join(vendor_dir, entry.name()), entry.version().to_string() + kqtc.names.package_ext())
+                fs.mkdir_all(kqtc.pkg.util.dirname(file))
+                fs.copy(archive, file)
+                blocks.append("[[package]]\nname     = \"" + entry.name() + "\"\nversion  = \"" + entry.version().to_string() + "\"\nchecksum = \"" + entry.checksum() + "\"\n")
+                continue
+            }
+            if not store.has(entry.name(), entry.version(), entry.checksum()) {
+                kqtc.pkg.errors.vendor_error("{entry.name()} {entry.version().to_string()}: not in the store — run `koloq fetch` first", "")
+            }
+            var dest : string = kqtc.pkg.util.join(kqtc.pkg.util.join(vendor_dir, entry.name()), entry.version().to_string())
+            if fs.is_dir(dest) {
+                fs.remove_dir(dest, true)
+            }
+            fs.mkdir_all(kqtc.pkg.util.dirname(dest))
+            fs.copy_tree(store.source_path(entry.name(), entry.version(), entry.checksum()), dest)
+            blocks.append("[[package]]\nname     = \"" + entry.name() + "\"\nversion  = \"" + entry.version().to_string() + "\"\nchecksum = \"" + entry.checksum() + "\"\n")
+        }
+    }
+    var text : string = blocks.join("\n")
+    if blocks.len() > 0 {
+        text = text + "\n"
+    }
+    io.file.write_file(kqtc.pkg.util.join(vendor_dir, VENDOR_MANIFEST_NAME), text)
+    return kqtc.pkg.util.sorted_strings(names)
+}
+
+/#
+Seeds the store from `<root_dir>/vendor/`: every package of the lock the store lacks and
+`vendor/` has is materialized, checksum-verified against the lock. A package `vendor/`
+does not have is left to its source.
+@param root_dir  The project.
+@param lockfile  Its lock.
+@param store     The store.
+@returns         How many were seeded.
+@throws StoreException  If a vendored package is not the one locked.
+#/
+export fn seed_store_from_vendor(root_dir : string, lockfile : kqtc.pkg.lock.Lockfile, store : kqtc.pkg.store.Store) -> int32 {
+    var vendor_dir : string = kqtc.pkg.util.join(root_dir, VENDOR_DIR_NAME)
+    if not fs.is_dir(vendor_dir) {
+        return 0
+    }
+    var seeded : int32 = 0
+    for var entry in lockfile.packages() {
+        if entry.source().starts_with("kqp+") {
+            // A built package: its archive, checked against the lock (spec 9.5 rule 6).
+            var archive : string = kqtc.pkg.util.join(kqtc.pkg.util.join(vendor_dir, entry.name()), entry.version().to_string() + kqtc.names.package_ext())
+            var unpacked : string = store.nxp_entry(entry.name(), entry.version(), entry.checksum().substring(7, entry.checksum().len()))
+            if fs.is_file(archive) and not fs.is_dir(unpacked) {
+                _ = kqtc.pkg.kqp.fetch(store, entry.name(), archive, entry.checksum(), true)
+                seeded = seeded + 1
+            }
+            continue
+        }
+        if store.has(entry.name(), entry.version(), entry.checksum()) {
+            continue
+        }
+        var candidate : string = kqtc.pkg.util.join(kqtc.pkg.util.join(vendor_dir, entry.name()), entry.version().to_string())
+        if not fs.is_dir(candidate) {
+            continue
+        }
+        _ = store.materialize(entry.name(), entry.version(), candidate, entry.checksum())
+        seeded = seeded + 1
+    }
+    return seeded
+}

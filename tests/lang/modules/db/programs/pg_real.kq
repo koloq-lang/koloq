@@ -1,0 +1,84 @@
+/*
+db's PostgreSQL driver against a real server (PostgreSQL 16): run when KOLOQ_DB_PG_DSN names
+one (`postgres://user@host:5432/database?sslmode=...`, the password in KOLOQ_DB_PG_PASSWORD),
+skipped otherwise. It works on an ordinary table it creates and drops, `koloq_pg_real_people`
+(PostgreSQL lets a read-only transaction write a temporary table). Each check prints `ok <name>`, or `FAIL <name>: <why>` and the program
+exits 1: the types written and read back, a prepared statement, the counts of a command, a
+read-only transaction refused a write (25006), a serializable transaction, a unique violation
+(23505), a syntax error (42601), the features.
+*/
+
+program pg_real
+
+import io
+import os
+import db
+
+var failures : int32 = 0
+
+fn check(name : string, good : bool, why : string) {
+    if good {
+        io.println("ok " + name)
+    } else {
+        io.println("FAIL " + name + ": " + why)
+        failures = failures + 1
+    }
+}
+
+fn code_of(var c : db.Connection, sql : string, params : array<db.Value>) -> string {
+    try {
+        _ = c.exec(sql, params)
+    } catch (e : db.DbException) {
+        return e.code
+    }
+    return ""
+}
+
+fn main() -> int32 {
+    val dsn : string = os.get_env_or("KOLOQ_DB_PG_DSN", "")
+    if dsn.len() == 0 {
+        io.println("skipped: KOLOQ_DB_PG_DSN is not set")
+        return 0
+    }
+    var c : db.Connection = db.open("postgres", dsn, os.get_env_or("KOLOQ_DB_PG_PASSWORD", ""))
+    val f : struct db.DbFeatures = c.features()
+    check("features", f.driver == "postgres" and f.read_only and f.serializable, f.driver)
+    _ = c.exec("DROP TABLE IF EXISTS koloq_pg_real_people", [])
+    _ = c.exec("CREATE TABLE koloq_pg_real_people (id bigserial PRIMARY KEY, name text UNIQUE, score float8, ok bool, data bytea)", [])
+    var r : struct db.ExecResult = c.exec("INSERT INTO koloq_pg_real_people (name, score, ok, data) VALUES ($1, $2, $3, $4), ($5, NULL, $6, NULL)",
+        [db.string_val("ada"), db.float_val(9.5), db.bool_val(true), db.bytes_val([1, 2, 255]), db.string_val("bob"), db.bool_val(false)])
+    check("insert count", r.rows_affected == 2, "{r.rows_affected}")
+    var rows : db.Rows = c.query("SELECT id, name, score, ok, data FROM koloq_pg_real_people WHERE id > $1 ORDER BY id", [db.int_val(0)])
+    check("columns", rows.columns().join(",") == "id,name,score,ok,data", rows.columns().join(","))
+    check("first row", rows.next() and rows.get_string("name") == "ada" and rows.get_float("score") == 9.5 and rows.get_bool("ok"), "")
+    val data : array<uint8> = rows.get_bytes("data")
+    check("bytea", data.len() == 3 and data[2] == 255, "{data.len()} bytes")
+    check("second row", rows.next() and rows.is_null("score") and not rows.get_bool("ok") and rows.is_null("data"), "")
+    check("end", not rows.next(), "")
+    rows.close()
+    var s : db.Statement = c.prepare("SELECT count(*) FROM koloq_pg_real_people WHERE name <> $1")
+    var counted : db.Rows = s.query([db.string_val("ada")])
+    check("prepared", counted.next() and counted.get_int_at(0) == 1, "")
+    counted.close()
+    s.close()
+    var u : struct db.ExecResult = c.exec("UPDATE koloq_pg_real_people SET ok = $1", [db.bool_val(true)])
+    check("update count", u.rows_affected == 2, "{u.rows_affected}")
+    var ro : db.Transaction = c.begin(true)
+    var refused : string = ""
+    try {
+        _ = ro.exec("UPDATE koloq_pg_real_people SET name = $1 WHERE name = $2", [db.string_val("x"), db.string_val("bob")])
+    } catch (e : db.DbException) {
+        refused = e.code
+    }
+    ro.rollback()
+    check("read-only refused", refused == "25006", refused)
+    var ser : db.Transaction = c.begin(false, true)
+    _ = ser.exec("UPDATE koloq_pg_real_people SET score = $1 WHERE name = $2", [db.float_val(1.0), db.string_val("bob")])
+    ser.commit()
+    check("serializable", true, "")
+    check("unique violation", code_of(c, "INSERT INTO koloq_pg_real_people (name) VALUES ($1)", [db.string_val("ada")]) == "23505", "")
+    check("syntax error", code_of(c, "SELEC 1", []) == "42601", "")
+    _ = c.exec("DROP TABLE koloq_pg_real_people", [])
+    c.close()
+    return failures == 0 ? 0 : 1
+}

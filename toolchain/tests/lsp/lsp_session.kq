@@ -1,0 +1,454 @@
+/#
+Play an LSP session against a language server and check what it answers.
+
+The server is started as an editor starts it -- a process whose standard input
+and output carry the protocol (JSON-RPC 2.0 messages, each after a
+`Content-Length` header). The session is a JSON Lines file, one step a line:
+
+- `{"send": <message>}` writes the message; with an `"expect": <message>` beside
+  it, the message the server answers with the same `id` must equal it;
+- `{"expect_notification": <message>}` waits for the next notification with
+  that `method`, or request of the server (`client/registerCapability`; it is not
+  answered), (the ones that came before it are kept for the next steps) and
+  compares it;
+- `{"expect_answer": <message>}` waits for the answer to the request of its `id`, sent by an
+  earlier step without `expect`, and compares it;
+- `{"expect_diagnostics": <params>}` waits until the last `textDocument/publishDiagnostics`
+  of the document `params.uri` equals the `params` given: the last state published per
+  document, whatever came before it -- for a server whose analyses end when they end
+  (`koloq-lsp` without `--sync`);
+- `{"comment": "..."}` and blank lines are skipped.
+
+Answers are matched to requests by their `id`: an answer that comes before the one awaited
+is kept for its own request, so that a server may answer in any order (the protocol lets
+it).
+
+Two messages are equal when they hold the same keys with equal values, the
+order of the keys aside; the string `"<any>"` in an expected message matches
+any value, and an expected object with the key `"<more>"` accepts keys it does
+not name. An expectation written `"<print>"` prints what came instead of
+comparing it: how a new session's answers are read, before they are reviewed
+and written in. After the last step the server's input is closed: it must exit.
+
+With `--answers`, every answer is printed (`line <n>: <answer>`, `<none>` for
+no answer) instead of being compared, and notifications are not waited for:
+how the answers of two servers are compared (`run_lsp_checks.sh --floor`).
+
+Usage: lsp_session [--timeout <ms>] [--answers] <session.jsonl> -- <server> [<argument>...]
+Prints `ok <session>`, or `FAIL <session> line <n>: <why>`; exit code 0 or 1.
+#/
+program lsp_session
+
+import io
+import io.file
+import os
+import process
+import text
+import time
+import encoding.json
+
+/# The server and what it wrote that is not read yet. #/
+class Server {
+    var child : process.Child
+    var pending : array<uint8, 0>
+    /# Notifications read while waiting for something else, in order; and answers, for their own request. #/
+    var notifications : array<encoding.json.JsonValue, 0>
+    var answers : array<encoding.json.JsonValue, 0>
+    /# The last diagnostics published, by document: what `expect_diagnostics` compares. #/
+    var diagnostics : map<string, encoding.json.JsonValue>
+    var timeout_ms : int64
+
+    fn init(child : process.Child, timeout_ms : int64) var {
+        self.child = child
+        self.pending = []
+        self.notifications = []
+        self.answers = []
+        self.diagnostics = {}
+        self.timeout_ms = timeout_ms
+    }
+
+    /# Write `message` with its header. #/
+    fn send(message : encoding.json.JsonValue) {
+        var body : string = encoding.json.stringify(message)
+        var w : io.stream.Writer = self.child.stdin()
+        _ = w.write("Content-Length: {body.encode_utf8().len()}\r\n\r\n" + body)
+        w.flush()
+    }
+
+    /# The next message the server writes; a JSON null when it wrote none before the timeout or closed its output. #/
+    fn receive() var -> encoding.json.JsonValue {
+        var started : time.Instant = time.monotonic()
+        while true {
+            var message : string = self._take_message()
+            if message.len() > 0 {
+                return encoding.json.parse(message)
+            }
+            var left : int64 = self.timeout_ms - time.monotonic().since(started).as_millis()
+            if left <= 0 {
+                return encoding.json.json_null()
+            }
+            if not self.child.stdout_ready(time.Duration.from_millis(left)) {
+                return encoding.json.json_null()
+            }
+            var chunk : string = self.child.stdout().read(65536)
+            if chunk.len() == 0 {
+                return encoding.json.json_null()
+            }
+            self.pending.extend(chunk.encode_utf8())
+        }
+        return encoding.json.json_null()
+    }
+
+    /# A whole message from `pending` (its body), removed from it; "" when one is not all there yet. #/
+    fn _take_message() var -> string {
+        var end : int32 = _header_end(self.pending)
+        if end < 0 {
+            return ""
+        }
+        var length : int32 = _content_length(self.pending, end)
+        if length < 0 or self.pending.len() < end + length {
+            return ""
+        }
+        var body : array<uint8, 0> = []
+        var i : int32 = end
+        while i < end + length {
+            body.append(self.pending[i])
+            i = i + 1
+        }
+        var rest : array<uint8, 0> = []
+        while i < self.pending.len() {
+            rest.append(self.pending[i])
+            i = i + 1
+        }
+        self.pending = rest
+        return body.from_utf8()
+    }
+}
+
+fn main() {
+    var argv : array<string, 0> = os.args()
+    var timeout_ms : int64 = 10000
+    var i : int32 = 1
+    var answers : bool = false
+    while i + 1 < argv.len() and (argv[i] == "--timeout" or argv[i] == "--answers") {
+        if argv[i] == "--answers" {
+            answers = true
+            i = i + 1
+        } else {
+            timeout_ms = cast<int64>(argv[i + 1])
+            i = i + 2
+        }
+    }
+    if i + 2 >= argv.len() or argv[i + 1] != "--" {
+        io.eprintln("usage: lsp_session [--timeout <ms>] [--answers] <session.jsonl> -- <server> [<argument>...]")
+        os.exit(2)
+    }
+    var session : string = argv[i]
+    var command : process.Command = process.Command.create(argv[i + 2])
+    var k : int32 = i + 3
+    while k < argv.len() {
+        _ = command.arg(argv[k])
+        k = k + 1
+    }
+    // The session read before the server starts: a session that cannot be read
+    // leaves no server waiting.
+    var steps : string = ""
+    try {
+        steps = io.file.read_bytes(session).from_utf8()
+    } catch (e : root.Exception) {
+        io.println("FAIL " + session + " cannot be read: " + e.what())
+        os.exit(1)
+    }
+    _ = command.stdin(process.Stdio.PIPE).stdout(process.Stdio.PIPE)
+    var server : Server = Server(command.start(), timeout_ms)
+    var failure : string = ""
+    try {
+        failure = play(server, steps, answers)
+    } catch (e : root.Exception) {
+        failure = "error: " + e.what()
+    }
+    if failure.len() == 0 {
+        server.child.stdin().close()
+        if not server.child.wait_timeout(time.Duration.from_millis(timeout_ms)) {
+            server.child.kill()
+            failure = "end: the server did not exit once its input was closed"
+        }
+    } else {
+        server.child.kill()
+    }
+    if failure.len() > 0 {
+        io.println("FAIL " + session + " " + failure)
+        os.exit(1)
+    }
+    io.println("ok " + session)
+}
+
+/# Play the steps of the session `steps` (its text) against `server`: "" when every step went as expected, else `line <n>: <why>`. #/
+fn play(var server : Server, steps : string, answers : bool) -> string {
+    var n : int32 = 0
+    for var line in steps.split("\n") {
+        n = n + 1
+        if line.trim().len() == 0 {
+            continue
+        }
+        var step : encoding.json.JsonValue = encoding.json.parse(line)
+        if step.has("comment") {
+            continue
+        }
+        if step.has("send") {
+            var message : encoding.json.JsonValue = step.get("send")
+            server.send(message)
+            if step.has("expect") {
+                var answer : encoding.json.JsonValue = answer_to(server, message.get("id"))
+                if answer.is_null() {
+                    if answers {
+                        io.println("line {n}: <none>")
+                        continue
+                    }
+                    return "line {n}: no answer to request " + encoding.json.stringify(message.get("id"))
+                }
+                if answers or (step.get("expect").is_string() and step.get("expect").as_string() == "<print>") {
+                    io.println("line {n}: " + encoding.json.stringify(answer))
+                    continue
+                }
+                var why : string = differs(step.get("expect"), answer, "")
+                if why.len() > 0 {
+                    return "line {n}: " + why + "\n  got " + encoding.json.stringify(answer)
+                }
+            }
+        } else if step.has("expect_notification") {
+            if answers {
+                // Another server's notifications are not waited for.
+                continue
+            }
+            var expected : encoding.json.JsonValue = step.get("expect_notification")
+            var got : encoding.json.JsonValue = notification(server, expected.get("method").as_string())
+            if got.is_null() {
+                return "line {n}: no notification " + expected.get("method").as_string()
+            }
+            if expected.has("params") and expected.get("params").is_string() and expected.get("params").as_string() == "<print>" {
+                io.println("line {n}: " + encoding.json.stringify(got))
+                continue
+            }
+            var why : string = differs(expected, got, "")
+            if why.len() > 0 {
+                return "line {n}: " + why + "\n  got " + encoding.json.stringify(got)
+            }
+        } else if step.has("expect_answer") {
+            var awaited : encoding.json.JsonValue = step.get("expect_answer")
+            var answer : encoding.json.JsonValue = answer_to(server, awaited.get("id"))
+            if answers {
+                continue
+            }
+            if answer.is_null() {
+                return "line {n}: no answer to request " + encoding.json.stringify(awaited.get("id"))
+            }
+            var why : string = differs(awaited, answer, "")
+            if why.len() > 0 {
+                return "line {n}: " + why + "\n  got " + encoding.json.stringify(answer)
+            }
+        } else if step.has("expect_diagnostics") {
+            if answers {
+                continue
+            }
+            var expected : encoding.json.JsonValue = step.get("expect_diagnostics")
+            var why : string = last_diagnostics(server, expected)
+            if why.len() > 0 {
+                return "line {n}: " + why
+            }
+        } else {
+            return "line {n}: a step is `send`, `expect_notification`, `expect_answer`, `expect_diagnostics` or `comment`"
+        }
+    }
+    return ""
+}
+
+/# The answer to the request `id`, kept ones first; notifications and other answers read meanwhile are kept. #/
+fn answer_to(var server : Server, id : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    var i : int32 = 0
+    while i < server.answers.len() {
+        var kept : encoding.json.JsonValue = server.answers[i]
+        if differs(id, kept.get("id"), "").len() == 0 {
+            server.answers.remove(i)
+            return kept
+        }
+        i = i + 1
+    }
+    while true {
+        var message : encoding.json.JsonValue = server.receive()
+        if message.is_null() {
+            return message
+        }
+        if message.has("id") and not message.has("method") {
+            if differs(id, message.get("id"), "").len() == 0 {
+                return message
+            }
+            server.answers.append(message)
+        } else {
+            server.notifications.append(message)
+        }
+    }
+    return encoding.json.json_null()
+}
+
+/#
+Wait until the last diagnostics published for the document `expected.uri` equal
+`expected`: "" then, else why not (what came last). The ones of the document kept are
+taken; the others stay. The last state of each document is remembered for the next
+steps.
+#/
+fn last_diagnostics(var server : Server, expected : encoding.json.JsonValue) -> string {
+    var uri : string = expected.get("uri").as_string()
+    var last : encoding.json.JsonValue = encoding.json.json_null()
+    if server.diagnostics.contains(uri) {
+        last = server.diagnostics[uri]
+    }
+    var rest : array<encoding.json.JsonValue, 0> = []
+    for var kept in server.notifications {
+        if _diagnostics_of(kept, uri) {
+            last = kept.get("params")
+        } else {
+            rest.append(kept)
+        }
+    }
+    server.notifications = rest
+    while last.is_null() or differs(expected, last, "").len() > 0 {
+        var message : encoding.json.JsonValue = server.receive()
+        if message.is_null() {
+            if last.is_null() {
+                return "no diagnostics for " + uri
+            }
+            return differs(expected, last, "") + "\n  last " + encoding.json.stringify(last)
+        }
+        if _diagnostics_of(message, uri) {
+            last = message.get("params")
+        } else if message.has("id") and not message.has("method") {
+            server.answers.append(message)
+        } else {
+            server.notifications.append(message)
+        }
+    }
+    server.diagnostics[uri] = last
+    return ""
+}
+
+/# Whether `message` publishes the diagnostics of the document `uri`. #/
+fn _diagnostics_of(message : encoding.json.JsonValue, uri : string) -> bool {
+    return message.has("method") and message.get("method").as_string() == "textDocument/publishDiagnostics" and
+           message.get("params").get("uri").as_string() == uri
+}
+
+/# The first notification, or request of the server, `method`, kept ones first. #/
+fn notification(var server : Server, method : string) -> encoding.json.JsonValue {
+    var i : int32 = 0
+    while i < server.notifications.len() {
+        var kept : encoding.json.JsonValue = server.notifications[i]
+        if kept.has("method") and kept.get("method").as_string() == method {
+            server.notifications.remove(i)
+            return kept
+        }
+        i = i + 1
+    }
+    while true {
+        var message : encoding.json.JsonValue = server.receive()
+        if message.is_null() {
+            return message
+        }
+        if message.has("method") and message.get("method").as_string() == method {
+            return message
+        }
+        if message.has("method") {
+            server.notifications.append(message)
+        } else if message.has("id") {
+            server.answers.append(message)
+        }
+    }
+    return encoding.json.json_null()
+}
+
+/# Where `got` differs from `expected` (`<any>` matching anything), as a path and a reason; "" when they agree. #/
+fn differs(expected : encoding.json.JsonValue, got : encoding.json.JsonValue, path : string) -> string {
+    var at : string = path
+    if at.len() == 0 {
+        at = "$"
+    }
+    if expected.is_string() and expected.as_string() == "<any>" {
+        return ""
+    }
+    if expected.is_number() and got.is_number() {
+        if expected.as_float() == got.as_float() {
+            return ""
+        }
+        return at + ": expected " + encoding.json.stringify(expected)
+    }
+    if expected.kind() != got.kind() {
+        return at + ": expected " + encoding.json.stringify(expected)
+    }
+    if expected.is_object() {
+        for var key in expected.keys() {
+            if key == "<more>" {
+                continue
+            }
+            if not got.has(key) {
+                return at + "." + key + ": missing"
+            }
+            var why : string = differs(expected.get(key), got.get(key), at + "." + key)
+            if why.len() > 0 {
+                return why
+            }
+        }
+        for var key in got.keys() {
+            if not expected.has(key) and not expected.has("<more>") {
+                return at + "." + key + ": not expected"
+            }
+        }
+        return ""
+    }
+    if expected.is_array() {
+        if expected.len() != got.len() {
+            return at + ": {got.len()} elements, expected {expected.len()}"
+        }
+        var i : int32 = 0
+        while i < expected.len() {
+            var why : string = differs(expected.at(i), got.at(i), at + "[{i}]")
+            if why.len() > 0 {
+                return why
+            }
+            i = i + 1
+        }
+        return ""
+    }
+    if encoding.json.stringify(expected) != encoding.json.stringify(got) {
+        return at + ": expected " + encoding.json.stringify(expected)
+    }
+    return ""
+}
+
+/# The index just past the blank line that ends the headers at the start of `bytes`; -1 when it is not there yet. #/
+fn _header_end(bytes : array<uint8, 0>) -> int32 {
+    var i : int32 = 0
+    while i + 3 < bytes.len() {
+        if bytes[i] == 13 and bytes[i + 1] == 10 and bytes[i + 2] == 13 and bytes[i + 3] == 10 {
+            return i + 4
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# The value of the `Content-Length` header among the headers that end at `end`; -1 when there is none. #/
+fn _content_length(bytes : array<uint8, 0>, end : int32) -> int32 {
+    var head : array<uint8, 0> = []
+    var i : int32 = 0
+    while i < end {
+        head.append(bytes[i])
+        i = i + 1
+    }
+    for var line in head.from_utf8().split("\r\n") {
+        var colon : int32 = line.find(":")
+        if colon > 0 and line.substring(0, colon).trim().lower() == "content-length" {
+            return cast<int32>(line.substring(colon + 1, line.len()).trim())
+        }
+    }
+    return -1
+}

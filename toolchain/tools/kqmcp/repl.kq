@@ -1,0 +1,353 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-mcp — koloq_repl (2.22, 4.8): a Koloq session that keeps its state across calls
+// ===========================================================================
+//
+// koloq-mcp keeps an `koloq-repl --json` process per session (koloq-repl's specification, 7): each
+// entry of a call is one request, each answer one line, given back as it came. The process
+// runs as koloq_run_snippet's programs do (4.2): in a directory of its own, without the server's
+// environment, without network under Linux. An entry that runs longer than the call's
+// `timeout_ms` gets SIGINT, which koloq-repl turns into an exception in the entry's code
+// (the session goes on), and gets it again every 250 ms while nothing answers; when nothing
+// has answered 2 s later, the process is killed and the session lost. At most 4 sessions, each closed after 15 minutes without a call, the
+// oldest closed for a fifth; all of them when koloq-mcp ends.
+
+program kqmcp
+
+import fs
+import fs.temp
+import os
+import time
+import process
+import os.signal
+import io.stream
+import encoding.json
+import ai
+import ai.schema
+
+const REPL_SESSIONS_MAX : int32 = 4
+const REPL_IDLE_MS : int64 = 900000
+const REPL_GRACE_MS : int64 = 2000
+/# How often SIGINT is sent again to an entry that has not answered the first one. #/
+const REPL_SIGINT_EVERY_MS : int64 = 250
+const REPL_START_MS : int64 = 30000
+const REPL_ENTRIES_MAX : int32 = 50
+
+/# One koloq-repl process: its id, its directory, what it wrote and was not read yet. #/
+class ReplSession {
+    var id : string
+    var child : process.Child
+    var dir : fs.temp.TempDir
+    var pending : array<uint8>
+    var closed : bool
+    var last_used : time.Instant
+    var next_id : int64
+
+    fn init(id : string, child : process.Child, dir : fs.temp.TempDir) var {
+        self.id = id
+        self.child = child
+        self.dir = dir
+        self.pending = []
+        self.closed = false
+        self.last_used = time.monotonic()
+        self.next_id = 0
+    }
+
+    /# The next line koloq-repl wrote, waiting at most `wait_ms`; "" when none came or its output closed. #/
+    fn read_line(wait_ms : int64) var -> string {
+        var start : time.Instant = time.monotonic()
+        while true {
+            var i : int32 = 0
+            while i < self.pending.len() {
+                if self.pending[i] == cast<uint8>(10) {
+                    var line : array<uint8> = []
+                    var j : int32 = 0
+                    while j < i {
+                        line.append(self.pending[j])
+                        j = j + 1
+                    }
+                    var rest : array<uint8> = []
+                    j = i + 1
+                    while j < self.pending.len() {
+                        rest.append(self.pending[j])
+                        j = j + 1
+                    }
+                    self.pending = rest
+                    return line.from_utf8()
+                }
+                i = i + 1
+            }
+            if self.closed {
+                return ""
+            }
+            var left : int64 = wait_ms - start.elapsed().as_millis()
+            if left <= 0 {
+                return ""
+            }
+            if not self.child.stdout_ready(time.Duration.from_millis(left)) {
+                return ""
+            }
+            var chunk : string = self.child.stdout().read(65536)
+            if chunk.len() == 0 {
+                self.closed = true
+                return ""
+            }
+            self.pending.extend(chunk.encode_utf8())
+        }
+        return ""
+    }
+
+    /# Send one entry; its request id. #/
+    fn send(entry : string) var -> int64 {
+        self.next_id = self.next_id + 1
+        var req : encoding.json.JsonValue = encoding.json.json_object()
+        req.set("id", encoding.json.json_int(self.next_id))
+        req.set("entry", encoding.json.json_string(entry))
+        var w : io.stream.Writer = self.child.stdin()
+        _ = w.write(encoding.json.stringify(req) + "\n")
+        w.flush()
+        return self.next_id
+    }
+
+    /# What koloq-repl wrote on its standard error (after it ended), cut. #/
+    fn errors() -> string {
+        try {
+            return cut(self.child.stderr().read(OUTPUT_MAX_CHARS))
+        } catch (e : root.Exception) {
+            return ""
+        }
+    }
+
+    /# End the process and remove its directory. #/
+    fn close() var {
+        try {
+            self.child.kill()
+            _ = self.child.wait_timeout(time.Duration.from_millis(REPL_GRACE_MS))
+        } catch (e : root.Exception) {
+        }
+        try {
+            self.dir.remove()
+        } catch (e : root.Exception) {
+        }
+        self.closed = true
+    }
+}
+
+/# The program koloq-repl of the toolchain. #/
+fn nxrepl_path(ctx : Context) -> string {
+    var path : string = ctx.bin_dir + "/koloq-repl"
+    if fs.is_file(path) {
+        return path
+    }
+    if fs.is_file(path + ".exe") {
+        return path + ".exe"
+    }
+    return "koloq-repl"
+}
+
+class ReplTool extends NxTool {
+    var sessions : array<ReplSession>
+    var made : int64
+
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_repl", "Run Koloq entries in a session that keeps its state from one call to the next, as a REPL: declarations (fn, class, struct, var, import...), statements and expressions, each answered with its value and type, its output, its diagnostics or its exception. Pass the session id a call returned to go on in it; without it, a new session. Use it to try an API or a function step by step; koloq_run_snippet compiles and runs a whole program. The code sees the standard library only, without network, with a time limit per entry.",
+            ai.schema.object()
+                .field("entries", ai.schema.list(ai.schema.text(), "The entries, in order: each as one would type it, several lines in one string for a function or a class; also :type <expr> and :doc <name>."))
+                .optional("session", ai.schema.text("The session id an earlier call returned."))
+                .optional("reset", ai.schema.boolean("Start the session again, empty, under the same id."))
+                .optional("timeout_ms", ai.schema.integer("The longest an entry may run, in milliseconds (default 10000).")))
+        self.sessions = []
+        self.made = 0
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var entries : array<string> = arg_strings(args, "entries")
+        if entries.len() == 0 {
+            throw CallError("entries: at least one entry")
+        }
+        if entries.len() > REPL_ENTRIES_MAX {
+            throw CallError("entries: at most " + REPL_ENTRIES_MAX.to_string() + " entries a call")
+        }
+        var timeout_ms : int64 = timeout_of(self.ctx, args, 10000)
+        self.close_idle()
+        var id : string = arg_string(args, "session", "")
+        var at : int32 = -1
+        if id != "" {
+            at = self.find(id)
+            if at < 0 {
+                throw CallError("session " + id + ": no such session (a session ends after 15 minutes without a call, or when a fifth one starts) -- call without `session` for a new one")
+            }
+            if args.is_object() and args.has("reset") and args["reset"].is_bool() and args["reset"].as_bool() {
+                self.sessions[at].close()
+                self.sessions[at] = self.start(id)
+            }
+        } else {
+            if self.sessions.len() >= REPL_SESSIONS_MAX {
+                self.close_at(self.oldest())
+            }
+            self.made = self.made + 1
+            id = "r" + self.made.to_string()
+            self.sessions.append(self.start(id))
+            at = self.sessions.len() - 1
+        }
+        var s : ReplSession = self.sessions[at]
+        s.last_used = time.monotonic()
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        out.set("session", encoding.json.json_string(id))
+        var results : encoding.json.JsonValue = encoding.json.json_array()
+        var lost : string = ""
+        for var entry in entries {
+            var request : int64 = s.send(entry)
+            var line : string = s.read_line(timeout_ms)
+            if line == "" and not s.closed {
+                // Too long: SIGINT, which koloq-repl turns into an exception in the entry. Sent
+                // again until the answer comes: koloq-repl ignores one that arrives before it has
+                // started the entry, and code that takes every exception may take the
+                // interruption and go on.
+                var waited : int64 = 0
+                while line == "" and not s.closed and waited < REPL_GRACE_MS {
+                    try {
+                        s.child.signal(os.signal.Signal.SIGINT)
+                    } catch (e : root.Exception) {
+                    }
+                    line = s.read_line(REPL_SIGINT_EVERY_MS)
+                    waited = waited + REPL_SIGINT_EVERY_MS
+                }
+                if line == "" {
+                    lost = "the entry ran longer than " + timeout_ms.to_string() + " ms and did not stop on SIGINT: the session was ended"
+                }
+            }
+            if line == "" and lost == "" {
+                lost = "koloq-repl ended"
+                var why : string = ""
+                s.child.kill()
+                _ = s.child.wait_timeout(time.Duration.from_millis(REPL_GRACE_MS))
+                why = s.errors()
+                if why != "" {
+                    lost = lost + ": " + why
+                }
+            }
+            if lost != "" {
+                var r : encoding.json.JsonValue = encoding.json.json_object()
+                r.set("entry", encoding.json.json_string(entry))
+                r.set("kind", encoding.json.json_string("lost"))
+                r.set("message", encoding.json.json_string(lost))
+                results.push(r)
+                break
+            }
+            var answer : encoding.json.JsonValue = encoding.json.json_null()
+            try {
+                answer = encoding.json.parse(line)
+            } catch (e : root.Exception) {
+                throw CallError("koloq-repl answered something that is not JSON: " + cut(line))
+            }
+            var r : encoding.json.JsonValue = encoding.json.json_object()
+            r.set("entry", encoding.json.json_string(entry))
+            for var key in answer.keys() {
+                if key != "id" {
+                    r.set(key, answer.get(key))
+                }
+            }
+            results.push(r)
+        }
+        out.set("results", results)
+        if lost != "" {
+            self.close_at(self.find(id))
+            out.set("session_lost", encoding.json.json_bool(true))
+        } else {
+            out.set("session_lost", encoding.json.json_bool(false))
+        }
+        return out
+    }
+
+    /# A new koloq-repl process under `id`, after its greeting. #/
+    fn start(id : string) var -> ReplSession {
+        var dir : fs.temp.TempDir = call_dir()
+        var argv : array<string> = ["--json"]
+        var cmd : process.Command = process.Command.create(nxrepl_path(self.ctx))
+        if self.ctx.no_network {
+            cmd = isolated(self.ctx, nxrepl_path(self.ctx), argv)
+        } else {
+            _ = cmd.args(argv)
+        }
+        _ = cmd.current_dir(dir.path)
+        _ = cmd.env_clear()
+        _ = cmd.env("PATH", os.get_env_or("PATH", "/usr/bin:/bin"))
+        _ = cmd.env("HOME", dir.path)
+        _ = cmd.env("TMPDIR", dir.path)
+        _ = cmd.env("LANG", os.get_env_or("LANG", "C.UTF-8"))
+        _ = cmd.env("KOLOQ_STD_LIB", self.ctx.lib_dir)
+        _ = cmd.env("KOLOQ_STD_BIN", self.ctx.bin_dir)
+        _ = cmd.env("KOLOQ_STD_DOC", self.ctx.doc_dir)
+        _ = cmd.env("KOLOQ_REPL_HISTORY", dir.path_in("history"))
+        _ = cmd.stdin(process.Stdio.PIPE)
+        _ = cmd.stdout(process.Stdio.PIPE)
+        _ = cmd.stderr(process.Stdio.PIPE)
+        var child : process.Child = cmd.start()
+        var s : ReplSession = ReplSession(id, child, dir)
+        var hello : string = s.read_line(REPL_START_MS)
+        if not hello.contains("\"koloq-repl\"") {
+            var why : string = s.errors()
+            s.close()
+            throw CallError("koloq-repl did not start: " + why)
+        }
+        return s
+    }
+
+    fn find(id : string) -> int32 {
+        var i : int32 = 0
+        while i < self.sessions.len() {
+            if self.sessions[i].id == id {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn oldest() -> int32 {
+        var best : int32 = 0
+        var i : int32 = 1
+        while i < self.sessions.len() {
+            if self.sessions[i].last_used.elapsed().as_millis() > self.sessions[best].last_used.elapsed().as_millis() {
+                best = i
+            }
+            i = i + 1
+        }
+        return best
+    }
+
+    fn close_at(at : int32) var {
+        if at < 0 {
+            return
+        }
+        self.sessions[at].close()
+        var kept : array<ReplSession> = []
+        var i : int32 = 0
+        while i < self.sessions.len() {
+            if i != at {
+                kept.append(self.sessions[i])
+            }
+            i = i + 1
+        }
+        self.sessions = kept
+    }
+
+    fn close_idle() var {
+        var i : int32 = self.sessions.len() - 1
+        while i >= 0 {
+            if self.sessions[i].last_used.elapsed().as_millis() > REPL_IDLE_MS {
+                self.close_at(i)
+            }
+            i = i - 1
+        }
+    }
+
+    /# Every session, when koloq-mcp ends. #/
+    fn close_all() var {
+        while self.sessions.len() > 0 {
+            self.close_at(0)
+        }
+    }
+}

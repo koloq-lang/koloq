@@ -1,0 +1,352 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The `.kqd` dynamic library writer:
+the header, the export, import, dynamic relocation and dependency tables, the
+GOT (one 8-byte slot per imported function or datum), then the data, pool,
+text, RTTI, symbol-name pool, debug, metadata and compatibility sections.
+
+@since 1.0
+#/
+module kqtc.linker.dynamic
+
+import encoding.binary
+import kqtc.format.binary_ext
+import kqtc.format.headers
+
+/# Library flags. #/
+export const FLAG_LAZY_BINDING : uint8 = 0x01
+export const FLAG_BIND_NOW : uint8 = 0x04
+/# Some of the library's code was not compiled by `kqc`: written in NXA, or by another producer. #/
+export const FLAG_FROM_NXA : uint8 = 0x20
+
+/# Symbol kinds of the export and import tables. #/
+export const SYM_FUNCTION : uint8 = 0x01
+export const SYM_DATA : uint8 = 0x02
+export const SYM_TYPE : uint8 = 0x03
+export const SYM_LABEL : uint8 = 0x04
+
+const VISIBILITY_PUBLIC : uint8 = 0x01
+const BINDING_STRONG : uint8 = 0x02
+const DEPENDENCY_REQUIRED : uint32 = 0x01
+
+/# Dynamic relocation kinds. #/
+export const RELOC_ABSOLUTE : uint8 = 0x01
+export const RELOC_RELATIVE : uint8 = 0x02
+export const RELOC_TEXT_BASE_OFFSET : uint8 = 0x06
+export const RELOC_TYPE_ID : uint8 = 0x07
+export const RELOC_DATA_BASE_OFFSET : uint8 = 0x08
+
+/# The sections a relocation patches: TEXT, and DATA for the pool references of initialized globals. #/
+const SECTION_TEXT : uint8 = 0
+const SECTION_DATA : uint8 = 1
+/# A K[] entry of a function (`offset` the function's index, the addend the entry's). #/
+export const SECTION_KPOOL : uint8 = 4
+/# The symbol of a K[] relocation that names no import: a function of the library itself. #/
+export const SYMBOL_SELF : uint32 = 0xFFFF_FFFF
+
+export class DynExportEntry {
+    var name : string
+    var kind : uint8
+    var offset : uint32
+    var size : uint32
+    var type_id : uint32
+    fn init(name : string, kind : uint8, offset : uint32, size : uint32, type_id : uint32) var {
+        self.name = name
+        self.kind = kind
+        self.offset = offset
+        self.size = size
+        self.type_id = type_id
+    }
+}
+
+export class DynamicWriter {
+    var flags : uint8
+    var exports : array<DynExportEntry>
+    var import_names : array<string>
+    var import_kinds : array<uint8>
+    /# The file names of the `.kqd` it requires, loaded before it. #/
+    var dependencies : array<string>
+    var reloc_kinds : array<uint8>
+    var reloc_sections : array<uint8>
+    var reloc_offsets : array<uint32>
+    var reloc_symbols : array<uint32>
+    var names : array<string>
+    var _name_index : map<string, uint32>
+    var data : array<uint8>
+    var bss_size : uint32
+    var pool : array<uint8>
+    var text : array<uint8>
+    var rtti : array<uint8>
+    var debug : array<uint8>
+    var metadata : array<uint8>
+    /# The compatibility section (`doc/format/compat.md`), after the metadata; empty for none (0 and 0 in the header). #/
+    var compat : array<uint8>
+    var init_offset : uint32
+    var fini_offset : uint32
+    /# The major version: 1, or 2 (`doc/format/kqd.md`: `abi` is the toolchain's ABI identity the
+       loader checks, kept in the string pool at `abi_idx`; a relocation then carries an addend). #/
+    var version_major : uint8
+    var abi : string
+    var reloc_addends : array<int32>
+
+    fn init() var {
+        self.version_major = 1
+        self.abi = ""
+        self.reloc_addends = []
+        self.flags = 0
+        self.exports = []
+        self.import_names = []
+        self.import_kinds = []
+        self.dependencies = []
+        self.reloc_kinds = []
+        self.reloc_sections = []
+        self.reloc_offsets = []
+        self.reloc_symbols = []
+        self.names = []
+        self._name_index = {}
+        self.data = []
+        self.bss_size = 0
+        self.pool = []
+        self.text = []
+        self.rtti = []
+        self.debug = []
+        self.metadata = []
+        self.compat = []
+        self.init_offset = 0
+        self.fini_offset = 0
+    }
+
+    fn _add_name(name : string) var {
+        if not self._name_index.contains(name) {
+            self._name_index[name] = cast<uint32>(self.names.len())
+            self.names.append(name)
+        }
+    }
+
+    fn _index(name : string) -> uint32 {
+        if name in self._name_index {
+            return self._name_index[name]
+        }
+        return 0
+    }
+
+    fn add_export(e : DynExportEntry) var {
+        self.exports.append(e)
+        self._add_name(e.name)
+    }
+
+    fn add_import(name : string, kind : uint8) var {
+        self.import_names.append(name)
+        self.import_kinds.append(kind)
+        self._add_name(name)
+    }
+
+    fn add_dependency(file : string) var {
+        self.dependencies.append(file)
+        self._add_name(file)
+    }
+
+    /# A relocation of the K[] entry `k_index` of the function `fn_index` (section 4, `KPOOL`):
+       `TYPE_ID` (a type operand the loader remaps) or `TEXT_BASE_OFFSET` (a function reference: `symbol` is
+       `SYMBOL_SELF` for a function of the library, the index of an import otherwise). #/
+    fn add_k_relocation(kind : uint8, fn_index : uint32, k_index : uint32, symbol : uint32) var {
+        self.reloc_kinds.append(kind)
+        self.reloc_sections.append(kqtc.linker.dynamic.SECTION_KPOOL)
+        self.reloc_offsets.append(fn_index)
+        self.reloc_symbols.append(symbol)
+        // the relocations before this one get their 0 first: this one's addend is then at its own index (the
+        // padding ran up to this one included, and every K[] relocation took the previous one's entry: a
+        // library of 72 functions was "malformed" for the loader)
+        while self.reloc_addends.len() < self.reloc_kinds.len() - 1 {
+            self.reloc_addends.append(0)
+        }
+        self.reloc_addends.append(cast<int32>(k_index))
+    }
+
+    fn _pad_addends() var {
+        while self.reloc_addends.len() < self.reloc_kinds.len() {
+            self.reloc_addends.append(0)
+        }
+    }
+
+    fn add_relocation(kind : uint8, offset : uint32, symbol : uint32) var {
+        self.reloc_kinds.append(kind)
+        self.reloc_sections.append(kqtc.linker.dynamic.SECTION_TEXT)
+        self.reloc_offsets.append(offset)
+        self.reloc_symbols.append(symbol)
+    }
+
+    /# A DATA_BASE_OFFSET of the DATA section: the 8 bytes at `offset` hold an offset into the library's DATA / POOL / BSS block. #/
+    fn add_data_relocation(offset : uint32) var {
+        self.reloc_kinds.append(kqtc.linker.dynamic.RELOC_DATA_BASE_OFFSET)
+        self.reloc_sections.append(kqtc.linker.dynamic.SECTION_DATA)
+        self.reloc_offsets.append(offset)
+        self.reloc_symbols.append(0)
+    }
+
+    /# A TEXT_BASE_OFFSET of the DATA section: the 8 bytes at `offset` hold the index of a function of the
+       library (`symbol` SYMBOL_SELF), which the loader makes the function's reference. #/
+    fn add_data_fn_relocation(offset : uint32, symbol : uint32) var {
+        self.reloc_kinds.append(kqtc.linker.dynamic.RELOC_TEXT_BASE_OFFSET)
+        self.reloc_sections.append(kqtc.linker.dynamic.SECTION_DATA)
+        self.reloc_offsets.append(offset)
+        self.reloc_symbols.append(symbol)
+    }
+
+    /# Whether some import is a function: its PLT stub has no defined encoding. #/
+    fn has_function_import() -> bool {
+        return self.import_kinds.contains(kqtc.linker.dynamic.SYM_FUNCTION)
+    }
+
+    /# The `.kqd` file (no function import: see `has_function_import`). #/
+    fn encode() var -> array<uint8> {
+        if self.version_major == 2 and self.abi.len() > 0 {
+            self._add_name(self.abi)
+        }
+        self._pad_addends()
+        var got_offsets : array<uint32> = []
+        var got_count : uint32 = 0
+        var i : int32 = 0
+        while i < self.import_kinds.len() {
+            var k : uint8 = self.import_kinds[i]
+            if k == kqtc.linker.dynamic.SYM_FUNCTION or k == kqtc.linker.dynamic.SYM_DATA {
+                got_offsets.append(got_count * 8)
+                got_count = got_count + 1
+            } else {
+                got_offsets.append(0)
+            }
+            i = i + 1
+        }
+        var sp : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        sp.put_u32(cast<uint32>(self.names.len()))
+        i = 0
+        while i < self.names.len() {
+            kqtc.format.binary_ext.write_sized_string(sp, self.names[i])
+            i = i + 1
+        }
+        var string_pool : array<uint8> = sp.bytes()
+        var ex : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        i = 0
+        while i < self.exports.len() {
+            var e : DynExportEntry = self.exports[i]
+            ex.put_u32(self._index(e.name))
+            ex.put_u8(e.kind)
+            ex.put_u8(kqtc.linker.dynamic.VISIBILITY_PUBLIC)
+            ex.put_u16(0)
+            ex.put_u32(e.offset)
+            ex.put_u32(e.size)
+            ex.put_u32(e.type_id)
+            i = i + 1
+        }
+        var export_table : array<uint8> = ex.bytes()
+        var im : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        i = 0
+        while i < self.import_names.len() {
+            im.put_u32(self._index(self.import_names[i]))
+            im.put_u32(0xFFFF_FFFF)
+            im.put_u8(self.import_kinds[i])
+            im.put_u8(kqtc.linker.dynamic.BINDING_STRONG)
+            im.put_u16(0)
+            im.put_u32(0)
+            im.put_u32(got_offsets[i])
+            i = i + 1
+        }
+        var import_table : array<uint8> = im.bytes()
+        var rl : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        rl.put_u32(cast<uint32>(self.reloc_kinds.len()))
+        i = 0
+        while i < self.reloc_kinds.len() {
+            rl.put_u8(self.reloc_kinds[i])
+            rl.put_u8(self.reloc_sections[i])
+            rl.put_u16(0)
+            rl.put_u32(self.reloc_offsets[i])
+            rl.put_u32(self.reloc_symbols[i])
+            rl.put_i32(self.reloc_addends[i])
+            i = i + 1
+        }
+        var reloc_table : array<uint8> = rl.bytes()
+        var dp : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        dp.put_u32(cast<uint32>(self.dependencies.len()))
+        i = 0
+        while i < self.dependencies.len() {
+            dp.put_u32(self._index(self.dependencies[i]))
+            dp.put_u32(0)
+            dp.put_u32(kqtc.linker.dynamic.DEPENDENCY_REQUIRED)
+            dp.put_u32(0)
+            i = i + 1
+        }
+        var deps_table : array<uint8> = dp.bytes()
+        var got_size : uint32 = got_count * 8
+
+        var h : kqtc.format.headers.DynamicLibraryHeader = kqtc.format.headers.DynamicLibraryHeader()
+        h.version_major = self.version_major
+        if self.version_major == 2 {
+            h.abi_idx = self._index(self.abi)
+            // the header of the revision `f6`: the compatibility section's place at its end, the
+            // export table after it (`kqd.md` 3)
+            h.export_table_offset = kqtc.format.headers.DYNAMIC_HEADER_SIZE
+        }
+        var probe : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        h.serialize(probe)
+        var at : uint32 = cast<uint32>(probe.bytes().len())
+        h.flags = self.flags
+        h.num_exports = cast<uint32>(self.exports.len())
+        h.export_table_offset = at
+        h.export_table_size = cast<uint32>(export_table.len())
+        at = at + h.export_table_size
+        h.num_imports = cast<uint32>(self.import_names.len())
+        h.import_table_offset = at
+        h.import_table_size = cast<uint32>(import_table.len())
+        at = at + h.import_table_size
+        h.dynreloc_table_offset = at
+        h.dynreloc_table_size = cast<uint32>(reloc_table.len())
+        at = at + h.dynreloc_table_size
+        h.deps_table_offset = at
+        h.deps_table_size = cast<uint32>(deps_table.len())
+        at = at + h.deps_table_size
+        h.got_offset = at
+        h.got_size = got_size
+        at = at + got_size
+        h.plt_offset = at
+        h.plt_size = 0
+        h.data_offset = at
+        h.data_size = cast<uint32>(self.data.len())
+        at = at + h.data_size
+        h.bss_size = self.bss_size
+        h.pool_offset = at
+        h.pool_size = cast<uint32>(self.pool.len())
+        at = at + h.pool_size
+        h.text_offset = at
+        h.text_size = cast<uint32>(self.text.len())
+        at = at + h.text_size
+        h.rtti_offset = at
+        h.rtti_size = cast<uint32>(self.rtti.len())
+        at = at + h.rtti_size
+        h.string_pool_offset = at
+        h.string_pool_size = cast<uint32>(string_pool.len())
+        at = at + h.string_pool_size
+        h.debug_offset = at
+        h.debug_size = cast<uint32>(self.debug.len())
+        at = at + h.debug_size
+        h.metadata_offset = at
+        h.metadata_size = cast<uint32>(self.metadata.len())
+        at = at + h.metadata_size
+        if self.compat.len() > 0 {
+            h.compat_offset = at
+            h.compat_size = cast<uint32>(self.compat.len())
+        }
+        h.init_offset = self.init_offset
+        h.fini_offset = self.fini_offset
+
+        var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        h.serialize(w)
+        var got : array<uint8> = []
+        var g : uint32 = 0
+        while g < got_size {
+            got.append(0)
+            g = g + 1
+        }
+        return w.bytes() + export_table + import_table + reloc_table + deps_table + got + self.data + self.pool + self.text + self.rtti + string_pool + self.debug + self.metadata + self.compat
+    }
+}

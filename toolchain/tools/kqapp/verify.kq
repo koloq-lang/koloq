@@ -1,0 +1,224 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqapp
+
+// kqapp: `verify`: checking an archive.
+
+import io
+import fs
+import fs.temp
+import encoding.toml
+import encoding.json
+import kqtc.argparse
+import kqtc.pkg.errors
+import kqtc.pkg.kqp
+import kqtc.pkg.sbom
+import io.file
+import kqtc.pkg.store
+import kqtc.pkg.toolchain
+import kqtc.pkg.util
+import kqtc.abi
+
+// — Checking an archive (spec 2.7) —
+
+/# `kqapp verify` (spec 2.7). #/
+fn cmd_verify(var args : kqtc.argparse.Args) -> int32 {
+    var file : string = kqtc.pkg.util.abspath(args.get("file"))
+    if args.flag("json") {
+        return verify_json(args, file)
+    }
+    if not fs.is_file(file) {
+        cli_error("{file}: no such file")
+    }
+    var toml : encoding.toml.TomlValue = kqtc.pkg.kqp.read_toml(file)
+    var name : string = toml["package"]["name"].as_string()
+    var version : string = toml["package"]["version"].as_string()
+    var profile : string = toml["package"]["profile"].as_string()
+    var built_for : string = toml["toolchain"]["abi"].as_string()
+    var work : string = fs.temp.create_dir_path("kqapp-verify-", "", "")
+    try {
+        var unpacked : kqtc.pkg.kqp.Unpacked = kqtc.pkg.kqp.fetch(kqtc.pkg.store.Store(kqtc.pkg.util.join(work, "home"), ""), name, file, "", true)
+        var files : int32 = 0
+        if toml.has("file") {
+            files = toml.get("file").len()
+        }
+        io.println("{name} {version} ({profile}, {built_for}): {files} files, their SHA-256 verified")
+        if unpacked.signer.len() > 0 {
+            io.println("  signed by {unpacked.signer}")
+        }
+        if args.get("signer").len() > 0 {
+            kqtc.pkg.kqp.require_signer("{name} {version}", unpacked.signer, args.get("signer"), false)
+        }
+        // Its bill of materials (koloq spec 9.14): one line, and the graph of [built-with].
+        var bill : array<kqtc.pkg.sbom.Summary> = sbom_of(unpacked.dir, toml, "{name} {version}")
+        if bill.len() > 0 {
+            var licenses : string = bill[0].licenses.join(", ")
+            if licenses.len() == 0 {
+                licenses = "none declared"
+            }
+            io.println("  SBOM: {bill[0].components} components, licenses: {licenses}")
+        }
+        var programs : array<string, 0> = kqtc.pkg.kqp.programs_of(unpacked.dir)
+        if programs.len() > 0 {
+            io.println("  programs: {programs.join(", ")}")
+        } else {
+            io.println("  a library, not an application")
+        }
+        var line : string = "  built for {built_for}"
+        var nvm : string = kqtc.pkg.util.which("kqvm")
+        if nvm.len() > 0 {
+            var abi : string = kqtc.pkg.toolchain.runtime_abi(nvm)
+            if abi != built_for {
+                line = line + " (this runtime is {abi})"
+            }
+        }
+        io.println(line)
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        fs.remove_dir(work, true)
+        throw e
+    }
+    fs.remove_dir(work, true)
+    return 0
+}
+
+/#
+The bill of materials of the archive unpacked in `dir` (koloq spec 9.14), checked against its
+`[built-with]`; in an array of one, empty when the archive has none.
+#/
+fn sbom_of(dir : string, toml : encoding.toml.TomlValue, label : string) -> array<kqtc.pkg.sbom.Summary> {
+    var out : array<kqtc.pkg.sbom.Summary> = []
+    if not toml.has("contents") or not toml["contents"].has("sbom") {
+        return out
+    }
+    var file : string = kqtc.pkg.util.join(dir, toml["contents"]["sbom"].as_string())
+    var summary : kqtc.pkg.sbom.Summary = kqtc.pkg.sbom.Summary()
+    try {
+        summary = kqtc.pkg.sbom.summarize(io.file.read_file(file))
+    } catch (e : root.Exception) {
+        cli_error("{label}: its SBOM does not read: {e.message}")
+    }
+    var built_with : array<string> = []
+    if toml.has("built-with") and toml["built-with"].has("packages") {
+        var list : encoding.toml.TomlValue = toml["built-with"].get("packages")
+        var i : int32 = 0
+        while i < list.len() {
+            built_with.append(list[i].as_string())
+            i = i + 1
+        }
+    }
+    val differs : string = kqtc.pkg.sbom.graph_difference(summary, built_with)
+    if differs.len() > 0 {
+        cli_error("{label}: its SBOM describes another graph than [built-with]: {differs}")
+    }
+    out.append(summary)
+    return out
+}
+
+/# The runtime's ABI, "" when no `kqvm` is found on `PATH`. #/
+fn runtime_abi_here() -> string {
+    var nvm : string = kqtc.pkg.util.which("kqvm")
+    if nvm.len() == 0 {
+        return ""
+    }
+    return kqtc.pkg.toolchain.runtime_abi(nvm)
+}
+
+/#
+`verify --json` (spec 2.7 rule 6): one object, what the archive's `kqp.toml` says given
+even when a check fails; the status of the text form.
+#/
+fn verify_json(args : kqtc.argparse.Args, file : string) -> int32 {
+    var problems : array<string, 0> = []
+    var name : string = ""
+    var version : string = ""
+    var profile : string = ""
+    var abi : string = ""
+    var files : int32 = 0
+    var signer : string = ""
+    var programs : array<string, 0> = []
+    var sbom_components : int32 = -1
+    var sbom_licenses : array<string, 0> = []
+    var readable : bool = false
+    var toml : encoding.toml.TomlValue = encoding.toml.toml_string("")
+    try {
+        if not fs.is_file(file) {
+            kqtc.pkg.errors.source_error("{file}: no such file", "")
+        }
+        toml = kqtc.pkg.kqp.read_toml(file)
+        readable = true
+    } catch (e : kqtc.pkg.errors.PackageException) {
+        problems.append(e.message)
+    } catch (e : Exception) {
+        problems.append("{file}: not a valid .kqp: {e.what()}")
+    }
+    if readable {
+        try {
+            name = toml["package"]["name"].as_string()
+            version = toml["package"]["version"].as_string()
+            profile = toml["package"]["profile"].as_string()
+            abi = toml["toolchain"]["abi"].as_string()
+            if toml.has("file") {
+                files = toml.get("file").len()
+            }
+            if toml["package"].has("programs") {
+                var list : encoding.toml.TomlValue = toml["package"].get("programs")
+                var i : int32 = 0
+                while i < list.len() {
+                    programs.append(list[i].as_string())
+                    i = i + 1
+                }
+            }
+        } catch (e : Exception) {
+            problems.append("{file}: not a valid .kqp: its {kqtc.pkg.kqp.NXP_TOML} is incomplete")
+        }
+        // Its files and its signature (rules 1, 2), then --signer.
+        var work : string = fs.temp.create_dir_path("kqapp-verify-", "", "")
+        var checked : bool = false
+        try {
+            var unpacked : kqtc.pkg.kqp.Unpacked = kqtc.pkg.kqp.fetch(kqtc.pkg.store.Store(kqtc.pkg.util.join(work, "home"), ""), name, file, "", true)
+            signer = unpacked.signer
+            checked = true
+            var bill : array<kqtc.pkg.sbom.Summary> = sbom_of(unpacked.dir, toml, "{name} {version}")
+            if bill.len() > 0 {
+                sbom_components = bill[0].components
+                sbom_licenses = bill[0].licenses
+            }
+        } catch (e : kqtc.pkg.errors.PackageException) {
+            problems.append(e.message)
+        }
+        fs.remove_dir(work, true)
+        if checked and args.get("signer").len() > 0 {
+            try {
+                kqtc.pkg.kqp.require_signer("{name} {version}", signer, args.get("signer"), false)
+            } catch (e : kqtc.pkg.errors.PackageException) {
+                problems.append(e.message)
+            }
+        }
+    }
+    var here : string = runtime_abi_here()
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("schema_version", encoding.json.json_int(1))
+    out.set("ok", encoding.json.json_bool(problems.len() == 0))
+    out.set("name", encoding.json.json_string(name))
+    out.set("version", encoding.json.json_string(version))
+    out.set("profile", encoding.json.json_string(profile))
+    out.set("abi", encoding.json.json_string(abi))
+    out.set("files", encoding.json.json_int(cast<int64>(files)))
+    out.set("signer", encoding.json.json_string(signer))
+    out.set("programs", json_strings(programs))
+    if sbom_components >= 0 {
+        var bill : encoding.json.JsonValue = encoding.json.json_object()
+        bill.set("components", encoding.json.json_int(cast<int64>(sbom_components)))
+        bill.set("licenses", json_strings(sbom_licenses))
+        out.set("sbom", bill)
+    }
+    out.set("runs_here", encoding.json.json_bool(abi.len() > 0 and kqtc.abi.accepts(here, abi)))
+    out.set("runtime_abi", encoding.json.json_string(here))
+    out.set("problems", json_strings(problems))
+    io.println(encoding.json.stringify_pretty(out, 2))
+    if problems.len() > 0 {
+        io.eprintln("error: " + problems[0])
+        return 1
+    }
+    return 0
+}

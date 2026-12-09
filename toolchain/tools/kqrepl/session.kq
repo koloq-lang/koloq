@@ -1,0 +1,543 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqrepl
+
+// koloq-repl: a session -- each entry a module repl_N compiled into a .kqd against the previous
+// ones, loaded into this VM, then run or read (doc/tools/spec/koloq-repl).
+
+import io
+import kqtc.names
+import io.file
+import fs
+import os
+import os.signal
+import lang.dynlib
+import lang.reflect
+import lang.rtti
+import kqtc.driver
+import kqtc.linker.link
+import kqtc.diag.diagnostic
+
+/# The keywords that start a declaration: the entry is a module's top level. #/
+const DECLARATION_STARTS : string = "fn class struct enum var val const typedef typealias actor export interface"
+
+/# The keywords that start a statement: the entry is run, never tried as an expression first (`match (n) {...}` is no expression, and its error was not the one that sends an entry to the statements). #/
+const STATEMENT_STARTS : string = "if while for match try throw return break continue"
+
+/# What compiling an entry gave: built, or its diagnostics and their codes. #/
+/#
+What a failure of the build says when a SIGINT caused it: a step of the compiler that reports
+whatever it cannot do (a library it cannot load, a module it cannot import) took the
+interruption as that step's failure, with its text as the message or as the cause the message
+ends with. Such an entry was interrupted, it does not fail to build.
+#/
+const INTERRUPTED_TEXT : string = "interrupted"
+
+/# Whether a message of a build that failed is the interruption, alone or as the cause it ends with. #/
+fn names_interruption(message : string) -> bool {
+    var text : string = message.trim()
+    return text == INTERRUPTED_TEXT or text.ends_with(": " + INTERRUPTED_TEXT)
+}
+
+class Built {
+    var ok : bool
+    var diags : array<kqtc.diag.diagnostic.Diagnostic>
+    var other : string
+    var codes : array<string>
+    /# A SIGINT came while it was compiled: the entry is not run. #/
+    var interrupted : bool
+
+    fn init() var {
+        self.ok = false
+        self.diags = []
+        self.other = ""
+        self.codes = []
+        self.interrupted = false
+    }
+}
+
+/# A session: its directory, its entries, its imports, how it prints. #/
+class Session {
+    var dir : string
+    var std_lib : string
+    var count : int32
+    /# The entries that declare names, oldest first: the later ones import them. #/
+    var declarations : array<string>
+    var imports : array<string>
+    /# Colours on (a terminal, NO_COLOR unset). #/
+    var color : bool
+    /# What Tab completes and :doc reads; the names declared go into it. #/
+    var completer : Completer
+    /# The entries typed, for :history (the editor's, or those read without it). #/
+    var history : array<string>
+    /# :quit asked to end the session. #/
+    var quit : bool
+    /# :type: an expression's type, not its value. #/
+    var type_only : bool
+    /# --json: what an entry gives goes into `reply`, not to the output (json.kq). #/
+    var json : bool
+    var reply : Reply
+    /# The earlier entries' libraries, decoded once for the whole session. #/
+    var dynamic_libraries : kqtc.linker.link.DynamicLibraryCache
+
+    fn init(dir : string, std_lib : string, color : bool) var {
+        self.dynamic_libraries = kqtc.linker.link.DynamicLibraryCache()
+        self.dir = dir
+        self.std_lib = std_lib
+        self.count = 0
+        self.declarations = []
+        self.imports = ["io"]
+        self.color = color
+        self.completer = Completer(std_lib)
+        self.completer.imports = ["io"]
+        self.history = []
+        self.quit = false
+        self.type_only = false
+        self.json = false
+        self.reply = Reply()
+    }
+
+    /# A new session: the entries forgotten (their files stay until the end), the history kept. #/
+    fn reset() var {
+        self.declarations = []
+        self.imports = ["io"]
+        shown_modules = ["io"]
+        self.completer.names = []
+        self.completer.imports = ["io"]
+    }
+}
+
+/# The module `name` of the session from `body` (its imports before it). #/
+fn module_source(s : Session, name : string, body : string) -> string {
+    var text : string = "module " + name + "\n"
+    for var m in s.imports {
+        text = text + "import " + m + "\n"
+    }
+    return text + "\n" + body + "\n"
+}
+
+/# Compile `source` as the module `name` into `<dir>/<name>.kqd`, against the earlier declarations. #/
+fn compile(s : Session, name : string, source : string, also : array<string>) -> Built {
+    var mdir : string = s.dir + "/" + name
+    if not fs.exists(mdir) {
+        fs.mkdir(mdir)
+    }
+    io.file.write_file(mdir + "/" + name + kqtc.names.source_ext(), source)
+    var o : kqtc.driver.BuildOptions = kqtc.driver.BuildOptions()
+    o.source_dir = s.dir
+    o.output_dir = s.dir
+    o.dynamic_libraries = s.dynamic_libraries
+    o.use_cache = false
+    o.lib_dirs = [s.dir, s.std_lib]
+    o.make_nxl = false
+    o.make_nxd = true
+    // an entry is a module, and a module may not declare the entry function (spec 12.1): `fn main`,
+    // typed or loaded from a file, is an ordinary function of the session
+    o.entry = "__nxrepl_no_entry"
+    // oldest first, a library after those whose types it names (read before them, its metadata would name an unknown type): the newest of a name wins
+    var libs : array<string> = []
+    libs.extend(s.declarations)
+    libs.extend(also)
+    o.repl_libs = libs
+    var linked : array<string> = []
+    linked.extend(s.declarations)
+    linked.extend(also)
+    o.link_dynamic = linked
+    var b : Built = Built()
+    var r : kqtc.driver.BuildResult = kqtc.driver.BuildResult()
+    try {
+        r = kqtc.driver.build_module(o, name)
+    } catch (e : os.signal.InterruptedException) {
+        // Ctrl-C (or a client's SIGINT) while the entry is compiled: it is not run
+        b.interrupted = true
+        return b
+    } catch (e : Exception) {
+        // the compiler failed on the entry: an error of that entry, the session goes on
+        b.other = "internal error of the compiler: " + e.to_string() + "\n"
+        return b
+    }
+    b.ok = r.ok
+    if r.ok {
+        return b
+    }
+    for var u in r.units {
+        for var d in u.bag.items {
+            b.diags.append(d)
+            b.codes.append(d.code)
+        }
+    }
+    for var e in r.errors {
+        b.other = b.other + e + "\n"
+        if names_interruption(e) {
+            b.interrupted = true
+        }
+    }
+    for var d in b.diags {
+        if names_interruption(d.message) {
+            b.interrupted = true
+        }
+    }
+    if b.diags.len() == 0 and b.other.len() == 0 {
+        b.other = "the entry does not build\n"
+    }
+    return b
+}
+
+/# Whether the line starts a declaration. #/
+fn is_declaration(line : string) -> bool {
+    for var k in DECLARATION_STARTS.split(" ") {
+        if line.starts_with(k + " ") and (k != "interface" or _names_after(line, k)) {
+            return true
+        }
+    }
+    // `partial` is a keyword before `class` or `actor` only, `exclusive` before `class` or
+    // `partial` only, `abstract` before the class's other words only: names elsewhere
+    if line.starts_with("abstract ") and _is_class_head(line.substring(9, line.len()).trim()) {
+        return true
+    }
+    return line.starts_with("extension<") or _is_class_head(line)
+}
+
+/# Whether `line` starts a class with its words before `class`: `partial class`, `exclusive class`, `actor class`... #/
+fn _is_class_head(line : string) -> bool {
+    return line.starts_with("class ") or line.starts_with("actor class ") or line.starts_with("partial class ") or line.starts_with("partial actor ") or line.starts_with("exclusive class ") or line.starts_with("exclusive partial class ")
+}
+
+/# Whether a name follows the keyword `k` at the start of `line`: `interface Shape {` declares, `interface = 2` assigns a variable named so. #/
+fn _names_after(line : string, k : string) -> bool {
+    var rest : string = line.substring(k.len(), line.len()).trim()
+    if rest.len() == 0 {
+        return false
+    }
+    return "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_".contains(rest.substring(0, 1))
+}
+
+/# Whether the line starts a statement (`match (n) {`, `if x {`, `for var i in ...`). #/
+fn is_statement(line : string) -> bool {
+    for var k in STATEMENT_STARTS.split(" ") {
+        if line == k or line.starts_with(k + " ") or line.starts_with(k + "(") or line.starts_with(k + "{{") {
+            return true
+        }
+    }
+    return false
+}
+
+/# Whether an expression's wrapper failed only because the entry is no expression: a statement (E100), a call with no value (E262), or a message awaited that replies nothing (E297). #/
+fn only_not_an_expression(b : Built) -> bool {
+    if b.codes.len() == 0 {
+        return false
+    }
+    for var c in b.codes {
+        if c != "KQC-E100" and c != "KQC-E262" and c != "KQC-E297" {
+            return false
+        }
+    }
+    return true
+}
+
+/#
+Where an expression entry's chain on its leading literal starts (the `.` or `[` after it), when that
+is all that failed: E107 on the entry's only line. -1 otherwise.
+#/
+fn literal_head(b : Built, line : string, before : int32, prefix : int32) -> int32 {
+    if b.diags.len() != 1 or b.diags[0].code != "KQC-E107" or line.contains("\n") {
+        return -1
+    }
+    var d : kqtc.diag.diagnostic.Diagnostic = b.diags[0]
+    if d.span.line - before != 1 {
+        return -1
+    }
+    var at : int32 = d.span.column - prefix - 1
+    if at <= 0 or at >= line.len() {
+        return -1
+    }
+    var c : string = line.substring(at, at + 1)
+    if c != "." and c != "[" {
+        return -1
+    }
+    return at
+}
+
+/# The exported function of `m` whose name starts with `prefix`, or "". #/
+fn exported_function(m : lang.dynlib.Module, prefix : string) -> string {
+    for var e in m.exports() {
+        if e.name().starts_with(prefix) {
+            return e.name()
+        }
+    }
+    return ""
+}
+
+/#
+The text of the value of the expression entry `name`, of type `t`: the module `<name>_show`,
+compiled against that entry (show.kq), loaded and called. Reflection's text when it does not build.
+#/
+fn show_value(s : Session, name : string, t : lang.rtti.TypeInfo) -> string {
+    var show : string = name + "_show"
+    var b : Built = compile(s, show, module_source(s, show, show_module_body("__r", t)), [name])
+    if not b.ok {
+        if os.has_env("KOLOQ_REPL_DEBUG") {
+            io.eprint(entry_errors(b, show_module_body("__r", t), show, s.imports.len() + 2, 0))
+        }
+        return lang.reflect.get_global(name + "___r").to_string()
+    }
+    var m : lang.dynlib.Module = lang.dynlib.load(s.dir + "/" + show + kqtc.names.dynamic_ext())
+    return lang.reflect.call(exported_function(m, show + "___show"), []).unbox<string>()
+}
+
+/#
+The diagnostics of the entry `text`, compiled as the module `name`, written against the entry:
+its lines after the `before` lines that precede it in the module, its first line less the
+`prefix` characters of its wrapper (`export var __r = `).
+#/
+fn entry_errors(b : Built, text : string, name : string, before : int32, prefix : int32) -> string {
+    var lines : array<string> = text.split("\n")
+    var out : string = ""
+    for var d in b.diags {
+        var severity : string = "error"
+        if d.severity == kqtc.diag.diagnostic.Severity.WARNING {
+            severity = "warning"
+        }
+        out = out + severity + "[" + d.code + "]: " + d.message + "\n"
+        var at : int32 = d.span.line - before
+        if d.span.file.ends_with(name + kqtc.names.source_ext()) and at >= 1 and at <= lines.len() {
+            var column : int32 = d.span.column
+            if at == 1 {
+                column = column - prefix
+            }
+            var number : string = ""
+            if lines.len() > 1 {
+                number = "{at}"
+            }
+            out = out + "  " + number + " | " + lines[at - 1] + "\n"
+            var marker : string = ""
+            var i : int32 = 1
+            while i < column {
+                marker = marker + " "
+                i = i + 1
+            }
+            var n : int32 = d.span.length
+            if n < 1 {
+                n = 1
+            }
+            while n > 0 {
+                marker = marker + "^"
+                n = n - 1
+            }
+            out = out + "  " + " ".repeat(number.len()) + " | " + marker + "\n"
+        }
+        if d.suggestion != "" {
+            out = out + "  help: " + d.suggestion + "\n"
+        }
+    }
+    return out + b.other
+}
+
+/# One entry: compiled, loaded, run; whatever happens, the session goes on. #/
+fn eval_entry(var s : Session, text : string) {
+    try {
+        eval_armed(s, text)
+    } catch (e : os.signal.InterruptedException) {
+        // a SIGINT raised between two of the steps that take it themselves (the entry's source
+        // made, its build read, its library about to be loaded): the entry is interrupted all
+        // the same, and the session goes on
+        if s.json {
+            s.reply.kind = "interrupted"
+        } else {
+            io.eprintln(note_style("interrupted", s.color))
+        }
+        quiet_sigint()
+    }
+}
+
+/# The entry's steps, a SIGINT interrupting them from its compilation on (eval_entry). #/
+fn eval_armed(var s : Session, text : string) {
+    var line : string = text.trim()
+    if line.len() == 0 {
+        s.reply.kind = "empty"
+        return
+    }
+    if line.starts_with("import ") {
+        var name : string = line.substring(7, line.len()).trim()
+        if not s.imports.contains(name) {
+            // tried first: an import that does not build is not kept (it would fail every later entry)
+            s.count = s.count + 1
+            var probe : string = "repl_{s.count}"
+            var pb : Built = compile(s, probe, module_source(s, probe, "") + "import " + name + "\n", [])
+            if not pb.ok {
+                if s.json {
+                    s.reply.kind = "error"
+                    for var d in pb.diags {
+                        s.reply.diagnostics.push(diagnostic_json(d, probe, 1, 0, 0))
+                    }
+                    if pb.other.len() > 0 {
+                        s.reply.diagnostics.push(message_json(pb.other.trim()))
+                    }
+                } else {
+                    io.eprint(error_style(entry_errors(pb, line, probe, 0, 0), s.color))
+                }
+                return
+            }
+            s.imports.append(name)
+            s.completer.imports.append(name)
+            shown_modules = s.imports
+        }
+        s.reply.kind = "import"
+        return
+    }
+    s.count = s.count + 1
+    var name : string = "repl_{s.count}"
+    var kind : string = ""
+    var b : Built = Built()
+    // A SIGINT interrupts the entry from now on, its compilation included: one that came while
+    // it was compiled would otherwise be lost, and the entry would run without end.
+    os.signal.interrupt(enum os.signal.Signal.SIGINT)
+    // where the entry starts in its module: the lines before it, and what its first line is prefixed with
+    var before : int32 = s.imports.len() + 2
+    var prefix : int32 = 0
+    if is_declaration(line) {
+        kind = "declaration"
+        var decl : string = line
+        if not decl.starts_with("export ") {
+            decl = "export " + decl
+            prefix = 7
+        }
+        b = compile(s, name, module_source(s, name, decl), [])
+    } else if is_statement(line) {
+        kind = "statement"
+        before = before + 1
+        b = compile(s, name, module_source(s, name, "export fn __run() {{\n" + line + "\n}}"), [])
+    } else {
+        kind = "expression"
+        prefix = 17
+        b = compile(s, name, module_source(s, name, "export var __r = " + line), [])
+        var head : int32 = literal_head(b, line, before, prefix)
+        if head > 0 and not b.interrupted {
+            // `"a,b".split(",")`: a chain may not follow a literal in a global's initializer (E107, guide
+            // appendix I) -- the literal goes into a variable of the module first
+            var held : Built = compile(s, name, module_source(s, name, "var __nxrepl_head = " + line.substring(0, head) + "\nexport var __r = __nxrepl_head" + line.substring(head, line.len())), [])
+            if held.ok {
+                b = held
+            }
+        }
+        if not b.ok and not b.interrupted and only_not_an_expression(b) {
+            kind = "statement"
+            prefix = 0
+            before = before + 1
+            b = compile(s, name, module_source(s, name, "export fn __run() {{\n" + line + "\n}}"), [])
+        }
+    }
+    if b.interrupted {
+        if s.json {
+            s.reply.kind = "interrupted"
+        } else {
+            io.eprintln(note_style("interrupted", s.color))
+        }
+        quiet_sigint()
+        return
+    }
+    if not b.ok {
+        quiet_sigint()
+        if s.json {
+            s.reply.kind = "error"
+            var count : int32 = line.split("\n").len()
+            for var d in b.diags {
+                s.reply.diagnostics.push(diagnostic_json(d, name, count, before, prefix))
+            }
+            if b.other.len() > 0 {
+                s.reply.diagnostics.push(message_json(b.other.trim()))
+            }
+        } else {
+            io.eprint(error_style(entry_errors(b, line, name, before, prefix), s.color))
+        }
+        return
+    }
+    if s.type_only and kind != "expression" {
+        quiet_sigint()
+        if s.json {
+            s.reply.kind = "error"
+            s.reply.diagnostics.push(message_json(":type needs an expression"))
+        } else {
+            io.eprintln(error_style("error: :type needs an expression", s.color))
+        }
+        return
+    }
+    try {
+        var m : lang.dynlib.Module = lang.dynlib.load(s.dir + "/" + name + kqtc.names.dynamic_ext())
+        if kind == "declaration" {
+            s.reply.kind = "declaration"
+            s.declarations.append(name)
+            for var n in declared_names(line) {
+                if not s.completer.names.contains(n) {
+                    s.completer.names.append(n)
+                }
+            }
+        } else if kind == "expression" {
+            var v : lang.reflect.Any = lang.reflect.get_global(name + "___r")
+            if s.json {
+                s.reply.type_text = type_text(v.type())
+                if s.type_only {
+                    s.reply.kind = "type"
+                } else {
+                    s.reply.kind = "value"
+                    s.reply.value = show_value(s, name, v.type())
+                }
+            } else if s.type_only {
+                io.println(result_style(line, type_text(v.type()), s.color))
+            } else {
+                io.println(result_style(show_value(s, name, v.type()), type_text(v.type()), s.color))
+            }
+        } else {
+            s.reply.kind = "statement"
+            lang.reflect.call_void(exported_function(m, name + "___run"), [])
+        }
+    } catch (e : os.signal.InterruptedException) {
+        if s.json {
+            s.reply.kind = "interrupted"
+        } else {
+            io.eprintln(note_style("interrupted", s.color))
+        }
+    } catch (e : Exception) {
+        if s.json {
+            s.reply.kind = "exception"
+            s.reply.message = e.what()
+            s.reply.stack = entry_stack(e)
+        } else {
+            io.eprintln(error_style("exception: " + e.what(), s.color))
+        }
+    }
+    quiet_sigint()
+}
+
+/# Back at the prompt: SIGINT is ignored again, until the next entry. #/
+fn quiet_sigint() {
+    os.signal.reset(enum os.signal.Signal.SIGINT)
+    os.signal.ignore(enum os.signal.Signal.SIGINT)
+}
+
+/# The names a declaration entry declares at its top level: `fn twice`, `struct Point`, `var x`. #/
+fn declared_names(text : string) -> array<string> {
+    var out : array<string> = []
+    var depth : int32 = 0
+    for var raw in text.split("\n") {
+        var line : string = raw.trim()
+        if depth == 0 {
+            var words : array<string> = line.replace("(", " ").replace("<", " ").replace(":", " ").replace("=", " ").replace("{{", " ").split(" ")
+            var i : int32 = 0
+            while i < words.len() and (words[i] == "export" or words[i] == "private" or words[i] == "actor" or words[i] == "exclusive" or words[i] == "partial" or words[i] == "abstract" or words[i].len() == 0) {
+                i = i + 1
+            }
+            if i + 1 < words.len() and DECLARATION_STARTS.split(" ").contains(words[i]) {
+                var j : int32 = i + 1
+                while j < words.len() and words[j].len() == 0 {
+                    j = j + 1
+                }
+                if j < words.len() {
+                    out.append(words[j])
+                }
+            }
+        }
+        depth = depth + open_brackets(raw)
+    }
+    return out
+}

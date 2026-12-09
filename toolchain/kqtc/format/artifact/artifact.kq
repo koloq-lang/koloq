@@ -1,0 +1,326 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Unified in-memory view of any compiled Koloq artifact (`.kqo` / `.kqx` / `.kqs` /
+`.kqd`).
+
+`load_from_bytes` peeks the 4-byte magic tag, parses the matching header, and pulls
+out every section as raw bytes:
+  - `.kqo` : walks the typed block table (`kqtc.format.sections.read_object_blocks`)
+  - `.kqx` / `.kqs` / `.kqd` : slices each section by the offset+size fields in its
+    flat header
+
+The 4 on-disk headers are structurally different, so there is no single shared header
+type. `kind` says which format this is; the typed header accessors
+(`object_header()` / `executable_header()` / …) re-parse it from `raw` on demand.
+
+`constant_pool` is decoded only for `.kqo` (the count-prefixed pool form). The other
+3 formats store the pool in the offset-addressed raw form, which needs the RTTI type
+table to interpret — out of scope here; `pool_raw` holds those bytes verbatim.
+
+@since 1.0
+#/
+module kqtc.format.artifact
+
+import io.file
+import kqtc.names
+import encoding.binary
+import kqtc.format.binary_ext
+import kqtc.format.compat
+import kqtc.format.headers
+import kqtc.format.sections
+import kqtc.format.errors
+
+/#
+ One compiled artifact, fully loaded into memory.
+
+ Every `array<uint8, 0>` section field is empty when that section is absent.
+#/
+export class CompiledArtifact {
+    val kind : enum kqtc.format.headers.FileFormatKind
+    val raw : array<uint8>
+
+    var metadata : array<uint8>
+    var data : array<uint8>
+    var bss_size : uint32
+    var pool_raw : array<uint8>
+    var text : array<uint8>
+    var relocation : array<uint8>
+    var debug : array<uint8>
+    var rtti : array<uint8>
+    /# The compatibility section: an object's block COMPAT, or the section an executable's or a dynamic library's header names (`doc/format/compat.md`); empty when absent. #/
+    var compat : array<uint8>
+
+    /# Decoded constant pool — populated for `.kqo` only (see module doc). #/
+    var constant_pool : kqtc.format.sections.ConstantPool
+
+    fn init(kind : enum kqtc.format.headers.FileFormatKind, raw : array<uint8>) var {
+        self.kind = kind
+        self.raw = raw
+        self.metadata = []
+        self.data = []
+        self.bss_size = 0
+        self.pool_raw = []
+        self.text = []
+        self.relocation = []
+        self.debug = []
+        self.rtti = []
+        self.compat = []
+        self.constant_pool = kqtc.format.sections.ConstantPool()
+    }
+
+    /# The `.kqo` header. @throws CorruptedHeaderException if `kind != OBJECT`. #/
+    fn object_header() -> kqtc.format.headers.ObjectFileHeader {
+        if self.kind != kqtc.format.headers.FileFormatKind.OBJECT {
+            throw kqtc.format.errors.CorruptedHeaderException("not an object file")
+        }
+        return kqtc.format.headers.ObjectFileHeader.deserialize(kqtc.format.artifact._raw_reader(self.raw))
+    }
+
+    /# The `.kqx` header. @throws CorruptedHeaderException if `kind != EXECUTABLE`. #/
+    fn executable_header() -> kqtc.format.headers.ExecutableHeader {
+        if self.kind != kqtc.format.headers.FileFormatKind.EXECUTABLE {
+            throw kqtc.format.errors.CorruptedHeaderException("not an executable")
+        }
+        return kqtc.format.headers.ExecutableHeader.deserialize(kqtc.format.artifact._raw_reader(self.raw))
+    }
+
+    /# The `.kqs` header. @throws CorruptedHeaderException if `kind != STATIC_LIB`. #/
+    fn library_header() -> kqtc.format.headers.LibraryHeader {
+        if self.kind != kqtc.format.headers.FileFormatKind.STATIC_LIB {
+            throw kqtc.format.errors.CorruptedHeaderException("not a static library")
+        }
+        return kqtc.format.headers.LibraryHeader.deserialize(kqtc.format.artifact._raw_reader(self.raw))
+    }
+
+    /# The `.kqd` header. @throws CorruptedHeaderException if `kind != DYNAMIC_LIB`. #/
+    fn dynamic_header() -> kqtc.format.headers.DynamicLibraryHeader {
+        if self.kind != kqtc.format.headers.FileFormatKind.DYNAMIC_LIB {
+            throw kqtc.format.errors.CorruptedHeaderException("not a dynamic library")
+        }
+        return kqtc.format.headers.DynamicLibraryHeader.deserialize(kqtc.format.artifact._raw_reader(self.raw))
+    }
+
+    /#
+     Identify the format by its magic tag, parse the header, extract every section.
+     @throws InvalidMagicException  If the tag matches none of the 4 known formats.
+    #/
+    static fn load_from_bytes(bytes : array<uint8>) -> CompiledArtifact {
+        var tag : string = kqtc.format.artifact._peek_magic(bytes)
+
+        if kqtc.names.format_of_magic(tag) == "object" {
+            return kqtc.format.artifact._load_object(bytes)
+        } else if kqtc.names.format_of_magic(tag) == "program" {
+            return kqtc.format.artifact._load_executable(bytes)
+        } else if kqtc.names.format_of_magic(tag) == "library" {
+            return kqtc.format.artifact._load_library(bytes)
+        } else if kqtc.names.format_of_magic(tag) == "dynamic" {
+            return kqtc.format.artifact._load_dynamic(bytes)
+        }
+        throw kqtc.format.errors.InvalidMagicException("KQOF|KQEX|KQLB|KQDL", tag)
+    }
+
+    static fn load_from_file(path : string) -> CompiledArtifact {
+        return CompiledArtifact.load_from_bytes(io.file.read_bytes(path))
+    }
+}
+
+/#
+ The compatibility section of the library at `path` (`doc/format/compat.md`): a static library's
+ block `COMPAT`, or the section a dynamic library's header names. Empty when the file has none,
+ is no library, or cannot be read.
+#/
+export fn library_compat(path : string) -> kqtc.format.compat.Section {
+    if not path.ends_with(kqtc.names.library_ext()) and not path.ends_with(kqtc.names.dynamic_ext()) {
+        return kqtc.format.compat.Section()
+    }
+    try {
+        var art : CompiledArtifact = CompiledArtifact.load_from_file(path)
+        if art.compat.len() > 0 {
+            return kqtc.format.compat.Section.decode(art.compat)
+        }
+    } catch (e : Exception) {
+        // not a library this reader knows: no section
+    }
+    return kqtc.format.compat.Section()
+}
+
+/#
+ The metadata section of the artifact `bytes`, its block header included (empty
+ when the artifact has none, as an `.kqx`), without loading the other sections: the
+ blocks of an `.kqo` are skipped over, the flat headers give the place of the
+ section in an `.kqs` / `.kqd`. Importing a library needs nothing else, and a
+ whole `.kqo` loaded through `CompiledArtifact` takes about ten times its size in
+ memory.
+
+ @throws FormatError  On a malformed artifact.
+#/
+export fn metadata_section(bytes : array<uint8>) -> array<uint8> {
+    // The headers are read from a short prefix: a reader holds its own copy of the
+    // bytes it reads, and an artifact can weigh megabytes.
+    var length : int64 = cast<int64>(bytes.len())
+    var head_len : int64 = length
+    if head_len > 4096 {
+        head_len = 4096
+    }
+    var head : array<uint8> = bytes[0 : head_len]
+    var tag : string = kqtc.format.artifact._peek_magic(head)
+    if kqtc.names.format_of_magic(tag) == "object" {
+        var r : encoding.binary.BinaryReader = kqtc.format.artifact._raw_reader(head)
+        var h : kqtc.format.headers.ObjectFileHeader = kqtc.format.headers.ObjectFileHeader.deserialize(r)
+        var offset : int64 = cast<int64>(r.position())
+        var i : int32 = 0
+        while i < cast<int32>(h.nb_sections) {
+            if offset + 8 > length {
+                throw kqtc.format.errors.UnexpectedEndOfFileException(cast<uint64>(offset), 8)
+            }
+            var o : int32 = cast<int32>(offset)
+            var block_type : uint32 = cast<uint32>(bytes[o]) | (cast<uint32>(bytes[o + 1]) << 8)
+            var header_size : int64 = 8
+            if bytes[o + 3] == 0xFF {
+                header_size = 12
+            }
+            var end : int64 = offset + header_size + cast<int64>(kqtc.format.binary_ext.get_u32_le(bytes, cast<uint32>(offset + 4)))
+            if end > length {
+                throw kqtc.format.errors.UnexpectedEndOfFileException(cast<uint64>(offset), cast<uint64>(end - offset))
+            }
+            if block_type == cast<uint32>(kqtc.format.sections.SectionType.METADATA) {
+                return bytes[offset : end]
+            }
+            offset = end
+            i = i + 1
+        }
+        return []
+    } else if kqtc.names.format_of_magic(tag) == "library" {
+        var lh : kqtc.format.headers.LibraryHeader = kqtc.format.headers.LibraryHeader.deserialize(kqtc.format.artifact._raw_reader(head))
+        return kqtc.format.artifact._slice(bytes, lh.metadata_offset, lh.metadata_size)
+    } else if kqtc.names.format_of_magic(tag) == "dynamic" {
+        var dh : kqtc.format.headers.DynamicLibraryHeader = kqtc.format.headers.DynamicLibraryHeader.deserialize(kqtc.format.artifact._raw_reader(head))
+        return kqtc.format.artifact._slice(bytes, dh.metadata_offset, dh.metadata_size)
+    } else if kqtc.names.format_of_magic(tag) == "program" {
+        var eh : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader.deserialize(kqtc.format.artifact._raw_reader(head))
+        if eh.metadata_size == 0 {
+            return []
+        }
+        return kqtc.format.artifact._slice(bytes, eh.metadata_offset, eh.metadata_size)
+    }
+    throw kqtc.format.errors.InvalidMagicException("KQOF|KQEX|KQLB|KQDL", tag)
+}
+
+fn _raw_reader(bytes : array<uint8>) -> encoding.binary.BinaryReader {
+    return encoding.binary.BinaryReader.create(bytes, encoding.binary.Endian.LITTLE)
+}
+
+// The first four bytes as text, each byte outside printable ASCII as `?`: a file that is no
+// artifact can start with bytes that are not UTF-8, and its tag is only compared and shown.
+// Shorter than a tag: `""`, which names no format.
+fn _peek_magic(bytes : array<uint8>) -> string {
+    if bytes.len() < 4 {
+        return ""
+    }
+    var r : encoding.binary.BinaryReader = _raw_reader(bytes)
+    var raw : array<uint8> = r.get_bytes(4)
+    var i : int32 = 0
+    while i < raw.len() {
+        if raw[i] < 0x20 or raw[i] > 0x7E {
+            raw[i] = 0x3F
+        }
+        i = i + 1
+    }
+    return raw.from_utf8()
+}
+
+/# Slice `[offset, offset + size)` out of `bytes` (empty when `size == 0`). #/
+fn _slice(bytes : array<uint8>, offset : uint32, size : uint32) -> array<uint8> {
+    return bytes[cast<int64>(offset) : cast<int64>(offset) + cast<int64>(size)]
+}
+
+// ---------------------------------------------------------------------------
+// .kqo — walk the typed block table
+// ---------------------------------------------------------------------------
+
+fn _load_object(bytes : array<uint8>) -> CompiledArtifact {
+    var art : CompiledArtifact = CompiledArtifact(kqtc.format.headers.FileFormatKind.OBJECT, bytes)
+    var r : encoding.binary.BinaryReader = _raw_reader(bytes)
+    var h : kqtc.format.headers.ObjectFileHeader = kqtc.format.headers.ObjectFileHeader.deserialize(r)
+    var blocks : array<kqtc.format.sections.SectionBlock> = kqtc.format.sections.read_object_blocks(r, h.nb_sections)
+
+    var i : int32 = 0
+    while i < blocks.len() {
+        var b : kqtc.format.sections.SectionBlock = blocks[i]
+        var bt : uint16 = b.header.block_type
+        if bt == cast<uint16>(kqtc.format.sections.SectionType.METADATA) {
+            art.metadata = b.data
+        } else if bt == cast<uint16>(kqtc.format.sections.SectionType.DATA) {
+            art.data = b.data
+        } else if bt == cast<uint16>(kqtc.format.sections.SectionType.BSS) {
+            if b.data.len() >= 4 {
+                art.bss_size = cast<uint32>(_raw_reader(b.data).get_i32())
+            }
+        } else if bt == cast<uint16>(kqtc.format.sections.SectionType.CONSTANT_POOL) {
+            art.pool_raw = b.data
+        } else if bt == cast<uint16>(kqtc.format.sections.SectionType.TEXT) {
+            art.text = b.data
+        } else if bt == cast<uint16>(kqtc.format.sections.SectionType.RELOCATION) {
+            art.relocation = b.data
+        } else if bt == cast<uint16>(kqtc.format.sections.SectionType.DEBUG) {
+            art.debug = b.data
+        } else if bt == cast<uint16>(kqtc.format.sections.SectionType.COMPAT) {
+            art.compat = b.data
+        }
+        i = i + 1
+    }
+
+    if art.pool_raw.len() > 0 {
+        art.constant_pool = kqtc.format.sections.ConstantPool.deserialize(_raw_reader(art.pool_raw))
+    }
+    return art
+}
+
+// ---------------------------------------------------------------------------
+// .kqx / .kqs / .kqd — slice sections by the flat header's offset+size fields
+// ---------------------------------------------------------------------------
+
+fn _load_executable(bytes : array<uint8>) -> CompiledArtifact {
+    var art : CompiledArtifact = CompiledArtifact(kqtc.format.headers.FileFormatKind.EXECUTABLE, bytes)
+    var h : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader.deserialize(_raw_reader(bytes))
+    art.data = _slice(bytes, h.data_offset, h.data_size)
+    art.bss_size = h.bss_size
+    art.pool_raw = _slice(bytes, h.pool_offset, h.pool_size)
+    art.text = _slice(bytes, h.text_offset, h.text_size)
+    art.rtti = _slice(bytes, h.rtti_offset, h.rtti_size)
+    art.debug = _slice(bytes, h.debug_offset, h.debug_size)
+    if h.metadata_size > 0 {
+        art.metadata = _slice(bytes, h.metadata_offset, h.metadata_size)
+    }
+    return art
+}
+
+fn _load_library(bytes : array<uint8>) -> CompiledArtifact {
+    var art : CompiledArtifact = CompiledArtifact(kqtc.format.headers.FileFormatKind.STATIC_LIB, bytes)
+    var h : kqtc.format.headers.LibraryHeader = kqtc.format.headers.LibraryHeader.deserialize(_raw_reader(bytes))
+    art.metadata = _slice(bytes, h.metadata_offset, h.metadata_size)
+    art.data = _slice(bytes, h.data_offset, h.data_size)
+    art.bss_size = h.bss_size
+    art.pool_raw = _slice(bytes, h.pool_offset, h.pool_size)
+    art.text = _slice(bytes, h.text_offset, h.text_size)
+    art.relocation = _slice(bytes, h.reloc_table_offset, h.reloc_table_size)
+    art.rtti = _slice(bytes, h.rtti_offset, h.rtti_size)
+    art.debug = _slice(bytes, h.debug_offset, h.debug_size)
+    return art
+}
+
+fn _load_dynamic(bytes : array<uint8>) -> CompiledArtifact {
+    var art : CompiledArtifact = CompiledArtifact(kqtc.format.headers.FileFormatKind.DYNAMIC_LIB, bytes)
+    var h : kqtc.format.headers.DynamicLibraryHeader = kqtc.format.headers.DynamicLibraryHeader.deserialize(_raw_reader(bytes))
+    art.metadata = _slice(bytes, h.metadata_offset, h.metadata_size)
+    art.data = _slice(bytes, h.data_offset, h.data_size)
+    art.bss_size = h.bss_size
+    art.pool_raw = _slice(bytes, h.pool_offset, h.pool_size)
+    art.text = _slice(bytes, h.text_offset, h.text_size)
+    art.relocation = _slice(bytes, h.dynreloc_table_offset, h.dynreloc_table_size)
+    art.rtti = _slice(bytes, h.rtti_offset, h.rtti_size)
+    art.debug = _slice(bytes, h.debug_offset, h.debug_size)
+    art.compat = _slice(bytes, h.compat_offset, h.compat_size)
+    return art
+}

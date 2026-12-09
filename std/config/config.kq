@@ -1,0 +1,459 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Application configuration: aggregates TOML files and environment variables into a
+single tree, with dotted-path typed access (`"server.host"`) and priority-based
+merging of multiple sources. Explicit import (`import config`).
+
+Pure Koloq, no natives: pure orchestration over
+`encoding.toml` (TOML parsing), `os` (raw environment
+enumeration), `io.file` (file reading), and `convert` (typed
+parsing of textual values). Reuses `encoding.toml.TomlValue` (kind `TABLE`) directly
+as its internal tree - no separate `ConfigValue` type, consistent with
+`encoding.ini`'s own reuse of the same tree.
+
+Design notes:
+- **`from_env` uses `os.env_keys()`/`os.get_env()` directly, not `env`.** `env`
+  deliberately does not duplicate `os`'s raw enumeration (`env_keys`) - it only
+  adds typed single-variable access (`get_int`/`require_int`/...), which is not
+  what bulk prefix-filtered enumeration needs. `env` is not imported at all:
+  nothing else in this module needs it either (`get_int`/`get_bool`/`get_float`
+  apply `convert` directly to the underlying `TomlValue` string, exactly like
+  `env.get_int` does internally, without going through `env` itself).
+- **`from_ini`**: `Config.from_ini(path)` mirrors `from_toml`, delegating to
+  `encoding.ini.parse` instead of `encoding.toml.parse`.
+- **Files are read with `io.file.read_file`**: a missing file or a malformed
+  one raises `ConfigException`, with the original exception as its cause.
+- **`keys()`'s "terminal leaves"** are defined as any non-`TABLE` node (so an
+  ARRAY value counts as one leaf key, not decomposed further - dotted paths have
+  no syntax for an array index).
+- **`get_string` requires the underlying value to already be a `STRING`** (no
+  stringification of a TOML int/bool/float) - `get_int`/`get_bool`/`get_float`,
+  by contrast, accept either the already-typed TOML value OR a string (parsed
+  via `convert`), so a value reads the same whether it comes from a TOML file
+  or from the environment.
+- **`merge`'s conflict rule**: a key present as a `TABLE` on both sides is
+  merged recursively; any other combination (including a table on one side
+  only, or two scalars/arrays) is fully overwritten by the higher-priority
+  (`other`) side: on incompatible types, the higher-priority layer wins.
+
+The typed accessors throw `ConfigException` when a key is absent or does not
+convert to the requested type; their `_or` forms return the default instead
+and never throw.
+
+@since 1.0
+#/
+module config
+
+import root
+import encoding.toml
+import encoding.ini
+import os
+import io
+import io.file
+import convert
+import stdext
+
+/#
+Configuration error: a required key is absent, a value is not convertible to the
+requested type, or an underlying source failed (file not found, malformed TOML/INI).
+The underlying failure is chained as `cause` when there is one.
+@since 1.0
+#/
+export class ConfigException extends root.Exception {
+    /# Builds the configuration exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers (declared before Config: none of them construct Config, so none
+// creates the free-function/self-class "Cycle between symbols" dependency
+// documented in bigint.kq).
+// ---------------------------------------------------------------------------
+
+// Recursively collects the dotted paths of every non-TABLE ("terminal") node
+// reachable from `node`, in `node.keys()`'s own (insertion) order. Self-recursive
+// via other TomlValue instances: never a forward reference.
+fn _collect_leaf_keys(node : encoding.toml.TomlValue, prefix : string, var out : array<string>) {
+    if not node.is_table() {
+        out.append(prefix)
+        return
+    }
+    var ks : array<string> = node.keys()
+    var i : int32 = 0
+    var n : int32 = ks.len()
+    while i < n {
+        var k : string = ks[i]
+        var child : encoding.toml.TomlValue = node[k]
+        var child_path : string = k
+        if prefix.len() > 0 {
+            child_path = prefix + "." + k
+        }
+        _collect_leaf_keys(child, child_path, out)
+        i = i + 1
+    }
+}
+
+// Merges `overlay` INTO `base` (mutates `base` in place; `TomlValue` is a class, a
+// reference type, so no re-assignment back into the parent is needed). A key that
+// is a TABLE on both sides is merged recursively; any other combination is fully
+// overwritten by `overlay`'s value.
+fn _merge_into(var base : encoding.toml.TomlValue, overlay : encoding.toml.TomlValue) {
+    var ks : array<string> = overlay.keys()
+    var i : int32 = 0
+    var n : int32 = ks.len()
+    while i < n {
+        var k : string = ks[i]
+        var ov : encoding.toml.TomlValue = overlay[k]
+        var merged : bool = false
+        if base.has(k) {
+            var bv : encoding.toml.TomlValue = base[k]
+            if bv.is_table() and ov.is_table() {
+                _merge_into(bv, ov)
+                merged = true
+            }
+        }
+        if not merged {
+            base.set(k, ov)
+        }
+        i = i + 1
+    }
+}
+
+// Descends into `root` creating intermediate TABLE nodes for every segment of
+// `path` but the last, then sets the last segment to `value`. Used by `from_env`
+// to place a dotted path (`"server.host"`) into a fresh tree.
+fn _set_path(var root : encoding.toml.TomlValue, path : string, value : encoding.toml.TomlValue) {
+    var parts : array<string> = path.split(".")
+    var node : encoding.toml.TomlValue = root
+    var n : int32 = parts.len()
+    var i : int32 = 0
+    while i < n - 1 {
+        var k : string = parts[i]
+        if node.has(k) and node[k].is_table() {
+            node = node[k]
+        } else {
+            var sub : encoding.toml.TomlValue = encoding.toml.toml_table()
+            node.set(k, sub)
+            node = sub
+        }
+        i = i + 1
+    }
+    node.set(parts[n - 1], value)
+}
+
+// Lower-cases an environment variable's suffix (name with the prefix already
+// stripped) and turns each `_` into a `.` path separator.
+fn _env_key_to_path(key : string) -> string {
+    var lowered : string = key.lower()
+    var parts : array<string> = lowered.split("_")
+    return parts.join(".")
+}
+
+// ---------------------------------------------------------------------------
+// Config.
+// ---------------------------------------------------------------------------
+
+/#
+Application configuration: aggregates one or more sources into an internal tree
+(`encoding.toml.TomlValue`, kind `TABLE`), with dotted-path typed access. Built via
+the `from_*` factories, enriched by `merge`.
+@since 1.0
+#/
+export class Config {
+    var _root : encoding.toml.TomlValue
+
+    /# Builds an empty configuration (an empty root table). #/
+    fn init() var {
+        self._root = encoding.toml.toml_table()
+    }
+
+    // Walks `self._root` following `path`'s dot-separated segments, throwing
+    // ConfigException as soon as a segment is missing or an intermediate node is
+    // not a TABLE. An empty path resolves to the root itself. Declared right after
+    // `init` (rather than near its callers `has`/`get_tree`/`get_*`) so every
+    // instance method that calls it satisfies the declaration-order requirement
+    // documented in bigint.kq/xml.kq for the stdext generic "reparse" mechanism.
+    fn _navigate(path : string) -> encoding.toml.TomlValue {
+        var node : encoding.toml.TomlValue = self._root
+        if path.len() == 0 {
+            return node
+        }
+        var parts : array<string> = path.split(".")
+        var i : int32 = 0
+        var n : int32 = parts.len()
+        while i < n {
+            if not node.is_table() {
+                throw ConfigException()
+            }
+            if not node.has(parts[i]) {
+                throw ConfigException()
+            }
+            node = node[parts[i]]
+            i = i + 1
+        }
+        return node
+    }
+
+    // — Construction by source (static factories) —
+
+    /#
+    Loads a configuration from a **TOML** file (delegates to `encoding.toml.parse`).
+    @param path  Path of the `.toml` file.
+    @returns     The loaded configuration.
+    @throws ConfigException  If the file is not found or the TOML is malformed.
+    #/
+    static fn from_toml(path : string) -> Config {
+        var text : string
+        try {
+            text = io.file.read_file(path)
+        } catch (e : io.IOException) {
+            throw ConfigException() from e
+        }
+        var root : encoding.toml.TomlValue
+        try {
+            root = encoding.toml.parse(text)
+        } catch (e : encoding.toml.TomlException) {
+            throw ConfigException() from e
+        }
+        var cfg : Config = Config()
+        cfg._root = root
+        return cfg
+    }
+
+    /#
+    Loads a configuration from an **INI** file (delegates to `encoding.ini.parse`;
+    reintroduced now that `encoding.ini` exists - see the module header).
+    @param path  Path of the `.ini` file.
+    @returns     The loaded configuration.
+    @throws ConfigException  If the file is not found or the INI is malformed.
+    #/
+    static fn from_ini(path : string) -> Config {
+        var text : string
+        try {
+            text = io.file.read_file(path)
+        } catch (e : io.IOException) {
+            throw ConfigException() from e
+        }
+        var root : encoding.toml.TomlValue
+        try {
+            root = encoding.ini.parse(text)
+        } catch (e : encoding.ini.IniException) {
+            throw ConfigException() from e
+        }
+        var cfg : Config = Config()
+        cfg._root = root
+        return cfg
+    }
+
+    /#
+    Builds a configuration from **environment variables** whose name starts with
+    `prefix` (read via `os`). The prefix is stripped, the rest lower-cased, and `_`
+    is interpreted as a path separator (`APP_SERVER_HOST` -> `"server.host"` with
+    `prefix = "APP_"`).
+    @param prefix  Filtering prefix (e.g. `"APP_"`). Empty = every variable.
+    @returns       The configuration built from the environment.
+    #/
+    static fn from_env(prefix : string) -> Config {
+        var cfg : Config = Config()
+        var names : array<string> = os.env_keys()
+        var plen : int32 = prefix.len()
+        var i : int32 = 0
+        var n : int32 = names.len()
+        while i < n {
+            var name : string = names[i]
+            var matches : bool = plen == 0
+            if not matches and name.len() >= plen and name[0:plen] == prefix {
+                matches = true
+            }
+            if matches {
+                var rest : string = name[plen:name.len()]
+                var path : string = _env_key_to_path(rest)
+                if path.len() > 0 {
+                    var value : string = os.get_env(name)
+                    _set_path(cfg._root, path, encoding.toml.toml_string(value))
+                }
+            }
+            i = i + 1
+        }
+        return cfg
+    }
+
+    // — Merging —
+
+    /#
+    A new configuration: this one with `other` layered on top. A key present on both
+    sides has `other` win (overrides the existing value); tables are merged
+    recursively. Neither this configuration nor `other` changes, and the result shares
+    no table with them.
+    @param other  The configuration to layer on top (high priority).
+    @returns      The merged configuration.
+    #/
+    fn merge(other : Config) -> Config {
+        var out : Config = Config()
+        out._root = clone self._root
+        _merge_into(out._root, clone other._root)
+        return out
+    }
+
+    // — Presence and inventory —
+
+    /#
+    Tests the presence of a key by dotted path. Use **before** a `get_*` to avoid
+    the exception.
+    @param path  The dotted path (e.g. `"server.port"`).
+    @returns     `true` if the key exists (of any kind).
+    #/
+    fn has(path : string) -> bool {
+        try {
+            _ = self._navigate(path)
+            return true
+        } catch (e : ConfigException) {
+            return false
+        }
+    }
+
+    /#
+    Lists the **terminal** (non-table) dotted paths of the configuration, in
+    aggregation order.
+    @returns  The available paths (e.g. `["server.host", "server.port", "debug"]`).
+    #/
+    fn keys() -> array<string> {
+        var out : array<string> = []
+        _collect_leaf_keys(self._root, "", out)
+        return out
+    }
+
+    // — Typed access (throw if absent or not convertible) —
+
+    /#
+    Reads a **string** value by dotted path.
+    @param path  The dotted path.
+    @returns     The string.
+    @throws ConfigException  If the key is absent or not a string.
+    #/
+    fn get_string(path : string) -> string {
+        var node : encoding.toml.TomlValue = self._navigate(path)
+        if not node.is_string() {
+            throw ConfigException()
+        }
+        return node.as_string()
+    }
+
+    /#
+    Reads an **integer** value by dotted path. A textual value (INI/ENV) is
+    converted via `convert` (`parse_int64`).
+    @param path  The dotted path.
+    @returns     The integer.
+    @throws ConfigException  If the key is absent or not convertible to an integer.
+    #/
+    fn get_int(path : string) -> int64 {
+        var node : encoding.toml.TomlValue = self._navigate(path)
+        if node.is_int() {
+            return node.as_int()
+        }
+        if node.is_string() {
+            try {
+                return node.as_string().parse_int64()
+            } catch (e : convert.ConvertException) {
+                throw ConfigException() from e
+            }
+        }
+        throw ConfigException()
+    }
+
+    /#
+    Reads a **boolean** value by dotted path (`"true"`/`"false"`, case-insensitive
+    for textual sources).
+    @param path  The dotted path.
+    @returns     The boolean.
+    @throws ConfigException  If the key is absent or not convertible to a boolean.
+    #/
+    fn get_bool(path : string) -> bool {
+        var node : encoding.toml.TomlValue = self._navigate(path)
+        if node.is_bool() {
+            return node.as_bool()
+        }
+        if node.is_string() {
+            try {
+                return node.as_string().parse_bool()
+            } catch (e : convert.ConvertException) {
+                throw ConfigException() from e
+            }
+        }
+        throw ConfigException()
+    }
+
+    /#
+    Reads a **float** value by dotted path.
+    @param path  The dotted path.
+    @returns     The float.
+    @throws ConfigException  If the key is absent or not convertible to a float.
+    #/
+    fn get_float(path : string) -> float64 {
+        var node : encoding.toml.TomlValue = self._navigate(path)
+        if node.is_number() {
+            return node.as_float()
+        }
+        if node.is_string() {
+            try {
+                return node.as_string().parse_float64()
+            } catch (e : convert.ConvertException) {
+                throw ConfigException() from e
+            }
+        }
+        throw ConfigException()
+    }
+
+    // — Typed access with a default (never throw) —
+
+    /# Like `get_string`, but returns `default` if the key is absent/invalid. @param path The dotted path. @param default Fallback value. @returns The string, or `default`. #/
+    fn get_string_or(path : string, default : string) -> string {
+        try {
+            return self.get_string(path)
+        } catch (e : ConfigException) {
+            return default
+        }
+    }
+
+    /# Like `get_int`, but returns `default` if the key is absent/invalid. @param path The dotted path. @param default Fallback value. @returns The integer, or `default`. #/
+    fn get_int_or(path : string, default : int64) -> int64 {
+        try {
+            return self.get_int(path)
+        } catch (e : ConfigException) {
+            return default
+        }
+    }
+
+    /# Like `get_bool`, but returns `default` if the key is absent/invalid. @param path The dotted path. @param default Fallback value. @returns The boolean, or `default`. #/
+    fn get_bool_or(path : string, default : bool) -> bool {
+        try {
+            return self.get_bool(path)
+        } catch (e : ConfigException) {
+            return default
+        }
+    }
+
+    /# Like `get_float`, but returns `default` if the key is absent/invalid. @param path The dotted path. @param default Fallback value. @returns The float, or `default`. #/
+    fn get_float_or(path : string, default : float64) -> float64 {
+        try {
+            return self.get_float(path)
+        } catch (e : ConfigException) {
+            return default
+        }
+    }
+
+    // — Sub-tree access (non-scalar values) —
+
+    /#
+    Raw sub-tree at a path (for **non-scalar** values: arrays, sub-tables).
+    @param path  The dotted path (empty = root).
+    @returns     The `encoding.toml.TomlValue` node at that path.
+    @throws ConfigException  If the path is absent.
+    #/
+    fn get_tree(path : string) -> encoding.toml.TomlValue {
+        return self._navigate(path)
+    }
+}

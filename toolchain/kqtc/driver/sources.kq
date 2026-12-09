@@ -1,0 +1,455 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The source tree of a build,
+the units made of its files
+(a module's directories, a program's files) and the order the sub-modules of a
+module are compiled in.
+
+A hidden directory and a directory with its own `koloq.toml` (another package)
+are not part of a tree; the rest is visited in name order, a directory before
+the directories under it. A unit is its files one after the other, each after a
+`#koloq_file` directive naming it and followed by `#koloq_end()`: the analysis
+and the generator read the files of a unit from them.
+
+@since 1.0
+#/
+module kqtc.driver
+
+import fs
+import kqtc.names
+import path
+import root
+import io.file
+import kqtc.diag.diagnostic
+import kqtc.frontend.lexer
+import kqtc.frontend.parser
+import kqtc.frontend.ast
+import kqtc.frontend.token
+import kqtc.linker.ordering
+
+/# A build that cannot go on: its message says why. #/
+export class BuildException extends Exception {
+    fn init(msg : string) {
+        super.init()
+        self.message = msg
+    }
+}
+
+/# The text of the source file `path`; a `BuildException` that says where when it is not UTF-8 (spec 1.1). #/
+export fn source_text(path : string) -> string {
+    var bytes : array<uint8> = io.file.read_bytes(path)
+    // The native check first; the line of the first bad byte is looked for only when there
+    // is one (the loop below costs 0.9 % of kqc on kqtc).
+    if not bytes.is_valid_utf8() {
+        var line : int32 = kqtc.driver.invalid_utf8_line(bytes)
+        if line > 0 {
+            throw BuildException(path + ":{line}:1: error[KQC-E901]: the source is not UTF-8 text")
+        }
+    }
+    if bytes.len() >= 3 and bytes[0] == 0xEF and bytes[1] == 0xBB and bytes[2] == 0xBF {
+        // A byte order mark says nothing of the program: columns are counted without it.
+        return bytes[3:].from_utf8()
+    }
+    return bytes.from_utf8()
+}
+
+/# The line, from 1, of the first byte of `bytes` that is not UTF-8; 0 when they all are. #/
+export fn invalid_utf8_line(bytes : array<uint8>) -> int32 {
+    var line : int32 = 1
+    var i : int32 = 0
+    while i < bytes.len() {
+        var b : uint8 = bytes[i]
+        var more : int32 = -1
+        if b < 0x80 {
+            more = 0
+        } else if b >= 0xC2 and b <= 0xDF {
+            more = 1
+        } else if b >= 0xE0 and b <= 0xEF {
+            more = 2
+        } else if b >= 0xF0 and b <= 0xF4 {
+            more = 3
+        }
+        if more < 0 or i + more >= bytes.len() {
+            return line
+        }
+        var k : int32 = 1
+        while k <= more {
+            if bytes[i + k] < 0x80 or bytes[i + k] > 0xBF {
+                return line
+            }
+            k = k + 1
+        }
+        if b == 10 {
+            line = line + 1
+        }
+        i = i + more + 1
+    }
+    return 0
+}
+
+
+/# `a/b`, without doubling a separator `a` ends with. #/
+export fn join(a : string, b : string) -> string {
+    if a.len() == 0 {
+        return b
+    }
+    if a.ends_with("/") {
+        return a + b
+    }
+    return a + "/" + b
+}
+
+/# The last component of `p`, a path without a trailing separator: after its last `/`. #/
+export fn base_name(p : string) -> string {
+    var i : int32 = p.len() - 1
+    while i >= 0 and p.char_at(i) != '/' {
+        i = i - 1
+    }
+    return p.substring(i + 1, p.len())
+}
+
+/# The directory of `p`: what comes before its last `/`; "" when it has none. #/
+export fn dir_name(p : string) -> string {
+    var i : int32 = p.len() - 1
+    while i >= 0 and p.char_at(i) != '/' {
+        i = i - 1
+    }
+    if i < 0 {
+        return ""
+    }
+    if i == 0 {
+        return "/"
+    }
+    return p.substring(0, i)
+}
+
+/# Whether `parent/name` is left out of the tree above it: hidden, or another package. #/
+fn _excluded_dir(parent : string, name : string) -> bool {
+    return name.starts_with(".") or fs.is_file(kqtc.driver.join(kqtc.driver.join(parent, name), kqtc.names.manifest()))
+}
+
+/# The entries of the directory `dir`, by name. #/
+fn _entries(dir : string) -> array<string> {
+    return kqtc.linker.ordering.sorted_strings(fs.list_dir(dir))
+}
+
+/#
+The directories of the tree at `root`, top-down: `root` first,
+then each sub-directory in name order with the directories under it.
+A symbolic link to a directory is not followed.
+#/
+export fn source_tree(root : string) -> array<string> {
+    var out : array<string> = []
+    kqtc.driver._walk(root, out)
+    return out
+}
+
+fn _walk(dir : string, var out : array<string>) {
+    out.append(dir)
+    for var name in kqtc.driver._entries(dir) {
+        var sub : string = kqtc.driver.join(dir, name)
+        if fs.is_dir(sub) and not fs.is_symlink(sub) and not kqtc.driver._excluded_dir(dir, name) {
+            kqtc.driver._walk(sub, out)
+        }
+    }
+}
+
+/# The `.kq` files directly in `dir`, by name. #/
+export fn dir_nx_files(dir : string) -> array<string> {
+    var out : array<string> = []
+    for var name in kqtc.driver._entries(dir) {
+        if name.ends_with(kqtc.names.source_ext()) {
+            out.append(kqtc.driver.join(dir, name))
+        }
+    }
+    return out
+}
+
+/# Every `.kq` file of the tree at `root`, sorted by path (`nx_files`). #/
+export fn tree_nx_files(root : string) -> array<string> {
+    var found : array<string> = []
+    for var dir in kqtc.driver.source_tree(root) {
+        for var name in fs.list_dir(dir) {
+            var p : string = kqtc.driver.join(dir, name)
+            if name.ends_with(kqtc.names.source_ext()) and fs.is_file(p) {
+                found.append(p)
+            }
+        }
+    }
+    return kqtc.linker.ordering.sorted_strings(found)
+}
+
+/#
+The path `file` is recorded with in the DEBUG section:
+relative to the source root `root`, `/`-separated (`net/client.kq`); the
+file's name alone when it lies outside the root. Never an absolute path of
+the building machine: the artifact stays reproducible.
+#/
+export fn debug_path(file : string, root : string) -> string {
+    var name : string = kqtc.driver.base_name(file.replace("\\", "/"))
+    if root.len() == 0 {
+        return name
+    }
+    var f : string = kqtc.driver._absolute(file)
+    var r : string = kqtc.driver._absolute(root)
+    if r.ends_with("/") {
+        r = r.substring(0, r.len() - 1)
+    }
+    if f.starts_with(r + "/") {
+        return f.substring(r.len() + 1, f.len())
+    }
+    return name
+}
+
+/# `p` absolute, `.` and `..` resolved without the disk, `/`-separated. #/
+fn _absolute(p : string) -> string {
+    var whole : path.Path = path.Path.create(p)
+    if not whole.is_absolute() {
+        whole = path.Path.create(fs.cwd()).join(p)
+    }
+    return whole.normalize().to_string().replace("\\", "/")
+}
+
+/# The source of a unit made of `files`, read in that order; `root` is the source root their DEBUG paths are relative to. #/
+export fn unit_source(files : array<string>, root : string) -> string {
+    var parts : array<string> = []
+    for var file in files {
+        var name : string = kqtc.driver.base_name(file)
+        var recorded : string = kqtc.driver.debug_path(file, root)
+        if recorded == name {
+            parts.append("#koloq_file(file=\"" + name + "\")\n")
+        } else {
+            // Its name, which errors are reported with, and its DEBUG path.
+            parts.append("#koloq_file(file=\"" + name + "\", path=\"" + recorded + "\")\n")
+        }
+        parts.append(kqtc.driver.source_text(file))
+        parts.append("\n#koloq_end()\n")
+    }
+    return parts.join("")
+}
+
+// ----- the order of the sub-modules -----
+
+/# The modules of a module tree: their keys (`.` for the root, `sub.deep` under it) and directories, in the order they were found. #/
+class ModuleTree {
+    var keys : array<string>
+    var dirs : array<string>
+    var index : map<string, int32>
+    fn init() var {
+        self.keys = []
+        self.dirs = []
+        self.index = {}
+    }
+}
+
+/#
+The header of the directory `dir`: the module its files declare (the first that
+declares one; empty for none), then the modules they import, each once, in the
+order they are found.
+#/
+fn _dir_header(dir : string, excluded : array<string>) -> array<string> {
+    var own : array<string> = []
+    var name_of_dir : string = ""
+    for var file in kqtc.driver.dir_nx_files(dir) {
+        if not fs.is_file(file) or excluded.contains(file) {
+            continue
+        }
+        var header : array<string> = kqtc.driver._file_imports(file)
+        if name_of_dir == "" and header[0] != "" {
+            name_of_dir = header[0]
+        }
+        var i : int32 = 1
+        while i < header.len() {
+            if not own.contains(header[i]) {
+                own.append(header[i])
+            }
+            i = i + 1
+        }
+    }
+    var out : array<string> = [name_of_dir]
+    out.extend(own)
+    return out
+}
+
+/# The relative path of `dir` under `root`, `.` for `root` itself, `dir` itself when not under it. #/
+fn _relative(dir : string, root : string) -> string {
+    if dir == root {
+        return "."
+    }
+    var prefix : string = root
+    if not prefix.ends_with("/") {
+        prefix = prefix + "/"
+    }
+    if dir.starts_with(prefix) {
+        return dir.substring(prefix.len(), dir.len())
+    }
+    return dir
+}
+
+/# The module the file `path` declares (`module a.b`; empty for a program or a file that does not read), then the modules it imports (its `import` declarations). #/
+fn _file_imports(path : string) -> array<string> {
+    var out : array<string> = [""]
+    var source : string = kqtc.driver.source_text(path)
+    var bag : kqtc.diag.diagnostic.DiagnosticBag = kqtc.diag.diagnostic.DiagnosticBag(1000)
+    var lexer : kqtc.frontend.lexer.Lexer = kqtc.frontend.lexer.Lexer(path, source, bag, 0, 0)
+    var tokens : kqtc.frontend.token.Tokens = lexer.tokenize()
+    var parser : kqtc.frontend.parser.Parser = kqtc.frontend.parser.Parser(path, tokens, bag)
+    var root : int32 = kqtc.frontend.parser.parse_header(parser)
+    if root < 0 {
+        return out
+    }
+    out[0] = parser.module_full_name
+    for var n in parser.tree.children(root, kqtc.frontend.ast.Role.IMPORTS) {
+        out.append(parser.tree.name_of(n))
+    }
+    return out
+}
+
+/# The module an import names, relative to the module at `root_path` (`.` for itself), or the import unchanged for another module. #/
+fn _import_key(name : string, root_path : string) -> string {
+    var root_name : string = kqtc.driver.base_name(kqtc.driver._strip_separators(root_path))
+    if name == root_name {
+        return "."
+    }
+    if name.starts_with(root_name + ".") {
+        return name.substring(root_name.len() + 1, name.len())
+    }
+    return name
+}
+
+/# `p` without its trailing `/` (`/` itself kept). #/
+fn _strip_separators(p : string) -> string {
+    var out : string = p
+    while out.len() > 1 and out.ends_with("/") {
+        out = out.substring(0, out.len() - 1)
+    }
+    return out
+}
+
+/#
+The directories of the modules of the tree at `root_path`, in the order they are
+compiled: a module after the modules of the tree it imports, the others in the
+order the tree is visited (Kahn's algorithm).
+Throws when the modules import one another in a circle.
+#/
+export fn module_order(root_path : string) -> array<string> {
+    return kqtc.driver.module_order_jobs(root_path, 1)
+}
+
+/#
+`module_order`, the headers of the directories read side by side when the tree
+has enough of them (`dir_headers`; `jobs` as `BuildOptions.jobs`: 1 for one
+after the other).
+#/
+export fn module_order_jobs(root_path : string, jobs : int32) -> array<string> {
+    return kqtc.driver.module_order_excluding(root_path, jobs, [])
+}
+
+/#
+`module_order_jobs` without the files `excluded` (paths as `dir_nx_files` gives them, `-x`): a
+directory none of whose other files is a `.kq` file is no module.
+#/
+export fn module_order_excluding(root_path : string, jobs : int32, excluded : array<string>) -> array<string> {
+    var tree : ModuleTree = ModuleTree()
+    for var dir in kqtc.driver.source_tree(root_path) {
+        var has_nx : bool = false
+        for var name in fs.list_dir(dir) {
+            if name.ends_with(kqtc.names.source_ext()) and fs.is_file(kqtc.driver.join(dir, name)) and not excluded.contains(kqtc.driver.join(dir, name)) {
+                has_nx = true
+                break
+            }
+        }
+        if has_nx {
+            var key : string = kqtc.driver._relative(dir, root_path).replace("/", ".")
+            tree.index[key] = tree.keys.len()
+            tree.keys.append(key)
+            tree.dirs.append(dir)
+        }
+    }
+    var n : int32 = tree.keys.len()
+    // Each directory's imports, and the module it declares: a directory that declares one is
+    // known by that name only. Its folder's name is not its module's -- `src/log/` holding
+    // `foo.log` took `import log`, the standard library's, for itself: a cycle that was none
+    // (and `import foo.log` found no folder `foo/log`).
+    var imports : array<array<string>> = []
+    var declared : map<string, int32> = {}
+    var named : array<bool> = []
+    var headers : array<array<string>> = kqtc.driver.dir_headers_excluding(tree.dirs, jobs, excluded)
+    var m : int32 = 0
+    while m < n {
+        var name_of_dir : string = headers[m][0]
+        var own : array<string> = []
+        var i : int32 = 1
+        while i < headers[m].len() {
+            own.append(headers[m][i])
+            i = i + 1
+        }
+        if name_of_dir != "" and not declared.contains(name_of_dir) {
+            declared[name_of_dir] = m
+        }
+        named.append(name_of_dir != "")
+        imports.append(own)
+        m = m + 1
+    }
+    // The dependencies of each module, in the order they were found: an import names a module of
+    // the tree by its declared name, else, for a directory that declares none, by its folder.
+    var deps : array<array<string>> = []
+    m = 0
+    while m < n {
+        var own : array<string> = []
+        for var name in imports[m] {
+            var at : int32 = -1
+            if name in declared {
+                at = declared[name]
+            } else {
+                var key : string = kqtc.driver._import_key(name, root_path)
+                if key in tree.index and not named[tree.index[key]] {
+                    at = tree.index[key]
+                }
+            }
+            if at >= 0 and at != m and not own.contains(tree.keys[at]) {
+                own.append(tree.keys[at])
+            }
+        }
+        deps.append(own)
+        m = m + 1
+    }
+    var in_degree : array<int32> = []
+    m = 0
+    while m < n {
+        in_degree.append(deps[m].len())
+        m = m + 1
+    }
+    var queue : array<int32> = []
+    m = 0
+    while m < n {
+        if in_degree[m] == 0 {
+            queue.append(m)
+        }
+        m = m + 1
+    }
+    var result : array<string> = []
+    while queue.len() > 0 {
+        var current : int32 = queue[0]
+        queue.remove(0)
+        result.append(tree.dirs[current])
+        var key : string = tree.keys[current]
+        m = 0
+        while m < n {
+            var at : int32 = deps[m].index_of(key)
+            if at >= 0 {
+                deps[m].remove(at)
+                in_degree[m] = in_degree[m] - 1
+                if in_degree[m] == 0 {
+                    queue.append(m)
+                }
+            }
+            m = m + 1
+        }
+    }
+    if result.len() != n {
+        throw BuildException("Circular dependency detected in modules")
+    }
+    return result
+}

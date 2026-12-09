@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Koloq contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#########################################################################################
+# Koloq
+# ----------
+#
+# The toolchain version, as `<tool> --version` prints it. VERSION, at the root
+# of the repository, is the one source of truth; the constants the tools print are
+# derived from it, and only this script writes them.
+#
+#   build/version.sh show            what the tools print: 1.0.0-alpha.1+b7 (build 7)
+#   build/version.sh semver          the SemVer string alone: 1.0.0-alpha.1+b7
+#   build/version.sh abi             the ABI identity a binary carries: the version
+#                                         and the format revision, <version>+f<format>, for
+#                                         an alpha or a beta; from the first release
+#                                         candidate <major>+f<format>;<version>
+#   build/version.sh abi-of V F      the ABI identity of version V and format F
+#   build/version.sh check           every derived constant agrees with VERSION (the
+#                                         gate runs it); 1 and the files that differ if not
+#   build/version.sh sync            writes the derived constants from VERSION
+#   build/version.sh bump-format     the format revision + 1 (what the VM reads -- .kqx,
+#                                         .kqd, the RTTI, the layouts -- or what koloq takes
+#                                         built -- a .kqs, the standard library -- changed
+#                                         incompatibly: the binaries built before are refused;
+#                                         a .kqo is outside it, its header's version_minor or
+#                                         version_major says), then sync; no commit
+#   build/version.sh set-version V   VERSION's version becomes V (1.0.0-alpha.2, a
+#                                         milestone the user decides), then sync; no commit
+#                                         -- and, with each new version, the SPDX License
+#                                         List brought up to date (gen_spdx_ids.py)
+#   build/version.sh cut             a published build: status release, a commit of
+#                                         the version files alone, the tag b<build>
+#   build/version.sh reopen          after a cut: build + 1, status dev, a commit
+#
+# Between two published builds the tree is "dev": 1.0.0-alpha.1+b8.dev (build 8, dev)
+# is the tree on its way to build 8. No commit hash goes into the binaries: the
+# bootstrap and the self-hosting checks compare them byte for byte.
+#########################################################################################
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION_FILE="$REPO/VERSION"
+
+field() {
+    sed -n "s/^$1 = \\(.*\\)$/\\1/p" "$VERSION_FILE"
+}
+
+VERSION="$(field version)"
+BUILD="$(field build)"
+STATUS="$(field status)"
+FORMAT="$(field format)"
+[ -n "$VERSION" ] && [ -n "$BUILD" ] && [ -n "$STATUS" ] && [ -n "$FORMAT" ] \
+    || { echo "version.sh: $VERSION_FILE lacks version, build, status or format" >&2; exit 1; }
+case "$FORMAT" in ''|*[!0-9]*) echo "version.sh: format is a number, not '$FORMAT'" >&2; exit 1 ;; esac
+case "$STATUS" in dev|release) ;; *) echo "version.sh: status is dev or release, not '$STATUS'" >&2; exit 1 ;; esac
+case "$BUILD" in ''|*[!0-9]*) echo "version.sh: build is a number, not '$BUILD'" >&2; exit 1 ;; esac
+
+semver() {
+    if [ "$STATUS" = dev ]; then echo "$VERSION+b$BUILD.dev"; else echo "$VERSION+b$BUILD"; fi
+}
+# The ABI identity (doc/format/kqx.md, 1.3): it fits the 32 bytes of an executable's header.
+# An alpha or a beta carries its whole version, <version>+f<format>, and the VM accepts only
+# the same. From the first release candidate it is reduced, <major>+f<format>;<version>: the
+# VM accepts a binary whose part before `;` is its own and whose version is not newer than
+# its own (SemVer order, a pre-release before its version).
+abi_of() {
+    case "$1" in
+        *-alpha*|*-beta*) echo "$1+f$2" ;;
+        *) echo "${1%%.*}+f$2;$1" ;;
+    esac
+}
+abi() {
+    abi_of "$VERSION" "$FORMAT"
+}
+# Both forms, checked at every level of the gate (`check`).
+abi_forms_ok() {
+    local bad=0 got want v
+    while IFS='|' read -r v want; do
+        got="$(abi_of "$v" 4)"
+        if [ "$got" != "$want" ]; then
+            echo "version.sh: the ABI identity of $v is $got, not $want" >&2
+            bad=1
+        fi
+    done <<'FORMS'
+1.0.0-alpha.3|1.0.0-alpha.3+f4
+1.0.0-beta.5|1.0.0-beta.5+f4
+1.0.0-rc.1|1+f4;1.0.0-rc.1
+1.0.0|1+f4;1.0.0
+1.1.0|1+f4;1.1.0
+2.0.0-rc.2|2+f4;2.0.0-rc.2
+FORMS
+    return "$bad"
+}
+build_label() {
+    if [ "$STATUS" = dev ]; then echo "build $BUILD, dev"; else echo "build $BUILD"; fi
+}
+display() {
+    echo "$(semver) ($(build_label))"
+}
+
+# The derived constants: <file>|<the line up to its opening quote>|<value>. A line is
+# rewritten from its first quote to the next one; the first matching line only.
+derived() {
+    local d
+    d="$(display)"
+    echo "toolchain/kqtc/driver/command.kq|export const NXC_VERSION : string = \"|$d"
+    echo "toolchain/tools/kqa/args.kq|const NXA_VERSION : string = \"|$d"
+    echo "toolchain/tools/kql/args.kq|const NXL_VERSION : string = \"|$d"
+    echo "toolchain/tools/koloq/main.kq|const VERSION : string = \"|$d"
+    echo "toolchain/tools/kqapp/main.kq|const VERSION : string = \"|$d"
+    echo "toolchain/tools/kqdbg/main.kq|const NXDBG_VERSION : string = \"|$d"
+    echo "toolchain/tools/kqdis/args.kq|const DNX_VERSION : string = \"|$d"
+    echo "toolchain/tools/kqcheck/args.kq|const NXCHECK_VERSION : string = \"|$d"
+    echo "toolchain/tools/kqprof/main.kq|const NXPROF_VERSION : string = \"|$d"
+    echo "toolchain/tools/kqrepl/main.kq|const VERSION : string = \"|$d"
+    echo "vm/include/kqvm/version.h|#define KQVM_VERSION \"|$d"
+    echo "vm/include/kqvm/version.h|#define KQVM_ABI \"|$(abi)"
+    echo "toolchain/kqtc/driver/command.kq|export const NXC_ABI : string = \"|$(abi)"
+    echo "toolchain/tools/kql/args.kq|const NXL_ABI : string = \"|$(abi)"
+    local toml
+    # The package manifests of kqtc and the tools koloq builds them from: the toolchain's version.
+    for toml in "$REPO"/toolchain/kqtc/koloq.toml "$REPO"/toolchain/tools/*/koloq.toml; do
+        echo "${toml#"$REPO"/}|version = \"|$VERSION"
+    done
+}
+
+# rewrite <file> <prefix> <value>: the file with that line rewritten, on stdout.
+rewrite() {
+    PREFIX="$2" VALUE="$3" awk '
+        !done && index($0, ENVIRON["PREFIX"]) == 1 {
+            rest = substr($0, length(ENVIRON["PREFIX"]) + 1)
+            close_at = index(rest, "\"")
+            if (close_at > 0) {
+                print ENVIRON["PREFIX"] ENVIRON["VALUE"] substr(rest, close_at)
+                done = 1
+                next
+            }
+        }
+        { print }
+        END { if (!done) exit 3 }
+    ' "$1"
+}
+
+# apply <write|check>: 0 when every derived constant agrees (check), or after writing.
+apply() {
+    local mode="$1" bad=0 line file prefix value tmp
+    tmp="$(mktemp "${TMPDIR:-/tmp}/nxversion.XXXXXX")"
+    while IFS= read -r line; do
+        file="${line%%|*}"
+        line="${line#*|}"
+        prefix="${line%%|*}"
+        value="${line#*|}"
+        if ! rewrite "$REPO/$file" "$prefix" "$value" >"$tmp"; then
+            echo "version.sh: $file has no line starting with: $prefix" >&2
+            bad=1
+            continue
+        fi
+        if ! cmp -s "$tmp" "$REPO/$file"; then
+            if [ "$mode" = write ]; then
+                cat "$tmp" >"$REPO/$file"
+            else
+                echo "version.sh: $file does not say $value (build/version.sh sync)" >&2
+                bad=1
+            fi
+        fi
+    done < <(derived)
+    rm -f "$tmp"
+    return "$bad"
+}
+
+set_field() {
+    local tmp
+    tmp="$(mktemp "${TMPDIR:-/tmp}/nxversion.XXXXXX")"
+    sed "s/^$1 = .*$/$1 = $2/" "$VERSION_FILE" >"$tmp"
+    cat "$tmp" >"$VERSION_FILE"
+    rm -f "$tmp"
+}
+
+# The files a cut or a reopen commits: VERSION and the derived ones, nothing else.
+version_files() {
+    echo VERSION
+    derived | cut -d'|' -f1 | sort -u
+}
+
+commit_version() {
+    cd "$REPO"
+    version_files | xargs git add --
+    git commit -q -m "$1" -- $(version_files | tr '\n' ' ')
+}
+
+case "${1:-show}" in
+    show) display ;;
+    semver) semver ;;
+    abi) abi ;;
+    abi-of)
+        [ -n "${2:-}" ] && [ -n "${3:-}" ] || { echo "usage: version.sh abi-of VERSION FORMAT" >&2; exit 2; }
+        abi_of "$2" "$3" ;;
+    check) ok=0; apply check || ok=1; abi_forms_ok || ok=1; exit "$ok" ;;
+    sync) apply write ;;
+    bump-format)
+        set_field format "$((FORMAT + 1))"
+        exec "$0" sync
+        ;;
+    set-version)
+        [ -n "${2:-}" ] || { echo "usage: version.sh set-version <SemVer without build>" >&2; exit 2; }
+        case "$2" in *+*) echo "version.sh: the build number is not part of the version ($2)" >&2; exit 2 ;; esac
+        set_field version "$2"
+        exec "$0" sync
+        ;;
+    cut)
+        [ "$STATUS" = dev ] || { echo "version.sh: build $BUILD is already cut; reopen first" >&2; exit 1; }
+        if git -C "$REPO" rev-parse -q --verify "refs/tags/b$BUILD" >/dev/null; then
+            echo "version.sh: the tag b$BUILD exists already" >&2
+            exit 1
+        fi
+        set_field status release
+        "$0" sync
+        commit_version "Build b$BUILD: $("$0" show)"
+        git -C "$REPO" tag -a "b$BUILD" -m "Koloq $("$0" show)"
+        echo "cut: $("$0" show), tagged b$BUILD -- build and publish from this commit, then: build/version.sh reopen"
+        ;;
+    reopen)
+        [ "$STATUS" = release ] || { echo "version.sh: build $BUILD is not cut" >&2; exit 1; }
+        set_field build "$((BUILD + 1))"
+        set_field status dev
+        "$0" sync
+        commit_version "Back to dev after build b$BUILD: $("$0" show)"
+        echo "reopen: $("$0" show)"
+        ;;
+    *) echo "usage: version.sh [show|semver|abi|abi-of V F|check|sync|bump-format|set-version V|cut|reopen]" >&2; exit 2 ;;
+esac

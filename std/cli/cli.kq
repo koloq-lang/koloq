@@ -1,0 +1,1442 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Command-line argument parsing: flags, typed options (single-value, defaulted,
+repeatable, or restricted to a fixed set of choices), positional arguments, one
+level of subcommands, and auto-generated usage/help text. The guide chapter
+doc/lang/guide/97-cli.md shows the parsing rules with runnable examples.
+
+Pure Koloq, no natives. Built on `os` (`args`/`exit`), `convert` (typed string
+parsing), `text` (`StringBuilder` for help-text layout), `stdext` (string/array
+extensions).
+@since 1.0
+#/
+module cli
+
+#require(library="base.kqs")
+#require(library="term.kqs")
+import root
+import os
+import io
+import convert
+import text
+import stdext
+import term
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/#
+Command-line parsing error: unknown flag/option, missing value, invalid type,
+missing/unexpected positional argument, value outside `choices`, or an invalid
+`Parser` construction (e.g. `add_option` with neither `long` nor `short`).
+@since 1.0
+#/
+export class CliException extends Exception {
+    /#
+    The command whose arguments failed, as its usage names it: `"git"` for the root
+    parser, `"git commit"` for its subcommand `commit`. Set by `Parser.parse`; `""` for
+    an error of a parser's construction.
+    @since 1.0
+    #/
+    var command : string
+
+    /# Builds the exception. #/
+    fn init() {
+        super.init()
+        self.command = ""
+    }
+}
+
+/#
+Raised by `Parser.parse` (never by `parse_or_exit`, which handles it internally)
+when `-h`/`--help` was encountered. A distinct subclass of `CliException` so a
+caller using `parse` directly can tell "help requested" (not an error) apart from
+a genuine parsing error, while still being catchable through a generic
+`catch (e : CliException)`.
+@since 1.0
+#/
+export class CliHelpRequested extends CliException {
+    /# Builds the exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/# (internal) Builds a CliException with a message. #/
+fn _make_error(msg : string) -> CliException {
+    var e : CliException = CliException()
+    e.message = msg
+    return e
+}
+
+// ---------------------------------------------------------------------------
+// Help Theme
+// ---------------------------------------------------------------------------
+
+/#
+Configuration theme for styling and coloring generated CLI help and usage text.
+Uses `term.format` tag syntax (e.g. `"[bold cyan]"`, `"[yellow]"`).
+@since 1.1
+#/
+export class HelpTheme {
+    var enabled        : bool
+    var usage_header   : string
+    var program_name   : string
+    var section_header : string
+    var command        : string
+    var option         : string
+    var option_type    : string
+    var positional     : string
+    var description    : string
+    var error          : string
+
+    /# Builds default theme with vibrant terminal styling. #/
+    fn init() var {
+        self.enabled = true
+        self.usage_header = "[bold cyan]"
+        self.program_name = "[bold green]"
+        self.section_header = "[bold yellow]"
+        self.command = "[bold green]"
+        self.option = "[cyan]"
+        self.option_type = "[dim magenta]"
+        self.positional = "[bold white]"
+        self.description = ""
+        self.error = "[bold red]"
+    }
+
+    /# Returns a duplicate of this theme. #/
+    fn copy() -> HelpTheme {
+        var t : HelpTheme = HelpTheme()
+        t.enabled = self.enabled
+        t.usage_header = self.usage_header
+        t.program_name = self.program_name
+        t.section_header = self.section_header
+        t.command = self.command
+        t.option = self.option
+        t.option_type = self.option_type
+        t.positional = self.positional
+        t.description = self.description
+        t.error = self.error
+        return t
+    }
+
+    /# Builds the default theme. #/
+    static fn default_theme() -> HelpTheme {
+        return HelpTheme()
+    }
+
+    /# Builds a theme with styling disabled. #/
+    static fn no_color() -> HelpTheme {
+        var t : HelpTheme = HelpTheme()
+        t.enabled = false
+        return t
+    }
+
+    /# Builds a monochrome theme using only text attributes (bold/underline), no ANSI colors. #/
+    static fn monochrome() -> HelpTheme {
+        var t : HelpTheme = HelpTheme()
+        t.usage_header = "[bold]"
+        t.program_name = "[bold]"
+        t.section_header = "[bold]"
+        t.command = "[bold]"
+        t.option = "[underline]"
+        t.option_type = "[dim]"
+        t.positional = "[bold]"
+        t.description = ""
+        t.error = "[bold]"
+        return t
+    }
+
+    /# Builds a theme optimized for terminals with a light background. #/
+    static fn light_theme() -> HelpTheme {
+        var t : HelpTheme = HelpTheme()
+        t.enabled = true
+        t.usage_header = "[bold blue]"
+        t.program_name = "[bold blue]"
+        t.section_header = "[bold magenta]"
+        t.command = "[bold blue]"
+        t.option = "[bold blue]"
+        t.option_type = "[magenta]"
+        t.positional = "[bold black]"
+        t.description = ""
+        t.error = "[bold red]"
+        return t
+    }
+
+    /#
+    Builds a theme automatically adapted to the terminal's detected background:
+    uses `default_theme()` for dark backgrounds, or `light_theme()` for light backgrounds.
+    #/
+    static fn adaptive() -> HelpTheme {
+        if term.is_light_background() {
+            return HelpTheme.light_theme()
+        }
+        return HelpTheme.default_theme()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ArgKind / ArgValue
+// ---------------------------------------------------------------------------
+
+/#
+Type of an argument's value.
+@since 1.0
+#/
+export enum ArgKind {
+    STRING = 0,
+    INT    = 1,
+    FLOAT  = 2,
+    BOOL   = 3
+}
+
+/#
+Boxed, typed value of a parsed argument (option, positional, or one element of a
+repeatable option). Mirrors the pattern already used by
+`encoding.json.JsonValue`/`encoding.toml.TomlValue`/`db.Value` in this stdlib: a
+dynamically-decided kind, with typed accessors that throw on a mismatch.
+@since 1.0
+#/
+export class ArgValue {
+    var kind_id : enum ArgKind
+    var str_val : string
+    var int_val : int64
+    var float_val : float64
+    var bool_val : bool
+
+    /# Builds an empty STRING value (see the `*_val` factory functions below). #/
+    fn init() var {
+        self.kind_id = ArgKind.STRING
+        self.str_val = ""
+        self.int_val = 0
+        self.float_val = 0.0
+        self.bool_val = false
+    }
+
+    /# @returns The kind of this value. #/
+    fn kind() -> enum ArgKind {
+        return self.kind_id
+    }
+
+    /# @returns The value as a string. @throws CliException If `kind() != STRING`. #/
+    fn as_string() -> string {
+        if self.kind_id != ArgKind.STRING {
+            throw _make_error("ArgValue is not a STRING")
+        }
+        return self.str_val
+    }
+
+    /# @returns The value as an integer. @throws CliException If `kind() != INT`. #/
+    fn as_int() -> int64 {
+        if self.kind_id != ArgKind.INT {
+            throw _make_error("ArgValue is not an INT")
+        }
+        return self.int_val
+    }
+
+    /# @returns The value as a float. @throws CliException If `kind() != FLOAT`. #/
+    fn as_float() -> float64 {
+        if self.kind_id != ArgKind.FLOAT {
+            throw _make_error("ArgValue is not a FLOAT")
+        }
+        return self.float_val
+    }
+
+    /# @returns The value as a boolean. @throws CliException If `kind() != BOOL`. #/
+    fn as_bool() -> bool {
+        if self.kind_id != ArgKind.BOOL {
+            throw _make_error("ArgValue is not a BOOL")
+        }
+        return self.bool_val
+    }
+}
+
+/# Builds a STRING-kind value. @param v The value. @returns The boxed value. #/
+export fn string_val(v : string) -> ArgValue {
+    var a : ArgValue = ArgValue()
+    a.kind_id = ArgKind.STRING
+    a.str_val = v
+    return a
+}
+
+/# Builds an INT-kind value. @param v The value. @returns The boxed value. #/
+export fn int_val(v : int64) -> ArgValue {
+    var a : ArgValue = ArgValue()
+    a.kind_id = ArgKind.INT
+    a.int_val = v
+    return a
+}
+
+/# Builds a FLOAT-kind value. @param v The value. @returns The boxed value. #/
+export fn float_val(v : float64) -> ArgValue {
+    var a : ArgValue = ArgValue()
+    a.kind_id = ArgKind.FLOAT
+    a.float_val = v
+    return a
+}
+
+// (internal) BOOL values only ever arise from flag parsing - no public factory,
+// ArgKind.BOOL is never a valid `kind`/`default_value` for add_option_default.
+fn _bool_val(v : bool) -> ArgValue {
+    var a : ArgValue = ArgValue()
+    a.kind_id = ArgKind.BOOL
+    a.bool_val = v
+    return a
+}
+
+/# @returns A short, human-readable name for `k` ("STRING"/"INT"/"FLOAT"/"BOOL"). #/
+fn _kind_name(k : enum ArgKind) -> string {
+    if k == ArgKind.STRING {
+        return "STRING"
+    }
+    if k == ArgKind.INT {
+        return "INT"
+    }
+    if k == ArgKind.FLOAT {
+        return "FLOAT"
+    }
+    return "BOOL"
+}
+
+// (internal) Converts a raw string token to an ArgValue of the given kind,
+// chaining the underlying convert.ConvertException as `cause` (spec §9 point 6).
+fn _convert_value(raw : string, kind : enum ArgKind, display_name : string) -> ArgValue {
+    if kind == ArgKind.STRING {
+        return string_val(raw)
+    }
+    if kind == ArgKind.INT {
+        try {
+            return int_val(raw.parse_int64())
+        } catch (e : convert.ConvertException) {
+            throw _make_error("invalid integer value for " + display_name + ": " + raw) from e
+        }
+    }
+    if kind == ArgKind.FLOAT {
+        try {
+            return float_val(raw.parse_float64())
+        } catch (e : convert.ConvertException) {
+            throw _make_error("invalid float value for " + display_name + ": " + raw) from e
+        }
+    }
+    // Unreachable in practice: ArgKind.BOOL never reaches here (only add_flag's
+    // dedicated =true/=false path produces a BOOL value - see _parse_flag_value).
+    throw _make_error("invalid kind for " + display_name)
+}
+
+// (internal) Parses "true"/"false" (case-insensitive, via convert.parse_bool) for
+// a flag's explicit --flag=value assignment.
+fn _parse_flag_value(raw : string, display_name : string) -> bool {
+    try {
+        return raw.parse_bool()
+    } catch (e : convert.ConvertException) {
+        throw _make_error("invalid boolean value for " + display_name + ": " + raw) from e
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal declaration records
+// ---------------------------------------------------------------------------
+
+// One declared flag or option (add_flag/add_option/add_option_default/add_multi/
+// add_choice all populate this same shape - see cli.md's unified §7 algorithm).
+class _ArgSpec {
+    var long : string
+    var short : string
+    var help : string
+    var is_flag : bool
+    var kind : enum ArgKind
+    var is_required : bool
+    var has_default : bool
+    var default_value : ArgValue
+    var is_multi : bool
+    var has_choices : bool
+    var choices : array<string>
+
+    fn init() var {
+        self.long = ""
+        self.short = ""
+        self.help = ""
+        self.is_flag = false
+        self.kind = ArgKind.STRING
+        self.is_required = false
+        self.has_default = false
+        self.default_value = string_val("")
+        self.is_multi = false
+        self.has_choices = false
+        self.choices = []
+    }
+
+    // @returns The name used to display/report this arg (prefers the long form).
+    fn display_name() -> string {
+        if self.long != "" {
+            return "--" + self.long
+        }
+        return "-" + self.short
+    }
+}
+
+// One declared positional argument.
+class _PosSpec {
+    var name : string
+    var kind : enum ArgKind
+    var help : string
+    var is_required : bool
+
+    fn init() var {
+        self.name = ""
+        self.kind = ArgKind.STRING
+        self.help = ""
+        self.is_required = true
+    }
+}
+
+// One declared subcommand.
+class _SubSpec {
+    var name : string
+    var help : string
+    var parser : Parser
+
+    fn init() var {
+        self.name = ""
+        self.help = ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parse-time result records (backing ParsedArgs)
+// ---------------------------------------------------------------------------
+
+// Parsed state of one flag/option, mirroring its _ArgSpec by (long, short).
+class _ResultSlot {
+    var long : string
+    var short : string
+    var is_flag : bool
+    var is_multi : bool
+    var seen : bool
+    var has_value : bool
+    var value : ArgValue
+    var multi_values : array<ArgValue>
+    var flag_value : bool
+
+    fn init() var {
+        self.long = ""
+        self.short = ""
+        self.is_flag = false
+        self.is_multi = false
+        self.seen = false
+        self.has_value = false
+        self.value = string_val("")
+        self.multi_values = []
+        self.flag_value = false
+    }
+
+    fn matches(name : string) -> bool {
+        if self.long != "" and self.long == name {
+            return true
+        }
+        if self.short != "" and self.short == name {
+            return true
+        }
+        return false
+    }
+}
+
+/#
+Result of a successful `Parser.parse`.
+@since 1.0
+#/
+export class ParsedArgs {
+    var _slots : array<_ResultSlot>
+    var _pos_names : array<string>
+    var _pos_values : array<ArgValue>
+    var _subcommand_name : string
+    var _has_subcommand : bool
+    var _subcommand_result : ParsedArgs
+
+    /# Builds an empty result (populated by `Parser.parse`). #/
+    fn init() var {
+        self._slots = []
+        self._pos_names = []
+        self._pos_values = []
+        self._subcommand_name = ""
+        self._has_subcommand = false
+    }
+
+    fn _find_slot(name : string) -> _ResultSlot {
+        var i : int32 = 0
+        var n : int32 = self._slots.len()
+        while i < n {
+            if self._slots[i].matches(name) {
+                return self._slots[i]
+            }
+            i = i + 1
+        }
+        throw _make_error("unknown argument: " + name)
+    }
+
+    /# @returns `true` if `name` (long or short form) was provided (or has a default). #/
+    fn has(name : string) -> bool {
+        var i : int32 = 0
+        var n : int32 = self._slots.len()
+        while i < n {
+            if self._slots[i].matches(name) {
+                if self._slots[i].is_flag {
+                    return self._slots[i].seen
+                }
+                if self._slots[i].is_multi {
+                    return self._slots[i].multi_values.len() > 0
+                }
+                return self._slots[i].has_value
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /# @returns The boxed value of `name`. @throws CliException If `name` is absent. #/
+    fn get(name : string) -> ArgValue {
+        var slot : _ResultSlot = self._find_slot(name)
+        if slot.is_flag {
+            return _bool_val(slot.flag_value)
+        }
+        if not slot.has_value {
+            throw _make_error("argument not provided: " + name)
+        }
+        return slot.value
+    }
+
+    /# Typed shortcut for `get(name).as_string()`. #/
+    fn get_string(name : string) -> string {
+        return self.get(name).as_string()
+    }
+
+    /# Typed shortcut for `get(name).as_int()`. #/
+    fn get_int(name : string) -> int64 {
+        return self.get(name).as_int()
+    }
+
+    /# Typed shortcut for `get(name).as_float()`. #/
+    fn get_float(name : string) -> float64 {
+        return self.get(name).as_float()
+    }
+
+    /# Shortcut for a flag: `true` if present. Never throws (an absent flag is `false`). #/
+    fn get_bool(name : string) -> bool {
+        var i : int32 = 0
+        var n : int32 = self._slots.len()
+        while i < n {
+            if self._slots[i].matches(name) {
+                return self._slots[i].flag_value
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /# @returns Every value of a repeatable option (`add_multi`), in order; empty if absent. #/
+    fn get_multi(name : string) -> array<ArgValue> {
+        var slot : _ResultSlot = self._find_slot(name)
+        return slot.multi_values
+    }
+
+    /# @returns The value of a declared positional. @throws CliException If `name` is unknown. #/
+    fn positional(name : string) -> ArgValue {
+        var i : int32 = 0
+        var n : int32 = self._pos_names.len()
+        while i < n {
+            if self._pos_names[i] == name {
+                return self._pos_values[i]
+            }
+            i = i + 1
+        }
+        throw _make_error("unknown positional argument: " + name)
+    }
+
+    /# @returns The invoked subcommand's name, or `""` if none. #/
+    fn subcommand() -> string {
+        return self._subcommand_name
+    }
+
+    /# @returns The invoked subcommand's own result. @throws CliException If `subcommand() == ""`. #/
+    fn subcommand_args() -> ParsedArgs {
+        if not self._has_subcommand {
+            throw _make_error("no subcommand was invoked")
+        }
+        return self._subcommand_result
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+/#
+Chainable command-line argument parser/builder.
+@since 1.0
+#/
+export class Parser {
+    var _program : string
+    var _description : string
+    private var _args : array<_ArgSpec>
+    private var _positionals : array<_PosSpec>
+    private var _subcommands : array<_SubSpec>
+    var theme : HelpTheme
+
+    /# Builds an empty parser (use `Parser.create`, not this constructor directly). #/
+    fn init() var {
+        self._program = ""
+        self._description = ""
+        self._args = []
+        self._positionals = []
+        self._subcommands = []
+        self.theme = HelpTheme.adaptive()
+    }
+
+    /#
+    Creates an empty parser.
+    @param program_name      Program name, shown in the usage line (e.g. `"mytool"`).
+    @param description  Short description shown at the top of the help text.
+    @returns            The parser, ready to receive `add_*` calls.
+    #/
+    static fn create(program_name : string, description : string) -> Parser {
+        var p : Parser = Parser()
+        p._program = program_name
+        p._description = description
+        p.theme = HelpTheme.adaptive()
+        return p
+    }
+
+    /#
+    Configures the help styling theme (chains). Propagates to all registered subcommands.
+    @param theme The theme to apply.
+    @returns     `self` (chaining).
+    #/
+    fn set_theme(theme : HelpTheme) var -> Parser {
+        self.theme = theme
+        var i : int32 = 0
+        var n : int32 = self._subcommands.len()
+        while i < n {
+            _ = self._subcommands[i].parser.set_theme(theme)
+            i = i + 1
+        }
+        return self
+    }
+
+    /#
+    Enables or disables color styling on this parser and its subcommands (chains).
+    @param enable True to enable color formatting, false to disable.
+    @returns      `self` (chaining).
+    #/
+    fn enable_color(enable : bool) var -> Parser {
+        self.theme.enabled = enable
+        var i : int32 = 0
+        var n : int32 = self._subcommands.len()
+        while i < n {
+            _ = self._subcommands[i].parser.enable_color(enable)
+            i = i + 1
+        }
+        return self
+    }
+
+    fn _check_names(long : string, short : string) {
+        if long == "" and short == "" {
+            throw _make_error("add_flag/add_option needs at least a long or a short name")
+        }
+        // `-abc` reads as the flags a, b and c: a short name longer than one character
+        // could never be typed
+        if short.len() > 1 {
+            throw _make_error("a short name is one character: -" + short)
+        }
+        var i : int32 = 0
+        var n : int32 = self._args.len()
+        while i < n {
+            if long != "" and self._args[i].long == long {
+                throw _make_error("duplicate option name: --" + long)
+            }
+            if short != "" and self._args[i].short == short {
+                throw _make_error("duplicate option name: -" + short)
+            }
+            i = i + 1
+        }
+    }
+
+    /#
+    Declares a boolean flag. By default presence means `true`, absence `false`; the
+    long form additionally accepts an explicit assignment (`--flag=true` /
+    `--flag=false`, case-insensitive like `convert.parse_bool`) — see the module
+    spec §7.1. The short form is always strictly presence/absence, never followed
+    by a value, including when combined (`-v`, or `-vx` where `v` and `x` are both
+    flags) — see §7.3.
+    @param long   Long name (e.g. `"verbose"` for `--verbose`/`--verbose=false`), or `""`.
+    @param short  Short name (e.g. `"v"` for `-v`), or `""`.
+    @param help   Help text.
+    @returns      `self` (chaining).
+    @throws CliException  If `long` and `short` are both empty, or already registered.
+    #/
+    fn add_flag(long : string, short : string, help : string) var -> Parser {
+        self._check_names(long, short)
+        var spec : _ArgSpec = _ArgSpec()
+        spec.long = long
+        spec.short = short
+        spec.help = help
+        spec.is_flag = true
+        self._args.append(spec)
+        return self
+    }
+
+    /#
+    Declares a single-value option.
+    @param long      Long name, or `""`.
+    @param short     Short name, or `""`.
+    @param kind      Expected value type (`STRING`/`INT`/`FLOAT` — not `BOOL`, see
+                     `ArgValue`'s own doc-comment).
+    @param help      Help text.
+    @param is_required  If `true`, `parse` throws `CliException` when the option is absent.
+    @returns         `self` (chaining).
+    @throws CliException  If `long`/`short` are empty/already registered, or `kind == ArgKind.BOOL`.
+    #/
+    fn add_option(long : string, short : string, kind : enum ArgKind, help : string, is_required : bool = false) var -> Parser {
+        self._check_names(long, short)
+        if kind == ArgKind.BOOL {
+            throw _make_error("add_option does not support ArgKind.BOOL - use add_flag instead")
+        }
+        var spec : _ArgSpec = _ArgSpec()
+        spec.long = long
+        spec.short = short
+        spec.kind = kind
+        spec.help = help
+        spec.is_required = is_required
+        self._args.append(spec)
+        return self
+    }
+
+    /#
+    Declares an option with a default value (implicitly never `is_required`).
+    @param long           Long name, or `""`.
+    @param short          Short name, or `""`.
+    @param kind           Expected value type.
+    @param default_value  Value used when the option is absent (must be of `kind`).
+    @param help           Help text.
+    @returns              `self` (chaining).
+    @throws CliException  If `default_value.kind() != kind`, or the same conditions as `add_option`.
+    #/
+    fn add_option_default(long : string, short : string, kind : enum ArgKind, default_value : ArgValue, help : string) var -> Parser {
+        self._check_names(long, short)
+        if kind == ArgKind.BOOL {
+            throw _make_error("add_option_default does not support ArgKind.BOOL - use add_flag instead")
+        }
+        if default_value.kind() != kind {
+            throw _make_error("default_value kind does not match the declared kind for " + long)
+        }
+        var spec : _ArgSpec = _ArgSpec()
+        spec.long = long
+        spec.short = short
+        spec.kind = kind
+        spec.help = help
+        spec.has_default = true
+        spec.default_value = default_value
+        self._args.append(spec)
+        return self
+    }
+
+    /#
+    Declares a repeatable option: each occurrence on the command line accumulates
+    (see `ParsedArgs.get_multi`).
+    @param long   Long name, or `""`.
+    @param short  Short name, or `""`.
+    @param kind   Expected type of each value.
+    @param help   Help text.
+    @returns      `self` (chaining).
+    @throws CliException  Same conditions as `add_option`.
+    #/
+    fn add_multi(long : string, short : string, kind : enum ArgKind, help : string) var -> Parser {
+        self._check_names(long, short)
+        if kind == ArgKind.BOOL {
+            throw _make_error("add_multi does not support ArgKind.BOOL - use add_flag instead")
+        }
+        var spec : _ArgSpec = _ArgSpec()
+        spec.long = long
+        spec.short = short
+        spec.kind = kind
+        spec.help = help
+        spec.is_multi = true
+        self._args.append(spec)
+        return self
+    }
+
+    /#
+    Declares a STRING option restricted to a fixed set of allowed values.
+    @param long      Long name, or `""`.
+    @param short     Short name, or `""`.
+    @param choices   Allowed values (non-empty).
+    @param help      Help text.
+    @param is_required  If `true`, the option is mandatory.
+    @returns         `self` (chaining).
+    @throws CliException  If `choices` is empty, or the same conditions as `add_option`;
+                          at parse time, if the given value is not in `choices`.
+    #/
+    fn add_choice(long : string, short : string, choices : array<string>, help : string, is_required : bool = false) var -> Parser {
+        self._check_names(long, short)
+        if choices.len() == 0 {
+            throw _make_error("add_choice needs a non-empty choices list for " + long)
+        }
+        var spec : _ArgSpec = _ArgSpec()
+        spec.long = long
+        spec.short = short
+        spec.kind = ArgKind.STRING
+        spec.help = help
+        spec.is_required = is_required
+        spec.has_choices = true
+        spec.choices = choices
+        self._args.append(spec)
+        return self
+    }
+
+    /#
+    Declares a positional argument, in declaration order.
+    @param name      Name (used in the usage line and for `ParsedArgs.positional`).
+    @param kind      Expected type.
+    @param help      Help text.
+    @param is_required  If `false`, must be the **last** declared positional (an
+                     optional positional cannot precede a is_required one).
+    @returns         `self` (chaining).
+    @throws CliException  If a `is_required = true` positional is declared after a
+                          `is_required = false` one, or if this parser already has
+                          subcommands declared (see §7.2 of the spec).
+    #/
+    fn add_positional(name : string, kind : enum ArgKind, help : string, is_required : bool = true) var -> Parser {
+        if self._subcommands.len() > 0 {
+            throw _make_error("cannot mix positionals and subcommands on the same parser")
+        }
+        var n : int32 = self._positionals.len()
+        if n > 0 and not self._positionals[n - 1].is_required and is_required {
+            throw _make_error("a is_required positional cannot follow an optional one")
+        }
+        var spec : _PosSpec = _PosSpec()
+        spec.name = name
+        spec.kind = kind
+        spec.help = help
+        spec.is_required = is_required
+        self._positionals.append(spec)
+        return self
+    }
+
+    /#
+    Declares a subcommand. The returned `Parser` is independent: it has its own
+    flags/options/positionals, configured separately.
+    @param name  Subcommand name (e.g. `"commit"`).
+    @param help  Help text (shown in the parent's subcommand list).
+    @returns     The subcommand's own `Parser`, to configure further.
+    @throws CliException  If `name` is already registered, or this parser already
+                          has positionals declared.
+    #/
+    fn add_subcommand(name : string, help : string) var -> Parser {
+        if self._positionals.len() > 0 {
+            throw _make_error("cannot mix positionals and subcommands on the same parser")
+        }
+        var i : int32 = 0
+        var n : int32 = self._subcommands.len()
+        while i < n {
+            if self._subcommands[i].name == name {
+                throw _make_error("duplicate subcommand name: " + name)
+            }
+            i = i + 1
+        }
+        var sub : _SubSpec = _SubSpec()
+        sub.name = name
+        sub.help = help
+        sub.parser = Parser.create(self._program + " " + name, help)
+        sub.parser.theme = self.theme.copy()
+        self._subcommands.append(sub)
+        return sub.parser
+    }
+
+    fn _find_by_long(name : string) -> _ArgSpec {
+        var i : int32 = 0
+        var n : int32 = self._args.len()
+        while i < n {
+            if self._args[i].long == name {
+                return self._args[i]
+            }
+            i = i + 1
+        }
+        throw _make_error("unknown option: --" + name)
+    }
+
+    fn _has_long(name : string) -> bool {
+        var i : int32 = 0
+        var n : int32 = self._args.len()
+        while i < n {
+            if self._args[i].long == name {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    fn _find_by_short(name : string) -> _ArgSpec {
+        var i : int32 = 0
+        var n : int32 = self._args.len()
+        while i < n {
+            if self._args[i].short == name {
+                return self._args[i]
+            }
+            i = i + 1
+        }
+        throw _make_error("unknown option: -" + name)
+    }
+
+    fn _has_short(name : string) -> bool {
+        var i : int32 = 0
+        var n : int32 = self._args.len()
+        while i < n {
+            if self._args[i].short == name {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    fn _find_subcommand(name : string) -> _SubSpec {
+        var i : int32 = 0
+        var n : int32 = self._subcommands.len()
+        while i < n {
+            if self._subcommands[i].name == name {
+                return self._subcommands[i]
+            }
+            i = i + 1
+        }
+        throw _make_error("unknown subcommand: " + name)
+    }
+
+    fn _has_subcommand(name : string) -> bool {
+        var i : int32 = 0
+        var n : int32 = self._subcommands.len()
+        while i < n {
+            if self._subcommands[i].name == name {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    // Builds one fresh result slot per declared flag/option, applying defaults.
+    fn _init_slots() -> array<_ResultSlot> {
+        var slots : array<_ResultSlot> = []
+        var i : int32 = 0
+        var n : int32 = self._args.len()
+        while i < n {
+            var spec : _ArgSpec = self._args[i]
+            var slot : _ResultSlot = _ResultSlot()
+            slot.long = spec.long
+            slot.short = spec.short
+            slot.is_flag = spec.is_flag
+            slot.is_multi = spec.is_multi
+            if spec.has_default {
+                slot.value = spec.default_value
+                slot.has_value = true
+            }
+            slots.append(slot)
+            i = i + 1
+        }
+        return slots
+    }
+
+    fn _slot_for(slots : array<_ResultSlot>, long : string, short : string) -> _ResultSlot {
+        var i : int32 = 0
+        var n : int32 = slots.len()
+        while i < n {
+            if (long != "" and slots[i].long == long) or (short != "" and slots[i].short == short) {
+                return slots[i]
+            }
+            i = i + 1
+        }
+        throw _make_error("internal error: no result slot for " + long)
+    }
+
+    // Handles one already-resolved (spec, raw_value_or_none) occurrence.
+    fn _apply_value(slots : array<_ResultSlot>, spec : _ArgSpec, raw : string) {
+        if spec.has_choices {
+            if not spec.choices.contains(raw) {
+                throw _make_error("invalid value for " + spec.display_name() + ": " + raw)
+            }
+        }
+        var value : ArgValue = _convert_value(raw, spec.kind, spec.display_name())
+        var slot : _ResultSlot = self._slot_for(slots, spec.long, spec.short)
+        if spec.is_multi {
+            slot.multi_values.append(value)
+        } else {
+            slot.value = value
+            slot.has_value = true
+        }
+    }
+
+    fn _apply_flag(slots : array<_ResultSlot>, spec : _ArgSpec, value : bool) {
+        var slot : _ResultSlot = self._slot_for(slots, spec.long, spec.short)
+        slot.seen = true
+        slot.flag_value = value
+    }
+
+    /#
+    Parses `args` (typically `os.args()`, `argv[0]` included and ignored).
+    The exception names in `command` the parser whose arguments failed: a subcommand's,
+    when the arguments reached it (`git commit --help`: `"git commit"`).
+    @param args  The raw arguments.
+    @returns     The structured result.
+    @throws CliHelpRequested  If `-h`/`--help` was encountered.
+    @throws CliException      Unknown flag/option, missing value, invalid type,
+                              missing/unexpected positional, value outside `choices`.
+    #/
+    fn parse(args : array<string>) var -> ParsedArgs {
+        try {
+            return self._parse_args(args)
+        } catch (e : CliException) {
+            // The innermost parser names itself first: a subcommand's parse runs inside.
+            if e.command.len() == 0 {
+                e.command = self._program
+            }
+            throw e
+        }
+        return ParsedArgs()
+    }
+
+    /#
+    The parser of the subcommand `name`, declared by `add_subcommand`: to configure it
+    later, or to print its help.
+    @param name  The subcommand's name.
+    @returns     Its `Parser`.
+    @throws CliException  If this parser has no subcommand `name` ("unknown subcommand: <name>").
+    @since 1.0
+    #/
+    fn subcommand_parser(name : string) -> Parser {
+        if not self._has_subcommand(name) {
+            throw _make_error("unknown subcommand: " + name)
+        }
+        return self._find_subcommand(name).parser
+    }
+
+    // The parser named `command` (`_program`): this one or one of its subcommands', else this one.
+    fn _parser_named(command : string) -> Parser {
+        var i : int32 = 0
+        while i < self._subcommands.len() {
+            var sub : Parser = self._subcommands[i].parser
+            if command == sub._program or command.starts_with(sub._program + " ") {
+                return sub._parser_named(command)
+            }
+            i = i + 1
+        }
+        return self
+    }
+
+    fn _parse_args(args : array<string>) var -> ParsedArgs {
+        var result : ParsedArgs = ParsedArgs()
+        var slots : array<_ResultSlot> = self._init_slots()
+        var raw_positionals : array<string> = []
+        var stop_options : bool = false
+        var subcommand_matched : bool = false
+
+        var i : int32 = 1
+        var n : int32 = args.len()
+        while i < n and not subcommand_matched {
+            var tok : string = args[i]
+
+            if not stop_options and tok == "--" {
+                stop_options = true
+                i = i + 1
+                continue
+            }
+
+            if not stop_options and (tok == "-h" or tok == "--help") {
+                throw CliHelpRequested()
+            }
+
+            if not stop_options and tok.len() >= 2 and tok[0:2] == "--" {
+                var body : string = tok[2:tok.len()]
+                var eq : int32 = body.find("=")
+                var name : string = body
+                var inline_value : string = ""
+                var has_inline : bool = false
+                if eq >= 0 {
+                    name = body[0:cast<int32>(eq)]
+                    inline_value = body[(cast<int32>(eq) + 1):body.len()]
+                    has_inline = true
+                }
+                if not self._has_long(name) {
+                    throw _make_error("unknown option: --" + name)
+                }
+                var spec : _ArgSpec = self._find_by_long(name)
+                if spec.is_flag {
+                    if has_inline {
+                        self._apply_flag(slots, spec, _parse_flag_value(inline_value, spec.display_name()))
+                    } else {
+                        self._apply_flag(slots, spec, true)
+                    }
+                } else {
+                    var raw : string = inline_value
+                    if not has_inline {
+                        if i + 1 >= n {
+                            throw _make_error("missing value for " + spec.display_name())
+                        }
+                        i = i + 1
+                        raw = args[i]
+                    }
+                    self._apply_value(slots, spec, raw)
+                }
+                i = i + 1
+                continue
+            }
+
+            if not stop_options and tok.len() >= 2 and tok[0:1] == "-" {
+                var chars : string = tok[1:tok.len()]
+                var j : int32 = 0
+                var consumed_rest : bool = false
+                while j < chars.len() and not consumed_rest {
+                    var c : string = chars[j:(j + 1)]
+                    if not self._has_short(c) {
+                        throw _make_error("unknown option: -" + c)
+                    }
+                    var spec : _ArgSpec = self._find_by_short(c)
+                    if spec.is_flag {
+                        self._apply_flag(slots, spec, true)
+                        j = j + 1
+                    } else {
+                        var raw : string
+                        if j + 1 < chars.len() {
+                            raw = chars[(j + 1):chars.len()]
+                        } else {
+                            if i + 1 >= n {
+                                throw _make_error("missing value for " + spec.display_name())
+                            }
+                            i = i + 1
+                            raw = args[i]
+                        }
+                        self._apply_value(slots, spec, raw)
+                        consumed_rest = true
+                    }
+                }
+                i = i + 1
+                continue
+            }
+
+            // Plain token: a subcommand name, or a positional.
+            if self._subcommands.len() > 0 {
+                if not self._has_subcommand(tok) {
+                    throw _make_error("unknown subcommand: " + tok)
+                }
+                var sub : _SubSpec = self._find_subcommand(tok)
+                var sub_args : array<string> = [sub.parser._program]
+                var k : int32 = i + 1
+                while k < n {
+                    sub_args.append(args[k])
+                    k = k + 1
+                }
+                result._subcommand_name = tok
+                result._has_subcommand = true
+                result._subcommand_result = sub.parser.parse(sub_args)
+                subcommand_matched = true
+            } else {
+                raw_positionals.append(tok)
+                i = i + 1
+            }
+        }
+
+        if not subcommand_matched {
+            // Positionals: match declared specs, in order.
+            var p : int32 = 0
+            var pn : int32 = self._positionals.len()
+            while p < pn {
+                var pspec : _PosSpec = self._positionals[p]
+                if p < raw_positionals.len() {
+                    var value : ArgValue = _convert_value(raw_positionals[p], pspec.kind, pspec.name)
+                    result._pos_names.append(pspec.name)
+                    result._pos_values.append(value)
+                } else if pspec.is_required {
+                    throw _make_error("missing is_required argument: " + pspec.name)
+                }
+                p = p + 1
+            }
+            if raw_positionals.len() > pn {
+                throw _make_error("unexpected argument: " + raw_positionals[pn])
+            }
+
+            // Required options.
+            var r : int32 = 0
+            var rn : int32 = self._args.len()
+            while r < rn {
+                var rspec : _ArgSpec = self._args[r]
+                if rspec.is_required and not rspec.is_flag {
+                    var slot : _ResultSlot = self._slot_for(slots, rspec.long, rspec.short)
+                    if not slot.has_value {
+                        throw _make_error("missing is_required option: " + rspec.display_name())
+                    }
+                }
+                r = r + 1
+            }
+        }
+
+        result._slots = slots
+        return result
+    }
+
+    /#
+    Like `parse`, but handles `CliHelpRequested`/`CliException` itself: prints the
+    help text (`io.println`, code 0) or the error plus usage (`io.eprintln`, code
+    2), then calls `os.exit`. Never returns in those two cases. The help and the usage
+    are those of the command the arguments reached: `git commit --help` prints the help
+    of `commit`, not the list of `git`'s subcommands.
+    @param args  The raw arguments.
+    @returns     The structured result (only on success, with no help requested).
+    #/
+    fn parse_or_exit(args : array<string>) var -> ParsedArgs {
+        try {
+            return self.parse(args)
+        } catch (e : CliHelpRequested) {
+            io.println(self._parser_named(e.command).help_text())
+            os.exit(0)
+        } catch (e : CliException) {
+            io.eprintln(e.what())
+            io.eprintln(self._parser_named(e.command).usage())
+            os.exit(2)
+        }
+        // Unreachable: both catch branches above call os.exit, which never returns
+        // control here - this satisfies the compiler's "all paths return" check.
+        return ParsedArgs()
+    }
+
+    /# @returns The short usage line. #/
+    fn usage() -> string {
+        var is_colored : bool = self.theme.enabled and term.is_color_enabled()
+        var sb : text.StringBuilder = text.StringBuilder()
+        if is_colored and self.theme.usage_header != "" {
+            sb.append(term.format(self.theme.usage_header + "Usage:[/] "))
+        } else {
+            sb.append("Usage: ")
+        }
+        if is_colored and self.theme.program_name != "" {
+            sb.append(term.format(self.theme.program_name + self._program + "[/]"))
+        } else {
+            sb.append(self._program)
+        }
+        if self._subcommands.len() > 0 {
+            if is_colored {
+                var cmd_tag : string = self.theme.command
+                if cmd_tag == "" {
+                    cmd_tag = "[bold blue]"
+                }
+                sb.append(term.format(" " + cmd_tag + "<command>[/] [dim]\\[args...][/]"))
+            } else {
+                sb.append(" <command> [args...]")
+            }
+            return sb.to_string()
+        }
+        if self._args.len() > 0 {
+            if is_colored {
+                sb.append(term.format(" [dim]\\[OPTIONS][/]"))
+            } else {
+                sb.append(" [OPTIONS]")
+            }
+        }
+        var i : int32 = 0
+        var n : int32 = self._positionals.len()
+        while i < n {
+            sb.append(" ")
+            if not self._positionals[i].is_required {
+                sb.append("[")
+            }
+            if is_colored and self.theme.positional != "" {
+                sb.append(term.format(self.theme.positional + self._positionals[i].name + "[/]"))
+            } else {
+                sb.append(self._positionals[i].name)
+            }
+            if not self._positionals[i].is_required {
+                sb.append("]")
+            }
+            i = i + 1
+        }
+        return sb.to_string()
+    }
+
+    // Builds "-x, --long" (or just one form) for the help text's left column.
+    fn _arg_label(spec : _ArgSpec) -> string {
+        var sb : text.StringBuilder = text.StringBuilder()
+        if spec.short != "" {
+            sb.append("-")
+            sb.append(spec.short)
+            if spec.long != "" {
+                sb.append(", ")
+            }
+        }
+        if spec.long != "" {
+            sb.append("--")
+            sb.append(spec.long)
+        }
+        if not spec.is_flag {
+            sb.append(" ")
+            sb.append(_kind_name(spec.kind))
+        }
+        return sb.to_string()
+    }
+
+    fn _styled_arg_label(spec : _ArgSpec, is_colored : bool) -> string {
+        if not is_colored {
+            return self._arg_label(spec)
+        }
+        var sb : text.StringBuilder = text.StringBuilder()
+        var flag_part : string = ""
+        if spec.short != "" {
+            flag_part = flag_part + "-" + spec.short
+            if spec.long != "" {
+                flag_part = flag_part + ", "
+            }
+        }
+        if spec.long != "" {
+            flag_part = flag_part + "--" + spec.long
+        }
+
+        if self.theme.option != "" {
+            sb.append(term.format(self.theme.option + flag_part + "[/]"))
+        } else {
+            sb.append(flag_part)
+        }
+
+        if not spec.is_flag {
+            sb.append(" ")
+            var k_name : string = _kind_name(spec.kind)
+            if self.theme.option_type != "" {
+                sb.append(term.format(self.theme.option_type + k_name + "[/]"))
+            } else {
+                sb.append(k_name)
+            }
+        }
+        return sb.to_string()
+    }
+
+    /# @returns The full help text (description, usage, then sections for positionals/options/subcommands). #/
+    fn help_text() -> string {
+        var is_colored : bool = self.theme.enabled and term.is_color_enabled()
+
+        var labels : array<string> = []
+        var i : int32 = 0
+        var n : int32 = self._positionals.len()
+        while i < n {
+            labels.append(self._positionals[i].name)
+            i = i + 1
+        }
+        i = 0
+        n = self._args.len()
+        while i < n {
+            labels.append(self._arg_label(self._args[i]))
+            i = i + 1
+        }
+        i = 0
+        n = self._subcommands.len()
+        while i < n {
+            labels.append(self._subcommands[i].name)
+            i = i + 1
+        }
+
+        var width : int32 = 0
+        i = 0
+        n = labels.len()
+        while i < n {
+            if labels[i].len() > width {
+                width = labels[i].len()
+            }
+            i = i + 1
+        }
+        width = width + 2
+
+        var sb : text.StringBuilder = text.StringBuilder()
+        if is_colored and self.theme.description != "" and self._description != "" {
+            sb.append_line(term.format(self.theme.description + self._description + "[/]"))
+        } else {
+            sb.append_line(self._description)
+        }
+        sb.append_line()
+        sb.append_line(self.usage())
+
+        var sp : string = " "
+
+        if self._positionals.len() > 0 {
+            sb.append_line()
+            if is_colored and self.theme.section_header != "" {
+                sb.append_line(term.format(self.theme.section_header + "Positional arguments:[/]"))
+            } else {
+                sb.append_line("Positional arguments:")
+            }
+            i = 0
+            n = self._positionals.len()
+            while i < n {
+                sb.append("  ")
+                var raw_name : string = self._positionals[i].name
+                if is_colored and self.theme.positional != "" {
+                    sb.append(term.format(self.theme.positional + raw_name + "[/]"))
+                } else {
+                    sb.append(raw_name)
+                }
+                var pad_count : int32 = width - raw_name.len()
+                if pad_count > 0 {
+                    sb.append(sp.repeat(pad_count))
+                }
+                sb.append_line(self._positionals[i].help)
+                i = i + 1
+            }
+        }
+
+        if self._args.len() > 0 {
+            sb.append_line()
+            if is_colored and self.theme.section_header != "" {
+                sb.append_line(term.format(self.theme.section_header + "Options:[/]"))
+            } else {
+                sb.append_line("Options:")
+            }
+            i = 0
+            n = self._args.len()
+            while i < n {
+                sb.append("  ")
+                var raw_label : string = self._arg_label(self._args[i])
+                var styled_label : string = self._styled_arg_label(self._args[i], is_colored)
+                sb.append(styled_label)
+                var pad_count : int32 = width - raw_label.len()
+                if pad_count > 0 {
+                    sb.append(sp.repeat(pad_count))
+                }
+                sb.append_line(self._args[i].help)
+                i = i + 1
+            }
+        }
+
+        if self._subcommands.len() > 0 {
+            sb.append_line()
+            if is_colored and self.theme.section_header != "" {
+                sb.append_line(term.format(self.theme.section_header + "Commands:[/]"))
+            } else {
+                sb.append_line("Commands:")
+            }
+            i = 0
+            n = self._subcommands.len()
+            while i < n {
+                sb.append("  ")
+                var raw_cmd : string = self._subcommands[i].name
+                if is_colored and self.theme.command != "" {
+                    sb.append(term.format(self.theme.command + raw_cmd + "[/]"))
+                } else {
+                    sb.append(raw_cmd)
+                }
+                var pad_count : int32 = width - raw_cmd.len()
+                if pad_count > 0 {
+                    sb.append(sp.repeat(pad_count))
+                }
+                sb.append_line(self._subcommands[i].help)
+                i = i + 1
+            }
+        }
+
+        return sb.to_string()
+    }
+}

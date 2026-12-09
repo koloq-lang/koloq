@@ -1,0 +1,193 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.asm.assemble: the compatibility section, from `.package`, `.export` and `.extern` (a piece of `Assembler`, `partial class`).
+module kqtc.asm.assemble
+
+import fs
+import kqtc.names
+import kqtc.format.artifact
+import kqtc.format.compat
+import kqtc.format.object_file
+import kqtc.format.object_relocation
+import kqtc.asm.errors
+import kqtc.asm.ast
+
+/# A library of the library path with a compatibility section: its module's name and its section. #/
+class PathLibrary {
+    var module_name : string
+    var section : kqtc.format.compat.Section
+
+    fn init(module_name : string, section : kqtc.format.compat.Section) var {
+        self.module_name = module_name
+        self.section = section
+    }
+}
+
+partial class Assembler {
+    /#
+     The section of the object `o` (`compat.md` 5): `offers` is what the object exports, its
+     fingerprints computed from what it declares; `depends` is what it takes from other units,
+     each by the `.extern` that names it (a member by its type's). An `.extern … from <library>`
+     gives the library, its package and whether it is optional, and the fingerprints written
+     after `=`: a complement that writes any is whole, each of them listed and a name it leaves
+     out not. With none written, they are taken from the library's section on the library path
+     (a static or a dynamic library), every value of an enum with it, a member it does not offer
+     (offered under a parent's name) left out. An `.extern` without `from` is looked for among
+     the libraries of the path; not found, it is not listed.
+    #/
+    fn _compat(var o : kqtc.format.object_file.ObjectFile) var {
+        var r : kqtc.format.object_relocation.ObjectRelocation = o.relocation
+        var sec : kqtc.format.compat.Section = kqtc.format.compat.Section()
+        sec.package_name = self.tree.package_name
+        sec.package_version = self.tree.package_version
+        sec.offers = kqtc.format.compat.own_offers(r)
+        // the fingerprints the exports write, as written; the constants the file offers
+        var k : int32 = 0
+        while k < sec.offers.len() {
+            var offered : string = kqtc.format.compat.name_of(sec.offers[k].declaration)
+            if self.tree.export_fingerprints.contains(offered) {
+                sec.offers[k] = kqtc.format.compat.Offer(sec.offers[k].kind, offered + "#" + self.tree.export_fingerprints[offered])
+            }
+            k = k + 1
+        }
+        for var c in self.tree.constant_offers {
+            sec.offers.append(kqtc.format.compat.Offer(kqtc.format.compat.KIND_CONSTANT, c + "#" + self.tree.export_fingerprints[c]))
+        }
+        var path_libraries : array<PathLibrary> = []
+        var path_read : bool = false
+        var reported : map<string, bool> = {}
+        var whole : map<string, bool> = {}
+        for var name in kqtc.format.compat.used_names(r) {
+            var owner : string = name
+            var member : string = ""
+            if not self.tree.extern_names.contains(name) {
+                var dot : int32 = name.find(".")
+                if dot > 0 {
+                    owner = name.substring(0, dot)
+                    member = name.substring(dot + 1, name.len())
+                }
+            }
+            if self.tree.extern_names.contains(owner) and self.tree.externs[self.tree.extern_names[owner]].library != "" {
+                var x : kqtc.asm.ast.Extern = self.tree.externs[self.tree.extern_names[owner]]
+                var decls : array<string> = []
+                if x.fingerprints.len() > 0 {
+                    // a complement with fingerprints is whole (as `kqdis` prints it): each of them is
+                    // listed, once, and what it leaves out is not -- a member its library offers
+                    // under a parent's name
+                    if owner in whole {
+                        continue
+                    }
+                    whole[owner] = true
+                    for var k in x.fingerprints.keys() {
+                        decls.append((k == "" ? owner : owner + "." + k) + "#" + x.fingerprints[k])
+                    }
+                } else {
+                    if not path_read {
+                        path_libraries = self._path_libraries()
+                        path_read = true
+                    }
+                    var lib : int32 = kqtc.asm.assemble._library_named(path_libraries, x.library)
+                    if lib < 0 {
+                        if not reported.contains(x.library) {
+                            reported[x.library] = true
+                            _ = self._error(kqtc.asm.errors.LIBRARY_NOT_FOUND, x.from_tok, "no library `" + x.library + "` with a compatibility section is on the library path (`-L`): write the fingerprint of `" + name + "`, or give the library's directory")
+                        }
+                        continue
+                    }
+                    decls = kqtc.asm.assemble._depended(path_libraries[lib].section, name)
+                    if decls.len() == 0 and member != "" {
+                        // a member the library offers under a parent's name: not listed, as kqc does
+                        continue
+                    }
+                    if decls.len() == 0 {
+                        _ = self._error(kqtc.asm.errors.NOT_OFFERED, x.from_tok, "`" + x.library + "` does not offer `" + name + "`: the file was written against another version of it")
+                        continue
+                    }
+                }
+                var d : kqtc.format.compat.Dependency = sec.dependency(x.library)
+                d.package_name = x.package_name
+                d.package_version = x.package_version
+                d.optional = x.optional
+                for var decl in decls {
+                    if not d.uses.contains(decl) {
+                        d.uses.append(decl)
+                    }
+                }
+                continue
+            }
+            if self.lib_paths.len() == 0 {
+                continue
+            }
+            if not path_read {
+                path_libraries = self._path_libraries()
+                path_read = true
+            }
+            for var lib in path_libraries {
+                var decls : array<string> = kqtc.asm.assemble._depended(lib.section, name)
+                if decls.len() > 0 {
+                    var d : kqtc.format.compat.Dependency = sec.dependency(lib.module_name)
+                    d.package_name = lib.section.package_name
+                    d.package_version = lib.section.package_version
+                    for var decl in decls {
+                        if not d.uses.contains(decl) {
+                            d.uses.append(decl)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        if not sec.is_empty() {
+            o.has_compat = true
+            o.compat = sec
+        }
+    }
+
+    /# The libraries of the library path, static (`.kqs`) and dynamic (`.kqd`), that carry a compatibility section, in the order of the path, then of their names. #/
+    fn _path_libraries() -> array<PathLibrary> {
+        var out : array<PathLibrary> = []
+        for var dir in self.lib_paths {
+            if not fs.is_dir(dir) {
+                continue
+            }
+            var names : array<string> = fs.list_dir(dir)
+            names.sort()
+            for var f in names {
+                if not f.ends_with(kqtc.names.library_ext()) and not f.ends_with(kqtc.names.dynamic_ext()) {
+                    continue
+                }
+                var section : kqtc.format.compat.Section = kqtc.format.artifact.library_compat(dir + "/" + f)
+                if not section.is_empty() {
+                    out.append(PathLibrary(f.substring(0, f.len() - 4), section))
+                }
+            }
+        }
+        return out
+    }
+}
+
+/# The index of the library `name` among `libs`; -1 when it is not there. #/
+fn _library_named(libs : array<PathLibrary>, name : string) -> int32 {
+    var i : int32 = 0
+    while i < libs.len() {
+        if libs[i].module_name == name {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# The declarations of `section` that naming `name` depends on (`kqtc.format.compat.depended`): its own, and every value of an enum; empty when `section` does not offer it. #/
+fn _depended(section : kqtc.format.compat.Section, name : string) -> array<string> {
+    var used : map<string, bool> = {}
+    used[name] = true
+    var out : array<string> = kqtc.format.compat.depended(section, used)
+    // the name itself must be offered: a value alone is not what was asked for
+    for var decl in out {
+        if kqtc.format.compat.name_of(decl) == name {
+            return out
+        }
+    }
+    return []
+}

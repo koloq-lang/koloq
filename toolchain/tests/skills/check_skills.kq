@@ -1,0 +1,682 @@
+/*
+The examples of the skills the kit ships (doc/skills/<name>/SKILL.md), run in nxrepl.
+
+Usage: check_skills <skills dir> <koloq-repl> <out dir> [<skill>...]
+
+Each ```koloq block of a skill (not one whose fence says `koloq no-check`, nor one that quotes a file,
+`nx from=<path>`) becomes koloq-repl entries,
+and the skill's entries are run in one `koloq-repl --json` session, in a directory of their own:
+
+- a block is written as an assistant reads it: a whole file (`program`, `module`), or a
+  fragment that uses what earlier blocks declared. Its `program` / `module` line, its
+  `import myapp` (the package the skills take as their example) and the `myapp.` before a
+  name are dropped, as are its comments and a doc comment of the file;
+- an entry ends where its brackets close, as koloq-repl reads one; a line that lists several
+  expressions side by side (`name.upper()  name.len()`) is one entry each;
+- the imports come first, then the declarations (`fn`, `class`, `struct`, `enum`, `actor`,
+  `export`...), then the rest, each in the order of the file: a file of Koloq declares in
+  any order, a session in order.
+
+<out dir>/<skill>.txt is the transcript: each block's entries, each with what koloq-repl
+answered (its value and type, its output, its diagnostics, its exception). The exit status
+is 1 when an entry failed (an error, an exception, koloq-repl ended), else 0.
+*/
+
+program check_skills
+
+import io
+import io.file
+import fs
+import fs.temp
+import os
+import time
+import text
+import process
+import encoding.json
+
+const ANSWER_MS : int64 = 60000
+
+/# One entry and where it comes from. #/
+class Entry {
+    val block : int32
+    val line : int32
+    val code : string
+
+    fn init(block : int32, line : int32, code : string) {
+        self.block = block
+        self.line = line
+        self.code = code
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The blocks of a SKILL.md.
+// ---------------------------------------------------------------------------
+
+/# The ```koloq blocks of `md` that are checked: their first line's number, then their lines. #/
+/# A ```koloq block: the number of its first line, its lines. #/
+class Block {
+    val first : int32
+    val lines : array<string>
+
+    fn init(first : int32, lines : array<string>) {
+        self.first = first
+        self.lines = lines
+    }
+}
+
+fn nx_blocks(md : string) -> array<Block> {
+    var out : array<Block> = []
+    var lines : array<string> = md.split("\n")
+    var i : int32 = 0
+    while i < lines.len() {
+        val fence : string = lines[i].trim()
+        if fence.starts_with("```") {
+            val info : array<string> = fence.substring(3, fence.len()).trim().split(" ")
+            var body : array<string> = []
+            val first : int32 = i + 2
+            i = i + 1
+            while i < lines.len() and not lines[i].trim().starts_with("```") {
+                body.append(lines[i])
+                i = i + 1
+            }
+            // a block that quotes a file (`nx from=<path>#<region>`, the tutorial's) is checked
+            // against that file, not run
+            var quotes : bool = false
+            for var word in info {
+                if word.starts_with("from=") {
+                    quotes = true
+                }
+            }
+            if info.len() > 0 and info[0] == "koloq" and not info.contains("no-check") and not quotes {
+                out.append(Block(first, body))
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// From a block's lines to entries.
+// ---------------------------------------------------------------------------
+
+fn is_ident(c : char) -> bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+}
+
+/#
+A line without its `//` comment and without `myapp.` before a name; strings, raw strings
+and characters are kept as they are.
+#/
+fn clean(line : string) -> string {
+    var cs : array<char> = line.chars()
+    var sb : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < cs.len() {
+        val c : char = cs[i]
+        if c == '"' {
+            val raw : bool = i > 0 and cs[i - 1] == 'r' and (i < 2 or not is_ident(cs[i - 2]))
+            sb.append_char(c)
+            i = i + 1
+            while i < cs.len() and cs[i] != '"' {
+                if cs[i] == '\\' and not raw and i + 1 < cs.len() {
+                    sb.append_char(cs[i])
+                    i = i + 1
+                }
+                sb.append_char(cs[i])
+                i = i + 1
+            }
+            if i < cs.len() {
+                sb.append_char(cs[i])
+                i = i + 1
+            }
+            continue
+        }
+        if c == '\'' {
+            sb.append_char(c)
+            i = i + 1
+            while i < cs.len() and cs[i] != '\'' {
+                if cs[i] == '\\' and i + 1 < cs.len() {
+                    sb.append_char(cs[i])
+                    i = i + 1
+                }
+                sb.append_char(cs[i])
+                i = i + 1
+            }
+            if i < cs.len() {
+                sb.append_char(cs[i])
+                i = i + 1
+            }
+            continue
+        }
+        if c == '/' and i + 1 < cs.len() and cs[i + 1] == '/' {
+            break
+        }
+        if c == 'm' and (i == 0 or not is_ident(cs[i - 1])) and line.substring(i, line.len()).starts_with("myapp.") {
+            i = i + 6
+            continue
+        }
+        sb.append_char(c)
+        i = i + 1
+    }
+    return sb.to_string().rtrim()
+}
+
+/# How much a cleaned line opens brackets (`{`, `[`, `(`), strings and characters left out. #/
+fn depth_of(line : string) -> int32 {
+    var d : int32 = 0
+    var cs : array<char> = line.chars()
+    var i : int32 = 0
+    var quote : char = ' '
+    while i < cs.len() {
+        val c : char = cs[i]
+        if quote != ' ' {
+            if c == '\\' {
+                i = i + 1
+            } else if c == quote {
+                quote = ' '
+            }
+        } else if c == '"' or c == '\'' {
+            quote = c
+        } else if c == '{' or c == '[' or c == '(' {
+            d = d + 1
+        } else if c == '}' or c == ']' or c == ')' {
+            d = d - 1
+        }
+        i = i + 1
+    }
+    return d
+}
+
+/# A line of expressions side by side (two spaces or more between them, outside strings), apart. #/
+fn side_by_side(line : string) -> array<string> {
+    var out : array<string> = []
+    var cs : array<char> = line.chars()
+    var sb : text.StringBuilder = text.StringBuilder()
+    var quote : char = ' '
+    var depth : int32 = 0
+    var i : int32 = 0
+    while i < cs.len() {
+        val c : char = cs[i]
+        if quote != ' ' {
+            sb.append_char(c)
+            if c == '\\' and i + 1 < cs.len() {
+                i = i + 1
+                sb.append_char(cs[i])
+            } else if c == quote {
+                quote = ' '
+            }
+            i = i + 1
+            continue
+        }
+        if c == '"' or c == '\'' {
+            quote = c
+        } else if c == '{' or c == '[' or c == '(' {
+            depth = depth + 1
+        } else if c == '}' or c == ']' or c == ')' {
+            depth = depth - 1
+        }
+        if c == ' ' and depth == 0 and i + 1 < cs.len() and cs[i + 1] == ' ' {
+            val piece : string = sb.to_string().trim()
+            if piece.len() > 0 {
+                out.append(piece)
+            }
+            sb = text.StringBuilder()
+            while i < cs.len() and cs[i] == ' ' {
+                i = i + 1
+            }
+            continue
+        }
+        sb.append_char(c)
+        i = i + 1
+    }
+    val last : string = sb.to_string().trim()
+    if last.len() > 0 {
+        out.append(last)
+    }
+    return out
+}
+
+fn is_declaration(code : string) -> bool {
+    for var kw in ["fn ", "class ", "struct ", "enum ", "interface ", "actor ", "export ", "typedef ", "typealias ", "partial ", "exclusive ", "extension<", "virtual ", "abstract "] {
+        if code.starts_with(kw) {
+            return true
+        }
+    }
+    return false
+}
+
+/# A block's entries, its lines cleaned and gathered by brackets. #/
+fn block_entries(block : int32, first : int32, lines : array<string>, doc : bool) -> array<Entry> {
+    var out : array<Entry> = []
+    // A document (a guide chapter): an annotation line (`#native`, `#extern`...) belongs to the
+    // declaration that follows it.
+    var note : string = ""
+    var i : int32 = 0
+    var in_doc : bool = false
+    while i < lines.len() {
+        val n : int32 = first + i
+        val raw : string = lines[i].trim()
+        i = i + 1
+        // a doc comment of the file, before its `program` or `module` line
+        if in_doc {
+            if raw.ends_with("#/") {
+                in_doc = false
+            }
+            continue
+        }
+        if raw.starts_with("/#") {
+            in_doc = not raw.ends_with("#/") or raw == "/#"
+            continue
+        }
+        var line : string = clean(lines[i - 1])
+        val t : string = line.trim()
+        if t.len() == 0 or t.starts_with("program ") or t.starts_with("module ") or t == "import myapp" {
+            continue
+        }
+        if doc and t.starts_with("#") and not t.starts_with("#/") {
+            note = note + t + "\n"
+            continue
+        }
+        var depth : int32 = depth_of(line)
+        if depth > 0 or doc {
+            var parts : array<string> = [line]
+            var more_lines : bool = true
+            while more_lines {
+                while depth > 0 and i < lines.len() {
+                    val more : string = clean(lines[i])
+                    i = i + 1
+                    if more.trim().len() > 0 {
+                        parts.append(more)
+                    }
+                    depth = depth + depth_of(more)
+                }
+                // A document's expression goes on over the next line when that line starts
+                // with `.` or `|`, or this one ends with an operator.
+                more_lines = false
+                if doc and i < lines.len() {
+                    val next : string = clean(lines[i])
+                    if continues(parts[parts.len() - 1].trim(), next.trim()) {
+                        i = i + 1
+                        parts.append(next)
+                        depth = depth_of(next)
+                        more_lines = true
+                    }
+                }
+            }
+            // aligned code keeps its spaces in a document: one statement, one entry
+            out.append(Entry(block, n, note + dedent(parts)))
+            note = ""
+            continue
+        }
+        for var piece in side_by_side(t) {
+            out.append(Entry(block, n, piece))
+        }
+    }
+    return out
+}
+
+/# Whether `next` goes on the expression `prev` ends: it starts with `.`, `?.`, `??`, a `|` that is
+   not a lambda's, or `catch` (a clause of a `try` used as a value), or `prev` ends with a binary
+   operator. #/
+fn continues(prev : string, next : string) -> bool {
+    if next.len() == 0 or prev.len() == 0 or prev.starts_with("//") {
+        return false
+    }
+    if next.starts_with(".") and not next.starts_with("..") {
+        return true
+    }
+    if next.starts_with("?.") or next.starts_with("?? ") or next.starts_with("catch ") or next.starts_with("catch(") {
+        return true
+    }
+    if next.starts_with("| ") or next.starts_with("|| ") or next.starts_with("&& ") {
+        return true
+    }
+    for var op in [" +", " -", " *", " /", " %", " =", " and", " or", " |", " &", " ^", " <<", " >>", "&&", "||", "(", ",", " ??"] {
+        if prev.ends_with(op) {
+            return true
+        }
+    }
+    return false
+}
+
+/# Lines without the indentation of the first. #/
+fn dedent(parts : array<string>) -> string {
+    var lead : int32 = 0
+    while lead < parts[0].len() and parts[0].char_at(lead) == ' ' {
+        lead = lead + 1
+    }
+    var out : array<string> = []
+    for var p in parts {
+        var cut : int32 = 0
+        while cut < lead and cut < p.len() and p.char_at(cut) == ' ' {
+            cut = cut + 1
+        }
+        out.append(p.substring(cut, p.len()))
+    }
+    return out.join("\n")
+}
+
+/# The imports, then the declarations, then the rest. A document keeps more of its order: its
+   imports, then block by block in the order read: a block's types, then its constants, then
+   the rest in the order written (a variable, a function and a statement keep their order). #/
+fn ordered(entries : array<Entry>, doc : bool) -> array<Entry> {
+    if doc {
+        return ordered_doc(entries)
+    }
+    var imports : array<Entry> = []
+    var decls : array<Entry> = []
+    var rest : array<Entry> = []
+    for var e in entries {
+        if e.code.starts_with("import ") {
+            imports.append(e)
+        } else if is_declaration(e.code) {
+            decls.append(e)
+        } else {
+            rest.append(e)
+        }
+    }
+    var out : array<Entry> = imports
+    out.extend(decls)
+    out.extend(rest)
+    return out
+}
+
+/# The kind of a document's entry: 0 import, 1 type, 2 constant, 3 the rest (variables, functions, statements), in order. #/
+fn doc_rank(code : string) -> int32 {
+    var c : string = code
+    while c.starts_with("#") {
+        val nl : int32 = c.find("\n", 0, c.len())
+        if nl < 0 {
+            return 4
+        }
+        c = c.substring(nl + 1, c.len())
+    }
+    if c.starts_with("export ") {
+        c = c.substring(7, c.len())
+    }
+    if c.starts_with("import ") {
+        return 0
+    }
+    for var kw in ["class ", "struct ", "enum ", "interface ", "actor ", "typedef ", "typealias ", "partial ", "exclusive ", "extension<", "virtual ", "abstract ", "required "] {
+        if c.starts_with(kw) {
+            return 1
+        }
+    }
+    if c.starts_with("const ") {
+        return 2
+    }
+    return 3
+}
+
+fn ordered_doc(entries : array<Entry>) -> array<Entry> {
+    // The imports of the whole document first; then block by block, in the order read.
+    var out : array<Entry> = []
+    for var e in entries {
+        if doc_rank(e.code) == 0 {
+            out.append(e)
+        }
+    }
+    var i : int32 = 0
+    while i < entries.len() {
+        var j : int32 = i
+        while j < entries.len() and entries[j].block == entries[i].block {
+            j = j + 1
+        }
+        var rank : int32 = 1
+        while rank <= 3 {
+            var k : int32 = i
+            while k < j {
+                if doc_rank(entries[k].code) == rank {
+                    out.append(entries[k])
+                }
+                k = k + 1
+            }
+            rank = rank + 1
+        }
+        i = j
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The session.
+// ---------------------------------------------------------------------------
+
+/# One `koloq-repl --json` process. #/
+class Repl {
+    var child : process.Child
+    var pending : string
+    var next_id : int64
+    var stray : string
+
+    fn init(nxrepl : string, dir : string) {
+        var cmd : process.Command = process.Command.create(nxrepl).arg("--json")
+        _ = cmd.current_dir(dir)
+        // HOME in the session's directory: an example that reads it gives a path the transcript normalises.
+        _ = cmd.env("HOME", dir)
+        _ = cmd.stdin(process.Stdio.PIPE)
+        _ = cmd.stdout(process.Stdio.PIPE)
+        self.child = cmd.start()
+        self.pending = ""
+        self.next_id = 0
+        self.stray = ""
+    }
+
+    /# The next line koloq-repl writes; "" when it ended or nothing came in time. An answer holds
+    what its entry printed, so a line can be megabytes long: the pieces are kept apart and
+    joined once, each searched for the end of the line as it comes. #/
+    fn read_line() var -> string {
+        var start : time.Instant = time.monotonic()
+        if not self.pending.contains("\n") {
+            var parts : array<string> = [self.pending]
+            var ended : bool = false
+            while not ended {
+                val left : int64 = ANSWER_MS - start.elapsed().as_millis()
+                if left <= 0 or not self.child.stdout_ready(time.Duration.from_millis(left)) {
+                    return ""
+                }
+                val chunk : string = self.child.stdout().read(65536)
+                if chunk.len() == 0 {
+                    return ""
+                }
+                parts.append(chunk)
+                ended = chunk.contains("\n")
+            }
+            self.pending = parts.join("")
+        }
+        val at : int32 = self.pending.find("\n")
+        val line : string = self.pending.substring(0, at)
+        self.pending = self.pending.substring(at + 1, self.pending.len())
+        return line
+    }
+
+    fn ask(code : string) var -> string {
+        self.next_id = self.next_id + 1
+        var req : encoding.json.JsonValue = encoding.json.json_object()
+        req.set("id", encoding.json.json_int(self.next_id))
+        req.set("entry", encoding.json.json_string(code))
+        var w = self.child.stdin()
+        _ = w.write(encoding.json.stringify(req) + "\n")
+        w.flush()
+        // An answer is one JSON line; a line that is not one (what an actor printed after its
+        // entry ended) is kept apart, so the session stays in step with its answers.
+        var line : string = self.read_line()
+        while line.len() > 0 and not line.trim().starts_with("{{") {
+            self.stray = self.stray + line + "\n"
+            line = self.read_line()
+        }
+        return line
+    }
+
+    fn close() var {
+        try {
+            self.child.kill()
+            _ = self.child.wait_timeout(time.Duration.from_millis(2000))
+        } catch (e : root.Exception) {
+        }
+    }
+}
+
+/#
+A transcript line the same from one run to the next: the session's directory as `<DIR>`,
+also as the system resolves it (macOS's `/var` is `/private/var`, which an example that
+reads its working directory prints), the path of `kqrepl.kqx` (an example that prints
+`os.args()`) as `<NXREPL>`.
+#/
+fn normalised(s : string, dir : string, resolved : string) -> string {
+    var out : string = s
+    if resolved != "" and resolved != dir {
+        out = out.replace(resolved, "<DIR>")
+    }
+    out = out.replace(dir, "<DIR>")
+    var at : int32 = out.find("kqrepl.kqx\"")
+    while at >= 0 {
+        var start : int32 = at
+        while start > 0 and out.char_at(start - 1) != '"' {
+            start = start - 1
+        }
+        out = out.substring(0, start) + "<NXREPL>" + out.substring(at + 10, out.len())
+        at = out.find("kqrepl.kqx\"")
+    }
+    return out
+}
+
+fn indented(prefix : string, s : string) -> string {
+    var out : array<string> = []
+    for var l in s.rtrim().split("\n") {
+        out.append(prefix + l)
+    }
+    return out.join("\n")
+}
+
+/# Run one skill's examples; its transcript to `out_file`; the number of entries that failed. #/
+fn check_skill(name : string, md_file : string, nxrepl : string, out_file : string, doc : bool) -> int32 {
+    var entries : array<Entry> = []
+    var b : int32 = 0
+    val md : string = io.file.read_file(md_file)
+    var blocks : array<Block> = nx_blocks(md)
+    for var blk in blocks {
+        b = b + 1
+        entries.extend(block_entries(b, blk.first, blk.lines, doc))
+    }
+    var log : array<string> = []
+    log.append("# " + name + ": " + b.to_string() + " block(s), " + entries.len().to_string() + " entr" + (entries.len() == 1 ? "y" : "ies"))
+    if entries.len() == 0 {
+        io.file.write_file(out_file, log.join("\n") + "\n")
+        return 0
+    }
+    var dir : fs.temp.TempDir = fs.temp.create_dir("nxskill_", "", "", true)
+    val resolved : string = fs.real_path(dir.path)
+    var repl : Repl = Repl(nxrepl, dir.path)
+    var failed : int32 = 0
+    val hello : string = repl.read_line()
+    if not hello.contains("\"koloq-repl\"") {
+        log.append("! koloq-repl did not start")
+        io.file.write_file(out_file, log.join("\n") + "\n")
+        repl.close()
+        dir.remove()
+        return 1
+    }
+    for var e in ordered(entries, doc) {
+        log.append("")
+        log.append("[block " + e.block.to_string() + ", line " + e.line.to_string() + "]")
+        log.append(indented("> ", e.code))
+        val answer : string = repl.ask(e.code)
+        if repl.stray.len() > 0 {
+            log.append(indented("~ ", repl.stray.trim()))
+            repl.stray = ""
+        }
+        if answer.len() == 0 {
+            log.append("! koloq-repl ended or did not answer")
+            failed = failed + 1
+            break
+        }
+        var a : encoding.json.JsonValue = encoding.json.json_object()
+        try {
+            a = encoding.json.parse(answer)
+        } catch (pe : root.Exception) {
+            log.append("! koloq-repl answered with a line that is not JSON: " + answer)
+            failed = failed + 1
+            continue
+        }
+        val kind : string = a.get("kind").as_string()
+        var bad : bool = kind == "error" or kind == "exception"
+        if a.has("value") {
+            log.append("= " + a.get("value").as_string() + " : " + a.get("type").as_string())
+        }
+        if a.get("stdout").as_string().len() > 0 {
+            log.append(indented("| ", a.get("stdout").as_string()))
+        }
+        if a.get("stderr").as_string().len() > 0 {
+            log.append(indented("| stderr: ", a.get("stderr").as_string()))
+        }
+        val diags : encoding.json.JsonValue = a.get("diagnostics")
+        var k : int32 = 0
+        while k < diags.len() {
+            val d : encoding.json.JsonValue = diags.at(k)
+            val sev : string = d.get("severity").as_string()
+            if sev == "error" {
+                bad = true
+            }
+            log.append("! " + sev + "[" + d.get("code").as_string() + "] line " + d.get("line").as_int().to_string() + ": " + d.get("message").as_string())
+            k = k + 1
+        }
+        if a.has("exception") {
+            log.append("! exception: " + a.get("exception").get("message").as_string())
+        }
+        if bad {
+            failed = failed + 1
+        }
+    }
+    repl.close()
+    dir.remove()
+    log.append("")
+    log.append("# " + name + ": " + failed.to_string() + " failed")
+    io.file.write_file(out_file, normalised(log.join("\n"), dir.path, resolved) + "\n")
+    return failed
+}
+
+fn main() -> int32 {
+    val args : array<string> = os.args()
+    if args.len() < 4 {
+        io.eprintln("usage: check_skills <skills dir> <koloq-repl> <out dir> [<skill>...]")
+        return 2
+    }
+    val skills_dir : string = args[1]
+    val nxrepl : string = args[2]
+    val out_dir : string = args[3]
+    var names : array<string> = []
+    if args.len() > 4 {
+        var i : int32 = 4
+        while i < args.len() {
+            names.append(args[i])
+            i = i + 1
+        }
+    } else {
+        for var n in fs.list_dir(skills_dir) {
+            if fs.is_file(skills_dir + "/" + n + "/SKILL.md") {
+                names.append(n)
+            }
+        }
+        names.sort()
+    }
+    var total : int32 = 0
+    for var n in names {
+        // A name ending in .md is a document of its own (a guide chapter): its transcript is
+        // named after the file.
+        var md : string = skills_dir + "/" + n + "/SKILL.md"
+        var label : string = n
+        if n.ends_with(".md") {
+            md = n
+            val parts : array<string> = n.split("/")
+            label = parts[parts.len() - 1]
+            label = label.substring(0, label.len() - 3)
+        }
+        val f : int32 = check_skill(label, md, nxrepl, out_dir + "/" + label + ".txt", n.ends_with(".md"))
+        io.println(label + ": " + (f == 0 ? "ok" : f.to_string() + " failed"))
+        total = total + f
+    }
+    return total == 0 ? 0 : 1
+}

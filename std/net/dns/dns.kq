@@ -1,0 +1,814 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Explicit DNS resolution (RFC 1035) - sub-module `net.dns`. Where
+`net.addr.resolve` only returns A/AAAA via `getaddrinfo`, this queries a DNS
+server directly and exposes MX, TXT, SRV, NS, CNAME, PTR too. Explicit import:
+`import net.dns`.
+
+Pure Koloq: the DNS message is encoded / decoded by hand (byte shifts, like
+`net.websocket` - no `encoding.binary` import). Transport is UDP on `net.socket`;
+an EDNS0 OPT record advertises a 4096-byte UDP payload. A truncated (`TC`)
+response raises `DnsException` (no TCP fallback in v1).
+
+Default server: `1.1.1.1` (overridable per call).
+@since 1.0
+#/
+module net.dns
+
+#require(library="base.kqs")
+import root
+import stdext
+import net.addr
+import net.socket
+import net
+import time
+import text
+import convert
+import sort
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/#
+DNS record type.
+@since 1.0
+#/
+export enum RecordType {
+    A, AAAA, CNAME, MX, TXT, NS, SRV, PTR, SOA
+}
+
+/#
+An MX record.
+@field preference  Priority (lower = preferred).
+@field exchange    Mail-server hostname.
+@since 1.0
+#/
+export struct MxRecord {
+    preference : uint16,
+    exchange   : string
+}
+
+/#
+An SRV record.
+@field priority  Priority (lower = preferred).
+@field weight    Relative weight at equal priority.
+@field port      Service port.
+@field target    Target hostname.
+@since 1.0
+#/
+export struct SrvRecord {
+    priority : uint16,
+    weight   : uint16,
+    port     : uint16,
+    target   : string
+}
+
+/#
+DNS error: malformed response, a non-zero `RCODE` (NXDOMAIN, SERVFAIL...), a
+timeout, a truncated response, or a typed accessor used on the wrong record type.
+@since 1.0
+#/
+export class DnsException extends root.Exception {
+    /# Builds the DNS exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+One answer record.
+@since 1.0
+#/
+export class DnsRecord {
+    private var rtype : enum RecordType
+    private var rname : string
+    private var rttl : uint32
+    private var rtext : string
+    private var mx_pref : int32
+    private var srv_prio : int32
+    private var srv_weight : int32
+    private var srv_port : int32
+
+    /#
+    Builds a record.
+    @param rtype       The record type.
+    @param rname       The owner name.
+    @param rttl        The TTL in seconds.
+    @param rtext       The primary textual value.
+    @param mx_pref     MX preference (0 unless MX).
+    @param srv_prio    SRV priority (0 unless SRV).
+    @param srv_weight  SRV weight (0 unless SRV).
+    @param srv_port    SRV port (0 unless SRV).
+    #/
+    fn init(rtype : enum RecordType, rname : string, rttl : uint32, rtext : string,
+            mx_pref : int32, srv_prio : int32, srv_weight : int32, srv_port : int32) {
+        self.rtype = rtype
+        self.rname = rname
+        self.rttl = rttl
+        self.rtext = rtext
+        self.mx_pref = mx_pref
+        self.srv_prio = srv_prio
+        self.srv_weight = srv_weight
+        self.srv_port = srv_port
+    }
+
+    /# The record type. @returns  The type. #/
+    fn record_type() -> enum RecordType {
+        return self.rtype
+    }
+
+    /# The owner name. @returns  The name. #/
+    fn name() -> string {
+        return self.rname
+    }
+
+    /# The TTL in seconds. @returns  The TTL. #/
+    fn ttl() -> uint32 {
+        return self.rttl
+    }
+
+    /#
+    Textual value: an IP for A/AAAA, a name for CNAME/NS/PTR, the joined text for
+    TXT, `exchange` for MX, `target` for SRV.
+    @returns  The value.
+    #/
+    fn text() -> string {
+        return self.rtext
+    }
+
+    /#
+    This record as an `MxRecord`.
+    @returns  The MX view.
+    @throws DnsException  If this record is not an MX record.
+    #/
+    fn as_mx() -> struct MxRecord {
+        if self.rtype != enum RecordType.MX {
+            throw DnsException()
+        }
+        return { preference: cast<uint16>(self.mx_pref), exchange: self.rtext }
+    }
+
+    /#
+    This record as an `SrvRecord`.
+    @returns  The SRV view.
+    @throws DnsException  If this record is not an SRV record.
+    #/
+    fn as_srv() -> struct SrvRecord {
+        if self.rtype != enum RecordType.SRV {
+            throw DnsException()
+        }
+        return {
+            priority: cast<uint16>(self.srv_prio),
+            weight: cast<uint16>(self.srv_weight),
+            port: cast<uint16>(self.srv_port),
+            target: self.rtext
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire type numbers
+// ---------------------------------------------------------------------------
+
+const __DEFAULT_SERVER : string = "1.1.1.1"
+
+fn __type_number(rtype : enum RecordType) -> int32 {
+    if rtype == enum RecordType.A {
+        return 1
+    }
+    if rtype == enum RecordType.NS {
+        return 2
+    }
+    if rtype == enum RecordType.CNAME {
+        return 5
+    }
+    if rtype == enum RecordType.SOA {
+        return 6
+    }
+    if rtype == enum RecordType.PTR {
+        return 12
+    }
+    if rtype == enum RecordType.MX {
+        return 15
+    }
+    if rtype == enum RecordType.TXT {
+        return 16
+    }
+    if rtype == enum RecordType.AAAA {
+        return 28
+    }
+    return 33
+}
+
+fn __type_from_number(n : int32) -> enum RecordType {
+    if n == 1 {
+        return enum RecordType.A
+    }
+    if n == 2 {
+        return enum RecordType.NS
+    }
+    if n == 5 {
+        return enum RecordType.CNAME
+    }
+    if n == 6 {
+        return enum RecordType.SOA
+    }
+    if n == 12 {
+        return enum RecordType.PTR
+    }
+    if n == 15 {
+        return enum RecordType.MX
+    }
+    if n == 16 {
+        return enum RecordType.TXT
+    }
+    if n == 28 {
+        return enum RecordType.AAAA
+    }
+    return enum RecordType.SRV
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+fn __u16(buf : array<uint8>, i : int32) -> int32 {
+    return (cast<int32>(buf[i]) << 8) | cast<int32>(buf[i + 1])
+}
+
+fn __u32(buf : array<uint8>, i : int32) -> uint32 {
+    var v : int64 = 0
+    var k : int32 = 0
+    while k < 4 {
+        v = (v << 8) | cast<int64>(cast<int32>(buf[i + k]))
+        k = k + 1
+    }
+    return cast<uint32>(v)
+}
+
+fn __push_u16(var buf : array<uint8>, v : int32) var {
+    buf.append(cast<uint8>((v >> 8) & 255))
+    buf.append(cast<uint8>(v & 255))
+}
+
+fn __push_u32(var buf : array<uint8>, v : int64) var {
+    buf.append(cast<uint8>((v >> 24) & 255))
+    buf.append(cast<uint8>((v >> 16) & 255))
+    buf.append(cast<uint8>((v >> 8) & 255))
+    buf.append(cast<uint8>(v & 255))
+}
+
+fn __push_name(var buf : array<uint8>, name : string) var {
+    // A name beyond ASCII goes in its ASCII form, as every resolver expects it.
+    var trimmed : string = ""
+    try {
+        trimmed = net.host_to_ascii(name)
+    } catch (e : net.NetException) {
+        var bad : DnsException = DnsException()
+        bad.message = e.message
+        throw bad
+    }
+    if trimmed.ends_with(".") {
+        trimmed = trimmed.substring(0, trimmed.len() - 1)
+    }
+    if trimmed.len() > 0 {
+        var labels : array<string> = trimmed.split(".")
+        var i : int32 = 0
+        while i < labels.len() {
+            var lbl : string = labels[i]
+            var lb : array<uint8> = lbl.bytes()
+            buf.append(cast<uint8>(lb.len() & 63))
+            var j : int32 = 0
+            while j < lb.len() {
+                buf.append(lb[j])
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+    buf.append(0)
+}
+
+// ---------------------------------------------------------------------------
+// Name decoding (with RFC 1035 compression pointers)
+// ---------------------------------------------------------------------------
+
+struct __NameRes {
+    name : string,
+    next : int32
+}
+
+fn __read_name(msg : array<uint8>, start : int32) -> struct __NameRes {
+    var out : text.StringBuilder = text.StringBuilder()
+    var first : bool = true
+    var pos : int32 = start
+    var after : int32 = -1
+    var jumps : int32 = 0
+
+    var going : bool = true
+    while going {
+        if pos < 0 or pos >= msg.len() {
+            throw DnsException()
+        }
+        var len : int32 = cast<int32>(msg[pos])
+        if len == 0 {
+            if after < 0 {
+                after = pos + 1
+            }
+            going = false
+        } else if (len & 192) == 192 {
+            if pos + 1 >= msg.len() {
+                throw DnsException()
+            }
+            var offset : int32 = ((len & 63) << 8) | cast<int32>(msg[pos + 1])
+            if after < 0 {
+                after = pos + 2
+            }
+            pos = offset
+            jumps = jumps + 1
+            if jumps > 32 {
+                throw DnsException()
+            }
+        } else {
+            pos = pos + 1
+            if pos + len > msg.len() {
+                throw DnsException()
+            }
+            if not first {
+                out.append(".")
+            }
+            first = false
+            var k : int32 = 0
+            while k < len {
+                out.append_char(cast<char>(msg[pos + k]))
+                k = k + 1
+            }
+            pos = pos + len
+        }
+    }
+    return { name: out.to_string(), next: after }
+}
+
+fn __skip_name(msg : array<uint8>, start : int32) -> int32 {
+    var r : struct __NameRes = __read_name(msg, start)
+    return r.next
+}
+
+// ---------------------------------------------------------------------------
+// RDATA decoding
+// ---------------------------------------------------------------------------
+
+fn __ipv4(msg : array<uint8>, pos : int32) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < 4 {
+        if i > 0 {
+            out.append(".")
+        }
+        var bv : int32 = cast<int32>(msg[pos + i])
+        out.append(bv.to_string())
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+fn __ipv6(msg : array<uint8>, pos : int32) -> string {
+    var hexd : string = "0123456789abcdef"
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = 0
+    while i < 8 {
+        if i > 0 {
+            out.append(":")
+        }
+        var hi : int32 = cast<int32>(msg[pos + i * 2])
+        var lo : int32 = cast<int32>(msg[pos + i * 2 + 1])
+        out.append_char(hexd.char_at((hi >> 4) & 15))
+        out.append_char(hexd.char_at(hi & 15))
+        out.append_char(hexd.char_at((lo >> 4) & 15))
+        out.append_char(hexd.char_at(lo & 15))
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+fn __txt(msg : array<uint8>, pos : int32, rdlen : int32) -> string {
+    var out : text.StringBuilder = text.StringBuilder()
+    var p : int32 = pos
+    var limit : int32 = pos + rdlen
+    while p < limit {
+        var slen : int32 = cast<int32>(msg[p])
+        p = p + 1
+        var k : int32 = 0
+        while k < slen and p + k < limit {
+            out.append_char(cast<char>(msg[p + k]))
+            k = k + 1
+        }
+        p = p + slen
+    }
+    return out.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Query
+// ---------------------------------------------------------------------------
+
+fn __build_query(name : string, qtype : int32) -> array<uint8> {
+    var q : array<uint8> = []
+    // header: id=0x2A2A, RD=1, QD=1, AN=0, NS=0, AR=1 (EDNS0)
+    __push_u16(q, 10_794)
+    __push_u16(q, 256)
+    __push_u16(q, 1)
+    __push_u16(q, 0)
+    __push_u16(q, 0)
+    __push_u16(q, 1)
+    // question
+    __push_name(q, name)
+    __push_u16(q, qtype)
+    __push_u16(q, 1)
+    // EDNS0 OPT: root name, type 41, class = 4096 UDP size, ttl 0, rdlen 0
+    q.append(0)
+    __push_u16(q, 41)
+    __push_u16(q, 4096)
+    __push_u32(q, 0)
+    __push_u16(q, 0)
+    return q
+}
+
+fn __count_colons(s : string) -> int32 {
+    var n : int32 = 0
+    var i : int32 = 0
+    while i < s.len() {
+        if s.char_at(i) == ':' {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+fn __server_addr(server : string) -> struct net.addr.SocketAddr {
+    var host : string = server
+    var port : int32 = 53
+    var colon : int32 = cast<int32>(server.find(":"))
+    var colons : int32 = __count_colons(server)
+    if colon >= 0 and colons == 1 {
+        // "ip:port" (exactly one ':' -> not an IPv6 literal)
+        host = server.substring(0, colon)
+        var ps : string = server.substring(colon + 1, server.len())
+        port = ps.parse_int32()
+    }
+    var version : enum net.addr.IpVersion = enum net.addr.IpVersion.V4
+    if host.find(":") >= 0 {
+        version = enum net.addr.IpVersion.V6
+    }
+    return { ip: { text: host, version: version }, port: cast<uint16>(port) }
+}
+
+fn __transact(query_bytes : array<uint8>, server : string) -> array<uint8> {
+    var addr : struct net.addr.SocketAddr = __server_addr(server)
+    var fam : enum net.socket.AddressFamily = enum net.socket.AddressFamily.INET
+    if addr.ip.version == enum net.addr.IpVersion.V6 {
+        fam = enum net.socket.AddressFamily.INET6
+    }
+    var sock : net.socket.Socket = net.socket.Socket.create(fam, enum net.socket.SocketType.DGRAM)
+    try {
+        sock.set_timeout(time.Duration.from_millis(5000))
+        var sent : int32 = sock.send_to(query_bytes, addr)
+        if sent <= 0 {
+            throw DnsException()
+        }
+        var dg : struct net.addr.Datagram = sock.recv_from(4096)
+        sock.close()
+        return dg.data
+    } catch (e : net.socket.SocketException) {
+        try {
+            sock.close()
+        } catch {
+        }
+        throw DnsException()
+    }
+}
+
+fn __parse_response(msg : array<uint8>, want : enum RecordType) -> array<DnsRecord> {
+    var out : array<DnsRecord> = []
+    if msg.len() < 12 {
+        throw DnsException()
+    }
+    var flags : int32 = __u16(msg, 2)
+    if (flags & 512) != 0 {
+        // TC (truncated) - v1 has no TCP fallback.
+        throw DnsException()
+    }
+    var rcode : int32 = flags & 15
+    if rcode != 0 {
+        throw DnsException()
+    }
+    var qdcount : int32 = __u16(msg, 4)
+    var ancount : int32 = __u16(msg, 6)
+
+    var pos : int32 = 12
+    var qi : int32 = 0
+    while qi < qdcount {
+        pos = __skip_name(msg, pos) + 4
+        qi = qi + 1
+    }
+
+    var ai : int32 = 0
+    while ai < ancount {
+        var nr : struct __NameRes = __read_name(msg, pos)
+        pos = nr.next
+        if pos + 10 > msg.len() {
+            throw DnsException()
+        }
+        var rtype_n : int32 = __u16(msg, pos)
+        var rttl : uint32 = __u32(msg, pos + 4)
+        var rdlen : int32 = __u16(msg, pos + 8)
+        var rdata_pos : int32 = pos + 10
+        if rdata_pos + rdlen > msg.len() {
+            throw DnsException()
+        }
+
+        var rt : enum RecordType = __type_from_number(rtype_n)
+        var rtext : string = ""
+        var mx_pref : int32 = 0
+        var srv_prio : int32 = 0
+        var srv_weight : int32 = 0
+        var srv_port : int32 = 0
+
+        if rtype_n == 1 {
+            if rdlen == 4 {
+                rtext = __ipv4(msg, rdata_pos)
+            }
+        } else if rtype_n == 28 {
+            if rdlen == 16 {
+                rtext = __ipv6(msg, rdata_pos)
+            }
+        } else if rtype_n == 5 or rtype_n == 2 or rtype_n == 12 {
+            var n2 : struct __NameRes = __read_name(msg, rdata_pos)
+            rtext = n2.name
+        } else if rtype_n == 15 {
+            mx_pref = __u16(msg, rdata_pos)
+            var mn : struct __NameRes = __read_name(msg, rdata_pos + 2)
+            rtext = mn.name
+        } else if rtype_n == 16 {
+            rtext = __txt(msg, rdata_pos, rdlen)
+        } else if rtype_n == 33 {
+            srv_prio = __u16(msg, rdata_pos)
+            srv_weight = __u16(msg, rdata_pos + 2)
+            srv_port = __u16(msg, rdata_pos + 4)
+            var sn : struct __NameRes = __read_name(msg, rdata_pos + 6)
+            rtext = sn.name
+        }
+
+        pos = rdata_pos + rdlen
+
+        var keep : bool = true
+        if want != enum RecordType.SOA {
+            keep = rt == want
+        }
+        if keep {
+            out.append(DnsRecord(rt, nr.name, rttl, rtext, mx_pref, srv_prio, srv_weight, srv_port))
+        }
+        ai = ai + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/#
+Generic query against a chosen DNS server (`"8.8.8.8"` or `"ip:port"`).
+@param name    The name to resolve.
+@param rtype   The record type.
+@param server  The DNS server address.
+@returns  The matching answer records.
+@throws DnsException  On a malformed response, a non-zero RCODE, a timeout, or truncation.
+@since 1.0
+#/
+export fn query_with(name : string, rtype : enum RecordType, server : string) -> array<DnsRecord> {
+    var qbytes : array<uint8> = __build_query(name, __type_number(rtype))
+    var resp : array<uint8> = __transact(qbytes, server)
+    return __parse_response(resp, rtype)
+}
+
+/#
+Generic query against the default DNS server (`1.1.1.1`).
+@param name   The name to resolve.
+@param rtype  The record type.
+@returns  The matching answer records.
+@throws DnsException  On failure.
+@since 1.0
+#/
+export fn query(name : string, rtype : enum RecordType) -> array<DnsRecord> {
+    return query_with(name, rtype, __DEFAULT_SERVER)
+}
+
+fn __texts(recs : array<DnsRecord>) -> array<string> {
+    var out : array<string> = []
+    var i : int32 = 0
+    while i < recs.len() {
+        out.append(recs[i].text())
+        i = i + 1
+    }
+    return out
+}
+
+/#
+IPv4 (`A`) addresses of a hostname.
+@param hostname  The hostname.
+@returns  The addresses (textual).
+@throws DnsException  On failure / NXDOMAIN.
+@since 1.0
+#/
+export fn resolve_a(hostname : string) -> array<string> {
+    return __texts(query(hostname, enum RecordType.A))
+}
+
+/#
+IPv6 (`AAAA`) addresses of a hostname.
+@param hostname  The hostname.
+@returns  The addresses (textual).
+@throws DnsException  On failure.
+@since 1.0
+#/
+export fn resolve_aaaa(hostname : string) -> array<string> {
+    return __texts(query(hostname, enum RecordType.AAAA))
+}
+
+/#
+The `CNAME` target of a name, or the empty string if there is none.
+@param hostname  The name.
+@returns  The canonical name, or `""`.
+@throws DnsException  On failure.
+@since 1.0
+#/
+export fn resolve_cname(hostname : string) -> string {
+    var recs : array<DnsRecord> = query(hostname, enum RecordType.CNAME)
+    if recs.len() == 0 {
+        return ""
+    }
+    return recs[0].text()
+}
+
+/#
+Converts MX answer records to `MxRecord`s, sorted by ascending preference.
+@param records  MX answer records (e.g. from `query` / `query_with`).
+@returns  The MX views, sorted.
+@throws DnsException  If a record is not an MX record.
+@since 1.0
+#/
+fn __mx_cmp(x : struct MxRecord, y : struct MxRecord) -> enum root.Ordering {
+    var xp : int32 = cast<int32>(x.preference)
+    var yp : int32 = cast<int32>(y.preference)
+    if xp < yp {
+        return enum root.Ordering.LESS
+    }
+    if xp > yp {
+        return enum root.Ordering.GREATER
+    }
+    return enum root.Ordering.EQUAL
+}
+
+export fn mx_records(records : array<DnsRecord>) -> array<struct MxRecord> {
+    var raw : array<struct MxRecord> = []
+    var i : int32 = 0
+    while i < records.len() {
+        raw.append(records[i].as_mx())
+        i = i + 1
+    }
+    return sort.sorted_by(raw, __mx_cmp)
+}
+
+/#
+Mail servers (`MX`) of a domain, sorted by ascending preference.
+@param domain  The domain.
+@returns  The MX records.
+@throws DnsException  On failure.
+@since 1.0
+#/
+export fn resolve_mx(domain : string) -> array<struct MxRecord> {
+    return mx_records(query(domain, enum RecordType.MX))
+}
+
+/#
+`TXT` values of a name (one entry per record).
+@param name  The name.
+@returns  The text values.
+@throws DnsException  On failure.
+@since 1.0
+#/
+export fn resolve_txt(name : string) -> array<string> {
+    return __texts(query(name, enum RecordType.TXT))
+}
+
+/#
+Converts SRV answer records to `SrvRecord`s, sorted by ascending priority.
+@param records  SRV answer records (e.g. from `query` / `query_with`).
+@returns  The SRV views, sorted.
+@throws DnsException  If a record is not an SRV record.
+@since 1.0
+#/
+fn __srv_cmp(x : struct SrvRecord, y : struct SrvRecord) -> enum root.Ordering {
+    var xp : int32 = cast<int32>(x.priority)
+    var yp : int32 = cast<int32>(y.priority)
+    if xp < yp {
+        return enum root.Ordering.LESS
+    }
+    if xp > yp {
+        return enum root.Ordering.GREATER
+    }
+    return enum root.Ordering.EQUAL
+}
+
+export fn srv_records(records : array<DnsRecord>) -> array<struct SrvRecord> {
+    var raw : array<struct SrvRecord> = []
+    var i : int32 = 0
+    while i < records.len() {
+        raw.append(records[i].as_srv())
+        i = i + 1
+    }
+    return sort.sorted_by(raw, __srv_cmp)
+}
+
+/#
+`SRV` records of a name (`_svc._proto.domain`), sorted by ascending priority.
+@param name  The SRV name.
+@returns  The SRV records.
+@throws DnsException  On failure.
+@since 1.0
+#/
+export fn resolve_srv(name : string) -> array<struct SrvRecord> {
+    return srv_records(query(name, enum RecordType.SRV))
+}
+
+/#
+Name servers (`NS`) of a domain.
+@param domain  The domain.
+@returns  The name-server hostnames.
+@throws DnsException  On failure.
+@since 1.0
+#/
+export fn resolve_ns(domain : string) -> array<string> {
+    return __texts(query(domain, enum RecordType.NS))
+}
+
+/#
+Reverse resolution: the `PTR` hostnames for an IP address (v4 or v6).
+@param ip  The IP address (textual).
+@returns  The associated hostnames.
+@throws DnsException  On failure.
+@since 1.0
+#/
+export fn resolve_ptr(ip : string) -> array<string> {
+    return __texts(query(__reverse_name(ip), enum RecordType.PTR))
+}
+
+fn __reverse_name(ip : string) -> string {
+    if ip.find(":") >= 0 {
+        // IPv6: expand, nibble-reverse, append ip6.arpa
+        return __reverse_ipv6(ip)
+    }
+    var parts : array<string> = ip.split(".")
+    var out : text.StringBuilder = text.StringBuilder()
+    var i : int32 = parts.len() - 1
+    while i >= 0 {
+        out.append(parts[i])
+        out.append(".")
+        i = i - 1
+    }
+    out.append("in-addr.arpa")
+    return out.to_string()
+}
+
+fn __reverse_ipv6(ip : string) -> string {
+    // Minimal: only handles fully-written groups (no "::" compression).
+    var groups : array<string> = ip.split(":")
+    var hexd : string = "0123456789abcdef"
+    var nibbles : text.StringBuilder = text.StringBuilder()
+    var full : text.StringBuilder = text.StringBuilder()
+    var g : int32 = 0
+    while g < groups.len() {
+        var grp : string = groups[g]
+        var pad : int32 = 4 - grp.len()
+        var p : int32 = 0
+        while p < pad {
+            full.append("0")
+            p = p + 1
+        }
+        full.append(grp)
+        g = g + 1
+    }
+    var s : string = full.to_string().lower()
+    var i : int32 = s.len() - 1
+    while i >= 0 {
+        nibbles.append_char(s.char_at(i))
+        nibbles.append(".")
+        i = i - 1
+    }
+    nibbles.append("ip6.arpa")
+    return nibbles.to_string()
+}

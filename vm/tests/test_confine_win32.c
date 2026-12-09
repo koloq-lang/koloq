@@ -1,0 +1,417 @@
+/* Copyright (c) 2026 Koloq contributors
+ * SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* kqvm-confine.exe (src/launcher/kqvm_confine_win32.c), run for real. In kqvm's place it starts
+ * confine_probe_win32, which tries one thing and says what became of it:
+ *   - refused: reading outside --read, writing outside --temp (and in --read), a child process,
+ *     a network connection on the loopback (which the same probe makes unconfined), a handle
+ *     the caller did not give, memory past --memory;
+ *   - allowed: reading in --read, writing in --temp, speaking on the --channel socket;
+ *   - the refusal codes Windows has: KQVM-E401 to KQVM-E403 and KQVM-E405, status 125, nothing
+ *     started (KQVM-E404 is --user's, which Windows refuses as KQVM-E401);
+ *   - --check, and the real kqvm started confined;
+ *   - a launch killed while kqvm runs leaves its ACE on the directories it granted; the next
+ *     launch removes it, and nothing piles up.
+ *
+ * KQVM_TEST_CONFINE, KQVM_TEST_PROBE and KQVM_TEST_NVM are paths CMake gives. */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <aclapi.h>
+#include <sddl.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+static int failures = 0;
+#define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+#define REFUSED 125
+
+static wchar_t g_confine[MAX_PATH], g_probe[MAX_PATH], g_nvm[MAX_PATH];
+static wchar_t g_dir[MAX_PATH];
+static char g_out[16384], g_err[4096];
+
+static void widen(const char* s, wchar_t* out, int cap) {
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out, cap);
+    for (wchar_t* p = out; *p != L'\0'; p++) {
+        if (*p == L'/') {
+            *p = L'\\';
+        }
+    }
+}
+
+/* `arg` appended, quoted for the C runtime's parsing. Test paths hold no quote. */
+static void append_arg(wchar_t* cmd, size_t cap, const wchar_t* arg) {
+    if (cmd[0] != L'\0') {
+        wcscat_s(cmd, cap, L" ");
+    }
+    if (arg[0] != L'\0' && wcspbrk(arg, L" \t") == NULL) {
+        wcscat_s(cmd, cap, arg);
+        return;
+    }
+    wcscat_s(cmd, cap, L"\"");
+    wcscat_s(cmd, cap, arg);
+    size_t n = wcslen(arg);
+    if (n > 0 && arg[n - 1] == L'\\') {
+        wcscat_s(cmd, cap, L"\\");
+    }
+    wcscat_s(cmd, cap, L"\"");
+}
+
+static void read_all(HANDLE h, char* buf, size_t cap) {
+    size_t len = 0;
+    DWORD got = 0;
+    while (len + 1 < cap && ReadFile(h, buf + len, (DWORD)(cap - 1 - len), &got, NULL) && got > 0) {
+        len += got;
+    }
+    buf[len] = '\0';
+}
+
+/* Starts kqvm-confine with `args` (NULL-terminated, without argv[0]), its stdout and stderr to
+ * pipes; `extra`, when not NULL, is an inheritable handle it must not pass on. Without
+ * `wait`, returns at once with the process in `started`. Its exit status otherwise. */
+static int launch(const wchar_t* const* args, HANDLE extra, int wait, PROCESS_INFORMATION* started) {
+    static wchar_t cmd[32768];
+    cmd[0] = L'\0';
+    append_arg(cmd, 32768, g_confine);
+    for (int i = 0; args[i] != NULL; i++) {
+        append_arg(cmd, 32768, args[i]);
+    }
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE o_r, o_w, e_r, e_w;
+    if (!CreatePipe(&o_r, &o_w, &sa, 0) || !CreatePipe(&e_r, &e_w, &sa, 0)) {
+        return -1;
+    }
+    SetHandleInformation(o_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(e_r, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = o_w;
+    si.hStdError = e_w;
+    PROCESS_INFORMATION pi;
+    BOOL ok = CreateProcessW(g_confine, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    (void)extra;
+    CloseHandle(o_w);
+    CloseHandle(e_w);
+    if (!ok) {
+        CloseHandle(o_r);
+        CloseHandle(e_r);
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+    if (!wait) {
+        *started = pi;
+        CloseHandle(o_r);
+        CloseHandle(e_r);
+        return 0;
+    }
+    read_all(o_r, g_out, sizeof g_out);
+    read_all(e_r, g_err, sizeof g_err);
+    CloseHandle(o_r);
+    CloseHandle(e_r);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    return (int)code;
+}
+
+static int confine0(const wchar_t* const* args) {
+    return launch(args, NULL, 1, NULL);
+}
+
+static void expect_refusal(const wchar_t* const* args, const char* code, const char* what) {
+    int st = confine0(args);
+    CHECK(st == REFUSED, "%s: status %d, expected %d (stderr: %s)", what, st, REFUSED, g_err);
+    CHECK(strstr(g_err, code) != NULL, "%s: stderr has no %s: %s", what, code, g_err);
+    CHECK(g_out[0] == '\0', "%s: something ran: %s", what, g_out);
+}
+
+static void write_text(const wchar_t* path, const char* text) {
+    FILE* f = _wfopen(path, L"wb");
+    if (f == NULL) {
+        printf("  FAIL: cannot write %ls\n", path);
+        failures++;
+        return;
+    }
+    fputs(text, f);
+    fclose(f);
+}
+
+/* How many ACEs of an application container -- not the two groups every container is in --
+ * the directory's DACL holds. */
+static int container_aces(const wchar_t* path) {
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) != ERROR_SUCCESS) {
+        return -1;
+    }
+    int n = 0;
+    for (DWORD i = 0; dacl != NULL && i < dacl->AceCount; i++) {
+        ACE_HEADER* h = NULL;
+        if (!GetAce(dacl, i, (void**)&h) || h->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+            continue;
+        }
+        PSID sid = (PSID)&((ACCESS_ALLOWED_ACE*)h)->SidStart;
+        wchar_t* text = NULL;
+        if (ConvertSidToStringSidW(sid, &text)) {
+            if (wcsncmp(text, L"S-1-15-2-", 9) == 0 && wcscmp(text, L"S-1-15-2-1") != 0 && wcscmp(text, L"S-1-15-2-2") != 0) {
+                n++;
+            }
+            LocalFree(text);
+        }
+    }
+    LocalFree(sd);
+    return n;
+}
+
+static int elevated(void) {
+    HANDLE token = NULL;
+    TOKEN_ELEVATION e = {0};
+    DWORD size = 0;
+    int yes = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
+              GetTokenInformation(token, TokenElevation, &e, sizeof e, &size) && e.TokenIsElevated;
+    if (token != NULL) {
+        CloseHandle(token);
+    }
+    return yes;
+}
+
+int main(void) {
+    widen(KQVM_TEST_CONFINE, g_confine, MAX_PATH);
+    widen(KQVM_TEST_PROBE, g_probe, MAX_PATH);
+    widen(KQVM_TEST_NVM, g_nvm, MAX_PATH);
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    swprintf(g_dir, MAX_PATH, L"%lsnvm_test_confine_%lu", tmp, GetCurrentProcessId());
+    CreateDirectoryW(g_dir, NULL);
+    wchar_t ro[MAX_PATH], tmpd[MAX_PATH], outside[MAX_PATH], in_ro[MAX_PATH], in_tmp[MAX_PATH], in_ro_new[MAX_PATH], out_new[MAX_PATH];
+    swprintf(ro, MAX_PATH, L"%ls\\ro", g_dir);
+    swprintf(tmpd, MAX_PATH, L"%ls\\tmp", g_dir);
+    swprintf(outside, MAX_PATH, L"%ls\\outside.txt", g_dir);
+    swprintf(in_ro, MAX_PATH, L"%ls\\data.txt", ro);
+    swprintf(in_tmp, MAX_PATH, L"%ls\\new.txt", tmpd);
+    swprintf(in_ro_new, MAX_PATH, L"%ls\\new.txt", ro);
+    swprintf(out_new, MAX_PATH, L"%ls\\new-outside.txt", g_dir);
+    CreateDirectoryW(ro, NULL);
+    CreateDirectoryW(tmpd, NULL);
+    write_text(in_ro, "data\n");
+    write_text(outside, "secret\n");
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+#define CONFINED(...) {L"--read", ro, L"--temp", tmpd, L"--", g_probe, __VA_ARGS__, NULL}
+    /* allowed */
+    {
+        const wchar_t* a[] = CONFINED(L"read", in_ro);
+        CHECK(confine0(a) == 0, "reading in --read was refused: %s", g_err);
+    }
+    {
+        const wchar_t* a[] = CONFINED(L"write", in_tmp);
+        CHECK(confine0(a) == 0, "writing in --temp was refused: %s", g_err);
+    }
+    {
+        /* a connected pair on the loopback; the probe writes on its end, given as --channel */
+        SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        struct sockaddr_in addr;
+        ZeroMemory(&addr, sizeof addr);
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int alen = sizeof addr;
+        SOCKET c = INVALID_SOCKET, s = INVALID_SOCKET;
+        if (l != INVALID_SOCKET && bind(l, (struct sockaddr*)&addr, sizeof addr) == 0 && listen(l, 1) == 0 &&
+            getsockname(l, (struct sockaddr*)&addr, &alen) == 0) {
+            c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (c != INVALID_SOCKET && connect(c, (struct sockaddr*)&addr, sizeof addr) == 0) {
+                s = accept(l, NULL, NULL);
+            }
+        }
+        CHECK(s != INVALID_SOCKET, "a connected pair for the --channel case");
+        SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        wchar_t value[32];
+        swprintf(value, 32, L"%llu", (unsigned long long)c);
+        const wchar_t* a[] = {L"--read", ro, L"--channel", value, L"--", g_probe, L"channel", value, NULL};
+        int st = confine0(a);
+        closesocket(c);
+        char got[16] = "";
+        int n = s != INVALID_SOCKET ? recv(s, got, sizeof got - 1, 0) : -1;
+        if (n > 0) {
+            got[n] = '\0';
+        }
+        CHECK(st == 0 && strcmp(got, "hello") == 0, "the --channel socket: status %d, read `%s` (%s)", st, got, g_err);
+        closesocket(s);
+        closesocket(l);
+    }
+    /* refused */
+    {
+        const wchar_t* a[] = CONFINED(L"read", outside);
+        CHECK(confine0(a) == 1, "reading outside --read was allowed");
+    }
+    {
+        const wchar_t* a[] = CONFINED(L"write", out_new);
+        CHECK(confine0(a) == 1, "writing outside --temp was allowed");
+    }
+    {
+        const wchar_t* a[] = CONFINED(L"write", in_ro_new);
+        CHECK(confine0(a) == 1, "writing in --read was allowed");
+    }
+    {
+        const wchar_t* a[] = CONFINED(L"spawn");
+        CHECK(confine0(a) == 1, "a child process was started: %s", g_out);
+    }
+    {
+        SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        struct sockaddr_in addr;
+        ZeroMemory(&addr, sizeof addr);
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int alen = sizeof addr;
+        int ok = l != INVALID_SOCKET && bind(l, (struct sockaddr*)&addr, sizeof addr) == 0 && listen(l, 4) == 0 &&
+                 getsockname(l, (struct sockaddr*)&addr, &alen) == 0;
+        CHECK(ok, "a listener for the network case");
+        wchar_t port[16];
+        swprintf(port, 16, L"%d", ntohs(addr.sin_port));
+        const wchar_t* a[] = CONFINED(L"connect", port);
+        CHECK(confine0(a) == 1, "a network connection was allowed");
+        /* the same connection, unconfined, is made: the refusal is the confinement's */
+        wchar_t cmd[1024] = L"";
+        append_arg(cmd, 1024, g_probe);
+        append_arg(cmd, 1024, L"connect");
+        append_arg(cmd, 1024, port);
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&si, sizeof si);
+        si.cb = sizeof si;
+        DWORD code = 99;
+        if (CreateProcessW(g_probe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+        CHECK(code == 0, "unconfined, the connection fails too (status %lu)", code);
+        closesocket(l);
+    }
+    {
+        /* an inheritable handle of this process: not passed on */
+        SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+        HANDLE extra = CreateFileW(outside, GENERIC_READ, FILE_SHARE_READ, &sa, OPEN_EXISTING, 0, NULL);
+        wchar_t value[32];
+        swprintf(value, 32, L"%llu", (unsigned long long)(ULONG_PTR)extra);
+        const wchar_t* a[] = CONFINED(L"closed", value);
+        CHECK(confine0(a) == 0, "a handle the caller did not give was passed on: %s", g_out);
+        CloseHandle(extra);
+    }
+    {
+        const wchar_t* a[] = {L"--memory", L"32M", L"--", g_probe, L"alloc", L"256", NULL};
+        int st = confine0(a);
+        CHECK(st != 0, "--memory 32M: 256 MB were allocated");
+    }
+    /* the refusals */
+    {
+        const wchar_t* a[] = {L"--files", L"64", L"--", g_probe, L"sleep", L"0", NULL};
+        expect_refusal(a, "KQVM-E401", "--files on Windows");
+    }
+    {
+        const wchar_t* a[] = {L"--user", L"nobody", L"--", g_probe, L"sleep", L"0", NULL};
+        expect_refusal(a, "KQVM-E401", "--user on Windows");
+    }
+    {
+        const wchar_t* a[] = {L"--memory", L"1", L"--", g_probe, L"sleep", L"0", NULL};
+        expect_refusal(a, "KQVM-E402", "a memory limit the system refuses");
+    }
+    if (!elevated()) {
+        /* a program in the system's directory: the container cannot be given access to it */
+        wchar_t sys[MAX_PATH], whoami[MAX_PATH];
+        GetSystemDirectoryW(sys, MAX_PATH);
+        swprintf(whoami, MAX_PATH, L"%ls\\whoami.exe", sys);
+        const wchar_t* a[] = {L"--", whoami, NULL};
+        expect_refusal(a, "KQVM-E403", "a directory the container cannot be given");
+    }
+    {
+        const wchar_t* a[] = {L"--read", ro, g_probe, L"sleep", L"0", NULL};
+        expect_refusal(a, "KQVM-E405", "no `--`");
+    }
+    {
+        const wchar_t* a[] = {L"--read", outside, L"--", g_probe, L"sleep", L"0", NULL};
+        expect_refusal(a, "KQVM-E405", "--read of a file");
+    }
+    {
+        const wchar_t* a[] = {L"--frobnicate", L"1", L"--", g_probe, L"sleep", L"0", NULL};
+        expect_refusal(a, "KQVM-E405", "an unknown option");
+    }
+    {
+        const wchar_t* a[] = {L"--channel", L"6", L"--", g_probe, L"sleep", L"0", NULL};
+        expect_refusal(a, "KQVM-E405", "--channel of no socket");
+    }
+    {
+        const wchar_t* a[] = {L"--", L"confine_probe_win32", L"sleep", L"0", NULL};
+        expect_refusal(a, "KQVM-E405", "kqvm looked up on PATH");
+    }
+    {
+        const wchar_t* a[] = {L"--", in_ro, NULL};
+        expect_refusal(a, "KQVM-E405", "kqvm not an executable");
+    }
+    /* --check: what it applies, and the directories it opens; nothing started */
+    {
+        const wchar_t* a[] = {L"--check", L"--read", ro, L"--", g_nvm, NULL};
+        int st = confine0(a);
+        CHECK(st == 0, "--check: status %d", st);
+        CHECK(strstr(g_out, "--memory") != NULL && strstr(g_out, "AppContainer") != NULL, "--check does not say what it applies: %s", g_out);
+        CHECK(strstr(g_out, "kqvm and its DLLs") != NULL && strstr(g_out, "(--read)") != NULL, "--check does not name what it opens: %s", g_out);
+    }
+    /* the real kqvm, confined: its DLLs load */
+    {
+        const wchar_t* a[] = {L"--temp", tmpd, L"--", g_nvm, L"--version", NULL};
+        int st = confine0(a);
+        CHECK(st == 0 && strncmp(g_out, "kqvm ", 4) == 0, "the confined kqvm: status %d, `%s` (%s)", st, g_out, g_err);
+    }
+    /* the ACEs of a launch, removed at its end; those of a launch killed while kqvm runs,
+     * removed by the next */
+    CHECK(container_aces(ro) == 0, "an ACE is left on --read after the launches: %d", container_aces(ro));
+    {
+        const wchar_t* a[] = CONFINED(L"sleep", L"30000");
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&pi, sizeof pi);
+        CHECK(launch(a, NULL, 0, &pi) == 0, "the launch to kill did not start");
+        int granted = 0;
+        for (int i = 0; i < 100 && !granted; i++) {
+            Sleep(50);
+            granted = container_aces(ro) > 0 && container_aces(tmpd) > 0;
+        }
+        CHECK(granted, "the running launch's ACEs were not seen");
+        TerminateProcess(pi.hProcess, 9);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        CloseHandle(pi.hProcess);
+        /* a grant is two ACEs: the directory's own, and the one its contents inherit */
+        CHECK(container_aces(ro) > 0, "the killed launch left no ACE on --read: the case checks nothing");
+        const wchar_t* b[] = CONFINED(L"read", in_ro);
+        CHECK(confine0(b) == 0, "the launch after the killed one: %s", g_err);
+        CHECK(container_aces(ro) == 0 && container_aces(tmpd) == 0, "ACEs left after the next launch: %d on --read, %d on --temp",
+              container_aces(ro), container_aces(tmpd));
+    }
+
+    DeleteFileW(in_ro);
+    DeleteFileW(in_tmp);
+    DeleteFileW(in_ro_new);
+    DeleteFileW(out_new);
+    DeleteFileW(outside);
+    RemoveDirectoryW(ro);
+    RemoveDirectoryW(tmpd);
+    RemoveDirectoryW(g_dir);
+    if (failures == 0) {
+        printf("test_confine_win32: all passed\n");
+        return 0;
+    }
+    printf("test_confine_win32: %d failure(s)\n", failures);
+    return 1;
+}

@@ -1,0 +1,341 @@
+/*
+Debugging a package: the DEBUG section names each file by its path from
+the root of its package's sources and by its package; `koloq run --print --json` gives
+`source_roots`, the directory of each package's sources; the C VM's DAP server, given them
+as `sourceRoots`, resolves every file there. Two files of the same name in two packages
+are not confused.
+
+The DEBUG section is read from the program's bytes, from its first `DBUG` (as
+kqtc.format.debug decodes it): magic, version u16, flags u16, language u32, line count
+u32, the string pool (u32 count, each a u32 length and its UTF-8 bytes), then the file
+table: u32 count, each a path index u32, a language u8, a 16-byte checksum when flags
+has HAS_CHECKSUMS (16), a package index u32 when it has HAS_PACKAGES (32). Little-endian.
+*/
+
+program debug_sources
+
+import fs
+import io.file
+import io.stream
+import os
+import process
+import time
+import convert
+import encoding.binary
+import encoding.json
+import test
+import pkgkit
+
+fn same(a : string, b : string) -> bool {
+    return fs.real_path(a) == fs.real_path(b)
+}
+
+/# `app` (an executable) and `util` (a library it uses) in `base`, each with a `main.kq`. #/
+fn packages(base : string) {
+    var util : string = base + "/util"
+    pkgkit.write(util + "/koloq.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\ntargets = [\"kqs\"]\n")
+    pkgkit.write(util + "/src/main.kq", "module util\n\nexport fn seven() -> int32 {{\n    var n : int32 = 7\n    return n\n}}\n\nexport fn same<T>(x : T) -> T {{\n    var y : T = x\n    return y\n}}\n")
+    var app : string = base + "/app"
+    pkgkit.write(app + "/koloq.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\ntargets = [\"kqx\"]\n\n[dependencies]\nutil = {{ path = \"../util\" }}\n")
+    pkgkit.write(app + "/src/main.kq", "program app\n\nimport io\nimport util\n\nfn main() {{\n    var n : int32 = util.seven()\n    io.println(\"n={{n}}\")\n    var m : int32 = util.same<int32>(n)\n    io.println(\"m={{m}}\")\n}}\n")
+}
+
+/# What `koloq run --print --json` gives for `app`. #/
+fn launch_of(app : string, home : string) -> encoding.json.JsonValue {
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["run", "-C", app, "--print", "--json"], home, 0)
+    return encoding.json.parse(r.out)
+}
+
+fn test_print_json_gives_the_source_roots() {
+    var base : string = pkgkit.tmp()
+    packages(base)
+    var doc : encoding.json.JsonValue = launch_of(base + "/app", base + "/home")
+    var roots : encoding.json.JsonValue = doc.get("source_roots")
+    test.assert_eq<string>(roots.keys().join(","), "app,util")
+    test.assert_true(same(roots.get("app").as_string(), base + "/app/src"), roots.get("app").as_string())
+    test.assert_true(same(roots.get("util").as_string(), base + "/util/src"), roots.get("util").as_string())
+    fs.remove_dir(base, true)
+}
+
+/# The index of the first `DBUG` in `data`, -1 when none. #/
+fn find_dbug(data : array<uint8, 0>) -> int32 {
+    var i : int32 = 0
+    while i + 4 <= data.len() {
+        if data[i] == 68 and data[i + 1] == 66 and data[i + 2] == 85 and data[i + 3] == 71 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sized_string(var r : encoding.binary.BinaryReader) -> string {
+    var n : uint32 = r.get_u32()
+    return r.get_bytes(n).from_utf8()
+}
+
+/# The files of the DEBUG section of the program at `path`, each as `<path>|<package>`. #/
+fn debug_files(path : string) -> array<string, 0> {
+    var data : array<uint8, 0> = io.file.read_bytes(path)
+    var at : int32 = find_dbug(data)
+    test.assert_true(at >= 0, "no DBUG in " + path)
+    var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(data.slice(at, data.len()), encoding.binary.Endian.LITTLE)
+    _ = r.get_bytes(4)
+    _ = r.get_u16()                       // version
+    var flags : uint16 = r.get_u16()
+    _ = r.get_u32()                       // language
+    _ = r.get_u32()                       // line count
+    var pool : array<string, 0> = []
+    var count : uint32 = r.get_u32()
+    var i : uint32 = 0
+    while i < count {
+        pool.append(sized_string(r))
+        i = i + 1
+    }
+    var checksums : bool = (flags & 16) != 0
+    var with_packages : bool = (flags & 32) != 0
+    var files : array<string, 0> = []
+    var nfiles : uint32 = r.get_u32()
+    i = 0
+    while i < nfiles {
+        var path_idx : uint32 = r.get_u32()
+        _ = r.get_u8()                    // language
+        if checksums {
+            _ = r.get_bytes(16)
+        }
+        var package : string = ""
+        if with_packages {
+            var package_idx : uint32 = r.get_u32()
+            if package_idx < cast<uint32>(pool.len()) {
+                package = pool[cast<int32>(package_idx)]
+            }
+        }
+        var file : string = ""
+        if path_idx < cast<uint32>(pool.len()) {
+            file = pool[cast<int32>(path_idx)]
+        }
+        files.append(file + "|" + package)
+        i = i + 1
+    }
+    return files
+}
+
+fn test_debug_files_carry_their_package() {
+    var base : string = pkgkit.tmp()
+    packages(base)
+    var doc : encoding.json.JsonValue = launch_of(base + "/app", base + "/home")
+    var files : array<string, 0> = debug_files(doc.get("program").as_string())
+    test.assert_true(pkgkit.has(files, "main.kq|app"), files.join(", "))
+    test.assert_true(pkgkit.has(files, "main.kq|util"), files.join(", "))
+    // Never an absolute path of the building machine, nor koloq's staging copy.
+    for var f in files {
+        var p : string = f.split("|")[0]
+        var absolute : bool = p.starts_with("/") or p.starts_with("\\") or (p.len() > 1 and p.substring(1, 2) == ":")
+        test.assert_false(absolute or p.contains(".build-stage"), "a file of the building machine: " + p)
+    }
+    fs.remove_dir(base, true)
+}
+
+/# The top frame of a stop: whether one came, its line and source path. #/
+class Frame {
+    var found : bool
+    var line : int64
+    var path : string
+
+    fn init(found : bool, line : int64, path : string) var {
+        self.found = found
+        self.line = line
+        self.path = path
+    }
+}
+
+/# A DAP session with the C VM's adapter. #/
+class Dap {
+    var child : process.Child
+    var input : io.stream.Writer
+    var output : io.stream.Reader
+    var buffer : string
+    var seq : int32
+
+    fn init(child : process.Child) var {
+        self.child = child
+        self.input = child.stdin()
+        self.output = child.stdout()
+        self.buffer = ""
+        self.seq = 0
+    }
+
+    fn send(command : string, arguments : encoding.json.JsonValue) var {
+        self.seq = self.seq + 1
+        var msg : encoding.json.JsonValue = encoding.json.json_object()
+        msg.set("seq", encoding.json.json_int(cast<int64>(self.seq)))
+        msg.set("type", encoding.json.json_string("request"))
+        msg.set("command", encoding.json.json_string(command))
+        msg.set("arguments", arguments)
+        var body : string = encoding.json.stringify(msg)
+        _ = self.input.write("Content-Length: {body.bytes().len()}\r\n\r\n" + body)
+        self.input.flush()
+    }
+
+    /# More output into the buffer; false at the end of the stream or past `deadline`. #/
+    fn fill(deadline : time.Deadline) var -> bool {
+        while not deadline.expired() {
+            if self.child.stdout_ready(time.Duration.from_millis(200)) {
+                var chunk : string = self.output.read(8192)
+                if chunk.len() == 0 {
+                    return false
+                }
+                self.buffer = self.buffer + chunk
+                return true
+            }
+        }
+        return false
+    }
+
+    /# The next message, or a JSON null at the end of the stream or past `deadline`. #/
+    fn read(deadline : time.Deadline) var -> encoding.json.JsonValue {
+        var end : int32 = self.buffer.find("\r\n\r\n")
+        while end < 0 {
+            if not self.fill(deadline) {
+                return encoding.json.json_null()
+            }
+            end = self.buffer.find("\r\n\r\n")
+        }
+        var length : int32 = 0
+        for var header in self.buffer.substring(0, end).split("\r\n") {
+            if header.lower().starts_with("content-length:") {
+                length = header.split(":")[1].trim().parse_int32()
+            }
+        }
+        var rest : string = self.buffer.substring(end + 4, self.buffer.len())
+        while rest.bytes().len() < length {
+            if not self.fill(deadline) {
+                return encoding.json.json_null()
+            }
+            rest = self.buffer.substring(end + 4, self.buffer.len())
+        }
+        // `length` counts bytes: the body is the shortest prefix of that many bytes.
+        var k : int32 = length
+        if k > rest.len() {
+            k = rest.len()
+        }
+        while rest.substring(0, k).bytes().len() > length {
+            k = k - 1
+        }
+        var body : string = rest.substring(0, k)
+        self.buffer = rest.substring(k, rest.len())
+        return encoding.json.parse(body)
+    }
+}
+
+/# A JSON value of the field `key` of `v`, as a string ("" when absent or not one). #/
+fn text_of(v : encoding.json.JsonValue, key : string) -> string {
+    if v.is_object() and v.has(key) and v.get(key).is_string() {
+        return v.get(key).as_string()
+    }
+    return ""
+}
+
+/# The source of the frame a breakpoint at `source:line` stops in, through the C VM's DAP server given the launch's `source_roots`. #/
+fn dap(launch : encoding.json.JsonValue, adapter_path : string, source : string, line : int32) -> Frame {
+    var vm_args : array<string, 0> = []
+    var va : encoding.json.JsonValue = launch.get("vm_args")
+    var i : int32 = 0
+    while i < va.len() {
+        vm_args.append(va.at(i).as_string())
+        i = i + 1
+    }
+    var cmd : process.Command = process.Command.create(adapter_path).args(vm_args).current_dir(launch.get("cwd").as_string())
+    var env : encoding.json.JsonValue = launch.get("env")
+    for var key in env.keys() {
+        cmd = cmd.env(key, env.get(key).as_string())
+    }
+    cmd = cmd.stdin(process.Stdio.PIPE).stdout(process.Stdio.PIPE).stderr(process.Stdio.NULL)
+    var session : Dap = Dap(cmd.start())
+    var deadline : time.Deadline = time.Deadline.after(time.Duration.from_seconds(120))
+
+    var init_args : encoding.json.JsonValue = encoding.json.json_object()
+    init_args.set("adapterID", encoding.json.json_string("koloq"))
+    init_args.set("linesStartAt1", encoding.json.json_bool(true))
+    init_args.set("columnsStartAt1", encoding.json.json_bool(true))
+    init_args.set("pathFormat", encoding.json.json_string("path"))
+    session.send("initialize", init_args)
+    var launch_args : encoding.json.JsonValue = encoding.json.json_object()
+    launch_args.set("program", launch.get("program"))
+    launch_args.set("args", encoding.json.json_array())
+    launch_args.set("cwd", launch.get("cwd"))
+    launch_args.set("stopOnEntry", encoding.json.json_bool(false))
+    launch_args.set("sourceRoots", launch.get("source_roots"))
+    session.send("launch", launch_args)
+
+    var frame : Frame = Frame(false, 0, "")
+    var running : bool = true
+    while running {
+        var message : encoding.json.JsonValue = session.read(deadline)
+        if message.is_null() {
+            running = false
+            continue
+        }
+        var event : string = text_of(message, "event")
+        if event == "initialized" {
+            var src : encoding.json.JsonValue = encoding.json.json_object()
+            src.set("path", encoding.json.json_string(source))
+            var bp : encoding.json.JsonValue = encoding.json.json_object()
+            bp.set("line", encoding.json.json_int(cast<int64>(line)))
+            var bps : encoding.json.JsonValue = encoding.json.json_array()
+            bps.push(bp)
+            var set_args : encoding.json.JsonValue = encoding.json.json_object()
+            set_args.set("source", src)
+            set_args.set("breakpoints", bps)
+            session.send("setBreakpoints", set_args)
+            session.send("configurationDone", encoding.json.json_object())
+        } else if event == "terminated" or event == "exited" {
+            running = false
+        } else if event == "stopped" {
+            var st_args : encoding.json.JsonValue = encoding.json.json_object()
+            st_args.set("threadId", message.get("body").get("threadId"))
+            session.send("stackTrace", st_args)
+        } else if text_of(message, "command") == "stackTrace" {
+            var top : encoding.json.JsonValue = message.get("body").get("stackFrames").at(0)
+            frame = Frame(true, top.get("line").as_int(), top.get("source").get("path").as_string())
+            session.send("disconnect", encoding.json.json_object())
+            running = false
+        }
+    }
+    session.child.kill()
+    _ = session.child.wait()
+    return frame
+}
+
+fn test_dap_finds_each_package_source() {
+    var adapter_path : string = os.get_env_or("KOLOQ_STD_BIN", "") + "/koloq-dap"
+    if not fs.is_file(adapter_path) {
+        return   // no koloq-dap in KOLOQ_STD_BIN: pytest skips
+    }
+    var base : string = pkgkit.tmp()
+    packages(base)
+    var launch : encoding.json.JsonValue = launch_of(base + "/app", base + "/home")
+    var util_main : string = base + "/util/src/main.kq"
+    var app_main : string = base + "/app/src/main.kq"
+    // In the library: its own main.kq, not the program's.
+    var frame : Frame = dap(launch, adapter_path, util_main, 4)
+    test.assert_true(frame.found and frame.line == 4, "util line 4: found={frame.found} line={frame.line}")
+    test.assert_true(same(frame.path, util_main), frame.path)
+    // In an instance of the library's generic, compiled with the program.
+    frame = dap(launch, adapter_path, util_main, 9)
+    test.assert_true(frame.found and frame.line == 9, "util line 9: found={frame.found} line={frame.line}")
+    test.assert_true(same(frame.path, util_main), frame.path)
+    // In the program.
+    frame = dap(launch, adapter_path, app_main, 7)
+    test.assert_true(frame.found and frame.line == 7, "app line 7: found={frame.found} line={frame.line}")
+    test.assert_true(same(frame.path, app_main), frame.path)
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_print_json_gives_the_source_roots", test_print_json_gives_the_source_roots)
+    runner.add("test_debug_files_carry_their_package", test_debug_files_carry_their_package)
+    runner.add("test_dap_finds_each_package_source", test_dap_finds_each_package_source)
+    os.exit(runner.run_and_report())
+}

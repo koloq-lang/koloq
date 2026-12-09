@@ -1,0 +1,615 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+X.509 certificates (sub-module `crypto.x509`): parse one from DER or PEM, read its
+identity and validity fields, pull out its public key (ready for
+`crypto.pkey` verification), check an issuer relationship; make them
+(`self_signed`, `issue`, a request and `issue_from_request`) and check a whole chain
+(`verify_chain`); write them, a request and a private key in PEM (`to_pem`, `request_pem`,
+`private_key_pem`), the form `net.tls` and `openssl` read. Explicit import:
+`import crypto.x509`.
+
+This is certificate inspection **outside a TLS handshake** — verifying a JWT
+against the key in an `x5c` header, walking a certificate bundle, checking a
+pinned certificate. TLS peer-certificate inspection during a live connection
+stays in [`net.tls`](../../net/tls) (`TlsSocket.peer_certificate`).
+
+Backed by native functions (`CRYPTO_X509_*`, 0x0F60-0x0F6F) over
+OpenSSL — see the VM's vm/src/native/crypto_pkey_natives.c.
+Revocation: `revocation_list` makes a CRL, which `net.tls` checks; `verify_chain` checks
+none, and OCSP is not covered. Not covered either: certificate policies; encrypted private
+keys — the keys are unencrypted PKCS#8 DER.
+@since 1.0
+#/
+module crypto.x509
+
+#require(library="base.kqs")
+import root
+import stdext
+import convert
+import crypto
+import encoding.pem
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported), over OpenSSL's X.509 parser.
+// Every native accepts the certificate as DER or PEM bytes.
+// ---------------------------------------------------------------------------
+
+#native(function="crypto_x509_parse", id=0x0F60)
+fn __x509_parse(cert_bytes : array<uint8>) -> string
+
+#native(function="crypto_x509_to_der", id=0x0F61)
+fn __x509_to_der(cert_bytes : array<uint8>) -> array<uint8>
+
+#native(function="crypto_x509_public_key", id=0x0F62)
+fn __x509_public_key(cert_bytes : array<uint8>) -> array<uint8>
+
+#native(function="crypto_x509_check_issued", id=0x0F63)
+fn __x509_check_issued(cert_bytes : array<uint8>, issuer_bytes : array<uint8>) -> int32
+
+#native(function="crypto_x509_issue", id=0x0F64)
+fn __x509_issue(spec : string, subject_public_key : array<uint8>, issuer : array<uint8>, issuer_key : array<uint8>) -> array<uint8>
+
+#native(function="crypto_x509_request", id=0x0F65)
+fn __x509_request(subject : string, san : string, private_key : array<uint8>) -> array<uint8>
+
+#native(function="crypto_x509_issue_from_request", id=0x0F66)
+fn __x509_issue_from_request(csr : array<uint8>, spec : string, issuer : array<uint8>, issuer_key : array<uint8>) -> array<uint8>
+
+#native(function="crypto_x509_verify_chain", id=0x0F67)
+fn __x509_verify_chain(leaf : array<uint8>, intermediates : array<uint8>, roots : array<uint8>, purpose : int32, hostname : string, at : string) -> array<uint8>
+
+#native(function="crypto_x509_ed25519_private", id=0x0F68)
+fn __x509_ed25519_private(raw : array<uint8>) -> array<uint8>
+
+#native(function="crypto_x509_ed25519_public", id=0x0F69)
+fn __x509_ed25519_public(raw : array<uint8>) -> array<uint8>
+
+#native(function="crypto_x509_revocation_list", id=0x0F6A)
+fn __x509_revocation_list(issuer : array<uint8>, issuer_key : array<uint8>, revoked : string, this_update : string, next_update : string) -> array<uint8>
+
+// ---------------------------------------------------------------------------
+// Exception
+// ---------------------------------------------------------------------------
+
+/#
+Certificate error: the bytes are not a well-formed X.509 certificate, or a
+field could not be extracted.
+@since 1.0
+#/
+export class X509Exception extends crypto.CryptoException {
+    /# Builds the X.509 exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+// Index of the first '=' in `s`, or -1. (Values contain '=' — DN attributes —
+// so the split is on the first one only.)
+fn __first_eq(s : string) -> int32 {
+    var i : int32 = 0
+    var n : int32 = s.len()
+    while i < n {
+        if cast<int32>(s[i]) == 61 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Wildcard host match (single leftmost `*.`), same rule as net.tls.
+fn __host_matches(pattern : string, host : string) -> bool {
+    if pattern.len() == 0 {
+        return false
+    }
+    if pattern == host {
+        return true
+    }
+    if pattern.starts_with("*.") {
+        var suffix : string = pattern.substring(1, pattern.len())
+        if host.ends_with(suffix) {
+            var head : string = host.substring(0, host.len() - suffix.len())
+            if head.len() > 0 and head.find(".") < 0 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Certificate
+// ---------------------------------------------------------------------------
+
+/#
+An inspected X.509 certificate. Build one with `Certificate.from_der` or
+`Certificate.from_pem`; the fields are populated once at construction.
+@since 1.0
+#/
+export class Certificate {
+    /# Subject distinguished name (RFC 4514). #/
+    var subject : string
+    /# Issuer distinguished name (RFC 4514). #/
+    var issuer : string
+    /# Subject Common Name (CN), or the empty string. #/
+    var common_name : string
+    /# Subject Alternative Names, each prefixed (`dns:`, `ip:`, `uri:`, `email:`). #/
+    var san : array<string>
+    /# Start of the validity window (ISO-8601, UTC). #/
+    var not_before : string
+    /# End of the validity window (ISO-8601, UTC). #/
+    var not_after : string
+    /# Serial number, lowercase hexadecimal. #/
+    var serial_number : string
+    /# SHA-256 fingerprint of the DER encoding, lowercase hexadecimal. #/
+    var fingerprint_sha256 : string
+    /# Certificate version (`3` for a normal modern certificate). #/
+    var version : int32
+    /# Whether the Basic Constraints extension marks this as a CA certificate. #/
+    var is_ca : bool
+
+    // DER encoding, kept for public_key() / issued_by().
+    private var _der : array<uint8>
+
+    /# Builds an empty record. Use `from_der` / `from_pem`. #/
+    fn init() {
+        self.subject = ""
+        self.issuer = ""
+        self.common_name = ""
+        self.san = []
+        self.not_before = ""
+        self.not_after = ""
+        self.serial_number = ""
+        self.fingerprint_sha256 = ""
+        self.version = 0
+        self.is_ca = false
+        self._der = []
+    }
+
+    // Parse `cert_bytes` (DER or PEM) and populate a fresh Certificate.
+    private static fn __build(cert_bytes : array<uint8>) -> Certificate {
+        var der : array<uint8> = __x509_to_der(cert_bytes)
+        if der.len() == 0 {
+            throw X509Exception()
+        }
+        var info : string = __x509_parse(der)
+        if info.len() == 0 {
+            throw X509Exception()
+        }
+        var cert : Certificate = Certificate()
+        cert._der = der
+        var lines : array<string> = info.split("\n")
+        var i : int32 = 0
+        while i < lines.len() {
+            var line : string = lines[i]
+            var eq : int32 = __first_eq(line)
+            if eq >= 0 {
+                var key : string = line.substring(0, eq)
+                var value : string = line.substring(eq + 1, line.len())
+                if key == "subject" {
+                    cert.subject = value
+                } else if key == "issuer" {
+                    cert.issuer = value
+                } else if key == "common_name" {
+                    cert.common_name = value
+                } else if key == "san" {
+                    if value.len() > 0 {
+                        cert.san = value.split(" ")
+                    }
+                } else if key == "not_before" {
+                    cert.not_before = value
+                } else if key == "not_after" {
+                    cert.not_after = value
+                } else if key == "serial_number" {
+                    cert.serial_number = value
+                } else if key == "fingerprint_sha256" {
+                    cert.fingerprint_sha256 = value
+                } else if key == "version" {
+                    cert.version = value.parse_int32()
+                } else if key == "is_ca" {
+                    cert.is_ca = value == "1"
+                }
+            }
+            i = i + 1
+        }
+        return cert
+    }
+
+    /#
+    Parses a DER-encoded certificate.
+    @param der  The DER bytes.
+    @returns    The parsed certificate.
+    @throws X509Exception  If `der` is not a valid certificate.
+    @since 1.0
+    #/
+    static fn from_der(der : array<uint8>) -> Certificate {
+        return Certificate.__build(der)
+    }
+
+    /#
+    Parses a PEM-encoded certificate (the `-----BEGIN CERTIFICATE-----` block).
+    @param text  The PEM text.
+    @returns     The parsed certificate.
+    @throws X509Exception  If `text` contains no valid certificate.
+    @since 1.0
+    #/
+    static fn from_pem(text : string) -> Certificate {
+        return Certificate.__build(text.bytes())
+    }
+
+    /#
+    The certificate's DER encoding.
+    @returns  The DER bytes.
+    @since 1.0
+    #/
+    fn der() -> array<uint8> {
+        return self._der
+    }
+
+    /#
+    The certificate in PEM (a `CERTIFICATE` block): what `net.tls`'s `TlsContext.server`,
+    `load_cert_chain`, `use_certificate` and `openssl` read.
+    @returns  The PEM text, ending with a newline.
+    @since 1.0
+    #/
+    fn to_pem() -> string {
+        return encoding.pem.encode("CERTIFICATE", self._der)
+    }
+
+    /#
+    The certificate's public key, as SubjectPublicKeyInfo DER — ready to pass to
+    `crypto.pkey.rsa_verify` / `crypto.pkey.ecdsa_verify` or
+    `crypto.pkey.key_algorithm`.
+    @returns  The SPKI DER public key.
+    @throws X509Exception  If the key cannot be extracted.
+    @since 1.0
+    #/
+    fn public_key() -> array<uint8> {
+        var spki : array<uint8> = __x509_public_key(self._der)
+        if spki.len() == 0 {
+            throw X509Exception()
+        }
+        return spki
+    }
+
+    /#
+    Whether `hostname` matches the Common Name or a DNS Subject Alternative Name
+    (one leftmost `*.` wildcard is honoured). This is name matching only — it
+    does not check validity dates or trust.
+    @param hostname  The hostname to check.
+    @returns  `true` if the certificate identifies `hostname`.
+    @since 1.0
+    #/
+    fn matches_hostname(hostname : string) -> bool {
+        if __host_matches(self.common_name, hostname) {
+            return true
+        }
+        var i : int32 = 0
+        while i < self.san.len() {
+            var name : string = self.san[i]
+            if name.starts_with("dns:") {
+                var bare : string = name.substring(4, name.len())
+                if __host_matches(bare, hostname) {
+                    return true
+                }
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /#
+    Whether `issuer`'s public key signed this certificate **and** this
+    certificate's issuer name matches `issuer`'s subject name. This is one link
+    of a chain — it does not check validity windows, key usage, path length or
+    revocation.
+    @param issuer  The candidate issuer certificate.
+    @returns  `true` if `issuer` directly issued this certificate.
+    @throws X509Exception  If either certificate is unusable.
+    @since 1.0
+    #/
+    fn issued_by(issuer : Certificate) -> bool {
+        var rc : int32 = __x509_check_issued(self._der, issuer.der())
+        if rc < 0 {
+            throw X509Exception()
+        }
+        return rc == 1
+    }
+
+    /#
+    Whether this is a self-signed certificate (issued by itself).
+    @returns  `true` if the certificate signed itself.
+    @since 1.0
+    #/
+    fn is_self_signed() -> bool {
+        return self.issued_by(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Making, signing and validating certificates
+// ---------------------------------------------------------------------------
+
+/#
+What a certificate says, to make one (`self_signed`, `issue`, `issue_from_request`).
+@since 1.0
+#/
+export struct CertificateSpec {
+    /# The subject, as `subject` reads it: `CN=node-1,O=Acme` (no comma inside a value). #/
+    subject : string,
+    /# The alternative names, each as `san` reads them: `dns:host`, `ip:10.0.0.1`, `uri:…`, `email:…`. #/
+    san : array<string, 0>,
+    /# Valid from, ISO-8601 UTC (`2026-11-17T00:00:00Z`). #/
+    not_before : string,
+    /# Valid until, ISO-8601 UTC. #/
+    not_after : string,
+    /# An authority (Basic Constraints `CA:TRUE`): it may sign certificates. #/
+    is_ca : bool,
+    /# How many authorities may follow this one in a chain; -1 for no bound. #/
+    path_length : int32,
+    /# `digital_signature`, `content_commitment`, `key_encipherment`, `data_encipherment`,
+    `key_agreement`, `key_cert_sign`, `crl_sign`. #/
+    key_usage : array<string, 0>,
+    /# `server_auth`, `client_auth`, `code_signing`, `email_protection`, `time_stamping`. #/
+    extended_key_usage : array<string, 0>,
+    /# The DNS names an authority may certify under (its name constraints), empty for none. #/
+    permitted_dns : array<string, 0>
+}
+
+/#
+What a chain is checked for (`verify_chain`).
+@since 1.0
+#/
+export enum Purpose {
+    /# Any use. #/
+    ANY,
+    /# A TLS server. #/
+    SERVER,
+    /# A TLS client. #/
+    CLIENT
+}
+
+/#
+The verdict on a chain (`verify_chain`).
+@since 1.0
+#/
+export struct ChainResult {
+    /# Whether the chain holds. #/
+    valid : bool,
+    /# Why not, when it does not: `expired`, `not_yet_valid`, `unknown_issuer`, `bad_signature`,
+    `not_a_ca`, `path_too_long`, `name_constraints`, `purpose`, `hostname`, or `invalid`. #/
+    reason : string,
+    /# The chain that holds, the leaf first and the root last; empty when it does not. #/
+    chain : array<Certificate, 0>
+}
+
+// The spec as the natives read it: "key=value" lines, lists space-separated.
+fn __spec_text(spec : struct CertificateSpec) -> string {
+    var t : string = "subject=" + spec.subject + "\n"
+    t = t + "san=" + spec.san.join(" ") + "\n"
+    t = t + "not_before=" + spec.not_before + "\n"
+    t = t + "not_after=" + spec.not_after + "\n"
+    t = t + "is_ca={spec.is_ca}\n"
+    t = t + "path_length={spec.path_length}\n"
+    t = t + "key_usage=" + spec.key_usage.join(" ") + "\n"
+    t = t + "extended_key_usage=" + spec.extended_key_usage.join(" ") + "\n"
+    t = t + "permitted_dns=" + spec.permitted_dns.join(" ") + "\n"
+    return t
+}
+
+fn __put_u32(var out : array<uint8, 0>, n : int32) {
+    out.append(cast<uint8>(n & 255))
+    out.append(cast<uint8>((n >> 8) & 255))
+    out.append(cast<uint8>((n >> 16) & 255))
+    out.append(cast<uint8>((n >> 24) & 255))
+}
+
+fn __get_u32(b : array<uint8>, at : int32) -> int32 {
+    return cast<int32>(b[at]) | (cast<int32>(b[at + 1]) << 8) | (cast<int32>(b[at + 2]) << 16) | (cast<int32>(b[at + 3]) << 24)
+}
+
+// Certificates as the natives read them: a count, then each length and DER.
+fn __pack(certs : array<Certificate, 0>) -> array<uint8> {
+    var out : array<uint8, 0> = []
+    __put_u32(out, certs.len())
+    for var c in certs {
+        var der : array<uint8> = c.der()
+        __put_u32(out, der.len())
+        for var b in der {
+            out.append(b)
+        }
+    }
+    return out
+}
+
+/#
+A certificate that `private_key` signs for itself: an authority's root, or a certificate to
+pin.
+@param spec         What it says.
+@param private_key  Its key, PKCS#8 DER (`crypto.pkey`, or `ed25519_private_key` for an
+                    Ed25519 key of `crypto.sign`).
+@returns  The certificate.
+@throws X509Exception  If the spec or the key is refused, its message saying why.
+@since 1.0
+#/
+export fn self_signed(spec : struct CertificateSpec, private_key : array<uint8>) -> Certificate {
+    var empty : array<uint8> = []
+    return Certificate.from_der(__x509_issue(__spec_text(spec), empty, empty, private_key))
+}
+
+/#
+A certificate for `subject_public_key`, signed by `issuer` with its key.
+@param spec                What it says.
+@param subject_public_key  The key it certifies, SPKI DER.
+@param issuer              The authority's certificate.
+@param issuer_private_key  The authority's key, PKCS#8 DER.
+@returns  The certificate.
+@throws X509Exception  If the spec, a key or the issuer is refused.
+@since 1.0
+#/
+export fn issue(spec : struct CertificateSpec, subject_public_key : array<uint8>, issuer : Certificate, issuer_private_key : array<uint8>) -> Certificate {
+    return Certificate.from_der(__x509_issue(__spec_text(spec), subject_public_key, issuer.der(), issuer_private_key))
+}
+
+/#
+A certificate request (PKCS#10, DER) for `private_key`'s public half, signed by it: what a
+node sends an authority to be certified, its key never leaving it.
+@param subject      The subject asked for (`CN=node-1`).
+@param san          The alternative names asked for.
+@param private_key  The key, PKCS#8 DER.
+@returns  The request, DER.
+@throws X509Exception  If the subject or the key is refused.
+@since 1.0
+#/
+export fn request(subject : string, san : array<string, 0>, private_key : array<uint8>) -> array<uint8> {
+    return __x509_request(subject, san.join(" "), private_key)
+}
+
+/#
+A certificate request (PKCS#10) for `private_key`'s public half, signed by it, in PEM (a
+`CERTIFICATE REQUEST` block): what an authority outside this program, `openssl` among them,
+reads.
+@param subject      The subject asked for (`CN=node-1`).
+@param san          The alternative names asked for.
+@param private_key  The key, PKCS#8 DER.
+@returns  The request, PEM, ending with a newline.
+@throws X509Exception  If the subject or the key is refused.
+@since 1.0
+#/
+export fn request_pem(subject : string, san : array<string, 0>, private_key : array<uint8>) -> string {
+    return encoding.pem.encode("CERTIFICATE REQUEST", request(subject, san, private_key))
+}
+
+/#
+A private key, PKCS#8 DER (what `crypto.pkey` and `request` take), in PEM (a `PRIVATE KEY`
+block): what `net.tls`'s `TlsContext.server`, `load_cert_chain`, `use_certificate` and
+`openssl` read. The key is not encrypted: protect the file.
+@param private_key  The key, PKCS#8 DER.
+@returns  The PEM text, ending with a newline.
+@since 1.0
+#/
+export fn private_key_pem(private_key : array<uint8>) -> string {
+    return encoding.pem.encode("PRIVATE KEY", private_key)
+}
+
+// A request as `issue_from_request` takes it, DER or PEM, as DER: a PEM text's
+// `CERTIFICATE REQUEST` block.
+fn __request_der(csr : array<uint8>) -> array<uint8> {
+    if csr.len() == 0 or csr[0] != cast<uint8>(0x2D) or not csr.is_valid_utf8() {
+        return csr
+    }
+    try {
+        return encoding.pem.decode_label(csr.from_utf8(), "CERTIFICATE REQUEST").der
+    } catch (e : encoding.pem.PemException) {
+        var x : X509Exception = X509Exception()
+        x.message = "the PEM text holds no CERTIFICATE REQUEST block"
+        throw x
+    }
+    return csr
+}
+
+/#
+A certificate for the key of a request, once its signature checks: the spec's subject, or the
+request's when the spec has none; the spec's alternative names, or the request's when the spec
+has none.
+@param csr                 The request, DER (`request`) or PEM (`request_pem`, as bytes).
+@param spec                What the certificate says.
+@param issuer              The authority's certificate.
+@param issuer_private_key  The authority's key, PKCS#8 DER.
+@returns  The certificate.
+@throws X509Exception  If the request's signature does not check, or something is refused.
+@since 1.0
+#/
+export fn issue_from_request(csr : array<uint8>, spec : struct CertificateSpec, issuer : Certificate, issuer_private_key : array<uint8>) -> Certificate {
+    return Certificate.from_der(__x509_issue_from_request(__request_der(csr), __spec_text(spec), issuer.der(), issuer_private_key))
+}
+
+/#
+Whether `leaf` chains, through `intermediates`, to one of `roots`: each signature, each
+validity window (now, or `at`), each authority's constraints (CA, path length, name
+constraints), the purpose and the host name, strictly. No revocation (CRL, OCSP) is checked.
+@param leaf           The certificate to check.
+@param intermediates  The authorities between it and a root, in any order.
+@param roots          The roots trusted.
+@param purpose        The use checked (`Purpose.ANY` by default).
+@param hostname       The name the leaf must hold ("": not checked).
+@param at             The time checked, ISO-8601 UTC ("": now).
+@returns  The verdict, the chain when it holds.
+@since 1.0
+#/
+export fn verify_chain(leaf : Certificate, intermediates : array<Certificate, 0>, roots : array<Certificate, 0>, purpose : enum Purpose = enum Purpose.ANY, hostname : string = "", at : string = "") -> struct ChainResult {
+    var out : array<uint8> = __x509_verify_chain(leaf.der(), __pack(intermediates), __pack(roots), cast<int32>(purpose), hostname, at)
+    var chain : array<Certificate, 0> = []
+    var valid : bool = out.len() > 0 and out[0] == 1
+    var reason_len : int32 = __get_u32(out, 1)
+    var reason : string = ""
+    var i : int32 = 0
+    while i < reason_len {
+        reason = reason + cast<char>(out[5 + i])
+        i = i + 1
+    }
+    var at_byte : int32 = 5 + reason_len
+    var count : int32 = __get_u32(out, at_byte)
+    at_byte = at_byte + 4
+    var k : int32 = 0
+    while k < count {
+        var n : int32 = __get_u32(out, at_byte)
+        at_byte = at_byte + 4
+        var der : array<uint8, 0> = []
+        var j : int32 = 0
+        while j < n {
+            der.append(out[at_byte + j])
+            j = j + 1
+        }
+        at_byte = at_byte + n
+        chain.append(Certificate.from_der(der))
+        k = k + 1
+    }
+    return { valid: valid, reason: reason, chain: chain }
+}
+
+/#
+An Ed25519 private key of `crypto.sign` (32 bytes) as PKCS#8 DER, the form `self_signed`,
+`issue` and `request` take.
+@param raw  The 32 bytes.
+@returns  The key, PKCS#8 DER.
+@throws X509Exception  If it does not have 32 bytes.
+@since 1.0
+#/
+export fn ed25519_private_key(raw : array<uint8>) -> array<uint8> {
+    return __x509_ed25519_private(raw)
+}
+
+/#
+A certificate revocation list (v2) the authority `issuer` signs: the certificates of the
+serial numbers `revoked` are revoked from `this_update` on, and the list holds until
+`next_update`, when a new one replaces it (`net.tls` refuses a list past it). Its CRL number
+grows with `this_update`.
+@param issuer              The authority.
+@param issuer_private_key  Its key, PKCS#8 DER.
+@param revoked             The serial numbers revoked, as `Certificate.serial_number` gives them.
+@param this_update         When the list is made, ISO-8601 UTC (`2026-12-08` or `2026-12-08T10:00:00Z`).
+@param next_update         When the next list comes, ISO-8601 UTC.
+@returns  The list, DER (`encoding.pem.encode("X509 CRL", ...)` for PEM).
+@throws X509Exception  If the key is not the issuer's, a time or a serial number is refused.
+@since 1.0
+#/
+export fn revocation_list(issuer : Certificate, issuer_private_key : array<uint8>, revoked : array<string, 0>, this_update : string, next_update : string) -> array<uint8> {
+    return __x509_revocation_list(issuer.der(), issuer_private_key, revoked.join(" "), this_update, next_update)
+}
+
+/#
+An Ed25519 public key of `crypto.sign` (32 bytes) as SPKI DER, the form `issue` takes.
+@param raw  The 32 bytes.
+@returns  The key, SPKI DER.
+@throws X509Exception  If it does not have 32 bytes.
+@since 1.0
+#/
+export fn ed25519_public_key(raw : array<uint8>) -> array<uint8> {
+    return __x509_ed25519_public(raw)
+}

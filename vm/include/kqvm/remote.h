@@ -1,0 +1,118 @@
+/* Copyright (c) 2026 Koloq contributors
+ * SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* A call between two nodes (Actor Mesh 3.4, 3.5; annex A.9 r. 18 to 31): what a call through a
+ * proxy writes on its link, what a MESSAGE that comes in becomes, and how its REPLY comes back.
+ *
+ * GOING OUT. A call through a proxy that has a link becomes a MESSAGE: its method by three names
+ * -- the canonical name of the type that declares it, its name, the fingerprint of its signature
+ * --, its arguments written as an image writes values, its sequence for the pair of its sender and
+ * the proxy. A call that waits for its reply keeps a correlation of this process, which the
+ * MESSAGE carries: the REPLY names it, and the value it holds is read in a transit heap and given to
+ * the waiter as any reply. Nothing leaves when an argument has no writing, when the message is
+ * larger than a link carries (MessageTooLargeException), when the link's queue is full
+ * (LinkSaturatedException; a call without a reply is dropped and counted).
+ *
+ * COMING IN. A MESSAGE is for an actor of this node bound to its identity (kqvm_remote_bind): its
+ * method found in its class by the three names, its arguments read in transit heaps, then posted
+ * to its mailbox as a message without a sender, which carries its link and its caller's
+ * correlation: its reply goes back as a REPLY (kqvm_remote_reply_write). A message for no actor here is
+ * answered NOT-HERE; a method unknown, an epoch past, a caller that is not the link's node, a
+ * value unreadable are REFUSALs. A message of a sequence older than the last one taken from the
+ * same sender is dropped and counted (3.5 r. 16 ter).
+ *
+ * THE LOSS. A link lost fails every call waiting on it (ActorUnreachableException); a REFUSAL
+ * fails the call it names with the exception its reason gives. */
+#ifndef KQVM_REMOTE_H
+#define KQVM_REMOTE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kqvm/actor.h"
+
+struct kqvm_cpu;
+
+/* The longest identity an actor is bound to or known by, in bytes, its end included. */
+#define KQVM_REMOTE_URL_MAX 512u
+
+/* The calls between nodes made for the program `cpu` runs (its types and globals): the links'
+ * frames and losses taken from here on. Once per process; again is nothing. */
+void kqvm_remote_start(struct kqvm_cpu* cpu);
+
+/* The actor `actor_id` known from the links by its identity `url` at `epoch`, of the incarnation
+ * that began at the epoch `since` (3.1 r. 8, 15 bis, 15 ter): a MESSAGE for `url` is its -- one of
+ * an epoch before `since` is refused as stale, one after `epoch` answered NOT-HERE --, and a
+ * reference to it leaves by `url`. KQVM_REMOTE_BIND_TAKEN when
+ * another actor is bound to `url` (one actor to an identity, 3.1 r. 16); KQVM_REMOTE_BIND_FAILED
+ * when out of memory, or before kqvm_remote_start. */
+enum { KQVM_REMOTE_BIND_FAILED = 0, KQVM_REMOTE_BIND_OK = 1, KQVM_REMOTE_BIND_TAKEN = 2 };
+int kqvm_remote_bind(kqvm_actor_registry_t* reg, uint64_t actor_id, const char* url, uint64_t epoch, uint64_t since);
+
+/* The identity `url` bound to no actor any more: a MESSAGE for it is answered NOT-HERE. 0 when
+ * no actor was bound to it. */
+int kqvm_remote_unbind(const char* url);
+
+/* The identity of the actor `id` -- one bound on this node (kqvm_remote_bind), or a proxy's -- in
+ * `url` (`cap` bytes) and *epoch: 1. 0 when it has none: an actor spawned and never bound, whose
+ * reference does not leave its node (3.1 r. 10; 3.4 r. 13). */
+int kqvm_remote_identity_of(kqvm_actor_registry_t* reg, uint64_t id, char* url, size_t cap, uint64_t* epoch);
+
+/* The actor bound on this node to the identity `url`; KQVM_ACTOR_NIL when none is. */
+uint64_t kqvm_remote_bound(const char* url);
+
+/* What the identity `url` at `epoch`, held by `contract`, becomes on this node (3.4 r. 12): the
+ * actor bound under it here, or else its proxy -- which goes by `link` when it had no link yet. 0
+ * when out of memory. `reg` NULL: the registry of the program kqvm_remote_start was given. */
+uint64_t kqvm_remote_reference(kqvm_actor_registry_t* reg, uint64_t link, const char* url, uint64_t epoch,
+                              const char* contract);
+
+/* A call through the proxy `proxy`, whose link is `link` and whose actor is `url` at `epoch`, held
+ * by `contract`: `method` (a method id of kqvm_vm_actor_post) with the `n` values `vals` of
+ * `cpu`'s heap. What kqvm_vm_actor_post gives (KQVM_POST_*); with a reply, its correlation in
+ * *out_correlation. KQVM_POST_UNCROSSABLE sets `cpu->post_refusal` and `cpu->crossing_refused`. */
+int kqvm_remote_post(struct kqvm_cpu* cpu, uint64_t proxy, uint64_t link, const char* url, uint64_t epoch,
+                    const char* contract, uint64_t method, const kqvm_val_t* vals, uint32_t n,
+                    kqvm_actor_msg_kind_t kind, uint64_t* out_correlation);
+
+/* The reply of `actor`'s message from another node, written as a REPLY: `value`, of its heap, or,
+ * `failed`, the exception at `exception` (an address of its heap). Written where a reply of this
+ * process is captured -- the value out of the handler's frame, the exception before onError --
+ * and sent after the hooks, as a reply of this process is delivered: the frame (malloc'd, in
+ * *frame) and the link it goes by, which kqvm_remote_reply_send takes; 0 when nothing could be
+ * written. A value with no writing (a future, a stream) is answered RemoteFailureException. */
+uint64_t kqvm_remote_reply_write(kqvm_actor_t* actor, int failed, kqvm_val_t value, uint64_t exception, uint8_t** frame,
+                                size_t* frame_len);
+void kqvm_remote_reply_send(uint64_t link, uint8_t* frame, size_t frame_len);
+
+/* The messages that came too late for their sequence and were dropped (3.5 r. 16 ter). */
+uint64_t kqvm_remote_late_dropped(void);
+
+/* The calls from another node whose delay ended before they ran, and were dropped (3.5 r. 12);
+ * kqvm_remote_note_expired counts one more. */
+uint64_t kqvm_remote_expired_dropped(void);
+void kqvm_remote_note_expired(void);
+
+/* This node's call `correlation` given up by its caller (its delay ended, its future cancelled):
+ * no longer waited for, and a CANCEL sent to the actor's node (2.4 r. 4). Nothing for a call that
+ * did not leave the node or was answered already. */
+void kqvm_remote_abandon(uint64_t correlation);
+
+/* The wait chain of the message `actor` begins (3.5 r. 20), as it came from another node (NULL for
+ * none): copied, and the one before freed. */
+void kqvm_remote_set_chain(kqvm_actor_t* actor, const char* chain);
+
+/* 1 when an await of `cpu` on its local actor `target_id` would close a cycle of waits through
+ * another node -- the target is in a wait chain come with a message that one of its waiters
+ * handles: `cpu->post_refusal` and `cpu->crossing_refused` then name it (KQVM_REFUSAL_DEADLOCK).
+ * Nothing to look at, and 0, while no such message runs. */
+int kqvm_remote_closes_chain(struct kqvm_cpu* cpu, uint64_t target_id);
+
+/* What the ActorTimeoutException of `cpu`'s wait on `target` (an actor or a proxy; 0: unknown) says, ended
+ * at `limit_ms` -- `inherited`: by the deadline of its chain of callers, else by its own delay: its
+ * message into `text`, the actor that set the limit into `origin` (its URL, or its class), and, as
+ * returned, the names of chain() each ended by '\n', the first caller first, then the actor called
+ * (malloc'd; NULL when out of memory). Works with no link opened too. */
+char* kqvm_remote_timeout_describe(struct kqvm_cpu* cpu, uint64_t target, uint32_t limit_ms, int inherited,
+                                  char* text, size_t text_cap, char* origin, size_t origin_cap);
+
+#endif

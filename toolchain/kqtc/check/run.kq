@@ -1,0 +1,1254 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Running one case: build its local libraries and the program with `kqc`, run it on the
+virtual machine, compare its standard output with the reference, and classify it.
+
+The statuses (those the sweep baselines `vm/bench/sweep_baseline*.json` record,
+which the toolchain's gate compares with):
+- `PASS`: the output is the expected one, and no sanitizer report;
+- `FAULT`: a non-zero exit, a VM fault, a crash or a sanitizer report;
+- `MISMATCH`: it ran, and printed something else;
+- `COMPILE_FAIL`: the program or one of its libraries did not build;
+- `TIMEOUT`: the build took over 120 s, or the run over `run_timeout`;
+- `ERROR`: a problem of the harness itself.
+
+@since 1.0
+#/
+module kqtc.check
+
+import crypto
+import kqtc.names
+import encoding.codecs
+import fs
+import io.file
+import io.stream
+import net.addr
+import net.socket
+import os
+import process
+import random
+import time
+
+/# How long one build (`kqc`) may take, in seconds. #/
+export const BUILD_TIMEOUT : int32 = 120
+
+/# How the cases are built and run. #/
+export class RunOptions {
+    /# The command that runs `kqc`, to which its arguments are added; `kqa` and `kql` for programs in assembly. #/
+    var nxc : array<string>
+    var nxa : array<string>
+    var nxl : array<string>
+    /# The virtual machine running the programs, and the options put before the program. #/
+    var nvm : string
+    var kqvm_args : array<string>
+    /# Variables added to the programs' environment (`KEY=VALUE`). #/
+    var env : array<string>
+    /# The standard library (`kqc -l`). #/
+    var lib_dir : string
+    /# Where each case is built (`<build_dir>/<id with / as __>`), kept and reused; one is required. #/
+    var build_dir : string
+    /# How long one program may run, in seconds. #/
+    var run_timeout : int32
+    /#
+    The profiler that runs each case's program instead of `kqvm`, with its options (`koloq-prof run
+    --instrument …`; `koloq test --prof`, koloq 6.13 rule 14), empty for none: given
+    `--out <profile_path>`, the VM options as `--vm-arg`, the program, `--` and its arguments.
+    #/
+    var profiler : array<string>
+    /# Where the profiles go, one per case (`profile_path`). #/
+    var profile_dir : string
+
+    fn init() var {
+        self.nxc = []
+        self.nxa = []
+        self.nxl = []
+        self.nvm = ""
+        self.kqvm_args = []
+        self.env = []
+        self.lib_dir = ""
+        self.build_dir = ""
+        self.run_timeout = 30
+        self.profiler = []
+        self.profile_dir = ""
+    }
+}
+
+/# The outcome of one case. #/
+export class Result {
+    var id : string
+    var status : string
+    var detail : string
+    /# The program's exit status and outputs, when it ran (`koloq test` reports them). #/
+    var code : int32
+    var out : string
+    var err : string
+    /# The standard output expected, when the case is a `MISMATCH` of it; else "". #/
+    var expected : string
+    /# The case's profile when it ran under the profiler and left one (`RunOptions.profiler`); else "". #/
+    var profile : string
+
+    fn init(id : string, status : string, detail : string) var {
+        self.id = id
+        self.status = status
+        self.detail = detail
+        self.code = 0
+        self.out = ""
+        self.err = ""
+        self.expected = ""
+        self.profile = ""
+    }
+}
+
+/# Where the profile of `c` goes: `<profile_dir>/<id>.kqprof`, a `/` of the id `__`; "" without a profiler. #/
+export fn profile_path(options : RunOptions, c : Case) -> string {
+    if options.profiler.len() == 0 or options.profile_dir.len() == 0 {
+        return ""
+    }
+    return kqtc.check.join(options.profile_dir, c.id.replace("/", "__") + kqtc.names.profile_ext())
+}
+
+/#
+The command that runs `nxe` with the VM options `vm` and the arguments `args`: `kqvm`, or
+the profiler (`options.profiler`), its profile at `profile_path` -- made anew: an old one
+removed, its directory made.
+#/
+fn _command(options : RunOptions, c : Case, vm : array<string>, nxe : string, args : array<string>) -> array<string> {
+    var argv : array<string> = []
+    if options.profiler.len() == 0 {
+        argv.append(options.nvm)
+        for var a in vm {
+            argv.append(a)
+        }
+        argv.append(nxe)
+        for var a in args {
+            argv.append(a)
+        }
+        return argv
+    }
+    var out : string = kqtc.check.profile_path(options, c)
+    fs.mkdir_all(options.profile_dir)
+    if fs.is_file(out) {
+        fs.remove(out)
+    }
+    for var a in options.profiler {
+        argv.append(a)
+    }
+    argv.append("--out")
+    argv.append(out)
+    for var a in vm {
+        argv.append("--vm-arg")
+        argv.append(a)
+    }
+    argv.append(nxe)
+    argv.append("--")
+    for var a in args {
+        argv.append(a)
+    }
+    return argv
+}
+
+/# What a command printed and returned, or that it ran out of time. #/
+class _Ran {
+    var code : int32
+    var out : string
+    var err : string
+    var timed_out : bool
+    /# Set when the command could not be started at all. #/
+    var failed_to_start : string
+
+    fn init() var {
+        self.code = 0
+        self.out = ""
+        self.err = ""
+        self.timed_out = false
+        self.failed_to_start = ""
+    }
+}
+
+/# `argv` run in `cwd` within `timeout` seconds, the variables `unset` removed, then `env` (`KEY=VALUE`) set. #/
+fn _run(argv : array<string>, cwd : string, env : array<string>, unset : array<string>, timeout : int32) -> _Ran {
+    return kqtc.check._run_fed(argv, cwd, env, unset, timeout, false, "")
+}
+
+/# `_run`, with `input` as the standard input when `fed` (written, then closed). #/
+fn _run_fed(argv : array<string>, cwd : string, env : array<string>, unset : array<string>, timeout : int32, fed : bool, input : string) -> _Ran {
+    var ran : _Ran = _Ran()
+    var rest : array<string> = []
+    var i : int32 = 1
+    while i < argv.len() {
+        rest.append(argv[i])
+        i = i + 1
+    }
+    var cmd : process.Command = process.Command.create(argv[0]).args(rest).current_dir(cwd).stdin(process.Stdio.NULL)
+    if fed {
+        cmd = cmd.input(input)
+    }
+    // The variables removed first, then those given: a case may remove a variable and set it.
+    for var key in unset {
+        cmd = cmd.env_remove(key)
+    }
+    for var kv in env {
+        var eq : int32 = kv.find("=")
+        if eq > 0 {
+            cmd = cmd.env(kv.substring(0, eq), kv.substring(eq + 1, kv.len()))
+        }
+    }
+    try {
+        var out : process.Output = cmd.output_timeout(time.Duration.from_seconds(cast<int64>(timeout)))
+        ran.code = out.code
+        ran.out = kqtc.check.text(process.stdout_string(out))
+        ran.err = kqtc.check.text(process.stderr_string(out))
+    } catch (e : process.ProcessTimeoutException) {
+        ran.timed_out = true
+    } catch (e : process.ProcessException) {
+        ran.failed_to_start = "cannot run " + argv[0] + ": " + e.message
+    }
+    return ran
+}
+
+/# `s` with its line ends as `\n` (`\r\n` and `\r` each made `\n`, as the references are compared). #/
+export fn text(s : string) -> string {
+    return s.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+// A build's whole output: what a case expects of it (`stderr_contains`) is looked for in all
+// of it. The last 2000 characters missed the first error of a long output (six errors under a
+// long path: the gate runs in a copy of the tree under $TMPDIR).
+const _WHOLE_OUTPUT : int32 = 2147483647
+
+/# The last `n` characters of `s`. #/
+fn _tail(s : string, n : int32) -> string {
+    if s.len() <= n {
+        return s
+    }
+    return s.substring(s.len() - n, s.len())
+}
+
+fn _failure(ran : _Ran, n : int32) -> string {
+    return (kqtc.check._tail(ran.out, n) + "\n" + kqtc.check._tail(ran.err, n)).trim()
+}
+
+/# The `.kqx` kqc made in `work` for `program`, or "": in `work` or in `work/output`. #/
+fn _built_nxe(work : string, name : string) -> string {
+    var direct : string = kqtc.check.join(work, name + kqtc.names.program_ext())
+    if fs.exists(direct) {
+        return direct
+    }
+    var nested : string = kqtc.check.join(kqtc.check.join(work, "output"), name + kqtc.names.program_ext())
+    if fs.exists(nested) {
+        return nested
+    }
+    return ""
+}
+
+fn _has_nxd(work : string) -> bool {
+    for var f in fs.list_dir(work) {
+        if f.ends_with(kqtc.names.dynamic_ext()) {
+            return true
+        }
+    }
+    return false
+}
+
+/# What the builds of a case wrote, every step of it: the `build_stdout_*` and
+`build_stderr_*` expectations read it (H7: a warning, a stream). #/
+class _Log {
+    var out : string
+    var err : string
+
+    fn init() var {
+        self.out = ""
+        self.err = ""
+    }
+}
+
+/# `kqc` on `args` in `work`: "" when `target` was made, else why not ("TIMEOUT" when it ran out of time). #/
+fn _build(options : RunOptions, args : array<string>, work : string, target : string, keep : int32, var log : _Log) -> string {
+    return kqtc.check._build_with(options.nxc, args, work, target, keep, log)
+}
+
+/# `command` on `args` in `work`: "" when `target` was made, else why not ("TIMEOUT" when it ran out of time). #/
+fn _build_with(command : array<string>, args : array<string>, work : string, target : string, keep : int32, var log : _Log) -> string {
+    var argv : array<string> = clone command
+    for var a in args {
+        argv.append(a)
+    }
+    var ran : _Ran = kqtc.check._run(argv, work, [], [], kqtc.check.BUILD_TIMEOUT)
+    log.out = log.out + ran.out
+    log.err = log.err + ran.err
+    if ran.timed_out {
+        return "TIMEOUT"
+    }
+    if ran.failed_to_start.len() > 0 {
+        return "ERROR: " + ran.failed_to_start
+    }
+    if fs.exists(kqtc.check.join(work, target)) {
+        return ""
+    }
+    var why : string = kqtc.check._failure(ran, keep)
+    if why.len() == 0 {
+        // A tool that failed silently (`-s`): say which, and how.
+        return argv[0] + " made no " + target + " (exit status {ran.code}, no output)"
+    }
+    return why
+}
+
+/# A local library `name` of `src_dir` as `<name>.<ext>` in `work`, unless it is there: "" or why it failed. #/
+fn _build_library(options : RunOptions, name : string, src_dir : string, work : string, ext : string, var log : _Log) -> string {
+    var target : string = name + kqtc.names.kind_ext(ext)
+    if fs.exists(kqtc.check.join(work, target)) {
+        return ""
+    }
+    // The module is named relative to -s, not by path: a library whose sources sit one
+    // level down (`genericlib/sub/`, imported as `genericlib.sub`) has nothing at its top.
+    return kqtc.check._build(options, [name, "-s", src_dir, "-f", "-d", work, "-l", work, "-l", options.lib_dir, kqtc.names.kind_option(ext), target], work, target, 1000, log)
+}
+
+/# The fixtures and local libraries `c` needs, in `work`: "" or why one failed. #/
+fn _build_libraries(options : RunOptions, c : Case, name_of_program : string, work : string, var log : _Log) -> string {
+    for var name in c.fixtures {
+        var why : string = kqtc.check._build_library(options, name, c.fixtures_dir, work, "nxd", log)
+        if why.len() > 0 {
+            return why
+        }
+    }
+    var source : string = c.programs_dir + name_of_program + kqtc.names.source_ext()
+    var deps : array<string> = kqtc.check.local_libraries(c.programs_dir, source)
+    // A program may load a library by path (lang.dynlib.load("dynlib_types.kqd")) without importing it.
+    if c.dynamic.len() > 0 and fs.is_file(source) {
+        for var name in kqtc.check.named_nxd(io.file.read_bytes(source).from_utf8()) {
+            if c.dynamic.contains(name) and not deps.contains(name) {
+                deps.append(name)
+            }
+        }
+    }
+    for var name in deps {
+        var ext : string = "nxl"
+        if c.dynamic.contains(name) {
+            ext = "nxd"
+        }
+        var why : string = kqtc.check._build_library(options, name, c.programs_dir, work, ext, log)
+        if why.len() > 0 {
+            return why
+        }
+    }
+    return ""
+}
+
+/# The work directory of `c` under `build_dir`. Under Windows a path stops at 260 characters
+and the compiler writes `<work>/<name>/<name>.kqo`: a long id is cut, with its digest. #/
+export fn work_dir(build_dir : string, c : Case) -> string {
+    var name : string = c.id.replace("/", "__")
+    if os.platform() == "windows" and name.len() > 32 {
+        name = name.substring(0, 16) + "_" + encoding.codecs.hex_encode(crypto.sha256(name.bytes())).substring(0, 15)
+    }
+    return kqtc.check.join(build_dir, name)
+}
+
+/# Build `c` (unless built already in its work directory), run it, and classify it. #/
+export fn run_case(options : RunOptions, c : Case) -> Result {
+    var r : Result = kqtc.check._run_case(options, c)
+    var profile : string = kqtc.check.profile_path(options, c)
+    if profile.len() > 0 and fs.is_file(profile) {
+        r.profile = profile
+    }
+    return r
+}
+
+fn _run_case(options : RunOptions, c : Case) -> Result {
+    if c.explicit {
+        return kqtc.check._run_explicit(options, c)
+    }
+    var work : string = kqtc.check.work_dir(options.build_dir, c)
+    if not fs.is_dir(work) {
+        fs.mkdir_all(work)
+    }
+    var nxe : string = kqtc.check._built_nxe(work, c.name)
+    if nxe.len() == 0 {
+        var why : string = kqtc.check._build_libraries(options, c, c.name, work, _Log())
+        if why == "TIMEOUT" {
+            return Result(c.id, "TIMEOUT", "compile exceeded {kqtc.check.BUILD_TIMEOUT}s")
+        }
+        if why.starts_with("ERROR: ") {
+            return Result(c.id, "ERROR", why.substring(7, why.len()))
+        }
+        if why.len() > 0 {
+            return Result(c.id, "COMPILE_FAIL", "local library fixture failed to build:\n" + why)
+        }
+        var target : string = c.name + kqtc.names.program_ext()
+        why = kqtc.check._build(options, [c.name + kqtc.names.source_ext(), "-s", c.programs_dir, "-f", "-d", work, "-l", work, "-l", options.lib_dir, "-kqx", target], work, target, kqtc.check._WHOLE_OUTPUT, _Log())
+        if why == "TIMEOUT" {
+            return Result(c.id, "TIMEOUT", "compile exceeded {kqtc.check.BUILD_TIMEOUT}s")
+        }
+        if why.starts_with("ERROR: ") {
+            return Result(c.id, "ERROR", why.substring(7, why.len()))
+        }
+        nxe = kqtc.check._built_nxe(work, c.name)
+        if nxe.len() == 0 {
+            return Result(c.id, "COMPILE_FAIL", kqtc.check._tail(why, 2000))
+        }
+    }
+    // Run from the program's own directory: a stack trace finds its source file by
+    // name there. A program built against a .kqd finds it through -l.
+    var vm : array<string> = clone options.kqvm_args
+    if kqtc.check._has_nxd(work) {
+        vm.append("-l")
+        vm.append(work)
+    }
+    var argv : array<string> = kqtc.check._command(options, c, vm, nxe, [])
+    var ran : _Ran = kqtc.check._run(argv, c.programs_dir, options.env, [], options.run_timeout)
+    if ran.failed_to_start.len() > 0 {
+        return Result(c.id, "ERROR", ran.failed_to_start)
+    }
+    if ran.timed_out {
+        return Result(c.id, "TIMEOUT", "kqvm run exceeded {options.run_timeout}s")
+    }
+    var expected : string = kqtc.check.text(io.file.read_bytes(c.ref).from_utf8())
+    var r : Result = kqtc.check.classify(c.id, expected, ran.out, ran.err, ran.code)
+    r.code = ran.code
+    r.out = ran.out
+    r.err = ran.err
+    if r.status == "MISMATCH" {
+        r.expected = expected
+    }
+    return r
+}
+
+/# The status of a run that printed `out` and `err` and returned `code`, against `expected`. #/
+export fn classify(id : string, expected : string, out : string, err : string, code : int32) -> Result {
+    if out == expected and not err.contains("AddressSanitizer") and not err.contains("runtime error") {
+        return Result(id, "PASS", "")
+    }
+    var low : string = err.lower()
+    if code != 0 or err.upper().contains("FAULT") or low.contains("segmentation") or low.contains("abort") or err.contains("Sanitizer") or err.contains("runtime error") {
+        return Result(id, "FAULT", "rc={code}\nstderr(tail):\n" + kqtc.check._tail(err, 1500) + "\nstdout(tail):\n" + kqtc.check._tail(out, 500))
+    }
+    return Result(id, "MISMATCH", kqtc.check._diff(expected, out))
+}
+
+/# The first five lines where `out` differs from `expected` (`line <i>: expected=... got=...`). #/
+fn _diff(expected : string, out : string) -> string {
+    var want : array<string> = kqtc.check._lines(expected)
+    var got : array<string> = kqtc.check._lines(out)
+    var shown : array<string> = []
+    var n : int32 = want.len()
+    if got.len() > n {
+        n = got.len()
+    }
+    var i : int32 = 0
+    while i < n and shown.len() < 5 {
+        var e : string = "<EOF>"
+        var g : string = "<EOF>"
+        if i < want.len() {
+            e = want[i]
+        }
+        if i < got.len() {
+            g = got[i]
+        }
+        if e != g {
+            shown.append("line {i}: expected=" + kqtc.check.quoted(e) + " got=" + kqtc.check.quoted(g))
+        }
+        i = i + 1
+    }
+    return shown.join("\n")
+}
+
+/# The lines of `s` split at `\n`, without a last empty one. #/
+fn _lines(s : string) -> array<string> {
+    var lines : array<string> = s.split("\n")
+    if lines.len() > 0 and lines[lines.len() - 1].len() == 0 {
+        _ = lines.pop()
+    }
+    return lines
+}
+
+/# `s` between single quotes, `\` and `'` escaped. #/
+export fn quoted(s : string) -> string {
+    return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'"
+}
+
+/# The program of an explicit case built in `work`: "" with `nxe` set, or why not ("TIMEOUT"). #/
+class _Built {
+    var nxe : string
+    var why : string
+    /# What the builds wrote on their standard output and error. #/
+    var out : string
+    var err : string
+
+    fn init(nxe : string, why : string) var {
+        self.nxe = nxe
+        self.why = why
+        self.out = ""
+        self.err = ""
+    }
+}
+
+/# The libraries of `c`'s `build` steps, in order: "" or why one failed. #/
+fn _build_steps(options : RunOptions, c : Case, work : string, var log : _Log) -> string {
+    for var step in c.builds {
+        if step.kind == "c" {
+            var why_c : string = kqtc.check._build_c(c, step, work, log)
+            if why_c.len() > 0 {
+                return why_c
+            }
+            continue
+        }
+        if step.kind == "" {
+            return "build: unknown kind '" + step.kind_written + "' (expected kqx, kqs, kqd or c)"
+        }
+        var src_dir : string = c.programs_dir
+        var name : string = step.lib
+        if name.starts_with("fixtures/") {
+            src_dir = c.fixtures_dir
+            name = name.substring(9, name.len())
+        }
+        var target : string = name + kqtc.names.kind_ext(step.kind)
+        var args : array<string> = [name, "-s", src_dir, "-f", "-d", work, "-l", work, "-l", options.lib_dir, kqtc.names.kind_option(step.kind), target]
+        for var f in step.flags {
+            args.append(f)
+        }
+        var why : string = kqtc.check._build(options, args, work, target, 1000, log)
+        if why.len() > 0 {
+            return why
+        }
+    }
+    return ""
+}
+
+/# The C library of `step` in `work` (the system's C compiler: `cc -shared`, `cl /LD`
+under Windows): "" or why it failed. #/
+fn _build_c(c : Case, step : BuildStep, work : string, var log : _Log) -> string {
+    var source : string = kqtc.check.join(c.suite_dir, step.c_source)
+    var target : string = step.name + ".dylib"
+    var tool : string = "cc"
+    var args : array<string> = ["-shared", "-fPIC", "-o", kqtc.check.join(work, target), source]
+    if os.platform() == "windows" {
+        target = step.name + ".dll"
+        tool = "cl"
+        args = ["/nologo", "/LD", "/Fe:" + kqtc.check.join(work, target), source]
+    }
+    for var f in step.flags {
+        args.append(f)
+    }
+    return kqtc.check._build_with([tool], args, work, target, 1000, log)
+}
+
+/# A refused build's output, kept in the work directory as a built program is: the sweeps
+of the gate share one build directory, and a case the compiler must refuse leaves no
+program to find. #/
+export const REFUSED_FILE : string = "build.refused"
+
+/# What the builds wrote, kept beside it for the build expectations of a case built already. #/
+export const BUILD_STDOUT_FILE : string = "build.stdout"
+export const BUILD_STDERR_FILE : string = "build.stderr"
+
+fn _read_or_empty(path : string) -> string {
+    if fs.is_file(path) {
+        return io.file.read_bytes(path).from_utf8()
+    }
+    return ""
+}
+
+/# Build the program of the explicit case `c`: its build steps, its local libraries, then
+itself; unless it was built, or refused, in `work` already. #/
+fn _build_explicit(options : RunOptions, c : Case, work : string) -> _Built {
+    var out_file : string = kqtc.check.join(work, kqtc.check.BUILD_STDOUT_FILE)
+    var err_file : string = kqtc.check.join(work, kqtc.check.BUILD_STDERR_FILE)
+    var done : string = kqtc.check._built_nxe(work, c.name)
+    // A case with a server is built when its server is too.
+    if done.len() > 0 and c.server.len() > 0 and kqtc.check._built_nxe(work, c.server).len() == 0 {
+        done = ""
+    }
+    var refused : string = kqtc.check.join(work, kqtc.check.REFUSED_FILE)
+    if done.len() > 0 or fs.is_file(refused) {
+        var kept : _Built = _Built(done, "")
+        if done.len() == 0 {
+            kept.why = io.file.read_bytes(refused).from_utf8()
+        }
+        kept.out = kqtc.check._read_or_empty(out_file)
+        kept.err = kqtc.check._read_or_empty(err_file)
+        return kept
+    }
+    var built : _Built = kqtc.check._build_explicit_now(options, c, work)
+    // A timeout or a tool that did not start says nothing about the case: built again.
+    if built.why != "TIMEOUT" and not built.why.starts_with("ERROR: ") {
+        io.file.write_file(out_file, built.out)
+        io.file.write_file(err_file, built.err)
+        if built.why.len() > 0 {
+            io.file.write_file(refused, built.why)
+        }
+    }
+    return built
+}
+
+fn _build_explicit_now(options : RunOptions, c : Case, work : string) -> _Built {
+    var log : _Log = _Log()
+    var built : _Built = kqtc.check._build_explicit_logged(options, c, work, log)
+    built.out = log.out
+    built.err = log.err
+    return built
+}
+
+/# The program `name` of `c`'s programs directory, its local libraries first, as `<name>.kqx` in `work`: "" or why not. #/
+fn _build_program(options : RunOptions, c : Case, name : string, work : string, var log : _Log) -> string {
+    var why : string = kqtc.check._build_libraries(options, c, name, work, log)
+    if why.len() > 0 {
+        return why
+    }
+    var target : string = name + kqtc.names.program_ext()
+    var args : array<string> = [name + kqtc.names.source_ext(), "-s", c.programs_dir, "-f", "-d", work, "-l", work, "-l", options.lib_dir, "-kqx", target]
+    for var f in c.kqc_flags {
+        args.append(f.replace("{{suite}}", c.suite_dir))
+    }
+    return kqtc.check._build(options, args, work, target, kqtc.check._WHOLE_OUTPUT, log)
+}
+
+fn _build_explicit_logged(options : RunOptions, c : Case, work : string, var log : _Log) -> _Built {
+    var why : string = kqtc.check._build_steps(options, c, work, log)
+    if why.len() > 0 {
+        return _Built("", why)
+    }
+    var target : string = c.name + kqtc.names.program_ext()
+    if c.source_ext == "nxa" {
+        var nxo : string = kqtc.check.join(work, c.name + kqtc.names.object_ext())
+        why = kqtc.check._build_with(options.nxa, ["-s", "-o", nxo, c.programs_dir + c.name + kqtc.names.assembly_ext()], work, c.name + kqtc.names.object_ext(), 2000, log)
+        if why.len() == 0 {
+            why = kqtc.check._build_with(options.nxl, ["-s", "-o", kqtc.check.join(work, target), nxo], work, target, 2000, log)
+        }
+    } else {
+        why = kqtc.check._build_program(options, c, c.name, work, log)
+        // The server a client runs against (`[case.server]`): built beside it.
+        if why.len() == 0 and c.server.len() > 0 {
+            why = kqtc.check._build_program(options, c, c.server, work, log)
+        }
+    }
+    if why.len() > 0 {
+        return _Built("", why)
+    }
+    return _Built(kqtc.check._built_nxe(work, c.name), "")
+}
+
+/# What the builds of `built` wrote against `e`'s build expectations: "" or what is wrong. #/
+fn _build_output_problem(e : Expect, built : _Built) -> string {
+    var lacking : array<string> = kqtc.check._missing(built.out, e.build_stdout_contains)
+    if lacking.len() > 0 {
+        return "the build's standard output lacks: " + lacking.join(" | ") + "\n" + kqtc.check._tail(built.out, 1000)
+    }
+    var present : array<string> = kqtc.check._present(built.out, e.build_stdout_lacks)
+    if present.len() > 0 {
+        return "the build's standard output has: " + present.join(" | ") + "\n" + kqtc.check._tail(built.out, 1000)
+    }
+    lacking = kqtc.check._missing(built.err, e.build_stderr_contains)
+    if lacking.len() > 0 {
+        return "the build's standard error lacks: " + lacking.join(" | ") + "\n" + kqtc.check._tail(built.err, 1000)
+    }
+    present = kqtc.check._present(built.err, e.build_stderr_lacks)
+    if present.len() > 0 {
+        return "the build's standard error has: " + present.join(" | ") + "\n" + kqtc.check._tail(built.err, 1000)
+    }
+    if e.build_stderr_set and built.err.trim() != e.build_stderr_text.trim() {
+        return "the build's standard error is not the expected one:\n" + kqtc.check._tail(built.err, 1000)
+    }
+    return ""
+}
+
+/# The fragments of `unwanted` that `text` has. #/
+fn _present(text : string, unwanted : array<string>) -> array<string> {
+    var out : array<string> = []
+    for var w in unwanted {
+        if text.contains(w) {
+            out.append(w)
+        }
+    }
+    return out
+}
+
+/# The fragments of `wanted` that `text` lacks. #/
+fn _missing(text : string, wanted : array<string>) -> array<string> {
+    var out : array<string> = []
+    for var w in wanted {
+        if not text.contains(w) {
+            out.append(w)
+        }
+    }
+    return out
+}
+
+/# Where an explicit case runs: `{run}`, `{bin}` (where the program goes when a file is placed under `bin/`). #/
+class _Place {
+    var run : string
+    var bin : string
+    var suite : string
+    var nxe : string
+    /# A free TCP port for the case (`{port}`), "" when the case names none. #/
+    var port : string
+    /# The case's work directory (`{work}`): where its build steps put their libraries. #/
+    var work : string
+
+    fn init() var {
+        self.run = ""
+        self.bin = ""
+        self.suite = ""
+        self.nxe = ""
+        self.port = ""
+        self.work = ""
+    }
+
+    /# `s` with `{run}`, `{bin}`, `{suite}` and `{work}` replaced by their absolute paths, `{port}` by the case's port. #/
+    fn fill(s : string) -> string {
+        return s.replace("{{run}}", self.run).replace("{{bin}}", self.bin).replace("{{suite}}", self.suite).replace("{{work}}", self.work).replace("{{port}}", self.port)
+    }
+
+    fn fill_all(list : array<string>) -> array<string> {
+        var out : array<string> = []
+        for var s in list {
+            out.append(self.fill(s))
+        }
+        return out
+    }
+
+    /# The output `s` of the case, to compare with what `fill` gives: under Windows the VM
+    prints a path with `\`, all along it or after a directory it was given. Only the lines
+    naming the run directory: any other `\` is the program's. #/
+    fn output(s : string) -> string {
+        if os.platform() != "windows" {
+            return s
+        }
+        var native : string = self.run.replace("/", "\\")
+        var lines : array<string> = s.split("\n")
+        var i : int32 = 0
+        while i < lines.len() {
+            if lines[i].contains(native) or lines[i].contains(self.run) {
+                lines[i] = lines[i].replace("\\", "/")
+            }
+            i = i + 1
+        }
+        return lines.join("\n")
+    }
+}
+
+/# The run directory of `c` (`<work>/run`, emptied), its files placed, and the program copied to `bin/` when one is placed there. #/
+fn _prepare_run(c : Case, work : string, nxe : string) -> _Place {
+    var place : _Place = _Place()
+    place.run = kqtc.check.join(work, "run")
+    place.bin = kqtc.check.join(place.run, "bin")
+    place.suite = c.suite_dir
+    place.work = work
+    place.nxe = nxe
+    if fs.is_dir(place.run) {
+        fs.remove_dir(place.run, true)
+    }
+    fs.mkdir_all(place.run)
+    var in_bin : bool = false
+    for var kv in c.files {
+        var eq : int32 = kv.find("=")
+        var dest : string = kv.substring(0, eq)
+        var source : string = kv.substring(eq + 1, kv.len())
+        var target : string = kqtc.check.join(place.run, dest)
+        fs.mkdir_all(kqtc.check.parent(target))
+        io.file.write_bytes(target, io.file.read_bytes(kqtc.check.join(c.suite_dir, source)))
+        if dest.starts_with("bin/") {
+            in_bin = true
+        }
+    }
+    if in_bin {
+        fs.mkdir_all(place.bin)
+        place.nxe = kqtc.check.join(place.bin, c.name + kqtc.names.program_ext())
+        io.file.write_bytes(place.nxe, io.file.read_bytes(nxe))
+    }
+    return place
+}
+
+/# The lines of `s` that start with one of `prefixes` (all of them when there is none): what `stdout_prefix` compares. #/
+export fn kept_lines(s : string, prefixes : array<string>) -> string {
+    return kqtc.check._kept_lines(s, prefixes)
+}
+
+fn _kept_lines(s : string, prefixes : array<string>) -> string {
+    if prefixes.len() == 0 {
+        return s
+    }
+    var out : string = ""
+    for var line in kqtc.check._lines(s) {
+        for var p in prefixes {
+            if line.starts_with(p) {
+                out = out + line + "\n"
+                break
+            }
+        }
+    }
+    return out
+}
+
+/# `p` as an absolute path: relative ones are taken from the runner's directory. #/
+fn _absolute(p : string) -> string {
+    if p.starts_with("/") or (p.len() > 1 and p.substring(1, 2) == ":") {
+        return p
+    }
+    return kqtc.check.join(fs.cwd(), p)
+}
+
+/# `c`'s `dirs` created in the run directory, then its `before` tools run there: "" or what failed. #/
+fn _run_before(c : Case, place : _Place, env : array<string>) -> string {
+    for var d in c.dirs {
+        fs.mkdir_all(kqtc.check.join(place.run, place.fill(d)))
+    }
+    for var line in c.before {
+        var parts : array<string> = line.split("\t")
+        var argv : array<string> = [kqtc.check.join(kqtc.names.env("STD_BIN", ""), parts[0])]
+        var i : int32 = 1
+        while i < parts.len() {
+            argv.append(place.fill(parts[i]))
+            i = i + 1
+        }
+        var ran : _Ran = kqtc.check._run(argv, place.run, env, c.env_unset, kqtc.check.BUILD_TIMEOUT)
+        if ran.failed_to_start.len() > 0 or ran.timed_out or ran.code != 0 {
+            return "the step before the program failed: " + argv.join(" ") + " (exit status {ran.code})\n" + kqtc.check._failure(ran, 1000) + ran.failed_to_start
+        }
+    }
+    return ""
+}
+
+/# Whether `c` names `{port}` anywhere it is replaced, or has a server (which may need one). #/
+fn _wants_port(c : Case) -> bool {
+    return c.server.len() > 0 or kqtc.check._mentions_port(c.env) or kqtc.check._mentions_port(c.args) or kqtc.check._mentions_port(c.vm_args) or kqtc.check._mentions_port(c.server_env) or kqtc.check._mentions_port(c.server_args)
+}
+
+/# Whether `c` names `{port}` itself (a server case that does not leaves its server its own port). #/
+fn _names_port(c : Case) -> bool {
+    return kqtc.check._mentions_port(c.env) or kqtc.check._mentions_port(c.args) or kqtc.check._mentions_port(c.vm_args) or kqtc.check._mentions_port(c.server_env) or kqtc.check._mentions_port(c.server_args)
+}
+
+fn _mentions_port(list : array<string>) -> bool {
+    for var s in list {
+        if s.contains("{{port}}") {
+            return true
+        }
+    }
+    return false
+}
+
+/# A TCP port of 127.0.0.1 nothing is bound to: one of the ephemeral range, at random (the
+cases run side by side), that a bind accepts -- then closed for the case to use. #/
+fn _free_port() -> string {
+    var tries : int32 = 0
+    while tries < 50 {
+        var port : int64 = random.rand_int(20_000, 59_999)
+        var addr : struct net.addr.SocketAddr = {
+            ip: { text: "127.0.0.1", version: enum net.addr.IpVersion.V4 },
+            port: cast<uint16>(port)
+        }
+        var probe : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+        var free : bool = true
+        try {
+            probe.bind(addr)
+        } catch (e : net.socket.SocketException) {
+            free = false
+        }
+        probe.close()
+        if free {
+            return "{port}"
+        }
+        tries = tries + 1
+    }
+    return "0"
+}
+
+/# A server started for a case (`[case.server]`): the running process, what it printed
+until ready, or why it is not there. #/
+class _Server {
+    /# The running process: one once started, none before. #/
+    var children : array<process.Child>
+    var out : string
+    var why : string
+    /# The port the server said it is bound to (`port=<n>` after its ready text), "" when it said none. #/
+    var port : string
+
+    fn init() var {
+        self.children = []
+        self.out = ""
+        self.why = ""
+        self.port = ""
+    }
+}
+
+/# Whether the line holding `ready` has ended (its newline read): the port it announces is whole. #/
+fn _ready_line_ended(out : string, ready : string) -> bool {
+    var at : int32 = out.find(ready)
+    return at >= 0 and out.substring(at, out.len()).contains("\n")
+}
+
+/# The port a server announced after its ready text (`listening port=54321`), "" when none:
+the digits that follow the first `port=` after `ready`. #/
+fn _announced_port(out : string, ready : string) -> string {
+    var at : int32 = out.find(ready)
+    if at < 0 {
+        return ""
+    }
+    var rest : string = out.substring(at + ready.len(), out.len())
+    var p : int32 = rest.find("port=")
+    if p < 0 {
+        return ""
+    }
+    var digits : string = ""
+    var i : int32 = p + 5
+    while i < rest.len() {
+        var ch : char = rest[i]
+        if ch < '0' or ch > '9' {
+            break
+        }
+        digits = digits + cast<string>(ch)
+        i = i + 1
+    }
+    return digits
+}
+
+/# Start `c`'s server and wait for its ready line. #/
+fn _start_server(options : RunOptions, c : Case, place : _Place, work : string, env : array<string>) -> _Server {
+    var srv : _Server = _Server()
+    var args : array<string> = []
+    for var a in options.kqvm_args {
+        args.append(a)
+    }
+    if kqtc.check._has_nxd(work) {
+        args.append("-l")
+        args.append(work)
+    }
+    args.append(kqtc.check.join(work, c.server + kqtc.names.program_ext()))
+    for var a in place.fill_all(c.server_args) {
+        args.append(a)
+    }
+    var cmd : process.Command = process.Command.create(options.nvm).args(args).current_dir(c.programs_dir).stdin(process.Stdio.NULL).stdout(process.Stdio.PIPE).stderr(process.Stdio.PIPE)
+    for var key in c.env_unset {
+        cmd = cmd.env_remove(key)
+    }
+    var all_env : array<string> = clone env
+    for var kv in place.fill_all(c.server_env) {
+        all_env.append(kv)
+    }
+    for var kv in all_env {
+        var eq : int32 = kv.find("=")
+        if eq > 0 {
+            cmd = cmd.env(kv.substring(0, eq), kv.substring(eq + 1, kv.len()))
+        }
+    }
+    try {
+        srv.children.append(cmd.start())
+    } catch (e : process.ProcessException) {
+        srv.why = "cannot start the server " + c.server + ": " + e.message
+        return srv
+    }
+    var child : process.Child = srv.children[0]
+    var deadline : time.Deadline = time.Deadline.after(time.Duration.from_seconds(cast<int64>(c.server_timeout)))
+    var reader : io.stream.Reader = child.stdout()
+    while not deadline.expired() {
+        if child.stdout_ready(time.Duration.from_millis(100)) {
+            var chunk : string = reader.read(4096)
+            if chunk.len() == 0 {
+                srv.why = "the server " + c.server + " ended before printing " + kqtc.check.quoted(c.server_ready) + ":\n" + kqtc.check._tail(srv.out, 1000) + "\nstderr:\n" + kqtc.check._tail(child.stderr().read_all(), 1000)
+                return srv
+            }
+            srv.out = srv.out + chunk
+            // The ready line whole, with the port it may announce after the ready text.
+            if srv.out.contains(c.server_ready) and kqtc.check._ready_line_ended(srv.out, c.server_ready) {
+                srv.port = kqtc.check._announced_port(srv.out, c.server_ready)
+                return srv
+            }
+        }
+    }
+    srv.why = "the server " + c.server + " did not print " + kqtc.check.quoted(c.server_ready) + " within {c.server_timeout}s:\n" + kqtc.check._tail(srv.out, 1000)
+    return srv
+}
+
+/# What the server printed against `server.stdout_contains`: "" or what it lacks. It is
+given its timeout to end on its own (a sink ends when its client quits), then read. #/
+fn _server_output_problem(c : Case, place : _Place, var srv : _Server) -> string {
+    if c.server_stdout_contains.len() == 0 or srv.children.len() == 0 {
+        return ""
+    }
+    var child : process.Child = srv.children[0]
+    var reader : io.stream.Reader = child.stdout()
+    if child.wait_timeout(time.Duration.from_seconds(cast<int64>(c.server_timeout))) {
+        srv.out = srv.out + reader.read_all()
+    } else {
+        while child.stdout_ready(time.Duration.from_millis(0)) {
+            var chunk : string = reader.read(4096)
+            if chunk.len() == 0 {
+                break
+            }
+            srv.out = srv.out + chunk
+        }
+    }
+    var lacking : array<string> = kqtc.check._missing(kqtc.check.text(srv.out), place.fill_all(c.server_stdout_contains))
+    if lacking.len() > 0 {
+        return "the server's output lacks: " + lacking.join(" | ") + "\n" + kqtc.check._tail(srv.out, 1000)
+    }
+    return ""
+}
+
+/# Stop a started server: killed, then reaped. #/
+fn _stop_server(srv : _Server) {
+    for var child in srv.children {
+        try {
+            child.kill()
+        } catch (e : process.ProcessException) {
+            // Ended on its own already.
+        }
+        _ = child.wait_timeout(time.Duration.from_seconds(5))
+    }
+}
+
+/# Whether a run that failed is one `retry` covers: its output has one of `on`. #/
+fn _retryable(ran : _Ran, on : array<string>) -> bool {
+    if ran.code == 0 or on.len() == 0 {
+        return false
+    }
+    var text : string = (ran.out + "\n" + ran.err).lower()
+    for var w in on {
+        if text.contains(w.lower()) {
+            return true
+        }
+    }
+    return false
+}
+
+/# Build and run the explicit case `c`, and check what it expects. #/
+fn _run_explicit(options : RunOptions, c : Case) -> Result {
+    var e : Expect = c.expect
+    var work : string = kqtc.check.work_dir(options.build_dir, c)
+    if not fs.is_dir(work) {
+        fs.mkdir_all(work)
+    }
+    var built : _Built = _Built(c.nxe, c.build_failure)
+    if not c.built {
+        built = kqtc.check._build_explicit(options, c, work)
+    }
+    if built.why == "TIMEOUT" {
+        return Result(c.id, "TIMEOUT", "compile exceeded {kqtc.check.BUILD_TIMEOUT}s")
+    }
+    if built.why.starts_with("ERROR: ") {
+        return Result(c.id, "ERROR", built.why.substring(7, built.why.len()))
+    }
+    if e.compile_fail {
+        if built.why.len() == 0 {
+            return Result(c.id, "MISMATCH", "built, but the case expects the build to fail")
+        }
+        var lacking : array<string> = kqtc.check._missing(built.why, e.stderr_contains)
+        if lacking.len() > 0 {
+            return Result(c.id, "MISMATCH", "the compiler's output lacks: " + lacking.join(" | ") + "\n" + kqtc.check._tail(built.why, 1000))
+        }
+        var refused_problem : string = kqtc.check._build_output_problem(e, built)
+        if refused_problem.len() > 0 {
+            return Result(c.id, "MISMATCH", refused_problem)
+        }
+        return Result(c.id, "PASS", "")
+    }
+    if built.why.len() > 0 or built.nxe.len() == 0 {
+        return Result(c.id, "COMPILE_FAIL", kqtc.check._tail(built.why, 2000))
+    }
+    var build_problem : string = kqtc.check._build_output_problem(e, built)
+    if build_problem.len() > 0 {
+        return Result(c.id, "MISMATCH", build_problem)
+    }
+    if e.compile_only {
+        return Result(c.id, "PASS", "")
+    }
+    var place : _Place = kqtc.check._prepare_run(c, work, built.nxe)
+    if c.server.len() > 0 {
+        // The server binds port 0, the system picks a free one, and the server announces it
+        // once bound (`listening port=<n>`): no port drawn here, none another case can take
+        // between a probe and the bind (the network cases' refused connections).
+        place.port = "0"
+    } else if kqtc.check._wants_port(c) {
+        place.port = kqtc.check._free_port()
+    }
+    var env : array<string> = clone options.env
+    // What a programmed test drives (test cases specification 3.3): the virtual machine of this
+    // run and the standard library, as absolute paths (the program runs elsewhere).
+    env.append("KOLOQ_CHECK_VM=" + kqtc.check._absolute(options.nvm))
+    env.append("KOLOQ_CHECK_LIB=" + kqtc.check._absolute(options.lib_dir))
+    var base_env : array<string> = clone env
+    for var kv in place.fill_all(c.env) {
+        env.append(kv)
+    }
+    var timeout : int32 = options.run_timeout
+    if c.timeout > 0 {
+        timeout = c.timeout
+    }
+    var cwd : string = c.programs_dir
+    if c.default_cwd.len() > 0 {
+        cwd = c.default_cwd
+    }
+    if c.cwd.len() > 0 {
+        cwd = kqtc.check.join(place.run, c.cwd)
+    }
+    var before_problem : string = kqtc.check._run_before(c, place, env)
+    if before_problem.len() > 0 {
+        return Result(c.id, "FAULT", before_problem)
+    }
+    var srv : _Server = _Server()
+    if c.server.len() > 0 {
+        srv = kqtc.check._start_server(options, c, place, work, env)
+        // A port free when probed, taken before the server bound it (cases and sessions
+        // run side by side): with `retry`, the server again on another port.
+        var starts : int32 = 1
+        while srv.why.len() > 0 and starts < c.retry_times and c.retry_on.len() > 0 {
+            kqtc.check._stop_server(srv)
+            srv = kqtc.check._start_server(options, c, place, work, env)
+            starts = starts + 1
+        }
+        if srv.why.len() > 0 {
+            kqtc.check._stop_server(srv)
+            return Result(c.id, "FAULT", srv.why)
+        }
+        if kqtc.check._names_port(c) {
+            if srv.port.len() == 0 {
+                kqtc.check._stop_server(srv)
+                return Result(c.id, "FAULT", "the server " + c.server + " did not announce its port after " + kqtc.check.quoted(c.server_ready) + " (`port=<n>`; it is given {{port}} = 0 to bind):\n" + kqtc.check._tail(srv.out, 1000))
+            }
+            place.port = srv.port
+            env = clone base_env
+            for var kv in place.fill_all(c.env) {
+                env.append(kv)
+            }
+        }
+    }
+    // Filled once the server has its port.
+    var vm : array<string> = clone options.kqvm_args
+    for var a in place.fill_all(c.vm_args) {
+        vm.append(a)
+    }
+    if kqtc.check._has_nxd(work) {
+        vm.append("-l")
+        vm.append(work)
+    }
+    var argv : array<string> = kqtc.check._command(options, c, vm, place.nxe, place.fill_all(c.args))
+    var ran : _Ran = kqtc.check._run_fed(argv, cwd, env, c.env_unset, timeout, c.stdin_set, c.stdin)
+    // A connection the server was not ready for yet: the run again, each time a little
+    // later (200 ms, 400 ms, ...: a TLS server loading its certificate under load needed
+    // more than the second the fixed 200 ms gave five runs).
+    var runs : int32 = 1
+    while runs < c.retry_times and kqtc.check._retryable(ran, c.retry_on) {
+        time.sleep(time.Duration.from_millis(cast<int64>(200 * runs)))
+        ran = kqtc.check._run_fed(argv, cwd, env, c.env_unset, timeout, c.stdin_set, c.stdin)
+        runs = runs + 1
+    }
+    var server_problem : string = kqtc.check._server_output_problem(c, place, srv)
+    kqtc.check._stop_server(srv)
+    if ran.failed_to_start.len() > 0 {
+        return Result(c.id, "ERROR", ran.failed_to_start)
+    }
+    if ran.timed_out {
+        return Result(c.id, "TIMEOUT", "kqvm run exceeded {timeout}s")
+    }
+    var r : Result = kqtc.check._judge(c, place, ran)
+    if r.status == "PASS" and server_problem.len() > 0 {
+        r = Result(c.id, "MISMATCH", server_problem)
+    }
+    r.code = ran.code
+    r.out = ran.out
+    r.err = ran.err
+    return r
+}
+
+/# What the run `ran` of the explicit case `c` produced, against what it expects. #/
+fn _judge(c : Case, place : _Place, ran : _Ran) -> Result {
+    var e : Expect = c.expect
+    var out : string = place.output(ran.out)
+    var err : string = place.output(ran.err)
+    var fault : string = "rc={ran.code}\nstderr(tail):\n" + kqtc.check._tail(err, 1500) + "\nstdout(tail):\n" + kqtc.check._tail(out, 500)
+    if err.contains("AddressSanitizer") or err.contains("runtime error") or err.contains("Sanitizer") {
+        return Result(c.id, "FAULT", fault)
+    }
+    if e.code_set and e.code_nonzero {
+        if ran.code == 0 {
+            return Result(c.id, "MISMATCH", "exit status 0, the case expects a non-zero one")
+        }
+    } else if e.code_set and ran.code != e.code {
+        if e.code == 0 {
+            return Result(c.id, "FAULT", fault)
+        }
+        return Result(c.id, "MISMATCH", "exit status {ran.code}, the case expects {e.code}\n" + fault)
+    }
+    var kept : string = kqtc.check._kept_lines(out, place.fill_all(e.stdout_prefix))
+    var want : string = place.fill(kqtc.check.text(e.stdout))
+    if e.stdout_set and kept != want {
+        // A status the case does not state, not 0, and the wrong output: a fault, as for an implicit case.
+        if not e.code_set and ran.code != 0 {
+            return Result(c.id, "FAULT", fault)
+        }
+        var r : Result = Result(c.id, "MISMATCH", kqtc.check._diff(want, kept))
+        r.expected = want
+        return r
+    }
+    if e.stderr_set and err.trim() != place.fill(e.stderr_text).trim() {
+        return Result(c.id, "MISMATCH", "stderr: expected " + kqtc.check.quoted(place.fill(e.stderr_text).trim()) + " got " + kqtc.check.quoted(err.trim()))
+    }
+    var lacking : array<string> = kqtc.check._missing(out, place.fill_all(e.stdout_contains))
+    if lacking.len() > 0 {
+        return Result(c.id, "MISMATCH", "stdout lacks: " + lacking.join(" | "))
+    }
+    for var w in place.fill_all(e.stdout_lacks) {
+        if out.contains(w) {
+            return Result(c.id, "MISMATCH", "stdout holds what it must not: " + w)
+        }
+    }
+    for var w in place.fill_all(e.stderr_lacks) {
+        if err.contains(w) {
+            return Result(c.id, "MISMATCH", "stderr holds what it must not: " + w)
+        }
+    }
+    var all_lines : array<string> = kqtc.check._lines(out)
+    var ci : int32 = 0
+    while ci < e.count_lines.len() {
+        var line : string = place.fill(e.count_lines[ci])
+        var n : int32 = 0
+        for var l in all_lines {
+            if l == line {
+                n = n + 1
+            }
+        }
+        var wanted : int32 = e.count_values[ci]
+        if (e.count_at_least[ci] and n < wanted) or (not e.count_at_least[ci] and n != wanted) {
+            var how : string = "exactly"
+            if e.count_at_least[ci] {
+                how = "at least"
+            }
+            return Result(c.id, "MISMATCH", "{n} lines '" + line + "', the case expects " + how + " {wanted}")
+        }
+        ci = ci + 1
+    }
+    for var kv in e.files {
+        var eq : int32 = kv.find("=")
+        var produced : string = kqtc.check.join(place.run, kv.substring(0, eq))
+        var fixture : string = kqtc.check.join(c.suite_dir, kv.substring(eq + 1, kv.len()))
+        if not fs.is_file(produced) {
+            return Result(c.id, "MISMATCH", "the run left no " + kv.substring(0, eq))
+        }
+        if not kqtc.check._same_bytes(io.file.read_bytes(produced), io.file.read_bytes(fixture)) {
+            return Result(c.id, "MISMATCH", kv.substring(0, eq) + " differs from " + kv.substring(eq + 1, kv.len()))
+        }
+    }
+    lacking = kqtc.check._missing(err, place.fill_all(e.stderr_contains))
+    if lacking.len() > 0 {
+        return Result(c.id, "MISMATCH", "stderr lacks: " + lacking.join(" | ") + "\nstderr(tail):\n" + kqtc.check._tail(err, 1000))
+    }
+    return Result(c.id, "PASS", "")
+}
+
+/# Whether `a` and `b` hold the same bytes. #/
+fn _same_bytes(a : array<uint8>, b : array<uint8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i : int32 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+

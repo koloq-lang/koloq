@@ -1,0 +1,376 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module shell
+
+/#
+Interactive shell engine, REPL, and command execution framework.
+Provides line editing with history, completion, live syntax highlighting,
+UNIX man-style formatted help pages with interactive pager, and command
+pipelines with I/O redirection and external process execution fallback.
+@since 1.0
+#/
+
+#require(library="base.kqs")
+#require(library="stdext.kqs")
+#require(library="io.kqs")
+#require(library="os.kqs")
+#require(library="fs.kqs")
+#require(library="path.kqs")
+#require(library="env.kqs")
+#require(library="time.kqs")
+#require(library="text.kqs")
+#require(library="term.kqs")
+#require(library="cli.kqs")
+#require(library="process.kqs")
+#require(library="convert.kqs")
+#require(library="collections.kqs")
+
+import root
+import stdext
+import term
+import process
+import os.signal
+import cli
+import fs
+import path
+import env
+import os
+import io
+import io.stream
+import io.file
+import text
+import collections
+import time
+import convert
+
+/#
+Multi-line input validator: tells whether the input is complete or requires continuation.
+`LineReader` asks it at each line it reads.
+@since 1.0
+#/
+export interface Validator {
+    /#
+    Tests whether the accumulated input is complete.
+    @param line  Accumulated input buffer.
+    @returns     True if the input is ready for execution, false to request continuation.
+    #/
+    fn is_complete(line : string) -> bool
+}
+
+/#
+The default validator: an input goes on after a trailing `\\`, an open quote, or an open
+`(`, `[` or `{`.
+@since 1.0
+#/
+export class BracketValidator implements Validator {
+    /# Builds a bracket validator. #/
+    fn init() {}
+
+    /#
+    Tests whether the accumulated input line is syntactically complete.
+    @param line  Accumulated input buffer.
+    @returns     True if line is ready for execution, false to request continuation.
+    #/
+    fn is_complete(line : string) -> bool {
+        var trimmed : string = line.trim()
+        if trimmed.ends_with("\\") {
+            return false
+        }
+        var in_single : bool = false
+        var in_double : bool = false
+        var parens : int32 = 0
+        var brackets : int32 = 0
+        var braces : int32 = 0
+        var i : int32 = 0
+        var n : int32 = line.len()
+        while i < n {
+            var c : char = line[i]
+            var code : int32 = cast<int32>(c)
+            if code == 39 and not in_double { // '
+                in_single = not in_single
+            } else if code == 34 and not in_single { // "
+                in_double = not in_double
+            } else if not in_single and not in_double {
+                if c == '(' {
+                    parens = parens + 1
+                } else if c == ')' {
+                    parens = parens - 1
+                } else if c == '[' {
+                    brackets = brackets + 1
+                } else if c == ']' {
+                    brackets = brackets - 1
+                } else if c == '{' {
+                    braces = braces + 1
+                } else if c == '}' {
+                    braces = braces - 1
+                }
+            }
+            i = i + 1
+        }
+        return (not in_single) and (not in_double) and (parens <= 0) and (brackets <= 0) and (braces <= 0)
+    }
+}
+
+/#
+Dynamic prompt generator supporting primary and continuation prompts.
+@since 1.0
+#/
+export class PromptBuilder {
+    var main_prompt : string
+    var continuation_prompt : string
+
+    /#
+    Builds a PromptBuilder with initial prompts.
+    @param main   Primary prompt string (default: "$ ").
+    @param cont   Multi-line continuation prompt string (default: "... ").
+    #/
+    fn init(main : string = "$ ", cont : string = "... ") var {
+        self.main_prompt = main
+        self.continuation_prompt = cont
+    }
+
+    /# Updates main prompt with styled current working directory. #/
+    fn with_cwd_styled() var {
+        var dir : string = fs.cwd()
+        var home : string = _user_home()
+        if (not home.is_empty()) and dir.starts_with(home) {
+            dir = "~" + dir.substring(home.len(), dir.len())
+        }
+        self.main_prompt = term.format("[bold blue]" + dir + "[/] [bold green]❯[/] ")
+    }
+}
+
+
+/#
+Interactive line editor supporting multi-line input, history, and completions.
+@since 1.0
+#/
+export class LineReader {
+    var history : History
+    var completer : Completer
+    var highlighter : Highlighter
+    var validator : Validator
+    var prompt : PromptBuilder
+
+    /# Builds a default LineReader. #/
+    fn init() var {
+        self.history = History()
+        self.completer = __NoCompleter()
+        self.highlighter = __PlainHighlighter()
+        self.validator = BracketValidator()
+        self.prompt = PromptBuilder()
+    }
+
+    /#
+    Reads a line of input from the user.
+    Falls back gracefully to standard stream reading when running in non-TTY environments.
+    @param prompt_override  Optional prompt string overriding the default.
+    @returns                Complete line entered by the user.
+    @throws ExitRequestedException  If EOF or Ctrl-D is encountered on empty input.
+    @throws ShellException  On Ctrl-C at a terminal, with the message "interrupted":
+                            `Shell.run` calls `Shell.on_interrupt` for it.
+    #/
+    fn read_line(prompt_override : string = "") -> string {
+        var p : string = (prompt_override.len() > 0) ? prompt_override : self.prompt.main_prompt
+        var is_tty : bool = term.is_atty(term.Stream.STDIN) and term.is_stdout_atty()
+
+        if not is_tty {
+            io.print(p)
+            io.flush()
+            // read through io.stdin(): io.read_line() gives "" for an empty line and at the
+            // end of the input alike, and the end must stop the shell
+            val first : string = __input_line()
+            if first.len() == 0 {
+                throw ExitRequestedException(0)
+            }
+            var raw : string = __without_newline(first)
+            // an input the validator finds incomplete goes on, a line at a time, after the
+            // continuation prompt; an empty line or the end of the input ends it as it is
+            var more : bool = raw.len() > 0 and not self.validator.is_complete(raw)
+            while more {
+                io.print(self.prompt.continuation_prompt)
+                io.flush()
+                var next : string = __without_newline(__input_line())
+                if next.len() == 0 {
+                    more = false
+                } else {
+                    raw = raw + "\n" + next
+                    more = not self.validator.is_complete(raw)
+                }
+            }
+            return raw
+        }
+
+        var guard : term.RawModeGuard = term.enable_raw_mode()
+        var buf : text.StringBuilder = text.StringBuilder()
+        var cursor : int32 = 0
+        var hist_idx : int32 = self.history.entries.len()
+
+        io.print(p)
+        io.flush()
+
+        var reading : bool = true
+        while reading {
+            var ev : term.KeyEvent = term.read_key(-1)
+
+            if ev.key == term.Key.ENTER {
+                var entered : string = buf.to_string()
+                if self.validator.is_complete(entered) {
+                    reading = false
+                } else {
+                    // incomplete: a newline in the input, and the continuation prompt
+                    buf.append("\n")
+                    cursor = entered.len() + 1
+                    io.print("\r\n" + self.prompt.continuation_prompt)
+                    io.flush()
+                }
+            } else if ev.key == term.Key.CTRL_C {
+                guard.exit()
+                io.println("^C")
+                throw __InterruptedException()
+            } else if ev.key == term.Key.BACKSPACE {
+                if cursor > 0 {
+                    var cur_str : string = buf.to_string()
+                    buf = text.StringBuilder()
+                    buf.append(cur_str.substring(0, cursor - 1))
+                    buf.append(cur_str.substring(cursor, cur_str.len()))
+                    cursor = cursor - 1
+
+                    var buf_text : string = buf.to_string()
+                    io.print("\r" + term.clear_to_line_end() + p + self.highlighter.highlight(buf_text))
+                    if cursor < buf_text.len() {
+                        io.print(term.cursor_back(buf_text.len() - cursor))
+                    }
+                    io.flush()
+                }
+            } else if ev.key == term.Key.LEFT {
+                if cursor > 0 {
+                    cursor = cursor - 1
+                    io.print(term.cursor_back(1))
+                    io.flush()
+                }
+            } else if ev.key == term.Key.RIGHT {
+                var cur_len : int32 = buf.to_string().len()
+                if cursor < cur_len {
+                    cursor = cursor + 1
+                    io.print(term.cursor_forward(1))
+                    io.flush()
+                }
+            } else if ev.key == term.Key.UP {
+                if hist_idx > 0 {
+                    hist_idx = hist_idx - 1
+                    var prev_cmd : string = self.history.entries[hist_idx].command
+                    buf = text.StringBuilder()
+                    buf.append(prev_cmd)
+                    cursor = prev_cmd.len()
+                    io.print("\r" + term.clear_to_line_end() + p + self.highlighter.highlight(prev_cmd))
+                    io.flush()
+                }
+            } else if ev.key == term.Key.DOWN {
+                if hist_idx + 1 < self.history.entries.len() {
+                    hist_idx = hist_idx + 1
+                    var next_cmd : string = self.history.entries[hist_idx].command
+                    buf = text.StringBuilder()
+                    buf.append(next_cmd)
+                    cursor = next_cmd.len()
+                    io.print("\r" + term.clear_to_line_end() + p + self.highlighter.highlight(next_cmd))
+                    io.flush()
+                } else if hist_idx + 1 == self.history.entries.len() {
+                    hist_idx = hist_idx + 1
+                    buf = text.StringBuilder()
+                    cursor = 0
+                    io.print("\r" + term.clear_to_line_end() + p)
+                    io.flush()
+                }
+            } else if ev.key == term.Key.HOME {
+                if cursor > 0 {
+                    io.print(term.cursor_back(cursor))
+                    cursor = 0
+                    io.flush()
+                }
+            } else if ev.key == term.Key.END {
+                var cur_len : int32 = buf.to_string().len()
+                if cursor < cur_len {
+                    io.print(term.cursor_forward(cur_len - cursor))
+                    cursor = cur_len
+                    io.flush()
+                }
+            } else if ev.key == term.Key.TAB {
+                var cur_line : string = buf.to_string()
+                var words : array<string> = cur_line.split(" ")
+                var w_idx : int32 = (words.len() > 0) ? (words.len() - 1) : 0
+                var w : string = ""
+                if words.len() > 0 {
+                    w = words[words.len() - 1]
+                }
+                var ctx : CompletionContext = CompletionContext(cur_line, cursor, w, w_idx, words)
+                var completions : array<Completion> = self.completer.complete(ctx)
+                if completions.len() == 1 {
+                    var comp : Completion = completions[0]
+                    var prefix_len : int32 = w.len()
+                    var addition : string = comp.text.substring(prefix_len, comp.text.len())
+                    buf.append(addition)
+                    cursor = cursor + addition.len()
+                    io.print("\r" + term.clear_to_line_end() + p + self.highlighter.highlight(buf.to_string()))
+                    io.flush()
+                } else if completions.len() > 1 {
+                    io.println("")
+                    var c : Completion
+                    for c in completions {
+                        io.println("  " + c.display.pad_right(20, ' ') + " " + c.description)
+                    }
+                    io.print(p + self.highlighter.highlight(buf.to_string()))
+                    io.flush()
+                }
+            } else if ev.key == term.Key.CHAR {
+                var cur_str : string = buf.to_string()
+                buf = text.StringBuilder()
+                buf.append(cur_str.substring(0, cursor))
+                buf.append(ev.text)
+                buf.append(cur_str.substring(cursor, cur_str.len()))
+                cursor = cursor + ev.text.len()
+
+                var buf_text : string = buf.to_string()
+                io.print("\r" + term.clear_to_line_end() + p + self.highlighter.highlight(buf_text))
+                if cursor < buf_text.len() {
+                    io.print(term.cursor_back(buf_text.len() - cursor))
+                }
+                io.flush()
+            }
+        }
+
+        guard.exit()
+        io.println("")
+        return buf.to_string()
+    }
+}
+
+// The next line of standard input with its newline (none when the input ends without
+// one), or "" at the end of the input.
+fn __input_line() -> string {
+    var input : io.stream.Reader = io.stdin()
+    var line : string = ""
+    while true {
+        val piece : string = input.read(4096)
+        if piece.len() == 0 {
+            return line
+        }
+        line = line + piece
+        if line.ends_with("\n") {
+            return line
+        }
+    }
+    return line
+}
+
+// `line` without its line ending ("\n" or "\r\n").
+fn __without_newline(line : string) -> string {
+    var end : int32 = line.len()
+    if end > 0 and line.ends_with("\n") {
+        end = end - 1
+    }
+    if end > 0 and line.substring(0, end).ends_with("\r") {
+        end = end - 1
+    }
+    return line.substring(0, end)
+}

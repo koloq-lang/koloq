@@ -1,0 +1,100 @@
+/*
+Making certificates and checking a whole chain: a root authority (an Ed25519 key of
+crypto.sign), an intermediate one bounded to example.com (ECDSA P-256), a leaf certified from a
+request (its subject and names taken from it); the chain holds, and each reason it may not:
+expired, not yet valid, unknown issuer, hostname, name constraints, purpose, not a CA, path too
+long, bad signature. A request whose signature does not check is refused.
+*/
+
+program issue
+
+import io
+import crypto.sign
+import crypto.pkey
+import crypto.x509
+
+fn spec(subject : string, ca : bool, path : int32) -> struct crypto.x509.CertificateSpec {
+    var ku : array<string, 0> = ["digital_signature"]
+    if ca {
+        ku = ["key_cert_sign", "crl_sign"]
+    }
+    return {
+        subject: subject, san: [], not_before: "2026-01-01T00:00:00Z", not_after: "2036-01-01T00:00:00Z",
+        is_ca: ca, path_length: path, key_usage: ku, extended_key_usage: [], permitted_dns: []
+    }
+}
+
+fn main() {
+    var root_raw : struct crypto.sign.KeyPair = crypto.sign.ed25519_keypair()
+    var root_key : array<uint8> = crypto.x509.ed25519_private_key(root_raw.private_key)
+    var root : crypto.x509.Certificate = crypto.x509.self_signed(spec("CN=Root CA,O=Acme", true, 1), root_key)
+    io.println("root: {root.subject} ca={root.is_ca} self-signed={root.is_self_signed()}")
+
+    var mid_kp : struct crypto.pkey.KeyPair = crypto.pkey.generate_ec(enum crypto.pkey.EcCurve.P256)
+    var mid_spec : struct crypto.x509.CertificateSpec = spec("CN=Machine CA,O=Acme", true, 0)
+    mid_spec.permitted_dns = ["example.com"]
+    var mid : crypto.x509.Certificate = crypto.x509.issue(mid_spec, mid_kp.public_key, root, root_key)
+    io.println("intermediate: issued by the root={mid.issued_by(root)}")
+
+    var leaf_kp : struct crypto.pkey.KeyPair = crypto.pkey.generate_ec(enum crypto.pkey.EcCurve.P256)
+    var csr : array<uint8> = crypto.x509.request("CN=api.example.com", ["dns:api.example.com"], leaf_kp.private_key)
+    var leaf_spec : struct crypto.x509.CertificateSpec = spec("", false, -1)
+    leaf_spec.extended_key_usage = ["server_auth"]
+    var leaf : crypto.x509.Certificate = crypto.x509.issue_from_request(csr, leaf_spec, mid, mid_kp.private_key)
+    io.println("leaf: {leaf.subject} san={leaf.san.join(",")}")
+
+    var mids : array<crypto.x509.Certificate, 0> = [mid]
+    var roots : array<crypto.x509.Certificate, 0> = [root]
+    var none : array<crypto.x509.Certificate, 0> = []
+    var at : string = "2027-06-01T00:00:00Z"
+    var ok : struct crypto.x509.ChainResult = crypto.x509.verify_chain(leaf, mids, roots, enum crypto.x509.Purpose.SERVER, "api.example.com", at)
+    io.println("valid: {ok.valid}, a chain of {ok.chain.len()}, ending at {ok.chain[ok.chain.len() - 1].subject}")
+    show("expired", crypto.x509.verify_chain(leaf, mids, roots, enum crypto.x509.Purpose.ANY, "", "2040-01-01T00:00:00Z"))
+    show("not yet valid", crypto.x509.verify_chain(leaf, mids, roots, enum crypto.x509.Purpose.ANY, "", "2025-01-01T00:00:00Z"))
+    show("no root", crypto.x509.verify_chain(leaf, mids, none, enum crypto.x509.Purpose.ANY, "", at))
+    show("another host", crypto.x509.verify_chain(leaf, mids, roots, enum crypto.x509.Purpose.SERVER, "other.org", at))
+    show("a client", crypto.x509.verify_chain(leaf, mids, roots, enum crypto.x509.Purpose.CLIENT, "", at))
+
+    var evil_kp : struct crypto.pkey.KeyPair = crypto.pkey.generate_ec(enum crypto.pkey.EcCurve.P256)
+    var evil_spec : struct crypto.x509.CertificateSpec = spec("CN=evil.org", false, -1)
+    evil_spec.san = ["dns:evil.org"]
+    var evil : crypto.x509.Certificate = crypto.x509.issue(evil_spec, evil_kp.public_key, mid, mid_kp.private_key)
+    show("outside the constraints", crypto.x509.verify_chain(evil, mids, roots, enum crypto.x509.Purpose.ANY, "", at))
+
+    var under_spec : struct crypto.x509.CertificateSpec = spec("CN=under.example.com", false, -1)
+    under_spec.san = ["dns:under.example.com"]
+    var under : crypto.x509.Certificate = crypto.x509.issue(under_spec, evil_kp.public_key, leaf, leaf_kp.private_key)
+    var through_leaf : array<crypto.x509.Certificate, 0> = [leaf, mid]
+    show("signed by a leaf", crypto.x509.verify_chain(under, through_leaf, roots, enum crypto.x509.Purpose.ANY, "", at))
+
+    var sub_kp : struct crypto.pkey.KeyPair = crypto.pkey.generate_ec(enum crypto.pkey.EcCurve.P256)
+    var sub_spec : struct crypto.x509.CertificateSpec = spec("CN=Sub CA,O=Acme", true, -1)
+    sub_spec.permitted_dns = ["example.com"]
+    var sub : crypto.x509.Certificate = crypto.x509.issue(sub_spec, sub_kp.public_key, mid, mid_kp.private_key)
+    var deep_spec : struct crypto.x509.CertificateSpec = spec("CN=deep.example.com", false, -1)
+    deep_spec.san = ["dns:deep.example.com"]
+    var deep : crypto.x509.Certificate = crypto.x509.issue(deep_spec, evil_kp.public_key, sub, sub_kp.private_key)
+    var two_mids : array<crypto.x509.Certificate, 0> = [sub, mid]
+    show("one authority too many", crypto.x509.verify_chain(deep, two_mids, roots, enum crypto.x509.Purpose.ANY, "", at))
+
+    var forged_spec : struct crypto.x509.CertificateSpec = leaf_spec
+    forged_spec.subject = "CN=api.example.com"
+    var forged : crypto.x509.Certificate = crypto.x509.issue(forged_spec, evil_kp.public_key, mid, evil_kp.private_key)
+    show("signed by another key", crypto.x509.verify_chain(forged, mids, roots, enum crypto.x509.Purpose.ANY, "", at))
+
+    var bad : array<uint8, 0> = []
+    for var b in csr {
+        bad.append(b)
+    }
+    bad[bad.len() - 3] = bad[bad.len() - 3] ^ cast<uint8>(1)
+    try {
+        var c : crypto.x509.Certificate = crypto.x509.issue_from_request(bad, leaf_spec, mid, mid_kp.private_key)
+        io.println("unexpected: {c.subject}")
+    } catch (e : crypto.x509.X509Exception) {
+        io.println("a tampered request: {e.message}")
+    }
+}
+
+fn show(what : string, r : struct crypto.x509.ChainResult) {
+    io.println("{what}: valid={r.valid} reason={r.reason}")
+}

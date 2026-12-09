@@ -1,0 +1,841 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.pkg.manifest: the parsing of a manifest's tables into its entries.
+module kqtc.pkg.manifest
+
+import path
+import semver
+import convert
+import encoding.toml
+import kqtc.pkg.errors
+import kqtc.pkg.signing
+import kqtc.pkg.pyrepr
+import kqtc.pkg.util
+
+fn _copy(items : array<string>) -> array<string> {
+    var out : array<string> = []
+    for var s in items {
+        out.append(s)
+    }
+    return out
+}
+
+fn _string_array(items : array<string>) -> encoding.toml.TomlValue {
+    var out : encoding.toml.TomlValue = encoding.toml.toml_array()
+    for var s in items {
+        out.push(encoding.toml.toml_string(s))
+    }
+    return out
+}
+
+/# `v` is an array of strings (each non-empty if `non_empty`). #/
+fn _is_strings(v : encoding.toml.TomlValue, non_empty : bool) -> bool {
+    if not v.is_array() {
+        return false
+    }
+    var i : int32 = 0
+    while i < v.len() {
+        if not v[i].is_string() {
+            return false
+        }
+        if non_empty and v[i].as_string().len() == 0 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn _strings(v : encoding.toml.TomlValue) -> array<string> {
+    var out : array<string> = []
+    var i : int32 = 0
+    while i < v.len() {
+        out.append(v[i].as_string())
+        i = i + 1
+    }
+    return out
+}
+
+/# The keys of `table` not in `allowed` (a space-separated list), sorted. #/
+/#
+`[runtime]` checked: `dir`, the directory of the actor runtime files, relative to the package
+(`""`: none). A package whose own `runtime/` is something else names another one.
+#/
+fn _parse_runtime(spec : encoding.toml.TomlValue, file : string) -> string {
+    if not spec.is_table() {
+        kqtc.pkg.errors.manifest_error_in("[runtime] must be a table", file, ["runtime"])
+    }
+    var unknown : array<string> = _unknown_keys(spec, "dir")
+    if unknown.len() > 0 {
+        kqtc.pkg.errors.manifest_error_in("[runtime]: unknown key(s) {kqtc.pkg.pyrepr.list_repr(unknown)} (expected ['dir'])", file, ["runtime", kqtc.pkg.util.sorted_strings(unknown)[0]])
+    }
+    if not spec.has("dir") {
+        return DEFAULT_RUNTIME_DIR
+    }
+    var v : encoding.toml.TomlValue = spec["dir"]
+    if not v.is_string() {
+        kqtc.pkg.errors.manifest_error_in("[runtime].dir must be a string (\"\": no runtime files)", file, ["runtime", "dir"])
+    }
+    var value : string = v.as_string()
+    if value.len() > 0 and _outside(value) {
+        kqtc.pkg.errors.manifest_error_in("[runtime].dir must be a relative path inside the package, got {kqtc.pkg.pyrepr.repr(value)}", file, ["runtime", "dir"])
+    }
+    return value
+}
+
+fn _unknown_keys(table : encoding.toml.TomlValue, allowed : string) -> array<string> {
+    var known : array<string> = allowed.split(" ")
+    var out : array<string> = []
+    for var k in table.keys() {
+        if not known.contains(k) {
+            out.append(k)
+        }
+    }
+    return kqtc.pkg.util.sorted_strings(out)
+}
+
+/# A path that leaves the package: absolute, `..`, or under `..` once normalized. #/
+fn _outside(value : string) -> bool {
+    // Rooted (`/x`, under Windows `\x` too: `slashes`) is outside too: under Windows
+    // it is not absolute -- it names the current drive's root -- but no more inside
+    // the package. Under POSIX, `is_absolute` already says so.
+    if kqtc.pkg.util.is_absolute(value) or kqtc.pkg.util.slashes(value).starts_with("/") {
+        return true
+    }
+    var norm : string = path.Path.posix(value).normalize().to_string()
+    return norm == ".." or norm.starts_with("../")
+}
+
+/#
+Where the key `where` (a path of keys from the root) is written in the manifest `data`
+was read from: the line and column of its last key found, `[0, 0]` when none is.
+@param data   The manifest, as parsed.
+@param where  The path of keys.
+@returns      `[line, column]`.
+#/
+export fn key_position(data : encoding.toml.TomlValue, where : array<string>) -> array<int32> {
+    var out : array<int32> = [0, 0]
+    var t : encoding.toml.TomlValue = data
+    for var k in where {
+        if not t.is_table() or not t.has(k) {
+            return out
+        }
+        if t.key_line(k) > 0 {
+            out = [t.key_line(k), t.key_column(k)]
+        }
+        t = t[k]
+    }
+    return out
+}
+
+/# The table `data[key]`, an empty one when absent; a `must be a table` error when not a table. #/
+fn _table(data : encoding.toml.TomlValue, key : string, what : string, file : string) -> encoding.toml.TomlValue {
+    if not data.has(key) {
+        return encoding.toml.toml_table()
+    }
+    var t : encoding.toml.TomlValue = data[key]
+    if not t.is_table() {
+        kqtc.pkg.errors.manifest_error_in("{what} must be a table", file, [key])
+    }
+    return t
+}
+
+fn _require_str(value : encoding.toml.TomlValue, what : string, file : string, where : array<string>) -> string {
+    if not value.is_string() {
+        kqtc.pkg.errors.manifest_error_in("{what} must be a string, got {kqtc.pkg.pyrepr.type_name(value)}", file, where)
+    }
+    return value.as_string()
+}
+
+// `section`: the table holding it (`dependencies`, `test-dependencies`, `patch`), for the
+// positions of the errors.
+fn _parse_dependency(name : string, spec : encoding.toml.TomlValue, for_tests : bool, file : string, section : string) -> Dependency {
+    var dep : Dependency = Dependency(name, for_tests)
+    var r : string = kqtc.pkg.pyrepr.repr(name)
+    if spec.is_string() {
+        dep.set("version", spec.as_string())
+        return dep
+    }
+    if not spec.is_table() {
+        kqtc.pkg.errors.manifest_error_in("dependency {r} must be a version string or an inline table, got {kqtc.pkg.pyrepr.type_name(spec)}", file, [section, name])
+    }
+    var unknown : array<string> = _unknown_keys(spec, "version index git tag rev branch path kqp checksum signer mirrors subdir optional features link")
+    if unknown.len() > 0 {
+        kqtc.pkg.errors.manifest_error_in("dependency {r}: unknown keys {kqtc.pkg.pyrepr.list_repr(unknown)}", file, [section, name, kqtc.pkg.util.sorted_strings(unknown)[0]])
+    }
+    var sources : array<string> = []
+    for var k in ["version", "git", "path", "kqp"] {
+        if spec.has(k) {
+            sources.append(k)
+        }
+    }
+    if sources.len() != 1 {
+        var found : string = "none"
+        if sources.len() > 0 {
+            found = kqtc.pkg.pyrepr.list_repr(sources)
+        }
+        kqtc.pkg.errors.manifest_error_in("dependency {r} must declare exactly one source (version | git | path | kqp), found {found}", file, [section, name])
+    }
+    if spec.has("features") {
+        if not _is_strings(spec["features"], false) {
+            kqtc.pkg.errors.manifest_error_in("dependency {r}.features must be a list of strings", file, [section, name, "features"])
+        }
+        dep.set_features(_strings(spec["features"]))
+    }
+    if spec.has("optional") {
+        if not spec["optional"].is_bool() {
+            kqtc.pkg.errors.manifest_error_in("dependency {r}.optional must be a boolean", file, [section, name, "optional"])
+        }
+        dep.set_optional(spec["optional"].as_bool())
+    }
+    if spec.has("link") {
+        var link : encoding.toml.TomlValue = spec["link"]
+        if not link.is_string() or (link.as_string() != "static" and link.as_string() != "dynamic") {
+            kqtc.pkg.errors.manifest_error_in("dependency {r}.link must be 'static' or 'dynamic', got {_value_repr(link)}", file, [section, name, "link"])
+        }
+        dep.set_link(link.as_string())
+    }
+    var source : string = sources[0]
+    if source != "git" {
+        for var k in ["tag", "rev", "branch", "subdir"] {
+            if spec.has(k) {
+                kqtc.pkg.errors.manifest_error_in("dependency {r}: {kqtc.pkg.pyrepr.repr(k)} is only valid with a git source", file, [section, name, k])
+            }
+        }
+    }
+    for var k in ["checksum", "signer", "mirrors"] {
+        if source != "kqp" and spec.has(k) {
+            kqtc.pkg.errors.manifest_error_in("dependency {r}: '{k}' is only valid with an kqp source", file, [section, name, k])
+        }
+    }
+    if source != "version" and spec.has("index") {
+        kqtc.pkg.errors.manifest_error_in("dependency {r}: 'index' is only valid with a version (an index's package)", file, [section, name, "index"])
+    }
+    if source == "version" {
+        dep.set("version", _require_str(spec["version"], "dependency {r}.version", file, [section, name, "version"]))
+        if spec.has("index") {
+            // The index of that name, and it only (spec 2.4 rule 1, 2.16, 5.6 rule 1).
+            dep.set("index", _require_str(spec["index"], "dependency {r}.index", file, [section, name, "index"]))
+        }
+    } else if source == "kqp" {
+        // A built package (spec 2.4, 9.5 rule 1): a URL needs its checksum.
+        var location : string = _require_str(spec["kqp"], "dependency {r}.kqp", file, [section, name, "kqp"])
+        dep.set("kqp", location)
+        if spec.has("checksum") {
+            var checksum : string = _require_str(spec["checksum"], "dependency {r}.checksum", file, [section, name, "checksum"])
+            if not checksum.starts_with("sha256:") or checksum.len() != 71 {
+                kqtc.pkg.errors.manifest_error_in("dependency {r}.checksum must be sha256:<64 hex digits>", file, [section, name, "checksum"])
+            }
+            dep.set("checksum", checksum)
+        } else if location.contains("://") {
+            kqtc.pkg.errors.manifest_error_in("dependency {r}: a .kqp named by its URL needs its checksum (checksum = \"sha256:…\")", file, [section, name])
+        }
+        if spec.has("signer") {
+            var signer : string = _require_str(spec["signer"], "dependency {r}.signer", file, [section, name, "signer"])
+            if not kqtc.pkg.signing.is_short(signer) {
+                kqtc.pkg.errors.manifest_error_in("dependency {r}.signer must be ed25519:<64 hex digits>", file, [section, name, "signer"])
+            }
+            dep.set("signer", signer)
+        }
+        if spec.has("mirrors") {
+            // Other URLs of the same archive, tried after `kqp` (spec 2.4, 5.7 rule 7).
+            if not _is_strings(spec["mirrors"], false) {
+                kqtc.pkg.errors.manifest_error_in("dependency {r}.mirrors must be a list of strings", file, [section, name, "mirrors"])
+            }
+            if not location.contains("://") {
+                kqtc.pkg.errors.manifest_error_in("dependency {r}: 'mirrors' is only valid with an kqp source named by its URL", file, [section, name, "mirrors"])
+            }
+            dep.set_mirrors(_strings(spec["mirrors"]))
+        }
+    } else if source == "path" {
+        dep.set("path", _require_str(spec["path"], "dependency {r}.path", file, [section, name, "path"]))
+    } else {
+        dep.set("git", _require_str(spec["git"], "dependency {r}.git", file, [section, name, "git"]))
+        var selectors : array<string> = []
+        for var k in ["tag", "rev", "branch"] {
+            if spec.has(k) {
+                selectors.append(k)
+            }
+        }
+        if selectors.len() != 1 {
+            kqtc.pkg.errors.manifest_error_in("dependency {r}: a git source needs exactly one of tag/rev/branch, found {kqtc.pkg.pyrepr.list_repr(selectors)}", file, [section, name])
+        }
+        for var k in ["tag", "rev", "branch", "subdir"] {
+            if spec.has(k) {
+                dep.set(k, _require_str(spec[k], "dependency {r}.{k}", file, [section, name, k]))
+            }
+        }
+    }
+    return dep
+}
+
+fn _parse_dep_table(data : encoding.toml.TomlValue, for_tests : bool, file : string) -> array<Dependency> {
+    var section : string = "dependencies"
+    if for_tests {
+        section = "test-dependencies"
+    }
+    var table : encoding.toml.TomlValue = _table(data, section, "[{section}]", file)
+    var out : array<Dependency> = []
+    for var name in table.keys() {
+        out.append(_parse_dependency(name, table[name], for_tests, file, section))
+    }
+    return out
+}
+
+fn _parse_patches(data : encoding.toml.TomlValue, file : string) -> array<Dependency> {
+    var table : encoding.toml.TomlValue = _table(data, "patch", "[patch]", file)
+    var out : array<Dependency> = []
+    for var name in table.keys() {
+        var spec : encoding.toml.TomlValue = table[name]
+        if not spec.is_table() or (not spec.has("git") and not spec.has("path")) {
+            kqtc.pkg.errors.manifest_error_in("[patch].{name} must be a git or path source, e.g. {{ path = \"../{name}\" }}", file, ["patch", name])
+        }
+        var extra : array<string> = []
+        for var k in ["features", "optional", "version"] {
+            if spec.has(k) {
+                extra.append(k)
+            }
+        }
+        if extra.len() > 0 {
+            kqtc.pkg.errors.manifest_error_in("[patch].{name}: {kqtc.pkg.pyrepr.list_repr(extra)} not allowed — a patch only replaces the source", file, ["patch", name, kqtc.pkg.util.sorted_strings(extra)[0]])
+        }
+        out.append(_parse_dependency(name, spec, false, file, "patch"))
+    }
+    return out
+}
+
+/# The message of a version range that does not parse, `""` if it does. #/
+fn _range_problem(text : string) -> string {
+    var problem : string = ""
+    try {
+        _ = semver.parse_range(text)
+    } catch (e : semver.SemVerException) {
+        problem = e.message
+    }
+    return problem
+}
+
+fn _parse_natives(data : encoding.toml.TomlValue, file : string) -> array<NativeRequirement> {
+    var table : encoding.toml.TomlValue = _table(data, "native", "[native]", file)
+    var out : array<NativeRequirement> = []
+    for var name in table.keys() {
+        var spec : encoding.toml.TomlValue = table[name]
+        var version : string = ""
+        var has_version : bool = false
+        if spec.is_string() {
+            version = spec.as_string()
+            has_version = true
+        } else if spec.is_table() and _unknown_keys(spec, "version").len() == 0 and (not spec.has("version") or spec["version"].is_string()) {
+            if spec.has("version") {
+                version = spec["version"].as_string()
+                has_version = true
+            }
+        } else {
+            kqtc.pkg.errors.manifest_error_in("[native].{name} must be a version range (\"{name} = \">=1.2\"\") or {{}} for presence only", file, ["native", name])
+        }
+        if has_version {
+            var problem : string = _range_problem(version)
+            if problem.len() > 0 {
+                kqtc.pkg.errors.manifest_error_in("[native].{name}: {problem}", file, ["native", name])
+            }
+        }
+        out.append(NativeRequirement(name, version, has_version))
+    }
+    return out
+}
+
+/#
+A variable of `[env.<NAME>]` (spec 2.15): what the package's code reads from the
+environment, which the launching point gives its default and checks (spec 9.12).
+@since 1.0
+#/
+export class EnvDeclaration {
+    /# Its name, `[A-Z_][A-Z0-9_]*`. #/
+    var name : string
+    /# What it is for. #/
+    var description : string
+    /# `string`, `int`, `bool`, `float`, `path` or `url`. #/
+    var kind : string
+    /# The program cannot run without it. #/
+    var is_required : bool
+    /# Its value is never shown nor written. #/
+    var is_secret : bool
+    /# Its default, when `has_default`. #/
+    var default_value : string
+    /# A default is given. #/
+    var has_default : bool
+
+    /# A declaration of `name`. @param name The variable. #/
+    fn init(name : string) var {
+        self.name = name
+        self.description = ""
+        self.kind = "string"
+        self.is_required = false
+        self.is_secret = false
+        self.default_value = ""
+        self.has_default = false
+    }
+}
+
+/# The types a declared variable may have (spec 2.15 rule 2). #/
+export const ENV_TYPES : string = "string int bool float path url"
+
+/#
+What is wrong with `value` for a variable of type `kind`, as the `env` module reads it.
+@param kind   A type of `ENV_TYPES`.
+@param value  The value.
+@returns      The problem, `""` when it fits.
+#/
+export fn env_value_problem(kind : string, value : string) -> string {
+    var fits : bool = true
+    try {
+        if kind == "int" {
+            _ = value.parse_int64()
+        } else if kind == "bool" {
+            _ = value.parse_bool()
+        } else if kind == "float" {
+            _ = value.parse_float64()
+        }
+    } catch (e : convert.ConvertException) {
+        fits = false
+    }
+    if kind == "path" and value.len() == 0 {
+        fits = false
+    }
+    if kind == "url" {
+        var at : int32 = value.find("://")
+        fits = at > 0 and at + 3 < value.len()
+    }
+    if fits {
+        return ""
+    }
+    var article : string = "a"
+    if kind == "int" {
+        article = "an"
+    }
+    return "is not {article} {kind}"
+}
+
+/# The name of a declared variable: portable, and not the toolchain's. #/
+fn _env_name_problem(name : string) -> string {
+    if name.len() == 0 {
+        return "is not a variable name"
+    }
+    var i : int32 = 0
+    while i < name.len() {
+        var c : char = name[i]
+        var ok : bool = (c >= 'A' and c <= 'Z') or c == '_' or (i > 0 and c >= '0' and c <= '9')
+        if not ok {
+            return "is not a portable variable name ([A-Z_][A-Z0-9_]*)"
+        }
+        i = i + 1
+    }
+    if name.starts_with("KOLOQ_") {
+        return "KOLOQ_ variables are the toolchain's"
+    }
+    return ""
+}
+
+/# The name of the default index (spec 5.6 rule 2). #/
+export const DEFAULT_INDEX : string = "koloq"
+
+/# `[indexes]` (spec 2.16): names and URLs, in the order of the file. #/
+fn _parse_indexes(data : encoding.toml.TomlValue, file : string, var names : array<string>, var urls : array<string>) {
+    var table : encoding.toml.TomlValue = _table(data, "indexes", "[indexes]", file)
+    for var name in table.keys() {
+        if name == DEFAULT_INDEX {
+            kqtc.pkg.errors.manifest_error_in("[indexes].{name}: '{DEFAULT_INDEX}' is the default index's name (--index, KOLOQ_INDEX_URL)", file, ["indexes", name])
+        }
+        if not _is_package_name(name) {
+            kqtc.pkg.errors.manifest_error_in("[indexes].{name}: an index is named as a package is ([a-z0-9][a-z0-9_-]*)", file, ["indexes", name])
+        }
+        names.append(name)
+        urls.append(_require_str(table[name], "[indexes].{name}", file, ["indexes", name]))
+    }
+}
+
+/# `[a-z0-9][a-z0-9_-]*`, ASCII (spec 2.2). #/
+fn _is_package_name(name : string) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    var i : int32 = 0
+    while i < name.len() {
+        var c : char = name[i]
+        var ok : bool = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or (i > 0 and (c == '_' or c == '-'))
+        if not ok {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn _parse_env(data : encoding.toml.TomlValue, file : string) -> array<EnvDeclaration> {
+    var table : encoding.toml.TomlValue = _table(data, "env", "[env]", file)
+    var out : array<EnvDeclaration> = []
+    for var name in table.keys() {
+        var where : array<string> = ["env", name]
+        var problem : string = _env_name_problem(name)
+        if problem.len() > 0 {
+            kqtc.pkg.errors.manifest_error_in("[env.{name}]: {problem}", file, where)
+        }
+        var spec : encoding.toml.TomlValue = table[name]
+        if not spec.is_table() {
+            kqtc.pkg.errors.manifest_error_in("[env.{name}] must be a table with a description", file, where)
+        }
+        var unknown : array<string> = _unknown_keys(spec, "description type required secret default")
+        if unknown.len() > 0 {
+            kqtc.pkg.errors.manifest_error_in("[env.{name}]: unknown key(s) {kqtc.pkg.pyrepr.list_repr(unknown)} (expected ['default', 'description', 'required', 'secret', 'type'])", file, ["env", name, unknown[0]])
+        }
+        var d : EnvDeclaration = EnvDeclaration(name)
+        if not spec.has("description") {
+            kqtc.pkg.errors.manifest_error_in("[env.{name}] needs a description: what the variable is for", file, where)
+        }
+        d.description = _require_str(spec["description"], "[env.{name}].description", file, ["env", name, "description"])
+        if spec.has("type") {
+            d.kind = _require_str(spec["type"], "[env.{name}].type", file, ["env", name, "type"])
+            if not ENV_TYPES.split(" ").contains(d.kind) {
+                kqtc.pkg.errors.manifest_error_in("[env.{name}].type must be one of {ENV_TYPES.split(" ").join(", ")}, got {kqtc.pkg.pyrepr.repr(d.kind)}", file, ["env", name, "type"])
+            }
+        }
+        for var key in ["required", "secret"] {
+            if spec.has(key) {
+                if not spec[key].is_bool() {
+                    kqtc.pkg.errors.manifest_error_in("[env.{name}].{key} must be true or false", file, ["env", name, key])
+                }
+                if key == "required" {
+                    d.is_required = spec[key].as_bool()
+                } else {
+                    d.is_secret = spec[key].as_bool()
+                }
+            }
+        }
+        if spec.has("default") {
+            if not spec["default"].is_string() {
+                kqtc.pkg.errors.manifest_error_in("[env.{name}].default must be a string, as every value of the environment is (default = \"8080\")", file, ["env", name, "default"])
+            }
+            if d.is_required or d.is_secret {
+                kqtc.pkg.errors.manifest_error_in("[env.{name}]: a default is not given to a required or secret variable", file, ["env", name, "default"])
+            }
+            d.default_value = spec["default"].as_string()
+            d.has_default = true
+            var wrong : string = env_value_problem(d.kind, d.default_value)
+            if wrong.len() > 0 {
+                kqtc.pkg.errors.manifest_error_in("[env.{name}].default {kqtc.pkg.pyrepr.repr(d.default_value)} {wrong}", file, ["env", name, "default"])
+            }
+        }
+        out.append(d)
+    }
+    return out
+}
+
+fn _parse_features(data : encoding.toml.TomlValue, file : string) -> array<Feature> {
+    var table : encoding.toml.TomlValue = _table(data, "features", "[features]", file)
+    var out : array<Feature> = []
+    for var key in table.keys() {
+        if not _is_strings(table[key], false) {
+            kqtc.pkg.errors.manifest_error_in("[features].{key} must be a list of strings", file, ["features", key])
+        }
+        out.append(Feature(key, _strings(table[key])))
+    }
+    return out
+}
+
+/# The profiles, `names` receiving their names in the order of the file. #/
+fn _parse_profiles(data : encoding.toml.TomlValue, file : string, var names : array<string>) -> array<Profile> {
+    var table : encoding.toml.TomlValue = _table(data, "profile", "[profile]", file)
+    var out : array<Profile> = []
+    for var name in table.keys() {
+        var body : encoding.toml.TomlValue = table[name]
+        if not body.is_table() {
+            kqtc.pkg.errors.manifest_error_in("[profile.{name}] must be a table", file, ["profile", name])
+        }
+        var ok : bool = body.has("optimization_level") and body["optimization_level"].is_int()
+        if ok {
+            var level : int64 = body["optimization_level"].as_int()
+            ok = level >= 0 and level <= 3
+        }
+        if not ok {
+            kqtc.pkg.errors.manifest_error_in("[profile.{name}].optimization_level must be an integer 0..3", file, ["profile", name, "optimization_level"])
+        }
+        if not body.has("debug_data") or not body["debug_data"].is_bool() {
+            kqtc.pkg.errors.manifest_error_in("[profile.{name}].debug_data must be a boolean", file, ["profile", name, "debug_data"])
+        }
+        if body.has("assets") {
+            kqtc.pkg.errors.manifest_error_in("[profile.{name}].assets: assets are replaced by [resources], which has no per-profile filters", file, ["profile", name, "assets"])
+        }
+        names.append(name)
+        var profile : Profile = Profile(body["optimization_level"].as_int(), body["debug_data"].as_bool())
+        profile.set_warn_doc(_warn_doc(body, "warn-doc", "[profile.{name}].warn-doc", file, ["profile", name, "warn-doc"]))
+        out.append(profile)
+    }
+    return out
+}
+
+/# `[build]`: `source-dir`, `target-dir`, `tests-dir` in `values`, `has` telling which are written. #/
+fn _parse_build(data : encoding.toml.TomlValue, file : string, var values : array<string>, var has : array<bool>) {
+    var table : encoding.toml.TomlValue = _table(data, "build", "[build]", file)
+    var unknown : array<string> = _unknown_keys(table, "source-dir target-dir tests-dir asm-dir before after")
+    if unknown.len() > 0 {
+        kqtc.pkg.errors.manifest_error_in("[build]: unknown key(s) {kqtc.pkg.pyrepr.list_repr(unknown)} (expected ['after', 'asm-dir', 'before', 'source-dir', 'target-dir', 'tests-dir'])", file, ["build", kqtc.pkg.util.sorted_strings(unknown)[0]])
+    }
+    for var key in ["source-dir", "target-dir", "tests-dir", "asm-dir"] {
+        var value : string = ""
+        var present : bool = table.has(key)
+        if present {
+            var v : encoding.toml.TomlValue = table[key]
+            if not v.is_string() or v.as_string().len() == 0 {
+                kqtc.pkg.errors.manifest_error_in("[build].{key} must be a non-empty string", file, ["build", key])
+            }
+            value = v.as_string()
+            // source-dir and tests-dir define the package: they stay inside it.
+            if key != "target-dir" and _outside(value) {
+                kqtc.pkg.errors.manifest_error_in("[build].{key} must be a relative path inside the package, got {kqtc.pkg.pyrepr.repr(value)}", file, ["build", key])
+            }
+        }
+        values.append(value)
+        has.append(present)
+    }
+}
+
+/# A step's path that leaves its directory (spec 2.14 rule 3): absolute, `\`, a drive, or a `..` component. #/
+fn _step_outside(value : string) -> bool {
+    if value.starts_with("/") or value.contains("\\") or (value.len() > 1 and value.substring(1, 2) == ":") {
+        return true
+    }
+    return value.split("/").contains("..")
+}
+
+/#
+`[[build.before]]` (`when` = `before`) or `[[build.after]]` (spec 2.14 rule 3), checked
+against the package's `[tool-dependencies]`.
+#/
+fn _parse_steps(data : encoding.toml.TomlValue, when : string, tools : array<Dependency>, file : string) -> array<BuildStep> {
+    var out : array<BuildStep> = []
+    var build : encoding.toml.TomlValue = _table(data, "build", "[build]", file)
+    if not build.has(when) {
+        return out
+    }
+    var table : encoding.toml.TomlValue = build[when]
+    var ok : bool = table.is_array()
+    if ok {
+        var j : int32 = 0
+        while j < table.len() {
+            if not table[j].is_table() {
+                ok = false
+            }
+            j = j + 1
+        }
+    }
+    if not ok {
+        kqtc.pkg.errors.manifest_error_in("[build].{when} must be an array of tables ([[build.{when}]])", file, ["build", when])
+    }
+    var names : array<string> = []
+    for var d in tools {
+        names.append(d.name())
+    }
+    var i : int32 = 0
+    while i < table.len() {
+        var spec : encoding.toml.TomlValue = table[i]
+        var what : string = "[[build.{when}]] #{i + 1}"
+        var unknown : array<string> = _unknown_keys(spec, "tool args inputs outputs")
+        if unknown.len() > 0 {
+            kqtc.pkg.errors.manifest_error_in("{what}: unknown key(s) {kqtc.pkg.pyrepr.list_repr(unknown)} (expected ['args', 'inputs', 'outputs', 'tool'])", file, ["build", when])
+        }
+        if not spec.has("tool") or not spec["tool"].is_string() or spec["tool"].as_string().len() == 0 {
+            kqtc.pkg.errors.manifest_error_in("{what}: tool must be a non-empty string", file, ["build", when])
+        }
+        var tool : string = spec["tool"].as_string()
+        if not names.contains(tool) {
+            kqtc.pkg.errors.manifest_error_in("{what}: tool {kqtc.pkg.pyrepr.repr(tool)} is not declared in [tool-dependencies]", file, ["build", when])
+        }
+        var lists : array<array<string>> = []
+        for var key in ["args", "inputs", "outputs"] {
+            var values : array<string> = []
+            if spec.has(key) {
+                if not _is_strings(spec[key], false) {
+                    kqtc.pkg.errors.manifest_error_in("{what}: {key} must be a list of strings", file, ["build", when])
+                }
+                values = _strings(spec[key])
+            }
+            lists.append(values)
+        }
+        var k : int32 = 1
+        while k < 3 {
+            var key : string = "inputs"
+            var inside : string = "the package"
+            if k == 2 {
+                key = "outputs"
+                if when == "after" {
+                    inside = "the target directory"
+                }
+            }
+            for var value in lists[k] {
+                if value.len() == 0 or _step_outside(value) {
+                    kqtc.pkg.errors.manifest_error_in("{what}: {key} must be relative paths inside {inside}, got {kqtc.pkg.pyrepr.repr(value)}", file, ["build", when])
+                }
+            }
+            k = k + 1
+        }
+        if when == "before" and lists[2].len() == 0 {
+            kqtc.pkg.errors.manifest_error_in("{what}: outputs is required: what the step writes in the package", file, ["build", when])
+        }
+        out.append(BuildStep(tool, lists[0], lists[1], lists[2]))
+        i = i + 1
+    }
+    return out
+}
+
+/# `[tool-dependencies]` (spec 2.14 rule 1): the sources of a dependency; neither `optional` nor `link`. #/
+fn _parse_tool_table(data : encoding.toml.TomlValue, file : string) -> array<Dependency> {
+    var table : encoding.toml.TomlValue = _table(data, "tool-dependencies", "[tool-dependencies]", file)
+    var out : array<Dependency> = []
+    for var name in table.keys() {
+        var spec : encoding.toml.TomlValue = table[name]
+        if spec.is_table() {
+            for var key in ["optional", "link"] {
+                if spec.has(key) {
+                    kqtc.pkg.errors.manifest_error_in("tool {kqtc.pkg.pyrepr.repr(name)}: {kqtc.pkg.pyrepr.repr(key)} does not apply to a tool", file, ["tool-dependencies", name, key])
+                }
+            }
+        }
+        out.append(_parse_dependency(name, spec, false, file, "tool-dependencies"))
+    }
+    return out
+}
+
+// A value as a message writes it: a string quoted (`kqtc.pkg.pyrepr.repr`), `True`/`False`, anything else as TOML.
+fn _value_repr(v : encoding.toml.TomlValue) -> string {
+    if v.is_string() {
+        return kqtc.pkg.pyrepr.repr(v.as_string())
+    }
+    if v.is_bool() {
+        if v.as_bool() {
+            return "True"
+        }
+        return "False"
+    }
+    if v.is_int() {
+        return cast<string>(v.as_int())
+    }
+    return "a value of another type"
+}
+
+/# A `warn-doc` value of `table`, checked: `off`, `basic`, `strict`, or `""` when absent. #/
+fn _warn_doc(table : encoding.toml.TomlValue, key : string, what : string, file : string, where : array<string>) -> string {
+    if not table.has(key) {
+        return ""
+    }
+    var v : encoding.toml.TomlValue = table[key]
+    var ok : bool = v.is_string() and (v.as_string() == "off" or v.as_string() == "basic" or v.as_string() == "strict")
+    if not ok {
+        kqtc.pkg.errors.manifest_error_in("{what} must be one of 'off', 'basic', 'strict', got {_value_repr(v)}", file, where)
+    }
+    return v.as_string()
+}
+
+/# `[compile]` (spec 2.13): its `warn-doc`, `""` when not written. #/
+fn _parse_compile(data : encoding.toml.TomlValue, file : string) -> string {
+    var table : encoding.toml.TomlValue = _table(data, "compile", "[compile]", file)
+    var unknown : array<string> = _unknown_keys(table, "warn-doc")
+    if unknown.len() > 0 {
+        kqtc.pkg.errors.manifest_error_in("[compile]: unknown key(s) {kqtc.pkg.pyrepr.list_repr(unknown)} (expected ['warn-doc'])", file, ["compile", kqtc.pkg.util.sorted_strings(unknown)[0]])
+    }
+    return _warn_doc(table, "warn-doc", "[compile].warn-doc", file, ["compile", "warn-doc"])
+}
+
+/#
+`[policy]` (spec 2.17): `files`, the package's policy files, relative paths inside it; `profiles`,
+policies shipped with the standard library, by name. Both lists, empty by default.
+@param data      The parsed manifest.
+@param file      The manifest's path, for the messages.
+@param files     Filled with `files`, as written.
+@param profiles  Filled with `profiles`.
+#/
+fn _parse_policy(data : encoding.toml.TomlValue, file : string, var files : array<string>, var profiles : array<string>) {
+    var table : encoding.toml.TomlValue = _table(data, "policy", "[policy]", file)
+    var unknown : array<string> = _unknown_keys(table, "files profiles")
+    if unknown.len() > 0 {
+        kqtc.pkg.errors.manifest_error_in("unknown key '{unknown[0]}' in [policy] (files, profiles)", file, ["policy", unknown[0]])
+    }
+    if table.has("files") {
+        if not _is_strings(table["files"], true) {
+            kqtc.pkg.errors.manifest_error_in("[policy].files must be a list of non-empty strings", file, ["policy", "files"])
+        }
+        for var f in _strings(table["files"]) {
+            if _outside(f) {
+                kqtc.pkg.errors.manifest_error_in("[policy].files: {kqtc.pkg.pyrepr.repr(f)} must be a relative path inside the package", file, ["policy", "files"])
+            }
+            if not f.ends_with(".policy.toml") {
+                kqtc.pkg.errors.manifest_error_in("[policy].files: {kqtc.pkg.pyrepr.repr(f)} must name a .policy.toml file", file, ["policy", "files"])
+            }
+            if files.contains(f) {
+                kqtc.pkg.errors.manifest_error_in("[policy].files: {kqtc.pkg.pyrepr.repr(f)} is given twice", file, ["policy", "files"])
+            }
+            files.append(f)
+        }
+    }
+    if table.has("profiles") {
+        if not _is_strings(table["profiles"], true) {
+            kqtc.pkg.errors.manifest_error_in("[policy].profiles must be a list of non-empty strings", file, ["policy", "profiles"])
+        }
+        for var p in _strings(table["profiles"]) {
+            if not _is_name(p) {
+                kqtc.pkg.errors.manifest_error_in("[policy].profiles: {kqtc.pkg.pyrepr.repr(p)} is not a policy name ([a-z0-9][a-z0-9_-]*)", file, ["policy", "profiles"])
+            }
+            if profiles.contains(p) {
+                kqtc.pkg.errors.manifest_error_in("[policy].profiles: {kqtc.pkg.pyrepr.repr(p)} is given twice", file, ["policy", "profiles"])
+            }
+            profiles.append(p)
+        }
+    }
+}
+
+/#
+`[link]` (spec 2.13): `entry`, `binding`, `init`, `fini` in that order, `""` for each not
+written; `entry` with an nxe target, the others with an nxd one.
+#/
+fn _parse_link(data : encoding.toml.TomlValue, language : string, targets : array<string>, file : string) -> array<string> {
+    var table : encoding.toml.TomlValue = _table(data, "link", "[link]", file)
+    var unknown : array<string> = _unknown_keys(table, "entry binding init fini")
+    if unknown.len() > 0 {
+        kqtc.pkg.errors.manifest_error_in("[link]: unknown key(s) {kqtc.pkg.pyrepr.list_repr(unknown)} (expected ['binding', 'entry', 'fini', 'init'])", file, ["link", kqtc.pkg.util.sorted_strings(unknown)[0]])
+    }
+    var out : array<string> = ["", "", "", ""]
+    var keys : array<string> = ["entry", "binding", "init", "fini"]
+    var i : int32 = 0
+    while i < 4 {
+        var key : string = keys[i]
+        if table.has(key) {
+            var v : encoding.toml.TomlValue = table[key]
+            if not v.is_string() or v.as_string().len() == 0 {
+                kqtc.pkg.errors.manifest_error_in("[link].{key} must be a non-empty string", file, ["link", key])
+            }
+            if key == "binding" and v.as_string() != "lazy" and v.as_string() != "now" {
+                kqtc.pkg.errors.manifest_error_in("[link].binding must be 'lazy' or 'now', got {kqtc.pkg.pyrepr.repr(v.as_string())}", file, ["link", key])
+            }
+            var needed : string = "nxd"
+            if key == "entry" {
+                needed = "nxe"
+            }
+            if not targets.contains(needed) {
+                kqtc.pkg.errors.manifest_error_in("[link].{key} concerns an {needed} target: targets = {kqtc.pkg.pyrepr.list_repr(targets)} build none", file, ["link", key])
+            }
+            out[i] = v.as_string()
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/# `[workspace].members`, checked. #/
+fn _members(workspace : encoding.toml.TomlValue, file : string) -> array<string> {
+    if not workspace.has("members") {
+        return []
+    }
+    if not _is_strings(workspace["members"], false) {
+        kqtc.pkg.errors.manifest_error_in("[workspace].members must be a list of strings", file, ["workspace", "members"])
+    }
+    return _strings(workspace["members"])
+}

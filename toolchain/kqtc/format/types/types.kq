@@ -1,0 +1,1229 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Type table: the user-defined types of a module, as stored in an object file's
+relocation block — a lossless model of
+the table `doc/format/kqo.md` describes (`encode` /
+`decode`), able to re-encode what it decodes byte for byte.
+
+Encoding: `count u32`, then per type `kind u8, type_id u32, name_idx u32` followed
+by a kind-specific body (all ids u32, names as string-pool indices):
+
+  EXTERNAL  : expected_kind u8 (the kind of the type it stands for; 0 when unknown),
+              in an object's table only, when expected_kind is TYPEDEF: base_type_id
+              (the base type the alias names)
+  TYPEDEF   : base_type_id
+  ARRAY     : element_type_id, size
+  POINTER / FUTURE : element_type_id
+  STRUCT    : n, n × (name_idx, type_id)
+  ENUM      : n, n × (name_idx, value i32)
+  VARIANT   : n, n × (tag, type_id)
+  TUPLE     : n, n × type_id
+  CLASS / ACTOR / INTERFACE / ACTOR_INTERFACE :
+                  n fields × (name_idx, type_id, m, m × modifier),
+                  n methods × (name_idx, fn_type_id, m, m × modifier,
+                               p, p × param_type_id, return_type_id),
+                  n parents × type_id,
+                  in an object's table only: c, c × class modifier (`CLASS_EXCLUSIVE`)
+  FUNCTION  : p, p × param_type_id, return_type_id
+  STRING    : max_size
+
+@since 1.0
+#/
+module kqtc.format.types
+
+import encoding.binary
+import kqtc.format.errors
+import kqtc.format.strings
+
+/# The kind of an entry of a type table. #/
+export enum TypeKind {
+    PRIMITIVE = 0,
+    TYPEDEF = 1,
+    ARRAY = 2,
+    POINTER = 3,
+    STRUCT = 4,
+    ENUM = 5,
+    TUPLE = 6,
+    VARIANT = 7,
+    CLASS = 8,
+    FUNCTION = 9,
+    EXTERNAL = 11,
+    STRING = 12,
+    ACTOR = 13,
+    FUTURE = 14,
+    /# A contract without a body: methods and parents (other interfaces), no field. #/
+    INTERFACE = 15,
+    /# The contract of an actor class: methods, signals and parents (other actor interfaces). #/
+    ACTOR_INTERFACE = 16,
+    /# `stream<T>`, its payload as FUTURE's: reserved, written with `stream<T>`. #/
+    STREAM = 17
+}
+
+/# A struct or class field. Struct fields carry no modifiers. #/
+export class FieldDef {
+    var name : string
+    var type_id : uint32
+    var modifiers : array<uint32>
+    fn init(name : string, type_id : uint32) var {
+        self.name = name
+        self.type_id = type_id
+        self.modifiers = []
+    }
+}
+
+/# A class method: its name, the id of its function type, modifiers and signature. #/
+export class MethodDef {
+    var name : string
+    var type_id : uint32
+    var modifiers : array<uint32>
+    var params : array<uint32>
+    var return_type : uint32
+    fn init(name : string, type_id : uint32) var {
+        self.name = name
+        self.type_id = type_id
+        self.modifiers = []
+        self.params = []
+        self.return_type = 0
+    }
+}
+
+/#
+One type. `kind` selects the meaningful fields:
+`base_type_id` (TYPEDEF), `element_type_id` (ARRAY, POINTER, FUTURE),
+`size` (ARRAY), `max_size` (STRING), `fields` (STRUCT, CLASS, ACTOR; none in an interface),
+`enum_names` / `enum_values` (ENUM), `variant_tags` / `variant_types` (VARIANT),
+`elements` (TUPLE), `methods` / `parents` (CLASS, ACTOR, INTERFACE, ACTOR_INTERFACE),
+`params` / `return_type` (FUNCTION).
+#/
+export class TypeDef {
+    var kind : uint8
+    var type_id : uint32
+    var name : string
+    var base_type_id : uint32
+    var element_type_id : uint32
+    var size : uint32
+    var max_size : uint32
+    var fields : array<FieldDef>
+    var enum_names : array<string>
+    var enum_values : array<int32>
+    var variant_tags : array<uint32>
+    var variant_types : array<uint32>
+    var elements : array<uint32>
+    var methods : array<MethodDef>
+    var parents : array<uint32>
+    var params : array<uint32>
+    var return_type : uint32
+    /# Of an EXTERNAL placeholder: the kind of the type it stands for (CLASS, INTERFACE, STRUCT...); 0 when unknown. An alias of a base type (TYPEDEF) also keeps that base in `base_type_id`, in an object's table. #/
+    var expected_kind : uint8
+    /# Of a class-like type in an object's table: its class modifiers (`CLASS_EXCLUSIVE`); the RTTI of a linked file has none. #/
+    var class_modifiers : array<uint32>
+
+    fn init(kind : uint8, type_id : uint32, name : string) var {
+        self.kind = kind
+        self.expected_kind = 0
+        self.type_id = type_id
+        self.name = name
+        self.base_type_id = 0
+        self.element_type_id = 0
+        self.size = 0
+        self.max_size = 0
+        self.fields = []
+        self.enum_names = []
+        self.enum_values = []
+        self.variant_tags = []
+        self.variant_types = []
+        self.elements = []
+        self.methods = []
+        self.parents = []
+        self.params = []
+        self.return_type = 0
+        self.class_modifiers = []
+    }
+
+    /#
+    Whether the type has the layout of a class: a class, an actor class, or an
+    interface of either kind, which the layout places as a parent without fields.
+    #/
+    fn is_class_like() -> bool {
+        return self.kind == cast<uint8>(TypeKind.CLASS) or self.kind == cast<uint8>(TypeKind.ACTOR) or self.is_interface()
+    }
+
+    /# Whether the type is an interface or an actor interface. #/
+    fn is_interface() -> bool {
+        return self.kind == cast<uint8>(TypeKind.INTERFACE) or self.kind == cast<uint8>(TypeKind.ACTOR_INTERFACE)
+    }
+}
+
+/#
+The ordered type table of one module, indexed by type id and by name.
+
+Besides encoding, it answers the layout questions of a type
+registry (`type_size`, `field_storage_size` and each
+type's own size); an EXTERNAL type's declared size, which the file format
+does not carry, is kept in its `size` field.
+#/
+export class TypeTable {
+    var types : array<TypeDef>
+    var _by_id : map<uint32, int32>
+    var _by_name : map<string, int32>
+    /# The types written as external that are classes or actors of another object. #/
+    var imported_instances : map<uint32, bool>
+
+    fn init() var {
+        self.types = []
+        self._by_id = {}
+        self._by_name = {}
+        self.imported_instances = {}
+    }
+
+    /#
+     Whether a value of the type `type_id` is an instance held by its address:
+     a class or an actor, of the unit or imported, through the typedefs that
+     name it. Such a value takes an address wherever it is kept -- a stack, a
+     field, an element -- whatever its layout.
+    #/
+    fn is_instance(type_id : uint32) -> bool {
+        var id : uint32 = type_id
+        var hops : int32 = 0
+        while hops < 64 {
+            if id in self.imported_instances {
+                return true
+            }
+            var at : int32 = self.find(id)
+            if at < 0 {
+                return false
+            }
+            var t : TypeDef = self.types[at]
+            if t.is_class_like() {
+                return true
+            }
+            if t.kind != cast<uint8>(TypeKind.TYPEDEF) {
+                return false
+            }
+            id = t.base_type_id
+            hops = hops + 1
+        }
+        return false
+    }
+
+    /# Append a type (the first type registered under an id or a name wins the lookups). #/
+    fn add(t : TypeDef) var {
+        self.add_keyed(t.type_id, t)
+    }
+
+    /# Append a type looked up by id under `id`, which may differ from its own `type_id`. #/
+    fn add_keyed(id : uint32, t : TypeDef) var {
+        if not self._by_id.contains(id) {
+            self._by_id[id] = self.types.len()
+        }
+        if not self._by_name.contains(t.name) {
+            self._by_name[t.name] = self.types.len()
+        }
+        self.types.append(t)
+    }
+
+    /# Position of the type with this id, or -1. #/
+    fn find(type_id : uint32) -> int32 {
+        if type_id in self._by_id {
+            return self._by_id[type_id]
+        }
+        return -1
+    }
+
+    /# Position of the first type with this name, or -1. #/
+    fn find_by_name(name : string) -> int32 {
+        if name in self._by_name {
+            return self._by_name[name]
+        }
+        return -1
+    }
+
+    /#
+     Size of a value of this type as a data, BSS, stack or parameter slot
+     (`type_size`): the size of its root type — a primitive
+     for a typedef, enum (INT32), pointer / array / future (ADDRESS) or
+     sized string (STRING), the type itself otherwise. 0 for an unknown id.
+    #/
+    fn type_size(type_id : uint32) -> int32 {
+        if type_id < 0x100 {
+            return kqtc.format.types.prim_size(type_id)
+        }
+        var i : int32 = self.find(type_id)
+        if i < 0 {
+            return 0
+        }
+        var t : TypeDef = self.types[i]
+        var k : uint8 = t.kind
+        if k == cast<uint8>(TypeKind.TYPEDEF) {
+            return self.type_size(t.base_type_id)
+        }
+        if k == cast<uint8>(TypeKind.ENUM) {
+            return 4
+        }
+        if k == cast<uint8>(TypeKind.POINTER) or k == cast<uint8>(TypeKind.ARRAY) or k == cast<uint8>(TypeKind.FUTURE) or k == cast<uint8>(TypeKind.STREAM) or k == cast<uint8>(TypeKind.STRING) {
+            return 8
+        }
+        return self.def_size(t)
+    }
+
+    /#
+     The bytes a PARAMETER occupies in the frame: a class or an actor is
+     passed by reference, an 8-byte case -- not its object's size (R3 4f
+     declares `self` and class parameters with their class). Anything else:
+     `type_size`, as before.
+    #/
+    fn param_slot_size(type_id : uint32) -> int32 {
+        if type_id >= 0x100 {
+            var i : int32 = self.find(type_id)
+            if i >= 0 {
+                if self.types[i].is_class_like() {
+                    return 8
+                }
+            }
+        }
+        return self.type_size(type_id)
+    }
+
+    /# A type's own layout size. #/
+    fn def_size(t : TypeDef) -> int32 {
+        var k : uint8 = t.kind
+        if k == cast<uint8>(TypeKind.EXTERNAL) {
+            return cast<int32>(t.size)
+        }
+        if k == cast<uint8>(TypeKind.TYPEDEF) {
+            return self.type_size(t.base_type_id)
+        }
+        if k == cast<uint8>(TypeKind.STRING) {
+            return 4 + cast<int32>(t.max_size) * 4
+        }
+        if k == cast<uint8>(TypeKind.ENUM) {
+            return 4
+        }
+        if k == cast<uint8>(TypeKind.STRUCT) {
+            var size : int32 = 0
+            var f : int32 = 0
+            while f < t.fields.len() {
+                size = kqtc.format.types._align4(size) + self.field_storage_size(t.fields[f].type_id)
+                f = f + 1
+            }
+            // a struct without fields takes one byte, as the VM counts it (rtti.md, 5)
+            if size == 0 {
+                return 1
+            }
+            return size
+        }
+        if k == cast<uint8>(TypeKind.TUPLE) {
+            var size : int32 = 0
+            var e : int32 = 0
+            while e < t.elements.len() {
+                size = kqtc.format.types._align4(size) + self.field_storage_size(t.elements[e])
+                e = e + 1
+            }
+            if size == 0 {
+                return 1
+            }
+            return size
+        }
+        if k == cast<uint8>(TypeKind.VARIANT) {
+            var big : int32 = 0
+            var v : int32 = 0
+            while v < t.variant_types.len() {
+                var s : int32 = self.type_size(t.variant_types[v])
+                if s > big {
+                    big = s
+                }
+                v = v + 1
+            }
+            return 4 + kqtc.format.types._align4(big)
+        }
+        if t.is_class_like() {
+            var size : int32 = 8
+            var later : bool = false
+            var p : int32 = 0
+            while p < t.parents.len() {
+                if self._is_class_parent(t.parents[p]) {
+                    size = self._place_parent(t.parents[p], later, size)
+                    later = true
+                }
+                p = p + 1
+            }
+            return kqtc.format.types._align4(size + self._fields_size(t))
+        }
+        // ARRAY, POINTER, FUTURE, FUNCTION
+        return 8
+    }
+
+    /# Inline size of a field or element of this type: 8 for a class / actor (held by reference). #/
+    fn field_storage_size(type_id : uint32) -> int32 {
+        if type_id >= 0x100 {
+            var i : int32 = self.find(type_id)
+            if i < 0 {
+                return 0
+            }
+            if self.is_instance(type_id) {
+                return 8
+            }
+            // Resolve typedefs down to the type they name.
+            var t : TypeDef = self.types[i]
+            while t.kind == cast<uint8>(TypeKind.TYPEDEF) and t.base_type_id >= 0x100 and self.find(t.base_type_id) >= 0 {
+                t = self.types[self.find(t.base_type_id)]
+            }
+            if t.is_class_like() {
+                return 8
+            }
+            if t.kind == cast<uint8>(TypeKind.EXTERNAL) and t.size == 0 {
+                // a placeholder read from a file has no size: its kind gives it
+                var size : int32 = self.external_storage_size(t)
+                return size < 0 ? 0 : size
+            }
+        }
+        return self.type_size(type_id)
+    }
+
+    /#
+     The inline size of a field of the external type `t` as its kind says it: 8 for a class,
+     an actor, an interface (held by reference) or a type that does not say (a class, NXA
+     guide 15.2), 4 for an enum, the base's for an alias of a base type; -1 for a struct,
+     whose size only its definition gives.
+    #/
+    fn external_storage_size(t : TypeDef) -> int32 {
+        var k : uint8 = t.expected_kind
+        if k == cast<uint8>(TypeKind.ENUM) {
+            return 4
+        }
+        if k == cast<uint8>(TypeKind.TYPEDEF) {
+            return kqtc.format.types.prim_size(t.base_type_id)
+        }
+        if k == cast<uint8>(TypeKind.STRUCT) or k == cast<uint8>(TypeKind.TUPLE) {
+            return -1
+        }
+        return 8
+    }
+
+    fn _fields_size(t : TypeDef) -> int32 {
+        var size : int32 = 0
+        var f : int32 = 0
+        while f < t.fields.len() {
+            size = kqtc.format.types._align4(size + self.field_storage_size(t.fields[f].type_id))
+            f = f + 1
+        }
+        return size
+    }
+
+    /#
+     Whether the layout of the class or struct `id` holds, in place, an external struct or
+     tuple -- in a field, a parent, a struct held by value --, whose size only its definition
+     gives: no place after it is known until a link has that definition.
+    #/
+    fn layout_unsized(id : uint32) -> bool {
+        var todo : array<uint32> = [id]
+        var seen : map<uint32, bool> = {}
+        while todo.len() > 0 {
+            var t_id : uint32 = todo.pop()
+            if t_id < 0x100 or t_id in seen or seen.len() > 4096 {
+                continue
+            }
+            seen[t_id] = true
+            var i : int32 = self.find(t_id)
+            if i < 0 {
+                continue
+            }
+            var t : TypeDef = self.types[i]
+            if t.kind == cast<uint8>(TypeKind.EXTERNAL) {
+                if t.size == 0 and self.external_storage_size(t) < 0 {
+                    return true
+                }
+                continue
+            }
+            if t.kind == cast<uint8>(TypeKind.TYPEDEF) {
+                todo.append(t.base_type_id)
+                continue
+            }
+            if t.is_class_like() {
+                for var parent in t.parents {
+                    if self._is_class_parent(parent) {
+                        todo.append(parent)
+                    }
+                }
+            } else if t.kind != cast<uint8>(TypeKind.STRUCT) and t.kind != cast<uint8>(TypeKind.TUPLE) {
+                continue
+            }
+            for var f in t.fields {
+                if self.field_storage_size(f.type_id) != 8 or not self.is_instance(f.type_id) {
+                    todo.append(f.type_id)
+                }
+            }
+            for var e in t.elements {
+                todo.append(e)
+            }
+        }
+        return false
+    }
+
+    /#
+     Where the attribute `name` of the class `class_id` is in an instance, and
+     its type: `[offset, type id]`, empty when the class has none of that name.
+     An instance starts with eight bytes of its own, then the attributes of the
+     classes it extends, in order, then its own.
+    #/
+    fn class_field(class_id : uint32, name : string) -> array<int64> {
+        var i : int32 = self.find(class_id)
+        if i < 0 {
+            return []
+        }
+        var t : TypeDef = self.types[i]
+        if not t.is_class_like() and not self.imported_instances.contains(class_id) {
+            return []
+        }
+        var offset : int32 = 8
+        var later : bool = false
+        // the parents are placed first (the class's own fields come after them). A field a class declares
+        // again with a parent's name is the parent's place -- the parent's methods see what the class
+        // writes there (`message` of an exception, read by `what()`) -- read with the type the class
+        // gives it (`error_code : int32` over koloq_exception's uint32: -32600, not 4294934696)
+        var inherited : array<int64> = []
+        for var parent in t.parents {
+            var first : int32 = 8
+            var is_class : bool = self._is_class_parent(parent)
+            if is_class {
+                first = self._parent_first_field(later, offset)
+                offset = self._place_parent(parent, later, offset)
+            }
+            if inherited.len() == 0 {
+                var found : array<int64> = self.class_field(parent, name)
+                if found.len() > 0 {
+                    inherited = [cast<int64>(first) + found[0] - 8, found[1]]
+                }
+            }
+            if is_class {
+                later = true
+            }
+        }
+        for var field in t.fields {
+            offset = kqtc.format.types._align4(offset)
+            if field.name == name {
+                if inherited.len() > 0 {
+                    return [inherited[0], cast<int64>(field.type_id)]
+                }
+                return [cast<int64>(offset), cast<int64>(field.type_id)]
+            }
+            offset = offset + self.field_storage_size(field.type_id)
+        }
+        return inherited
+    }
+
+    /#
+     Where the attribute `name` that the class `class_id` has from the class
+     `parent_id` it extends is in an instance, and its type: `[offset, type
+     id]`, empty when that class is not one it extends or has none of that name.
+    #/
+    fn parent_field(class_id : uint32, parent_id : uint32, name : string) -> array<int64> {
+        var i : int32 = self.find(class_id)
+        if i < 0 {
+            return []
+        }
+        var offset : int32 = 8
+        var later : bool = false
+        for var parent in self.types[i].parents {
+            var first : int32 = 8
+            var is_class : bool = self._is_class_parent(parent)
+            if is_class {
+                first = self._parent_first_field(later, offset)
+                offset = self._place_parent(parent, later, offset)
+            }
+            if parent == parent_id {
+                var found : array<int64> = self.class_field(parent, name)
+                if found.len() > 0 {
+                    return [cast<int64>(first) + found[0] - 8, found[1]]
+                }
+                return []
+            }
+            if is_class {
+                later = true
+            }
+        }
+        return []
+    }
+
+    /#
+     Where the field `name` of the struct `struct_id` is in it, and its type:
+     `[offset, type id]`, empty when it has none of that name. A typedef that
+     names a struct stands for it.
+    #/
+    fn struct_field(struct_id : uint32, name : string) -> array<int64> {
+        var i : int32 = self.find(struct_id)
+        var hops : int32 = 0
+        while i >= 0 and self.types[i].kind == cast<uint8>(TypeKind.TYPEDEF) and hops < 64 {
+            i = self.find(self.types[i].base_type_id)
+            hops = hops + 1
+        }
+        // A struct of the unit, or one another object defines, brought with its fields.
+        if i < 0 or (self.types[i].kind != cast<uint8>(TypeKind.STRUCT) and not (self.types[i].kind == cast<uint8>(TypeKind.EXTERNAL) and self.types[i].fields.len() > 0)) {
+            return []
+        }
+        var offset : int32 = 0
+        for var field in self.types[i].fields {
+            offset = kqtc.format.types._align4(offset)
+            if field.name == name {
+                return [cast<int64>(offset), cast<int64>(field.type_id)]
+            }
+            offset = offset + self.field_storage_size(field.type_id)
+        }
+        return []
+    }
+
+    /#
+     Where the element `index` of the tuple `tuple_id` is in it, and its type:
+     `[offset, type id]`, empty when it has none of that rank. A typedef that
+     names a tuple stands for it.
+    #/
+    fn tuple_element(tuple_id : uint32, index : int32) -> array<int64> {
+        var i : int32 = self.find(tuple_id)
+        var hops : int32 = 0
+        while i >= 0 and self.types[i].kind == cast<uint8>(TypeKind.TYPEDEF) and hops < 64 {
+            i = self.find(self.types[i].base_type_id)
+            hops = hops + 1
+        }
+        if i < 0 or self.types[i].kind != cast<uint8>(TypeKind.TUPLE) or index < 0 or index >= self.types[i].elements.len() {
+            return []
+        }
+        var offset : int32 = 0
+        var e : int32 = 0
+        while e < index {
+            offset = kqtc.format.types._align4(offset) + self.field_storage_size(self.types[i].elements[e])
+            e = e + 1
+        }
+        return [cast<int64>(kqtc.format.types._align4(offset)), cast<int64>(self.types[i].elements[index])]
+    }
+
+    /#
+     Where the attributes of the class `target` start in an instance of the
+     class `class_id` that is or extends it (8 for its own, or for the first
+     class it extends); -1 when `class_id` is not and does not extend `target`.
+     A method written for `target` reads its attributes from there.
+    #/
+    fn subobject_offset(class_id : uint32, target : uint32) -> int32 {
+        if class_id == target {
+            return 8
+        }
+        var i : int32 = self.find(class_id)
+        if i < 0 {
+            return -1
+        }
+        var offset : int32 = 8
+        var later : bool = false
+        for var parent in self.types[i].parents {
+            var first : int32 = 8
+            var is_class : bool = self._is_class_parent(parent)
+            if is_class {
+                first = self._parent_first_field(later, offset)
+                offset = self._place_parent(parent, later, offset)
+            }
+            var sub : int32 = self.subobject_offset(parent, target)
+            if sub >= 0 {
+                return first + sub - 8
+            }
+            if is_class {
+                later = true
+            }
+        }
+        return -1
+    }
+
+    /#
+     Whether `id` is a class the layout places: a class or actor the table
+     knows, or an imported instance type. The built-in `Actor` base (an id
+     below 0x100) is not one: it has no fields and takes no room.
+    #/
+    fn _is_class_parent(id : uint32) -> bool {
+        if id < 0x100 {
+            return false
+        }
+        if id in self.imported_instances {
+            return true
+        }
+        var i : int32 = self.find(id)
+        return i >= 0 and self.types[i].is_class_like()
+    }
+
+    /#
+     Model B of multiple inheritance (the C VM's `kqvm_rtti_place_parent`,
+     `doc/format/rtti.md`): where the first field of a class parent goes when
+     the previous parts end at `current` (8 after the vtable word). The first
+     class parent's fields start there; a later one is 8-aligned and preceded
+     by a hidden word, its own offset from the object's start, shifted left by
+     one with bit 0 set, which a reference to it (a view of the object as that
+     base) carries back to the object.
+    #/
+    fn _parent_first_field(later : bool, current : int32) -> int32 {
+        if later {
+            return kqtc.format.types._align8(current) + 8
+        }
+        return current
+    }
+
+    /# The end of a class parent's fields placed from `current`, 4-aligned (see `_parent_first_field`). #/
+    fn _place_parent(parent : uint32, later : bool, current : int32) -> int32 {
+        return kqtc.format.types._align4(self._parent_first_field(later, current) + self._total_fields_size(parent))
+    }
+
+    /#
+     The size of the fields of the class `class_id`, inherited (with the
+     hidden words of its later parents) and own, without its vtable word.
+    #/
+    fn _total_fields_size(class_id : uint32) -> int32 {
+        var i : int32 = self.find(class_id)
+        if i < 0 {
+            return 0
+        }
+        var t : TypeDef = self.types[i]
+        if not t.is_class_like() and not self.imported_instances.contains(class_id) {
+            return 0
+        }
+        var size : int32 = 8
+        var later : bool = false
+        var p : int32 = 0
+        while p < t.parents.len() {
+            if self._is_class_parent(t.parents[p]) {
+                size = self._place_parent(t.parents[p], later, size)
+                later = true
+            }
+            p = p + 1
+        }
+        return size - 8 + self._fields_size(t)
+    }
+
+    /#
+     Add every string the table refers to, in this order
+     (the table's own order): per type its name, then struct field
+     names, enum value names, or class field names followed by method names.
+    #/
+    fn add_strings(var pool : kqtc.format.strings.StringPool) {
+        var i : int32 = 0
+        while i < self.types.len() {
+            kqtc.format.types.add_type_strings(pool, self.types[i])
+            i = i + 1
+        }
+    }
+
+    /# Write the table of an object (its class modifiers with each class); every name must already be in `pool`. #/
+    fn encode(var w : encoding.binary.BinaryWriter, pool : kqtc.format.strings.StringPool) {
+        w.put_u32(cast<uint32>(self.types.len()))
+        var i : int32 = 0
+        while i < self.types.len() {
+            kqtc.format.types._encode_type(w, pool, self.types[i], true)
+            i = i + 1
+        }
+    }
+
+    /#
+     Read a table whose names index `pool`: an object's when `object` (its classes carry
+     their modifiers), else the RTTI's of a linked file.
+     @throws CorruptedHeaderException  On an unknown type kind or a bad string index.
+    #/
+    static fn decode(var r : encoding.binary.BinaryReader, pool : kqtc.format.strings.StringPool, object : bool) -> TypeTable {
+        var table : TypeTable = TypeTable()
+        var n : uint32 = r.get_u32()
+        var i : uint32 = 0
+        while i < n {
+            table.add(kqtc.format.types._decode_type(r, pool, object))
+            i = i + 1
+        }
+        return table
+    }
+}
+
+/# Add the strings one type refers to: its name, then its field, enum value or field and method names. #/
+export fn add_type_strings(var pool : kqtc.format.strings.StringPool, t : TypeDef) {
+    pool.add(t.name)
+    if t.kind == cast<uint8>(TypeKind.STRUCT) {
+        var f : int32 = 0
+        while f < t.fields.len() {
+            pool.add(t.fields[f].name)
+            f = f + 1
+        }
+    } else if t.kind == cast<uint8>(TypeKind.ENUM) {
+        var e : int32 = 0
+        while e < t.enum_names.len() {
+            pool.add(t.enum_names[e])
+            e = e + 1
+        }
+    } else if t.is_class_like() {
+        var f : int32 = 0
+        while f < t.fields.len() {
+            pool.add(t.fields[f].name)
+            f = f + 1
+        }
+        var m : int32 = 0
+        while m < t.methods.len() {
+            pool.add(t.methods[m].name)
+            m = m + 1
+        }
+    }
+}
+
+/# Write one type of the RTTI of a linked file (no class modifiers); its names must already be in `pool`. #/
+export fn encode_type(var w : encoding.binary.BinaryWriter, pool : kqtc.format.strings.StringPool, t : TypeDef) {
+    kqtc.format.types._encode_type(w, pool, t, false)
+}
+
+/# A class modifier of an object's type table: the class is `exclusive` (spec 8.15); the linker lists it in the RTTI block `XCLS`. #/
+export const CLASS_EXCLUSIVE : uint32 = 1
+
+/# Size in bytes of a primitive VM type id; 0 for STR_VALUE, NONE and unknown ids. #/
+export fn prim_size(type_id : uint32) -> int32 {
+    return match (type_id) {
+        0, 4, 10, 11: 1
+        1, 5: 2
+        2, 6, 8, 16: 4
+        3, 7, 9, 12, 14, 15, 17, 18: 8
+        _: 0
+    }
+}
+
+fn _align4(n : int32) -> int32 {
+    return (n + 3) & (0 - 4)
+}
+
+fn _align8(n : int32) -> int32 {
+    return (n + 7) & (0 - 8)
+}
+
+fn _put_ids(var w : encoding.binary.BinaryWriter, ids : array<uint32>) {
+    w.put_u32(cast<uint32>(ids.len()))
+    var i : int32 = 0
+    while i < ids.len() {
+        w.put_u32(ids[i])
+        i = i + 1
+    }
+}
+
+fn _get_ids(var r : encoding.binary.BinaryReader) -> array<uint32> {
+    var out : array<uint32> = []
+    var n : uint32 = r.get_u32()
+    var i : uint32 = 0
+    while i < n {
+        out.append(r.get_u32())
+        i = i + 1
+    }
+    return out
+}
+
+fn _encode_type(var w : encoding.binary.BinaryWriter, pool : kqtc.format.strings.StringPool, t : TypeDef, object : bool) {
+    w.put_u8(t.kind)
+    w.put_u32(t.type_id)
+    w.put_u32(pool.index_of(t.name))
+    var k : uint8 = t.kind
+    if k == cast<uint8>(TypeKind.EXTERNAL) {
+        w.put_u8(t.expected_kind)
+        if object and t.expected_kind == cast<uint8>(TypeKind.TYPEDEF) {
+            w.put_u32(t.base_type_id)
+        }
+        return
+    }
+    if k == cast<uint8>(TypeKind.TYPEDEF) {
+        w.put_u32(t.base_type_id)
+    } else if k == cast<uint8>(TypeKind.ARRAY) {
+        w.put_u32(t.element_type_id)
+        w.put_u32(t.size)
+    } else if k == cast<uint8>(TypeKind.POINTER) or k == cast<uint8>(TypeKind.FUTURE) or k == cast<uint8>(TypeKind.STREAM) {
+        w.put_u32(t.element_type_id)
+    } else if k == cast<uint8>(TypeKind.STRUCT) {
+        w.put_u32(cast<uint32>(t.fields.len()))
+        var i : int32 = 0
+        while i < t.fields.len() {
+            w.put_u32(pool.index_of(t.fields[i].name))
+            w.put_u32(t.fields[i].type_id)
+            i = i + 1
+        }
+    } else if k == cast<uint8>(TypeKind.ENUM) {
+        w.put_u32(cast<uint32>(t.enum_names.len()))
+        var i : int32 = 0
+        while i < t.enum_names.len() {
+            w.put_u32(pool.index_of(t.enum_names[i]))
+            w.put_i32(t.enum_values[i])
+            i = i + 1
+        }
+    } else if k == cast<uint8>(TypeKind.VARIANT) {
+        w.put_u32(cast<uint32>(t.variant_tags.len()))
+        var i : int32 = 0
+        while i < t.variant_tags.len() {
+            w.put_u32(t.variant_tags[i])
+            w.put_u32(t.variant_types[i])
+            i = i + 1
+        }
+    } else if k == cast<uint8>(TypeKind.TUPLE) {
+        kqtc.format.types._put_ids(w, t.elements)
+    } else if t.is_class_like() {
+        w.put_u32(cast<uint32>(t.fields.len()))
+        var i : int32 = 0
+        while i < t.fields.len() {
+            var f : FieldDef = t.fields[i]
+            w.put_u32(pool.index_of(f.name))
+            w.put_u32(f.type_id)
+            kqtc.format.types._put_ids(w, f.modifiers)
+            i = i + 1
+        }
+        w.put_u32(cast<uint32>(t.methods.len()))
+        var m : int32 = 0
+        while m < t.methods.len() {
+            var md : MethodDef = t.methods[m]
+            w.put_u32(pool.index_of(md.name))
+            w.put_u32(md.type_id)
+            kqtc.format.types._put_ids(w, md.modifiers)
+            kqtc.format.types._put_ids(w, md.params)
+            w.put_u32(md.return_type)
+            m = m + 1
+        }
+        kqtc.format.types._put_ids(w, t.parents)
+        if object {
+            kqtc.format.types._put_ids(w, t.class_modifiers)
+        }
+    } else if k == cast<uint8>(TypeKind.FUNCTION) {
+        kqtc.format.types._put_ids(w, t.params)
+        w.put_u32(t.return_type)
+    } else if k == cast<uint8>(TypeKind.STRING) {
+        w.put_u32(t.max_size)
+    } else {
+        throw kqtc.format.errors.CorruptedHeaderException("type table: unknown type kind {k}")
+    }
+}
+
+/#
+Read one type entry whose names index `pool` (also the per-type encoding of the
+RTTI section of `.kqx` / `.kqs` / `.kqd` files).
+@throws CorruptedHeaderException  On an unknown type kind or a bad string index.
+#/
+export fn decode_type(var r : encoding.binary.BinaryReader, pool : kqtc.format.strings.StringPool) -> TypeDef {
+    return kqtc.format.types._decode_type(r, pool, false)
+}
+
+fn _decode_type(var r : encoding.binary.BinaryReader, pool : kqtc.format.strings.StringPool, object : bool) -> TypeDef {
+    var k : uint8 = r.get_u8()
+    var type_id : uint32 = r.get_u32()
+    var t : TypeDef = TypeDef(k, type_id, pool.get(r.get_u32()))
+    if k == cast<uint8>(TypeKind.EXTERNAL) {
+        t.expected_kind = r.get_u8()
+        if object and t.expected_kind == cast<uint8>(TypeKind.TYPEDEF) {
+            t.base_type_id = r.get_u32()
+        }
+        return t
+    }
+    if k == cast<uint8>(TypeKind.TYPEDEF) {
+        t.base_type_id = r.get_u32()
+    } else if k == cast<uint8>(TypeKind.ARRAY) {
+        t.element_type_id = r.get_u32()
+        t.size = r.get_u32()
+    } else if k == cast<uint8>(TypeKind.POINTER) or k == cast<uint8>(TypeKind.FUTURE) or k == cast<uint8>(TypeKind.STREAM) {
+        t.element_type_id = r.get_u32()
+    } else if k == cast<uint8>(TypeKind.STRUCT) {
+        var n : uint32 = r.get_u32()
+        var i : uint32 = 0
+        while i < n {
+            var name : string = pool.get(r.get_u32())
+            t.fields.append(FieldDef(name, r.get_u32()))
+            i = i + 1
+        }
+    } else if k == cast<uint8>(TypeKind.ENUM) {
+        var n : uint32 = r.get_u32()
+        var i : uint32 = 0
+        while i < n {
+            t.enum_names.append(pool.get(r.get_u32()))
+            t.enum_values.append(r.get_i32())
+            i = i + 1
+        }
+    } else if k == cast<uint8>(TypeKind.VARIANT) {
+        var n : uint32 = r.get_u32()
+        var i : uint32 = 0
+        while i < n {
+            t.variant_tags.append(r.get_u32())
+            t.variant_types.append(r.get_u32())
+            i = i + 1
+        }
+    } else if k == cast<uint8>(TypeKind.TUPLE) {
+        t.elements = kqtc.format.types._get_ids(r)
+    } else if t.is_class_like() {
+        var nf : uint32 = r.get_u32()
+        var i : uint32 = 0
+        while i < nf {
+            var name : string = pool.get(r.get_u32())
+            var f : FieldDef = FieldDef(name, r.get_u32())
+            f.modifiers = kqtc.format.types._get_ids(r)
+            t.fields.append(f)
+            i = i + 1
+        }
+        var nm : uint32 = r.get_u32()
+        var m : uint32 = 0
+        while m < nm {
+            var mname : string = pool.get(r.get_u32())
+            var md : MethodDef = MethodDef(mname, r.get_u32())
+            md.modifiers = kqtc.format.types._get_ids(r)
+            md.params = kqtc.format.types._get_ids(r)
+            md.return_type = r.get_u32()
+            t.methods.append(md)
+            m = m + 1
+        }
+        t.parents = kqtc.format.types._get_ids(r)
+        if object {
+            t.class_modifiers = kqtc.format.types._get_ids(r)
+        }
+    } else if k == cast<uint8>(TypeKind.FUNCTION) {
+        t.params = kqtc.format.types._get_ids(r)
+        t.return_type = r.get_u32()
+    } else if k == cast<uint8>(TypeKind.STRING) {
+        t.max_size = r.get_u32()
+    } else {
+        throw kqtc.format.errors.CorruptedHeaderException("type table: unknown type kind {k}")
+    }
+    return t
+}
+
+/#
+ Where `Type.member` divides: its first `.` outside the angle brackets of a generic
+ instance's name (`Box<a.B>.get` divides after `Box<a.B>`); -1 when it has none.
+#/
+export fn member_dot(name : string) -> int32 {
+    var depth : int32 = 0
+    var i : int32 = 0
+    while i < name.len() {
+        var c : char = name.char_at(i)
+        if c == '<' {
+            depth = depth + 1
+        } else if c == '>' and depth > 0 {
+            depth = depth - 1
+        } else if c == '.' and depth == 0 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/#
+How a listing writes a type table, and the ids an assembler reading it gives (NXA guide 5.15):
+`order` the types that have a line in `.type`, after the types their definitions name;
+`before[k]` the `forward` lines written before `order[k]` (`k == order.len()`: at the end);
+`rank` every type of the table, in the order the assembler numbers them -- the external types
+first, then each line as it comes (a `forward` at its line, a definition not declared forward
+before at its own), each definition followed by the types it makes and no line declares: the
+pointers written in place in it (`inline<...>`), then the function types of its methods.
+#/
+export class ListingPlan {
+    var order : array<int32>
+    var before : map<int32, array<int32>>
+    var rank : array<int32>
+    fn init() var {
+        self.order = []
+        self.before = {}
+        self.rank = []
+    }
+}
+
+/# The plan of the table `table` (`ListingPlan`). #/
+export fn listing_plan(table : TypeTable) -> ListingPlan {
+    var plan : ListingPlan = ListingPlan()
+    var method_types : map<uint32, bool> = {}
+    for var t in table.types {
+        if t.is_class_like() {
+            for var m in t.methods {
+                method_types[m.type_id] = true
+            }
+        }
+    }
+    var listed : array<int32> = []
+    var i : int32 = 0
+    while i < table.types.len() {
+        if kqtc.format.types._listed(table, method_types, i) {
+            listed.append(i)
+        }
+        i = i + 1
+    }
+    var state : map<int32, int32> = {}
+    for var at in listed {
+        kqtc.format.types._place(table, method_types, at, state, plan.order)
+    }
+    // the structs and classes a definition names before theirs: declared forward
+    var placed : map<uint32, bool> = {}
+    var forward : array<int32> = []
+    var forward_seen : map<int32, bool> = {}
+    for var at in plan.order {
+        var td : TypeDef = table.types[at]
+        for var dep in kqtc.format.types._deps(table, td) {
+            var d : int32 = table.find(dep)
+            // a type naming itself needs no `forward`: its name is known from its own line
+            if dep == td.type_id {
+                continue
+            }
+            if d >= 0 and kqtc.format.types._listed(table, method_types, d) and not placed.contains(dep) and kqtc.format.types._forwardable(table, d) and not forward_seen.contains(d) {
+                forward_seen[d] = true
+                forward.append(d)
+            }
+        }
+        placed[td.type_id] = true
+    }
+    // a struct or a class listed after a type of a greater id: declared forward, so that it
+    // has its id first, as the table does
+    var greatest : uint32 = 0
+    for var at in plan.order {
+        var tid : uint32 = table.types[at].type_id
+        if tid < greatest and kqtc.format.types._forwardable(table, at) and not forward_seen.contains(at) {
+            forward_seen[at] = true
+            forward.append(at)
+        }
+        if tid > greatest {
+            greatest = tid
+        }
+    }
+    // each `forward` before the first type of a greater id, or the first that names it if sooner
+    for var f in forward {
+        var fid : uint32 = table.types[f].type_id
+        var pos : int32 = plan.order.len()
+        var k : int32 = 0
+        while k < plan.order.len() and pos == plan.order.len() {
+            var td : TypeDef = table.types[plan.order[k]]
+            if td.type_id > fid or (td.type_id != fid and kqtc.format.types._deps(table, td).contains(fid)) {
+                pos = k
+            }
+            k = k + 1
+        }
+        if not plan.before.contains(pos) {
+            plan.before[pos] = []
+        }
+        var list : array<int32> = plan.before[pos]
+        var j : int32 = 0
+        while j < list.len() and table.types[list[j]].type_id < fid {
+            j = j + 1
+        }
+        list.insert(j, f)
+        plan.before[pos] = list
+    }
+    // the rank: as the assembler numbers what it reads
+    var given : map<int32, bool> = {}
+    i = 0
+    while i < table.types.len() {
+        if table.types[i].kind == cast<uint8>(TypeKind.EXTERNAL) {
+            plan.rank.append(i)
+            given[i] = true
+        }
+        i = i + 1
+    }
+    var k2 : int32 = 0
+    while k2 <= plan.order.len() {
+        if k2 in plan.before {
+            for var f in plan.before[k2] {
+                if not given.contains(f) {
+                    plan.rank.append(f)
+                    given[f] = true
+                }
+            }
+        }
+        if k2 < plan.order.len() {
+            var at : int32 = plan.order[k2]
+            if not given.contains(at) {
+                plan.rank.append(at)
+                given[at] = true
+            }
+            var td : TypeDef = table.types[at]
+            if td.kind == cast<uint8>(TypeKind.STRUCT) or td.is_class_like() {
+                // what its definition makes: the pointers in place of its fields, then of its
+                // methods' parameters, then its methods' function types
+                var made : array<uint32> = []
+                for var f in td.fields {
+                    made.append(f.type_id)
+                }
+                for var m in td.methods {
+                    made.extend(m.params)
+                    made.append(m.return_type)
+                }
+                for var id in made {
+                    var d : int32 = table.find(id)
+                    if d >= 0 and not given.contains(d) and table.types[d].name.starts_with("inline<") {
+                        plan.rank.append(d)
+                        given[d] = true
+                    }
+                }
+                for var m in td.methods {
+                    var d : int32 = table.find(m.type_id)
+                    if d >= 0 and not given.contains(d) {
+                        plan.rank.append(d)
+                        given[d] = true
+                    }
+                }
+            }
+        }
+        k2 = k2 + 1
+    }
+    i = 0
+    while i < table.types.len() {
+        if not given.contains(i) {
+            plan.rank.append(i)
+        }
+        i = i + 1
+    }
+    return plan
+}
+
+/# Whether the type at `at` has a line in `.type`: not an external one, a method's type, a pointer written in place. #/
+fn _listed(table : TypeTable, method_types : map<uint32, bool>, at : int32) -> bool {
+    var t : TypeDef = table.types[at]
+    return not (t.kind == cast<uint8>(TypeKind.EXTERNAL) or t.type_id in method_types or t.name.starts_with("inline<"))
+}
+
+/# Whether the type at `at` may be declared `forward`: a struct, a class, an actor class or an interface of either kind. #/
+fn _forwardable(table : TypeTable, at : int32) -> bool {
+    return table.types[at].kind == cast<uint8>(TypeKind.STRUCT) or table.types[at].is_class_like()
+}
+
+/# The types the definition of `t` names, in its order (a pointer written in place by what it points to). #/
+fn _deps(table : TypeTable, t : TypeDef) -> array<uint32> {
+    var out : array<uint32> = []
+    var k : uint8 = t.kind
+    if k == cast<uint8>(TypeKind.TYPEDEF) {
+        out.append(t.base_type_id)
+    } else if k == cast<uint8>(TypeKind.ARRAY) or k == cast<uint8>(TypeKind.POINTER) or k == cast<uint8>(TypeKind.FUTURE) or k == cast<uint8>(TypeKind.STREAM) {
+        out.append(t.element_type_id)
+    } else if k == cast<uint8>(TypeKind.TUPLE) {
+        out.extend(t.elements)
+    } else if k == cast<uint8>(TypeKind.FUNCTION) {
+        out.extend(t.params)
+        out.append(t.return_type)
+    } else if k == cast<uint8>(TypeKind.VARIANT) {
+        out.extend(t.variant_types)
+    } else if k == cast<uint8>(TypeKind.STRUCT) or t.is_class_like() {
+        out.extend(t.parents)
+        for var f in t.fields {
+            out.append(f.type_id)
+        }
+        for var m in t.methods {
+            out.extend(m.params)
+            out.append(m.return_type)
+        }
+    }
+    var expanded : array<uint32> = []
+    for var id in out {
+        var d : int32 = table.find(id)
+        if d >= 0 and table.types[d].name.starts_with("inline<") {
+            expanded.append(table.types[d].element_type_id)
+        } else {
+            expanded.append(id)
+        }
+    }
+    return expanded
+}
+
+/# Place the type at `at` after the types its definition names (a depth-first walk); one met again while it is placed closes a cycle and waits (declared `forward`). #/
+fn _place(table : TypeTable, method_types : map<uint32, bool>, at : int32, var state : map<int32, int32>, var order : array<int32>) {
+    if at in state {
+        return
+    }
+    state[at] = 1
+    for var dep in kqtc.format.types._deps(table, table.types[at]) {
+        var d : int32 = table.find(dep)
+        if d >= 0 and kqtc.format.types._listed(table, method_types, d) and not state.contains(d) {
+            kqtc.format.types._place(table, method_types, d, state, order)
+        }
+    }
+    state[at] = 2
+    order.append(at)
+}

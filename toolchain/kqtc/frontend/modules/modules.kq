@@ -1,0 +1,1191 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Import of the metadata of a library into the analysis of a unit: the
+metadata section read record by record
+and the `import_declaration` of each record
+kind do it.
+
+Each record becomes a declaration node of the unit's tree (the kinds the parser
+produces), with its types and values resolved into the unit's tables, and is
+declared in the symbol tables as its validators declare it
+(`kqtc.frontend.sema`). A module record opens the module -- reused when it is
+known already -- and every record after it, up to the end of the block, is its
+content; the records of a block are read one level deeper for every module
+record, and a terminator or a generic snippet ends the current level, exactly
+as a recursion over the module records would.
+
+Types are resolved as a type registry does: a declaration of
+the same section by its id, one of another module by its module and name
+(looked up from the root), and the references to declarations the stream has
+not reached yet patched once the section is read.
+
+The generic snippets of a section are kept (`Importer.snippets`): their
+declarations come from the declaration pass of their source.
+
+@since 1.0
+#/
+module kqtc.frontend.modules
+
+import math
+import kqtc.names
+import kqtc.diag.diagnostic
+import kqtc.format.metadata
+import kqtc.frontend.ast
+import kqtc.frontend.lexer
+import kqtc.frontend.parser
+import kqtc.frontend.token
+import kqtc.frontend.sema
+import kqtc.frontend.symbols
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+
+/# The import of one metadata section into a unit's analysis. #/
+export class Importer {
+    var md : kqtc.format.metadata.Metadata
+    /# The module the records being read belong to (`tmp_name` outside any module). #/
+    var module_name : string
+    /# Whether the modules are flagged dynamic (a `.kqd` library). #/
+    var nxd_mode : bool
+    /# Local declaration id -> declaration node. #/
+    var registry : map<int32, int32>
+    /# Types referring to a declaration not read yet: the type, the id. #/
+    var pending_types : array<int32>
+    var pending_ids : array<int32>
+    /# Types referring to a declaration of another module not found yet: the type, the module, the name. #/
+    var pending_ext_types : array<int32>
+    var pending_ext_modules : array<string>
+    var pending_ext_names : array<string>
+    /# The libraries the section depends on. #/
+    var nxl_libs : array<string>
+    var nxd_libs : array<string>
+    /# The package identity, empty when none. #/
+    var package : array<string>
+    /# The library read (its file name), empty for an object of the unit's package; and the modules open, outermost first (L8). #/
+    var library : string
+    var module_path : array<string>
+    /# The generic snippet records, with the module and table they belong to. #/
+    var snippets : array<int32>
+    /# Whether their trees come from the images the process shares (`snippet_image`). #/
+    var share_snippets : bool
+    /# The cases of a typedef read before it (`Shape.Circle`), by its table and its name: declared in its table with it. #/
+    var pending_cases : map<string, array<int32>>
+    var snippet_modules : array<string>
+    var snippet_tables : array<int32>
+    /# The counter this library numbers its functions with, -1 until it brings one. #/
+    var id_counter : int32
+    /# The position in `md.roots`, the current block, and the terminators left. #/
+    var cursor : int32
+    var block : int32
+    var terminators : int32
+    var terminated : bool
+    /# The table and the holder of the level being read: where its generic declarations are declared. #/
+    var level_table : int32
+    var level_holder : int32
+    /# The block each generic record was parsed into, and its declarations already declared. #/
+    var generic_blocks : map<int32, int32>
+    var generics_declared : map<int32, bool>
+
+    fn init(md : kqtc.format.metadata.Metadata, nxd_mode : bool) var {
+        self.md = md
+        self.share_snippets = false
+        self.module_name = "tmp_name"
+        self.nxd_mode = nxd_mode
+        self.registry = {}
+        self.pending_types = []
+        self.pending_ids = []
+        self.pending_ext_types = []
+        self.pending_ext_modules = []
+        self.pending_ext_names = []
+        self.nxl_libs = []
+        self.nxd_libs = []
+        self.package = []
+        self.library = ""
+        self.module_path = []
+        self.snippets = []
+        self.pending_cases = {}
+        self.snippet_modules = []
+        self.snippet_tables = []
+        self.id_counter = -1
+        self.cursor = 0
+        self.block = 0
+        self.terminators = 0
+        self.terminated = false
+        self.level_table = -1
+        self.level_holder = -1
+        self.generic_blocks = {}
+        self.generics_declared = {}
+    }
+
+    // ----- the stream -----
+
+    /#
+    Import every block of the section into `s` (`rebuild`): the levels are read
+    again until every block's terminator is consumed, then the forward
+    references are patched.
+    #/
+    fn run(var s : kqtc.frontend.sema.Sema) var {
+        self.terminators = self.md.block_count()
+        if self.terminators == 0 {
+            self.terminators = 1
+        }
+        while self.terminators > 0 and self.block < self.md.block_count() {
+            self.content(s, s.root_table, s.import_root)
+        }
+        self.finalize(s)
+    }
+
+    /#
+    One level of records (`import_content`), declared in the table `t` and
+    attached to `holder` (the import root, or a module's block).
+    #/
+    fn content(var s : kqtc.frontend.sema.Sema, t : int32, holder : int32) var {
+        var current : int32 = holder
+        while true {
+            if self.terminators == 0 {
+                break
+            }
+            if self.terminated {
+                // After a terminator, the records of the next block are attached
+                // to the import root -- still declared in this level's table.
+                current = s.import_root
+                self.terminated = false
+            }
+            if self.cursor >= self.md.block_ends[self.block] {
+                self.terminators = self.terminators - 1
+                self.terminated = true
+                self.block = self.block + 1
+                break
+            }
+            var r : int32 = self.md.roots[self.cursor]
+            self.cursor = self.cursor + 1
+            var tag : uint16 = self.md.rec_tags[r]
+            if tag == kqtc.format.metadata.TAG_GENERIC {
+                self.snippets.append(r)
+                var k : int32 = 0
+                while k < self.md.rec_item_counts[r] {
+                    s.generic_sources.append(self.md.snippet_sources[self.md.item(r, k)])
+                    k = k + 1
+                }
+                self.generic_declarations(s, t, current, r, false)
+                self.snippet_modules.append(self.module_name)
+                self.snippet_tables.append(t)
+                return
+            }
+            self.level_table = t
+            self.level_holder = current
+            var n : int32 = self.record(s, t, r)
+            self.level_table = t
+            self.level_holder = current
+            if n < 0 {
+                continue
+            }
+            s.external[n] = self.module_name
+            if tag == kqtc.format.metadata.TAG_MODULE {
+                // A module reused by a later block stays where it was first attached.
+                if s.tree.parents[n] < 0 {
+                    s.tree.append(current, kqtc.frontend.ast.Role.MODULES, n)
+                }
+            } else {
+                s.tree.append(current, kqtc.frontend.ast.Role.DECLARATIONS, n)
+            }
+        }
+    }
+
+    /# The block the sources of the generic record `r` are parsed into, under `holder`: parsed once. #/
+    fn generic_block(var s : kqtc.frontend.sema.Sema, holder : int32, r : int32) var -> int32 {
+        if r in self.generic_blocks {
+            return self.generic_blocks[r]
+        }
+        var block : int32 = s.tree.add(kqtc.frontend.ast.NodeKind.BLOCK, 0, 0)
+        s.source_holder[block] = holder
+        // The sources of a record are read as one text, each after
+        // a line that names it and before a line that ends it.
+        var before : int32 = 1
+        var k : int32 = 0
+        while k < self.md.rec_item_counts[r] {
+            var at : int32 = self.md.item(r, k)
+            var line : int32 = cast<int32>(self.md.snippet_lines[at])
+            var parsed : int32 = s.tree.lasts[block]
+            kqtc.frontend.modules._parse_snippet(s, block, self.md.snippet_files[at], self.md.snippet_sources[at], line, self.share_snippets)
+            // What this source declares, each with what takes a line of its file
+            // to the line reported for it.
+            var added : int32 = s.tree.firsts[block]
+            if parsed >= 0 {
+                added = s.tree.nexts[parsed]
+            }
+            var declared_name : string = kqtc.format.metadata.snippet_name(self.md.snippet_sources[at])
+            while added >= 0 {
+                if self.library.len() > 0 and declared_name.len() > 0 {
+                    s.import_lib[added] = self.library
+                    s.import_qname[added] = kqtc.frontend.modules._qualified(self.module_path, declared_name)
+                }
+                s.source_lines_before[added] = line - 1 - before
+                s.source_files[added] = self.md.snippet_files[at]
+                if self.package.len() > 0 {
+                    s.source_packages[added] = self.package[0]
+                }
+                added = s.tree.nexts[added]
+            }
+            before = before + 2
+            for var b in self.md.snippet_sources[at].encode_utf8() {
+                if b == 10 {
+                    before = before + 1
+                }
+            }
+            k = k + 1
+        }
+        self.generic_blocks[r] = block
+        return block
+    }
+
+    /#
+    The generic declarations of the record `r`: each
+    is carried as source, parsed here into the unit's tree under `holder`, then
+    declared and defined in `t` like a declaration of the unit -- numbered by
+    this library. A generic extension is kept for the calls that instantiate it.
+    With `early`, only what an instance of a generic class or struct needs --
+    the generic classes and structs, the private constants --, before the
+    record's turn: a declaration read before it names such an instance.
+    #/
+    fn generic_declarations(var s : kqtc.frontend.sema.Sema, t : int32, holder : int32, r : int32, early : bool) var {
+        if self.id_counter < 0 {
+            self.id_counter = s.new_id_counter()
+        }
+        var block : int32 = self.generic_block(s, holder, r)
+        var declared : array<int32> = []
+        var generic_structs : array<int32> = []
+        for var n in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+            if n in self.generics_declared {
+                continue
+            }
+            var of_kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+            var generic_class : bool = of_kind == kqtc.frontend.ast.NodeKind.CLASS_DECL and s.tree.children(n, kqtc.frontend.ast.Role.TYPE_PARAMS).len() > 0
+            var generic_struct : bool = of_kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL and s.tree.child(n, kqtc.frontend.ast.Role.TYPE_PARAMS) >= 0
+            var generic_typedef : bool = (of_kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or of_kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL) and kqtc.frontend.sema.generic_typedef(s, n)
+            if early and not generic_class and not generic_struct and not generic_typedef and of_kind != kqtc.frontend.ast.NodeKind.CONST_DECL {
+                continue
+            }
+            self.generics_declared[n] = true
+            s.external[n] = self.module_name
+            if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.EXTENSION_DECL {
+                // Its functions are numbered by this library, when they are instantiated.
+                s.library_extensions.append(n)
+                s.id_owner[n] = self.id_counter
+                var body : int32 = s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+                if body >= 0 {
+                    for var f in s.tree.children(body, kqtc.frontend.ast.Role.DECLARATIONS) {
+                        s.id_owner[f] = self.id_counter
+                        s.external[f] = self.module_name
+                    }
+                }
+                declared.append(n)
+                continue
+            }
+            if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.CLASS_DECL and s.tree.children(n, kqtc.frontend.ast.Role.TYPE_PARAMS).len() == 0 {
+                // The generic methods of a class the library declares join that class.
+                _ = kqtc.frontend.sema.merge_library_methods(s, t, n, self.id_counter, self.module_name)
+                continue
+            }
+            if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+                // A generic class: numbered by this library, while its instances are
+                // classes of the unit that names them, numbered by it.
+                s.id_owner[n] = self.id_counter
+                var class_block : int32 = s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+                if class_block >= 0 {
+                    for var member in s.tree.children(class_block, kqtc.frontend.ast.Role.MEMBERS) {
+                        var member_decl : int32 = s.tree.child(member, kqtc.frontend.ast.Role.DECLARATIONS)
+                        if member_decl >= 0 {
+                            s.id_owner[member_decl] = self.id_counter
+                        }
+                    }
+                }
+                declared.append(n)
+                continue
+            }
+            if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.STRUCT_DECL and s.tree.child(n, kqtc.frontend.ast.Role.TYPE_PARAMS) >= 0 {
+                // A generic struct of a library: declared here, defined through its
+                // instances, as one of the unit is (what a generic extension of the
+                // library names).
+                generic_structs.append(n)
+                continue
+            }
+            if generic_typedef {
+                // A generic typedef of a library: declared here with its cases, defined
+                // through the instances the unit names.
+                kqtc.frontend.sema.declare_symbol(s, t, n)
+                s.decl_scope[n] = t
+                continue
+            }
+            if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.CONST_DECL {
+                // A private constant a generic of the library names.
+                kqtc.frontend.sema.declare_symbol(s, t, n)
+                s.decl_scope[n] = t
+                continue
+            }
+            if s.tree.kinds[n] != kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+                continue
+            }
+            s.id_owner[n] = self.id_counter
+            declared.append(n)
+        }
+        // The declarations of the library's source name what the library imports: they reach
+        // its root library last, and a module the unit does not import is no error there.
+        kqtc.frontend.sema.enter_library_source(s)
+        for var n in generic_structs {
+            kqtc.frontend.sema.declare_symbol(s, t, n)
+            kqtc.frontend.sema.define_struct(s, n)
+        }
+        for var n in declared {
+            kqtc.frontend.sema.declare_symbol(s, t, n)
+        }
+        for var n in declared {
+            // A signature that does not resolve here -- the library is read
+            // alone, without those it imports -- leaves the function pending,
+            // without a word: the unit that uses it resolves it.
+            var mark : int32 = s.reported
+            s.muted = s.muted + 1
+            kqtc.frontend.sema.define_symbol(s, t, n)
+            s.muted = s.muted - 1
+            if s.reported > mark {
+                s.reported = mark
+                s.pending[n] = true
+                for var p in s.tree.children(n, kqtc.frontend.ast.Role.TYPE_PARAMS) {
+                    if s.symbols.own_entry(t, s.name_of(p)) >= 0 {
+                        s.symbols.remove(t, s.name_of(p))
+                    }
+                }
+            } else if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and s.tree.child(n, kqtc.frontend.ast.Role.TYPE_PARAMS) < 0 {
+                // Not generic: compiled by the unit, its body is analysed with the unit's.
+                s.library_functions.append(n)
+                s.library_function_tables.append(t)
+            }
+        }
+        kqtc.frontend.sema.exit_library_source(s)
+    }
+
+    /# The declaration node of the record `r`, declared in `t`; -1 for a record that declares nothing. #/
+    fn record(var s : kqtc.frontend.sema.Sema, t : int32, r : int32) var -> int32 {
+        var tag : uint16 = self.md.rec_tags[r]
+        if tag == kqtc.format.metadata.TAG_IMPORT {
+            var path : string = self.md.rec_names[r]
+            if path.ends_with(kqtc.names.library_ext()) {
+                self.nxl_libs.append(path)
+            } else {
+                self.nxd_libs.append(path)
+            }
+            return -1
+        }
+        if tag == kqtc.format.metadata.TAG_MODULE {
+            return self.open_module(s, t, r)
+        }
+        if tag == kqtc.format.metadata.TAG_NXC_DEF {
+            var c : int32 = s.node_named(t, self.md.rec_keys[r], false)
+            if c >= 0 {
+                s.kqc_defs[self.md.rec_names[r]] = c
+            }
+            return -1
+        }
+        if tag == kqtc.format.metadata.TAG_DOCS or tag == kqtc.format.metadata.TAG_DEPENDENCY or tag == kqtc.format.metadata.TAG_API or tag == kqtc.format.metadata.TAG_API_INDEX {
+            return -1
+        }
+        if tag == kqtc.format.metadata.TAG_PACKAGE {
+            self.package = [self.md.rec_names[r], self.md.rec_texts[r], self.md.rec_keys[r]]
+            return -1
+        }
+        var n : int32 = self.unpack(s, r)
+        if n < 0 {
+            return -1
+        }
+        if self.library.len() > 0 and tag != kqtc.format.metadata.TAG_MODULE and self.md.rec_names[r].len() > 0 and not kqtc.format.metadata.inline_name(self.md.rec_names[r]) {
+            s.import_lib[n] = self.library
+            s.import_qname[n] = kqtc.frontend.modules._qualified(self.module_path, self.md.rec_names[r])
+            if tag == kqtc.format.metadata.TAG_FUNCTION or tag == kqtc.format.metadata.TAG_OPERATOR {
+                // an overload, recorded by its own entry
+                s.import_record[n] = r
+                s.import_record_lib[n] = self.library
+            } else if tag == kqtc.format.metadata.TAG_ENUM {
+                var k : int32 = 0
+                for var value in s.tree.children(n, kqtc.frontend.ast.Role.VALUES) {
+                    s.import_record[value] = r
+                    s.import_record_lib[value] = self.library
+                    s.import_item[value] = k
+                    k = k + 1
+                }
+            }
+        }
+        kqtc.frontend.sema.declare_symbol(s, t, n)
+        kqtc.frontend.sema.define_symbol(s, t, n)
+        if tag == kqtc.format.metadata.TAG_STRUCT and self.md.rec_names[r].find(".") > 0 {
+            // a case of a typedef (`Shape.Circle`): named by its own name, declared in the typedef's table with it
+            var full : string = self.md.rec_names[r]
+            var dot : int32 = full.find(".")
+            s.tree.texts[n] = full.substring(dot + 1, full.len())
+            var key : string = "{t}:" + full.substring(0, dot)
+            if not self.pending_cases.contains(key) {
+                self.pending_cases[key] = []
+            }
+            self.pending_cases[key].append(n)
+        } else if tag == kqtc.format.metadata.TAG_TYPEDEF and "{t}:" + self.md.rec_names[r] in self.pending_cases {
+            kqtc.frontend.sema.declare_imported_cases(s, t, n, self.pending_cases["{t}:" + self.md.rec_names[r]])
+        }
+        return n
+    }
+
+    /#
+    The module of a module record: the one already declared
+    in `t` under that name, or the one `t` belongs to, else a new one, not
+    visible until imported. Its content is read one level deeper, in its table.
+    #/
+    fn open_module(var s : kqtc.frontend.sema.Sema, t : int32, r : int32) var -> int32 {
+        var name : string = self.md.rec_names[r]
+        var m : int32 = s.node_named(t, name, false)
+        if m >= 0 and s.tree.kinds[m] != kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            m = -1
+        }
+        if m < 0 {
+            var up : int32 = s.node_named(t, name, true)
+            if up >= 0 and s.tree.kinds[up] == kqtc.frontend.ast.NodeKind.MODULE_DECL and self.encloses(s, up, t) {
+                m = up
+            }
+        }
+        if m < 0 {
+            m = s.tree.add_text(kqtc.frontend.ast.NodeKind.MODULE_DECL, -1, -1, name)
+            s.tree.append(m, kqtc.frontend.ast.Role.BLOCK, s.tree.add(kqtc.frontend.ast.NodeKind.BLOCK, -1, -1))
+            s.tree.set_flag(m, kqtc.frontend.ast.Attr.DYNAMIC, self.nxd_mode)
+            var mt : int32 = s.symbols.add_table(m, t)
+            _ = s.symbols.put(t, name, kqtc.frontend.symbols.SYM_NODE, m)
+            s.owned_table[m] = mt
+        }
+        var outer : string = self.module_name
+        self.module_name = name
+        self.module_path.append(name)
+        self.content(s, s.owned_table[m], s.tree.child(m, kqtc.frontend.ast.Role.BLOCK))
+        _ = self.module_path.pop()
+        self.module_name = outer
+        return m
+    }
+
+    /# Whether the module `m` owns the table `t` or one of the tables above it. #/
+    fn encloses(s : kqtc.frontend.sema.Sema, m : int32, t : int32) -> bool {
+        var cur : int32 = t
+        while cur >= 0 {
+            if s.symbols.t_scope[cur] == m {
+                return true
+            }
+            cur = s.symbols.t_parent[cur]
+        }
+        return false
+    }
+
+    // ----- declarations -----
+
+    /# The declaration node of a record (`unpack`), not declared yet; -1 for an unknown tag. #/
+    fn unpack(var s : kqtc.frontend.sema.Sema, r : int32) var -> int32 {
+        var tag : uint16 = self.md.rec_tags[r]
+        var n : int32 = -1
+        match (tag) {
+            kqtc.format.metadata.TAG_CONST: {
+                n = s.tree.add_text(kqtc.frontend.ast.NodeKind.CONST_DECL, -1, -1, self.md.rec_names[r])
+                var ct : int32 = self.resolve(s, self.md.rec_types[r])
+                s.decl_type[n] = ct
+                s.decl_value[n] = self.value(s, self.md.rec_values[r], ct)
+            }
+            kqtc.format.metadata.TAG_VAR: {
+                n = s.tree.add_text(kqtc.frontend.ast.NodeKind.VAR_DECL, -1, -1, self.md.rec_names[r])
+                s.decl_type[n] = self.resolve(s, self.md.rec_types[r])
+                s.tree.set_flag(n, kqtc.frontend.ast.Attr.MUTABLE, self.md.flag(r, kqtc.format.metadata.FLAG_MUTABLE))
+            }
+            kqtc.format.metadata.TAG_ALIAS: {
+                n = s.tree.add_text(kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL, -1, -1, self.md.rec_names[r])
+                s.decl_type[n] = self.resolve(s, self.md.rec_types[r])
+            }
+            kqtc.format.metadata.TAG_TYPEDEF: {
+                n = s.tree.add_text(kqtc.frontend.ast.NodeKind.TYPEDEF_DECL, -1, -1, self.md.rec_names[r])
+                self.key(s, n, r)
+                s.decl_type[n] = self.resolve(s, self.md.rec_types[r])
+                self.registry[cast<int32>(self.md.rec_ids[r])] = n
+            }
+            kqtc.format.metadata.TAG_STRUCT: {
+                n = s.tree.add_text(kqtc.frontend.ast.NodeKind.STRUCT_DECL, -1, -1, self.md.rec_names[r])
+                self.key(s, n, r)
+                var i : int32 = 0
+                while i < self.md.rec_item_counts[r] {
+                    var item : int32 = self.md.rec_item_firsts[r] + i
+                    var field : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.STRUCT_FIELD, -1, -1, self.md.item_names[item])
+                    s.decl_type[field] = self.resolve(s, self.md.item_types[item])
+                    s.tree.append(n, kqtc.frontend.ast.Role.FIELDS, field)
+                    i = i + 1
+                }
+                self.registry[cast<int32>(self.md.rec_ids[r])] = n
+            }
+            kqtc.format.metadata.TAG_ENUM: {
+                n = s.tree.add_text(kqtc.frontend.ast.NodeKind.ENUM_DECL, -1, -1, self.md.rec_names[r])
+                self.key(s, n, r)
+                var i : int32 = 0
+                while i < self.md.rec_item_counts[r] {
+                    var item : int32 = self.md.rec_item_firsts[r] + i
+                    var value : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.ENUM_VALUE, -1, -1, self.md.item_names[item])
+                    s.tree.set_int(value, kqtc.frontend.ast.Attr.VALUE_INT, cast<int64>(self.md.item_values[item]))
+                    s.tree.append(n, kqtc.frontend.ast.Role.VALUES, value)
+                    i = i + 1
+                }
+                self.registry[cast<int32>(self.md.rec_ids[r])] = n
+            }
+            kqtc.format.metadata.TAG_FUNCTION, kqtc.format.metadata.TAG_CONSTRUCTOR, kqtc.format.metadata.TAG_OPERATOR: n = self.function(s, r)
+            kqtc.format.metadata.TAG_CLASS: n = self.class_record(s, r)
+            kqtc.format.metadata.TAG_EXTENSION: {
+                n = s.tree.add_text(kqtc.frontend.ast.NodeKind.EXTENSION_DECL, -1, -1, self.md.rec_names[r])
+                s.tree.set_extra_text(n, kqtc.frontend.ast.Attr.NAME_TEXT, self.md.rec_texts[r])
+                s.decl_type[n] = self.resolve(s, self.md.rec_types[r])
+                s.tree.set_flag(n, kqtc.frontend.ast.Attr.ISFROM, self.md.flag(r, kqtc.format.metadata.FLAG_IS_FROM))
+                var block : int32 = s.tree.add(kqtc.frontend.ast.NodeKind.BLOCK, -1, -1)
+                s.tree.append(n, kqtc.frontend.ast.Role.BLOCK, block)
+                var i : int32 = 0
+                while i < self.md.rec_member_counts[r] {
+                    var f : int32 = self.function(s, self.md.members[self.md.rec_member_firsts[r] + i])
+                    s.external[f] = self.module_name
+                    s.tree.append(block, kqtc.frontend.ast.Role.DECLARATIONS, f)
+                    i = i + 1
+                }
+                if self.md.rec_item_counts[r] > 0 {
+                    // the interfaces it implements: what a constraint asks of the type it extends
+                    var held : array<int32> = []
+                    i = 0
+                    while i < self.md.rec_item_counts[r] {
+                        var it : int32 = self.resolve(s, self.md.item_types[self.md.item(r, i)])
+                        if it >= 0 {
+                            held.append(s.types.decls[it])
+                        }
+                        i = i + 1
+                    }
+                    s.ext_implements[n] = held
+                }
+            }
+            _: {
+            }
+        }
+        return n
+    }
+
+    /# The external key of a named declaration, when it has one. #/
+    fn key(var s : kqtc.frontend.sema.Sema, n : int32, r : int32) {
+        if self.md.rec_keys[r].len() > 0 {
+            s.tree.set_extra_text(n, kqtc.frontend.ast.Attr.EXTERNAL_KEY, self.md.rec_keys[r])
+        }
+    }
+
+    /# A function, constructor or operator record. #/
+    fn function(var s : kqtc.frontend.sema.Sema, r : int32) var -> int32 {
+        var tag : uint16 = self.md.rec_tags[r]
+        var kind : enum kqtc.frontend.ast.NodeKind = kqtc.frontend.ast.NodeKind.FUNCTION_DECL
+        var name : string = self.md.rec_names[r]
+        if tag == kqtc.format.metadata.TAG_CONSTRUCTOR {
+            kind = kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR
+            name = "init"
+        } else if tag == kqtc.format.metadata.TAG_OPERATOR {
+            kind = kqtc.frontend.ast.NodeKind.OPERATOR_DECL
+        }
+        var n : int32 = s.tree.add_text(kind, -1, -1, name)
+        var ext_type : int32 = -1
+        if self.md.flag(r, kqtc.format.metadata.FLAG_EXTENSION) {
+            ext_type = self.resolve(s, self.md.rec_extension_types[r])
+        }
+        s.fn_ids[n] = cast<int32>(self.md.rec_ids[r])
+        if tag == kqtc.format.metadata.TAG_OPERATOR {
+            s.tree.set_int(n, kqtc.frontend.ast.Attr.SYMBOL, cast<int64>(self.md.rec_symbols[r]))
+        }
+        s.fn_return[n] = self.resolve(s, self.md.rec_types[r])
+        if ext_type >= 0 {
+            s.fn_ext_type[n] = ext_type
+        }
+        if self.md.rec_natives[r] != 0 {
+            s.tree.set_int(n, kqtc.frontend.ast.Attr.NATIVE, cast<int64>(self.md.rec_natives[r]))
+        }
+        self.key(s, n, r)
+        var i : int32 = 0
+        while i < self.md.rec_item_counts[r] {
+            var item : int32 = self.md.rec_item_firsts[r] + i
+            var a : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.ARGUMENT, -1, -1, self.md.item_names[item])
+            var at : int32 = self.resolve(s, self.md.item_types[item])
+            s.decl_type[a] = at
+            var v : int32 = self.value(s, self.md.item_values[item], at)
+            if v >= 0 {
+                s.decl_value[a] = v
+            }
+            if (self.md.item_flags[item] & kqtc.format.metadata.ITEM_VAR) != 0 {
+                s.tree.set_flag(a, kqtc.frontend.ast.Attr.MUTABLE, true)
+            }
+            s.tree.append(n, kqtc.frontend.ast.Role.ARGUMENTS, a)
+            i = i + 1
+        }
+        s.tree.set_flag(n, kqtc.frontend.ast.Attr.MUT_SELF, self.md.flag(r, kqtc.format.metadata.FLAG_MUT_SELF))
+        if self.md.flag(r, kqtc.format.metadata.FLAG_DETERMINISTIC) {
+            s.deterministic[n] = true
+        }
+        return n
+    }
+
+    /#
+    A class record: its parents, then -- the class
+    registered first -- its members, each in a member node holding its
+    modifiers.
+    #/
+    fn class_record(var s : kqtc.frontend.sema.Sema, r : int32) var -> int32 {
+        var n : int32 = s.tree.add_text(kqtc.frontend.ast.NodeKind.CLASS_DECL, -1, -1, self.md.rec_names[r])
+        self.key(s, n, r)
+        s.tree.set_flag(n, kqtc.frontend.ast.Attr.ACTOR, self.md.flag(r, kqtc.format.metadata.FLAG_ACTOR))
+        s.tree.set_flag(n, kqtc.frontend.ast.Attr.INTERFACE, self.md.flag(r, kqtc.format.metadata.FLAG_INTERFACE))
+        s.tree.set_flag(n, kqtc.frontend.ast.Attr.ABSTRACT, self.md.flag(r, kqtc.format.metadata.FLAG_ABSTRACT))
+        s.tree.set_flag(n, kqtc.frontend.ast.Attr.EXCLUSIVE, self.md.flag(r, kqtc.format.metadata.FLAG_EXCLUSIVE))
+        // Known by its id before its parents are read: they may name it (`implements Ordered<Weight>`).
+        self.registry[cast<int32>(self.md.rec_ids[r])] = n
+        var parents : array<int32> = []
+        var i : int32 = 0
+        while i < self.md.rec_item_counts[r] {
+            var mt : int32 = self.md.item_types[self.md.rec_item_firsts[r] + i]
+            var pt : int32 = self.resolve(s, mt)
+            if pt >= 0 {
+                parents.append(s.types.decls[pt])
+            } else {
+                parents.append(-1)
+                // Named for the message that says it is missing: its module and its name.
+                if mt >= 0 and mt < self.md.type_names.len() and self.md.type_names[mt].len() > 0 {
+                    s.missing_parent[n] = [self.md.type_modules[mt], self.md.type_names[mt], self.module_name]
+                }
+            }
+            i = i + 1
+        }
+        s.class_extends[n] = parents
+        var block : int32 = s.tree.add(kqtc.frontend.ast.NodeKind.CLASS_BLOCK, -1, -1)
+        s.tree.append(n, kqtc.frontend.ast.Role.BLOCK, block)
+        i = 0
+        while i < self.md.rec_member_counts[r] {
+            var mr : int32 = self.md.members[self.md.rec_member_firsts[r] + i]
+            var member : int32 = s.tree.add(kqtc.frontend.ast.NodeKind.CLASS_MEMBER, -1, -1)
+            var access : uint8 = self.md.rec_access[mr]
+            s.tree.set_flag(member, kqtc.frontend.ast.Attr.PRIVATE, (access & kqtc.format.metadata.MEMBER_PRIVATE) != 0)
+            s.tree.set_flag(member, kqtc.frontend.ast.Attr.PROTECTED, (access & kqtc.format.metadata.MEMBER_PROTECTED) != 0)
+            s.tree.set_flag(member, kqtc.frontend.ast.Attr.STATIC, (access & kqtc.format.metadata.MEMBER_STATIC) != 0)
+            s.tree.set_flag(member, kqtc.frontend.ast.Attr.VIRTUAL, (access & kqtc.format.metadata.MEMBER_VIRTUAL) != 0)
+            s.tree.set_flag(member, kqtc.frontend.ast.Attr.OVERRIDE, (access & kqtc.format.metadata.MEMBER_OVERRIDE) != 0)
+            s.tree.set_flag(member, kqtc.frontend.ast.Attr.TRANSIENT, (access & kqtc.format.metadata.MEMBER_TRANSIENT) != 0)
+            s.tree.set_flag(member, kqtc.frontend.ast.Attr.ABSTRACT, (access & kqtc.format.metadata.MEMBER_ABSTRACT) != 0)
+            var decl : int32 = self.unpack(s, mr)
+            if decl >= 0 and (access & kqtc.format.metadata.MEMBER_SIGNAL) != 0 and s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+                // A signal: a signature, no function -- neither an id nor a result.
+                s.tree.kinds[decl] = kqtc.frontend.ast.NodeKind.SIGNAL_DECL
+                _ = s.fn_ids.remove(decl)
+                _ = s.fn_return.remove(decl)
+            }
+            if decl >= 0 and s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and s.fn_ext_type.contains(decl) {
+                // An explicit method: its type the interface it implements, named `<interface>.<method>`.
+                var itf : int32 = s.types.decls[s.fn_ext_type[decl]]
+                _ = s.fn_ext_type.remove(decl)
+                s.explicit_for[decl] = itf
+                s.tree.append(decl, kqtc.frontend.ast.Role.PARENT, s.tree.add(kqtc.frontend.ast.NodeKind.TYPE_USER, -1, -1))
+                if itf >= 0 {
+                    var named : int32 = itf
+                    if s.instance_of.contains(itf) {
+                        named = s.instance_of[itf]
+                    }
+                    s.tree.texts[decl] = s.name_of(named) + "." + s.tree.texts[decl]
+                }
+            }
+            if decl >= 0 and self.library.len() > 0 {
+                s.import_record[decl] = mr
+                s.import_record_lib[decl] = self.library
+            }
+            if decl >= 0 {
+                s.external[decl] = self.module_name
+                s.tree.append(member, kqtc.frontend.ast.Role.DECLARATIONS, decl)
+                s.tree.append(block, kqtc.frontend.ast.Role.MEMBERS, member)
+            }
+            i = i + 1
+        }
+        return n
+    }
+
+    // ----- types -----
+
+    /# The type of the metadata type `mt` at the top of a declaration; -1 for none. #/
+    fn resolve(var s : kqtc.frontend.sema.Sema, mt : int32) var -> int32 {
+        return self.convert(s, mt, false)
+    }
+
+    /#
+    The type of the metadata type `mt`. Nested in another type, a reference to
+    a declaration not read yet is patched by `finalize` (`_resolve_into`); at the
+    top of a declaration, it is no type (`resolve`).
+    #/
+    fn convert(var s : kqtc.frontend.sema.Sema, mt : int32, nested : bool) var -> int32 {
+        if mt < 0 {
+            return -1
+        }
+        var code : uint16 = self.md.type_codes[mt]
+        if code == 0 {
+            return -1
+        }
+        if code == kqtc.format.metadata.EXTERNAL_TYPE_REF {
+            return self.wrap(s, self.external_ref(s, self.md.type_modules[mt], self.md.type_names[mt]))
+        }
+        if code == kqtc.format.metadata.INSTANCE_TYPE_REF {
+            return self.wrap(s, self.instance_ref(s, mt))
+        }
+        if code >= kqtc.format.metadata.FIRST_LOCAL_ID {
+            var id : int32 = cast<int32>(code)
+            if id in self.registry {
+                return self.wrap(s, self.registry[id])
+            }
+            if not nested {
+                return -1
+            }
+            var pending : int32 = s.types.add(0, -1)
+            self.pending_types.append(pending)
+            self.pending_ids.append(id)
+            return pending
+        }
+        var t : int32 = s.types.add(code, -1)
+        if code == kqtc.frontend.syntax.SYN_STRING or code == kqtc.frontend.syntax.SYN_ARRAY {
+            if self.md.type_sizes[mt] != 0 {
+                s.types.sizes[t] = cast<int64>(self.md.type_sizes[mt])
+            }
+        }
+        var count : int32 = self.md.type_counts[mt]
+        if count == 0 {
+            return t
+        }
+        var first : int32 = self.md.type_firsts[mt]
+        var kids : array<int32> = []
+        match (code) {
+            kqtc.frontend.syntax.SYN_TYPEDEF, kqtc.frontend.syntax.SYN_CLASS_INSTANCE, kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND: {
+                // The declaration named, by id or by module and name (`_set_class_decl`).
+                self.set_decl(s, t, self.md.type_kids[first])
+                if code == kqtc.frontend.syntax.SYN_TYPEDEF {
+                    var named : int32 = self.convert(s, self.md.type_kids[first + 1], true)
+                    var made : int32 = s.types.decls[t]
+                    if named < 0 and made >= 0 and s.instance_of.contains(made) {
+                        // an instance of a generic typedef, made here: the type it names is its own
+                        named = s.type_in(s.decl_type, made)
+                    }
+                    kids.append(named)
+                }
+            }
+            kqtc.frontend.syntax.SYN_TYPEDEF_OPERAND: kids.append(self.convert(s, self.md.type_kids[first], false))
+            _: {
+                var i : int32 = 0
+                while i < count {
+                    kids.append(self.convert(s, self.md.type_kids[first + i], true))
+                    i = i + 1
+                }
+            }
+        }
+        if kids.len() > 0 {
+            s.types.set_children(t, kids)
+        }
+        return t
+    }
+
+    /# Name in `t` the declaration the type reference `ref` designates, now or once read. #/
+    fn set_decl(var s : kqtc.frontend.sema.Sema, t : int32, ref : int32) var {
+        var code : uint16 = self.md.type_codes[ref]
+        if code == kqtc.format.metadata.EXTERNAL_TYPE_REF {
+            var decl : int32 = self.external_ref(s, self.md.type_modules[ref], self.md.type_names[ref])
+            s.types.decls[t] = decl
+            if decl < 0 {
+                self.pending_ext_types.append(t)
+                self.pending_ext_modules.append(self.md.type_modules[ref])
+                self.pending_ext_names.append(self.md.type_names[ref])
+            }
+            return
+        }
+        if code == kqtc.format.metadata.INSTANCE_TYPE_REF {
+            s.types.decls[t] = self.instance_ref(s, ref)
+            return
+        }
+        var id : int32 = cast<int32>(code)
+        if id < cast<int32>(kqtc.format.metadata.FIRST_LOCAL_ID) {
+            return
+        }
+        if id in self.registry {
+            s.types.decls[t] = self.registry[id]
+            return
+        }
+        // Patched by `finalize`: recorded with a negative id, the type keeps its code.
+        self.pending_types.append(t)
+        self.pending_ids.append(-id)
+    }
+
+    /# The generic class or struct `name` of the module `owner`, -1 when it is not declared (yet). #/
+    fn generic_ref(s : kqtc.frontend.sema.Sema, owner : string, name : string) -> int32 {
+        var g : int32 = self.external_ref(s, owner, name)
+        if g < 0 {
+            return -1
+        }
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[g]
+        if (kind != kqtc.frontend.ast.NodeKind.CLASS_DECL and kind != kqtc.frontend.ast.NodeKind.STRUCT_DECL and kind != kqtc.frontend.ast.NodeKind.TYPEDEF_DECL and kind != kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL) or s.tree.children(g, kqtc.frontend.ast.Role.TYPE_PARAMS).len() == 0 {
+            return -1
+        }
+        return g
+    }
+
+    /#
+    The instance of a generic class or struct the metadata type `mt` names: made
+    here from the generic declaration, as the unit makes one it names itself --
+    declared now, its members defined and its bodies analysed with the unit's.
+    A generic declaration of the block being read comes after its records: its
+    generic classes and structs are declared now. -1 when it cannot be made.
+    #/
+    fn instance_ref(var s : kqtc.frontend.sema.Sema, mt : int32) var -> int32 {
+        var g : int32 = self.generic_ref(s, self.md.type_modules[mt], self.md.type_names[mt])
+        if g < 0 and self.level_table >= 0 and self.block < self.md.block_count() {
+            var at : int32 = self.cursor
+            while at < self.md.block_ends[self.block] {
+                var r : int32 = self.md.roots[at]
+                if self.md.rec_tags[r] == kqtc.format.metadata.TAG_GENERIC {
+                    self.generic_declarations(s, self.level_table, self.level_holder, r, true)
+                    break
+                }
+                at = at + 1
+            }
+            g = self.generic_ref(s, self.md.type_modules[mt], self.md.type_names[mt])
+        }
+        if g < 0 {
+            return -1
+        }
+        var bound : array<int32> = []
+        var first : int32 = self.md.type_firsts[mt]
+        var i : int32 = 0
+        while i < self.md.type_counts[mt] {
+            var bt : int32 = self.convert(s, self.md.type_kids[first + i], false)
+            if bt < 0 {
+                return -1
+            }
+            bound.append(bt)
+            i = i + 1
+        }
+        var declaring : bool = s.declaring
+        var pending : bool = s.met_pending
+        s.declaring = true
+        var made : int32 = -1
+        if s.tree.kinds[g] == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            made = kqtc.frontend.sema.class_instance(s, g, bound, -1)
+        } else if s.tree.kinds[g] == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or s.tree.kinds[g] == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+            made = kqtc.frontend.sema.typedef_instance(s, g, bound, s.root_table, -1)
+        } else {
+            made = kqtc.frontend.sema.struct_instance(s, g, bound, s.root_table, -1)
+        }
+        s.declaring = declaring
+        s.met_pending = pending
+        return made
+    }
+
+    /#
+    A declaration used as a type (`_wrap_named_decl`): an enum or a struct is
+    its `enum` / `struct` type; any other declaration stands for itself.
+    #/
+    fn wrap(var s : kqtc.frontend.sema.Sema, decl : int32) var -> int32 {
+        if decl < 0 {
+            return -1
+        }
+        return s.types.add(kqtc.frontend.modules.wrapped_code(s, decl), decl)
+    }
+
+    /#
+    The declaration `name` of the module `owner` (`_resolve_external_ref`):
+    through the module path from the root, else by name from the root, else in
+    a module of that (last) name anywhere below the root. -1 when not found.
+    #/
+    fn external_ref(s : kqtc.frontend.sema.Sema, owner : string, name : string) -> int32 {
+        var root : int32 = s.root_table
+        if owner.len() > 0 {
+            var parts : array<string> = owner.split(".")
+            var m : int32 = s.node_named(root, parts[0], true)
+            var i : int32 = 1
+            while i < parts.len() and m >= 0 {
+                if s.tree.kinds[m] != kqtc.frontend.ast.NodeKind.MODULE_DECL or not s.owned_table.contains(m) {
+                    m = -1
+                } else {
+                    m = s.node_named(s.owned_table[m], parts[i], false)
+                }
+                i = i + 1
+            }
+            if m >= 0 and s.tree.kinds[m] == kqtc.frontend.ast.NodeKind.MODULE_DECL and s.owned_table.contains(m) {
+                var found : int32 = s.node_named(s.owned_table[m], name, false)
+                if found < 0 and name.contains(".") {
+                    // a type a class declares, `Shape.Point`: in that class
+                    found = m
+                    for var step in name.split(".") {
+                        found = found >= 0 and s.owned_table.contains(found) ? s.node_named(s.owned_table[found], step, false) : -1
+                    }
+                }
+                if found >= 0 {
+                    return found
+                }
+            }
+        }
+        var direct : int32 = s.node_named(root, name, true)
+        if direct >= 0 {
+            return direct
+        }
+        var inner : string = owner
+        var dot : int32 = kqtc.frontend.modules._last_dot(owner)
+        if dot >= 0 {
+            inner = owner.substring(dot + 1, owner.len())
+        }
+        var seen : map<int32, bool> = {}
+        return kqtc.frontend.modules._find_in_modules(s, root, inner, name, seen)
+    }
+
+    /# Patch the references to declarations read after them (`finalize`). #/
+    fn finalize(var s : kqtc.frontend.sema.Sema) var {
+        var i : int32 = 0
+        while i < self.pending_types.len() {
+            var t : int32 = self.pending_types[i]
+            var id : int32 = self.pending_ids[i]
+            if id < 0 {
+                if -id in self.registry {
+                    s.types.decls[t] = self.registry[-id]
+                }
+            } else if id in self.registry {
+                var decl : int32 = self.registry[id]
+                s.types.codes[t] = kqtc.frontend.modules.wrapped_code(s, decl)
+                s.types.decls[t] = decl
+            }
+            i = i + 1
+        }
+        self.pending_types = []
+        self.pending_ids = []
+        i = 0
+        while i < self.pending_ext_types.len() {
+            var decl : int32 = self.external_ref(s, self.pending_ext_modules[i], self.pending_ext_names[i])
+            if decl >= 0 {
+                s.types.decls[self.pending_ext_types[i]] = decl
+            }
+            i = i + 1
+        }
+        self.pending_ext_types = []
+        self.pending_ext_modules = []
+        self.pending_ext_names = []
+    }
+
+    // ----- values -----
+
+    /#
+    The value of the metadata value `mv` declared with the type `declared`:
+    an `int32` of an enum-typed declaration is
+    that enum's member; a list's items get the element type. -1 for none.
+    #/
+    fn value(var s : kqtc.frontend.sema.Sema, mv : int32, declared : int32) var -> int32 {
+        if mv < 0 {
+            return -1
+        }
+        var code : uint16 = self.md.value_codes[mv]
+        if code == 0 {
+            return -1
+        }
+        var v : int32 = -1
+        if code == kqtc.format.metadata.CODE_INT32 {
+            var enum_type : int32 = kqtc.frontend.modules.true_type(s, declared)
+            if enum_type >= 0 and s.types.codes[enum_type] == kqtc.frontend.syntax.SYN_ENUM and s.types.decls[enum_type] >= 0 {
+                v = s.values.add(kqtc.frontend.syntax.SYN_ENUM_OPERAND, enum_type)
+                s.values.ints[v] = cast<int64>(cast<int32>(cast<uint32>(self.md.value_bits[mv])))
+                return v
+            }
+        }
+        v = s.values.add(code, -1)
+        var bits : uint64 = self.md.value_bits[mv]
+        match (code) {
+            kqtc.format.metadata.CODE_INT8: s.values.ints[v] = cast<int64>(cast<int8>(cast<uint8>(bits)))
+            kqtc.format.metadata.CODE_INT16: s.values.ints[v] = cast<int64>(cast<int16>(cast<uint16>(bits)))
+            kqtc.format.metadata.CODE_INT32: s.values.ints[v] = cast<int64>(cast<int32>(cast<uint32>(bits)))
+            kqtc.format.metadata.CODE_INT64, kqtc.format.metadata.CODE_UINT64: s.values.ints[v] = cast<int64>(bits)
+            kqtc.format.metadata.CODE_UINT8, kqtc.format.metadata.CODE_UINT16, kqtc.format.metadata.CODE_UINT32: s.values.ints[v] = cast<int64>(bits)
+            kqtc.format.metadata.CODE_CHAR, kqtc.format.metadata.CODE_BOOL: s.values.ints[v] = cast<int64>(bits)
+            kqtc.format.metadata.CODE_FLOAT32: s.values.floats[v] = cast<float64>(math.float32_from_bits(cast<uint32>(bits)))
+            kqtc.format.metadata.CODE_FLOAT64: s.values.floats[v] = math.float64_from_bits(bits)
+            kqtc.format.metadata.CODE_STRING: s.values.texts[v] = self.md.value_texts[mv]
+            kqtc.format.metadata.CODE_TUPLE_OPERAND, kqtc.format.metadata.CODE_LIST: {
+                var element : int32 = -1
+                if code == kqtc.format.metadata.CODE_LIST {
+                    var arr : int32 = kqtc.frontend.modules.true_type(s, declared)
+                    if arr >= 0 and s.types.codes[arr] == kqtc.frontend.syntax.SYN_ARRAY and s.types.counts[arr] > 0 {
+                        element = s.types.child(arr, 0)
+                    }
+                }
+                var items : array<int32> = []
+                var i : int32 = 0
+                while i < self.md.value_counts[mv] {
+                    var item : int32 = self.value(s, self.md.value_kids[self.md.value_firsts[mv] + i], element)
+                    if item >= 0 {
+                        items.append(item)
+                    }
+                    i = i + 1
+                }
+                s.values.set_children(v, items)
+            }
+            _: {
+            }
+        }
+        return v
+    }
+}
+
+/# The type code a declaration used as a type has (`_wrap_named_decl`). #/
+export fn wrapped_code(s : kqtc.frontend.sema.Sema, decl : int32) -> uint16 {
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[decl]
+    if kind == kqtc.frontend.ast.NodeKind.ENUM_DECL {
+        return kqtc.frontend.syntax.SYN_ENUM
+    }
+    if kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+        return kqtc.frontend.syntax.SYN_STRUCT
+    }
+    if kind == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        return kqtc.frontend.syntax.SYN_CLASS_DECL
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL {
+        return kqtc.frontend.syntax.SYN_TYPEDEF_DECL
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+        return kqtc.frontend.syntax.SYN_TYPEALIAS_DECL
+    }
+    if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+        return kqtc.frontend.syntax.SYN_MODULE_DECL
+    }
+    return kqtc.frontend.syntax.SYN_EMPTY
+}
+
+/#
+The type `t` stands for: the type a typedef, a
+typedef used as a type or an alias stands for, followed to the end.
+#/
+export fn true_type(s : kqtc.frontend.sema.Sema, t : int32) -> int32 {
+    var cur : int32 = t
+    while cur >= 0 {
+        var code : uint16 = s.types.codes[cur]
+        match (code) {
+            kqtc.frontend.syntax.SYN_TYPEDEF, kqtc.frontend.syntax.SYN_TYPEDEF_OPERAND: {
+                if s.types.counts[cur] == 0 {
+                    return -1
+                }
+                cur = s.types.child(cur, 0)
+            }
+            kqtc.frontend.syntax.SYN_TYPEDEF_DECL, kqtc.frontend.syntax.SYN_TYPEALIAS_DECL: cur = s.type_in(s.decl_type, s.types.decls[cur])
+            _: return cur
+        }
+    }
+    return -1
+}
+
+/# The declaration `name` of a module named `owner` below the table `t`, searched depth first; `seen` breaks cycles. #/
+fn _find_in_modules(s : kqtc.frontend.sema.Sema, t : int32, owner : string, name : string, var seen : map<int32, bool>) -> int32 {
+    if t in seen {
+        return -1
+    }
+    seen[t] = true
+    var e : int32 = s.symbols.t_head[t]
+    while e >= 0 {
+        if s.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_NODE {
+            var m : int32 = s.symbols.e_ref[e]
+            if s.tree.kinds[m] == kqtc.frontend.ast.NodeKind.MODULE_DECL and s.owned_table.contains(m) {
+                var sub : int32 = s.owned_table[m]
+                if owner.len() > 0 and s.tree.texts[m] == owner {
+                    var found : int32 = s.node_named(sub, name, false)
+                    if found >= 0 {
+                        return found
+                    }
+                }
+                var deeper : int32 = kqtc.frontend.modules._find_in_modules(s, sub, owner, name, seen)
+                if deeper >= 0 {
+                    return deeper
+                }
+            }
+        }
+        e = s.symbols.e_next[e]
+    }
+    return -1
+}
+
+/# The position of the last `.` of `text`, -1 when none. #/
+fn _last_dot(text : string) -> int32 {
+    var i : int32 = text.len() - 1
+    while i >= 0 {
+        if text.char_at(i) == '.' {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+/# `path.Name`, the qualified name of a declaration under the modules `path` (L8). #/
+fn _qualified(path : array<string>, name : string) -> string {
+    if path.len() == 0 {
+        return name
+    }
+    return path.join(".") + "." + name
+}
+
+/#
+Parse the snippet `source` of the file `file`, starting at `line`, into the block `block` of
+`s`'s tree. `shared`: the tree this process parsed it to once (`snippet_image`), grafted -- the
+same nodes as a parse in `s`'s tree, which a snippet whose parse reports anything still gets,
+to report it.
+#/
+fn _parse_snippet(var s : kqtc.frontend.sema.Sema, block : int32, file : string, source : string, line : int32, shared : bool) {
+    if shared {
+        var image : frozen kqtc.frontend.ast.Ast = kqtc.frontend.modules.snippet_image(file, source, line)
+        if image.count() > 0 {
+            s.tree.graft(image, block)
+            return
+        }
+    }
+    var lexer : kqtc.frontend.lexer.Lexer = kqtc.frontend.lexer.Lexer(file, source, s.bag, line - 1, 0)
+    var tokens : kqtc.frontend.token.Tokens = lexer.tokenize()
+    var parser : kqtc.frontend.parser.Parser = kqtc.frontend.parser.Parser(file, tokens, s.bag)
+    kqtc.frontend.parser.parse_declarations(parser, s.tree, block)
+}
+
+/# The generic snippets parsed in this process, by file, line and text: frozen, shared by every unit. #/
+class _SnippetImages {
+    var by_key : map<string, frozen kqtc.frontend.ast.Ast>
+
+    fn init() {
+        self.by_key = {}
+    }
+}
+
+var _snippet_images : frozen _SnippetImages = freeze _SnippetImages()
+
+/#
+The tree of the generic snippet `source` of `file` (from `line`), parsed once in this process
+under a node 0 that stands for the block it goes into (`Ast.graft`); an empty tree when its
+parse reports anything, or touches its node 0: such a snippet is parsed in the unit, as always.
+Whoever parses one publishes a new table with it; one another publishes at the same time may
+be lost, and is parsed again.
+#/
+export fn snippet_image(file : string, source : string, line : int32) -> frozen kqtc.frontend.ast.Ast {
+    var key : string = file + "|" + cast<string>(line) + "|" + source
+    var known : frozen _SnippetImages = _snippet_images
+    if known.by_key.contains(key) {
+        return known.by_key[key]
+    }
+    var bag : kqtc.diag.diagnostic.DiagnosticBag = kqtc.diag.diagnostic.DiagnosticBag(100)
+    var tree : kqtc.frontend.ast.Ast = kqtc.frontend.ast.Ast()
+    var root : int32 = tree.add(kqtc.frontend.ast.NodeKind.BLOCK, 0, 0)
+    var lexer : kqtc.frontend.lexer.Lexer = kqtc.frontend.lexer.Lexer(file, source, bag, line - 1, 0)
+    var tokens : kqtc.frontend.token.Tokens = lexer.tokenize()
+    var parser : kqtc.frontend.parser.Parser = kqtc.frontend.parser.Parser(file, tokens, bag)
+    kqtc.frontend.parser.parse_declarations(parser, tree, root)
+    var image : frozen kqtc.frontend.ast.Ast = freeze kqtc.frontend.ast.Ast()
+    if bag.items.len() == 0 and tree.flags[root] == 0 and tree.texts[root].len() == 0 and tree.parents[root] < 0 and not tree.has_attributes(root) {
+        image = freeze tree
+    }
+    var next : _SnippetImages = _SnippetImages()
+    for var k in known.by_key.keys() {
+        next.by_key[k] = known.by_key[k]
+    }
+    next.by_key[key] = image
+    _snippet_images = freeze next
+    return image
+}

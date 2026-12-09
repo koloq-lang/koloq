@@ -1,0 +1,617 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-mcp — the project's code, read as the editor reads it: koloq_symbols (2.18),
+// koloq_symbol_at (2.19), koloq_references (2.20)
+// ===========================================================================
+//
+// A file of the project is analysed as the language server analyses it
+// (`kqtc.lsp.analysis.analyse_document`): with the other files of its unit, its
+// imports from the libraries the project built (`package_lib_dirs`) and the standard
+// library. In a unit of several files the analysis' lines are the unit's: `place_of`
+// gives the file and its line. Positions are 1-based, columns in characters.
+
+program kqmcp
+
+import fs
+import kqtc.names
+import sort
+import io.file
+import encoding.json
+import ai
+import ai.schema
+import kqtc.diag.diagnostic
+import kqtc.doc.extract
+import kqtc.doc.inherit
+import kqtc.frontend.ast
+import kqtc.frontend.modules
+import kqtc.lsp.analysis
+import kqtc.lsp.features
+import kqtc.lsp.workspace
+
+/# How much of a line a reference's `text` keeps (2.20 rule 1). #/
+const REFERENCE_TEXT_MAX_CHARS : int32 = 200
+
+/# A file of the project and its analysis. #/
+class FileAnalysis {
+    var rel : string
+    var path : string
+    var analysis : kqtc.lsp.analysis.Analysis
+    var imports : kqtc.frontend.modules.ImportOptions
+
+    fn init(rel : string, path : string, analysis : kqtc.lsp.analysis.Analysis, imports : kqtc.frontend.modules.ImportOptions) var {
+        self.rel = rel
+        self.path = path
+        self.analysis = analysis
+        self.imports = imports
+    }
+}
+
+/# The source file `rel` of the project, checked: a .kq file under the root, that exists. #/
+fn project_file(ctx : Context, rel : string) -> string {
+    if rel == "" {
+        throw CallError("file is empty")
+    }
+    if rel.starts_with("/") or rel.contains("..") or not rel.ends_with(kqtc.names.source_ext()) {
+        throw CallError("file must be a .kq file relative to the project root, without ..: " + rel)
+    }
+    var path : string = ctx.project + "/" + rel
+    if not fs.is_file(path) {
+        throw CallError(rel + " is not a file of the project")
+    }
+    return path
+}
+
+/# The analysis of the file `rel` of the project, as the editor makes it (2.7 rule 6). #/
+fn analyse_file(var ctx : Context, rel : string) -> FileAnalysis {
+    var path : string = project_file(ctx, rel)
+    var text : string = io.file.read_bytes(path).from_utf8()
+    var imports : kqtc.frontend.modules.ImportOptions = kqtc.lsp.analysis.default_imports()
+    var dirs : array<string> = []
+    try {
+        dirs = kqtc.lsp.workspace.package_lib_dirs(path, kqtc.lsp.workspace.toolchain_key())
+    } catch (e : root.Exception) {
+        dirs = []
+    }
+    if not dirs.contains(ctx.lib_dir) {
+        dirs.append(ctx.lib_dir)
+    }
+    imports.lib_dirs = []
+    imports = kqtc.lsp.workspace.with_libraries(imports, dirs)
+    var a : kqtc.lsp.analysis.Analysis = kqtc.lsp.analysis.analyse_document(kqtc.lsp.workspace.uri_of(path), 0, text, path, imports, {})
+    return FileAnalysis(rel, path, a, imports)
+}
+
+/# A file of the project (relative to the root) and a line of it, from 1. #/
+class Place {
+    var file : string
+    var line : int32
+
+    fn init(file : string, line : int32) var {
+        self.file = file
+        self.line = line
+    }
+}
+
+/# The file and line (from 1) of the line `text_line` (from 0) of the analysis of `fa`. #/
+fn place_of(ctx : Context, fa : FileAnalysis, text_line : int32) -> Place {
+    var a : kqtc.lsp.analysis.Analysis = fa.analysis
+    if not a.in_unit() {
+        return Place(fa.rel, text_line + 1)
+    }
+    var k : int32 = a.file_of_line(text_line)
+    if k < 0 {
+        return Place(fa.rel, text_line + 1)
+    }
+    return Place(relative_to(a.unit_paths[k], ctx.project), text_line - a.unit_starts[k] + 1)
+}
+
+/# The character index in the analysis' text of the position `line`, `column` (from 1) of the file; -1 outside it. #/
+fn offset_in(a : kqtc.lsp.analysis.Analysis, line : int32, column : int32) -> int32 {
+    if line < 1 or column < 1 {
+        return -1
+    }
+    var text_line : int32 = a.text_line(line - 1)
+    if text_line < 0 or text_line >= a.text_lines.len() {
+        return -1
+    }
+    if column - 1 > a.text_lines[text_line].len() {
+        return -1
+    }
+    var offset : int32 = 0
+    var i : int32 = 0
+    while i < text_line {
+        offset = offset + a.text_lines[i].len() + 1
+        i = i + 1
+    }
+    return offset + column - 1
+}
+
+/# The position of `args` (`line`, `column`) in the analysis, checked. #/
+fn offset_of_args(a : kqtc.lsp.analysis.Analysis, args : encoding.json.JsonValue) -> int32 {
+    var line : int64 = arg_int(args, "line", 0)
+    var column : int64 = arg_int(args, "column", 0)
+    var offset : int32 = offset_in(a, cast<int32>(line), cast<int32>(column))
+    if offset < 0 {
+        throw CallError("line " + line.to_string() + ", column " + column.to_string() + " is not a position of the file (both from 1)")
+    }
+    return offset
+}
+
+/# The kind of koloq_doc (2.5 rule 3) of the editor's symbol kind `k` (LSP SymbolKind). #/
+fn kind_of_symbol(k : int64) -> string {
+    if k == 2 or k == 3 {
+        return "module"
+    }
+    if k == 5 {
+        return "class"
+    }
+    if k == 6 or k == 9 or k == 25 {
+        return "method"
+    }
+    if k == 8 {
+        return "field"
+    }
+    if k == 10 {
+        return "enum"
+    }
+    if k == 12 {
+        return "function"
+    }
+    if k == 14 {
+        return "const"
+    }
+    if k == 22 {
+        return "variant"
+    }
+    if k == 23 {
+        return "struct"
+    }
+    if k == 26 {
+        return "typealias"
+    }
+    return "variable"
+}
+
+/# The qualified name of the declaration `d`: its module, its classes and its name; "" for a declaration of a program or a local. #/
+fn qualified_name(var a : kqtc.lsp.analysis.Analysis, d : int32) -> string {
+    var key : kqtc.lsp.features.DeclarationKey = kqtc.lsp.features.declaration_key(a, d)
+    if key.module_name == "" {
+        return ""
+    }
+    var parts : array<string> = [key.module_name]
+    if key.containers != "" {
+        parts.append(key.containers)
+    }
+    parts.append(key.name)
+    return parts.join(".")
+}
+
+// ---------------------------------------------------------------------------
+// koloq_symbols (2.18)
+// ---------------------------------------------------------------------------
+
+/# The declarations of the file `rel`, members included, in source order (2.18 rule 1, 2). #/
+fn file_symbols(var ctx : Context, rel : string, limit : int32) -> encoding.json.JsonValue {
+    var path : string = project_file(ctx, rel)
+    var mod_name : string = ""
+    try {
+        mod_name = declared_module(io.file.read_bytes(path).from_utf8())
+    } catch (e : root.Exception) {
+        mod_name = ""
+    }
+    var parsed : kqtc.doc.extract.ParsedSource = kqtc.doc.extract.parse_source(path)
+    var diagnostics : encoding.json.JsonValue = encoding.json.json_array()
+    for var d in parsed.bag.items {
+        var j : encoding.json.JsonValue = diagnostic_json(ctx, d, ctx.project)
+        j.set("file", encoding.json.json_string(rel))
+        diagnostics.push(j)
+    }
+    var symbols : encoding.json.JsonValue = encoding.json.json_array()
+    var truncated : bool = false
+    try {
+        var x : kqtc.doc.extract.Extraction = kqtc.doc.extract.extract(parsed.tree, parsed.root, path, "", "", true)
+        kqtc.doc.inherit.apply(x)
+        for var s in x.file.symbols {
+            if s.kind == "module" {
+                continue
+            }
+            if symbols.len() >= limit {
+                truncated = true
+                break
+            }
+            var name : string = s.id.replace("::", ".")
+            var qualified : string = ""
+            if mod_name != "" {
+                qualified = mod_name + "." + name
+            }
+            symbols.push(symbol_json(name, qualified, doc_kind(s.kind), rel, s.source.line, s.signature, s.summary))
+        }
+    } catch (e : root.Exception) {
+        // A tree the documentation cannot read: what was read, and the diagnostics.
+    }
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("symbols", symbols)
+    out.set("truncated", encoding.json.json_bool(truncated))
+    out.set("diagnostics", diagnostics)
+    return out
+}
+
+/# One declaration of koloq_symbols. #/
+fn symbol_json(name : string, qualified : string, kind : string, file : string, line : int32, signature : string, summary : string) -> encoding.json.JsonValue {
+    var j : encoding.json.JsonValue = encoding.json.json_object()
+    j.set("name", encoding.json.json_string(name))
+    j.set("symbol", encoding.json.json_string(qualified))
+    j.set("kind", encoding.json.json_string(kind))
+    j.set("file", encoding.json.json_string(file))
+    j.set("line", encoding.json.json_int(cast<int64>(line)))
+    j.set("signature", encoding.json.json_string(signature))
+    j.set("summary", encoding.json.json_string(summary))
+    return j
+}
+
+/# The declarations of the project's modules that match the words of `query`, ranked as koloq_search_stdlib ranks (2.18 rule 1). #/
+fn query_symbols(var ctx : Context, query : string, limit : int32) -> encoding.json.JsonValue {
+    var words : array<string> = words_of(query)
+    var index : LibraryIndex = project_index(ctx.project)
+    var hits : array<Hit> = []
+    if words.len() > 0 {
+        var i : int32 = 0
+        while i < index.entries.len() {
+            var e : Entry = index.entries[i]
+            var m : array<int32> = match_words(words, words_of(e.symbol().replace(".", " ").replace("_", " ")), words_of(e.summary))
+            if m[0] > 0 {
+                hits.append(Hit(i, m[0], m[1], e.kind == "module", e.symbol()))
+            }
+            i = i + 1
+        }
+    }
+    var symbols : encoding.json.JsonValue = encoding.json.json_array()
+    for var h in sort_hits_top(hits, limit) {
+        var e : Entry = index.entries[h.index]
+        var name : string = e.path
+        if name == "" {
+            name = e.mod_name
+        }
+        symbols.push(symbol_json(name, e.symbol(), e.kind, e.file, e.line, e.signature, e.summary))
+    }
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("symbols", symbols)
+    out.set("truncated", encoding.json.json_bool(hits.len() > limit))
+    return out
+}
+
+class SymbolsTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_symbols", "The declarations of a file of the project (members included, in source order), or the declarations of the project's modules matching words. Give `file` or `query`.",
+            ai.schema.object()
+                .optional("file", ai.schema.text("A source file, relative to the project root."))
+                .optional("query", ai.schema.text("Words matched against the names of the project's declarations."))
+                .optional("limit", ai.schema.integer("The most results, from 1 to 200 (default 50).")))
+        // it reads, and changes nothing: no confirmation asked for it
+        self.set_hints(true, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var limit : int64 = arg_int(args, "limit", 50)
+        if limit < 1 or limit > 200 {
+            throw CallError("limit is from 1 to 200")
+        }
+        var file : string = arg_string(args, "file", "")
+        var query : string = arg_string(args, "query", "").trim()
+        if (file == "") == (query == "") {
+            throw CallError("give one of file and query")
+        }
+        if file != "" {
+            return file_symbols(self.ctx, file, cast<int32>(limit))
+        }
+        return query_symbols(self.ctx, query, cast<int32>(limit))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// koloq_symbol_at (2.19)
+// ---------------------------------------------------------------------------
+
+/# The type of a declaration as the hover shows it (2.19 rule 1): a variable's type, a function's signature. #/
+fn type_text(var a : kqtc.lsp.analysis.Analysis, d : int32, kind : string, signature : string) -> string {
+    var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[d]
+    if k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or k == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+        return kqtc.lsp.features.function_label(a, d)
+    }
+    if kind == "variable" or kind == "const" or kind == "field" {
+        var at : int32 = signature.find(" : ")
+        if at >= 0 {
+            return signature.substring(at + 3, signature.len()).trim()
+        }
+    }
+    return signature
+}
+
+class SymbolAtTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_symbol_at", "What the name at a position of a file of the project is: its kind, type, signature, documentation and where it is declared (in the project: file and line; in a library: its module, then read it with koloq_doc).",
+            ai.schema.object()
+                .field("file", ai.schema.text("A source file, relative to the project root."))
+                .field("line", ai.schema.integer("The line, from 1."))
+                .field("column", ai.schema.integer("The column, from 1, in characters.")))
+        // it reads, and changes nothing: no confirmation asked for it
+        self.set_hints(true, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var fa : FileAnalysis = analyse_file(self.ctx, arg_string(args, "file", ""))
+        var a : kqtc.lsp.analysis.Analysis = fa.analysis
+        var offset : int32 = offset_of_args(a, args)
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        var name : int32 = a.name_node_at(offset)
+        if name < 0 {
+            out.set("name", encoding.json.json_string(""))
+            return out
+        }
+        out.set("name", encoding.json.json_string(a.tree.texts[name]))
+        var d : int32 = a.declaration_of(name)
+        if d < 0 {
+            // A name the analysis does not resolve (an error, or a keyword-like name).
+            out.set("kind", encoding.json.json_string(""))
+            out.set("symbol", encoding.json.json_string(""))
+            out.set("type", encoding.json.json_string(""))
+            out.set("signature", encoding.json.json_string(""))
+            out.set("doc", encoding.json.json_string(""))
+            out.set("declaration", encoding.json.json_null())
+            return out
+        }
+        var kind : string = kind_of_symbol(kqtc.lsp.features.symbol_kind(a, d))
+        var signature : string = kqtc.lsp.features.signature_of(a, d)
+        var given : array<string> = []
+        given.extend(fa.imports.lib_files)
+        given.extend(fa.imports.lib_dirs)
+        var libraries : kqtc.lsp.features.LibraryDocs = kqtc.lsp.features.LibraryDocs(given)
+        var doc : kqtc.lsp.features.DocLookup = kqtc.lsp.features.documentation_of(a, d, libraries)
+        var doc_text : string = ""
+        if doc.found {
+            doc_text = doc_markdown(doc.symbol)
+            if a.sema.external.contains(d) and doc.symbol.signature != "" {
+                signature = doc.symbol.signature
+            }
+        }
+        var symbol : string = ""
+        if kind != "variable" or a.sema.external.contains(d) {
+            symbol = qualified_name(a, d)
+        }
+        if doc_text == "" and symbol != "" {
+            // A declaration of a library whose documentation the analysis did not match: the index of koloq_doc.
+            var k : int32 = self.ctx.library.find(symbol)
+            if k >= 0 {
+                doc_text = self.ctx.library.entries[k].doc
+            }
+        }
+        out.set("kind", encoding.json.json_string(kind))
+        out.set("symbol", encoding.json.json_string(symbol))
+        out.set("type", encoding.json.json_string(type_text(a, d, kind, signature)))
+        out.set("signature", encoding.json.json_string(signature))
+        out.set("doc", encoding.json.json_string(doc_text))
+        var declaration : encoding.json.JsonValue = encoding.json.json_object()
+        var mod_name : string = kqtc.lsp.features.module_path(a, d)
+        if a.sema.external.contains(d) or a.tree.lines[d] <= 0 or d >= a.own_nodes {
+            // A library: the project's own when one of its modules declares the name.
+            var p_file : string = ""
+            var p_line : int32 = 0
+            if symbol != "" {
+                var own : LibraryIndex = project_index(self.ctx.project)
+                var k : int32 = own.find(symbol)
+                if k >= 0 {
+                    p_file = own.entries[k].file
+                    p_line = own.entries[k].line
+                }
+            }
+            declaration.set("file", encoding.json.json_string(p_file))
+            declaration.set("line", encoding.json.json_int(cast<int64>(p_line)))
+        } else {
+            var p : Place = place_of(self.ctx, fa, a.tree.lines[d] - 1)
+            declaration.set("file", encoding.json.json_string(p.file))
+            declaration.set("line", encoding.json.json_int(cast<int64>(p.line)))
+        }
+        declaration.set("module", encoding.json.json_string(mod_name))
+        out.set("declaration", declaration)
+        return out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// koloq_references (2.20)
+// ---------------------------------------------------------------------------
+
+/# One reference: where it is and its line. #/
+class Reference {
+    var file : string
+    var line : int32
+    var column : int32
+    var text : string
+
+    fn init(file : string, line : int32, column : int32, text : string) var {
+        self.file = file
+        self.line = line
+        self.column = column
+        self.text = text
+    }
+}
+
+/# Files then positions. #/
+fn reference_order(x : Reference, y : Reference) -> enum root.Ordering {
+    if x.file != y.file {
+        return x.file < y.file ? root.Ordering.LESS : root.Ordering.GREATER
+    }
+    if x.line != y.line {
+        if x.line < y.line {
+            return root.Ordering.LESS
+        }
+        return root.Ordering.GREATER
+    }
+    if x.column < y.column {
+        return root.Ordering.LESS
+    }
+    if x.column > y.column {
+        return root.Ordering.GREATER
+    }
+    return root.Ordering.EQUAL
+}
+
+/# The column (from 1, in characters) of the UTF-16 offset `units` of `line`. #/
+fn column_of_units(line : string, units : int32) -> int32 {
+    var counted : int32 = 0
+    var column : int32 = 1
+    for var c in line.chars() {
+        if counted >= units {
+            return column
+        }
+        counted = counted + kqtc.lsp.workspace.units_of(c, kqtc.lsp.workspace.PositionEncoding.UTF16)
+        column = column + 1
+    }
+    return column
+}
+
+/# The lines of the file at `path`, read once. #/
+fn lines_of(var cache : map<string, array<string>>, path : string) -> array<string> {
+    if not cache.contains(path) {
+        var lines : array<string> = []
+        try {
+            lines = io.file.read_bytes(path).from_utf8().split("\n")
+        } catch (e : root.Exception) {
+            lines = []
+        }
+        cache[path] = lines
+    }
+    return cache[path]
+}
+
+/# The roots the references are searched under (2.20 rule 1): the workspace's sources, as the editor has them, and the tests and examples of the project's packages. #/
+fn reference_roots(ctx : Context, fa : FileAnalysis) -> array<string> {
+    var roots : array<string> = []
+    try {
+        roots = kqtc.lsp.workspace.workspace_roots(fa.path)
+    } catch (e : root.Exception) {
+        roots = []
+    }
+    var packages : array<string> = []
+    try {
+        packages = project_packages(ctx.project)
+    } catch (e : root.Exception) {
+        packages = []
+    }
+    for var dir in packages {
+        for var sub in ["tests", "examples"] {
+            if fs.is_dir(dir + "/" + sub) {
+                roots.append(sub + "=" + dir + "/" + sub)
+            }
+        }
+    }
+    return roots
+}
+
+class ReferencesTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_references", "Where the declaration of the name at a position of a file of the project is used, in every source of the project: each file, line, column and the line's text.",
+            ai.schema.object()
+                .field("file", ai.schema.text("A source file, relative to the project root."))
+                .field("line", ai.schema.integer("The line, from 1."))
+                .field("column", ai.schema.integer("The column, from 1, in characters."))
+                .optional("include_declaration", ai.schema.boolean("Also list the declaration itself (default true)."))
+                .optional("limit", ai.schema.integer("The most references, from 1 to 1000 (default 200).")))
+        // it reads, and changes nothing: no confirmation asked for it
+        self.set_hints(true, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var limit : int64 = arg_int(args, "limit", 200)
+        if limit < 1 or limit > 1000 {
+            throw CallError("limit is from 1 to 1000")
+        }
+        var with_declaration : bool = arg_bool(args, "include_declaration", true)
+        var fa : FileAnalysis = analyse_file(self.ctx, arg_string(args, "file", ""))
+        var a : kqtc.lsp.analysis.Analysis = fa.analysis
+        var offset : int32 = offset_of_args(a, args)
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        // The uses in the other files of the unit need their bodies.
+        kqtc.lsp.analysis.all_bodies(a)
+        var name : int32 = a.name_node_at(offset)
+        var d : int32 = -1
+        if name >= 0 {
+            d = kqtc.lsp.features.named_declaration(a, name)
+        }
+        if d < 0 {
+            out.set("symbol", encoding.json.json_string(""))
+            out.set("references", encoding.json.json_array())
+            out.set("truncated", encoding.json.json_bool(false))
+            return out
+        }
+        var e : enum kqtc.lsp.workspace.PositionEncoding = kqtc.lsp.workspace.PositionEncoding.UTF16
+        var found : array<Reference> = []
+        var seen : map<string, bool> = {}
+        var cache : map<string, array<string>> = {}
+        var own : encoding.json.JsonValue = kqtc.lsp.features.references(a, offset, e, with_declaration)
+        var others : encoding.json.JsonValue = encoding.json.json_array()
+        try {
+            others = kqtc.lsp.features.workspace_references(a, d, reference_roots(self.ctx, fa), fa.imports, {}, e)
+        } catch (x : root.Exception) {
+            others = encoding.json.json_array()
+        }
+        for var list in [own, others] {
+            if not list.is_array() {
+                continue
+            }
+            var i : int32 = 0
+            while i < list.len() {
+                var loc : encoding.json.JsonValue = list.at(i)
+                i = i + 1
+                var start : encoding.json.JsonValue = loc["range"].get("start")
+                var line0 : int32 = cast<int32>(start["line"].as_int())
+                var units : int32 = cast<int32>(start["character"].as_int())
+                var path : string = kqtc.lsp.workspace.path_of(loc["uri"].as_string())
+                var rel : string = relative_to(path, self.ctx.project)
+                var line : int32 = line0 + 1
+                if loc["uri"].as_string() == a.uri {
+                    // A line of the unit's text.
+                    var p : Place = place_of(self.ctx, fa, line0)
+                    rel = p.file
+                    line = p.line
+                    path = self.ctx.project + "/" + rel
+                }
+                var lines : array<string> = lines_of(cache, path)
+                var text : string = ""
+                var column : int32 = units + 1
+                if line - 1 < lines.len() {
+                    text = lines[line - 1]
+                    column = column_of_units(text, units)
+                }
+                if text.len() > REFERENCE_TEXT_MAX_CHARS {
+                    text = text.substring(0, REFERENCE_TEXT_MAX_CHARS)
+                }
+                var key : string = rel + ":" + line.to_string() + ":" + column.to_string()
+                if seen.contains(key) {
+                    continue
+                }
+                seen[key] = true
+                found.append(Reference(rel, line, column, text))
+            }
+        }
+        found = sort.sorted_by<Reference>(found, reference_order)
+        var refs : encoding.json.JsonValue = encoding.json.json_array()
+        for var r in found {
+            if refs.len() >= limit {
+                break
+            }
+            var j : encoding.json.JsonValue = encoding.json.json_object()
+            j.set("file", encoding.json.json_string(r.file))
+            j.set("line", encoding.json.json_int(cast<int64>(r.line)))
+            j.set("column", encoding.json.json_int(cast<int64>(r.column)))
+            j.set("text", encoding.json.json_string(r.text))
+            refs.push(j)
+        }
+        var symbol : string = qualified_name(a, d)
+        out.set("symbol", encoding.json.json_string(symbol))
+        out.set("references", refs)
+        out.set("truncated", encoding.json.json_bool(found.len() > limit))
+        return out
+    }
+}

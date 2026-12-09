@@ -1,0 +1,618 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Relocation block of an object file (`doc/format/kqo.md`): the tables of
+`kqtc.format.object_relocation` with every reference list made of **sites** (no
+chains threaded through the text), the function records of the functions table
+(`kqtc.format.rtti`) and the fields table at the end.
+
+A site says where a value to patch lives: a word of TEXT (`where` 0, the operand field is
+given by the list's kind and the opcode's form), a 64-bit slot of `.data` (`where` 1), or
+a `K[]` entry of a function (`where` 2: the function's index and the constant's). The
+block never reads the text section: `decode` takes the block alone.
+
+Layout (little-endian, no alignment; every count a u32, a site 7 bytes):
+
+  string pool, type table    : kqtc.format.strings, kqtc.format.types
+  globals                    : n × (name_idx, offset, type_id, in_data u8, exported u8, flags u8)
+  global refs                : n × (name_idx, m, m × site)
+  function refs              : n × (name_idx, m, m × site)
+  exported functions / labels: n × (name_idx, offset)
+  exported / required types  : n × name_idx
+  required functions         : n × name_idx
+  externals                  : n × (name_idx, kind u8)
+  external fn / data / label : n × (name_idx, m, m × site)
+  external type refs         : n × (type_id, name_idx, m, m × site)
+  type refs                  : n × (type_id, m, m × site)
+  field refs                 : n × (field_index, m, m × site)
+  method refs                : n × (name_idx, m, m × site)      ; `Class.method`: the linker writes the vtable slot
+  pool refs                  : m × site
+  functions                  : n × function record (kqtc.format.rtti)
+  fields                     : the fields table (kqtc.format.rtti)
+  tagged blocks, to the end  : n × (tag 4 bytes, length u32, content), as the RTTI's
+    RCVR                     : count, count × (class type_id, function name_idx, signal type_id, signal name_idx)
+    SGNL                     : count, count × (type_id, signal name_idx, m, m × site)   ; the linker writes the rank
+
+The function records' names index the block's pool: add them to `pool` before building
+the records (`encode` only appends the names of the other tables, in their order).
+
+@since 1.0
+#/
+module kqtc.format.object_relocation
+
+import encoding.binary
+import kqtc.format.errors
+import kqtc.format.strings
+import kqtc.format.types
+import kqtc.format.rtti
+
+/# `where` of a site in TEXT: `index` is a word index. #/
+export const SITE_TEXT : uint8 = 0
+/# `where` of a site in `.data`: `index` is a byte offset of a 64-bit slot. #/
+export const SITE_DATA : uint8 = 1
+/# `where` of a site in `K[]`: `index` is the function's index, `k` the constant's. #/
+export const SITE_K : uint8 = 2
+
+/# One place to patch. #/
+export class Site {
+    val where : uint8
+    val index : uint32
+    val k : uint16
+    fn init(where : uint8, index : uint32, k : uint16) var {
+        self.where = where
+        self.index = index
+        self.k = k
+    }
+    /# A word of TEXT. #/
+    static fn text(word : uint32) -> Site { return Site(0, word, 0) }
+    /# A 64-bit slot of `.data`. #/
+    static fn data(offset : uint32) -> Site { return Site(1, offset, 0) }
+    /# A `K[]` entry. #/
+    static fn constant(fn_index : uint32, k_index : uint16) -> Site { return Site(2, fn_index, k_index) }
+    fn is_text() -> bool { return self.where == 0 }
+    fn is_data() -> bool { return self.where == 1 }
+    fn is_constant() -> bool { return self.where == 2 }
+}
+
+/# A named symbol and its sites. #/
+export class SymbolSites {
+    val name : string
+    var sites : array<Site>
+    fn init(name : string) var {
+        self.name = name
+        self.sites = []
+    }
+}
+
+/# A type id of this object and its sites. #/
+export class TypeSites {
+    val type_id : uint32
+    var sites : array<Site>
+    fn init(type_id : uint32) var {
+        self.type_id = type_id
+        self.sites = []
+    }
+}
+
+/# An external type: the placeholder id the object uses, the name the linker resolves, the sites. #/
+export class ExternalTypeSites {
+    val type_id : uint32
+    val name : string
+    var sites : array<Site>
+    fn init(type_id : uint32, name : string) var {
+        self.type_id = type_id
+        self.name = name
+        self.sites = []
+    }
+}
+
+/# A signal named by its type (an id of this object) and its name, and the sites of its constant (the block `SGNL`). #/
+export class SignalSites {
+    val type_id : uint32
+    val name : string
+    var sites : array<Site>
+    fn init(type_id : uint32, name : string) var {
+        self.type_id = type_id
+        self.name = name
+        self.sites = []
+    }
+}
+
+/# A field of the fields table and the `getf` / `setf` words naming it. #/
+export class FieldSites {
+    val field_index : uint32
+    var sites : array<Site>
+    fn init(field_index : uint32) var {
+        self.field_index = field_index
+        self.sites = []
+    }
+}
+
+/# The relocation block of one object file. #/
+export class ObjectRelocation {
+    var pool : kqtc.format.strings.StringPool
+    var types : kqtc.format.types.TypeTable
+    var globals : array<kqtc.format.object_relocation.ObjGlobal>
+    var global_refs : array<SymbolSites>
+    var fn_refs : array<SymbolSites>
+    var exported_functions : array<kqtc.format.object_relocation.NamedOffset>
+    var exported_labels : array<kqtc.format.object_relocation.NamedOffset>
+    var exported_types : array<string>
+    var required_types : array<string>
+    var required_functions : array<string>
+    var externals : array<kqtc.format.object_relocation.ExternalSymbol>
+    var external_fn_refs : array<SymbolSites>
+    var external_data_refs : array<SymbolSites>
+    var external_label_refs : array<SymbolSites>
+    var external_type_refs : array<ExternalTypeSites>
+    var type_refs : array<TypeSites>
+    var field_refs : array<FieldSites>
+    /# `callm` and the actor calls by method: the name `Class.method`, the sites of the slot operand. #/
+    var method_refs : array<SymbolSites>
+    var pool_refs : array<Site>
+    var functions : array<kqtc.format.rtti.Func>
+    var fields : array<kqtc.format.rtti.Field>
+    /# The methods that receive signals (the block `RCVR`): written only when there is one. #/
+    var receivers : array<kqtc.format.object_relocation.ObjReceiver>
+    /# The constants that name a signal (the block `SGNL`): written only when there is one. #/
+    var signal_refs : array<SignalSites>
+    /# The signatures of the function values the object's types hold (the block `fsig`, by the object's type ids): written only when there is one. #/
+    var fn_sigs : array<kqtc.format.rtti.FnSig>
+    /# The written names of the object's types (the block `tnam`, by the object's type ids): written only when there is one. #/
+    var written_names : array<kqtc.format.rtti.WrittenName>
+
+    fn init() var {
+        self.pool = kqtc.format.strings.StringPool()
+        self.types = kqtc.format.types.TypeTable()
+        self.globals = []
+        self.global_refs = []
+        self.fn_refs = []
+        self.exported_functions = []
+        self.exported_labels = []
+        self.exported_types = []
+        self.required_types = []
+        self.required_functions = []
+        self.externals = []
+        self.external_fn_refs = []
+        self.external_data_refs = []
+        self.external_label_refs = []
+        self.external_type_refs = []
+        self.type_refs = []
+        self.field_refs = []
+        self.method_refs = []
+        self.pool_refs = []
+        self.functions = []
+        self.fields = []
+        self.receivers = []
+        self.signal_refs = []
+        self.fn_sigs = []
+        self.written_names = []
+    }
+
+    /#
+     Add the names of the tables to the pool, in the block's order (globals, global
+     refs, function refs, exports, requirements, externals, external refs, external
+     type refs, then the type table's strings). The function records' names are
+     indexes already: they are the producer's to add first.
+    #/
+    fn add_strings() var {
+        var i : int32 = 0
+        while i < self.globals.len() {
+            self.pool.add(self.globals[i].name)
+            i = i + 1
+        }
+        kqtc.format.object_relocation._add_site_names(self.pool, self.global_refs)
+        kqtc.format.object_relocation._add_site_names(self.pool, self.fn_refs)
+        kqtc.format.object_relocation._add_offset_names(self.pool, self.exported_functions)
+        kqtc.format.object_relocation._add_offset_names(self.pool, self.exported_labels)
+        kqtc.format.object_relocation._add_names(self.pool, self.exported_types)
+        kqtc.format.object_relocation._add_names(self.pool, self.required_types)
+        kqtc.format.object_relocation._add_names(self.pool, self.required_functions)
+        i = 0
+        while i < self.externals.len() {
+            self.pool.add(self.externals[i].name)
+            i = i + 1
+        }
+        kqtc.format.object_relocation._add_site_names(self.pool, self.external_fn_refs)
+        kqtc.format.object_relocation._add_site_names(self.pool, self.external_data_refs)
+        kqtc.format.object_relocation._add_site_names(self.pool, self.external_label_refs)
+        kqtc.format.object_relocation._add_site_names(self.pool, self.method_refs)
+        i = 0
+        while i < self.external_type_refs.len() {
+            self.pool.add(self.external_type_refs[i].name)
+            i = i + 1
+        }
+        self.types.add_strings(self.pool)
+        for var e in self.receivers {
+            self.pool.add(e.function)
+            self.pool.add(e.signal)
+        }
+        for var g in self.signal_refs {
+            self.pool.add(g.name)
+        }
+        for var e in self.written_names {
+            self.pool.add(e.name)
+        }
+    }
+
+    /# Encode the block. #/
+    fn encode() var -> array<uint8> {
+        self.add_strings()
+        var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        self.pool.encode(w)
+        self.types.encode(w, self.pool)
+
+        w.put_u32(cast<uint32>(self.globals.len()))
+        var i : int32 = 0
+        while i < self.globals.len() {
+            var g : kqtc.format.object_relocation.ObjGlobal = self.globals[i]
+            w.put_u32(self.pool.index_of(g.name))
+            w.put_u32(g.offset)
+            w.put_u32(g.type_id)
+            w.put_u8(kqtc.format.object_relocation._bool_byte(g.in_data))
+            w.put_u8(kqtc.format.object_relocation._bool_byte(g.exported))
+            w.put_u8(g.flags)
+            i = i + 1
+        }
+
+        kqtc.format.object_relocation._put_symbol_sites(w, self.pool, self.global_refs)
+        kqtc.format.object_relocation._put_symbol_sites(w, self.pool, self.fn_refs)
+        kqtc.format.object_relocation._put_named_offsets(w, self.pool, self.exported_functions)
+        kqtc.format.object_relocation._put_named_offsets(w, self.pool, self.exported_labels)
+        kqtc.format.object_relocation._put_names(w, self.pool, self.exported_types)
+        kqtc.format.object_relocation._put_names(w, self.pool, self.required_types)
+        kqtc.format.object_relocation._put_names(w, self.pool, self.required_functions)
+
+        w.put_u32(cast<uint32>(self.externals.len()))
+        i = 0
+        while i < self.externals.len() {
+            w.put_u32(self.pool.index_of(self.externals[i].name))
+            w.put_u8(self.externals[i].kind)
+            i = i + 1
+        }
+
+        kqtc.format.object_relocation._put_symbol_sites(w, self.pool, self.external_fn_refs)
+        kqtc.format.object_relocation._put_symbol_sites(w, self.pool, self.external_data_refs)
+        kqtc.format.object_relocation._put_symbol_sites(w, self.pool, self.external_label_refs)
+
+        w.put_u32(cast<uint32>(self.external_type_refs.len()))
+        i = 0
+        while i < self.external_type_refs.len() {
+            var e : ExternalTypeSites = self.external_type_refs[i]
+            w.put_u32(e.type_id)
+            w.put_u32(self.pool.index_of(e.name))
+            kqtc.format.object_relocation._put_sites(w, e.sites)
+            i = i + 1
+        }
+
+        w.put_u32(cast<uint32>(self.type_refs.len()))
+        i = 0
+        while i < self.type_refs.len() {
+            w.put_u32(self.type_refs[i].type_id)
+            kqtc.format.object_relocation._put_sites(w, self.type_refs[i].sites)
+            i = i + 1
+        }
+
+        w.put_u32(cast<uint32>(self.field_refs.len()))
+        i = 0
+        while i < self.field_refs.len() {
+            w.put_u32(self.field_refs[i].field_index)
+            kqtc.format.object_relocation._put_sites(w, self.field_refs[i].sites)
+            i = i + 1
+        }
+
+        kqtc.format.object_relocation._put_symbol_sites(w, self.pool, self.method_refs)
+        kqtc.format.object_relocation._put_sites(w, self.pool_refs)
+
+        w.put_u32(cast<uint32>(self.functions.len()))
+        kqtc.format.rtti.encode_functions(w, self.functions)
+        kqtc.format.rtti.encode_fields(w, self.fields)
+        if self.receivers.len() > 0 {
+            var rc : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+            rc.put_u32(cast<uint32>(self.receivers.len()))
+            for var e in self.receivers {
+                rc.put_u32(e.class_type_id)
+                rc.put_u32(self.pool.index_of(e.function))
+                rc.put_u32(e.signal_type_id)
+                rc.put_u32(self.pool.index_of(e.signal))
+            }
+            var content : array<uint8> = rc.bytes()
+            w.put_bytes(kqtc.format.object_relocation.BLOCK_RECEIVERS.encode_utf8())
+            w.put_u32(cast<uint32>(content.len()))
+            w.put_bytes(content)
+        }
+        if self.fn_sigs.len() > 0 {
+            var sig_content : array<uint8> = kqtc.format.rtti.encode_fn_sigs(self.fn_sigs)
+            w.put_bytes(kqtc.format.rtti.BLOCK_FN_SIGS.encode_utf8())
+            w.put_u32(cast<uint32>(sig_content.len()))
+            w.put_bytes(sig_content)
+        }
+        if self.written_names.len() > 0 {
+            var names_content : array<uint8> = kqtc.format.rtti.encode_written_names(self.written_names, self.pool)
+            w.put_bytes(kqtc.format.rtti.BLOCK_WRITTEN_NAMES.encode_utf8())
+            w.put_u32(cast<uint32>(names_content.len()))
+            w.put_bytes(names_content)
+        }
+        if self.signal_refs.len() > 0 {
+            var sg : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+            sg.put_u32(cast<uint32>(self.signal_refs.len()))
+            for var g in self.signal_refs {
+                sg.put_u32(g.type_id)
+                sg.put_u32(self.pool.index_of(g.name))
+                kqtc.format.object_relocation._put_sites(sg, g.sites)
+            }
+            var content : array<uint8> = sg.bytes()
+            w.put_bytes(kqtc.format.object_relocation.BLOCK_SIGNALS.encode_utf8())
+            w.put_u32(cast<uint32>(content.len()))
+            w.put_bytes(content)
+        }
+        return w.bytes()
+    }
+
+    /#
+     Decode a block.
+     @throws FormatError  On a malformed block.
+    #/
+    static fn decode(block : array<uint8>) -> ObjectRelocation {
+        var t : ObjectRelocation = ObjectRelocation()
+        var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(block, encoding.binary.Endian.LITTLE)
+        t.pool = kqtc.format.strings.StringPool.decode(r)
+        t.types = kqtc.format.types.TypeTable.decode(r, t.pool, true)
+
+        var n : uint32 = kqtc.format.object_relocation._count(r, 14)
+        var i : uint32 = 0
+        while i < n {
+            var name : string = t.pool.get(r.get_u32())
+            var offset : uint32 = r.get_u32()
+            var type_id : uint32 = r.get_u32()
+            var in_data : bool = r.get_u8() != 0
+            var exported : bool = r.get_u8() != 0
+            var g : kqtc.format.object_relocation.ObjGlobal = kqtc.format.object_relocation.ObjGlobal(name, offset, type_id, in_data, exported)
+            g.flags = r.get_u8()
+            t.globals.append(g)
+            i = i + 1
+        }
+
+        t.global_refs = kqtc.format.object_relocation._get_symbol_sites(r, t.pool)
+        t.fn_refs = kqtc.format.object_relocation._get_symbol_sites(r, t.pool)
+        t.exported_functions = kqtc.format.object_relocation._get_named_offsets(r, t.pool)
+        t.exported_labels = kqtc.format.object_relocation._get_named_offsets(r, t.pool)
+        t.exported_types = kqtc.format.object_relocation._get_names(r, t.pool)
+        t.required_types = kqtc.format.object_relocation._get_names(r, t.pool)
+        t.required_functions = kqtc.format.object_relocation._get_names(r, t.pool)
+
+        n = kqtc.format.object_relocation._count(r, 5)
+        i = 0
+        while i < n {
+            var name : string = t.pool.get(r.get_u32())
+            t.externals.append(kqtc.format.object_relocation.ExternalSymbol(name, r.get_u8()))
+            i = i + 1
+        }
+
+        t.external_fn_refs = kqtc.format.object_relocation._get_symbol_sites(r, t.pool)
+        t.external_data_refs = kqtc.format.object_relocation._get_symbol_sites(r, t.pool)
+        t.external_label_refs = kqtc.format.object_relocation._get_symbol_sites(r, t.pool)
+
+        n = kqtc.format.object_relocation._count(r, 12)
+        i = 0
+        while i < n {
+            var type_id : uint32 = r.get_u32()
+            var e : ExternalTypeSites = ExternalTypeSites(type_id, t.pool.get(r.get_u32()))
+            e.sites = kqtc.format.object_relocation._get_sites(r)
+            t.external_type_refs.append(e)
+            i = i + 1
+        }
+
+        n = kqtc.format.object_relocation._count(r, 8)
+        i = 0
+        while i < n {
+            var tr : TypeSites = TypeSites(r.get_u32())
+            tr.sites = kqtc.format.object_relocation._get_sites(r)
+            t.type_refs.append(tr)
+            i = i + 1
+        }
+
+        n = kqtc.format.object_relocation._count(r, 8)
+        i = 0
+        while i < n {
+            var fr : FieldSites = FieldSites(r.get_u32())
+            fr.sites = kqtc.format.object_relocation._get_sites(r)
+            t.field_refs.append(fr)
+            i = i + 1
+        }
+
+        t.method_refs = kqtc.format.object_relocation._get_symbol_sites(r, t.pool)
+        t.pool_refs = kqtc.format.object_relocation._get_sites(r)
+
+        n = kqtc.format.object_relocation._count(r, 20)
+        t.functions = kqtc.format.rtti.decode_functions(r, n)
+        t.fields = kqtc.format.rtti.decode_fields(r)
+        // the tagged blocks: an uppercase tag is required (refused unknown), a lowercase one skipped
+        while r.remaining() > 0 {
+            if r.remaining() < 8 {
+                throw kqtc.format.errors.CorruptedHeaderException("relocation block: {r.remaining()} trailing byte(s)")
+            }
+            var tag : string = r.get_bytes(4).from_utf8()
+            var length : uint32 = r.get_u32()
+            if cast<int64>(length) > cast<int64>(r.remaining()) {
+                throw kqtc.format.errors.CorruptedHeaderException("relocation block: the block " + tag + " runs past its length")
+            }
+            var content : array<uint8> = r.get_bytes(cast<uint64>(length))
+            if tag == kqtc.format.object_relocation.BLOCK_RECEIVERS {
+                var b : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(content, encoding.binary.Endian.LITTLE)
+                var count : uint32 = b.get_u32()
+                if cast<int64>(count) * 16 > cast<int64>(b.remaining()) {
+                    throw kqtc.format.errors.CorruptedHeaderException("relocation block: the block RCVR runs past its length")
+                }
+                var k : uint32 = 0
+                while k < count {
+                    var cls : uint32 = b.get_u32()
+                    var fname : string = t.pool.get(b.get_u32())
+                    var sig : uint32 = b.get_u32()
+                    t.receivers.append(kqtc.format.object_relocation.ObjReceiver(cls, fname, sig, t.pool.get(b.get_u32())))
+                    k = k + 1
+                }
+            } else if tag == kqtc.format.object_relocation.BLOCK_SIGNALS {
+                var b : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(content, encoding.binary.Endian.LITTLE)
+                var count : uint32 = b.get_u32()
+                var k : uint32 = 0
+                while k < count {
+                    if b.remaining() < 12 {
+                        throw kqtc.format.errors.CorruptedHeaderException("relocation block: the block SGNL runs past its length")
+                    }
+                    var g : SignalSites = SignalSites(b.get_u32(), t.pool.get(b.get_u32()))
+                    g.sites = kqtc.format.object_relocation._get_sites(b)
+                    t.signal_refs.append(g)
+                    k = k + 1
+                }
+            } else if tag == kqtc.format.rtti.BLOCK_FN_SIGS {
+                t.fn_sigs = kqtc.format.rtti.decode_fn_sigs(content)
+            } else if tag == kqtc.format.rtti.BLOCK_WRITTEN_NAMES {
+                t.written_names = kqtc.format.rtti.decode_written_names(content, t.pool)
+            } else if tag.len() > 0 and tag.char_at(0) >= 'A' and tag.char_at(0) <= 'Z' {
+                throw kqtc.format.errors.CorruptedHeaderException("relocation block: unknown required block " + tag)
+            }
+        }
+        return t
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn _bool_byte(b : bool) -> uint8 {
+    if b {
+        return 1
+    }
+    return 0
+}
+
+/# A count whose records take at least `record` bytes each: refused when the rest cannot hold them. #/
+fn _count(var r : encoding.binary.BinaryReader, record : int32) -> uint32 {
+    if r.remaining() < 4 {
+        throw kqtc.format.errors.UnexpectedEndOfFileException(r.position(), 4)
+    }
+    var n : uint32 = r.get_u32()
+    if cast<int64>(n) * cast<int64>(record) > cast<int64>(r.remaining()) {
+        throw kqtc.format.errors.CorruptedHeaderException("relocation block: a count of {n} records of {record} bytes at least, {r.remaining()} byte(s) left")
+    }
+    return n
+}
+
+fn _add_names(var pool : kqtc.format.strings.StringPool, names : array<string>) {
+    var i : int32 = 0
+    while i < names.len() {
+        pool.add(names[i])
+        i = i + 1
+    }
+}
+
+fn _add_site_names(var pool : kqtc.format.strings.StringPool, refs : array<SymbolSites>) {
+    var i : int32 = 0
+    while i < refs.len() {
+        pool.add(refs[i].name)
+        i = i + 1
+    }
+}
+
+fn _add_offset_names(var pool : kqtc.format.strings.StringPool, items : array<kqtc.format.object_relocation.NamedOffset>) {
+    var i : int32 = 0
+    while i < items.len() {
+        pool.add(items[i].name)
+        i = i + 1
+    }
+}
+
+fn _put_sites(var w : encoding.binary.BinaryWriter, sites : array<Site>) {
+    w.put_u32(cast<uint32>(sites.len()))
+    var i : int32 = 0
+    while i < sites.len() {
+        w.put_u8(sites[i].where)
+        w.put_u32(sites[i].index)
+        w.put_u16(sites[i].k)
+        i = i + 1
+    }
+}
+
+fn _get_sites(var r : encoding.binary.BinaryReader) -> array<Site> {
+    var n : uint32 = kqtc.format.object_relocation._count(r, 7)
+    var sites : array<Site> = []
+    var i : uint32 = 0
+    while i < n {
+        var where : uint8 = r.get_u8()
+        if where > 2 {
+            throw kqtc.format.errors.CorruptedHeaderException("relocation block: a site in {where}, not TEXT, data or K[]")
+        }
+        var index : uint32 = r.get_u32()
+        var k : uint16 = r.get_u16()
+        sites.append(Site(where, index, k))
+        i = i + 1
+    }
+    return sites
+}
+
+fn _put_symbol_sites(var w : encoding.binary.BinaryWriter, pool : kqtc.format.strings.StringPool, refs : array<SymbolSites>) {
+    w.put_u32(cast<uint32>(refs.len()))
+    var i : int32 = 0
+    while i < refs.len() {
+        w.put_u32(pool.index_of(refs[i].name))
+        kqtc.format.object_relocation._put_sites(w, refs[i].sites)
+        i = i + 1
+    }
+}
+
+fn _get_symbol_sites(var r : encoding.binary.BinaryReader, pool : kqtc.format.strings.StringPool) -> array<SymbolSites> {
+    var n : uint32 = kqtc.format.object_relocation._count(r, 8)
+    var refs : array<SymbolSites> = []
+    var i : uint32 = 0
+    while i < n {
+        var s : SymbolSites = SymbolSites(pool.get(r.get_u32()))
+        s.sites = kqtc.format.object_relocation._get_sites(r)
+        refs.append(s)
+        i = i + 1
+    }
+    return refs
+}
+
+fn _put_named_offsets(var w : encoding.binary.BinaryWriter, pool : kqtc.format.strings.StringPool, items : array<kqtc.format.object_relocation.NamedOffset>) {
+    w.put_u32(cast<uint32>(items.len()))
+    var i : int32 = 0
+    while i < items.len() {
+        w.put_u32(pool.index_of(items[i].name))
+        w.put_u32(items[i].offset)
+        i = i + 1
+    }
+}
+
+fn _get_named_offsets(var r : encoding.binary.BinaryReader, pool : kqtc.format.strings.StringPool) -> array<kqtc.format.object_relocation.NamedOffset> {
+    var n : uint32 = kqtc.format.object_relocation._count(r, 8)
+    var items : array<kqtc.format.object_relocation.NamedOffset> = []
+    var i : uint32 = 0
+    while i < n {
+        var name : string = pool.get(r.get_u32())
+        items.append(kqtc.format.object_relocation.NamedOffset(name, r.get_u32()))
+        i = i + 1
+    }
+    return items
+}
+
+fn _put_names(var w : encoding.binary.BinaryWriter, pool : kqtc.format.strings.StringPool, names : array<string>) {
+    w.put_u32(cast<uint32>(names.len()))
+    var i : int32 = 0
+    while i < names.len() {
+        w.put_u32(pool.index_of(names[i]))
+        i = i + 1
+    }
+}
+
+fn _get_names(var r : encoding.binary.BinaryReader, pool : kqtc.format.strings.StringPool) -> array<string> {
+    var n : uint32 = kqtc.format.object_relocation._count(r, 4)
+    var names : array<string> = []
+    var i : uint32 = 0
+    while i < n {
+        names.append(pool.get(r.get_u32()))
+        i = i + 1
+    }
+    return names
+}

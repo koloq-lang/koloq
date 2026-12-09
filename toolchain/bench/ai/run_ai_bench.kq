@@ -1,0 +1,295 @@
+/#
+The evaluation bench of Koloq for language models: how often a model writes a Koloq
+program that passes a task's checks.
+
+Each task of `tasks/<name>/` is a statement (`prompt.md`), its checks (`cases.toml`, the
+format of `koloq-check`, run against `programs/solution.kq`) and a reference solution
+(`reference.kq`, never shown to the model: it proves the task can be done). For each
+task the bench builds the prompt (a short preamble, an optional context file, the
+statement), asks the **solver** for an answer, takes the answer's first ```koloq block (else its first
+fenced block) as the program, and runs the checks with `koloq-check --suite`. With `--attempts N`,
+a failed answer is sent back with what went wrong (the compiler's messages, or the cases
+that failed), up to N answers in all.
+
+The solver is any shell command that reads the prompt on its standard input and writes
+its answer on its standard output: `claude -p --model …`, a script over an HTTP API, or
+`--reference`, which answers with the reference (to check the bench itself). A solver
+that exits with status 75 cannot answer for now (a quota): the run stops with status 4.
+
+    kqvm run_ai_bench.kqx --root <Koloq> --solver "<command>" --condition bare \
+        [--context file.md] [--attempts 3] [--only task] [--work dir] [--out results.json]
+
+It writes, under `--work`, each prompt, answer and check output, and the results as JSON
+(`--out`); it prints one line per task and the pass rates.
+@since 1.0
+#/
+program run_ai_bench
+
+import io
+import os
+import fs
+import time
+import process
+import encoding.json
+import io.file
+import sort
+import root
+
+const PREAMBLE : string = "You write programs in the Koloq programming language (Koloq). The program is compiled with the Koloq compiler `kqc` and run on the Koloq VM `kqvm`. Answer with the complete program in a single fenced code block marked ```koloq, and nothing else in code blocks.\n\n"
+/# The status of a solver that cannot answer for now (a quota, a rate limit): the run stops, with status 4 and no summary. #/
+const SOLVER_UNAVAILABLE : int32 = 75
+
+/# The options of a run. #/
+struct Options {
+    root : string,
+    tasks : string,
+    solver : string,
+    reference : bool,
+    condition : string,
+    context : string,
+    attempts : int32,
+    only : string,
+    work : string,
+    out : string,
+    timeout_s : int64
+}
+
+/# What happened to one task. #/
+struct Outcome {
+    task : string,
+    passed : bool,
+    attempts : int32,
+    failure : string
+}
+
+fn usage() -> int32 {
+    io.eprintln("usage: run_ai_bench --solver \"<command>\" | --reference  [--root DIR] [--tasks DIR] [--condition NAME]")
+    io.eprintln("                    [--context FILE] [--attempts N] [--only TASK] [--work DIR] [--out FILE] [--timeout S]")
+    return 2
+}
+
+/# The options, or `root` empty when the command line is wrong. #/
+fn parse_options(args : array<string>) -> struct Options {
+    var o : struct Options = { root: fs.cwd(), tasks: "", solver: "", reference: false, condition: "bare", context: "", attempts: 1, only: "", work: "", out: "", timeout_s: 600 }
+    var bad : struct Options = { root: "", tasks: "", solver: "", reference: false, condition: "", context: "", attempts: 0, only: "", work: "", out: "", timeout_s: 0 }
+    var i : int32 = 1
+    while i < args.len() {
+        var a : string = args[i]
+        if a == "--reference" {
+            o.reference = true
+            i = i + 1
+            continue
+        }
+        if i + 1 >= args.len() {
+            return bad
+        }
+        var v : string = args[i + 1]
+        if a == "--root" { o.root = v }
+        else if a == "--tasks" { o.tasks = v }
+        else if a == "--solver" { o.solver = v }
+        else if a == "--condition" { o.condition = v }
+        else if a == "--context" { o.context = v }
+        else if a == "--attempts" { o.attempts = v.parse_int32() }
+        else if a == "--only" { o.only = v }
+        else if a == "--work" { o.work = v }
+        else if a == "--out" { o.out = v }
+        else if a == "--timeout" { o.timeout_s = v.parse_int64() }
+        else { return bad }
+        i = i + 2
+    }
+    if (o.solver == "") == (not o.reference) {
+        if o.solver == "" {
+            return bad
+        }
+    }
+    if o.tasks == "" { o.tasks = o.root + "/toolchain/bench/ai/tasks" }
+    if o.work == "" { o.work = o.root + "/toolchain/bench/ai/work/" + o.condition }
+    if o.out == "" { o.out = o.work + "/results.json" }
+    if o.attempts < 1 { o.attempts = 1 }
+    return o
+}
+
+/# The code of `answer`: its first fenced block marked ```koloq, else its first fenced block,
+   or "". A model may show what its program printed in a plain block before the program
+   (seen with claude-opus-5-5 and koloq-mcp, 2026-11-06): the ```koloq block is the answer. #/
+fn extract_code(answer : string) -> string {
+    var lines : array<string> = answer.split("\n")
+    var inside : bool = false
+    var is_nx : bool = false
+    var code : array<string> = []
+    var first : string = ""
+    var have_first : bool = false
+    var i : int32 = 0
+    while i < lines.len() {
+        var t : string = lines[i].trim()
+        if not inside {
+            if t.starts_with("```") {
+                inside = true
+                is_nx = t == "```koloq"
+                code = []
+            }
+        } else {
+            if t == "```" {
+                var block : string = code.join("\n") + "\n"
+                if is_nx {
+                    return block
+                }
+                if not have_first {
+                    first = block
+                    have_first = true
+                }
+                inside = false
+            } else {
+                code.append(lines[i])
+            }
+        }
+        i = i + 1
+    }
+    if inside and code.len() > 0 and (is_nx or not have_first) {
+        return code.join("\n") + "\n"        // an answer cut before its closing fence
+    }
+    return first
+}
+
+/# The solver's answer to `prompt`, or "" when it fails (the reason on stderr); what the solver wrote on its standard error goes to `<dir>/solver.err`. #/
+fn ask(o : struct Options, task_dir : string, dir : string, prompt : string) -> string {
+    if o.reference {
+        return "```koloq\n" + io.file.read_file(task_dir + "/reference.kq") + "```\n"
+    }
+    try {
+        var cmd : process.Command = process.Command.shell(o.solver)
+        _ = cmd.input(prompt)
+        var out : process.Output = cmd.output_timeout(time.Duration.from_seconds(o.timeout_s))
+        io.file.write_file(dir + "/solver.err", process.stderr_string(out))
+        if out.code == SOLVER_UNAVAILABLE {
+            // A quota or rate limit: the answers from here on would not be the model's.
+            io.eprintln("run_ai_bench: the solver is unavailable (status 75), run stopped: " + process.stderr_string(out))
+            io.eprintln("run_ai_bench: no summary written; the run's results are invalid")
+            os.exit(4)
+        }
+        if out.code != 0 {
+            io.eprintln("  solver exited with " + out.code.to_string() + ": " + process.stderr_string(out))
+        }
+        return process.stdout_string(out)
+    } catch (e : process.ProcessException) {
+        io.eprintln("  solver failed: " + e.message)
+    }
+    return ""
+}
+
+/#
+The lines of the checks' output that say what went wrong, at most `max`, each once, with
+the work directory's paths shortened to the file's name.
+#/
+fn failure_lines(output : string, dir : string, max : int32) -> string {
+    var keep : array<string> = []
+    var seen : map<string, bool> = {}
+    for var raw in output.split("\n") {
+        var line : string = raw.replace(dir + "/programs/", "").replace(dir + "/", "")
+        var t : string = line.trim()
+        if t.contains("error") or t.contains("FAILED") or t.contains("expected") or t.contains("got") or t.contains("MISMATCH") or t.contains("|") {
+            if not seen.contains(line) {
+                seen[line] = true
+                keep.append(line)
+            }
+        }
+        if keep.len() >= max {
+            break
+        }
+    }
+    return keep.join("\n")
+}
+
+fn run_task(o : struct Options, name : string) -> struct Outcome {
+    var task_dir : string = o.tasks + "/" + name
+    var statement : string = io.file.read_file(task_dir + "/prompt.md")
+    var context : string = ""
+    if o.context != "" {
+        context = io.file.read_file(o.context) + "\n\n"
+    }
+    var prompt : string = PREAMBLE + context + "Task:\n\n" + statement
+    var failure : string = ""
+    var attempt : int32 = 1
+    while attempt <= o.attempts {
+        var dir : string = o.work + "/" + name + "/attempt_" + attempt.to_string()
+        fs.mkdir_all(dir + "/programs")
+        fs.mkdir_all(dir + "/references")
+        io.file.write_file(dir + "/prompt.md", prompt)
+        var answer : string = ask(o, task_dir, dir, prompt)
+        io.file.write_file(dir + "/answer.md", answer)
+        var code : string = extract_code(answer)
+        if code == "" {
+            failure = "no_code"
+            prompt = prompt + "\n\nYour answer had no fenced code block. Answer with the complete program in a single ```koloq block."
+            attempt = attempt + 1
+            continue
+        }
+        io.file.write_file(dir + "/programs/solution.kq", code)
+        io.file.write_file(dir + "/programs/cases.toml", io.file.read_file(task_dir + "/cases.toml"))
+        // One worker: several programs started at once can keep each other's standard
+        // input open (VM open issue, process pipes inherited across a concurrent fork).
+        var check : process.Command = process.Command.create("koloq-check")
+        _ = check.args(["--suite", dir, "--build-dir", dir + "/build", "--workers", "1", "--out", dir + "/check.json"])
+        _ = check.current_dir(o.root)
+        var res : process.Output = check.output_timeout(time.Duration.from_seconds(900))
+        var text : string = process.stdout_string(res) + process.stderr_string(res)
+        io.file.write_file(dir + "/check.txt", text)
+        if res.code == 0 {
+            return { task: name, passed: true, attempts: attempt, failure: "" }
+        }
+        if text.contains("COMPILE_FAIL") {
+            failure = "compile"
+        } else {
+            failure = "behavior"
+        }
+        prompt = prompt + "\n\nYour previous answer:\n\n```koloq\n" + code + "```\n\nIt failed the checks:\n\n```\n" + failure_lines(text, dir, 40) + "\n```\n\nFix it and answer with the complete corrected program in a single ```koloq block."
+        attempt = attempt + 1
+    }
+    return { task: name, passed: false, attempts: o.attempts, failure: failure }
+}
+
+fn main() -> int32 {
+    var o : struct Options = parse_options(os.args())
+    if o.root == "" {
+        return usage()
+    }
+    var names : array<string> = []
+    for var n in fs.list_dir(o.tasks) {
+        if fs.is_dir(o.tasks + "/" + n) and (o.only == "" or o.only == n) {
+            names.append(n)
+        }
+    }
+    names = sort.sorted<string>(names)
+    fs.mkdir_all(o.work)
+    var first : int32 = 0
+    var any : int32 = 0
+    var results : encoding.json.JsonValue = encoding.json.json_array()
+    for var name in names {
+        var r : struct Outcome = run_task(o, name)
+        if r.passed and r.attempts == 1 { first = first + 1 }
+        if r.passed { any = any + 1 }
+        var status : string = "PASS"
+        if not r.passed { status = "FAIL (" + r.failure + ")" }
+        io.println(name.pad_right(14) + " " + status + "  attempts=" + r.attempts.to_string())
+        var j : encoding.json.JsonValue = encoding.json.json_object()
+        j.set("task", encoding.json.json_string(r.task))
+        j.set("passed", encoding.json.json_bool(r.passed))
+        j.set("attempts", encoding.json.json_int(cast<int64>(r.attempts)))
+        j.set("failure", encoding.json.json_string(r.failure))
+        results.push(j)
+    }
+    var summary : encoding.json.JsonValue = encoding.json.json_object()
+    summary.set("condition", encoding.json.json_string(o.condition))
+    summary.set("solver", encoding.json.json_string(o.reference ? "reference" : o.solver))
+    summary.set("model", encoding.json.json_string(os.get_env_or("KQ_BENCH_MODEL", "")))
+    summary.set("tasks_dir", encoding.json.json_string(o.tasks))
+    summary.set("attempts", encoding.json.json_int(cast<int64>(o.attempts)))
+    summary.set("tasks", encoding.json.json_int(cast<int64>(names.len())))
+    summary.set("pass_first", encoding.json.json_int(cast<int64>(first)))
+    summary.set("pass_any", encoding.json.json_int(cast<int64>(any)))
+    summary.set("results", results)
+    io.file.write_file(o.out, encoding.json.stringify_pretty(summary, 2) + "\n")
+    io.println("condition " + o.condition + ": first answer " + first.to_string() + "/" + names.len().to_string()
+        + ", within " + o.attempts.to_string() + " answer(s) " + any.to_string() + "/" + names.len().to_string())
+    return 0
+}

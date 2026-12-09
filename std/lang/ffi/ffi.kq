@@ -1,0 +1,823 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Dynamic calls into native shared libraries (`.so`/`.dylib`/`.dll`) at
+runtime: load a library, resolve a symbol with a typed signature, and call
+it, marshalling scalars/strings between Koloq and C. Explicit import:
+`import lang.ffi`.
+
+No raw memory is exposed BY DEFAULT: native pointers are opaque `NativePtr`
+handles - received from one call and passed to another, not directly
+dereferenceable from Koloq source (consistent with `koloq.mem` having been
+abandoned). `read_bytes(ptr, length)` is the one deliberate, narrow
+exception - a bounded copy-out for BLOB-shaped C APIs (`sqlite3_column_blob`
+and friends) - see its own doc-comment for why this is scoped safely.
+
+`CType.STRUCT`/`CType.ARRAY` marshalling (`cstruct<T>`/`carray<T>`/
+`CValue.as_struct<T>`/`CValue.as_array<T>`) IS implemented: a Koloq
+struct/array is serialized to/from the real C ABI layout (per-platform
+padding/alignment, natural alignment computed by the VM from the struct's or
+array's RTTI), round-tripping
+through an opaque `CValue`. Only flat, fixed-shape values are supported: a
+field/element must be a primitive, `string`, or itself a struct (nested,
+any depth) - an array/map/class/pointer/variant/tuple/enum field makes the
+whole marshal fail with `FfiException`.
+
+Passing a marshaled struct/array through a REAL native call IS also wired:
+- As a `Symbol.call`/`call_void` ARGUMENT: declare the position as
+  `CType.STRUCT`/`ARRAY` in `Library.symbol(ret, params)` like any other
+  type, then pass a `cstruct<T>`/`carray<T>`-built `CValue` there at the
+  call site - no extra declaration needed, the `CValue` already carries
+  which Koloq type it came from (matches how C itself passes a struct by
+  value / an array-as-pointer).
+- As a call's RETURN value: `CType.STRUCT` only, via the dedicated
+  `Library.symbol_struct_ret<T>` factory (`T` names the returned struct
+  type - the plain `CType.STRUCT` ordinal alone can't say which one; see
+  its own doc-comment). `CType.ARRAY` is deliberately NOT supported as a
+  return type - C itself has no array-by-value return at the ABI level (an
+  array parameter/return always decays to a pointer), so there is no
+  well-defined "shape" to attach the way a struct return has.
+
+A native pointer (`NativePtr`) remains the way to interoperate with an
+opaque C struct.
+
+`callback(...)` (passing a Koloq function as a C function pointer, e.g. for
+`qsort`'s comparator) IS implemented - see its own doc-comment below for
+scope/lifetime constraints.
+
+`out_param(...)`/`CType.OUT` (a call argument a native function WRITES
+into, e.g. `sqlite3_open`'s `sqlite3 **ppDb`) IS implemented - see
+`out_param`'s own doc-comment below.
+
+`read_bytes(ptr, length)` (copying raw native bytes into a Koloq
+`array<uint8>`, e.g. for `sqlite3_column_blob`) IS implemented - see its
+own doc-comment below. The opposite direction (Koloq bytes -> native, e.g.
+`sqlite3_bind_blob`) needs no dedicated function: `carray<T>` for `T =
+uint8` already covers it via the STRUCT/ARRAY call-path integration above.
+
+See doc/lang/guide/90-lang.ffi.md for the implementation
+plan (Parts I, II, III all done).
+@since 1.0
+#/
+module lang.ffi
+
+#require(library="base.kqs")
+import root
+import stdext
+import lang.rtti
+
+// --- Native bindings -----------------------------------------------------------
+
+#native(function="ffi_load", id=0x1701)
+fn __ffi_load(name : string) -> int64
+
+#native(function="ffi_is_available", id=0x1702)
+fn __ffi_is_available(name : string) -> bool
+
+#native(function="ffi_close", id=0x1703)
+fn __ffi_close(lib_id : int64) -> bool
+
+#native(function="ffi_has", id=0x1704)
+fn __ffi_has(lib_id : int64, symbol_name : string) -> bool
+
+// Exported (like __ctypes_to_ints below) because Library.symbol_struct_ret<T>
+// is generic - its body is re-parsed at each cross-module call site, and this
+// native must be visible there too, not just within ffi.kq itself.
+#native(function="ffi_symbol", id=0x1705)
+export fn __ffi_symbol(lib_id : int64, symbol_name : string) -> NativeAddress
+
+// ret_struct_type_id: 0 for every ordinary call (including a STRUCT/ARRAY
+// call ARGUMENT, which needs no declaration-time type - see cstruct<T>/
+// carray<T>'s own doc-comments, the CValue already carries its source
+// type_id); non-zero only for a Symbol built by Library.symbol_struct_ret<T>,
+// naming WHICH struct type a CType.STRUCT return means (the compact
+// ret_ctype int32 alone has no room to say that - see Symbol.call's
+// doc-comment).
+#native(function="ffi_call", id=0x1706)
+fn __ffi_call(lib_id : int64, func_ptr : NativeAddress, ret_ctype : int32, param_ctypes : array<int32>, args : array<CValue>, ret_struct_type_id : uint64) -> CValue
+
+// STRUCT/ARRAY marshalling (90-lang.ffi.md).
+// Internal bindings: cstruct<T>/carray<T>/CValue.as_struct<T>/as_array<T>
+// (below) are thin pure-Koloq wrappers over these, checking
+// CValue.__is_failure() and throwing FfiException - same shape as
+// Symbol.call/call_void wrapping __ffi_call. __ffi_unmarshal_struct/
+// __ffi_unmarshal_array also take a `probe : array<T,0>` (always empty)
+// purely so the native can read T's type_id off its stack type - same idiom
+// serialize.kq's deserialize<T> uses for __serialize_decode, needed here
+// too since T only appears in the return position of as_struct<T>/
+// as_array<T>, with no real T value to carry it. __ffi_marshal_struct/
+// __ffi_marshal_array need no such probe - T appears in a real `value`
+// parameter there.
+// Exported despite the `__` (internal-by-convention, not by enforcement)
+// naming: a GENERIC function's body is re-parsed at each cross-module call
+// site (serialize.kq's __serialize_encode/__serialize_decode hit this
+// exact issue first - see its own comment), so these must be visible to
+// every module that ends up re-parsing cstruct<T>/carray<T>/as_struct<T>/
+// as_array<T>'s bodies, not just to ffi.kq itself.
+#native(function="ffi_marshal_struct", id=0x1708)
+export fn __ffi_marshal_struct<T>(value : T) -> CValue
+
+#native(function="ffi_unmarshal_struct", id=0x1709)
+export fn __ffi_unmarshal_struct<T>(buf_id : int64, probe : array<T>) -> T
+
+#native(function="ffi_marshal_array", id=0x170A)
+export fn __ffi_marshal_array<T>(value : array<T>) -> CValue
+
+#native(function="ffi_unmarshal_array", id=0x170B)
+export fn __ffi_unmarshal_array<T>(buf_id : int64, probe : array<T>) -> array<T>
+
+// --- Exception ----------------------------------------------------------------
+
+/#
+FFI error: library not found/loadable, symbol absent, signature mismatch
+(arity or type), an incompatible marshaled type, or a native call failure.
+@since 1.0
+#/
+export class FfiException extends root.Exception {
+    /# Builds the FFI exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// --- CType -----------------------------------------------------------------------
+
+/#
+C type for FFI marshalling (maps the runtime's compact signature format).
+@since 1.0
+#/
+export enum CType {
+    VOID,
+    I8, I16, I32, I64,
+    U8, U16, U32, U64,
+    F32, F64,
+    BOOL,
+    STRING,
+    PTR,
+    STRUCT,
+    ARRAY,
+    OUT
+}
+
+fn __ctype_from_int(v : int32) -> enum CType {
+    if v == 1 {
+        return CType.I8
+    }
+    if v == 2 {
+        return CType.I16
+    }
+    if v == 3 {
+        return CType.I32
+    }
+    if v == 4 {
+        return CType.I64
+    }
+    if v == 5 {
+        return CType.U8
+    }
+    if v == 6 {
+        return CType.U16
+    }
+    if v == 7 {
+        return CType.U32
+    }
+    if v == 8 {
+        return CType.U64
+    }
+    if v == 9 {
+        return CType.F32
+    }
+    if v == 10 {
+        return CType.F64
+    }
+    if v == 11 {
+        return CType.BOOL
+    }
+    if v == 12 {
+        return CType.STRING
+    }
+    if v == 13 {
+        return CType.PTR
+    }
+    if v == 14 {
+        return CType.STRUCT
+    }
+    if v == 15 {
+        return CType.ARRAY
+    }
+    if v == 16 {
+        return CType.OUT
+    }
+    return CType.VOID
+}
+
+// Exported (like __ffi_marshal_struct/etc. above) because Library.symbol_struct_ret<T>
+// is generic - its body is re-parsed at each cross-module call site, and this helper
+// must be visible there too, not just within ffi.kq itself.
+export fn __ctypes_to_ints(params : array<enum CType>) -> array<int32> {
+    var result : array<int32> = []
+    var i : int32 = 0
+    while i < params.len() {
+        result.append(cast<int32>(params[i]))
+        i = i + 1
+    }
+    return result
+}
+
+// --- NativePtr -------------------------------------------------------------------
+
+/#
+The target of a native address: never instantiated. A pointer to it is an address in a native
+library's memory, which the VM never reads (spec 10.5).
+@since 1.0
+#/
+export struct __ffi_native {
+    unused : int8
+}
+
+/#
+An address in a native library's memory. The collector does not follow it, the compaction does
+not move it, a copy (`clone`, a message to an actor) keeps it as it is, and `serialize` refuses
+it: it means something in this process only.
+@since 1.0
+#/
+export typedef NativeAddress pointer<struct __ffi_native>
+
+#native(function="ffi_to_address", id=0x170E)
+fn __ffi_to_address(addr : uint64) -> NativeAddress
+
+#native(function="ffi_from_address", id=0x170F)
+fn __ffi_from_address(addr : NativeAddress) -> uint64
+
+/#
+Opaque native pointer: an address returned by/destined for native code. Not
+dereferenceable from Koloq - consistent with the language's strong typing
+(no raw memory access). It holds a `NativeAddress`: a copy of a `NativePtr` -
+`clone`, a message to an actor - keeps the same address, and `serialize` refuses
+it.
+@since 1.0
+#/
+export class NativePtr {
+    private var _addr : NativeAddress
+
+    /# Internal: use `null_ptr`/`CValue.as_ptr` instead. #/
+    fn init(addr : uint64) {
+        self._addr = __ffi_to_address(addr)
+    }
+
+    /# Whether the pointer is null. @returns `true` if null. #/
+    fn is_null() -> bool {
+        return self._addr == nil
+    }
+
+    /#
+    Internal to `lang.ffi`, not part of its API: the address, for the natives of this module. A
+    program does not call it; it is public because the module's functions outside the class
+    read it.
+    #/
+    fn __address() -> NativeAddress {
+        return self._addr
+    }
+}
+
+/#
+The null native pointer (to pass as a `NULL` argument).
+@returns  A null `NativePtr`.
+#/
+export fn null_ptr() -> NativePtr {
+    return NativePtr(0)
+}
+
+// --- CValue ----------------------------------------------------------------------
+
+/#
+Marshaled value exchanged with native code (a typed box: C type + value).
+@since 1.0
+#/
+export class CValue {
+    var _ctype : int32
+    var _int_val : int64
+    var _float_val : float64
+    var _str_val : string
+    var _ptr_val : uint64
+
+    /# Internal: use `cint`/`cfloat`/`cbool`/`cstring`/`cptr`/`Symbol.call` instead. #/
+    fn init(ctype : int32, int_val : int64, float_val : float64, str_val : string, ptr_val : uint64) {
+        self._ctype = ctype
+        self._int_val = int_val
+        self._float_val = float_val
+        self._str_val = str_val
+        self._ptr_val = ptr_val
+    }
+
+    // __ffi_call returns this sentinel (-1, not a valid CType ordinal) on
+    // any resolution/marshalling/call failure - checked by Symbol.call/
+    // call_void BEFORE this value is ever handed to user code.
+    fn __is_failure() -> bool {
+        return self._ctype == -1
+    }
+
+    /# C type of the value. @returns The `CType`. #/
+    fn ctype() -> enum CType {
+        return __ctype_from_int(self._ctype)
+    }
+
+    /#
+    Integer value (`I*`/`U*`/`BOOL` types).
+    @returns  The integer.
+    @throws FfiException  If the type is incompatible.
+    #/
+    fn as_int() -> int64 {
+        var c : enum CType = self.ctype()
+        if c != CType.I8 and c != CType.I16 and c != CType.I32 and c != CType.I64 and c != CType.U8 and c != CType.U16 and c != CType.U32 and c != CType.U64 and c != CType.BOOL {
+            throw FfiException()
+        }
+        return self._int_val
+    }
+
+    /#
+    Float value (`F32`/`F64`).
+    @returns  The float.
+    @throws FfiException  If the type is incompatible.
+    #/
+    fn as_float() -> float64 {
+        var c : enum CType = self.ctype()
+        if c != CType.F32 and c != CType.F64 {
+            throw FfiException()
+        }
+        return self._float_val
+    }
+
+    /#
+    Boolean value.
+    @returns  The boolean.
+    @throws FfiException  If the type is incompatible.
+    #/
+    fn as_bool() -> bool {
+        if self.ctype() != CType.BOOL {
+            throw FfiException()
+        }
+        return self._int_val != 0
+    }
+
+    /#
+    String value (`STRING`).
+    @returns  The string.
+    @throws FfiException  If the type is incompatible.
+    #/
+    fn as_string() -> string {
+        if self.ctype() != CType.STRING {
+            throw FfiException()
+        }
+        return self._str_val
+    }
+
+    /#
+    Opaque native pointer (`PTR`).
+    @returns  The `NativePtr`.
+    @throws FfiException  If the type is incompatible.
+    #/
+    fn as_ptr() -> NativePtr {
+        if self.ctype() != CType.PTR {
+            throw FfiException()
+        }
+        return NativePtr(self._ptr_val)
+    }
+
+    /#
+    Unmarshals a returned C struct into a Koloq struct.
+    @typeparam T  The expected struct type.
+    @returns      The struct value.
+    @throws FfiException  If this `CValue` is not a marshaled struct, or its
+                          buffer does not match `T`.
+    #/
+    fn as_struct<T>() -> T {
+        if self.ctype() != CType.STRUCT {
+            throw FfiException()
+        }
+        var probe : array<T> = []
+        // _ptr_val is the SOURCE type_id cstruct<T> stamped this buffer
+        // with (see native_ffi_marshal_struct) - reject a mismatched T
+        // here, in Koloq, before ever reinterpreting the raw bytes as T's
+        // shape (same "validate against T before decoding" order
+        // serialize.kq's deserialize<T> already uses for its own header).
+        var expected : uint64 = lang.rtti.type_of(probe).element_type().type_id()
+        if expected != self._ptr_val {
+            throw FfiException()
+        }
+        return __ffi_unmarshal_struct(self._int_val, probe)
+    }
+
+    /#
+    Unmarshals a returned C array into a Koloq array.
+    @typeparam T  The element type.
+    @returns      The array.
+    @throws FfiException  If this `CValue` is not a marshaled array, or its
+                          buffer's element type does not match `T`.
+    #/
+    fn as_array<T>() -> array<T> {
+        if self.ctype() != CType.ARRAY {
+            throw FfiException()
+        }
+        var probe : array<T> = []
+        // _ptr_val is the source ELEMENT type_id carray<T> stamped this
+        // buffer with (see native_ffi_marshal_array) - same reason as
+        // as_struct<T>'s check above.
+        var expected : uint64 = lang.rtti.type_of(probe).element_type().type_id()
+        if expected != self._ptr_val {
+            throw FfiException()
+        }
+        return __ffi_unmarshal_array(self._int_val, probe)
+    }
+}
+
+
+/# Marshals an integer. @param value The value. @param ctype The target integer `CType`. @returns The `CValue`. @throws FfiException when the value does not fit `ctype`. #/
+export fn cint(value : int64, ctype : enum CType) -> CValue {
+    if not __fits(value, ctype) {
+        throw FfiException()
+    }
+    return CValue(cast<int32>(ctype), value, 0.0, "", 0)
+}
+
+/# Whether `value` fits the C integer type `ctype` (spec 13.2 rule 1). #/
+fn __fits(value : int64, ctype : enum CType) -> bool {
+    if ctype == CType.I8 {
+        return value >= -128 and value <= 127
+    }
+    if ctype == CType.I16 {
+        return value >= -32_768 and value <= 32_767
+    }
+    if ctype == CType.I32 {
+        return value >= -2_147_483_648 and value <= 2_147_483_647
+    }
+    if ctype == CType.U8 {
+        return value >= 0 and value <= 255
+    }
+    if ctype == CType.U16 {
+        return value >= 0 and value <= 65_535
+    }
+    if ctype == CType.U32 {
+        return value >= 0 and value <= 4_294_967_295
+    }
+    return true
+}
+
+/# Marshals a float. @param value The value. @param ctype `F32` or `F64`. @returns The `CValue`. #/
+export fn cfloat(value : float64, ctype : enum CType) -> CValue {
+    return CValue(cast<int32>(ctype), 0, value, "", 0)
+}
+
+/# Marshals a boolean. @param value The value. @returns The `CValue`. #/
+export fn cbool(value : bool) -> CValue {
+    var iv : int64 = 0
+    if value {
+        iv = 1
+    }
+    return CValue(cast<int32>(CType.BOOL), iv, 0.0, "", 0)
+}
+
+/# Marshals a string (`char*`). @param value The string. @returns The `CValue`. #/
+export fn cstring(value : string) -> CValue {
+    return CValue(cast<int32>(CType.STRING), 0, 0.0, value, 0)
+}
+
+/# Marshals an opaque native pointer. @param ptr The `NativePtr`. @returns The `CValue`. #/
+export fn cptr(ptr : NativePtr) -> CValue {
+    return CValue(cast<int32>(CType.PTR), 0, 0.0, "", __ffi_from_address(ptr.__address()))
+}
+
+/#
+Builds an out-parameter box for a call argument the native function WRITES
+into (e.g. `sqlite3_open`'s `sqlite3 **ppDb`), as opposed to every other
+`c*` factory here, which builds a value the native function READS.
+
+Declare the corresponding `Library.symbol(...)` position as `CType.OUT`
+itself (not `inner`) - the runtime allocates a scratch C buffer sized for
+`inner`, passes its address, and after the call MUTATES this **same**
+`CValue` object in place to hold whatever the native function wrote there,
+readable afterward via the ordinary `as_int`/`as_float`/`as_ptr`/etc.
+accessors (its `ctype()` becomes `inner`).
+
+Because the mutation happens in place, the returned `CValue` MUST be kept
+in a variable and passed as that same variable - not as a throwaway inline
+expression, since there would be no way to read the written value back:
+```
+var out_db : CValue = out_param(CType.PTR)
+sym.call([cstring(path), out_db])
+var db_ptr : NativePtr = out_db.as_ptr()
+```
+`inner` is limited to a scalar type (`I8`..`PTR`) - not `VOID`/`STRUCT`/
+`ARRAY`/`OUT` itself.
+@param inner  The C type the native function will write.
+@returns      An out-parameter `CValue`, to pass as a call argument.
+@since 1.0
+#/
+export fn out_param(inner : enum CType) -> CValue {
+    return CValue(cast<int32>(CType.OUT), cast<int64>(inner), 0.0, "", 0)
+}
+
+/#
+Marshals a Koloq **struct** to the C layout.
+@typeparam T  The struct type.
+@param value  The struct value.
+@returns      The `CValue`.
+@throws FfiException  If `T` is not a struct, or a field (recursively) is
+                      not representable in C (array/map/class/pointer/
+                      variant/tuple field).
+#/
+export fn cstruct<T>(value : T) -> CValue {
+    var result : CValue = __ffi_marshal_struct(value)
+    if result.__is_failure() {
+        throw FfiException()
+    }
+    return result
+}
+
+/#
+Marshals a Koloq **array** to a contiguous C buffer.
+@typeparam T  The element type.
+@param value  The array.
+@returns      The `CValue`.
+@throws FfiException  If the element type is not representable in C, or
+                      `value` is null.
+#/
+export fn carray<T>(value : array<T>) -> CValue {
+    var result : CValue = __ffi_marshal_array(value)
+    if result.__is_failure() {
+        throw FfiException()
+    }
+    return result
+}
+
+// --- Symbol ----------------------------------------------------------------------
+
+/#
+Handle to a resolved native function, with its typed signature.
+@since 1.0
+#/
+export class Symbol {
+    var _lib_id : int64
+    private var _func_ptr : NativeAddress
+    var _ret : int32
+    var _params : array<int32>
+    // 0 for every Symbol built by the ordinary Library.symbol(...) factory;
+    // the Koloq type_id of the returned struct for one built by
+    // Library.symbol_struct_ret<T> instead - see __ffi_call's own comment.
+    var _ret_struct_type_id : uint64
+
+    /# Internal: use `Library.symbol`/`symbol_struct_ret` instead. #/
+    fn init(lib_id : int64, func_ptr : NativeAddress, ret : int32, params : array<int32>, ret_struct_type_id : uint64) {
+        self._lib_id = lib_id
+        self._func_ptr = func_ptr
+        self._ret = ret
+        self._params = params
+        self._ret_struct_type_id = ret_struct_type_id
+    }
+
+    /#
+    Calls the native function (with a return value). A `CType.STRUCT`/
+    `ARRAY` argument (built by `cstruct<T>`/`carray<T>`) is passed by value,
+    matching how C itself passes a struct/array argument - the `CValue`
+    already carries which Koloq type it came from, so nothing extra needs
+    declaring for an ARGUMENT position. A `CType.STRUCT` **return** is only
+    supported for a `Symbol` built by `Library.symbol_struct_ret<T>` (T names
+    the returned struct type - the plain `CType.STRUCT` ordinal alone can't).
+    `CType.ARRAY` as a return type is not supported: C has no array-by-value
+    return in the first place (an array parameter/return is always really a
+    pointer at the ABI level - use `CType.PTR` and `CValue.as_array<T>`'s
+    sibling `carray<T>`-shaped pointer convention for that case instead).
+    @param args  Marshaled arguments (`CValue`), matching the signature's types.
+    @returns     The marshaled return value.
+    @throws FfiException  If the arity/types do not match the signature, or
+                          the native call fails.
+    #/
+    fn call(args : array<CValue>) -> CValue {
+        var result : CValue = __ffi_call(self._lib_id, self._func_ptr, self._ret, self._params, args, self._ret_struct_type_id)
+        if result.__is_failure() {
+            throw FfiException()
+        }
+        return result
+    }
+
+    /#
+    Calls a native function with **no** return value (`ret == CType.VOID`).
+    @param args  Marshaled arguments.
+    @throws FfiException  If the signature or the call fails.
+    #/
+    fn call_void(args : array<CValue>) var {
+        var result : CValue = __ffi_call(self._lib_id, self._func_ptr, self._ret, self._params, args, self._ret_struct_type_id)
+        if result.__is_failure() {
+            throw FfiException()
+        }
+    }
+}
+
+// --- Library ---------------------------------------------------------------------
+
+/#
+Handle to a loaded native library.
+@since 1.0
+#/
+export exclusive class Library implements root.Closeable {
+    var _open : bool
+    var _id : int64
+    var _name : string
+
+    /# Internal: use `load` instead. #/
+    fn init(id : int64, name : string) {
+        self._open = true
+        self._id = id
+        self._name = name
+    }
+
+    /# Logical name of the library. @returns The name. #/
+    fn name() -> string {
+        self._check_open()
+        return self._name
+    }
+
+    /#
+    Resolves a symbol (function) with a **typed signature**.
+
+    A `CType.STRUCT`/`ARRAY` position in `params` is fully supported here -
+    pass a `cstruct<T>`/`carray<T>`-built `CValue` as that argument at the
+    call site, no extra declaration needed (it already carries which Koloq
+    type it came from). `ret` itself can be `CType.STRUCT` **only** via
+    `symbol_struct_ret<T>` below, never through this factory (this call
+    always builds a `Symbol` with no returned-struct type attached - see
+    `Symbol.call`'s own doc-comment) - and `CType.ARRAY` is never a valid
+    `ret` at all (see `Symbol.call`).
+    @param symbol_name  The symbol name exported by the library.
+    @param ret          C return type.
+    @param params       C parameter types, in order.
+    @returns            A callable `Symbol` handle.
+    @throws FfiException  If the symbol is not found.
+    #/
+    fn symbol(symbol_name : string, ret : enum CType, params : array<enum CType>) -> Symbol {
+        self._check_open()
+        var ptr : NativeAddress = __ffi_symbol(self._id, symbol_name)
+        if ptr == nil {
+            throw FfiException()
+        }
+        return Symbol(self._id, ptr, cast<int32>(ret), __ctypes_to_ints(params), 0)
+    }
+
+    /#
+    Resolves a symbol (function) that **returns a struct by value**.
+
+    Same as `symbol` above, except the returned `Symbol`'s `ret` is fixed to
+    `CType.STRUCT`, naming `T` as the concrete struct type the native
+    function returns - the missing piece `symbol`'s plain `CType.STRUCT`
+    can't express, since `ret`'s compact `CType` ordinal alone carries no
+    type identity. The resulting `CValue` from `Symbol.call` is unmarshaled
+    exactly like `cstruct<T>`'s own output - via `CValue.as_struct<T>()`,
+    with `T` the same struct type declared here.
+    @typeparam T    The struct type the native function returns by value.
+    @param symbol_name  The symbol name exported by the library.
+    @param params       C parameter types, in order.
+    @returns            A callable `Symbol` handle.
+    @throws FfiException  If the symbol is not found.
+    #/
+    fn symbol_struct_ret<T>(symbol_name : string, params : array<enum CType>) -> Symbol {
+        self._check_open()
+        var ptr : NativeAddress = __ffi_symbol(self._id, symbol_name)
+        if ptr == nil {
+            throw FfiException()
+        }
+        var probe : array<T> = []
+        var type_id : uint64 = lang.rtti.type_of(probe).element_type().type_id()
+        return Symbol(self._id, ptr, cast<int32>(CType.STRUCT), __ctypes_to_ints(params), type_id)
+    }
+
+    /#
+    Tests whether a symbol exists.
+    @param symbol_name  The symbol name.
+    @returns            `true` if present.
+    #/
+    fn has(symbol_name : string) -> bool {
+        self._check_open()
+        return __ffi_has(self._id, symbol_name)
+    }
+
+    /#
+    Closes the library (releases the native handle).
+    @throws FfiException  If closing fails.
+    #/
+    fn close() var {
+        self._check_open()
+        var ok : bool = __ffi_close(self._id)
+        if not ok {
+            throw FfiException()
+        }
+        self._open = false
+    }
+
+    // A library closed, or emptied by `mov` (all its fields zero), refuses to be used.
+    fn _check_open() {
+        if not self._open {
+            var e : FfiException = FfiException()
+            e.message = "the library is closed"
+            throw e
+        }
+    }
+}
+
+/#
+Loads a native shared library at runtime.
+@param name  Logical name (`"m"`, `"c"`) or full path.
+@returns     A `Library` handle.
+@throws FfiException  If the library is not found or cannot be loaded.
+#/
+export fn load(name : string) -> Library {
+    var id : int64 = __ffi_load(name)
+    if id < 0 {
+        throw FfiException()
+    }
+    return Library(id, name)
+}
+
+/#
+Tests whether a native library is available (loadable) without keeping it open.
+@param name  Logical name or path.
+@returns     `true` if it can be loaded.
+#/
+export fn is_available(name : string) -> bool {
+    return __ffi_is_available(name)
+}
+
+// --- callback(...) -----------------------------------------------------------
+
+// Not generic (no <T>), so - unlike __ffi_marshal_struct/__ffi_unmarshal_struct/
+// __ffi_marshal_array/__ffi_unmarshal_array above - this binding does not need
+// `export` to survive a cross-module call: that requirement is specific to a
+// GENERIC function body being re-parsed at each call site, which does not
+// apply here (same reasoning as __ffi_call above, which callback() mirrors).
+#native(function="ffi_callback", id=0x170C)
+fn __ffi_callback(f : fn(array<CValue>) -> CValue, ret_ctype : int32, param_ctypes : array<int32>) -> CValue
+
+/#
+Wraps a Koloq function as a C-callable function pointer, so it can be passed
+to a native library expecting a callback (e.g. `qsort`'s comparator).
+
+Scope (90-lang.ffi.md): the returned pointer is
+only valid for the duration of the native call that receives it - it must
+NOT be stored and invoked after that call returns (undefined behavior, NOT
+checked at runtime - see 90-lang.ffi.md for
+why: it would need real closures with a GC-tracked environment, not just a
+plumbing change). Invoking it from a thread other than the one that called
+`callback(...)` IS checked at runtime, though - refused with a clear
+diagnostic (stderr) and a zeroed return value, rather than silently
+corrupting VM state; still unsupported, just fails loud instead of
+undefined. `ret`/`params` cannot be `CType.STRUCT`/`CType.ARRAY` in this
+version.
+@param f       The Koloq function to expose, taking/returning marshaled
+               `CValue`s exactly like `Symbol.call`'s own `args`/return.
+@param ret     C return type of the callback (`CType.VOID` for none).
+@param params  C parameter types of the callback, in order.
+@returns       A `NativePtr` (function pointer) to pass as an FFI argument.
+@throws FfiException  If `ret`/`params` contains `CType.STRUCT`/`ARRAY`, or
+                      the native trampoline could not be built.
+@since 1.0
+#/
+export fn callback(f : fn(array<CValue>) -> CValue, ret : enum CType, params : array<enum CType>) -> NativePtr {
+    var result : CValue = __ffi_callback(f, cast<int32>(ret), __ctypes_to_ints(params))
+    if result.__is_failure() {
+        throw FfiException()
+    }
+    return result.as_ptr()
+}
+
+// --- read_bytes(...) - raw memory read, BLOB support --------------------------
+
+#native(function="ffi_read_bytes", id=0x170D)
+fn __ffi_read_bytes(ptr : NativeAddress, length : int32) -> array<uint8>
+
+/#
+Copies `length` raw bytes starting at `ptr` into a Koloq `array<uint8>`.
+
+A DELIBERATE, NARROW exception to this module's own "no raw memory
+exposed" rule (see the module header): unlike every other value in this
+module, this dereferences a `NativePtr` directly. Scoped to a bounded read
+from a `(pointer, length)` pair the caller already trusts - typically both
+just returned by the same native call (e.g. `sqlite3_column_blob`'s
+pointer paired with `sqlite3_column_bytes`' length) - not general pointer
+arithmetic, and no different in trust level from calling the native
+function that produced `ptr` in the first place. `ptr` is only valid for
+as long as the native library's own contract promises (e.g. until the next
+`sqlite3_step`/`reset`/`finalize` for a column blob) - read it before that.
+
+The other direction - passing Koloq bytes TO native code (e.g.
+`sqlite3_bind_blob`'s IN buffer) - needs no equivalent here: `carray<T>`
+for `T = uint8`, passed as a `CType.ARRAY` `Symbol.call` argument, already
+copies the bytes into an independent buffer before the call, so there is no
+raw pointer into the Koloq heap to expose in that direction.
+@param ptr     The native address to read from.
+@param length  Number of bytes to copy. A null `ptr` or non-positive
+               `length` yields an empty array.
+@returns       The copied bytes.
+@since 1.0
+#/
+export fn read_bytes(ptr : NativePtr, length : int32) -> array<uint8> {
+    return __ffi_read_bytes(ptr.__address(), length)
+}

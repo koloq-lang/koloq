@@ -1,0 +1,541 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Decimals with controlled precision, for monetary/financial calculations without binary
+rounding error. Explicit import (`import decimal`); nothing is flattened to the root
+namespace.
+
+Pure Koloq, no natives (per the spec's own decision #1): `Decimal` is a coefficient
+(`bigint.BigInt`, unbounded precision) plus a non-negative `scale` (number of decimal
+digits); the value is `coefficient x 10^(-scale)`. Depends on `bigint`,
+compiled before this module.
+
+Deviations from the spec's literal draft:
+- Internal fields are named `_coefficient`/`_scale` rather than bare `coefficient`/
+  `scale` — the public API already has a method named `scale()` (guide's own listing,
+  §4.4), and a field/method name collision is exactly the issue already documented for
+  `bigint`'s `sign`/`sign()`; naming the fields distinctly from the start avoids it.
+- `from_string`'s scientific-notation handling (`"1e3"`, decision-relevant example in
+  the spec's own §4.1) is interpreted as: parse mantissa digits and exponent, compute
+  `effective_scale = (fractional digit count) - exponent`; if that would be negative
+  (exponent large enough to push all fractional digits, and then some, into the
+  integer part), pad the coefficient with the corresponding power of ten instead and
+  clamp the stored scale to `0` — `scale` is documented as always `>= 0` (§4.4), so a
+  negative effective scale is never observable from outside the module.
+
+@since 1.0
+#/
+module decimal
+
+import bigint
+import root
+
+// --- Private helpers ---------------------------------------------------------------
+//
+// None of these construct `Decimal` — only `bigint.BigInt` — so none of them create the
+// free-function/self-class "Cycle between symbols" dependency documented in bigint.kq.
+// Declared before the class purely for readability (used throughout `from_string`).
+
+fn _is_decimal_digit(c : char) -> bool {
+    var code : int32 = cast<int32>(c)
+    return code >= 48 and code <= 57
+}
+
+fn _pow10(n : int32) -> bigint.BigInt {
+    return bigint.from_int(10).pow(cast<uint64>(n))
+}
+
+// Rounds `numerator / denominator` (both possibly negative; `denominator` never zero —
+// callers only ever pass a power of ten) to the nearest integer BigInt, per `mode`.
+// Works entirely in magnitude terms (`neg` tracks the sign of the true quotient) so it
+// does not need to assume `denominator` is positive.
+fn _round_div(numerator : bigint.BigInt, denominator : bigint.BigInt, mode : enum RoundingMode) -> bigint.BigInt {
+    var num_abs : bigint.BigInt = numerator.abs()
+    var den_abs : bigint.BigInt = denominator.abs()
+    var q_abs : bigint.BigInt = num_abs.div(den_abs)
+    var r_abs : bigint.BigInt = num_abs.rem(den_abs)
+    var neg : bool = numerator.sign() != denominator.sign()
+    if r_abs.sign() == 0 {
+        if neg {
+            return q_abs.negate()
+        }
+        return q_abs
+    }
+    var round_up_magnitude : bool = false
+    if mode == RoundingMode.DOWN {
+        round_up_magnitude = false
+    } else if mode == RoundingMode.UP {
+        round_up_magnitude = true
+    } else if mode == RoundingMode.FLOOR {
+        round_up_magnitude = neg
+    } else if mode == RoundingMode.CEILING {
+        round_up_magnitude = not neg
+    } else {
+        // HALF_UP / HALF_EVEN: compare 2*|r| to |denominator|.
+        var twice_r : bigint.BigInt = r_abs.add(r_abs)
+        var cmp : enum root.Ordering = twice_r.compare(den_abs)
+        if cmp == root.Ordering.LESS {
+            round_up_magnitude = false
+        } else if cmp == root.Ordering.GREATER {
+            round_up_magnitude = true
+        } else {
+            // Exact tie.
+            if mode == RoundingMode.HALF_UP {
+                round_up_magnitude = true
+            } else {
+                // HALF_EVEN: round to the neighbor with an even last digit.
+                var parity : bigint.BigInt = q_abs.mod_euclid(bigint.from_int(2))
+                round_up_magnitude = parity.sign() != 0
+            }
+        }
+    }
+    var result_abs : bigint.BigInt = q_abs
+    if round_up_magnitude {
+        result_abs = q_abs.add(bigint.from_int(1))
+    }
+    if neg {
+        return result_abs.negate()
+    }
+    return result_abs
+}
+
+// --- RoundingMode --------------------------------------------------------------------
+
+/#
+Rounding strategy applied when a result does not fit in the requested scale.
+@since 1.0
+#/
+export enum RoundingMode {
+    /# Round to nearest; ties move away from zero (`2.5 -> 3`). #/
+    HALF_UP   = 0,
+    /# Round to nearest; ties move to the nearest even digit ("banker's rounding":
+       `2.5 -> 2`, `3.5 -> 4`). #/
+    HALF_EVEN = 1,
+    /# Truncate toward zero (`2.7 -> 2`, `-2.7 -> -2`). #/
+    DOWN      = 2,
+    /# Move away from zero (`2.1 -> 3`, `-2.1 -> -3`). #/
+    UP        = 3,
+    /# Toward `-Infinity` (`2.7 -> 2`, `-2.1 -> -3`). #/
+    FLOOR     = 4,
+    /# Toward `+Infinity` (`2.1 -> 3`, `-2.7 -> -2`). #/
+    CEILING   = 5
+}
+
+// --- Decimal ---------------------------------------------------------------------
+
+/#
+Immutable decimal value (integer coefficient x 10^-scale). Every operation returns a
+new `Decimal`.
+@since 1.0
+#/
+export class Decimal implements root.Comparable<Decimal>, root.Equatable<Decimal>, root.Printable {
+    var _coefficient : bigint.BigInt
+    var _scale : int32
+
+    fn init(coefficient : bigint.BigInt, scale : int32) {
+        self._coefficient = coefficient
+        self._scale = scale
+    }
+
+    /#
+    Builds an exact decimal from an integer (`scale = 0`).
+    @param i  The integer value.
+    @returns  The decimal representing `i`.
+    #/
+    static fn from_int(i : int64) -> Decimal {
+        return Decimal(bigint.from_int(i), 0)
+    }
+
+    /#
+    Parses a textual decimal representation (e.g. `"19.99"`, `"-0.005"`, `"1e3"`). The
+    scale is derived from the number of fractional digits written (`"1.50"` ->
+    `scale = 2`); a scientific-notation exponent shifts it (see the module header for
+    the exact rule when the exponent pushes the effective scale negative).
+    @param s  The string to parse.
+    @returns  The corresponding exact decimal.
+    @throws DecimalException  If `s` is not a valid decimal literal.
+    #/
+    static fn from_string(s : string) -> Decimal {
+        var slen : int32 = s.len()
+        if slen == 0 {
+            var e : DecimalException = DecimalException()
+            e.message = "'" + s + "' is not a decimal number"
+            throw e
+        }
+        var idx : int32 = 0
+        var neg : bool = false
+        var c0 : char = s[0]
+        if c0 == '+' {
+            idx = 1
+        } else if c0 == '-' {
+            neg = true
+            idx = 1
+        }
+        if idx >= slen {
+            var e : DecimalException = DecimalException()
+            e.message = "'" + s + "' is not a decimal number"
+            throw e
+        }
+
+        var dot_idx : int32 = -1
+        var mantissa_end : int32 = slen
+        var exp_start : int32 = -1
+        var i : int32 = idx
+        while i < slen {
+            var c : char = s[i]
+            if c == '.' {
+                if dot_idx >= 0 {
+                    var e : DecimalException = DecimalException()
+                    e.message = "'" + s + "' is not a decimal number"
+                    throw e
+                }
+                dot_idx = i
+            } else if c == 'e' or c == 'E' {
+                mantissa_end = i
+                exp_start = i + 1
+                break
+            } else if not _is_decimal_digit(c) {
+                var e : DecimalException = DecimalException()
+                e.message = "'" + s + "' is not a decimal number"
+                throw e
+            }
+            i = i + 1
+        }
+        if mantissa_end <= idx {
+            var e : DecimalException = DecimalException()
+            e.message = "'" + s + "' is not a decimal number"
+            throw e
+        }
+
+        var int_part : string = ""
+        var frac_part : string = ""
+        if dot_idx >= 0 {
+            int_part = s[idx:dot_idx]
+            frac_part = s[(dot_idx + 1):mantissa_end]
+        } else {
+            int_part = s[idx:mantissa_end]
+        }
+        if int_part.len() == 0 and frac_part.len() == 0 {
+            var e : DecimalException = DecimalException()
+            e.message = "'" + s + "' is not a decimal number"
+            throw e
+        }
+
+        var exponent : int32 = 0
+        if exp_start >= 0 {
+            if exp_start >= slen {
+                var e : DecimalException = DecimalException()
+                e.message = "'" + s + "' is not a decimal number"
+                throw e
+            }
+            var exp_idx : int32 = exp_start
+            var exp_neg : bool = false
+            if s[exp_idx] == '+' {
+                exp_idx = exp_idx + 1
+            } else if s[exp_idx] == '-' {
+                exp_neg = true
+                exp_idx = exp_idx + 1
+            }
+            if exp_idx >= slen {
+                var e : DecimalException = DecimalException()
+                e.message = "'" + s + "' is not a decimal number"
+                throw e
+            }
+            var exp_digits : string = s[exp_idx:slen]
+            var exp_val : int32 = 0
+            var k : int32 = 0
+            while k < exp_digits.len() {
+                var ec : char = exp_digits[k]
+                if not _is_decimal_digit(ec) {
+                    var e : DecimalException = DecimalException()
+                    e.message = "'" + s + "' is not a decimal number"
+                    throw e
+                }
+                exp_val = exp_val * 10 + (cast<int32>(ec) - 48)
+                k = k + 1
+            }
+            if exp_neg {
+                exponent = -exp_val
+            } else {
+                exponent = exp_val
+            }
+        }
+
+        var digits : string = int_part + frac_part
+        var magnitude : bigint.BigInt = bigint.from_string(digits)
+        if neg {
+            magnitude = magnitude.negate()
+        }
+
+        var effective_scale : int32 = frac_part.len() - exponent
+        if effective_scale < 0 {
+            magnitude = magnitude.mul(_pow10(-effective_scale))
+            effective_scale = 0
+        }
+        return Decimal(magnitude, effective_scale)
+    }
+
+    // --- Arithmetic (exact) ---
+
+    /#
+    Exact addition (the result's scale is `max(self.scale, other.scale)`).
+    @param other  The right-hand operand.
+    @returns      `self + other`.
+    #/
+    fn add(other : Decimal) -> Decimal {
+        var target_scale : int32 = self._scale
+        if other._scale > target_scale {
+            target_scale = other._scale
+        }
+        var a : bigint.BigInt = self._scaled_coefficient(target_scale)
+        var b : bigint.BigInt = other._scaled_coefficient(target_scale)
+        return Decimal(a.add(b), target_scale)
+    }
+
+    /#
+    Exact subtraction.
+    @param other  The right-hand operand.
+    @returns      `self - other`.
+    #/
+    fn sub(other : Decimal) -> Decimal {
+        var negated_other : Decimal = Decimal(other._coefficient.negate(), other._scale)
+        return self.add(negated_other)
+    }
+
+    /#
+    Exact multiplication (the result's scale is `self.scale + other.scale`).
+    @param other  The right-hand operand.
+    @returns      `self * other`.
+    #/
+    fn mul(other : Decimal) -> Decimal {
+        return Decimal(self._coefficient.mul(other._coefficient), self._scale + other._scale)
+    }
+
+    /#
+    Division with controlled rounding. Unlike `+ - *`, the quotient may be
+    non-terminating (`1 / 3`), so `scale` and `mode` bound the result.
+    @param other  The divisor.
+    @param scale  Number of decimals in the quotient (`>= 0`).
+    @param mode   Rounding mode applied.
+    @returns      `self / other` rounded to `scale` decimals.
+    @throws DivisionByZeroException  If `other` is zero.
+    @throws DecimalException         If `scale < 0`.
+    #/
+    fn div(other : Decimal, scale : int32, mode : enum RoundingMode) -> Decimal {
+        if other._coefficient.sign() == 0 {
+            var e : root.DivisionByZeroException = root.DivisionByZeroException()
+            e.message = "division by zero"
+            throw e
+        }
+        if scale < 0 {
+            var e : DecimalException = DecimalException()
+            e.message = "div: the scale {scale} is negative"
+            throw e
+        }
+        var numerator : bigint.BigInt = self._coefficient.mul(_pow10(scale + other._scale))
+        var denominator : bigint.BigInt = other._coefficient.mul(_pow10(self._scale))
+        var result_coeff : bigint.BigInt = _round_div(numerator, denominator, mode)
+        return Decimal(result_coeff, scale)
+    }
+
+    // --- Comparison ---
+
+    /#
+    Three-way comparison, by numeric value (`"1.0"` and `"1.00"` are `EQUAL`,
+    regardless of scale).
+    @param other  The value to compare against.
+    @returns      `Ordering.LESS`, `Ordering.EQUAL`, or `Ordering.GREATER`.
+    #/
+    fn compare(other : Decimal) -> enum root.Ordering {
+        var target_scale : int32 = self._scale
+        if other._scale > target_scale {
+            target_scale = other._scale
+        }
+        var a : bigint.BigInt = self._scaled_coefficient(target_scale)
+        var b : bigint.BigInt = other._scaled_coefficient(target_scale)
+        return a.compare(b)
+    }
+
+    /#
+    Exact equality, taking scale into account (`"1.0"` and `"1.00"` are different).
+    Useful for serialization/round-trip tests.
+    @param other  The value to compare against.
+    @returns      `true` if same value AND same scale.
+    #/
+    fn equals_exact(other : Decimal) -> bool {
+        return self._scale == other._scale and self._coefficient.equals(other._coefficient)
+    }
+
+    // --- Formatting and access ---
+
+    /#
+    Rounds to a given scale according to a mode.
+    @param scale  Target number of decimals (`>= 0`).
+    @param mode   Rounding mode.
+    @returns      A new value rounded to `scale` decimals.
+    @throws DecimalException  If `scale < 0`.
+    #/
+    fn round(scale : int32, mode : enum RoundingMode) -> Decimal {
+        if scale < 0 {
+            var e : DecimalException = DecimalException()
+            e.message = "round: the scale {scale} is negative"
+            throw e
+        }
+        if scale >= self._scale {
+            return Decimal(self._scaled_coefficient(scale), scale)
+        }
+        var denom : bigint.BigInt = _pow10(self._scale - scale)
+        var result_coeff : bigint.BigInt = _round_div(self._coefficient, denom, mode)
+        return Decimal(result_coeff, scale)
+    }
+
+    /#
+    Current scale (number of decimals stored).
+    @returns  The number of decimals (`>= 0`).
+    #/
+    fn scale() -> int32 {
+        return self._scale
+    }
+
+    /#
+    Absolute value.
+    @returns  `|self|`.
+    #/
+    fn abs() -> Decimal {
+        return Decimal(self._coefficient.abs(), self._scale)
+    }
+
+    /#
+    Exact textual representation, preserving the scale's trailing zeros (`"19.99"`).
+    @returns  The decimal string.
+    #/
+    fn to_string() -> string {
+        var sign_str : string = ""
+        if self._coefficient.sign() < 0 {
+            sign_str = "-"
+        }
+        var digits : string = self._coefficient.abs().to_string()
+        if self._scale == 0 {
+            return sign_str + digits
+        }
+        while digits.len() <= self._scale {
+            digits = "0" + digits
+        }
+        var split : int32 = digits.len() - self._scale
+        var int_part : string = digits[0:split]
+        var frac_part : string = digits[split:digits.len()]
+        return sign_str + int_part + "." + frac_part
+    }
+
+    /#
+    Conversion to `float64`.
+
+    Lossy conversion: the exact decimal value may not be representable in binary.
+    Reserve for approximate display or interoperability, never for monetary
+    calculations.
+    @returns  The closest floating-point approximation.
+    #/
+    fn to_float() -> float64 {
+        var digits : string = self._coefficient.abs().to_string()
+        var value : float64 = 0
+        var i : int32 = 0
+        while i < digits.len() {
+            var d : int32 = cast<int32>(digits[i]) - 48
+            value = value * 10 + cast<float64>(d)
+            i = i + 1
+        }
+        var divisor : float64 = 1
+        var j : int32 = 0
+        while j < self._scale {
+            divisor *= 10
+            j = j + 1
+        }
+        value /= divisor
+        if self._coefficient.sign() < 0 {
+            value = -value
+        }
+        return value
+    }
+
+    // Coefficient re-expressed at `target_scale` (>= self._scale) by padding with the
+    // matching power of ten. Private: returns a BigInt, not a Decimal, so no cycle.
+    fn _scaled_coefficient(target_scale : int32) -> bigint.BigInt {
+        if target_scale == self._scale {
+            return self._coefficient
+        }
+        return self._coefficient.mul(_pow10(target_scale - self._scale))
+    }
+
+    // --- Operators (delegate to the named methods) ---
+
+    /# @returns `self + other` (= `add`). #/
+    operator +(other : Decimal) -> Decimal {
+        return self.add(other)
+    }
+
+    /# @returns `self - other` (= `sub`). #/
+    operator -(other : Decimal) -> Decimal {
+        return self.sub(other)
+    }
+
+    /# @returns `-self`, at the same scale. #/
+    operator - () -> Decimal {
+        return Decimal(self._coefficient.negate(), self._scale)
+    }
+
+    /# @returns `self * other` (= `mul`). #/
+    operator *(other : Decimal) -> Decimal {
+        return self.mul(other)
+    }
+
+    /# Numeric equality (`"1.0" == "1.00"`). #/
+    operator ==(other : Decimal) -> bool {
+        return self.compare(other) == root.Ordering.EQUAL
+    }
+
+    /# Numeric inequality. #/
+    operator !=(other : Decimal) -> bool {
+        return self.compare(other) != root.Ordering.EQUAL
+    }
+
+    /# Strictly less than. #/
+    operator <(other : Decimal) -> bool {
+        return self.compare(other) == root.Ordering.LESS
+    }
+
+    /# Strictly greater than. #/
+    operator >(other : Decimal) -> bool {
+        return self.compare(other) == root.Ordering.GREATER
+    }
+
+    /# Less than or equal. #/
+    operator <=(other : Decimal) -> bool {
+        return self.compare(other) != root.Ordering.GREATER
+    }
+
+    /# Greater than or equal. #/
+    operator >=(other : Decimal) -> bool {
+        return self.compare(other) != root.Ordering.LESS
+    }
+    /#
+    The text of this value, its `to_string()`: `"{x}"` and `cast<string>(x)` write it.
+    @returns The text.
+    @since 1.0
+    #/
+    operator string () -> string {
+        return self.to_string()
+    }
+}
+
+// --- Exception -----------------------------------------------------------------------
+
+/#
+Decimal-domain error: unparsable input, invalid scale, precision overflow, or
+non-finite float.
+@since 1.0
+#/
+export class DecimalException extends root.Exception {
+    fn init() {
+        super.init()
+    }
+}

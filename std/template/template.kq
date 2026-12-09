@@ -1,0 +1,536 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Runtime text template engine: variable substitution, conditions and loops over a
+`encoding.json.JsonValue` context. Explicit module: `import template`.
+
+A template is analyzed once (`compile`, delimiter `@{ ... }`) into a tree of nodes
+(literal text / substitution / if / for), then `render`ed as many times as needed
+with different contexts - the classic compile/render split (Go `text/template`,
+Jinja). Pure Koloq, no natives: `text.StringBuilder` accumulates the rendered
+output, and the render context reuses `encoding.json.JsonValue` rather than
+introducing a third tree type (see json.md/toml.md's own `Value` trees).
+
+Design notes:
+- Substituting an ARRAY or OBJECT value directly (`@{ list }`, not iterated by a
+  `for`) throws `TemplateException` - those kinds have no textual form, and
+  materializing one (e.g. as JSON) would be a silent surprise.
+- A condition on a non-boolean value is not a render error: ANY value has a
+  Jinja-style truthiness (`false`/`null`/`0`/empty string/empty array/empty
+  object -> false, everything else -> true), so `@{ if cond }` accepts any
+  value.
+- Parse/render errors carry no position (line/column) information -
+  `TemplateException` is a single, undifferentiated class.
+
+@since 1.0
+#/
+module template
+
+import root
+import stdext
+import text
+import encoding.json
+
+/#
+Template error: a malformed pattern at compile time (unclosed `@{`, an orphan
+`@{ end }`/`@{ else }`, an unknown keyword), or a render-time error (a missing
+context variable, iterating a non-array, substituting an array/object value).
+@since 1.0
+#/
+export class TemplateException extends root.Exception {
+    /# Builds the template exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Output escaping mode applied to values substituted by `@{ name }`.
+@since 1.0
+#/
+export enum EscapeMode {
+    NONE = 0,   // no escaping (default) - raw text output
+    HTML = 1    // escapes < > & " ' - safe HTML output from untrusted data
+}
+
+// ---------------------------------------------------------------------------
+// AST - a parsed template is a tree of Node, a sum type with one case per
+// construct: a literal text, a substitution of a dotted path, an `if` and its
+// two branches, a `for` and its loop variable. `if` and `for` hold their
+// bodies through arrays, which makes the tree.
+//
+// Exported only because `Template.nodes`, a field of the exported `Template`
+// class, holds it: the type of an exported class's field is exported too.
+// ---------------------------------------------------------------------------
+/#
+(internal) A node of a parsed template. It is not part of the module's API:
+nothing outside `template` builds or reads one.
+@since 1.0
+#/
+export typedef Node variant<
+    struct Text { text : string },
+    struct Sub { path : array<string> },
+    struct If { path : array<string>, body : array<Node>, else_body : array<Node> },
+    struct For { var_name : string, path : array<string>, body : array<Node> }
+>
+
+fn text_node(s : string) -> Node {
+    return Node.Text { text: s }
+}
+
+fn sub_node(path : array<string>) -> Node {
+    return Node.Sub { path: path }
+}
+
+fn if_node(cond : array<string>, then_body : array<Node>, else_body : array<Node>) -> Node {
+    return Node.If { path: cond, body: then_body, else_body: else_body }
+}
+
+fn for_node(vn : string, list_path : array<string>, body : array<Node>) -> Node {
+    return Node.For { var_name: vn, path: list_path, body: body }
+}
+
+// ---------------------------------------------------------------------------
+// Dotted-path parsing/validation, shared by substitution, `if` and `for`.
+// ---------------------------------------------------------------------------
+
+fn is_ident_char(c : string) -> bool {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
+}
+
+// Validates and splits a dotted identifier path ("user.email" -> ["user", "email"]).
+fn parse_path(s : string) -> array<string> {
+    if s.len() == 0 {
+        throw TemplateException()
+    }
+    var segs : array<string> = s.split(".")
+    var i : int32 = 0
+    var n : int32 = segs.len()
+    while i < n {
+        var seg : string = segs[i]
+        if seg.len() == 0 {
+            throw TemplateException()
+        }
+        var j : int32 = 0
+        var slen : int32 = seg.len()
+        while j < slen {
+            var c : string = seg[j:j + 1]
+            if not is_ident_char(c) {
+                throw TemplateException()
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return segs
+}
+
+// Parsed "for <var> in <path>" tag header - kept as its own struct/function
+// (rather than inlined into `parse_sequence`) to keep that method's own local
+// variable count small.
+struct ForHeader {
+    var_name : string,
+    list_path : array<string>
+}
+
+fn parse_for_header(content : string) -> struct ForHeader {
+    var rest : string = content.substring(3, content.len()).trim()
+    var in_idx16 : int32 = rest.find(" in ")
+    if in_idx16 < 0 {
+        throw TemplateException()
+    }
+    var in_idx : int32 = cast<int32>(in_idx16)
+    var vn : string = rest.substring(0, in_idx).trim()
+    var list_src : string = rest.substring(in_idx + 4, rest.len()).trim()
+    if vn.len() == 0 {
+        throw TemplateException()
+    }
+    var vj : int32 = 0
+    var vlen : int32 = vn.len()
+    while vj < vlen {
+        var vc : string = vn[vj:vj + 1]
+        if not is_ident_char(vc) {
+            throw TemplateException()
+        }
+        vj = vj + 1
+    }
+    return { var_name: vn, list_path: parse_path(list_src) }
+}
+
+// ---------------------------------------------------------------------------
+// Parser - single-pass recursive descent over the source text. Not exported.
+// ---------------------------------------------------------------------------
+
+class _Parser {
+    var src : string
+    var pos : int32
+
+    fn init(source : string) var {
+        self.src = source
+        self.pos = 0
+    }
+
+    fn at_end() -> bool {
+        return self.pos >= self.src.len()
+    }
+
+    // Scans literal text up to (not including) the next unescaped "@{",
+    // resolving the "@@{" -> "@{" escape. Leaves the cursor at the tag start
+    // (or at end of input if none is found).
+    fn scan_literal() var -> string {
+        var open_tag : string = "@{{"
+        var open_tag_esc : string = "@@{{"
+        var n : int32 = self.src.len()
+        // Each run up to an `@` copied as one slice, the pieces joined once (a
+        // character at a time copied the text built so far: quadratic).
+        var out : array<string> = []
+        var run : int32 = self.pos
+        var scanning : bool = true
+        while scanning {
+            if self.pos >= n {
+                scanning = false
+            } else if self.src.char_at(self.pos) != '@' {
+                self.pos = self.pos + 1
+            } else if self.pos + 3 <= n and self.src[self.pos:self.pos + 3] == open_tag_esc {
+                out.append(self.src[run:self.pos])
+                out.append(open_tag)
+                self.pos = self.pos + 3
+                run = self.pos
+            } else if self.pos + 2 <= n and self.src[self.pos:self.pos + 2] == open_tag {
+                scanning = false
+            } else {
+                self.pos = self.pos + 1
+            }
+        }
+        out.append(self.src[run:self.pos])
+        return out.join("")
+    }
+
+    // Reads a "@{ ... }" tag (the cursor must be positioned at "@{"), returns
+    // its trimmed content, and advances the cursor past the closing "}".
+    fn read_tag() var -> string {
+        var n : int32 = self.src.len()
+        self.pos = self.pos + 2
+        var start : int32 = self.pos
+        var found : bool = false
+        while self.pos < n and not found {
+            var c : string = self.src[self.pos:self.pos + 1]
+            if c == "}}" {
+                found = true
+            } else {
+                self.pos = self.pos + 1
+            }
+        }
+        if not found {
+            throw TemplateException()
+        }
+        var content : string = self.src[start:self.pos]
+        self.pos = self.pos + 1
+        return content.trim()
+    }
+
+    // Reads a tag WITHOUT consuming it - used to peek for the "else"/"end"
+    // markers that terminate the CALLER's body rather than starting a new
+    // construct. Returns the trimmed content; the cursor is restored.
+    fn peek_tag() var -> string {
+        var saved : int32 = self.pos
+        var content : string = self.read_tag()
+        self.pos = saved
+        return content
+    }
+
+    // Parses a sequence of nodes until end-of-input or an unconsumed "else"/
+    // "end" tag, which is left in place for the caller (an `if`/`for` body, or
+    // the top level) to interpret.
+    fn parse_sequence() var -> array<Node> {
+        var nodes : array<Node> = []
+        var going : bool = true
+        while going {
+            var literal : string = self.scan_literal()
+            if literal.len() > 0 {
+                nodes.append(text_node(literal))
+            }
+            if self.at_end() {
+                going = false
+            } else {
+                var content : string = self.peek_tag()
+                if content == "end" or content == "else" {
+                    going = false
+                } else {
+                    if content == "if" or content.starts_with("if ") {
+                        _ = self.read_tag()
+                        var cond : array<string> = parse_path(content.substring(2, content.len()).trim())
+                        var then_body : array<Node> = self.parse_sequence()
+                        if self.at_end() {
+                            throw TemplateException()
+                        }
+                        var closer : string = self.read_tag()
+                        var else_body : array<Node> = []
+                        if closer == "else" {
+                            else_body = self.parse_sequence()
+                            if self.at_end() {
+                                throw TemplateException()
+                            }
+                            var closer2 : string = self.read_tag()
+                            if closer2 != "end" {
+                                throw TemplateException()
+                            }
+                        } else {
+                            if closer != "end" {
+                                throw TemplateException()
+                            }
+                        }
+                        nodes.append(if_node(cond, then_body, else_body))
+                    } else {
+                        if content == "for" or content.starts_with("for ") {
+                            _ = self.read_tag()
+                            var fh : struct ForHeader = parse_for_header(content)
+                            var body : array<Node> = self.parse_sequence()
+                            if self.at_end() {
+                                throw TemplateException()
+                            }
+                            var closer3 : string = self.read_tag()
+                            if closer3 != "end" {
+                                throw TemplateException()
+                            }
+                            nodes.append(for_node(fh.var_name, fh.list_path, body))
+                        } else {
+                            _ = self.read_tag()
+                            var path : array<string> = parse_path(content)
+                            nodes.append(sub_node(path))
+                        }
+                    }
+                }
+            }
+        }
+        return nodes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering.
+// ---------------------------------------------------------------------------
+
+// Jinja-style truthiness: false/null/0/empty string/empty array/empty object
+// are falsy, everything else is truthy (spec §9, decision #8).
+fn is_truthy(v : encoding.json.JsonValue) -> bool {
+    if v.is_null() {
+        return false
+    }
+    if v.is_bool() {
+        return v.as_bool()
+    }
+    if v.is_int() {
+        return v.as_int() != 0
+    }
+    if v.is_float() {
+        return v.as_float() != 0.0
+    }
+    if v.is_string() {
+        return v.as_string().len() > 0
+    }
+    // ARRAY or OBJECT.
+    return v.len() > 0
+}
+
+// Resolves a dotted path against a context, descending through nested objects.
+fn resolve_path(ctx : encoding.json.JsonValue, path : array<string>) -> encoding.json.JsonValue {
+    var cur : encoding.json.JsonValue = ctx
+    var i : int32 = 0
+    var n : int32 = path.len()
+    while i < n {
+        var seg : string = path[i]
+        if not cur.is_object() {
+            throw TemplateException()
+        }
+        if not cur.has(seg) {
+            throw TemplateException()
+        }
+        cur = cur[seg]
+        i = i + 1
+    }
+    return cur
+}
+
+// Each run that needs no escape copied as one slice, the pieces joined once (a
+// character at a time copied the text built so far: quadratic).
+fn html_escape(s : string) -> string {
+    var parts : array<string> = []
+    var n : int32 = s.len()
+    var run : int32 = 0
+    var i : int32 = 0
+    while i < n {
+        var c : char = s.char_at(i)
+        var e : string = ""
+        if c == '<' {
+            e = "&lt;"
+        } else if c == '>' {
+            e = "&gt;"
+        } else if c == '&' {
+            e = "&amp;"
+        } else if c == '"' {
+            e = "&quot;"
+        } else if c == '\'' {
+            e = "&#39;"
+        }
+        if e != "" {
+            parts.append(s[run:i])
+            parts.append(e)
+            run = i + 1
+        }
+        i = i + 1
+    }
+    if run == 0 {
+        return s
+    }
+    parts.append(s[run:n])
+    return parts.join("")
+}
+
+// Textual form of a scalar substituted by "@{ name }". ARRAY/OBJECT are not
+// representable this way (see module header, deviations) and throw.
+fn value_to_text(v : encoding.json.JsonValue) -> string {
+    if v.is_null() {
+        return ""
+    }
+    if v.is_bool() {
+        if v.as_bool() {
+            return "true"
+        }
+        return "false"
+    }
+    if v.is_int() {
+        var iv : int64 = v.as_int()
+        return "{iv}"
+    }
+    if v.is_float() {
+        var fv : float64 = v.as_float()
+        return "{fv}"
+    }
+    if v.is_string() {
+        return v.as_string()
+    }
+    throw TemplateException()
+}
+
+// Builds the context for one "for" iteration: a fresh OBJECT holding every key
+// of `parent` (individually re-set, not aliased - JsonValue's array fields are
+// shared references, see json.kq, so `child.obj_keys = parent.obj_keys` would
+// corrupt the parent when the loop variable is appended) plus `var_name` bound
+// to `elem` (shadowing an outer variable of the same name, if any).
+fn make_loop_ctx(parent : encoding.json.JsonValue, var_name : string, elem : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    var child : encoding.json.JsonValue = encoding.json.json_object()
+    var keys : array<string> = parent.keys()
+    var i : int32 = 0
+    var n : int32 = keys.len()
+    while i < n {
+        var k : string = keys[i]
+        child.set(k, parent[k])
+        i = i + 1
+    }
+    child.set(var_name, elem)
+    return child
+}
+
+// Renders a node sequence into `sb`. Self-recursive (rather than split into a
+// mutually-recursive pair of free functions) because the compiler's
+// declaration-dependency sort rejects a cycle across two mutually-recursive
+// free functions - the same constraint documented in encoding.json's
+// `write_value`/`parse_value`.
+fn render_nodes(nodes : array<Node>, ctx : encoding.json.JsonValue, escape : enum EscapeMode, var sb : text.StringBuilder) {
+    for var node in nodes {
+        match (node) {
+            Node.Text: sb.append(node.text)
+            Node.Sub: {
+                var s : string = value_to_text(resolve_path(ctx, node.path))
+                if escape == EscapeMode.HTML {
+                    s = html_escape(s)
+                }
+                sb.append(s)
+            }
+            Node.If: {
+                if is_truthy(resolve_path(ctx, node.path)) {
+                    render_nodes(node.body, ctx, escape, sb)
+                } else {
+                    render_nodes(node.else_body, ctx, escape, sb)
+                }
+            }
+            Node.For: {
+                var list_v : encoding.json.JsonValue = resolve_path(ctx, node.path)
+                if not list_v.is_array() {
+                    throw TemplateException()
+                }
+                for var elem in list_v {
+                    render_nodes(node.body, make_loop_ctx(ctx, node.var_name, elem), escape, sb)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API.
+// ---------------------------------------------------------------------------
+
+/#
+A parsed, validated template pattern, ready to be rendered as many times as
+needed with different contexts.
+
+Obtained via `template.compile(...)`.
+@since 1.0
+#/
+export class Template {
+    var nodes : array<Node>
+    var escape_mode : enum EscapeMode
+
+    /# Builds an empty template (use `compile` to obtain a real one). #/
+    fn init() {
+        self.nodes = []
+        self.escape_mode = EscapeMode.NONE
+    }
+
+    /#
+    Renders the pattern with the given context and returns the produced string.
+    @param ctx  The render context: an `encoding.json.JsonValue` of kind OBJECT
+                (root variables available in the pattern).
+    @returns    The resulting string.
+    @throws TemplateException  If a variable is missing, or a value is
+                               incompatible with its use (iteration, substitution
+                               of an array/object).
+    #/
+    fn render(ctx : encoding.json.JsonValue) -> string {
+        if not ctx.is_object() {
+            throw TemplateException()
+        }
+        var sb : text.StringBuilder = text.StringBuilder()
+        render_nodes(self.nodes, ctx, self.escape_mode, sb)
+        return sb.to_string()
+    }
+
+    /#
+    Sets the escaping mode applied to substituted values (default: NONE).
+    @param mode  The escaping mode.
+    #/
+    fn set_escape(mode : enum EscapeMode) var {
+        self.escape_mode = mode
+    }
+}
+
+/#
+Parses and validates a pattern, returning a `Template` ready to render.
+@param source  The pattern text (loaded from a file or a string at runtime).
+@returns       The compiled template.
+@throws TemplateException  If the pattern is syntactically invalid (an
+                           unclosed delimiter, an orphan `@{ end }`, an
+                           unknown keyword...).
+#/
+export fn compile(source : string) -> Template {
+    var p : _Parser = _Parser(source)
+    var nodes : array<Node> = p.parse_sequence()
+    if not p.at_end() {
+        throw TemplateException()
+    }
+    var t : Template = Template()
+    t.nodes = nodes
+    return t
+}

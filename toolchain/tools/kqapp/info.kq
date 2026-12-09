@@ -1,0 +1,232 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqapp
+
+// kqapp: `info`: what an application is.
+
+import io
+import kqtc.names
+import io.file
+import fs
+import encoding.toml
+import encoding.json
+import kqtc.argparse
+import kqtc.pkg.appindex
+import kqtc.pkg.index
+import kqtc.pkg.native
+import kqtc.pkg.kqp
+import kqtc.pkg.toolchain
+import kqtc.pkg.util
+
+// — What an application is (spec 2.8) —
+
+/# `versions` sorted newest first. #/
+fn newest_first(entries : array<kqtc.pkg.index.IndexEntry>) -> array<kqtc.pkg.index.IndexEntry> {
+    var out : array<kqtc.pkg.index.IndexEntry> = []
+    for var e in entries {
+        var at : int32 = 0
+        while at < out.len() and out[at].version().compare(e.version()) == root.Ordering.GREATER {
+            at = at + 1
+        }
+        out.insert(at, e)
+    }
+    return out
+}
+
+/# The `[package] description` of an unpacked archive's `koloq.toml`, "" for none. #/
+fn description_of(dir : string) -> string {
+    var file : string = kqtc.pkg.util.join(dir, kqtc.names.manifest())
+    if not fs.is_file(file) {
+        return ""
+    }
+    var toml : encoding.toml.TomlValue = encoding.toml.parse(io.file.read_file(file))
+    if toml.has("package") and toml["package"].has("description") and toml["package"]["description"].is_string() {
+        return toml["package"]["description"].as_string()
+    }
+    return ""
+}
+
+/# `kqapp info` (spec 2.8). #/
+fn cmd_info(var args : kqtc.argparse.Args) -> int32 {
+    var what : string = args.get("app")
+    var kind : string = origin_kind(what)
+    var abi : string = ""
+    var nvm : string = kqtc.pkg.util.which("kqvm")
+    if nvm.len() > 0 {
+        abi = kqtc.pkg.toolchain.runtime_abi(nvm)
+    }
+    var profile : string = args.get("profile")
+    if profile.len() == 0 {
+        profile = "release"
+    }
+    // --sbom prints the bill alone: the other lines are held back, as for --json.
+    var as_json : bool = args.flag("json") or args.flag("sbom")
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    var versions : encoding.json.JsonValue = encoding.json.json_array()
+    var name : string = name_of(what)
+    var selected : bool = true
+    if kind == "index" {
+        // Rule 1: the versions, from <name>.toml only.
+        var ix : kqtc.pkg.appindex.AppIndex = index_of(args)
+        var entries : array<kqtc.pkg.index.IndexEntry> = ix.entries(name)
+        if entries.len() == 0 {
+            cli_error("{name}: not in the index {index_label(ix)}")
+        }
+        if not as_json {
+            io.println(name)
+        }
+        for var e in newest_first(entries) {
+            var v : string = e.version().to_string()
+            var fits : array<kqtc.pkg.index.IndexNxp, 0> = kqtc.pkg.index.fitting_nxp(e, profile, abi)
+            var o : encoding.json.JsonValue = encoding.json.json_object()
+            o.set("version", encoding.json.json_string(v))
+            o.set("yanked", encoding.json.json_bool(e.yanked))
+            var line : string = "  {v}"
+            if e.yanked {
+                line = line + "  (yanked)"
+                o.set("profile", encoding.json.json_string(""))
+                o.set("abi", encoding.json.json_string(""))
+                o.set("signer", encoding.json.json_string(""))
+            } else if fits.len() > 0 {
+                var signature : string = "not signed"
+                if fits[0].signer.len() > 0 {
+                    signature = "signed " + fits[0].signer
+                }
+                line = line + "  {fits[0].profile}  {fits[0].abi}  {signature}"
+                o.set("profile", encoding.json.json_string(fits[0].profile))
+                o.set("abi", encoding.json.json_string(fits[0].abi))
+                o.set("signer", encoding.json.json_string(fits[0].signer))
+            } else if e.nxps.len() > 0 {
+                line = line + "  (for {e.nxps[0].abi})"
+                o.set("profile", encoding.json.json_string(e.nxps[0].profile))
+                o.set("abi", encoding.json.json_string(e.nxps[0].abi))
+                o.set("signer", encoding.json.json_string(e.nxps[0].signer))
+            } else {
+                line = line + "  (sources only: no .kqp)"
+                o.set("profile", encoding.json.json_string(""))
+                o.set("abi", encoding.json.json_string(""))
+                o.set("signer", encoding.json.json_string(""))
+            }
+            versions.push(o)
+            if not as_json {
+                io.println(line)
+            }
+        }
+        selected = abi.len() > 0 and best_in_index(args, what, abi).found
+        if not selected and not as_json {
+            io.println("no version for this runtime ({abi})")
+        }
+    } else if kind == "folder" {
+        // The versions a delivery folder holds, by their files' names (spec 2.1 rule 6).
+        var listing : FolderListing = folder_listing(args, what)
+        name = listing.package
+        if not as_json {
+            io.println(name)
+        }
+        for var v in listing.versions {
+            var o : encoding.json.JsonValue = encoding.json.json_object()
+            o.set("version", encoding.json.json_string(v.to_string()))
+            o.set("yanked", encoding.json.json_bool(false))
+            o.set("profile", encoding.json.json_string(profile))
+            o.set("abi", encoding.json.json_string(""))
+            o.set("signer", encoding.json.json_string(""))
+            versions.push(o)
+            if not as_json {
+                io.println("  {v.to_string()}")
+            }
+        }
+    }
+    out.set("name", encoding.json.json_string(name))
+    out.set("versions", versions)
+    if selected {
+        // Rule 2: the version selected, described from its archive.
+        var unpacked : kqtc.pkg.kqp.Unpacked = fetch_app(args, what, abi)
+        var dir : string = unpacked.dir
+        name = kqtc.pkg.kqp.name_of(dir)
+        out.set("name", encoding.json.json_string(name))
+        // --sbom: its bill of materials, whole (koloq spec 9.14).
+        if args.flag("sbom") {
+            var bill : string = kqtc.pkg.util.join(dir, "sbom.cdx.json")
+            if not fs.is_file(bill) {
+                cli_error("{name} {unpacked.version.to_string()}: its .kqp has no SBOM")
+            }
+            io.print(io.file.read_file(bill))
+            return 0
+        }
+        var label : string = "{name} {unpacked.version.to_string()}"
+        var description : string = description_of(dir)
+        var programs : array<string, 0> = kqtc.pkg.kqp.programs_of(dir)
+        out.set("selected", encoding.json.json_string(unpacked.version.to_string()))
+        out.set("description", encoding.json.json_string(description))
+        out.set("programs", json_strings(programs))
+        if not as_json {
+            if description.len() > 0 {
+                io.println("{label}: {description}")
+            } else {
+                io.println(label)
+            }
+            if programs.len() > 0 {
+                io.println("  programs: {programs.join(", ")}")
+            } else {
+                io.println("  a library, not an application")
+            }
+        }
+        var env : encoding.json.JsonValue = encoding.json.json_array()
+        for var d in kqtc.pkg.kqp.env_of(dir) {
+            var o : encoding.json.JsonValue = encoding.json.json_object()
+            o.set("name", encoding.json.json_string(d.decl.name))
+            o.set("package", encoding.json.json_string(d.package))
+            o.set("description", encoding.json.json_string(d.decl.description))
+            o.set("type", encoding.json.json_string(d.decl.kind))
+            o.set("required", encoding.json.json_bool(d.decl.is_required))
+            o.set("secret", encoding.json.json_bool(d.decl.is_secret))
+            if d.decl.has_default {
+                o.set("default", encoding.json.json_string(d.decl.default_value))
+            }
+            env.push(o)
+            if not as_json {
+                var traits : array<string> = []
+                if d.decl.is_required {
+                    traits.append("required")
+                } else {
+                    traits.append("optional")
+                }
+                if d.decl.is_secret {
+                    traits.append("secret")
+                }
+                if d.decl.kind.len() > 0 and d.decl.kind != "string" {
+                    traits.append(d.decl.kind)
+                }
+                if d.decl.has_default {
+                    traits.append("default \"{d.decl.default_value}\"")
+                }
+                io.println("  {d.decl.name}  {traits.join(", ")}  {d.decl.description} [{d.package}]")
+            }
+        }
+        out.set("env", env)
+        var natives : encoding.json.JsonValue = encoding.json.json_array()
+        var requirements : array<kqtc.pkg.native.NativeRequirement> = []
+        for var n in kqtc.pkg.kqp.natives_of(dir) {
+            requirements.append(kqtc.pkg.native.NativeRequirement(n.name, n.version, n.version.len() > 0, n.packages.join(", ")))
+        }
+        for var s in kqtc.pkg.native.check(requirements) {
+            var o : encoding.json.JsonValue = encoding.json.json_object()
+            o.set("name", encoding.json.json_string(s.requirement().name()))
+            o.set("version", encoding.json.json_string(s.requirement().version()))
+            o.set("found", encoding.json.json_bool(s.present()))
+            natives.push(o)
+            if not as_json {
+                var found : string = "found"
+                if not s.present() {
+                    found = "not found on this machine"
+                }
+                io.println("  C library {s.requirement().name()} {s.requirement().version()}: {found}".replace("  : ", ": "))
+            }
+        }
+        out.set("native", natives)
+    }
+    if as_json {
+        io.println(encoding.json.stringify_pretty(out, 2))
+    }
+    return 0
+}

@@ -1,0 +1,378 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The references of a declaration in the other units of the workspace: a
+declaration a module exports -- or one the document imports from a module of
+the workspace -- is named in the units that import that module.
+
+A declaration is the same across units by its key: its module (by its full
+name), the classes it is in, its name and its kind -- the document's own
+declaration in one unit, the declaration imported from the module's library in
+another. The units of the workspace are those of the sources of its packages
+(`workspace_roots`): the `.kq` files of each directory, grouped by the
+declaration they start with (`unit_files`). A unit is analysed only when one of
+its files names the declaration and its module (its `import`, its header); each of its names the analysis gives a
+declaration of the same key is a reference, at its file and its own line.
+
+The other units import the document's module as it is now, not as it was last
+built: the document's unit is compiled first, from its texts (open or saved),
+into an object file of its own, and they are analysed against it
+(`building_module`) -- a declaration not built yet, or renamed since, is found
+When the unit does not compile, they are analysed against the library.
+
+@since 1.0
+#/
+module kqtc.lsp.features
+
+import fs
+import kqtc.names
+import fs.temp
+import io.file
+import kqtc.driver
+import kqtc.frontend.ast
+import kqtc.frontend.modules
+import kqtc.lsp.analysis
+import kqtc.lsp.workspace
+import encoding.json
+
+/# What a declaration is, the same from every unit. #/
+export class DeclarationKey {
+    var module_name : string
+    /# The classes it is in, outermost first, joined with `.`. #/
+    var containers : string
+    var name : string
+    var kind : int32
+
+    fn init() var {
+        self.module_name = ""
+        self.containers = ""
+        self.name = ""
+        self.kind = -1
+    }
+
+    fn same(other : DeclarationKey) -> bool {
+        return self.module_name == other.module_name and self.containers == other.containers and self.name == other.name and self.kind == other.kind
+    }
+}
+
+/# The key of the declaration `d` of the analysis `a`; an empty module name when it belongs to no module (a program). #/
+export fn declaration_key(var a : kqtc.lsp.analysis.Analysis, d : int32) -> DeclarationKey {
+    var out : DeclarationKey = DeclarationKey()
+    out.name = a.sema.name_of(d)
+    out.kind = cast<int32>(a.tree.kinds[d])
+    var classes : array<string> = []
+    var p : int32 = a.tree.parents[d]
+    while p >= 0 {
+        if a.tree.kinds[p] == kqtc.frontend.ast.NodeKind.CLASS_DECL or a.tree.kinds[p] == kqtc.frontend.ast.NodeKind.STRUCT_DECL
+                or a.tree.kinds[p] == kqtc.frontend.ast.NodeKind.ENUM_DECL {
+            classes.insert(0, a.sema.name_of(p))
+        }
+        p = a.tree.parents[p]
+    }
+    out.containers = classes.join(".")
+    if a.sema.external.contains(d) {
+        out.module_name = kqtc.lsp.features.module_path(a, d)
+    } else {
+        var header : string = kqtc.lsp.analysis.header_of(a.text_of_document())
+        if header.starts_with("module ") {
+            out.module_name = header.substring(7, header.len()).trim()
+        }
+    }
+    return out
+}
+
+/# The key `k` as JSON, encoded: how it goes from one actor to another. #/
+export fn key_to_json(k : DeclarationKey) -> string {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set("module", encoding.json.json_string(k.module_name))
+    o.set("containers", encoding.json.json_string(k.containers))
+    o.set("name", encoding.json.json_string(k.name))
+    o.set("kind", encoding.json.json_int(cast<int64>(k.kind)))
+    return encoding.json.stringify(o)
+}
+
+/# The key `key_to_json` gave as `text`. #/
+export fn key_from_json(text : string) -> DeclarationKey {
+    var o : encoding.json.JsonValue = encoding.json.parse(text)
+    var k : DeclarationKey = DeclarationKey()
+    k.module_name = o.get("module").as_string()
+    k.containers = o.get("containers").as_string()
+    k.name = o.get("name").as_string()
+    k.kind = cast<int32>(o.get("kind").as_int())
+    return k
+}
+
+/#
+A search of the references of a declaration in the other units of the workspace
+(`workspace_search`): the declaration's key, the units to search -- the key of each
+(its directory and header, or its path) and its first file --, and the object of the
+declaration's module compiled from its texts as they are now (`fresh`, the directory,
+"" for none; `building_module`, its module): what the units are analysed against.
+#/
+export class WorkspaceSearch {
+    var key : DeclarationKey
+    var unit_keys : array<string>
+    var files : array<string>
+    var fresh : string
+    var building_module : string
+
+    fn init() var {
+        self.key = DeclarationKey()
+        self.unit_keys = []
+        self.files = []
+        self.fresh = ""
+        self.building_module = ""
+    }
+}
+
+/#
+The search of the references of the declaration `d` of the analysis `a` in the
+other units of the workspace whose roots are `roots` (`<package>=<sources>`): no unit
+when `d` is neither exported by a module nor imported from one; else those with a file
+naming the declaration and its module. `imports`: where the imports are searched;
+`open`: the open documents' texts, by path. `end_search` once done.
+#/
+export fn workspace_search(var a : kqtc.lsp.analysis.Analysis, d : int32, roots : array<string>, var imports : kqtc.frontend.modules.ImportOptions,
+                           open : map<string, string>) -> WorkspaceSearch {
+    var s : WorkspaceSearch = WorkspaceSearch()
+    s.key = kqtc.lsp.features.declaration_key(a, d)
+    if s.key.module_name.len() == 0 {
+        return s
+    }
+    if not a.sema.external.contains(d) and not kqtc.lsp.features.exported(a, d) {
+        return s
+    }
+    var mine : array<string> = a.unit_paths
+    if mine.len() == 0 {
+        mine = [kqtc.lsp.workspace.path_of(a.uri)]
+    }
+    var done : map<string, bool> = {}
+    for var path in mine {
+        done[path] = true
+    }
+    for var root in roots {
+        var equals : int32 = root.find("=")
+        var base : string = root
+        if equals > 0 {
+            base = root.substring(equals + 1, root.len())
+        }
+        if not fs.is_dir(base) {
+            continue
+        }
+        for var dir in kqtc.driver.source_tree(base) {
+            // The files of the directory, read once, grouped by the declaration they start with.
+            var headers : array<string> = []
+            var groups : array<array<string>> = []
+            var named : array<bool> = []
+            for var file in kqtc.driver.dir_nx_files(dir) {
+                if file in done {
+                    continue
+                }
+                done[file] = true
+                var text : string = ""
+                if file in open {
+                    text = open[file]
+                } else {
+                    text = io.file.read_bytes(file).from_utf8()
+                }
+                var header : string = kqtc.lsp.analysis.header_of(text)
+                // `contains` reads the text once; the analysis tells a name from a part of one.
+                var names_it : bool = text.contains(s.key.name) and text.contains(s.key.module_name)
+                var g : int32 = -1
+                if header.len() > 0 {
+                    g = headers.index_of(header)
+                }
+                if g < 0 {
+                    headers.append(header)
+                    groups.append([file])
+                    named.append(names_it)
+                } else {
+                    var members : array<string> = groups[g]
+                    members.append(file)
+                    groups[g] = members
+                    if names_it {
+                        named[g] = true
+                    }
+                }
+            }
+            var k : int32 = 0
+            while k < groups.len() {
+                if named[k] {
+                    var file : string = groups[k][0]
+                    if headers[k].len() > 0 {
+                        s.unit_keys.append(kqtc.driver.dir_name(file) + "\n" + headers[k])
+                    } else {
+                        s.unit_keys.append(file)
+                    }
+                    s.files.append(file)
+                }
+                k = k + 1
+            }
+        }
+    }
+    if s.files.len() > 0 and not a.sema.external.contains(d) {
+        s.fresh = kqtc.lsp.features._fresh_object(a, s.key.module_name, imports, open)
+        if s.fresh.len() > 0 {
+            s.building_module = s.key.module_name
+        }
+    }
+    return s
+}
+
+/#
+The references of the declaration `key` in the unit of the file `file`, analysed from
+its texts (`open`, else on disk) against `imports` -- and the object `fresh` of the
+module `building_module`, when there is one --: its locations, each at its file and
+its own lines.
+#/
+export fn references_in_unit(file : string, key : DeclarationKey, imports : kqtc.frontend.modules.ImportOptions, fresh : string, building_module : string,
+                             open : map<string, string>, e : enum kqtc.lsp.workspace.PositionEncoding) -> encoding.json.JsonValue {
+    var used : kqtc.frontend.modules.ImportOptions = clone imports
+    if fresh.len() > 0 {
+        used.building_module = building_module
+        used.building_object_dir = fresh
+    }
+    var text : string = ""
+    if file in open {
+        text = open[file]
+    } else {
+        text = io.file.read_bytes(file).from_utf8()
+    }
+    var b : kqtc.lsp.analysis.Analysis = kqtc.lsp.analysis.analyse_document(kqtc.lsp.workspace.uri_of(file), 0, text, file, used, open)
+    var out : encoding.json.JsonValue = encoding.json.json_array()
+    kqtc.lsp.features._references_in(b, key, e, out)
+    return out
+}
+
+/# The references of the declaration `key` in the analysis `b` (with the bodies of every file of its unit): its locations. #/
+export fn references_in_analysis(var b : kqtc.lsp.analysis.Analysis, key : DeclarationKey, e : enum kqtc.lsp.workspace.PositionEncoding) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = encoding.json.json_array()
+    kqtc.lsp.features._references_in(b, key, e, out)
+    return out
+}
+
+/# The search `s` done: its object file removed. #/
+export fn end_search(s : WorkspaceSearch) {
+    kqtc.lsp.features.remove_fresh(s.fresh)
+}
+
+/# The object directory `fresh` of a search removed ("" for none). #/
+export fn remove_fresh(fresh : string) {
+    if fresh.len() > 0 {
+        try {
+            fs.remove_dir(fresh, true)
+        } catch (e : Exception) {
+            // Left in the temporary directory.
+        }
+    }
+}
+
+/#
+The locations of the references of the declaration `d` of the analysis `a` in
+the other units of the workspace whose roots are `roots` (`<package>=<sources>`),
+each at its file and its own lines; none when `d` is neither exported by a
+module nor imported from one: `workspace_search`, each of its units analysed in turn
+(`references_in_unit`).
+#/
+export fn workspace_references(var a : kqtc.lsp.analysis.Analysis, d : int32, roots : array<string>, var imports : kqtc.frontend.modules.ImportOptions,
+                               open : map<string, string>, e : enum kqtc.lsp.workspace.PositionEncoding) -> encoding.json.JsonValue {
+    var out : encoding.json.JsonValue = encoding.json.json_array()
+    var s : WorkspaceSearch = kqtc.lsp.features.workspace_search(a, d, roots, imports, open)
+    for var file in s.files {
+        var found : encoding.json.JsonValue = kqtc.lsp.features.references_in_unit(file, s.key, imports, s.fresh, s.building_module, open, e)
+        var i : int32 = 0
+        while i < found.len() {
+            out.push(found.at(i))
+            i = i + 1
+        }
+    }
+    kqtc.lsp.features.end_search(s)
+    return out
+}
+
+/#
+The object file of the module `module_name`, the unit of the analysis `a`, compiled
+from its texts as they are now (`open`, else on disk), in a temporary directory of
+its own; "" when it does not compile.
+#/
+fn _fresh_object(var a : kqtc.lsp.analysis.Analysis, module_name : string, imports : kqtc.frontend.modules.ImportOptions, open : map<string, string>) -> string {
+    var files : array<string> = a.unit_paths
+    var source : string = a.text_of_document()
+    var path : string = kqtc.lsp.workspace.path_of(a.uri)
+    if files.len() == 0 {
+        files = [path]
+    } else {
+        // As `analyse_document` joins them (`kqtc.driver.unit_source`).
+        var parts : array<string> = []
+        for var file in files {
+            var content : string = ""
+            if file == path {
+                content = a.text_of_document()
+            } else if file in open {
+                content = open[file]
+            } else {
+                content = io.file.read_bytes(file).from_utf8()
+            }
+            parts.append("#koloq_file(file=\"" + kqtc.driver.base_name(file) + "\")\n")
+            parts.append(content)
+            parts.append("\n#koloq_end()\n")
+        }
+        source = parts.join("")
+        path = kqtc.driver.join(kqtc.driver.dir_name(path), module_name + kqtc.names.source_ext())
+    }
+    var options : kqtc.driver.UnitOptions = kqtc.driver.UnitOptions()
+    options.imports = clone imports
+    options.level = 0
+    options.debug = false
+    try {
+        var unit : kqtc.driver.UnitResult = kqtc.driver.compile_unit(options, source, path, files, module_name, module_name)
+        if not unit.ok or unit.object.len() == 0 {
+            return ""
+        }
+        var dir : string = fs.temp.create_dir_path("kqlsp_refs_", "", "")
+        io.file.write_bytes(kqtc.driver.join(dir, module_name.replace(".", "_") + kqtc.names.object_ext()), unit.object)
+        return dir
+    } catch (e : Exception) {
+        // A unit that does not compile: the library installed, as before.
+    }
+    return ""
+}
+
+/# Append to `out` the names of the analysis `b` whose declaration has the key `key`, at their files. #/
+fn _references_in(var b : kqtc.lsp.analysis.Analysis, key : DeclarationKey, e : enum kqtc.lsp.workspace.PositionEncoding, var out : encoding.json.JsonValue) {
+    for var n in b.names_in_order() {
+        if b.tree.texts[n] != key.name {
+            continue
+        }
+        var d : int32 = b.declaration_of(n)
+        if d < 0 or not kqtc.lsp.features.declaration_key(b, d).same(key) {
+            continue
+        }
+        var line : int32 = b.tree.lines[n] - 1
+        var column : int32 = b.name_column_of(n)
+        var uri : string = b.uri
+        var local : int32 = line
+        if b.in_unit() {
+            var file : int32 = b.file_of_line(line)
+            if file < 0 {
+                continue
+            }
+            uri = b.unit_uris[file]
+            local = line - b.unit_starts[file]
+        }
+        var range : encoding.json.JsonValue = kqtc.lsp.features.range(b.text_lines, line, column, line, column + key.name.len(), e)
+        var start : encoding.json.JsonValue = encoding.json.json_object()
+        start.set("line", encoding.json.json_int(cast<int64>(local)))
+        start.set("character", range.get("start").get("character"))
+        var end : encoding.json.JsonValue = encoding.json.json_object()
+        end.set("line", encoding.json.json_int(cast<int64>(local)))
+        end.set("character", range.get("end").get("character"))
+        var moved : encoding.json.JsonValue = encoding.json.json_object()
+        moved.set("start", start)
+        moved.set("end", end)
+        var location : encoding.json.JsonValue = encoding.json.json_object()
+        location.set("uri", encoding.json.json_string(uri))
+        location.set("range", moved)
+        out.push(location)
+    }
+}

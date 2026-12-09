@@ -1,0 +1,41 @@
+/* A stand-in VM for test_launcher_win32: prints each argument it received,
+ * as its CRT parsed them, one `argv[i]=<value>` line each (UTF-8), then
+ * exits with $FAKE_VM_EXIT (default 0). Windows only. */
+#include <windows.h>
+
+#include <fcntl.h>
+#include <io.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int wmain(int argc, wchar_t** argv) {
+    _setmode(_fileno(stdout), _O_BINARY); /* LF, as the test expects */
+    for (int i = 1; i < argc; i++) {
+        char utf8[4096];
+        if (WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, utf8, sizeof(utf8), NULL, NULL) == 0) {
+            utf8[0] = '\0';
+        }
+        printf("argv[%d]=%s\n", i, utf8);
+    }
+    /* FAKE_VM_ENV=A,B: each one's value, `env[A]=<value>`, or `env[A] unset` */
+    static wchar_t names[1024], value[4096];
+    DWORD k = GetEnvironmentVariableW(L"FAKE_VM_ENV", names, 1024);
+    if (k > 0 && k < 1024) {
+        wchar_t* ctx = NULL;
+        for (wchar_t* name = wcstok(names, L",", &ctx); name != NULL; name = wcstok(NULL, L",", &ctx)) {
+            char n8[256], v8[4096 * 3];
+            WideCharToMultiByte(CP_UTF8, 0, name, -1, n8, sizeof(n8), NULL, NULL);
+            DWORD vn = GetEnvironmentVariableW(name, value, 4096);
+            if (vn == 0 || vn >= 4096) {
+                printf("env[%s] unset\n", n8);
+            } else {
+                WideCharToMultiByte(CP_UTF8, 0, value, -1, v8, sizeof(v8), NULL, NULL);
+                printf("env[%s]=%s\n", n8, v8);
+            }
+        }
+    }
+    fflush(stdout);
+    wchar_t code[16];
+    DWORD n = GetEnvironmentVariableW(L"FAKE_VM_EXIT", code, 16);
+    return (n > 0 && n < 16) ? _wtoi(code) : 0;
+}

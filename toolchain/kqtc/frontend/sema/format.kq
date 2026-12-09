@@ -1,0 +1,381 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Formatted strings: `"total: {n * 2:>6}"`.
+The string
+is split into texts and tags; each tag is an expression, possibly followed by a
+format after `:`; the expression is parsed, resolved in the table of the string
+and evaluated. When every tag is a constant the string is one too: its value is
+the text with each tag replaced by its formatted value.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import io.fmt
+import text
+import kqtc.frontend.ast
+import kqtc.frontend.lexer
+import kqtc.frontend.parser
+import kqtc.frontend.syntax
+import kqtc.frontend.token
+import kqtc.frontend.types
+
+/#
+Whether the value `v` of a tag is of a type that is not written (`_has_no_text`):
+an array, a list, a map, a tuple, a struct, an instance, a function, a future or
+an iterator has no text of its own.
+#/
+fn _has_no_text(s : Sema, v : int32) -> bool {
+    var code : uint16 = kqtc.frontend.sema.true_code(s, kqtc.frontend.sema.operand_type(s, v))
+    if s.values.codes[v] == kqtc.frontend.syntax.SYN_FN_TABLE or code == kqtc.frontend.syntax.SYN_FUNCTION {
+        return true
+    }
+    return code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_LIST or code == kqtc.frontend.syntax.SYN_MAP or code == kqtc.frontend.syntax.SYN_KEY_VALUE or code == kqtc.frontend.syntax.SYN_TUPLE or code == kqtc.frontend.syntax.SYN_STRUCT or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or code == kqtc.frontend.syntax.SYN_FUNCTION or code == kqtc.frontend.syntax.SYN_FUTURE or code == kqtc.frontend.syntax.SYN_STREAM or code == kqtc.frontend.syntax.SYN_ITERATOR
+}
+
+/# Whether `spec` reads `[[fill]align][sign][#][0][width][grouping][.precision][type]`, appendix D. #/
+fn _valid_spec(spec : string) -> bool {
+    var i : int32 = 0
+    var n : int32 = spec.len()
+    if n >= 2 and "<>^".contains(spec.substring(1, 2)) {
+        i = 2
+    } else if n >= 1 and "<>^".contains(spec.substring(0, 1)) {
+        i = 1
+    }
+    if i < n and "+- ".contains(spec.substring(i, i + 1)) {
+        i = i + 1
+    }
+    if i < n and spec.char_at(i) == '#' {
+        i = i + 1
+    }
+    while i < n and spec.char_at(i).is_digit() {
+        i = i + 1
+    }
+    if i < n and (spec.char_at(i) == ',' or spec.char_at(i) == '_') {
+        i = i + 1
+    }
+    if i < n and spec.char_at(i) == '.' {
+        i = i + 1
+        while i < n and spec.char_at(i).is_digit() {
+            i = i + 1
+        }
+    }
+    if i < n and "dbBoxXfeEgG%scrtpzZ".contains(spec.substring(i, i + 1)) {
+        i = i + 1
+    }
+    return i == n
+}
+
+/#
+Whether the presentation type that ends `spec`, if any, applies to the value `v`
+(appendix D): `d b B o x X` to an integer, an enum or a pointer
+(an address), `z Z` to an integer or an enum, `c` to
+an integer or a character, `f e E g G %` to a float or an integer, `s` to a
+string, a character or a bool, `p` to a pointer or an integer; `r` and `t` to
+anything. `{f:x}` on 2.5 wrote `2`, and `{s:d}` on a string the string: a float
+under an integer format is refused (decided 2026-10-31), its whole part is
+`cast<int64>(f)`.
+#/
+fn _spec_fits(s : Sema, spec : string, v : int32) -> bool {
+    if spec.len() == 0 {
+        return true
+    }
+    var letter : string = spec.substring(spec.len() - 1, spec.len())
+    if not "dbBoxXfeEgG%scpzZ".contains(letter) {
+        return true
+    }
+    var code : uint16 = kqtc.frontend.sema.true_code(s, kqtc.frontend.sema.operand_type(s, v))
+    if code == kqtc.frontend.syntax.SYN_TYPE_PARAM {
+        // A type of a generic: its instances decide.
+        return true
+    }
+    var integer : bool = kqtc.frontend.sema.is_int(code) or code == kqtc.frontend.syntax.SYN_INT
+    var floating : bool = kqtc.frontend.sema.is_float(code) or code == kqtc.frontend.syntax.SYN_FLOAT
+    if "dbBoxX".contains(letter) {
+        return integer or code == kqtc.frontend.syntax.SYN_ENUM or code == kqtc.frontend.syntax.SYN_POINTER
+    }
+    if "zZ".contains(letter) {
+        return integer or code == kqtc.frontend.syntax.SYN_ENUM
+    }
+    if letter == "c" {
+        return integer or code == kqtc.frontend.syntax.SYN_CHAR
+    }
+    if "feEgG%".contains(letter) {
+        return floating or integer
+    }
+    if letter == "s" {
+        return code == kqtc.frontend.syntax.SYN_STRING or code == kqtc.frontend.syntax.SYN_CHAR or code == kqtc.frontend.syntax.SYN_BOOLEAN
+    }
+    return integer or code == kqtc.frontend.syntax.SYN_POINTER
+}
+
+/# Whether the specifier `spec` ends with a presentation type (appendix D). #/
+fn _names_type(spec : string) -> bool {
+    return "dbBoxXfeEgG%scpzZrt".contains(spec.substring(spec.len() - 1, spec.len()))
+}
+
+/# The text of the value of `v` in a string, as it is written at run time. #/
+fn _value_text(s : Sema, v : int32) -> string {
+    var raw : uint8 = s.values.raws[v]
+    if raw == kqtc.frontend.types.RAW_NONE {
+        return ""
+    }
+    return kqtc.frontend.sema._to_text(s, v)
+}
+
+/#
+Evaluate the formatted string literal `n` (its tags, then the
+string): a string operand holding the text
+when every tag is a constant, a value known at run time otherwise. -1 once an
+error is reported. `const_value` asks for a constant: a tag that is not one is
+an error.
+#/
+export fn formatted_string(var s : Sema, n : int32, const_value : bool) -> int32 {
+    if not s.expr_scope.contains(n) {
+        s.met_pending = true
+        return -1
+    }
+    var t : int32 = s.expr_scope[n]
+    var string_type : int32 = kqtc.frontend.sema.primitive(s, kqtc.frontend.syntax.SYN_STRING)
+    var parts : kqtc.frontend.parser.FormatParts = kqtc.frontend.parser.split_format(s.tree.texts[n])
+    // The tags the parser read where the string is written, when it could.
+    var read : array<int32> = s.tree.children(n, kqtc.frontend.ast.Role.TAGS)
+    var tag_at : int32 = 0
+    var value : text.StringBuilder = text.StringBuilder()
+    var constant : bool = true
+    var piece_exprs : array<int32> = []
+    var piece_texts : array<string> = []
+    var piece_types : array<int32> = []
+    var i : int32 = 0
+    while i < parts.texts.len() {
+        if not parts.is_tag[i] {
+            value.append(parts.texts[i])
+            piece_exprs.append(-1)
+            piece_texts.append(parts.texts[i])
+            piece_types.append(-1)
+            i = i + 1
+            continue
+        }
+        var tag : string = parts.texts[i].trim()
+        var source : string = tag
+        var spec : string = ""
+        var colon : int32 = kqtc.frontend.parser.format_colon(tag)
+        if colon >= 0 {
+            source = tag.substring(0, colon).trim()
+            spec = tag.substring(colon + 1, tag.len()).rtrim()
+        }
+        if spec.len() > 0 and not kqtc.frontend.sema._valid_spec(spec) {
+            s.error(n, kqtc.frontend.sema.INVALID_OPERATION, "Invalid format specifier '" + spec + "' (appendix D)")
+            return -1
+        }
+        var expr : int32 = -1
+        if tag_at < read.len() {
+            expr = read[tag_at]
+        } else {
+            expr = kqtc.frontend.sema._parse_tag(s, source, s.tree.lines[n] - 1, s.tree.columns[n] + parts.starts[i])
+        }
+        tag_at = tag_at + 1
+        if expr < 0 {
+            return -1
+        }
+        var mark : int32 = s.reported
+        kqtc.frontend.sema.resolve_expr(s, expr, t)
+        if s.failed_since(mark) or s.met_pending {
+            return -1
+        }
+        var v : int32 = kqtc.frontend.sema.evaluate(s, expr, const_value)
+        if v < 0 {
+            return -1
+        }
+        var shown_by : int32 = -1
+        var shown_code : uint16 = kqtc.frontend.sema.true_code(s, kqtc.frontend.sema.operand_type(s, v))
+        if (shown_code == kqtc.frontend.syntax.SYN_STRUCT or shown_code == kqtc.frontend.syntax.SYN_ENUM or shown_code == kqtc.frontend.syntax.SYN_VARIANT) and kqtc.frontend.sema.extension_string_operator(s, kqtc.frontend.sema.true_type(s, kqtc.frontend.sema.operand_type(s, v))) >= 0 {
+            // a struct or an enum an extension gives `operator string`: its text (spec 8.9 rule 6)
+            s.composite_texts[expr] = kqtc.frontend.sema.operand_type(s, v)
+            shown_by = 0
+        } else if shown_code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE {
+            // an object: the text its class's `operator string` gives
+            shown_by = kqtc.frontend.sema.string_operator(s, kqtc.frontend.sema.class_of(s, kqtc.frontend.sema.operand_type(s, v)))
+            if shown_by < 0 {
+                var param_why : string = kqtc.frontend.sema.archetype_text_refused(s, expr, kqtc.frontend.sema.operand_type(s, v))
+                if param_why.len() > 0 {
+                    s.error(expr, kqtc.frontend.sema.INVALID_OPERATION, "A value of this type cannot be written in a formatted string: " + param_why)
+                    return -1
+                }
+                s.error(expr, kqtc.frontend.sema.INVALID_OPERATION, "A value of this type cannot be written in a formatted string: its class declares no `operator string () -> string` (root.Printable)")
+                return -1
+            }
+            s.text_operators[expr] = shown_by
+            s.text_classes[expr] = kqtc.frontend.sema.class_of(s, kqtc.frontend.sema.operand_type(s, v))
+        } else if shown_code == kqtc.frontend.syntax.SYN_VARIANT and kqtc.frontend.sema.variant_shown(s, kqtc.frontend.sema.operand_type(s, v)) {
+            // a variant that may hold a struct, an enum...: the text of the member it holds
+            s.composite_texts[expr] = kqtc.frontend.sema.operand_type(s, v)
+            shown_by = 0
+        } else if kqtc.frontend.sema._has_no_text(s, v) {
+            var shown_type : int32 = kqtc.frontend.sema.operand_type(s, v)
+            var seen_types : array<int32> = []
+            var composite_code : uint16 = kqtc.frontend.sema.true_code(s, shown_type)
+            var why : string = "write its elements or its fields"
+            if composite_code == kqtc.frontend.syntax.SYN_STRUCT or composite_code == kqtc.frontend.syntax.SYN_TUPLE or composite_code == kqtc.frontend.syntax.SYN_ARRAY or composite_code == kqtc.frontend.syntax.SYN_MAP {
+                why = kqtc.frontend.sema.archetype_text_refused(s, expr, shown_type)
+                if why.len() == 0 {
+                    why = kqtc.frontend.sema.shown_why(s, shown_type, seen_types)
+                }
+            }
+            if why.len() > 0 {
+                s.error(expr, kqtc.frontend.sema.INVALID_OPERATION, "A value of this type cannot be written in a formatted string: " + why)
+                return -1
+            }
+            // a struct, a tuple, an array or a map: shown part by part (spec 5.11)
+            s.composite_texts[expr] = shown_type
+            shown_by = 0
+        }
+        if shown_by < 0 and not kqtc.frontend.sema._spec_fits(s, spec, v) {
+            s.error(n, kqtc.frontend.sema.INVALID_OPERATION, "Format specifier '" + spec + "' does not apply to a value of type '" + kqtc.frontend.types.type_key(s.types, kqtc.frontend.sema.operand_type(s, v), s.tree) + "' (appendix D)")
+            return -1
+        }
+        // The formatter receives the value's text only, and reads a text that looks like a
+        // number as one: "5.00" under `>8` would be written 5. A value shown as text -- a
+        // string, a character, an object or a composite through its text -- whose specifier
+        // names no type is formatted as a string.
+        if spec.len() > 0 and not kqtc.frontend.sema._names_type(spec)
+                and (shown_by >= 0 or shown_code == kqtc.frontend.syntax.SYN_STRING or shown_code == kqtc.frontend.syntax.SYN_CHAR) {
+            spec = spec + "s"
+        }
+        piece_exprs.append(expr)
+        piece_texts.append(spec)
+        piece_types.append(kqtc.frontend.sema.operand_type(s, v))
+        if s.values.runtime[v] or not kqtc.frontend.sema.has_value(s, v) {
+            if const_value {
+                s.error(n, kqtc.frontend.sema.NOT_CONSTANT, "Formatted string expression must be constant")
+                return -1
+            }
+            constant = false
+        } else if constant {
+            var shown : string = kqtc.frontend.sema._value_text(s, v)
+            if spec.len() > 0 {
+                shown = io.fmt.format(shown, spec)
+            }
+            value.append(shown)
+        }
+        i = i + 1
+    }
+    s.fmt_exprs[n] = piece_exprs
+    s.fmt_texts[n] = piece_texts
+    s.fmt_types[n] = piece_types
+    if not constant {
+        return kqtc.frontend.sema.runtime_operand(s, string_type)
+    }
+    return kqtc.frontend.sema.text_operand(s, kqtc.frontend.syntax.SYN_STRING_OPERAND, string_type, value.to_string())
+}
+
+/#
+Parse the source of a tag as one expression into the unit's tree; its positions
+are those of the string, `line_offset` lines down and `column_offset` columns
+in. -1 after an error, which is counted.
+#/
+fn _parse_tag(var s : Sema, source : string, line_offset : int32, column_offset : int32) -> int32 {
+    var before : int32 = s.bag.items.len()
+    var lexer : kqtc.frontend.lexer.Lexer = kqtc.frontend.lexer.Lexer(s.file, source, s.bag, line_offset, column_offset)
+    var tokens : kqtc.frontend.token.Tokens = lexer.tokenize()
+    var parser : kqtc.frontend.parser.Parser = kqtc.frontend.parser.Parser(s.file, tokens, s.bag)
+    var expr : int32 = kqtc.frontend.parser.parse_tag_expression(parser, s.tree)
+    if s.bag.items.len() > before {
+        s.reported = s.reported + (s.bag.items.len() - before)
+        return -1
+    }
+    return expr
+}
+
+/# Whether the member `member` of a variant has a text the VM's conversion does not write: a struct, a tuple, an
+   array, a map, an enum or an object that has a text, shown as `"{v}"` shows it alone. #/
+export fn shown_apart(var s : Sema, member : int32) -> bool {
+    var mt : int32 = kqtc.frontend.sema.true_type(s, member)
+    if mt < 0 {
+        return false
+    }
+    var c : uint16 = s.types.codes[mt]
+    if c != kqtc.frontend.syntax.SYN_STRUCT and c != kqtc.frontend.syntax.SYN_TUPLE and c != kqtc.frontend.syntax.SYN_ARRAY and c != kqtc.frontend.syntax.SYN_LIST and c != kqtc.frontend.syntax.SYN_MAP and c != kqtc.frontend.syntax.SYN_ENUM and c != kqtc.frontend.syntax.SYN_CLASS_INSTANCE {
+        return false
+    }
+    var seen : array<int32> = []
+    return kqtc.frontend.sema.shown_why(s, mt, seen).len() == 0
+}
+
+/# Whether the variant `t` holds a member `shown_apart`: its text is then the text of the member it holds. #/
+export fn variant_shown(var s : Sema, t : int32) -> bool {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 or s.types.codes[tt] != kqtc.frontend.syntax.SYN_VARIANT {
+        return false
+    }
+    var e : int32 = 0
+    while e < s.types.counts[tt] {
+        if kqtc.frontend.sema.shown_apart(s, s.types.child(tt, e)) {
+            return true
+        }
+        e = e + 1
+    }
+    return false
+}
+
+/# Why a value of the type `t` has no text of its own, "" when it has one: a number, a bool, a char, a string,
+   an enum; an object whose class declares `operator string`; a struct, a tuple, an array, a list, a map or a
+   variant all of whose parts have one (spec 5.11). #/
+export fn shown_why(var s : Sema, t : int32, var seen : array<int32>) -> string {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 {
+        return ""
+    }
+    var code : uint16 = s.types.codes[tt]
+    if kqtc.frontend.sema.is_primitive(code) or code == kqtc.frontend.syntax.SYN_ENUM {
+        return ""
+    }
+    if code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE {
+        if kqtc.frontend.sema.string_operator(s, kqtc.frontend.sema.class_of(s, tt)) >= 0 {
+            return ""
+        }
+        return "an object whose class declares no `operator string () -> string` (root.Printable)"
+    }
+    if seen.contains(tt) {
+        return ""
+    }
+    seen.append(tt)
+    if code == kqtc.frontend.syntax.SYN_STRUCT {
+        var decl : int32 = s.types.decls[tt]
+        if decl >= 0 and s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+            for var field in s.tree.children(decl, kqtc.frontend.ast.Role.FIELDS) {
+                var inner : string = kqtc.frontend.sema.shown_why(s, kqtc.frontend.sema.field_type(s, field), seen)
+                if inner.len() > 0 {
+                    return inner
+                }
+            }
+            return ""
+        }
+        return "a struct whose fields are not known here"
+    }
+    if code == kqtc.frontend.syntax.SYN_TUPLE or code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_LIST or code == kqtc.frontend.syntax.SYN_MAP or code == kqtc.frontend.syntax.SYN_VARIANT {
+        var i : int32 = 0
+        while i < s.types.counts[tt] {
+            var inner : string = kqtc.frontend.sema.shown_why(s, s.types.child(tt, i), seen)
+            if inner.len() > 0 {
+                return inner
+            }
+            i = i + 1
+        }
+        return ""
+    }
+    if code == kqtc.frontend.syntax.SYN_FUNCTION {
+        return "a function value, which has no text"
+    }
+    if code == kqtc.frontend.syntax.SYN_FUTURE {
+        return "a future, which has no text"
+    }
+    if code == kqtc.frontend.syntax.SYN_STREAM {
+        return "a stream, which has no text"
+    }
+    if code == kqtc.frontend.syntax.SYN_ITERATOR {
+        return "an iterator, which has no text"
+    }
+    return "a value of type '" + kqtc.frontend.types.type_key(s.types, tt, s.tree) + "', which has no text"
+}

@@ -1,0 +1,381 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+How `koloq` and `kqapp` fetch a file over SSH (`koloq` spec 5.7 rule 10): an
+`ssh://[<user>@]<host>[:<port>]/<path>` URL, read with the system's OpenSSH client, `sftp`
+in batch mode -- no SSH of their own, no command sent to a remote shell, no secret kept:
+the user, the port, the key, the agent and the known hosts are SSH's. `KOLOQ_SFTP` names
+another client (the tests' stand-in); `KOLOQ_SSH_TIMEOUT` the time limit to connect.
+@since 1.0
+#/
+module kqtc.pkg.ssh
+
+import root
+import kqtc.names
+import stdext
+import os
+import fs
+import convert
+import process
+import kqtc.pkg.errors
+
+/# The default time limit to connect, in seconds. #/
+export const DEFAULT_CONNECT_SECONDS : int64 = 30
+
+/# Whether `location` is an `ssh://` URL. @param location The location. @returns The answer. #/
+export fn is_ssh(location : string) -> bool {
+    return location.starts_with("ssh://")
+}
+
+/#
+Whether `location` is an `ssh://` URL of a folder (`kqapp` spec 2.1 rule 6): it ends with `/`.
+@param location  The location.
+@returns         The answer.
+#/
+export fn is_folder(location : string) -> bool {
+    return is_ssh(location) and location.ends_with("/")
+}
+
+/# A remote file of an `ssh://` URL: where to connect and the path as `sftp` reads it. #/
+export class Remote {
+    /# The URL as it was given. #/
+    var url : string
+    /# `<user>@<host>` or `<host>`: what `sftp` connects to. #/
+    var destination : string
+    /# The host alone (the cache's path, the messages). #/
+    var host : string
+    /# The port, "" for SSH's (`~/.ssh/config`, else 22). #/
+    var port : string
+    /# The path as `sftp` reads it: absolute, or relative to the remote home for `/~/…`. #/
+    var path : string
+    /# Why the URL is not one, "" when it is. #/
+    var problem : string
+
+    fn init(url : string) var {
+        self.url = url
+        self.destination = ""
+        self.host = ""
+        self.port = ""
+        self.path = ""
+        self.problem = ""
+    }
+}
+
+/#
+The parts of an `ssh://[<user>@]<host>[:<port>]/<path>` URL. `/~/` at the start of the
+path is the remote home (`ssh://h/~/dist/a.kqp` reads `dist/a.kqp` there); the path is taken
+as written, not percent-decoded. A path with a line feed, an empty path or a port that is
+not a number is refused.
+@param location  The URL.
+@returns         Its parts; `problem` says why it is not one.
+#/
+export fn parse(location : string) -> Remote {
+    var r : Remote = Remote(location)
+    if not is_ssh(location) {
+        r.problem = "not an ssh:// URL"
+        return r
+    }
+    var rest : string = location.substring(6, location.len())
+    var slash : int32 = rest.find("/")
+    if slash <= 0 {
+        r.problem = "an ssh:// URL names a file: ssh://[user@]host[:port]/path"
+        return r
+    }
+    var authority : string = rest.substring(0, slash)
+    var path : string = rest.substring(slash, rest.len())
+    var user : string = ""
+    var at : int32 = _last(authority, '@')
+    if at >= 0 {
+        user = authority.substring(0, at)
+        authority = authority.substring(at + 1, authority.len())
+    }
+    var host : string = authority
+    // `[::1]:2222`: the brackets of an IPv6 address hold its colons
+    var colon : int32 = _last(authority, ':')
+    if colon > 0 and _last(authority, ']') < colon {
+        host = authority.substring(0, colon)
+        r.port = authority.substring(colon + 1, authority.len())
+        var number : int64 = -1
+        try {
+            number = r.port.parse_int64()
+        } catch (e : convert.ConvertException) {
+            number = -1
+        }
+        if number <= 0 or number > 65535 {
+            r.problem = "the port '{r.port}' is not a number"
+            return r
+        }
+    }
+    if host.len() == 0 {
+        r.problem = "an ssh:// URL names its host: ssh://[user@]host[:port]/path"
+        return r
+    }
+    if path.contains("\n") or path.contains("\r") {
+        r.problem = "a path with a line break"
+        return r
+    }
+    if path == "/~" or path.starts_with("/~/") {
+        path = path.substring(path == "/~" ? 2 : 3, path.len())
+        // a relative path that `sftp` could read as an option
+        if path.starts_with("-") {
+            path = "./" + path
+        }
+    }
+    // the remote home itself, as a folder: `ssh://h/~/`
+    if path.len() == 0 and location.ends_with("/") {
+        path = "."
+    }
+    if path.len() == 0 or path == "/" {
+        r.problem = "an ssh:// URL names a file: ssh://[user@]host[:port]/path"
+        return r
+    }
+    r.host = host
+    r.destination = user.len() > 0 ? user + "@" + host : host
+    r.path = path
+    return r
+}
+
+/# The index of the last `c` in `s`, -1 for none. #/
+fn _last(s : string, c : char) -> int32 {
+    var i : int32 = s.len() - 1
+    while i >= 0 {
+        if s.char_at(i) == c {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+/# The time limit to connect, in seconds: `KOLOQ_SSH_TIMEOUT`, else 30. @returns The limit. #/
+export fn timeout_seconds() -> int64 {
+    var text : string = kqtc.names.env("SSH_TIMEOUT", "")
+    if text.len() == 0 {
+        return DEFAULT_CONNECT_SECONDS
+    }
+    var n : int64 = -1
+    try {
+        n = text.trim().parse_int64()
+    } catch (e : convert.ConvertException) {
+        n = -1
+    }
+    if n <= 0 {
+        kqtc.pkg.errors.cli_error("KOLOQ_SSH_TIMEOUT={text}: not a number of seconds", "")
+    }
+    return n
+}
+
+/# What one exchange with the remote file gave: its size, or that it is missing, or why it failed. #/
+export class Answer {
+    /# Its size in bytes, -1 when unknown. #/
+    var size : int64
+    /# The remote file does not exist. #/
+    var missing : bool
+    /# Why it failed, "" when it did not. #/
+    var problem : string
+
+    fn init() var {
+        self.size = -1
+        self.missing = false
+        self.problem = ""
+    }
+}
+
+/# A path for a command of `sftp`'s batch: between double quotes, `\` and `"` escaped. #/
+fn _quoted(path : string) -> string {
+    return "\"" + path.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+}
+
+/#
+The last line `sftp` (or SSH under it) wrote to standard error, without its final dot; the
+`Connection closed` `sftp` writes after SSH has said why is passed over for that reason
+(`ssh: connect to host h port 22: Connection refused`).
+#/
+fn _last_error(err : string, code : int32) -> string {
+    var lines : array<string> = err.split("\n")
+    var i : int32 = lines.len() - 1
+    var fallback : string = ""
+    while i >= 0 {
+        var line : string = lines[i].trim()
+        if line.ends_with(".") {
+            line = line.substring(0, line.len() - 1)
+        }
+        if line.len() > 0 {
+            if line != "Connection closed" {
+                return line
+            }
+            if fallback.len() == 0 {
+                fallback = line
+            }
+        }
+        i = i - 1
+    }
+    return fallback.len() > 0 ? fallback : "sftp failed (status {code})"
+}
+
+/# Whether `sftp`'s message says the remote file does not exist. #/
+fn _says_missing(err : string) -> bool {
+    var lower : string = err.lower()
+    return lower.contains("not found") or lower.contains("no such file")
+}
+
+/#
+Runs the client in batch mode on `commands` (`sftp -b -`): key or agent only -- batch mode
+asks nothing (`BatchMode=yes`), and SSH checks the host's key as it always does.
+@returns  [status, stdout, stderr]; status -1 when the client could not be started, its reason in stderr.
+#/
+fn _run(r : Remote, commands : string) -> array<string, 0> {
+    var client : string = kqtc.names.env("SFTP", "")
+    var named : bool = client.len() > 0
+    if not named {
+        client = "sftp"
+    }
+    var cmd : process.Command = process.Command.create(client)
+    _ = cmd.args(["-b", "-", "-o", "BatchMode=yes", "-o", "ConnectTimeout={timeout_seconds()}",
+              "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"])
+    if r.port.len() > 0 {
+        _ = cmd.args(["-P", r.port])
+    }
+    _ = cmd.arg(r.destination)
+    _ = cmd.input(commands)
+    var out : array<string, 0> = []
+    try {
+        var o : process.Output = cmd.output()
+        out = ["{o.code}", process.stdout_string(o), process.stderr_string(o)]
+    } catch (e : process.ProcessException) {
+        var why : string = named ? "cannot start KOLOQ_SFTP={client}: {e.message}" : "no sftp client on the PATH (OpenSSH)"
+        out = ["-1", "", why]
+    }
+    return out
+}
+
+/#
+The size of the remote file (`ls -ln`), or that it is missing.
+@param r  The remote file.
+@returns  The answer.
+#/
+export fn size_of(r : Remote) -> Answer {
+    var a : Answer = Answer()
+    var ran : array<string, 0> = _run(r, "ls -ln " + _quoted(r.path) + "\n")
+    var code : int32 = ran[0].parse_int32()
+    if code == -1 {
+        a.problem = ran[2]
+        return a
+    }
+    for var line in ran[1].split("\n") {
+        var t : string = line.trim()
+        if t.starts_with("d") and t.len() > 10 and t.char_at(1) != ' ' {
+            a.problem = "a directory, not a file"
+            return a
+        }
+        if t.starts_with("-") and t.len() > 10 {
+            var fields : array<string> = []
+            for var f in t.split(" ") {
+                if f.len() > 0 {
+                    fields.append(f)
+                }
+            }
+            if fields.len() >= 5 {
+                try {
+                    a.size = fields[4].parse_int64()
+                } catch (e : convert.ConvertException) {
+                    a.size = -1
+                }
+            }
+            if a.size >= 0 {
+                return a
+            }
+        }
+    }
+    if _says_missing(ran[2]) {
+        a.missing = true
+        return a
+    }
+    a.problem = _last_error(ran[2], code)
+    return a
+}
+
+/#
+Copies the remote file to the local file `dest` (`get`).
+@param r     The remote file.
+@param dest  The local file to write; its directory exists.
+@returns     The answer: its size when it is there.
+#/
+export fn get(r : Remote, dest : string) -> Answer {
+    var a : Answer = Answer()
+    if fs.is_file(dest) {
+        fs.remove(dest)
+    }
+    var ran : array<string, 0> = _run(r, "get " + _quoted(r.path) + " " + _quoted(dest) + "\n")
+    var code : int32 = ran[0].parse_int32()
+    if code == 0 and fs.is_file(dest) {
+        a.size = fs.metadata(dest).size
+        return a
+    }
+    if fs.is_file(dest) {
+        fs.remove(dest)
+    }
+    if code == -1 {
+        a.problem = ran[2]
+    } else if _says_missing(ran[2]) {
+        a.missing = true
+    } else {
+        a.problem = _last_error(ran[2], code)
+    }
+    return a
+}
+
+/# The names a remote folder holds, or that it is missing, or why it could not be read. #/
+export class Listing {
+    /# The names of its entries, without their folder, in the order `sftp` gave them. #/
+    var names : array<string, 0>
+    /# The folder does not exist. #/
+    var missing : bool
+    /# Why it failed, "" when it did not. #/
+    var problem : string
+
+    fn init() var {
+        self.names = []
+        self.missing = false
+        self.problem = ""
+    }
+}
+
+/#
+The entries of a remote folder (`ls -1`): their names, without the folder `sftp` writes
+before them.
+@param r  The remote folder.
+@returns  The listing.
+#/
+export fn list_dir(r : Remote) -> Listing {
+    var l : Listing = Listing()
+    var ran : array<string, 0> = _run(r, "ls -1 " + _quoted(r.path) + "\n")
+    var code : int32 = ran[0].parse_int32()
+    if code == -1 {
+        l.problem = ran[2]
+        return l
+    }
+    if code != 0 {
+        if _says_missing(ran[2]) {
+            l.missing = true
+        } else {
+            l.problem = _last_error(ran[2], code)
+        }
+        return l
+    }
+    for var line in ran[1].split("\n") {
+        var t : string = line.trim()
+        // the command, which batch mode writes back
+        if t.len() == 0 or t.starts_with("sftp>") {
+            continue
+        }
+        var slash : int32 = _last(t, '/')
+        if slash >= 0 {
+            t = t.substring(slash + 1, t.len())
+        }
+        if t.len() > 0 and t != "." and t != ".." {
+            l.names.append(t)
+        }
+    }
+    return l
+}

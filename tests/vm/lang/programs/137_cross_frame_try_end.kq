@@ -1,0 +1,76 @@
+/*
+An exception thrown from INSIDE a generic (or any nested) function's body,
+AFTER a try/catch earlier in that SAME function's body had already run to
+completion (no exception, normal fall-through past its own TRY_END), failed
+to propagate to an OUTER, still-open try/catch further up the call stack —
+crashing the VM entirely ("Fatal error while running the program", no
+Python-level exception at all) instead of reaching the outer `catch`.
+
+Root cause: the VM's exception handler (engine/cpu/exec/handlers/exception.py)
+tracks open try/catch protection ranges as a stack of `_TryEntry` records,
+each pushed by TRY_IMM_IMM and closed (its `try_end` filled in) by TRY_END on
+NORMAL (non-exceptional) completion of the try block. Both TRY_END's and
+FINALLY_IMM's handlers close entries by walking BACKWARD through the whole
+stack until they hit one that is already closed - but never checked whether
+an entry belonged to the CURRENT function's own frame at all. An OUTER
+function's own still-open try (e.g. `try { some_call() } catch (...) {...}`,
+still legitimately open and unclosed because `some_call()` hasn't returned
+yet) sits earlier in the same stack with `try_end` still `None` — exactly
+indistinguishable, to the old backward walk, from a SIBLING try/catch of the
+CURRENT function that genuinely needed closing. So a nested function's own
+TRY_END walked straight past its own frame's boundary and incorrectly closed
+the CALLER's protection range too, using the nested function's own tiny
+internal PC as the (wrong) `try_end`. Once that happened, ANY later
+exception — even one raised while still logically inside the caller's
+protected region — could never match that entry again (its range now looked
+already-ended), so unwinding ran off the end of the call stack with no
+matching handler anywhere, crashing the VM outright.
+
+Fixed by stopping both backward walks at the current frame's boundary
+(`saved_fp != current_fp`), not just at the first already-closed entry — an
+enclosing function's own open try is never eligible to be closed by a
+nested call's own TRY_END/FINALLY_IMM.
+
+Discovered implementing `test.assert_throws_t<E>` (a `try { body() } catch (e
+: E) { return }` followed by an unconditional failure throw immediately
+after — exactly this pattern, one level removed by monomorphization).
+*/
+
+program cross_frame_try_end
+
+import io
+
+class MyException extends Exception {
+    fn init(msg : string) {
+        super.init()
+        self.message = msg
+    }
+}
+
+fn inner<T>(flag : T) {
+    // Try/catch that runs to completion with NOTHING thrown - its own
+    // TRY_END must not corrupt an enclosing caller's still-open try.
+    try {
+        io.println("inner: nothing thrown here")
+    } catch (e : MyException) {
+        io.println("inner: should not happen")
+    }
+    // Thrown AFTER that try/catch, from within a GENERIC function's body -
+    // must still reach the OUTER (caller's) catch below.
+    throw MyException("boom from generic")
+}
+
+fn middle() {
+    inner<int32>(1)
+}
+
+fn main() {
+    var caught : bool = false
+    try {
+        middle()
+    } catch (e : MyException) {
+        caught = true
+        io.println("caught: {e.what()}")
+    }
+    io.println("caught={caught}")
+}

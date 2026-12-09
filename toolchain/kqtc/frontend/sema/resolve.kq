@@ -1,0 +1,1029 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.symbols
+import kqtc.frontend.syntax
+
+/#
+Resolution of names and types:
+`resolve_name` follows a
+dotted name through the symbol tables, part by part (the declaration part
+of them), `resolve_type` turns a type of
+the syntax tree into a resolved type.
+
+A name resolves to a symbol: a declaration node, a function table (`-2 -
+<function table>`) or a type (`TYPE_SYMBOL - <type>`, the type an extension's
+receiver type name stands for). `NAME_NOT_FOUND` when it is not defined.
+#/
+
+export const NAME_NOT_FOUND : int32 = -1
+export const TYPE_SYMBOL : int32 = -1_000_000_000
+
+/# The parts of a dotted name node (an `IDENT` of `NAME`s, or a bare `NAME`). #/
+export fn name_parts(s : Sema, id : int32) -> array<string> {
+    var out : array<string> = []
+    if id < 0 {
+        return out
+    }
+    if s.tree.kinds[id] == kqtc.frontend.ast.NodeKind.NAME {
+        out.append(s.tree.texts[id])
+        return out
+    }
+    var parts : array<int32> = s.tree.children(id, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() > 0 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.GLOBAL {
+        // `global.a.b`: the names after `global` are those of a nested identifier.
+        parts = kqtc.frontend.sema.flat_parts(s, id)
+    }
+    for var part in parts {
+        if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.GLOBAL {
+            out.append(kqtc.frontend.sema.GLOBAL_SCOPE)
+        } else {
+            out.append(s.tree.texts[part])
+        }
+    }
+    return out
+}
+
+/# The first part of a name written from the top of the unit (`global.x`). #/
+export const GLOBAL_SCOPE : string = "global"
+
+/# The symbol `name` seen from `t` (through the enclosing and inherited tables): a node, `-2 - f` for a function table, -1. #/
+fn _symbol(s : Sema, t : int32, name : string) -> int32 {
+    var e : int32 = s.symbols.lookup(t, name, true, true)
+    if e < 0 {
+        return -1
+    }
+    if s.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_FUNCTIONS {
+        return -2 - s.symbols.e_ref[e]
+    }
+    if s.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_TYPE {
+        return kqtc.frontend.sema.TYPE_SYMBOL - s.symbols.e_ref[e]
+    }
+    return s.symbols.e_ref[e]
+}
+
+/# A module of name `name` on the scope chain of `t` (`_find_module_in_scope`), or -1. #/
+fn _module_in_scope(s : Sema, t : int32, name : string) -> int32 {
+    var cur : int32 = t
+    while cur >= 0 {
+        var e : int32 = s.symbols.own_entry(cur, name)
+        if e >= 0 and s.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_NODE and s.tree.kinds[s.symbols.e_ref[e]] == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            return s.symbols.e_ref[e]
+        }
+        cur = s.symbols.t_parent[cur]
+    }
+    return -1
+}
+
+/#
+The table the next part of a name is looked up in, after the symbol `symbol`
+(`get_symbole_table`, for the declarations a name can reach: a module, a
+class, a struct or an enum, a typedef or an alias of one).
+#/
+fn _table_after(s : Sema, symbol : int32, t : int32) -> int32 {
+    if symbol < 0 {
+        return t
+    }
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[symbol]
+    if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL or kind == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        if s.owned_table.contains(symbol) {
+            return s.owned_table[symbol]
+        }
+        return t
+    }
+    if kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL or kind == kqtc.frontend.ast.NodeKind.ENUM_DECL or kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL {
+        var c : int32 = s.symbols.child_table(t, symbol)
+        if c >= 0 {
+            return c
+        }
+        if s.owned_table.contains(symbol) {
+            return s.owned_table[symbol]
+        }
+        // Named from a table under the one that declares it (a typedef of
+        // another unit, named alone): its members are where it is declared.
+        var home : int32 = s.symbols.home_of(t, s.name_of(symbol))
+        if home >= 0 and home != t {
+            c = s.symbols.child_table(home, symbol)
+            if c >= 0 {
+                return c
+            }
+        }
+        if kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL and s.decl_type.contains(symbol) {
+            // A typedef a library brought: the members are those of the struct or the enum it names.
+            var named : int32 = kqtc.frontend.sema.true_type(s, s.decl_type[symbol])
+            if named >= 0 and s.types.decls[named] >= 0 and s.types.decls[named] != symbol {
+                var inner : int32 = s.types.decls[named]
+                if home >= 0 {
+                    c = s.symbols.child_table(home, inner)
+                    if c >= 0 {
+                        return c
+                    }
+                }
+                c = s.symbols.child_table(t, inner)
+                if c >= 0 {
+                    return c
+                }
+                if s.owned_table.contains(inner) {
+                    return s.owned_table[inner]
+                }
+            }
+        }
+        return t
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+        var aliased : int32 = s.type_in(s.decl_type, symbol)
+        if aliased >= 0 and s.types.decls[aliased] >= 0 {
+            return kqtc.frontend.sema._table_after(s, s.types.decls[aliased], t)
+        }
+        return t
+    }
+    var c : int32 = s.symbols.child_table(t, symbol)
+    if c >= 0 {
+        return c
+    }
+    return t
+}
+
+/# The node of the part `pos` of the dotted name of `count` parts the identifier `n` is, `n` itself when its parts are not those names. #/
+fn _name_part(s : Sema, n : int32, count : int32, pos : int32) -> int32 {
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.IDENT {
+        var nodes : array<int32> = s.tree.children(n, kqtc.frontend.ast.Role.PARTS)
+        if nodes.len() == count {
+            return nodes[pos]
+        }
+    }
+    // The function of a call (`io.println(...)`): the names before it are the parts of the
+    // identifier the call ends, the function's own name the last of them.
+    var call : int32 = s.tree.parents[n]
+    if pos < count - 1 and call >= 0 and s.tree.kinds[call] == kqtc.frontend.ast.NodeKind.CALL {
+        var id : int32 = s.tree.parents[call]
+        if id >= 0 and s.tree.kinds[id] == kqtc.frontend.ast.NodeKind.IDENT {
+            var held : array<int32> = s.tree.children(id, kqtc.frontend.ast.Role.PARTS)
+            if count <= held.len() and held[count - 1] == call {
+                return held[pos]
+            }
+        }
+    }
+    return n
+}
+
+/#
+The symbols a dotted name stands for, seen from `t` (`resolve_compound_identifier`
+over identifier parts): the modules crossed are not kept; a member reached
+through an imported module that was not imported itself is an error. An
+undefined part is an error at `n`, unless `late` (the name is resolved later):
+the result then ends with `NAME_NOT_FOUND`. Empty after an error.
+#/
+export fn resolve_name(var s : Sema, parts : array<string>, n : int32, t : int32, late : bool) -> array<int32> {
+    var out : array<int32> = []
+    var scope : int32 = t
+    var pos : int32 = 0
+    if parts.len() > 1 and parts[0] == kqtc.frontend.sema.GLOBAL_SCOPE {
+        // `global.<name>`: the name is looked up from the top of the unit,
+        // past what the functions and the blocks declare.
+        scope = s.root_table
+        pos = 1
+    }
+    var current : int32 = scope
+    var crossed : int32 = -1
+    var previous : int32 = -1
+    // Where the name begins (after `global.`): a module given an alias is reached by it there only (spec 12.2 rule 5).
+    var head : int32 = pos
+    while pos < parts.len() {
+        var name : string = parts[pos]
+        var has_next : bool = pos + 1 < parts.len()
+        var solved : int32 = kqtc.frontend.sema._symbol(s, current, name)
+        if solved == -1 {
+            solved = kqtc.frontend.sema._symbol(s, scope, name)
+            s.symbols.mark_used(s.symbols.lookup(scope, name, true, true))
+        } else {
+            // A symbol a name is resolved to is used.
+            s.symbols.mark_used(s.symbols.lookup(current, name, true, true))
+            // A member inherited through two bases (spec 8.7 rule 6).
+            kqtc.frontend.sema.check_inherited(s, current, kqtc.frontend.sema._name_part(s, n, parts.len(), pos), name)
+        }
+        if previous >= 0 and solved >= 0 {
+            var k : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[solved]
+            if k == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+                solved = -1
+            } else if k == kqtc.frontend.ast.NodeKind.VAR_DECL {
+                var p : int32 = s.tree.parents[solved]
+                if p < 0 or s.tree.kinds[p] != kqtc.frontend.ast.NodeKind.CLASS_MEMBER {
+                    solved = -1
+                }
+            }
+        }
+        if crossed >= 0 and solved == crossed {
+            // `sort.sort`: the module's name, found around it, is not a member of the module.
+            solved = -1
+        }
+        if has_next and previous < 0 and solved <= -2 {
+            var m : int32 = kqtc.frontend.sema._module_in_scope(s, current, name)
+            if m >= 0 {
+                solved = m
+            }
+        }
+        if solved == -1 {
+            if late {
+                out.append(kqtc.frontend.sema.NAME_NOT_FOUND)
+                return out
+            }
+            if name.len() == 0 {
+                // `new Box(3).get()`: `new` takes the whole expression (spec 2.6).
+                s.error(n, kqtc.frontend.sema.INVALID_EXPRESSION, "No member of an expression that is not a name here: give the value a name first")
+                return []
+            }
+            if pos == 1 and kqtc.frontend.sema._module_in_scope(s, t, parts[0]) >= 0 {
+                // Private, or not there at all: as for a function.
+                var held : int32 = kqtc.frontend.sema._module_in_scope(s, t, parts[0])
+                s.error_near(kqtc.frontend.sema._name_part(s, n, parts.len(), pos), kqtc.frontend.sema.NOT_DEFINED, "Module '" + parts[0] + "' has no member '" + name + "'", name, kqtc.frontend.sema.module_names(s, held))
+                return []
+            }
+            var why : string = ""
+            if pos >= 1 and out.len() > 0 and out[0] >= 0 {
+                why = kqtc.frontend.sema.not_narrowed_note(s, out[0], n)
+            }
+            s.error_near(kqtc.frontend.sema._name_part(s, n, parts.len(), pos), kqtc.frontend.sema.NOT_DEFINED, "Identifier '" + name + "' is not defined" + why, name, kqtc.frontend.sema.member_names(s, current, pos))
+            return []
+        }
+        if solved >= 0 and s.module_alias.contains(solved) and (pos > head or s.module_alias[solved] != name) and s.library_source == 0 {
+            // `import log as std_log`: the module has this name only, in this file (spec 12.2 rule 5).
+            s.error(kqtc.frontend.sema._name_part(s, n, parts.len(), pos), kqtc.frontend.sema.NAME_UNDER_ALIAS, "The module '" + kqtc.frontend.sema._dotted(parts.slice(0, pos + 1)) + "' is imported as '" + s.module_alias[solved] + "' in this file: name it '" + s.module_alias[solved] + "'")
+            return []
+        }
+        pos = pos + 1
+        if solved >= 0 {
+            current = kqtc.frontend.sema._table_after(s, solved, current)
+            if s.tree.kinds[solved] == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+                crossed = solved
+                continue
+            }
+        }
+        if crossed >= 0 {
+            if s.library_source == 0 and s.external.contains(crossed) and not s.tree.flag(crossed, kqtc.frontend.ast.Attr.VISIBLE) {
+                s.error(n, kqtc.frontend.sema.MODULE_NOT_IMPORTED, "Module '" + s.name_of(crossed) + "' is used but not imported")
+            }
+            crossed = -1
+        }
+        out.append(solved)
+        previous = solved
+    }
+    return out
+}
+
+/# The resolved type code of a primitive type node, 0 for another node. #/
+fn _primitive_code(kind : enum kqtc.frontend.ast.NodeKind) -> uint16 {
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_INT8 {
+        return kqtc.frontend.syntax.SYN_INT8
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_INT16 {
+        return kqtc.frontend.syntax.SYN_INT16
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_INT32 {
+        return kqtc.frontend.syntax.SYN_INT32
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_INT64 {
+        return kqtc.frontend.syntax.SYN_INT64
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_UINT8 {
+        return kqtc.frontend.syntax.SYN_UINT8
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_UINT16 {
+        return kqtc.frontend.syntax.SYN_UINT16
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_UINT32 {
+        return kqtc.frontend.syntax.SYN_UINT32
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_UINT64 {
+        return kqtc.frontend.syntax.SYN_UINT64
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_FLOAT32 {
+        return kqtc.frontend.syntax.SYN_FLOAT32
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_FLOAT64 {
+        return kqtc.frontend.syntax.SYN_FLOAT64
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_BOOL {
+        return kqtc.frontend.syntax.SYN_BOOLEAN
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_CHAR {
+        return kqtc.frontend.syntax.SYN_CHAR
+    }
+    return 0
+}
+
+/#
+The size the expression `expr` gives an array, seen from the table `t`: a
+constant expression (an integer, a `const`, a `val` of a module, an operation on
+them), from 0 -- the array that grows -- up to what `len()` gives (an `int32`).
+-1 for none written, or after the error a size that is not one gets.
+#/
+fn _array_size(var s : Sema, expr : int32, t : int32) -> int64 {
+    if expr < 0 {
+        return -1
+    }
+    var written : int64 = kqtc.frontend.sema._literal_size(s, expr)
+    if written < 0 {
+        kqtc.frontend.sema.resolve_expr(s, expr, t)
+        if s.met_pending {
+            return -1
+        }
+        var mark : int32 = s.reported
+        var v : int32 = kqtc.frontend.sema.evaluate(s, expr, false)
+        if s.met_pending or s.failed_since(mark) {
+            return -1
+        }
+        if v < 0 or not kqtc.frontend.sema.has_value(s, v) or (s.values.raws[v] != kqtc.frontend.types.RAW_INT and s.values.raws[v] != kqtc.frontend.types.RAW_BIG) {
+            s.error(expr, kqtc.frontend.sema.INVALID_ARRAY_SIZE, "The size of an array is a constant integer expression (a literal, a const, a val of a module)")
+            return -1
+        }
+        if kqtc.frontend.sema.is_big(s, v) {
+            written = 2_147_483_648
+        } else {
+            written = s.values.ints[v]
+        }
+    }
+    if written < 0 {
+        s.error(expr, kqtc.frontend.sema.INVALID_ARRAY_SIZE, "The size of an array cannot be negative: {written}")
+        return -1
+    }
+    if written > 2_147_483_647 {
+        s.error(expr, kqtc.frontend.sema.INVALID_ARRAY_SIZE, "The size of an array is at most 2147483647, what len() gives (an int32)")
+        return -1
+    }
+    return written
+}
+
+/# Diagnostic code of an array size that is not a constant integer from 0 to 2147483647. #/
+export const INVALID_ARRAY_SIZE : string = "KQC-E314"
+
+/# The integer of a size expression that is one integer literal, -1 otherwise (or none). #/
+/# The `N` of `string<N>`, written `expr`: a constant integer that is not negative; -1 for none or after an error. #/
+fn _string_size(var s : Sema, expr : int32, t : int32) -> int64 {
+    if expr < 0 {
+        return -1
+    }
+    var written : int64 = kqtc.frontend.sema._literal_size(s, expr)
+    if written >= 0 {
+        return written
+    }
+    kqtc.frontend.sema.resolve_expr(s, expr, t)
+    if s.met_pending {
+        return -1
+    }
+    var mark : int32 = s.reported
+    var v : int32 = kqtc.frontend.sema.evaluate(s, expr, false)
+    if s.met_pending or s.failed_since(mark) {
+        return -1
+    }
+    if v < 0 or not kqtc.frontend.sema.has_value(s, v) or s.values.raws[v] != kqtc.frontend.types.RAW_INT or s.values.ints[v] < 0 {
+        s.error(expr, kqtc.frontend.sema.INVALID_ARRAY_SIZE, "The size of a string is a constant integer that is not negative (a literal, a const, a val of a module)")
+        return -1
+    }
+    return s.values.ints[v]
+}
+
+fn _literal_size(s : Sema, expr : int32) -> int64 {
+    if expr < 0 {
+        return -1
+    }
+    var parts : array<int32> = s.tree.children(expr, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.LIT_INT {
+        return -1
+    }
+    // The literal's value is its canonical decimal text.
+    var text : string = s.tree.texts[parts[0]]
+    var v : int64 = 0
+    var i : int32 = 0
+    while i < text.len() {
+        var c : int64 = cast<int64>(cast<uint8>(text.char_at(i)))
+        if c < 48 or c > 57 {
+            return -1
+        }
+        v = v * 10 + c - 48
+        i = i + 1
+    }
+    return v
+}
+
+/# A resolved type of code `code` with the children `kids` resolved from the nodes `nodes`. #/
+fn _composite(var s : Sema, code : uint16, nodes : array<int32>, t : int32, allow : bool) -> int32 {
+    var kids : array<int32> = []
+    for var k in nodes {
+        kids.append(kqtc.frontend.sema.resolve_type(s, k, t, allow, allow))
+    }
+    var r : int32 = s.types.add(code, -1)
+    s.types.set_children(r, kids)
+    return r
+}
+
+/# Whether the type node `n` is the name of a type parameter an instance binds to a type, seen from `t`. #/
+fn _names_binding(s : Sema, n : int32, t : int32) -> bool {
+    if n < 0 or s.tree.kinds[n] != kqtc.frontend.ast.NodeKind.TYPE_USER {
+        return false
+    }
+    var name : string = kqtc.frontend.sema._single_name(s, s.tree.child(n, kqtc.frontend.ast.Role.NAME))
+    if name == "" {
+        return false
+    }
+    var bound : int32 = s.node_named(t, name, true)
+    return bound >= 0 and (s.bound_param.contains(bound) or s.hidden_binding.contains(bound))
+}
+
+/#
+The resolved type of the type node `n` seen from `t` (`resolve_type`): -1 when
+it does not resolve (the error is reported). `allow` lets an unknown name stand
+for a type parameter defined later (`allow_param_def`); `late` defers an unknown
+name instead of reporting it (`late_resolve`) -- the type is then
+`SYN_DEFERRED`.
+#/
+export fn resolve_type(var s : Sema, n : int32, t : int32, allow : bool, late : bool) -> int32 {
+    var resolved : int32 = kqtc.frontend.sema._resolve_type_node(s, n, t, allow, late)
+    if resolved >= 0 and n >= 0 and not s.type_at.contains(resolved) {
+        s.type_at[resolved] = n
+    }
+    return resolved
+}
+
+fn _resolve_type_node(var s : Sema, n : int32, t : int32, allow : bool, late : bool) -> int32 {
+    if n < 0 {
+        return -1
+    }
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+    var prim : uint16 = kqtc.frontend.sema._primitive_code(kind)
+    if prim != 0 {
+        return s.types.add(prim, -1)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_STRING {
+        var st : int32 = s.types.add(kqtc.frontend.syntax.SYN_STRING, -1)
+        var size : int64 = kqtc.frontend.sema._string_size(s, s.tree.child(n, kqtc.frontend.ast.Role.SIZE), t)
+        if size > 0 {
+            s.types.sizes[st] = size
+        }
+        return st
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_ARRAY {
+        var at : int32 = kqtc.frontend.sema._composite(s, kqtc.frontend.syntax.SYN_ARRAY, [s.tree.child(n, kqtc.frontend.ast.Role.ELEMENT)], t, allow)
+        s.types.sizes[at] = kqtc.frontend.sema._array_size(s, s.tree.child(n, kqtc.frontend.ast.Role.SIZE), t)
+        if s.types.sizes[at] < 0 and not s.in_signature and kqtc.frontend.sema._names_binding(s, s.tree.child(n, kqtc.frontend.ast.Role.ELEMENT), t) {
+            // `array<T>` in the body of an instance, `T` bound: the
+            // type is substituted and the array has the size 0, not
+            // none. In a signature the array keeps no size.
+            s.types.sizes[at] = 0
+        }
+        return at
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_FAMILY {
+        // A family of numbers (`int`, `float`, `signed`, `unsigned`, `numeric`): what an extension is written for.
+        var family : string = s.tree.texts[n]
+        var fcode : uint16 = kqtc.frontend.syntax.SYN_NUMERIC
+        if family == "int" {
+            fcode = kqtc.frontend.syntax.SYN_INT
+        } else if family == "float" {
+            fcode = kqtc.frontend.syntax.SYN_FLOAT
+        } else if family == "signed" {
+            fcode = kqtc.frontend.syntax.SYN_SIGNED
+        } else if family == "unsigned" {
+            fcode = kqtc.frontend.syntax.SYN_UNSIGNED
+        }
+        return s.types.add(fcode, -1)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_POINTER {
+        var made : int32 = kqtc.frontend.sema._composite(s, kqtc.frontend.syntax.SYN_POINTER, [s.tree.child(n, kqtc.frontend.ast.Role.TARGET)], t, allow)
+        var pointee : int32 = s.types.child(made, 0)
+        if pointee >= 0 and (s.types.codes[pointee] == kqtc.frontend.syntax.SYN_VAR_DECL or s.types.codes[pointee] == kqtc.frontend.syntax.SYN_CONST_DECL) {
+            // What is pointed to is a type: not a variable, not a constant.
+            s.error(n, kqtc.frontend.sema.INVALID_POINTEE, "Invalid type for pointer")
+            return -1
+        }
+        return made
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_ITERATOR {
+        return kqtc.frontend.sema._composite(s, kqtc.frontend.syntax.SYN_ITERATOR, [s.tree.child(n, kqtc.frontend.ast.Role.ELEMENT)], t, allow)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_FROZEN {
+        return kqtc.frontend.sema.frozen_of(s, kqtc.frontend.sema.resolve_type(s, s.tree.child(n, kqtc.frontend.ast.Role.ELEMENT), t, allow, allow))
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_STREAM {
+        return kqtc.frontend.sema._composite(s, kqtc.frontend.syntax.SYN_STREAM, [s.tree.child(n, kqtc.frontend.ast.Role.ELEMENT)], t, allow)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_FUTURE {
+        return kqtc.frontend.sema._composite(s, kqtc.frontend.syntax.SYN_FUTURE, [s.tree.child(n, kqtc.frontend.ast.Role.ELEMENT)], t, allow)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_MAP {
+        var made_map : int32 = kqtc.frontend.sema._composite(s, kqtc.frontend.syntax.SYN_MAP, [s.tree.child(n, kqtc.frontend.ast.Role.KEY), s.tree.child(n, kqtc.frontend.ast.Role.VALUE)], t, allow)
+        var key : int32 = s.types.child(made_map, 0)
+        var key_true : int32 = -1
+        if key >= 0 {
+            key_true = kqtc.frontend.sema.true_type(s, key)
+        }
+        if key_true >= 0 {
+            // A key is kept as a string, read back with a cast: a number, a bool, a char, a string or an enum.
+            var key_code : uint16 = s.types.codes[key_true]
+            if key_code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE and s.text_check >= 0 and s.tree.kinds[s.text_check] == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+                val arch : int32 = kqtc.frontend.sema.class_of(s, key_true)
+                if s.text_archetypes.contains(arch) {
+                    // A generic class checked once: its parameter is a key, so every type it
+                    // is made for is one, and has a text.
+                    s.text_keys[arch] = true
+                    return made_map
+                }
+            }
+            if key_code == kqtc.frontend.syntax.SYN_TUPLE or key_code == kqtc.frontend.syntax.SYN_STRUCT or key_code == kqtc.frontend.syntax.SYN_ARRAY or key_code == kqtc.frontend.syntax.SYN_MAP or key_code == kqtc.frontend.syntax.SYN_VARIANT or key_code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or key_code == kqtc.frontend.syntax.SYN_POINTER or key_code == kqtc.frontend.syntax.SYN_FUNCTION or key_code == kqtc.frontend.syntax.SYN_ITERATOR or key_code == kqtc.frontend.syntax.SYN_FUTURE or key_code == kqtc.frontend.syntax.SYN_STREAM {
+                s.error(s.tree.child(n, kqtc.frontend.ast.Role.KEY), kqtc.frontend.sema.INVALID_KEY, "Invalid map key type: a key is a number, a bool, a char, a string or an enum")
+                return -1
+            }
+        }
+        return made_map
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_TUPLE {
+        return kqtc.frontend.sema._composite(s, kqtc.frontend.syntax.SYN_TUPLE, s.tree.children(n, kqtc.frontend.ast.Role.ITEMS), t, allow)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_VARIANT {
+        return kqtc.frontend.sema._composite(s, kqtc.frontend.syntax.SYN_VARIANT, s.tree.children(n, kqtc.frontend.ast.Role.ITEMS), t, allow)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_FUNCTION {
+        var nodes : array<int32> = [s.tree.child(n, kqtc.frontend.ast.Role.RETURN_TYPE)]
+        nodes.extend(s.tree.children(n, kqtc.frontend.ast.Role.ARGUMENTS))
+        return kqtc.frontend.sema._composite(s, kqtc.frontend.syntax.SYN_FUNCTION, nodes, t, allow)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_STRUCT or kind == kqtc.frontend.ast.NodeKind.TYPE_ENUM {
+        return kqtc.frontend.sema._resolve_named_decl(s, n, t, kind == kqtc.frontend.ast.NodeKind.TYPE_STRUCT, allow)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_USER or kind == kqtc.frontend.ast.NodeKind.IDENT {
+        return kqtc.frontend.sema._resolve_user_type(s, n, t, allow, late)
+    }
+    return -1
+}
+
+/# Whether the name `id` of a type is written through `self` or `super` (`struct self.point`): a type of the class. #/
+fn _through_instance(s : Sema, id : int32) -> bool {
+    if id < 0 {
+        return false
+    }
+    for var part in s.tree.children(id, kqtc.frontend.ast.Role.PARTS) {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[part]
+        if kind == kqtc.frontend.ast.NodeKind.SELF or kind == kqtc.frontend.ast.NodeKind.SUPER {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+The symbols the name `id` of a type stands for, as `resolve_name` gives them.
+Written through `self` or `super` (`struct super.point`), the name is looked
+up in the class of the body being analysed, or in the first class it extends
+that has it. The last symbol is kept by the name (`type_name_ref`).
+#/
+fn _type_name(var s : Sema, id : int32, n : int32, t : int32, late : bool) -> array<int32> {
+    var solved : array<int32> = kqtc.frontend.sema._type_name_decls(s, id, n, t, late)
+    if solved.len() > 0 and solved[solved.len() - 1] >= 0 {
+        s.type_name_ref[id] = solved[solved.len() - 1]
+    }
+    return solved
+}
+
+fn _type_name_decls(var s : Sema, id : int32, n : int32, t : int32, late : bool) -> array<int32> {
+    var instance_case : array<int32> = kqtc.frontend.sema.instance_case_named(s, id, n, t)
+    if instance_case.len() > 0 {
+        return instance_case
+    }
+    var names : array<string> = kqtc.frontend.sema.name_parts(s, id)
+    if not kqtc.frontend.sema._through_instance(s, id) {
+        return kqtc.frontend.sema.resolve_name(s, names, n, t, late)
+    }
+    var parts : array<int32> = kqtc.frontend.sema.flat_parts(s, id)
+    if s.body_class < 0 or parts.len() < 2 or not s.owned_table.contains(s.body_class) {
+        s.met_pending = true
+        return []
+    }
+    names = []
+    var i : int32 = 1
+    while i < parts.len() {
+        if s.tree.kinds[parts[i]] != kqtc.frontend.ast.NodeKind.NAME {
+            s.met_pending = true
+            return []
+        }
+        names.append(s.tree.texts[parts[i]])
+        i = i + 1
+    }
+    var table : int32 = kqtc.frontend.sema._instance_table(s, parts[0], names[0])
+    if table < 0 {
+        // A name the class does not have, a qualified `super<Base>`: not covered yet.
+        s.met_pending = true
+        return []
+    }
+    return kqtc.frontend.sema.resolve_name(s, names, n, table, late)
+}
+
+/#
+The table the name `name`, written after the part `head` (`self` or `super`),
+is looked up in: the one of the class of the body being analysed, or of the
+first class it extends that has the name. -1 when none has it.
+#/
+fn _instance_table(s : Sema, head : int32, name : string) -> int32 {
+    if s.body_class < 0 or not s.owned_table.contains(s.body_class) {
+        return -1
+    }
+    if s.tree.kinds[head] == kqtc.frontend.ast.NodeKind.SELF {
+        if s.symbols.lookup(s.owned_table[s.body_class], name, false, true) >= 0 {
+            return s.owned_table[s.body_class]
+        }
+        return -1
+    }
+    if s.tree.kinds[head] != kqtc.frontend.ast.NodeKind.SUPER or not s.class_extends.contains(s.body_class) {
+        return -1
+    }
+    for var parent in s.class_extends[s.body_class] {
+        if s.owned_table.contains(parent) and s.symbols.lookup(s.owned_table[parent], name, false, true) >= 0 {
+            return s.owned_table[parent]
+        }
+    }
+    return -1
+}
+
+/# Whether the identifier `id` names a value of an enum through `self` or `super` (`super.Color.RED`). #/
+export fn enum_through_instance(s : Sema, id : int32) -> bool {
+    var parts : array<int32> = kqtc.frontend.sema.flat_parts(s, id)
+    if parts.len() != 3 or s.tree.kinds[parts[1]] != kqtc.frontend.ast.NodeKind.NAME or s.tree.kinds[parts[2]] != kqtc.frontend.ast.NodeKind.NAME {
+        return false
+    }
+    var table : int32 = kqtc.frontend.sema._instance_table(s, parts[0], s.tree.texts[parts[1]])
+    if table < 0 {
+        return false
+    }
+    var e : int32 = s.symbols.lookup(table, s.tree.texts[parts[1]], false, true)
+    return s.symbols.e_kind[e] == kqtc.frontend.symbols.SYM_NODE and s.tree.kinds[s.symbols.e_ref[e]] == kqtc.frontend.ast.NodeKind.ENUM_DECL
+}
+
+/# Whether the node `n` is written inside the declaration of a class. #/
+fn _written_in_class(s : Sema, n : int32) -> bool {
+    var cur : int32 = n
+    while cur >= 0 {
+        if s.tree.kinds[cur] == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            return true
+        }
+        cur = s.tree.parents[cur]
+    }
+    return false
+}
+
+/#
+Whether the type declared by `decl` may be named at `at` (`_check_member_access`):
+a private or a protected type of a class, from where it may be used: the body
+of a method, or the unit outside any class.
+#/
+fn _type_access(var s : Sema, decl : int32, at : int32, at_last : bool) -> bool {
+    if not kqtc.frontend.sema._restricted(s, decl) {
+        return true
+    }
+    if s.body_fn < 0 and kqtc.frontend.sema._written_in_class(s, at) {
+        // Written in a class, outside the body of a method: an attribute, a
+        // signature -- the class it is seen from is not kept there yet.
+        s.met_pending = true
+        return true
+    }
+    // After `struct` or `enum` the error is at the name of the type itself, the
+    // last one written; for a type named alone, where its name starts.
+    var written : array<int32> = kqtc.frontend.sema.flat_parts(s, at)
+    var where : int32 = at
+    if at_last and written.len() > 0 {
+        where = written[written.len() - 1]
+    }
+    return kqtc.frontend.sema.accessible(s, decl, where)
+}
+
+/# Whether the declaration `decl` is a private or a protected member of a class. #/
+fn _restricted(s : Sema, decl : int32) -> bool {
+    var m : int32 = s.tree.parents[decl]
+    if m < 0 or s.tree.kinds[m] != kqtc.frontend.ast.NodeKind.CLASS_MEMBER {
+        return false
+    }
+    return s.tree.flag(m, kqtc.frontend.ast.Attr.PRIVATE) or s.tree.flag(m, kqtc.frontend.ast.Attr.PROTECTED)
+}
+
+/#
+Resolve the types given to a generic struct or class, in the table `t`, into
+`bound`. A name a generic declaration or an extension leaves open (`T` in
+`struct Name<T>`) stands for itself. False when one is not a type (an error) or
+is not known yet.
+#/
+fn _bind_type_args(var s : Sema, type_args : array<int32>, t : int32, allow : bool, var bound : array<int32>) -> bool {
+    var mark : int32 = s.reported
+    for var type_arg in type_args {
+        var bt : int32 = kqtc.frontend.sema.resolve_type(s, type_arg, t, allow, allow)
+        if s.failed_since(mark) or s.met_pending or bt < 0 {
+            return false
+        }
+        bound.append(bt)
+    }
+    return true
+}
+
+/# `struct <name>` / `enum <name>`, or an inline one (`resolve_type` of a struct or an enum). #/
+fn _resolve_named_decl(var s : Sema, n : int32, t : int32, is_struct : bool, allow : bool) -> int32 {
+    var code : uint16 = kqtc.frontend.syntax.SYN_ENUM
+    if is_struct {
+        code = kqtc.frontend.syntax.SYN_STRUCT
+    }
+    var inline : int32 = s.tree.child(n, kqtc.frontend.ast.Role.DECL)
+    if inline >= 0 {
+        return s.types.add(code, inline)
+    }
+    if s.shape_only {
+        return s.types.add(code, -1)
+    }
+    var type_args : array<int32> = s.tree.children(n, kqtc.frontend.ast.Role.TYPE_ARGS)
+    if type_args.len() > 0 and not is_struct {
+        s.met_pending = true
+    }
+    var name : int32 = s.tree.child(n, kqtc.frontend.ast.Role.NAME)
+    var parts : array<string> = kqtc.frontend.sema.name_parts(s, name)
+    // A name that is not defined is reported where it is written, after the keyword.
+    var solved : array<int32> = kqtc.frontend.sema._type_name(s, name, name, t, false)
+    if solved.len() == 0 {
+        return -1
+    }
+    var decl : int32 = solved[solved.len() - 1]
+    if decl >= 0 and not kqtc.frontend.sema._type_access(s, decl, name, true) {
+        return -1
+    }
+    // A name standing for a typedef or an alias of the struct or enum.
+    if decl >= 0 and (s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL) {
+        if not s.decl_type.contains(decl) {
+            // Named before the definition pass reached it.
+            if s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+                kqtc.frontend.sema.define_alias(s, decl)
+            } else {
+                kqtc.frontend.sema.define_typedef(s, decl)
+            }
+        }
+        var aliased : int32 = s.type_in(s.decl_type, decl)
+        decl = -1
+        if aliased >= 0 {
+            decl = s.types.decls[aliased]
+        }
+    }
+    if decl < 0 {
+        var what : string = "Enum"
+        if is_struct {
+            what = "Struct"
+        }
+        s.error(n, kqtc.frontend.sema.NOT_DEFINED, what + " '" + kqtc.frontend.sema._dotted(parts) + "' is not defined")
+        return -1
+    }
+    var generic : bool = s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.STRUCT_DECL and s.tree.children(decl, kqtc.frontend.ast.Role.TYPE_PARAMS).len() > 0
+    if generic or type_args.len() > 0 {
+        // `struct Name<types>`: the instance of the generic struct for those types.
+        if not generic or type_args.len() == 0 {
+            // A generic struct named without its types, types given to a struct that takes none: not covered yet.
+            s.met_pending = true
+            return -1
+        }
+        var bound : array<int32> = []
+        if not kqtc.frontend.sema._bind_type_args(s, type_args, t, allow, bound) {
+            return -1
+        }
+        for var b in bound {
+            if kqtc.frontend.sema.open_type(s, b, 0) {
+                // `struct Name<T>` in a generic declaration: the struct itself, until
+                // `T` names a type -- with the types as written, for the names an
+                // extension leaves open.
+                var open_struct : int32 = s.types.add(code, decl)
+                s.types.set_children(open_struct, bound)
+                return open_struct
+            }
+        }
+        decl = kqtc.frontend.sema.struct_instance(s, decl, bound, t, n)
+        if decl < 0 {
+            return -1
+        }
+    }
+    return s.types.add(code, decl)
+}
+
+/# The name a deferred type was written with. #/
+export fn deferred_name(s : Sema, t : int32) -> string {
+    return kqtc.frontend.sema._dotted(kqtc.frontend.sema.name_parts(s, s.types.decls[t]))
+}
+
+fn _dotted(parts : array<string>) -> string {
+    var out : string = ""
+    for var p in parts {
+        if out.len() > 0 {
+            out = out + "."
+        }
+        out = out + p
+    }
+    return out
+}
+
+/#
+A type named by a user name (`resolve_type` of an `ident` / `user_type`): a
+class is its instance type, a typedef its typedef type, an alias the type it
+stands for; a struct or an enum named without `struct` / `enum` is an error.
+#/
+fn _resolve_user_type(var s : Sema, n : int32, t : int32, allow : bool, late : bool) -> int32 {
+    if s.shape_only {
+        return s.types.add(kqtc.frontend.syntax.SYN_USER_TYPE, -1)
+    }
+    var id : int32 = n
+    var from_ident : bool = s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.IDENT
+    if not from_ident {
+        id = s.tree.child(n, kqtc.frontend.ast.Role.NAME)
+    }
+    var solved : array<int32> = kqtc.frontend.sema._type_name(s, id, n, t, late)
+    if solved.len() == 0 {
+        return -1
+    }
+    // An identifier type keeps the first symbol, a user type the last one.
+    var symbol : int32 = solved[solved.len() - 1]
+    if from_ident {
+        symbol = solved[0]
+    }
+    if symbol == kqtc.frontend.sema.NAME_NOT_FOUND {
+        // Deferred: the type refers to the name it was written with.
+        return s.types.add(kqtc.frontend.syntax.SYN_DEFERRED_RESOLUTION_OPERAND, id)
+    }
+    if symbol <= kqtc.frontend.sema.TYPE_SYMBOL {
+        return kqtc.frontend.sema.TYPE_SYMBOL - symbol
+    }
+    if symbol < 0 {
+        return s.types.add(kqtc.frontend.syntax.SYN_FN_TABLE, -1)
+    }
+    if not kqtc.frontend.sema._type_access(s, symbol, id, false) {
+        return -1
+    }
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[symbol]
+    if from_ident {
+        // `resolve_type` of an `ident` returns the symbol itself.
+        return s.types.add(kqtc.frontend.sema.decl_code(s, symbol), symbol)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.ENUM_DECL {
+        s.error(n, kqtc.frontend.sema.QUALIFIER_MISSING, "enum qualifier missing")
+        return -1
+    }
+    if kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL and kqtc.frontend.sema.case_typedef(s, symbol) >= 0 {
+        // `Shape.Circle`: a case of a typedef is named by the typedef, without `struct`
+        return s.types.add(kqtc.frontend.syntax.SYN_STRUCT, symbol)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+        s.error(n, kqtc.frontend.sema.QUALIFIER_MISSING, "struct qualifier missing")
+        return -1
+    }
+    if (kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL or kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL) and (kqtc.frontend.sema.generic_typedef(s, symbol) or s.tree.children(n, kqtc.frontend.ast.Role.TYPE_ARGS).len() > 0) {
+        // `Result<int32>`: the instance of the generic typedef or alias for those types
+        var written : array<int32> = s.tree.children(n, kqtc.frontend.ast.Role.TYPE_ARGS)
+        if not kqtc.frontend.sema.generic_typedef(s, symbol) or written.len() == 0 {
+            if kqtc.frontend.sema.generic_typedef(s, symbol) {
+                s.error(n, kqtc.frontend.sema.GENERIC_TYPEDEF_UNNAMED, "'" + s.name_of(symbol) + "' is a generic typedef: name its types, '" + kqtc.frontend.sema._written_with_params(s, symbol) + "'")
+            } else {
+                s.met_pending = true
+            }
+            return -1
+        }
+        var bound : array<int32> = []
+        if not kqtc.frontend.sema._bind_type_args(s, written, t, allow, bound) {
+            return -1
+        }
+        for var b in bound {
+            if kqtc.frontend.sema.open_type(s, b, 0) {
+                // `Result<T>` in a generic declaration (an extension of every instance):
+                // the template itself, with the types as written
+                var open_typedef : int32 = s.types.add(kqtc.frontend.syntax.SYN_TYPEDEF, symbol)
+                s.types.set_children(open_typedef, bound)
+                return open_typedef
+            }
+        }
+        symbol = kqtc.frontend.sema.typedef_instance(s, symbol, bound, t, n)
+        if symbol < 0 {
+            return -1
+        }
+        kind = s.tree.kinds[symbol]
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+        if not s.decl_type.contains(symbol) {
+            // Named before the definition pass reached it.
+            kqtc.frontend.sema.define_alias(s, symbol)
+        }
+        var aliased_type : int32 = s.type_in(s.decl_type, symbol)
+        if aliased_type < 0 {
+            s.met_pending = true
+        }
+        return aliased_type
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL {
+        if not s.decl_type.contains(symbol) {
+            // Named before the definition pass reached it.
+            kqtc.frontend.sema.define_typedef(s, symbol)
+        }
+        var td : int32 = s.types.add(kqtc.frontend.syntax.SYN_TYPEDEF, symbol)
+        s.types.set_children(td, [s.type_in(s.decl_type, symbol)])
+        var op : int32 = s.types.add(kqtc.frontend.syntax.SYN_TYPEDEF_OPERAND, -1)
+        s.types.set_children(op, [td])
+        return op
+    }
+    if kind == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        var type_args : array<int32> = s.tree.children(n, kqtc.frontend.ast.Role.TYPE_ARGS)
+        if type_args.len() > 0 and s.tree.children(symbol, kqtc.frontend.ast.Role.TYPE_PARAMS).len() > 0 {
+            // `Class<types>`: the instance of the generic class for those types.
+            var bound : array<int32> = []
+            if not kqtc.frontend.sema._bind_type_args(s, type_args, t, allow, bound) {
+                return -1
+            }
+            for var b in bound {
+                if kqtc.frontend.sema.open_type(s, b, 0) {
+                    // `Class<T>` in a generic declaration: the class itself, until `T`
+                    // names a type -- with the types as written, for the names an
+                    // extension leaves open.
+                    var open_class : int32 = s.types.add(kqtc.frontend.syntax.SYN_CLASS_INSTANCE, symbol)
+                    s.types.set_children(open_class, bound)
+                    return open_class
+                }
+            }
+            var made : int32 = kqtc.frontend.sema.class_instance(s, symbol, bound, n)
+            if made < 0 {
+                return -1
+            }
+            return s.types.add(kqtc.frontend.syntax.SYN_CLASS_INSTANCE, made)
+        }
+        if type_args.len() == 0 and s.tree.children(symbol, kqtc.frontend.ast.Role.TYPE_PARAMS).len() > 0 and s.body_class != symbol and s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.TYPE_USER {
+            // `var b : Box`: a generic class is a type once its types are written.
+            var written : array<string> = []
+            for var param in s.tree.children(symbol, kqtc.frontend.ast.Role.TYPE_PARAMS) {
+                written.append(s.name_of(param))
+            }
+            s.error(n, kqtc.frontend.sema.NO_MATCHING_FUNCTION, "'" + s.name_of(symbol) + "' is a generic class: name its types where it is used as a type, '" + s.name_of(symbol) + "<" + written.join(", ") + ">' with a type for each")
+            return -1
+        }
+        return s.types.add(kqtc.frontend.syntax.SYN_CLASS_INSTANCE, symbol)
+    }
+    return s.types.add(kqtc.frontend.sema.decl_code(s, symbol), symbol)
+}
+
+/# The syntax code of a declaration node standing for itself. #/
+export fn decl_code(s : Sema, n : int32) -> uint16 {
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+    if kind == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        return kqtc.frontend.syntax.SYN_CLASS_DECL
+    }
+    if kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+        return kqtc.frontend.syntax.SYN_STRUCT_DECL
+    }
+    if kind == kqtc.frontend.ast.NodeKind.ENUM_DECL {
+        return kqtc.frontend.syntax.SYN_ENUM_DECL
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL {
+        return kqtc.frontend.syntax.SYN_TYPEDEF_DECL
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+        return kqtc.frontend.syntax.SYN_TYPEALIAS_DECL
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TYPE_PARAM {
+        return kqtc.frontend.syntax.SYN_TYPE_PARAM
+    }
+    if kind == kqtc.frontend.ast.NodeKind.VAR_DECL {
+        return kqtc.frontend.syntax.SYN_VAR_DECL
+    }
+    if kind == kqtc.frontend.ast.NodeKind.CONST_DECL {
+        return kqtc.frontend.syntax.SYN_CONST_DECL
+    }
+    if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+        return kqtc.frontend.syntax.SYN_MODULE_DECL
+    }
+    return kqtc.frontend.syntax.SYN_EMPTY
+}
+
+/# The names the module `m` declares (its own table), what a "did you mean" chooses among; none for no module. #/
+export fn module_names(s : Sema, m : int32) -> array<string> {
+    if m < 0 or not s.owned_table.contains(m) {
+        return []
+    }
+    return s.symbols.own_names(s.owned_table[m])
+}
+
+/#
+The names a part of a dotted name could have been, at the position `pos` of it, in
+the table `t` it is looked up in: every name visible from `t` for the first part,
+the members of `t` and of what it extends for the next ones.
+#/
+export fn member_names(s : Sema, t : int32, pos : int32) -> array<string> {
+    if t < 0 {
+        return []
+    }
+    if pos == 0 {
+        return s.symbols.visible_names(t)
+    }
+    var out : array<string> = []
+    var pending : array<int32> = [t]
+    var k : int32 = 0
+    while k < pending.len() {
+        out.extend(s.symbols.own_names(pending[k]))
+        pending.extend(s.symbols.t_extends[pending[k]])
+        k = k + 1
+    }
+    return out
+}

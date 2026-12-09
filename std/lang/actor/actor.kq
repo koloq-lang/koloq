@@ -1,0 +1,925 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Library layer of the actor model: a programmatic named registry, read-only
+system introspection, read-only pool introspection and the watching of
+an actor (`watch`, `unwatch`, `Watcher`), on top of the
+actor model itself (`actor class`, `spawn<T>`, `await`, `async`, provided by the
+compiler/VM) and `root`'s implicit `Actor`/`future<T>`/`all_responses`/
+`first_response` (including their `timeoutMs` overloads). Explicit import:
+`import lang.actor`.
+
+How the functions are bound. `register`/`lookup`/`pool_names`
+have a Koloq body that calls a PRIVATE raw `#extern` primitive
+of `actor.kqs`, rather than being a single `#extern` binding
+themselves: `register`/`lookup` need to `throw
+root.ActorException()` on failure, and NXA has no safe,
+established way to construct/throw a typed exception itself,
+so they follow the pattern of the whole standard library: the
+native or extern returns a sentinel and the .kq wrapper throws
+(as `lang.dynlib.type_by_name()` does). `pool_names()`
+returns a dynamic `array<string, 0>`, which is impractical to
+assemble by hand in NXA, so its body loops over
+`__pool_count()`/`__pool_name_at(i)`.
+`is_registered`/`unregister`/`alive` are direct `#extern`
+bindings; `pool_size` wraps one to translate its sentinel into
+`ActorException`, for the same reason as `register`/`lookup`.
+Every function talks to the VM through the actor admin
+syscalls (`0x200`-`0x22A`), but `watch` and `unwatch`: two
+natives, which take two arguments and raise from the VM.
+
+A parameter that takes an actor reference (e.g.
+`register(name, aref)`) is named `aref`. The name is a local
+identifier choice, invisible to callers: Koloq has no
+named-argument call syntax, so a call reads the same whatever
+the parameter is called.
+
+@since 1.0
+#/
+module lang.actor
+
+import root
+import stdext
+
+#require(library="actor.kqs")
+
+// --- Private raw externs (actor.kqs primitives over the VM's actor admin
+// SYSCALLs 0x200-0x22F, see actor.kqa) ------------------------------------
+//
+// Every one of these is a thin syscall wrapper with no throwing logic of
+// its own (see actor.kqa's header comment); the public wrappers below turn
+// their sentinel results into `ActorException`. None are generic, so
+// (unlike lang.reflect's/lang.rtti's `#native`/`#extern` privates) they
+// do not need to be exported to be callable from this file's own public
+// functions - a same-module call never goes through the cross-module
+// re-parse mechanism that requires that.
+
+#extern(function="__lookup", key="koloq_actor_lookup")
+fn __lookup(name : string) -> root.Actor
+
+// Parameter named `aref`, not `actor`: see the module header.
+//
+// `function=` must match this `fn`'s OWN name exactly (`__register`, not
+// `register`): unlike `#native`, `#extern` binding has no same-name
+// fallback - a mismatch here leaves
+// the function directive-less, so the parser expects a BODY, does not find
+// one, and cascades into a confusing "Expected identifier" through the
+// rest of the file.
+#extern(function="__register", key="koloq_actor_register")
+fn __register(name : string, aref : root.Actor) -> bool
+
+#extern(function="__class_name", key="koloq_actor_class_name")
+fn __class_name(aref : root.Actor) -> string
+
+#extern(function="__registered_name", key="koloq_actor_registered_name")
+fn __registered_name(aref : root.Actor) -> string
+
+#extern(function="__is_alive", key="koloq_actor_is_alive")
+fn __is_alive(aref : root.Actor) -> bool
+
+#extern(function="__pool_of", key="koloq_actor_pool")
+fn __pool_of(aref : root.Actor) -> string
+
+#extern(function="__pool_count", key="koloq_actor_pool_count")
+fn __pool_count() -> int32
+
+#extern(function="__pool_name_at", key="koloq_actor_pool_name_at")
+fn __pool_name_at(index : int32) -> string
+
+#extern(function="__pool_size", key="koloq_actor_pool_size")
+fn __pool_size(name : string) -> int32
+
+#extern(function="__mailbox_size", key="koloq_actor_mailbox_size")
+fn __mailbox_size(aref : root.Actor) -> int32
+
+#extern(function="__dropped", key="koloq_actor_dropped")
+fn __dropped(aref : root.Actor) -> int64
+
+#extern(function="__mailbox_limit", key="koloq_actor_mailbox_limit")
+fn __mailbox_limit(aref : root.Actor) -> int32
+
+#extern(function="__waiting_for_room", key="koloq_actor_waiting_for_room")
+fn __waiting_for_room(aref : root.Actor) -> int32
+
+#extern(function="__last_served", key="koloq_actor_last_served")
+fn __last_served(aref : root.Actor) -> int64
+
+#extern(function="__set_mailbox_limit", key="koloq_actor_set_mailbox_limit")
+fn __set_mailbox_limit(class_name : string, limit : int64) -> bool
+
+#extern(function="__heap_used", key="koloq_actor_heap_used")
+fn __heap_used(aref : root.Actor) -> int64
+
+#extern(function="__heap_size", key="koloq_actor_heap_size")
+fn __heap_size(aref : root.Actor) -> int64
+
+#extern(function="__timer_count", key="koloq_actor_timer_count")
+fn __timer_count(aref : root.Actor) -> int32
+
+#extern(function="__sent_waiting", key="koloq_actor_sent_waiting")
+fn __sent_waiting(aref : root.Actor) -> int32
+
+#extern(function="__slot_count", key="koloq_actor_slot_count")
+fn __slot_count() -> int32
+
+#extern(function="__alive_at", key="koloq_actor_alive_at")
+fn __alive_at(index : int32) -> bool
+
+#extern(function="__actor_at", key="koloq_actor_at")
+fn __actor_at(index : int32) -> root.Actor
+
+// --- Named registry (§4) --------------------------------------------------
+
+#extern(function="is_registered", key="koloq_actor_is_registered")
+/#
+Tests whether a registration exists (to avoid the exception).
+@param name  The logical name.
+@returns     `true` if an actor is registered under this name.
+#/
+export fn is_registered(name : string) -> bool
+
+#extern(function="unregister", key="koloq_actor_unregister")
+/#
+Removes a registration (the actor itself is not stopped).
+@param name  The logical name.
+@returns     `true` if a registration was removed.
+#/
+export fn unregister(name : string) -> bool
+
+/#
+Registers an actor reference under a global name.
+@param name   The logical name.
+@param aref   The actor reference (from `spawn`).
+@throws ActorException  If the name is already registered.
+#/
+export fn register(name : string, aref : root.Actor) {
+    if not __register(name, aref) {
+        throw root.ActorException()
+    }
+}
+
+/#
+Retrieves an actor reference by its name.
+@param name  The logical name.
+@returns     The registered actor reference.
+@throws ActorException  If no actor is registered under this name (test with `is_registered`).
+#/
+export fn lookup(name : string) -> root.Actor {
+    if not is_registered(name) {
+        throw root.ActorException()
+    }
+    return __lookup(name)
+}
+
+// --- System introspection (§5) -------------------------------------------
+
+/#
+Runtime information about an actor (external view, without access to its private state).
+@since 1.0
+#/
+export class ActorInfo {
+    var _class_name : string
+    var _registered_name : string
+    var _alive : bool
+    var _pool : string
+    var _mailbox_size : int32
+    var _dropped : int64
+    var _mailbox_limit : int32
+    var _waiting_for_room : int32
+    var _last_served : int64
+    var _heap_used : int64
+    var _heap_size : int64
+    var _timer_count : int32
+
+    fn init() {
+        self._class_name = ""
+        self._registered_name = ""
+        self._alive = false
+        self._pool = ""
+        self._mailbox_size = 0
+        self._dropped = 0
+        self._mailbox_limit = 0
+        self._waiting_for_room = 0
+        self._last_served = 0
+        self._heap_used = 0
+        self._heap_size = 0
+        self._timer_count = 0
+    }
+
+    /# The actor class's name. @returns The name. #/
+    fn class_name() -> string {
+        return self._class_name
+    }
+
+    /# Registered name (empty if not registered). @returns The logical name. #/
+    fn registered_name() -> string {
+        return self._registered_name
+    }
+
+    /# Is the actor alive? @returns `true` if it is still processing messages. #/
+    fn is_alive() -> bool {
+        return self._alive
+    }
+
+    /# Name of the execution pool. @returns The pool (`"actors"` by default). #/
+    fn pool() -> string {
+        return self._pool
+    }
+
+    /#
+    The messages waiting in the actor's mailbox when the snapshot was taken, those of senders
+    waiting for room (`[mailbox] when_full = "wait"`) included.
+    @returns The count.
+    @since 1.0
+    #/
+    fn mailbox_size() -> int32 {
+        return self._mailbox_size
+    }
+
+    /#
+    The messages dropped because the actor's bounded mailbox was full: calls without a reply
+    refused (`"reject"`), the oldest messages replaced (`"drop-oldest"`), timer firings.
+    @returns The count since the actor was spawned.
+    @since 1.0
+    #/
+    fn dropped() -> int64 {
+        return self._dropped
+    }
+
+    /#
+    The bound of the actor's mailbox: its descriptor's `[mailbox] limit`, or the one
+    `set_mailbox_limit` gave its class; 0 when it has none (or the actor is gone).
+    @returns The bound.
+    @since 1.0
+    #/
+    fn mailbox_limit() -> int32 {
+        return self._mailbox_limit
+    }
+
+    /#
+    The messages whose senders wait for room in the actor's full mailbox
+    (`[mailbox] when_full = "wait"`): not yet in the mailbox, but counted by `mailbox_size`.
+    @returns The count when the snapshot was taken.
+    @since 1.0
+    #/
+    fn waiting_for_room() -> int32 {
+        return self._waiting_for_room
+    }
+
+    /#
+    When the actor began its last message, in milliseconds since the Unix epoch on the
+    program's clock (virtual under `kqvm --deterministic`): how long it has been idle, or
+    stuck in one message.
+    @returns The time, or 0 if it has begun none (or is gone).
+    @since 1.0
+    #/
+    fn last_served() -> int64 {
+        return self._last_served
+    }
+
+    /#
+    The bytes of the objects in the actor's heap, allocated and not freed yet (what
+    `lang.gc`'s statistics count), read while it runs: a statistic, not an exact figure.
+    @returns The bytes, or 0 if the actor is gone (its heap given back).
+    @since 1.0
+    #/
+    fn heap_used() -> int64 {
+        return self._heap_used
+    }
+
+    /#
+    The size of the actor's heap: its quota, from `kqvm --heap-size`, `kqc --heap-size` or
+    its descriptor's `heap_size`.
+    @returns The bytes, or 0 if the actor is gone (its heap given back).
+    @since 1.0
+    #/
+    fn heap_size() -> int64 {
+        return self._heap_size
+    }
+
+    /#
+    The actor's armed timers (`scheduleTimer`, `scheduleOnce`, `scheduleAt`), not the
+    deadlines of its awaits.
+    @returns The count, 0 for an actor that is gone.
+    @since 1.0
+    #/
+    fn timer_count() -> int32 {
+        return self._timer_count
+    }
+}
+
+/#
+Introspection snapshot of an actor.
+@param aref   The actor reference.
+@returns      Its runtime information.
+#/
+export fn info_of(aref : root.Actor) -> ActorInfo {
+    var info : ActorInfo = ActorInfo()
+    info._class_name = __class_name(aref)
+    info._registered_name = __registered_name(aref)
+    info._alive = __is_alive(aref)
+    info._pool = __pool_of(aref)
+    info._mailbox_size = __mailbox_size(aref)
+    info._dropped = __dropped(aref)
+    // -1 is the VM's word for an actor it no longer knows: a snapshot says 0
+    info._mailbox_limit = __not_negative32(__mailbox_limit(aref))
+    info._waiting_for_room = __not_negative32(__waiting_for_room(aref))
+    var served : int64 = __last_served(aref)
+    info._last_served = served < 0 ? 0 : served
+    var used : int64 = __heap_used(aref)
+    info._heap_used = used < 0 ? 0 : used
+    var size : int64 = __heap_size(aref)
+    info._heap_size = size < 0 ? 0 : size
+    info._timer_count = __not_negative32(__timer_count(aref))
+    return info
+}
+
+fn __not_negative32(n : int32) -> int32 {
+    return n < 0 ? 0 : n
+}
+
+/#
+Sets the bound of the mailbox of the actor class `class_name` in place of its descriptor's
+`[mailbox] limit`, for the instances spawned afterwards; the descriptor's `when_full` stays.
+A deployment sets it before the class's first instance: every instance of a class has the
+same bound.
+@param class_name  The class, as its descriptor names it (`"workers.Worker"`).
+@param limit       The bound, 1 or more.
+@returns           `true` if set; `false` for a bound below 1, a class that already has an
+                   instance, or a class without a descriptor (its mailbox has no setting the
+                   bound could replace).
+@since 1.0
+#/
+export fn set_mailbox_limit(class_name : string, limit : int32) -> bool {
+    return __set_mailbox_limit(class_name, cast<int64>(limit))
+}
+
+/#
+The messages `aref` sent that still wait in a mailbox, those waiting for room included, not
+run yet: what an actor has left in flight. Counted as it is read -- every mailbox walked,
+each under its lock -- so it is a function of its own, not part of `info_of`'s snapshot.
+@param aref  The actor reference.
+@returns     The count, 0 for an actor that is gone.
+@since 1.0
+#/
+export fn sent_waiting(aref : root.Actor) -> int32 {
+    return __not_negative32(__sent_waiting(aref))
+}
+
+/#
+Quickly tests whether an actor is still alive.
+@param aref   The actor reference.
+@returns      `true` if it is alive.
+#/
+export fn alive(aref : root.Actor) -> bool {
+    return __is_alive(aref)
+}
+
+/#
+The actors alive: spawned and not stopped, `main` aside, in the order of their creation. A
+snapshot: an actor may stop, or another start, as soon as it is returned. Who may list the
+actors is not restricted in this version.
+@returns The actors alive.
+@since 1.0
+#/
+export fn list() -> array<root.Actor> {
+    var out : array<root.Actor> = []
+    var n : int32 = __slot_count()
+    var i : int32 = 0
+    while i < n {
+        if __alive_at(i) {
+            out.push(__actor_at(i))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+#extern(function="stop", key="koloq_actor_stop")
+/#
+Stops an actor from outside, as its own `stop()` would, but at once: the message it is running
+ends at its next call or loop iteration, without any handler running (no `catch`, no `finally`),
+and a message it is waiting in is woken and ended the same way; its timers are cancelled, the
+calls waiting in its mailbox and the caller of the ended message receive
+`ActorStoppedException`, then its `onStop` runs on a clean stack and the actor is stopped. A
+stopped actor is never restarted, whatever its `[restart].policy`. The calling actor stopping
+itself finishes its current message first, as `stop()`. Who may stop an actor is not
+restricted in this version.
+@param aref   The actor to stop.
+@returns      `true` when the stop was asked; `false` for an actor already stopped, or asked to.
+@since 1.0
+#/
+export fn stop(aref : root.Actor) -> bool
+
+// --- Pool introspection, read-only (§6 bis) -------------------------------
+
+/#
+Lists the names of configured worker pools (`"actors"` by default, plus any declared
+in `koloq.toml`).
+@returns  The pool names.
+#/
+export fn pool_names() -> array<string> {
+    var result : array<string> = []
+    var count : int32 = __pool_count()
+    var i : int32 = 0
+    while i < count {
+        result.append(__pool_name_at(i))
+        i += 1
+    }
+    return result
+}
+
+#extern(function="heaps_held", key="koloq_actor_heaps_held")
+/#
+Number of actors, `main` aside, whose heap is still held: every actor not stopped, and a
+stopped one until its last message has ended -- its heap is then given back to the
+system, not kept to the end of the program. A program that starts and stops many actors
+can watch it stay bounded.
+@returns  The number of actor heaps held.
+#/
+export fn heaps_held() -> int32
+
+/#
+Number of workers in a pool.
+@param name  The pool name.
+@returns     The number of workers.
+@throws ActorException  If no pool has this name.
+#/
+export fn pool_size(name : string) -> int32 {
+    var n : int32 = __pool_size(name)
+    if n < 0 {
+        throw root.ActorException()
+    }
+    return n
+}
+
+// --- Watching an actor ------------------------------------------------------
+
+/#
+Why a watched actor is gone (`Gone.reason`). Koloq gives `STOPPED` and `FAILED`; a system that
+manages actors outside this process gives the three others, and says more in
+`Gone.detail`. A `match` on a reason provides for each of them, or has a default branch.
+@since 1.0
+#/
+export enum GoneReason {
+    /# It stopped: `stop()`, `lang.actor.stop`, or a supervised actor not restarted after it stopped. #/
+    STOPPED = 1,
+    /# It failed and was not restarted: unsupervised, or past its restart budget. #/
+    FAILED = 2,
+    /# It was destroyed: it will never exist again, under any reference. Never given by Koloq itself. #/
+    DESTROYED = 3,
+    /# It left the system that made it reachable: a reference to it no longer reaches it, though it may run elsewhere. Never given by Koloq itself. #/
+    DETACHED = 4,
+    /# The place it ran on disappeared, with no takeover: it is gone with it. Never given by Koloq itself. #/
+    LOST = 5
+}
+
+/#
+What a watcher is told when an actor it watches is gone.
+@since 1.0
+#/
+export struct Gone {
+    actor : root.Actor,
+    mark : int64,
+    reason : enum GoneReason,
+    detail : string
+}
+
+/#
+An actor told when the actors it watches are gone (`watch`). `gone` arrives once for each
+watch, after every message the actor gone sent this one, and whatever the bound of this
+actor's mailbox; `sender()` is `nil` in it. A restart of the watched actor by its supervision
+is not a going.
+@since 1.0
+#/
+export actor interface Watcher {
+    /#
+    An actor this one watches is gone.
+    @param event  Which actor, under which mark, and why; `detail` is empty.
+    #/
+    fn gone(event : struct Gone)
+}
+
+#native(function="actor_watch", id=0x0508)
+fn __watch(watcher : Watcher, target : root.Actor) -> int64
+
+#native(function="actor_unwatch", id=0x0509)
+fn __unwatch(mark : int64) -> bool
+
+/#
+Makes `watcher` watch `target`: when `target` is gone -- the cases where a call to it would raise
+`ActorStoppedException`, a failure that its supervision does not restart -- `watcher.gone` is
+called once. An actor already gone, or one that never was an actor of this program, is told at
+once (`STOPPED`). Any actor may make another watch; a watcher already stopped receives the
+mark and is told nothing.
+@param watcher  The actor told.
+@param target   The actor watched.
+@returns        The mark of this watch, never reused: `unwatch` takes it, and `gone` carries it.
+@throws ActorException  If `watcher` or `target` is `nil`.
+@since 1.0
+#/
+export fn watch(watcher : Watcher, target : root.Actor) -> int64 {
+    return __watch(watcher, target)
+}
+
+/#
+Ends a watch: no `gone` of this mark arrives after it, even one already waiting in the
+watcher's mailbox. Any actor holding the mark may end the watch.
+@param mark  A mark `watch` returned.
+@returns     `true` when the watch was ended; `false` for a mark unknown, already told, or
+             already ended.
+@since 1.0
+#/
+export fn unwatch(mark : int64) -> bool {
+    return __unwatch(mark)
+}
+
+// --- Finding an actor by its name, under its contract -----------------------
+
+// Exported despite the `__`: a generic function's body is compiled where it is called, and
+// this native must be visible there.
+#native(function="actor_find", id=0x050A)
+export fn __find<I>(name : string, probe : array<I>) -> I
+
+/#
+The actor named `name` (by `register`, or at its creation), seen as the actor interface `I`:
+its messages are those of `I`, as for any value of an actor interface.
+@typeparam I  The actor interface the actor is expected to implement.
+@param name   The actor's name.
+@returns      The actor, as an `I`.
+@throws ActorException     If no actor has this name, or the actor is stopped.
+@throws TypeCastException  If the actor's class does not implement `I`.
+@since 1.0
+#/
+export fn find<I is actor interface>(name : string) -> I {
+    var probe : array<I> = []
+    return __find<I>(name, probe)
+}
+
+/#
+Whether an actor alive has the name `name`.
+@param name  The name.
+@returns     `true` when an actor not stopped is registered under it.
+@since 1.0
+#/
+export fn has(name : string) -> bool {
+    if not is_registered(name) {
+        return false
+    }
+    return __is_alive(__lookup(name))
+}
+
+// --- Limited actors: the mask ----------------------------------------------
+
+#native(function="actor_mask_new", id=0x0528)
+fn __mask_new(classes : int32, refused : array<int32>, allowed : array<int32>) -> int64
+
+// Exported despite the `__`: `spawn_limited` is generic, and its body is compiled where it
+// is called.
+#native(function="actor_mask_next_spawn", id=0x0529)
+export fn __mask_next_spawn(mask : int64) -> bool
+
+#native(function="actor_mask_classes", id=0x052A)
+fn __mask_classes() -> int32
+
+/#
+A class of natives a mask can refuse (`kqvm.md` 7.1). The natives that touch nothing outside the
+process (text, collections, `math`, `crypto`, `serialize`...) are of none: no mask refuses them.
+@since 1.0
+#/
+export enum NativeClass {
+    /# What a host always grants: the time, randomness, the log. #/
+    SERVICE = 1,
+    /# The system: the console and files, the environment, processes, the network. #/
+    SYSTEM = 2,
+    /# The whole process: exiting, dynamic libraries, the FFI, the collector's control, the administration of the actors, and the writing of a module's global that is not a constant. #/
+    PROCESS = 3
+}
+
+/#
+What a limited actor is refused: classes of natives, and natives by their number (the catalog of
+the natives, `kqvm.md`). An actor created under a mask (`spawn_limited`) keeps it for its life,
+and every actor it creates has at least that mask; what it is refused raises
+`CapabilityException`.
+
+A mask lives as long as the process: make one, and create every actor of the same kind under
+it. A mask made by a limited actor refuses at least what that actor's own mask refuses.
+@example
+```koloq
+import lang.actor
+
+var sandbox : lang.actor.Mask = lang.actor.Mask.refusing([enum lang.actor.NativeClass.SYSTEM, enum lang.actor.NativeClass.PROCESS])
+_ = sandbox.refuses(enum lang.actor.NativeClass.SYSTEM)   // true
+```
+@since 1.0
+#/
+export class Mask {
+    private var _handle : int64
+    private var _classes : int32
+
+    /# A mask that names nothing: `spawn_limited` refuses it. Use `refusing`. #/
+    fn init() {
+        self._handle = 0
+        self._classes = 0
+    }
+
+    /#
+    A mask refusing the classes `classes`, then the natives numbered in `refused`, and not the
+    natives numbered in `allowed` (an exception to a class it refuses).
+    @param classes  The classes refused.
+    @param refused  The numbers of natives refused besides.
+    @param allowed  The numbers of natives allowed although their class is refused.
+    @returns        The mask.
+    @throws ActorException  When the VM cannot make it.
+    #/
+    static fn refusing(classes : array<enum NativeClass>, refused : array<int32> = [], allowed : array<int32> = []) -> Mask {
+        var bits : int32 = 0
+        for var c in classes {
+            bits |= 1 << cast<int32>(c)
+        }
+        var handle : int64 = __mask_new(bits, refused, allowed)
+        if handle == 0 {
+            var e : root.ActorException = root.ActorException()
+            e.message = "the VM could not make the mask"
+            throw e
+        }
+        var m : Mask = Mask()
+        m._handle = handle
+        m._classes = bits | __mask_classes()
+        return m
+    }
+
+    /#
+    Whether this mask refuses the class `c`: given to `refusing`, or refused to the actor that
+    made the mask.
+    @param c  The class.
+    @returns  `true` when the natives of `c` are refused.
+    #/
+    fn refuses(c : enum NativeClass) -> bool {
+        return (self._classes & (1 << cast<int32>(c))) != 0
+    }
+
+    /# The VM's handle of the mask; 0 for a mask that names nothing. #/
+    fn __handle() -> int64 {
+        return self._handle
+    }
+}
+
+/#
+Runs `spawner`, whose first `spawn` creates its actor under `mask` -- and under the calling
+actor's own mask, which an actor never loses. The mask is withdrawn when `spawner` returns or
+raises: a `spawn` that `spawner` did not make is not limited by it.
+@typeparam T  What `spawner` returns: the actor, or what holds it.
+@param mask     The mask.
+@param spawner  A function that creates the actor: `|| -> Worker { spawn<Worker>() }`.
+@returns        What `spawner` returned.
+@throws ActorException  When `mask` names no mask (`Mask()` made by hand).
+@since 1.0
+#/
+export fn spawn_limited<T>(mask : Mask, spawner : fn() -> T) -> T {
+    if not __mask_next_spawn(mask.__handle()) {
+        var e : root.ActorException = root.ActorException()
+        e.message = "this Mask names no mask of the VM: make it with Mask.refusing"
+        throw e
+    }
+    try {
+        return spawner()
+    } finally {
+        _ = __mask_next_spawn(0)
+    }
+}
+
+/#
+The classes the calling actor's mask refuses.
+@returns  The classes, in their order; empty for an actor that has no mask, or whose mask
+          refuses natives by number only.
+@since 1.0
+#/
+export fn limits() -> array<enum NativeClass> {
+    var bits : int32 = __mask_classes()
+    var out : array<enum NativeClass> = []
+    for var c in [enum NativeClass.SERVICE, enum NativeClass.SYSTEM, enum NativeClass.PROCESS] {
+        if (bits & (1 << cast<int32>(c))) != 0 {
+            out.append(c)
+        }
+    }
+    return out
+}
+
+/#
+Whether the calling actor's mask refuses a class of natives (`limits` is not empty). A mask that
+refuses natives by number only is not seen.
+@returns  `true` when the calling actor is limited by a class.
+@since 1.0
+#/
+export fn is_limited() -> bool {
+    return __mask_classes() != 0
+}
+
+// --- The call context and the cancellation of a call -----------------------
+
+#native(function="actor_context_get", id=0x050D)
+fn __context_get(key : string) -> string
+
+#native(function="actor_context_set", id=0x050E)
+fn __context_set(key : string, value : string) -> bool
+
+#native(function="actor_context_cancelled", id=0x050F)
+fn __context_cancelled() -> bool
+
+// Exported despite its name: `cancel<T>` is generic, and its body is parsed again where it is
+// called, where a private binding of this module is not visible.
+#native(function="actor_future_cancel", id=0x052D)
+export fn __future_cancel<T>(f : future<T>) -> bool
+
+/#
+The error of a value the call context refuses (`context_set`).
+@since 1.0
+#/
+export class ContextException extends root.Exception {
+    /# Builds the exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+fn __context_error(message : string) -> ContextException {
+    var e : ContextException = ContextException()
+    e.message = message
+    return e
+}
+
+/#
+Cancels the call `f` waits for, before its reply came: its `await` raises
+`CancelledException`. The call does not run if it still waits in its callee's mailbox; if it
+runs, it is not interrupted, and sees the cancellation at its next `await` and through
+`cancelled()`, as do the calls it made.
+@typeparam T  The type of the reply.
+@param f      The future of an `async` call.
+@returns      `true` if cancelled; `false` if the reply had already come.
+@example
+    var f : future<string> = async search.run(query)
+    if too_late { _ = lang.actor.cancel(f) }
+@since 1.0
+#/
+export fn cancel<T>(f : future<T>) -> bool {
+    return __future_cancel(f)
+}
+
+/#
+Whether the call the current message belongs to was cancelled -- by the `await`er's
+`cancel`, or that of a call above it. A long message reads it to stop early.
+@returns `true` if cancelled.
+@since 1.0
+#/
+export fn cancelled() -> bool {
+    return __context_cancelled()
+}
+
+/#
+Sets a value of the call context, for the messages the current one sends from now on: they
+carry it to the actors they reach, and those to the messages they send in turn. The current
+message's own context is not changed.
+@param key    The key, not empty.
+@param value  The value, not empty: an empty text means "absent" to `context_get`.
+@throws ContextException  For an empty key or value, a key or a value longer than 256 bytes,
+                          or a ninth value.
+@example
+    lang.actor.context_set("request-id", "r-42")
+    worker.handle(job)   // the worker reads lang.actor.context_get("request-id", "")
+@since 1.0
+#/
+export fn context_set(key : string, value : string) {
+    if key.len() == 0 {
+        throw __context_error("the call context takes no empty key")
+    }
+    if value.len() == 0 {
+        throw __context_error("the call context takes no empty value (for '{key}')")
+    }
+    if key.bytes().len() > 256 or value.bytes().len() > 256 {
+        throw __context_error("a key or a value of the call context is 256 bytes at most (for '{key}')")
+    }
+    if not __context_set(key, value) {
+        throw __context_error("the call context holds 8 values at most (refused '{key}')")
+    }
+}
+
+/#
+A value of the current message's call context.
+@param key      The key.
+@param default  What to return when the context has no `key`.
+@returns        The value, or `default`.
+@since 1.0
+#/
+export fn context_get(key : string, default : string) -> string {
+    var value : string = __context_get(key)
+    return value.len() == 0 ? default : value
+}
+
+/#
+Whether the current message's call context has `key`.
+@param key  The key.
+@returns    `true` if it has it.
+@since 1.0
+#/
+export fn context_has(key : string) -> bool {
+    return __context_get(key).len() > 0
+}
+
+// --- The node's arrival policy ------------------------------------------------
+
+#native(function="arrival_hold", id=0x052E)
+fn __arrival_hold(aref : root.Actor) -> bool
+
+#native(function="arrival_release", id=0x052F)
+fn __arrival_release(aref : root.Actor) -> int32
+
+#native(function="arrival_refuse", id=0x0530)
+fn __arrival_refuse(sender : root.Actor, target : root.Actor, until_ms : int64) -> bool
+
+#native(function="arrival_allow", id=0x0531)
+fn __arrival_allow(sender : root.Actor, target : root.Actor) -> bool
+
+// The profiler's window (kqvm-prof under KQVM_PROFILE_START=paused): counting resumes, then
+// pauses. Internal: the host's runtime calls them when an actor arrives on a diagnostic node
+// and when it leaves it. Nothing outside nvmprof.
+#native(function="profile_resume", id=0x0532)
+export fn __profile_resume()
+
+#native(function="profile_pause", id=0x0533)
+export fn __profile_pause()
+
+#native(function="sys_time", id=0x0402)
+fn __clock_ns() -> int64
+
+/#
+Holds the messages sent to `aref` out of its mailbox, in order, until `release_arrivals`:
+they do not count in its bound and wait without a time limit; their callers wait for their
+replies as usual. For an actor the node puts to sleep and wakes again. An actor that does
+not exist: nothing.
+@param aref  The actor.
+@throws CapabilityException  Under a mask without the class `process`.
+@since 1.0
+#/
+export fn hold_arrivals(aref : root.Actor) {
+    _ = __arrival_hold(aref)
+}
+
+/#
+Lets the messages held for `aref` enter its mailbox, in order, and schedules it. They count
+in its bound from then on but are never refused for it: they were admitted when held.
+@param aref  The actor.
+@returns     How many messages entered (0 for an actor not held).
+@throws CapabilityException  Under a mask without the class `process`.
+@since 1.0
+#/
+export fn release_arrivals(aref : root.Actor) -> int32 {
+    var n : int32 = __arrival_release(aref)
+    return n < 0 ? 0 : n
+}
+
+/#
+Refuses, for good, the messages `sender` sends to `target`; `nil` on either side means every actor.
+A call waited for raises `ArrivalRefusedException`; a call without a reply is dropped and
+counted in `target`'s `dropped()`. A later refusal of the same pair replaces this one.
+@param sender  The sender, or `nil` for every sender.
+@param target  The receiver, or `nil` for every receiver.
+@throws CapabilityException  Under a mask without the class `process`.
+@example
+    lang.actor.refuse_arrivals(nil, legacy)   // nothing reaches legacy any more
+@since 1.0
+#/
+export fn refuse_arrivals(sender : root.Actor, target : root.Actor) {
+    _ = __arrival_refuse(sender, target, 0)
+}
+
+/#
+Refuses the messages `sender` sends to `target` for `for_ms` milliseconds, on the program's clock
+(virtual under `kqvm --deterministic`); then they are admitted again.
+@param sender  The sender, or `nil` for every sender.
+@param target  The receiver, or `nil` for every receiver.
+@param for_ms  How long, more than 0.
+@throws ActorException  If `for_ms` is 0 or less.
+@throws CapabilityException  Under a mask without the class `process`.
+@since 1.0
+#/
+export fn refuse_arrivals(sender : root.Actor, target : root.Actor, for_ms : int64) {
+    if for_ms <= 0 {
+        var e : root.ActorException = root.ActorException()
+        e.message = "a refusal lasts more than 0 ms, not {for_ms}"
+        throw e
+    }
+    _ = __arrival_refuse(sender, target, __clock_ns() / 1_000_000 + for_ms)
+}
+
+/#
+Lifts the refusal of the messages `sender` sends to `target` (the same pair `refuse_arrivals` was
+given). A pair not refused: nothing.
+@param sender  The sender, or `nil`.
+@param target  The receiver, or `nil`.
+@throws CapabilityException  Under a mask without the class `process`.
+@since 1.0
+#/
+export fn allow_arrivals(sender : root.Actor, target : root.Actor) {
+    _ = __arrival_allow(sender, target)
+}

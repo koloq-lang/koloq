@@ -1,0 +1,1601 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module kqtc.frontend.parser
+
+import kqtc.frontend.token
+import kqtc.frontend.ast
+import kqtc.frontend.errors
+import kqtc.names
+
+// Declarations: the top-level dispatcher and every declaration form, plus the
+// directives (`#native(...)`, `#extern(...)`) the next declarations bind to.
+
+/# Parse the whole file into a `root` node; returns it. #/
+export fn parse_file(var p : Parser) -> int32 {
+    p.root = p.node(kqtc.frontend.ast.NodeKind.ROOT, 0, 0)
+    p.attach(p.root, kqtc.frontend.ast.Role.BLOCK, p.node(kqtc.frontend.ast.NodeKind.BLOCK, 0, 0))
+    // After `module`, the module's block receives the next declarations.
+    var owner : int32 = p.tree.child(p.root, kqtc.frontend.ast.Role.BLOCK)
+    while not p.at(kqtc.frontend.token.TokenKind.EOF) {
+        owner = kqtc.frontend.parser.top_declaration(p, owner)
+    }
+    // An annotation is written just before a declaration (spec 12.4): none ends the unit.
+    var kids : array<int32> = p.tree.children(owner, kqtc.frontend.ast.Role.DECLARATIONS)
+    var k : int32 = kids.len() - 1
+    while k >= 0 and p.tree.kinds[kids[k]] == kqtc.frontend.ast.NodeKind.DIRECTIVE_DECL {
+        var key : string = p.tree.extra_text(kids[k], kqtc.frontend.ast.Attr.KEY)
+        if key == "native" or key == "extern" {
+            p.report_at(p.tree.lines[kids[k]], p.tree.columns[kids[k]], kqtc.frontend.errors.UNEXPECTED_TOKEN, "the annotation '#" + key + "' binds no function")
+        }
+        k = k - 1
+    }
+    return p.root
+}
+
+/#
+The header of a file only: its `module` and its `import`s, as `parse_file` reads
+them (`p.module_full_name`, the `IMPORTS` of the root), the other tokens passed
+over. Both are keywords that only a top-level declaration starts, so no
+declaration needs to be parsed to find them: what orders the modules of a tree
+(`kqtc.driver.module_order`) reads each file this way, the unit then parses it.
+#/
+export fn parse_header(var p : Parser) -> int32 {
+    p.root = p.node(kqtc.frontend.ast.NodeKind.ROOT, 0, 0)
+    p.attach(p.root, kqtc.frontend.ast.Role.BLOCK, p.node(kqtc.frontend.ast.NodeKind.BLOCK, 0, 0))
+    while not p.at(kqtc.frontend.token.TokenKind.EOF) {
+        var start : int32 = p.t.cur_pos
+        try {
+            if p.at(kqtc.frontend.token.TokenKind.IMPORT) {
+                kqtc.frontend.parser.imports(p)
+            } else if p.at(kqtc.frontend.token.TokenKind.MODULE) {
+                _ = kqtc.frontend.parser.module_decl(p)
+            } else {
+                p.next()
+            }
+        } catch (e : ParseError) {
+            if p.t.cur_pos == start {
+                p.next()
+            }
+        }
+    }
+    return p.root
+}
+
+/#
+The declarations of a source fragment, parsed into the tree `tree` under the
+block `owner`: the generic declarations a library carries as source, which the
+unit that imports it analyses as its own.
+#/
+export fn parse_declarations(var p : Parser, tree : kqtc.frontend.ast.Ast, owner : int32) {
+    p.tree = tree
+    var into : int32 = owner
+    while not p.at(kqtc.frontend.token.TokenKind.EOF) {
+        into = kqtc.frontend.parser.top_declaration(p, into)
+    }
+}
+
+/# One top-level declaration into the block `owner`; returns the block of the next ones. #/
+fn top_declaration(var p : Parser, owner : int32) -> int32 {
+    var start : int32 = p.t.cur_pos
+    try {
+        var exported : bool = false
+        var req : bool = false
+        if p.at(kqtc.frontend.token.TokenKind.EXPORT) {
+            p.next()
+            exported = true
+            if p.at(kqtc.frontend.token.TokenKind.REQUIRED) {
+                p.next()
+                req = true
+            }
+        }
+        // `partial class`: a class written in pieces, in the files of one module; `partial` is a keyword
+        // there only, a name everywhere else.
+        // `exclusive class`: a class whose objects are never copied, given by `mov`; `exclusive` is a
+        // keyword before `class` (or `partial class`) only, a name everywhere else.
+        // `abstract class`: a class never created, whose abstract methods its subclasses
+        // redefine; `abstract` is a keyword before the class's other words only.
+        var is_abstract : bool = false
+        if p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "abstract" and (p.peek_is(kqtc.frontend.token.TokenKind.CLASS) or p.peek_is(kqtc.frontend.token.TokenKind.ACTOR) or (p.peek_is(kqtc.frontend.token.TokenKind.IDENT) and (p.t.peek_text == "partial" or p.t.peek_text == "exclusive"))) {
+            p.next()
+            is_abstract = true
+        }
+        var is_exclusive : bool = false
+        if p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "exclusive" and (p.peek_is(kqtc.frontend.token.TokenKind.CLASS) or p.peek_is(kqtc.frontend.token.TokenKind.ACTOR) or p.peek_is(kqtc.frontend.token.TokenKind.STRUCT) or (p.peek_is(kqtc.frontend.token.TokenKind.IDENT) and (p.t.peek_text == "partial" or p.t.peek_text == "interface"))) {
+            p.next()
+            is_exclusive = true
+            if p.at(kqtc.frontend.token.TokenKind.ACTOR) {
+                p.report(kqtc.frontend.errors.MISPLACED_MODIFIER, "an actor class is not `exclusive`: an actor is named by its reference, never copied")
+            } else if p.at(kqtc.frontend.token.TokenKind.STRUCT) {
+                p.report(kqtc.frontend.errors.MISPLACED_MODIFIER, "a struct is not `exclusive`: it is a value, copied by assignment")
+            } else if p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "interface" {
+                p.report(kqtc.frontend.errors.MISPLACED_MODIFIER, "an interface is not `exclusive`: a class that implements it is")
+            }
+        }
+        var is_partial : bool = false
+        if p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "partial" and (p.peek_is(kqtc.frontend.token.TokenKind.CLASS) or p.peek_is(kqtc.frontend.token.TokenKind.ACTOR)) {
+            p.next()
+            is_partial = true
+        }
+        // `interface`: a contract; `interface` is a keyword there only, a name everywhere else.
+        if not is_partial and p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "interface" and p.peek_is(kqtc.frontend.token.TokenKind.IDENT) {
+            kqtc.frontend.parser.interface_decl(p, owner, exported, req, false)
+            return owner
+        }
+        // `actor` is a modifier of a class only.
+        var is_actor : bool = false
+        if p.at(kqtc.frontend.token.TokenKind.ACTOR) {
+            p.next()
+            is_actor = true
+            // `actor interface`: the contract of an actor class.
+            if p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "interface" and p.peek_is(kqtc.frontend.token.TokenKind.IDENT) {
+                kqtc.frontend.parser.interface_decl(p, owner, exported, req, true)
+                return owner
+            }
+            if not p.at(kqtc.frontend.token.TokenKind.CLASS) {
+                p.report(kqtc.frontend.errors.MISPLACED_MODIFIER, "`actor` can only modify a class declaration")
+                _ = p.skip_construct(start)
+                return owner
+            }
+        }
+        var k : enum kqtc.frontend.token.TokenKind = p.t.cur_kind
+        match (k) {
+            kqtc.frontend.token.TokenKind.MODULE: return kqtc.frontend.parser.module_decl(p)
+            kqtc.frontend.token.TokenKind.PROGRAM: kqtc.frontend.parser.program_decl(p)
+            kqtc.frontend.token.TokenKind.IMPORT: kqtc.frontend.parser.imports(p)
+            kqtc.frontend.token.TokenKind.VAL, kqtc.frontend.token.TokenKind.VAR: kqtc.frontend.parser.var_decl(p, owner, exported, false, kqtc.frontend.ast.Role.DECLARATIONS)
+            kqtc.frontend.token.TokenKind.CONST: kqtc.frontend.parser.const_decl(p, owner, exported, kqtc.frontend.ast.Role.DECLARATIONS)
+            kqtc.frontend.token.TokenKind.TYPEDEF: kqtc.frontend.parser.typedef_decl(p, owner, exported, kqtc.frontend.ast.Role.DECLARATIONS)
+            kqtc.frontend.token.TokenKind.TYPEALIAS: kqtc.frontend.parser.typealias_decl(p, owner, exported, kqtc.frontend.ast.Role.DECLARATIONS)
+            kqtc.frontend.token.TokenKind.FN: kqtc.frontend.parser.function_decl(p, owner, exported, false, req, kqtc.frontend.ast.Role.DECLARATIONS)
+            kqtc.frontend.token.TokenKind.CLASS: {
+                p.next_abstract = is_abstract
+                kqtc.frontend.parser.class_decl(p, owner, exported, req, is_actor, is_partial, is_exclusive and not is_actor)
+            }
+            kqtc.frontend.token.TokenKind.EXTENSION: kqtc.frontend.parser.extension_decl(p, owner, exported)
+            kqtc.frontend.token.TokenKind.STRUCT: _ = kqtc.frontend.parser.struct_decl(p, owner, false, exported, kqtc.frontend.ast.Role.DECLARATIONS)
+            kqtc.frontend.token.TokenKind.ENUM: _ = kqtc.frontend.parser.enum_decl(p, owner, false, exported, kqtc.frontend.ast.Role.DECLARATIONS)
+            kqtc.frontend.token.TokenKind.HASH: kqtc.frontend.parser.directive_decl(p, owner, kqtc.frontend.ast.Role.DECLARATIONS)
+            kqtc.frontend.token.TokenKind.SEMICOLON: kqtc.frontend.parser.check_semicolon(p)
+            _: p.fail(kqtc.frontend.errors.UNEXPECTED_TOKEN, "unexpected " + p.describe_current() + " at the top level of the file")
+        }
+    } catch (e : ParseError) {
+        _ = p.skip_construct(start)
+    }
+    return owner
+}
+
+/# `module <path>`: the module, and its parent modules for a dotted name; returns its block. #/
+fn module_decl(var p : Parser) -> int32 {
+    var m : int32 = p.here(kqtc.frontend.ast.NodeKind.MODULE_DECL)
+    p.take_doc(m)
+    p.consume(kqtc.frontend.token.TokenKind.MODULE)
+    var name : int32 = kqtc.frontend.parser.path(p, true)
+    var block : int32 = p.here(kqtc.frontend.ast.NodeKind.BLOCK)
+    var full : string = kqtc.frontend.parser.dotted(p, name)
+    if p.module_node >= 0 {
+        // Another file part of the same module (all files of a directory are one unit).
+        if p.module_full_name != full {
+            p.fail_at(p.tree.lines[m], p.tree.columns[m], kqtc.frontend.errors.NAME_MISMATCH, "this file declares module `" + full + "`, another part declares `" + p.module_full_name + "`")
+        }
+        return p.tree.child(p.module_node, kqtc.frontend.ast.Role.BLOCK)
+    }
+    p.module_full_name = full
+    var owner : int32 = p.tree.child(p.root, kqtc.frontend.ast.Role.BLOCK)
+    var parts : array<int32> = p.tree.children(name, kqtc.frontend.ast.Role.PARTS)
+    var line : int32 = p.tree.lines[m]
+    var column : int32 = p.tree.columns[m]
+    if parts.len() > 1 {
+        // `module a.b`: a module `a` holding `b`; each is named by its own part.
+        var i : int32 = 0
+        while i < parts.len() - 1 {
+            var parent : int32 = p.node(kqtc.frontend.ast.NodeKind.MODULE_DECL, line, column)
+            p.flag(parent, kqtc.frontend.ast.Attr.VISIBLE)
+            p.flag(parent, kqtc.frontend.ast.Attr.EXPORT)
+            p.tree.remove(parts[i])
+            p.attach(parent, kqtc.frontend.ast.Role.NAME, parts[i])
+            var parent_block : int32 = p.node(kqtc.frontend.ast.NodeKind.BLOCK, line, column)
+            p.attach(parent, kqtc.frontend.ast.Role.BLOCK, parent_block)
+            p.attach(owner, kqtc.frontend.ast.Role.DECLARATIONS, parent)
+            owner = parent_block
+            i = i + 1
+        }
+        p.tree.remove(parts[parts.len() - 1])
+        name = parts[parts.len() - 1]
+    }
+    p.flag(m, kqtc.frontend.ast.Attr.VISIBLE)
+    p.flag(m, kqtc.frontend.ast.Attr.EXPORT)
+    p.attach(m, kqtc.frontend.ast.Role.NAME, name)
+    p.attach(m, kqtc.frontend.ast.Role.BLOCK, block)
+    p.attach(owner, kqtc.frontend.ast.Role.DECLARATIONS, m)
+    p.module_node = m
+    return block
+}
+
+/# The dotted spelling of a name (`a.b.c`), as module and directive names are compared. #/
+fn dotted(var p : Parser, name : int32) -> string {
+    if p.tree.kinds[name] == kqtc.frontend.ast.NodeKind.NAME {
+        return p.tree.texts[name]
+    }
+    var out : string = ""
+    var c : int32 = p.tree.firsts[name]
+    while c >= 0 {
+        if out != "" {
+            out = out + "."
+        }
+        out = out + kqtc.frontend.parser.dotted(p, c)
+        c = p.tree.nexts[c]
+    }
+    return out
+}
+
+/# `program <identifier>` #/
+fn program_decl(var p : Parser) {
+    var prog : int32 = p.here(kqtc.frontend.ast.NodeKind.PROGRAM_DECL)
+    p.take_doc(prog)
+    p.consume(kqtc.frontend.token.TokenKind.PROGRAM)
+    var name : int32 = kqtc.frontend.parser.ident(p)
+    p.attach(prog, kqtc.frontend.ast.Role.NAME, name)
+    if p.program_node >= 0 {
+        var previous : string = kqtc.frontend.parser.dotted(p, p.tree.child(p.program_node, kqtc.frontend.ast.Role.NAME))
+        var current : string = kqtc.frontend.parser.dotted(p, name)
+        if previous != current {
+            p.fail_at(p.tree.lines[prog], p.tree.columns[prog], kqtc.frontend.errors.NAME_MISMATCH, "this file declares program `" + current + "`, another part declares `" + previous + "`")
+        }
+        p.tree.remove(p.program_node)
+    }
+    p.program_node = prog
+    p.attach(p.root, kqtc.frontend.ast.Role.PROGRAM, prog)
+}
+
+/#
+`import <path> [as <name>]` ... (consecutive imports); a doc-comment before them is dropped.
+`as` is no reserved word: it has this meaning after the path of an import only (spec 12.2 rule 5).
+#/
+fn imports(var p : Parser) {
+    p.take_doc(-1)
+    while p.at(kqtc.frontend.token.TokenKind.IMPORT) {
+        var imp : int32 = p.here(kqtc.frontend.ast.NodeKind.IMPORT_DECL)
+        p.consume(kqtc.frontend.token.TokenKind.IMPORT)
+        var name : int32 = kqtc.frontend.parser._import_segment(p)
+        while p.consumed(kqtc.frontend.token.TokenKind.DOT) {
+            var seg : int32 = kqtc.frontend.parser._import_segment(p)
+            p.tree.move_children(seg, kqtc.frontend.ast.Role.PARTS, name)
+        }
+        p.attach(imp, kqtc.frontend.ast.Role.NAME, name)
+        if p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "as" and p.t.cur_line == p.tree.lines[imp] {
+            p.next()
+            p.attach(imp, kqtc.frontend.ast.Role.ALIAS, kqtc.frontend.parser.ident(p))
+        }
+        p.attach(p.root, kqtc.frontend.ast.Role.IMPORTS, imp)
+    }
+}
+
+/# One segment of an import path (`actor` included, as in `import lang.actor`). #/
+fn _import_segment(var p : Parser) -> int32 {
+    if p.at(kqtc.frontend.token.TokenKind.ACTOR) {
+        var id : int32 = p.here(kqtc.frontend.ast.NodeKind.IDENT)
+        p.attach(id, kqtc.frontend.ast.Role.PARTS, p.tree.add_text(kqtc.frontend.ast.NodeKind.NAME, p.t.cur_line, p.t.cur_column, "actor"))
+        p.consume(kqtc.frontend.token.TokenKind.ACTOR)
+        return id
+    }
+    return kqtc.frontend.parser.ident(p)
+}
+
+/# `val|var <name> [: <type>] [= <expr> | = await <expr> | = async <expr>] (, ...)*` into `owner`. #/
+fn var_decl(var p : Parser, owner : int32, exported : bool, extern : bool, role : enum kqtc.frontend.ast.Role) {
+    var mutable : bool = true
+    if p.at(kqtc.frontend.token.TokenKind.VAL) {
+        p.consume(kqtc.frontend.token.TokenKind.VAL)
+        mutable = false
+    } else {
+        p.consume(kqtc.frontend.token.TokenKind.VAR)
+    }
+    if kqtc.frontend.parser.destructuring_ahead(p) {
+        // `val (a, b) = e`, `var { x, y } = p`
+        kqtc.frontend.parser.destructuring_decl(p, owner, mutable, role)
+        return
+    }
+    while true {
+        var v : int32 = p.here(kqtc.frontend.ast.NodeKind.VAR_DECL)
+        p.tree.set_flag(v, kqtc.frontend.ast.Attr.MUTABLE, mutable)
+        p.flag(v, kqtc.frontend.ast.Attr.USER_DECLARED)
+        p.take_doc(v)
+        var name : int32 = kqtc.frontend.parser.ident(p)
+        p.attach(v, kqtc.frontend.ast.Role.NAME, name)
+        kqtc.frontend.parser._extern_key(p, v, "type", kqtc.frontend.parser.dotted(p, name))
+        if extern {
+            p.flag(v, kqtc.frontend.ast.Attr.EXTERNAL)
+        }
+        if p.consumed(kqtc.frontend.token.TokenKind.COLON) {
+            p.attach(v, kqtc.frontend.ast.Role.TYPE, kqtc.frontend.parser.parse_type(p))
+        }
+        if p.at(kqtc.frontend.token.TokenKind.FAT_ARROW) or p.at(kqtc.frontend.token.TokenKind.WAVY_ARROW) {
+            p.fail(kqtc.frontend.errors.UNEXPECTED_TOKEN, "`=>` and `~>` are not Koloq syntax: write `var x = await a.m()`, `await a.m()`, `var f = async a.m()`")
+        } else if p.consumed(kqtc.frontend.token.TokenKind.ASSIGN) {
+            p.attach(v, kqtc.frontend.ast.Role.VALUE, kqtc.frontend.parser.value_or_wait(p))
+        }
+        p.tree.set_flag(v, kqtc.frontend.ast.Attr.EXPORT, exported)
+        p.attach(owner, role, v)
+        if p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+            continue
+        }
+        break
+    }
+}
+
+/#
+With the current token `await` or `async`: `expr( actor_seq(source) )` positioned at
+`line:column` (`await` waits, `async` keeps a future), its `within <ms>` as its value and the
+method after `replyto` as its target.
+#/
+fn actor_seq_value(var p : Parser, line : int32, column : int32) -> int32 {
+    var is_async : bool = p.at(kqtc.frontend.token.TokenKind.ASYNC)
+    p.next()
+    var seq : int32 = p.node(kqtc.frontend.ast.NodeKind.ACTOR_SEQ, line, column)
+    p.tree.set_flag(seq, kqtc.frontend.ast.Attr.ASYNC, is_async)
+    p.attach(seq, kqtc.frontend.ast.Role.SOURCE, kqtc.frontend.parser.parse_expression(p))
+    if p.at(kqtc.frontend.token.TokenKind.WITHIN) {
+        // `await e within <ms>`: the wait's time limit, in milliseconds (the analysis checks it)
+        p.next()
+        p.attach(seq, kqtc.frontend.ast.Role.VALUE, kqtc.frontend.parser.parse_expression(p))
+    }
+    if p.at(kqtc.frontend.token.TokenKind.REPLYTO) {
+        // `async a.m(x) replyto self.k`: the method the reply goes to (the analysis checks the form)
+        p.next()
+        p.attach(seq, kqtc.frontend.ast.Role.TARGET, kqtc.frontend.parser.parse_expression(p))
+    }
+    var wrapper : int32 = p.node(kqtc.frontend.ast.NodeKind.EXPR, line, column)
+    p.attach(wrapper, kqtc.frontend.ast.Role.PARTS, seq)
+    return wrapper
+}
+
+/# The value after `=`: `await e [within <ms>]` or `async e` (a message or a future), or an expression. #/
+fn value_or_wait(var p : Parser) -> int32 {
+    if p.at(kqtc.frontend.token.TokenKind.MATCH) {
+        return kqtc.frontend.parser.match_value(p)
+    }
+    if p.at(kqtc.frontend.token.TokenKind.TRY) {
+        return kqtc.frontend.parser.try_value(p)
+    }
+    if p.at(kqtc.frontend.token.TokenKind.AWAIT) or p.at(kqtc.frontend.token.TokenKind.ASYNC) {
+        return kqtc.frontend.parser.actor_seq_value(p, p.t.cur_line, p.t.cur_column)
+    }
+    return kqtc.frontend.parser.parse_expression(p)
+}
+
+/#
+`try <expr> catch [(x : C)] <expr> ...` as a value: a `TRY_EXPR` holding the statement
+it is, each of its blocks one `GIVE_STMT` of the expression written there -- or the
+`throw` written there. Its clauses are `catch` ones only.
+#/
+fn try_value(var p : Parser) -> int32 {
+    var e : int32 = p.here(kqtc.frontend.ast.NodeKind.EXPR)
+    var value : int32 = p.here(kqtc.frontend.ast.NodeKind.TRY_EXPR)
+    var s : int32 = p.here(kqtc.frontend.ast.NodeKind.TRY_STMT)
+    p.consume(kqtc.frontend.token.TokenKind.TRY)
+    var main : int32 = p.here(kqtc.frontend.ast.NodeKind.BLOCK)
+    kqtc.frontend.parser._given(p, main)
+    p.attach(s, kqtc.frontend.ast.Role.BLOCK, main)
+    var clauses : int32 = 0
+    while p.at(kqtc.frontend.token.TokenKind.CATCH) {
+        var c : int32 = p.here(kqtc.frontend.ast.NodeKind.CATCH_CLAUSE)
+        p.consume(kqtc.frontend.token.TokenKind.CATCH)
+        if p.consumed(kqtc.frontend.token.TokenKind.LPAREN) {
+            p.attach(c, kqtc.frontend.ast.Role.VARIABLE, kqtc.frontend.parser.path(p, true))
+            p.consume(kqtc.frontend.token.TokenKind.COLON)
+            p.attach(c, kqtc.frontend.ast.Role.TYPE, kqtc.frontend.parser.parse_type(p))
+            while p.consumed(kqtc.frontend.token.TokenKind.BIT_OR) {
+                p.attach(c, kqtc.frontend.ast.Role.TYPE, kqtc.frontend.parser.parse_type(p))
+            }
+            p.consume(kqtc.frontend.token.TokenKind.RPAREN)
+        }
+        var cb : int32 = p.here(kqtc.frontend.ast.NodeKind.BLOCK)
+        if p.at(kqtc.frontend.token.TokenKind.THROW) {
+            var t : int32 = p.here(kqtc.frontend.ast.NodeKind.THROW_STMT)
+            p.consume(kqtc.frontend.token.TokenKind.THROW)
+            p.attach(t, kqtc.frontend.ast.Role.VALUE, kqtc.frontend.parser.parse_expression(p))
+            if p.consumed(kqtc.frontend.token.TokenKind.FROM) {
+                p.attach(t, kqtc.frontend.ast.Role.CAUSE, kqtc.frontend.parser.parse_expression(p))
+            }
+            p.attach(cb, kqtc.frontend.ast.Role.STATEMENTS, t)
+        } else {
+            kqtc.frontend.parser._given(p, cb)
+        }
+        p.attach(c, kqtc.frontend.ast.Role.BLOCK, cb)
+        p.attach(s, kqtc.frontend.ast.Role.CATCHES, c)
+        clauses = clauses + 1
+    }
+    if p.at(kqtc.frontend.token.TokenKind.ELSE) or p.at(kqtc.frontend.token.TokenKind.FINALLY) {
+        p.fail(kqtc.frontend.errors.TRY_WITHOUT_CLAUSE, "a `try` used as a value takes `catch` clauses only: write the statement form for `else` or `finally`")
+    }
+    if clauses == 0 {
+        // Reported, not thrown, as for the statement: the recovery would skip a line more.
+        p.report_at(p.tree.lines[s], p.tree.columns[s], kqtc.frontend.errors.TRY_WITHOUT_CLAUSE, "a `try` used as a value takes one `catch` clause at least")
+    }
+    p.attach(value, kqtc.frontend.ast.Role.BLOCK, s)
+    p.attach(e, kqtc.frontend.ast.Role.PARTS, value)
+    return e
+}
+
+/# The expression a block `b` of a `try` used as a value gives: a `GIVE_STMT` of it, its chain-head variables declared in `b`. #/
+fn _given(var p : Parser, b : int32) {
+    var g : int32 = p.here(kqtc.frontend.ast.NodeKind.GIVE_STMT)
+    p.block_stack.append(b)
+    try {
+        p.attach(g, kqtc.frontend.ast.Role.VALUE, kqtc.frontend.parser.parse_expression(p))
+    } finally {
+        p.block_stack.remove(p.block_stack.len() - 1)
+    }
+    p.attach(b, kqtc.frontend.ast.Role.STATEMENTS, g)
+}
+
+/# `const <name> [: <type>] [= <expr>] (, ...)*`; an error skips the rest of the line. #/
+fn const_decl(var p : Parser, owner : int32, exported : bool, role : enum kqtc.frontend.ast.Role) {
+    p.consume(kqtc.frontend.token.TokenKind.CONST)
+    try {
+        while true {
+            var c : int32 = p.here(kqtc.frontend.ast.NodeKind.CONST_DECL)
+            p.take_doc(c)
+            p.attach(c, kqtc.frontend.ast.Role.NAME, kqtc.frontend.parser.ident(p))
+            if p.consumed(kqtc.frontend.token.TokenKind.COLON) {
+                p.attach(c, kqtc.frontend.ast.Role.TYPE, kqtc.frontend.parser.parse_type(p))
+            }
+            if p.consumed(kqtc.frontend.token.TokenKind.ASSIGN) {
+                // A constant's value is evaluated at compile time: no chain-head rewrite.
+                p.enter_constant()
+                try {
+                    p.attach(c, kqtc.frontend.ast.Role.VALUE, kqtc.frontend.parser.parse_expression(p))
+                } finally {
+                    p.exit_constant()
+                }
+            }
+            p.mark(c, kqtc.frontend.ast.Attr.END)
+            p.tree.set_flag(c, kqtc.frontend.ast.Attr.EXPORT, exported)
+            p.attach(owner, role, c)
+            if p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+                continue
+            }
+            break
+        }
+    } catch (e : ParseError) {
+        _ = p.skip_line()
+    }
+}
+
+/# `typedef <name> <type>`, the type possibly an inline `struct {...}` or `enum {...}`. #/
+fn typedef_decl(var p : Parser, owner : int32, exported : bool, role : enum kqtc.frontend.ast.Role) {
+    var td : int32 = p.here(kqtc.frontend.ast.NodeKind.TYPEDEF_DECL)
+    p.take_doc(td)
+    p.consume(kqtc.frontend.token.TokenKind.TYPEDEF)
+    var name : int32 = kqtc.frontend.parser.ident(p)
+    kqtc.frontend.parser._extern_key(p, td, "type", kqtc.frontend.parser.dotted(p, name))
+    var generic : bool = kqtc.frontend.parser._typedef_params(p, td)
+    var ty : int32 = -1
+    if p.at(kqtc.frontend.token.TokenKind.STRUCT) {
+        var s : int32 = kqtc.frontend.parser.struct_decl(p, -1, true, false, kqtc.frontend.ast.Role.DECLARATIONS)
+        if p.tree.kinds[s] != kqtc.frontend.ast.NodeKind.TYPE_STRUCT {
+            ty = p.here(kqtc.frontend.ast.NodeKind.TYPE_STRUCT)
+            p.flag(ty, kqtc.frontend.ast.Attr.INLINE)
+            p.attach(ty, kqtc.frontend.ast.Role.DECL, s)
+        } else {
+            ty = s
+        }
+    } else if p.at(kqtc.frontend.token.TokenKind.ENUM) {
+        var e : int32 = kqtc.frontend.parser.enum_decl(p, -1, true, false, kqtc.frontend.ast.Role.DECLARATIONS)
+        if p.tree.kinds[e] != kqtc.frontend.ast.NodeKind.TYPE_ENUM {
+            ty = p.here(kqtc.frontend.ast.NodeKind.TYPE_ENUM)
+            p.flag(ty, kqtc.frontend.ast.Attr.INLINE)
+            p.attach(ty, kqtc.frontend.ast.Role.DECL, e)
+        } else {
+            ty = e
+        }
+    } else if p.at(kqtc.frontend.token.TokenKind.VARIANT) {
+        ty = kqtc.frontend.parser._sum_variant(p, exported)
+    } else {
+        ty = kqtc.frontend.parser.parse_type(p)
+    }
+    p.attach(td, kqtc.frontend.ast.Role.NAME, name)
+    p.attach(td, kqtc.frontend.ast.Role.TYPE, ty)
+    p.tree.set_flag(td, kqtc.frontend.ast.Attr.EXPORT, exported)
+    if generic {
+        // An exported generic typedef travels in its library as its text.
+        p.mark(td, kqtc.frontend.ast.Attr.END)
+    }
+    p.attach(owner, role, td)
+}
+
+/# `<T, ...>` after the name of a typedef or an alias `n`: its type parameters, as a generic struct's; whether there were. #/
+fn _typedef_params(var p : Parser, n : int32) -> bool {
+    if not p.consumed(kqtc.frontend.token.TokenKind.LT) {
+        return false
+    }
+    kqtc.frontend.parser.type_param_list(p, n, kqtc.frontend.ast.Role.TYPE_PARAMS)
+    _ = p.consume_rangle()
+    return true
+}
+
+/#
+The `variant<...>` of a typedef: a member is a type, or a case written in line,
+`struct <name> { <field>, ... }`, a struct the typedef names (`Shape.Circle`).
+#/
+fn _sum_variant(var p : Parser, exported : bool) -> int32 {
+    var v : int32 = kqtc.frontend.parser._open(p, kqtc.frontend.ast.NodeKind.TYPE_VARIANT, kqtc.frontend.token.TokenKind.VARIANT)
+    while true {
+        var item : int32 = -1
+        if p.at(kqtc.frontend.token.TokenKind.STRUCT) {
+            if p.peek_is(kqtc.frontend.token.TokenKind.LBRACE) {
+                // a case is named by the typedef and its own name: `Shape.Circle`
+                p.next()
+                p.fail(kqtc.frontend.errors.EXPECTED_TOKEN, "expected the name of the case, found " + p.describe_current())
+            }
+            // a case is exported with its typedef
+            var s : int32 = kqtc.frontend.parser.struct_decl(p, -1, true, exported, kqtc.frontend.ast.Role.DECLARATIONS)
+            if p.tree.kinds[s] != kqtc.frontend.ast.NodeKind.TYPE_STRUCT {
+                item = p.node(kqtc.frontend.ast.NodeKind.TYPE_STRUCT, p.tree.lines[s], p.tree.columns[s])
+                p.flag(item, kqtc.frontend.ast.Attr.INLINE)
+                p.attach(item, kqtc.frontend.ast.Role.DECL, s)
+            } else {
+                item = s
+            }
+        } else {
+            item = kqtc.frontend.parser.parse_type(p)
+        }
+        p.attach(v, kqtc.frontend.ast.Role.ITEMS, item)
+        if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+            break
+        }
+    }
+    _ = p.consume_rangle()
+    return v
+}
+
+/# `typealias <name> <type>` #/
+fn typealias_decl(var p : Parser, owner : int32, exported : bool, role : enum kqtc.frontend.ast.Role) {
+    var ta : int32 = p.here(kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL)
+    p.take_doc(ta)
+    p.consume(kqtc.frontend.token.TokenKind.TYPEALIAS)
+    var name : int32 = kqtc.frontend.parser.ident(p)
+    var generic : bool = kqtc.frontend.parser._typedef_params(p, ta)
+    var ty : int32 = kqtc.frontend.parser.parse_type(p)
+    p.attach(ta, kqtc.frontend.ast.Role.NAME, name)
+    p.attach(ta, kqtc.frontend.ast.Role.TYPE, ty)
+    p.tree.set_flag(ta, kqtc.frontend.ast.Attr.EXPORT, exported)
+    if generic {
+        p.mark(ta, kqtc.frontend.ast.Attr.END)
+    }
+    p.attach(owner, role, ta)
+}
+
+/#
+`fn <name> [<type params>] ( <arguments> ) [var] [-> <type>] <block>`; no body
+when a `#native` or `#extern` directive binds it, or inside an extern class.
+#/
+fn function_decl(var p : Parser, owner : int32, exported : bool, extern : bool, req : bool, role : enum kqtc.frontend.ast.Role) {
+    var f : int32 = p.here(kqtc.frontend.ast.NodeKind.FUNCTION_DECL)
+    p.take_doc(f)
+    p.consume(kqtc.frontend.token.TokenKind.FN)
+    var name : int32 = -1
+    if p.at(kqtc.frontend.token.TokenKind.SELF) and p.tree.kinds[owner] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER {
+        // `fn self()`: the actor operation, a member.
+        name = p.here(kqtc.frontend.ast.NodeKind.IDENT)
+        p.attach(name, kqtc.frontend.ast.Role.PARTS, p.tree.add_text(kqtc.frontend.ast.NodeKind.NAME, p.t.cur_line, p.t.cur_column, "self"))
+        p.consume(kqtc.frontend.token.TokenKind.SELF)
+    } else if p.tree.kinds[owner] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER and kqtc.frontend.parser._explicit_ahead(p) {
+        // `fn cart_api.v2.CartApi.total()`: the method of one interface the class implements
+        var iface : int32 = kqtc.frontend.parser._explicit_interface(p)
+        p.attach(f, kqtc.frontend.ast.Role.PARENT, iface)
+        name = kqtc.frontend.parser.ident(p)
+        // Named `<interface>.<method>` with the interface's last name (`CartApi.total` for
+        // `fn cart_api.CartApi.total()`, `Ordered.rank` for `fn Ordered<Weight>.rank()`):
+        // no call names it, no overload meets it, a redefinition names it alike.
+        var part : int32 = p.tree.firsts[name]
+        var written : int32 = p.tree.child(iface, kqtc.frontend.ast.Role.NAME)
+        if part >= 0 and written >= 0 and p.tree.lasts[written] >= 0 {
+            p.tree.texts[part] = p.tree.texts[p.tree.lasts[written]] + "." + p.tree.texts[part]
+        }
+    } else {
+        name = kqtc.frontend.parser.ident(p)
+    }
+    p.attach(f, kqtc.frontend.ast.Role.NAME, name)
+    if p.consumed(kqtc.frontend.token.TokenKind.LT) {
+        kqtc.frontend.parser.type_param_list(p, f, kqtc.frontend.ast.Role.TYPE_PARAMS)
+        _ = p.consume_rangle()
+    }
+    p.consume(kqtc.frontend.token.TokenKind.LPAREN)
+    if not p.consumed(kqtc.frontend.token.TokenKind.RPAREN) {
+        kqtc.frontend.parser.argument_list(p, f, kqtc.frontend.ast.Role.ARGUMENTS)
+        p.consume(kqtc.frontend.token.TokenKind.RPAREN)
+    }
+    if p.tree.kinds[owner] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER and p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "handles" {
+        // `handles`: a keyword after a method's parameters only
+        kqtc.frontend.parser._handles(p, f)
+    }
+    if p.at(kqtc.frontend.token.TokenKind.VAR) {
+        p.consume(kqtc.frontend.token.TokenKind.VAR)
+        p.flag(f, kqtc.frontend.ast.Attr.MUT_SELF)
+    }
+    if p.consumed(kqtc.frontend.token.TokenKind.ARROW) {
+        p.attach(f, kqtc.frontend.ast.Role.RETURN_TYPE, kqtc.frontend.parser.parse_type(p))
+    }
+    // `#native` binds by function name, or else to the last pending one;
+    // `#extern` by function name only.
+    var fname : string = kqtc.frontend.parser.dotted(p, name)
+    var native : int32 = kqtc.frontend.parser.directive_find(p, "native", "function", fname)
+    if native < 0 {
+        native = kqtc.frontend.parser.directive_last(p, "native")
+    }
+    var ext : int32 = kqtc.frontend.parser.directive_find(p, "extern", "function", fname)
+    if extern or native >= 0 or ext >= 0 {
+        if extern {
+            p.flag(f, kqtc.frontend.ast.Attr.EXTERNAL)
+        }
+        if native >= 0 {
+            var id : int32 = kqtc.frontend.parser.directive_value(p, native, "id")
+            if id >= 0 {
+                p.tree.set_int(f, kqtc.frontend.ast.Attr.NATIVE, kqtc.frontend.parser._int_of(p.tree.texts[id]))
+            }
+            kqtc.frontend.parser.directive_remove(p, native)
+        }
+        if ext >= 0 {
+            var key : int32 = kqtc.frontend.parser.directive_value(p, ext, "key")
+            if key >= 0 {
+                kqtc.frontend.parser._set_external_key(p, f, p.tree.texts[key])
+            }
+        }
+    } else if not ((p.in_interface or p.tree.flag(owner, kqtc.frontend.ast.Attr.ABSTRACT)) and not p.at(kqtc.frontend.token.TokenKind.LBRACE)) {
+        // A method of an interface, or an abstract one, has no body; one written with a body is
+        // reported by the analysis.
+        var body : int32 = p.here(kqtc.frontend.ast.NodeKind.BLOCK)
+        p.attach(f, kqtc.frontend.ast.Role.BLOCK, body)
+        kqtc.frontend.parser.block(p, body)
+    }
+    p.tree.set_flag(f, kqtc.frontend.ast.Attr.EXPORT, exported)
+    p.tree.set_flag(f, kqtc.frontend.ast.Attr.REQUIRED, req)
+    p.mark(f, kqtc.frontend.ast.Attr.END)
+    p.attach(owner, role, f)
+}
+
+/# The value of a decimal integer literal's text. #/
+fn _int_of(text : string) -> int64 {
+    var v : int64 = 0
+    var neg : bool = false
+    var i : int32 = 0
+    if text.starts_with("-") {
+        neg = true
+        i = 1
+    }
+    while i < text.len() {
+        v = v * 10 + cast<int64>(text.char_at(i)) - 48
+        i = i + 1
+    }
+    if neg {
+        return -v
+    }
+    return v
+}
+
+/# `<argument>` ( `,` <argument> )*: `[var|val] <name> : <type> [= <expr>]`, attached to `owner` in `role`. #/
+fn argument_list(var p : Parser, owner : int32, role : enum kqtc.frontend.ast.Role, untyped : bool = false) {
+    while true {
+        var a : int32 = p.here(kqtc.frontend.ast.NodeKind.ARGUMENT)
+        if p.at(kqtc.frontend.token.TokenKind.VAR) {
+            p.consume(kqtc.frontend.token.TokenKind.VAR)
+            p.flag(a, kqtc.frontend.ast.Attr.MUTABLE)
+        } else if p.at(kqtc.frontend.token.TokenKind.VAL) {
+            p.consume(kqtc.frontend.token.TokenKind.VAL)
+        }
+        var param_name : string = p.t.cur_text
+        p.attach(a, kqtc.frontend.ast.Role.NAME, kqtc.frontend.parser.ident(p))
+        if untyped and not p.at(kqtc.frontend.token.TokenKind.COLON) {
+            // A lambda's parameter written alone: its type is the place's (`| x | { x > 1 }`).
+            p.attach(owner, role, a)
+            if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+                break
+            }
+            continue
+        }
+        p.consume_or_suggest(kqtc.frontend.token.TokenKind.COLON, "a parameter has its type: `" + param_name + " : int32`")
+        p.attach(a, kqtc.frontend.ast.Role.TYPE, kqtc.frontend.parser.parse_type(p))
+        if p.consumed(kqtc.frontend.token.TokenKind.ASSIGN) {
+            // A default value is a compile-time constant: no chain-head rewrite.
+            p.enter_constant()
+            try {
+                p.attach(a, kqtc.frontend.ast.Role.VALUE, kqtc.frontend.parser.parse_expression(p))
+            } finally {
+                p.exit_constant()
+            }
+        }
+        p.attach(owner, role, a)
+        if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+            break
+        }
+    }
+}
+
+/# `class <name> [<type params>] [extends <parent>, ...] { <members> }` #/
+fn class_decl(var p : Parser, owner : int32, exported : bool, req : bool, is_actor : bool, partial : bool, exclusive : bool) {
+    var c : int32 = p.here(kqtc.frontend.ast.NodeKind.CLASS_DECL)
+    p.tree.set_flag(c, kqtc.frontend.ast.Attr.ACTOR, is_actor)
+    p.take_doc(c)
+    p.consume(kqtc.frontend.token.TokenKind.CLASS)
+    var name : int32 = kqtc.frontend.parser.ident(p)
+    p.attach(c, kqtc.frontend.ast.Role.NAME, name)
+    var is_extern : bool = false
+    var ext : int32 = kqtc.frontend.parser.directive_find(p, "extern", "type", kqtc.frontend.parser.dotted(p, name))
+    if ext >= 0 {
+        is_extern = true
+        var key : int32 = kqtc.frontend.parser.directive_value(p, ext, "key")
+        if key >= 0 {
+            kqtc.frontend.parser._set_external_key(p, c, p.tree.texts[key])
+        }
+    }
+    if p.consumed(kqtc.frontend.token.TokenKind.LT) {
+        kqtc.frontend.parser.type_param_list(p, c, kqtc.frontend.ast.Role.TYPE_PARAMS)
+        _ = p.consume_rangle()
+    }
+    if p.consumed(kqtc.frontend.token.TokenKind.EXTENDS) {
+        while true {
+            p.attach(c, kqtc.frontend.ast.Role.EXTENDS, kqtc.frontend.parser.parent(p))
+            if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+                break
+            }
+        }
+    }
+    // `implements I, J`: the interfaces, parents after the classes, each flagged (`implements` is a
+    // keyword there only).
+    if p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "implements" {
+        p.next()
+        while true {
+            var held : int32 = kqtc.frontend.parser.parent(p)
+            p.flag(held, kqtc.frontend.ast.Attr.IMPLEMENTS)
+            p.attach(c, kqtc.frontend.ast.Role.EXTENDS, held)
+            if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+                break
+            }
+        }
+    }
+    var body : int32 = p.here(kqtc.frontend.ast.NodeKind.CLASS_BLOCK)
+    p.attach(c, kqtc.frontend.ast.Role.BLOCK, body)
+    kqtc.frontend.parser.class_block(p, body, is_extern)
+    p.tree.set_flag(c, kqtc.frontend.ast.Attr.EXPORT, exported)
+    p.tree.set_flag(c, kqtc.frontend.ast.Attr.REQUIRED, req)
+    p.tree.set_flag(c, kqtc.frontend.ast.Attr.EXCLUSIVE, exclusive)
+    p.tree.set_flag(c, kqtc.frontend.ast.Attr.ABSTRACT, p.next_abstract)
+    p.next_abstract = false
+    p.mark(c, kqtc.frontend.ast.Attr.END)
+    p.attach(owner, kqtc.frontend.ast.Role.DECLARATIONS, c)
+    kqtc.frontend.parser._join_piece(p, owner, c, partial)
+}
+
+/#
+`[actor] interface Name [<T, ...>] [extends I, J] { fn m(...) -> R ... }`: a class node flagged
+`INTERFACE` (and `ACTOR` for an actor interface), whose methods have no body. What an interface may not hold (a field, a
+constructor, a body...) is parsed as in a class and reported by the analysis.
+#/
+fn interface_decl(var p : Parser, owner : int32, exported : bool, req : bool, is_actor : bool) {
+    var c : int32 = p.here(kqtc.frontend.ast.NodeKind.CLASS_DECL)
+    p.flag(c, kqtc.frontend.ast.Attr.INTERFACE)
+    p.tree.set_flag(c, kqtc.frontend.ast.Attr.ACTOR, is_actor)
+    p.take_doc(c)
+    p.next()
+    p.attach(c, kqtc.frontend.ast.Role.NAME, kqtc.frontend.parser.ident(p))
+    if p.consumed(kqtc.frontend.token.TokenKind.LT) {
+        kqtc.frontend.parser.type_param_list(p, c, kqtc.frontend.ast.Role.TYPE_PARAMS)
+        _ = p.consume_rangle()
+    }
+    if p.consumed(kqtc.frontend.token.TokenKind.EXTENDS) {
+        while true {
+            p.attach(c, kqtc.frontend.ast.Role.EXTENDS, kqtc.frontend.parser.parent(p))
+            if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+                break
+            }
+        }
+    }
+    var body : int32 = p.here(kqtc.frontend.ast.NodeKind.CLASS_BLOCK)
+    p.attach(c, kqtc.frontend.ast.Role.BLOCK, body)
+    var outer : bool = p.in_interface
+    p.in_interface = true
+    kqtc.frontend.parser.class_block(p, body, false)
+    p.in_interface = outer
+    p.tree.set_flag(c, kqtc.frontend.ast.Attr.EXPORT, exported)
+    p.tree.set_flag(c, kqtc.frontend.ast.Attr.REQUIRED, req)
+    p.mark(c, kqtc.frontend.ast.Attr.END)
+    p.attach(owner, kqtc.frontend.ast.Role.DECLARATIONS, c)
+}
+
+/# Whether the class `c` is written with a header: `export` or `extends` (`actor` is written on every piece). #/
+fn _has_header(p : Parser, c : int32) -> bool {
+    return p.tree.flag(c, kqtc.frontend.ast.Attr.EXPORT) or p.tree.children(c, kqtc.frontend.ast.Role.EXTENDS).len() > 0
+}
+
+/# The names of the type parameters of the class `c`, joined (`T,U`). #/
+fn _type_param_names(p : Parser, c : int32) -> string {
+    var names : array<string> = []
+    for var tp in p.tree.children(c, kqtc.frontend.ast.Role.TYPE_PARAMS) {
+        names.append(p.tree.name_of(tp))
+    }
+    return names.join(",")
+}
+
+/#
+A piece of a `partial class` joined to the first piece of its class, in the same block: its members
+appended to that piece's, in the order the unit's files are read (by name), then in the file; the
+piece is taken out of the block. The class is one class from then on. An actor class is
+`partial actor class` in every piece, a class `partial class` in every piece: a class and an actor
+class are different things. One piece carries the header (`export`, `extends`), the others repeat
+the type parameters. A class written without `partial` has no other piece.
+#/
+fn _join_piece(var p : Parser, owner : int32, c : int32, partial : bool) {
+    var name : string = p.tree.name_of(c)
+    var key : string = "{owner}:" + name
+    var line : int32 = p.tree.lines[c]
+    var column : int32 = p.tree.columns[c]
+    if not partial {
+        if p.partials.contains(key) {
+            p.report_at(line, column, kqtc.frontend.errors.PARTIAL_CLASS, "class '" + name + "' is written in pieces (`partial class`): every piece is `partial`")
+        }
+        return
+    }
+    if not p.partials.contains(key) {
+        for var d in p.tree.children(owner, kqtc.frontend.ast.Role.DECLARATIONS) {
+            if d != c and p.tree.kinds[d] == kqtc.frontend.ast.NodeKind.CLASS_DECL and p.tree.name_of(d) == name {
+                p.report_at(line, column, kqtc.frontend.errors.PARTIAL_CLASS, "class '" + name + "' is already declared without `partial`: every piece is `partial`")
+                return
+            }
+        }
+        p.partials[key] = c
+        p.partial_header[key] = kqtc.frontend.parser._has_header(p, c)
+        return
+    }
+    var first : int32 = p.partials[key]
+    if kqtc.frontend.parser._type_param_names(p, c) != kqtc.frontend.parser._type_param_names(p, first) {
+        p.report_at(line, column, kqtc.frontend.errors.PARTIAL_CLASS, "the pieces of class '" + name + "' have the same type parameters: <" + kqtc.frontend.parser._type_param_names(p, first) + "> here too")
+        return
+    }
+    if p.tree.flag(c, kqtc.frontend.ast.Attr.ACTOR) != p.tree.flag(first, kqtc.frontend.ast.Attr.ACTOR) {
+        p.report_at(line, column, kqtc.frontend.errors.PARTIAL_CLASS, "class '" + name + "' is an actor class in one piece and a class in another: every piece of an actor class is `partial actor class`")
+        return
+    }
+    if p.tree.flag(c, kqtc.frontend.ast.Attr.ABSTRACT) != p.tree.flag(first, kqtc.frontend.ast.Attr.ABSTRACT) {
+        p.report_at(line, column, kqtc.frontend.errors.PARTIAL_CLASS, "class '" + name + "' is abstract in one piece and not in another: every piece of an abstract class is `abstract partial class`")
+        return
+    }
+    if p.tree.flag(c, kqtc.frontend.ast.Attr.REQUIRED) {
+        p.report_at(line, column, kqtc.frontend.errors.PARTIAL_CLASS, "`export required` is written on the first piece of class '" + name + "'")
+    }
+    if p.tree.flag(c, kqtc.frontend.ast.Attr.EXCLUSIVE) {
+        // one piece written `exclusive` makes the class so
+        p.tree.set_flag(first, kqtc.frontend.ast.Attr.EXCLUSIVE, true)
+    }
+    if kqtc.frontend.parser._has_header(p, c) {
+        if p.partial_header[key] {
+            p.report_at(line, column, kqtc.frontend.errors.PARTIAL_CLASS, "only one piece of class '" + name + "' carries `export` or `extends`")
+            return
+        }
+        p.partial_header[key] = true
+        p.tree.set_flag(first, kqtc.frontend.ast.Attr.EXPORT, p.tree.flag(c, kqtc.frontend.ast.Attr.EXPORT))
+        p.tree.move_children(c, kqtc.frontend.ast.Role.EXTENDS, first)
+    }
+    if p.tree.has_extra_text(c, kqtc.frontend.ast.Attr.DOC) and not p.tree.has_extra_text(first, kqtc.frontend.ast.Attr.DOC) {
+        // The class's documentation, on whichever piece it is written.
+        p.tree.set_extra_text(first, kqtc.frontend.ast.Attr.DOC, p.tree.extra_text(c, kqtc.frontend.ast.Attr.DOC))
+        p.tree.set_position(first, kqtc.frontend.ast.Attr.DOC_AT, p.tree.position_line(c, kqtc.frontend.ast.Attr.DOC_AT), p.tree.position_column(c, kqtc.frontend.ast.Attr.DOC_AT))
+    }
+    if p.tree.flag(first, kqtc.frontend.ast.Attr.EXPORT) and p.tree.children(first, kqtc.frontend.ast.Role.TYPE_PARAMS).len() > 0 {
+        // An exported generic class travels in its library as its text, from its start to its end.
+        p.report_at(line, column, kqtc.frontend.errors.PARTIAL_CLASS, "an exported generic class is written in one piece: class '" + name + "'")
+        return
+    }
+    p.tree.move_children(p.tree.child(c, kqtc.frontend.ast.Role.BLOCK), kqtc.frontend.ast.Role.MEMBERS, p.tree.child(first, kqtc.frontend.ast.Role.BLOCK))
+    p.tree.remove(c)
+}
+
+/# `{ <member>* }`; an error inside a member skips to the next line. #/
+fn class_block(var p : Parser, body : int32, extern : bool) {
+    // An unclosed body is reported at its `{`, not past the end of the file.
+    var opened_line : int32 = p.t.cur_line
+    var opened_column : int32 = p.t.cur_column
+    p.consume(kqtc.frontend.token.TokenKind.LBRACE)
+    if not p.consumed(kqtc.frontend.token.TokenKind.RBRACE) {
+        while true {
+            kqtc.frontend.parser.class_member(p, body, extern)
+            if p.consumed(kqtc.frontend.token.TokenKind.RBRACE) {
+                break
+            }
+            if p.at(kqtc.frontend.token.TokenKind.EOF) {
+                p.report_at(opened_line, opened_column, kqtc.frontend.errors.UNCLOSED_BLOCK, "unexpected end of file: `}` expected to close the class")
+                break
+            }
+        }
+    }
+}
+
+/# The modifier at hand, flagged on the member `m`; written twice is reported. #/
+fn _modifier(var p : Parser, m : int32, attr : enum kqtc.frontend.ast.Attr) {
+    if p.tree.flag(m, attr) {
+        p.report(kqtc.frontend.errors.MISPLACED_MODIFIER, "`" + p.t.cur_text + "` is written twice")
+    }
+    p.next()
+    p.flag(m, attr)
+}
+
+/# A member: modifiers in any order, then one declaration; a lone directive is not a member. #/
+fn class_member(var p : Parser, body : int32, extern : bool) {
+    var m : int32 = p.here(kqtc.frontend.ast.NodeKind.CLASS_MEMBER)
+    while true {
+        if p.at(kqtc.frontend.token.TokenKind.PRIVATE) {
+            kqtc.frontend.parser._modifier(p, m, kqtc.frontend.ast.Attr.PRIVATE)
+        } else if p.at(kqtc.frontend.token.TokenKind.PROTECTED) {
+            kqtc.frontend.parser._modifier(p, m, kqtc.frontend.ast.Attr.PROTECTED)
+        } else if p.at(kqtc.frontend.token.TokenKind.STATIC) {
+            kqtc.frontend.parser._modifier(p, m, kqtc.frontend.ast.Attr.STATIC)
+        } else if p.at(kqtc.frontend.token.TokenKind.VIRTUAL) {
+            kqtc.frontend.parser._modifier(p, m, kqtc.frontend.ast.Attr.VIRTUAL)
+        } else if p.at(kqtc.frontend.token.TokenKind.OVERRIDE) {
+            kqtc.frontend.parser._modifier(p, m, kqtc.frontend.ast.Attr.OVERRIDE)
+        } else if p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "abstract" and p.peek_is(kqtc.frontend.token.TokenKind.FN) {
+            // `abstract`: a keyword before a method only, a name everywhere else
+            kqtc.frontend.parser._modifier(p, m, kqtc.frontend.ast.Attr.ABSTRACT)
+        } else if p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "transient" and (p.peek_is(kqtc.frontend.token.TokenKind.VAR) or p.peek_is(kqtc.frontend.token.TokenKind.VAL)) {
+            // `transient`: a keyword before a field only, a name everywhere else
+            kqtc.frontend.parser._modifier(p, m, kqtc.frontend.ast.Attr.TRANSIENT)
+        } else {
+            break
+        }
+    }
+    if p.tree.flag(m, kqtc.frontend.ast.Attr.ABSTRACT) {
+        // an abstract method is virtual by rule: a subclass redefines it
+        p.flag(m, kqtc.frontend.ast.Attr.VIRTUAL)
+    }
+    if p.tree.flag(m, kqtc.frontend.ast.Attr.TRANSIENT) and p.tree.flag(m, kqtc.frontend.ast.Attr.STATIC) {
+        p.report(kqtc.frontend.errors.MISPLACED_MODIFIER, "a `static` attribute is not `transient`: only a field of an instance is left out of a copy")
+    }
+    if p.tree.flag(m, kqtc.frontend.ast.Attr.PRIVATE) and p.tree.flag(m, kqtc.frontend.ast.Attr.PROTECTED) {
+        p.report(kqtc.frontend.errors.MISPLACED_MODIFIER, "a member is `private` or `protected`, not both")
+    }
+    if p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "signal" and p.peek_is(kqtc.frontend.token.TokenKind.IDENT) {
+        // `signal`: a keyword before a signal's name only, a name everywhere else
+        kqtc.frontend.parser._signal_member(p, m)
+    } else {
+        if p.at(kqtc.frontend.token.TokenKind.IDENT) {
+            p.fail(kqtc.frontend.errors.UNEXPECTED_TOKEN, "unexpected " + p.describe_current() + ": a member starts with `var`, `val`, `fn`, `operator`, `signal` or a type declaration")
+        }
+        kqtc.frontend.parser._member_declaration(p, m, extern)
+    }
+    var count : int32 = p.tree.child_count(m)
+    if count == 0 {
+        return
+    }
+    if count == 1 and p.tree.kinds[p.tree.firsts[m]] == kqtc.frontend.ast.NodeKind.DIRECTIVE_DECL {
+        return
+    }
+    p.attach(body, kqtc.frontend.ast.Role.MEMBERS, m)
+}
+
+/# A signal member, its parse errors skipped past as a member's. #/
+fn _signal_member(var p : Parser, m : int32) {
+    var start : int32 = p.t.cur_pos
+    try {
+        kqtc.frontend.parser.signal_decl(p, m)
+    } catch (e : ParseError) {
+        _ = p.skip_construct(start)
+    }
+}
+
+/#
+`signal <name> ( [<parameters>] )`: a signature, on one line -- no body, no result, no `var`.
+#/
+fn signal_decl(var p : Parser, owner : int32) {
+    var d : int32 = p.here(kqtc.frontend.ast.NodeKind.SIGNAL_DECL)
+    p.take_doc(d)
+    p.next()
+    p.attach(d, kqtc.frontend.ast.Role.NAME, kqtc.frontend.parser.ident(p))
+    p.consume(kqtc.frontend.token.TokenKind.LPAREN)
+    if not p.consumed(kqtc.frontend.token.TokenKind.RPAREN) {
+        kqtc.frontend.parser.argument_list(p, d, kqtc.frontend.ast.Role.ARGUMENTS)
+        p.consume(kqtc.frontend.token.TokenKind.RPAREN)
+    }
+    if p.at(kqtc.frontend.token.TokenKind.LBRACE) {
+        p.fail(kqtc.frontend.errors.UNEXPECTED_TOKEN, "a signal has no body: it is a signature, received by the methods marked `handles`")
+    }
+    if p.at(kqtc.frontend.token.TokenKind.ARROW) {
+        p.fail(kqtc.frontend.errors.UNEXPECTED_TOKEN, "a signal returns nothing: it has no result type")
+    }
+    if p.at(kqtc.frontend.token.TokenKind.VAR) {
+        p.fail(kqtc.frontend.errors.UNEXPECTED_TOKEN, "a signal has no `var`: it is a signature, not a method")
+    }
+    p.attach(owner, kqtc.frontend.ast.Role.DECLARATIONS, d)
+}
+
+/#
+`handles <Type>.<signal> {, <Type>.<signal>}` after a method's parameters: for each signal, two
+children under `HANDLES`, the type's dotted name (an `IDENT`) then the signal's `NAME`. The
+type of a generic actor interface carries its arguments (`Feed<int32>.changed`): the first
+child is then a `TYPE_USER`, its name and its `TYPE_ARGS`, as a type written elsewhere.
+#/
+fn _handles(var p : Parser, f : int32) {
+    p.next()
+    while true {
+        var texts : array<string> = []
+        var lines : array<int32> = []
+        var columns : array<int32> = []
+        var args : array<int32> = []
+        while true {
+            texts.append(p.t.cur_text)
+            lines.append(p.t.cur_line)
+            columns.append(p.t.cur_column)
+            p.consume(kqtc.frontend.token.TokenKind.IDENT)
+            if args.len() == 0 and p.consumed(kqtc.frontend.token.TokenKind.LT) {
+                // the arguments of a generic type: what follows is its signal
+                while true {
+                    args.append(kqtc.frontend.parser.parse_type(p))
+                    if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+                        break
+                    }
+                }
+                _ = p.consume_rangle()
+                p.consume(kqtc.frontend.token.TokenKind.DOT)
+                texts.append(p.t.cur_text)
+                lines.append(p.t.cur_line)
+                columns.append(p.t.cur_column)
+                p.consume(kqtc.frontend.token.TokenKind.IDENT)
+                break
+            }
+            if not p.consumed(kqtc.frontend.token.TokenKind.DOT) {
+                break
+            }
+        }
+        if texts.len() < 2 {
+            p.fail_at(lines[0], columns[0], kqtc.frontend.errors.UNEXPECTED_TOKEN, "`handles` names a signal with its type: `handles PlayerApi.trackChanged`")
+        }
+        var path : int32 = p.tree.add(kqtc.frontend.ast.NodeKind.IDENT, lines[0], columns[0])
+        var i : int32 = 0
+        while i < texts.len() - 1 {
+            p.attach(path, kqtc.frontend.ast.Role.PARTS, p.tree.add_text(kqtc.frontend.ast.NodeKind.NAME, lines[i], columns[i], texts[i]))
+            i = i + 1
+        }
+        if args.len() > 0 {
+            var user : int32 = p.tree.add(kqtc.frontend.ast.NodeKind.TYPE_USER, lines[0], columns[0])
+            p.attach(user, kqtc.frontend.ast.Role.NAME, path)
+            for var a in args {
+                p.attach(user, kqtc.frontend.ast.Role.TYPE_ARGS, a)
+            }
+            path = user
+        }
+        p.attach(f, kqtc.frontend.ast.Role.HANDLES, path)
+        var last : int32 = texts.len() - 1
+        p.attach(f, kqtc.frontend.ast.Role.HANDLES, p.tree.add_text(kqtc.frontend.ast.NodeKind.NAME, lines[last], columns[last], texts[last]))
+        if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+            break
+        }
+    }
+}
+
+fn _member_declaration(var p : Parser, m : int32, extern : bool) {
+    var start : int32 = p.t.cur_pos
+    try {
+        var k : enum kqtc.frontend.token.TokenKind = p.t.cur_kind
+        var role : enum kqtc.frontend.ast.Role = kqtc.frontend.ast.Role.DECLARATIONS
+        match (k) {
+            kqtc.frontend.token.TokenKind.VAL, kqtc.frontend.token.TokenKind.VAR: kqtc.frontend.parser.var_decl(p, m, false, extern, role)
+            kqtc.frontend.token.TokenKind.CONST: kqtc.frontend.parser.const_decl(p, m, false, role)
+            kqtc.frontend.token.TokenKind.TYPEDEF: kqtc.frontend.parser.typedef_decl(p, m, false, role)
+            kqtc.frontend.token.TokenKind.TYPEALIAS: kqtc.frontend.parser.typealias_decl(p, m, false, role)
+            kqtc.frontend.token.TokenKind.STRUCT: _ = kqtc.frontend.parser.struct_decl(p, m, false, false, role)
+            kqtc.frontend.token.TokenKind.ENUM: _ = kqtc.frontend.parser.enum_decl(p, m, false, false, role)
+            kqtc.frontend.token.TokenKind.HASH: kqtc.frontend.parser.directive_decl(p, m, role)
+            kqtc.frontend.token.TokenKind.FN: {
+                if p.peek_is(kqtc.frontend.token.TokenKind.INIT) {
+                    kqtc.frontend.parser.constructor_decl(p, m, extern)
+                } else {
+                    kqtc.frontend.parser.function_decl(p, m, false, extern, false, role)
+                }
+            }
+            kqtc.frontend.token.TokenKind.OPERATOR: kqtc.frontend.parser.operator_decl(p, m)
+            kqtc.frontend.token.TokenKind.SEMICOLON: kqtc.frontend.parser.check_semicolon(p)
+            _: {
+                // A statement or an expression is no member: reported, never skipped silently.
+                p.fail(kqtc.frontend.errors.UNEXPECTED_TOKEN, "unexpected " + p.describe_current() + ": a member starts with `var`, `val`, `fn`, `operator` or a type declaration")
+            }
+        }
+    } catch (e : ParseError) {
+        _ = p.skip_construct(start)
+    }
+}
+
+/# `fn init ( <arguments> ) [var] <block>`; no body when extern. #/
+fn constructor_decl(var p : Parser, owner : int32, extern : bool) {
+    var c : int32 = p.here(kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR)
+    p.consume(kqtc.frontend.token.TokenKind.FN)
+    p.consume(kqtc.frontend.token.TokenKind.INIT)
+    p.consume(kqtc.frontend.token.TokenKind.LPAREN)
+    if not p.consumed(kqtc.frontend.token.TokenKind.RPAREN) {
+        kqtc.frontend.parser.argument_list(p, c, kqtc.frontend.ast.Role.ARGUMENTS)
+        p.consume(kqtc.frontend.token.TokenKind.RPAREN)
+    }
+    // A constructor mutates `self`, with or without `var`.
+    if p.at(kqtc.frontend.token.TokenKind.VAR) {
+        p.consume(kqtc.frontend.token.TokenKind.VAR)
+    }
+    p.flag(c, kqtc.frontend.ast.Attr.MUT_SELF)
+    var ext : int32 = kqtc.frontend.parser.directive_find(p, "extern", "function", "init")
+    if not extern and ext < 0 {
+        var body : int32 = p.here(kqtc.frontend.ast.NodeKind.BLOCK)
+        p.attach(c, kqtc.frontend.ast.Role.BLOCK, body)
+        kqtc.frontend.parser.block(p, body)
+    } else {
+        p.flag(c, kqtc.frontend.ast.Attr.EXTERNAL)
+    }
+    if ext >= 0 {
+        var key : int32 = kqtc.frontend.parser.directive_value(p, ext, "key")
+        if key >= 0 {
+            kqtc.frontend.parser._set_external_key(p, c, p.tree.texts[key])
+        }
+        kqtc.frontend.parser.directive_remove(p, ext)
+    }
+    p.attach(owner, kqtc.frontend.ast.Role.DECLARATIONS, c)
+}
+
+/# `operator <symbol> ( <arguments> ) [-> <type>] <block>`; no block in an interface. #/
+fn operator_decl(var p : Parser, owner : int32) {
+    var o : int32 = p.here(kqtc.frontend.ast.NodeKind.OPERATOR_DECL)
+    p.take_doc(o)
+    p.consume(kqtc.frontend.token.TokenKind.OPERATOR)
+    var spelling : string = kqtc.frontend.parser._operator_symbol(p.t.cur_kind)
+    if p.at(kqtc.frontend.token.TokenKind.LBRACKET) {
+        // the indexer: `operator []` reads, `operator []=` writes
+        p.next()
+        p.consume(kqtc.frontend.token.TokenKind.RBRACKET)
+        spelling = "[]"
+        if p.at(kqtc.frontend.token.TokenKind.ASSIGN) {
+            p.next()
+            spelling = "[]="
+        }
+        p.tree.set_extra_text(o, kqtc.frontend.ast.Attr.SYMBOL, spelling)
+        p.tree.texts[o] = "operator_" + spelling
+    } else if spelling != "" {
+        p.tree.set_extra_text(o, kqtc.frontend.ast.Attr.SYMBOL, spelling)
+        p.tree.texts[o] = "operator_" + spelling
+        p.next()
+    } else {
+        p.fail(kqtc.frontend.errors.BAD_OPERATOR_SYMBOL, p.describe_current() + " is not an operator that can be defined: + - * / /: % == != < <= > >= & | ^ << >> ~ [] []= string")
+        p.next()
+    }
+    p.consume(kqtc.frontend.token.TokenKind.LPAREN)
+    if not p.consumed(kqtc.frontend.token.TokenKind.RPAREN) {
+        kqtc.frontend.parser.argument_list(p, o, kqtc.frontend.ast.Role.ARGUMENTS)
+        p.consume(kqtc.frontend.token.TokenKind.RPAREN)
+    } else if spelling == "-" {
+        // `operator - ()`: the unary minus, an operator of its own (`neg`), not the binary one
+        p.tree.set_extra_text(o, kqtc.frontend.ast.Attr.SYMBOL, "neg")
+        p.tree.texts[o] = "operator_neg"
+    }
+    if p.consumed(kqtc.frontend.token.TokenKind.ARROW) {
+        p.attach(o, kqtc.frontend.ast.Role.RETURN_TYPE, kqtc.frontend.parser.parse_type(p))
+    }
+    if p.consumed(kqtc.frontend.token.TokenKind.VAR) {
+        // an operator that changes its object (`operator []= (i : K, v : V) var`)
+        p.flag(o, kqtc.frontend.ast.Attr.MUT_SELF)
+    }
+    if not (p.in_interface and not p.at(kqtc.frontend.token.TokenKind.LBRACE)) {
+        // An operator of an interface has no body; one written with a body is reported by the analysis.
+        var body : int32 = p.here(kqtc.frontend.ast.NodeKind.BLOCK)
+        p.attach(o, kqtc.frontend.ast.Role.BLOCK, body)
+        kqtc.frontend.parser.block(p, body)
+    }
+    p.attach(owner, kqtc.frontend.ast.Role.DECLARATIONS, o)
+}
+
+/# The spelling of a definable operator token, or the empty string. #/
+fn _operator_symbol(kind : enum kqtc.frontend.token.TokenKind) -> string {
+    if kind == kqtc.frontend.token.TokenKind.STRING {
+        return "string"
+    }
+    if kind == kqtc.frontend.token.TokenKind.BIT_NOT {
+        return "~"
+    }
+    if kind == kqtc.frontend.token.TokenKind.BIT_AND {
+        return "&"
+    }
+    if kind == kqtc.frontend.token.TokenKind.BIT_OR {
+        return "|"
+    }
+    if kind == kqtc.frontend.token.TokenKind.BIT_XOR {
+        return "^"
+    }
+    if kind == kqtc.frontend.token.TokenKind.SHL {
+        return "<<"
+    }
+    if kind == kqtc.frontend.token.TokenKind.SHR {
+        return ">>"
+    }
+    if kind == kqtc.frontend.token.TokenKind.PLUS {
+        return "+"
+    }
+    if kind == kqtc.frontend.token.TokenKind.MINUS {
+        return "-"
+    }
+    if kind == kqtc.frontend.token.TokenKind.ASTERISK {
+        return "*"
+    }
+    if kind == kqtc.frontend.token.TokenKind.SLASH {
+        return "/"
+    }
+    if kind == kqtc.frontend.token.TokenKind.FLOORDIV {
+        return "/:"
+    }
+    if kind == kqtc.frontend.token.TokenKind.PERCENT {
+        return "%"
+    }
+    if kind == kqtc.frontend.token.TokenKind.EQ {
+        return "=="
+    }
+    if kind == kqtc.frontend.token.TokenKind.NOT_EQ {
+        return "!="
+    }
+    if kind == kqtc.frontend.token.TokenKind.LT {
+        return "<"
+    }
+    if kind == kqtc.frontend.token.TokenKind.LTE {
+        return "<="
+    }
+    if kind == kqtc.frontend.token.TokenKind.GT {
+        return ">"
+    }
+    if kind == kqtc.frontend.token.TokenKind.GTE {
+        return ">="
+    }
+    return ""
+}
+
+/# `extension < <var> : <name> is|isfrom <type> [, <type_param>, ...] > [implements <type>, ...] { (<function> | <operator>)* }` #/
+fn extension_decl(var p : Parser, owner : int32, exported : bool) {
+    var x : int32 = p.here(kqtc.frontend.ast.NodeKind.EXTENSION_DECL)
+    p.take_doc(x)
+    p.consume(kqtc.frontend.token.TokenKind.EXTENSION)
+    p.consume(kqtc.frontend.token.TokenKind.LT)
+    p.attach(x, kqtc.frontend.ast.Role.VAR_NAME, kqtc.frontend.parser.ident(p))
+    p.consume(kqtc.frontend.token.TokenKind.COLON)
+    p.attach(x, kqtc.frontend.ast.Role.NAME, kqtc.frontend.parser.ident(p))
+    if p.at(kqtc.frontend.token.TokenKind.IS) {
+        p.consume(kqtc.frontend.token.TokenKind.IS)
+    } else if p.at(kqtc.frontend.token.TokenKind.ISFROM) {
+        p.consume(kqtc.frontend.token.TokenKind.ISFROM)
+        p.flag(x, kqtc.frontend.ast.Attr.ISFROM)
+    } else {
+        p.fail(kqtc.frontend.errors.EXPECTED_TOKEN, "expected `is` or `isfrom` before the extended type, found " + p.describe_current())
+    }
+    p.attach(x, kqtc.frontend.ast.Role.TYPE, kqtc.frontend.parser.parse_type(p))
+    // `, T isfrom Equatable<T>`: constraints on the parameters the extended type introduces,
+    // written as a generic function's are; a method applies only to a type that meets them.
+    if p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+        kqtc.frontend.parser.type_param_list(p, x, kqtc.frontend.ast.Role.TYPE_PARAMS)
+    }
+    _ = p.consume_rangle()
+    // `implements I, J`: the interfaces the extended type holds for a constraint.
+    if p.at(kqtc.frontend.token.TokenKind.IDENT) and p.t.cur_text == "implements" {
+        p.next()
+        while true {
+            var held : int32 = kqtc.frontend.parser.parent(p)
+            p.flag(held, kqtc.frontend.ast.Attr.IMPLEMENTS)
+            p.attach(x, kqtc.frontend.ast.Role.EXTENDS, held)
+            if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+                break
+            }
+        }
+    }
+    p.mark(x, kqtc.frontend.ast.Attr.BEGIN)
+    p.consume(kqtc.frontend.token.TokenKind.LBRACE)
+    var body : int32 = p.here(kqtc.frontend.ast.NodeKind.BLOCK)
+    p.attach(x, kqtc.frontend.ast.Role.BLOCK, body)
+    while not p.at(kqtc.frontend.token.TokenKind.RBRACE) {
+        if p.at(kqtc.frontend.token.TokenKind.OPERATOR) {
+            kqtc.frontend.parser.operator_decl(p, body)
+        } else {
+            kqtc.frontend.parser.function_decl(p, body, exported, false, false, kqtc.frontend.ast.Role.DECLARATIONS)
+        }
+    }
+    p.consume(kqtc.frontend.token.TokenKind.RBRACE)
+    p.tree.set_flag(x, kqtc.frontend.ast.Attr.EXPORT, exported)
+    p.mark(x, kqtc.frontend.ast.Attr.END)
+    p.attach(owner, kqtc.frontend.ast.Role.DECLARATIONS, x)
+}
+
+/#
+`struct [<name>] [<type params>] { <field>, ... }`. With `type_or_decl`
+(after `typedef`), a struct with no body is a type reference: returns a
+`type_struct` node instead. Attached to `owner` unless it is -1.
+#/
+fn struct_decl(var p : Parser, owner : int32, type_or_decl : bool, exported : bool, role : enum kqtc.frontend.ast.Role) -> int32 {
+    var s : int32 = p.here(kqtc.frontend.ast.NodeKind.STRUCT_DECL)
+    p.take_doc(s)
+    p.consume(kqtc.frontend.token.TokenKind.STRUCT)
+    var name : int32 = -1
+    if p.at(kqtc.frontend.token.TokenKind.IDENT) {
+        name = kqtc.frontend.parser.path(p, false)
+        kqtc.frontend.parser._extern_key(p, s, "type", kqtc.frontend.parser.dotted(p, name))
+    }
+    var generic : bool = false
+    if p.consumed(kqtc.frontend.token.TokenKind.LT) {
+        generic = true
+        if not p.at(kqtc.frontend.token.TokenKind.IDENT) and type_or_decl {
+            // `typedef P struct Q<int32>`: a type reference with type arguments.
+            var ref : int32 = p.node(kqtc.frontend.ast.NodeKind.TYPE_STRUCT, p.tree.lines[s], p.tree.columns[s])
+            p.attach(ref, kqtc.frontend.ast.Role.NAME, name)
+            while true {
+                p.attach(ref, kqtc.frontend.ast.Role.TYPE_ARGS, kqtc.frontend.parser.parse_type(p))
+                if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+                    break
+                }
+            }
+            _ = p.consume_rangle()
+            return ref
+        }
+        kqtc.frontend.parser.type_param_list(p, s, kqtc.frontend.ast.Role.TYPE_PARAMS)
+        _ = p.consume_rangle()
+    }
+    if type_or_decl and not p.at(kqtc.frontend.token.TokenKind.LBRACE) {
+        var ref2 : int32 = p.node(kqtc.frontend.ast.NodeKind.TYPE_STRUCT, p.tree.lines[s], p.tree.columns[s])
+        p.attach(ref2, kqtc.frontend.ast.Role.NAME, name)
+        return ref2
+    }
+    p.attach(s, kqtc.frontend.ast.Role.NAME, name)
+    p.consume(kqtc.frontend.token.TokenKind.LBRACE)
+    // `struct Empty { }`: a struct may have no field.
+    while not p.at(kqtc.frontend.token.TokenKind.RBRACE) {
+        var field : int32 = p.here(kqtc.frontend.ast.NodeKind.STRUCT_FIELD)
+        // `var width : int32` is accepted as `width : int32`.
+        _ = p.consumed(kqtc.frontend.token.TokenKind.VAR)
+        p.attach(field, kqtc.frontend.ast.Role.NAME, kqtc.frontend.parser.ident(p))
+        p.consume(kqtc.frontend.token.TokenKind.COLON)
+        p.attach(field, kqtc.frontend.ast.Role.TYPE, kqtc.frontend.parser.parse_type(p))
+        p.attach(s, kqtc.frontend.ast.Role.FIELDS, field)
+        if p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+            continue
+        }
+        break
+    }
+    p.consume(kqtc.frontend.token.TokenKind.RBRACE)
+    p.tree.set_flag(s, kqtc.frontend.ast.Attr.EXPORT, exported)
+    if generic {
+        p.mark(s, kqtc.frontend.ast.Attr.END)
+    }
+    if owner >= 0 {
+        p.attach(owner, role, s)
+    }
+    return s
+}
+
+/#
+`enum [<name>] { <value> [= <expr>], ... }`. With `type_or_decl`, an enum
+with no body is a type reference: returns a `type_enum` node instead.
+#/
+fn enum_decl(var p : Parser, owner : int32, type_or_decl : bool, exported : bool, role : enum kqtc.frontend.ast.Role) -> int32 {
+    var e : int32 = p.here(kqtc.frontend.ast.NodeKind.ENUM_DECL)
+    p.take_doc(e)
+    p.consume(kqtc.frontend.token.TokenKind.ENUM)
+    var name : int32 = -1
+    if p.at(kqtc.frontend.token.TokenKind.IDENT) {
+        name = kqtc.frontend.parser.path(p, false)
+        kqtc.frontend.parser._extern_key(p, e, "type", kqtc.frontend.parser.dotted(p, name))
+    }
+    if type_or_decl and not p.at(kqtc.frontend.token.TokenKind.LBRACE) {
+        var ref : int32 = p.node(kqtc.frontend.ast.NodeKind.TYPE_ENUM, p.tree.lines[e], p.tree.columns[e])
+        p.attach(ref, kqtc.frontend.ast.Role.NAME, name)
+        return ref
+    }
+    p.attach(e, kqtc.frontend.ast.Role.NAME, name)
+    p.consume(kqtc.frontend.token.TokenKind.LBRACE)
+    while true {
+        var value : int32 = p.here(kqtc.frontend.ast.NodeKind.ENUM_VALUE)
+        p.take_doc(value)
+        p.attach(value, kqtc.frontend.ast.Role.NAME, kqtc.frontend.parser.ident(p))
+        if p.consumed(kqtc.frontend.token.TokenKind.ASSIGN) {
+            p.attach(value, kqtc.frontend.ast.Role.VALUE, kqtc.frontend.parser.value_expression(p))
+        }
+        p.attach(e, kqtc.frontend.ast.Role.VALUES, value)
+        if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+            break
+        }
+    }
+    p.consume(kqtc.frontend.token.TokenKind.RBRACE)
+    p.tree.set_flag(e, kqtc.frontend.ast.Attr.EXPORT, exported)
+    if owner >= 0 {
+        p.attach(owner, role, e)
+    }
+    return e
+}
+
+// ----- directives -----
+
+/# Whether `key` is an annotation of the language (spec 12.4), or one the driver writes. #/
+fn _known_directive(key : string) -> bool {
+    return key == "native" or key == "extern" or key == "kqc_def" or key == "require" or key.starts_with("koloq_")
+}
+
+/# `# <key> ( [<name> [= <literal>], ...] )`: recorded for the declarations that follow, and kept in the tree. #/
+fn directive_decl(var p : Parser, owner : int32, role : enum kqtc.frontend.ast.Role) {
+    var d : int32 = p.here(kqtc.frontend.ast.NodeKind.DIRECTIVE_DECL)
+    p.consume(kqtc.frontend.token.TokenKind.HASH)
+    var known_at : bool = p.at(kqtc.frontend.token.TokenKind.IDENT) and not kqtc.frontend.parser._known_directive(p.t.cur_text)
+    if known_at {
+        // A word that binds nothing, said at once (spec 12.4).
+        p.report(kqtc.frontend.errors.UNEXPECTED_TOKEN, "unknown annotation `#" + p.t.cur_text + "`: `#native`, `#extern`, `#kqc_def` or `#require`")
+    }
+    var key : int32 = kqtc.frontend.parser.ident(p)
+    p.tree.set_extra_text(d, kqtc.frontend.ast.Attr.KEY, kqtc.frontend.parser.dotted(p, key))
+    p.consume(kqtc.frontend.token.TokenKind.LPAREN)
+    if not p.consumed(kqtc.frontend.token.TokenKind.RPAREN) {
+        while true {
+            var a : int32 = p.here(kqtc.frontend.ast.NodeKind.ARGUMENT)
+            p.tree.texts[a] = kqtc.frontend.parser.dotted(p, kqtc.frontend.parser.ident(p))
+            if p.consumed(kqtc.frontend.token.TokenKind.ASSIGN) {
+                var value : int32 = kqtc.frontend.parser.literal(p)
+                if value < 0 {
+                    p.fail(kqtc.frontend.errors.EXPECTED_LITERAL, "a directive argument's value must be a literal, found " + p.describe_current())
+                }
+                p.attach(a, kqtc.frontend.ast.Role.VALUE, value)
+            }
+            p.attach(d, kqtc.frontend.ast.Role.VALUES, a)
+            if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+                break
+            }
+        }
+        p.consume(kqtc.frontend.token.TokenKind.RPAREN)
+    }
+    p.directives.append(d)
+    p.attach(owner, role, d)
+}
+
+/# The value node of the argument `name` of directive `d`, or -1. #/
+fn directive_value(var p : Parser, d : int32, name : string) -> int32 {
+    var c : int32 = p.tree.firsts[d]
+    while c >= 0 {
+        if p.tree.texts[c] == name {
+            return p.tree.child(c, kqtc.frontend.ast.Role.VALUE)
+        }
+        c = p.tree.nexts[c]
+    }
+    return -1
+}
+
+/# The first pending directive `key` whose argument `arg` has the value `value`, or -1. #/
+fn directive_find(var p : Parser, key : string, arg : string, value : string) -> int32 {
+    var i : int32 = 0
+    while i < p.directives.len() {
+        var d : int32 = p.directives[i]
+        if p.tree.extra_text(d, kqtc.frontend.ast.Attr.KEY) == key {
+            var v : int32 = kqtc.frontend.parser.directive_value(p, d, arg)
+            if v >= 0 and p.tree.texts[v] == value {
+                return d
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# The last pending directive `key`, or -1. #/
+fn directive_last(var p : Parser, key : string) -> int32 {
+    var i : int32 = p.directives.len() - 1
+    while i >= 0 {
+        if p.tree.extra_text(p.directives[i], kqtc.frontend.ast.Attr.KEY) == key {
+            return p.directives[i]
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+/# Bind directive `d`: it no longer applies to later declarations. #/
+fn directive_remove(var p : Parser, d : int32) {
+    var kept : array<int32> = []
+    var removed : bool = false
+    var i : int32 = 0
+    while i < p.directives.len() {
+        if p.directives[i] == d and not removed {
+            removed = true
+        } else {
+            kept.append(p.directives[i])
+        }
+        i = i + 1
+    }
+    p.directives = kept
+}
+
+/# An `#extern(<arg>="<name>", key="...")` directive for `name` gives `n` its external key. #/
+fn _extern_key(var p : Parser, n : int32, arg : string, name : string) {
+    var ext : int32 = kqtc.frontend.parser.directive_find(p, "extern", arg, name)
+    if ext >= 0 {
+        var key : int32 = kqtc.frontend.parser.directive_value(p, ext, "key")
+        if key >= 0 {
+            kqtc.frontend.parser._set_external_key(p, n, p.tree.texts[key])
+        }
+    }
+}
+
+fn _set_external_key(var p : Parser, n : int32, key : string) {
+    p.flag(n, kqtc.frontend.ast.Attr.EXTERNAL)
+    p.tree.set_extra_text(n, kqtc.frontend.ast.Attr.EXTERNAL_KEY, key)
+}
+
+/#
+Whether the name of the method that starts here is written after the interface it
+implements (`fn cart_api.v2.CartApi.total(`, `fn Ordered<Weight>.less(`): a `.` before its
+`(`, past the `<...>` of a generic interface. Reads ahead, and goes back.
+#/
+fn _explicit_ahead(var p : Parser) -> bool {
+    if not p.at(kqtc.frontend.token.TokenKind.IDENT) {
+        return false
+    }
+    var saved : TokenState = p.save()
+    var dotted : bool = false
+    var guard : int32 = 0
+    p.next()
+    while guard < 512 {
+        guard = guard + 1
+        if p.at(kqtc.frontend.token.TokenKind.DOT) {
+            dotted = true
+            p.next()
+            if not p.at(kqtc.frontend.token.TokenKind.IDENT) {
+                break
+            }
+            p.next()
+        } else if p.at(kqtc.frontend.token.TokenKind.LT) {
+            // the type arguments of a generic interface, or a generic method's parameters
+            var depth : int32 = 0
+            while guard < 512 {
+                guard = guard + 1
+                if p.at(kqtc.frontend.token.TokenKind.LT) {
+                    depth = depth + 1
+                } else if p.at(kqtc.frontend.token.TokenKind.GT) {
+                    depth = depth - 1
+                } else if p.at(kqtc.frontend.token.TokenKind.SHR) {
+                    depth = depth - 2
+                } else if p.at(kqtc.frontend.token.TokenKind.EOF) or p.at(kqtc.frontend.token.TokenKind.LPAREN) {
+                    break
+                }
+                p.next()
+                if depth <= 0 {
+                    break
+                }
+            }
+            if not p.at(kqtc.frontend.token.TokenKind.DOT) {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    p.restore(saved)
+    return dotted
+}
+
+/#
+The interface of an explicit implementation, as a type: the parts of its path up to the
+name of the method (the identifier before `(`), and the type arguments of a generic one.
+Leaves the parser on the method's name.
+#/
+fn _explicit_interface(var p : Parser) -> int32 {
+    var u : int32 = p.here(kqtc.frontend.ast.NodeKind.TYPE_USER)
+    var path : int32 = p.here(kqtc.frontend.ast.NodeKind.IDENT)
+    p.attach(u, kqtc.frontend.ast.Role.NAME, path)
+    while p.at(kqtc.frontend.token.TokenKind.IDENT) and not p.peek_is(kqtc.frontend.token.TokenKind.LPAREN) {
+        p.attach(path, kqtc.frontend.ast.Role.PARTS, p.tree.add_text(kqtc.frontend.ast.NodeKind.NAME, p.t.cur_line, p.t.cur_column, p.t.cur_text))
+        p.consume(kqtc.frontend.token.TokenKind.IDENT)
+        if p.consumed(kqtc.frontend.token.TokenKind.LT) {
+            while true {
+                p.attach(u, kqtc.frontend.ast.Role.TYPE_ARGS, kqtc.frontend.parser.parse_type(p))
+                if not p.consumed(kqtc.frontend.token.TokenKind.COMMA) {
+                    break
+                }
+            }
+            _ = p.consume_rangle()
+            p.consume(kqtc.frontend.token.TokenKind.DOT)
+            break
+        }
+        p.consume(kqtc.frontend.token.TokenKind.DOT)
+    }
+    return u
+}
+

@@ -1,0 +1,328 @@
+/#
+Tests of the toolchain verification (Policy A): detect on PATH, verify against
+`[toolchain]` (`kqtc.pkg.toolchain`).
+
+
+The reference's `detect(search_path=...)` takes the search path; the native `detect()`
+reads `PATH`, so each case sets `PATH` to its fake bin directory for the call and
+restores it. `satisfies` and `verify` take the manifest whose `[toolchain].required` the
+reference's `ToolchainRequirement` carried.
+#/
+program toolchain_test
+
+import os
+import fs
+import fs.temp
+import io.file
+import process
+import test
+import semver
+import kqtc.abi
+import kqtc.pkg.errors
+import kqtc.pkg.manifest
+import kqtc.pkg.toolchain
+
+const TOOLS : string = "kqc kqa kql kqvm"
+
+/#
+The fake tool's file name: `name`; under Windows `name.cmd`, a batch file the system
+starts and PATHEXT finds (an extension-less `#!/bin/sh` script is no program there).
+#/
+fn _tool_file(name : string) -> string {
+    if os.platform() == "windows" {
+        return name + ".cmd"
+    }
+    return name
+}
+
+fn _write_tool(directory : string, name : string, version_line : string) {
+    var script : string = directory + "/" + _tool_file(name)
+    if os.platform() == "windows" {
+        io.file.write_file(script, "@echo {version_line}\r\n")
+        return
+    }
+    io.file.write_file(script, "#!/bin/sh\necho '{version_line}'\n")
+    _ = process.Command.create("/bin/chmod").args(["755", script]).stdin(process.Stdio.NULL).output()
+}
+
+/# A fresh `<tmp>/bin` holding the four tools, each reporting `<tool> 0.2.4`. #/
+fn _fake_toolchain(tmp : string) -> string {
+    var bindir : string = tmp + "/bin"
+    fs.mkdir_all(bindir)
+    for var tool in TOOLS.split(" ") {
+        _write_tool(bindir, tool, "{tool} 0.2.4")
+    }
+    return bindir
+}
+
+/# A build is keyed by the ABI identity the VM gives (`kqvm --abi`), by the version alone when it gives none. #/
+fn test_a_build_is_keyed_by_the_abi_identity() {
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = kqtc.pkg.toolchain.ToolchainIdentity(semver.parse("1.0.0-beta.5+b18.dev"), ["", "", "", ""], "")
+    test.assert_eq<string>(identity.build_key(), "1.0.0-beta.5")
+    identity.set_abi("1.0.0-beta.5+f3")
+    test.assert_eq<string>(identity.build_key(), "1.0.0-beta.5+f3")
+    test.assert_eq<string>(identity.version_key(), "1.0.0-beta.5")
+    // a reduced identity: a key without `;`, which separates the paths of a list under Windows
+    identity.set_abi("1+f8;1.0.0-rc.1")
+    test.assert_eq<string>(identity.build_key(), "1+f8_1.0.0-rc.1")
+    identity.set_abi("1+f8;1.0.0")
+    test.assert_eq<string>(identity.build_key(), "1+f8_1.0.0")
+}
+
+/# A runtime whose VM prints a reduced identity is named by it, with the prefix of a reduced one: the
+   version alone would name it as a beta's. #/
+fn test_a_reduced_identity_names_the_runtime() {
+    var tmp : string = fs.temp.create_dir_path("toolchain_reduced_", "", "")
+    var nvm : string = tmp + "/" + _tool_file("kqvm")
+    if os.platform() == "windows" {
+        io.file.write_file(nvm, "@if \"%1\"==\"--abi\" (echo 1+f8;1.0.0-rc.1) else (echo kqvm 1.0.0-rc.1+b28)\r\n")
+    } else {
+        io.file.write_file(nvm, "#!/bin/sh\nif [ \"$1\" = --abi ]; then echo '1+f8;1.0.0-rc.1'; else echo 'kqvm 1.0.0-rc.1+b28'; fi\n")
+        _ = process.Command.create("/bin/chmod").args(["755", nvm]).stdin(process.Stdio.NULL).output()
+    }
+    test.assert_eq<string>(kqtc.pkg.toolchain.runtime_abi(nvm), "koloq-1+f8;1.0.0-rc.1")
+    test.assert_true(kqtc.abi.is_reduced("1+f8;1.0.0-rc.1") and not kqtc.abi.is_reduced("1.0.0-beta.6+f8") and not kqtc.abi.is_reduced("1+f8;1.0") and not kqtc.abi.is_reduced("x+f8;1.0.0"), "the reduced form")
+    fs.remove_dir(tmp, true)
+}
+
+/# `detect()` with `PATH` set to `search_path`; the error's message in `problem[0]`. #/
+fn _detect(search_path : string, var problem : array<string, 0>) -> kqtc.pkg.toolchain.ToolchainIdentity {
+    var saved : string = os.get_env_or("PATH", "")
+    os.set_env("PATH", search_path)
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = kqtc.pkg.toolchain.ToolchainIdentity(semver.parse("0.0.0"), ["", "", "", ""], "")
+    try {
+        identity = kqtc.pkg.toolchain.detect()
+    } catch (e : kqtc.pkg.errors.ToolchainException) {
+        problem.append(e.message)
+    }
+    os.set_env("PATH", saved)
+    return identity
+}
+
+fn _detect_ok(search_path : string) -> kqtc.pkg.toolchain.ToolchainIdentity {
+    var problem : array<string, 0> = []
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = _detect(search_path, problem)
+    test.assert_eq<int32>(problem.len(), 0)
+    return identity
+}
+
+fn _detect_error(search_path : string) -> string {
+    var problem : array<string, 0> = []
+    _ = _detect(search_path, problem)
+    if problem.len() == 0 {
+        return ""
+    }
+    return problem[0]
+}
+
+fn _same(v : semver.Version, text : string) -> bool {
+    return v.compare(semver.parse(text)) == root.Ordering.EQUAL
+}
+
+fn _manifest(req : string) -> kqtc.pkg.manifest.Manifest {
+    var body : string = "[package]\nname = \"app\"\nversion = \"1.0.0\"\n"
+    if req.len() > 0 {
+        body = body + "[toolchain]\nrequired = \"{req}\"\n"
+    }
+    return kqtc.pkg.manifest.Manifest.parse(body, "")
+}
+
+fn _verify_error(identity : kqtc.pkg.toolchain.ToolchainIdentity, manifest : kqtc.pkg.manifest.Manifest) -> string {
+    try {
+        kqtc.pkg.toolchain.verify(identity, manifest, "")
+    } catch (e : kqtc.pkg.errors.ToolchainException) {
+        return e.message
+    }
+    return ""
+}
+
+/#
+The reference's `check_manifest_toolchain(manifest, search_path)`: there is no exported
+native function of that name; the build's `_check_toolchain` is `detect()` then
+`verify(identity, manifest, "")`, composed here. The error's message in `problem[0]`.
+#/
+fn _check_manifest_toolchain(manifest : kqtc.pkg.manifest.Manifest, search_path : string, var problem : array<string, 0>) -> kqtc.pkg.toolchain.ToolchainIdentity {
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = _detect(search_path, problem)
+    if problem.len() == 0 {
+        var message : string = _verify_error(identity, manifest)
+        if message.len() > 0 {
+            problem.append(message)
+        }
+    }
+    return identity
+}
+
+// --- detect ---
+
+fn test_detect_parses_version_and_paths() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var bindir : string = _fake_toolchain(tmp)
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = _detect_ok(bindir)
+    test.assert_true(_same(identity.version(), "0.2.4"), "version 0.2.4, got {identity.version().to_string()}")
+    test.assert_eq<string>(identity.nxc_path(), bindir + "/" + _tool_file("kqc"))
+    test.assert_eq<string>(identity.nxa_path(), bindir + "/" + _tool_file("kqa"))
+    test.assert_eq<string>(identity.nxl_path(), bindir + "/" + _tool_file("kql"))
+    test.assert_eq<string>(identity.kqvm_path(), bindir + "/" + _tool_file("kqvm"))
+    // The reference's `"kqc, kqa, kql, kqvm on PATH" in str(identity)`: the native identity
+    // has no textual form (no `to_string`), so that part is not checked.
+    fs.remove_dir(tmp, true)
+}
+
+fn test_detect_reports_missing_binaries() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var bindir : string = tmp + "/bin"
+    fs.mkdir_all(bindir)
+    _write_tool(bindir, "kqc", "kqc 0.2.4")
+    var message : string = _detect_error(bindir)
+    test.assert_true(message.contains("kqa") and message.contains("kql") and message.contains("kqvm"), "names the missing tools: {message}")
+    var marker : string = "not found on PATH:"
+    var at : int32 = message.find(marker)
+    test.assert_true(at >= 0, "'{marker}' in: {message}")
+    var rest : string = message.substring(at + marker.len(), message.len())
+    var dash : int32 = rest.find("—")
+    if dash >= 0 {
+        rest = rest.substring(0, dash)
+    }
+    test.assert_false(rest.contains("kqc"), "kqc is not listed missing: {message}")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_detect_rejects_unparseable_version() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var bindir : string = tmp + "/bin"
+    fs.mkdir_all(bindir)
+    for var tool in TOOLS.split(" ") {
+        _write_tool(bindir, tool, "banana")
+    }
+    var message : string = _detect_error(bindir)
+    test.assert_true(message.contains("could not parse a version"), "got: {message}")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_detect_tolerates_extra_text_around_version() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var bindir : string = tmp + "/bin"
+    fs.mkdir_all(bindir)
+    for var tool in TOOLS.split(" ") {
+        _write_tool(bindir, tool, "Koloq toolchain, version 1.2.3 (build abc)")
+    }
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = _detect_ok(bindir)
+    test.assert_true(_same(identity.version(), "1.2.3"), "version 1.2.3, got {identity.version().to_string()}")
+    fs.remove_dir(tmp, true)
+}
+
+// --- satisfies / verify ---
+
+fn test_satisfies() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = _detect_ok(_fake_toolchain(tmp))
+    test.assert_true(kqtc.pkg.toolchain.satisfies(identity, _manifest(">=0.2.0,<0.3.0")), ">=0.2.0,<0.3.0")
+    test.assert_false(kqtc.pkg.toolchain.satisfies(identity, _manifest(">=0.3.0")), ">=0.3.0")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_unconstrained_requirement_always_satisfied() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = _detect_ok(_fake_toolchain(tmp))
+    test.assert_true(kqtc.pkg.toolchain.satisfies(identity, _manifest("")), "no [toolchain].required")
+    test.assert_eq<string>(_verify_error(identity, _manifest("")), "")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_verify_distinguishes_declared_from_resolved() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = _detect_ok(_fake_toolchain(tmp))
+    var message : string = _verify_error(identity, _manifest(">=0.3.0,<0.4.0"))
+    test.assert_true(message.contains("required") and message.contains(">=0.3.0,<0.4.0"), "declared: {message}")
+    test.assert_true(message.contains("resolved") and message.contains("0.2.4"), "resolved: {message}")
+    fs.remove_dir(tmp, true)
+}
+
+// --- check_manifest_toolchain ---
+
+fn test_check_manifest_toolchain_pass() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var problem : array<string, 0> = []
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = _check_manifest_toolchain(_manifest(">=0.2.0,<0.3.0"), _fake_toolchain(tmp), problem)
+    test.assert_eq<int32>(problem.len(), 0)
+    test.assert_true(_same(identity.version(), "0.2.4"), "version 0.2.4")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_check_manifest_toolchain_no_requirement() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var problem : array<string, 0> = []
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = _check_manifest_toolchain(_manifest(""), _fake_toolchain(tmp), problem)
+    test.assert_eq<int32>(problem.len(), 0)
+    test.assert_true(_same(identity.version(), "0.2.4"), "version 0.2.4")
+    fs.remove_dir(tmp, true)
+}
+
+fn test_check_manifest_toolchain_mismatch() {
+    var tmp : string = fs.temp.create_dir_path("pkgtest_")
+    var problem : array<string, 0> = []
+    _ = _check_manifest_toolchain(_manifest(">=1.0.0"), _fake_toolchain(tmp), problem)
+    test.assert_eq<int32>(problem.len(), 1)
+    fs.remove_dir(tmp, true)
+}
+
+// --- real toolchain (best-effort) ---
+
+/#
+The repository's own toolchain, if one is on `PATH`. The test binary does not know
+the repository: `detect()` runs on the `PATH` the suite runs with; without
+a toolchain there the case passes. With one, the version detected
+is the one `kqc --version` prints as its second word.
+
+#/
+fn test_detect_real_repo_toolchain() {
+    var problem : array<string, 0> = []
+    var identity : kqtc.pkg.toolchain.ToolchainIdentity = _detect(os.get_env_or("PATH", ""), problem)
+    if problem.len() > 0 {
+        return
+    }
+    var out : process.Output = process.Command.create(identity.nxc_path()).arg("--version").stdin(process.Stdio.NULL).output()
+    var words : array<string, 0> = process.stdout_string(out).trim().split(" ")
+    test.assert_true(words.len() >= 2, "kqc --version: {process.stdout_string(out)}")
+    test.assert_true(_same(identity.version(), words[1]), "{identity.version().to_string()} == {words[1]}")
+}
+
+// Another build of the compiler, at the same version and ABI: another fingerprint, so what it
+// made is not taken again from the store or a package's fingerprint.
+fn test_compiler_fingerprint_follows_the_compiler() {
+    var dir : string = fs.temp.create_dir_path("compilerfp_")
+    fs.mkdir_all(dir + "/a/kqx")
+    fs.mkdir_all(dir + "/b/kqx")
+    io.file.write_file(dir + "/a/kqc", "launcher")
+    io.file.write_file(dir + "/b/kqc", "launcher")
+    io.file.write_file(dir + "/a/kqx/kqc.kqx", "one build")
+    io.file.write_file(dir + "/b/kqx/kqc.kqx", "another build")
+    var a : string = kqtc.pkg.toolchain.compiler_fingerprint(dir + "/a/kqc")
+    var b : string = kqtc.pkg.toolchain.compiler_fingerprint(dir + "/b/kqc")
+    test.assert_eq<int32>(a.len(), 13)
+    test.assert_true(a.starts_with("c"), a)
+    test.assert_ne<string>(a, b)
+    test.assert_eq<string>(kqtc.pkg.toolchain.compiler_fingerprint(dir + "/a/kqc"), a)
+    fs.remove_dir(dir, true)
+}
+
+fn main() {
+    var suite : test.TestSuite = test.TestSuite("kqtc.pkg.toolchain")
+    suite.add("detect_parses_version_and_paths", test_detect_parses_version_and_paths)
+    suite.add("a_build_is_keyed_by_the_abi_identity", test_a_build_is_keyed_by_the_abi_identity)
+    suite.add("a_reduced_identity_names_the_runtime", test_a_reduced_identity_names_the_runtime)
+    suite.add("detect_reports_missing_binaries", test_detect_reports_missing_binaries)
+    suite.add("detect_rejects_unparseable_version", test_detect_rejects_unparseable_version)
+    suite.add("detect_tolerates_extra_text_around_version", test_detect_tolerates_extra_text_around_version)
+    suite.add("satisfies", test_satisfies)
+    suite.add("unconstrained_requirement_always_satisfied", test_unconstrained_requirement_always_satisfied)
+    suite.add("verify_distinguishes_declared_from_resolved", test_verify_distinguishes_declared_from_resolved)
+    suite.add("check_manifest_toolchain_pass", test_check_manifest_toolchain_pass)
+    suite.add("check_manifest_toolchain_no_requirement", test_check_manifest_toolchain_no_requirement)
+    suite.add("check_manifest_toolchain_mismatch", test_check_manifest_toolchain_mismatch)
+    suite.add("detect_real_repo_toolchain", test_detect_real_repo_toolchain)
+    suite.add("compiler_fingerprint_follows_the_compiler", test_compiler_fingerprint_follows_the_compiler)
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add_suite(suite)
+    os.exit(runner.run_and_report())
+}

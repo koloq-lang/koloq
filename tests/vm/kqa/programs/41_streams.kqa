@@ -1,0 +1,297 @@
+; Streams (`stream<T>`): an actor method gives values with stream_yield to the reader of its
+; async call, which takes them in order with stream_next (R[A] whether one came, R[A+1] the
+; value); the method's return ends the stream, its failure reaches the reader after the values
+; given before it. Past its credits (16) the producer waits for room. The reader cancels with
+; actor_future_cancel: the producer's next yield raises in it. A reader that is itself an actor
+; waits on a worker. A wait past its time limit (stream_next_within) stays valid for the next.
+; Expected: 0 1 2 3 4, then 780 (40 values, past the credits), then 7 8 and the failure, then
+; 3 values and the cancel, then 45 (an actor reads), then 6 (the producer answers again),
+; then the time limit and 5, then 0 8 9 (drop-oldest). A stream is cold: its method runs from its
+; first read.
+.export main
+.extern native io_println fn
+.extern native convert_to_radix fn
+.extern native actor_future_cancel fn
+.extern koloq_actor type
+.extern koloq_exception type
+.type
+    IntStream : stream<int32>
+    Gen : actor class extends koloq_actor {
+        private dummy : int32,
+        public virtual @count : fn(ptr, int32) -> IntStream,
+        public virtual @fail : fn(ptr, int32) -> IntStream,
+        public virtual @forever : fn(ptr) -> IntStream,
+        public virtual @late : fn(ptr) -> IntStream,
+        public virtual @ping : fn(ptr) -> int32
+    }
+    Dropper : actor class extends koloq_actor {
+        private dummy : int32,
+        public virtual @count : fn(ptr, int32) -> IntStream,
+        public virtual @ping : fn(ptr) -> int32
+    }
+    Reader : actor class extends koloq_actor {
+        private dummy : int32,
+        public virtual @sum : fn(ptr, Gen, int32) -> int64
+    }
+.text
+    .fn show(n : int64)
+    .text
+        mov r2, n
+        mov r3, 10
+        calln r1, convert_to_radix, 2
+        mov r5, (string) r1
+        calln r4, io_println, 1
+        ret
+    .end
+
+    .fn say(s : string)
+    .text
+        mov r2, s
+        calln r1, io_println, 1
+        ret
+    .end
+
+    ; 0, 1, ..., n - 1
+    .fn Gen@count(self : Gen, n : int32) -> IntStream
+    .local
+        i : int32
+    .text
+        mov i, 0
+    again:
+        jge i, n, done
+        mov (int32) r3, i
+        stream_yield r3
+        add i, i, 1
+        jmp again
+    done:
+        ret
+    .end
+
+    ; 7, 8, ... (n values), then a failure
+    .fn Gen@fail(self : Gen, n : int32) -> IntStream
+    .local
+        i : int32
+    .text
+        mov i, 0
+    again:
+        jge i, n, boom
+        add (int32) r3, i, 7
+        stream_yield r3
+        add i, i, 1
+        jmp again
+    boom:
+        newobj r4, koloq_exception
+        throw r4
+    .end
+
+    ; values without end: only a cancel ends it
+    .fn Gen@forever(self : Gen) -> IntStream
+    .local
+        i : int32
+    .text
+        mov i, 0
+    again:
+        mov (int32) r3, i
+        stream_yield r3
+        add i, i, 1
+        jmp again
+    .end
+
+    ; a value after a long computation
+    .fn Gen@late(self : Gen) -> IntStream
+    .local
+        i : int64
+    .text
+        mov i, 0
+    spin:
+        jge i, 30000000, give
+        add i, i, 1
+        jmp spin
+    give:
+        mov (int32) r3, 5
+        stream_yield r3
+        ret
+    .end
+
+    ; 0, 1, ..., n - 1 into 2 credits that drop the oldest (runtime/dropper.actor)
+    .fn Dropper@count(self : Dropper, n : int32) -> IntStream
+    .local
+        i : int32
+    .text
+        mov i, 0
+    again:
+        jge i, n, done
+        mov (int32) r3, i
+        stream_yield r3
+        add i, i, 1
+        jmp again
+    done:
+        ret
+    .end
+
+    .fn Dropper@ping(self : Dropper) -> int32
+    .text
+        mov r1, 1
+        ret r1
+    .end
+
+    .fn Gen@ping(self : Gen) -> int32
+    .text
+        mov r1, 6
+        ret r1
+    .end
+
+    ; an actor reads a stream: the sum of 0 .. n - 1
+    .fn Reader@sum(self : Reader, g : Gen, n : int32) -> int64
+    .local
+        total : int64
+    .text
+        mov total, 0
+        mov (Gen) r5, g
+        mov (int32) r6, n
+        actor_call_async r5, Gen.count, 1
+        mov r20, r5
+    again:
+        stream_next r7, r20
+        jz r7, done
+        mov (int64) r9, (int32) r8
+        add total, total, r9
+        jmp again
+    done:
+        ret total
+    .end
+
+    .fn main()
+    .local
+        g : Gen
+        rd : Reader
+        dr : Dropper
+        total : int64
+        seen : int32
+    .text
+        actor_spawn g, Gen, 0
+        actor_spawn rd, Reader, 0
+        ; 1. five values, then the end
+        mov (Gen) r5, g
+        mov (int32) r6, 5
+        actor_call_async r5, Gen.count, 1
+        mov r20, r5
+    one:
+        stream_next r7, r20
+        jz r7, one_done
+        mov (int64) r11, (int32) r8
+        callk r10, show, 1
+        jmp one
+    one_done:
+        ; 2. forty values: the producer runs past its credits and waits for room
+        mov total, 0
+        mov (Gen) r5, g
+        mov (int32) r6, 40
+        actor_call_async r5, Gen.count, 1
+        mov r20, r5
+    two:
+        stream_next r7, r20
+        jz r7, two_done
+        mov (int64) r9, (int32) r8
+        add total, total, r9
+        jmp two
+    two_done:
+        mov r11, total
+        callk r10, show, 1                       ; 780
+        ; 3. two values, then the failure, raised at the next stream_next
+        mov (Gen) r5, g
+        mov (int32) r6, 2
+        actor_call_async r5, Gen.fail, 1
+        mov r20, r5
+        try failed
+    three:
+        stream_next r7, r20
+        jz r7, three_done
+        mov (int64) r11, (int32) r8
+        callk r10, show, 1
+        jmp three
+    three_done:
+        try_end
+        mov (string) r11, "ended without its failure"
+        callk r10, say, 1
+        jmp four
+    failed:
+        mov (string) r11, "the stream failed"
+        callk r10, say, 1
+        ; 4. a stream without end: three values, then the reader cancels it
+    four:
+        mov seen, 0
+        mov (Gen) r5, g
+        actor_call_async r5, Gen.forever, 0
+        mov r20, r5
+    four_next:
+        jge seen, 3, four_cancel
+        stream_next r7, r20
+        jz r7, four_cancel
+        add seen, seen, 1
+        jmp four_next
+    four_cancel:
+        mov (int64) r11, (int32) seen
+        callk r10, show, 1                       ; 3
+        mov (Gen) r11, r20
+        calln r10, actor_future_cancel, 1
+        mov (string) r11, "cancelled"
+        callk r10, say, 1
+        ; 5. an actor reads a stream on a worker
+        mov (Reader) r5, rd
+        mov (Gen) r6, g
+        mov (int32) r7, 10
+        actor_call_wait r5, Reader.sum, 2
+        mov (int64) r11, (int64) r5
+        callk r10, show, 1                       ; 45
+        ; 6. the producer answers again: its cancelled method ended
+        mov (Gen) r5, g
+        actor_call_wait r5, Gen.ping, 0
+        mov (int64) r11, (int32) r5
+        callk r10, show, 1                       ; 6
+        ; 7. a time limit passes: the wait stays valid, the value comes to the next one
+        mov (Gen) r5, g
+        actor_call_async r5, Gen.late, 0
+        mov r20, r5
+        try timed_out
+        mov (int64) r21, 1
+        stream_next_within r7, r20, r21
+        try_end
+        mov (string) r11, "no time limit"
+        callk r10, say, 1
+        jmp seven_rest
+    timed_out:
+        mov (string) r11, "timed out"
+        callk r10, say, 1
+    seven_rest:
+        stream_next r7, r20
+        mov (int64) r11, (int32) r8
+        callk r10, show, 1                       ; 5
+        stream_next r7, r20
+        jz r7, seven_end
+        mov (string) r11, "a value past the end"
+        callk r10, say, 1
+    seven_end:
+        ; 8. drop-oldest: ten values into 2 credits; the first read starts the method, which gives
+        ; the first value to it, then the rest past the reader; once it ended (its ping after it):
+        ; 0, then the last two
+        actor_spawn dr, Dropper, 0
+        mov (Dropper) r5, dr
+        mov (int32) r6, 10
+        actor_call_async r5, Dropper.count, 1
+        mov r20, r5
+        stream_next r7, r20
+        mov (int64) r11, (int32) r8
+        callk r10, show, 1                       ; 0
+        mov (Dropper) r5, dr
+        actor_call_wait r5, Dropper.ping, 0
+    eight:
+        stream_next r7, r20
+        jz r7, eight_done
+        mov (int64) r11, (int32) r8
+        callk r10, show, 1                       ; 8, 9
+        jmp eight
+    eight_done:
+        mov (int64) r12, 0
+        halt r12
+    .end

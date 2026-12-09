@@ -1,0 +1,527 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The Koloq parser: tokens to syntax tree.
+
+A recursive-descent parser, deterministic step for
+step — grammar, precedence levels, the order in which it builds each node and
+its parts, and the rewrites it makes (a synthetic `__chain_tmp_N` variable
+holding a literal, cast or parenthesized expression that a `.member` or `[i]`
+follows) — so that the same tokens always build the same tree.
+
+It reads a current token and one token of lookahead; comments are skipped
+between them, a doc-comment being kept until the next declaration takes it. A
+syntax error is reported to the diagnostic bag and raised as a `ParseError`,
+caught at fixed places (a statement, a
+member, a declaration), which skip to the next line and carry on.
+
+@since 1.0
+#/
+module kqtc.frontend.parser
+
+import root
+import kqtc.diag.span
+import kqtc.diag.diagnostic
+import kqtc.frontend.token
+import kqtc.frontend.ast
+import kqtc.frontend.errors
+
+/# Raised on a syntax error; the error itself is already in the bag. #/
+export class ParseError extends Exception {
+    fn init(message : string) {
+        super.init()
+        self.message = message
+    }
+}
+
+/# The parser's position in the token stream, saved and restored around a trial parse. #/
+export class TokenState {
+    var cur_pos : int32
+    var cur_kind : enum kqtc.frontend.token.TokenKind
+    var cur_text : string
+    var cur_line : int32
+    var cur_column : int32
+    var peek_pos : int32
+    var peek_kind : enum kqtc.frontend.token.TokenKind
+    var peek_text : string
+    var peek_line : int32
+    var peek_column : int32
+
+    fn init() var {
+        self.cur_pos = 0
+        self.cur_kind = kqtc.frontend.token.TokenKind.NONE
+        self.cur_text = ""
+        self.cur_line = 0
+        self.cur_column = 0
+        self.peek_pos = 0
+        self.peek_kind = kqtc.frontend.token.TokenKind.NONE
+        self.peek_text = ""
+        self.peek_line = 0
+        self.peek_column = 0
+    }
+}
+
+export class Parser {
+    var file : string
+    var tokens : kqtc.frontend.token.Tokens
+    var tree : kqtc.frontend.ast.Ast
+    var bag : kqtc.diag.diagnostic.DiagnosticBag
+    /# The root node, and the module declaration the file declares (-1 when none). #/
+    var root : int32
+    var module_node : int32
+    var module_full_name : string
+    var program_node : int32
+    /# The current token and the lookahead token. #/
+    var t : TokenState
+    /# A doc-comment read since the last declaration took one. #/
+    var has_doc : bool
+    /# The line of the token consumed last: where a call's `)` is. #/
+    var last_line : int32
+    var doc_text : string
+    var doc_line : int32
+    var doc_column : int32
+    /# The innermost statement blocks being parsed (for the chain-head rewrite). #/
+    var block_stack : array<int32>
+    /#
+     Inside an expression that runs only sometimes or again and again -- a branch of `? :`, the
+     right operand of `and`, `or` and `??`, a `while` condition, a `match` guard or the value of
+     a case --: a chain head that computes (a cast, a parenthesized expression) gets its value in
+     that part (`kqtc.frontend.ast.Attr.LAZY_ROOT`), not before the statement.
+    #/
+    var lazy_depth : int32
+    /# The chain-head variables taken out in such a part, not yet given the part that computes them. #/
+    var lazy_pending : array<int32>
+    /# Inside a constant -- a `const`, a default value, a `match` pattern --: no chain-head rewrite. #/
+    var constant_depth : int32
+    var chain_counter : int32
+    /#
+     Reading the tags of a formatted string: the variables of the chain-head
+     rewrite are kept in `deferred` (each followed by its block), declared once
+     every tag is read.
+    #/
+    var deferring : bool
+    var deferred : array<int32>
+    /# Where the declaration or statement of a block being parsed starts: where a chain-head variable is declared. #/
+    var item_line : int32
+    var item_column : int32
+    /# The directives read and not yet bound to a declaration. #/
+    var directives : array<int32>
+    var kind_names : array<string>
+    /# The first piece of each `partial class`, by its block and name (`<block>:<name>`); whether a piece of it carried the header. #/
+    var partials : map<string, int32>
+    var partial_header : map<string, bool>
+    /# Whether the members being read are an interface's: a method there has no body. #/
+    var in_interface : bool
+    /# The class about to be parsed was written `abstract` (set at the top level, read by `class_decl`). #/
+    var next_abstract : bool
+    /# The expression being read is followed by a block (the condition of an `if`, a `while`, what a `for` walks):
+       a `{` after a path opens that block, never the literal of a case (`if k == T.A { }`). #/
+    var before_block : bool
+
+    fn init(file : string, tokens : kqtc.frontend.token.Tokens, var bag : kqtc.diag.diagnostic.DiagnosticBag) var {
+        self.file = file
+        self.tokens = tokens
+        self.tree = kqtc.frontend.ast.Ast()
+        // About two nodes per token in real code.
+        self.tree.reserve(tokens.count() * 2 + 16)
+        self.bag = bag
+        self.root = -1
+        self.module_node = -1
+        self.module_full_name = ""
+        self.program_node = -1
+        self.t = TokenState()
+        self.has_doc = false
+        self.last_line = 0
+        self.doc_text = ""
+        self.doc_line = 0
+        self.doc_column = 0
+        self.block_stack = []
+        self.lazy_depth = 0
+        self.lazy_pending = []
+        self.constant_depth = 0
+        self.chain_counter = 0
+        self.deferring = false
+        self.deferred = []
+        self.item_line = 0
+        self.item_column = 0
+        self.directives = []
+        self.kind_names = kqtc.frontend.token.kind_names()
+        self.partials = {}
+        self.partial_header = {}
+        self.in_interface = false
+        self.before_block = false
+        self.next_abstract = false
+        self.next()
+        self.next()
+    }
+
+    // ----- tokens -----
+
+    /# Move the lookahead to the next token (comments included); EOF past the end. #/
+    fn next_peek() var {
+        if self.t.peek_pos >= self.tokens.count() {
+            self.t.peek_kind = kqtc.frontend.token.TokenKind.EOF
+            self.t.peek_text = ""
+            self.t.peek_line = self.t.cur_line
+            self.t.peek_column = self.t.cur_column
+            return
+        }
+        var i : int32 = self.t.peek_pos
+        self.t.peek_kind = self.tokens.kinds[i]
+        self.t.peek_text = self.tokens.texts[i]
+        self.t.peek_line = self.tokens.lines[i]
+        self.t.peek_column = self.tokens.columns[i]
+        self.t.peek_pos = i + 1
+    }
+
+    /# Advance one token, skipping comments; a doc-comment skipped is kept, a plain comment drops it. #/
+    fn next() var {
+        self.last_line = self.t.cur_line
+        self.t.cur_kind = self.t.peek_kind
+        self.t.cur_text = self.t.peek_text
+        self.t.cur_line = self.t.peek_line
+        self.t.cur_column = self.t.peek_column
+        self.t.cur_pos = self.t.peek_pos
+        self.next_peek()
+        while self.t.peek_kind == kqtc.frontend.token.TokenKind.COMMENT or self.t.peek_kind == kqtc.frontend.token.TokenKind.MARKDOWN {
+            if self.t.peek_kind == kqtc.frontend.token.TokenKind.MARKDOWN {
+                self.has_doc = true
+                self.doc_text = self.t.peek_text
+                self.doc_line = self.t.peek_line
+                self.doc_column = self.t.peek_column
+            } else {
+                self.has_doc = false
+            }
+            self.next_peek()
+        }
+    }
+
+    /# The kind of the token after the lookahead, comments skipped: the third token from here. #/
+    fn kind_after_peek() -> enum kqtc.frontend.token.TokenKind {
+        var i : int32 = self.t.peek_pos
+        while i < self.tokens.count() {
+            var k : enum kqtc.frontend.token.TokenKind = self.tokens.kinds[i]
+            if k != kqtc.frontend.token.TokenKind.COMMENT and k != kqtc.frontend.token.TokenKind.MARKDOWN {
+                return k
+            }
+            i = i + 1
+        }
+        return kqtc.frontend.token.TokenKind.EOF
+    }
+
+    fn at(kind : enum kqtc.frontend.token.TokenKind) -> bool {
+        return self.t.cur_kind == kind
+    }
+
+    fn peek_is(kind : enum kqtc.frontend.token.TokenKind) -> bool {
+        return self.t.peek_kind == kind
+    }
+
+    /# Consume the current token if it is `kind`; an error otherwise. #/
+    fn consume(kind : enum kqtc.frontend.token.TokenKind) var {
+        if self.t.cur_kind != kind {
+            self.fail(kqtc.frontend.errors.EXPECTED_TOKEN, "expected " + self.describe_kind(kind) + ", found " + self.describe_current())
+        }
+        self.next()
+    }
+
+    /# `consume`, with the right form named when the token is missing: a form of another language. #/
+    fn consume_or_suggest(kind : enum kqtc.frontend.token.TokenKind, suggestion : string) var {
+        if self.t.cur_kind != kind {
+            self.fail_suggest(kqtc.frontend.errors.EXPECTED_TOKEN, "expected " + self.describe_kind(kind) + ", found " + self.describe_current(), suggestion)
+        }
+        self.next()
+    }
+
+    /# Consume the current token if it is `kind`; whether it was. #/
+    fn consumed(kind : enum kqtc.frontend.token.TokenKind) var -> bool {
+        if self.t.cur_kind != kind {
+            return false
+        }
+        self.next()
+        return true
+    }
+
+    /#
+    Consume one `>` closing a type argument list; a `>>` is split into two:
+    the current token becomes the second `>`.
+    #/
+    fn consume_rangle() var -> bool {
+        if self.t.cur_kind == kqtc.frontend.token.TokenKind.GT {
+            self.next()
+            return true
+        }
+        if self.t.cur_kind == kqtc.frontend.token.TokenKind.SHR {
+            self.t.cur_kind = kqtc.frontend.token.TokenKind.GT
+            self.t.cur_text = ""
+            return true
+        }
+        self.fail_at(self.t.peek_line, self.t.peek_column, kqtc.frontend.errors.EXPECTED_TOKEN, "expected `>`, found " + self.describe_kind(self.t.peek_kind))
+        return false
+    }
+
+    fn save() -> TokenState {
+        var s : TokenState = TokenState()
+        s.cur_pos = self.t.cur_pos
+        s.cur_kind = self.t.cur_kind
+        s.cur_text = self.t.cur_text
+        s.cur_line = self.t.cur_line
+        s.cur_column = self.t.cur_column
+        s.peek_pos = self.t.peek_pos
+        s.peek_kind = self.t.peek_kind
+        s.peek_text = self.t.peek_text
+        s.peek_line = self.t.peek_line
+        s.peek_column = self.t.peek_column
+        return s
+    }
+
+    fn restore(s : TokenState) var {
+        self.t.cur_pos = s.cur_pos
+        self.t.cur_kind = s.cur_kind
+        self.t.cur_text = s.cur_text
+        self.t.cur_line = s.cur_line
+        self.t.cur_column = s.cur_column
+        self.restore_peek(s)
+    }
+
+    fn restore_peek(s : TokenState) var {
+        self.t.peek_pos = s.peek_pos
+        self.t.peek_kind = s.peek_kind
+        self.t.peek_text = s.peek_text
+        self.t.peek_line = s.peek_line
+        self.t.peek_column = s.peek_column
+    }
+
+    /# Take the pending doc-comment into `node` (text and position), if any. #/
+    fn take_doc(node : int32) var {
+        var had : bool = self.has_doc and self.doc_text != ""
+        self.has_doc = false
+        if had and node >= 0 {
+            self.tree.set_extra_text(node, kqtc.frontend.ast.Attr.DOC, self.doc_text)
+            self.tree.set_position(node, kqtc.frontend.ast.Attr.DOC_AT, self.doc_line, self.doc_column)
+        }
+    }
+
+    // ----- errors -----
+
+    /# Report an error at the current token and raise it. #/
+    fn fail(code : string, message : string) var {
+        self.fail_at(self.t.cur_line, self.t.cur_column, code, message)
+    }
+
+    fn fail_at(line : int32, column : int32, code : string, message : string) var {
+        self.report_at(line, column, code, message)
+        throw ParseError(message)
+    }
+
+    /# `fail`, the diagnostic with a suggestion: the form to write instead. #/
+    fn fail_suggest(code : string, message : string, suggestion : string) var {
+        var d : kqtc.diag.diagnostic.Diagnostic = kqtc.diag.diagnostic.report(self.bag, code, kqtc.diag.span.Span(self.file, self.t.cur_line, self.t.cur_column, 1), message)
+        d.set_suggestion(suggestion)
+        throw ParseError(message)
+    }
+
+    /# Report an error at the current token, and carry on. #/
+    fn report(code : string, message : string) var {
+        self.report_at(self.t.cur_line, self.t.cur_column, code, message)
+    }
+
+    fn report_at(line : int32, column : int32, code : string, message : string) var {
+        _ = kqtc.diag.diagnostic.report(self.bag, code, kqtc.diag.span.Span(self.file, line, column, 1), message)
+    }
+
+    /# After an error: skip to the first token of a later line; true when EOF is reached. #/
+    fn skip_line() var -> bool {
+        var line : int32 = self.t.cur_line
+        while self.t.cur_line == line {
+            self.next()
+            if self.at(kqtc.frontend.token.TokenKind.EOF) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /#
+    After an error in the construct begun at the token position `start` (a
+    `cur_pos`): skip to the first token of a later line that is outside every
+    brace the construct opened -- its whole body when the error is in its
+    header, not just a line, whose `}` would end the enclosing block.
+    True when EOF is reached.
+    #/
+    fn skip_construct(start : int32) var -> bool {
+        // The braces opened since the construct began, and not closed yet.
+        var depth : int32 = 0
+        var i : int32 = start - 1
+        while i >= 0 and i < self.t.cur_pos - 1 {
+            if self.tokens.kinds[i] == kqtc.frontend.token.TokenKind.LBRACE {
+                depth = depth + 1
+            } else if self.tokens.kinds[i] == kqtc.frontend.token.TokenKind.RBRACE {
+                depth = depth - 1
+            }
+            i = i + 1
+        }
+        var line : int32 = self.t.cur_line
+        var first : bool = true
+        while true {
+            if self.at(kqtc.frontend.token.TokenKind.EOF) {
+                return true
+            }
+            if depth <= 0 and self.t.cur_line != line {
+                return false
+            }
+            if depth <= 0 and not first and self.at(kqtc.frontend.token.TokenKind.RBRACE) {
+                // The `}` of the block the construct is in (`if c { x = !y }`): it is
+                // left to that block, which it ends.
+                return false
+            }
+            first = false
+            if self.at(kqtc.frontend.token.TokenKind.LBRACE) {
+                depth = depth + 1
+            } else if self.at(kqtc.frontend.token.TokenKind.RBRACE) {
+                depth = depth - 1
+                if depth == 0 {
+                    // What follows the `}` on its line belongs to the construct too.
+                    line = self.t.cur_line
+                }
+            }
+            self.next()
+        }
+        return false
+    }
+
+    fn describe_current() -> string {
+        return self.describe(self.t.cur_kind, self.t.cur_text)
+    }
+
+    fn describe_kind(kind : enum kqtc.frontend.token.TokenKind) -> string {
+        return self.describe(kind, "")
+    }
+
+    /# A token for a message: `x` for punctuation and keywords, a word for the others. #/
+    fn describe(kind : enum kqtc.frontend.token.TokenKind, text : string) -> string {
+        if kind == kqtc.frontend.token.TokenKind.EOF {
+            return "end of file"
+        }
+        if kind == kqtc.frontend.token.TokenKind.IDENT {
+            if text == "" {
+                return "an identifier"
+            }
+            return "identifier `" + text + "`"
+        }
+        if kind == kqtc.frontend.token.TokenKind.INT_LIT or kind == kqtc.frontend.token.TokenKind.FLOAT_LIT {
+            return "number `" + text + "`"
+        }
+        if kind == kqtc.frontend.token.TokenKind.STR {
+            return "a string literal"
+        }
+        if kind == kqtc.frontend.token.TokenKind.CHR {
+            return "a character literal"
+        }
+        var spelling : string = kqtc.frontend.parser._spelling(self.kind_names[cast<int32>(kind)])
+        if spelling != "" {
+            return "`" + spelling + "`"
+        }
+        if text != "" {
+            return "`" + text + "`"
+        }
+        return "`" + self.kind_names[cast<int32>(kind)].lower() + "`"
+    }
+
+    // ----- tree -----
+
+    fn node(kind : enum kqtc.frontend.ast.NodeKind, line : int32, column : int32) var -> int32 {
+        return self.tree.add(kind, line, column)
+    }
+
+    /# A new node at the current token. #/
+    fn here(kind : enum kqtc.frontend.ast.NodeKind) var -> int32 {
+        return self.tree.add(kind, self.t.cur_line, self.t.cur_column)
+    }
+
+    fn attach(parent : int32, role : enum kqtc.frontend.ast.Role, child : int32) var {
+        if parent >= 0 and child >= 0 {
+            self.tree.append(parent, role, child)
+        }
+    }
+
+    fn flag(n : int32, attr : enum kqtc.frontend.ast.Attr) var {
+        self.tree.set_flag(n, attr, true)
+    }
+
+    /# Record the current position as the attribute `attr` (`END`, `BEGIN`) of `n`. #/
+    fn mark(n : int32, attr : enum kqtc.frontend.ast.Attr) var {
+        self.tree.set_position(n, attr, self.t.cur_line, self.t.cur_column)
+    }
+
+    fn enter_lazy() var {
+        self.lazy_depth = self.lazy_depth + 1
+    }
+
+    fn exit_lazy() var {
+        self.lazy_depth = self.lazy_depth - 1
+    }
+
+    fn enter_constant() var {
+        self.constant_depth = self.constant_depth + 1
+    }
+
+    fn exit_constant() var {
+        self.constant_depth = self.constant_depth - 1
+    }
+
+    fn current_block() -> int32 {
+        if self.block_stack.len() == 0 {
+            return -1
+        }
+        return self.block_stack[self.block_stack.len() - 1]
+    }
+}
+
+/# The spelling of a punctuation or operator token kind, or the empty string. #/
+fn _spelling(name : string) -> string {
+    match (name) {
+        "ASSIGN": return "="
+        "PLUS": return "+"
+        "MINUS": return "-"
+        "BANG": return "!"
+        "ASTERISK": return "*"
+        "SLASH": return "/"
+        "FLOORDIV": return "/:"
+        "PERCENT": return "%"
+        "EQ": return "=="
+        "NOT_EQ": return "!="
+        "LT": return "<"
+        "GT": return ">"
+        "LTE": return "<="
+        "GTE": return ">="
+        "BIT_AND": return "&"
+        "BIT_OR": return "|"
+        "BIT_XOR": return "^"
+        "BIT_NOT": return "~"
+        "SHL": return "<<"
+        "SHR": return ">>"
+        "COMMA": return ","
+        "SEMICOLON": return ";"
+        "COLON": return ":"
+        "DOT": return "."
+        "LPAREN": return "("
+        "RPAREN": return ")"
+        "LBRACE": return "{{"
+        "RBRACE": return "}"
+        "LBRACKET": return "["
+        "RBRACKET": return "]"
+        "ARROW": return "->"
+        "QUESTION_MARK": return "?"
+        "PTR_ADDR": return "@"
+        "INC": return "+="
+        "DEC": return "-="
+        "INC1": return "++"
+        "DEC1": return "--"
+        "HASH": return "#"
+        "RANGE": return ".."
+        "FAT_ARROW": return "=>"
+        "WAVY_ARROW": return "~>"
+        _: return ""
+    }
+}

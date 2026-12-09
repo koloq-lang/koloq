@@ -1,0 +1,380 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Relocation table builder: collects, while an object is generated, every symbol,
+reference and function table the object file's relocation block records, then
+produces the `kqtc.format.object_relocation.ReferenceTable` model.
+
+Every table (`RelocBuilder`'s maps) is insertion-ordered and behaves
+the same way: entries keep the position of their first insertion, and adding
+an existing key again updates it in place. Those positions decide the order of
+the encoded tables and of the string pool, so the order in which a producer
+calls this builder is part of the output.
+
+@since 1.0
+#/
+module kqtc.codegen.reloc
+
+import kqtc.format.errors
+import kqtc.format.object_relocation
+import kqtc.codegen.operand
+
+/# A function table under construction: the placed function gives its range. #/
+export class FunctionEntry {
+    var function : kqtc.codegen.operand.Function
+    var return_type : uint32
+    var table : kqtc.format.object_relocation.FunctionTable
+    fn init(function : kqtc.codegen.operand.Function) var {
+        self.function = function
+        self.return_type = 255
+        self.table = kqtc.format.object_relocation.FunctionTable(function.name, 0, 0, 255)
+    }
+}
+
+/# Accumulates the relocation tables of one object. #/
+export class RelocBuilder {
+    var model : kqtc.format.object_relocation.ReferenceTable
+    var functions : array<FunctionEntry>
+    var _globals : map<string, int32>
+    var _global_refs : map<string, int32>
+    var _fn_refs : map<string, int32>
+    var _exported_functions : map<string, int32>
+    var _exported_labels : map<string, int32>
+    var _exported_types : map<string, bool>
+    var _required_types : map<string, bool>
+    var _required_functions : map<string, bool>
+    var _externals : map<string, int32>
+    var _ext_fn_refs : map<string, int32>
+    var _ext_data_refs : map<string, int32>
+    var _ext_label_refs : map<string, int32>
+    var _ext_type_refs : map<string, int32>
+    var _type_refs : map<string, int32>
+    var _functions : map<string, int32>
+
+    fn init() var {
+        self.model = kqtc.format.object_relocation.ReferenceTable()
+        self.functions = []
+        self._globals = {}
+        self._global_refs = {}
+        self._fn_refs = {}
+        self._exported_functions = {}
+        self._exported_labels = {}
+        self._exported_types = {}
+        self._required_types = {}
+        self._required_functions = {}
+        self._externals = {}
+        self._ext_fn_refs = {}
+        self._ext_data_refs = {}
+        self._ext_label_refs = {}
+        self._ext_type_refs = {}
+        self._type_refs = {}
+        self._functions = {}
+    }
+
+    // ----- globals and references -----
+
+    fn add_global(name : string, type_id : uint32, offset : uint32, in_data : bool, exported : bool) var {
+        var g : kqtc.format.object_relocation.ObjGlobal = kqtc.format.object_relocation.ObjGlobal(name, offset, type_id, in_data, exported)
+        if name in self._globals {
+            self.model.globals[self._globals[name]] = g
+        } else {
+            self._globals[name] = self.model.globals.len()
+            self.model.globals.append(g)
+        }
+    }
+
+    /# Give the global `name`, declared already, the flags `flags` (`GLOBAL_CONSTANT`, `GLOBAL_FROZEN`), added to those it has. #/
+    fn mark_global(name : string, flags : uint8) var {
+        if name in self._globals {
+            var g : kqtc.format.object_relocation.ObjGlobal = self.model.globals[self._globals[name]]
+            g.flags |= flags
+        }
+    }
+
+    fn add_global_ref(name : string, offset : uint32) var {
+        var i : int32 = kqtc.codegen.reloc._refs_of(self.model.global_refs, self._global_refs, name)
+        self.model.global_refs[i].text_offsets.append(offset)
+    }
+
+    /# A `.data` slot at `offset` holding the address of the object's own global `name`. #/
+    fn add_global_data_ref(name : string, offset : uint32) var {
+        var i : int32 = kqtc.codegen.reloc._refs_of(self.model.global_refs, self._global_refs, name)
+        self.model.global_refs[i].data_offsets.append(offset)
+    }
+
+    fn add_pool_ref_data(offset : uint32) var {
+        self.model.pool_refs_data.append(offset)
+    }
+
+    fn add_pool_ref_text(offset : uint32) var {
+        self.model.pool_refs_text.append(offset)
+    }
+
+    fn add_function_reference(offset : uint32, name : string, in_text : bool) var {
+        var i : int32 = kqtc.codegen.reloc._refs_of(self.model.fn_refs, self._fn_refs, name)
+        kqtc.codegen.reloc._add_slot(self.model.fn_refs[i], offset, in_text)
+    }
+
+    /# A type id stored in `.text` at `offset`; primitive ids need no relocation. #/
+    fn add_type_ref(type_id : uint32, offset : uint32) var {
+        if type_id < 0x100 {
+            return
+        }
+        var key : string = "{type_id}"
+        if not self._type_refs.contains(key) {
+            self._type_refs[key] = self.model.type_refs.len()
+            self.model.type_refs.append(kqtc.format.object_relocation.TypeRefs(type_id))
+        }
+        self.model.type_refs[self._type_refs[key]].offsets.append(offset)
+    }
+
+    // ----- exports -----
+
+    fn add_exported_function(name : string) var {
+        if not self._exported_functions.contains(name) {
+            self._exported_functions[name] = self.model.exported_functions.len()
+            self.model.exported_functions.append(kqtc.format.object_relocation.NamedOffset(name, 0))
+        } else {
+            self.model.exported_functions[self._exported_functions[name]].offset = 0
+        }
+    }
+
+    fn add_exported_label(name : string) var {
+        self.update_exported_label_offset(name, 0)
+    }
+
+    fn update_exported_label_offset(name : string, offset : uint32) var {
+        if not self._exported_labels.contains(name) {
+            self._exported_labels[name] = self.model.exported_labels.len()
+            self.model.exported_labels.append(kqtc.format.object_relocation.NamedOffset(name, offset))
+        } else {
+            self.model.exported_labels[self._exported_labels[name]].offset = offset
+        }
+    }
+
+    fn add_exported_type(name : string) var {
+        if not self._exported_types.contains(name) {
+            self._exported_types[name] = true
+            self.model.exported_types.append(name)
+        }
+    }
+
+    fn add_required_type(name : string) var {
+        if not self._required_types.contains(name) {
+            self._required_types[name] = true
+            self.model.required_types.append(name)
+        }
+    }
+
+    fn add_required_function(name : string) var {
+        if not self._required_functions.contains(name) {
+            self._required_functions[name] = true
+            self.model.required_functions.append(name)
+        }
+    }
+
+    // ----- externals -----
+
+    /# Declare an external symbol: kind 0 data, 1 function, 2 type, 3 label. #/
+    fn add_external(name : string, kind : uint8) var {
+        if name in self._externals {
+            self.model.externals[self._externals[name]].kind = kind
+        } else {
+            self._externals[name] = self.model.externals.len()
+            self.model.externals.append(kqtc.format.object_relocation.ExternalSymbol(name, kind))
+        }
+    }
+
+    /#
+     Forget the external symbols named in `names`; the others keep their order. An
+     external variable leaves the globals too: left there, the linker would take it for a
+     BSS global of this object, at the offset of the object's first one.
+    #/
+    fn remove_externals(names : map<string, bool>) var {
+        var kept : array<kqtc.format.object_relocation.ExternalSymbol> = []
+        var index : map<string, int32> = {}
+        var variables : map<string, bool> = {}
+        for var ext in self.model.externals {
+            if not names.contains(ext.name) {
+                index[ext.name] = kept.len()
+                kept.append(ext)
+            } else if ext.kind == 0 {
+                variables[ext.name] = true
+            }
+        }
+        self.model.externals = kept
+        self._externals = index
+        if variables.len() == 0 {
+            return
+        }
+        var globals : array<kqtc.format.object_relocation.ObjGlobal> = []
+        var at : map<string, int32> = {}
+        for var g in self.model.globals {
+            if not variables.contains(g.name) {
+                at[g.name] = globals.len()
+                globals.append(g)
+            }
+        }
+        self.model.globals = globals
+        self._globals = at
+    }
+
+    fn has_external_type(name : string) -> bool {
+        return name in self._externals and self.model.externals[self._externals[name]].kind == 2
+    }
+
+    fn add_external_function_ref(name : string, offset : uint32, in_text : bool) var {
+        var i : int32 = kqtc.codegen.reloc._refs_of(self.model.external_fn_refs, self._ext_fn_refs, name)
+        kqtc.codegen.reloc._add_slot(self.model.external_fn_refs[i], offset, in_text)
+    }
+
+    fn add_external_data_ref(name : string, offset : uint32, in_text : bool) var {
+        var i : int32 = kqtc.codegen.reloc._refs_of(self.model.external_data_refs, self._ext_data_refs, name)
+        kqtc.codegen.reloc._add_slot(self.model.external_data_refs[i], offset, in_text)
+    }
+
+    fn add_external_label_ref(name : string, offset : uint32, in_text : bool) var {
+        var i : int32 = kqtc.codegen.reloc._refs_of(self.model.external_label_refs, self._ext_label_refs, name)
+        kqtc.codegen.reloc._add_slot(self.model.external_label_refs[i], offset, in_text)
+    }
+
+    /#
+     A slot holding this object's placeholder id `type_id` for the external type
+     `name` (which must already be declared with `add_external`).
+     @throws CorruptedHeaderException  When `name` is not a declared external.
+    #/
+    fn add_external_type_ref(type_id : uint32, name : string, offset : uint32, in_text : bool) var {
+        if not self._externals.contains(name) {
+            throw kqtc.format.errors.CorruptedHeaderException("unable to add an external type reference: '" + name + "' is not an external symbol")
+        }
+        var key : string = "{type_id}"
+        if not self._ext_type_refs.contains(key) {
+            self._ext_type_refs[key] = self.model.external_type_refs.len()
+            self.model.external_type_refs.append(kqtc.format.object_relocation.ExternalTypeRef(type_id, name))
+        }
+        var e : kqtc.format.object_relocation.ExternalTypeRef = self.model.external_type_refs[self._ext_type_refs[key]]
+        e.offsets.append(offset)
+        e.in_text.append(in_text)
+    }
+
+    // ----- function tables -----
+
+    /# Start (or restart) the table of a function. #/
+    fn add_function(f : kqtc.codegen.operand.Function) var {
+        var entry : FunctionEntry = FunctionEntry(f)
+        if f.name in self._functions {
+            self.functions[self._functions[f.name]] = entry
+        } else {
+            self._functions[f.name] = self.functions.len()
+            self.functions.append(entry)
+        }
+    }
+
+    fn function_entry(name : string) -> FunctionEntry {
+        return self.functions[self._functions[name]]
+    }
+
+    fn add_function_param(function_name : string, name : string, type_id : uint32, offset : int32) var {
+        var t : kqtc.format.object_relocation.FunctionTable = self.function_entry(function_name).table
+        kqtc.codegen.reloc._set_var(t.params, name, type_id, offset)
+    }
+
+    fn add_function_local(function_name : string, name : string, type_id : uint32, offset : int32) var {
+        var t : kqtc.format.object_relocation.FunctionTable = self.function_entry(function_name).table
+        kqtc.codegen.reloc._set_var(t.locals, name, type_id, offset)
+    }
+
+    fn add_function_return_type(function_name : string, type_id : uint32) var {
+        var e : FunctionEntry = self.function_entry(function_name)
+        e.return_type = type_id
+    }
+
+    fn add_function_block(function_name : string, block_name : string, parent_name : string) var {
+        // Through a `var` parameter: a local copy of the array would not
+        // update the table (arrays are values).
+        var t : kqtc.format.object_relocation.FunctionTable = self.function_entry(function_name).table
+        kqtc.codegen.reloc._put_block(t.blocks, kqtc.format.object_relocation.BlockTable(block_name, parent_name, 0, 0))
+    }
+
+    fn add_block_local(function_name : string, block_name : string, name : string, type_id : uint32, offset : int32) var {
+        var b : kqtc.format.object_relocation.BlockTable = self._block(function_name, block_name)
+        kqtc.codegen.reloc._set_var(b.locals, name, type_id, offset)
+    }
+
+    fn update_block(function_name : string, block_name : string, offset : uint32, offset_end : uint32) var {
+        var b : kqtc.format.object_relocation.BlockTable = self._block(function_name, block_name)
+        b.start = offset
+        b.end_offset = offset_end
+    }
+
+    fn _block(function_name : string, block_name : string) -> kqtc.format.object_relocation.BlockTable {
+        var t : kqtc.format.object_relocation.FunctionTable = self.function_entry(function_name).table
+        return t.blocks[kqtc.codegen.reloc._block_index(t.blocks, block_name)]
+    }
+
+    /# Finish the model: function ranges come from the placed functions. #/
+    fn finish() var -> kqtc.format.object_relocation.ReferenceTable {
+        self.model.functions = []
+        var i : int32 = 0
+        while i < self.functions.len() {
+            var e : FunctionEntry = self.functions[i]
+            var t : kqtc.format.object_relocation.FunctionTable = e.table
+            t.start = cast<uint32>(e.function.offset)
+            t.end_offset = cast<uint32>(e.function.offset_end)
+            t.return_type = e.return_type
+            self.model.functions.append(t)
+            i = i + 1
+        }
+        return self.model
+    }
+}
+
+/# Index of `name`'s entry in `refs`, created (and indexed) on first use. #/
+fn _refs_of(var refs : array<kqtc.format.object_relocation.SymbolRefs>, var index : map<string, int32>, name : string) -> int32 {
+    if not index.contains(name) {
+        index[name] = refs.len()
+        refs.append(kqtc.format.object_relocation.SymbolRefs(name))
+    }
+    return index[name]
+}
+
+fn _add_slot(var s : kqtc.format.object_relocation.SymbolRefs, offset : uint32, in_text : bool) {
+    if in_text {
+        s.text_offsets.append(offset)
+    } else {
+        s.data_offsets.append(offset)
+    }
+}
+
+fn _set_var(var vars : array<kqtc.format.object_relocation.FrameVar>, name : string, type_id : uint32, offset : int32) {
+    var v : kqtc.format.object_relocation.FrameVar = kqtc.format.object_relocation.FrameVar(name, type_id, offset)
+    var i : int32 = 0
+    while i < vars.len() {
+        if vars[i].name == name {
+            vars[i] = v
+            return
+        }
+        i = i + 1
+    }
+    vars.append(v)
+}
+
+fn _put_block(var blocks : array<kqtc.format.object_relocation.BlockTable>, b : kqtc.format.object_relocation.BlockTable) {
+    var i : int32 = kqtc.codegen.reloc._block_index(blocks, b.name)
+    if i >= 0 {
+        blocks[i] = b
+    } else {
+        blocks.append(b)
+    }
+}
+
+fn _block_index(blocks : array<kqtc.format.object_relocation.BlockTable>, name : string) -> int32 {
+    var i : int32 = 0
+    while i < blocks.len() {
+        if blocks[i].name == name {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}

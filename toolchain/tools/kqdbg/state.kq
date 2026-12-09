@@ -1,0 +1,1570 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqdbg
+
+import fs
+import io.file
+import time
+import convert
+import path
+
+// ===========================================================================
+// Debugger State Manager
+// ===========================================================================
+
+// Panels: 1 CODE, 2 REGISTERS, 3 VARIABLES, 4 STACK, 5 CMDLINE, 6 BPS.
+// View modes of panel 1: 0 SOURCE, 1 BYTECODE, 2 OUTPUT, 3 LOGS.
+
+// Words skipped when `W` looks for a variable on a source line.
+fn is_keyword(w : string) -> bool {
+    var kws : array<string> = ["var", "const", "fn", "return", "if", "else", "while", "for", "in", "and", "or",
+        "not", "true", "false", "nil", "class", "struct", "enum", "import", "program", "self", "super", "throw",
+        "try", "catch", "finally", "break", "continue", "match", "case", "actor", "spawn", "await", "async", "within", "replyto", "int8", "int16", "int32",
+        "int64", "uint8", "uint16", "uint32", "uint64", "float32", "float64", "bool", "char", "string", "array", "map",
+        "cast", "export", "override", "virtual", "static", "private"]
+    return kws.contains(w)
+}
+
+fn is_ident_char(c : char, first : bool) -> bool {
+    if c == '_' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') {
+        return true
+    }
+    return not first and c >= '0' and c <= '9'
+}
+
+// The identifiers of a source line, strings and comments removed.
+fn line_identifiers(line : string) -> array<string> {
+    var out : array<string> = []
+    var i : int32 = 0
+    var cur : string = ""
+    var in_str : bool = false
+    while i < line.len() {
+        var c : char = line[i]
+        if in_str {
+            if c == '\\' {
+                i = i + 1
+            } else if c == '"' {
+                in_str = false
+            }
+            i = i + 1
+            continue
+        }
+        if c == '"' {
+            in_str = true
+            i = i + 1
+            continue
+        }
+        if c == '/' and i + 1 < line.len() and line[i + 1] == '/' {
+            break
+        }
+        if c == '#' {
+            break
+        }
+        if is_ident_char(c, cur.len() == 0) {
+            cur = cur + cast<string>(c)
+        } else {
+            if cur.len() > 0 and not is_keyword(cur) and not out.contains(cur) {
+                out.append(cur)
+            }
+            cur = ""
+        }
+        i = i + 1
+    }
+    if cur.len() > 0 and not is_keyword(cur) and not out.contains(cur) {
+        out.append(cur)
+    }
+    return out
+}
+
+class DebuggerState {
+    var client : DapClient
+    var is_session_started : bool
+    var current_file : string
+    var current_line : int32
+    var code_cursor_line : int32
+    var code_scroll_y : int32
+    var force_cursor_center : bool
+    var file_cache : map<string, array<string>>
+    var source_files : array<string>
+    var resolved_path_cache : map<string, string>
+    var main_line_cache : map<string, int32>
+
+    var active_panel : int32
+    var view_mode : int32
+    var previous_view_mode : int32
+    var status_msg : string
+
+    var selected_thread_id : int32
+    var threads : array<ThreadInfo>
+    var stack_frames : array<StackFrameInfo>
+    var scope_vars : array<ScopeVariables>
+
+    var registers : map<string, string>
+    /# The names of `registers` in the adapter's order (the frame's slots, then EXC; PC last when the adapter leaves it out). #/
+    var register_order : array<string>
+    var previous_registers : map<string, string>
+    var changed_registers : array<string>
+
+    var breakpoints : array<BreakpointInfo>
+    var next_bp_id : int32
+    var watches : array<string>
+    var watch_results : map<string, string>
+
+    var logs : array<string>
+    var program_output : array<string>
+    var logpoint_logs : array<string>
+    var logs_scroll : int32
+    var logs_user_scrolled : bool
+
+    var cmd_buffer : string
+    var cmd_history : array<string>
+    var cmd_history_idx : int32
+
+    // File Browser
+    var browser_dir : string
+    var browser_entries : array<BrowserEntry>
+    var browser_selected : int32
+    var browser_scroll : int32
+
+    // Transient highlights
+    var last_file : string
+    var file_changed_instant : time.Instant
+    var last_actor_id : int32
+    var actor_changed_instant : time.Instant
+
+    // Exceptions: the selected thread's, and the last one logged.
+    var current_exception : ExceptionInfo
+    var last_crash_logged : string
+    var last_watch_hit_logged : string
+    var adapter_stderr_shown : bool
+
+    // Bytecode view: the disassembly around the PC.
+    var disasm : array<DisasmInstruction>
+    var disasm_pc : int32
+
+    // Memory view.
+    var mem_open : bool
+    var mem_addr : int64
+    var mem_block : MemoryBlock
+    var mem_prev : array<uint8>
+    var mem_prev_addr : int64
+
+    // Layout and panels
+    var visible_panels : array<int32>
+    var custom_layout_set : bool
+
+    // Help and selection
+    var help_active_tab : int32
+    var selected_bp_idx : int32
+    var selected_frame_idx : int32
+    var selected_register : int32
+    var selected_var_idx : int32
+    // Scrolling of the Call Stack and Breakpoints lists: the first row shown,
+    // and how many rows the last render could show (for PgUp/PgDn).
+    var stack_scroll : int32
+    var bp_scroll : int32
+    var stack_rows : int32
+    var bp_rows : int32
+    var source_picker_selected : int32
+    var source_picker_scroll : int32
+    var missing_source_name : string
+    var source_choice_selected : int32
+    var nxe_path : string
+    var source_directories : array<string>
+    var condition_error : string
+
+    fn init(client : DapClient) var {
+        self.client = client
+        self.is_session_started = false
+        self.custom_layout_set = false
+        self.visible_panels = [1, 2, 3, 4, 5, 6]
+        self.help_active_tab = 0
+        self.selected_bp_idx = 0
+        self.selected_frame_idx = 0
+        self.selected_register = 0
+        self.selected_var_idx = 0
+        self.stack_scroll = 0
+        self.bp_scroll = 0
+        self.stack_rows = 1
+        self.bp_rows = 1
+        self.source_picker_selected = 0
+        self.source_picker_scroll = 0
+        self.missing_source_name = ""
+        self.source_choice_selected = 0
+        self.nxe_path = ""
+        self.source_directories = []
+        self.condition_error = ""
+        self.current_file = ""
+        self.current_line = 0
+        self.code_cursor_line = 1
+        self.code_scroll_y = 0
+        self.force_cursor_center = false
+        self.file_cache = {}
+        self.source_files = []
+        self.resolved_path_cache = {}
+        self.main_line_cache = {}
+
+        self.active_panel = 1
+        self.view_mode = 0
+        self.previous_view_mode = 0
+        self.status_msg = "Ready"
+
+        self.selected_thread_id = 1
+        self.threads = []
+        self.stack_frames = []
+        self.scope_vars = []
+
+        self.registers = {}
+        self.register_order = []
+        self.previous_registers = {}
+        self.changed_registers = []
+
+        self.breakpoints = []
+        self.next_bp_id = 1
+        self.watches = []
+        self.watch_results = {}
+
+        self.logs = []
+        self.program_output = []
+        self.logpoint_logs = []
+        self.logs_scroll = 0
+        self.logs_user_scrolled = false
+
+        self.cmd_buffer = ""
+        self.cmd_history = []
+        self.cmd_history_idx = -1
+
+        self.browser_dir = ""
+        self.browser_entries = []
+        self.browser_selected = 0
+        self.browser_scroll = 0
+
+        self.last_file = ""
+        self.file_changed_instant = time.monotonic()
+        self.last_actor_id = 1
+        self.actor_changed_instant = time.monotonic()
+
+        self.current_exception = ExceptionInfo()
+        self.last_crash_logged = ""
+        self.last_watch_hit_logged = ""
+        self.adapter_stderr_shown = false
+
+        self.disasm = []
+        self.disasm_pc = -1
+
+        self.mem_open = false
+        self.mem_addr = 0
+        self.mem_block = MemoryBlock(0)
+        self.mem_prev = []
+        self.mem_prev_addr = -1
+    }
+
+    // ---- Buffers ------------------------------------------------------------
+
+    fn log(line : string) var {
+        self.logs.append(line)
+        while self.logs.len() > 200 {
+            self.logs.remove(0)
+        }
+    }
+
+    fn add_output(line : string) var {
+        self.program_output.append(line)
+        while self.program_output.len() > 1000 {
+            self.program_output.remove(0)
+        }
+    }
+
+    fn add_logpoint_log(line : string) var {
+        self.logpoint_logs.append(line)
+        while self.logpoint_logs.len() > 1000 {
+            self.logpoint_logs.remove(0)
+        }
+    }
+
+    // ---- Panels -------------------------------------------------------------
+
+    fn is_panel_visible(panel : int32) -> bool {
+        var i : int32 = 0
+        while i < self.visible_panels.len() {
+            if self.visible_panels[i] == panel {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    // Showing a panel, by any means, fixes the layout: the default layout
+    // would otherwise take it away at the next refresh (decision B2).
+    fn show_panel(panel : int32) var {
+        self.custom_layout_set = true
+        if not self.is_panel_visible(panel) {
+            self.visible_panels.append(panel)
+        }
+    }
+
+    fn hide_panel(panel : int32) var {
+        self.custom_layout_set = true
+        var i : int32 = 0
+        while i < self.visible_panels.len() {
+            if self.visible_panels[i] == panel {
+                self.visible_panels.remove(i)
+                return
+            }
+            i = i + 1
+        }
+    }
+
+    fn focus_first_visible() var {
+        var candidates : array<int32> = [1, 3, 2, 4, 5]
+        var ci : int32 = 0
+        while ci < candidates.len() {
+            if self.is_panel_visible(candidates[ci]) {
+                self.active_panel = candidates[ci]
+                return
+            }
+            ci = ci + 1
+        }
+    }
+
+    fn toggle_panel(panel : int32) var -> bool {
+        self.custom_layout_set = true
+        if self.is_panel_visible(panel) {
+            if self.visible_panels.len() <= 1 {
+                return true
+            }
+            self.hide_panel(panel)
+            if self.active_panel == panel {
+                self.focus_first_visible()
+            }
+            return false
+        }
+        self.show_panel(panel)
+        self.active_panel = panel
+        return true
+    }
+
+    fn file_format() -> string {
+        var f : string = self.current_file
+        if f.ends_with(".kqa") { return "NXA" }
+        if f.ends_with(".kq") { return "NX" }
+        if self.nxe_path.ends_with(".kqa") { return "NXA" }
+        if self.nxe_path.ends_with(".kq") { return "NX" }
+        return "NXE"
+    }
+
+    fn apply_default_layout() var {
+        if self.custom_layout_set {
+            return
+        }
+        var fmt : string = self.file_format()
+        if fmt == "NX" {
+            self.visible_panels = [1, 3, 4, 6]
+        } else if fmt == "NXA" {
+            self.visible_panels = [1, 2, 4, 6]
+        } else {
+            self.visible_panels = [1, 2, 3, 4, 6]
+        }
+        // A crashed adapter's last stderr lines are logged: show where (B11).
+        if self.client.adapter_dead and self.client.exit_code != 0 {
+            self.visible_panels.append(5)
+        }
+        if not self.is_panel_visible(self.active_panel) {
+            self.focus_first_visible()
+        }
+    }
+
+    fn has_source() -> bool {
+        return self.current_file.len() > 0 and self.file_cache.contains(self.current_file) and not self.current_file.ends_with(".kqx")
+    }
+
+    // Bytecode is view-only while a source exists.
+    fn bytecode_view_only() -> bool {
+        return self.view_mode == 1 and self.source_files.len() > 0
+    }
+
+    // ---- Refresh (spec §2.9) -------------------------------------------------
+
+    fn drain_client() var {
+        var new_out : array<string> = self.client.fetch_new_output()
+        var oi : int32 = 0
+        while oi < new_out.len() {
+            self.add_output(new_out[oi])
+            self.log("[stdout] " + new_out[oi])
+            oi = oi + 1
+        }
+        var cons : array<string> = self.client.fetch_new_console()
+        var ci : int32 = 0
+        while ci < cons.len() {
+            self.add_logpoint_log("[logpoint] " + cons[ci])
+            self.log("[logpoint] " + cons[ci])
+            ci = ci + 1
+        }
+        var msgs : array<string> = self.client.fetch_new_messages()
+        var mi : int32 = 0
+        while mi < msgs.len() {
+            self.log(msgs[mi])
+            mi = mi + 1
+        }
+    }
+
+    fn thread_exists(tid : int32) -> bool {
+        var ti : int32 = 0
+        while ti < self.threads.len() {
+            if self.threads[ti].id == tid {
+                return true
+            }
+            ti = ti + 1
+        }
+        return false
+    }
+
+    fn sync_with_engine() var {
+        self.drain_client()
+        if not self.client.is_connected {
+            return
+        }
+
+        if self.client.is_terminated {
+            self.current_line = 0
+            self.stack_frames.clear()
+            self.scope_vars.clear()
+            self.disasm.clear()
+            self.current_exception = ExceptionInfo()
+            var wi : int32 = 0
+            while wi < self.watches.len() {
+                self.watch_results[self.watches[wi]] = "n/a"
+                wi = wi + 1
+            }
+            if self.client.adapter_dead and self.client.exit_code != 0 {
+                self.status_msg = "CRASHED (EXIT CODE " + self.client.exit_code.to_string() + ")"
+            } else {
+                self.status_msg = "FINISHED"
+            }
+            if self.client.adapter_dead and not self.adapter_stderr_shown {
+                self.adapter_stderr_shown = true
+                var lines : array<string> = self.client.adapter_stderr()
+                var start : int32 = lines.len() - 10
+                if start < 0 { start = 0 }
+                var li : int32 = start
+                while li < lines.len() {
+                    self.log("[adapter] " + lines[li])
+                    li = li + 1
+                }
+            }
+            self.apply_default_layout()
+            return
+        }
+
+        self.threads = self.client.get_threads()
+        if not self.is_session_started {
+            self.status_msg = "READY"
+            self.stack_frames.clear()
+            self.scope_vars.clear()
+            if self.current_line <= 0 {
+                var main_ln : int32 = self.find_main_line(self.current_file)
+                self.current_line = main_ln
+                self.code_cursor_line = main_ln
+                self.force_cursor_center = true
+            }
+            self.apply_default_layout()
+            return
+        }
+
+        if not self.client.is_stopped {
+            self.status_msg = "RUNNING"
+            self.apply_default_layout()
+            return
+        }
+
+        var had_new_stop : bool = false
+        if self.client.has_new_stop {
+            self.client.has_new_stop = false
+            had_new_stop = true
+            if self.client.last_stopped_thread_id != self.selected_thread_id {
+                self.actor_changed_instant = time.monotonic()
+                self.force_cursor_center = true
+            }
+            self.selected_thread_id = self.client.last_stopped_thread_id
+            self.selected_frame_idx = 0
+            self.stack_scroll = 0
+        }
+        if not self.thread_exists(self.selected_thread_id) and self.threads.len() > 0 {
+            self.selected_thread_id = self.threads[0].id
+        }
+
+        self.stack_frames = self.client.get_stack_trace(self.selected_thread_id)
+        if self.selected_frame_idx >= self.stack_frames.len() {
+            self.selected_frame_idx = 0
+        }
+        var top_fn : string = ""
+        if self.stack_frames.len() > 0 {
+            var top : StackFrameInfo = self.stack_frames[0]
+            top_fn = top.name
+            var prev_file : string = self.current_file
+            if top.source_path.len() > 0 {
+                self.load_source_file(top.source_path)
+            }
+            if self.current_file != prev_file {
+                self.force_cursor_center = true
+                self.file_changed_instant = time.monotonic()
+            }
+            if top.line > 0 {
+                self.current_line = top.line
+                self.code_cursor_line = top.line
+            }
+            self.sync_registers_from(top.id)
+        }
+        if had_new_stop {
+            self.count_breakpoint_hit(top_fn)
+        }
+        self.refresh_frame()
+
+        self.status_msg = "PAUSED"
+        self.check_watchpoint_hit()
+        self.check_exception()
+        if self.view_mode == 1 {
+            self.refresh_disassembly(30)
+        }
+        if self.mem_open {
+            self.refresh_memory()
+        }
+        self.apply_default_layout()
+    }
+
+    // Scopes, variables and watches of the selected frame.
+    fn refresh_frame() var {
+        self.scope_vars.clear()
+        if self.selected_frame_idx < 0 or self.selected_frame_idx >= self.stack_frames.len() {
+            return
+        }
+        var frame : StackFrameInfo = self.stack_frames[self.selected_frame_idx]
+        var scopes : array<ScopeInfo> = self.client.get_scopes(frame.id)
+        var si : int32 = 0
+        while si < scopes.len() {
+            var s : ScopeInfo = scopes[si]
+            if s.name != "Registers" and not s.expensive {
+                var sv : ScopeVariables = ScopeVariables(s.name)
+                sv.variables = self.client.get_variables(s.variables_reference)
+                if s.name.starts_with("Mailbox") {
+                    var vi : int32 = 0
+                    while vi < sv.variables.len() {
+                        var v : VariableInfo = sv.variables[vi]
+                        if v.variables_reference > 0 {
+                            v.children = self.client.get_variables(v.variables_reference)
+                            sv.variables[vi] = v
+                        }
+                        vi = vi + 1
+                    }
+                }
+                self.scope_vars.append(sv)
+            }
+            si = si + 1
+        }
+        var wi : int32 = 0
+        while wi < self.watches.len() {
+            var w : string = self.watches[wi]
+            var r : string = self.client.evaluate(w, frame.id)
+            if r.starts_with("Error") or r.starts_with("<error") or r == "nil" {
+                r = "n/a"
+            }
+            self.watch_results[w] = r
+            wi = wi + 1
+        }
+    }
+
+    fn selected_frame_id() -> int32 {
+        if self.selected_frame_idx >= 0 and self.selected_frame_idx < self.stack_frames.len() {
+            return self.stack_frames[self.selected_frame_idx].id
+        }
+        if self.stack_frames.len() > 0 {
+            return self.stack_frames[0].id
+        }
+        return -1
+    }
+
+    fn variable_count() -> int32 {
+        var n : int32 = 0
+        var i : int32 = 0
+        while i < self.scope_vars.len() {
+            n = n + self.scope_vars[i].variables.len()
+            i = i + 1
+        }
+        return n
+    }
+
+    // The n-th variable across the scopes (panel 3's selection).
+    fn variable_at(n : int32) -> VariableInfo {
+        var k : int32 = 0
+        var i : int32 = 0
+        while i < self.scope_vars.len() {
+            var vs : array<VariableInfo> = self.scope_vars[i].variables
+            if n < k + vs.len() {
+                return vs[n - k]
+            }
+            k = k + vs.len()
+            i = i + 1
+        }
+        return VariableInfo("", "", "", 0)
+    }
+
+    private fn sync_registers_from(frame_id : int32) var {
+        var scopes : array<ScopeInfo> = self.client.get_scopes(frame_id)
+        var si : int32 = 0
+        while si < scopes.len() {
+            if scopes[si].name == "Registers" {
+                self.sync_registers(scopes[si].variables_reference)
+                return
+            }
+            si = si + 1
+        }
+    }
+
+    private fn sync_registers(reg_scope_ref : int32) var {
+        var regs_list : array<VariableInfo> = self.client.get_variables(reg_scope_ref)
+        self.previous_registers.clear()
+        var rk : array<string> = self.registers.keys()
+        var rki : int32 = 0
+        while rki < rk.len() {
+            self.previous_registers[rk[rki]] = self.registers[rk[rki]]
+            rki = rki + 1
+        }
+        self.changed_registers.clear()
+        self.registers.clear()
+        self.register_order.clear()
+        var ri : int32 = 0
+        while ri < regs_list.len() {
+            var v : VariableInfo = regs_list[ri]
+            self.registers[v.name] = v.value
+            self.register_order.append(v.name)
+            if self.previous_registers.contains(v.name) and self.previous_registers[v.name] != v.value {
+                self.changed_registers.append(v.name)
+            }
+            ri = ri + 1
+        }
+        // The adapter may leave the PC out: the top frame's instruction.
+        var pc : int32 = self.top_pc()
+        if not self.registers.contains("PC") and pc >= 0 {
+            var pc_text : string = hex8(cast<int64>(pc))
+            self.registers["PC"] = pc_text
+            self.register_order.append("PC")
+            if self.previous_registers.contains("PC") and self.previous_registers["PC"] != pc_text {
+                self.changed_registers.append("PC")
+            }
+        }
+    }
+
+    // A stop on a line breakpoint counts one hit for it (DAP sends no count).
+    private fn count_breakpoint_hit(top_fn : string = "") var {
+        var reason : string = self.client.last_stop_reason
+        if reason != "breakpoint" and reason != "function breakpoint" and reason != "data breakpoint" {
+            return
+        }
+        var has_hit_ids : bool = self.client.last_hit_ids.len() > 0
+        var i : int32 = 0
+        while i < self.breakpoints.len() {
+            var bp : BreakpointInfo = self.breakpoints[i]
+            var matched : bool = false
+            if bp.adapter_id > 0 and self.client.last_hit_ids.contains(bp.adapter_id) {
+                matched = true
+            } else if bp.adapter_id == 0 or not has_hit_ids {
+                if reason == "breakpoint" and bp.kind == BP_LINE and bp.line == self.current_line and self.same_file(bp.file_path, self.current_file) {
+                    matched = true
+                } else if reason == "function breakpoint" and bp.kind == BP_FUNCTION and top_fn.len() > 0 {
+                    var fn_clean : string = top_fn
+                    if fn_clean.contains("(") {
+                        fn_clean = fn_clean.split("(")[0]
+                    }
+                    if bp.function_name == top_fn or bp.function_name == fn_clean {
+                        matched = true
+                    }
+                }
+            }
+            if matched {
+                bp.hit_count = bp.hit_count + 1
+                self.breakpoints[i] = bp
+            }
+            i = i + 1
+        }
+    }
+
+    private fn check_watchpoint_hit() var {
+        if self.client.last_stop_reason != "data breakpoint" {
+            return
+        }
+        var i : int32 = 0
+        while i < self.breakpoints.len() {
+            var bp : BreakpointInfo = self.breakpoints[i]
+            if bp.kind == BP_DATA and bp.adapter_id > 0 and self.client.last_hit_ids.contains(bp.adapter_id) {
+                self.status_msg = "PAUSED (Watchpoint #" + bp.id.to_string() + ")"
+                var target : string = hex8(bp.address)
+                if bp.var_name.len() > 0 {
+                    target = "variable '" + bp.var_name + "' (" + hex8(bp.address) + ")"
+                }
+                var line : string = "Watchpoint #" + bp.id.to_string() + " hit: " + bp.access_type + " on " + target + " (" + bp.size.to_string() + "B)"
+                if line != self.last_watch_hit_logged {
+                    self.last_watch_hit_logged = line
+                    self.log(line)
+                }
+                return
+            }
+            i = i + 1
+        }
+    }
+
+    private fn check_exception() var {
+        var info : ExceptionInfo = self.client.exception_info(self.selected_thread_id)
+        self.current_exception = info
+        if info.exception_id.len() == 0 {
+            return
+        }
+        var msg : string = info.message
+        if msg.len() == 0 { msg = info.description }
+        self.status_msg = "CRASH: " + info.exception_id + " (" + msg + ")"
+        var line : string = "CRASH on Actor #" + (self.selected_thread_id - 1).to_string() + ": " + info.description
+        if line != self.last_crash_logged {
+            self.last_crash_logged = line
+            self.log(line)
+        }
+    }
+
+    fn top_pc() -> int32 {
+        if self.stack_frames.len() > 0 {
+            return self.stack_frames[0].pc
+        }
+        return -1
+    }
+
+    fn refresh_disassembly(rows : int32) var {
+        var pc : int32 = self.top_pc()
+        self.disasm_pc = pc
+        if pc < 0 {
+            self.disasm.clear()
+            return
+        }
+        var half : int32 = rows / 2
+        self.disasm = self.client.disassemble(hex8(cast<int64>(pc)), 0 - half, rows)
+    }
+
+    fn open_memory(addr : int64) var {
+        self.mem_open = true
+        self.mem_addr = addr
+        if self.mem_addr < 0 { self.mem_addr = 0 }
+        self.refresh_memory()
+    }
+
+    fn refresh_memory() var {
+        if self.mem_block.address == self.mem_addr {
+            self.mem_prev = self.mem_block.bytes
+            self.mem_prev_addr = self.mem_block.address
+        }
+        self.mem_block = self.client.read_memory(self.mem_addr, 256)
+    }
+
+    // ---- Breakpoints ---------------------------------------------------------
+
+    fn new_bp_id() var -> int32 {
+        var id : int32 = self.next_bp_id
+        self.next_bp_id = self.next_bp_id + 1
+        return id
+    }
+
+    fn same_file(a : string, b : string) -> bool {
+        return a == b or get_basename(a) == get_basename(b)
+    }
+
+    fn bp_target_file() var -> string {
+        if self.has_source() {
+            return self.current_file
+        }
+        var srcs : array<string> = self.get_source_files()
+        if srcs.len() > 0 {
+            return srcs[0]
+        }
+        return self.current_file
+    }
+
+    // setBreakpoints for `file`: its enabled line breakpoints, whose
+    // verified/line/message come from the answer.
+    fn sync_breakpoints_for_file(file_path : string) var {
+        var sent : array<BreakpointInfo> = []
+        var idx : array<int32> = []
+        var i : int32 = 0
+        while i < self.breakpoints.len() {
+            var bp : BreakpointInfo = self.breakpoints[i]
+            if bp.kind == BP_LINE and bp.enabled and self.same_file(bp.file_path, file_path) {
+                sent.append(bp)
+                idx.append(i)
+            }
+            i = i + 1
+        }
+        var res : array<BreakpointResult> = self.client.set_source_breakpoints_with_info(file_path, sent)
+        var k : int32 = 0
+        while k < res.len() and k < idx.len() {
+            var bp : BreakpointInfo = self.breakpoints[idx[k]]
+            bp.verified = res[k].verified
+            bp.message = res[k].message
+            bp.adapter_id = res[k].adapter_id
+            if res[k].line > 0 {
+                bp.line = res[k].line
+            }
+            self.breakpoints[idx[k]] = bp
+            k = k + 1
+        }
+    }
+
+    fn sync_function_breakpoints() var {
+        var sent : array<BreakpointInfo> = []
+        var idx : array<int32> = []
+        var i : int32 = 0
+        while i < self.breakpoints.len() {
+            var bp : BreakpointInfo = self.breakpoints[i]
+            if bp.kind == BP_FUNCTION and bp.enabled {
+                sent.append(bp)
+                idx.append(i)
+            }
+            i = i + 1
+        }
+        var res : array<BreakpointResult> = self.client.set_function_breakpoints(sent)
+        var k : int32 = 0
+        while k < res.len() and k < idx.len() {
+            var bp : BreakpointInfo = self.breakpoints[idx[k]]
+            bp.verified = res[k].verified
+            bp.message = res[k].message
+            bp.adapter_id = res[k].adapter_id
+            if res[k].line > 0 {
+                bp.line = res[k].line
+            }
+            self.breakpoints[idx[k]] = bp
+            k = k + 1
+        }
+    }
+
+    fn sync_data_breakpoints() var {
+        var sent : array<BreakpointInfo> = []
+        var idx : array<int32> = []
+        var i : int32 = 0
+        while i < self.breakpoints.len() {
+            var bp : BreakpointInfo = self.breakpoints[i]
+            if bp.kind == BP_DATA and bp.enabled and bp.data_id.len() > 0 {
+                sent.append(bp)
+                idx.append(i)
+            }
+            i = i + 1
+        }
+        var res : array<BreakpointResult> = self.client.set_data_breakpoints(sent)
+        var k : int32 = 0
+        while k < res.len() and k < idx.len() {
+            var bp : BreakpointInfo = self.breakpoints[idx[k]]
+            bp.verified = res[k].verified
+            bp.message = res[k].message
+            bp.adapter_id = res[k].adapter_id
+            self.breakpoints[idx[k]] = bp
+            k = k + 1
+        }
+    }
+
+    fn sync_breakpoint(bp : BreakpointInfo) var {
+        if bp.kind == BP_LINE {
+            self.sync_breakpoints_for_file(bp.file_path)
+        } else if bp.kind == BP_FUNCTION {
+            self.sync_function_breakpoints()
+        } else {
+            self.sync_data_breakpoints()
+        }
+    }
+
+    // Every breakpoint, every file (a restart; the first launch with -b).
+    fn resend_all_breakpoints() var {
+        var files : array<string> = []
+        var i : int32 = 0
+        while i < self.breakpoints.len() {
+            var bp : BreakpointInfo = self.breakpoints[i]
+            if bp.kind == BP_LINE and not files.contains(bp.file_path) {
+                files.append(bp.file_path)
+            }
+            i = i + 1
+        }
+        var fi : int32 = 0
+        while fi < files.len() {
+            self.sync_breakpoints_for_file(files[fi])
+            fi = fi + 1
+        }
+        self.sync_function_breakpoints()
+    }
+
+    // Data breakpoints hold this run's addresses: after a restart each is
+    // resolved again by its variable name at the entry stop.
+    fn reresolve_data_breakpoints() var {
+        var any : bool = false
+        var i : int32 = 0
+        while i < self.breakpoints.len() {
+            var bp : BreakpointInfo = self.breakpoints[i]
+            if bp.kind == BP_DATA {
+                any = true
+                if bp.var_name.len() > 0 {
+                    var t : DataBreakpointTarget = self.client.data_breakpoint_info(bp.var_name, -1)
+                    bp.data_id = t.data_id
+                    bp.address = t.address
+                    if t.size > 0 { bp.size = t.size }
+                    if t.data_id.len() == 0 {
+                        bp.verified = false
+                        bp.message = "Variable not in scope"
+                    }
+                }
+                self.breakpoints[i] = bp
+            }
+            i = i + 1
+        }
+        if any {
+            self.sync_data_breakpoints()
+        }
+    }
+
+    fn index_of_bp(id : int32) -> int32 {
+        var i : int32 = 0
+        while i < self.breakpoints.len() {
+            if self.breakpoints[i].id == id {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    // A line breakpoint (a logpoint when `log_msg` is set). Returns its id,
+    // 0 when the adapter did not accept it.
+    fn add_line_breakpoint(file_path : string, line : int32, cond : string, hit : string, log_msg : string) var -> int32 {
+        var bp : BreakpointInfo = BreakpointInfo(self.new_bp_id(), file_path, line)
+        bp.condition = cond
+        bp.hit_condition = hit
+        bp.log_message = log_msg
+        bp.is_logpoint = log_msg.len() > 0
+        self.breakpoints.append(bp)
+        self.sync_breakpoints_for_file(file_path)
+        var i : int32 = self.index_of_bp(bp.id)
+        if i >= 0 and not self.breakpoints[i].verified {
+            return 0 - bp.id
+        }
+        return bp.id
+    }
+
+    fn add_function_breakpoint(name : string, cond : string, hit : string) var -> int32 {
+        var bp : BreakpointInfo = BreakpointInfo(self.new_bp_id(), "", 0)
+        bp.kind = BP_FUNCTION
+        bp.function_name = name
+        bp.condition = cond
+        bp.hit_condition = hit
+        self.breakpoints.append(bp)
+        self.sync_function_breakpoints()
+        var i : int32 = self.index_of_bp(bp.id)
+        if i >= 0 and not self.breakpoints[i].verified {
+            return 0 - bp.id
+        }
+        return bp.id
+    }
+
+    // A watchpoint on `target` (a variable, an expression, an address).
+    // Returns the breakpoint, id 0 when unresolvable.
+    fn add_data_breakpoint(target : string, access : string, size : int32) var -> BreakpointInfo {
+        var t : DataBreakpointTarget = self.client.data_breakpoint_info(target, self.selected_frame_id())
+        var bp : BreakpointInfo = BreakpointInfo(0, "", 0)
+        if t.data_id.len() == 0 {
+            return bp
+        }
+        bp.id = self.new_bp_id()
+        bp.kind = BP_DATA
+        bp.is_watchpoint = true
+        bp.data_id = t.data_id
+        bp.var_name = target
+        bp.access_type = access
+        bp.address = t.address
+        bp.size = t.size
+        if size > 0 { bp.size = size }
+        self.breakpoints.append(bp)
+        self.sync_data_breakpoints()
+        var i : int32 = self.index_of_bp(bp.id)
+        if i >= 0 {
+            return self.breakpoints[i]
+        }
+        return bp
+    }
+
+    fn toggle_breakpoint(line : int32) var {
+        var file : string = self.bp_target_file()
+        if file.len() == 0 { return }
+        var i : int32 = 0
+        while i < self.breakpoints.len() {
+            var bp : BreakpointInfo = self.breakpoints[i]
+            if bp.kind == BP_LINE and bp.line == line and self.same_file(bp.file_path, file) {
+                self.breakpoints.remove(i)
+                self.log("Removed breakpoint #" + bp.id.to_string())
+                self.sync_breakpoints_for_file(file)
+                self.clamp_bp_selection()
+                return
+            }
+            i = i + 1
+        }
+        var id : int32 = self.add_line_breakpoint(file, line, "", "", "")
+        if id > 0 {
+            var at : int32 = self.breakpoints[self.index_of_bp(id)].line
+            self.log("Set breakpoint at " + get_basename(file) + ":" + at.to_string())
+        } else {
+            var k : int32 = self.index_of_bp(0 - id)
+            var why : string = "no code"
+            if k >= 0 and self.breakpoints[k].message.len() > 0 {
+                why = self.breakpoints[k].message
+            }
+            if k >= 0 {
+                self.breakpoints.remove(k)
+            }
+            self.sync_breakpoints_for_file(file)
+            self.log("Could not set breakpoint at line " + line.to_string() + ": " + why)
+        }
+    }
+
+    // W: a watchpoint on the first variable of the line; the same again
+    // removes it (decision: DAP dataBreakpointInfo, spec §2.7).
+    fn toggle_watchpoint_on_line(line : int32) var {
+        if not self.file_cache.contains(self.current_file) { return }
+        var lines : array<string> = self.file_cache[self.current_file]
+        if line < 1 or line > lines.len() { return }
+        var ids : array<string> = line_identifiers(lines[line - 1])
+        var k : int32 = 0
+        while k < ids.len() {
+            var name : string = ids[k]
+            var j : int32 = 0
+            while j < self.breakpoints.len() {
+                var bp : BreakpointInfo = self.breakpoints[j]
+                if bp.kind == BP_DATA and bp.var_name == name {
+                    self.breakpoints.remove(j)
+                    self.sync_data_breakpoints()
+                    self.clamp_bp_selection()
+                    self.log("Removed watchpoint #" + bp.id.to_string() + " on '" + name + "'")
+                    return
+                }
+                j = j + 1
+            }
+            k = k + 1
+        }
+        k = 0
+        while k < ids.len() {
+            var bp : BreakpointInfo = self.add_data_breakpoint(ids[k], "write", 0)
+            if bp.id > 0 {
+                self.log("Set watchpoint #" + bp.id.to_string() + " on variable '" + ids[k] + "' at " + hex8(bp.address) + " (" + bp.size.to_string() + "B, " + bp.access_type + ")")
+                return
+            }
+            k = k + 1
+        }
+        self.log("No variable found on line " + line.to_string() + " to watch")
+    }
+
+    fn clamp_bp_selection() var {
+        if self.selected_bp_idx >= self.breakpoints.len() {
+            self.selected_bp_idx = self.breakpoints.len() - 1
+        }
+        if self.selected_bp_idx < 0 {
+            self.selected_bp_idx = 0
+        }
+    }
+
+    fn delete_breakpoint_by_id(id : int32) var -> bool {
+        var i : int32 = self.index_of_bp(id)
+        if i < 0 { return false }
+        var bp : BreakpointInfo = self.breakpoints[i]
+        self.breakpoints.remove(i)
+        self.sync_breakpoint(bp)
+        self.clamp_bp_selection()
+        return true
+    }
+
+    fn set_breakpoint_enabled(id : int32, enabled : bool) var -> bool {
+        var i : int32 = self.index_of_bp(id)
+        if i < 0 { return false }
+        var bp : BreakpointInfo = self.breakpoints[i]
+        bp.enabled = enabled
+        self.breakpoints[i] = bp
+        self.sync_breakpoint(bp)
+        return true
+    }
+
+    fn set_breakpoint_condition(id : int32, cond : string) var -> bool {
+        var i : int32 = self.index_of_bp(id)
+        if i < 0 { return false }
+        var bp : BreakpointInfo = self.breakpoints[i]
+        bp.condition = cond.trim()
+        self.breakpoints[i] = bp
+        self.sync_breakpoint(bp)
+        if bp.condition.len() > 0 {
+            self.log("Breakpoint #" + bp.id.to_string() + " condition set to: " + bp.condition)
+            self.status_msg = "Condition set on Breakpoint #" + bp.id.to_string()
+        } else {
+            self.log("Breakpoint #" + bp.id.to_string() + " condition cleared")
+            self.status_msg = "Condition cleared on Breakpoint #" + bp.id.to_string()
+        }
+        return true
+    }
+
+    fn selected_breakpoint() -> BreakpointInfo {
+        if self.selected_bp_idx >= 0 and self.selected_bp_idx < self.breakpoints.len() {
+            return self.breakpoints[self.selected_bp_idx]
+        }
+        return BreakpointInfo(0, "", 0)
+    }
+
+    fn set_selected_breakpoint_condition(cond : string) var {
+        var bp : BreakpointInfo = self.selected_breakpoint()
+        if bp.id > 0 {
+            _ = self.set_breakpoint_condition(bp.id, cond)
+        }
+    }
+
+    fn toggle_selected_breakpoint_enabled() var {
+        var bp : BreakpointInfo = self.selected_breakpoint()
+        if bp.id == 0 { return }
+        _ = self.set_breakpoint_enabled(bp.id, not bp.enabled)
+        var status_str : string = " disabled"
+        if not bp.enabled {
+            status_str = " enabled"
+        }
+        self.log("Breakpoint #" + bp.id.to_string() + status_str)
+    }
+
+    fn delete_selected_breakpoint() var {
+        var bp : BreakpointInfo = self.selected_breakpoint()
+        if bp.id == 0 { return }
+        _ = self.delete_breakpoint_by_id(bp.id)
+        self.log("Deleted breakpoint #" + bp.id.to_string())
+    }
+
+    // t/a in the Breakpoints panel: write -> read -> readWrite.
+    fn cycle_selected_access() var {
+        var bp : BreakpointInfo = self.selected_breakpoint()
+        if bp.id == 0 or bp.kind != BP_DATA { return }
+        var i : int32 = self.index_of_bp(bp.id)
+        if bp.access_type == "write" {
+            bp.access_type = "read"
+        } else if bp.access_type == "read" {
+            bp.access_type = "readWrite"
+        } else {
+            bp.access_type = "write"
+        }
+        self.breakpoints[i] = bp
+        self.sync_data_breakpoints()
+        var what : string = "#" + bp.id.to_string()
+        if bp.var_name.len() > 0 {
+            what = "'" + bp.var_name + "'"
+        }
+        self.log("Watchpoint #" + bp.id.to_string() + " on " + what + " access type set to " + bp.access_type)
+    }
+
+    fn jump_to_selected_breakpoint() var {
+        var bp : BreakpointInfo = self.selected_breakpoint()
+        if bp.id == 0 { return }
+        if bp.file_path.len() > 0 {
+            self.load_source_file(bp.file_path)
+        }
+        if bp.line > 0 {
+            self.goto_line(bp.line)
+        }
+        self.active_panel = 1
+    }
+
+    // GOTO: bounded to the file, centred.
+    fn goto_line(n : int32) var {
+        var line : int32 = n
+        var max_l : int32 = 1
+        if self.file_cache.contains(self.current_file) {
+            max_l = self.file_cache[self.current_file].len()
+        }
+        if line > max_l { line = max_l }
+        if line < 1 { line = 1 }
+        self.code_cursor_line = line
+        self.force_cursor_center = true
+        self.active_panel = 1
+    }
+
+    // ---- Watches ----------------------------------------------------------------
+
+    fn add_watch(expr : string) var -> bool {
+        var e : string = expr.trim()
+        if e.len() == 0 or self.watches.contains(e) {
+            return false
+        }
+        self.watches.append(e)
+        if self.client.is_stopped and self.is_session_started {
+            var r : string = self.client.evaluate(e, self.selected_frame_id())
+            if r.starts_with("Error") or r.starts_with("<error") or r == "nil" {
+                r = "n/a"
+            }
+            self.watch_results[e] = r
+        } else {
+            self.watch_results[e] = "n/a"
+        }
+        return true
+    }
+
+    fn remove_watch(idx : int32) var -> bool {
+        if idx < 0 or idx >= self.watches.len() {
+            return false
+        }
+        self.watches.remove(idx)
+        return true
+    }
+
+    // ---- Threads -----------------------------------------------------------------
+
+    fn select_thread(tid : int32) var {
+        if tid != self.selected_thread_id {
+            self.actor_changed_instant = time.monotonic()
+            self.force_cursor_center = true
+        }
+        self.selected_thread_id = tid
+        self.selected_frame_idx = 0
+        self.stack_scroll = 0
+        if self.client.is_stopped and self.is_session_started {
+            self.stack_frames = self.client.get_stack_trace(tid)
+            if self.stack_frames.len() > 0 {
+                var top : StackFrameInfo = self.stack_frames[0]
+                if top.source_path.len() > 0 {
+                    self.load_source_file(top.source_path)
+                }
+                if top.line > 0 {
+                    self.current_line = top.line
+                    self.code_cursor_line = top.line
+                }
+            }
+            self.refresh_frame()
+            self.check_exception()
+        }
+    }
+
+    fn cycle_thread(delta : int32) var {
+        if self.threads.len() == 0 { return }
+        var cur : int32 = 0
+        var i : int32 = 0
+        while i < self.threads.len() {
+            if self.threads[i].id == self.selected_thread_id {
+                cur = i
+                break
+            }
+            i = i + 1
+        }
+        var n : int32 = self.threads.len()
+        var next : int32 = (cur + delta + n) % n
+        self.select_thread(self.threads[next].id)
+    }
+
+    fn is_file_highlighted() -> bool {
+        return self.file_changed_instant.elapsed().as_seconds() < 4.0
+    }
+
+    fn is_actor_highlighted() -> bool {
+        return self.actor_changed_instant.elapsed().as_seconds() < 4.0
+    }
+
+    fn find_main_line(file_path : string) var -> int32 {
+        if not self.file_cache.contains(file_path) {
+            return 1
+        }
+        if self.main_line_cache.contains(file_path) {
+            return self.main_line_cache[file_path]
+        }
+        var lines : array<string> = self.file_cache[file_path]
+        var i : int32 = 0
+        while i < lines.len() {
+            var s : string = lines[i].trim()
+            if s.find("main") >= 0 and (s.find("fn") >= 0 or s.find("def") >= 0 or s.ends_with(":")) {
+                var res : int32 = i + 1
+                if i + 1 < lines.len() {
+                    res = i + 2
+                }
+                self.main_line_cache[file_path] = res
+                return res
+            }
+            i = i + 1
+        }
+        self.main_line_cache[file_path] = 1
+        return 1
+    }
+
+    fn resolve_source_path(file_path : string) var -> string {
+        if file_path.len() == 0 { return "" }
+        if self.resolved_path_cache.contains(file_path) {
+            return self.resolved_path_cache[file_path]
+        }
+        var res : string = self.do_resolve_source_path(file_path)
+        self.resolved_path_cache[file_path] = res
+        return res
+    }
+
+    private fn do_resolve_source_path(file_path : string) -> string {
+        if file_path.len() == 0 { return "" }
+        if fs.exists(file_path) { return file_path }
+
+        // 1. Relative to cwd
+        var cwd : string = fs.cwd()
+        var cand : string = cwd + "/" + file_path
+        if fs.exists(cand) { return cand }
+
+        // 2. Relative to configured source directories
+        var sdi : int32 = 0
+        while sdi < self.source_directories.len() {
+            var sdir : string = self.source_directories[sdi]
+            var cs1 : string = sdir + "/" + file_path
+            if fs.exists(cs1) { return cs1 }
+            var cs2 : string = sdir + "/" + get_basename(file_path)
+            if fs.exists(cs2) { return cs2 }
+            sdi = sdi + 1
+        }
+
+        // 3. Relative to loaded nxe directory and its parent directories
+        var nxe_file : string = self.nxe_path
+        if nxe_file.len() == 0 { nxe_file = self.current_file }
+        if nxe_file.len() > 0 {
+            var d : string = get_dirname(nxe_file)
+            var c1 : string = d + "/" + file_path
+            if fs.exists(c1) { return c1 }
+            var c1_base : string = d + "/" + get_basename(file_path)
+            if fs.exists(c1_base) { return c1_base }
+
+            var parent_d : string = get_dirname(d)
+            if parent_d.len() > 0 and parent_d != d {
+                var c2 : string = parent_d + "/" + file_path
+                if fs.exists(c2) { return c2 }
+                var c2_base : string = parent_d + "/" + get_basename(file_path)
+                if fs.exists(c2_base) { return c2_base }
+            }
+
+            var src_d : string = d + "/src/" + file_path
+            if fs.exists(src_d) { return src_d }
+        }
+
+        // 4. Relative to browser_dir
+        if self.browser_dir.len() > 0 {
+            var cb : string = self.browser_dir + "/" + get_basename(file_path)
+            if fs.exists(cb) { return cb }
+            var cb_rel : string = self.browser_dir + "/" + file_path
+            if fs.exists(cb_rel) { return cb_rel }
+        }
+
+        return ""
+    }
+
+    fn add_source_file(file_path : string) var {
+        if file_path.len() == 0 { return }
+        var i : int32 = 0
+        while i < self.source_files.len() {
+            if self.source_files[i] == file_path {
+                return
+            }
+            i = i + 1
+        }
+        var resolved : string = self.resolve_source_path(file_path)
+        var target : string = file_path
+        if resolved.len() > 0 { target = resolved }
+        var t_base : string = get_basename(target)
+        i = 0
+        while i < self.source_files.len() {
+            if get_basename(self.source_files[i]) == t_base {
+                if not path.Path.create(self.source_files[i]).is_absolute() and path.Path.create(target).is_absolute() {
+                    self.source_files[i] = target
+                }
+                return
+            }
+            i = i + 1
+        }
+        self.source_files.append(target)
+    }
+
+    fn load_source_file(file_path : string) var {
+        if file_path.len() == 0 { return }
+        if self.file_cache.contains(file_path) {
+            self.current_file = file_path
+            self.add_source_file(file_path)
+            return
+        }
+        var base_name : string = get_basename(file_path)
+        if self.file_cache.contains(base_name) {
+            self.current_file = file_path
+            self.file_cache[file_path] = self.file_cache[base_name]
+            self.add_source_file(file_path)
+            return
+        }
+
+        var resolved : string = self.resolve_source_path(file_path)
+        var target : string = file_path
+        if resolved.len() > 0 {
+            target = resolved
+        }
+
+        if self.file_cache.contains(target) {
+            self.current_file = target
+            if file_path != target {
+                self.file_cache[file_path] = self.file_cache[target]
+            }
+            self.add_source_file(target)
+            return
+        }
+
+        if fs.exists(target) {
+            try {
+                var content : string = io.file.read_file(target)
+                var lines : array<string> = content.split("\n")
+                self.file_cache[target] = lines
+                if file_path != target {
+                    self.file_cache[file_path] = lines
+                }
+                var base : string = get_basename(target)
+                if not self.file_cache.contains(base) {
+                    self.file_cache[base] = lines
+                }
+                self.current_file = target
+                self.add_source_file(target)
+                if self.last_file != file_path {
+                    self.last_file = file_path
+                    self.file_changed_instant = time.monotonic()
+                }
+            } catch (e : root.Exception) {
+                self.log("Could not read source: " + file_path)
+            }
+        }
+    }
+
+    fn find_primary_source_file() var -> string {
+        var i : int32 = 0
+        while i < self.source_files.len() {
+            var b : string = get_basename(self.source_files[i]).lower()
+            if b.starts_with("entry.") or b.starts_with("main.") {
+                return self.source_files[i]
+            }
+            i = i + 1
+        }
+        var c_keys : array<string> = self.file_cache.keys()
+        var ci : int32 = 0
+        while ci < c_keys.len() {
+            var b : string = get_basename(c_keys[ci]).lower()
+            if b.starts_with("entry.") or b.starts_with("main.") {
+                return c_keys[ci]
+            }
+            ci = ci + 1
+        }
+        if self.source_files.len() > 0 {
+            return self.source_files[0]
+        }
+        return ""
+    }
+
+    fn get_source_files() var -> array<string> {
+        var files : array<string> = []
+
+        // 1. Primary source file first
+        var primary : string = self.find_primary_source_file()
+        if primary.len() > 0 {
+            var res_p : string = self.resolve_source_path(primary)
+            if res_p.len() > 0 { primary = res_p }
+            files.append(primary)
+        }
+
+        // 2. Any files already in source_files
+        var sfi : int32 = 0
+        while sfi < self.source_files.len() {
+            var sf : string = self.source_files[sfi]
+            var sf_base : string = get_basename(sf)
+            var already : bool = false
+            var fi : int32 = 0
+            while fi < files.len() {
+                if get_basename(files[fi]) == sf_base {
+                    if not path.Path.create(files[fi]).is_absolute() and path.Path.create(sf).is_absolute() {
+                        files[fi] = sf
+                    }
+                    already = true
+                    break
+                }
+                fi = fi + 1
+            }
+            if not already {
+                files.append(sf)
+            }
+            sfi = sfi + 1
+        }
+
+        // 3. Any keys in file_cache ending in .kq or .kqa
+        var c_keys : array<string> = self.file_cache.keys()
+        var ci : int32 = 0
+        while ci < c_keys.len() {
+            var cached : string = c_keys[ci]
+            if cached.ends_with(".kq") or cached.ends_with(".kqa") {
+                var c_base : string = get_basename(cached)
+                var already : bool = false
+                var fi : int32 = 0
+                while fi < files.len() {
+                    if get_basename(files[fi]) == c_base {
+                        if not path.Path.create(files[fi]).is_absolute() and path.Path.create(cached).is_absolute() {
+                            files[fi] = cached
+                        }
+                        already = true
+                        break
+                    }
+                    fi = fi + 1
+                }
+                if not already {
+                    files.append(cached)
+                }
+            }
+            ci = ci + 1
+        }
+
+        self.source_files = files
+        return files
+    }
+
+    fn switch_source_file(target : string) var -> bool {
+        var to_load : string = target
+        var resolved : string = self.resolve_source_path(to_load)
+        if resolved.len() > 0 {
+            to_load = resolved
+        }
+        if not self.file_cache.contains(to_load) {
+            if fs.exists(to_load) {
+                self.load_source_file(to_load)
+            } else {
+                return false
+            }
+        }
+        self.current_file = to_load
+        self.view_mode = 0
+
+        var cur_base : string = get_basename(to_load)
+        var pc_line : int32 = 0
+        if self.stack_frames.len() > 0 {
+            var top : StackFrameInfo = self.stack_frames[0]
+            if get_basename(top.source_path) == cur_base {
+                pc_line = top.line
+            }
+        }
+
+        if pc_line > 0 {
+            self.current_line = pc_line
+            self.code_cursor_line = pc_line
+        } else if not self.is_session_started {
+            var primary : string = self.find_primary_source_file()
+            if primary.len() > 0 and get_basename(primary) == cur_base {
+                var main_ln : int32 = self.find_main_line(to_load)
+                self.current_line = main_ln
+                self.code_cursor_line = main_ln
+            } else {
+                self.current_line = 0
+                self.code_cursor_line = 1
+            }
+        } else {
+            self.current_line = 0
+            self.code_cursor_line = 1
+        }
+
+        self.status_msg = "Switched to " + cur_base
+        self.force_cursor_center = true
+        return true
+    }
+}

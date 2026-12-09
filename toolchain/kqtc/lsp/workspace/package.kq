@@ -1,0 +1,375 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The workspace of a document: the package it is in -- the nearest directory
+above it with a `koloq.toml` --, its path dependencies and the members of its
+workspace, each a library named after its package whose modules are the
+directories of its sources (`[build].source-dir`, `src` by default). Read from
+the manifests (`kqtc.pkg`), nothing downloaded.
+
+What the server takes from it: where the sources of the modules of the
+workspace are, as `<package>=<source directory>` roots for the definition of a
+declaration another unit of the workspace imports (`library_location`) -- the
+packages of its lock in the store included --, and the directories its imports are
+searched in, as `koloq` builds them (`package_lib_dirs`).
+
+@since 1.0
+#/
+module kqtc.lsp.workspace
+
+import fs
+import kqtc.names
+import os
+import kqtc.frontend.modules
+import kqtc.pkg.build
+import kqtc.pkg.config
+import kqtc.pkg.globals
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.policy
+import kqtc.pkg.store
+import kqtc.pkg.toolchain
+import kqtc.pkg.project
+import kqtc.pkg.util
+import kqtc.pkg.workspace
+
+/#
+The toolchain `package_lib_dirs` names the store's builds after: its build key (the ABI
+identity) and standard library identity, as `koloq` detects them (on `PATH`); empty without one.
+#/
+export fn toolchain_key() -> array<string> {
+    try {
+        var identity : kqtc.pkg.toolchain.ToolchainIdentity = kqtc.pkg.toolchain.detect()
+        return [identity.build_key(), identity.stdlib()]
+    } catch (e : Exception) {
+        // No toolchain on PATH: no directory of the store.
+    }
+    return []
+}
+
+/#
+The libraries the document at `path`, in a package, imports from, as `koloq` gives them to
+`kqc` (`koloq metadata`, its `libs` then its `lib_dirs`, spec 6.21), for the `debug` then the
+`release` profile: by their file, its own library for the program of a package that is both,
+the libraries of the project's other packages it declares (in the target directory), and
+those of its dependencies in the store, built for `toolchain` (`toolchain_key`, empty: none);
+then the directories of the global libraries it may use. A file of the package's tests gets
+its test programs' (`test_libs`): its own library and its test dependencies too. Not the
+standard library, which the server already has. Empty outside a package.
+#/
+export fn package_lib_dirs(path : string, toolchain : array<string>) -> array<string> {
+    var out : array<string> = []
+    var file : string = kqtc.pkg.util.abspath(path)
+    var package_dir : string = kqtc.pkg.project.find_project_root(kqtc.pkg.util.dirname(file))
+    if package_dir.len() == 0 {
+        return out
+    }
+    var root : string = kqtc.pkg.workspace.find_workspace_root(package_dir)
+    if root.len() == 0 {
+        root = package_dir
+    }
+    try {
+        var manifest : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(kqtc.pkg.util.join(root, kqtc.names.manifest()))
+        var package : kqtc.pkg.manifest.Manifest = manifest
+        if package_dir != root {
+            package = kqtc.pkg.manifest.Manifest.load(kqtc.pkg.util.join(package_dir, kqtc.names.manifest()))
+        }
+        if package.is_virtual() {
+            return out
+        }
+        var roots : array<string> = []
+        if not manifest.is_virtual() {
+            roots.append(manifest.name())
+        }
+        if kqtc.pkg.workspace.is_workspace(manifest) {
+            for var m in kqtc.pkg.workspace.discover_members(manifest, root) {
+                roots.append(m.manifest().name())
+            }
+        }
+        var entries : array<kqtc.pkg.lock.LockEntry> = []
+        try {
+            entries = kqtc.pkg.lock.Lockfile.load(kqtc.pkg.util.join(root, kqtc.names.lock())).packages()
+        } catch (e : Exception) {
+            // No lock, or one that does not read: the project's own libraries only.
+        }
+        var tests : string = kqtc.pkg.util.normpath(kqtc.pkg.util.join(package_dir, package.effective_tests_dir()))
+        var for_tests : bool = file.starts_with(tests + "/")
+        var store : kqtc.pkg.store.Store = kqtc.pkg.store.Store("", "")
+        var key : array<string> = ["", ""]
+        if toolchain.len() == 2 {
+            key = toolchain
+        }
+        var std_lib : string = kqtc.names.env("STD_LIB", "")
+        var target : string = kqtc.pkg.project.resolve_target_dir(manifest, root, "")[0]
+        // A dependency built under policies is in the store under their key (koloq spec 2.17 rule 5).
+        var policies : array<kqtc.pkg.policy.Policy> = _policies_of(manifest, root, package, package_dir)
+        for var profile in ["debug", "release"] {
+            var dirs : array<string> = kqtc.pkg.build.metadata_libs(package, entries, store, kqtc.pkg.policy.store_profile(profile, policies), key, toolchain.len() == 2, roots, kqtc.pkg.util.join(target, profile), for_tests)
+            dirs.extend(kqtc.pkg.build.metadata_lib_dirs(package, roots))
+            for var d in dirs {
+                // A library not built yet is not imported from.
+                if (d.ends_with(kqtc.names.library_ext()) or d.ends_with(kqtc.names.dynamic_ext())) and not fs.is_file(d) {
+                    continue
+                }
+                if d != std_lib and not out.contains(d) {
+                    out.append(d)
+                }
+            }
+        }
+    } catch (e : Exception) {
+        // A manifest that does not read: no directory of its own.
+    }
+    return out
+}
+
+/#
+`imports` with the libraries `own` (`package_lib_dirs`) before its own: a library given by its
+file among its files (`lib_files`, found before every directory, as `kqc --lib`), a directory
+among its directories.
+@param imports  The options of the imports.
+@param own      The libraries of the document's package: files and directories.
+@returns        The options.
+#/
+export fn with_libraries(imports : kqtc.frontend.modules.ImportOptions, own : array<string>) -> kqtc.frontend.modules.ImportOptions {
+    var out : kqtc.frontend.modules.ImportOptions = clone imports
+    var files : array<string> = []
+    var dirs : array<string> = []
+    for var d in own {
+        if d.ends_with(kqtc.names.library_ext()) or d.ends_with(kqtc.names.dynamic_ext()) {
+            files.append(d)
+        } else {
+            dirs.append(d)
+        }
+    }
+    for var f in imports.lib_files {
+        if not files.contains(f) {
+            files.append(f)
+        }
+    }
+    for var d in imports.lib_dirs {
+        if not dirs.contains(d) {
+            dirs.append(d)
+        }
+    }
+    out.lib_files = files
+    out.lib_dirs = dirs
+    return out
+}
+
+// The policies `koloq` builds the package at `package_dir` under (koloq spec 2.17): the
+// machine's, the workspace root's and its own; none when one cannot be read -- the build
+// says why.
+fn _policies_of(root_manifest : kqtc.pkg.manifest.Manifest, root : string, package : kqtc.pkg.manifest.Manifest, package_dir : string) -> array<kqtc.pkg.policy.Policy> {
+    var ws_dir : string = ""
+    if package_dir != root and kqtc.pkg.workspace.is_workspace(root_manifest) {
+        ws_dir = root
+    }
+    try {
+        var cfg : kqtc.pkg.config.Config = kqtc.pkg.config.load(kqtc.pkg.store.Store("", "").home())
+        return kqtc.pkg.policy.gather_project([package], [package_dir], root_manifest, ws_dir, cfg)
+    } catch (e : Exception) {
+        return []
+    }
+}
+
+/#
+The policy files `koloq` would read to build the package of the document at `path` (koloq
+spec 2.17), unread: the editor reads each one itself, so that the one that does not read is
+shown at its place and the others still apply. Empty outside a package, or when its manifest
+does not read.
+@param path  The document.
+@returns     The files.
+#/
+export fn package_policy_files(path : string) -> array<string> {
+    var file : string = kqtc.pkg.util.abspath(path)
+    var package_dir : string = kqtc.pkg.project.find_project_root(kqtc.pkg.util.dirname(file))
+    if package_dir.len() == 0 {
+        return []
+    }
+    var root : string = kqtc.pkg.workspace.find_workspace_root(package_dir)
+    if root.len() == 0 {
+        root = package_dir
+    }
+    try {
+        var manifest : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(kqtc.pkg.util.join(root, kqtc.names.manifest()))
+        var package : kqtc.pkg.manifest.Manifest = manifest
+        if package_dir != root {
+            package = kqtc.pkg.manifest.Manifest.load(kqtc.pkg.util.join(package_dir, kqtc.names.manifest()))
+        }
+        var ws_dir : string = ""
+        if package_dir != root and kqtc.pkg.workspace.is_workspace(manifest) {
+            ws_dir = root
+        }
+        var cfg : kqtc.pkg.config.Config = kqtc.pkg.config.load(kqtc.pkg.store.Store("", "").home())
+        return kqtc.pkg.policy.policy_paths(package, package_dir, manifest, ws_dir, cfg)
+    } catch (e : Exception) {
+        // A manifest or a configuration that does not read: koloq build says why.
+    }
+    return []
+}
+
+/#
+Where the library `name` an `import` of the document at `path` names comes from, as
+`koloq` places it for the document's package (spec koloq 2.8 rule 1), in Markdown for
+the hover: a module of the package, a dependency (its version in `koloq.lock`), the
+standard library, or a global library -- with its file, and whether the package may use
+it. Outside a package, only the standard library. "" when it is none of them: `kqc`
+reports the missing library.
+#/
+export fn import_origin(path : string, name : string) -> string {
+    var libs : kqtc.pkg.globals.Libraries = kqtc.pkg.globals.Libraries()
+    var head : string = "**" + name + "**: "
+    var file : string = kqtc.pkg.util.abspath(path)
+    var package_dir : string = kqtc.pkg.project.find_project_root(kqtc.pkg.util.dirname(file))
+    if package_dir.len() == 0 {
+        var in_std : string = kqtc.pkg.globals.library_in(libs.std_lib, name)
+        if in_std.len() > 0 {
+            return head + "the standard library (`" + in_std + "`)"
+        }
+        return ""
+    }
+    var root : string = kqtc.pkg.workspace.find_workspace_root(package_dir)
+    if root.len() == 0 {
+        root = package_dir
+    }
+    try {
+        var package : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(kqtc.pkg.util.join(package_dir, kqtc.names.manifest()))
+        if package.is_virtual() {
+            return ""
+        }
+        var entries : array<kqtc.pkg.lock.LockEntry> = []
+        try {
+            entries = kqtc.pkg.lock.Lockfile.load(kqtc.pkg.util.join(root, kqtc.names.lock())).packages()
+        } catch (e : Exception) {
+            // No lock: the declared dependencies only, without their versions.
+        }
+        var deps : array<string> = []
+        var tests : array<string> = []
+        for var d in package.dependencies() {
+            deps.append(d.name())
+        }
+        for var d in package.test_dependencies() {
+            tests.append(d.name())
+        }
+        var view : kqtc.pkg.globals.PackageView = kqtc.pkg.globals.PackageView(package.name(), package_dir, package)
+        view.dependencies = kqtc.pkg.globals.lock_closure(entries, deps)
+        view.test_dependencies = kqtc.pkg.globals.lock_closure(entries, tests)
+        var for_tests : bool = file.starts_with(kqtc.pkg.util.normpath(view.tests_dir) + "/")
+        var p : kqtc.pkg.globals.Placement = libs.place(view, name, for_tests)
+        if p.kind == "own" {
+            return head + "a module of the package " + package.name()
+        }
+        if p.kind == "dependency" {
+            var what : string = "a dependency of " + package.name()
+            if not deps.contains(name) and not tests.contains(name) {
+                what = "needed by the dependencies of " + package.name()
+            } else if not deps.contains(name) {
+                what = "a test dependency of " + package.name()
+            }
+            for var e in entries {
+                if e.name() == name {
+                    return head + what + ", " + name + " " + e.version().to_string() + " (`" + e.source() + "`)"
+                }
+            }
+            return head + what + ", not in koloq.lock"
+        }
+        if p.kind == "standard" {
+            if kqtc.pkg.globals.toolchain_libraries().contains(name) {
+                return head + "a library of the toolchain, part of the standard library (`" + p.path + "`)"
+            }
+            return head + "the standard library (`" + p.path + "`)"
+        }
+        if p.kind == "global" {
+            var text : string = head + "a global library (" + p.location + ": `" + p.path + "`), not part of the standard library"
+            if not view.allow_global_libs {
+                text = text + ": refused, " + package.name() + " does not set `[resolution] allow_global_libs = true`"
+            }
+            return text
+        }
+    } catch (e : Exception) {
+        // A manifest that does not read: nothing to say.
+    }
+    return ""
+}
+
+/#
+The `<package>=<source directory>` roots of the workspace of the document at
+`path`: its package, the packages it depends on by path, the members of the
+workspaces it is in (a `koloq.toml` above it), and theirs in turn. Empty outside
+a package.
+#/
+export fn workspace_roots(path : string) -> array<string> {
+    var out : array<string> = []
+    var root : string = kqtc.pkg.project.find_project_root(kqtc.pkg.util.dirname(kqtc.pkg.util.abspath(path)))
+    if root.len() == 0 {
+        return out
+    }
+    var seen : map<string, bool> = {}
+    var pending : array<string> = [root]
+    // The workspaces above the package: their members are part of it too.
+    var above : string = kqtc.pkg.util.dirname(root)
+    while above.len() > 0 {
+        if fs.is_file(kqtc.pkg.util.join(above, kqtc.names.manifest())) {
+            pending.append(above)
+        }
+        var parent : string = kqtc.pkg.util.dirname(above)
+        if parent == above {
+            break
+        }
+        above = parent
+    }
+    // The packages of the lock in the store: their sources, for the definitions they give.
+    var project : string = kqtc.pkg.workspace.find_workspace_root(root)
+    if project.len() == 0 {
+        project = root
+    }
+    try {
+        var store : kqtc.pkg.store.Store = kqtc.pkg.store.Store("", "")
+        for var e in kqtc.pkg.lock.Lockfile.load(kqtc.pkg.util.join(project, kqtc.names.lock())).packages() {
+            var sources : string = kqtc.pkg.build.locked_source_dir(store, e)
+            if sources.len() > 0 {
+                out.append(e.name() + "=" + sources)
+            }
+        }
+    } catch (e : Exception) {
+        // No lock: the path dependencies only.
+    }
+    while pending.len() > 0 {
+        var dir : string = pending.pop()
+        if dir in seen {
+            continue
+        }
+        seen[dir] = true
+        var file : string = kqtc.pkg.util.join(dir, kqtc.names.manifest())
+        if not fs.is_file(file) {
+            continue
+        }
+        try {
+            kqtc.lsp.workspace._visit(dir, file, out, pending)
+        } catch (e : Exception) {
+            // A manifest that does not read: its package is left out.
+        }
+    }
+    return out
+}
+
+/# Add the root of the package whose manifest is `file` (in `dir`), and the directories of its path dependencies and members to visit. #/
+fn _visit(dir : string, file : string, var out : array<string>, var pending : array<string>) {
+    var manifest : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(file)
+    if manifest.name().len() > 0 {
+        var sources : string = kqtc.pkg.util.normpath(kqtc.pkg.util.join(dir, manifest.effective_source_dir()))
+        if fs.is_dir(sources) {
+            out.append(manifest.name() + "=" + sources)
+        }
+    }
+    for var dep in manifest.dependencies() {
+        if dep.has("path") {
+            pending.append(kqtc.pkg.util.normpath(kqtc.pkg.util.join(dir, dep.get("path"))))
+        }
+    }
+    for var member in manifest.workspace_members() {
+        if not member.contains("*") {
+            pending.append(kqtc.pkg.util.normpath(kqtc.pkg.util.join(dir, member)))
+        }
+    }
+}

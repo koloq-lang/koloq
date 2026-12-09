@@ -1,0 +1,238 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+OS signal handling: interception, default-restoration, masking, and
+self-emission (`SIGINT`/`SIGTERM`/`SIGHUP`/…). Explicit import: `import os.signal`.
+
+A signal is delivered as a **message** to a designated actor (`notify(sig,
+actor)`), not as a reentrant handler call: the actor receives it through its
+own `virtual fn on_os_signal(sig : Signal)` endpoint, processed sequentially
+like any other message — no reentrancy, no races, every Koloq operation is
+safe to use inside it. `on_os_signal` MUST be declared `virtual` (like
+`onStart`/`onStop`/`onTimer`): delivery is a reflective post with no
+compiled call site, so only a virtual method lands in the vtable slot the
+runtime looks up by name. A non-virtual `on_os_signal` is silently never
+invoked.
+
+Design choices, and the reason for each (the guide chapter
+doc/lang/guide/75-os.signal.md shows the module in use):
+- **`Signal.SIGUSR1` is accepted by no operation in this module** (`notify`/
+  `reset`/`ignore`/`raise` all fail on it, the same way they already fail on
+  `SIGKILL`/`SIGSTOP`): the VM reserves `SIGUSR1` for its own fault
+  escalation, the handling of an actor's fatal crash. Letting user code
+  install a different handler for it, restore its default disposition, or
+  ignore it would silently disable that mechanism; letting `raise` send it
+  could trigger the VM's own handling unexpectedly. A program that needs a
+  user-defined signal uses `SIGUSR2`, which this module handles like any
+  other signal on a POSIX system.
+  The natives return `false` on any refusal, and the module turns that
+  into a `SignalException`.
+- **Windows has only the signals its C runtime emulates**: `SIGINT`, `SIGTERM`,
+  `SIGABRT`, `SIGFPE`, `SIGILL` and `SIGSEGV` (`SIGINT` is Ctrl+C). Every other
+  signal (`SIGHUP`, `SIGUSR2`, `SIGCHLD`…) makes `notify`/`reset`/`ignore`/`raise`
+  throw `SignalException` there.
+@since 1.0
+#/
+module os.signal
+
+import root
+
+#require(library="base.kqs")
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported), implemented by the VM in
+// vm/src/native/signal_natives.c. Natives never throw: they return a
+// sentinel (false) on failure; the Koloq wrappers below turn that into
+// SignalException, exactly like fs.remove/io.file.open.
+// ---------------------------------------------------------------------------
+
+#native(function="signal_notify", id=0x1101)
+fn __signal_notify(sig : int32, target : root.Actor) -> bool
+
+#native(function="signal_reset", id=0x1102)
+fn __signal_reset(sig : int32) -> bool
+
+#native(function="signal_raise", id=0x1103)
+fn __signal_raise(sig : int32) -> bool
+
+#native(function="signal_ignore", id=0x1104)
+fn __signal_ignore(sig : int32) -> bool
+
+#native(function="signal_interrupt", id=0x1105)
+fn __signal_interrupt(sig : int32) -> bool
+
+// ---------------------------------------------------------------------------
+// Public types.
+// ---------------------------------------------------------------------------
+
+/#
+Operating-system signals recognized by this module.
+
+The explicit values match the usual POSIX signal numbers. Real availability
+depends on the platform. `SIGKILL`/`SIGSTOP` cannot be intercepted or
+ignored (`notify`/`ignore` throw `SignalException` for them); `SIGUSR1` is
+reserved by the Koloq runtime itself and is rejected by every operation in
+this module — see the module header.
+@since 1.0
+#/
+export enum Signal {
+    /# Hangup / reload configuration. #/
+    SIGHUP = 1,
+    /# Interactive interrupt (Ctrl-C). #/
+    SIGINT = 2,
+    /# Interactive quit (Ctrl-\), with core dump. #/
+    SIGQUIT = 3,
+    /# Illegal instruction. #/
+    SIGILL = 4,
+    /# Abort. #/
+    SIGABRT = 6,
+    /# Arithmetic error. #/
+    SIGFPE = 8,
+    /# Immediate termination — NOT interceptable. #/
+    SIGKILL = 9,
+    /# Application-defined signal 1 — reserved by the Koloq runtime, see the module header. #/
+    SIGUSR1 = 10,
+    /# Segmentation violation. #/
+    SIGSEGV = 11,
+    /# Application-defined signal 2. #/
+    SIGUSR2 = 12,
+    /# Write to a pipe with no reader. #/
+    SIGPIPE = 13,
+    /# Termination request (the default signal sent by `kill`). #/
+    SIGTERM = 15,
+    /# A child process changed state. #/
+    SIGCHLD = 17,
+    /# Resume after being stopped. #/
+    SIGCONT = 18,
+    /# Stop — NOT interceptable. #/
+    SIGSTOP = 19
+}
+
+/#
+Signal-handling error: a signal that cannot be intercepted/ignored/reset
+(`SIGKILL`, `SIGSTOP`, and — specific to this VM — `SIGUSR1`, reserved
+internally, see the module header), a signal number unavailable on this
+platform, or a registration failure with the operating system.
+@since 1.0
+#/
+export class SignalException extends root.Exception {
+    /# Builds the signal exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Raised in the code of an actor that called `interrupt(sig)`, when `sig` arrives: at its next
+function call or at the next jump back to the start of a loop, so a loop that never ends or a
+recursion stops. Its message is `"interrupted"`. It is an ordinary exception: a `catch` in
+the interrupted code that takes every exception takes it too.
+@since 1.0
+#/
+export class InterruptedException extends SignalException {
+    /# Builds the interruption. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operations.
+// ---------------------------------------------------------------------------
+
+/#
+Registers an **actor** as the recipient of a signal: on every delivery, the
+runtime posts the message `on_os_signal(sig)` to its mailbox. `target` must
+expose an endpoint `virtual fn on_os_signal(sig : Signal)` — declared `virtual`,
+exactly like `onStart`/`onStop`/`onTimer` on `Actor`, since delivery is a
+reflective post (no compiled call site) and only virtual methods land in the
+actor's vtable. A non-virtual `on_os_signal` is silently never invoked (no
+error — the runtime cannot tell "no on_os_signal" apart from "on_os_signal exists
+but isn't virtual"). Registering a new actor for a signal **replaces** the
+previous one.
+@param sig     The signal to intercept.
+@param target  The recipient actor (receives `on_os_signal(sig)`); its
+                `on_os_signal` method must be declared `virtual`.
+@throws SignalException  If `sig` cannot be intercepted (`SIGKILL`,
+                         `SIGSTOP`, `SIGUSR1`) or is unavailable on this
+                         platform, or `target` is not a live actor.
+#/
+export fn notify(sig : enum Signal, target : root.Actor) {
+    var sig_int : int32 = cast<int32>(sig)
+    var ok : bool = __signal_notify(sig_int, target)
+    if not ok {
+        throw SignalException()
+    }
+}
+
+/#
+Restores the system's **default** behavior for this signal (undoes a
+previous `notify` or `ignore`).
+@param sig  The signal to reset.
+@throws SignalException  If `sig` is `SIGUSR1` (reserved) or unavailable on
+                         this platform.
+#/
+export fn reset(sig : enum Signal) {
+    var sig_int : int32 = cast<int32>(sig)
+    var ok : bool = __signal_reset(sig_int)
+    if not ok {
+        throw SignalException()
+    }
+}
+
+/#
+Asks the system to **ignore** this signal (no handler, default behavior
+removed).
+@param sig  The signal to ignore.
+@throws SignalException  If `sig` cannot be masked (`SIGKILL`, `SIGSTOP`,
+                         `SIGUSR1`) or is unavailable on this platform.
+#/
+export fn ignore(sig : enum Signal) {
+    var sig_int : int32 = cast<int32>(sig)
+    var ok : bool = __signal_ignore(sig_int)
+    if not ok {
+        throw SignalException()
+    }
+}
+
+/#
+Interrupts the code of the **calling actor** when `sig` arrives: from then on, each delivery of
+`sig` raises `InterruptedException` in that code at its next function call or at the next
+jump back to the start of a loop. A REPL or a command-line tool arms it around a computation
+that may not end (`interrupt(Signal.SIGINT)`: Ctrl-C), then calls `reset(sig)`, which ends it
+and drops an interruption not raised yet.
+
+A blocking native call (reading a line, `time.sleep`, a socket) is not cut short: the
+exception is raised once it returns, at the next call or loop. An interruption that arrives
+while the actor runs nothing is raised when it runs code again. Calling `interrupt` again, or
+`notify`, `ignore` or `reset` for `sig`, replaces it.
+@param sig  The signal that interrupts (`Signal.SIGINT` for Ctrl-C).
+@throws SignalException  If `sig` cannot be intercepted (`SIGKILL`, `SIGSTOP`, `SIGUSR1`)
+                         or is unavailable on this platform.
+@since 1.0
+#/
+export fn interrupt(sig : enum Signal) {
+    var sig_int : int32 = cast<int32>(sig)
+    var ok : bool = __signal_interrupt(sig_int)
+    if not ok {
+        throw SignalException()
+    }
+}
+
+/#
+Emits a signal **to the current process** (equivalent of POSIX `raise(3)`).
+
+Useful to test a handler, or to self-terminate with default behavior after
+cleanup. Sending a signal to a **different** process (a child) is not
+covered here — see `process`.
+@param sig  The signal to emit.
+@throws SignalException  If `sig` is `SIGUSR1` (reserved) or unavailable on
+                         this platform.
+#/
+export fn raise(sig : enum Signal) {
+    var sig_int : int32 = cast<int32>(sig)
+    var ok : bool = __signal_raise(sig_int)
+    if not ok {
+        throw SignalException()
+    }
+}

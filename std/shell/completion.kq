@@ -1,0 +1,225 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module shell
+
+/#
+Interactive shell engine, REPL, and command execution framework.
+Provides line editing with history, completion, live syntax highlighting,
+UNIX man-style formatted help pages with interactive pager, and command
+pipelines with I/O redirection and external process execution fallback.
+@since 1.0
+#/
+
+#require(library="base.kqs")
+#require(library="stdext.kqs")
+#require(library="io.kqs")
+#require(library="os.kqs")
+#require(library="fs.kqs")
+#require(library="path.kqs")
+#require(library="env.kqs")
+#require(library="time.kqs")
+#require(library="text.kqs")
+#require(library="term.kqs")
+#require(library="cli.kqs")
+#require(library="process.kqs")
+#require(library="convert.kqs")
+#require(library="collections.kqs")
+
+import root
+import stdext
+import term
+import process
+import os.signal
+import cli
+import fs
+import path
+import env
+import os
+import io
+import io.stream
+import io.file
+import text
+import collections
+import time
+import convert
+
+/#
+Abstract auto-completion engine base class.
+@since 1.0
+#/
+export interface Completer {
+    /#
+    Generates completion candidate proposals for the given editing context.
+    @param ctx  Current line editing context.
+    @returns    Array of completion proposals.
+    #/
+    fn complete(ctx : CompletionContext) -> array<Completion>
+}
+
+// A line reader's completer until one is given: it proposes nothing.
+class __NoCompleter implements Completer {
+    fn init() {}
+
+    fn complete(ctx : CompletionContext) -> array<Completion> {
+        return []
+    }
+}
+
+/#
+Filesystem path completer offering real-time directory and file suggestions.
+@since 1.0
+#/
+export class PathCompleter implements Completer {
+    var base_dir : string
+    var only_dirs : bool
+
+    /#
+    Builds a PathCompleter.
+    @param base       Base directory prefix.
+    @param only_dirs  If true, only directories are offered.
+    #/
+    fn init(base : string = "", only_dirs : bool = false) var {
+        self.base_dir = base
+        self.only_dirs = only_dirs
+    }
+
+    /#
+    Completes filesystem paths matching the current word.
+    @param ctx  Editing context.
+    @returns    Matching path suggestions.
+    #/
+    fn complete(ctx : CompletionContext) -> array<Completion> {
+        var results : array<Completion> = []
+        var raw_word : string = ctx.word
+        var target_dir : string = "."
+        var prefix : string = raw_word
+
+        if raw_word.contains("/") {
+            var i : int32 = raw_word.len() - 1
+            while i >= 0 {
+                if raw_word[i:i + 1] == "/" {
+                    target_dir = raw_word.substring(0, i + 1)
+                    prefix = raw_word.substring(i + 1, raw_word.len())
+                    break
+                }
+                i = i - 1
+            }
+        }
+
+        var lookup_dir : string = target_dir
+        if lookup_dir.starts_with("~") {
+            lookup_dir = _user_home() + lookup_dir.substring(1, lookup_dir.len())
+        }
+
+        if fs.exists(lookup_dir) and fs.is_dir(lookup_dir) {
+            var entries : array<string> = fs.list_dir(lookup_dir, false)
+            var entry : string
+            for entry in entries {
+                if entry.starts_with(prefix) {
+                    var full_entry : string = lookup_dir.ends_with("/") ? (lookup_dir + entry) : (lookup_dir + "/" + entry)
+                    var is_directory : bool = fs.is_dir(full_entry)
+                    if (not self.only_dirs) or is_directory {
+                        var completed_text : string = (target_dir == ".") ? entry : (target_dir + entry)
+                        if is_directory {
+                            completed_text = completed_text + "/"
+                        }
+                        var desc : string = is_directory ? "directory" : "file"
+                        results.append(Completion(completed_text, entry, desc))
+                    }
+                }
+            }
+        }
+        return results
+    }
+}
+
+/#
+Static keyword completer suggesting words from a predefined collection.
+@since 1.0
+#/
+export class WordCompleter implements Completer {
+    var words : array<string>
+    var descriptions : array<string>
+
+    /#
+    Builds a WordCompleter with lists of words and descriptions.
+    @param words         List of candidate completion strings.
+    @param descriptions  Corresponding descriptions for each word.
+    #/
+    fn init(words : array<string>, descriptions : array<string>) var {
+        self.words = words
+        self.descriptions = descriptions
+    }
+
+    /#
+    Filters predefined words matching the word prefix under cursor.
+    @param ctx  Editing context.
+    @returns    List of matching completions.
+    #/
+    fn complete(ctx : CompletionContext) -> array<Completion> {
+        var results : array<Completion> = []
+        var i : int32 = 0
+        var n : int32 = self.words.len()
+        while i < n {
+            var w : string = self.words[i]
+            if w.starts_with(ctx.word) {
+                var d : string = (i < self.descriptions.len()) ? self.descriptions[i] : ""
+                results.append(Completion(w, w, d))
+            }
+            i = i + 1
+        }
+        return results
+    }
+}
+
+
+/#
+Auto-completer proposing builtins, registered shell commands, and PATH binaries.
+@since 1.0
+#/
+export class CommandCompleter implements Completer {
+    var shell : Shell
+    var has_shell : bool
+
+    /#
+    Builds a CommandCompleter bound to a host shell.
+    @param sh  Host Shell instance.
+    #/
+    fn init(sh : Shell) var {
+        self.shell = sh
+        self.has_shell = true
+    }
+
+    /#
+    Suggests matching commands for the first word in the line; after a registered command,
+    what its `complete_args` proposes.
+    @param ctx  Completion context.
+    @returns    Matching command completion proposals.
+    #/
+    fn complete(ctx : CompletionContext) -> array<Completion> {
+        var results : array<Completion> = []
+        if ctx.word_index != 0 {
+            if self.has_shell and ctx.args.len() > 0 and self.shell.commands.contains(ctx.args[0]) {
+                return self.shell.commands[ctx.args[0]].complete_args(ctx)
+            }
+            return results
+        }
+        var prefix : string = ctx.word
+        if self.has_shell {
+            var name : string
+            for name in self.shell.commands.keys() {
+                if name.starts_with(prefix) {
+                    var c : Command = self.shell.commands[name]
+                    results.append(Completion(name, name, c.description))
+                }
+            }
+            var alias_name : string
+            for alias_name in self.shell.aliases.keys() {
+                if alias_name.starts_with(prefix) {
+                    results.append(Completion(alias_name, alias_name, "alias to " + self.shell.aliases[alias_name]))
+                }
+            }
+        }
+        return results
+    }
+}

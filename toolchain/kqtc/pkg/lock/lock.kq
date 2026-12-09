@@ -1,0 +1,715 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+`koloq.lock`, the lockfile: read, checked, written, its text the same
+byte for byte for the same lock.
+
+Schema 2: `kqsum2` checksums, a git source with its `subdir`, a `path` source relative
+to the project root. A schema-1 lock is refused with `OutdatedLockfileException`
+(`koloq lock` rewrites it). The writer is deterministic -- a banner, `version`, then the
+`[[package]]` entries sorted by name and version, then the `[[global]]` ones (the global
+libraries the project imports, spec 4.1) sorted by name -- so two machines write the
+same bytes.
+@since 1.0
+#/
+module kqtc.pkg.lock
+
+import root
+import kqtc.names
+import stdext
+import fs
+import io.file
+import text
+import semver
+import encoding.toml
+import kqtc.pkg.checksum
+import kqtc.pkg.errors
+import kqtc.pkg.policy
+import kqtc.pkg.pyrepr
+import kqtc.pkg.util
+
+/# The newest schema this toolchain reads. #/
+export const SUPPORTED_SCHEMA : int64 = 2
+/# The schema it writes. #/
+export const CURRENT_SCHEMA : int64 = 2
+
+/# The first line of every lock. #/
+export const BANNER : string = "# AUTO-GENERATED — do not edit by hand.\n"
+
+/#
+One `[[package]]` entry: a package, the source it was resolved from, and its checksum.
+@since 1.0
+#/
+export class LockEntry {
+    private var _name : string
+    private var _version : semver.Version
+    private var _source : string
+    private var _resolved : string
+    private var _checksum : string
+    private var _dependencies : array<string>
+    private var _tool : string
+    /# The key the lock trusts for its built packages, `ed25519:<hex>`, "" for none (spec 4.1, 9.7 rule 4). #/
+    var signer : string
+    /# The URL of the index it comes from, "" for another source or a lock written before (spec 4.1). #/
+    var index : string
+
+    /#
+    An entry.
+    @param name          The package.
+    @param version       Its version.
+    @param source        `git+URL?tag=..`, `path+..`, `registry+..`.
+    @param resolved      The exact commit or digest.
+    @param checksum      `kqsum2:...`.
+    @param dependencies  `"log 1.4.0"` per dependency.
+    #/
+    fn init(name : string, version : semver.Version, source : string, resolved : string, checksum : string, dependencies : array<string>) var {
+        self._name = name
+        self._version = version
+        self._source = source
+        self._resolved = resolved
+        self._checksum = checksum
+        self._dependencies = dependencies
+        self._tool = ""
+        self.signer = ""
+        self.index = ""
+    }
+
+    /# The package. @returns Its name. #/
+    fn name() -> string {
+        return self._name
+    }
+
+    /# The tool whose graph it is in (spec 4.1 rule 3). @returns Its name, `""` for the project's. #/
+    fn tool() -> string {
+        return self._tool
+    }
+
+    /# A copy in the graph of `tool`. @param tool The tool, `""` for the project's. @returns The copy. #/
+    fn with_tool(tool : string) -> LockEntry {
+        var e : LockEntry = LockEntry(self._name, self._version, self._source, self._resolved, self._checksum, self._dependencies)
+        e._tool = tool
+        e.signer = self.signer
+        e.index = self.index
+        return e
+    }
+
+    /# Its version. @returns The version. #/
+    fn version() -> semver.Version {
+        return self._version
+    }
+
+    /# The source it was resolved from. @returns The source. #/
+    fn source() -> string {
+        return self._source
+    }
+
+    /# The exact commit or digest. @returns The id. #/
+    fn resolved() -> string {
+        return self._resolved
+    }
+
+    /# Its checksum. @returns `kqsum2:...`. #/
+    fn checksum() -> string {
+        return self._checksum
+    }
+
+    /# Its dependencies, `"<name> <version>"` each. @returns A fresh array. #/
+    fn dependencies() -> array<string> {
+        var out : array<string> = []
+        for var d in self._dependencies {
+            out.append(d)
+        }
+        return out
+    }
+
+    /# The order of a lock: the project's first, then each tool's graph by tool; by name, then version (the text of each). @returns The key. #/
+    fn sort_key() -> string {
+        var nul : string = "\0"
+        return self._tool + nul + self._name + nul + self._version.to_string()
+    }
+}
+
+/#
+One `[[tool]]` entry (spec 4.1 rule 3): a tool of the project, as a package entry, and
+the packages that declare it.
+@since 1.0
+#/
+export class ToolEntry {
+    private var _entry : LockEntry
+    private var _used_by : array<string>
+
+    /#
+    An entry.
+    @param entry    The tool's package: name, version, source, resolved, checksum, its direct dependencies.
+    @param used_by  The packages that declare it, sorted (`(workspace)` for a virtual root).
+    #/
+    fn init(entry : LockEntry, used_by : array<string>) var {
+        self._entry = entry
+        self._used_by = used_by
+    }
+
+    /# The tool. @returns Its name. #/
+    fn name() -> string { return self._entry.name() }
+    /# The tool's package, as an entry of its graph's lock. @returns The entry. #/
+    fn entry() -> LockEntry { return self._entry }
+    /# The packages that declare it. @returns A fresh array. #/
+    fn used_by() -> array<string> {
+        var out : array<string> = []
+        for var u in self._used_by {
+            out.append(u)
+        }
+        return out
+    }
+}
+
+/#
+One `[[global]]` entry (spec 4.1): a global library a package of the project imports,
+where it was found, its checksum, and who imports it.
+@since 1.0
+#/
+export class GlobalEntry {
+    private var _name : string
+    private var _location : string
+    private var _checksum : string
+    private var _used_by : array<string>
+
+    /#
+    An entry.
+    @param name      The library, without extension.
+    @param location  `KOLOQ_LIB_DIR` or `KOLOQ_STD_LIB`.
+    @param checksum  `sha256:...` of its file.
+    @param used_by   The packages of the project that import it, sorted.
+    #/
+    fn init(name : string, location : string, checksum : string, used_by : array<string>) var {
+        self._name = name
+        self._location = location
+        self._checksum = checksum
+        self._used_by = used_by
+    }
+
+    /# The library. @returns Its name. #/
+    fn name() -> string { return self._name }
+    /# Where it was found. @returns `KOLOQ_LIB_DIR` or `KOLOQ_STD_LIB`. #/
+    fn location() -> string { return self._location }
+    /# Its checksum. @returns `sha256:...`. #/
+    fn checksum() -> string { return self._checksum }
+    /# The packages that import it. @returns A fresh array. #/
+    fn used_by() -> array<string> {
+        var out : array<string> = []
+        for var u in self._used_by {
+            out.append(u)
+        }
+        return out
+    }
+}
+
+/# An entry as the lock writes it: `name`, `version`, `tool` (in a tool's graph), `source`, `resolved`, `checksum`, `dependencies`. #/
+fn _entry_toml(e : LockEntry) -> encoding.toml.TomlValue {
+    var t : encoding.toml.TomlValue = encoding.toml.toml_table()
+    t.set("name", encoding.toml.toml_string(e.name()))
+    t.set("version", encoding.toml.toml_string(e.version().to_string()))
+    if e.tool().len() > 0 {
+        t.set("tool", encoding.toml.toml_string(e.tool()))
+    }
+    t.set("source", encoding.toml.toml_string(e.source()))
+    t.set("resolved", encoding.toml.toml_string(e.resolved()))
+    t.set("checksum", encoding.toml.toml_string(e.checksum()))
+    var deps : encoding.toml.TomlValue = encoding.toml.toml_array()
+    for var d in e.dependencies() {
+        deps.push(encoding.toml.toml_string(d))
+    }
+    t.set("dependencies", deps)
+    if e.signer.len() > 0 {
+        t.set("signer", encoding.toml.toml_string(e.signer))
+    }
+    if e.index.len() > 0 {
+        t.set("index", encoding.toml.toml_string(e.index))
+    }
+    return t
+}
+
+/# A `[[global]]` entry read, or the error. #/
+fn _parse_global(raw : encoding.toml.TomlValue, path : string) -> GlobalEntry {
+    var fields : array<string> = []
+    for var key in ["name", "location", "checksum"] {
+        if not raw.has(key) or not raw[key].is_string() {
+            kqtc.pkg.errors.lockfile_error("[[global]] entry is missing a string {kqtc.pkg.pyrepr.repr(key)} field", path)
+        }
+        fields.append((raw[key].as_string()))
+    }
+    if fields[1] != "KOLOQ_LIB_DIR" and fields[1] != "KOLOQ_STD_LIB" {
+        kqtc.pkg.errors.lockfile_error("[[global]] {kqtc.pkg.pyrepr.repr(fields[0])}: 'location' must be KOLOQ_LIB_DIR or KOLOQ_STD_LIB", path)
+    }
+    var used : array<string> = []
+    var ok : bool = raw.has("used_by") and raw["used_by"].is_array()
+    if ok {
+        var u : encoding.toml.TomlValue = raw["used_by"]
+        var i : int32 = 0
+        while i < u.len() {
+            if not u[i].is_string() {
+                ok = false
+            } else {
+                used.append(u[i].as_string())
+            }
+            i = i + 1
+        }
+    }
+    if not ok {
+        kqtc.pkg.errors.lockfile_error("[[global]] {kqtc.pkg.pyrepr.repr(fields[0])}: 'used_by' must be a list of strings", path)
+    }
+    return GlobalEntry(fields[0], fields[1], fields[2], used)
+}
+
+/# A string field of a `[[package]]` entry; a `LockfileException` when it is missing or not a string. #/
+fn _get_str(raw : encoding.toml.TomlValue, key : string, path : string) -> string {
+    if not raw.has(key) or not raw[key].is_string() {
+        kqtc.pkg.errors.lockfile_error("[[package]] entry is missing a string {kqtc.pkg.pyrepr.repr(key)} field", path)
+    }
+    return raw[key].as_string()
+}
+
+fn _parse_entry(raw : encoding.toml.TomlValue, path : string) -> LockEntry {
+    var name : string = _get_str(raw, "name", path)
+    var version_text : string = _get_str(raw, "version", path)
+    var version : semver.Version = semver.Version.create(0, 0, 0)
+    var problem : string = ""
+    try {
+        version = semver.parse(version_text)
+    } catch (e : semver.SemVerException) {
+        problem = e.message
+    }
+    if problem.len() > 0 {
+        kqtc.pkg.errors.lockfile_error("[[package]] {kqtc.pkg.pyrepr.repr(name)}: invalid version: {problem}", path)
+    }
+    var deps : array<string> = []
+    if raw.has("dependencies") {
+        var d : encoding.toml.TomlValue = raw["dependencies"]
+        var ok : bool = d.is_array()
+        if ok {
+            var i : int32 = 0
+            while i < d.len() {
+                if not d[i].is_string() {
+                    ok = false
+                } else {
+                    deps.append(d[i].as_string())
+                }
+                i = i + 1
+            }
+        }
+        if not ok {
+            kqtc.pkg.errors.lockfile_error("[[package]] {kqtc.pkg.pyrepr.repr(name)}: 'dependencies' must be a list of strings", path)
+        }
+    }
+    var source : string = _get_str(raw, "source", path)
+    var resolved : string = _get_str(raw, "resolved", path)
+    var checksum : string = _get_str(raw, "checksum", path)
+    var colon : int32 = checksum.find(":")
+    var algorithm : string = colon > 0 ? checksum.substring(0, colon) : ""
+    if colon > 0 and algorithm != kqtc.pkg.checksum.ALGORITHM and algorithm != kqtc.pkg.checksum.LEGACY_ALGORITHM and algorithm != "sha256" {
+        // A checksum this koloq does not name (a tree's is kqsum2, an archive's sha256): the
+        // lock is rewritten where it may be, else refused.
+        kqtc.pkg.errors.outdated_lockfile_error("[[package]] {kqtc.pkg.pyrepr.repr(name)}: checksum {kqtc.pkg.pyrepr.repr(checksum)} is of an algorithm this koloq does not know — run `koloq lock` to rewrite the lock, then commit the result", path)
+    }
+    var entry : LockEntry = LockEntry(name, version, source, resolved, checksum, deps)
+    if raw.has("signer") {
+        if not raw["signer"].is_string() {
+            kqtc.pkg.errors.lockfile_error("[[package]] {kqtc.pkg.pyrepr.repr(name)}: 'signer' must be a string", path)
+        }
+        entry.signer = raw["signer"].as_string()
+    }
+    if raw.has("index") {
+        if not raw["index"].is_string() {
+            kqtc.pkg.errors.lockfile_error("[[package]] {kqtc.pkg.pyrepr.repr(name)}: 'index' must be a string", path)
+        }
+        entry.index = raw["index"].as_string()
+    }
+    if raw.has("tool") {
+        if not raw["tool"].is_string() {
+            kqtc.pkg.errors.lockfile_error("[[package]] {kqtc.pkg.pyrepr.repr(name)}: 'tool' must be a string", path)
+        }
+        entry = entry.with_tool(raw["tool"].as_string())
+    }
+    return entry
+}
+
+/# A `[[tool]]` entry read: the fields of a `[[package]]`, and `used_by`. #/
+fn _parse_tool(raw : encoding.toml.TomlValue, path : string) -> ToolEntry {
+    if raw.has("tool") {
+        kqtc.pkg.errors.lockfile_error("[[tool]] entry cannot have a 'tool' field", path)
+    }
+    var entry : LockEntry = _parse_entry(raw, path)
+    var used : array<string> = []
+    var ok : bool = raw.has("used_by") and raw["used_by"].is_array()
+    if ok {
+        var u : encoding.toml.TomlValue = raw["used_by"]
+        var i : int32 = 0
+        while i < u.len() {
+            if not u[i].is_string() {
+                ok = false
+            } else {
+                used.append(u[i].as_string())
+            }
+            i = i + 1
+        }
+    }
+    if not ok {
+        kqtc.pkg.errors.lockfile_error("[[tool]] {kqtc.pkg.pyrepr.repr(entry.name())}: 'used_by' must be a list of strings", path)
+    }
+    return ToolEntry(entry, used)
+}
+
+/#
+A lockfile: its schema and its entries.
+@since 1.0
+#/
+export class Lockfile {
+    private var _schema : int64
+    private var _packages : array<LockEntry>
+    private var _globals : array<GlobalEntry>
+    private var _tools : array<ToolEntry>
+    // `[[policy]]` (spec 4.2): the policies the build applies.
+    private var _policies : array<kqtc.pkg.policy.Policy>
+    // Whether `_policies` was set by who made this lock (a build, `koloq lock`), rather than
+    // left empty by a command that does not gather them.
+    private var _policies_set : bool
+
+    /# A lockfile, without global libraries nor tools. @param schema Its schema version. @param packages Its entries (those of the tools' graphs marked, `LockEntry.with_tool`). #/
+    fn init(schema : int64, packages : array<LockEntry>) var {
+        self._schema = schema
+        self._packages = packages
+        self._globals = []
+        self._tools = []
+        self._policies = []
+        self._policies_set = false
+    }
+
+    /# Its `[[policy]]` entries, sorted by name. @returns A fresh array. #/
+    fn policies() -> array<kqtc.pkg.policy.Policy> { return kqtc.pkg.policy.sorted(self._policies) }
+
+    /# Sets the policies the build applies (spec 4.2): written as `[[policy]]`. @param policies The policies. #/
+    fn set_policies(policies : array<kqtc.pkg.policy.Policy>) var {
+        self._policies = kqtc.pkg.policy.sorted(policies)
+        self._policies_set = true
+    }
+
+    /#
+    Keeps the `[[policy]]` entries of `other` when this lock's were not set: a command that
+    does not gather the policies writes the lock again without changing them.
+    @param other  The lock it replaces.
+    #/
+    fn keep_policies_from(other : Lockfile) var {
+        if not self._policies_set {
+            self._policies = other._policies
+        }
+    }
+
+    /# Its `[[tool]]` entries, sorted by name. @returns A fresh array. #/
+    fn tools() -> array<ToolEntry> {
+        var out : array<ToolEntry> = []
+        for var t in self._tools {
+            out.append(t)
+        }
+        return out
+    }
+
+    /# Sets its `[[tool]]` entries (kept sorted by name). @param tools The entries. #/
+    fn set_tools(tools : array<ToolEntry>) var {
+        var names : array<string> = []
+        for var t in tools {
+            names.append(t.name())
+        }
+        var out : array<ToolEntry> = []
+        for var n in kqtc.pkg.util.sorted_strings(names) {
+            for var t in tools {
+                if t.name() == n {
+                    out.append(t)
+                    break
+                }
+            }
+        }
+        self._tools = out
+    }
+
+    /# The tool `name`'s entry. @param name The tool. @returns `true` if the lock has it. #/
+    fn has_tool(name : string) -> bool {
+        for var t in self._tools {
+            if t.name() == name {
+                return true
+            }
+        }
+        return false
+    }
+
+    /#
+    The lock of the tool `name`'s graph alone, as a resolution against it reads it: the
+    tool's own entry and its graph's packages, unmarked (spec 3.8 rule 4).
+    @param name  The tool (`has_tool` first).
+    @returns     The lock.
+    #/
+    fn tool_lock(name : string) -> Lockfile {
+        var entries : array<LockEntry> = []
+        for var t in self._tools {
+            if t.name() == name {
+                entries.append(t.entry())
+            }
+        }
+        for var e in self._packages {
+            if e.tool() == name {
+                entries.append(e.with_tool(""))
+            }
+        }
+        return Lockfile(self._schema, entries)
+    }
+
+    /# Every `[[package]]` entry, those of the tools' graphs included, in the order of the file. @returns A fresh array. #/
+    fn all_packages() -> array<LockEntry> {
+        var out : array<LockEntry> = []
+        for var e in self._packages {
+            out.append(e)
+        }
+        return out
+    }
+
+    /# Its `[[global]]` entries, sorted by name. @returns A fresh array. #/
+    fn globals() -> array<GlobalEntry> {
+        var out : array<GlobalEntry> = []
+        for var g in self._globals {
+            out.append(g)
+        }
+        return out
+    }
+
+    /# Sets its `[[global]]` entries (kept sorted by name). @param globals The entries. #/
+    fn set_globals(globals : array<GlobalEntry>) var {
+        var names : array<string> = []
+        for var g in globals {
+            names.append(g.name())
+        }
+        var out : array<GlobalEntry> = []
+        for var n in kqtc.pkg.util.sorted_strings(names) {
+            for var g in globals {
+                if g.name() == n {
+                    out.append(g)
+                    break
+                }
+            }
+        }
+        self._globals = out
+    }
+
+    /# Its schema version. @returns The version. #/
+    fn schema_version() -> int64 {
+        return self._schema
+    }
+
+    /# The project's entries, in the order of the file: not those of the tools' graphs (`all_packages`). @returns A fresh array. #/
+    fn packages() -> array<LockEntry> {
+        var out : array<LockEntry> = []
+        for var e in self._packages {
+            if e.tool().len() == 0 {
+                out.append(e)
+            }
+        }
+        return out
+    }
+
+    /#
+    Reads a lock from its text.
+    @param source  The text of the file.
+    @param path    The file, for the messages ("" when none).
+    @returns       The lock.
+    @throws LockfileException  If it is not TOML, not of a schema this toolchain reads, or an
+                               entry is malformed (fixed messages; the detail of a
+                               TOML syntax error is this reader's own).
+    @throws OutdatedLockfileException  If it is schema 1.
+    #/
+    static fn parse(source : string, path : string) -> Lockfile {
+        var data : encoding.toml.TomlValue = encoding.toml.toml_table()
+        var valid : bool = true
+        try {
+            data = encoding.toml.parse(source)
+        } catch (e : encoding.toml.TomlException) {
+            valid = false
+        }
+        if not valid {
+            kqtc.pkg.errors.lockfile_error("invalid TOML: the text is not TOML", path)
+        }
+        if not data.has("version") or not data["version"].is_int() {
+            kqtc.pkg.errors.lockfile_error("lockfile is missing an integer 'version' field", path)
+        }
+        var schema : int64 = data["version"].as_int()
+        if schema > SUPPORTED_SCHEMA {
+            kqtc.pkg.errors.lockfile_error("lockfile schema version {schema} is newer than this toolchain supports ({SUPPORTED_SCHEMA}); update the toolchain or re-run 'koloq update'", path)
+        }
+        if schema < 1 {
+            kqtc.pkg.errors.lockfile_error("invalid lockfile schema version: {schema}", path)
+        }
+        if schema < CURRENT_SCHEMA {
+            kqtc.pkg.errors.outdated_lockfile_error("lockfile schema version {schema} was written by an older koloq (nxsum1 checksums, no git subdir) — run `koloq lock` to rewrite it, then commit the result", path)
+        }
+        var packages : array<LockEntry> = []
+        if data.has("package") {
+            var raw : encoding.toml.TomlValue = data["package"]
+            if not raw.is_array() {
+                kqtc.pkg.errors.lockfile_error("[[package]] must be an array of tables", path)
+            }
+            var i : int32 = 0
+            while i < raw.len() {
+                if not raw[i].is_table() {
+                    kqtc.pkg.errors.lockfile_error("each [[package]] entry must be a table", path)
+                }
+                packages.append(_parse_entry(raw[i], path))
+                i = i + 1
+            }
+        }
+        var lock : Lockfile = Lockfile(schema, packages)
+        if data.has("policy") {
+            var problem : string = ""
+            try {
+                lock._policies = kqtc.pkg.policy.from_toml(data["policy"], kqtc.names.lock())
+            } catch (e : root.Exception) {
+                problem = e.message
+            }
+            if problem.len() > 0 {
+                kqtc.pkg.errors.lockfile_error(problem, path)
+            }
+            lock._policies_set = true
+        }
+        if data.has("global") {
+            var raw : encoding.toml.TomlValue = data["global"]
+            if not raw.is_array() {
+                kqtc.pkg.errors.lockfile_error("[[global]] must be an array of tables", path)
+            }
+            var globals : array<GlobalEntry> = []
+            var i : int32 = 0
+            while i < raw.len() {
+                if not raw[i].is_table() {
+                    kqtc.pkg.errors.lockfile_error("each [[global]] entry must be a table", path)
+                }
+                globals.append(_parse_global(raw[i], path))
+                i = i + 1
+            }
+            lock.set_globals(globals)
+        }
+        if data.has("tool") {
+            var raw : encoding.toml.TomlValue = data["tool"]
+            if not raw.is_array() {
+                kqtc.pkg.errors.lockfile_error("[[tool]] must be an array of tables", path)
+            }
+            var tools : array<ToolEntry> = []
+            var i : int32 = 0
+            while i < raw.len() {
+                if not raw[i].is_table() {
+                    kqtc.pkg.errors.lockfile_error("each [[tool]] entry must be a table", path)
+                }
+                tools.append(_parse_tool(raw[i], path))
+                i = i + 1
+            }
+            lock.set_tools(tools)
+        }
+        for var e in packages {
+            if e.tool().len() > 0 and not lock.has_tool(e.tool()) {
+                kqtc.pkg.errors.lockfile_error("[[package]] {kqtc.pkg.pyrepr.repr(e.name())}: tool {kqtc.pkg.pyrepr.repr(e.tool())} is not a [[tool]] of the lock", path)
+            }
+        }
+        return lock
+    }
+
+    /#
+    Reads a lock file.
+    @param path  The file.
+    @returns     The lock.
+    @throws LockfileException  As `parse`.
+    #/
+    static fn load(path : string) -> Lockfile {
+        return Lockfile.parse(io.file.read_bytes(path).from_utf8(), path)
+    }
+
+    /# The entries sorted by name, then version text (the order of the file written). @returns A fresh array of the entries. #/
+    fn _sorted() -> array<LockEntry> {
+        var keys : array<string> = []
+        for var e in self._packages {
+            keys.append(e.sort_key())
+        }
+        var ordered : array<string> = kqtc.pkg.util.sorted_strings(keys)
+        var out : array<LockEntry> = []
+        var taken : array<bool> = []
+        for var e in self._packages {
+            taken.append(false)
+        }
+        for var k in ordered {
+            var i : int32 = 0
+            while i < self._packages.len() {
+                if not taken[i] and self._packages[i].sort_key() == k {
+                    taken[i] = true
+                    out.append(self._packages[i])
+                    break
+                }
+                i = i + 1
+            }
+        }
+        return out
+    }
+
+    /# The lock as a TOML tree: `version`, then `package`. @returns The tree. #/
+    fn to_toml() -> encoding.toml.TomlValue {
+        var doc : encoding.toml.TomlValue = encoding.toml.toml_table()
+        doc.set("version", encoding.toml.toml_int(self._schema))
+        var packages : encoding.toml.TomlValue = encoding.toml.toml_array()
+        for var e in self._sorted() {
+            var t : encoding.toml.TomlValue = encoding.toml.toml_table()
+            packages.push(_entry_toml(e))
+        }
+        doc.set("package", packages)
+        if self._tools.len() > 0 {
+            var tools : encoding.toml.TomlValue = encoding.toml.toml_array()
+            for var tool in self._tools {
+                var t : encoding.toml.TomlValue = _entry_toml(tool.entry())
+                var used : encoding.toml.TomlValue = encoding.toml.toml_array()
+                for var u in tool.used_by() {
+                    used.push(encoding.toml.toml_string(u))
+                }
+                t.set("used_by", used)
+                tools.push(t)
+            }
+            doc.set("tool", tools)
+        }
+        if self._policies.len() > 0 {
+            doc.set("policy", kqtc.pkg.policy.to_toml(self._policies))
+        }
+        if self._globals.len() > 0 {
+            var globals : encoding.toml.TomlValue = encoding.toml.toml_array()
+            for var g in self._globals {
+                var t : encoding.toml.TomlValue = encoding.toml.toml_table()
+                t.set("name", encoding.toml.toml_string(g.name()))
+                t.set("location", encoding.toml.toml_string(g.location()))
+                t.set("checksum", encoding.toml.toml_string(g.checksum()))
+                var used : encoding.toml.TomlValue = encoding.toml.toml_array()
+                for var u in g.used_by() {
+                    used.push(encoding.toml.toml_string(u))
+                }
+                t.set("used_by", used)
+                globals.push(t)
+            }
+            doc.set("global", globals)
+        }
+        return doc
+    }
+
+    /# The lock's text: the banner, then the TOML. @returns The text, the same bytes on every machine. #/
+    fn dumps() -> string {
+        return BANNER + encoding.toml.stringify_pretty(self.to_toml())
+    }
+
+    /# Writes the lock, atomically (a reader never sees half of it). @param path The file. #/
+    fn dump(path : string) var {
+        if not self._policies_set and fs.is_file(path) {
+            try {
+                self.keep_policies_from(Lockfile.parse(io.file.read_file(path), path))
+            } catch (e : root.Exception) {
+                // a lock that does not read keeps nothing
+            }
+        }
+        fs.write_text_atomic(path, self.dumps())
+    }
+}

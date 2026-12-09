@@ -1,0 +1,1237 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Actors: the instance `spawn<T>(...)` makes, the messages `await` and `async` wait
+for, and what crosses the boundary of an actor (values owned by one side,
+the module variables an actor may reach).
+
+A value given to an actor, or returned by one of its handlers, is owned by one
+side only: a reference is transferred with `mov` or copied with `clone`, a raw
+pointer does not cross at all.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+
+/# What a value is at the boundary of an actor: copied as it is, a reference to transfer or copy, a pointer that may not cross. #/
+const OWN_VALUE : int32 = 0
+const OWN_REFERENCE : int32 = 1
+const OWN_POINTER : int32 = 2
+
+/# How an argument is written: as it is, moved, cloned, or a literal made in place. #/
+const WRAP_NONE : int32 = 0
+const WRAP_MOVE : int32 = 1
+const WRAP_CLONE : int32 = 2
+const WRAP_LITERAL : int32 = 3
+
+/# Whether the class `cls` is an actor class. #/
+export fn is_actor(s : Sema, cls : int32) -> bool {
+    return cls >= 0 and s.tree.kinds[cls] == kqtc.frontend.ast.NodeKind.CLASS_DECL and s.tree.flag(cls, kqtc.frontend.ast.Attr.ACTOR)
+}
+
+/# The type of the values of the stream `t`: its element when `t` is a `stream<T>`, -1 otherwise. #/
+export fn stream_element(s : Sema, t : int32) -> int32 {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 or s.types.codes[tt] != kqtc.frontend.syntax.SYN_STREAM or s.types.counts[tt] == 0 {
+        return -1
+    }
+    return s.types.child(tt, 0)
+}
+
+/# Whether the function `f` returns a `stream<T>`: a method of an actor class that gives its values by `yield`. #/
+export fn returns_stream(s : Sema, f : int32) -> bool {
+    return f >= 0 and s.fn_return.contains(f) and s.fn_return[f] >= 0 and kqtc.frontend.sema.true_code(s, s.fn_return[f]) == kqtc.frontend.syntax.SYN_STREAM
+}
+
+/# Whether the function `f` is a method of an actor class. #/
+export fn actor_method(s : Sema, f : int32) -> bool {
+    if f < 0 or s.tree.kinds[f] != kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+        return false
+    }
+    var m : int32 = kqtc.frontend.sema.member_of(s, f)
+    return m >= 0 and kqtc.frontend.sema.is_actor(s, kqtc.frontend.sema._class_holding(s, m))
+}
+
+/#
+Whether the method `f` is an operation every actor has:
+one the root of the actors declares, which is no message.
+#/
+export fn actor_builtin(s : Sema, f : int32) -> bool {
+    var m : int32 = kqtc.frontend.sema.member_of(s, f)
+    if m < 0 {
+        return false
+    }
+    var cls : int32 = kqtc.frontend.sema._class_holding(s, m)
+    if not kqtc.frontend.sema.is_actor(s, cls) or not (s.tree.flag(cls, kqtc.frontend.ast.Attr.EXTERNAL) or s.external.contains(cls)) {
+        return false
+    }
+    var name : string = s.name_of(f)
+    return name == "self" or name == "sender" or name == "scheduleTimer" or name == "scheduleOnce" or name == "scheduleAt" or name == "cancelTimer" or name == "cancelAllTimers" or name == "hasTimer" or name == "stop"
+}
+
+/#
+The built-in operation `f` is called on something else than `self`:
+it acts on the actor that runs the handler,
+whatever it is called on. An error at `at`.
+#/
+export fn builtin_on_self(var s : Sema, f : int32, on_self : bool, at : int32) -> bool {
+    if on_self or not kqtc.frontend.sema.actor_builtin(s, f) {
+        return true
+    }
+    s.error(at, kqtc.frontend.sema.ACTOR_CALL, "'" + s.name_of(f) + "' is a built-in operation of an actor: it is called on `self`")
+    return false
+}
+
+/#
+The call `call` of the method `f`, checked for a timer's name: an
+operation on a timer names it by a string literal -- the name is carried by the
+operation, not computed when the program runs.
+#/
+export fn timer_name(var s : Sema, f : int32, call : int32) -> bool {
+    var name : string = s.name_of(f)
+    if (name != "scheduleTimer" and name != "scheduleOnce" and name != "scheduleAt" and name != "cancelTimer" and name != "hasTimer") or not kqtc.frontend.sema.actor_builtin(s, f) {
+        return true
+    }
+    var params : array<int32> = s.tree.children(call, kqtc.frontend.ast.Role.PARAMS)
+    if params.len() == 0 {
+        return true
+    }
+    var parts : array<int32> = s.tree.children(s.tree.child(params[0], kqtc.frontend.ast.Role.VALUE), kqtc.frontend.ast.Role.PARTS)
+    if parts.len() == 1 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.LIT_STRING and not kqtc.frontend.sema._formatted(s, parts[0]) {
+        return true
+    }
+    s.error(params[0], kqtc.frontend.sema.ACTOR_CALL, "A timer name is a string literal")
+    return false
+}
+
+/# Whether the method `f` is a message: a method of an actor that is not one of its built-in operations. #/
+export fn actor_message(s : Sema, f : int32) -> bool {
+    return kqtc.frontend.sema.actor_method(s, f) and not kqtc.frontend.sema.actor_builtin(s, f)
+}
+
+/# Whether a value of the type `t` is a reference at the boundary of an actor: what `mov` leaves its variable without. #/
+export fn holds_reference(var s : Sema, t : int32) -> bool {
+    var seen : array<int32> = []
+    return kqtc.frontend.sema._ownership(s, t, seen, false) == OWN_REFERENCE
+}
+
+/#
+What a value of the type `t` is at the boundary of an actor:
+a pointer anywhere in it wins over a reference, a reference over a
+value. An actor is named, not held: a value.
+#/
+fn _ownership(var s : Sema, t : int32, var seen : array<int32>, crossing : bool) -> int32 {
+    if crossing and kqtc.frontend.sema.is_frozen(s, t) {
+        // A frozen value crosses as itself: the actors of the process share it (spec 11.5 rule 2 bis).
+        return OWN_VALUE
+    }
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 or seen.contains(tt) {
+        return OWN_VALUE
+    }
+    seen.append(tt)
+    var code : uint16 = s.types.codes[tt]
+    if code == kqtc.frontend.syntax.SYN_POINTER {
+        return OWN_POINTER
+    }
+    if code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND {
+        if kqtc.frontend.sema.is_actor(s, s.types.decls[tt]) {
+            return OWN_VALUE
+        }
+        return OWN_REFERENCE
+    }
+    if code == kqtc.frontend.syntax.SYN_STRING and crossing {
+        // A string cannot be changed in place: it crosses between actors without
+        // `mov` or `clone`, as an actor reference does (spec 11.5 rule
+        // 2); the message path copies it into the receiver's heap anyway.
+        return OWN_VALUE
+    }
+    if code == kqtc.frontend.syntax.SYN_STRING or code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_MAP {
+        return OWN_REFERENCE
+    }
+    if code != kqtc.frontend.syntax.SYN_STRUCT and code != kqtc.frontend.syntax.SYN_TUPLE and code != kqtc.frontend.syntax.SYN_VARIANT and code != kqtc.frontend.syntax.SYN_ACTIVE_VARIANT {
+        return OWN_VALUE
+    }
+    var result : int32 = OWN_VALUE
+    for var held in kqtc.frontend.sema._held_types(s, tt) {
+        var sub : int32 = kqtc.frontend.sema._ownership(s, held, seen, crossing)
+        if sub == OWN_POINTER {
+            return OWN_POINTER
+        }
+        if sub == OWN_REFERENCE {
+            result = OWN_REFERENCE
+        }
+    }
+    return result
+}
+
+/#
+How the expression `expr` is written, read from
+what is written and not from its value. A value made where it is written --
+a literal; for a string, the `t` it goes in as, a concatenation; a slice;
+`cast<string>(...)` -- is a fresh value nobody else holds (decision B,
+2026-10-27): it passes as a literal does. A call's result may be held
+elsewhere: it is not one.
+#/
+fn _wrap(s : Sema, expr : int32, t : int32) -> int32 {
+    if expr < 0 {
+        return WRAP_NONE
+    }
+    var parts : array<int32> = s.tree.children(expr, kqtc.frontend.ast.Role.PARTS)
+    for var part in parts {
+        if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.MOVE {
+            return WRAP_MOVE
+        }
+        if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.CLONE {
+            return WRAP_CLONE
+        }
+    }
+    if parts.len() == 1 {
+        var k : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[parts[0]]
+        // A tuple literal too (spec 11.5 rule 2: a literal written in place).
+        if k == kqtc.frontend.ast.NodeKind.LIT_STRING or k == kqtc.frontend.ast.NodeKind.LIST or k == kqtc.frontend.ast.NodeKind.KEY_VALUES
+                or k == kqtc.frontend.ast.NodeKind.TUPLE {
+            return WRAP_LITERAL
+        }
+        if k == kqtc.frontend.ast.NodeKind.IDENT and kqtc.frontend.sema._slice_last(s, parts[0]) {
+            return WRAP_LITERAL
+        }
+        if k == kqtc.frontend.ast.NodeKind.CAST and s.expr_type.contains(parts[0]) and kqtc.frontend.sema.true_code(s, s.expr_type[parts[0]]) == kqtc.frontend.syntax.SYN_STRING {
+            return WRAP_LITERAL
+        }
+    }
+    if parts.len() > 1 and t >= 0 and kqtc.frontend.sema.true_code(s, t) == kqtc.frontend.syntax.SYN_STRING {
+        // `a + b` for a string: a string of its own (an operator of a class gives no string here).
+        var concatenation : bool = true
+        for var part in parts {
+            var pk : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[part]
+            if pk != kqtc.frontend.ast.NodeKind.OP_PLUS and (kqtc.frontend.sema._operator_part(pk) or pk == kqtc.frontend.ast.NodeKind.EXPR_TERNARY or pk == kqtc.frontend.ast.NodeKind.EXPR_LOGICAL) {
+                concatenation = false
+            }
+        }
+        if concatenation {
+            return WRAP_LITERAL
+        }
+    }
+    return WRAP_NONE
+}
+
+/# Whether the identifier `id` ends in a slice (`name[a:b]`, `xs[:n]`): a copy of its own. #/
+fn _slice_last(s : Sema, id : int32) -> bool {
+    var last : int32 = s.tree.lasts[id]
+    if last < 0 or s.tree.kinds[last] != kqtc.frontend.ast.NodeKind.ACCESSOR {
+        return false
+    }
+    var slices : array<int32> = s.tree.children(s.tree.child(last, kqtc.frontend.ast.Role.SLICES), kqtc.frontend.ast.Role.SLICES)
+    return slices.len() > 0 and s.tree.flag(slices[slices.len() - 1], kqtc.frontend.ast.Attr.RANGE)
+}
+
+/# Whether a part of an expression of that kind is an operator. #/
+fn _operator_part(k : enum kqtc.frontend.ast.NodeKind) -> bool {
+    var c : int32 = cast<int32>(k)
+    return c >= cast<int32>(kqtc.frontend.ast.NodeKind.OP_PLUS) and c <= cast<int32>(kqtc.frontend.ast.NodeKind.OP_OR)
+}
+
+
+/# What in the type `t` crosses no actor boundary -- a future, an iterator -- alone or inside an array, a map, a tuple, a variant, a struct or the attributes of an object ("a future", "an array holding an iterator"); empty when nothing. #/
+fn _crosses_nowhere(var s : Sema, t : int32, var seen : array<int32>) -> string {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 or seen.contains(tt) {
+        return ""
+    }
+    seen.append(tt)
+    var code : uint16 = s.types.codes[tt]
+    if code == kqtc.frontend.syntax.SYN_FUTURE {
+        return "a future"
+    }
+    if code == kqtc.frontend.syntax.SYN_STREAM {
+        return "a stream"
+    }
+    if code == kqtc.frontend.syntax.SYN_ITERATOR {
+        return "an iterator"
+    }
+    if code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND or code == kqtc.frontend.syntax.SYN_CLASS_TYPE {
+        // an actor crosses as its reference; an object crosses with its attributes, and what they hold
+        var cls : int32 = kqtc.frontend.sema.class_of(s, tt)
+        if code == kqtc.frontend.syntax.SYN_CLASS_TYPE or cls < 0 or kqtc.frontend.sema.is_actor(s, cls) {
+            return ""
+        }
+        var held : string = kqtc.frontend.sema._attributes_cross_nowhere(s, cls, seen)
+        return held.len() > 0 ? "an object holding " + held : ""
+    }
+    if code == kqtc.frontend.syntax.SYN_STRUCT or code == kqtc.frontend.syntax.SYN_GENERIC_STRUCT {
+        var decl : int32 = s.types.decls[tt]
+        if decl >= 0 and s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+            for var field in s.tree.children(decl, kqtc.frontend.ast.Role.FIELDS) {
+                var inner : string = kqtc.frontend.sema._crosses_nowhere(s, kqtc.frontend.sema.field_type(s, field), seen)
+                if inner.len() > 0 {
+                    return "a struct holding " + inner
+                }
+            }
+        }
+    }
+    var i : int32 = 0
+    while i < s.types.counts[tt] {
+        var inner : string = kqtc.frontend.sema._crosses_nowhere(s, s.types.child(tt, i), seen)
+        if inner.len() > 0 {
+            return kqtc.frontend.sema._holder_text(code) + inner
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+/# What an attribute of the class `cls`, or of a class it extends, holds that crosses no actor boundary; a `transient` attribute does not cross, a static one is no part of the object. #/
+fn _attributes_cross_nowhere(var s : Sema, cls : int32, var seen : array<int32>) -> string {
+    if seen.contains(-2 - cls) {
+        return ""
+    }
+    seen.append(-2 - cls)
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block >= 0 {
+        for var m in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+            var field : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+            if field < 0 or s.tree.kinds[field] != kqtc.frontend.ast.NodeKind.VAR_DECL or s.tree.flag(m, kqtc.frontend.ast.Attr.STATIC) or kqtc.frontend.sema.is_transient(s, field) {
+                continue
+            }
+            var t : int32 = kqtc.frontend.sema._field_type(s, field)
+            var inner : string = t >= 0 ? kqtc.frontend.sema._crosses_nowhere(s, t, seen) : ""
+            if inner.len() > 0 {
+                return inner
+            }
+        }
+    }
+    if s.class_extends.contains(cls) {
+        for var parent in s.class_extends[cls] {
+            var inner : string = kqtc.frontend.sema._attributes_cross_nowhere(s, parent, seen)
+            if inner.len() > 0 {
+                return inner
+            }
+        }
+    }
+    return ""
+}
+
+/# A value of type `t` that would cross an actor boundary `where` holding a future or an iterator: refused at `at`, true then. #/
+fn _crossing_refused(var s : Sema, at : int32, t : int32, where : string) -> bool {
+    var seen : array<int32> = []
+    var what : string = kqtc.frontend.sema._crosses_nowhere(s, t, seen)
+    if what.len() == 0 {
+        return false
+    }
+    s.error(at, kqtc.frontend.sema.CROSSES_NOWHERE, what + " " + where + ": a future, a stream or an iterator crosses no actor boundary")
+    return true
+}
+
+/#
+The arguments of the call `call` of the message `f`:
+by the type of each parameter, a reference is moved or
+cloned, a pointer refused. An error at `at` otherwise.
+#/
+export fn message_arguments(var s : Sema, at : int32, f : int32, call : int32) -> bool {
+    var given : array<int32> = s.tree.children(call, kqtc.frontend.ast.Role.PARAMS)
+    var idx : int32 = 0
+    for var param in s.tree.children(f, kqtc.frontend.ast.Role.ARGUMENTS) {
+        var seen : array<int32> = []
+        var category : int32 = kqtc.frontend.sema._ownership(s, s.type_in(s.decl_type, param), seen, true)
+        if s.met_pending {
+            return false
+        }
+        if kqtc.frontend.sema._crossing_refused(s, at, s.type_in(s.decl_type, param), "cannot be given to an actor") {
+            return false
+        }
+        if category == OWN_POINTER {
+            s.error(at, kqtc.frontend.sema.ACTOR_BOUNDARY, "a raw pointer cannot be passed to an actor (pointers cannot cross an actor boundary)")
+            return false
+        }
+        if category == OWN_REFERENCE {
+            var wrap : int32 = WRAP_NONE
+            if idx < given.len() {
+                wrap = kqtc.frontend.sema._wrap(s, s.tree.child(given[idx], kqtc.frontend.ast.Role.VALUE), s.type_in(s.decl_type, param))
+            }
+            if wrap == WRAP_NONE {
+                s.error(at, kqtc.frontend.sema.ACTOR_BOUNDARY, "reference argument '" + s.name_of(param) + "' passed to an actor must be transferred with `mov` or copied with `clone`")
+                return false
+            }
+        }
+        idx = idx + 1
+    }
+    return true
+}
+
+/#
+A call made as a statement to the function `f`: to
+a message of another actor, its arguments cross a boundary; to anything else,
+nothing is transferred, and `mov` is refused.
+#/
+export fn statement_arguments(var s : Sema, id : int32, f : int32, call : int32) -> bool {
+    if kqtc.frontend.sema.actor_method(s, f) {
+        if kqtc.frontend.sema.actor_builtin(s, f) or kqtc.frontend.sema._self_call(s, id) {
+            return true
+        }
+        return kqtc.frontend.sema.message_arguments(s, id, f, call)
+    }
+    return kqtc.frontend.sema.borrowed_arguments(s, call)
+}
+
+/# The arguments of the call `call` of what is no message: nothing is transferred, and `mov` is refused. #/
+export fn borrowed_arguments(var s : Sema, call : int32) -> bool {
+    for var param in s.tree.children(call, kqtc.frontend.ast.Role.PARAMS) {
+        if kqtc.frontend.sema._wrap(s, s.tree.child(param, kqtc.frontend.ast.Role.VALUE), -1) == WRAP_MOVE {
+            s.error(param, kqtc.frontend.sema.INVALID_MOVE, "'mov' is only valid when passing an argument to an actor; an ordinary call borrows its argument — use `clone` to pass a copy")
+            return false
+        }
+    }
+    return true
+}
+
+/# Whether the call statement `id` is made on the actor itself, named `self` or not at all. #/
+fn _self_call(s : Sema, id : int32) -> bool {
+    var parts : array<int32> = s.tree.children(id, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.CALL {
+        return false
+    }
+    return true
+}
+
+/# Whether the handler being analysed returns a raw pointer, which no actor boundary lets through. #/
+export fn handler_returns_pointer(var s : Sema) -> bool {
+    if s.body_fn < 0 or not kqtc.frontend.sema.actor_message(s, s.body_fn) {
+        return false
+    }
+    var seen : array<int32> = []
+    var outer : bool = s.met_pending
+    var category : int32 = kqtc.frontend.sema._ownership(s, s.body_return, seen, true)
+    s.met_pending = outer
+    return category == OWN_POINTER
+}
+
+/#
+The value a handler returns: it crosses the
+boundary its arguments crossed, the other way, under the same rule. `expr` is
+the returned expression, `returned` the type the handler declares.
+#/
+export fn handler_return(var s : Sema, at : int32, expr : int32, returned : int32) -> bool {
+    if s.body_fn < 0 or not kqtc.frontend.sema.actor_message(s, s.body_fn) {
+        return true
+    }
+    var seen : array<int32> = []
+    var category : int32 = kqtc.frontend.sema._ownership(s, returned, seen, true)
+    if s.met_pending {
+        return false
+    }
+    if kqtc.frontend.sema._crossing_refused(s, at, returned, "cannot be returned from an actor handler") {
+        return false
+    }
+    if category == OWN_POINTER {
+        s.error(at, kqtc.frontend.sema.ACTOR_BOUNDARY, "a raw pointer cannot be returned from an actor handler (pointers cannot cross an actor boundary)")
+        return false
+    }
+    if category == OWN_REFERENCE and kqtc.frontend.sema._wrap(s, expr, returned) == WRAP_NONE {
+        s.error(at, kqtc.frontend.sema.ACTOR_BOUNDARY, "a reference returned from an actor handler must be transferred with `return mov ...` or copied with `return clone ...`")
+        return false
+    }
+    return true
+}
+
+/#
+The classes `parents` the class `cls` extends, checked against the actor
+rules): an actor extends actors only, and no other class extends one. Reported,
+and the analysis goes on.
+#/
+export fn actor_parents(var s : Sema, cls : int32, parents : array<int32>) {
+    for var parent in parents {
+        // An interface is judged by `validate_interfaces`: an actor class holds actor interfaces only.
+        if parent < 0 or s.tree.kinds[parent] != kqtc.frontend.ast.NodeKind.CLASS_DECL or kqtc.frontend.sema.is_interface(s, parent) {
+            continue
+        }
+        if kqtc.frontend.sema.is_actor(s, cls) and not kqtc.frontend.sema.is_actor(s, parent) {
+            s.error(cls, kqtc.frontend.sema.ACTOR_PARENT, "an actor class can only extend `Actor` or another actor class")
+            s.reported = s.reported - 1
+        } else if not kqtc.frontend.sema.is_actor(s, cls) and kqtc.frontend.sema.is_actor(s, parent) {
+            s.error(cls, kqtc.frontend.sema.ACTOR_PARENT, "a non-actor class cannot extend actor `" + s.name_of(parent) + "`")
+            s.reported = s.reported - 1
+        }
+    }
+}
+
+/#
+The hooks a later version gives the actors, whose types this one does not have yet: an actor
+class or an actor interface does not name a method after them, so that the hook, once
+declared, breaks no program.
+#/
+export fn reserved_hooks(var s : Sema, functions : array<int32>) {
+    for var f in functions {
+        var name : string = s.name_of(f)
+        if name == "onUpgrade" or name == "onSignal" {
+            s.error(f, kqtc.frontend.sema.RESERVED_HOOK, "'" + name + "' is reserved for a hook of the actors that a later version declares: name this method otherwise")
+        }
+    }
+}
+
+/# Diagnostic code of an actor's method named after a reserved hook. #/
+export const RESERVED_HOOK : string = "KQC-E350"
+
+/# Resolve `spawn<T>(...)`, the operand `n`: the type of the actor, the arguments of its constructor, its pool. #/
+export fn resolve_spawn(var s : Sema, n : int32, t : int32) {
+    var mark : int32 = s.reported
+    var type_node : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TYPE)
+    if type_node < 0 {
+        s.met_pending = true
+        return
+    }
+    var made : int32 = kqtc.frontend.sema.resolve_type(s, type_node, t, false, false)
+    if s.failed_since(mark) or s.met_pending {
+        return
+    }
+    if made < 0 {
+        s.met_pending = true
+        return
+    }
+    s.expr_type[n] = made
+    for var param in s.tree.children(n, kqtc.frontend.ast.Role.PARAMS) {
+        kqtc.frontend.sema.resolve_expr(s, s.tree.child(param, kqtc.frontend.ast.Role.VALUE), t)
+        if s.failed_since(mark) or s.met_pending {
+            return
+        }
+    }
+    for var option in s.tree.children(n, kqtc.frontend.ast.Role.OPTIONS) {
+        kqtc.frontend.sema.resolve_expr(s, s.tree.child(option, kqtc.frontend.ast.Role.VALUE), t)
+    }
+}
+
+/#
+The options of the spawn `n` (`pool: <string>`, `name: <string>`), each written once, each a
+string: false, with an error, otherwise.
+#/
+fn _spawn_options(var s : Sema, n : int32) -> bool {
+    var seen : array<string> = []
+    for var option in s.tree.children(n, kqtc.frontend.ast.Role.OPTIONS) {
+        var word : string = kqtc.frontend.sema.param_name(s, s.tree.child(option, kqtc.frontend.ast.Role.NAME))
+        // the options a program may write: the worker pool and the actor's name
+        if word != "pool" and word != "name" {
+            s.error(option, kqtc.frontend.sema.SPAWN_OPTION, "`" + word + ":` is no option of spawn: its options are `pool:` and `name:`")
+            return false
+        }
+        if seen.contains(word) {
+            s.error(option, kqtc.frontend.sema.SPAWN_OPTION, "the option `" + word + ":` of spawn is given twice")
+            return false
+        }
+        seen.append(word)
+        var v : int32 = kqtc.frontend.sema.evaluate(s, s.tree.child(option, kqtc.frontend.ast.Role.VALUE), false)
+        if v < 0 or s.met_pending {
+            return false
+        }
+        var vt : int32 = kqtc.frontend.sema.true_type(s, s.values.types[v])
+        if vt < 0 or s.types.codes[vt] != kqtc.frontend.syntax.SYN_STRING {
+            s.error(option, kqtc.frontend.sema.SPAWN_OPTION, "the value of the option `" + word + ":` of spawn must be a string")
+            return false
+        }
+    }
+    return true
+}
+
+/#
+`spawn<T>(...)` as an operand: an actor of the class
+`T`, which must be an actor class. Its arguments go into the actor: by the type
+of each, a reference is moved or cloned, a pointer refused.
+#/
+export fn spawn_operand(var s : Sema, n : int32, const_value : bool) -> int32 {
+    var mark : int32 = s.reported
+    if const_value {
+        s.error(n, kqtc.frontend.sema.NOT_CONSTANT, "Expression is not a constant")
+        return -1
+    }
+    if not s.expr_type.contains(n) {
+        s.met_pending = true
+        return -1
+    }
+    var made : int32 = s.expr_type[n]
+    var tt : int32 = kqtc.frontend.sema.true_type(s, made)
+    var actor_cls : int32 = -1
+    if tt >= 0 and (s.types.codes[tt] == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or s.types.codes[tt] == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND) {
+        var cls : int32 = s.types.decls[tt]
+        if cls >= 0 and not kqtc.frontend.sema.is_actor(s, cls) {
+            s.error(n, kqtc.frontend.sema.NOT_AN_ACTOR, "'spawn<T>' requires an actor type; '" + s.name_of(cls) + "' is not an actor")
+            return -1
+        }
+        if s.archetypes.contains(cls) {
+            s.error(n, kqtc.frontend.sema.INTERFACE_CREATED, "`" + s.name_of(cls) + "` is a type parameter of the family `actor interface`: an actor interface is never spawned, spawn an actor class that implements it")
+            return -1
+        }
+        if kqtc.frontend.sema.is_interface(s, cls) {
+            s.error(n, kqtc.frontend.sema.INTERFACE_CREATED, "`" + s.name_of(cls) + "` is an actor interface: spawn an actor class that implements it")
+            return -1
+        }
+        if kqtc.frontend.sema.is_abstract(s, cls) {
+            s.error(n, kqtc.frontend.sema.ABSTRACT_CREATED, "'" + s.name_of(cls) + "' is abstract: spawn one of its subclasses")
+            return -1
+        }
+        actor_cls = cls
+    }
+    var params : array<int32> = s.tree.children(n, kqtc.frontend.ast.Role.PARAMS)
+    var kinds : array<int32> = []
+    for var param in params {
+        var v : int32 = kqtc.frontend.sema.evaluate(s, s.tree.child(param, kqtc.frontend.ast.Role.VALUE), false)
+        if v < 0 or s.met_pending {
+            return -1
+        }
+        var seen : array<int32> = []
+        if kqtc.frontend.sema._crossing_refused(s, n, s.values.types[v], "cannot be given to spawn<T>(...)") {
+            return -1
+        }
+        kinds.append(kqtc.frontend.sema._ownership(s, s.values.types[v], seen, true))
+        if s.met_pending {
+            return -1
+        }
+    }
+    if not kqtc.frontend.sema._spawn_options(s, n) {
+        return -1
+    }
+    if actor_cls >= 0 {
+        // The arguments are the constructor's, checked as for `T(...)`:
+        // `spawn<Counter>("not a number", 3.5)` is refused as `Counter(...)` is.
+        var ctors : int32 = kqtc.frontend.sema.constructors(s, actor_cls)
+        if ctors >= 0 {
+            if kqtc.frontend.sema._select(s, ctors, n, n) < 0 {
+                if not s.met_pending and not s.failed_since(mark) {
+                    s.met_pending = true
+                }
+                return -1
+            }
+        } else if params.len() > 0 and kqtc.frontend.sema.covered_class(s, actor_cls) and s.tree.lines[actor_cls] > 0 {
+            // An actor that declares no constructor is made without arguments.
+            s.error(n, kqtc.frontend.sema.NO_CONSTRUCTOR, "Constructor not found")
+            return -1
+        }
+    }
+    var idx : int32 = 0
+    while idx < params.len() {
+        if kinds[idx] == OWN_POINTER {
+            s.error(n, kqtc.frontend.sema.ACTOR_BOUNDARY, "a raw pointer cannot be passed to spawn<T>(...) (pointers cannot cross an actor boundary)")
+            return -1
+        }
+        if kinds[idx] == OWN_REFERENCE and kqtc.frontend.sema._wrap(s, s.tree.child(params[idx], kqtc.frontend.ast.Role.VALUE), -1) == WRAP_NONE {
+            s.error(n, kqtc.frontend.sema.ACTOR_BOUNDARY, "reference argument #" + cast<string>(idx + 1) + " of spawn<T>(...) must be transferred with `mov` or copied with `clone`")
+            return -1
+        }
+        idx = idx + 1
+    }
+    return kqtc.frontend.sema.runtime_operand(s, made)
+}
+
+/# Resolve `await <source>` or `async <source>`, the operand `n`. #/
+export fn resolve_sequence(var s : Sema, n : int32, t : int32) {
+    var source : int32 = s.tree.child(n, kqtc.frontend.ast.Role.SOURCE)
+    if source < 0 {
+        s.met_pending = true
+        return
+    }
+    kqtc.frontend.sema.resolve_expr(s, source, t)
+    var limit : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    if limit >= 0 {
+        kqtc.frontend.sema.resolve_expr(s, limit, t)
+    }
+}
+
+/# The call the expression `source` is, when it is one call of a method or of a function named alone and nothing else: its identifier, -1 otherwise. #/
+fn _single_call(s : Sema, source : int32) -> int32 {
+    var parts : array<int32> = s.tree.children(source, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.IDENT {
+        return -1
+    }
+    var id : int32 = parts[0]
+    if kqtc.frontend.sema.chain_start(s, id) >= 0 {
+        return -1
+    }
+    if s.expr_method.contains(id) or (s.expr_call.contains(id) and not s.expr_ctor.contains(id) and not s.expr_fnvar.contains(id)) {
+        return id
+    }
+    return -1
+}
+
+/#
+Whether the expression `expr`, once evaluated, is the call of a message:
+what `=` may not be given, and what `await`
+and `async` wait for.
+#/
+export fn sends_message(s : Sema, expr : int32) -> bool {
+    for var part in s.tree.children(expr, kqtc.frontend.ast.Role.PARTS) {
+        if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.IDENT and kqtc.frontend.sema.chain_start(s, part) >= 0 {
+            // `self().m(...)`: a handler called last, on the reference a call gave.
+            var last : int32 = kqtc.frontend.sema._last_call(s, part)
+            if last >= 0 and s.call_fn.contains(last) and kqtc.frontend.sema.actor_message(s, s.call_fn[last]) {
+                return true
+            }
+            continue
+        }
+        if s.tree.kinds[part] != kqtc.frontend.ast.NodeKind.IDENT or kqtc.frontend.sema.call_part(s, part) < 0 {
+            continue
+        }
+        if s.called.contains(part) and kqtc.frontend.sema.actor_message(s, s.called[part]) and not kqtc.frontend.sema.call_on_self(s, part, s.called[part]) {
+            // a call that opens a stream gives the stream, not a reply waited for
+            return not kqtc.frontend.sema.returns_stream(s, s.called[part])
+        }
+    }
+    return false
+}
+
+/# Whether the expression `source` calls a function that collects futures, which `await` waits for like a message. #/
+fn _collects(s : Sema, source : int32) -> bool {
+    for var part in s.tree.children(source, kqtc.frontend.ast.Role.PARTS) {
+        if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.IDENT and s.called.contains(part) {
+            var name : string = s.name_of(s.called[part])
+            if kqtc.frontend.sema.collector_name(name) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/#
+Whether the call the identifier `id` starts with is made on `self` -- `self.m(...)`, or a
+method `m(...)` named alone in a method of its class --, `best` the function it calls:
+in an actor, a handler so called runs at once, a direct call, not a message.
+#/
+export fn call_on_self(s : Sema, id : int32, best : int32) -> bool {
+    var parts : array<int32> = kqtc.frontend.sema._head_parts(s, id)
+    if parts.len() == 2 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.SELF {
+        return true
+    }
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.CALL {
+        return false
+    }
+    var callee : array<string> = kqtc.frontend.sema._callee_names(s, s.tree.child(parts[0], kqtc.frontend.ast.Role.FUNCTION))
+    if callee.len() == 2 and callee[0] == "self" {
+        return true
+    }
+    return callee.len() == 1 and kqtc.frontend.sema.member_of(s, best) >= 0
+}
+
+/# The last call among the parts of the identifier `id`; -1 for none. #/
+fn _last_call(s : Sema, id : int32) -> int32 {
+    var last : int32 = -1
+    for var part in kqtc.frontend.sema.flat_parts(s, id) {
+        if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.CALL {
+            last = part
+        }
+    }
+    return last
+}
+
+/# The identifier the expression `source` is made of when it chains a call to what a call returns (`self().m()`), -1 otherwise. #/
+fn _chained_call(s : Sema, source : int32) -> int32 {
+    var parts : array<int32> = s.tree.children(source, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.IDENT or kqtc.frontend.sema.chain_start(s, parts[0]) < 0 {
+        return -1
+    }
+    return parts[0]
+}
+
+/# `all_responses` or `first_response`: a function of `root` that waits, written after `await`. #/
+export fn collector_name(name : string) -> bool {
+    return name == "all_responses" or name == "first_response"
+}
+
+/# `future<of>`. #/
+fn _future_of(var s : Sema, of : int32) -> int32 {
+    var t : int32 = s.types.add(kqtc.frontend.syntax.SYN_FUTURE, -1)
+    s.types.set_children(t, [of])
+    return t
+}
+
+/#
+`await <source>` and `async <source>` as an operand:
+`async` sends a message and gives the future of its reply; `await` waits for the
+reply of a message, or for a future. A message that replies nothing gives no
+value: `NO_VALUE` when the reply is `dropped` (`await a.m()`), an error
+otherwise.
+#/
+/#
+The `within <ms>` of the wait `n`, when it has one: it bounds an `await` of an actor call or of a
+future -- not an `async`, whose future is bounded where it is awaited, nor what collects futures
+(`all_responses`, which takes its own time limit) -- by a number of milliseconds, an integer
+not negative. False, with an error, otherwise.
+#/
+fn _within_checked(var s : Sema, n : int32, is_async : bool, message : bool, is_future : bool) -> bool {
+    var limit : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    if limit < 0 {
+        return true
+    }
+    if is_async {
+        s.error(limit, kqtc.frontend.sema.WITHIN_FORM, "`within` bounds an `await`: an `async` call is bounded where its future is awaited (`await f within <ms>`)")
+        return false
+    }
+    if not message and not is_future {
+        s.error(limit, kqtc.frontend.sema.WITHIN_FORM, "`within` bounds the wait of an actor call or of a future; `all_responses` and `first_response` take their own time limit")
+        return false
+    }
+    return kqtc.frontend.sema.within_limit(s, limit)
+}
+
+/# The time limit `limit` after `within`: an integer of milliseconds, not negative. False, with an error, otherwise. #/
+export fn within_limit(var s : Sema, limit : int32) -> bool {
+    var v : int32 = kqtc.frontend.sema.evaluate(s, limit, false)
+    if v < 0 or s.met_pending {
+        return false
+    }
+    var vt : int32 = kqtc.frontend.sema.true_type(s, s.values.types[v])
+    var code : uint16 = vt >= 0 ? s.types.codes[vt] : 0
+    if code < kqtc.frontend.syntax.SYN_INT8 or code > kqtc.frontend.syntax.SYN_UINT64 {
+        s.error(limit, kqtc.frontend.sema.WITHIN_FORM, "the time limit of `within` is an integer of milliseconds")
+        return false
+    }
+    if s.values.raws[v] == kqtc.frontend.types.RAW_INT and s.values.ints[v] < 0 {
+        s.error(limit, kqtc.frontend.sema.WITHIN_FORM, "the time limit of `within` is negative")
+        return false
+    }
+    return true
+}
+
+export fn sequence_operand(var s : Sema, n : int32, const_value : bool, dropped : bool) -> int32 {
+    var target : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TARGET)
+    if target >= 0 {
+        // a reply call gives no value: its future goes to the method after `replyto`
+        s.error(target, kqtc.frontend.sema.REPLY_CALL, "`async a.m(x) replyto self.k` is a statement: it gives no value, its future goes to the method `k`")
+        return -1
+    }
+    return kqtc.frontend.sema._sequence_value(s, n, const_value, dropped, false)
+}
+
+/#
+`sequence_operand`, `reply` true for the call of a reply call (`async a.m(x) [within <ms>] replyto
+self.k`): an `async` message, which `within` may bound, refused with `KQC-E342` otherwise.
+#/
+fn _sequence_value(var s : Sema, n : int32, const_value : bool, dropped : bool, reply : bool) -> int32 {
+    if const_value {
+        s.error(n, kqtc.frontend.sema.NOT_CONSTANT, "Expression is not a constant")
+        return -1
+    }
+    var source : int32 = s.tree.child(n, kqtc.frontend.ast.Role.SOURCE)
+    var is_async : bool = s.tree.flag(n, kqtc.frontend.ast.Attr.ASYNC)
+    if reply and not is_async {
+        s.error(n, kqtc.frontend.sema.REPLY_CALL, "`replyto` follows an `async` call: `async a.m(x) replyto self.k`")
+        return -1
+    }
+    var id : int32 = kqtc.frontend.sema._single_call(s, source)
+    var message : bool = false
+    var replied : int32 = -1
+    var replies : bool = true
+    if id >= 0 {
+        // A call: one that returns nothing is no value, and may still be a message.
+        var call : int32 = kqtc.frontend.sema.call_part(s, id)
+        var best : int32 = -1
+        if s.expr_method.contains(id) {
+            best = kqtc.frontend.sema._method_target(s, source, id, call)
+        } else {
+            best = kqtc.frontend.sema._select(s, s.expr_call[id], call, call)
+            if best >= 0 {
+                s.called[id] = best
+                // A method named alone is called on `self`.
+                if s.body_class >= 0 and not kqtc.frontend.sema._may_mutate(s, best, -1, call) {
+                    return -1
+                }
+            }
+        }
+        if best < 0 {
+            return -1
+        }
+        if kqtc.frontend.sema.actor_message(s, best) and kqtc.frontend.sema.call_on_self(s, id, best) {
+            // A handler called on `self` runs at once, in the message being handled.
+            if reply {
+                s.error(n, kqtc.frontend.sema.REPLY_CALL, "a reply call sends a message: `self." + s.name_of(best) + "()` is a direct call; send it to a reference: `var me = self()`, then `async me." + s.name_of(best) + "() replyto self.k`")
+                return -1
+            }
+            var word : string = "await"
+            if is_async {
+                word = "async"
+            }
+            s.error(n, kqtc.frontend.sema.INVALID_SEQUENCE, "`" + word + " self." + s.name_of(best) + "()`: `self." + s.name_of(best) + "()` is a direct call; to send a message to this actor, use a reference: `var me = self()`, then `async me." + s.name_of(best) + "()`")
+            return -1
+        }
+        message = kqtc.frontend.sema.actor_message(s, best)
+        if message and kqtc.frontend.sema.returns_stream(s, best) {
+            s.error(n, kqtc.frontend.sema.INVALID_SEQUENCE, "a stream is read with `for await`, not `await` or `async`: `for await var v in a." + s.name_of(best) + "(...) {{ ... }}`")
+            return -1
+        }
+        replied = s.type_in(s.fn_return, best)
+        replies = s.tree.child(best, kqtc.frontend.ast.Role.RETURN_TYPE) >= 0 or replied >= 0
+        if replies and replied < 0 {
+            s.met_pending = true
+            return -1
+        }
+        if message and not kqtc.frontend.sema.message_arguments(s, id, best, call) {
+            return -1
+        }
+    } else {
+        var v : int32 = kqtc.frontend.sema.evaluate(s, source, false)
+        if v < 0 or s.met_pending {
+            return -1
+        }
+        replied = s.values.types[v]
+        // `self().m(...)`, `make().m(...)`: a handler called last is a message to the
+        // actor the value before it refers to.
+        var chained : int32 = kqtc.frontend.sema._chained_call(s, source)
+        if chained >= 0 {
+            var last : int32 = kqtc.frontend.sema._last_call(s, chained)
+            if last >= 0 and s.call_fn.contains(last) and kqtc.frontend.sema.actor_message(s, s.call_fn[last]) {
+                var handler : int32 = s.call_fn[last]
+                message = true
+                replied = s.type_in(s.fn_return, handler)
+                replies = s.tree.child(handler, kqtc.frontend.ast.Role.RETURN_TYPE) >= 0 or replied >= 0
+                if not kqtc.frontend.sema.message_arguments(s, chained, handler, last) {
+                    return -1
+                }
+            }
+        }
+    }
+    var awaited : int32 = kqtc.frontend.sema.true_type(s, replied)
+    var is_future : bool = awaited >= 0 and s.types.codes[awaited] == kqtc.frontend.syntax.SYN_FUTURE
+    if is_async {
+        if not message {
+            if reply {
+                s.error(n, kqtc.frontend.sema.REPLY_CALL, "a reply call sends a message: the call after `async` is a method called on a reference to an actor")
+                return -1
+            }
+            s.error(n, kqtc.frontend.sema.INVALID_SEQUENCE, "'async' expects an actor call")
+            return -1
+        }
+    } else if not message and not is_future and not kqtc.frontend.sema._collects(s, source) {
+        s.error(n, kqtc.frontend.sema.INVALID_SEQUENCE, "'await' waits for an actor call or a future, not a plain value")
+        return -1
+    }
+    if not kqtc.frontend.sema._within_checked(s, n, is_async and not reply, message, is_future) {
+        return -1
+    }
+    if not replies {
+        if dropped {
+            return kqtc.frontend.sema.NO_VALUE
+        }
+        s.error(n, kqtc.frontend.sema.INVALID_SEQUENCE, "A message that replies nothing gives no value: send it as a statement, or wait for its end with `await a.m()`")
+        return -1
+    }
+    if is_async {
+        return kqtc.frontend.sema.runtime_operand(s, kqtc.frontend.sema._future_of(s, replied))
+    }
+    if is_future {
+        if s.types.counts[awaited] == 0 {
+            s.met_pending = true
+            return -1
+        }
+        return kqtc.frontend.sema.runtime_operand(s, s.types.child(awaited, 0))
+    }
+    return kqtc.frontend.sema.runtime_operand(s, replied)
+}
+
+/#
+The reply call `async a.m(x) [within <ms>] replyto self.k` as a statement, `dropped` its value
+and `n` its operand: written in a method of an actor class, it sends the message `a.m(x)` as
+`async` does, and the reply comes back to this actor as a message to its method `k` -- one of its
+class or of a parent, not static, returning nothing, whose one parameter is `future<T>`, `T` what
+`a.m` returns; a handler that returns nothing has no reply to send, and is refused. False once
+an error is reported (`KQC-E342`, but for what `async` itself refuses).
+#/
+export fn reply_call(var s : Sema, dropped : int32, n : int32, t : int32) -> bool {
+    var target : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TARGET)
+    var own : int32 = s.body_fn >= 0 ? kqtc.frontend.sema.member_of(s, s.body_fn) : -1
+    if s.body_fn < 0 or s.tree.kinds[s.body_fn] != kqtc.frontend.ast.NodeKind.FUNCTION_DECL or own < 0 or not kqtc.frontend.sema.is_actor(s, s.body_class) or s.tree.flag(own, kqtc.frontend.ast.Attr.STATIC) {
+        s.error(n, kqtc.frontend.sema.REPLY_CALL, "a reply call is written in a method of an actor class, to which its reply comes as a message: not in `main`, a function, a constructor, a static method or a method of an ordinary class")
+        return false
+    }
+    var mark : int32 = s.reported
+    kqtc.frontend.sema.resolve_expr(s, dropped, t)
+    if s.failed_since(mark) or s.met_pending {
+        return false
+    }
+    var sent : int32 = kqtc.frontend.sema._sequence_value(s, n, false, true, true)
+    if s.met_pending {
+        return false
+    }
+    if sent == kqtc.frontend.sema.NO_VALUE {
+        // nothing to reply: a caller that wants the end or the failure has the handler return a value
+        s.error(n, kqtc.frontend.sema.REPLY_CALL, "the message replies nothing, so its reply call has nothing to send: have the handler return a value -- its result, or a `bool` for its end -- and `await f` in the reply method gives it, or raises the handler's exception")
+        return false
+    }
+    if sent < 0 {
+        return false
+    }
+    // what the method's future holds: what the message returns
+    var ft : int32 = kqtc.frontend.sema.true_type(s, s.values.types[sent])
+    if ft < 0 or s.types.counts[ft] == 0 {
+        s.met_pending = true
+        return false
+    }
+    var expected : int32 = s.types.child(ft, 0)
+    var expected_text : string = kqtc.frontend.types.type_key(s.types, expected, s.tree)
+    var parts : array<int32> = []
+    var shape : array<int32> = s.tree.children(target, kqtc.frontend.ast.Role.PARTS)
+    if shape.len() == 1 and s.tree.kinds[shape[0]] == kqtc.frontend.ast.NodeKind.IDENT {
+        parts = kqtc.frontend.sema.flat_parts(s, shape[0])
+    }
+    if parts.len() != 2 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.SELF or s.tree.kinds[parts[1]] != kqtc.frontend.ast.NodeKind.NAME {
+        s.error(target, kqtc.frontend.sema.REPLY_CALL, "`replyto` names a method of this actor, which receives the reply: `replyto self.k`")
+        return false
+    }
+    var name : string = s.tree.texts[parts[1]]
+    var table : int32 = kqtc.frontend.sema.methods(s, s.body_class, name)
+    if table < 0 {
+        s.error(target, kqtc.frontend.sema.REPLY_CALL, "'" + name + "' is not a method of the actor class '" + s.name_of(s.body_class) + "' or of its parents")
+        return false
+    }
+    var wanted : string = "the method '" + name + "' that receives the reply returns nothing and takes one parameter, `future<" + expected_text + ">`"
+    var refused : string = ""
+    for var f in s.symbols.functions(table) {
+        var m : int32 = kqtc.frontend.sema.member_of(s, f)
+        if m >= 0 and s.tree.flag(m, kqtc.frontend.ast.Attr.STATIC) {
+            refused = "the method '" + name + "' that receives the reply is not static: the reply comes to this actor"
+            continue
+        }
+        var args : array<int32> = s.tree.children(f, kqtc.frontend.ast.Role.ARGUMENTS)
+        if s.tree.child(f, kqtc.frontend.ast.Role.RETURN_TYPE) >= 0 or args.len() != 1 {
+            continue
+        }
+        var pt : int32 = kqtc.frontend.sema.true_type(s, s.type_in(s.decl_type, args[0]))
+        if pt < 0 {
+            s.met_pending = true
+            return false
+        }
+        if s.types.codes[pt] != kqtc.frontend.syntax.SYN_FUTURE or s.types.counts[pt] == 0 {
+            continue
+        }
+        var held : int32 = s.types.child(pt, 0)
+        if held >= 0 and kqtc.frontend.sema.same_type(s, held, expected) {
+            s.reply_method[n] = f
+            return true
+        }
+    }
+    s.error(target, kqtc.frontend.sema.REPLY_CALL, refused.len() > 0 ? refused : wanted)
+    return false
+}
+
+/# Whether a value of the type `t` reaches an instance of a class or a pointer. #/
+fn _reaches_reference(var s : Sema, t : int32, var seen : array<int32>) -> bool {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 or seen.contains(tt) {
+        return false
+    }
+    seen.append(tt)
+    var code : uint16 = s.types.codes[tt]
+    if code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND or code == kqtc.frontend.syntax.SYN_POINTER {
+        return true
+    }
+    if code == kqtc.frontend.syntax.SYN_MAP {
+        var i : int32 = 0
+        while i < s.types.counts[tt] {
+            if kqtc.frontend.sema._reaches_reference(s, s.types.child(tt, i), seen) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+    if code != kqtc.frontend.syntax.SYN_ARRAY and code != kqtc.frontend.syntax.SYN_STRUCT and code != kqtc.frontend.syntax.SYN_TUPLE and code != kqtc.frontend.syntax.SYN_VARIANT {
+        return false
+    }
+    for var held in kqtc.frontend.sema._held_types(s, tt) {
+        if kqtc.frontend.sema._reaches_reference(s, held, seen) {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+The identifier `id` names the variable `decl`:
+the code of an actor class may not reach a variable of a module that holds
+state others may change -- a `var`, or a `val` that reaches an instance or a
+pointer and is not a `frozen T`. Reported, and the analysis goes on.
+#/
+export fn actor_global(var s : Sema, id : int32, decl : int32) {
+    var enclosing : int32 = s.body_class
+    if enclosing < 0 {
+        enclosing = s.field_class
+    }
+    if enclosing < 0 or not kqtc.frontend.sema.is_actor(s, enclosing) {
+        return
+    }
+    if decl < 0 or s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.VAR_DECL or s.local_decl.contains(decl) or kqtc.frontend.sema.member_of(s, decl) >= 0 {
+        return
+    }
+    if not s.tree.flag(decl, kqtc.frontend.ast.Attr.MUTABLE) {
+        if kqtc.frontend.sema.is_frozen(s, s.type_in(s.decl_type, decl)) {
+            // A `val` of a `frozen T`: one value, read-only, that every actor reads in place.
+            return
+        }
+        var seen : array<int32> = []
+        var pending : bool = s.met_pending
+        var reaches : bool = kqtc.frontend.sema._reaches_reference(s, s.type_in(s.decl_type, decl), seen)
+        s.met_pending = pending
+        if not reaches {
+            return
+        }
+    }
+    s.error(id, kqtc.frontend.sema.ACTOR_GLOBAL, "an actor cannot access the mutable global '" + s.name_of(decl) + "' (actors share no mutable state: use a field, a `const`, or pass the value in a message)")
+    s.reported = s.reported - 1
+}
+
+/#
+Whether the declaration `decl` is a `val` of its module whose value is plain data (spec 11.1
+rule 6: numbers, strings, enums, and arrays, maps, tuples and structs of those): what the
+module's initialization freezes once it has its value, for every actor to read in place.
+#/
+export fn plain_module_val(var s : Sema, decl : int32) -> bool {
+    if decl < 0 or s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.VAR_DECL or s.tree.flag(decl, kqtc.frontend.ast.Attr.MUTABLE) or s.local_decl.contains(decl) or kqtc.frontend.sema.member_of(s, decl) >= 0 {
+        return false
+    }
+    var t : int32 = s.type_in(s.decl_type, decl)
+    if t < 0 {
+        return false
+    }
+    var seen : array<int32> = []
+    var pending : bool = s.met_pending
+    var reaches : bool = kqtc.frontend.sema._reaches_reference(s, t, seen)
+    s.met_pending = pending
+    return not reaches
+}
+
+/#
+Notes the `clone` `part`, analysed for a value of the type `t` (-1 unknown): whether its copy
+can be left to a crossing to another actor. A `clone` analysed several times (a generic body,
+for each instance) keeps it only when every type allows it.
+#/
+export fn note_clone(var s : Sema, part : int32, t : int32) {
+    var seen : array<int32> = []
+    var plain : bool = t >= 0 and not kqtc.frontend.sema.is_frozen(s, t) and kqtc.frontend.sema._plain_data(s, t, seen)
+    if not plain {
+        s.clone_crossing[part] = false
+    } else if not s.clone_crossing.contains(part) {
+        s.clone_crossing[part] = true
+    }
+}
+
+/#
+The value `e` of the argument `expr` written `clone e`, when that argument crosses to another
+actor and the copy `clone` makes is not needed: the crossing copies the value into the
+receiver's heap anyway, and for a value of `e`'s type that copy is what `clone` gives. -1 when
+`expr` is not `clone e`, or when `e`'s type is frozen (`clone` gives a copy that may change,
+the crossing would share the frozen value) or may hold an object of a class or an interface,
+at any depth (an exclusive object, perhaps of a subclass the type does not show, is refused
+by `clone` and moved by the crossing).
+#/
+export fn clone_not_needed(s : Sema, expr : int32) -> int32 {
+    if expr < 0 {
+        return -1
+    }
+    var parts : array<int32> = s.tree.children(expr, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.CLONE {
+        return -1
+    }
+    if not s.clone_crossing.contains(parts[0]) or not s.clone_crossing[parts[0]] {
+        return -1
+    }
+    return s.tree.child(parts[0], kqtc.frontend.ast.Role.VALUE)
+}
+
+/#
+Whether a value of the type `t` holds only plain data, at any depth: numbers, booleans,
+characters, strings, enums, and arrays, maps, structs, tuples and variants of these, none
+frozen. Anything else -- a class, an interface, a function, a pointer, a generic struct, a type
+not known -- is not.
+#/
+fn _plain_data(s : Sema, t : int32, var seen : array<int32>) -> bool {
+    if kqtc.frontend.sema.is_frozen(s, t) {
+        return false
+    }
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 {
+        return false
+    }
+    var code : uint16 = s.types.codes[tt]
+    if kqtc.frontend.sema.is_value_type(code) or code == kqtc.frontend.syntax.SYN_STRING or code == kqtc.frontend.syntax.SYN_ENUM {
+        return true
+    }
+    if code == kqtc.frontend.syntax.SYN_STRUCT {
+        var decl : int32 = s.types.decls[tt]
+        if decl < 0 or s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+            return false
+        }
+        if seen.contains(decl) {
+            return true
+        }
+        seen.append(decl)
+        for var field in s.tree.children(decl, kqtc.frontend.ast.Role.FIELDS) {
+            var ft : int32 = s.type_in(s.decl_type, field)
+            if ft < 0 or not kqtc.frontend.sema._plain_data(s, ft, seen) {
+                return false
+            }
+        }
+        return true
+    }
+    if code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_MAP or code == kqtc.frontend.syntax.SYN_TUPLE
+            or code == kqtc.frontend.syntax.SYN_VARIANT {
+        var i : int32 = 0
+        while i < s.types.counts[tt] {
+            if not kqtc.frontend.sema._plain_data(s, s.types.child(tt, i), seen) {
+                return false
+            }
+            i = i + 1
+        }
+        return s.types.counts[tt] > 0
+    }
+    return false
+}
+
+/# Diagnostic codes of actors. #/
+/#
+`self` alone, in a method of an actor class, given where a reference to an actor is
+wanted (`var v : Counter = self`, `cast<Counter>(self)`, an argument): refused at `at`,
+true then. `self` is the actor's object; its reference is `self()`.
+#/
+export fn self_as_actor(var s : Sema, node : int32, wanted : int32, at : int32) -> bool {
+    if s.body_class < 0 or not kqtc.frontend.sema.is_actor(s, s.body_class) or wanted < 0 or not kqtc.frontend.sema.is_actor(s, wanted) or node < 0 {
+        return false
+    }
+    var at_node : int32 = node
+    // An expression of one part: that part.
+    while at_node >= 0 and s.tree.kinds[at_node] == kqtc.frontend.ast.NodeKind.EXPR and s.tree.children(at_node, kqtc.frontend.ast.Role.PARTS).len() == 1 and s.tree.child(at_node, kqtc.frontend.ast.Role.OP) < 0 {
+        at_node = s.tree.child(at_node, kqtc.frontend.ast.Role.PARTS)
+    }
+    var bare : bool = at_node >= 0 and s.tree.kinds[at_node] == kqtc.frontend.ast.NodeKind.SELF
+    if not bare and at_node >= 0 and s.tree.kinds[at_node] == kqtc.frontend.ast.NodeKind.IDENT {
+        // `self` alone: an identifier without a part.
+        var parts : array<int32> = s.tree.children(at_node, kqtc.frontend.ast.Role.PARTS)
+        bare = parts.len() == 0 or (parts.len() == 1 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.SELF)
+    }
+    if not bare {
+        return false
+    }
+    s.error(at, kqtc.frontend.sema.SELF_NOT_REFERENCE, "`self` is the object of the actor, not a reference to it: write `self()` for a reference to this actor (its class `extends Actor`)")
+    return true
+}
+
+export const ACTOR_BOUNDARY : string = "KQC-E295"
+export const NOT_AN_ACTOR : string = "KQC-E296"
+/# `self`, the object of an actor, given where a reference to an actor is wanted. #/
+export const SELF_NOT_REFERENCE : string = "KQC-E332"
+/# An option of `spawn<T>(...)` unknown, given twice, or not a string. #/
+export const SPAWN_OPTION : string = "KQC-E333"
+/# A future, a stream or an iterator given to an actor, returned by its handler, or given to spawn. #/
+export const CROSSES_NOWHERE : string = "KQC-E334"
+/# `within` after something else than the `await` of an actor call or a future, or with a time limit that is not an integer, or negative. #/
+export const WITHIN_FORM : string = "KQC-E335"
+/# A reply call (`async a.m(x) replyto self.k`) not written as a statement in a method of an actor class, not sending a message, sending a message that replies nothing, or naming no method that can receive its reply. #/
+export const REPLY_CALL : string = "KQC-E342"
+export const INVALID_SEQUENCE : string = "KQC-E297"
+/# `stream<T>` as the result of anything but a method of an actor class. #/
+export const STREAM_RESULT : string = "KQC-E357"
+/# `for await` over a value that is no `stream<T>`. #/
+export const NOT_A_STREAM : string = "KQC-E358"
+export const ACTOR_GLOBAL : string = "KQC-E298"
+export const ACTOR_CALL : string = "KQC-E299"
+export const ACTOR_PARENT : string = "KQC-E293"
+export const ACTOR_CONSTRUCTION : string = "KQC-E294"

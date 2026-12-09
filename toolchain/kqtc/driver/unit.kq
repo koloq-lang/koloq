@@ -1,0 +1,506 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The compilation of one unit, an object file of a program or a library,
+in its steps: lexer, parser, imports, analysis,
+metadata, generation and optimisation, then the object file, in memory.
+
+The diagnostics of a unit point into the text the files were joined into; they
+are carried back to the file each line came from (the `#koloq_file` directive
+before it) so that they name the file and its own line.
+
+@since 1.0
+#/
+module kqtc.driver
+
+import kqtc.diag.diagnostic
+import kqtc.names
+import kqtc.diag.render
+import kqtc.diag.span
+import kqtc.doc.extract
+import kqtc.doc.inherit
+import kqtc.doc.ir
+import kqtc.doc.verify
+import kqtc.format.metadata
+import kqtc.format.object_file
+import kqtc.format.artifact
+import kqtc.format.compat
+import kqtc.linker.link
+import kqtc.format.object_relocation
+import kqtc.format.types
+import kqtc.frontend.ast
+import kqtc.frontend.lexer
+import kqtc.frontend.metadata
+import kqtc.frontend.modules
+import kqtc.frontend.order
+import kqtc.frontend.parser
+import kqtc.codegen.session
+import kqtc.codegen.unit
+import kqtc.frontend.sema
+import kqtc.frontend.token
+
+/# Code of the diagnostic of a unit the generator does not cover. #/
+export const NOT_COVERED : string = "KQC-E900"
+
+/# Code of a finding of the documentation checks (`--warn-doc`). #/
+export const DOC_WARNING : string = "KQC-W100"
+
+/# What every unit of a build is compiled with. #/
+export class UnitOptions {
+    var imports : kqtc.frontend.modules.ImportOptions
+    /# The level of the optimiser (`-O`). #/
+    var level : int32
+    /# Whether the objects carry debug information. #/
+    var debug : bool
+    /# The ids of the exported declarations, which run through a whole build. #/
+    var ids : kqtc.frontend.metadata.ExportIds
+    /# Whether the units are built for a dynamic library: their exported variables get accessors. #/
+    var wrapper : bool
+    /# A dynamic library: the functions `--init` and `--fini` name ("": none), run by its `__init__`
+       after its variables and by a `__fini__` the generator makes. #/
+    var extra_init : string
+    var extra_fini : string
+    /# The function a program starts with: `main`, or `kqc -e`. #/
+    var entry : string
+    /# The package identity the build is given, written into the metadata of its units. #/
+    var package_present : bool
+    var package_name : string
+    var package_version : string
+    var package_checksum : string
+    /# The documentation: embedded (`docs_data`) with this package and version, checked at `warn_doc`. #/
+    var embed_docs : bool
+    /# The generics are exported with their comments (`BuildOptions.generic_comments`); each comment becomes blanks otherwise. #/
+    var generic_comments : bool
+    var warn_unused : bool
+    var doc_package : string
+    var doc_version : string
+    var warn_doc : string
+    /# The libraries the unit's object reads the compatibility sections of, each decoded once (`BuildOptions.dynamic_libraries`). #/
+    var library_cache : kqtc.linker.link.DynamicLibraryCache
+
+    fn init() var {
+        self.entry = "main"
+        self.imports = kqtc.frontend.modules.ImportOptions()
+        self.level = 1
+        self.debug = true
+        self.generic_comments = true
+        self.ids = kqtc.frontend.metadata.ExportIds()
+        self.wrapper = false
+        self.extra_init = ""
+        self.extra_fini = ""
+        self.package_present = false
+        self.package_name = ""
+        self.package_version = ""
+        self.package_checksum = ""
+        self.embed_docs = false
+        self.warn_unused = false
+        self.doc_package = ""
+        self.doc_version = ""
+        self.warn_doc = "off"
+        self.library_cache = kqtc.linker.link.DynamicLibraryCache()
+    }
+}
+
+/# A unit compiled: its object file, the libraries it is linked with, what it reported. #/
+export class UnitResult {
+    var ok : bool
+    var object : array<uint8>
+    var libs : array<string>
+    /# Errors and warnings, pointing into the files of the unit. #/
+    var bag : kqtc.diag.diagnostic.DiagnosticBag
+    /# The text of those files, for the diagnostics to show their lines. #/
+    var sources : kqtc.diag.render.SourceMap
+
+    fn init() var {
+        self.ok = false
+        self.object = []
+        self.libs = []
+        self.bag = kqtc.diag.diagnostic.DiagnosticBag(1000)
+        self.sources = kqtc.diag.render.SourceMap()
+    }
+}
+
+/#
+A unit analysed and generated, its metadata not exported yet: the first of the
+two steps of `compile_unit`, which the units of a module may take side by side
+(`kqtc.driver.parallel`) -- the ids of the metadata run through the build, in
+the order of the units.
+#/
+export class UnitWork {
+    var result : UnitResult
+    /# Whether the analysis went through: the metadata is exported, and the object made unless the generator stopped. #/
+    var analysed : bool
+    var s : kqtc.frontend.sema.Sema
+    /# The generator's session (`kqtc.codegen.session`). #/
+    var session : kqtc.codegen.session.Session
+    var source : string
+    var path : string
+    var libs : array<string>
+    var identity : kqtc.frontend.metadata.UnitIdentity
+    var object_name : string
+    /# The files joined into the unit, to place a diagnostic of the export in its file. #/
+    var files : array<string>
+    /# The metadata block of the unit, once exported (`export_unit`); whether the export refused the unit. #/
+    var metadata : array<uint8>
+    var refused : bool
+    /# The libraries the unit was built against, by file name: their path, package name and version (`UnitImporter.chosen`). #/
+    var chosen : map<string, array<string>>
+    var package_name : string
+    var package_version : string
+    /# The libraries whose compatibility sections the object reads, each decoded once. #/
+    var library_cache : kqtc.linker.link.DynamicLibraryCache
+
+    fn init(result : UnitResult, s : kqtc.frontend.sema.Sema, source : string, path : string, object_name : string) var {
+        self.result = result
+        self.analysed = false
+        self.s = s
+        self.session = kqtc.codegen.session.Session(s, -1, false)
+        self.source = source
+        self.path = path
+        self.libs = []
+        self.identity = kqtc.frontend.metadata.UnitIdentity()
+        self.object_name = object_name
+        self.files = []
+        self.metadata = []
+        self.refused = false
+        self.chosen = {}
+        self.package_name = ""
+        self.package_version = ""
+        self.library_cache = kqtc.linker.link.DynamicLibraryCache()
+    }
+}
+
+/#
+Compile the unit whose text is `source` (the files `files` joined), named
+`name`, into the object `object_name`. `path` names the unit as a whole.
+#/
+export fn compile_unit(var options : UnitOptions, source : string, path : string, files : array<string>, name : string, object_name : string) -> UnitResult {
+    var work : UnitWork = kqtc.driver.analyse_unit(options, source, path, files, name, object_name)
+    return kqtc.driver.finish_unit(work, options.ids)
+}
+
+/# The first step of `compile_unit`: the unit read, analysed and generated, its metadata not exported. #/
+export fn analyse_unit(options : UnitOptions, source : string, path : string, files : array<string>, name : string, object_name : string) -> UnitWork {
+    var work : UnitWork = kqtc.driver.front_unit(options, source, path, files, name, object_name)
+    kqtc.driver.generate_unit(work)
+    return work
+}
+
+/# The code of the unit `work` generated, when its analysis went through (`front_unit`). #/
+export fn generate_unit(var work : UnitWork) {
+    if work.analysed {
+        kqtc.codegen.unit.generate(work.session)
+    }
+}
+
+/#
+The unit read and analysed, nothing generated: what its metadata is exported
+from (`export_unit`), so that the units of a module compiled side by side can
+import it while its code is generated.
+#/
+export fn front_unit(options : UnitOptions, source : string, path : string, files : array<string>, name : string, object_name : string) -> UnitWork {
+    return kqtc.driver.front_parsed(options, kqtc.driver.parse_unit(options, source, path, files, name), source, path, files, object_name)
+}
+
+/#
+A unit read and parsed, its documentation extracted: what needs none of the
+modules it imports. Its tokens are not kept: a unit parsed ahead holds only its
+tree while it waits.
+#/
+export class ParsedUnit {
+    var result : UnitResult
+    var bag : kqtc.diag.diagnostic.DiagnosticBag
+    var tree : kqtc.frontend.ast.Ast
+    var root : int32
+    var wants_docs : bool
+    var docs : kqtc.doc.extract.Extraction
+    var doc_findings : array<kqtc.doc.verify.DocDiagnostic>
+
+    fn init(result : UnitResult, bag : kqtc.diag.diagnostic.DiagnosticBag, tree : kqtc.frontend.ast.Ast, root : int32, wants_docs : bool, docs : kqtc.doc.extract.Extraction, doc_findings : array<kqtc.doc.verify.DocDiagnostic>) var {
+        self.result = result
+        self.bag = bag
+        self.tree = tree
+        self.root = root
+        self.wants_docs = wants_docs
+        self.docs = docs
+        self.doc_findings = doc_findings
+    }
+}
+
+/#
+The first part of `front_unit`: the unit whose text is `source` read, parsed, and
+its documentation extracted and checked. A unit compiled beside the modules it
+imports does it while they are analysed.
+#/
+export fn parse_unit(options : UnitOptions, source : string, path : string, files : array<string>, name : string) -> ParsedUnit {
+    var result : UnitResult = UnitResult()
+    for var file in files {
+        result.sources.add(file, kqtc.driver.source_text(file))
+    }
+    var bag : kqtc.diag.diagnostic.DiagnosticBag = kqtc.diag.diagnostic.DiagnosticBag(1_000_000)
+    var lexer : kqtc.frontend.lexer.Lexer = kqtc.frontend.lexer.Lexer(path, source, bag, 0, 0)
+    var tokens : kqtc.frontend.token.Tokens = lexer.tokenize()
+    var parser : kqtc.frontend.parser.Parser = kqtc.frontend.parser.Parser(path, tokens, bag)
+    var root : int32 = kqtc.frontend.parser.parse_file(parser)
+    // The documentation of the unit, from its
+    // declarations as written: the analysis sorts them (`sort_unit`), so the
+    // documentation is read from a fresh parse.
+    // Extracted once, its inheritance resolved, checked; reported after the analysis.
+    var wants_docs : bool = options.embed_docs or options.warn_doc != "off"
+    var docs : kqtc.doc.extract.Extraction = kqtc.doc.extract.Extraction(kqtc.doc.ir.DocFile(options.doc_package, options.doc_version))
+    var doc_findings : array<kqtc.doc.verify.DocDiagnostic> = []
+    if wants_docs and bag.items.len() == 0 {
+        docs = kqtc.doc.extract.extract(parser.tree, root, name, options.doc_package, options.doc_version, false)
+        kqtc.doc.inherit.apply(docs)
+        if options.warn_doc != "off" {
+            var ids : kqtc.doc.verify.NodeIds = kqtc.doc.verify.node_ids(parser.tree, root)
+            doc_findings = kqtc.doc.verify.verify(docs.file, parser.tree, ids, options.warn_doc)
+        }
+    }
+    return ParsedUnit(result, bag, parser.tree, root, wants_docs, docs, doc_findings)
+}
+
+/# The rest of `front_unit`: the unit `parsed` (`parse_unit`) imports its modules and is analysed. #/
+export fn front_parsed(options : UnitOptions, parsed : ParsedUnit, source : string, path : string, files : array<string>, object_name : string) -> UnitWork {
+    var result : UnitResult = parsed.result
+    var bag : kqtc.diag.diagnostic.DiagnosticBag = parsed.bag
+    var root : int32 = parsed.root
+    var wants_docs : bool = parsed.wants_docs
+    var docs : kqtc.doc.extract.Extraction = parsed.docs
+    var doc_findings : array<kqtc.doc.verify.DocDiagnostic> = parsed.doc_findings
+    var s : kqtc.frontend.sema.Sema = kqtc.frontend.sema.Sema(path, parsed.tree, bag)
+    s.entry_name = options.entry
+    var libs : array<string> = []
+    var chosen : map<string, array<string>> = {}
+    var identity : kqtc.frontend.metadata.UnitIdentity = kqtc.frontend.metadata.UnitIdentity()
+    identity.present = options.package_present
+    identity.name = options.package_name
+    identity.version = options.package_version
+    identity.checksum = options.package_checksum
+    identity.keep_comments = options.debug and options.generic_comments
+    if bag.items.len() == 0 {
+        var importer : kqtc.frontend.modules.UnitImporter = kqtc.frontend.modules.UnitImporter(options.imports)
+        importer.run(s, root)
+        identity.dependencies = importer.dependency_versions()
+        if not importer.failed {
+            kqtc.frontend.sema.declare_unit(s, root)
+            kqtc.frontend.order.sort_unit(s, root)
+            kqtc.frontend.sema.define_unit(s, root)
+            if s.bag.items.len() == 0 and not options.imports.policies.is_empty() {
+                var user : string = importer.program_name
+                if user.len() == 0 {
+                    user = options.imports.building_module
+                }
+                kqtc.frontend.sema.judge_uses(s, options.imports.policies, user)
+                kqtc.frontend.sema.judge_code(s, options.imports.policies, user)
+            }
+            if s.bag.items.len() == 0 {
+                identity.apis = importer.used_apis(s)
+                if options.warn_unused {
+                    kqtc.frontend.sema.unused_symbols(s, s.root_table)      // KQC-W003, on request
+                }
+            }
+        }
+        libs = importer.libs
+        chosen = importer.chosen
+    }
+    var work : UnitWork = UnitWork(result, s, source, path, object_name)
+    work.chosen = chosen
+    work.package_name = options.package_name
+    work.package_version = options.package_version
+    work.library_cache = options.library_cache
+    work.files = files
+    var places : array<int32> = kqtc.driver._directive_lines(source)
+    for var w in s.warnings.items {
+        _ = work.result.bag.add(kqtc.driver._in_file(w, places, files))
+    }
+    if s.bag.items.len() > 0 {
+        for var d in s.bag.items {
+            _ = work.result.bag.add(kqtc.driver._in_file(d, places, files))
+        }
+        return work
+    }
+    if wants_docs {
+        if options.warn_doc != "off" {
+            for var finding in doc_findings {
+                var at : kqtc.diag.span.Span = kqtc.diag.span.Span(path, finding.line, 1, 0)
+                _ = work.result.bag.add(kqtc.driver._in_file(kqtc.diag.diagnostic.warning(kqtc.driver.DOC_WARNING, at, finding.message), places, files))
+            }
+        }
+        if options.embed_docs {
+            identity.docs_present = true
+            identity.docs = kqtc.doc.ir.to_json(docs.file, 0)
+        }
+    }
+    work.analysed = true
+    work.libs = libs
+    work.identity = identity
+    work.session = kqtc.codegen.session.Session(s, root, options.debug)
+    work.session.implicit_libs = options.imports.implicit_libs
+    work.session.typing.wrapper = options.wrapper          // a dynamic library: its exported variables get accessors
+    work.session.typing.debug_package = options.package_name   // the DEBUG files of the unit name its package
+    work.session.extra_init = options.extra_init
+    work.session.extra_fini = options.extra_fini
+    work.session.obj.opt2 = options.level >= 1          // opt2: short jumps, results written where they go
+    return work
+}
+
+/#
+The second step of `compile_unit`: the metadata of the unit `work` exported
+with the ids from `ids` on -- whether or not the generator finished, so that the
+next unit's ids go on from here --, then its object file.
+#/
+export fn finish_unit(var work : UnitWork, var ids : kqtc.frontend.metadata.ExportIds) -> UnitResult {
+    _ = kqtc.driver.export_unit(work, ids)
+    return kqtc.driver.object_unit(work)
+}
+
+/#
+The metadata of the unit `work` exported with the ids from `ids` on, into
+`work.metadata`. False when the unit was not analysed or when the export
+refuses it (`work.refused`, its diagnostics reported).
+#/
+export fn export_unit(var work : UnitWork, var ids : kqtc.frontend.metadata.ExportIds) -> bool {
+    if not work.analysed {
+        return false
+    }
+    work.metadata = kqtc.format.metadata.encode_section(kqtc.frontend.metadata.export_unit_with(work.s, work.source, work.libs, ids, work.identity))
+    if work.s.bag.items.len() > 0 {
+        // The export refuses what a unit importing the module could not name (KQC-E312).
+        var places : array<int32> = kqtc.driver._directive_lines(work.source)
+        for var d in work.s.bag.items {
+            _ = work.result.bag.add(kqtc.driver._in_file(d, places, work.files))
+        }
+        work.refused = true
+        return false
+    }
+    return true
+}
+
+/# The object file of the unit `work`, generated (`generate_unit`) and exported (`export_unit`). #/
+export fn object_unit(var work : UnitWork) -> UnitResult {
+    if not work.analysed or work.refused {
+        return work.result
+    }
+    var stopped : string = work.session.stopped
+    var stopped_line : int32 = work.session.stopped_line
+    var stopped_column : int32 = work.session.stopped_column
+    var stopped_file : string = work.session.stopped_file
+    var stopped_what : string = work.session.stopped_what
+    if stopped.len() > 0 {
+        // At the construct, which the message names (with a position, and the construct's name, not the generator's),
+        // in the file its line came from, as a diagnostic of the analysis is. An error of the
+        // program the analysis left to the generator keeps its own code.
+        var code : string = kqtc.driver.NOT_COVERED
+        var said : string = "not supported yet: " + stopped_what
+        if work.session.stopped_code.len() > 0 {
+            code = work.session.stopped_code
+            said = stopped_what
+        }
+        var stop : kqtc.diag.diagnostic.Diagnostic = kqtc.diag.diagnostic.error(code, kqtc.diag.span.Span(work.path, stopped_line, stopped_column, 1), said)
+        if stopped_file.len() > 0 {
+            // In the source of a library's generic, which is not of this unit.
+            stop = kqtc.diag.diagnostic.error(code, kqtc.diag.span.Span(stopped_file, stopped_line, stopped_column, 1), said)
+            _ = work.result.bag.add(stop)
+            return work.result
+        }
+        _ = work.result.bag.add(kqtc.driver._in_file(stop, kqtc.driver._directive_lines(work.source), work.files))
+        return work.result
+    }
+    var made : kqtc.format.object_file.ObjectFile = work.session.obj.object_file(work.object_name)
+    made.set_metadata_block(work.metadata)
+    kqtc.driver._write_compat(made, work.chosen, work.package_name, work.package_version, work.session, work.library_cache)
+    work.result.object = made.encode()
+    work.result.libs = work.libs
+    work.result.ok = true
+    return work.result
+}
+
+/# The line of each `#koloq_file` directive of `source`, in order. #/
+fn _directive_lines(source : string) -> array<int32> {
+    var out : array<int32> = []
+    var line : int32 = 1
+    var at : int32 = 0
+    while at < source.len() {
+        if at + 12 <= source.len() and source.substring(at, at + 12) == "#koloq_file(" {
+            out.append(line)
+        }
+        var next : int32 = source.find("\n", at)
+        if next < 0 {
+            break
+        }
+        at = next + 1
+        line = line + 1
+    }
+    return out
+}
+
+/# The diagnostic `d` of the unit, pointing into the file its line came from. #/
+fn _in_file(d : kqtc.diag.diagnostic.Diagnostic, places : array<int32>, files : array<string>) -> kqtc.diag.diagnostic.Diagnostic {
+    var moved : kqtc.diag.diagnostic.Diagnostic = kqtc.diag.diagnostic.Diagnostic(d.severity, d.code, kqtc.driver._span_in_file(d.span, places, files), d.message)
+    for var note in d.notes {
+        moved.notes.append(kqtc.diag.diagnostic.Note(kqtc.driver._span_in_file(note.span, places, files), note.message))
+    }
+    moved.suggestion = d.suggestion
+    return moved
+}
+
+fn _span_in_file(span : kqtc.diag.span.Span, places : array<int32>, files : array<string>) -> kqtc.diag.span.Span {
+    var k : int32 = places.len() - 1
+    while k >= 0 and places[k] >= span.line {
+        k = k - 1
+    }
+    if span.line <= 0 or k < 0 or k >= files.len() {
+        return span
+    }
+    return kqtc.diag.span.Span(files[k], span.line - places[k], span.column, span.length)
+}
+
+/#
+ The object's compatibility section (`doc/format/compat.md`): what it offers -- its package,
+ the functions, globals and types it exports with their members -- and what it depends on: for
+ each library it was built against that has a section, the declarations of it the object
+ names (a function, a global, a type, a member, every value of an enum it names), as that library
+ offers them. Nothing is
+ written when there is nothing to say.
+#/
+fn _write_compat(var made : kqtc.format.object_file.ObjectFile, chosen : map<string, array<string>>, package_name : string,
+                 package_version : string, var session : kqtc.codegen.session.Session, var libraries : kqtc.linker.link.DynamicLibraryCache) {
+    var r : kqtc.format.object_relocation.ObjectRelocation = made.relocation
+    var sec : kqtc.format.compat.Section = kqtc.format.compat.Section()
+    sec.package_name = package_name
+    sec.package_version = package_version
+    sec.offers = kqtc.format.compat.own_offers_with(r, session.compat_params, session.compat_vals, session.compat_consts)
+    // what the object names of another unit, by the names the libraries offer them under
+    var used : map<string, bool> = {}
+    for var n in kqtc.format.compat.used_names(r) {
+        used[n] = true
+    }
+    // a constant of a library, compiled into the unit: no symbol of the object names it
+    for var k in session.s.expr_ref.keys() {
+        var d : int32 = session.s.expr_ref[k]
+        if d >= 0 and session.s.tree.kinds[d] == kqtc.frontend.ast.NodeKind.CONST_DECL and session.s.external.contains(d) {
+            used[session.name_of(d)] = true
+        }
+    }
+    for var lib in chosen.keys() {
+        var entry : array<string> = chosen[lib]
+        var offered : kqtc.format.compat.Section = libraries.library_compat(entry[0])
+        var lib_module : string = lib
+        if lib_module.ends_with(kqtc.names.library_ext()) or lib_module.ends_with(kqtc.names.dynamic_ext()) {
+            lib_module = lib_module.substring(0, lib_module.len() - 4)
+        }
+        var uses : array<string> = kqtc.format.compat.depended(offered, used)
+        if uses.len() > 0 {
+            var d : kqtc.format.compat.Dependency = sec.dependency(lib_module)
+            d.package_name = entry.len() > 1 ? entry[1] : ""
+            d.package_version = entry.len() > 2 ? entry[2] : ""
+            d.uses.extend(uses)
+        }
+    }
+    if not sec.is_empty() {
+        made.has_compat = true
+        made.compat = sec
+    }
+}
+

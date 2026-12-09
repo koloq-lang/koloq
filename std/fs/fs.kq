@@ -1,0 +1,1332 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+File system: path existence and type tests, file operations (remove/rename/copy),
+directory operations (mkdir/list/remove) and the current working directory.
+Explicit import: `import fs`.
+
+`fs` manipulates the file-system TREE (names, directories, attributes). Reading
+or writing file CONTENT belongs to `io` (`io.read_file`/`io.write_file`).
+
+This is the core layer; metadata, symbolic links and the lexical `fs.path`
+string extensions are provided on top of it.
+@since 1.0
+#/
+module fs
+
+// root provides Exception (FsException's base); base.kqs backs the FS_* natives.
+#require(library="base.kqs")
+import root
+// convert provides string.parse_int32/parse_int64 used to unpack the metadata
+// native's packed result. path provides the lexical Path type the `fs.path`
+// string extensions delegate to. time provides WallTime for Metadata.modified.
+import convert
+import path
+import time
+// io.file writes the temporary file of an atomic write; sys gives its unique name.
+import io
+import io.file
+import sys
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported). A `#native` directive binds to the fn it
+// precedes by id; the Koloq name is independent of the native `function=` name.
+// The action natives return a bool success flag that the exported wrappers turn
+// into an FsException; `fs_list_dir` returns a newline-joined string that the
+// wrapper splits in pure Koloq.
+// ---------------------------------------------------------------------------
+#native(function="fs_exists", id=0x0A01)
+fn fs_exists(path : string) -> bool
+
+#native(function="fs_is_file", id=0x0A0D)
+fn fs_is_file(path : string) -> bool
+
+#native(function="fs_is_dir", id=0x0A0E)
+fn fs_is_dir(path : string) -> bool
+
+#native(function="fs_is_symlink", id=0x0A0F)
+fn fs_is_symlink(path : string) -> bool
+
+#native(function="fs_remove", id=0x0A03)
+fn fs_remove(path : string) -> bool
+
+#native(function="fs_rename", id=0x0A04)
+fn fs_rename(source : string, dest : string) -> bool
+
+#native(function="fs_copy", id=0x0A05)
+fn fs_copy(source : string, dest : string) -> bool
+
+#native(function="fs_mkdir", id=0x0A06)
+fn fs_mkdir(path : string, all_parents : bool) -> bool
+
+#native(function="fs_mkdir_mode", id=0x0A19)
+fn fs_mkdir_mode(path : string, all_parents : bool, mode : int32) -> bool
+
+#native(function="fs_replace", id=0x0A1A)
+fn fs_replace(source : string, dest : string) -> bool
+
+#native(function="fs_is_executable", id=0x0A1B)
+fn fs_is_executable(path : string) -> bool
+
+#native(function="fs_mode", id=0x0A1C)
+fn fs_mode(path : string) -> int32
+
+#native(function="fs_set_mode", id=0x0A1D)
+fn fs_set_mode(path : string, mode : int32) -> bool
+
+#native(function="fs_rmdir", id=0x0A07)
+fn fs_rmdir(path : string, recursive : bool) -> bool
+
+#native(function="fs_list_dir", id=0x0A08)
+fn fs_list_dir(path : string) -> string
+
+#native(function="fs_cwd", id=0x0A0B)
+fn fs_cwd() -> string
+
+#native(function="fs_chdir", id=0x0A0C)
+fn fs_chdir(path : string) -> bool
+
+// fs_metadata returns "<file_type>|<size>|<modified_ns>|<utc_offset_ns>" (empty
+// on failure); the wrapper unpacks it. symlink/read_link are the symbolic-link ops.
+#native(function="fs_metadata", id=0x0A02)
+fn fs_metadata(path : string) -> string
+
+#native(function="fs_symlink", id=0x0A09)
+fn fs_symlink(target : string, link : string) -> bool
+
+#native(function="fs_read_link", id=0x0A0A)
+fn fs_read_link(link : string) -> string
+
+// fs_lock returns the lock handle (>=0), -1 on a real error, or -2 if
+// non-blocking and already held elsewhere; fs_unlock releases it.
+#native(function="fs_lock", id=0x0A17)
+fn fs_lock(path : string, exclusive : bool, blocking : bool) -> int64
+
+#native(function="fs_unlock", id=0x0A18)
+fn fs_unlock(handle : int64) -> bool
+
+// Why the last native that called the system failed, "" when it gave no cause.
+#native(function="os_error", id=0x0908)
+fn fs_os_error() -> string
+
+/#
+Error while operating on the file system (path inaccessible, permission denied,
+operation failed).
+@since 1.0
+#/
+export class FsException extends root.Exception {
+    var message : string
+
+    /# Builds the file-system exception. #/
+    fn init() {
+        super.init()
+        self.message = "file-system operation failed"
+    }
+
+    /#
+    Builds the file-system exception with its cause.
+    @param message What failed, on which path.
+    #/
+    fn init(message : string) {
+        super.init()
+        self.message = message
+    }
+
+    /# @returns The message. #/
+    fn to_string() -> string {
+        return self.message
+    }
+}
+
+// The exception of a failed system call: what failed, then the system's cause when the
+// native gave one ("cannot remove /x: no such file or directory (ENOENT)").
+fn __fs_failed(message : string) -> FsException {
+    var cause : string = fs_os_error()
+    if cause != "" {
+        return FsException(message + ": " + cause)
+    }
+    return FsException(message)
+}
+
+// ---------------------------------------------------------------------------
+// Metadata.
+// ---------------------------------------------------------------------------
+
+/#
+Type of a file-system entry.
+@since 1.0
+#/
+export enum FileType {
+    FILE = 0,
+    DIRECTORY = 1,
+    SYMLINK = 2,
+    OTHER = 3
+}
+
+/#
+Metadata of a file-system entry.
+
+The field types match the spec — `file_type` is an `enum FileType` and `modified`
+is a `time.WallTime` (both a cross-module enum and a third-module class field are
+reconstructed correctly). It is kept as a `class` (the spec shows a `struct`)
+purely so it can carry the `is_file`/`is_dir`/`is_symlink` convenience predicates
+over `file_type` — structs have no methods. (A struct with a class-typed field,
+e.g. `modified : time.WallTime`, is itself now supported.)
+@since 1.0
+#/
+export class Metadata {
+    /# Type of the entry. #/
+    var file_type : enum FileType
+    /# Size in bytes (for a directory, the system's own size). #/
+    var size : int64
+    /# Last modification time (wall clock, with local UTC offset). #/
+    var modified : time.WallTime
+
+    /# Builds an empty metadata (FILE, size 0, epoch time). #/
+    fn init() var {
+        self.file_type = FileType.FILE
+        self.size = 0
+        self.modified = time.WallTime.from_nanos(0, 0)
+    }
+
+    /# @returns `true` if the entry is a regular file. #/
+    fn is_file() -> bool {
+        return self.file_type == FileType.FILE
+    }
+
+    /# @returns `true` if the entry is a directory. #/
+    fn is_dir() -> bool {
+        return self.file_type == FileType.DIRECTORY
+    }
+
+    /# @returns `true` if the entry is a symbolic link. #/
+    fn is_symlink() -> bool {
+        return self.file_type == FileType.SYMLINK
+    }
+}
+
+// Maps the native's file-type ordinal to a FileType. (A direct int→enum cast is
+// not supported, so the mapping is explicit; anything unexpected is OTHER.)
+fn file_type_from_ordinal(ordinal : int32) -> enum FileType {
+    if ordinal == 0 {
+        return FileType.FILE
+    }
+    if ordinal == 1 {
+        return FileType.DIRECTORY
+    }
+    if ordinal == 2 {
+        return FileType.SYMLINK
+    }
+    return FileType.OTHER
+}
+
+/#
+Reads the metadata of a path (does NOT follow a final symbolic link: a link
+reports `FileType.SYMLINK`).
+@param path  The path.
+@returns     The metadata.
+@throws FsException  If the path does not exist or is inaccessible.
+#/
+export fn metadata(path : string) -> Metadata {
+    var packed : string = fs_metadata(path)
+    if packed.len() == 0 {
+        throw __fs_failed("cannot read the metadata of " + path)
+    }
+    // packed = "<file_type>|<size>|<modified_ns>|<utc_offset_ns>"
+    var fields : array<string> = packed.split("|")
+    if fields.len() != 4 {
+        throw FsException()
+    }
+
+    var meta : Metadata = Metadata()
+
+    var ft_str : string = fields[0]
+    meta.file_type = file_type_from_ordinal(ft_str.parse_int32())
+
+    var size_str : string = fields[1]
+    meta.size = size_str.parse_int64()
+
+    var epoch_str : string = fields[2]
+    var offset_str : string = fields[3]
+    meta.modified = time.WallTime.from_nanos(
+        epoch_str.parse_int64(), offset_str.parse_int64()
+    )
+    return meta
+}
+
+// ---------------------------------------------------------------------------
+// Symbolic links.
+// ---------------------------------------------------------------------------
+
+/#
+Creates a symbolic link. Under Windows, creating one needs a right the system
+gives only to an administrator or when the developer mode is on (Settings >
+System > For developers); without it, the creation fails.
+@param target  The link's target.
+@param link    The path of the link to create.
+@throws FsException  If the creation fails -- under Windows, also when the program
+                     lacks that right.
+#/
+export fn symlink(target : string, link : string) {
+    if not fs_symlink(target, link) {
+        throw __fs_failed("cannot create the link " + link + " to " + target)
+    }
+}
+
+/#
+Reads the target of a symbolic link.
+@param link  The link path.
+@returns     The target path.
+@throws FsException  If the path is not a readable link.
+#/
+export fn read_link(link : string) -> string {
+    if not fs_is_symlink(link) {
+        throw FsException("not a symbolic link: " + link)
+    }
+    return fs_read_link(link)
+}
+
+/#
+The real path of `path`: absolute, `.` and `..` resolved, and every symbolic link
+on the way replaced by its target. A component that
+does not exist is kept as written, so the path need not exist; a chain of more than
+40 links (a loop) is left unresolved past that point. Under Windows the path keeps
+its drive (`C:`) or UNC share (`\\server\share`), which no `..` goes above, a path
+rooted without a drive (`\x`) takes the current directory's, and the result is
+written with `\` separators.
+@param path  An absolute path, or one relative to the current directory.
+@returns     The absolute path, without symbolic links.
+@since 1.0
+#/
+export fn real_path(path : string) -> string {
+    if __is_windows() {
+        return __win_real_path(path)
+    }
+    var start : string = path
+    if not path.starts_with("/") {
+        start = fs_cwd() + "/" + path
+    }
+    return __real_path_below("", start, 0)
+}
+
+// `rest` resolved below the resolved directory `base` (`""` for the root);
+// `depth` counts the links followed.
+fn __real_path_below(base : string, rest : string, depth : int32) -> string {
+    var resolved : string = base
+    var parts : array<string> = rest.split("/")
+    var i : int32 = 0
+    while i < parts.len() {
+        var part : string = parts[i]
+        if part == ".." {
+            var cut : int32 = resolved.len() - 1
+            while cut >= 0 and resolved.substring(cut, cut + 1) != "/" {
+                cut = cut - 1
+            }
+            if cut > 0 {
+                resolved = resolved.substring(0, cut)
+            } else {
+                resolved = ""
+            }
+        } else if part != "" and part != "." {
+            var candidate : string = resolved + "/" + part
+            if depth < 40 and fs_is_symlink(candidate) {
+                var target : string = fs_read_link(candidate)
+                if target.starts_with("/") {
+                    resolved = __real_path_below("", target, depth + 1)
+                } else {
+                    resolved = __real_path_below(resolved, target, depth + 1)
+                }
+            } else {
+                resolved = candidate
+            }
+        }
+        i = i + 1
+    }
+    if base == "" and resolved == "" {
+        return "/"
+    }
+    return resolved
+}
+
+// Whether the program runs on Windows (the platform's path flavor).
+fn __is_windows() -> bool {
+    return path.Path.create(".").is_windows()
+}
+
+// Windows: the work is done on `/`-separated paths that start with their anchor --
+// the drive (`C:`) or the UNC share (`//server/share`), which no `..` goes above.
+fn __win_real_path(given : string) -> string {
+    var s : string = given.replace("\\", "/")
+    if not path.Path.windows(s).is_absolute() {
+        var cwd : string = fs_cwd().replace("\\", "/")
+        if s.starts_with("/") {
+            s = __win_anchor(cwd) + s                    // `\x`: the current drive
+        } else {
+            s = cwd + "/" + s
+        }
+    }
+    var anchor : string = __win_anchor(s)
+    var out : string = __win_resolve(anchor, s.substring(anchor.len(), s.len()), 0)
+    if out == __win_anchor(out) {
+        out = out + "/"                                  // the root: `C:\`
+    }
+    return out.replace("/", "\\")
+}
+
+// The anchor of the absolute `/`-separated path `s`: `C:` or `//server/share`.
+fn __win_anchor(s : string) -> string {
+    if s.starts_with("//") {
+        var server_end : int32 = s.find("/", 2)
+        if server_end < 0 {
+            return s
+        }
+        var share_end : int32 = s.find("/", server_end + 1)
+        if share_end < 0 {
+            return s
+        }
+        return s.substring(0, share_end)
+    }
+    if s.len() >= 2 and s[1] == ':' {
+        return s.substring(0, 2)
+    }
+    return ""
+}
+
+// A link's target without the NT prefix Windows may give it: `//?/C:/x` is `C:/x`,
+// `//?/UNC/server/share` is `//server/share`.
+fn __win_drop_nt_prefix(t : string) -> string {
+    if t.starts_with("//?/UNC/") {
+        return "//" + t.substring(8, t.len())
+    }
+    if t.starts_with("//?/") {
+        return t.substring(4, t.len())
+    }
+    return t
+}
+
+// `rest` resolved below the resolved path `resolved` (anchor included); `depth`
+// counts the links followed.
+fn __win_resolve(resolved_in : string, rest : string, depth : int32) -> string {
+    var resolved : string = resolved_in
+    var floor : int32 = __win_anchor(resolved).len()
+    var parts : array<string> = rest.split("/")
+    var i : int32 = 0
+    while i < parts.len() {
+        var part : string = parts[i]
+        if part == ".." {
+            var cut : int32 = resolved.len() - 1
+            while cut >= floor and resolved.substring(cut, cut + 1) != "/" {
+                cut = cut - 1
+            }
+            if cut >= floor {
+                resolved = resolved.substring(0, cut)
+            }
+        } else if part != "" and part != "." {
+            var candidate : string = resolved + "/" + part
+            if depth < 40 and fs_is_symlink(candidate) {
+                var target : string = __win_drop_nt_prefix(fs_read_link(candidate).replace("\\", "/"))
+                var other : string = __win_anchor(target)
+                if other.len() > 0 and path.Path.windows(target).is_absolute() {
+                    // `C:/x`, `//server/share/x`: from that anchor
+                    resolved = __win_resolve(other, target.substring(other.len(), target.len()), depth + 1)
+                } else if target.starts_with("/") {
+                    // `/x`: from this anchor's root
+                    resolved = __win_resolve(__win_anchor(resolved), target, depth + 1)
+                } else {
+                    resolved = __win_resolve(resolved, target, depth + 1)
+                }
+            } else {
+                resolved = candidate
+            }
+        }
+        i = i + 1
+    }
+    return resolved
+}
+
+// ---------------------------------------------------------------------------
+// Existence and type tests. These never throw: a missing or inaccessible path
+// simply yields `false`.
+// ---------------------------------------------------------------------------
+
+/#
+Tests the existence of a path (file or directory).
+@param path  The path.
+@returns     `true` if the path exists.
+#/
+export fn exists(path : string) -> bool {
+    return fs_exists(path)
+}
+
+/#
+Tests whether the path is a regular file.
+@param path  The path.
+@returns     `true` if it is an existing file.
+#/
+export fn is_file(path : string) -> bool {
+    return fs_is_file(path)
+}
+
+/#
+Tests whether the path is a directory.
+@param path  The path.
+@returns     `true` if it is an existing directory.
+#/
+export fn is_dir(path : string) -> bool {
+    return fs_is_dir(path)
+}
+
+/#
+Tests whether the path is a symbolic link.
+@param path  The path.
+@returns     `true` if it is a symbolic link.
+#/
+export fn is_symlink(path : string) -> bool {
+    return fs_is_symlink(path)
+}
+
+/#
+Tests whether the path is a file the current user may execute: a regular file
+(symbolic links followed) with execute permission -- under Windows, which has no
+execute bit, a file whose extension is listed in `PATHEXT`. The test `which` makes.
+@param path  The path.
+@returns     `true` if it is an executable file; `false` for a directory, a missing
+             path, or a file without execute permission.
+@since 1.0
+#/
+export fn is_executable(path : string) -> bool {
+    return fs_is_executable(path)
+}
+
+/#
+Reads the permission bits of a path (symbolic links followed): `0o755` is 493. Under
+Windows, which has no such bits, the read-only attribute: 292 (0o444) or 438 (0o666),
+plus 73 (0o111) for a directory.
+@param path  The path.
+@returns     The permission bits (`st_mode & 0o7777`).
+@throws FsException  If the path cannot be read.
+@since 1.0
+#/
+export fn mode(path : string) -> int32 {
+    var m : int32 = fs_mode(path)
+    if m < 0 {
+        throw __fs_failed("cannot read the mode of " + path)
+    }
+    return m
+}
+
+/#
+Sets the permission bits of a path (`chmod`; not masked by the umask). Under Windows,
+only the owner's write bit (0o200) counts: without it, the file becomes read-only.
+@param path  The path.
+@param mode  The permission bits, e.g. 420 (0o644).
+@throws FsException  If the path is missing or the change is refused.
+@since 1.0
+#/
+export fn set_mode(path : string, mode : int32) {
+    if not fs_set_mode(path, mode) {
+        throw __fs_failed("cannot set the mode of " + path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File operations. These throw FsException on failure.
+// ---------------------------------------------------------------------------
+
+/#
+Removes a file.
+@param path  The file path.
+@throws FsException  If the removal fails (missing, permission…).
+#/
+export fn remove(path : string) {
+    if not fs_remove(path) {
+        throw __fs_failed("cannot remove " + path)
+    }
+}
+
+/#
+Renames or moves a file/directory.
+@param source  Source path.
+@param dest    Destination path.
+@throws FsException  If the operation fails.
+#/
+export fn rename(source : string, dest : string) {
+    if not fs_rename(source, dest) {
+        throw __fs_failed("cannot rename " + source + " to " + dest)
+    }
+}
+
+/#
+Copies a file and its permissions -- an executable stays executable; on Windows, the
+read-only attribute -- but not its times. The destination is
+overwritten if it exists.
+@param source  Source path.
+@param dest    Destination path.
+@throws FsException  If the copy fails.
+#/
+export fn copy(source : string, dest : string) {
+    if not fs_copy(source, dest) {
+        throw __fs_failed("cannot copy " + source + " to " + dest)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Directory operations.
+// ---------------------------------------------------------------------------
+
+/#
+Creates a directory (the parent must exist).
+@param path  The directory path.
+@throws FsException  If the creation fails or the parent does not exist.
+#/
+export fn mkdir(path : string) {
+    if not fs_mkdir(path, false) {
+        throw __fs_failed("cannot create the directory " + path)
+    }
+}
+
+/#
+Creates a directory and every missing parent. Succeeds if it already exists.
+@param path  The directory path.
+@throws FsException  If the creation fails.
+#/
+export fn mkdir_all(path : string) {
+    if not fs_mkdir(path, true) {
+        throw __fs_failed("cannot create the directory " + path)
+    }
+}
+
+/#
+Creates a directory with the permissions `mode` (masked by the umask; 0o700 for a
+directory private to the user). Ignored on Windows, where a user's profile directories
+are private already.
+@param path  The directory path.
+@param mode  The permission bits, e.g. 448 (0o700).
+@throws FsException  If the creation fails (the directory exists, a parent is missing).
+#/
+export fn mkdir(path : string, mode : int32) {
+    if not fs_mkdir_mode(path, false, mode) {
+        throw __fs_failed("cannot create the directory " + path)
+    }
+}
+
+/#
+Creates a directory and every missing parent, each one created with the permissions
+`mode` -- a private directory is private all the way down. Succeeds if it exists
+already (its permissions are left as they are).
+@param path  The directory path.
+@param mode  The permission bits, e.g. 448 (0o700).
+@throws FsException  If the creation fails, or the path is not a directory.
+#/
+export fn mkdir_all(path : string, mode : int32) {
+    if not fs_mkdir_mode(path, true, mode) {
+        throw __fs_failed("cannot create the directory " + path)
+    }
+}
+
+/#
+Renames `source` to `dest`, replacing `dest` if it exists -- atomically on POSIX. Unlike
+`rename`, which fails on Windows when `dest` exists.
+@param source  Source path.
+@param dest    Destination path.
+@throws FsException  If the operation fails.
+#/
+export fn replace(source : string, dest : string) {
+    if not fs_replace(source, dest) {
+        throw __fs_failed("cannot replace " + dest + " with " + source)
+    }
+}
+
+// The atomic writes made by this process, for the names of their temporary files.
+var _atomic_count : int64 = 0
+
+/# A new name, beside `file`, for the temporary file of an atomic write. #/
+fn _atomic_temp_path(file : string) -> string {
+    _atomic_count = _atomic_count + 1
+    return file + ".tmp-{sys.process_id()}-{_atomic_count}"
+}
+
+/#
+Writes `text` (UTF-8) to `file` so that it is never left half written: the text goes to a
+temporary file beside it, which then replaces `file`. A failure leaves `file` as it was.
+@param file  The file path.
+@param text  The content.
+@throws FsException  If the file cannot be written.
+#/
+export fn write_text_atomic(file : string, text : string) {
+    var tmp : string = _atomic_temp_path(file)
+    try {
+        io.file.write_file(tmp, text)
+    } catch (e : io.IOException) {
+        var message : string = "cannot write " + file
+        var cause : string = fs_os_error()   // the write's, before the removal below clears it
+        if cause != "" {
+            message = message + ": " + cause
+        }
+        _ = fs_remove(tmp)
+        throw FsException(message)
+    }
+    if not fs_replace(tmp, file) {
+        _ = fs_remove(tmp)
+        throw __fs_failed("cannot replace " + file)
+    }
+}
+
+/#
+Writes `data` to `file` so that it is never left half written (see write_text_atomic).
+@param file  The file path.
+@param data  The bytes.
+@throws FsException  If the file cannot be written.
+#/
+export fn write_bytes_atomic(file : string, data : array<uint8>) {
+    var tmp : string = _atomic_temp_path(file)
+    try {
+        io.file.write_bytes(tmp, data)
+    } catch (e : io.IOException) {
+        var message : string = "cannot write " + file
+        var cause : string = fs_os_error()   // the write's, before the removal below clears it
+        if cause != "" {
+            message = message + ": " + cause
+        }
+        _ = fs_remove(tmp)
+        throw FsException(message)
+    }
+    if not fs_replace(tmp, file) {
+        _ = fs_remove(tmp)
+        throw __fs_failed("cannot replace " + file)
+    }
+}
+
+/#
+Removes a directory.
+@param path       The directory path.
+@param recursive  If `true`, removes the contents recursively (false by default).
+@throws FsException  If the removal fails (non-empty and not recursive, etc.).
+#/
+export fn remove_dir(path : string, recursive : bool = false) {
+    if not fs_rmdir(path, recursive) {
+        throw __fs_failed("cannot remove the directory " + path)
+    }
+}
+
+/#
+Lists a directory's contents. The `.` and `..` entries are never included.
+@param path       The directory path.
+@param full_path  If `true`, each entry is prefixed with the directory path;
+                  otherwise the simple names are returned (false by default).
+@returns          The entries (order unspecified).
+@throws FsException  If the path is not a readable directory.
+#/
+export fn list_dir(path : string, full_path : bool = false) -> array<string> {
+    if not fs_is_dir(path) {
+        throw FsException("not a directory, or not readable: " + path)
+    }
+    var joined : string = fs_list_dir(path)
+    if joined.len() == 0 {
+        return []
+    }
+    var names : array<string> = joined.split("\n")
+    if not full_path {
+        return names
+    }
+    // full_path=true: prefix each simple name with the directory. Lexical path
+    // joining (the `fs.path` string extensions, which delegate to `path`) is a
+    // later layer; here a single separator between dir and entry is enough.
+    var result : array<string> = []
+    var prefix : string = path
+    var plen : int32 = path.len()
+    if plen > 0 {
+        if path[plen - 1:plen] != "/" {
+            prefix = path + "/"
+        }
+    }
+    var i : int32 = 0
+    var n : int32 = names.len()
+    while i < n {
+        result.append(prefix + names[i])
+        i = i + 1
+    }
+    return result
+}
+
+// ---------------------------------------------------------------------------
+// Current working directory.
+// ---------------------------------------------------------------------------
+
+/#
+Current working directory.
+@returns  The absolute path of the current directory.
+#/
+export fn cwd() -> string {
+    return fs_cwd()
+}
+
+/#
+Changes the current working directory.
+@param path  The new directory.
+@throws FsException  If the directory does not exist or is inaccessible.
+#/
+export fn chdir(path : string) {
+    if not fs_chdir(path) {
+        throw __fs_failed("cannot change to the directory " + path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fs.path — lexical path manipulation, as string extensions.
+//
+// Purely textual (no disk access). The logic lives once in the `path` module
+// (the `Path` type); these are ergonomic shortcuts on raw strings that delegate
+// to it. Importing `fs` makes them available on any string.
+// ---------------------------------------------------------------------------
+
+/#
+Lexical path manipulation on strings (delegating to `path.Path`).
+@typeparam S  Any type deriving from `string`.
+@since 1.0
+#/
+export extension<p : S isfrom string> {
+
+    /#
+    Joins this path with a segment using the platform separator.
+    @param segment  The segment to append.
+    @returns        The joined path.
+    #/
+    fn join(segment : string) -> string {
+        var base : path.Path = path.Path.create(p)
+        return base.join(segment).to_string()
+    }
+
+    /#
+    Parent directory (without the last component).
+    @returns  The directory component.
+    #/
+    fn dirname() -> string {
+        var base : path.Path = path.Path.create(p)
+        return base.parent().to_string()
+    }
+
+    /#
+    Last component of the path (file name).
+    @returns  The base name.
+    #/
+    fn basename() -> string {
+        var base : path.Path = path.Path.create(p)
+        return base.name()
+    }
+
+    /#
+    File extension (with the dot), or the empty string.
+    @returns  The extension (e.g. `".txt"`).
+    #/
+    fn ext() -> string {
+        var base : path.Path = path.Path.create(p)
+        return base.ext()
+    }
+
+    /#
+    Normalizes the path (resolves `.`/`..`, collapses redundant separators).
+    @returns  The normalized path.
+    #/
+    fn normalize() -> string {
+        var base : path.Path = path.Path.create(p)
+        return base.normalize().to_string()
+    }
+
+    /#
+    Tests whether the path is absolute.
+    @returns  `true` if absolute.
+    #/
+    fn is_absolute() -> bool {
+        var base : path.Path = path.Path.create(p)
+        return base.is_absolute()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fs.glob — expand a shell pattern against the filesystem.
+//
+// The pattern is split on `/` and matched one component at a time, so `*` and
+// `?` never cross a directory boundary (unlike the purely lexical
+// `path.fnmatch`). `**` as a whole component matches zero or more directories,
+// enabling recursive descent. As with the shells, a leading-dot entry is
+// skipped unless the corresponding pattern component also starts with `.`.
+// Results are returned in lexicographic depth-first order. Helpers first.
+// ---------------------------------------------------------------------------
+
+// Lexicographic `a < b` by code point. The runtime's built-in `<` on strings is
+// not a reliable total order (see the `fs.dirs` test note), so glob sorting
+// rolls its own from character codes.
+fn __glob_str_lt(a : string, b : string) -> bool {
+    var i : int32 = 0
+    var la : int32 = a.len()
+    var lb : int32 = b.len()
+    var limit : int32 = la
+    if lb < limit {
+        limit = lb
+    }
+    while i < limit {
+        var ca : int32 = cast<int32>(a[i])
+        var cb : int32 = cast<int32>(b[i])
+        if ca < cb {
+            return true
+        }
+        if ca > cb {
+            return false
+        }
+        i = i + 1
+    }
+    return la < lb
+}
+
+// Ascending copy via a hand-rolled insertion sort (directory listings are small;
+// keeps `glob` output deterministic without depending on `sort`). Same shape as
+// `stats.__sorted_copy` — `insert` at the found position, no element assignment.
+fn __glob_sort(items : array<string>) -> array<string> {
+    var out : array<string> = []
+    var i : int32 = 0
+    while i < items.len() {
+        var v : string = items[i]
+        var pos : int32 = out.len()
+        var j : int32 = 0
+        while j < out.len() {
+            if __glob_str_lt(v, out[j]) {
+                pos = j
+                j = out.len()
+            } else {
+                j = j + 1
+            }
+        }
+        out.insert(pos, v)
+        i = i + 1
+    }
+    return out
+}
+
+// Sorted direct entries of `dir` (simple names, no `.`/`..`).
+fn __glob_entries(dir : string) -> array<string> {
+    var raw : string = fs_list_dir(dir)
+    if raw.len() == 0 {
+        return []
+    }
+    return __glob_sort(raw.split("\n"))
+}
+
+// Whether `seg` carries a glob metacharacter.
+fn __glob_has_meta(seg : string) -> bool {
+    var i : int32 = 0
+    var n : int32 = seg.len()
+    while i < n {
+        var c : int32 = cast<int32>(seg[i])
+        if c == 42 or c == 63 or c == 91 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Join `dir` and `name` with a single `/`, treating "." as the empty base so
+// results come back relative and clean.
+fn __glob_join(dir : string, name : string) -> string {
+    if dir == "." or dir.len() == 0 {
+        return name
+    }
+    var dl : int32 = dir.len()
+    if dir[dl - 1:dl] == "/" {
+        return dir + name
+    }
+    return dir + "/" + name
+}
+
+// Match `segs[idx:]` under the directory `dir`; append every full match.
+fn __glob_walk(dir : string, segs : array<string>, idx : int32, var results : array<string>) {
+    if idx >= segs.len() {
+        results.append(dir)
+        return
+    }
+    var seg : string = segs[idx]
+    if seg.len() == 0 {
+        // redundant separator in the pattern
+        __glob_walk(dir, segs, idx + 1, results)
+        return
+    }
+    var probe : string = dir
+    if dir.len() == 0 {
+        probe = "."
+    }
+    if not fs_is_dir(probe) {
+        return
+    }
+    if seg == "**" {
+        // zero directories: carry on with the next component here
+        __glob_walk(dir, segs, idx + 1, results)
+        // one or more: recurse into each sub-directory, `**` still in play -- not a hidden
+        // one: `**` does not start with a dot, so it matches no leading-dot entry
+        var subs : array<string> = __glob_entries(probe)
+        var s : int32 = 0
+        while s < subs.len() {
+            var child : string = __glob_join(dir, subs[s])
+            if cast<int32>(subs[s][0]) != 46 and fs_is_dir(child) {
+                __glob_walk(child, segs, idx, results)
+            }
+            s = s + 1
+        }
+        return
+    }
+    if not __glob_has_meta(seg) {
+        var literal : string = __glob_join(dir, seg)
+        var lprobe : string = literal
+        if literal.len() == 0 {
+            lprobe = "."
+        }
+        if fs_exists(lprobe) {
+            __glob_walk(literal, segs, idx + 1, results)
+        }
+        return
+    }
+    var pat_dot : bool = cast<int32>(seg[0]) == 46
+    var names : array<string> = __glob_entries(probe)
+    var i : int32 = 0
+    while i < names.len() {
+        var nm : string = names[i]
+        var hidden : bool = nm.len() > 0 and cast<int32>(nm[0]) == 46
+        if (not hidden) or pat_dot {
+            if path.fnmatch(nm, seg) {
+                __glob_walk(__glob_join(dir, nm), segs, idx + 1, results)
+            }
+        }
+        i = i + 1
+    }
+}
+
+/#
+Expands a shell pattern against the filesystem, relative to `root`.
+
+Each `/`-separated component is matched on its own (so `*`/`?` never cross a
+directory boundary); the component `**` matches zero or more directories for a
+recursive search. Leading-dot entries are skipped unless the pattern component
+also starts with `.`. Results are lexicographically ordered.
+@param root     The directory to resolve the pattern against.
+@param pattern  The glob pattern (e.g. `"*.kq"`, `"src/**/*.kq"`).
+@returns        Matching paths, each prefixed with `root` (unless `root` is `"."`).
+@since 1.0
+#/
+export fn glob_in(root : string, pattern : string) -> array<string> {
+    var results : array<string> = []
+    if pattern.len() == 0 {
+        return results
+    }
+    var segs : array<string> = pattern.split("/")
+    var base : string = root
+    var first : int32 = 0
+    if cast<int32>(pattern[0]) == 47 {
+        // absolute pattern: anchor at "/", drop the empty leading component
+        base = "/"
+        first = 1
+    }
+    var start_segs : array<string> = []
+    var k : int32 = first
+    while k < segs.len() {
+        start_segs.append(segs[k])
+        k = k + 1
+    }
+    __glob_walk(base, start_segs, 0, results)
+    return results
+}
+
+/#
+Expands a shell pattern against the filesystem, relative to the current
+directory. Shorthand for `fs.glob_in(".", pattern)` — see it for the matching
+rules.
+@param pattern  The glob pattern (e.g. `"*.txt"`, `"**/*.kq"`).
+@returns        Matching paths, relative to the current directory.
+@since 1.0
+#/
+export fn glob(pattern : string) -> array<string> {
+    return glob_in(".", pattern)
+}
+
+// ---------------------------------------------------------------------------
+// File locks (advisory - a single-instance daemon, or a file safe for
+// concurrent writers - not a distributed/network lock).
+// ---------------------------------------------------------------------------
+
+/#
+An advisory lock held on a file, acquired by `lock`/`try_lock`. RAII-style:
+call `unlock()` when done (idempotent - safe to call more than once, or not
+at all if `try_lock` never actually acquired it).
+@since 1.0
+#/
+export exclusive class FileLock {
+    private var _handle : int64
+    private var _held : bool
+
+    /#
+    Wraps a lock outcome.
+    @param handle  The native lock handle, or a negative sentinel if not acquired.
+    #/
+    fn init(handle : int64) var {
+        self._handle = handle
+        self._held = handle >= 0
+    }
+
+    /#
+    Whether this lock is currently held. `false` right after a contended
+    `try_lock`, or after `unlock()`.
+    @returns  `true` if held.
+    #/
+    fn is_held() -> bool {
+        return self._held
+    }
+
+    /# Releases the lock. Safe to call again, or on a lock that was never held. #/
+    fn unlock() var {
+        if self._held {
+            _ = fs_unlock(self._handle)
+            self._held = false
+        }
+    }
+}
+
+/#
+Acquires an advisory lock on `path`, waiting as long as necessary if another
+holder is contending. Creates `path` if it does not already exist. Guard the
+critical section and always call `unlock()` on the way out (a `try`/`finally`).
+@param path       The file to lock (created if absent).
+@param exclusive  `true` for an exclusive (write) lock, `false` for a shared
+                  (read) lock that can coexist with other shared holders.
+@returns          The held lock.
+@throws FsException  If the lock cannot be acquired (bad path, unsupported
+                      platform, permission denied).
+#/
+export fn lock(path : string, exclusive : bool = true) -> FileLock {
+    var handle : int64 = fs_lock(path, exclusive, true)
+    if handle < 0 {
+        throw __fs_failed("cannot lock " + path)
+    }
+    return FileLock(handle)
+}
+
+/#
+Attempts to acquire an advisory lock on `path` without waiting. Test
+`.is_held()` on the result to tell contention (another holder has it) apart
+from success - contention is expected, ordinary control flow, not an error.
+@param path       The file to lock (created if absent).
+@param exclusive  `true` for an exclusive (write) lock, `false` for a shared
+                  (read) lock.
+@returns          A `FileLock`; `.is_held()` is `false` if another holder has it.
+@throws FsException  If the attempt fails for a reason other than contention
+                      (bad path, unsupported platform, permission denied).
+#/
+export fn try_lock(path : string, exclusive : bool = true) -> FileLock {
+    var handle : int64 = fs_lock(path, exclusive, false)
+    if handle == -1 {
+        throw __fs_failed("cannot lock " + path)
+    }
+    return FileLock(handle)
+}
+
+// ---------------------------------------------------------------------------
+// Walking a tree, copying a tree.
+// ---------------------------------------------------------------------------
+
+/# The names sorted in code point order. #/
+fn _sorted_names(names : array<string>) -> array<string> {
+    var out : array<string> = names
+    out.sort()
+    return out
+}
+
+fn _join(dir : string, name : string) -> string {
+    if dir.len() == 0 {
+        return name
+    }
+    if dir.ends_with("/") {
+        return dir + name
+    }
+    return dir + "/" + name
+}
+
+/#
+Walks a tree, depth first, a directory reported before its contents.
+
+Each directory's entries come in code point order of their names. A symbolic link is
+reported as one (`FileType.SYMLINK`) and never followed, even to a directory. The
+caller prunes a directory with `skip()` right after it is reported:
+
+```koloq
+var w : fs.Walker = fs.walk("src")
+while w.next() {
+    if w.is_dir() and w.name() == ".git" {
+        w.skip()
+    } else if w.is_file() {
+        io.println(w.relative())
+    }
+}
+```
+@since 1.0
+#/
+export class Walker {
+    private var _root : string
+    private var _frame_paths : array<string>
+    private var _frame_rels : array<string>
+    private var _frame_names : array<array<string>>
+    private var _frame_index : array<int32>
+    private var _path : string
+    private var _rel : string
+    private var _name : string
+    private var _type : enum FileType
+    private var _descend : bool
+
+    /#
+    A walker over the tree under `root` (the root itself is not reported).
+    @param root  The directory to walk.
+    @throws FsException  If `root` is not a readable directory.
+    #/
+    fn init(root : string) var {
+        self._root = root
+        self._frame_paths = [root]
+        self._frame_rels = [""]
+        self._frame_names = [_sorted_names(list_dir(root))]
+        self._frame_index = [0]
+        self._path = ""
+        self._rel = ""
+        self._name = ""
+        self._type = FileType.OTHER
+        self._descend = false
+    }
+
+    /#
+    Moves to the next entry.
+    @returns  `false` once every entry has been reported.
+    @throws FsException  If a directory cannot be read, or an entry vanished.
+    #/
+    fn next() var -> bool {
+        if self._descend {
+            self._descend = false
+            self._frame_paths.append(self._path)
+            self._frame_rels.append(self._rel)
+            self._frame_names.append(_sorted_names(list_dir(self._path)))
+            self._frame_index.append(0)
+        }
+        while self._frame_paths.len() > 0 {
+            var top : int32 = self._frame_paths.len() - 1
+            var names : array<string> = self._frame_names[top]
+            var index : int32 = self._frame_index[top]
+            if index < names.len() {
+                self._frame_index[top] = index + 1
+                self._name = names[index]
+                self._path = _join(self._frame_paths[top], self._name)
+                self._rel = _join(self._frame_rels[top], self._name)
+                self._type = metadata(self._path).file_type
+                self._descend = self._type == FileType.DIRECTORY
+                return true
+            }
+            _ = self._frame_paths.pop()
+            _ = self._frame_rels.pop()
+            _ = self._frame_names.pop()
+            _ = self._frame_index.pop()
+        }
+        return false
+    }
+
+    /# Does not walk into the directory just reported (no effect on another entry). #/
+    fn skip() var {
+        self._descend = false
+    }
+
+    /# The entry's path: the root joined with its relative path. @returns The path. #/
+    fn path() -> string {
+        return self._path
+    }
+
+    /# The entry's path relative to the root, `/`-separated. @returns The relative path. #/
+    fn relative() -> string {
+        return self._rel
+    }
+
+    /# The entry's name, its last component. @returns The name. #/
+    fn name() -> string {
+        return self._name
+    }
+
+    /# The entry's type, a link not followed. @returns The `FileType`. #/
+    fn file_type() -> enum FileType {
+        return self._type
+    }
+
+    /# Whether the entry is a regular file. @returns `true` if it is. #/
+    fn is_file() -> bool {
+        return self._type == FileType.FILE
+    }
+
+    /# Whether the entry is a directory (a link to one is not). @returns `true` if it is. #/
+    fn is_dir() -> bool {
+        return self._type == FileType.DIRECTORY
+    }
+
+    /# Whether the entry is a symbolic link. @returns `true` if it is. #/
+    fn is_symlink() -> bool {
+        return self._type == FileType.SYMLINK
+    }
+}
+
+/#
+Walks the tree under `root` (`Walker`).
+@param root  The directory to walk.
+@returns     The walker, before its first entry.
+@throws FsException  If `root` is not a readable directory.
+#/
+export fn walk(root : string) -> Walker {
+    return Walker(root)
+}
+
+/#
+Every entry under `root` that is not a directory -- regular files, links, others --
+as paths relative to `root`, `/`-separated, in code point order. A link is listed,
+not followed.
+@param root  The directory.
+@returns     The relative paths, sorted.
+@throws FsException  If `root` or a directory under it cannot be read.
+#/
+export fn walk_files(root : string) -> array<string> {
+    var out : array<string> = []
+    var w : Walker = Walker(root)
+    while w.next() {
+        if not w.is_dir() {
+            out.append(w.relative())
+        }
+    }
+    return _sorted_names(out)
+}
+
+/#
+Copies the tree under `source` to `dest`, which must not exist: its directories, and
+the content of its files. A symbolic link is followed -- the file or the tree it
+points to is copied, not the link. Like
+`copy`, a file keeps its permissions, not its times.
+@param source  The directory to copy.
+@param dest    The directory to create.
+@throws FsException  If `dest` exists, `source` is not a directory, a link is
+                     broken, or a copy fails.
+#/
+export fn copy_tree(source : string, dest : string) {
+    if exists(dest) or is_symlink(dest) or not is_dir(source) {
+        throw FsException()
+    }
+    mkdir_all(dest)
+    var w : Walker = Walker(source)
+    while w.next() {
+        var target : string = _join(dest, w.relative())
+        if w.is_dir() {
+            mkdir(target)
+        } else if w.is_symlink() and is_dir(w.path()) {
+            copy_tree(w.path(), target)
+        } else if w.is_symlink() and not is_file(w.path()) {
+            throw FsException()
+        } else {
+            copy(w.path(), target)
+        }
+    }
+}

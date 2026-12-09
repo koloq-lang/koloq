@@ -1,0 +1,261 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+`[native]`: the native libraries a package loads through
+`lang.ffi`. koloq declares and checks; it never downloads nor compiles native code.
+A library is present when the VM can load it (`lang.ffi.is_available`, a search of the
+system's libraries by name); its version comes from `pkg-config`
+when it knows the library.
+@since 1.0
+#/
+module kqtc.pkg.native
+
+import root
+import stdext
+import fs
+import os
+import process
+import time
+import semver
+import lang.ffi
+import kqtc.pkg.manifest
+import kqtc.pkg.util
+
+/# A requirement: a library, its range ("" for presence only), who requires it. @since 1.0 #/
+export class NativeRequirement {
+    private var _name : string
+    private var _version : string
+    private var _has_version : bool
+    private var _package : string
+
+    /# A requirement. @param name The library. @param version Its range. @param has_version A range is given. @param package Who requires it. #/
+    fn init(name : string, version : string, has_version : bool, package : string) var {
+        self._name = name
+        self._version = version
+        self._has_version = has_version
+        self._package = package
+    }
+
+    /# The library. @returns Its name. #/
+    fn name() -> string { return self._name }
+    /# Its range. @returns It, "" if none. #/
+    fn version() -> string { return self._version }
+    /# A range is given. @returns The flag. #/
+    fn has_version() -> bool { return self._has_version }
+    /# The package that requires it. @returns Its name, `(workspace)` for a virtual root. #/
+    fn package() -> string { return self._package }
+}
+
+/# A requirement checked. @since 1.0 #/
+export class NativeStatus {
+    private var _requirement : NativeRequirement
+    private var _present : bool
+    private var _path : string
+    private var _found_version : string
+
+    /# A status. @param requirement The requirement. @param present The VM can load it. @param path Where it is (`find_library`), "" if not found. @param found_version Its version, "" if unknown. #/
+    fn init(requirement : NativeRequirement, present : bool, path : string, found_version : string) var {
+        self._requirement = requirement
+        self._present = present
+        self._path = path
+        self._found_version = found_version
+    }
+
+    /# Where the library is, as the search by name found it. @returns It, "" if not found. #/
+    fn path() -> string { return self._path }
+
+    /# The requirement. @returns It. #/
+    fn requirement() -> NativeRequirement { return self._requirement }
+    /# The VM can load it. @returns The flag. #/
+    fn present() -> bool { return self._present }
+    /# Its version (from pkg-config). @returns It, "" if unknown. #/
+    fn found_version() -> string { return self._found_version }
+
+    /# What is wrong. @returns The problem, "" if none. #/
+    fn problem() -> string {
+        var req : NativeRequirement = self._requirement
+        if not self._present {
+            return "native library '{req.name()}' (required by {req.package()}) is not installed or not on the library path"
+        }
+        if req.has_version() and self._found_version.len() > 0 {
+            var found : string = _as_semver(self._found_version)
+            if found.len() > 0 and not semver.parse_range(req.version()).satisfies(semver.parse(found)) {
+                return "native library '{req.name()}' {self._found_version} does not satisfy {req.version()} (required by {req.package()})"
+            }
+        }
+        return ""
+    }
+
+    /# A range was required but the version is unknown (no pkg-config entry). @returns The flag. #/
+    fn unverified() -> bool {
+        return self._requirement.has_version() and self._found_version.len() == 0 and self._present
+    }
+}
+
+/# `3.45.1`, `3.45`, `1.2.3.4`: the first three numbers as a version, "" if none. #/
+fn _as_semver(text : string) -> string {
+    var numbers : array<string> = []
+    var current : string = ""
+    var i : int32 = 0
+    while i <= text.len() {
+        var digit : bool = i < text.len() and cast<uint32>(text[i]) >= 48 and cast<uint32>(text[i]) <= 57
+        if digit {
+            current = current + cast<string>(text[i])
+        } else if current.len() > 0 {
+            if numbers.len() < 3 {
+                numbers.append(current)
+            }
+            current = ""
+        }
+        i = i + 1
+    }
+    if numbers.len() == 0 {
+        return ""
+    }
+    while numbers.len() < 3 {
+        numbers.append("0")
+    }
+    if not semver.is_valid(numbers.join(".")) {
+        return ""
+    }
+    return numbers.join(".")
+}
+
+/#
+Every `[native]` requirement of the manifests, sorted by library then package; a library
+required by several packages is there once per package.
+@param manifests  The project's and its graph's.
+@returns          The requirements.
+#/
+export fn collect(manifests : array<kqtc.pkg.manifest.Manifest>) -> array<NativeRequirement> {
+    var keys : array<string> = []
+    var found : array<NativeRequirement> = []
+    var nul : string = "\0"
+    for var m in manifests {
+        var who : string = m.name()
+        if who.len() == 0 {
+            who = "(workspace)"
+        }
+        for var n in m.natives() {
+            keys.append(n.name() + nul + who + nul + cast<string>(found.len()))
+            found.append(NativeRequirement(n.name(), n.version(), n.has_version(), who))
+        }
+    }
+    var out : array<NativeRequirement> = []
+    for var k in kqtc.pkg.util.sorted_strings(keys) {
+        var parts : array<string> = k.split(nul)
+        out.append(found[parts[2].parse_int32()])
+    }
+    return out
+}
+
+fn _pkg_config_version(name : string) -> string {
+    var pkg_config : string = kqtc.pkg.util.which("pkg-config")
+    if pkg_config.len() == 0 {
+        return ""
+    }
+    for var candidate in [name, "lib" + name] {
+        var out : process.Output = process.Output()
+        var failed : bool = false
+        try {
+            out = process.Command.create(pkg_config).args(["--modversion", candidate]).stdin(process.Stdio.NULL).output_timeout(time.Duration.from_seconds(10))
+        } catch (e : process.ProcessException) {
+            failed = true
+        }
+        if failed {
+            return ""
+        }
+        var text : string = process.stdout_string(out).trim()
+        if out.code == 0 and text.len() > 0 {
+            return text
+        }
+    }
+    return ""
+}
+
+/#
+Checks each requirement (each library looked up once).
+@param requirements  The requirements.
+@returns             Their statuses, in order.
+#/
+export fn check(requirements : array<NativeRequirement>) -> array<NativeStatus> {
+    var names : array<string> = []
+    var present : array<bool> = []
+    var paths : array<string> = []
+    var versions : array<string> = []
+    var out : array<NativeStatus> = []
+    for var req in requirements {
+        var at : int32 = -1
+        var i : int32 = 0
+        while i < names.len() {
+            if names[i] == req.name() {
+                at = i
+            }
+            i = i + 1
+        }
+        if at < 0 {
+            names.append(req.name())
+            present.append(lang.ffi.is_available(req.name()))
+            paths.append(find_library(req.name(), present[present.len() - 1]))
+            versions.append(_pkg_config_version(req.name()))
+            at = names.len() - 1
+        }
+        out.append(NativeStatus(req, present[at], paths[at], versions[at]))
+    }
+    return out
+}
+
+/#
+Where a library is, searched by name -- for `artifacts.toml`.
+On macOS, `lib<name>.dylib`, `<name>.dylib` or `<name>.framework/<name>` in
+`DYLD_LIBRARY_PATH`, then the fallback directories (`DYLD_FALLBACK_LIBRARY_PATH`, by default
+`~/lib`, `/usr/local/lib`, `/lib`, `/usr/lib`); a system library lives in the dyld shared
+cache, not on disk: when the VM can load it, `/usr/lib/lib<name>.dylib`, the path
+`find_library` reports for it. Elsewhere, `lib<name>.so` when the VM can load it (the
+file's name without the version `ldconfig` lists). Windows: `<name>.dll`.
+@param name     The library.
+@param present  The VM can load it (`lang.ffi.is_available`).
+@returns        The path, "" if not found.
+#/
+export fn find_library(name : string, present : bool) -> string {
+    if os.platform() == "windows" {
+        // `<name>.dll`, found by the system's own search.
+        if present {
+            return name + ".dll"
+        }
+        return ""
+    }
+    if os.platform() != "darwin" {
+        if present {
+            return "lib" + name + ".so"
+        }
+        return ""
+    }
+    var files : array<string> = ["lib" + name + ".dylib", name + ".dylib", name + ".framework/" + name]
+    var dirs : array<string> = []
+    for var d in os.get_env_or("DYLD_LIBRARY_PATH", "").split(":") {
+        if d.len() > 0 {
+            dirs.append(d)
+        }
+    }
+    var fallback : string = os.get_env_or("DYLD_FALLBACK_LIBRARY_PATH", "")
+    if fallback.len() == 0 {
+        fallback = kqtc.pkg.util.expanduser("~/lib") + ":/usr/local/lib:/lib:/usr/lib"
+    }
+    for var f in files {
+        for var d in dirs {
+            if fs.is_file(kqtc.pkg.util.join(d, f)) {
+                return kqtc.pkg.util.join(d, f)
+            }
+        }
+        for var d in fallback.split(":") {
+            if d.len() > 0 and fs.is_file(kqtc.pkg.util.join(d, f)) {
+                return kqtc.pkg.util.join(d, f)
+            }
+        }
+    }
+    if present {
+        return "/usr/lib/lib" + name + ".dylib"
+    }
+    return ""
+}

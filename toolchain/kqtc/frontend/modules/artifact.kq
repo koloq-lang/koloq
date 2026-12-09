@@ -1,0 +1,174 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module kqtc.frontend.modules
+
+import fs
+import kqtc.names
+import hash
+import io.file
+import os
+import kqtc.format.artifact
+import kqtc.format.metadata
+import kqtc.frontend.sema
+
+/#
+The import of a compiled artifact's metadata section into an analysis, for the
+tools that show what it declares (`kqdis -m`):
+the libraries it depends on are
+imported first, dependencies first, each once -- found at the path recorded,
+next to the artifact, then in KOLOQ_STD_LIB -- and what the artifact itself adds
+is told apart: the root entries it adds, the extension tables it creates or
+adds to.
+#/
+export class ArtifactImport {
+    /# The root entries the artifact adds, in order. #/
+    var names : array<string>
+    /# The extension tables (by type key) it creates or adds to, in order. #/
+    var extensions : array<string>
+    /# The libraries it depends on, as recorded. #/
+    var nxl_libs : array<string>
+    var nxd_libs : array<string>
+
+    fn init() var {
+        self.names = []
+        self.extensions = []
+        self.nxl_libs = []
+        self.nxd_libs = []
+    }
+
+    /# Import the metadata `md` of the artifact at `path` into `s`, its dependencies first. #/
+    fn run(var s : kqtc.frontend.sema.Sema, md : kqtc.format.metadata.Metadata, path : string) var {
+        var seen : map<string, bool> = {}
+        kqtc.frontend.modules._import_dependencies(s, md, kqtc.frontend.modules.dirname(path), seen)
+        var before : map<string, bool> = {}
+        for var e in s.symbols.entries(s.root_table) {
+            before[s.symbols.e_name[e]] = true
+        }
+        var counts : map<string, int32> = kqtc.frontend.modules._extension_counts(s)
+        var importer : kqtc.frontend.modules.Importer = kqtc.frontend.modules.Importer(md, false)
+        importer.run(s)
+        self.nxl_libs = importer.nxl_libs
+        self.nxd_libs = importer.nxd_libs
+        for var e in s.symbols.entries(s.root_table) {
+            if not before.contains(s.symbols.e_name[e]) {
+                self.names.append(s.symbols.e_name[e])
+            }
+        }
+        for var key in s.symbols.extension_order {
+            var count : int32 = 0
+            if key in counts {
+                count = counts[key]
+            }
+            if count != s.listed_extensions(s.symbols.extensions[key]) {
+                self.extensions.append(key)
+            }
+        }
+    }
+}
+
+/# The metadata sections decoded in this process, by path and content: frozen, shared by every unit. #/
+class _Sections {
+    var by_key : map<string, frozen kqtc.format.metadata.Metadata>
+
+    fn init() {
+        self.by_key = {}
+    }
+}
+
+var _sections : frozen _Sections = freeze _Sections()
+
+/#
+The metadata section `section` of the library at `path`, decoded once per process: the units
+of a build read the same libraries, and an actor reads a frozen value in place. Whoever decodes
+one publishes a new table with it; one another publishes at the same time may be lost, and is
+decoded again.
+#/
+export fn library_section(path : string, section : array<uint8>) -> frozen kqtc.format.metadata.Metadata {
+    var key : string = path + "|" + cast<string>(section.len()) + "|" + cast<string>(hash.crc64(section))
+    var known : frozen _Sections = _sections
+    if known.by_key.contains(key) {
+        return known.by_key[key]
+    }
+    var md : frozen kqtc.format.metadata.Metadata = freeze kqtc.format.metadata.decode_section(section)
+    var next : _Sections = _Sections()
+    for var k in known.by_key.keys() {
+        next.by_key[k] = known.by_key[k]
+    }
+    next.by_key[key] = md
+    _sections = freeze next
+    return md
+}
+
+/# The decoded metadata section of the file at `path`; no block when it has none. #/
+export fn section_of(path : string) -> kqtc.format.metadata.Metadata {
+    var section : array<uint8> = kqtc.format.artifact.metadata_section(io.file.read_bytes(path))
+    if section.len() == 0 {
+        return kqtc.format.metadata.Metadata()
+    }
+    return kqtc.format.metadata.decode_section(section)
+}
+
+/# The directory part of a path (`.` for none). #/
+export fn dirname(path : string) -> string {
+    var i : int32 = path.len() - 1
+    while i >= 0 and path.char_at(i) != '/' {
+        i = i - 1
+    }
+    if i < 0 {
+        return "."
+    }
+    return path.substring(0, i)
+}
+
+/# The file of a dependency recorded as `path`, or empty (`_find_library`). #/
+fn _find_dependency(path : string, artifact_dir : string) -> string {
+    var base : string = kqtc.frontend.modules._basename(path)
+    var candidates : array<string> = [path]
+    if artifact_dir.len() > 0 {
+        candidates.append(artifact_dir + "/" + base)
+    }
+    var std : string = kqtc.names.env("STD_LIB", "")
+    if std.len() > 0 {
+        candidates.append(std + "/" + base)
+    }
+    for var candidate in candidates {
+        if candidate.len() > 0 and fs.is_file(candidate) {
+            return candidate
+        }
+    }
+    return ""
+}
+
+/# Import into `s` every library `md` depends on, dependencies first (`_import_dependencies`). #/
+fn _import_dependencies(var s : kqtc.frontend.sema.Sema, md : kqtc.format.metadata.Metadata, artifact_dir : string, var seen : map<string, bool>) {
+    for var r in md.roots {
+        if md.rec_tags[r] != kqtc.format.metadata.TAG_IMPORT or not md.rec_names[r].ends_with(kqtc.names.library_ext()) {
+            continue
+        }
+        var base : string = kqtc.frontend.modules._basename(md.rec_names[r])
+        if base in seen {
+            continue
+        }
+        seen[base] = true
+        var path : string = kqtc.frontend.modules._find_dependency(md.rec_names[r], artifact_dir)
+        if path.len() == 0 {
+            continue
+        }
+        var dep : kqtc.format.metadata.Metadata = kqtc.frontend.modules.section_of(path)
+        if dep.block_count() == 0 {
+            continue
+        }
+        kqtc.frontend.modules._import_dependencies(s, dep, kqtc.frontend.modules.dirname(path), seen)
+        var importer : kqtc.frontend.modules.Importer = kqtc.frontend.modules.Importer(dep, false)
+        importer.run(s)
+    }
+}
+
+/# The number of extensions of each extension table. #/
+fn _extension_counts(s : kqtc.frontend.sema.Sema) -> map<string, int32> {
+    var counts : map<string, int32> = {}
+    for var key in s.symbols.extension_order {
+        counts[key] = s.listed_extensions(s.symbols.extensions[key])
+    }
+    return counts
+}

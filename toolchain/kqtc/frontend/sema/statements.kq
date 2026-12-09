@@ -1,0 +1,1031 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.frontend.sema: the statements of a body: calls, assignments, conditionals, returns.
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+
+/# Validate the statement, or the first value of the variable, `n` in the table `t`; false to end the function's analysis. #/
+fn _statement(var s : Sema, n : int32, t : int32) -> bool {
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+    if kind == kqtc.frontend.ast.NodeKind.VAR_DECL {
+        return kqtc.frontend.sema._local_value(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.ASSIGN_STMT {
+        return kqtc.frontend.sema._assign(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.IF_STMT or kind == kqtc.frontend.ast.NodeKind.WHILE_STMT {
+        return kqtc.frontend.sema._conditional(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.RETURN_STMT {
+        return kqtc.frontend.sema._return(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.FOR_STMT {
+        return kqtc.frontend.sema.for_statement(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.MATCH_STMT {
+        return kqtc.frontend.sema.match_statement(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.MULTI_ASSIGN_STMT {
+        return kqtc.frontend.sema._multi_assign(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.YIELD_STMT {
+        return kqtc.frontend.sema._yield(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.TRY_STMT {
+        return kqtc.frontend.sema.try_statement(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.THROW_STMT {
+        return kqtc.frontend.sema.throw_statement(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.EMIT_STMT {
+        return kqtc.frontend.sema.emit_statement(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.SUBSCRIBE_STMT or kind == kqtc.frontend.ast.NodeKind.UNSUBSCRIBE_STMT {
+        return kqtc.frontend.sema.subscribe_statement(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.RETHROW_STMT {
+        return kqtc.frontend.sema.rethrow_statement(s, n)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.BREAK_STMT {
+        return kqtc.frontend.sema.loop_exit(s, n, "break")
+    }
+    if kind == kqtc.frontend.ast.NodeKind.CONTINUE_STMT {
+        return kqtc.frontend.sema.loop_exit(s, n, "continue")
+    }
+    if kind == kqtc.frontend.ast.NodeKind.INC_STMT {
+        return kqtc.frontend.sema.step_statement(s, n, t, "increment")
+    }
+    if kind == kqtc.frontend.ast.NodeKind.DEC_STMT {
+        return kqtc.frontend.sema.step_statement(s, n, t, "decrement")
+    }
+    if kind == kqtc.frontend.ast.NodeKind.IDENT {
+        return kqtc.frontend.sema._call_statement(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.EXPR_SAFE {
+        return kqtc.frontend.sema.safe_statement(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.GIVE_STMT {
+        return kqtc.frontend.sema.give_statement(s, n, t)
+    }
+    if kind == kqtc.frontend.ast.NodeKind.DISCARD_STMT {
+        // `_ = <value>`: the value is computed and dropped.
+        var dropped : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+        if dropped < 0 {
+            s.met_pending = true
+            return false
+        }
+        var dropped_parts : array<int32> = s.tree.children(dropped, kqtc.frontend.ast.Role.PARTS)
+        if dropped_parts.len() == 1 and s.tree.kinds[dropped_parts[0]] == kqtc.frontend.ast.NodeKind.ACTOR_SEQ {
+            var seq : int32 = dropped_parts[0]
+            if s.tree.child(seq, kqtc.frontend.ast.Role.TARGET) >= 0 and s.tree.lines[n] == s.tree.lines[seq] and s.tree.columns[n] == s.tree.columns[seq] {
+                // `async a.m(x) replyto self.k` alone, not after `_ =`: the reply call
+                return kqtc.frontend.sema.reply_call(s, dropped, seq, t)
+            }
+            // `await a.m()`: the reply is dropped, and there may be none.
+            var mark : int32 = s.reported
+            kqtc.frontend.sema.resolve_expr(s, dropped, t)
+            if s.failed_since(mark) or s.met_pending {
+                return false
+            }
+            var reply : int32 = kqtc.frontend.sema.sequence_operand(s, dropped_parts[0], false, true)
+            return not s.met_pending and (reply >= 0 or reply == kqtc.frontend.sema.NO_VALUE)
+        }
+        return kqtc.frontend.sema._statement_value(s, dropped, t) >= 0
+    }
+    s.met_pending = true
+    return false
+}
+
+/#
+A call as a statement: the function is called for
+what it does; a value it returns must be used, or discarded with `_ =`.
+#/
+fn _call_statement(var s : Sema, n : int32, t : int32) -> bool {
+    var reported_before : int32 = s.reported
+    if kqtc.frontend.sema.call_part(s, n) < 0 {
+        // A name alone that names nothing (`12abc` is `12` then `abc`): an
+        // error.
+        var names : array<string> = kqtc.frontend.sema.name_parts(s, n)
+        if names.len() > 0 and names[0] != kqtc.frontend.sema.GLOBAL_SCOPE and names[0] != "self" {
+            var path : array<int32> = kqtc.frontend.sema.resolve_name(s, names, n, t, true)
+            if path.len() > 0 and path[0] == kqtc.frontend.sema.NAME_NOT_FOUND and names[0].len() > 0 {
+                s.error(n, kqtc.frontend.sema.NOT_DEFINED, "Identifier '" + names[0] + "' is not defined")
+                return false
+            }
+        }
+        // A value alone: its own error, not an internal one or an identifier named ''.
+        if s.reported == reported_before and not s.met_pending {
+            s.error(n, kqtc.frontend.sema.INVALID_EXPRESSION, "A value alone is no statement: assign it, or discard it with `_ =`")
+            return false
+        }
+        s.met_pending = true
+        return false
+    }
+    var chained : bool = kqtc.frontend.sema.chain_start(s, n) >= 0
+    var mark : int32 = s.reported
+    kqtc.frontend.sema.resolve_call(s, n, t)
+    if s.expr_ref.contains(n) {
+        kqtc.frontend.sema.actor_global(s, n, s.expr_ref[n])
+    }
+    if s.failed_since(mark) or s.met_pending {
+        return false
+    }
+    var result : int32 = -1
+    if s.expr_fnvar.contains(n) {
+        result = kqtc.frontend.sema.value_call_operand(s, n, false, not chained)
+    } else if s.expr_method.contains(n) {
+        result = kqtc.frontend.sema.method_operand(s, n, n, false, not chained)
+    } else if s.expr_call.contains(n) {
+        result = kqtc.frontend.sema.call_operand(s, n, false, not chained)
+    }
+    if chained {
+        // The statement is the last call of the chain.
+        result = kqtc.frontend.sema.chain_value(s, n, result, true)
+    }
+    return result == kqtc.frontend.sema.NO_VALUE
+}
+
+/# The value of the expression `expr` of a statement, resolved in `t` then evaluated; -1 once an error is reported or it is not covered. #/
+export fn _statement_value(var s : Sema, expr : int32, t : int32) -> int32 {
+    var mark : int32 = s.reported
+    kqtc.frontend.sema.resolve_expr(s, expr, t)
+    if s.failed_since(mark) or s.met_pending {
+        return -1
+    }
+    var v : int32 = kqtc.frontend.sema.evaluate(s, expr, false)
+    if v < 0 or s.met_pending {
+        return -1
+    }
+    return v
+}
+
+/#
+The first value of the local variable `n`: an assignment at the place it is
+declared (as an initialisation), which immutability does
+not concern. A variable without a value needs a declared type.
+#/
+fn _local_value(var s : Sema, n : int32, t : int32) -> bool {
+    var value_expr : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    kqtc.frontend.sema.val_needs_value(s, n)
+    if s.skipped_init.contains(n) {
+        return true
+    }
+    if not s.decl_type.contains(n) {
+        if value_expr < 0 and s.tree.child(n, kqtc.frontend.ast.Role.TYPE) >= 0 {
+            // A declared type that did not resolve: reported where it is written, and the analysis ends there.
+            return false
+        }
+        if value_expr < 0 {
+            // No declared type, and no value a type could be inferred from.
+            s.error(n, kqtc.frontend.sema.VAR_TYPE_MISSING, "Variable type is not defined")
+        }
+        // Otherwise its definition reported why the type could not be inferred.
+        return false
+    }
+    if value_expr < 0 {
+        // Left to its zero value: checked when the variable was defined.
+        return true
+    }
+    var v : int32 = kqtc.frontend.sema.evaluate(s, value_expr, false)
+    if v < 0 or s.met_pending {
+        return false
+    }
+    if not kqtc.frontend.sema.not_a_range(s, v, value_expr) {
+        return false
+    }
+    if kqtc.frontend.sema._awaits_plainly(s, n, value_expr) {
+        return true
+    }
+    if not kqtc.frontend.sema._assign_to(s, n, n, v) {
+        return false
+    }
+    // a second name of an object of an exclusive class: a `mov` of either gives both
+    kqtc.frontend.sema.note_exclusive_copy(s, n, n, value_expr)
+    // a second name of what the function may not change: it is not changed through it
+    kqtc.frontend.sema.note_alias(s, n, value_expr)
+    // The first value of a pointer is an address.
+    if kqtc.frontend.sema.true_code(s, s.decl_type[n]) == kqtc.frontend.syntax.SYN_POINTER and not kqtc.frontend.sema.is_address(s, v) {
+        s.error(n, kqtc.frontend.sema.INVALID_ASSIGNMENT, "A pointer is first given an address (`&x`, `@p`, `new ...`) or `nil`")
+        return false
+    }
+    return true
+}
+
+/#
+`=` given the reply of a message, by the statement `at`: a message is waited
+for with `await` or `async`, or sent as a statement. Reported, and the analysis goes
+on with the next statement.
+#/
+fn _awaits_plainly(var s : Sema, at : int32, value_expr : int32) -> bool {
+    if not kqtc.frontend.sema.sends_message(s, value_expr) {
+        return false
+    }
+    s.error(at, kqtc.frontend.sema.ACTOR_CALL, "use `await` / `async` (or a bare call) for actor methods, not `=`")
+    s.reported = s.reported - 1
+    return true
+}
+
+/#
+Assign the operand `v` to the variable `decl`, the statement being `at`
+(checked against the variable's type): "Invalid assignment" when the types
+do not go together.
+#/
+fn _assign_to(var s : Sema, at : int32, decl : int32, v : int32) -> bool {
+    var declared : int32 = s.type_in(s.decl_type, decl)
+    if declared < 0 {
+        s.met_pending = true
+        return false
+    }
+    if s.types.codes[declared] == kqtc.frontend.syntax.SYN_ACTIVE_VARIANT {
+        // A variant already holding a value takes any of its members.
+        declared = s.types.child(declared, 0)
+    }
+    return kqtc.frontend.sema._assign_into(s, at, declared, v)
+}
+
+/#
+`(a, b, _) = <tuple>`: the value is a tuple of as many
+members as there are targets; each target that is not `_` is a variable that
+may be assigned, of a type its member goes into.
+#/
+fn _multi_assign(var s : Sema, n : int32, t : int32) -> bool {
+    var value_expr : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    if value_expr < 0 or not s.tree.has_text_list(n) {
+        s.met_pending = true
+        return false
+    }
+    var targets : array<string> = s.tree.text_list(n)
+    var named : int32 = 0
+    for var target in targets {
+        if target != "_" and target.len() > 0 {
+            named = named + 1
+        }
+    }
+    if named == 0 {
+        s.error(n, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Multi-assignment must have at least one non-discarded target")
+        return false
+    }
+    var v : int32 = kqtc.frontend.sema._statement_value(s, value_expr, t)
+    if v < 0 {
+        return false
+    }
+    var tuple_type : int32 = kqtc.frontend.sema.true_type(s, s.values.types[v])
+    if tuple_type < 0 or s.types.codes[tuple_type] != kqtc.frontend.syntax.SYN_TUPLE {
+        s.error(n, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Multi-assignment source must be a tuple")
+        return false
+    }
+    if targets.len() != s.types.counts[tuple_type] {
+        s.error(n, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Multi-assignment target count ({targets.len()}) does not match tuple size ({s.types.counts[tuple_type]})")
+        return false
+    }
+    var written : array<int32> = []
+    var i : int32 = 0
+    while i < targets.len() {
+        var name : string = targets[i]
+        if name == "_" or name.len() == 0 {
+            written.append(-1)
+            i = i + 1
+            continue
+        }
+        var e : int32 = s.symbols.lookup(t, name, true, true)
+        if e < 0 {
+            s.error(n, kqtc.frontend.sema.NOT_DEFINED, "Undefined variable '" + name + "'")
+            return false
+        }
+        var decl : int32 = s.node_named(t, name, true)
+        if decl < 0 or (s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.VAR_DECL and s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.ARGUMENT) {
+            s.error(n, kqtc.frontend.sema.INVALID_ASSIGNMENT, "'" + name + "' is not a variable")
+            return false
+        }
+        if kqtc.frontend.sema.writes_a_capture(s, n, decl) {
+            return false
+        }
+        if not s.tree.flag(decl, kqtc.frontend.ast.Attr.MUTABLE) {
+            s.error(n, kqtc.frontend.sema.IMMUTABLE, "Cannot reassign immutable variable '" + name + "'")
+            return false
+        }
+        var held : int32 = kqtc.frontend.sema.true_type(s, s.type_in(s.decl_type, decl))
+        var given : int32 = kqtc.frontend.sema.true_type(s, s.types.child(tuple_type, i))
+        if held < 0 or given < 0 or kqtc.frontend.sema.member_of(s, decl) >= 0 {
+            s.met_pending = true
+            return false
+        }
+        // By the rules of an assignment : the narrowing, a float to an integer and a string too long for `string<N>` are refused.
+        var fits : bool = kqtc.frontend.sema.compatible_primitive(s, given, held)
+        var before : int32 = s.reported
+        if fits and kqtc.frontend.sema.is_primitive(s.types.codes[given]) and kqtc.frontend.sema.is_primitive(s.types.codes[held]) {
+            var item : int32 = -1
+            if s.values.codes[v] == kqtc.frontend.syntax.SYN_TUPLE_OPERAND and i < s.values.counts[v] {
+                item = s.values.child(v, i)
+            } else {
+                item = kqtc.frontend.sema.runtime_operand(s, s.types.child(tuple_type, i))
+            }
+            fits = kqtc.frontend.sema.assignable(s, item, s.type_in(s.decl_type, decl))
+            s.assign_override = -1
+        }
+        if not fits {
+            if not s.failed_since(before) {
+                s.error(n, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Type mismatch for target '" + name + "'")
+            }
+            return false
+        }
+        if s.moved.contains(decl) {
+            _ = s.moved.remove(decl)
+        }
+        kqtc.frontend.sema.note_loop_assign(s, decl, n)
+        written.append(decl)
+        i = i + 1
+    }
+    s.multi_targets[n] = written
+    return true
+}
+
+/# Whether the target `target` of an assignment is a static field named through its class (`Class.field`): resolved, in `expr_ref`. #/
+fn _static_target(var s : Sema, target : int32, t : int32) -> bool {
+    var parts : array<int32> = s.tree.children(target, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() < 2 {
+        return false
+    }
+    for var part in parts {
+        if s.tree.kinds[part] != kqtc.frontend.ast.NodeKind.NAME {
+            return false
+        }
+    }
+    var head : int32 = s.node_named(t, s.tree.texts[parts[0]], true)
+    if head < 0 or (s.tree.kinds[head] != kqtc.frontend.ast.NodeKind.CLASS_DECL and s.tree.kinds[head] != kqtc.frontend.ast.NodeKind.MODULE_DECL) {
+        return false
+    }
+    // A field after the attribute (`Box.pt.x = 5`) is no name of the class: a path, resolved as one.
+    var mark : int32 = s.reported
+    var outer : bool = s.met_pending
+    s.muted = s.muted + 1
+    var path : array<int32> = kqtc.frontend.sema.resolve_name(s, kqtc.frontend.sema.name_parts(s, target), target, t, false)
+    s.muted = s.muted - 1
+    var resolved : bool = s.reported == mark and not s.met_pending
+    s.reported = mark
+    s.met_pending = outer
+    if not resolved and parts.len() == 2 {
+        // `Class.attribute = ...` itself: what the name lacks is the error.
+        _ = kqtc.frontend.sema.resolve_name(s, kqtc.frontend.sema.name_parts(s, target), target, t, false)
+        return false
+    }
+    if not resolved or path.len() < 2 or path[path.len() - 1] < 0 or path[path.len() - 2] < 0 {
+        return false
+    }
+    if s.tree.kinds[path[path.len() - 1]] != kqtc.frontend.ast.NodeKind.VAR_DECL or s.tree.kinds[path[path.len() - 2]] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        return false
+    }
+    s.expr_ref[target] = path[path.len() - 1]
+    return true
+}
+
+/#
+What the operand `v` is, for "Invalid assignment: ... does not go in a place of type":
+`nil` by its name, a list literal by the type of its values -- its own
+type has no name, and would read `None` --, any other value by its type.
+#/
+fn _given_text(s : Sema, v : int32) -> string {
+    if s.values.codes[v] == kqtc.frontend.syntax.SYN_NIL {
+        return "nil"
+    }
+    var tt : int32 = kqtc.frontend.sema.true_type(s, s.values.types[v])
+    if tt >= 0 and s.types.codes[tt] == kqtc.frontend.syntax.SYN_LIST {
+        if s.types.counts[tt] == 0 {
+            return "an empty list"
+        }
+        var item : int32 = kqtc.frontend.sema.true_type(s, s.types.child(tt, 0))
+        if item < 0 or s.types.codes[item] == kqtc.frontend.syntax.SYN_VARIANT {
+            return "a list of values of different types"
+        }
+        var code : uint16 = s.types.codes[item]
+        if code == kqtc.frontend.syntax.SYN_LIST {
+            return "a list of lists"
+        }
+        if not s.values.runtime[v] and kqtc.frontend.sema.is_int(code) {
+            // Integers written: their type is the place's, not the smallest that holds them.
+            return "a list of integers"
+        }
+        if not s.values.runtime[v] and kqtc.frontend.sema.is_float(code) {
+            return "a list of floating-point numbers"
+        }
+        return "a list of " + kqtc.frontend.sema._type_label(s, item)
+    }
+    return "a value of type '" + kqtc.frontend.sema.frozen_word(s, s.values.types[v]) + kqtc.frontend.types.type_key(s.types, s.values.types[v], s.tree) + "'"
+}
+
+/# Whether the operand `v` is `nil` given to a place of the type `t` that is an array or a map: neither is ever `nil` (spec 7.2). #/
+export fn nil_for_a_list(s : Sema, v : int32, t : int32) -> bool {
+    if v < 0 or s.values.codes[v] != kqtc.frontend.syntax.SYN_NIL {
+        return false
+    }
+    var held : uint16 = kqtc.frontend.sema.true_code(s, t)
+    return held == kqtc.frontend.syntax.SYN_ARRAY or held == kqtc.frontend.syntax.SYN_MAP
+}
+
+/#
+The node of the value the statement `at` gives: its value (a declaration, an
+assignment, an argument named in a signal) or the right side of `??`; `at` itself
+when it has neither. A value that does not fit is reported there, under the value.
+#/
+fn _value_node(s : Sema, at : int32) -> int32 {
+    var value : int32 = s.tree.child(at, kqtc.frontend.ast.Role.VALUE)
+    if value < 0 {
+        value = s.tree.child(at, kqtc.frontend.ast.Role.RIGHT)
+    }
+    return value >= 0 ? value : at
+}
+
+/# Assign the operand `v` to a place of the type `declared`, the statement being `at`. #/
+fn _assign_into(var s : Sema, at : int32, declared : int32, v : int32) -> bool {
+    var before : int32 = s.reported
+    s.assign_override = -1
+    if not kqtc.frontend.sema.assignable(s, v, declared) {
+        if not s.met_pending and not s.failed_since(before) {
+            var where : int32 = kqtc.frontend.sema._value_node(s, at)
+            // Both types named: an `await` whose reply is not the
+            // variable's type says more than "Invalid assignment".
+            // `nil` by its name: its type has none, and would read `None`.
+            if kqtc.frontend.sema.nil_for_a_list(s, v, declared) {
+                s.error(where, kqtc.frontend.sema.INVALID_ASSIGNMENT, "An array or a map has no `nil` value")
+                return false
+            }
+            var given : string = kqtc.frontend.sema._given_text(s, v)
+            s.error(where, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Invalid assignment: " + given + " does not go in a place of type '" + kqtc.frontend.sema.frozen_word(s, declared) + kqtc.frontend.types.type_key(s.types, declared, s.tree) + "'" + kqtc.frontend.sema.interface_hold_note(s, s.values.types[v], declared))
+        }
+        return false
+    }
+    // The variable keeps its declared type: only a variable of a module takes
+    // the active variant its first value selects.
+    s.assign_override = -1
+    return true
+}
+
+/#
+`<target> = <value>`: the target is a variable, or
+a field or an element of one -- a variable declared `val`, or a constant, is
+not assigned again --, and the value goes into the type of the place written.
+#/
+/# A lambda assigned to a variable it reads itself: it would capture that variable's previous value. #/
+export const SELF_CAPTURE : string = "KQC-E354"
+
+/#
+Whether the value `value_expr` assigned to the variable `decl` is not a lambda that reads `decl`;
+reports it when it is. A lambda captures by value when it is evaluated (spec 7.5 rules 3 and 3 bis), before
+the assignment: in `f = | n : int32 | -> int32 { f(n - 1) }`, the `f` it calls is the variable's
+previous value (`nil`, or another lambda), never this lambda. A function recurses instead.
+#/
+fn _self_capture_refused(var s : Sema, decl : int32, value_expr : int32) -> bool {
+    var lambda : int32 = kqtc.frontend.sema._lambda_written(s, value_expr)
+    if lambda < 0 or not kqtc.frontend.sema.lambda_captures(s, lambda).contains(decl) {
+        return true
+    }
+    var name : string = s.name_of(decl)
+    s.error(value_expr, kqtc.frontend.sema.SELF_CAPTURE, "the lambda reads '" + name + "', the variable it is assigned to: it captures the value '" + name + "' holds before this assignment, not itself; write a function to recurse")
+    return false
+}
+
+fn _assign(var s : Sema, n : int32, t : int32) -> bool {
+    var target : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TARGET)
+    var value_expr : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    if target < 0 or value_expr < 0 {
+        s.met_pending = true
+        return false
+    }
+    if s.tree.kinds[target] == kqtc.frontend.ast.NodeKind.PTR_ADDR or (s.tree.child_count(target) == 1 and s.tree.kinds[s.tree.firsts[target]] == kqtc.frontend.ast.NodeKind.PTR_ADDR) {
+        // `@p = ...`: the address a pointer holds is read, never written; the pointer is given one.
+        s.error(n, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Cannot assign to `@`: give the pointer an address with `p = &x`")
+        return false
+    }
+    var parts : array<int32> = kqtc.frontend.sema.flat_parts(s, target)
+    if parts.len() > 0 and s.tree.kinds[parts[parts.len() - 1]] == kqtc.frontend.ast.NodeKind.CALL {
+        s.error(target, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Invalid assignment: the target is not a variable")
+        return false
+    }
+    for var part in parts {
+        if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.CALL {
+            // `make().field = v`: what a call returns has no place of its own.
+            s.error(target, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Invalid assignment: what a call returns is no place: give it a name first")
+            return false
+        }
+    }
+    var whole : bool = kqtc.frontend.sema.whole_target(s, parts)
+    var decl : int32 = -1
+    if whole {
+        var path : array<int32> = kqtc.frontend.sema.resolve_name(s, kqtc.frontend.sema.name_parts(s, target), target, t, false)
+        if path.len() == 0 {
+            return false
+        }
+        decl = path[0]
+        s.expr_ref[target] = decl
+    } else {
+        if parts.len() > 0 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.GLOBAL {
+            // `global.p.x = v`: a field is written through `global.` whole only.
+            s.error(target, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Invalid assignment: `global.` names a whole variable here; shadow it by another name to reach what it holds")
+            return false
+        }
+        // A field or an element of a variable; a member of a module is not covered yet.
+        var mark : int32 = s.reported
+        if kqtc.frontend.sema._static_target(s, target, t) {
+            // `Class.field = ...`: a static attribute, changed unless it is a `val`.
+            s.frozen_at = -1
+            var place : int32 = kqtc.frontend.sema._data(s, target, false)
+            if place < 0 or s.met_pending {
+                return false
+            }
+            if s.frozen_at >= 0 {
+                s.error(n, kqtc.frontend.sema.IMMUTABLE, "Cannot reassign immutable variable '" + s.name_of(s.frozen_at) + "'")
+                return false
+            }
+            var given : int32 = kqtc.frontend.sema._statement_value(s, value_expr, t)
+            if given < 0 {
+                return false
+            }
+            s.assigning = true
+            var given_into : bool = kqtc.frontend.sema._assign_into(s, n, s.values.types[place], given)
+            s.assigning = false
+            return given_into
+        }
+        if s.failed_since(mark) {
+            return false
+        }
+        if not kqtc.frontend.sema.resolve_path(s, target, t, true) or s.met_pending or not s.expr_ref.contains(target) {
+            if not s.failed_since(mark) {
+                var head : string = kqtc.frontend.sema.unknown_head(s, target, t)
+                if head.len() > 0 and not s.met_pending {
+                    // `nothing.field = v`: the first name is nothing.
+                    s.error_near(target, kqtc.frontend.sema.NOT_DEFINED, "Identifier '" + head + "' is not defined", head, s.symbols.visible_names(t))
+                    return false
+                }
+                s.met_pending = true
+            }
+            return false
+        }
+        decl = s.expr_ref[target]
+        if kqtc.frontend.sema._names_slice(s, parts) {
+            // A slice is a copy: writing to it would change nothing.
+            s.error(n, kqtc.frontend.sema.SLICE_TARGET, "Cannot assign to a slice")
+            return false
+        }
+    }
+    kqtc.frontend.sema.actor_global(s, target, decl)
+    if decl < 0 {
+        s.met_pending = true
+        return false
+    }
+    if s.local_decl.contains(decl) and kqtc.frontend.sema._read_before(s, target, decl) {
+        // A local variable written before its declaration.
+        s.error(target, kqtc.frontend.sema.NOT_DEFINED_YET, "Variable '" + s.name_of(decl) + "' is used before its declaration")
+        return false
+    }
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[decl]
+    if kind == kqtc.frontend.ast.NodeKind.CONST_DECL {
+        s.error(target, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Invalid assignment: the target is not a variable")
+        return false
+    }
+    // `self.field = ...`: the instance of the method; a field named alone is one of `self` too.
+    var through_self : bool = not whole and kind == kqtc.frontend.ast.NodeKind.CLASS_DECL
+    var own_member : bool = kind == kqtc.frontend.ast.NodeKind.VAR_DECL and kqtc.frontend.sema.member_of(s, decl) >= 0
+    if own_member and not whole and s.head_parts.contains(target) and s.tree.flag(kqtc.frontend.sema.member_of(s, decl), kqtc.frontend.ast.Attr.STATIC) {
+        // `Class.attribute[...] = ...`: a static attribute named through its class, written like a variable of a module.
+        own_member = false
+    }
+    if whole and kind == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        // `self = ...`: not covered yet.
+        s.met_pending = true
+        return false
+    }
+    if not through_self and kind != kqtc.frontend.ast.NodeKind.VAR_DECL and kind != kqtc.frontend.ast.NodeKind.ARGUMENT {
+        s.met_pending = true
+        return false
+    }
+    if kind == kqtc.frontend.ast.NodeKind.VAR_DECL and s.decl_scope.contains(decl) and not s.const_state.contains(decl) {
+        // A variable of the unit read before the definition pass reached it.
+        kqtc.frontend.sema.define_var(s, decl)
+    }
+    var into : int32 = -1
+    s.frozen_at = -1
+    if own_member {
+        if not whole {
+            // A field of a field named alone, a static through its class: not covered yet.
+            s.met_pending = true
+            return false
+        }
+        var own : int32 = kqtc.frontend.sema.own_field(s, decl, target)
+        if own < 0 {
+            return false
+        }
+        into = s.values.types[own]
+    } else if not through_self and (s.pending.contains(decl) or not s.decl_type.contains(decl)) {
+        s.met_pending = true
+        return false
+    }
+    if not whole {
+        // The place written, read first: a field or an element stays a use of the variable.
+        s.last_indexed = -1
+        var place : int32 = kqtc.frontend.sema.path_value(s, target, target, false)
+        if place < 0 or s.met_pending {
+            return false
+        }
+        var indexed_slice : int32 = kqtc.frontend.sema.indexer_target(s, parts)
+        if indexed_slice >= 0 {
+            // `obj[i, ...] = v`, `obj[i] += v`: the place an object's indexer reads, written by its `operator []=`
+            return kqtc.frontend.sema.indexer_write(s, n, indexed_slice, value_expr, t)
+        }
+        if s.frozen_value_at >= 0 {
+            s.error(n, kqtc.frontend.sema.FROZEN_WRITE, "A frozen value is read-only: this writes into one, reached through '" + s.name_of(decl) + "' -- write into a `clone` of it")
+            return false
+        }
+        var written : array<int32> = kqtc.frontend.sema.flat_parts(s, target)
+        if written.len() > 0 and s.tree.kinds[written[written.len() - 1]] == kqtc.frontend.ast.NodeKind.ACCESSOR and s.last_indexed >= 0 and kqtc.frontend.sema.true_code(s, s.last_indexed) == kqtc.frontend.syntax.SYN_STRING {
+            // A character of a string is not written (spec 3.2, as in Kotlin, C#
+            // and Go): the write would go into the string itself, seen
+            // through every variable that shares it, and raise OutOfBoundException
+            // on a literal or a wider character.
+            s.error(target, kqtc.frontend.sema.IMMUTABLE, "A string cannot be changed in place: build a new one (`+`, `substring`, a `text.StringBuilder`)")
+            return false
+        }
+        into = s.values.types[place]
+    }
+    if not through_self and kqtc.frontend.sema.writes_a_capture(s, n, decl) {
+        return false
+    }
+    if not through_self and whole and kqtc.frontend.sema.using_name(s, decl) {
+        // what `using` closes is what it was given: the name is not given another value
+        s.error(n, kqtc.frontend.sema.IMMUTABLE, "Cannot reassign '" + s.name_of(decl) + "': `using` closes the value it was given when its block is left")
+        return false
+    }
+    // Immutability, along the whole path: a variable or a parameter not
+    // declared `var`, a `val` attribute outside the constructors, freeze what
+    // is reached through them.
+    var fixed : int32 = -1
+    if not through_self and not s.tree.flag(decl, kqtc.frontend.ast.Attr.MUTABLE) and not (own_member and kqtc.frontend.sema.in_constructor_of(s, decl)) {
+        fixed = decl
+    }
+    // A pointer not declared `var` keeps its address, not the value it points to:
+    // a write through it -- `p = 5`, `p.x = 1` -- changes no variable.
+    var early : int32 = -1
+    var held_pointer : bool = fixed == decl and (kind == kqtc.frontend.ast.NodeKind.VAR_DECL or kind == kqtc.frontend.ast.NodeKind.ARGUMENT) and kqtc.frontend.sema.true_code(s, s.type_in(s.decl_type, decl)) == kqtc.frontend.syntax.SYN_POINTER
+    if held_pointer and not whole {
+        fixed = -1
+    } else if held_pointer {
+        // Reading the value may read the pointer: what it freezes is the place written, kept.
+        var frozen_before : int32 = s.frozen_at
+        early = kqtc.frontend.sema._statement_value(s, value_expr, t)
+        s.frozen_at = frozen_before
+        if early < 0 {
+            return false
+        }
+        // An address is `nil`, `&x`, `@p`, `new ...`, or a pointer named or returned alone; any other value goes into what the pointer points to.
+        var code : uint16 = s.values.codes[early]
+        var parts : array<int32> = s.tree.children(value_expr, kqtc.frontend.ast.Role.PARTS)
+        var alone : bool = parts.len() == 1 and (s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.IDENT or s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.NEW)
+        var address : bool = code == kqtc.frontend.syntax.SYN_NIL or code == kqtc.frontend.syntax.SYN_ADDRESS_OF_OPERAND or code == kqtc.frontend.syntax.SYN_POINTER_ADDRESS_OPERAND or (alone and kqtc.frontend.sema.true_code(s, s.values.types[early]) == kqtc.frontend.syntax.SYN_POINTER)
+        if not address {
+            fixed = -1
+        }
+    }
+    if fixed < 0 {
+        fixed = s.frozen_at
+    }
+    if fixed >= 0 {
+        s.error(n, kqtc.frontend.sema.IMMUTABLE, "Cannot reassign immutable variable '" + s.name_of(fixed) + "'")
+        return false
+    }
+    // An attribute of the instance is changed by a `var` method only.
+    var of_self : bool = through_self or (own_member and not s.tree.flag(kqtc.frontend.sema.member_of(s, decl), kqtc.frontend.ast.Attr.STATIC))
+    if of_self and kqtc.frontend.sema.in_plain_method(s) {
+        s.error(n, kqtc.frontend.sema.IMMUTABLE, "Cannot modify 'self' in non-var method")
+        return false
+    }
+    // A variable that holds what the function may not change does not change it either.
+    if not whole and not kqtc.frontend.sema.alias_assigned(s, decl, target, n) {
+        return false
+    }
+    if s.tree.flag(n, kqtc.frontend.ast.Attr.COMPOUND) and not whole and kqtc.frontend.sema.makes_a_call(s, target) {
+        // `t[f()] *= 2`: the place is read and written, as `+=` reads and writes it
+        s.error(target, kqtc.frontend.sema.INVALID_ASSIGNMENT, "Invalid assignment: the place is read and written, and a call would run twice: give its value a name first")
+        return false
+    }
+    var v : int32 = early
+    if v < 0 {
+        v = kqtc.frontend.sema._statement_value(s, value_expr, t)
+    }
+    if v < 0 {
+        return false
+    }
+    if kqtc.frontend.sema._awaits_plainly(s, n, value_expr) {
+        return true
+    }
+    // An attribute of an instance a variable holds (`h.p = &x`) outlives the function as
+    // well: the instance may be kept elsewhere (spec 3.9 rule 8).
+    var into_instance : bool = not whole and (kind == kqtc.frontend.ast.NodeKind.VAR_DECL or kind == kqtc.frontend.ast.NodeKind.ARGUMENT) and kqtc.frontend.sema.class_of(s, kqtc.frontend.sema.pointee_type(s, s.type_in(s.decl_type, decl))) >= 0
+    if (through_self or own_member or into_instance or (kind == kqtc.frontend.ast.NodeKind.VAR_DECL and not s.local_decl.contains(decl))) and kqtc.frontend.sema._refuses_escape(s, n, v) {
+        return false
+    }
+    if not whole or own_member {
+        s.assigning = true
+        var stored : bool = kqtc.frontend.sema._assign_into(s, n, into, v)
+        s.assigning = false
+        if stored {
+            // a field or an element keeps it
+            kqtc.frontend.sema.note_exclusive_copy(s, n, -1, value_expr)
+        }
+        return stored
+    }
+    if not kqtc.frontend.sema._self_capture_refused(s, decl, value_expr) {
+        return false
+    }
+    s.assigning = true
+    var assigned : bool = kqtc.frontend.sema._assign_to(s, n, decl, v)
+    s.assigning = false
+    if not assigned {
+        return false
+    }
+    // Assigned: the variable holds a fresh value again.
+    if s.moved.contains(decl) {
+        _ = s.moved.remove(decl)
+    }
+    kqtc.frontend.sema.forget_exclusive_copy(s, decl)
+    kqtc.frontend.sema.note_alias(s, decl, value_expr)
+    if s.local_decl.contains(decl) or s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.ARGUMENT {
+        kqtc.frontend.sema.note_exclusive_copy(s, n, decl, value_expr)
+    } else {
+        // a global keeps it
+        kqtc.frontend.sema.note_exclusive_copy(s, n, -1, value_expr)
+    }
+    kqtc.frontend.sema.note_loop_assign(s, decl, n)
+    return true
+}
+
+/#
+`if <condition> { ... } [else ...]` and `while <condition> { ... }`:
+the condition is a boolean, and each block is
+declared and validated in a table of its own.
+#/
+fn _conditional(var s : Sema, n : int32, t : int32) -> bool {
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.WHILE_STMT and not kqtc.frontend.sema.label_unique(s, n) {
+        return false
+    }
+    var condition : int32 = s.tree.child(n, kqtc.frontend.ast.Role.CONDITION)
+    if condition < 0 {
+        s.met_pending = true
+        return false
+    }
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.IF_STMT {
+        // `if x is T`, `if x is T and …`: `x` narrowed to `T` in what follows the test (spec 5.x)
+        var narrowed : int32 = kqtc.frontend.sema._narrowing_if(s, n, condition, t)
+        if narrowed == 0 {
+            return false
+        }
+        if narrowed > 0 {
+            return kqtc.frontend.sema._if_blocks(s, n, t)
+        }
+    }
+    var v : int32 = kqtc.frontend.sema._statement_value(s, condition, t)
+    if v < 0 {
+        return false
+    }
+    if kqtc.frontend.sema.true_code(s, s.values.types[v]) != kqtc.frontend.syntax.SYN_BOOLEAN {
+        s.error(condition, kqtc.frontend.sema.INVALID_EXPRESSION, "Invalid expression")
+        return false
+    }
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.WHILE_STMT {
+        return kqtc.frontend.sema.loop_body(s, s.tree.child(n, kqtc.frontend.ast.Role.BLOCK), s.child_table(t, n))
+    }
+    return kqtc.frontend.sema._if_blocks(s, n, t)
+}
+
+/# The blocks of the `if` `n`: `then`, and `else` when it has one, each in its table. #/
+fn _if_blocks(var s : Sema, n : int32, t : int32) -> bool {
+    var then_block : int32 = s.tree.child(n, kqtc.frontend.ast.Role.THEN)
+    if then_block >= 0 and not kqtc.frontend.sema._block(s, then_block, kqtc.frontend.sema._if_table(s, n, t, "then")) {
+        return false
+    }
+    var else_block : int32 = s.tree.child(n, kqtc.frontend.ast.Role.ELSE)
+    if else_block < 0 {
+        return true
+    }
+    if s.tree.kinds[else_block] != kqtc.frontend.ast.NodeKind.BLOCK {
+        s.met_pending = true
+        return false
+    }
+    return kqtc.frontend.sema._block(s, else_block, kqtc.frontend.sema._if_table(s, n, t, "else"))
+}
+
+/# The table of the block `context` of the `if` `n`: the one a narrowing made for it, or a new one. #/
+fn _if_table(var s : Sema, n : int32, t : int32, context : string) -> int32 {
+    var key : int64 = cast<int64>(n) << 1
+    if context != "then" {
+        key |= 1
+    }
+    if s.if_tables.contains(key) {
+        var made : int32 = s.if_tables[key]
+        _ = s.if_tables.remove(key)
+        return made
+    }
+    return s.block_table(t, n, context)
+}
+
+/#
+The condition `condition` of the `if` `n` when it narrows a name: `x is T` (or `isfrom`)
+alone, or the left of an `and`. The test is analysed in `t`; `x` gets a hidden local of
+type `T` in the `then` table, which the right of the `and` is analysed in too; with a test
+alone on a variant of two members, `x` has the other one in the `else` table. 1 when it
+narrowed (the condition analysed), -1 when it does not narrow (nothing decided), 0 on an
+error.
+#/
+fn _narrowing_if(var s : Sema, n : int32, condition : int32, t : int32) -> int32 {
+    var test : int32 = condition
+    var rest : int32 = -1
+    var parts : array<int32> = s.tree.children(condition, kqtc.frontend.ast.Role.PARTS)
+    if s.tree.kinds[condition] == kqtc.frontend.ast.NodeKind.EXPR and parts.len() == 1 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.EXPR_LOGICAL {
+        var op : int32 = s.tree.child(parts[0], kqtc.frontend.ast.Role.OP)
+        if op < 0 or s.tree.kinds[op] != kqtc.frontend.ast.NodeKind.OP_AND {
+            return -1
+        }
+        test = s.tree.child(parts[0], kqtc.frontend.ast.Role.LEFT)
+        rest = s.tree.child(parts[0], kqtc.frontend.ast.Role.RIGHT)
+    }
+    var mark : int32 = s.reported
+    var found : array<int32> = kqtc.frontend.sema.narrowing_test(s, test, t)
+    if found.len() == 0 {
+        return s.failed_since(mark) ? 0 : -1
+    }
+    var decl : int32 = found[1]
+    var then_block : int32 = s.tree.child(n, kqtc.frontend.ast.Role.THEN)
+    if kqtc.frontend.sema.writes_variable(s, then_block, decl) or (rest >= 0 and kqtc.frontend.sema.writes_variable(s, rest, decl)) {
+        // not narrowed: an error on it in the block says why
+        s.not_narrowed[decl] = then_block
+        return -1
+    }
+    var tt : int32 = s.block_table(t, n, "then")
+    s.if_tables[cast<int64>(n) << 1] = tt
+    kqtc.frontend.sema.narrow_name(s, n, tt, decl, found[2], found[0])
+    if rest >= 0 {
+        s.narrow_rest[n] = [test, rest]
+        var r : int32 = kqtc.frontend.sema._statement_value(s, rest, tt)
+        if r < 0 {
+            return 0
+        }
+        if kqtc.frontend.sema.true_code(s, s.values.types[r]) != kqtc.frontend.syntax.SYN_BOOLEAN {
+            s.error(rest, kqtc.frontend.sema.INVALID_EXPRESSION, "Invalid expression")
+            return 0
+        }
+        return 1
+    }
+    var else_block : int32 = s.tree.child(n, kqtc.frontend.ast.Role.ELSE)
+    var declared : int32 = kqtc.frontend.sema.true_type(s, s.type_in(s.decl_type, decl))
+    if else_block >= 0 and s.tree.kinds[else_block] == kqtc.frontend.ast.NodeKind.BLOCK and s.types.codes[declared] == kqtc.frontend.syntax.SYN_VARIANT and s.types.counts[declared] == 2 and not kqtc.frontend.sema.writes_variable(s, else_block, decl) {
+        // a variant of two members: what the `else` sees is the other one
+        var other : int32 = s.types.child(declared, 0)
+        if kqtc.frontend.sema.same_type(s, other, found[2]) {
+            other = s.types.child(declared, 1)
+        }
+        var et : int32 = s.block_table(t, n, "else")
+        s.if_tables[(cast<int64>(n) << 1) | 1] = et
+        kqtc.frontend.sema.narrow_name(s, else_block, et, decl, other, found[0])
+    }
+    return 1
+}
+
+/# `return [<value>]`: the value goes into the function's return type. #/
+fn _return(var s : Sema, n : int32, t : int32) -> bool {
+    if kqtc.frontend.sema.leaves_finally(s, n, false, "return") {
+        return false
+    }
+    var value_expr : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    if value_expr < 0 or s.tree.children(value_expr, kqtc.frontend.ast.Role.PARTS).len() == 0 {
+        if s.body_returns and (s.body_return < 0 or kqtc.frontend.sema._yielded(s, s.body_return) < 0) and kqtc.frontend.sema.stream_element(s, s.body_return) < 0 {
+            // A generator ends with a `return` that gives nothing.
+            if s.body_return < 0 {
+                s.met_pending = true
+                return false
+            }
+            s.error(n, kqtc.frontend.sema.INVALID_RETURN, "Returned value is missing")
+            return false
+        }
+        return true
+    }
+    if s.body_returns and kqtc.frontend.sema.stream_element(s, s.body_return) >= 0 {
+        s.error(n, kqtc.frontend.sema.INVALID_RETURN, "A stream gives its values with `yield`: its `return` ends it and takes no value")
+        return false
+    }
+    if s.body_returns and s.body_return >= 0 and kqtc.frontend.sema.handler_returns_pointer(s) {
+        // A pointer cannot leave an actor, whatever the value is: refused before
+        // the value is read, `return &self.value` included.
+        return kqtc.frontend.sema.handler_return(s, n, value_expr, s.body_return)
+    }
+    var v : int32 = kqtc.frontend.sema._statement_value(s, value_expr, t)
+    if v < 0 {
+        return false
+    }
+    if kqtc.frontend.sema._refuses_escape(s, n, v) {
+        return false
+    }
+    if not s.body_returns {
+        s.error(n, kqtc.frontend.sema.INVALID_RETURN, "Returned value is not expected")
+        return false
+    }
+    if s.body_return < 0 {
+        s.met_pending = true
+        return false
+    }
+    // A generator's `return <value>` gives a last element; a function that
+    // only returns an iterator is no generator (spec 7.6).
+    var expected : int32 = s.body_return
+    var element : int32 = kqtc.frontend.sema._yielded(s, s.body_return)
+    if element >= 0 and not kqtc.frontend.sema._yields(s, s.tree.child(s.body_fn, kqtc.frontend.ast.Role.BLOCK)) {
+        element = -1
+        s.returned_iterator = true
+    }
+    if element >= 0 {
+        expected = element
+    }
+    var before : int32 = s.reported
+    s.assign_override = -1
+    if not kqtc.frontend.sema.assignable(s, v, expected) {
+        if not s.met_pending and not s.failed_since(before) {
+            s.error(n, kqtc.frontend.sema.INVALID_RETURN, "Returned value type does not match expected return type")
+        }
+        return false
+    }
+    s.assign_override = -1
+    return kqtc.frontend.sema.handler_return(s, n, value_expr, s.body_return)
+}
+
+/# The last slice of the target `parts` when an object's indexer reads it (`chosen_operator`), else -1. #/
+export fn indexer_target(s : Sema, parts : array<int32>) -> int32 {
+    if parts.len() == 0 or s.tree.child(parts[parts.len() - 1], kqtc.frontend.ast.Role.SLICES) < 0 {
+        return -1
+    }
+    var slices : array<int32> = s.tree.children(s.tree.child(parts[parts.len() - 1], kqtc.frontend.ast.Role.SLICES), kqtc.frontend.ast.Role.SLICES)
+    if slices.len() == 0 or not s.chosen_operator.contains(slices[slices.len() - 1]) {
+        return -1
+    }
+    var read : int32 = s.chosen_operator[slices[slices.len() - 1]]
+    if kqtc.frontend.sema.operator_symbol(s, read) != "[]" {
+        return -1
+    }
+    return slices[slices.len() - 1]
+}
+
+/# `obj[i, ...] = v` (spec 8.9 rule 8): the class's `operator []=` takes the indices then the value; a compound
+   assignment reads by `[]` first, the indices evaluated once. The operator is kept for the generator. #/
+export fn indexer_write(var s : Sema, n : int32, slice : int32, value_expr : int32, t : int32) -> bool {
+    var read : int32 = s.chosen_operator[slice]
+    var cls : int32 = kqtc.frontend.sema._class_holding(s, s.tree.parents[read])
+    var candidates : array<int32> = kqtc.frontend.sema.own_operators(s, cls, "[]=")
+    if candidates.len() == 0 {
+        s.error(n, kqtc.frontend.sema.INVALID_ACCESS, "'" + s.name_of(cls) + "' declares no operator `[]=`: an index of an object is written through its class's `operator []= (i : K, v : V) var`")
+        return false
+    }
+    var given : array<int32> = kqtc.frontend.sema.indexer_values(s, slice)
+    if given.len() == 0 {
+        return false
+    }
+    var operand : int32 = s.tree.flag(n, kqtc.frontend.ast.Attr.COMPOUND) ? s.tree.child(n, kqtc.frontend.ast.Role.ARGUMENTS) : -1
+    if operand >= 0 and kqtc.frontend.sema._statement_value(s, operand, t) < 0 {
+        return false
+    }
+    // the value written: what is assigned, or for `op=` and `++` what the read returns, changed
+    var plain : bool = s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.ASSIGN_STMT and not s.tree.flag(n, kqtc.frontend.ast.Attr.COMPOUND)
+    var written : int32 = -1
+    if plain and value_expr >= 0 {
+        written = kqtc.frontend.sema._statement_value(s, value_expr, t)
+        if written < 0 {
+            return false
+        }
+    } else {
+        if value_expr >= 0 and kqtc.frontend.sema._statement_value(s, value_expr, t) < 0 {
+            return false
+        }
+        written = kqtc.frontend.sema.runtime_operand(s, s.fn_return[read])
+    }
+    given.append(written)
+    var decl : int32 = kqtc.frontend.sema.choose_indexer(s, candidates, given)
+    if decl < 0 {
+        s.error(n, kqtc.frontend.sema.INVALID_ACCESS, "no operator `[]=` of '" + s.name_of(cls) + "' takes these indices and this value ({given.len() - 1} indices given)")
+        return false
+    }
+    s.indexer_writes[slice] = decl
+    return true
+}
+
+/#
+Whether the write `n` in the body of a lambda or a local function goes into `decl`, a variable it captured:
+`KQC-E365`, the capture being a copy that the write would change alone.
+#/
+export fn writes_a_capture(var s : Sema, n : int32, decl : int32) -> bool {
+    if s.body_fn < 0 or s.tree.kinds[s.body_fn] != kqtc.frontend.ast.NodeKind.LAMBDA or not kqtc.frontend.sema.captured_by_lambda(s, s.body_fn, decl) {
+        return false
+    }
+    s.error(n, kqtc.frontend.sema.CAPTURE_WRITTEN, "A lambda or a local function assigns a variable it captured: '" + s.name_of(decl) + "' is a copy taken when it was made; return the new value, or keep it in an object")
+    return true
+}
+
+/# A lambda or a local function that assigns a variable it captured (spec 7.5). #/
+export const CAPTURE_WRITTEN : string = "KQC-E365"
+

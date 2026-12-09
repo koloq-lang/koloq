@@ -1,0 +1,1891 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The definition pass, once every symbol of
+the unit is declared -- for now the constants
+(defined, then validated) and the
+assignment of a value to a declared type,
+for primitive types.
+
+A constant is defined when the pass reaches it, or earlier when another
+constant's value names it. One whose definition meets a construct the analysis
+does not cover yet is left `pending`, without an error.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+import kqtc.names
+
+/# The states of the definition of a constant (`Sema.const_state`). #/
+export const DEFINING : int32 = 1
+export const DEFINED : int32 = 2
+/# A local variable whose definition reported an error: its uses report nothing more. #/
+export const FAILED : int32 = 3
+
+/#
+The block whose declarations are the unit's own: the one of its module for a
+module unit (`root.module().block()`, the innermost of `module a.b`), the one
+of the file otherwise. -1 for none.
+#/
+export fn unit_block(s : Sema, root : int32) -> int32 {
+    var block : int32 = s.tree.child(root, kqtc.frontend.ast.Role.BLOCK)
+    var deeper : bool = block >= 0
+    while deeper {
+        deeper = false
+        for var n in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+            if not deeper and s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.MODULE_DECL and s.tree.lines[n] > 0 and s.tree.child(n, kqtc.frontend.ast.Role.BLOCK) >= 0 {
+                block = s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+                deeper = true
+            }
+        }
+    }
+    return block
+}
+
+/# The definition pass of a unit, after its declaration pass. #/
+export fn define_unit(var s : Sema, root : int32) {
+    var block : int32 = s.tree.child(root, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return
+    }
+    for var n in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            s.in_module = true
+        }
+    }
+    // `ma.shout(s)`, `string.hash(s)`: calls on their value, before anything reads them.
+    kqtc.frontend.sema.qualified_calls(s, block)
+    kqtc.frontend.sema._scope_block(s, block, s.root_table)
+    kqtc.frontend.sema._drop_duplicates(s, block)
+    // The instances of a library's generic classes for types of libraries, made while the
+    // imports were read: their members defined first, a variable of the module may call one
+    // (`var added = lib.set.add(3)`); they depend on nothing the unit declares.
+    kqtc.frontend.sema._finish_imported_instances(s)
+    kqtc.frontend.sema._define_block(s, block, s.root_table)
+    for var n in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.MODULE_DECL and s.owned_table.contains(n) and s.tree.child(root, kqtc.frontend.ast.Role.PROGRAM) < 0 and s.symbols.own_entry(s.owned_table[n], s.entry_name) >= 0 {
+            // A module has no `main` (spec 12.1).
+            s.error_at(0, 0, kqtc.frontend.sema.NOT_DEFINED, "A module has no '" + s.entry_name + "' function")
+        }
+    }
+    if s.tree.child(root, kqtc.frontend.ast.Role.PROGRAM) >= 0 and s.symbols.lookup(s.root_table, s.entry_name, false, false) < 0 {
+        // A program starts at its `main`, or at the function `kqc -e` names.
+        s.error_at(0, 0, kqtc.frontend.sema.NOT_DEFINED, "Program must contain a '" + s.entry_name + "' function")
+    }
+    if not s.in_module {
+        // A program starts at a function nothing calls: it is given nothing (spec 12.1).
+        for var n in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+            if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and s.name_of(n) == s.entry_name {
+                var given : array<int32> = s.tree.children(n, kqtc.frontend.ast.Role.ARGUMENTS)
+                if given.len() > 0 {
+                    s.error(given[0], kqtc.frontend.sema.ENTRY_PARAMETERS, "The function '" + s.entry_name + "' a program starts at takes no parameter: the arguments of the program are read with `os.args()`")
+                }
+            }
+        }
+    }
+    // The instances of generic classes the declarations made: defined, then
+    // analysed, once every declaration of the unit is defined.
+    kqtc.frontend.sema.finish_instances(s, false)
+    kqtc.frontend.sema.finish_instances(s, true)
+    kqtc.frontend.sema.mark_interface_holders(s)
+    kqtc.frontend.sema.check_templates(s)
+    kqtc.frontend.sema.check_exclusive_givers(s)
+    kqtc.frontend.sema.check_template_texts(s)
+    kqtc.frontend.sema.define_bodies(s, block, s.root_table)
+    kqtc.frontend.sema.library_bodies(s)
+}
+
+/# Whether the type `t` is one of the libraries: a base type, or one only libraries declare, through its parts. #/
+fn _imported_type(s : Sema, t : int32, depth : int32) -> bool {
+    if t < 0 or depth > 16 {
+        return false
+    }
+    var code : uint16 = s.types.codes[t]
+    if kqtc.frontend.sema.is_primitive(code) {
+        return true
+    }
+    var decl : int32 = s.types.decls[t]
+    if decl >= 0 {
+        var home : int32 = s.instance_of.contains(decl) ? s.instance_of[decl] : decl
+        if not s.external.contains(home) {
+            return false
+        }
+        if s.instance_bound.contains(decl) {
+            for var b in s.instance_bound[decl] {
+                if not kqtc.frontend.sema._imported_type(s, b, depth + 1) {
+                    return false
+                }
+            }
+        }
+    }
+    var k : int32 = 0
+    while k < s.types.counts[t] {
+        var kid : int32 = s.types.child(t, k)
+        if kid >= 0 and not kqtc.frontend.sema._imported_type(s, kid, depth + 1) {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+/# The instances of generic classes of libraries, for types of libraries, made so far and not finished: their members defined (`finish_instance`). #/
+fn _finish_imported_instances(var s : Sema) {
+    var i : int32 = 0
+    while i < s.unfinished_order.len() {
+        var inst : int32 = s.unfinished_order[i]
+        i = i + 1
+        if not s.instance_of.contains(inst) or not s.external.contains(s.instance_of[inst]) or not s.instance_bound.contains(inst) {
+            continue
+        }
+        var imported : bool = true
+        for var b in s.instance_bound[inst] {
+            if not kqtc.frontend.sema._imported_type(s, b, 0) {
+                imported = false
+            }
+        }
+        if imported {
+            kqtc.frontend.sema.finish_instance(s, inst, false)
+        }
+    }
+}
+
+/#
+The functions of the unit written twice:
+one of the name, the parameter types, the default
+values and the return type of a function before it is reported here, ahead of
+the definition pass, which says no more about it and defines it like the
+others. The functions of a module unit are those of its module.
+#/
+fn _drop_duplicates(var s : Sema, block : int32) {
+    var kept : map<string, array<int32>> = {}
+    for var n in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+        if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL and s.in_module {
+            var inner : int32 = s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+            if inner >= 0 {
+                kqtc.frontend.sema._drop_duplicates(s, inner)
+            }
+        }
+        if kind != kqtc.frontend.ast.NodeKind.FUNCTION_DECL or s.tree.lines[n] <= 0 {
+            continue
+        }
+        var name : string = s.name_of(n)
+        if not kept.contains(name) {
+            kept[name] = []
+        }
+        if kqtc.frontend.sema._written_twice(s, kept[name], n) {
+            s.error(n, kqtc.frontend.sema.ALREADY_DEFINED, "Duplicate function declaration for '" + name + "'.")
+            s.written_twice[n] = true
+        } else {
+            kept[name].append(n)
+        }
+    }
+}
+
+/# Whether one of the functions `earlier` is written with the signature of the function `n`. #/
+fn _written_twice(s : Sema, earlier : array<int32>, n : int32) -> bool {
+    var own : array<int32> = s.tree.children(n, kqtc.frontend.ast.Role.ARGUMENTS)
+    for var other in earlier {
+        var theirs : array<int32> = s.tree.children(other, kqtc.frontend.ast.Role.ARGUMENTS)
+        if theirs.len() != own.len() or not s.tree.same_shape(s.tree.child(n, kqtc.frontend.ast.Role.RETURN_TYPE), s.tree.child(other, kqtc.frontend.ast.Role.RETURN_TYPE)) {
+            continue
+        }
+        var same : bool = true
+        var i : int32 = 0
+        while same and i < own.len() {
+            same = s.tree.same_shape(s.tree.child(own[i], kqtc.frontend.ast.Role.TYPE), s.tree.child(theirs[i], kqtc.frontend.ast.Role.TYPE)) and s.tree.same_shape(s.tree.child(own[i], kqtc.frontend.ast.Role.VALUE), s.tree.child(theirs[i], kqtc.frontend.ast.Role.VALUE))
+            i = i + 1
+        }
+        if same {
+            return true
+        }
+    }
+    return false
+}
+
+/# Record the table of each constant of `block`, and of the modules it holds. #/
+fn _scope_block(var s : Sema, block : int32, t : int32) {
+    for var n in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+        if kind == kqtc.frontend.ast.NodeKind.CONST_DECL or kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or kind == kqtc.frontend.ast.NodeKind.VAR_DECL or kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+            s.decl_scope[n] = t
+        } else if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL and s.owned_table.contains(n) {
+            var inner : int32 = s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+            if inner >= 0 {
+                kqtc.frontend.sema._scope_block(s, inner, s.owned_table[n])
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.CLASS_DECL and s.owned_table.contains(n) {
+            // The typedefs and aliases a class declares: a variable of the
+            // module may be of one of them (`var v : Class.Name`).
+            var members : int32 = s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+            if members >= 0 {
+                for var m in s.tree.children(members, kqtc.frontend.ast.Role.MEMBERS) {
+                    var d : int32 = s.tree.child(m, kqtc.frontend.ast.Role.DECLARATIONS)
+                    if d >= 0 and not s.decl_scope.contains(d) and (s.tree.kinds[d] == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or s.tree.kinds[d] == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL) {
+                        s.decl_scope[d] = s.owned_table[n]
+                    }
+                }
+            }
+        }
+    }
+}
+
+/#
+Define the declarations of `block`, declared in `t`, in order (`define_symbols`):
+a constant gets its type and value; a function, the members of a class and the
+functions of an extension join their function tables.
+#/
+fn _define_block(var s : Sema, block : int32, t : int32) {
+    s.defining_block[t] = block
+    for var n in s.tree.children(block, kqtc.frontend.ast.Role.DECLARATIONS) {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+        if kind == kqtc.frontend.ast.NodeKind.CONST_DECL {
+            kqtc.frontend.sema.define_const(s, n)
+        } else if kind == kqtc.frontend.ast.NodeKind.VAR_DECL {
+            kqtc.frontend.sema.define_var(s, n)
+        } else if kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL {
+            kqtc.frontend.sema.define_typedef(s, n)
+        } else if kind == kqtc.frontend.ast.NodeKind.TYPEALIAS_DECL {
+            kqtc.frontend.sema.define_alias(s, n)
+            kqtc.frontend.sema.define_symbol(s, t, n)
+        } else if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            var inner : int32 = s.tree.child(n, kqtc.frontend.ast.Role.BLOCK)
+            if inner >= 0 and s.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT) and s.owned_table.contains(n) {
+                kqtc.frontend.sema._define_block(s, inner, s.owned_table[n])
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.DIRECTIVE_DECL {
+            kqtc.frontend.sema._define_directive(s, n, t)
+        } else if kind == kqtc.frontend.ast.NodeKind.ENUM_DECL {
+            kqtc.frontend.sema.define_enum(s, n, t)
+        } else if kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+            kqtc.frontend.sema.define_struct(s, n)
+        } else if not s.functions_defined_early.contains(n) {
+            kqtc.frontend.sema.define_symbol(s, t, n)
+        }
+    }
+}
+
+/#
+The values of the enum `n` of the table `t`: each is
+the constant integer written for it -- literals, constants, what they combine
+into --, or one more than the value before it, from 0. An integer two values
+share and a value that is no constant integer are errors.
+#/
+export fn define_enum(var s : Sema, n : int32, t : int32) {
+    if s.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT) and not s.in_module {
+        s.error(n, kqtc.frontend.sema.EXPORT_OUTSIDE_MODULE, "An enum cannot be exported outside a module")
+    }
+    var taken : array<int64> = []
+    var following : int64 = 0
+    for var value in s.tree.children(n, kqtc.frontend.ast.Role.VALUES) {
+        var given : int64 = following
+        var expr : int32 = s.tree.child(value, kqtc.frontend.ast.Role.VALUE)
+        if s.tree.has_int(value, kqtc.frontend.ast.Attr.VALUE_INT) {
+            // Defined already: an enum is reached again through its typedef.
+            given = s.tree.int_value(value, kqtc.frontend.ast.Attr.VALUE_INT)
+        } else if expr >= 0 {
+            // A value does not name another value of its enum (guide 16.5: no
+            // two names share a value); this was "Identifier 'BASE' is not
+            // defined", which said nothing of the rule (L10).
+            var named : string = kqtc.frontend.sema._sibling_named(s, n, value, expr)
+            if named.len() > 0 {
+                s.error(value, kqtc.frontend.sema.CONST_TYPE_MISMATCH, "An enum value cannot name another value of its enum: '" + named + "'")
+                return
+            }
+            // A constant integer expression: literals, constants, what they combine into.
+            var mark : int32 = s.reported
+            kqtc.frontend.sema.resolve_expr(s, expr, t)
+            var v : int32 = -1
+            if not s.failed_since(mark) {
+                v = kqtc.frontend.sema.evaluate(s, expr, true)
+            }
+            if v >= 0 and s.values.raws[v] == kqtc.frontend.types.RAW_INT and kqtc.frontend.sema.is_int(kqtc.frontend.sema.true_code(s, s.values.types[v])) {
+                given = s.values.ints[v]
+            } else {
+                if not s.failed_since(mark) {
+                    s.error(value, kqtc.frontend.sema.CONST_TYPE_MISMATCH, "Invalid enum value: an integer is expected")
+                }
+                // The first value refused ends the enum: the ones after it get no value.
+                return
+            }
+            if taken.contains(given) {
+                s.error(value, kqtc.frontend.sema.ALREADY_DEFINED, "Enum value {given} already defined")
+                return
+            }
+        }
+        if given < -2_147_483_648 or given > 2_147_483_647 {
+            // An enum is stored on 32 bits.
+            s.error(value, kqtc.frontend.sema.CONST_DOES_NOT_FIT, "Enum value {given} does not fit an int32: an enum is stored on 32 bits")
+            return
+        }
+        s.tree.set_int(value, kqtc.frontend.ast.Attr.VALUE_INT, given)
+        taken.append(given)
+        following = given + 1
+    }
+}
+
+/# The name of another value of the enum `n` than `value` that an identifier in `node` (an expression, at any depth) names; empty for none. #/
+fn _sibling_named(s : Sema, n : int32, value : int32, node : int32) -> string {
+    if node < 0 {
+        return ""
+    }
+    if s.tree.kinds[node] == kqtc.frontend.ast.NodeKind.IDENT {
+        // An identifier of an expression: its parts are its children (no `NAME`).
+        var named : string = s.tree.name_of(node)
+        if named.len() == 0 {
+            var part : int32 = s.tree.firsts[node]
+            while part >= 0 {
+                if s.tree.texts[part].len() > 0 {
+                    if named.len() > 0 {
+                        named = named + "."
+                    }
+                    named = named + s.tree.texts[part]
+                }
+                part = s.tree.nexts[part]
+            }
+        }
+        for var other in s.tree.children(n, kqtc.frontend.ast.Role.VALUES) {
+            if other != value and s.tree.name_of(other) == named {
+                return named
+            }
+        }
+    }
+    var c : int32 = s.tree.firsts[node]
+    while c >= 0 {
+        var found : string = kqtc.frontend.sema._sibling_named(s, n, value, c)
+        if found.len() > 0 {
+            return found
+        }
+        c = s.tree.nexts[c]
+    }
+    return ""
+}
+
+/# The fields of the struct `n` get their types; those of a generic struct with its instances. #/
+/#
+Whether the struct `n` is declared in a generic class that is not one of its
+instances: it is generic through its class, defined in each
+instance, where the class's parameters are bound.
+#/
+fn _in_generic_template(s : Sema, n : int32) -> bool {
+    var up : int32 = s.tree.parents[n]
+    while up >= 0 {
+        if s.tree.kinds[up] == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            return s.tree.child(up, kqtc.frontend.ast.Role.TYPE_PARAMS) >= 0 and not s.instance_of.contains(up)
+        }
+        up = s.tree.parents[up]
+    }
+    return false
+}
+
+export fn define_struct(var s : Sema, n : int32) {
+    if s.tree.child(n, kqtc.frontend.ast.Role.TYPE_PARAMS) >= 0 or kqtc.frontend.sema._in_generic_template(s, n) {
+        // A generic struct is defined through its instances; the types of
+        // its fields are kept as they are written, for the symbol table.
+        if s.owned_table.contains(n) {
+            var kept_pending : bool = s.met_pending
+            var kept_reported : int32 = s.reported
+            s.muted = s.muted + 1
+            for var field in s.tree.children(n, kqtc.frontend.ast.Role.FIELDS) {
+                var written : int32 = kqtc.frontend.sema.resolve_type(s, s.tree.child(field, kqtc.frontend.ast.Role.TYPE), s.owned_table[n], true, true)
+                if written >= 0 {
+                    s.open_field_type[field] = written
+                }
+            }
+            // So is what each type parameter is asked to be (`T is float`).
+            for var param in s.tree.children(n, kqtc.frontend.ast.Role.TYPE_PARAMS) {
+                // Its first `is` constraint: an `isfrom` one names no family.
+                var asked : int32 = -1
+                for var c in s.tree.children(param, kqtc.frontend.ast.Role.CONSTRAINT) {
+                    if asked < 0 and not s.tree.flag(c, kqtc.frontend.ast.Attr.ISFROM) and not kqtc.frontend.sema.actor_interface_family(s, c) and not kqtc.frontend.sema.not_exclusive_family(s, c) {
+                        asked = c
+                    }
+                }
+                if asked >= 0 {
+                    var constraint : int32 = kqtc.frontend.sema.resolve_type(s, asked, s.owned_table[n], true, true)
+                    if constraint >= 0 {
+                        s.open_field_type[param] = constraint
+                    }
+                }
+            }
+            s.muted = s.muted - 1
+            s.reported = kept_reported
+            s.met_pending = kept_pending
+        }
+        return
+    }
+    var outer_pending : bool = s.met_pending
+    for var field in s.tree.children(n, kqtc.frontend.ast.Role.FIELDS) {
+        var t : int32 = kqtc.frontend.sema.field_type(s, field)
+        var seen : array<int32> = []
+        if kqtc.frontend.sema._names_struct(s, t, n, seen) {
+            var at : int32 = s.tree.child(field, kqtc.frontend.ast.Role.TYPE)
+            if at < 0 {
+                at = field
+            }
+            s.error(at, kqtc.frontend.sema.STRUCT_NAMES_ITSELF, "A struct cannot name itself in its fields: name it through a typedef")
+        }
+    }
+    s.met_pending = outer_pending
+}
+
+/# Diagnostic code of a struct one of its own fields names. #/
+export const STRUCT_NAMES_ITSELF : string = "KQC-E305"
+
+/#
+Whether the type `t` names the struct `target` as it is written -- a pointer to
+it, an array, a map or a tuple of it, or another struct whose fields do --, and
+not through a typedef, which is a name of its own. `seen` holds the structs
+already gone through.
+#/
+fn _names_struct(var s : Sema, t : int32, target : int32, var seen : array<int32>) -> bool {
+    if t < 0 {
+        return false
+    }
+    var code : uint16 = s.types.codes[t]
+    if code == kqtc.frontend.syntax.SYN_STRUCT {
+        var decl : int32 = s.types.decls[t]
+        if decl == target {
+            return true
+        }
+        if decl < 0 or decl in seen or s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+            return false
+        }
+        seen.append(decl)
+        for var field in s.tree.children(decl, kqtc.frontend.ast.Role.FIELDS) {
+            if kqtc.frontend.sema._names_struct(s, kqtc.frontend.sema.field_type(s, field), target, seen) {
+                return true
+            }
+        }
+        return false
+    }
+    if code != kqtc.frontend.syntax.SYN_POINTER and code != kqtc.frontend.syntax.SYN_ARRAY and code != kqtc.frontend.syntax.SYN_MAP and code != kqtc.frontend.syntax.SYN_TUPLE {
+        return false
+    }
+    var i : int32 = 0
+    while i < s.types.counts[t] {
+        if kqtc.frontend.sema._names_struct(s, s.types.child(t, i), target, seen) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/# The text of the argument `name` of the directive `d`, "" without one. #/
+export fn directive_text(s : Sema, d : int32, name : string) -> string {
+    for var a in s.tree.children(d, kqtc.frontend.ast.Role.VALUES) {
+        var value : int32 = s.tree.child(a, kqtc.frontend.ast.Role.VALUE)
+        if s.tree.texts[a] == name and value >= 0 {
+            return s.tree.texts[value]
+        }
+    }
+    return ""
+}
+
+/# Whether the directive `d` names an annotation of the language, with its keys and no other (spec 12.4). #/
+fn _directive_written_well(var s : Sema, d : int32) -> bool {
+    var key : string = s.tree.extra_text(d, kqtc.frontend.ast.Attr.KEY)
+    if key.starts_with("koloq_") {
+        // Written by the driver: where the files of a unit begin and end.
+        return true
+    }
+    var keys : array<string> = []
+    if key == "native" {
+        keys = ["function", "id"]
+    } else if key == "extern" {
+        keys = ["function", "type", "key"]
+    } else if key == "kqc_def" {
+        keys = ["type", "key"]
+    } else if key == "require" {
+        keys = ["library"]
+    } else {
+        // The parser has reported it (spec 12.4).
+        return false
+    }
+    for var a in s.tree.children(d, kqtc.frontend.ast.Role.VALUES) {
+        if not keys.contains(s.tree.texts[a]) {
+            s.error(d, kqtc.frontend.sema.NOT_DEFINED, "The annotation '#" + key + "' has no key '" + s.tree.texts[a] + "'")
+            return false
+        }
+    }
+    var needed : array<string> = keys
+    if key == "extern" {
+        needed = ["key"]
+    }
+    for var k in needed {
+        if kqtc.frontend.sema.directive_text(s, d, k).len() == 0 {
+            s.error(d, kqtc.frontend.sema.NOT_DEFINED, "The annotation '#" + key + "' needs the key '" + k + "'")
+            return false
+        }
+    }
+    return true
+}
+
+/#
+The directive `d` of the table `t`: `kqc_def`
+names the class the exceptions, or the actors, of the unit derive from -- as
+the libraries do for the units that import them.
+#/
+fn _define_directive(var s : Sema, d : int32, t : int32) {
+    if not kqtc.frontend.sema._directive_written_well(s, d) {
+        return
+    }
+    var key : string = s.tree.extra_text(d, kqtc.frontend.ast.Attr.KEY)
+    if key != "kqc_def" {
+        return
+    }
+    var role : string = kqtc.frontend.sema.directive_text(s, d, "type")
+    if role != "exception_root" and role != "actor_root" {
+        s.error(d, kqtc.frontend.sema.NOT_DEFINED, "Unknown kqc_def type '" + role + "': exception_root or actor_root")
+        return
+    }
+    var name : string = kqtc.frontend.sema.directive_text(s, d, "key")
+    var c : int32 = s.node_named(t, name, false)
+    if c < 0 or s.tree.kinds[c] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        s.error(d, kqtc.frontend.sema.NOT_DEFINED, "The class '" + name + "' this directive names is not defined")
+        return
+    }
+    s.kqc_defs[role] = c
+}
+
+/#
+The declared type of the variable `n` whose value did not resolve: the type was
+never resolved (the analysis stops before), and what is left to show is its
+shape -- the names it is made of unresolved. Kept apart in `shape_type`.
+#/
+export fn keep_shape(var s : Sema, n : int32, type_node : int32, t : int32) {
+    if type_node < 0 {
+        return
+    }
+    var reported : int32 = s.reported
+    var outer : bool = s.met_pending
+    s.muted = s.muted + 1
+    s.shape_only = true
+    var shape : int32 = kqtc.frontend.sema.resolve_type(s, type_node, t, false, false)
+    s.shape_only = false
+    s.muted = s.muted - 1
+    if s.reported == reported and shape >= 0 {
+        s.shape_type[n] = shape
+    }
+    s.reported = reported
+    s.met_pending = outer
+}
+
+/#
+Define the typedef `n`, then validate it: the type it
+names, in `decl_type`. It is defined when the pass reaches it, or earlier when a
+type names it. The struct or the enum a typedef declares in place takes a name
+of its own (`struct#<typedef>`) in the table of the typedef.
+#/
+export fn define_typedef(var s : Sema, n : int32) {
+    if s.const_state.contains(n) or not s.decl_scope.contains(n) {
+        return
+    }
+    if kqtc.frontend.sema.generic_typedef(s, n) {
+        // A template: each instance is defined (`typedef_instance`), not it.
+        s.const_state[n] = kqtc.frontend.sema.DEFINED
+        return
+    }
+    s.const_state[n] = kqtc.frontend.sema.DEFINING
+    var type_node : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TYPE)
+    var mark : int32 = s.reported
+    var resolved : int32 = kqtc.frontend.sema.resolve_type(s, type_node, s.decl_scope[n], false, false)
+    if not s.failed_since(mark) {
+        if resolved >= 0 {
+            s.decl_type[n] = resolved
+            if not kqtc.frontend.sema._valid_variant(s, type_node, resolved) or not kqtc.frontend.sema.no_written_family(s, type_node, resolved) {
+                // A variant with a type twice, a variant in a variant ; a family of numbers (spec 3.4).
+                return
+            }
+        }
+        var inline : int32 = s.tree.child(type_node, kqtc.frontend.ast.Role.DECL)
+        if inline >= 0 and s.name_of(inline).len() > 0 {
+            _ = s.declare(s.decl_scope[n], s.name_of(inline), inline, false)
+        }
+        if inline >= 0 and s.tree.kinds[inline] == kqtc.frontend.ast.NodeKind.ENUM_DECL {
+            // An enum written in the typedef: its values are defined with it.
+            kqtc.frontend.sema.define_enum(s, inline, s.decl_scope[n])
+        }
+        if inline >= 0 and s.tree.kinds[inline] == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+            // So are the fields of a struct written in it, named or not by a
+            // declaration: an unused one stopped the generator.
+            kqtc.frontend.sema.define_struct(s, inline)
+        }
+        for var item in s.tree.children(type_node, kqtc.frontend.ast.Role.ITEMS) {
+            // So are the cases a variant writes in line; one holding the typedef itself
+            // (not through an array or a map) would hold a value without end.
+            var case : int32 = kqtc.frontend.sema.inline_case(s, item)
+            if case >= 0 {
+                kqtc.frontend.sema.define_struct(s, case)
+                for var field in s.tree.children(case, kqtc.frontend.ast.Role.FIELDS) {
+                    if kqtc.frontend.sema._holds_by_value(s, kqtc.frontend.sema.field_type(s, field), n, 0) {
+                        s.error(field, kqtc.frontend.sema.CYCLE, "The case '" + s.name_of(case) + "' holds the typedef '" + s.name_of(n) + "' itself, a value without end: hold it through an array, `array<" + s.name_of(n) + ">`")
+                    }
+                }
+            }
+        }
+        if not s.failed_since(mark) and s.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT) and not s.in_module {
+            s.error(n, kqtc.frontend.sema.EXPORT_OUTSIDE_MODULE, "A typedef cannot be exported outside a module")
+        }
+    }
+    s.const_state[n] = kqtc.frontend.sema.DEFINED
+}
+
+/# Whether a value of the type `t` holds one of the typedef `n` in place: through struct fields, tuples and
+   variants, not through what holds its values apart (an array, a map, a pointer, an object). #/
+fn _holds_by_value(var s : Sema, t : int32, n : int32, depth : int32) -> bool {
+    if t < 0 or depth > 32 {
+        return false
+    }
+    var code : uint16 = s.types.codes[t]
+    if code == kqtc.frontend.syntax.SYN_TYPEDEF and s.types.decls[t] == n {
+        return true
+    }
+    if code == kqtc.frontend.syntax.SYN_STRUCT {
+        var decl : int32 = s.types.decls[t]
+        if decl < 0 {
+            return false
+        }
+        for var field in s.tree.children(decl, kqtc.frontend.ast.Role.FIELDS) {
+            if s.decl_type.contains(field) and kqtc.frontend.sema._holds_by_value(s, s.decl_type[field], n, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if code == kqtc.frontend.syntax.SYN_TYPEDEF_OPERAND or code == kqtc.frontend.syntax.SYN_TYPEDEF or code == kqtc.frontend.syntax.SYN_TUPLE or code == kqtc.frontend.syntax.SYN_VARIANT {
+        var i : int32 = 0
+        while i < s.types.counts[t] {
+            if kqtc.frontend.sema._holds_by_value(s, s.types.child(t, i), n, depth + 1) {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+/#
+Define the type alias `n` of the unit: the type it stands for, in `decl_type`.
+An alias is that type itself, not a type of its own as a typedef is.
+#/
+export fn define_alias(var s : Sema, n : int32) {
+    if s.const_state.contains(n) or not s.decl_scope.contains(n) or s.decl_type.contains(n) {
+        return
+    }
+    if kqtc.frontend.sema.generic_typedef(s, n) {
+        s.const_state[n] = kqtc.frontend.sema.DEFINED
+        return
+    }
+    s.const_state[n] = kqtc.frontend.sema.DEFINING
+    var type_node : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TYPE)
+    if type_node >= 0 {
+        var mark : int32 = s.reported
+        var outer_pending : bool = s.met_pending
+        s.met_pending = false
+        var resolved : int32 = kqtc.frontend.sema.resolve_type(s, type_node, s.decl_scope[n], false, false)
+        if not s.failed_since(mark) and not s.met_pending and resolved >= 0 {
+            s.decl_type[n] = resolved
+        }
+        s.met_pending = outer_pending
+    }
+    s.const_state[n] = kqtc.frontend.sema.DEFINED
+}
+
+/#
+Whether the definition of the constant or variable `n` starts now, marked as
+under way. Not when it is done, or under way -- it then depends on itself, an
+error -- or when its declaration has not been met yet: it stays pending.
+#/
+fn _opens_definition(var s : Sema, n : int32) -> bool {
+    if s.const_state.contains(n) {
+        if s.const_state[n] == kqtc.frontend.sema.DEFINING {
+            kqtc.frontend.sema._cycle(s, n)
+        }
+        return false
+    }
+    if not s.decl_scope.contains(n) {
+        s.pending[n] = true
+        return false
+    }
+    s.const_state[n] = kqtc.frontend.sema.DEFINING
+    return true
+}
+
+/#
+Define the constant `n`, then validate it: its type --
+declared, or inferred from its value -- and its value, in `decl_type` and
+`decl_value`. An error ends the definition; the type declared stays.
+#/
+export fn define_const(var s : Sema, n : int32) {
+    if not kqtc.frontend.sema._opens_definition(s, n) {
+        return
+    }
+    var outer_pending : bool = s.met_pending
+    s.met_pending = false
+    s.defining.append(n)
+    kqtc.frontend.sema._define_const(s, n, s.decl_scope[n])
+    _ = s.defining.pop()
+    if s.met_pending {
+        s.pending[n] = true
+    }
+    s.met_pending = outer_pending
+    s.const_state[n] = kqtc.frontend.sema.DEFINED
+}
+
+fn _define_const(var s : Sema, n : int32, t : int32) {
+    var mark : int32 = s.reported
+    var value_expr : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    var type_node : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TYPE)
+    // define: the identifiers of the value, then the declared type.
+    if value_expr >= 0 {
+        kqtc.frontend.sema.resolve_expr(s, value_expr, t)
+        if s.failed_since(mark) {
+            return
+        }
+    }
+    var declared : int32 = -1
+    if type_node >= 0 {
+        declared = kqtc.frontend.sema.resolve_type(s, type_node, t, false, false)
+        if s.failed_since(mark) {
+            return
+        }
+        s.decl_type[n] = declared
+    }
+    if s.met_pending {
+        return
+    }
+    // validate
+    if s.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT) and not s.in_module {
+        s.error(n, kqtc.frontend.sema.EXPORT_OUTSIDE_MODULE, "A const cannot be exported outside a module")
+        return
+    }
+    if value_expr < 0 {
+        s.error(n, kqtc.frontend.sema.CONST_VALUE_MISSING, "Constant value is missing")
+        return
+    }
+    var v : int32 = kqtc.frontend.sema.evaluate(s, value_expr, true)
+    if v < 0 {
+        return
+    }
+    if not kqtc.frontend.sema.has_value(s, v) {
+        s.error(n, kqtc.frontend.sema.NOT_CONSTANT, "Expression is not a constant")
+        return
+    }
+    if declared < 0 {
+        // The type is the value's: at least an int32 for an integer.
+        declared = s.values.types[v]
+        var inferred : uint16 = s.types.codes[declared]
+        if inferred == kqtc.frontend.syntax.SYN_INT8 or inferred == kqtc.frontend.syntax.SYN_INT16 {
+            declared = kqtc.frontend.sema.primitive(s, kqtc.frontend.syntax.SYN_INT32)
+        }
+        if s.values.codes[v] == kqtc.frontend.syntax.SYN_TUPLE_OPERAND or s.values.codes[v] == kqtc.frontend.syntax.SYN_LIST {
+            // A tuple a typedef names keeps the typedef; a literal's type is derived.
+            if kqtc.frontend.sema._untyped_list(s, s.values.types[v]) {
+                // An empty list: no item type to infer from.
+                s.error(n, kqtc.frontend.sema.INVALID_CONST_TYPE, "Invalid const type")
+                return
+            }
+            declared = kqtc.frontend.sema._from_pseudo(s, kqtc.frontend.sema.operand_type(s, v))
+        } else if not kqtc.frontend.sema.is_primitive(kqtc.frontend.sema.true_code(s, declared)) {
+            s.met_pending = true
+            return
+        }
+        s.decl_type[n] = declared
+    }
+    var code : uint16 = kqtc.frontend.sema.true_code(s, declared)
+    if code == kqtc.frontend.sema.NO_TYPE {
+        s.met_pending = true
+        return
+    }
+    if not kqtc.frontend.sema.is_primitive(code) and code != kqtc.frontend.syntax.SYN_TUPLE {
+        s.error(n, kqtc.frontend.sema.INVALID_CONST_TYPE, "Invalid const type")
+        return
+    }
+    var before : int32 = s.reported
+    if not kqtc.frontend.sema.assignable(s, v, declared) {
+        if not s.met_pending and not s.failed_since(before) {
+            s.error(n, kqtc.frontend.sema.CONST_TYPE_MISMATCH, "Expression type does not match declared const type")
+        }
+        return
+    }
+    if kqtc.frontend.sema.is_float(code) and s.values.raws[v] == kqtc.frontend.types.RAW_INT {
+        // The literals take the declared float type (`const t : float32 = 10 / 4 + 3` is 5.5),
+        // as they do where the generator compiles the expression: folded again so.
+        s.float_literals = declared
+        var again : int32 = kqtc.frontend.sema.evaluate(s, value_expr, true)
+        s.float_literals = -1
+        if again >= 0 and kqtc.frontend.sema.has_value(s, again) {
+            v = again
+        }
+    }
+    // A float constant given an integer operand holds the float.
+    if kqtc.frontend.sema.is_float(code) and s.values.codes[v] == kqtc.frontend.syntax.SYN_INT_OPERAND {
+        v = kqtc.frontend.sema.float_operand(s, kqtc.frontend.syntax.SYN_FLOAT_OPERAND, declared, kqtc.frontend.sema._as_float(s, v))
+    } else if code == kqtc.frontend.syntax.SYN_FLOAT32 and s.values.raws[v] == kqtc.frontend.types.RAW_FLOAT {
+        v = kqtc.frontend.sema.float_operand(s, kqtc.frontend.syntax.SYN_FLOAT_OPERAND, declared, s.values.floats[v])
+    }
+    s.decl_value[n] = v
+}
+
+/#
+The declaration `n` is asked for while it is being defined: its value names it,
+directly or through others. One error, where sorting would report the
+cycle (the declaration the cycle is entered by), and every declaration of the
+cycle is marked: none has a value or a type to give.
+#/
+fn _cycle(var s : Sema, n : int32) {
+    if s.cyclic.contains(n) {
+        // Reported already, when the declarations of the unit were ordered.
+        return
+    }
+    var names : string = ""
+    var inside : bool = false
+    for var d in s.defining {
+        if d == n {
+            inside = true
+        }
+        if inside {
+            s.cyclic[d] = true
+            names = names + s.name_of(d) + ", "
+        }
+    }
+    s.error(n, kqtc.frontend.sema.CYCLE, "Cycle between symbols: " + names + s.name_of(n))
+}
+
+/#
+Whether the variant type written by `type_node` is one (`resolve_type`, the
+variant case): no member is itself a variant, and no type appears twice -- two
+arrays count as the same when their elements are. An error otherwise.
+#/
+/#
+Whether the type `declared` written `type_node` for a variable, a parameter or a
+result holds no family of numbers (`int`, `float`, `signed`, `unsigned`, `numeric`),
+which only a test, a constraint or an extension may name (spec 3.4): an error at
+the type otherwise.
+#/
+export fn no_family(var s : Sema, type_node : int32, declared : int32) -> bool {
+    var family : string = kqtc.frontend.sema._family_in(s, declared, 0)
+    if family.len() == 0 {
+        return true
+    }
+    s.error(type_node, kqtc.frontend.sema.FAMILY_NOT_A_TYPE, "'" + family + "' is a family of types, not a type: write one of its types (" + kqtc.frontend.sema._family_members(family) + ")")
+    return false
+}
+
+/# `no_family` for a type that may be a type parameter, bound to a family by its constraint (`a : T`, `T is numeric`): only a family written counts. #/
+export fn no_written_family(var s : Sema, type_node : int32, declared : int32) -> bool {
+    if not kqtc.frontend.sema._writes_family(s, type_node) {
+        return true
+    }
+    return kqtc.frontend.sema.no_family(s, type_node, declared)
+}
+
+/# Whether the type written `n` names a family, at any depth. #/
+fn _writes_family(s : Sema, n : int32) -> bool {
+    if n < 0 {
+        return false
+    }
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.TYPE_FAMILY {
+        return true
+    }
+    var c : int32 = s.tree.firsts[n]
+    while c >= 0 {
+        if kqtc.frontend.sema._writes_family(s, c) {
+            return true
+        }
+        c = s.tree.nexts[c]
+    }
+    return false
+}
+
+/#
+Whether the list literal `v` a variable is inferred from has items of no common
+type (`[1, "a"]`): an error at `at` that names two of them.
+#/
+export fn mixed_list(var s : Sema, at : int32, v : int32) -> bool {
+    if v < 0 {
+        return false
+    }
+    var t : int32 = s.values.types[v]
+    if t < 0 or s.types.codes[t] != kqtc.frontend.syntax.SYN_LIST or s.types.counts[t] == 0 {
+        return false
+    }
+    var item : int32 = s.types.child(t, 0)
+    if s.types.codes[item] != kqtc.frontend.syntax.SYN_VARIANT or s.types.counts[item] > 0 or s.values.counts[v] < 2 {
+        return false
+    }
+    var first : int32 = s.values.types[s.values.child(v, 0)]
+    var i : int32 = 1
+    while i < s.values.counts[v] {
+        var other : int32 = s.values.types[s.values.child(v, i)]
+        if not kqtc.frontend.sema.same_type(s, first, other) {
+            s.error(at, kqtc.frontend.sema.INVALID_ASSIGNMENT, "The items of this list have no common type: " + kqtc.frontend.sema._type_label(s, first) + " and " + kqtc.frontend.sema._type_label(s, other) + "; declare the variable's type")
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/# The family of numbers the type `t` is or holds, empty for none. #/
+fn _family_in(s : Sema, t : int32, depth : int32) -> string {
+    if t < 0 or depth > 32 {
+        return ""
+    }
+    var code : uint16 = s.types.codes[t]
+    if code == kqtc.frontend.syntax.SYN_INT {
+        return "int"
+    }
+    if code == kqtc.frontend.syntax.SYN_FLOAT {
+        return "float"
+    }
+    if code == kqtc.frontend.syntax.SYN_SIGNED {
+        return "signed"
+    }
+    if code == kqtc.frontend.syntax.SYN_UNSIGNED {
+        return "unsigned"
+    }
+    if code == kqtc.frontend.syntax.SYN_NUMERIC {
+        return "numeric"
+    }
+    if code != kqtc.frontend.syntax.SYN_ARRAY and code != kqtc.frontend.syntax.SYN_MAP and code != kqtc.frontend.syntax.SYN_TUPLE and code != kqtc.frontend.syntax.SYN_VARIANT and code != kqtc.frontend.syntax.SYN_POINTER and code != kqtc.frontend.syntax.SYN_FUNCTION {
+        return ""
+    }
+    var i : int32 = 0
+    while i < s.types.counts[t] {
+        var inner : string = kqtc.frontend.sema._family_in(s, s.types.child(t, i), depth + 1)
+        if inner.len() > 0 {
+            return inner
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn _family_members(family : string) -> string {
+    match (family) {
+        "int": return "int8, int16, int32, int64, uint8, uint16, uint32, uint64"
+        "float": return "float32, float64"
+        "signed": return "int8, int16, int32, int64"
+        "unsigned": return "uint8, uint16, uint32, uint64"
+        _: return "a sized integer or float32, float64"
+    }
+}
+
+fn _valid_variant(var s : Sema, type_node : int32, declared : int32) -> bool {
+    if s.tree.kinds[type_node] != kqtc.frontend.ast.NodeKind.TYPE_VARIANT or s.types.codes[declared] != kqtc.frontend.syntax.SYN_VARIANT {
+        return true
+    }
+    var i : int32 = 0
+    while i < s.types.counts[declared] {
+        var member : int32 = s.types.child(declared, i)
+        if s.types.codes[member] == kqtc.frontend.syntax.SYN_VARIANT {
+            s.error(type_node, kqtc.frontend.sema.INVALID_VARIANT, "A variant cannot hold another variant")
+            return false
+        }
+        var j : int32 = 0
+        while j < i {
+            var other : int32 = s.types.child(declared, j)
+            var same : bool = kqtc.frontend.sema.same_type(s, other, member)
+            if s.types.codes[other] == kqtc.frontend.syntax.SYN_ARRAY and s.types.codes[member] == kqtc.frontend.syntax.SYN_ARRAY {
+                same = s.types.counts[other] > 0 and s.types.counts[member] > 0 and kqtc.frontend.sema.same_type(s, s.types.child(other, 0), s.types.child(member, 0))
+            } else if s.types.codes[other] == kqtc.frontend.syntax.SYN_ARRAY or s.types.codes[member] == kqtc.frontend.syntax.SYN_ARRAY {
+                // An array and its element type are two members.
+                same = false
+            }
+            if same {
+                s.error(type_node, kqtc.frontend.sema.INVALID_VARIANT, "Variant contains duplicate type " + kqtc.frontend.sema._type_label(s, member))
+                return false
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/#
+Define the variable `n` of a module or a program, then validate
+it: its type -- declared, or inferred from its value -- in `decl_type`,
+and the value it is given first, in `decl_value`. Like a constant, it is defined
+when the pass reaches it or earlier, when an expression reads it.
+#/
+export fn define_var(var s : Sema, n : int32) {
+    if not kqtc.frontend.sema._opens_definition(s, n) {
+        return
+    }
+    var outer_pending : bool = s.met_pending
+    s.met_pending = false
+    s.defining.append(n)
+    kqtc.frontend.sema._define_var(s, n, s.decl_scope[n], false)
+    _ = s.defining.pop()
+    if s.met_pending {
+        s.pending[n] = true
+    }
+    s.met_pending = outer_pending
+    s.const_state[n] = kqtc.frontend.sema.DEFINED
+}
+
+/#
+A `val` written in a block (a function's or a module's) is given its value where
+it is declared: without one, it would hold 0 and could never be assigned
+afterwards. Attributes are checked per constructor; loop and catch variables are not written so.
+#/
+export fn val_needs_value(var s : Sema, n : int32) {
+    if s.tree.flag(n, kqtc.frontend.ast.Attr.MUTABLE) or s.tree.child(n, kqtc.frontend.ast.Role.VALUE) >= 0 or s.tree.lines[n] <= 0 or s.tree.flag(n, kqtc.frontend.ast.Attr.EXTERNAL) {
+        return
+    }
+    var up : int32 = s.tree.parents[n]
+    if up < 0 or s.tree.kinds[up] != kqtc.frontend.ast.NodeKind.BLOCK {
+        return
+    }
+    s.error(n, kqtc.frontend.sema.VAL_WITHOUT_VALUE, "A val must be given a value")
+}
+
+/# Diagnostic code of a `val` declared without a value. #/
+export const VAL_WITHOUT_VALUE : string = "KQC-E234"
+
+/# Diagnostic code of a string constant longer than the N of a `string<N>`. #/
+export const STRING_TOO_LONG : string = "KQC-E236"
+
+fn _define_var(var s : Sema, n : int32, t : int32, field : bool) {
+    var mark : int32 = s.reported
+    if not field {
+        kqtc.frontend.sema.val_needs_value(s, n)
+    }
+    var value_expr : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    var type_node : int32 = s.tree.child(n, kqtc.frontend.ast.Role.TYPE)
+    // define: the identifiers of the value, then the declared type.
+    if value_expr >= 0 {
+        kqtc.frontend.sema.resolve_expr(s, value_expr, t)
+        if s.failed_since(mark) {
+            kqtc.frontend.sema.keep_shape(s, n, type_node, t)
+            return
+        }
+    }
+    var declared : int32 = -1
+    if type_node >= 0 {
+        declared = kqtc.frontend.sema.resolve_type(s, type_node, t, false, false)
+        if s.failed_since(mark) {
+            return
+        }
+        s.decl_type[n] = declared
+        if not kqtc.frontend.sema._valid_variant(s, type_node, declared) or not kqtc.frontend.sema.no_family(s, type_node, declared) {
+            // The type as declared stays; the variable is not validated further.
+            return
+        }
+    }
+    if s.met_pending {
+        return
+    }
+    // validate
+    if s.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT) and not s.in_module {
+        s.error(n, kqtc.frontend.sema.EXPORT_OUTSIDE_MODULE, "A var cannot be exported outside a module")
+        return
+    }
+    var v : int32 = -1
+    if value_expr >= 0 {
+        v = kqtc.frontend.sema.evaluate(s, value_expr, false)
+        if v < 0 {
+            return
+        }
+    }
+    if declared < 0 {
+        if v < 0 or kqtc.frontend.sema._untyped_list(s, s.values.types[v]) {
+            // No value, or an empty list: nothing to infer the type from.
+            s.error(n, kqtc.frontend.sema.VAR_TYPE_MISSING, "Variable type is not defined")
+            return
+        }
+        if kqtc.frontend.sema.mixed_list(s, n, v) {
+            return
+        }
+        if not kqtc.frontend.sema.not_a_range(s, v, value_expr) {
+            // `var r = 0..4` at the top level, as in a function
+            return
+        }
+        declared = kqtc.frontend.sema._inferred_var_type(s, v)
+        if declared < 0 {
+            if not s.failed_since(mark) {
+                s.met_pending = true
+            }
+            return
+        }
+        s.decl_type[n] = declared
+    }
+    var code : uint16 = kqtc.frontend.sema.true_code(s, declared)
+    if code == kqtc.frontend.sema.NO_TYPE {
+        s.met_pending = true
+        return
+    }
+    if v < 0 {
+        // Without a value: its zero value -- a field of a class is given its
+        // value by a constructor.
+        if not field {
+            kqtc.frontend.sema.zero_value_check(s, n, declared)
+        }
+        return
+    }
+    var before : int32 = s.reported
+    s.assign_override = -1
+    if not kqtc.frontend.sema.assignable(s, v, declared) {
+        if not s.met_pending and not s.failed_since(before) {
+            var given : string = kqtc.frontend.sema._given_text(s, v)
+            if kqtc.frontend.sema.nil_for_a_list(s, v, declared) {
+                s.error(n, kqtc.frontend.sema.INVALID_ASSIGNMENT, "An array or a map has no `nil` value")
+            } else {
+                s.error(n, kqtc.frontend.sema.VAR_TYPE_MISMATCH, "Expression type does not match declared var type: " + given + " does not go in a place of type '" + kqtc.frontend.sema.frozen_word(s, declared) + kqtc.frontend.types.type_key(s.types, declared, s.tree) + "'" + kqtc.frontend.sema.interface_hold_note(s, s.values.types[v], declared))
+            }
+        }
+        return
+    }
+    if code == kqtc.frontend.syntax.SYN_POINTER and not kqtc.frontend.sema.is_address(s, v) {
+        s.error(n, kqtc.frontend.sema.VAR_TYPE_MISMATCH, "A pointer is first given an address (`&x`, `@p`, `new ...`) or `nil`")
+        return
+    }
+    if s.assign_override >= 0 {
+        // A variant: the variable's type is the variant holding this value's type.
+        s.decl_type[n] = s.assign_override
+        s.assign_override = -1
+    }
+    s.decl_value[n] = v
+}
+
+/# The types a value of the true type `tt` holds by value: the element of an array, the fields of a struct, the members of a tuple or of a variant. Sets `met_pending` for a field whose type is not known. #/
+fn _held_types(var s : Sema, tt : int32) -> array<int32> {
+    var out : array<int32> = []
+    var code : uint16 = s.types.codes[tt]
+    match (code) {
+        kqtc.frontend.syntax.SYN_ARRAY: {
+            if s.types.counts[tt] > 0 {
+                out.append(s.types.child(tt, 0))
+            }
+        }
+        kqtc.frontend.syntax.SYN_STRUCT: {
+            var decl : int32 = s.types.decls[tt]
+            if decl < 0 or s.tree.children(decl, kqtc.frontend.ast.Role.TYPE_PARAMS).len() > 0 {
+                s.met_pending = true
+                return out
+            }
+            for var field in s.tree.children(decl, kqtc.frontend.ast.Role.FIELDS) {
+                var ft : int32 = kqtc.frontend.sema.field_type(s, field)
+                if ft < 0 {
+                    s.met_pending = true
+                    return out
+                }
+                out.append(ft)
+            }
+        }
+        kqtc.frontend.syntax.SYN_TUPLE, kqtc.frontend.syntax.SYN_VARIANT, kqtc.frontend.syntax.SYN_ACTIVE_VARIANT: {
+            var i : int32 = 0
+            while i < s.types.counts[tt] {
+                out.append(s.types.child(tt, i))
+                i = i + 1
+            }
+        }
+        _: {
+        }
+    }
+    return out
+}
+
+/# Whether a value of the type `t` is, or holds by value, an array or a map (`holds_container`). #/
+fn _holds_container(var s : Sema, t : int32, var seen : map<int32, bool>) -> bool {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 {
+        return false
+    }
+    if s.types.codes[tt] == kqtc.frontend.syntax.SYN_ARRAY or s.types.codes[tt] == kqtc.frontend.syntax.SYN_MAP {
+        return true
+    }
+    var key : int32 = tt
+    if s.types.codes[tt] == kqtc.frontend.syntax.SYN_STRUCT {
+        key = -2 - s.types.decls[tt]
+    }
+    if key in seen {
+        return false
+    }
+    seen[key] = true
+    for var held in kqtc.frontend.sema._held_types(s, tt) {
+        if kqtc.frontend.sema._holds_container(s, held, seen) {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+The variable `n` of the type `t` is declared without a value (`check_var`): its
+zero value allocates an array or a map declared directly, not one NESTED in it
+-- a field of a struct, a member of a tuple, an element of an array --, which
+has to be created explicitly. An error that does not stop the analysis.
+#/
+export fn zero_value_check(var s : Sema, n : int32, t : int32) {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 {
+        return
+    }
+    var seen : map<int32, bool> = {}
+    for var held in kqtc.frontend.sema._held_types(s, tt) {
+        if kqtc.frontend.sema._holds_container(s, held, seen) {
+            if not s.met_pending {
+                s.error(n, kqtc.frontend.sema.VAR_TYPE_MISSING, "'" + s.name_of(n) + "' holds a nested array or map that its zero value does not allocate: initialise it explicitly")
+                // Reported, and the variable keeps its type: not an error that ends its definition.
+                s.reported = s.reported - 1
+            }
+            return
+        }
+    }
+}
+
+/#
+The type a variable infers from its value `v`: the
+value's, at least an int32 for an integer that is not a cast, an array or a
+tuple for a list or a tuple literal. -1 for a type not covered yet.
+#/
+fn _inferred_var_type(var s : Sema, v : int32) -> int32 {
+    var t : int32 = s.values.types[v]
+    var code : uint16 = s.values.codes[v]
+    if code == kqtc.frontend.syntax.SYN_TUPLE_OPERAND or code == kqtc.frontend.syntax.SYN_LIST {
+        return kqtc.frontend.sema._from_pseudo(s, kqtc.frontend.sema.operand_type(s, v))
+    }
+    if code == kqtc.frontend.syntax.SYN_KEY_VALUE {
+        return kqtc.frontend.sema.inferred_map_type(s, v)
+    }
+    if code == kqtc.frontend.syntax.SYN_FN_TABLE {
+        // A function named as the value: its function type, when the name has
+        // one definition only.
+        return kqtc.frontend.sema.inferred_function_type(s, v)
+    }
+    if code == kqtc.frontend.syntax.SYN_NIL or kqtc.frontend.sema.true_code(s, t) == kqtc.frontend.syntax.SYN_POINTER {
+        return kqtc.frontend.sema.inferred_pointer_type(s, v)
+    }
+    if code != kqtc.frontend.syntax.SYN_CAST and not s.values.runtime[v] {
+        // A number written. A value computed keeps its type: `a + 1` of an int8 is an int8.
+        t = kqtc.frontend.sema._at_least_int32(s, t)
+    }
+    var true_code : uint16 = kqtc.frontend.sema.true_code(s, t)
+    if true_code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE {
+        if kqtc.frontend.sema.class_of(s, t) < 0 {
+            return -1
+        }
+        return t
+    }
+    if not kqtc.frontend.sema.is_primitive(true_code) and not kqtc.frontend.sema._read_at_run_time(true_code) {
+        return -1
+    }
+    return t
+}
+
+/#
+Whether an array of the true type `src`, known at run time only, goes into the
+array type `dst`: the same elements, and a size the
+destination holds -- any size into an array of no fixed size, the same size
+into a fixed one. An element that is an array follows the rule.
+#/
+fn _array_goes_into(s : Sema, src : int32, dst : int32) -> bool {
+    var dst_size : int64 = kqtc.frontend.sema._array_size(s, dst)
+    if dst_size != 0 and kqtc.frontend.sema._array_size(s, src) != dst_size {
+        return false
+    }
+    if s.types.counts[src] == 0 or s.types.counts[dst] == 0 {
+        return true
+    }
+    var src_item : int32 = kqtc.frontend.sema.true_type(s, s.types.child(src, 0))
+    var dst_item : int32 = kqtc.frontend.sema.true_type(s, s.types.child(dst, 0))
+    if src_item < 0 or dst_item < 0 {
+        return true
+    }
+    if s.types.codes[src_item] == kqtc.frontend.syntax.SYN_TYPE_PARAM or s.types.codes[dst_item] == kqtc.frontend.syntax.SYN_TYPE_PARAM {
+        return true
+    }
+    if s.types.codes[src_item] == kqtc.frontend.syntax.SYN_ARRAY and s.types.codes[dst_item] == kqtc.frontend.syntax.SYN_ARRAY {
+        return kqtc.frontend.sema._array_goes_into(s, src_item, dst_item)
+    }
+    if s.types.codes[src_item] == kqtc.frontend.syntax.SYN_ARRAY or s.types.codes[dst_item] == kqtc.frontend.syntax.SYN_ARRAY {
+        // An array of arrays into an array of their elements, or the other way:
+        // `same_type` takes an array for its element.
+        return false
+    }
+    return kqtc.frontend.sema.same_type(s, src_item, dst_item)
+}
+
+/# Report that the integer constant `v` does not fit the integer type of code `cd` (`KQC-E224`); false. #/
+fn _does_not_fit(var s : Sema, v : int32, cd : uint16) -> bool {
+    var shown : string = "{s.values.ints[v]}"
+    if s.values.raws[v] == kqtc.frontend.types.RAW_BIG {
+        shown = "{cast<uint64>(s.values.ints[v])}"
+    }
+    s.error(s.values.nodes[v], kqtc.frontend.sema.CONST_DOES_NOT_FIT, "Constant value " + shown + " does not fit in " + kqtc.frontend.types.primitive_name(cd))
+    s.met_pending = false
+    return false
+}
+
+/# Whether `given` is an actor interface and `wanted` the root of the actor classes, `Actor`. #/
+fn _actor_interface_to_root(s : Sema, given : int32, wanted : int32) -> bool {
+    var root : bool = s.kqc_defs.contains("actor_root") and s.kqc_defs["actor_root"] == wanted
+    return root and kqtc.frontend.sema.is_interface(s, given) and kqtc.frontend.sema.is_actor(s, given)
+}
+
+/#
+Whether the operand `v` may be assigned to the type `dst`,
+for primitive types: the same type, or two numeric types -- a narrower
+destination only for a float literal, or an integer literal whose value fits.
+#/
+export fn assignable(var s : Sema, v : int32, dst : int32) -> bool {
+    if s.waiting_lambdas.contains(v) {
+        // a lambda whose types its place gives: resolved for that place's function type
+        var wanted : int32 = kqtc.frontend.sema.true_type(s, dst)
+        var n : int32 = s.waiting_lambdas[v]
+        if wanted < 0 or s.types.codes[wanted] != kqtc.frontend.syntax.SYN_FUNCTION {
+            if s.muted == 0 {
+                kqtc.frontend.sema.lambda_type_unknown(s, n)
+            }
+            return false
+        }
+        if not kqtc.frontend.sema.complete_lambda(s, v, n, wanted, false) {
+            return false
+        }
+    }
+    if s.case_hints.contains(v) and s.case_hint_nodes.contains(v) {
+        // `Result.Ok { ... }` where a `Result<int32>` goes: the literal of that instance's case
+        var inst : int32 = kqtc.frontend.sema.typedef_instance_of(s, dst)
+        if inst >= 0 and s.owned_table.contains(inst) {
+            var case : int32 = s.node_named(s.owned_table[inst], s.case_hints[v], false)
+            if case >= 0 {
+                var case_type : int32 = s.types.add(kqtc.frontend.syntax.SYN_STRUCT, case)
+                var hint : string = s.case_hints[v]
+                _ = s.case_hints.remove(v)
+                var fits : bool = kqtc.frontend.sema.assignable(s, v, case_type)
+                s.case_hints[v] = hint
+                if not fits {
+                    return false
+                }
+                if s.muted == 0 {
+                    s.literal_types[s.case_hint_nodes[v]] = case_type
+                }
+                s.assign_override = -1
+                return kqtc.frontend.sema.assignable(s, kqtc.frontend.sema.runtime_operand(s, case_type), dst)
+            }
+        }
+    }
+    if s.ternary_branches.contains(v) {
+        // a ternary, or a match of literals: each value it may give goes there
+        for var branch in s.ternary_branches[v] {
+            if not kqtc.frontend.sema.assignable(s, branch, dst) {
+                return false
+            }
+        }
+        if s.literal_match_of.contains(v) and s.muted == 0 {
+            // a match of literals is computed in the type of the place it goes, as each literal would be
+            s.match_types[s.literal_match_of[v]] = dst
+        }
+        return true
+    }
+    var src_true : int32 = kqtc.frontend.sema.true_type(s, s.values.types[v])
+    var dst_true : int32 = kqtc.frontend.sema.true_type(s, dst)
+    if src_true < 0 or dst_true < 0 {
+        s.met_pending = true
+        return false
+    }
+    // A frozen value goes only where `frozen` is written; a value that may change never goes
+    // there (only `freeze` makes one). A type that holds no reference is copied: it goes anywhere.
+    var src_frozen : bool = kqtc.frontend.sema.is_frozen(s, s.values.types[v]) or s.frozen_made.contains(v)
+    var dst_frozen : bool = kqtc.frontend.sema.is_frozen(s, dst)
+    if src_frozen and not dst_frozen and kqtc.frontend.sema.holds_reference(s, dst_true) {
+        if s.values.nodes[v] >= 0 {
+            s.error(s.values.nodes[v], kqtc.frontend.sema.FROZEN_GIVEN, "A frozen value goes only where `frozen " + kqtc.frontend.sema._type_label(s, dst_true) + "` is written -- give a `clone` for a value that may change")
+        }
+        return false
+    }
+    if dst_frozen and not src_frozen and s.values.codes[v] != kqtc.frontend.syntax.SYN_NIL and kqtc.frontend.sema.holds_reference(s, src_true) {
+        return false
+    }
+    var cs : uint16 = s.types.codes[src_true]
+    var cd : uint16 = s.types.codes[dst_true]
+    if cd == kqtc.frontend.syntax.SYN_CLASS_INSTANCE and s.values.nodes[v] >= 0 and kqtc.frontend.sema.self_as_actor(s, s.values.nodes[v], kqtc.frontend.sema.class_of(s, dst_true), s.values.nodes[v]) {
+        return false
+    }
+    if cs == kqtc.frontend.syntax.SYN_DATA_RANGE and s.range_node.contains(v) {
+        return kqtc.frontend.sema.not_a_range(s, v, s.range_node[v])
+    }
+    if kqtc.frontend.sema._sibling_typedefs(s, s.values.types[v], dst) {
+        return false
+    }
+    if cd == kqtc.frontend.syntax.SYN_STRING and s.types.sizes[dst_true] > 0 and s.values.raws[v] == kqtc.frontend.types.RAW_TEXT and s.values.nodes[v] >= 0 {
+        // A string constant longer than the N of a `string<N>` is refused: it
+        // would not fit. N counts characters, as len() does.
+        var text : string = s.values.texts[v]
+        var at : int32 = s.values.nodes[v]
+        if cast<int64>(text.len()) > s.types.sizes[dst_true] and not s.string_bounds.contains(at) {
+            // Once a report is made: a muted pass (a probe) reports nothing.
+            if s.muted == 0 or s.report_next {
+                s.string_bounds[at] = true
+            }
+            s.error(at, kqtc.frontend.sema.STRING_TOO_LONG, "The string constant does not fit in string<{s.types.sizes[dst_true]}>: it has {text.len()} characters")
+            // A muted pass (an argument weighed): the candidate does not take it.
+            return false
+        }
+    }
+    if s.values.codes[v] == kqtc.frontend.syntax.SYN_NIL or cs == kqtc.frontend.syntax.SYN_POINTER or cd == kqtc.frontend.syntax.SYN_POINTER {
+        return kqtc.frontend.sema.assignable_pointer(s, v, src_true, dst_true)
+    }
+    if s.values.codes[v] == kqtc.frontend.syntax.SYN_KEY_VALUE and cd != kqtc.frontend.syntax.SYN_VARIANT {
+        return kqtc.frontend.sema.assignable_key_values(s, v, dst_true)
+    }
+    if s.values.codes[v] == kqtc.frontend.syntax.SYN_FN_TABLE {
+        // A function named as a value: one of its name with that function type.
+        if cd != kqtc.frontend.syntax.SYN_FUNCTION {
+            if not kqtc.frontend.sema.is_primitive(cd) {
+                s.met_pending = true
+            }
+            return false
+        }
+        return kqtc.frontend.sema.assignable_function(s, v, dst_true)
+    }
+    if cs == kqtc.frontend.syntax.SYN_FUNCTION or cd == kqtc.frontend.syntax.SYN_FUNCTION or cs == kqtc.frontend.syntax.SYN_ITERATOR or cd == kqtc.frontend.syntax.SYN_ITERATOR {
+        // A function value goes into the same function type, an iterator into the same iterator type.
+        return cs == cd and kqtc.frontend.sema.same_type(s, src_true, dst_true)
+    }
+    if cs == kqtc.frontend.syntax.SYN_FUTURE or cd == kqtc.frontend.syntax.SYN_FUTURE or cs == kqtc.frontend.syntax.SYN_STREAM or cd == kqtc.frontend.syntax.SYN_STREAM {
+        // A future goes into a future of the same reply, a stream into a stream of the same values, and nowhere else.
+        if cs != cd {
+            return false
+        }
+        if s.types.counts[src_true] == 0 or s.types.counts[dst_true] == 0 {
+            s.met_pending = true
+            return false
+        }
+        return kqtc.frontend.sema.same_type(s, s.types.child(src_true, 0), s.types.child(dst_true, 0))
+    }
+    if cd == kqtc.frontend.syntax.SYN_VARIANT {
+        return kqtc.frontend.sema._assignable_variant(s, v, dst, dst_true)
+    }
+    if cs == kqtc.frontend.syntax.SYN_VARIANT {
+        // What a variant holds is read by a cast: the variant itself goes into no other type (spec 3.8).
+        return false
+    }
+    if cs == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or cd == kqtc.frontend.syntax.SYN_CLASS_INSTANCE {
+        // An instance goes into its class, or one its class extends.
+        if cs == cd {
+            var from_class : int32 = kqtc.frontend.sema.class_of(s, src_true)
+            var to_class : int32 = kqtc.frontend.sema.class_of(s, dst_true)
+            if from_class < 0 or to_class < 0 {
+                s.met_pending = true
+                return false
+            }
+            if not kqtc.frontend.sema.derives(s, from_class, to_class) {
+                // An actor interface names an actor, as `Actor` does: its value goes there.
+                return kqtc.frontend.sema._actor_interface_to_root(s, from_class, to_class)
+            }
+            return true
+        }
+        if kqtc.frontend.sema.is_primitive(cs) or kqtc.frontend.sema.is_primitive(cd) {
+            return false
+        }
+        // What is no instance at all: a value of an enum, a struct, an array, a map, a tuple.
+        var other : uint16 = cs
+        if cs == kqtc.frontend.syntax.SYN_CLASS_INSTANCE {
+            other = cd
+        }
+        if other == kqtc.frontend.syntax.SYN_ENUM or other == kqtc.frontend.syntax.SYN_STRUCT or other == kqtc.frontend.syntax.SYN_ARRAY or other == kqtc.frontend.syntax.SYN_MAP or other == kqtc.frontend.syntax.SYN_TUPLE {
+            return false
+        }
+        s.met_pending = true
+        return false
+    }
+    if cs == kqtc.frontend.syntax.SYN_ENUM or cd == kqtc.frontend.syntax.SYN_ENUM {
+        // An enum goes into the same enum, whatever names it.
+        return cs == cd and s.types.decls[src_true] == s.types.decls[dst_true]
+    }
+    if s.values.codes[v] == kqtc.frontend.syntax.SYN_EMPTY and (cs == kqtc.frontend.syntax.SYN_STRUCT or cs == kqtc.frontend.syntax.SYN_MAP) {
+        // A struct or a map known at run time only (a variable): its type decides.
+        return cs == cd and kqtc.frontend.sema.same_type(s, src_true, dst_true)
+    }
+    if cs == kqtc.frontend.syntax.SYN_ARRAY and cd == kqtc.frontend.syntax.SYN_ARRAY and s.module_array.contains(v) {
+        // An array of a module named whole is no value to give: an element or a range of it is.
+        s.error(s.module_array[v], kqtc.frontend.sema.WHOLE_ARRAY, "Invalid array assignment. An index or range is missing.")
+        return false
+    }
+    if s.values.codes[v] == kqtc.frontend.syntax.SYN_EMPTY and cs == kqtc.frontend.syntax.SYN_ARRAY and cd == kqtc.frontend.syntax.SYN_ARRAY {
+        // An array known at run time only (a variable): its type decides.
+        return kqtc.frontend.sema._array_goes_into(s, src_true, dst_true)
+    }
+    if s.values.codes[v] == kqtc.frontend.syntax.SYN_EMPTY and (cs == kqtc.frontend.syntax.SYN_TUPLE or cs == kqtc.frontend.syntax.SYN_ARRAY) {
+        // A tuple known at run time only (a variable): its type decides.
+        return kqtc.frontend.sema.same_type(s, src_true, dst_true)
+    }
+    if cs == kqtc.frontend.syntax.SYN_TUPLE and cd == kqtc.frontend.syntax.SYN_TUPLE {
+        return kqtc.frontend.sema._assignable_tuple(s, v, dst_true)
+    }
+    if cs == kqtc.frontend.syntax.SYN_LIST {
+        if kqtc.frontend.sema.is_primitive(cd) or cd == kqtc.frontend.syntax.SYN_TUPLE {
+            return false
+        }
+        if cd == kqtc.frontend.syntax.SYN_ARRAY and s.values.raws[v] == kqtc.frontend.types.RAW_ITEMS and s.types.counts[dst_true] > 0 {
+            // Each value goes into the element type; a sized array takes no more values than its size.
+            var element : uint16 = kqtc.frontend.sema.true_code(s, s.types.child(dst_true, 0))
+            if element == kqtc.frontend.syntax.SYN_VARIANT and s.types.counts[kqtc.frontend.sema.true_type(s, s.types.child(dst_true, 0))] == 0 {
+                // The empty variant of a list whose values do not go together.
+                return false
+            }
+            var size : int64 = s.types.sizes[dst_true]
+            if size > 0 and s.values.counts[v] == 0 {
+                s.error(s.values.nodes[v], kqtc.frontend.sema.CONST_TYPE_MISMATCH, "Cannot assign empty list [] to fixed-size array")
+                return false
+            }
+            if size > 0 and cast<int64>(s.values.counts[v]) > size {
+                s.error(s.values.nodes[v], kqtc.frontend.sema.CONST_TYPE_MISMATCH, "List size does not match array size")
+                return false
+            }
+            var i : int32 = 0
+            while i < s.values.counts[v] {
+                if not kqtc.frontend.sema.assignable(s, s.values.child(v, i), s.types.child(dst_true, 0)) {
+                    return false
+                }
+                // A variant element selects its own active type: not the array's.
+                s.assign_override = -1
+                i = i + 1
+            }
+            return true
+        }
+        s.met_pending = true
+        return false
+    }
+    if (cs == kqtc.frontend.syntax.SYN_TUPLE and kqtc.frontend.sema.is_primitive(cd)) or (cd == kqtc.frontend.syntax.SYN_TUPLE and kqtc.frontend.sema.is_primitive(cs)) {
+        return false
+    }
+    if cd == kqtc.frontend.syntax.SYN_ARRAY and (kqtc.frontend.sema.is_numeric(cs) or cs == kqtc.frontend.syntax.SYN_BOOLEAN) {
+        // A number, a boolean: one element is no array.
+        return false
+    }
+    if not (kqtc.frontend.sema.is_primitive(cs) and kqtc.frontend.sema.is_primitive(cd)) {
+        s.met_pending = true
+        return false
+    }
+    // A constant integer an expression folded must fit the integer type it is
+    // assigned to; a literal follows its own rules below.
+    var raw : uint8 = s.values.raws[v]
+    if s.values.codes[v] == kqtc.frontend.syntax.SYN_INT_OPERAND and not s.values.runtime[v] and kqtc.frontend.sema.is_int(cs) and kqtc.frontend.sema.is_int(cd) and (raw == kqtc.frontend.types.RAW_INT or raw == kqtc.frontend.types.RAW_BIG) {
+        if not kqtc.frontend.sema.int_fits(s.values.ints[v], raw == kqtc.frontend.types.RAW_BIG, cd) {
+            var at : int32 = s.values.nodes[v]
+            var shown : string = "{s.values.ints[v]}"
+            if raw == kqtc.frontend.types.RAW_BIG {
+                shown = "{cast<uint64>(s.values.ints[v])}"
+            }
+            s.error(at, kqtc.frontend.sema.CONST_DOES_NOT_FIT, "Constant value " + shown + " does not fit in " + kqtc.frontend.types.primitive_name(cd))
+            s.met_pending = false
+            return false
+        }
+    }
+    if not kqtc.frontend.sema.compatible_primitive(s, src_true, dst_true) {
+        return false
+    }
+    if kqtc.frontend.sema.is_literal(s.values.codes[v]) and not s.values.runtime[v] and kqtc.frontend.sema.is_int(cs) and kqtc.frontend.sema.is_int(cd)
+            and kqtc.frontend.sema.width(cd) >= kqtc.frontend.sema.width(cs) and (raw == kqtc.frontend.types.RAW_INT or raw == kqtc.frontend.types.RAW_BIG)
+            and not kqtc.frontend.sema.int_fits(s.values.ints[v], raw == kqtc.frontend.types.RAW_BIG, cd) {
+        // An integer literal of a type the destination accepts, and a value it does
+        // not hold (`var n : int64 = 18446744073709551615`).
+        var shown : string = "{s.values.ints[v]}"
+        if raw == kqtc.frontend.types.RAW_BIG {
+            shown = "{cast<uint64>(s.values.ints[v])}"
+        }
+        s.error(s.values.nodes[v], kqtc.frontend.sema.CONST_DOES_NOT_FIT, "Constant value " + shown + " does not fit in " + kqtc.frontend.types.primitive_name(cd))
+        s.met_pending = false
+        return false
+    }
+    if kqtc.frontend.sema.is_numeric(cs) and kqtc.frontend.sema.is_numeric(cd) and kqtc.frontend.sema.width(cd) < kqtc.frontend.sema.width(cs) {
+        var token : uint16 = s.values.codes[v]
+        var literal : bool = kqtc.frontend.sema.is_literal(token)
+        if literal and kqtc.frontend.sema.is_float(cs) and kqtc.frontend.sema.is_float(cd) {
+            return true
+        }
+        if literal and kqtc.frontend.sema.is_int(cs) and kqtc.frontend.sema.is_int(cd) and s.values.raws[v] == kqtc.frontend.types.RAW_INT {
+            if not kqtc.frontend.sema.int_fits(s.values.ints[v], kqtc.frontend.sema.is_big(s, v), cd) {
+                // One code for a constant that does not fit, whatever its form.
+                return kqtc.frontend.sema._does_not_fit(s, v, cd)
+            }
+            return true
+        }
+        // A constant an expression folded goes into a narrower type as a
+        // literal of its value would (`_folded_constant_fits`): an integer that
+        // fits, a float into a narrower float. A value read from a variable
+        // is not a constant.
+        if not s.values.runtime[v] {
+            if token == kqtc.frontend.syntax.SYN_INT_OPERAND and kqtc.frontend.sema.is_int(cs) and kqtc.frontend.sema.is_int(cd) and (raw == kqtc.frontend.types.RAW_INT or raw == kqtc.frontend.types.RAW_BIG) {
+                return kqtc.frontend.sema.int_fits(s.values.ints[v], raw == kqtc.frontend.types.RAW_BIG, cd)
+            }
+            if token == kqtc.frontend.syntax.SYN_FLOAT_OPERAND and kqtc.frontend.sema.is_float(cs) and kqtc.frontend.sema.is_float(cd) and raw == kqtc.frontend.types.RAW_FLOAT {
+                return true
+            }
+        }
+        return false
+    }
+    if (kqtc.frontend.sema.is_signed_int(cs) and kqtc.frontend.sema.is_unsigned_int(cd))
+            or (kqtc.frontend.sema.is_unsigned_int(cs) and kqtc.frontend.sema.is_signed_int(cd) and kqtc.frontend.sema.width(cd) <= kqtc.frontend.sema.width(cs)) {
+        // A value of one sign into a type of the other that may not hold it --
+        // signed into unsigned, unsigned into a signed type no wider -- takes a
+        // cast (spec 3.14 rule 1); a constant whose value fits goes in.
+        var sign_token : uint16 = s.values.codes[v]
+        var constant : bool = kqtc.frontend.sema.is_literal(sign_token) or (not s.values.runtime[v] and sign_token == kqtc.frontend.syntax.SYN_INT_OPERAND)
+        if constant and (raw == kqtc.frontend.types.RAW_INT or raw == kqtc.frontend.types.RAW_BIG) {
+            if not kqtc.frontend.sema.int_fits(s.values.ints[v], raw == kqtc.frontend.types.RAW_BIG, cd) {
+                return kqtc.frontend.sema._does_not_fit(s, v, cd)
+            }
+            return true
+        }
+        return false
+    }
+    // A float into an integer of its width or wider takes a cast (spec 3.14): its bits are no value of the integer.
+    return not (kqtc.frontend.sema.is_float(cs) and kqtc.frontend.sema.is_int(cd))
+}
+
+/# Whether `a` and `b` are two typedefs neither of which is made from the other: a `cast` goes between them. #/
+fn _sibling_typedefs(s : Sema, a : int32, b : int32) -> bool {
+    var left : int32 = kqtc.frontend.sema.tested_type(s, a)
+    var right : int32 = kqtc.frontend.sema.tested_type(s, b)
+    if left < 0 or right < 0 or s.types.codes[left] != kqtc.frontend.syntax.SYN_TYPEDEF or s.types.codes[right] != kqtc.frontend.syntax.SYN_TYPEDEF {
+        return false
+    }
+    return not kqtc.frontend.sema.made_from(s, left, right) and not kqtc.frontend.sema.made_from(s, right, left)
+}
+
+/#
+Whether a value of the primitive type `src` selects the member `member` of a
+variant (`compatible_primitive_type` with `variant`): the same type, or a
+number of the same family -- both signed, both unsigned, or a float member --
+that the member is wide enough for.
+#/
+fn _selects_member(s : Sema, src : int32, member : int32) -> bool {
+    if kqtc.frontend.sema.same_type(s, member, src) {
+        return true
+    }
+    var cm : uint16 = s.types.codes[member]
+    var cv : uint16 = s.types.codes[src]
+    if not (kqtc.frontend.sema.is_numeric(cm) and kqtc.frontend.sema.is_numeric(cv)) {
+        return false
+    }
+    if kqtc.frontend.sema.width(cm) < kqtc.frontend.sema.width(cv) {
+        return false
+    }
+    return (kqtc.frontend.sema.is_signed_int(cm) and kqtc.frontend.sema.is_signed_int(cv)) or (kqtc.frontend.sema.is_unsigned_int(cm) and kqtc.frontend.sema.is_unsigned_int(cv)) or kqtc.frontend.sema.is_float(cm)
+}
+
+/#
+The operand `v` assigned to the variant `dst` (the variant
+case): the first member its type selects becomes the variant's active type, and
+the destination takes that active variant as its type (`assign_override`).
+#/
+fn _assignable_variant(var s : Sema, v : int32, dst : int32, dst_true : int32) -> bool {
+    var src : int32 = kqtc.frontend.sema.operand_type(s, v)
+    var src_true : int32 = kqtc.frontend.sema.true_type(s, src)
+    if src_true < 0 {
+        s.met_pending = true
+        return false
+    }
+    if s.values.codes[v] == kqtc.frontend.syntax.SYN_EMPTY and kqtc.frontend.sema.same_type(s, src_true, dst_true) {
+        // A variant known at run time: no active type is set.
+        return true
+    }
+    var token : uint16 = s.values.codes[v]
+    if token == kqtc.frontend.syntax.SYN_KEY_VALUE or token == kqtc.frontend.syntax.SYN_TUPLE_OPERAND or s.types.codes[src_true] == kqtc.frontend.syntax.SYN_LIST {
+        return kqtc.frontend.sema._literal_into_variant(s, v, dst, dst_true)
+    }
+    var i : int32 = 0
+    while i < s.types.counts[dst_true] {
+        var member : int32 = s.types.child(dst_true, i)
+        var selected : bool = false
+        if kqtc.frontend.sema.is_primitive(s.types.codes[member]) and kqtc.frontend.sema.is_primitive(s.types.codes[src]) {
+            selected = kqtc.frontend.sema._selects_member(s, src, member)
+            if not selected and kqtc.frontend.sema.is_literal(token) {
+                // A literal is coerced to the member: a float literal selects a narrower float.
+                selected = kqtc.frontend.sema.literal_compatible(s.types.codes[src], s.types.codes[member], true)
+            }
+        }
+        if not selected {
+            selected = kqtc.frontend.sema.same_type(s, member, src)
+        }
+        if not selected {
+            // A struct or an enum a typedef declares in place is that typedef's
+            // alone: the member and the value name it, however each is written.
+            var member_true : int32 = kqtc.frontend.sema.true_type(s, member)
+            if member_true >= 0 and (s.types.codes[member_true] == kqtc.frontend.syntax.SYN_STRUCT or s.types.codes[member_true] == kqtc.frontend.syntax.SYN_ENUM) and s.types.codes[member_true] == s.types.codes[src_true] {
+                selected = s.types.decls[member_true] >= 0 and s.types.decls[member_true] == s.types.decls[src_true]
+            }
+        }
+        if selected {
+            // The variant as named: of a typedef, the typedef type itself.
+            var named : int32 = dst
+            if s.types.codes[dst] == kqtc.frontend.syntax.SYN_TYPEDEF_OPERAND and s.types.counts[dst] > 0 {
+                named = s.types.child(dst, 0)
+            }
+            var active : int32 = s.types.add(kqtc.frontend.syntax.SYN_ACTIVE_VARIANT, -1)
+            s.types.set_children(active, [named, member])
+            s.assign_override = active
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/#
+A list, a tuple or braces written for the variant `dst`: they go into
+the one member that takes them, which becomes the active type; more than one
+is an error, the literal saying nothing of which.
+#/
+fn _literal_into_variant(var s : Sema, v : int32, dst : int32, dst_true : int32) -> bool {
+    var found : int32 = -1
+    var count : int32 = 0
+    var pending : bool = s.met_pending
+    var i : int32 = 0
+    while i < s.types.counts[dst_true] {
+        var member : int32 = s.types.child(dst_true, i)
+        var member_true : int32 = kqtc.frontend.sema.true_type(s, member)
+        var hinted_away : bool = s.case_hints.contains(v) and (member_true < 0 or s.types.codes[member_true] != kqtc.frontend.syntax.SYN_STRUCT or s.types.decls[member_true] < 0 or s.name_of(s.types.decls[member_true]) != s.case_hints[v])
+        if member_true >= 0 and not hinted_away and not kqtc.frontend.sema.is_primitive(s.types.codes[member_true]) {
+            // a probe: a member that does not take the literal leaves no error behind
+            var before : int32 = s.reported
+            s.muted = s.muted + 1
+            if kqtc.frontend.sema.assignable(s, v, member) {
+                found = member
+                count = count + 1
+            }
+            s.assign_override = -1
+            s.muted = s.muted - 1
+            s.reported = before
+        }
+        i = i + 1
+    }
+    s.met_pending = pending
+    if count > 1 {
+        s.error(s.values.nodes[v], kqtc.frontend.sema.INVALID_ASSIGNMENT, "The literal goes into more than one member of the variant: give it the type of its member first")
+        return false
+    }
+    if count == 0 {
+        return false
+    }
+    // The variant as named: of a typedef, the typedef type itself.
+    var named : int32 = dst
+    if s.types.codes[dst] == kqtc.frontend.syntax.SYN_TYPEDEF_OPERAND and s.types.counts[dst] > 0 {
+        named = s.types.child(dst, 0)
+    }
+    var active : int32 = s.types.add(kqtc.frontend.syntax.SYN_ACTIVE_VARIANT, -1)
+    s.types.set_children(active, [named, found])
+    s.assign_override = active
+    return true
+}
+
+/#
+A tuple operand assigned to the tuple type `dst` (`validate_complex_type`): as
+many items as the type has, each assignable to its item type.
+#/
+fn _assignable_tuple(var s : Sema, v : int32, dst : int32) -> bool {
+    if s.values.codes[v] != kqtc.frontend.syntax.SYN_TUPLE_OPERAND {
+        s.met_pending = true
+        return false
+    }
+    if s.values.counts[v] != s.types.counts[dst] {
+        return false
+    }
+    var i : int32 = 0
+    while i < s.values.counts[v] {
+        if not kqtc.frontend.sema.assignable(s, s.values.child(v, i), s.types.child(dst, i)) {
+            return false
+        }
+        // A variant item selects its own active type: not the tuple's.
+        s.assign_override = -1
+        i = i + 1
+    }
+    return true
+}
+
+/# Whether the type of a literal holds an empty list, whose item type nothing tells (`has_untyped_list`). #/
+fn _untyped_list(s : Sema, t : int32) -> bool {
+    if not s.pseudo_types.contains(t) {
+        return false
+    }
+    if s.types.codes[t] == kqtc.frontend.syntax.SYN_LIST {
+        return s.types.counts[t] == 0 or kqtc.frontend.sema._untyped_list(s, s.types.child(t, 0))
+    }
+    if s.types.codes[t] == kqtc.frontend.syntax.SYN_TUPLE {
+        var i : int32 = 0
+        while i < s.types.counts[t] {
+            if kqtc.frontend.sema._untyped_list(s, s.types.child(t, i)) {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+/# An int8 or an int16 inferred from a literal is at least an int32. #/
+fn _at_least_int32(var s : Sema, t : int32) -> int32 {
+    var code : uint16 = s.types.codes[t]
+    if code == kqtc.frontend.syntax.SYN_INT8 or code == kqtc.frontend.syntax.SYN_INT16 {
+        return kqtc.frontend.sema.primitive(s, kqtc.frontend.syntax.SYN_INT32)
+    }
+    return t
+}
+
+/#
+The type a constant infers from the type of a tuple or a list literal
+(`pseudo_to_type`): the same tuple, a list as an array, with at least an int32
+for an integer item, the literals nested in it likewise.
+#/
+fn _from_pseudo(var s : Sema, t : int32) -> int32 {
+    if not s.pseudo_types.contains(t) {
+        return t
+    }
+    if s.types.codes[t] == kqtc.frontend.syntax.SYN_LIST {
+        var element : int32 = kqtc.frontend.sema._from_pseudo(s, s.types.child(t, 0))
+        if not s.cascade_types.contains(t) {
+            element = kqtc.frontend.sema._at_least_int32(s, element)
+        }
+        var arr : int32 = s.types.add(kqtc.frontend.syntax.SYN_ARRAY, -1)
+        s.types.set_children(arr, [element])
+        // The whole of the values of an array of a fixed size keeps that size.
+        if s.types.sizes[t] > 0 {
+            s.types.sizes[arr] = s.types.sizes[t]
+        }
+        return arr
+    }
+    if s.types.codes[t] != kqtc.frontend.syntax.SYN_TUPLE {
+        return t
+    }
+    var items : array<int32> = []
+    var i : int32 = 0
+    while i < s.types.counts[t] {
+        items.append(kqtc.frontend.sema._at_least_int32(s, kqtc.frontend.sema._from_pseudo(s, s.types.child(t, i))))
+        i = i + 1
+    }
+    var result : int32 = s.types.add(kqtc.frontend.syntax.SYN_TUPLE, -1)
+    s.types.set_children(result, items)
+    return result
+}
+
+/# Diagnostic codes of the definition of constants. #/
+export const NOT_DEFINED_YET : string = "KQC-E229"
+/# The function a program starts at declares a parameter. #/
+export const ENTRY_PARAMETERS : string = "KQC-E317"
+export const CYCLE : string = "KQC-E227"
+export const INVALID_VARIANT : string = "KQC-E228"
+/# Two cases of one name written in line in the variant of a typedef. #/
+export const CASE_TWICE : string = "KQC-E362"
+export const VAR_TYPE_MISSING : string = "KQC-E225"
+export const VAR_TYPE_MISMATCH : string = "KQC-E226"
+export const CONST_VALUE_MISSING : string = "KQC-E220"
+export const CONST_TYPE_MISMATCH : string = "KQC-E221"
+export const INVALID_CONST_TYPE : string = "KQC-E222"
+export const EXPORT_OUTSIDE_MODULE : string = "KQC-E223"
+export const CONST_DOES_NOT_FIT : string = "KQC-E224"
+export const WHOLE_ARRAY : string = "KQC-E233"
+/# A family of numbers written as the type of a variable (spec 3.4). #/
+export const FAMILY_NOT_A_TYPE : string = "KQC-E313"

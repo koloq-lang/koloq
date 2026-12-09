@@ -1,0 +1,873 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+A build (`kqc`'s, and `koloq`'s through it -- a program, a module
+and their targets): a program compiled into one object and linked into an
+executable; a module compiled one sub-module at a time, in the order of their
+imports, and linked into a static library. The objects are written where the
+reference writes them -- `<output dir>/<target>/` -- since a sub-module reads
+the objects of the sub-modules it imports from there, and are linked from
+memory by `kqtc.linker`.
+
+@since 1.0
+#/
+module kqtc.driver
+
+import crypto
+import kqtc.names
+import kqtc.libpath
+import fs
+import io.file
+import root
+import kqtc.diag.diagnostic
+import kqtc.diag.render
+import kqtc.diag.span
+import kqtc.linker.ordering
+import kqtc.linker.session
+import kqtc.linker.link
+import kqtc.linker.library
+import kqtc.format.artifact
+import kqtc.format.metadata
+import kqtc.format.object_file
+import kqtc.policy
+
+/# What a build is told (`kqc`'s options). #/
+export class BuildOptions {
+    var source_dir : string
+    /# The root of a program's DEBUG paths (`-s`), "" for the directory of its first source. #/
+    var debug_root : string
+    var output_dir : string
+    var cache_dir : string
+    var use_cache : bool
+    /# The library directories, the standard library last. #/
+    var lib_dirs : array<string>
+    /#
+    The dynamic libraries the link reads, each decoded once (its tables, its RTTI and
+    compatibility sections); a caller that builds again and again against the same libraries
+    (koloq-repl, an entry against every entry before it) gives each build the same one.
+    #/
+    var dynamic_libraries : kqtc.linker.link.DynamicLibraryCache
+    /#
+    Whether the generic snippets of the libraries are parsed once for the process and shared
+    by every unit it compiles (`ImportOptions.share_snippets`): true for a process that builds
+    again and again (`koloq-repl`, `koloq-check`, `koloq`, the language server); `kqc`, which builds
+    once, shares them only between the units of a module.
+    #/
+    var share_snippets : bool
+    /# Libraries given by their file (`--lib`): found under their file's name before the directories. #/
+    var lib_files : array<string>
+    /# `--no-source-modules`: an import is not looked for in `./modules`. #/
+    var no_source_modules : bool
+    /# The directory of a library's module (`-kqs`, `-kqd`), "" for `<source dir>/<name>`. #/
+    var module_dir : string
+    /# The files of the module's directory left out (`-x`), relative to it. #/
+    var excludes : array<string>
+    var level : int32
+    var debug : bool
+    var implicit_libs : bool
+    /# koloq-repl: its previous entries, oldest first: imported and flattened like root, the newest of a name winning, and masked by the unit's own declarations (ImportOptions.masked_root_libs). Empty otherwise. #/
+    var repl_libs : array<string>
+    var clean_objects : bool
+    var verbose : bool
+    /# Libraries named on the command line: static, dynamic, either. #/
+    var link_static : array<string>
+    var link_dynamic : array<string>
+    var link_any : array<string>
+    /# The package identity, written into the metadata of every unit (not given to the linker). #/
+    var package : kqtc.linker.session.PackageIdentity
+    /# The libraries a module build makes: static, dynamic, or both. #/
+    var make_nxl : bool
+    var make_nxd : bool
+    /# The memory an executable declares it needs (`--heap-size`, `--stack-size`), 0 for none. #/
+    var heap_size : uint64
+    var stack_size : uint64
+    /#
+    The options of the link (`kql`'s): the function a program
+    starts with (`-e`, `main` by default: the entry the compiler writes calls it);
+    for a dynamic library, symbols resolved at load time
+    (`--bind-now`, lazy by default), the functions run when it is loaded and
+    unloaded (`--init`, `--fini`; empty: `__init__<module>` if the module has one,
+    and no `fini`).
+    #/
+    var entry : string
+    var bind_now : bool
+    var init_func : string
+    var fini_func : string
+    /# The documentation of the units: embedded as `docs_data` (`--embed-docs`), with the package and version of its header; checked at `warn_doc` (`off`, `basic`, `strict`). #/
+    var embed_docs : bool
+    /# The generics are exported with their comments: a build with debug information, unless `--strip-generic-comments`. #/
+    var generic_comments : bool
+    var warn_unused : bool                    // `--warn-unused`: the declarations nothing names (KQC-W003)
+    var doc_package : string
+    var doc_version : string
+    var warn_doc : string
+    /#
+     How many units of a module are compiled side by side (`-j`,
+     `kqtc.driver.parallel`), the objects the same: 1 one after the other, 0
+     the default of `module_jobs`.
+    #/
+    /# The compilation policies every unit is checked against (`--policy`, `KOLOQ_POLICY`, `--policy-profile`); empty: none. #/
+    var policies : kqtc.policy.PolicySet
+    var jobs : int32
+
+    fn init() var {
+        self.policies = kqtc.policy.PolicySet()
+        self.source_dir = "."
+        self.debug_root = ""
+        self.output_dir = "./output"
+        self.cache_dir = ".koloq-cache"
+        self.use_cache = true
+        self.lib_dirs = ["./lib"]
+        self.dynamic_libraries = kqtc.linker.link.DynamicLibraryCache()
+        self.share_snippets = true
+        self.lib_files = []
+        self.no_source_modules = false
+        self.module_dir = ""
+        self.excludes = []
+        self.level = 1
+        self.debug = true
+        self.generic_comments = true
+        self.implicit_libs = true
+        self.repl_libs = []
+        self.clean_objects = false
+        self.verbose = false
+        self.link_static = []
+        self.link_dynamic = []
+        self.link_any = []
+        self.package = kqtc.linker.session.PackageIdentity()
+        self.make_nxl = true
+        self.make_nxd = false
+        self.heap_size = 0
+        self.stack_size = 0
+        self.entry = "main"
+        self.bind_now = false
+        self.init_func = ""
+        self.fini_func = ""
+        self.embed_docs = false
+        self.warn_unused = false
+        self.doc_package = ""
+        self.doc_version = ""
+        self.warn_doc = "off"
+        self.jobs = 0
+    }
+}
+
+/# What a build did: whether it succeeded, the units that reported something, the errors of the link and of the build itself, and what it wrote. #/
+export class BuildResult {
+    var ok : bool
+    var units : array<UnitResult>
+    var errors : array<string>
+    var log : array<string>
+    var output : string
+
+    fn init() var {
+        self.ok = false
+        self.units = []
+        self.errors = []
+        self.log = []
+        self.output = ""
+    }
+
+    /# Every diagnostic of the build, as text, then a count line. #/
+    fn report() -> string {
+        var out : array<string> = []
+        var errors : int32 = 0
+        var warnings : int32 = 0
+        for var u in self.units {
+            out.append(kqtc.diag.render.render_bag(u.bag, u.sources))
+            errors = errors + u.bag.error_count()
+            warnings = warnings + u.bag.warning_count()
+        }
+        for var e in self.errors {
+            out.append("error: " + e + "\n")
+            errors = errors + 1
+        }
+        return out.join("")
+    }
+
+    /#
+    Every diagnostic of the build, in the order the text form writes them: each unit's,
+    sorted, then a `note` `(<n> more not shown)` when its bag hit its limit; then the
+    errors of the link and of the build itself, without code or place.
+    #/
+    fn diagnostics() -> array<kqtc.diag.diagnostic.Diagnostic> {
+        var out : array<kqtc.diag.diagnostic.Diagnostic> = []
+        for var u in self.units {
+            out.extend(u.bag.sorted())
+            if u.bag.truncated {
+                var hidden : int32 = u.bag.error_count() + u.bag.warning_count() - u.bag.count()
+                out.append(kqtc.diag.diagnostic.Diagnostic(kqtc.diag.diagnostic.Severity.NOTE, "", kqtc.diag.span.whole_file(""), "({hidden} more not shown)"))
+            }
+        }
+        for var e in self.errors {
+            out.append(kqtc.diag.diagnostic.error("", kqtc.diag.span.whole_file(""), e))
+        }
+        return out
+    }
+
+    /# Every diagnostic of the build as JSON, one object a line (`--diagnostics=json`, spec kqc.md 6.4). #/
+    fn report_json() -> string {
+        var out : string = ""
+        for var d in self.diagnostics() {
+            out = out + kqtc.diag.render.json_line(d) + "\n"
+        }
+        return out
+    }
+
+    /# How many errors the build reported. #/
+    fn error_count() -> int32 {
+        var n : int32 = self.errors.len()
+        for var u in self.units {
+            n = n + u.bag.error_count()
+        }
+        return n
+    }
+}
+
+/# The options every unit of a build is compiled with. #/
+fn _unit_options(options : BuildOptions) -> UnitOptions {
+    var u : UnitOptions = UnitOptions()
+    u.imports.lib_dirs = options.lib_dirs
+    u.imports.lib_files = options.lib_files
+    if options.no_source_modules {
+        u.imports.module_dir = ""
+    }
+    u.imports.libraries = kqtc.libpath.index(kqtc.driver._library_dirs(options))
+    u.imports.policies = options.policies
+    u.imports.share_snippets = options.share_snippets
+    u.library_cache = options.dynamic_libraries
+    if not options.implicit_libs {
+        u.imports.implicit_libs = []
+        u.imports.implicit_root_libs = []
+    }
+    for var lib in options.repl_libs {
+        u.imports.implicit_libs.append(lib)
+        u.imports.implicit_root_libs.append(lib)
+        u.imports.masked_root_libs.append(lib)
+    }
+    u.level = options.level
+    u.debug = options.debug
+    u.generic_comments = options.debug and options.generic_comments
+    u.entry = options.entry
+    u.package_present = options.package.present
+    u.package_name = options.package.name
+    u.package_version = options.package.version
+    u.package_checksum = options.package.checksum
+    u.embed_docs = options.embed_docs
+    u.warn_unused = options.warn_unused
+    u.doc_package = options.doc_package
+    u.doc_version = options.doc_version
+    u.warn_doc = options.warn_doc
+    return u
+}
+
+/# The directory the objects of the target `name` are written to. #/
+fn _object_dir(options : BuildOptions, name : string) -> string {
+    if options.use_cache {
+        return kqtc.driver.cache_target_dir(options.cache_dir, name)
+    }
+    return kqtc.driver.join(options.output_dir, name)
+}
+
+/# What the objects of a build depend on besides their sources and libraries: the ABI identity they are written for and the options of the compiler. #/
+fn _options_key(options : BuildOptions) -> string {
+    // The ABI identity first: an object of another revision of the formats is never read again (it is
+    // misread: its string pool, its records are laid out otherwise).
+    // Then the compiler: another build, at the same ABI, compiles otherwise.
+    var key : string = "abi={kqtc.driver.NXC_ABI} compiler={kqtc.driver.compiler_identity()} O{options.level} debug={options.debug} comments={options.debug and options.generic_comments} implicit={options.implicit_libs} wrapper={options.make_nxd} init={options.init_func} fini={options.fini_func}"
+    if options.package.present {
+        key = key + " package=" + options.package.name + "/" + options.package.version + "/" + options.package.checksum
+    }
+    if options.embed_docs {
+        // The documentation embedded is in the objects; its checks are not (`warn_doc` does not change the key).
+        key = key + " docs=" + options.doc_package + "/" + options.doc_version
+    }
+    for var p in options.policies.policies {
+        // A unit compiled without a policy, or under another, was never checked against this one.
+        key = key + " policy=" + p.name + "/" + p.checksum
+    }
+    // Where its imports were found, and which files of the module were left out: another
+    // choice compiles other units, or the same units against other libraries.
+    for var f in options.lib_files {
+        key = key + " lib=" + f
+    }
+    if options.no_source_modules {
+        key = key + " no-source-modules"
+    }
+    for var x in options.excludes {
+        key = key + " exclude=" + x
+    }
+    return key.replace(" ", ",")
+}
+
+/# Empty the directory `dir` of what a former build of the target left, and make it. #/
+fn _fresh_dir(dir : string) {
+    if fs.is_dir(dir) {
+        fs.remove_dir(dir, true)
+    }
+    kqtc.driver._make_dir(dir)
+}
+
+/# Make the directory `dir` and those above it. #/
+fn _make_dir(dir : string) {
+    if dir.len() > 0 and not fs.is_dir(dir) {
+        fs.mkdir_all(dir)
+    }
+}
+
+/# Remove the objects of the target `name` from the output directory (`--clean-objects`). #/
+fn _delete_objects(options : BuildOptions, name : string) {
+    var dir : string = kqtc.driver.join(options.output_dir, name)
+    if fs.is_dir(dir) {
+        fs.remove_dir(dir, true)
+    }
+}
+
+/#
+The library `name` on the library path: the
+first directory holding `name.kqs`, then `name.kqd`; "" when none does.
+#/
+fn _resolve_library(options : BuildOptions, ix : kqtc.libpath.Index, name : string) -> string {
+    for var ext in [kqtc.names.library_ext(), kqtc.names.dynamic_ext()] {
+        var given : string = kqtc.driver._given_library(options, name + ext)
+        if given != "" {
+            return given
+        }
+    }
+    for var dir in kqtc.driver._library_dirs(options) {
+        for var ext in [kqtc.names.library_ext(), kqtc.names.dynamic_ext()] {
+            if kqtc.libpath.has_file(ix, dir, name + ext) {
+                return kqtc.driver.join(dir, name + ext)
+            }
+        }
+    }
+    return ""
+}
+
+/# The directories a library is looked for in, in order: `./modules` (unless `--no-source-modules`), then each library directory. #/
+fn _library_dirs(options : BuildOptions) -> array<string> {
+    var dirs : array<string> = []
+    if not options.no_source_modules {
+        dirs.append("./modules")
+    }
+    dirs.extend(options.lib_dirs)
+    return dirs
+}
+
+/# The library given by its file (`--lib`) whose file is named `file` (`io.kqs`); "" when none is. #/
+fn _given_library(options : BuildOptions, file : string) -> string {
+    for var f in options.lib_files {
+        if kqtc.driver.base_name(f.replace("\\", "/")) == file {
+            return f
+        }
+    }
+    return ""
+}
+
+/# The library `lib` (`<lib>.kqs`, an KQOF object file): given by its file, else in the library directories; "" when none. #/
+fn _find_library(options : BuildOptions, lib : string) -> string {
+    var given : string = kqtc.driver._given_library(options, lib + kqtc.names.library_ext())
+    if given != "" {
+        return given
+    }
+    for var dir in options.lib_dirs {
+        var candidate : string = kqtc.driver.join(dir, lib + kqtc.names.library_ext())
+        if fs.exists(candidate) {
+            return candidate
+        }
+    }
+    return ""
+}
+
+/# The metadata of the static library `stem` on the library path, empty when it is not there or carries none. #/
+fn _library_metadata(options : BuildOptions, stem : string) -> kqtc.format.metadata.Metadata {
+    var found : string = kqtc.driver._find_library(options, stem)
+    if found == "" {
+        return kqtc.format.metadata.Metadata()
+    }
+    try {
+        var section : array<uint8> = kqtc.format.artifact.metadata_section(io.file.read_bytes(found))
+        if section.len() > 0 {
+            return kqtc.format.metadata.decode_section(section)
+        }
+    } catch (e : Exception) {
+    }
+    return kqtc.format.metadata.Metadata()
+}
+
+/# The `.kqd` file of the library `stem` on the library path; "" when there is none. #/
+fn _find_dynamic(options : BuildOptions, stem : string) -> string {
+    var given : string = kqtc.driver._given_library(options, stem + kqtc.names.dynamic_ext())
+    if given != "" {
+        return given
+    }
+    for var dir in options.lib_dirs {
+        var candidate : string = kqtc.driver.join(dir, stem + kqtc.names.dynamic_ext())
+        if fs.exists(candidate) {
+            return candidate
+        }
+    }
+    return ""
+}
+
+fn _link_executable(options : BuildOptions, name : string, names : array<string>, objects : array<array<uint8>>, nxl : array<string>, nxd : array<string>, var result : BuildResult) -> bool {
+    var linker : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    var blocks : array<array<uint8>> = []
+    var i : int32 = 0
+    while i < names.len() {
+        try {
+            var obj : kqtc.format.object_file.ObjectFile = kqtc.format.object_file.ObjectFile.decode(objects[i])
+            if obj.has_metadata {
+                blocks.append(obj.metadata)
+            }
+            linker.add(names[i], obj)
+        } catch (e : Exception) {
+            linker.errors.append("Failed to load the object " + names[i] + ": " + e.what())
+        }
+        i = i + 1
+    }
+    kqtc.driver._add_libraries(options, linker, nxl, "")
+    kqtc.driver._add_dynamic(options, linker, nxd)
+    // the APIs the program was compiled against, which the loader checks a `.kqd` against (L8)
+    if blocks.len() > 0 {
+        linker.metadata = kqtc.linker.library.merge_metadata(blocks, false, "", "", "")
+    }
+    var link : kqtc.linker.link.LinkResult = linker.link(options.entry, options.heap_size, options.stack_size, kqtc.driver.NXC_ABI)
+    if not link.ok or link.errors.len() > 0 {
+        result.errors.extend(link.errors)
+        return false
+    }
+    var target : string = kqtc.driver.join(options.output_dir, name + kqtc.names.program_ext())
+    kqtc.driver._make_dir(kqtc.driver.dir_name(target))
+    io.file.write_bytes(target, link.bytes)
+    result.output = target
+    return true
+}
+
+/# The stem of a library named by its file or path (`io.kqs`, `lib/plugin.kqd`): `io`, `plugin`. #/
+fn _library_stem(lib : string) -> string {
+    var name2 : string = lib
+    var slash : int32 = name2.len() - 1
+    while slash >= 0 and name2[slash] != '/' {
+        slash = slash - 1
+    }
+    if slash >= 0 {
+        name2 = name2.substring(slash + 1, name2.len())
+    }
+    if name2.ends_with(kqtc.names.library_ext()) or name2.ends_with(kqtc.names.dynamic_ext()) {
+        name2 = name2.substring(0, name2.len() - 4)
+    }
+    return name2
+}
+
+/# The static libraries a link takes: the runtime's (`base`, `actor`, assembled from std/base and
+   std/actorlib), always, then the `.kqs` named (`except` left out: a module is never linked into itself). #/
+fn _add_libraries(options : BuildOptions, var linker : kqtc.linker.link.Linker, nxl : array<string>, except : string) {
+    var libs2 : array<string> = ["base", "actor"]
+    for var lib in nxl {
+        // the importer names a library by its file (`io.kqs`, a path): its stem here
+        var name2 : string = kqtc.driver._library_stem(lib)
+        if not libs2.contains(name2) and name2 != except {
+            libs2.append(name2)
+        }
+    }
+    for var lib in libs2 {
+        var found : string = kqtc.driver._find_library(options, lib)
+        if found == "" {
+            linker.errors.append("KQL-E020: Library not found: " + lib + " (.kqs)")
+            continue
+        }
+        var bytes : array<uint8> = io.file.read_bytes(found)
+        if not kqtc.linker.link.is_object_file(bytes) {
+            linker.errors.append("Library " + found + " is not of this format")
+            continue
+        }
+        try {
+            linker.add_dependency(lib, kqtc.format.object_file.ObjectFile.decode_deferring_debug(bytes), crypto.sha256(bytes))
+        } catch (e : Exception) {
+            linker.errors.append("Failed to load " + found + ": " + e.what())
+        }
+    }
+}
+
+/# The dynamic libraries (`.kqd` of version 2) a link imports from: each named by its file, a path, or its stem
+   (looked for on the library path). #/
+fn _add_dynamic(options : BuildOptions, var linker : kqtc.linker.link.Linker, nxd : array<string>) {
+    var seen : array<string> = []
+    linker.dynamic_libraries = options.dynamic_libraries
+    // The library directories listed once for every library of this link.
+    var ix : kqtc.libpath.Index = kqtc.libpath.index(kqtc.driver._library_dirs(options))
+    for var lib in nxd {
+        var stem : string = kqtc.driver._library_stem(lib)
+        if seen.contains(stem) {
+            continue
+        }
+        seen.append(stem)
+        var path : string = lib
+        if not fs.is_file(path) {
+            path = kqtc.driver._resolve_library(options, ix, stem)
+        }
+        if path == "" or not path.ends_with(kqtc.names.dynamic_ext()) {
+            linker.errors.append("KQL-E020: Library not found: " + stem + " (.kqd)")
+            continue
+        }
+        linker.add_dynamic(stem, path)
+    }
+}
+
+/# Link objects into a static library: an KQOF object file of the merged units, with their metadata merged. #/
+fn _link_library(options : BuildOptions, name : string, names : array<string>, objects : array<array<uint8>>, var result : BuildResult) -> bool {
+    var linker : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    var blocks : array<array<uint8>> = []
+    var i : int32 = 0
+    while i < names.len() {
+        try {
+            var obj : kqtc.format.object_file.ObjectFile = kqtc.format.object_file.ObjectFile.decode(objects[i])
+            if obj.has_metadata {
+                blocks.append(obj.metadata)
+            }
+            linker.add(names[i], obj)
+        } catch (e : Exception) {
+            linker.errors.append("Failed to load the object " + names[i] + ": " + e.what())
+        }
+        i = i + 1
+    }
+    // The merged metadata goes into the library as it is encoded, not by decoding and encoding it again.
+    var metadata : array<uint8> = []
+    if blocks.len() > 0 {
+        metadata = kqtc.linker.session.library_metadata(blocks, options.package)
+    }
+    var link : kqtc.linker.link.LinkResult = linker.link_library(name, metadata)
+    if not link.ok or link.errors.len() > 0 {
+        result.errors.extend(link.errors)
+        return false
+    }
+    var bytes : array<uint8> = link.bytes
+    var target : string = kqtc.driver.join(options.output_dir, name + kqtc.names.library_ext())
+    kqtc.driver._make_dir(kqtc.driver.dir_name(target))
+    io.file.write_bytes(target, bytes)
+    result.output = target
+    return true
+}
+
+/# Link objects into a dynamic library (`kql -kqd`): the merged units, their metadata merged
+   (the compiler reads it to import the library), written as `<output dir>/<name>.kqd`. #/
+fn _link_dynamic(options : BuildOptions, name : string, names : array<string>, objects : array<array<uint8>>, libs : array<string>, var result : BuildResult) -> bool {
+    var linker : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    // self-contained: the static libraries its modules import are linked in (pruned from
+    // its exports), the dynamic ones imported (the loader binds them, their file names its dependencies)
+    var nxl : array<string> = []
+    var nxd : array<string> = []
+    kqtc.driver._split_libraries(libs, nxl, nxd)
+    for var lib in options.link_dynamic {
+        if not nxd.contains(lib) {
+            nxd.append(lib)
+        }
+    }
+    var blocks : array<array<uint8>> = []
+    var i : int32 = 0
+    while i < names.len() {
+        try {
+            var obj : kqtc.format.object_file.ObjectFile = kqtc.format.object_file.ObjectFile.decode(objects[i])
+            if obj.has_metadata {
+                blocks.append(obj.metadata)
+            }
+            linker.add(names[i], obj)
+        } catch (e : Exception) {
+            linker.errors.append("Failed to load the object " + names[i] + ": " + e.what())
+        }
+        i = i + 1
+    }
+    kqtc.driver._add_libraries(options, linker, nxl, name)
+    kqtc.driver._add_dynamic(options, linker, nxd)
+    var metadata : array<uint8> = []
+    if blocks.len() > 0 {
+        metadata = kqtc.linker.session.library_metadata(blocks, options.package)
+    }
+    linker.lazy_binding = not options.bind_now
+    var link : kqtc.linker.link.LinkResult = linker.link_dynamic(name, kqtc.driver.NXC_ABI, metadata)
+    if not link.ok or link.errors.len() > 0 {
+        result.errors.extend(link.errors)
+        return false
+    }
+    var target : string = kqtc.driver.join(options.output_dir, name + kqtc.names.dynamic_ext())
+    kqtc.driver._make_dir(kqtc.driver.dir_name(target))
+    io.file.write_bytes(target, link.bytes)
+    result.output = target
+    return true
+}
+
+/# `name` without its `.kqs` or `.kqd`. #/
+export fn strip_library_ext(name : string) -> string {
+    if name.ends_with(kqtc.names.library_ext()) or name.ends_with(kqtc.names.dynamic_ext()) {
+        return name.substring(0, name.len() - 4)
+    }
+    return name
+}
+
+/# The libraries a unit is linked with, the static ones first in `kql`, the dynamic ones in `nxd`, each once. #/
+fn _split_libraries(libs : array<string>, var nxl : array<string>, var nxd : array<string>) {
+    for var lib in libs {
+        if lib.ends_with(kqtc.names.dynamic_ext()) {
+            if not nxd.contains(lib) {
+                nxd.append(lib)
+            }
+        } else if not nxl.contains(lib) {
+            nxl.append(lib)
+        }
+    }
+}
+
+/# Build the program `name` from the files `files` into `<output dir>/<name>.kqx`. #/
+export fn build_program(options : BuildOptions, name : string, files : array<string>) -> BuildResult {
+    var result : BuildResult = BuildResult()
+    for var f in files {
+        if not fs.is_file(f) {
+            result.errors.append("File not found: " + f)
+        }
+    }
+    if result.errors.len() > 0 {
+        return result
+    }
+    var unit_options : UnitOptions = kqtc.driver._unit_options(options)
+    var root : string = options.debug_root
+    if root.len() == 0 {
+        root = kqtc.driver.dir_name(files[0])
+        if root.len() == 0 {
+            root = "."
+        }
+    }
+    var source : string = kqtc.driver.unit_source(files, root)
+    var path : string = name + kqtc.names.source_ext()
+    if files.len() == 1 {
+        path = files[0]
+    }
+    // The program's own entry in the cache: a library of its name keeps its entry.
+    var object_dir : string = kqtc.driver._object_dir(options, name)
+    if options.use_cache {
+        object_dir = kqtc.driver.cache_target_dir(options.cache_dir, kqtc.driver.program_cache_name(name))
+    }
+    var cached : CachedTarget = CachedTarget(kqtc.driver._options_key(options))
+    cached.add_unit(name, source)
+    var object : array<uint8> = []
+    var libs : array<string> = []
+    if options.use_cache and cached.load(object_dir) {
+        object = cached.objects[0]
+        libs = cached.links
+        result.log.append("Skip " + name + ".kqo (up to date)")
+    } else {
+        var unit : UnitResult = kqtc.driver.compile_unit(unit_options, source, path, files, name, name)
+        if unit.bag.items.len() > 0 {
+            result.units.append(unit)
+        }
+        if not unit.ok {
+            return result
+        }
+        object = unit.object
+        libs = unit.libs
+        if options.use_cache {
+            kqtc.driver._fresh_dir(object_dir)
+        } else {
+            kqtc.driver._make_dir(object_dir)
+        }
+        io.file.write_bytes(kqtc.driver.join(object_dir, name + kqtc.names.object_ext()), object)
+        if options.use_cache {
+            cached.save(object_dir, [object], libs, options.lib_dirs)
+        }
+    }
+    var nxl : array<string> = []
+    var nxd : array<string> = []
+    kqtc.driver._split_libraries(libs, nxl, nxd)
+    for var lib in options.link_static {
+        nxl.append(lib)
+    }
+    for var lib in options.link_dynamic {
+        nxd.append(lib)
+    }
+    var ix : kqtc.libpath.Index = kqtc.libpath.index(kqtc.driver._library_dirs(options))
+    for var lib in options.link_any {
+        var found : string = kqtc.driver._resolve_library(options, ix, lib)
+        if found == "" {
+            result.errors.append("Unable to link library '" + lib + "', the library has not been found !")
+        } else if found.ends_with(kqtc.names.dynamic_ext()) {
+            nxd.append(found)
+        } else {
+            nxl.append(found)
+        }
+    }
+    if result.errors.len() == 0 {
+        result.ok = kqtc.driver._link_executable(options, name, [name], [object], nxl, nxd, result)
+    }
+    if options.clean_objects {
+        kqtc.driver._delete_objects(options, name)
+    }
+    return result
+}
+
+/#
+Build the module `name` (the directory `<source dir>/<name>` and its
+sub-modules) into `<output dir>/<name>.kqs`.
+#/
+export fn build_module(options : BuildOptions, name : string) -> BuildResult {
+    var result : BuildResult = BuildResult()
+    var module_path : string = kqtc.driver.join(options.source_dir, name)
+    if options.module_dir.len() > 0 {
+        module_path = options.module_dir
+    }
+    if not fs.is_dir(module_path) {
+        result.errors.append("Module '" + name + "' does not exist")
+        return result
+    }
+    var excluded : array<string> = []
+    for var x in options.excludes {
+        excluded.append(kqtc.driver.join(module_path, x))
+    }
+    var ordered : array<string> = []
+    try {
+        ordered = kqtc.driver.module_order_excluding(module_path, options.jobs, excluded)
+    } catch (e : Exception) {
+        result.errors.append(e.what())
+        return result
+    }
+    if ordered.len() == 0 {
+        result.errors.append("Module '" + name + "' has no source file")
+        return result
+    }
+    var object_dir : string = kqtc.driver._object_dir(options, name)
+    // The units of the module, in the order they are compiled.
+    var names : array<string> = []
+    var modules : array<string> = []
+    var unit_files : array<array<string>> = []
+    var sources : array<string> = []
+    var cached : CachedTarget = CachedTarget(kqtc.driver._options_key(options))
+    for var dir in ordered {
+        var object_name : string = dir.substring(options.source_dir.len(), dir.len()).replace("/", "_")
+        var dotted : string = kqtc.driver._module_of(dir, options.source_dir)
+        if options.module_dir.len() > 0 {
+            // Named as in `<source dir>/<name>`: where the module's directory lies does not change them.
+            object_name = ("/" + name + dir.substring(module_path.len(), dir.len())).replace("/", "_")
+            dotted = kqtc.driver._module_of("/" + name + dir.substring(module_path.len(), dir.len()), "")
+        }
+        modules.append(dotted)
+        var files : array<string> = []
+        for var f in kqtc.driver.dir_nx_files(dir) {
+            if not excluded.contains(f) {
+                files.append(f)
+            }
+        }
+        // DEBUG paths relative to the module's directory: the package's
+        // sources, wherever the build saw them (koloq compiles a copy).
+        var source : string = kqtc.driver.unit_source(files, module_path)
+        names.append(object_name)
+        unit_files.append(files)
+        sources.append(source)
+        cached.add_unit(object_name, source)
+    }
+    var objects : array<array<uint8>> = []
+    var module_libs : array<string> = []
+    var failed : bool = false
+    var from_cache : bool = false
+    if options.use_cache and cached.load(object_dir) {
+        objects = cached.objects
+        module_libs = cached.links
+        from_cache = true
+        result.log.append("Skip " + name + " (up to date)")
+    } else {
+        // A module is compiled as a whole, from an empty directory: an
+        // object left from a sub-module removed since would be linked too.
+        if options.use_cache {
+            kqtc.driver._fresh_dir(object_dir)
+        } else {
+            kqtc.driver._make_dir(object_dir)
+            for var file in fs.list_dir(object_dir) {
+                if file.ends_with(kqtc.names.object_ext()) {
+                    fs.remove(kqtc.driver.join(object_dir, file))
+                }
+            }
+        }
+        var unit_options : UnitOptions = kqtc.driver._unit_options(options)
+        unit_options.wrapper = options.make_nxd
+        if options.make_nxd {
+            unit_options.extra_init = options.init_func
+            unit_options.extra_fini = options.fini_func
+        }
+        unit_options.imports.building_module = name
+        unit_options.imports.building_object_dir = object_dir
+        // Several units read the same libraries: each snippet parsed once for all of them.
+        unit_options.imports.share_snippets = options.share_snippets or names.len() > 1
+        var unit_libs : array<array<string>> = []
+        // Side by side, the actors write the objects themselves.
+        var jobs : int32 = kqtc.driver.module_jobs(options.jobs, names.len())
+        var side_by_side : bool = jobs > 1 and names.len() > 1
+        var done : array<UnitResult> = []
+        if side_by_side {
+            done = kqtc.driver.compile_units(unit_options, names, ordered, sources, unit_files, modules, object_dir, jobs)
+        }
+        var k : int32 = 0
+        while k < names.len() {
+            var unit : UnitResult = UnitResult()
+            if side_by_side {
+                unit = done[k]
+            } else {
+                unit = kqtc.driver.compile_unit(unit_options, sources[k], kqtc.driver.join(ordered[k], names[k] + kqtc.names.source_ext()), unit_files[k], names[k], names[k])
+            }
+            if unit.bag.items.len() > 0 {
+                result.units.append(unit)
+            }
+            if not unit.ok {
+                failed = true
+            } else {
+                if not side_by_side {
+                    io.file.write_bytes(kqtc.driver.join(object_dir, names[k] + kqtc.names.object_ext()), unit.object)
+                }
+                objects.append(unit.object)
+                unit_libs.append(unit.libs)
+            }
+            k = k + 1
+        }
+        // The libraries of the objects: object files by name.
+        var libs : array<string> = []
+        if not failed {
+            var files : array<string> = []
+            for var n in names {
+                files.append(n + kqtc.names.object_ext())
+            }
+            for var file in kqtc.linker.ordering.sorted_strings(files) {
+                for var lib in unit_libs[names.index_of(file.substring(0, file.len() - 4))] {
+                    if not libs.contains(lib) {
+                        libs.append(lib)
+                    }
+                }
+            }
+        }
+        if not failed and options.use_cache {
+            cached.save(object_dir, objects, libs, options.lib_dirs)
+        }
+        module_libs = libs
+    }
+    if not failed and options.make_nxl {
+        // Objects up to date and the library they were linked into unchanged: nothing to link.
+        var target : string = kqtc.driver.join(options.output_dir, name + kqtc.names.library_ext())
+        if from_cache and kqtc.driver.library_up_to_date(object_dir, target) {
+            result.ok = true
+            result.output = target
+        } else {
+            result.ok = kqtc.driver._link_library(options, name, names, objects, result)
+            if not result.ok {
+                failed = true
+            } else if options.use_cache {
+                kqtc.driver.record_library(object_dir, target)
+            }
+        }
+    }
+    if not failed and options.make_nxd {
+        result.ok = kqtc.driver._link_dynamic(options, name, names, objects, module_libs, result)
+        if not result.ok {
+            failed = true
+        }
+    }
+    if options.clean_objects {
+        kqtc.driver._delete_objects(options, name)
+    }
+    return result
+}

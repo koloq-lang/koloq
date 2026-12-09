@@ -1,0 +1,319 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Loading the inputs of a link: object files (`.kqo`) and static libraries
+(`.kqs`), searched for by name, into `LinkObject`s, and their symbols into the
+global symbol table
+
+(the reading of the inputs).
+
+A `.kqo` keeps its relocation block as decoded (`kqtc.format.object_relocation`)
+and its text with each internal type reference slot already holding its type
+id, left as it is. A `.kqs` becomes one pseudo-object, rebuilt
+from its export / relocation tables and its RTTI: nothing is extracted from it
+member by member.
+
+Every table keeps its insertion order, which the link output
+follows.
+
+@since 1.0
+#/
+module kqtc.linker.loader
+
+import root
+import io.file
+import fs
+import encoding.binary
+import kqtc.format.errors
+import kqtc.format.binary_ext
+import kqtc.format.debug
+import kqtc.format.artifact
+import kqtc.format.headers
+import kqtc.format.sections
+import kqtc.format.strings
+import kqtc.format.types
+import kqtc.format.relocation
+import kqtc.format.object_relocation
+import kqtc.codegen.sections
+import path
+
+/# The kind of a library symbol. #/
+export enum SymbolType {
+    DATA = 1,
+    BSS = 2,
+    FUNCTION = 3,
+    LABEL = 4,
+    TYPE = 5
+}
+
+/# First type id of the user types (below: the primitives). #/
+const USER_TYPE_ID_START : uint32 = 256
+/# The primitive id for "no type". #/
+const TYPE_NONE : uint32 = 255
+
+/#
+The types of a module in the order a type registry holds them once
+rebuilt: the table's order, except that each class or actor method's own
+function type comes in as a type of its own just before its class (the first
+time its id is seen). A method type is described by a FUNCTION `TypeDef` named
+after the method.
+#/
+export fn reference_types(table : kqtc.format.types.TypeTable) -> array<kqtc.format.types.TypeDef> {
+    var out : array<kqtc.format.types.TypeDef> = []
+    var seen : map<string, int32> = {}
+    var i : int32 = 0
+    while i < table.types.len() {
+        var t : kqtc.format.types.TypeDef = table.types[i]
+        i = i + 1
+        if t.is_class_like() {
+            var m : int32 = 0
+            while m < t.methods.len() {
+                var md : kqtc.format.types.MethodDef = t.methods[m]
+                m = m + 1
+                var fn_type : kqtc.format.types.TypeDef = kqtc.format.types.TypeDef(cast<uint8>(kqtc.format.types.TypeKind.FUNCTION), md.type_id, md.name)
+                fn_type.params = md.params
+                fn_type.return_type = md.return_type
+                var key : string = cast<string>(md.type_id)
+                if key in seen {
+                    out[seen[key]] = fn_type
+                } else {
+                    seen[key] = out.len()
+                    out.append(fn_type)
+                }
+            }
+        }
+        var tkey : string = cast<string>(t.type_id)
+        if tkey in seen {
+            out[seen[tkey]] = t
+        } else {
+            seen[tkey] = out.len()
+            out.append(t)
+        }
+    }
+    return out
+}
+
+/# One loaded input: an object file, or a static library as a pseudo-object. #/
+export class LinkObject {
+    var name : string
+    var path : string
+    /# Loaded from an already built library (not compiled by this build). #/
+    var is_dependency : bool
+    var reloc : kqtc.format.object_relocation.ReferenceTable
+    /# The types in registry order (see `reference_types`). #/
+    var types : array<kqtc.format.types.TypeDef>
+    var type_index : map<string, int32>
+    var name_index : map<string, int32>     // of each name, the type of the lowest id
+    var data_bytes : array<uint8>
+    var bss_size : uint32
+    var pool_bytes : array<uint8>
+    var text_bytes : array<uint8>
+    var debug_bytes : array<uint8>
+    /# The decoded debug section of an object file or a library (`has_debug`). #/
+    var has_debug : bool
+    var debug : kqtc.format.debug.DebugInfo
+    /# The constant pool entries of an object file: offset and type, by offset. #/
+    var pool_offsets : array<uint32>
+    var pool_types : array<uint32>
+    var metadata_bytes : array<uint8>
+    var data_offset : uint32
+    var bss_offset : uint32
+    var pool_offset : uint32
+    var text_offset : uint32
+
+    fn init(name : string, path : string) var {
+        self.name = name
+        self.path = path
+        self.is_dependency = false
+        self.reloc = kqtc.format.object_relocation.ReferenceTable()
+        self.types = []
+        self.type_index = {}
+        self.name_index = {}
+        self.data_bytes = []
+        self.bss_size = 0
+        self.pool_bytes = []
+        self.text_bytes = []
+        self.debug_bytes = []
+        self.has_debug = false
+        self.debug = kqtc.format.debug.DebugInfo()
+        self.pool_offsets = []
+        self.pool_types = []
+        self.metadata_bytes = []
+        self.data_offset = 0
+        self.bss_offset = 0
+        self.pool_offset = 0
+        self.text_offset = 0
+    }
+
+    fn set_types(table : kqtc.format.types.TypeTable) var {
+        self.types = kqtc.linker.loader.reference_types(table)
+        self.type_index = {}
+        self.name_index = {}
+        var i : int32 = 0
+        while i < self.types.len() {
+            self.type_index[cast<string>(self.types[i].type_id)] = i
+            i = i + 1
+        }
+        // a type looked up by name is the one of the lowest id (an id met twice is its last entry)
+        i = 0
+        while i < self.types.len() {
+            var t : kqtc.format.types.TypeDef = self.types[i]
+            if self.type_index[cast<string>(t.type_id)] == i {
+                if not self.name_index.contains(t.name) or self.types[self.name_index[t.name]].type_id > t.type_id {
+                    self.name_index[t.name] = i
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    fn has_type(type_id : uint32) -> bool {
+        return cast<string>(type_id) in self.type_index
+    }
+
+    /#
+     `type_id` as a type registry resolves it: a primitive id as is, a
+     user id only if the module has that type, else "no type" (255).
+    #/
+    fn resolve_type(type_id : uint32) -> uint32 {
+        if type_id < kqtc.linker.loader.USER_TYPE_ID_START or self.has_type(type_id) {
+            return type_id
+        }
+        return kqtc.linker.loader.TYPE_NONE
+    }
+
+    /# The names of the object's external symbols. #/
+    fn external_names() -> map<string, bool> {
+        var out : map<string, bool> = {}
+        var i : int32 = 0
+        while i < self.reloc.externals.len() {
+            out[self.reloc.externals[i].name] = true
+            i = i + 1
+        }
+        return out
+    }
+
+    fn external_kind_names(kind : uint8) -> array<string> {
+        var out : array<string> = []
+        var i : int32 = 0
+        while i < self.reloc.externals.len() {
+            if self.reloc.externals[i].kind == kind {
+                out.append(self.reloc.externals[i].name)
+            }
+            i = i + 1
+        }
+        return out
+    }
+}
+
+/#
+The raw (offset-addressed) form of an object file's constant pool, as the
+reference rebuilds it (`ConstantPool.rebuild` then `encode_raw`): entries are
+deduplicated by type and value, each placed at the next 4-aligned offset after
+the previous one (sized as a length-prefixed string), and the whole padded to 4.
+The offset and type of each entry kept are appended to `offsets` / `types`.
+#/
+export fn pool_raw(pool : kqtc.format.sections.ConstantPool, var offsets : array<uint32>, var types : array<uint32>) -> array<uint8> {
+    var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+    var seen : map<string, bool> = {}
+    var cursor : uint32 = 0
+    var i : int32 = 0
+    while i < pool.count() {
+        var c : kqtc.format.sections.PoolConstant = pool.entries[i]
+        i = i + 1
+        var key : string = "{c.type_id}:" + c.string_value
+        if key in seen {
+            continue
+        }
+        seen[key] = true
+        offsets.append(cursor)
+        types.append(c.type_id)
+        while cast<uint32>(w.len()) < cursor {
+            w.put_u8(0)
+        }
+        kqtc.codegen.sections.write_value(w, c)
+        var size : uint32 = cast<uint32>(c.string_value.encode_utf8().len()) + 4
+        cursor = (cursor + size + 3) / 4 * 4
+    }
+    while w.len() % 4 != 0 {
+        w.put_u8(0)
+    }
+    return w.bytes()
+}
+
+/# One export of a dynamic library: its kind as a symbol type, offset, size and type id. #/
+export class DynamicExport {
+    var name : string
+    var sym_type : enum SymbolType
+    var offset : uint32
+    var size : uint32
+    var type_id : uint32
+
+    fn init(name : string, sym_type : enum SymbolType, offset : uint32, size : uint32, type_id : uint32) var {
+        self.name = name
+        self.sym_type = sym_type
+        self.offset = offset
+        self.size = size
+        self.type_id = type_id
+    }
+}
+
+/#
+What a link reads of a dynamic library (`.kqd`): its exports, one per name
+(a later export of a name replaces the earlier one in its place), and its RTTI
+bytes (used by implicit dynamic linking).
+#/
+export class DynamicLibraryFile {
+    var exports : array<DynamicExport>
+    var rtti : array<uint8>
+    /# The ABI identity it was linked for (`abi_idx`, format 2); "" for an older one, which has none. #/
+    var abi : string
+    /# Its compatibility section, encoded (`doc/format/compat.md`); empty when it has none. #/
+    var compat : array<uint8>
+
+    fn init() var {
+        self.exports = []
+        self.rtti = []
+        self.compat = []
+        self.abi = ""
+    }
+
+    fn read(path : string) var {
+        self.decode(io.file.read_bytes(path))
+    }
+
+    /# Read the library from its file's bytes `bytes`. #/
+    fn decode(bytes : array<uint8>) var {
+        var art : kqtc.format.artifact.CompiledArtifact = kqtc.format.artifact.CompiledArtifact.load_from_bytes(bytes)
+        var h : kqtc.format.headers.DynamicLibraryHeader = art.dynamic_header()
+        var raw : array<uint8> = art.raw
+        var strings : array<uint8> = raw[cast<int32>(h.string_pool_offset) : cast<int32>(h.string_pool_offset + h.string_pool_size)]
+        var exports : array<uint8> = raw[cast<int32>(h.export_table_offset) : cast<int32>(h.export_table_offset + h.export_table_size)]
+        var tables : kqtc.format.relocation.DynamicTables = kqtc.format.relocation.decode_dynamic_tables(strings, exports, h.num_exports, [], 0, [], [])
+        if h.version_major == 2 and cast<int32>(h.abi_idx) < tables.strings.len() {
+            self.abi = tables.strings[cast<int32>(h.abi_idx)]
+        }
+        var at : map<string, int32> = {}
+        var i : int32 = 0
+        while i < tables.exports.len() {
+            var ex : kqtc.format.relocation.DynExport = tables.exports[i]
+            i = i + 1
+            var st : enum SymbolType = SymbolType.DATA
+            if ex.kind == 1 {
+                st = SymbolType.FUNCTION
+            } else if ex.kind == 4 {
+                st = SymbolType.LABEL
+            }
+            var d : DynamicExport = DynamicExport(ex.name, st, ex.offset, ex.size, ex.type_id)
+            if ex.name in at {
+                self.exports[at[ex.name]] = d
+            } else {
+                at[ex.name] = self.exports.len()
+                self.exports.append(d)
+            }
+        }
+        self.rtti = art.rtti
+        self.compat = art.compat
+    }
+}
+

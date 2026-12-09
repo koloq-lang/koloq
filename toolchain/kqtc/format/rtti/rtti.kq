@@ -1,0 +1,880 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The functions table and the fields table (`doc/format/rtti.md`): the codec the
+assembler, the linker and the disassembler share, the mirror of the loader of the C VM
+(`vm/src/core/program.c`, `kqvm_parse_functions` and `kqvm_parse_fields`).
+
+The RTTI section holds the string pool, the type registry, the globals and the pool
+constants (`kqtc.format.rtti` reads them), then the functions table and the fields
+table:
+
+  functions    : functions_count × (start u32, end u32, name_idx u32, return_type_id u32,
+                 param_count u8, frame_size u8, flags u16,
+                 params × (name_idx u32, type_id u32, slot u8),
+                 local_count u32, locals × (name_idx u32, type_id u32, slot u8,
+                                            block_start u32, block_end u32),
+                 constant_count u16, constants × (type_id u32, value: the type's width),
+                 try_count u16, tries × (start u32, end u32, handler u32, finally u32,
+                                         exception_type_id u32))
+  fields       : field_count u32, then field_count × (owner_type_id u32, name_idx u32,
+                 offset u32, type_id u32)
+
+Names are indexes into the section's string pool: this module reads and writes the
+tables alone, the pool is the caller's.
+
+@since 1.0
+#/
+module kqtc.format.rtti
+
+import encoding.binary
+import kqtc.format.errors
+import kqtc.format.sections
+import kqtc.format.strings
+import kqtc.format.types
+
+/# Bit 0 of a function's `flags`: a by-value composite result, the caller reserves its slots. #/
+export const FLAG_COMPOSITE_RESULT : uint16 = 1
+
+/# The `finally` word of a try that has none. #/
+export const NO_FINALLY : uint32 = 0xFFFF_FFFF
+
+/# The first user type id (`KQVM_USER_TYPE_ID_START`): struct, class, enum, variant, actor, function. #/
+export const USER_TYPE_ID_START : uint32 = 0x100
+
+/# A parameter: its slot is its rank, 0..param_count-1. #/
+export class Param {
+    val name_idx : uint32
+    val type_id : uint32
+    val slot : uint8
+    fn init(name_idx : uint32, type_id : uint32, slot : uint8) var {
+        self.name_idx = name_idx
+        self.type_id = type_id
+        self.slot = slot
+    }
+}
+
+/# A local: live in the words [block_start, block_end). #/
+export class Local {
+    val name_idx : uint32
+    val type_id : uint32
+    val slot : uint8
+    val block_start : uint32
+    val block_end : uint32
+    fn init(name_idx : uint32, type_id : uint32, slot : uint8, block_start : uint32, block_end : uint32) var {
+        self.name_idx = name_idx
+        self.type_id = type_id
+        self.slot = slot
+        self.block_start = block_start
+        self.block_end = block_end
+    }
+}
+
+/#
+A constant of `K[]`. `int_value` holds an integer, a bool, a char (sign- or zero-extended
+to 64 bits, as the VM loads it), a pool offset (type `POOL`) and a function index (a user
+type id); `float_value` a float32 or float64.
+#/
+export class Const {
+    val type_id : uint32
+    var int_value : int64
+    var float_value : float64
+    fn init(type_id : uint32) var {
+        self.type_id = type_id
+        self.int_value = 0
+        self.float_value = 0.0
+    }
+    /# An integer, bool, char, pool offset or function index. #/
+    static fn of_int(type_id : uint32, value : int64) -> Const {
+        var c : Const = Const(type_id)
+        c.int_value = value
+        return c
+    }
+    /# A float32 or float64. #/
+    static fn of_float(type_id : uint32, value : float64) -> Const {
+        var c : Const = Const(type_id)
+        c.float_value = value
+        return c
+    }
+    fn is_float() -> bool {
+        return self.type_id == cast<uint32>(kqtc.format.sections.VmType.FLOAT32) or self.type_id == cast<uint32>(kqtc.format.sections.VmType.FLOAT64)
+    }
+}
+
+/# A try clause (`finally_at` is `NO_FINALLY` when the try has none; `exception_type_id` 0 catches all). #/
+export class Try {
+    val start : uint32
+    val end : uint32
+    val handler : uint32
+    val finally_at : uint32
+    val exception_type_id : uint32
+    fn init(start : uint32, end : uint32, handler : uint32, finally_at : uint32, exception_type_id : uint32) var {
+        self.start = start
+        self.end = end
+        self.handler = handler
+        self.finally_at = finally_at
+        self.exception_type_id = exception_type_id
+    }
+    fn has_finally() -> bool { return self.finally_at != 0xFFFF_FFFF }
+}
+
+/# One function of the table. `params.len()` is its `param_count`. #/
+export class Func {
+    var start : uint32
+    var end : uint32
+    var name_idx : uint32
+    var return_type_id : uint32
+    var frame_size : uint8
+    var flags : uint16
+    var field_base : uint32              // the function's fields in the module's table start there (`getf F` reads entry field_base + F)
+    var params : array<Param>
+    var locals : array<Local>
+    var constants : array<Const>
+    var tries : array<Try>
+    fn init(start : uint32, end : uint32, name_idx : uint32, return_type_id : uint32, frame_size : uint8) var {
+        self.start = start
+        self.end = end
+        self.name_idx = name_idx
+        self.return_type_id = return_type_id
+        self.frame_size = frame_size
+        self.flags = 0
+        self.field_base = 0
+        self.params = []
+        self.locals = []
+        self.constants = []
+        self.tries = []
+    }
+    fn has_composite_result() -> bool { return (self.flags & 1) != 0 }
+}
+
+/# One field of the fields table: `offset` counts from the object's first byte. #/
+export class Field {
+    val owner_type_id : uint32
+    val name_idx : uint32
+    val offset : uint32
+    val type_id : uint32
+    fn init(owner_type_id : uint32, name_idx : uint32, offset : uint32, type_id : uint32) var {
+        self.owner_type_id = owner_type_id
+        self.name_idx = name_idx
+        self.offset = offset
+        self.type_id = type_id
+    }
+}
+
+/#
+Bytes of a `K[]` value of type `type_id` (the loader's `kqvm_k_width`): a primitive (int8 to
+uint64, float32, float64, bool, char) its size, a pool offset (`POOL`) and a function
+reference (any user type id) 4; 0 for a type that cannot be a constant (`STRING`,
+`STR_VALUE`, `ADDRESS`, `WCHAR`, `ACTOR_REF`).
+#/
+export fn k_width(type_id : uint32) -> int32 {
+    if type_id == cast<uint32>(kqtc.format.sections.VmType.POOL) {
+        return 4
+    }
+    if type_id >= 0x100 {
+        return 4
+    }
+    if type_id > cast<uint32>(kqtc.format.sections.VmType.CHAR) {
+        return 0
+    }
+    return kqtc.format.sections.vm_value_size(type_id)
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+/# Writes one constant: its type id, then its value on the type's width. #/
+export fn encode_constant(var w : encoding.binary.BinaryWriter, c : Const) {
+    var width : int32 = k_width(c.type_id)
+    if width == 0 {
+        throw kqtc.format.errors.InvalidOperandException("a constant of type id {c.type_id} has no width")
+    }
+    w.put_u32(c.type_id)
+    if c.type_id == cast<uint32>(kqtc.format.sections.VmType.FLOAT32) {
+        w.put_f32(cast<float32>(c.float_value))
+    } else if c.type_id == cast<uint32>(kqtc.format.sections.VmType.FLOAT64) {
+        w.put_f64(c.float_value)
+    } else {
+        var v : uint64 = cast<uint64>(c.int_value)
+        var i : int32 = 0
+        while i < width {
+            w.put_u8(cast<uint8>(v & 0xFF))
+            v >>= 8
+            i = i + 1
+        }
+    }
+}
+
+/# Writes one function record. #/
+export fn encode_function(var w : encoding.binary.BinaryWriter, f : Func) {
+    if f.params.len() > 255 {
+        throw kqtc.format.errors.InvalidOperandException("a function has {f.params.len()} parameters, at most 255")
+    }
+    if f.constants.len() > 65_535 or f.tries.len() > 65_535 {
+        throw kqtc.format.errors.InvalidOperandException("a function has more than 65535 constants or tries")
+    }
+    w.put_u32(f.start)
+    w.put_u32(f.end)
+    w.put_u32(f.name_idx)
+    w.put_u32(f.return_type_id)
+    w.put_u8(cast<uint8>(f.params.len()))
+    w.put_u8(f.frame_size)
+    w.put_u16(f.flags)
+    w.put_u32(f.field_base)
+    var i : int32 = 0
+    while i < f.params.len() {
+        var p : Param = f.params[i]
+        w.put_u32(p.name_idx)
+        w.put_u32(p.type_id)
+        w.put_u8(p.slot)
+        i = i + 1
+    }
+    w.put_u32(cast<uint32>(f.locals.len()))
+    i = 0
+    while i < f.locals.len() {
+        var l : Local = f.locals[i]
+        w.put_u32(l.name_idx)
+        w.put_u32(l.type_id)
+        w.put_u8(l.slot)
+        w.put_u32(l.block_start)
+        w.put_u32(l.block_end)
+        i = i + 1
+    }
+    w.put_u16(cast<uint16>(f.constants.len()))
+    i = 0
+    while i < f.constants.len() {
+        encode_constant(w, f.constants[i])
+        i = i + 1
+    }
+    w.put_u16(cast<uint16>(f.tries.len()))
+    i = 0
+    while i < f.tries.len() {
+        var t : Try = f.tries[i]
+        w.put_u32(t.start)
+        w.put_u32(t.end)
+        w.put_u32(t.handler)
+        w.put_u32(t.finally_at)
+        w.put_u32(t.exception_type_id)
+        i = i + 1
+    }
+}
+
+/# Writes the functions table (the count is the section header's, not written here). #/
+export fn encode_functions(var w : encoding.binary.BinaryWriter, fns : array<Func>) {
+    var i : int32 = 0
+    while i < fns.len() {
+        encode_function(w, fns[i])
+        i = i + 1
+    }
+}
+
+/# Writes the fields table, its count first. #/
+export fn encode_fields(var w : encoding.binary.BinaryWriter, fields : array<Field>) {
+    w.put_u32(cast<uint32>(fields.len()))
+    var i : int32 = 0
+    while i < fields.len() {
+        var f : Field = fields[i]
+        w.put_u32(f.owner_type_id)
+        w.put_u32(f.name_idx)
+        w.put_u32(f.offset)
+        w.put_u32(f.type_id)
+        i = i + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+fn _need(r : encoding.binary.BinaryReader, bytes : int32) {
+    if r.remaining() < bytes {
+        throw kqtc.format.errors.UnexpectedEndOfFileException(r.position(), cast<uint64>(bytes))
+    }
+}
+
+/# Reads one constant. @throws InvalidOperandException on a type that cannot be a constant. #/
+export fn decode_constant(var r : encoding.binary.BinaryReader) -> Const {
+    _need(r, 4)
+    var type_id : uint32 = r.get_u32()
+    var width : int32 = k_width(type_id)
+    if width == 0 {
+        throw kqtc.format.errors.InvalidOperandException("a constant of type id {type_id} has no width")
+    }
+    _need(r, width)
+    var c : Const = Const(type_id)
+    if type_id == cast<uint32>(kqtc.format.sections.VmType.FLOAT32) {
+        c.float_value = cast<float64>(r.get_f32())
+    } else if type_id == cast<uint32>(kqtc.format.sections.VmType.FLOAT64) {
+        c.float_value = r.get_f64()
+    } else {
+        var v : uint64 = 0
+        var i : int32 = 0
+        while i < width {
+            v |= (cast<uint64>(r.get_u8()) << cast<uint64>(8 * i))
+            i = i + 1
+        }
+        // sign-extend the signed integers, as the VM loads them
+        var is_signed : bool = type_id == cast<uint32>(kqtc.format.sections.VmType.INT8) or type_id == cast<uint32>(kqtc.format.sections.VmType.INT16) or type_id == cast<uint32>(kqtc.format.sections.VmType.INT32)
+        if is_signed and width < 8 {
+            var sign : uint64 = cast<uint64>(1) << cast<uint64>(8 * width - 1)
+            if (v & sign) != 0 {
+                v |= (cast<uint64>(0xFFFF_FFFF_FFFF_FFFF) << cast<uint64>(8 * width))
+            }
+        }
+        c.int_value = cast<int64>(v)
+    }
+    return c
+}
+
+/# Reads one function record. #/
+export fn decode_function(var r : encoding.binary.BinaryReader) -> Func {
+    _need(r, 24)
+    var start : uint32 = r.get_u32()
+    var end : uint32 = r.get_u32()
+    var name_idx : uint32 = r.get_u32()
+    var ret : uint32 = r.get_u32()
+    var param_count : uint8 = r.get_u8()
+    var frame_size : uint8 = r.get_u8()
+    var flags : uint16 = r.get_u16()
+    var field_base : uint32 = r.get_u32()
+    if start > end {
+        throw kqtc.format.errors.InvalidOperandException("function {name_idx}: start {start} after end {end}")
+    }
+    if frame_size < param_count {
+        throw kqtc.format.errors.InvalidOperandException("function {name_idx}: frame of {frame_size} slots, {param_count} parameters")
+    }
+    var f : Func = Func(start, end, name_idx, ret, frame_size)
+    f.flags = flags
+    f.field_base = field_base
+    var pi : int32 = 0
+    while pi < cast<int32>(param_count) {
+        _need(r, 9)
+        var pn : uint32 = r.get_u32()
+        var pt : uint32 = r.get_u32()
+        var ps : uint8 = r.get_u8()
+        f.params.append(Param(pn, pt, ps))
+        pi = pi + 1
+    }
+    _need(r, 4)
+    var local_count : uint32 = r.get_u32()
+    var li : uint32 = 0
+    while li < local_count {
+        _need(r, 17)
+        var ln : uint32 = r.get_u32()
+        var lt : uint32 = r.get_u32()
+        var ls : uint8 = r.get_u8()
+        var lb : uint32 = r.get_u32()
+        var le : uint32 = r.get_u32()
+        f.locals.append(Local(ln, lt, ls, lb, le))
+        li = li + 1
+    }
+    _need(r, 2)
+    var kc : uint16 = r.get_u16()
+    var ki : int32 = 0
+    while ki < cast<int32>(kc) {
+        f.constants.append(decode_constant(r))
+        ki = ki + 1
+    }
+    _need(r, 2)
+    var tc : uint16 = r.get_u16()
+    var ti : int32 = 0
+    while ti < cast<int32>(tc) {
+        _need(r, 20)
+        var ts : uint32 = r.get_u32()
+        var te : uint32 = r.get_u32()
+        var th : uint32 = r.get_u32()
+        var tf : uint32 = r.get_u32()
+        var tx : uint32 = r.get_u32()
+        f.tries.append(Try(ts, te, th, tf, tx))
+        ti = ti + 1
+    }
+    return f
+}
+
+/# Reads `count` function records (the count is the section header's). #/
+export fn decode_functions(var r : encoding.binary.BinaryReader, count : uint32) -> array<Func> {
+    var fns : array<Func> = []
+    var i : uint32 = 0
+    while i < count {
+        fns.append(decode_function(r))
+        i = i + 1
+    }
+    return fns
+}
+
+/# Reads the fields table, its count first. #/
+export fn decode_fields(var r : encoding.binary.BinaryReader) -> array<Field> {
+    _need(r, 4)
+    var count : uint32 = r.get_u32()
+    var fields : array<Field> = []
+    var i : uint32 = 0
+    while i < count {
+        _need(r, 16)
+        var o : uint32 = r.get_u32()
+        var n : uint32 = r.get_u32()
+        var off : uint32 = r.get_u32()
+        var t : uint32 = r.get_u32()
+        fields.append(Field(o, n, off, t))
+        i = i + 1
+    }
+    return fields
+}
+
+// ---------------------------------------------------------------------------
+// The RTTI section of an executable or a library
+// ---------------------------------------------------------------------------
+
+/# A global flag: a `val` of a module, never written again once the module's `__init__` has run. #/
+export const GLOBAL_CONSTANT : uint8 = 0x01
+/# A global flag: its value is frozen by the module's `__init__` (a `val` of plain data). #/
+export const GLOBAL_FROZEN : uint8 = 0x02
+
+/# A global of the section: its offset in its segment, its type, its size, its flags, its name. #/
+export class Global {
+    val offset : uint32
+    val type_id : uint32
+    val size : uint32
+    val is_bss : bool
+    val name_idx : uint32
+    /# `GLOBAL_CONSTANT`, `GLOBAL_FROZEN`. #/
+    var flags : uint8
+    fn init(offset : uint32, type_id : uint32, size : uint32, is_bss : bool, name_idx : uint32) var {
+        self.offset = offset
+        self.type_id = type_id
+        self.size = size
+        self.is_bss = is_bss
+        self.name_idx = name_idx
+        self.flags = 0
+    }
+}
+
+/#
+An entry of the receivers table (the block `RCVR`, `doc/format/rtti.md` §9 bis): the
+method of a class that receives a signal (`handles`).
+#/
+export class Receiver {
+    /# The class that receives. #/
+    val class_type_id : uint32
+    /# The function that receives: its index in the functions table. #/
+    val function_index : uint32
+    /# The type that declares the signal: an interface, an actor interface or a class. #/
+    val signal_type_id : uint32
+    /# The signal's rank among the signals of that type, in declaration order. #/
+    val signal_rank : uint32
+    fn init(class_type_id : uint32, function_index : uint32, signal_type_id : uint32, signal_rank : uint32) var {
+        self.class_type_id = class_type_id
+        self.function_index = function_index
+        self.signal_type_id = signal_type_id
+        self.signal_rank = signal_rank
+    }
+}
+
+/#
+An entry of the block `fsig` (`doc/format/rtti.md` §9 bis): the signature of a function value
+a member of a type holds. The value is stored as `__nx_funcobj` (an environment, a code);
+the entry gives it the `FUNCTION` type of its parameters and result.
+#/
+export class FnSig {
+    /# The type that holds the value: a struct, a class, a tuple, an array, a map's pair, a variant. #/
+    val owner_type_id : uint32
+    /# Which member of it: a field's or a tuple element's rank, 0 for an array's element, 1 for a map's value, an arm's rank. #/
+    val member : uint32
+    /# The value's signature: a type of kind `FUNCTION`, shared by every member of that signature. #/
+    val function_type_id : uint32
+    fn init(owner_type_id : uint32, member : uint32, function_type_id : uint32) var {
+        self.owner_type_id = owner_type_id
+        self.member = member
+        self.function_type_id = function_type_id
+    }
+}
+
+/# The tag of the block of the signatures of function values (`rtti.md` §9 bis), optional: written when a type holds one. #/
+export const BLOCK_FN_SIGS : string = "fsig"
+
+/#
+The content of a block `fsig`: `count:u32`, then per entry its owner type, member and function
+type, sorted by owner then member -- one content for one set of entries, whoever noted them first.
+#/
+export fn encode_fn_sigs(sigs : array<FnSig>) -> array<uint8> {
+    var sorted : array<FnSig> = []
+    for var e in sigs {
+        var at : int32 = sorted.len()
+        while at > 0 and (sorted[at - 1].owner_type_id > e.owner_type_id or (sorted[at - 1].owner_type_id == e.owner_type_id and sorted[at - 1].member > e.member)) {
+            at = at - 1
+        }
+        sorted.insert(at, e)
+    }
+    var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+    w.put_u32(cast<uint32>(sorted.len()))
+    for var e in sorted {
+        w.put_u32(e.owner_type_id)
+        w.put_u32(e.member)
+        w.put_u32(e.function_type_id)
+    }
+    return w.bytes()
+}
+
+/# The entries of a block `fsig`'s content. @throws FormatError on one that runs past its length. #/
+export fn decode_fn_sigs(content : array<uint8>) -> array<FnSig> {
+    var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(content, encoding.binary.Endian.LITTLE)
+    var out : array<FnSig> = []
+    if r.remaining() < 4 {
+        throw kqtc.format.errors.FormatError("the block fsig has no count")
+    }
+    var count : uint32 = r.get_u32()
+    if cast<int64>(count) * 12 > cast<int64>(r.remaining()) {
+        throw kqtc.format.errors.FormatError("the block fsig runs past its length")
+    }
+    var i : uint32 = 0
+    while i < count {
+        var owner : uint32 = r.get_u32()
+        var member : uint32 = r.get_u32()
+        out.append(FnSig(owner, member, r.get_u32()))
+        i = i + 1
+    }
+    return out
+}
+
+/#
+An entry of the block `tnam` (`doc/format/rtti.md` §9 quater): the name the source writes for a
+type whose registry name is flattened (`net.TcpStream` for `net_TcpStream`). It is for display
+only: nothing joins or looks a type up by it.
+#/
+export class WrittenName {
+    /# The type: a class, an interface, a struct, an enum, a typedef or a variant of the registry. #/
+    val type_id : uint32
+    /# The name the source writes. #/
+    val name : string
+    fn init(type_id : uint32, name : string) var {
+        self.type_id = type_id
+        self.name = name
+    }
+}
+
+/# The tag of the block of the written names of types (`rtti.md` §9 quater), optional: written when a type has one. #/
+export const BLOCK_WRITTEN_NAMES : string = "tnam"
+
+/# The longest written name a block holds, in bytes. #/
+export const WRITTEN_NAME_MAX : int32 = 1024
+
+/# The entries `names` sorted by type id, one per type (the first given wins). #/
+export fn sorted_written_names(names : array<WrittenName>) -> array<WrittenName> {
+    var sorted : array<WrittenName> = []
+    for var e in names {
+        var at : int32 = sorted.len()
+        while at > 0 and sorted[at - 1].type_id > e.type_id {
+            at = at - 1
+        }
+        if at > 0 and sorted[at - 1].type_id == e.type_id {
+            continue
+        }
+        sorted.insert(at, e)
+    }
+    return sorted
+}
+
+/# The content of a block `tnam`: `count:u32`, then per entry its type id and its name's index in `pool`, by increasing type id. #/
+export fn encode_written_names(names : array<WrittenName>, pool : kqtc.format.strings.StringPool) -> array<uint8> {
+    var sorted : array<WrittenName> = kqtc.format.rtti.sorted_written_names(names)
+    var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+    w.put_u32(cast<uint32>(sorted.len()))
+    for var e in sorted {
+        w.put_u32(e.type_id)
+        w.put_u32(pool.index_of(e.name))
+    }
+    return w.bytes()
+}
+
+/# The entries of a block `tnam`'s content, their names read from `pool`. @throws FormatError on one that runs past its length or is out of order. #/
+export fn decode_written_names(content : array<uint8>, pool : kqtc.format.strings.StringPool) -> array<WrittenName> {
+    var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(content, encoding.binary.Endian.LITTLE)
+    var out : array<WrittenName> = []
+    if r.remaining() < 4 {
+        throw kqtc.format.errors.FormatError("the block tnam has no count")
+    }
+    var count : uint32 = r.get_u32()
+    if cast<int64>(count) * 8 > cast<int64>(r.remaining()) {
+        throw kqtc.format.errors.FormatError("the block tnam runs past its length")
+    }
+    var i : uint32 = 0
+    while i < count {
+        var id : uint32 = r.get_u32()
+        if out.len() > 0 and id <= out[out.len() - 1].type_id {
+            throw kqtc.format.errors.FormatError("the block tnam is not in increasing order")
+        }
+        out.append(WrittenName(id, pool.get(r.get_u32())))
+        i = i + 1
+    }
+    return out
+}
+
+/# The tag of the imports block. #/
+export const BLOCK_IMPORTS : string = "IMPT"
+/# The tag of the receivers block. #/
+export const BLOCK_RECEIVERS : string = "RCVR"
+/# The tag of the block of exclusive classes (`rtti.md` §9 bis), required: written only when the unit has one. #/
+export const BLOCK_EXCLUSIVES : string = "XCLS"
+/# The tag of the block of the types a dynamic library owns (`rtti.md` §9 bis), required: written by the linker into every `.kqd`. #/
+export const BLOCK_OWNED : string = "OWNT"
+/# The kind of an entry of `XCLS`: an exclusive class (never copied nor serialized, given by `mov`). #/
+export const EXCLUSIVE_KIND : uint8 = 1
+
+/#
+Whether a block of tag `tag` is required: its first character is an uppercase
+letter. A reader refuses a required block it does not know and skips an optional one.
+#/
+export fn is_required_block(tag : string) -> bool {
+    var first : uint8 = tag.encode_utf8()[0]
+    return first >= 0x41 and first <= 0x5A
+}
+
+/#
+The RTTI section (`doc/format/rtti.md`: the globals and the pool constants, then the
+functions table and the fields table, then the tagged blocks):
+
+  magic "RTTI" | globals_count u32 | functions_count u32 | pool_constants_count u32
+  string pool | type registry (kqtc.format.types) | globals × (offset, type_id, size,
+  segment u8, name_idx) | pool constants × (offset, type_id) | functions | fields
+  blocks × (tag: 4 ASCII bytes, length u32, content) up to the end of the section
+
+The blocks this module knows: `IMPT`, the imports of an executable (`kqx.md` §8.1),
+kept as its content; `RCVR`, the receivers table, always written (empty without a
+receiver); `XCLS`, the exclusive classes; `OWNT`, the types a dynamic library owns.
+
+The names of every table index `pool`.
+#/
+export class Section {
+    var pool : kqtc.format.strings.StringPool
+    var types : kqtc.format.types.TypeTable
+    var globals : array<Global>
+    var pool_offsets : array<uint32>
+    var pool_types : array<uint32>
+    var functions : array<Func>
+    var fields : array<Field>
+    /# The content of the imports block; empty for none, and then no block is written. #/
+    var imports : array<uint8>
+    var receivers : array<Receiver>
+    /# The type ids of the exclusive classes, for the block `XCLS`; empty for none, and then no block is written. #/
+    var exclusives : array<uint32>
+    /# Whether the section has the block `OWNT`: a dynamic library's, written by the linker. #/
+    var has_owned : bool
+    /# The type ids, increasing, that the library defines (`OWNT`): the types of its own modules, each a set of
+       its own at each load; the types it only names, and those of the static libraries linked into it, are not listed. #/
+    var owned : array<uint32>
+    /# The signatures of the function values types hold (`fsig`); empty for none, and then no block is written. #/
+    var fn_sigs : array<FnSig>
+    /# The written names of types (`tnam`); empty for none, and then no block is written. #/
+    var written_names : array<WrittenName>
+
+    fn init() var {
+        self.pool = kqtc.format.strings.StringPool()
+        self.types = kqtc.format.types.TypeTable()
+        self.globals = []
+        self.pool_offsets = []
+        self.pool_types = []
+        self.functions = []
+        self.fields = []
+        self.imports = []
+        self.receivers = []
+        self.exclusives = []
+        self.has_owned = false
+        self.owned = []
+        self.fn_sigs = []
+        self.written_names = []
+    }
+
+    /# Encode the section; the type registry's strings are added to the pool first. #/
+    fn encode() var -> array<uint8> {
+        var i : int32 = 0
+        while i < self.types.types.len() {
+            kqtc.format.types.add_type_strings(self.pool, self.types.types[i])
+            i = i + 1
+        }
+        for var e in self.written_names {
+            self.pool.add(e.name)
+        }
+        var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        w.put_u8(0x52)
+        w.put_u8(0x54)
+        w.put_u8(0x54)
+        w.put_u8(0x49)
+        w.put_u32(cast<uint32>(self.globals.len()))
+        w.put_u32(cast<uint32>(self.functions.len()))
+        w.put_u32(cast<uint32>(self.pool_offsets.len()))
+        self.pool.encode(w)
+        w.put_u32(cast<uint32>(self.types.types.len()))
+        i = 0
+        while i < self.types.types.len() {
+            kqtc.format.types.encode_type(w, self.pool, self.types.types[i])
+            i = i + 1
+        }
+        i = 0
+        while i < self.globals.len() {
+            var g : Global = self.globals[i]
+            w.put_u32(g.offset)
+            w.put_u32(g.type_id)
+            w.put_u32(g.size)
+            if g.is_bss {
+                w.put_u8(1)
+            } else {
+                w.put_u8(0)
+            }
+            w.put_u8(g.flags)
+            w.put_u32(g.name_idx)
+            i = i + 1
+        }
+        i = 0
+        while i < self.pool_offsets.len() {
+            w.put_u32(self.pool_offsets[i])
+            w.put_u32(self.pool_types[i])
+            i = i + 1
+        }
+        encode_functions(w, self.functions)
+        encode_fields(w, self.fields)
+        if self.imports.len() > 0 {
+            _put_block(w, BLOCK_IMPORTS, self.imports)
+        }
+        var rcvr : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+        rcvr.put_u32(cast<uint32>(self.receivers.len()))
+        for var e in self.receivers {
+            rcvr.put_u32(e.class_type_id)
+            rcvr.put_u32(e.function_index)
+            rcvr.put_u32(e.signal_type_id)
+            rcvr.put_u32(e.signal_rank)
+        }
+        _put_block(w, BLOCK_RECEIVERS, rcvr.bytes())
+        if self.exclusives.len() > 0 {
+            // `count:u32`, then per class its type id and its kind
+            var xcls : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+            xcls.put_u32(cast<uint32>(self.exclusives.len()))
+            for var id in self.exclusives {
+                xcls.put_u32(id)
+                xcls.put_u8(EXCLUSIVE_KIND)
+            }
+            _put_block(w, BLOCK_EXCLUSIVES, xcls.bytes())
+        }
+        if self.has_owned {
+            // `count:u32`, then the type ids in increasing order
+            var ownt : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+            ownt.put_u32(cast<uint32>(self.owned.len()))
+            for var id in self.owned {
+                ownt.put_u32(id)
+            }
+            _put_block(w, BLOCK_OWNED, ownt.bytes())
+        }
+        if self.fn_sigs.len() > 0 {
+            _put_block(w, BLOCK_FN_SIGS, kqtc.format.rtti.encode_fn_sigs(self.fn_sigs))
+        }
+        if self.written_names.len() > 0 {
+            _put_block(w, BLOCK_WRITTEN_NAMES, kqtc.format.rtti.encode_written_names(self.written_names, self.pool))
+        }
+        return w.bytes()
+    }
+
+    /# Decode a section. @throws FormatError on a malformed one. #/
+    static fn decode(bytes : array<uint8>) -> Section {
+        var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(bytes, encoding.binary.Endian.LITTLE)
+        var s : Section = Section()
+        if r.remaining() < 16 {
+            throw kqtc.format.errors.UnexpectedEndOfFileException(0, 16)
+        }
+        var tag : string = r.get_bytes(4).from_utf8()
+        if tag != "RTTI" {
+            throw kqtc.format.errors.InvalidMagicException("RTTI", tag)
+        }
+        var n_globals : uint32 = r.get_u32()
+        var n_functions : uint32 = r.get_u32()
+        var n_pool : uint32 = r.get_u32()
+        s.pool = kqtc.format.strings.StringPool.decode(r)
+        s.types = kqtc.format.types.TypeTable.decode(r, s.pool, false)
+        var i : uint32 = 0
+        while i < n_globals {
+            _need(r, 18)
+            var off : uint32 = r.get_u32()
+            var t : uint32 = r.get_u32()
+            var size : uint32 = r.get_u32()
+            var seg : uint8 = r.get_u8()
+            var flags : uint8 = r.get_u8()
+            var name : uint32 = r.get_u32()
+            var g : Global = Global(off, t, size, seg != 0, name)
+            g.flags = flags
+            s.globals.append(g)
+            i = i + 1
+        }
+        i = 0
+        while i < n_pool {
+            _need(r, 8)
+            s.pool_offsets.append(r.get_u32())
+            s.pool_types.append(r.get_u32())
+            i = i + 1
+        }
+        s.functions = decode_functions(r, n_functions)
+        s.fields = decode_fields(r)
+        while r.remaining() > 0 {
+            _need(r, 8)
+            var block : string = r.get_bytes(4).from_utf8()
+            var length : uint32 = r.get_u32()
+            _need(r, cast<int32>(length))
+            var end : uint64 = r.position() + cast<uint64>(length)
+            if block == BLOCK_IMPORTS {
+                s.imports = r.get_bytes(cast<uint64>(length))
+            } else if block == BLOCK_RECEIVERS {
+                _need(r, 4)
+                var count : uint32 = r.get_u32()
+                i = 0
+                while i < count {
+                    _need(r, 16)
+                    var c : uint32 = r.get_u32()
+                    var f : uint32 = r.get_u32()
+                    var t : uint32 = r.get_u32()
+                    s.receivers.append(Receiver(c, f, t, r.get_u32()))
+                    i = i + 1
+                }
+                if r.position() > end {
+                    throw kqtc.format.errors.FormatError("RTTI section: the block RCVR runs past its length")
+                }
+            } else if block == BLOCK_EXCLUSIVES {
+                _need(r, 4)
+                var count : uint32 = r.get_u32()
+                i = 0
+                while i < count {
+                    _need(r, 5)
+                    s.exclusives.append(r.get_u32())
+                    _ = r.get_u8()
+                    i = i + 1
+                }
+            } else if block == BLOCK_OWNED {
+                _need(r, 4)
+                var count : uint32 = r.get_u32()
+                s.has_owned = true
+                i = 0
+                while i < count {
+                    _need(r, 4)
+                    var id : uint32 = r.get_u32()
+                    if s.owned.len() > 0 and id <= s.owned[s.owned.len() - 1] {
+                        throw kqtc.format.errors.FormatError("RTTI section: the block OWNT is not in increasing order")
+                    }
+                    s.owned.append(id)
+                    i = i + 1
+                }
+            } else if block == BLOCK_FN_SIGS {
+                s.fn_sigs = kqtc.format.rtti.decode_fn_sigs(r.get_bytes(cast<uint64>(length)))
+            } else if block == BLOCK_WRITTEN_NAMES {
+                s.written_names = kqtc.format.rtti.decode_written_names(r.get_bytes(cast<uint64>(length)), s.pool)
+            } else if kqtc.format.rtti.is_required_block(block) {
+                throw kqtc.format.errors.FormatError("RTTI section: a required block this reader does not know: {block}")
+            }
+            // A block known or not is left at its end: a block may grow at its end.
+            r.seek(end)
+        }
+        return s
+    }
+}
+
+/# A block of the section: its tag, the length of its content, its content. #/
+fn _put_block(var w : encoding.binary.BinaryWriter, tag : string, content : array<uint8>) {
+    w.put_bytes(tag.encode_utf8())
+    w.put_u32(cast<uint32>(content.len()))
+    w.put_bytes(content)
+}

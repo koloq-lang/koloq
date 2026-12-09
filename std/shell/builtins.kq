@@ -1,0 +1,379 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module shell
+
+/#
+Interactive shell engine, REPL, and command execution framework.
+Provides line editing with history, completion, live syntax highlighting,
+UNIX man-style formatted help pages with interactive pager, and command
+pipelines with I/O redirection and external process execution fallback.
+@since 1.0
+#/
+
+#require(library="base.kqs")
+#require(library="stdext.kqs")
+#require(library="io.kqs")
+#require(library="os.kqs")
+#require(library="fs.kqs")
+#require(library="path.kqs")
+#require(library="env.kqs")
+#require(library="time.kqs")
+#require(library="text.kqs")
+#require(library="term.kqs")
+#require(library="cli.kqs")
+#require(library="process.kqs")
+#require(library="convert.kqs")
+#require(library="collections.kqs")
+
+import root
+import stdext
+import term
+import process
+import os.signal
+import cli
+import fs
+import path
+import env
+import os
+import io
+import io.stream
+import io.file
+import text
+import collections
+import time
+import convert
+
+// ---------------------------------------------------------------------------
+// Builtin Commands
+// ---------------------------------------------------------------------------
+
+class HelpCmd extends Command {
+    fn init() var {
+        super.init("help", "Displays command manuals and index", "help [command]", "Navigation")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        if ctx.args.len() < 2 {
+            HelpPager.display(HelpFormatter.format_index(ctx.shell.commands), "Help Index")
+            return 0
+        }
+        var target : string = ctx.args[1]
+        if ctx.shell.commands.contains(target) {
+            var c : Command = ctx.shell.commands[target]
+            HelpPager.display(HelpFormatter.format_command_help(c, true), "Help: " + target)
+            return 0
+        }
+        ctx.eprintln("help: no help topics match '" + target + "'")
+        return 1
+    }
+}
+
+class CdCmd extends Command {
+    fn init() var {
+        super.init("cd", "Changes current working directory", "cd [directory]", "Navigation")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        var target : string = ""
+        if ctx.args.len() < 2 or ctx.args[1] == "~" {
+            target = _user_home()
+        } else if ctx.args[1] == "-" {
+            target = ctx.shell.get_var("OLDPWD", "")
+            if target.is_empty() {
+                ctx.eprintln("cd: OLDPWD not set")
+                return 1
+            }
+            ctx.println(target)
+        } else {
+            target = ctx.args[1]
+        }
+
+        if target.starts_with("~") {
+            target = _user_home() + target.substring(1, target.len())
+        }
+
+        var old_pwd : string = fs.cwd()
+        try {
+            fs.chdir(target)
+            ctx.shell.set_var("OLDPWD", old_pwd)
+            ctx.shell.set_var("PWD", fs.cwd())
+            return 0
+        } catch (e : root.Exception) {
+            ctx.eprintln("cd: no such file or directory: " + target)
+            return 1
+        }
+    }
+}
+
+class PwdCmd extends Command {
+    fn init() var {
+        super.init("pwd", "Prints current working directory path", "pwd", "Navigation")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        ctx.println(fs.cwd())
+        return 0
+    }
+}
+
+class ExitCmd extends Command {
+    fn init() var {
+        super.init("exit", "Exits the interactive shell session", "exit [code]", "General")
+    }
+
+    override fn execute(ctx : CommandContext) -> int32 {
+        var code : int32 = 0
+        if ctx.args.len() > 1 {
+            try {
+                code = ctx.args[1].parse_int32()
+            } catch (e : root.Exception) {
+                code = 0
+            }
+        }
+        throw ExitRequestedException(code)
+    }
+}
+
+class ClearCmd extends Command {
+    fn init() var {
+        super.init("clear", "Clears terminal screen", "clear", "General")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        ctx.print(term.clear_screen() + term.cursor_to(1, 1))
+        return 0
+    }
+}
+
+class HistoryCmd extends Command {
+    fn init() var {
+        super.init("history", "Prints or clears command history", "history [-c] [-n count]", "General")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        if ctx.args.len() > 1 and ctx.args[1] == "-c" {
+            ctx.shell.reader.history.clear()
+            return 0
+        }
+        var n : int32 = ctx.shell.reader.history.entries.len()
+        var i : int32 = 0
+        if ctx.args.len() > 1 and ctx.args[1] == "-n" {
+            var count : int32 = -1
+            if ctx.args.len() > 2 {
+                try {
+                    count = ctx.args[2].parse_int32()
+                } catch (e : root.Exception) {
+                    count = -1
+                }
+            }
+            if count < 0 {
+                ctx.eprintln("history: -n needs a count of 0 or more")
+                return 2
+            }
+            if count < n {
+                i = n - count
+            }
+        }
+        while i < n {
+            var idx : int32 = i + 1
+            var num_str : string = idx.to_string().pad_left(4, ' ')
+            ctx.println(num_str + "  " + ctx.shell.reader.history.entries[i].command)
+            i = i + 1
+        }
+        return 0
+    }
+}
+
+class AliasCmd extends Command {
+    fn init() var {
+        super.init("alias", "Defines or prints command aliases", "alias [name=value]", "General")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        if ctx.args.len() < 2 {
+            var k : string
+            for k in ctx.shell.aliases.keys() {
+                ctx.println("alias " + k + "='" + ctx.shell.aliases[k] + "'")
+            }
+            return 0
+        }
+        var arg : string = ctx.args[1]
+        if arg.contains("=") {
+            var parts : array<string> = arg.split("=")
+            var name : string = parts[0]
+            var target : string = parts[1]
+            ctx.shell.set_alias(name, target)
+        } else {
+            if ctx.shell.aliases.contains(arg) {
+                ctx.println("alias " + arg + "='" + ctx.shell.aliases[arg] + "'")
+            } else {
+                ctx.eprintln("alias: " + arg + " not found")
+                return 1
+            }
+        }
+        return 0
+    }
+}
+
+class UnaliasCmd extends Command {
+    fn init() var {
+        super.init("unalias", "Removes an existing command alias", "unalias <name>", "General")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        if ctx.args.len() < 2 {
+            ctx.eprintln("unalias: argument required")
+            return 1
+        }
+        var name : string = ctx.args[1]
+        if ctx.shell.aliases.contains(name) {
+            ctx.shell.remove_alias(name)
+            return 0
+        }
+        ctx.eprintln("unalias: " + name + ": not found")
+        return 1
+    }
+}
+
+class SourceCmd extends Command {
+    fn init() var {
+        super.init("source", "Executes commands from a script file in current shell", "source <path>", "General")
+        self.add_alias(".")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        if ctx.args.len() < 2 {
+            ctx.eprintln("source: filename argument required")
+            return 1
+        }
+        return ctx.shell.eval_file(ctx.args[1])
+    }
+}
+
+class WhichCmd extends Command {
+    fn init() var {
+        super.init("which", "Locates a command or identifies its alias/builtin type", "which <name>", "General")
+        self.add_alias("type")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        if ctx.args.len() < 2 {
+            ctx.eprintln("which: missing argument")
+            return 1
+        }
+        var target : string = ctx.args[1]
+        if ctx.shell.aliases.contains(target) {
+            ctx.println(target + ": aliased to " + ctx.shell.aliases[target])
+            return 0
+        }
+        if ctx.shell.commands.contains(target) {
+            ctx.println(target + ": shell built-in command")
+            return 0
+        }
+        var found : string = _which(target)
+        if not found.is_empty() {
+            ctx.println(found)
+            return 0
+        }
+        ctx.eprintln(target + " not found")
+        return 1
+    }
+}
+
+class EnvCmd extends Command {
+    fn init() var {
+        super.init("env", "Lists environment and shell variables", "env", "System")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        var keys : array<string> = os.env_keys()
+        var k : string
+        for k in keys {
+            ctx.println(k + "=" + os.get_env(k))
+        }
+        for k in ctx.shell.local_vars.keys() {
+            if not os.has_env(k) {
+                ctx.println(k + "=" + ctx.shell.local_vars[k])
+            }
+        }
+        return 0
+    }
+}
+
+class ExportCmd extends Command {
+    fn init() var {
+        super.init("export", "Sets and exports environment variables to child processes", "export [KEY=VALUE]", "System")
+        self.add_alias("set")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        if ctx.args.len() < 2 {
+            var keys : array<string> = os.env_keys()
+            var k : string
+            for k in keys {
+                ctx.println("export " + k + "=\"" + os.get_env(k) + "\"")
+            }
+            return 0
+        }
+        var arg : string = ctx.args[1]
+        if arg.contains("=") {
+            var parts : array<string> = arg.split("=")
+            var k : string = parts[0]
+            var v_val : string = parts[1]
+            os.set_env(k, v_val)
+            ctx.shell.set_var(k, v_val)
+            return 0
+        }
+        ctx.shell.set_var(arg, "")
+        return 0
+    }
+}
+
+class UnsetCmd extends Command {
+    fn init() var {
+        super.init("unset", "Unsets a shell or environment variable", "unset <KEY>", "System")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        if ctx.args.len() < 2 {
+            ctx.eprintln("unset: argument required")
+            return 1
+        }
+        var k : string = ctx.args[1]
+        if ctx.shell.local_vars.contains(k) {
+            ctx.shell.remove_var(k)
+        }
+        return 0
+    }
+}
+
+class TimeCmd extends Command {
+    fn init() var {
+        super.init("time", "Measures execution duration of a command pipeline", "time <command...>", "Tools")
+    }
+
+    override fn execute(var ctx : CommandContext) -> int32 {
+        if ctx.args.len() < 2 {
+            ctx.eprintln("time: command argument required")
+            return 1
+        }
+        var sub_args : array<string> = []
+        var i : int32 = 1
+        while i < ctx.args.len() {
+            sub_args.append(ctx.args[i])
+            i = i + 1
+        }
+        var sub_line : string = sub_args.join(" ")
+        var t0 : time.Instant = time.monotonic()
+        var code : int32 = ctx.shell.eval(sub_line)
+        var dur : time.Duration = t0.elapsed()
+        var elapsed : int64 = dur.as_millis()
+
+        var sec : int64 = elapsed / 1000
+        var ms : int64 = elapsed - (sec * 1000)
+        var ms_s : string = ms.to_string().pad_left(3, '0')
+        ctx.eprintln("\nreal: " + sec.to_string() + "." + ms_s + "s")
+        return code
+    }
+}
+

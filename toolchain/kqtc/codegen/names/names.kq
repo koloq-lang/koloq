@@ -1,0 +1,866 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The names of the symbols of an object file: the virtual machine has no scopes,
+so a declaration is named by what it is declared in -- its modules, its class,
+its function, its blocks -- joined by `_`, a member of a class after `@`.
+
+- a function ends with a key made from its signature (`_s<hash>`), the same in
+  every unit that names it; a generic function, never named outside its unit,
+  with its number;
+- a declaration a library gives a name of its own (its external key) has that
+  name, alone, unless the name asked for is the internal one;
+- a type without a name of its own -- an array, a pointer, a tuple, a map... --
+  is numbered in the order the generation meets it (`array#3`), by what it is
+  made of.
+
+The rules are those every unit of a program names its
+symbols by: the linker joins units by these names.
+
+@since 1.0
+#/
+module kqtc.codegen.names
+
+import kqtc.frontend.ast
+import kqtc.frontend.sema
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+
+/#
+The signature keys hashed so far, by the text of the signature: shared by the
+units of a build (`UnitOptions.hashes`), which name the same library functions.
+#/
+export class SignatureHashes {
+    var _hash : Blake2b
+    var _keys : map<string, string>
+
+    fn init() var {
+        self._hash = Blake2b()
+        self._keys = {}
+    }
+
+    /# The key of the signature written `text`: `s` and ten hexadecimal digits of its hash. #/
+    fn key(text : string) var -> string {
+        if text in self._keys {
+            return self._keys[text]
+        }
+        var key : string = "s" + self._hash.hex(text, 5)
+        self._keys[text] = key
+        return key
+    }
+}
+
+/# The names of the symbols of one unit: the numbers given to its unnamed types. #/
+export class Names {
+    /# The signature keys, shared with the other units of the build when it gives them. #/
+    var hashes : SignatureHashes
+    /# What a type without a name is made of -> the name it was given. #/
+    var _numbered : map<string, string>
+    var _next : int32
+    /# The signature key of each function it was asked for. #/
+    var _keys : map<int32, string>
+    /# The block the variable of a `catch` clause or of a `for var` loop is declared in. #/
+    var _owners : map<int32, int32>
+    var _owners_known : bool
+    /# The type each function of an extension was declared for. #/
+    var _extended : map<int32, int32>
+    /# The name of each declaration asked for: internal ones, and the others. #/
+    var _internal_names : map<int32, string>
+    var _names : map<int32, string>
+
+    fn init() var {
+        self._extended = {}
+        self._internal_names = {}
+        self._names = {}
+        self._owners = {}
+        self._owners_known = false
+        self.hashes = SignatureHashes()
+        self._numbered = {}
+        self._next = 1
+        self._keys = {}
+    }
+
+    /# The name of the declaration `n`: the internal one with `internal`, whatever name a library gave it. #/
+    fn of(s : kqtc.frontend.sema.Sema, n : int32, internal : bool) var -> string {
+        if internal and n in self._internal_names {
+            return self._internal_names[n]
+        }
+        if not internal and n in self._names {
+            return self._names[n]
+        }
+        var parts : array<string> = []
+        self._parts(s, n, internal, parts)
+        var name : string = kqtc.codegen.names._joined(parts)
+        if internal {
+            self._internal_names[n] = name
+        } else {
+            self._names[n] = name
+        }
+        return name
+    }
+
+    /#
+     The name of the function or method `f` before its signature key: its own, or for an
+     explicit method (`fn cart_api.v2.CartApi.total()`) the name of its interface's type
+     then `.` and its own (`cart_api_v2_CartApi.total`), the name the virtual machine
+     looks for when it fills that interface's table.
+    #/
+    fn method_name(s : kqtc.frontend.sema.Sema, f : int32, internal : bool) var -> string {
+        if kqtc.frontend.sema.is_explicit(s, f) and s.explicit_for.contains(f) and s.explicit_for[f] >= 0 {
+            return self.of(s, s.explicit_for[f], internal) + "." + kqtc.frontend.sema.explicit_short_name(s, f)
+        }
+        return s.name_of(f)
+    }
+
+    /# The function `f` is a function of an extension of the type `t`: it is named after it from now on. #/
+    fn extending(f : int32, t : int32) var {
+        self._extended[f] = t
+        // The names given so far may hold the one it had.
+        self._internal_names = {}
+        self._names = {}
+    }
+
+    /#
+     The prefix of the function `f` of an extension of the type `t`: the type's full name,
+     without the modules `f` is declared in when the type is of them (an extension in
+     `geo` on `geo.Shape` gives `Shape_`, on `geo.shapes.Shape` `shapes_Shape_`, on
+     `other.Shape` `other_Shape_`), then `_`.
+    #/
+    fn _extension_prefix(s : kqtc.frontend.sema.Sema, f : int32, t : int32, internal : bool) var -> string {
+        var full : string = self._type_symbol(s, t, internal)
+        var up : int32 = self.parent_of(s, f)
+        while up >= 0 and s.tree.kinds[up] != kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            up = self.parent_of(s, up)
+        }
+        if up >= 0 {
+            var home : string = self.of(s, up, internal) + "_"
+            if full.starts_with(home) and full.len() > home.len() {
+                full = full.substring(home.len(), full.len())
+            }
+        }
+        return full + "_"
+    }
+
+    /# The name of the type of a list of `size` values written for an array of `element`. #/
+    fn of_list(s : kqtc.frontend.sema.Sema, element : int32, size : int32) var -> string {
+        return self._number("list_" + self._element(s, element, false) + "_{size}", "list")
+    }
+
+    /# The name of the resolved type `t`. #/
+    fn of_type(s : kqtc.frontend.sema.Sema, t : int32, internal : bool) var -> string {
+        return self._type_symbol(s, t, internal)
+    }
+
+    /#
+     The key of the signature of the function, operator or constructor `f`:
+     `s` and ten hexadecimal digits from the types of its type arguments, of
+     its parameters and of what it returns; the number of a generic function.
+    #/
+    fn signature_key(s : kqtc.frontend.sema.Sema, f : int32) var -> string {
+        if f in self._keys {
+            return self._keys[f]
+        }
+        var key : string = ""
+        if s.tree.kinds[f] != kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR and (s.tree.child(f, kqtc.frontend.ast.Role.TYPE_PARAMS) >= 0 or kqtc.codegen.names.keeps_type_params(s, f)) {
+            // A generic function has its number; none before it is given one.
+            key = "None"
+            if s.fn_ids.contains(f) {
+                key = "{s.fn_ids[f]}"
+            }
+        } else {
+            var text : string = ""
+            var count : int32 = 0
+            // A function of an extension made for a type from a generic one (`sort()` of
+            // `array<T>`, made for `array<string>`): its receiver's type is part of its
+            // signature, else two instances with the same parameters share one name.
+            var up : int32 = s.tree.parents[f]
+            while up >= 0 and s.tree.kinds[up] == kqtc.frontend.ast.NodeKind.BLOCK {
+                up = s.tree.parents[up]
+            }
+            if up >= 0 and s.tree.kinds[up] == kqtc.frontend.ast.NodeKind.EXTENSION_DECL and s.ext_instance.contains(up) and s.type_in(s.decl_type, up) >= 0 {
+                text = "@" + self._stable(s, s.type_in(s.decl_type, up))
+                // Made from the template of a module when another place gives the type a
+                // method of that name: the module is part of it, the two are two functions.
+                var tag : string = kqtc.frontend.sema.instance_origin_tag(s, f)
+                if tag.len() > 0 {
+                    text = text + "#" + tag
+                }
+                count = 1
+            }
+            if s.instance_bound.contains(f) {
+                for var bound in s.instance_bound[f] {
+                    text = kqtc.codegen.names._bar(text, count) + "<" + self._stable(s, bound)
+                    count = count + 1
+                }
+            }
+            for var arg in s.tree.children(f, kqtc.frontend.ast.Role.ARGUMENTS) {
+                text = kqtc.codegen.names._bar(text, count) + self._stable(s, s.type_in(s.decl_type, arg))
+                count = count + 1
+            }
+            if s.tree.kinds[f] == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+                // A constructor returns its class.
+                text = kqtc.codegen.names._bar(text, count) + "->" + self.of(s, kqtc.codegen.names.class_of(s, f), true)
+            } else if s.fn_return.contains(f) and s.fn_return[f] >= 0 {
+                text = kqtc.codegen.names._bar(text, count) + "->" + self._stable(s, s.fn_return[f])
+            }
+            key = self.hashes.key(text)
+        }
+        self._keys[f] = key
+        return key
+    }
+
+    // ----- declarations -----
+
+    /# The names `n` is named with, outermost first (`get_name_parts`). #/
+    fn _parts(s : kqtc.frontend.sema.Sema, n : int32, internal : bool, var parts : array<string>) var {
+        if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.LAMBDA {
+            // A lambda is a function of its module: named after it alone, not after what it is written in.
+            var up : int32 = self.parent_of(s, n)
+            while up >= 0 and s.tree.kinds[up] != kqtc.frontend.ast.NodeKind.MODULE_DECL {
+                up = self.parent_of(s, up)
+            }
+            // Not one a library carries as source: named as the unit names its own.
+            if up >= 0 and not s.external.contains(up) {
+                self._parts(s, up, internal, parts)
+            } else if up >= 0 {
+                // One of a generic a library carries as source, made here with an
+                // instance of it: named after that instance. Two units that make
+                // the same instance give its lambda one name, for one code; the
+                // lambdas of two instances never share a name, whatever their
+                // signatures.
+                var enclosing : int32 = self.parent_of(s, n)
+                while enclosing >= 0 and s.tree.kinds[enclosing] != kqtc.frontend.ast.NodeKind.FUNCTION_DECL and s.tree.kinds[enclosing] != kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR and s.tree.kinds[enclosing] != kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+                    enclosing = self.parent_of(s, enclosing)
+                }
+                if enclosing >= 0 {
+                    self._parts(s, enclosing, internal, parts)
+                }
+            }
+            parts.append(s.name_of(n) + "_" + self.signature_key(s, n))
+            return
+        }
+        var case_of : int32 = kqtc.frontend.sema.case_typedef(s, n)
+        if case_of >= 0 {
+            // a case of a typedef: named after it (`geo_Shape_Circle`), in its module and in the units that import it
+            self._parts(s, case_of, internal, parts)
+            parts.append(s.name_of(n))
+            return
+        }
+        var p : int32 = self.parent_of(s, n)
+        if p >= 0 and (s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.STRUCT_DECL or s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.ENUM_DECL) and s.tree.child(p, kqtc.frontend.ast.Role.DECL) == n {
+            // The struct or the enum a typedef writes in line, in the type it
+            // names: named where the typedef is, not after it.
+            var owner : int32 = self.parent_of(s, p)
+            if owner >= 0 and s.tree.kinds[owner] == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL {
+                p = self.parent_of(s, owner)
+            }
+        }
+        if p >= 0 {
+            var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[p]
+            // A declaration at the top of the unit is named alone; one of a
+            // module, of a function or of an instance of a generic class is
+            // named after it, even when nothing is above it.
+            if self.parent_of(s, p) >= 0 or kind == kqtc.frontend.ast.NodeKind.MODULE_DECL or kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or kind == kqtc.frontend.ast.NodeKind.OPERATOR_DECL or kind == kqtc.frontend.ast.NodeKind.EXTENSION_DECL or (kind == kqtc.frontend.ast.NodeKind.CLASS_DECL and s.instance_of.contains(p)) {
+                self._parts(s, p, internal, parts)
+            }
+        }
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+        var key : string = s.tree.extra_text(n, kqtc.frontend.ast.Attr.EXTERNAL_KEY)
+        var keyed : bool = not internal and key.len() > 0
+        if kind == kqtc.frontend.ast.NodeKind.VAR_DECL or kind == kqtc.frontend.ast.NodeKind.CONST_DECL or kind == kqtc.frontend.ast.NodeKind.ARGUMENT or kind == kqtc.frontend.ast.NodeKind.STRUCT_FIELD or kind == kqtc.frontend.ast.NodeKind.MODULE_DECL {
+            parts.append(s.name_of(n))
+        } else if kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or kind == kqtc.frontend.ast.NodeKind.ENUM_DECL or kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL or kind == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            if keyed {
+                parts.clear()
+                parts.append(key)
+            } else if (kind == kqtc.frontend.ast.NodeKind.CLASS_DECL or kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL) and s.instance_of.contains(n) and s.instance_bound.contains(n) {
+                parts.append(self._instance_name(s, n, internal))
+            } else {
+                parts.append(s.name_of(n))
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL {
+            if keyed {
+                parts.clear()
+                parts.append(key)
+            } else {
+                var prefix : string = ""
+                if n in self._extended {
+                    prefix = self._extension_prefix(s, n, self._extended[n], internal)
+                } else if s.fn_ext_type.contains(n) {
+                    prefix = self._extension_prefix(s, n, s.fn_ext_type[n], internal)
+                }
+                var name : string = prefix + self.method_name(s, n, internal) + "_" + self.signature_key(s, n)
+                if kqtc.codegen.names.in_class(s, n) {
+                    name = "@" + name
+                }
+                parts.append(name)
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.OPERATOR_DECL and (n in self._extended or s.fn_ext_type.contains(n)) {
+            // An operator an extension gives: named as a function of the extension.
+            var ext_type : int32 = s.type_in(s.fn_ext_type, n)
+            if n in self._extended {
+                ext_type = self._extended[n]
+            }
+            parts.append(self._extension_prefix(s, n, ext_type, internal) + s.name_of(n) + "_" + self.signature_key(s, n))
+        } else if kind == kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+            parts.append("@" + s.name_of(n) + "_" + self.signature_key(s, n))
+        } else if kind == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+            if keyed {
+                parts.clear()
+                parts.append(key)
+            } else {
+                parts.append("@init_" + self.signature_key(s, n))
+            }
+        } else if kind == kqtc.frontend.ast.NodeKind.BLOCK {
+            // The block of a function or of a module has no name of its own.
+            var owner : int32 = s.tree.parents[n]
+            // Nor has the block a library's source was parsed into.
+            var owned : bool = s.source_holder.contains(n)
+            if owner >= 0 {
+                var ok : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[owner]
+                owned = ok == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or ok == kqtc.frontend.ast.NodeKind.OPERATOR_DECL or ok == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR or ok == kqtc.frontend.ast.NodeKind.MODULE_DECL or ok == kqtc.frontend.ast.NodeKind.EXTENSION_DECL
+            }
+            if not owned {
+                parts.append("block_{s.tree.lines[n] - kqtc.codegen.names.lines_before(s, n)}_{s.tree.columns[n]}")
+            }
+        }
+    }
+
+    /#
+     The name the source writes for the class, struct or enum `n`: its modules and the
+     declarations around it joined by `.` (`net.tls.TlsSocket`, `geo.Shape.Circle`), an instance
+     of a generic with its types written the same way (`collections.List<geo.Point>`). Empty for
+     a declaration another library names (its key), which that library's object writes.
+    #/
+    fn written(s : kqtc.frontend.sema.Sema, n : int32) var -> string {
+        if s.tree.extra_text(n, kqtc.frontend.ast.Attr.EXTERNAL_KEY).len() > 0 {
+            return ""
+        }
+        var parts : array<string> = []
+        self._parts(s, n, false, parts)
+        if parts.len() == 0 {
+            return ""
+        }
+        if s.instance_of.contains(n) and s.instance_bound.contains(n) {
+            parts[parts.len() - 1] = self._written_instance(s, n)
+        }
+        var shown : array<string> = []
+        for var p in parts {
+            if p.starts_with("@") or p.starts_with("block_") {
+                // inside a function or a block: no name a program writes
+                return ""
+            }
+            // the struct or the enum a typedef writes in place (`struct#Database`): the typedef's name
+            var mark : int32 = p.find("#")
+            if mark >= 0 and (p.starts_with("struct#") or p.starts_with("enum#")) {
+                shown.append(p.substring(mark + 1, p.len()))
+            } else {
+                shown.append(p)
+            }
+        }
+        return shown.join(".")
+    }
+
+    /# `_instance_name`, its types written as the source writes them. #/
+    fn _written_instance(s : kqtc.frontend.sema.Sema, n : int32) var -> string {
+        var name : string = s.name_of(s.instance_of[n]) + "<"
+        var bound : array<int32> = s.instance_bound[n]
+        var i : int32 = 0
+        while i < bound.len() {
+            if i > 0 {
+                name = name + ", "
+            }
+            var code : uint16 = s.types.codes[bound[i]]
+            var decl : int32 = s.types.decls[bound[i]]
+            var arg : string = ""
+            if decl >= 0 and (code == kqtc.frontend.syntax.SYN_STRUCT or code == kqtc.frontend.syntax.SYN_ENUM or code == kqtc.frontend.syntax.SYN_CLASS_TYPE or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND) {
+                arg = self.written(s, decl)
+            }
+            if arg.len() == 0 {
+                arg = kqtc.frontend.sema.type_label(s, bound[i])
+            }
+            name = name + arg
+            i = i + 1
+        }
+        return name + ">"
+    }
+
+    /#
+     The name of the instance `n` of a generic class or struct, without its module: the
+     generic's name, then between `<` and `>` the types it is made for -- a class, a
+     struct, an enum or a typedef by its own full name (`Stack<geo_Point>`), any other
+     type as it is written.
+    #/
+    fn _instance_name(s : kqtc.frontend.sema.Sema, n : int32, internal : bool) var -> string {
+        var name : string = s.name_of(s.instance_of[n]) + "<"
+        var bound : array<int32> = s.instance_bound[n]
+        var i : int32 = 0
+        while i < bound.len() {
+            if i > 0 {
+                name = name + ","
+            }
+            var code : uint16 = s.types.codes[bound[i]]
+            var decl : int32 = s.types.decls[bound[i]]
+            if decl >= 0 and (code == kqtc.frontend.syntax.SYN_STRUCT or code == kqtc.frontend.syntax.SYN_ENUM or code == kqtc.frontend.syntax.SYN_TYPEDEF or code == kqtc.frontend.syntax.SYN_CLASS_TYPE or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND) {
+                name = name + self.of(s, decl, internal)
+            } else {
+                name = name + kqtc.frontend.sema.type_label(s, bound[i])
+            }
+            i = i + 1
+        }
+        return name + ">"
+    }
+
+    // ----- types -----
+
+    /# A name for a type without one: the one `made_of` was given, or the next of `prefix`. #/
+    fn _number(made_of : string, prefix : string) var -> string {
+        if not self._numbered.contains(made_of) {
+            self._numbered[made_of] = prefix + "#{self._next}"
+            self._next = self._next + 1
+        }
+        return self._numbered[made_of]
+    }
+
+    /# The name of the type `t` (`get_symbol_name`); empty for a type that has none. #/
+    fn _type_symbol(s : kqtc.frontend.sema.Sema, t : int32, internal : bool) var -> string {
+        if t < 0 {
+            return ""
+        }
+        if s.types.codes[t] == kqtc.frontend.syntax.SYN_FROZEN {
+            // `frozen T` is compiled as `T`: one name for both.
+            return self._type_symbol(s, kqtc.codegen.names._kid(s, t, 0), internal)
+        }
+        var code : uint16 = s.types.codes[t]
+        var short : string = kqtc.codegen.names._primitive(code)
+        if short.len() > 0 {
+            return short
+        }
+        var decl : int32 = s.types.decls[t]
+        if code == kqtc.frontend.syntax.SYN_TYPEDEF_OPERAND {
+            return self._type_symbol(s, kqtc.codegen.names._kid(s, t, 0), internal)
+        }
+        if code == kqtc.frontend.syntax.SYN_STRUCT or code == kqtc.frontend.syntax.SYN_ENUM {
+            return self.of(s, decl, internal)
+        }
+        if code == kqtc.frontend.syntax.SYN_TYPEDEF or code == kqtc.frontend.syntax.SYN_CLASS_TYPE or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND {
+            // By its full name, its modules first, as a struct and an enum: two types of
+            // one name from two modules are two names.
+            return self.of(s, decl, internal)
+        }
+        if code == kqtc.frontend.syntax.SYN_ARRAY {
+            var size : int64 = s.types.sizes[t]
+            if size < 0 {
+                size = 0
+            }
+            return self._number("array_" + self._element(s, kqtc.codegen.names._kid(s, t, 0), internal) + ".{size}", "array")
+        }
+        if code == kqtc.frontend.syntax.SYN_POINTER {
+            var pointed : int32 = kqtc.codegen.names._kid(s, t, 0)
+            if pointed < 0 {
+                return "null"
+            }
+            return self._number("ptr_" + self._element(s, pointed, internal), "ptr")
+        }
+        if code == kqtc.frontend.syntax.SYN_STREAM {
+            return self._number("stream_" + self._element(s, kqtc.codegen.names._kid(s, t, 0), internal), "stream")
+        }
+        if code == kqtc.frontend.syntax.SYN_FUTURE {
+            return self._number("future_" + self._element(s, kqtc.codegen.names._kid(s, t, 0), internal), "future")
+        }
+        if code == kqtc.frontend.syntax.SYN_MAP {
+            return self._number("map_" + self._element(s, kqtc.codegen.names._kid(s, t, 0), internal) + "_" + self._element(s, kqtc.codegen.names._kid(s, t, 1), internal), "map")
+        }
+        if code == kqtc.frontend.syntax.SYN_TUPLE or code == kqtc.frontend.syntax.SYN_VARIANT {
+            var made_of : string = "tuple"
+            var between : string = "."
+            if code == kqtc.frontend.syntax.SYN_VARIANT {
+                made_of = "variant"
+                between = "_"
+            }
+            var prefix : string = made_of
+            var i : int32 = 0
+            while i < s.types.counts[t] {
+                made_of = made_of + between + self._element(s, s.types.child(t, i), internal)
+                i = i + 1
+            }
+            return self._number(made_of, prefix)
+        }
+        if code == kqtc.frontend.syntax.SYN_FUNCTION {
+            // The parameters, then what it returns: the first child, -1 for nothing.
+            var made_of : string = "fn"
+            var i : int32 = 1
+            while i < s.types.counts[t] {
+                made_of = made_of + "_" + self._element(s, s.types.child(t, i), internal)
+                i = i + 1
+            }
+            var returned : int32 = kqtc.codegen.names._kid(s, t, 0)
+            if returned >= 0 {
+                made_of = made_of + "_" + self._element(s, returned, internal)
+            }
+            return self._number(made_of, "fn")
+        }
+        if code == kqtc.frontend.syntax.SYN_ITERATOR {
+            // The element is named alone; one without a name -- a type parameter -- reads `None`.
+            var element : string = self._type_symbol(s, kqtc.codegen.names._kid(s, t, 0), internal)
+            if element.len() == 0 {
+                element = "None"
+            }
+            return "iter_" + element
+        }
+        if decl >= 0 {
+            var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[decl]
+            if kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or kind == kqtc.frontend.ast.NodeKind.ENUM_DECL or kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL or kind == kqtc.frontend.ast.NodeKind.CLASS_DECL {
+                return self.of(s, decl, internal)
+            }
+        }
+        return ""
+    }
+
+    /#
+     The name of the type `t` inside what an unnamed type is made of
+     (`_element_name`): a class, a struct or an enum by its internal name, its
+     modules included -- two classes of the same name in two modules are two
+     element types.
+    #/
+    fn _element(s : kqtc.frontend.sema.Sema, t : int32, internal : bool) var -> string {
+        if t >= 0 and s.types.decls[t] >= 0 {
+            var decl : int32 = s.types.decls[t]
+            var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[decl]
+            if kind == kqtc.frontend.ast.NodeKind.CLASS_DECL or kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL or kind == kqtc.frontend.ast.NodeKind.ENUM_DECL or kind == kqtc.frontend.ast.NodeKind.TYPEDEF_DECL {
+                return self.of(s, decl, true)
+            }
+        }
+        return self._type_symbol(s, t, internal)
+    }
+
+    /# The type `t` as the signature of a function spells it (`_stable_type_str`): by what it is made of, without a number. #/
+    fn _stable(s : kqtc.frontend.sema.Sema, t : int32) var -> string {
+        if t < 0 {
+            return ""
+        }
+        if s.types.codes[t] == kqtc.frontend.syntax.SYN_FROZEN {
+            return self._stable(s, kqtc.codegen.names._kid(s, t, 0))
+        }
+        var code : uint16 = s.types.codes[t]
+        if code == kqtc.frontend.syntax.SYN_ARRAY {
+            var size : int64 = s.types.sizes[t]
+            if size < 0 {
+                size = 0
+            }
+            return "array(" + self._stable(s, kqtc.codegen.names._kid(s, t, 0)) + ",{size})"
+        }
+        if code == kqtc.frontend.syntax.SYN_POINTER {
+            var pointed : int32 = kqtc.codegen.names._kid(s, t, 0)
+            if pointed < 0 {
+                return "ptr(null)"
+            }
+            return "ptr(" + self._stable(s, pointed) + ")"
+        }
+        if code == kqtc.frontend.syntax.SYN_STREAM {
+            return "stream(" + self._stable(s, kqtc.codegen.names._kid(s, t, 0)) + ")"
+        }
+        if code == kqtc.frontend.syntax.SYN_FUTURE {
+            return "future(" + self._stable(s, kqtc.codegen.names._kid(s, t, 0)) + ")"
+        }
+        if code == kqtc.frontend.syntax.SYN_ITERATOR {
+            return "iterator(" + self._stable(s, kqtc.codegen.names._kid(s, t, 0)) + ")"
+        }
+        if code == kqtc.frontend.syntax.SYN_MAP {
+            return "map(" + self._stable(s, kqtc.codegen.names._kid(s, t, 0)) + "," + self._stable(s, kqtc.codegen.names._kid(s, t, 1)) + ")"
+        }
+        if code == kqtc.frontend.syntax.SYN_TUPLE or code == kqtc.frontend.syntax.SYN_VARIANT {
+            var text : string = "tuple("
+            if code == kqtc.frontend.syntax.SYN_VARIANT {
+                text = "variant("
+            }
+            var i : int32 = 0
+            while i < s.types.counts[t] {
+                if i > 0 {
+                    text = text + ","
+                }
+                text = text + self._stable(s, s.types.child(t, i))
+                i = i + 1
+            }
+            return text + ")"
+        }
+        if code == kqtc.frontend.syntax.SYN_FUNCTION {
+            var text : string = "fn("
+            var i : int32 = 1
+            while i < s.types.counts[t] {
+                if i > 1 {
+                    text = text + ","
+                }
+                text = text + self._stable(s, s.types.child(t, i))
+                i = i + 1
+            }
+            var returned : int32 = kqtc.codegen.names._kid(s, t, 0)
+            if returned >= 0 {
+                text = text + "->" + self._stable(s, returned)
+            }
+            return text + ")"
+        }
+        if (code == kqtc.frontend.syntax.SYN_TYPEDEF or code == kqtc.frontend.syntax.SYN_TYPEDEF_OPERAND) and kqtc.codegen.names._kid(s, t, 0) >= 0 {
+            return self._stable(s, kqtc.codegen.names._kid(s, t, 0))
+        }
+        // A type that has no name -- a type parameter -- reads `None`.
+        var named : string = self._type_symbol(s, t, true)
+        if named.len() == 0 {
+            return "None"
+        }
+        return named
+    }
+
+    /#
+     What the declaration `n` is declared in: the node above it in the tree --
+     not the root of the unit -- or, for a module a library brought, the module
+     it is a module of, and for the variable a `catch` clause or a `for var`
+     loop declares, the block of the clause or of the loop; -1 for none.
+    #/
+    fn parent_of(s : kqtc.frontend.sema.Sema, n : int32) var -> int32 {
+        var p : int32 = s.tree.parents[n]
+        if p >= 0 {
+            if s.tree.kinds[p] == kqtc.frontend.ast.NodeKind.ROOT {
+                return -1
+            }
+            return p
+        }
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+        if s.source_holder.contains(n) {
+            // The declarations a library carries as source are those of its module.
+            var holder : int32 = s.source_holder[n]
+            if s.tree.kinds[holder] == kqtc.frontend.ast.NodeKind.ROOT {
+                return -1
+            }
+            return holder
+        }
+        if kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and s.instance_of.contains(n) {
+            // An instance of a generic function is declared where the function is.
+            return self.parent_of(s, s.instance_of[n])
+        }
+        if (kind == kqtc.frontend.ast.NodeKind.CLASS_DECL or kind == kqtc.frontend.ast.NodeKind.STRUCT_DECL) and s.instance_of.contains(n) {
+            // An instance of a generic class or struct is one of the module its generic is declared in,
+            // whichever unit makes it: two modules may each declare a generic of one name.
+            return self.parent_of(s, s.instance_of[n])
+        }
+        if kind == kqtc.frontend.ast.NodeKind.MODULE_DECL and s.owned_table.contains(n) {
+            var above : int32 = s.symbols.t_parent[s.owned_table[n]]
+            if above >= 0 and s.symbols.t_scope[above] >= 0 {
+                return s.symbols.t_scope[above]
+            }
+        }
+        if kind == kqtc.frontend.ast.NodeKind.VAR_DECL {
+            if not self._owners_known {
+                self._owners_known = true
+                for var clause in s.catch_var.keys() {
+                    self._owners[s.catch_var[clause]] = s.tree.child(clause, kqtc.frontend.ast.Role.BLOCK)
+                }
+                for var loop in s.loop_var.keys() {
+                    self._owners[s.loop_var[loop]] = s.tree.child(loop, kqtc.frontend.ast.Role.BLOCK)
+                }
+            }
+            if n in self._owners {
+                return self._owners[n]
+            }
+        }
+        return -1
+    }
+}
+
+/#
+ How many lines of its file are before the source the node `n` was parsed
+ from: 0 for a node of the unit. The source a library
+ carries for a generic declaration is read from its first line; the blocks
+ and the debug lines of its instances are named from there.
+#/
+export fn lines_before(s : kqtc.frontend.sema.Sema, n : int32) -> int32 {
+    var at : int32 = n
+    var hops : int32 = 0
+    while at >= 0 and hops < 4096 {
+        if s.source_lines_before.contains(at) {
+            return s.source_lines_before[at]
+        }
+        // An instance is a copy of its generic declaration.
+        if s.instance_of.contains(at) {
+            at = s.instance_of[at]
+        } else if s.generic_copies.contains(at) {
+            at = s.generic_copies[at]
+        } else {
+            at = s.tree.parents[at]
+        }
+        hops = hops + 1
+    }
+    return 0
+}
+
+/#
+The declaration of a library's generic source the node `n` comes from, as
+`lines_before` finds it; -1 for a node of the unit. Its file and package are in
+`source_files` / `source_packages`.
+#/
+export fn source_origin(s : kqtc.frontend.sema.Sema, n : int32) -> int32 {
+    var at : int32 = n
+    var hops : int32 = 0
+    while at >= 0 and hops < 4096 {
+        if s.source_lines_before.contains(at) {
+            if s.source_files.contains(at) {
+                return at
+            }
+            return -1
+        }
+        if s.instance_of.contains(at) {
+            at = s.instance_of[at]
+        } else if s.generic_copies.contains(at) {
+            at = s.generic_copies[at]
+        } else {
+            at = s.tree.parents[at]
+        }
+        hops = hops + 1
+    }
+    return -1
+}
+
+/# The class the member `f` is declared in (member, block of the class, class), -1 for none. #/
+export fn class_of(s : kqtc.frontend.sema.Sema, f : int32) -> int32 {
+    if f < 0 {
+        // Code of the unit itself: in no class.
+        return -1
+    }
+    if s.tree.parents[f] < 0 and s.instance_of.contains(f) {
+        // An instance of a generic method: in the class of its generic method.
+        return kqtc.codegen.names.class_of(s, s.instance_of[f])
+    }
+    var up : int32 = s.tree.parents[f]
+    while up >= 0 and s.tree.kinds[up] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        up = s.tree.parents[up]
+    }
+    return up
+}
+
+/#
+ Whether the function `f` is an instance of a method of an extension with type
+ parameters of its own: such an instance keeps them, and is generic --
+ named by its number, returning its result in the frame.
+#/
+export fn keeps_type_params(s : kqtc.frontend.sema.Sema, f : int32) -> bool {
+    return s.instance_of.contains(f) and s.fn_ext_type.contains(f) and s.tree.child(s.instance_of[f], kqtc.frontend.ast.Role.TYPE_PARAMS) >= 0
+}
+
+/# The attributes `generic_shape_text` keeps: what the source writes of a member. #/
+fn _shape_modifier(label : string) -> bool {
+    return ["mutable", "mut_self", "actor", "private", "protected", "static", "virtual", "override", "isfrom", "interface", "transient", "exclusive"].contains(label)
+}
+
+/#
+The shape of the generic class `n`, in one text: what an instance of it is made of -- its
+type parameters and their constraints, its parents, its members in order with their
+modifiers, the types of its fields, the parameters and results of its methods -- written
+with the names of the parser's kinds, roles and attributes, never their numbers. The
+bodies of its methods and the values its fields are given are not in it: two versions of
+the generic that differ there make instances of one shape, which units built against
+either share; a field, a method or a parent added, removed or retyped makes another.
+#/
+export fn generic_shape_text(s : kqtc.frontend.sema.Sema, n : int32) -> string {
+    var out : array<string> = []
+    var kinds : array<string> = kqtc.frontend.ast.kind_names()
+    var roles : array<string> = kqtc.frontend.ast.role_names()
+    kqtc.codegen.names._generic_shape(s, n, kinds, roles, out)
+    return out.join(" ")
+}
+
+fn _generic_shape(s : kqtc.frontend.sema.Sema, n : int32, kinds : array<string>, roles : array<string>, var out : array<string>) {
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+    var text : string = kinds[cast<int32>(kind)] + ":" + roles[cast<int32>(s.tree.roles[n])] + ":" + s.tree.texts[n]
+    var labels : array<string> = kqtc.frontend.ast.attr_labels()
+    var set : array<string> = []
+    for var a in kqtc.frontend.ast.attrs() {
+        // the modifiers the source writes; not what a unit notes of where it read it
+        // (`export`, `external`, `visible`), which differs between the unit that declares the
+        // generic and one that reads it as a library's source
+        var label : string = labels[cast<int32>(a)]
+        if kqtc.codegen.names._shape_modifier(label) and s.tree.flag(n, a) {
+            set.append(label)
+        }
+    }
+    if set.len() > 0 {
+        text = text + "[" + set.join(",") + "]"
+    }
+    out.append(text)
+    var child : int32 = s.tree.firsts[n]
+    if child < 0 {
+        return
+    }
+    out.append("(")
+    while child >= 0 {
+        if not kqtc.codegen.names._outside_shape(s, n, child) {
+            kqtc.codegen.names._generic_shape(s, child, kinds, roles, out)
+        }
+        child = s.tree.nexts[child]
+    }
+    out.append(")")
+}
+
+/# Whether the child `c` of `n` is code, not shape: the body of a function, an operator or a constructor; the value a field is given. #/
+fn _outside_shape(s : kqtc.frontend.sema.Sema, n : int32, c : int32) -> bool {
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+    var role : enum kqtc.frontend.ast.Role = s.tree.roles[c]
+    if role == kqtc.frontend.ast.Role.BLOCK and (kind == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or kind == kqtc.frontend.ast.NodeKind.OPERATOR_DECL or kind == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR) {
+        return true
+    }
+    return role == kqtc.frontend.ast.Role.VALUE and kind == kqtc.frontend.ast.NodeKind.VAR_DECL
+}
+
+/# Whether the function `f` is a method: declared as a member of a class. #/
+export fn in_class(s : kqtc.frontend.sema.Sema, f : int32) -> bool {
+    var p : int32 = s.tree.parents[f]
+    if p < 0 and s.instance_of.contains(f) {
+        // An instance of a generic method is a member of the class its generic method is.
+        return kqtc.codegen.names.in_class(s, s.instance_of[f])
+    }
+    return p >= 0 and s.tree.kinds[p] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER
+}
+
+fn _kid(s : kqtc.frontend.sema.Sema, t : int32, i : int32) -> int32 {
+    if i >= s.types.counts[t] {
+        return -1
+    }
+    return s.types.child(t, i)
+}
+
+fn _bar(text : string, count : int32) -> string {
+    if count > 0 {
+        return text + "|"
+    }
+    return text
+}
+
+/# The parts of a name joined by `_`; a member (`@name`) follows its class without one. #/
+fn _joined(parts : array<string>) -> string {
+    var out : string = ""
+    for var part in parts {
+        if out.len() > 0 and not part.starts_with("@") {
+            out = out + "_"
+        }
+        out = out + part
+    }
+    return out
+}
+
+fn _primitive(code : uint16) -> string {
+    return match (cast<int32>(code)) {
+        40: "i8"
+        41: "i16"
+        42: "i32"
+        43: "i64"
+        44: "u8"
+        45: "u16"
+        46: "u32"
+        47: "u64"
+        48: "f32"
+        49: "f64"
+        50: "c"
+        51: "s"
+        52: "b"
+        _: ""
+    }
+}

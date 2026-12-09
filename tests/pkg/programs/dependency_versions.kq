@@ -1,0 +1,127 @@
+/*
+koloq passes each package's identity to kqc with `--package-*`, so the libraries it
+builds record the version of every library they were compiled against
+(`dependency_data`): the toolchain's refusal of another major on
+the library path is active for everything koloq builds -- not only within koloq's own
+one-version-per-package rule, but also when its artifacts are used
+by hand.
+
+The record is read from the library's bytes: a `dependency_data` metadata entry (tag 19,
+a little-endian u16), the length of its content (a little-endian u32), then three strings,
+each a little-endian u32 length and its UTF-8 bytes -- library file, package name, version
+(DependencyMetadata).
+*/
+
+program dependency_versions
+
+import fs
+import io.file
+import os
+import encoding.binary
+import test
+import pkgkit
+
+/# `log` (v1.0.0, v2.0.0) and `mid` 1.0.0, a git package depending on log v1.0.0, in `base`. @returns [log's URL, mid's directory]. #/
+fn mid_on_log(base : string) -> array<string, 0> {
+    var log : string = pkgkit.make_git_package(base, "log", "log", ["v1.0.0", "v2.0.0"], [1, 2])
+    var mid : string = base + "/mid"
+    pkgkit.write_package(mid, "mid", "1.0.0", "import log\n\nexport fn m() -> int32 {{\n    return log.v()\n}}", "[\"kqs\"]", "\n[dependencies]\nlog = {{ git = \"" + log + "\", tag = \"v1.0.0\" }}\n")
+    _ = pkgkit.git(mid, ["init", "--quiet", "-b", "main"])
+    _ = pkgkit.git(mid, ["add", "."])
+    _ = pkgkit.git(mid, ["commit", "--quiet", "-m", "mid"])
+    _ = pkgkit.git(mid, ["tag", "v1.0.0"])
+    return [log, mid]
+}
+
+/# The only match of `pattern` under `root`, by its full path. #/
+fn only(root : string, pattern : string) -> string {
+    var found : array<string, 0> = fs.glob_in(root, pattern)
+    test.assert_true(found.len() == 1, pattern + " under " + root + ": " + found.join(", "))
+    var p : string = found[0]
+    if p.starts_with(root) {
+        return p
+    }
+    return root + "/" + p
+}
+
+/# The bytes of a `dependency_data` record {library, name, version}. #/
+fn dependency_record(library : string, name : string, version : string) -> array<uint8, 0> {
+    var w : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+    var content : encoding.binary.BinaryWriter = encoding.binary.BinaryWriter.create(encoding.binary.Endian.LITTLE)
+    for var s in [library, name, version] {
+        var b : array<uint8, 0> = s.bytes()
+        content.put_u32(cast<uint32>(b.len()))
+        content.put_bytes(b)
+    }
+    var body : array<uint8, 0> = content.bytes()
+    w.put_u16(19)
+    w.put_u32(cast<uint32>(body.len()))
+    w.put_bytes(body)
+    return w.bytes()
+}
+
+/# Whether `data` holds `part`. #/
+fn contains_bytes(data : array<uint8, 0>, part : array<uint8, 0>) -> bool {
+    var last : int32 = data.len() - part.len()
+    var i : int32 = 0
+    while i <= last {
+        var j : int32 = 0
+        while j < part.len() and data[i + j] == part[j] {
+            j = j + 1
+        }
+        if j == part.len() {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn test_a_library_built_by_nxpkg_records_the_versions_it_was_built_against() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var mid : string = mid_on_log(base)[1]
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "mid = {{ git = \"" + pkgkit.file_url(mid) + "\", tag = \"v1.0.0\" }}\n", ["mid"], "return mid.m()")
+    _ = pkgkit.nxpkg_ok(["run", "-C", app], home, 1)
+    var mid_nxl : string = only(home + "/build/mid", "*/*/mid.kqs")
+    var data : array<uint8, 0> = io.file.read_bytes(mid_nxl)
+    test.assert_true(contains_bytes(data, dependency_record("log.kqs", "log", "1.0.0")), mid_nxl + " records no {{log.kqs, log, 1.0.0}}")
+    fs.remove_dir(base, true)
+}
+
+/# koloq never mixes majors; a hand-made link with koloq's artifacts can, and the toolchain now refuses it thanks to the versions koloq recorded. #/
+fn test_another_major_put_first_on_the_path_by_hand_is_refused() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    var made : array<string, 0> = mid_on_log(base)
+    var log_url : string = made[0]
+    var mid : string = made[1]
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "mid = {{ git = \"" + pkgkit.file_url(mid) + "\", tag = \"v1.0.0\" }}\n", ["mid"], "return mid.m()")
+    _ = pkgkit.nxpkg_ok(["build", "-C", app], home, 0)
+    var other : string = base + "/log2"
+    pkgkit.app_using(other, "log2", "log = {{ git = \"" + log_url + "\", tag = \"v2.0.0\" }}\n", [], "return 0")
+    _ = pkgkit.nxpkg_ok(["build", "-C", other], home, 0)
+
+    var mid_dir : string = only(home + "/build/mid", "*/*")
+    var log2_dirs : array<string, 0> = fs.glob_in(home + "/build/log", "2.0.0-*/*")
+    test.assert_true(log2_dirs.len() > 0, "no build of log 2.0.0")
+    var log2_dir : string = log2_dirs[0]
+    if not log2_dir.starts_with(home) {
+        log2_dir = home + "/build/log/" + log2_dir
+    }
+    var nxc : string = os.get_env_or("KOLOQ_STD_BIN", "") + "/kqc"
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = pkgkit.run_env([nxc, app + "/src/main.kq", "-d", base + "/out", "-c", base + "/c", "-f", "-l", log2_dir, "-l", mid_dir, "-kqx", "app"], "", none, [])
+    test.assert_true(r.code != 0, "kqc accepted another major:\n" + r.both())
+    test.assert_true(r.both().contains("mid.kqs was built against log 1.0.0, log 2.0.0 found first"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_a_library_built_by_nxpkg_records_the_versions_it_was_built_against", test_a_library_built_by_nxpkg_records_the_versions_it_was_built_against)
+    runner.add("test_another_major_put_first_on_the_path_by_hand_is_refused", test_another_major_put_first_on_the_path_by_hand_is_refused)
+    os.exit(runner.run_and_report())
+}

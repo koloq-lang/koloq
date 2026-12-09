@@ -1,0 +1,532 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqapp
+
+// kqapp: the plumbing every command shares (the store, the configuration, the index), and naming and fetching an application.
+
+import fs
+import kqtc.names
+import semver
+import encoding.toml
+import kqtc.argparse
+import kqtc.pkg.appindex
+import kqtc.pkg.config
+import kqtc.pkg.errors
+import kqtc.pkg.github
+import kqtc.pkg.index
+import kqtc.pkg.manifest
+import kqtc.pkg.kqp
+import kqtc.pkg.oci
+import kqtc.pkg.ssh
+import kqtc.pkg.store
+import kqtc.pkg.util
+import kqtc.pkg.versions
+import kqtc.abi
+
+// — Plumbing —
+
+fn cli_error(message : string) {
+    kqtc.pkg.errors.cli_error(message, "")
+}
+
+fn store_of(args : kqtc.argparse.Args) -> kqtc.pkg.store.Store {
+    return kqtc.pkg.store.Store(args.get("home"), "")
+}
+
+fn config_of(args : kqtc.argparse.Args) -> kqtc.pkg.config.Config {
+    return kqtc.pkg.config.load(store_of(args).home())
+}
+
+fn offline_of(args : kqtc.argparse.Args) -> bool {
+    return args.flag("offline") or args.flag("top_offline")
+}
+
+/# The indexes opened by this process, by what named them: each file read once (spec 4.4 rule 3). #/
+var OPENED : array<kqtc.pkg.appindex.AppIndex> = []
+
+/# The index `--index` (else `KOLOQ_INDEX_URL`) names, read over HTTPS (spec chapter 4). #/
+fn index_of(args : kqtc.argparse.Args) -> kqtc.pkg.appindex.AppIndex {
+    var given : string = args.get("index")
+    for var ix in OPENED {
+        if ix.given == given or (given.len() == 0 and ix.name == kqtc.pkg.manifest.DEFAULT_INDEX) {
+            return ix
+        }
+    }
+    var ix : kqtc.pkg.appindex.AppIndex = kqtc.pkg.appindex.open(config_of(args), store_of(args).home(), given, offline_of(args))
+    OPENED.append(ix)
+    return ix
+}
+
+/# How an index is named in a message: `acme (https://…/)`, or its base alone when it was given by its URL. #/
+fn index_label(ix : kqtc.pkg.appindex.AppIndex) -> string {
+    if ix.name.contains("/") {
+        return ix.base
+    }
+    return "{ix.name} ({ix.base})"
+}
+
+/# The runtime's `kqvm`: an error without one. #/
+fn runtime_nvm() -> string {
+    var nvm : string = kqtc.pkg.util.which("kqvm")
+    if nvm.len() == 0 {
+        cli_error("no kqvm on PATH: install the Koloq runtime")
+    }
+    return nvm
+}
+
+// — Naming and fetching an application (spec 2.1) —
+
+/# How `what` names an application: `github`, `folder` (`ssh://…/`), `url` (`oci://` too), `layout` (`oci-layout:`), `file` or `index`. #/
+fn origin_kind(what : string) -> string {
+    if kqtc.pkg.oci.is_layout(what) {
+        return "layout"
+    }
+    if what.starts_with("github:") {
+        return "github"
+    }
+    if kqtc.pkg.ssh.is_folder(what) {
+        return "folder"
+    }
+    if what.contains("://") {
+        return "url"
+    }
+    if what.ends_with(kqtc.names.package_ext()) or fs.is_file(what) {
+        return "file"
+    }
+    return "index"
+}
+
+/# The package name of `<name>[@<requirement>]`. #/
+fn name_of(what : string) -> string {
+    var at : int32 = what.find("@")
+    if at >= 0 {
+        return what.substring(0, at)
+    }
+    return what
+}
+
+/#
+The URL of the `.kqp` `github:<owner>/<repo>[@<tag>]` names (spec 2.1 rule 2): the asset
+of that release -- the latest when no tag is given -- ending in `-<version>.kqp`
+(`-<version>-<profile>.kqp` with `--profile`), `<version>` the tag's without its `v`.
+#/
+fn github_asset(args : kqtc.argparse.Args, what : string) -> string {
+    var spec : string = what.substring(7, what.len())
+    var tag : string = ""
+    var at : int32 = spec.find("@")
+    if at >= 0 {
+        tag = spec.substring(at + 1, spec.len())
+        spec = spec.substring(0, at)
+    }
+    var parts : array<string> = spec.split("/")
+    if parts.len() != 2 or parts[0].len() == 0 or parts[1].len() == 0 {
+        cli_error("{what}: expected github:<owner>/<repo>[@<tag>]")
+    }
+    var release : kqtc.pkg.github.Release = kqtc.pkg.github.release_of(parts[0], parts[1], tag)
+    var version : string = release.tag
+    var slash : int32 = version.find("/v")
+    if slash >= 0 {
+        version = version.substring(slash + 2, version.len())
+    } else if version.starts_with("v") {
+        version = version.substring(1, version.len())
+    }
+    var suffix : string = "-" + version + kqtc.names.package_ext()
+    if args.get("profile").len() > 0 and args.get("profile") != "release" {
+        suffix = "-" + version + "-" + args.get("profile") + kqtc.names.package_ext()
+    }
+    var found : array<string> = []
+    var all : array<string> = []
+    var i : int32 = 0
+    while i < release.names.len() {
+        if release.names[i].ends_with(kqtc.names.package_ext()) {
+            all.append(release.names[i])
+            if release.names[i].ends_with(suffix) {
+                found.append(release.urls[i])
+            }
+        }
+        i = i + 1
+    }
+    if found.len() != 1 {
+        var listed : string = "none"
+        if all.len() > 0 {
+            listed = all.join(", ")
+        }
+        cli_error("{what}: release {release.tag} has no single asset ending in {suffix} (its .kqp: {listed})")
+    }
+    return found[0]
+}
+
+/# A version of the index chosen for a runtime: its built package, or why there is none. #/
+class IndexChoice {
+    var found : bool
+    var version : semver.Version
+    var kqp : kqtc.pkg.index.IndexNxp
+    /# `<version> is for <abi>`, for the versions that fit the requirement but not the runtime. #/
+    var others : array<string>
+
+    fn init() var {
+        self.found = false
+        self.version = semver.Version.create(0, 0, 0)
+        self.kqp = kqtc.pkg.index.IndexNxp("", "", "", "")
+        self.others = []
+    }
+}
+
+/#
+The highest version of the index that satisfies `<name>[@<requirement>]` and has a built
+package of `abi` and the profile (spec 2.1 rule 3).
+#/
+fn best_in_index(args : kqtc.argparse.Args, what : string, abi : string) -> IndexChoice {
+    var name : string = name_of(what)
+    var requirement : string = ""
+    var at : int32 = what.find("@")
+    if at >= 0 {
+        requirement = what.substring(at + 1, what.len())
+    }
+    var exact : bool = requirement.starts_with("=")
+    var minimum : kqtc.pkg.versions.Requirement = kqtc.pkg.versions.Requirement(semver.Version.create(0, 0, 0))
+    var pinned : semver.Version = semver.Version.create(0, 0, 0)
+    if exact {
+        pinned = semver.parse(requirement.substring(1, requirement.len()))
+    } else if requirement.len() > 0 {
+        minimum = kqtc.pkg.versions.Requirement.parse(requirement)
+    }
+    var ix : kqtc.pkg.appindex.AppIndex = index_of(args)
+    var profile : string = args.get("profile")
+    if profile.len() == 0 {
+        profile = "release"
+    }
+    var out : IndexChoice = IndexChoice()
+    var entries : array<kqtc.pkg.index.IndexEntry> = ix.entries(name)
+    if entries.len() == 0 {
+        cli_error("{name}: not in the index {index_label(ix)}")
+    }
+    for var e in entries {
+        if exact and e.version().compare(pinned) != root.Ordering.EQUAL {
+            continue
+        }
+        if not exact and requirement.len() > 0 and not minimum.matches(e.version()) {
+            continue
+        }
+        if e.yanked {
+            continue
+        }
+        var fits : array<kqtc.pkg.index.IndexNxp, 0> = kqtc.pkg.index.fitting_nxp(e, profile, abi)
+        if fits.len() == 0 {
+            for var n in e.nxps {
+                out.others.append("{e.version().to_string()} is for {n.abi}")
+            }
+            continue
+        }
+        if not out.found or e.version().compare(out.version) == root.Ordering.GREATER {
+            out.kqp = fits[0]
+            out.version = e.version()
+            out.found = true
+        }
+    }
+    return out
+}
+
+// — A delivery folder over SSH (spec 2.1 rule 6) —
+
+/# The profile asked for: `--profile`, else `release`. #/
+fn profile_of(args : kqtc.argparse.Args) -> string {
+    var profile : string = args.get("profile")
+    if profile.len() == 0 {
+        return "release"
+    }
+    return profile
+}
+
+/#
+`<name>-<version>.kqp` (`<name>-<version>-<profile>.kqp` for another profile than
+`release`), as `koloq pack` names it, read for `profile`: [name, version], empty when the
+file is not one. A name may hold `-` and digits: the version is the first rest that is one.
+A release name also reads a prerelease (`zlog-1.0.0-beta.1`), as a profile reads like one
+(`zlog-1.0.0-debug`): the archive's `kqp.toml` decides once it is fetched.
+#/
+fn archive_parts(file : string, profile : string) -> array<string, 0> {
+    var out : array<string, 0> = []
+    if not file.ends_with(kqtc.names.package_ext()) {
+        return out
+    }
+    var stem : string = file.substring(0, file.len() - 4)
+    if profile != "release" {
+        var tail : string = "-" + profile
+        if not stem.ends_with(tail) {
+            return out
+        }
+        stem = stem.substring(0, stem.len() - tail.len())
+    }
+    var i : int32 = 1
+    while i + 1 < stem.len() {
+        if stem.char_at(i) == '-' and "0123456789".contains(stem.substring(i + 1, i + 2)) {
+            var version : string = stem.substring(i + 1, stem.len())
+            if semver.is_valid(version) {
+                out.append(stem.substring(0, i))
+                out.append(version)
+                return out
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/# The archives of one package of a delivery folder, newest first. #/
+class FolderListing {
+    /# The package. #/
+    var package : string
+    /# Its archives' file names, newest first. #/
+    var files : array<string, 0>
+    /# Their versions, in the same order. #/
+    var versions : array<semver.Version>
+
+    fn init() var {
+        self.package = ""
+        self.files = []
+        self.versions = []
+    }
+}
+
+/#
+The archives of the package `--package` names, or of the folder's only package, in the
+profile asked for (spec 2.1 rule 6): the folder listed over SSH.
+#/
+fn folder_listing(args : kqtc.argparse.Args, what : string) -> FolderListing {
+    if offline_of(args) {
+        cli_error("{what}: --offline, and a folder is read over SSH")
+    }
+    var r : kqtc.pkg.ssh.Remote = kqtc.pkg.ssh.parse(what)
+    if r.problem.len() > 0 {
+        cli_error("{what}: {r.problem}")
+    }
+    var l : kqtc.pkg.ssh.Listing = kqtc.pkg.ssh.list_dir(r)
+    if l.missing {
+        cli_error("{what}: no such folder")
+    }
+    if l.problem.len() > 0 {
+        cli_error("{what}: {l.problem}")
+    }
+    var profile : string = profile_of(args)
+    var wanted : string = args.get("package")
+    var packages : array<string> = []
+    var any : bool = false
+    for var name in l.names {
+        any = any or name.ends_with(kqtc.names.package_ext())
+        var parts : array<string, 0> = archive_parts(name, profile)
+        if parts.len() == 2 and not packages.contains(parts[0]) {
+            packages.append(parts[0])
+        }
+    }
+    packages = kqtc.pkg.util.sorted_strings(packages)
+    if not any {
+        cli_error("{what}: no .kqp in this folder")
+    }
+    var kind : string = profile == "release" ? "" : profile + " "
+    if packages.len() == 0 {
+        cli_error("{what}: no {kind}.kqp in this folder")
+    }
+    if wanted.len() == 0 {
+        if packages.len() > 1 {
+            cli_error("{what}: a folder of several packages ({packages.join(", ")}): name one with --package")
+        }
+        wanted = packages[0]
+    } else if not packages.contains(wanted) {
+        cli_error("{what}: no {wanted} {kind}.kqp (the folder holds {packages.join(", ")})")
+    }
+    var out : FolderListing = FolderListing()
+    out.package = wanted
+    for var name in l.names {
+        var parts : array<string, 0> = archive_parts(name, profile)
+        if parts.len() != 2 or parts[0] != wanted {
+            continue
+        }
+        var v : semver.Version = semver.parse(parts[1])
+        var at : int32 = 0
+        while at < out.versions.len() and out.versions[at].compare(v) == root.Ordering.GREATER {
+            at = at + 1
+        }
+        out.versions.insert(at, v)
+        out.files.insert(at, name)
+    }
+    return out
+}
+
+/# The profile an unpacked archive was built with (`[package] profile` of its `kqp.toml`). #/
+fn archive_profile(dir : string) -> string {
+    var t : encoding.toml.TomlValue = kqtc.pkg.kqp.info(dir)
+    if t.has("package") and t["package"].has("profile") {
+        return t["package"]["profile"].as_string()
+    }
+    return "release"
+}
+
+/# What a delivery folder gave: the archive chosen, or none. #/
+class FolderChoice {
+    var found : bool
+    var unpacked : kqtc.pkg.kqp.Unpacked
+    /# The package. #/
+    var package : string
+    /# `<version> is for <abi>`, for the newer archives built for another runtime. #/
+    var others : array<string>
+
+    fn init() var {
+        self.found = false
+        self.unpacked = kqtc.pkg.kqp.Unpacked("", "", semver.Version.create(0, 0, 0), "")
+        self.package = ""
+        self.others = []
+    }
+}
+
+/#
+The newest archive of a delivery folder built for `abi` (spec 2.1 rule 6): newest first,
+each fetched and read until one is built for it; only the versions above `above` when it is
+given (`upgrade`). The one chosen must be signed by `--signer`: a folder brings new
+versions, and only a signer holds for them all.
+#/
+fn best_in_folder(args : kqtc.argparse.Args, what : string, abi : string, above : string) -> FolderChoice {
+    var signer : string = args.get("signer")
+    if signer.len() == 0 {
+        cli_error("{what}: give its --signer: a folder brings new versions, and a signer holds for them all (a --checksum, for one archive only)")
+    }
+    if args.get("checksum").len() > 0 {
+        cli_error("{what}: --checksum names one archive, not a folder: give its --signer alone")
+    }
+    var listing : FolderListing = folder_listing(args, what)
+    var store : kqtc.pkg.store.Store = store_of(args)
+    var profile : string = profile_of(args)
+    var out : FolderChoice = FolderChoice()
+    out.package = listing.package
+    var floor : semver.Version = semver.Version.create(0, 0, 0)
+    if above.len() > 0 {
+        floor = semver.parse(above)
+    }
+    var i : int32 = 0
+    while i < listing.files.len() {
+        var v : semver.Version = listing.versions[i]
+        if above.len() > 0 and v.compare(floor) != root.Ordering.GREATER {
+            break
+        }
+        var file : string = what + listing.files[i]
+        i = i + 1
+        var unpacked : kqtc.pkg.kqp.Unpacked = kqtc.pkg.kqp.fetch(store, "", file, "", false)
+        var named : string = kqtc.pkg.kqp.name_of(unpacked.dir)
+        if named != listing.package or unpacked.version.compare(v) != root.Ordering.EQUAL {
+            cli_error("{file}: holds {named} {unpacked.version.to_string()}, not what its name says")
+        }
+        // A prerelease's name reads like another profile's: the archive says which it is.
+        if archive_profile(unpacked.dir) != profile {
+            continue
+        }
+        var built_for : string = kqtc.pkg.kqp.abi_of(unpacked.dir)
+        if not kqtc.abi.accepts(abi, built_for) {
+            out.others.append("{v.to_string()} is for {built_for}")
+            continue
+        }
+        var label : string = "{named} {v.to_string()}"
+        if unpacked.signer != signer {
+            if unpacked.signer.len() == 0 {
+                cli_error("{label} ({file}): not signed, but signer {signer} is expected")
+            }
+            cli_error("{label} ({file}): signed by {unpacked.signer}, but {signer} is expected: if the publisher changed their key, kqapp install {what} --signer <their key> --force trusts the new one")
+        }
+        out.unpacked = unpacked
+        out.found = true
+        return out
+    }
+    return out
+}
+
+/# The profile asked for: `--profile`, else `release`. #/
+fn app_profile(args : kqtc.argparse.Args) -> string {
+    if args.get("profile").len() > 0 {
+        return args.get("profile")
+    }
+    return "release"
+}
+
+/#
+The built package `what` names, fetched and checked into the home (spec 2.1): a file, an
+`https://`, `ssh://` or `oci://` URL or a GitHub release with its `--checksum` or `--signer`,
+an `oci-layout:` address, or a version of the index built for `abi`; held to the signer the machine requires for its index.
+#/
+fn fetch_app(args : kqtc.argparse.Args, what : string, abi : string) -> kqtc.pkg.kqp.Unpacked {
+    var store : kqtc.pkg.store.Store = store_of(args)
+    var checksum : string = args.get("checksum")
+    var offline : bool = offline_of(args)
+    var kind : string = origin_kind(what)
+    if args.get("package").len() > 0 and kind != "folder" {
+        cli_error("--package: for a folder, ssh://<host>/<path>/")
+    }
+    if kind == "folder" {
+        var best : FolderChoice = best_in_folder(args, what, abi, "")
+        if not best.found {
+            var why : string = ""
+            if best.others.len() > 0 {
+                why = " (" + best.others.join(", ") + ")"
+            }
+            cli_error("{what}: no {best.package} .kqp for {abi}{why}")
+        }
+        return best.unpacked
+    }
+    if kind == "github" or kind == "url" {
+        if checksum.len() == 0 and args.get("signer").len() == 0 {
+            cli_error("{what}: give its --checksum or its --signer: an application runs code on this machine")
+        }
+        var location : string = what
+        if kind == "github" {
+            location = github_asset(args, what)
+        }
+        return kqtc.pkg.kqp.fetch(store, "", location, checksum, offline, false, app_profile(args), abi)
+    }
+    if kind == "layout" {
+        return kqtc.pkg.kqp.fetch(store, "", what, checksum, offline, false, app_profile(args), abi)
+    }
+    if kind == "file" {
+        var file : string = kqtc.pkg.util.abspath(what)
+        if not fs.is_file(file) {
+            cli_error("{what}: no such file")
+        }
+        return kqtc.pkg.kqp.fetch(store, "", file, checksum, offline)
+    }
+    var name : string = name_of(what)
+    var best : IndexChoice = best_in_index(args, what, abi)
+    if not best.found {
+        var why : string = ""
+        if best.others.len() > 0 {
+            why = " (" + best.others.join(", ") + ")"
+        }
+        cli_error("{what}: no version with a .kqp for {abi}{why}")
+    }
+    var unpacked : kqtc.pkg.kqp.Unpacked = kqtc.pkg.kqp.fetch_urls(store, name, best.kqp.urls, best.kqp.checksum, offline)
+    var label : string = "{name} {best.version.to_string()}"
+    if best.kqp.signer.len() > 0 {
+        kqtc.pkg.kqp.require_signer(label, unpacked.signer, best.kqp.signer, false)
+    }
+    var ix : kqtc.pkg.appindex.AppIndex = index_of(args)
+    kqtc.pkg.config.require_index_signer(label, ix.name, ix.policy, unpacked.signer)
+    return unpacked
+}
+
+/#
+What every command that takes an application checks once it is fetched: its signer when
+`--signer` names one, the runtime's ABI identity (spec 3.1), and that it is an application
+(spec 1.1 rule 2).
+@returns  Its programs.
+#/
+fn checked_app(args : kqtc.argparse.Args, unpacked : kqtc.pkg.kqp.Unpacked, label : string, abi : string) -> array<string, 0> {
+    var dir : string = unpacked.dir
+    if args.get("signer").len() > 0 {
+        kqtc.pkg.kqp.require_signer(label, unpacked.signer, args.get("signer"), false)
+    }
+    var programs : array<string, 0> = kqtc.pkg.kqp.programs_of(dir)
+    if programs.len() == 0 {
+        cli_error("{label}: a library, not an application: kqapp installs and runs programs (a package whose targets hold \"kqx\"); a library is a dependency, for koloq")
+    }
+    var built_for : string = kqtc.pkg.kqp.abi_of(dir)
+    if not kqtc.abi.accepts(abi, built_for) {
+        cli_error("{label}: built for {built_for}, this runtime is {abi}: take a .kqp built for it")
+    }
+    return programs
+}

@@ -1,0 +1,555 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.pkg.policy: `[packages]` of a policy (koloq spec 2.18) -- what the graph of
+// dependencies may hold -- read, and judged against the packages of a resolution.
+module kqtc.pkg.policy
+
+import semver
+import encoding.toml
+import kqtc.pkg.errors
+import kqtc.pkg.spdx
+import kqtc.pkg.util
+
+/# Further licenses a policy allows one package, `[[packages.licenses.exceptions]]`. #/
+export class LicenseException {
+    var package : string
+    var allow : array<string>
+    var reason : string
+
+    fn init(package : string) var {
+        self.package = package
+        self.allow = []
+        self.reason = ""
+    }
+}
+
+/# A package a policy bans, `[[packages.ban]]`: all its versions, or a range of them. #/
+export class Ban {
+    var name : string
+    /# A range (`<1.4.2`), "" for every version. #/
+    var versions : string
+    var reason : string
+    /# The package to use instead, "" for none. #/
+    var replacement : string
+
+    fn init(name : string) var {
+        self.name = name
+        self.versions = ""
+        self.reason = ""
+        self.replacement = ""
+    }
+}
+
+/# `[packages]` of a policy, read. A table not written is `has_<table>` false: it judges nothing. #/
+export class PackagesRules {
+    /# The policy has a `[packages]` table. #/
+    var present : bool
+    /# `lock` (at each resolution and by `policy check`) or `check` (by `policy check` only). #/
+    var when : string
+    var has_licenses : bool
+    var allow : array<string>
+    /# `deny`, `warn` or `allow`: a version without a license. #/
+    var unlicensed : string
+    var exceptions : array<LicenseException>
+    var has_indexes : bool
+    var indexes : array<string>
+    var has_git : bool
+    var git : array<string>
+    /# `any`, `workspace` or `none`. #/
+    var path : string
+    /# `[packages.signers]`: for each index named, the keys one of which must have signed its built packages. #/
+    var signer_indexes : array<string>
+    var signer_keys : array<array<string>>
+    var bans : array<Ban>
+    /# `deny`, `warn` or `allow`; "" when the table is not written. #/
+    var duplicates : string
+    /# `deny` or `warn`; "" when the table is not written. #/
+    var yanked : string
+
+    fn init() var {
+        self.present = false
+        self.when = "lock"
+        self.has_licenses = false
+        self.allow = []
+        self.unlicensed = "deny"
+        self.exceptions = []
+        self.has_indexes = false
+        self.indexes = []
+        self.has_git = false
+        self.git = []
+        self.path = "any"
+        self.signer_indexes = []
+        self.signer_keys = []
+        self.bans = []
+        self.duplicates = ""
+        self.yanked = ""
+    }
+}
+
+fn _fail(path : string, line : int32, detail : string) {
+    if line > 0 {
+        kqtc.pkg.errors.cli_error("{path}:{line}: {detail}", "")
+    }
+    kqtc.pkg.errors.cli_error("{path}: {detail}", "")
+}
+
+fn _strings_of(path : string, t : encoding.toml.TomlValue, key : string, what : string) -> array<string> {
+    var v : encoding.toml.TomlValue = t[key]
+    if not v.is_array() {
+        _fail(path, t.key_line(key), "{what} must be a list of strings")
+    }
+    var out : array<string> = []
+    var i : int32 = 0
+    while i < v.len() {
+        if not v[i].is_string() or v[i].as_string().len() == 0 {
+            _fail(path, t.key_line(key), "{what} must be a list of non-empty strings")
+        }
+        out.append(v[i].as_string())
+        i = i + 1
+    }
+    return out
+}
+
+fn _string_of(path : string, t : encoding.toml.TomlValue, key : string, what : string) -> string {
+    if not t[key].is_string() {
+        _fail(path, t.key_line(key), "{what} must be a string")
+    }
+    return t[key].as_string()
+}
+
+fn _one_of(path : string, t : encoding.toml.TomlValue, key : string, what : string, values : array<string>) -> string {
+    var v : string = _string_of(path, t, key, what)
+    if not values.contains(v) {
+        _fail(path, t.key_line(key), "{what} must be {values.join(", ")}, not '{v}'")
+    }
+    return v
+}
+
+fn _only_keys(path : string, t : encoding.toml.TomlValue, what : string, keys : array<string>) {
+    for var k in t.keys() {
+        if not keys.contains(k) {
+            _fail(path, t.key_line(k), "unknown key '{k}' in {what} ({keys.join(", ")})")
+        }
+    }
+}
+
+fn _table_of(path : string, t : encoding.toml.TomlValue, key : string, what : string) -> encoding.toml.TomlValue {
+    if not t[key].is_table() {
+        _fail(path, t.key_line(key), "{what} must be a table")
+    }
+    return t[key]
+}
+
+// A license of `allow` or of an exception: an SPDX license expression that reads.
+fn _license(path : string, line : int32, text : string) {
+    var problem : string = ""
+    try {
+        _ = kqtc.pkg.spdx.parse(text)
+    } catch (e : kqtc.pkg.spdx.SpdxException) {
+        problem = e.message
+    }
+    if problem.len() > 0 {
+        _fail(path, line, "'{text}' is not an SPDX license: {problem}")
+    }
+    var unknown : array<string> = kqtc.pkg.spdx.unknown_identifiers(kqtc.pkg.spdx.parse(text))
+    if unknown.len() > 0 {
+        _fail(path, line, "'{unknown[0]}' is not on the SPDX License List {kqtc.pkg.spdx.LIST_VERSION} (a license of your own is LicenseRef-<name>)")
+    }
+}
+
+/#
+`[packages]` of the policy file `path`, whose parsed text is `data` (koloq spec 2.18).
+@param path  The file, for the messages.
+@param data  Its parsed text.
+@returns     The rules (`present` false without the table).
+#/
+export fn read_packages(path : string, data : encoding.toml.TomlValue) -> PackagesRules {
+    var out : PackagesRules = PackagesRules()
+    if not data.has("packages") {
+        return out
+    }
+    var p : encoding.toml.TomlValue = data["packages"]
+    out.present = true
+    _only_keys(path, p, "[packages]", ["when", "licenses", "sources", "signers", "ban", "duplicates", "yanked", "binary", "advisories"])
+    if p.has("when") {
+        out.when = _one_of(path, p, "when", "[packages].when", ["lock", "check"])
+    }
+    if p.has("licenses") {
+        var t : encoding.toml.TomlValue = _table_of(path, p, "licenses", "[packages.licenses]")
+        _only_keys(path, t, "[packages.licenses]", ["allow", "unlicensed", "exceptions"])
+        if not t.has("allow") {
+            _fail(path, p.key_line("licenses"), "[packages.licenses] needs allow, the licenses it permits")
+        }
+        out.has_licenses = true
+        out.allow = _strings_of(path, t, "allow", "[packages.licenses].allow")
+        for var a in out.allow {
+            _license(path, t.key_line("allow"), a)
+        }
+        if t.has("unlicensed") {
+            out.unlicensed = _one_of(path, t, "unlicensed", "[packages.licenses].unlicensed", ["deny", "warn", "allow"])
+        }
+        if t.has("exceptions") {
+            var list : encoding.toml.TomlValue = t["exceptions"]
+            if not list.is_array() {
+                _fail(path, t.key_line("exceptions"), "[packages.licenses].exceptions must be a list of tables")
+            }
+            var i : int32 = 0
+            while i < list.len() {
+                var e : encoding.toml.TomlValue = list[i]
+                if not e.is_table() or not e.has("package") or not e.has("allow") or not e.has("reason") {
+                    _fail(path, t.key_line("exceptions"), "each exception of [packages.licenses] needs package, allow and reason")
+                }
+                _only_keys(path, e, "an exception of [packages.licenses]", ["package", "allow", "reason"])
+                var x : LicenseException = LicenseException(_string_of(path, e, "package", "an exception's package"))
+                x.allow = _strings_of(path, e, "allow", "an exception's allow")
+                for var a in x.allow {
+                    _license(path, e.key_line("allow"), a)
+                }
+                x.reason = _string_of(path, e, "reason", "an exception's reason")
+                out.exceptions.append(x)
+                i = i + 1
+            }
+        }
+    }
+    if p.has("sources") {
+        var t : encoding.toml.TomlValue = _table_of(path, p, "sources", "[packages.sources]")
+        _only_keys(path, t, "[packages.sources]", ["indexes", "git", "path"])
+        if t.has("indexes") {
+            out.has_indexes = true
+            out.indexes = _strings_of(path, t, "indexes", "[packages.sources].indexes")
+        }
+        if t.has("git") {
+            out.has_git = true
+            if not t["git"].is_array() or t["git"].len() > 0 {
+                out.git = _strings_of(path, t, "git", "[packages.sources].git")
+            }
+        }
+        if t.has("path") {
+            out.path = _one_of(path, t, "path", "[packages.sources].path", ["any", "workspace", "none"])
+        }
+    }
+    if p.has("signers") {
+        var t : encoding.toml.TomlValue = _table_of(path, p, "signers", "[packages.signers]")
+        for var index in kqtc.pkg.util.sorted_strings(t.keys()) {
+            var keys : array<string> = _strings_of(path, t, index, "[packages.signers].{index}")
+            for var k in keys {
+                if not k.starts_with("ed25519:") {
+                    _fail(path, t.key_line(index), "[packages.signers].{index}: '{k}' is not a key (ed25519:<hex>)")
+                }
+            }
+            out.signer_indexes.append(index)
+            out.signer_keys.append(keys)
+        }
+    }
+    if p.has("ban") {
+        var list : encoding.toml.TomlValue = p["ban"]
+        if not list.is_array() {
+            _fail(path, p.key_line("ban"), "[[packages.ban]] must be an array of tables")
+        }
+        var i : int32 = 0
+        while i < list.len() {
+            var b : encoding.toml.TomlValue = list[i]
+            if not b.is_table() or not b.has("name") or not b.has("reason") {
+                _fail(path, p.key_line("ban"), "each [[packages.ban]] needs name and reason")
+            }
+            _only_keys(path, b, "[[packages.ban]]", ["name", "versions", "reason", "use"])
+            var ban : Ban = Ban(_string_of(path, b, "name", "[[packages.ban]].name"))
+            ban.reason = _string_of(path, b, "reason", "[[packages.ban]].reason")
+            if b.has("versions") {
+                ban.versions = _string_of(path, b, "versions", "[[packages.ban]].versions")
+                var problem : string = ""
+                try {
+                    _ = semver.VersionRange.parse(ban.versions)
+                } catch (e : Exception) {
+                    problem = e.message
+                }
+                if problem.len() > 0 {
+                    _fail(path, b.key_line("versions"), "[[packages.ban]].versions: {problem}")
+                }
+            }
+            if b.has("use") {
+                ban.replacement = _string_of(path, b, "use", "[[packages.ban]].use")
+            }
+            out.bans.append(ban)
+            i = i + 1
+        }
+    }
+    if p.has("duplicates") {
+        var t : encoding.toml.TomlValue = _table_of(path, p, "duplicates", "[packages.duplicates]")
+        _only_keys(path, t, "[packages.duplicates]", ["effect"])
+        out.duplicates = "warn"
+        if t.has("effect") {
+            out.duplicates = _one_of(path, t, "effect", "[packages.duplicates].effect", ["deny", "warn", "allow"])
+        }
+    }
+    if p.has("yanked") {
+        var t : encoding.toml.TomlValue = _table_of(path, p, "yanked", "[packages.yanked]")
+        _only_keys(path, t, "[packages.yanked]", ["effect"])
+        out.yanked = "warn"
+        if t.has("effect") {
+            out.yanked = _one_of(path, t, "effect", "[packages.yanked].effect", ["deny", "warn"])
+        }
+    }
+    return out
+}
+
+/# What `[packages]` judges of one package of the graph. #/
+export class PackageFacts {
+    var name : string
+    var version : string
+    /# Its manifest's `license`, an SPDX expression; "" for none. #/
+    var license : string
+    /# `index`, `git`, `path`, `kqp` or `root` (the project's own packages). #/
+    var kind : string
+    /# The index's name, for `index`. #/
+    var index : string
+    /# The repository, for `git`. #/
+    var url : string
+    /# The directory, for `path`. #/
+    var dir : string
+    /# The key that signed the built package taken for it, "" when none was taken. #/
+    var signer : string
+    var yanked : bool
+    /# The packages it depends on, by name. #/
+    var deps : array<string>
+
+    fn init(name : string, version : string, kind : string) var {
+        self.name = name
+        self.version = version
+        self.license = ""
+        self.kind = kind
+        self.index = ""
+        self.url = ""
+        self.dir = ""
+        self.signer = ""
+        self.yanked = false
+        self.deps = []
+    }
+}
+
+/# A refusal or a warning of `[packages]` (koloq spec 2.18). #/
+export class Finding {
+    var policy : string
+    /# `licenses`, `bans`, `sources`, `signers`, `duplicates` or `yanked`. #/
+    var family : string
+    var package : string
+    var version : string
+    var reason : string
+    /# The path from the root to the package, `app`, `report 2.1.0`, … #/
+    var path : array<string>
+    var help : string
+    /# A refusal; false: a warning. #/
+    var refused : bool
+
+    fn init(policy : string, family : string, package : string, version : string, reason : string) var {
+        self.policy = policy
+        self.family = family
+        self.package = package
+        self.version = version
+        self.reason = reason
+        self.path = []
+        self.help = ""
+        self.refused = true
+    }
+
+    /# Its lines, as koloq writes them: `error: the policy `acme` refuses …`, the path, the help. #/
+    fn text() -> string {
+        var head : string = "error"
+        if not self.refused {
+            head = "warning"
+        }
+        var what : string = "{self.package} {self.version} ({self.reason})"
+        if self.family == "duplicates" {
+            what = "two versions of {self.package} ({self.reason})"
+        }
+        var out : string = "{head}: the policy `{self.policy}` refuses {what}"
+        if self.path.len() > 0 {
+            out = out + "\n  " + self.path.join(" → ")
+        }
+        if self.help.len() > 0 {
+            out = out + "\n  help: " + self.help
+        }
+        return out
+    }
+}
+
+// The path from `root` to `name` in the graph `facts`, the first found breadth first.
+fn _path_to(facts : array<PackageFacts>, root : string, name : string, version : string) -> array<string> {
+    var names : array<string> = [root]
+    var parents : array<int32> = [-1]
+    var i : int32 = 0
+    var found : int32 = -1
+    while i < names.len() and found < 0 {
+        for var f in facts {
+            if f.name == names[i] {
+                for var d in f.deps {
+                    if not names.contains(d) {
+                        names.append(d)
+                        parents.append(i)
+                        if d == name {
+                            found = names.len() - 1
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    if name == root {
+        found = 0
+    }
+    var out : array<string> = []
+    var at : int32 = found
+    while at >= 0 {
+        var label : string = names[at]
+        if at > 0 {
+            for var f in facts {
+                if f.name == names[at] {
+                    label = "{f.name} {f.version}"
+                }
+            }
+        }
+        out.insert(0, label)
+        at = parents[at]
+    }
+    if out.len() == 0 {
+        out = [root, "{name} {version}"]
+    }
+    return out
+}
+
+fn _effect_finding(effect : string, var f : Finding) -> array<Finding> {
+    if effect == "allow" or effect.len() == 0 {
+        return []
+    }
+    f.refused = effect == "deny"
+    return [f]
+}
+
+/#
+What the policies' `[packages]` say of the packages `facts` (koloq spec 2.18): every refusal and
+warning, each with its path from `root`.
+@param policies       The policies.
+@param facts          The packages of the graph, the root's own included (`kind` `root`).
+@param root           The root package's name.
+@param ws_dir         The workspace's directory (or the package's): `path = "workspace"` permits a path under it.
+@param at_resolution  A resolution (`lock`, `build`...): only the policies with `when = "lock"`;
+                      false: `policy check`, all of them.
+@returns              The findings, in the order of the policies and the packages.
+#/
+export fn check_packages(policies : array<Policy>, facts : array<PackageFacts>, root : string, ws_dir : string, at_resolution : bool) -> array<Finding> {
+    var out : array<Finding> = []
+    for var policy in sorted(policies) {
+        var r : PackagesRules = policy.packages
+        if not r.present or (at_resolution and r.when != "lock") {
+            continue
+        }
+        var versions_of : map<string, array<string>> = {}
+        for var f in facts {
+            if f.kind == "root" {
+                continue
+            }
+            var found : array<Finding> = []
+            if r.has_licenses {
+                var allowed : array<string> = []
+                allowed.extend(r.allow)
+                for var x in r.exceptions {
+                    if x.package == f.name {
+                        allowed.extend(x.allow)
+                    }
+                }
+                if f.license.len() == 0 {
+                    var x : Finding = Finding(policy.name, "licenses", f.name, f.version, "no license")
+                    found.extend(_effect_finding(r.unlicensed, x))
+                } else {
+                    var ok : bool = false
+                    try {
+                        ok = kqtc.pkg.spdx.parse(f.license).accepted_by(allowed)
+                    } catch (e : kqtc.pkg.spdx.SpdxException) {
+                        ok = false
+                    }
+                    if not ok {
+                        var x : Finding = Finding(policy.name, "licenses", f.name, f.version, "license {f.license}: not allowed")
+                        x.help = "the policy allows {r.allow.join(", ")}"
+                        found.append(x)
+                    }
+                }
+            }
+            for var b in r.bans {
+                if b.name != f.name {
+                    continue
+                }
+                var hit : bool = b.versions.len() == 0
+                if not hit {
+                    try {
+                        hit = semver.VersionRange.parse(b.versions).satisfies(semver.Version.parse(f.version))
+                    } catch (e : Exception) {
+                        hit = false
+                    }
+                }
+                if hit {
+                    var x : Finding = Finding(policy.name, "bans", f.name, f.version, "banned: {b.reason}")
+                    if b.replacement.len() > 0 {
+                        x.help = "use {b.replacement}"
+                    }
+                    found.append(x)
+                }
+            }
+            if f.kind == "index" and r.has_indexes and not r.indexes.contains(f.index) {
+                found.append(Finding(policy.name, "sources", f.name, f.version, "index {f.index}: not allowed; allowed: {r.indexes.join(", ")}"))
+            }
+            if f.kind == "git" and r.has_git {
+                var ok : bool = false
+                for var prefix in r.git {
+                    if f.url.starts_with(prefix) {
+                        ok = true
+                    }
+                }
+                if not ok {
+                    found.append(Finding(policy.name, "sources", f.name, f.version, "git {f.url}: not allowed"))
+                }
+            }
+            if f.kind == "path" and r.path != "any" {
+                var inside : bool = ws_dir.len() > 0 and (f.dir == ws_dir or f.dir.starts_with(ws_dir + "/"))
+                var shown : string = f.dir
+                if ws_dir.len() > 0 {
+                    shown = kqtc.pkg.util.slashes(kqtc.pkg.util.relpath(f.dir, ws_dir))
+                }
+                if r.path == "none" {
+                    found.append(Finding(policy.name, "sources", f.name, f.version, "path {shown}: not allowed"))
+                } else if not inside {
+                    found.append(Finding(policy.name, "sources", f.name, f.version, "path {shown}: outside the workspace"))
+                }
+            }
+            if f.kind == "index" and f.signer.len() > 0 {
+                var at : int32 = r.signer_indexes.index_of(f.index)
+                if at >= 0 and not r.signer_keys[at].contains(f.signer) {
+                    found.append(Finding(policy.name, "signers", f.name, f.version, "its .kqp from index {f.index} is not signed by a key of the policy"))
+                }
+            }
+            if f.yanked {
+                found.extend(_effect_finding(r.yanked, Finding(policy.name, "yanked", f.name, f.version, "yanked")))
+            }
+            for var x in found {
+                x.path = _path_to(facts, root, f.name, f.version)
+                out.append(x)
+            }
+            var seen : array<string> = []
+            if versions_of.contains(f.name) {
+                seen = versions_of[f.name]
+            }
+            if not seen.contains(f.version) {
+                seen.append(f.version)
+            }
+            versions_of[f.name] = seen
+        }
+        for var name in kqtc.pkg.util.sorted_strings(versions_of.keys()) {
+            var versions : array<string> = versions_of[name]
+            if versions.len() > 1 {
+                var x : Finding = Finding(policy.name, "duplicates", name, "", kqtc.pkg.util.sorted_strings(versions).join(", "))
+                out.extend(_effect_finding(r.duplicates, x))
+            }
+        }
+    }
+    return out
+}

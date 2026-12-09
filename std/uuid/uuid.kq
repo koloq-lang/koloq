@@ -1,0 +1,329 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Generation and manipulation of unique identifiers (UUID, RFC 4122 / 9562;
+v4, v7, v5). Explicit import: `import uuid`.
+
+Design choices, and the reason for each (the guide chapter
+doc/lang/guide/87-uuid.md shows the module in use):
+- **`Uuid` is a `class`, not a `struct`** (spec decision #3 wants a value-
+  type `struct`): Koloq structs are plain data aggregates with no methods
+  or operator overloading (doc/lang/guide/15-structs.md), but `Uuid`'s API
+  needs both (`to_string`/`compare`/`==`/`</`>`) — a `struct` literally
+  cannot express this. A `class` instance is heap-allocated/reference-typed
+  rather than the value-typed, copy-on-assignment semantics the spec wanted
+  for cheap actor-message passing; sharing a `Uuid` across actors needs the
+  usual `mov`/`clone` at the message boundary, same as any other class.
+- **Internal representation is `array<uint8, 16>` worth of bytes (16
+  elements), not two `uint64` (`hi`/`lo`)** (spec decision #4): the spec
+  itself says the exact layout is "a detail of implementation, not part of
+  the public contract." Storing raw bytes lets every byte-facing operation
+  (`to_string`/`to_bytes`/`from_bytes`/`parse`/`v4`/`v7`/`v5`'s version and
+  variant bit-setting) go through `encoding.codecs.hex_encode`/`hex_decode`
+  and plain byte-array indexing — well-tested, existing facilities — instead
+  of hand-rolled `uint64` bit-packing/unpacking, which is exactly the kind
+  of arithmetic that turned out to be a significant source of bugs while
+  implementing `regex`/`crypto`. Byte-array lexicographic comparison gives
+  the identical ordering to comparing the two big-endian `uint64`s would.
+@since 1.0
+#/
+module uuid
+
+import root
+import stdext
+import crypto
+import time
+import encoding.codecs
+import text
+
+#require(library="base.kqs")
+
+/#
+Error manipulating a UUID: a malformed string passed to `parse`, or an
+incorrect byte count passed to `from_bytes`. Generation (`v4`/`v7`/`v5`)
+does not fail in the nominal case.
+@since 1.0
+#/
+export class UuidException extends root.Exception {
+    /# Builds the UUID exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Unique 128-bit identifier (UUID, RFC 4122 / 9562).
+
+Conceptually immutable: methods return new values and never modify an
+existing instance in place. See the module header for why this is a `class`
+(needs methods/operators) rather than the spec's `struct`, and why the
+internal representation is raw bytes rather than two `uint64`s.
+@since 1.0
+#/
+export class Uuid implements root.Comparable<Uuid>, root.Equatable<Uuid>, root.Printable {
+    private var raw : array<uint8>
+
+    fn init(raw : array<uint8>) var {
+        self.raw = raw
+    }
+
+    /#
+    Raw bytes in big-endian order (most significant byte first).
+    @returns  A 16-byte buffer (a fresh copy - safe to mutate without
+              affecting this `Uuid`).
+    #/
+    fn to_bytes() -> array<uint8> {
+        var out : array<uint8> = []
+        var i : int32 = 0
+        while i < 16 {
+            out.append(self.raw[i])
+            i = i + 1
+        }
+        return out
+    }
+
+    /#
+    Canonical lowercase form: `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (8-4-4-4-12).
+    @returns  The canonical string (36 characters).
+    #/
+    fn to_string() -> string {
+        var g1 : array<uint8> = self.raw[0:4]
+        var g2 : array<uint8> = self.raw[4:6]
+        var g3 : array<uint8> = self.raw[6:8]
+        var g4 : array<uint8> = self.raw[8:10]
+        var g5 : array<uint8> = self.raw[10:16]
+        var s1 : string = encoding.codecs.hex_encode(g1)
+        var s2 : string = encoding.codecs.hex_encode(g2)
+        var s3 : string = encoding.codecs.hex_encode(g3)
+        var s4 : string = encoding.codecs.hex_encode(g4)
+        var s5 : string = encoding.codecs.hex_encode(g5)
+        return s1 + "-" + s2 + "-" + s3 + "-" + s4 + "-" + s5
+    }
+
+    /#
+    Whether this is the nil UUID (`00000000-0000-0000-0000-000000000000`).
+    @returns  `true` if every bit is zero.
+    #/
+    fn is_nil() -> bool {
+        var i : int32 = 0
+        while i < 16 {
+            if self.raw[i] != 0 {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    /#
+    Version number (the RFC "version" field): 4, 7, 5, etc.
+    @returns  The version number (0 for the nil UUID).
+    #/
+    fn version() -> uint8 {
+        return self.raw[6] >> 4
+    }
+
+    /#
+    Three-way comparison (useful for sorting; v7 sorts in creation order).
+    @param other  The other identifier.
+    @returns      `LESS`, `EQUAL`, or `GREATER`.
+    #/
+    fn compare(other : Uuid) -> enum root.Ordering {
+        var i : int32 = 0
+        while i < 16 {
+            if self.raw[i] < other.raw[i] {
+                return root.Ordering.LESS
+            }
+            if self.raw[i] > other.raw[i] {
+                return root.Ordering.GREATER
+            }
+            i = i + 1
+        }
+        return root.Ordering.EQUAL
+    }
+
+    /# Equality. @param other The other identifier. @returns `self == other`. #/
+    operator ==(other : Uuid) -> bool {
+        return self.compare(other) == root.Ordering.EQUAL
+    }
+
+    /# Strictly less than (128-bit order). @param other The other. @returns `self < other`. #/
+    operator <(other : Uuid) -> bool {
+        return self.compare(other) == root.Ordering.LESS
+    }
+
+    /# Strictly greater than. @param other The other. @returns `self > other`. #/
+    operator >(other : Uuid) -> bool {
+        return self.compare(other) == root.Ordering.GREATER
+    }
+    /#
+    The text of this value, its `to_string()`: `"{x}"` and `cast<string>(x)` write it.
+    @returns The text.
+    @since 1.0
+    #/
+    operator string () -> string {
+        return self.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generation.
+// ---------------------------------------------------------------------------
+
+/#
+Generates a **version 4** UUID (random, 122 bits of entropy), from the
+**secure** CSPRNG `crypto.random_bytes`. Unguessable, suited to a publicly
+exposed use (token, share link, non-enumerable identifier).
+@returns  A UUIDv4.
+@throws CryptoException  If the system entropy source is unavailable (see `crypto`).
+#/
+export fn v4() -> Uuid {
+    var raw : array<uint8> = crypto.random_bytes(16)
+    var version_mask : uint8 = 0x0F
+    var version_bits : uint8 = 0x40
+    raw[6] = (raw[6] & version_mask) | version_bits
+    var variant_mask : uint8 = 0x3F
+    var variant_bits : uint8 = 0x80
+    raw[8] = (raw[8] & variant_mask) | variant_bits
+    return Uuid(raw)
+}
+
+/#
+Generates a **version 7** UUID (temporal, sortable): 48 bits of millisecond
+timestamp since the Unix epoch (`time`), followed by **secure**
+randomness (`crypto.random_bytes`). Two UUIDv7s created in distinct
+milliseconds sort in creation order; within the same millisecond, relative
+order is **not** guaranteed (sub-millisecond bits are random, no sequence
+counter).
+@returns  A UUIDv7.
+@throws CryptoException  If the system entropy source is unavailable (see `crypto`).
+#/
+export fn v7() -> Uuid {
+    var ms : int64 = time.now().since_epoch().as_millis()
+    var mask : int64 = 0xFF
+    var raw : array<uint8> = []
+    raw.append(cast<uint8>((ms >> 40) & mask))
+    raw.append(cast<uint8>((ms >> 32) & mask))
+    raw.append(cast<uint8>((ms >> 24) & mask))
+    raw.append(cast<uint8>((ms >> 16) & mask))
+    raw.append(cast<uint8>((ms >> 8) & mask))
+    raw.append(cast<uint8>(ms & mask))
+    var rnd : array<uint8> = crypto.random_bytes(10)
+    var i : int32 = 0
+    while i < 10 {
+        raw.append(rnd[i])
+        i = i + 1
+    }
+    var version_mask : uint8 = 0x0F
+    var version_bits : uint8 = 0x70
+    raw[6] = (raw[6] & version_mask) | version_bits
+    var variant_mask : uint8 = 0x3F
+    var variant_bits : uint8 = 0x80
+    raw[8] = (raw[8] & variant_mask) | variant_bits
+    return Uuid(raw)
+}
+
+/#
+Generates a **version 5** UUID (deterministic): **SHA-1** hash
+(`crypto.sha1`) of a `namespace` (itself a `Uuid`) concatenated with a
+`name`'s UTF-8 bytes (RFC 4122 §4.3), so the result matches other
+implementations of RFC 4122 version 5 for any name. The same
+`(namespace, name)` pair **always** produces the same UUID.
+
+SHA-1 is used here only because RFC 9562 mandates it for v5 (interop);
+`crypto.sha1` is `crypto`'s documented legacy-interop exception.
+@param namespace  The namespace UUID (e.g. one of the RFC's predefined
+                   DNS/URL namespaces).
+@param name       The name to hash within that namespace (as UTF-8).
+@returns          A reproducible UUIDv5.
+#/
+export fn v5(namespace : Uuid, name : string) -> Uuid {
+    var ns_bytes : array<uint8> = namespace.to_bytes()
+    var name_bytes : array<uint8> = name.encode_utf8()
+    var combined : array<uint8> = []
+    var i : int32 = 0
+    while i < ns_bytes.len() {
+        combined.append(ns_bytes[i])
+        i = i + 1
+    }
+    var j : int32 = 0
+    while j < name_bytes.len() {
+        combined.append(name_bytes[j])
+        j = j + 1
+    }
+    var full_hash : array<uint8> = crypto.sha1(combined)
+    var raw : array<uint8> = full_hash[0:16]
+    var version_mask : uint8 = 0x0F
+    var version_bits : uint8 = 0x50
+    raw[6] = (raw[6] & version_mask) | version_bits
+    var variant_mask : uint8 = 0x3F
+    var variant_bits : uint8 = 0x80
+    raw[8] = (raw[8] & variant_mask) | variant_bits
+    return Uuid(raw)
+}
+
+/#
+Returns the **nil** UUID: `00000000-0000-0000-0000-000000000000` (all bits zero).
+@returns  The nil UUID.
+#/
+export fn nil_uuid() -> Uuid {
+    var raw : array<uint8> = []
+    var i : int32 = 0
+    while i < 16 {
+        raw.append(0)
+        i = i + 1
+    }
+    return Uuid(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Parsing and conversion.
+// ---------------------------------------------------------------------------
+
+/#
+Parses a string in **strict canonical** `8-4-4-4-12` form (exactly 36
+characters, dashes at positions 8/13/18/23) into the corresponding `Uuid`.
+Hex digits are accepted in **either case**, but **no other form** is
+tolerated: no dash-free form, no `{...}` braces, no `urn:uuid:` prefix.
+@param s  The canonical textual representation.
+@returns  The parsed identifier.
+@throws UuidException  If the string is not a valid canonical UUID (length,
+                       characters, dash positions).
+#/
+export fn parse(s : string) -> Uuid {
+    if s.len() != 36 {
+        throw UuidException()
+    }
+    var d1 : string = s.substring(8, 9)
+    var d2 : string = s.substring(13, 14)
+    var d3 : string = s.substring(18, 19)
+    var d4 : string = s.substring(23, 24)
+    if d1 != "-" or d2 != "-" or d3 != "-" or d4 != "-" {
+        throw UuidException()
+    }
+    var hex : string = s.substring(0, 8) + s.substring(9, 13) + s.substring(14, 18) + s.substring(19, 23) + s.substring(24, 36)
+    var bytes : array<uint8> = []
+    var invalid : bool = false
+    try {
+        bytes = encoding.codecs.hex_decode(hex)
+    } catch {
+        invalid = true
+    }
+    if invalid or bytes.len() != 16 {
+        throw UuidException()
+    }
+    return Uuid(bytes)
+}
+
+/#
+Builds a `Uuid` from its 16 raw bytes (big-endian order).
+@param bytes  Exactly 16 bytes.
+@returns      The corresponding identifier.
+@throws UuidException  If the array is not exactly 16 bytes.
+#/
+export fn from_bytes(bytes : array<uint8>) -> Uuid {
+    if bytes.len() != 16 {
+        throw UuidException()
+    }
+    return Uuid(bytes)
+}

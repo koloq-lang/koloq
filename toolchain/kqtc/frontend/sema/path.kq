@@ -1,0 +1,724 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Paths into a value: `point.x`, `people[0].name`, `pair[0].y` -- the part of
+the evaluation of a data path that walks
+the fields of a struct and the accesses that follow a variable --, and the
+`{ ... }` literal a struct or a map is given (its keys and values, checked
+as an assignment checks them).
+
+A field is looked up in the struct of the value before it, and gives a value of
+the field's type, known at run time. A `{ ... }` literal has no type of its
+own: assigned to a struct its keys name fields, assigned to a map they are
+expressions; it is checked against the type it is assigned to.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+
+/#
+The parts of the identifier `id`, in one list: `self.<identifier>` and
+`super.<identifier>` are written as `self` or `super` then the identifier,
+whose parts follow it here.
+#/
+export fn flat_parts(s : Sema, id : int32) -> array<int32> {
+    var parts : array<int32> = s.tree.children(id, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() >= 2 and (s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.SELF or s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.SUPER or s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.GLOBAL) and s.tree.kinds[parts[1]] == kqtc.frontend.ast.NodeKind.IDENT {
+        // `self.a.b`, `global.a.b`: `self`, the identifier `a`, then what follows it.
+        var out : array<int32> = [parts[0]]
+        out.extend(s.tree.children(parts[1], kqtc.frontend.ast.Role.PARTS))
+        var i : int32 = 2
+        while i < parts.len() {
+            out.append(parts[i])
+            i = i + 1
+        }
+        return out
+    }
+    return parts
+}
+
+/# Whether the access `part` indexes the object itself (`self[i]`, its class's indexer). #/
+fn _indexes_self(s : Sema, part : int32) -> bool {
+    var base : int32 = s.tree.child(part, kqtc.frontend.ast.Role.IDENT)
+    return base >= 0 and s.tree.kinds[base] == kqtc.frontend.ast.NodeKind.SELF
+}
+
+/# Whether what the access `part` indexes is reached from `self` (`self.items[0]`). #/
+export fn accessor_on_self(s : Sema, part : int32) -> bool {
+    var base : int32 = s.tree.child(part, kqtc.frontend.ast.Role.IDENT)
+    if base < 0 {
+        return false
+    }
+    if kqtc.frontend.sema._indexes_self(s, part) {
+        return true
+    }
+    var parts : array<int32> = s.tree.children(base, kqtc.frontend.ast.Role.PARTS)
+    return parts.len() > 0 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.SELF
+}
+
+/#
+The names of what the access `part` indexes (`items` of `items[0]`, `a`, `b` of
+`a.b[0]`, `items` of `self.items[0]`): empty for anything else than names.
+#/
+export fn accessor_names(s : Sema, part : int32) -> array<string> {
+    var out : array<string> = []
+    var base : int32 = s.tree.child(part, kqtc.frontend.ast.Role.IDENT)
+    if base < 0 {
+        return out
+    }
+    for var p in kqtc.frontend.sema.flat_parts(s, base) {
+        if s.tree.kinds[p] == kqtc.frontend.ast.NodeKind.NAME {
+            out.append(s.tree.texts[p])
+        } else if s.tree.kinds[p] == kqtc.frontend.ast.NodeKind.GLOBAL and out.len() == 0 {
+            out.append(kqtc.frontend.sema.GLOBAL_SCOPE)
+        } else if s.tree.kinds[p] != kqtc.frontend.ast.NodeKind.SELF {
+            return []
+        }
+    }
+    return out
+}
+
+/# The single name the identifier node `ident` is made of, "" for anything else. #/
+fn _single_name(s : Sema, ident : int32) -> string {
+    if ident < 0 {
+        return ""
+    }
+    var parts : array<int32> = s.tree.children(ident, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.NAME {
+        return ""
+    }
+    return s.tree.texts[parts[0]]
+}
+
+/#
+Resolve the identifier `id` when it is a path into a value -- its head names a
+variable, a parameter or a constant, and fields or accesses follow: the head in
+`expr_ref`, the path marked in `expr_path`, the expressions of its accesses
+resolved in `t`. False when `id` is not such a path (a plain name, a name with
+one access, a name through modules): it is resolved as before -- unless
+`single`, for the target of an assignment, where a name with one access is a
+path too.
+#/
+export fn resolve_path(var s : Sema, id : int32, t : int32, single : bool) -> bool {
+    var parts : array<int32> = kqtc.frontend.sema.flat_parts(s, id)
+    if parts.len() < 2 and not (single and parts.len() == 1 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.ACCESSOR) {
+        return false
+    }
+    var is_super : bool = s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.SUPER
+    var is_self : bool = s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.SELF or is_super
+    if s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.ACCESSOR and kqtc.frontend.sema.accessor_on_self(s, parts[0]) {
+        // `self.items[0]`: what is indexed is reached from the instance.
+        is_self = true
+    }
+    var head : int32 = -1
+    var through_global : bool = false
+    if is_self {
+        // `self.<...>`: the instance of the method being analysed; `super.<...>`:
+        // the same instance, seen as one of a class it extends.
+        head = s.body_class
+        if is_super {
+            head = kqtc.frontend.sema.super_class(s, parts[0])
+            s.through_super[id] = true
+        }
+        if head < 0 and not is_super and s.body_class < 0 {
+            s.error(id, kqtc.frontend.sema.INVALID_EXPRESSION, "`self` is only in a method of a class")
+            return true
+        }
+        if head < 0 {
+            s.met_pending = true
+            return true
+        }
+        if parts.len() == 2 and s.tree.kinds[parts[1]] == kqtc.frontend.ast.NodeKind.NAME {
+            // `self.NAME`, a constant of the class or of one it extends.
+            var constant : int32 = kqtc.frontend.sema.class_constant(s, head, s.tree.texts[parts[1]])
+            if constant >= 0 {
+                if kqtc.frontend.sema.accessible(s, constant, id) {
+                    s.expr_ref[id] = constant
+                }
+                return true
+            }
+        }
+    } else {
+        var head_name : string = ""
+        if s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.NAME {
+            head_name = s.tree.texts[parts[0]]
+        } else if s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.ACCESSOR {
+            var indexed : array<string> = kqtc.frontend.sema.accessor_names(s, parts[0])
+            if indexed.len() > 0 {
+                head_name = indexed[0]
+            }
+        }
+        if head_name.len() == 0 {
+            return false
+        }
+        if head_name == kqtc.frontend.sema.GLOBAL_SCOPE and parts.len() + kqtc.frontend.sema.accessor_names(s, parts[0]).len() >= 2 {
+            // `global.g[0]`: the variable of the module, past a local of the same name.
+            through_global = true
+        } else {
+            head = s.node_named(t, head_name, true)
+            if head < 0 {
+                return false
+            }
+            s.used_nodes[head] = true                  // the head of a path is used (`s.a`: `s`; `--warn-unused`)
+        }
+    }
+    var qualified : int32 = 0
+    if not is_self and (through_global or s.tree.kinds[head] == kqtc.frontend.ast.NodeKind.MODULE_DECL or s.tree.kinds[head] == kqtc.frontend.ast.NodeKind.CLASS_DECL) {
+        // `module.value.<...>`, `Class.attribute.<...>`: the head is the variable or
+        // the constant of the module, or the static attribute, the names lead to; a
+        // name through modules alone is no path.
+        var names : array<string> = []
+        var plain : bool = true
+        for var part in parts {
+            match (s.tree.kinds[part]) {
+                kqtc.frontend.ast.NodeKind.NAME: names.append(s.tree.texts[part])
+                kqtc.frontend.ast.NodeKind.ACCESSOR: {
+                    names.extend(kqtc.frontend.sema.accessor_names(s, part))
+                    plain = false
+                }
+                _: {
+                    plain = false
+                    break
+                }
+            }
+        }
+        var count : int32 = 2
+        while count <= names.len() and qualified == 0 {
+            var before : int32 = s.reported
+            var outer : bool = s.met_pending
+            s.muted = s.muted + 1
+            var reached : array<int32> = kqtc.frontend.sema.resolve_name(s, names.slice(0, count), id, t, true)
+            s.muted = s.muted - 1
+            if s.reported == before and not s.met_pending and reached.len() > 0 and reached[reached.len() - 1] >= 0 {
+                var found : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[reached[reached.len() - 1]]
+                if found == kqtc.frontend.ast.NodeKind.VAR_DECL or found == kqtc.frontend.ast.NodeKind.CONST_DECL {
+                    head = reached[reached.len() - 1]
+                    qualified = count
+                }
+            }
+            s.reported = before
+            s.met_pending = outer
+            count = count + 1
+        }
+        if qualified == 0 or (plain and qualified == names.len() and not single) {
+            return false
+        }
+    }
+    var hk : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[head]
+    if not is_self and hk != kqtc.frontend.ast.NodeKind.VAR_DECL and hk != kqtc.frontend.ast.NodeKind.ARGUMENT and hk != kqtc.frontend.ast.NodeKind.CONST_DECL {
+        return false
+    }
+    if hk == kqtc.frontend.ast.NodeKind.VAR_DECL and kqtc.frontend.sema.member_of(s, head) >= 0 and qualified == 0 {
+        // An attribute named alone, followed by a field or an access: reached from `self`.
+        if not kqtc.frontend.sema.reached_from_self(s, head) {
+            s.met_pending = true
+            return true
+        }
+        s.implicit_self[id] = head
+        head = s.body_class
+    }
+    var mark : int32 = s.reported
+    for var part in parts {
+        var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[part]
+        if kind == kqtc.frontend.ast.NodeKind.ACCESSOR {
+            var slices : int32 = s.tree.child(part, kqtc.frontend.ast.Role.SLICES)
+            val on_self : bool = kqtc.frontend.sema._indexes_self(s, part)
+            if slices < 0 or (kqtc.frontend.sema.accessor_names(s, part).len() == 0 and not on_self) {
+                s.met_pending = true
+                return true
+            }
+            kqtc.frontend.sema.resolve_slices(s, slices, part, t)
+            if s.failed_since(mark) {
+                return true
+            }
+        } else if kind != kqtc.frontend.ast.NodeKind.NAME and kind != kqtc.frontend.ast.NodeKind.SELF and kind != kqtc.frontend.ast.NodeKind.SUPER {
+            // A method called on the value: not covered yet.
+            s.met_pending = true
+            return true
+        }
+    }
+    s.expr_ref[id] = head
+    s.expr_path[id] = true
+    if qualified > 0 {
+        s.head_parts[id] = qualified
+    }
+    return true
+}
+
+/#
+The first name of the path `id` when nothing visible from the table `t` has that
+name -- neither a declaration nor a module --, "" otherwise (a path from `self`,
+`super` or `global`, or one whose head is declared).
+#/
+export fn unknown_head(s : Sema, id : int32, t : int32) -> string {
+    var parts : array<int32> = kqtc.frontend.sema.flat_parts(s, id)
+    if parts.len() == 0 {
+        return ""
+    }
+    var name : string = ""
+    if s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.NAME {
+        name = s.tree.texts[parts[0]]
+    } else if s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.ACCESSOR and not kqtc.frontend.sema.accessor_on_self(s, parts[0]) {
+        var indexed : array<string> = kqtc.frontend.sema.accessor_names(s, parts[0])
+        if indexed.len() > 0 {
+            name = indexed[0]
+        }
+    }
+    if name.len() == 0 or name == kqtc.frontend.sema.GLOBAL_SCOPE or s.node_named(t, name, true) >= 0 {
+        return ""
+    }
+    return name
+}
+
+/#
+Whether the attribute `field`, named alone, is one of the instance of the method
+being analysed: an attribute of its class, or of a class it extends, that is not
+static.
+#/
+export fn reached_from_self(s : Sema, field : int32) -> bool {
+    var m : int32 = kqtc.frontend.sema.member_of(s, field)
+    if m < 0 or s.body_class < 0 or s.tree.flag(m, kqtc.frontend.ast.Attr.STATIC) {
+        return false
+    }
+    return kqtc.frontend.sema.derives(s, s.body_class, kqtc.frontend.sema._class_holding(s, m))
+}
+
+/#
+The field `name` of the struct the operand `cur` is, read at the node `at`
+(a struct field): a value of the field's type known at run
+time. A name the struct has no field of is an error, as is a field asked of a
+primitive value; another value that is not a struct is not covered yet.
+#/
+/# The field `name` of the value `cur`, read at `at`: frozen when `cur` is (`through_frozen`). #/
+fn _field(var s : Sema, cur : int32, at : int32, name : string) -> int32 {
+    return kqtc.frontend.sema.through_frozen(s, cur, kqtc.frontend.sema._field_step(s, cur, at, name))
+}
+
+/#
+What is read through the value `source` -- a field, an element --, the operand `read`: frozen
+when `source` is, unless it holds no reference.
+#/
+export fn through_frozen(var s : Sema, source : int32, read : int32) -> int32 {
+    if read >= 0 and source >= 0 and kqtc.frontend.sema.is_frozen(s, s.values.types[source]) {
+        s.values.types[read] = kqtc.frontend.sema.frozen_of(s, s.values.types[read])
+    }
+    return read
+}
+
+fn _field_step(var s : Sema, cur : int32, at : int32, name : string) -> int32 {
+    // A pointer stands for what it points to.
+    var held : int32 = kqtc.frontend.sema.pointee_type(s, s.values.types[cur])
+    var tt : int32 = kqtc.frontend.sema.true_type(s, held)
+    if tt >= 0 and kqtc.frontend.sema.is_primitive(s.types.codes[tt]) {
+        // A number, a string: it has no field.
+        s.error(at, kqtc.frontend.sema.NOT_DEFINED, "Identifier '" + name + "' is not defined")
+        return -1
+    }
+    var cls : int32 = kqtc.frontend.sema.class_of(s, held)
+    if cls >= 0 {
+        if kqtc.frontend.sema.class_constant(s, cls, name) >= 0 {
+            // A constant has no place in an instance.
+            s.error(at, kqtc.frontend.sema.NOT_DEFINED, "'" + name + "' is a constant of the class: read it through the class")
+            return -1
+        }
+        var read : int32 = kqtc.frontend.sema.class_field(s, cls, at, name)
+        if read >= 0 and s.last_member >= 0 {
+            s.member_ref["{at}:" + name] = s.last_member
+        }
+        return read
+    }
+    if tt >= 0 and (s.types.codes[tt] == kqtc.frontend.syntax.SYN_ARRAY or s.types.codes[tt] == kqtc.frontend.syntax.SYN_MAP or s.types.codes[tt] == kqtc.frontend.syntax.SYN_TUPLE) {
+        // An array, a map, a tuple: it has methods, and no field.
+        s.error(at, kqtc.frontend.sema.NOT_DEFINED, "'" + name + "' is no member of '" + kqtc.frontend.sema._type_label(s, tt) + "': an array, a map and a tuple have methods, called with `()`, and no field")
+        return -1
+    }
+    if tt >= 0 and s.types.codes[tt] == kqtc.frontend.syntax.SYN_VARIANT {
+        // A variant holds one member or another: its fields are read once a test narrows it.
+        s.error(at, kqtc.frontend.sema.NOT_DEFINED, "'" + name + "' is no field of " + kqtc.frontend.sema._type_label(s, tt) + ": narrow it first (`if v is T`, a `match` on its members)" + kqtc.frontend.sema.not_narrowed_at(s, at))
+        return -1
+    }
+    if tt < 0 or s.types.codes[tt] != kqtc.frontend.syntax.SYN_STRUCT {
+        // A class not covered, a pointer to a struct, a module: not covered yet.
+        s.met_pending = true
+        return -1
+    }
+    // A field of a struct: what is read is no attribute of a class any more.
+    s.last_member = -1
+    var field : int32 = kqtc.frontend.sema.struct_field(s, s.types.decls[tt], name)
+    if field >= 0 {
+        // A field a path reaches is used; one a literal gives a value to is not.
+        s.used_nodes[field] = true
+    }
+    if field == kqtc.frontend.sema.NO_FIELD_TABLE {
+        s.met_pending = true
+        return -1
+    }
+    if field < 0 {
+        s.error_near(at, kqtc.frontend.sema.NOT_DEFINED, "Identifier '" + name + "' is not defined" + kqtc.frontend.sema.not_narrowed_at(s, at), name, s.symbols.own_names(s.owned_table[s.types.decls[tt]]))
+        return -1
+    }
+    s.member_ref["{at}:" + name] = field
+    var ft : int32 = kqtc.frontend.sema.field_type(s, field)
+    if ft < 0 {
+        s.met_pending = true
+        return -1
+    }
+    // A field of a typedef is read with the type it is declared with.
+    return kqtc.frontend.sema.field_operand(s, ft)
+}
+
+/# The answer of `struct_field` for a struct whose fields are not in a table. #/
+export const NO_FIELD_TABLE : int32 = -2
+
+/# The field `name` of the struct declaration `decl`, -1 when it has none, `NO_FIELD_TABLE` when its fields are not declared. #/
+export fn struct_field(s : Sema, decl : int32, name : string) -> int32 {
+    if decl < 0 or not s.owned_table.contains(decl) or s.tree.children(decl, kqtc.frontend.ast.Role.TYPE_PARAMS).len() > 0 {
+        // No table of fields, or a generic struct: not covered yet.
+        return kqtc.frontend.sema.NO_FIELD_TABLE
+    }
+    var e : int32 = s.symbols.own_entry(s.owned_table[decl], name)
+    if e < 0 or s.symbols.e_kind[e] != kqtc.frontend.symbols.SYM_NODE {
+        return -1
+    }
+    return s.symbols.e_ref[e]
+}
+
+/#
+The type of the struct field `field`: the one read from metadata, or its
+declared type resolved now, in the table the struct is declared in. -1 when it
+does not resolve or is not covered yet.
+#/
+export fn field_type(var s : Sema, field : int32) -> int32 {
+    if s.decl_type.contains(field) {
+        return s.decl_type[field]
+    }
+    var type_node : int32 = s.tree.child(field, kqtc.frontend.ast.Role.TYPE)
+    var owner : int32 = s.tree.parents[field]
+    if type_node < 0 or owner < 0 or not s.owned_table.contains(owner) {
+        return -1
+    }
+    var outer : bool = s.met_pending
+    s.met_pending = false
+    var mark : int32 = s.reported
+    var resolved : int32 = kqtc.frontend.sema.resolve_type(s, type_node, s.symbols.t_parent[s.owned_table[owner]], false, false)
+    if s.failed_since(mark) or s.met_pending {
+        resolved = -1
+    }
+    s.met_pending = outer
+    s.decl_type[field] = resolved
+    return resolved
+}
+
+/#
+The value the path `id` of the expression `expr` reads: the head variable, then
+each field and each access in turn. -1 once an error is reported or a part is
+not covered.
+#/
+export fn path_value(var s : Sema, expr : int32, id : int32, const_value : bool) -> int32 {
+    var cur : int32 = kqtc.frontend.sema._data(s, id, const_value)
+    if cur < 0 {
+        return -1
+    }
+    // The first part read through a frozen value, for the writes to refuse (`frozen_value_at`).
+    var through : int32 = -1
+    // The first part names the head itself -- unless the head is `self`, left
+    // unwritten, or a declaration of a module, named with its module.
+    var head_left : int32 = 1
+    if s.implicit_self.contains(id) {
+        head_left = 0
+    }
+    if s.head_parts.contains(id) {
+        head_left = s.head_parts[id]
+    }
+    for var part in kqtc.frontend.sema.flat_parts(s, id) {
+        var first : bool = head_left > 0
+        if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.CALL {
+            // The method called on the value read so far.
+            if through < 0 and kqtc.frontend.sema.is_frozen(s, s.values.types[cur]) {
+                through = part
+            }
+            break
+        }
+        if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.ACCESSOR {
+            // What is indexed: the head itself when it is named first, then each field named after it.
+            var indexed : array<string> = kqtc.frontend.sema.accessor_names(s, part)
+            var at : int32 = 0
+            if first and not kqtc.frontend.sema.accessor_on_self(s, part) {
+                at = head_left
+                if at > indexed.len() {
+                    at = indexed.len()
+                }
+            }
+            head_left = head_left - at
+            if kqtc.frontend.sema.accessor_on_self(s, part) {
+                head_left = 0
+            }
+            // The head itself indexed (`Table.sizes[2]`, `module.limits[2]`): read through the values it is declared with.
+            var indexed_decl : int32 = -1
+            if first and at >= indexed.len() and s.head_parts.contains(id) and s.expr_ref.contains(id) {
+                indexed_decl = s.expr_ref[id]
+            }
+            while at < indexed.len() {
+                if through < 0 and kqtc.frontend.sema.is_frozen(s, s.values.types[cur]) {
+                    through = part
+                }
+                cur = kqtc.frontend.sema._field(s, cur, part, indexed[at])
+                if cur < 0 {
+                    return -1
+                }
+                at = at + 1
+            }
+            // What an index reads is not on the path.
+            var held_frozen : int32 = s.frozen_at
+            var member : int32 = s.last_member
+            s.last_indexed = kqtc.frontend.sema.operand_type(s, cur)
+            var indexed_value : int32 = cur
+            if through < 0 and kqtc.frontend.sema.is_frozen(s, s.values.types[cur]) {
+                through = part
+            }
+            cur = kqtc.frontend.sema.access(s, expr, part, cur, s.tree.child(part, kqtc.frontend.ast.Role.SLICES), indexed_decl, const_value)
+            cur = kqtc.frontend.sema.through_frozen(s, indexed_value, cur)
+            s.frozen_at = held_frozen
+            s.last_member = member
+        } else if not first {
+            if through < 0 and kqtc.frontend.sema.is_frozen(s, s.values.types[cur]) {
+                through = part
+            }
+            cur = kqtc.frontend.sema._field(s, cur, part, s.tree.texts[part])
+        } else {
+            head_left = head_left - 1
+        }
+        if cur < 0 {
+            return -1
+        }
+    }
+    s.frozen_value_at = through
+    return cur
+}
+
+/#
+The `{ ... }` literal `n`: an operand that holds
+the literal itself. What its keys are depends on the type it is assigned to,
+which checks it (`assignable_key_values`).
+#/
+export fn key_value_operand(var s : Sema, n : int32) -> int32 {
+    var t : int32 = s.types.add(kqtc.frontend.syntax.SYN_KEY_VALUE, -1)
+    s.pseudo_types[t] = true
+    var v : int32 = kqtc.frontend.sema.operand(s, kqtc.frontend.syntax.SYN_KEY_VALUE, t)
+    s.values.nodes[v] = n
+    s.values.runtime[v] = true
+    return v
+}
+
+/#
+Resolve the keys of the `{ ... }` literals the expression `expr` is made of,
+each in the table its literal was met in: those
+of a map, a bare name being the variable that holds the key.
+#/
+export fn resolve_map_keys(var s : Sema, expr : int32) {
+    for var part in s.tree.children(expr, kqtc.frontend.ast.Role.PARTS) {
+        if s.tree.kinds[part] != kqtc.frontend.ast.NodeKind.KEY_VALUES or not s.expr_scope.contains(part) {
+            continue
+        }
+        for var pair in s.tree.children(part, kqtc.frontend.ast.Role.PAIRS) {
+            var key : int32 = s.tree.child(pair, kqtc.frontend.ast.Role.KEY)
+            var mark : int32 = s.reported
+            if key >= 0 and s.tree.kinds[key] == kqtc.frontend.ast.NodeKind.IDENT {
+                kqtc.frontend.sema._resolve_ident(s, key, s.expr_scope[part])
+            } else if key >= 0 {
+                kqtc.frontend.sema.resolve_expr(s, key, s.expr_scope[part])
+            }
+            if s.failed_since(mark) or s.met_pending {
+                return
+            }
+        }
+    }
+}
+
+/#
+The value of the expression `expr` of a `{ ... }` literal. A value was resolved
+with the literal; a key `is_key` -- of a map: a bare name is the variable that
+holds it -- is resolved here, in the table the literal was met in.
+#/
+fn _pair_value(var s : Sema, literal : int32, expr : int32, is_key : bool) -> int32 {
+    if expr < 0 or not s.expr_scope.contains(literal) {
+        s.met_pending = true
+        return -1
+    }
+    if is_key {
+        var mark : int32 = s.reported
+        if s.tree.kinds[expr] == kqtc.frontend.ast.NodeKind.IDENT {
+            // A bare name: the variable that holds the key.
+            kqtc.frontend.sema._resolve_ident(s, expr, s.expr_scope[literal])
+            if s.failed_since(mark) or s.met_pending {
+                return -1
+            }
+            return kqtc.frontend.sema.ident_value(s, expr, expr, false)
+        }
+        kqtc.frontend.sema.resolve_expr(s, expr, s.expr_scope[literal])
+        if s.failed_since(mark) or s.met_pending {
+            return -1
+        }
+    }
+    return kqtc.frontend.sema.evaluate(s, expr, false)
+}
+
+/#
+The `{ ... }` literal `v` assigned to the type `dst` (the
+key-value cases). To a struct: each key names a field -- "Unknown field" when
+it does not --, once, and each value goes into its field's type; every field is
+named (spec 3.10). To a map: each key goes into the key type and
+each value into the value type, two equal constant keys being an error.
+#/
+export fn assignable_key_values(var s : Sema, v : int32, dst : int32) -> bool {
+    var literal : int32 = s.values.nodes[v]
+    var code : uint16 = s.types.codes[dst]
+    if code != kqtc.frontend.syntax.SYN_STRUCT and code != kqtc.frontend.syntax.SYN_MAP {
+        if kqtc.frontend.sema.is_primitive(code) or code == kqtc.frontend.syntax.SYN_TUPLE or code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_ENUM {
+            return false
+        }
+        // A class, a pointer to a struct or a map.
+        s.met_pending = true
+        return false
+    }
+    var checked : array<int32> = []
+    var named_fields : map<string, bool> = {}
+    var constant_keys : map<string, bool> = {}
+    for var pair in s.tree.children(literal, kqtc.frontend.ast.Role.PAIRS) {
+        var key : int32 = s.tree.child(pair, kqtc.frontend.ast.Role.KEY)
+        var value_expr : int32 = s.tree.child(pair, kqtc.frontend.ast.Role.VALUE)
+        var into : int32 = -1
+        var key_operand : int32 = -1
+        var named : int32 = key
+        if code == kqtc.frontend.syntax.SYN_STRUCT {
+            var name : string = kqtc.frontend.sema._single_name(s, key)
+            if name.len() == 0 or s.tree.kinds[key] != kqtc.frontend.ast.NodeKind.IDENT {
+                // A key that is not a field name.
+                return false
+            }
+            var field : int32 = kqtc.frontend.sema.struct_field(s, s.types.decls[dst], name)
+            if field == kqtc.frontend.sema.NO_FIELD_TABLE {
+                s.met_pending = true
+                return false
+            }
+            if field < 0 {
+                s.error(key, kqtc.frontend.sema.NOT_DEFINED, "Unknown field named " + name)
+                return false
+            }
+            if name in named_fields {
+                s.error(key, kqtc.frontend.sema.INVALID_ASSIGNMENT, "The field " + name + " is given twice")
+                return false
+            }
+            named_fields[name] = true
+            into = kqtc.frontend.sema.field_type(s, field)
+            named = field
+        } else {
+            if s.types.counts[dst] < 2 {
+                s.met_pending = true
+                return false
+            }
+            var k : int32 = kqtc.frontend.sema._pair_value(s, literal, key, true)
+            if k < 0 {
+                return false
+            }
+            if not kqtc.frontend.sema.assignable(s, k, s.types.child(dst, 0)) {
+                return false
+            }
+            var spelled : string = kqtc.frontend.sema._constant_key(s, k)
+            if spelled.len() > 0 and spelled in constant_keys {
+                s.error(key, kqtc.frontend.sema.INVALID_KEY, "The key " + spelled.substring(2, spelled.len()) + " is given twice")
+                return false
+            }
+            if spelled.len() > 0 {
+                constant_keys[spelled] = true
+            }
+            key_operand = k
+            into = s.types.child(dst, 1)
+        }
+        if into < 0 {
+            s.met_pending = true
+            return false
+        }
+        var value : int32 = kqtc.frontend.sema._pair_value(s, literal, value_expr, false)
+        if value < 0 {
+            return false
+        }
+        if not kqtc.frontend.sema.assignable(s, value, into) {
+            return false
+        }
+        s.assign_override = -1
+        checked.append(named)
+        checked.append(key_operand)
+        checked.append(value)
+    }
+    if code == kqtc.frontend.syntax.SYN_STRUCT {
+        for var field_decl in s.tree.children(s.types.decls[dst], kqtc.frontend.ast.Role.FIELDS) {
+            var field_name : string = s.name_of(field_decl)
+            if field_name.len() > 0 and not named_fields.contains(field_name) {
+                s.error(literal, kqtc.frontend.sema.INVALID_ASSIGNMENT, "The field " + field_name + " is not given a value: a struct literal names every field")
+                return false
+            }
+        }
+    }
+    s.pairs[v] = checked
+    return true
+}
+
+/# A constant key `k`, spelled with its kind (`i:`, `s:`, `b:`, `c:`, `e:`) to compare it with the others of a literal; empty for a key known when the program runs. #/
+fn _constant_key(s : Sema, k : int32) -> string {
+    if s.values.runtime[k] {
+        return ""
+    }
+    var code : uint16 = s.values.codes[k]
+    if code == kqtc.frontend.syntax.SYN_ENUM_OPERAND {
+        return "e:{s.values.ints[k]}"
+    }
+    var raw : uint8 = s.values.raws[k]
+    if raw == kqtc.frontend.types.RAW_INT {
+        return "i:{s.values.ints[k]}"
+    }
+    if raw == kqtc.frontend.types.RAW_TEXT {
+        return "s:\"" + s.values.texts[k] + "\""
+    }
+    if raw == kqtc.frontend.types.RAW_BOOL {
+        return "b:{s.values.ints[k]}"
+    }
+    return ""
+}
+
+/#
+The type a variable infers from the `{ ... }` literal `v` (`infer_type`, the
+key-value case): a map of the types its first entry infers. -1 for an empty
+literal, or once an error is reported.
+#/
+export fn inferred_map_type(var s : Sema, v : int32) -> int32 {
+    var literal : int32 = s.values.nodes[v]
+    var pairs : array<int32> = s.tree.children(literal, kqtc.frontend.ast.Role.PAIRS)
+    if pairs.len() == 0 {
+        s.met_pending = true
+        return -1
+    }
+    // A literal with no type to be one of is a map: a bare name is the variable that holds the key.
+    var key_node : int32 = s.tree.child(pairs[0], kqtc.frontend.ast.Role.KEY)
+    var k : int32 = kqtc.frontend.sema._pair_value(s, literal, key_node, true)
+    if k < 0 {
+        return -1
+    }
+    var value : int32 = kqtc.frontend.sema._pair_value(s, literal, s.tree.child(pairs[0], kqtc.frontend.ast.Role.VALUE), false)
+    if value < 0 {
+        return -1
+    }
+    var kt : int32 = kqtc.frontend.sema._inferred_var_type(s, k)
+    var vt : int32 = kqtc.frontend.sema._inferred_var_type(s, value)
+    if kt < 0 or vt < 0 {
+        s.met_pending = true
+        return -1
+    }
+    var m : int32 = s.types.add(kqtc.frontend.syntax.SYN_MAP, -1)
+    s.types.set_children(m, [kt, vt])
+    return m
+}

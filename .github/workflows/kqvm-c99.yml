@@ -1,0 +1,176 @@
+name: kqvm (C99)
+
+# Build and C tests of the C VM, so that a target does not regress unseen.
+# The full gate (tests/run_checks.sh) is too long for CI; this is its first
+# step, plus the zero-warning rule: every build here runs with -Werror.
+# Linux jobs run in an ubuntu:26.04 container on the x86_64 runner: the
+# system the Linux arm64 release is signed on, and OpenSSL >= 3.2, which the
+# runner's own Ubuntu 24.04 (OpenSSL 3.0) does not have.
+
+# In the project's repository (owner koloq-lang) it runs on every push and every pull
+# request, on Linux: the check a branch needs before it enters main. No path filter, so that a
+# required check always reports. Elsewhere (a private copy, where Actions minutes are counted
+# and a macOS minute counts ten) a push or a pull request runs nothing, and the workflow runs
+# when it is started by hand (Actions > kqvm (C99) > Run workflow), with the platforms chosen:
+# all of them, Linux and macOS (posix: the platforms a release tag must be green on), or
+# Linux, macOS or Windows alone.
+# The release workflow calls it on the tag of a build b<N> (platforms: posix), so that each
+# published build has been through it on Linux and macOS.
+on:
+  # Branches only: a build's tag is checked by the release workflow, which calls this one.
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'Platforms to build'
+        type: choice
+        options: [all, posix, linux, macos, windows]
+        default: linux
+  workflow_call:
+    inputs:
+      platforms:
+        description: 'Platforms to build: all, posix, linux, macos or windows'
+        type: string
+        default: posix
+
+jobs:
+  build:
+    # A push or a pull request in the project's repository only; not on a run started by
+    # hand for Windows alone.
+    if: >-
+      ((github.event_name != 'push' && github.event_name != 'pull_request') || github.repository_owner == 'koloq-lang')
+      && (github.event_name != 'workflow_dispatch' || inputs.platforms != 'windows')
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux with gcc and clang on a push or a pull request; on a run started by
+        # hand, the platforms chosen (all and posix: Linux and macOS here; all: Windows below too).
+        include: ${{ fromJSON((github.event_name != 'workflow_dispatch' || inputs.platforms == 'linux') && '[{"os":"ubuntu-latest","container":"ubuntu:26.04","cc":"gcc"},{"os":"ubuntu-latest","container":"ubuntu:26.04","cc":"clang"}]' || inputs.platforms == 'macos' && '[{"os":"macos-latest","cc":"clang"}]' || '[{"os":"ubuntu-latest","container":"ubuntu:26.04","cc":"gcc"},{"os":"ubuntu-latest","container":"ubuntu:26.04","cc":"clang"},{"os":"macos-latest","cc":"clang"}]') }}
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The four external libraries (doc/BUILDING.md).
+      # In the container, as root: no sudo, and nothing preinstalled.
+      - name: Dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential clang cmake \
+              pkg-config libpcre2-dev libssl-dev libffi-dev zlib1g-dev
+
+      # Homebrew's default OpenSSL is 4.x, whose API changes (SSL_set1_host
+      # deprecated, const X509_NAME) the VM does not follow yet: OpenSSL 3,
+      # as doc/BUILDING.md says, found first by pkg-config (Makefile and CMake).
+      - name: Dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install pkg-config pcre2 openssl@3 libffi
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+
+      - name: Check dependencies
+        working-directory: vm
+        run: make check-deps
+
+      # The shipped build: the Makefile's (-O2 -flto), the debugger with it.
+      - name: Build (make)
+        working-directory: vm
+        run: make -j4 KQVM_EXTRA_CFLAGS=-Werror
+
+      # The tests built with ASan (test_vm_gc_asan, test_vm_objects_asan) look for leaks
+      # at exit on Linux, where LeakSanitizer comes with ASan; macOS has none (its leaks
+      # step is tests/vm/cases/leaks/run.sh, in the gate).
+      - name: Test (make)
+        working-directory: vm
+        env:
+          ASAN_OPTIONS: ${{ runner.os == 'Linux' && 'detect_leaks=1' || '' }}
+        run: make -j4 test KQVM_EXTRA_CFLAGS=-Werror
+
+      # CMake Release (-O3, no LTO) inlines differently and finds warnings
+      # the Makefile's build does not (-Wmaybe-uninitialized, for one).
+      # Not in build/: that directory holds tracked scripts.
+      - name: Configure (CMake)
+        working-directory: vm
+        run: cmake -S . -B cmake-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-Werror
+
+      - name: Build (CMake)
+        working-directory: vm
+        run: cmake --build cmake-build -j4
+
+      - name: Test (CMake)
+        working-directory: vm
+        run: ctest --test-dir cmake-build --output-on-failure
+
+  # Windows ARM64, the system the Windows release is signed on: MSVC through
+  # vm/build/cmake_windows.sh, the build doc/BUILDING.md describes, with
+  # warnings as errors (/WX). The libraries come from vcpkg, pinned to the commit
+  # the OpenSSL overlay was made from (vm/vcpkg-overlays/openssl/README.md:
+  # without the overlay, MSVC miscompiles OpenSSL and every TLS handshake crashes).
+  # vcpkg's binary cache is kept between runs: OpenSSL alone takes long to build.
+  # Like macOS, only on a run started by hand (a Windows minute counts double).
+  build-windows:
+    if: github.event_name == 'workflow_dispatch' && (inputs.platforms == 'all' || inputs.platforms == 'windows')
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        shell: bash
+    env:
+      VCPKG_COMMIT: 4cb050be2cfa7a947cdd2dd1a70e24b17774c979
+    steps:
+      # Before the checkout: the runner's Git checks out CRLF, which breaks every
+      # bash script (doc/BUILDING.md, line endings).
+      - name: LF checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v7
+
+      - name: Paths
+        run: |
+          echo "KOLOQ_VCPKG_ROOT=$(cygpath -m "$RUNNER_TEMP")/vcpkg" >> "$GITHUB_ENV"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=$(cygpath -m "$RUNNER_TEMP")/vcpkg-cache" >> "$GITHUB_ENV"
+
+      # Restored here and saved right after the dependencies, not at the job's end: a build
+      # that fails would otherwise leave nothing, and the next run builds OpenSSL again.
+      - name: vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-arm64-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vm/vcpkg-overlays/**') }}
+
+      - name: vcpkg (pinned)
+        run: |
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+          git clone -q https://github.com/microsoft/vcpkg "$KOLOQ_VCPKG_ROOT"
+          git -C "$KOLOQ_VCPKG_ROOT" checkout -q "$VCPKG_COMMIT"
+          cmd //c "$(cygpath -w "$KOLOQ_VCPKG_ROOT/bootstrap-vcpkg.bat")" -disableMetrics
+
+      # Outside a vcvarsarm64 shell, whose own vcpkg would shadow this one.
+      - name: Dependencies (vcpkg, with the OpenSSL overlay)
+        run: |
+          "$KOLOQ_VCPKG_ROOT/vcpkg.exe" install zlib pcre2 libffi openssl sqlite3 \
+              --triplet arm64-windows --overlay-ports="$(cygpath -m "$GITHUB_WORKSPACE/vm/vcpkg-overlays")"
+
+      - name: vcpkg binary cache, saved
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      # Every file it can, after a failure too: one run reports every error.
+      - name: Build (CMake, MSVC)
+        env:
+          KOLOQ_BUILD_KEEP_GOING: 1
+        run: bash vm/build/cmake_windows.sh vm vm/cmake-build -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+
+      - name: Test (CMake)
+        run: ctest --test-dir vm/cmake-build --output-on-failure

@@ -1,0 +1,168 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+What a value may hold for each operation that copies it out of its place: one table for
+`clone`, `freeze`, `serialize` and a message of an actor interface (or a signal), which the
+virtual machine applies too (`deepcopy.c`, `serialize_natives.c`) and the case
+`vm/portable_coherence` checks against both.
+
+| a value holds, at any depth          | clone | freeze  | serialize | message |
+|---------------------------------------|-------|---------|-----------|---------|
+| an object of an exclusive class       | no    | no      | no        | no      |
+| a reference typed by an actor class   | yes   | no      | no        | no      |
+| a reference typed `Actor`, an actor interface | yes | no | no     | yes     |
+| a function value                      | yes   | no      | no        | no      |
+| a future, a pointer, an iterator      | yes   | no      | no        | no      |
+
+"At any depth": the elements, entries, fields of a struct or of a class and of its parents,
+the arms of a variant, the items of a tuple. A field that is `transient` is not copied but
+evaluated again by its initializer, which `freeze` then freezes: only `freeze` counts it. A
+static field is the class's, not the value's.
+
+The exclusive classes have their own rule and code (`KQC-E328`, exclusive.kq), which `clone`
+and `freeze` keep; `serialize` takes them by its constraint `<T is not exclusive>`. What the
+declared types do not show -- a subclass that holds more than its base -- is refused when the
+program runs, by the same table.
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+
+/# The operations of the table. #/
+export const PORT_CLONE : int32 = 0
+export const PORT_FREEZE : int32 = 1
+export const PORT_SERIALIZE : int32 = 2
+export const PORT_MESSAGE : int32 = 3
+
+/#
+What a value of the type `t` holds that the operation `op` refuses, in the words of its
+diagnostic ("a function value", "a reference to the actor class 'Worker' ..."); "" when
+the declared types show nothing it refuses. An exclusive class is named only for a message.
+#/
+export fn refusal(var s : Sema, t : int32, op : int32) -> string {
+    var seen : array<int32> = []
+    return kqtc.frontend.sema._refusal(s, t, op, seen)
+}
+
+fn _refusal(var s : Sema, t : int32, op : int32, var seen : array<int32>) -> string {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, t)
+    if tt < 0 or seen.contains(tt) or op == kqtc.frontend.sema.PORT_CLONE {
+        return ""
+    }
+    seen.append(tt)
+    var code : uint16 = s.types.codes[tt]
+    if code == kqtc.frontend.syntax.SYN_FUNCTION {
+        return "a function value"
+    }
+    if code == kqtc.frontend.syntax.SYN_POINTER {
+        return "a pointer"
+    }
+    if code == kqtc.frontend.syntax.SYN_FUTURE {
+        return "a future"
+    }
+    if code == kqtc.frontend.syntax.SYN_STREAM {
+        return "a stream"
+    }
+    if code == kqtc.frontend.syntax.SYN_ITERATOR {
+        return "an iterator"
+    }
+    if code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE or code == kqtc.frontend.syntax.SYN_CLASS_TYPE or
+       code == kqtc.frontend.syntax.SYN_CLASS_INSTANCE_OPERAND {
+        var decl : int32 = s.types.decls[tt]
+        if decl < 0 or s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+            return ""
+        }
+        return kqtc.frontend.sema._class_refusal(s, decl, op, seen)
+    }
+    if code == kqtc.frontend.syntax.SYN_STRUCT or code == kqtc.frontend.syntax.SYN_GENERIC_STRUCT {
+        var decl : int32 = s.types.decls[tt]
+        if decl >= 0 and s.tree.kinds[decl] == kqtc.frontend.ast.NodeKind.STRUCT_DECL {
+            for var field in s.tree.children(decl, kqtc.frontend.ast.Role.FIELDS) {
+                var inner : string = kqtc.frontend.sema._refusal(s, kqtc.frontend.sema.field_type(s, field), op, seen)
+                if inner.len() > 0 {
+                    return op == kqtc.frontend.sema.PORT_MESSAGE ? "a struct holding " + inner : inner
+                }
+            }
+        }
+        return ""
+    }
+    var i : int32 = 0
+    while i < s.types.counts[tt] {
+        var inner : string = kqtc.frontend.sema._refusal(s, s.types.child(tt, i), op, seen)
+        if inner.len() > 0 {
+            return op == kqtc.frontend.sema.PORT_MESSAGE ? kqtc.frontend.sema._holder_text(code) + inner : inner
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+/# What an object of the class `cls` holds that `op` refuses: the class itself, then its parents' fields and its own. #/
+fn _class_refusal(var s : Sema, cls : int32, op : int32, var seen : array<int32>) -> string {
+    if kqtc.frontend.sema.is_actor(s, cls) {
+        if op == kqtc.frontend.sema.PORT_MESSAGE {
+            // `Actor`, the root of the actor classes, names any actor by its identity alone: it
+            // crosses as an actor interface's type does
+            var root : bool = s.kqc_defs.contains("actor_root") and s.kqc_defs["actor_root"] == cls
+            if not kqtc.frontend.sema.is_interface(s, cls) and not root {
+                return "a reference to the actor class '" + s.name_of(cls) + "' (only `Actor` or an actor interface's type crosses)"
+            }
+            return ""
+        }
+        return "an actor"
+    }
+    if op == kqtc.frontend.sema.PORT_MESSAGE and kqtc.frontend.sema.is_exclusive(s, cls) {
+        // what holds a file or a socket does not leave the process
+        return "the exclusive class '" + s.name_of(cls) + "'"
+    }
+    return kqtc.frontend.sema._fields_refusal(s, cls, op, seen)
+}
+
+fn _fields_refusal(var s : Sema, cls : int32, op : int32, var seen : array<int32>) -> string {
+    if s.class_extends.contains(cls) {
+        for var parent in s.class_extends[cls] {
+            // a class is marked by its node, negative: `seen` holds types too
+            if parent >= 0 and s.tree.kinds[parent] == kqtc.frontend.ast.NodeKind.CLASS_DECL and not seen.contains(-1 - parent) {
+                seen.append(-1 - parent)
+                var inherited : string = kqtc.frontend.sema._fields_refusal(s, parent, op, seen)
+                if inherited.len() > 0 {
+                    return inherited
+                }
+            }
+        }
+    }
+    var block : int32 = s.tree.child(cls, kqtc.frontend.ast.Role.BLOCK)
+    if block < 0 {
+        return ""
+    }
+    for var member in s.tree.children(block, kqtc.frontend.ast.Role.MEMBERS) {
+        var def : int32 = s.tree.child(member, kqtc.frontend.ast.Role.DECLARATIONS)
+        if def < 0 or s.tree.kinds[def] != kqtc.frontend.ast.NodeKind.VAR_DECL or s.tree.flag(member, kqtc.frontend.ast.Attr.STATIC) {
+            continue
+        }
+        // a transient field is not copied: evaluated again by its initializer, which freeze freezes
+        if s.tree.flag(member, kqtc.frontend.ast.Attr.TRANSIENT) and op != kqtc.frontend.sema.PORT_FREEZE {
+            continue
+        }
+        var ft : int32 = s.type_in(s.decl_type, def)
+        var found : string = ft >= 0 ? kqtc.frontend.sema._refusal(s, ft, op, seen) : ""
+        if found.len() == 0 and ft >= 0 and op == kqtc.frontend.sema.PORT_FREEZE and s.tree.flag(member, kqtc.frontend.ast.Attr.TRANSIENT) {
+            // the exclusive rule passes over a transient field; freeze freezes its new value
+            var held : int32 = kqtc.frontend.sema.exclusive_in(s, ft)
+            if held >= 0 {
+                found = "an object of the exclusive class '" + s.name_of(held) + "'"
+            }
+        }
+        if found.len() > 0 {
+            if op == kqtc.frontend.sema.PORT_MESSAGE {
+                return "an object of '" + s.name_of(cls) + "' holding " + found + " in its field '" + s.name_of(def) + "'"
+            }
+            if found.contains("`") {
+                return found
+            }
+            return found + ", held by `" + s.name_of(cls) + "." + s.name_of(def) + "`"
+        }
+    }
+    return ""
+}

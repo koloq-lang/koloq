@@ -1,0 +1,867 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The NXA lexer: source text to tokens.
+
+Lines matter in NXA — a line is a statement — so the lexer produces an `EOL`
+token for each newline, and one at the end of the input when the last line has
+no newline. Comments (`;` to the end of the line) produce no token.
+
+Tokens:
+- `.name` directives: `.text` `.data` `.bss` `.type` `.export` `.constant` `.frozen` `.extern` `.fn`
+  `.local` `.end` `.block`;
+- identifiers, and the reserved words of `keywords()` (type names, `true`,
+  `false`, `null`, `struct`, `class`, ...), which cannot name anything;
+- numbers: decimal digits, optionally `.digits` (a float32), then an optional
+  suffix `f` (float64) or `u` (unsigned); or `0x` / `0o` / `0b` followed by
+  digits of that base (a signed integer, no suffix). A sign is a separate token;
+- strings `"..."` and characters `'x'`, with the escapes `\n` `\r` `\t` `\\`
+  `\'` `\"` (and `\0` and `\u<number>` in a character, the number read like a
+  numeric literal: `\u8364`, `\u0x20ac`). A character above U+00FF, and any
+  `\u` escape, is a wide character; `''` is the null character;
+- punctuation `, : [ ] ( ) { } < > | = @ + -` and `->`.
+
+Every error is reported to the diagnostic bag and the lexer carries on after
+it, so that one bad character does not hide the rest of the file.
+
+Columns are 1-based. `debug_column` gives the column the
+assembler records in the debug section, one more than the real column on the
+first line of the file; it exists only for byte-identical debug output.
+
+@since 1.0
+#/
+module kqtc.asm.lexer
+
+import unicode
+import convert
+import kqtc.diag.span
+import kqtc.diag.diagnostic
+import kqtc.asm.errors
+
+export enum TokenKind {
+    EOF,
+    EOL,
+    IDENT,
+    KEYWORD,
+    DIRECTIVE,
+    INT,
+    UINT,
+    FLOAT32,
+    FLOAT64,
+    STRING,
+    CHAR,
+    WCHAR,
+    COMMA,
+    COLON,
+    LBRACKET,
+    RBRACKET,
+    LPAREN,
+    RPAREN,
+    LBRACE,
+    RBRACE,
+    LANGLE,
+    RANGLE,
+    PIPE,
+    EQUAL,
+    AT,
+    PLUS,
+    MINUS,
+    ARROW
+}
+
+/#
+One token. `text` is the source text for identifiers, keywords and directives
+(without the dot); the decimal value for integers (suffix removed, other
+bases converted); the digits for floats (suffix removed); the decoded content
+for strings. `code` is the code point of a character literal.
+#/
+export class Token {
+    var kind : enum TokenKind
+    var text : string
+    var code : int32
+    var line : int32
+    var column : int32
+    var length : int32
+    var debug_column : int32
+
+    fn init(kind : enum TokenKind, text : string, line : int32, column : int32, length : int32) var {
+        self.kind = kind
+        self.text = text
+        self.code = 0
+        self.line = line
+        self.column = column
+        self.length = length
+        self.debug_column = column
+        if line == 1 {
+            self.debug_column = column + 1
+        }
+    }
+
+    fn is_keyword(word : string) -> bool {
+        return self.kind == TokenKind.KEYWORD and self.text == word
+    }
+
+    fn is_directive(name : string) -> bool {
+        return self.kind == TokenKind.DIRECTIVE and self.text == name
+    }
+
+    fn span(file : string) -> kqtc.diag.span.Span {
+        return kqtc.diag.span.Span(file, self.line, self.column, self.length)
+    }
+}
+
+/# Reserved words: an identifier spelled like one of these is that keyword. The longest has 10
+   letters: `plain_name` looks for them only in parts that short. #/
+export fn keywords() -> array<string> {
+    return [
+    "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64",
+    "float", "float32", "float64", "bool", "char", "wchar", "string", "ptr",
+    "block", "extern", "export", "required", "native", "true", "false", "null",
+    "struct", "tuple", "enum", "variant", "array", "fn", "iter", "class",
+    "extends", "virtual", "static", "public", "private", "protected", "forward",
+    "actor", "future", "stream", "interface", "implements", "transient", "signal", "exclusive"
+    ]
+}
+
+/# Directives, spelled without their dot. #/
+export fn directives() -> array<string> {
+    return ["text", "data", "bss", "export", "extern", "fn", "local", "end", "type", "block", "frame", "package", "constant", "frozen"]
+}
+
+/# A readable name for a token kind, for messages. #/
+export fn describe(t : Token) -> string {
+    var k : enum TokenKind = t.kind
+    if k == TokenKind.EOF {
+        return "end of file"
+    }
+    if k == TokenKind.EOL {
+        return "end of line"
+    }
+    if k == TokenKind.IDENT {
+        return "identifier `" + t.text + "`"
+    }
+    if k == TokenKind.KEYWORD {
+        return "keyword `" + t.text + "`"
+    }
+    if k == TokenKind.DIRECTIVE {
+        return "directive `." + t.text + "`"
+    }
+    if k == TokenKind.INT or k == TokenKind.FLOAT32 {
+        return "number `" + t.text + "`"
+    }
+    if k == TokenKind.UINT {
+        return "number `" + t.text + "u`"
+    }
+    if k == TokenKind.FLOAT64 {
+        return "number `" + t.text + "f`"
+    }
+    if k == TokenKind.STRING {
+        return "string literal"
+    }
+    if k == TokenKind.CHAR or k == TokenKind.WCHAR {
+        return "character literal"
+    }
+    return "`" + kqtc.asm.lexer.punctuation(k) + "`"
+}
+
+/# The spelling of a punctuation token kind. #/
+export fn punctuation(kind : enum TokenKind) -> string {
+    if kind == TokenKind.COMMA {
+        return ","
+    }
+    if kind == TokenKind.COLON {
+        return ":"
+    }
+    if kind == TokenKind.LBRACKET {
+        return "["
+    }
+    if kind == TokenKind.RBRACKET {
+        return "]"
+    }
+    if kind == TokenKind.LPAREN {
+        return "("
+    }
+    if kind == TokenKind.RPAREN {
+        return ")"
+    }
+    if kind == TokenKind.LBRACE {
+        return "{{"
+    }
+    if kind == TokenKind.RBRACE {
+        return "}}"
+    }
+    if kind == TokenKind.LANGLE {
+        return "<"
+    }
+    if kind == TokenKind.RANGLE {
+        return ">"
+    }
+    if kind == TokenKind.PIPE {
+        return "|"
+    }
+    if kind == TokenKind.EQUAL {
+        return "="
+    }
+    if kind == TokenKind.AT {
+        return "@"
+    }
+    if kind == TokenKind.PLUS {
+        return "+"
+    }
+    if kind == TokenKind.MINUS {
+        return "-"
+    }
+    if kind == TokenKind.ARROW {
+        return "->"
+    }
+    return "?"
+}
+
+// Code points used by the lexer.
+const C_NL : int32 = 10
+const C_CR : int32 = 13
+const C_TAB : int32 = 9
+const C_SPACE : int32 = 32
+const C_QUOTE : int32 = 34
+const C_APOS : int32 = 39
+const C_BACKSLASH : int32 = 92
+const C_DOT : int32 = 46
+const C_SEMI : int32 = 59
+const C_UNDERSCORE : int32 = 95
+
+export class Lexer {
+    var file : string
+    var source : string
+    var _cps : array<int32>
+    var _pos : int32
+    var _line : int32
+    var _column : int32
+    var _bag : kqtc.diag.diagnostic.DiagnosticBag
+    var _keywords : map<string, bool>
+    var _directives : map<string, bool>
+    /# The words of the rest of the line, as written: after `.package`, and after `from` on a `.extern` line. #/
+    var _raw : bool
+    /# The line began with `.extern`: its `from` starts the words of its complement. #/
+    var _extern_line : bool
+    /# On an `.export` line, the word after `=` is read as written: a fingerprint, `0x…`. #/
+    var _export_line : bool
+
+    fn init(file : string, source : string, bag : kqtc.diag.diagnostic.DiagnosticBag) var {
+        self.file = file
+        self.source = source
+        self._cps = unicode.code_points(source)
+        self._pos = 0
+        self._line = 1
+        self._column = 1
+        self._bag = bag
+        self._raw = false
+        self._extern_line = false
+        self._export_line = false
+        self._keywords = {}
+        self._directives = {}
+        var words : array<string> = kqtc.asm.lexer.keywords()
+        var i : int32 = 0
+        while i < words.len() {
+            self._keywords[words[i]] = true
+            i = i + 1
+        }
+        var names : array<string> = kqtc.asm.lexer.directives()
+        i = 0
+        while i < names.len() {
+            self._directives[names[i]] = true
+            i = i + 1
+        }
+    }
+
+    /# Every token of the input, ending with `EOF` (preceded by an `EOL`). #/
+    fn tokenize() var -> array<Token> {
+        var tokens : array<Token> = []
+        while true {
+            var t : Token = self._next()
+            if t.kind == TokenKind.EOF {
+                if tokens.len() > 0 and tokens[tokens.len() - 1].kind != TokenKind.EOL {
+                    tokens.append(Token(TokenKind.EOL, "", t.line, t.column, 1))
+                }
+                tokens.append(t)
+                break
+            }
+            tokens.append(t)
+        }
+        return tokens
+    }
+
+    // ----- characters -----
+
+    fn _cur() -> int32 {
+        if self._pos >= self._cps.len() {
+            return -1
+        }
+        return self._cps[self._pos]
+    }
+
+    fn _peek(n : int32) -> int32 {
+        if self._pos + n >= self._cps.len() {
+            return -1
+        }
+        return self._cps[self._pos + n]
+    }
+
+    fn _advance() var {
+        if self._pos >= self._cps.len() {
+            return
+        }
+        if self._cps[self._pos] == kqtc.asm.lexer.C_NL {
+            self._line = self._line + 1
+            self._column = 1
+        } else {
+            self._column = self._column + 1
+        }
+        self._pos = self._pos + 1
+    }
+
+    fn _text(start : int32, end : int32) -> string {
+        return self.source.substring(start, end)
+    }
+
+    /# A name between backquotes (`` `operator_!=_s76ad02e1cd` ``): any characters up to the next
+       backquote on the line, an identifier without the backquotes -- how `kqdis` writes a name
+       that is not an identifier (an operator's), so that its listing assembles again. #/
+    fn _quoted_name(line : int32, column : int32) var -> Token {
+        var n : int32 = self._cps.len()
+        var start : int32 = self._pos + 1
+        var end : int32 = start
+        while end < n and self._cps[end] != 96 and self._cps[end] != kqtc.asm.lexer.C_NL {
+            end = end + 1
+        }
+        if end >= n or self._cps[end] != 96 or end == start {
+            var length : int32 = end - self._pos
+            self._column = self._column + length
+            self._pos = end
+            self._error(kqtc.asm.errors.UNTERMINATED_NAME, line, column, length, "a name between backquotes ends with a backquote on its line, and is not empty")
+            return Token(TokenKind.IDENT, self._text(start, end), line, column, length)
+        }
+        var word : string = self._text(start, end)
+        var length : int32 = end + 1 - self._pos
+        self._column = self._column + length
+        self._pos = end + 1
+        return Token(TokenKind.IDENT, word, line, column, length)
+    }
+
+    fn _error(code : string, line : int32, column : int32, length : int32, message : string) var {
+        _ = kqtc.diag.diagnostic.report(self._bag, code, kqtc.diag.span.Span(self.file, line, column, length), message)
+    }
+
+    // ----- tokens -----
+
+    fn _next() var -> Token {
+        // The end of a line that carries a comment is placed at the comment's
+        // `;` (a label takes the position of the token
+        // after its colon, and that position reaches the debug section).
+        var comment_line : int32 = 0
+        var comment_column : int32 = 0
+        // The runs of blanks, comments and identifier characters are scanned on the
+        // code points directly: `_cur()` and `_advance()` once per character took a
+        // fifth of kqa's instructions. None of these characters is a
+        // newline, so only the column moves.
+        var n : int32 = self._cps.len()
+        while self._pos < n {
+            var c0 : int32 = self._cps[self._pos]
+            if c0 == kqtc.asm.lexer.C_SPACE or c0 == kqtc.asm.lexer.C_TAB or c0 == kqtc.asm.lexer.C_CR {
+                self._pos = self._pos + 1
+                self._column = self._column + 1
+                continue
+            }
+            if c0 == kqtc.asm.lexer.C_SEMI {
+                comment_line = self._line
+                comment_column = self._column
+                while self._pos < n and self._cps[self._pos] != kqtc.asm.lexer.C_NL {
+                    self._pos = self._pos + 1
+                    self._column = self._column + 1
+                }
+                continue
+            }
+            break
+        }
+        var line : int32 = self._line
+        var column : int32 = self._column
+        var c : int32 = self._cur()
+        if c == -1 {
+            if comment_line > 0 {
+                return Token(TokenKind.EOL, "", comment_line, comment_column, 1)
+            }
+            return Token(TokenKind.EOF, "", line, column, 1)
+        }
+        if c == kqtc.asm.lexer.C_NL {
+            self._raw = false
+            self._extern_line = false
+            self._export_line = false
+            self._advance()
+            if comment_line > 0 {
+                return Token(TokenKind.EOL, "", comment_line, comment_column, 1)
+            }
+            return Token(TokenKind.EOL, "", line, column, 1)
+        }
+        if self._raw {
+            return self._word(line, column)
+        }
+        if c == kqtc.asm.lexer.C_DOT {
+            return self._directive(line, column)
+        }
+        if kqtc.asm.lexer._is_digit(c) {
+            return self._number(line, column)
+        }
+        if kqtc.asm.lexer._is_ident_start(c) {
+            var start : int32 = self._pos
+            var end : int32 = self._pos
+            while end < n {
+                var ic : int32 = self._cps[end]
+                if kqtc.asm.lexer._is_ident_char(ic) {
+                    end = end + 1
+                } else if ic == 46 and end + 1 < n and (kqtc.asm.lexer._is_ident_start(self._cps[end + 1]) or kqtc.asm.lexer._is_digit(self._cps[end + 1])) {
+                    // `p.x`, `Type.method`, `t.0` (a tuple's element, as kqdis writes it): a dotted name is one identifier
+                    end = end + 1
+                } else {
+                    break
+                }
+            }
+            self._column = self._column + (end - self._pos)
+            self._pos = end
+            var word : string = self._text(start, self._pos)
+            if word in self._keywords {
+                return Token(TokenKind.KEYWORD, word, line, column, self._pos - start)
+            }
+            if self._extern_line and word == "from" {
+                // `.extern … from core std 1.0.0-beta.5 optional = 0x…`: a library and a version are words
+                self._raw = true
+            }
+            return Token(TokenKind.IDENT, word, line, column, self._pos - start)
+        }
+        if c == 96 {
+            return self._quoted_name(line, column)
+        }
+        if c == kqtc.asm.lexer.C_QUOTE {
+            return self._string(line, column)
+        }
+        if c == kqtc.asm.lexer.C_APOS {
+            return self._character(line, column)
+        }
+        if c == 45 and self._peek(1) == 62 {
+            self._advance()
+            self._advance()
+            return Token(TokenKind.ARROW, "->", line, column, 2)
+        }
+        var kind : enum TokenKind = TokenKind.EOF
+        var known : bool = true
+        match (c) {
+            44: kind = TokenKind.COMMA
+            58: kind = TokenKind.COLON
+            91: kind = TokenKind.LBRACKET
+            93: kind = TokenKind.RBRACKET
+            40: kind = TokenKind.LPAREN
+            41: kind = TokenKind.RPAREN
+            123: kind = TokenKind.LBRACE
+            125: kind = TokenKind.RBRACE
+            60: kind = TokenKind.LANGLE
+            62: kind = TokenKind.RANGLE
+            124: kind = TokenKind.PIPE
+            61: kind = TokenKind.EQUAL
+            64: kind = TokenKind.AT
+            43: kind = TokenKind.PLUS
+            45: kind = TokenKind.MINUS
+            _: known = false
+        }
+        var start : int32 = self._pos
+        self._advance()
+        if known {
+            if kind == TokenKind.EQUAL and self._export_line {
+                self._raw = true                 // `.export <name> = 0x…`: the fingerprint as written
+            }
+            return Token(kind, self._text(start, self._pos), line, column, 1)
+        }
+        self._error(kqtc.asm.errors.INVALID_CHARACTER, line, column, 1, "invalid character `" + self._text(start, self._pos) + "`")
+        return self._next()
+    }
+
+    fn _directive(line : int32, column : int32) var -> Token {
+        self._advance()
+        var start : int32 = self._pos
+        while kqtc.asm.lexer._is_ident_char(self._cur()) {
+            self._advance()
+        }
+        var name : string = self._text(start, self._pos)
+        if name == "" {
+            self._error(kqtc.asm.errors.UNKNOWN_DIRECTIVE, line, column, 1, "expected a directive name after `.`")
+            return self._next()
+        }
+        if not self._directives.contains(name) {
+            self._error(kqtc.asm.errors.UNKNOWN_DIRECTIVE, line, column, name.len() + 1, "unknown directive `." + name + "`")
+        }
+        // a package's name and version (`1.0.0-beta.5`): words that are not NXA's tokens
+        self._raw = name == "package"
+        self._extern_line = name == "extern"
+        self._export_line = name == "export"
+        return Token(TokenKind.DIRECTIVE, name, line, column, name.len() + 1)
+    }
+
+    /#
+     A word of the rest of a line read as written (`.package`, an `.extern`'s complement): up to a
+     blank, a `;`, a `=`, a `,` or the end of the line; a `=` and a `,` are tokens of their own.
+    #/
+    fn _word(line : int32, column : int32) var -> Token {
+        var c0 : int32 = self._cps[self._pos]
+        if c0 == 61 or c0 == 44 {
+            self._advance()
+            return Token(c0 == 61 ? TokenKind.EQUAL : TokenKind.COMMA, c0 == 61 ? "=" : ",", line, column, 1)
+        }
+        var start : int32 = self._pos
+        while self._pos < self._cps.len() {
+            var c : int32 = self._cps[self._pos]
+            if c == kqtc.asm.lexer.C_SPACE or c == kqtc.asm.lexer.C_TAB or c == kqtc.asm.lexer.C_CR or c == kqtc.asm.lexer.C_NL or c == kqtc.asm.lexer.C_SEMI or c == 61 or c == 44 {
+                break
+            }
+            self._advance()
+        }
+        var text : string = self._text(start, self._pos)
+        return Token(TokenKind.IDENT, text, line, column, self._pos - start)
+    }
+
+    /#
+     A numeric literal. A literal running straight into letters or digits it
+     cannot hold (`10abc`, `0x`, `1.5u`, `0b12`) is malformed as a whole.
+    #/
+    fn _number(line : int32, column : int32) var -> Token {
+        var start : int32 = self._pos
+        var base : int32 = 10
+        if self._cur() == 48 {
+            var p : int32 = self._peek(1)
+            match (p) {
+                120, 88: base = 16
+                111, 79: base = 8
+                98, 66: base = 2
+                _: {
+                }
+            }
+        }
+        if base != 10 {
+            self._advance()
+            self._advance()
+            var digits_start : int32 = self._pos
+            var value : uint64 = 0
+            var overflow : bool = false
+            while kqtc.asm.lexer._digit_value(self._cur()) >= 0 and kqtc.asm.lexer._digit_value(self._cur()) < base {
+                var d : uint64 = cast<uint64>(kqtc.asm.lexer._digit_value(self._cur()))
+                var b : uint64 = cast<uint64>(base)
+                if value > (0xFFFF_FFFF_FFFF_FFFF - d) / b {
+                    overflow = true
+                }
+                value = value * b + d
+                self._advance()
+            }
+            var digits : int32 = self._pos - digits_start
+            var bad : bool = digits == 0 or kqtc.asm.lexer._is_ident_char(self._cur())
+            if bad or overflow {
+                while kqtc.asm.lexer._is_ident_char(self._cur()) {
+                    self._advance()
+                }
+                var what : string = "malformed number `" + self._text(start, self._pos) + "`"
+                if overflow and not bad {
+                    what = "number `" + self._text(start, self._pos) + "` does not fit in 64 bits"
+                }
+                self._error(kqtc.asm.errors.MALFORMED_NUMBER, line, column, self._pos - start, what)
+                return Token(TokenKind.INT, "0", line, column, self._pos - start)
+            }
+            return Token(TokenKind.INT, "{value}", line, column, self._pos - start)
+        }
+        while kqtc.asm.lexer._is_digit(self._cur()) {
+            self._advance()
+        }
+        var is_float : bool = false
+        if self._cur() == kqtc.asm.lexer.C_DOT and kqtc.asm.lexer._is_digit(self._peek(1)) {
+            is_float = true
+            self._advance()
+            while kqtc.asm.lexer._is_digit(self._cur()) {
+                self._advance()
+            }
+        }
+        var digits_end : int32 = self._pos
+        var kind : enum TokenKind = TokenKind.INT
+        if is_float {
+            kind = TokenKind.FLOAT32
+        }
+        var bad : bool = false
+        if self._cur() == 102 {
+            kind = TokenKind.FLOAT64
+            self._advance()
+        } else if self._cur() == 117 {
+            if is_float {
+                bad = true
+            }
+            kind = TokenKind.UINT
+            self._advance()
+        }
+        if kqtc.asm.lexer._is_ident_char(self._cur()) {
+            bad = true
+        }
+        if bad {
+            while kqtc.asm.lexer._is_ident_char(self._cur()) {
+                self._advance()
+            }
+            self._error(kqtc.asm.errors.MALFORMED_NUMBER, line, column, self._pos - start, "malformed number `" + self._text(start, self._pos) + "`")
+            return Token(TokenKind.INT, "0", line, column, self._pos - start)
+        }
+        return Token(kind, self._text(start, digits_end), line, column, self._pos - start)
+    }
+
+    /# The character after a backslash, as the character it stands for; -1 when unknown. #/
+    fn _escape(c : int32) -> int32 {
+        match (c) {
+            110: return kqtc.asm.lexer.C_NL
+            114: return kqtc.asm.lexer.C_CR
+            116: return kqtc.asm.lexer.C_TAB
+            92: return kqtc.asm.lexer.C_BACKSLASH
+            39: return kqtc.asm.lexer.C_APOS
+            34: return kqtc.asm.lexer.C_QUOTE
+            _: return -1
+        }
+    }
+
+    /#
+     A string literal. It ends at its closing quote; a newline or the end of
+     the input before that is an unterminated string (reported at the opening
+     quote), and lexing resumes on the next line.
+    #/
+    fn _string(line : int32, column : int32) var -> Token {
+        var start : int32 = self._pos
+        self._advance()
+        var value : string = ""
+        var chunk : int32 = self._pos
+        while true {
+            var c : int32 = self._cur()
+            if c == -1 or c == kqtc.asm.lexer.C_NL {
+                self._error(kqtc.asm.errors.UNTERMINATED_STRING, line, column, 1, "unterminated string literal")
+                return Token(TokenKind.STRING, value + self._text(chunk, self._pos), line, column, self._pos - start)
+            }
+            if c == kqtc.asm.lexer.C_QUOTE {
+                value = value + self._text(chunk, self._pos)
+                self._advance()
+                break
+            }
+            if c == kqtc.asm.lexer.C_BACKSLASH {
+                value = value + self._text(chunk, self._pos)
+                var esc_line : int32 = self._line
+                var esc_col : int32 = self._column
+                self._advance()
+                var e : int32 = self._escape_or_error(esc_line, esc_col)
+                if e >= 0 {
+                    value = value + kqtc.asm.lexer._char_string(e)
+                }
+                chunk = self._pos
+                continue
+            }
+            self._advance()
+        }
+        return Token(TokenKind.STRING, value, line, column, self._pos - start)
+    }
+
+    /#
+     The escape at the current position (the backslash is consumed); reports an
+     unknown escape and returns -1 then. A newline or the end of the input is
+     left for the caller.
+    #/
+    fn _escape_or_error(line : int32, column : int32) var -> int32 {
+        var c : int32 = self._cur()
+        if c == -1 or c == kqtc.asm.lexer.C_NL {
+            return -1
+        }
+        var e : int32 = self._escape(c)
+        var start : int32 = self._pos
+        self._advance()
+        if e < 0 {
+            self._error(kqtc.asm.errors.UNKNOWN_ESCAPE, line, column, 2, "unknown escape sequence `\\" + self._text(start, self._pos) + "`")
+        }
+        return e
+    }
+
+    /#
+     A character literal: one character or one escape between single quotes,
+     or nothing (`''`, the null character). `\u` is followed by a numeric
+     literal giving the code point.
+    #/
+    fn _character(line : int32, column : int32) var -> Token {
+        var start : int32 = self._pos
+        self._advance()
+        var code : int32 = 0
+        var ok : bool = true
+        var wide : bool = false
+        var c : int32 = self._cur()
+        if c == kqtc.asm.lexer.C_APOS {
+            code = 0
+        } else if c == -1 or c == kqtc.asm.lexer.C_NL {
+            self._error(kqtc.asm.errors.BAD_CHAR_LITERAL, line, column, 1, "unterminated character literal")
+            return Token(TokenKind.CHAR, "", line, column, 1)
+        } else if c == kqtc.asm.lexer.C_BACKSLASH {
+            var esc_col : int32 = self._column
+            self._advance()
+            var n : int32 = self._cur()
+            match (n) {
+                117: {
+                    self._advance()
+                    wide = true
+                    code = self._unicode_escape(line, esc_col)
+                    if code < 0 {
+                        ok = false
+                    }
+                }
+                48: {
+                    self._advance()
+                    code = 0
+                }
+                _: {
+                    code = self._escape_or_error(line, esc_col)
+                    if code < 0 {
+                        ok = false
+                    }
+                }
+            }
+        } else {
+            code = c
+            self._advance()
+        }
+        if self._cur() != kqtc.asm.lexer.C_APOS {
+            while self._cur() != -1 and self._cur() != kqtc.asm.lexer.C_NL and self._cur() != kqtc.asm.lexer.C_APOS {
+                self._advance()
+            }
+            if self._cur() == kqtc.asm.lexer.C_APOS {
+                self._advance()
+                self._error(kqtc.asm.errors.BAD_CHAR_LITERAL, line, column, self._pos - start, "a character literal holds one character")
+            } else {
+                self._error(kqtc.asm.errors.BAD_CHAR_LITERAL, line, column, 1, "unterminated character literal")
+            }
+            return Token(TokenKind.CHAR, "", line, column, self._pos - start)
+        }
+        self._advance()
+        var kind : enum TokenKind = TokenKind.CHAR
+        if code > 0xFF or wide {
+            kind = TokenKind.WCHAR
+        }
+        var t : Token = Token(kind, "", line, column, self._pos - start)
+        if not ok {
+            code = 0
+        }
+        t.code = code
+        return t
+    }
+
+    /# The code point of `\u<number>` (the `u` is consumed); -1 after reporting an error. #/
+    fn _unicode_escape(line : int32, column : int32) var -> int32 {
+        if not kqtc.asm.lexer._is_digit(self._cur()) {
+            self._error(kqtc.asm.errors.BAD_UNICODE_ESCAPE, line, column, 2, "`\\u` must be followed by a number")
+            return -1
+        }
+        var before : int32 = self._bag.error_count()
+        var n : Token = self._number(line, column)
+        if self._bag.error_count() != before {
+            return -1
+        }
+        if n.kind != TokenKind.INT {
+            self._error(kqtc.asm.errors.BAD_UNICODE_ESCAPE, line, column, 2 + n.length, "a unicode escape takes a whole number")
+            return -1
+        }
+        var v : uint64 = n.text.parse_uint64()
+        if v > 0x10FFFF {
+            self._error(kqtc.asm.errors.BAD_UNICODE_ESCAPE, line, column, 2 + n.length, "`\\u" + n.text + "` is not a code point")
+            return -1
+        }
+        return cast<int32>(v)
+    }
+}
+
+fn _is_digit(c : int32) -> bool {
+    return c in 48..=57
+}
+
+/# Whether `name` reads as one identifier (letters, digits, `_`, `$`, `#`, and a `.` between two
+   parts), as the lexer reads it; another name is written between backquotes. #/
+export fn plain_name(name : string) -> bool {
+    // the characters read in place, without an array of code points per name (kqdis reads many):
+    // a `.` only between two parts, the next one starting with a letter, `_`, `$` or a digit
+    var count : int32 = 0
+    var after_dot : bool = false
+    for var ch in name {
+        var c : int32 = cast<int32>(ch)
+        if count == 0 {
+            if not kqtc.asm.lexer._is_ident_start(c) {
+                return false
+            }
+        } else if after_dot {
+            if not (kqtc.asm.lexer._is_ident_start(c) or kqtc.asm.lexer._is_digit(c)) {
+                return false
+            }
+            after_dot = false
+        } else if c == 46 {
+            after_dot = true
+        } else if not kqtc.asm.lexer._is_ident_char(c) {
+            return false
+        }
+        count = count + 1
+    }
+    if count == 0 or after_dot {
+        return false
+    }
+    // a name spelled like a reserved word reads as that word (`block`, `iter`): not plain;
+    // looked for once the characters are known good, and only in a part as short as a reserved
+    // word (`implements`, 10) -- not built again for each part of each name (kqdis reads many)
+    if name.find(".") < 0 {
+        return name.len() > 10 or not kqtc.asm.lexer.keywords().contains(name)
+    }
+    var words : array<string> = []
+    for var part in name.split(".") {
+        if part.len() <= 10 {
+            if words.len() == 0 {
+                words = kqtc.asm.lexer.keywords()
+            }
+            if words.contains(part) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/# A name starts with a letter, `_`, or `$` (a compiler temporary as kqdis writes it, `$c1`). #/
+fn _is_ident_start(c : int32) -> bool {
+    return (c in 65..=90) or (c in 97..=122) or c == 95 or c == 36
+}
+
+/# A name goes on with letters, digits, `_`, `$`, and `#` (kqdis's suffix that tells same-named
+   locals and types apart: `o#53`, `ptr#1`). #/
+fn _is_ident_char(c : int32) -> bool {
+    return (c in 65..=90) or (c in 97..=122) or (c in 48..=57) or c == 95 or c == 36 or c == 35
+}
+
+/# The value of a digit in any base up to 16, or -1. #/
+fn _digit_value(c : int32) -> int32 {
+    if c in 48..=57 {
+        return c - 48
+    }
+    if c in 97..=102 {
+        return c - 87
+    }
+    if c in 65..=70 {
+        return c - 55
+    }
+    return -1
+}
+
+/# The one-character string for an escape's character (all ASCII). #/
+fn _char_string(c : int32) -> string {
+    return match (c) {
+        10: "\n"
+        13: "\r"
+        9: "\t"
+        92: "\\"
+        39: "'"
+        34: "\""
+        _: ""
+    }
+}

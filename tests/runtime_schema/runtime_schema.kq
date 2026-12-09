@@ -1,0 +1,393 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The base configuration schema, runtime.schema.toml, against the VM that reads the files it
+describes (check_runtime_schema.sh runs it):
+  cases <lib> <keys> <work>    compares the keys the VM reads (`kqvm --descriptor-keys`, in the
+                               file <keys>) with the schema's, then writes in <work> the
+                               descriptors and runtime.toml files that try each key: the
+                               bounds and one past them, each value and one outside, another
+                               type, each old name, the durations of time's cases, sizes;
+                               their lists in descriptors.txt and configs.txt.
+  compare <lib> <work> <vm descriptors> <vm configs>
+                               reads each file again with the module runtime and with the
+                               schema, and compares the three verdicts (and the VM's message
+                               with the module's) with the VM's, one line a file in the order
+                               of the lists.
+Each difference is a line `runtime schema: FAILED: …`; the status is 1 when there is one.
+#/
+program runtime_schema
+
+import os
+import io
+import io.file
+import convert
+import time
+import encoding.toml
+import kqtc.pkg.extschema
+import kqtc.pkg.util
+import runtime
+
+/# A key the VM reads: `<file kind> <table>.<key> <kind> <attributes>`. #/
+class VmKey {
+    var file : string
+    var table : string
+    var key : string
+    var kind : string
+    var attrs : array<string>
+
+    fn init(line : string) var {
+        var parts : array<string> = line.split(" ")
+        self.file = parts[0]
+        self.kind = parts[2]
+        self.attrs = []
+        var i : int32 = 3
+        while i < parts.len() {
+            self.attrs.append(parts[i])
+            i = i + 1
+        }
+        // `runtime.pools.*.threads`: the table `runtime.pools.<pool>`; `runtime.pools.*` names it.
+        var path : string = parts[1].replace("runtime.pools.*", "runtime.pools.<pool>")
+        if self.kind == "pools" {
+            self.table = path
+            self.key = ""
+            return
+        }
+        val dot : int32 = _last_dot(path)
+        self.table = path.substring(0, dot)
+        self.key = path.substring(dot + 1, path.len())
+    }
+
+    /# The attribute `name=value`'s value, or "". #/
+    fn attr(name : string) -> string {
+        for var a in self.attrs {
+            if a.starts_with(name + "=") {
+                return a.substring(name.len() + 1, a.len())
+            }
+        }
+        return ""
+    }
+
+    fn shown() -> string {
+        return "[{self.table}].{self.key}"
+    }
+}
+
+fn _last_dot(s : string) -> int32 {
+    var at : int32 = -1
+    var i : int32 = 0
+    while i < s.len() {
+        if s[i] == '.' {
+            at = i
+        }
+        i = i + 1
+    }
+    return at
+}
+
+/# The differences found, each said as it is found. #/
+class Report {
+    var failed : int32
+
+    fn init() var {
+        self.failed = 0
+    }
+
+    fn fail(detail : string) var {
+        io.println("runtime schema: FAILED: {detail}")
+        self.failed = self.failed + 1
+    }
+}
+
+fn _base(lib : string) -> kqtc.pkg.extschema.Schema {
+    return kqtc.pkg.extschema.read_schema(kqtc.pkg.util.join(lib, "policy/runtime.schema.toml"), "sha256:00")
+}
+
+fn _table(base : kqtc.pkg.extschema.Schema, file : string, path : string) -> int32 {
+    var i : int32 = 0
+    while i < base.tables.len() {
+        if base.tables[i].file == file and base.tables[i].path() == path {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// A duration bound of the schema, in milliseconds; -1 when there is none.
+fn _ms(text : string) -> int64 {
+    if text.len() == 0 {
+        return -1
+    }
+    return time.span(text)
+}
+
+// The structure: each key the VM reads, described by the schema the same way; each key the
+// schema describes on a table of the VM, read by the VM.
+fn _compare_structure(var r : Report, base : kqtc.pkg.extschema.Schema, keys : array<VmKey>) {
+    var seen : array<string> = []
+    for var k in keys {
+        val t : int32 = _table(base, k.file, k.table)
+        if t < 0 {
+            r.fail("the VM reads [{k.table}] in a {k.file}, runtime.schema.toml does not describe it")
+            continue
+        }
+        var spec : kqtc.pkg.extschema.TableSpec = base.tables[t]
+        if k.kind == "pools" {
+            var pattern : string = spec.names_patterns.len() > 0 ? spec.names_patterns[0] : ""
+            if pattern != k.attr("name") {
+                r.fail("[{k.table}]: the VM takes a pool name {k.attr("name")}, the schema {pattern}")
+            }
+            continue
+        }
+        seen.append("{k.table}.{k.key}")
+        val at : int32 = spec.key_index(k.key)
+        if at < 0 {
+            r.fail("the VM reads {k.shown()}, runtime.schema.toml does not describe it")
+            continue
+        }
+        var s : kqtc.pkg.extschema.KeySpec = spec.keys[at]
+        var why : string = ""
+        if k.kind == "renamed" {
+            if s.renamed != k.attrs[0] {
+                why = "renamed to {k.attrs[0]} by the VM, to \"{s.renamed}\" by the schema"
+            }
+        } else if k.kind == "string" or k.kind == "pool" {
+            if s.types != ["string"] {
+                why = "a string for the VM, {s.types.join("|")} for the schema"
+            } else if k.kind == "pool" and k.attr("name") != s.pattern {
+                why = "a pool name for the VM, the pattern '{s.pattern}' for the schema"
+            }
+        } else if k.kind == "int" {
+            if not s.types.contains("int") or s.min != k.attr("min") or s.max != k.attr("max") {
+                why = "an integer from {k.attr("min")} to {k.attr("max")} for the VM, {s.types.join("|")} from {s.min} to {s.max} for the schema"
+            }
+        } else if k.kind == "choice" {
+            if s.types != ["enum"] or s.values.join("|") != k.attrs[0] {
+                why = "{k.attrs[0]} for the VM, {s.values.join("|")} for the schema"
+            }
+        } else if k.kind == "size" {
+            if not s.types.contains("size") {
+                why = "a size for the VM, {s.types.join("|")} for the schema"
+            }
+        } else if k.kind == "span" {
+            val least : string = k.attr("min")
+            val most : string = k.attr("max")
+            if s.types != ["duration"] or "{_ms(s.min)}ms" != least or "{_ms(s.max)}ms" != most {
+                why = "a duration from {least} to {most} for the VM, {s.types.join("|")} from {s.min} to {s.max} for the schema"
+            }
+        } else {
+            why = "a kind of value the test does not know ({k.kind})"
+        }
+        if why.len() > 0 {
+            r.fail("{k.shown()}: {why}")
+        }
+    }
+    for var t in base.tables {
+        if t.file != "descriptor" and t.file != "runtime-config" {
+            continue
+        }
+        // The tables koloq alone reads, which the VM ignores.
+        if t.path() == "lifecycle" or t.path() == "relations" {
+            continue
+        }
+        for var s in t.keys {
+            // [actor].class: what the VM indexes a descriptor by, checked by its own rule.
+            if t.path() == "actor" and s.name == "class" {
+                continue
+            }
+            if not seen.contains("{t.path()}.{s.name}") {
+                r.fail("runtime.schema.toml describes [{t.path()}].{s.name}, which the VM does not read")
+            }
+        }
+    }
+}
+
+// The values that try the key `k`, as TOML writes them.
+fn _values(k : VmKey, spans : array<string>) -> array<string> {
+    var out : array<string> = []
+    if k.kind == "int" {
+        val least : int64 = k.attr("min").parse_int64()
+        out = ["{least - 1}", "{least}", "{least + 1}", "2147483647", "2147483648", "\"5\"", "1.5"]
+    } else if k.kind == "choice" {
+        for var v in k.attrs[0].split("|") {
+            out.append("\"{v}\"")
+        }
+        out.append("\"elsewhere\"")
+        out.append("1")
+    } else if k.kind == "span" {
+        out = ["\"{k.attr("min")}\"", "\"24day 20h 31min 23s 647ms\"", "\"24day 20h 31min 23s 648ms\"", "30", "\"30\""]
+        if k.attr("min") == "1ms" {
+            out.append("\"0s\"")
+            out.append("\"999us\"")
+        }
+        for var s in spans {
+            out.append("\"{s}\"")
+        }
+    } else if k.kind == "size" {
+        out = ["\"64M\"", "\"64m\"", "\"1.5g\"", "\"64MB\"", "\"64mb\"", "\"512k\"", "\"1T\"", "\"1KiB\"", "\"0K\"", "\"0\"",
+            "\"512\"", "\"abc\"", "\"M\"", "262144", "0"]
+    } else if k.kind == "string" {
+        out = ["\"x\"", "1"]
+    } else if k.kind == "pool" {
+        out = ["\"io\"", "\"my pool\"", "\"{"a".repeat(64)}\"", "\"{"a".repeat(65)}\"", "1"]
+    } else if k.kind == "renamed" {
+        out = ["\"30s\"", "100"]
+    }
+    return out
+}
+
+// The durations of time's own cases whose text TOML can quote as written.
+fn _spans(repo_file : string) -> array<string> {
+    var out : array<string> = []
+    for var line in io.file.read_file(repo_file).split("\n") {
+        if line.len() == 0 or line.starts_with("#") or not line.contains("\t") {
+            continue
+        }
+        var text : string = line.split("\t")[0]
+        if not text.contains("\"") and not text.contains("\\") {
+            out.append(text)
+        }
+    }
+    return out
+}
+
+fn _cases(var r : Report, lib : string, keys_file : string, work : string, spans_file : string) {
+    var base : kqtc.pkg.extschema.Schema = _base(lib)
+    var keys : array<VmKey> = []
+    for var line in io.file.read_file(keys_file).split("\n") {
+        if line.trim().len() > 0 {
+            keys.append(VmKey(line.trim()))
+        }
+    }
+    _compare_structure(r, base, keys)
+    var spans : array<string> = _spans(spans_file)
+    var descriptors : array<string> = []
+    var configs : array<string> = []
+    for var k in keys {
+        for var v in _values(k, spans) {
+            if k.file == "descriptor" {
+                var path : string = kqtc.pkg.util.join(work, "d{descriptors.len() + 1}.actor")
+                var text : string = "[actor]\nclass = \"W\"\n"
+                if k.table != "actor" {
+                    text = text + "\n[{k.table}]\n"
+                }
+                io.file.write_file(path, text + "{k.key} = {v}\n")
+                descriptors.append(path)
+            } else if k.kind != "pools" {
+                var path : string = kqtc.pkg.util.join(work, "r{configs.len() + 1}.toml")
+                io.file.write_file(path, "[{k.table.replace("<pool>", "io")}]\n{k.key} = {v}\n")
+                configs.append(path)
+            }
+        }
+    }
+    // The pools: a name of 64 characters and one of 65, an unknown key.
+    for var text in ["[runtime.pools.{"a".repeat(64)}]\nthreads = 1\n", "[runtime.pools.{"a".repeat(65)}]\nthreads = 1\n",
+            "[runtime]\nwhatever = 1\n", "[runtime.pools.io]\nwhatever = 1\n", "[elsewhere]\nx = 1\n"] {
+        var path : string = kqtc.pkg.util.join(work, "r{configs.len() + 1}.toml")
+        io.file.write_file(path, text)
+        configs.append(path)
+    }
+    io.file.write_file(kqtc.pkg.util.join(work, "descriptors.txt"), descriptors.join("\n") + "\n")
+    io.file.write_file(kqtc.pkg.util.join(work, "configs.txt"), configs.join("\n") + "\n")
+    io.println("runtime schema: {keys.len()} keys the VM reads, {descriptors.len()} descriptors, {configs.len()} runtime.toml")
+}
+
+// The schema's verdict on `path`, a file of the kind `kind`: "" when it accepts it, else its
+// first error. Every key of the base is judged, as an extension that tightens it would have it
+// judged; an old name is refused, as koloq refuses it (through the module runtime).
+fn _schema_verdict(base : kqtc.pkg.extschema.Schema, kind : string, path : string) -> string {
+    var data : encoding.toml.TomlValue = encoding.toml.parse(io.file.read_file(path))
+    for var section in data.keys() {
+        var t : int32 = _table(base, kind, section)
+        if t < 0 or not data[section].is_table() {
+            continue
+        }
+        for var key in data[section].keys() {
+            var at : int32 = base.tables[t].key_index(key)
+            if at >= 0 and base.tables[t].keys[at].renamed.len() > 0 {
+                return "{key} is an old name"
+            }
+        }
+    }
+    for var f in kqtc.pkg.extschema.check_file(path, kind, data, [], [base], [], "", kqtc.pkg.extschema.CodeFacts(), false, encoding.toml.toml_table()) {
+        if f.error {
+            return f.detail
+        }
+    }
+    return ""
+}
+
+fn _lines(file : string) -> array<string> {
+    var out : array<string> = []
+    for var line in io.file.read_file(file).split("\n") {
+        if line.len() > 0 {
+            out.append(line)
+        }
+    }
+    return out
+}
+
+fn _compare(var r : Report, lib : string, work : string, vm_descriptors : string, vm_configs : string) {
+    var base : kqtc.pkg.extschema.Schema = _base(lib)
+    for var t in base.tables {
+        for var k in t.keys {
+            if k.renamed.len() == 0 {
+                k.tightened = true
+            }
+        }
+    }
+    var compared : int32 = 0
+    for var kind in ["descriptor", "runtime-config"] {
+        var list : string = kind == "descriptor" ? "descriptors.txt" : "configs.txt"
+        var files : array<string> = _lines(kqtc.pkg.util.join(work, list))
+        var vm : array<string> = _lines(kind == "descriptor" ? vm_descriptors : vm_configs)
+        if vm.len() != files.len() {
+            r.fail("the VM gave {vm.len()} verdicts for {files.len()} files of {list}")
+            continue
+        }
+        var i : int32 = 0
+        while i < files.len() {
+            var path : string = files[i]
+            var vm_says : string = vm[i] == "ok" ? "" : vm[i]
+            i = i + 1
+            var module_says : string = ""
+            try {
+                if kind == "descriptor" {
+                    _ = runtime.read_descriptor(path)
+                } else {
+                    _ = runtime.read_runtime_config(path)
+                }
+            } catch (e : runtime.RuntimeConfigException) {
+                module_says = e.message
+            }
+            var written : string = io.file.read_file(path).trim().replace("\n", " ")
+            if vm_says != module_says {
+                r.fail("{written}: the VM says \"{vm_says}\", the module runtime \"{module_says}\"")
+            }
+            // The number of pools is the VM's alone: no type says it.
+            var schema_says : string = _schema_verdict(base, kind, path)
+            if (vm_says.len() == 0) != (schema_says.len() == 0) {
+                var vm_word : string = vm_says.len() == 0 ? "accepts it" : "refuses it ({vm_says})"
+                var schema_word : string = schema_says.len() == 0 ? "accepts it" : "refuses it ({schema_says})"
+                r.fail("{written}: the VM {vm_word}, the schema {schema_word}")
+            }
+            compared = compared + 1
+        }
+    }
+    io.println("runtime schema: {compared} files read by the VM, the module runtime and the schema, {r.failed} difference(s)")
+}
+
+fn main() {
+    var args : array<string> = os.args()
+    var r : Report = Report()
+    if args.len() == 6 and args[1] == "cases" {
+        _cases(r, args[2], args[3], args[4], args[5])
+    } else if args.len() == 6 and args[1] == "compare" {
+        _compare(r, args[2], args[3], args[4], args[5])
+    } else {
+        io.eprintln("usage: runtime_schema cases <lib> <keys> <work> <spans> | compare <lib> <work> <vm descriptors> <vm configs>")
+        os.exit(2)
+    }
+    os.exit(r.failed > 0 ? 1 : 0)
+}

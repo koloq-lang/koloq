@@ -1,0 +1,484 @@
+/#
+Measure a language server as an editor uses it (the latencies an editor feels with
+the VS Code extension): the server is started as a process whose standard input and output
+carry the protocol, and each measure is the time, on this program's clock, from the
+message sent to the answer or the notification awaited.
+
+For a unit -- two files `<a>` and `<b>` of one program or module, under the workspace
+`<root>` -- one run of the server measures:
+
+- `first-hover`: `<a>` opened and a hover asked at once, until its answer (what the
+  user waits for when hovering a name of a file just opened);
+- `open`: `<a>` opened, until its diagnostics;
+- `hover`: a second hover in `<a>`, the analysis done;
+- `switch`: `<b>` opened and a hover asked in it, until its answer;
+- `hover-in-analysis`: `<a>` edited (a line added at its end) and a hover asked at
+  once, until its answer;
+- `edit-diagnostics`: the same edit, until the diagnostics of `<a>`;
+- `rss` / `peak`: the server's resident memory at the end and at its highest, in MB
+  (Linux: `/proc/<pid>/status`; elsewhere `n/a`).
+
+A hover is asked on the name of the last function declared in the file, the second on
+the name of the first. With `--runs <n>`, n servers are started one after the other and
+each measure is the median of the n. Times depend on the machine: this is run by hand
+(`run_lsp_checks.sh --bench`), not by the checks.
+
+Usage: lsp_bench [--runs <n>] [--timeout <ms>] <root> <a.kq> <b.kq> -- <server> [<argument>...]
+Prints one line per measure: `<measure> <value> <unit>`.
+#/
+program lsp_bench
+
+import io
+import io.file
+import io.stream
+import os
+import process
+import text
+import time
+import encoding.json
+
+/# A measure that cannot be taken: what went wrong. #/
+class BenchException extends Exception {
+    var message : string
+
+    fn init(message : string) {
+        super.init()
+        self.message = message
+    }
+}
+
+/# The server and what it wrote that is not read yet (as lsp_session.kq reads it). #/
+class Server {
+    var child : process.Child
+    var pending : array<uint8, 0>
+    /# Messages read while waiting for another, in order. #/
+    var unread : array<encoding.json.JsonValue, 0>
+    var timeout_ms : int64
+    var next_id : int64
+
+    fn init(child : process.Child, timeout_ms : int64) var {
+        self.child = child
+        self.pending = []
+        self.unread = []
+        self.timeout_ms = timeout_ms
+        self.next_id = 100
+    }
+
+    /# Write `message` with its header. #/
+    fn send(message : encoding.json.JsonValue) {
+        var body : string = encoding.json.stringify(message)
+        var w : io.stream.Writer = self.child.stdin()
+        _ = w.write("Content-Length: {body.encode_utf8().len()}\r\n\r\n" + body)
+        w.flush()
+    }
+
+    /# The next message the server writes; a JSON null when it wrote none before the timeout or closed its output. #/
+    fn receive() var -> encoding.json.JsonValue {
+        var started : time.Instant = time.monotonic()
+        while true {
+            var message : string = self._take_message()
+            if message.len() > 0 {
+                return encoding.json.parse(message)
+            }
+            var left : int64 = self.timeout_ms - time.monotonic().since(started).as_millis()
+            if left <= 0 {
+                return encoding.json.json_null()
+            }
+            if not self.child.stdout_ready(time.Duration.from_millis(left)) {
+                return encoding.json.json_null()
+            }
+            var chunk : string = self.child.stdout().read(65536)
+            if chunk.len() == 0 {
+                return encoding.json.json_null()
+            }
+            self.pending.extend(chunk.encode_utf8())
+        }
+        return encoding.json.json_null()
+    }
+
+    /# A whole message from `pending` (its body), removed from it; "" when one is not all there yet. #/
+    fn _take_message() var -> string {
+        var end : int32 = _header_end(self.pending)
+        if end < 0 {
+            return ""
+        }
+        var length : int32 = _content_length(self.pending, end)
+        if length < 0 or self.pending.len() < end + length {
+            return ""
+        }
+        var body : array<uint8, 0> = self.pending[end:end + length]
+        var rest : array<uint8, 0> = []
+        rest.extend(self.pending[end + length:self.pending.len()])
+        self.pending = rest
+        return body.from_utf8()
+    }
+
+    /# The answer to the request `id`, the messages read before it kept; throws when none came. #/
+    fn answer(id : int64) var -> encoding.json.JsonValue {
+        var i : int32 = 0
+        while i < self.unread.len() {
+            var m : encoding.json.JsonValue = self.unread[i]
+            if _is_answer(m, id) {
+                self.unread.remove(i)
+                return m
+            }
+            i = i + 1
+        }
+        while true {
+            var m : encoding.json.JsonValue = self.receive()
+            if m.is_null() {
+                throw BenchException("no answer to request {id}")
+            }
+            if _is_answer(m, id) {
+                return m
+            }
+            self.unread.append(m)
+        }
+        throw BenchException("no answer to request {id}")
+    }
+
+    /# The next diagnostics published for `uri`, the other messages kept; throws when none came. #/
+    fn diagnostics(uri : string) var -> encoding.json.JsonValue {
+        var i : int32 = 0
+        while i < self.unread.len() {
+            var m : encoding.json.JsonValue = self.unread[i]
+            if _is_diagnostics(m, uri) {
+                self.unread.remove(i)
+                return m
+            }
+            i = i + 1
+        }
+        while true {
+            var m : encoding.json.JsonValue = self.receive()
+            if m.is_null() {
+                throw BenchException("no diagnostics for " + uri)
+            }
+            if _is_diagnostics(m, uri) {
+                return m
+            }
+            self.unread.append(m)
+        }
+        throw BenchException("no diagnostics for " + uri)
+    }
+
+    /# Ask a hover at `at` (line, character) of `uri`; returns the request's id. #/
+    fn hover(uri : string, at : array<int32, 0>) var -> int64 {
+        self.next_id = self.next_id + 1
+        var position : encoding.json.JsonValue = encoding.json.json_object()
+        position.set("line", encoding.json.json_int(cast<int64>(at[0])))
+        position.set("character", encoding.json.json_int(cast<int64>(at[1])))
+        var params : encoding.json.JsonValue = encoding.json.json_object()
+        params.set("textDocument", _document(uri))
+        params.set("position", position)
+        self.send(_request(self.next_id, "textDocument/hover", params))
+        return self.next_id
+    }
+}
+
+/# One document of the unit: its path, URI, text and the two places hovered. #/
+class Document {
+    var path : string
+    var uri : string
+    var source : string
+    var last_fn : array<int32, 0>
+    var first_fn : array<int32, 0>
+
+    fn init(path : string) var {
+        self.path = path
+        self.uri = "file://" + path
+        self.source = io.file.read_bytes(path).from_utf8()
+        var places : array<array<int32, 0>, 0> = _function_names(self.source)
+        if places.len() == 0 {
+            throw BenchException("no function declared in " + path)
+        }
+        self.first_fn = places[0]
+        self.last_fn = places[places.len() - 1]
+    }
+}
+
+fn main() {
+    var argv : array<string, 0> = os.args()
+    var runs : int32 = 1
+    var timeout_ms : int64 = 600000
+    var i : int32 = 1
+    while i + 1 < argv.len() and (argv[i] == "--runs" or argv[i] == "--timeout") {
+        if argv[i] == "--runs" {
+            runs = cast<int32>(argv[i + 1])
+        } else {
+            timeout_ms = cast<int64>(argv[i + 1])
+        }
+        i = i + 2
+    }
+    if i + 4 >= argv.len() or argv[i + 3] != "--" {
+        io.eprintln("usage: lsp_bench [--runs <n>] [--timeout <ms>] <root> <a.kq> <b.kq> -- <server> [<argument>...]")
+        os.exit(2)
+    }
+    var root : string = argv[i]
+    var a : Document = Document(argv[i + 1])
+    var b : Document = Document(argv[i + 2])
+    var server_argv : array<string, 0> = argv[i + 4:argv.len()]
+
+    var names : array<string, 0> = ["first-hover", "open", "hover", "switch", "hover-in-analysis", "edit-diagnostics", "rss", "peak"]
+    var samples : array<array<int64, 0>, 0> = []
+    for var name in names {
+        samples.append([])
+    }
+    var r : int32 = 0
+    while r < runs {
+        var values : array<int64, 0> = measure(root, a, b, server_argv, timeout_ms)
+        var k : int32 = 0
+        while k < values.len() {
+            samples[k].append(values[k])
+            k = k + 1
+        }
+        r = r + 1
+    }
+    var k : int32 = 0
+    while k < names.len() {
+        var unit : string = "ms"
+        if k >= 6 {
+            unit = "MB"
+        }
+        var m : int64 = _median(samples[k])
+        if m < 0 {
+            io.println("{names[k]} n/a")
+        } else {
+            io.println("{names[k]} {m} {unit}")
+        }
+        k = k + 1
+    }
+}
+
+/# One run: a server started, the unit measured, the server stopped; the values in the order of `names` (-1: not measured). #/
+fn measure(root : string, a : Document, b : Document, server_argv : array<string, 0>, timeout_ms : int64) -> array<int64, 0> {
+    var command : process.Command = process.Command.create(server_argv[0])
+    var k : int32 = 1
+    while k < server_argv.len() {
+        _ = command.arg(server_argv[k])
+        k = k + 1
+    }
+    _ = command.stdin(process.Stdio.PIPE).stdout(process.Stdio.PIPE)
+    var server : Server = Server(command.start(), timeout_ms)
+    var values : array<int64, 0> = []
+    try {
+        var params : encoding.json.JsonValue = encoding.json.json_object()
+        params.set("rootUri", encoding.json.json_string("file://" + root))
+        params.set("capabilities", encoding.json.json_object())
+        server.send(_request(1, "initialize", params))
+        _ = server.answer(1)
+        server.send(_notification("initialized", encoding.json.json_object()))
+
+        // first-hover and open: the hover sent right behind the opening.
+        var t : time.Instant = time.monotonic()
+        server.send(_open(a))
+        var id : int64 = server.hover(a.uri, a.last_fn)
+        _ = server.answer(id)
+        values.append(_since(t))
+        _ = server.diagnostics(a.uri)
+        values.append(_since(t))
+
+        t = time.monotonic()
+        id = server.hover(a.uri, a.first_fn)
+        _ = server.answer(id)
+        values.append(_since(t))
+
+        t = time.monotonic()
+        server.send(_open(b))
+        id = server.hover(b.uri, b.last_fn)
+        _ = server.answer(id)
+        values.append(_since(t))
+        _ = server.diagnostics(b.uri)
+
+        // The edit: a line added at the end of `a`, the whole text sent.
+        t = time.monotonic()
+        server.send(_change(a, 2, a.source + "\n"))
+        id = server.hover(a.uri, a.first_fn)
+        _ = server.answer(id)
+        values.append(_since(t))
+        _ = server.diagnostics(a.uri)
+        values.append(_since(t))
+
+        var memory : array<int64, 0> = _memory_mb(server.child.pid())
+        values.extend(memory)
+
+        server.send(_request(2, "shutdown", encoding.json.json_null()))
+        _ = server.answer(2)
+        server.send(_notification("exit", encoding.json.json_null()))
+        server.child.stdin().close()
+        if not server.child.wait_timeout(time.Duration.from_millis(10000)) {
+            server.child.kill()
+        }
+    } catch (e : BenchException) {
+        server.child.kill()
+        io.eprintln("lsp_bench: " + e.message)
+        os.exit(1)
+    } catch (e : Exception) {
+        server.child.kill()
+        io.eprintln("lsp_bench: " + e.what())
+        os.exit(1)
+    }
+    return values
+}
+
+/# The milliseconds since `t`. #/
+fn _since(t : time.Instant) -> int64 {
+    return time.monotonic().since(t).as_millis()
+}
+
+/# The median of `values` (the lower of the two middle ones); -1 for none, or when one is -1. #/
+fn _median(values : array<int64, 0>) -> int64 {
+    if values.len() == 0 {
+        return -1
+    }
+    var sorted : array<int64, 0> = []
+    for var v in values {
+        if v < 0 {
+            return -1
+        }
+        // Insertion: a handful of runs.
+        var at : int32 = 0
+        while at < sorted.len() and sorted[at] <= v {
+            at = at + 1
+        }
+        sorted.insert(at, v)
+    }
+    return sorted[(sorted.len() - 1) / 2]
+}
+
+/# The resident memory of the process `pid` now and at its highest, in MB; -1 each where /proc is not. #/
+fn _memory_mb(pid : int32) -> array<int64, 0> {
+    var rss : int64 = -1
+    var peak : int64 = -1
+    try {
+        var f : io.file.File = io.file.open("/proc/{pid}/status", io.file.FileMode.READ)
+        var status : string = f.read_all()
+        f.close()
+        for var line in status.split("\n") {
+            if line.starts_with("VmRSS:") {
+                rss = _kb(line) / 1024
+            } else if line.starts_with("VmHWM:") {
+                peak = _kb(line) / 1024
+            }
+        }
+    } catch (e : Exception) {
+        // No /proc: not measured.
+    }
+    return [rss, peak]
+}
+
+/# The number of a `/proc` status line (`VmRSS:   6192 kB`). #/
+fn _kb(line : string) -> int64 {
+    var words : array<string, 0> = []
+    for var w in line.split(" ") {
+        var t : string = w.trim()
+        if t.len() > 0 {
+            words.append(t)
+        }
+    }
+    if words.len() < 2 {
+        return -1
+    }
+    return cast<int64>(words[1])
+}
+
+/# The places (line, character) of the names of the functions declared in `source`, in order. #/
+fn _function_names(source : string) -> array<array<int32, 0>, 0> {
+    var places : array<array<int32, 0>, 0> = []
+    var line : int32 = 0
+    for var l in source.split("\n") {
+        var t : string = l.trim()
+        var at : int32 = l.len() - t.len()
+        if t.starts_with("export ") {
+            t = t.substring(7, t.len()).trim()
+            at = l.find(t)
+        }
+        if t.starts_with("fn ") {
+            var name_at : int32 = at + 3
+            if name_at < l.len() and l.char_at(name_at).is_alpha() {
+                places.append([line, name_at])
+            }
+        }
+        line = line + 1
+    }
+    return places
+}
+
+fn _is_answer(m : encoding.json.JsonValue, id : int64) -> bool {
+    return m.is_object() and m.has("id") and m.get("id").is_int() and m.get("id").as_int() == id and not m.has("method")
+}
+
+fn _is_diagnostics(m : encoding.json.JsonValue, uri : string) -> bool {
+    if not m.is_object() or not m.has("method") or m.get("method").as_string() != "textDocument/publishDiagnostics" {
+        return false
+    }
+    return m.get("params").get("uri").as_string() == uri
+}
+
+fn _request(id : int64, method : string, params : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    var m : encoding.json.JsonValue = _notification(method, params)
+    m.set("id", encoding.json.json_int(id))
+    return m
+}
+
+fn _notification(method : string, params : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    var m : encoding.json.JsonValue = encoding.json.json_object()
+    m.set("jsonrpc", encoding.json.json_string("2.0"))
+    m.set("method", encoding.json.json_string(method))
+    if not params.is_null() {
+        m.set("params", params)
+    }
+    return m
+}
+
+fn _document(uri : string) -> encoding.json.JsonValue {
+    var d : encoding.json.JsonValue = encoding.json.json_object()
+    d.set("uri", encoding.json.json_string(uri))
+    return d
+}
+
+fn _open(doc : Document) -> encoding.json.JsonValue {
+    var d : encoding.json.JsonValue = _document(doc.uri)
+    d.set("languageId", encoding.json.json_string("koloq"))
+    d.set("version", encoding.json.json_int(1))
+    d.set("text", encoding.json.json_string(doc.source))
+    var params : encoding.json.JsonValue = encoding.json.json_object()
+    params.set("textDocument", d)
+    return _notification("textDocument/didOpen", params)
+}
+
+fn _change(doc : Document, version : int64, source : string) -> encoding.json.JsonValue {
+    var d : encoding.json.JsonValue = _document(doc.uri)
+    d.set("version", encoding.json.json_int(version))
+    var change : encoding.json.JsonValue = encoding.json.json_object()
+    change.set("text", encoding.json.json_string(source))
+    var changes : encoding.json.JsonValue = encoding.json.json_array()
+    changes.push(change)
+    var params : encoding.json.JsonValue = encoding.json.json_object()
+    params.set("textDocument", d)
+    params.set("contentChanges", changes)
+    return _notification("textDocument/didChange", params)
+}
+
+/# The index just past the blank line that ends the headers at the start of `bytes`; -1 when it is not there yet. #/
+fn _header_end(bytes : array<uint8, 0>) -> int32 {
+    var i : int32 = 0
+    while i + 3 < bytes.len() {
+        if bytes[i] == 13 and bytes[i + 1] == 10 and bytes[i + 2] == 13 and bytes[i + 3] == 10 {
+            return i + 4
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# The value of the `Content-Length` header among the headers that end at `end`; -1 when there is none. #/
+fn _content_length(bytes : array<uint8, 0>, end : int32) -> int32 {
+    var head : array<uint8, 0> = bytes[0:end]
+    for var line in head.from_utf8().split("\r\n") {
+        var colon : int32 = line.find(":")
+        if colon > 0 and line.substring(0, colon).trim().lower() == "content-length" {
+            return cast<int32>(line.substring(colon + 1, line.len()).trim())
+        }
+    }
+    return -1
+}

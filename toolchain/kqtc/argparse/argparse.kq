@@ -1,0 +1,883 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Command lines read against declared options and positionals, and their texts: the usage
+line wrapped to the width, the help in aligned columns, the error messages of a bad
+command line (`usage: ...` then `prog: error: ...`, exit status 2).
+
+What is covered: options (`-C`, `--dir`, `--dir=x`, `-Cx`, a unique prefix of a long
+option), `store`, `store_true`, `help`, `version`; positionals with `nargs` one, `?`, `*`
+and `REMAINDER`; `choices`, `required`; sub-commands with their own parsers; `--`. The
+width is `COLUMNS` (else 80) minus 2; the terminal itself is never asked, its output
+may be captured.
+@since 1.0
+#/
+module kqtc.argparse
+
+import root
+import stdext
+import os
+import convert
+
+/# One argument of a parser. @since 1.0 #/
+export class Action {
+    /# `-C`, `--dir`; empty for a positional. #/
+    var option_strings : array<string>
+    /# Where the value goes. #/
+    var dest : string
+    /# `store`, `store_true`, `help`, `version`, `parsers`. #/
+    var kind : string
+    /# "" (one value), `?`, `*` or `...` (REMAINDER). #/
+    var nargs : string
+    /# The values allowed, empty for any. #/
+    var choices : array<string>
+    /# An option that must be given. #/
+    var is_required : bool
+    /# The name shown for the value, "" for the default (DEST, or dest). #/
+    var metavar : string
+    /# The help text, "" for none. #/
+    var help : string
+    /# `version`: what it prints. #/
+    var version_text : string
+    /# `parsers`: the sub-commands, in order. #/
+    var parsers : array<ArgumentParser>
+    /# `parsers`: their help. #/
+    var parser_helps : array<string>
+
+    fn init(kind : string, dest : string) var {
+        self.option_strings = []
+        self.dest = dest
+        self.kind = kind
+        self.nargs = ""
+        self.choices = []
+        self.is_required = false
+        self.metavar = ""
+        self.help = ""
+        self.version_text = ""
+        self.parsers = []
+        self.parser_helps = []
+    }
+
+    /# The name of the argument in a message: `-C/--dir`, or the metavar or dest. @returns The name. #/
+    fn name() -> string {
+        if self.option_strings.len() > 0 {
+            return self.option_strings.join("/")
+        }
+        if self.metavar.len() > 0 {
+            return self.metavar
+        }
+        return self.dest
+    }
+
+    /# The placeholder of the value: the metavar, the choices, the sub-commands, or the dest. @returns The placeholder. #/
+    fn _metavar() -> string {
+        if self.metavar.len() > 0 {
+            return self.metavar
+        }
+        if self.choices.len() > 0 {
+            return "{{" + self.choices.join(",") + "}}"
+        }
+        if self.kind == "parsers" {
+            var names : array<string> = []
+            for var p in self.parsers {
+                names.append(p.name())
+            }
+            return "{{" + names.join(",") + "}}"
+        }
+        if self.option_strings.len() > 0 {
+            return self.dest.upper()
+        }
+        return self.dest
+    }
+
+    /# Whether the option takes a value (a `store` action). @returns `true` for a `store` action. #/
+    fn _takes_value() -> bool {
+        return self.kind == "store" or self.kind == "append"
+    }
+
+    /# The argument in the usage line. @returns Its usage text, bracketed when optional. #/
+    fn usage_part() -> string {
+        if self.option_strings.len() > 0 {
+            var s : string = self.option_strings[0]
+            if self._takes_value() {
+                s = s + " " + self._metavar()
+            }
+            if self.is_required {
+                return s
+            }
+            return "[" + s + "]"
+        }
+        var m : string = self._metavar()
+        if self.nargs == "?" {
+            return "[" + m + "]"
+        }
+        if self.nargs == "*" {
+            return "[" + m + " ...]"
+        }
+        if self.nargs == "..." {
+            return "..."
+        }
+        if self.kind == "parsers" {
+            return m + " ..."
+        }
+        return m
+    }
+
+    /# The argument in the help: `-C, --dir DIR`. @returns Its invocation text. #/
+    fn invocation() -> string {
+        if self.option_strings.len() == 0 {
+            return self._metavar()
+        }
+        var s : string = self.option_strings.join(", ")
+        if self._takes_value() {
+            s = s + " " + self._metavar()
+        }
+        return s
+    }
+}
+
+/# What a command line gave: each dest's value. @since 1.0 #/
+export class Args {
+    private var _dests : array<string>
+    private var _values : array<string>
+    private var _set : array<bool>
+    private var _lists : array<string>
+    /# The sub-command chosen, "" for none. #/
+    var command : string
+    /# Exit now with this code (help, version, an error), -1 to go on. #/
+    var exit_code : int32
+    /# What to print on standard output before exiting. #/
+    var out : string
+    /# What to print on standard error before exiting. #/
+    var err : string
+
+    fn init() var {
+        self._dests = []
+        self._values = []
+        self._set = []
+        self._lists = []
+        self.command = ""
+        self.exit_code = -1
+        self.out = ""
+        self.err = ""
+    }
+
+    /# The slot of a dest, added unset when new. @param dest The dest. @returns Its index. #/
+    fn _index(dest : string) var -> int32 {
+        var i : int32 = 0
+        while i < self._dests.len() {
+            if self._dests[i] == dest {
+                return i
+            }
+            i = i + 1
+        }
+        self._dests.append(dest)
+        self._values.append("")
+        self._set.append(false)
+        self._lists.append("")
+        return self._dests.len() - 1
+    }
+
+    /# Sets a value. @param dest The dest. @param value The value. #/
+    fn put(dest : string, value : string) var {
+        var i : int32 = self._index(dest)
+        self._values[i] = value
+        self._set[i] = true
+    }
+
+    /# Appends to a list value. @param dest The dest. @param value The value. #/
+    fn add(dest : string, value : string) var {
+        var i : int32 = self._index(dest)
+        // A list is kept as its values, each followed by a SOH character.
+        self._lists[i] = self._lists[i] + value + "\x01"
+        self._set[i] = true
+    }
+
+    /# A value was given (not None). @param dest The dest. @returns The flag. #/
+    fn has(dest : string) -> bool {
+        var i : int32 = 0
+        while i < self._dests.len() {
+            if self._dests[i] == dest {
+                return self._set[i]
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /# A value. @param dest The dest. @returns It, "" when not given. #/
+    fn get(dest : string) -> string {
+        var i : int32 = 0
+        while i < self._dests.len() {
+            if self._dests[i] == dest {
+                return self._values[i]
+            }
+            i = i + 1
+        }
+        return ""
+    }
+
+    /# A `store_true` flag. @param dest The dest. @returns The flag. #/
+    fn flag(dest : string) -> bool {
+        return self.get(dest) == "true"
+    }
+
+    /# A list value (`*`, REMAINDER). @param dest The dest. @returns A fresh array. #/
+    fn list(dest : string) -> array<string> {
+        var out : array<string> = []
+        var i : int32 = 0
+        while i < self._dests.len() {
+            if self._dests[i] == dest and self._lists[i].len() > 0 {
+                var items : array<string> = self._lists[i].split("\x01")
+                var k : int32 = 0
+                while k < items.len() - 1 {
+                    out.append(items[k])
+                    k = k + 1
+                }
+            }
+            i = i + 1
+        }
+        return out
+    }
+}
+
+/# A parser. @since 1.0 #/
+export class ArgumentParser {
+    private var _prog : string
+    private var _name : string
+    private var _description : string
+    /# Its arguments, in order (`-h` first when it has help). #/
+    var actions : array<Action>
+
+    /#
+    A parser.
+    @param prog         Its program name as printed (`koloq`, `koloq add`).
+    @param description  Its description, "" for none.
+    @param add_help     It has `-h, --help`.
+    #/
+    fn init(prog : string, description : string, add_help : bool) var {
+        self._prog = prog
+        self._name = prog
+        self._description = description
+        self.actions = []
+        if add_help {
+            var h : Action = Action("help", "help")
+            h.option_strings = ["-h", "--help"]
+            h.help = "show this help message and exit"
+            self.actions.append(h)
+        }
+    }
+
+    /# The program name. @returns It. #/
+    fn prog() -> string { return self._prog }
+    /# Its name as a sub-command. @returns It. #/
+    fn name() -> string { return self._name }
+
+    /# An option taking a value. @param flags `-C`, `--dir`. @param dest The dest. @param help The help. @returns The action, to adjust. #/
+    fn option(flags : array<string>, dest : string, help : string) var -> Action {
+        var a : Action = Action("store", dest)
+        a.option_strings = flags
+        a.help = help
+        self.actions.append(a)
+        return a
+    }
+
+    /# An option given any number of times, each value kept (`list`). @param flags `--env`. @param dest The dest. @param help The help. @returns The action. #/
+    fn repeated(flags : array<string>, dest : string, help : string) var -> Action {
+        var a : Action = Action("append", dest)
+        a.option_strings = flags
+        a.help = help
+        self.actions.append(a)
+        return a
+    }
+
+    /# A flag. @param flags `-v`, `--verbose`. @param dest The dest. @param help The help. @returns The action. #/
+    fn flag(flags : array<string>, dest : string, help : string) var -> Action {
+        var a : Action = Action("store_true", dest)
+        a.option_strings = flags
+        a.help = help
+        self.actions.append(a)
+        return a
+    }
+
+    /# `--version`. @param text What it prints. @returns The action. #/
+    fn version(text : string) var -> Action {
+        var a : Action = Action("version", "version")
+        a.option_strings = ["--version"]
+        a.help = "show program's version number and exit"
+        a.version_text = text
+        self.actions.append(a)
+        return a
+    }
+
+    /# A positional. @param dest The dest. @param nargs "", `?`, `*`, `...`. @param help The help. @returns The action. #/
+    fn positional(dest : string, nargs : string, help : string) var -> Action {
+        var a : Action = Action("store", dest)
+        a.nargs = nargs
+        a.help = help
+        self.actions.append(a)
+        return a
+    }
+
+    /# The sub-commands' action. @param dest Where the chosen name goes. @returns The action. #/
+    fn subparsers(dest : string) var -> Action {
+        var a : Action = Action("parsers", dest)
+        self.actions.append(a)
+        return a
+    }
+
+    /# A sub-command. @param subs The `subparsers` action. @param name Its name. @param help Its help. @returns Its parser. #/
+    fn add_parser(var subs : Action, name : string, help : string) -> ArgumentParser {
+        var p : ArgumentParser = ArgumentParser(self._prog + " " + name, "", true)
+        p._name = name
+        subs.parsers.append(p)
+        subs.parser_helps.append(help)
+        return p
+    }
+
+    // — Parsing —
+
+    /#
+    The option a token names: an exact option string, a unique `--` prefix, or a short
+    option with its value attached (`-Cvalue`).
+    @param token  The command-line token, possibly `--opt=value`.
+    @param err    Receives the message when a `--` prefix is ambiguous.
+    @returns      The action, or an action with an empty `dest` when none matches.
+    #/
+    fn _option_for(token : string, var err : array<string>) -> Action {
+        var none : Action = Action("", "")
+        var exact : string = token
+        var eq : int32 = token.find("=")
+        if token.starts_with("--") and eq > 0 {
+            exact = token.substring(0, eq)
+        }
+        for var a in self.actions {
+            if a.option_strings.contains(exact) {
+                return a
+            }
+        }
+        if token.starts_with("--") {
+            var matches : array<Action> = []
+            var names : array<string> = []
+            for var a in self.actions {
+                for var s in a.option_strings {
+                    if s.starts_with("--") and s.starts_with(exact) {
+                        matches.append(a)
+                        names.append(s)
+                    }
+                }
+            }
+            if matches.len() == 1 {
+                return matches[0]
+            }
+            if matches.len() > 1 {
+                err.append("ambiguous option: {exact} could match {names.join(", ")}")
+            }
+            return none
+        }
+        if not token.starts_with("--") and token.len() > 2 {
+            // `-Cvalue`: the short option and its value attached.
+            for var a in self.actions {
+                if a.option_strings.contains(token.substring(0, 2)) and a._takes_value() {
+                    return a
+                }
+            }
+        }
+        return none
+    }
+
+    /# Whether a token looks like an option. @param token The token. @returns `true` when it starts with `-` and is longer than one character. #/
+    fn _is_option(token : string) -> bool {
+        return token.len() > 1 and token.starts_with("-")
+    }
+
+    /#
+    Parses a command line.
+    @param argv  The arguments, the program name excluded.
+    @returns     The values; `exit_code` >= 0 when the program must stop (help, version,
+                 an error), with what to print.
+    #/
+    fn parse(argv : array<string>) -> Args {
+        var args : Args = Args()
+        self.parse_into(argv, args)
+        return args
+    }
+
+    /#
+    `parse`, into `args` (a sub-command's values join its parent's).
+    @param argv  The arguments, the program name excluded.
+    @param args  Receives the values; fails it on unrecognized arguments.
+    #/
+    fn parse_into(argv : array<string>, var args : Args) {
+        var extras : array<string> = []
+        self._parse(argv, args, extras)
+        if args.exit_code < 0 and extras.len() > 0 {
+            self._fail(args, "unrecognized arguments: " + extras.join(" "))
+        }
+    }
+
+    /#
+    Records a usage error: exit code 2 and the usage plus the message on standard error.
+    @param args     The values to mark as failed.
+    @param message  The error message.
+    #/
+    fn _fail(var args : Args, message : string) {
+        args.exit_code = 2
+        args.out = ""
+        args.err = self.format_usage() + self._prog + ": error: " + message + "\n"
+    }
+
+    /#
+    Checks a value against an action's choices, failing `args` when it is not one.
+    @param args   The values, failed on an invalid choice.
+    @param a      The action whose choices apply.
+    @param value  The value given.
+    @returns      `true` when the value is allowed.
+    #/
+    fn _check_choice(var args : Args, a : Action, value : string) -> bool {
+        if a.choices.len() > 0 and not a.choices.contains(value) {
+            var quoted : string = "'" + value + "'"
+            self._fail(args, "argument {a.name()}: invalid choice: {quoted} (choose from {a.choices.join(", ")})")
+            return false
+        }
+        return true
+    }
+
+    /#
+    Parses a command line into `args`, recursing into the chosen sub-command.
+    @param argv    The arguments, the program name excluded.
+    @param args    Receives the values, the command and any exit request.
+    @param extras  Receives the tokens no argument consumed.
+    #/
+    fn _parse(argv : array<string>, var args : Args, var extras : array<string>) {
+        var positionals : array<Action> = []
+        for var a in self.actions {
+            if a.option_strings.len() == 0 {
+                positionals.append(a)
+            }
+        }
+        var seen : array<string> = []
+        var pos : int32 = 0
+        var only_positionals : bool = false
+        var i : int32 = 0
+        while i < argv.len() {
+            var token : string = argv[i]
+            i = i + 1
+            if not only_positionals and token == "--" {
+                only_positionals = true
+                continue
+            }
+            if not only_positionals and self._is_option(token) {
+                var err : array<string> = []
+                var a : Action = self._option_for(token, err)
+                if err.len() > 0 {
+                    self._fail(args, err[0])
+                    return
+                }
+                if a.kind.len() == 0 {
+                    extras.append(token)
+                    continue
+                }
+                if a.kind == "help" {
+                    args.exit_code = 0
+                    args.out = self.format_help()
+                    return
+                }
+                if a.kind == "version" {
+                    args.exit_code = 0
+                    args.out = a.version_text + "\n"
+                    return
+                }
+                seen.append(a.dest)
+                if a.kind == "store_true" {
+                    args.put(a.dest, "true")
+                    continue
+                }
+                var value : string = ""
+                var eq : int32 = token.find("=")
+                if token.starts_with("--") and eq > 0 {
+                    value = token.substring(eq + 1, token.len())
+                } else if not token.starts_with("--") and token.len() > 2 {
+                    value = token.substring(2, token.len())
+                } else {
+                    if i >= argv.len() or (self._is_option(argv[i]) and argv[i] != "-") {
+                        self._fail(args, "argument {a.name()}: expected one argument")
+                        return
+                    }
+                    value = argv[i]
+                    i = i + 1
+                }
+                if not self._check_choice(args, a, value) {
+                    return
+                }
+                if a.kind == "append" {
+                    args.add(a.dest, value)
+                } else {
+                    args.put(a.dest, value)
+                }
+                continue
+            }
+            // A positional.
+            if pos >= positionals.len() {
+                extras.append(token)
+                continue
+            }
+            var p : Action = positionals[pos]
+            if p.kind == "parsers" {
+                var chosen : int32 = -1
+                var k : int32 = 0
+                while k < p.parsers.len() {
+                    if p.parsers[k].name() == token {
+                        chosen = k
+                    }
+                    k = k + 1
+                }
+                if chosen < 0 {
+                    var names : array<string> = []
+                    for var sp in p.parsers {
+                        names.append(sp.name())
+                    }
+                    var quoted : string = "'" + token + "'"
+                    self._fail(args, "argument {p.name()}: invalid choice: {quoted} (choose from {names.join(", ")})")
+                    return
+                }
+                args.put(p.dest, token)
+                args.command = token
+                seen.append(p.dest)
+                var rest : array<string> = []
+                while i < argv.len() {
+                    rest.append(argv[i])
+                    i = i + 1
+                }
+                p.parsers[chosen]._parse(rest, args, extras)
+                pos = pos + 1
+                break
+            }
+            if p.nargs == "..." {
+                args.add(p.dest, token)
+                while i < argv.len() {
+                    args.add(p.dest, argv[i])
+                    i = i + 1
+                }
+                seen.append(p.dest)
+                pos = pos + 1
+                break
+            }
+            if not self._check_choice(args, p, token) {
+                return
+            }
+            seen.append(p.dest)
+            if p.nargs == "*" {
+                args.add(p.dest, token)
+                // Greedy: the next positionals go to it too.
+                while i < argv.len() and (only_positionals or argv[i] == "--" or not self._is_option(argv[i])) {
+                    if not only_positionals and argv[i] == "--" {
+                        only_positionals = true
+                    } else {
+                        args.add(p.dest, argv[i])
+                    }
+                    i = i + 1
+                }
+                pos = pos + 1
+                continue
+            }
+            args.put(p.dest, token)
+            pos = pos + 1
+        }
+        if args.exit_code >= 0 {
+            return
+        }
+        var missing : array<string> = []
+        for var a in self.actions {
+            var needed : bool = false
+            if a.option_strings.len() > 0 {
+                needed = a.is_required
+            } else {
+                needed = a.nargs == "" and a.kind != "parsers"
+            }
+            if needed and not seen.contains(a.dest) {
+                missing.append(a.name())
+            }
+        }
+        if missing.len() > 0 {
+            self._fail(args, "the following arguments are required: " + missing.join(", "))
+        }
+    }
+
+    // — Texts —
+
+    /# The text width, from `COLUMNS` (80 by default) minus 2. @returns The width in columns. #/
+    fn _width() -> int32 {
+        var columns : string = os.get_env_or("COLUMNS", "")
+        var w : int32 = 80
+        if columns.len() > 0 and _all_digits(columns) {
+            w = columns.parse_int32()
+        }
+        return w - 2
+    }
+
+    /# The usage line, as `argparse` wraps it. @returns `usage: ...\n`. #/
+    fn format_usage() -> string {
+        return "usage: " + self._usage_body() + "\n"
+    }
+
+    /# The usage line after `usage: `, wrapped to the text width. @returns The usage text. #/
+    fn _usage_body() -> string {
+        var opt_parts : array<string> = []
+        var pos_parts : array<string> = []
+        for var a in self.actions {
+            if a.option_strings.len() > 0 {
+                opt_parts.append(a.usage_part())
+            } else {
+                pos_parts.append(a.usage_part())
+            }
+        }
+        var all : array<string> = [self._prog]
+        for var p in opt_parts {
+            all.append(p)
+        }
+        for var p in pos_parts {
+            all.append(p)
+        }
+        var usage : string = all.join(" ")
+        var text_width : int32 = self._width()
+        var prefix : string = "usage: "
+        if prefix.len() + usage.len() <= text_width {
+            return usage
+        }
+        var lines : array<string> = []
+        if (prefix.len() + self._prog.len()) * 4 <= text_width * 3 {
+            var indent : int32 = prefix.len() + self._prog.len() + 1
+            if opt_parts.len() > 0 {
+                var first : array<string> = [self._prog]
+                for var p in opt_parts {
+                    first.append(p)
+                }
+                lines = _get_lines(first, indent, prefix.len(), text_width)
+                for var l in _get_lines(pos_parts, indent, -1, text_width) {
+                    lines.append(l)
+                }
+            } else if pos_parts.len() > 0 {
+                var first : array<string> = [self._prog]
+                for var p in pos_parts {
+                    first.append(p)
+                }
+                lines = _get_lines(first, indent, prefix.len(), text_width)
+            } else {
+                lines = [self._prog]
+            }
+        } else {
+            var indent : int32 = prefix.len()
+            var parts : array<string> = []
+            for var p in opt_parts {
+                parts.append(p)
+            }
+            for var p in pos_parts {
+                parts.append(p)
+            }
+            lines = _get_lines(parts, indent, -1, text_width)
+            if lines.len() > 1 {
+                var l2 : array<string> = _get_lines(opt_parts, indent, -1, text_width)
+                for var l in _get_lines(pos_parts, indent, -1, text_width) {
+                    l2.append(l)
+                }
+                lines = l2
+            }
+            var head : array<string> = [self._prog]
+            for var l in lines {
+                head.append(l)
+            }
+            lines = head
+        }
+        return lines.join("\n")
+    }
+
+    /# The help, as `argparse` lays it out. @returns The text. #/
+    fn format_help() -> string {
+        var width : int32 = self._width()
+        var max_help_position : int32 = 24
+        if width - 20 < max_help_position {
+            max_help_position = width - 20
+            if max_help_position < 4 {
+                max_help_position = 4
+            }
+        }
+        var action_max : int32 = 0
+        for var a in self.actions {
+            var l : int32 = a.invocation().len() + 2
+            if l > action_max {
+                action_max = l
+            }
+            if a.kind == "parsers" {
+                for var p in a.parsers {
+                    if p.name().len() + 4 > action_max {
+                        action_max = p.name().len() + 4
+                    }
+                }
+            }
+        }
+        var help_position : int32 = action_max + 2
+        if help_position > max_help_position {
+            help_position = max_help_position
+        }
+        var sections : array<string> = [self.format_usage()]
+        if self._description.len() > 0 {
+            sections.append(_wrap(self._description, width, "").join("\n") + "\n")
+        }
+        var pos_lines : string = ""
+        var opt_lines : string = ""
+        for var a in self.actions {
+            var item : string = _format_item(a.invocation(), a.help, 2, help_position, width)
+            if a.kind == "parsers" {
+                var k : int32 = 0
+                while k < a.parsers.len() {
+                    item = item + _format_item(a.parsers[k].name(), a.parser_helps[k], 4, help_position, width)
+                    k = k + 1
+                }
+            }
+            if a.option_strings.len() == 0 {
+                pos_lines = pos_lines + item
+            } else {
+                opt_lines = opt_lines + item
+            }
+        }
+        if pos_lines.len() > 0 {
+            sections.append("positional arguments:\n" + pos_lines)
+        }
+        if opt_lines.len() > 0 {
+            sections.append("options:\n" + opt_lines)
+        }
+        return sections.join("\n")
+    }
+}
+
+fn _all_digits(s : string) -> bool {
+    var i : int32 = 0
+    while i < s.len() {
+        if cast<uint32>(s[i]) < 48 or cast<uint32>(s[i]) > 57 {
+            return false
+        }
+        i = i + 1
+    }
+    return s.len() > 0
+}
+
+fn _spaces(n : int32) -> string {
+    var s : string = ""
+    var i : int32 = 0
+    while i < n {
+        s = s + " "
+        i = i + 1
+    }
+    return s
+}
+
+/# argparse's `get_lines`: parts joined, wrapped at `width`; the first line after `prefix_len` characters (-1: none). #/
+fn _get_lines(parts : array<string>, indent : int32, prefix_len : int32, width : int32) -> array<string> {
+    var lines : array<string> = []
+    var line : array<string> = []
+    var line_len : int32 = indent - 1
+    if prefix_len >= 0 {
+        line_len = prefix_len - 1
+    }
+    for var part in parts {
+        if line_len + 1 + part.len() > width and line.len() > 0 {
+            lines.append(_spaces(indent) + line.join(" "))
+            line = []
+            line_len = indent - 1
+        }
+        line.append(part)
+        line_len = line_len + part.len() + 1
+    }
+    if line.len() > 0 {
+        lines.append(_spaces(indent) + line.join(" "))
+    }
+    if prefix_len >= 0 and lines.len() > 0 {
+        lines[0] = lines[0].substring(indent, lines[0].len())
+    }
+    return lines
+}
+
+/# The chunks of a text to wrap: its words with a space between them, a word broken after each `-` between two ASCII letters. #/
+fn _chunks(text : string) -> array<string> {
+    var out : array<string> = []
+    for var word in text.split(" ") {
+        if word.len() == 0 {
+            continue
+        }
+        var start : int32 = 0
+        var i : int32 = 1
+        while i + 1 < word.len() {
+            if word[i] == '-' and _letter(word[i - 1]) and _letter(word[i + 1]) {
+                out.append(word.substring(start, i + 1))
+                start = i + 1
+            }
+            i = i + 1
+        }
+        out.append(word.substring(start, word.len()))
+        out.append(" ")
+    }
+    if out.len() > 0 {
+        _ = out.pop()
+    }
+    return out
+}
+
+fn _letter(c : char) -> bool {
+    var n : uint32 = cast<uint32>(c)
+    return (n in 65..=90) or (n in 97..=122)
+}
+
+/# `text` wrapped to `width`: whitespace collapsed, then lines filled chunk by chunk, a chunk never split. #/
+fn _wrap(text : string, width : int32, indent : string) -> array<string> {
+    var collapsed : string = text.replace("\n", " ").replace("\t", " ")
+    while collapsed.contains("  ") {
+        collapsed = collapsed.replace("  ", " ")
+    }
+    collapsed = collapsed.trim()
+    var lines : array<string> = []
+    var line : string = ""
+    for var c in _chunks(collapsed) {
+        if c == " " {
+            if line.len() > 0 {
+                line = line + " "
+            }
+            continue
+        }
+        if line.trim().len() > 0 and line.len() + c.len() > width {
+            lines.append(line.trim())
+            line = ""
+        }
+        line = line + c
+    }
+    if line.trim().len() > 0 {
+        lines.append(line.trim())
+    }
+    return lines
+}
+
+/# One argument of the help: its invocation, then its help from column `help_position`. #/
+fn _format_item(invocation : string, help : string, indent : int32, help_position : int32, width : int32) -> string {
+    var action_width : int32 = help_position - indent - 2
+    if help.len() == 0 {
+        return _spaces(indent) + invocation + "\n"
+    }
+    var help_width : int32 = width - help_position
+    if help_width < 11 {
+        help_width = 11
+    }
+    var lines : array<string> = _wrap(help, help_width, "")
+    var out : string = ""
+    if invocation.len() <= action_width {
+        var pad : string = invocation + _spaces(action_width - invocation.len())
+        out = _spaces(indent) + pad + "  " + lines[0] + "\n"
+    } else {
+        out = _spaces(indent) + invocation + "\n" + _spaces(help_position) + lines[0] + "\n"
+    }
+    var k : int32 = 1
+    while k < lines.len() {
+        out = out + _spaces(help_position) + lines[k] + "\n"
+        k = k + 1
+    }
+    return out
+}

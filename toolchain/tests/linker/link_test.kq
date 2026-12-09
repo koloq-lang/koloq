@@ -1,0 +1,566 @@
+/#
+Tests for `kqtc.linker.link` -- the link of objects into an executable:
+two assembled sources are linked; the header, the merged sections, the
+patched words and the RTTI section are checked. `KQ_LINK2_OUT=<path>` also
+writes the executable, to run it on `kqvm` by hand.
+#/
+program link_test
+
+import io
+import io.file
+import fs
+import fs.temp
+import os
+import test
+import encoding.binary
+import kqtc.diag.diagnostic
+import kqtc.format.compat
+import kqtc.format.headers
+import kqtc.format.opcode
+import kqtc.format.rtti
+import kqtc.format.types
+import kqtc.format.object_file
+import kqtc.asm.session
+import kqtc.linker.dynamic
+import kqtc.linker.link
+import kqtc.linker.loader
+
+fn _op(typed : string) -> uint8 {
+    return cast<uint8>(kqtc.format.opcode.lookup_typed(typed))
+}
+
+fn _assemble(name : string, source : string) -> kqtc.format.object_file.ObjectFile {
+    var a : kqtc.asm.session.Assembly = kqtc.asm.session.assemble(name + ".kqa", source, name, true)
+    if not a.ok {
+        var i : int32 = 0
+        while i < a.bag.items.len() {
+            io.println(a.bag.items[i].code + ": " + a.bag.items[i].message)
+            i = i + 1
+        }
+        test.assert_true(false, "assembling " + name)
+    }
+    // through the file: the bytes a `.kqo` holds
+    return kqtc.format.object_file.ObjectFile.decode(a.object.encode())
+}
+
+/# `lib`: a counter global, a Point struct, a function adding to the counter and a greeting. #/
+const LIB : string = ".export add_to\n.export counter\n.export Point\n.type\n    Point : struct {{ x : int32, y : int32 }}\n.data\n    counter : int64 0\n    greeting : string \"hello\"\n.text\n    .fn add_to(n : int64) -> int64\n    .local\n        c : int64\n    .text\n        mov c, [counter]\n        add c, c, n\n        mov [counter], c\n        ret c\n    .end\n    .fn unused() -> int64\n    .text\n        mov (int64) r1, 9\n        ret r1\n    .end\n"
+
+/# `main`: calls add_to twice, reads the counter, builds a Point, halts with the sum. #/
+const MAIN : string = ".export main\n.extern add_to fn\n.extern counter data\n.type\n    Point : struct {{ x : int32, y : int32 }}\n.data\n    name : string \"main\"\n.text\n    .fn main()\n    .local\n        p : Point\n        total : int64\n    .text\n        mov r5, 40\n        callk r4, add_to, 1\n        mov r5, 2\n        callk r4, add_to, 1\n        mov total, [counter]\n        mov [p.x], 7\n        mov r6, [p.x]\n        mov r7, \"hello\"\n        mov r8, \"again\"\n        halt total\n    .end\n"
+
+fn _word(bytes : array<uint8>, text_offset : uint32, index : int32) -> uint32 {
+    var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(bytes, encoding.binary.Endian.LITTLE)
+    r.seek(cast<uint64>(text_offset) + cast<uint64>(index * 4))
+    return r.get_u32()
+}
+
+fn _slice(bytes : array<uint8>, at : uint32, size : uint32) -> array<uint8> {
+    var out : array<uint8> = []
+    var i : uint32 = 0
+    while i < size {
+        out.append(bytes[cast<int32>(at + i)])
+        i = i + 1
+    }
+    return out
+}
+
+fn test_link() {
+    var lib : kqtc.format.object_file.ObjectFile = _assemble("lib", LIB)
+    var main : kqtc.format.object_file.ObjectFile = _assemble("main", MAIN)
+    var linker : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    linker.add("lib", lib)
+    linker.add("main", main)
+    var result : kqtc.linker.link.LinkResult = linker.link("main", 0, 0, "1.0.0-beta.1")
+    var i : int32 = 0
+    while i < result.errors.len() {
+        io.println("link: " + result.errors[i])
+        i = i + 1
+    }
+    test.assert_true(result.ok, "links")
+    var bytes : array<uint8> = result.bytes
+    var out : string = os.get_env_or("KQ_LINK2_OUT", "")
+    if out != "" {
+        io.file.write_bytes(out, bytes)
+    }
+    var h : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader.deserialize(encoding.binary.BinaryReader.create(bytes, encoding.binary.Endian.LITTLE))
+    test.assert_eq<uint8>(h.version_major, 2)
+    test.assert_eq<string>(h.abi, "1.0.0-beta.1")
+    test.assert_eq<uint32>(h.data_offset, 120)            // the header ends at 0x78: compat_offset, compat_size
+    // data: the 16-byte guard, lib's data (counter 8 bytes, greeting 8 bytes), main's data (name)
+    test.assert_eq<uint32>(h.data_size, 16 + 16 + 8)
+    test.assert_eq<uint32>(h.pool_offset, 120 + h.data_size)
+    // the pool: "hello" (lib), "main", "again": three entries; "hello" shared with main's constant
+    var section : kqtc.format.rtti.Section = kqtc.format.rtti.Section.decode(_slice(bytes, h.rtti_offset, h.rtti_size))
+    test.assert_eq<int32>(section.pool_offsets.len(), 3)
+    // lib's `unused` is dead: nothing reaches it from main, the executable leaves it out
+    test.assert_eq<int32>(section.functions.len(), 2)
+    var add_to : kqtc.format.rtti.Func = section.functions[0]
+    test.assert_eq<string>(section.pool.get(add_to.name_idx), "add_to")
+    test.assert_eq<uint32>(add_to.start, 0)
+    var entry : kqtc.format.rtti.Func = section.functions[1]
+    test.assert_eq<string>(section.pool.get(entry.name_idx), "main")
+    test.assert_eq<uint32>(entry.start, add_to.end)
+    test.assert_eq<uint32>(h.entry_point, entry.start)
+    // globals: counter and greeting (lib, data), name (main, data)
+    test.assert_eq<int32>(section.globals.len(), 3)
+    test.assert_eq<string>(section.pool.get(section.globals[0].name_idx), "counter")
+    test.assert_eq<uint32>(section.globals[0].offset, 16)
+    test.assert_false(section.globals[0].is_bss, "counter in data")
+    test.assert_eq<uint32>(section.globals[0].type_id, 3)
+    test.assert_eq<uint32>(section.globals[2].offset, 32)
+    // the types: each object's Point (a field by name needs the layout at hand: main declares its own)
+    test.assert_true(section.types.find_by_name("Point") >= 0, "Point in the registry")
+    var point_id : uint32 = entry.locals[0].type_id
+    test.assert_true(point_id >= 0x100, "p is a user type")
+    // fields: lib declares none, main one (Point.x) with the merged owner
+    test.assert_eq<int32>(section.fields.len(), 1)
+    test.assert_eq<uint32>(section.fields[0].owner_type_id, point_id)
+    test.assert_eq<string>(section.pool.get(section.fields[0].name_idx), "x")
+    // add_to's words: loadg c, G0 ; addl ; storeg c, G0 ; ret
+    test.assert_eq<uint8>(kqtc.format.opcode.word_op(_word(bytes, h.text_offset, 0)), _op("LOADG"))
+    test.assert_eq<uint32>(kqtc.format.opcode.word_bx(_word(bytes, h.text_offset, 0)), 0)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_op(_word(bytes, h.text_offset, 2)), _op("STOREG"))
+    // main's words: loadi r5, 40 ; callk r4, F0 ; loadi ; callk ; loadg total, G0 (external counter -> merged index 0)
+    var m : int32 = cast<int32>(entry.start)
+    var w1 : uint32 = _word(bytes, h.text_offset, m + 1)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_op(w1), _op("CALLK"))
+    test.assert_eq<uint32>(kqtc.format.opcode.word_bx(w1), 0)
+    var w4 : uint32 = _word(bytes, h.text_offset, m + 4)
+    test.assert_eq<uint8>(kqtc.format.opcode.word_op(w4), _op("LOADG"))
+    test.assert_eq<uint32>(kqtc.format.opcode.word_bx(w4), 0)
+    // main's constants: "hello" is the merged pool's first string (offset 0), "again" the third
+    test.assert_eq<int32>(entry.constants.len(), 2)
+    test.assert_eq<uint32>(entry.constants[0].type_id, 14)
+    test.assert_eq<int64>(entry.constants[0].int_value, 0)
+    test.assert_eq<int64>(entry.constants[1].int_value, cast<int64>(section.pool_offsets[2]))
+    // the data slot of lib's greeting holds the absolute address of "hello": pool base + 0
+    var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(bytes, encoding.binary.Endian.LITTLE)
+    r.seek(cast<uint64>(h.data_offset + 24))
+    test.assert_eq<uint64>(r.get_u64(), cast<uint64>(h.data_size))
+    // debug: both objects' lines, main's shifted
+    test.assert_true(h.debug_size > 0, "debug section")
+}
+
+fn test_errors() {
+    var main : kqtc.format.object_file.ObjectFile = _assemble("main", MAIN)
+    var linker : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    linker.add("main", main)
+    var result : kqtc.linker.link.LinkResult = linker.link("main", 0, 0, "1.0.0-beta.1")
+    test.assert_false(result.ok, "undefined symbols")
+    test.assert_true(result.errors.len() >= 2, "add_to and counter reported: {result.errors.len()}")
+    var lib : kqtc.format.object_file.ObjectFile = _assemble("lib", LIB)
+    var l2 : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    l2.add("lib", lib)
+    var r2 : kqtc.linker.link.LinkResult = l2.link("main", 0, 0, "1.0.0-beta.1")
+    test.assert_false(r2.ok, "no entry")
+    test.assert_true(r2.errors[0].contains("Entry point"), r2.errors[0])
+}
+
+/#
+A placeholder that stands for an interface, which the link defines as a class: the object was
+compiled against another type of that name, the link is refused, naming both kinds.
+#/
+fn test_external_kind() {
+    var lib : kqtc.format.object_file.ObjectFile = _assemble("shapes", ".export Shape\n.type\n    Shape : class {{ public side : int32 }}\n.text\n    .fn noop()\n    .text\n        ret\n    .end\n")
+    var main : kqtc.format.object_file.ObjectFile = _assemble("main", ".export main\n.extern Shape type\n.text\n    .fn main()\n    .local\n        s : Shape\n    .text\n        mov (int64) r1, 0\n        halt r1\n    .end\n")
+    var at : int32 = main.relocation.types.find_by_name("Shape")
+    test.assert_true(at >= 0, "the placeholder")
+    main.relocation.types.types[at].expected_kind = cast<uint8>(kqtc.format.types.TypeKind.INTERFACE)
+    var linker : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    linker.add("shapes", lib)
+    linker.add("main", main)
+    var result : kqtc.linker.link.LinkResult = linker.link("main", 0, 0, "1.0.0-beta.1")
+    test.assert_false(result.ok, "a class where an interface is expected")
+    test.assert_true(result.errors.join("\n").contains("KQL-E001: 'Shape' of main stands for an interface, the link defines a class"), result.errors.join("\n"))
+    // a placeholder that expects a class is that class
+    main.relocation.types.types[at].expected_kind = cast<uint8>(kqtc.format.types.TypeKind.CLASS)
+    var l2 : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    l2.add("shapes", lib)
+    l2.add("main", main)
+    test.assert_true(l2.link("main", 0, 0, "1.0.0-beta.1").ok, "a class where a class is expected")
+}
+
+/# `main` and `lib` with their compatibility sections: `lib` offers `add_to`, `main` uses `uses` of it. #/
+fn _compat_link(uses : string) -> kqtc.linker.link.LinkResult {
+    var lib : kqtc.format.object_file.ObjectFile = _assemble("lib", LIB)
+    lib.has_compat = true
+    lib.compat.offers.append(kqtc.format.compat.function_offer("add_to"))
+    var main : kqtc.format.object_file.ObjectFile = _assemble("main", MAIN)
+    main.has_compat = true
+    var d : kqtc.format.compat.Dependency = main.compat.dependency("lib")
+    d.uses.append(uses)
+    var linker : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    linker.add("lib", lib)
+    linker.add("main", main)
+    return linker.link("main", 0, 0, "1.0.0-beta.1")
+}
+
+/#
+A unit's uses of a library the link includes are checked against that library's offers: the
+same declaration links, and the executable's own section leaves that library out; one
+changed or gone is refused, named.
+#/
+fn test_compat() {
+    var same : kqtc.linker.link.LinkResult = _compat_link(kqtc.format.compat.function_offer("add_to").declaration)
+    test.assert_true(same.ok, same.errors.join("\n"))
+    var h : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader.deserialize(encoding.binary.BinaryReader.create(same.bytes, encoding.binary.Endian.LITTLE))
+    test.assert_true(h.compat_size > 0, "the executable has a compatibility section")
+    var merged : kqtc.format.compat.Section = kqtc.format.compat.Section.decode(_slice(same.bytes, h.compat_offset, h.compat_size))
+    test.assert_eq<int32>(merged.depends.len(), 0)
+    var changed : kqtc.linker.link.LinkResult = _compat_link("add_to#0000000000000000")
+    test.assert_false(changed.ok, "a changed declaration")
+    test.assert_true(changed.errors.join("\n").contains("KQL-E004: main was compiled against another API of lib (function add_to changed): rebuild main"), changed.errors.join("\n"))
+    var gone : kqtc.linker.link.LinkResult = _compat_link("sub_from#0000000000000000")
+    test.assert_false(gone.ok, "a declaration gone")
+    test.assert_true(gone.errors.join("\n").contains("(sub_from is gone)"), gone.errors.join("\n"))
+}
+
+/# The package the executable names, linked from `main` (its package `own`, "" for none) and the library `lib`, which names `std`. #/
+fn _package_linked(own : string) -> string {
+    var lib : kqtc.format.object_file.ObjectFile = _assemble("lib", LIB)
+    lib.has_compat = true
+    lib.compat.package_name = "std"
+    lib.compat.package_version = "1.0.0"
+    lib.compat.offers.append(kqtc.format.compat.function_offer("add_to"))
+    var main : kqtc.format.object_file.ObjectFile = _assemble("main", MAIN)
+    main.has_compat = true
+    main.compat.package_name = own
+    var linker : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    linker.add_dependency("lib", lib, [])
+    linker.add("main", main)
+    var result : kqtc.linker.link.LinkResult = linker.link("main", 0, 0, "1.0.0-beta.1")
+    test.assert_true(result.ok, result.errors.join("\n"))
+    var h : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader.deserialize(encoding.binary.BinaryReader.create(result.bytes, encoding.binary.Endian.LITTLE))
+    return kqtc.format.compat.Section.decode(_slice(result.bytes, h.compat_offset, h.compat_size)).package_name
+}
+
+/#
+The package an executable names is its own units' -- none for a program built without one --,
+never that of a library linked in.
+#/
+fn test_package_of_the_program() {
+    test.assert_eq<string>(_package_linked(""), "")
+    test.assert_eq<string>(_package_linked("demo"), "demo")
+}
+
+/# An object that exports `helper` and, for the instance `m_Box<int32>` of a generic class, a method and the marker of its generic's version `KEY`. #/
+fn _instance_object(key : string) -> string {
+    return ".export helper_" + key + "\n.export `m_Box<int32>`@get_s1\n.export `m_Box<int32>`@__template_" + key + "\n.text\n    .fn helper_" + key + "() -> int64\n    .text\n        mov (int64) r1, 1\n        ret r1\n    .end\n    .fn `m_Box<int32>`@get_s1() -> int64\n    .text\n        mov (int64) r1, 2\n        ret r1\n    .end\n    .fn `m_Box<int32>`@__template_" + key + "()\n    .text\n        ret\n    .end\n"
+}
+
+/#
+A name two objects export is an error, but the functions of an instance of a generic
+class: every unit that names the instance makes them, and one definition is kept --
+as long as the units made it from the same version of its generic.
+#/
+fn test_duplicates() {
+    var a : kqtc.format.object_file.ObjectFile = _assemble("a", LIB)
+    var b : kqtc.format.object_file.ObjectFile = _assemble("b", LIB)
+    var plain : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    plain.add("a", a)
+    plain.add("b", b)
+    var r1 : kqtc.linker.link.LinkResult = plain.link_library("twice", [])
+    test.assert_false(r1.ok, "an ordinary name exported twice")
+    test.assert_true(r1.errors.len() > 0 and r1.errors[0].contains("Duplicate symbol 'add_to'"), "the duplicate is named")
+
+    var same : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    same.add("one", _assemble("one", _instance_object("sv1").replace("helper_sv1", "helper_one")))
+    same.add("two", _assemble("two", _instance_object("sv1").replace("helper_sv1", "helper_two")))
+    var r2 : kqtc.linker.link.LinkResult = same.link_library("shared", [])
+    var i : int32 = 0
+    while i < r2.errors.len() {
+        io.println("instance: " + r2.errors[i])
+        i = i + 1
+    }
+    test.assert_true(r2.ok, "one instance made by two objects links")
+
+    var versions : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    versions.add("old", _assemble("old", _instance_object("sv1")))
+    versions.add("new", _assemble("new", _instance_object("sv2")))
+    var r3 : kqtc.linker.link.LinkResult = versions.link_library("skewed", [])
+    test.assert_false(r3.ok, "two versions of a generic")
+    test.assert_true(r3.errors.len() == 1 and r3.errors[0].contains("Two versions of a generic: 'm_Box<int32>'") and r3.errors[0].contains("old") and r3.errors[0].contains("new"), "the instance and both objects are named")
+}
+
+/# An object that makes the instance `m_Box<int32>` and a function `helper_<unit>` that calls its method. #/
+fn _instance_user(unit : string) -> string {
+    return ".export helper_" + unit + "\n.export `m_Box<int32>`@get_s1\n.export `m_Box<int32>`@__template_sv1\n.text\n    .fn helper_" + unit + "() -> int64\n    .text\n        callk r1, `m_Box<int32>`@get_s1, 0\n        ret r1\n    .end\n    .fn `m_Box<int32>`@get_s1() -> int64\n    .text\n        mov (int64) r1, 2\n        ret r1\n    .end\n    .fn `m_Box<int32>`@__template_sv1()\n    .text\n        ret\n    .end\n"
+}
+
+/#
+An executable keeps one copy of a method of an instance of a generic class two of its
+units make: both units call the first unit's, the second's is dropped.
+#/
+fn test_one_copy_of_an_instance() {
+    var l : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    l.add("one", _assemble("one", _instance_user("one")))
+    l.add("two", _assemble("two", _instance_user("two")))
+    l.add("main", _assemble("main", ".export main\n.extern helper_one fn\n.extern helper_two fn\n.text\n    .fn main()\n    .local\n        total : int64\n    .text\n        callk r4, helper_one, 0\n        callk r4, helper_two, 0\n        mov (int64) total, 7\n        halt total\n    .end\n"))
+    var r : kqtc.linker.link.LinkResult = l.link("main", 0, 0, "1.0.0-beta.1")
+    var i : int32 = 0
+    while i < r.errors.len() {
+        io.println("one copy: " + r.errors[i])
+        i = i + 1
+    }
+    test.assert_true(r.ok, "two units that make one instance link into an executable")
+    var h : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader.deserialize(encoding.binary.BinaryReader.create(r.bytes, encoding.binary.Endian.LITTLE))
+    var section : kqtc.format.rtti.Section = kqtc.format.rtti.Section.decode(_slice(r.bytes, h.rtti_offset, h.rtti_size))
+    // main, the two helpers, then the method and the marker once each (these objects declare
+    // no type `m_Box<int32>`: its functions are all kept, one copy of each)
+    test.assert_eq<int32>(section.functions.len(), 5)
+    var copies : int32 = 0
+    for var f in section.functions {
+        if section.pool.get(f.name_idx) == "m_Box<int32>@get_s1" {
+            copies = copies + 1
+        }
+    }
+    test.assert_eq<int32>(copies, 1)
+}
+
+/# An object `unit` whose function `uses_<unit>` holds the helper types every unit declares (`__nx_funcobj`, an iterator class) and one named after its own function (`__nx_spill_7`, of a shape of its own). #/
+fn _helper_user(unit : string, spill : string) -> string {
+    return ".export uses_" + unit + "\n.type\n    __nx_funcobj : tuple<ptr, int64>\n    __nx_iter_int64 : class {{ public state : int32, public value : int64 }}\n    __nx_spill_7 : struct {{ " + spill + " }}\n.text\n    .fn uses_" + unit + "() -> int64\n    .local\n        f : __nx_funcobj\n        it : __nx_iter_int64\n        s : __nx_spill_7\n    .text\n        mov (int64) r9, 1\n        ret r9\n    .end\n"
+}
+
+/# The number of types of `section` named `name`. #/
+fn _named(section : kqtc.format.rtti.Section, name : string) -> int32 {
+    var n : int32 = 0
+    for var t in section.types.types {
+        if t.name == name {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+/#
+A helper type the compiler declares in every unit that needs it, under one name for one shape,
+is one type of the executable: two units holding a function value and an iterator over int64
+give one `__nx_funcobj` and one `__nx_iter_int64`. A helper named after something of its unit
+(`__nx_spill_7`) stays one per unit.
+#/
+fn test_one_copy_of_a_helper_type() {
+    var l : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    l.add("one", _assemble("one", _helper_user("one", "a : int64")))
+    l.add("two", _assemble("two", _helper_user("two", "b : string, c : int32")))
+    l.add("main", _assemble("main", ".export main\n.extern uses_one fn\n.extern uses_two fn\n.text\n    .fn main()\n    .local\n        total : int64\n    .text\n        callk r4, uses_one, 0\n        callk r4, uses_two, 0\n        mov (int64) total, 7\n        halt total\n    .end\n"))
+    var r : kqtc.linker.link.LinkResult = l.link("main", 0, 0, "1.0.0-beta.1")
+    var i : int32 = 0
+    while i < r.errors.len() {
+        io.println("helper types: " + r.errors[i])
+        i = i + 1
+    }
+    test.assert_true(r.ok, "two units that hold the helper types link into an executable")
+    var h : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader.deserialize(encoding.binary.BinaryReader.create(r.bytes, encoding.binary.Endian.LITTLE))
+    var section : kqtc.format.rtti.Section = kqtc.format.rtti.Section.decode(_slice(r.bytes, h.rtti_offset, h.rtti_size))
+    test.assert_eq<int32>(_named(section, "__nx_funcobj"), 1)
+    test.assert_eq<int32>(_named(section, "__nx_iter_int64"), 1)
+    test.assert_eq<int32>(_named(section, "__nx_spill_7"), 2)
+}
+
+/#
+The written names of a unit's types (the block `tnam`) reach the executable's RTTI by the merged ids;
+a type the link drops leaves its entry behind.
+#/
+fn test_written_names() {
+    var unit : string = ".export uses_UNIT\n.type\n    geo_Point : struct {{ x : int32 }}\n    geo_Point written \"geo.Point\"\n    geo_Unused : struct {{ y : int32 }}\n    geo_Unused written \"geo.Unused\"\n.text\n    .fn uses_UNIT() -> int64\n    .local\n        p : geo_Point\n    .text\n        mov (int64) r9, 1\n        ret r9\n    .end\n"
+    var l : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    l.add("one", _assemble("one", unit.replace("UNIT", "one")))
+    l.add("two", _assemble("two", ".export uses_two\n.text\n    .fn uses_two() -> int64\n    .text\n        mov (int64) r9, 2\n        ret r9\n    .end\n"))
+    l.add("main", _assemble("main", ".export main\n.extern uses_one fn\n.extern uses_two fn\n.text\n    .fn main()\n    .local\n        total : int64\n    .text\n        callk r4, uses_one, 0\n        callk r4, uses_two, 0\n        mov (int64) total, 7\n        halt total\n    .end\n"))
+    var r : kqtc.linker.link.LinkResult = l.link("main", 0, 0, "1.0.0-beta.1")
+    test.assert_true(r.ok, "links")
+    var h : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader.deserialize(encoding.binary.BinaryReader.create(r.bytes, encoding.binary.Endian.LITTLE))
+    var section : kqtc.format.rtti.Section = kqtc.format.rtti.Section.decode(_slice(r.bytes, h.rtti_offset, h.rtti_size))
+    var names : array<string> = []
+    for var e in section.written_names {
+        var at : int32 = section.types.find(e.type_id)
+        test.assert_true(at >= 0, "a written name names a type of the registry")
+        names.append(section.types.types[at].name + "=" + e.name)
+    }
+    test.assert_eq<int32>(names.len(), 1)
+    test.assert_eq<string>(names[0], "geo_Point=geo.Point")
+}
+
+/# A library: `lib` linked alone with `link_library`, then `main` linked against the library file. #/
+fn test_library() {
+    var lib : kqtc.format.object_file.ObjectFile = _assemble("lib", LIB)
+    var l1 : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    l1.add("lib", lib)
+    var r1 : kqtc.linker.link.LinkResult = l1.link_library("libshapes", [])
+    var i : int32 = 0
+    while i < r1.errors.len() {
+        io.println("library: " + r1.errors[i])
+        i = i + 1
+    }
+    test.assert_true(r1.ok, "the library links")
+    test.assert_true(kqtc.linker.link.is_object_file(r1.bytes), "a format 2 object file")
+    var archive : kqtc.format.object_file.ObjectFile = kqtc.format.object_file.ObjectFile.decode(r1.bytes)
+    test.assert_eq<string>(archive.name, "libshapes")
+    test.assert_eq<int32>(archive.relocation.exported_functions.len(), 1)
+    test.assert_eq<string>(archive.relocation.exported_functions[0].name, "add_to")
+    test.assert_eq<int32>(archive.relocation.globals.len(), 2)
+    test.assert_true(archive.relocation.globals[0].exported, "counter exported")
+    // the library keeps its sites: the loadg/storeg of counter, the pool string of greeting
+    test.assert_eq<int32>(archive.relocation.global_refs.len(), 1)
+    test.assert_eq<int32>(archive.relocation.pool_refs.len(), 1)
+    test.assert_eq<int32>(archive.pool.entries.len(), 1)
+    test.assert_eq<int32>(archive.data.len(), 16)                 // no null guard in a library
+    // main against the library
+    var main : kqtc.format.object_file.ObjectFile = _assemble("main", MAIN)
+    var l2 : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    l2.add("libshapes", archive)
+    l2.add("main", main)
+    var r2 : kqtc.linker.link.LinkResult = l2.link("main", 0, 0, "1.0.0-beta.1")
+    i = 0
+    while i < r2.errors.len() {
+        io.println("link: " + r2.errors[i])
+        i = i + 1
+    }
+    test.assert_true(r2.ok, "links against the library")
+    var h : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader.deserialize(encoding.binary.BinaryReader.create(r2.bytes, encoding.binary.Endian.LITTLE))
+    var section : kqtc.format.rtti.Section = kqtc.format.rtti.Section.decode(_slice(r2.bytes, h.rtti_offset, h.rtti_size))
+    test.assert_eq<int32>(section.functions.len(), 2)
+    test.assert_eq<int32>(section.globals.len(), 3)
+    test.assert_eq<uint32>(section.globals[0].offset, 16)          // counter: behind the executable's guard
+    // the string of the library's greeting is rebased: its data slot holds the pool's absolute address
+    var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(r2.bytes, encoding.binary.Endian.LITTLE)
+    r.seek(cast<uint64>(h.data_offset + 24))
+    test.assert_eq<uint64>(r.get_u64(), cast<uint64>(h.data_size))
+    var out : string = os.get_env_or("KQ_LINK2_LIB_OUT", "")
+    if out != "" {
+        io.file.write_bytes(out, r2.bytes)
+    }
+}
+
+/# `main` against a dynamic library: calls add_to twice (imported), halts with the sum. #/
+const MAIN_DYN : string = ".export main\n.extern add_to fn\n.text\n    .fn main()\n    .local\n        total : int64\n    .text\n        mov r5, 40\n        callk r4, add_to, 1\n        mov r5, 2\n        callk r4, add_to, 1\n        mov (int64) total, 7\n        halt total\n    .end\n"
+
+/# A dynamic library of version 2 (`lib` linked as `plugin.kqd`: its unused function pruned), and an executable
+   importing `add_to` from it: the call sites become `callx 0`, the RTTI section ends with the imports block
+   (the dependency `plugin`, the import `add_to`, no K[] reference). #/
+fn test_dynamic() {
+    var lib : kqtc.format.object_file.ObjectFile = _assemble("lib", LIB)
+    var l1 : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    l1.add("plugin", lib)
+    var r1 : kqtc.linker.link.LinkResult = l1.link_dynamic("plugin", "1.0.0-beta.1", [])
+    var i : int32 = 0
+    while i < r1.errors.len() {
+        io.println("dynamic: " + r1.errors[i])
+        i = i + 1
+    }
+    test.assert_true(r1.ok, "the dynamic library links")
+    // its unit was assembled, not compiled by kqc: the header's flags (byte 7) say so
+    test.assert_eq<uint8>(r1.bytes[7] & kqtc.linker.dynamic.FLAG_FROM_NXA, kqtc.linker.dynamic.FLAG_FROM_NXA)
+    // the system's temporary directory: no /tmp under Windows
+    var dir : string = fs.temp.create_dir_path("link2_")
+    var path : string = dir + "/link2_test_plugin.kqd"
+    io.file.write_bytes(path, r1.bytes)
+    var file : kqtc.linker.loader.DynamicLibraryFile = kqtc.linker.loader.DynamicLibraryFile()
+    file.read(path)
+    var names : array<string> = []
+    for var ex in file.exports {
+        names.append(ex.name)
+    }
+    test.assert_true(names.contains("add_to"), "add_to exported")
+    test.assert_true(names.contains("counter"), "counter exported")
+    test.assert_eq<int32>(kqtc.format.rtti.Section.decode(file.rtti).functions.len(), 1)   // `unused` pruned
+    // the executable
+    var main : kqtc.format.object_file.ObjectFile = _assemble("main", MAIN_DYN)
+    var l2 : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    l2.add("main", main)
+    l2.add_dynamic("plugin", path)
+    var r2 : kqtc.linker.link.LinkResult = l2.link("main", 0, 0, "1.0.0-beta.1")
+    i = 0
+    while i < r2.errors.len() {
+        io.println("link: " + r2.errors[i])
+        i = i + 1
+    }
+    test.assert_true(r2.ok, "links against the dynamic library")
+    var h : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader.deserialize(encoding.binary.BinaryReader.create(r2.bytes, encoding.binary.Endian.LITTLE))
+    var rtti : array<uint8> = _slice(r2.bytes, h.rtti_offset, h.rtti_size)
+    var section : kqtc.format.rtti.Section = kqtc.format.rtti.Section.decode(rtti)
+    test.assert_eq<int32>(section.functions.len(), 1)
+    test.assert_true(section.imports.len() > 0, "an imports block")
+    test.assert_eq<int32>(section.receivers.len(), 0)                       // the receivers block, empty
+    var r : encoding.binary.BinaryReader = encoding.binary.BinaryReader.create(section.imports, encoding.binary.Endian.LITTLE)
+    test.assert_eq<uint32>(r.get_u32(), 1)                                  // one dependency
+    test.assert_eq<string>(section.pool.get(r.get_u32()), "plugin")
+    test.assert_eq<uint32>(r.get_u32(), 1)                                  // one import
+    test.assert_eq<string>(section.pool.get(r.get_u32()), "add_to")
+    test.assert_eq<uint32>(r.get_u32(), 0)                                  // no K[] reference
+    // both call sites became `callx r4, 0`
+    var callx : int32 = 0
+    var w : int32 = 0
+    while w < cast<int32>(h.text_size / 4) {
+        var word : uint32 = _word(r2.bytes, h.text_offset, w)
+        if kqtc.format.opcode.word_op(word) == _op("CALLX") {
+            test.assert_eq<uint32>(kqtc.format.opcode.word_bx(word), 0)
+            callx = callx + 1
+        }
+        w = w + 1
+    }
+    test.assert_eq<int32>(callx, 2)
+    var out : string = os.get_env_or("KQ_LINK2_DYN_OUT", "")
+    if out != "" {
+        io.file.write_bytes(out, r2.bytes)
+    }
+    fs.remove_dir(dir, true)
+}
+
+/#
+A type an executable takes from a dynamic library it links keeps the written name the library's
+RTTI gives it (its block `tnam`), under the executable's own id for it.
+#/
+fn test_written_names_of_a_dynamic_library() {
+    var lib_source : string = LIB.replace("    Point : struct {{ x : int32, y : int32 }}\n", "    Point : struct {{ x : int32, y : int32 }}\n    Point written \"geo.Point\"\n")
+    var l1 : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    l1.add("plugin", _assemble("lib", lib_source))
+    var r1 : kqtc.linker.link.LinkResult = l1.link_dynamic("plugin", "1.0.0-beta.1", [])
+    test.assert_true(r1.ok, "the dynamic library links")
+    var dir : string = fs.temp.create_dir_path("link2_tnam_")
+    var path : string = dir + "/link2_test_tnam.kqd"
+    io.file.write_bytes(path, r1.bytes)
+    var main_source : string = ".export main\n.extern add_to fn\n.extern Point type struct\n.text\n    .fn main()\n    .local\n        p : Point\n        total : int64\n    .text\n        mov r5, 40\n        callk r4, add_to, 1\n        mov [p.x], 1\n        mov (int64) total, 7\n        halt total\n    .end\n"
+    var l2 : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    l2.add("main", _assemble("main", main_source))
+    l2.add_dynamic("plugin", path)
+    var r2 : kqtc.linker.link.LinkResult = l2.link("main", 0, 0, "1.0.0-beta.1")
+    var i : int32 = 0
+    while i < r2.errors.len() {
+        io.println("tnam link: " + r2.errors[i])
+        i = i + 1
+    }
+    test.assert_true(r2.ok, "links against the dynamic library")
+    var h : kqtc.format.headers.ExecutableHeader = kqtc.format.headers.ExecutableHeader.deserialize(encoding.binary.BinaryReader.create(r2.bytes, encoding.binary.Endian.LITTLE))
+    var section : kqtc.format.rtti.Section = kqtc.format.rtti.Section.decode(_slice(r2.bytes, h.rtti_offset, h.rtti_size))
+    var found : string = ""
+    for var e in section.written_names {
+        var at : int32 = section.types.find(e.type_id)
+        if at >= 0 and section.types.types[at].name == "Point" {
+            found = e.name
+        }
+    }
+    test.assert_eq<string>(found, "geo.Point")
+    fs.remove_dir(dir, true)
+}
+
+fn main() {
+    var suite : test.TestSuite = test.TestSuite("kqtc.linker.link")
+    suite.add("link", test_link)
+    suite.add("external_kind", test_external_kind)
+    suite.add("compat", test_compat)
+    suite.add("package_of_the_program", test_package_of_the_program)
+    suite.add("library", test_library)
+    suite.add("dynamic", test_dynamic)
+    suite.add("errors", test_errors)
+    suite.add("duplicates", test_duplicates)
+    suite.add("one_copy_of_an_instance", test_one_copy_of_an_instance)
+    suite.add("one_copy_of_a_helper_type", test_one_copy_of_a_helper_type)
+    suite.add("written_names", test_written_names)
+    suite.add("written_names_of_a_dynamic_library", test_written_names_of_a_dynamic_library)
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add_suite(suite)
+    os.exit(runner.run_and_report())
+}

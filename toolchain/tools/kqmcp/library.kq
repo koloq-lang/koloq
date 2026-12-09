@@ -1,0 +1,725 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-mcp — the standard library's documentation: koloq_doc (2.5), koloq_search_stdlib
+// (2.6), and the close names of an unknown name (3.2 rule 4)
+// ===========================================================================
+//
+// The documentation embedded in the libraries of KOLOQ_STD_LIB (documentation
+// comments specification, 6.3), read as the language server reads it
+// (kqtc.lsp.features.LibraryDocs). A symbol's unit `_net_http` is the module
+// `net.http`; its id `Shape::area` is the member `Shape.area`.
+//
+// With a project, koloq_doc looks first in the project's own modules, read from
+// their sources at each call as koloq-doc reads them (kqtc.doc), then in the libraries the
+// project built (its dependencies), then in the standard library (2.5 rule 1).
+
+program kqmcp
+
+import fs
+import kqtc.names
+import sort
+import encoding.json
+import ai
+import ai.schema
+import kqtc.doc.ir
+import kqtc.diag.suggest
+import kqtc.lsp.features
+import kqtc.lsp.analysis
+import kqtc.lsp.workspace
+import kqtc.doc.extract
+import kqtc.doc.inherit
+import kqtc.pkg.manifest
+import kqtc.pkg.workspace
+import io.file
+
+/# Libraries of KOLOQ_STD_LIB that are not the standard library's modules. #/
+fn skipped_library(name : string) -> bool {
+    return name == "kqtc" or name == "base"
+}
+
+/# One documented symbol: its module, its path in the module (`JsonValue.get`), and what the IR says. #/
+class Entry {
+    var mod_name : string
+    var path : string
+    var kind : string
+    var name : string
+    var signature : string
+    var summary : string
+    var doc : string
+    var parent : string
+    /# The words of its qualified name and of its summary, for koloq_search_stdlib (computed once). #/
+    var name_words : array<string>
+    var summary_words : array<string>
+    /# For a declaration of the project: where it is (relative to the project root), else "" and 0. #/
+    var file : string
+    var line : int32
+
+    fn init(mod_name : string, path : string, kind : string, name : string, signature : string, summary : string, doc : string, parent : string) var {
+        self.mod_name = mod_name
+        self.path = path
+        self.kind = kind
+        self.name = name
+        self.signature = signature
+        self.summary = summary
+        self.doc = doc
+        self.parent = parent
+        self.name_words = []
+        self.summary_words = []
+        self.file = ""
+        self.line = 0
+    }
+
+    /# The qualified name: `encoding.json.JsonValue.get`, or the module's for a module. #/
+    fn symbol() -> string {
+        if self.path == "" {
+            return self.mod_name
+        }
+        return self.mod_name + "." + self.path
+    }
+}
+
+/# The kind of koloq_doc (2.5 rule 3) for a kind of the IR. #/
+fn doc_kind(ir_kind : string) -> string {
+    if ir_kind == "fn" {
+        return "function"
+    }
+    if ir_kind == "value" {
+        return "variant"
+    }
+    return ir_kind
+}
+
+/# The module of a unit name: `_net_http` is `net.http`. #/
+fn module_of_unit(unit : string) -> string {
+    var u : string = unit
+    if u.starts_with("_") {
+        u = u.substring(1, u.len())
+    }
+    return u.replace("_", ".")
+}
+
+/# The whole comment of `s` as Markdown (2.5 rule 5): its text, then its parameters, result and exceptions. #/
+fn doc_markdown(s : kqtc.doc.ir.DocSymbol) -> string {
+    var md : string = s.description_md
+    if md == "" {
+        md = s.summary
+    }
+    if s.params.len() > 0 {
+        md = md + "\n\n**Parameters**\n"
+        for var p in s.params {
+            md = md + "\n- `" + p.name + "`: " + p.doc_md
+        }
+    }
+    if s.returns_md != "" {
+        md = md + "\n\n**Returns** " + s.returns_md
+    }
+    if s.throws.len() > 0 {
+        md = md + "\n\n**Throws**\n"
+        for var t in s.throws {
+            md = md + "\n- `" + t.type_name + "`: " + t.doc_md
+        }
+    }
+    if s.is_deprecated {
+        md = md + "\n\n**Deprecated** " + s.deprecated_message
+    }
+    return md.trim()
+}
+
+/# The words of `text`, lower case, split at what is not a letter nor a digit and before an upper-case letter that follows a lower-case one (`LineReader`: line, reader), each once, without the stop words of 2.6 rule 2. #/
+fn words_of(text : string) -> array<string> {
+    var out : array<string> = []
+    var current : string = ""
+    var lower : string = split_camel(text).lower()
+    var i : int32 = 0
+    while i <= lower.len() {
+        var c : string = ""
+        if i < lower.len() {
+            c = lower.substring(i, i + 1)
+        }
+        var word_char : bool = (c >= "a" and c <= "z") or (c >= "0" and c <= "9")
+        if word_char {
+            current = current + c
+        } else {
+            if current != "" and not is_stop_word(current) and not out.contains(current) {
+                out.append(current)
+            }
+            current = ""
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/# `text` with a space before each upper-case letter that follows a lower-case one. #/
+fn split_camel(text : string) -> string {
+    var out : string = ""
+    var previous_lower : bool = false
+    for var ch in text.chars() {
+        var c : string = cast<string>(ch)
+        var upper : bool = c >= "A" and c <= "Z"
+        if upper and previous_lower {
+            out = out + " "
+        }
+        out = out + c
+        previous_lower = c >= "a" and c <= "z"
+    }
+    return out
+}
+
+/# Whether the query word `w` matches the word `p`: the same, or `p` begins with it, or it begins with `p` and differs by a suffix of at most two letters (`reads`, `read`). #/
+fn word_matches(w : string, p : string) -> bool {
+    if p == w or p.starts_with(w) {
+        return true
+    }
+    return p.len() >= 3 and w.starts_with(p) and w.len() - p.len() <= 2
+}
+
+fn is_stop_word(w : string) -> bool {
+    return w == "a" or w == "an" or w == "the" or w == "of" or w == "to" or w == "in"
+}
+
+/# One result of a search, with what ranks it (2.6 rule 3). #/
+class Hit {
+    var index : int32
+    var matched : int32
+    var in_name : int32
+    var is_module : bool
+    var key : string
+
+    fn init(index : int32, matched : int32, in_name : int32, is_module : bool, key : string) var {
+        self.index = index
+        self.matched = matched
+        self.in_name = in_name
+        self.is_module = is_module
+        self.key = key
+    }
+}
+
+/# 2.6 rule 3: more words matched, then more in the name, then a module first, then by name. #/
+fn hit_before(a : Hit, b : Hit) -> bool {
+    if a.matched != b.matched {
+        return a.matched > b.matched
+    }
+    if a.in_name != b.in_name {
+        return a.in_name > b.in_name
+    }
+    if a.is_module != b.is_module {
+        return a.is_module
+    }
+    return a.key < b.key
+}
+
+/# `hits` sorted by `hit_before` (insertion sort: a search keeps few hits). #/
+fn sort_hits(hits : array<Hit>) -> array<Hit> {
+    var out : array<Hit> = []
+    for var h in hits {
+        var at : int32 = out.len()
+        while at > 0 and hit_before(h, out[at - 1]) {
+            at = at - 1
+        }
+        out.insert(at, h)
+    }
+    return out
+}
+
+/# How the words `query` match the name parts `parts` and the summary words `summary`: [matched, in name]. #/
+fn match_words(query : array<string>, parts : array<string>, summary : array<string>) -> array<int32> {
+    var matched : int32 = 0
+    var in_name : int32 = 0
+    for var w in query {
+        var hit_name : bool = false
+        for var p in parts {
+            if word_matches(w, p) {
+                hit_name = true
+                break
+            }
+        }
+        var hit_summary : bool = false
+        if not hit_name {
+            for var s in summary {
+                if word_matches(w, s) {
+                    hit_summary = true
+                    break
+                }
+            }
+        }
+        if hit_name {
+            matched = matched + 1
+            in_name = in_name + 1
+        } else if hit_summary {
+            matched = matched + 1
+        }
+    }
+    return [matched, in_name]
+}
+
+/# The documentation of the standard library, read at the first call that needs it. #/
+class LibraryIndex {
+    var lib_dir : string
+    var loaded : bool
+    var entries : array<Entry>
+    var by_symbol : map<string, int32>
+    var modules : array<string>
+
+    fn init(lib_dir : string) var {
+        self.lib_dir = lib_dir
+        self.loaded = false
+        self.entries = []
+        self.by_symbol = {}
+        self.modules = []
+    }
+
+    fn load() var {
+        if self.loaded {
+            return
+        }
+        self.loaded = true
+        var docs : kqtc.lsp.features.LibraryDocs = kqtc.lsp.features.LibraryDocs([self.lib_dir])
+        var names : array<string> = []
+        if self.lib_dir.ends_with(kqtc.names.library_ext()) {
+            // A library given by its file.
+            val parts : array<string> = self.lib_dir.split("/")
+            names.append(parts[parts.len() - 1])
+        } else {
+            names = fs.list_dir(self.lib_dir)
+        }
+        names = sort.sorted<string>(names)
+        for var file in names {
+            if not file.ends_with(kqtc.names.library_ext()) {
+                continue
+            }
+            var library : string = file.substring(0, file.len() - 4)
+            if skipped_library(library) {
+                continue
+            }
+            var f : kqtc.doc.ir.DocFile = docs.of_module(library)
+            for var s in f.symbols {
+                if s.visibility == "private" {
+                    continue
+                }
+                var mod_name : string = module_of_unit(s.source.file)
+                if mod_name == "" {
+                    mod_name = library
+                }
+                var path : string = ""
+                if s.kind != "module" {
+                    path = s.id.replace("::", ".")
+                }
+                var parent : string = s.parent.replace("::", ".")
+                var e : Entry = Entry(mod_name, path, doc_kind(s.kind), s.name, s.signature, s.summary, doc_markdown(s), parent)
+                var key : string = e.symbol()
+                if self.by_symbol.contains(key) {
+                    continue
+                }
+                if s.kind == "module" {
+                    e.signature = ""
+                    self.modules.append(mod_name)
+                }
+                self.by_symbol[key] = self.entries.len()
+                self.entries.append(e)
+            }
+        }
+    }
+
+    /# The entry of `symbol`, -1 when there is none. #/
+    fn find(symbol : string) var -> int32 {
+        self.load()
+        if self.by_symbol.contains(symbol) {
+            return self.by_symbol[symbol]
+        }
+        return -1
+    }
+
+    /# The members of an entry (2.5 rule 4): a module's declarations, a type's members. #/
+    fn members_of(e : Entry) var -> encoding.json.JsonValue {
+        var out : encoding.json.JsonValue = encoding.json.json_array()
+        for var m in self.entries {
+            var belongs : bool = false
+            if e.kind == "module" {
+                belongs = m.mod_name == e.mod_name and m.path != "" and m.parent == ""
+            } else {
+                belongs = m.mod_name == e.mod_name and m.parent == e.path and m.path != ""
+            }
+            if belongs {
+                var j : encoding.json.JsonValue = encoding.json.json_object()
+                j.set("name", encoding.json.json_string(m.name))
+                j.set("kind", encoding.json.json_string(m.kind))
+                j.set("summary", encoding.json.json_string(m.summary))
+                out.push(j)
+            }
+        }
+        return out
+    }
+
+    /# Up to `n` qualified names close to `symbol` (2.5 rule 7): of the same module first, then of all, by edit distance. #/
+    fn close_to(symbol : string, n : int32) var -> array<string> {
+        self.load()
+        var mod_name : string = ""
+        for var m in self.modules {
+            if (symbol == m or symbol.starts_with(m + ".")) and m.len() > mod_name.len() {
+                mod_name = m
+            }
+        }
+        var tail : string = symbol
+        if mod_name != "" and symbol.len() > mod_name.len() {
+            tail = symbol.substring(mod_name.len() + 1, symbol.len())
+        }
+        var scored : array<Hit> = []
+        var i : int32 = 0
+        while i < self.entries.len() {
+            var e : Entry = self.entries[i]
+            var other : string = e.symbol()
+            var d : int32 = kqtc.diag.suggest.distance(symbol.lower(), other.lower(), 6)
+            if mod_name != "" and e.mod_name == mod_name and e.path != "" {
+                var dt : int32 = kqtc.diag.suggest.distance(tail.lower(), e.path.lower(), 6)
+                if dt < d {
+                    d = dt
+                }
+            }
+            var overlap : int32 = name_overlap(tail, e.name)
+            if d <= 3 or overlap >= 2 {
+                var same : int32 = 0
+                if mod_name != "" and e.mod_name == mod_name {
+                    same = 1
+                }
+                // ranked by: same module, more shared words, fewer edits, name
+                scored.append(Hit(i, same * 100 + overlap * 10 + (6 - d), 0, false, other))
+            }
+            i = i + 1
+        }
+        var ranked : array<Hit> = sort_hits(scored)
+        var out : array<string> = []
+        for var h in ranked {
+            if out.len() >= n {
+                break
+            }
+            out.append(self.entries[h.index].symbol())
+        }
+        return out
+    }
+
+    /#
+    The suggestion `koloq-mcp` gives a diagnostic of the compiler that has none (3.2 rule 4):
+    for `Module 'fs' has no member 'create_dir_all'`, the close names of the module.
+    #/
+    fn close_names_for(code : string, message : string) var -> string {
+        if code != "KQC-E204" or not message.starts_with("Module '") {
+            return ""
+        }
+        var parts : array<string> = message.split("'")
+        if parts.len() < 4 {
+            return ""
+        }
+        var mod_name : string = parts[1]
+        var member : string = parts[3]
+        self.load()
+        if not self.modules.contains(mod_name) {
+            return ""
+        }
+        var names : array<string> = []
+        for var s in self.close_to(mod_name + "." + member, 5) {
+            if s.starts_with(mod_name + ".") {
+                names.append(s)
+            }
+        }
+        if names.len() == 0 {
+            return ""
+        }
+        return "did you mean " + names.join(", ") + "?"
+    }
+}
+
+/# How many `_`-separated words `a` and `b` share (`create_dir_all`, `mkdir_all`: 1, `all`). #/
+fn name_overlap(a : string, b : string) -> int32 {
+    var aw : array<string> = a.lower().split("_")
+    var bw : array<string> = b.lower().split("_")
+    var n : int32 = 0
+    for var w in aw {
+        if w.len() >= 3 and bw.contains(w) {
+            n = n + 1
+        }
+    }
+    // `dir` inside `mkdir`: a word of one that ends a word of the other
+    for var w in aw {
+        if w.len() >= 3 and not bw.contains(w) {
+            for var x in bw {
+                if x.len() >= 3 and (x.ends_with(w) or w.ends_with(x)) {
+                    n = n + 1
+                    break
+                }
+            }
+        }
+    }
+    return n
+}
+
+/# The name of the module a file declares (`module geo.units`), "" for a program or a file without one. #/
+fn declared_module(text : string) -> string {
+    var header : string = kqtc.lsp.analysis.header_of(text)
+    if not header.starts_with("module ") {
+        return ""
+    }
+    var name : string = header.substring(7, header.len()).trim()
+    var end : int32 = 0
+    while end < name.len() {
+        var c : string = name.substring(end, end + 1)
+        if c == " " or c == "\t" or c == "/" or c == ";" or c == "{{" {
+            break
+        }
+        end = end + 1
+    }
+    return name.substring(0, end)
+}
+
+/# The directories of the packages of the project at `root`: its members for a workspace, the root itself when it is a package. #/
+fn project_packages(root : string) -> array<string> {
+    var out : array<string> = []
+    var m : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(root + "/koloq.toml")
+    if not m.is_virtual() {
+        out.append(root)
+    }
+    if kqtc.pkg.workspace.is_workspace(m) {
+        for var member in kqtc.pkg.workspace.discover_members(m, root) {
+            if not out.contains(member.dir()) {
+                out.append(member.dir())
+            }
+        }
+    }
+    return out
+}
+
+/#
+The project's own modules (2.5 rule 1, 2): every declaration of their sources as they
+are now, exported or not, with where it is. A file that does not parse is left out.
+#/
+fn project_index(root : string) -> LibraryIndex {
+    var index : LibraryIndex = LibraryIndex("")
+    index.loaded = true
+    var packages : array<string> = []
+    try {
+        packages = project_packages(root)
+    } catch (e : Exception) {
+        return index
+    }
+    for var dir in packages {
+        var m : kqtc.pkg.manifest.Manifest = kqtc.pkg.manifest.Manifest.load(dir + "/koloq.toml")
+        var src : string = dir + "/" + m.effective_source_dir()
+        if src.ends_with("/.") {
+            src = src.substring(0, src.len() - 2)
+        }
+        if not fs.is_dir(src) {
+            continue
+        }
+        for var rel in fs.walk_files(src) {
+            if not rel.ends_with(kqtc.names.source_ext()) or rel.starts_with("target/") {
+                continue
+            }
+            var path : string = src + "/" + rel
+            var mod_name : string = ""
+            try {
+                mod_name = declared_module(io.file.read_bytes(path).from_utf8())
+            } catch (e : Exception) {
+                continue
+            }
+            if mod_name == "" {
+                continue
+            }
+            var parsed : kqtc.doc.extract.ParsedSource = kqtc.doc.extract.parse_source(path)
+            if parsed.bag.items.len() > 0 {
+                continue
+            }
+            var x : kqtc.doc.extract.Extraction = kqtc.doc.extract.extract(parsed.tree, parsed.root, path, m.name(), "", true)
+            kqtc.doc.inherit.apply(x)
+            var file : string = relative_to(path, root)
+            if not index.by_symbol.contains(mod_name) {
+                var module_entry : Entry = Entry(mod_name, "", "module", mod_name, "", "", "", "")
+                module_entry.file = file
+                module_entry.line = 1
+                index.by_symbol[mod_name] = index.entries.len()
+                index.entries.append(module_entry)
+                index.modules.append(mod_name)
+            }
+            for var s in x.file.symbols {
+                if s.kind == "module" {
+                    // The module's comment, on the entry of the module.
+                    var k : int32 = index.by_symbol[mod_name]
+                    index.entries[k].summary = s.summary
+                    index.entries[k].doc = doc_markdown(s)
+                    index.entries[k].file = file
+                    index.entries[k].line = s.source.line
+                    continue
+                }
+                var member_path : string = s.id.replace("::", ".")
+                var parent : string = s.parent.replace("::", ".")
+                var e : Entry = Entry(mod_name, member_path, doc_kind(s.kind), s.name, s.signature, s.summary, doc_markdown(s), parent)
+                e.file = file
+                e.line = s.source.line
+                var key : string = e.symbol()
+                if index.by_symbol.contains(key) {
+                    continue
+                }
+                index.by_symbol[key] = index.entries.len()
+                index.entries.append(e)
+            }
+        }
+    }
+    return index
+}
+
+/# The libraries the project built and imports (its dependencies), as the editor finds them; none before a build. #/
+fn dependency_indexes(root : string) -> array<LibraryIndex> {
+    var out : array<LibraryIndex> = []
+    var dirs : array<string> = []
+    try {
+        dirs = kqtc.lsp.workspace.package_lib_dirs(root + "/koloq.toml", kqtc.lsp.workspace.toolchain_key())
+    } catch (e : Exception) {
+        dirs = []
+    }
+    for var d in dirs {
+        if fs.is_dir(d) or (d.ends_with(kqtc.names.library_ext()) and fs.is_file(d)) {
+            out.append(LibraryIndex(d))
+        }
+    }
+    return out
+}
+
+/# The result of koloq_doc (2.5) for the entry `i` of `index`; `guide` and, for the project, `file` and `line`. #/
+fn doc_result(var ctx : Context, var index : LibraryIndex, i : int32, in_project : bool) -> encoding.json.JsonValue {
+    var e : Entry = index.entries[i]
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("symbol", encoding.json.json_string(e.symbol()))
+    out.set("kind", encoding.json.json_string(e.kind))
+    out.set("module", encoding.json.json_string(e.mod_name))
+    out.set("signature", encoding.json.json_string(e.signature))
+    out.set("summary", encoding.json.json_string(e.summary))
+    out.set("doc", encoding.json.json_string(e.doc))
+    out.set("members", index.members_of(e))
+    if in_project {
+        out.set("guide", encoding.json.json_string(""))
+        out.set("file", encoding.json.json_string(e.file))
+        out.set("line", encoding.json.json_int(cast<int64>(e.line)))
+    } else {
+        out.set("guide", encoding.json.json_string(ctx.guide.module_chapter(e.mod_name)))
+    }
+    return out
+}
+
+class DocTool extends NxTool {
+    fn init(ctx : Context) {
+        var what : string = "of the Koloq standard library"
+        if ctx.project != "" {
+            what = "of the project (its own modules, read from their sources), of its dependencies once built, or of the Koloq standard library"
+        }
+        super.init(ctx, "koloq_doc", "The documentation of a module or a symbol " + what + ": its signature, its comment and its members. Give a qualified name: encoding.json, encoding.json.parse, io.lines.LineReader, encoding.json.JsonValue.get.",
+            ai.schema.object().field("symbol", ai.schema.text("A qualified name: a module, a declaration of a module, or a member of a type.")))
+        // it reads, and changes nothing: no confirmation asked for it
+        self.set_hints(true, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var symbol : string = arg_string(args, "symbol", "").trim()
+        if symbol == "" {
+            throw CallError("symbol is empty")
+        }
+        var close : array<string> = []
+        var where : string = "the standard library"
+        if self.ctx.project != "" {
+            where = "the project, its dependencies nor the standard library"
+            var own : LibraryIndex = project_index(self.ctx.project)
+            var i : int32 = own.find(symbol)
+            if i >= 0 {
+                return doc_result(self.ctx, own, i, true)
+            }
+            close.extend(own.close_to(symbol, 5))
+            for var dep in dependency_indexes(self.ctx.project) {
+                var j : int32 = dep.find(symbol)
+                if j >= 0 {
+                    return doc_result(self.ctx, dep, j, false)
+                }
+            }
+        }
+        var lib : LibraryIndex = self.ctx.library
+        var k : int32 = lib.find(symbol)
+        if k >= 0 {
+            return doc_result(self.ctx, lib, k, false)
+        }
+        for var c in lib.close_to(symbol, 5) {
+            if close.len() < 5 and not close.contains(c) {
+                close.append(c)
+            }
+        }
+        if close.len() > 0 {
+            throw CallError(symbol + " is not documented in " + where + ": did you mean " + close.join(", ") + "?")
+        }
+        throw CallError(symbol + " is not documented in " + where + " (koloq_search_stdlib finds names from words)")
+    }
+}
+
+class SearchStdlibTool extends NxTool {
+    fn init(ctx : Context) {
+        super.init(ctx, "koloq_search_stdlib", "Find modules and symbols of the Koloq standard library from words in English (read a file line by line, sha256, json parse). Then read one with koloq_doc.",
+            ai.schema.object()
+                .field("query", ai.schema.text("Words, in English."))
+                .optional("limit", ai.schema.integer("The most results, from 1 to 50 (default 10).")))
+        // it reads, and changes nothing: no confirmation asked for it
+        self.set_hints(true, false)
+    }
+
+    override fn run(args : encoding.json.JsonValue) var -> encoding.json.JsonValue {
+        var limit : int64 = arg_int(args, "limit", 10)
+        if limit < 1 or limit > 50 {
+            throw CallError("limit is from 1 to 50")
+        }
+        var query : array<string> = words_of(arg_string(args, "query", ""))
+        var lib : LibraryIndex = self.ctx.library
+        lib.load()
+        var hits : array<Hit> = []
+        if query.len() > 0 {
+            var i : int32 = 0
+            while i < lib.entries.len() {
+                var e : Entry = lib.entries[i]
+                if e.name_words.len() == 0 {
+                    e.name_words = words_of(e.symbol().replace(".", " ").replace("_", " "))
+                    e.summary_words = words_of(e.summary)
+                }
+                var m : array<int32> = match_words(query, e.name_words, e.summary_words)
+                if m[0] > 0 {
+                    hits.append(Hit(i, m[0], m[1], e.kind == "module", e.symbol()))
+                }
+                i = i + 1
+            }
+        }
+        var ranked : array<Hit> = sort_hits_top(hits, cast<int32>(limit))
+        var results : encoding.json.JsonValue = encoding.json.json_array()
+        for var h in ranked {
+            var e : Entry = lib.entries[h.index]
+            var j : encoding.json.JsonValue = encoding.json.json_object()
+            j.set("symbol", encoding.json.json_string(e.symbol()))
+            j.set("kind", encoding.json.json_string(e.kind))
+            j.set("summary", encoding.json.json_string(e.summary))
+            results.push(j)
+        }
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        out.set("results", results)
+        return out
+    }
+}
+
+/# The `n` first of `hits` by `hit_before`, kept as they come (a search over every symbol). #/
+fn sort_hits_top(hits : array<Hit>, n : int32) -> array<Hit> {
+    var top : array<Hit> = []
+    for var h in hits {
+        var at : int32 = top.len()
+        while at > 0 and hit_before(h, top[at - 1]) {
+            at = at - 1
+        }
+        if at < n {
+            top.insert(at, h)
+            if top.len() > n {
+                top.remove(top.len() - 1)
+            }
+        }
+    }
+    return top
+}

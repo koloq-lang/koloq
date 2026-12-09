@@ -1,0 +1,414 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Files — reading and writing files (sub-module `io.file`).
+
+`File` is an open file that **derives from `io.stream.Writer`**, so it plugs into
+`io.stream.copy` as a destination. It also exposes `read` / `read_all` for reading.
+`open` maps a `FileMode` to the underlying native and raises `io.IOException` when the
+file cannot be opened; the one-shot helpers `read_file` / `write_file` are built (in
+pure Koloq) on top of `open`.
+
+This sub-module imports its **sibling** `io.stream` (for `Writer`) and its **parent**
+`io` (for `IOException`) — cross-sub-module references now supported by the module
+system.
+@since 1.0
+#/
+module io.file
+
+// Parent module `io` provides `IOException`; sibling `io.stream` provides `Writer`.
+// `io.IOException` transitively derives from `root.Exception`, so base.kqs is
+// required.
+#require(library="base.kqs")
+import root
+import io
+import io.stream
+import stdext
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported). `open` returns an opaque integer handle
+// (or -1 on failure); the other primitives operate on that handle. FileMode is
+// mapped to the native int mode (0=read, 1=write, 2=append, 3=read and write) by `open` below.
+// ---------------------------------------------------------------------------
+#native(function="__file_open", id=0x020B)
+fn __file_open(path : string, mode : int32) -> int64
+#native(function="__file_read", id=0x020C)
+fn __file_read(handle : int64, max : int32) -> string
+#native(function="__file_write", id=0x020D)
+fn __file_write(handle : int64, data : string) -> int32
+#native(function="__file_flush", id=0x020E)
+fn __file_flush(handle : int64)
+#native(function="__file_close", id=0x020F)
+fn __file_close(handle : int64)
+
+// A File owns its file: the collector closes it when the last File that holds it dies without
+// `close()` (finaliser kind 2, KQVM_GC_FINAL_IO_FILE).
+#native(function="root_native_own", id=0x0527)
+fn __own_file(owner : File, kind : int32, handle : int64)
+// One-shot binary I/O (the file opened in binary mode, so every byte round-trips
+// - the handle natives above open in UTF-8 text mode and are string-only).
+#native(function="__io_read_bytes", id=0x0210)
+fn __io_read_bytes(path : string) -> array<uint8>
+#native(function="__io_write_bytes", id=0x0211)
+fn __io_write_bytes(path : string, data : array<uint8>) -> bool
+// Binary I/O by pieces on an open handle (the bytes as they are, no line ending
+// converted): -1 / an empty array for a handle that is not valid.
+#native(function="__file_write_bytes", id=0x0212)
+fn __file_write_bytes(handle : int64, data : array<uint8>) -> int32
+#native(function="__file_read_bytes", id=0x0213)
+fn __file_read_bytes(handle : int64, max : int32) -> array<uint8>
+#native(function="__file_is_open", id=0x0217)
+fn __file_is_open(handle : int64) -> bool
+// At a position, without moving the handle's: an empty array for a handle that is not valid,
+// a negative offset or an error; `false` when not every byte could be written. Each first
+// empties the handle's buffer, so that a read sees what the handle wrote.
+#native(function="io_file_read_at", id=0x0218)
+fn __file_read_at(handle : int64, offset : int64, max : int32) -> array<uint8>
+#native(function="io_file_write_at", id=0x0219)
+fn __file_write_at(handle : int64, offset : int64, data : array<uint8>) -> bool
+// What was written made durable (fsync); a directory's entries made durable, `true` without
+// doing anything where the system has no such call.
+#native(function="io_file_sync", id=0x021A)
+fn __file_sync(handle : int64) -> bool
+#native(function="io_dir_sync", id=0x021B)
+fn __dir_sync(path : string) -> bool
+
+/#
+File open modes.
+@since 1.0
+#/
+export enum FileMode {
+    READ,
+    WRITE,
+    APPEND,
+    /# Read and write, from the start; the file is created if it does not exist, and never truncated. #/
+    READ_WRITE
+}
+
+/#
+An open file: a concrete `io.stream.Writer` over a native handle, also offering read
+operations. It is `exclusive`: one holder at a time -- `clone` refuses it, `mov` gives it to
+an actor and leaves the original closed. Reading, writing or flushing a closed file raises
+`io.IOException`; the end of the file is not an error (`read` returns "").
+@since 1.0
+#/
+export exclusive class File extends io.stream.WriterBase {
+    /# Underlying native file handle. #/
+    var handle : int64
+
+    /#
+    Wraps an already-open native handle.
+    @param handle  The native file handle returned by `open`.
+    #/
+    fn init(handle : int64) {
+        super.init()
+        self.handle = handle
+        __own_file(self, 2, handle)
+    }
+
+    /#
+    Reads at most `max` characters from the file.
+    @param max  Maximum number of characters to read.
+    @returns    The data read (empty string at end of file).
+    @throws io.IOException  If the file is closed.
+    #/
+    fn read(max : int32) -> string {
+        self._check_open()
+        return __file_read(self.handle, max)
+    }
+
+    /#
+    Reads the rest of the file until EOF.
+    @returns  All the remaining content.
+    #/
+    fn read_all() -> string {
+        // The chunks joined once (adding each to the text read so far copied it every
+        // time: quadratic in the size of the file).
+        var chunks : array<string> = []
+        var chunk : string = self.read(4096)
+        while chunk != "" {
+            chunks.append(chunk)
+            chunk = self.read(4096)
+        }
+        return chunks.join("")
+    }
+
+    /#
+    Writes `data` to the file (overrides `io.stream.Writer.write`).
+    @param data  The data to write.
+    @returns     The number of characters written.
+    @throws io.IOException  If the file is closed.
+    #/
+    override fn write(data : string) -> int32 {
+        self._check_open()
+        return __file_write(self.handle, data)
+    }
+
+    /#
+    Writes `data` as it is, at the current position (`WRITE` or `APPEND` mode): every
+    byte value from `0x00` to `0xFF` kept, no line ending converted. To write a binary
+    file in pieces without holding it whole in memory.
+    @param data  The bytes to write.
+    @returns     The number of bytes written.
+    @throws io.IOException  If the bytes cannot be written (a closed file, one opened to read).
+    @since 1.0
+    #/
+    fn write_bytes(data : array<uint8>) -> int32 {
+        var n : int32 = __file_write_bytes(self.handle, data)
+        if n < 0 {
+            throw __io_failed("write failed: the file is closed, or opened to read")
+        }
+        return n
+    }
+
+    /#
+    Reads at most `max` bytes at the current position.
+    @param max  Maximum number of bytes to read.
+    @returns    The bytes read; an empty array at the end of the file.
+    @throws io.IOException  If the file is closed.
+    @since 1.0
+    #/
+    fn read_bytes(max : int32) -> array<uint8> {
+        self._check_open()
+        return __file_read_bytes(self.handle, max)
+    }
+
+    /#
+    Reads at most `max` bytes at the byte offset `offset` of the file, without moving its
+    position. The file must be open to read (`READ` or `READ_WRITE`).
+    @param offset  Where to read, in bytes from the start of the file; not negative.
+    @param max     Maximum number of bytes to read; not negative.
+    @returns       The bytes read: fewer than `max` at the end of the file, none past it.
+    @throws io.IOException  If the file is closed, or `offset` or `max` is negative.
+    @since 1.0
+    #/
+    fn read_at(offset : int64, max : int32) -> array<uint8> {
+        self._check_open()
+        if offset < 0 or max < 0 {
+            throw __io_failed("read_at: a negative offset or size")
+        }
+        return __file_read_at(self.handle, offset, max)
+    }
+
+    /#
+    Writes all of `data` at the byte offset `offset` of the file, without moving its position;
+    a gap before it reads as zeros. Writing the same bytes again at the same offset gives the
+    same file. The file must be open to write (`WRITE`, `APPEND` or `READ_WRITE`).
+    @param offset  Where to write, in bytes from the start of the file; not negative.
+    @param data    The bytes to write.
+    @throws io.IOException  If the file is closed, `offset` is negative, or not every byte
+                            could be written: nothing is half done without the caller knowing.
+    @since 1.0
+    #/
+    fn write_at(offset : int64, data : array<uint8>) {
+        self._check_open()
+        if offset < 0 {
+            throw __io_failed("write_at: a negative offset")
+        }
+        if not __file_write_at(self.handle, offset, data) {
+            throw __io_failed_os("write_at failed: the file is opened to read, or the system refused")
+        }
+    }
+
+    /#
+    Makes what was written to the file durable: on the disk when it returns (fsync; on macOS
+    `F_FULLFSYNC`).
+    @throws io.IOException  If the file is closed, or the system refuses.
+    @since 1.0
+    #/
+    fn sync() {
+        self._check_open()
+        if not __file_sync(self.handle) {
+            throw __io_failed_os("sync failed")
+        }
+    }
+
+    /# Flushes buffered output to the file (overrides `io.stream.Writer.flush`). @throws io.IOException If the file is closed. #/
+    override fn flush() {
+        self._check_open()
+        __file_flush(self.handle)
+    }
+
+    /# Closes the file (overrides `io.stream.Writer.close`); closing it again does nothing. #/
+    override fn close() var {
+        __file_close(self.handle)
+    }
+
+    // A file closed, or emptied by `mov` (its handle zero), refuses what reads or writes it:
+    // the natives answer a closed handle as they answer the end of the file.
+    fn _check_open() {
+        if not __file_is_open(self.handle) {
+            throw __io_failed("the file is closed")
+        }
+    }
+}
+
+/#
+Opens a file in the given mode.
+@param path  Path of the file.
+@param mode  Open mode.
+@returns     The open file.
+@throws io.IOException  If the file cannot be opened.
+#/
+export fn open(path : string, mode : enum FileMode) -> File {
+    // FileMode ordinals (READ=0, WRITE=1, APPEND=2, READ_WRITE=3) map directly to the native mode.
+    var native_mode : int32 = cast<int32>(mode)
+    var handle : int64 = __file_open(path, native_mode)
+    if handle < 0 {
+        throw __io_failed_os("cannot open '" + path + "'")
+    }
+    return File(handle)
+}
+
+/#
+Makes durable the entries of the directory `path`: a file created, renamed or removed in it is
+there after a crash (fsync of the directory). With `File.sync`, it makes a file written beside
+then renamed durable. Where the system has no such call (Windows), it does nothing.
+@param path  The directory.
+@throws io.IOException  If the directory cannot be opened or the system refuses.
+@since 1.0
+#/
+export fn sync_dir(path : string) {
+    if not __dir_sync(path) {
+        throw __io_failed_os("cannot sync the directory '" + path + "'")
+    }
+}
+
+/#
+Opens a file for reading.
+@param path  Path of the file.
+@returns     The open file.
+@throws io.IOException  If the file cannot be opened.
+#/
+export fn open(path : string) -> File {
+    return open(path, FileMode.READ)
+}
+
+/#
+A file read as an `io.stream.Reader`: what takes a reader -- `io.stream.copy`, the body
+of an HTTP request, a parser that reads a stream -- reads the file through it. `File`
+itself is a writer; this is its reading side.
+@since 1.0
+#/
+export class FileReader extends io.stream.ReaderBase {
+    /# The open file the reader reads. #/
+    var file : File
+
+    /#
+    Reads from an open file.
+    @param file  The file, opened for reading.
+    #/
+    fn init(file : File) {
+        super.init()
+        self.file = file
+    }
+
+    /#
+    Reads at most `max` characters from the file.
+    @param max  Maximum number of characters to read.
+    @returns    The data read (empty string at end of file).
+    #/
+    override fn read(max : int32) -> string {
+        return self.file.read(max)
+    }
+
+    /#
+    Reads at most `max` bytes from the file, as they are.
+    @param max  Maximum number of bytes to read.
+    @returns    The bytes read (empty at end of file).
+    #/
+    override fn read_raw(max : int32) -> array<uint8> {
+        return self.file.read_bytes(max)
+    }
+
+    /# Closes the file. #/
+    override fn close() var {
+        self.file.close()
+    }
+}
+
+/#
+Opens a file for reading, as an `io.stream.Reader`.
+@param path  Path of the file.
+@returns     A reader over the file; close it when done.
+@throws io.IOException  If the file cannot be opened.
+@since 1.0
+#/
+export fn reader(path : string) -> FileReader {
+    return FileReader(open(path, FileMode.READ))
+}
+
+/#
+Reads an entire text file in one call.
+@param path  Path of the file.
+@returns     The full content.
+@throws io.IOException  If the file cannot be opened or read.
+#/
+export fn read_file(path : string) -> string {
+    var f : File = open(path, FileMode.READ)
+    var content : string = f.read_all()
+    f.close()
+    return content
+}
+
+/#
+Writes (overwrites) a text file in one call.
+@param path     Path of the file.
+@param content  Content to write.
+@throws io.IOException  If the file cannot be opened or written.
+#/
+export fn write_file(path : string, content : string) {
+    var f : File = open(path, FileMode.WRITE)
+    _ = f.write(content)
+    f.close()
+}
+
+/#
+Reads an entire file's raw bytes in one call (binary mode).
+
+Every byte value (`0x00`-`0xFF`) is preserved — use this, not `read_file`, for
+non-text data such as compiled artifacts or images.
+@param path  Path of the file.
+@returns     The file's bytes.
+@throws io.IOException  If the file cannot be opened or read.
+#/
+export fn read_bytes(path : string) -> array<uint8> {
+    // Reuse open()'s readability check (it throws io.IOException on failure),
+    // then pull the bytes via the one-shot binary native.
+    var probe : File = open(path, FileMode.READ)
+    probe.close()
+    return __io_read_bytes(path)
+}
+
+/#
+Writes (overwrites) a file's raw bytes in one call (binary mode).
+@param path  Path of the file.
+@param data  Bytes to write.
+@throws io.IOException  If the file cannot be opened or written.
+#/
+export fn write_bytes(path : string, data : array<uint8>) {
+    if not __io_write_bytes(path, data) {
+        throw __io_failed_os("cannot write '" + path + "'")
+    }
+}
+
+// The exception of a failed operation, its message saying what failed and why it may have.
+fn __io_failed(message : string) -> io.IOException {
+    var e : io.IOException = io.IOException()
+    e.message = message
+    return e
+}
+
+// Why the last native that called the system failed, "" when it gave no cause.
+#native(function="os_error", id=0x0908)
+fn __io_os_error() -> string
+
+// The exception of a failed system call: what failed, then the system's cause when the
+// native gave one ("cannot open 'x': no such file or directory (ENOENT)").
+fn __io_failed_os(message : string) -> io.IOException {
+    var cause : string = __io_os_error()
+    if cause != "" {
+        return __io_failed(message + ": " + cause)
+    }
+    return __io_failed(message)
+}

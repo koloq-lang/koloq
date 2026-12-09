@@ -1,0 +1,260 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.pkg.oci: a built package pulled from an `oci://` or `oci-layout:` address, pushed
+// to a registry or added to a layout.
+module kqtc.pkg.oci
+
+import root
+import stdext
+import fs
+import io.file
+import crypto
+import encoding.codecs
+import net.http
+import kqtc.pkg.config
+import kqtc.pkg.errors
+
+/# What a pull gave: the build's annotations, and why it failed ("" when it did not). #/
+export class Pulled {
+    /# What the registry's annotations say of the build taken. #/
+    var build : NxpBuild
+    /# The archive's digest, `sha256:<hex>`. #/
+    var digest : string
+    /# Why the pull failed, "" when it did not. #/
+    var problem : string
+    /# Whether trying again may help (a network failure, a 5xx). #/
+    var retry : bool
+
+    /# Empty. #/
+    fn init() var {
+        self.build = NxpBuild()
+        self.digest = ""
+        self.problem = ""
+        self.retry = false
+    }
+}
+
+/#
+Which build of a version's index to take (`koloq` spec 5.11 rule 4): with an expected
+checksum, the one whose layer it is; otherwise the one of `abi` and `profile`.
+`manifest_of` reads an entry's manifest.
+#/
+fn _choose(index : Manifest, expected : string, abi : string, profile : string, what : string, var reg : array<Registry, 0>, layout : array<Layout, 0>) -> Manifest {
+    if expected.len() > 0 {
+        for var d in index.manifests {
+            var m : Manifest = _entry(d.digest, what, reg, layout)
+            if not m.is_index() {
+                for var l in m.layers {
+                    if l.media_type == MEDIA_NXP_LAYER and l.digest == expected {
+                        return m
+                    }
+                }
+            }
+        }
+        kqtc.pkg.errors.source_error("{what}: no build whose archive is {expected} (the index has: {index_contents(index)})", "")
+    }
+    var chosen : string = choose_entry(index, abi, profile)
+    if chosen.len() == 0 {
+        kqtc.pkg.errors.source_error("{what}: no {profile} build for {abi} (the index has: {index_contents(index)})", "")
+    }
+    return _entry(chosen, what, reg, layout)
+}
+
+fn _entry(digest : string, what : string, var reg : array<Registry, 0>, layout : array<Layout, 0>) -> Manifest {
+    if layout.len() > 0 {
+        return layout[0].manifest(digest, what)
+    }
+    var found : array<Manifest> = reg[0].manifest(digest, false)
+    if found.len() == 0 {
+        kqtc.pkg.errors.source_error("{what}: the manifest {digest} its index names is missing", "")
+    }
+    return found[0]
+}
+
+/#
+Pulls the built package `location` names into `dest` (`koloq` spec 5.11): its tag or
+digest read, the build chosen in a version's index, the layer pulled by pieces and its
+digest checked.
+@param location  An `oci://` or `oci-layout:` address.
+@param expected  The archive's checksum, `sha256:<hex>`, "" when none is known.
+@param abi       The runtime's ABI identity (`koloq-…`, `koloq-…`).
+@param profile   The profile wanted.
+@param cfg       The machine's configuration.
+@param client    The HTTP client.
+@param limit     The size limit in bytes.
+@param dest      Where to write the archive.
+@param base      The directory a relative layout path is taken from ("" for the current one).
+@returns         What was pulled, or why not: a refusal, a network failure, a tag, a build or a blob missing, other bytes.
+@throws kqtc.pkg.errors.SourceException  A malformed address.
+#/
+export fn pull_nxp(location : string, expected : string, abi : string, profile : string, cfg : kqtc.pkg.config.Config, client : net.http.Client, limit : int64, dest : string, base : string) -> Pulled {
+    var r : Reference = Reference()
+    if is_layout(location) {
+        r = parse_layout(location, base)
+    } else {
+        r = parse(location)
+    }
+    var out : Pulled = Pulled()
+    try {
+        out = _pull(location, r, expected, abi, profile, cfg, client, limit, dest)
+    } catch (e : kqtc.pkg.errors.SourceException) {
+        out.problem = e.message
+    }
+    return out
+}
+
+fn _pull(location : string, r : Reference, expected : string, abi : string, profile : string, cfg : kqtc.pkg.config.Config, client : net.http.Client, limit : int64, dest : string) -> Pulled {
+    var out : Pulled = Pulled()
+    var reg : array<Registry, 0> = []
+    var layout : array<Layout, 0> = []
+    var top : Manifest = Manifest()
+    if r.layout {
+        layout.append(Layout(r.repository))
+        top = layout[0].resolve(r)
+    } else {
+        reg.append(Registry(r, cfg, client))
+        var found : array<Manifest> = reg[0].manifest(r.reference(), false)
+        if found.len() == 0 {
+            out.problem = "{location}: no such tag"
+            return out
+        }
+        top = found[0]
+    }
+    var m : Manifest = top
+    if top.is_index() {
+        m = _choose(top, expected, abi, profile, location, reg, layout)
+    }
+    var layer : Descriptor = nxp_layer(m, location)
+    if expected.len() > 0 and layer.digest != expected {
+        out.problem = "{location}: holds {layer.digest}, {expected} is expected"
+        return out
+    }
+    if layer.size > limit {
+        out.problem = "{location}: {layer.size / 1048576} MB, above the limit of {limit / 1048576} MB (KOLOQ_MAX_DOWNLOAD)"
+        return out
+    }
+    out.build = build_of(m)
+    out.digest = layer.digest
+    if layout.len() > 0 {
+        var path : string = layout[0].blob_path(layer.digest)
+        if not fs.is_file(path) {
+            kqtc.pkg.errors.source_error("{location}: blob {layer.digest} is missing", "")
+        }
+        fs.copy(path, dest)
+        if digest_of_file(dest) != layer.digest {
+            fs.remove(dest)
+            out.problem = "{location}: blob {layer.digest} holds other bytes"
+        }
+        return out
+    }
+    out.problem = reg[0].pull_blob(layer.digest, limit, dest)
+    out.retry = out.problem.contains(": HTTP 5") or out.problem.contains("connection")
+    return out
+}
+
+/# The `sha256:<hex>` of the file `file`, read by pieces. @param file The file. @returns Its digest. #/
+export fn digest_of_file(file : string) -> string {
+    var hasher : crypto.Hasher = crypto.Hasher(enum crypto.Algorithm.SHA256)
+    var reader : io.file.File = io.file.open(file, enum io.file.FileMode.READ)
+    var piece : array<uint8> = reader.read_bytes(65536)
+    while piece.len() > 0 {
+        hasher.update(piece)
+        piece = reader.read_bytes(65536)
+    }
+    reader.close()
+    return "sha256:" + encoding.codecs.hex_encode(hasher.finish())
+}
+
+/#
+Adds a build to the version's index of `tag`: the same build (same ABI identity and
+profile) with the same manifest is kept as it is; with another, an error, never a
+replacement (`koloq` spec 5.11 rule 3).
+#/
+fn _merge(existing : array<Manifest>, entry : Descriptor, build : NxpBuild, what : string) -> array<Descriptor> {
+    var entries : array<Descriptor> = []
+    if existing.len() > 0 {
+        var top : Manifest = existing[0]
+        if not top.is_index() {
+            kqtc.pkg.errors.source_error("{what}: the tag names a manifest, not a version's index: refused", "")
+        }
+        for var d in top.manifests {
+            if d.annotation(ANNOTATION_ABI) == build.abi and d.annotation(ANNOTATION_PROFILE) == build.profile {
+                if d.digest == entry.digest {
+                    return []
+                }
+                kqtc.pkg.errors.source_error("{what} already has a {build.profile} build for {build.abi}, with other bytes", "")
+            }
+            entries.append(d)
+        }
+    }
+    entries.append(entry)
+    return entries
+}
+
+/#
+Pushes the built package `file` to the repository `target` (`koloq` spec 9.8 rule 1): the
+layer (skipped when the registry holds it), the empty configuration, the manifest, then
+the version's index under the version's tag.
+@param target  `oci://<registry>/<repository>`, without a tag.
+@param file    The archive.
+@param build   What it is (its `kqp.toml`, read by the caller).
+@param cfg     The machine's configuration.
+@param client  The HTTP client.
+@returns       The address the index records: `oci://<registry>/<repository>:<version tag>`.
+@throws kqtc.pkg.errors.SourceException  A refusal, a network failure, another build of the same ABI and profile.
+#/
+export fn push_nxp(target : string, file : string, build : NxpBuild, cfg : kqtc.pkg.config.Config, client : net.http.Client) -> string {
+    var r : Reference = parse_repository(target)
+    var reg : Registry = Registry(r, cfg, client)
+    var digest : string = digest_of_file(file)
+    var size : int64 = fs.metadata(file).size
+    reg.push_blob_file(file, digest, size)
+    _ = reg.push_blob(empty_config())
+    var manifest : array<uint8> = nxp_manifest(digest, size, build)
+    var manifest_digest : string = digest_of(manifest)
+    _ = reg.push_manifest(manifest_digest, manifest, MEDIA_MANIFEST)
+    var tag : string = version_tag(build.version)
+    var what : string = r.base_text() + ":" + tag
+    var entries : array<Descriptor> = _merge(reg.manifest(tag, true), build_entry(manifest_digest, cast<int64>(manifest.len()), build), build, what)
+    if entries.len() > 0 {
+        _ = reg.push_manifest(tag, version_index(build.name, build.version, entries), MEDIA_INDEX)
+    }
+    return what
+}
+
+/#
+Adds the built package `file` to the layout `dir` (`koloq pack --oci-layout`), created when
+the directory does not exist: its blobs, its manifest, the version's index tagged
+`<name>-<version>`.
+@param dir    The layout's directory.
+@param file   The archive.
+@param build  What it is.
+@returns      The address of what was added: `oci-layout:<dir>:<tag>`.
+#/
+export fn add_to_layout(dir : string, file : string, build : NxpBuild) -> string {
+    var layout : Layout = Layout(dir)
+    var location : string = LAYOUT_PREFIX + dir
+    layout.create(location)
+    var digest : string = digest_of_file(file)
+    var size : int64 = fs.metadata(file).size
+    layout.put_blob_file(file, digest)
+    _ = layout.put_blob(empty_config())
+    var manifest : array<uint8> = nxp_manifest(digest, size, build)
+    var manifest_digest : string = layout.put_blob(manifest)
+    var tag : string = layout_tag(build.name, build.version)
+    var what : string = location + ":" + tag
+    var existing : array<Manifest> = []
+    var top : Manifest = layout.index(location)
+    for var d in top.manifests {
+        if d.annotation(ANNOTATION_REF_NAME) == tag {
+            existing.append(layout.manifest(d.digest, location))
+        }
+    }
+    var entries : array<Descriptor> = _merge(existing, build_entry(manifest_digest, cast<int64>(manifest.len()), build), build, what)
+    if entries.len() > 0 {
+        var index : array<uint8> = version_index(build.name, build.version, entries)
+        var index_digest : string = layout.put_blob(index)
+        layout.tag(tag, index_digest, cast<int64>(index.len()), MEDIA_INDEX, ARTIFACT_NXP, location)
+    }
+    return what
+}

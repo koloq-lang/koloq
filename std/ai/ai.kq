@@ -1,0 +1,1040 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Language models from Koloq: conversations, replies, streaming, tools, and the loop that
+runs a model's tool calls. Explicit import: `import ai`.
+
+The module defines the **common interface** and no provider: a model implements the
+interface `Model` (`complete_with`, `stream_with`, `name`; `complete` and `stream` come
+with it), given by an official package per provider
+(`ai_anthropic`, `ai_openai`, `ai_ollama`), or `ai.testing.MockModel`, which answers
+from a script without a network. What a provider has beyond the common interface stays
+in its package.
+
+- `Chat` is the conversation: a system prompt, then messages of blocks (text, tool calls,
+  tool results).
+- `Reply` is one answer: its text, its tool calls, why it stopped, the tokens it used.
+- `Stream` is an answer that arrives piece by piece: `text()` and `events()` are
+  iterators, and `reply()` gives the whole reply once the stream is read.
+- `Tool` is one tool (a name, a description, the `ai.schema.Schema` of its arguments, and
+  `call`); `Toolbox` holds tools; `run_tools` loops call → tools → results → call.
+
+Errors are `LlmException` and its subclasses, so that a `catch` can tell what may be
+retried (`RateLimitException`, `OverloadedException`) from what may not.
+
+**Experimental**: this module may change between versions of the toolchain.
+@since 1.0
+#/
+module ai
+
+import root
+import stdext
+import encoding.json
+import io.file
+import fs
+import ai.schema
+
+// ---------------------------------------------------------------------------
+// Errors.
+// ---------------------------------------------------------------------------
+
+/#
+An error of a model call. `message` says what happened.
+@since 1.0
+#/
+export class LlmException extends root.Exception {
+    /# Builds the exception. #/
+    fn init() {
+        super.init()
+        self.message = "model call failed"
+    }
+
+    /#
+    Builds the exception with its message.
+    @param message  What happened.
+    #/
+    fn init(message : string) {
+        super.init()
+        self.message = message
+    }
+}
+
+/#
+The provider refuses for now: too many requests or tokens. Retry after `retry_after_ms`.
+@since 1.0
+#/
+export class RateLimitException extends LlmException {
+    /# How long to wait before a retry, in milliseconds; `0` when the provider did not say. #/
+    var retry_after_ms : int64
+
+    /#
+    @param message         What happened.
+    @param retry_after_ms  How long to wait, in milliseconds (`0` when unknown).
+    #/
+    fn init(message : string, retry_after_ms : int64) {
+        super.init(message)
+        self.retry_after_ms = retry_after_ms
+    }
+}
+
+/# The provider is overloaded or failing (`5xx`): retry later. @since 1.0 #/
+export class OverloadedException extends LlmException {
+    /# @param message  What happened. #/
+    fn init(message : string) {
+        super.init(message)
+    }
+}
+
+/# The key is missing, wrong or not allowed: do not retry. @since 1.0 #/
+export class AuthException extends LlmException {
+    /# @param message  What happened. #/
+    fn init(message : string) {
+        super.init(message)
+    }
+}
+
+/# The conversation is longer than the model's context. @since 1.0 #/
+export class ContextLengthException extends LlmException {
+    /# @param message  What happened. #/
+    fn init(message : string) {
+        super.init(message)
+    }
+}
+
+/# The model declined to answer (stop reason `REFUSAL`). @since 1.0 #/
+export class RefusalException extends LlmException {
+    /# @param message  What happened. #/
+    fn init(message : string) {
+        super.init(message)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The conversation.
+// ---------------------------------------------------------------------------
+
+/# Who wrote a message. @since 1.0 #/
+export enum Role {
+    USER,
+    ASSISTANT
+}
+
+/# What a block holds. @since 1.0 #/
+export enum BlockKind {
+    TEXT,
+    TOOL_CALL,
+    TOOL_RESULT,
+    THINKING
+}
+
+/# Why a reply stopped. @since 1.0 #/
+export enum StopReason {
+    END_TURN,
+    MAX_TOKENS,
+    TOOL_USE,
+    STOP_SEQUENCE,
+    REFUSAL,
+    OTHER
+}
+
+/#
+The tokens a call used. A class rather than a struct, so that `reply.usage().input_tokens`
+reads in one expression (a field of a method call's struct result cannot be read there yet).
+@since 1.0
+#/
+export class Usage {
+    /# Tokens read (the conversation sent). #/
+    val input_tokens : int64
+    /# Tokens written (the reply). #/
+    val output_tokens : int64
+
+    /#
+    @param input_tokens   Tokens read.
+    @param output_tokens  Tokens written.
+    #/
+    fn init(input_tokens : int64, output_tokens : int64) {
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+    }
+}
+
+/#
+A tool call the model asks for: an id (to match its result), the tool's name, and its
+arguments as the model wrote them.
+@since 1.0
+#/
+export class ToolCall {
+    private val call_id : string
+    private val tool_name : string
+    private val tool_args : encoding.json.JsonValue
+
+    /#
+    @param id    The call's id, given by the model.
+    @param name  The tool's name.
+    @param args  The arguments (a JSON object).
+    #/
+    fn init(id : string, name : string, args : encoding.json.JsonValue) {
+        self.call_id = id
+        self.tool_name = name
+        self.tool_args = args
+    }
+
+    /# @returns The call's id. #/
+    fn id() -> string { return self.call_id }
+    /# @returns The tool's name. #/
+    fn name() -> string { return self.tool_name }
+    /# @returns The arguments. #/
+    fn args() -> encoding.json.JsonValue { return self.tool_args }
+}
+
+/#
+The result of a tool, sent back to the model: text, or JSON, and whether it is an error
+(the model reads it and may try again).
+@since 1.0
+#/
+export class ToolResult {
+    private var answers : string
+    private val result_text : string
+    private val failed : bool
+    private var result_value : encoding.json.JsonValue
+
+    /#
+    @param content   The result's text.
+    @param is_error  `true` when the tool failed.
+    #/
+    fn init(content : string, is_error : bool) {
+        self.answers = ""
+        self.result_text = content
+        self.failed = is_error
+        self.result_value = encoding.json.json_null()
+    }
+
+    /#
+    A text result.
+    @param s  The text.
+    @returns  The result.
+    #/
+    static fn text(s : string) -> ToolResult {
+        return ToolResult(s, false)
+    }
+
+    /#
+    A JSON result: sent as its text, and kept as a value (`structured`), which an MCP
+    server gives as the result's `structuredContent`.
+    @param v  The value.
+    @returns  The result.
+    #/
+    static fn json(v : encoding.json.JsonValue) -> ToolResult {
+        var r : ToolResult = ToolResult(encoding.json.stringify(v), false)
+        r.set_structured(v)
+        return r
+    }
+
+    /#
+    An error result: the model is told the tool failed, and why.
+    @param message  What went wrong.
+    @returns        The result.
+    #/
+    static fn error(message : string) -> ToolResult {
+        return ToolResult(message, true)
+    }
+
+    /# @returns The id of the call it answers (set by `run_tools`). #/
+    fn call_id() -> string { return self.answers }
+    /# @returns The text. #/
+    fn content() -> string { return self.result_text }
+    /# @returns `true` when the tool failed. #/
+    fn is_error() -> bool { return self.failed }
+    /# @returns The value of a JSON result (`json`), JSON null otherwise. @since 1.0 #/
+    fn structured() -> encoding.json.JsonValue { return self.result_value }
+
+    /#
+    Keeps a JSON value with the result, as `json` does.
+    @param v  The value.
+    @since 1.0
+    #/
+    fn set_structured(v : encoding.json.JsonValue) var {
+        self.result_value = v
+    }
+
+    /#
+    Ties the result to the call it answers.
+    @param id  The call's id.
+    #/
+    fn set_call_id(id : string) var {
+        self.answers = id
+    }
+}
+
+/#
+One block of a message. A provider may keep its own JSON of the block in `data()`, to send
+it back unchanged with the conversation (a reasoning block's signature, for one).
+@since 1.0
+#/
+export class Block {
+    private val block_kind : enum BlockKind
+    private val block_text : string
+    // TOOL_CALL: 0 or 1 element; TOOL_RESULT: 0 or 1 element.
+    private val block_call : array<ToolCall>
+    private val block_result : array<ToolResult>
+    private val block_data : encoding.json.JsonValue
+
+    /#
+    A block; use `Block.of_text`, `Block.of_call`, `Block.of_result`.
+    @param kind    What it holds.
+    @param text    Its text (TEXT, THINKING).
+    @param call    Its call (TOOL_CALL), else empty.
+    @param result  Its result (TOOL_RESULT), else empty.
+    #/
+    fn init(kind : enum BlockKind, text : string, call : array<ToolCall>, result : array<ToolResult>) {
+        self.block_kind = kind
+        self.block_text = text
+        self.block_call = call
+        self.block_result = result
+        self.block_data = encoding.json.json_null()
+    }
+
+    /#
+    A block with the provider's own JSON of it.
+    @param kind    What it holds.
+    @param text    Its text (TEXT, THINKING).
+    @param call    Its call (TOOL_CALL), else empty.
+    @param result  Its result (TOOL_RESULT), else empty.
+    @param data    The provider's JSON of the block, sent back unchanged.
+    #/
+    fn init(kind : enum BlockKind, text : string, call : array<ToolCall>, result : array<ToolResult>, data : encoding.json.JsonValue) {
+        self.block_kind = kind
+        self.block_text = text
+        self.block_call = call
+        self.block_result = result
+        self.block_data = data
+    }
+
+    /# @param s The text. @returns A text block. #/
+    static fn of_text(s : string) -> Block { return Block(BlockKind.TEXT, s, [], []) }
+    /# @param c The call. @returns A tool-call block. #/
+    static fn of_call(c : ToolCall) -> Block { return Block(BlockKind.TOOL_CALL, "", [c], []) }
+    /# @param r The result. @returns A tool-result block. #/
+    static fn of_result(r : ToolResult) -> Block { return Block(BlockKind.TOOL_RESULT, "", [], [r]) }
+    /# @param s The reasoning text. @returns A thinking block. #/
+    static fn of_thinking(s : string) -> Block { return Block(BlockKind.THINKING, s, [], []) }
+    /#
+    A thinking block as the provider gave it.
+    @param s     The reasoning text (may be empty: a provider may not show it).
+    @param data  The provider's JSON of the block (with its signature), sent back unchanged.
+    @returns     A thinking block.
+    #/
+    static fn of_thinking(s : string, data : encoding.json.JsonValue) -> Block { return Block(BlockKind.THINKING, s, [], [], data) }
+
+    /# @returns What the block holds. #/
+    fn kind() -> enum BlockKind { return self.block_kind }
+    /# @returns The text of a TEXT or THINKING block, `""` otherwise. #/
+    fn text() -> string { return self.block_text }
+    /# @returns The provider's own JSON of the block, `null` when none. #/
+    fn data() -> encoding.json.JsonValue { return self.block_data }
+    /# @returns The call of a TOOL_CALL block. @throws LlmException On another kind. #/
+    fn call() -> ToolCall {
+        if self.block_call.len() == 0 { throw LlmException("not a tool-call block") }
+        return self.block_call[0]
+    }
+    /# @returns The result of a TOOL_RESULT block. @throws LlmException On another kind. #/
+    fn result() -> ToolResult {
+        if self.block_result.len() == 0 { throw LlmException("not a tool-result block") }
+        return self.block_result[0]
+    }
+}
+
+/#
+One message of a conversation: who wrote it, and its blocks.
+@since 1.0
+#/
+export class Message {
+    private val message_role : enum Role
+    private val message_blocks : array<Block>
+
+    /#
+    @param role    Who wrote it.
+    @param blocks  Its blocks.
+    #/
+    fn init(role : enum Role, blocks : array<Block>) {
+        self.message_role = role
+        self.message_blocks = blocks
+    }
+
+    /# @returns Who wrote it. #/
+    fn role() -> enum Role { return self.message_role }
+    /# @returns Its blocks. #/
+    fn blocks() -> array<Block> { return self.message_blocks }
+
+    /# @returns The text of its TEXT blocks, joined. #/
+    fn text() -> string {
+        var parts : array<string> = []
+        for var b in self.message_blocks {
+            if b.kind() == BlockKind.TEXT {
+                parts.append(b.text())
+            }
+        }
+        return parts.join("")
+    }
+}
+
+/#
+A reply of the model.
+@since 1.0
+#/
+export class Reply {
+    private val reply_message : Message
+    private val reply_stop : enum StopReason
+    private val reply_usage : Usage
+    private val reply_raw : encoding.json.JsonValue
+
+    /#
+    @param message  The assistant's message.
+    @param stop     Why it stopped.
+    @param usage    The tokens used.
+    @param raw      The provider's own JSON of the reply (`null` when none).
+    #/
+    fn init(message : Message, stop : enum StopReason, usage : Usage, raw : encoding.json.JsonValue) {
+        self.reply_message = message
+        self.reply_stop = stop
+        self.reply_usage = usage
+        self.reply_raw = raw
+    }
+
+    /# @returns The assistant's message. #/
+    fn message() -> Message { return self.reply_message }
+    /# @returns The text of the reply. #/
+    fn text() -> string { return self.reply_message.text() }
+    /# @returns Why it stopped. #/
+    fn stop_reason() -> enum StopReason { return self.reply_stop }
+    /# @returns The tokens used. #/
+    fn usage() -> Usage { return self.reply_usage }
+    /# @returns The provider's own JSON of the reply. #/
+    fn raw() -> encoding.json.JsonValue { return self.reply_raw }
+
+    /# @returns The tool calls the model asks for, in order. #/
+    fn tool_calls() -> array<ToolCall> {
+        var out : array<ToolCall> = []
+        for var b in self.reply_message.blocks() {
+            if b.kind() == BlockKind.TOOL_CALL {
+                out.append(b.call())
+            }
+        }
+        return out
+    }
+
+    /#
+    The reply's text read as JSON: the answer to a structured request (`complete` with a
+    `format`).
+    @returns The value.
+    @throws LlmException  When the text is not JSON.
+    #/
+    fn json() -> encoding.json.JsonValue {
+        try {
+            return encoding.json.parse(self.text())
+        } catch (e : encoding.json.JsonException) {
+            throw LlmException("the reply is not JSON: " + e.to_string())
+        }
+        return encoding.json.json_null()
+    }
+}
+
+/#
+A conversation: a system prompt and its messages, in order.
+@since 1.0
+@example
+    var chat : ai.Chat = ai.Chat(system="Answer in one sentence.")
+    chat.user("What is an actor?")
+#/
+export class Chat {
+    private var system_prompt : string
+    private var chat_messages : array<Message>
+
+    /#
+    @param system  The system prompt; may be empty.
+    #/
+    fn init(system : string = "") {
+        self.system_prompt = system
+        self.chat_messages = []
+    }
+
+    /# @returns The system prompt. #/
+    fn system() -> string { return self.system_prompt }
+    /# @returns The messages, in order. #/
+    fn messages() -> array<Message> { return self.chat_messages }
+
+    /#
+    Adds a user message of text.
+    @param text  The message.
+    #/
+    fn user(text : string) var {
+        self.chat_messages.append(Message(Role.USER, [Block.of_text(text)]))
+    }
+
+    /#
+    Adds a message.
+    @param m  The message.
+    #/
+    fn add(m : Message) var {
+        self.chat_messages.append(m)
+    }
+
+    /#
+    Adds the assistant's reply.
+    @param r  The reply.
+    #/
+    fn append(r : Reply) var {
+        self.chat_messages.append(r.message())
+    }
+
+    /#
+    Adds the results of the tool calls of the last reply, in one user message (the
+    model APIs want every result of a turn together).
+    @param results  The results, each tied to its call (`ToolResult.call_id`).
+    #/
+    fn tool_results(results : array<ToolResult>) var {
+        var blocks : array<Block> = []
+        for var r in results {
+            blocks.append(Block.of_result(r))
+        }
+        self.chat_messages.append(Message(Role.USER, blocks))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tools.
+// ---------------------------------------------------------------------------
+
+/#
+A tool the model may call: a name, a description, the schema of its arguments, and `call`.
+`ToolBase` holds the name, the description and the schemas; a tool of one's own extends it
+and overrides `call`, or implements this interface and keeps them itself.
+@since 1.0
+#/
+export interface Tool {
+    /# @returns The name the model calls it by (letters, digits, `_`, `-`). #/
+    fn name() -> string
+    /# @returns What it does and when to use it, for the model. #/
+    fn description() -> string
+    /# @returns The schema of its arguments: an object. #/
+    fn input_schema() -> ai.schema.Schema
+    /# @returns The schema of its JSON results, when it declares one. #/
+    fn output_schema() -> ai.schema.Schema
+    /# @returns `true` when the tool declares the schema of its results. #/
+    fn has_output_schema() -> bool
+
+    /#
+    Runs the tool. The arguments are already checked against `input_schema()`. It is `var`:
+    a tool may keep state (a connection to an MCP server, a counter).
+    @param args  The arguments (a JSON object).
+    @returns     The result; `ToolResult.error(...)` tells the model it failed.
+    #/
+    fn call(args : encoding.json.JsonValue) var -> ToolResult
+}
+
+/#
+What describes a tool to a model, as values: what a call carries across actors or to a service,
+where the `Tool` itself stays with its code (`ToolBase.spec`, `tool_specs`).
+@field name           The name the model calls it by.
+@field description    What it does and when to use it.
+@field input_schema   The JSON schema of its arguments, as JSON text.
+@field output_schema  The JSON schema of its results, as JSON text; `""` when it declares none.
+@field read_only      It changes nothing.
+@field destructive    It may change or delete what it reaches; a tool not marked is.
+@field may_repeat     Doing it again is safe: a call replayed has the effect of one, so a
+                      caller may retry it (`@effect may-repeat`).
+@since 1.0
+#/
+export struct ToolSpec {
+    name : string,
+    description : string,
+    input_schema : string,
+    output_schema : string,
+    read_only : bool,
+    destructive : bool,
+    may_repeat : bool
+}
+
+// The description of the tool `t`, with its marks.
+fn __spec_with(t : Tool, read_only : bool, destructive : bool, may_repeat : bool) -> struct ToolSpec {
+    var spec : struct ToolSpec = {
+        name: t.name(),
+        description: t.description(),
+        input_schema: encoding.json.stringify(t.input_schema().to_json()),
+        output_schema: "",
+        read_only: read_only,
+        destructive: destructive,
+        may_repeat: may_repeat
+    }
+    if t.has_output_schema() {
+        spec.output_schema = encoding.json.stringify(t.output_schema().to_json())
+    }
+    return spec
+}
+
+/#
+The tools that the messages of an actor interface make, read from the schema file `koloq`
+writes for its module (`schema/<module>.json` of the package's `.kqp`, or of
+`target/<profile>/` when it is built): one `ToolSpec` per message, its name the message's, its
+description the message's doc comment, its schemas those of its parameters and of its result,
+its marks those of its `@effect` tag. The package asks for the file with `schemas = true` in its
+`[package]`; nothing runs to make it.
+@param schema_file  The schema file.
+@param interface_name  The actor interface, by its qualified name (`media.Player`).
+@returns            The descriptions, in the order of the interface's messages.
+@throws LlmException  When the file is missing (the message says to add `schemas = true`), is
+                      not a schema file, or does not describe `interface_name`.
+@since 1.0
+#/
+export fn tool_specs(schema_file : string, interface_name : string) -> array<struct ToolSpec> {
+    if not fs.is_file(schema_file) {
+        throw LlmException("no schema file " + schema_file + ": the package writes one when its koloq.toml has schemas = true in [package]")
+    }
+    var doc : encoding.json.JsonValue = encoding.json.json_null()
+    try {
+        doc = encoding.json.parse(io.file.read_file(schema_file))
+    } catch (e : root.Exception) {
+        throw LlmException(schema_file + " is not a schema file: " + e.message)
+    }
+    if not doc.is_object() or not doc.has("format") or not doc.has("interfaces") {
+        throw LlmException(schema_file + " is not a schema file")
+    }
+    if doc["format"].as_int() != 1 {
+        throw LlmException(schema_file + ": format " + encoding.json.stringify(doc["format"]) + ", this library reads format 1")
+    }
+    var all : encoding.json.JsonValue = doc["interfaces"]
+    var i : int32 = 0
+    while i < all.len() {
+        var it : encoding.json.JsonValue = all[i]
+        if it["name"].as_string() == interface_name {
+            var specs : array<struct ToolSpec> = []
+            var messages : encoding.json.JsonValue = it["messages"]
+            var k : int32 = 0
+            while k < messages.len() {
+                var m : encoding.json.JsonValue = messages[k]
+                var spec : struct ToolSpec = {
+                    name: m["name"].as_string(),
+                    description: m["description"].as_string(),
+                    input_schema: encoding.json.stringify(m["input"]),
+                    output_schema: "",
+                    read_only: m["read_only"].as_bool(),
+                    destructive: m["destructive"].as_bool(),
+                    may_repeat: m.has("may_repeat") and m["may_repeat"].as_bool()
+                }
+                if m.has("output") {
+                    spec.output_schema = encoding.json.stringify(m["output"])
+                }
+                specs.append(spec)
+                k = k + 1
+            }
+            return specs
+        }
+        i = i + 1
+    }
+    throw LlmException(schema_file + " describes no actor interface " + interface_name)
+}
+
+/#
+A `Tool` that holds its name, description and schemas, given to `init` and
+`set_output_schema`. A subclass overrides `call`; built as it is, a `ToolBase` is a tool the
+model may be offered and that does nothing.
+@since 1.0
+#/
+export class ToolBase implements Tool {
+    private val tool_name : string
+    private val tool_description : string
+    private val tool_input : ai.schema.Schema
+    private var tool_output : ai.schema.Schema
+    private var has_output : bool
+    private var hint_read_only : bool
+    private var hint_destructive : bool
+    private var hint_may_repeat : bool
+
+    /#
+    @param name         The name the model calls it by (letters, digits, `_`, `-`).
+    @param description  What it does and when to use it, for the model.
+    @param input        The schema of its arguments: an object.
+    #/
+    fn init(name : string, description : string, input : ai.schema.Schema) {
+        self.tool_name = name
+        self.tool_description = description
+        self.tool_input = input
+        self.tool_output = ai.schema.object()
+        self.has_output = false
+        self.hint_read_only = false
+        self.hint_destructive = true
+        self.hint_may_repeat = false
+    }
+
+    /# @returns The name. #/
+    fn name() -> string { return self.tool_name }
+    /# @returns The description. #/
+    fn description() -> string { return self.tool_description }
+    /# @returns The schema of the arguments. #/
+    fn input_schema() -> ai.schema.Schema { return self.tool_input }
+    /# @returns The schema of its JSON results, when it declares one (`set_output_schema`). #/
+    fn output_schema() -> ai.schema.Schema { return self.tool_output }
+    /# @returns `true` when the tool declares the schema of its results. #/
+    fn has_output_schema() -> bool { return self.has_output }
+
+    /#
+    Declares the schema of its JSON results (`ToolResult.json`); an MCP server gives it as
+    the tool's `outputSchema`, and the result's value as `structuredContent`.
+    @param output  The schema: an object.
+    #/
+    fn set_output_schema(output : ai.schema.Schema) var {
+        self.tool_output = output
+        self.has_output = true
+    }
+
+    /#
+    Says what the tool does to what it reaches, for whoever offers it: an MCP server gives these
+    as its `readOnlyHint`, `destructiveHint` and, when `may_repeat`, `idempotentHint`. A tool not
+    told is not read-only, is destructive, and is not safe to repeat.
+    @param read_only    It changes nothing.
+    @param destructive  It may change or delete what it reaches (meaningless when `read_only`).
+    @param may_repeat   Doing it again is safe: a call replayed has the effect of one, so a
+                        caller may retry it (`@effect may-repeat`).
+    #/
+    fn set_hints(read_only : bool, destructive : bool, may_repeat : bool = false) var {
+        self.hint_read_only = read_only
+        self.hint_destructive = destructive
+        self.hint_may_repeat = may_repeat
+    }
+
+    /# @returns `true` when the tool changes nothing (`set_hints`). #/
+    fn is_read_only() -> bool { return self.hint_read_only }
+
+    /# @returns `true` when the tool may change or delete what it reaches; the default. #/
+    fn is_destructive() -> bool { return self.hint_destructive }
+
+    /# @returns `true` when doing it again is safe (`set_hints`); not by default. #/
+    fn may_repeat() -> bool { return self.hint_may_repeat }
+
+    /# @returns What describes the tool to a model, as values: what crosses to another actor or a service, the tool itself staying here. #/
+    fn spec() -> struct ToolSpec {
+        return __spec_with(self, self.hint_read_only, self.hint_destructive, self.hint_may_repeat)
+    }
+
+    /#
+    Runs the tool: a subclass overrides it,
+    `override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult`.
+    @param args  The arguments (a JSON object).
+    @returns     `ToolResult.error(...)`: this tool does nothing.
+    #/
+    fn call(args : encoding.json.JsonValue) var -> ToolResult {
+        return ToolResult.error("the tool " + self.tool_name + " does nothing")
+    }
+}
+
+/#
+The tools of a call, by name.
+@since 1.0
+#/
+export class Toolbox {
+    private var box : array<Tool>
+
+    /# An empty toolbox. #/
+    fn init() {
+        self.box = []
+    }
+
+    /#
+    Adds a tool; a tool of the same name is replaced.
+    @param t  The tool.
+    #/
+    fn add(t : Tool) var {
+        var kept : array<Tool> = []
+        for var x in self.box {
+            if x.name() != t.name() {
+                kept.append(x)
+            }
+        }
+        kept.append(t)
+        self.box = kept
+    }
+
+    /# @param tools The tools to add. #/
+    fn add_all(tools : array<Tool>) var {
+        for var t in tools {
+            self.add(t)
+        }
+    }
+
+    /# @param name A name. @returns `true` when a tool has it. #/
+    fn has(name : string) -> bool {
+        for var t in self.box {
+            if t.name() == name { return true }
+        }
+        return false
+    }
+
+    /# @param name A name. @returns The tool. @throws LlmException When none has it. #/
+    fn get(name : string) -> Tool {
+        for var t in self.box {
+            if t.name() == name { return t }
+        }
+        throw LlmException("no tool named " + name)
+    }
+
+    /# @returns The tools, in the order they were added. #/
+    fn tools() -> array<Tool> { return self.box }
+
+    /# @returns `true` when there is none. #/
+    fn is_empty() -> bool { return self.box.len() == 0 }
+}
+
+// ---------------------------------------------------------------------------
+// The model.
+// ---------------------------------------------------------------------------
+
+/#
+The settings of one call.
+@field max_tokens   The most tokens the reply may have.
+@field temperature  Sampling temperature; a negative value leaves the provider's default.
+@since 1.0
+#/
+export struct Settings {
+    max_tokens : int32,
+    temperature : float64
+}
+
+/# @returns The default settings: 4096 tokens, the provider's temperature. @since 1.0 #/
+export fn settings() -> struct Settings {
+    return { max_tokens: 4096, temperature: -1.0 }
+}
+
+/#
+A language model. A provider's package implements it: `complete_with`, `stream_with` and
+`name`; the other forms of `complete` and `stream`, an extension on every model, come down to
+those. A call may change the model (a provider counts, waits out a rate limit, a mock moves
+along its script), so the calls are `var`: hold a model in a `var`, pass it as a `var`
+parameter.
+@since 1.0
+#/
+export interface Model {
+    /# @returns The model's name, as the provider calls it. #/
+    fn name() -> string
+
+    /#
+    The core call a provider implements.
+    @param chat      The conversation.
+    @param tools     The tools the model may call (an empty toolbox: none).
+    @param format    The schema of a structured answer, or empty for free text.
+    @param settings  The call's settings.
+    @returns         The reply.
+    @throws LlmException  On any failure of the call.
+    #/
+    fn complete_with(chat : Chat, tools : Toolbox, format : array<ai.schema.Schema>, settings : struct Settings) var -> Reply
+
+    /#
+    The core streaming call a provider implements; a provider that cannot stream throws
+    `LlmException`.
+    @param chat      The conversation.
+    @param tools     The tools the model may call.
+    @param settings  The call's settings.
+    @returns         The stream.
+    @throws LlmException  On a failure before the stream starts.
+    #/
+    fn stream_with(chat : Chat, tools : Toolbox, settings : struct Settings) var -> Stream
+}
+
+/#
+The short forms of a call, on every `Model`: each comes down to `complete_with` or
+`stream_with` with the default settings.
+#/
+export extension<model : M isfrom Model> {
+    /# @param chat The conversation. @returns The reply. @throws LlmException On failure. #/
+    fn complete(chat : Chat) -> Reply {
+        return model.complete_with(chat, Toolbox(), [], settings())
+    }
+
+    /#
+    A structured answer: the reply's `json()` follows `format`.
+    @param chat    The conversation.
+    @param format  The schema of the answer.
+    @returns       The reply.
+    @throws LlmException  On failure.
+    #/
+    fn complete(chat : Chat, format : ai.schema.Schema) -> Reply {
+        return model.complete_with(chat, Toolbox(), [format], settings())
+    }
+
+    /#
+    A call with tools: the reply may ask for tool calls (see `run_tools`).
+    @param chat   The conversation.
+    @param tools  The tools.
+    @returns      The reply.
+    @throws LlmException  On failure.
+    #/
+    fn complete(chat : Chat, tools : Toolbox) -> Reply {
+        return model.complete_with(chat, tools, [], settings())
+    }
+
+    /# @param chat The conversation. @returns The stream. @throws LlmException On failure. #/
+    fn stream(chat : Chat) -> Stream {
+        return model.stream_with(chat, Toolbox(), settings())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming.
+// ---------------------------------------------------------------------------
+
+/# What a stream event says. @since 1.0 #/
+export enum EventKind {
+    TEXT,
+    THINKING,
+    TOOL_CALL_START,
+    TOOL_INPUT_DELTA,
+    STOP
+}
+
+/#
+One event of a stream, normalized across providers.
+@field kind       What it says.
+@field text       TEXT, THINKING: the new text; TOOL_INPUT_DELTA: a piece of the arguments' JSON.
+@field tool_id    TOOL_CALL_START, TOOL_INPUT_DELTA: the call's id.
+@field tool_name  TOOL_CALL_START: the tool's name.
+@since 1.0
+#/
+export struct Event {
+    kind : enum EventKind,
+    text : string,
+    tool_id : string,
+    tool_name : string
+}
+
+/#
+A reply that arrives piece by piece. A provider subclasses it: `next_event` gives the
+next event (and `false` at the end), `finish` the whole reply. Read it with `events()` or
+`text()`, then take `reply()`; `close()` stops it early.
+@since 1.0
+#/
+export abstract class Stream implements root.Closeable {
+    private var done : bool
+    private var final_reply : array<Reply>
+
+    /# Builds the base. #/
+    fn init() {
+        self.done = false
+        self.final_reply = []
+    }
+
+    /#
+    The next event, which each provider gives.
+    @param out  Where to put the event (index 0).
+    @returns    `false` at the end of the stream.
+    #/
+    abstract fn next_event(var out : array<struct Event>) var -> bool
+
+    /#
+    The whole reply, which each provider gives; called once, at the end.
+    @returns The reply.
+    #/
+    abstract fn finish() -> Reply
+
+    /#
+    Stops the stream, for a provider to override (it closes its connection): the next
+    `next_event` gives `false`, and `reply()` is what arrived so far. Idempotent.
+    #/
+    virtual fn close() var {
+    }
+
+    /# @returns The events, as they arrive. #/
+    fn events() var -> iterator<struct Event> {
+        var slot : array<struct Event> = [{ kind: EventKind.STOP, text: "", tool_id: "", tool_name: "" }]
+        while not self.done and self.next_event(slot) {
+            yield slot[0]
+        }
+        self.__end()
+        return
+    }
+
+    /# @returns The text, a fragment at a time, as it arrives. #/
+    fn text() var -> iterator<string> {
+        for var ev in self.events() {
+            if ev.kind == EventKind.TEXT {
+                yield ev.text
+            }
+        }
+        return
+    }
+
+    /#
+    The whole reply: reads what is left of the stream first.
+    @returns The reply.
+    #/
+    fn reply() var -> Reply {
+        if self.final_reply.len() == 0 {
+            for var ev in self.events() {
+            }
+        }
+        return self.final_reply[0]
+    }
+
+    private fn __end() var {
+        if not self.done {
+            self.done = true
+            self.final_reply = [self.finish()]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The tool loop.
+// ---------------------------------------------------------------------------
+
+/#
+Runs a call and its tool calls until the model answers without one, or `max_turns`
+calls were made. Each turn's calls are run together, their results sent back in one
+message; arguments that do not fit a tool's schema, an unknown tool, or an exception of
+`call` become an error result for the model, not an exception here. The chat gets every
+message of the exchange.
+@param model      The model.
+@param chat       The conversation; the exchange is appended to it.
+@param tools      The tools.
+@param max_turns  The most model calls.
+@returns          The last reply.
+@throws LlmException  On a failure of a model call, or when `max_turns` calls still end
+                      with tool calls.
+@example
+    var reply : ai.Reply = ai.run_tools(model, chat, tools, max_turns=8)
+#/
+export fn run_tools(var model : Model, var chat : Chat, tools : Toolbox, max_turns : int32 = 8) -> Reply {
+    var turn : int32 = 0
+    while turn < max_turns {
+        var reply : Reply = model.complete(chat, tools)
+        chat.append(reply)
+        var calls : array<ToolCall> = reply.tool_calls()
+        if calls.len() == 0 {
+            return reply
+        }
+        var results : array<ToolResult> = []
+        for var c in calls {
+            var r : ToolResult = __run_one(tools, c)
+            r.set_call_id(c.id())
+            results.append(r)
+        }
+        chat.tool_results(results)
+        turn = turn + 1
+    }
+    throw LlmException("the model still calls tools after " + max_turns.to_string() + " turns")
+}
+
+fn __run_one(tools : Toolbox, c : ToolCall) -> ToolResult {
+    if not tools.has(c.name()) {
+        return ToolResult.error("no tool named " + c.name())
+    }
+    var t : Tool = tools.get(c.name())
+    var problem : string = t.input_schema().validate(c.args())
+    if problem.len() > 0 {
+        return ToolResult.error("invalid arguments: " + problem)
+    }
+    try {
+        return t.call(c.args())
+    } catch (e : root.Exception) {
+        return ToolResult.error("the tool failed: " + e.message)
+    }
+    return ToolResult.error("the tool failed")
+}

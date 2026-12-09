@@ -1,0 +1,941 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// encoding.toml: parsing TOML text into a TomlValue.
+module encoding.toml
+
+import root
+import convert
+import math
+import time
+import datetime
+
+// ---------------------------------------------------------------------------
+// Parsing.
+// ---------------------------------------------------------------------------
+
+const INF_BITS : uint64 = 0x7FF0_0000_0000_0000
+const NEG_INF_BITS : uint64 = 0xFFF0_0000_0000_0000
+const NAN_BITS : uint64 = 0x7FF8_0000_0000_0000
+
+fn _is_digit(c : string) -> bool {
+    return c >= "0" and c <= "9"
+}
+
+fn _is_radix_digit(c : string, radix : int32) -> bool {
+    if radix == 16 {
+        if _is_digit(c) {
+            return true
+        }
+        if c >= "a" and c <= "f" {
+            return true
+        }
+        return c >= "A" and c <= "F"
+    }
+    if radix == 8 {
+        return c >= "0" and c <= "7"
+    }
+    return c == "0" or c == "1"
+}
+
+// Space/tab only (TOML treats newlines as significant).
+fn _is_ws(c : string) -> bool {
+    return c == " " or c == "\t"
+}
+
+// The scanning loops read one `char` at a time (`text[p]`), never a one-character
+// slice: a slice allocates a string, and its comparison is a string comparison,
+// both a cost per character scanned.
+fn _skip_ws(text : string, var pos : array<int32>) {
+    var n : int32 = text.len()
+    var p : int32 = pos[0]
+    while p < n and (text[p] == ' ' or text[p] == '\t') {
+        p = p + 1
+    }
+    pos[0] = p
+}
+
+fn _skip_to_eol(text : string, var pos : array<int32>) {
+    var n : int32 = text.len()
+    var p : int32 = pos[0]
+    while p < n and text[p] != '\n' {
+        p = p + 1
+    }
+    pos[0] = p
+}
+
+// Whitespace, newlines, and comments - used inside arrays/inline containers that
+// may span multiple lines.
+fn _skip_ws_nl_comments(text : string, var pos : array<int32>) {
+    var n : int32 = text.len()
+    var going : bool = true
+    while going {
+        going = false
+        var p : int32 = pos[0]
+        while p < n {
+            var c : char = text[p]
+            if c == ' ' or c == '\t' or c == '\n' or c == '\r' {
+                p = p + 1
+            } else {
+                break
+            }
+        }
+        pos[0] = p
+        if p < n and text[p] == '#' {
+            _skip_to_eol(text, pos)
+            going = true
+        }
+    }
+}
+
+fn _strip_underscores(s : string) -> string {
+    if s.find("_") < 0 {
+        return s
+    }
+    var out : string = ""
+    var n : int32 = s.len()
+    var i : int32 = 0
+    while i < n {
+        var c : string = s[i:i + 1]
+        if c != "_" {
+            out = out + c
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn _expect_char(text : string, var pos : array<int32>, c : string) {
+    var n : int32 = text.len()
+    if pos[0] >= n or text[pos[0]:pos[0] + 1] != c {
+        throw TomlException("expected '" + c + "'")
+    }
+    pos[0] = pos[0] + 1
+}
+
+// After a value/header, only whitespace, an optional comment, then EOL/EOF may follow.
+fn _expect_eol_or_comment(text : string, var pos : array<int32>) {
+    _skip_ws(text, pos)
+    var n : int32 = text.len()
+    if pos[0] >= n {
+        return
+    }
+    var c : string = text[pos[0]:pos[0] + 1]
+    if c == "#" {
+        _skip_to_eol(text, pos)
+        return
+    }
+    if c == "\n" {
+        return
+    }
+    if c == "\r" {
+        return
+    }
+    throw TomlException("expected the end of the line")
+}
+
+// The escape whose letter is at `pos` (just after the backslash), decoded; `pos` moves
+// past it. TOML 1.0: \b \t \n \f \r \" \\ and \uXXXX, \UXXXXXXXX (a Unicode scalar
+// value); any other is an error.
+fn _escape(text : string, var pos : array<int32>) -> string {
+    var e : string = text[pos[0]:pos[0] + 1]
+    pos[0] = pos[0] + 1
+    if e == "\"" {
+        return "\""
+    }
+    if e == "\\" {
+        return "\\"
+    }
+    if e == "n" {
+        return "\n"
+    }
+    if e == "t" {
+        return "\t"
+    }
+    if e == "r" {
+        return "\r"
+    }
+    if e == "b" {
+        return "\b"
+    }
+    if e == "f" {
+        return "\f"
+    }
+    if e == "u" or e == "U" {
+        var count : int32 = 4
+        if e == "U" {
+            count = 8
+        }
+        var ok : bool = pos[0] + count <= text.len()
+        var k : int32 = 0
+        while ok and k < count {
+            ok = _is_radix_digit(text[pos[0] + k:pos[0] + k + 1], 16)
+            k = k + 1
+        }
+        if not ok {
+            throw TomlException("\\" + e + " needs {count} hexadecimal digits")
+        }
+        var code : int64 = text[pos[0]:pos[0] + count].parse_int_radix(16)
+        if (code >= 55_296 and code <= 57_343) or code > 1_114_111 {
+            throw TomlException("\\" + e + text[pos[0]:pos[0] + count] + " is not a Unicode scalar value")
+        }
+        pos[0] = pos[0] + count
+        return cast<string>(cast<char>(cast<uint32>(code)))
+    }
+    throw TomlException("unknown escape \\" + e)
+}
+
+fn _parse_basic_string(text : string, var pos : array<int32>) -> string {
+    var n : int32 = text.len()
+    pos[0] = pos[0] + 1
+    // The runs without an escape are copied whole (one substring each), the parts
+    // joined at the end: never one concatenation per character.
+    var parts : array<string> = []
+    var run : int32 = pos[0]
+    while pos[0] < n {
+        // The run itself, on a local index.
+        var q : int32 = pos[0]
+        while q < n and text[q] != '"' and text[q] != '\n' and text[q] != '\\' {
+            q = q + 1
+        }
+        pos[0] = q
+        if q >= n {
+            break
+        }
+        if pos[0] > run {
+            parts.append(text.substring(run, pos[0]))
+        }
+        var c : string = text[pos[0]:pos[0] + 1]
+        if c == "\"" {
+            pos[0] = pos[0] + 1
+            return parts.join("")
+        }
+        if c == "\n" {
+            throw TomlException("a newline in a single-line string")
+        }
+        if c == "\\" {
+            pos[0] = pos[0] + 1
+            if pos[0] >= n {
+                throw TomlException("a string ends with a backslash")
+            }
+            parts.append(_escape(text, pos))
+            run = pos[0]
+        }
+    }
+    throw TomlException("unterminated string")
+}
+
+fn _parse_literal_string(text : string, var pos : array<int32>) -> string {
+    var n : int32 = text.len()
+    pos[0] = pos[0] + 1
+    var start : int32 = pos[0]
+    while pos[0] < n {
+        var c : string = text[pos[0]:pos[0] + 1]
+        if c == "'" {
+            var out : string = text[start:pos[0]]
+            pos[0] = pos[0] + 1
+            return out
+        }
+        if c == "\n" {
+            throw TomlException("a newline in a single-line string")
+        }
+        pos[0] = pos[0] + 1
+    }
+    throw TomlException("unterminated string")
+}
+
+fn _parse_multiline_basic_string(text : string, var pos : array<int32>) -> string {
+    var n : int32 = text.len()
+    pos[0] = pos[0] + 3
+    if pos[0] < n and text[pos[0]:pos[0] + 1] == "\n" {
+        pos[0] = pos[0] + 1
+    } else if pos[0] + 1 < n and text[pos[0]:pos[0] + 2] == "\r\n" {
+        pos[0] = pos[0] + 2
+    }
+    // The runs without an escape are copied whole (one slice each), the parts
+    // joined at the end: never one concatenation per character.
+    var parts : array<string> = []
+    var run : int32 = pos[0]
+    while pos[0] < n {
+        var c : char = text.char_at(pos[0])
+        if c == '"' and pos[0] + 3 <= n and text[pos[0]:pos[0] + 3] == "\"\"\"" {
+            parts.append(text[run:pos[0]])
+            pos[0] = pos[0] + 3
+            return parts.join("")
+        }
+        if c == '\\' {
+            parts.append(text[run:pos[0]])
+            pos[0] = pos[0] + 1
+            if pos[0] >= n {
+                throw TomlException("a string ends with a backslash")
+            }
+            var e : string = text[pos[0]:pos[0] + 1]
+            if e == " " or e == "\t" or e == "\n" or e == "\r" {
+                // A line-ending backslash: the blanks and line ends that follow go.
+                var q : int32 = pos[0]
+                while q < n and (text[q:q + 1] == " " or text[q:q + 1] == "\t") {
+                    q = q + 1
+                }
+                if q >= n or not (text[q:q + 1] == "\n" or text[q:q + 1] == "\r") {
+                    throw TomlException("a backslash followed by blanks must end the line")
+                }
+                while q < n and (text[q:q + 1] == " " or text[q:q + 1] == "\t" or text[q:q + 1] == "\n" or text[q:q + 1] == "\r") {
+                    q = q + 1
+                }
+                pos[0] = q
+            } else {
+                parts.append(_escape(text, pos))
+            }
+            run = pos[0]
+        } else {
+            pos[0] = pos[0] + 1
+        }
+    }
+    throw TomlException("unterminated multi-line string")
+}
+
+fn _parse_multiline_literal_string(text : string, var pos : array<int32>) -> string {
+    var n : int32 = text.len()
+    pos[0] = pos[0] + 3
+    if pos[0] < n and text[pos[0]:pos[0] + 1] == "\n" {
+        pos[0] = pos[0] + 1
+    } else if pos[0] + 1 < n and text[pos[0]:pos[0] + 2] == "\r\n" {
+        pos[0] = pos[0] + 2
+    }
+    var start : int32 = pos[0]
+    while pos[0] < n {
+        if pos[0] + 3 <= n and text[pos[0]:pos[0] + 3] == "'''" {
+            var out : string = text[start:pos[0]]
+            pos[0] = pos[0] + 3
+            return out
+        }
+        pos[0] = pos[0] + 1
+    }
+    throw TomlException("unterminated multi-line string")
+}
+
+fn _parse_key_segment(text : string, var pos : array<int32>) -> string {
+    var n : int32 = text.len()
+    if pos[0] >= n {
+        throw TomlException("expected a key")
+    }
+    var c : string = text[pos[0]:pos[0] + 1]
+    if c == "\"" {
+        return _parse_basic_string(text, pos)
+    }
+    if c == "'" {
+        return _parse_literal_string(text, pos)
+    }
+    var start : int32 = pos[0]
+    var p : int32 = start
+    while p < n and _is_bare_key_code(cast<uint32>(text[p])) {
+        p = p + 1
+    }
+    pos[0] = p
+    if pos[0] == start {
+        throw TomlException("expected a key")
+    }
+    return text[start:pos[0]]
+}
+
+// The segments of a dotted key; the offset of each is appended to `offsets`.
+fn _parse_dotted_key(text : string, var pos : array<int32>, var offsets : array<int32>) -> array<string> {
+    var keys : array<string> = []
+    var going : bool = true
+    while going {
+        _skip_ws(text, pos)
+        offsets.append(pos[0])
+        var seg : string = _parse_key_segment(text, pos)
+        keys.append(seg)
+        _skip_ws(text, pos)
+        var n : int32 = text.len()
+        if pos[0] < n and text[pos[0]:pos[0] + 1] == "." {
+            pos[0] = pos[0] + 1
+        } else {
+            going = false
+        }
+    }
+    return keys
+}
+
+fn _is_digit4(text : string, start : int32) -> bool {
+    var n : int32 = text.len()
+    if start + 4 > n {
+        return false
+    }
+    var i : int32 = 0
+    while i < 4 {
+        if not _is_digit(text[start + i:start + i + 1]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn _looks_like_datetime(text : string, start : int32) -> bool {
+    var n : int32 = text.len()
+    if start + 10 <= n and _is_digit4(text, start) and text[start + 4:start + 5] == "-" {
+        return true
+    }
+    if start + 3 <= n {
+        var d0 : string = text[start:start + 1]
+        var d1 : string = text[start + 1:start + 2]
+        if _is_digit(d0) and _is_digit(d1) and text[start + 2:start + 3] == ":" {
+            return true
+        }
+    }
+    return false
+}
+
+fn _frac_to_micros(frac : string) -> int32 {
+    var s : string = frac
+    if s.len() == 0 {
+        return 0
+    }
+    while s.len() < 6 {
+        s = s + "0"
+    }
+    if s.len() > 6 {
+        s = s[0:6]
+    }
+    return s.parse_int32()
+}
+
+// A date-time; `form[0]` is set to its `TomlDateTimeForm` ordinal.
+fn _parse_datetime(text : string, var pos : array<int32>, var form : array<int32>) -> datetime.DateTime {
+    var n : int32 = text.len()
+    var has_date : bool = false
+    var year : int32 = 1970
+    var month : int32 = 1
+    var day : int32 = 1
+    if pos[0] + 10 <= n and _is_digit4(text, pos[0]) and text[pos[0] + 4:pos[0] + 5] == "-" {
+        year = text[pos[0]:pos[0] + 4].parse_int32()
+        month = text[pos[0] + 5:pos[0] + 7].parse_int32()
+        day = text[pos[0] + 8:pos[0] + 10].parse_int32()
+        pos[0] = pos[0] + 10
+        has_date = true
+    }
+
+    var has_time : bool = false
+    var hour : int32 = 0
+    var minute : int32 = 0
+    var second : int32 = 0
+    var micro : int32 = 0
+
+    if has_date {
+        if pos[0] < n {
+            var sep : string = text[pos[0]:pos[0] + 1]
+            if sep == "T" or sep == "t" or sep == " " {
+                if pos[0] + 3 < n and _is_digit(text[pos[0] + 1:pos[0] + 2]) and _is_digit(text[pos[0] + 2:pos[0] + 3]) and text[pos[0] + 3:pos[0] + 4] == ":" {
+                    pos[0] = pos[0] + 1
+                    has_time = true
+                }
+            }
+        }
+    } else {
+        has_time = true
+    }
+
+    if has_time {
+        hour = text[pos[0]:pos[0] + 2].parse_int32()
+        minute = text[pos[0] + 3:pos[0] + 5].parse_int32()
+        second = text[pos[0] + 6:pos[0] + 8].parse_int32()
+        pos[0] = pos[0] + 8
+        if pos[0] < n and text[pos[0]:pos[0] + 1] == "." {
+            pos[0] = pos[0] + 1
+            var fstart : int32 = pos[0]
+            while pos[0] < n and _is_digit(text[pos[0]:pos[0] + 1]) {
+                pos[0] = pos[0] + 1
+            }
+            micro = _frac_to_micros(text[fstart:pos[0]])
+        }
+    }
+
+    var zone : datetime.TimeZone = datetime.TimeZone.utc()
+    if not has_date {
+        form[0] = 3
+    } else if not has_time {
+        form[0] = 2
+    } else {
+        form[0] = 1
+    }
+    if has_date and has_time and pos[0] < n {
+        var oc : string = text[pos[0]:pos[0] + 1]
+        if oc == "Z" or oc == "z" {
+            form[0] = 0
+            pos[0] = pos[0] + 1
+        } else if oc == "+" or oc == "-" {
+            form[0] = 0
+            var sign : int32 = 1
+            if oc == "-" {
+                sign = -1
+            }
+            pos[0] = pos[0] + 1
+            var oh : int32 = text[pos[0]:pos[0] + 2].parse_int32()
+            pos[0] = pos[0] + 3
+            var om : int32 = text[pos[0]:pos[0] + 2].parse_int32()
+            pos[0] = pos[0] + 2
+            var total : int64 = cast<int64>(oh) * 3600 + cast<int64>(om) * 60
+            if sign < 0 {
+                total = -total
+            }
+            zone = datetime.TimeZone(time.Duration.from_seconds(total), "")
+        }
+    }
+
+    var date : datetime.Date = datetime.Date(year, month, day)
+    var tm : datetime.Time = datetime.Time(hour, minute, second, micro)
+    return datetime.DateTime(date, tm, zone)
+}
+
+fn _parse_number(text : string, var pos : array<int32>) -> TomlValue {
+    var n : int32 = text.len()
+    var start : int32 = pos[0]
+    var neg : bool = false
+    if pos[0] < n {
+        var c0 : string = text[pos[0]:pos[0] + 1]
+        if c0 == "+" or c0 == "-" {
+            neg = c0 == "-"
+            pos[0] = pos[0] + 1
+        }
+    }
+    if pos[0] + 3 <= n and text[pos[0]:pos[0] + 3] == "inf" {
+        pos[0] = pos[0] + 3
+        if neg {
+            return toml_float(math.float64_from_bits(NEG_INF_BITS))
+        }
+        return toml_float(math.float64_from_bits(INF_BITS))
+    }
+    if pos[0] + 3 <= n and text[pos[0]:pos[0] + 3] == "nan" {
+        pos[0] = pos[0] + 3
+        return toml_float(math.float64_from_bits(NAN_BITS))
+    }
+    if not neg and pos[0] + 1 < n and text[pos[0]:pos[0] + 1] == "0" {
+        var p1 : string = text[pos[0] + 1:pos[0] + 2]
+        if p1 == "x" or p1 == "o" or p1 == "b" {
+            var radix : int32 = 16
+            if p1 == "o" {
+                radix = 8
+            } else if p1 == "b" {
+                radix = 2
+            }
+            pos[0] = pos[0] + 2
+            var dstart : int32 = pos[0]
+            while pos[0] < n and (_is_radix_digit(text[pos[0]:pos[0] + 1], radix) or text[pos[0]:pos[0] + 1] == "_") {
+                pos[0] = pos[0] + 1
+            }
+            var digits : string = _strip_underscores(text[dstart:pos[0]])
+            return toml_int(digits.parse_int_radix(radix))
+        }
+    }
+    var is_float : bool = false
+    var going : bool = true
+    var p : int32 = pos[0]
+    while going and p < n {
+        var c : char = text[p]
+        if (c >= '0' and c <= '9') or c == '_' {
+            p = p + 1
+        } else if c == '.' or c == 'e' or c == 'E' {
+            is_float = true
+            p = p + 1
+        } else if (c == '+' or c == '-') and p > start {
+            p = p + 1
+        } else {
+            going = false
+        }
+    }
+    pos[0] = p
+    var lit : string = _strip_underscores(text[start:pos[0]])
+    // Not a number (a bare word such as `abc`, an empty literal): the document is not
+    // TOML -- a TomlException, never the conversion's own ConvertException.
+    var out : TomlValue = toml_int(0)
+    var ok : bool = true
+    try {
+        if is_float {
+            out = toml_float(lit.parse_float64())
+        } else {
+            out = toml_int(lit.parse_int64())
+        }
+    } catch (e : root.Exception) {
+        ok = false
+    }
+    if not ok {
+        // The word as written, up to what ends a value.
+        var end : int32 = start
+        while end < n and not _is_ws(text[end:end + 1]) and text[end:end + 1] != "\n" and text[end:end + 1] != "\r" and text[end:end + 1] != "," and text[end:end + 1] != "]" and text[end:end + 1] != "}}" and text[end:end + 1] != "#" {
+            end = end + 1
+        }
+        pos[0] = start
+        throw TomlException("invalid value '" + text[start:end] + "' (a string needs quotes)")
+    }
+    return out
+}
+
+// Navigates/creates nested TABLE nodes for each of `keys`, starting from
+// `container` (must itself be a TABLE), returning the final table. An
+// intermediate segment already holding an ARRAY (of tables, from an earlier
+// [[a.b]]) descends into its LAST element - the standard TOML "super-table"
+// semantics for arrays of tables. A segment colliding with an existing
+// non-table, non-array-of-tables value throws. Declared before _parse_value
+// (which calls it, via _set_dotted, from its inline-table branch): the same
+// declaration-order requirement documented throughout this session applies to
+// free functions as much as to class methods.
+fn _dig_table(var container : TomlValue, keys : array<string>, offsets : array<int32>, var pos : array<int32>) -> TomlValue {
+    var cur : TomlValue = container
+    var n : int32 = keys.len()
+    var i : int32 = 0
+    while i < n {
+        var k : string = keys[i]
+        if cur.has(k) {
+            var existing : TomlValue = cur[k]
+            if existing.is_table() {
+                cur = existing
+            } else if existing.is_array() {
+                var alen : int32 = existing.len()
+                if alen == 0 {
+                    pos[0] = offsets[i]
+                    throw TomlException("'" + k + "' is an empty array, not a table")
+                }
+                var last : TomlValue = existing[alen - 1]
+                if not last.is_table() {
+                    pos[0] = offsets[i]
+                    throw TomlException("'" + k + "' is an array of values, not of tables")
+                }
+                cur = last
+            } else {
+                pos[0] = offsets[i]
+                throw TomlException("'" + k + "' is already defined as a value")
+            }
+        } else {
+            // A table made by a key (`a` of `a.b = 1` or of `[a.b]`) starts at that key.
+            var new_table : TomlValue = toml_table()
+            new_table.src_offset = offsets[i]
+            cur._set_at(k, new_table, offsets[i])
+            cur = new_table
+        }
+        i = i + 1
+    }
+    return cur
+}
+
+// Like _dig_table, but the LAST key names an array-of-tables: navigate/create all
+// but the last segment as tables, then get-or-create an ARRAY at the last key and
+// push+return a fresh TABLE onto it.
+fn _dig_array_table(var container : TomlValue, keys : array<string>, offsets : array<int32>, var pos : array<int32>) -> TomlValue {
+    var n : int32 = keys.len()
+    var parent : TomlValue = _dig_table(container, keys[0:n - 1], offsets[0:n - 1], pos)
+    var last_key : string = keys[n - 1]
+    var arr : TomlValue = toml_array()
+    if parent.has(last_key) {
+        var existing : TomlValue = parent[last_key]
+        if not existing.is_array() {
+            pos[0] = offsets[n - 1]
+            throw TomlException("'" + last_key + "' is already defined as a value")
+        }
+        arr = existing
+    } else {
+        arr.src_offset = offsets[n - 1]
+        parent._set_at(last_key, arr, offsets[n - 1])
+    }
+    var new_table : TomlValue = toml_table()
+    arr.push(new_table)
+    return new_table
+}
+
+fn _set_dotted(var current : TomlValue, keys : array<string>, offsets : array<int32>, value : TomlValue, var pos : array<int32>) {
+    var n : int32 = keys.len()
+    var container : TomlValue = _dig_table(current, keys[0:n - 1], offsets[0:n - 1], pos)
+    var leaf : string = keys[n - 1]
+    if container.has(leaf) {
+        pos[0] = offsets[n - 1]
+        throw TomlException("'" + leaf + "' is defined twice")
+    }
+    container._set_at(leaf, value, offsets[n - 1])
+}
+
+// Parses one TOML value. Arrays and inline tables are handled INLINE (rather than
+// via separate helper functions) so this stays a SINGLE self-recursive function -
+// the declaration dependency sort rejects a cycle across two mutually-recursive
+// free functions (confirmed: an earlier version with separate _parse_array/
+// _parse_inline_table helpers failed with "No matching function for call" once
+// stdext's array@append reparse kicked in - same root cause as encoding.json's
+// own `parse_value`, which documents the identical constraint/fix).
+fn _parse_value(text : string, var pos : array<int32>) -> TomlValue {
+    var n : int32 = text.len()
+    if pos[0] >= n {
+        throw TomlException("expected a value")
+    }
+    var c : string = text[pos[0]:pos[0] + 1]
+    if c == "\n" or c == "\r" or c == "#" or c == "," or c == "]" or c == "}}" {
+        throw TomlException("expected a value")
+    }
+    if c == "\"" {
+        if pos[0] + 3 <= n and text[pos[0]:pos[0] + 3] == "\"\"\"" {
+            return toml_string(_parse_multiline_basic_string(text, pos))
+        }
+        return toml_string(_parse_basic_string(text, pos))
+    }
+    if c == "'" {
+        if pos[0] + 3 <= n and text[pos[0]:pos[0] + 3] == "'''" {
+            return toml_string(_parse_multiline_literal_string(text, pos))
+        }
+        return toml_string(_parse_literal_string(text, pos))
+    }
+    if c == "[" {
+        // Array.
+        var arr : TomlValue = toml_array()
+        pos[0] = pos[0] + 1
+        _skip_ws_nl_comments(text, pos)
+        if pos[0] < n and text[pos[0]:pos[0] + 1] == "]" {
+            pos[0] = pos[0] + 1
+            return arr
+        }
+        var agoing : bool = true
+        while agoing {
+            var estart : int32 = pos[0]
+            var elem : TomlValue = _parse_value(text, pos)
+            elem.src_offset = estart
+            arr.push(elem)
+            _skip_ws_nl_comments(text, pos)
+            if pos[0] >= n {
+                throw TomlException("unterminated array")
+            }
+            var ac : string = text[pos[0]:pos[0] + 1]
+            if ac == "," {
+                pos[0] = pos[0] + 1
+                _skip_ws_nl_comments(text, pos)
+                if pos[0] < n and text[pos[0]:pos[0] + 1] == "]" {
+                    pos[0] = pos[0] + 1
+                    agoing = false
+                }
+            } else if ac == "]" {
+                pos[0] = pos[0] + 1
+                agoing = false
+            } else {
+                throw TomlException("expected ',' or ']' in an array")
+            }
+        }
+        return arr
+    }
+    if c == "{{" {
+        // Inline table.
+        var tbl : TomlValue = toml_table()
+        pos[0] = pos[0] + 1
+        _skip_ws(text, pos)
+        if pos[0] < n and text[pos[0]:pos[0] + 1] == "}" {
+            pos[0] = pos[0] + 1
+            return tbl
+        }
+        var tgoing : bool = true
+        while tgoing {
+            _skip_ws(text, pos)
+            var offsets : array<int32> = []
+            var keys : array<string> = _parse_dotted_key(text, pos, offsets)
+            _skip_ws(text, pos)
+            _expect_char(text, pos, "=")
+            _skip_ws(text, pos)
+            var vstart : int32 = pos[0]
+            var value : TomlValue = _parse_value(text, pos)
+            value.src_offset = vstart
+            _set_dotted(tbl, keys, offsets, value, pos)
+            _skip_ws(text, pos)
+            if pos[0] >= n {
+                throw TomlException("unterminated inline table")
+            }
+            var tc : string = text[pos[0]:pos[0] + 1]
+            if tc == "," {
+                pos[0] = pos[0] + 1
+            } else if tc == "}" {
+                pos[0] = pos[0] + 1
+                tgoing = false
+            } else {
+                throw TomlException("expected ',' or '}}' in an inline table")
+            }
+        }
+        return tbl
+    }
+    if c == "t" {
+        if pos[0] + 4 <= n and text[pos[0]:pos[0] + 4] == "true" {
+            pos[0] = pos[0] + 4
+            return toml_bool(true)
+        }
+        throw TomlException("invalid value (true?)")
+    }
+    if c == "f" {
+        if pos[0] + 5 <= n and text[pos[0]:pos[0] + 5] == "false" {
+            pos[0] = pos[0] + 5
+            return toml_bool(false)
+        }
+        throw TomlException("invalid value (false?)")
+    }
+    if _looks_like_datetime(text, pos[0]) {
+        var form : array<int32> = [0]
+        var dt : TomlValue = toml_datetime(_parse_datetime(text, pos, form))
+        dt.datetime_form_id = form[0]
+        return dt
+    }
+    return _parse_number(text, pos)
+}
+
+/#
+Parses TOML text into a `TomlValue` tree. The root is always a TABLE.
+@param text  The TOML text (v1.0.0).
+@returns     The root table.
+@throws TomlException  If the text is malformed.
+#/
+export fn parse(text : string) -> TomlValue {
+    var pos : array<int32> = [0]
+    var root : TomlValue = toml_table()
+    var failure : string = ""
+    try {
+        root = _parse_document(text, pos)
+    } catch (e : TomlException) {
+        failure = e.message
+    } catch (e : convert.ConvertException) {
+        // a number the helpers refuse (`0xus`): the parser's error, not convert's (found by the parser fuzzing)
+        failure = "not a valid number"
+    } catch (e : datetime.DateTimeException) {
+        // a date or a time out of range (`2023-02-30`): the parser's error, not datetime's
+        failure = "not a valid date or time"
+    }
+    if failure.len() > 0 {
+        var starts : array<int32> = _line_starts(text)
+        var line : int32 = _line_of(starts, pos[0])
+        var column : int32 = pos[0] - starts[line - 1] + 1
+        throw TomlException(failure + " (at line {line}, column {column})", line, column)
+    }
+    _locate(root, _line_starts(text))
+    return root
+}
+
+// The offset of each line's first character in `text`.
+fn _line_starts(text : string) -> array<int32> {
+    var starts : array<int32> = [0]
+    var nl : int32 = text.find("\n")
+    while nl >= 0 {
+        starts.append(nl + 1)
+        nl = text.find("\n", nl + 1)
+    }
+    return starts
+}
+
+// The 1-based line holding the character offset `offset`.
+fn _line_of(starts : array<int32>, offset : int32) -> int32 {
+    var lo : int32 = 0
+    var hi : int32 = starts.len() - 1
+    while lo < hi {
+        var mid : int32 = (lo + hi + 1) / 2
+        if starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    return lo + 1
+}
+
+// Turns the offsets the parser recorded in `v` and below into lines and columns.
+fn _locate(var v : TomlValue, starts : array<int32>) {
+    if v.src_offset >= 0 {
+        v.src_line = _line_of(starts, v.src_offset)
+        v.src_column = v.src_offset - starts[v.src_line - 1] + 1
+    }
+    for var item in v.items {
+        _locate(item, starts)
+    }
+    var i : int32 = 0
+    while i < v.table_keys.len() {
+        var offset : int32 = v.key_offsets[i]
+        if offset >= 0 {
+            var line : int32 = _line_of(starts, offset)
+            v.key_lines[i] = line
+            v.key_columns[i] = offset - starts[line - 1] + 1
+        }
+        _locate(v.table_vals[i], starts)
+        i = i + 1
+    }
+}
+
+// `parse`, `pos` left where an error is found.
+fn _parse_document(text : string, var pos : array<int32>) -> TomlValue {
+    // A carriage return is only allowed as part of a CRLF line end (TOML 1.0).
+    var cr : int32 = text.find("\r")
+    while cr >= 0 {
+        if cr + 1 >= text.len() or text[cr + 1:cr + 2] != "\n" {
+            pos[0] = cr
+            throw TomlException("a carriage return outside a CRLF line end")
+        }
+        cr = text.find("\r", cr + 1)
+    }
+    var root : TomlValue = toml_table()
+    var current : TomlValue = root
+    var n : int32 = text.len()
+    // The `[a.b]` headers met so far: a table is declared once (TOML 1.0). A new
+    // `[[x]]` element forgets the sub-tables of the previous one (`[x.y]` again is
+    // then the new element's).
+    var defined : array<string> = []
+    var unit_sep : string = "\x1f"
+    while pos[0] < n {
+        _skip_ws(text, pos)
+        if pos[0] >= n {
+            break
+        }
+        var c : string = text[pos[0]:pos[0] + 1]
+        if c == "\n" or c == "\r" {
+            pos[0] = pos[0] + 1
+        } else if c == "#" {
+            _skip_to_eol(text, pos)
+        } else if c == "[" {
+            var header_start : int32 = pos[0]
+            var is_array_table : bool = false
+            pos[0] = pos[0] + 1
+            if pos[0] < n and text[pos[0]:pos[0] + 1] == "[" {
+                is_array_table = true
+                pos[0] = pos[0] + 1
+            }
+            _skip_ws(text, pos)
+            var offsets : array<int32> = []
+            var keys : array<string> = _parse_dotted_key(text, pos, offsets)
+            _skip_ws(text, pos)
+            _expect_char(text, pos, "]")
+            if is_array_table {
+                _expect_char(text, pos, "]")
+            }
+            var header : string = keys.join(unit_sep)
+            if is_array_table {
+                var kept : array<string> = []
+                for var d in defined {
+                    if d != header and not d.starts_with(header + unit_sep) {
+                        kept.append(d)
+                    }
+                }
+                defined = kept
+                current = _dig_array_table(root, keys, offsets, pos)
+            } else {
+                for var d in defined {
+                    if d == header {
+                        pos[0] = header_start
+                        throw TomlException("[" + keys.join(".") + "] is defined twice")
+                    }
+                }
+                defined.append(header)
+                current = _dig_table(root, keys, offsets, pos)
+            }
+            // A table defined by its header starts at it.
+            current.src_offset = header_start
+            _expect_eol_or_comment(text, pos)
+        } else {
+            var offsets2 : array<int32> = []
+            var keys2 : array<string> = _parse_dotted_key(text, pos, offsets2)
+            _skip_ws(text, pos)
+            _expect_char(text, pos, "=")
+            _skip_ws(text, pos)
+            var vstart : int32 = pos[0]
+            var value : TomlValue = _parse_value(text, pos)
+            value.src_offset = vstart
+            _set_dotted(current, keys2, offsets2, value, pos)
+            _expect_eol_or_comment(text, pos)
+        }
+    }
+    return root
+}

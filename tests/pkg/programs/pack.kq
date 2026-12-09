@@ -1,0 +1,354 @@
+/*
+`koloq pack` (spec 6.25, chapter 9): the built package of a
+package, a deterministic `.kqp` -- the library part (lib/, resources/, runtime/), the
+program part autonomous (bin/ with the .kqd and resources of its graph), kqp.toml with
+the SHA-256 of every file. The archives are read back with `tar`, as a shell would
+(spec 9.2 rule 5).
+*/
+
+program pack
+
+import fs
+import io.file
+import os
+import test
+import pkgkit
+
+/# Unpacks `archive` into a new directory `dest`. #/
+fn unpack(archive : string, dest : string) {
+    fs.mkdir_all(dest)
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = pkgkit.run_env(["tar", "-xzf", archive, "-C", dest], "", none, [])
+    test.assert_true(r.code == 0, "tar: " + r.both())
+}
+
+/# The entries of `archive`, in its order. #/
+fn entries(archive : string) -> array<string, 0> {
+    var none : map<string, string> = {}
+    var r : pkgkit.Run = pkgkit.run_env(["tar", "-tzf", archive], "", none, [])
+    test.assert_true(r.code == 0, "tar: " + r.both())
+    return r.out_lines()
+}
+
+/# A library `name` with resources, a README and an actor-free body. #/
+fn library(directory : string, name : string, targets : string = "[\"kqs\"]") {
+    pkgkit.write_package(directory, name, "0.1.0", "export fn hello() -> string {{\n    return \"hello from " + name + "\"\n}}", targets, "")
+    pkgkit.write(directory + "/resources/greeting.txt", "hello\n")
+    pkgkit.write(directory + "/README.md", "# " + name + "\n")
+}
+
+fn test_a_library_is_packed_with_its_whole_perimeter() {
+    var base : string = pkgkit.tmp()
+    library(base + "/greet", "greet")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["pack", "-C", base + "/greet"], base + "/home", 0)
+    var archive : string = base + "/greet/target/pack/greet-0.1.0.kqp"
+    test.assert_true(r.err.contains("Packed greet 0.1.0 (release) -> " + archive), r.err)
+    test.assert_true(r.err.contains("sha256:"), r.err)
+    test.assert_false(r.err.contains("keeps debug data"), "release: no note")
+    test.assert_eq<string>(entries(archive).join(","), "kqp.toml,README.md,koloq.toml,lib/greet.kqs,resources/greeting.txt,sbom.cdx.json")
+    unpack(archive, base + "/x")
+    var toml : string = io.file.read_file(base + "/x/kqp.toml")
+    test.assert_true(toml.starts_with("format = 1\n\n[package]\nname = \"greet\"\nversion = \"0.1.0\"\nprofile = \"release\"\n"), toml)
+    test.assert_true(toml.contains("targets = [\"nxl\"]\nprograms = []\nchecksum = \"kqsum2:"), toml)
+    test.assert_true(toml.contains("\n[toolchain]\nversion = \""), toml)
+    test.assert_true(toml.contains("\nabi = \"" + pkgkit.abi_prefix()), toml)
+    test.assert_true(toml.contains("\n[[file]]\npath = \"lib/greet.kqs\"\nsha256 = \""), toml)
+    test.assert_eq<string>(io.file.read_file(base + "/x/resources/greeting.txt"), "hello\n")
+    fs.remove_dir(base, true)
+}
+
+fn test_two_packs_from_two_directories_give_the_same_bytes() {
+    var base : string = pkgkit.tmp()
+    library(base + "/a/greet", "greet")
+    library(base + "/a-much-longer-directory/of/the/second/greet", "greet")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/a/greet"], base + "/home-a", 0)
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/a-much-longer-directory/of/the/second/greet"], base + "/home-b", 0)
+    var a : array<uint8, 0> = io.file.read_bytes(base + "/a/greet/target/pack/greet-0.1.0.kqp")
+    var b : array<uint8, 0> = io.file.read_bytes(base + "/a-much-longer-directory/of/the/second/greet/target/pack/greet-0.1.0.kqp")
+    test.assert_true(a.len() > 0 and a == b, "the two archives differ")
+    // gzip: no time, the "unknown" system.
+    test.assert_true(a[4] == 0 and a[5] == 0 and a[6] == 0 and a[7] == 0 and a[9] == 255, "gzip header")
+    fs.remove_dir(base, true)
+}
+
+fn test_a_program_is_autonomous() {
+    var base : string = pkgkit.tmp()
+    library(base + "/greet", "greet", "[\"kqs\", \"kqd\"]")
+    pkgkit.write(base + "/app/koloq.toml", "[package]\nname = \"app\"\nversion = \"0.2.0\"\ntargets = [\"kqx\"]\n\n[dependencies]\ngreet = {{ path = \"../greet\", link = \"dynamic\" }}\n")
+    pkgkit.write(base + "/app/src/main.kq", "program main\n\nimport greet\nimport io\n\nfn main() {{\n    io.println(greet.hello())\n}}\n")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/app"], base + "/home", 0)
+    var archive : string = base + "/app/target/pack/app-0.2.0.kqp"
+    test.assert_eq<string>(entries(archive).join(","), "kqp.toml,bin/app.kqx,bin/greet.kqd,bin/resources/greet/greeting.txt,koloq.toml,sbom.cdx.json")
+    unpack(archive, base + "/x")
+    var toml : string = io.file.read_file(base + "/x/kqp.toml")
+    test.assert_true(toml.contains("programs = [\"app\"]"), toml)
+    test.assert_true(toml.contains("[built-with]\npackages = [\"greet 0.1.0\"]\n"), toml)
+    // It runs from bin/ alone: the .kqd and the resources are there.
+    var set : map<string, string> = {}
+    set["KOLOQ_RESOURCE_PATH"] = base + "/x/bin/resources"
+    var run : pkgkit.Run = pkgkit.run_env(["kqvm", "-l", base + "/x/bin", base + "/x/bin/app.kqx"], base, set, [])
+    test.assert_eq<string>(run.out, "hello from greet\n")
+    fs.remove_dir(base, true)
+}
+
+fn test_a_library_depending_by_path_is_refused() {
+    var base : string = pkgkit.tmp()
+    library(base + "/greet", "greet")
+    pkgkit.write_package(base + "/loud", "loud", "0.1.0", "import greet\n\nexport fn shout() -> string {{\n    return greet.hello()\n}}", "[\"kqs\"]", "\n[dependencies]\ngreet = {{ path = \"../greet\" }}\n")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["pack", "-C", base + "/loud"], base + "/home", 1)
+    test.assert_true(r.err.contains("loud: depends on 'greet' by path: a .kqp's dependencies must come from the index, git, or a .kqp named by its URL"), r.err)
+    test.assert_false(fs.exists(base + "/loud/target/pack"), "nothing packed")
+    fs.remove_dir(base, true)
+}
+
+fn test_a_library_depending_on_a_nxp_file_is_refused() {
+    // A .kqp named by a file resolves on this machine only, as a path does (spec 6.25 step 2).
+    var base : string = pkgkit.tmp()
+    library(base + "/greet", "greet")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/greet"], base + "/home", 0)
+    pkgkit.write_package(base + "/loud", "loud", "0.1.0", "import greet\n\nexport fn shout() -> string {{\n    return greet.hello()\n}}", "[\"kqs\"]", "\n[dependencies]\ngreet = {{ kqp = \"../greet/target/pack/greet-0.1.0.kqp\" }}\n")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["pack", "-C", base + "/loud"], base + "/home", 1)
+    test.assert_true(r.err.contains("loud: depends on 'greet' by a .kqp file: a .kqp's dependencies must come from the index, git, or a .kqp named by its URL"), r.err)
+    test.assert_false(fs.exists(base + "/loud/target/pack"), "nothing packed")
+    fs.remove_dir(base, true)
+}
+
+fn test_another_profile_names_the_file() {
+    var base : string = pkgkit.tmp()
+    library(base + "/greet", "greet")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["pack", "-C", base + "/greet", "--debug"], base + "/home", 0)
+    test.assert_true(r.err.contains("Packed greet 0.1.0 (debug) -> " + base + "/greet/target/pack/greet-0.1.0-debug.kqp"), r.err)
+    test.assert_true(r.err.contains("note: the debug profile keeps debug data: the .kqp carries the line of each instruction and the source files' names"), r.err)
+    unpack(base + "/greet/target/pack/greet-0.1.0-debug.kqp", base + "/x")
+    test.assert_true(io.file.read_file(base + "/x/kqp.toml").contains("profile = \"debug\""), "profile")
+    fs.remove_dir(base, true)
+}
+
+fn test_with_sources_and_out() {
+    var base : string = pkgkit.tmp()
+    library(base + "/greet", "greet")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/greet", "--with-sources", "--out", base + "/dist"], base + "/home", 0)
+    var names : array<string, 0> = entries(base + "/dist/greet-0.1.0.kqp")
+    test.assert_true(names.contains("src/src/lib.kq") and names.contains("src/koloq.toml") and names.contains("src/resources/greeting.txt"), names.join(","))
+    test.assert_false(fs.exists(base + "/greet/target/pack"), "--out elsewhere")
+    fs.remove_dir(base, true)
+}
+
+fn test_json_reports_the_archive() {
+    var base : string = pkgkit.tmp()
+    library(base + "/greet", "greet")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["pack", "-C", base + "/greet", "--message-format", "json"], base + "/home", 0)
+    test.assert_true(r.err.contains("\"kind\":\"kqp\""), r.err)
+    test.assert_true(r.err.contains("\"sha256\":\""), r.err)
+    test.assert_false(r.err.contains("Packed"), r.err)
+    fs.remove_dir(base, true)
+}
+
+// A library `media` with `schemas = true`, exporting an actor interface documented with an
+// effect tag; the doc comments are made of pieces, so that this file holds none of their marks.
+fn media(directory : string) {
+    val open : string = "/" + "#"
+    val close : string = "#" + "/"
+    var lines : array<string> = [
+        open + " A player. " + close,
+        "export actor interface Player {{",
+        "    " + open,
+        "    Starts a track.",
+        "    @effect destructive may-repeat",
+        "    " + close,
+        "    fn play(track : string, times : int64 = 1) -> bool",
+        "",
+        "    " + open,
+        "    The track playing.",
+        "    @effect read-only",
+        "    " + close,
+        "    fn current() -> string",
+        "}}"
+    ]
+    pkgkit.write_package(directory, "media", "0.1.0", lines.join("\n"), "[\"kqs\"]", "schemas = true\n")
+}
+
+fn test_schemas_are_written_and_packed() {
+    var base : string = pkgkit.tmp()
+    media(base + "/media")
+    _ = pkgkit.nxpkg_ok(["build", "-C", base + "/media"], base + "/home", 0)
+    var schema : string = io.file.read_file(base + "/media/target/debug/schema/media.json")
+    test.assert_true(schema.starts_with("{{\"format\":1,\"module\":\"media\",\"interfaces\":[{{\"name\":\"media.Player\",\"messages\":["), schema)
+    test.assert_true(schema.contains("{{\"name\":\"play\",\"description\":\"Starts a track.\",\"input\":{{\"type\":\"object\",\"properties\":{{\"track\":{{\"type\":\"string\"}},\"times\":{{\"type\":\"string\",\"pattern\":\"^-?[0-9]+$\"}}}},\"required\":[\"track\",\"times\"]}},\"output\":{{\"type\":\"boolean\"}},\"read_only\":false,\"destructive\":true,\"may_repeat\":true}}"), schema)
+    test.assert_true(schema.contains("{{\"name\":\"current\",\"description\":\"The track playing.\","), schema)
+    test.assert_true(schema.contains("\"read_only\":true,\"destructive\":false}}"), schema)
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/media"], base + "/home", 0)
+    var archive : string = base + "/media/target/pack/media-0.1.0.kqp"
+    test.assert_true(entries(archive).contains("schema/media.json"), entries(archive).join(","))
+    unpack(archive, base + "/x")
+    var toml : string = io.file.read_file(base + "/x/kqp.toml")
+    test.assert_true(toml.contains("\n[contents]\nschema = [\"schema/media.json\"]\n"), toml)
+    fs.remove_dir(base, true)
+}
+
+// A library alone carries the C libraries it needs: whoever uses it needs them too.
+fn test_a_library_carries_its_native_needs() {
+    var base : string = pkgkit.tmp()
+    pkgkit.write_package(base + "/binding", "binding", "0.1.0", pkgkit.returning(1), "[\"kqs\"]", "\n[native]\nkoloqabsentlib = {{ version = \">=2\" }}\n")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/binding"], base + "/home", 0)
+    unpack(base + "/binding/target/pack/binding-0.1.0.kqp", base + "/x")
+    var toml : string = io.file.read_file(base + "/x/kqp.toml")
+    test.assert_true(toml.contains("\n[native]\nkoloqabsentlib = {{ version = \">=2\", packages = [\"binding\"] }}\n"), toml)
+    fs.remove_dir(base, true)
+}
+
+fn test_schemas_without_an_actor_interface_warn() {
+    var base : string = pkgkit.tmp()
+    pkgkit.write_package(base + "/plain", "plain", "0.1.0", pkgkit.returning(1), "[\"kqs\"]", "schemas = true\n")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["build", "-C", base + "/plain"], base + "/home", 0)
+    test.assert_true(r.err.contains("warning: plain: schemas = true, but it exports no actor interface: no schema file"), r.err)
+    test.assert_false(fs.exists(base + "/plain/target/debug/schema"), "no schema directory")
+    fs.remove_dir(base, true)
+}
+
+// koloq openrpc: the package's interfaces as one OpenRPC document; refused without schemas.
+fn test_openrpc_document() {
+    var base : string = pkgkit.tmp()
+    media(base + "/media")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["openrpc", "-C", base + "/media"], base + "/home", 0)
+    test.assert_true(r.out.contains("Wrote "), r.out)
+    var doc : string = io.file.read_file(base + "/media/target/debug/openrpc.json")
+    test.assert_true(doc.contains("\"openrpc\": \"1.3.2\""), doc)
+    test.assert_true(doc.contains("\"name\": \"media.Player#play\""), doc)
+    test.assert_true(doc.contains("\"x-koloq-may-repeat\": true"), doc)
+    _ = pkgkit.nxpkg_ok(["openrpc", "-C", base + "/media", "--out", base + "/api.json"], base + "/home", 0)
+    test.assert_true(fs.is_file(base + "/api.json"), "--out")
+    pkgkit.write_package(base + "/plain", "plain", "0.1.0", pkgkit.returning(1))
+    r = pkgkit.nxpkg_ok(["openrpc", "-C", base + "/plain"], base + "/home", 1)
+    test.assert_true(r.err.contains("openrpc: plain writes no schema files: add schemas = true to [package] of its koloq.toml"), r.err)
+    fs.remove_dir(base, true)
+}
+
+// A .kqp carries its bill of materials: listed by [contents], shown and checked by kqapp verify.
+fn test_the_nxp_carries_an_sbom() {
+    var base : string = pkgkit.tmp()
+    pkgkit.write_package(base + "/lic", "lic", "0.1.0", pkgkit.returning(1), "[\"kqs\"]", "license = \"MIT\"\n")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/lic"], base + "/home", 0)
+    var archive : string = base + "/lic/target/pack/lic-0.1.0.kqp"
+    test.assert_true(entries(archive).contains("sbom.cdx.json"), entries(archive).join(","))
+    unpack(archive, base + "/x")
+    var toml : string = io.file.read_file(base + "/x/kqp.toml")
+    test.assert_true(toml.contains("\n[contents]\nsbom = \"sbom.cdx.json\"\n"), toml)
+    var bill : string = io.file.read_file(base + "/x/sbom.cdx.json")
+    test.assert_true(bill.contains("\"bomFormat\": \"CycloneDX\""), bill)
+    test.assert_true(bill.contains("\"purl\": \"pkg:generic/lic@0.1.0\""), bill)
+    test.assert_true(bill.contains("\"name\": \"lib/lic.kqs\""), bill)
+    var r : pkgkit.Run = pkgkit.nxapp_ok(["verify", archive], base + "/home", 0)
+    test.assert_true(r.out.contains("  SBOM: 1 components, licenses: MIT, MIT OR Apache-2.0"), r.out)
+    r = pkgkit.nxapp_ok(["info", "--sbom", archive], base + "/home", 0)
+    test.assert_true(r.out.starts_with("{{\n  \"bomFormat\": \"CycloneDX\""), r.out)
+    fs.remove_dir(base, true)
+}
+
+/# A library `name` in a git repository, with a resource, tagged `v0.1.0`. @returns Its `file://` URL. #/
+fn git_library(base : string, name : string, targets : string) -> string {
+    var repo : string = base + "/" + name + "-repo"
+    library(repo, name, targets)
+    _ = pkgkit.git(repo, ["init", "--quiet", "-b", "main"])
+    _ = pkgkit.git(repo, ["add", "."])
+    _ = pkgkit.git(repo, ["commit", "--quiet", "-m", "v0.1.0"])
+    _ = pkgkit.git(repo, ["tag", "v0.1.0"])
+    return pkgkit.file_url(repo)
+}
+
+/# An Actor Mesh package `cart` depending on `dependency`, with a resource and a security descriptor. #/
+fn mesh_package(directory : string, targets : string, dependency : string) {
+    pkgkit.write_package(directory, "cart", "1.5.0", "import greet\n\nexport fn hello() -> string {{\n    return greet.hello()\n}}", targets, "\n[mesh]\n\n[dependencies]\ngreet = " + dependency + "\n")
+    pkgkit.write(directory + "/resources/page.html", "<p>cart</p>\n")
+    pkgkit.write(directory + "/security.toml", "# No role required yet.\n")
+}
+
+fn test_a_mesh_package_is_autonomous() {
+    // Its .kqd links its graph; the files of every package of the graph come with it, its
+    // security descriptor at the root (spec 9.2 rule 6).
+    var base : string = pkgkit.tmp()
+    var greet : string = git_library(base, "greet", "[\"kqs\"]")
+    mesh_package(base + "/cart", "[\"kqd\"]", "{{ git = \"" + greet + "\", tag = \"v0.1.0\" }}")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/cart"], base + "/home", 0)
+    var archive : string = base + "/cart/target/pack/cart-1.5.0.kqp"
+    test.assert_eq<string>(entries(archive).join(","), "kqp.toml,koloq.toml,mesh/cart.kqd,mesh/resources/cart/page.html,mesh/resources/greet/greeting.txt,sbom.cdx.json,security.toml")
+    unpack(archive, base + "/x")
+    var toml : string = io.file.read_file(base + "/x/kqp.toml")
+    test.assert_true(toml.contains("\n[contents]\nmesh = \"mesh/cart.kqd\"\nsbom = \"sbom.cdx.json\"\nsecurity = \"security.toml\"\n"), toml)
+    // The mark of the mode: the policy it was compiled under.
+    test.assert_true(toml.contains("\n[[policy]]\nname = \"mesh\"\nsource = \"std:mesh\"\n"), toml)
+    // The configuration schemas it was checked with: Actor Mesh's and the base it extends.
+    test.assert_true(toml.contains("\n[schemas]\nmesh = \"sha256:") and toml.contains("\nruntime = \"sha256:"), toml)
+    test.assert_true(io.file.read_file(base + "/x/sbom.cdx.json").contains("mesh/cart.kqd"), "the bill names the .kqd")
+    // Rebuilt from its sources, the same files.
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["verify-build", "--source", base + "/cart", archive], base + "/home", 0)
+    test.assert_true(r.out.contains("rebuilt: 3 files identical"), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_a_mesh_package_builds_one_nxd() {
+    var base : string = pkgkit.tmp()
+    var greet : string = git_library(base, "greet", "[\"kqs\"]")
+    mesh_package(base + "/cart", "[\"kqd\", \"kqs\"]", "{{ git = \"" + greet + "\", tag = \"v0.1.0\" }}")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["pack", "-C", base + "/cart"], base + "/home", 1)
+    test.assert_true(r.err.contains("cart: an Actor Mesh package builds one .kqd: targets = [\"kqd\"]"), r.err)
+    test.assert_false(fs.exists(base + "/cart/target/pack"), "nothing packed")
+    fs.remove_dir(base, true)
+}
+
+fn test_a_mesh_package_links_its_whole_graph() {
+    var base : string = pkgkit.tmp()
+    var greet : string = git_library(base, "greet", "[\"kqs\", \"kqd\"]")
+    mesh_package(base + "/cart", "[\"kqd\"]", "{{ git = \"" + greet + "\", tag = \"v0.1.0\", link = \"dynamic\" }}")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["pack", "-C", base + "/cart"], base + "/home", 1)
+    test.assert_true(r.err.contains("cart: an Actor Mesh package links its whole graph into its .kqd, and greet would be loaded apart: link it statically"), r.err)
+    fs.remove_dir(base, true)
+}
+
+fn test_a_mesh_nxp_is_not_a_dependency() {
+    var base : string = pkgkit.tmp()
+    var greet : string = git_library(base, "greet", "[\"kqs\"]")
+    mesh_package(base + "/cart", "[\"kqd\"]", "{{ git = \"" + greet + "\", tag = \"v0.1.0\" }}")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/cart"], base + "/home", 0)
+    pkgkit.write_package(base + "/shop", "shop", "0.1.0", "import cart\n\nexport fn page() -> string {{\n    return cart.hello()\n}}", "[\"kqs\"]", "\n[dependencies]\ncart = {{ kqp = \"../cart/target/pack/cart-1.5.0.kqp\" }}\n")
+    var r : pkgkit.Run = pkgkit.nxpkg_ok(["build", "-C", base + "/shop"], base + "/home", 1)
+    test.assert_true(r.err.contains("cart 1.5.0: an Actor Mesh package's .kqp is not a dependency: depend on its contract"), r.err)
+    fs.remove_dir(base, true)
+}
+
+fn test_a_library_carries_its_security_descriptor() {
+    // A contract's security.toml too: at the root, listed by [contents] (spec 9.2).
+    var base : string = pkgkit.tmp()
+    library(base + "/greet", "greet")
+    pkgkit.write(base + "/greet/security.toml", "# No role required yet.\n")
+    _ = pkgkit.nxpkg_ok(["pack", "-C", base + "/greet"], base + "/home", 0)
+    var archive : string = base + "/greet/target/pack/greet-0.1.0.kqp"
+    test.assert_eq<string>(entries(archive).join(","), "kqp.toml,README.md,koloq.toml,lib/greet.kqs,resources/greeting.txt,sbom.cdx.json,security.toml")
+    unpack(archive, base + "/x")
+    var toml : string = io.file.read_file(base + "/x/kqp.toml")
+    test.assert_true(toml.contains("\n[contents]\nsbom = \"sbom.cdx.json\"\nsecurity = \"security.toml\"\n"), toml)
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_a_library_is_packed_with_its_whole_perimeter", test_a_library_is_packed_with_its_whole_perimeter)
+    runner.add("test_two_packs_from_two_directories_give_the_same_bytes", test_two_packs_from_two_directories_give_the_same_bytes)
+    runner.add("test_a_program_is_autonomous", test_a_program_is_autonomous)
+    runner.add("test_a_library_depending_by_path_is_refused", test_a_library_depending_by_path_is_refused)
+    runner.add("test_a_library_depending_on_a_nxp_file_is_refused", test_a_library_depending_on_a_nxp_file_is_refused)
+    runner.add("test_another_profile_names_the_file", test_another_profile_names_the_file)
+    runner.add("test_with_sources_and_out", test_with_sources_and_out)
+    runner.add("test_json_reports_the_archive", test_json_reports_the_archive)
+    runner.add("test_schemas_are_written_and_packed", test_schemas_are_written_and_packed)
+    runner.add("test_schemas_without_an_actor_interface_warn", test_schemas_without_an_actor_interface_warn)
+    runner.add("test_a_library_carries_its_native_needs", test_a_library_carries_its_native_needs)
+    runner.add("test_openrpc_document", test_openrpc_document)
+    runner.add("test_the_nxp_carries_an_sbom", test_the_nxp_carries_an_sbom)
+    runner.add("test_a_mesh_package_is_autonomous", test_a_mesh_package_is_autonomous)
+    runner.add("test_a_mesh_package_builds_one_nxd", test_a_mesh_package_builds_one_nxd)
+    runner.add("test_a_mesh_package_links_its_whole_graph", test_a_mesh_package_links_its_whole_graph)
+    runner.add("test_a_mesh_nxp_is_not_a_dependency", test_a_mesh_nxp_is_not_a_dependency)
+    runner.add("test_a_library_carries_its_security_descriptor", test_a_library_carries_its_security_descriptor)
+    os.exit(runner.run_and_report())
+}

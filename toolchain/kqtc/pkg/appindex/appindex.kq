@@ -1,0 +1,318 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+An index as `kqapp` reads it (`kqapp` spec chapter 4): over HTTPS or SSH, file by file, never
+cloned and without `git` -- `<name>.toml` under the index's base, kept in
+the home's `app-index/` with their `ETag`. Which index and which base (4.2), downloading
+(4.3), the cache (4.4), offline (4.5), the machine's policy for it (4.2 rule 4).
+@since 1.0
+#/
+module kqtc.pkg.appindex
+
+import root
+import kqtc.names
+import stdext
+import fs
+import os
+import io.file
+import net.url
+import kqtc.pkg.config
+import kqtc.pkg.download
+import kqtc.pkg.errors
+import kqtc.pkg.github
+import kqtc.pkg.index
+import kqtc.pkg.manifest
+import kqtc.pkg.ssh
+import kqtc.pkg.util
+
+/# An index chosen for `kqapp`: where its files are read, and whom the machine requires there. #/
+export class AppIndex {
+    /# How it was named: a name of config.toml, or the URL given. #/
+    var given : string
+    /# Its name for the messages and the policy (`acme`; the default index's is `koloq`). #/
+    var name : string
+    /# The base of its files, ending in `/`; or a directory (`local`). #/
+    var base : string
+    /# A directory holding the index's files: read as they are, no cache. #/
+    var local : bool
+    /# A GitHub repository read through the API (a private index): `owner/repo`, "" otherwise. #/
+    var api_repo : string
+    /# What config.toml says of it (its signers). #/
+    var policy : kqtc.pkg.config.IndexConfig
+    /# Where its files are kept, `<home>/app-index/<host>/<path>/`, or `base` when `local`. #/
+    var cache : string
+    /# No network. #/
+    var offline : bool
+    /# The machine's configuration (credentials). #/
+    var cfg : kqtc.pkg.config.Config
+    /# The files already read by this process (each once, 4.4 rule 3). #/
+    var read : array<string>
+
+    fn init(given : string, cfg : kqtc.pkg.config.Config) var {
+        self.given = given
+        self.name = given
+        self.base = ""
+        self.local = false
+        self.api_repo = ""
+        self.policy = kqtc.pkg.config.IndexConfig(given)
+        self.cache = ""
+        self.offline = false
+        self.cfg = cfg
+        self.read = []
+    }
+
+    /#
+    The entries of `<name>.toml` (`koloq` spec 5.4 rule 1).
+    @param package  The package.
+    @returns        Its versions; none when the index does not have it.
+    #/
+    fn entries(package : string) var -> array<kqtc.pkg.index.IndexEntry> {
+        var file : string = self.file(kqtc.pkg.index.package_path(package))
+        return kqtc.pkg.index.read_entries(package, file)
+    }
+
+    /#
+    One file of the index, read (4.3) and kept (4.4).
+    @param name  The file, its path in the index (`zl/og/zlog.toml`, `koloq` 5.4 rule 8).
+    @returns     Where it is kept; a path that does not exist when the index has none.
+    #/
+    fn file(name : string) var -> string {
+        var kept : string = kqtc.pkg.util.join(self.cache, name)
+        if self.local or self.read.contains(name) {
+            return kept
+        }
+        self.read.append(name)
+        var tag_file : string = kept + ".etag"
+        if self.offline {
+            if not fs.is_file(kept) {
+                var parts : array<string> = name.split("/")
+                var leaf : string = parts[parts.len() - 1]
+                kqtc.pkg.errors.source_error("{leaf.replace(".toml", "")}: --offline, and the index {self.name} has not been read on this machine", "")
+            }
+            return kept
+        }
+        var headers : array<string, 0> = []
+        if fs.is_file(kept) and fs.is_file(tag_file) {
+            headers.append("If-None-Match")
+            headers.append(io.file.read_file(tag_file).trim())
+        }
+        var location : string = self.base + name
+        if self.api_repo.len() > 0 {
+            location = kqtc.pkg.github.api_base() + "/repos/" + self.api_repo + "/contents/" + name
+            headers.append("Accept")
+            headers.append("application/vnd.github.raw")
+            var token : string = kqtc.pkg.github.token()
+            if token.len() > 0 {
+                headers.append("Authorization")
+                headers.append("Bearer " + token)
+            }
+        }
+        var got : kqtc.pkg.download.Fetched = kqtc.pkg.download.fetch_file("index {self.name}", location, headers, self.cfg)
+        if got.status == 304 {
+            return kept
+        }
+        if got.status == 404 {
+            // The index has no such file: what was kept of it goes (a package removed is
+            // not one, but the cache follows the index).
+            if fs.is_file(kept) {
+                fs.remove(kept)
+            }
+            if fs.is_file(tag_file) {
+                fs.remove(tag_file)
+            }
+            return kept
+        }
+        if got.status != 200 {
+            kqtc.pkg.errors.source_error("index {self.name}: {location}: HTTP {got.status}", "")
+        }
+        fs.mkdir_all(kqtc.pkg.util.dirname(kept))
+        fs.write_bytes_atomic(kept, got.bytes)
+        if got.etag.len() > 0 {
+            io.file.write_file(tag_file, got.etag + "\n")
+        } else if fs.is_file(tag_file) {
+            fs.remove(tag_file)
+        }
+        return kept
+    }
+}
+
+/# `owner/repo` of `https://github.com/<owner>/<repo>[.git][/]`, "" for another URL. #/
+fn _github_repo(url : string) -> string {
+    var prefix : string = "https://github.com/"
+    if not url.starts_with(prefix) {
+        return ""
+    }
+    var rest : string = url.substring(prefix.len(), url.len())
+    while rest.ends_with("/") {
+        rest = rest.substring(0, rest.len() - 1)
+    }
+    if rest.ends_with(".git") {
+        rest = rest.substring(0, rest.len() - 4)
+    }
+    var parts : array<string> = rest.split("/")
+    if parts.len() != 2 or parts[0].len() == 0 or parts[1].len() == 0 {
+        return ""
+    }
+    return rest
+}
+
+/# Whether `value` names an index of config.toml rather than a URL or a path. #/
+fn _is_name(value : string) -> bool {
+    return value.len() > 0 and not value.contains("://") and not value.contains("/") and not value.contains("\\") and not fs.exists(value)
+}
+
+/# The cache's path of an `ssh://` base: `<home>/app-index/ssh/<host>[_<port>]/<path>`. #/
+fn _ssh_cache_path(home : string, remote : kqtc.pkg.ssh.Remote) -> string {
+    var host : string = remote.host
+    if remote.port.len() > 0 {
+        host = host + "_" + remote.port
+    }
+    var p : string = remote.path
+    while p.starts_with("/") {
+        p = p.substring(1, p.len())
+    }
+    return kqtc.pkg.util.join(kqtc.pkg.util.join(kqtc.pkg.util.join(kqtc.pkg.util.join(home, "app-index"), "ssh"), host), p)
+}
+
+/# The text of a location for the cache's path: `<host>/<path>`. #/
+fn _cache_path(home : string, location : string) -> string {
+    var u : net.url.Url = net.url.parse(location)
+    var host : string = u.host()
+    try {
+        host = host + "_" + "{u.port()}"
+    } catch (e : net.url.UrlException) {
+        // No explicit port.
+    }
+    var p : string = u.path()
+    while p.starts_with("/") {
+        p = p.substring(1, p.len())
+    }
+    return kqtc.pkg.util.join(kqtc.pkg.util.join(kqtc.pkg.util.join(home, "app-index"), host), p)
+}
+
+/#
+Sets the base of `ix` from an URL (4.2 rule 3): a GitHub repository (its raw files, or the
+API when a GitHub token is there), the base itself, or a directory.
+#/
+fn _from_url(var ix : AppIndex, url : string, home : string) {
+    if kqtc.pkg.ssh.is_ssh(url) {
+        // An index's files over SSH (4.2 rule 3): a checkout's directory, read by sftp.
+        var trimmed_ssh : string = url
+        while trimmed_ssh.ends_with("/") {
+            trimmed_ssh = trimmed_ssh.substring(0, trimmed_ssh.len() - 1)
+        }
+        if trimmed_ssh.ends_with(".git") {
+            kqtc.pkg.errors.cli_error("{url}: a git repository: kqapp reads an index's files: give the path of a checkout ([index.<name>] ssh = \"ssh://…/\")", "")
+        }
+        var remote : kqtc.pkg.ssh.Remote = kqtc.pkg.ssh.parse(trimmed_ssh + "/")
+        if remote.problem.len() > 0 {
+            kqtc.pkg.errors.cli_error("--index {url}: {remote.problem}", "")
+        }
+        ix.base = trimmed_ssh + "/"
+        ix.cache = _ssh_cache_path(home, remote)
+        return
+    }
+    var repo : string = _github_repo(url)
+    if repo.len() > 0 {
+        if kqtc.pkg.github.token().len() > 0 {
+            // A private index too: through the API, with the token (4.2 rule 3).
+            ix.api_repo = repo
+            ix.base = "https://github.com/" + repo + "/"
+        } else {
+            ix.base = "https://raw.githubusercontent.com/" + repo + "/HEAD/"
+        }
+        ix.cache = _cache_path(home, "https://github.com/" + repo + "/")
+        return
+    }
+    var file : string = kqtc.pkg.download.local_file(url)
+    if file.len() > 0 {
+        if file.ends_with(".git") {
+            kqtc.pkg.errors.cli_error("{url}: a git repository: kqapp reads an index's files (a directory holding them, or its HTTPS address)", "")
+        }
+        if not fs.is_dir(file) {
+            kqtc.pkg.errors.cli_error("--index {url}: no such directory", "")
+        }
+        ix.local = true
+        ix.base = kqtc.pkg.util.abspath(file)
+        ix.cache = ix.base
+        return
+    }
+    var trimmed : string = url
+    while trimmed.ends_with("/") {
+        trimmed = trimmed.substring(0, trimmed.len() - 1)
+    }
+    if trimmed.ends_with(".git") {
+        kqtc.pkg.errors.cli_error("{url}: a git index: kqapp reads it over HTTPS: give its address in ~/.koloq/config.toml ([index.<name>] http = \"https://…/\"; on GitLab <host>/<path>/-/raw/<branch>/, on Gitea or Forgejo <host>/<path>/raw/branch/<branch>/)", "")
+    }
+    var problem : string = kqtc.pkg.download.scheme_problem(url)
+    if problem.len() > 0 {
+        kqtc.pkg.errors.cli_error("--index {url}: {problem}", "")
+    }
+    ix.base = trimmed + "/"
+    ix.cache = _cache_path(home, ix.base)
+}
+
+/#
+The index `kqapp` reads (spec 4.2): `given` (`--index`), else `KOLOQ_INDEX_URL`.
+@param cfg      The machine's configuration.
+@param home     The home (the cache).
+@param given    `--index`: a name of config.toml, or an URL; "" for none.
+@param offline  `--offline`.
+@returns        The index.
+@throws kqtc.pkg.errors.CliException  No index, an unknown name, a git URL without its HTTPS view.
+#/
+export fn open(cfg : kqtc.pkg.config.Config, home : string, given : string, offline : bool) -> AppIndex {
+    var named : string = given
+    if named.len() == 0 {
+        named = kqtc.names.env("INDEX_URL", "")
+    }
+    if named.len() == 0 and kqtc.pkg.index.OFFICIAL_INDEX_OPEN {
+        // The official index (4.2 rule 6): its base built in, unless [index.koloq] gives one.
+        named = kqtc.pkg.index.OFFICIAL_INDEX_HTTP
+        if cfg.has_index(kqtc.pkg.manifest.DEFAULT_INDEX) and cfg.index(kqtc.pkg.manifest.DEFAULT_INDEX).http.len() > 0 {
+            named = cfg.index(kqtc.pkg.manifest.DEFAULT_INDEX).http
+        }
+    }
+    if named.len() == 0 {
+        kqtc.pkg.errors.cli_error("no package index: pass --index <name | url> or set KOLOQ_INDEX_URL", "")
+    }
+    var ix : AppIndex = AppIndex(named, cfg)
+    ix.offline = offline
+    if given.len() == 0 {
+        // The default index (`koloq` 5.6 rule 2): `[index.koloq]` is its policy.
+        ix.name = kqtc.pkg.manifest.DEFAULT_INDEX
+        if cfg.has_index(kqtc.pkg.manifest.DEFAULT_INDEX) {
+            ix.policy = cfg.index(kqtc.pkg.manifest.DEFAULT_INDEX)
+        }
+    }
+    if _is_name(named) {
+        if not cfg.has_index(named) {
+            kqtc.pkg.errors.cli_error("--index {named}: no such index in {cfg.file} (give its URL, or [index.{named}] http = …)", "")
+        }
+        var table : kqtc.pkg.config.IndexConfig = cfg.index(named)
+        ix.policy = table
+        if table.ssh.len() > 0 {
+            _from_url(ix, table.ssh, home)
+        } else if table.http.len() > 0 {
+            _from_url(ix, table.http, home)
+        } else if table.url.len() > 0 {
+            _from_url(ix, table.url, home)
+        } else {
+            kqtc.pkg.errors.cli_error("[index.{named}] in {cfg.file}: neither http, ssh nor url", "")
+        }
+        return ix
+    }
+    // An URL: the table whose url or http it is gives its name, its policy, its HTTPS view.
+    for var t in cfg.indexes {
+        if t.url == named or t.http == named or (t.ssh.len() > 0 and t.ssh == named) {
+            ix.name = t.name
+            ix.policy = t
+            if t.url == named and (t.ssh.len() > 0 or t.http.len() > 0) {
+                _from_url(ix, t.ssh.len() > 0 ? t.ssh : t.http, home)
+                return ix
+            }
+        }
+    }
+    _from_url(ix, named, home)
+    return ix
+}

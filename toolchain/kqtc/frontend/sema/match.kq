@@ -1,0 +1,820 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+`match (<value>) { <patterns> [if <guard>]: <statement or block> ... }`.
+
+The value matched is a string, a character, an integer, an enum, a variant or an
+instance (`_type_match`: its patterns are types). A pattern is
+a constant of a type compatible with it, or -- for an integer or a character --
+a range of constants; `_` matches the rest, and nothing comes after it. A guard is a
+boolean, and a guarded branch may not run: it repeats nothing and completes nothing.
+Without `_`, a match on an enum or a variant gives every member a branch. Each branch, its guard
+with it, is declared and validated in a table of its own.
+
+@since 1.0
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+import kqtc.frontend.types
+
+export fn match_statement(var s : Sema, n : int32, t : int32) -> bool {
+    var subject : int32 = s.tree.child(n, kqtc.frontend.ast.Role.VALUE)
+    if subject < 0 {
+        s.met_pending = true
+        return false
+    }
+    var v : int32 = kqtc.frontend.sema._statement_value(s, subject, t)
+    if v < 0 {
+        return false
+    }
+    var matched : int32 = kqtc.frontend.sema.true_type(s, s.values.types[v])
+    if matched < 0 {
+        s.met_pending = true
+        return false
+    }
+    var code : uint16 = s.types.codes[matched]
+    if (code == kqtc.frontend.syntax.SYN_TUPLE or code == kqtc.frontend.syntax.SYN_STRUCT) and not kqtc.frontend.sema.is_literal(s.values.codes[v]) {
+        // a tuple or a struct: compared item by item, field by field
+        return kqtc.frontend.sema._shape_match(s, n, t, matched)
+    }
+    if (code == kqtc.frontend.syntax.SYN_VARIANT or kqtc.frontend.sema.class_of(s, matched) >= 0) and not kqtc.frontend.sema.is_literal(s.values.codes[v]) {
+        // a variant, or an instance: its patterns are types -- a case of a generic
+        // typedef named by its template standing for the one of the subject's instance
+        var outer_case : int32 = s.case_context
+        s.case_context = kqtc.frontend.sema.typedef_instance_of(s, s.values.types[v])
+        var typed : bool = kqtc.frontend.sema._type_match(s, n, t, subject, matched)
+        s.case_context = outer_case
+        return typed
+    }
+    var whole : bool = kqtc.frontend.sema.is_int(code)
+    // An enum is matched by its values, without ranges (L6: it was refused).
+    var enumerated : bool = code == kqtc.frontend.syntax.SYN_ENUM
+    if (code != kqtc.frontend.syntax.SYN_STRING and code != kqtc.frontend.syntax.SYN_CHAR and not whole and not enumerated) or kqtc.frontend.sema.is_literal(s.values.codes[v]) {
+        s.error(subject, kqtc.frontend.sema.INVALID_PATTERN, "Invalid pattern type")
+        return false
+    }
+    // The values and the ranges the patterns before have matched: one matched
+    // again is an error (L6: the first one won, the second was dead code).
+    var seen_ints : array<int64> = []
+    var seen_texts : array<string> = []
+    var seen_lows : array<int64> = []
+    var seen_highs : array<int64> = []
+    var defaulted : bool = false
+    for var branch in s.tree.children(n, kqtc.frontend.ast.Role.CASES) {
+        // a guarded branch may not run when its pattern matches: it makes no later pattern
+        // a repeat, and does not make the match complete
+        var guard : int32 = s.tree.child(branch, kqtc.frontend.ast.Role.CONDITION)
+        // the guard and the block share the branch table (the narrowing of the branch is both's)
+        var bt : int32 = s.child_table(t, branch)
+        var kept_ints : int32 = seen_ints.len()
+        var kept_texts : int32 = seen_texts.len()
+        var kept_ranges : int32 = seen_lows.len()
+        var pattern : int32 = s.tree.child(branch, kqtc.frontend.ast.Role.PATTERN)
+        if pattern >= 0 {
+            for var item in s.tree.children(pattern, kqtc.frontend.ast.Role.ITEMS) {
+                if defaulted {
+                    // `_` matched the rest: nothing after it runs.
+                    s.error(item, kqtc.frontend.sema.DUPLICATE_PATTERN, "Pattern already matched by an earlier one")
+                    return false
+                }
+                if s.tree.kinds[item] == kqtc.frontend.ast.NodeKind.PATTERN_DEFAULT {
+                    // `_`: matches the rest.
+                    defaulted = guard < 0
+                    continue
+                }
+                var p : int32 = kqtc.frontend.sema._statement_value(s, item, t)
+                if p < 0 {
+                    return false
+                }
+                if s.values.codes[p] == kqtc.frontend.syntax.SYN_DATA_RANGE {
+                    if not whole and code != kqtc.frontend.syntax.SYN_CHAR {
+                        s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "Invalid pattern type")
+                        return false
+                    }
+                    var bounds : array<int64> = kqtc.frontend.sema._range_bounds(s, item, code == kqtc.frontend.syntax.SYN_CHAR)
+                    if bounds.len() != 2 {
+                        s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "A pattern is a constant")
+                        return false
+                    }
+                    var low : int64 = bounds[0]
+                    var high : int64 = bounds[1]
+                    if low > high {
+                        s.error(item, kqtc.frontend.sema.INVALID_RANGE, "Range min must not be greater than max")
+                        return false
+                    }
+                    if kqtc.frontend.sema._covered(seen_lows, seen_highs, low, high) {
+                        s.error(item, kqtc.frontend.sema.DUPLICATE_PATTERN, "Pattern already matched by an earlier one")
+                        return false
+                    }
+                    seen_lows.append(low)
+                    seen_highs.append(high)
+                } else {
+                    var given : int32 = kqtc.frontend.sema.true_type(s, s.values.types[p])
+                    var fits : bool = false
+                    if enumerated {
+                        fits = given >= 0 and kqtc.frontend.sema.same_type(s, given, matched)
+                    } else {
+                        fits = given >= 0 and kqtc.frontend.sema.compatible_primitive(s, given, matched)
+                    }
+                    if not fits {
+                        s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "Invalid pattern type")
+                        return false
+                    }
+                    if s.values.runtime[p] or (not enumerated and not kqtc.frontend.sema.has_value(s, p)) {
+                        s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "A pattern is a constant")
+                        return false
+                    }
+                    if kqtc.frontend.sema.has_value(s, p) and not s.values.runtime[p] {
+                        var again : bool = false
+                        if s.values.raws[p] == kqtc.frontend.types.RAW_TEXT {
+                            again = seen_texts.contains(s.values.texts[p])
+                            seen_texts.append(s.values.texts[p])
+                            if code == kqtc.frontend.syntax.SYN_CHAR and s.values.texts[p].len() == 1 {
+                                var number : int64 = cast<int64>(s.values.texts[p][0])
+                                again = again or kqtc.frontend.sema._covered(seen_lows, seen_highs, number, number + 1)
+                            }
+                        } else if s.values.raws[p] == kqtc.frontend.types.RAW_INT {
+                            var number : int64 = kqtc.frontend.sema._pattern_number(s, p)
+                            again = seen_ints.contains(number) or kqtc.frontend.sema._covered(seen_lows, seen_highs, number, number + 1)
+                            seen_ints.append(number)
+                        }
+                        if again {
+                            s.error(item, kqtc.frontend.sema.DUPLICATE_PATTERN, "Pattern already matched by an earlier one")
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        if guard >= 0 {
+            seen_ints.truncate(kept_ints)
+            seen_texts.truncate(kept_texts)
+            seen_lows.truncate(kept_ranges)
+            seen_highs.truncate(kept_ranges)
+            var g : int32 = kqtc.frontend.sema._statement_value(s, guard, bt)
+            if g < 0 {
+                return false
+            }
+            if kqtc.frontend.sema.true_code(s, s.values.types[g]) != kqtc.frontend.syntax.SYN_BOOLEAN {
+                s.error(guard, kqtc.frontend.sema.INVALID_EXPRESSION, "The guard of a branch is a boolean")
+                return false
+            }
+        }
+        if not kqtc.frontend.sema._branch_body(s, branch, bt) {
+            return false
+        }
+    }
+    if enumerated and not defaulted {
+        // Without `_`, every member has its branch: a member added to the enum is then
+        // named at each match that forgets it.
+        var missing : array<string> = kqtc.frontend.sema._members_missing(s, matched, seen_ints)
+        if missing.len() > 0 {
+            var names : string = missing.join(", ")
+            var enum_name : string = s.tree.name_of(s.types.decls[matched])
+            s.error(n, kqtc.frontend.sema.INCOMPLETE_MATCH, "A match does not cover every member of {enum_name}: {names} (give them a branch, or `_`)")
+            return false
+        }
+        s.complete_matches[n] = true
+    }
+    return true
+}
+
+/#
+A `match` on a variant or an instance (`matched`): each pattern is a type. On a variant, a
+member it holds (tested as `is` tests it); on an instance, a class of its hierarchy, that
+class or one that derives from it (as `isfrom`). In a branch of one such pattern, a subject
+that is a plain name -- a parameter, a `val`, a local the branch does not assign -- has that
+type: a hidden local of the branch, the subject read as the type, takes its name. Without
+`_`, a match on a variant gives every member a branch.
+#/
+fn _type_match(var s : Sema, n : int32, t : int32, subject : int32, matched : int32) -> bool {
+    var held_variant : bool = s.types.codes[matched] == kqtc.frontend.syntax.SYN_VARIANT
+    var base : int32 = kqtc.frontend.sema.class_of(s, matched)
+    var named : int32 = kqtc.frontend.sema._subject_name(s, subject)
+    var seen : array<int32> = []
+    var defaulted : bool = false
+    for var branch in s.tree.children(n, kqtc.frontend.ast.Role.CASES) {
+        var guard : int32 = s.tree.child(branch, kqtc.frontend.ast.Role.CONDITION)
+        var bt : int32 = s.child_table(t, branch)
+        var kept : int32 = seen.len()
+        var types : array<int32> = []
+        var pattern : int32 = s.tree.child(branch, kqtc.frontend.ast.Role.PATTERN)
+        if pattern >= 0 {
+            for var item in s.tree.children(pattern, kqtc.frontend.ast.Role.ITEMS) {
+                if defaulted {
+                    s.error(item, kqtc.frontend.sema.DUPLICATE_PATTERN, "Pattern already matched by an earlier one")
+                    return false
+                }
+                if s.tree.kinds[item] == kqtc.frontend.ast.NodeKind.PATTERN_DEFAULT {
+                    defaulted = guard < 0
+                    continue
+                }
+                var p : int32 = kqtc.frontend.sema._statement_value(s, item, t)
+                if p < 0 {
+                    return false
+                }
+                var ty : int32 = kqtc.frontend.sema.tested_type(s, kqtc.frontend.sema.operand_type(s, p))
+                if s.values.codes[p] != kqtc.frontend.syntax.SYN_TYPE or ty < 0 {
+                    s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "A pattern on a variant or an instance is a type ({kqtc.frontend.sema.type_label(s, matched)})")
+                    return false
+                }
+                if held_variant {
+                    if kqtc.frontend.sema._member_index(s, matched, ty) < 0 {
+                        s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "{kqtc.frontend.sema.type_label(s, ty)} is no member of {kqtc.frontend.sema.type_label(s, matched)}")
+                        return false
+                    }
+                } else {
+                    var c : int32 = kqtc.frontend.sema.class_of(s, ty)
+                    if c < 0 or not (kqtc.frontend.sema.derives(s, c, base) or kqtc.frontend.sema.derives(s, base, c)) {
+                        s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "{kqtc.frontend.sema.type_label(s, ty)} is no class of the hierarchy of {kqtc.frontend.sema.type_label(s, matched)}")
+                        return false
+                    }
+                }
+                for var earlier in seen {
+                    // the same member, or a class an earlier one already takes
+                    var again : bool = kqtc.frontend.sema.same_type(s, earlier, ty)
+                    if not held_variant and not again {
+                        again = kqtc.frontend.sema.derives(s, kqtc.frontend.sema.class_of(s, ty), kqtc.frontend.sema.class_of(s, earlier))
+                    }
+                    if again {
+                        s.error(item, kqtc.frontend.sema.DUPLICATE_PATTERN, "Pattern already matched by an earlier one")
+                        return false
+                    }
+                }
+                seen.append(ty)
+                types.append(ty)
+            }
+        }
+        if guard >= 0 {
+            seen.truncate(kept)
+        }
+        if named >= 0 and types.len() == 1 and (kqtc.frontend.sema._writes_name(s, s.tree.child(branch, kqtc.frontend.ast.Role.BLOCK), s.name_of(named)) or (guard >= 0 and kqtc.frontend.sema._writes_name(s, guard, s.name_of(named)))) {
+            // not narrowed: an error on it in the branch says why
+            s.not_narrowed[named] = s.tree.child(branch, kqtc.frontend.ast.Role.BLOCK)
+        } else if named >= 0 and types.len() == 1 {
+            // the subject read as the type of the branch, under its own name
+            // one hidden local a branch, whatever the passes of the analysis over it
+            var hidden : int32 = -1
+            if s.narrowings.contains(branch) {
+                hidden = s.narrowings[branch][0]
+            } else {
+                hidden = s.tree.add_text(kqtc.frontend.ast.NodeKind.VAR_DECL, s.tree.lines[branch], s.tree.columns[branch], s.name_of(named))
+                s.narrowings[branch] = [hidden]
+            }
+            s.decl_type[hidden] = types[0]
+            s.decl_scope[hidden] = bt
+            s.local_decl[hidden] = true
+            s.const_state[hidden] = kqtc.frontend.sema.DEFINED
+            _ = s.symbols.put(bt, s.name_of(named), kqtc.frontend.symbols.SYM_NODE, hidden)
+        }
+        if guard >= 0 {
+            var g : int32 = kqtc.frontend.sema._statement_value(s, guard, bt)
+            if g < 0 {
+                return false
+            }
+            if kqtc.frontend.sema.true_code(s, s.values.types[g]) != kqtc.frontend.syntax.SYN_BOOLEAN {
+                s.error(guard, kqtc.frontend.sema.INVALID_EXPRESSION, "The guard of a branch is a boolean")
+                return false
+            }
+        }
+        if not kqtc.frontend.sema._branch_body(s, branch, bt) {
+            return false
+        }
+    }
+    if held_variant and not defaulted {
+        var missing : array<string> = []
+        var i : int32 = 0
+        while i < s.types.counts[matched] {
+            var member : int32 = s.types.child(matched, i)
+            var held : bool = false
+            for var taken in seen {
+                held = held or kqtc.frontend.sema.same_type(s, taken, member)
+            }
+            if not held {
+                missing.append(kqtc.frontend.sema.type_label(s, member))
+            }
+            i = i + 1
+        }
+        if missing.len() > 0 {
+            var names : string = missing.join(", ")
+            var whole : string = kqtc.frontend.sema.type_label(s, matched)
+            s.error(n, kqtc.frontend.sema.INCOMPLETE_MATCH, "A match does not cover every member of {whole}: {names} (give them a branch, or `_`)")
+            return false
+        }
+        s.complete_matches[n] = true
+    }
+    return true
+}
+
+/#
+The test `x is T` or `x isfrom T` the condition `test` is, analysed in `t`, when it narrows
+`x`: `x` a plain name of a parameter or a local, `T` a member of the variant `x` is declared
+with, or a class deriving from its class. Gives [the identifier `x`, its declaration, `T`],
+empty otherwise (the test analysed or not).
+#/
+export fn narrowing_test(var s : Sema, test : int32, t : int32) -> array<int32> {
+    var none : array<int32> = []
+    if test < 0 or s.tree.kinds[test] != kqtc.frontend.ast.NodeKind.EXPR {
+        return none
+    }
+    var parts : array<int32> = s.tree.children(test, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 3 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.IDENT or (s.tree.kinds[parts[2]] != kqtc.frontend.ast.NodeKind.OP_IS and s.tree.kinds[parts[2]] != kqtc.frontend.ast.NodeKind.OP_ISFROM) {
+        return none
+    }
+    if kqtc.frontend.sema._statement_value(s, test, t) < 0 {
+        return none
+    }
+    var named : array<int32> = kqtc.frontend.sema.flat_parts(s, parts[0])
+    if named.len() != 1 or s.tree.kinds[named[0]] != kqtc.frontend.ast.NodeKind.NAME or not s.expr_ref.contains(parts[0]) {
+        return none
+    }
+    var decl : int32 = s.expr_ref[parts[0]]
+    if decl < 0 or (s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.VAR_DECL and s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.ARGUMENT) {
+        return none
+    }
+    // the operand the analysis made for `T`, the latest one of that node
+    var at : int32 = s.values.nodes.len() - 1
+    while at >= 0 and s.values.nodes[at] != parts[1] {
+        at = at - 1
+    }
+    if at < 0 or s.values.codes[at] != kqtc.frontend.syntax.SYN_TYPE {
+        return none
+    }
+    var ty : int32 = kqtc.frontend.sema.tested_type(s, kqtc.frontend.sema.operand_type(s, at))
+    var declared : int32 = kqtc.frontend.sema.true_type(s, s.type_in(s.decl_type, decl))
+    if ty < 0 or declared < 0 {
+        return none
+    }
+    if s.types.codes[declared] == kqtc.frontend.syntax.SYN_VARIANT {
+        if kqtc.frontend.sema._member_index(s, declared, ty) < 0 {
+            return none
+        }
+    } else {
+        var c : int32 = kqtc.frontend.sema.class_of(s, ty)
+        var base : int32 = kqtc.frontend.sema.class_of(s, declared)
+        if c < 0 or base < 0 or c == base or not kqtc.frontend.sema.derives(s, c, base) {
+            return none
+        }
+    }
+    return [parts[0], decl, ty]
+}
+
+/#
+The hidden local `key` (a branch, an `if`, an `else` block) reads the name of `decl` as in
+the table `bt`, with the type `ty`: one for `key`, whatever the passes of the analysis.
+#/
+export fn narrow_name(var s : Sema, key : int32, bt : int32, decl : int32, ty : int32, at : int32) {
+    var hidden : int32 = -1
+    if s.narrowings.contains(key) {
+        hidden = s.narrowings[key][0]
+    } else {
+        hidden = s.tree.add_text(kqtc.frontend.ast.NodeKind.VAR_DECL, s.tree.lines[at], s.tree.columns[at], s.name_of(decl))
+        s.narrowings[key] = [hidden, at]
+    }
+    s.decl_type[hidden] = ty
+    s.decl_scope[hidden] = bt
+    s.local_decl[hidden] = true
+    s.const_state[hidden] = kqtc.frontend.sema.DEFINED
+    _ = s.symbols.put(bt, s.name_of(decl), kqtc.frontend.symbols.SYM_NODE, hidden)
+}
+
+/# Whether the variable of `decl` is written under `n` (`_writes_name`). #/
+export fn writes_variable(s : Sema, n : int32, decl : int32) -> bool {
+    return kqtc.frontend.sema._writes_name(s, n, s.name_of(decl))
+}
+
+/#
+A `match` on a tuple or a struct (`matched`): each pattern is a tuple pattern `(p, ...)`
+compared item by item, or a struct pattern `{ f: p, ... }` compared field by field (a field
+left out takes any value); each item a constant, a range, `_` or a pattern of the same kind.
+Only `_` makes the match complete.
+#/
+/#
+The pattern `item`, `T.C` where `T` names a variant typedef that declares no case `C` -- its
+structs declared apart (`typedef T variant<struct C, ...>`): refused, saying to name the struct.
+False when `item` is not such a path.
+#/
+fn _not_a_case(var s : Sema, item : int32, t : int32) -> bool {
+    // the identifier the pattern's expression is (a few levels down, an operand of nothing)
+    var id : int32 = item
+    var depth : int32 = 0
+    while id >= 0 and s.tree.kinds[id] != kqtc.frontend.ast.NodeKind.IDENT and depth < 4 {
+        id = s.tree.firsts[id]
+        depth = depth + 1
+    }
+    if id < 0 or s.tree.kinds[id] != kqtc.frontend.ast.NodeKind.IDENT {
+        return false
+    }
+    var parts : array<int32> = kqtc.frontend.sema.flat_parts(s, id)
+    if parts.len() < 2 {
+        return false
+    }
+    var head : array<string> = []
+    for var part in parts {
+        if s.tree.kinds[part] != kqtc.frontend.ast.NodeKind.NAME {
+            return false
+        }
+        head.append(s.tree.texts[part])
+    }
+    val case_name : string = head[head.len() - 1]
+    head.truncate(head.len() - 1)
+    var before : int32 = s.reported
+    var outer : bool = s.met_pending
+    s.muted = s.muted + 1
+    var solved : array<int32> = kqtc.frontend.sema.resolve_name(s, head, item, t, false)
+    s.muted = s.muted - 1
+    s.reported = before
+    s.met_pending = outer
+    if solved.len() == 0 or solved[solved.len() - 1] < 0 {
+        return false
+    }
+    val named : int32 = solved[solved.len() - 1]
+    if s.tree.kinds[named] != kqtc.frontend.ast.NodeKind.TYPEDEF_DECL or not s.decl_type.contains(named) or kqtc.frontend.sema.true_code(s, s.decl_type[named]) != kqtc.frontend.syntax.SYN_VARIANT {
+        return false
+    }
+    val typedef_name : string = head.join(".")
+    s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "'" + case_name + "' is no case of '" + typedef_name + "': a case is a struct declared in its typedef (`typedef " + typedef_name + " variant<struct " + case_name + " {{ ... }}, ...>`); a struct declared apart is matched by its type, `struct " + case_name + "`")
+    return true
+}
+
+fn _shape_match(var s : Sema, n : int32, t : int32, matched : int32) -> bool {
+    var defaulted : bool = false
+    for var branch in s.tree.children(n, kqtc.frontend.ast.Role.CASES) {
+        var guard : int32 = s.tree.child(branch, kqtc.frontend.ast.Role.CONDITION)
+        var bt : int32 = s.child_table(t, branch)
+        var pattern : int32 = s.tree.child(branch, kqtc.frontend.ast.Role.PATTERN)
+        if pattern >= 0 {
+            for var item in s.tree.children(pattern, kqtc.frontend.ast.Role.ITEMS) {
+                if defaulted {
+                    s.error(item, kqtc.frontend.sema.DUPLICATE_PATTERN, "Pattern already matched by an earlier one")
+                    return false
+                }
+                if s.tree.kinds[item] == kqtc.frontend.ast.NodeKind.PATTERN_DEFAULT {
+                    defaulted = guard < 0
+                    continue
+                }
+                if not kqtc.frontend.sema._shape_pattern(s, item, matched, t) {
+                    return false
+                }
+            }
+        }
+        if guard >= 0 {
+            var g : int32 = kqtc.frontend.sema._statement_value(s, guard, bt)
+            if g < 0 {
+                return false
+            }
+            if kqtc.frontend.sema.true_code(s, s.values.types[g]) != kqtc.frontend.syntax.SYN_BOOLEAN {
+                s.error(guard, kqtc.frontend.sema.INVALID_EXPRESSION, "The guard of a branch is a boolean")
+                return false
+            }
+        }
+        if not kqtc.frontend.sema._branch_body(s, branch, bt) {
+            return false
+        }
+    }
+    return true
+}
+
+/# Whether the pattern `item` fits a value of the type `ty`: a tuple or a struct pattern of its shape, `_`, a constant or a range of its type. #/
+fn _shape_pattern(var s : Sema, item : int32, ty : int32, t : int32) -> bool {
+    var tt : int32 = kqtc.frontend.sema.true_type(s, ty)
+    if tt < 0 {
+        s.met_pending = true
+        return false
+    }
+    var k : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[item]
+    if k == kqtc.frontend.ast.NodeKind.PATTERN_DEFAULT {
+        return true
+    }
+    var code : uint16 = s.types.codes[tt]
+    if k == kqtc.frontend.ast.NodeKind.PATTERN_TUPLE {
+        var items : array<int32> = s.tree.children(item, kqtc.frontend.ast.Role.ITEMS)
+        if code != kqtc.frontend.syntax.SYN_TUPLE or s.types.counts[tt] != items.len() {
+            s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "A tuple pattern of {items.len()} items does not fit {kqtc.frontend.sema.type_label(s, ty)}")
+            return false
+        }
+        var i : int32 = 0
+        while i < items.len() {
+            if not kqtc.frontend.sema._shape_pattern(s, items[i], s.types.child(tt, i), t) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    if k == kqtc.frontend.ast.NodeKind.PATTERN_STRUCT {
+        if code != kqtc.frontend.syntax.SYN_STRUCT {
+            s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "A struct pattern does not fit {kqtc.frontend.sema.type_label(s, ty)}")
+            return false
+        }
+        for var field in s.tree.children(item, kqtc.frontend.ast.Role.FIELDS) {
+            var decl : int32 = kqtc.frontend.sema.struct_field(s, s.types.decls[tt], s.tree.texts[field])
+            if decl < 0 {
+                s.error(field, kqtc.frontend.sema.INVALID_PATTERN, "{kqtc.frontend.sema.type_label(s, ty)} has no field '{s.tree.texts[field]}'")
+                return false
+            }
+            if not kqtc.frontend.sema._shape_pattern(s, s.tree.child(field, kqtc.frontend.ast.Role.VALUE), s.type_in(s.decl_type, decl), t) {
+                return false
+            }
+        }
+        return true
+    }
+    // a constant, or a range of integers or characters
+    var p : int32 = kqtc.frontend.sema._statement_value(s, item, t)
+    if p < 0 {
+        return false
+    }
+    if s.values.codes[p] == kqtc.frontend.syntax.SYN_DATA_RANGE {
+        var chars : bool = code == kqtc.frontend.syntax.SYN_CHAR
+        if not chars and not kqtc.frontend.sema.is_int(code) {
+            s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "Invalid pattern type")
+            return false
+        }
+        if kqtc.frontend.sema._range_bounds(s, item, chars).len() != 2 {
+            s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "A pattern is a constant")
+            return false
+        }
+        return true
+    }
+    var given : int32 = kqtc.frontend.sema.true_type(s, s.values.types[p])
+    var fits : bool = given >= 0 and (kqtc.frontend.sema.same_type(s, given, tt) or kqtc.frontend.sema.compatible_primitive(s, given, tt))
+    if not fits {
+        s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "Invalid pattern type")
+        return false
+    }
+    if s.values.runtime[p] or (code != kqtc.frontend.syntax.SYN_ENUM and not kqtc.frontend.sema.has_value(s, p)) {
+        s.error(item, kqtc.frontend.sema.INVALID_PATTERN, "A pattern is a constant")
+        return false
+    }
+    return true
+}
+
+/# The position of the member `ty` in the variant `vt`, or -1. #/
+fn _member_index(s : Sema, vt : int32, ty : int32) -> int32 {
+    var i : int32 = 0
+    while i < s.types.counts[vt] {
+        if kqtc.frontend.sema.same_type(s, s.types.child(vt, i), ty) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/# The declaration the subject `subject` names when it is a plain name of a parameter or a local, or -1. #/
+fn _subject_name(s : Sema, subject : int32) -> int32 {
+    if s.tree.kinds[subject] != kqtc.frontend.ast.NodeKind.EXPR {
+        return -1
+    }
+    var parts : array<int32> = s.tree.children(subject, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 or s.tree.kinds[parts[0]] != kqtc.frontend.ast.NodeKind.IDENT or not s.expr_ref.contains(parts[0]) {
+        return -1
+    }
+    var named : array<int32> = kqtc.frontend.sema.flat_parts(s, parts[0])
+    if named.len() != 1 or s.tree.kinds[named[0]] != kqtc.frontend.ast.NodeKind.NAME {
+        return -1
+    }
+    var decl : int32 = s.expr_ref[parts[0]]
+    if decl < 0 or (s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.VAR_DECL and s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.ARGUMENT) {
+        return -1
+    }
+    return decl
+}
+
+/# Whether an assignment under `n` writes the variable `name`, whole or a part of it. #/
+fn _writes_name(s : Sema, n : int32, name : string) -> bool {
+    if n < 0 {
+        return false
+    }
+    var k : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[n]
+    if k == kqtc.frontend.ast.NodeKind.ASSIGN_STMT or k == kqtc.frontend.ast.NodeKind.MULTI_ASSIGN_STMT {
+        for var target in s.tree.children(n, kqtc.frontend.ast.Role.TARGET) {
+            var parts : array<int32> = kqtc.frontend.sema.flat_parts(s, target)
+            if s.tree.kinds[target] == kqtc.frontend.ast.NodeKind.IDENT and parts.len() > 0 and s.tree.texts[parts[0]] == name {
+                // `x = …`, `x.f = …`: the target is the name itself
+                return true
+            }
+            if parts.len() > 0 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.IDENT {
+                var named : array<int32> = kqtc.frontend.sema.flat_parts(s, parts[0])
+                if named.len() > 0 and s.tree.texts[named[0]] == name {
+                    return true
+                }
+            }
+        }
+    }
+    var c : int32 = s.tree.firsts[n]
+    while c >= 0 {
+        if kqtc.frontend.sema._writes_name(s, c, name) {
+            return true
+        }
+        c = s.tree.nexts[c]
+    }
+    return false
+}
+
+/# The names of the members of the enum `t` whose value is not in `seen`, in their order. #/
+fn _members_missing(s : Sema, t : int32, seen : array<int64>) -> array<string> {
+    var missing : array<string> = []
+    if t < 0 or s.types.decls[t] < 0 {
+        return missing
+    }
+    for var member in s.tree.children(s.types.decls[t], kqtc.frontend.ast.Role.VALUES) {
+        if s.tree.kinds[member] == kqtc.frontend.ast.NodeKind.ENUM_VALUE and s.tree.has_int(member, kqtc.frontend.ast.Attr.VALUE_INT) and not seen.contains(s.tree.int_value(member, kqtc.frontend.ast.Attr.VALUE_INT)) {
+            missing.append(s.tree.name_of(member))
+        }
+    }
+    return missing
+}
+
+/# The number a constant pattern stands for: an integer, or the value of an enum member. #/
+fn _pattern_number(s : Sema, p : int32) -> int64 {
+    var number : int64 = s.values.ints[p]
+    if s.values.codes[p] == kqtc.frontend.syntax.SYN_ENUM_OPERAND {
+        var member : int32 = cast<int32>(number)
+        if member >= 0 and member < s.tree.count() and s.tree.kinds[member] == kqtc.frontend.ast.NodeKind.ENUM_VALUE and s.tree.has_int(member, kqtc.frontend.ast.Attr.VALUE_INT) {
+            number = s.tree.int_value(member, kqtc.frontend.ast.Attr.VALUE_INT)
+        }
+    }
+    return number
+}
+
+/# The bounds `[low, high)` of the range pattern `item` when both are constant integers, or characters when `chars`; empty otherwise. #/
+fn _range_bounds(var s : Sema, item : int32, chars : bool) -> array<int64> {
+    var none : array<int64> = []
+    if s.tree.child_count(item) != 1 or s.tree.kinds[s.tree.firsts[item]] != kqtc.frontend.ast.NodeKind.RANGE {
+        return none
+    }
+    var range : int32 = s.tree.firsts[item]
+    var lo : int32 = kqtc.frontend.sema.evaluate(s, s.tree.child(range, kqtc.frontend.ast.Role.MIN), false)
+    var hi : int32 = kqtc.frontend.sema.evaluate(s, s.tree.child(range, kqtc.frontend.ast.Role.MAX), false)
+    if lo < 0 or hi < 0 or s.values.runtime[lo] or s.values.runtime[hi] {
+        return none
+    }
+    var low : int64 = 0
+    var high : int64 = 0
+    if chars {
+        if s.values.raws[lo] != kqtc.frontend.types.RAW_TEXT or s.values.raws[hi] != kqtc.frontend.types.RAW_TEXT or s.values.texts[lo].len() != 1 or s.values.texts[hi].len() != 1 {
+            return none
+        }
+        low = cast<int64>(s.values.texts[lo][0])
+        high = cast<int64>(s.values.texts[hi][0])
+    } else {
+        if s.values.raws[lo] != kqtc.frontend.types.RAW_INT or s.values.raws[hi] != kqtc.frontend.types.RAW_INT {
+            return none
+        }
+        low = s.values.ints[lo]
+        high = s.values.ints[hi]
+    }
+    return [low, high]
+}
+
+/# Whether all of `[low, high)` is in the ranges seen, one of them or several end to end. #/
+fn _covered(lows : array<int64>, highs : array<int64>, low : int64, high : int64) -> bool {
+    if low >= high {
+        return false
+    }
+    var at : int64 = low
+    var moved : bool = true
+    while moved and at < high {
+        moved = false
+        var i : int32 = 0
+        while i < lows.len() {
+            if at >= lows[i] and at < highs[i] {
+                at = highs[i]
+                moved = true
+            }
+            i = i + 1
+        }
+    }
+    return at >= high
+}
+
+/# Diagnostic codes of `match`. #/
+export const INVALID_PATTERN : string = "KQC-E290"
+export const DUPLICATE_PATTERN : string = "KQC-E291"
+export const INCOMPLETE_MATCH : string = "KQC-E359"
+export const MATCH_TYPES_DIFFER : string = "KQC-E361"
+
+/# The body of the branch `branch` in its table `bt`: its block, or the value it gives when the match is one (`match_value`). #/
+fn _branch_body(var s : Sema, branch : int32, bt : int32) -> bool {
+    var value : int32 = s.tree.child(branch, kqtc.frontend.ast.Role.VALUE)
+    if value >= 0 {
+        var v : int32 = kqtc.frontend.sema._statement_value(s, value, bt)
+        if v < 0 {
+            return false
+        }
+        s.branch_values[branch] = v
+        return true
+    }
+    return kqtc.frontend.sema._block(s, s.tree.child(branch, kqtc.frontend.ast.Role.BLOCK), bt)
+}
+
+/# Whether the expression `e` is a number literal with a `-` (`-3`): a literal, as the number is. #/
+fn _negated_literal(s : Sema, e : int32) -> bool {
+    if e < 0 or s.tree.kinds[e] != kqtc.frontend.ast.NodeKind.EXPR {
+        return false
+    }
+    var parts : array<int32> = s.tree.children(e, kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 2 or s.tree.kinds[parts[1]] != kqtc.frontend.ast.NodeKind.OP_NEG {
+        return false
+    }
+    var k : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[parts[0]]
+    return k == kqtc.frontend.ast.NodeKind.LIT_INT or k == kqtc.frontend.ast.NodeKind.LIT_FLOAT
+}
+
+/#
+`match (v) { p: e ... }` written as a value (`match_value` of the parser), analysed in `t`:
+its patterns as a statement's; complete, whatever its subject (`_`, or every member); its
+branches of one type, which is its own (a branch that throws gives none).
+#/
+export fn match_value(var s : Sema, n : int32, t : int32) {
+    if not kqtc.frontend.sema.match_statement(s, n, t) {
+        return
+    }
+    var complete : bool = s.complete_matches.contains(n)
+    var given : int32 = -1
+    var given_literal : bool = false
+    for var branch in s.tree.children(n, kqtc.frontend.ast.Role.CASES) {
+        var pattern : int32 = s.tree.child(branch, kqtc.frontend.ast.Role.PATTERN)
+        if pattern >= 0 and s.tree.child(branch, kqtc.frontend.ast.Role.CONDITION) < 0 {
+            for var item in s.tree.children(pattern, kqtc.frontend.ast.Role.ITEMS) {
+                complete = complete or s.tree.kinds[item] == kqtc.frontend.ast.NodeKind.PATTERN_DEFAULT
+            }
+        }
+        if not s.branch_values.contains(branch) {
+            continue
+        }
+        var bv : int32 = s.branch_values[branch]
+        var ty : int32 = s.values.types[bv]
+        var literal : bool = kqtc.frontend.sema.is_literal(s.values.codes[bv]) or kqtc.frontend.sema._negated_literal(s, s.tree.child(branch, kqtc.frontend.ast.Role.VALUE))
+        if given < 0 {
+            given = ty
+            given_literal = literal
+        } else if kqtc.frontend.sema.same_type(s, kqtc.frontend.sema.true_type(s, given), kqtc.frontend.sema.true_type(s, ty)) {
+            given_literal = given_literal and literal
+        } else if literal and kqtc.frontend.sema.literal_compatible(kqtc.frontend.sema.true_code(s, ty), kqtc.frontend.sema.true_code(s, given), true) {
+            // a literal that goes into the type of the others (`_: 0` beside `n * 2`)
+        } else if given_literal and kqtc.frontend.sema.literal_compatible(kqtc.frontend.sema.true_code(s, given), kqtc.frontend.sema.true_code(s, ty), true) {
+            // the literals so far go into this branch's type, wider
+            given = ty
+            given_literal = literal
+        } else {
+            var first : string = kqtc.frontend.sema.type_label(s, given)
+            var other : string = kqtc.frontend.sema.type_label(s, ty)
+            s.error(s.tree.child(branch, kqtc.frontend.ast.Role.VALUE), kqtc.frontend.sema.MATCH_TYPES_DIFFER, "The branches of a match used as a value have different types: {first} and {other}")
+            return
+        }
+    }
+    if not complete {
+        s.error(n, kqtc.frontend.sema.INCOMPLETE_MATCH, "A match used as a value covers every value: give it `_`")
+        return
+    }
+    if given < 0 {
+        s.error(n, kqtc.frontend.sema.MATCH_TYPES_DIFFER, "A match used as a value gives a value in one branch at least")
+        return
+    }
+    s.match_types[n] = given
+    if given_literal {
+        var values : array<int32> = []
+        for var branch in s.tree.children(n, kqtc.frontend.ast.Role.CASES) {
+            if s.branch_values.contains(branch) {
+                values.append(s.branch_values[branch])
+            }
+        }
+        s.literal_matches[n] = values
+    }
+}
+
+/#
+What an error on a member of the variable `decl` read at `n` adds when `n` is in a branch that would have
+narrowed `decl` but assigns it: `` (`s` is not narrowed: the branch assigns it)``; "" otherwise.
+#/
+export fn not_narrowed_note(s : Sema, decl : int32, n : int32) -> string {
+    if not s.not_narrowed.contains(decl) {
+        return ""
+    }
+    var block : int32 = s.not_narrowed[decl]
+    var up : int32 = n
+    while up >= 0 {
+        if up == block {
+            return " (`" + s.name_of(decl) + "` is not narrowed: the branch assigns it)"
+        }
+        up = s.tree.parents[up]
+    }
+    return ""
+}
+
+/# `not_narrowed_note` for the variable a path is headed by, the path the node `at` is a part of. #/
+export fn not_narrowed_at(s : Sema, at : int32) -> string {
+    var up : int32 = at
+    while up >= 0 {
+        if s.tree.kinds[up] == kqtc.frontend.ast.NodeKind.IDENT and s.expr_ref.contains(up) {
+            return kqtc.frontend.sema.not_narrowed_note(s, s.expr_ref[up], at)
+        }
+        up = s.tree.parents[up]
+    }
+    return ""
+}
+

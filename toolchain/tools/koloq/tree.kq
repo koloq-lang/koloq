@@ -1,0 +1,242 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `tree` and `why`: the dependency graph.
+
+import io
+import kqtc.argparse
+import kqtc.pkg.globals
+import kqtc.pkg.lock
+import kqtc.pkg.manifest
+import kqtc.pkg.resolve
+import kqtc.pkg.util
+import kqtc.pkg.workspace
+
+// — tree / why —
+
+/# The tree's lines for the global libraries a package imports (spec 6.8), by package. #/
+fn global_tree_lines(globals : array<kqtc.pkg.globals.GlobalStatus>, name : string) -> array<string> {
+    var out : array<string> = []
+    for var g in globals {
+        if g.used_by.contains(name) {
+            var mark : string = ""
+            if g.status == "changed" or g.status == "missing" {
+                mark = " [" + g.status + "]"
+            }
+            out.append("{g.name} (global, {g.location}){mark}")
+        }
+    }
+    return out
+}
+
+fn print_tree(graph : kqtc.pkg.resolve.ResolvedGraph, name : string, prefix : string, var seen : array<string>, globals : array<kqtc.pkg.globals.GlobalStatus>) {
+    var deps : array<string> = graph.edges(name)
+    var extra : array<string> = global_tree_lines(globals, name)
+    var i : int32 = 0
+    while i < deps.len() {
+        var dep : string = deps[i]
+        var last : bool = i == deps.len() - 1 and extra.len() == 0
+        var connector : string = "├── "
+        if last {
+            connector = "└── "
+        }
+        var already : bool = seen.contains(dep)
+        var mark : string = ""
+        if graph.get(dep).source().kind() == "kqp" {
+            mark = " (kqp)"
+        }
+        if already {
+            mark = mark + " (*)"
+        }
+        io.println(prefix + connector + dep + " " + graph.get(dep).version().to_string() + mark)
+        if not already {
+            seen.append(dep)
+            var more : string = "│   "
+            if last {
+                more = "    "
+            }
+            print_tree(graph, dep, prefix + more, seen, globals)
+        }
+        i = i + 1
+    }
+    var j : int32 = 0
+    while j < extra.len() {
+        var connector : string = "├── "
+        if j == extra.len() - 1 {
+            connector = "└── "
+        }
+        io.println(prefix + connector + extra[j])
+        j = j + 1
+    }
+}
+
+/#
+`tree`'s tools (spec 6.8): for each package of `holders` (names and manifests,
+alternately read from the two arrays) that declares tools, an empty line,
+`tools of <package>:`, then each tool as the root of its own graph.
+#/
+fn print_tools(graph : kqtc.pkg.resolve.ResolvedGraph, names : array<string>, manifests : array<kqtc.pkg.manifest.Manifest>) {
+    var i : int32 = 0
+    while i < names.len() {
+        var declared : array<string> = []
+        for var d in manifests[i].tool_dependencies() {
+            declared.append(d.name())
+        }
+        if declared.len() > 0 {
+            io.println("")
+            io.println("tools of {names[i]}:")
+            for var n in kqtc.pkg.util.sorted_strings(declared) {
+                for var t in graph.tools() {
+                    if t.name() == n {
+                        io.println("{n} {t.package().version().to_string()}")
+                        var seen : array<string> = []
+                        print_tree(t.graph(), n, "", seen, [])
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn cmd_tree(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = project_root(args)
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    var has : array<bool> = []
+    var lock : kqtc.pkg.lock.Lockfile = current_lock(root, false, has)
+    var graph : kqtc.pkg.resolve.ResolvedGraph = resolve_graph(args, root, manifest, has[0], lock)
+    var member_dir : string = selected_member(args, root, manifest)
+    var seen : array<string> = []
+    var globals : array<kqtc.pkg.globals.GlobalStatus> = kqtc.pkg.globals.global_statuses(graph, lock)
+    if member_dir.len() > 0 {
+        var member : string = kqtc.pkg.manifest.Manifest.load(manifest_path(member_dir)).name()
+        if graph.has(member) {
+            io.println("{member} {graph.get(member).version().to_string()}")
+            print_tree(graph, member, "", seen, globals)
+            print_tools(graph, [member], [kqtc.pkg.manifest.Manifest.load(manifest_path(member_dir))])
+            return 0
+        }
+    }
+    var names : array<string> = []
+    var manifests : array<kqtc.pkg.manifest.Manifest> = [manifest]
+    if manifest.is_virtual() {
+        io.println("(workspace)")
+        names.append(kqtc.pkg.workspace.VIRTUAL_ROOT)
+    } else {
+        io.println("{manifest.name()} {manifest.version().to_string()}")
+        names.append(manifest.name())
+    }
+    print_tree(graph, manifest.name(), "", seen, globals)
+    if kqtc.pkg.workspace.is_workspace(manifest) {
+        for var m in kqtc.pkg.workspace.discover_members(manifest, root) {
+            if m.name() != manifest.name() {
+                names.append(m.name())
+                manifests.append(m.manifest())
+            }
+        }
+    }
+    print_tools(graph, names, manifests)
+    return 0
+}
+
+fn cmd_why(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = project_root(args)
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(root)
+    var has : array<bool> = []
+    var lock : kqtc.pkg.lock.Lockfile = current_lock(root, false, has)
+    var graph : kqtc.pkg.resolve.ResolvedGraph = resolve_graph(args, root, manifest, has[0], lock)
+    var name : string = args.get("name")
+    // The tools (spec 6.9): who declares a tool; who depends on a package in a tool's graph.
+    var declarers : array<string> = []
+    var tool_dependents : array<string> = []
+    for var t in graph.tools() {
+        if t.name() == name {
+            declarers = t.used_by()
+        }
+        var tg : kqtc.pkg.resolve.ResolvedGraph = t.graph()
+        for var from_name in tg.edge_sources() {
+            if from_name != tg.root().name() and tg.edges(from_name).contains(name) {
+                tool_dependents.append(from_name + "\0" + "{from_name} {tg.get(from_name).version().to_string()} (tool {t.name()})")
+            }
+        }
+    }
+    if declarers.len() > 0 or tool_dependents.len() > 0 {
+        if graph.has(name) or tool_dependents.len() > 0 {
+            print_dependents(graph, manifest, name, tool_dependents)
+        }
+        if declarers.len() > 0 {
+            io.println("'{name}' is a tool of:")
+            for var u in declarers {
+                if u == manifest.name() {
+                    io.println("  {u} (root)")
+                } else if graph.has(u) {
+                    io.println("  {u} {graph.get(u).version().to_string()}")
+                } else {
+                    io.println("  {u}")
+                }
+            }
+        }
+        return 0
+    }
+    if name != manifest.name() and not graph.has(name) {
+        // A global library (spec 6.9): who imports it, and where it is.
+        for var g in kqtc.pkg.globals.global_statuses(graph, lock) {
+            if g.name == name {
+                var where : string = g.path
+                if where.len() == 0 {
+                    where = "missing"
+                }
+                io.println("'{name}' is a global library ({g.location}: {where}), imported by:")
+                for var u in g.used_by {
+                    if u == manifest.name() {
+                        io.println("  {u} (root)")
+                    } else if graph.has(u) {
+                        io.println("  {u} {graph.get(u).version().to_string()}")
+                    } else {
+                        io.println("  {u}")
+                    }
+                }
+                return 0
+            }
+        }
+        cli_error("'{name}' is not in the resolved dependency graph")
+    }
+    print_dependents(graph, manifest, name, [])
+    return 0
+}
+
+/#
+`why`'s list of the packages that depend on `name` directly, the project's then
+`extra` (those of the tools' graphs: a sort key, a NUL, the line), or that it has none.
+#/
+fn print_dependents(graph : kqtc.pkg.resolve.ResolvedGraph, manifest : kqtc.pkg.manifest.Manifest, name : string, extra : array<string>) {
+    var dependents : array<string> = []
+    for var from_name in graph.edge_sources() {
+        if graph.edges(from_name).contains(name) {
+            dependents.append(from_name)
+        }
+    }
+    dependents = kqtc.pkg.util.sorted_strings(dependents)
+    if dependents.len() == 0 and extra.len() == 0 {
+        io.println("'{name}' has no dependents in the resolved graph.")
+        return
+    }
+    io.println("'{name}' is a dependency of:")
+    for var dep in dependents {
+        var label : string = ""
+        if dep == manifest.name() {
+            if manifest.is_virtual() {
+                label = "(workspace)"
+            } else {
+                label = manifest.name() + " (root)"
+            }
+        } else {
+            label = dep + " " + graph.get(dep).version().to_string()
+        }
+        io.println("  {label}")
+    }
+    for var x in kqtc.pkg.util.sorted_strings(extra) {
+        io.println("  " + x.substring(x.find("\0") + 1, x.len()))
+    }
+}

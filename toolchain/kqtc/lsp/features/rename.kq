@@ -1,0 +1,240 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Renaming (`textDocument/prepareRename`, `textDocument/rename`): the name under
+the cursor and every other name of its declaration (`occurrences`), the
+declaration's own name included, changed to the new name. An import alias is
+renamed in its import and its uses (`aliases.kq`).
+
+What is renamed is a declaration of the document, with the document free of
+errors -- the analysis must have resolved every name. Refused, with the
+reason: a declaration of a library or of another file, a constructor (always
+`init`), an operator, a type parameter, a generic class or struct, a method that is virtual or overrides one, the entry
+point `main`, a declaration a module exports or a member of an exported type
+(other files may name it: the workspace is not covered yet). The new name must
+be a name -- not a keyword -- that the document does not already declare or
+use.
+
+@since 1.0
+#/
+module kqtc.lsp.features
+
+import kqtc.diag.diagnostic
+import kqtc.frontend.ast
+import kqtc.frontend.lexer
+import kqtc.frontend.token
+import kqtc.lsp.analysis
+import kqtc.lsp.workspace
+import encoding.json
+
+/# The declaration a rename at a position would change, or why it is refused. #/
+export class RenameTarget {
+    /# The name node under the cursor, -1 for none. #/
+    var name : int32
+    /# The declaration, -1 when refused. #/
+    var declaration : int32
+    /# Why the rename is refused, "" when it is not. #/
+    var refusal : string
+    /# The import alias renamed (`aliases.kq`), when it is one: `declaration` stays -1. #/
+    var alias : AliasNames
+    /# The token of the alias under the cursor, -1 when it is not an alias. #/
+    var alias_token : int32
+
+    fn init() var {
+        self.name = -1
+        self.declaration = -1
+        self.refusal = ""
+        self.alias = AliasNames()
+        self.alias_token = -1
+    }
+}
+
+/# What a rename at the character index `offset` of the analysis `a` would change. #/
+export fn rename_target(var a : kqtc.lsp.analysis.Analysis, offset : int32) -> RenameTarget {
+    var out : RenameTarget = RenameTarget()
+    var alias : AliasNames = kqtc.lsp.features.alias_at(a, offset)
+    if alias.found() {
+        if a.error_count() > 0 or not a.complete {
+            out.refusal = "The document has errors: renaming needs every name resolved"
+            return out
+        }
+        out.alias = alias
+        out.alias_token = a.name_token_at(offset)
+        return out
+    }
+    out.name = a.name_node_at(offset)
+    if out.name < 0 {
+        // The name of a constructor is a keyword, no name node of the tree.
+        if kqtc.lsp.features._on_init(a, offset) {
+            out.refusal = "A constructor is always named 'init'"
+        } else {
+            out.refusal = "There is no name to rename here"
+        }
+        return out
+    }
+    var d : int32 = kqtc.lsp.features.named_declaration(a, out.name)
+    if d < 0 {
+        out.refusal = "'" + a.tree.texts[out.name] + "' is not resolved: it cannot be renamed"
+        return out
+    }
+    var name : string = a.sema.name_of(d)
+    if a.sema.external.contains(d) {
+        out.refusal = "'" + name + "' is declared in a library: it cannot be renamed"
+        return out
+    }
+    if not kqtc.lsp.features.in_document(a, d) {
+        out.refusal = "'" + name + "' is not declared in this document"
+        return out
+    }
+    if a.error_count() > 0 or not a.complete {
+        out.refusal = "The document has errors: renaming needs every name resolved"
+        return out
+    }
+    var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[d]
+    if k == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+        out.refusal = "A constructor is always named 'init'"
+        return out
+    }
+    if k == kqtc.frontend.ast.NodeKind.TYPE_PARAM {
+        out.refusal = "'" + name + "' is a type parameter: renaming it is not covered"
+        return out
+    }
+    if (k == kqtc.frontend.ast.NodeKind.CLASS_DECL or k == kqtc.frontend.ast.NodeKind.STRUCT_DECL) and a.tree.children(d, kqtc.frontend.ast.Role.TYPE_PARAMS).len() > 0 {
+        out.refusal = "'" + name + "' is generic: renaming it is not covered"
+        return out
+    }
+    if k == kqtc.frontend.ast.NodeKind.OPERATOR_DECL {
+        out.refusal = "An operator cannot be renamed"
+        return out
+    }
+    var member : int32 = a.tree.parents[d]
+    if member >= 0 and a.tree.kinds[member] == kqtc.frontend.ast.NodeKind.CLASS_MEMBER
+            and (a.tree.flag(member, kqtc.frontend.ast.Attr.VIRTUAL) or a.tree.flag(member, kqtc.frontend.ast.Attr.OVERRIDE)) {
+        out.refusal = "'" + name + "' is virtual or overrides a method: renaming it is not covered"
+        return out
+    }
+    if k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL and name == "main" and kqtc.lsp.features.class_of_member(a, d) < 0 {
+        out.refusal = "The entry point 'main' cannot be renamed"
+        return out
+    }
+    if kqtc.lsp.features.exported(a, d) {
+        out.refusal = "'" + name + "' is exported: other files may name it, and renaming across files is not covered yet"
+        return out
+    }
+    out.declaration = d
+    return out
+}
+
+/# Whether the character index `offset` is on, or just past, the keyword `init`. #/
+fn _on_init(a : kqtc.lsp.analysis.Analysis, offset : int32) -> bool {
+    var t : int32 = 0
+    while t < a.tokens.count() and a.tokens.offsets[t] <= offset {
+        if a.tokens.kinds[t] == kqtc.frontend.token.TokenKind.INIT and offset <= a.tokens.offsets[t] + 4 {
+            return true
+        }
+        t = t + 1
+    }
+    return false
+}
+
+/# Whether the declaration `d` is exported, or is a member of an exported declaration. #/
+export fn exported(a : kqtc.lsp.analysis.Analysis, d : int32) -> bool {
+    var n : int32 = d
+    while n >= 0 {
+        if kqtc.lsp.analysis.is_declaration(a.tree.kinds[n]) and a.tree.flag(n, kqtc.frontend.ast.Attr.EXPORT) {
+            return true
+        }
+        var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[n]
+        if k == kqtc.frontend.ast.NodeKind.FUNCTION_DECL or k == kqtc.frontend.ast.NodeKind.OPERATOR_DECL or k == kqtc.frontend.ast.NodeKind.CLASS_CONSTRUCTOR {
+            if n != d {
+                // A declaration of a body: not reachable from another file.
+                return false
+            }
+        }
+        n = a.tree.parents[n]
+    }
+    return false
+}
+
+/# The answer to `prepareRename`: the range of the name and the name itself. #/
+export fn prepare_rename(var a : kqtc.lsp.analysis.Analysis, t : RenameTarget, e : enum kqtc.lsp.workspace.PositionEncoding) -> encoding.json.JsonValue {
+    if t.alias_token >= 0 {
+        var at : encoding.json.JsonValue = encoding.json.json_object()
+        at.set("range", kqtc.lsp.features.token_location(a, t.alias_token, e).get("range"))
+        at.set("placeholder", encoding.json.json_string(t.alias.alias))
+        return at
+    }
+    var line : int32 = a.tree.lines[t.name] - 1
+    var column : int32 = a.name_column_of(t.name)
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("range", kqtc.lsp.features.range(a.text_lines, line, column, line, column + a.tree.texts[t.name].len(), e))
+    out.set("placeholder", encoding.json.json_string(a.tree.texts[t.name]))
+    return out
+}
+
+/# Why `new_name` cannot replace the name of the declaration `d` in the analysis `a`; "" when it can. #/
+export fn new_name_refusal(var a : kqtc.lsp.analysis.Analysis, d : int32, new_name : string) -> string {
+    return kqtc.lsp.features.name_refusal(a, a.sema.name_of(d), new_name)
+}
+
+/#
+Why `new_name` cannot replace the name `old` in the analysis `a`; "" when it can: it must
+be a name, not a keyword, and not one the document declares or uses already (an import
+alias's included).
+#/
+export fn name_refusal(var a : kqtc.lsp.analysis.Analysis, old : string, new_name : string) -> string {
+    var bag : kqtc.diag.diagnostic.DiagnosticBag = kqtc.diag.diagnostic.DiagnosticBag(10)
+    var lexer : kqtc.frontend.lexer.Lexer = kqtc.frontend.lexer.Lexer("<new name>", new_name, bag, 0, 0)
+    var tokens : kqtc.frontend.token.Tokens = lexer.tokenize()
+    if bag.items.len() > 0 or tokens.count() != 2 or tokens.kinds[0] != kqtc.frontend.token.TokenKind.IDENT or tokens.texts[0] != new_name {
+        return "'" + new_name + "' is not a name"
+    }
+    if new_name == old {
+        return ""
+    }
+    var n : int32 = 0
+    while n < a.own_nodes {
+        var k : enum kqtc.frontend.ast.NodeKind = a.tree.kinds[n]
+        var declares : bool = kqtc.lsp.analysis.is_declaration(k) or k == kqtc.frontend.ast.NodeKind.STRUCT_FIELD or k == kqtc.frontend.ast.NodeKind.ENUM_VALUE
+        if declares and a.tree.lines[n] > 0 and a.sema.name_of(n) == new_name {
+            return "'" + new_name + "' is already declared in this document"
+        }
+        n = n + 1
+    }
+    for var used in a.names_in_order() {
+        if a.tree.texts[used] == new_name {
+            return "'" + new_name + "' is already used in this document"
+        }
+    }
+    // The names an import gives: its module's first name, its alias.
+    var t : int32 = 0
+    while t < a.tokens.count() {
+        if a.tokens.kinds[t] == kqtc.frontend.token.TokenKind.IMPORT and t + 1 < a.tokens.count() {
+            var alias : int32 = kqtc.lsp.features._alias_of_import(a, t)
+            if a.tokens.texts[t + 1] == new_name or (alias >= 0 and a.tokens.texts[alias] == new_name) {
+                return "'" + new_name + "' already names an import of this document"
+            }
+        }
+        t = t + 1
+    }
+    return ""
+}
+
+/# The `WorkspaceEdit` that renames the declaration `d` of the analysis `a` to `new_name`. #/
+export fn rename_edit(var a : kqtc.lsp.analysis.Analysis, d : int32, new_name : string, e : enum kqtc.lsp.workspace.PositionEncoding) -> encoding.json.JsonValue {
+    var length : int32 = a.sema.name_of(d).len()
+    var edits : encoding.json.JsonValue = encoding.json.json_array()
+    for var key in kqtc.lsp.features.occurrences(a, d, true) {
+        var line : int32 = cast<int32>(key >> 32)
+        var column : int32 = cast<int32>(key & 0xFFFF_FFFF)
+        var edit : encoding.json.JsonValue = encoding.json.json_object()
+        edit.set("range", kqtc.lsp.features.range(a.text_lines, line, column, line, column + length, e))
+        edit.set("newText", encoding.json.json_string(new_name))
+        edits.push(edit)
+    }
+    var changes : encoding.json.JsonValue = encoding.json.json_object()
+    changes.set(a.uri, edits)
+    var out : encoding.json.JsonValue = encoding.json.json_object()
+    out.set("changes", changes)
+    return out
+}

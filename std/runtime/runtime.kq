@@ -1,0 +1,968 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The actor runtime's files, read as the VM reads them: a program's `runtime.toml` (the
+actor runtime's pools and `await` timeout) and the `.actor` descriptors (how one actor
+class is supervised). Explicit import: `import runtime`.
+
+What a file is refused for, and the message, are the VM's: `koloq build` checks a
+package's `runtime/` with this module, so what it accepts is what the VM accepts at
+start or at spawn. The VM's reader (`actor.c`) is the oracle: this module's checks
+and messages follow it. Specification: doc/tools/spec/runtime-config.md; guide:
+Koloq guide chapter 44, and chapter 129 (doc/lang/guide/129-runtime.md) for
+this module.
+@since 1.0
+#/
+module runtime
+
+import root
+import stdext
+import io
+import io.file
+import text
+import encoding.toml
+import fs
+import time
+
+/#
+A file the VM cannot use. `message` names the file and, when there is one, the line:
+`runtime/w.actor: line 3 is not 'key = value' nor a [section]: oops`.
+@since 1.0
+#/
+export class RuntimeConfigException extends root.Exception {
+    /# Builds the exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+fn _fail(message : string) {
+    var e : RuntimeConfigException = RuntimeConfigException()
+    e.message = message
+    throw e
+}
+
+// ---------------------------------------------------------------------------
+// Lines: the readers' own scanning (both VMs read these files line by line).
+// ---------------------------------------------------------------------------
+
+/# The Unicode whitespace characters, those `_strip()` removes. #/
+fn _is_space(code : uint32) -> bool {
+    if code == 32 or (code >= 9 and code <= 13) or (code >= 28 and code <= 31) {
+        return true
+    }
+    if code < 133 {
+        return false
+    }
+    return code == 133 or code == 160 or code == 5760 or (code >= 8192 and code <= 8202) or code == 8232 or code == 8233 or code == 8239 or code == 8287 or code == 12_288
+}
+
+/# `s` without the Unicode whitespace around it (`_is_space`). #/
+fn _strip(s : string) -> string {
+    var a : int32 = 0
+    var b : int32 = s.len()
+    while a < b {
+        var c : char = s[a]
+        if not _is_space(cast<uint32>(c)) {
+            break
+        }
+        a = a + 1
+    }
+    while b > a {
+        var c : char = s[b - 1]
+        if not _is_space(cast<uint32>(c)) {
+            break
+        }
+        b = b - 1
+    }
+    return s.substring(a, b)
+}
+
+/# `s` without the spaces, tabs and carriage returns around it. #/
+fn _strip_str(s : string) -> string {
+    var a : int32 = 0
+    var b : int32 = s.len()
+    while a < b and (s[a] == ' ' or s[a] == '\t' or s[a] == '\r') {
+        a = a + 1
+    }
+    while b > a and (s[b - 1] == ' ' or s[b - 1] == '\t' or s[b - 1] == '\r') {
+        b = b - 1
+    }
+    return s.substring(a, b)
+}
+
+/# `s` without trailing spaces, tabs and carriage returns. #/
+fn _rstrip_str(s : string) -> string {
+    var b : int32 = s.len()
+    while b > 0 and (s[b - 1] == ' ' or s[b - 1] == '\t' or s[b - 1] == '\r') {
+        b = b - 1
+    }
+    return s.substring(0, b)
+}
+
+/#
+`line` (already stripped) without its TOML comment: from the first `#` outside a
+double-quoted string (where `\"` does not end it) to the end, then the blanks before
+it -- the VMs' strip_comment.
+#/
+fn _strip_comment(line : string) -> string {
+    var in_string : bool = false
+    var i : int32 = 0
+    while i < line.len() {
+        var c : char = line[i]
+        if in_string {
+            if c == '\\' and i + 1 < line.len() {
+                i = i + 1
+            } else if c == '"' {
+                in_string = false
+            }
+        } else if c == '"' {
+            in_string = true
+        } else if c == '#' {
+            return _rstrip_str(line.substring(0, i))
+        }
+        i = i + 1
+    }
+    return line
+}
+
+fn _is_section(line : string) -> bool {
+    return line.starts_with("[") and line.ends_with("]") and line.len() > 2
+}
+
+/# The text of a file, or a `cannot be read` exception: missing, not a file, not UTF-8. #/
+fn _read_text(path : string) -> string {
+    var out : string = ""
+    var ok : bool = fs.is_file(path)
+    if ok {
+        try {
+            var data : array<uint8> = io.file.read_bytes(path)
+            if data.is_valid_utf8() {
+                out = data.from_utf8()
+            } else {
+                ok = false
+            }
+        } catch (e : root.Exception) {
+            ok = false
+        }
+    }
+    if not ok {
+        _fail(path + ": cannot be read")
+    }
+    return out
+}
+
+/#
+Why the text does not parse as TOML (checked after the line checks): `line <n>: invalid TOML:
+<what>`, the parser's position left out of `<what>`; empty when it parses.
+#/
+fn _toml_problem(t : string) -> string {
+    var problem : string = ""
+    try {
+        var doc : encoding.toml.TomlValue = encoding.toml.parse(t)
+    } catch (e : encoding.toml.TomlException) {
+        var what : string = e.message
+        var at : int32 = what.find(" (at line ")
+        if at > 0 {
+            what = what.substring(0, at)
+        }
+        problem = e.line > 0 ? "line {e.line}: invalid TOML: {what}" : "invalid TOML: {what}"
+    }
+    return problem
+}
+
+/# A positive 32-bit integer written in decimal (1 to 10 digits), or 0. #/
+fn _positive_int(t : string) -> int64 {
+    if t.len() == 0 or t.len() > 10 {
+        return 0
+    }
+    var v : int64 = 0
+    var i : int32 = 0
+    while i < t.len() {
+        var c : char = t[i]
+        var code : uint32 = cast<uint32>(c)
+        if code < 48 or code > 57 {
+            return 0
+        }
+        v = v * 10 + cast<int64>(code - 48)
+        i = i + 1
+    }
+    if v <= 0 or v > 2_147_483_647 {
+        return 0
+    }
+    return v
+}
+
+/# A bare key: 1 to 64 of `[A-Za-z0-9_-]`. #/
+fn _is_bare_key(k : string) -> bool {
+    if k.len() == 0 or k.len() > 64 {
+        return false
+    }
+    var i : int32 = 0
+    while i < k.len() {
+        var c : char = k[i]
+        var code : uint32 = cast<uint32>(c)
+        var ok : bool = (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 45 or code == 95
+        if not ok {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// runtime.toml
+// ---------------------------------------------------------------------------
+
+/# At most this many `[runtime.pools.<name>]` sections. #/
+export const MAX_POOLS : int32 = 32
+
+/#
+A program's `runtime.toml`: the `await` timeout and the thread count of its worker pools.
+@since 1.0
+#/
+export class RuntimeConfig {
+    private var _source : string
+    private var _timeout : int64
+    private var _pools : array<string>
+    private var _threads : array<int64>
+
+    fn init(source : string) var {
+        self._source = source
+        self._timeout = 0
+        self._pools = []
+        self._threads = []
+    }
+
+    /# The file it was read from. @returns The path. #/
+    fn source_path() -> string {
+        return self._source
+    }
+
+    /# Whether `[runtime].call_wait_timeout` is set. @returns `true` if an `await` has a limit. #/
+    fn has_call_wait_timeout() -> bool {
+        return self._timeout > 0
+    }
+
+    /# How long an `await` waits at most. @returns The milliseconds, 0 when there is no limit. #/
+    fn call_wait_timeout_ms() -> int64 {
+        return self._timeout
+    }
+
+    /# The pools whose thread count is set, in the order of the file. @returns The names. #/
+    fn pool_names() -> array<string> {
+        var out : array<string> = []
+        var i : int32 = 0
+        while i < self._pools.len() {
+            if self._threads[i] > 0 {
+                out.append(self._pools[i])
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /# The thread count of a pool. @param pool The pool's name. @returns The count, 0 when not set (the VM's default). #/
+    fn threads_for(pool : string) -> int64 {
+        var i : int32 = 0
+        while i < self._pools.len() {
+            if self._pools[i] == pool {
+                return self._threads[i]
+            }
+            i = i + 1
+        }
+        return 0
+    }
+
+    /#
+    Reads a `runtime.toml` as the VM does when the program starts -- strictly: only
+    `[runtime]` with `call_wait_timeout`, and up to 32 `[runtime.pools.<name>]` with
+    `threads` (1 to 2^31 - 1) and `type` (a string, descriptive only).
+    @param path  The file.
+    @returns     Its settings.
+    @throws RuntimeConfigException  If the file cannot be read, holds anything else or a value
+                                of the wrong kind, or is not valid TOML; the message names the
+                                file and the line, as the VM's.
+    #/
+    static fn read(path : string) -> RuntimeConfig {
+        var source : string = _read_text(path)
+        var cfg : RuntimeConfig = RuntimeConfig(path)
+        var in_runtime : bool = false
+        var pool : string = ""
+        var section_name : string = ""
+        var lines : array<string> = source.split("\n")
+        var number : int32 = 0
+        while number < lines.len() {
+            var line : string = _strip_comment(_strip_str(lines[number]))
+            number = number + 1
+            if line.len() == 0 {
+                continue
+            }
+            if _is_section(line) {
+                var name : string = _strip_str(line.substring(1, line.len() - 1))
+                if name == "runtime" {
+                    in_runtime = true
+                    pool = ""
+                } else if name.starts_with("runtime.pools.") and _is_bare_key(name.substring(14, name.len())) {
+                    var p : string = name.substring(14, name.len())
+                    if cfg._pool_index(p) < 0 {
+                        if cfg._pools.len() == MAX_POOLS {
+                            _fail("{path}: line {number}: more than 32 pools: {line}")
+                        }
+                        cfg._pools.append(p)
+                        cfg._threads.append(0)
+                    }
+                    in_runtime = false
+                    pool = p
+                } else {
+                    _fail("{path}: line {number}: unknown section {line}")
+                }
+                section_name = name
+                continue
+            }
+            var eq : int32 = line.find("=")
+            var key : string = ""
+            var value : string = ""
+            if eq >= 0 {
+                key = _strip_str(line.substring(0, eq))
+                value = _strip_str(line.substring(eq + 1, line.len()))
+            }
+            if eq < 0 or key.len() == 0 or value.len() == 0 {
+                _fail("{path}: line {number} is not 'key = value' nor a [section]: {line}")
+            }
+            if not in_runtime and pool.len() == 0 {
+                _fail("{path}: line {number}: '{key}' is outside any section")
+            }
+            if in_runtime and key == "call_wait_timeout" {
+                var ms : int64 = _span_ms(value, 1)
+                if ms < 0 {
+                    _fail("{path}: line {number}: {key} must be " + _span_text("1ms") + ": {line}")
+                }
+                cfg._timeout = ms
+            } else if in_runtime and key == "call_wait_timeout_ms" {
+                _fail("{path}: line {number}: {key} " + _renamed_text("call_wait_timeout", "30s") + ": {line}")
+            } else if not in_runtime and key == "threads" {
+                var threads : int64 = _positive_int(value)
+                if threads == 0 {
+                    _fail("{path}: line {number}: {key} must be a positive integer: {line}")
+                }
+                cfg._threads[cfg._pool_index(pool)] = threads
+            } else if not in_runtime and key == "type" {
+                if not (value.len() >= 2 and value.starts_with("\"") and value.ends_with("\"")) {
+                    _fail("{path}: line {number}: {key} must be a string: {line}")
+                }
+            } else {
+                _fail("{path}: line {number}: unknown key '{key}' in [{section_name}]")
+            }
+        }
+        var problem : string = _toml_problem(source)
+        if problem.len() > 0 {
+            _fail(path + ": " + problem)
+        }
+        return cfg
+    }
+
+    private fn _pool_index(pool : string) -> int32 {
+        var i : int32 = 0
+        while i < self._pools.len() {
+            if self._pools[i] == pool {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+}
+
+/#
+Reads a `runtime.toml` as the VM does when the program starts (`RuntimeConfig.read`).
+@param path  The file.
+@returns     Its settings.
+@throws RuntimeConfigException  If the VM would refuse it.
+#/
+export fn read_runtime_config(path : string) -> RuntimeConfig {
+    return RuntimeConfig.read(path)
+}
+
+// ---------------------------------------------------------------------------
+// .actor descriptors
+// ---------------------------------------------------------------------------
+
+/# The first line neither blank, a comment, a section nor `key = value`: its number, or 0. #/
+fn _line_error(lines : array<string>) -> int32 {
+    var number : int32 = 0
+    while number < lines.len() {
+        var line : string = _strip_comment(_strip_str(lines[number]))
+        number = number + 1
+        if line.len() == 0 or _is_section(line) {
+            continue
+        }
+        var eq : int32 = line.find("=")
+        if eq >= 0 and _strip_str(line.substring(0, eq)).len() > 0 and _strip_str(line.substring(eq + 1, line.len())).len() > 0 {
+            continue
+        }
+        return number
+    }
+    return 0
+}
+
+/# A decimal integer, digits only, from `low` to 2^31-1. #/
+fn _int_from(t : string, low : int64) -> bool {
+    if t.len() == 0 or t.len() > 10 {
+        return false
+    }
+    var v : int64 = 0
+    var i : int32 = 0
+    while i < t.len() {
+        var code : uint32 = cast<uint32>(t[i])
+        if code < 48 or code > 57 {
+            return false
+        }
+        v = v * 10 + cast<int64>(code - 48)
+        i = i + 1
+    }
+    return v >= low and v <= 2_147_483_647
+}
+
+/#
+Whether `v` is a size as `kqvm --heap-size` takes it: in a string, digits (a decimal point
+allowed), then an optional `K`, `M` or `G` (either case) and an optional `B`; outside a
+string, a decimal integer (a number of bytes), as any value is a string or an integer.
+More than 0.
+#/
+fn _is_size(v : string) -> bool {
+    var quoted : bool = _is_quoted(v)
+    var t : string = quoted ? v.substring(1, v.len() - 1) : v
+    if not quoted {
+        for var c in t.chars() {
+            if cast<uint32>(c) < 48 or cast<uint32>(c) > 57 {
+                return false
+            }
+        }
+    }
+    var i : int32 = 0
+    var digits : int32 = 0
+    var nonzero : bool = false
+    while i < t.len() and ((cast<uint32>(t[i]) >= 48 and cast<uint32>(t[i]) <= 57) or t[i] == '.') {
+        if t[i] != '.' {
+            digits = digits + 1
+            if t[i] != '0' {
+                nonzero = true
+            }
+        }
+        i = i + 1
+    }
+    if digits == 0 or not nonzero {
+        return false
+    }
+    if i < t.len() and (t[i] == 'k' or t[i] == 'K' or t[i] == 'm' or t[i] == 'M' or t[i] == 'g' or t[i] == 'G') {
+        i = i + 1
+    }
+    if i < t.len() and (t[i] == 'b' or t[i] == 'B') {
+        i = i + 1
+    }
+    return i == t.len()
+}
+
+fn _is_quoted(v : string) -> bool {
+    return v.len() >= 2 and v.starts_with("\"") and v.ends_with("\"")
+}
+
+// What a time key takes, and what its old name says: the VM's own words.
+fn _span_text(least : string) -> string {
+    return "a duration in a string, from " + least + " to 24day 20h 31min 23s 647ms (\"30s\", \"1min 30s\")"
+}
+
+fn _renamed_text(name : string, example : string) -> string {
+    return "renamed: write `" + name + " = \"" + example + "\"`, a duration in a string"
+}
+
+// `value`, as written in the file, as a duration in a string (time.span) of at least
+// `least_ms` milliseconds and at most 2^31-1: the milliseconds, or -1.
+fn _span_ms(value : string, least_ms : int64) -> int64 {
+    if not _is_quoted(value) {
+        return -1
+    }
+    var ms : int64 = -1
+    try {
+        ms = time.span(value.substring(1, value.len() - 1))
+    } catch (e : time.TimeException) {
+        return -1
+    }
+    if ms < least_ms or ms > 2_147_483_647 {
+        return -1
+    }
+    return ms
+}
+
+/# Whether `v` is one of the three words, quoted. #/
+fn _one_of(v : string, a : string, b : string, c : string) -> bool {
+    return v == "\"" + a + "\"" or v == "\"" + b + "\"" or v == "\"" + c + "\""
+}
+
+/#
+What `[section].key` must be when the VM reads that key and `value` is not one of the
+values it accepts; "" otherwise -- the VM's own check, which refuses such a value.
+#/
+fn _value_error_of(section : string, key : string, value : string) -> string {
+    var who : string = section + "." + key
+    if who == "actor.name" {
+        return _is_quoted(value) ? "" : "a string"
+    }
+    if who == "actor.pool" {
+        var ok : bool = _is_quoted(value) and _is_bare_key(value.substring(1, value.len() - 1))
+        return ok ? "" : "a pool name (1 to 64 letters, digits, '_' or '-')"
+    }
+    if who == "actor.heap_size" {
+        return _is_size(value) ? "" : "a size in a string, as `kqvm --heap-size` takes it (`heap_size = \"64M\"`, \"3G\"), or a number of bytes"
+    }
+    if who == "actor.stack_size" {
+        return _is_size(value) ? "" : "a size in a string, as `kqvm --stack-size` takes it (`stack_size = \"256K\"`), or a number of bytes"
+    }
+    if who == "actor.call_wait_timeout" or who == "supervision.within" {
+        return _span_ms(value, 1) >= 0 ? "" : _span_text("1ms")
+    }
+    if who == "restart.initial_delay" or who == "restart.max_delay" {
+        return _span_ms(value, 0) >= 0 ? "" : _span_text("0s")
+    }
+    if who == "actor.call_wait_timeout_ms" {
+        return _renamed_text("call_wait_timeout", "30s")
+    }
+    if who == "supervision.within_seconds" {
+        return _renamed_text("within", "1min")
+    }
+    if who == "restart.initial_delay_ms" {
+        return _renamed_text("initial_delay", "500ms")
+    }
+    if who == "restart.max_delay_ms" {
+        return _renamed_text("max_delay", "30s")
+    }
+    if who == "supervision.max_restarts" {
+        return _int_from(value, 0) ? "" : "an integer from 0 to 2147483647"
+    }
+    if who == "supervision.strategy" {
+        var ok : bool = _one_of(value, "one-for-one", "one-for-all", "rest-for-one")
+        return ok ? "" : "\"one-for-one\", \"one-for-all\" or \"rest-for-one\""
+    }
+    if who == "restart.policy" {
+        var ok : bool = _one_of(value, "always", "on-failure", "never")
+        return ok ? "" : "\"always\", \"on-failure\" or \"never\""
+    }
+    if who == "restart.backoff" {
+        var ok : bool = _one_of(value, "none", "linear", "exponential")
+        return ok ? "" : "\"none\", \"linear\" or \"exponential\""
+    }
+    if who == "mailbox.limit" {
+        return _int_from(value, 1) ? "" : "an integer from 1 to 2147483647"
+    }
+    if who == "mailbox.when_full" {
+        var ok : bool = _one_of(value, "reject", "wait", "drop-oldest")
+        return ok ? "" : "\"reject\", \"wait\" or \"drop-oldest\""
+    }
+    if who == "stream.credits" {
+        return _int_from(value, 1) ? "" : "an integer from 1 to 2147483647"
+    }
+    if who == "stream.when_full" {
+        var ok : bool = value == "\"wait\"" or value == "\"drop-oldest\""
+        return ok ? "" : "\"wait\" or \"drop-oldest\""
+    }
+    return ""
+}
+
+/#
+The first line giving a key the VM reads a value it does not accept, as the end of the
+message (`line <n>: [<section>].<key> must be …: <line>`), or "".
+#/
+fn _value_error(lines : array<string>) -> string {
+    var section : string = ""
+    var number : int32 = 0
+    while number < lines.len() {
+        var line : string = _strip_comment(_strip_str(lines[number]))
+        number = number + 1
+        if line.len() == 0 {
+            continue
+        }
+        if _is_section(line) {
+            section = line.substring(1, line.len() - 1)
+            continue
+        }
+        var eq : int32 = line.find("=")
+        if eq >= 0 {
+            var key : string = _strip_str(line.substring(0, eq))
+            var expected : string = _value_error_of(section, key, _strip_str(line.substring(eq + 1, line.len())))
+            if expected.len() > 0 {
+                return "line {number}: [{section}].{key} must be {expected}: {line}"
+            }
+        }
+    }
+    return ""
+}
+
+fn _table(doc : encoding.toml.TomlValue, key : string) -> encoding.toml.TomlValue {
+    if doc.has(key) and doc[key].is_table() {
+        return doc[key]
+    }
+    return encoding.toml.toml_table()
+}
+
+fn _string_or(t : encoding.toml.TomlValue, key : string, otherwise : string) -> string {
+    if t.has(key) and t[key].is_string() {
+        return t[key].as_string()
+    }
+    return otherwise
+}
+
+/# An integer setting, as `int()` takes it: an integer, a float (truncated), a bool, a decimal string. #/
+fn _int_or(t : encoding.toml.TomlValue, key : string, otherwise : int64) -> int64 {
+    if not t.has(key) {
+        return otherwise
+    }
+    var v : encoding.toml.TomlValue = t[key]
+    if v.is_int() {
+        return v.as_int()
+    }
+    if v.is_float() {
+        return cast<int64>(v.as_float())
+    }
+    if v.is_bool() {
+        if v.as_bool() {
+            return 1
+        }
+        return 0
+    }
+    if v.is_string() {
+        return _int_text(v.as_string(), otherwise)
+    }
+    return otherwise
+}
+
+// The time key `key` of `t` in milliseconds (a duration in a string, at least `least_ms`), or
+// `otherwise` when it is absent or no such duration.
+fn _span_or(t : encoding.toml.TomlValue, key : string, least_ms : int64, otherwise : int64) -> int64 {
+    if not t.has(key) or not t[key].is_string() {
+        return otherwise
+    }
+    var ms : int64 = _span_ms("\"" + t[key].as_string() + "\"", least_ms)
+    if ms < 0 {
+        return otherwise
+    }
+    return ms
+}
+
+/# A decimal string as `int()` reads it -- blanks around, a sign, `_` between digits -- or `otherwise`. #/
+fn _int_text(raw : string, otherwise : int64) -> int64 {
+    var t : string = _strip(raw)
+    var negative : bool = false
+    if t.starts_with("+") or t.starts_with("-") {
+        negative = t.starts_with("-")
+        t = t.substring(1, t.len())
+    }
+    if t.len() == 0 or t.len() > 24 {
+        return otherwise
+    }
+    var v : int64 = 0
+    var digits : int32 = 0
+    var i : int32 = 0
+    while i < t.len() {
+        var c : char = t[i]
+        var code : uint32 = cast<uint32>(c)
+        if code == 95 {
+            if i == 0 or i == t.len() - 1 or t[i - 1] == '_' {
+                return otherwise
+            }
+        } else if code >= 48 and code <= 57 {
+            if digits >= 18 {
+                return otherwise
+            }
+            v = v * 10 + cast<int64>(code - 48)
+            digits = digits + 1
+        } else {
+            return otherwise
+        }
+        i = i + 1
+    }
+    if negative {
+        return 0 - v
+    }
+    return v
+}
+
+
+/#
+A `.actor` descriptor: the actor class it supervises and the settings the VM applies
+when it spawns one -- the defaults where the file is silent.
+@since 1.0
+#/
+export class Descriptor {
+    private var _path : string
+    private var _class : string
+    private var _name : string
+    private var _pool : string
+    private var _timeout : int64
+    private var _strategy : string
+    private var _max_restarts : int64
+    private var _within_ms : int64
+    private var _policy : string
+    private var _backoff : string
+    private var _initial_delay_ms : int64
+    private var _max_delay_ms : int64
+    private var _declared : string
+
+    fn init(path : string, actor_class : string) var {
+        self._path = path
+        self._class = actor_class
+        self._declared = actor_class
+        self._name = ""
+        self._pool = ""
+        self._timeout = 0
+        self._strategy = "one-for-one"
+        self._max_restarts = 3
+        self._within_ms = 60_000
+        self._policy = "on-failure"
+        self._backoff = "none"
+        self._initial_delay_ms = 0
+        self._max_delay_ms = 0
+    }
+
+    /# The file. @returns The path. #/
+    fn path() -> string {
+        return self._path
+    }
+
+    /#
+    Reads a `.actor` descriptor as the VM does when it spawns the class: every line a
+    section, a `key = value`, a comment or blank; valid TOML; each key the VM reads, when
+    set, a value it accepts (`[restart].policy` `"always"`, `"on-failure"` or `"never"`,
+    `[supervision].max_restarts` an integer from 0 to 2^31-1…); and an `[actor].class`.
+    @param path  The file.
+    @returns     The descriptor.
+    @throws RuntimeConfigException  If the VM would refuse it; the message names the file and
+                                the line, as the VM's.
+    #/
+    static fn read(path : string) -> Descriptor {
+        var source : string = _read_text(path)
+        var lines : array<string> = source.split("\n")
+        var bad : int32 = _line_error(lines)
+        if bad > 0 {
+            _fail("{path}: line {bad} is not 'key = value' nor a [section]: {_strip_comment(_strip_str(lines[bad - 1]))}")
+        }
+        var wrong : string = _value_error(lines)
+        if wrong.len() > 0 {
+            _fail("{path}: {wrong}")
+        }
+        var problem : string = _toml_problem(source)
+        if problem.len() > 0 {
+            _fail(path + ": " + problem)
+        }
+        var doc : encoding.toml.TomlValue = encoding.toml.parse(source)
+        var actor : encoding.toml.TomlValue = _table(doc, "actor")
+        var declared : string = _strip(_string_or(actor, "class", ""))
+        if declared.len() == 0 {
+            _fail(path + ": [actor].class is missing")
+        }
+        var d : Descriptor = Descriptor(path, declared)
+        d._declared = _string_or(actor, "class", "")
+        d._name = _string_or(actor, "name", "")
+        d._pool = _string_or(actor, "pool", "")
+        d._timeout = _span_or(actor, "call_wait_timeout", 1, 0)
+        var sup : encoding.toml.TomlValue = _table(doc, "supervision")
+        d._strategy = _string_or(sup, "strategy", d._strategy)
+        d._max_restarts = _int_or(sup, "max_restarts", d._max_restarts)
+        d._within_ms = _span_or(sup, "within", 1, d._within_ms)
+        var rst : encoding.toml.TomlValue = _table(doc, "restart")
+        d._policy = _string_or(rst, "policy", d._policy)
+        d._backoff = _string_or(rst, "backoff", d._backoff)
+        d._initial_delay_ms = _span_or(rst, "initial_delay", 0, d._initial_delay_ms)
+        d._max_delay_ms = _span_or(rst, "max_delay", 0, d._max_delay_ms)
+        return d
+    }
+
+    /# `[actor].class` exactly as written, blanks included (the VM's conflict message quotes it). @returns The class. #/
+    fn declared_class() -> string {
+        return self._declared
+    }
+
+    /# `[actor].class` without the blanks around it (`workers.Listener`). @returns The class. #/
+    fn actor_class() -> string {
+        return self._class
+    }
+
+    /# The class's VM type name, every `.` a `_` (`workers_Listener`): what the VM looks up. @returns The name. #/
+    fn type_name() -> string {
+        return self._class.replace(".", "_")
+    }
+
+    /# `[actor].name`, the registry name. @returns The name, "" when absent. #/
+    fn actor_name() -> string {
+        return self._name
+    }
+
+    /# `[actor].pool`, the worker pool. @returns The pool, "" when absent. #/
+    fn pool() -> string {
+        return self._pool
+    }
+
+    /# `[actor].call_wait_timeout`. @returns The milliseconds, 0 when absent. #/
+    fn call_wait_timeout_ms() -> int64 {
+        return self._timeout
+    }
+
+    /# `[supervision].strategy`. @returns The strategy, `one-for-one` by default. #/
+    fn strategy() -> string {
+        return self._strategy
+    }
+
+    /# `[supervision].max_restarts`. @returns The count, 3 by default. #/
+    fn max_restarts() -> int64 {
+        return self._max_restarts
+    }
+
+    /# `[supervision].within`. @returns The window in milliseconds, 60000 (one minute) by default. #/
+    fn within_ms() -> int64 {
+        return self._within_ms
+    }
+
+    /# `[restart].policy`. @returns `always`, `on-failure` (the default) or `never`. #/
+    fn restart_policy() -> string {
+        return self._policy
+    }
+
+    /# `[restart].backoff`. @returns The backoff, `none` by default. #/
+    fn backoff() -> string {
+        return self._backoff
+    }
+
+    /# `[restart].initial_delay`. @returns The delay in milliseconds, 0 by default. #/
+    fn initial_delay_ms() -> int64 {
+        return self._initial_delay_ms
+    }
+
+    /# `[restart].max_delay`. @returns The delay in milliseconds, 0 by default. #/
+    fn max_delay_ms() -> int64 {
+        return self._max_delay_ms
+    }
+}
+
+/#
+Reads a `.actor` descriptor as the VM does when it spawns the class (`Descriptor.read`).
+@param path  The file.
+@returns     The descriptor.
+@throws RuntimeConfigException  If the VM would refuse it.
+#/
+export fn read_descriptor(path : string) -> Descriptor {
+    return Descriptor.read(path)
+}
+
+// ---------------------------------------------------------------------------
+// A directory, as the VM indexes it
+// ---------------------------------------------------------------------------
+
+/#
+The descriptors of a directory, as the VM indexes it when it looks for a class: its
+entries in name order -- an `.actor` file, or a sub-directory one level down (a package's, a
+hidden one left out) whose `.actor` files come in its place, in name order too.
+@param dir  The directory (a deployment's `KOLOQ_RUNTIME_DIR`, or a program's `runtime/`).
+@returns    Its descriptors.
+@throws RuntimeConfigException  If one of them cannot be used (the first, in that order), or
+                            two declare the same class -- the VM refuses to spawn then.
+#/
+export fn read_dir(dir : string) -> array<Descriptor> {
+    var problems : array<string> = check_dir(dir)
+    if problems.len() > 0 {
+        _fail(problems[0])
+    }
+    var out : array<Descriptor> = []
+    for var p in _index_paths(dir) {
+        out.append(read_descriptor(p))
+    }
+    return out
+}
+
+/# The `.actor` paths the VM indexes in `dir`, in its order. #/
+fn _index_paths(dir : string) -> array<string> {
+    var paths : array<string> = []
+    if not fs.is_dir(dir) {
+        return paths
+    }
+    for var name in _sorted(fs.list_dir(dir)) {
+        var full : string = dir + "/" + name
+        if name.ends_with(".actor") and fs.is_file(full) {
+            paths.append(full)
+        } else if fs.is_dir(full) and not name.starts_with(".") {
+            for var sub in _sorted(fs.list_dir(full)) {
+                if sub.ends_with(".actor") and fs.is_file(full + "/" + sub) {
+                    paths.append(full + "/" + sub)
+                }
+            }
+        }
+    }
+    return paths
+}
+
+fn _sorted(names : array<string>) -> array<string> {
+    var out : array<string> = names
+    out.sort()
+    return out
+}
+
+/#
+What the VM would report about a directory: the message of the first descriptor it
+cannot use, if one, else one message per class declared twice (`class 'W' is declared
+twice: <first file> and <second file>`). Empty when the VM can use every descriptor.
+@param dir  The directory.
+@returns    The problems, empty when there are none.
+#/
+export fn check_dir(dir : string) -> array<string> {
+    var seen_types : array<string> = []
+    var seen_paths : array<string> = []
+    var conflict_types : array<string> = []
+    var conflicts : array<string> = []
+    var paths : array<string> = _index_paths(dir)
+    // A while loop over the indices; `for var p in paths` with a catch inside is as
+    // valid (the compiler saves the loop's registers around a try).
+    var i : int32 = 0
+    while i < paths.len() {
+        var p : string = paths[i]
+        i = i + 1
+        var error : string = ""
+        var d : Descriptor = Descriptor(p, "")
+        try {
+            d = read_descriptor(p)
+        } catch (e : RuntimeConfigException) {
+            error = e.message
+        }
+        if error.len() > 0 {
+            return [error]
+        }
+        var k : int32 = 0
+        var first : int32 = -1
+        while k < seen_types.len() {
+            if seen_types[k] == d.type_name() {
+                first = k
+            }
+            k = k + 1
+        }
+        if first < 0 {
+            seen_types.append(d.type_name())
+            seen_paths.append(p)
+            continue
+        }
+        // One message per class, the last duplicate's (the VM keeps one per class).
+        var message : string = "class '{d.declared_class()}' is declared twice: {seen_paths[first]} and {p}"
+        var c : int32 = 0
+        var replaced : bool = false
+        while c < conflict_types.len() {
+            if conflict_types[c] == d.type_name() {
+                conflicts[c] = message
+                replaced = true
+            }
+            c = c + 1
+        }
+        if not replaced {
+            conflict_types.append(d.type_name())
+            conflicts.append(message)
+        }
+    }
+    return conflicts
+}

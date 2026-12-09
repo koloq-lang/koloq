@@ -1,0 +1,209 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// koloq-prof — the report (doc/tools/spec/koloq-prof/ 2.2)
+// ===========================================================================
+
+program kqprof
+
+import text
+import convert
+import sort
+
+fn ms(ns : int64) -> string {
+    var v : float64 = cast<float64>(ns) / 1000000.0
+    return "{v:10.1f}"
+}
+
+fn pct(part : int64, whole : int64) -> string {
+    var v : float64 = 0.0
+    if whole > 0 {
+        v = 100.0 * cast<float64>(part) / cast<float64>(whole)
+    }
+    return "{v:6.2f}%"
+}
+
+fn num(n : int64, width : int32) -> string {
+    var s : string = n.to_string()
+    while s.len() < width {
+        s = " " + s
+    }
+    return s
+}
+
+fn function_table(var out : text.StringBuilder, title : string, rows : array<FnRow>, top : int32, total_ns : int64, sampled : bool) {
+    out.append("\n=== {title} ===\n")
+    if sampled {
+        out.append("   incl_ms   share    self_ms   self+nat    samples   alloc_kb  function\n")
+    } else {
+        out.append("   incl_ms   share    self_ms   self+nat   instructions      calls     allocs   alloc_kb  function\n")
+    }
+    var i : int32 = 0
+    while i < rows.len() and (top == 0 or i < top) {
+        var r : FnRow = rows[i]
+        if sampled {
+            // a function's samples: those of its own code (a native's or a collection's, for them)
+            out.append("{ms(r.incl_ns)} {pct(r.incl_ns, total_ns)} {ms(r.self_ns)} {ms(r.self_plus_ns)} {num(r.calls, 10)} {num(r.bytes / cast<int64>(1024), 10)}  {r.name}\n")
+            i = i + 1
+            continue
+        }
+        out.append("{ms(r.incl_ns)} {pct(r.incl_ns, total_ns)} {ms(r.self_ns)} {ms(r.self_plus_ns)} {num(r.instrs, 14)} {num(r.calls, 10)} {num(r.allocs, 10)} {num(r.bytes / cast<int64>(1024), 10)}  {r.name}\n")
+        i = i + 1
+    }
+}
+
+/# Prints the report of `p` on `out`: the head, the threads, the functions (by `sort_by`: "both", "incl", "self" or "instructions"), the callers and callees of `focus` when it is not empty, the natives and the opcodes. #/
+fn print_report(var out : text.StringBuilder, p : Profile, top : int32, sort_by : string, focus : string) {
+    var v : Views = compute_views(p)
+    var secs : float64 = cast<float64>(p.wall_ns) / 1000000000.0
+    var counted : float64 = cast<float64>(v.total_ns) / 1000000000.0
+    out.append("=== koloq-prof: {p.program_path} ===\n")
+    if p.sampled() {
+        var period_us : int64 = p.sample_period_ns / cast<int64>(1000)
+        out.append("vm {p.vm}, {p.platform}, sampled every {period_us} us\n")
+        out.append("wall {secs:.3f} s; counted {counted:.3f} s (every thread's, summed); {v.total_calls} samples, {p.node_count() - 1} call contexts, {p.fn_names.len()} functions\n")
+        out.append("(times are estimates: each sample weighs the time since the one before; a function under a few samples is noise)\n")
+    } else {
+        out.append("vm {p.vm}, {p.platform}, {p.mode}\n")
+        out.append("wall {secs:.3f} s; counted {counted:.3f} s (every thread's, summed); {v.total_instrs} instructions, {v.total_calls} calls, {p.node_count() - 1} call contexts, {p.fn_names.len()} functions\n")
+    }
+    out.append("(incl: a function and everything it called, once per stack; self: its own code; self+nat: with the natives and collections it ran)\n")
+    if v.wait_ns > 0 {
+        var wait_s : float64 = cast<float64>(v.wait_ns) / 1000000000.0
+        var wait_share : float64 = 100.0 * cast<float64>(v.wait_ns) / cast<float64>(v.total_ns)
+        out.append("(of which waiting in natives: {wait_s:.3f} s, {wait_share:.1f} %: the [wait ...] rows -- a sleep, an await, a read -- under their native, out of self+nat and of the self time table)\n")
+    }
+
+    out.append("\n=== threads ===\n")
+    if p.sampled() {
+        out.append("  thread charged_ms     cpu_ms       runs      samples\n")
+    } else {
+        out.append("  thread charged_ms     cpu_ms       runs        calls\n")
+    }
+    for var t in p.threads {
+        out.append("{num(t.id, 8)}{ms(t.charged_ns)} {ms(t.cpu_ns)} {num(t.runs, 10)} {num(t.calls, 12)}\n")
+    }
+
+    var rows : array<FnRow> = clone v.rows
+    if sort_by == "both" or sort_by == "incl" {
+        sort.sort_in_place_by<FnRow>(rows, | a : FnRow, b : FnRow | -> enum Ordering {
+            if a.incl_ns > b.incl_ns { return Ordering.LESS }
+            if a.incl_ns < b.incl_ns { return Ordering.GREATER }
+            return Ordering.EQUAL
+        })
+        function_table(out, "functions by inclusive time", rows, top, v.total_ns, p.sampled())
+    }
+    if sort_by == "both" or sort_by == "self" {
+        var working : array<FnRow> = []   // a wait is no function's own work
+        for var r in rows {
+            if r.kind != "wait" {
+                working.append(r)
+            }
+        }
+        sort.sort_in_place_by<FnRow>(working, | a : FnRow, b : FnRow | -> enum Ordering {
+            if a.self_ns > b.self_ns { return Ordering.LESS }
+            if a.self_ns < b.self_ns { return Ordering.GREATER }
+            return Ordering.EQUAL
+        })
+        function_table(out, "functions by self time", working, top, v.total_ns, p.sampled())
+    }
+    if sort_by == "alloc" {
+        sort.sort_in_place_by<FnRow>(rows, | a : FnRow, b : FnRow | -> enum Ordering {
+            if a.bytes > b.bytes { return Ordering.LESS }
+            if a.bytes < b.bytes { return Ordering.GREATER }
+            return Ordering.EQUAL
+        })
+        function_table(out, "functions by allocated bytes", rows, top, v.total_ns, p.sampled())
+    }
+    if sort_by == "instructions" and p.sampled() {
+        out.append("\n(a sampled profile counts no instruction: profile with koloq-prof run --instrument)\n")
+    } else     if sort_by == "instructions" {
+        sort.sort_in_place_by<FnRow>(rows, | a : FnRow, b : FnRow | -> enum Ordering {
+            if a.instrs > b.instrs { return Ordering.LESS }
+            if a.instrs < b.instrs { return Ordering.GREATER }
+            return Ordering.EQUAL
+        })
+        function_table(out, "functions by instructions", rows, top, v.total_ns, p.sampled())
+    }
+
+    if focus.len() > 0 {
+        var found : bool = false
+        var f : int32 = 0
+        while f < p.fn_names.len() {
+            if is_focus(p, f, focus) {
+                found = true
+            }
+            f = f + 1
+        }
+        if not found {
+            out.append("\n(no function named {focus})\n")
+        } else {
+            var which : array<bool> = [true, false]
+            for var callers in which {
+                var rel : array<FnRow> = related(p, v, focus, callers)
+                sort.sort_in_place_by<FnRow>(rel, | a : FnRow, b : FnRow | -> enum Ordering {
+                    if a.rel_ns > b.rel_ns { return Ordering.LESS }
+                    if a.rel_ns < b.rel_ns { return Ordering.GREATER }
+                    return Ordering.EQUAL
+                })
+                var title : string = "callees"
+                if callers {
+                    title = "callers"
+                }
+                out.append("\n=== {title} of {focus} (the inclusive time of the calls) ===\n")
+                out.append("        ms      calls  function\n")
+                var i : int32 = 0
+                while i < rel.len() and i < 40 {
+                    out.append("{ms(rel[i].rel_ns)} {num(rel[i].rel_calls, 10)}  {rel[i].name}\n")
+                    i = i + 1
+                }
+            }
+        }
+    }
+
+    var natives : array<NativeRow> = clone p.natives
+    sort.sort_in_place_by<NativeRow>(natives, | a : NativeRow, b : NativeRow | -> enum Ordering {
+        if a.ns > b.ns { return Ordering.LESS }
+        if a.ns < b.ns { return Ordering.GREATER }
+        return Ordering.EQUAL
+    })
+    out.append("\n=== natives (time, including what they call back) ===\n")
+    if p.native_cpu {
+        out.append("        ms     cpu_ms        calls  native\n")
+    } else {
+        out.append("        ms        calls  native\n")
+    }
+    var i : int32 = 0
+    while i < natives.len() and (top == 0 or i < top) {
+        var r : NativeRow = natives[i]
+        var label : string = native_display(r.id)
+        if p.native_cpu {
+            out.append("{ms(r.ns)} {ms(r.cpu_ns)} {num(r.calls, 12)}  {label}\n")
+        } else {
+            out.append("{ms(r.ns)} {num(r.calls, 12)}  {label}\n")
+        }
+        i = i + 1
+    }
+
+    if p.has_heap {
+        print_heap(out, p, 10)
+    }
+    if p.has_frozen {
+        print_frozen(out, p, 10)
+    }
+    if p.sampled() {
+        return                           // no opcode is counted
+    }
+    var ops : array<OpcodeRow> = clone p.opcodes
+    sort.sort_in_place_by<OpcodeRow>(ops, | a : OpcodeRow, b : OpcodeRow | -> enum Ordering {
+        if a.count > b.count { return Ordering.LESS }
+        if a.count < b.count { return Ordering.GREATER }
+        return Ordering.EQUAL
+    })
+    out.append("\n=== opcodes ===\n")
+    i = 0
+    while i < ops.len() and (top == 0 or i < top) {
+        out.append("{num(ops[i].count, 14)} {pct(ops[i].count, v.total_instrs)}  {ops[i].name}\n")
+        i = i + 1
+    }
+}

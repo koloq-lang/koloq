@@ -1,0 +1,354 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Native serialization of Koloq objects to a self-describing, opaque binary
+buffer (round-trip), driven by `lang.rtti` metadata. Cycles and shared
+references (aliasing) between class instances are supported via a memo
+table. A stream is portable: little-endian whatever the machine, its types
+named as the source names them, so another program with the same types, or
+another machine, reads it back. It is read by names: a type may gain or lose
+fields between the program that writes and the one that reads (the format:
+doc/format/serialize.md). It is NOT interoperable
+with anything outside Koloq - for that, use `encoding.json`/`encoding.binary`.
+Explicit import: `import serialize`.
+@since 1.0
+#/
+module serialize
+
+#require(library="base.kqs")
+import root
+import stdext
+import lang.rtti
+
+// Declared first (before any function that throws it, e.g. __check_header
+// below): a forward reference from a function body to an exception declared
+// LATER in the same file trips the compiler's generic-extension
+// monomorphization pass (see lang.rtti.md's RttiException for the same
+// convention/reason).
+/#
+Serialization error: `T` (or a sub-field) is not serializable (a function, a
+pointer, a future, an actor), the anti-DoS depth/size guard tripped, or - for
+`deserialize`/`peek_type_name`/`format_version` - the buffer is
+absent/truncated/corrupt, its format version is unknown, it holds another type
+than the expected one, a type it holds is unknown here, a field's type changed,
+or an enum member is unknown here. Its message says which, naming the type and
+the field.
+@since 1.0
+#/
+export class SerializeException extends root.Exception {
+    /# Builds the serialization exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Why a value could not be read (`UnreadableValueException.reason`).
+@since 1.0
+#/
+export enum UnreadableReason {
+    /# The bytes end before the value does. #/
+    TRUNCATED = 1,
+    /# The bytes are not a value of the format. #/
+    CORRUPT = 2,
+    /# The bytes were written by a later version of the format. #/
+    FORMAT_VERSION = 3,
+    /# The bytes hold a value of another type than the one asked for. #/
+    OTHER_TYPE = 4,
+    /# A type the bytes name is not known here. #/
+    UNKNOWN_TYPE = 5,
+    /# A field of the type has another type here. #/
+    FIELD_CHANGED = 6,
+    /# The bytes hold a member of an enum that is not known here. #/
+    UNKNOWN_MEMBER = 7
+}
+
+/#
+The bytes do not give a value of the type asked for: `type_name` and `field` say where reading
+stopped, `reason` why. Nothing half read is returned. A `SerializeException`: a `catch` of
+`SerializeException` receives it.
+@since 1.0
+#/
+export class UnreadableValueException extends SerializeException {
+    /# The type in which reading stopped. #/
+    var type_name : string
+    /# Its field where reading stopped; empty for the value itself. #/
+    var field : string
+    /# Why the value could not be read. #/
+    var reason : enum UnreadableReason
+
+    /#
+    @param message    What happened.
+    @param type_name  The type in which reading stopped.
+    @param field      Its field; empty for the value itself.
+    @param reason     Why the value could not be read.
+    #/
+    fn init(message : string, type_name : string, field : string, reason : enum UnreadableReason) {
+        super.init()
+        self.message = message
+        self.type_name = type_name
+        self.field = field
+        self.reason = reason
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native bindings (internal). The object-graph walk itself is native: no
+// generic runtime-typed field accessor is exposed to Koloq source today
+// (pointer<T> needs T fixed at compile time; lang.reflect's Any/box<T> -
+// which would provide this - does not exist). The VM's serialize natives
+// hold the encode/decode implementation and define the wire
+// format. format_version below stays pure Koloq (a fixed offset); the type
+// table -- its checks and peek_type_name -- is read by the natives.
+// ---------------------------------------------------------------------------
+
+// Exported (despite being internal): `serialize<T>`/`deserialize<T>` have
+// real Koloq bodies referencing these directly, and a generic function with
+// a body is re-parsed at each cross-module call site - so these must be
+// visible there too, or resolution fails for callers in a different
+// compilation unit. Spelled out as `array<uint8, 0>` rather than a typedef
+// alias for the byte buffer - not required for correctness (the former
+// cross-module typedef'd-array-in-a-generic-body bug this used to work
+// around is fixed - see ArrayHandler._resolve_array_type), just avoids
+// introducing a symbol with no public-API purpose.
+#native(function="serialize_encode", id=0x1600)
+export fn __serialize_encode<T>(value : T) -> array<uint8>
+
+#native(function="serialize_decode", id=0x1601)
+export fn __serialize_decode<T>(data : array<uint8>, probe : array<T>) -> T
+
+#native(function="serialize_peek_type_name", id=0x1603)
+export fn __serialize_peek_type_name(data : array<uint8>) -> string
+
+// Why this actor's last decode or image restore refused its bytes, as
+// "<reason>\t<type>\t<field>": the reason a number of the unreadable reasons (1 truncated,
+// 2 corrupt, 3 format version, 4 other type, 5 unknown type, 6 field changed, 7 unknown
+// member; 0 when it refused for none of them, or did not refuse), the type where reading
+// stopped and its field, each "" when none. Read it first in the handler of the refusal.
+#native(function="serialize_last_refusal", id=0x1608)
+export fn __serialize_last_refusal() -> string
+
+// An actor's image at rest (doc/format/image.md), as a bundle of content-addressed records:
+// record count u32, then each record (hash, length u32, bytes), the root last, then the
+// root's hash. Internal: what keeps an actor's state captures through it.
+#native(function="serialize_image_capture", id=0x1604)
+export fn __image_capture<T>(state : T) -> array<uint8>
+
+// The bytes a store holding the image `old` writes to keep the image `latest` too: the records
+// of `latest` that `old` has not. -1 when either is not a bundle.
+#native(function="serialize_image_new_bytes", id=0x1605)
+export fn __image_new_bytes(old : array<uint8>, latest : array<uint8>) -> int64
+
+// The state an image holds, made again: its types matched by name as a stream's are, each
+// object, array and map once, the frozen values frozen again. `probe` gives the type only.
+#native(function="serialize_image_restore", id=0x1606)
+export fn __image_restore<T>(bundle : array<uint8>, probe : array<T>) -> T
+
+// What an image of the caller's stack would hold: its frames, oldest first, the live values
+// written, the bytes, and the values it could not write, with why.
+#native(function="serialize_image_stack_report", id=0x1607)
+export fn __image_stack_report() -> string
+
+// The image of a whole actor at rest: its state, the messages it has not run yet and its
+// timers, read while the actor is held between two messages. Refused when it is not at rest.
+#native(function="serialize_image_capture_actor", id=0x1609)
+export fn __image_capture_actor<T>(actor : T) -> array<uint8>
+
+// An actor made from an image: its state filled before anything runs it (no field
+// initialiser, no init, no onStart), its messages posted again, its timers armed again. An
+// image in progress, read on the binary that wrote it only, also lays its frames again: its
+// message goes on from its call wait, sent anew, with no hook.
+#native(function="serialize_image_spawn", id=0x160A)
+export fn __image_spawn<T>(bundle : array<uint8>, probe : array<T>) -> T
+
+// The image the runtime keeps of an actor for its restart in place (on_restart = "image"):
+// a whole image as __image_capture_actor writes it, or its state alone; the VM keeps a copy,
+// and rebuilds the actor's state from it at a restart (onRestart, then onActivate; no init,
+// no onStart). An empty image forgets it. False when the actor is unknown.
+#native(function="serialize_image_checkpoint", id=0x160B)
+export fn __image_checkpoint<T>(actor : T, image : array<uint8>) -> bool
+
+// The image in progress of an actor parked on an `await` of one reply: its state, its frames,
+// the wait and the reply its message owes, read while it is held. Refused when it waits on no
+// single reply (or several, or a future), its reply has come, or its frames hold what an image
+// cannot write.
+#native(function="serialize_image_capture_waiting", id=0x160C)
+export fn __image_capture_waiting<T>(actor : T) -> array<uint8>
+
+// The hashes of an image's records, 16 bytes each, in its order, its root aside: what a store
+// keeps of the actor. A record is named by the hash of its content, so one that did not change
+// keeps its hash.
+#native(function="serialize_image_hashes", id=0x160D)
+export fn __image_hashes(bundle : array<uint8>) -> array<uint8>
+
+// A partial image: `bundle` without the records whose hashes `known` holds (what the store has
+// of the actor, as __image_hashes gives them), its root always kept -- what the store writes to
+// keep this image too.
+#native(function="serialize_image_without", id=0x160E)
+export fn __image_without(bundle : array<uint8>, known : array<uint8>) -> array<uint8>
+
+// The whole image a reader is given: the root of `partial`, and of `stored` and `partial` the
+// records that root reaches. Refused, naming the hash, when the root reaches a record neither
+// holds: an image missing a record is never read.
+#native(function="serialize_image_merge", id=0x160F)
+export fn __image_merge(stored : array<uint8>, partial : array<uint8>) -> array<uint8>
+
+// The hashes of the records the root of `bundle` reaches, 16 bytes each, the root aside: what a
+// store keeps for this image; a record no kept root reaches can be removed.
+#native(function="serialize_image_reached", id=0x1610)
+export fn __image_reached(bundle : array<uint8>) -> array<uint8>
+
+// Magic constant identifying the serialize wire format, at header offset 0 ("KQZ1").
+const _magic : uint32 = 0x4B51_5A31
+
+// Header layout (little-endian, doc/format/serialize.md): MAGIC u32 | VERSION u32 |
+// the root type's canonical name (length u32, UTF-8) | the type table | the root's
+// shape -- then the value.
+const _header_size : int32 = 12
+
+fn __read_u32_le(data : array<uint8>, offset : int32) -> uint32 {
+    return cast<uint32>(data[offset])
+        | (cast<uint32>(data[offset + 1]) << 8)
+        | (cast<uint32>(data[offset + 2]) << 16)
+        | (cast<uint32>(data[offset + 3]) << 24)
+}
+
+export fn __read_u64_le(data : array<uint8>, offset : int32) -> uint64 {
+    var lo : uint64 = cast<uint64>(__read_u32_le(data, offset))
+    var hi : uint64 = cast<uint64>(__read_u32_le(data, offset + 4))
+    return lo | (hi << 32)
+}
+
+// The words of deserialize for the same buffer.
+fn __check_header(data : array<uint8>) {
+    if data.len() < _header_size or __read_u32_le(data, 0) != _magic {
+        var e : SerializeException = SerializeException()
+        e.message = "not a serialize stream"
+        throw e
+    }
+}
+
+/#
+Version of the binary format produced by this implementation. Embedded in
+every stream and checked by `deserialize`.
+@since 1.0
+#/
+export const FORMAT_VERSION : uint32 = 2
+
+/#
+Serializes a value into a self-describing binary buffer (round-trip),
+driven by `T`'s RTTI metadata. Handles `struct`, `tuple`, `enum`, `variant`,
+`class` (including polymorphic instances - the dynamic type is embedded),
+`array` and `map`, including nested. Cyclic graphs and shared references
+between class instances are preserved via a memo table (deduplicated by
+identity). A `transient` field is not written.
+@typeparam T  Static type of the value (resolved at compile time).
+@param value  The value to serialize.
+@returns      The self-describing binary buffer.
+@throws SerializeException  If `T` (or a sub-field) is not serializable -- a
+                            function, a pointer, a future, an actor: the
+                            message names the type and the field -- or the
+                            depth/size anti-DoS guard is exceeded.
+#/
+export fn serialize<T is not exclusive>(value : T) -> array<uint8> {
+    var blob : array<uint8> = __serialize_encode(value)
+    if blob.len() == 0 {
+        throw SerializeException()
+    }
+    return blob
+}
+
+/#
+Reconstructs a value from a buffer produced by `serialize` - in this
+program or another one, on this machine or another. Validates the header
+(magic, format version), then reads by names: the root must be `T` (or a
+class derived from it), every class it holds must exist here. A field the
+stream has and the type here has not is skipped; a field the type here has
+and the stream has not takes the value its declaration gives it; a field
+whose type changed, or an enum member unknown here, throws rather than
+producing an incoherent value. Enum members are read by name.
+Back-references are resolved: deduplicated objects become shared again, and
+cycles are reformed.
+@typeparam T  Expected type of the reconstructed value (resolved at compile
+              time).
+@param data   The buffer produced by `serialize`.
+@returns      The reconstructed value, of type `T`.
+@throws UnreadableValueException  If the bytes do not give a value of `T`:
+                            absent, truncated or corrupt, another version of
+                            the format, another type than `T`, a type unknown
+                            here, a field whose type changed, an enum member
+                            unknown here; its fields name the type, the field
+                            and the reason.
+@throws SerializeException  If it refuses for no fault of the bytes (a guard).
+#/
+export fn deserialize<T is not exclusive>(data : array<uint8>) -> T {
+    var probe : array<T> = []
+    // The header and the type table are checked by the native, which throws
+    // a SerializeException saying what is wrong (serialize.md §4) and leaves
+    // the reason, the type and the field of a refusal of the bytes.
+    try {
+        return __serialize_decode(data, probe)
+    } catch (e : SerializeException) {
+        var why : array<string> = __serialize_last_refusal().split("\t")
+        if why.len() == 3 {
+            var reason : int32 = __unreadable_reason(why[0])
+            if reason > 0 {
+                throw UnreadableValueException(e.message, why[1], why[2], __reason_of(reason))
+            }
+        }
+        rethrow
+    }
+}
+
+// The number of a refusal's reason, as the native writes it; 0 for none.
+export fn __unreadable_reason(text : string) -> int32 {
+    if text.len() != 1 {
+        return 0
+    }
+    var c : char = text.char_at(0)
+    if c >= '1' and c <= '7' {
+        return cast<int32>(c) - cast<int32>('0')
+    }
+    return 0
+}
+
+// The reason numbered `n` (1 to 7).
+export fn __reason_of(n : int32) -> enum UnreadableReason {
+    if n == 1 { return UnreadableReason.TRUNCATED }
+    if n == 2 { return UnreadableReason.CORRUPT }
+    if n == 3 { return UnreadableReason.FORMAT_VERSION }
+    if n == 4 { return UnreadableReason.OTHER_TYPE }
+    if n == 5 { return UnreadableReason.UNKNOWN_TYPE }
+    if n == 6 { return UnreadableReason.FIELD_CHANGED }
+    return UnreadableReason.UNKNOWN_MEMBER
+}
+
+/#
+Reads the name of the type a stream holds, without decoding its content:
+its canonical name, the same in every program and on every machine (`Point`,
+`module_Type`, `array<int32,0>`). Useful for choosing the right target type
+before calling `deserialize<T>` - a message received from another service,
+say.
+@param data  The buffer produced by `serialize`.
+@returns     The canonical name of the stream's root type.
+@throws SerializeException  If the header is absent or invalid.
+#/
+export fn peek_type_name(data : array<uint8>) -> string {
+    __check_header(data)
+    var name : string = __serialize_peek_type_name(data)
+    if name == "" {
+        throw SerializeException()
+    }
+    return name
+}
+
+/#
+Reads the format version embedded in a stream's header.
+@param data  The buffer produced by `serialize`.
+@returns     The format version (see `FORMAT_VERSION`).
+@throws SerializeException  If the header is absent or invalid.
+#/
+export fn format_version(data : array<uint8>) -> uint32 {
+    __check_header(data)
+    return __read_u32_le(data, 4)
+}

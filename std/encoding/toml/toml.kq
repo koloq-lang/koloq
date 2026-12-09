@@ -1,0 +1,950 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+TOML (v1.0.0): read (`parse`) and write (`stringify`) a tree of `TomlValue` nodes.
+Explicit module: `import encoding.toml`.
+
+Modeled directly on `encoding.json`'s `JsonValue` (same class-tree-of-nodes shape,
+same "parallel arrays instead of `collections.OrderedMap`" workaround - exporting a
+class holding a monomorphised instance of an imported generic into module metadata
+is not yet supported by the compiler, see `encoding.json`'s own header comment).
+
+Error model (per root): no `Option`/`Result`. Test a node's kind before reading it;
+an incoherent access, or malformed input, throws `TomlException`.
+
+Deviations from the spec's literal draft:
+- `StringifyOptions` is declared WITHOUT inline field defaults (`= value` in a struct
+  field declaration is not exercised by any shipped module - `encoding.csv`'s own
+  `Dialect` struct is declared bare, with a separate `default_dialect()` factory
+  function doing the zero-init-then-assign dance by hand); `default_stringify_options`
+  plays that role here.
+- **Datetime forms.** TOML has four (offset date-time, local date-time, local date,
+  local time), `datetime.DateTime` one: a DATETIME node holds a `DateTime` (the missing
+  parts filled with defaults: no date -> 1970-01-01, no time -> midnight, no offset ->
+  UTC) and its `TomlDateTimeForm`, and is written back in that form.
+- `stringify`'s `group_tables` option controls exactly ONE level of `[section]`
+  grouping: a `TABLE`-valued key of the ROOT gets a bracketed header when
+  `group_tables` is `true` (the default); every other level of nesting (deeper
+  tables, arrays, inline tables, and always when `group_tables` is `false`) is
+  written as an inline `{ ... }`/`[ ... ]` value, an array of tables as an inline
+  array of inline tables. `stringify_pretty` writes the full document layout instead
+  (`[a.b]` at every depth, `[[array-of-tables]]`), that of the tomli-w writer.
+- Positions: every value parsed knows its line and column (`line`, `column`), every key
+  of a table where it is written (`key_line`, `key_column`); a parse error carries them
+  too (`TomlException.line`/`column`, and its message ends with `(at line L, column C)`).
+- Exponent-sign scanning in `_parse_number` is slightly permissive (a `+`/`-`
+  appearing anywhere after the first digit is accepted as part of the number, not
+  only immediately after `e`/`E`) - harmless for any valid TOML input, since a
+  bare sign elsewhere would make the surrounding document invalid anyway.
+
+@since 1.0
+#/
+module encoding.toml
+
+#require(library="base.kqs")
+import root
+import time
+import datetime
+
+// ---------------------------------------------------------------------------
+// Kinds, errors, and formatting options.
+// ---------------------------------------------------------------------------
+
+/#
+Category of a TOML node.
+@since 1.0
+#/
+export enum TomlKind {
+    STRING = 0,
+    INTEGER = 1,
+    FLOAT = 2,
+    BOOL = 3,
+    DATETIME = 4,
+    ARRAY = 5,
+    TABLE = 6
+}
+
+/#
+TOML error: malformed text (parsing, with position), or an access incoherent with a
+node's kind (e.g. `as_int` on a string, a missing key, a root that is not a table).
+@since 1.0
+#/
+export class TomlException extends root.Exception {
+    /# Line of a parse error in the text (1-based); 0 for any other error. #/
+    var line : int32
+    /# Column of a parse error in its line (1-based, in characters); 0 for any other error. #/
+    var column : int32
+
+    /# Builds the TOML exception. #/
+    fn init() {
+        super.init()
+        self.message = "invalid TOML"
+        self.line = 0
+        self.column = 0
+    }
+
+    /#
+    Builds the TOML exception with its cause.
+    @param message  What is wrong.
+    #/
+    fn init(message : string) {
+        super.init()
+        self.message = message
+        self.line = 0
+        self.column = 0
+    }
+
+    /#
+    Builds the exception of a parse error.
+    @param message  What is wrong, and where (`"expected '=' (at line 3, column 9)"`).
+    @param line     The line of the error (1-based).
+    @param column   The column of the error in its line (1-based, in characters).
+    #/
+    fn init(message : string, line : int32, column : int32) {
+        super.init()
+        self.message = message
+        self.line = line
+        self.column = column
+    }
+
+    /# @returns The message. #/
+    fn to_string() -> string {
+        return self.message
+    }
+}
+
+/#
+The form of a TOML date-time: TOML has four, `datetime.DateTime` one. A value keeps the
+form it was written in, and is written back in it (`datetime_form`).
+@since 1.0
+#/
+export enum TomlDateTimeForm {
+    /# `1979-05-27T07:32:00Z`, `1979-05-27T00:32:00-07:00`: an instant. #/
+    OFFSET_DATETIME = 0,
+    /# `1979-05-27T07:32:00`: no offset (held as UTC). #/
+    LOCAL_DATETIME = 1,
+    /# `1979-05-27`: a date (held at midnight UTC). #/
+    LOCAL_DATE = 2,
+    /# `07:32:00`: a time of day (held on 1970-01-01, UTC). #/
+    LOCAL_TIME = 3
+}
+
+/#
+Formatting options for `stringify_with`.
+@field indent          Indentation of nested inline structures (spaces; 0 = none).
+@field string_style    String style: `0` basic (`"..."`), `1` literal (`'...'`) when safe.
+@field sort_keys       Sort keys alphabetically (otherwise insertion order).
+@field group_tables    Group direct root sub-tables into `[a.b]` sections (see the
+                        module header for the exact, reduced scope of this option).
+@since 1.0
+#/
+export struct StringifyOptions {
+    indent : int32,
+    string_style : int32,
+    sort_keys : bool,
+    group_tables : bool
+}
+
+/#
+Default stringify options (no indent, basic strings, insertion order, one level of
+`[section]` grouping for root sub-tables).
+@returns  The default options.
+#/
+export fn default_stringify_options() -> struct StringifyOptions {
+    var o : struct StringifyOptions
+    o.indent = 0
+    o.string_style = 0
+    o.sort_keys = false
+    o.group_tables = true
+    return o
+}
+
+// ---------------------------------------------------------------------------
+// Private formatting helpers (declared before TomlValue: none of them construct
+// TomlValue, so none creates the free-function/self-class "Cycle between symbols"
+// dependency documented in bigint.kq; declared first so TomlValue's own methods -
+// which use them - satisfy the declaration-order requirement documented there too).
+// ---------------------------------------------------------------------------
+
+fn _is_bare_key_code(code : uint32) -> bool {
+    return (code >= 97 and code <= 122) or (code >= 65 and code <= 90) or (code >= 48 and code <= 57) or code == 95 or code == 45
+}
+
+fn _is_bare_key_char(c : string) -> bool {
+    if c >= "a" and c <= "z" {
+        return true
+    }
+    if c >= "A" and c <= "Z" {
+        return true
+    }
+    if c >= "0" and c <= "9" {
+        return true
+    }
+    return c == "-" or c == "_"
+}
+
+fn _is_valid_bare_key(k : string) -> bool {
+    var n : int32 = k.len()
+    if n == 0 {
+        return false
+    }
+    var i : int32 = 0
+    while i < n {
+        if not _is_bare_key_char(k[i:i + 1]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn _is_safe_for_literal(s : string) -> bool {
+    var n : int32 = s.len()
+    var i : int32 = 0
+    while i < n {
+        var c : string = s[i:i + 1]
+        if c == "'" or c == "\n" or c == "\r" {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Each run that needs no escape copied as one slice, the pieces joined once (a
+// character at a time copied the text built so far: quadratic).
+fn _escape_toml_string(s : string) -> string {
+    var parts : array<string> = []
+    var n : int32 = s.len()
+    var run : int32 = 0
+    var i : int32 = 0
+    while i < n {
+        var c : char = s.char_at(i)
+        var e : string = ""
+        if c == '"' {
+            e = "\\\""
+        } else if c == '\\' {
+            e = "\\\\"
+        } else if c == '\n' {
+            e = "\\n"
+        } else if c == '\t' {
+            e = "\\t"
+        } else if c == '\r' {
+            e = "\\r"
+        }
+        if e != "" {
+            parts.append(s[run:i])
+            parts.append(e)
+            run = i + 1
+        }
+        i = i + 1
+    }
+    if run == 0 {
+        return s
+    }
+    parts.append(s[run:n])
+    return parts.join("")
+}
+
+// Formats a scalar string VALUE per the requested style.
+fn _format_toml_string_value(s : string, opts : struct StringifyOptions) -> string {
+    if opts.string_style == 1 and _is_safe_for_literal(s) {
+        return "'" + s + "'"
+    }
+    return "\"" + _escape_toml_string(s) + "\""
+}
+
+// Formats a table/inline-table KEY: bare if safe, else a quoted basic string.
+fn _stringify_key(k : string) -> string {
+    if _is_valid_bare_key(k) {
+        return k
+    }
+    return "\"" + _escape_toml_string(k) + "\""
+}
+
+// The keys in code point order.
+fn _sorted_keys(keys : array<string>) -> array<string> {
+    var out : array<string> = keys
+    out.sort()
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// TomlValue - a node of the TOML tree.
+// ---------------------------------------------------------------------------
+
+// A DATETIME written in its form (a `TomlDateTimeForm` ordinal), ISO 8601: local
+// date-time (1), local date (2), local time (3), else offset date-time.
+fn _format_datetime(value : datetime.DateTime, form : int32) -> string {
+    if form == 1 {
+        return value.date().to_iso8601() + "T" + value.time().to_iso8601()
+    }
+    if form == 2 {
+        return value.date().to_iso8601()
+    }
+    if form == 3 {
+        return value.time().to_iso8601()
+    }
+    return value.to_iso8601()
+}
+
+/#
+A node of a TOML tree (a value of any TOML type).
+
+Only the field matching `kind` is meaningful: `str_val`/`int_val`/`float_val`/
+`bool_val`/`datetime_val` for the scalars, `items` for an ARRAY, `table_keys`/
+`table_vals` (parallel, insertion-ordered) for a TABLE.
+@since 1.0
+#/
+export class TomlValue implements root.Printable, root.Iterable<TomlValue> {
+    var kind_id : int32
+    var str_val : string
+    var int_val : int64
+    var float_val : float64
+    var bool_val : bool
+    var datetime_val : datetime.DateTime
+    var items : array<TomlValue>
+    var table_keys : array<string>
+    var table_vals : array<TomlValue>
+    // The index of each key in table_keys, once there are more than 8 (a lookup scanned
+    // every key, so building an object of k keys cost O(k²)). Made by
+    // `toml_table` (a table only, not every node); kept by `_set_at`;
+    // a lookup scans the keys when it does not cover them all.
+    var key_slots : map<string, int32>
+    /# The `TomlDateTimeForm` of a DATETIME, as its ordinal. #/
+    var datetime_form_id : int32
+    // Where the value starts in the text `parse` read: the character offset while
+    // parsing (-1 for a value built in code), then the 1-based line and column.
+    var src_offset : int32
+    var src_line : int32
+    var src_column : int32
+    // The same for each key of a TABLE, parallel to `table_keys`.
+    var key_offsets : array<int32>
+    var key_lines : array<int32>
+    var key_columns : array<int32>
+
+    /# Builds an empty STRING node (`""`). #/
+    fn init() var {
+        self.kind_id = 0
+        self.str_val = ""
+        self.int_val = 0
+        self.float_val = 0.0
+        self.bool_val = false
+        self.datetime_val = datetime.DateTime(datetime.Date(1970, 1, 1), datetime.Time(0, 0, 0, 0), datetime.TimeZone.utc())
+        self.items = []
+        self.table_keys = []
+        self.table_vals = []
+        self.datetime_form_id = 0
+        self.src_offset = -1
+        self.src_line = 0
+        self.src_column = 0
+        self.key_offsets = []
+        self.key_lines = []
+        self.key_columns = []
+    }
+
+    // Index of `key` in table_keys, or -1: through key_slots when it covers every key.
+    fn _key_index(key : string) -> int32 {
+        var n : int32 = self.table_keys.len()
+        if n > 8 and self.key_slots.len() == n {
+            if not self.key_slots.contains(key) {
+                return -1
+            }
+            var at : int32 = self.key_slots[key]
+            if at < n and self.table_keys[at] == key {
+                return at
+            }
+        }
+        var i : int32 = 0
+        while i < n {
+            if self.table_keys[i] == key {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /# Category of the node. @returns The `TomlKind`. #/
+    fn kind() -> enum TomlKind {
+        if self.kind_id == 0 {
+            return TomlKind.STRING
+        }
+        if self.kind_id == 1 {
+            return TomlKind.INTEGER
+        }
+        if self.kind_id == 2 {
+            return TomlKind.FLOAT
+        }
+        if self.kind_id == 3 {
+            return TomlKind.BOOL
+        }
+        if self.kind_id == 4 {
+            return TomlKind.DATETIME
+        }
+        if self.kind_id == 5 {
+            return TomlKind.ARRAY
+        }
+        return TomlKind.TABLE
+    }
+
+    // — Type tests —
+
+    /# @returns `true` if a string. #/
+    fn is_string() -> bool { return self.kind_id == 0 }
+    /# @returns `true` if an integer number. #/
+    fn is_int() -> bool { return self.kind_id == 1 }
+    /# @returns `true` if a floating-point number. #/
+    fn is_float() -> bool { return self.kind_id == 2 }
+    /# @returns `true` if a number (integer or float). #/
+    fn is_number() -> bool { return self.kind_id == 1 or self.kind_id == 2 }
+    /# @returns `true` if a boolean. #/
+    fn is_bool() -> bool { return self.kind_id == 3 }
+    /# @returns `true` if a date-time. #/
+    fn is_datetime() -> bool { return self.kind_id == 4 }
+    /# @returns `true` if an array. #/
+    fn is_array() -> bool { return self.kind_id == 5 }
+    /# @returns `true` if a table. #/
+    fn is_table() -> bool { return self.kind_id == 6 }
+
+    // — Scalar access (throw TomlException on a kind mismatch) —
+
+    /# String value. @returns The string. @throws TomlException if not STRING. #/
+    fn as_string() -> string {
+        if self.kind_id != 0 {
+            throw TomlException("as_string(): the value is not a string")
+        }
+        return self.str_val
+    }
+
+    /# Integer value. @returns The integer. @throws TomlException if not INTEGER. #/
+    fn as_int() -> int64 {
+        if self.kind_id != 1 {
+            throw TomlException("as_int(): the value is not an integer")
+        }
+        return self.int_val
+    }
+
+    /#
+    Floating-point value (accepts INTEGER, promoted).
+    @returns  The float.
+    @throws TomlException  If not numeric.
+    #/
+    fn as_float() -> float64 {
+        if self.kind_id == 2 {
+            return self.float_val
+        }
+        if self.kind_id == 1 {
+            return cast<float64>(self.int_val)
+        }
+        throw TomlException("as_float(): the value is not a number")
+    }
+
+    /# Boolean value. @returns The boolean. @throws TomlException if not BOOL. #/
+    fn as_bool() -> bool {
+        if self.kind_id != 3 {
+            throw TomlException("as_bool(): the value is not a boolean")
+        }
+        return self.bool_val
+    }
+
+    /#
+    Date-time value (see the module header for the precision-loss deviation).
+    @returns  The date-time.
+    @throws TomlException  If not DATETIME.
+    #/
+    fn as_datetime() -> datetime.DateTime {
+        if self.kind_id != 4 {
+            throw TomlException("as_datetime(): the value is not a datetime")
+        }
+        return self.datetime_val
+    }
+
+    // — Array / table size and access —
+
+    /#
+    Number of elements (ARRAY) or entries (TABLE).
+    @returns  The size.
+    @throws TomlException  Otherwise.
+    #/
+    fn len() -> int32 {
+        if self.kind_id == 5 {
+            return self.items.len()
+        }
+        if self.kind_id == 6 {
+            return self.table_keys.len()
+        }
+        throw TomlException("len(): the value is not an array or a table")
+    }
+
+    /#
+    Element of an array at `index`.
+    @param index  The index.
+    @returns      The node.
+    @throws TomlException/OutOfBoundException  If not ARRAY, or out of range.
+    #/
+    fn at(index : int32) -> TomlValue {
+        if self.kind_id != 5 {
+            throw TomlException("at(): the value is not an array")
+        }
+        return self.items[index]
+    }
+
+    /#
+    The elements of an array, from the first: `for var item in doc["tags"]` walks them. The
+    array is not changed during the walk: a change between two turns is not defined.
+    @returns  An iterator over them.
+    @throws TomlException  If the node is not an array, when the walk starts.
+    #/
+    fn iter() -> iterator<TomlValue> {
+        if self.kind_id != 5 {
+            throw TomlException("iter(): the value is not an array")
+        }
+        for var item in self.items {
+            yield item
+        }
+    }
+
+    /#
+    Whether a table has `key`.
+    @param key  The key.
+    @returns    `true` if present.
+    @throws TomlException  If not TABLE.
+    #/
+    fn has(key : string) -> bool {
+        if self.kind_id != 6 {
+            throw TomlException("has(): the value is not a table")
+        }
+        return self._key_index(key) >= 0
+    }
+
+    /#
+    Value of a table key.
+    @param key  The key.
+    @returns    The node.
+    @throws TomlException  If not TABLE, or the key is absent.
+    #/
+    fn get(key : string) -> TomlValue {
+        if self.kind_id != 6 {
+            throw TomlException("get(): the value is not a table")
+        }
+        var idx : int32 = self._key_index(key)
+        if idx < 0 {
+            throw TomlException("get(): no key '" + key + "'")
+        }
+        return self.table_vals[idx]
+    }
+
+    /#
+    Table keys, in insertion order.
+    @returns  The keys.
+    @throws TomlException  If not TABLE.
+    #/
+    fn keys() -> array<string> {
+        if self.kind_id != 6 {
+            throw TomlException("keys(): the value is not a table")
+        }
+        return self.table_keys
+    }
+
+    // — Mutation (tree construction) —
+
+    /# Appends an element to an array. @param value The node. @throws TomlException if not ARRAY. #/
+    fn push(value : TomlValue) var {
+        if self.kind_id != 5 {
+            throw TomlException("push(): the value is not an array")
+        }
+        self.items.append(value)
+    }
+
+    /# Sets/overwrites a table key. @param key The key. @param value The node. @throws TomlException if not TABLE. #/
+    fn set(key : string, value : TomlValue) var {
+        if self.kind_id != 6 {
+            throw TomlException("set(): the value is not a table")
+        }
+        self._set_at(key, value, -1)
+    }
+
+    // `set`, the key written at the character offset `key_offset` of the parsed text
+    // (-1: built in code). Overwriting a key keeps the position it had.
+    fn _set_at(key : string, value : TomlValue, key_offset : int32) var {
+        var idx : int32 = self._key_index(key)
+        if idx >= 0 {
+            self.table_vals[idx] = value
+        } else {
+            self.table_keys.append(key)
+            self.table_vals.append(value)
+            self.key_offsets.append(key_offset)
+            self.key_lines.append(0)
+            self.key_columns.append(0)
+            var count : int32 = self.table_keys.len()
+            if count > 8 {
+                if self.key_slots.len() == count - 1 {
+                    self.key_slots[key] = count - 1
+                } else {
+                    self.key_slots = {}
+                    var k : int32 = 0
+                    while k < count {
+                        self.key_slots[self.table_keys[k]] = k
+                        k = k + 1
+                    }
+                }
+            }
+        }
+    }
+
+    /#
+    The form of a DATETIME: as it was written when parsed, `OFFSET_DATETIME` for one
+    built by `toml_datetime`.
+    @returns  The form.
+    @throws TomlException  If this node is not a DATETIME.
+    #/
+    fn datetime_form() -> enum TomlDateTimeForm {
+        if self.kind_id != 4 {
+            throw TomlException("datetime_form(): the value is not a datetime")
+        }
+        if self.datetime_form_id == 1 {
+            return TomlDateTimeForm.LOCAL_DATETIME
+        }
+        if self.datetime_form_id == 2 {
+            return TomlDateTimeForm.LOCAL_DATE
+        }
+        if self.datetime_form_id == 3 {
+            return TomlDateTimeForm.LOCAL_TIME
+        }
+        return TomlDateTimeForm.OFFSET_DATETIME
+    }
+
+    /#
+    The line where this value starts in the text `parse` read (1-based): a table defined
+    by a header, at its header; an implicit one (`[a.b]` makes `a`), at its first key.
+    @returns  The line, 0 for a value built in code.
+    #/
+    fn line() -> int32 {
+        return self.src_line
+    }
+
+    /#
+    The column where this value starts in its line (1-based, in characters).
+    @returns  The column, 0 for a value built in code.
+    #/
+    fn column() -> int32 {
+        return self.src_column
+    }
+
+    /#
+    The line where the key `key` of this table is written in the text `parse` read
+    (1-based): in a header (`[a.b]`) or before an `=`, where it first appears.
+    @param key  The key.
+    @returns    The line, 0 for a key set in code.
+    @throws TomlException  If this node is not a TABLE, or has no such key.
+    #/
+    fn key_line(key : string) -> int32 {
+        return self.key_lines[self._located_key(key)]
+    }
+
+    /#
+    The column where the key `key` of this table is written (1-based, in characters).
+    @param key  The key.
+    @returns    The column, 0 for a key set in code.
+    @throws TomlException  If this node is not a TABLE, or has no such key.
+    #/
+    fn key_column(key : string) -> int32 {
+        return self.key_columns[self._located_key(key)]
+    }
+
+    // The index of `key`, for `key_line`/`key_column`.
+    fn _located_key(key : string) -> int32 {
+        if self.kind_id != 6 {
+            throw TomlException("key_line(): the value is not a table")
+        }
+        var idx : int32 = self._key_index(key)
+        if idx < 0 {
+            throw TomlException("key_line(): no key '" + key + "'")
+        }
+        return idx
+    }
+
+    /#
+    Removes a table key and its node; the other keys keep their order.
+    @param key  The key.
+    @returns    `true` if the key was there.
+    @throws TomlException  If this node is not a TABLE.
+    #/
+    fn remove(key : string) var -> bool {
+        if self.kind_id != 6 {
+            throw TomlException("remove(): the value is not a table")
+        }
+        var idx : int32 = self._key_index(key)
+        if idx < 0 {
+            return false
+        }
+        var keys : array<string> = []
+        var vals : array<TomlValue> = []
+        var offsets : array<int32> = []
+        var lines : array<int32> = []
+        var columns : array<int32> = []
+        var i : int32 = 0
+        while i < self.table_keys.len() {
+            if i != idx {
+                keys.append(self.table_keys[i])
+                vals.append(self.table_vals[i])
+                offsets.append(self.key_offsets[i])
+                lines.append(self.key_lines[i])
+                columns.append(self.key_columns[i])
+            }
+            i = i + 1
+        }
+        self.table_keys = keys
+        self.table_vals = vals
+        self.key_slots = {}
+        self.key_offsets = offsets
+        self.key_lines = lines
+        self.key_columns = columns
+        return true
+    }
+
+    /#
+    Removes the element of an array at `index` and returns it; the elements after it move
+    down by one.
+    @param index  The index.
+    @returns      The node removed.
+    @throws TomlException  If this node is not an ARRAY.
+    @throws OutOfBoundException  If `index` is out of range (as `at`).
+    @since 1.0
+    #/
+    fn remove_at(index : int32) var -> TomlValue {
+        if self.kind_id != 5 {
+            throw TomlException("remove_at(): the value is not an array")
+        }
+        var removed : TomlValue = self.items[index]
+        self.items.remove(index)
+        return removed
+    }
+
+    // — Indexers —
+
+    /#
+    The value of a table's key, as `get`: `doc["server"]["port"]`.
+    @param key  The key.
+    @returns    The node itself, not a copy: writing into it changes this tree.
+    @throws TomlException  If this node is not a TABLE, or has no `key`.
+    @since 1.0
+    #/
+    operator [] (key : string) -> TomlValue {
+        return self.get(key)
+    }
+
+    /#
+    The element of an array at `index`, as `at`: `doc["tags"][0]`.
+    @param index  The index.
+    @returns      The node itself, not a copy.
+    @throws TomlException  If this node is not an ARRAY.
+    @throws OutOfBoundException  If `index` is out of range.
+    @since 1.0
+    #/
+    operator [] (index : int32) -> TomlValue {
+        return self.at(index)
+    }
+
+    /#
+    Sets a table's key, as `set`: a key it does not have is added.
+    @param key    The key.
+    @param value  The node.
+    @throws TomlException  If this node is not a TABLE.
+    @example
+        var t : encoding.toml.TomlValue = encoding.toml.parse("a = 1")
+        t["a"] = encoding.toml.toml_int(2)
+        t["a"].as_int()  // => 2
+    @since 1.0
+    #/
+    operator []= (key : string, value : TomlValue) var {
+        self.set(key, value)
+    }
+
+    /#
+    Replaces the element of an array at `index`.
+    @param index  The index.
+    @param value  The node.
+    @throws TomlException  If this node is not an ARRAY.
+    @throws OutOfBoundException  If `index` is out of range.
+    @since 1.0
+    #/
+    operator []= (index : int32, value : TomlValue) var {
+        if self.kind_id != 5 {
+            throw TomlException("[]=: the value is not an array")
+        }
+        self.items[index] = value
+    }
+
+    // Fully inline recursive serialization (used for array elements, inline-table
+    // entries, and any node reached once root-level [section] grouping - see
+    // _stringify_document below - no longer applies). Self-recursive via other
+    // TomlValue instances: never a forward reference (this method calls itself).
+    // Appends its pieces to `out`, joined once by `_serialize_inline`: an array or
+    // inline table built as a string re-copied its elements at each `+`.
+    fn _inline_into(opts : struct StringifyOptions, var out : array<string>) {
+        if self.kind_id == 0 {
+            out.append(_format_toml_string_value(self.str_val, opts))
+        } else if self.kind_id == 1 {
+            var iv : int64 = self.int_val
+            out.append("{iv}")
+        } else if self.kind_id == 2 {
+            var fv : float64 = self.float_val
+            out.append("{fv}")
+        } else if self.kind_id == 3 {
+            if self.bool_val {
+                out.append("true")
+            } else {
+                out.append("false")
+            }
+        } else if self.kind_id == 4 {
+            out.append(_format_datetime(self.datetime_val, self.datetime_form_id))
+        } else if self.kind_id == 5 {
+            out.append("[")
+            var an : int32 = self.items.len()
+            var ai : int32 = 0
+            while ai < an {
+                if ai > 0 {
+                    out.append(", ")
+                }
+                var elem : TomlValue = self.items[ai]
+                elem._inline_into(opts, out)
+                ai = ai + 1
+            }
+            out.append("]")
+        } else {
+            // TABLE -> inline table.
+            out.append("{{ ")
+            var tkeys : array<string> = self.table_keys
+            if opts.sort_keys {
+                tkeys = _sorted_keys(tkeys)
+            }
+            var tn : int32 = tkeys.len()
+            var ti : int32 = 0
+            while ti < tn {
+                if ti > 0 {
+                    out.append(", ")
+                }
+                var k : string = tkeys[ti]
+                var v : TomlValue = self.get(k)
+                out.append(_stringify_key(k))
+                out.append(" = ")
+                v._inline_into(opts, out)
+                ti = ti + 1
+            }
+            out.append(" }}")
+        }
+    }
+
+    fn _serialize_inline(opts : struct StringifyOptions) -> string {
+        var out : array<string> = []
+        self._inline_into(opts, out)
+        return out.join("")
+    }
+
+    /# Serializes this node to TOML text (default formatting). @returns The text. #/
+    fn to_string() -> string {
+        return self._serialize_inline(default_stringify_options())
+    }
+    /#
+    The text of this value, its `to_string()`: `"{x}"` and `cast<string>(x)` write it.
+    @returns The text.
+    @since 1.0
+    #/
+    operator string () -> string {
+        return self.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Factories.
+// ---------------------------------------------------------------------------
+
+/# String node. @param value The value. @returns The node. #/
+export fn toml_string(value : string) -> TomlValue {
+    var v : TomlValue = TomlValue()
+    v.kind_id = 0
+    v.str_val = value
+    return v
+}
+
+/# Integer number node. @param value The value. @returns The node. #/
+export fn toml_int(value : int64) -> TomlValue {
+    var v : TomlValue = TomlValue()
+    v.kind_id = 1
+    v.int_val = value
+    return v
+}
+
+/# Float number node. @param value The value. @returns The node. #/
+export fn toml_float(value : float64) -> TomlValue {
+    var v : TomlValue = TomlValue()
+    v.kind_id = 2
+    v.float_val = value
+    return v
+}
+
+/# Boolean node. @param value The value. @returns The node. #/
+export fn toml_bool(value : bool) -> TomlValue {
+    var v : TomlValue = TomlValue()
+    v.kind_id = 3
+    v.bool_val = value
+    return v
+}
+
+/# Date-time node. @param value The date-time. @returns The node. #/
+export fn toml_datetime(value : datetime.DateTime) -> TomlValue {
+    var v : TomlValue = TomlValue()
+    v.kind_id = 4
+    v.datetime_val = value
+    return v
+}
+
+/#
+Local date-time node (`1979-05-27T07:32:00`: no offset), written without one.
+@param value  The date and time; its zone is not written.
+@returns      The node, of form `LOCAL_DATETIME`.
+#/
+export fn toml_local_datetime(value : datetime.DateTime) -> TomlValue {
+    var v : TomlValue = toml_datetime(value)
+    v.datetime_form_id = 1
+    return v
+}
+
+/#
+Local date node (`1979-05-27`).
+@param value  The date.
+@returns      The node, of form `LOCAL_DATE` (held at midnight UTC).
+#/
+export fn toml_local_date(value : datetime.Date) -> TomlValue {
+    var v : TomlValue = toml_datetime(datetime.DateTime(value, datetime.Time(0, 0, 0, 0), datetime.TimeZone.utc()))
+    v.datetime_form_id = 2
+    return v
+}
+
+/#
+Local time node (`07:32:00`).
+@param value  The time of day.
+@returns      The node, of form `LOCAL_TIME` (held on 1970-01-01, UTC).
+#/
+export fn toml_local_time(value : datetime.Time) -> TomlValue {
+    var v : TomlValue = toml_datetime(datetime.DateTime(datetime.Date(1970, 1, 1), value, datetime.TimeZone.utc()))
+    v.datetime_form_id = 3
+    return v
+}
+
+/# Empty array node (fill with `push`). @returns The node. #/
+export fn toml_array() -> TomlValue {
+    var v : TomlValue = TomlValue()
+    v.kind_id = 5
+    return v
+}
+
+/# Empty table node (fill with `set`). @returns The node. #/
+export fn toml_table() -> TomlValue {
+    var v : TomlValue = TomlValue()
+    v.kind_id = 6
+    v.key_slots = {}
+    return v
+}

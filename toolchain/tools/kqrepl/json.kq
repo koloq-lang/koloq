@@ -1,0 +1,547 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqrepl
+
+// koloq-repl --json (doc/tools/spec/koloq-repl): the session driven by a program
+// -- koloq-mcp's koloq_repl tool, a test --, one JSON request a line on the standard input, one
+// JSON response a line for each on the standard output. What an entry writes is captured
+// (io.redirect_output) and returned in its response, so the standard output carries nothing
+// else. No editor, no colour, no history file.
+
+import io
+import kqtc.names
+import io.file
+import io.stream
+import encoding.json
+import time
+import text
+import fs
+import os
+import kqtc.diag.diagnostic
+
+/# What an entry gave, filled by eval_entry in place of printing it (Session.json). #/
+class Reply {
+    /# `value`, `type`, `declaration`, `statement`, `import`, `command`, `empty`, `error`, `exception`, `interrupted`. #/
+    var kind : string
+    var value : string
+    var type_text : string
+    var diagnostics : encoding.json.JsonValue
+    var message : string
+    var stack : array<string>
+    /# What the entry showed through the display module, each a Jupyter `display_data`. #/
+    var displays : encoding.json.JsonValue
+
+    fn init() var {
+        self.kind = "command"
+        self.value = ""
+        self.type_text = ""
+        self.diagnostics = encoding.json.json_array()
+        self.message = ""
+        self.stack = []
+        self.displays = encoding.json.json_array()
+    }
+}
+
+/#
+The diagnostic `d` of the entry, as `kqc --diagnostics=json` writes one, its place written
+against the entry -- `file` is `"<entry>"`, `line` 1 its first line, the wrapper's columns
+taken off -- as the text mode does (entry_errors).
+#/
+fn diagnostic_json(d : kqtc.diag.diagnostic.Diagnostic, name : string, lines : int32, before : int32, prefix : int32) -> encoding.json.JsonValue {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    var line : int32 = 0
+    var column : int32 = 0
+    var length : int32 = 0
+    var at : int32 = d.span.line - before
+    if d.span.located() and d.span.file.ends_with(name + kqtc.names.source_ext()) and at >= 1 and at <= lines {
+        line = at
+        column = d.span.column
+        if at == 1 {
+            column = column - prefix
+        }
+        length = d.span.length
+    }
+    o.set("file", encoding.json.json_string("<entry>"))
+    o.set("line", encoding.json.json_int(cast<int64>(line)))
+    o.set("column", encoding.json.json_int(cast<int64>(column)))
+    o.set("end_line", encoding.json.json_int(cast<int64>(line)))
+    var end_column : int32 = 0
+    if line > 0 {
+        end_column = column + length
+    }
+    o.set("end_column", encoding.json.json_int(cast<int64>(end_column)))
+    var severity : string = "error"
+    if d.severity == kqtc.diag.diagnostic.Severity.WARNING {
+        severity = "warning"
+    }
+    o.set("severity", encoding.json.json_string(severity))
+    o.set("code", encoding.json.json_string(d.code))
+    o.set("message", encoding.json.json_string(d.message))
+    o.set("notes", encoding.json.json_array())
+    o.set("suggestion", encoding.json.json_string(d.suggestion))
+    return o
+}
+
+/# A message without a place (a build that failed otherwise, :type on a statement), in the same form. #/
+fn message_json(message : string) -> encoding.json.JsonValue {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set("file", encoding.json.json_string("<entry>"))
+    for var k in ["line", "column", "end_line", "end_column"] {
+        o.set(k, encoding.json.json_int(0))
+    }
+    o.set("severity", encoding.json.json_string("error"))
+    o.set("code", encoding.json.json_string(""))
+    o.set("message", encoding.json.json_string(message))
+    o.set("notes", encoding.json.json_array())
+    o.set("suggestion", encoding.json.json_string(""))
+    return o
+}
+
+/#
+The frames of `e`'s stack that are entries' code, innermost first: `twice (entry 3)`. The
+session's own frames -- koloq-repl, reflection, the VM -- are left out.
+#/
+fn entry_stack(e : Exception) -> array<string> {
+    var out : array<string> = []
+    for var f in e.stack_trace {
+        var n : string = f.fn_name
+        if not n.starts_with("repl_") {
+            continue
+        }
+        var i : int32 = 5
+        while i < n.len() and n.char_at(i) >= '0' and n.char_at(i) <= '9' {
+            i = i + 1
+        }
+        var entry : string = n.substring(5, i)
+        var rest : string = ""
+        if i < n.len() {
+            rest = n.substring(i + 1, n.len())
+        }
+        if rest == "__run" or rest == "__r" or rest.len() == 0 {
+            rest = "<entry>"
+        }
+        out.append(rest + " (entry " + entry + ")")
+    }
+    return out
+}
+
+/# A request's `id`, given back as it came; `null` when there is none. #/
+fn request_id(req : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    if req.is_object() and req.has("id") {
+        return req.get("id")
+    }
+    return encoding.json.json_null()
+}
+
+/#
+The response to the request `id` once its entry ran, as an object: the reply, the captured
+output, the time; without `id` when `with_id` is false (an entry of a cell's response).
+#/
+fn response_value(id : encoding.json.JsonValue, r : Reply, out : string, err : string, ms : int64, with_id : bool) -> encoding.json.JsonValue {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    if with_id {
+        o.set("id", id)
+    }
+    o.set("kind", encoding.json.json_string(r.kind))
+    if r.kind == "value" or r.kind == "type" {
+        if r.kind == "value" {
+            o.set("value", encoding.json.json_string(r.value))
+        }
+        o.set("type", encoding.json.json_string(r.type_text))
+    }
+    o.set("diagnostics", r.diagnostics)
+    if r.kind == "exception" {
+        var x : encoding.json.JsonValue = encoding.json.json_object()
+        x.set("message", encoding.json.json_string(r.message))
+        var st : encoding.json.JsonValue = encoding.json.json_array()
+        for var f in r.stack {
+            st.push(encoding.json.json_string(f))
+        }
+        x.set("stack", st)
+        o.set("exception", x)
+    }
+    o.set("interrupted", encoding.json.json_bool(r.kind == "interrupted"))
+    o.set("stdout", encoding.json.json_string(out))
+    o.set("stderr", encoding.json.json_string(err))
+    // only when the entry showed something: a response without displays is unchanged
+    if r.displays.len() > 0 {
+        o.set("displays", r.displays)
+    }
+    o.set("duration_ms", encoding.json.json_int(ms))
+    return o
+}
+
+/# The response to the request `id` once its entry ran, as a line. #/
+fn response_json(id : encoding.json.JsonValue, r : Reply, out : string, err : string, ms : int64) -> string {
+    return encoding.json.stringify(response_value(id, r, out, err, ms, true))
+}
+
+/# The output an entry wrote, captured: what the standard output and error received while it ran. #/
+class Captured {
+    var out : string
+    var err : string
+    var ms : int64
+
+    fn init() var {
+        self.out = ""
+        self.err = ""
+        self.ms = 0
+    }
+}
+
+/#
+Runs one entry of the session, its output captured into the session's directory; its reply is
+`s.reply`. With `stream` (the request's JSON id, as text, or "" not to stream), what the entry
+writes goes out as it comes, in stream lines (`{"id": ..., "stream": "stdout", "text": ...}`),
+and the Captured holds nothing.
+#/
+fn run_captured(var s : Session, entry : string, stream : string) -> Captured {
+    var c : Captured = Captured()
+    s.reply = Reply()
+    if entry.trim().len() == 0 {
+        s.reply.kind = "empty"
+    }
+    var out_path : string = s.dir + "/__stdout.txt"
+    var err_path : string = s.dir + "/__stderr.txt"
+    var stop_path : string = s.dir + "/__stream_stop"
+    var captured : bool = io.redirect_output(out_path, err_path)
+    var streaming : bool = captured and stream.len() > 0
+    var pump : future<bool>
+    if streaming {
+        var p = spawn<OutputPump>()
+        pump = async p.pump(stream, out_path, err_path, stop_path)
+    }
+    var began : time.Instant = time.monotonic()
+    try {
+        dispatch(s, entry)
+    } catch (e : Exception) {
+        s.reply.kind = "exception"
+        s.reply.message = e.what()
+    }
+    c.ms = time.monotonic().since(began).as_millis()
+    if streaming {
+        // what the entry wrote is in the files once flushed; the pump reads them a last time
+        io.flush()
+        io.file.write_file(stop_path, "")
+        try {
+            _ = await pump
+        } catch (e : Exception) {
+            // a pump that failed leaves the rest unstreamed: it is in the files, returned below
+            streaming = false
+        }
+        fs.remove(stop_path)
+    }
+    s.reply.displays = take_displays(s.dir + "/" + DISPLAY_FILE)
+    if captured {
+        _ = io.restore_output()
+        if not streaming {
+            c.out = read_or_empty(out_path)
+            c.err = read_or_empty(err_path)
+        }
+    }
+    if entry.trim().len() > 0 {
+        s.history.append(entry.rtrim())
+    }
+    return c
+}
+
+/#
+Streams a running entry's captured output: reads the capture files from where it stopped, every
+few milliseconds, and writes what came as stream lines on the original standard output
+(io.original_stdout), which the redirection does not reach. A stream line ends on a whole
+character: the bytes of one cut by a read wait for the next. The marker `stop` ends it, after a
+last read.
+#/
+actor class OutputPump extends Actor {
+    fn pump(id : string, out_path : string, err_path : string, stop_path : string) -> bool {
+        var w : io.stream.Writer = io.original_stdout()
+        var out_at : int64 = 0
+        var err_at : int64 = 0
+        var done : bool = false
+        while not done {
+            // the marker first: what was written before it is in the files read after it
+            done = fs.exists(stop_path)
+            io.flush()
+            out_at = stream_from(w, id, "stdout", out_path, out_at)
+            err_at = stream_from(w, id, "stderr", err_path, err_at)
+            if not done {
+                time.sleep(time.Duration.from_millis(20))
+            }
+        }
+        return true
+    }
+}
+
+/# Writes what the file `path` holds from `at` on as stream lines of `kind`; returns where it stopped. #/
+fn stream_from(var w : io.stream.Writer, id : string, kind : string, path : string, at : int64) -> int64 {
+    var f : io.file.File = io.file.open(path)
+    var next : int64 = at
+    try {
+        var bytes : array<uint8> = f.read_at(next, 65536)
+        while bytes.len() > 0 {
+            var whole : int32 = whole_characters(bytes)
+            if whole == 0 {
+                break
+            }
+            var part : array<uint8> = bytes[0:whole]
+            var line : encoding.json.JsonValue = encoding.json.json_object()
+            // the id crossed to the actor as its JSON text
+            line.set("id", encoding.json.parse(id))
+            line.set("stream", encoding.json.json_string(kind))
+            line.set("text", encoding.json.json_string(decode_output(part)))
+            _ = w.write(encoding.json.stringify(line) + "\n")
+            next = next + cast<int64>(whole)
+            bytes = f.read_at(next, 65536)
+        }
+    } catch (e : Exception) {
+        f.close()
+        throw e
+    }
+    f.close()
+    return next
+}
+
+/# How many of `bytes` make whole UTF-8 characters: a character the end cuts is left out. #/
+fn whole_characters(bytes : array<uint8>) -> int32 {
+    var n : int32 = bytes.len()
+    var back : int32 = 1
+    while back <= 3 and back <= n {
+        var b : int32 = cast<int32>(bytes[n - back])
+        if b < 0x80 {
+            return n
+        }
+        if b >= 0xC0 {
+            // a lead byte: its character needs 2, 3 or 4 bytes
+            var need : int32 = 2
+            if b >= 0xF0 {
+                need = 4
+            } else if b >= 0xE0 {
+                need = 3
+            }
+            if back < need {
+                return n - back
+            }
+            return n
+        }
+        back = back + 1
+    }
+    return n
+}
+
+/# The output's bytes as text: UTF-8, or one character per byte when they are not. #/
+fn decode_output(bytes : array<uint8>) -> string {
+    if bytes.is_valid_utf8() {
+        return bytes.from_utf8()
+    }
+    var parts : array<string> = []
+    for var b in bytes {
+        var c : char = cast<char>(b)
+        parts.append("{c}")
+    }
+    return parts.join("")
+}
+
+/#
+The response to a cell (`{"id": ..., "cell": "<text>"}`): the cell cut into its entries
+(cut_entries), run one after the other until one does not build, throws, is interrupted or
+ends the session; each gives the response an entry would, with `line`, the cell's line it starts
+on (1 the first), and `text`. What was written before the cell comes first in its first entry's
+output.
+#/
+fn cell_json(var s : Session, id : encoding.json.JsonValue, cell : string, late_out : string, late_err : string, stream : string) -> string {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set("id", id)
+    o.set("kind", encoding.json.json_string("cell"))
+    var all : encoding.json.JsonValue = encoding.json.json_array()
+    var began : time.Instant = time.monotonic()
+    var before_out : string = late_out
+    var before_err : string = late_err
+    for var e in cut_entries(cell) {
+        var c : Captured = run_captured(s, e.text, stream)
+        var r : encoding.json.JsonValue = response_value(id, s.reply, before_out + c.out, before_err + c.err, c.ms, false)
+        before_out = ""
+        before_err = ""
+        r.set("line", encoding.json.json_int(cast<int64>(e.line)))
+        r.set("text", encoding.json.json_string(e.text))
+        all.push(r)
+        var k : string = s.reply.kind
+        if k == "error" or k == "exception" or k == "interrupted" or s.quit {
+            break
+        }
+    }
+    o.set("entries", all)
+    o.set("stdout", encoding.json.json_string(before_out))
+    o.set("stderr", encoding.json.json_string(before_err))
+    o.set("duration_ms", encoding.json.json_int(time.monotonic().since(began).as_millis()))
+    return encoding.json.stringify(o)
+}
+
+/#
+The response to a completion request (`{"id": ..., "complete": "<text>", "cursor": n}`): the
+word before `cursor` (a character offset into `text`, its end when absent) completed as Tab
+completes it in the editor -- `matches` what it may become, `start` and `end` the part of
+`text` they replace. Nothing is run.
+#/
+fn complete_json(var s : Session, id : encoding.json.JsonValue, text : string, cursor : int32) -> string {
+    var at : int32 = cursor
+    if at < 0 or at > text.len() {
+        at = text.len()
+    }
+    var line_start : int32 = at
+    while line_start > 0 and text[line_start - 1] != '\n' {
+        line_start = line_start - 1
+    }
+    var start : int32 = at
+    while start > line_start and (word_char(text[start - 1]) or text[start - 1] == '.' or text[start - 1] == ':') {
+        start = start - 1
+    }
+    var c : Completer = s.completer
+    var matches : encoding.json.JsonValue = encoding.json.json_array()
+    if start < at {
+        for var m in c.candidates(text.substring(start, at), start == 0) {
+            matches.push(encoding.json.json_string(m))
+        }
+    }
+    s.completer = c
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set("id", id)
+    o.set("kind", encoding.json.json_string("completion"))
+    o.set("matches", matches)
+    o.set("start", encoding.json.json_int(cast<int64>(start)))
+    o.set("end", encoding.json.json_int(cast<int64>(at)))
+    return encoding.json.stringify(o)
+}
+
+/# A request that could not be read: no entry ran. #/
+fn bad_request_json(id : encoding.json.JsonValue, why : string) -> string {
+    var r : Reply = Reply()
+    r.kind = "error"
+    r.diagnostics.push(message_json("bad request: " + why))
+    return response_json(id, r, "", "", 0)
+}
+
+/#
+The --json session: a greeting line, then one response line for each request line, until
+the end of the input or `:quit`. A request is `{"id": <any>, "entry": "<text>"}` -- the entry is
+what one would type, several lines in one string, or a `:` command -- or `{"id": <any>,
+"cell": "<text>"}`, several entries answered in one response (cell_json), or `{"id": <any>,
+"complete": "<text>", "cursor": n}`, the completions of the word before the cursor (complete_json).
+#/
+fn run_json(var s : Session, version : string) {
+    var hello : encoding.json.JsonValue = encoding.json.json_object()
+    hello.set("koloq-repl", encoding.json.json_string(version))
+    hello.set("protocol", encoding.json.json_int(1))
+    // the display module of the entries writes its records there, for the responses
+    os.set_env("KOLOQ_DISPLAY", s.dir + "/" + DISPLAY_FILE)
+    io.println(encoding.json.stringify(hello))
+    io.flush()
+    // what is written between two entries (an actor an entry started, still running) is captured
+    // too, and returned first in the next response: the standard output carries responses only
+    var late_out_path : string = s.dir + "/__late_stdout.txt"
+    var late_err_path : string = s.dir + "/__late_stderr.txt"
+    var late : bool = io.redirect_output(late_out_path, late_err_path)
+    var late_out : string = ""
+    var late_err : string = ""
+    var input : io.stream.Reader = io.stdin()
+    while not s.quit {
+        // a request line, whole: read() stops at a newline or at `max` characters
+        var line : string = input.read(65536)
+        if line.len() == 0 {
+            break
+        }
+        while not line.ends_with("\n") {
+            var more : string = input.read(65536)
+            if more.len() == 0 {
+                break
+            }
+            line = line + more
+        }
+        if line.trim().len() == 0 {
+            continue
+        }
+        if late {
+            _ = io.restore_output()
+            late_out = late_out + read_or_empty(late_out_path)
+            late_err = late_err + read_or_empty(late_err_path)
+        }
+        var req : encoding.json.JsonValue = encoding.json.json_null()
+        try {
+            req = encoding.json.parse(line)
+        } catch (e : Exception) {
+            io.println(bad_request_json(encoding.json.json_null(), "not JSON: " + e.what()))
+            io.flush()
+            late = io.redirect_output(late_out_path, late_err_path)
+            continue
+        }
+        var id : encoding.json.JsonValue = request_id(req)
+        // a request that asks for it has what its entries write streamed as it comes
+        var stream : string = ""
+        if req.is_object() and req.has("stream") and req["stream"].is_bool() and req["stream"].as_bool() {
+            stream = encoding.json.stringify(id)
+        }
+        if req.is_object() and req.has("complete") and req["complete"].is_string() {
+            // nothing runs: what was written since the last entry waits for the next one
+            var cursor : int32 = -1
+            if req.has("cursor") and req["cursor"].is_int() {
+                cursor = cast<int32>(req["cursor"].as_int())
+            }
+            io.println(complete_json(s, id, req["complete"].as_string(), cursor))
+            io.flush()
+            late = io.redirect_output(late_out_path, late_err_path)
+            continue
+        } else if req.is_object() and req.has("cell") and req["cell"].is_string() {
+            io.println(cell_json(s, id, req["cell"].as_string(), late_out, late_err, stream))
+            io.flush()
+        } else if not req.is_object() or not req.has("entry") or not req["entry"].is_string() {
+            io.println(bad_request_json(id, "an object with a string \"entry\", \"cell\" or \"complete\" is expected"))
+            io.flush()
+            late = io.redirect_output(late_out_path, late_err_path)
+            continue
+        } else {
+            var c : Captured = run_captured(s, req["entry"].as_string(), stream)
+            io.println(response_json(id, s.reply, late_out + c.out, late_err + c.err, c.ms))
+            io.flush()
+        }
+        late_out = ""
+        late_err = ""
+        late = io.redirect_output(late_out_path, late_err_path)
+    }
+    if late {
+        _ = io.restore_output()
+    }
+}
+
+/# The display file the session names in KOLOQ_DISPLAY, in its directory: the display module appends to it. #/
+const DISPLAY_FILE : string = "__displays.jsonl"
+
+/#
+What the display module appended to the file `path` since the last call, each line a
+`display_data` object; the file is emptied. A line that is not JSON is left out.
+#/
+fn take_displays(path : string) -> encoding.json.JsonValue {
+    var all : encoding.json.JsonValue = encoding.json.json_array()
+    var text : string = read_or_empty(path)
+    if text.len() == 0 {
+        return all
+    }
+    io.file.write_file(path, "")
+    for var line in text.split("\n") {
+        if line.trim().len() == 0 {
+            continue
+        }
+        try {
+            all.push(encoding.json.parse(line))
+        } catch (e : Exception) {
+            continue
+        }
+    }
+    return all
+}
+
+fn read_or_empty(path : string) -> string {
+    try {
+        return io.file.read_file(path)
+    } catch (e : Exception) {
+        return ""
+    }
+}

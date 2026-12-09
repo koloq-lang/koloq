@@ -1,0 +1,321 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The toolchain on `PATH`: `kqc`, `kqa`, `kql`,
+`kqvm`, the version `kqc --version` reports, and a fingerprint of the installed standard
+library -- an artifact compiled against another build of it is not reused.
+@since 1.0
+#/
+module kqtc.pkg.toolchain
+
+import root
+import kqtc.names
+import stdext
+import fs
+import io.file
+import os
+import process
+import time
+import crypto
+import encoding.codecs
+import semver
+import kqtc.abi
+import kqtc.pkg.errors
+import kqtc.pkg.manifest
+import kqtc.pkg.pyrepr
+import kqtc.pkg.util
+
+/#
+The toolchain resolved on `PATH`.
+@since 1.0
+#/
+export class ToolchainIdentity {
+    private var _version : semver.Version
+    private var _paths : array<string>
+    private var _stdlib : string
+    private var _abi : string
+
+    /# An identity. @param version The version. @param paths The paths of kqc, kqa, kql, nvm. @param stdlib The fingerprint of the standard library and of the compiler (`stdlib_fingerprint`, `compiler_fingerprint`). #/
+    fn init(version : semver.Version, paths : array<string>, stdlib : string) var {
+        self._version = version
+        self._paths = paths
+        self._stdlib = stdlib
+        self._abi = ""
+    }
+
+    /# Set the ABI identity its binaries carry (`kqvm --abi`). @param abi The identity, "" when unknown. #/
+    fn set_abi(abi : string) var {
+        self._abi = abi
+    }
+
+    /#
+    What a build of it is keyed by -- the store's directories, a package's fingerprint, the
+    environment id: the ABI identity its binaries carry (`1.0.0-beta.5+f4`), so that what
+    was built under another revision of the formats is never taken again; its version
+    without build metadata when the VM does not say (`version_key`).
+    #/
+    fn build_key() -> string {
+        if self._abi.len() > 0 {
+            // A reduced identity (`1+f8;1.0.0-rc.1`) names directories: `;` separates the paths
+            // of a list under Windows (KOLOQ_RESOURCE_PATH, KOLOQ_LIB_DIR). No identity holds `_`.
+            return self._abi.replace(";", "_")
+        }
+        return self.version_key()
+    }
+
+    /# Its version. @returns It. #/
+    fn version() -> semver.Version { return self._version }
+    /#
+    The version without its build metadata (`1.0.0-alpha.1`, not `+b7.dev`): what
+    identifies a build -- store paths, fingerprints, the environment id. SemVer 10: two
+    builds of the same version compare equal.
+    #/
+    fn version_key() -> string {
+        var out : string = self._version.core().to_string()
+        if self._version.is_prerelease() {
+            out = out + "-" + self._version.prerelease().join(".")
+        }
+        return out
+    }
+    /# `kqc`. @returns Its path. #/
+    fn nxc_path() -> string { return self._paths[0] }
+    /# `kqa`. @returns Its path. #/
+    fn nxa_path() -> string { return self._paths[1] }
+    /# `kql`. @returns Its path. #/
+    fn nxl_path() -> string { return self._paths[2] }
+    /# `kqvm`. @returns Its path. #/
+    fn kqvm_path() -> string { return self._paths[3] }
+    /# The installed standard library, by content. @returns 12 hex digits, "" for none. #/
+    fn stdlib() -> string { return self._stdlib }
+}
+
+/#
+Locates the toolchain on `PATH` and reads its version.
+@returns The identity.
+@throws ToolchainException  If a tool is missing or its version unreadable.
+#/
+export fn detect() -> ToolchainIdentity {
+    var paths : array<string> = []
+    var missing : array<string> = []
+    for var tool in ["kqc", "kqa", "kql", "kqvm"] {
+        var found : string = kqtc.pkg.util.which(tool)
+        if found.len() == 0 {
+            missing.append(tool)
+        }
+        paths.append(found)
+    }
+    if missing.len() > 0 {
+        kqtc.pkg.errors.toolchain_error("toolchain binaries not found on PATH: {missing.join(", ")} — install the Koloq toolchain or add it to PATH", "")
+    }
+    var identity : ToolchainIdentity = ToolchainIdentity(_read_version(paths[0]), paths, stdlib_fingerprint() + compiler_fingerprint(paths[0]))
+    identity.set_abi(kqtc.pkg.toolchain._read_abi(paths[3]))
+    return identity
+}
+
+/#
+The ABI identity of a runtime (spec 9.12 rule 1, 9.4 rules 2 and 3): the one of a package
+built for it (`kqtc.abi.package_identity`), from the identity its binaries carry, as `kqvm --abi` prints it (the version and the format revision). A VM
+from before the revision has no `--abi`: its version, without build metadata.
+@param kqvm  The VM.
+@returns    The identity.
+@throws ToolchainException  If its version cannot be read.
+#/
+export fn runtime_abi(nvm : string) -> string {
+    var told : string = kqtc.pkg.toolchain._read_abi(nvm)
+    if told.len() > 0 {
+        return kqtc.abi.package_identity(told)
+    }
+    var v : semver.Version = _read_version(nvm)
+    var out : string = v.core().to_string()
+    if v.is_prerelease() {
+        out = out + "-" + v.prerelease().join(".")
+    }
+    return kqtc.abi.package_identity(out)
+}
+
+/# What `kqvm --abi` prints, its first line; "" when it has no such option or fails. #/
+fn _read_abi(nvm : string) -> string {
+    var out : process.Output = process.Output()
+    try {
+        out = process.Command.create(nvm).arg("--abi").stdin(process.Stdio.NULL).output_timeout(time.Duration.from_seconds(15))
+    } catch (e : process.ProcessException) {
+        return ""
+    }
+    if out.code != 0 {
+        return ""
+    }
+    var text : string = process.stdout_string(out).replace("\r\n", "\n").trim()
+    var newline : int32 = text.find("\n")
+    if newline >= 0 {
+        text = text.substring(0, newline)
+    }
+    // a whole identity is a version with its format revision as build metadata; a reduced one is not
+    if _first_version(text) != text and not kqtc.abi.is_reduced(text) {
+        return ""
+    }
+    return text
+}
+
+/# The first `MAJOR.MINOR.PATCH[-pre][+build]` in `text`, "" if none. #/
+fn _first_version(text : string) -> string {
+    var i : int32 = 0
+    while i < text.len() {
+        var end : int32 = _version_at(text, i)
+        if end > i {
+            return text.substring(i, end)
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn _digit(c : char) -> bool {
+    return cast<uint32>(c) >= 48 and cast<uint32>(c) <= 57
+}
+
+fn _ident(c : char) -> bool {
+    var n : uint32 = cast<uint32>(c)
+    return _digit(c) or (n >= 65 and n <= 90) or (n >= 97 and n <= 122) or n == 46 or n == 45
+}
+
+/# The end of a version starting at `i`, or `i`. #/
+fn _version_at(text : string, i : int32) -> int32 {
+    var p : int32 = i
+    var part : int32 = 0
+    while part < 3 {
+        var start : int32 = p
+        while p < text.len() and _digit(text[p]) {
+            p = p + 1
+        }
+        if p == start {
+            return i
+        }
+        part = part + 1
+        if part < 3 {
+            if p >= text.len() or text[p] != '.' {
+                return i
+            }
+            p = p + 1
+        }
+    }
+    for var mark in ['-', '+'] {
+        if p + 1 < text.len() and text[p] == mark and _ident(text[p + 1]) {
+            p = p + 1
+            while p < text.len() and _ident(text[p]) and not (mark == '-' and text[p] == '+') {
+                p = p + 1
+            }
+        }
+    }
+    return p
+}
+
+fn _read_version(nxc : string) -> semver.Version {
+    var out : process.Output = process.Output()
+    var problem : string = ""
+    try {
+        out = process.Command.create(nxc).arg("--version").stdin(process.Stdio.NULL).output_timeout(time.Duration.from_seconds(15))
+    } catch (e : process.ProcessException) {
+        problem = e.message
+    }
+    if problem.len() > 0 {
+        kqtc.pkg.errors.toolchain_error("could not run '{nxc} --version': {problem}", "")
+    }
+    var output : string = (process.stdout_string(out) + "\n" + process.stderr_string(out)).replace("\r\n", "\n").trim()
+    var found : string = _first_version(output)
+    if found.len() == 0 {
+        kqtc.pkg.errors.toolchain_error("could not parse a version from '{nxc} --version': {kqtc.pkg.pyrepr.repr(output)}", "")
+    }
+    var v : semver.Version = semver.Version.create(0, 0, 0)
+    var bad : bool = false
+    try {
+        v = semver.parse(found)
+    } catch (e : semver.SemVerException) {
+        bad = true
+    }
+    if bad {
+        kqtc.pkg.errors.toolchain_error("'{nxc} --version' reported an invalid version: {kqtc.pkg.pyrepr.repr(found)}", "")
+    }
+    return v
+}
+
+/# Top-down order: a directory's files sorted, then its sub-directories sorted. #/
+fn _hash_dir(var h : crypto.Hasher, root : string, dir : string) {
+    var dirs : array<string> = []
+    for var n in kqtc.pkg.util.sorted_strings(fs.list_dir(dir, false)) {
+        var p : string = kqtc.pkg.util.join(dir, n)
+        if fs.is_dir(p) {
+            dirs.append(p)
+        } else {
+            h.update(kqtc.pkg.util.relpath(p, root).encode_utf8())
+            h.update([0])
+            h.update(io.file.read_bytes(p))
+        }
+    }
+    for var d in dirs {
+        if not fs.is_symlink(d) {
+            _hash_dir(h, root, d)
+        }
+    }
+}
+
+/# The installed standard library (`KOLOQ_STD_LIB`) by content: 12 hex digits of a SHA-256, "" for none. @returns It. #/
+export fn stdlib_fingerprint() -> string {
+    var root : string = kqtc.names.env("STD_LIB", "")
+    if root.len() == 0 or not fs.is_dir(root) {
+        return ""
+    }
+    var h : crypto.Hasher = crypto.Hasher(crypto.Algorithm.SHA256)
+    _hash_dir(h, root, root)
+    return encoding.codecs.hex_encode(h.finish()).substring(0, 12)
+}
+
+/#
+The compiler by content, `c` and 12 hex digits of a SHA-256 of the `kqc` program the
+toolchain on `PATH` runs (`<bin>/kqx/kqc.kqx` beside the launcher `kqc`, else `kqc`
+itself). Added to the standard library's fingerprint, it keys the store and the
+packages' fingerprints: what another build of the compiler made, at the same version and
+ABI, is not taken again. It names the compiler that builds, never the program that reads
+the store: `koloq`, the language server, `koloq-mcp` and `koloq-doc` find one directory. A build
+`koloq` compiles in its own process (`compile-mode in-process`) is keyed by the same
+`kqc.kqx`: the two are parts of one kit.
+@param kqc  The `kqc` found on `PATH`.
+@returns    It.
+#/
+export fn compiler_fingerprint(nxc : string) -> string {
+    var h : crypto.Hasher = crypto.Hasher(crypto.Algorithm.SHA256)
+    var image : string = kqtc.pkg.util.join(kqtc.pkg.util.join(kqtc.pkg.util.dirname(nxc), "kqx"), "kqc.kqx")
+    if not fs.is_file(image) {
+        image = nxc
+    }
+    if fs.is_file(image) {
+        h.update(io.file.read_bytes(image))
+    }
+    return "c" + encoding.codecs.hex_encode(h.finish()).substring(0, 12)
+}
+
+/#
+The toolchain meets the manifest's `[toolchain].required` (always, without one).
+@param identity  The toolchain.
+@param manifest  The manifest.
+@returns         `true` if so.
+#/
+export fn satisfies(identity : ToolchainIdentity, manifest : kqtc.pkg.manifest.Manifest) -> bool {
+    if not manifest.has_toolchain_required() {
+        return true
+    }
+    return semver.parse_range(manifest.toolchain_required()).satisfies(identity.version())
+}
+
+/#
+Checks the toolchain against the manifest.
+@param identity  The toolchain.
+@param manifest  The manifest.
+@param path      The manifest's file, for the message.
+@throws ToolchainException  If it does not satisfy it.
+#/
+export fn verify(identity : ToolchainIdentity, manifest : kqtc.pkg.manifest.Manifest, path : string) {
+    if satisfies(identity, manifest) {
+        return
+    }
+    kqtc.pkg.errors.toolchain_error("the toolchain on PATH does not satisfy this project's requirement:\n  required : {manifest.toolchain_required()}\n  resolved : {identity.version().to_string()} ({identity.nxc_path()})", path)
+}

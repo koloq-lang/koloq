@@ -1,0 +1,714 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Launching and communicating with subprocesses: a `Command` builder, a `Child`
+handle, captured `Output`, `ExitStatus`, and `Stdio` redirection. Explicit
+import (`import process`); no symbol is flattened to the root namespace.
+
+Backed by new `PROC_*` natives (`0x1000`-`0x10FF`, this module's own reserved
+range), implemented by the VM. `Command`'s builder methods (`arg`/`args`/
+`env`/`env_clear`/`env_remove`/`current_dir`/`stdin`/`stdout`/`stderr`) are
+pure Koloq, accumulating state on the `Command` instance; `start()` is the
+single native call point, passing the FULLY RESOLVED argv/env/cwd/redirection
+state (environment inheritance/clearing/overriding is resolved to one flat
+key/value list entirely in this file, via `os.env_keys()`/`os.get_env()`,
+before ever reaching the native - see `_resolve_env`).
+
+Deviations from the spec's literal draft:
+- **Two natives beyond the 8 the spec itself proposes (`PROC_COMMUNICATE`,
+  `PROC_TAKE_OUTPUT`), plus the `PROC_SIGNAL` the spec's own §8 already
+  anticipated as a 9th** - all still inside the reserved `0x1000`-`0x10FF`
+  range. `output()`'s "capture stdout AND stderr, blocking" contract cannot
+  be built correctly out of `PROC_PIPE_READ` alone: draining a piped child's
+  stdout and stderr SEQUENTIALLY is the textbook subprocess deadlock (the
+  child can fill its stderr OS pipe buffer and block while the parent is
+  still stuck draining stdout, which then never arrives either). Both pipes
+  must be read concurrently, and the native side does it: these two natives
+  expose that instead of hand-rolling concurrent draining.
+- **`stdout_string`/`stderr_string` decode UTF-8** (`text`'s decoder); bytes that
+  are not well-formed UTF-8 are decoded one per byte (Latin-1) instead of failing.
+  (The decoding is one pass over the bytes, in linear time, never a concatenation
+  per byte.)
+- **`output_timeout`** bounds `output()`: `PROC_COMMUNICATE_TIMEOUT` (`0x100D`,
+  both pipes read until a deadline); past the delay the child is
+  killed and reaped, and `ProcessTimeoutException` is thrown -- the
+  output read so far is discarded.
+- **Pipes read/write UTF-8 text** (`Child.stdin/stdout/stderr`, matching
+  `io.stream.Writer`/`Reader`'s text-based contract) **but a read chunk can
+  split a multi-byte UTF-8 sequence at the boundary** (each `read(max)`
+  treats `max` as a byte count, decoding that chunk independently with
+  `errors="replace"`) - a known, minor risk for genuinely non-ASCII
+  streaming output; `Command.output()`'s `Output.stdout`/`stderr` (raw
+  `array<uint8>`, decoded whole) are unaffected.
+- **A malformed/duplicate env key from `env()`/`env_remove()` interleaving**
+  is resolved by *last operation wins*: `env_remove(k)` removes `k` from
+  both the accumulated overrides and the inherited base; a LATER `env(k,v)`
+  re-adds it. Not explicitly specified by the spec, but the only order-
+  independent reading of "builder, chainable" consistent with its examples.
+
+No new compiler bug found implementing this module.
+@since 1.0
+#/
+module process
+
+import root
+import stdext
+import os
+import text
+import io
+import io.stream
+import time
+import os.signal
+#require(library="base.kqs")
+
+// ---------------------------------------------------------------------------
+// Raw native bindings (not exported). Natives never throw: each returns a
+// sentinel on failure, and the wrappers below turn it into an exception.
+// ---------------------------------------------------------------------------
+
+#native(function="proc_start", id=0x1001)
+fn __proc_start(prog : string, args_joined : string, env_keys_joined : string, env_vals_joined : string, cwd : string, stdin_mode : int32, stdout_mode : int32, stderr_mode : int32, is_shell : bool) -> int64
+#native(function="proc_wait", id=0x1002)
+fn __proc_wait(handle : int64) -> int32
+#native(function="proc_kill", id=0x1003)
+fn __proc_kill(handle : int64) -> bool
+#native(function="proc_pipe_read", id=0x1004)
+fn __proc_pipe_read(handle : int64, stream_id : int32, max : int32) -> string
+#native(function="proc_pipe_write", id=0x1005)
+fn __proc_pipe_write(handle : int64, data : string) -> int32
+#native(function="proc_pipe_close", id=0x1006)
+fn __proc_pipe_close(handle : int64, stream_id : int32)
+#native(function="proc_try_wait", id=0x1007)
+fn __proc_try_wait(handle : int64, timeout_ms : int64) -> bool
+#native(function="proc_pid", id=0x1008)
+fn __proc_pid(handle : int64) -> int32
+#native(function="proc_signal", id=0x1009)
+fn __proc_signal(handle : int64, sig : int32) -> bool
+#native(function="proc_communicate", id=0x100A)
+fn __proc_communicate(handle : int64)
+#native(function="proc_take_output", id=0x100B)
+fn __proc_take_output(handle : int64, stream_id : int32) -> array<uint8>
+#native(function="proc_pipe_ready", id=0x100C)
+fn __proc_pipe_ready(handle : int64, stream_id : int32, timeout_ms : int64) -> bool
+#native(function="proc_communicate_timeout", id=0x100D)
+fn __proc_communicate_timeout(handle : int64, timeout_ms : int64) -> bool
+
+// A Child and its pipes own the child's entry: the collector frees it (its pipes closed, the
+// process left running) when the last of them dies (finaliser kind 4).
+#native(function="root_native_own", id=0x0527)
+fn __own_child(owner : Child, kind : int32, handle : int64)
+#native(function="root_native_own", id=0x0527)
+fn __own_child_stdin(owner : ChildStdin, kind : int32, handle : int64)
+#native(function="root_native_own", id=0x0527)
+fn __own_child_stdout(owner : ChildStdout, kind : int32, handle : int64)
+
+/#
+Subprocess error: program not found, launch/exec failure, broken pipe,
+impossible wait/kill/signal.
+@since 1.0
+#/
+export class ProcessException extends root.Exception {
+    /# Builds the subprocess exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+// Why the last native that called the system failed, "" when it gave no cause.
+#native(function="os_error", id=0x0908)
+fn __proc_os_error() -> string
+
+// The exception of a failed system call: what failed, then the system's cause when the
+// native gave one ("cannot start 'nope': no such file or directory (ENOENT)").
+fn __proc_failed(message : string) -> ProcessException {
+    var e : ProcessException = ProcessException()
+    var cause : string = __proc_os_error()
+    if cause != "" {
+        e.message = message + ": " + cause
+    } else {
+        e.message = message
+    }
+    return e
+}
+
+// The arguments, or the names or values of the environment, as `proc_start` takes
+// them: each one ENDED by a NUL, so that one may hold a newline and an empty one is
+// kept (joined by "\n" instead, `a\nb` would be two arguments and a lone ""
+// none). A NUL cannot be passed to a process: one inside is refused.
+fn _fields(items : array<string, 0>) -> string {
+    var out : array<string, 0> = []
+    for var item in items {
+        if item.contains("\0") {
+            throw ProcessException()
+        }
+        out.append(item)
+        out.append("\0")
+    }
+    return out.join("")
+}
+
+/#
+The child ran longer than the delay given to `Command.output_timeout`; it has been
+killed. `message` says how long it was given (`timed out after 120000 ms`).
+@since 1.0
+#/
+export class ProcessTimeoutException extends ProcessException {
+    /# Builds the timeout exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+/#
+Redirection mode of a child's standard stream.
+@since 1.0
+#/
+export enum Stdio {
+    INHERIT,
+    PIPE,
+    NULL
+}
+
+// ---------------------------------------------------------------------------
+// ExitStatus.
+// ---------------------------------------------------------------------------
+
+/#
+Termination status of a process, returned by `Child.wait()`/`Command.run()`.
+@since 1.0
+#/
+export class ExitStatus {
+    var _code : int32
+    var _signal : int32
+    var _has_signal : bool
+
+    /# Builds a (code 0, no signal) status - overwritten by the private factory below before being handed to any caller. #/
+    fn init() var {
+        self._code = 0
+        self._signal = 0
+        self._has_signal = false
+    }
+
+    /# @returns The numeric exit code (valid on normal termination). Under Windows, the 32-bit exit code read as signed: `exit -1` gives -1, a crash its NTSTATUS (`0xC0000005` gives -1073741819). #/
+    fn code() -> int32 {
+        return self._code
+    }
+
+    /# @returns `true` iff the process exited with code 0 and was not terminated by a signal. #/
+    fn success() -> bool {
+        return (not self._has_signal) and self._code == 0
+    }
+
+    /# @returns `true` iff the process was terminated by a signal (rather than exiting normally). #/
+    fn terminated_by_signal() -> bool {
+        return self._has_signal
+    }
+
+    /# @returns The signal number that terminated the process. @throws ProcessException If not terminated by a signal (test `terminated_by_signal()` first). #/
+    fn signal() -> int32 {
+        if not self._has_signal {
+            throw ProcessException()
+        }
+        return self._signal
+    }
+}
+
+// Builds an ExitStatus from a raw __proc_wait code. On POSIX, negative means terminated
+// by signal -code (the wait status's signal number, negated). Windows has no signals:
+// there the code is the process's 32-bit exit code read as signed, negative for `exit -1`
+// or a crash's NTSTATUS (0xC0000005 is -1073741819), and never a signal.
+fn _make_exit_status(raw_code : int32) -> ExitStatus {
+    var status : ExitStatus = ExitStatus()
+    if raw_code < 0 and os.platform() != "windows" {
+        status._has_signal = true
+        status._signal = -raw_code
+        status._code = raw_code
+    } else {
+        status._code = raw_code
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Output.
+// ---------------------------------------------------------------------------
+
+/#
+Full output of a terminated process: exit code and raw captured bytes.
+
+Declared as a **class**, not the spec's own `struct` (see the module header's
+deviation note): a `struct` with an `array<T,0>` field still silently
+corrupts that field's length on assignment (confirmed still reproducible
+with a minimal repro outside this module, nothing native-specific), while a
+`class` field assigned the exact same way works correctly.
+@since 1.0
+#/
+export class Output {
+    /# The child's exit code (see `ExitStatus.code` for the sign convention on signal termination). #/
+    var code : int32
+    /# Bytes captured on standard output. #/
+    var stdout : array<uint8>
+    /# Bytes captured on standard error. #/
+    var stderr : array<uint8>
+
+    /# Builds an empty (code 0, no bytes) output - overwritten by `Command.output()` before being handed to any caller. #/
+    fn init() var {
+        self.code = 0
+        self.stdout = []
+        self.stderr = []
+    }
+}
+
+// Decodes captured bytes: UTF-8 when they are well formed, one character per byte
+// (Latin-1) otherwise -- in linear time (joined, never concatenated byte by byte).
+fn _bytes_to_string(data : array<uint8>) -> string {
+    if data.is_valid_utf8() {
+        return data.from_utf8()
+    }
+    var chars : array<string> = []
+    var i : int32 = 0
+    var n : int32 = data.len()
+    while i < n {
+        chars.append(cast<string>(cast<char>(data[i])))
+        i = i + 1
+    }
+    return chars.join("")
+}
+
+/# Decodes `stdout` as UTF-8 (Latin-1, one character per byte, if it is not well-formed UTF-8). @param o The captured output. @returns The decoded standard output. #/
+export fn stdout_string(o : Output) -> string {
+    return _bytes_to_string(o.stdout)
+}
+
+/# Decodes `stderr` as UTF-8 (Latin-1, one character per byte, if it is not well-formed UTF-8). @param o The captured output. @returns The decoded standard error. #/
+export fn stderr_string(o : Output) -> string {
+    return _bytes_to_string(o.stderr)
+}
+
+// ---------------------------------------------------------------------------
+// Child pipe wrappers (io.stream.Writer/Reader over a native pipe handle).
+// ---------------------------------------------------------------------------
+
+exclusive class ChildStdin extends io.stream.WriterBase {
+    var _handle : int64
+
+    fn init(handle : int64) {
+        super.init()
+        self._handle = handle
+        __own_child_stdin(self, 4, handle)
+    }
+
+    override fn write(data : string) -> int32 {
+        return __proc_pipe_write(self._handle, data)
+    }
+
+    override fn close() {
+        __proc_pipe_close(self._handle, 0)
+    }
+}
+
+exclusive class ChildStdout extends io.stream.ReaderBase {
+    var _handle : int64
+    var _stream_id : int32
+
+    fn init(handle : int64, stream_id : int32) {
+        super.init()
+        self._handle = handle
+        self._stream_id = stream_id
+        __own_child_stdout(self, 4, handle)
+    }
+
+    override fn read(max : int32) -> string {
+        return __proc_pipe_read(self._handle, self._stream_id, max)
+    }
+
+    override fn close() {
+        var close_id : int32 = self._stream_id + 1
+        __proc_pipe_close(self._handle, close_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Child.
+// ---------------------------------------------------------------------------
+
+/#
+Handle of a running child process, launched by `Command.start()`.
+@since 1.0
+#/
+export exclusive class Child {
+    var _live : bool
+    var _handle : int64
+    var _stdin_piped : bool
+    var _stdout_piped : bool
+    var _stderr_piped : bool
+
+    /# Wraps an already-started native child handle. #/
+    fn init(handle : int64, stdin_piped : bool, stdout_piped : bool, stderr_piped : bool) {
+        self._handle = handle
+        __own_child(self, 4, handle)
+        self._live = true
+        self._stdin_piped = stdin_piped
+        self._stdout_piped = stdout_piped
+        self._stderr_piped = stderr_piped
+    }
+
+    /# Waits for the child to terminate (blocking; consume via `await` inside an actor). @returns The exit status. #/
+    fn wait() -> ExitStatus {
+        self._check_live()
+        var code : int32 = __proc_wait(self._handle)
+        return _make_exit_status(code)
+    }
+
+    /# Waits for termination with a maximum delay. @param timeout Maximum wait. @returns `true` if the child terminated within `timeout` (status then readable via `wait`), `false` if still running. #/
+    fn wait_timeout(timeout : time.Duration) -> bool {
+        self._check_live()
+        var ms : int64 = timeout.as_millis()
+        return __proc_try_wait(self._handle, ms)
+    }
+
+    /# Forcibly terminates the child (SIGKILL). @throws ProcessException If the child cannot be killed. #/
+    fn kill() {
+        self._check_live()
+        if not __proc_kill(self._handle) {
+            throw __proc_failed("cannot kill the process")
+        }
+    }
+
+    /# Sends a specific signal to the child. @param sig The signal. @throws ProcessException If sending fails. #/
+    fn signal(sig : enum os.signal.Signal) {
+        self._check_live()
+        var sig_val : int32 = cast<int32>(sig)
+        if not __proc_signal(self._handle, sig_val) {
+            throw __proc_failed("cannot send the signal to the process")
+        }
+    }
+
+    /# Standard input of the child (to be written by the parent). @returns A writer connected to the child's stdin. @throws ProcessException If stdin is not in PIPE mode. #/
+    fn stdin() -> io.stream.Writer {
+        self._check_live()
+        if not self._stdin_piped {
+            throw ProcessException()
+        }
+        return ChildStdin(self._handle)
+    }
+
+    /# Standard output of the child (to be read by the parent). @returns A reader connected to the child's stdout. @throws ProcessException If stdout is not in PIPE mode. #/
+    fn stdout() -> io.stream.Reader {
+        self._check_live()
+        if not self._stdout_piped {
+            throw ProcessException()
+        }
+        return ChildStdout(self._handle, 0)
+    }
+
+    /# Standard error of the child (to be read by the parent). @returns A reader connected to the child's stderr. @throws ProcessException If stderr is not in PIPE mode. #/
+    fn stderr() -> io.stream.Reader {
+        self._check_live()
+        if not self._stderr_piped {
+            throw ProcessException()
+        }
+        return ChildStdout(self._handle, 1)
+    }
+
+    /# Whether reading the child's stdout returns at once instead of waiting: data is waiting, or the stream has ended (a read then returns ""). Waits up to `timeout` for either; a zero timeout only looks. Lets a program that must not block (an event loop) poll a child, while `read` keeps its exact meaning, "" only at end of stream. @param timeout Maximum wait. @returns `true` when a read would not block. @throws ProcessException If stdout is not in PIPE mode. #/
+    fn stdout_ready(timeout : time.Duration) -> bool {
+        self._check_live()
+        if not self._stdout_piped {
+            throw ProcessException()
+        }
+        return __proc_pipe_ready(self._handle, 0, timeout.as_millis())
+    }
+
+    /# Whether reading the child's stderr returns at once instead of waiting: data is waiting, or the stream has ended. Waits up to `timeout` for either. @param timeout Maximum wait. @returns `true` when a read would not block. @throws ProcessException If stderr is not in PIPE mode. #/
+    fn stderr_ready(timeout : time.Duration) -> bool {
+        self._check_live()
+        if not self._stderr_piped {
+            throw ProcessException()
+        }
+        return __proc_pipe_ready(self._handle, 1, timeout.as_millis())
+    }
+
+    /# @returns The child's OS process identifier (PID). #/
+    fn pid() -> int32 {
+        self._check_live()
+        return __proc_pid(self._handle)
+    }
+    // A child emptied by `mov` (given to an actor) holds no process here.
+    fn _check_live() {
+        if not self._live {
+            var e : ProcessException = ProcessException()
+            e.message = "this `Child` was given away by `mov`: it holds no process"
+            throw e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command.
+// ---------------------------------------------------------------------------
+
+/#
+Builder describing a command to run. Chainable (each configuration method
+returns `self`); three launch modes close the chain: `start()` (async),
+`run()` (waits), `output()` (waits, captures).
+@since 1.0
+#/
+export class Command {
+    var _program : string
+    var _is_shell : bool
+    var _args : array<string>
+    var _env_set_keys : array<string>
+    var _env_set_vals : array<string>
+    var _env_removed : array<string>
+    var _env_cleared : bool
+    var _cwd : string
+    var _stdin_mode : enum Stdio
+    var _stdout_mode : enum Stdio
+    var _stderr_mode : enum Stdio
+    var _input : string
+    var _has_input : bool
+
+    /# Builds an empty builder (used internally by `create`/`shell`). #/
+    fn init() var {
+        self._program = ""
+        self._is_shell = false
+        self._args = []
+        self._env_set_keys = []
+        self._env_set_vals = []
+        self._env_removed = []
+        self._env_cleared = false
+        self._cwd = ""
+        self._stdin_mode = Stdio.INHERIT
+        self._stdout_mode = Stdio.INHERIT
+        self._stderr_mode = Stdio.INHERIT
+        self._input = ""
+        self._has_input = false
+    }
+
+    /# Creates a builder for the given program (direct exec, no shell interpretation). @param prog Executable name or path (resolved via PATH if not absolute). @returns A new command builder. #/
+    static fn create(prog : string) -> Command {
+        var c : Command = Command()
+        c._program = prog
+        return c
+    }
+
+    /# Creates a builder that runs a line THROUGH THE SHELL (`sh -c "..."`). Use deliberately (injection risk); prefer `create` + `arg`. @param line The command line, interpreted by the shell. @returns A new command builder. #/
+    static fn shell(line : string) -> Command {
+        var c : Command = Command()
+        c._program = line
+        c._is_shell = true
+        return c
+    }
+
+    /# Appends a single argument. @param value The argument to append. @returns `self` (chaining). #/
+    fn arg(value : string) var -> Command {
+        self._args.append(value)
+        return self
+    }
+
+    /# Appends several arguments at once. @param values The arguments, in order. @returns `self` (chaining). #/
+    fn args(values : array<string>) var -> Command {
+        var i : int32 = 0
+        var n : int32 = values.len()
+        while i < n {
+            self._args.append(values[i])
+            i = i + 1
+        }
+        return self
+    }
+
+    /# Sets an environment variable for the child (adds/overrides the inherited environment). @param key The variable name. @param value The associated value. @returns `self` (chaining). #/
+    fn env(key : string, value : string) var -> Command {
+        var idx : int32 = self._env_set_keys.index_of(key)
+        if idx >= 0 {
+            self._env_set_vals[idx] = value
+        } else {
+            self._env_set_keys.append(key)
+            self._env_set_vals.append(value)
+        }
+        var removed_idx : int32 = self._env_removed.index_of(key)
+        if removed_idx >= 0 {
+            self._env_removed.remove(removed_idx)
+        }
+        return self
+    }
+
+    /# Clears the inherited environment: the child starts from an EMPTY environment (rebuild it with `env`). @returns `self` (chaining). #/
+    fn env_clear() var -> Command {
+        self._env_cleared = true
+        return self
+    }
+
+    /# Removes a variable from the child's environment. @param key The variable name to remove. @returns `self` (chaining). #/
+    fn env_remove(key : string) var -> Command {
+        var idx : int32 = self._env_set_keys.index_of(key)
+        if idx >= 0 {
+            self._env_set_keys.remove(idx)
+            self._env_set_vals.remove(idx)
+        }
+        self._env_removed.append(key)
+        return self
+    }
+
+    /# Sets the child's working directory. @param path The directory to use at launch. @returns `self` (chaining). #/
+    fn current_dir(path : string) var -> Command {
+        self._cwd = path
+        return self
+    }
+
+    /# Configures the child's standard input redirection. @param mode The redirection (INHERIT by default). @returns `self` (chaining). #/
+    fn stdin(mode : enum Stdio) var -> Command {
+        self._stdin_mode = mode
+        return self
+    }
+
+    /#
+    The text `output()` and `output_timeout()` write to the child's standard input, which
+    they then close (end of file for the child); sets stdin to PIPE. The text is
+    written before the output is read: keep it within a pipe's buffer (64 KiB on Linux
+    and macOS) for a child that writes before it has read all of it.
+    @param text  The child's whole standard input.
+    @returns     `self` (chaining).
+    #/
+    fn input(text : string) var -> Command {
+        self._input = text
+        self._has_input = true
+        self._stdin_mode = Stdio.PIPE
+        return self
+    }
+
+    // The input given by `input()` written to the child just started, and its stdin closed.
+    fn _feed(child : Child) {
+        if not self._has_input {
+            return
+        }
+        if self._input.len() > 0 {
+            _ = __proc_pipe_write(child._handle, self._input)
+        }
+        __proc_pipe_close(child._handle, 0)
+    }
+
+    /# Configures the child's standard output redirection. @param mode The redirection. @returns `self` (chaining). #/
+    fn stdout(mode : enum Stdio) var -> Command {
+        self._stdout_mode = mode
+        return self
+    }
+
+    /# Configures the child's standard error redirection. @param mode The redirection. @returns `self` (chaining). #/
+    fn stderr(mode : enum Stdio) var -> Command {
+        self._stderr_mode = mode
+        return self
+    }
+
+    // Resolves the final flat env key/value list: the inherited environment
+    // (unless env_clear() was called) minus env_remove()'d keys, then the
+    // env()-set overrides applied on top (see the module header's deviation
+    // note on operation-order semantics).
+    fn _resolve_env(var out_keys : array<string>, var out_vals : array<string>) {
+        if not self._env_cleared {
+            var inherited : array<string> = os.env_keys()
+            var i : int32 = 0
+            var n : int32 = inherited.len()
+            while i < n {
+                var k : string = inherited[i]
+                if self._env_removed.index_of(k) < 0 {
+                    out_keys.append(k)
+                    out_vals.append(os.get_env(k))
+                }
+                i = i + 1
+            }
+        }
+        var j : int32 = 0
+        var m : int32 = self._env_set_keys.len()
+        while j < m {
+            var key : string = self._env_set_keys[j]
+            var idx : int32 = out_keys.index_of(key)
+            if idx >= 0 {
+                out_vals[idx] = self._env_set_vals[j]
+            } else {
+                out_keys.append(key)
+                out_vals.append(self._env_set_vals[j])
+            }
+            j = j + 1
+        }
+    }
+
+    /# Launches the process and returns immediately, giving back the child handle. (Named `start`, not `spawn` - `spawn` is a keyword reserved for actors.) @returns The launched child's handle. @throws ProcessException If the program is not found or launching fails. #/
+    fn start() var -> Child {
+        var env_keys : array<string> = []
+        var env_vals : array<string> = []
+        self._resolve_env(env_keys, env_vals)
+
+        var args_joined : string = _fields(self._args)
+        var env_keys_joined : string = _fields(env_keys)
+        var env_vals_joined : string = _fields(env_vals)
+        var stdin_native : int32 = cast<int32>(self._stdin_mode)
+        var stdout_native : int32 = cast<int32>(self._stdout_mode)
+        var stderr_native : int32 = cast<int32>(self._stderr_mode)
+
+        var handle : int64 = __proc_start(self._program, args_joined, env_keys_joined, env_vals_joined, self._cwd, stdin_native, stdout_native, stderr_native, self._is_shell)
+        if handle < 0 {
+            throw __proc_failed("cannot start '" + self._program + "'")
+        }
+        var stdin_piped : bool = self._stdin_mode == Stdio.PIPE
+        var stdout_piped : bool = self._stdout_mode == Stdio.PIPE
+        var stderr_piped : bool = self._stderr_mode == Stdio.PIPE
+        return Child(handle, stdin_piped, stdout_piped, stderr_piped)
+    }
+
+    /# Launches the process and waits for it to terminate (stdin/stdout/stderr inherited by default). @returns The child's exit status. @throws ProcessException If launching or waiting fails. #/
+    fn run() var -> ExitStatus {
+        var child : Child = self.start()
+        return child.wait()
+    }
+
+    /# Launches the process, waits, and captures stdout/stderr (forces PIPE mode on both). @returns The exit code and captured output. @throws ProcessException If launching, reading, or waiting fails. #/
+    fn output() var -> Output {
+        self._stdout_mode = Stdio.PIPE
+        self._stderr_mode = Stdio.PIPE
+        var child : Child = self.start()
+        self._feed(child)
+        __proc_communicate(child._handle)
+        var out_bytes : array<uint8> = __proc_take_output(child._handle, 0)
+        var err_bytes : array<uint8> = __proc_take_output(child._handle, 1)
+        var code : int32 = __proc_wait(child._handle)
+        var result : Output = Output()
+        result.code = code
+        result.stdout = out_bytes
+        result.stderr = err_bytes
+        return result
+    }
+
+    /#
+    `output()` within a delay: launches the process and captures stdout/stderr, but
+    kills it if it has not ended after `timeout`, then throws.
+    @param timeout  The longest the process may run.
+    @returns        The exit code and captured output.
+    @throws ProcessTimeoutException  If the process ran longer (it has been killed).
+    @throws ProcessException  If launching, reading, or waiting fails.
+    #/
+    fn output_timeout(timeout : time.Duration) var -> Output {
+        self._stdout_mode = Stdio.PIPE
+        self._stderr_mode = Stdio.PIPE
+        var child : Child = self.start()
+        self._feed(child)
+        var ms : int64 = timeout.as_millis()
+        if not __proc_communicate_timeout(child._handle, ms) {
+            _ = __proc_kill(child._handle)
+            __proc_communicate(child._handle)
+            _ = __proc_wait(child._handle)
+            var e : ProcessTimeoutException = ProcessTimeoutException()
+            e.message = "timed out after {ms} ms"
+            throw e
+        }
+        var out_bytes : array<uint8> = __proc_take_output(child._handle, 0)
+        var err_bytes : array<uint8> = __proc_take_output(child._handle, 1)
+        var code : int32 = __proc_wait(child._handle)
+        var result : Output = Output()
+        result.code = code
+        result.stdout = out_bytes
+        result.stderr = err_bytes
+        return result
+    }
+}

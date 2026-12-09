@@ -1,0 +1,352 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ===========================================================================
+// kql — the native Koloq linker: Driver and Entry Point
+// ===========================================================================
+
+program kql
+
+import crypto
+import kqtc.names
+import io
+import root
+import io.file
+import os
+import fs
+import path
+import convert
+import kqtc.linker.ordering
+import kqtc.linker.session
+import kqtc.linker.link
+import kqtc.format.object_file
+
+fn has_wildcard(p : string) -> bool {
+    return p.contains("*") or p.contains("?") or p.contains("[")
+}
+
+fn only_files(xs : array<string>) -> array<string> {
+    var out : array<string> = []
+    var i : int32 = 0
+    while i < xs.len() {
+        if fs.is_file(xs[i]) {
+            out.append(xs[i])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/#
+The files an input names: itself when it is a file; the files a glob pattern
+matches (only `.kqo` ones if the pattern has no extension), sorted; every
+`.kqo` under a directory; `<name>.kqo` for a name without an extension.
+#/
+fn expand_input(pattern : string) -> array<string> {
+    if fs.is_file(pattern) {
+        return [pattern]
+    }
+    var pp : path.Path = path.Path.create(pattern)
+    if has_wildcard(pattern) {
+        var files : array<string> = only_files(fs.glob(pattern))
+        if pp.ext() != "" {
+            return kqtc.linker.ordering.sorted_strings(files)
+        }
+        var nxo : array<string> = []
+        var i : int32 = 0
+        while i < files.len() {
+            if path.Path.create(files[i]).ext() == kqtc.names.object_ext() {
+                nxo.append(files[i])
+            }
+            i = i + 1
+        }
+        return kqtc.linker.ordering.sorted_strings(nxo)
+    }
+    if fs.is_dir(pattern) {
+        return kqtc.linker.ordering.sorted_strings(only_files(fs.glob_in(pattern, "**/*.kqo")))
+    }
+    if pp.ext() == "" and fs.is_file(pattern + kqtc.names.object_ext()) {
+        return [pattern + kqtc.names.object_ext()]
+    }
+    return []
+}
+
+/# `p` made absolute from the current directory (as the reference does with `-o`). #/
+fn absolute(p : string) -> string {
+    if path.Path.create(p).is_absolute() {
+        return p
+    }
+    return fs.cwd() + "/" + p
+}
+
+fn run(argv : array<string>) -> int32 {
+    var a : Args = parse_args(argv)
+    if a.help {
+        io.println(help_text())
+        return 0
+    }
+    if a.version {
+        io.println("kql " + NXL_VERSION)
+        return 0
+    }
+    if a.error != "" {
+        io.eprintln(usage())
+        io.eprintln("kql: error: " + a.error)
+        return EXIT_USAGE
+    }
+    var silent : bool = a.silent
+    var inputs : array<string> = []
+    var i : int32 = 0
+    while i < a.inputs.len() {
+        var found : array<string> = expand_input(a.inputs[i])
+        if found.len() == 0 and not silent {
+            io.eprintln("Warning: No matching files found for '" + a.inputs[i] + "'")
+        }
+        var j : int32 = 0
+        while j < found.len() {
+            inputs.append(found[j])
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if inputs.len() == 0 {
+        if not silent {
+            io.eprintln("Error: KQL-E021: No matching files found")
+        }
+        return 1
+    }
+    if a.library and a.dynamic {
+        if not silent {
+            io.eprintln("Error: KQL-E022: Cannot specify both --library and --dynamic")
+        }
+        return 1
+    }
+    var ext : string = path.Path.create(a.output).ext()
+    if not silent {
+        if a.dynamic and ext != kqtc.names.dynamic_ext() {
+            io.eprintln("Warning: Dynamic library output should have .kqd extension")
+        } else if a.library and not a.dynamic and ext != kqtc.names.library_ext() {
+            io.eprintln("Warning: Static library output should have .kqs extension")
+        } else if not a.library and not a.dynamic and ext != kqtc.names.program_ext() {
+            io.eprintln("Warning: Executable output should have .kqx extension")
+        }
+    }
+    var output : string = absolute(a.output)
+
+    // Every input is an object file of this format (`KQOF`, version 2).
+    if object_count(inputs) != inputs.len() {
+        if not silent {
+            io.eprintln("Error: KQL-E023: an input is not an object file of this format")
+        }
+        return 1
+    }
+    return link_inputs(a, inputs, output, silent)
+}
+
+/# How many of `inputs` are object files (`KQOF`). #/
+fn object_count(inputs : array<string>) -> int32 {
+    var n : int32 = 0
+    var i : int32 = 0
+    while i < inputs.len() {
+        try {
+            if kqtc.linker.link.is_object_file(io.file.read_bytes(inputs[i])) {
+                n = n + 1
+            }
+        } catch (e : root.Exception) {
+            // reported by the link
+        }
+        i = i + 1
+    }
+    return n
+}
+
+/# The library `lib` (a name or a path) with the extension `ext` (".kqs" or ".kqd"), on the search paths then in the current directory; "" when none. #/
+fn find_library_ext(lib : string, paths : array<string>, ext : string) -> string {
+    var name : string = lib
+    if name.ends_with(kqtc.names.library_ext()) or name.ends_with(kqtc.names.dynamic_ext()) {
+        name = name.substring(0, name.len() - 4)
+    }
+    if fs.exists(name + ext) and path.Path.create(name).is_absolute() {
+        return name + ext
+    }
+    var base : string = path.Path.create(name).name()
+    var i : int32 = 0
+    while i < paths.len() {
+        var candidate : string = paths[i] + "/" + base + ext
+        if fs.exists(candidate) {
+            return candidate
+        }
+        i = i + 1
+    }
+    if fs.exists(name + ext) {
+        return name + ext
+    }
+    return ""
+}
+
+/# The `.kqs` of a static library named `lib`; "" when none. #/
+fn find_library(lib : string, paths : array<string>) -> string {
+    return find_library_ext(lib, paths, kqtc.names.library_ext())
+}
+
+/# The link: objects and `.kqs` libraries into an executable, or objects into a library (`--library`). #/
+fn link_inputs(a : Args, inputs : array<string>, output : string, silent : bool) -> int32 {
+    var heap : int64 = 0
+    var stack : int64 = 0
+    if a.heap_size != "" {
+        heap = kqtc.linker.session.parse_size(a.heap_size)
+    }
+    if a.stack_size != "" {
+        stack = kqtc.linker.session.parse_size(a.stack_size)
+    }
+    if heap < 0 or stack < 0 {
+        var bad : string = (heap < 0) ? "--heap-size: not a size: " + a.heap_size : "--stack-size: not a size: " + a.stack_size
+        io.eprintln(usage())
+        io.eprintln("kql: error: " + bad)
+        return EXIT_USAGE
+    }
+    var linker : kqtc.linker.link.Linker = kqtc.linker.link.Linker()
+    var blocks : array<array<uint8>> = []
+    var i : int32 = 0
+    while i < inputs.len() {
+        var name : string = path.Path.create(inputs[i]).stem()
+        try {
+            var input_bytes : array<uint8> = io.file.read_bytes(inputs[i])
+            var obj : kqtc.format.object_file.ObjectFile = kqtc.format.object_file.ObjectFile.decode(input_bytes)
+            if obj.has_metadata {
+                blocks.append(obj.metadata)
+            }
+            linker.add(name, obj)
+        } catch (e : root.Exception) {
+            linker.errors.append("Failed to load " + inputs[i] + ": " + e.what())
+        }
+        i = i + 1
+    }
+    var paths : array<string> = a.libpath
+    if paths.len() == 0 {
+        paths.append(fs.cwd())
+    }
+    i = 0
+    while i < a.libs.len() {
+        var found : string = ""
+        if not a.libs[i].ends_with(kqtc.names.dynamic_ext()) {
+            found = find_library(a.libs[i], paths)
+        }
+        if found == "" and not a.dynamic {
+            // no static library: a dynamic one, imported (its functions called through `callx`, bound at load)
+            var dynamic : string = find_library_ext(a.libs[i], paths, kqtc.names.dynamic_ext())
+            if dynamic != "" {
+                try {
+                } catch (e : root.Exception) {
+                }
+                linker.add_dynamic(path.Path.create(dynamic).stem(), dynamic)
+                i = i + 1
+                continue
+            }
+        }
+        if found == "" {
+            linker.errors.append("KQL-E020: Library not found: " + a.libs[i] + " (.kqs or .kqd)")
+        } else {
+            try {
+                var bytes : array<uint8> = io.file.read_bytes(found)
+                if not kqtc.linker.link.is_object_file(bytes) {
+                    linker.errors.append("Library " + found + " is not a library of this format")
+                } else {
+                    linker.add(path.Path.create(found).stem(), kqtc.format.object_file.ObjectFile.decode(bytes))
+                }
+            } catch (e : root.Exception) {
+                linker.errors.append("Failed to load " + found + ": " + e.what())
+            }
+        }
+        i = i + 1
+    }
+    if a.dynamic {
+        // self-contained, as `kqc -kqd` makes one (the driver's `_link_dynamic`): the runtime's libraries
+        // and the implicit ones are linked in, pruned to what the units use -- found on the library path,
+        // then in KOLOQ_STD_LIB
+        var where : array<string> = clone paths
+        var std : string = kqtc.names.env("STD_LIB", "")
+        if std != "" and not where.contains(std) {
+            where.append(std)
+        }
+        for var lib in ["base", "actor", kqtc.names.root_library(), kqtc.names.extension_library()] {
+            var found : string = find_library(lib, where)
+            if found == "" {
+                continue
+            }
+            try {
+                var bytes : array<uint8> = io.file.read_bytes(found)
+                if kqtc.linker.link.is_object_file(bytes) {
+                    linker.add_dependency(lib, kqtc.format.object_file.ObjectFile.decode(bytes), crypto.sha256(bytes))
+                }
+            } catch (e : root.Exception) {
+                linker.errors.append("Failed to load " + found + ": " + e.what())
+            }
+        }
+    }
+    var package : kqtc.linker.session.PackageIdentity = kqtc.linker.session.PackageIdentity()
+    if a.package_name != "" {
+        package.present = true
+        package.name = a.package_name
+        package.version = a.package_version
+        package.checksum = a.package_checksum
+    }
+    var result : kqtc.linker.link.LinkResult = kqtc.linker.link.LinkResult()
+    if a.dynamic {
+        // a dynamic library of version 2, as `kqc -kqd` links one (the driver's `_link_dynamic`): the
+        // modules' metadata merged, with the package identity given, what an importer reads
+        linker.lazy_binding = not a.bind_now
+        linker.init_function = a.init_func
+        linker.fini_function = a.fini_func
+        var metadata : array<uint8> = []
+        if blocks.len() > 0 or package.present {
+            metadata = kqtc.linker.session.library_metadata(blocks, package)
+        }
+        result = linker.link_dynamic(path.Path.create(output).stem(), NXL_ABI, metadata)
+    } else if a.library {
+        result = linker.link_library(path.Path.create(output).stem(), [])
+    } else {
+        result = linker.link(a.entry, cast<uint64>(heap), cast<uint64>(stack), NXL_ABI)
+    }
+    if not result.ok or result.errors.len() > 0 {
+        if not silent {
+            io.println("Linking status: Failure ({result.errors.len()} errors)")
+            i = 0
+            while i < result.errors.len() {
+                io.println("  Error: " + result.errors[i])
+                i = i + 1
+            }
+        }
+        return 1
+    }
+    var bytes_out : array<uint8> = result.bytes
+    if a.library and (blocks.len() > 0 or a.package_name != "") {
+        // the modules' metadata merged, with the package identity given (`--package-name`): what a compiler
+        // importing the library reads, as `kqc -kqs` writes it (`_link_library2`). An assembled library
+        // (base, actor) has no module metadata but still carries its identity: koloq reads the standard
+        // library's by it, and took an unmarked base.kqs for a global library
+        var made : kqtc.format.object_file.ObjectFile = kqtc.format.object_file.ObjectFile.decode(bytes_out)
+        made.set_metadata_block(kqtc.linker.session.library_metadata(blocks, package))
+        bytes_out = made.encode()
+    }
+    try {
+        var parent : string = path.Path.create(output).parent().raw
+        if parent != "" and not fs.is_dir(parent) {
+            fs.mkdir_all(parent)
+        }
+        io.file.write_bytes(output, bytes_out)
+    } catch (e : root.Exception) {
+        if not silent {
+            io.eprintln("Error: KQL-E024: cannot write " + output + ": " + e.what())
+        }
+        return 1
+    }
+    if a.verbose and not silent {
+        io.println("Linking status: Success")
+        io.println("  Output: " + output)
+    }
+    return 0
+}
+
+fn main() {
+    os.exit(run(os.args()))
+}

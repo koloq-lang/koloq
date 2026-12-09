@@ -1,0 +1,393 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kqtc.codegen.expr: the literals, carried unloaded until an operation needs them in a slot.
+module kqtc.codegen.expr
+
+import kqtc.codegen.session
+import kqtc.names
+import kqtc.codegen.vmtypes
+import kqtc.format.natives
+import kqtc.format.types
+
+// ----- literals into slots -----
+
+/# Whether `value` fits the 16-bit immediate of `LOADI`. #/
+fn _fits_sbx(value : int64) -> bool {
+    return value >= -32_768 and value <= 32_767
+}
+
+/# The type id of the root actor class, `root.Actor`; VM_ACTOR_REF when the unit does not see it. #/
+fn _root_actor_type(var u : kqtc.codegen.session.Session) -> uint32 {
+    var m : int32 = u.s.node_named(u.s.root_table, kqtc.names.root_library(), false)
+    if m < 0 or not u.s.owned_table.contains(m) {
+        return kqtc.codegen.session.VM_ACTOR_REF
+    }
+    var actor : int32 = u.s.node_named(u.s.owned_table[m], "Actor", false)
+    if actor < 0 or u.s.tree.kinds[actor] != kqtc.frontend.ast.NodeKind.CLASS_DECL {
+        return kqtc.codegen.session.VM_ACTOR_REF
+    }
+    return kqtc.codegen.vmtypes.convert_decl(u.typing, actor)
+}
+
+/# The literal `v` loaded into `slot` as a value of type `vm`. #/
+fn _load_literal(var u : kqtc.codegen.session.Session, v : Val, slot : int32, vm : uint32) {
+    var t : uint32 = vm
+    if t == kqtc.codegen.session.VM_NONE {
+        t = v.vm
+    }
+    if t == kqtc.codegen.session.VM_NONE {
+        t = kqtc.codegen.session.VM_INT32
+    }
+    if v.is_nil {
+        if t == kqtc.codegen.session.VM_ACTOR_REF {
+            // an actor's nil is a null reference too, not the integer 0: typed by the root actor class
+            t = kqtc.codegen.expr._root_actor_type(u)
+        }
+        if t >= 0x100 {
+            _ = u.fb.abx(cast<uint8>(u.op("LOADK")), slot, cast<uint32>(u.fb.k_nil(t)))
+        } else {
+            _ = u.fb.asbx(cast<uint8>(u.op("LOADI")), slot, 0)
+        }
+        return
+    }
+    if v.is_text {
+        var offset : uint32 = u.obj.string_constant(v.text)
+        _ = u.fb.abx(cast<uint8>(u.op("LOADK")), slot, cast<uint32>(u.fb.k_string(offset)))
+        return
+    }
+    t = u.base_vm(t)                     // a typedef of a number: its base type's constant
+    var cls : int32 = u.class_of(t)
+    if cls == kqtc.codegen.session.CLASS_FLOAT {
+        var f : float64 = v.float_value
+        if not v.is_float {
+            f = cast<float64>(v.int_value)
+        }
+        _ = u.fb.abx(cast<uint8>(u.op("LOADK")), slot, cast<uint32>(u.fb.k_float(t, f)))
+        return
+    }
+    var i : int64 = v.int_value
+    if v.is_float {
+        i = cast<int64>(v.float_value)
+    }
+    if t == kqtc.codegen.session.VM_WCHAR or t >= 0x100 {
+        // no `K[]` constant of that type (a character, an enum member): the number, then the tag by `cast`
+        if kqtc.codegen.expr._fits_sbx(i) {
+            _ = u.fb.asbx(cast<uint8>(u.op("LOADI")), slot, cast<int32>(i))
+        } else {
+            _ = u.fb.abx(cast<uint8>(u.op("LOADK")), slot, cast<uint32>(u.fb.k_int(kqtc.codegen.session.VM_INT32, i)))
+        }
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), slot, cast<uint32>(u.fb.k_type(t)))
+        return
+    }
+    if t == kqtc.codegen.session.VM_INT32 and kqtc.codegen.expr._fits_sbx(i) {
+        _ = u.fb.asbx(cast<uint8>(u.op("LOADI")), slot, cast<int32>(i))
+        return
+    }
+    _ = u.fb.abx(cast<uint8>(u.op("LOADK")), slot, cast<uint32>(u.fb.k_int(t, i)))
+}
+
+/# `v` in a slot: a literal loaded into a temporary of type `vm` (its own when `VM_NONE`). #/
+export fn in_slot(var u : kqtc.codegen.session.Session, v : Val, vm : uint32, at : int32) -> Val {
+    if v.kind == kqtc.codegen.expr.SLOT {
+        return v
+    }
+    var t : uint32 = vm
+    if t == kqtc.codegen.session.VM_NONE {
+        t = v.vm
+    }
+    if u.is_variant(t) {
+        // a literal written for a variant: loaded as the member it goes in as
+        t = kqtc.codegen.expr._variant_literal_vm(u, t, v)
+    }
+    if t == kqtc.codegen.session.VM_NONE {
+        t = kqtc.codegen.session.VM_INT32
+        if v.is_float {
+            t = kqtc.codegen.session.VM_FLOAT64
+        } else if v.is_text {
+            t = kqtc.codegen.session.VM_STRING
+        } else if v.is_nil {
+            t = kqtc.codegen.session.VM_ADDRESS
+        }
+    }
+    var s : int32 = kqtc.codegen.expr.temp(u, 1, at)
+    kqtc.codegen.expr._load_literal(u, v, s, t)
+    return kqtc.codegen.expr._slot_val(s, t, true)
+}
+
+/# The value `v` written into `slot` as a value of type `vm`: a literal loaded, a slot moved and converted. #/
+export fn place(var u : kqtc.codegen.session.Session, v : Val, slot : int32, vm : uint32, at : int32) {
+    if u.is_variant(vm) and v.kind == kqtc.codegen.expr.SLOT and u.class_of(v.vm) == kqtc.codegen.session.CLASS_VALUE and not u.is_variant(v.vm) {
+        // a struct or a tuple held by a variant: a copy of it in a block of the heap, the variant's slot holding the
+        // pointer to it (a variant is one slot), as a map's value is (`box_value`); `is` and `cast<S>` read through it
+        var src : Val = v
+        if not v.temp {
+            // the block is a copy: the variable stays apart (`p.x = 40` after `vs = p`)
+            var c : int32 = kqtc.codegen.expr.temp_of(u, v.vm, at)
+            _ = u.fb.abc(cast<uint8>(u.op("MOVE")), c, v.slot, 0)
+            src = kqtc.codegen.expr._slot_val(c, v.vm, true)
+            src.lang = v.lang
+        }
+        var boxed : Val = kqtc.codegen.expr.box_value(u, src, src.vm, src.lang, at)
+        if not u.going() {
+            return
+        }
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), slot, boxed.slot, 0)
+        kqtc.codegen.expr.done(u, boxed)
+        return
+    }
+    if v.kind == kqtc.codegen.expr.LIT {
+        if u.is_variant(vm) {
+            // the literal goes in as the member of its kind
+            kqtc.codegen.expr._load_literal(u, v, slot, kqtc.codegen.expr._variant_literal_vm(u, vm, v))
+            return
+        }
+        kqtc.codegen.expr._load_literal(u, v, slot, vm)
+        return
+    }
+    if v.slot != slot {
+        // opt2: a temporary the last instruction computed is computed in `slot` instead
+        var moved : bool = false
+        if u.obj.opt2 and v.temp and u.slots_of(v.vm) == 1 and u.slots_of(vm) == 1 and not u.is_variant(v.vm) {
+            moved = u.fb.retarget_last(v.slot, slot)
+        }
+        if not moved {
+            _ = u.fb.abc(cast<uint8>(u.op("MOVE")), slot, v.slot, 0)
+        }
+    }
+    kqtc.codegen.expr.convert_slot(u, slot, v.vm, vm, at)
+    kqtc.codegen.expr.done(u, v)
+}
+
+/# `v` as a value of type `vm`: itself when it is already one, else converted in a temporary (a variable is never converted in place). #/
+export fn as_type(var u : kqtc.codegen.session.Session, v : Val, vm : uint32, at : int32) -> Val {
+    var s : Val = kqtc.codegen.expr.in_slot(u, v, vm, at)
+    if vm == kqtc.codegen.session.VM_NONE or s.vm == vm or s.vm == kqtc.codegen.session.VM_NONE {
+        return s
+    }
+    if not kqtc.codegen.expr._needs_conversion(u, s.vm, vm) {
+        return s
+    }
+    if u.is_variant(vm) and not u.is_variant(s.vm) and u.class_of(s.vm) == kqtc.codegen.session.CLASS_VALUE {
+        // a struct or a tuple going into a variant: a copy in a block of the heap, as `place` makes it -- a
+        // variable is copied into slots of its own first, a one-slot temporary would not hold it
+        var src : Val = s
+        if not s.temp {
+            var c : int32 = kqtc.codegen.expr.temp_of(u, s.vm, at)
+            _ = u.fb.abc(cast<uint8>(u.op("MOVE")), c, s.slot, 0)
+            src = kqtc.codegen.expr._slot_val(c, s.vm, true)
+            src.lang = s.lang
+        }
+        var boxed : Val = kqtc.codegen.expr.box_value(u, src, src.vm, src.lang, at)
+        boxed.vm = vm
+        return boxed
+    }
+    if not s.temp {
+        var d : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), d, s.slot, 0)
+        s = kqtc.codegen.expr._slot_val(d, s.vm, true)
+    }
+    kqtc.codegen.expr.convert_slot(u, s.slot, s.vm, vm, at)
+    s.vm = vm
+    return s
+}
+
+/# The fixed size of the array type `t` of the object's table; 0 for a growing array or no array. #/
+fn _fixed_array_size(u : kqtc.codegen.session.Session, t : uint32) -> int32 {
+    if t < 0x100 or u.obj.types.kind_of(t) != cast<uint8>(kqtc.format.types.TypeKind.ARRAY) {
+        return 0
+    }
+    var i : int32 = u.obj.types.table.find(t)
+    if i < 0 {
+        return 0
+    }
+    return cast<int32>(u.obj.types.table.types[i].size)
+}
+
+/# Whether the VM type `t` is a map: a typedef of the base library's map pointer. #/
+fn _is_map_type(u : kqtc.codegen.session.Session, t : uint32) -> bool {
+    var b : uint32 = t
+    while b >= 0x100 and u.obj.types.kind_of(b) == cast<uint8>(kqtc.format.types.TypeKind.TYPEDEF) {
+        b = u.obj.types.get(b).base_type_id
+    }
+    return b >= 0x100 and b != t and b == u.obj.types.id_of(kqtc.codegen.vmtypes.map_pointer())
+}
+
+/# Whether the class `to` is an ancestor of the class `source` off its chain of first bases (both VM type ids of the
+   object's table; false when either is not a class known here). #/
+fn _off_first_chain(u : kqtc.codegen.session.Session, source : uint32, to : uint32) -> bool {
+    if not kqtc.codegen.expr._placed_class(u, source) or not kqtc.codegen.expr._placed_class(u, to) {
+        return false
+    }
+    // on the first-base chain: no conversion
+    var c : uint32 = source
+    var steps : int32 = 0
+    while steps < 64 {
+        if c == to {
+            return false
+        }
+        if not kqtc.codegen.expr._placed_class(u, c) {
+            break
+        }
+        var ps : array<uint32> = u.obj.types.get(c).parents
+        if ps.len() == 0 {
+            break
+        }
+        c = ps[0]
+        steps = steps + 1
+    }
+    // an ancestor through another parent
+    var pending : array<uint32> = [source]
+    var k : int32 = 0
+    while k < pending.len() and k < 256 {
+        var t : uint32 = pending[k]
+        k = k + 1
+        if t == to {
+            return true
+        }
+        if kqtc.codegen.expr._placed_class(u, t) {
+            for var p in u.obj.types.get(t).parents {
+                pending.append(p)
+            }
+        }
+    }
+    return false
+}
+
+/# Whether a value of type `src_t` needs an instruction to be read as one of type `to`. #/
+fn _needs_conversion(u : kqtc.codegen.session.Session, src_t : uint32, to : uint32) -> bool {
+    if to >= 0x100 and to != src_t and u.obj.types.kind_of(to) == cast<uint8>(kqtc.format.types.TypeKind.STRING) and u.obj.types.get(to).max_size > 0 {
+        return true     // a `string<N>`: its length checked (`convert_slot`)
+    }
+    if src_t >= 0x100 and to >= 0x100 and to != kqtc.codegen.session.VM_ADDRESS and u.obj.types.kind_of(src_t) == cast<uint8>(kqtc.format.types.TypeKind.POINTER) and u.obj.types.kind_of(to) != cast<uint8>(kqtc.format.types.TypeKind.POINTER) and (u.obj.types.get(src_t).base_type_id == to or u.obj.types.get(src_t).element_type_id == to) {
+        // a pointer read as what it points to (a map, an array, a variant: `new variant<...>(p_variant)`,
+        // `var copy : map<K, V> = n`): `cast` reads it at the address (guide 13)
+        return true
+    }
+    if u.is_variant(to) and not u.is_variant(src_t) and src_t >= 0x100 and u.class_of(src_t) == kqtc.codegen.session.CLASS_VALUE {
+        return true     // a struct or a tuple into a variant: boxed (`convert_slot`)
+    }
+    if u.is_variant(to) or u.is_variant(src_t) {
+        return false
+    }
+    if src_t >= 0x100 and to >= 0x100 and src_t != to and kqtc.codegen.expr._off_first_chain(u, src_t, to) {
+        // model (B): a reference converted to a base off the chain of first bases is that base's part -- `cast`
+        // (the VM gives the view, the reference to its hidden word)
+        return true
+    }
+    var fc : int32 = u.class_of(src_t)
+    var tc : int32 = u.class_of(to)
+    if fc == tc and fc == kqtc.codegen.session.CLASS_FLOAT {
+        return src_t != to     // a float of the other width: retagged (the slot holds a double either way)
+    }
+    if fc == tc and fc != kqtc.codegen.session.CLASS_INT {
+        // two pointer types: `cast` (the VM retags, or loads the pointer a `pointer<pointer<T>>` holds)
+        return src_t >= 0x100 and to >= 0x100 and u.obj.types.kind_of(src_t) == cast<uint8>(kqtc.format.types.TypeKind.POINTER) and u.obj.types.kind_of(to) == cast<uint8>(kqtc.format.types.TypeKind.POINTER)
+    }
+    if fc == kqtc.codegen.session.CLASS_INT and tc == kqtc.codegen.session.CLASS_INT {
+        var n : uint32 = u.narrow_of(to)
+        return n != kqtc.codegen.session.VM_NONE and n != src_t
+    }
+    if fc == kqtc.codegen.session.CLASS_INT and tc == kqtc.codegen.session.CLASS_LONG {
+        return false
+    }
+    return true
+}
+
+/# The slot `slot`, holding a value of type `src_t`, converted in place to `to` when the classes differ. #/
+export fn convert_slot(var u : kqtc.codegen.session.Session, slot : int32, src_t : uint32, to : uint32, at : int32) {
+    if to == kqtc.codegen.session.VM_NONE or src_t == to or src_t == kqtc.codegen.session.VM_NONE {
+        return
+    }
+    if to >= 0x100 and u.obj.types.kind_of(to) == cast<uint8>(kqtc.format.types.TypeKind.STRING) and u.obj.types.get(to).max_size > 0 {
+        // a value given to a `string<N>`: at most N characters, or `root_string_bound_failed` throws
+        // OutOfBoundException
+        var length : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abc(cast<uint8>(u.op("SLEN")), length, slot, 0)
+        var most : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abx(cast<uint8>(u.op("LOADK")), most, cast<uint32>(u.fb.k_int(kqtc.codegen.session.VM_INT64, cast<int64>(u.obj.types.get(to).max_size))))
+        var fits : string = u.new_label("__string_bound_ok")
+        kqtc.codegen.expr.jump_far(u, cast<uint8>(u.op("JLEI")), length, most, fits)
+        _ = u.fb.call_native(length, cast<uint32>(kqtc.format.natives.native_id("root_string_bound_failed")), 0)
+        u.fb.label(fits)
+        kqtc.codegen.expr.release(u, length)
+        return
+    }
+    if u.is_variant(to) and src_t >= 0x100 and u.obj.types.kind_of(src_t) == cast<uint8>(kqtc.format.types.TypeKind.POINTER) and kqtc.codegen.expr._needs_conversion(u, src_t, to) {
+        // a pointer to a variant read as the variant (`new variant<...>(p_variant)`): loaded at the address
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), slot, cast<uint32>(u.fb.k_type(to)))
+        return
+    }
+    if u.is_variant(to) and not u.is_variant(src_t) and src_t >= 0x100 and u.class_of(src_t) == kqtc.codegen.session.CLASS_VALUE {
+        // a struct or a tuple going into a variant (a map's value of a variant type: `mymap[2] = mystruct`): a copy
+        // in a block of the heap, the slot holding the pointer to it (`place` does the same for a variable)
+        var made : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abx(cast<uint8>(u.op("NEWOBJ")), made, cast<uint32>(u.fb.k_type(src_t)))
+        _ = u.fb.set_field(made, kqtc.codegen.expr.whole_field(u, src_t), slot, false)
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), made, cast<uint32>(u.fb.k_type(u.obj.types.pointer_to(src_t, ""))))
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), slot, made, 0)
+        kqtc.codegen.expr.release(u, made)
+        return
+    }
+    if u.is_variant(to) and not u.is_variant(src_t) and kqtc.codegen.expr._is_map_type(u, src_t) {
+        // a map going into a variant: tagged by its type (the base library's `__koloq_map_create` gives an
+        // untyped reference, which `is map<K, V>` and `cast<map<K, V>>` would not recognise)
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), slot, cast<uint32>(u.fb.k_type(src_t)))
+        return
+    }
+    if u.is_variant(to) or u.is_variant(src_t) {
+        // a variant holds the value as it is, tagged by its own type; read as a member, it is that member already
+        return
+    }
+    if kqtc.codegen.expr._fixed_array_size(u, src_t) > 0 and u.obj.types.kind_of(to) == cast<uint8>(kqtc.format.types.TypeKind.ARRAY) and kqtc.codegen.expr._fixed_array_size(u, to) == 0 {
+        // a fixed array where a growing one is wanted (`var open : array<int32> = fixed`, a slice passed): a
+        // growing copy of its elements in the slot (`aown` keeps a copy fixed, and `append` faults on it)
+        var d : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        var count : int32 = kqtc.codegen.expr.temp(u, 1, at)
+        _ = u.fb.abc(cast<uint8>(u.op("LEN")), count, slot, 0)
+        _ = u.fb.abc_k("NEWARR", d, u.fb.k_type(to), 1, count, true)
+        _ = u.fb.abc(cast<uint8>(u.op("ACOPY")), d, slot, 0)
+        _ = u.fb.abc(cast<uint8>(u.op("MOVE")), slot, d, 0)
+        kqtc.codegen.expr.release(u, d)
+        return
+    }
+    var fc : int32 = u.class_of(src_t)
+    var tc : int32 = u.class_of(to)
+    if fc == tc and fc == kqtc.codegen.session.CLASS_FLOAT {
+        // a float of the other width: the slot holds a double either way, retagged by `cast`
+        _ = u.fb.abx(cast<uint8>(u.op("CAST")), slot, cast<uint32>(u.fb.k_type(to)))
+        return
+    }
+    if fc == tc and fc != kqtc.codegen.session.CLASS_INT {
+        if kqtc.codegen.expr._needs_conversion(u, src_t, to) {
+            _ = u.fb.abx(cast<uint8>(u.op("CAST")), slot, cast<uint32>(u.fb.k_type(to)))   // pointer to pointer
+        }
+        return
+    }
+    if fc == kqtc.codegen.session.CLASS_INT and tc == kqtc.codegen.session.CLASS_INT {
+        // a narrower integer: wrapped to its width
+        var n : uint32 = u.narrow_of(to)
+        if n != kqtc.codegen.session.VM_NONE and n != src_t {
+            _ = u.fb.abc_slots(cast<uint8>(u.op("NARROW")), slot, slot, cast<int32>(n), true, false)
+        }
+        return
+    }
+    if fc == kqtc.codegen.session.CLASS_INT and tc == kqtc.codegen.session.CLASS_LONG {
+        return
+    }
+    if fc == kqtc.codegen.session.CLASS_LONG and tc == kqtc.codegen.session.CLASS_INT {
+        var n : uint32 = u.narrow_of(to)
+        if n != kqtc.codegen.session.VM_NONE {
+            _ = u.fb.abc_slots(cast<uint8>(u.op("NARROW")), slot, slot, cast<int32>(n), true, false)
+        } else {
+            _ = u.fb.abx(cast<uint8>(u.op("CAST")), slot, cast<uint32>(u.fb.k_type(to)))
+        }
+        return
+    }
+    _ = u.fb.abx(cast<uint8>(u.op("CAST")), slot, cast<uint32>(u.fb.k_type(to)))
+}
+
+/# Whether the VM type `t` is placed as a class is: a class or an interface (a parent without fields), this unit's or a library's (an external type, as it was declared). #/
+fn _placed_class(u : kqtc.codegen.session.Session, t : uint32) -> bool {
+    var k : uint8 = u.obj.types.declared_kind_of(t)
+    return k == cast<uint8>(kqtc.format.types.TypeKind.CLASS) or k == cast<uint8>(kqtc.format.types.TypeKind.INTERFACE)
+}
