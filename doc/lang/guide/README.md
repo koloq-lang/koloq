@@ -244,6 +244,7 @@ renumbered into their thematic Parts above.
 - [Appendix K — koloq-mcp (The MCP Server for Assistants)](appendix-k-koloq-mcp.md)
 - [Appendix L — koloq-prof (Profiling a Program)](appendix-l-koloq-prof.md)
 - [Appendix M — koloq-repl (The Interactive Session)](appendix-m-koloq-repl.md)
+- [Appendix N — Jupyter (The Koloq Kernel)](appendix-n-jupyter.md)
 - [Standard Library Demonstrator Catalog](../demo/README.md)
 
 ---
