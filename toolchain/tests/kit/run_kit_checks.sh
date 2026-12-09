@@ -25,7 +25,8 @@
 # name, a named time zone and a language's dates with no variable; a file of ~/.koloq/bin that
 # is not a link of the script's is kept; the help, from a pipe. The kit installed from an
 # archive with a KOLOQ_HOME of its own writes nothing outside it, its skills not linked but with
-# --skills.
+# --skills. With GITHUB_TOKEN, --pre gives it to the GitHub API alone, never in an argument
+# nor an output.
 #
 # The development environment's bin/ and the suite's own tools are taken off PATH, and
 # koloq's store and kqapp's installs go to the work directory.
@@ -239,6 +240,37 @@ install_home_checks() {
     check "kit: the skills linked into ~/.claude/skills" "koloq-syntax" "${run[@]}" ls "$home/.claude/skills"
 }
 
+# install_token_checks: install.sh --pre with GITHUB_TOKEN, on a curl that records its calls
+# (on PATH first): the token reaches the API's call alone, through curl's standard input -- in
+# no argument, in no other call, in no output.
+install_token_checks() {
+    local dir="$WORK/token" sh="$REPO_ROOT/install/install.sh"
+    rm -rf "$dir"
+    mkdir -p "$dir/bin"
+    cat > "$dir/bin/curl" <<'CURL'
+#!/bin/sh
+# A curl that records each call -- its arguments, and the header read on its standard input --
+# and answers the API alone.
+log="$(dirname "$0")/../calls"
+stdin=""
+for a in "$@"; do [ "$a" = "@-" ] && stdin="$(cat)"; done
+printf 'call: %s | stdin: %s\n' "$*" "$stdin" >> "$log"
+case "$*" in
+    *api.github.com*) printf '[{"tag_name": "b99"}]\n' ;;
+    *) exit 22 ;;
+esac
+CURL
+    chmod +x "$dir/bin/curl"
+    local run=(env HOME="$dir/home" KOLOQ_HOME="$dir/home/.koloq" GITHUB_TOKEN=tok-secret-42 PATH="$dir/bin:$CLEAN_PATH")
+    check "install.sh --pre with GITHUB_TOKEN: the API's answer read" "the newest release is b99" "${run[@]}" sh "$sh" --pre
+    # One run, its calls counted: the API's with the header on its standard input; the token
+    # in no argument, in no other call, in no output.
+    check "install.sh --pre: the token in the API's call alone, on standard input" "api 1 argv 0 elsewhere 0 output 0" \
+        "${run[@]}" sh -c 'rm -f "$1/calls"; o="$(sh "$2" --pre 2>&1)"; c="$1/calls"
+            echo "api $(grep "api.github.com" "$c" | grep -c "stdin: Authorization: Bearer tok-secret-42\$") argv $(cut -d"|" -f1 "$c" | grep -c "tok-secret-42") elsewhere $(grep -v "api.github.com" "$c" | grep -c "tok-secret-42") output $(printf "%s\n" "$o" | grep -c "tok-secret-42")"' \
+        sh "$dir" "$sh"
+}
+
 EXPECTED=0
 if [ "${KIT_RUNTIME:-0}" = 1 ]; then
     runtime_checks "$SRC"
@@ -258,7 +290,8 @@ else
                 install_sh_checks "runtime" "${RT%/}"
                 install_sh_checks "kit" "$WORK/Koloq kit é"
                 install_home_checks "$WORK/Koloq kit é"
-                EXPECTED=$((EXPECTED + 16))
+                install_token_checks
+                EXPECTED=$((EXPECTED + 18))
             fi
         else
             echo "FAILED kit: dist.sh --runtime:"; tail -5 "$WORK/dist.log" | sed 's/^/    /'

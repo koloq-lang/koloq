@@ -36,7 +36,8 @@
 # skills are not linked outside it unless -Skills says so (the user's PATH is still updated,
 # unless -NoModifyPath). KOLOQ_RELEASES (default the project's
 # GitHub releases) and -From <dir> (a directory holding SHA256SUMS and the archives) take
-# the files elsewhere. Windows PowerShell 5.1 or PowerShell 7.
+# the files elsewhere. GITHUB_TOKEN, when set, is given to the GitHub API alone (-Pre asks it
+# for the newest release): a shared address the API limits is then not refused. Windows PowerShell 5.1 or PowerShell 7.
 #########################################################################################
 [CmdletBinding()]
 param(
@@ -309,7 +310,11 @@ try {
         if ($Releases -notmatch '^https://github\.com/([^/]+/[^/]+)/releases$') { Fail "-Pre needs GitHub releases (KOLOQ_RELEASES is $Releases)" }
         $repo = $Matches[1]
         $newest = $null
-        try { $newest = @(Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$repo/releases?per_page=1")[0] } catch { }
+        # GITHUB_TOKEN, when set, goes to the API alone -- never to the files' host -- and is never
+        # printed: without it, a machine behind a shared address may be refused (403).
+        $headers = @{}
+        if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN" }
+        try { $newest = @(Invoke-RestMethod -UseBasicParsing -Headers $headers -Uri "https://api.github.com/repos/$repo/releases?per_page=1")[0] } catch { }
         if (-not $newest) { Fail "no release found in $Releases" }
         $Version = $newest.tag_name
         Say "the newest release is $Version"
