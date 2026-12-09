@@ -121,9 +121,9 @@ function Remove-Skill($s) {
 # when no skill comes from an installed version.
 function Update-Skills([string]$v) {
     if (-not (Test-SkillsInto $Toolchains)) { return }
-    $nxpkg = Join-Path $Toolchains "$v\bin\koloq.exe"
-    if (-not (Test-Path -LiteralPath $nxpkg)) { return }
-    & $nxpkg skills install --user *> $null
+    $koloq = Join-Path $Toolchains "$v\bin\koloq.exe"
+    if (-not (Test-Path -LiteralPath $koloq)) { return }
+    & $koloq skills install --user *> $null
     if ($LASTEXITCODE -eq 0) { Say "the skills for coding agents now come from $v" }
     $own = Join-Path $Toolchains $v
     foreach ($s in @(Get-SkillSources)) {
@@ -252,8 +252,8 @@ if ($Uninstall) {
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) { Fail "version $Uninstall is not installed (-List)" }
     $cur = Get-CurrentVersion
     if ($cur -eq $Uninstall) {
-        $nxpkg = Join-Path $dir 'bin\koloq.exe'
-        if (Test-Path -LiteralPath $nxpkg) { & $nxpkg skills remove --user *> $null }
+        $koloq = Join-Path $dir 'bin\koloq.exe'
+        if (Test-Path -LiteralPath $koloq) { & $koloq skills remove --user *> $null }
         Convert-Bin
         Remove-Junction $Link
         Remove-Item -LiteralPath $CurrentFile -Force
