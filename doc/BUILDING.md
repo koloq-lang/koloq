@@ -378,8 +378,7 @@ commands, are put on the user's `PATH` unless `-NoModifyPath`; its options are
 `-Version`, `-Pre`, `-Runtime`, `-NoUse`, `-From`, `-Force`, `-RequireSignature`, `-List`, `-Use`,
 `-Uninstall`. The release workflow runs both on each target's archives. Each Windows
 executable carries a version resource (`vm/src/version.rc.in`: the product Koloq and the
-version of `vm/include/kqvm/version.h`); once the secret `SIGNPATH_API_TOKEN` is set, the
-release has SignPath sign the binaries before it packs them, then the MSI packages.
+version of `vm/include/kqvm/version.h`), as Windows shows it in a file's properties.
 
 **Checking where a file comes from**: beside the signature of `SHA256SUMS`, each file of a
 release has its provenance attestation, which `gh attestation verify <file> -R koloq-lang/koloq`
