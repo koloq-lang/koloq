@@ -155,8 +155,8 @@ through Git Bash:
 
 ```bash
 build/devenv.sh setup            # asks where (default: ./koloq); creates bin/, lib/, doc/
-build/devenv.sh update           # builds everything into it (build/build.sh all)
 source <prefix>/koloq.source          # every shell: activates it (bash, zsh, Git Bash)
+build/devenv.sh update           # builds everything into it (build/build.sh all)
 build/devenv.sh status           # where it is, what it is built from, if the sources moved on
 build/devenv.sh clean [--all]    # empties it, or removes it
 koloq_deactivate                      # gives the shell back as it was
@@ -164,7 +164,8 @@ koloq_deactivate                      # gives the shell back as it was
 
 `setup --build` builds right away; `--prefix DIR` and `--yes` answer the questions (for a
 script). `update`, `clean` and `status` work on the active environment, or on the one
-`--prefix` names. The prefix holds:
+`--prefix` names: activate it with `source` first (as above), or pass `--prefix`, or
+`update` asks where the environment is. The prefix holds:
 
 ```
 <prefix>/bin, lib, doc       what the build installs (KOLOQ_STD_BIN, KOLOQ_STD_LIB, KOLOQ_STD_DOC)
@@ -206,7 +207,7 @@ Path lists in the environment (`KOLOQ_LIB_DIR`, `KOLOQ_LIB_SRC`) are separated b
 
 ```bash
 cd Koloq
-build/devenv.sh update   # in the environment of section 2, or, in an active one:
+build/devenv.sh update   # with the environment of section 2 active (or with --prefix), or:
 build/build.sh all       # kqvm, the seed if needed, the stdlib, the tools, the docs
 ```
 
