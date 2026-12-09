@@ -130,7 +130,7 @@ dependencies are (4.3), each in **a graph of its own**.
 1. **One tool per name in the project.** The entries of one name, in the packages that
    declare it, make one tool: their sources must be the same (3.4 rule 1), the higher
    version wins, their features add up. An error of a tool's resolution is prefixed with
-   it: `tool nxgen: nxgen: required from two different sources: '<a>' and '<b>'`; a tool
+   it: `tool kqgen: kqgen: required from two different sources: '<a>' and '<b>'`; a tool
    whose package builds no program is refused (2.14 rule 1).
 2. **Its graph.** The tool's package is the root of its graph, resolved by 3.3 from its
    own `[dependencies]` (not its test dependencies, nor its tools), with the features

@@ -35,7 +35,7 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
 | `name` | string | required | `[a-z0-9][a-z0-9_-]*`, ASCII |
 | `version` | string | required | a SemVer version (3.1) |
 | `edition` | integer, or a string of ASCII digits | `1` | reserved: no effect in v1 |
-| `language` | `"kq"` or `"kqa"` | `"kq"` | the language of the sources |
+| `language` | `"kq"` or `"kqa"` | `"kq"` | the language of the sources; the earlier names `"nx"` and `"nxa"` are refused with the one to write (`[package].language = "nxa" is no longer accepted: write "kqa"`) |
 | `targets` | list of `"kqx"`, `"kqs"`, `"kqd"` | `["kqx"]` | what the package builds: a program, a static library, a dynamic library |
 | `description`, `license` | string | — | |
 | `authors` | list of strings | `[]` | |
@@ -281,8 +281,8 @@ Paths, the package's identity and the machine's options (`-j`, `-v`, caches) sta
    names it (`on_load`); without `init`, an `.kqd` keeps the module's initializer.
 5. A mixed package (`asm-dir`, 6.11) building a `kqd` cannot give `init` or `fini` yet:
    its `.kqd` is linked again by `kql`, which takes the linked symbol, not the source's
-   name. That is an error of the build, `[link] init / fini of a mixed nx + kqa
-   package's nxd are not supported yet`; `binding` and `entry` are.
+   name. That is an error of the build, `[link] init / fini of a mixed kq + kqa
+   package's kqd are not supported yet`; `binding` and `entry` are.
 6. Another key, or a value outside these, is an error.
 
 ```toml
@@ -306,18 +306,18 @@ the package runs while it is developed or built, without linking it.
 
 ```toml
 [tool-dependencies]
-nxgen  = { git = "https://github.com/acme/nxgen", tag = "v1.2.0" }
-nxpack = "0.3"
+kqgen  = { git = "https://github.com/acme/kqgen", tag = "v1.2.0" }
+kqpack = "0.3"
 lint   = { path = "../tools/lint", features = ["strict"] }
 
 [[build.before]]
-tool = "nxgen"
+tool = "kqgen"
 args = ["--schema", "api.json", "-o", "src/api"]
 inputs = ["api.json"]
 outputs = ["src/api"]
 
 [[build.after]]
-tool = "nxpack"
+tool = "kqpack"
 args = ["--in", "assets", "-o", "resources/assets.pak"]
 inputs = ["assets"]
 outputs = ["resources/assets.pak"]
@@ -329,7 +329,7 @@ outputs = ["resources/assets.pak"]
    whose program runs as it is, with no graph to resolve (9.5 rule 4). `features` selects features
    of the tool; `optional` and `link` are refused (a tool is neither optional nor
    linked). The package the entry names must declare that name and build a program
-   (`"kqx"` in its `targets`): `tool 'nxgen' (<source>) builds no program: its targets
+   (`"kqx"` in its `targets`): `tool 'kqgen' (<source>) builds no program: its targets
    must include "kqx"`. A name may be both a dependency and a tool of a package: the two
    are resolved apart (3.8).
 2. **Who declares them.** The root package and the workspace members, for their own

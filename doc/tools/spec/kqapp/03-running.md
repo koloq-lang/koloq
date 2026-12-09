@@ -8,7 +8,7 @@ program's launcher; `<dir>` is the archive's `bin/`: the home's unpacked entry's
 `kqapp` runs an application in a narrow frame: **one program, on a machine that has the
 Koloq runtime, under the user's account** — once (`run`) or as the user's own command
 (`install`). Stages, secrets provisioning, system services and several services together are
-`nxdeploy`'s.
+`kqdeploy`'s.
 
 ## 3.1 The VM
 

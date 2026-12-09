@@ -57,7 +57,7 @@ var o : encoding.markdown.MarkdownOptions = encoding.markdown.MarkdownOptions()
 o.html = false            // escape raw HTML instead of passing it through
 o.xhtml_out = false       // <br>, <hr>, <img …> instead of <br />, …
 o.breaks = true           // a line break inside a paragraph becomes <br />
-o.lang_prefix = "lang-"   // <code class="lang-nx"> for a ```koloq block
+o.lang_prefix = "lang-"   // <code class="lang-koloq"> for a ```koloq block
 o.max_nesting = 10        // past this depth, nested content is not parsed
 o.tables = true           // GFM tables
 o.strikethrough = true    // GFM ~~strikethrough~~

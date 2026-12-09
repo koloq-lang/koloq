@@ -15,7 +15,7 @@ machines produce the same build, or koloq tells you why not.
 What koloq deliberately does **not** do is manage how a program *runs*: which VM
 and with which options, environment variables, secrets, deployment stages. Those vary
 per machine and per deployment, not per version of the code, and belong to
-`nxdeploy`. The application's actor runtime configuration (`runtime.toml`) travels
+`kqdeploy`. The application's actor runtime configuration (`runtime.toml`) travels
 with the code only as a default, which a deployment replaces. koloq's job ends
 with a directory, `target/<profile>/`, that holds everything needed to run what was
 built. `koloq run` is a convenience on top of that, for the edit–run loop. Installing and
@@ -391,7 +391,7 @@ ls target/debug
 artifacts.toml  hello  hello.kqx  hello.kqs  test-runs  tests
 ```
 
-`artifacts.toml` lists what the directory holds, for scripts and for `nxdeploy`
+`artifacts.toml` lists what the directory holds, for scripts and for `kqdeploy`
 (and, under `[[native]]`, the native libraries the program needs). `hello.kqs` is
 the application's library, `tests/` the test programs `koloq test` built.
 
@@ -716,7 +716,7 @@ workspace; `-p <member>`, or running inside a member's directory, narrows `build
 `run`, `test`, `tree` and `add`/`remove` to that member.
 
 A workspace is a build-time grouping only. Grouping packages into services that
-run together is `nxdeploy`'s job, whose manifest typically sits at the same root.
+run together is `kqdeploy`'s job, whose manifest typically sits at the same root.
 
 ### The target directory
 
@@ -882,8 +882,8 @@ project declares it in `[tool-dependencies]`, like a dependency, and koloq fixes
 version in `koloq.lock`, so that every developer and the CI run the same one, with
 nothing to install by hand.
 
-Say `api` generates its client code from a schema with `nxgen`, and packs its assets
-with `nxpack` for the program to read at run time:
+Say `api` generates its client code from a schema with `kqgen`, and packs its assets
+with `kqpack` for the program to read at run time:
 
 ```toml
 [package]
@@ -892,17 +892,17 @@ version = "0.3.0"
 targets = ["kqx", "kqs"]
 
 [tool-dependencies]
-nxgen  = { git = "https://github.com/acme/nxgen", tag = "v1.2.0" }
-nxpack = "0.3"
+kqgen  = { git = "https://github.com/acme/kqgen", tag = "v1.2.0" }
+kqpack = "0.3"
 
 [[build.before]]                 # before compiling: may write sources
-tool = "nxgen"
+tool = "kqgen"
 args = ["--schema", "api.json", "-o", "src/client"]
 inputs = ["api.json"]
 outputs = ["src/client"]
 
 [[build.after]]                  # after the artifacts: what the program reads at run time
-tool = "nxpack"
+tool = "kqpack"
 args = ["--in", "assets", "-o", "resources/assets.pak"]
 inputs = ["assets"]
 outputs = ["resources/assets.pak"]
@@ -910,12 +910,12 @@ outputs = ["resources/assets.pak"]
 
 ```bash
 $ koloq build
-warning: this build runs tools: nxgen 1.2.0 (git+https://github.com/acme/nxgen?tag=v1.2.0), nxpack 0.3.1 (git+…)
-   Compiling nxgen 1.2.0 (tool)
-   Compiling nxpack 0.3.1 (tool)
-     Running nxgen (before api)
+warning: this build runs tools: kqgen 1.2.0 (git+https://github.com/acme/kqgen?tag=v1.2.0), kqpack 0.3.1 (git+…)
+   Compiling kqgen 1.2.0 (tool)
+   Compiling kqpack 0.3.1 (tool)
+     Running kqgen (before api)
    Compiling api 0.3.0
-     Running nxpack (after api)
+     Running kqpack (after api)
     Finished api 0.3.0 [kqx] -> /home/u/api/target/debug/api.kqx
 $ koloq build                    # nothing changed: no step runs again
     Finished api 0.3.0 [kqx] -> /home/u/api/target/debug/api.kqx
@@ -925,7 +925,7 @@ How it behaves:
 
 - **Each tool has a graph of its own.** Its dependencies are resolved apart from the
   project's: a tool built on `json` 1.1 never holds the project back on `json` 1.1. The
-  lock records each tool (`[[tool]]`) and its packages (marked `tool = "nxgen"`);
+  lock records each tool (`[[tool]]`) and its packages (marked `tool = "kqgen"`);
   `koloq tree` shows them under `tools of api:`.
 - **Built once, in release.** A tool is compiled in the store with the `release`
   profile, whatever the profile of the build, and reused by every project at that
@@ -957,14 +957,14 @@ runs a declared tool, at its locked version, in the current directory:
 ```bash
 $ koloq exec kqlint -- src/
 $ koloq exec                     # the package's tools
-nxgen 1.2.0  git+https://github.com/acme/nxgen?tag=v1.2.0
+kqgen 1.2.0  git+https://github.com/acme/kqgen?tag=v1.2.0
 kqlint 0.4.0  git+https://github.com/acme/kqlint?tag=v0.4.0
 ```
 
 There is no running an undeclared tool: declare it first (`koloq add kqlint --git … --tag
 v0.4.0 --tool`). A tool that is a member of the workspace needs no `exec`:
 `koloq run -p <member>` runs it. Installing a program on a machine is not koloq's job,
-but `nxdeploy`'s.
+but `kqdeploy`'s.
 
 ### Built packages: `.kqp`
 
@@ -1116,12 +1116,12 @@ too), parameter and local variable, the strings and the control flow are all rea
 `kqdis`, as in a Java `.class`. The `debug` profile adds line numbers; `embed_docs = false`
 leaves out the documentation of the exported API, and with it the editor's hovers.
 
-**`koloq` and `nxdeploy`.** A `.kqp` is what developers exchange: a dependency, a tool, a
+**`koloq` and `kqdeploy`.** A `.kqp` is what developers exchange: a dependency, a tool, a
 program. `kqapp` runs one, in a narrow frame: **one program, on a machine that has
 the Koloq runtime, under your account** ([Running and installing a built
 package](#running-and-installing-a-built-package)). Whatever needs to know the target
 machine — the VM of a platform, a stage, a secret, a system service, several services
-together — is `nxdeploy`'s, which takes `.kqp` as its input.
+together — is `kqdeploy`'s, which takes `.kqp` as its input.
 
 ### Running and installing a built package
 
@@ -1149,7 +1149,7 @@ default     = "info"
 
 A library declares what it reads, and every program that uses it inherits it: `pack`
 gathers the declarations of a program's whole graph into its `.kqp`. The launching point —
-`koloq run`, `kqapp run`, an installed launcher, `nxdeploy` — applies the defaults and
+`koloq run`, `kqapp run`, an installed launcher, `kqdeploy` — applies the defaults and
 checks what is required:
 
 ```
@@ -1205,7 +1205,7 @@ Editors with the Koloq extension underline it.
 | `name` | required | The package name: lowercase letters, digits, `_`, `-`, starting with a letter or digit. It's also the module name others `import`. |
 | `version` | required | A SemVer version (`1.2.0`, `0.1.0-beta.1`). A git tag releasing it must be `v<version>`. |
 | `edition` | `1` | The language edition (reserved: no effect). |
-| `language` | `"kq"` | `"kq"`: Koloq sources, compiled by `kqc`. `"kqa"`: hand-written assembly, assembled by `kqa` and linked by `kql`. |
+| `language` | `"kq"` | `"kq"`: Koloq sources, compiled by `kqc`. `"kqa"`: hand-written assembly, assembled by `kqa` and linked by `kql`. A manifest that still says `"nx"` or `"nxa"` is refused with the name to write. |
 | `targets` | `["kqx"]` | What to build: `"kqx"` (executable), `"kqs"` (static library), `"kqd"` (dynamic library), or several. An executable and a library together make a package of two parts: its program is `src/main.kq`, its library the rest of `src/` ([G.3](#a-package-a-library-a-program-or-both)). Tests import the library. `koloq new` gives `["kqx", "kqs"]`, `koloq new --lib` gives `["kqs"]`. |
 | `description`, `license`, `authors` | none | Free text; `license` is conventionally an SPDX identifier. |
 | `embed_docs` | `true` | Embed the package's doc-comments in what it builds, so editors show its documentation even without its sources ([Appendix F](appendix-f-koloq-doc.md)). `false` opts out. |
@@ -1271,9 +1271,9 @@ debug_data = false
 warn-doc = "strict"         # stricter for a release build
 
 [link]
-entry = "start"             # with an nxe target: the entry function, instead of main
-binding = "now"             # with an nxd target: resolve every symbol at load (lazy by default)
-init = "on_load"            # with an nxd target: run when loaded…
+entry = "start"             # with a kqx target: the entry function, instead of main
+binding = "now"             # with a kqd target: resolve every symbol at load (lazy by default)
+init = "on_load"            # with a kqd target: run when loaded…
 fini = "on_unload"          # …and when unloaded
 ```
 
@@ -1627,12 +1627,12 @@ the compiler runs inside koloq, the default, or as an `kqc` process; default
 
 ### Creating packages
 
-**`koloq new <name> [--lib] [--language nx|kqa]`** creates `<name>/` with
+**`koloq new <name> [--lib] [--language kq|kqa]`** creates `<name>/` with
 `koloq.toml`, `.gitignore` and the sources: `src/lib.kq`, `src/main.kq` and
 `tests/<name>.kq` for an application, `src/lib.kq` with `--lib`, `src/main.kqa` (or
 `src/lib.kqa`) with `--language kqa`.
 **`koloq init [<name>]`** does the same in the current directory; the name defaults
-to the directory's. For an `nx` package the name is also its library's module (`import <name>`):
+to the directory's. For a `kq` package the name is also its library's module (`import <name>`):
 a name with a `-` or a leading digit names no module, and `new` and `init` refuse it,
 suggesting the name with `_` (`my_app` for `my-app`).
 
@@ -2040,7 +2040,7 @@ whose tool it is), `KOLOQ_RESOURCE_PATH` (the tool's own resources first); for a
 `after` step, also `KOLOQ_OUT_DIR` (`target/<profile>/`), `KOLOQ_PROFILE` and
 `KOLOQ_ARTIFACT_KQX`, `KOLOQ_ARTIFACT_KQS`, `KOLOQ_ARTIFACT_KQD` (the artifacts built).
 
-Read by the VM, never set by koloq — they belong to the deployment (`nxdeploy`):
+Read by the VM, never set by koloq — they belong to the deployment (`kqdeploy`):
 `KOLOQ_RUNTIME_DIR`, the descriptors that replace the packaged ones in
 `runtime/`, and `KOLOQ_RUNTIME_CONFIG`, the `runtime.toml` to use instead of the
 application's, in `runtime/` ([chapter 44](44-supervision-pools.md#runtimetoml)).

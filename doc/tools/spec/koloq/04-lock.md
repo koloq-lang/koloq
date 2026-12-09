@@ -28,16 +28,16 @@ dependencies = [
 [[package]]
 name = "json"
 version = "1.1.0"
-tool = "nxgen"
+tool = "kqgen"
 source = "git+https://h/o/json?tag=v1.1.0"
 resolved = "89abcdef0123456789abcdef0123456789abcdef"
 checksum = "kqsum2:5e…"
 dependencies = []
 
 [[tool]]
-name = "nxgen"
+name = "kqgen"
 version = "1.2.0"
-source = "git+https://h/o/nxgen?tag=v1.2.0"
+source = "git+https://h/o/kqgen?tag=v1.2.0"
 resolved = "fedcba9876543210fedcba9876543210fedcba98"
 checksum = "kqsum2:c4…"
 dependencies = [

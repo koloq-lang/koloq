@@ -49,7 +49,7 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
 ## 6.1 `koloq new`
 
 ```
-koloq new <name> [--language nx|kqa] [--lib] [-C <parent>]
+koloq new <name> [--language kq|kqa] [--lib] [-C <parent>]
 ```
 
 Creates the package `<name>` in a new directory `<parent>/<name>` (default parent: the
@@ -64,7 +64,7 @@ current directory). It needs no project.
 3. Writes `koloq.toml`: `name`, `version = "0.1.0"`, `language`, `edition` and
    `[resolution]` with their defaults, and `targets`: `["kqs"]` with `--lib`, `["kqx"]`
    for `kqa`, otherwise `["kqx", "kqs"]` — a program with its library.
-4. Writes the sources, each only if absent: for an `nx` application, `src/lib.kq` (the
+4. Writes the sources, each only if absent: for a `kq` application, `src/lib.kq` (the
    module `<name>`), `src/main.kq` (the program, which imports it) and `tests/<name>.kq`
    (a test program); for `--lib`, `src/lib.kq`; for `kqa`, `src/main.kqa` or
    `src/lib.kqa`.
@@ -76,7 +76,7 @@ current directory). It needs no project.
 ## 6.2 `koloq init`
 
 ```
-koloq init [<name>] [--language nx|kqa] [--lib] [-C <dir>]
+koloq init [<name>] [--language kq|kqa] [--lib] [-C <dir>]
 ```
 
 As `new`, in the existing directory `-C` (default: the current one). The name defaults to
@@ -143,7 +143,7 @@ Removes the dependency `<name>` from `[dependencies]`, `[test-dependencies]` and
 `[tool-dependencies]` — its line, or its `[dependencies.<name>]` table — keeping the rest
 of the file, then re-locks as `add` does (steps 4–5). A name not declared is an error
 (`'<name>' is not a dependency`); so is a tool a build step of the package still uses
-(`'nxgen' is used by a build step ([[build.before]]): remove the step first`). Prints
+(`'kqgen' is used by a build step ([[build.before]]): remove the step first`). Prints
 `Removed dependency '<name>'` (or `tool`) and `Locked <n> package(s) -> koloq.lock`, or with
 `--json` what changed (6.5, *What changed*).
 
@@ -175,8 +175,8 @@ each group sorted by name; a global library (2.8, 4.1) appears as `global <name>
 the packages of its group: `  + global geometry` (now imported), `  - global geometry`
 (no longer imported, or not found), `  ~ global geometry` (another checksum, location or
 `used_by`); a tool (2.14, 4.1) as `tool <name>`, after the packages and before the global
-libraries (`  + tool nxgen 1.2.0`, `  ~ tool nxgen`), and a package of its graph with
-the tool after it (`  + json 1.1.0 (tool nxgen)`, `  ~ json (tool nxgen)`). The JSON
+libraries (`  + tool kqgen 1.2.0`, `  ~ tool kqgen`), and a package of its graph with
+the tool after it (`  + json 1.1.0 (tool kqgen)`, `  ~ json (tool kqgen)`). The JSON
 lists below carry the same texts. A lock of schema 1 is out of date; a dependency missing from
 the store, or any other resolution failure, makes the lock `unknown`. A manifest error
 is an error (status 1). `--json` with `--check` prints instead:
@@ -285,7 +285,7 @@ app 0.1.0
 └── util 1.1.0
 
 tools of app:
-nxgen 1.2.0
+kqgen 1.2.0
 └── json 1.1.0
 ```
 
@@ -320,11 +320,11 @@ The root is written `<name> (root)`, a virtual workspace root `(workspace)`. A p
 nothing depends on prints `'<name>' has no dependents in the resolved graph.`; a name not
 in the graph is an error.
 
-A package of a tool's graph (3.8) is listed with its graph: `  nxgen 1.2.0 (tool nxgen)`.
+A package of a tool's graph (3.8) is listed with its graph: `  kqgen 1.2.0 (tool kqgen)`.
 For a tool, prints the packages that declare it:
 
 ```
-'nxgen' is a tool of:
+'kqgen' is a tool of:
   app (root)
 ```
 
@@ -481,7 +481,7 @@ Builds the package, or the workspace, with its dependencies.
      version and source, from the lock — differ from those this target directory last
      ran (`<target>/.fingerprint/tools`, absent on a fresh clone), the build warns, once,
      listing them sorted by name:
-     `warning: this build runs tools: nxgen 1.2.0 (git+https://h/o/nxgen?tag=v1.2.0), nxpack 0.3.1 (git+…)`;
+     `warning: this build runs tools: kqgen 1.2.0 (git+https://h/o/kqgen?tag=v1.2.0), kqpack 0.3.1 (git+…)`;
      with `--message-format json`, as a `diagnostic` of severity `warning` without a
      file. The record is written once the steps have run. `exec` (6.24), which the user
      asks for by name, does not warn.
@@ -495,7 +495,7 @@ Builds the package, or the workspace, with its dependencies.
      (2.14 rule 6), so it cannot depend on the profile; a step already run is not run again
      by a build of another profile, nor by `doc` (6.14), while its key and its `outputs`
      stay — except for `release`, which reruns them all (6.15).
-     After the step, each of its `outputs` must exist: `build step 'nxgen' of app did not
+     After the step, each of its `outputs` must exist: `build step 'kqgen' of app did not
      write src/api`. What the steps wrote is then part of the package's files, and of
      its fingerprint.
    - **`after`**: once the package's artifacts are built, each `[[build.after]]` step in
@@ -513,7 +513,7 @@ Builds the package, or the workspace, with its dependencies.
      `(after <package>)`; with `--message-format json`, an event `{"reason":"step","package",
      "tool","when","status"}` follows it, its output kept on standard error.
    - A step that ends with another status than 0 fails the build:
-     `build step 'nxgen' of app failed (exit 3)`; nothing of the package is compiled
+     `build step 'kqgen' of app failed (exit 3)`; nothing of the package is compiled
      after a failed `before`. This error, and a missing output's, is placed at the step's
      `[[build.before]]` / `[[build.after]]` header in the package's `koloq.toml` (1.5:
      `error: <dir>/koloq.toml:9:9: build step …`; with `--message-format json`, a
@@ -673,7 +673,7 @@ with `--doc`, the doc tests only. The runs go through the toolchain's test engin
    that declares a `module`, in path order: each `@example` of each documentation
    comment (documentation comments specification, 3) — the module's and every
    declaration's, exported or not — in the order of the file, that holds code: indented
-   lines, or a fenced block whose language is `nx` or none and that is not marked
+   lines, or a fenced block whose language is `koloq` or none and that is not marked
    `no_test`. A file without
    `module` (a program) has nothing a test can import and is skipped.
    - Its name is `doc/<module>.<symbol>` (`doc/geometry.Box.area`; the module's own
@@ -1089,7 +1089,7 @@ koloq env doctor
    global library directories (`KOLOQ_LIB_DIR`) and the global libraries the lock
    records, with their location and whether they are still there unchanged
    (`geometry  KOLOQ_LIB_DIR  ok`, `changed`, `missing`); then the tools the lock records
-   (4.1), `tool               : nxgen 1.2.0  built` or `not built` (its program in the
+   (4.1), `tool               : kqgen 1.2.0  built` or `not built` (its program in the
    store, 6.11). With
    `--json`, the same as a JSON object (`global_lib_dirs`, `global_libs`: `[{"name",
    "location", "checksum", "status"}]`, `tools`: `[{"name", "version", "program",
@@ -1226,12 +1226,12 @@ the lock as `lock --check` does (6.5) — which may fill the store from the loca
       "libs": ["<store>/build/log/1.0.0-<hash>/debug-<toolchain>/log.kqs"],
       "test_libs": ["<store>/build/log/…/log.kqs"],
       "tools": [
-        {"name": "nxgen", "source": "git", "version": "", "git": "<url>", "ref": "tag:v1.2.0",
+        {"name": "kqgen", "source": "git", "version": "", "git": "<url>", "ref": "tag:v1.2.0",
          "subdir": "", "path": "", "features": [], "locked_version": "1.2.0",
-         "program": "<store>/build/nxgen/1.2.0-<hash>/release-<toolchain>/nxgen.kqx"}
+         "program": "<store>/build/kqgen/1.2.0-<hash>/release-<toolchain>/kqgen.kqx"}
       ],
       "build_steps": {
-        "before": [{"tool": "nxgen", "args": ["-o", "src/api"], "inputs": ["api.json"], "outputs": ["src/api"]}],
+        "before": [{"tool": "kqgen", "args": ["-o", "src/api"], "inputs": ["api.json"], "outputs": ["src/api"]}],
         "after": []
       }
     }
@@ -1250,7 +1250,7 @@ the lock as `lock --check` does (6.5) — which may fill the store from the loca
      "tool": ""}
   ],
   "locked_tools": [
-    {"name": "nxgen", "version": "1.2.0", "source": "<lock source>", "resolved": "<commit>",
+    {"name": "kqgen", "version": "1.2.0", "source": "<lock source>", "resolved": "<commit>",
      "checksum": "kqsum2:…", "dependencies": ["json 1.1.0"], "used_by": ["app"]}
   ]
 }
@@ -1388,12 +1388,12 @@ generator run now and then, a scaffolder, a migration, a linter, a mock server.
    otherwise the root package, or at a virtual root the root's own tools (2.11): the
    members' are not inherited.
 2. **Without `<tool>`,** prints the tools of that package, one per line, sorted:
-   `nxgen 1.2.0  git+https://h/o/nxgen?tag=v1.2.0` (the locked version and source;
+   `kqgen 1.2.0  git+https://h/o/kqgen?tag=v1.2.0` (the locked version and source;
    `(not locked)` without a lock entry), or `<package> declares no tools`. Status 0.
 3. `<tool>` must be one of that package's tools: otherwise
-   `'nxgen' is not a tool of app: declare it in [tool-dependencies] (koloq add nxgen
+   `'kqgen' is not a tool of app: declare it in [tool-dependencies] (koloq add kqgen
    --tool …)`, and, when another package of the project declares it, on the next line
-   `hint: it is a tool of <member>: koloq exec -p <member> nxgen`. There is no one-off
+   `hint: it is a tool of <member>: koloq exec -p <member> kqgen`. There is no one-off
    run of an undeclared tool.
 4. **Arguments** as `run`'s (6.12 rule 1): the first argument that is not an option of
    `koloq` begins the tool's; `--` ends `koloq`'s options explicitly.

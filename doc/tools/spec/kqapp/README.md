@@ -11,13 +11,13 @@ this specification is right.
 `kqapp` is the tool for applications (`koloq` spec 6.12.2, 6.28 to 6.30 and 9.12 point
 here): it runs and installs a built package without a project. `koloq` stays the development tool:
 dependencies, builds, tests, `pack`, publishing, the index's checks, `verify-build`.
-`nxdeploy`, a tool planned outside this toolchain, deploys services.
+`kqdeploy`, a tool planned outside this toolchain, deploys services.
 
 | Tool | For | Does |
 |---|---|---|
 | `koloq` | the developer | packages: dependencies, builds, tests, `pack`, `publish`, `index check`, `verify-build` |
 | `kqapp` | the user of an application | install, run, list, upgrade, uninstall, verify, `info` |
-| `nxdeploy` | operations | services, stages, secrets, several machines |
+| `kqdeploy` | operations | services, stages, secrets, several machines |
 
 The formats `kqapp` reads are `koloq`'s, defined once in its specification and not
 repeated here: the built package (`koloq` chapter 9: layout 9.2, `kqp.toml` 9.3, the ABI

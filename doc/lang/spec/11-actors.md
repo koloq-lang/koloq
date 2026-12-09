@@ -715,7 +715,7 @@ not know its subscribers, and waits for none of them.
    actor reference, a type without `from`, a signal its type does not declare, a subscriber
    with no method that receives it, a `from` that is no string, and a string written
    without the prefix `name:`, are `KQC-E340`; a string computed when the program runs with
-   another prefix raises `ActorException` there (`subscribe: 'nx:ticker' names no actor`):
+   another prefix raises `ActorException` there (`subscribe: 'other:ticker' names no actor`):
    other prefixes are kept for later versions. *(tested by
    `regression/signals__emitted_and_subscribed`,
    `regression/signals__subscribed_by_name_before_the_spawn`,

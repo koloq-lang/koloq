@@ -39,7 +39,7 @@ Contents:
 
 ### In VS Code
 
-The Koloq extension (`nx-vscode`) starts koloq-lsp when a `.kq` file is opened:
+The Koloq extension (`koloq-vscode`) starts koloq-lsp when a `.kq` file is opened:
 `koloq.languageServer.nativePath` when it is set, else the `koloq-lsp` of the toolchain —
 the directory of `koloq.cliPath`, else `$KOLOQ_STD_BIN`, else the `PATH`. A VS Code
 started from the desktop has no `KOLOQ_STD_BIN`: set `koloq.cliPath` to the toolchain's
@@ -88,7 +88,7 @@ has it. Each says what has been tried.
 Neovim 0.11 or later, in `init.lua` (no plug-in):
 
 ```lua
-vim.filetype.add({ extension = { nx = "koloq" } })
+vim.filetype.add({ extension = { kq = "koloq" } })
 vim.lsp.config("koloq-lsp", {
   cmd = { "koloq-lsp", "--stdio" },
   filetypes = { "koloq" },
@@ -180,7 +180,7 @@ only):
 %YAML 1.2
 ---
 name: Koloq
-file_extensions: [nx]
+file_extensions: [kq]
 scope: source.koloq
 contexts:
   main:

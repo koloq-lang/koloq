@@ -99,10 +99,10 @@ session.
 
 Install **Visual Studio Code**, then its extension **Koloq Support**. It colors the
 code, shows errors as you type, completes names and runs the debugger. Download
-`nx-vscode-0.19.1.vsix` from the [download page](https://koloq.org/download/), then:
+`koloq-vscode-0.20.0.vsix` from the [download page](https://koloq.org/download/), then:
 
 ```sh
-code --install-extension nx-vscode-0.19.1.vsix
+code --install-extension koloq-vscode-0.20.0.vsix
 ```
 
 or, in VS Code, *Extensions › … › Install from VSIX…*. The extension will also come from the

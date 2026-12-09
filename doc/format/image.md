@@ -128,7 +128,7 @@ epoch        u64     the epoch of the actor's instance: 1 at its birth, the next
                      in place (0 for an object)
 package      str     the package of its class: the one the binary that defines it names
 version      str     that package's version, the one that writes the image
-nxd          32 B    the SHA-256 of the binary that defines the class, always written
+digest       32 B    the SHA-256 of the binary that defines the class, always written
 kind         u8      1 at rest, 2 in progress
 class        hash    its class's type record
 state        value   the object itself: `u8` 3 and its hash, or `u8` 6 and its group's
@@ -139,7 +139,7 @@ sections     u32     then each section: name str, length u32, its content
 
 The package and its version are those of the binary that defines the class -- the program, or
 the library whose own type it is (its `COMPAT` section, `compat.md`) --, empty when it names
-none. `nxd` is the SHA-256 of that binary's file, computed at the first image that needs it
+none. `digest` is the SHA-256 of that binary's file, computed at the first image that needs it
 from the file read again; zeros when it cannot be known: a binary loaded from memory, a file
 changed since it was loaded, a VM built without OpenSSL.
 
@@ -200,7 +200,7 @@ Its root's section `stack` holds the value `u8` 3 and the hash of the stack reco
 
 ```text
 frames       u32     then each frame, oldest first (a message's own root frame is not written):
-  package    str     empty: the image is read on the binary that wrote it (`nxd`)
+  package    str     empty: the image is read on the binary that wrote it (`digest`)
   function   str     its function's compiled name
   word       u32     the word it is at: where it goes on when the call it made returns; for the
                      last frame, the first word of its call wait
@@ -270,7 +270,7 @@ process, it keeps its kind, but its sender names nothing there: the reply it owe
 *(tested by `serialize/image_actor` and `serialize/image_sender`)*
 
 An image in progress is made again by `__image_spawn` too, **on the binary that wrote it only**:
-its `nxd` must be the SHA-256 of the binary loaded, or the image is refused. Its state is made as
+its `digest` must be the SHA-256 of the binary loaded, or the image is refused. Its state is made as
 an image at rest's, then its frames, in the same reading -- an object the state and a frame both
 reach is one object again --, in the new actor's heap, where this process puts it: an image holds
 no address, so its heap is relocated whatever the sizes of this process's regions
@@ -360,7 +360,7 @@ The root is read before the state. An image of another package than the class it
 refused, and one written by a later version of that package (SemVer precedence) -- both when
 the binary and the image name them; an earlier version, a pre-release of this one, or an image
 that names no package is read. The actor's identity is for who resumes it to check; the epoch
-is not checked, and `nxd` is checked for an image in progress only.
+is not checked, and `digest` is checked for an image in progress only.
 
 ## 9. Limits
 

@@ -5,7 +5,7 @@
 A **built package** is a package as `koloq` builds it, in one archive ready to be
 distributed: a file `<name>-<version>.kqp`. `koloq pack` makes it (6.25); a dependency or a
 tool may come from one instead of its sources (2.4, 2.14). It is the unit developers
-exchange; installing programs on machines, with their configuration, is `nxdeploy`'s,
+exchange; installing programs on machines, with their configuration, is `kqdeploy`'s,
 which a `.kqp` may feed.
 
 Bytecode is portable: one `.kqp` serves the six targets. There is one per version of a

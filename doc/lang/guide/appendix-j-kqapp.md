@@ -20,7 +20,7 @@ Three tools share the work, each for its own reader:
 |---|---|---|
 | `koloq` | the developer | builds, tests, packs and publishes packages ([Appendix G](appendix-g-koloq.md)) |
 | `kqapp` | whoever uses an application | installs and runs it (this appendix) |
-| `nxdeploy` | operations | deploys services: stages, secrets, several machines (a tool planned outside this toolchain) |
+| `kqdeploy` | operations | deploys services: stages, secrets, several machines (a tool planned outside this toolchain) |
 
 Contents:
 
@@ -550,7 +550,7 @@ Two applications provide a command of the same name: uninstall one, or `--force`
 - **Search by name only**: `search` matches the packages' names, not their
   descriptions, and reads at most 50 files.
 - **One user.** kqapp installs for your account; system services, several services together
-  and several machines are `nxdeploy`'s.
+  and several machines are `kqdeploy`'s.
 - **No automatic upgrade**, by design: nothing runs in the background.
 - **A delivery folder over SSH** has no withdrawn versions, no requirement and no `search`,
   and `list` does not read it for newer versions: `upgrade` does.
