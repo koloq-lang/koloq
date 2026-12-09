@@ -2122,6 +2122,10 @@ pushing**. Review it, then push it, or run `publish` again with `--push`. Nothin
 is visible to anyone, you included, before the push. For a package in a monorepo,
 add `--subdir libs/greetings`.
 
+The index commit is by `--author "Name <address>"` when given (`publish` and `release`),
+else by `GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL` when set; otherwise git's configured
+identity applies, and `publish` names it in a warning.
+
 **The contract of an actor interface.** A package that exports an `actor interface` is
 called by message, often by code built against an older version. Before it adds a version,
 `publish` (and `release --publish`) compares the messages and signals of its interfaces,
