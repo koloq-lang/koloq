@@ -15,7 +15,8 @@ runtime. Here is where to go for what the tutorial left out.
   [`koloq`](../guide/appendix-g-koloq.md), [`koloq-doc`](../guide/appendix-f-koloq-doc.md),
   [`kqapp`](../guide/appendix-j-kqapp.md), [`koloq-repl`](../guide/appendix-m-koloq-repl.md),
   [`koloq-prof`](../guide/appendix-l-koloq-prof.md), [`koloq-mcp`](../guide/appendix-k-koloq-mcp.md), the
-  language server [`koloq-lsp`](../guide/appendix-h-koloq-lsp.md). The VS Code extension's page, in the
+  language server [`koloq-lsp`](../guide/appendix-h-koloq-lsp.md), the kernel for Jupyter
+  [`jupyter-koloq`](../guide/appendix-n-jupyter.md). The VS Code extension's page, in the
   editor's *Extensions* view, lists its commands and settings.
 
 ## What the tutorial did not show

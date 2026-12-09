@@ -23,7 +23,10 @@
 # Both, as install/install.sh puts them in use (not under Windows): its commands linked,
 # an application installed by kqapp -- with a dynamic library of its own -- reads a character's
 # name, a named time zone and a language's dates with no variable; a file of ~/.koloq/bin that
-# is not a link of the script's is kept; the help, from a pipe.
+# is not a link of the script's is kept; the help, from a pipe. The kit installed from an
+# archive with a KOLOQ_HOME of its own writes nothing outside it, its skills not linked but with
+# --skills. With GITHUB_TOKEN, --pre gives it to the GitHub API alone, never in an argument
+# nor an output.
 #
 # The development environment's bin/ and the suite's own tools are taken off PATH, and
 # koloq's store and kqapp's installs go to the work directory.
@@ -210,6 +213,64 @@ install_sh_checks() {
     check "$label: install.sh --help from a pipe" "--uninstall <version>" "${run[@]}" sh -c 'cat "$1" | sh -s -- --help' sh "$sh"
 }
 
+# install_home_checks <kit dir>: the kit installed by install.sh from an archive (--from) with a
+# KOLOQ_HOME of its own: nothing is written outside it, the skills are not linked, and
+# --skills links them anyway.
+install_home_checks() {
+    local kit="$1" home="$WORK/inst-home" other="$WORK/inst-elsewhere" arc="$WORK/inst-from" sh="$REPO_ROOT/install/install.sh" t
+    # The target install.sh finds for this machine (its own rule).
+    case "$(uname -s)" in
+        Darwin) t=macos-universal ;;
+        *) case "$(uname -m)" in aarch64|arm64) t=linux-arm64 ;; *) t=linux-x86_64 ;; esac
+           case "$(ldd --version 2>&1)" in *musl*) t="$t-musl" ;; esac ;;
+    esac
+    local name="koloq-9.9.9-$t"
+    rm -rf "$arc" "$home" "$other"
+    mkdir -p "$arc/$name" "$home"
+    cp -R "$kit/." "$arc/$name/"
+    (cd "$arc" && tar -czf "$name.tar.gz" "$name" && rm -rf "${arc:?}/$name" &&
+        { sha256sum "$name.tar.gz" 2>/dev/null || shasum -a 256 "$name.tar.gz"; } > SHA256SUMS)
+    local run=(env -u KOLOQ_INSTALL_ROOT HOME="$home" KOLOQ_HOME="$other")
+    check "kit: install.sh with KOLOQ_HOME links no skill" "the skills for coding agents are not linked" \
+        "${run[@]}" sh "$sh" --from "$arc"
+    check "kit: install.sh with KOLOQ_HOME writes nothing outside it" "outside KOLOQ_HOME: 0 file(s), installed: 9.9.9" \
+        "${run[@]}" sh -c 'echo "outside KOLOQ_HOME: $(find "$HOME" -mindepth 1 | wc -l | tr -d " ") file(s), installed: $(cat "$KOLOQ_HOME/current")"'
+    check "kit: install.sh --skills links them anyway" "the skills for coding agents are linked" \
+        "${run[@]}" sh "$sh" --from "$arc" --skills
+    check "kit: the skills linked into ~/.claude/skills" "koloq-syntax" "${run[@]}" ls "$home/.claude/skills"
+}
+
+# install_token_checks: install.sh --pre with GITHUB_TOKEN, on a curl that records its calls
+# (on PATH first): the token reaches the API's call alone, through curl's standard input -- in
+# no argument, in no other call, in no output.
+install_token_checks() {
+    local dir="$WORK/token" sh="$REPO_ROOT/install/install.sh"
+    rm -rf "$dir"
+    mkdir -p "$dir/bin"
+    cat > "$dir/bin/curl" <<'CURL'
+#!/bin/sh
+# A curl that records each call -- its arguments, and the header read on its standard input --
+# and answers the API alone.
+log="$(dirname "$0")/../calls"
+stdin=""
+for a in "$@"; do [ "$a" = "@-" ] && stdin="$(cat)"; done
+printf 'call: %s | stdin: %s\n' "$*" "$stdin" >> "$log"
+case "$*" in
+    *api.github.com*) printf '[{"tag_name": "b99"}]\n' ;;
+    *) exit 22 ;;
+esac
+CURL
+    chmod +x "$dir/bin/curl"
+    local run=(env HOME="$dir/home" KOLOQ_HOME="$dir/home/.koloq" GITHUB_TOKEN=tok-secret-42 PATH="$dir/bin:$CLEAN_PATH")
+    check "install.sh --pre with GITHUB_TOKEN: the API's answer read" "the newest release is b99" "${run[@]}" sh "$sh" --pre
+    # One run, its calls counted: the API's with the header on its standard input; the token
+    # in no argument, in no other call, in no output.
+    check "install.sh --pre: the token in the API's call alone, on standard input" "api 1 argv 0 elsewhere 0 output 0" \
+        "${run[@]}" sh -c 'rm -f "$1/calls"; o="$(sh "$2" --pre 2>&1)"; c="$1/calls"
+            echo "api $(grep "api.github.com" "$c" | grep -c "stdin: Authorization: Bearer tok-secret-42\$") argv $(cut -d"|" -f1 "$c" | grep -c "tok-secret-42") elsewhere $(grep -v "api.github.com" "$c" | grep -c "tok-secret-42") output $(printf "%s\n" "$o" | grep -c "tok-secret-42")"' \
+        sh "$dir" "$sh"
+}
+
 EXPECTED=0
 if [ "${KIT_RUNTIME:-0}" = 1 ]; then
     runtime_checks "$SRC"
@@ -228,7 +289,9 @@ else
             if [ "$WINDOWS" = 0 ]; then
                 install_sh_checks "runtime" "${RT%/}"
                 install_sh_checks "kit" "$WORK/Koloq kit é"
-                EXPECTED=$((EXPECTED + 12))
+                install_home_checks "$WORK/Koloq kit é"
+                install_token_checks
+                EXPECTED=$((EXPECTED + 18))
             fi
         else
             echo "FAILED kit: dist.sh --runtime:"; tail -5 "$WORK/dist.log" | sed 's/^/    /'

@@ -351,7 +351,9 @@ and `install.sh` picks the musl archive there. `dist.sh --from-kit <kit> --nativ
 a target's binaries around a kit already assembled: a release builds the common part once.
 The workflow `.github/workflows/release.yml` does all of it, on a tag `b<N>` or by hand:
 the common part (Linux), each target's kit and runtime, checked, then on a tag the
-archives, the packages, the SBOM and `SHA256SUMS` into the release, a draft until it is
+archives, the packages, the SBOM and `SHA256SUMS` into the release, each with a provenance
+attestation (`actions/attest-build-provenance`: the workflow, the run and the commit that
+built it, signed by Sigstore's public instance and kept by GitHub), a draft until it is
 published, titled `Koloq <version> (b<N>)`: a pre-release when the version has a suffix
 (`1.0.0-beta.6`, `1.0.0-rc.1`), which GitHub keeps out of `releases/latest`, else the
 latest. The SBOM, `koloq-<version>.spdx.json` (SPDX 2.3), lists what a distribution links or
@@ -376,6 +378,11 @@ administrator right); its `bin`, then `~\.koloq\bin`, where `kqapp` installs the
 commands, are put on the user's `PATH` unless `-NoModifyPath`; its options are
 `-Version`, `-Pre`, `-Runtime`, `-NoUse`, `-From`, `-Force`, `-RequireSignature`, `-List`, `-Use`,
 `-Uninstall`. The release workflow runs both on each target's archives.
+
+**Checking where a file comes from**: beside the signature of `SHA256SUMS`, each file of a
+release has its provenance attestation, which `gh attestation verify <file> -R koloq-lang/koloq`
+checks (the GitHub CLI): it says the file was built by this repository's release workflow,
+from which commit and in which run; a file changed since, or built elsewhere, has none.
 
 **Homebrew** (macOS and Linux): `install/homebrew.sh <tag> <SHA256SUMS>` writes the
 formula `koloq.rb` of a published build for the tap `koloq-lang/homebrew-tap`
@@ -445,10 +452,11 @@ writes the three manifests of `koloq.koloq` for a pull request to `microsoft/win
 `.github/workflows/channels.yml` commits the formulas and the scoop manifests to the tap and
 the bucket (secret `KOLOQ_CHANNELS_TOKEN`); publishes the apt repository to `koloq-lang/apt`,
 served by GitHub Pages, signed with the secrets `APT_GPG_PRIVATE_KEY` and
-`APT_GPG_PASSPHRASE`, as a single commit (the packages' history is not kept); and opens a
-pull request to `microsoft/winget-pkgs` per package, from the fork of the account of the
-secret `WINGET_TOKEN`, the manifests also kept as an artifact. Without its secret, the apt
-or the winget step only says so. By hand, `dry_run` writes everything without pushing.
+`APT_GPG_PASSPHRASE`, as a single commit (the packages' history is not kept); and writes the
+winget manifests, kept as an artifact. Only when its input `winget` is true (false by
+default) does it open a pull request to `microsoft/winget-pkgs` per package, from the fork
+of the account of the secret `WINGET_TOKEN`. Without its secret, the apt or the winget step
+only says so. By hand, `dry_run` writes everything without pushing.
 
 `build/build.sh dist --runtime <dir>` assembles **Koloq Runtime** instead, for running
 programs only: `koloq-runtime-<version>-<target>/` holds `kqvm`, `kqapp` and the data files
@@ -532,9 +540,16 @@ that drive `koloq-repl` do not reach their time limits. `KQ_SERIAL_CHECKS=1` or 
 gate after the suite or beside it; `KOLOQ_TEST_LANES=1`, `3`, `4` or `6` forces the lanes (`1`:
 one stage at a time).
 
-Under musl, Alpine on arm64 runs the N3 in the release workflow only (its job
-`linux-musl-arm64`, after the target's archives and packages): the toolchain built from the
-published seed in an `alpine` container, then `tests/run_checks.sh`. Alpine's gcc has no
+Under musl, Alpine on arm64 runs the N3 in its own workflow, `n3-musl-arm64.yml`, on every
+push to `main` and by hand: the toolchain built from the published seed in an `alpine`
+container, then one part of the N3 on each of four runners side by side
+(`tests/n3_parts.sh`: `a` the suite's `selfhost` and `pkgcli`, `b` its other stages, `c` the
+gate's C tests and sweeps, `d` its other steps and the checks of form; `tests/n3_parts.sh
+--check` makes sure every stage and every step is in one part). `tests/run_checks.sh` runs a
+part through stage names, `--gate-only` and `KQ_GATE_STEPS` (`none`, or steps from
+`tests/run_verification.sh --steps`). The release workflow publishes a build only from a
+commit a run of it passed on: its first job, `n3-verdict`, says which run to start otherwise.
+Alpine's gcc has no
 AddressSanitizer on aarch64: there the gate prints `asan: SKIP (no libasan on this platform)`
 for the ASan VM's tests, its sweep and the leaks step, and runs the rest; ThreadSanitizer is
 skipped under musl on every architecture.

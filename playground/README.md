@@ -96,7 +96,7 @@ playground/check.sh <work-dir>
 
 This builds the site, serves it, and opens it in each browser present, driven by `check.mjs`:
 - headless Chrome, through the DevTools protocol;
-- Playwright's Firefox, when `NX_PLAYWRIGHT` names a directory holding `node_modules/playwright`;
+- Playwright's Firefox, when `KQ_PLAYWRIGHT` names a directory holding `node_modules/playwright`;
 - Safari through `safaridriver` (macOS), once Safari allows remote automation (Develop > Allow
   Remote Automation).
 

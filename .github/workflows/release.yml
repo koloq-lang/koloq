@@ -17,8 +17,11 @@ name: release
 #            (the secret APK_SECRET_KEY), installed and removed; without the secret, checked and
 #            not kept
 #   linux-musl-arm64  the same on arm64, its commands in an Alpine container (the runner's
-#            actions need its Node); then the N3 (tests/run_checks.sh) under musl on arm64, which
-#            runs nowhere else
+#            actions need its Node). The N3 under musl on arm64, which runs nowhere else, is the
+#            workflow n3-musl-arm64.yml, run on every push to main
+#   n3-verdict  first: a run of n3-musl-arm64.yml passed on this commit, or a build b<N> is not
+#            published (the job says which run to start); on a run that publishes nothing, a
+#            warning only
 #   runtime-image  the runtime image, ghcr.io/koloq-lang/runtime, amd64 and arm64, built and
 #            checked; pushed only when the run asks (image_push)
 #   macos    the same, universal (arm64 + x86_64), macOS 12; the x86_64 slice under Rosetta
@@ -27,7 +30,8 @@ name: release
 #            install.ps1 on the archives, and the MSI packages (install/msi.sh, WiX 5)
 #            installed and removed
 #   publish  run on a tag b<N> with every target: SHA256SUMS, signed with minisign (the secrets MINISIGN_SECRET_KEY and
-#            MINISIGN_PASSWORD; the public key is koloq.pub), then every archive, package,
+#            MINISIGN_PASSWORD; the public key is koloq.pub), a provenance attestation for each
+#            file (actions/attest-build-provenance), then every archive, package,
 #            the SBOM, the documentation's archive, SHA256SUMS and its .minisig added to the release b<N>, created as a
 #            draft when it does not exist; the user publishes it
 #
@@ -48,8 +52,10 @@ on:
         type: boolean
         default: false
 
+# Read by default; the jobs that write say so (publish: the release and its attestations;
+# runtime-image: the image).
 permissions:
-  contents: write
+  contents: read
 
 env:
   VCPKG_COMMIT: 4cb050be2cfa7a947cdd2dd1a70e24b17774c979
@@ -58,7 +64,38 @@ env:
   APK_PUBKEY_SHA256: b51d8113f1f95a19cb2aeea515e29c0758bb4a5245b5bfc0625771be89724166
 
 jobs:
+  # The N3 under musl on arm64 is not run here (n3-musl-arm64.yml, split over four runners): a
+  # build is published only from a commit it passed on. Checked first, before 20 minutes of
+  # builds.
+  n3-verdict:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PUBLISHES: ${{ startsWith(github.ref, 'refs/tags/b') && inputs.targets == 'all' }}
+    steps:
+      - name: A green N3 under musl on arm64 for this commit
+        run: |
+          # An answer the API did not give is no verdict: said as such, never read as "none".
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/n3-musl-arm64.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq '.total_count')" || {
+              echo "::error title=n3 (musl arm64)::the Actions API did not answer: no verdict on $GITHUB_SHA"
+              exit 1
+          }
+          if [ "${passed:-0}" -gt 0 ]; then
+              echo "n3 (musl arm64): passed on $GITHUB_SHA"
+              exit 0
+          fi
+          msg="no green run of n3-musl-arm64.yml on $GITHUB_SHA: start one with gh workflow run n3-musl-arm64.yml -R $GITHUB_REPOSITORY --ref $GITHUB_REF_NAME, then run the release again"
+          if [ "$PUBLISHES" = true ]; then
+              echo "::error title=n3 (musl arm64)::$msg"
+              exit 1
+          fi
+          echo "::warning title=n3 (musl arm64)::$msg (this run publishes nothing: it goes on)"
+
   common:
+    needs: n3-verdict
     runs-on: ubuntu-24.04
     # OpenSSL >= 3.2 for the development VM that builds the toolchain (kqvm-c99.yml).
     container: ubuntu:26.04
@@ -287,11 +324,7 @@ jobs:
     if: inputs.targets == 'linux' || inputs.targets == 'all'
     runs-on: ubuntu-24.04-arm
     steps:
-      # The whole history and the tags: the N3 builds the toolchain from the seed, whose version
-      # is read at its build's tag.
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - name: The libraries (cached between runs)
         uses: actions/cache@v6
         with:
@@ -335,36 +368,6 @@ jobs:
           path: |
             ${{ runner.temp }}/opt/out/*.tar.gz
             ${{ runner.temp }}/opt/apk/*.apk
-          retention-days: 7
-      # The N3 under musl on arm64 (tests/run_checks.sh, the native suite and the gate), the only
-      # place it runs: the toolchain built from the published seed, as the common job does, in
-      # a fresh Alpine container.
-      # The container's /tmp is the runner's n3tmp: the native suite's whole output, which
-      # run_checks.sh keeps there, is the run's artifact when the N3 fails.
-      # The arm64 runner has 4 processors: run_checks.sh runs the gate after the native suite and
-      # the suite in three lanes (tests/lib/machine.sh); side by side, they reached their timeouts.
-      - name: The N3, in Alpine (arm64)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/n3tmp" && chmod 1777 "$RUNNER_TEMP/n3tmp"
-          docker run --rm -v "$GITHUB_WORKSPACE:/w" -v "$RUNNER_TEMP/n3tmp:/tmp" -e GH_TOKEN -w /w alpine:3.25 sh -c '
-            set -eu
-            apk add --no-cache build-base linux-headers bash git github-cli curl tar xz perl perl-utils \
-                pkgconf coreutils findutils grep sed gawk diffutils file binutils rsync python3 \
-                pcre2-dev openssl-dev libffi-dev zlib-dev
-            # The workspace is owned by the runner user, the container runs as root, and the checks copy
-            # the tree with its owner (rsync -a) and make git repositories in the copies: git
-            # refuses a repository whose owner is not the user running it.
-            git config --global --add safe.directory "*"
-            bash build/devenv.sh setup --prefix /opt/koloq-devenv --yes
-            bash -c ". /opt/koloq-devenv/koloq.source && build/build.sh all && tests/run_checks.sh"
-          '
-      - if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: linux-musl-arm64-n3-logs
-          path: ${{ runner.temp }}/n3tmp/run_checks-*.log
           retention-days: 7
 
   # The runtime image, ghcr.io/koloq-lang/runtime (install/docker.sh), amd64 and arm64 from
@@ -588,6 +591,7 @@ jobs:
   # The C VM's build and tests (kqvm-c99.yml) on Linux and macOS, from the tag: a build b<N>
   # is to be green there on both. Beside publish, not before it: the release does not wait for it.
   kqvm:
+    needs: n3-verdict
     if: startsWith(github.ref, 'refs/tags/b') && inputs.targets == 'all'
     uses: ./.github/workflows/kqvm-c99.yml
     with:
@@ -595,8 +599,10 @@ jobs:
 
   # The VM built for WebAssembly and the gate's step 5b (wasm.yml), from the tag: the step runs
   # there with Emscripten pinned, as nowhere else. Beside publish, like nvm. The build's
-  # playground is then published (play.koloq.org), with the Cloudflare secrets.
+  # playground is then published (play.koloq.org), with the Cloudflare secrets: after n3-verdict,
+  # as kqvm, so that a commit the N3 did not pass publishes nothing, the playground included.
   wasm:
+    needs: n3-verdict
     if: startsWith(github.ref, 'refs/tags/b') && inputs.targets == 'all'
     uses: ./.github/workflows/wasm.yml
     with:
@@ -607,6 +613,12 @@ jobs:
     needs: [common, linux, linux-musl, linux-musl-arm64, macos, windows]
     if: startsWith(github.ref, 'refs/tags/b') && inputs.targets == 'all'
     runs-on: ubuntu-24.04
+    # The provenance attestations (Sigstore, from the run's OIDC token) need these two, on this
+    # job alone; a job's permissions replace the workflow's, so contents: write is said again.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
       MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
@@ -620,7 +632,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: assets
-      - name: The archives, the packages and their sums, into the release (a draft if new)
+      - name: The archives, the packages and their sums, gathered and signed
         run: |
           mkdir -p upload
           tar -xzf assets/common/common.tar.gz -C upload kqp --wildcards 'koloq-*.spdx.json' 'koloq-docs-*.tar.gz'
@@ -639,6 +651,15 @@ jobs:
           else
               echo "no MINISIGN_SECRET_KEY: SHA256SUMS is not signed"
           fi
+      # A provenance attestation for each file published, SHA256SUMS and its signature included:
+      # which workflow, run and commit built it, signed by Sigstore and kept by GitHub
+      # (gh attestation verify <file> -R koloq-lang/koloq checks it).
+      - name: The provenance of each file
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8   # v4.2.2
+        with:
+          subject-path: upload/*
+      - name: Into the release (a draft if new)
+        run: |
           tag="${GITHUB_REF_NAME}"
           # The version as the archives name it, the documentation's archive's; one with a
           # pre-release suffix (1.0.0-beta.6, 1.0.0-rc.1) is published as a pre-release, which

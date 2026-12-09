@@ -21,7 +21,9 @@ On Windows, in PowerShell:
 `--pre` (`-Pre`) takes the newest release, a release candidate included; once a stable
 version is out, you can leave it off. The installer says where it put the kit and how to
 put its `bin` directory on your `PATH`. Homebrew, scoop, winget and Debian packages are
-other ways in: the [download page](https://koloq.org/download/) lists them.
+other ways in: the [download page](https://koloq.org/download/) lists them. Each file of a
+release says where it was built: with the GitHub CLI, `gh attestation verify <file> -R
+koloq-lang/koloq` checks that the release workflow of Koloq's repository built it.
 
 Check it:
 

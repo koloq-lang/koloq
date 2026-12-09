@@ -64,7 +64,7 @@ else
 '
     TEST='  test do
     assert_match version.to_s, shell_output("#{bin}/kqvm --version")
-    (testpath/"hello.kq").write <<~NX
+    (testpath/"hello.kq").write <<~KQ
       program hello
 
       import io
@@ -72,7 +72,7 @@ else
       fn main() {
           io.println("hello from Koloq")
       }
-    NX
+    KQ
     system bin/"kqc", "hello.kq", "-d", ".", "-kqx", "hello.kqx"
     assert_equal "hello from Koloq\n", shell_output("#{bin}/kqvm hello.kqx")
   end'
