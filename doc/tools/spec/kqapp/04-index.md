@@ -79,10 +79,8 @@ serves one (GitHub Pages, a bucket, a web server over a checkout).
 6. The official index has a fixed base, built into `kqapp`:
    **`https://index.koloq.org/`** (`koloq` 5.10 rule 1), its name `koloq`, its policy
    that of a `[index.koloq]` table when there is one, whose `http` also replaces the
-   base. Until it opens (the switch `kqtc.pkg.index.OFFICIAL_INDEX_OPEN` is false), a
-   command that needs an index when neither `--index` nor `KOLOQ_INDEX_URL` gives one is
-   `error: no package index: pass --index <name | url> or set KOLOQ_INDEX_URL`. The
-   staging index is named like any other: `--index https://index-staging.koloq.org/`,
+   base: a command that needs an index when neither `--index` nor `KOLOQ_INDEX_URL` gives
+   one reads it. The staging index is named like any other: `--index https://index-staging.koloq.org/`,
    or a table `[index.staging]`.
 
 ## 4.3 Downloading

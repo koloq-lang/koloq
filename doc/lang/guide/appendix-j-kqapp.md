@@ -376,8 +376,7 @@ An index is where applications are published by name. kqapp reads it over HTTPS,
 file, and keeps a copy in `~/.koloq/app-index/`; it never needs `git`.
 
 **Which index.** `--index <name | url>`, else `KOLOQ_INDEX_URL`, else the official index. The
-official index is `https://index.koloq.org/`; it opens when the language's sources are
-public (*until then, give an index*).
+official index is `https://index.koloq.org/`.
 To try kqapp on the staging index, which may be reset at any time:
 `kqapp install zlog --index https://index-staging.koloq.org/`.
 
@@ -483,7 +482,7 @@ interrupted; with `run`, the program's own status.
 |---|---|
 | `KOLOQ_HOME` | where kqapp keeps downloads and the index cache (`~/.koloq`); `--home` overrides |
 | `KOLOQ_INSTALL_ROOT` | where it installs (`~/.koloq`); `--root` overrides |
-| `KOLOQ_INDEX_URL` | the default index; `--index` overrides |
+| `KOLOQ_INDEX_URL` | the default index, instead of the official one; `--index` overrides |
 | `KOLOQ_HTTP_TIMEOUT` | seconds to connect and to wait for data (30 s and 60 s by default) |
 | `KOLOQ_MAX_DOWNLOAD` | the largest download (`1G` by default; `512M`, `2G`…) |
 | `KOLOQ_MAX_UNPACKED` | the most an archive may unpack to (`4G` by default) |

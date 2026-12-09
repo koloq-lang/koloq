@@ -24,7 +24,7 @@ environment: see **koloq-project**.
 | `oci://<registry>/<repository>:<version>` (`@sha256:…` too) | `--checksum` or `--signer` required; pinned; the build of the runtime and `--profile` is taken; logged in by `docker login` or `[auth."<registry>"]` with `username` |
 | `oci-layout:<dir>:<name>-<version>` (an OCI layout on disk) | as a file; read offline |
 | `github:<owner>/<repo>[@<tag>]` | `--checksum` or `--signer` required; the latest release without a tag |
-| `zlog`, `zlog@1.4`, `zlog@=1.4.0` | the index's checksum; `--index <name \| url>`, else `KOLOQ_INDEX_URL` |
+| `zlog`, `zlog@1.4`, `zlog@=1.4.0` | the index's checksum; `--index <name \| url>`, else `KOLOQ_INDEX_URL`, else the official index |
 
 From an index: the highest non-yanked version satisfying the requirement whose `.kqp`
 has the runtime's ABI identity (`kqvm --abi`) and the profile (`--profile`, default

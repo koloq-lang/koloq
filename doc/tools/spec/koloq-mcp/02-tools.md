@@ -328,7 +328,7 @@ Lists the packages of the package index, as `koloq search` does (koloq specifica
 | Argument | Type | Meaning |
 |---|---|---|
 | `pattern` | string | keep the packages whose name contains it, ignoring case; none: all |
-| `index` | string | the index: a name of `config.toml` or an URL, as `koloq --index` takes it; none: the project's, else `KOLOQ_INDEX_URL` |
+| `index` | string | the index: a name of `config.toml` or an URL, as `koloq --index` takes it; none: the project's, else `KOLOQ_INDEX_URL`, else the official index |
 
 **Result:** the object of `koloq search --json`.
 

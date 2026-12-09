@@ -11,7 +11,7 @@ directory, and the `runtime/` directory of a package.
 |---|---|---|
 | `KOLOQ_HOME` | every command | the home of the store (5.2); `--home` takes priority |
 | `KOLOQ_BUILD_CACHE` | build commands, `gc` | moves the store's `build/` |
-| `KOLOQ_INDEX_URL` | resolution, `publish`, `release --publish` | the package index; `--index` takes priority |
+| `KOLOQ_INDEX_URL` | resolution, `publish`, `release --publish` | the package index (else the official one, 5.4 rule 2); `--index` takes priority |
 | `KOLOQ_TARGET_DIR` | build commands, `doc`, `env` | the target directory (7.2) |
 | `KOLOQ_STD_LIB` | build commands | the standard library: the library directory given to the compiler after the dependencies', and part of the build identity (6.11); a library there without the standard library's identity is a global library (2.8) |
 | `KOLOQ_LIB_DIR` | build commands, `lock`, `env`, `metadata` | the global library directories (`:`-separated), seen only by a root or a member that declares `allow_global_libs = true` (2.8); never by a dependency |

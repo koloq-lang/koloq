@@ -22,8 +22,7 @@ The implementation is the native `koloq` (`toolchain/tools/koloq`, library
 
 **The official index** (5.10) is `https://index.koloq.org/`, with a staging index first
 (`https://index-staging.koloq.org/`, in service): the paths of crates.io and `names`,
-`license` required, never deleted. `koloq` takes it as the default behind a switch until it
-opens.
+`license` required, never deleted. `koloq` and `kqapp` take it as the default index.
 
 **Applications are `kqapp`'s** ([its specification](../kqapp/README.md)): running and
 installing a built package — `run --kqp` (6.12.2), `install`, `uninstall`, `upgrade` (6.28

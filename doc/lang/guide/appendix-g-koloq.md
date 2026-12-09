@@ -1604,7 +1604,7 @@ They can be written before or after the command (`koloq --home /tmp/h build` or
 | `-v`, `--verbose` | Show the compiler's full output. By default it is shown only when compilation fails; its warnings are always shown, for the package and its workspace members (a dependency's with `-v` only). |
 | `--offline` | Never use the network ([guarantees](#what---locked-and---offline-guarantee)). |
 | `--home <dir>` | The store to use, instead of `KOLOQ_HOME` or `~/.koloq`. |
-| `--index <url \| name>` | The package index for registry dependencies, instead of `KOLOQ_INDEX_URL`: a URL, a path, or the name of an index of `~/.koloq/config.toml` ([G.9](#several-indexes-and-a-private-one)). |
+| `--index <url \| name>` | The package index for registry dependencies, instead of `KOLOQ_INDEX_URL` and the official index: a URL, a path, or the name of an index of `~/.koloq/config.toml` ([G.9](#several-indexes-and-a-private-one)). |
 
 Written before the command's name only: `--compile-mode in-process|subprocess` (whether
 the compiler runs inside koloq, the default, or as an `kqc` process; default
@@ -1903,8 +1903,8 @@ errors into one JSON event per line on stderr — `compiling`, `diagnostic` (eac
 warnings included, and a manifest error with its position), `artifact`, `finished` —
 for editors; a program's output stays on stdout.
 
-**`koloq search [<pattern>]`** lists the packages of the package index (`--index` or
-`KOLOQ_INDEX_URL`) whose name contains the pattern, with their latest version.
+**`koloq search [<pattern>]`** lists the packages of the package index (`--index`, else
+`KOLOQ_INDEX_URL`, else the official index) whose name contains the pattern, with their latest version.
 **`koloq info <name>[@<requirement>]`** lists a package's published versions; with a
 requirement, it also fetches the highest version satisfying it and shows what it
 declares — description, targets, features, dependencies. Neither needs a project; both
@@ -2014,7 +2014,7 @@ Those commands are kqapp's ([J.7](appendix-j-kqapp.md#j7-command-reference)). ko
 | `KOLOQ_HOME` | The store (default `~/.koloq`). `--home` overrides it. |
 | `KOLOQ_BUILD_CACHE` | Where compiled dependencies go (default `$KOLOQ_HOME/build`). Lets a CI cache downloaded sources and drop compiled ones, or the reverse. |
 | `KOLOQ_TARGET_DIR` | The target directory, over `[build].target-dir`, under `--target-dir`. A relative value is taken from the project root. |
-| `KOLOQ_INDEX_URL` | The package index. `--index` overrides it. |
+| `KOLOQ_INDEX_URL` | The package index, instead of the official one. `--index` overrides it. |
 | `KOLOQ_STD_LIB` | The installed standard library, set by the toolchain environment. koloq adds it to every compilation, and its content is part of what a compiled package is keyed on: reinstalling a different standard library recompiles what was built against the old one. A library put there by hand, without the standard library's identity, is a global library. |
 | `GH_TOKEN`, `GITHUB_TOKEN` | The GitHub token for uploading a `.kqp` (and downloading one from a private repository); without them, `gh auth token`. Never printed. |
 | `KOLOQ_LIB_DIR` | The global library directories (`:`-separated). koloq gives them to the compiler only for a root or a member that declares `[resolution] allow_global_libs = true`, after the standard library; never for a dependency. |
@@ -2143,7 +2143,8 @@ shop.Cart.note is new since 1.0.0 and has no initializer: give it one, or assign
 onUpgrade`. Only the classes the package exports are compared; a field added to a class it
 keeps to itself is for its own upgrade tests to cover.
 
-A consumer points at the index with `--index` or `KOLOQ_INDEX_URL`, and writes the
+A consumer reads the official index by default, or points at another with `--index` or
+`KOLOQ_INDEX_URL`, and writes the
 requirement as a bare version: `"0.1"` means "at least 0.1.0, below 1.0.0" (see
 [MVS](#choosing-versions-minimal-version-selection)).
 

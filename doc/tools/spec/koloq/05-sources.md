@@ -129,9 +129,7 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
    identity is a new version of the package (6.16, 9.5 rule 2).
 2. **Which index.** A dependency names its index (2.4, 2.16), else it is the default index
    (5.6). The default index is `--index`, else `KOLOQ_INDEX_URL`, else the official index
-   (5.10) *(the official index as the last default is behind a switch,
-   `kqtc.pkg.index.OFFICIAL_INDEX_OPEN`, false until it opens (5.10 rule
-   1): until then, a dependency on the index without one is an error)*. The official index is built in with its two addresses:
+   (5.10). The official index is built in with its two addresses:
    `url = "https://github.com/koloq-lang/index.git"` (cloned, and written to by `publish`)
    and `http = "https://index.koloq.org/"` (read over HTTPS by `kqapp`); a
    `[index.koloq]` table of `~/.koloq/config.toml` (7.4) replaces them.
@@ -429,7 +427,7 @@ that review, not by `koloq`. Publishing without a token (rule 10) is not impleme
      `https://index-staging.koloq.org/`, `name = "staging"`, with the same checks and
      automation, where they are tried end to end; it may be reset at any time and is
      nobody's default; its repository and its Pages are in service. The official index
-     opens when the language's sources are public.
+     is the default index of `koloq` and `kqapp` (5.4 rule 2).
 2. **Public sources only.** Every version has its public git source, `resolved` and
    `kqsum2`. A built package is accepted only if the index's checks rebuild it identically
    (`koloq verify-build`, 6.26), and only if it is signed by a key of its package's

@@ -923,7 +923,7 @@ Adds a released version to a package index: a git repository holding one file
 
 **Steps.**
 1. The package name is that of the project's root manifest. The index is `--index`, else
-   `KOLOQ_INDEX_URL`; without one, the command fails.
+   `KOLOQ_INDEX_URL`, else the official index (5.4 rule 2).
 2. Fetches `<repo>` at `<tag>` (5.3), whatever `--offline` says. The tag must be
    `v<version>` or `<subdir>/v<version>`, its prefix equal to `--subdir`. The fetched tree
    must have a `koloq.toml` whose `name` is the package's and whose `version` is the
@@ -1317,8 +1317,8 @@ the lock as `lock --check` does (6.5) — which may fill the store from the loca
 koloq search [<pattern>] [--json] [global options]
 ```
 
-Lists the packages of the package index (5.4): `--index`, else `KOLOQ_INDEX_URL`; without
-one, the command fails. It needs no project. For whoever looks for an application to
+Lists the packages of the package index (5.4): `--index`, else `KOLOQ_INDEX_URL`, else
+the official index (5.4 rule 2). It needs no project. For whoever looks for an application to
 run, `kqapp search` (`kqapp` spec 2.9) reads the index over HTTPS instead.
 
 1. Syncs the index as a lookup does (5.4.3; with `--offline`, its clone in the store).
@@ -1764,7 +1764,7 @@ before it adds a version (rule 4).
    and `release --publish`), which must be in the index (`--against 1.4.0: shop_api 1.4.0
    is not in the index`); without it, the
    highest version of the index at or below the manifest's that is no pre-release. The
-   index is `--index`, else `KOLOQ_INDEX_URL`; without one, the command fails. None: `<name>:
+   index is `--index`, else `KOLOQ_INDEX_URL`, else the official index. None: `<name>:
    no version published before <version>: nothing to compare`, status 0.
 3. **Its keys** come from its built package when the index lists one this toolchain runs
    (`release` profile, 9.6 rule 2), else from its sources at its entry, built in a
