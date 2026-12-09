@@ -350,7 +350,9 @@ and `install.sh` picks the musl archive there. `dist.sh --from-kit <kit> --nativ
 a target's binaries around a kit already assembled: a release builds the common part once.
 The workflow `.github/workflows/release.yml` does all of it, on a tag `b<N>` or by hand:
 the common part (Linux), each target's kit and runtime, checked, then on a tag the
-archives, the packages, the SBOM and `SHA256SUMS` into the release, a draft until it is
+archives, the packages, the SBOM and `SHA256SUMS` into the release, each with a provenance
+attestation (`actions/attest-build-provenance`: the workflow, the run and the commit that
+built it, signed by Sigstore's public instance and kept by GitHub), a draft until it is
 published, titled `Koloq <version> (b<N>)`: a pre-release when the version has a suffix
 (`1.0.0-beta.6`, `1.0.0-rc.1`), which GitHub keeps out of `releases/latest`, else the
 latest. The SBOM, `koloq-<version>.spdx.json` (SPDX 2.3), lists what a distribution links or
@@ -375,6 +377,11 @@ administrator right); its `bin`, then `~\.koloq\bin`, where `kqapp` installs the
 commands, are put on the user's `PATH` unless `-NoModifyPath`; its options are
 `-Version`, `-Pre`, `-Runtime`, `-NoUse`, `-From`, `-Force`, `-RequireSignature`, `-List`, `-Use`,
 `-Uninstall`. The release workflow runs both on each target's archives.
+
+**Checking where a file comes from**: beside the signature of `SHA256SUMS`, each file of a
+release has its provenance attestation, which `gh attestation verify <file> -R koloq-lang/koloq`
+checks (the GitHub CLI): it says the file was built by this repository's release workflow,
+from which commit and in which run; a file changed since, or built elsewhere, has none.
 
 **Homebrew** (macOS and Linux): `install/homebrew.sh <tag> <SHA256SUMS>` writes the
 formula `koloq.rb` of a published build for the tap `koloq-lang/homebrew-tap`
