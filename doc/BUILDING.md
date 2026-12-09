@@ -531,9 +531,16 @@ that drive `koloq-repl` do not reach their time limits. `KQ_SERIAL_CHECKS=1` or 
 gate after the suite or beside it; `KOLOQ_TEST_LANES=1`, `3`, `4` or `6` forces the lanes (`1`:
 one stage at a time).
 
-Under musl, Alpine on arm64 runs the N3 in the release workflow only (its job
-`linux-musl-arm64`, after the target's archives and packages): the toolchain built from the
-published seed in an `alpine` container, then `tests/run_checks.sh`. Alpine's gcc has no
+Under musl, Alpine on arm64 runs the N3 in its own workflow, `n3-musl-arm64.yml`, on every
+push to `main` and by hand: the toolchain built from the published seed in an `alpine`
+container, then one part of the N3 on each of four runners side by side
+(`tests/n3_parts.sh`: `a` the suite's `selfhost` and `pkgcli`, `b` its other stages, `c` the
+gate's C tests and sweeps, `d` its other steps and the checks of form; `tests/n3_parts.sh
+--check` makes sure every stage and every step is in one part). `tests/run_checks.sh` runs a
+part through stage names, `--gate-only` and `KQ_GATE_STEPS` (`none`, or steps from
+`tests/run_verification.sh --steps`). The release workflow publishes a build only from a
+commit a run of it passed on: its first job, `n3-verdict`, says which run to start otherwise.
+Alpine's gcc has no
 AddressSanitizer on aarch64: there the gate prints `asan: SKIP (no libasan on this platform)`
 for the ASan VM's tests, its sweep and the leaks step, and runs the rest; ThreadSanitizer is
 skipped under musl on every architecture.

@@ -67,6 +67,9 @@
 #                                        # (the changes: tests/lib/changes.sh)
 #   KQ_DONE_LIST=<file> ... (level n3)   # N3 after a green N2 on the same tree: the
 #                                        # steps that N2 did not run for those changes
+#   KQ_GATE_STEPS="1 2" ...              # these steps only (one part of an N3 split over
+#                                        # several machines, tests/n3_parts.sh); --steps
+#                                        # lists them
 #   tests/run_verification.sh --quick    # debugger-only changes (about 1 min):
 #                                        # builds kqvm + kqvm-dbg, runs the DAP
 #                                        # conformance only. The full gate is
@@ -79,6 +82,36 @@ set -o pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 cd "$REPO" || exit 1
+
+# The steps of the gate, by the names KQ_GATE_STEPS takes: `form` (the checks of form that
+# run_checks.sh runs at N2 and N3), then the numbered steps below. `--steps` prints them: the
+# parts of an N3 split over several machines (tests/n3_parts.sh) are checked against them.
+GATE_STEPS_ALL="form 1 2 3 3b 3c 3d 4 5 5b 5c 6 7"
+if [ "${1:-}" = "--steps" ]; then
+    echo "$GATE_STEPS_ALL"
+    exit 0
+fi
+# KQ_GATE_STEPS="<step> ...": the steps this run makes, the others left to another part of the
+# same N3; unset, all of them. A name that is no step stops the gate: a step mistyped would
+# leave the N3 without anyone seeing it.
+if [ -n "${KQ_GATE_STEPS:-}" ]; then
+    for wanted_step in $KQ_GATE_STEPS; do
+        case " $GATE_STEPS_ALL " in
+            *" $wanted_step "*) ;;
+            *) echo "KQ_GATE_STEPS: FAILED: '$wanted_step' is no step of the gate ($GATE_STEPS_ALL)"; exit 2 ;;
+        esac
+    done
+fi
+# wanted <step>: this run makes the step (KQ_GATE_STEPS).
+wanted() {
+    [ -z "${KQ_GATE_STEPS:-}" ] && return 0
+    case " $KQ_GATE_STEPS " in *" $1 "*) return 0 ;; esac
+    return 1
+}
+# The line a step another part makes prints in its place.
+elsewhere() {
+    echo "   (this part: skipped -- another part of the N3 runs it; KQ_GATE_STEPS=$KQ_GATE_STEPS)"
+}
 
 if [ -z "${KOLOQ_STD_LIB:-}" ]; then
     echo "Error: the Koloq environment is not sourced." >&2
@@ -242,14 +275,14 @@ echo "=== 1. C tests ==="
 # The release binary the sweeps and the C-VM suites run, always (it is up to date in
 # a second when nothing changed); the stress binaries when their sweeps run.
 STRESS=0
-due c && STRESS=1
+wanted 2 && due c && STRESS=1
 # Compaction stress: the heap compacted every 128 allocations at the next safepoint, so a
 # pointer compaction fails to patch shows up as a changed program (its ASan variant,
 # bin/kqvm_asan_compactstress, is on demand: too slow for every run). It also runs when
 # the compiler or the standard library changed: a new form of emitted code meets the
 # collector there first.
 COMPACT=$STRESS
-due compiler stdcore std && COMPACT=1
+wanted 2 && due compiler stdcore std && COMPACT=1
 # AddressSanitizer where the compiler can link it (the Makefile's probe): not on Alpine's
 # aarch64, whose gcc has no libasan. There the ASan VM, its tests, its sweep and the leaks
 # step (LeakSanitizer comes with ASan) are skipped, each saying so -- never counted as run.
@@ -272,7 +305,9 @@ if ! make_kept vms -j8 -C vm $VM_TARGETS; then
     echo "=== END ==="
     exit 1
 fi
-if due c; then
+if ! wanted 1; then
+    elsewhere
+elif due c; then
     make_kept ctests -j8 -C vm test || echo "  (C test build: FAILED)"
     ok=0; ko=0
     for b in vm/bin/test_*; do
@@ -299,13 +334,15 @@ step_time "C tests"
 # binary another step runs: `bin/kqvm` and its stress variants are built above, once.
 GATE_START=$SECONDS
 SEAMS_PID=""
-if due c; then
+if wanted 4 && due c; then
     bash vm/tools/check_release_seams.sh > "$WORK/seams.out" 2>&1 &
     SEAMS_PID=$!
 fi
 
 echo "=== 2. sweeps x4 (release / gcstress / asan / compactstress) ==="
-if due c compiler stdcore std sweep || [ "$STRESS" = 1 ]; then
+if ! wanted 2; then
+    elsewhere
+elif due c compiler stdcore std sweep || [ "$STRESS" = 1 ]; then
 # The sweeps run on koloq-check (its engine is kqtc.check), against
 # vm/bench/sweep_baseline.json: the four builds agree on every program, so one
 # baseline serves them all.
@@ -378,7 +415,9 @@ echo "=== 3. DAP conformance (kqvm-dbg against its frozen sessions) ==="
 # trap (see the header): a green count measured on a binary that predates the
 # change. Skip the tests instead of grading the wrong binary.
 # The sessions check the compiler's debug information too.
-if ! due c dap compiler; then
+if ! wanted 3; then
+    elsewhere
+elif ! due c dap compiler; then
     skipped "neither the C VM, the compiler nor the debugger sessions changed"
 elif make_kept kqvm-dbg -C vm bin/kqvm-dbg; then
     # every failing session named (a `tail -20` hid the first of 12 failures: two lines
@@ -395,13 +434,17 @@ fi
 
 step_time "DAP conformance"
 echo "=== 3b. the frozen references (the natives' catalog, the standard library's API indexes and layouts) ==="
-if due c compiler stdcore std frozen; then
+if ! wanted 3b; then
+    elsewhere
+elif due c compiler stdcore std frozen; then
     frozen_references
 else
     skipped "neither the compiler, the standard library nor the references changed"
 fi
 echo "=== 3c. the base configuration schema against the VM (runtime.schema.toml, kqvm --descriptor-keys) ==="
-if due runtimeschema; then
+if ! wanted 3c; then
+    elsewhere
+elif due runtimeschema; then
     KOLOQ_C_VM="$PWD/vm/bin/kqvm" tests/runtime_schema/check_runtime_schema.sh "$KOLOQ_STD_LIB" "$KOLOQ_STD_BIN" 2>&1 | cut -c1-300 | tail -25
     echo "                                 (expected: 0 difference(s))"
 else
@@ -421,7 +464,9 @@ perf_due() {
     fi
     due compiler stdcore std native perf
 }
-if [ "$LEVEL" = n0 ] || [ "$LEVEL" = n1 ]; then
+if ! wanted 3d; then
+    elsewhere
+elif [ "$LEVEL" = n0 ] || [ "$LEVEL" = n1 ]; then
     echo "   (level $LEVEL: skipped -- the perf step runs at N2 and N3)"
 elif ! perf_due; then
     skipped "neither the compiler, the standard library, the tools nor the perf step changed"
@@ -433,7 +478,9 @@ step_time "perf"
 echo "=== 4. release kqvm unchanged by the debug seams ==="
 # The debug seams cost the release VM nothing, proved rather than assumed: kqvm rebuilt from a
 # copy with every debug hook call site deleted must be byte-identical.
-if [ -n "$SEAMS_PID" ]; then
+if ! wanted 4; then
+    elsewhere
+elif [ -n "$SEAMS_PID" ]; then
     wait "$SEAMS_PID"
     tail -1 "$WORK/seams.out"
     echo "                                 (expected: identical with and without the debug seams)"
@@ -457,7 +504,9 @@ leaks_due() {
     fi
     due c leaks
 }
-if [ "$LEVEL" = n0 ] || [ "$LEVEL" = n1 ]; then
+if ! wanted 5; then
+    elsewhere
+elif [ "$LEVEL" = n0 ] || [ "$LEVEL" = n1 ]; then
     echo "   (level $LEVEL: skipped -- the leaks step runs at N2 and N3)"
 elif ! leaks_due; then
     skipped "neither the C VM, its cases nor the leaks step changed"
@@ -487,7 +536,9 @@ wasm_due() {
     fi
     due c compiler stdcore std wasm
 }
-if [ "$LEVEL" = n0 ] || [ "$LEVEL" = n1 ]; then
+if ! wanted 5b; then
+    elsewhere
+elif [ "$LEVEL" = n0 ] || [ "$LEVEL" = n1 ]; then
     echo "   (level $LEVEL: skipped -- the wasm step runs at N2 and N3)"
 elif ! wasm_due; then
     skipped "neither the C VM, the compiler, the standard library nor the wasm step changed"
@@ -509,7 +560,9 @@ playground_due() {
     fi
     due c compiler stdcore std wasm playground
 }
-if [ "$LEVEL" = n0 ] || [ "$LEVEL" = n1 ]; then
+if ! wanted 5c; then
+    elsewhere
+elif [ "$LEVEL" = n0 ] || [ "$LEVEL" = n1 ]; then
     echo "   (level $LEVEL: skipped -- the playground step runs at N2 and N3)"
 elif ! playground_due; then
     skipped "neither the C VM, the compiler, the standard library nor the playground changed"
@@ -524,7 +577,9 @@ echo "=== 6. tsan (the VM's cases, vm/lang, the threaded modules and the DAP ses
 # whose result differs under kqvm_tsan (tests/vm/tsan/run.sh). N3 only (about 45 s): neither N1
 # nor N2 runs it, so every N3 does, after a green N2 too. macOS and Linux: the Windows gate
 # has no ThreadSanitizer.
-if [ "$LEVEL" != n3 ]; then
+if ! wanted 6; then
+    elsewhere
+elif [ "$LEVEL" != n3 ]; then
     echo "   (level $LEVEL: skipped -- the tsan step runs at N3)"
 else
     tests/vm/tsan/run.sh "$WORK/tsan" | cut -c1-300
@@ -536,7 +591,9 @@ echo "=== 7. the VM with each module off (tests/vm/modules/run.sh) ==="
 # Each module of kqvm_config.h off, one at a time, in a copy of vm: a module whose absence
 # breaks the build of the rest fails the step. N3 only (about 2 minutes on 8 cores, the builds
 # side by side); the measures of a signature build the same VMs.
-if [ "$LEVEL" != n3 ]; then
+if ! wanted 7; then
+    elsewhere
+elif [ "$LEVEL" != n3 ]; then
     echo "   (level $LEVEL: skipped -- the modules step runs at N3)"
 else
     tests/vm/modules/run.sh "$WORK/modules" | cut -c1-300

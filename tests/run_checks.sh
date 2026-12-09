@@ -47,6 +47,11 @@
 #
 #   tests/run_checks.sh --targeted > checks.log 2>&1 &
 #
+# One part of an N3 split over several machines (tests/n3_parts.sh, the musl-arm64 CI): stage
+# names run those stages of the native suite alone; --gate-only runs no stage of it;
+# KQ_GATE_STEPS="<step> ..." the gate's steps this part makes (`form` the checks of form), and
+# KQ_GATE_STEPS=none no gate at all.
+#
 # It ends with one line per verdict; the full outputs are above it. The exit status
 # is 0 when both passed, 1 for a failure of the native suite, 2 of the gate, 3 of both.
 #########################################################################################
@@ -61,8 +66,10 @@ LEVEL=n3
 SUITE_ARGS=()
 # Stages named on the command line: such a run checks them alone, and records nothing.
 NAMED=0
+GATE_ONLY=0
 for arg in "$@"; do
     case "$arg" in
+        --gate-only) GATE_ONLY=1; NAMED=1 ;;
         --docs) LEVEL=d ;;
         --n0) LEVEL=n0 ;;
         --targeted) LEVEL=n1 ;;
@@ -186,7 +193,12 @@ MARKS_OK=1
 # The checks of form -- the version constants, the development environment's script, every
 # file licensed, no new mark of history -- at N2 and N3 (and D): a commit cannot push past them,
 # and N0 and N1 test what the code does.
-if [ "$LEVEL" = n2 ] || { [ "$LEVEL" = n3 ] && [ -z "${KQ_DONE_LIST:-}" ]; }; then
+# A part of a split N3 makes them when its KQ_GATE_STEPS names `form`.
+FORM_HERE=1
+if [ -n "${KQ_GATE_STEPS:-}" ]; then
+    case " $KQ_GATE_STEPS " in *" form "*) ;; *) FORM_HERE=0 ;; esac
+fi
+if [ "$FORM_HERE" = 1 ] && { [ "$LEVEL" = n2 ] || { [ "$LEVEL" = n3 ] && [ -z "${KQ_DONE_LIST:-}" ]; }; }; then
     bash build/version.sh check || VERSION_OK=0
     bash tests/devenv/check_devenv.sh || DEVENV_OK=0
     bash tests/license/check_licenses.sh || LICENSES_OK=0
@@ -208,6 +220,11 @@ fi
 if [ "$LEVEL" = n3 ] && [ "$SERIAL_CHECKS" = 1 ]; then
     echo "=== the gate runs after the native suite ($(nx_cores) processors${KQ_SERIAL_CHECKS:+, KQ_SERIAL_CHECKS=$KQ_SERIAL_CHECKS}) ==="
 fi
+# A part with no gate, or with no native suite, has nothing to run side by side.
+GATE_HERE=1
+[ "${KQ_GATE_STEPS:-}" = none ] && GATE_HERE=0
+[ "$GATE_ONLY" = 1 ] && SERIAL_CHECKS=1
+[ "$GATE_HERE" = 0 ] && SERIAL_CHECKS=1
 if [ "$LEVEL" = n3 ] && [ "$SERIAL_CHECKS" != 1 ]; then
     make -s -j8 -C vm bin/kqvm bin/kqvm-dbg >"$WORK/make-shared.log" 2>&1 ||
         echo "   (make -C vm bin/kqvm bin/kqvm-dbg: FAILED; the gate says why)"
@@ -228,8 +245,14 @@ if [ "$LEVEL" = n3 ] && [ "$SERIAL_CHECKS" != 1 ]; then
 fi
 echo "=== native suite ==="
 # N3 runs every stage of the suite, N1 and N2 the changed ones.
-bash toolchain/tests/run_tests.sh ${SUITE_ARGS[@]+"${SUITE_ARGS[@]}"} > "$WORK/suite.out" 2>&1
-SUITE=$?
+if [ "$GATE_ONLY" = 1 ]; then
+    echo "   (this part: no stage of the native suite -- --gate-only)"
+    : >"$WORK/suite.out"
+    SUITE=0
+else
+    bash toolchain/tests/run_tests.sh ${SUITE_ARGS[@]+"${SUITE_ARGS[@]}"} > "$WORK/suite.out" 2>&1
+    SUITE=$?
+fi
 grep -a -E "MISMATCH|FAILED|PASSED|ko=[1-9]|pending|passed \\(tests/pkg|== changed|nothing the native|\\[time\\] total" "$WORK/suite.out"
 # KOLOQ_SUITE_LOG=<absolute file>: keep the native suite's whole output there, green or not: a
 # signing dossier reads every count of it, so a signed build cites the run that passed.
@@ -249,6 +272,9 @@ if [ -n "$GATE_PID" ]; then
     wait "$GATE_PID"
     cat "$WORK/gate.out"
     echo "   [time] gate: $(cat "$WORK/gate.seconds" 2>/dev/null || echo '?') s (side by side with the native suite)"
+elif [ "$GATE_HERE" = 0 ]; then
+    echo "   (this part: no step of the gate -- KQ_GATE_STEPS=none)"
+    : >"$WORK/gate.out"
 else
     GATE_START=$SECONDS
     bash tests/run_verification.sh --level "$LEVEL" 2>&1 | tee "$WORK/gate.out"
@@ -256,7 +282,8 @@ else
 fi
 
 echo "=== verdict ($((SECONDS - START)) s) ==="
-if [ "$SUITE" -eq 0 ]; then echo "native suite: PASSED"; else echo "native suite: FAILED"; fi
+if [ "$GATE_ONLY" = 1 ]; then echo "native suite: not in this part"
+elif [ "$SUITE" -eq 0 ]; then echo "native suite: PASSED"; else echo "native suite: FAILED"; fi
 # The gate prints counts next to what is expected: a line that does not hold
 # its expected counts is what failed.
 # A sweep's changed case ("  <id>: PASS -> FAULT") is a failure line too: it names what moved.
@@ -266,6 +293,8 @@ if grep -a -E -q "$FAILURES" "$WORK/gate.out"; then
     echo "gate: FAILED"
     grep -a -E "$FAILURES" "$WORK/gate.out"
     GATE=1
+elif [ "$GATE_HERE" = 0 ]; then
+    echo "gate: not in this part"
 else
     echo "gate: no failure reported -- check the counts above against the expected ones"
 fi
