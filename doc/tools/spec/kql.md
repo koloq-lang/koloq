@@ -106,7 +106,7 @@ Linking status: Failure (1 errors)
 ```
 
 A code never changes meaning. The assembler's codes (`KQA-…`) are in
-[the NXA guide, appendix D](../../asm/guide/appendix-d-error-codes.md), the compiler's
+[the KQA guide, appendix D](../../asm/guide/appendix-d-error-codes.md), the compiler's
 (`KQC-…`) in [the language guide, appendix I](../../lang/guide/appendix-i-error-codes.md).
 
 | Code | Meaning |
@@ -144,7 +144,7 @@ KQL-E001: '<T>' of <unit> stands for <kind>, the link defines <kind>: rebuild <u
 ```
 
 The unit declared `T` of one kind (`.extern T type struct`, or the compiler's record of
-what it was compiled against: the NXA guide, 15.2), and the unit of the link that defines
+what it was compiled against: the KQA guide, 15.2), and the unit of the link that defines
 `T` makes it another kind. A struct is held by value, a class by reference, an interface is
 placed as a parent: code built for one reads the other wrong, so the link stops.
 

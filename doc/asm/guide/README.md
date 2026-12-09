@@ -1,4 +1,4 @@
-# NXA User Guide
+# KQA User Guide
 
 ## Koloq Assembly Language — Complete Reference
 
@@ -6,10 +6,10 @@
 
 ## About This Guide
 
-This guide is the reference of **NXA (Koloq Assembly)**, the assembly language of the
+This guide is the reference of **KQA (Koloq Assembly)**, the assembly language of the
 **Koloq Virtual Machine**.
 
-NXA source files (`.kqa`) are assembled by `kqa` into object files (`.kqo`), linked by `kql`
+KQA source files (`.kqa`) are assembled by `kqa` into object files (`.kqo`), linked by `kql`
 into executables (`.kqx`), static libraries (`.kqs`) or dynamic libraries (`.kqd`), run by
 `kqvm`, disassembled by `kqdis` and debugged with `koloq-dbg`:
 
@@ -18,7 +18,7 @@ into executables (`.kqx`), static libraries (`.kqs`) or dynamic libraries (`.kqd
  (source)       (object)        (executable / library)
 ```
 
-An NXA program is a set of functions. Each function works in a frame of typed slots: its
+A KQA program is a set of functions. Each function works in a frame of typed slots: its
 parameters, its locals and its temporaries `r0` … `r255`. Instructions are generic (`add`,
 `jlt`, `mov`) and the assembler chooses the typed operation from the slots' types. Calls
 pass their arguments in the slots that follow the destination. The language covers the

@@ -1,7 +1,7 @@
 # 24. File Formats
 
 This chapter is an overview of the binaries the toolchain produces, from the point of view
-of an NXA author. The complete specifications are:
+of a KQA author. The complete specifications are:
 [`kqo.md`](../../format/kqo.md) (objects), [`kqx.md`](../../format/kqx.md) (executables),
 [`kqs.md`](../../format/kqs.md) (static libraries), [`kqd.md`](../../format/kqd.md)
 (dynamic libraries), [`rtti.md`](../../format/rtti.md) (the RTTI section) and

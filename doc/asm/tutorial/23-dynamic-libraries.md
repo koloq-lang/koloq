@@ -2,7 +2,7 @@
 
 A static library (lesson 09) is copied into the executable when you link it. A **dynamic
 library** stays a file of its own, a `.kqd`, that the virtual machine loads while the
-program runs. In this lesson you build `geometry.kqd` from NXA, then write a program that
+program runs. In this lesson you build `geometry.kqd` from KQA, then write a program that
 finds it, loads it, calls its functions by name, reads one of its globals, and unloads it.
 You can rebuild the library without relinking the program: that is what plugins are made of.
 
@@ -110,7 +110,7 @@ You can rebuild the library without relinking the program: that is what plugins 
     .end
 ```
 
-Nothing here is new: a library is ordinary NXA. Each function counts its calls in the
+Nothing here is new: a library is ordinary KQA. Each function counts its calls in the
 global `calls`.
 
 ### The program: `shapes.kqa`
@@ -310,7 +310,7 @@ LAZY_BINDING
 - **FLAGS** says how the symbols are bound. Link with `--bind-now` and it reads
   `BIND_NOW`.
 
-After the header comes an NXA listing, with your code in it:
+After the header comes a KQA listing, with your code in it:
 
 ```kqa
     .fn area(w : int32, h : int32) -> int32
@@ -329,7 +329,7 @@ The `.data` section is there too, with `calls : int64 0`.
 A Koloq program compiled by `kqc` against a module built as a `.kqd` calls the module's
 functions with the instruction `callx`, through a table of imports that the VM binds when
 it loads the library. You will meet `callx r2, import0, 0` in the `kqdis` listing of such a
-program; the NXA programs of this lesson use the run-time route above.
+program; the KQA programs of this lesson use the run-time route above.
 
 ## Exercises
 

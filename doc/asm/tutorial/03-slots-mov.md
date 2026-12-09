@@ -1,6 +1,6 @@
 # Lesson 03: Slots, Types and `mov`
 
-Every value an NXA function handles lives in a **slot** of its frame. This lesson shows
+Every value a KQA function handles lives in a **slot** of its frame. This lesson shows
 where the slots come from (parameters, locals, temporaries), how the assembler gives each
 one a type, and how `mov` copies values between them.
 

@@ -34,7 +34,7 @@ the shape:
 - **do-while** runs the body once before testing, and needs one jump per turn instead of
   two.
 
-**Strings** in NXA are values of type `string`: immutable texts, measured and indexed in
+**Strings** in KQA are values of type `string`: immutable texts, measured and indexed in
 **code points** (Unicode characters), not bytes. `"héllo"` has length 5, and its
 character 1 is `é`. Indexes start at 0 and are `int64` values (an `int32` slot is
 accepted as an index too). An index out of range throws `OutOfBoundException`.

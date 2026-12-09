@@ -585,7 +585,7 @@ The administration gives a class the longest a message of it may run, from its s
 - **The cost**: none in the interpreter's loop, where the flag is already read; one test of an
   integer as a message begins and ends; without a class that has a duration, no thread.
 
-*(tested by the NXA programs `39_message_deadline` and `40_regex_deadline`)*
+*(tested by the KQA programs `39_message_deadline` and `40_regex_deadline`)*
 ## 11. The call context
 
 A message carries a **call context** to the messages it sends: at most 8 string values, each key
@@ -671,7 +671,7 @@ An actor method that returns `stream<T>` gives its values one by one to the read
   dropped, a producer waiting for room is woken, and its next `yield` raises `CancelledException`
   (`ActorException` where the libraries have none yet), which ends its method unless it catches
   it.
-- **In NXA** (`doc/asm/guide`, appendix A): `stream_next f, s`, `stream_next_within f, s, ms`, `stream_yield v`.
+- **In KQA** (`doc/asm/guide`, appendix A): `stream_next f, s`, `stream_next_within f, s, ms`, `stream_yield v`.
 - **Each wait**, of the reader for a value as of the producer for room, is a correlation of its
   own: it waits as an `await` does -- in place at the root, giving its worker back in an actor.
   A reader that is an actor runs its `onBeforeAwait()` before each `SNEXT` (spec 11.6).

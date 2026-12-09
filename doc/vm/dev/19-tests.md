@@ -11,7 +11,7 @@
 
 | | |
 |---|---|
-| **Code** | `tests/run_checks.sh`, `tests/run_verification.sh`, `tests/lib/snapshot.sh` (root of the Koloq repository); `vm/Makefile`, `vm/tests/*.c`, `vm/tests/kqvm_test_support.h`; `vm/CMakeLists.txt`, `vm/tests/CMakeLists.txt`; `toolchain/tools/kqcheck` (engine `toolchain/kqtc/check`), `vm/bench/sweep_baseline.json` (and `sweep_baseline_windows*.json`); `vm/tools/check_release_seams.sh`, `strip_debug_seams.sh`; `toolchain/tests/run_tests.sh`, `toolchain/tests/asm/run_nxa_checks.sh`; `tests/dap/run_dap_sessions.sh` |
+| **Code** | `tests/run_checks.sh`, `tests/run_verification.sh`, `tests/lib/snapshot.sh` (root of the Koloq repository); `vm/Makefile`, `vm/tests/*.c`, `vm/tests/kqvm_test_support.h`; `vm/CMakeLists.txt`, `vm/tests/CMakeLists.txt`; `toolchain/tools/kqcheck` (engine `toolchain/kqtc/check`), `vm/bench/sweep_baseline.json` (and `sweep_baseline_windows*.json`); `vm/tools/check_release_seams.sh`, `strip_debug_seams.sh`; `toolchain/tests/run_tests.sh`, `toolchain/tests/asm/run_kqa_checks.sh`; `tests/dap/run_dap_sessions.sh` |
 | **Prerequisites** | [11 Garbage collector](11-garbage-collector.md), [12 Compaction](12-compaction.md), to understand what the stress binaries look for |
 
 ---
@@ -71,12 +71,12 @@ check concern), `--step` (N2, what is not pushed yet) and no option (N3, everyth
 (compiler, assembler, linker, disassembler, package manager written in Koloq), which all
 run on the C VM, then checks each part of the toolchain against its frozen references
 (bytecode, tokens, diagnostics, disassembly, loading errors) and its tests, in independent
-stages (`run_tests.sh --list` names them: `unit`, `nxa`, `compiled`, `corediag`, `pkgcli`,
+stages (`run_tests.sh --list` names them: `unit`, `kqa`, `compiled`, `corediag`, `pkgcli`,
 `coderef`, `tokref`, `apis`, `docref`, `selfhost`, `reloc`, `lsp`). These tools are large
 Koloq programs: running them exercises the VM far beyond the test programs.
 
-Two stages touch the VM directly. **`nxa`** (`toolchain/tests/asm/run_nxa_checks.sh`)
-assembles each KQA program of `tests/vm/nxa/programs` with `kqa`, links it with `kql`, runs
+Two stages touch the VM directly. **`kqa`** (`toolchain/tests/asm/run_kqa_checks.sh`)
+assembles each KQA program of `tests/vm/kqa/programs` with `kqa`, links it with `kql`, runs
 it on `bin/kqvm` and compares its output with its `.ref` and its exit code with its `.exit`
 (0 without a file); then each object is disassembled by `kqdis` and reassembled, and must
 give back the same bytes. **`compiled`** does the same for the compiled programs of
@@ -155,9 +155,9 @@ look for them in the output.
 (`make print-CORE_SRC`, the `print-%` target): `run_bench.py` follows without doing
 anything.
 
-A **KQA program** is added to the corpus `tests/vm/nxa/programs` with its `.ref` and, if it
+A **KQA program** is added to the corpus `tests/vm/kqa/programs` with its `.ref` and, if it
 does not exit with 0, its `.exit`; a file `<name>.lib*.kqa` is linked with it as an object,
-a `<name>.kqs.kqa` as a static library (`run_nxa_checks.sh`). It is the most direct way to
+a `<name>.kqs.kqa` as a static library (`run_kqa_checks.sh`). It is the most direct way to
 test an instruction: the VM runs it without going through the compiler.
 
 Prefer a new binary to adding to a file that grows without end.
@@ -328,8 +328,8 @@ the VM changes.
 
 | You change… | While working | Before delivering |
 |---|---|---|
-| an opcode, `cpu.c` | `test_vm_core`, `test_vm_objects`, a program of `tests/vm/nxa/programs` (`nxa` stage), `kqvm` sweep | `run_checks.sh` |
-| the loader (`program.c`, `loader.c`), `opcode.h` | `test_vm_loader`, `nxa` stage, `kqvm` sweep | `run_checks.sh` |
+| an opcode, `cpu.c` | `test_vm_core`, `test_vm_objects`, a program of `tests/vm/kqa/programs` (`kqa` stage), `kqvm` sweep | `run_checks.sh` |
+| the loader (`program.c`, `loader.c`), `opcode.h` | `test_vm_loader`, `kqa` stage, `kqvm` sweep | `run_checks.sh` |
 | dynamic libraries, modules | `test_vm_modules`, the `dynlib*` and `reflect*` cases of the sweep | `run_checks.sh` |
 | the allocator, the tracer, the roots | `test_gc*`, `test_vm_gc*`, `kqvm_gcstress` sweep | `run_checks.sh`, then `kqvm_asan_gcstress` |
 | compaction | `test_gc_compact`, `test_vm_*_compactstress`, `kqvm_compactstress` sweep | `run_checks.sh`, then `kqvm_asan_compactstress` |

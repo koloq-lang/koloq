@@ -299,8 +299,8 @@ for each global:
 
 The VM reads a `CONSTANT` global without the globals' lock: nothing writes it once `__init__` has
 run, and no actor reads it before. An actor reads a `FROZEN` global in place, without copying its
-value into its own heap. The VM trusts the flags its producer wrote: `kqc` writes them, and NXA
-by `.constant` and `.frozen` ([NXA guide](../asm/guide/25-linker-directives.md) 25.4 bis). The
+value into its own heap. The VM trusts the flags its producer wrote: `kqc` writes them, and KQA
+by `.constant` and `.frozen` ([KQA guide](../asm/guide/25-linker-directives.md) 25.4 bis). The
 load-time verifier refuses a `storeg` to a `CONSTANT` global outside a function whose name starts
 with `__init__` (rule V-G1, [`kqx.md`](kqx.md)). A global whose value is not frozen but is marked
 `FROZEN`, or one written through its address (`leag`) after `__init__`, reads undefined values.
@@ -440,7 +440,7 @@ The table describes **accesses**, not types. Each function has its own **block**
 
 The `offset` counts from the object's first byte: a class's first own field is at 8 (the header word occupies 0..7, §5.3) and a struct's at 0; `sgetf`/`ssetf` apply the offset to the payload of a by-value struct, from its first payload slot. An access whose type and offset match no declared field (an assembly `(T)[p + d]`) still has an entry. The VM refuses a `field_base` past the end of the table.
 
-In an **object** or a **static library**, an entry may have the offset `0xFFFFFFFF`: a named field of a class that extends a class of another unit, whose layout the unit does not know (`[e.message]` in NXA, the inherited fields and the class's own). The link that defines the parent places it by its name in the merged registry and checks its type; a link that does not (a static library) keeps it unplaced. An executable or a dynamic library holds no unplaced entry.
+In an **object** or a **static library**, an entry may have the offset `0xFFFFFFFF`: a named field of a class that extends a class of another unit, whose layout the unit does not know (`[e.message]` in KQA, the inherited fields and the class's own). The link that defines the parent places it by its name in the merged registry and checks its type; a link that does not (a static library) keeps it unplaced. An executable or a dynamic library holds no unplaced entry.
 
 ## 9 bis. Tagged blocks
 

@@ -225,10 +225,10 @@ parameters are `var`: its functions' texts carry the types alone, and its global
    program's before it runs, a library's before any of its code runs; a section absent checks
    nothing.
 
-## 5. In NXA
+## 5. In KQA
 
 `kqa` writes the section from what the file already declares, and one directive
-([the NXA guide](../asm/guide/25-linker-directives.md#256-the-compatibility-section) 25.6):
+([the KQA guide](../asm/guide/25-linker-directives.md#256-the-compatibility-section) 25.6):
 
 - `.package <name> <version>`: `offers.package_*`;
 - **`offers`** from `.export`: a function, a global, a type with its members, each with the

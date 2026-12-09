@@ -106,7 +106,7 @@ kql app.kqo -o app.kqx -L $KOLOQ_STD_LIB --libs base --libs actor --libs lang --
 *The `reflect_` natives do not throw when the name they look up resolves to nothing* (a
 function, a method, a field, a global): they return an `Any` whose address field is
 `0xFFFFFFFFFFFFFFFF` (`reflect_call_void` and `reflect_invoke_void` return `false`). The
-`lang.reflect` module turns that into `ReflectException`; NXA code that calls a `reflect_`
+`lang.reflect` module turns that into `ReflectException`; KQA code that calls a `reflect_`
 native directly checks the address itself.
 
 ## 20.4 System calls

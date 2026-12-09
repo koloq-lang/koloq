@@ -10,19 +10,19 @@
 
 This guide is the complete reference for **Koloq**, the high-level programming
 language of the Koloq ecosystem. Koloq source files use the `.kq` extension and
-are compiled by the `kqc` compiler down to **NXA** (Koloq Assembly), which in turn is
+are compiled by the `kqc` compiler down to **KQA** (Koloq Assembly), which in turn is
 assembled and linked into bytecode executed by the **Koloq Virtual Machine (VM)**.
 
 New to Koloq? The [tutorial](../tutorial/README.md) builds one application step by step,
 from a first line to a package installed with `kqapp`, and points here for more.
 
 ```
-   .kq  ──kqc──▶  NXA  ──kqa──▶  .kqo  ──kql──▶  .kqx / .kqs / .kqd  ──▶  Koloq VM
+   .kq  ──kqc──▶  KQA  ──kqa──▶  .kqo  ──kql──▶  .kqx / .kqs / .kqd  ──▶  Koloq VM
  (source)       (assembly)     (object)        (executable/library)
 ```
 
 If you are looking for the low-level assembly reference, see
-the NXA guide, [`../../asm/guide/`](../../asm/guide/README.md).
+the KQA guide, [`../../asm/guide/`](../../asm/guide/README.md).
 
 ---
 

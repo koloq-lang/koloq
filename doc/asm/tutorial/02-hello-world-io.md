@@ -29,7 +29,7 @@ and calls them with `calln`:
 calln d, native, n
 ```
 
-The rule of every call in NXA is the same: **the result lands in slot `d`, the `n`
+The rule of every call in KQA is the same: **the result lands in slot `d`, the `n`
 arguments sit in the slots right after it, `d+1` … `d+n`**. So to print the string in
 `r2`, you call with `d = r1`:
 

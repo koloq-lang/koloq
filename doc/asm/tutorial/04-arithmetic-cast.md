@@ -1,6 +1,6 @@
 # Lesson 04: Arithmetic and Conversions
 
-Time to compute. NXA has one generic mnemonic per operation (`add`, `mul`, `div`…), and
+Time to compute. KQA has one generic mnemonic per operation (`add`, `mul`, `div`…), and
 the assembler picks the machine instruction from the **types of the slots**: 32-bit
 integers, 64-bit integers and floats each have their own family of opcodes. In this lesson
 you convert seconds into hours, multiply beyond 32 bits, convert Celsius into Fahrenheit,

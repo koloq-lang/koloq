@@ -14,14 +14,14 @@ is fixed.
 
 Tests named `loader/…` are the C tests of the loader, `vm/tests/test_vm_loader.c`;
 `coderef/…` are the cases of `tests/lang/code` (the native suite's `coderef` stage);
-`nxa/…` are the programs of `tests/vm/kqa/programs` (the `kqa` stage).
+`kqa/…` are the programs of `tests/vm/kqa/programs` (the `kqa` stage).
 
 ## 14.1 The four kinds of file
 
 1. **An object** (`.kqo`) is the output of compiling one unit (`kqc`) or assembling one
-   NXA source (`kqa`): its code, data, types and the symbols it defines and references,
+   KQA source (`kqa`): its code, data, types and the symbols it defines and references,
    not yet resolved. It is input to the linker only; it cannot be run. *(tested by
-   `coderef/…`, `nxa/…`)*
+   `coderef/…`, `kqa/…`)*
 2. **An executable** (`.kqx`) is a linked program: one entry function (`main`), every
    reference resolved within the file or to a dynamic library it names. It is the only
    kind a virtual machine runs. *(tested by every program of the test suites)*
@@ -120,9 +120,9 @@ Tests named `loader/…` are the C tests of the loader, `vm/tests/test_vm_loader
 
 ## 14.5 What a disassembler guarantees
 
-1. `kqdis` renders any of the four kinds as NXA text (the NXA guide, `doc/asm/guide/`).
+1. `kqdis` renders any of the four kinds as KQA text (the KQA guide, `doc/asm/guide/`).
 2. The listing of an object assembles back, with `kqa`, to an object with the same bytes.
-   *(tested by `nxa/…`, the `reasm` step of the `kqa` stage)* *Deviation*: some
+   *(tested by `kqa/…`, the `reasm` step of the `kqa` stage)* *Deviation*: some
    listings do not assemble back yet: those of compiled code (the names of operator
    methods, block locals, variant writes, the argument count of some calls, non-ASCII
    characters); on 2026-11-06, 7 of the 51 standard libraries.

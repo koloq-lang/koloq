@@ -117,7 +117,7 @@ A program linked against a dynamic library calls its functions through the execu
 **imports table**: each imported function is an entry, called with `callx` (`CALLX`), and
 the VM loads the libraries the executable names, then binds the entries, before `main`
 runs. `kqc` links a program that way when it imports a dynamic library; `kql` does it for
-`--libs NAME` when it finds `NAME.kqd` and no `NAME.kqs`. The NXA program declares the
+`--libs NAME` when it finds `NAME.kqd` and no `NAME.kqs`. The KQA program declares the
 function `.extern f fn` and calls it with `callk`: the linker turns the call into `callx`.
 
 ```bash

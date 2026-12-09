@@ -151,10 +151,12 @@ sha256 = "…"
 
 1. `format`: the schema, `1`.
 2. `[package]`: `name`, `version`, `profile` (the profile it was built with, 9.6),
-   `targets` (those of its manifest), `programs` (the names of the `.kqx` of `bin/`, sorted;
-   `[]` for none) and `checksum`, the `kqsum2` of the sources it was built from (5.1),
-   recorded even when the sources are not in the archive: it names them without revealing
-   them, and ties the `.kqp` to the version an index or a lock records (9.5).
+   `targets` (those of its manifest, by their names `kqx`, `kqs`, `kqd`; a reader takes
+   `nxe`, `nxl`, `nxd`, which archives packed before build 34 wrote, as the same),
+   `programs` (the names of the `.kqx` of `bin/`, sorted; `[]` for none) and `checksum`,
+   the `kqsum2` of the sources it was built from (5.1), recorded even when the sources are
+   not in the archive: it names them without revealing them, and ties the `.kqp` to the
+   version an index or a lock records (9.5).
 3. `[toolchain]`: `version`, the version of the toolchain that built it without build
    metadata (3.1); `build`, its full version (`1.0.0-alpha.1+b5`, `+b6.dev` for a tree's),
    which a rebuild needs (9.7 rule 2); `abi`, its ABI identity (9.4).

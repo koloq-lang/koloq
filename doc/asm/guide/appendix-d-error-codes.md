@@ -409,7 +409,7 @@ example.kqa:6:5: error[KQA-E104]: `.local` must come before the `.text` of the `
 
 ### KQA-E105 — Bad type specification
 
-A type declaration is malformed, or uses a form NXA does not have.
+A type declaration is malformed, or uses a form KQA does not have.
 
 **Messages**
 - expected a type specification, found <token>
@@ -420,7 +420,7 @@ A type declaration is malformed, or uses a form NXA does not have.
 - expected `class` after `actor`, found <token>
 - expected `fn(...)`, found <token>
 - a class member starts with `public`, `private` or `protected`, found <token>
-- `iter` types are not supported in NXA
+- `iter` types are not supported in KQA
 - expected `<` and the element type after `stream`, found <token>
 - a `ptr<T>` written in place cannot type <a local, a global, a return type…>
 
@@ -436,7 +436,7 @@ A type declaration is malformed, or uses a form NXA does not have.
     .end
 ```
 ```text
-example.kqa:3:11: error[KQA-E105]: `iter` types are not supported in NXA
+example.kqa:3:11: error[KQA-E105]: `iter` types are not supported in KQA
    3 |     Bad : iter<int32>
      |           ^^^^
 ```
@@ -657,7 +657,7 @@ example.kqa:3:1: error[KQA-E112]: a label or an instruction outside a `.fn`: `.t
 
 ### KQA-E200 — Unknown instruction
 
-The mnemonic is not an instruction of NXA.
+The mnemonic is not an instruction of KQA.
 
 **Messages**
 - unknown instruction `<m>`

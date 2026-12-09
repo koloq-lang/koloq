@@ -1,6 +1,6 @@
 # 2. Program Structure
 
-An NXA source file is a sequence of lines. One line holds one statement: a directive, a
+A KQA source file is a sequence of lines. One line holds one statement: a directive, a
 declaration, a label or an instruction. Anything left on a line after its statement is an
 error (`KQA-E108`).
 

@@ -6,8 +6,8 @@
 # the standard library (but `actorlib` and `base`, which are assembly), `kqtc`, and the
 # tools `kqdis`, `kqa`, `kqc`, `koloq-dbg`, `kql`, and prints for each its wall time and its peak
 # resident memory (/usr/bin/time -l), then the totals. The compiler is the one named
-# by NXC (default: `kqc` on PATH); the same loads measure an kqc.kqx on the
-# C VM: NXC="vm/bin/kqvm --heap-size 3G <kqc.kqx>" (its words split).
+# by KQC (default: `kqc` on PATH); the same loads measure a kqc.kqx on the
+# C VM: KQC="vm/bin/kqvm --heap-size 3G <kqc.kqx>" (its words split).
 #
 # Run it alone: a machine doing something else changes the times.
 #
@@ -17,7 +17,7 @@
 # stage builds them.
 #
 # Requires an active development environment (build/devenv.sh).
-# Usage: measure_nxc.sh [--programs] [-O <level>] [<output.tsv>]     (default level: 1)
+# Usage: measure_kqc.sh [--programs] [-O <level>] [<output.tsv>]     (default level: 1)
 #        KQC_MEASURE_LIBS names the targets (default: all of them).
 # Output, tab-separated: target, source lines, seconds, megabytes, exit status.
 #########################################################################################
@@ -34,7 +34,7 @@ if [ "${1:-}" = "--programs" ]; then PROGRAMS=1; shift; fi
 LEVEL=1
 if [ "${1:-}" = "-O" ]; then LEVEL="$2"; shift 2; fi
 OUT="${1:-/dev/stdout}"
-NXC="${NXC:-nxc}"
+KQC="${KQC:-kqc}"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -60,7 +60,7 @@ if [ "$PROGRAMS" = 1 ]; then
         grep -q "dynlib" "$PROGRAMS_DIR/$name.kq" && continue
         # shellcheck disable=SC2086
         measure "$name" "$(wc -l <"$PROGRAMS_DIR/$name.kq" | tr -d ' ')" "$PROGRAMS_DIR" \
-            $NXC "$name.kq" -f -O "$LEVEL" -d "$WORK/out/$name" -l "$VMLIBS" -l "$KOLOQ_STD_LIB" -kqx "$name.kqx"
+            $KQC "$name.kq" -f -O "$LEVEL" -d "$WORK/out/$name" -l "$VMLIBS" -l "$KOLOQ_STD_LIB" -kqx "$name.kqx"
     done
     cat "$WORK/measures.tsv" >"$OUT"
     awk -F'\t' '{n++; l+=$2; s+=$3; if ($4>m) m=$4; if ($5!=0) f++}
@@ -78,7 +78,7 @@ for target in $TARGETS; do
     if nx_is_tool "$target"; then kind="-kqx $target.kqx"; else kind="-kqs $target.kqs"; fi
     lines=$(find "$src/$target" -name '*.kq' -exec cat {} + | wc -l | tr -d ' ')
     # shellcheck disable=SC2086
-    measure "$target" "$lines" "$src" $NXC "$target" -f -O "$LEVEL" -d "$WORK/out/$target" \
+    measure "$target" "$lines" "$src" $KQC "$target" -f -O "$LEVEL" -d "$WORK/out/$target" \
         -l "$WORK/nxtclib" -l "$KOLOQ_STD_LIB" $kind $(nx_lib_flags "$target")
 done
 cat "$WORK/measures.tsv" >"$OUT"

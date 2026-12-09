@@ -1,6 +1,6 @@
 # Appendix C — Grammar
 
-The grammar of NXA in EBNF. `EOL` is the end of a line: one statement per line, except
+The grammar of KQA in EBNF. `EOL` is the end of a line: one statement per line, except
 inside the braces and angle brackets of a type, which may span lines. Comments (`;` to the
 end of the line) are ignored.
 

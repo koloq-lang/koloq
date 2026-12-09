@@ -78,7 +78,7 @@ A character literal holds one character or one escape between single quotes:
 ### Strings
 
 ```kqa
-        mov   s, "Hello, NXA!\n"
+        mov   s, "Hello, KQA!\n"
 ```
 
 A string literal ends on its line (`KQA-E002`). Its escapes are `\n`, `\r`, `\t`, `\\`,

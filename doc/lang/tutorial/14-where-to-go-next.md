@@ -29,8 +29,8 @@ runtime. Here is where to go for what the tutorial left out.
   [Supervision and pools](../guide/44-supervision-pools.md).
 - **Actors on several machines**, with `net.link`: [`net.link`](../guide/141-net.link.md).
 - **Annotations**: [Annotations](../guide/46-annotations.md).
-- **The assembly language** of the virtual machine, NXA, and its own tutorial:
-  [the NXA guide](../../asm/guide/README.md), [the NXA tutorial](../../asm/tutorial/README.md).
+- **The assembly language** of the virtual machine, KQA, and its own tutorial:
+  [the KQA guide](../../asm/guide/README.md), [the KQA tutorial](../../asm/tutorial/README.md).
 
 ## The state of `shop`
 

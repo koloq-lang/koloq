@@ -1,6 +1,6 @@
 # 7. Slot Types and Typed Instructions
 
-The instructions of NXA are generic: one `add` for every numeric type, one `jlt` for every
+The instructions of KQA are generic: one `add` for every numeric type, one `jlt` for every
 comparable type. The assembler knows the type of every slot and chooses the typed
 operation from it. This chapter gives the rules.
 

@@ -12,7 +12,7 @@ global, `F` a field of the function's block of the fields table, `t` a type (an 
 `K[]`), `J` a jump offset (8 bits in `C`, 16 bits in `sBx`), `n` a count, `T` a try region,
 `i` an import. "+ iAx" marks an instruction followed by an extension word.
 
-In the NXA column, `d` is the destination slot, `a`, `b`, `s` source slots, `k` a constant
+In the KQA column, `d` is the destination slot, `a`, `b`, `s` source slots, `k` a constant
 from −128 to 127, `T` a type, `C.m` a method, `[g]` a global, `[p.x]` a field by name or by
 offset. A dash marks an operation the assembler does not write: the Koloq compiler emits
 it (`I2F`, `F2I`), or the linker does (`CALLX`, for the functions a program imports
@@ -22,7 +22,7 @@ The ranges leave room between families; an opcode outside them is invalid.
 
 ## Moves and loads (`0x00`–`0x09`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0x00` | `MOVE` | iABC | `s s` | `mov d, s` | R[A] = R[B]; a composite copies all its slots |
 | `0x01` | `LOADI` | iAsBx | `s sBx` | `mov d, imm` | R[A] = sBx (an integer in -32767..32768; typed by the destination) |
@@ -39,9 +39,9 @@ The ranges leave room between families; an opcode outside them is invalid.
 
 Each is the instruction of the same mnemonic whose constant index is above 255: the index is
 in the extension word that follows, and `B` holds what the short form holds in `C`. The
-assembler and the compiler choose the wide form; NXA writes it as the short one.
+assembler and the compiler choose the wide form; KQA writes it as the short one.
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0x10` | `NEWARRX` | iABC | `s s` | as the short form | + iAx: as `NEWARR`, the array type's `K` index; B the length slot (0: the fixed size) |
 | `0x11` | `ASPAWNX` | iABC | `s n` | as the short form | + iAx: as `ASPAWN` |
@@ -58,7 +58,7 @@ assembler and the compiler choose the wide form; NXA writes it as the short one.
 
 ## Integer arithmetic, int32 (`0x20`–`0x2D`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0x20` | `ADDI` | iABC | `s s s` | `add d, a, b` | R[A] = R[B] + R[C] |
 | `0x21` | `ADDIK` | iABk | `s s k` | `add d, a, k` | R[A] = R[B] + k |
@@ -77,7 +77,7 @@ assembler and the compiler choose the wide form; NXA writes it as the short one.
 
 ## Integer arithmetic, int64 (`0x30`–`0x3D`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0x30` | `ADDL` | iABC | `s s s` | `add d, a, b` |  |
 | `0x31` | `ADDLK` | iABk | `s s k` | `add d, a, k` |  |
@@ -96,7 +96,7 @@ assembler and the compiler choose the wide form; NXA writes it as the short one.
 
 ## Float arithmetic (`0x40`–`0x48`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0x40` | `ADDF` | iABC | `s s s` | `add d, a, b` |  |
 | `0x41` | `SUBF` | iABC | `s s s` | `sub d, a, b` |  |
@@ -110,7 +110,7 @@ assembler and the compiler choose the wide form; NXA writes it as the short one.
 
 ## Bits, int32 (`0x50`–`0x5A`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0x50` | `ANDI` | iABC | `s s s` | `and d, a, b` |  |
 | `0x51` | `ANDIK` | iABk | `s s k` | `and d, a, k` |  |
@@ -126,7 +126,7 @@ assembler and the compiler choose the wide form; NXA writes it as the short one.
 
 ## Bits, int64 (`0x60`–`0x6A`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0x60` | `ANDL` | iABC | `s s s` | `and d, a, b` |  |
 | `0x61` | `ANDLK` | iABk | `s s k` | `and d, a, k` |  |
@@ -142,7 +142,7 @@ assembler and the compiler choose the wide form; NXA writes it as the short one.
 
 ## Comparisons producing a bool (`0x70`–`0x7E`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0x70` | `EQI` | iABC | `s s s` | `eq d, a, b` | int32 and int64 alike: a 64-bit compare of sign-extended values |
 | `0x71` | `NEI` | iABC | `s s s` | `ne d, a, b` |  |
@@ -162,7 +162,7 @@ assembler and the compiler choose the wide form; NXA writes it as the short one.
 
 ## Jumps (`0x80`–`0x96`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0x80` | `JMP` | iAsBx | `J` | `jmp label` | pc += sBx |
 | `0x81` | `JZ` | iAsBx | `s J` | `jz s, label` | if not R[A] (a bool) |
@@ -190,7 +190,7 @@ assembler and the compiler choose the wide form; NXA writes it as the short one.
 
 ## Calls (`0xA0`–`0xA7`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0xA0` | `CALLK` | iABx | `s f` | `callk d, f, n` | a known function |
 | `0xA1` | `CALLR` | iABC | `s s` | `callr d, s, n` | the function reference in R[B] |
@@ -203,7 +203,7 @@ assembler and the compiler choose the wide form; NXA writes it as the short one.
 
 ## Objects, types and fields (`0xA8`–`0xB7`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0xA8` | `NEWOBJ` | iABx | `s t` | `newobj d, T` | allocate and initialise an instance of the type K[Bx] names (vtable, defaults) |
 | `0xA9` | `NEWSTR` | iABC | `s s` | `newstr d, n` | a string buffer of capacity R[B] |
@@ -224,7 +224,7 @@ assembler and the compiler choose the wide form; NXA writes it as the short one.
 
 ## Arrays (`0xB8`–`0xC6`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0xB8` | `NEWARR` | iABC | `s t s` | `newarr d, T, n` | an array of the array type t (K index in B) with R[C] elements; when C is 0, the type's own size |
 | `0xB9` | `LEN` | iABC | `s s` | `len d, s` | R[A] = len of the array (or string, map) in R[B] |
@@ -251,7 +251,7 @@ null map throws NullPointerException. These three are the base library's `__kolo
 for `m[k] = v`, `m[k]` and `m.contains(k)`; the natives stay for the other operations and for
 code that calls them.
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0xC8` | `MPUT` | iABC | `s s s` | `map_put m, k, v` | R[A][R[B]] = R[C]: the value kept with its tag |
 | `0xC9` | `MGET` | iABC | `s s s` | `map_get d, m, k [, T]` | + iAx: R[A] = R[B][R[C]], made of type T as `cast` does (no T: the tag it was put with); an absent key throws KeyNotFoundException |
@@ -259,7 +259,7 @@ code that calls them.
 
 ## Strings (`0xD0`–`0xD7`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0xD0` | `SLEN` | iABC | `s s` | `str_len d, s` | code points |
 | `0xD1` | `SSLICE` | iABC | `s s s` | `str_slice d, s, from, to` | + iAx: R[A] = R[B][R[C] : R[Ax]] |
@@ -272,7 +272,7 @@ code that calls them.
 
 ## Actors (`0xD8`–`0xEB`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0xD8` | `ASPAWN` | iABC | `s t n` | `actor_spawn d, T, n` | spawn type t (K index in B) with R[A+1..A+n] as init arguments |
 | `0xD9` | `ASPAWNP` | iABC | `s t n` | `actor_spawn_pool d, T, n` | as actor_spawn, in the named pool whose name string is in R[A+1+n] (after the init arguments) |
@@ -300,7 +300,7 @@ code that calls them.
 
 ## Exceptions (`0xF0`–`0xF5`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0xF0` | `TRY` | iABx | `T` | `try h [, f] [, C] { \| … }` | marks the start of the try region Bx of the function's try table (one word for each handler of a `try … \| …` line) |
 | `0xF1` | `TRYEND` | iABC | — | `try_end` |  |
@@ -311,7 +311,7 @@ code that calls them.
 
 ## System (`0xF8`–`0xFB`)
 
-| Opcode | Operation | Form | Operands | NXA | Effect |
+| Opcode | Operation | Form | Operands | KQA | Effect |
 |---|---|---|---|---|---|
 | `0xF8` | `NOP` | iABC | — | `nop` |  |
 | `0xF9` | `HALT` | iABC | `s` | `halt s` | exit with R[A] |

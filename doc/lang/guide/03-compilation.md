@@ -7,7 +7,7 @@ more `.kq` files into a single target: an executable (`.kqx`) or a module librar
 ## 3.1 The Compilation Pipeline
 
 ```
-   .kq        kqc          NXA         assemble       .kqo        link        .kqx / .kqs / .kqd
+   .kq        kqc          KQA         assemble       .kqo        link        .kqx / .kqs / .kqd
  (source) ─────────▶  (assembly) ───────────────▶  (object) ──────────▶  (executable / library)
 ```
 

@@ -413,7 +413,7 @@ inline_table (if HAS_INLINE):
         orig_line (uint32)
 ```
 
-Flags: `HAS_COLUMNS` (1), `HAS_SCOPES` (2), `HAS_VARIABLES` (4), `HAS_INLINE` (8), `HAS_CHECKSUMS` (16), `HAS_PACKAGES` (32). `SourceLanguage`: `0` unknown, `1` NXA, `2` Koloq.
+Flags: `HAS_COLUMNS` (1), `HAS_SCOPES` (2), `HAS_VARIABLES` (4), `HAS_INLINE` (8), `HAS_CHECKSUMS` (16), `HAS_PACKAGES` (32). `SourceLanguage`: `0` unknown, `1` KQA, `2` Koloq.
 
 A line entry covers the words from its own up to the next entry's. The compiler writes one scope per function (type `0`, named after the function) and one variable per parameter (valid in the whole function) and per local (valid in its live range, [`rtti.md`](rtti.md) §8.2), located by its first slot.
 

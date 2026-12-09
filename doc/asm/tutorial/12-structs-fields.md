@@ -1,6 +1,6 @@
 # Lesson 12: Structs, Fields and Addresses
 
-A struct groups named fields into one value. In NXA a struct local is held **by value,
+A struct groups named fields into one value. In KQA a struct local is held **by value,
 in the frame**: its bytes sit in the slots of the local itself, and copying it copies
 the bytes. In this lesson you build points and rectangles, pass them to functions and
 get them back, and copy raw bytes between a struct and a global.

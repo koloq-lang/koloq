@@ -326,7 +326,7 @@ Cy
 - **Expecting `mov a, b` to copy an object**: it copies the reference. To get an
   independent copy of an object, use `clone d, s` (a deep copy).
 - **Visibility is not checked by the assembler**: `private` and `protected` describe the
-  class; nothing stops NXA code from writing such a field. Respect them yourself.
+  class; nothing stops KQA code from writing such a field. Respect them yourself.
 
 ## Summary
 

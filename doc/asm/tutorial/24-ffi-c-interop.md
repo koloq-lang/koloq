@@ -3,7 +3,7 @@
 The Koloq VM can call functions of ordinary native libraries: the C library, the math
 library, or any `.so`/`.dylib`/`.dll` you have. This is the **foreign function interface**
 (FFI). In this lesson you call `strlen` and `abs` from the C library and `pow` from the math
-library, from NXA, and you learn how values are converted on their way to C and back.
+library, from KQA, and you learn how values are converted on their way to C and back.
 
 ## What you will learn
 
@@ -22,7 +22,7 @@ converts them to the C calling convention of the machine, makes the call, and co
 result back.
 
 ```
- NXA                               the VM (FFI natives)                 C
+ KQA                               the VM (FFI natives)                 C
  ─────────────────────────────     ──────────────────────────────       ───────────────
  ffi_load("c")              ──►    opens libc (libc.so, libc.dylib…) ─► handle 1
  ffi_symbol(1, "strlen")    ──►    looks the symbol up               ─► its address

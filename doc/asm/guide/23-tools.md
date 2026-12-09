@@ -108,7 +108,7 @@ kqdis <file...> [-o out.kqa] [-d dir] [-s] [-h] [--version]
 | `-d`, `--directory DIR` | the directory of the listings (not with `-o`) |
 | `-s`, `--source` | interleaves the source lines (the binary needs a debug section: `kqa -g`) |
 
-`kqdis` reads objects, executables and libraries, and writes an NXA listing: the exports,
+`kqdis` reads objects, executables and libraries, and writes a KQA listing: the exports,
 the externals (the natives from the `calln` words), the types, the globals with their
 values, and one `.fn` per function with its parameters, its locals, its `.frame` and its
 instructions. A slot is written as the parameter or local that lives there, else `r<k>`;
@@ -125,7 +125,7 @@ operation:
     .fn main()
     .frame 3
     .text
-        mov r1, "Hello, NXA!"                        ; 0: LOADK
+        mov r1, "Hello, KQA!"                        ; 0: LOADK
         calln r0, io_println, 1                      ; 1: CALLN
         mov r2, 0                                    ; 3: LOADI
         halt r2                                      ; 4: HALT

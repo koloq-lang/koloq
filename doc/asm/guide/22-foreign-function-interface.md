@@ -1,7 +1,7 @@
 # 22. Foreign Function Interface (FFI)
 
 The FFI loads the operating system's shared libraries (`.so`, `.dylib`, `.dll`) and calls
-their C functions. In NXA it is a family of natives; the standard module `lang.ffi` wraps
+their C functions. In KQA it is a family of natives; the standard module `lang.ffi` wraps
 them for Koloq programs with typed signatures and conversions.
 
 ## 22.1 The natives
@@ -23,7 +23,7 @@ them for Koloq programs with typed signatures and conversions.
 The library name follows the system's rules for loading shared libraries
 (`libc.so.6` on Linux, `libc.dylib` on macOS). `ffi_call` takes its C types and argument
 values as arrays of the `lang.ffi` module's types (`CType`, `CValue`); a program that calls C
-functions is most simply written in Koloq with that module, and NXA code calls it.
+functions is most simply written in Koloq with that module, and KQA code calls it.
 
 ## 22.2 An example
 

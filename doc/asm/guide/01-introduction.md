@@ -1,6 +1,6 @@
 # 1. Introduction
 
-NXA (Koloq Assembly) is the textual assembly language of the Koloq Virtual Machine. It is
+KQA (Koloq Assembly) is the textual assembly language of the Koloq Virtual Machine. It is
 the language the Koloq compiler `kqc` emits on its way to bytecode, and a language you can
 write by hand: to study what the VM does, to write the base libraries, or to test the
 toolchain.
@@ -12,7 +12,7 @@ toolchain.
  (source)       (object)        (executable / static or
                                   dynamic library)
                   ▲                       │
-                  └──────── kqdis ◀─────────┘   (disassembler: any binary back to NXA)
+                  └──────── kqdis ◀─────────┘   (disassembler: any binary back to KQA)
 ```
 
 | Tool | Role |
@@ -20,7 +20,7 @@ toolchain.
 | `kqa` | assembles `.kqa` source files into relocatable object files (`.kqo`) |
 | `kql` | links objects into an executable (`.kqx`), a static library (`.kqs`) or a dynamic library (`.kqd`) |
 | `kqvm` | runs an executable |
-| `kqdis` | disassembles any of these binaries into a listing that is itself NXA |
+| `kqdis` | disassembles any of these binaries into a listing that is itself KQA |
 | `koloq-dbg` | the interactive debugger of executables |
 
 [Chapter 23](23-tools.md) gives every option of these tools.
@@ -35,7 +35,7 @@ toolchain.
 .text
     .fn main()
     .text
-        mov   r1, "Hello, NXA!"
+        mov   r1, "Hello, KQA!"
         calln r0, io_println, 1
         mov   r2, 0
         halt  r2
@@ -49,7 +49,7 @@ kqvm hello.kqx
 ```
 
 ```text
-Hello, NXA!
+Hello, KQA!
 ```
 
 `kqvm` exits with the value `halt` gives it, here 0. The program shows the main traits of
@@ -72,7 +72,7 @@ links without them as well.
 
 ## 1.3 The machine at a glance
 
-| Concept | In NXA |
+| Concept | In KQA |
 |---|---|
 | Code | functions (`.fn`), each a sequence of 32-bit instruction words |
 | Working storage | the function's frame: up to 256 slots of 16 bytes, each holding one value and its type |

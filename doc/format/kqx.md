@@ -141,7 +141,7 @@ The VM executes the words as loaded; there is no decoding pass.
 
 Every one of these is final in an executable: the linker has written them ([`kqo.md`](kqo.md) §10).
 
-A `K[]` index in `B` has 8 bits: the constants that `newarr`, `actor_spawn` and its pool and `with` forms, an actor call, `actor_emit` and the subscriptions name there (an actor call and a signal read a pair, `K[m]` and `K[m + 1]`) are below 256 in their short form. Above, the instruction takes its wide form, the index in its extension word (24 bits); the compiler and the assembler choose it, and NXA writes both the same way. The compiler still gives these constants the slots below 256 while some are left, moving the integer, float and string constants that only `loadk` reads to the end of the table: most functions keep the short form.
+A `K[]` index in `B` has 8 bits: the constants that `newarr`, `actor_spawn` and its pool and `with` forms, an actor call, `actor_emit` and the subscriptions name there (an actor call and a signal read a pair, `K[m]` and `K[m + 1]`) are below 256 in their short form. Above, the instruction takes its wide form, the index in its extension word (24 bits); the compiler and the assembler choose it, and KQA writes both the same way. The compiler still gives these constants the slots below 256 while some are left, moving the integer, float and string constants that only `loadk` reads to the end of the table: most functions keep the short form.
 
 ## 7. BSS Section
 

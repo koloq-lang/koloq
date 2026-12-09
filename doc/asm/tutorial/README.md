@@ -1,6 +1,6 @@
-# Koloq Assembly (NXA) Tutorial
+# Koloq Assembly (KQA) Tutorial
 
-A hands-on path through NXA, the assembly language of the Koloq virtual machine, from a
+A hands-on path through KQA, the assembly language of the Koloq virtual machine, from a
 program that only exits to a calculator made of several units, an actor and a library.
 
 ## How the lessons work
@@ -76,6 +76,6 @@ arrays, strings and actors have their own instructions.
 
 ## Reference
 
-- [`doc/asm/guide/`](../guide/README.md): the NXA guide, its grammar in [appendix C](../guide/appendix-c-grammar.md).
+- [`doc/asm/guide/`](../guide/README.md): the KQA guide, its grammar in [appendix C](../guide/appendix-c-grammar.md).
 - [`doc/format/opcodes.md`](../../format/opcodes.md): every opcode, its operands and what
   it does; [`doc/format/kqx.md`](../../format/kqx.md) part 6: the instruction forms.

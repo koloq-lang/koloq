@@ -1,7 +1,7 @@
 # Lesson 15: Methods, Direct Calls and Virtual Calls
 
 In lesson 14 the class `Player` was only data. Now you give a class behaviour: methods. In
-NXA a method is an ordinary function with a special name, `Class@method`, whose first
+KQA a method is an ordinary function with a special name, `Class@method`, whose first
 parameter is the object, `self`. You will call methods in two ways: **directly**, with
 `callk`, and **virtually**, with `callm`, which looks the method up in the object's class
 at run time.

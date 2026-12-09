@@ -217,7 +217,7 @@ unit_tests() {
 # fourth. A smaller machine folds them (fold_lanes, below).
 stage 3 unit "unit tests" unit_tests
 # The toolchain end to end (kqa, kql, kqvm) on tests/vm/kqa.
-stage 3 kqa "tests/vm/kqa assembled by kqa, linked by kql, run on kqvm" "$TESTS_DIR/asm/run_nxa_checks.sh"
+stage 3 kqa "tests/vm/kqa assembled by kqa, linked by kql, run on kqvm" "$TESTS_DIR/asm/run_kqa_checks.sh"
 # The programs of tests/lang/compiled compiled by kqc (kqtc.codegen), run on nvm.
 stage 3 compiled "tests/lang/compiled compiled by kqc, run on kqvm" "$TESTS_DIR/compiled/run_compiled_checks.sh"
 # The diagnostics of tests/lang/core, frozen on the native frontend.

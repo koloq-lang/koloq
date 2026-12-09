@@ -40,7 +40,7 @@ program and its output sit side by side, one above the other on a phone.
   with their licenses, into `fonts/`.
 - **The editor**: Tab and Shift+Tab indent and unindent, a new line keeps its indent, Ctrl+Enter
   (or Cmd+Enter) runs.
-- **Positions**: a position in `main.kq` that nxc or the VM writes (`main.kq:5:3`) is a link to
+- **Positions**: a position in `main.kq` that kqc or the VM writes (`main.kq:5:3`) is a link to
   that place; the line of each compile error, or where an exception was thrown, is marked.
 - **The examples** list names the example in the editor, and "Your program" once the editor
   holds something else.
@@ -54,10 +54,10 @@ Nothing is fetched from another site: every file is the site's own.
   (`Worker.terminate`) ends the VM and all its threads. That is how Stop, the time limits and
   the output limit work.
 - **The limits** are in `playground.js`:
-  - the heap per actor: 128M for nxc, 32M for the program;
+  - the heap per actor: 128M for kqc, 32M for the program;
   - the time: 60 s to compile, 20 s to run;
   - the output: 256 KB.
-- **nxc's heap.** Its launcher asks for 2G, more than a WebAssembly memory gives, so the page
+- **kqc's heap.** Its launcher asks for 2G, more than a WebAssembly memory gives, so the page
   always passes `--heap-size`.
 - **The share link** holds the source in the URL's fragment, compressed with deflate. A
   fragment is never sent to the server.
@@ -103,7 +103,7 @@ This builds the site, serves it, and opens it in each browser present, driven by
 In each browser it checks four things:
 - the source in the editor is coloured;
 - every example runs in the page and prints what the native VM prints with the same input;
-- a compile error shows nxc's diagnostic;
+- a compile error shows kqc's diagnostic;
 - Stop ends an endless loop.
 
 A browser that is missing prints its own SKIP line, which never counts as a pass. The check

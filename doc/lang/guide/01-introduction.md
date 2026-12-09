@@ -3,7 +3,7 @@
 Koloq is a statically typed, compiled programming language designed for the Koloq
 ecosystem. It combines a modern, expressive syntax with a strong type system,
 immutability by default, and first-class support for object-oriented and generic
-programming. Programs are compiled to **NXA** assembly and executed on the **Koloq
+programming. Programs are compiled to **KQA** assembly and executed on the **Koloq
 Virtual Machine (VM)**, which provides garbage collection, exception handling, and
 dynamic library loading.
 
@@ -14,12 +14,12 @@ Koloq is composed of several layers:
 | Layer | Description | File extensions |
 |-------|-------------|-----------------|
 | **Koloq** | High-level source language (this guide) | `.kq` |
-| **NXA** | Koloq Assembly, the textual low-level language | `.kqa` |
+| **KQA** | Koloq Assembly, the textual low-level language | `.kqa` |
 | **Object / Libraries** | Compiled, not-yet-linked artifacts and libraries | `.kqo`, `.kqs`, `.kqd` |
 | **Executable** | Linked program runnable by the VM | `.kqx` |
 | **Koloq VM** | Runtime that executes the bytecode | — |
 
-The `kqc` compiler translates `.kq` files into NXA, then assembles and links them into
+The `kqc` compiler translates `.kq` files into KQA, then assembles and links them into
 an executable (`.kqx`) or a module library (`.kqs` static / `.kqd` dynamic).
 
 ## 1.2 Key Features
@@ -66,7 +66,7 @@ kqc hello.kq -kqx hello.kqx
 | Extension | Description |
 |-----------|-------------|
 | `.kq` | Koloq source file |
-| `.kqa` | NXA assembly source file |
+| `.kqa` | KQA assembly source file |
 | `.kqo` | Object file (compiled, not linked) |
 | `.kqx` | Executable file |
 | `.kqs` | Static library / module |

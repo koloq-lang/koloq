@@ -1,19 +1,19 @@
 # Lesson 01: The Toolchain and Your First Program
 
-In this lesson you write the smallest NXA program that runs, and you push it through
+In this lesson you write the smallest KQA program that runs, and you push it through
 every tool of the chain: the assembler `kqa`, the linker `kql`, the virtual machine `kqvm`,
 the disassembler `kqdis`, and the debugger `koloq-dbg`.
 
 ## What you will learn
 
-- What NXA is and where it sits between Koloq source code and the virtual machine.
-- The shape of every NXA file: `.export`, `.text`, and functions declared with `.fn`.
+- What KQA is and where it sits between Koloq source code and the virtual machine.
+- The shape of every KQA file: `.export`, `.text`, and functions declared with `.fn`.
 - The two instructions of the day: `mov` and `halt`.
 - How to assemble (`.kqa` → `.kqo`), link (`.kqo` → `.kqx`), run, and disassemble.
 
 ## The idea
 
-NXA (Koloq Assembly) is the assembly language of the Koloq virtual machine. It is a
+KQA (Koloq Assembly) is the assembly language of the Koloq virtual machine. It is a
 *typed* assembly language: every value the machine handles lives in a **slot** of the
 current function's frame, every slot has a type, and the assembler uses those types to
 choose the exact machine instruction. The Koloq compiler `kqc` produces the same
@@ -22,7 +22,7 @@ instructions you will write by hand in this tutorial.
 A program goes through four stages:
 
 ```
- hello.kqa   NXA source text (you write this)
+ hello.kqa   KQA source text (you write this)
      │
      │  kqa   the assembler: checks the text, encodes the instructions
      ▼
@@ -33,7 +33,7 @@ A program goes through four stages:
  hello.kqx   an executable
      │
      ├──── kqvm    runs it
-     ├──── kqdis    prints it back as NXA text
+     ├──── kqdis    prints it back as KQA text
      └──── koloq-dbg  steps through it, instruction by instruction
 ```
 
@@ -49,7 +49,7 @@ somewhere, and that the entry point (`main` by default) exists and is exported.
 | `kqa` | `.kqa` | `.kqo` | the assembler |
 | `kql` | `.kqo`, `.kqs` | `.kqx`, `.kqs`, `.kqd` | the linker: executables, static libraries, dynamic libraries |
 | `kqvm` | `.kqx` | | the virtual machine |
-| `kqdis` | `.kqo`, `.kqx`, `.kqs`, `.kqd` | `.kqa` | the disassembler: an NXA listing of a binary |
+| `kqdis` | `.kqo`, `.kqx`, `.kqs`, `.kqd` | `.kqa` | the disassembler: a KQA listing of a binary |
 | `koloq-dbg` | `.kqx` | | the terminal debugger |
 
 ## Setting up your shell
@@ -175,7 +175,7 @@ kqa -s -o minimal.kqo minimal.kqa && kql minimal.kqo -o minimal.kqx -L $KOLOQ_ST
 
 ## Look inside with `kqdis`
 
-`kqdis` turns a binary back into NXA text:
+`kqdis` turns a binary back into KQA text:
 
 ```bash
 kqdis minimal.kqo -o minimal.kqa
@@ -205,7 +205,7 @@ Three things to notice:
 - `.frame 1` is the frame size the assembler computed: `main` touches one slot. You may
   write `.frame N` yourself (between the declarations and `.text`) to ask for a larger
   frame; `kqdis` writes it so that its listing assembles back to the same bytes.
-- The listing is valid NXA: you can feed it back to `kqa`.
+- The listing is valid KQA: you can feed it back to `kqa`.
 
 With `-g`, `kqa` records which source line produced each instruction, and `kqdis -s` prints
 those lines above the code:

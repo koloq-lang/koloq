@@ -84,7 +84,7 @@ Profiles puts each line's change in the margin`)*
 
 *(tested by `V/Profile Program on a .kqx: koloq-prof runs it, the profile is written and read
 back`, `V/Profile Program on the package: koloq profile builds the release, the profile in the
-target directory`, `V/nxpkg profile: release by default, the settings passed on, the program's
+target directory`, `V/koloq profile: release by default, the settings passed on, the program's
 arguments after --`, `V/the settings choose koloq-prof's mode: sampled by default, instrumented, a
 timeline instruments`)*
 

@@ -551,13 +551,13 @@ You now know the whole language of the Koloq VM: functions and their frames, slo
 their types, the typed opcodes the assembler picks, objects, arrays, exceptions, actors,
 natives, dynamic libraries and C calls. For reference:
 
-- [`doc/asm/guide/`](../guide/README.md): the NXA guide, its grammar in [appendix C](../guide/appendix-c-grammar.md).
+- [`doc/asm/guide/`](../guide/README.md): the KQA guide, its grammar in [appendix C](../guide/appendix-c-grammar.md).
 - [`doc/format/opcodes.md`](../../format/opcodes.md): every opcode, its operands and
   what it does; [`doc/format/kqx.md`](../../format/kqx.md) (its part 6) gives the
   instruction forms, and `kqo.md`, `kqs.md`, `kqd.md`, `rtti.md` beside it describe the
   binary files.
 - [`doc/lang/guide/`](../../lang/guide/): Koloq. Compile a few lines with
   `kqc` and read them back with `kqdis`: it is the quickest way to see how any construct is
-  written in NXA.
+  written in KQA.
 
 Back to the [table of contents](README.md).
