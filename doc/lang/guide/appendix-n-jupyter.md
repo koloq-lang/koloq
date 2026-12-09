@@ -11,7 +11,7 @@ on the protocol of `koloq-repl --json`, not on the toolchain's sources.
 ## N.1 Installing it
 
 The kernel needs a Koloq kit -- the kit, not Koloq Runtime alone, since it runs `koloq-repl`
--- of build 32 or later, on macOS or Linux, and Python 3.9 or later with Jupyter. Install the
+-- of build 32 or later, on macOS or Linux, and Python 3.10 or later with Jupyter. Install the
 kit first ([koloq.org/install](https://koloq.org/install)), so that `koloq-repl` is on the
 `PATH`; then, in the Python environment that runs Jupyter:
 
