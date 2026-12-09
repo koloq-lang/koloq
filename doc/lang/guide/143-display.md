@@ -71,7 +71,7 @@ printf '%s\n' '{"id": 1, "entry": "import display"}' \
 {"id":2,"kind":"statement",...,"displays":[{"data":{"text/html":"<b>hi</b>","text/plain":"hi"},"metadata":{}}],"duration_ms":...}
 ```
 
-The Koloq kernel for Jupyter passes each record on as it is. Another host -- a tool that runs
+The [Koloq kernel for Jupyter](appendix-n-jupyter.md) passes each record on as it is. Another host -- a tool that runs
 programs and shows their output -- takes the same channel: set `KOLOQ_DISPLAY` to a file before
 starting the program, and read the lines it appended.
 
