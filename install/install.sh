@@ -20,6 +20,7 @@ Installs Koloq on macOS or Linux, for the current user, from a published build.
 
   curl -fsSL https://koloq.org/install.sh | sh
   sh install.sh [--version <b<N>|latest> | --pre] [--runtime] [--no-use] [--from <dir>] [--force]
+                 [--skills | --no-skills]
   sh install.sh --use <version> | --list | --uninstall <version>
 
 What it does:
@@ -34,7 +35,9 @@ What it does:
      versions live side by side), and makes it the version in use: ~/.koloq/bin holds a
      link to each of its commands (--no-use leaves the version in use as it is); another
      build of the same version already there is refused, unless --force replaces it;
-  5. links the kit's skills for coding agents (koloq skills install --user).
+  5. links the kit's skills for coding agents into ~/.claude/skills and ~/.agents/skills
+     (koloq skills install --user) -- not when KOLOQ_HOME is set: then nothing is written
+     outside it; --skills links them anyway, --no-skills never.
 A kit needs no variable: its VM finds its files from its own path.
 
 --use <version> switches the commands of ~/.koloq/bin, and the skills linked into an
@@ -42,7 +45,8 @@ installed version, to an installed version; --list shows the installed versions;
 --uninstall <version> removes one (and the links to it; the skills linked into it then
 come from the version in use, or are removed) -- never koloq's store (~/.koloq/store).
 
-KOLOQ_HOME (default ~/.koloq) moves everything; KOLOQ_RELEASES (default the project's
+KOLOQ_HOME (default ~/.koloq) moves everything the script writes, and keeps it there: the
+skills are not linked outside it unless --skills says so. KOLOQ_RELEASES (default the project's
 GitHub releases) and --from <dir> (a directory holding SHA256SUMS and the archives) take
 the files elsewhere.
 USAGE
@@ -58,6 +62,10 @@ USE=1
 FROM=""
 FORCE=0
 REQUIRE_SIG=0
+# The skills for coding agents live outside the home (~/.claude, ~/.agents): linked unless a
+# KOLOQ_HOME of its own keeps the install inside it, or --no-skills; --skills links them anyway.
+SKILLS=1
+[ -n "${KOLOQ_HOME:-}" ] && SKILLS=home
 ACTION=install
 ARG=""
 while [ $# -gt 0 ]; do
@@ -69,6 +77,8 @@ while [ $# -gt 0 ]; do
         --from) FROM="${2:?--from needs a directory}"; shift ;;
         --require-signature) REQUIRE_SIG=1 ;;
         --force) FORCE=1 ;;
+        --skills) SKILLS=1 ;;
+        --no-skills) SKILLS=0 ;;
         --use) ACTION=use; ARG="${2:?--use needs a version}"; shift ;;
         --uninstall) ACTION=uninstall; ARG="${2:?--uninstall needs a version}"; shift ;;
         --list) ACTION=list ;;
@@ -268,9 +278,11 @@ say "koloq: installed $V in $TOOLCHAINS/$V"
 
 if [ "$USE" = 1 ]; then
     use_version "$V"
-    if [ "$RUNTIME" = 0 ]; then
+    if [ "$RUNTIME" = 0 ] && [ "$SKILLS" = 1 ]; then
         "$TOOLCHAINS/$V/bin/koloq" skills install --user >/dev/null 2>&1 &&
             say "koloq: the skills for coding agents are linked" || true
+    elif [ "$RUNTIME" = 0 ] && [ "$SKILLS" = home ]; then
+        say "koloq: KOLOQ_HOME is set: nothing written outside it, the skills for coding agents are not linked (--skills links them into ~/.claude/skills and ~/.agents/skills)"
     fi
     case ":$PATH:" in
         *":$BIN:"*) ;;

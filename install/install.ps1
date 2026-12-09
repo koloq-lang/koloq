@@ -6,6 +6,7 @@
 #   irm https://koloq.org/install.ps1 | iex
 #   & ([scriptblock]::Create((irm https://koloq.org/install.ps1))) -Version b18 -Runtime
 #   install.ps1 [-Version <b<N>|latest> | -Pre] [-Runtime] [-NoUse] [-NoModifyPath] [-From <dir>] [-Force]
+#               [-Skills | -NoSkills]
 #   install.ps1 -Use <version> | -List | -Uninstall <version>
 #
 # What it does:
@@ -21,7 +22,9 @@
 #      is; another build of the same version already there is refused, unless -Force
 #      replaces it). ~\.koloq\toolchain\bin, then ~\.koloq\bin, where kqapp installs the user's
 #      commands, go on the user's PATH (-NoModifyPath leaves it);
-#   5. links the kit's skills for coding agents (koloq skills install --user).
+#   5. links the kit's skills for coding agents into ~\.claude\skills and ~\.agents\skills
+#      (koloq skills install --user) -- not when KOLOQ_HOME is set: then no file is written
+#      outside it; -Skills links them anyway, -NoSkills never.
 # A kit needs no variable: its VM finds its files from its own path, junctions resolved.
 #
 # -Use <version> points ~\.koloq\toolchain, and the skills that come from an installed
@@ -29,7 +32,9 @@
 # removes one (and the junction when it was the one in use; the skills that came from it then
 # come from the version in use, or are removed) -- never koloq's store (~\.koloq\store).
 #
-# KOLOQ_HOME (default ~\.koloq) moves everything; KOLOQ_RELEASES (default the project's
+# KOLOQ_HOME (default ~\.koloq) moves every file the script writes, and keeps them there: the
+# skills are not linked outside it unless -Skills says so (the user's PATH is still updated,
+# unless -NoModifyPath). KOLOQ_RELEASES (default the project's
 # GitHub releases) and -From <dir> (a directory holding SHA256SUMS and the archives) take
 # the files elsewhere. Windows PowerShell 5.1 or PowerShell 7.
 #########################################################################################
@@ -45,7 +50,9 @@ param(
     [string]$Use = '',
     [string]$Uninstall = '',
     [switch]$List,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$Skills,
+    [switch]$NoSkills
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
@@ -367,9 +374,14 @@ try {
 
     if (-not $NoUse) {
         Use-Version $V
-        if (-not $Runtime) {
+        # The skills live outside the home (~\.claude, ~\.agents): linked unless a KOLOQ_HOME of
+        # its own keeps the install inside it, or -NoSkills; -Skills links them anyway.
+        $linkSkills = (-not $NoSkills) -and ($Skills -or -not $env:KOLOQ_HOME)
+        if (-not $Runtime -and $linkSkills) {
             & (Join-Path $dest 'bin\koloq.exe') skills install --user *> $null
             if ($LASTEXITCODE -eq 0) { Say 'the skills for coding agents are linked' }
+        } elseif (-not $Runtime -and -not $NoSkills) {
+            Say 'KOLOQ_HOME is set: no file written outside it, the skills for coding agents are not linked (-Skills links them into ~\.claude\skills and ~\.agents\skills)'
         }
         Add-ToPath
     }

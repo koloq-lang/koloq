@@ -23,7 +23,9 @@
 # Both, as install/install.sh puts them in use (not under Windows): its commands linked,
 # an application installed by kqapp -- with a dynamic library of its own -- reads a character's
 # name, a named time zone and a language's dates with no variable; a file of ~/.koloq/bin that
-# is not a link of the script's is kept; the help, from a pipe.
+# is not a link of the script's is kept; the help, from a pipe. The kit installed from an
+# archive with a KOLOQ_HOME of its own writes nothing outside it, its skills not linked but with
+# --skills.
 #
 # The development environment's bin/ and the suite's own tools are taken off PATH, and
 # koloq's store and kqapp's installs go to the work directory.
@@ -210,6 +212,33 @@ install_sh_checks() {
     check "$label: install.sh --help from a pipe" "--uninstall <version>" "${run[@]}" sh -c 'cat "$1" | sh -s -- --help' sh "$sh"
 }
 
+# install_home_checks <kit dir>: the kit installed by install.sh from an archive (--from) with a
+# KOLOQ_HOME of its own: nothing is written outside it, the skills are not linked, and
+# --skills links them anyway.
+install_home_checks() {
+    local kit="$1" home="$WORK/inst-home" other="$WORK/inst-elsewhere" arc="$WORK/inst-from" sh="$REPO_ROOT/install/install.sh" t
+    # The target install.sh finds for this machine (its own rule).
+    case "$(uname -s)" in
+        Darwin) t=macos-universal ;;
+        *) case "$(uname -m)" in aarch64|arm64) t=linux-arm64 ;; *) t=linux-x86_64 ;; esac
+           case "$(ldd --version 2>&1)" in *musl*) t="$t-musl" ;; esac ;;
+    esac
+    local name="koloq-9.9.9-$t"
+    rm -rf "$arc" "$home" "$other"
+    mkdir -p "$arc/$name" "$home"
+    cp -R "$kit/." "$arc/$name/"
+    (cd "$arc" && tar -czf "$name.tar.gz" "$name" && rm -rf "${arc:?}/$name" &&
+        { sha256sum "$name.tar.gz" 2>/dev/null || shasum -a 256 "$name.tar.gz"; } > SHA256SUMS)
+    local run=(env -u KOLOQ_INSTALL_ROOT HOME="$home" KOLOQ_HOME="$other")
+    check "kit: install.sh with KOLOQ_HOME links no skill" "the skills for coding agents are not linked" \
+        "${run[@]}" sh "$sh" --from "$arc"
+    check "kit: install.sh with KOLOQ_HOME writes nothing outside it" "outside KOLOQ_HOME: 0 file(s), installed: 9.9.9" \
+        "${run[@]}" sh -c 'echo "outside KOLOQ_HOME: $(find "$HOME" -mindepth 1 | wc -l | tr -d " ") file(s), installed: $(cat "$KOLOQ_HOME/current")"'
+    check "kit: install.sh --skills links them anyway" "the skills for coding agents are linked" \
+        "${run[@]}" sh "$sh" --from "$arc" --skills
+    check "kit: the skills linked into ~/.claude/skills" "koloq-syntax" "${run[@]}" ls "$home/.claude/skills"
+}
+
 EXPECTED=0
 if [ "${KIT_RUNTIME:-0}" = 1 ]; then
     runtime_checks "$SRC"
@@ -228,7 +257,8 @@ else
             if [ "$WINDOWS" = 0 ]; then
                 install_sh_checks "runtime" "${RT%/}"
                 install_sh_checks "kit" "$WORK/Koloq kit é"
-                EXPECTED=$((EXPECTED + 12))
+                install_home_checks "$WORK/Koloq kit é"
+                EXPECTED=$((EXPECTED + 16))
             fi
         else
             echo "FAILED kit: dist.sh --runtime:"; tail -5 "$WORK/dist.log" | sed 's/^/    /'
