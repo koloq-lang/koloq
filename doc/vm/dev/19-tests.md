@@ -46,13 +46,13 @@ a `&` ignore SIGINT, which some cases test).
 check concern), `--step` (N2, what is not pushed yet) and no option (N3, everything). The
 `koloq-checks` skill of the Koloq repository says which one to run when. It does four things.
 
-1. **It copies the tree** (`nx_snapshot_exec`): `rsync` of the tree, without `.git`, and of
+1. **It copies the tree** (`kq_snapshot_exec`): `rsync` of the tree, without `.git`, and of
    the standard library into a directory reused from one run to the next
    (`KOLOQ_GATE_SNAPSHOT`, by default under `TMPDIR`). Everything runs in the copy, with
    its compiler, its tools and its VMs. The working tree can keep changing: the result is
    that of the tree at launch time. Only one verification at a time per copy.
 2. **It checks the environment**: the installed tools are not older than their sources
-   (`build/nxc_choice.sh`, otherwise it stops at once), the version each tool reports
+   (`build/kqc_choice.sh`, otherwise it stops at once), the version each tool reports
    is that of `VERSION` (`build/version.sh check`), the development environment script
    is sound (`tests/devenv/check_devenv.sh`).
 3. **It runs the native suite** (`toolchain/tests/run_tests.sh`, which receives
@@ -90,7 +90,7 @@ them.
 
 One binary per subsystem. Each file `tests/test_xxx.c` has a `main()` that calls a series
 of `test_…()` functions; each one builds its state by hand (`kqvm_mem_t`, RTTI table,
-`kqvm_cpu_t`, and for the VM an `kqvm_prog_t` whose functions have their words, their K[] and
+`kqvm_cpu_t`, and for the VM a `kqvm_prog_t` whose functions have their words, their K[] and
 their tables) and checks with `assert` or with a failure counter. A failure returns a
 non-zero exit code. `tests/kqvm_test_support.h` provides portable temporary files and
 directories.
@@ -107,7 +107,7 @@ directories.
 `make test` builds and runs these 38 binaries. `make tsan2` builds under ThreadSanitizer,
 in `bin/tsan2/`, the five threaded actor tests (`sched`, `timers`, `pool`, `supervision`,
 `hooks`) and runs them; it is an on-demand target. The VM tests use no `.kqx` file: they
-build an `kqvm_prog_t` in memory (except `test_vm_loader`, which writes the bytes of a
+build a `kqvm_prog_t` in memory (except `test_vm_loader`, which writes the bytes of a
 file).
 
 **Two build systems, the same source list.**

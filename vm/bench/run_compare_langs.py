@@ -14,14 +14,14 @@ import json, os, platform, re, shutil, statistics, subprocess, sys, time
 from pathlib import Path
 
 CMP = Path(__file__).resolve().parent / "programs" / "compare"
-NVM = shutil.which("kqvm") or sys.exit("kqvm not on PATH")
+KQVM = shutil.which("kqvm") or sys.exit("kqvm not on PATH")
 PROTO = Path(__file__).resolve().parent.parent / "bin" / "kqvm_proto"
 # BETA_ROOT: another installed toolchain (a devenv: bin/kqc, bin/kqvm, lib), compiled and run as a
 # column of its own, "beta" (for instance the devenv of a published beta, to compare VMs)
 BETA = Path(os.environ["BETA_ROOT"]) if os.environ.get("BETA_ROOT") else None
 TIME = "/usr/bin/time"
 TIME_FLAG = "-l" if platform.system() == "Darwin" else "-v"
-NXC = shutil.which("kqc") or sys.exit("kqc not on PATH")
+KQC = shutil.which("kqc") or sys.exit("kqc not on PATH")
 JAVA = os.environ.get("JAVA", "/opt/homebrew/opt/openjdk@21/bin/java")
 JAVAC = os.environ.get("JAVAC", "/opt/homebrew/opt/openjdk@21/bin/javac")
 LUA54 = os.environ.get("LUA54", "/opt/homebrew/opt/lua@5.4/bin/lua5.4")
@@ -46,7 +46,7 @@ def build(el, n, root=None):
     work.mkdir(parents=True, exist_ok=True)
     name = f"cmp_{el}_{n}"
     (work / f"{name}.kq").write_text((CMP / f"cmp_{el}.kq").read_text().replace("__N__", str(n)))
-    kqc, env = NXC, None
+    kqc, env = KQC, None
     if root is not None:
         kqc = str(root / "bin" / "kqc")
         env = dict(os.environ, KOLOQ_STD_LIB=str(root / "lib"), PATH=str(root / "bin") + os.pathsep + os.environ["PATH"])
@@ -82,9 +82,9 @@ def main():
     results = {}
     for el in SIZES:
         n = scaled(el, scale)
-        nxe = build(el, n)
+        kqx = build(el, n)
         cmds = {
-            "kqvm": [NVM, "--heap-size", "512M", nxe],
+            "kqvm": [KQVM, "--heap-size", "512M", kqx],
             "cpython": [PY, str(CMP / f"cmp_{el}.py"), str(n)],
             "lua5.4": [LUA54, str(CMP / f"cmp_{el}.lua"), str(n)],
             "lua5.5": [LUA55, str(CMP / f"cmp_{el}.lua"), str(n)],

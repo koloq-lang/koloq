@@ -110,14 +110,14 @@ if(WIN32)
     KQVM_TEST_FAKE_VM="$<TARGET_FILE:launcher_fake_vm>")
   add_test(NAME launcher_win32 COMMAND test_launcher_win32)
 
-  # kqvm-confine.exe, run for real: confine_probe_win32 in kqvm's place, then the real nvm.
+  # kqvm-confine.exe, run for real: confine_probe_win32 in kqvm's place, then the real kqvm.
   add_executable(confine_probe_win32 confine_probe_win32.c)
   target_link_libraries(confine_probe_win32 PRIVATE ws2_32)
   add_executable(test_confine_win32 test_confine_win32.c)
   target_compile_definitions(test_confine_win32 PRIVATE _CRT_SECURE_NO_WARNINGS
     KQVM_TEST_CONFINE="$<TARGET_FILE:kqvm-confine>"
     KQVM_TEST_PROBE="$<TARGET_FILE:confine_probe_win32>"
-    KQVM_TEST_NVM="$<TARGET_FILE:kqvm>")
+    KQVM_TEST_KQVM="$<TARGET_FILE:kqvm>")
   target_link_libraries(test_confine_win32 PRIVATE ws2_32 advapi32)
   add_dependencies(test_confine_win32 kqvm-confine confine_probe_win32 kqvm)
   add_test(NAME confine_win32 COMMAND test_confine_win32)

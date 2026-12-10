@@ -24,22 +24,22 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxruntimeschema.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-NVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
-export PATH="$BIN:$(dirname "$NVM"):$PATH"
+KQVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
+export PATH="$BIN:$(dirname "$KQVM"):$PATH"
 export KOLOQ_STD_LIB="$LIB"
 source "$REPO/toolchain/tests/lib/common.sh"
 
-PROG="$(nx_build_program "$HERE/runtime_schema.kq" "$LIB" "$WORK")" || {
+PROG="$(kq_build_program "$HERE/runtime_schema.kq" "$LIB" "$WORK")" || {
     echo "runtime schema: FAILED -- cannot build runtime_schema.kq"
     exit 1
 }
 mkdir -p "$WORK/cases"
-"$NVM" --descriptor-keys >"$WORK/keys.txt" || { echo "runtime schema: FAILED -- kqvm --descriptor-keys"; exit 1; }
+"$KQVM" --descriptor-keys >"$WORK/keys.txt" || { echo "runtime schema: FAILED -- kqvm --descriptor-keys"; exit 1; }
 status=0
-"$NVM" --heap-size 256M "$PROG" cases "$LIB" "$WORK/keys.txt" "$WORK/cases" "$REPO/tests/lang/modules/time/data/spans.txt" || status=1
+"$KQVM" --heap-size 256M "$PROG" cases "$LIB" "$WORK/keys.txt" "$WORK/cases" "$REPO/tests/lang/modules/time/data/spans.txt" || status=1
 # One VM for every file of a kind; a refusal is an answer, not a failure of the step.
-xargs "$NVM" --check-descriptor <"$WORK/cases/descriptors.txt" >"$WORK/vm_descriptors.txt"
-xargs "$NVM" --check-runtime-config <"$WORK/cases/configs.txt" >"$WORK/vm_configs.txt"
-"$NVM" --heap-size 256M "$PROG" compare "$LIB" "$WORK/cases" "$WORK/vm_descriptors.txt" "$WORK/vm_configs.txt" || status=1
+xargs "$KQVM" --check-descriptor <"$WORK/cases/descriptors.txt" >"$WORK/vm_descriptors.txt"
+xargs "$KQVM" --check-runtime-config <"$WORK/cases/configs.txt" >"$WORK/vm_configs.txt"
+"$KQVM" --heap-size 256M "$PROG" compare "$LIB" "$WORK/cases" "$WORK/vm_descriptors.txt" "$WORK/vm_configs.txt" || status=1
 [ $status -eq 0 ] || echo "runtime schema: FAILED"
 exit $status

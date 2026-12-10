@@ -1009,7 +1009,7 @@ extern kqvm_nested_call_fn kqvm_nested_call_hook;
 
 /* Loads (or shares) the `.kqd` named `name` and runs its init once, nested
  * on this CPU -- DL_OPEN and lang.dynlib.load. `*out_status` receives the
- * load status (an kqvm_dynlib_status_t) and `*out_id` the handle id when it
+ * load status (a kqvm_dynlib_status_t) and `*out_id` the handle id when it
  * is KQVM_DYNLIB_OK. Returns 0 only when the init faulted or halted (see
  * cpu->status); a load that merely failed returns 1 with its status. */
 int kqvm_cpu_dynlib_open(kqvm_cpu_t* cpu, const char* name, uint32_t* out_id, int* out_status);

@@ -145,7 +145,7 @@ null function value.
 ## 2.2 `kqvm_val_t`: the runtime's value
 
 The shared runtime (natives, syscalls, deep copy, transfers between actors, memory
-codec) passes values as an `kqvm_val_t`:
+codec) passes values as a `kqvm_val_t`:
 
 ```c
 typedef struct kqvm_val {
@@ -180,9 +180,9 @@ them.
 `kqvm_primitive_size(type)` little-endian bytes with sign extension, `kqvm_val_encode`
 writes them back. All typed memory reads and writes go through them (2.6).
 
-**From a slot to an `kqvm_val_t`.** `kqvm_vm_val_of` and `kqvm_vm_slot_of` (`cpu.c`) convert
+**From a slot to a `kqvm_val_t`.** `kqvm_vm_val_of` and `kqvm_vm_slot_of` (`cpu.c`) convert
 one into the other. The only difference in contents is `float32`: a slot keeps it widened
-to `double`, an `kqvm_val_t` as a `float`. A composite by value has no `kqvm_val_t` form of
+to `double`, a `kqvm_val_t` as a `float`. A composite by value has no `kqvm_val_t` form of
 its own: the runtime receives it **by the address of its bytes**, tagged with its type
 (2.3).
 
@@ -408,7 +408,7 @@ Each actor has its own `kqvm_mem_t`: private heap and stack region, collected
 independently. The globals, however, are **a single mutable region**: a write by one
 actor is seen by the others. The code of an actor class does not access them directly
 (`kqc` refuses it, [15](15-actors.md)): an actor reaches them through the ordinary
-functions it calls. `kqvm_run` (`main.c`) builds an `kqvm_globals_t` view on the bytes
+functions it calls. `kqvm_run` (`main.c`) builds a `kqvm_globals_t` view on the bytes
 `[0, heap_base)` of the root arena, without a copy:
 
 ```c

@@ -26,7 +26,7 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; `regression/…
    `regression/lcg__an_isfrom_constraint_on_classes`)*
 2. `interface` is a keyword where a declaration starts with it, a name everywhere else. An
    interface may be exported (`export interface Shape`), as a class may. *(tested by
-   `core/interface_forms`, `code/20_nx_interface_module`)*
+   `core/interface_forms`, `code/20_kq_interface_module`)*
 3. An interface is never created: `Shape()` is `KQC-E322`. It has no constructor, and a class
    that implements one calls no constructor of it. *(tested by `core/interface_errors`)*
 
@@ -64,8 +64,8 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; `regression/…
    through a class it extends (`class Square extends Base implements Named`, `name` in
    `Base`) is virtual in that class too, when it is compiled with it. A library records the
    method as virtual in its metadata, so a program that extends the class redefines it with
-   `override`. *(tested by `core/interface_rules_errors`, `code/21_nx_interface_import`,
-   `code/22_nx_interface_nxd_import`, `regression/interface_relays__a_library_method_virtual_by_rule`)*
+   `override`. *(tested by `core/interface_rules_errors`, `code/21_kq_interface_import`,
+   `code/22_kq_interface_kqd_import`, `regression/interface_relays__a_library_method_virtual_by_rule`)*
 4. **The relay.** When the class that gives the method is **already compiled** -- a library,
    `.kqs` or `.kqd`, or another unit of the program -- and its method is not virtual, the
    class that names the interface gets a **relay**: a public virtual method of the same name,
@@ -204,8 +204,8 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; `regression/…
 1. A library exports an interface, generic or not, and the classes that implement it; a
    program implements a library's interface, calls a library's class through it, and
    extends a library's class that implements one, whether the library is linked as a `.kqs`
-   or loaded as a `.kqd`. *(tested by `code/21_nx_interface_import`,
-   `code/22_nx_interface_nxd_import`, `regression/interface_relays__a_base_in_a_static_library`,
+   or loaded as a `.kqd`. *(tested by `code/21_kq_interface_import`,
+   `code/22_kq_interface_kqd_import`, `regression/interface_relays__a_base_in_a_static_library`,
    `regression/interface_relays__a_base_in_a_dynamic_library`)*
 2. The extensions of a type are kept per type, not per name: a type of the program named as
    one of a library has extensions of its own. *(tested by

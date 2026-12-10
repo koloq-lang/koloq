@@ -497,8 +497,8 @@ static char* kqvm_ffi_buf_add_string(kqvm_cpu_t* cpu, kqvm_ffi_buf_t* b, uint64_
     return copy;
 }
 
-/* Koloq bytes at `nx_addr` -> C ABI bytes at `cbuf`, for `type_id`. */
-static int kqvm_ffi_nx_to_c(kqvm_cpu_t* cpu, uint64_t nx_addr, kqvm_type_id_t type_id,
+/* Koloq bytes at `kq_addr` -> C ABI bytes at `cbuf`, for `type_id`. */
+static int kqvm_ffi_kq_to_c(kqvm_cpu_t* cpu, uint64_t kq_addr, kqvm_type_id_t type_id,
                             uint8_t* cbuf, kqvm_ffi_buf_t* owner, int depth) {
     if (depth > KQVM_FFI_MAX_STRUCT_DEPTH) {
         return 0;
@@ -507,7 +507,7 @@ static int kqvm_ffi_nx_to_c(kqvm_cpu_t* cpu, uint64_t nx_addr, kqvm_type_id_t ty
     if (kqvm_ffi_prim_size_align(type_id, &psz, &pal)) {
         if (type_id == KQVM_TYPE_STRING) {
             uint64_t str_addr;
-            memcpy(&str_addr, kqvm_mem_ptr(cpu->mem, nx_addr), sizeof(str_addr));
+            memcpy(&str_addr, kqvm_mem_ptr(cpu->mem, kq_addr), sizeof(str_addr));
             char* copy = kqvm_ffi_buf_add_string(cpu, owner, str_addr);
             if (copy == NULL) {
                 return 0;
@@ -515,7 +515,7 @@ static int kqvm_ffi_nx_to_c(kqvm_cpu_t* cpu, uint64_t nx_addr, kqvm_type_id_t ty
             memcpy(cbuf, &copy, sizeof(copy));
             return 1;
         }
-        memcpy(cbuf, kqvm_mem_ptr(cpu->mem, nx_addr), psz);
+        memcpy(cbuf, kqvm_mem_ptr(cpu->mem, kq_addr), psz);
         return 1;
     }
     const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, type_id);
@@ -523,11 +523,11 @@ static int kqvm_ffi_nx_to_c(kqvm_cpu_t* cpu, uint64_t nx_addr, kqvm_type_id_t ty
         return 0;
     }
     for (uint32_t i = 0; i < desc->field_count; i++) {
-        int64_t nx_off;
+        int64_t kq_off;
         uint32_t c_off, c_sz;
-        if (!kqvm_rtti_own_field_offset(cpu->rtti, desc, i, &nx_off) ||
+        if (!kqvm_rtti_own_field_offset(cpu->rtti, desc, i, &kq_off) ||
             !kqvm_ffi_c_field_offset(cpu, desc, i, &c_off, &c_sz) ||
-            !kqvm_ffi_nx_to_c(cpu, nx_addr + (uint64_t)nx_off, desc->fields[i].type_id,
+            !kqvm_ffi_kq_to_c(cpu, kq_addr + (uint64_t)kq_off, desc->fields[i].type_id,
                               cbuf + c_off, owner, depth + 1)) {
             return 0;
         }
@@ -535,14 +535,14 @@ static int kqvm_ffi_nx_to_c(kqvm_cpu_t* cpu, uint64_t nx_addr, kqvm_type_id_t ty
     return 1;
 }
 
-/* C ABI bytes -> Koloq bytes at `nx_addr`.
+/* C ABI bytes -> Koloq bytes at `kq_addr`.
  *
- * `nx_addr` must already be ZEROED and reachable by the GC before this runs:
+ * `kq_addr` must already be ZEROED and reachable by the GC before this runs:
  * a `string` field allocates, and a collection in the middle would otherwise
  * scan the fields not yet written as if they held real references.
  */
-static int kqvm_ffi_c_to_nx(kqvm_cpu_t* cpu, const uint8_t* cbuf, kqvm_type_id_t type_id,
-                            uint64_t nx_addr, int depth) {
+static int kqvm_ffi_c_to_kq(kqvm_cpu_t* cpu, const uint8_t* cbuf, kqvm_type_id_t type_id,
+                            uint64_t kq_addr, int depth) {
     if (depth > KQVM_FFI_MAX_STRUCT_DEPTH) {
         return 0;
     }
@@ -553,10 +553,10 @@ static int kqvm_ffi_c_to_nx(kqvm_cpu_t* cpu, const uint8_t* cbuf, kqvm_type_id_t
             memcpy(&cstr, cbuf, sizeof(cstr));
             uint64_t addr = kqvm_cpu_alloc_string_result(cpu, (cstr != NULL) ? cstr : "",
                                                          (cstr != NULL) ? strlen(cstr) : 0);
-            memcpy(kqvm_mem_ptr(cpu->mem, nx_addr), &addr, sizeof(addr));
+            memcpy(kqvm_mem_ptr(cpu->mem, kq_addr), &addr, sizeof(addr));
             return 1;
         }
-        memcpy(kqvm_mem_ptr(cpu->mem, nx_addr), cbuf, psz);
+        memcpy(kqvm_mem_ptr(cpu->mem, kq_addr), cbuf, psz);
         return 1;
     }
     const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, type_id);
@@ -564,12 +564,12 @@ static int kqvm_ffi_c_to_nx(kqvm_cpu_t* cpu, const uint8_t* cbuf, kqvm_type_id_t
         return 0;
     }
     for (uint32_t i = 0; i < desc->field_count; i++) {
-        int64_t nx_off;
+        int64_t kq_off;
         uint32_t c_off, c_sz;
-        if (!kqvm_rtti_own_field_offset(cpu->rtti, desc, i, &nx_off) ||
+        if (!kqvm_rtti_own_field_offset(cpu->rtti, desc, i, &kq_off) ||
             !kqvm_ffi_c_field_offset(cpu, desc, i, &c_off, &c_sz) ||
-            !kqvm_ffi_c_to_nx(cpu, cbuf + c_off, desc->fields[i].type_id,
-                              nx_addr + (uint64_t)nx_off, depth + 1)) {
+            !kqvm_ffi_c_to_kq(cpu, cbuf + c_off, desc->fields[i].type_id,
+                              kq_addr + (uint64_t)kq_off, depth + 1)) {
             return 0;
         }
     }
@@ -1164,7 +1164,7 @@ static int kqvm_native_ffi_marshal_struct(kqvm_cpu_t* cpu) {
      * scratch copy of its bytes is made before converting them
      * field by field. */
     if (entry.data == NULL || value.as.u64 == 0 ||
-        !kqvm_ffi_nx_to_c(cpu, value.as.u64, type_id, entry.data, &entry, 0)) {
+        !kqvm_ffi_kq_to_c(cpu, value.as.u64, type_id, entry.data, &entry, 0)) {
         kqvm_ffi_buf_free_fields(&entry);
         kqvm_ffi_write_failure(cpu, d0);
         return 1;
@@ -1198,9 +1198,9 @@ static int kqvm_native_ffi_unmarshal_struct(kqvm_cpu_t* cpu) {
         target = probe.element_type;
     }
     const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, target);
-    uint32_t nx_size = (desc != NULL) ? kqvm_rtti_type_size(cpu->rtti, target) : 0;
+    uint32_t kq_size = (desc != NULL) ? kqvm_rtti_type_size(cpu->rtti, target) : 0;
 
-    if (desc == NULL || desc->kind != KQVM_TDK_STRUCT || nx_size == 0) {
+    if (desc == NULL || desc->kind != KQVM_TDK_STRUCT || kq_size == 0) {
         kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT64, 0));
         return 1;
     }
@@ -1215,12 +1215,12 @@ static int kqvm_native_ffi_unmarshal_struct(kqvm_cpu_t* cpu) {
      * tagged OBJREF, the VM's own temporary root: an ADDRESS slot is opaque
      * to the collector, and the block would be swept under the
      * string fields' allocations. */
-    size_t scratch = kqvm_cpu_heap_alloc(cpu, target, nx_size);
+    size_t scratch = kqvm_cpu_heap_alloc(cpu, target, kq_size);
     if (scratch == 0) {
         kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT64, 0));
         return 1;
     }
-    memset(kqvm_mem_ptr(cpu->mem, scratch), 0, nx_size);
+    memset(kqvm_mem_ptr(cpu->mem, scratch), 0, kq_size);
     kqvm_native_write_stack(cpu, delta, kqvm_val_address(KQVM_TYPE_OBJREF, (uint64_t)scratch));
 
     pal_mutex_lock(g_kqvm_ffi_mutex);
@@ -1230,7 +1230,7 @@ static int kqvm_native_ffi_unmarshal_struct(kqvm_cpu_t* cpu) {
     pal_mutex_unlock(g_kqvm_ffi_mutex);
 
     if (ok && data != NULL) {
-        kqvm_ffi_c_to_nx(cpu, data, target, (uint64_t)scratch, 0);
+        kqvm_ffi_c_to_kq(cpu, data, target, (uint64_t)scratch, 0);
     }
     /* A miss leaves the zeroed T, defensively -- ffi.kq has already checked
      * ctype() and the type_id before calling here. */
@@ -1262,7 +1262,7 @@ static int kqvm_native_ffi_marshal_array(kqvm_cpu_t* cpu) {
     entry.is_array = 1;
     int ok = entry.data != NULL;
     for (uint32_t i = 0; i < view.size && ok; i++) {
-        ok = kqvm_ffi_nx_to_c(cpu, view.elements_off + (uint64_t)i * view.elem_size,
+        ok = kqvm_ffi_kq_to_c(cpu, view.elements_off + (uint64_t)i * view.elem_size,
                               view.element_type, entry.data + (size_t)i * esz, &entry, 0);
     }
     if (!ok) {
@@ -1325,7 +1325,7 @@ static int kqvm_native_ffi_unmarshal_array(kqvm_cpu_t* cpu) {
 
     for (uint32_t i = 0; i < length; i++) {
         kqvm_array_load(cpu, result.as.u64, &out);
-        if (!kqvm_ffi_c_to_nx(cpu, data + (size_t)i * esz, elem,
+        if (!kqvm_ffi_c_to_kq(cpu, data + (size_t)i * esz, elem,
                               out.elements_off + (uint64_t)i * out.elem_size, 0)) {
             break;
         }
@@ -1340,7 +1340,7 @@ static int kqvm_native_ffi_unmarshal_array(kqvm_cpu_t* cpu) {
  *
  * WHY THE THREAD GUARD. The handler drives THIS cpu's own pc/sp/fp registers,
  * which is only sound while the invoking OS thread is the one that was
- * running when the closure was built. An kqvm_cpu_t is a bare, unsynchronised
+ * running when the closure was built. A kqvm_cpu_t is a bare, unsynchronised
  * container -- every other concurrent unit in this VM (an actor) gets its own
  * PRIVATE cpu, never a shared one. A native library that dispatches the
  * callback from its own worker thread would therefore corrupt execution state

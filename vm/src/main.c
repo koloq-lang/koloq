@@ -630,7 +630,7 @@ static int kqvm_run(int argc, char** argv) {
     /* the heap given -- by --heap-size or KOLOQ_VM_HEAP_SIZE -- is the heap, smaller than the one the
      * program declares too; without one, the declared heap, else the VM's default (0: not given) */
     int heap_given = heap_from_flag || getenv("KOLOQ_VM_HEAP_SIZE") != NULL;
-    kqvm_load_status_t st = kqvm_load_nxe_file(&program, path, heap_given ? heap_size : 0, stack_size);
+    kqvm_load_status_t st = kqvm_load_kqx_file(&program, path, heap_given ? heap_size : 0, stack_size);
     if (st == KQVM_LOAD_ERR_BAD_ABI) {
         fprintf(stderr, "kqvm: %s: error[KQVM-E009]: ABI mismatch: the file was built for %s, this VM is %s\n",
                 path, program.abi, kqvm_abi_identity());
@@ -852,7 +852,7 @@ static int kqvm_run(int argc, char** argv) {
     actor_registry.wait_collect_wanted = kqvm_frozen_wait_collect_wanted;
     actor_registry.wait_collect = kqvm_frozen_wait_collect;
     actor_registry.wait_collect_arg = &cpu;
-    cpu.dynlibs = program.dynlibs;             /* the `.nxd` region's registry (NULL without one) */
+    cpu.dynlibs = program.dynlibs;             /* the `.kqd` region's registry (NULL without one) */
     cpu.debug = &program.debug;                /* the trace printer and the debugger resolve lines by word */
     cpu.actor_registry = &actor_registry;
     cpu.globals = &root_globals;

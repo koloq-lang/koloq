@@ -253,7 +253,7 @@ use the network whatever it says.
 
 ## 5.7 Downloading
 
-*(`T/kqp_download`)* How `koloq` and `kqapp` download a built package (an `kqp` source and its
+*(`T/kqp_download`)* How `koloq` and `kqapp` download a built package (a `kqp` source and its
 `mirrors`, an index's `[[versions.kqp]]`, an application `kqapp` runs or installs) or an
 index's source mirror (5.4 rule 7). An `ssh://` URL is fetched over SSH (rule 10); an
 `oci://` or `oci-layout:` address from a registry or a layout (5.11); the
@@ -287,7 +287,7 @@ other rules are those of HTTPS.
    MiB, else bytes). A small archive may decompress to far more than its size: decompressed
    whole, it would end the tool on the VM's `out of heap`.
 7. **Retries and mirrors.** A network error or a 5xx response is tried again twice, after
-   1 s then 4 s; a 4xx never is. The URLs of `urls` (5.4 rule 1), or an `kqp` source and
+   1 s then 4 s; a 4xx never is. The URLs of `urls` (5.4 rule 1), or a `kqp` source and
    its `mirrors` (2.4), are tried in order, the
    next one after the retries, after a 404, or after a wrong checksum; the last error
    names them all.
@@ -298,7 +298,7 @@ other rules are those of HTTPS.
    an error: `the environment's proxy: proxy https://…: an http:// URL is expected`.
    `git` reads the same variables itself for the clones.
 10. **SSH** *(`T/app_ssh`)*. An URL `ssh://[<user>@]<host>[:<port>]/<path>` names a file of
-    a machine reached over SSH, wherever a download URL is taken: an `kqp` source and its
+    a machine reached over SSH, wherever a download URL is taken: a `kqp` source and its
     `mirrors` (2.4), the `urls` of an index's `[[versions.kqp]]` (5.4 rule 1), an
     application `kqapp` runs or installs, an index's files for `kqapp` (`kqapp` 4.2).
     - **The path**: absolute, or under the remote home when it starts with `/~/`
@@ -391,7 +391,7 @@ other rules are those of HTTPS.
 ## 5.9 Whom a built package must be signed by
 
 *(rule 1 for the index's packages a build takes and for `kqapp`, rule 2 by `publish` and
-`index check`)* Besides the rules of 9.7 (an `kqp` source's
+`index check`)* Besides the rules of 9.7 (a `kqp` source's
 `signer`, the first key the lock keeps):
 
 1. **An index the machine requires signatures from**: `[index.<name>]` of
@@ -524,7 +524,7 @@ signature changes.
      and a digest, the digest wins and the tag is not read.
    - HTTPS only; HTTP for `localhost`, `127.0.0.1` and `::1` (the tests).
    - `docker.io` is reached at `registry-1.docker.io`; no `library/` is added.
-   - Wherever a download URL is taken: an `kqp` source and its `mirrors` (2.4), the `urls`
+   - Wherever a download URL is taken: a `kqp` source and its `mirrors` (2.4), the `urls`
      of a `[[versions.kqp]]` (5.4 rule 1), an application of `kqapp`. The trust is that of
      an `https://` URL: a checksum or a signer (5.9 rule 3, `kqapp` 2.1 rule 1).
 2. **What is stored.** A built package is an OCI image manifest (Image 1.1) whose
@@ -547,7 +547,7 @@ signature changes.
    manifest it is an error, never a replacement: `oci://ghcr.io/acme/zlog:1.4.0 already
    has a release build for koloq-1.0.0-beta.5+f7, with other bytes`. A tag that gives a
    manifest alone is read as an index of one build.
-4. **Which build is pulled.** With a checksum expected (the lock's, the index's, an `kqp`
+4. **Which build is pulled.** With a checksum expected (the lock's, the index's, a `kqp`
    source's, `--checksum`): the build whose layer has that digest, and no other (`…: no
    build whose archive is sha256:… (the index has: debug for koloq-…, release for
    koloq-…)`). Otherwise, the build of the runtime's ABI identity (the toolchain's for

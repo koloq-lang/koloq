@@ -66,7 +66,7 @@ used_by = ["app"]
      which one depends on the toolchain, not on the graph;
    - `resolved`: the full commit, for a path the same directory as `source`, for an
      `kqp` the same as `checksum`;
-   - `checksum`: `kqsum2:<64 hex>` (5.1), for an `kqp` `sha256:<64 hex>` of the archive;
+   - `checksum`: `kqsum2:<64 hex>` (5.1), for a `kqp` `sha256:<64 hex>` of the archive;
    - `dependencies`: its direct dependencies, `"<name> <version>"`, sorted by name;
    - `signer`, only for a package whose built package is signed (9.7 rule 4): the key the
      lock trusts for it, `ed25519:<hex>`;

@@ -25,20 +25,20 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxfrozen.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-NVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
-export PATH="$BIN:$(dirname "$NVM"):$PATH"
+KQVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
+export PATH="$BIN:$(dirname "$KQVM"):$PATH"
 export KOLOQ_STD_LIB="$LIB"
 source "$REPO/toolchain/tests/lib/common.sh"
 
 # The natives' catalog, from the source of native_name: one `0xID: return "name"` per native.
 sed -nE '/^export fn native_name/,/^}/ s/^[[:space:]]*(0x[0-9A-Fa-f]+): return "([^"]+)".*$/\1 \2/p' \
     "$REPO/toolchain/kqtc/format/natives/natives.kq" >"$WORK/natives.txt"
-DUMP="$(nx_build_program "$HERE/api_reference.kq" "$LIB" "$WORK")" || { echo "frozen references: FAILED -- cannot build api_reference"; exit 1; }
+DUMP="$(kq_build_program "$HERE/api_reference.kq" "$LIB" "$WORK")" || { echo "frozen references: FAILED -- cannot build api_reference"; exit 1; }
 mkdir -p "$WORK/api"
 for lib in "$LIB"/*.kqs; do
     name="$(basename "$lib" .kqs)"
     case "$name" in kqtc|base|actor) continue ;; esac   # the toolchain's library, the runtime's assembly
-    "$NVM" --heap-size 512M "$DUMP" "$lib" >"$WORK/api/$name.txt" 2>/dev/null || rm -f "$WORK/api/$name.txt"
+    "$KQVM" --heap-size 512M "$DUMP" "$lib" >"$WORK/api/$name.txt" 2>/dev/null || rm -f "$WORK/api/$name.txt"
 done
 
 if [ "${UPDATE:-0}" = 1 ]; then

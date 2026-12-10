@@ -444,7 +444,7 @@ static void prof_charge(uint64_t now) {
 
 /* KQVM_PROFILE_TIMELINE=<microseconds>: a frame that lasts at least that long is a span of the
  * timeline (its thread, its node, its start and length); -1 off. Every call would be too many
- * (25 million in an kqc build): the threshold keeps what a timeline shows. */
+ * (25 million in a kqc build): the threshold keeps what a timeline shows. */
 static int64_t prof_timeline_min = -2;
 
 static int64_t prof_timeline_threshold(void) {
@@ -728,7 +728,7 @@ static const kqvm_debug_t* prof_debug_of(const kqvm_vm_t* vm, const kqvm_fn_t* f
     const kqvm_prog_t* module = fn->module != NULL ? fn->module : vm->prog;
     if (module == NULL) return NULL;
     if (module->id == 0) return vm->cpu != NULL ? vm->cpu->debug : NULL;
-    /* a dynamic library's program (version 2): an kqvm_program_t around its kqvm_prog_t */
+    /* a dynamic library's program (version 2): a kqvm_program_t around its kqvm_prog_t */
     const kqvm_program_t* p = (const kqvm_program_t*)(const void*)((const char*)module - offsetof(kqvm_program_t, prog));
     return &p->debug;
 }
@@ -2016,7 +2016,7 @@ static void prof_write_json(prof_state_t* S, const char* path, const prof_thread
         }
         fprintf(f, "]");
     }
-    if (prof_heap_point_count > 0) {    /* the heap: its curve, the peak's contents (spec nxprof 3.8) */
+    if (prof_heap_point_count > 0) {    /* the heap: its curve, the peak's contents (spec kqprof 3.8) */
         fprintf(f, ",\n\"heap\":{\"collections\":[");
         for (size_t i = 0; i < prof_heap_point_count; i++) {
             const prof_heap_point_t* p = &prof_heap_points[i];
@@ -2052,7 +2052,7 @@ static void prof_write_json(prof_state_t* S, const char* path, const prof_thread
         }
         fprintf(f, "}");
     }
-    if (prof_frozen.blocks > 0) {        /* the frozen region: its blocks, their types, each freeze's site (spec nxprof 3.9) */
+    if (prof_frozen.blocks > 0) {        /* the frozen region: its blocks, their types, each freeze's site (spec kqprof 3.9) */
         fprintf(f, ",\n\"frozen\":{\"reserved_bytes\":%llu,\"used_bytes\":%llu,\"blocks\":%llu,\"bytes\":%llu,\"types\":[",
                 (unsigned long long)prof_frozen.reserved, (unsigned long long)prof_frozen.used,
                 (unsigned long long)prof_frozen.blocks, (unsigned long long)prof_frozen.bytes);
@@ -2109,7 +2109,7 @@ static void prof_write_json(prof_state_t* S, const char* path, const prof_thread
         fprintf(f, "}");
     }
     pal_free(roots);
-    if (prof_line_count > 0) {          /* sampled: the source lines (spec nxprof 3.7) */
+    if (prof_line_count > 0) {          /* sampled: the source lines (spec kqprof 3.7) */
         fprintf(f, ",\n\"files\":[");
         for (uint32_t i = 0; i < prof_file_count; i++) {
             fprintf(f, "%s{\"path\":", i == 0 ? "" : ",");

@@ -38,7 +38,7 @@ MIN_MACOS=12.0
 
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/nvm-release.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/kqvm-release.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 for pair in arm64:arm64-osx-koloq x86_64:x64-osx-koloq; do

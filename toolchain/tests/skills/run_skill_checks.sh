@@ -9,7 +9,7 @@
 # (a compiler or VM issue, named in doc/skills/README.md): when it is fixed, the transcript
 # changes, and the reference is regenerated -- as it is when a skill changes.
 #
-# Usage: run_skill_checks.sh <lib dir> <bin dir>   (nx_prepare_lib, nx_prepare_tools)
+# Usage: run_skill_checks.sh <lib dir> <bin dir>   (kq_prepare_lib, kq_prepare_tools)
 #        UPDATE=1 rewrites references/ (review the diff, say why in the commit)
 #        KQ_SKILLS_TIMEOUT=<s> how long one skill's session may take (default 1200: koloq-syntax,
 #        compiled entry by entry, takes over 600 s on a slow or loaded machine)

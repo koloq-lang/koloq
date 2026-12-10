@@ -84,8 +84,8 @@ hint to declare `source-dir = "."`.
    `.kqd`, deployed beside the program (6.11). Without `link`, its `.kqs` when it builds
    one, else its `.kqd` (as before). A dependency that does not build the kind asked is
    an error at build time.
-3. `tag`, `rev`, `branch` and `subdir` are refused with a `path`, a `version` or an `kqp`;
-   `checksum` is refused without an `kqp`; `mirrors` is refused without an `kqp` that is
+3. `tag`, `rev`, `branch` and `subdir` are refused with a `path`, a `version` or a `kqp`;
+   `checksum` is refused without a `kqp`; `mirrors` is refused without a `kqp` that is
    a URL, and must be a list of strings; `index` is refused without a `version`; a `git`
    dependency without exactly one of `tag`, `rev`, `branch` is refused. Both when the
    manifest is read, before any resolution.
@@ -181,7 +181,7 @@ library's.
    `tree`, `metadata`...) take every library of an unmarked `KOLOQ_STD_LIB` as standard.
    The **toolchain libraries** count as standard too: the toolchain's own packages that
    it installs in `KOLOQ_STD_LIB` with their package identity -- today `kqtc` (the
-   compiler as a library, `build/build_nxtc.sh`, identity `kqtc`). Their
+   compiler as a library, `build/build_kqtc.sh`, identity `kqtc`). Their
    identity carries no version: only their name is checked.
 3. **`false`**: importing a global library is an error, at the `import` (1.5), before
    `kqc` runs:

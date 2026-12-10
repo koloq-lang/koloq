@@ -190,7 +190,7 @@ then faults, if:
 
 Before the view, `len`, `cap`, `geti`, `seti`, `push` and `pop` test for a null handle and
 throw `koloq_null_pointer_exception`; the other array instructions fault on a null handle.
-The GC and the compaction, which do not need an `kqvm_cpu_t`, use the equivalent
+The GC and the compaction, which do not need a `kqvm_cpu_t`, use the equivalent
 `kqvm_rtti_array_read_header` (`kqvm_array_header_view_t`), without bounds checks.
 
 > **Trap.** A view is a snapshot. After any allocation that can collect or compact,

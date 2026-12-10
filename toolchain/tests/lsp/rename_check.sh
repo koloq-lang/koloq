@@ -10,7 +10,7 @@
 # members up by name -- its copies must still compile.
 #
 # Usage: rename_check.sh <program.kq> <dir>
-# Environment: RENAME_NXC (the kqc launcher), RENAME_NVM (the C VM), KOLOQ_STD_LIB.
+# Environment: RENAME_KQC (the kqc launcher), RENAME_KQVM (the C VM), KOLOQ_STD_LIB.
 # Prints one line: `ok <program> <n>`, `skip <program> <why>` or `MISMATCH <program> ...`.
 #########################################################################################
 
@@ -23,12 +23,12 @@ cd "$(dirname "$program")" || exit 1
 # build <source> <name>: the .kqx in $dir, 1 when it does not compile -- from the
 # source's directory: compilations side by side do not share one.
 build() {
-    (cd "$(dirname "$1")" && "$RENAME_NXC" "$1" -d "$dir/bin-$2" -l "$KOLOQ_STD_LIB" --kqx "$2.kqx" --clean-objects >"$dir/$2.build" 2>&1)
+    (cd "$(dirname "$1")" && "$RENAME_KQC" "$1" -d "$dir/bin-$2" -l "$KOLOQ_STD_LIB" --kqx "$2.kqx" --clean-objects >"$dir/$2.build" 2>&1)
 }
 
 # run <name>: its output and exit code, in $dir/<name>.run, with a time limit.
 run() {
-    perl -e 'alarm shift; exec @ARGV' 60 "$RENAME_NVM" "$dir/bin-$1/$1.kqx" >"$dir/$1.run" 2>&1 </dev/null
+    perl -e 'alarm shift; exec @ARGV' 60 "$RENAME_KQVM" "$dir/bin-$1/$1.kqx" >"$dir/$1.run" 2>&1 </dev/null
     echo "exit=$?" >>"$dir/$1.run"
 }
 

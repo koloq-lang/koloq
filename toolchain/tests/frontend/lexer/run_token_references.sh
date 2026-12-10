@@ -10,7 +10,7 @@
 # out: they change with every commit. A lexer change that moves a token of a frozen
 # file shows here first.
 #
-# Usage: run_token_references.sh <lib dir>   (kqtc.kqs and the stdlib, nx_prepare_lib)
+# Usage: run_token_references.sh <lib dir>   (kqtc.kqs and the stdlib, kq_prepare_lib)
 #        UPDATE=1 rewrites tests/lang/tokens.sha256 (review: which files changed, why)
 #########################################################################################
 set -uo pipefail
@@ -21,9 +21,9 @@ REFS="$REPO/tests/lang/tokens.sha256"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxtokref.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 source "$REPO/toolchain/tests/lib/common.sh"
-NVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
+KQVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
 
-DUMP="$(nx_build_program "$HERE/dump_tokens.kq" "$LIB" "$WORK")" || { echo "cannot build dump_tokens"; exit 1; }
+DUMP="$(kq_build_program "$HERE/dump_tokens.kq" "$LIB" "$WORK")" || { echo "cannot build dump_tokens"; exit 1; }
 
 sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi
@@ -36,7 +36,7 @@ find tests/lang/core/programs tests/lang/code/programs tests/vm/lang/programs -n
     | LC_ALL=C sort >"$WORK/files"
 while IFS= read -r f; do
     # 64M: the tokens of the largest program (290, 55 KB) do not fit in the VM's default heap
-    printf '%s  %s\n' "$("$NVM" --heap-size 64M "$DUMP" "$f" 2>&1 | sha256_of)" "$f"
+    printf '%s  %s\n' "$("$KQVM" --heap-size 64M "$DUMP" "$f" 2>&1 | sha256_of)" "$f"
 done <"$WORK/files" >"$WORK/now"
 
 if [ "${UPDATE:-0}" = 1 ]; then

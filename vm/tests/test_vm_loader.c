@@ -1,10 +1,10 @@
 /* test_vm_loader.c -- the .kqx loader (program.h).
  *
  * A small writer builds .kqx files in memory from a description
- * (doc/format/kqx.md and rtti.md); the tests load them with kqvm_load_nxe_bytes
+ * (doc/format/kqx.md and rtti.md); the tests load them with kqvm_load_kqx_bytes
  * and run them on kqvm, and check the refusals: a file of another major
  * version, another ABI identity, a truncated file. `test_vm_loader --write
- * <path>` writes the fib program for bin/nvm. Exit 0 = PASS.
+ * <path>` writes the fib program for bin/kqvm. Exit 0 = PASS.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,7 +65,7 @@ typedef struct fn_desc {
  * functions' words in order), an RTTI section with the names, no types, no
  * globals, the functions table of part 3 and an empty fields table. `abi` is the
  * identity written; `major` the version (2, or 1 to produce a refused file). */
-static buf_t write_nxe(const fn_desc_t* fns, unsigned fn_count, unsigned entry, const char* abi, uint8_t major) {
+static buf_t write_kqx(const fn_desc_t* fns, unsigned fn_count, unsigned entry, const char* abi, uint8_t major) {
     buf_t b = { NULL, 0, 0 };
     /* header */
     put_bytes(&b, "KQEX", 4);
@@ -198,7 +198,7 @@ static const fn_desc_t k_fns[] = { { "main", k_main, 7, KQVM_TYPE_INT64, 0, 5, k
 /* Loads `b`, runs it, returns the status; `*vm` keeps the entry window. */
 static kqvm_load_status_t load_and_run(const buf_t* b, kqvm_program_t* program, kqvm_cpu_t* cpu, kqvm_vm_t* vm,
                                       kqvm_status_t* run_status) {
-    kqvm_load_status_t st = kqvm_load_nxe_bytes(program, b->data, b->size, 1u << 20, 1u << 20);
+    kqvm_load_status_t st = kqvm_load_kqx_bytes(program, b->data, b->size, 1u << 20, 1u << 20);
     if (st != KQVM_LOAD_OK) {
         return st;
     }
@@ -228,7 +228,7 @@ static const uint32_t lib_make[] = {
 /* `compat`: a compatibility section of `compat_size` bytes, placed after the string pool and named
  * by a header of 144 bytes (NULL: the header of 136 bytes, without one); `blocks`: tagged blocks
  * appended to the RTTI section. */
-static buf_t write_nxd_with(const char* abi, uint8_t major, const uint32_t* code, const uint8_t* compat, size_t compat_size,
+static buf_t write_kqd_with(const char* abi, uint8_t major, const uint32_t* code, const uint8_t* compat, size_t compat_size,
                             const uint8_t* blocks, size_t blocks_size) {
     buf_t text = { NULL, 0, 0 }, rtti = { NULL, 0, 0 }, strs = { NULL, 0, 0 }, exps = { NULL, 0, 0 }, rel = { NULL, 0, 0 }, deps = { NULL, 0, 0 };
     for (unsigned i = 0; i < 5; i++) put_u32(&text, code[i]);
@@ -293,8 +293,8 @@ static buf_t write_nxd_with(const char* abi, uint8_t major, const uint32_t* code
     return f;
 }
 
-static buf_t write_nxd(const char* abi, uint8_t major, const uint32_t* code) {
-    return write_nxd_with(abi, major, code, NULL, 0, NULL, 0);
+static buf_t write_kqd(const char* abi, uint8_t major, const uint32_t* code) {
+    return write_kqd_with(abi, major, code, NULL, 0, NULL, 0);
 }
 
 /* main: r2 = 21; r3 = K[0] (lib_make's reference); r1 = r3(21); halt r1 -> 42 */
@@ -307,7 +307,7 @@ static const uint32_t lib_main[] = {
 };
 static const kqvm_fn_t lib_main_fns[] = { { lib_main, 0, 4, 0, KQVM_TYPE_INT64, 0, 4, 0, 0, lib_k, 1, NULL, 0, NULL, 0, NULL, 0 } };
 
-static void test_nxd(const char* abi) {
+static void test_kqd(const char* abi) {
     static uint8_t region[65536];
     kqvm_rtti_table_t prtti;
     CHECK(kqvm_rtti_init(&prtti, 16), "program rtti");
@@ -317,7 +317,7 @@ static void test_nxd(const char* abi) {
     kqvm_dynlib_registry_attach_program(&reg, &prtti);
     kqvm_dynlib_load_hook = kqvm_dynlib_load_program;
 
-    buf_t bad = write_nxd("9.9.9-other", 2, lib_make);
+    buf_t bad = write_kqd("9.9.9-other", 2, lib_make);
     kqvm_dynlib_t* lib = NULL;
     kqvm_dynlib_status_t ds = kqvm_dynlib_load_bytes(&reg, "bad", "/x/bad.kqd", bad.data, bad.size, &lib);
     CHECK(ds == KQVM_DYNLIB_ERR_BAD_ABI && strstr(reg.error_detail, "9.9.9-other") != NULL, "other abi: %d '%s'", (int)ds, reg.error_detail);
@@ -327,14 +327,14 @@ static void test_nxd(const char* abi) {
     uint32_t broken[5];
     memcpy(broken, lib_make, sizeof broken);
     broken[2] = 0x0000000Au;
-    buf_t refused = write_nxd(abi, 2, broken);
+    buf_t refused = write_kqd(abi, 2, broken);
     ds = kqvm_dynlib_load_bytes(&reg, "broken", "/x/broken.kqd", refused.data, refused.size, &lib);
     CHECK(ds == KQVM_DYNLIB_ERR_BAD_CODE && strstr(reg.error_detail, "V-O1") != NULL && strstr(reg.error_detail, "lib_make") != NULL,
           "refused code: %d '%s'", (int)ds, reg.error_detail);
     CHECK(kqvm_dynlib_by_name(&reg, "broken") == NULL, "a refused library is not registered");
     free(refused.data);
 
-    buf_t b = write_nxd(abi, 2, lib_make);
+    buf_t b = write_kqd(abi, 2, lib_make);
     ds = kqvm_dynlib_load_bytes(&reg, "lib", "/x/lib.kqd", b.data, b.size, &lib);
     CHECK(ds == KQVM_DYNLIB_OK, "load: %d (%s) '%s'", (int)ds, kqvm_dynlib_status_name(ds), reg.error_detail);
     if (ds == KQVM_DYNLIB_OK) {
@@ -378,7 +378,7 @@ static kqvm_load_status_t verify_case_k(const char* what, const uint32_t* code, 
                                        const k_desc_t* k, uint16_t k_count, const kqvm_try_t* tries, uint16_t try_count,
                                        const char* abi, int halt) {
     fn_desc_t fns[1] = { { "main", code, count, KQVM_TYPE_INT64, 0, frame, k, k_count, tries, try_count } };
-    buf_t b = write_nxe(fns, 1, 0, abi, 2);
+    buf_t b = write_kqx(fns, 1, 0, abi, 2);
     kqvm_program_t program;
     kqvm_cpu_t cpu;
     kqvm_vm_t vm;
@@ -413,7 +413,7 @@ static void test_type_table_capacity(const char* abi) {
     };
     for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
         kqvm_dynlib_set_type_table(cases[c].asked);
-        buf_t b = write_nxe(fns, 1, 0, abi, 2);
+        buf_t b = write_kqx(fns, 1, 0, abi, 2);
         kqvm_program_t program;
         kqvm_cpu_t cpu;
         kqvm_vm_t vm;
@@ -761,13 +761,13 @@ static size_t rtti_block(uint8_t* out, const char* tag, const uint32_t* values, 
     return 8u + len;
 }
 
-typedef struct nxd_env {
+typedef struct kqd_env {
     uint8_t region[65536];
     kqvm_rtti_table_t prtti;
     kqvm_dynlib_registry_t reg;
-} nxd_env_t;
+} kqd_env_t;
 
-static void nxd_env_init(nxd_env_t* e) {
+static void kqd_env_init(kqd_env_t* e) {
     CHECK(kqvm_rtti_init(&e->prtti, 16), "program rtti");
     kqvm_rtti_freeze(&e->prtti);
     kqvm_dynlib_registry_init(&e->reg, e->region, 4096, sizeof e->region);
@@ -775,13 +775,13 @@ static void nxd_env_init(nxd_env_t* e) {
     kqvm_dynlib_load_hook = kqvm_dynlib_load_program;
 }
 
-static void nxd_env_destroy(nxd_env_t* e) {
+static void kqd_env_destroy(kqd_env_t* e) {
     kqvm_dynlib_registry_destroy(&e->reg);
     kqvm_rtti_destroy(&e->prtti);
 }
 
 /* Loads `b` as `<name>.kqd` and gives its status, the library in `*lib`. */
-static kqvm_dynlib_status_t nxd_load(nxd_env_t* e, const char* name, buf_t* b, kqvm_dynlib_t** lib) {
+static kqvm_dynlib_status_t kqd_load(kqd_env_t* e, const char* name, buf_t* b, kqvm_dynlib_t** lib) {
     char path[64];
     snprintf(path, sizeof path, "/x/%s.kqd", name);
     kqvm_dynlib_status_t st = kqvm_dynlib_load_bytes(&e->reg, name, path, b->data, b->size, lib);
@@ -791,7 +791,7 @@ static kqvm_dynlib_status_t nxd_load(nxd_env_t* e, const char* name, buf_t* b, k
 
 /* The compatibility section of a dynamic library (doc/format/compat.md 1, 4) and the block of the
  * types it owns (doc/format/rtti.md 9 bis), on libraries built by hand. */
-static void test_nxd_compat(const char* abi) {
+static void test_kqd_compat(const char* abi) {
     static const char* const lib_offers[] = { "Lib#0000000000000001", "lib_make#00000000000000aa" };
     static const uint32_t lib_kinds[] = { KQVM_COMPAT_CLASS, KQVM_COMPAT_FUNCTION };
     kqvm_dynlib_t* lib = NULL;
@@ -801,14 +801,14 @@ static void test_nxd_compat(const char* abi) {
     /* OWNT: a type listed is the library's own, a set of its own at each load; one not listed is
      * one it imports; the block out of order, or a required block unknown, refuses the file */
     {
-        nxd_env_t e;
-        nxd_env_init(&e);
+        kqd_env_t e;
+        kqd_env_init(&e);
         uint8_t blocks[64];
         kqvm_type_id_t own_type = 0;
         uint32_t owned[] = { LIB_LOCAL };
         size_t n = rtti_block(blocks, "OWNT", owned, 1);
-        buf_t b = write_nxd_with(abi, 2, lib_make, NULL, 0, blocks, n);
-        st = nxd_load(&e, "own", &b, &lib);
+        buf_t b = write_kqd_with(abi, 2, lib_make, NULL, 0, blocks, n);
+        st = kqd_load(&e, "own", &b, &lib);
         CHECK(st == KQVM_DYNLIB_OK && lib->prog->has_owned && lib->prog->owned_count == 1, "OWNT: loads: %d '%s'", (int)st, e.reg.error_detail);
         if (st == KQVM_DYNLIB_OK) {
             own_type = kqvm_dynlib_map_type(lib, (kqvm_type_id_t)LIB_LOCAL);
@@ -816,8 +816,8 @@ static void test_nxd_compat(const char* abi) {
             CHECK(d != NULL && d->owner_load == lib->id, "OWNT: Lib is owned by its load");
         }
         n = rtti_block(blocks, "OWNT", owned, 0);
-        b = write_nxd_with(abi, 2, lib_make, NULL, 0, blocks, n);
-        st = nxd_load(&e, "named", &b, &lib);
+        b = write_kqd_with(abi, 2, lib_make, NULL, 0, blocks, n);
+        st = kqd_load(&e, "named", &b, &lib);
         CHECK(st == KQVM_DYNLIB_OK && lib->prog->has_owned && lib->prog->owned_count == 0, "OWNT empty: loads: %d", (int)st);
         if (st == KQVM_DYNLIB_OK) {
             CHECK(kqvm_dynlib_map_type(lib, (kqvm_type_id_t)LIB_LOCAL) == own_type,
@@ -825,34 +825,34 @@ static void test_nxd_compat(const char* abi) {
         }
         uint32_t backwards[] = { LIB_LOCAL + 1, LIB_LOCAL };
         n = rtti_block(blocks, "OWNT", backwards, 2);
-        b = write_nxd_with(abi, 2, lib_make, NULL, 0, blocks, n);
-        st = nxd_load(&e, "backwards", &b, &lib);
+        b = write_kqd_with(abi, 2, lib_make, NULL, 0, blocks, n);
+        st = kqd_load(&e, "backwards", &b, &lib);
         CHECK(st == KQVM_DYNLIB_ERR_BAD_FORMAT, "OWNT out of order: refused: %d", (int)st);
         n = rtti_block(blocks, "ZZZZ", owned, 1);
-        b = write_nxd_with(abi, 2, lib_make, NULL, 0, blocks, n);
-        st = nxd_load(&e, "unknown", &b, &lib);
+        b = write_kqd_with(abi, 2, lib_make, NULL, 0, blocks, n);
+        st = kqd_load(&e, "unknown", &b, &lib);
         CHECK(st == KQVM_DYNLIB_ERR_BAD_FORMAT, "a required block unknown: refused: %d", (int)st);
         n = rtti_block(blocks, "zzzz", owned, 1);
-        b = write_nxd_with(abi, 2, lib_make, NULL, 0, blocks, n);
-        st = nxd_load(&e, "optional", &b, &lib);
+        b = write_kqd_with(abi, 2, lib_make, NULL, 0, blocks, n);
+        st = kqd_load(&e, "optional", &b, &lib);
         CHECK(st == KQVM_DYNLIB_OK, "an optional block unknown: skipped: %d", (int)st);
-        nxd_env_destroy(&e);
+        kqd_env_destroy(&e);
     }
 
     /* a header of 144 bytes: its section read; a section of a later version refuses the file */
     {
-        nxd_env_t e;
-        nxd_env_init(&e);
+        kqd_env_t e;
+        kqd_env_init(&e);
         compat_buf_t c = compat_of(1, lib_offers, lib_kinds, 2, NULL, 0, NULL, 0);
-        buf_t b = write_nxd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
-        st = nxd_load(&e, "lib", &b, &lib);
+        buf_t b = write_kqd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
+        st = kqd_load(&e, "lib", &b, &lib);
         CHECK(st == KQVM_DYNLIB_OK && lib->compat.present && lib->compat.offer_count == 2, "a section read: %d '%s'", (int)st, e.reg.error_detail);
         c = compat_of(2, lib_offers, lib_kinds, 2, NULL, 0, NULL, 0);
-        b = write_nxd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
-        st = nxd_load(&e, "later", &b, &lib);
+        b = write_kqd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
+        st = kqd_load(&e, "later", &b, &lib);
         CHECK(st == KQVM_DYNLIB_ERR_BAD_FORMAT && strcmp(e.reg.error_detail, "error[KQVM-E203]: COMPAT section of version 2, this VM reads 1") == 0,
               "a later version: %d '%s'", (int)st, e.reg.error_detail);
-        nxd_env_destroy(&e);
+        kqd_env_destroy(&e);
     }
 
     /* the program's depends: a declaration gone, one changed, the same; another library it depends on, optional
@@ -867,62 +867,62 @@ static void test_nxd_compat(const char* abi) {
             { same, 2, KQVM_DYNLIB_OK, "" },
         };
         for (unsigned k = 0; k < sizeof cases / sizeof cases[0]; k++) {
-            nxd_env_t e;
-            nxd_env_init(&e);
+            kqd_env_t e;
+            kqd_env_init(&e);
             compat_buf_t p = compat_of(1, NULL, NULL, 0, "lib", 0, cases[k].uses, cases[k].count);
             CHECK(kqvm_compat_read(p.b, p.n, &e.reg.program_compat, why, sizeof why), "the program's section: %s", why);
             compat_buf_t c = compat_of(1, lib_offers, lib_kinds, 2, NULL, 0, NULL, 0);
-            buf_t b = write_nxd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
-            st = nxd_load(&e, "lib", &b, &lib);
+            buf_t b = write_kqd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
+            st = kqd_load(&e, "lib", &b, &lib);
             CHECK(st == cases[k].st && strcmp(e.reg.error_detail, cases[k].why) == 0, "the program's depends %u: %d '%s'", k, (int)st, e.reg.error_detail);
             CHECK(st != KQVM_DYNLIB_OK || kqvm_dynlib_by_name(&e.reg, "lib") == lib, "loaded");
             CHECK(st == KQVM_DYNLIB_OK || kqvm_dynlib_by_name(&e.reg, "lib") == NULL, "a refused library is not registered");
-            nxd_env_destroy(&e);
+            kqd_env_destroy(&e);
         }
-        nxd_env_t e;
-        nxd_env_init(&e);
+        kqd_env_t e;
+        kqd_env_init(&e);
         compat_buf_t p = compat_of(1, NULL, NULL, 0, "zlib", 1, gone, 1);
         CHECK(kqvm_compat_read(p.b, p.n, &e.reg.program_compat, why, sizeof why), "the program's section: %s", why);
         compat_buf_t c = compat_of(1, lib_offers, lib_kinds, 2, NULL, 0, NULL, 0);
-        buf_t b = write_nxd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
-        st = nxd_load(&e, "lib", &b, &lib);
+        buf_t b = write_kqd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
+        st = kqd_load(&e, "lib", &b, &lib);
         CHECK(st == KQVM_DYNLIB_OK, "an optional dependency not loaded is not checked: %d '%s'", (int)st, e.reg.error_detail);
-        nxd_env_destroy(&e);
+        kqd_env_destroy(&e);
     }
 
     /* between libraries: one loaded after the library it depends on, then one loaded before a
      * library that depends on it; a library without a section is checked as before (nothing here) */
     {
         static const char* const changed[] = { "lib_make#00000000000000bb" };
-        nxd_env_t e;
-        nxd_env_init(&e);
+        kqd_env_t e;
+        kqd_env_init(&e);
         compat_buf_t c = compat_of(1, lib_offers, lib_kinds, 2, NULL, 0, NULL, 0);
-        buf_t b = write_nxd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
-        st = nxd_load(&e, "lib", &b, &lib);
+        buf_t b = write_kqd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
+        st = kqd_load(&e, "lib", &b, &lib);
         CHECK(st == KQVM_DYNLIB_OK, "lib: %d '%s'", (int)st, e.reg.error_detail);
         c = compat_of(1, NULL, NULL, 0, "lib", 0, changed, 1);
-        b = write_nxd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
-        st = nxd_load(&e, "user", &b, &lib);
+        b = write_kqd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
+        st = kqd_load(&e, "user", &b, &lib);
         CHECK(st == KQVM_DYNLIB_ERR_API &&
                   strcmp(e.reg.error_detail, "error[KQVM-E202]: user.kqd: compiled against another API of lib (function lib.make changed)") == 0,
               "a library against one loaded before it: %d '%s'", (int)st, e.reg.error_detail);
-        b = write_nxd(abi, 2, lib_make);
-        st = nxd_load(&e, "plain", &b, &lib);
+        b = write_kqd(abi, 2, lib_make);
+        st = kqd_load(&e, "plain", &b, &lib);
         CHECK(st == KQVM_DYNLIB_OK, "a library without a section: %d '%s'", (int)st, e.reg.error_detail);
-        nxd_env_destroy(&e);
+        kqd_env_destroy(&e);
 
-        nxd_env_init(&e);
+        kqd_env_init(&e);
         c = compat_of(1, NULL, NULL, 0, "late", 0, changed, 1);
-        b = write_nxd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
-        st = nxd_load(&e, "early", &b, &lib);
+        b = write_kqd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
+        st = kqd_load(&e, "early", &b, &lib);
         CHECK(st == KQVM_DYNLIB_OK, "early: %d '%s'", (int)st, e.reg.error_detail);
         c = compat_of(1, lib_offers, lib_kinds, 2, NULL, 0, NULL, 0);
-        b = write_nxd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
-        st = nxd_load(&e, "late", &b, &lib);
+        b = write_kqd_with(abi, 2, lib_make, c.b, c.n, NULL, 0);
+        st = kqd_load(&e, "late", &b, &lib);
         CHECK(st == KQVM_DYNLIB_ERR_API &&
                   strcmp(e.reg.error_detail, "error[KQVM-E202]: early.kqd: compiled against another API of late (function lib_make changed)") == 0,
               "a loaded library against one loaded after it: %d '%s'", (int)st, e.reg.error_detail);
-        nxd_env_destroy(&e);
+        kqd_env_destroy(&e);
     }
 }
 
@@ -951,7 +951,7 @@ int main(int argc, char** argv) {
     test_compat();
 
     if (argc == 3 && strcmp(argv[1], "--write") == 0) {
-        buf_t b = write_nxe(fib_fns, 2, 0, abi, 2);
+        buf_t b = write_kqx(fib_fns, 2, 0, abi, 2);
         FILE* f = fopen(argv[2], "wb");
         if (f == NULL || fwrite(b.data, 1, b.size, f) != b.size) {
             printf("cannot write %s\n", argv[2]);
@@ -968,7 +968,7 @@ int main(int argc, char** argv) {
     kqvm_status_t run = KQVM_STATUS_RUNNING;
 
     /* fib through the loader */
-    buf_t fib = write_nxe(fib_fns, 2, 0, abi, 2);
+    buf_t fib = write_kqx(fib_fns, 2, 0, abi, 2);
     kqvm_load_status_t st = load_and_run(&fib, &program, &cpu, &vm, &run);
     CHECK(st == KQVM_LOAD_OK, "fib: load status %d", (int)st);
     if (st == KQVM_LOAD_OK) {
@@ -983,7 +983,7 @@ int main(int argc, char** argv) {
     }
 
     /* K[] */
-    buf_t kb = write_nxe(k_fns, 1, 0, abi, 2);
+    buf_t kb = write_kqx(k_fns, 1, 0, abi, 2);
     st = load_and_run(&kb, &program, &cpu, &vm, &run);
     CHECK(st == KQVM_LOAD_OK, "k: load status %d", (int)st);
     if (st == KQVM_LOAD_OK) {
@@ -1001,27 +1001,27 @@ int main(int argc, char** argv) {
     free(kb.data);
 
     /* refusals */
-    buf_t other = write_nxe(fib_fns, 2, 0, "9.9.9-other", 2);
-    st = kqvm_load_nxe_bytes(&program, other.data, other.size, 1u << 20, 1u << 20);
+    buf_t other = write_kqx(fib_fns, 2, 0, "9.9.9-other", 2);
+    st = kqvm_load_kqx_bytes(&program, other.data, other.size, 1u << 20, 1u << 20);
     CHECK(st == KQVM_LOAD_ERR_BAD_ABI && strcmp(program.abi, "9.9.9-other") == 0, "other abi: status %d abi '%s'", (int)st, program.abi);
     free(other.data);
 
-    buf_t v1 = write_nxe(fib_fns, 2, 0, abi, 1);
-    st = kqvm_load_nxe_bytes(&program, v1.data, v1.size, 1u << 20, 1u << 20);
+    buf_t v1 = write_kqx(fib_fns, 2, 0, abi, 1);
+    st = kqvm_load_kqx_bytes(&program, v1.data, v1.size, 1u << 20, 1u << 20);
     CHECK(st == KQVM_LOAD_ERR_BAD_VERSION, "format 1 file in program: status %d", (int)st);
     free(v1.data);
 
-    st = kqvm_load_nxe_bytes(&program, fib.data, fib.size - 8, 1u << 20, 1u << 20);
+    st = kqvm_load_kqx_bytes(&program, fib.data, fib.size - 8, 1u << 20, 1u << 20);
     CHECK(st == KQVM_LOAD_ERR_TRUNCATED || st == KQVM_LOAD_ERR_BAD_RTTI, "truncated: status %d", (int)st);
-    st = kqvm_load_nxe_bytes(&program, fib.data, 0x40, 1u << 20, 1u << 20);
+    st = kqvm_load_kqx_bytes(&program, fib.data, 0x40, 1u << 20, 1u << 20);
     CHECK(st == KQVM_LOAD_ERR_TRUNCATED, "truncated header: status %d", (int)st);
     free(fib.data);
 
     test_verifier(abi);
     test_verifier_in_parts();
     test_type_table_capacity(abi);
-    test_nxd(abi);
-    test_nxd_compat(abi);
+    test_kqd(abi);
+    test_kqd_compat(abi);
 
     if (failures == 0) {
         printf("test_vm_loader: all passed\n");

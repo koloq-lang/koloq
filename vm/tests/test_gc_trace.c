@@ -184,7 +184,7 @@ static void test_trace_class_inheritance_field_offset(void) {
  * reference field, the layout of kqtc.format.rtti's own RttiType class
  * (kind: enum RttiKind, ...12 more fields), which kqdis (the native
  * disassembler) walks; the conformance suite has no such class, since
- * dnx/kqtc are tools, not conformance programs.
+ * kqdis/kqtc are tools, not conformance programs.
  * The trap: advancing the field
  * cursor by kqvm_primitive_size(field_type), which gives ANY user type
  * id (including ENUM) a uniform 8 bytes -- wrong, since an ENUM's real

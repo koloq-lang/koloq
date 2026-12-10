@@ -220,7 +220,7 @@ typedef struct kqvm_actor {
      * scheduler's own run-queue mutex below (different concern, no
      * reason to serialize unrelated actors' mailbox traffic against
      * each other's scheduling decisions) -- never acquired while
-     * holding an kqvm_scheduler_t's own mutex except in the one place
+     * holding a kqvm_scheduler_t's own mutex except in the one place
      * that must (the worker's post-message re-queue check, cpu.c),
      * which always acquires the scheduler's mutex FIRST -- see that
      * function's own comment for why this order is the one fixed rule
@@ -386,7 +386,7 @@ typedef struct kqvm_actor {
     /* The message hooks' targets, resolved once at the actor's first use of one
      * (KQVM_ACTOR_NO_HOOK when the class does not override the hook: the
      * empty body of root's Actor is never called, so an actor that overrides
-     * nothing pays one resolution and nothing per message). An kqvm function
+     * nothing pays one resolution and nothing per message). A kqvm function
      * index, or a code offset on the runtime's vtable path. */
     int hooks_resolved;
     uint64_t hook_before;

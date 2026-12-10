@@ -32,7 +32,7 @@
 # loads, runs v2, v5 and v7, and refuses v3, v4, v6 and v8.
 # What each step prints (paths masked) must match api_checks.expected.
 #
-# Usage: run_api_checks.sh <lib dir> <bin dir>   (nx_prepare_lib, nx_prepare_tools)
+# Usage: run_api_checks.sh <lib dir> <bin dir>   (kq_prepare_lib, kq_prepare_tools)
 #        UPDATE=1 rewrites api_checks.expected (review the diff)
 #########################################################################################
 set -uo pipefail
@@ -44,12 +44,12 @@ SRC="$HERE/apis"
 EXPECTED="$HERE/api_checks.expected"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxifaces.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-NVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
+KQVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
 # The tools' launchers run on the kqvm beside them, else on PATH: the C VM first.
-export PATH="$(dirname "$NVM"):$PATH"
+export PATH="$(dirname "$KQVM"):$PATH"
 export KOLOQ_STD_LIB="$LIB"
 source "$REPO/toolchain/tests/lib/common.sh"
-DUMP="$(nx_build_program "$HERE/api_dump.kq" "$LIB" "$WORK")" || { echo "cannot build api_dump"; exit 1; }
+DUMP="$(kq_build_program "$HERE/api_dump.kq" "$LIB" "$WORK")" || { echo "cannot build api_dump"; exit 1; }
 
 # core <version>: core.kqs of that version, in $WORK/lib (zlog.kqs beside it).
 core() {
@@ -68,7 +68,7 @@ out="$WORK/actual"
         core "$v" || continue
         rm -rf "$WORK/app"
         if "$BIN/kqc" -f -d "$WORK/app" -c "$WORK/app/c" -l "$WORK/lib" --kqx app "$SRC/app/app.kq" >"$WORK/app.log" 2>&1; then
-            "$NVM" -l "$WORK/lib" "$WORK/app/app.kqx" 2>&1
+            "$KQVM" -l "$WORK/lib" "$WORK/app/app.kqx" 2>&1
         else
             grep '^error' "$WORK/app.log" | sed -e "s#$WORK#<work>#g"
         fi
@@ -86,7 +86,7 @@ out="$WORK/actual"
             || { echo "the interface's core $v does not build"; cat "$WORK/icore.log"; continue; }
         rm -rf "$WORK/iapp"
         if "$BIN/kqc" -f -d "$WORK/iapp" -c "$WORK/iapp/c" -l "$WORK/ilib" --kqx iapp "$SRC/iface/iapp/iapp.kq" >"$WORK/iapp.log" 2>&1; then
-            "$NVM" -l "$WORK/ilib" "$WORK/iapp/iapp.kqx" 2>&1
+            "$KQVM" -l "$WORK/ilib" "$WORK/iapp/iapp.kqx" 2>&1
         else
             grep '^error' "$WORK/iapp.log" | sed -e "s#$WORK#<work>#g"
         fi
@@ -102,7 +102,7 @@ out="$WORK/actual"
         && (cd "$stale/prog" && "$BIN/kqc" -f -d "$WORK/st/lib" -c "$WORK/st/c_p" -l "$WORK/st/lib" --link-static basea --link-dynamic extb --kqx prog prog.kq) >>"$WORK/st.log" 2>&1 \
         || { echo "the stale-library scenario does not build"; cat "$WORK/st.log"; }
     echo "== stale .kqd, before"
-    "$NVM" -l "$WORK/st/lib" "$WORK/st/lib/prog.kqx" 2>&1
+    "$KQVM" -l "$WORK/st/lib" "$WORK/st/lib/prog.kqx" 2>&1
     for v in field vmid vend ihead iend; do
         echo "== stale .kqd, basea $v"
         mkdir -p "$WORK/st/$v"
@@ -110,7 +110,7 @@ out="$WORK/actual"
         (cd "$stale/$v" && "$BIN/kqc" -f -d "$WORK/st/$v" -c "$WORK/st/$v/c_a" -l "$WORK/st/$v" --kqs basea basea) >"$WORK/st.log" 2>&1 \
             || { echo "basea $v does not build"; cat "$WORK/st.log"; continue; }
         (cd "$stale/prog" && "$BIN/kqc" -f -d "$WORK/st/$v" -c "$WORK/st/$v/c_p" -l "$WORK/st/$v" --link-static basea --link-dynamic extb --kqx prog prog.kq 2>&1) | grep '^error'
-        [ -f "$WORK/st/$v/prog.kqx" ] && "$NVM" -l "$WORK/st/$v" "$WORK/st/$v/prog.kqx" 2>&1 | sed -e "s#$WORK#<work>#g"
+        [ -f "$WORK/st/$v/prog.kqx" ] && "$KQVM" -l "$WORK/st/$v" "$WORK/st/$v/prog.kqx" 2>&1 | sed -e "s#$WORK#<work>#g"
     done
     echo "== stale static library, by kql"
     mkdir -p "$WORK/st/vmid/s"
@@ -140,11 +140,11 @@ out="$WORK/actual"
     done
     echo "== core.kqs"
     core v1 || exit 1
-    "$NVM" --heap-size 512M "$DUMP" "$WORK/lib/core.kqs" --index 2>&1
+    "$KQVM" --heap-size 512M "$DUMP" "$WORK/lib/core.kqs" --index 2>&1
     echo "== app.kqx"
     rm -rf "$WORK/app"
     "$BIN/kqc" -f -d "$WORK/app" -c "$WORK/app/c" -l "$WORK/lib" --kqx app "$SRC/app/app.kq" >"$WORK/app.log" 2>&1 \
-        && "$NVM" --heap-size 512M "$DUMP" "$WORK/app/app.kqx" zlog.kqs 2>&1
+        && "$KQVM" --heap-size 512M "$DUMP" "$WORK/app/app.kqx" zlog.kqs 2>&1
     # core <version> as core.kqd, in $WORK/dlib.
     dcore() {
         rm -rf "$WORK/dlib/core.kqd" "$WORK/dcore_cache"
@@ -158,7 +158,7 @@ out="$WORK/actual"
         echo "== dynamic $v"
         dcore "$v" || continue
         # The refused dl_open stops the program: its fault line names a text offset.
-        "$NVM" -l "$WORK/dlib" "$WORK/dapp/dapp.kqx" 2>&1 | grep -v '^kqvm: fault at opcode'
+        "$KQVM" -l "$WORK/dlib" "$WORK/dapp/dapp.kqx" 2>&1 | grep -v '^kqvm: fault at opcode'
     done
     # kql links the program's object against a core.kqd that no longer offers core.make: the
     # dynamic library's section refuses the link, as a unit's does.

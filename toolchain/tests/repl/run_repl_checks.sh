@@ -10,7 +10,7 @@
 # Each session of json/ is given to `koloq-repl --json`: a request a line, a response a
 # line; the durations and the greeting's version are normalised.
 #
-# Usage: run_repl_checks.sh <lib dir> <bin dir>   (nx_prepare_lib, nx_prepare_tools)
+# Usage: run_repl_checks.sh <lib dir> <bin dir>   (kq_prepare_lib, kq_prepare_tools)
 #        UPDATE=1 rewrites references/ (review the diff, say why in the commit)
 #########################################################################################
 set -uo pipefail

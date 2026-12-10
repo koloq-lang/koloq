@@ -32,8 +32,8 @@ Options:
     --runs N            interleaved rounds (default 7: a median of 7 per side),
                         after one uncounted warm-up run of each side
     --programs a,b,...  among the cmp_* elements and the bench_* programs of
-                        run_bench.py, and the real programs real_dnx, real_nxa,
-                        real_nxc, real_nxdoc, real_toml (default: all of them);
+                        run_bench.py, and the real programs real_kqdis, real_kqa,
+                        real_kqc, real_kqdoc, real_toml (default: all of them);
                         `micro` and `real` name the two groups
     --allow-loaded      measure on a busy machine anyway (the ratios may hold;
                         the milliseconds do not)
@@ -43,7 +43,7 @@ Options:
                         native tools, instead of compiling once with the current
                         environment's -- across a change of the ABI identity (a
                         format revision), each VM only loads binaries of its own
-    --cache DIR         where the two VMs are built (default $TMPDIR/nvm-ab);
+    --cache DIR         where the two VMs are built (default $TMPDIR/kqvm-ab);
                         a revision already built is reused, WORKTREE never is
     --json PATH         also write the results as JSON
 
@@ -78,7 +78,7 @@ WORKTREE = "WORKTREE"
 MICRO_PROGRAMS = ["cmp_fib", "cmp_class", "cmp_map", "cmp_array", "cmp_string", "cmp_struct",
                   "bench_fib", "bench_gc"]
 # Real programs: the native tools, each a large Koloq program, on fixed inputs.
-REAL_PROGRAMS = ["real_dnx", "real_nxa", "real_nxc", "real_nxdoc", "real_toml"]
+REAL_PROGRAMS = ["real_kqdis", "real_kqa", "real_kqc", "real_kqdoc", "real_toml"]
 DEFAULT_PROGRAMS = MICRO_PROGRAMS + REAL_PROGRAMS
 
 
@@ -129,8 +129,8 @@ class Load:
     what of its result must be the same from one run to the next and between
     the two VMs (its stdout, a file it writes, or a directory it fills)."""
 
-    def __init__(self, nxe, vm_args, argv=lambda out: [], cwd=None, result="stdout"):
-        self.kqx, self.vm_args, self.argv, self.cwd, self.result = nxe, vm_args, argv, cwd, result
+    def __init__(self, kqx, vm_args, argv=lambda out: [], cwd=None, result="stdout"):
+        self.kqx, self.vm_args, self.argv, self.cwd, self.result = kqx, vm_args, argv, cwd, result
 
     def command(self, vm, out):
         args = self.argv(out)
@@ -152,11 +152,11 @@ def digest(out, result, stdout):
     return h.hexdigest()
 
 
-def tool_nxe(name):
-    nxe = Path(os.environ.get("KOLOQ_STD_BIN", "")) / "nxe" / f"{name}.kqx"
-    if not nxe.exists():
-        die(f"{nxe} not found: the native tools are built by impl/build/build.sh all")
-    return nxe
+def tool_kqx(name):
+    kqx = Path(os.environ.get("KOLOQ_STD_BIN", "")) / "kqx" / f"{name}.kqx"
+    if not kqx.exists():
+        die(f"{kqx} not found: the native tools are built by impl/build/build.sh all")
+    return kqx
 
 
 def real_load(name, build_dir):
@@ -164,37 +164,37 @@ def real_load(name, build_dir):
     the heap its launcher gives it, build/build_tools.sh) on an input
     that does not change, or a reader of the standard library on real data."""
     lib = os.environ.get("KOLOQ_STD_LIB", "")
-    if name == "real_dnx":
+    if name == "real_kqdis":
         # kqdis on kql.kqx: binary read, tables, a large text output (13 MB).
-        target = tool_nxe("kql")
-        return Load(tool_nxe("kqdis"), ["--heap-size", "512M"],
+        target = tool_kqx("kql")
+        return Load(tool_kqx("kqdis"), ["--heap-size", "512M"],
                     lambda out: [str(target), "-o", str(out / "out.kqa")], result="out.kqa")
-    if name == "real_nxa":
+    if name == "real_kqa":
         # kqa on the .kqa corpus, twelve passes (one is dominated by start-up:
         # run_toolchain_bench.py, KQA_PASSES): lexing text, symbol tables.
         srcs = []
         for d in ("tests/vm/kqa/programs",):
             srcs += sorted(str(p) for p in (REPO / d).glob("*.kqa"))
-        return Load(tool_nxe("kqa"), ["--heap-size", "512M"],
+        return Load(tool_kqx("kqa"), ["--heap-size", "512M"],
                     lambda out: ["-q", "-g", *(srcs * 12), "-d", str(out / "o")], result="o/")
-    if name == "real_nxc":
+    if name == "real_kqc":
         # The native compiler on `shell`, a middle-sized library of the standard
         # library: a whole compile, front end to linker, on real source.
         src = REPO / "impl" / "koloq" / "lib" / "std"
-        return Load(tool_nxe("kqc"), ["--heap-size", "2G"],
+        return Load(tool_kqx("kqc"), ["--heap-size", "2G"],
                     lambda out: ["shell", "-f", "-O", "1", "-c", str(out / "cache"), "-d", str(out / "o"),
                                  "-l", lib, "--kqs", "shell.kqs"],
                     cwd=src, result="o/")
-    if name == "real_nxdoc":
+    if name == "real_kqdoc":
         # koloq-doc on one module of the standard library: parsing, Markdown, HTML.
         src = REPO / "impl" / "koloq" / "lib" / "std" / "encoding"
-        return Load(tool_nxe("koloq-doc"), ["--heap-size", "1G"],
+        return Load(tool_kqx("koloq-doc"), ["--heap-size", "1G"],
                     lambda out: ["build", str(src), "--format", "html", "--out-dir", str(out / "site"),
                                  "--name", "encoding", "--version", "1.0"], result="site/")
     if name == "real_toml":
-        nxe = run_bench.build_nxe("real_toml", build_dir)
+        kqx = run_bench.build_kqx("real_toml", build_dir)
         lock = REPO / "doc" / "lang" / "demo" / "koloq.lock"
-        return Load(nxe, ["--heap-size", "512M"], lambda out: [str(lock), "20"])
+        return Load(kqx, ["--heap-size", "512M"], lambda out: [str(lock), "20"])
     die(f"unknown program {name!r}")
 
 
@@ -214,10 +214,10 @@ def compile_programs(names, build_dir):
             element = name[len("cmp_"):]
             if element not in run_bench.COMPARE:
                 die(f"unknown element {element!r}; known: {', '.join(sorted(run_bench.COMPARE))}")
-            nxe = run_bench.build_compare_nxe(element, run_bench.COMPARE[element], build_dir)
-            out[name] = Load(nxe, ["--heap-size", "512M"])
+            kqx = run_bench.build_compare_kqx(element, run_bench.COMPARE[element], build_dir)
+            out[name] = Load(kqx, ["--heap-size", "512M"])
         elif name in run_bench.BENCHMARKS:
-            out[name] = Load(run_bench.build_nxe(name, build_dir), list(run_bench.BENCHMARKS[name]))
+            out[name] = Load(run_bench.build_kqx(name, build_dir), list(run_bench.BENCHMARKS[name]))
         elif name.startswith("real_"):
             out[name] = real_load(name, build_dir)
         else:
@@ -315,7 +315,7 @@ def main():
     opts = ap.parse_args()
 
     run_bench.check_toolchain()
-    cache = Path(opts.cache or Path(tempfile.gettempdir()) / "nvm-ab")
+    cache = Path(opts.cache or Path(tempfile.gettempdir()) / "kqvm-ab")
     cache.mkdir(parents=True, exist_ok=True)
     names = []
     for n in (n.strip() for n in opts.programs.split(",")):
@@ -345,7 +345,7 @@ def main():
         print(f"  running {name}...", flush=True)
         runs = {"A": [], "B": []}
         # One run of each side first, not counted: the first run of a program
-        # reads its .kqx and its inputs from disk (measured: real_dnx 13 % slower
+        # reads its .kqx and its inputs from disk (measured: real_kqdis 13 % slower
         # in wall time on its first run, the same cycles).
         for side, vm, load in (("A", vm_a, load_a), ("B", vm_b, load_b)):
             run_once(vm, load, build_dir / "runs" / name / f"{side}-warmup")

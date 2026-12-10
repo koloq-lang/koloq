@@ -1,6 +1,6 @@
 # 5. Execution
 
-> **In short.** A Koloq thread of execution is an `kqvm_vm_t` sitting on an `kqvm_cpu_t`. The
+> **In short.** A Koloq thread of execution is a `kqvm_vm_t` sitting on a `kqvm_cpu_t`. The
 > current function runs in a **window** of 16-byte slots; its instructions are
 > **32-bit words** executed as the loader read them. `kqvm_vm_run` chains them with a
 > computed `goto` over a table of 256 labels. Operands are slot numbers of the window, a

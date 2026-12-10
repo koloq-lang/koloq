@@ -12,7 +12,7 @@
  * otherwise). On a system kqvm-confine cannot confine -- a Linux kernel without Landlock, a system
  * not done yet -- only the refusal KQVM-E401 is checked.
  *
- * KQVM_TEST_CONFINE, KQVM_TEST_PROBE and KQVM_TEST_NVM are paths the Makefile gives. */
+ * KQVM_TEST_CONFINE, KQVM_TEST_PROBE and KQVM_TEST_KQVM are paths the Makefile gives. */
 #define _POSIX_C_SOURCE 200809L
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
@@ -38,7 +38,7 @@ static int failures = 0;
 
 static char g_dir[1024];
 static long g_hard_files = 0; /* > 0: the hard limit of descriptors the caller sets first */
-static long g_last_pid = 0;       /* the last nvm-confine started */
+static long g_last_pid = 0;       /* the last kqvm-confine started */
 
 /* Runs kqvm-confine with `args` (NULL-terminated, without argv[0]); its exit status, its stdout in
  * `out`, its stderr in `err`. `channel`, when >= 0, is given to it as CHANNEL_FD, and an open file
@@ -333,16 +333,16 @@ int main(void) {
     }
     /* --check: what it applies, and the defaults it computed for this kqvm; nothing started */
     {
-        const char* a[] = {"--check", "--", KQVM_TEST_NVM, NULL};
+        const char* a[] = {"--check", "--", KQVM_TEST_KQVM, NULL};
         int st = confine0(a);
         CHECK(st == 0, "--check: status %d", st);
         CHECK(strstr(g_out, "--memory") != NULL && strstr(g_out, "/usr/lib") != NULL,
               "--check does not say what it applies: %s", g_out);
-        CHECK(strstr(g_out, "exec") != NULL && strstr(g_out, KQVM_TEST_NVM) != NULL, "--check does not name kqvm: %s", g_out);
+        CHECK(strstr(g_out, "exec") != NULL && strstr(g_out, KQVM_TEST_KQVM) != NULL, "--check does not name kqvm: %s", g_out);
     }
     /* the real kqvm, confined: its libraries load */
     {
-        const char* a[] = {"--temp", tmpd, "--", KQVM_TEST_NVM, "--version", NULL};
+        const char* a[] = {"--temp", tmpd, "--", KQVM_TEST_KQVM, "--version", NULL};
         int st = confine0(a);
         CHECK(st == 0 && strncmp(g_out, "kqvm ", 4) == 0, "the confined kqvm: status %d, `%s` (%s)", st, g_out, g_err);
     }

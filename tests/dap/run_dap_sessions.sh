@@ -19,14 +19,14 @@
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-NVM="$REPO/vm/bin/kqvm"
-NVMDBG="$REPO/vm/bin/kqvm-dbg"
-# KQ_DAP_NVMDBG: another adapter (tests/vm/tsan/run.sh gives kqvm-dbg built under ThreadSanitizer)
-[ -n "${KQ_DAP_NVMDBG:-}" ] && NVMDBG="$KQ_DAP_NVMDBG"
+KQVM="$REPO/vm/bin/kqvm"
+KQVMDBG="$REPO/vm/bin/kqvm-dbg"
+# KQ_DAP_KQVMDBG: another adapter (tests/vm/tsan/run.sh gives kqvm-dbg built under ThreadSanitizer)
+[ -n "${KQ_DAP_KQVMDBG:-}" ] && KQVMDBG="$KQ_DAP_KQVMDBG"
 SESSIONS="$HERE/sessions"
 # Windows: the tree's VM is KOLOQ_C_VM, vm/build/win/kqvm.exe.
 case "${KOLOQ_C_VM:-}" in
-    */kqvm.exe) NVM="$KOLOQ_C_VM"; NVMDBG="${KOLOQ_C_VM%kqvm.exe}kqvm-dbg.exe" ;;
+    */kqvm.exe) KQVM="$KOLOQ_C_VM"; KQVMDBG="${KOLOQ_C_VM%kqvm.exe}kqvm-dbg.exe" ;;
 esac
 work="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/nxdap.XXXXXX")" && pwd -P)"
 trap 'rm -rf "$work"' EXIT
@@ -77,14 +77,14 @@ fi
 for s in "${sessions[@]}"; do
     if [ "${UPDATE:-0}" = 1 ]; then
         # a regeneration that stops halfway writes a truncated session, which would then pass: said, and counted
-        if ! up="$("$NVM" "$work/runner/dap_session.kqx" --update "$SESSIONS/$(basename "$s")" "$s" "$work" -- "$NVMDBG" --dap-server 2>&1)"; then
+        if ! up="$("$KQVM" "$work/runner/dap_session.kqx" --update "$SESSIONS/$(basename "$s")" "$s" "$work" -- "$KQVMDBG" --dap-server 2>&1)"; then
             ko=$((ko + 1)); echo "UPDATE $up" | head -3 | cut -c1-400
             continue
         fi
     fi
     target="$s"
     [ "${UPDATE:-0}" = 1 ] && target="$SESSIONS/$(basename "$s")"
-    out="$("$NVM" "$work/runner/dap_session.kqx" "$target" "$work" -- "$NVMDBG" --dap-server 2>&1)"
+    out="$("$KQVM" "$work/runner/dap_session.kqx" "$target" "$work" -- "$KQVMDBG" --dap-server 2>&1)"
     case "$out" in
         ok*) ok=$((ok + 1)) ;;
         *) ko=$((ko + 1)); echo "$out" | head -3 | cut -c1-400 ;;

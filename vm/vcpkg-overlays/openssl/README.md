@@ -51,7 +51,7 @@ To check that the overlay was applied, look at
 Drop it when the bug is fixed upstream. To test:
 
 1. Install the **upstream** port without this overlay.
-2. Rebuild `nvm`.
+2. Rebuild `kqvm`.
 3. Run `vm/build/win/tests/test_tls_natives.exe`.
 
 If the test passes, the overlay is no longer needed. If you move to a new vcpkg or

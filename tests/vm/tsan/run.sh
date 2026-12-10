@@ -30,14 +30,14 @@ if ! make -C vm bin/kqvm_tsan > "$work/build.out" 2>&1; then
     echo "tsan: FAILED: bin/kqvm_tsan does not build (see $work/build.out)"
     exit 1
 fi
-nvm="$PWD/vm/bin/kqvm_tsan"
+kqvm="$PWD/vm/bin/kqvm_tsan"
 suites="tests/vm/cases tests/vm/lang tests/lang/modules/os.signal tests/lang/modules/lang.actor
         tests/lang/modules/lang.dynlib tests/lang/modules/fs.watch tests/lang/modules/net.link"
 differ=0
 n=0
 for suite in $suites; do
     n=$((n + 1))
-    KQ_TSAN_NVM="$nvm" KQ_TSAN_PLAIN_NVM="$PWD/vm/bin/kqvm" KQ_TSAN_DIR="$work/reports" "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite "$suite" \
+    KQ_TSAN_KQVM="$kqvm" KQ_TSAN_PLAIN_KQVM="$PWD/vm/bin/kqvm" KQ_TSAN_DIR="$work/reports" "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite "$suite" \
         --vm "$here/kqvm.sh" --run-timeout 300 --build-dir "$work/build$n" -o "$work/suite$n.json" \
         > "$work/suite$n.out" 2>&1
     while IFS= read -r line; do
@@ -55,7 +55,7 @@ if make -C vm bin/kqvm-dbg_tsan >> "$work/build.out" 2>&1; then
     n=$((n + 1))
     mkdir -p "$work/dap"
     TSAN_OPTIONS="exitcode=0 halt_on_error=0 abort_on_error=0 log_path=$work/dap/report" \
-        KQ_DAP_NVMDBG="$PWD/vm/bin/kqvm-dbg_tsan" bash tests/dap/run_dap_sessions.sh > "$work/dap.out" 2>&1
+        KQ_DAP_KQVMDBG="$PWD/vm/bin/kqvm-dbg_tsan" bash tests/dap/run_dap_sessions.sh > "$work/dap.out" 2>&1
     dap_runs="$(sed -n 's/^dap sessions: ok=\([0-9]*\) ko=\([0-9]*\)$/\1 \2/p' "$work/dap.out" | awk '{print $1 + $2}')"
     while IFS= read -r line; do
         echo "tsan: FAILED: dap: ${line#FAIL }" | cut -c1-300

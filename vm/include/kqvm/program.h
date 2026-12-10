@@ -45,7 +45,7 @@ typedef struct kqvm_program {
     kqvm_field_t* fields;
 
     char abi[33];             /* the file's ABI identity, for the refusal message */
-    struct kqvm_dynlib_registry* dynlibs; /* the `.nxd` region's registry (an executable); NULL for a library */
+    struct kqvm_dynlib_registry* dynlibs; /* the `.kqd` region's registry (an executable); NULL for a library */
     /* The imports block (`IMPT`) an executable carries in its RTTI section:
      * the dynamic libraries it was linked with, by name; the functions it
      * imports, by symbol; the K[] entries holding a reference to one of them. The
@@ -101,9 +101,9 @@ int kqvm_abi_accepts(const char* reader, const char* binary);
  * caller can name both. On any failure `prog` is left zeroed but for `abi`.
  * `heap_size` is the heap given to the run, which it takes even under the one the program
  * declares; 0 for none given: the declared heap, else 1 MiB. `stack_size` is a minimum. */
-kqvm_load_status_t kqvm_load_nxe_bytes(kqvm_program_t* prog, const uint8_t* data, size_t size,
+kqvm_load_status_t kqvm_load_kqx_bytes(kqvm_program_t* prog, const uint8_t* data, size_t size,
                                        size_t heap_size, size_t stack_size);
-kqvm_load_status_t kqvm_load_nxe_file(kqvm_program_t* prog, const char* path,
+kqvm_load_status_t kqvm_load_kqx_file(kqvm_program_t* prog, const char* path,
                                       size_t heap_size, size_t stack_size);
 void kqvm_program_destroy(kqvm_program_t* prog);
 

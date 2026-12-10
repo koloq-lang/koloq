@@ -34,5 +34,6 @@ mkdir -p "$PREFIX"
 env -u KOLOQ_STD_BIN -u KOLOQ_STD_LIB -u KOLOQ_STD_DOC -u KOLOQ_DEVENV -u KOLOQ_REPO \
     bash -c "cd '$SRC' && build/devenv.sh setup --prefix '$PREFIX' --build --yes"
 # A revision from before the tools were renamed installs nvm in place of kqvm.
+# fallback for revisions before the tool rename; remove after 1.0
 if [ -x "$PREFIX/bin/kqvm" ]; then "$PREFIX/bin/kqvm" --version; else "$PREFIX/bin/nvm" --version; fi
 echo "baseline ready: --baseline-root $PREFIX"

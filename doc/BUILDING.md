@@ -597,7 +597,7 @@ Counts on 2026-11-09, Windows 11 x64:
 - **What the tests do not check under Windows.** The cases of
   `tests/pkg/programs/toolchain_prerelease.kq` that need another toolchain (`satisfies`,
   `test_build_metadata_is_not_the_identity`) return at once, and count as passed: their fake
-  tools are `sh` scripts, and `koloq` wants an `kqc.exe`. `test_keys_in_pem` does not check
+  tools are `sh` scripts, and `koloq` wants a `kqc.exe`. `test_keys_in_pem` does not check
   the key's mode: Windows has none, a key keeps the ACL of its directory.
 - **Programs whose output legitimately depends on the platform** have a
   `<program>.windows.ref`.

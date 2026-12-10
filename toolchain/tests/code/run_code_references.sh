@@ -19,7 +19,7 @@
 # The native kqc always links: a program that needs what --no-implicit-libs leaves out
 # fails at the link, after writing its object, which is what is compared.
 #
-# Usage: run_code_references.sh <bin dir>    (kqc and kqdis, as nx_prepare_tools makes them)
+# Usage: run_code_references.sh <bin dir>    (kqc and kqdis, as kq_prepare_tools makes them)
 #        UPDATE=1 rewrites the references from the native output (review the diff)
 #########################################################################################
 set -uo pipefail
@@ -35,63 +35,63 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxcoderef.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 CASES="
-P 01_nxc_expressions code expressions
-P 02_nxc_mixed_types code mixed_types
-P 03_nxc_iterator code iterator
-P 04_nxc_others code others
-P 05_nxc_is_isfrom code is_isfrom
-P 06_nxc_external code external
-P 07_nxc_native code native
-L 08_nx_test_module code test_module
-I 09_nx_test_import code test_import test_module
-I 10_nx_test_sub_import code test_sub_import test_module
-I 11_nx_test_multi_imports code test_multi_imports test_module common
-I 12_nx_test_module_chain code test_module_chain common middle
-D 13_nx_test_nxd_module code test_module
-J 14_nx_test_nxd_import code test_import test_module
-B 15_nx_sibling_selfbuild_import code sibling_import sibling_selfbuild
-B 16_nx_extension_private_helper code ext_priv_consumer ext_priv_helper
-B 17_nx_umbrella_cross_family_imports code - shadow umbrella_families
-P 18_nxc_const_join code const_join
-P 19_nxc_dead_jumps code dead_jumps
-L 20_nx_interface_module code itf_lib
-I 21_nx_interface_import code itf_user itf_lib
-J 22_nx_interface_nxd_import code itf_user itf_lib
-I 23_nx_iterators_of_two_units code iter_two_units itermod
-P 01_nx_basic_expressions core basic_expressions
-P 02_nx_enum core enum
-P 03_nx_struct core struct
-P 04_nx_tuple core tuple
-P 05_nx_variant core variant
-P 06_nx_pointer core pointer
-P 07_nx_statement_basic core statement_basic
-P 08_nx_statement_if_while core statement_if_while
-P 09_nx_statement_match core statement_match
-P 10_nx_statement_for core statement_for
-P 11_nx_function_type core function_type
-P 12_nx_basic_class core basic_class
-P 13_nx_class_inheritance core class_inheritance
-P 14_nx_class_operator core class_operator
-P 15_nx_class_super core class_super
-P 16_nx_class_modifiers core class_modifiers
-P 17_nx_struct_generic core struct_generic
-P 18_nx_class_generic core class_generic
-P 19_nx_extensions core extensions
-P 20_nx_function_generic core function_generic
-P 21_nx_lambda_function core lambda_function
-P 22_nx_formatted_string core formatted_string
-P 23_nx_basic_exceptions core basic_exceptions
-P 24_nx_actor_basic core actor_basic
-P 25_nx_actor_inheritance core actor_inheritance
-P 26_nx_actor_spawn core actor_spawn
-P 27_nx_actor_sequencing core actor_sequencing
-P 28_nx_actor_future core actor_future
-P 29_nx_actor_move core actor_move
+P 01_kqc_expressions code expressions
+P 02_kqc_mixed_types code mixed_types
+P 03_kqc_iterator code iterator
+P 04_kqc_others code others
+P 05_kqc_is_isfrom code is_isfrom
+P 06_kqc_external code external
+P 07_kqc_native code native
+L 08_kq_test_module code test_module
+I 09_kq_test_import code test_import test_module
+I 10_kq_test_sub_import code test_sub_import test_module
+I 11_kq_test_multi_imports code test_multi_imports test_module common
+I 12_kq_test_module_chain code test_module_chain common middle
+D 13_kq_test_kqd_module code test_module
+J 14_kq_test_kqd_import code test_import test_module
+B 15_kq_sibling_selfbuild_import code sibling_import sibling_selfbuild
+B 16_kq_extension_private_helper code ext_priv_consumer ext_priv_helper
+B 17_kq_umbrella_cross_family_imports code - shadow umbrella_families
+P 18_kqc_const_join code const_join
+P 19_kqc_dead_jumps code dead_jumps
+L 20_kq_interface_module code itf_lib
+I 21_kq_interface_import code itf_user itf_lib
+J 22_kq_interface_kqd_import code itf_user itf_lib
+I 23_kq_iterators_of_two_units code iter_two_units itermod
+P 01_kq_basic_expressions core basic_expressions
+P 02_kq_enum core enum
+P 03_kq_struct core struct
+P 04_kq_tuple core tuple
+P 05_kq_variant core variant
+P 06_kq_pointer core pointer
+P 07_kq_statement_basic core statement_basic
+P 08_kq_statement_if_while core statement_if_while
+P 09_kq_statement_match core statement_match
+P 10_kq_statement_for core statement_for
+P 11_kq_function_type core function_type
+P 12_kq_basic_class core basic_class
+P 13_kq_class_inheritance core class_inheritance
+P 14_kq_class_operator core class_operator
+P 15_kq_class_super core class_super
+P 16_kq_class_modifiers core class_modifiers
+P 17_kq_struct_generic core struct_generic
+P 18_kq_class_generic core class_generic
+P 19_kq_extensions core extensions
+P 20_kq_function_generic core function_generic
+P 21_kq_lambda_function core lambda_function
+P 22_kq_formatted_string core formatted_string
+P 23_kq_basic_exceptions core basic_exceptions
+P 24_kq_actor_basic core actor_basic
+P 25_kq_actor_inheritance core actor_inheritance
+P 26_kq_actor_spawn core actor_spawn
+P 27_kq_actor_sequencing core actor_sequencing
+P 28_kq_actor_future core actor_future
+P 29_kq_actor_move core actor_move
 P clone_codegen core clone_codegen
-P 30_nx_actor_timers core actor_timers
-P 31_nx_actor_builtins core actor_builtins
-P 32_nx_actor_supervision core actor_supervision
-P 33_nx_actor_interface_forms core actor_interface_forms
+P 30_kq_actor_timers core actor_timers
+P 31_kq_actor_builtins core actor_builtins
+P 32_kq_actor_supervision core actor_supervision
+P 33_kq_actor_interface_forms core actor_interface_forms
 "
 
 # Cases the native kqc does not build yet, each with the compiler limitation that says
@@ -103,8 +103,8 @@ PENDING="
 # Cases left out, and why: a `.kqd` links base into itself (its maps' helpers,
 # `__koloq_map_create`), so its listing would follow base's code rather than the module's.
 LEFT_OUT="
-13_nx_test_nxd_module base_linked_in
-14_nx_test_nxd_import base_linked_in
+13_kq_test_kqd_module base_linked_in
+14_kq_test_kqd_import base_linked_in
 "
 
 FLAGS=(--no-implicit-libs -O 0 -f)
@@ -122,9 +122,9 @@ build_module() {
 build_program() {
     (cd "$1/src" && "$BIN/kqc" "$2.kq" "${FLAGS[@]}" -c "$1/cache/$2" -d "$1/out" -l "$1/src" \
         --kqx "$2.kqx" >>"$1/build.log" 2>&1)
-    local nxo
-    nxo="$(find "$1/out" -name "$2.kqo" 2>/dev/null | head -1)"
-    [ -n "$nxo" ] && cp "$nxo" "$1/src/$2.kqo"
+    local kqo
+    kqo="$(find "$1/out" -name "$2.kqo" 2>/dev/null | head -1)"
+    [ -n "$kqo" ] && cp "$kqo" "$1/src/$2.kqo"
 }
 
 same=0 fail=0 built=0 pending=0 skipped=0 total=0

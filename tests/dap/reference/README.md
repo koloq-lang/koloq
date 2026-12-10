@@ -6,7 +6,7 @@ the reference adapter (the Python one): the requests it sent, the messages it re
 The directory the test programs were compiled into is written `<NXDAP_WORK>`
 (`<NXDAP_WORK_REAL>` with symbolic links resolved).
 
-`NX_DAP_REFERENCE=replay` serves them instead of running the adapter: `nvmdbg` is then
+`NX_DAP_REFERENCE=replay` serves them instead of running the adapter: `kqvmdbg` is then
 compared with a frozen reference, without Python (the gate's N1 and N2). A test whose
 requests no longer match its recording fails and says so.
 

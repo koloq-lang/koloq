@@ -395,7 +395,7 @@ reads 1`).
 **Fix.** Build the binary again with a toolchain of this virtual machine's version; a section
 written by another producer follows `doc/format/compat.md`.
 
-*(tested by the C tests `test_compat` and `test_nxd_compat` of `vm/tests/test_vm_loader.c`, on
+*(tested by the C tests `test_compat` and `test_kqd_compat` of `vm/tests/test_vm_loader.c`, on
 sections and libraries written by hand; end to end by `vm/dynlib_compat` of `tests/vm/cases`, the
 program linked against a library and the library loaded by `lang.dynlib.load`, and the
 `apis` stage's dynamic loads)*

@@ -14,7 +14,7 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     echo "claude.sh: no claude binary (set CLAUDE_BIN)" >&2
     exit 3
 fi
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/nx-bench-solver.XXXXXX") || exit 3
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/kq-bench-solver.XXXXXX") || exit 3
 trap 'rm -rf -- "$WORK"' EXIT
 cd "$WORK" || exit 3
 exec "$BIN" -p --model "$MODEL" --output-format text --tools "" --disable-slash-commands \

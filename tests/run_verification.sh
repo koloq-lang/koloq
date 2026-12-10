@@ -127,11 +127,11 @@ if [ "${1:-}" = "--snapshot" ]; then
     if [ -z "${KQ_CHANGED_LIST:-}" ]; then
         . "$HERE/lib/changes.sh"
         changed_list="$(mktemp "${TMPDIR:-/tmp}/nxchanged.XXXXXX")"
-        nx_changed_files "$REPO" >"$changed_list"
+        kq_changed_files "$REPO" >"$changed_list"
         export KQ_CHANGED_LIST="$changed_list"
     fi
     . "$HERE/lib/snapshot.sh"
-    nx_snapshot_exec "$REPO" tests/run_verification.sh "$@"
+    kq_snapshot_exec "$REPO" tests/run_verification.sh "$@"
 fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxverify.XXXXXX")"
@@ -174,7 +174,7 @@ case "$LEVEL" in n0|n1|n2|n3) ;; *) echo "Error: --level n0, n1, n2 or n3" >&2; 
 . "$HERE/lib/changes.sh"
 AREAS=" all "
 if [ "$LEVEL" != n3 ]; then
-    AREAS=" $(nx_changed_files "$REPO" | nx_change_areas | tr '\n' ' ') "
+    AREAS=" $(kq_changed_files "$REPO" | kq_change_areas | tr '\n' ' ') "
     echo "=== level $LEVEL: changed areas:$AREAS==="
 fi
 # concerns <area>...: a change concerns one of the areas (always at n3, or for a
@@ -194,7 +194,7 @@ concerns() {
 # areas its gate covered. A step that N2 ran is not run again.
 DONE_AREAS=""
 if [ "$LEVEL" = n3 ] && [ -n "${KQ_DONE_LIST:-}" ]; then
-    DONE_AREAS=" $(nx_change_areas <"$KQ_DONE_LIST" | tr '\n' ' ') "
+    DONE_AREAS=" $(kq_change_areas <"$KQ_DONE_LIST" | tr '\n' ' ') "
     echo "=== N3 after a green N2 on this tree: the steps it did not run (its areas:$DONE_AREAS) ==="
 fi
 # due <area>...: the step these areas guard runs -- a change concerns it, and no green N2
@@ -224,7 +224,7 @@ step_time() {
 
 if [ "${1:-}" = "--quick" ]; then
     echo "=== quick: build kqvm + kqvm-dbg, DAP conformance ==="
-    make_kept quick -C vm bin/kqvm bin/kqvm-dbg || echo "  (nvm/kqvm-dbg build: FAILED)"
+    make_kept quick -C vm bin/kqvm bin/kqvm-dbg || echo "  (kqvm/kqvm-dbg build: FAILED)"
     # kqvm-dbg against its frozen sessions (C2 harness port H4).
     dap_out="$(tests/dap/run_dap_sessions.sh 2>&1)"
     printf '%s\n' "$dap_out" | grep -v '^dap sessions:' | cut -c1-300 | head -80
@@ -411,7 +411,7 @@ echo "=== 3. DAP conformance (kqvm-dbg against its frozen sessions) ==="
 # (tests/dap/run_dap_sessions.sh, tests/dap/sessions), compared by content.
 # Needs bin/kqvm-dbg, built by `make` (all).
 # A FAILED build here used to print one line and carry on -- and the DAP tests
-# then passed, against the previous nvmdbg. That is this gate's own staleness
+# then passed, against the previous kqvmdbg. That is this gate's own staleness
 # trap (see the header): a green count measured on a binary that predates the
 # change. Skip the tests instead of grading the wrong binary.
 # The sessions check the compiler's debug information too.
@@ -458,7 +458,7 @@ echo "=== 3d. perf (the toolchain's cost in instructions: kqc, koloq-repl, koloq
 # change not pushed yet, for an N1 never runs it.
 perf_due() {
     if [ "$LEVEL" = n2 ] && [ -n "${KQ_N2_FULL_LIST:-}" ] && [ -f "$KQ_N2_FULL_LIST" ]; then
-        local AREAS=" $(nx_change_areas <"$KQ_N2_FULL_LIST" | tr '\n' ' ') "
+        local AREAS=" $(kq_change_areas <"$KQ_N2_FULL_LIST" | tr '\n' ' ') "
         concerns compiler stdcore std native perf
         return
     fi
@@ -498,7 +498,7 @@ echo "=== 5. leaks (the cases of tests/vm/cases: leaks --atExit on macOS, LeakSa
 # of the VM first would otherwise leave it never run under leaks.
 leaks_due() {
     if [ "$LEVEL" = n2 ] && [ -n "${KQ_N2_FULL_LIST:-}" ] && [ -f "$KQ_N2_FULL_LIST" ]; then
-        local AREAS=" $(nx_change_areas <"$KQ_N2_FULL_LIST" | tr '\n' ' ') "
+        local AREAS=" $(kq_change_areas <"$KQ_N2_FULL_LIST" | tr '\n' ' ') "
         concerns c leaks
         return
     fi
@@ -530,7 +530,7 @@ echo "=== 5b. wasm (the VM built for WebAssembly: kqc.kqx on it under Node, agai
 # KQ_EMSDK) it says it is skipped. Like the leaks step, at N2 it counts every change not pushed.
 wasm_due() {
     if [ "$LEVEL" = n2 ] && [ -n "${KQ_N2_FULL_LIST:-}" ] && [ -f "$KQ_N2_FULL_LIST" ]; then
-        local AREAS=" $(nx_change_areas <"$KQ_N2_FULL_LIST" | tr '\n' ' ') "
+        local AREAS=" $(kq_change_areas <"$KQ_N2_FULL_LIST" | tr '\n' ' ') "
         concerns c compiler stdcore std wasm
         return
     fi
@@ -554,7 +554,7 @@ echo "=== 5c. playground (the page in a headless Chrome: its examples, a compile
 # Emscripten or Node is absent it says it is skipped. At N2 it counts every change not pushed.
 playground_due() {
     if [ "$LEVEL" = n2 ] && [ -n "${KQ_N2_FULL_LIST:-}" ] && [ -f "$KQ_N2_FULL_LIST" ]; then
-        local AREAS=" $(nx_change_areas <"$KQ_N2_FULL_LIST" | tr '\n' ' ') "
+        local AREAS=" $(kq_change_areas <"$KQ_N2_FULL_LIST" | tr '\n' ' ') "
         concerns c compiler stdcore std wasm playground
         return
     fi

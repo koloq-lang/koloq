@@ -19,13 +19,13 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nximplicit.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-NVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
-export PATH="$BIN:$(dirname "$NVM"):$PATH"
+KQVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
+export PATH="$BIN:$(dirname "$KQVM"):$PATH"
 export KOLOQ_STD_LIB="$LIB"
 source "$REPO/toolchain/tests/lib/common.sh"
 
-CHECK="$(nx_build_program "$HERE/implicit_extensions.kq" "$LIB" "$WORK")" || { echo "implicit extensions: FAILED -- cannot build implicit_extensions"; exit 1; }
-(cd "$REPO" && find std -name '*.kq' | sort | xargs "$NVM" --heap-size 1G "$CHECK") >"$WORK/out.txt" 2>&1
+CHECK="$(kq_build_program "$HERE/implicit_extensions.kq" "$LIB" "$WORK")" || { echo "implicit extensions: FAILED -- cannot build implicit_extensions"; exit 1; }
+(cd "$REPO" && find std -name '*.kq' | sort | xargs "$KQVM" --heap-size 1G "$CHECK") >"$WORK/out.txt" 2>&1
 grep -v '^implicit extensions:' "$WORK/out.txt" | sed -E 's/ \([^)]*:[0-9]+\)//g' | sort -u >"$WORK/found.txt"
 grep -v '^#' "$HERE/implicit_extensions_known.txt" | grep -v '^$' | sort -u >"$WORK/known.txt"
 new="$(comm -23 "$WORK/found.txt" "$WORK/known.txt")"

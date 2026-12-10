@@ -122,8 +122,8 @@ mcp_checks() {
     bash "$TESTS_DIR/mcp/run_mcp_checks.sh" "$WORK/lib" "$WORK/bin"
 }
 
-nxprof_checks() {
-    bash "$TESTS_DIR/prof/run_nxprof_checks.sh" "$WORK/lib" "$WORK/bin"
+kqprof_checks() {
+    bash "$TESTS_DIR/prof/run_kqprof_checks.sh" "$WORK/lib" "$WORK/bin"
 }
 
 repl_checks() {
@@ -159,7 +159,7 @@ guide_checks() {
             toolchain/tests/guide/*|toolchain/tests/skills/check_skills.kq)
                 chapters="$chapters 01-introduction 22-formatted-strings 99-unicode" ;;
         esac
-    done < <(nx_changed_files "$REPO_ROOT")
+    done < <(kq_changed_files "$REPO_ROOT")
     chapters="$(echo $chapters | tr ' ' '\n' | sort -u | tr '\n' ' ')"
     if [ -z "${chapters// /}" ]; then
         echo "guide: no chapter or module of the guide changed"
@@ -195,8 +195,8 @@ unit_tests() {
                 name="$(basename "${src%.kq}")"
                 {
                     echo "== $name =="
-                    if nxe="$(nx_build_program "$src" "$WORK/lib" "$WORK")"; then
-                        "${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}" --heap-size 2G "$nxe" </dev/null || echo "$name" >>"$WORK/unit/failed"
+                    if kqx="$(kq_build_program "$src" "$WORK/lib" "$WORK")"; then
+                        "${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}" --heap-size 2G "$kqx" </dev/null || echo "$name" >>"$WORK/unit/failed"
                     else
                         echo "  COMPILE FAILED"
                         echo "$name (compile)" >>"$WORK/unit/failed"
@@ -218,7 +218,7 @@ unit_tests() {
 stage 3 unit "unit tests" unit_tests
 # The toolchain end to end (kqa, kql, kqvm) on tests/vm/kqa.
 stage 3 kqa "tests/vm/kqa assembled by kqa, linked by kql, run on kqvm" "$TESTS_DIR/asm/run_kqa_checks.sh"
-# The programs of tests/lang/compiled compiled by kqc (kqtc.codegen), run on nvm.
+# The programs of tests/lang/compiled compiled by kqc (kqtc.codegen), run on kqvm.
 stage 3 compiled "tests/lang/compiled compiled by kqc, run on kqvm" "$TESTS_DIR/compiled/run_compiled_checks.sh"
 # The diagnostics of tests/lang/core, frozen on the native frontend.
 stage 3 corediag "tests/lang/core diagnostics, frozen on the native frontend" "$TESTS_DIR/frontend/check/run_corediag.sh"
@@ -230,7 +230,7 @@ stage 2 tokref "the native lexer's tokens on the test programs vs their frozen h
 stage 2 apis "API fingerprints: a library linked with another API of its dependency" api_checks
 stage 2 docref "koloq-doc: extraction, checks and sites vs the frozen references; CommonMark" doc_references
 # Self-hosting: the native koloq builds kqtc and the tools as the build scripts do.
-stage 1 selfhost "self-hosting: koloq build of toolchain vs build_nxtc.sh + build_tools.sh" "$TESTS_DIR/parity/run_parity_selfhost.sh"
+stage 1 selfhost "self-hosting: koloq build of toolchain vs build_kqtc.sh + build_tools.sh" "$TESTS_DIR/parity/run_parity_selfhost.sh"
 # Relocation: one project built from two prefixes gives the same bytes.
 stage 2 reloc "relocation: a project built from two prefixes, the same bytes" "$TESTS_DIR/reloc/run_reloc_checks.sh"
 
@@ -240,7 +240,7 @@ stage 3 lsp "language server (kqtc.lsp, tools/kqlsp): LSP sessions" "$TESTS_DIR/
 # The MCP server for assistants against its sessions.
 stage 2 mcp "MCP server (tools/kqmcp): sessions and command line" mcp_checks
 # The profiler (doc/tools/spec/koloq-prof/): koloq-prof run, report, export, diff on a program of known shape.
-stage 2 koloq-prof "profiler (tools/kqprof, kqvm-prof): counts, callers, stacks, the file" nxprof_checks
+stage 2 koloq-prof "profiler (tools/kqprof, kqvm-prof): counts, callers, stacks, the file" kqprof_checks
 # The REPL against its sessions.
 stage 6 repl "REPL (tools/kqrepl): sessions and command line" repl_checks
 # The examples of the skills the toolchain ships, run in koloq-repl, vs their transcripts.
@@ -248,15 +248,15 @@ stage 2 skills "skills (doc/skills): their examples run in koloq-repl" skill_che
 # Every example of the language guide runs as written (or is fenced no-check).
 stage 5 guide "guide (doc/lang/guide): its examples run in koloq-repl" guide_checks
 # The tutorial: its states of the shop build, pass their tests and print what it shows, its
-# blocks quote them, its other examples run in nxrepl.
+# blocks quote them, its other examples run in kqrepl.
 stage 2 tutorial "tutorial (doc/lang/tutorial): its states, its quotes, its examples" tutorial_checks
 
-# changed_stages: the keys of the stages the changed files (nx_changed_files: the
+# changed_stages: the keys of the stages the changed files (kq_changed_files: the
 # branch not yet pushed and the working tree) can affect -- `all` for a file the
 # mapping does not know.
 changed_stages() {
     local f
-    nx_changed_files "$REPO_ROOT" | while IFS= read -r f; do
+    kq_changed_files "$REPO_ROOT" | while IFS= read -r f; do
         case "$f" in
             # The skills' examples run in koloq-repl (stage skills).
             doc/skills/*) echo skills ;;
@@ -323,7 +323,7 @@ changed_stages() {
             toolchain/kqtc/format/*|toolchain/tests/format/*) echo unit kqa compiled coderef apis reloc ;;
             toolchain/kqtc/linker/*|toolchain/tests/linker/*) echo unit kqa compiled pkgcli coderef apis reloc ;;
             toolchain/kqtc/doc/*|toolchain/tests/doc/*) echo unit docref mcp ;;
-            toolchain/tools/kqdis/*|toolchain/tests/dnx/*) echo coderef kqa ;;
+            toolchain/tools/kqdis/*|toolchain/tests/kqdis/*) echo coderef kqa ;;
             tests/vm/kqa/programs/*|vm/src/core/cpu.c|vm/src/core/actor_glue.c) echo kqa compiled ;;
             # The loaders and the load-time verifier: every module any stage loads goes through them.
             vm/src/core/program.c|vm/src/core/verify.c|vm/include/kqvm/verify.h|vm/src/core/dynlib_load.c) echo all ;;
@@ -377,7 +377,7 @@ changed_stages_all() {
     return 1
 }
 
-# stages_for <level>: the stages the changes (nx_changed_files) select at a level, `all` for
+# stages_for <level>: the stages the changes (kq_changed_files) select at a level, `all` for
 # every stage but selfhost.
 #   selfhost (koloq building the toolchain as the build scripts do: both build it whole, the
 #   longest stage) only when koloq or the build changed -- the mapping names it then --, not
@@ -397,12 +397,12 @@ stages_for() {
             done
             # The list is read whole before grep: `| grep -q` under pipefail fails when grep
             # leaves before the list is written (SIGPIPE).
-            if grep -q -E '^toolchain/(kqtc/(linker|driver)/|tools/(kqc|koloq-repl)/)' <<<"$(nx_changed_files "$REPO_ROOT")"; then
+            if grep -q -E '^toolchain/(kqtc/(linker|driver)/|tools/(kqc|koloq-repl)/)' <<<"$(kq_changed_files "$REPO_ROOT")"; then
                 quick="$quick repl"
             fi
             sel=" $quick " ;;
         n1)
-            if ! grep -q -E '^(doc/skills/|toolchain/tests/skills/)' <<<"$(nx_changed_files "$REPO_ROOT")"; then
+            if ! grep -q -E '^(doc/skills/|toolchain/tests/skills/)' <<<"$(kq_changed_files "$REPO_ROOT")"; then
                 sel="${sel/ skills / }"
             fi
             sel="${sel/ selfhost / }" ;;
@@ -497,10 +497,10 @@ selected() {
 
 START_SECONDS=$SECONDS
 echo "== building kqtc.kqs and the native tools =="
-nx_prepare_lib "$WORK/lib" || exit 1
+kq_prepare_lib "$WORK/lib" || exit 1
 # The native tools too, before two lanes ask for them at once -- when a stage to run uses them.
 if selected coderef || selected apis || selected unit || selected pkgcli || selected selfhost || selected docref || selected mcp || selected repl || selected skills || selected guide || selected tutorial; then
-    nx_prepare_tools "$WORK/lib" "$WORK/bin" >"$WORK/tools.log" 2>&1 || { cat "$WORK/tools.log"; exit 1; }
+    kq_prepare_tools "$WORK/lib" "$WORK/bin" >"$WORK/tools.log" 2>&1 || { cat "$WORK/tools.log"; exit 1; }
     # The tree's native tools first on PATH: a stage that runs `kqc`, `kqa`, `kql` or
     # `kqdis` by name (koloq's own tests, selfhost, the object corpus) takes these.
     PATH="$WORK/bin:$PATH"
@@ -550,7 +550,7 @@ fold_lanes() {
 # lanes; 6 (or more) keeps them. By default, from the machine's processors (tests/lib/machine.sh).
 LANES="${KOLOQ_TEST_LANES:-}"
 if [ -z "$LANES" ]; then
-    cores="$(nx_cores)"
+    cores="$(kq_cores)"
     if [ "$cores" -gt "$KQ_SMALL_MACHINE_CORES" ]; then
         LANES=6
     elif [ "$cores" -gt 4 ]; then
@@ -565,7 +565,7 @@ case "$LANES" in
     4|5) LANES=4; fold_lanes 4 ;;
     *) LANES=6 ;;
 esac
-[ "$LANES" = 6 ] || echo "   ($LANES lanes: $(nx_cores) processors${KOLOQ_TEST_LANES:+, KOLOQ_TEST_LANES=$KOLOQ_TEST_LANES})"
+[ "$LANES" = 6 ] || echo "   ($LANES lanes: $(kq_cores) processors${KOLOQ_TEST_LANES:+, KOLOQ_TEST_LANES=$KOLOQ_TEST_LANES})"
 
 rc=0
 failed=()

@@ -131,9 +131,9 @@ skills_into() {
 # not have) is removed. Nothing when no skill is linked into an installed version.
 relink_skills() {
     skills_into "$TOOLCHAINS" || return 0
-    nxpkg="$TOOLCHAINS/$1/bin/koloq"
-    [ -x "$nxpkg" ] || return 0
-    "$nxpkg" skills install --user >/dev/null 2>&1 &&
+    koloq="$TOOLCHAINS/$1/bin/koloq"
+    [ -x "$koloq" ] || return 0
+    "$koloq" skills install --user >/dev/null 2>&1 &&
         say "koloq: the skills for coding agents now come from $1" || true
     for link in "$HOME/.claude/skills"/koloq-* "$HOME/.agents/skills"/koloq-*; do
         [ -L "$link" ] || continue

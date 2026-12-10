@@ -599,7 +599,7 @@ Two limits apply:
 | A built package | `{ kqp = "<url>", checksum = "sha256:…" [, signer = "ed25519:…"] [, mirrors = ["<url>", …]] }` or `{ kqp = "../dist/x-1.0.0.kqp" }` | The version in the archive's `kqp.toml`; the lock pins that archive until [`koloq update`](#managing-dependencies) ([Built packages](#built-packages-kqp)). |
 
 A git source takes exactly one of `tag`, `rev`, `branch`; `tag`, `rev`, `branch` and
-`subdir` belong to a git source only, `checksum` to an `kqp` one (required with a URL). Anything else is refused as soon as the manifest is
+`subdir` belong to a git source only, `checksum` to a `kqp` one (required with a URL). Anything else is refused as soon as the manifest is
 read.
 
 A package that lives in a sub-directory of its repository (a monorepo) adds
@@ -1623,7 +1623,7 @@ They can be written before or after the command (`koloq --home /tmp/h build` or
 | `--index <url \| name>` | The package index for registry dependencies, instead of `KOLOQ_INDEX_URL` and the official index: a URL, a path, or the name of an index of `~/.koloq/config.toml` ([G.9](#several-indexes-and-a-private-one)). |
 
 Written before the command's name only: `--compile-mode in-process|subprocess` (whether
-the compiler runs inside koloq, the default, or as an `kqc` process; default
+the compiler runs inside koloq, the default, or as a `kqc` process; default
 `KOLOQ_COMPILE_MODE`), `--help` and `--version`.
 
 ### Options of `build`, `run` and `test`

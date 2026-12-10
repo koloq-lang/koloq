@@ -18,8 +18,8 @@
 
 ## 15.1 The memory of several actors
 
-Each actor owns a complete `kqvm_mem_t` (heap and stack), an `kqvm_cpu_t` (state shared
-with the runtime: status, waits, caches, C roots) and an `kqvm_vm_t` (its frame
+Each actor owns a complete `kqvm_mem_t` (heap and stack), a `kqvm_cpu_t` (state shared
+with the runtime: status, waits, caches, C roots) and a `kqvm_vm_t` (its frame
 slots, its `callinfo` call stack, `EXC` and the parked exceptions,
 [05](05-execution.md)). The globals (DATA, POOL, BSS, and the `.kqd` area)
 exist only once, in the buffer of the root program.
@@ -67,7 +67,7 @@ larger of what the `.kqx` declares and `--heap-size` / `--stack-size` (otherwise
 own `kqvm_mem_t` ([2.4](02-memory.md#24-the-stack-region)).
 
 **What an actor's VM shares with its creator**: the loaded program
-(`vm->prog`, an `kqvm_prog_t`: functions, TEXT words, `K[]`, field and
+(`vm->prog`, a `kqvm_prog_t`: functions, TEXT words, `K[]`, field and
 import tables, modules), immutable after loading; the RTTI; the debug
 information (`cpu->debug`) and the loaded libraries (`cpu->dynlibs`), copied by
 `kqvm_vm_actor_spawn`. Its **vtables** are its own: `vm->vtables` is built on
@@ -278,7 +278,7 @@ the creator.
 **Actor heap exhausted at spawn.** `instance_addr` is then 0, the spawn succeeds
 anyway, and the actor faults on its first message; supervision takes over.
 
-**The pools.** `kqvm_actor_registry_get_or_create_pool` creates an `kqvm_scheduler_t` on
+**The pools.** `kqvm_actor_registry_get_or_create_pool` creates a `kqvm_scheduler_t` on
 the first name seen (`[runtime.pools.<name>].threads` workers, otherwise
 `pal_hardware_concurrency()`), which the registry owns; a name already seen returns the same pool
 (comparison by content, under `reg->mutex`). All of an actor's messages, including

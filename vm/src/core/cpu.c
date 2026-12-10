@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* cpu.c -- the dispatch loop of the frame-register VM, nvm.
+/* cpu.c -- the dispatch loop of the frame-register VM, kqvm.
  *
  * The instruction families -- moves and loads, integer and float arithmetic,
  * bits, comparisons, jumps, calls, narrow, halt, objects and fields (the fields
@@ -29,7 +29,7 @@
 #include "kqvm/map_layout.h"
 #include "kqvm/compact.h"
 #include "kqvm/actor_glue.h"
-#include "kqvm/debug.h"      /* KQVM_DEBUG_HOOK: nothing in nvm, the debugger's stop in nvmdbg */
+#include "kqvm/debug.h"      /* KQVM_DEBUG_HOOK: nothing in kqvm, the debugger's stop in kqvm-dbg */
 
 #define KQVM_OPCODE_TABLE
 #include "kqvm/opcode.h"
@@ -123,7 +123,7 @@ static int kqvm_vm_init_common(kqvm_vm_t* vm, kqvm_cpu_t* cpu, const kqvm_prog_t
     }
     cpu->stack_walk = kqvm_vm_stack_walk;
     cpu->stack_walk_ctx = vm;
-    kqvm_dynlib_load_hook = kqvm_dynlib_load_program;   /* a `.nxd` of version 2 loads through program.c */
+    kqvm_dynlib_load_hook = kqvm_dynlib_load_program;   /* a `.kqd` of version 2 loads through program.c */
     return 1;
 }
 
@@ -2628,7 +2628,7 @@ L_NEWOBJ: {
     uint64_t addr;
     if (desc != NULL && desc->kind == KQVM_TDK_CLASS) {   /* actors are classes to the RTTI */
         addr = kqvm_cpu_new_class_instance(cpu, t);
-        if (addr != 0) {                                  /* nvm's own vtable, of function indexes */
+        if (addr != 0) {                                  /* kqvm's own vtable, of function indexes */
             uint64_t vt = KQVM_VTABLE_WORD(kqvm_vm_vtable_index(vm, t));
             if (vt == 0) FAULT();
             memcpy(cpu->mem->buf + addr, &vt, 8);

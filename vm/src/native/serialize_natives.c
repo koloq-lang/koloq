@@ -2282,13 +2282,13 @@ static void img_file_sha256(kqvm_binary_file_t* f, uint8_t out[32]) {
 
 /* The package of the class `cls` -- that of the binary defining it: the program, or the library
  * whose own type it is -- and that package's version, into `name` and `version` ("" when the
- * binary names none); with `nxd`, the binary's SHA-256 there. */
+ * binary names none); with `kqd`, the binary's SHA-256 there. */
 static void img_class_package(kqvm_cpu_t* cpu, kqvm_type_id_t cls, char* name, size_t name_cap, char* version,
-                              size_t version_cap, uint8_t* nxd) {
+                              size_t version_cap, uint8_t* kqd) {
     name[0] = '\0';
     version[0] = '\0';
-    if (nxd != NULL) {
-        memset(nxd, 0, 32);
+    if (kqd != NULL) {
+        memset(kqd, 0, 32);
     }
     kqvm_dynlib_registry_t* reg = cpu->dynlibs;
     if (reg == NULL) {
@@ -2303,8 +2303,8 @@ static void img_class_package(kqvm_cpu_t* cpu, kqvm_type_id_t cls, char* name, s
     if (compat->package_version != NULL) {
         snprintf(version, version_cap, "%s", compat->package_version);
     }
-    if (nxd != NULL) {
-        img_file_sha256(lib != NULL ? &lib->file : &reg->program_file, nxd);
+    if (kqd != NULL) {
+        img_file_sha256(lib != NULL ? &lib->file : &reg->program_file, kqd);
     }
     kqvm_dynlib_unlock(reg);
 }
@@ -2331,13 +2331,13 @@ static void img_root_head(kqvm_sbuf_t* b, kqvm_cpu_t* cpu, kqvm_type_id_t cls, u
     kqvm_sbuf_u64(b, epoch);
     char package[512];
     char version[128];
-    uint8_t nxd[32];
-    img_class_package(cpu, cls, package, sizeof package, version, sizeof version, nxd);
+    uint8_t kqd[32];
+    img_class_package(cpu, cls, package, sizeof package, version, sizeof version, kqd);
     kqvm_sbuf_u32(b, (uint32_t)strlen(package));
     kqvm_sbuf_bytes(b, package, strlen(package));
     kqvm_sbuf_u32(b, (uint32_t)strlen(version));
     kqvm_sbuf_bytes(b, version, strlen(version));
-    kqvm_sbuf_bytes(b, nxd, sizeof nxd);
+    kqvm_sbuf_bytes(b, kqd, sizeof kqd);
 }
 
 /* `__image_capture<T>(state: T) -> array<uint8, 0>`: the image of an object at rest, as a
@@ -5154,7 +5154,7 @@ static int img_version_order(const char* a, const char* b) {
  * package (A.8 r. 56); a binary that names no package, or no version, checks neither. The
  * actor's identity is for who resumes it to check, the epoch is not checked, and the binary's
  * hash only for an image in progress. */
-static void imgd_root_head(kqvm_decoder_t* dec, kqvm_type_id_t cls, uint8_t* nxd) {
+static void imgd_root_head(kqvm_decoder_t* dec, kqvm_type_id_t cls, uint8_t* kqd) {
     kqvm_sreader_t* rd = &dec->r;
     char* own = dec_str(dec);                     /* the actor */
     if (own != NULL && strlen(own) < sizeof dec->own_name) {
@@ -5165,9 +5165,9 @@ static void imgd_root_head(kqvm_decoder_t* dec, kqvm_type_id_t cls, uint8_t* nxd
     char* package = dec_str(dec);
     char* version = dec_str(dec);
     const uint8_t* sha = kqvm_sread_bytes(rd, 32); /* the binary's SHA-256 */
-    if (nxd != NULL) {
-        if (sha != NULL) memcpy(nxd, sha, 32);
-        else memset(nxd, 0, 32);
+    if (kqd != NULL) {
+        if (sha != NULL) memcpy(kqd, sha, 32);
+        else memset(kqd, 0, 32);
     }
     if (dec_ok(dec) && cls != 0 && package != NULL && version != NULL) {
         char own_package[512];
@@ -7140,8 +7140,8 @@ static int kqvm_native_serialize_image_spawn(kqvm_cpu_t* cpu) {
     uint32_t state_rec = IMG_NONE, state_member = IMG_NONE;
     uint32_t mailbox_off = 0, mailbox_len = 0, timers_off = 0, timers_len = 0, stack_off = 0, stack_len = 0;
     int has_mailbox = 0, has_timers = 0, has_stack = 0, in_progress = 0;
-    uint8_t written_nxd[32];
-    memset(written_nxd, 0, sizeof written_nxd);
+    uint8_t written_kqd[32];
+    memset(written_kqd, 0, sizeof written_kqd);
     if (dec_ok(dec)) {
         imgd_rec_t* rec = &im->recs[root];
         kqvm_sreader_t* rd = &dec->r;
@@ -7151,7 +7151,7 @@ static int kqvm_native_serialize_image_spawn(kqvm_cpu_t* cpu) {
         if (!dec_ok(dec) || magic != KQVM_NAMES_IMAGE_MAGIC || version != IMG_ROOT_VERSION) {
             dec_fail(dec, "not an image of this version");
         } else {
-            imgd_root_head(dec, target, written_nxd);
+            imgd_root_head(dec, target, written_kqd);
             uint8_t kind = kqvm_sread_u8(rd);
             kqvm_sread_bytes(rd, IMG_HASH);
             if (dec_ok(dec) && kind != 1 && kind != 2) {
@@ -7200,7 +7200,7 @@ static int kqvm_native_serialize_image_spawn(kqvm_cpu_t* cpu) {
         uint8_t own[32];
         char package[512], version[128];
         img_class_package(cpu, target, package, sizeof package, version, sizeof version, own);
-        if (memcmp(own, written_nxd, sizeof own) != 0) {
+        if (memcmp(own, written_kqd, sizeof own) != 0) {
             dec_fail(dec, "an image in progress written by another binary than the one loaded: it resumes on that one only");
         } else if (!has_stack) {
             dec_fail(dec, "an image in progress without its stack");

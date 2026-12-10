@@ -16,7 +16,7 @@ static void test_primitive_sizes(void) {
 /* A user/composite type id (>= KQVM_USER_TYPE_ID_START, e.g. an array's
  * own type) is a reference type whose root type is ADDRESS -- 8 bytes on
  * the wire (doc/format/rtti.md section 5.3). Found missing via a real
- * nxc-compiled program: an array-typed local variable's declared type id
+ * kqc-compiled program: an array-typed local variable's declared type id
  * fell into kqvm_primitive_size/kqvm_val_decode's unhandled default case,
  * silently reading/writing ZERO bytes instead of the 8-byte heap
  * address, corrupting every array (or other composite-typed) local.

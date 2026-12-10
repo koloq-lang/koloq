@@ -25,7 +25,7 @@
 # The documentation (API reference with the native koloq-doc, guides and portals) is
 # built by build/build_doc.sh, after the tools, for the same modules.
 #
-# Built with the native kqc by default, the published seed's with KOLOQ_NXC=seed
+# Built with the native kqc by default, the published seed's with KOLOQ_KQC=seed
 # (build/kqc_choice.sh).
 #########################################################################################
 
@@ -79,7 +79,7 @@ STD_IDENTITY="--package-name std --package-version $STD_VERSION"
 # The compiler, and the assembler and linker of base and actor that go with it.
 # shellcheck source=kqc_choice.sh
 source "$HERE/kqc_choice.sh"
-nxc_choose || exit 1
+kqc_choose || exit 1
 # The names of their options (a published seed may know only the earlier ones).
 kqc_option_names
 KQC_FLAGS="$KQC_NO_IMPLICIT --clean-objects $KQC_QUIET"

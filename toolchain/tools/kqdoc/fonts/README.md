@@ -2,7 +2,7 @@
 
 The two fonts of the documentation's titles and code, served with the documentation rather than
 fetched from a font service at each page: `build/build_doc.sh` copies them into the site's
-shared `assets/fonts/`, and the stylesheet of `nxdoc` declares them (`@font-face`). A site built
+shared `assets/fonts/`, and the stylesheet of `kqdoc` declares them (`@font-face`). A site built
 without them falls back on the system's fonts. The running text uses the system's font.
 
 | file | font | from |

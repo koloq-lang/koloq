@@ -78,7 +78,7 @@ typedef struct {
     char vm[PATH_MAX];
     char heap[64];
     char vm_args[1024];
-    char nxe[PATH_MAX];
+    char kqx[PATH_MAX];
 } nl_config_t;
 
 static void nl_trim(char* s) {
@@ -118,8 +118,8 @@ static int nl_read_config(const char* path, nl_config_t* cfg) {
             dst = cfg->vm_args;
             cap = sizeof(cfg->vm_args);
         } else if (strcmp(line, "kqx") == 0) {
-            dst = cfg->nxe;
-            cap = sizeof(cfg->nxe);
+            dst = cfg->kqx;
+            cap = sizeof(cfg->kqx);
         }
         if (dst != NULL && strlen(value) < cap) {
             memcpy(dst, value, strlen(value) + 1);
@@ -188,7 +188,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    /* At most: vm, --heap-size, heap, the vm_args, nxe, --, the caller's args, NULL. */
+    /* At most: vm, --heap-size, heap, the vm_args, kqx, --, the caller's args, NULL. */
     size_t vm_arg_count = 0;
     for (const char* c = cfg.vm_args; *c != '\0'; c++) {
         vm_arg_count++;                             /* an upper bound: one per character */
@@ -213,17 +213,17 @@ int main(int argc, char** argv) {
     for (char* tok = strtok(cfg.vm_args, " \t"); tok != NULL; tok = strtok(NULL, " \t")) {
         args[n++] = tok;
     }
-    char nxe[PATH_MAX];
-    if (cfg.nxe[0] != '\0') {
-        if (snprintf(nxe, sizeof(nxe), "%s%s", dir, cfg.nxe) >= (int)sizeof(nxe)) {
+    char kqx[PATH_MAX];
+    if (cfg.kqx[0] != '\0') {
+        if (snprintf(kqx, sizeof(kqx), "%s%s", dir, cfg.kqx) >= (int)sizeof(kqx)) {
             return 1;
         }
         struct stat st;
-        if (stat(nxe, &st) != 0) {
-            nl_error("missing %s (rebuild: build/build.sh tools)%s", nxe, "");
+        if (stat(kqx, &st) != 0) {
+            nl_error("missing %s (rebuild: build/build.sh tools)%s", kqx, "");
             return 1;
         }
-        args[n++] = nxe;
+        args[n++] = kqx;
         args[n++] = "--";
     }
     for (int i = 1; i < argc; i++) {

@@ -18,7 +18,7 @@
  * its own name, then `<name>.launch` beside it -- a few `key=value` lines the
  * build writes -- and runs:
  *
- *     <vm> [--heap-size <heap>] [<vm_args>] ["<nxe>" --] <the caller's args>
+ *     <vm> [--heap-size <heap>] [<vm_args>] ["<kqx>" --] <the caller's args>
  *
  *   vm       the VM's file name without `.exe`, looked for beside the
  *            launcher first, then on PATH. Required.
@@ -47,7 +47,7 @@
  *   default=NAME=VALUE  when NAME is not set
  *   require=NAME=TEXT   NAME must be set: `needs NAME (TEXT): set it`
  *   type=NAME=KIND      int, bool, float, url, path: a value that does not fit is refused
- *   nxe=<path>          absolute; the caller's arguments follow it with no `--`
+ *   kqx=<path>          absolute; the caller's arguments follow it with no `--`
  * Every check is made, every failure written, then the status is 1. The order is the
  * POSIX launcher's: unset, env, secrets, defaults, then the checks.
  *
@@ -139,7 +139,7 @@ typedef struct {
     wchar_t vm[MAX_PATH];
     wchar_t heap[64];
     wchar_t vm_args[NL_MAX];
-    wchar_t nxe[NL_MAX];
+    wchar_t kqx[NL_MAX];
     wchar_t app[512];
     int vm_from_path;
     wchar_t* entries[NL_MAX_ENTRIES]; /* "key=value" of unset, env, secret, default, require, type */
@@ -196,7 +196,7 @@ static int nl_read_config(const wchar_t* path, nl_config_t* cfg) {
             dst = cfg->vm_args;
             cap = NL_MAX;
         } else if (wcscmp(w, L"kqx") == 0) {
-            dst = cfg->nxe;
+            dst = cfg->kqx;
             cap = NL_MAX;
         } else if (wcscmp(w, L"app") == 0) {
             dst = cfg->app;
@@ -570,20 +570,20 @@ int wmain(void) {
     if (ok && cfg.vm_args[0] != L'\0') {
         ok = nl_append(cmd, &len, L" ") && nl_append(cmd, &len, cfg.vm_args);
     }
-    if (ok && cfg.nxe[0] != L'\0') {
-        static wchar_t nxe[NL_MAX];
-        if (cfg.vm_from_path && nl_absolute(cfg.nxe)) {
-            wcscpy_s(nxe, NL_MAX, cfg.nxe);
-        } else if (swprintf(nxe, NL_MAX, L"%ls%ls", dir, cfg.nxe) < 0) {
+    if (ok && cfg.kqx[0] != L'\0') {
+        static wchar_t kqx[NL_MAX];
+        if (cfg.vm_from_path && nl_absolute(cfg.kqx)) {
+            wcscpy_s(kqx, NL_MAX, cfg.kqx);
+        } else if (swprintf(kqx, NL_MAX, L"%ls%ls", dir, cfg.kqx) < 0) {
             return 1;
         }
-        if (GetFileAttributesW(nxe) == INVALID_FILE_ATTRIBUTES) {
+        if (GetFileAttributesW(kqx) == INVALID_FILE_ATTRIBUTES) {
             nl_error(cfg.vm_from_path ? L"missing %ls (kqapp install --force reinstalls it)%ls"
                                       : L"missing %ls (rebuild: build/build.sh tools)%ls",
-                     nxe, L"");
+                     kqx, L"");
             return 1;
         }
-        ok = nl_append(cmd, &len, L" ") && nl_append_quoted(cmd, &len, nxe) &&
+        ok = nl_append(cmd, &len, L" ") && nl_append_quoted(cmd, &len, kqx) &&
              (cfg.vm_from_path || nl_append(cmd, &len, L" --"));
     }
     const wchar_t* tail = nl_raw_tail();

@@ -34,8 +34,8 @@ Tests named `loader/…` are the C tests of the loader, `vm/tests/test_vm_loader
    self-contained: the static libraries its units import are linked into it. An executable
    imports each dynamic library whose code or types it names -- a function it calls, a
    class it creates, extends, or only spawns as an actor -- and the library is loaded
-   before the program needs it. *(tested by `coderef/13_nx_test_nxd_module`,
-   `coderef/14_nx_test_nxd_import`, the `lang.dynlib` module suite,
+   before the program needs it. *(tested by `coderef/13_kq_test_kqd_module`,
+   `coderef/14_kq_test_kqd_import`, the `lang.dynlib` module suite,
    `regression/compiler_fixes__a_class_of_a_dynamic_library_only_spawned`,
    `regression/compiler_fixes__a_class_of_a_dynamic_library_only_constructed`)*
 

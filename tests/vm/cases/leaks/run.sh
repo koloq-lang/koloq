@@ -14,13 +14,13 @@
 # Elsewhere, or on macOS without `leaks`, the step says it is skipped.
 set -u
 work="${1:?usage: run.sh <work-dir> [<kqvm>]}"
-nvm="${2:-vm/bin/kqvm}"
+kqvm="${2:-vm/bin/kqvm}"
 here="$(cd "$(dirname "$0")" && pwd)"
 if [ "$(uname -s)" = Linux ]; then
     # LeakSanitizer, in the ASan VM: each process that leaks writes a report into the
     # directory; the reports are counted, never koloq-sweep's verdict -- a case that expects a
     # failing status would pass with LeakSanitizer's.
-    asan="${KQ_LEAKS_ASAN_NVM:-vm/bin/kqvm_asan}"
+    asan="${KQ_LEAKS_ASAN_KQVM:-vm/bin/kqvm_asan}"
     case "$asan" in /*) ;; *) asan="$PWD/$asan" ;; esac
     if [ ! -x "$asan" ]; then
         echo "leaks: FAILED: no $asan (make -C vm bin/kqvm_asan)"
@@ -49,11 +49,11 @@ if [ "$(uname -s)" != Darwin ] || ! command -v leaks >/dev/null 2>&1; then
     echo "leaks: skipped (macOS and Linux only)"
     exit 0
 fi
-case "$nvm" in /*) ;; *) nvm="$PWD/$nvm" ;; esac
+case "$kqvm" in /*) ;; *) kqvm="$PWD/$kqvm" ;; esac
 reports="$work/reports"
 rm -rf "$reports"
 mkdir -p "$reports"
-KQ_LEAKS_NVM="$nvm" KQ_LEAKS_DIR="$reports" "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite tests/vm/cases \
+KQ_LEAKS_KQVM="$kqvm" KQ_LEAKS_DIR="$reports" "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite tests/vm/cases \
     --vm "$here/kqvm.sh" --run-timeout 300 --build-dir "$work/swb" -o "$work/leaks.json" \
     > "$work/kqsweep.out" 2>&1
 cases="$(grep -c '^id = ' tests/vm/cases/programs/cases.toml)"

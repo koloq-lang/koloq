@@ -11,7 +11,7 @@
 # random numbers and identifiers -- only the absence of failures is checked.
 #
 # Usage: run_guide_checks.sh <lib dir> <bin dir> [<chapter>...]
-#        (nx_prepare_lib, nx_prepare_tools; a chapter is a file name without .md)
+#        (kq_prepare_lib, kq_prepare_tools; a chapter is a file name without .md)
 #        KQ_GUIDE_JOBS=<n> sessions side by side (default 8)
 #        KQ_GUIDE_TIMEOUT=<s> how long one chapter's session may take (default 1200: a chapter
 #        of a large module, compiled entry by entry, takes over 500 s on a slow machine)

@@ -35,9 +35,9 @@ int kqvm_reader_magic(kqvm_reader_t* r, const char* expected4);
 
 /* ---- .kqx header (doc/format/kqx.md section 3) ------------------------ */
 
-#define KQVM_NXE_ABI_SIZE 32
+#define KQVM_KQX_ABI_SIZE 32
 
-typedef struct kqvm_nxe_header {
+typedef struct kqvm_kqx_header {
     uint8_t version_major, version_minor, endianness;
     uint32_t entry_point;
     uint32_t data_offset, data_size;
@@ -52,16 +52,16 @@ typedef struct kqvm_nxe_header {
     /* The metadata section (section 9 bis): 0/0 in a 72-byte header. */
     uint32_t metadata_offset, metadata_size;
     /* Major version 2 (a 112-byte header): the ABI identity, NUL-padded; empty otherwise. */
-    char abi[KQVM_NXE_ABI_SIZE + 1];
+    char abi[KQVM_KQX_ABI_SIZE + 1];
     /* From the revision f6, a header ending at 0x78 (data_offset 0x78 or past it) names the
      * compatibility section (doc/format/compat.md) at 0x70; 0 and 0 otherwise. */
     uint32_t compat_offset, compat_size;
-} kqvm_nxe_header_t;
+} kqvm_kqx_header_t;
 
 /* Parses the header of either major version: 72 or 80 bytes for version 1, 112
  * for version 2 (data_offset says which). program.c then refuses a major version
  * other than 2. */
-kqvm_load_status_t kqvm_parse_header(kqvm_reader_t* r, kqvm_nxe_header_t* h);
+kqvm_load_status_t kqvm_parse_header(kqvm_reader_t* r, kqvm_kqx_header_t* h);
 
 /* ---- the RTTI tables shared by both formats ---------------------------- */
 

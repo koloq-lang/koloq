@@ -39,7 +39,7 @@ import run_bench  # noqa: E402  (the load guard, one source of truth)
 BENCH_DIR = Path(__file__).resolve().parent
 C99_DIR = BENCH_DIR.parent
 REPO = C99_DIR.parent.parent
-NVM = C99_DIR / "bin" / "kqvm"
+KQVM = C99_DIR / "bin" / "kqvm"
 
 # Subsystem for a VM symbol. Ordered: the FIRST pattern that matches wins, so
 # the specific ones come before the general ones. Every bucket name is a thing
@@ -181,8 +181,8 @@ def main():
     std_bin = os.environ.get("KOLOQ_STD_BIN")
     if not std_bin:
         die("KOLOQ_STD_BIN is not set -- source the venv and koloq.source first")
-    if not NVM.exists():
-        die(f"{NVM} not found -- run `make` in vm first")
+    if not KQVM.exists():
+        die(f"{KQVM} not found -- run `make` in vm first")
 
     # Shares survive contention better than absolute times do, but the sample
     # COUNT is wall-clock time in milliseconds -- and comparing counts between
@@ -192,12 +192,12 @@ def main():
 
     out = Path(tempfile.mkdtemp(prefix="kqvm_prof_"))
     print(f"work dir: {out}")
-    nxe = Path(std_bin) / "nxe"
+    kqx = Path(std_bin) / "kqx"
 
     # --- kqdis: disassembling the largest artifact in the tree ---------------
     b, s, t, mt = profile(
-        "kqdis", [str(NVM), "--heap-size", "512M", str(nxe / "kqdis.kqx"),
-                str(nxe / "kql.kqx"), "-o", str(out / "x.kqa")],
+        "kqdis", [str(KQVM), "--heap-size", "512M", str(kqx / "kqdis.kqx"),
+                str(kqx / "kql.kqx"), "-o", str(out / "x.kqa")],
         args.seconds, out)
     report("kqdis — disassembling kql.kqx", b, s, t, mt)
 
@@ -207,10 +207,10 @@ def main():
         srcs += sorted(str(p) for p in (REPO / d).glob("*.kqa"))
     if not srcs:
         die("no .kqa corpus found")
-    (out / "nxa_out").mkdir()
+    (out / "kqa_out").mkdir()
     b, s, t, mt = profile(
-        "kqa", [str(NVM), "--heap-size", "512M", str(nxe / "kqa.kqx"),
-                "-q", "-g"] + srcs * args.repeat + ["-d", str(out / "nxa_out")],
+        "kqa", [str(KQVM), "--heap-size", "512M", str(kqx / "kqa.kqx"),
+                "-q", "-g"] + srcs * args.repeat + ["-d", str(out / "kqa_out")],
         args.seconds, out)
     report(f"kqa — assembling {len(srcs)} files x{args.repeat}", b, s, t, mt)
 
@@ -222,7 +222,7 @@ def main():
     # rows exercise.
     ctl_dir = out / "ctl_obj"
     ctl_dir.mkdir()
-    r = subprocess.run([str(NVM), "--heap-size", "512M", str(nxe / "kqa.kqx"),
+    r = subprocess.run([str(KQVM), "--heap-size", "512M", str(kqx / "kqa.kqx"),
                         "-q", "-d", str(ctl_dir)] + srcs, capture_output=True)
     if r.returncode != 0:
         die("could not assemble the control objects: "
@@ -234,7 +234,7 @@ def main():
     # corpus program has its own `main`, so a combined link is refused -- and
     # a control that does not run tells us nothing.
     res = profile(
-        "kql", [str(NVM), "--heap-size", "512M", str(nxe / "kql.kqx"),
+        "kql", [str(KQVM), "--heap-size", "512M", str(kqx / "kql.kqx"),
                 "-q", "-o", str(out / "ctl.kqx"), str(objs[0])],
         args.seconds, out, optional=True)
     if res is None:

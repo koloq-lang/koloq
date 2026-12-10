@@ -130,7 +130,7 @@ machine's debug adapter between `koloq-mcp` and the program.
 
 ## 4.8 In a session
 
-`koloq_repl` (2.22) runs its entries in an `koloq-repl --json` process (`koloq-repl`'s specification,
+`koloq_repl` (2.22) runs its entries in a `koloq-repl --json` process (`koloq-repl`'s specification,
 7) that lives as long as its session.
 
 1. The process is started as `koloq_run_snippet` starts a program (4.2): in a directory of its own,

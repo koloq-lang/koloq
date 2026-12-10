@@ -368,7 +368,7 @@ typedef struct kqvm_dynlib_registry {
     /* The program's compatibility section, checked against every library it loads, as the
      * sections of the libraries already loaded are (dynlib_load.c, dl_check_apis). */
     kqvm_compat_t program_compat;
-    /* The file the program was loaded from (kqvm_load_nxe_file). */
+    /* The file the program was loaded from (kqvm_load_kqx_file). */
     kqvm_binary_file_t program_file;
     char error_detail[1024];
     /* The status of the last load through kqvm_cpu_dynlib_open: what lang.dynlib's exception
@@ -390,9 +390,9 @@ typedef enum kqvm_dynlib_status {
     KQVM_DYNLIB_ERR_NOT_FOUND,     /* no such file on the search path */
     KQVM_DYNLIB_ERR_DENIED,        /* refused by the allowlist */
     KQVM_DYNLIB_ERR_FILE,          /* found but unreadable */
-    KQVM_DYNLIB_ERR_BAD_FORMAT,    /* not a well-formed .nxd */
+    KQVM_DYNLIB_ERR_BAD_FORMAT,    /* not a well-formed .kqd */
     KQVM_DYNLIB_ERR_UNSUPPORTED,   /* a relocation kind the linker never emits */
-    KQVM_DYNLIB_ERR_REGION_FULL,   /* the `.nxd` region has no room (--dynlib-size) */
+    KQVM_DYNLIB_ERR_REGION_FULL,   /* the `.kqd` region has no room (--dynlib-size) */
     KQVM_DYNLIB_ERR_SYMBOL,        /* a STRONG import resolved nowhere */
     KQVM_DYNLIB_ERR_DEPENDENCY,    /* a REQUIRED dependency failed to load */
     KQVM_DYNLIB_ERR_TYPES_FULL,    /* no room left in the program's type table */

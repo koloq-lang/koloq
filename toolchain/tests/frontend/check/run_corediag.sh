@@ -25,9 +25,9 @@ source "$TESTS/lib/common.sh"
 
 CORE="$REPO_ROOT/tests/lang/core"
 FROZEN="$CORE/diagnostics"
-NVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
-if [ ! -x "$NVM" ]; then
-    echo "error: the C VM is not built: $NVM (make -C vm)" >&2
+KQVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
+if [ ! -x "$KQVM" ]; then
+    echo "error: the C VM is not built: $KQVM (make -C vm)" >&2
     exit 1
 fi
 
@@ -36,7 +36,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 # The native compiler builds kqtc.kqs and the dumper.
 source "$REPO_ROOT/build/kqc_choice.sh"
-KOLOQ_NXC=native nxc_choose || exit 1
+KOLOQ_KQC=native kqc_choose || exit 1
 KEEP="$KQ_CACHE/corediag"
 mkdir -p "$KEEP/lib" "$KEEP/bin"
 (cd "$KQ_TOOLCHAIN_DIR" && "${KQC_CMD[@]}" kqtc -c "$KEEP/cache-kqtc" -d "$KEEP/lib" -l "$KOLOQ_STD_LIB" \
@@ -78,9 +78,9 @@ done
 mkdir -p "$WORK/out" "$WORK/jobs"
 for name in "${names[@]}"; do
     printf '"%s" --heap-size 512M "%s" --no-symbols --codes %s "%s" >"%s" 2>&1\n' \
-        "$NVM" "$DUMP" "$(options "$name")" "$(program "$name")" "$WORK/out/$name.diag" >"$WORK/jobs/$name.sh"
+        "$KQVM" "$DUMP" "$(options "$name")" "$(program "$name")" "$WORK/out/$name.diag" >"$WORK/jobs/$name.sh"
 done
-printf '%s\n' "${names[@]}" | xargs -P "$(nx_jobs)" -I{} sh "$WORK/jobs/{}.sh"
+printf '%s\n' "${names[@]}" | xargs -P "$(kq_jobs)" -I{} sh "$WORK/jobs/{}.sh"
 ok=0; ko=0; new=0
 for name in "${names[@]}"; do
     src="$(program "$name")"

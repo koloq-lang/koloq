@@ -181,7 +181,7 @@ int main(void) {
     st = run_main(0, 0, &halt, &id);
     CHECK(st == KQVM_STATUS_HALTED && halt == 42, "work: status %d halt %d", (int)st, halt);
     kqvm_actor_t* l = kqvm_actor_lookup(&reg, id);
-    CHECK(l != NULL && l->vm != NULL, "an kqvm actor");
+    CHECK(l != NULL && l->vm != NULL, "a kqvm actor");
     CHECK(l->hooks_resolved && l->hook_before != KQVM_ACTOR_NO_HOOK && l->hook_after != KQVM_ACTOR_NO_HOOK, "Logger's overrides resolved");
     CHECK(field_i64(l, 8) == 1, "onBeforeMessage once (init and onStart not wrapped): calls = %lld", (long long)field_i64(l, 8));
     CHECK(field_str_is(l, 32, "Logger@work"), "method is the handler's compiled name");

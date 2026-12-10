@@ -120,7 +120,7 @@ def same_tree(a: Path, b: Path, normalize=lambda data: data):
 KQA_PASSES = 12
 
 
-def bench_nxa(work: Path, runs: int):
+def bench_kqa(work: Path, runs: int):
     """The whole .kqa corpus, assembled both ways, with debug info.
 
     One process per side over the whole corpus (`kqa -q <files> -d <dir>`),
@@ -143,7 +143,7 @@ def bench_nxa(work: Path, runs: int):
         srcs += sorted((REPO / d).glob("*.kqa"))
     if not srcs:
         return None
-    ref_dir, nat_dir = work / "nxa_ref", work / "nxa_nat"
+    ref_dir, nat_dir = work / "kqa_ref", work / "kqa_nat"
     ref_dir.mkdir(); nat_dir.mkdir()
 
     # Under Windows, relative to the repository: the absolute paths, twelve times
@@ -204,20 +204,20 @@ def tool(name, side):
 
 
 
-def bench_dnx(work: Path, runs: int):
+def bench_kqdis(work: Path, runs: int):
     """kqdis disassembling the largest artifact available -- the established
     real-program row of this track, and the only one with a recorded history
     (2.50x on 2026-09-24, 1.33x once the .kqx was rebuilt)."""
-    nxe = Path(os.environ.get("KOLOQ_STD_BIN", "")) / "nxe" / "kql.kqx"
-    if not nxe.exists():
+    kqx = Path(os.environ.get("KOLOQ_STD_BIN", "")) / "kqx" / "kql.kqx"
+    if not kqx.exists():
         return None
     py_out, nat_out = work / "py.kqa", work / "nat.kqa"
-    py_best, _ = timed(tool("kqdis", "python") + [str(nxe), "-o", str(py_out)], runs)
-    nat_best, _ = timed(tool("kqdis", "native") + [str(nxe), "-o", str(nat_out)], runs)
+    py_best, _ = timed(tool("kqdis", "python") + [str(kqx), "-o", str(py_out)], runs)
+    nat_best, _ = timed(tool("kqdis", "native") + [str(kqx), "-o", str(nat_out)], runs)
     if py_out.read_bytes() != nat_out.read_bytes():
         die("kqdis: the two disassemblers produced DIFFERENT output. A stale .kqx "
             "does exactly this -- rebuild the tools before reading this row.")
-    return (f"kqdis {nxe.name}", py_best, nat_best,
+    return (f"kqdis {kqx.name}", py_best, nat_best,
             f"{py_out.stat().st_size} bytes, identical")
 
 
@@ -234,7 +234,7 @@ def same_tree_deep(a: Path, b: Path):
 
 
 
-def bench_nxdoc(work: Path, runs: int):
+def bench_kqdoc(work: Path, runs: int):
     """The two documentation generators on one module of the standard library,
     the HTML site the documentation build makes of it."""
     native = native_tool("koloq-doc")
@@ -248,11 +248,11 @@ def bench_nxdoc(work: Path, runs: int):
         return None
     src = REPO / "impl" / "koloq" / "lib" / "std" / "encoding"
     rows = {}
-    for side, cmd in (("python", [sys.executable, "-m", "koloq.nxdoc.cli"]), ("native", [str(native)])):
-        out = work / f"nxdoc_{side}"
+    for side, cmd in (("python", [sys.executable, "-m", "koloq.kqdoc.cli"]), ("native", [str(native)])):
+        out = work / f"kqdoc_{side}"
         rows[side], _ = timed([*cmd, "build", str(src), "--format", "html", "--out-dir", str(out),
                                "--name", "encoding", "--version", "1.0"], runs)
-    ok, detail = same_tree_deep(work / "nxdoc_python", work / "nxdoc_native")
+    ok, detail = same_tree_deep(work / "kqdoc_python", work / "kqdoc_native")
     if not ok:
         die(f"koloq-doc encoding: outputs differ ({detail}) -- not a speed measurement")
     return ("koloq-doc encoding (html)", rows["python"], rows["native"], detail)
@@ -275,7 +275,7 @@ def main():
     if not (PY_ROOT / "koloq").is_dir():
         die(f"the Python twins are not at {PY_ROOT} -- set KOLOQ_PYTHON_ROOT to the "
             "Python toolchain's package directory (the one holding koloq/)")
-    # The twins' packages, for their scripts and for `-m koloq.nxdoc.cli`; the native
+    # The twins' packages, for their scripts and for `-m koloq.kqdoc.cli`; the native
     # tools ignore PYTHONPATH.
     os.environ["PYTHONPATH"] = str(PY_ROOT) + (os.pathsep + os.environ["PYTHONPATH"]
                                                if os.environ.get("PYTHONPATH") else "")
@@ -287,17 +287,17 @@ def main():
 
     rows = []
     print("Assembling the .kqa corpus, both ways...")
-    r = bench_nxa(work, args.runs)
+    r = bench_kqa(work, args.runs)
     if r:
         rows.append(r)
 
     print("Disassembling, both ways...")
-    r = bench_dnx(work, args.runs)
+    r = bench_kqdis(work, args.runs)
     if r:
         rows.append(r)
 
     print("Documenting a module, both generators...")
-    r = bench_nxdoc(work, args.runs)
+    r = bench_kqdoc(work, args.runs)
     if r:
         rows.append(r)
 

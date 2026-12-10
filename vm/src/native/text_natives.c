@@ -198,7 +198,7 @@ static int kqvm_native_text_buf_build(kqvm_cpu_t* cpu) {
 /* ---- casing / measurement --------------------------------------------- */
 
 static int kqvm_text_is_ascii_space(uint8_t b) {
-    return b == ' ' || (b >= 9 && b <= 13); /* space, \t \n \v \f \r -- matches text.nx's own __is_ws */
+    return b == ' ' || (b >= 9 && b <= 13); /* space, \t \n \v \f \r -- matches text.kq's own __is_ws */
 }
 
 static uint8_t kqvm_text_ascii_upper(uint8_t b) {
@@ -636,7 +636,7 @@ static int kqvm_text_is_trim_blank(uint8_t b) {
  * replaces (__koloq_string_trim, _ltrim, _rtrim, base/string.kqa) answer a
  * slice, or "" when nothing is left. Walking code points through str_get
  * in the interpreter, from the right too, each read locating its byte again,
- * cost 16.8 % of the instructions of nxa. Walking bytes is the same
+ * cost 16.8 % of the instructions of kqa. Walking bytes is the same
  * thing on valid UTF-8: a continuation byte is never one of the four blanks.
  * The kept bytes are copied out before the result is allocated, which may
  * move `s`. */

@@ -433,7 +433,7 @@ void kqvm_actor_invoke_on_error(kqvm_actor_registry_t* reg, kqvm_actor_t* actor)
     kqvm_val_t exc_arg = kqvm_val_address(exc_tag, exc_addr);
     /* The message frame setup forgets the uncaught exception (it is a new
      * message's), but the rest of kqvm_actor_drive still needs it once onError
-     * returns -- supervision gives its headline to onRestart (NVM known issue
+     * returns -- supervision gives its headline to onRestart (KQVM known issue
      * 38). The runner keeps it on the native root stack meanwhile (onError may
      * allocate, and a compaction move it) and restores the message's state
      * after, a crash inside onError swallowed. */

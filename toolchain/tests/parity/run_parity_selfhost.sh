@@ -5,7 +5,7 @@
 # workspace toolchain/koloq.toml, and gets what the build scripts get
 # in either build:
 #
-#   A. the build scripts, as build.sh runs them: build_nxtc.sh then build_tools.sh, with
+#   A. the build scripts, as build.sh runs them: build_kqtc.sh then build_tools.sh, with
 #      a native kqc built from this tree (installed in a directory of their own);
 #   B. `koloq build` of a copy of the workspace, by a native koloq built from this tree,
 #      compiling in its process.
@@ -26,8 +26,8 @@ REPO_ROOT="$(cd "$TOOLCHAIN_DIR/.." && pwd)"
 cd "$REPO_ROOT" || exit 1
 . "$TOOLCHAIN_DIR/tests/lib/common.sh"
 
-NVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
-[ -x "$NVM" ] || { echo "error: the C VM is not built: $NVM (make -C vm)" >&2; exit 1; }
+KQVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
+[ -x "$KQVM" ] || { echo "error: the C VM is not built: $KQVM (make -C vm)" >&2; exit 1; }
 TOOLS="kqdis kqa kql kqdbg kqdoc kqcldr kqc koloq kqapp kqlsp kqsweep kqmcp kqprof kqrepl"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/selfhost.XXXXXX")"
@@ -35,9 +35,9 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/selfhost.XXXXXX")"
 
 # The native kqc and koloq of this tree, built by the installed kqc (the tests' oracle; the
 # native kqc built by itself gives the same bytes).
-nx_prepare_lib "$WORK/lib" >"$WORK/prep.log" 2>&1 || { echo "cannot build kqtc.kqs:"; tail -20 "$WORK/prep.log"; exit 1; }
-NXC="$(nx_build_program "$TOOLCHAIN_DIR/tools/kqc" "$WORK/lib" "$WORK" 2>"$WORK/nxc.log")" || { echo "cannot build tools/kqc"; tail -20 "$WORK/nxc.log"; exit 1; }
-NXPKG="$(nx_build_program "$TOOLCHAIN_DIR/tools/koloq" "$WORK/lib" "$WORK" 2>"$WORK/nxpkg.log")" || { echo "cannot build tools/koloq"; tail -20 "$WORK/nxpkg.log"; exit 1; }
+kq_prepare_lib "$WORK/lib" >"$WORK/prep.log" 2>&1 || { echo "cannot build kqtc.kqs:"; tail -20 "$WORK/prep.log"; exit 1; }
+KQC="$(kq_build_program "$TOOLCHAIN_DIR/tools/kqc" "$WORK/lib" "$WORK" 2>"$WORK/kqc.log")" || { echo "cannot build tools/kqc"; tail -20 "$WORK/kqc.log"; exit 1; }
+KOLOQ="$(kq_build_program "$TOOLCHAIN_DIR/tools/koloq" "$WORK/lib" "$WORK" 2>"$WORK/koloq.log")" || { echo "cannot build tools/koloq"; tail -20 "$WORK/koloq.log"; exit 1; }
 
 # The standard library without kqtc: each build puts its own kqtc.kqs beside it.
 mkdir -p "$WORK/std"
@@ -48,10 +48,10 @@ done
 # A. The build scripts, with the native kqc installed in a bin directory of their own
 # (kqc_choice.sh takes KOLOQ_STD_BIN/kqc and KOLOQ_STD_BIN/kqx/kqc.kqx).
 mkdir -p "$WORK/a/bin/kqx" "$WORK/a/lib"
-cp "$NXC" "$WORK/a/bin/kqx/kqc.kqx"
+cp "$KQC" "$WORK/a/bin/kqx/kqc.kqx"
 cat >"$WORK/a/bin/kqc" <<LAUNCHER
 #!/usr/bin/env bash
-exec "$NVM" --heap-size 2G "$WORK/a/bin/kqx/kqc.kqx" "\$@"
+exec "$KQVM" --heap-size 2G "$WORK/a/bin/kqx/kqc.kqx" "\$@"
 LAUNCHER
 chmod +x "$WORK/a/bin/kqc"
 cp -R "$WORK/std/." "$WORK/a/lib/"
@@ -61,11 +61,11 @@ for f in koloq-launcher koloq-launcher.exe; do
         cp "$KOLOQ_STD_BIN/$f" "$WORK/a/bin/"
     fi
 done
-echo "== A: build_nxtc.sh, build_tools.sh =="
+echo "== A: build_kqtc.sh, build_tools.sh =="
 (
-    export KOLOQ_STD_BIN="$WORK/a/bin" KOLOQ_STD_LIB="$WORK/a/lib" KOLOQ_NXC=native
-    unset NXTC_NO_DOCS
-    "$TOOLCHAIN_DIR/../build/build_nxtc.sh" "$WORK/a/lib" &&
+    export KOLOQ_STD_BIN="$WORK/a/bin" KOLOQ_STD_LIB="$WORK/a/lib" KOLOQ_KQC=native
+    unset KQTC_NO_DOCS
+    "$TOOLCHAIN_DIR/../build/build_kqtc.sh" "$WORK/a/lib" &&
         KOLOQ_TOOLS_ONLY="$TOOLS" "$TOOLCHAIN_DIR/../build/build_tools.sh" "$WORK/a/out"
 ) >"$WORK/a.log" 2>&1 || { echo "MISMATCH selfhost: the build scripts failed"; tail -20 "$WORK/a.log"; exit 1; }
 
@@ -73,13 +73,13 @@ echo "== A: build_nxtc.sh, build_tools.sh =="
 echo "== B: koloq build -C toolchain =="
 mkdir -p "$WORK/b/ws/lib" "$WORK/b/ws/tools"
 cp "$TOOLCHAIN_DIR/koloq.toml" "$WORK/b/ws/"
-nx_copy_tree "$TOOLCHAIN_DIR/kqtc" "$WORK/b/ws/kqtc" target .koloq
+kq_copy_tree "$TOOLCHAIN_DIR/kqtc" "$WORK/b/ws/kqtc" target .koloq
 for t in $TOOLS; do
-    nx_copy_tree "$TOOLCHAIN_DIR/tools/$t" "$WORK/b/ws/tools/$t" target .koloq
+    kq_copy_tree "$TOOLCHAIN_DIR/tools/$t" "$WORK/b/ws/tools/$t" target .koloq
 done
 (
     export KOLOQ_STD_LIB="$WORK/std" KOLOQ_COMPILE_MODE=in-process
-    "$NVM" --heap-size 2G -l "$WORK/lib" -l "$WORK/std" "$NXPKG" build -C "$WORK/b/ws" --home "$WORK/b/home"
+    "$KQVM" --heap-size 2G -l "$WORK/lib" -l "$WORK/std" "$KOLOQ" build -C "$WORK/b/ws" --home "$WORK/b/home"
 ) >"$WORK/b.log" 2>&1 || { echo "MISMATCH selfhost: koloq build failed"; tail -20 "$WORK/b.log"; exit 1; }
 B_OUT="$WORK/b/ws/target/debug"
 
@@ -96,7 +96,7 @@ metadata_text() {
 # The listing of a program by the native kqdis the build scripts made, but its `.package`: the
 # compatibility section, whose strings the package identity shifts, read as directives.
 listing() {
-    "$NVM" "$WORK/a/out/kqx/kqdis.kqx" -- "$1" -o "$WORK/listing-$2.kqa" >/dev/null 2>&1 &&
+    "$KQVM" "$WORK/a/out/kqx/kqdis.kqx" -- "$1" -o "$WORK/listing-$2.kqa" >/dev/null 2>&1 &&
         grep -av -e '^Disassembling' -e '^\.package ' "$WORK/listing-$2.kqa"
 }
 # The bytes 0x50 up to the metadata, the compatibility section's place and size (0x70..0x77)
@@ -130,7 +130,7 @@ done
 # section lists), with the native kqdis the build scripts made
 # (it holds kqtc.kqs) and the native docs dumper. The metadata view
 # (kqdis -m) is not compared.
-EMBEDDED="$(nx_build_program "$TOOLCHAIN_DIR/tests/doc/dump_embedded.kq" "$WORK/lib" "$WORK" 2>"$WORK/embedded.log")" \
+EMBEDDED="$(kq_build_program "$TOOLCHAIN_DIR/tests/doc/dump_embedded.kq" "$WORK/lib" "$WORK" 2>"$WORK/embedded.log")" \
     || { echo "cannot build tests/doc/dump_embedded.kq"; tail -20 "$WORK/embedded.log"; exit 1; }
 # Each listed beside the same standard library: kqdis gives a call's argument count from the
 # library beside the listed one that defines the callee, 0 when there is none.
@@ -142,8 +142,8 @@ for view in kqdis docs; do
         lib="$WORK/a/lib/kqtc.kqs"
         [ "$side" = b ] && lib="$WORK/b-lib/kqtc.kqs"
         case "$view" in
-            kqdis) "$NVM" --heap-size 2G "$WORK/a/out/kqx/kqdis.kqx" -- "$lib" -o "$WORK/$side-code.kqa" >/dev/null 2>&1; grep -av '^Disassembling' "$WORK/$side-code.kqa" | grep -av '^\.package ' >"$WORK/$side.$view" ;;
-            docs) "$NVM" --heap-size 2G "$EMBEDDED" "$lib" >"$WORK/$side.$view" 2>&1 ;;
+            kqdis) "$KQVM" --heap-size 2G "$WORK/a/out/kqx/kqdis.kqx" -- "$lib" -o "$WORK/$side-code.kqa" >/dev/null 2>&1; grep -av '^Disassembling' "$WORK/$side-code.kqa" | grep -av '^\.package ' >"$WORK/$side.$view" ;;
+            docs) "$KQVM" --heap-size 2G "$EMBEDDED" "$lib" >"$WORK/$side.$view" 2>&1 ;;
         esac
     done
     if [ ! -s "$WORK/a.$view" ] || ! cmp -s "$WORK/a.$view" "$WORK/b.$view"; then

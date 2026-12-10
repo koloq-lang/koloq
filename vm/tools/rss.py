@@ -135,7 +135,7 @@ def main(sampler=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", type=int, default=3)
-    ap.add_argument("--nvm", default=str(sampler["kqvm"]),
+    ap.add_argument("--kqvm", default=str(sampler["kqvm"]),
                     help="the C99 binary to measure (default: %s)" % sampler["kqvm"])
     ap.add_argument("--keep-build", action="store_true")
     args = ap.parse_args()
@@ -143,7 +143,7 @@ def main(sampler=None):
     for note in sampler["notes"]:
         print(note)
 
-    kqvm = Path(args.nvm)
+    kqvm = Path(args.kqvm)
     if not kqvm.exists():
         die(f"{kqvm} not found -- run `make` in vm first")
     if shutil.which("kqc") is None:
@@ -158,8 +158,8 @@ def main(sampler=None):
     # ---- 1. The floor: a program whose main() does nothing at all. --------
     floor_src = build_dir / "rss_floor.kq"
     floor_src.write_text("program rss_floor\n\nfn main() {\n}\n")
-    floor_nxe = run_bench.build_nxe_from_local("rss_floor", build_dir)
-    floor_rss, floor_fp, _ = peak([kqvm, floor_nxe], runs=args.runs)
+    floor_kqx = run_bench.build_kqx_from_local("rss_floor", build_dir)
+    floor_rss, floor_fp, _ = peak([kqvm, floor_kqx], runs=args.runs)
 
     print("\n=== 1. VM floor (empty main) ===")
     print(f"  {R:<15} {floor_rss:>12} B  ({mb(floor_rss)} MB)")
@@ -172,7 +172,7 @@ def main(sampler=None):
     print(f"  {'heap':>8}  {R:>12}  {'MB':>7}")
     heap_rows = []
     for hs in ("1M", "16M", "64M", "256M", "512M", "1G"):
-        rss, _, _ = peak([kqvm, "--heap-size", hs, floor_nxe], runs=args.runs)
+        rss, _, _ = peak([kqvm, "--heap-size", hs, floor_kqx], runs=args.runs)
         heap_rows.append((hs, rss))
         print(f"  {hs:>8}  {rss:>12}  {mb(rss):>7}")
 
@@ -181,21 +181,21 @@ def main(sampler=None):
     print(f"  {'program':<22} {'N':>10}  {R:>12} {'MB':>7}  {'over floor':>11}")
     prog_rows = []
     for element, n in run_bench.COMPARE.items():
-        nxe = run_bench.build_compare_nxe(element, n, build_dir)
-        rss, fp, _ = peak([kqvm, "--heap-size", "512M", nxe], runs=args.runs)
+        kqx = run_bench.build_compare_kqx(element, n, build_dir)
+        rss, fp, _ = peak([kqvm, "--heap-size", "512M", kqx], runs=args.runs)
         prog_rows.append((f"cmp_{element}", n, rss, rss - floor_rss))
         print(f"  {'cmp_' + element:<22} {n:>10}  {rss:>12} {mb(rss):>7}  "
               f"{mb(rss - floor_rss):>10} MB")
 
     for name, extra in run_bench.BENCHMARKS.items():
-        nxe = run_bench.build_nxe(name, build_dir)
+        kqx = run_bench.build_kqx(name, build_dir)
         # These programs do NOT all exit 0: bench_calls ends `halt R3` with
         # R3 = counter mod 256 = 224, its own self-check. Hardcoding 0 here
         # would reject a correct run; hardcoding 224 would accept a broken
         # one. The reference VM decides what the right status is, exactly as
         # run_bench.py cross-checks it -- the guard stays a guard.
-        ref = subprocess.run(["kqvm"] + extra + [str(nxe)], capture_output=True)
-        rss, fp, _ = peak([kqvm] + extra + [nxe], expect_exit=ref.returncode,
+        ref = subprocess.run(["kqvm"] + extra + [str(kqx)], capture_output=True)
+        rss, fp, _ = peak([kqvm] + extra + [kqx], expect_exit=ref.returncode,
                               runs=args.runs)
         prog_rows.append((name, None, rss, rss - floor_rss))
         print(f"  {name:<22} {'-':>10}  {rss:>12} {mb(rss):>7}  "
@@ -229,8 +229,8 @@ def main(sampler=None):
             "    }\n"
             "}\n"
         )
-        nxe = run_bench.build_nxe_from_local(f"rss_actors_{n}", build_dir)
-        rss, _, _ = peak([kqvm, "--heap-size", "256M", nxe], runs=args.runs)
+        kqx = run_bench.build_kqx_from_local(f"rss_actors_{n}", build_dir)
+        rss, _, _ = peak([kqvm, "--heap-size", "256M", kqx], runs=args.runs)
         actor_rows.append((n, rss))
         per = (rss - actor_rows[0][1]) / (n - 1) if n > 1 else 0
         print(f"  {n:>8}  {rss:>12}  {mb(rss):>7}  "
@@ -245,16 +245,16 @@ def main(sampler=None):
     # run on CPython. Same input, same output, byte for byte (asserted
     # below), so the two peak-RSS figures are directly comparable.
     print("\n=== 5. Real program: kqdis disassembling itself ===")
-    dnx_nxe = Path.home() / "Dev" / "devenv" / "koloq" / "bin" / "nxe" / "kqdis.kqx"
-    if not dnx_nxe.exists():
-        print(f"  SKIPPED: {dnx_nxe} not found -- run build/build_tools.sh")
+    kqdis_kqx = Path.home() / "Dev" / "devenv" / "koloq" / "bin" / "kqx" / "kqdis.kqx"
+    if not kqdis_kqx.exists():
+        print(f"  SKIPPED: {kqdis_kqx} not found -- run build/build_tools.sh")
     else:
-        nat_out = build_dir / "dnx_native.kqa"
-        py_out = build_dir / "dnx_python.kqa"
-        nat_rss, _, _ = peak([kqvm, "--heap-size", "512M", dnx_nxe, dnx_nxe,
+        nat_out = build_dir / "kqdis_native.kqa"
+        py_out = build_dir / "kqdis_python.kqa"
+        nat_rss, _, _ = peak([kqvm, "--heap-size", "512M", kqdis_kqx, kqdis_kqx,
                                   "-o", nat_out], runs=args.runs)
-        py_dnx = sampler.get("py_dnx", ["kqdis"])  # Windows: not pip's kqdis.exe launcher
-        py_rss, _, _ = peak(py_dnx + [dnx_nxe, "-o", py_out], runs=args.runs)
+        py_kqdis = sampler.get("py_kqdis", ["kqdis"])  # Windows: not pip's kqdis.exe launcher
+        py_rss, _, _ = peak(py_kqdis + [kqdis_kqx, "-o", py_out], runs=args.runs)
         a, b = nat_out.read_bytes(), py_out.read_bytes()
         if a != b:
             die(f"kqdis native and Python outputs DIFFER ({len(a)} vs {len(b)} bytes) -- "

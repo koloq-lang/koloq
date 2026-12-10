@@ -147,7 +147,7 @@ which reads `<program>.launch` beside it (3.10.1). It applies 3.1, 3.4, 3.6 and 
 values `install.toml` holds, written into it literally and quoted, without sourcing any
 file; resolves the references of `[secrets]` as 3.5 says (the reference written into the
 launcher, never a value); then `exec`s `kqvm`, which keeps the program's process, signals, standard streams and
-status. Its messages name `kqapp` (`… : kqapp update zlog`). Without an `kqvm` on the `PATH`
+status. Its messages name `kqapp` (`… : kqapp update zlog`). Without a `kqvm` on the `PATH`
 (3.1 rule 1; `kqvm.exe` on Windows, looked up on the `PATH` alone, never beside the launcher), both stop with status 127 and `zlogcat: no kqvm on
 PATH: install the Koloq runtime` on standard error.
 

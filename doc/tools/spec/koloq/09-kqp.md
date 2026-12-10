@@ -99,7 +99,7 @@ README*, LICENSE*, CHANGELOG* the package root's files of these names, when pres
    graph into its .kqd, and <dep> would be loaded apart: link it statically`. The mark of
    the mode is the `[[policy]]` entry of the `mesh` profile (9.3 rule 4 ter), under the
    signature like the rest. *(`T/pack`: `test_a_mesh_package_is_autonomous`,
-   `test_a_mesh_package_builds_one_nxd`, `test_a_mesh_package_links_its_whole_graph`.)*
+   `test_a_mesh_package_builds_one_kqd`, `test_a_mesh_package_links_its_whole_graph`.)*
 7. **`security.toml`**, the security descriptor at the root of a package's sources
    (Actor Mesh A.3), is at the root of the archive for every package that has one, a
    contract as well as an Actor Mesh package, and `[contents].security` names it
@@ -275,7 +275,7 @@ sha256 = "…"
    as for sources (2.4 rule 2, 2.14 rule 1). An Actor Mesh package's `.kqp` (9.2 rule 6) is
    never a dependency: a package reaches it through its contract (Actor Mesh 17.2 rule 1),
    `cart 1.5.0: an Actor Mesh package's .kqp is not a dependency: depend on its contract`
-   *(`T/pack`: `test_a_mesh_nxp_is_not_a_dependency`)*.
+   *(`T/pack`: `test_a_mesh_kqp_is_not_a_dependency`)*.
 5. **The store.** A `.kqp` is downloaded into `kqp/<name>/<version>-<h>.kqp` of the
    store (`<h>`: the first 16 hex digits of its SHA-256, 5.2), checked against the
    checksum expected (the manifest's, the lock's, or the index's) —
@@ -332,7 +332,7 @@ sha256 = "…"
    - An index's `[[versions.kqp]]` may give `signer` (5.4), written by `publish --kqp` for
      a signed archive: a build that takes it checks it.
    - **The first key seen is kept** (as SSH's `known_hosts`):
-     the lock records the signer of a package's `.kqp` (`signer`, 4.1) -- of an `kqp`
+     the lock records the signer of a package's `.kqp` (`signer`, 4.1) -- of a `kqp`
      source when it is resolved, of a package of the index when its version's
      `[[versions.kqp]]` name one signer. From then on every `.kqp` of that package must be
      signed by that key, whatever the manifest or the index say later: `zlog 1.5.0: signed
@@ -602,7 +602,7 @@ launching point applies the declared variables (2.15) the same way for `koloq ru
    archive whose bill names another graph than `[built-with]`; `info --sbom` prints it
    whole (`kqapp` 2.7, 2.8).
 
-**Tested by** `T/pack` (`test_the_nxp_carries_an_sbom`: the entry, `[contents]`, its form,
+**Tested by** `T/pack` (`test_the_kqp_carries_an_sbom`: the entry, `[contents]`, its form,
 `kqapp verify` and `info --sbom`), `NT/sbom_openrpc_test.kq` (determinism, the serial number,
 read back, a graph that differs).
 

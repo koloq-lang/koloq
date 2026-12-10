@@ -24,7 +24,7 @@ Each process is measured directly. That matters for the reference `kqdis`: the
 measuring it would report the launcher's few hundred kilobytes. And the same
 holds one level down: a venv's own Scripts\\python.exe is a redirector that
 starts the base interpreter as a child (6.6 MB measured, for a run whose real
-interpreter is far bigger). Section 5 therefore runs dnx.main() in the BASE
+interpreter is far bigger). Section 5 therefore runs kqdis.main() in the BASE
 interpreter (sys._base_executable), told about the venv through
 __PYVENV_LAUNCHER__ -- exactly what the redirector itself does.
 
@@ -115,9 +115,9 @@ WINDOWS = {
     "text": ".text+.rdata",
     "kqvm": rss.C99_DIR / "build" / "win" / "kqvm.exe",
     # The console-script entry point, run by the BASE interpreter -- see the
-    # docstring -- and not `-m`: dnx.py's own __main__ block is a developer
+    # docstring -- and not `-m`: kqdis.py's own __main__ block is a developer
     # scaffold with hard-coded test paths.
-    "py_dnx": [getattr(sys, "_base_executable", sys.executable), "-c",
+    "py_kqdis": [getattr(sys, "_base_executable", sys.executable), "-c",
                "import sys; from koloq.disasm.cli.kqa import main; sys.exit(main())"],
     "notes": [
         "Windows sampler (tools/rss_windows.py): 'peak WS' = PeakWorkingSetSize, the same",
