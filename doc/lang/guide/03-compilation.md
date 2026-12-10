@@ -27,9 +27,9 @@ that a build from the cache gives exactly the bytes of a build with `-f`.
 
 | Target | Option | Description |
 |--------|--------|-------------|
-| Executable | `-kqx <name>` | Produces a runnable `.kqx` |
-| Static library | `-kqs <name>` | Produces a static module `.kqs` |
-| Dynamic library | `-kqd <name>` | Produces a dynamic module `.kqd` |
+| Executable | `--kqx <name>` | Produces a runnable `.kqx` |
+| Static library | `--kqs <name>` | Produces a static module `.kqs` |
+| Dynamic library | `--kqd <name>` | Produces a dynamic module `.kqd` |
 
 When providing multiple input files, they must all be part of the same `program` or
 `module` (consistent top-level declaration), because `kqc` produces a single target.
@@ -38,22 +38,22 @@ When providing multiple input files, they must all be part of the same `program`
 
 ```bash
 # Compile a single file into an executable
-kqc file.kq -kqx file.kqx
+kqc file.kq --kqx file.kqx
 
 # Compile multiple files into one executable
-kqc file1.kq file2.kq -kqx file.kqx
+kqc file1.kq file2.kq --kqx file.kqx
 
 # Glob patterns are supported
-kqc *.kq -kqx file.kqx
+kqc *.kq --kqx file.kqx
 
 # Compile every .kq file in a directory
-kqc src/ -kqx file.kqx
+kqc src/ --kqx file.kqx
 
 # Compile a directory and output artifacts to build/
-kqc src/ -d build/ -kqx file.kqx
+kqc src/ -d build/ --kqx file.kqx
 
 # Build a static module library
-kqc module/ -kqs test_module.kqs
+kqc module/ --kqs test_module.kqs
 ```
 
 ## 3.4 Compiler Options
@@ -62,25 +62,25 @@ kqc module/ -kqs test_module.kqs
 |--------|-------------|
 | `-h`, `--help` | Display help |
 | `--version` | Print the toolchain version (`kqc <version>`) and exit |
-| `-s`, `--source <dir>` | Source directory (default: current directory) |
-| `-d`, `--destination <dir>` | Output directory for generated files |
+| `-s`, `--source-dir <dir>` | Source directory (default: current directory) |
+| `-d`, `--out-dir <dir>` | Output directory for generated files |
 | `-c`, `--cache-dir <dir>` | Cache directory (default: `.koloq-cache`) |
 | `-l`, `--lib-dir <dir>` | Library directory used to resolve imported modules and static libraries (default: `./lib`) |
-| `-std`, `--std-dir <dir>` | Standard library directory (default: `KOLOQ_STD_LIB`) |
+| `--std-dir <dir>` | Standard library directory (default: `KOLOQ_STD_LIB`) |
 | `-f`, `--force` | Force recompilation, bypassing the cache |
-| `-kqx <name>` | Output executable name |
-| `-kqs <name>` | Output static library (module) name |
-| `-kqd <name>` | Output dynamic library (module) name |
-| `-ll`, `--link <lib>` | Link with a library (looks for `.kqs` first, then `.kqd`) |
-| `-ls`, `--link-static <lib>` | Link with a static library (`.kqs` only) |
-| `-ld`, `--link-dynamic <lib>` | Link with a dynamic library (`.kqd`) |
+| `--kqx <name>` | Output executable name |
+| `--kqs <name>` | Output static library (module) name |
+| `--kqd <name>` | Output dynamic library (module) name |
+| `--link <lib>` | Link with a library (looks for `.kqs` first, then `.kqd`) |
+| `--link-static <lib>` | Link with a static library (`.kqs` only) |
+| `--link-dynamic <lib>` | Link with a dynamic library (`.kqd`) |
 | `--disable-debug` | Do not embed debug information in output files |
 | `--strip-generic-comments` | Export the source of the generics without its comments, keeping the debug information |
-| `--heap-size <size>` | Heap the program needs (`64M`, `512k`, `1G`), written into the `.kqx` (`-kqx` only): the VM keeps it as a minimum, so `kqvm app.kqx` needs no option ([chapter 72](72-os.md)). `koloq` passes `[package] heap-size` for you |
+| `--heap-size <size>` | Heap the program needs (`64M`, `512k`, `1G`), written into the `.kqx` (`--kqx` only): the VM keeps it as a minimum, so `kqvm app.kqx` needs no option ([chapter 72](72-os.md)). `koloq` passes `[package] heap-size` for you |
 | `--stack-size <size>` | Stack the program needs, written into the `.kqx` like `--heap-size` |
-| `-e`, `--entry <fn>` | The function the program starts with (`-kqx` only; default `main`): the modules are initialised first, as for `main` |
-| `--lazy` / `--bind-now` | A dynamic library's symbols resolved on first use (the default), or all when it is loaded (`-kqd` only) |
-| `--init <fn>`, `--fini <fn>` | The functions a dynamic library runs when it is loaded and unloaded (`-kqd` only), named as the module writes them (`on_load`) or by their symbol; by default the module's own initialisation, and no `fini`. The same options as `kql`'s; `koloq` passes its `[link]` table |
+| `-e`, `--entry <fn>` | The function the program starts with (`--kqx` only; default `main`): the modules are initialised first, as for `main` |
+| `--lazy` / `--bind-now` | A dynamic library's symbols resolved on first use (the default), or all when it is loaded (`--kqd` only) |
+| `--init <fn>`, `--fini <fn>` | The functions a dynamic library runs when it is loaded and unloaded (`--kqd` only), named as the module writes them (`on_load`) or by their symbol; by default the module's own initialisation, and no `fini`. The same options as `kql`'s; `koloq` passes its `[link]` table |
 | `--warn-doc <level>` | Check the doc-comments: `off` (default), `basic`, `strict`; each finding is a warning ([§47.7.3](47-doc-comments.md)) |
 | `--warn-unused` | Warn about the declarations nothing names (`KQC-W003`, [Appendix I](appendix-i-error-codes.md#kqc-w003--unused-symbol)) |
 | `--embed-docs` | Embed the documentation of what the library exports into the `.kqs`/`.kqd` |
@@ -102,7 +102,7 @@ When a file does `import some_module`, `kqc` resolves the module library as foll
 
 1. Look for a Koloq library named like the imported module in the library directory
    (`-l`/`KOLOQ_LIB_DIR`), then in the standard library directory
-   (`-std`/`KOLOQ_STD_LIB`) if it isn't found there.
+   (`--std-dir`/`KOLOQ_STD_LIB`) if it isn't found there.
 2. Otherwise, look in the provided source directories for a directory with the same
    name as the imported module.
 3. If still not found, compilation stops with an error.
@@ -117,7 +117,7 @@ does not: under it, a library of `KOLOQ_LIB_DIR`, or one put by hand in
 `[resolution] allow_global_libs = true` ([appendix G](appendix-g-koloq.md#global-libraries-what-a-project-takes-from-the-machine)).
 
 By default, when linking modules, `kqc` prefers a static library (`.kqs`) over a dynamic
-one (`.kqd`) when both are available. Use `-ld` to force linking with the dynamic
+one (`.kqd`) when both are available. Use `--link-dynamic` to force linking with the dynamic
 library.
 
 A name stands for one library in a program: the first one found on the library path
@@ -142,10 +142,10 @@ the version you use. Another minor or patch version is accepted.
 | `KOLOQ_LIB_DIR` | List of library directories (overridden by `-l`) |
 | `KOLOQ_POLICY` | Policy files the sources are checked against, separated like `KOLOQ_LIB_DIR`; added to those of `--policy` |
 | `KOLOQ_CACHE_DIR` | Default cache directory (overridden by `-c`) |
-| `KOLOQ_STD_LIB` | Default standard library directory (overridden by `-std`); the VM of an installed toolchain sets it to its `lib/` when it is not set |
+| `KOLOQ_STD_LIB` | Default standard library directory (overridden by `--std-dir`); the VM of an installed toolchain sets it to its `lib/` when it is not set |
 
 An installed toolchain needs none of these variables. It is one directory (`bin/`, `lib/`,
 `doc/`) wherever it was put, and its VM finds it from its own path: at start-up, `kqvm` sets
 `KOLOQ_STD_LIB`, `KOLOQ_STD_BIN` and `KOLOQ_STD_DOC` to the toolchain's `lib/`, `bin/` and
 `doc/` when they are not set, and `kqc`, `koloq` and the other tools run on that VM. A
-variable that is set wins. `kqc` with neither `-std` nor `KOLOQ_STD_LIB` stops and says so.
+variable that is set wins. `kqc` with neither `--std-dir` nor `KOLOQ_STD_LIB` stops and says so.

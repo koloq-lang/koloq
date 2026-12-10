@@ -14,7 +14,7 @@ All values are little-endian.
 | File | Magic | Produced by | Holds |
 |---|---|---|---|
 | `.kqo` | `KQOF` | `kqa`, `kqc` | one unit: its sections and the relocations the linker resolves |
-| `.kqs` | `KQOF` | `kql -l` | an object file merging several units, linked as one |
+| `.kqs` | `KQOF` | `kql --library` | an object file merging several units, linked as one |
 | `.kqx` | `KQEX` | `kql` | a program, every reference resolved |
 | `.kqd` | `KQDL` | `kql -D` | a dynamic library, loaded by the VM at run time |
 

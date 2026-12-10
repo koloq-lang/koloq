@@ -39,11 +39,11 @@ WORK_NATIVE="$WORK"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WORK_NATIVE="$(cygpath -m "$WORK")" ;; esac
 NOW="$WORK/now"
 mkdir -p "$NOW" "$WORK/doc-fixture" "$WORK/doc-none" "$WORK/cwd"
-# A skill of the kit, for the prompts (2.24): the fixture's doc has one, `none` none.
+# A skill of the toolchain, for the prompts (2.24): the fixture's doc has one, `none` none.
 mkdir -p "$WORK/doc-fixture/skills/koloq-demo"
 printf -- '---\nname: koloq-demo\ndescription: A demo skill. It says hello.\n---\n\n# Demo\n\nSay hello.\n' >"$WORK/doc-fixture/skills/koloq-demo/SKILL.md"
 
-if ! "$BIN/koloq-doc" markdown --root "$HERE/../doc/archive" --out "$WORK/doc-fixture/koloq-doc-md.zip" >/dev/null; then
+if ! "$BIN/koloq-doc" markdown --repo "$HERE/../doc/archive" -o "$WORK/doc-fixture/koloq-doc-md.zip" >/dev/null; then
     echo "cannot build the fixture archive"; exit 1
 fi
 
@@ -64,8 +64,8 @@ normalise() {
 # <session> <doc: fixture|none> <project of projects/, or -> <koloq-mcp options...>
 cat >"$WORK/jobs" <<EOF
 basics fixture -
-run fixture - --run-timeout 60000
-shortrun fixture - --run-timeout 5000
+run fixture - --run-timeout 60
+shortrun fixture - --run-timeout 5
 docs fixture -
 noguide none -
 norun fixture - --no-run
@@ -158,7 +158,7 @@ done <"$WORK/jobs"
         echo "status $status"
         sed -e "s|$WORK|<DIR>|g" -e "s|$WORK_NATIVE|<DIR>|g" -e 's/^koloq-mcp [0-9][^ ]* .*(native)$/koloq-mcp <VERSION> (native)/' "$WORK/cli.out"
     done
-    # Without the toolchain's variables, run by a VM of no kit (the tree's, which sets none):
+    # Without the toolchain's variables, run by a VM of no toolchain (the tree's, which sets none):
     # koloq-mcp does not guess them from its own path, it stops (spec 5.2).
     (cd "$WORK/cwd" && env -u KOLOQ_STD_LIB -u KOLOQ_STD_BIN -u KOLOQ_STD_DOC \
         "${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}" "$BIN/kqx/kqmcp.kqx" </dev/null >"$WORK/cli.out" 2>&1)

@@ -7,10 +7,10 @@
 #   install/scoop.sh <tag> <SHA256SUMS> > bucket/koloq.json
 #   install/scoop.sh --runtime <tag> <SHA256SUMS> > bucket/koloq-runtime.json
 #
-# The kit's .zip (or Koloq Runtime's) of the release <tag> (b<N>), x64 or arm64,
+# The toolchain's .zip (or Koloq Runtime's) of the release <tag> (b<N>), x64 or arm64,
 # unpacked whole by scoop, its bin put on the user's PATH (env_add_path: no shim, the
 # launchers find the VM beside them); no administrator right. The archives' SHA-256 are
-# those SHA256SUMS lists. The kit holds the runtime's commands too: each manifest refuses to
+# those SHA256SUMS lists. The toolchain holds the runtime's commands too: each manifest refuses to
 # install while the other app is installed.
 #
 #   scoop bucket add koloq https://github.com/koloq-lang/scoop-bucket

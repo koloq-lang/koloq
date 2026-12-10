@@ -137,7 +137,7 @@ nx_change_areas() {
             vm/src/core/profile.c|vm/include/kqvm/profile.h) echo c native ;;
             vm/src/actor/actor_config.c) echo c runtimeschema ;;
             vm/*) echo c ;;
-            # The programs the sweeps run (koloq-check), and their cases: the sweeps, and tests/vm.
+            # The programs the sweeps run (koloq-sweep), and their cases: the sweeps, and tests/vm.
             tests/vm/lang/programs/*|tests/vm/lang/references/*) echo sweep ;;
             # The C VM's cases: the sweeps, and the leaks step that runs them under leaks.
             tests/vm/cases/*) echo sweep leaks ;;
@@ -149,8 +149,8 @@ nx_change_areas() {
             toolchain/kqtc/pkg/*|toolchain/tools/koloq/*|toolchain/tools/kqapp/*|toolchain/kqtc/sizes/*|toolchain/tests/pkg/*) echo native ;;
             toolchain/kqtc/lsp/*|toolchain/tools/kqlsp/*|toolchain/kqtc/doc/*|toolchain/tools/kqdoc/*) echo native ;;
             toolchain/tools/kqrepl/*|toolchain/tests/repl/*) echo native ;;
-            # The test engine and koloq-check (C2 harness port, H1): the sweeps run on them.
-            toolchain/kqtc/check/*|toolchain/tools/kqcheck/*) echo sweep native ;;
+            # The test engine and koloq-sweep (C2 harness port, H1): the sweeps run on them.
+            toolchain/kqtc/check/*|toolchain/tools/kqsweep/*) echo sweep native ;;
             # The assembler: kqa and kql's inputs, which the native suite's stage kqa runs; kqc
             # does not go through it, so the sweeps' programs do not change.
             toolchain/kqtc/asm/*|toolchain/tests/asm/*) echo native ;;

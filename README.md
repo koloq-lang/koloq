@@ -21,22 +21,25 @@ an earlier build must be rebuilt.
 | `doc/asm`, `doc/format`, `doc/tools` | the assembly language (NXA), the binary formats, the tools' specifications |
 | `tests` | the test programs and their references, the verification scripts |
 
-The tools, all built by the toolchain itself:
+The tools, all built by the toolchain itself. The core keeps a short name (`kq` and a
+letter or two); every other command is `koloq-<name>`, and its sources are under
+`toolchain/tools/` by a short name of their own:
 
-| Tool | What it does |
-|---|---|
-| `kqc` | the compiler: `.kq` sources to an executable (`.kqx`) or a library (`.kqs`, `.kqd`) |
-| `kqvm` | the virtual machine that runs them |
-| `koloq` | the package manager: build, run, test, dependencies, packages (`.kqp`) |
-| `kqapp` | installs and runs a packaged application |
-| `kqa`, `kql`, `kqdis` | the assembler, the linker, the disassembler |
-| `koloq-dbg`, `kqvm-dbg` | the debugger, and the VM's debug adapter (DAP) |
-| `koloq-lsp` | the language server |
-| `koloq-repl` | the interactive shell |
-| `koloq-doc` | the documentation generator |
-| `koloq-prof` | the profiler |
-| `koloq-mcp` | the MCP server for coding assistants |
-| `koloq-check` | the test runner of the toolchain's own suites |
+| Command | Sources (`toolchain/tools/`) | What it does |
+|---|---|---|
+| `kqc` | `kqc` | the compiler: `.kq` sources to an executable (`.kqx`) or a library (`.kqs`, `.kqd`) |
+| `kqvm` | `vm/` | the virtual machine that runs them |
+| `koloq` | `koloq` | the package manager: build, run, test, dependencies, packages (`.kqp`) |
+| `kqapp` | `kqapp` | installs and runs a packaged application |
+| `kqa`, `kql`, `kqdis` | `kqa`, `kql`, `kqdis` | the assembler, the linker, the disassembler |
+| `koloq-dbg`, `kqvm-dbg` | `kqdbg`, `vm/` | the debugger, and the VM's debug adapter (DAP) |
+| `koloq-lsp` | `kqlsp` | the language server |
+| `koloq-repl` | `kqrepl` | the interactive shell |
+| `koloq-doc` | `kqdoc` | the documentation generator |
+| `koloq-prof` | `kqprof` | the profiler |
+| `koloq-mcp` | `kqmcp` | the MCP server for coding assistants |
+| `koloq-cldr` | `kqcldr` | the compiler of the locale data the `locale` module reads |
+| `koloq-sweep` | `kqsweep` | the test runner of the toolchain's own suites |
 
 ## Building
 

@@ -50,7 +50,7 @@ def build(el, n, root=None):
     if root is not None:
         kqc = str(root / "bin" / "kqc")
         env = dict(os.environ, KOLOQ_STD_LIB=str(root / "lib"), PATH=str(root / "bin") + os.pathsep + os.environ["PATH"])
-    r = subprocess.run([kqc, f"{name}.kq", "-f", "-kqx", f"{name}.kqx"], cwd=work, capture_output=True, text=True, env=env)
+    r = subprocess.run([kqc, f"{name}.kq", "-f", "--kqx", f"{name}.kqx"], cwd=work, capture_output=True, text=True, env=env)
     if r.returncode != 0:
         sys.exit(f"kqc failed for {name}: {r.stdout}{r.stderr}")
     return str(work / "output" / f"{name}.kqx")

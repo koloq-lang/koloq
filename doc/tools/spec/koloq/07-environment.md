@@ -16,7 +16,7 @@ directory, and the `runtime/` directory of a package.
 | `KOLOQ_STD_LIB` | build commands | the standard library: the library directory given to the compiler after the dependencies', and part of the build identity (6.11); a library there without the standard library's identity is a global library (2.8) |
 | `KOLOQ_LIB_DIR` | build commands, `lock`, `env`, `metadata` | the global library directories (`:`-separated), seen only by a root or a member that declares `allow_global_libs = true` (2.8); never by a dependency |
 | `KOLOQ_STD_BIN` | `doc` | where `koloq-doc` is looked for first |
-| `KOLOQ_STD_DOC` | `skills`, `env doctor` | the kit's documentation: its `skills/` directory holds the skills `skills` installs and checks (6.33); unset, `skills install` and `skills list` fail |
+| `KOLOQ_STD_DOC` | `skills`, `env doctor` | the toolchain's documentation: its `skills/` directory holds the skills `skills` installs and checks (6.33); unset, `skills install` and `skills list` fail |
 | `KOLOQ_KQC_HEAP_SIZE` | `kqc`, when it runs as a process | the compiler's heap; `index check` and `verify-build` set it from `--heap-size` (`2G` by default, 6.26, 6.31 rule 4); otherwise `kqc` receives the value of `koloq`'s environment, if any |
 | `GH_TOKEN`, `GITHUB_TOKEN` | `publish --kqp`, `release --pack --publish`, downloading a GitHub release asset | the GitHub token, in that order, else `gh auth token` (9.8 rule 3) |
 | `KOLOQ_GITHUB_API` | the same | replaces `https://api.github.com`: for the tests, a local stand-in of the API |
@@ -68,7 +68,7 @@ directory, and the `runtime/` directory of a package.
    | `test-profiles/` | `koloq test --prof`: a profile per test, `<name>.kqprof` (a `/` of the name `__`) |
 
    `koloq doc` writes into `<target>/doc/`, and `koloq pack` into `<target>/pack/` (unless
-   `--out`, 6.25), without a profile level; the keys of the
+   `-d`, 6.25), without a profile level; the keys of the
    `before` build steps, which do not depend on the profile, are in
    `<target>/.fingerprint/<package>.before` (6.11), and the tools the build steps last
    ran in `<target>/.fingerprint/tools` (6.11). `.kqc-cache/` is the compilation cache;
@@ -88,7 +88,7 @@ directory, and the `runtime/` directory of a package.
    ignored; a subdirectory, a symbolic link or any other file is an error.
 2. Each file is read with the rules the virtual machine applies; an error names the file and,
    when the VM's message gives one, its line: `<file>:<line>:1: <package>: <detail>` (1.5,
-   the file's path absolute), a `diagnostic` event with `--message-format json` (6.10).
+   the file's path absolute), a `diagnostic` event with `--json` (6.10).
    A class described twice in the graph is an error.
 3. At each build, `<target>/<profile>/runtime/` is rebuilt: `runtime/<package>/` holds
    each package's descriptors and, for the program, its `runtime.toml`; `artifacts.toml`

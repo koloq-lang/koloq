@@ -91,7 +91,7 @@ builds.
 `koloq openrpc` writes the OpenRPC document of the actor interfaces (needs `schemas = true`);
 every `.kqp` carries its bill of materials, `sbom.cdx.json` (CycloneDX).
 For a delivery folder that `kqapp` follows over SSH, without an index: `koloq pack --sign
-<key> --out <folder>`, each version signed by the same key (`koloq key new <file>` once),
+<key> -d <folder>`, each version signed by the same key (`koloq key new <file>` once),
 whose public key is given once to `kqapp install ssh://host/<folder>/ --signer ed25519:…`
 (**koloq-app**).
 To an OCI registry (beside container images): `koloq publish --kqp <file> --upload
@@ -101,7 +101,7 @@ layout that `oci-layout:<dir>:<name>-<version>` names.
 
 ## 7. These skills, for other agents
 
-`koloq skills install --project` links the kit's skills into the project's `.claude/skills/`
+`koloq skills install --project` links the toolchain's skills into the project's `.claude/skills/`
 and `.agents/skills/`, and writes `CLAUDE.md`, `AGENTS.md` and `.mcp.json` (the server
 `koloq-mcp`) when they do not exist; `koloq skills check` says when they no longer match the
-installed kit (`koloq env doctor` too). It writes in the project: **only when the user asks**.
+installed toolchain (`koloq env doctor` too). It writes in the project: **only when the user asks**.

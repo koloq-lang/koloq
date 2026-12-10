@@ -16,7 +16,7 @@ section 2) so that the tools are on your `PATH` and `KOLOQ_STD_LIB` is set. Ever
 is built with the same command line:
 
 ```bash
-kqa -s -o prog.kqo prog.kqa && kql prog.kqo -o prog.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm prog.kqx
+kqa -q -o prog.kqo prog.kqa && kql prog.kqo -o prog.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm prog.kqx
 ```
 
 ## The machine in one paragraph

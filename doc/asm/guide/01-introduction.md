@@ -43,8 +43,8 @@ toolchain.
 ```
 
 ```bash
-kqa -s -o hello.kqo hello.kqa
-kql hello.kqo -o hello.kqx -L $KOLOQ_STD_LIB --libs base --libs actor
+kqa -q -o hello.kqo hello.kqa
+kql hello.kqo -o hello.kqx -l $KOLOQ_STD_LIB --libs base --libs actor
 kqvm hello.kqx
 ```
 

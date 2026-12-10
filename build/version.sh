@@ -111,7 +111,7 @@ derived() {
     echo "toolchain/tools/kqapp/main.kq|const VERSION : string = \"|$d"
     echo "toolchain/tools/kqdbg/main.kq|const NXDBG_VERSION : string = \"|$d"
     echo "toolchain/tools/kqdis/args.kq|const DNX_VERSION : string = \"|$d"
-    echo "toolchain/tools/kqcheck/args.kq|const NXCHECK_VERSION : string = \"|$d"
+    echo "toolchain/tools/kqsweep/args.kq|const KQSWEEP_VERSION : string = \"|$d"
     echo "toolchain/tools/kqprof/main.kq|const NXPROF_VERSION : string = \"|$d"
     echo "toolchain/tools/kqrepl/main.kq|const VERSION : string = \"|$d"
     echo "vm/include/kqvm/version.h|#define KQVM_VERSION \"|$d"

@@ -17,7 +17,7 @@
 #      (`koloq-doc guides`, kqtc.doc.guides).
 #   3. the Markdown archive, koloq-doc-md.zip: the Markdown sources of the user guide
 #      and the language specification in one zip, which koloq-mcp reads (`koloq-doc markdown`;
-#      doc/tools/spec/koloq-mcp). It is an optional part of the development kit: a kit
+#      doc/tools/spec/koloq-mcp). It is an optional part of the toolchain: a toolchain
 #      installer may leave it out, and koloq-mcp works without it.
 #   4. the skills of an agent that writes Koloq, skills/: doc/skills/ of this repository,
 #      one folder a skill (SKILL.md), as they are; `koloq skills install` links them
@@ -50,7 +50,7 @@ REPO_ROOT="$(cd "$HERE/.." && pwd)"
 SRC_DIR="${KOLOQ_SRC_DIR:-std}"
 FONTS_DIR="$REPO_ROOT/toolchain/tools/kqdoc/fonts"   # the titles' and the code's fonts (OFL-1.1)
 ROOT_LABEL="Standard Library"
-# The version the API pages show: the toolchain's, as the kits name it (build/dist.sh)
+# The version the API pages show: the toolchain's, as the toolchains name it (build/dist.sh)
 DOC_VERSION="$(sed -n 's/^version = //p' "$REPO_ROOT/VERSION")"
 if [ "$(sed -n 's/^status = //p' "$REPO_ROOT/VERSION")" != release ]; then
     DOC_VERSION="$DOC_VERSION-b$(sed -n 's/^build = //p' "$REPO_ROOT/VERSION").dev"
@@ -135,7 +135,7 @@ build_module() {
     if ls "$dir"/*.kq >/dev/null 2>&1; then
         has_top_level=true
         echo "-> $module documentation"
-        "$NXDOC" build "$dir" --format html --out "$out" --package "$module" --version "$DOC_VERSION" \
+        "$NXDOC" build "$dir" --format html --out-dir "$out" --name "$module" --version "$DOC_VERSION" \
             --doc-dir "$dir/doc" --assets ../../assets --ancestor "Koloq Docs" ../../index.html \
             --ancestor "$ROOT_LABEL" ../index.html \
             >/dev/null
@@ -153,7 +153,7 @@ build_module() {
     fi
     for sub in $submodules; do
         echo "-> $module.$sub documentation"
-        "$NXDOC" build "$dir/$sub" --format html --out "$out/$sub" --package "$module.$sub" --version "$DOC_VERSION" \
+        "$NXDOC" build "$dir/$sub" --format html --out-dir "$out/$sub" --name "$module.$sub" --version "$DOC_VERSION" \
             --doc-dir "$dir/$sub/doc" --assets ../../../assets --ancestor "Koloq Docs" ../../../index.html \
             --ancestor "$ROOT_LABEL" ../../index.html \
             --ancestor "$module" ../index.html >/dev/null
@@ -215,9 +215,9 @@ if [ "$ACTION" != api ]; then
     if [ "$(sed -n 's/^status = //p' "$REPO_ROOT/VERSION")" = release ]; then
         ref="b$(sed -n 's/^build = //p' "$REPO_ROOT/VERSION")"
     fi
-    "$NXDOC" guides --root "$REPO_ROOT" --out "$KOLOQ_STD_DOC" --source-url "https://github.com/koloq-lang/koloq/blob/$ref"
+    "$NXDOC" guides --repo "$REPO_ROOT" --out-dir "$KOLOQ_STD_DOC" --source-url "https://github.com/koloq-lang/koloq/blob/$ref"
     echo "==> The Markdown archive ($NXDOC markdown)"
-    "$NXDOC" markdown --root "$REPO_ROOT" --out "$KOLOQ_STD_DOC/koloq-doc-md.zip"
+    "$NXDOC" markdown --repo "$REPO_ROOT" --output "$KOLOQ_STD_DOC/koloq-doc-md.zip"
     echo "==> The skills (doc/skills -> skills/)"
     rm -rf "${KOLOQ_STD_DOC:?}/skills"
     mkdir -p "$KOLOQ_STD_DOC/skills"

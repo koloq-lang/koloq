@@ -217,7 +217,7 @@ Walkthrough:
 ## Build and run
 
 ```bash
-kqa -s -o scores.kqo scores.kqa && kql scores.kqo -o scores.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm scores.kqx
+kqa -q -o scores.kqo scores.kqa && kql scores.kqo -o scores.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm scores.kqx
 ```
 
 ```text
@@ -305,7 +305,7 @@ copying it out and back, take the element's address with `itemaddr` and write th
 ```
 
 ```bash
-kqa -s -o points.kqo points.kqa && kql points.kqo -o points.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm points.kqx
+kqa -q -o points.kqo points.kqa && kql points.kqo -o points.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm points.kqx
 ```
 
 ```text

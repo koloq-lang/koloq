@@ -149,7 +149,7 @@ in `$KOLOQ_STD_LIB`. This program does not use them, but most later programs wil
 use the same command line everywhere:
 
 ```bash
-kql minimal.kqo -o minimal.kqx -L $KOLOQ_STD_LIB --libs base --libs actor
+kql minimal.kqo -o minimal.kqx -l $KOLOQ_STD_LIB --libs base --libs actor
 ```
 
 The linker prints nothing when it succeeds. Run:
@@ -170,7 +170,7 @@ To keep the output short in the rest of the tutorial, we pass `-s` (silent) to `
 chain the three commands:
 
 ```bash
-kqa -s -o minimal.kqo minimal.kqa && kql minimal.kqo -o minimal.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm minimal.kqx
+kqa -q -o minimal.kqo minimal.kqa && kql minimal.kqo -o minimal.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm minimal.kqx
 ```
 
 ## Look inside with `kqdis`
@@ -207,12 +207,12 @@ Three things to notice:
   frame; `kqdis` writes it so that its listing assembles back to the same bytes.
 - The listing is valid KQA: you can feed it back to `kqa`.
 
-With `-g`, `kqa` records which source line produced each instruction, and `kqdis -s` prints
+With `-g`, `kqa` records which source line produced each instruction, and `kqdis --source` prints
 those lines above the code:
 
 ```bash
-kqa -s -g -o minimal.kqo minimal.kqa
-kqdis -s minimal.kqo -o minimal.kqa
+kqa -q -g -o minimal.kqo minimal.kqa
+kqdis --source minimal.kqo -o minimal.kqa
 ```
 
 ```kqa
@@ -242,8 +242,8 @@ methods. Your `main` is in there, unchanged.
 source lines, then open the executable, stopping at `main`:
 
 ```bash
-kqa -s -g -o minimal.kqo minimal.kqa
-kql minimal.kqo -o minimal.kqx -L $KOLOQ_STD_LIB --libs base --libs actor
+kqa -q -g -o minimal.kqo minimal.kqa
+kql minimal.kqo -o minimal.kqx -l $KOLOQ_STD_LIB --libs base --libs actor
 koloq-dbg -b main minimal.kqx
 ```
 
@@ -310,7 +310,7 @@ Linking status: Failure (1 errors)
 
 1. Replace `mov r0, 0` with `mov r0, 3`; `echo $?` prints `3`.
 2. Write `.export start` and `.fn start()`, then link with
-   `kql minimal.kqo -o minimal.kqx -e start -L $KOLOQ_STD_LIB --libs base --libs actor`.
+   `kql minimal.kqo -o minimal.kqx -e start -l $KOLOQ_STD_LIB --libs base --libs actor`.
 
 </details>
 

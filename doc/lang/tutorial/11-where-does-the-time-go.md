@@ -22,7 +22,7 @@ done > events.txt
 your input, and prints the report. `--heap` adds what the memory holds at its peak:
 
 ```sh
-koloq profile --heap --out day.kqprof -- report < events.txt
+koloq profile --heap -o day.kqprof -- report < events.txt
 ```
 
 The program's own output comes first, then the profile, on the error stream, in sections:
@@ -101,7 +101,7 @@ fn report(catalog : cat.Catalog) -> int32 {
 ## Compare
 
 ```sh
-koloq profile --heap --out day2.kqprof -- report < events.txt
+koloq profile --heap -o day2.kqprof -- report < events.txt
 koloq-prof diff day.kqprof day2.kqprof
 ```
 

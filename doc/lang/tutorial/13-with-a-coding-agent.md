@@ -7,7 +7,7 @@ server through which it checks, runs and looks up code for real.
 
 ## The skills
 
-The kit ships skills for coding agents: `koloq-project` (start here), `koloq-syntax`,
+The toolchain ships skills for coding agents: `koloq-project` (start here), `koloq-syntax`,
 `koloq-pitfalls`, `koloq-build`, `koloq-test`, `koloq-debug`… Each is a short document an agent reads
 when its task calls for it. Make them visible to the agents of your user account:
 
@@ -17,7 +17,7 @@ koloq skills install --user
 
 It links each skill into `~/.claude/skills/` (Claude Code) and `~/.agents/skills/` (the
 Agent Skills format that other agents read). `koloq skills list` shows them, `koloq skills
-check` says which no longer match the installed kit, after an upgrade.
+check` says which no longer match the installed toolchain, after an upgrade.
 
 For one project only, `koloq skills install --project`, in the project, puts them in the
 project, with a `CLAUDE.md`, an `AGENTS.md` and a `.mcp.json` when they do not exist.
@@ -48,7 +48,7 @@ checks it with `koloq-mcp`, and runs `koloq test` before saying it is done.
 
 ## What you learned
 
-- `koloq skills install` gives coding agents the skills of the kit.
+- `koloq skills install` gives coding agents the skills of the toolchain.
 - `koloq-mcp` lets an agent check, run and look up Koloq code instead of guessing.
 
 **Read next**: [the `koloq-mcp` appendix](../guide/appendix-k-koloq-mcp.md), the `koloq skills`

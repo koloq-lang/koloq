@@ -182,7 +182,7 @@ nx_build_program() {
             return 0
         fi
     fi
-    "${KQ_NXC_CMD[@]}" "$src" -f -c "$work/cache/$name" -d "$work/build/$name" -l "$lib" -kqx "$name.kqx" \
+    "${KQ_NXC_CMD[@]}" "$src" -f -c "$work/cache/$name" -d "$work/build/$name" -l "$lib" --kqx "$name.kqx" \
         >"$work/$name.build.log" 2>&1 || { cat "$work/$name.build.log" >&2; return 1; }
     local nxe
     nxe="$(find "$work/build/$name" -name "$name.kqx" | head -1)"
@@ -213,7 +213,7 @@ nx_lib_src() {
 
 # nx_lib_flags <lib>: the libraries the implicit imports are made of are built without them.
 nx_lib_flags() {
-    case "$1" in root|stdext) echo "--no_implicit_libs" ;; esac
+    case "$1" in root|stdext) echo "--no-implicit-libs" ;; esac
 }
 
 # nx_is_tool <lib>: a tool is a program -- one unit, compiled against the libraries.
@@ -236,7 +236,7 @@ nx_vm_libs() {
                 [ -f "$dir/$name.kqs" ] && continue
                 ls "$lib"*.kq >/dev/null 2>&1 || continue
                 (cd "$KQ_REPO_ROOT/tests/vm/lang/programs" && kqc "$name" -f -c "$work/vmlibcache" -d "$dir" -l "$dir" \
-                    -l "$KOLOQ_STD_LIB" -kqs "$name.kqs" --clean-objects) >/dev/null 2>&1 || true
+                    -l "$KOLOQ_STD_LIB" --kqs "$name.kqs" --clean-objects) >/dev/null 2>&1 || true
             done
         done
         nx_reference_done "$dir"

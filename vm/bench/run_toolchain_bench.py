@@ -123,7 +123,7 @@ KQA_PASSES = 12
 def bench_nxa(work: Path, runs: int):
     """The whole .kqa corpus, assembled both ways, with debug info.
 
-    One process per side over the whole corpus (`kqa -s <files> -d <dir>`),
+    One process per side over the whole corpus (`kqa -q <files> -d <dir>`),
     not one per file: 55 process starts would measure the interpreter's and
     the VM's startup, not the assembler.
 
@@ -149,7 +149,7 @@ def bench_nxa(work: Path, runs: int):
     # Under Windows, relative to the repository: the absolute paths, twelve times
     # over, pass the 32,767 characters of a command line.
     names = [p.relative_to(REPO).as_posix() for p in srcs] if os.name == "nt" else [str(p) for p in srcs]
-    common = ["-s", "-g"] + names * KQA_PASSES
+    common = ["-q", "-g"] + names * KQA_PASSES
     py_best, _ = timed(tool("kqa", "python") + common + ["-d", str(ref_dir)], runs, cwd=str(REPO))
     nat_best, _ = timed(tool("kqa", "native") + common + ["-d", str(nat_dir)], runs, cwd=str(REPO))
     if os.name == "nt":
@@ -250,8 +250,8 @@ def bench_nxdoc(work: Path, runs: int):
     rows = {}
     for side, cmd in (("python", [sys.executable, "-m", "koloq.nxdoc.cli"]), ("native", [str(native)])):
         out = work / f"nxdoc_{side}"
-        rows[side], _ = timed([*cmd, "build", str(src), "--format", "html", "--out", str(out),
-                               "--package", "encoding", "--version", "1.0"], runs)
+        rows[side], _ = timed([*cmd, "build", str(src), "--format", "html", "--out-dir", str(out),
+                               "--name", "encoding", "--version", "1.0"], runs)
     ok, detail = same_tree_deep(work / "nxdoc_python", work / "nxdoc_native")
     if not ok:
         die(f"koloq-doc encoding: outputs differ ({detail}) -- not a speed measurement")

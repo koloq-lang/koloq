@@ -10,9 +10,9 @@ on the protocol of `koloq-repl --json`, not on the toolchain's sources.
 
 ## N.1 Installing it
 
-The kernel needs a Koloq kit -- the kit, not Koloq Runtime alone, since it runs `koloq-repl`
+The kernel needs a Koloq toolchain -- the toolchain, not Koloq Runtime alone, since it runs `koloq-repl`
 -- of build 32 or later, on macOS or Linux, and Python 3.10 or later with Jupyter. Install the
-kit first ([koloq.org/install](https://koloq.org/install)), so that `koloq-repl` is on the
+toolchain first ([koloq.org/install](https://koloq.org/install)), so that `koloq-repl` is on the
 `PATH`; then, in the Python environment that runs Jupyter:
 
 ```sh
@@ -33,7 +33,7 @@ jupyter console --kernel koloq
 
 When it starts, the kernel reads what `koloq-repl --json` says first -- its version, its build
 and its protocol -- and refuses, saying what to install, a protocol other than 1 or a build
-older than 32. A newer kit still serves the kernel.
+older than 32. A newer toolchain still serves the kernel.
 
 ## N.2 What a cell does
 
@@ -107,9 +107,9 @@ The notebook knows when a cell is complete -- its brackets, comments and strings
 
 | what you see | why, and what to do |
 |---|---|
-| `koloq-repl is not found` | no kit on the `PATH` Jupyter was started with: install one, or set `KOLOQ_REPL` to the path of `koloq-repl` |
-| `koloq-repl ... is too old for this kernel` | a kit older than build 32: install a newer one |
-| `koloq-repl ... speaks the protocol N of koloq-repl --json` | the kit and the kernel do not speak the same protocol: update the kernel (`pip install -U jupyter-koloq`), or install a kit it supports |
+| `koloq-repl is not found` | no toolchain on the `PATH` Jupyter was started with: install one, or set `KOLOQ_REPL` to the path of `koloq-repl` |
+| `koloq-repl ... is too old for this kernel` | a toolchain older than build 32: install a newer one |
+| `koloq-repl ... speaks the protocol N of koloq-repl --json` | the toolchain and the kernel do not speak the same protocol: update the kernel (`pip install -U jupyter-koloq`), or install a toolchain it supports |
 | **Koloq** missing from the kernels | the kernel spec is in another environment: run `jupyter-koloq-install` in the one that runs Jupyter, or `--user` |
 
 The kernel's source, its tests -- the Jupyter conformance suite, a notebook run whole -- and

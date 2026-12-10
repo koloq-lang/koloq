@@ -186,7 +186,7 @@ check_load "before"
 compile() {
     local dir="$WORK/build/$2"
     rm -rf "$dir" && mkdir -p "$dir" && cp "$1" "$dir/$2.kq"
-    (cd "$dir" && "$NXC" "$2.kq" -f -kqx "$2.kqx" >"$dir/compile.log" 2>&1) || { echo "compile $2 failed: $dir/compile.log" >&2; return 1; }
+    (cd "$dir" && "$NXC" "$2.kq" -f --kqx "$2.kqx" >"$dir/compile.log" 2>&1) || { echo "compile $2 failed: $dir/compile.log" >&2; return 1; }
     NXE="$dir/output/$2.kqx"
     [ -f "$NXE" ] || NXE="$dir/$2.kqx"
 }
@@ -466,8 +466,8 @@ m4() {
                 mkdir -p "$d"
                 local -a env_of=(env KOLOQ_STD_LIB="$root/lib" KOLOQ_STD_BIN="$root/bin" PATH="$root/bin:$PATH")
                 case "$task" in
-                    kqtc) cmd=("${env_of[@]}" "$kqc" -s "$src/toolchain" -f -d "$d" -c "$d/cache" -l "$root/lib" -kqs kqtc.kqs "$src/toolchain/kqtc") ;;
-                    encoding) cmd=("${env_of[@]}" "$kqc" -s "$src/std" -f -d "$d/enc" -c "$d/enc_cache" -l "$root/lib" -kqs encoding.kqs "$src/std/encoding") ;;
+                    kqtc) cmd=("${env_of[@]}" "$kqc" -s "$src/toolchain" -f -d "$d" -c "$d/cache" -l "$root/lib" --kqs kqtc.kqs "$src/toolchain/kqtc") ;;
+                    encoding) cmd=("${env_of[@]}" "$kqc" -s "$src/std" -f -d "$d/enc" -c "$d/enc_cache" -l "$root/lib" --kqs encoding.kqs "$src/std/encoding") ;;
                     kqdis) cmd=("${env_of[@]}" "$kqdis" "$d/kqtc.kqs" -o "$d/kqtc.kqa") ;;
                 esac
                 measure "m4_${task}_$key" "$WORK/m4_${task}_$key.out" -- "${cmd[@]}"
@@ -557,12 +557,12 @@ m6() {
     # The profiler's cost is read against the same work, unprofiled: the same kqc, the same
     # sources and VM options, and M4's workers (the VM's default, one per core). A run with
     # other workers is not comparable: M4 against a one-worker profile read as a 6x slowdown.
-    local -a args=(-s "$REPO/std" -f -l "$KOLOQ_STD_LIB" -kqs encoding.kqs)
+    local -a args=(-s "$REPO/std" -f -l "$KOLOQ_STD_LIB" --kqs encoding.kqs)
     measure m6_plain "$d/plain/run.out" -- "$NVM" --heap-size 2G "$nxe" \
         "${args[@]}" -d "$d/plain" -c "$d/plain/cache" "$REPO/std/encoding"
     [ "$M_STATUS" = 0 ] || { md "(the unprofiled run failed: $d/plain/run.out)"; return; }
     local plain="$M_NS"
-    measure m6_prof "$d/prof/run.out" -- "$nxprof" run --quiet --out "$OUT/nxc_encoding.kqprof" \
+    measure m6_prof "$d/prof/run.out" -- "$nxprof" run --quiet -o "$OUT/nxc_encoding.kqprof" \
         --vm-arg --heap-size --vm-arg 2G "$nxe" -- \
         "${args[@]}" -d "$d/prof" -c "$d/prof/cache" "$REPO/std/encoding"
     [ "$M_STATUS" = 0 ] || { md "(the profiled run failed: $d/prof/run.out)"; return; }

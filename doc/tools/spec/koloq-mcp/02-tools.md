@@ -36,7 +36,7 @@ are `readOnlyHint: true` (their writes are caches and `target/`); `koloq_build`,
 `readOnlyHint: false` and `destructiveHint: true`: a client asks before running them.
 
 Beside the tools, `koloq-mcp` offers the guide's and the specification's pages as resources (2.23) and
-the kit's skills as prompts (2.24).
+the toolchain's skills as prompts (2.24).
 
 The tools fall in six groups:
 - **snippets and the language**: `koloq_check_snippet`, `koloq_run_snippet`, `koloq_repl`, `koloq_doc`,
@@ -49,7 +49,7 @@ The tools fall in six groups:
 - **applications**, built packages as `kqapp` handles them (`kqapp` specification):
   `kqapp_info`, `kqapp_verify`, `kqapp_run`.
 
-**Not offered**: `kqapp install`, `upgrade`, `uninstall` — they change the commands of the
+**Not offered**: `kqapp install`, `update`, `uninstall` — they change the commands of the
 person's machine, which is that person's act, not an assistant's; `koloq publish`,
 `release`, `index check` and the commands that write outside the project or the caches.
 
@@ -85,7 +85,7 @@ Compiles a snippet without running it.
 | Argument | Type | Default | Meaning |
 |---|---|---|---|
 | `source` / `files` | 2.2 | — | the snippet |
-| `kind` | `"program"` or `"module"` | `"program"` | a program (`-kqx`), or a library: its files form the module named by their `module` declaration (`-kqs`) |
+| `kind` | `"program"` or `"module"` | `"program"` | a program (`--kqx`), or a library: its files form the module named by their `module` declaration (`--kqs`) |
 | `warn_doc` | `"off"`, `"basic"` or `"strict"` | `"off"` | as `kqc --warn-doc` (documentation comments specification, 6.2) |
 
 **Result:**
@@ -259,7 +259,7 @@ build.
 9. A file that passes this check can still fail a build — at link time, or through
    another file that uses it: the build (no `file`) remains the proof.
 
-*Implementation: the build is `koloq build --message-format json --locked`, its events read on standard error; a diagnostic of a build is the object koloq gives (koloq specification 6.10: its span, `notes` and `suggestion`), the close names of 3.2 rule 4 added when its `suggestion` is empty. With `file`, the package's other modules and the dependencies are read from their libraries as last built (`target/`, the store), as the editor reads them, not from their sources: an import of one never built is `KQC-E301`, with an `errors` entry that says to build the project once (rules 6 and 8). A project without `koloq.lock` (a package just created) builds only after `koloq lock` (rule 1).*
+*Implementation: the build is `koloq build --json --locked`, its events read on standard error; a diagnostic of a build is the object koloq gives (koloq specification 6.10: its span, `notes` and `suggestion`), the close names of 3.2 rule 4 added when its `suggestion` is empty. With `file`, the package's other modules and the dependencies are read from their libraries as last built (`target/`, the store), as the editor reads them, not from their sources: an import of one never built is `KQC-E301`, with an `errors` entry that says to build the project once (rules 6 and 8). A project without `koloq.lock` (a package just created) builds only after `koloq lock` (rule 1).*
 
 ## 2.8 `koloq_test`
 
@@ -455,7 +455,7 @@ produced.
 1. The build is the one of `koloq_check_project` (2.7): its rules 1 to 5 hold, the lock
    included. `koloq_check_project` answers "does it compile"; `koloq_build` also builds with
    the profile asked and gives the artifacts.
-2. `artifacts` are the `artifact` events of `koloq build --message-format json` (koloq
+2. `artifacts` are the `artifact` events of `koloq build --json` (koloq
    specification, 6.10), in their order, each `path` relative to the project root. A
    build that fails has the artifacts built before the failure.
 3. Under `--read-only` the tool stays: a build writes in the target directory only, never
@@ -652,16 +652,16 @@ language does, which `koloq_doc` and `koloq_search_stdlib`, made for the library
                  "truncated": false } ] }
 ```
 
-1. **What it reads.** The **Markdown archive** of the development kit,
+1. **What it reads.** The **Markdown archive** of the toolchain,
    `$KOLOQ_STD_DOC/koloq-doc-md.zip` (5.2): one zip file that holds the Markdown sources
    of the user guide (`lang/guide/`, its appendices included) and of the language
    specification (`lang/spec/`), at those paths. `koloq-mcp` reads it with the standard
    module `compress` (`ZipReader`), one entry at a time; nothing is extracted to disk.
-2. **Without it.** The archive is an optional part of the development kit, recommended
+2. **Without it.** The archive is an optional part of the toolchain, recommended
    with `koloq-mcp`; `koloq-mcp` works without it:
    - the tool is still offered, so that an assistant learns why it cannot answer and can
      tell the person; each call is then an error of the call (3.3): `the language guide
-     is not installed: install the development kit's Markdown documentation
+     is not installed: install the toolchain's Markdown documentation
      ($KOLOQ_STD_DOC/koloq-doc-md.zip); meanwhile, koloq_doc and koloq_search_stdlib cover the
      standard library`;
    - an archive that cannot be read (not a zip, truncated) is treated as absent, and the
@@ -746,9 +746,9 @@ of the sections `koloq_search_guide` returns.
 3. Without the archive there are no resources, and the `resources` capability is not
    declared. `resources/templates/list` answers an empty list.
 
-## 2.24 Prompts: the kit's skills
+## 2.24 Prompts: the toolchain's skills
 
-The skills the kit ships for coding agents (`$KOLOQ_STD_DOC/skills/<name>/SKILL.md`, which
+The skills the toolchain ships for coding agents (`$KOLOQ_STD_DOC/skills/<name>/SKILL.md`, which
 `koloq skills` links into the agents' directories), as MCP prompts: a client that does not
 read skills directories offers them as commands (`/koloq-project`).
 

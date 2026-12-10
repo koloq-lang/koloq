@@ -160,7 +160,7 @@ start one, create it empty, bless it, and read the difference before committing 
 ## 8.7 Errors
 
 `cases.toml` is read before anything is built; its first error ends the command with
-status 1, placed in the file (1.5: `error: <file>:<line>:<column>: <detail>`). The
+status 1, placed in the file (1.5: `koloq: error: <file>:<line>:<column>: <detail>`). The
 detail names the case by its rank, `[[case]] #<n>: …`:
 
 | Error | Detail |

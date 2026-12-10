@@ -186,7 +186,7 @@ that runs code. A reviewer that only reads is `"args": ["--read-only", "--no-run
 ### Resources and prompts
 
 Beside the tools, koloq-mcp offers the pages of this guide and of the language specification as
-**resources** (`koloq-doc:lang/guide/24-loops.md`, read from `koloq-doc-md.zip`), and the kit's
+**resources** (`koloq-doc:lang/guide/24-loops.md`, read from `koloq-doc-md.zip`), and the toolchain's
 skills (`$KOLOQ_STD_DOC/skills`, appendix G, `koloq skills`) as **prompts**: a client that shows
 them offers `/koloq-project`, `/koloq-syntax`... as commands. Without the archive, or without the
 skills, there are none. Every tool's result is also sent as `structuredContent`.
@@ -201,7 +201,7 @@ skills, there are none. Every tool's result is also sent as `structuredContent`.
 | `kqapp_verify` | checks a `.kqp` (files, signature, programs, whether it runs on this runtime) |
 | `kqapp_run` | runs a program of an application once, its data in a temporary directory |
 
-Not offered: `kqapp install`, `upgrade` and `uninstall` — they change the commands of your
+Not offered: `kqapp install`, `update` and `uninstall` — they change the commands of your
 machine, which is your act, not an assistant's — nor `koloq publish`, `release` or anything
 that writes outside the project and the caches.
 
@@ -286,7 +286,7 @@ matches nothing is listed in `unmatched`; the program runs all the same.
 
 ```
 koloq-mcp [--project <dir>] [--no-project] [--read-only] [--no-run]
-      [--offline] [--run-timeout <ms>] [--run-heap <size>] [--log <file>]
+      [--offline] [--run-timeout <s>] [--run-heap <size>] [--log <file>]
 koloq-mcp --help | --version
 ```
 
@@ -297,7 +297,7 @@ koloq-mcp --help | --version
 | `--read-only` | — | `koloq_add` is not offered |
 | `--no-run` | — | `koloq_run_snippet`, `koloq_repl`, `koloq_run`, `koloq_test`, `koloq_debug` and `kqapp_run` are not offered |
 | `--offline` | — | the index tools use the store and the home only |
-| `--run-timeout <ms>` | `60000` | the longest run a call may ask for |
+| `--run-timeout <s>` | `60` | the longest run a call may ask for, in seconds |
 | `--run-heap <size>` | `64M` | the heap of a snippet's run, as `kqvm --heap-size` takes it |
 | `--log <file>` | — | also append the log to `<file>` |
 
@@ -320,7 +320,7 @@ cannot be parsed.
 | `KOLOQ_STD_DOC` | the archive of this guide, `koloq-doc-md.zip` (optional) |
 | `KOLOQ_HOME`, `KOLOQ_INDEX_URL`, `KOLOQ_TARGET_DIR` | the project and index tools, as `koloq` and `kqapp` read them |
 
-The VM of an installed kit sets the first three when they are not set, so the kit's koloq-mcp
+The VM of an installed toolchain sets the first three when they are not set, so the toolchain's koloq-mcp
 needs nothing more; an activated development environment sets them too. Without
 `KOLOQ_STD_LIB` or `KOLOQ_STD_BIN`, koloq-mcp stops at start and says which; without
 `KOLOQ_STD_DOC`, the guide is not installed and the rest works.
@@ -335,7 +335,7 @@ needs nothing more; an activated development environment sets them too. Without
 | `KQC-E301 Unable to import module '<name>'` from `koloq_check_project` with `file` | one file is checked against the libraries the project built; this one was never built | build once (`koloq_build`, or `koloq build`), then check the file again |
 | `koloq_doc` does not find a dependency's symbol | dependencies are read once built | build the project once |
 | `the language guide is not installed` | no `koloq-doc-md.zip` in `$KOLOQ_STD_DOC` | `build/build_doc.sh`, or leave it: the other tools work without it |
-| `timeout_ms is at most 60000 (koloq-mcp --run-timeout)` | the call asked for more than the server allows | start koloq-mcp with a larger `--run-timeout` |
+| `timeout_ms is at most 60000 (koloq-mcp --run-timeout 60)` | the call asked for more than the server allows | start koloq-mcp with a larger `--run-timeout` |
 | `<NAME> is a secret: set it in the environment that starts koloq-mcp` | `kqapp_run` never takes a secret from the conversation | run the application with `kqapp` yourself |
 | the project tools are missing from the client | koloq-mcp found no `koloq.toml` from where the client started it | start the client in the project, or give `--project <dir>` |
 

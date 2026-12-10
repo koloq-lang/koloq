@@ -78,7 +78,7 @@ KOLOQ_NXC=native nxc_choose || exit 1
 KEEP="$KQ_CACHE/lsp"
 mkdir -p "$KEEP/lib" "$KEEP/bin"
 (cd "$KQ_TOOLCHAIN_DIR" && "${KQC_CMD[@]}" kqtc -c "$KEEP/cache-kqtc" -d "$KEEP/lib" -l "$KOLOQ_STD_LIB" \
-    -kqs kqtc.kqs --silent) >"$WORK/lib.log" 2>&1 || {
+    --kqs kqtc.kqs --quiet) >"$WORK/lib.log" 2>&1 || {
     echo "error: kqtc.kqs does not build:" >&2; tail -20 "$WORK/lib.log" >&2; exit 1; }
 
 # prepared <session>: the session as it is played -- `@FIXTURES@` replaced by the
@@ -99,7 +99,7 @@ prepared() {
 # build_native <source> <name>: the program, built against kqtc.kqs; prints its .kqx.
 build_native() {
     if ! "${KQC_CMD[@]}" "$1" -c "$KEEP/cache-$2" -d "$KEEP/bin" -l "$KEEP/lib" -l "$KOLOQ_STD_LIB" \
-            -kqx "$2.kqx" --silent >"$WORK/$2.log" 2>&1; then
+            --kqx "$2.kqx" --quiet >"$WORK/$2.log" 2>&1; then
         echo "error: $2 does not build:" >&2
         tail -20 "$WORK/$2.log" >&2
         return 1

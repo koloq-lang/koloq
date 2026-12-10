@@ -74,7 +74,7 @@ as every tool of the chain prints it).
 
 1. A command prints its results on standard output and its progress (downloads, checks,
    warnings, notes) on standard error; `run` keeps standard output for the program alone.
-2. An error prints `error: <message>` on standard error and ends the command.
+2. An error prints `kqapp: error: <message>` on standard error and ends the command.
    With `--json`, a command's result is one JSON document on standard output, indented by
    two spaces, as `koloq` writes its documents; only a stream of events is one compact
    object a line.

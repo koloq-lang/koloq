@@ -395,7 +395,7 @@ bin/test_vm_views_compactstress: tests/test_vm_views.c $(PAL_SRC) $(CORE_SRC) $(
 
 # GC stress: identical sources, a young collection every 64 allocations
 # (src/gc/gc.c's own KQVM_GC_STRESS comment says what this is for). Built on
-# demand for `koloq-check --vm vm/bin/kqvm_gcstress`, never by `all`.
+# demand for `koloq-sweep --vm vm/bin/kqvm_gcstress`, never by `all`.
 bin/kqvm_gcstress: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
@@ -404,7 +404,7 @@ bin/kqvm_gcstress: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 # each message, its state dropped and made again from the image, in place; and each actor parked
 # on a call wait captured in progress, its state and frames dropped and made again from the image,
 # still waiting for its reply. Built on demand for
-# `koloq-check --vm vm/bin/kqvm_capstress`, never by `all`.
+# `koloq-sweep --vm vm/bin/kqvm_capstress`, never by `all`.
 bin/kqvm_capstress: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -DKQVM_CAPTURE_STRESS=1 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
@@ -423,7 +423,7 @@ bin/kqvm_gcverify_tools: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	$(CC) $(CFLAGS) -DKQVM_GC_VERIFY=1 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
 
 # ASan+UBSan: identical sources again, the third binary the verification
-# sweep runs (`koloq-check --vm vm/bin/kqvm_asan`). A target rather
+# sweep runs (`koloq-sweep --vm vm/bin/kqvm_asan`). A target rather
 # than a command someone retypes: it was previously built by an ad-hoc
 # invocation carrying its own copy of the source list, which is exactly how
 # a sweep ends up reporting on a binary that is missing whatever was added
@@ -479,7 +479,7 @@ tsan2: $(addprefix bin/tsan2/,$(TSAN2_TESTS))
 # (cpu.h, compact_stress_due). Objects move all the time, so any pointer the
 # compaction fails to patch -- or any C local holding one across an
 # allocation that is allowed to compact -- shows up in the sweep.
-# `koloq-check --vm vm/bin/kqvm_compactstress`. The ASan variant adds
+# `koloq-sweep --vm vm/bin/kqvm_compactstress`. The ASan variant adds
 # a young collection every 64 allocations and the heap validator.
 bin/kqvm_compactstress: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin

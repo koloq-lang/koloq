@@ -66,7 +66,7 @@ stage() {
 
 # tests/pkg on the native koloq, in both compile modes side by side:
 # the native compiler inside koloq, and the kqc on PATH as a process. The tests are the
-# Koloq programs of tests/pkg/programs, run by nxcheck.
+# Koloq programs of tests/pkg/programs, run by kqsweep.
 pkg_cli() {
     local mode status=0 modes="$PKGCLI_MODES"
     for mode in $modes; do
@@ -74,12 +74,12 @@ pkg_cli() {
     done
     wait
     for mode in $modes; do
-        # A failed case: koloq-check's FAILED line, with the programmed test's own [FAIL] lines.
-        grep -E "^koloq-check: +FAILED|^koloq-check: .*\[(FAIL|ERROR)\]" "$WORK/pkgcli-$mode.out" | head -40 | sed "s/^/  $mode: /"
+        # A failed case: koloq-sweep's FAILED line, with the programmed test's own [FAIL] lines.
+        grep -E "^koloq-sweep: +FAILED|^koloq-sweep: .*\[(FAIL|ERROR)\]" "$WORK/pkgcli-$mode.out" | head -40 | sed "s/^/  $mode: /"
         echo "$mode: $(tail -1 "$WORK/pkgcli-$mode.out")"
         grep -q " passed" <(tail -1 "$WORK/pkgcli-$mode.out") || status=1
     done
-    echo "   (expected: koloq-check: 72 passed (tests/pkg/programs) in each mode run: $modes)"
+    echo "   (expected: koloq-sweep: 72 passed (tests/pkg/programs) in each mode run: $modes)"
     return $status
 }
 
@@ -234,7 +234,7 @@ stage 1 selfhost "self-hosting: koloq build of toolchain vs build_nxtc.sh + buil
 # Relocation: one project built from two prefixes gives the same bytes.
 stage 2 reloc "relocation: a project built from two prefixes, the same bytes" "$TESTS_DIR/reloc/run_reloc_checks.sh"
 
-stage 2 kit "installed kit: copied anywhere, it runs with no KOLOQ_* variable" "$TESTS_DIR/kit/run_kit_checks.sh"
+stage 2 kit "installed toolchain: copied anywhere, it runs with no KOLOQ_* variable" "$TESTS_DIR/kit/run_kit_checks.sh"
 # The language server against its sessions.
 stage 3 lsp "language server (kqtc.lsp, tools/kqlsp): LSP sessions" "$TESTS_DIR/lsp/run_lsp_checks.sh"
 # The MCP server for assistants against its sessions.
@@ -243,7 +243,7 @@ stage 2 mcp "MCP server (tools/kqmcp): sessions and command line" mcp_checks
 stage 2 koloq-prof "profiler (tools/kqprof, kqvm-prof): counts, callers, stacks, the file" nxprof_checks
 # The REPL against its sessions.
 stage 6 repl "REPL (tools/kqrepl): sessions and command line" repl_checks
-# The examples of the skills the kit ships, run in koloq-repl, vs their transcripts.
+# The examples of the skills the toolchain ships, run in koloq-repl, vs their transcripts.
 stage 2 skills "skills (doc/skills): their examples run in koloq-repl" skill_checks
 # Every example of the language guide runs as written (or is fenced no-check).
 stage 5 guide "guide (doc/lang/guide): its examples run in koloq-repl" guide_checks
@@ -302,7 +302,7 @@ changed_stages() {
             # The playground (a page, its site and its check): the gate's step, no stage of this suite.
             playground/*) ;;
             build/*) echo selfhost lsp kit reloc ;;
-            # The VM finds its kit (main.c, kit.c, the PAL) and the natives read its data files.
+            # The VM finds its toolchain (main.c, kit.c, the PAL) and the natives read its data files.
             vm/src/main.c|vm/src/core/kit.c|vm/include/kqvm/kit.h|vm/src/pal/*|vm/include/kqvm/pal.h|vm/src/native/unicode_names.c|vm/src/native/tz_natives.c|vm/build/build.sh|toolchain/tests/kit/*) echo kit ;;
             # The sessions of the language server and of koloq-mcp cite the diagnostics' positions.
             toolchain/kqtc/frontend/sema/*|toolchain/tests/frontend/typing/*)
@@ -335,7 +335,7 @@ changed_stages() {
             std/semver/*|std/encoding/toml/*|std/runtime/*|toolchain/tests/pkg/*) echo unit pkgcli guide ;;
             # The DAP sessions' runner (H4): the gate's DAP step runs it.
             toolchain/tools/kqdbg/*|toolchain/tests/dap/*) ;;
-            # kqapp's launchers: the kit stage runs the commands it installs.
+            # kqapp's launchers: the `kit` stage runs the commands it installs.
             toolchain/kqtc/pkg/install/*) echo unit pkgcli selfhost reloc kit ;;
             toolchain/kqtc/pkg/*|toolchain/tools/koloq/*|toolchain/tools/kqapp/*|toolchain/kqtc/argparse/*) echo unit pkgcli selfhost reloc tutorial ;;
             # Memory sizes, read by the linker, kqc and koloq's manifest.
@@ -352,8 +352,8 @@ changed_stages() {
             toolchain/tests/guide/*) echo guide ;;
             toolchain/tests/tutorial/*) echo tutorial ;;
             toolchain/tools/kqprof/*|toolchain/tests/prof/*|vm/src/core/profile.c|vm/include/kqvm/profile.h) echo koloq-prof ;;
-            # The test engine and koloq-check: the gate's sweeps run on them; selfhost builds nxcheck.
-            toolchain/kqtc/check/*|toolchain/tools/kqcheck/*) echo selfhost ;;
+            # The test engine and koloq-sweep: the gate's sweeps run on them; selfhost builds kqsweep.
+            toolchain/kqtc/check/*|toolchain/tools/kqsweep/*) echo selfhost ;;
             tests/pkg/*) echo pkgcli ;;
             tests/lang/core/*) echo corediag coderef tokref ;;
             # The VMs and the gate's own tests: the gate's (run_verification.sh).

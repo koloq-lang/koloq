@@ -5,7 +5,7 @@
 A **test case** is a program, how it is built and run, and what it must produce. Cases are
 **data**, not code: the engine `kqtc.check` (in `kqtc.kqs`) finds them, builds and runs them
 side by side, compares what they produce with what is expected, and classifies each one.
-The toolchain's gate runs them through `koloq-check` (`toolchain/tools/kqcheck`); `koloq test`
+The toolchain's gate runs them through `koloq-sweep` (`toolchain/tools/kqsweep`); `koloq test`
 runs the same cases in a package's `tests/` (§6).
 
 The implementation is `toolchain/kqtc/check/`. Tests: the gate's sweeps
@@ -36,7 +36,7 @@ describes how they are built, and declares further cases.
 ### 1.1 Implicit cases
 
 1. Every `programs/<name>.kq` that has a reference is a case, identified as
-   `<prefix><name>` (the prefix is the caller's). `koloq-check` runs, in this order,
+   `<prefix><name>` (the prefix is the caller's). `koloq-sweep` runs, in this order,
    `tests/lang/modules/<m>/programs` (prefix `modules/<m>/`, the modules in the order of
    their names), `tests/vm/lang/programs` (`vmlang/`), `tests/vm/cases/programs` (`vm/`)
    and `tests/lang/regression/programs` (`lang/`).
@@ -57,17 +57,17 @@ program, identified `<id>/<program>` (`vmlang/O2/04_array`).
 1. **Local libraries.** The `import` lines of the program (and, transitively, of the
    libraries they find) name local libraries: an `import a` or `import a.b.c` whose `a` is
    a directory of the programs directory. Each is built before the program, deepest
-   first, with `kqc a -s <programs> -f -d <work> -l <work> -l <stdlib> -kqs a.kqs`.
+   first, with `kqc a -s <programs> -f -d <work> -l <work> -l <stdlib> --kqs a.kqs`.
 2. **Dynamic libraries.** A library named in `[build] dynamic` is built as `<name>.kqd`
    instead; a program also links one it names as a string `"<name>.kqd"` in its source
    (it loads it by path). A name in `[build] fixtures` is `fixtures/<name>/`, built as
    `<name>.kqd` before every program of the directory.
 3. **The program** is built with `kqc <name>.kq -s <programs> -f -d <work> -l <work> -l
-   <stdlib> -kqx <name>.kqx`, in the case's work directory.
+   <stdlib> --kqx <name>.kqx`, in the case's work directory.
 4. **The run**: the virtual machine, its options, `-l <work>` when a `.kqd` was built, then
    the program; from the programs directory (a stack trace finds its source there),
    standard input empty, within the run timeout.
-5. A case already built in its work directory is not built again (`koloq-check --build-dir`):
+5. A case already built in its work directory is not built again (`koloq-sweep --build-dir`):
    the caller drops the directory when the compiler or the standard library changes. An
    explicit case keeps a refused build too (`build.refused`, the compiler's output), and what
    its builds wrote (`build.stdout`, `build.stderr`), so the gate's four sweeps compile each
@@ -85,7 +85,7 @@ fixtures = ["plugin"]
 [[case]]
 id = "os_exit_from_actor"          # unique in the file; prefixed like the implicit cases
 program = "os_exit_from_actor"     # programs/<program>.kq (or .kqa, §3.2)
-build = [{ lib = "workers", kind = "kqs", flags = ["--no_implicit_libs"] }]
+build = [{ lib = "workers", kind = "kqs", flags = ["--no-implicit-libs"] }]
 kqc_flags = ["-O", "2"]
 files = { "bin/runtime/worker.actor" = "fixtures/worker_wrong.actor" }
 vm_args = ["--heap-size", "8M"]
@@ -113,7 +113,7 @@ stderr_contains = ["{bin}/runtime/worker.actor"]
 
 ### 3.2 Assembly programs
 
-A `program` ending in `.kqa` is assembled with `kqa -s` and linked with `kql -s` instead of
+A `program` ending in `.kqa` is assembled with `kqa -q` and linked with `kql -q` instead of
 compiled (the native tools of `KOLOQ_STD_BIN`).
 
 ### 3.3 Running
@@ -126,7 +126,7 @@ compiled (the native tools of `KOLOQ_STD_BIN`).
 | `files` | files placed in the case's run directory (`<work>/run`, emptied before each run): `{ "<destination>" = "<source>" }`, the source relative to the suite; a destination under `bin/` puts the program in `bin/` too, as an installed program whose `runtime/` sits beside it |
 | `stdin` | the run's standard input, written then closed (default: none, closed at once) |
 | `cwd` | the run's directory, relative to the run directory (default: the programs directory) |
-| `timeout` | seconds; a run over it is `TIMEOUT`. Default: the runner's run timeout (`koloq-check --run-timeout`, 30 seconds), which implicit cases get too |
+| `timeout` | seconds; a run over it is `TIMEOUT`. Default: the runner's run timeout (`koloq-sweep --run-timeout`, 30 seconds), which implicit cases get too |
 
 Besides its `env`, an explicit case's run, its steps before the program (§3.4) and its
 server (§3.5) get `KOLOQ_CHECK_VM` and `KOLOQ_CHECK_LIB`: the absolute paths of the virtual
@@ -221,13 +221,13 @@ work directory (where its build steps put their libraries); `{port}` for a free 
 
 ## 5. Reports
 
-`koloq-check --out <file>` writes the results as JSON, an array of `{"id", "status",
+`koloq-sweep -o <file>` writes the results as JSON, an array of `{"id", "status",
 "detail"}` sorted by id; `--update-baseline` writes the baseline, the same array without
 `detail`. The text output gives the count of each status and the changes against the
 baseline: `=== vs baseline <file>: <n> change(s) ===`, then one line per changed case,
 `  <id>: <before> -> <now>  '<detail>'`.
 
-`koloq-check --suite <dir>` runs the cases of `<dir>/programs` alone instead of the sweep's
+`koloq-sweep --suite <dir>` runs the cases of `<dir>/programs` alone instead of the sweep's
 directories (`tests/pkg`, say): ids `<dir's name>/<case>`, no baseline
 unless `--baseline` is given, one `  FAILED <id>: <status>  <detail>` line per case that
 did not pass, and exit status 1 when there is one.

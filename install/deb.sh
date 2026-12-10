@@ -2,29 +2,29 @@
 # Copyright (c) 2026 Koloq contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #########################################################################################
-# The Debian packages of a Linux kit, or of Koloq Runtime.
+# The Debian packages of a Linux toolchain, or of Koloq Runtime.
 #
-#   install/deb.sh <kit-dir> <out-dir>
+#   install/deb.sh <toolchain-dir> <out-dir>
 #
 # Two packages for each, so that versions live side by side and one is the default:
-#   koloq-<version>_<arch>.deb          the kit whole under /usr/lib/koloq/<version>/;
+#   koloq-<version>_<arch>.deb          the toolchain whole under /usr/lib/koloq/<version>/;
 #                                        several versions install together
 #   koloq_<version>_<arch>.deb           the commands: links in /usr/bin to that version's
 #                                        programs; depends on koloq-<version>
-# and for Koloq Runtime (a kit dir named koloq-runtime-*): koloq-runtime-<version> under
+# and for Koloq Runtime (a toolchain dir named koloq-runtime-*): koloq-runtime-<version> under
 # /usr/lib/koloq/runtime-<version>/ and koloq-runtime, its kqvm and kqapp in /usr/bin,
-# which conflicts with koloq (the kit has both commands too).
+# which conflicts with koloq (the toolchain has both commands too).
 #
 # <version> is the toolchain's (1.0.0-beta.5). The packages' Debian version writes a
 # pre-release with a tilde (1.0.0~beta.5) so that 1.0.0 sorts after it; the files' names do
 # not: a GitHub release renames a `~` in an asset's name to `.`, and SHA256SUMS would no
-# longer name the file. The VM finds the kit
+# longer name the file. The VM finds the toolchain
 # from its own path, links resolved: no variable, no maintainer script. Needs dpkg-deb
 # (1.19 or later); the files' dates are SOURCE_DATE_EPOCH's when it is set.
 #########################################################################################
 set -euo pipefail
-KIT="${1:?usage: install/deb.sh <kit-dir> <out-dir>}"
-OUT="${2:?usage: install/deb.sh <kit-dir> <out-dir>}"
+KIT="${1:?usage: install/deb.sh <toolchain-dir> <out-dir>}"
+OUT="${2:?usage: install/deb.sh <toolchain-dir> <out-dir>}"
 KIT="$(cd "$KIT" && pwd)"
 command -v dpkg-deb >/dev/null || { echo "deb: dpkg-deb is needed" >&2; exit 1; }
 MAINTAINER="${KOLOQ_DEB_MAINTAINER:-Koloq contributors <packages@koloq.org>}"
@@ -38,7 +38,7 @@ esac
 case "$rest" in
     *-linux-x86_64) arch=amd64; version="${rest%-linux-x86_64}" ;;
     *-linux-arm64) arch=arm64; version="${rest%-linux-arm64}" ;;
-    *) echo "deb: $name is not a Linux kit" >&2; exit 1 ;;
+    *) echo "deb: $name is not a Linux toolchain" >&2; exit 1 ;;
 esac
 [ -x "$KIT/bin/kqvm" ] || { echo "deb: $KIT/bin/kqvm is missing" >&2; exit 1; }
 # 1.0.0-beta.5 -> 1.0.0~beta.5; 1.0.0-beta.5-b18.dev -> 1.0.0~beta.5~b18.dev
@@ -69,7 +69,7 @@ control() {
     } >"$1/DEBIAN/control"
 }
 
-# The versioned package: the kit whole.
+# The versioned package: the toolchain whole.
 root="$WORK/$pkg"
 mkdir -p "$root/usr/lib/koloq"
 cp -a "$KIT" "$root/usr/lib/koloq/$dir"

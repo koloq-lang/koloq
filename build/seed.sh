@@ -81,7 +81,7 @@ do_pack() {
         case " $tools " in *" $tool "*) ;; *) tools="$tools $tool" ;; esac
     done
     for tool in $tools; do
-        "$KOLOQ_STD_BIN/koloq" pack -C "$REPO/toolchain" -p "$tool" --profile debug --out "$out" >"$work/pack-$tool.log" 2>&1 ||
+        "$KOLOQ_STD_BIN/koloq" pack -C "$REPO/toolchain" -p "$tool" --profile debug -d "$out" >"$work/pack-$tool.log" 2>&1 ||
             { cat "$work/pack-$tool.log" >&2; echo "seed.sh: koloq pack $tool failed" >&2; exit 1; }
         kqp="$out/$tool-$version-debug.kqp"
         mkdir -p "$work/packed"
@@ -119,12 +119,12 @@ seed_stage() {
     log="$dir/build.log"
     echo "seed.sh: $(basename "$dir"): kqtc" >&2
     (cd "$REPO/toolchain" && "$@" kqtc -f -d "$dir" -c "$dir/cache_nxtc" \
-        -l "$std" -std "$std" -kqs kqtc.kqs --package-name kqtc) >>"$log" 2>&1 \
+        -l "$std" --std-dir "$std" --kqs kqtc.kqs --package-name kqtc) >>"$log" 2>&1 \
         || { cat "$log" >&2; echo "seed.sh: kqtc did not build in $(basename "$dir")" >&2; exit 1; }
     for tool in kqc kqa kql; do
         echo "seed.sh: $(basename "$dir"): $tool" >&2
         (cd "$REPO/toolchain/tools/$tool" && "$@" . -f -d "$dir" -c "$dir/cache_$tool" \
-            -l "$dir" -l "$std" -std "$std" -kqx "$tool.kqx" --package-name "$tool") >>"$log" 2>&1 \
+            -l "$dir" -l "$std" --std-dir "$std" --kqx "$tool.kqx" --package-name "$tool") >>"$log" 2>&1 \
             || { cat "$log" >&2; echo "seed.sh: $tool did not build in $(basename "$dir")" >&2; exit 1; }
     done
 }

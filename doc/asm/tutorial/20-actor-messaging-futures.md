@@ -152,7 +152,7 @@ The walk-through:
 ## Build and run
 
 ```bash
-kqa -s -o futures.kqo futures.kqa && kql futures.kqo -o futures.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm futures.kqx
+kqa -q -o futures.kqo futures.kqa && kql futures.kqo -o futures.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm futures.kqx
 ```
 
 ```text
@@ -374,7 +374,7 @@ The points to look at:
   reference back into it, `mov (Ping) r3, ping` says so.
 
 ```bash
-kqa -s -o pingpong.kqo pingpong.kqa && kql pingpong.kqo -o pingpong.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm pingpong.kqx
+kqa -q -o pingpong.kqo pingpong.kqa && kql pingpong.kqo -o pingpong.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm pingpong.kqx
 ```
 
 ```text

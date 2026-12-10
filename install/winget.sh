@@ -7,10 +7,10 @@
 #   install/winget.sh [--runtime] <tag> <SHA256SUMS> <out-dir>
 #
 # Writes <out-dir>/manifests/k/koloq/koloq/<version>/ (koloq/Runtime/ with --runtime) --
-# the version, installer and default-locale manifests (schema 1.6.0) -- naming the kit's
+# the version, installer and default-locale manifests (schema 1.6.0) -- naming the toolchain's
 # MSI (or Koloq Runtime's) of the release <tag> (b<N>) for x64 and arm64, with the
 # SHA-256 SHA256SUMS lists. The MSI installs for the machine; winget upgrade replaces the
-# version installed. The kit holds the runtime's commands too: each MSI refuses to install
+# version installed. The toolchain holds the runtime's commands too: each MSI refuses to install
 # while the other is (install/msi/koloq.wxs).
 #
 #   winget install koloq.koloq            (or koloq.Runtime)

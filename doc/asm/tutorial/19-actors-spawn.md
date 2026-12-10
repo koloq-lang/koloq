@@ -183,7 +183,7 @@ The walk-through:
 ## Build and run
 
 ```bash
-kqa -s -o counter.kqo counter.kqa && kql counter.kqo -o counter.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm counter.kqx
+kqa -q -o counter.kqo counter.kqa && kql counter.kqo -o counter.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm counter.kqx
 ```
 
 ```text
@@ -291,7 +291,7 @@ the messages already queued, then sends each live actor `onStop`, its last messa
 ```
 
 ```bash
-kqa -s -o logger.kqo logger.kqa && kql logger.kqo -o logger.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm logger.kqx
+kqa -q -o logger.kqo logger.kqa && kql logger.kqo -o logger.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm logger.kqx
 ```
 
 ```text

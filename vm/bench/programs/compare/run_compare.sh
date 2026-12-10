@@ -17,7 +17,7 @@ command -v kqc >/dev/null || { echo "kqc not on PATH: activate the development e
 el="$1"; n="$2"
 name="cmp_${el}"
 sed "s/__N__/${n}/g" "$HERE/${name}.kq" > "$WORK/${name}_${n}.kq"
-if ! (cd "$WORK" && kqc "${name}_${n}.kq" -kqx "${name}_${n}.kqx") > "$WORK/${name}_${n}.compile.log" 2>&1; then
+if ! (cd "$WORK" && kqc "${name}_${n}.kq" --kqx "${name}_${n}.kqx") > "$WORK/${name}_${n}.compile.log" 2>&1; then
     echo "$name N=$n COMPILE_FAIL (see $WORK/${name}_${n}.compile.log)"; exit 1
 fi
 nxe="$WORK/output/${name}_${n}.kqx"

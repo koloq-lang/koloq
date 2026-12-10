@@ -194,7 +194,7 @@ Points to notice:
 ## Build and run
 
 ```bash
-kqa -s -o shapes.kqo shapes.kqa && kql shapes.kqo -o shapes.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm shapes.kqx
+kqa -q -o shapes.kqo shapes.kqa && kql shapes.kqo -o shapes.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm shapes.kqx
 ```
 
 ```text

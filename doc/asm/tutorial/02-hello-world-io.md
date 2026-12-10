@@ -103,7 +103,7 @@ The console natives:
 ## Build and run
 
 ```bash
-kqa -s -o hello.kqo hello.kqa && kql hello.kqo -o hello.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm hello.kqx
+kqa -q -o hello.kqo hello.kqa && kql hello.kqo -o hello.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm hello.kqx
 ```
 
 ```text
@@ -158,7 +158,7 @@ untyped.kqa:8:17: error[KQA-E221]: `r3` is read before any write typed it
 Feed the program its input through a pipe:
 
 ```bash
-kqa -s -o greet.kqo greet.kqa && kql greet.kqo -o greet.kqx -L $KOLOQ_STD_LIB --libs base --libs actor
+kqa -q -o greet.kqo greet.kqa && kql greet.kqo -o greet.kqx -l $KOLOQ_STD_LIB --libs base --libs actor
 echo Ada | kqvm greet.kqx
 ```
 

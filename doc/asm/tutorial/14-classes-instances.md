@@ -147,7 +147,7 @@ Points to notice:
 ## Build and run
 
 ```bash
-kqa -s -o team.kqo team.kqa && kql team.kqo -o team.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm team.kqx
+kqa -q -o team.kqo team.kqa && kql team.kqo -o team.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm team.kqx
 ```
 
 ```text

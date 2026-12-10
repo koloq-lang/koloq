@@ -32,7 +32,7 @@ work="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/nxdap.XXXXXX")" && pwd -P)"
 trap 'rm -rf "$work"' EXIT
 
 if ! "$KOLOQ_STD_BIN/kqc" "$REPO/toolchain/tests/dap/dap_session.kq" -s "$REPO/toolchain/tests/dap" -f \
-        -d "$work/runner" -l "$KOLOQ_STD_LIB" -kqx dap_session.kqx --silent; then
+        -d "$work/runner" -l "$KOLOQ_STD_LIB" --kqx dap_session.kqx --quiet; then
     echo "dap sessions: FAILED -- the runner does not build"
     exit 1
 fi
@@ -46,7 +46,7 @@ for dir in "$HERE"/programs/*/; do
     lib="$(basename "$dir")"
     mkdir -p "$work/src/$lib"
     cp "$dir"*.kq "$work/src/$lib/"
-    if ! "$KOLOQ_STD_BIN/kqc" -s "$work/src" -f -d "$work" -l "$KOLOQ_STD_LIB" -kqd "$lib" --silent; then
+    if ! "$KOLOQ_STD_BIN/kqc" -s "$work/src" -f -d "$work" -l "$KOLOQ_STD_LIB" --kqd "$lib" --quiet; then
         echo "dap sessions: FAILED -- tests/dap/programs/$lib/ does not build"
         exit 1
     fi
@@ -55,16 +55,16 @@ for src in "$HERE"/programs/*.kq; do
     name="$(basename "$src" .kq)"
     cp "$src" "$work/$name.kq"
     if ! (cd "$work" && "$KOLOQ_STD_BIN/kqc" "$name.kq" -s "$work/b_$name" -f -d "$work" \
-            -l "$work" -l "$KOLOQ_STD_LIB" -kqx "$name.kqx" --silent); then
+            -l "$work" -l "$KOLOQ_STD_LIB" --kqx "$name.kqx" --quiet); then
         echo "dap sessions: FAILED -- tests/dap/programs/$name.kq does not build"
         exit 1
     fi
 done
 
-# hello.kq built again away from its source, as `kqc hello.kq -kqx hello` puts it in output/: a
+# hello.kq built again away from its source, as `kqc hello.kq --kqx hello` puts it in output/: a
 # program of no package, whose source the debugger finds through the root "" of sourceRoots
 if ! (cd "$work" && "$KOLOQ_STD_BIN/kqc" hello.kq -s "$work/b_output" -f -d "$work/output" \
-        -l "$work" -l "$KOLOQ_STD_LIB" -kqx hello.kqx --silent); then
+        -l "$work" -l "$KOLOQ_STD_LIB" --kqx hello.kqx --quiet); then
     echo "dap sessions: FAILED -- tests/dap/programs/hello.kq does not build into output/"
     exit 1
 fi

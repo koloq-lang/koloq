@@ -10,7 +10,7 @@
 #
 #   leaks: 147 runs of 126 cases, 0 exceptions used, 0 leaks
 #
-# Run from the repository's root, with the development environment (koloq-check, kqc).
+# Run from the repository's root, with the development environment (koloq-sweep, kqc).
 # Elsewhere, or on macOS without `leaks`, the step says it is skipped.
 set -u
 work="${1:?usage: run.sh <work-dir> [<kqvm>]}"
@@ -18,7 +18,7 @@ nvm="${2:-vm/bin/kqvm}"
 here="$(cd "$(dirname "$0")" && pwd)"
 if [ "$(uname -s)" = Linux ]; then
     # LeakSanitizer, in the ASan VM: each process that leaks writes a report into the
-    # directory; the reports are counted, never koloq-check's verdict -- a case that expects a
+    # directory; the reports are counted, never koloq-sweep's verdict -- a case that expects a
     # failing status would pass with LeakSanitizer's.
     asan="${KQ_LEAKS_ASAN_NVM:-vm/bin/kqvm_asan}"
     case "$asan" in /*) ;; *) asan="$PWD/$asan" ;; esac
@@ -29,9 +29,9 @@ if [ "$(uname -s)" = Linux ]; then
     reports="$work/lsan"
     rm -rf "$reports"
     mkdir -p "$reports"
-    "${KOLOQ_STD_BIN:-}/koloq-check" --suite tests/vm/cases --vm "$asan" --run-timeout 300 \
+    "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite tests/vm/cases --vm "$asan" --run-timeout 300 \
         --env "ASAN_OPTIONS=detect_leaks=1" --env "LSAN_OPTIONS=log_path=$reports/report" \
-        --build-dir "$work/swb" --out "$work/leaks.json" > "$work/nxcheck.out" 2>&1
+        --build-dir "$work/swb" -o "$work/leaks.json" > "$work/kqsweep.out" 2>&1
     cases="$(grep -c '^id = ' tests/vm/cases/programs/cases.toml)"
     leaked=0
     for r in "$reports"/report.*; do
@@ -53,9 +53,9 @@ case "$nvm" in /*) ;; *) nvm="$PWD/$nvm" ;; esac
 reports="$work/reports"
 rm -rf "$reports"
 mkdir -p "$reports"
-KQ_LEAKS_NVM="$nvm" KQ_LEAKS_DIR="$reports" "${KOLOQ_STD_BIN:-}/koloq-check" --suite tests/vm/cases \
-    --vm "$here/kqvm.sh" --run-timeout 300 --build-dir "$work/swb" --out "$work/leaks.json" \
-    > "$work/nxcheck.out" 2>&1
+KQ_LEAKS_NVM="$nvm" KQ_LEAKS_DIR="$reports" "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite tests/vm/cases \
+    --vm "$here/kqvm.sh" --run-timeout 300 --build-dir "$work/swb" -o "$work/leaks.json" \
+    > "$work/kqsweep.out" 2>&1
 cases="$(grep -c '^id = ' tests/vm/cases/programs/cases.toml)"
 
 awk -v allowed="$here/allowed.txt" -v cases="$cases" '

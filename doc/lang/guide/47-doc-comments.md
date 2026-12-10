@@ -342,7 +342,7 @@ indexes and search results, so keep it self-contained.
   default).
 
 ```bash
-kqc mylib/ -kqs mylib.kqs --warn-doc strict --embed-docs --doc-package mylib --doc-version 1.2.0
+kqc mylib/ --kqs mylib.kqs --warn-doc strict --embed-docs --doc-package mylib --doc-version 1.2.0
 ```
 
 ### 47.7.4 Editor Integration

@@ -6,7 +6,7 @@
 
 ```
 koloq-mcp [--project <dir>] [--no-project] [--read-only] [--no-run]
-      [--offline] [--run-timeout <ms>] [--run-heap <size>] [--log <file>]
+      [--offline] [--run-timeout <s>] [--run-heap <size>] [--log <file>]
 koloq-mcp --help | --version
 ```
 
@@ -17,7 +17,7 @@ koloq-mcp --help | --version
 | `--read-only` | — | `koloq_add` is not offered: `koloq-mcp` writes nothing in the project's sources nor its manifest (builds still write its target directory, 2.15 rule 3) |
 | `--no-run` | — | `koloq_run_snippet`, `koloq_run`, `koloq_test`, `koloq_debug`, `koloq_repl` and `kqapp_run` are not offered: `koloq-mcp` runs no code |
 | `--offline` | — | no network: the index tools read the store and the home only, as `koloq --offline` and `kqapp --offline` do |
-| `--run-timeout <ms>` | `60000` | the longest run a call may ask for (4.3) |
+| `--run-timeout <s>` | `60` | the longest run a call may ask for, in seconds (4.3) |
 | `--run-heap <size>` | `64M` | the heap of a program run by `koloq_run_snippet` (4.3); a size as `kqvm --heap-size` takes it |
 | `--log <file>` | — | also append the log (1.4) to `<file>` |
 | `--help`, `--version` | — | print the help, or `koloq-mcp <version> (native)`, and exit 0 |
@@ -84,7 +84,7 @@ koloq-mcp --help | --version
    `--read-only` does not change them.
 3. It offers tools, resources and prompts. Every tool is described with a JSON Schema of
    its arguments (`inputSchema`, chapter 2). The resources are the pages of the guide and
-   of the specification (2.23), the prompts the kit's skills (2.24); a server without the
+   of the specification (2.23), the prompts the toolchain's skills (2.24); a server without the
    archive, or without the skills, offers none and does not declare the capability.
 4. Arguments that do not match the schema are refused before the tool runs, as the `mcp`
    module refuses them (3.3).

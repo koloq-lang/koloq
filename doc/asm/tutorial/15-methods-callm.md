@@ -189,7 +189,7 @@ Points to notice:
 ## Build and run
 
 ```bash
-kqa -s -o account.kqo account.kqa && kql account.kqo -o account.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm account.kqx
+kqa -q -o account.kqo account.kqa && kql account.kqo -o account.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm account.kqx
 ```
 
 ```text

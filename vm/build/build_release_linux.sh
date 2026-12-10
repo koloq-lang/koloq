@@ -8,7 +8,7 @@
 #
 #   vm/build/build_release_linux.sh <out-dir>
 #
-# Built where it runs, so a release builds it in the image of the oldest glibc the kit
+# Built where it runs, so a release builds it in the image of the oldest glibc the toolchain
 # supports, Ubuntu 20.04 (glibc 2.31): a binary linked against a glibc runs on that one and
 # the later ones. Under musl (an Alpine image) it builds the musl binaries. The libraries come
 # from vcpkg (<Dev>/vcpkg beside the repository, or $KOLOQ_VCPKG_ROOT), triplets

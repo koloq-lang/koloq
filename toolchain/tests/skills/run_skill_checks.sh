@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #########################################################################################
-# The examples of the skills the kit ships (doc/skills/<name>/SKILL.md) run in koloq-repl, against
+# The examples of the skills the toolchain ships (doc/skills/<name>/SKILL.md) run in koloq-repl, against
 # their frozen transcripts.
 #
 # check_skills.kq gives each skill's ```koloq blocks to one `koloq-repl --json` session and writes
@@ -29,7 +29,7 @@ trap 'rm -rf "$WORK"' EXIT
 export KOLOQ_STD_LIB="$LIB"
 TIMEOUT="${KQ_SKILLS_TIMEOUT:-1200}"
 
-if ! kqc "$HERE/check_skills.kq" -s "$WORK/build" -f -d "$WORK" -l "$LIB" -kqx check_skills.kqx --heap-size 256M --silent >"$WORK/build.log" 2>&1; then
+if ! kqc "$HERE/check_skills.kq" -s "$WORK/build" -f -d "$WORK" -l "$LIB" --kqx check_skills.kqx --heap-size 256M --quiet >"$WORK/build.log" 2>&1; then
     echo "FAILED to build check_skills.kq"
     cat "$WORK/build.log"
     exit 1

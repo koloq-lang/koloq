@@ -5,9 +5,9 @@ format) that develops **an application or a library in Koloq**: build, test, deb
 dependencies, write actors, and avoid the mistakes agents make most often. They are not for
 developing the toolchain itself.
 
-**How they reach an agent.** They are shipped with the kit, in `$KOLOQ_STD_DOC/skills/`, next
+**How they reach an agent.** They are shipped with the toolchain, in `$KOLOQ_STD_DOC/skills/`, next
 to `koloq-doc-md.zip` (`build/build_doc.sh`). `koloq skills install` links them into the
-directories agents read: `~/.claude/skills/` and `~/.agents/skills/` (`--user`, what the kit's
+directories agents read: `~/.claude/skills/` and `~/.agents/skills/` (`--user`, what the toolchain's
 installer runs), or a project's `.claude/skills/` and `.agents/skills/` (`--project`). Under
 Windows without the right to make symbolic links (or with `--copy`), they are copied, and
 `koloq skills check` (also run by `koloq env doctor`) says when a copy is stale. The command

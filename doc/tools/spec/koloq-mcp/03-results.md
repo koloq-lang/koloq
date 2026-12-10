@@ -16,7 +16,7 @@
 
 ## 3.2 The diagnostic object
 
-The compiler's diagnostic as `kqc --diagnostics=json` writes it (kqc specification, 6.4),
+The compiler's diagnostic as `kqc --json` writes it (kqc specification, 6.4),
 with one key more, `guide`:
 
 | Key | Type | Meaning |
@@ -36,7 +36,7 @@ with one key more, `guide`:
    caret excepted. `guide`, and a `suggestion` of rule 4, are what `koloq-mcp` adds.
 2. A unit's `(<n> more not shown)` line (kqc specification, 6.3) becomes a last
    diagnostic of severity `note`, code `""`, with that message.
-3. `kqc --diagnostics=json` writes the same object, `guide` excepted, one a line (kqc
+3. `kqc --json` writes the same object, `guide` excepted, one a line (kqc
    specification, 6.4): the kqc specification holds the keys, this section
    only what `koloq-mcp` adds.
 4. **Close names.** For a name the compiler does not know — an identifier (`KQC-E204`), a

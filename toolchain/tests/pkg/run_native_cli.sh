@@ -2,10 +2,10 @@
 #########################################################################################
 # tests/pkg against the native koloq of the tree: builds kqtc.kqs and tools/koloq into a
 # work directory, writes a launcher
-# (the C VM, the libraries, the .kqx) and runs `koloq-check --suite tests/pkg` with it as
+# (the C VM, the libraries, the .kqx) and runs `koloq-sweep --suite tests/pkg` with it as
 # KOLOQ_NATIVE (the tests are Koloq programs).
 #
-# Usage: toolchain/tests/pkg/run_native_cli.sh [koloq-check arguments...]
+# Usage: toolchain/tests/pkg/run_native_cli.sh [koloq-sweep arguments...]
 #        KOLOQ_TEST_WORKERS=<n> cases side by side (default 4: two modes run at once).
 #        KEEP_WORK=1 keeps the work directory (its launcher: <work>/nxpkg-native).
 #########################################################################################
@@ -57,13 +57,13 @@ KOLOQ_NATIVE="$(nx_native_path "$WORK/nxpkg-native")"
 KOLOQ_APP_NATIVE="$(nx_native_path "$WORK/nxapp-native")"
 export KOLOQ_NATIVE KOLOQ_APP_NATIVE
 # The tests (tests/pkg/programs, each a program checking one area of koloq or kqapp,
-# run by koloq-check). The last line is what run_tests.sh reads: `<n> passed`, or
+# run by koloq-sweep). The last line is what run_tests.sh reads: `<n> passed`, or
 # `FAILED` after the cases that failed.
-if "$KOLOQ_STD_BIN/koloq-check" --suite tests/pkg --build-dir "$WORK/koloq-check" --out "$WORK/nxcheck.json" \
-        --workers "${KOLOQ_TEST_WORKERS:-4}" "$@" >"$WORK/nxcheck.out" 2>&1; then
-    echo "koloq-check: $(grep -c '"status": "PASS"' "$WORK/nxcheck.json") passed (tests/pkg/programs)"
+if "$KOLOQ_STD_BIN/koloq-sweep" --suite tests/pkg --build-dir "$WORK/koloq-sweep" -o "$WORK/kqsweep.json" \
+        --workers "${KOLOQ_TEST_WORKERS:-4}" "$@" >"$WORK/kqsweep.out" 2>&1; then
+    echo "koloq-sweep: $(grep -c '"status": "PASS"' "$WORK/kqsweep.json") passed (tests/pkg/programs)"
 else
-    sed 's/^/koloq-check: /' "$WORK/nxcheck.out"
-    echo "koloq-check: FAILED"
+    sed 's/^/koloq-sweep: /' "$WORK/kqsweep.out"
+    echo "koloq-sweep: FAILED"
     exit 1
 fi

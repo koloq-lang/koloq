@@ -1,6 +1,6 @@
 # KQX — Koloq Executable File Format
 
-This document describes the **Koloq Executable** format (`.kqx`). A `.kqx` file is produced by the **Koloq linker** (`kql`, or `kqc -kqx`, which drives it) from `.kqo` object files and `.kqs` static libraries. It is the program the Koloq Virtual Machine (`kqvm`) runs.
+This document describes the **Koloq Executable** format (`.kqx`). A `.kqx` file is produced by the **Koloq linker** (`kql`, or `kqc --kqx`, which drives it) from `.kqo` object files and `.kqs` static libraries. It is the program the Koloq Virtual Machine (`kqvm`) runs.
 
 ## 1. Overview
 
@@ -153,7 +153,7 @@ The RTTI section holds the merged type registry, the globals table, the pool con
 
 ### 8.1 The imports block
 
-When the program calls functions of dynamic libraries (`kqc -ld lib`, [`kqd.md`](kqd.md) §17), the RTTI section has an **imports block**: the tagged block `IMPT`, the first of the blocks after the fields table ([`rtti.md`](rtti.md) §9 bis); a section without it has no import.
+When the program calls functions of dynamic libraries (`kqc --link-dynamic lib`, [`kqd.md`](kqd.md) §17), the RTTI section has an **imports block**: the tagged block `IMPT`, the first of the blocks after the fields table ([`rtti.md`](rtti.md) §9 bis); a section without it has no import.
 
 ```text
 tag (4 bytes): "IMPT"
@@ -220,14 +220,14 @@ The text is not in this memory: the VM keeps each module's words apart and addre
 
 The executable is produced by `kqtc.linker.link.Linker.link` (`toolchain/kqtc/linker/link/link.kq`), from objects and static libraries ([`kqo.md`](kqo.md), [`kqs.md`](kqs.md)):
 
-1. **Symbols.** Every exported function, global and label of every unit; a reference to a function no unit defines but a dynamic library given with `-ld` exports becomes an import (§8.1); any other unresolved symbol the kept code refers to is an error (`Undefined symbol`), and an external nothing live refers to is none.
+1. **Symbols.** Every exported function, global and label of every unit; a reference to a function no unit defines but a dynamic library given with `--link-dynamic` exports becomes an import (§8.1); any other unresolved symbol the kept code refers to is an error (`Undefined symbol`), and an external nothing live refers to is none.
 2. **Dead code elimination.** The entry function, the required functions (`.export required`), the functions held by a data slot and the holders of exported labels are live; a live function makes live the functions it calls or loads (`callk`, `loadfn`, a `K[]` entry), the functions of other units it names, and the types it names (an instruction's type operand, a parameter, a local, the result). A live type makes live the types it is made of (parents, fields, elements, arms, base type) and **its methods** (`Class@method`). The types of the globals are live. The methods of a type no unit defines (an extension of a primitive) and of the `koloq_*` runtime types are always live; every method is live when `lang.reflect.create` is reached (it makes an instance of any type by name). The other functions leave their unit's text with every site inside them, their block of the fields table, their debug lines, scopes and variables; the records and sites that follow move up. (A unit whose words do not all belong to exactly one function is kept whole.)
 3. **Sections.** The data section opens with the null guard and takes each unit's data, padded to 8; the BSS sizes add up, padded to 8; the pool takes the constants a live site names, each string once; the texts are concatenated; each unit's functions, globals and fields get their merged indexes.
 4. **Types.** The units' type tables are merged; an external type no unit defines is an error. Only the types the kept code reaches stay in the registry, with what they are made of: the types of the live type sites, of the function records (results, parameters, locals, constants), of the fields table, of the globals and of the debug variables, the required types, and the types of the dynamic libraries the program imports from.
 5. **Relocation.** Every site of every unit is patched ([`kqo.md`](kqo.md) §10.3): a function by its merged index, a global by its merged index (an operand) or its address (a data slot), a type by its merged id, a method by its slot in the class's virtual method table, a pool string by its merged offset (a `K[]` entry) or its absolute address (a data slot). The function records' ranges, live ranges and `try` clauses are moved to their place in the merged text, their type ids merged.
 6. **Output.** The RTTI section (with the imports block), the debug section, the metadata section the compiler gives (§10), then the header with `entry_point` and the ABI identity.
 
-`kqc -kqx` compiles the sources and links their objects this way with the static libraries their modules import.
+`kqc --kqx` compiles the sources and links their objects this way with the static libraries their modules import.
 
 ## 13. Consumption by the VM
 

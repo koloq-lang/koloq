@@ -358,7 +358,7 @@ other rules are those of HTTPS.
    group or for others) is warned about once, when `koloq` or `kqapp` starts, even though
    it holds no secret: it says where the tokens come from. `warning: <file> may be read
    by others than its owner, and it says where your tokens come from: chmod 600 <file>`
-   (a `diagnostic` event with `--message-format json`).
+   (a `diagnostic` event with `--json`).
 5. **A refusal** (401, 403, or a 404 from a host with credentials) says where the token
    came from, without showing it: `acme-db 2.0.0: https://artifacts.acme.com/…: 401 (token
    from ACME_TOKEN)`; without credentials: `…: 401 (no credentials for

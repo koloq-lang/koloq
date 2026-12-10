@@ -16,7 +16,7 @@ machine it runs programs on.
 ## L.1 Profiling a run
 
 ```sh
-kqc app.kq -d . -kqx app.kqx
+kqc app.kq -d . --kqx app.kqx
 koloq-prof run app.kqx -- --input data.txt
 ```
 
@@ -66,7 +66,7 @@ head. A program whose actors run on several workers is profiled as it runs: each
 worker is counted apart, and the time a worker waits for a message is no function's.
 
 Give the virtual machine its options with `--vm-arg` (`--vm-arg --heap-size --vm-arg 2G`),
-the profile another name with `--out`, and add `--native-cpu` to see how much of a native's
+the profile another name with `-o`, and add `--native-cpu` to see how much of a native's
 time was spent waiting (a read, a sleep, an actor's reply) rather than working.
 
 ## L.1 bis Profiling a package
@@ -79,7 +79,7 @@ koloq profile --release -- --input data.txt
 
 It builds the program as `koloq run` would, runs it under `koloq-prof run` (the options above:
 `--instrument`, `--period`, `--heap`, `--alloc-bytes`, `--timeline`, `--native-cpu`, `--quiet`,
-`--out`) and writes `target/release/<package>.kqprof`. The profile also keeps where each
+`-o`) and writes `target/release/<package>.kqprof`. The profile also keeps where each
 package's sources are, so `koloq-prof report --lines` and `koloq-prof annotate` find every file, the
 dependencies' too, from anywhere. Profile `--release`: the default build is not optimized.
 
@@ -204,10 +204,10 @@ pages of their bytes. Freeze one table built once rather than many small values.
 ## L.3 Comparing two runs
 
 ```sh
-koloq-prof run --out before.kqprof app.kqx
+koloq-prof run -o before.kqprof app.kqx
 # ... change the program ...
-kqc app.kq -d . -kqx app.kqx
-koloq-prof run --out after.kqprof app.kqx
+kqc app.kq -d . --kqx app.kqx
+koloq-prof run -o after.kqprof app.kqx
 koloq-prof diff before.kqprof after.kqprof
 ```
 
@@ -255,7 +255,7 @@ hottest lines highlighted and marked in the scroll bar, the details in the hover
 ## L.5 A timeline
 
 ```sh
-koloq-prof run --timeline 1000 --out app.kqprof app.kqx
+koloq-prof run --timeline 1000 -o app.kqprof app.kqx
 koloq-prof export --format chrome -o app.trace.json app.kqprof
 ```
 

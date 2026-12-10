@@ -28,7 +28,7 @@ TIMEOUT="${KQ_GUIDE_TIMEOUT:-1200}"
 WORK="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/nxguide.XXXXXX")" && pwd -P)"
 trap 'rm -rf "$WORK"' EXIT
 export KOLOQ_STD_LIB="$LIB"
-if ! kqc "$CHECKER" -s "$WORK/build" -f -d "$WORK" -l "$LIB" -kqx check_skills.kqx --heap-size 256M --silent >"$WORK/build.log" 2>&1; then
+if ! kqc "$CHECKER" -s "$WORK/build" -f -d "$WORK" -l "$LIB" --kqx check_skills.kqx --heap-size 256M --quiet >"$WORK/build.log" 2>&1; then
     echo "FAILED to build check_skills.kq"
     cat "$WORK/build.log"
     exit 1

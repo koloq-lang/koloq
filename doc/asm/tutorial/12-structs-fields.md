@@ -229,7 +229,7 @@ Walkthrough:
 ## Build and run
 
 ```bash
-kqa -s -o rect.kqo rect.kqa && kql rect.kqo -o rect.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm rect.kqx
+kqa -q -o rect.kqo rect.kqa && kql rect.kqo -o rect.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm rect.kqx
 ```
 
 ```text

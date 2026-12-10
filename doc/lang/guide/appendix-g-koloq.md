@@ -37,7 +37,10 @@ Contents:
 - [G.11 Limitations](#g11-limitations)
 
 `koloq` is on `PATH` once the toolchain environment is activated, like `kqc` (see
-[§3 Compilation](03-compilation.md)). `koloq --version` prints its version.
+[§3 Compilation](03-compilation.md)). `koloq --version` prints its version. The other
+commands it runs keep their own names: the core keeps a short one (`kqc`, `kqa`, `kql`,
+`kqvm`, `kqapp`), every other tool is `koloq-<name>` (`koloq-doc` for `koloq doc`,
+`koloq-prof` for `koloq profile`, `koloq-lsp`, `koloq-mcp`, `koloq-repl`).
 
 > The two tutorials below are executed by the test suite
 > (`tests/pkg/programs/guide_examples.kq`): every command and file in them is exactly
@@ -678,6 +681,19 @@ the workspace's `koloq.toml`; a member's own `[profile]` is ignored, with a warn
 These keys belong to a profile only: `optimization_level` written in `[package]` is an
 unknown key there, which koloq ignores (G.5) — the build uses the profile's level.
 
+### The three meanings of *release*
+
+The word names three different things, which this guide keeps apart:
+
+- **the `release` profile** (above): how a build compiles, optimized and without debug
+  data; `--release` selects it, and `koloq pack` uses it unless `--profile` or `--debug`
+  says otherwise;
+- **`koloq release`** ([G.6](#g6-command-reference)): a new version of a package, its
+  version raised in `koloq.toml`, the lock updated, committed and tagged, after its checks
+  and tests;
+- **a release of the toolchain**: a published build of Koloq itself (`b<N>`), the
+  archives and packages that install it.
+
 ### Features
 
 Features switch **optional dependencies** on:
@@ -812,7 +828,7 @@ and koloq uses that to keep development away from the user's real files:
 So a development run starts from the shipped defaults and never touches what the program
 wrote for the user, a test always starts from nothing (it writes or seeds what it needs),
 and the data written while developing sit in `target/<profile>/data/`, which `koloq clean`
-removes only after a confirmation that lists them (`--yes` outside a terminal).
+removes only after a confirmation that lists them (`--data` outside a terminal).
 
 ### Global libraries: what a project takes from the machine
 
@@ -829,7 +845,7 @@ machine:
 ```bash
 $ export KOLOQ_LIB_DIR=~/koloq-libs          # holds geometry.kqs, built by hand with kqc
 $ koloq build
-error: /home/u/probe/src/main.kq:4:8: 'geometry' is a global library
+koloq: error: /home/u/probe/src/main.kq:4:8: 'geometry' is a global library
   (/home/u/koloq-libs/geometry.kqs, not part of the standard library): declare it in
   [dependencies], or set [resolution] allow_global_libs = true
 ```
@@ -1126,7 +1142,7 @@ together — is `kqdeploy`'s, which takes `.kqp` as its input.
 ### Running and installing a built package
 
 Running someone's application, or installing it as one of your commands, is **kqapp**'s:
-`kqapp run zlog@1.4`, `kqapp install zlog@1.4`, `kqapp list`, `kqapp upgrade`
+`kqapp run zlog@1.4`, `kqapp install zlog@1.4`, `kqapp list`, `kqapp update`
 ([Appendix J](appendix-j-kqapp.md)). It needs only the Koloq runtime — `kqvm`, `kqapp`
 and the standard library's data files — not this toolchain. koloq builds, packs and
 publishes the archives kqapp takes.
@@ -1153,7 +1169,7 @@ gathers the declarations of a program's whole graph into its `.kqp`. The launchi
 checks what is required:
 
 ```
-error: notes 1.0.0: needs DATABASE_URL (sqlite: The database to connect to, as a URL): set it, or --env DATABASE_URL=…
+koloq: error: notes 1.0.0: needs DATABASE_URL (sqlite: The database to connect to, as a URL): set it, or --env DATABASE_URL=…
 ```
 
 So the default lives in the declaration only: read the variable without repeating it
@@ -1280,7 +1296,7 @@ fini = "on_unload"          # …and when unloaded
 `warn-doc` is `kqc --warn-doc` for the package: `basic` reports a `@param` that names
 no parameter, a `@returns` without result; `strict` also a missing summary or an
 undocumented parameter or result. The warnings show with `-v` (or as `diagnostic`
-events with `--message-format json`); they never fail a build. A profile's `warn-doc`
+events with `--json`); they never fail a build. A profile's `warn-doc`
 wins over `[compile]`'s.
 
 `[link]` goes to what links the package: `kqc` for Koloq sources, `kql` for a package
@@ -1621,7 +1637,7 @@ the compiler runs inside koloq, the default, or as an `kqc` process; default
 | `--target-dir <dir>` | `target/` | Where output goes ([`[build]`](#build-layout)). |
 | `--no-implicit-libs` | | Don't link the standard library implicitly: for building the standard library itself, or with no standard library installed. |
 | `--from-source` | | Compile every package from its sources, never from a `.kqp` of the index ([Built packages](#built-packages-kqp)). |
-| `--message-format human\|json` | `human` | How the build reports (see [Maintenance and diagnostics](#maintenance-and-diagnostics)). |
+| `--json` | | Report the build as JSON events (see [Maintenance and diagnostics](#maintenance-and-diagnostics)). |
 
 `release`, `pack`, `profile`, `openrpc` and `contract` take these options too.
 
@@ -1720,7 +1736,7 @@ the program inherits the rest of the environment —, plus `source_roots`: the d
 each package's sources, by package name. A debugger passes it as `sourceRoots` when it
 launches the program, to show the source of every frame, the dependencies' included.
 
-**`koloq profile [--instrument] [--heap] [--out <file>] [-- <args>]`** builds, then runs the
+**`koloq profile [--instrument] [--heap] [-o <file>] [-- <args>]`** builds, then runs the
 program as `koloq run` would, under the profiler `koloq-prof` ([Appendix L](appendix-l-koloq-prof.md)),
 and writes its profile to `target/<profile>/<package>.kqprof`. The profile keeps each
 package's source directory, so `koloq-prof report --lines` and `koloq-prof annotate` show the source of
@@ -1894,12 +1910,12 @@ tests and target directories, store, build cache).
 that every locked package in the store still has its locked checksum, that the standard
 library carries its identity at the toolchain's version (`stdlib`), and that every global
 library the lock records is still there, unchanged (`global`), and that the skills
-`koloq skills install` put match the installed kit (`skills`); it lists
+`koloq skills install` put match the installed toolchain (`skills`); it lists
 every problem found and exits with 1 if there is any. `--json` lists them as objects
 (`kind`, `message`), for editors and scripts.
 
-**`--message-format json`** on `build`, `run` and `test` turns the progress lines and the
-errors into one JSON event per line on stderr — `compiling`, `diagnostic` (each of kqc's,
+**`--json`** on `build`, `run`, `test` and the other commands that build turns the
+progress lines and the errors into one JSON event per line on stderr — `compiling`, `diagnostic` (each of kqc's,
 warnings included, and a manifest error with its position), `artifact`, `finished` —
 for editors; a program's output stays on stdout.
 
@@ -1919,10 +1935,10 @@ language server reads its imports from the same directories (appendix H.2). It w
 fetches nothing from the network (like `lock --check`, it may fill the store from the
 local clones of `~/.koloq/git`).
 
-**`koloq gc [--yes]`** removes from the store what no known project's lock uses any
+**`koloq gc [--dry-run]`** removes from the store what no known project's lock uses any
 more: sources, compiled dependencies, built packages (`.kqp`), and the git and index clones
-they came from, plus the API views koloq-lsp keeps as a cache. "Known" means a project in which koloq wrote a lock on this machine. Without
-`--yes`, it only reports what it would remove.
+they came from, plus the API views koloq-lsp keeps as a cache. "Known" means a project in which koloq wrote a lock on this machine. With
+`--dry-run`, it only reports what it would remove.
 
 **`koloq clean`** deletes what koloq generated: the target directory and `.koloq/`
 (never the sources, `koloq.lock`, `vendor/` or the store). `--profile <name>` /
@@ -1931,16 +1947,16 @@ they came from, plus the API views koloq-lsp keeps as a cache. "Known" means a p
 objects, resources, descriptors, tests, data, fingerprint, and its `artifacts.toml`
 entries). `--dry-run` lists what would go, with sizes. It refuses the project itself and
 a redirected target directory a build did not tag (`CACHEDIR.TAG`). The programs' data
-(`data/`) goes only after a confirmation — asked on a terminal, `--yes` otherwise.
+(`data/`) goes only after a confirmation — asked on a terminal, `--data` otherwise.
 
-**`koloq skills install|check|list|remove`** makes the skills the kit ships for coding
+**`koloq skills install|check|list|uninstall`** makes the skills the toolchain ships for coding
 agents (`$KOLOQ_STD_DOC/skills/`: `koloq-project`, `koloq-syntax`, `koloq-pitfalls`...) visible to
 them: a link per skill in `~/.claude/skills/` (Claude Code) and `~/.agents/skills/` (the
 Agent Skills format), or with `--project` in the project's, with a `CLAUDE.md`, an
 `AGENTS.md` and a `.mcp.json` declaring `koloq-mcp` when they do not exist (appendix K).
 `--target claude|agents` narrows it to one; where a link cannot be made (Windows without the
 right to), or with `--copy`, the skills are copied. `check` says what no longer matches the
-kit (`env doctor` too); `remove` takes away only what `install` made. The command calls no
+toolchain (`env doctor` too); `uninstall` takes away only what `install` made. The command calls no
 model: it places files.
 
 ### Releasing
@@ -1970,13 +1986,12 @@ run it inside the member (`core/v0.2.0`); the workspace's lock is updated and
 committed with it.
 
 **`koloq pack`** makes the [built package](#built-packages-kqp) of the package,
-`target/pack/<name>-<version>.kqp` (`--out <dir>` elsewhere), in `release` unless
+`target/pack/<name>-<version>.kqp` (`-d <dir>` elsewhere), in `release` unless
 `--profile` or `--debug` says otherwise; `--with-sources` adds the sources. A package that
 builds a library cannot be packed with a `path` dependency, a `.kqp` dependency named by
-a file, or a global library: whoever uses it could not resolve them. `--message-format
-json` reports the archive as an `artifact` event.
+a file, or a global library: whoever uses it could not resolve them. `--json` reports the archive as an `artifact` event.
 
-`--sign <key>` signs it (`koloq key new <file>` makes a key, `koloq key show <file>`
+`--sign <key>` signs it (`koloq key new <file>` makes a key, `koloq key info <file>`
 prints its public key, `--pem` as a PEM block; [Built packages](#built-packages-kqp), *Trust*). **`koloq
 verify-build <file.kqp> [--signer <key>] [--source <dir>]`** checks an archive: its files,
 its signature, and that its sources give the same `lib/` and `bin/`; `kqapp verify`
@@ -1986,7 +2001,7 @@ checks it without rebuilding.
 archive and adds it to the index entry ([G.9](#g9-publishing-to-a-package-index)).
 `--upload <target>` says where; a repository on GitHub needs nothing.
 
-**`koloq openrpc [--out <file>]`** writes the OpenRPC 1.3.2 document of the package's actor
+**`koloq openrpc [-o <file>]`** writes the OpenRPC 1.3.2 document of the package's actor
 interfaces, from its schema files (`schemas = true`): one method per message, named
 `<interface>#<message>` -- a caller puts the URL of an actor in place of the interface --,
 with its parameters, its result (none for a message sent without waiting), and its
@@ -2025,7 +2040,7 @@ Those commands are kqapp's ([J.7](appendix-j-kqapp.md#j7-command-reference)). ko
 | `KOLOQ_COMPILE_MODE` | `in-process` (default) or `subprocess`: whether the compiler runs inside koloq or as `kqc`. `--compile-mode` overrides it. |
 | `KOLOQ_KQC_HEAP_SIZE` | The compiler's heap when it runs as a process; `index check` and `verify-build` set it from `--heap-size` (default `2G`). |
 | `KOLOQ_STD_BIN` | Where `koloq doc` looks for `koloq-doc` first (then `PATH`, where `kqc`, `kqa`, `kql`, `kqvm` and `git` are found). |
-| `KOLOQ_STD_DOC` | The kit's documentation: its `skills/` directory is what `koloq skills` installs and checks. |
+| `KOLOQ_STD_DOC` | The toolchain's documentation: its `skills/` directory is what `koloq skills` installs and checks. |
 
 Set for the program by `koloq run` and `koloq test`:
 
@@ -2117,7 +2132,7 @@ koloq publish --repo https://github.com/you/greetings --tag v0.1.0 \
 `publish` downloads the tag the way a consumer would, checks the package name and
 that the tag matches the manifest's version, refuses a version already published
 (an entry never changes once published), and prepares a commit adding the entry,
-in a clone of the index left in `.koloq/publish/` (or `--out <dir>`), **without
+in a clone of the index left in `.koloq/publish/` (or `-d <dir>`), **without
 pushing**. Review it, then push it, or run `publish` again with `--push`. Nothing
 is visible to anyone, you included, before the push. For a package in a monorepo,
 add `--subdir libs/greetings`.
@@ -2362,7 +2377,7 @@ The official index fills `mirror` itself. For a private index, make the archive 
 it by hand:
 
 ```bash
-koloq index mirror-archive zlog 1.4.0 --index acme --out zlog-1.4.0-src.tar.gz
+koloq index mirror-archive zlog 1.4.0 --index acme -o zlog-1.4.0-src.tar.gz
 #   sha256:9b1e…  (the archive)
 #   kqsum2:51c0…  (its files: the version's checksum)
 ```
@@ -2375,7 +2390,7 @@ its files with the version's checksum.
 
 ## G.10 Troubleshooting
 
-**`error: koloq.toml:6:24: dependency 'log': 'tag' is only valid with a git source`**
+**`koloq: error: koloq.toml:6:24: dependency 'log': 'tag' is only valid with a git source`**
 An error in a manifest gives the line and the column of the key it is about (here the
 `tag` of `log`); a missing key, the header of its table; a TOML syntax error, the place
 the reader stopped at (`koloq.toml:4:11: invalid TOML: …`). Editors and terminals open
@@ -2412,7 +2427,7 @@ That version is released. Release the next one (`koloq release patch`).
 
 **`conflicting major versions required: 1.4.0 and 2.0.0`**
 Two packages of your graph need different major versions of the same package. Align
-them: upgrade the one on the old major, or pin an older version of the one that
+them: update the one on the old major, or pin an older version of the one that
 moved.
 
 **`required from two different sources`**

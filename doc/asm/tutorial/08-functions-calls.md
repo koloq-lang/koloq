@@ -133,7 +133,7 @@ Walkthrough:
 ## Build and run
 
 ```bash
-kqa -s -o calls.kqo calls.kqa && kql calls.kqo -o calls.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm calls.kqx
+kqa -q -o calls.kqo calls.kqa && kql calls.kqo -o calls.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm calls.kqx
 ```
 
 ```text

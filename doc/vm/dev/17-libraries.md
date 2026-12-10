@@ -538,7 +538,7 @@ therefore not receive a virtual call after the unloading.
 | `…/187_reflect_invoke_actor_wait`, `289_nested_reflect_invoke_64`, `291_reflect_second_parent` | `invoke` to a method that waits on an actor, deep nested calls, method of a second parent |
 | `…/331_compaction_dynlib_reflect` | objects held by `.kqd` code and by `Any` values, compacted |
 
-The conformance sweep (`koloq check`, [19](19-tests.md)) builds as `.kqd` the libraries the
+The conformance sweep (`koloq sweep`, [19](19-tests.md)) builds as `.kqd` the libraries the
 suites ask for in this way and passes `-l` to the VM. The four variants of the sweep run
 them under frequent collections and compactions and under ASan: a missing root only shows
 up if a collection falls at the wrong moment.

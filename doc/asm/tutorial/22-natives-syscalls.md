@@ -214,7 +214,7 @@ The walk-through:
 Everything after the `.kqx` on the `kqvm` command line goes to the program:
 
 ```bash
-kqa -s -o toolbox.kqo toolbox.kqa && kql toolbox.kqo -o toolbox.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm toolbox.kqx red green
+kqa -q -o toolbox.kqo toolbox.kqa && kql toolbox.kqo -o toolbox.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm toolbox.kqx red green
 ```
 
 ```text
@@ -347,7 +347,7 @@ The default pool has one thread per core unless `--workers` says otherwise; we f
 2 so that the output does not depend on the machine:
 
 ```bash
-kqa -s -o syscalls.kqo syscalls.kqa && kql syscalls.kqo -o syscalls.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm --workers 2 syscalls.kqx
+kqa -q -o syscalls.kqo syscalls.kqa && kql syscalls.kqo -o syscalls.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm --workers 2 syscalls.kqx
 ```
 
 ```text

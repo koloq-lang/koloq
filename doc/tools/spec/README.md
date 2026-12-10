@@ -26,7 +26,7 @@ paragraph says so.
 | `koloq-mcp`, the toolchain's MCP server for assistants | [koloq-mcp/](koloq-mcp/README.md) | implemented (the specification is a draft) |
 | `koloq-prof`, the profiler: command line, the profile file (format 1); `koloq profile` is in koloq 6.32 | [koloq-prof/](koloq-prof/README.md) | written (beta) |
 | `koloq-repl`, the REPL: entries, values and errors, the line editor, colours, commands | [koloq-repl/](koloq-repl/README.md) | written (beta) |
-| declarative test cases (`cases.toml`: `koloq-check`, `koloq test`) | [test-cases.md](test-cases.md) | implemented |
+| declarative test cases (`cases.toml`: `koloq-sweep`, `koloq test`) | [test-cases.md](test-cases.md) | implemented |
 
 `kqa`, `kqdis` and `koloq-dbg` are development tools of the toolchain; they have user
 documentation, not a specification. The binary formats (`.kqo`, `.kqs`, `.kqd`, `.kqx`)

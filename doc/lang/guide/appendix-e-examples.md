@@ -330,8 +330,8 @@ fn main() {
 Build:
 
 ```bash
-kqc mathx/ -kqs mathx.kqs                 # writes output/mathx.kqs
-kqc app.kq -l output -ll mathx -kqx app.kqx
+kqc mathx/ --kqs mathx.kqs                 # writes output/mathx.kqs
+kqc app.kq -l output --link mathx --kqx app.kqx
 ```
 
 ## E.13 Sum Types and `match`

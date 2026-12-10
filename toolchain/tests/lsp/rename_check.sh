@@ -23,7 +23,7 @@ cd "$(dirname "$program")" || exit 1
 # build <source> <name>: the .kqx in $dir, 1 when it does not compile -- from the
 # source's directory: compilations side by side do not share one.
 build() {
-    (cd "$(dirname "$1")" && "$RENAME_NXC" "$1" -d "$dir/bin-$2" -l "$KOLOQ_STD_LIB" -kqx "$2.kqx" --clean-objects >"$dir/$2.build" 2>&1)
+    (cd "$(dirname "$1")" && "$RENAME_NXC" "$1" -d "$dir/bin-$2" -l "$KOLOQ_STD_LIB" --kqx "$2.kqx" --clean-objects >"$dir/$2.build" 2>&1)
 }
 
 # run <name>: its output and exit code, in $dir/<name>.run, with a time limit.

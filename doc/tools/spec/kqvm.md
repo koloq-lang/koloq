@@ -12,7 +12,7 @@ language specification's subject; the binary formats are in [`doc/format`](../..
 The implementation is the C virtual machine: `vm/src/main.c`, the loader
 (`src/core/program.c`, `src/core/loader.c`), the load-time verifier (`src/core/verify.c`),
 the dynamic libraries (`src/core/dynlib*.c`) and, for `kqvm-dbg`, `src/debug/`. Tests: the
-sweeps (`koloq-check`: `tests/vm/cases`, `tests/vm/lang`, `tests/lang`), the C tests
+sweeps (`koloq-sweep`: `tests/vm/cases`, `tests/vm/lang`, `tests/lang`), the C tests
 (`vm/tests`, `make test`) and the frozen DAP sessions (`tests/dap/sessions`).
 
 ## 1. Command line

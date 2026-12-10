@@ -104,7 +104,7 @@ koloq run
 
 ```text
    Compiling shop 0.1.0
-error: kqc failed (exit 1): …
+koloq: error: kqc failed (exit 1): …
 Compiling program: shop
 …/shop/src/main.kq:25:25: error[KQC-E240]: Invalid assignment: a value of type 'int64' does not go in a place of type 'int32'
    25 |     val cents : int32 = total(order)

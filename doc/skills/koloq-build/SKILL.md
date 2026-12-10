@@ -25,7 +25,7 @@ else on all; `-p <member>` picks one, and `koloq test` in the root asks for it.
 exception, use it only when the user asks for it. A run that created accounts, keys or a
 database there leaves them for the next run: delete `target/debug/data` to start clean.
 
-`kqc` alone compiles single files (`kqc prog.kq -kqx prog.kqx`). It writes its output into
+`kqc` alone compiles single files (`kqc prog.kq --kqx prog.kqx`). It writes its output into
 `./output/`, not the current directory, and it knows nothing of `koloq.toml`: no
 dependencies, no resources. Use it for a scratch experiment only.
 
@@ -48,14 +48,14 @@ Compilation failure (1 error)
   and its fix.
 - An error located in `src/_<module>.kq`, a file that does not exist, is about the module as
   a whole (the compiler's view of all its files), e.g. a module that defines `main`.
-- `--message-format json` gives build events as JSON lines, but the diagnostic itself is
+- `--json` gives build events as JSON lines, but the diagnostic itself is
   still the compiler's text, inside the `message` of the failing event.
 
 ## 3. Build failures that are not in your code
 
 | symptom | cause, fix |
 |---|---|
-| `KQC-E301 Unable to import implicit module 'root'` | `KOLOQ_STD_LIB` points somewhere else than the toolchain's `lib/`: unset it (the kit sets it) or fix it |
+| `KQC-E301 Unable to import implicit module 'root'` | `KOLOQ_STD_LIB` points somewhere else than the toolchain's `lib/`: unset it (the toolchain sets it) or fix it |
 | `koloq: command not found`, or an old version in `koloq --version` | `PATH` misses `<kqprefix>/bin`, or finds another installation first; a toolchain built from an older tree rejects newer syntax (e.g. `Identifier 'await' is not defined`) |
 | `--locked` fails, "resolution would change koloq.lock" | a path dependency's sources changed its checksum, or the manifest changed: run `koloq lock` (without `--locked`) and commit the new lock |
 | `koloq test: no test program under tests/` | add a test, or `--allow-no-tests` when the package truly has none |

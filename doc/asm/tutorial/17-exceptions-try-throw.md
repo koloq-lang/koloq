@@ -173,7 +173,7 @@ Points to notice:
 ## Build and run
 
 ```bash
-kqa -s -o div.kqo div.kqa && kql div.kqo -o div.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm div.kqx
+kqa -q -o div.kqo div.kqa && kql div.kqo -o div.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm div.kqx
 ```
 
 ```text

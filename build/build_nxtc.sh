@@ -52,16 +52,18 @@ fi
 # shellcheck source=kqc_choice.sh
 source "$HERE/kqc_choice.sh"
 nxc_choose
+# The names of its options (a published seed may know only the earlier ones).
+kqc_option_names
 
 echo "-> kqtc toolchain library (kqtc.kqs)"
 cd "$NXTC_SRC_ROOT"
 # --package-name: the identity koloq gives the package (toolchain/kqtc/koloq.toml),
 # which the DEBUG section records -- `koloq build -C toolchain` and this script
 # must make the same files (the native suite's selfhost stage).
-nxtc_args=(kqtc -f -d "$OUT_LIB_DIR" -l "$KOLOQ_STD_LIB" -kqs kqtc.kqs --package-name kqtc
+nxtc_args=(kqtc -f -d "$OUT_LIB_DIR" -l "$KOLOQ_STD_LIB" "$KQC_KQS" kqtc.kqs --package-name kqtc
     ${DOC_FLAGS[@]+"${DOC_FLAGS[@]}"} --clean-objects)
-# --silent hides the errors too: on a failure, compile again without it to show them.
-if ! "${KQC_CMD[@]}" "${nxtc_args[@]}" --silent; then
+# Quiet hides the errors too: on a failure, compile again without it to show them.
+if ! "${KQC_CMD[@]}" "${nxtc_args[@]}" "$KQC_QUIET"; then
     "${KQC_CMD[@]}" "${nxtc_args[@]}" >&2 || true
     echo "build_nxtc.sh: kqtc did not build" >&2
     exit 1

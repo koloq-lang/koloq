@@ -100,7 +100,7 @@ its fields by name ([15.2](15-objects-and-fields.md)):
 ```
 
 ```bash
-kql app.kqo -o app.kqx -L $KOLOQ_STD_LIB --libs base --libs actor --libs lang --libs stdext --libs root
+kql app.kqo -o app.kqx -l $KOLOQ_STD_LIB --libs base --libs actor --libs lang --libs stdext --libs root
 ```
 
 *The `reflect_` natives do not throw when the name they look up resolves to nothing* (a

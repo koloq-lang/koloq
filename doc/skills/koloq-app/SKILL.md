@@ -1,6 +1,6 @@
 ---
 name: koloq-app
-description: Install, run, list, upgrade, uninstall and verify a Koloq application (a built package, .kqp, that has a program) with kqapp — from a file, an https or ssh URL, a delivery folder over SSH, a GitHub release or a package index — on a machine that has only the Koloq runtime (kqvm, kqapp). Use this whenever asked to run or install someone's .kqp, try a published Koloq program, set up its environment variables, configure a private index or credentials for installing, check who signed an archive, or debug why an installed Koloq command does not start. Not for building or publishing packages (that is koloq-pkg).
+description: Install, run, list, update, uninstall and verify a Koloq application (a built package, .kqp, that has a program) with kqapp — from a file, an https or ssh URL, a delivery folder over SSH, a GitHub release or a package index — on a machine that has only the Koloq runtime (kqvm, kqapp). Use this whenever asked to run or install someone's .kqp, try a published Koloq program, set up its environment variables, configure a private index or credentials for installing, check who signed an archive, or debug why an installed Koloq command does not start. Not for building or publishing packages (that is koloq-pkg).
 ---
 
 # Installing and running Koloq applications with kqapp
@@ -9,8 +9,8 @@ description: Install, run, list, upgrade, uninstall and verify a Koloq applicati
 (`targets` with `kqx`). It compiles nothing, needs no project, no `kqc`, no `koloq`. A
 library `.kqp` is refused (it is a dependency, for `koloq`: see **koloq-pkg**).
 
-Full reference: the guide's appendix J, `doc/lang/guide/appendix-j-kqapp.html` in the kit's
-documentation (`$KOLOQ_STD_DOC`). `kqapp` is in the kit's `bin/` beside `kqvm`; the
+Full reference: the guide's appendix J, `doc/lang/guide/appendix-j-kqapp.html` in the toolchain's
+documentation (`$KOLOQ_STD_DOC`). `kqapp` is in the toolchain's `bin/` beside `kqvm`; the
 environment: see **koloq-project**.
 
 ## Naming an application
@@ -20,7 +20,7 @@ environment: see **koloq-project**.
 | `./zlog-1.4.0.kqp` (a file) | its SHA-256 is printed |
 | `https://h/zlog-1.4.0.kqp` | `--checksum sha256:…` or `--signer ed25519:…` required |
 | `ssh://[user@]host[:port]/path/zlog-1.4.0.kqp` (`/~/` the remote home) | the same; copied with the system's `sftp`, pinned |
-| `ssh://host/path/zlog/` (ends with `/`: a delivery folder) | **`--signer` required, `--checksum` refused**; floating: `upgrade` follows it (below) |
+| `ssh://host/path/zlog/` (ends with `/`: a delivery folder) | **`--signer` required, `--checksum` refused**; floating: `update` follows it (below) |
 | `oci://<registry>/<repository>:<version>` (`@sha256:…` too) | `--checksum` or `--signer` required; pinned; the build of the runtime and `--profile` is taken; logged in by `docker login` or `[auth."<registry>"]` with `username` |
 | `oci-layout:<dir>:<name>-<version>` (an OCI layout on disk) | as a file; read offline |
 | `github:<owner>/<repo>[@<tag>]` | `--checksum` or `--signer` required; the latest release without a tag |
@@ -35,11 +35,11 @@ archives named as `koloq pack` names them (`zlog-1.5.0.kqp`, `zlog-1.5.0-debug.k
 the package and profile, highest version first, are downloaded one by one until one is built
 for the runtime (the archive says it, not its name); it must be signed by `--signer`.
 Several packages in the folder: `--package <name>` (refused otherwise, and with any other
-form). `install.toml` keeps the folder as `origin`, `profile` and `signer`; `upgrade`
+form). `install.toml` keeps the folder as `origin`, `profile` and `signer`; `update`
 takes only a higher version, signed by the same key (a new key: `install <folder> --signer
 <new> --force`). No yanked, no requirement, no `search`, and `list` does not read the
 folder; to go back, install a file of it, pinned, with `--force`. Publishing to it:
-`koloq pack --sign <key> --out /srv/dist/zlog/`.
+`koloq pack --sign <key> -d /srv/dist/zlog/`.
 
 ## Commands
 
@@ -51,7 +51,7 @@ Global options (before or after the command): `--home <dir>` (downloads, default
 | `kqapp run <app> [-- <args>]` | Run a program once from the home's copy of the archive | `--program` when several; `--env N=V`, `--env-file F`, `--secret N=<ref>`, `--data D` / `--temp-data`, `--heap-size`, `--stack-size`, `--workers`; `--print [--json]` shows the launch (editors, debuggers) with secrets as `<secret>` |
 | `kqapp install <app>` | Copy its `bin/` to `<root>/installs/<name>/<version>-<h>/` and write launchers `<root>/bin/<program>` | `<root>`: `--root`, `KOLOQ_INSTALL_ROOT`, `~/.koloq` (not `KOLOQ_HOME`); `--env` values are written into the launcher — **never a secret**: `--secret N=<ref>` writes a reference the launcher resolves; `--force` to reinstall, take a program from another package, or trust a new signer |
 | `kqapp list [--json]` | Installed applications, newer versions, a runtime that changed | `(pinned)` for a file / URL / tag origin; a folder or a `github:` origin without a tag shows neither `(pinned)` nor a newer version |
-| `kqapp upgrade [<name>…]` | Highest version of the same origin for this runtime | keeps settings and programs; same signer unless `--force`; switches only once the new one is checked; no rollback: `install name@=X.Y.Z --force` |
+| `kqapp update [<name>…]` | Highest version of the same origin for this runtime | keeps settings and programs; same signer unless `--force`; switches only once the new one is checked; no rollback: `install name@=X.Y.Z --force` |
 | `kqapp uninstall <name>…` | Remove launchers and installation | data (`appdata`) are kept |
 | `kqapp verify <file.kqp> [--signer K] [--json]` | Files, signature and bill of materials (`SBOM: …`, checked against the graph) checked; says whether it is an application and which runtime it is for; `kqapp info <app> --sbom` prints the bill (CycloneDX) whole; `--json`: one object (`ok`, `signer`, `programs`, `runs_here`, `problems`…), filled even when a check fails | rebuilding from sources is `koloq verify-build` |
 | `kqapp search [<pattern>] [--all] [--json]` | The applications of the index for this runtime: `name  version  description` | reads `names` then each match's file (at most 50: else a longer pattern); libraries and other runtimes counted, `--all` shows them; matches names only |
@@ -87,7 +87,7 @@ A failure stops the run (status 1) naming the variable and the form only:
 `notes 1.0.0: DATABASE_URL (secret) not found: not in the environment, and the command of
 its reference failed (status 2)`. A malformed reference is never quoted (`--secret X: not
 a reference: …`); a name not declared `secret` is refused (`give it with --env`).
-`--print` shows `<secret: command>` without resolving. `upgrade` keeps references;
+`--print` shows `<secret: command>` without resolving. `update` keeps references;
 `install --force` replaces them. Windows `.cmd`: first line only, no permission check.
 The VS Code extension still asks for secrets at each run.
 

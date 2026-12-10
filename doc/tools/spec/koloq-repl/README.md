@@ -187,7 +187,7 @@ an entry over several lines in one string (`"fn f() {\n    return 1\n}"`), or a 
 | `kind` | `value`, `type` (`:type`), `declaration`, `statement`, `import`, `command` (another `:` command), `empty`, `error` (the entry does not build, or the request is not one), `exception`, `interrupted` |
 | `value` | the value as the text mode shows it (`value` only) |
 | `type` | its type (`value` and `type`) |
-| `diagnostics` | an array, each as `kqc --diagnostics=json` writes one (`file`, `line`, `column`, `end_line`, `end_column`, `severity`, `code`, `message`, `notes`, `suggestion`), its place against the entry: `file` is `"<entry>"`, `line` 1 its first line; `[]` when it builds |
+| `diagnostics` | an array, each as `kqc --json` writes one (`file`, `line`, `column`, `end_line`, `end_column`, `severity`, `code`, `message`, `notes`, `suggestion`), its place against the entry: `file` is `"<entry>"`, `line` 1 its first line; `[]` when it builds |
 | `exception` | `exception` only: `{"message": ..., "stack": [...]}`, the stack reduced to the entries' functions, innermost first (`"inner (entry 1)"`) |
 | `interrupted` | `true` when Ctrl-C (`SIGINT`) interrupted the entry |
 | `stdout`, `stderr` | what the entry wrote, captured (`io.redirect_output`): the standard output carries the responses alone. What is written between two entries -- by an actor an earlier entry started, still running -- is captured too, and comes first in the next response |

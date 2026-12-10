@@ -1,7 +1,7 @@
 # 2. Commands
 
 **Status: implemented, `--secret` (2.2, 2.3, 3.5) included (`T/kqp_run`,
-`T/kqp_install`), and a delivery folder over SSH (2.1 rule 6, `T/app_ssh`).** `run`, `install`, `list`, `upgrade`, `uninstall` and `verify` are
+`T/kqp_install`), and a delivery folder over SSH (2.1 rule 6, `T/app_ssh`).** `run`, `install`, `list`, `update`, `uninstall` and `verify` are
 the commands that the `koloq` sections on running and installing a built package refer to
 (`koloq` 6.12.2, 6.28 to 6.30, 6.26 rules 1 and 2); `info` and `search` describe an
 application. `kqapp` without a command prints its help on standard output, with status 1.
@@ -214,10 +214,10 @@ kqapp list [--json] [--root <dir>] [global options]
    `warning: index <name>: <why>: its applications are listed without the updates it has`;
    status 0.
 
-## 2.5 `kqapp upgrade`
+## 2.5 `kqapp update`
 
 ```
-kqapp upgrade [<name>…] [--force] [--root <dir>] [global options]
+kqapp update [<name>…] [--force] [--root <dir>] [global options]
 ```
 
 Moves installed applications to newer versions.
@@ -226,16 +226,16 @@ Moves installed applications to newer versions.
    error.
 2. For each: its origin read again (2.1, 5.4), with its requirement, keeping the versions
    that are applications built for the runtime's ABI identity. A pinned origin is left as
-   it is (`zlog: pinned, not upgraded (installed from <origin>)`); no newer version:
+   it is (`zlog: pinned, not updated (installed from <origin>)`); no newer version:
    `zlog 1.4.3 is up to date`. A `github:` origin without a tag is read again with the
    recorded signer standing for the new archive's checksum; installed without a signer,
-   it is skipped: `zlog: installed from github:acme/zlog without a signer: upgrade it with
+   it is skipped: `zlog: installed from github:acme/zlog without a signer: update it with
    kqapp install github:acme/zlog --checksum sha256:… --force`. A delivery folder (2.1
    rule 6) is read again for the package installed, in the profile and with the signer
    recorded (5.4): only the versions above the one installed, built for the runtime; one
    signed by another key stops there, until `kqapp install ssh://…/ --signer <new key>
    --force` trusts it. These messages go to
-   standard error, the other packages are upgraded, and the status stays 0.
+   standard error, the other packages are updated, and the status stays 0.
 3. The configuration (`[run]`, `[secrets]`) and the programs chosen are kept; the data are never
    touched.
 4. The new archive must have the recorded signer, unless `--force` (2.3 rule 5).
@@ -246,7 +246,7 @@ Moves installed applications to newer versions.
    origin's requirement; without one, `zlog@1.4: no version with a .kqp for
    koloq-1.0.0-beta.2 yet`, and the installation stays (it does not run with this
    runtime).
-7. Nothing is automatic: no check in the background, no silent upgrade. There is no
+7. Nothing is automatic: no check in the background, no silent update. There is no
    rollback: `kqapp install zlog@=1.4.0 --force` installs a version again (of a folder, a
    file of it: 2.1 rule 6).
 
@@ -306,7 +306,7 @@ Checks a built package without installing nor running it.
    another `--signer`, still fills `programs` and `runs_here`. Only an archive that cannot
    be read leaves `name`, `version`, `profile`, `abi`, `files` and `programs` empty
    (`""`, `0`, `[]`). The status is that of the text form: `0` when `ok`, else `1`, the
-   first problem also on standard error (`error: …`). Without `--json`, nothing changes.
+   first problem also on standard error (`kqapp: error: …`). Without `--json`, nothing changes.
 
 ## 2.8 `kqapp info`
 

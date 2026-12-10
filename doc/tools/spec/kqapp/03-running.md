@@ -18,10 +18,10 @@ Koloq runtime, under the user's account** — once (`run`) or as the user's own 
    against the runtime's (1.2 rule 2): the runtime runs it when the rule of `koloq` 9.4
    rule 3 accepts it (its own identity; from the first release candidate, the same major
    and formats built by a version not newer). `kqapp run` and `kqapp install` refuse an
-   archive built for another: `error: zlog 1.4.0: built for koloq-1.0.0-beta.1, this runtime is
+   archive built for another: `kqapp: error: zlog 1.4.0: built for koloq-1.0.0-beta.1, this runtime is
    koloq-1.0.0-beta.2: take a .kqp built for it`. The launcher of an installed program
    (3.10) stops with status 1 and `zlog 1.4.0: built for koloq-1.0.0-beta.1, this runtime
-   is koloq-1.0.0-beta.2: kqapp upgrade zlog` on standard error. It asks `kqvm --accepts-abi`
+   is koloq-1.0.0-beta.2: kqapp update zlog` on standard error. It asks `kqvm --accepts-abi`
    for another identity than the runtime's own: an application of an older 1.x runs on a newer
    one (`koloq` 9.4 rule 3). A package of a beta is named as one (`koloq` 9.4 rule 3).
 
@@ -147,7 +147,7 @@ which reads `<program>.launch` beside it (3.10.1). It applies 3.1, 3.4, 3.6 and 
 values `install.toml` holds, written into it literally and quoted, without sourcing any
 file; resolves the references of `[secrets]` as 3.5 says (the reference written into the
 launcher, never a value); then `exec`s `kqvm`, which keeps the program's process, signals, standard streams and
-status. Its messages name `kqapp` (`… : kqapp upgrade zlog`). Without an `kqvm` on the `PATH`
+status. Its messages name `kqapp` (`… : kqapp update zlog`). Without an `kqvm` on the `PATH`
 (3.1 rule 1; `kqvm.exe` on Windows, looked up on the `PATH` alone, never beside the launcher), both stop with status 127 and `zlogcat: no kqvm on
 PATH: install the Koloq runtime` on standard error.
 
@@ -175,5 +175,5 @@ A reference (3.5) is resolved without a shell, but for `command:`:
   read: its `%NAME%` are expanded, and it must not read the caller's input.
 
 A value resolved is cleared from the launcher's memory once given to the environment; no
-message shows one. `kqapp upgrade` and `uninstall` replace or remove a launcher that is
+message shows one. `kqapp update` and `uninstall` replace or remove a launcher that is
 running by setting it aside (`<program>.exe.old`), removed at the next one.

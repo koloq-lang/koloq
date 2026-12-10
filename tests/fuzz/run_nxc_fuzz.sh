@@ -25,7 +25,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 : "${KOLOQ_STD_LIB:?run with the environment (koloq.source)}"
 
-kqc "$HERE/parsers/fuzz_parsers.kq" -d "$OUT/build" -c "$OUT/build/cache" -kqx fuzz_parsers.kqx >"$OUT/build.log" 2>&1 ||
+kqc "$HERE/parsers/fuzz_parsers.kq" -d "$OUT/build" -c "$OUT/build/cache" --kqx fuzz_parsers.kqx >"$OUT/build.log" 2>&1 ||
     { echo "the driver does not compile: $OUT/build.log" >&2; exit 1; }
 git -C "$ROOT" ls-files "tests/lang/*.kq" "tests/vm/*.kq" | while read -r f; do
     [ -f "$ROOT/$f" ] && [ "$(wc -c < "$ROOT/$f")" -lt 8192 ] && echo "$ROOT/$f"
@@ -43,7 +43,7 @@ for (( i = 0; i < COUNT; i++ )); do
     work="$OUT/work"
     rm -rf "$work" && mkdir -p "$work"
     cp "$src" "$work/fuzz.kq"
-    ( cd "$work" && perl -e 'alarm shift; exec @ARGV' "$LIMIT" kqc fuzz.kq -d "$work/o" -c "$work/c" -kqx fuzz.kqx ) >"$work/out.txt" 2>&1
+    ( cd "$work" && perl -e 'alarm shift; exec @ARGV' "$LIMIT" kqc fuzz.kq -d "$work/o" -c "$work/c" --kqx fuzz.kqx ) >"$work/out.txt" 2>&1
     rc=$?
     kind=""
     if [ $rc -eq 142 ]; then kind="time-out after ${LIMIT} s"

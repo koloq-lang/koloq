@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# The VM under `leaks --atExit`, for run.sh: koloq-check runs it in place of nvm.
+# The VM under `leaks --atExit`, for run.sh: koloq-sweep runs it in place of nvm.
 #
 # The program's output passes through; leaks' report, which follows it on the same
 # output, goes to a file of KQ_LEAKS_DIR with the command line and the working directory
 # that name the case. The exit status is leaks' (0, or 1 when the process leaked), not the
-# program's: the step reads the reports, never koloq-check's verdict.
+# program's: the step reads the reports, never koloq-sweep's verdict.
 real="${KQ_LEAKS_NVM:?KQ_LEAKS_NVM: the VM to run}"
 dir="${KQ_LEAKS_DIR:?KQ_LEAKS_DIR: where the reports go}"
 report="$(mktemp "$dir/run.XXXXXX")"

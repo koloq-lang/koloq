@@ -18,7 +18,7 @@ messages (`<…>` stands for a part that varies), an example and its output, and
 The Koloq compiler's codes (`KQC-…`) are in
 [Appendix I of the language guide](../../lang/guide/appendix-i-error-codes.md).
 
-`kqa -s` prints nothing: run `kqa` without `-s` to see the diagnostics.
+`kqa -q` prints nothing: run `kqa` without `-q` to see the diagnostics.
 
 Contents:
 
@@ -1403,10 +1403,10 @@ example.kqa:3:9: error[KQA-E227]: `twice` has a result but can run past its last
 
 An `.extern … from <library>` without a fingerprint takes it from the library's compatibility
 section ([25.6](25-linker-directives.md#256-the-compatibility-section)): `<library>.kqs` or
-`<library>.kqd` in a directory of `kqa -L`, which is not there or has no section.
+`<library>.kqd` in a directory of `kqa -l`, which is not there or has no section.
 
 **Messages**
-- `` no library `<library>` with a compatibility section is on the library path (`-L`): write the fingerprint of `<name>`, or give the library's directory ``
+- `` no library `<library>` with a compatibility section is on the library path (`-l`): write the fingerprint of `<name>`, or give the library's directory ``
 
 **Example**
 ```kqa
@@ -1421,10 +1421,10 @@ section ([25.6](25-linker-directives.md#256-the-compatibility-section)): `<libra
     .end
 ```
 ```text
-example.kqa:1:22: error[KQA-E228]: no library `core` with a compatibility section is on the library path (`-L`): write the fingerprint of `core_make`, or give the library's directory
+example.kqa:1:22: error[KQA-E228]: no library `core` with a compatibility section is on the library path (`-l`): write the fingerprint of `core_make`, or give the library's directory
 ```
 
-**Fix.** Give `kqa -L` the directory of the library the file is written against; or write the
+**Fix.** Give `kqa -l` the directory of the library the file is written against; or write the
 fingerprint (`= 0x04d340c35793b941`).
 
 ### KQA-E229 — Symbol the library does not offer

@@ -279,7 +279,7 @@ async function run() {
     setStatus("Compiling…");
     const t0 = performance.now();
     const compiled = await runVm(
-      [...VM_OPTIONS, "--heap-size", COMPILE_HEAP, "/kqc.kqx", "main.kq", "-std", "/lib", "-d", ".", "-kqx", "main"],
+      [...VM_OPTIONS, "--heap-size", COMPILE_HEAP, "/kqc.kqx", "main.kq", "--std-dir", "/lib", "-d", ".", "--kqx", "main"],
       files, "/w", "", "/w/main.kqx", COMPILE_SECONDS);
     const t1 = performance.now();
     const stopped = stoppedText(compiled, COMPILE_SECONDS);

@@ -129,7 +129,7 @@ constants go through the scratch slot (lesson 04).
 ## Build and run
 
 ```bash
-kqa -s -o rgba.kqo rgba.kqa && kql rgba.kqo -o rgba.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm rgba.kqx
+kqa -q -o rgba.kqo rgba.kqa && kql rgba.kqo -o rgba.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm rgba.kqx
 ```
 
 ```text

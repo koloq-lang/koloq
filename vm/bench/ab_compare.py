@@ -176,21 +176,21 @@ def real_load(name, build_dir):
         for d in ("tests/vm/kqa/programs",):
             srcs += sorted(str(p) for p in (REPO / d).glob("*.kqa"))
         return Load(tool_nxe("kqa"), ["--heap-size", "512M"],
-                    lambda out: ["-s", "-g", *(srcs * 12), "-d", str(out / "o")], result="o/")
+                    lambda out: ["-q", "-g", *(srcs * 12), "-d", str(out / "o")], result="o/")
     if name == "real_nxc":
         # The native compiler on `shell`, a middle-sized library of the standard
         # library: a whole compile, front end to linker, on real source.
         src = REPO / "impl" / "koloq" / "lib" / "std"
         return Load(tool_nxe("kqc"), ["--heap-size", "2G"],
                     lambda out: ["shell", "-f", "-O", "1", "-c", str(out / "cache"), "-d", str(out / "o"),
-                                 "-l", lib, "-kqs", "shell.kqs"],
+                                 "-l", lib, "--kqs", "shell.kqs"],
                     cwd=src, result="o/")
     if name == "real_nxdoc":
         # koloq-doc on one module of the standard library: parsing, Markdown, HTML.
         src = REPO / "impl" / "koloq" / "lib" / "std" / "encoding"
         return Load(tool_nxe("koloq-doc"), ["--heap-size", "1G"],
-                    lambda out: ["build", str(src), "--format", "html", "--out", str(out / "site"),
-                                 "--package", "encoding", "--version", "1.0"], result="site/")
+                    lambda out: ["build", str(src), "--format", "html", "--out-dir", str(out / "site"),
+                                 "--name", "encoding", "--version", "1.0"], result="site/")
     if name == "real_toml":
         nxe = run_bench.build_nxe("real_toml", build_dir)
         lock = REPO / "doc" / "lang" / "demo" / "koloq.lock"

@@ -210,7 +210,7 @@ def main():
     (out / "nxa_out").mkdir()
     b, s, t, mt = profile(
         "kqa", [str(NVM), "--heap-size", "512M", str(nxe / "kqa.kqx"),
-                "-s", "-g"] + srcs * args.repeat + ["-d", str(out / "nxa_out")],
+                "-q", "-g"] + srcs * args.repeat + ["-d", str(out / "nxa_out")],
         args.seconds, out)
     report(f"kqa — assembling {len(srcs)} files x{args.repeat}", b, s, t, mt)
 
@@ -223,7 +223,7 @@ def main():
     ctl_dir = out / "ctl_obj"
     ctl_dir.mkdir()
     r = subprocess.run([str(NVM), "--heap-size", "512M", str(nxe / "kqa.kqx"),
-                        "-s", "-d", str(ctl_dir)] + srcs, capture_output=True)
+                        "-q", "-d", str(ctl_dir)] + srcs, capture_output=True)
     if r.returncode != 0:
         die("could not assemble the control objects: "
             + r.stderr.decode("utf-8", "replace")[-400:])
@@ -235,7 +235,7 @@ def main():
     # a control that does not run tells us nothing.
     res = profile(
         "kql", [str(NVM), "--heap-size", "512M", str(nxe / "kql.kqx"),
-                "-s", "-o", str(out / "ctl.kqx"), str(objs[0])],
+                "-q", "-o", str(out / "ctl.kqx"), str(objs[0])],
         args.seconds, out, optional=True)
     if res is None:
         print("\n(kql control: not profiled -- see above. The two profiles "

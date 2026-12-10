@@ -138,7 +138,7 @@ large for the target **saturates** at the target's limit.
 ## Build and run
 
 ```bash
-kqa -s -o calc.kqo calc.kqa && kql calc.kqo -o calc.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm calc.kqx
+kqa -q -o calc.kqo calc.kqa && kql calc.kqo -o calc.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm calc.kqx
 ```
 
 ```text
@@ -246,7 +246,7 @@ A modifier also works on the destination of an arithmetic instruction:
 `mod (int32) r5, a, 2` retypes `r5` (a string after the previous `cast`) back to `int32`.
 
 ```bash
-kqa -s -o neg.kqo neg.kqa && kql neg.kqo -o neg.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm neg.kqx
+kqa -q -o neg.kqo neg.kqa && kql neg.kqo -o neg.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm neg.kqx
 ```
 
 ```text

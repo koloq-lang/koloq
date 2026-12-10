@@ -16,7 +16,7 @@
 #     POSIX: a failed build stops the gate instead of grading the previous one.
 #   - kqvm_asan is MSVC's AddressSanitizer: ASan only, MSVC has no UBSan.
 #   - The sweeps compare against the WINDOWS baseline
-#     (vm/bench/sweep_baseline_windows.json; koloq-check picks it), which the four
+#     (vm/bench/sweep_baseline_windows.json; koloq-sweep picks it), which the four
 #     builds share, as on POSIX: the same programs as sweep_baseline.json, a status that
 #     differs only where the platform explains it.
 #   - The release-seams check builds with /Brepro (KQVM_REPRODUCIBLE), the only way
@@ -62,7 +62,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxverify.XXXXXX")"
 # A case builds under a path of its own, and Windows stops a path at 260 characters:
 # beside the repository, not under the temporary directory (toolchain/kqtc/check/run.kq).
 SWEEP_BUILD="$(mktemp -d "$(dirname "$REPO")/.nb.XXXXXX")"
-# KOLOQ_SWEEP_RESULTS=<absolute dir>: keep each sweep's koloq-check results there (rel.json,
+# KOLOQ_SWEEP_RESULTS=<absolute dir>: keep each sweep's koloq-sweep results there (rel.json,
 # gc.json, asan.json, compact.json): the raw results a signing
 # dossier attaches beside the counts of the run.
 keep_sweeps() {
@@ -117,9 +117,9 @@ bash vm/tools/check_release_seams_windows.sh > "$WORK/seams.out" 2>&1 &
 SEAMS_PID=$!
 
 echo "=== 2. sweeps x4 (release / gcstress / asan / compactstress) ==="
-NXCHECK="$KOLOQ_STD_BIN/koloq-check"
-if [ ! -x "$NXCHECK.exe" ]; then
-    echo "   FAILED: no koloq-check in KOLOQ_STD_BIN ($NXCHECK): build/build.sh all"
+KQSWEEP="$KOLOQ_STD_BIN/koloq-sweep"
+if [ ! -x "$KQSWEEP.exe" ]; then
+    echo "   FAILED: no koloq-sweep in KOLOQ_STD_BIN ($KQSWEEP): build/build.sh all"
 fi
 # Each sweep gives a line against its baseline. None at all is a sweep that stopped: it
 # compared nothing, which must not read as "no failure reported" (a silent pass).
@@ -129,22 +129,22 @@ run_sweep() {
     local lines
     lines="$("$@" 2>&1 | grep -E "^Total: |vs baseline|^  [^ ]+: [A-Z_a-z]+ -> " | cut -c1-240)"
     if [ -z "$lines" ]; then
-        echo "$label FAILED: the sweep gave no result (koloq-check stopped)"
+        echo "$label FAILED: the sweep gave no result (koloq-sweep stopped)"
     else
         echo "$lines" | sed "s/^/$label /"
     fi
 }
-run_sweep "release: " "$NXCHECK" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm.exe" --out "$WORK/rel.json"
+run_sweep "release: " "$KQSWEEP" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm.exe" -o "$WORK/rel.json"
 step_time "sweep release"
 # The instrumented VMs run several times slower: 120 s each (30 s timed out under load).
-run_sweep "gcstress:" "$NXCHECK" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm_gcstress.exe" --run-timeout 120 \
-    --out "$WORK/gc.json"
+run_sweep "gcstress:" "$KQSWEEP" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm_gcstress.exe" --run-timeout 120 \
+    -o "$WORK/gc.json"
 step_time "sweep gcstress"
-run_sweep "asan:    " "$NXCHECK" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm_asan.exe" --run-timeout 120 \
-    --out "$WORK/asan.json"
+run_sweep "asan:    " "$KQSWEEP" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm_asan.exe" --run-timeout 120 \
+    -o "$WORK/asan.json"
 step_time "sweep asan"
-run_sweep "compact: " "$NXCHECK" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm_compactstress.exe" --run-timeout 120 \
-    --out "$WORK/compact.json"
+run_sweep "compact: " "$KQSWEEP" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm_compactstress.exe" --run-timeout 120 \
+    -o "$WORK/compact.json"
 step_time "sweep compactstress"
 echo "                                 (expected: 0 change(s) on all four)"
 

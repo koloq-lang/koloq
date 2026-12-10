@@ -58,7 +58,7 @@ fn main() {
 Compile and produce an executable:
 
 ```bash
-kqc hello.kq -kqx hello.kqx
+kqc hello.kq --kqx hello.kqx
 ```
 
 ## 1.4 File Extensions Reference

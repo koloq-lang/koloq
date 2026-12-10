@@ -62,7 +62,7 @@ Profiles puts each line's change in the margin`)*
 
 1. **Koloq: Profile Program** runs `koloq profile` (the `koloq` specification, 6.32) on the
    package's program — its member, its run arguments (*Run Project with Arguments*'s) —, the
-   profile in `<target>/<profile>/<package>.kqprof` (`--out`), and opens it; on a `.kqx` chosen
+   profile in `<target>/<profile>/<package>.kqprof` (`-o`), and opens it; on a `.kqx` chosen
    in the explorer, it runs `koloq-prof run` on that file. It is in the editor's *Run* menu, beside
    *Run* and *Debug*, on a package with a program in the *Koloq Project* view, and on a `.kqx`
    in the explorer.

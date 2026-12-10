@@ -32,7 +32,7 @@ message = "the journal goes through acme.log"
 Compile with it:
 
 ```text
-$ kqc app.kq --policy acme.policy.toml -kqx app.kqx
+$ kqc app.kq --policy acme.policy.toml --kqx app.kqx
 ./app.kq:3:8: error[KQC-E376]: `fs` is refused by the policy `acme`: a service reads its files through acme.store
 ./app.kq:4:8: error[KQC-E376]: `log` is refused by the policy `acme`: the journal goes through acme.log
    help: use acme.log
@@ -136,7 +136,7 @@ Several policies apply together: a use is refused as soon as one of them refuses
 no policy permits what another refuses.
 
 ```text
-$ kqc app.kq --policy acme.policy.toml --policy team.policy.toml -kqx app.kqx
+$ kqc app.kq --policy acme.policy.toml --policy team.policy.toml --kqx app.kqx
 ```
 
 ## 142.5 Giving the policies
@@ -258,7 +258,7 @@ served by the host (`log`, `datetime`, `locale`, `i18n`, `resources`), or refuse
 `io`, `net`, `os`, `process`...).
 
 ```text
-$ kqc app.kq --policy-profile mesh -kqx app.kqx
+$ kqc app.kq --policy-profile mesh --kqx app.kqx
 ./app.kq:5:8: error[KQC-E376]: `fs` is refused by the policy `mesh`: a mobile actor does not touch the file system
 ```
 

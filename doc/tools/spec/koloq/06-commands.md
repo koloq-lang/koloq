@@ -4,7 +4,7 @@
 
 Each command is given with its syntax, what it requires, its steps in order, what it
 prints and writes, and its errors. Every command also accepts the global options (1.4);
-errors print `error: <message>` and give status 1 unless said otherwise (1.5).
+errors print `koloq: error: <message>` and give status 1 unless said otherwise (1.5).
 
 Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
 `tests/pkg/programs/cli.kq`); tests named `NT/…` in `toolchain/tests/pkg/`.
@@ -38,10 +38,10 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
 | 6.25 | `pack` | make the built package, a `.kqp` (chapter 9) |
 | 6.26 | `verify-build` | check that a `.kqp` comes from its sources: rebuild it and compare |
 | 6.27 | `key` | make a signing key |
-| 6.28–6.30 | — | installing, uninstalling, upgrading: `kqapp` (its spec 2.3 to 2.6) |
+| 6.28–6.30 | — | installing, uninstalling, updating: `kqapp` (its spec 2.3 to 2.6) |
 | 6.31 | `index check` | check an index, or a pull request to one (5.10) |
 | 6.32 | `profile` | build and run the program under the profiler |
-| 6.33 | `skills` | the kit's skills, linked into the directories coding agents read |
+| 6.33 | `skills` | the toolchain's skills, linked into the directories coding agents read |
 | 6.34 | `contract check` | the messages and signals of the package's actor interfaces, compared with a published version |
 | 6.35 | `openrpc` | the OpenRPC document of the package's actor interfaces |
 | 6.36 | `policy check` | the lock judged by the policies' `[packages]` (2.18) |
@@ -58,7 +58,7 @@ current directory). It needs no project.
 1. The directory must not exist.
 2. The name must be a valid package name (2.2). For a `kq` package it names the library's module too (`src/lib.kq`,
    `import <name>`): a lowercase letter or `_` first, then letters, digits and `_`; otherwise
-   `error: 'my-app' names no module, and the library of a kq package is the module of its
+   `koloq: error: 'my-app' names no module, and the library of a kq package is the module of its
    name: use a lowercase letter or _ first, then letters, digits and _ (my_app)`, before anything
    is created. A `kqa` package has no module: its name is checked as a package name only.
 3. Writes `koloq.toml`: `name`, `version = "0.1.0"`, `language`, `edition` and
@@ -352,9 +352,9 @@ For a global library (2.8), prints the packages that import it, and where it is:
 | `--target-dir <dir>` | the target directory, relative to the current directory (7.2) |
 | `--no-implicit-libs` | compiles without the implicit libraries of the standard library |
 | `--from-source` | compiles every package from its sources, never from a `.kqp` of the index (9.5 rule 2) |
-| `--message-format human\|json` | how the build reports (below); default `human` |
+| `--json` | reports the build as JSON events (below) instead of lines |
 
-**`--message-format json`.** For editors: instead of its `Compiling` / `Finished` lines
+**`--json`.** For editors: instead of its `Compiling` / `Finished` lines
 and its `error:` line, the command writes on standard error one JSON object per line
 (compact JSON: no space after `,` and `:`; non-ASCII characters written as they are;
 `"`, `\`, and the control characters escaped), each with a `reason`:
@@ -388,9 +388,9 @@ does not read them reads the rest unchanged.
 
 In the process (`KOLOQ_COMPILE_MODE=in-process`), the events are made from the
 diagnostics kqc gives (`CommandResult.diagnostics`); as a process, from
-the JSON lines of `kqc --diagnostics=json` (kqc 6.4 rule 4), which koloq passes
+the JSON lines of `kqc --json` (kqc 6.4 rule 4), which koloq passes
 when the build reports as JSON — a failure's message still shows them as text. The
-text is read back only from an kqc without `--diagnostics=json`, without those fields.
+text is read back only from an kqc without `--json`, without those fields.
 
 ## 6.11 `koloq build`
 
@@ -436,7 +436,7 @@ Builds the package, or the workspace, with its dependencies.
    **A mixed package** — `language = "kq"` with `.kqa` files in its `asm-dir` (2.3) — is
    built in three steps: `kqa <asm-dir>/*.kqa -d <out>/<name>/asm` (`-g` with
    `debug_data`), and `kql` links them into `<out>/<name>/asm/<name>-asm.kqs`; `kqc`
-   compiles the `.kq` sources with that library (`-l … -ls <name>-asm`), the `.kq` code
+   compiles the `.kq` sources with that library (`-l … --link-static <name>-asm`), the `.kq` code
    reaching each assembled function by its label (`#extern(function="f", key="<label>")`);
    a library (`kqs`, `kqd`) is then linked again by `kql` from `kqc`'s objects and the
    assembled ones — `kqc`'s own leaves the assembly out — an `.kqd` keeping `kqc`'s
@@ -459,9 +459,9 @@ Builds the package, or the workspace, with its dependencies.
 
    **Where `kqc` compiles.** The sources are compiled where they are, nothing is copied
    nor linked: a library from its source directory, compiled as the module of the
-   package's name (`kqc <source-dir> -kqs <name>`), without `src/main.kq` for a package
+   package's name (`kqc <source-dir> --kqs <name>`), without `src/main.kq` for a package
    that also builds a program (`-x main.kq`); that program from `src/main.kq` alone
-   (`kqc src/main.kq --no-source-modules --lib <target>/<profile>/<name>.kqs … -kqx
+   (`kqc src/main.kq --no-source-modules --lib <target>/<profile>/<name>.kqs … --kqx
    <name>`), under the package's name. `kqc`'s messages and the `DEBUG` paths name the
    package's files.
 
@@ -472,8 +472,7 @@ Builds the package, or the workspace, with its dependencies.
    a member and declares `allow_global_libs = true`; it is then given to `kqc` after
    the standard library, with `KOLOQ_LIB_DIR`'s directories (2.8 rule 4). A standard
    library of another toolchain, or a standard library not marked, is an error. Each of
-   these errors is reported at its `import`, as a diagnostic with `--message-format
-   json`.
+   these errors is reported at its `import`, as a diagnostic with `--json`.
    **Build steps** (2.14), for the root and the members only:
    - **Which tools will run, said first.** A tool run by a build executes code on the
      machine of whoever builds (release plan C8.1 point 8). Before the first step of the
@@ -482,7 +481,7 @@ Builds the package, or the workspace, with its dependencies.
      ran (`<target>/.fingerprint/tools`, absent on a fresh clone), the build warns, once,
      listing them sorted by name:
      `warning: this build runs tools: kqgen 1.2.0 (git+https://h/o/kqgen?tag=v1.2.0), kqpack 0.3.1 (git+…)`;
-     with `--message-format json`, as a `diagnostic` of severity `warning` without a
+     with `--json`, as a `diagnostic` of severity `warning` without a
      file. The record is written once the steps have run. `exec` (6.24), which the user
      asks for by name, does not warn.
    - **`before`**: before the package's imports are read and before its fingerprint is
@@ -510,13 +509,13 @@ Builds the package, or the workspace, with its dependencies.
      (`<target>/<profile>/`), `KOLOQ_PROFILE`, `KOLOQ_ARTIFACT_KQX`, `KOLOQ_ARTIFACT_KQS`,
      `KOLOQ_ARTIFACT_KQD` for the kinds built (7.1): a `before` step is given no profile. Its standard output and error go to
      `koloq`'s standard error, after the line `     Running <tool> (before <package>)`, or
-     `(after <package>)`; with `--message-format json`, an event `{"reason":"step","package",
+     `(after <package>)`; with `--json`, an event `{"reason":"step","package",
      "tool","when","status"}` follows it, its output kept on standard error.
    - A step that ends with another status than 0 fails the build:
      `build step 'kqgen' of app failed (exit 3)`; nothing of the package is compiled
      after a failed `before`. This error, and a missing output's, is placed at the step's
      `[[build.before]]` / `[[build.after]]` header in the package's `koloq.toml` (1.5:
-     `error: <dir>/koloq.toml:9:9: build step …`; with `--message-format json`, a
+     `koloq: error: <dir>/koloq.toml:9:9: build step …`; with `--json`, a
      `diagnostic` naming that file), so that an editor shows it there. The record of a failed step is not written: it runs again.
    - With `-p`, only the steps of the package built. `run`, `test` and `release` build
      through these rules (6.12, 6.13, 6.15); `doc` runs the `before` steps (6.14).
@@ -612,8 +611,9 @@ with `--print`, writes how it would run it.
      | `env` | the variables `koloq` sets for the program (`KOLOQ_RESOURCE_PATH`, and `KOLOQ_DATA_HOME` when rule 3 sets it), sorted by name; the program inherits the rest of `koloq`'s environment |
      | `source_roots` | the directory of each package's sources on this machine, by package name, sorted: the package run (or the member) and every dependency, the store for a git or registry one. The program's debug information names each file by its package and its path from that directory: a debugger passes this object as `sourceRoots` to the DAP `launch` request to find the files |
 
-   `--json` without `--print` is an error (`run --json needs --print`), reported before
-   anything is built.
+   `--json` keeps its meaning of 6.10: the build reports as JSON events on standard error,
+   then, with `--print`, the object above on standard output; without `--print` the
+   program runs once the build's `finished` event is written.
 
 **Tested by** `T/cli`, `T/output_and_freshness`, `T/interrupt`,
 `T/data`, `T/target_dir`, `T/resources`, `T/runtime`,
@@ -912,10 +912,10 @@ A failure after the commit (pack, tag, push, publish, upload) does not undo the 
 ## 6.16 `koloq publish`
 
 ```
-koloq publish --repo <git-url> --tag <tag> [--push] [--subdir <dir>] [--out <dir>]
+koloq publish --repo <git-url> --tag <tag> [--push] [--subdir <dir>] [-d <dir>]
               [--against <version>] [global options]
 koloq publish --kqp <file> [--upload <target> | --url <url>] [--repo <git-url>]
-              [--tag <tag>] [--push] [--out <dir>] [global options]
+              [--tag <tag>] [--push] [-d <dir>] [global options]
 ```
 
 Adds a released version to a package index: a git repository holding one file
@@ -931,7 +931,7 @@ Adds a released version to a package index: a git repository holding one file
 3. Builds the entry: `version`, `source` (`git+<repo>?tag=<tag>[&subdir=<dir>]`),
    `resolved` (the commit) and `checksum` (`kqsum2:…` of the tree, 5.1).
 4. Clones the index into a work directory: a temporary one with `--push`; otherwise
-   `--out`, or `.koloq/publish/<name>-<tag>` in the project, which must not exist.
+   `-d/--out-dir`, or `.koloq/publish/<name>-<tag>` in the project, which must not exist.
 5. On the index's default branch (`origin/HEAD`, else `main`, else `master`), the version
    must not be in `<name>.toml` already. Appends the entry, commits it as
    `publish <name> <version>`. *(`T/kqp_index`)* The file is at its path (5.4 rule 8:
@@ -1043,11 +1043,11 @@ package's own checksum.
 ## 6.18 `koloq gc`
 
 ```
-koloq gc [--yes] [--home <dir>]
+koloq gc [--dry-run] [--home <dir>]
 ```
 
 Removes from the store (5.2) what no project on this machine uses. It needs no project.
-Without `--yes`, it only lists what it would remove.
+With `--dry-run`, it only lists what it would remove.
 
 **What is kept.** Every lock write records, in `<home>/refs/`, which store entries the
 lock names (5.2). An entry of `store/` or of the build cache stays while a ref names it
@@ -1058,12 +1058,12 @@ libraries staying in the build entry they seeded. A ref whose lock no longer exi
 it keeps nothing. A git or index clone stays while a ref names its URL; a ref of the
 older format keeps every clone.
 
-**Steps.** Lists, then with `--yes` removes: the source and build entries no ref keeps,
+**Steps.** Removes (with `--dry-run`, only lists): the source and build entries no ref keeps,
 the built packages no ref keeps (`  would remove kqp     <dir>`: the archive beside it
 goes with it), the clones no ref keeps, the API views of koloq-lsp (`tmp/kqlsp-api/<h>/`,
 `  would remove view    <dir>`: a cache koloq-lsp writes again when needed, H.2), and the stale
 refs. Prints one line per item, then `Would remove <n> store entries, <k> project(s) still
-referenced (pass --yes to actually delete)` or `Removed …`; `<n>` counts the source, build
+referenced (dry run: nothing removed)` with `--dry-run`, else `Removed …`; `<n>` counts the source, build
 and built-package entries. The rest of `tmp/` is not collected. Status 0.
 
 **Tested by** `T/gc_clones`, `NT/gc_test.kq`.
@@ -1108,7 +1108,7 @@ koloq env doctor
    version (2.8 rule 2);
 7. every global library the lock records (4.1) is found, at its location, with its
    checksum.
-8. the kit's skills, where `koloq skills install` put them, the user's and the project's
+8. the toolchain's skills, where `koloq skills install` put them, the user's and the project's
    (6.33 `check`; nothing when it put none).
 
 Prints `koloq env doctor: no problems found` with status 0, or
@@ -1127,7 +1127,7 @@ are refused.
 
 ```
 koloq clean [--profile <name> | --release] [--doc] [--meta] [-p <member>]
-            [--dry-run] [--yes] [--target-dir <dir>] [global options]
+            [--dry-run] [--data] [--target-dir <dir>] [global options]
 ```
 
 Removes what koloq generated in the project. Everything there can be built again (7.2.3);
@@ -1159,10 +1159,10 @@ root, contains it, or is the user's home directory; a redirected one must hold t
 
 **Run-time data.** `data/` holds what `koloq run` programs wrote (6.12). When the
 selection includes a `data/<name>/` that holds files, `clean` warns and lists them
-(`warning: run-time data will be removed:`, then `  <path> (<size>)`), then: with `--yes`
+(`warning: run-time data will be removed:`, then `  <path> (<size>)`), then: with `--data`
 goes on; on a terminal asks `Remove it too? [y/N] ` and stops, removing nothing, unless
 the answer is `y` or `yes`; otherwise fails (`clean would remove run-time data — pass
---yes`), removing nothing.
+--data`), removing nothing.
 
 **Output.** One line per entry removed, `Removed <path> (<size>)`; `Nothing to clean`
 when nothing of the selection exists. With `--dry-run`, `Would remove <path> (<size>)`,
@@ -1416,10 +1416,10 @@ generator run now and then, a scaffolder, a migration, a linter, a mock server.
 ## 6.25 `koloq pack`
 
 ```
-koloq pack [--with-sources] [--sign <key>] [--out <dir>] [--oci-layout <dir>]
+koloq pack [--with-sources] [--sign <key>] [-d <dir>] [--oci-layout <dir>]
            [--release | --profile <name> | --debug]
            [--features <a,b>] [--locked] [--target-dir <dir>] [--no-implicit-libs]
-           [--from-source] [--message-format human|json] [global options]
+           [--from-source] [--json] [global options]
 ```
 
 Makes the built package of the package, a `.kqp` (chapter 9).
@@ -1435,7 +1435,7 @@ workspace root without `-p`, the command fails.
 - `--with-sources`: adds `src/`, the package's sources (9.2).
 - `--sign <key>`: signs the archive with the private key in the file `<key>` (`key new`,
   6.27): adds `kqp.sig` (9.7 rule 3) and prints `  signed by ed25519:<hex>`.
-- `--out <dir>`: where to write the archive; default `<target>/pack/` (7.2).
+- `-d <dir>`, `--out-dir <dir>`: the directory the archive goes to; default `<target>/pack/` (7.2).
 - `--oci-layout <dir>`: also adds the archive to the OCI layout `<dir>` (5.11 rule 5),
   created when the directory does not exist or is empty (a directory that is something
   else is refused: `oci-layout:<dir>: a directory that is not an OCI layout: refused`): its
@@ -1443,7 +1443,7 @@ workspace root without `-p`, the command fails.
   of the same version is added to that index, 5.11 rule 3); prints `             added to
   oci-layout:<dir>:<tag>`. A layout so written is a source without a network, for
   `koloq` and `kqapp` alike.
-- `--message-format json`: as for `build` (6.10), and the archive is one more `artifact`
+- `--json`: as for `build` (6.10), and the archive is one more `artifact`
   event, with `kind = "kqp"`, its `path` and a field `sha256` (64 hex digits), before
   `finished`; the two `Packed` lines are then not written.
 
@@ -1525,7 +1525,7 @@ A verdict: it writes nothing in the project, and the work directory is removed.
 
 ```
 koloq key new <file> [global options]
-koloq key show <file> [global options]
+koloq key info <file> [global options]
 ```
 
 A signing key (9.7 rule 3).
@@ -1534,25 +1534,25 @@ A signing key (9.7 rule 3).
   PEM, PKCS#8 (9.7 rule 3), readable by its owner only (mode 0600; on Windows, the file's
   default rights), refusing a file that exists. Prints the public key, `ed25519:<hex>`,
   the text a manifest's or an index's `signer` gives.
-- `key show <file> [--pem]`: prints the public key of the private key in `<file>` (a key
+- `key info <file> [--pem]`: prints the public key of the private key in `<file>` (a key
   OpenSSL made is read as well); with `--pem`, as a `PUBLIC KEY` PEM block.
 
 The private key never leaves the file: `koloq` neither prints it nor copies it.
 
 **Tested by** `T/kqp_trust` (`test_keys_in_pem`).
 
-## 6.28 `koloq install`, 6.29 `uninstall`, 6.30 `upgrade`: `kqapp`
+## 6.28 Installing, 6.29 uninstalling, 6.30 updating: `kqapp`
 
 Installing the programs of a built package as the user's own
-commands, listing, upgrading and uninstalling them are `kqapp install`, `kqapp list`,
-`kqapp upgrade` and `kqapp uninstall` (`kqapp` spec 2.3 to 2.6). The section numbers stay,
+commands, listing, updating and uninstalling them are `kqapp install`, `kqapp list`,
+`kqapp update` and `kqapp uninstall` (`kqapp` spec 2.3 to 2.6). The section numbers stay,
 so that what refers to them still finds this note.
 
-## 6.29 `koloq uninstall`
+## 6.29 Uninstalling
 
 See 6.28.
 
-## 6.30 `koloq upgrade`
+## 6.30 Updating
 
 See 6.28.
 
@@ -1562,7 +1562,7 @@ See 6.28.
 koloq index check [<dir>] [--base <commit>] [--remote] [--verify-build]
                   [--fetch-only | --offline] [--work <dir>]
                   [--timeout <seconds>] [--heap-size <size>] [global options]
-koloq index mirror-archive <name> <version> --out <file> [--index <url | name>] [global options]
+koloq index mirror-archive <name> <version> -o <file> [--index <url | name>] [global options]
 koloq index layout [<dir>] [global options]
 ```
 
@@ -1602,7 +1602,7 @@ every pull request (5.10), and anyone may run it on any index. *(`T/kqp_index`; 
    `<name>` at exactly `<version>`, from the index of `--index` (a name of
    `~/.koloq/config.toml`, 7.4, or a URL; else the default index, 5.6), is fetched from
    its git source and checked against the version's `checksum`; then its files are
-   written to `--out` as the archive 5.4 rule 1 describes, deterministic as a `.kqp`
+   written to `-o/--output` as the archive 5.4 rule 1 describes, deterministic as a `.kqp`
    (9.2 rule 2: sorted, time 0, owner 0, mode 0644, gzip level 9). It prints the
    archive's `sha256:<hex>` and the sources' `kqsum2:<hex>`. The index is not changed:
    adding `mirror` to the version is the index's automation's (5.10 rule 5), or a commit
@@ -1652,8 +1652,8 @@ every pull request (5.10), and anyone may run it on any index. *(`T/kqp_index`; 
 ## 6.32 `koloq profile`
 
 ```
-koloq profile [build options] [--user-data] [--out <file>] [--instrument] [--period <us>]
-              [--alloc-bytes <n>] [--heap] [--timeline <us>] [--native-cpu] [--quiet]
+koloq profile [build options] [--user-data] [-o <file>] [--instrument] [--period <us>]
+              [--alloc-bytes <n>] [--heap] [--timeline <us>] [--native-cpu] [-q]
               [global options] [--] [program arguments…]
 ```
 
@@ -1665,7 +1665,7 @@ Builds the package as `run` does (6.12), then runs its program under the profile
    and the command's exit status is the program's.
 2. The profiler is the `koloq-prof` beside the toolchain's `kqvm`, else the one of the `PATH`;
    without one, the command fails.
-3. The profile goes to `--out <file>`, else to `<target>/<profile>/<package>.kqprof` (7.2: the build profile's directory). `koloq-prof`'s report
+3. The profile goes to `-o <file>`, else to `<target>/<profile>/<package>.kqprof` (7.2: the build profile's directory). `koloq-prof`'s report
    is written on the standard error unless `--quiet`.
 4. `--instrument`, `--period`, `--alloc-bytes`, `--heap`, `--timeline` and `--native-cpu` are
    `koloq-prof run`'s options: the program is sampled unless one of them asks for every call.
@@ -1679,7 +1679,7 @@ Builds the package as `run` does (6.12), then runs its program under the profile
 
 **Tested by** `T/profile`: the profile in the target directory with the source roots, the
 program's output and arguments its own; a sampled line found in its own package's file;
-`--instrument`, `--quiet` and `--out` passed on.
+`--instrument`, `--quiet` and `-o` passed on.
 
 ## 6.33 `koloq skills`
 
@@ -1687,30 +1687,30 @@ program's output and arguments its own; a sampled line found in its own package'
 koloq skills install [--user | --project] [--target claude|agents|all] [--copy] [global options]
 koloq skills check   [--user | --project] [--target …]
 koloq skills list    [--user | --project] [--target …]
-koloq skills remove  [--user | --project] [--target …]
+koloq skills uninstall [--user | --project] [--target …]
 ```
 
-The kit ships the skills of an agent that writes Koloq (the repository's `doc/skills/`,
+The toolchain ships the skills of an agent that writes Koloq (the repository's `doc/skills/`,
 installed by `build_doc.sh`) in `$KOLOQ_STD_DOC/skills/`, a directory per skill holding its
-`SKILL.md`. Coding agents read skills only in their own directories: `skills` makes the kit's
+`SKILL.md`. Coding agents read skills only in their own directories: `skills` makes the toolchain's
 visible there. The command calls no model.
 
 1. **Where.** `--user` (the default): `<home>/.claude/skills/` and `<home>/.agents/skills/`,
    `<home>` being the user's home directory (`sys.home_dir`: `HOME`, `USERPROFILE` under
-   Windows); a kit's installer runs `koloq skills install --user`. `--project`: the
+   Windows); a toolchain's installer runs `koloq skills install --user`. `--project`: the
    project's `.claude/skills/` and `.agents/skills/` (the project of 1.3, `-C`,
    `--manifest-path`); refused outside a project. Not both. `--target`: `claude` is
    `.claude/skills/` (Claude Code), `agents` is `.agents/skills/` (the Agent Skills format:
    Antigravity, Codex and the others), `all` both (the default).
-2. **The kit.** `$KOLOQ_STD_DOC/skills/`; without `KOLOQ_STD_DOC`, or without that directory,
+2. **The toolchain.** `$KOLOQ_STD_DOC/skills/`; without `KOLOQ_STD_DOC`, or without that directory,
    `install` and `list` fail.
-3. **`install`** makes, for each skill of the kit, `<dir>/<skill>` a symbolic link to
-   `$KOLOQ_STD_DOC/skills/<skill>`: a kit updated in place updates the skills with it.
+3. **`install`** makes, for each skill of the toolchain, `<dir>/<skill>` a symbolic link to
+   `$KOLOQ_STD_DOC/skills/<skill>`: a toolchain updated in place updates the skills with it.
    Where a link cannot be made (Windows without the right to make one), or with `--copy`,
    it copies the skill's directory and writes in it the file `.koloq-skill` (the source
    and the checksum of its tree). An entry of the same name is replaced only when `install` made
    it (rule 6); any other one is left as it is, and said (`skipped <path>: not made by
-   koloq skills`). `install` again makes the links anew (a kit moved, a skill added).
+   koloq skills`). `install` again makes the links anew (a toolchain moved, a skill added).
 4. **`install --project`** also writes, each only when it does not exist: `.gitignore` in
    each skills directory (the links name this machine's paths: `koloq-*`), `CLAUDE.md`
    (`claude`) and `AGENTS.md` (`agents`), a page telling the agent to load `koloq-project`
@@ -1720,25 +1720,25 @@ visible there. The command calls no model.
    note says to run `koloq lock` (`koloq-mcp` never writes it).
 5. **`check`** looks at the user's directories and, inside a project, the project's (or
    those `--user`, `--project` name), and at those only where `install` made something:
-   the skills are optional. A problem is: a skill no longer in the kit; a link to another
-   directory than the kit's; a copy whose source's checksum changed; a skill of the kit
+   the skills are optional. A problem is: a skill no longer in the toolchain; a link to another
+   directory than the toolchain's; a copy whose source's checksum changed; a skill of the toolchain
    not installed. Prints `koloq skills check: no problems found` with status 0, or the
    count and one line per problem with status 1. `env doctor` reports the same, kind
    `skills` (6.19).
 6. **What `install` made** is recognised without a record (so that `clean`, 6.20, cannot
    lose it): a `koloq-*` link to a directory `skills/<the same name>`, or a directory holding
    `.koloq-skill`; and a file `install --project` wrote, by its content, unchanged.
-7. **`list`** prints the kit's skills with the first sentence of their description, then
+7. **`list`** prints the toolchain's skills with the first sentence of their description, then
    the directories where they are installed and how many.
-8. **`remove`** removes the links and copies `install` made (a link alone, never what it
+8. **`uninstall`** removes the links and copies `install` made (a link alone, never what it
    points to), then the skills directory and its parent when they are left empty; with
    `--project`, the files of rule 4 whose content is still what `install` wrote. Nothing
    else.
 
 **Tested by** `T/skills`: links for the user in both targets, `check`, `list`, `install` again,
-`remove` with the empty directories; one target, an entry of the user's under a kit's name
-skipped and kept; `--copy` and its mark, then a kit changed (a skill edited, one gone, one
-new) reported by `check`; a link to another kit; `--project` with its files, a user's
+`uninstall` with the empty directories; one target, an entry of the user's under a toolchain's name
+skipped and kept; `--copy` and its mark, then a toolchain changed (a skill edited, one gone, one
+new) reported by `check`; a link to another toolchain; `--project` with its files, a user's
 `AGENTS.md` and an edited `CLAUDE.md` kept; `env doctor`'s `skills` problems; the errors.
 
 ## 6.34 `koloq contract check`
@@ -1815,7 +1815,7 @@ with one or `transient` (published), and one a class's `onUpgrade` assigns (publ
 ## 6.35 `koloq openrpc`
 
 ```
-koloq openrpc [--out <file>] [build options] [global options]
+koloq openrpc [-o <file>] [build options] [global options]
 ```
 
 Writes the **OpenRPC document** of the package's actor interfaces:
@@ -1829,7 +1829,7 @@ what a client outside Koloq, or a tool that generates one, reads to call them.
    dependencies. A package that exports no actor interface gets `warning: <name>: it
    exports no actor interface: no OpenRPC document`, status 0, and no file. In a
    workspace, `-p <member>` names the package.
-3. **It writes** `target/<profile>/openrpc.json`, or the file `--out` names, and prints
+3. **It writes** `target/<profile>/openrpc.json`, or the file `-o/--output` names, and prints
    `Wrote <file>`.
 4. **The document** follows OpenRPC **1.3.2**, one per package, indented by two spaces:
    - `info`: `title` the package's name, `version` its version, `description` its
@@ -1853,7 +1853,7 @@ what a client outside Koloq, or a tool that generates one, reads to call them.
    - `x-koloq-read-only`, `x-koloq-destructive`, `x-koloq-may-repeat`: the marks of its
      `@effect` tag (`may-repeat`: doing it again is safe, a caller may retry it).
 
-**Tested by** `T/pack` (`test_openrpc_document`: the file, `--out`, a package without
+**Tested by** `T/pack` (`test_openrpc_document`: the file, `-o`, a package without
 `schemas`), `NT/sbom_openrpc_test.kq` (the methods, a notification, the marks).
 
 

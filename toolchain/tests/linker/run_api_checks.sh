@@ -54,20 +54,20 @@ DUMP="$(nx_build_program "$HERE/api_dump.kq" "$LIB" "$WORK")" || { echo "cannot 
 # core <version>: core.kqs of that version, in $WORK/lib (zlog.kqs beside it).
 core() {
     rm -rf "$WORK/lib/core.kqs" "$WORK/core_cache"
-    (cd "$SRC/$1" && "$BIN/kqc" -f -d "$WORK/lib" -c "$WORK/core_cache" -kqs core core) >"$WORK/core.log" 2>&1 \
+    (cd "$SRC/$1" && "$BIN/kqc" -f -d "$WORK/lib" -c "$WORK/core_cache" --kqs core core) >"$WORK/core.log" 2>&1 \
         || { echo "core $1 does not build"; cat "$WORK/core.log"; return 1; }
 }
 
 out="$WORK/actual"
 {
     core v1 || exit 1
-    (cd "$SRC" && "$BIN/kqc" -f -d "$WORK/lib" -c "$WORK/zlog_cache" -l "$WORK/lib" -kqs zlog zlog) >"$WORK/zlog.log" 2>&1 \
+    (cd "$SRC" && "$BIN/kqc" -f -d "$WORK/lib" -c "$WORK/zlog_cache" -l "$WORK/lib" --kqs zlog zlog) >"$WORK/zlog.log" 2>&1 \
         || { echo "zlog does not build"; cat "$WORK/zlog.log"; exit 1; }
     for v in v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13; do
         echo "== $v"
         core "$v" || continue
         rm -rf "$WORK/app"
-        if "$BIN/kqc" -f -d "$WORK/app" -c "$WORK/app/c" -l "$WORK/lib" -kqx app "$SRC/app/app.kq" >"$WORK/app.log" 2>&1; then
+        if "$BIN/kqc" -f -d "$WORK/app" -c "$WORK/app/c" -l "$WORK/lib" --kqx app "$SRC/app/app.kq" >"$WORK/app.log" 2>&1; then
             "$NVM" -l "$WORK/lib" "$WORK/app/app.kqx" 2>&1
         else
             grep '^error' "$WORK/app.log" | sed -e "s#$WORK#<work>#g"
@@ -75,17 +75,17 @@ out="$WORK/actual"
     done
     echo "== an interface's method changes (v2), an actor interface's (v3)"
     rm -rf "$WORK/ilib" "$WORK/icache"
-    (cd "$SRC/iface/v1" && "$BIN/kqc" -f -d "$WORK/ilib" -c "$WORK/icache/core1" -kqs core core) >"$WORK/icore.log" 2>&1 \
+    (cd "$SRC/iface/v1" && "$BIN/kqc" -f -d "$WORK/ilib" -c "$WORK/icache/core1" --kqs core core) >"$WORK/icore.log" 2>&1 \
         || { echo "the interface's core v1 does not build"; cat "$WORK/icore.log"; }
-    (cd "$SRC/iface" && "$BIN/kqc" -f -d "$WORK/ilib" -c "$WORK/icache/ilog" -l "$WORK/ilib" -kqs ilog ilog) >"$WORK/ilog.log" 2>&1 \
+    (cd "$SRC/iface" && "$BIN/kqc" -f -d "$WORK/ilib" -c "$WORK/icache/ilog" -l "$WORK/ilib" --kqs ilog ilog) >"$WORK/ilog.log" 2>&1 \
         || { echo "ilog does not build"; cat "$WORK/ilog.log"; }
     for v in v1 v2 v3; do
         echo "== interface $v"
         rm -rf "$WORK/ilib/core.kqs" "$WORK/icache/core"
-        (cd "$SRC/iface/$v" && "$BIN/kqc" -f -d "$WORK/ilib" -c "$WORK/icache/core" -kqs core core) >"$WORK/icore.log" 2>&1 \
+        (cd "$SRC/iface/$v" && "$BIN/kqc" -f -d "$WORK/ilib" -c "$WORK/icache/core" --kqs core core) >"$WORK/icore.log" 2>&1 \
             || { echo "the interface's core $v does not build"; cat "$WORK/icore.log"; continue; }
         rm -rf "$WORK/iapp"
-        if "$BIN/kqc" -f -d "$WORK/iapp" -c "$WORK/iapp/c" -l "$WORK/ilib" -kqx iapp "$SRC/iface/iapp/iapp.kq" >"$WORK/iapp.log" 2>&1; then
+        if "$BIN/kqc" -f -d "$WORK/iapp" -c "$WORK/iapp/c" -l "$WORK/ilib" --kqx iapp "$SRC/iface/iapp/iapp.kq" >"$WORK/iapp.log" 2>&1; then
             "$NVM" -l "$WORK/ilib" "$WORK/iapp/iapp.kqx" 2>&1
         else
             grep '^error' "$WORK/iapp.log" | sed -e "s#$WORK#<work>#g"
@@ -96,10 +96,10 @@ out="$WORK/actual"
     # .kqd named, to be rebuilt -- by kqc, and by kql for a static library as well.
     stale="$SRC/stale"
     rm -rf "$WORK/st"
-    (cd "$stale/a0" && "$BIN/kqc" -f -d "$WORK/st/lib" -c "$WORK/st/c_a" -l "$WORK/st/lib" -kqs basea basea) >"$WORK/st.log" 2>&1 \
-        && (cd "$stale" && "$BIN/kqc" -f -d "$WORK/st/lib" -c "$WORK/st/c_b" -l "$WORK/st/lib" -ls basea -kqd extb extb) >>"$WORK/st.log" 2>&1 \
-        && (cd "$stale" && "$BIN/kqc" -f -d "$WORK/st/s" -c "$WORK/st/c_bs" -l "$WORK/st/lib" -kqs extb extb) >>"$WORK/st.log" 2>&1 \
-        && (cd "$stale/prog" && "$BIN/kqc" -f -d "$WORK/st/lib" -c "$WORK/st/c_p" -l "$WORK/st/lib" -ls basea -ld extb -kqx prog prog.kq) >>"$WORK/st.log" 2>&1 \
+    (cd "$stale/a0" && "$BIN/kqc" -f -d "$WORK/st/lib" -c "$WORK/st/c_a" -l "$WORK/st/lib" --kqs basea basea) >"$WORK/st.log" 2>&1 \
+        && (cd "$stale" && "$BIN/kqc" -f -d "$WORK/st/lib" -c "$WORK/st/c_b" -l "$WORK/st/lib" --link-static basea --kqd extb extb) >>"$WORK/st.log" 2>&1 \
+        && (cd "$stale" && "$BIN/kqc" -f -d "$WORK/st/s" -c "$WORK/st/c_bs" -l "$WORK/st/lib" --kqs extb extb) >>"$WORK/st.log" 2>&1 \
+        && (cd "$stale/prog" && "$BIN/kqc" -f -d "$WORK/st/lib" -c "$WORK/st/c_p" -l "$WORK/st/lib" --link-static basea --link-dynamic extb --kqx prog prog.kq) >>"$WORK/st.log" 2>&1 \
         || { echo "the stale-library scenario does not build"; cat "$WORK/st.log"; }
     echo "== stale .kqd, before"
     "$NVM" -l "$WORK/st/lib" "$WORK/st/lib/prog.kqx" 2>&1
@@ -107,27 +107,27 @@ out="$WORK/actual"
         echo "== stale .kqd, basea $v"
         mkdir -p "$WORK/st/$v"
         cp "$WORK/st/lib/extb.kqd" "$WORK/st/$v/"
-        (cd "$stale/$v" && "$BIN/kqc" -f -d "$WORK/st/$v" -c "$WORK/st/$v/c_a" -l "$WORK/st/$v" -kqs basea basea) >"$WORK/st.log" 2>&1 \
+        (cd "$stale/$v" && "$BIN/kqc" -f -d "$WORK/st/$v" -c "$WORK/st/$v/c_a" -l "$WORK/st/$v" --kqs basea basea) >"$WORK/st.log" 2>&1 \
             || { echo "basea $v does not build"; cat "$WORK/st.log"; continue; }
-        (cd "$stale/prog" && "$BIN/kqc" -f -d "$WORK/st/$v" -c "$WORK/st/$v/c_p" -l "$WORK/st/$v" -ls basea -ld extb -kqx prog prog.kq 2>&1) | grep '^error'
+        (cd "$stale/prog" && "$BIN/kqc" -f -d "$WORK/st/$v" -c "$WORK/st/$v/c_p" -l "$WORK/st/$v" --link-static basea --link-dynamic extb --kqx prog prog.kq 2>&1) | grep '^error'
         [ -f "$WORK/st/$v/prog.kqx" ] && "$NVM" -l "$WORK/st/$v" "$WORK/st/$v/prog.kqx" 2>&1 | sed -e "s#$WORK#<work>#g"
     done
     echo "== stale static library, by kql"
     mkdir -p "$WORK/st/vmid/s"
     cp "$WORK/st/s/extb.kqs" "$WORK/st/vmid/s/"
-    "$BIN/kql" "$WORK/st/lib/prog/prog.kqo" -L "$WORK/st/vmid/s" -L "$WORK/st/vmid" -L "$LIB" --libs basea --libs extb --libs base \
+    "$BIN/kql" "$WORK/st/lib/prog/prog.kqo" -l "$WORK/st/vmid/s" -l "$WORK/st/vmid" -l "$LIB" --libs basea --libs extb --libs base \
         --libs actor --libs root --libs stdext --libs io -o "$WORK/st/vmid/p.kqx" 2>&1 | grep 'Error:' | sed -e "s#$WORK#<work>#g"
     echo "== a library's parent its basea does not declare"
     mkdir -p "$WORK/st/other"
     cp "$WORK/st/s/extb.kqs" "$WORK/st/other/"
-    (cd "$stale/other" && "$BIN/kqc" -f -d "$WORK/st/other" -c "$WORK/st/other/c_a" -l "$WORK/st/other" -kqs basea basea) >"$WORK/st.log" 2>&1 \
+    (cd "$stale/other" && "$BIN/kqc" -f -d "$WORK/st/other" -c "$WORK/st/other/c_a" -l "$WORK/st/other" --kqs basea basea) >"$WORK/st.log" 2>&1 \
         || { echo "the other basea does not build"; cat "$WORK/st.log"; }
-    (cd "$stale/q" && "$BIN/kqc" -f -d "$WORK/st/other" -c "$WORK/st/other/c_q" -l "$WORK/st/other" -kqx q q.kq 2>&1) | grep 'KQC-E203' | sed -e 's#^.*error#error#'
+    (cd "$stale/q" && "$BIN/kqc" -f -d "$WORK/st/other" -c "$WORK/st/other/c_q" -l "$WORK/st/other" --kqx q q.kq 2>&1) | grep 'KQC-E203' | sed -e 's#^.*error#error#'
     echo "== the comments of a generic travel with debug information, not without it or when stripped"
     grep -c 'a comment that stays home' "$WORK/lib/core.kqs"
     for flag in --disable-debug --strip-generic-comments; do
         rm -rf "$WORK/stripped"
-        (cd "$SRC/v1" && "$BIN/kqc" -f -d "$WORK/stripped" -c "$WORK/stripped/c" -kqs core core $flag) >"$WORK/core.log" 2>&1 \
+        (cd "$SRC/v1" && "$BIN/kqc" -f -d "$WORK/stripped" -c "$WORK/stripped/c" --kqs core core $flag) >"$WORK/core.log" 2>&1 \
             || { echo "core v1 $flag does not build"; cat "$WORK/core.log"; }
         grep -c 'a comment that stays home' "$WORK/stripped/core.kqs"
     done
@@ -136,23 +136,23 @@ out="$WORK/actual"
     echo "== what a library cannot be (spec 12.1, 12.2)"
     mkdir -p "$WORK/refused"
     for m in main_in_a_module generic_names_private; do
-        (cd "$SRC/refused" && "$BIN/kqc" -f -d "$WORK/refused" -c "$WORK/refused/c" -kqs "$m" "$m" 2>&1) | grep 'error\[' | sed -e 's#^.*error#error#'
+        (cd "$SRC/refused" && "$BIN/kqc" -f -d "$WORK/refused" -c "$WORK/refused/c" --kqs "$m" "$m" 2>&1) | grep 'error\[' | sed -e 's#^.*error#error#'
     done
     echo "== core.kqs"
     core v1 || exit 1
     "$NVM" --heap-size 512M "$DUMP" "$WORK/lib/core.kqs" --index 2>&1
     echo "== app.kqx"
     rm -rf "$WORK/app"
-    "$BIN/kqc" -f -d "$WORK/app" -c "$WORK/app/c" -l "$WORK/lib" -kqx app "$SRC/app/app.kq" >"$WORK/app.log" 2>&1 \
+    "$BIN/kqc" -f -d "$WORK/app" -c "$WORK/app/c" -l "$WORK/lib" --kqx app "$SRC/app/app.kq" >"$WORK/app.log" 2>&1 \
         && "$NVM" --heap-size 512M "$DUMP" "$WORK/app/app.kqx" zlog.kqs 2>&1
     # core <version> as core.kqd, in $WORK/dlib.
     dcore() {
         rm -rf "$WORK/dlib/core.kqd" "$WORK/dcore_cache"
-        (cd "$SRC/$1" && "$BIN/kqc" -f -d "$WORK/dlib" -c "$WORK/dcore_cache" -kqd core core) >"$WORK/core.log" 2>&1 \
+        (cd "$SRC/$1" && "$BIN/kqc" -f -d "$WORK/dlib" -c "$WORK/dcore_cache" --kqd core core) >"$WORK/core.log" 2>&1 \
             || { echo "core $1 does not build as a .kqd"; cat "$WORK/core.log"; return 1; }
     }
     dcore v1 || exit 1
-    "$BIN/kqc" -f -d "$WORK/dapp" -c "$WORK/dapp/c" -l "$WORK/dlib" -ld core -kqx dapp "$SRC/dapp/dapp.kq" >"$WORK/dapp.log" 2>&1 \
+    "$BIN/kqc" -f -d "$WORK/dapp" -c "$WORK/dapp/c" -l "$WORK/dlib" --link-dynamic core --kqx dapp "$SRC/dapp/dapp.kq" >"$WORK/dapp.log" 2>&1 \
         || { echo "dapp does not build"; cat "$WORK/dapp.log"; exit 1; }
     for v in v1 v2 v3 v4 v5 v6 v7 v8; do
         echo "== dynamic $v"
@@ -165,11 +165,11 @@ out="$WORK/actual"
     echo "== kql against a dynamic library (v6)"
     dcore v1 || exit 1
     mkdir -p "$WORK/dapp2/src" && cp "$SRC/dapp/dapp.kq" "$WORK/dapp2/src/"
-    "$BIN/kqc" -f -d "$WORK/dapp2" -c "$WORK/dapp2/c" -l "$WORK/dlib" -ld core -kqx dapp "$WORK/dapp2/src" >"$WORK/dapp2.log" 2>&1 \
+    "$BIN/kqc" -f -d "$WORK/dapp2" -c "$WORK/dapp2/c" -l "$WORK/dlib" --link-dynamic core --kqx dapp "$WORK/dapp2/src" >"$WORK/dapp2.log" 2>&1 \
         || { echo "dapp does not build"; cat "$WORK/dapp2.log"; exit 1; }
     dapp_obj=$(find "$WORK/dapp2" -name '*.kqo' | head -n 1)
     dcore v6 || exit 1
-    "$BIN/kql" "$dapp_obj" -o "$WORK/dapp/relinked.kqx" -L "$WORK/dlib" -L "$LIB" --libs core 2>&1 \
+    "$BIN/kql" "$dapp_obj" -o "$WORK/dapp/relinked.kqx" -l "$WORK/dlib" -l "$LIB" --libs core 2>&1 \
         | grep -o 'KQL-E004.*' | head -n 1
 } >"$out" 2>&1
 

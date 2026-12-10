@@ -10,7 +10,7 @@
 # KOLOQ_STD_DOC) and may share one checkout. `build/build.sh` rewrites the
 # environment; `tests/run_checks.sh` runs on ONE copy of the checkout per repository
 # (tests/lib/snapshot.sh), which a second check would resynchronise under the first,
-# and its gate runs `koloq-check` from KOLOQ_STD_BIN.
+# and its gate runs `koloq-sweep` from KOLOQ_STD_BIN.
 #
 # The marks live in `<KOLOQ_STD_BIN>/../.lock/`: `build/` for the build, `check-<pid>/`
 # for each check, each holding its pid, its start and its checkout. A mark is a

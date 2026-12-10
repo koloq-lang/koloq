@@ -154,7 +154,7 @@ is refused by the policy `code`: its constructor must be one, without arguments:
 
 | code | when | text |
 |---|---|---|
-| `KQC-E376` | a use a policy refuses | `` `<name>` is refused by the policy `<policy>`: <message> ``, then `help: use <use>` when the rule gives one; in JSON (`--diagnostics=json`), `use <use>` is the `suggestion` |
+| `KQC-E376` | a use a policy refuses | `` `<name>` is refused by the policy `<policy>`: <message> ``, then `help: use <use>` when the rule gives one; in JSON (`--json`), `use <use>` is the `suggestion` |
 | `KQC-E377` | a policy that cannot be read or is not valid; with `--check-policy`, a target that names nothing | `<file>:<line>: error[KQC-E377]: <what is wrong>` |
 | `KQC-W006` | a target of a policy that names nothing in a library the unit imports | `` the target `<target>` of the policy `<policy>` (<file>:<line>) names nothing in <module> `` |
 

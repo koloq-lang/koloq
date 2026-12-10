@@ -12,7 +12,7 @@ of a second, much less than building a package. Its reference is the guide's app
 
 ## The environment
 
-`koloq-repl` is in `<kqprefix>/bin` with `koloq` (`koloq-project`, section 1); the kit finds its
+`koloq-repl` is in `<kqprefix>/bin` with `koloq` (`koloq-project`, section 1); the toolchain finds its
 standard library itself (`KOLOQ_STD_LIB`, when set, must point at its `lib/`):
 
 ```bash
@@ -45,7 +45,7 @@ For a longer probe, write the entries to a scratch file and pipe it in (`koloq-r
 2>&1`), or `:load file.kq` from a session.
 
 **`--json`** answers each request with one JSON object: the kind, the value, the type, the
-diagnostics as `kqc --diagnostics=json` writes them, the exception, the output captured. Read
+diagnostics as `kqc --json` writes them, the exception, the output captured. Read
 it when a program must read the answer:
 
 ```bash

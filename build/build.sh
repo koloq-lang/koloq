@@ -40,7 +40,7 @@
 #            built), then the portals and guides. `doc api` / `doc guide` build one half.
 #              -> build/build_doc.sh
 #   tools    Build the native Koloq tools (kqdis, kqa, kql, koloq-dbg, koloq-doc, koloq-cldr, kqc,
-#            koloq, kqapp, koloq-lsp, koloq-check, koloq-mcp, koloq-prof, koloq-repl, and the kqtc.kqs prerequisite) and install them into
+#            koloq, kqapp, koloq-lsp, koloq-sweep, koloq-mcp, koloq-prof, koloq-repl, and the kqtc.kqs prerequisite) and install them into
 #            KOLOQ_STD_BIN: by koloq (`koloq build -C toolchain`, into toolchain/target:
 #            only what changed is rebuilt), directly by kqc when no koloq
 #            is installed yet (a fresh checkout's seed). Each tool is a Koloq PROGRAM, so it
@@ -48,7 +48,7 @@
 #            generated KOLOQ_STD_BIN/<tool> launcher that runs it on the VM -- so
 #            `kqdis file.kqx` works like any other command.
 #              -> build/build_tools.sh
-#   dist     The kit of this target, from what `all` installed: <dir>/koloq-<version>-<target>/,
+#   dist     The toolchain of this target, from what `all` installed: <dir>/koloq-<version>-<target>/,
 #            its archive and the digests of its common part (`dist <dir>`, default dist);
 #            `dist --runtime <dir>`: Koloq Runtime, for running programs only.
 #              -> build/dist.sh

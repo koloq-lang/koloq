@@ -154,7 +154,7 @@ make_kept() {
     tail -n 25 "$WORK/make-$name.log" | sed 's/^/    | /'
     return 1
 }
-# KOLOQ_SWEEP_RESULTS=<absolute dir>: keep each sweep's koloq-check results there (rel.json,
+# KOLOQ_SWEEP_RESULTS=<absolute dir>: keep each sweep's koloq-sweep results there (rel.json,
 # gc.json, asan.json, compact.json): the raw results a signing
 # dossier attaches beside the counts of the run.
 keep_sweeps() {
@@ -254,8 +254,8 @@ if [ "$LEVEL" = n0 ]; then
     echo "=== N0: the release sweep ==="
     if concerns c compiler stdcore std sweep; then
         make_kept kqvm -j8 -C vm bin/kqvm || { echo "  (bin/kqvm build: FAILED)"; exit 1; }
-        lines="$("${KOLOQ_STD_BIN:-}/koloq-check" --build-dir "$WORK/swb" --out "$WORK/rel.json" 2>&1 | grep -E "^Total: |vs baseline|^  [^ ]+: [A-Z_a-z]+ -> " | cut -c1-240)"
-        if [ -z "$lines" ]; then echo "release: FAILED: the sweep gave no result (koloq-check stopped)"; else echo "$lines" | sed "s/^/release: /"; fi
+        lines="$("${KOLOQ_STD_BIN:-}/koloq-sweep" --build-dir "$WORK/swb" -o "$WORK/rel.json" 2>&1 | grep -E "^Total: |vs baseline|^  [^ ]+: [A-Z_a-z]+ -> " | cut -c1-240)"
+        if [ -z "$lines" ]; then echo "release: FAILED: the sweep gave no result (koloq-sweep stopped)"; else echo "$lines" | sed "s/^/release: /"; fi
         step_time "sweep release"
         echo "                                 (expected: 0 change(s))"
     else
@@ -343,12 +343,12 @@ echo "=== 2. sweeps x4 (release / gcstress / asan / compactstress) ==="
 if ! wanted 2; then
     elsewhere
 elif due c compiler stdcore std sweep || [ "$STRESS" = 1 ]; then
-# The sweeps run on koloq-check (its engine is kqtc.check), against
+# The sweeps run on koloq-sweep (its engine is kqtc.check), against
 # vm/bench/sweep_baseline.json: the four builds agree on every program, so one
 # baseline serves them all.
-NXCHECK="${KOLOQ_STD_BIN:-}/koloq-check"
-if [ ! -x "$NXCHECK" ]; then
-    echo "   FAILED: no koloq-check in KOLOQ_STD_BIN ($NXCHECK): build/build.sh all"
+KQSWEEP="${KOLOQ_STD_BIN:-}/koloq-sweep"
+if [ ! -x "$KQSWEEP" ]; then
+    echo "   FAILED: no koloq-sweep in KOLOQ_STD_BIN ($KQSWEEP): build/build.sh all"
 fi
 # Each sweep gives a line against its baseline. None at all is a sweep that stopped: it
 # compared nothing, which must not read as "no failure reported" (a silent pass).
@@ -358,13 +358,13 @@ run_sweep() {
     local lines
     lines="$("$@" 2>&1 | grep -E "^Total: |vs baseline|^  [^ ]+: [A-Z_a-z]+ -> " | cut -c1-240)"
     if [ -z "$lines" ]; then
-        echo "$label FAILED: the sweep gave no result (koloq-check stopped)"
+        echo "$label FAILED: the sweep gave no result (koloq-sweep stopped)"
     else
         echo "$lines" | sed "s/^/$label /"
     fi
 }
 if due c compiler stdcore std sweep; then
-    run_sweep "release: " "$NXCHECK" --build-dir "$WORK/swb" --out "$WORK/rel.json"
+    run_sweep "release: " "$KQSWEEP" --build-dir "$WORK/swb" -o "$WORK/rel.json"
 else
     skipped "release"
 fi
@@ -373,15 +373,15 @@ step_time "sweep release"
 # time: 120 s each, not the release's 30 (a 30 s limit turned an 11 s ASan
 # program into a TIMEOUT under load).
 if [ "$STRESS" = 1 ]; then
-run_sweep "gcstress:" "$NXCHECK" --build-dir "$WORK/swb" --vm vm/bin/kqvm_gcstress --run-timeout 120 \
-    --out "$WORK/gc.json"
+run_sweep "gcstress:" "$KQSWEEP" --build-dir "$WORK/swb" --vm vm/bin/kqvm_gcstress --run-timeout 120 \
+    -o "$WORK/gc.json"
 step_time "sweep gcstress"
 # LeakSanitizer is off here: the leaks step (5) runs the VM's cases with it. Over the whole
 # sweep it would report what a test or a binding keeps on purpose (an FFI callback's record,
 # which a C library may still hold; a test that leaves a database open).
 if [ "$HAVE_ASAN" = 1 ]; then
-    run_sweep "asan:    " "$NXCHECK" --build-dir "$WORK/swb" --vm vm/bin/kqvm_asan --run-timeout 120 \
-        --env ASAN_OPTIONS=detect_leaks=0 --out "$WORK/asan.json"
+    run_sweep "asan:    " "$KQSWEEP" --build-dir "$WORK/swb" --vm vm/bin/kqvm_asan --run-timeout 120 \
+        --env ASAN_OPTIONS=detect_leaks=0 -o "$WORK/asan.json"
 else
     echo "asan: $ASAN_SKIP"
 fi
@@ -391,8 +391,8 @@ else
     skipped "gcstress, asan: the C VM did not change"
 fi
 if [ "$COMPACT" = 1 ]; then
-run_sweep "compact: " "$NXCHECK" --build-dir "$WORK/swb" --vm vm/bin/kqvm_compactstress --run-timeout 120 \
-    --out "$WORK/compact.json"
+run_sweep "compact: " "$KQSWEEP" --build-dir "$WORK/swb" --vm vm/bin/kqvm_compactstress --run-timeout 120 \
+    -o "$WORK/compact.json"
 step_time "sweep compactstress"
 else
     skipped "compactstress: neither the C VM, the compiler nor the standard library changed"
