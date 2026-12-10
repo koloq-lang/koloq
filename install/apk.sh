@@ -96,7 +96,7 @@ if [ -n "${KOLOQ_APK_KEY:-}" ]; then
     key="$KOLOQ_APK_KEY"
     [ -f "$key" ] && [ -f "$key.pub" ] || { echo "apk: KOLOQ_APK_KEY: $key or $key.pub is missing" >&2; exit 1; }
 else
-    key="$WORK/koloq-check.rsa"
+    key="$WORK/koloq-sweep.rsa"
     openssl genrsa -out "$key" 2048 2>/dev/null
     openssl rsa -in "$key" -pubout -out "$key.pub" 2>/dev/null
     echo "apk: no KOLOQ_APK_KEY: signed with a key made for the run (a check only)"

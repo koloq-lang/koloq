@@ -11,7 +11,7 @@
 
 | | |
 |---|---|
-| **Code** | `tests/run_checks.sh`, `tests/run_verification.sh`, `tests/lib/snapshot.sh` (root of the Koloq repository); `vm/Makefile`, `vm/tests/*.c`, `vm/tests/kqvm_test_support.h`; `vm/CMakeLists.txt`, `vm/tests/CMakeLists.txt`; `toolchain/tools/kqcheck` (engine `toolchain/kqtc/check`), `vm/bench/sweep_baseline.json` (and `sweep_baseline_windows*.json`); `vm/tools/check_release_seams.sh`, `strip_debug_seams.sh`; `toolchain/tests/run_tests.sh`, `toolchain/tests/asm/run_kqa_checks.sh`; `tests/dap/run_dap_sessions.sh` |
+| **Code** | `tests/run_checks.sh`, `tests/run_verification.sh`, `tests/lib/snapshot.sh` (root of the Koloq repository); `vm/Makefile`, `vm/tests/*.c`, `vm/tests/kqvm_test_support.h`; `vm/CMakeLists.txt`, `vm/tests/CMakeLists.txt`; `toolchain/tools/kqsweep` (engine `toolchain/kqtc/check`), `vm/bench/sweep_baseline.json` (and `sweep_baseline_windows*.json`); `vm/tools/check_release_seams.sh`, `strip_debug_seams.sh`; `toolchain/tests/run_tests.sh`, `toolchain/tests/asm/run_kqa_checks.sh`; `tests/dap/run_dap_sessions.sh` |
 | **Prerequisites** | [11 Garbage collector](11-garbage-collector.md), [12 Compaction](12-compaction.md), to understand what the stress binaries look for |
 
 ---
@@ -24,7 +24,7 @@ flowchart TB
     SNAP --> NS["native suite<br/>toolchain/tests/run_tests.sh"]
     SNAP --> G["gate<br/>tests/run_verification.sh"]
     G --> U["1. C unit tests"]
-    G --> S["2. four sweeps<br/>koloq check, one baseline"]
+    G --> S["2. four sweeps<br/>koloq sweep, one baseline"]
     G --> D["3. DAP sessions"]
     G --> SE["4. debug seams"]
     S --> R1["bin/kqvm"]
@@ -162,9 +162,9 @@ test an instruction: the VM runs it without going through the compiler.
 
 Prefer a new binary to adding to a file that grows without end.
 
-## 19.4 The conformance sweep: `koloq check`
+## 19.4 The conformance sweep: `koloq sweep`
 
-`koloq check` (`toolchain/tools/kqcheck` in the Koloq repository, on the `kqtc.check`
+`koloq sweep` (`toolchain/tools/kqsweep` in the Koloq repository, on the `kqtc.check`
 engine; specification `doc/tools/spec/test-cases.md`) discovers every `.kq` program that
 has a `.ref` reference, and the cases that a directory's `cases.toml` describes:
 
@@ -208,7 +208,7 @@ separately.
 each case (1,614, all `PASS`), and the production binary as well as its instrumented
 variants (`kqvm_gcstress`, `kqvm_asan`, `kqvm_compactstress`) must reach it: a case that
 passes in production and fails under stress is a defect, not an accepted difference. On
-Windows, `koloq check` takes `sweep_baseline_windows.json`.
+Windows, `koloq sweep` takes `sweep_baseline_windows.json`.
 
 | Option | Effect |
 |---|---|
@@ -220,7 +220,7 @@ Windows, `koloq check` takes `sweep_baseline_windows.json`.
 | `--suite DIR` | the cases of `DIR/programs` only, without a baseline, exit code 1 if a case does not pass (`tests/pkg`) |
 | `--baseline FILE` | compares with another baseline |
 | `--update-baseline` | rewrites the baseline, after an intended change |
-| `--out FILE` | detailed results in JSON (default `sweep_results.json` in the current directory) |
+| `-o, --output FILE` | detailed results in JSON (default `sweep_results.json` in the current directory) |
 | `--workers N` | parallelism (8 by default) |
 
 The sweep spends most of its time **compiling**. `--build-dir` avoids recompiling for each
@@ -228,7 +228,7 @@ variant. Empty this directory as soon as the compiler, the optimizer or the stan
 library changes, and after fixing a program that did not compile (a build refusal is kept
 too).
 
-`koloq check` does not exit with an error when a status changes (except with `--suite`):
+`koloq sweep` does not exit with an error when a status changes (except with `--suite`):
 **read** the line `=== vs baseline …: N change(s) ===`, the lines `<id>: BEFORE -> AFTER`
 that follow it, and the program total of the summary.
 
@@ -264,7 +264,7 @@ frames. To build and run by hand:
 
 ```sh
 make -C vm bin/kqvm_asan_compactstress
-koloq check --vm vm/bin/kqvm_asan_compactstress --run-timeout 120 \
+koloq sweep --vm vm/bin/kqvm_asan_compactstress --run-timeout 120 \
     --env ASAN_OPTIONS=detect_leaks=0
 ```
 
@@ -282,7 +282,7 @@ says so (`level n1: skipped -- …`). Each step prints its duration (`[time]`).
 | Step | What it does | What it proves | To read |
 |---|---|---|---|
 | 1. C tests | `make bin/kqvm` and, if the VM has changed, `bin/kqvm_gcstress bin/kqvm_asan bin/kqvm_compactstress` (a failure stops the gate); then `make -j8 test` and runs each `bin/test_*` | each isolated mechanism holds, on binaries rebuilt from the tested tree | `C tests ok=32 ko=0` |
-| 2. Sweeps ×4 | `koloq check` four times, a common `--build-dir` (details below) | no program or case changes status, on any variant | `0 change(s)` on all four |
+| 2. Sweeps ×4 | `koloq sweep` four times, a common `--build-dir` (details below) | no program or case changes status, on any variant | `0 change(s)` on all four |
 | 3. DAP sessions | builds `bin/kqvm-dbg`, replays its frozen sessions (`tests/dap/run_dap_sessions.sh`, [18.13](18-debugger.md#1813-dap-conformance-bench)) | the DAP server answers like its recorded sessions, by content | `dap sessions: ok=… ko=0` |
 | 4. Debug seams | `vm/tools/check_release_seams.sh` ([18.11](18-debugger.md#1811-production-kqvm-identical-proven)) | `bin/kqvm` rebuilt without any hook call is byte-identical: the debugger costs nothing in production | `identical` |
 
@@ -290,7 +290,7 @@ says so (`level n1: skipped -- …`). Each step prints its duration (`[time]`).
 
 | Sweep | Command | What it proves |
 |---|---|---|
-| release | `koloq check` | the behaviour of the production binary |
+| release | `koloq sweep` | the behaviour of the production binary |
 | gcstress | `--vm bin/kqvm_gcstress --run-timeout 120` | no root is missing when a collection falls every 64 allocations |
 | asan | `--vm bin/kqvm_asan --env ASAN_OPTIONS=detect_leaks=0 --run-timeout 120` | no out-of-bounds access or undefined behaviour in the VM's C code |
 | compactstress | `--vm bin/kqvm_compactstress --run-timeout 120` | no pointer is forgotten when the heap is compacted every 128 allocations |
@@ -320,7 +320,7 @@ the VM changes.
 
 > **Why step 1 builds all the binaries.** The `bin/test_*` files and the stress binaries
 > are files on disk: running them as they are grades what was compiled last time.
-> `make test` builds neither `bin/kqvm` nor the stress binaries, and `koloq check` runs the
+> `make test` builds neither `bin/kqvm` nor the stress binaries, and `koloq sweep` runs the
 > path it is given. Without this build, a green gate could measure a binary older than the
 > tested change.
 
@@ -341,7 +341,7 @@ the VM changes.
 | performance | `bench/ab_compare.py` | `run_checks.sh` (statuses must not move) |
 
 After an **intended** change of behaviour, rerun the release sweep with
-`--update-baseline` (and `--out` to a work file, so as not to overwrite a
+`--update-baseline` (and `-o` to a work file, so as not to overwrite a
 `sweep_results.json` of the current directory) and deliver the modified baseline with the
 change; the stress variants must reach the same baseline.
 

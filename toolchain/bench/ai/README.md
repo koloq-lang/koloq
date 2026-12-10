@@ -12,7 +12,7 @@ taken before and after. It is never run by the gate: it calls a model.
 | file | role |
 |---|---|
 | `prompt.md` | the statement given to the model: what the program reads and prints |
-| `cases.toml` | the checks, in `nxcheck`'s format, run against `programs/solution.kq` |
+| `cases.toml` | the checks, in `kqsweep`'s format, run against `programs/solution.kq` |
 | `reference.kq` | a solution, **never shown to the model**: it proves the task can be done |
 
 The twelve tasks touch a language area each: maps and sorting (`word_freq`), arguments
@@ -73,7 +73,7 @@ nvm out/run_ai_bench.kqx --root <Koloq> --solver toolchain/bench/ai/solvers/clau
 
 ## Notes
 
-- The checks run with one `nxcheck` worker: several programs started at once can keep each
+- The checks run with one `kqsweep` worker: several programs started at once can keep each
   other's standard input open (an open VM issue, process pipes inherited across a
   concurrent fork), which would show as a false `TIMEOUT`.
 - `io.read_line()` returns `""` both for an empty line and at the end of the input; the

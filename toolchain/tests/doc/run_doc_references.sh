@@ -112,16 +112,16 @@ done <"$WORK/jobs"
 # repository, archive/ (two parts, a file that is not Markdown, a sub-directory that is not
 # packed), read back with compress.ZipReader; and what it refuses.
 cat >"$WORK/archive_jobs" <<EOF
-ok --root $DOC/archive
-no-root --root $DOC/no-such-root
-no-out --root $DOC/archive
+ok --repo $DOC/archive
+no-root --repo $DOC/no-such-root
+no-out --repo $DOC/archive
 EOF
 while read -r name args; do
     zip="$WORK/archive-$name.zip"
     rm -f "$zip"
     if [ "$name" = no-out ]; then
         # shellcheck disable=SC2086
-        "$BIN/koloq-doc" markdown --root "$DOC/archive" >"$WORK/stdout" 2>&1
+        "$BIN/koloq-doc" markdown --repo "$DOC/archive" >"$WORK/stdout" 2>&1
     else
         # shellcheck disable=SC2086
         "$BIN/koloq-doc" markdown $args --out "$zip" >"$WORK/stdout" 2>&1

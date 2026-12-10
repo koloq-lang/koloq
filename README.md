@@ -36,7 +36,7 @@ The tools, all built by the toolchain itself:
 | `koloq-doc` | the documentation generator |
 | `koloq-prof` | the profiler |
 | `koloq-mcp` | the MCP server for coding assistants |
-| `koloq-check` | the test runner of the toolchain's own suites |
+| `koloq-sweep` | the test runner of the toolchain's own suites |
 
 ## Building
 

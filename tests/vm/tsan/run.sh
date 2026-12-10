@@ -11,7 +11,7 @@
 #
 #   tsan: 1275 runs in 8 suites (2 on the release VM, skip.txt), 0 race(s), 0 case(s) that differ
 #
-# Run from the repository's root, with the development environment (koloq-check, kqc). Where
+# Run from the repository's root, with the development environment (koloq-sweep, kqc). Where
 # the compiler has no ThreadSanitizer (Windows, MSVC) the step says it is skipped.
 set -u
 work="${1:?usage: run.sh <work-dir>}"
@@ -37,8 +37,8 @@ differ=0
 n=0
 for suite in $suites; do
     n=$((n + 1))
-    KQ_TSAN_NVM="$nvm" KQ_TSAN_PLAIN_NVM="$PWD/vm/bin/kqvm" KQ_TSAN_DIR="$work/reports" "${KOLOQ_STD_BIN:-}/koloq-check" --suite "$suite" \
-        --vm "$here/kqvm.sh" --run-timeout 300 --build-dir "$work/build$n" --out "$work/suite$n.json" \
+    KQ_TSAN_NVM="$nvm" KQ_TSAN_PLAIN_NVM="$PWD/vm/bin/kqvm" KQ_TSAN_DIR="$work/reports" "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite "$suite" \
+        --vm "$here/kqvm.sh" --run-timeout 300 --build-dir "$work/build$n" -o "$work/suite$n.json" \
         > "$work/suite$n.out" 2>&1
     while IFS= read -r line; do
         echo "tsan: FAILED: ${line#*FAILED }" | cut -c1-300

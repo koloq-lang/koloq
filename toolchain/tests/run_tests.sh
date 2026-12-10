@@ -66,7 +66,7 @@ stage() {
 
 # tests/pkg on the native koloq, in both compile modes side by side:
 # the native compiler inside koloq, and the kqc on PATH as a process. The tests are the
-# Koloq programs of tests/pkg/programs, run by nxcheck.
+# Koloq programs of tests/pkg/programs, run by kqsweep.
 pkg_cli() {
     local mode status=0 modes="$PKGCLI_MODES"
     for mode in $modes; do
@@ -74,12 +74,12 @@ pkg_cli() {
     done
     wait
     for mode in $modes; do
-        # A failed case: koloq-check's FAILED line, with the programmed test's own [FAIL] lines.
-        grep -E "^koloq-check: +FAILED|^koloq-check: .*\[(FAIL|ERROR)\]" "$WORK/pkgcli-$mode.out" | head -40 | sed "s/^/  $mode: /"
+        # A failed case: koloq-sweep's FAILED line, with the programmed test's own [FAIL] lines.
+        grep -E "^koloq-sweep: +FAILED|^koloq-sweep: .*\[(FAIL|ERROR)\]" "$WORK/pkgcli-$mode.out" | head -40 | sed "s/^/  $mode: /"
         echo "$mode: $(tail -1 "$WORK/pkgcli-$mode.out")"
         grep -q " passed" <(tail -1 "$WORK/pkgcli-$mode.out") || status=1
     done
-    echo "   (expected: koloq-check: 72 passed (tests/pkg/programs) in each mode run: $modes)"
+    echo "   (expected: koloq-sweep: 72 passed (tests/pkg/programs) in each mode run: $modes)"
     return $status
 }
 
@@ -352,8 +352,8 @@ changed_stages() {
             toolchain/tests/guide/*) echo guide ;;
             toolchain/tests/tutorial/*) echo tutorial ;;
             toolchain/tools/kqprof/*|toolchain/tests/prof/*|vm/src/core/profile.c|vm/include/kqvm/profile.h) echo koloq-prof ;;
-            # The test engine and koloq-check: the gate's sweeps run on them; selfhost builds nxcheck.
-            toolchain/kqtc/check/*|toolchain/tools/kqcheck/*) echo selfhost ;;
+            # The test engine and koloq-sweep: the gate's sweeps run on them; selfhost builds kqsweep.
+            toolchain/kqtc/check/*|toolchain/tools/kqsweep/*) echo selfhost ;;
             tests/pkg/*) echo pkgcli ;;
             tests/lang/core/*) echo corediag coderef tokref ;;
             # The VMs and the gate's own tests: the gate's (run_verification.sh).

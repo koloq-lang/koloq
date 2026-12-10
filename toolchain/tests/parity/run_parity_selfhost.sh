@@ -28,7 +28,7 @@ cd "$REPO_ROOT" || exit 1
 
 NVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
 [ -x "$NVM" ] || { echo "error: the C VM is not built: $NVM (make -C vm)" >&2; exit 1; }
-TOOLS="kqdis kqa kql kqdbg kqdoc kqcldr kqc koloq kqapp kqlsp kqcheck kqmcp kqprof kqrepl"
+TOOLS="kqdis kqa kql kqdbg kqdoc kqcldr kqc koloq kqapp kqlsp kqsweep kqmcp kqprof kqrepl"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/selfhost.XXXXXX")"
 [ "${KEEP_WORK:-0}" = 1 ] && echo "work dir: $WORK" || trap 'rm -rf "$WORK"' EXIT

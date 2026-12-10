@@ -129,20 +129,20 @@ zip, the development kit's **Markdown archive**, read by the MCP server `koloq-m
 (`doc/tools/spec/koloq-mcp/`, 2.21).
 
 ```bash
-koloq-doc markdown --out <FILE> [--root <DIR>]
+koloq-doc markdown --out <FILE> [--repo <DIR>]
 ```
 
 | Argument | Description |
 |----------|-------------|
 | `--out` | The zip to write; `build/build_doc.sh` writes `$KOLOQ_STD_DOC/koloq-doc-md.zip` |
-| `--root` | The Koloq repository (default: `.`) |
+| `--repo` | The Koloq repository (default: `.`) |
 
 - The `.md` files directly in `doc/lang/guide/` and `doc/lang/spec/` are packed, sorted by
   name, as `lang/guide/<file>` and `lang/spec/<file>`; other files and sub-directories are
   not.
 - Every entry of the zip has one fixed time, so the archive is the same bytes at every
   build: `SOURCE_DATE_EPOCH` (seconds) when it is set, else 1980-01-01 00:00 UTC.
-- A missing `doc/lang/guide` or `doc/lang/spec` under `--root` is an error (status 1), and
+- A missing `doc/lang/guide` or `doc/lang/spec` under `--repo` is an error (status 1), and
   nothing is written; a usage error exits with status 2. An option may be shortened to an
   unambiguous prefix of its name (`--ou`), as in `build` and `guides`.
 
@@ -154,13 +154,13 @@ the binary formats) from the sources of the repository; the API reference beside
 is `koloq-doc build`'s. `build/build_doc.sh` runs it.
 
 ```bash
-koloq-doc guides --out <DIR> [--root <DIR>] [--no-highlight]
+koloq-doc guides --out <DIR> [--repo <DIR>] [--no-highlight]
 ```
 
 | Argument | Description |
 |----------|-------------|
 | `--out` | The root directory of the documentation (required) |
-| `--root` | The Koloq repository (default: `.`) |
+| `--repo` | The Koloq repository (default: `.`) |
 | `--no-highlight` | Escape the code blocks without highlighting them |
 
 It prints `koloq-doc: wrote <N> page(s) of guides to <DIR>`; an error is

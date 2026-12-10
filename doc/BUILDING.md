@@ -248,7 +248,7 @@ $KOLOQ_STD_DOC/               its HTML docs
 
 Each tool's heap is the `heap-size` of its `koloq.toml` (`[package]`, koloq specification
 2.2): 2G for the tools that compile in their process (`kqc`, `kql`, `koloq`, `koloq-lsp`,
-`koloq-mcp`, `koloq-prof`, `koloq-repl`), 1G for `koloq-doc`, `kqapp` and `koloq-check`, 512M for the others.
+`koloq-mcp`, `koloq-prof`, `koloq-repl`), 1G for `koloq-doc`, `kqapp` and `koloq-sweep`, 512M for the others.
 `build/build_tools.sh` reads it: the launcher passes it to the VM, and the
 program declares it as its default, so that a tool installed from its `.kqp` has the same
 heap. An explicit size wins over the declared one (`kqvm.md` §1): `KOLOQ_<TOOL>_HEAP_SIZE`
@@ -278,7 +278,7 @@ it free.
 `kqc` stops with `kqc: internal error:` and nothing after it, and `koloq` with
 `file-system operation failed`. Keep the build directory short. The tests do: the gate and
 the relocation check build beside the repository rather than under the temporary directory,
-and `koloq-check` shortens the directory of a case with a long name.
+and `koloq-sweep` shortens the directory of a case with a long name.
 
 What lands where differs from POSIX only by `.exe`, which Windows needs to run a program:
 
@@ -583,7 +583,7 @@ Counts on 2026-11-09, Windows 11 x64:
 | step | Windows x64 | POSIX |
 |---|---|---|
 | native suite | `PASSED` | `PASSED` |
-| native `koloq` | `koloq-check: 66 passed`, in each mode | same |
+| native `koloq` | `koloq-sweep: 66 passed`, in each mode | same |
 | selfhost | every artifact as the build scripts make them | same |
 | profiler (`koloq-prof`, on `kqvm-prof.exe`) | `ok=64 ko=0` | same |
 | C tests (`ctest`) | `ok=33 ko=0` | `ok=33 ko=0` (`make test`; each counts its own system's launcher test) |

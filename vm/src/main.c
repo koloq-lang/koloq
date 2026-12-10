@@ -315,7 +315,7 @@ static int kqvm_run(int argc, char** argv) {
     size_t heap_size = KQVM_DEFAULT_HEAP_SIZE;
     size_t stack_size = KQVM_DEFAULT_STACK_SIZE;
     /* `-l DIR` / `--lib-dir DIR`, repeatable: where `.kqd` libraries are
-     * looked for, as main.c (koloq-check passes it). */
+     * looked for, as main.c (koloq-sweep passes it). */
     enum { KQVM_MAX_LIB_DIRS = 256 };
     const char* lib_dirs[KQVM_MAX_LIB_DIRS];
     size_t lib_dir_count = 0;

@@ -102,7 +102,7 @@ KOLOQ_TOOLS=(
     # The language server: an editor starts it (VS Code: koloq.languageServer).
     "kqlsp tools/kqlsp"
     # The toolchain's test runner: the gate's sweeps.
-    "kqcheck tools/kqcheck"
+    "kqsweep tools/kqsweep"
     # The MCP server for assistants (doc/tools/spec/koloq-mcp/): it compiles in process, as nxc.
     "kqmcp tools/kqmcp"
     # The profiler (doc/tools/spec/koloq-prof/): runs a program on kqvm-prof, reads its profile.
@@ -118,7 +118,7 @@ koloq_names() {
         koloq) echo koloq ;; kqapp) echo kqapp ;; kqc) echo koloq-compile kqc ;; kqa) echo koloq-asm kqa ;;
         kql) echo koloq-link kql ;; kqdis) echo koloq-dis kqdis ;; kqrepl) echo koloq-repl ;; kqlsp) echo koloq-lsp ;;
         kqdbg) echo koloq-dbg ;; kqprof) echo koloq-prof ;; kqdoc) echo koloq-doc ;; kqmcp) echo koloq-mcp ;;
-        kqcheck) echo koloq-check ;; kqcldr) echo koloq-cldr ;; *) echo "" ;;
+        kqsweep) echo koloq-sweep ;; kqcldr) echo koloq-cldr ;; *) echo "" ;;
     esac
 }
 

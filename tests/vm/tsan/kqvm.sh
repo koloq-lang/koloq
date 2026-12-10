@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The VM under ThreadSanitizer, for run.sh: koloq-check runs it in place of nvm.
+# The VM under ThreadSanitizer, for run.sh: koloq-sweep runs it in place of nvm.
 #
 # TSan writes its reports to files of KQ_TSAN_DIR (log_path, one per process), beside a
 # header with the command line and the working directory that name the case. exitcode=0:
-# the program's output and exit status are its own, so koloq-check's verdict still compares
+# the program's output and exit status are its own, so koloq-sweep's verdict still compares
 # them; the step reads the reports for the races.
 real="${KQ_TSAN_NVM:?KQ_TSAN_NVM: the VM to run}"
 dir="${KQ_TSAN_DIR:?KQ_TSAN_DIR: where the reports go}"

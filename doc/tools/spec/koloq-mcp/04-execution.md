@@ -32,7 +32,7 @@ A program run by `koloq_run_snippet`, or by `koloq_debug` on a snippet:
 
 | Limit | Value | Enforced by |
 |---|---|---|
-| time | the call's `timeout_ms`, at most `--run-timeout`; without it, the tool's default, lowered to `--run-timeout` when that is smaller; a `timeout_ms` above `--run-timeout`, or not positive, is an error of the call | `koloq-mcp` ends the program (process kill) when it runs out; `timed_out` |
+| time | the call's `timeout_ms` (milliseconds), at most `--run-timeout` (seconds); without it, the tool's default, lowered to `--run-timeout` when that is smaller; a `timeout_ms` above `--run-timeout`, or not positive, is an error of the call | `koloq-mcp` ends the program (process kill) when it runs out; `timed_out` |
 | heap | `--run-heap`, `64M` by default | `kqvm --heap-size`: the heap does not grow past it; exhausting it is a fault of the program (2.4 rule 4) |
 | outputs | 64 KiB each, `stdout` and `stderr` | `koloq-mcp` keeps reading, so that the program never blocks on a full pipe, and drops the rest; `truncated` |
 | *deviation* | the outputs are cut after 65,536 characters, not bytes; a run ended by its time limit has empty outputs (`process.Command.output_timeout` keeps none); the whole output is read before it is cut | `koloq-mcp` |

@@ -215,9 +215,9 @@ if [ "$ACTION" != api ]; then
     if [ "$(sed -n 's/^status = //p' "$REPO_ROOT/VERSION")" = release ]; then
         ref="b$(sed -n 's/^build = //p' "$REPO_ROOT/VERSION")"
     fi
-    "$NXDOC" guides --root "$REPO_ROOT" --out "$KOLOQ_STD_DOC" --source-url "https://github.com/koloq-lang/koloq/blob/$ref"
+    "$NXDOC" guides --repo "$REPO_ROOT" --out "$KOLOQ_STD_DOC" --source-url "https://github.com/koloq-lang/koloq/blob/$ref"
     echo "==> The Markdown archive ($NXDOC markdown)"
-    "$NXDOC" markdown --root "$REPO_ROOT" --out "$KOLOQ_STD_DOC/koloq-doc-md.zip"
+    "$NXDOC" markdown --repo "$REPO_ROOT" --out "$KOLOQ_STD_DOC/koloq-doc-md.zip"
     echo "==> The skills (doc/skills -> skills/)"
     rm -rf "${KOLOQ_STD_DOC:?}/skills"
     mkdir -p "$KOLOQ_STD_DOC/skills"
