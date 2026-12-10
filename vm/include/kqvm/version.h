@@ -5,7 +5,7 @@
 
 /* The toolchain version `kqvm --version` prints. Written by build/version.sh
  * from VERSION at the root of the repository: do not edit it by hand. */
-#define KQVM_VERSION "1.0.0-rc.2+b35.dev (build 35, dev)"
+#define KQVM_VERSION "1.0.0-rc.2+b35 (build 35)"
 /* The ABI identity a binary must carry (doc/format/kqx.md): the version and the format revision. */
 #define KQVM_ABI "1+f8;1.0.0-rc.2"
 
