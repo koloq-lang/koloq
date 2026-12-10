@@ -49,7 +49,7 @@ The tools fall in six groups:
 - **applications**, built packages as `kqapp` handles them (`kqapp` specification):
   `kqapp_info`, `kqapp_verify`, `kqapp_run`.
 
-**Not offered**: `kqapp install`, `upgrade`, `uninstall` — they change the commands of the
+**Not offered**: `kqapp install`, `update`, `uninstall` — they change the commands of the
 person's machine, which is that person's act, not an assistant's; `koloq publish`,
 `release`, `index check` and the commands that write outside the project or the caches.
 

@@ -38,7 +38,7 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
 | 6.25 | `pack` | make the built package, a `.kqp` (chapter 9) |
 | 6.26 | `verify-build` | check that a `.kqp` comes from its sources: rebuild it and compare |
 | 6.27 | `key` | make a signing key |
-| 6.28–6.30 | — | installing, uninstalling, upgrading: `kqapp` (its spec 2.3 to 2.6) |
+| 6.28–6.30 | — | installing, uninstalling, updating: `kqapp` (its spec 2.3 to 2.6) |
 | 6.31 | `index check` | check an index, or a pull request to one (5.10) |
 | 6.32 | `profile` | build and run the program under the profiler |
 | 6.33 | `skills` | the kit's skills, linked into the directories coding agents read |
@@ -1043,11 +1043,11 @@ package's own checksum.
 ## 6.18 `koloq gc`
 
 ```
-koloq gc [--yes] [--home <dir>]
+koloq gc [--dry-run] [--home <dir>]
 ```
 
 Removes from the store (5.2) what no project on this machine uses. It needs no project.
-Without `--yes`, it only lists what it would remove.
+With `--dry-run`, it only lists what it would remove.
 
 **What is kept.** Every lock write records, in `<home>/refs/`, which store entries the
 lock names (5.2). An entry of `store/` or of the build cache stays while a ref names it
@@ -1058,12 +1058,12 @@ libraries staying in the build entry they seeded. A ref whose lock no longer exi
 it keeps nothing. A git or index clone stays while a ref names its URL; a ref of the
 older format keeps every clone.
 
-**Steps.** Lists, then with `--yes` removes: the source and build entries no ref keeps,
+**Steps.** Removes (with `--dry-run`, only lists): the source and build entries no ref keeps,
 the built packages no ref keeps (`  would remove kqp     <dir>`: the archive beside it
 goes with it), the clones no ref keeps, the API views of koloq-lsp (`tmp/kqlsp-api/<h>/`,
 `  would remove view    <dir>`: a cache koloq-lsp writes again when needed, H.2), and the stale
 refs. Prints one line per item, then `Would remove <n> store entries, <k> project(s) still
-referenced (pass --yes to actually delete)` or `Removed …`; `<n>` counts the source, build
+referenced (dry run: nothing removed)` with `--dry-run`, else `Removed …`; `<n>` counts the source, build
 and built-package entries. The rest of `tmp/` is not collected. Status 0.
 
 **Tested by** `T/gc_clones`, `NT/gc_test.kq`.
@@ -1127,7 +1127,7 @@ are refused.
 
 ```
 koloq clean [--profile <name> | --release] [--doc] [--meta] [-p <member>]
-            [--dry-run] [--yes] [--target-dir <dir>] [global options]
+            [--dry-run] [--data] [--target-dir <dir>] [global options]
 ```
 
 Removes what koloq generated in the project. Everything there can be built again (7.2.3);
@@ -1159,10 +1159,10 @@ root, contains it, or is the user's home directory; a redirected one must hold t
 
 **Run-time data.** `data/` holds what `koloq run` programs wrote (6.12). When the
 selection includes a `data/<name>/` that holds files, `clean` warns and lists them
-(`warning: run-time data will be removed:`, then `  <path> (<size>)`), then: with `--yes`
+(`warning: run-time data will be removed:`, then `  <path> (<size>)`), then: with `--data`
 goes on; on a terminal asks `Remove it too? [y/N] ` and stops, removing nothing, unless
 the answer is `y` or `yes`; otherwise fails (`clean would remove run-time data — pass
---yes`), removing nothing.
+--data`), removing nothing.
 
 **Output.** One line per entry removed, `Removed <path> (<size>)`; `Nothing to clean`
 when nothing of the selection exists. With `--dry-run`, `Would remove <path> (<size>)`,
@@ -1525,7 +1525,7 @@ A verdict: it writes nothing in the project, and the work directory is removed.
 
 ```
 koloq key new <file> [global options]
-koloq key show <file> [global options]
+koloq key info <file> [global options]
 ```
 
 A signing key (9.7 rule 3).
@@ -1534,25 +1534,25 @@ A signing key (9.7 rule 3).
   PEM, PKCS#8 (9.7 rule 3), readable by its owner only (mode 0600; on Windows, the file's
   default rights), refusing a file that exists. Prints the public key, `ed25519:<hex>`,
   the text a manifest's or an index's `signer` gives.
-- `key show <file> [--pem]`: prints the public key of the private key in `<file>` (a key
+- `key info <file> [--pem]`: prints the public key of the private key in `<file>` (a key
   OpenSSL made is read as well); with `--pem`, as a `PUBLIC KEY` PEM block.
 
 The private key never leaves the file: `koloq` neither prints it nor copies it.
 
 **Tested by** `T/kqp_trust` (`test_keys_in_pem`).
 
-## 6.28 `koloq install`, 6.29 `uninstall`, 6.30 `upgrade`: `kqapp`
+## 6.28 Installing, 6.29 uninstalling, 6.30 updating: `kqapp`
 
 Installing the programs of a built package as the user's own
-commands, listing, upgrading and uninstalling them are `kqapp install`, `kqapp list`,
-`kqapp upgrade` and `kqapp uninstall` (`kqapp` spec 2.3 to 2.6). The section numbers stay,
+commands, listing, updating and uninstalling them are `kqapp install`, `kqapp list`,
+`kqapp update` and `kqapp uninstall` (`kqapp` spec 2.3 to 2.6). The section numbers stay,
 so that what refers to them still finds this note.
 
-## 6.29 `koloq uninstall`
+## 6.29 Uninstalling
 
 See 6.28.
 
-## 6.30 `koloq upgrade`
+## 6.30 Updating
 
 See 6.28.
 
@@ -1687,7 +1687,7 @@ program's output and arguments its own; a sampled line found in its own package'
 koloq skills install [--user | --project] [--target claude|agents|all] [--copy] [global options]
 koloq skills check   [--user | --project] [--target …]
 koloq skills list    [--user | --project] [--target …]
-koloq skills remove  [--user | --project] [--target …]
+koloq skills uninstall [--user | --project] [--target …]
 ```
 
 The kit ships the skills of an agent that writes Koloq (the repository's `doc/skills/`,
@@ -1730,13 +1730,13 @@ visible there. The command calls no model.
    `.koloq-skill`; and a file `install --project` wrote, by its content, unchanged.
 7. **`list`** prints the kit's skills with the first sentence of their description, then
    the directories where they are installed and how many.
-8. **`remove`** removes the links and copies `install` made (a link alone, never what it
+8. **`uninstall`** removes the links and copies `install` made (a link alone, never what it
    points to), then the skills directory and its parent when they are left empty; with
    `--project`, the files of rule 4 whose content is still what `install` wrote. Nothing
    else.
 
 **Tested by** `T/skills`: links for the user in both targets, `check`, `list`, `install` again,
-`remove` with the empty directories; one target, an entry of the user's under a kit's name
+`uninstall` with the empty directories; one target, an entry of the user's under a kit's name
 skipped and kept; `--copy` and its mark, then a kit changed (a skill edited, one gone, one
 new) reported by `check`; a link to another kit; `--project` with its files, a user's
 `AGENTS.md` and an edited `CLAUDE.md` kept; `env doctor`'s `skills` problems; the errors.

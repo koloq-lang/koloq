@@ -201,7 +201,7 @@ skills, there are none. Every tool's result is also sent as `structuredContent`.
 | `kqapp_verify` | checks a `.kqp` (files, signature, programs, whether it runs on this runtime) |
 | `kqapp_run` | runs a program of an application once, its data in a temporary directory |
 
-Not offered: `kqapp install`, `upgrade` and `uninstall` — they change the commands of your
+Not offered: `kqapp install`, `update` and `uninstall` — they change the commands of your
 machine, which is your act, not an assistant's — nor `koloq publish`, `release` or anything
 that writes outside the project and the caches.
 

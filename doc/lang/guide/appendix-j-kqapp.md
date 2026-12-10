@@ -1,6 +1,6 @@
 # Appendix J — kqapp (Installing and Running Applications)
 
-> **Status (2026-11-05):** works — `run`, `install`, `list`, `upgrade`, `uninstall`,
+> **Status (2026-11-05):** works — `run`, `install`, `list`, `update`, `uninstall`,
 > `verify`, `info`, `search`, and indexes read over HTTPS without `git`. The
 > specification is
 > [`doc/tools/spec/kqapp`](../../tools/spec/kqapp/README.md).
@@ -11,7 +11,7 @@ Koloq runtime. kqapp:
 
 - **runs** an application once, from a file, a URL, a GitHub release or a package index;
 - **installs** its programs as your own commands, with the settings you give them;
-- **lists**, **upgrades** and **uninstalls** what you installed;
+- **lists**, **updates** and **uninstalls** what you installed;
 - **checks** an archive before you trust it: who signed it, what it needs.
 
 Three tools share the work, each for its own reader:
@@ -27,7 +27,7 @@ Contents:
 - [J.1 Tutorial: install an application and run it](#j1-tutorial-install-an-application-and-run-it)
 - [J.2 Concepts](#j2-concepts)
 - [J.3 Running an application once](#j3-running-an-application-once)
-- [J.4 Installing, upgrading, uninstalling](#j4-installing-upgrading-uninstalling)
+- [J.4 Installing, updating, uninstalling](#j4-installing-updating-uninstalling)
 - [J.5 Before you trust an application: `search`, `info` and `verify`](#j5-before-you-trust-an-application-search-info-and-verify)
 - [J.6 Package indexes, public and private](#j6-package-indexes-public-and-private)
 - [J.7 Command reference](#j7-command-reference)
@@ -84,13 +84,13 @@ note: add ~/.koloq/bin to your PATH
 $ zlogcat --follow app.log
 ```
 
-**5. Later**, see what changed and upgrade:
+**5. Later**, see what changed and update:
 
 ```
 $ kqapp list
 zlog 1.4.3  zlogcat  (sha256:7d21…)  -> 1.4.5 available
-$ kqapp upgrade
-    Upgraded zlog 1.4.3 -> 1.4.5
+$ kqapp update
+     Updated zlog 1.4.3 -> 1.4.5
 ```
 
 ---
@@ -180,15 +180,15 @@ debug an application.
 
 ---
 
-## J.4 Installing, upgrading, uninstalling
+## J.4 Installing, updating, uninstalling
 
 ```bash
 $ kqapp install zlog@1.4 --index acme --env ZLOG_LEVEL=debug
 $ kqapp install ./zlog-tools-0.3.0.kqp --program zlogcat     # one program only
 $ kqapp list
 $ kqapp list --json
-$ kqapp upgrade                  # every installed application, from where it came
-$ kqapp upgrade zlog
+$ kqapp update                  # every installed application, from where it came
+$ kqapp update zlog
 $ kqapp uninstall zlog
 ```
 
@@ -196,20 +196,20 @@ $ kqapp uninstall zlog
   which runs it with `kqvm` — kqapp is not involved at each start. The launcher checks the
   runtime's ABI identity and the required variables, then starts the program.
 - **Your settings** (`--env`, `--env-file` read once, `--heap-size`, `--stack-size`,
-  `--workers`) are written into the launcher and kept by `upgrade`. A secret's value is
+  `--workers`) are written into the launcher and kept by `update`. A secret's value is
   never written: give `--secret` a *reference* to it instead (below), or set it in the
   environment that runs the program.
 - **Floating or pinned.** Installed from an index by name, or from `github:<owner>/<repo>`
-  without a tag, an application follows new versions (`upgrade`). Installed from a file,
+  without a tag, an application follows new versions (`update`). Installed from a file,
   an URL of a file (`https://`, `ssh://`, `oci://`), an OCI layout or a tag, it is pinned. An index read over SSH
   (J.6) is an index, and a delivery folder (below) follows its newest archive: what comes
   from them follows new versions.
-- **The same signer.** An upgrade must be signed by the key the first installation had;
+- **The same signer.** An update must be signed by the key the first installation had;
   `--force` accepts a new one and says so.
-- **Safe switch.** `upgrade` installs the new version beside the old one, checks it, then
+- **Safe switch.** `update` installs the new version beside the old one, checks it, then
   moves the launchers. If anything fails, the old version keeps working.
 - **A new runtime.** After a toolchain update, `kqapp list` shows `(toolchain changed:
-  …)`; `kqapp upgrade` takes the version built for the new runtime, if the author
+  …)`; `kqapp update` takes the version built for the new runtime, if the author
   published one.
 - **Going back**: `kqapp install zlog@=1.4.0 --force`.
 - **Your data** (`appdata`) are never removed, even by `uninstall`.
@@ -246,14 +246,14 @@ $ kqapp install notes --secret DATABASE_URL=env:NOTES_DB                        
   notes 1.0.0: DATABASE_URL (secret) not found: not in the environment, and the command of its reference failed (status 1)
   ```
 - `kqapp run --secret` takes the same references, for one run; `--print` shows
-  `DATABASE_URL=<secret: command>` without looking it up. `upgrade` keeps the references;
+  `DATABASE_URL=<secret: command>` without looking it up. `update` keeps the references;
   `install --force` replaces them.
 - The VS Code extension still asks for a secret at each run, in a masked input.
 
 ### A delivery folder over SSH
 
 With no index, a folder on a machine you reach over SSH can hold the archives of each new
-version, and `kqapp upgrade` follows it. The folder is trusted by **the key that signs the
+version, and `kqapp update` follows it. The folder is trusted by **the key that signs the
 archives**, never by a checksum: a checksum holds for one archive, the key for every
 version to come.
 
@@ -268,17 +268,17 @@ On each machine that runs it, the public key given once:
 
 ```bash
 $ kqapp install ssh://build-01/srv/dist/zlog/ --signer ed25519:3f9c…
-$ kqapp upgrade zlog                  # later: the folder read again, the same key required
+$ kqapp update zlog                  # later: the folder read again, the same key required
 $ kqapp install ssh://build-01/srv/dist/ --package zlog --signer ed25519:3f9c…   # a shared folder
 ```
 
 - **What is chosen**: the archives named as `koloq pack` names them
   (`zlog-1.5.0.kqp`, `zlog-1.5.0-debug.kqp` for `--profile debug`), the highest
-  version first, each downloaded until one is built for your runtime. `upgrade` takes
+  version first, each downloaded until one is built for your runtime. `update` takes
   only a version above the one installed.
-- **Several packages** in one folder: `--package` names yours; `upgrade` remembers it.
+- **Several packages** in one folder: `--package` names yours; `update` remembers it.
 - **The key is required**, and the archive chosen must be signed by it. A new key stops
-  `upgrade`: `kqapp install ssh://…/ --signer <new key> --force` trusts it. SSH proves the
+  `update`: `kqapp install ssh://…/ --signer <new key> --force` trusts it. SSH proves the
   machine, not who built the archive.
 - **Without an index**: no withdrawn versions, no requirement (`zlog@1.4`), no `search`.
   To go back to a version, install its file, pinned:
@@ -297,7 +297,7 @@ $ kqapp install oci://localhost:5000/acme/zlog:1.4.0 --signer ed25519:3f9c…
 ```
 
 - **The tag is the version**: an address names one, and is pinned; the registry is not
-  an index (no search, no withdrawn versions), so `upgrade` does not list its tags.
+  an index (no search, no withdrawn versions), so `update` does not list its tags.
   Publish to an index whose `urls` name the registry to follow new versions.
 - **The build**: under the tag, one archive per runtime and profile; kqapp takes the one
   of your runtime and of `--profile`.
@@ -430,7 +430,7 @@ require-signature = true
 signers           = ["ed25519:3f9c…"]
 ```
 
-then `kqapp install zlog --index build`, and `kqapp upgrade` reads it again. The archives the
+then `kqapp install zlog --index build`, and `kqapp update` reads it again. The archives the
 index names may be there too, as `ssh://` URLs, or anywhere over HTTPS. On the command line,
 `--index ssh://deploy@dist.acme.com/srv/koloq-index/` does the same. The checkout follows the
 index's branch with a `post-receive` hook of the repository you publish to:
@@ -465,7 +465,7 @@ Global options, on every command: `--home <dir>`, `--index <name | url>`, `--off
 | `kqapp run <app> [-- <args>]` | Run a program of an application once. `<app>`: a file, an `https://`, `ssh://` or `oci://` URL, an `oci-layout:` address, a delivery folder `ssh://…/`, `github:<owner>/<repo>[@<tag>]`, or `<name>[@<req>]` of an index. `--checksum` / `--signer` for a URL or a release, `--signer` for a folder (`--package` in a folder of several); `--program`, `--profile`, `--env`, `--env-file`, `--secret`, `--data`, `--temp-data`, `--heap-size`, `--stack-size`, `--workers`; `--print [--json]` shows the command instead. |
 | `kqapp install <app>` | Install its programs as your commands: `--checksum` / `--signer`, `--package`, `--program` (repeatable), `--profile`, `--env`, `--env-file`, `--secret`, the VM options, `--force`, `--root`. |
 | `kqapp list [--json]` | What is installed, newer versions, a runtime that changed. |
-| `kqapp upgrade [<name>…]` | Move installed applications to their newest version, keeping their settings; `--force` trusts a new signer. |
+| `kqapp update [<name>…]` | Move installed applications to their newest version, keeping their settings; `--force` trusts a new signer. |
 | `kqapp uninstall <name>…` | Remove them; their data stay. |
 | `kqapp search [<pattern>] [--all] [--profile <p>] [--json]` | The applications of the index that run here: name, version, description. |
 | `kqapp info <app> [--json \| --sbom]` | Versions for this runtime, signers, programs, the variables and C libraries it needs; `--sbom` its bill of materials (CycloneDX), whole. `--checksum` / `--signer`, `--package`, `--profile` as for `run`. |
@@ -503,7 +503,7 @@ interrupted; with `run`, the program's own status.
 
 **`zlog 1.4.0: built for koloq-1.0.0-beta.1, this runtime is koloq-1.0.0-beta.2: take a .kqp built for it`**
 The archive was built by another toolchain. Take the version built for yours
-(`kqapp upgrade zlog`, or `kqapp info zlog` to see which exist).
+(`kqapp update zlog`, or `kqapp info zlog` to see which exist).
 
 **`zlog@1.4: no version with a .kqp for koloq-1.0.0-beta.2 (1.4.0 is for koloq-1.0.0-beta.1)`**
 The author has not published a build for your runtime yet.
@@ -551,9 +551,9 @@ Two applications provide a command of the same name: uninstall one, or `--force`
   descriptions, and reads at most 50 files.
 - **One user.** kqapp installs for your account; system services, several services together
   and several machines are `kqdeploy`'s.
-- **No automatic upgrade**, by design: nothing runs in the background.
+- **No automatic update**, by design: nothing runs in the background.
 - **A delivery folder over SSH** has no withdrawn versions, no requirement and no `search`,
-  and `list` does not read it for newer versions: `upgrade` does.
+  and `list` does not read it for newer versions: `update` does.
 - **The Windows launcher** (`<program>.exe` with its `<program>.launch`) leaves the runtime's
   ABI identity to the VM, and does not check a `file:` secret's permissions. A `command:`
   secret runs under `cmd.exe`, its input closed.

@@ -3,7 +3,7 @@
 **Status: implemented (`T/kqp_run`, `T/kqp_install`, `T/kqp_download`, `T/kqp_auth`,
 `T/kqp_trust`, `T/app_index`), the references of secrets (2.3, 3.5), the
 index's paths and the official index's base (4.1, 4.2) included.** This specification defines what `kqapp`
-does: the tool that installs, runs, upgrades, uninstalls and verifies a **Koloq
+does: the tool that installs, runs, updates, uninstalls and verifies a **Koloq
 application** — a built package (`.kqp`) that has a program — on a machine that has the
 Koloq runtime. Its user guide is the guide's chapter on `kqapp`; where the two disagree,
 this specification is right.
@@ -16,7 +16,7 @@ dependencies, builds, tests, `pack`, publishing, the index's checks, `verify-bui
 | Tool | For | Does |
 |---|---|---|
 | `koloq` | the developer | packages: dependencies, builds, tests, `pack`, `publish`, `index check`, `verify-build` |
-| `kqapp` | the user of an application | install, run, list, upgrade, uninstall, verify, `info` |
+| `kqapp` | the user of an application | install, run, list, update, uninstall, verify, `info` |
 | `kqdeploy` | operations | services, stages, secrets, several machines |
 
 The formats `kqapp` reads are `koloq`'s, defined once in its specification and not
@@ -28,7 +28,7 @@ downloading and credentials (`koloq` 5.7, 5.8), whom a built package must be sig
 | # | Chapter | Status |
 |---|---|---|
 | 1 | [Concepts and conventions](01-concepts.md): an application, the runtime, the home and the installation root, global options, output and exit statuses | implemented |
-| 2 | [Commands](02-commands.md): `run`, `install`, `list`, `upgrade`, `uninstall`, `verify`, `info`, `search` | implemented |
+| 2 | [Commands](02-commands.md): `run`, `install`, `list`, `update`, `uninstall`, `verify`, `info`, `search` | implemented |
 | 3 | [Running an application](03-running.md): the VM, the environment, secrets, the VM's options, resources, C libraries, the launcher | implemented |
 | 4 | [The index over HTTPS](04-index.md): the HTTPS view of an index, its base, the cache, offline | implemented |
 | 5 | [Environment and files](05-environment.md): variables, `config.toml`, `install.toml`, the cache | implemented |

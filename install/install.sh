@@ -162,7 +162,9 @@ case "$ACTION" in
         [ -d "$TOOLCHAINS/$ARG" ] || fail "version $ARG is not installed (--list)"
         cur="$(current_version)"
         if [ "$cur" = "$ARG" ]; then
-            "$TOOLCHAINS/$ARG/bin/koloq" skills remove --user >/dev/null 2>&1 || true
+            # A version older than the rename of `remove` only knows the old name.
+            "$TOOLCHAINS/$ARG/bin/koloq" skills uninstall --user >/dev/null 2>&1 ||
+                "$TOOLCHAINS/$ARG/bin/koloq" skills remove --user >/dev/null 2>&1 || true
             for link in "$BIN"/*; do
                 [ -L "$link" ] && rm -f "$link"
             done

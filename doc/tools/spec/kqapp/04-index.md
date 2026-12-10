@@ -9,7 +9,7 @@ opens.** `kqapp` reads an index (`koloq` 5.4) without `git`: over HTTPS, or over
 
 1. One file per package: `<name>.toml`, at its path in the index (`koloq` 5.4 rule 8:
    `zl/og/zlog.toml`) (its versions, their `[[versions.kqp]]`, `yanked`:
-   `koloq` 5.4 rule 1). `run`, `install`, `upgrade`, `list` and `info` need nothing else;
+   `koloq` 5.4 rule 1). `run`, `install`, `update`, `list` and `info` need nothing else;
    `search` reads `names` too (2.9). `index.toml` (`koloq` 5.4 rule 6) binds the index's
    publishers, not its readers: it is not read, the machine's policy being
    `config.toml`'s (rule 4 of 4.2).

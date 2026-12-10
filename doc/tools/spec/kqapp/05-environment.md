@@ -7,7 +7,7 @@
 | Variable | Read by | Meaning |
 |---|---|---|
 | `KOLOQ_HOME` | every command | the home (1.3); `--home` takes priority |
-| `KOLOQ_INSTALL_ROOT` | `install`, `list`, `upgrade`, `uninstall` | the installation root (1.3); `--root` takes priority; default `~/.koloq`, not `KOLOQ_HOME` |
+| `KOLOQ_INSTALL_ROOT` | `install`, `list`, `update`, `uninstall` | the installation root (1.3); `--root` takes priority; default `~/.koloq`, not `KOLOQ_HOME` |
 | `KOLOQ_INDEX_URL` | every command that reads an index | the index (4.2); `--index` takes priority |
 | `KOLOQ_HTTP_TIMEOUT`, `KOLOQ_MAX_DOWNLOAD`, `KOLOQ_MAX_UNPACKED` | every download, every archive opened | the time limits, the size limit and the unpacked size limit of `koloq` 5.7 rules 5 and 6 |
 | `KOLOQ_SSH_TIMEOUT` | every `ssh://` download | the time limit to connect, in seconds (`koloq` 5.7 rule 10) |
@@ -104,7 +104,7 @@ ZLOG_TOKEN = "command:secret-tool lookup app zlog"
    name when it was given one (the configuration may move its base), else by its base.
 2. **A delivery folder**: `origin` is the folder (`ssh://…/`), `profile` the profile it
    is read in, `signer` the key every new version must have (2.5 rule 2); the package is
-   `name`, which `upgrade` gives as `--package`, the folder may hold others.
+   `name`, which `update` gives as `--package`, the folder may hold others.
 3. `[secrets]`: for each secret given by `--secret`, its
    reference as it was given (3.5 rule 2); never a value.
 4. Installations made by `koloq install` before `kqapp` are not converted (before 1.0,

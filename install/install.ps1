@@ -253,7 +253,11 @@ if ($Uninstall) {
     $cur = Get-CurrentVersion
     if ($cur -eq $Uninstall) {
         $koloq = Join-Path $dir 'bin\koloq.exe'
-        if (Test-Path -LiteralPath $koloq) { & $koloq skills remove --user *> $null }
+        if (Test-Path -LiteralPath $koloq) {
+            # A version older than the rename of `remove` only knows the old name.
+            & $koloq skills uninstall --user *> $null
+            if ($LASTEXITCODE -ne 0) { & $koloq skills remove --user *> $null }
+        }
         Convert-Bin
         Remove-Junction $Link
         Remove-Item -LiteralPath $CurrentFile -Force

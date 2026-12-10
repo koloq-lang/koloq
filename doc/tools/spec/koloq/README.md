@@ -25,7 +25,7 @@ The implementation is the native `koloq` (`toolchain/tools/koloq`, library
 `license` required, never deleted. `koloq` and `kqapp` take it as the default index.
 
 **Applications are `kqapp`'s** ([its specification](../kqapp/README.md)): running and
-installing a built package — `run --kqp` (6.12.2), `install`, `uninstall`, `upgrade` (6.28
+installing a built package — `run --kqp` (6.12.2), `install`, `uninstall`, `update` (6.28
 to 6.30), `verify` of an archive and the rules of a run (9.12) — each of these sections a
 note pointing at `kqapp`. `koloq` is the development tool: checking a built package against
 its sources is `verify-build` (6.26) and `index check --verify-build` (6.31).

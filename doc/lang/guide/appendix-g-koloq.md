@@ -812,7 +812,7 @@ and koloq uses that to keep development away from the user's real files:
 So a development run starts from the shipped defaults and never touches what the program
 wrote for the user, a test always starts from nothing (it writes or seeds what it needs),
 and the data written while developing sit in `target/<profile>/data/`, which `koloq clean`
-removes only after a confirmation that lists them (`--yes` outside a terminal).
+removes only after a confirmation that lists them (`--data` outside a terminal).
 
 ### Global libraries: what a project takes from the machine
 
@@ -1126,7 +1126,7 @@ together — is `kqdeploy`'s, which takes `.kqp` as its input.
 ### Running and installing a built package
 
 Running someone's application, or installing it as one of your commands, is **kqapp**'s:
-`kqapp run zlog@1.4`, `kqapp install zlog@1.4`, `kqapp list`, `kqapp upgrade`
+`kqapp run zlog@1.4`, `kqapp install zlog@1.4`, `kqapp list`, `kqapp update`
 ([Appendix J](appendix-j-kqapp.md)). It needs only the Koloq runtime — `kqvm`, `kqapp`
 and the standard library's data files — not this toolchain. koloq builds, packs and
 publishes the archives kqapp takes.
@@ -1919,10 +1919,10 @@ language server reads its imports from the same directories (appendix H.2). It w
 fetches nothing from the network (like `lock --check`, it may fill the store from the
 local clones of `~/.koloq/git`).
 
-**`koloq gc [--yes]`** removes from the store what no known project's lock uses any
+**`koloq gc [--dry-run]`** removes from the store what no known project's lock uses any
 more: sources, compiled dependencies, built packages (`.kqp`), and the git and index clones
-they came from, plus the API views koloq-lsp keeps as a cache. "Known" means a project in which koloq wrote a lock on this machine. Without
-`--yes`, it only reports what it would remove.
+they came from, plus the API views koloq-lsp keeps as a cache. "Known" means a project in which koloq wrote a lock on this machine. With
+`--dry-run`, it only reports what it would remove.
 
 **`koloq clean`** deletes what koloq generated: the target directory and `.koloq/`
 (never the sources, `koloq.lock`, `vendor/` or the store). `--profile <name>` /
@@ -1931,16 +1931,16 @@ they came from, plus the API views koloq-lsp keeps as a cache. "Known" means a p
 objects, resources, descriptors, tests, data, fingerprint, and its `artifacts.toml`
 entries). `--dry-run` lists what would go, with sizes. It refuses the project itself and
 a redirected target directory a build did not tag (`CACHEDIR.TAG`). The programs' data
-(`data/`) goes only after a confirmation — asked on a terminal, `--yes` otherwise.
+(`data/`) goes only after a confirmation — asked on a terminal, `--data` otherwise.
 
-**`koloq skills install|check|list|remove`** makes the skills the kit ships for coding
+**`koloq skills install|check|list|uninstall`** makes the skills the kit ships for coding
 agents (`$KOLOQ_STD_DOC/skills/`: `koloq-project`, `koloq-syntax`, `koloq-pitfalls`...) visible to
 them: a link per skill in `~/.claude/skills/` (Claude Code) and `~/.agents/skills/` (the
 Agent Skills format), or with `--project` in the project's, with a `CLAUDE.md`, an
 `AGENTS.md` and a `.mcp.json` declaring `koloq-mcp` when they do not exist (appendix K).
 `--target claude|agents` narrows it to one; where a link cannot be made (Windows without the
 right to), or with `--copy`, the skills are copied. `check` says what no longer matches the
-kit (`env doctor` too); `remove` takes away only what `install` made. The command calls no
+kit (`env doctor` too); `uninstall` takes away only what `install` made. The command calls no
 model: it places files.
 
 ### Releasing
@@ -1976,7 +1976,7 @@ builds a library cannot be packed with a `path` dependency, a `.kqp` dependency 
 a file, or a global library: whoever uses it could not resolve them. `--message-format
 json` reports the archive as an `artifact` event.
 
-`--sign <key>` signs it (`koloq key new <file>` makes a key, `koloq key show <file>`
+`--sign <key>` signs it (`koloq key new <file>` makes a key, `koloq key info <file>`
 prints its public key, `--pem` as a PEM block; [Built packages](#built-packages-kqp), *Trust*). **`koloq
 verify-build <file.kqp> [--signer <key>] [--source <dir>]`** checks an archive: its files,
 its signature, and that its sources give the same `lib/` and `bin/`; `kqapp verify`
@@ -2412,7 +2412,7 @@ That version is released. Release the next one (`koloq release patch`).
 
 **`conflicting major versions required: 1.4.0 and 2.0.0`**
 Two packages of your graph need different major versions of the same package. Align
-them: upgrade the one on the old major, or pin an older version of the one that
+them: update the one on the old major, or pin an older version of the one that
 moved.
 
 **`required from two different sources`**
