@@ -164,18 +164,18 @@ reference to a function, called with `callr` ([14.4](14-calls.md#144-callr-a-fun
 ### Function values: `fnobj`
 
 A function value of the language -- a closure: its environment and its code -- is stored as the
-tuple `__nx_funcobj`, the same for every signature. Where a type holds one, its member is
+tuple `__kq_funcobj`, the same for every signature. Where a type holds one, its member is
 written with the value's signature:
 
 ```kqa
 .type
-    __nx_funcobj : tuple<ptr, int64>
+    __kq_funcobj : tuple<ptr, int64>
     Rule  : struct { name : string, check : fnobj(int32) -> bool }
     Steps : array<fnobj(int32) -> int32, 0>
 ```
 
 `fnobj(T, ...) -> R` goes where a member's type goes -- a field, an array's element, a tuple's
-element, a variant's arm -- and stands for `__nx_funcobj` (declared in `.type`, or made by the
+element, a variant's arm -- and stands for `__kq_funcobj` (declared in `.type`, or made by the
 assembler when it is not). The signature goes into the object's block `fsig`
 ([`kqo.md`](../../format/kqo.md) §10.4): a `FUNCTION` type named `fnobj(int32)->bool`, the one a
 `.type` line of that name declares (`kqdis` lists it so), or a new one. `fn(...)` keeps its sense:

@@ -49,7 +49,7 @@ var ps = s.trim().split(", ")    // ["Hello", "World"]
 
 ## 49.2 Array Methods
 
-Every array receives these via `export extension<nx_array : A isfrom array<T>> { ... }`
+Every array receives these via `export extension<kq_array : A isfrom array<T>> { ... }`
 — including fixed-size arrays (`array<T, N>`):
 
 | Method | Signature | Description |
@@ -81,7 +81,7 @@ single-pass concatenation in the runtime (not an O(N²) `+`-loop). `string`'s
 ### 49.2.1 Dynamic Array Methods (`array<T, 0>`)
 
 Dynamic arrays (declared with size `0`) get mutating methods, via
-`export extension<nx_array : A isfrom array<T,0>> { ... }`. All of these are marked
+`export extension<kq_array : A isfrom array<T,0>> { ... }`. All of these are marked
 `var` — see [Mutating Methods](35-mutating-methods.md):
 
 | Method | Signature | Description |
@@ -120,7 +120,7 @@ its body needs the operator.
 
 ## 49.3 Map Methods
 
-Maps receive these via `export extension<nx_map : M isfrom map<K,V>> { ... }`:
+Maps receive these via `export extension<kq_map : M isfrom map<K,V>> { ... }`:
 
 | Method | Signature | Description |
 |---|---|---|

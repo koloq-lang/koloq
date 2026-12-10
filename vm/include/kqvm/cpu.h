@@ -708,7 +708,7 @@ uint64_t kqvm_cpu_new_class_instance(kqvm_cpu_t* cpu, kqvm_type_id_t class_id);
  * `pointer<T>` -- a register never holds the bytes of a T -- and for a
  * reference type (class, array, string, map...) it is T itself, the
  * language having no other value of a T than its object's address. A
- * program that registers no `pointer<T>` (hand-written NXA) keeps the tag
+ * program that registers no `pointer<T>` (hand-written KQA) keeps the tag
  * T: the consumers accept both forms. Here, not
  * static to cpu.c, since the frame-register VM's `newobj` (src/core) tags
  * its slots the same way. */
@@ -792,7 +792,7 @@ enum { KQVM_COPY_PLAIN = 0, KQVM_COPY_CLONE = 1, KQVM_COPY_MOVE = 2, KQVM_COPY_F
  * value; the VM judges what they hide -- a subclass reached through its base, an interface, a
  * reflection box. kqvm_portable_kind gives the kind of a value by its type (KQVM_HELD_PLAIN for
  * anything the table allows everywhere); kqvm_portable_refuses says whether `op` refuses that kind.
- * A function value stored as the tuple `__nx_funcobj` is KQVM_HELD_FUNCTION too: its caller, which
+ * A function value stored as the tuple `__kq_funcobj` is KQVM_HELD_FUNCTION too: its caller, which
  * knows the tuple, says so. An image writes actors and function values by their names: it is not
  * `serialize`, and does not ask. */
 enum {

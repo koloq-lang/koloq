@@ -38,7 +38,7 @@ kql [options] inputs… -o OUTPUT
 | `-q`, `--quiet` | write nothing |
 | `-h`, `--help`, `--version` | the usage, the version |
 
-Without `-l` or `-D`, `kql` writes an executable. The extension of `-o` does not choose the
+Without `--library` or `-D`, `kql` writes an executable. The extension of `-o` does not choose the
 kind of output.
 
 ## 2. Inputs

@@ -559,7 +559,7 @@ static int kqvm_native_text_repeat(kqvm_cpu_t* cpu) {
 }
 
 /* __text_find(s, v, start, end) -> int32: the first index, in code points, of
- * `v` in s[start, end), or -1. The semantics of the NXA routine it replaces
+ * `v` in s[start, end), or -1. The semantics of the KQA routine it replaces
  * (__koloq_string_find, base/string.kqa): an empty `v` or `s` gives -1, an
  * `end` of 0 or past the length means the length, a negative `start` means 0,
  * a `start` at or past the length or the end gives -1. Comparing code point
@@ -625,14 +625,14 @@ static int kqvm_native_text_find(kqvm_cpu_t* cpu) {
     return 1;
 }
 
-/* The blanks of the NXA routines __text_trim replaces: space, tab, LF, CR --
+/* The blanks of the KQA routines __text_trim replaces: space, tab, LF, CR --
  * not \v and \f, which kqvm_text_is_ascii_space also takes. */
 static int kqvm_text_is_trim_blank(uint8_t b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r';
 }
 
 /* __text_trim(s, mode) -> string: `s` without its leading (mode 0 or 1) and
- * trailing (mode 0 or 2) blanks, always a new string -- the NXA routines it
+ * trailing (mode 0 or 2) blanks, always a new string -- the KQA routines it
  * replaces (__koloq_string_trim, _ltrim, _rtrim, base/string.kqa) answer a
  * slice, or "" when nothing is left. Walking code points through str_get
  * in the interpreter, from the right too, each read locating its byte again,

@@ -520,7 +520,8 @@ static int kqvm_copy_is_funcobj(kqvm_cpu_t* cpu, const kqvm_type_desc_t* desc, k
         return 0;
     }
     const char* name = kqvm_rtti_string(cpu->rtti, desc->name_idx);
-    return name != NULL && strcmp(name, "__nx_funcobj") == 0;
+    /* `__nx_funcobj`: the name before the tool rename, in binaries built before it; remove once a seed writes `__kq_*`. */
+    return name != NULL && (strcmp(name, "__kq_funcobj") == 0 || strcmp(name, "__nx_funcobj") == 0);
 }
 static void kqvm_copy_fixup_inline(kqvm_cpu_t* src_cpu, kqvm_cpu_t* dst_cpu, uint64_t addr,
                                    kqvm_type_id_t type_id, kqvm_copy_seen_t* seen, int depth);

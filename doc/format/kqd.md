@@ -120,11 +120,11 @@ The `flags` byte is a bitmask of `DynamicFlags`:
 | `2` | `0x04` | `BIND_NOW` | Resolve all symbols at load time |
 | `3` | `0x08` | `NO_DELETE` | Library cannot be unloaded |
 | `4` | `0x10` | `INIT_FIRST` | Initialize before dependents |
-| `5` | `0x20` | `FROM_NXA` | Some of the library's code was not compiled by `kqc` (since `f7`) |
+| `5` | `0x20` | `FROM_KQA` | Some of the library's code was not compiled by `kqc` (since `f7`) |
 
 The linker writes `LAZY_BINDING` (`--lazy`, the default) or `BIND_NOW` (`--bind-now`). The VM resolves every import when it loads the library, whatever the flags.
 
-The linker writes `FROM_NXA` when a unit it links, its own or one of a static library it links in, has no `module_data` record in its metadata: only `kqc` writes one, so the unit was assembled by `kqa` or written by another producer. The units of the toolchain's standard library (package `std`, whose `base` and `actor` are assembled) do not count. A host that grants a library less trust when its code was not compiled from Koloq reads it; the VM itself does not. The bit is what the toolchain says, not a proof: the library's signature is what a host trusts. A reader older than `f7` ignores it, as it ignores every bit it does not know.
+The linker writes `FROM_KQA` when a unit it links, its own or one of a static library it links in, has no `module_data` record in its metadata: only `kqc` writes one, so the unit was assembled by `kqa` or written by another producer. The units of the toolchain's standard library (package `std`, whose `base` and `actor` are assembled) do not count. A host that grants a library less trust when its code was not compiled from Koloq reads it; the VM itself does not. The bit is what the toolchain says, not a proof: the library's signature is what a host trusts. A reader older than `f7` ignores it, as it ignores every bit it does not know.
 
 ## 4. Export Table
 

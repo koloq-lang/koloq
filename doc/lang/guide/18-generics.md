@@ -234,9 +234,9 @@ extension<myself : S is struct GenPerson<T>> {
 The standard library gives every array its `len` this way (in `stdext`):
 
 ```koloq no-check
-export extension<nx_array : A isfrom array<T>> {
+export extension<kq_array : A isfrom array<T>> {
     fn len() -> int32 {
-        return stdext.__array_len<T>(nx_array)
+        return stdext.__array_len<T>(kq_array)
     }
 }
 ```

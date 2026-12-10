@@ -2,10 +2,10 @@
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Native map<K,V> runtime -- the `root_map_*` natives.
  *
- * This is base/map.kqa's hash map executed as C: as interpreted NXA
+ * This is base/map.kqa's hash map executed as C: as interpreted KQA
  * (map_hash / map_find_entry / __koloq_map_put / map_rehash ...) it costs
  * ~40-100 dispatched instructions per operation. The heap layout and every
- * observable behavior are kept byte for byte -- the NXA file's `.type`
+ * observable behavior are kept byte for byte -- the KQA file's `.type`
  * block remains the single source of truth for the layout, and its four
  * `.export required` types are what this file allocates, so the GC keeps
  * tracing a map through RTTI exactly as before (nothing here is special-
@@ -20,7 +20,7 @@
  *   __koloq_map_buckets    : array<ptr, 0>    size == capacity, chain heads
  *   __koloq_map_keys_array : array<string, 0> the keys() result
  *
- * Semantics preserved from the NXA version (they decide keys() order,
+ * Semantics preserved from the KQA version (they decide keys() order,
  * which real programs print): FNV-1a 32-bit over the key's Unicode CODE
  * POINTS (map_hash hashed `str_get` results, which are code points, not
  * bytes), masked to a non-negative int32; bucket = hash % capacity;
@@ -205,7 +205,7 @@ static uint32_t map_hash_int(int64_t key) {
 /* FNV-1a over code points, decoded exactly like STR_GET's
  * kqvm_utf8_decode_at (an invalid/truncated lead byte counts as its own
  * 1-byte code point), masked to a non-negative int32 -- map.kqa's
- * map_hash to the bit. The uint32 wrap-around is the NXA version's
+ * map_hash to the bit. The uint32 wrap-around is the KQA version's
  * explicit `and 0xFFFFFFFF` after each xor/mul.
  */
 static uint32_t map_hash(const uint8_t* bytes, uint32_t len) {

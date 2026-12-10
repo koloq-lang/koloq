@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #########################################################################################
 # The toolchain, end to end: every program of tests/vm/kqa/programs
-# (NXA sources, the NXA guide, doc/asm/guide/) is assembled by the tree's kqa, linked by
+# (KQA sources, the KQA guide, doc/asm/guide/) is assembled by the tree's kqa, linked by
 # the tree's kql into an executable, and run on the tree's `kqvm`; its standard
 # output, then its standard error (each whole: how the two interleave depends on the libc's
 # buffers), must match the program's `.ref`, and its exit code the `.exit` beside it (0
@@ -14,7 +14,7 @@
 # which the program loads when it runs (`kqvm -l`). A `<name>.link` holds the message the
 # link must be refused with: the program is assembled, the link must fail and say it.
 #
-# `reasm` (the NXA guide, doc/asm/guide/; N4): every object the stage assembled is disassembled
+# `reasm` (the KQA guide, doc/asm/guide/; N4): every object the stage assembled is disassembled
 # by the tree's kqdis and assembled again; the two objects must be the same bytes.
 # `roundtrip` (LC7): the objects kqc makes of a sample of programs (asm/roundtrip/corpus.txt),
 # listed by kqdis and assembled again by kqa, compared section by section.
@@ -55,7 +55,7 @@ source "$TOOLCHAIN_DIR/tests/lib/common.sh"
 { kq_prepare_lib "$WORK/lib" && kq_prepare_tools "$WORK/lib" "$WORK/bin"; } >"$WORK/build.log" 2>&1 \
     || { cat "$WORK/build.log"; exit 1; }
 ln -sf "$KQVM" "$WORK/bin/kqvm"
-NXA="$WORK/bin/kqa"
+KQA="$WORK/bin/kqa"
 NXL="$WORK/bin/kql"
 DNX="$WORK/bin/kqdis"
 
@@ -65,7 +65,7 @@ for lib in base actorlib; do
     objs=()
     for src in "$REPO_ROOT/std/$lib"/*.kqa; do
         obj="$WORK/out/$lib.$(basename "$src" .kqa).kqo"
-        "$NXA" -o "$obj" "$src" >"$WORK/out/$lib.asm.log" 2>&1 || { echo "  KO $lib: kqa failed on $(basename "$src")"; grep -A3 'error' "$WORK/out/$lib.asm.log" | head -12 | sed 's/^/      /'; exit 1; }
+        "$KQA" -o "$obj" "$src" >"$WORK/out/$lib.asm.log" 2>&1 || { echo "  KO $lib: kqa failed on $(basename "$src")"; grep -A3 'error' "$WORK/out/$lib.asm.log" | head -12 | sed 's/^/      /'; exit 1; }
         objs+=("$obj")
     done
     "$NXL" --library "${objs[@]}" -o "$WORK/out/$lib.kqs" >"$WORK/out/$lib.link.log" 2>&1 || { echo "  KO $lib: kql --library failed"; sed 's/^/      /' "$WORK/out/$lib.link.log" | head -10; exit 1; }
@@ -88,7 +88,7 @@ for src in [0-9]*.kqa; do
     libs=()
     runlibs=()
     if [ -f "$stem.kqd.kqa" ]; then
-        if "$NXA" -o "$WORK/out/$stem.kqd.kqo" "$stem.kqd.kqa" >"$WORK/out/$stem.asm.log" 2>&1 \
+        if "$KQA" -o "$WORK/out/$stem.kqd.kqo" "$stem.kqd.kqa" >"$WORK/out/$stem.asm.log" 2>&1 \
            && "$NXL" -D "$WORK/out/$stem.kqd.kqo" -o "$WORK/out/$stem.kqd" >"$WORK/out/$stem.link.log" 2>&1; then
             libs=(-l "$WORK/out" --libs "$stem")
             runlibs=(-l "$WORK/out")
@@ -97,7 +97,7 @@ for src in [0-9]*.kqa; do
         fi
     fi
     if [ -f "$stem.kqs.kqa" ]; then
-        if "$NXA" -o "$WORK/out/$stem.kqs.kqo" "$stem.kqs.kqa" >"$WORK/out/$stem.asm.log" 2>&1 \
+        if "$KQA" -o "$WORK/out/$stem.kqs.kqo" "$stem.kqs.kqa" >"$WORK/out/$stem.asm.log" 2>&1 \
            && "$NXL" --library "$WORK/out/$stem.kqs.kqo" -o "$WORK/out/$stem.kqs" >"$WORK/out/$stem.link.log" 2>&1; then
             libs=(-l "$WORK/out" --libs "$stem")
         else
@@ -108,7 +108,7 @@ for src in [0-9]*.kqa; do
         [ -n "$failed" ] && break
         [ -f "$part" ] || continue
         obj="$WORK/out/${part%.kqa}.kqo"
-        if ! "$NXA" -o "$obj" "$part" >"$WORK/out/$stem.asm.log" 2>&1; then
+        if ! "$KQA" -o "$obj" "$part" >"$WORK/out/$stem.asm.log" 2>&1; then
             failed="kqa failed on $part"
             break
         fi
@@ -174,7 +174,7 @@ for obj in "$WORK"/out/*.kqo; do
     fi
     # kqa reads .kqa files only, and names the object after its output: the same stem, another directory
     cp "$WORK/out/$stem.kqa" "$WORK/re/$stem.kqa"
-    if ! "$NXA" -o "$WORK/re/$stem.kqo" "$WORK/re/$stem.kqa" >"$WORK/out/$stem.re.log" 2>&1; then
+    if ! "$KQA" -o "$WORK/re/$stem.kqo" "$WORK/re/$stem.kqa" >"$WORK/out/$stem.re.log" 2>&1; then
         rko=$((rko + 1)); echo "  KO $stem: the listing does not assemble"; grep -A3 'error' "$WORK/out/$stem.re.log" | head -12 | sed 's/^/      /'; continue
     fi
     if cmp -s "$obj" "$WORK/re/$stem.kqo"; then
@@ -207,7 +207,7 @@ for lane in 0 1 2 3; do
                 echo "KO $rel: kqdis failed" >"$dir/result"; continue
             fi
             cp "$dir/$name.kqa" "$dir/$name.kqa"
-            if ! "$NXA" -o "$dir/$name.re.kqo" "$dir/$name.kqa" >"$dir/kqa.log" 2>&1; then
+            if ! "$KQA" -o "$dir/$name.re.kqo" "$dir/$name.kqa" >"$dir/kqa.log" 2>&1; then
                 echo "KO $rel: kqa refuses the listing: $(grep -m1 'error' "$dir/kqa.log")" >"$dir/result"; continue
             fi
             r="$("$KQVM" --heap-size 1G "$COMPARE" "$obj" "$dir/$name.re.kqo" 2>&1)"

@@ -194,9 +194,9 @@ Methods](35-mutating-methods.md)). This is how the standard library declares dyn
 methods such as `append`:
 
 ```koloq no-check
-extension<nx_array : A isfrom array<T,0>> {
+extension<kq_array : A isfrom array<T,0>> {
     fn append(value: T) var {
-        stdext.__array_append<T>(nx_array, &value)
+        stdext.__array_append<T>(kq_array, &value)
     }
 }
 ```

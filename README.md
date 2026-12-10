@@ -18,7 +18,7 @@ an earlier build must be rebuilt.
 | `build` | the build scripts and the development environment (`devenv.sh`) |
 | `install` | the installers and the packages of each platform |
 | `doc/lang` | the language: the guide, the specification, the standard library's modules |
-| `doc/asm`, `doc/format`, `doc/tools` | the assembly language (NXA), the binary formats, the tools' specifications |
+| `doc/asm`, `doc/format`, `doc/tools` | the assembly language (KQA), the binary formats, the tools' specifications |
 | `tests` | the test programs and their references, the verification scripts |
 
 The tools, all built by the toolchain itself. The core keeps a short name (`kq` and a

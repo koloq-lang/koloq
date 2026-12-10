@@ -33,7 +33,7 @@ source "$TOOLCHAIN_DIR/tests/lib/common.sh"
     || { cat "$WORK/build.log"; exit 1; }
 ln -sf "$KQVM" "$WORK/bin/kqvm"
 KQC="$WORK/bin/kqc"
-NXA="$WORK/bin/kqa"
+KQA="$WORK/bin/kqa"
 NXL="$WORK/bin/kql"
 
 echo "== the runtime's libraries: base and actor (std/base, actorlib) =="
@@ -43,7 +43,7 @@ for pair in base:base actorlib:actor; do
     objs=()
     for src in "$REPO_ROOT/std/$dir"/*.kqa; do
         obj="$WORK/base/$lib.$(basename "$src" .kqa).kqo"
-        "$NXA" -o "$obj" "$src" >"$WORK/base/$lib.asm.log" 2>&1 || { echo "  KO $lib: kqa failed on $(basename "$src")"; grep -A3 'error' "$WORK/base/$lib.asm.log" | head -12 | sed 's/^/      /'; exit 1; }
+        "$KQA" -o "$obj" "$src" >"$WORK/base/$lib.asm.log" 2>&1 || { echo "  KO $lib: kqa failed on $(basename "$src")"; grep -A3 'error' "$WORK/base/$lib.asm.log" | head -12 | sed 's/^/      /'; exit 1; }
         objs+=("$obj")
     done
     "$NXL" --library "${objs[@]}" -o "$WORK/base/$lib.kqs" >"$WORK/base/$lib.link.log" 2>&1 || { echo "  KO $lib: kql --library failed"; sed 's/^/      /' "$WORK/base/$lib.link.log" | head -10; exit 1; }

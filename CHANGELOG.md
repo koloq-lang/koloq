@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **Names left from before the rename, renamed; no behaviour change**: the parameter of
+  `kqp.read` and `kqp.verify` is `kqp_file`; the receiver of the standard extensions of
+  arrays and maps is `kq_array` and `kq_map`; the compiler's helper types are `__kq_funcobj`,
+  `__kq_iter_*`, `__kq_gen_*`, `__kq_closure_env_*` (the VM still reads the `__nx_` names of
+  binaries built before); the assembly language is called KQA, and the flag of a dynamic
+  library holding assembled code `FROM_KQA`.
+
 ## 1.0.0-rc.1
 
 The first public release candidate of Koloq: the language, its toolchain and its standard

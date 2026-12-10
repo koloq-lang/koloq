@@ -96,7 +96,7 @@ member       = [ visibility ] { "static" | "virtual" | "transient" | "signal" }
 visibility   = "public" | "private" | "protected" ;
 type_ref     = primitive | "ptr" "<" type_ref ">" | identifier
              | "fnobj" "(" [ type_ref { "," type_ref } ] ")" [ "->" type_ref ] ;
-                                                     (* 5.10: a function value, stored as __nx_funcobj *)
+                                                     (* 5.10: a function value, stored as __kq_funcobj *)
 ```
 
 ## C.4 Functions

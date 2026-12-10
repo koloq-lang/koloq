@@ -80,10 +80,10 @@ The `var` suffix can be combined with a return type. It appears before the `->`,
 the standard library's declaration of the array method `pop`:
 
 ```koloq no-check
-extension<nx_array : A isfrom array<T,0>> {
+extension<kq_array : A isfrom array<T,0>> {
     fn pop() var -> T {
         var temp : T
-        stdext.__array_pop<T>(nx_array, &temp)
+        stdext.__array_pop<T>(kq_array, &temp)
         return temp
     }
 }
@@ -96,13 +96,13 @@ This is how dynamic-array methods like `append`, `remove`, `insert`, and `clear`
 declared in the standard library:
 
 ```koloq no-check
-extension<nx_array : A isfrom array<T,0>> {
+extension<kq_array : A isfrom array<T,0>> {
     fn append(value: T) var {
-        stdext.__array_append<T>(nx_array, &value)
+        stdext.__array_append<T>(kq_array, &value)
     }
 
     fn clear() var {
-        stdext.__array_clear<T>(nx_array)
+        stdext.__array_clear<T>(kq_array)
     }
 }
 ```

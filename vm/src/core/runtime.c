@@ -597,7 +597,7 @@ kqvm_val_t kqvm_val_decode_scalar_aware(kqvm_cpu_t* cpu, kqvm_type_id_t type_id,
  * (`push (T)[R]`, PUSH_MEM, RESV_IMM at its width) and leaves it into
  * memory (`pop [x]`, `pop (T)[R]`) or by DROP at its width. The helpers
  * below keep accepting a composite-tagged REGISTER on PUSH_REG (an
- * immediate reference, hand-written NXA) and pop one for a native-internal
+ * immediate reference, hand-written KQA) and pop one for a native-internal
  * nested call (reflect.invoke), the only places left that see one.
  */
 
@@ -946,7 +946,7 @@ int kqvm_variants_structurally_equal(kqvm_cpu_t* cpu, kqvm_type_id_t at, kqvm_ty
 /* The LANGUAGE's equality: strings by text, arrays element by
  * element, structs and tuples field by field, numbers by value. Used only by
  * the runtime natives kqc lowers `==` to (root_equals, root_array_index_of)
- * -- the `eq` instruction is kqvm_compare_eq below, the NXA guide's (11.4). */
+ * -- the `eq` instruction is kqvm_compare_eq below, the KQA guide's (11.4). */
 int kqvm_lang_equal(kqvm_cpu_t* cpu, kqvm_val_t a, kqvm_val_t b) {
     if (kqvm_val_is_string(a) || kqvm_val_is_string(b)) {
         if (!(kqvm_val_is_string(a) && kqvm_val_is_string(b))) {

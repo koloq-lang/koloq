@@ -9,7 +9,7 @@
 | `mov d, s` | `MOVE` | slot to slot; a composite copies its tag and payload slots |
 | `mov d, 42` | `LOADI` or `LOADK` | an immediate ([9.3](#93-immediates)) |
 | `mov d, "text"` | `LOADK` | a string of the constant pool |
-| `mov d, null` | `LOADI` or `LOADK` | the null reference; in a `__nx_funcobj` slot, a function value's `nil` |
+| `mov d, null` | `LOADI` or `LOADK` | the null reference; in a `__kq_funcobj` slot, a function value's `nil` |
 | `mov d, f` | `LOADFN` | a reference to the function `f` (a `ptr`), for `callr` |
 | `mov d, [g]` | `LOADG` | reads the global `g` |
 | `mov [g], s` | `STOREG` | writes the global `g` |
@@ -46,7 +46,7 @@ An immediate is written into a slot by one of two operations:
 - `LOADK` otherwise: the value becomes an entry of the function's constant table `K[]`,
   typed by the destination (an `int64`, a float, a `bool`, a `char`, a string, a typed
   null). A by-value struct or tuple takes no `null`, except the VM's function value,
-  `__nx_funcobj`, whose `nil` is the zero value of a function type in Koloq (spec 4.2);
+  `__kq_funcobj`, whose `nil` is the zero value of a function type in Koloq (spec 4.2);
   anything else is `KQA-E210`.
 
 Where an instruction needs a slot but the program writes an immediate, the assembler loads

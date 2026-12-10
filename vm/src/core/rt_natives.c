@@ -37,7 +37,7 @@
  * registration/lookup step to build. A native's id is fixed by the .kqx
  * format, which every VM shares: no VM may renumber them. Each module is
  * checked against its `.kq` standard-library source and its conformance
- * programs (`tests/lang/modules/<module>/`) rather than hand-authored NXA
+ * programs (`tests/lang/modules/<module>/`) rather than hand-authored KQA
  * fixtures.
  *
  * The `actor` ids (4) are handled here, in the core: the actor/future
@@ -335,7 +335,7 @@ static int kqvm_native_root_string_bound_failed(kqvm_cpu_t* cpu) {
 
 /* ---- Language equality -------------------------------------------------------
  * `==` on two strings, two arrays, two structs or two tuples is a construction
- * of the language, not of the `eq` instruction (guide NXA 11.4): kqc lowers it
+ * of the language, not of the `eq` instruction (guide KQA 11.4): kqc lowers it
  * to str_cmp for strings and to these natives for the rest. They keep the
  * language's semantics -- text for strings, element by element
  * for arrays, field by field for records -- in the runtime library, where
@@ -392,7 +392,7 @@ static int kqvm_native_root_equals(kqvm_cpu_t* cpu) {
 
 /* root_array_index_of(a: array<T>, v: ptr) -> int32: the index of the first
  * element equal to the T stored at `v`, or -1; `contains` and `index_of` of
- * base/array.kqa, whose NXA loop compared every element with `eq`. */
+ * base/array.kqa, whose KQA loop compared every element with `eq`. */
 /* `Exception.to_string()` (spec 9.1 rule 1): `"Type: message"`,
  * or the type alone when the message is empty -- the headline of an uncaught
  * exception's trace, with the type as the program names it. */

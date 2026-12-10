@@ -612,7 +612,7 @@ static int enc_image_self(const kqvm_encoder_t* enc, kqvm_type_id_t type_id);
 static int enc_is_funcobj(kqvm_cpu_t* cpu, const kqvm_type_desc_t* d);
 
 /* Whether `serialize` refuses a value of `kind`, by the table of portable values (cpu.h); an image
- * writes an actor by its class's name (and a function value, the tuple `__nx_funcobj`, by its
+ * writes an actor by its class's name (and a function value, the tuple `__kq_funcobj`, by its
  * function's: enc_shape). */
 static int enc_refuses(const kqvm_encoder_t* enc, int kind) {
     if (enc->img != NULL && kind == KQVM_HELD_ACTOR) {
@@ -698,7 +698,7 @@ static void enc_shape(kqvm_encoder_t* enc, kqvm_sbuf_t* b, kqvm_type_id_t type_i
         return;
     }
     if (enc_is_funcobj(enc->cpu, d)) {
-        /* a function value is the VM's tuple `__nx_funcobj`; an image writes it by its function's
+        /* a function value is the VM's tuple `__kq_funcobj`; an image writes it by its function's
          * name, and the shape its signature: the one `fsig` gives the member (empty when none) */
         if (enc->img == NULL && enc_refuses(enc, KQVM_HELD_FUNCTION)) {
             enc_fail_held(enc, KQVM_HELD_FUNCTION, type_id);
@@ -3894,7 +3894,9 @@ static kqvm_type_id_t dec_local_of_shape(kqvm_decoder_t* dec, uint32_t s, int de
         return dec_local_named(dec, sh->name);
     }
     if (sh->code == SH_FUNCTION) {
-        return kqvm_rtti_find_type_by_name(dec->cpu->rtti, "__nx_funcobj");
+        kqvm_type_id_t tid = kqvm_rtti_find_type_by_name(dec->cpu->rtti, "__kq_funcobj");
+        /* `__nx_funcobj`: the name before the tool rename, in binaries built before it; remove once a seed writes `__kq_*`. */
+        return tid != 0 ? tid : kqvm_rtti_find_type_by_name(dec->cpu->rtti, "__nx_funcobj");
     }
     return 0;
 }
@@ -5371,13 +5373,14 @@ static void img_write_str(kqvm_sbuf_t* b, const char* s, size_t len) {
     kqvm_sbuf_bytes(b, s, len);
 }
 
-/* Whether `d` is the function value's tuple, `__nx_funcobj`: its captured values, then its code. */
+/* Whether `d` is the function value's tuple, `__kq_funcobj`: its captured values, then its code. */
 static int enc_is_funcobj(kqvm_cpu_t* cpu, const kqvm_type_desc_t* d) {
     if (d == NULL || d->kind != KQVM_TDK_TUPLE) {
         return 0;
     }
     const char* name = kqvm_rtti_string(cpu->rtti, d->name_idx);
-    return name != NULL && strcmp(name, "__nx_funcobj") == 0;
+    /* `__nx_funcobj`: the name before the tool rename, in binaries built before it; remove once a seed writes `__kq_*`. */
+    return name != NULL && (strcmp(name, "__kq_funcobj") == 0 || strcmp(name, "__nx_funcobj") == 0);
 }
 
 /* A reference to another actor, in an image or a link's frame: nil, or its identity and its

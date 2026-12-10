@@ -43,7 +43,7 @@ static uint64_t kqvm_stat_load(const uint64_t* p) {
  * matching the GC syscall's own convention above) -- `Actor.register`
  * (`0x203`), `Runtime.setMailboxLimit` (`0x22E`) and `Runtime.setMaxMessage` (`0x234`) are the
  * exceptions (`arg2` is the actor id, the bound or the duration itself, the result always lands in
- * R0, matching the real NXA wrapper's own `fn_ret R0`). A STRING result is always freshly
+ * R0, matching the real KQA wrapper's own `fn_ret R0`). A STRING result is always freshly
  * materialised on the CALLING cpu's own heap (`kqvm_syscall_write_
  * string`, below) -- never a pointer into this registry's own owned
  * storage, the same "never hand back a pointer another thread could

@@ -116,8 +116,8 @@ derived() {
     echo "toolchain/tools/kqrepl/main.kq|const VERSION : string = \"|$d"
     echo "vm/include/kqvm/version.h|#define KQVM_VERSION \"|$d"
     echo "vm/include/kqvm/version.h|#define KQVM_ABI \"|$(abi)"
-    echo "toolchain/kqtc/driver/command.kq|export const NXC_ABI : string = \"|$(abi)"
-    echo "toolchain/tools/kql/args.kq|const NXL_ABI : string = \"|$(abi)"
+    echo "toolchain/kqtc/driver/command.kq|export const KQC_ABI : string = \"|$(abi)"
+    echo "toolchain/tools/kql/args.kq|const KQL_ABI : string = \"|$(abi)"
     local toml
     # The package manifests of kqtc and the tools koloq builds them from: the toolchain's version.
     for toml in "$REPO"/toolchain/kqtc/koloq.toml "$REPO"/toolchain/tools/*/koloq.toml; do

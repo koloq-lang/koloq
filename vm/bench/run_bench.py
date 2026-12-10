@@ -10,7 +10,7 @@ being invented cold.
 
 What it measures: wall-clock time to run each programs/bench_* file to
 completion, on both VMs, several times, reporting min and median.
-Benchmarks are either hand-written NXA (bench_*.kqa, assembled+linked
+Benchmarks are either hand-written KQA (bench_*.kqa, assembled+linked
 via kqa/kql -- isolate one specific opcode family/dispatch pattern
 each) or real Koloq source (bench_*.kq, compiled via kqc -- goes
 through the real compiler's own register allocation, so it's the more

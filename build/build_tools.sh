@@ -7,7 +7,7 @@
 #
 # Builds the standalone native Koloq tools:
 #   - kqdis   : The native disassembler (toolchain/tools/kqdis/)
-#   - kqa   : The native NXA assembler (toolchain/tools/kqa/)
+#   - kqa   : The native KQA assembler (toolchain/tools/kqa/)
 #   - kql   : The native linker (toolchain/tools/kql/)
 #   - koloq-dbg : The native interactive debugger (toolchain/tools/kqdbg/)
 #   - koloq-doc : The native documentation tool (toolchain/tools/kqdoc/)

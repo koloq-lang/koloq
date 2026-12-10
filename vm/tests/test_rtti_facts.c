@@ -157,7 +157,7 @@ static void test_freeze_is_optional_and_idempotent(void) {
  * exactly like its target -- `typedef P struct Point` as a field is a Point,
  * inline -- while a typedef to a reference (a class; a pointer to a record)
  * stays an 8-byte handle. A tuple named like the compiler's records
- * (`__nx_...`) is an ordinary tuple: the record is held through
+ * (`__kq_...`) is an ordinary tuple: the record is held through
  * its `pointer<tuple>`. Both before and after the facts are frozen. */
 static void test_typedef_to_a_by_value_type_is_laid_out_like_it(void) {
     enum { S = KQVM_USER_TYPE_ID_START, E, TD_S, TD_E, K, TD_K, REC, TD_REC, P_REC, TD_P_REC, CAP };
@@ -165,7 +165,7 @@ static void test_typedef_to_a_by_value_type_is_laid_out_like_it(void) {
     assert(kqvm_rtti_init(&rtti, CAP - KQVM_USER_TYPE_ID_START));
     assert(kqvm_rtti_reserve_strings(&rtti, 2));
     assert(kqvm_rtti_set_string(&rtti, 0, (const uint8_t*)"t", 1));
-    assert(kqvm_rtti_set_string(&rtti, 1, (const uint8_t*)"__nx_record", 11));
+    assert(kqvm_rtti_set_string(&rtti, 1, (const uint8_t*)"__kq_record", 11));
     kqvm_type_id_t point[2] = {KQVM_TYPE_INT32, KQVM_TYPE_INT32};
     assert(kqvm_rtti_set_struct(&rtti, S, 0, point, 2));
     assert(kqvm_rtti_set_enum(&rtti, E, 0));

@@ -100,7 +100,7 @@ collection:
 | a function reference (`loadfn`) | carries `KQVM_FNREF_BIT` (bit 60, [6.9](06-calls.md#69-function-references-and-modules)), far beyond the heap: unchanged |
 | a host pointer (FFI) | far beyond the heap: unchanged |
 
-A **function value** produced by the compiler is the tuple `__nx_funcobj`
+A **function value** produced by the compiler is the tuple `__kq_funcobj`
 `{env : address, code : int64}`, stored by value in slots: it is walked in place. `env` is
 a precise address, rewritten if it falls in a moved block; the `code` word holds the
 function reference as an `int64`, never followed. The compiler's other records (closure

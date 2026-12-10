@@ -312,7 +312,7 @@ static void test_reference_tuple_handles_are_rewritten(void) {
     assert(kqvm_rtti_init(&rtti, 16));
     rtti.strings = (char**)pal_alloc(sizeof(char*));
     rtti.strings[0] = (char*)pal_alloc(16);
-    strcpy(rtti.strings[0], "__nx_funcobj");
+    strcpy(rtti.strings[0], "__kq_funcobj");
     rtti.string_count = 1;
     kqvm_type_id_t funcobj = KQVM_USER_TYPE_ID_START;
     kqvm_type_id_t owner = KQVM_USER_TYPE_ID_START + 1;

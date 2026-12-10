@@ -496,7 +496,7 @@ void kqvm_rtti_freeze(kqvm_rtti_table_t* table);
 
 /* The id of a registered `pointer<T>` for `type_id`, or 0 when
  * the table holds none -- `alloc R, T` then keeps the tag T (hand-written
- * NXA that declares no pointer type). Read from the frozen facts; computed
+ * KQA that declares no pointer type). Read from the frozen facts; computed
  * by a scan for a table never frozen. */
 kqvm_type_id_t kqvm_rtti_pointer_to(const kqvm_rtti_table_t* table, kqvm_type_id_t type_id);
 

@@ -549,7 +549,7 @@ for each type, in increasing order:
   imported; the block is not relocated. A list out of increasing order refuses the section.
 
 **The signatures of function values** (`fsig`, optional). A function value (spec 7.5) is stored
-as the tuple `__nx_funcobj` -- an environment's address, then a code --, the same type for every
+as the tuple `__kq_funcobj` -- an environment's address, then a code --, the same type for every
 signature: a member of a function type has that type, and the block gives it its signature.
 
 ```text
@@ -568,7 +568,7 @@ for each entry, sorted by owner_type_id, then member:
 - **A method's signature is named alike**: the name `fnobj(T,...)->R` of a method entry's
   parameter and result types (no `self`) is what its fingerprint between two nodes hashes
   (the specification, 14.2 rule 4).
-- **Nothing reads it to run**: the storage and the code are those of `__nx_funcobj`; the image
+- **Nothing reads it to run**: the storage and the code are those of `__kq_funcobj`; the image
   of an actor (`image.md`) compares a member's signature with it. A reader that does not know
   the block skips it (its tag is lowercase), and the ABI identity does not change.
 

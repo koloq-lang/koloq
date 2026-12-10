@@ -2221,7 +2221,7 @@ typedef struct kqvm_timer_manager {
      * acquires `sched->mutex` then this manager's `mutex` (via
      * has_armed), while a fire holding THIS `mutex` would then acquire
      * `sched->mutex` (via the post) -- a real lock-ordering cycle, hit
-     * in about half the runs of the actor timer NXA test program; no
+     * in about half the runs of the actor timer KQA test program; no
      * unit test in this directory races drain() against a fire this
      * tightly. `kqvm_timer_manager_has_armed`
      * (below) reports armed while EITHER `active_count > 0` (a periodic
