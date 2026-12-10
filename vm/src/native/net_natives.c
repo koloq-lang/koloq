@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `net.socket` (26 ids, `0x0E01` and `0x0E10`-`0x0E28`) -- BSD sockets:
+/* `net.socket` (28 ids, `0x0E01` and `0x0E10`-`0x0E2A`) -- BSD sockets:
  * TCP and UDP, DNS resolution, and the small amount of per-socket state
  * the Koloq-side API reads back (whether the last receive failed, and who
  * the last datagram came from).
@@ -9,8 +9,8 @@
  * builds on this module -- that one reuses this file's handle
  * table and its blocking discipline, and only adds OpenSSL on top.
  *
- * WHY THE BLOCKING REGION. `accept`, `connect`, `recv`, `recvfrom`,
- * `send`, `sendto` and `getaddrinfo` all wait for an unbounded,
+ * WHY THE BLOCKING REGION. `accept`, `connect`, `recv` (and its peek),
+ * `recvfrom`, `send`, `sendto` and `getaddrinfo` all wait for an unbounded,
  * externally-controlled time. Not for the collector's sake: were the
  * actors to share ONE heap, a thread stuck in a syscall would never
  * reach a safepoint, deadlocking a stop-the-world collection.
@@ -18,11 +18,11 @@
  * every actor owns its heap and no collection waits on another thread.
  * What it DOES have is a worker thread shared between actors: a socket
  * read that parks the worker stalls every other actor queued behind it.
- * So the same seven calls go through kqvm_cpu_blocking_start, which hands
+ * So the same eight calls go through kqvm_cpu_blocking_start, which hands
  * the work to a background thread and yields the actor: the other
  * actors on that worker keep running. On a non-blocking socket
- * (set_blocking(false)) the five that can be told not to wait -- accept,
- * send, recv, sendto, recvfrom -- run in the actor's thread instead, and one
+ * (set_blocking(false)) the six that can be told not to wait -- accept,
+ * send, recv, peek, sendto, recvfrom -- run in the actor's thread instead, and one
  * that would have waited is no failure: net_socket_io_state says it.
  *
  * Failure handling is uniformly SOFT:
@@ -72,6 +72,8 @@
 #define KQVM_NATIVE_ID_NET_SOCKET_RECV_SOCKET 0x0E26u
 #define KQVM_NATIVE_ID_NET_SOCKET_FAMILY 0x0E27u
 #define KQVM_NATIVE_ID_NET_SOCKET_IO_STATE 0x0E28u
+#define KQVM_NATIVE_ID_NET_SOCKET_PEEK 0x0E29u
+#define KQVM_NATIVE_ID_NET_SOCKET_PEER_ADDR 0x0E2Au
 
 /* net.AddressFamily / net.SocketType ordinals, as net.kq declares them. */
 #define KQVM_NET_AF_INET  0
@@ -625,6 +627,24 @@ static int kqvm_native_net_socket_local_port(kqvm_cpu_t* cpu) {
     return 1;
 }
 
+/* net_socket_peer_addr(fd: int64) -> string -- getpeername's address as "<port>|<ip>"; ""
+ * when it cannot be read (the cause for os_error). Never waits. */
+static int kqvm_native_net_socket_peer_addr(kqvm_cpu_t* cpu) {
+    size_t d0;
+    kqvm_val_t fd_v = kqvm_native_read_stack(cpu, 0, &d0);
+    pal_socket_t fd = kqvm_net_fd_of(fd_v.as.i64, NULL);
+    char text[160];
+    text[0] = '\0';
+    kqvm_native_os_error_begin(cpu);
+    char ip[128];
+    uint16_t port = 0;
+    if (fd != PAL_SOCKET_INVALID && KQVM_NET_CAUSE(cpu, pal_socket_peer_addr(fd, ip, sizeof(ip), &port))) {
+        snprintf(text, sizeof(text), "%u|%s", (unsigned)port, ip);
+    }
+    kqvm_native_write_stack(cpu, d0, kqvm_net_make_string(cpu, text, strlen(text)));
+    return 1;
+}
+
 /* ---- Local sockets: the peer, inheritance, passing a socket ---- */
 
 /* net_socket_peer_identity(fd) -> string: "<user>|<process>", "" when it cannot be read (the
@@ -746,6 +766,7 @@ typedef struct kqvm_net_io_ctx {
     uint32_t payload_len;
     char host[256];
     int nonblocking;   /* the call runs in the actor's thread and must not wait */
+    int peek;          /* a receive that leaves the bytes waiting (MSG_PEEK) */
 } kqvm_net_io_ctx_t;
 
 static kqvm_net_io_ctx_t* kqvm_net_ctx_new(void) {
@@ -962,7 +983,10 @@ static kqvm_val_t kqvm_net_recv_work(kqvm_cpu_t* cpu, void* raw, int* out_faulte
     *out_faulted = 0;
     uint32_t want = (ctx->max_len > 0) ? (uint32_t)ctx->max_len : 0;
     uint8_t* buf = (want > 0) ? (uint8_t*)malloc(want) : NULL;
-    long got = (want > 0 && buf != NULL) ? pal_socket_recv(ctx->fd, buf, want) : 0;
+    long got = 0;
+    if (want > 0 && buf != NULL) {
+        got = ctx->peek ? pal_socket_peek(ctx->fd, buf, want) : pal_socket_recv(ctx->fd, buf, want);
+    }
     /* A clean EOF is `got == 0` and is NOT a failure; only a negative return
      * is, unless it only would have waited. All three produce an empty array,
      * which is exactly why net_socket_recv_failed and net_socket_io_state
@@ -974,8 +998,10 @@ static kqvm_val_t kqvm_net_recv_work(kqvm_cpu_t* cpu, void* raw, int* out_faulte
     return result;
 }
 
-static int kqvm_native_net_socket_recv(kqvm_cpu_t* cpu) {
-    if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_NET_SOCKET_RECV)) {
+/* net_socket_recv(fd, max) and net_socket_peek(fd, max) -> array<uint8>: the bytes received,
+ * or, for a peek, the bytes waiting, left for the next receive. `native_id` resumes the call. */
+static int kqvm_net_receive(kqvm_cpu_t* cpu, uint32_t native_id, int peek) {
+    if (kqvm_cpu_blocking_resume(cpu, native_id)) {
         return 1;
     }
     kqvm_native_os_error_clear(cpu); /* the work's own cause comes with its result */
@@ -996,7 +1022,16 @@ static int kqvm_native_net_socket_recv(kqvm_cpu_t* cpu) {
     ctx->handle = fd_v.as.i64;
     ctx->nonblocking = kqvm_net_is_nonblocking(fd_v.as.i64);
     ctx->max_len = (int32_t)max_v.as.i64;
-    return kqvm_net_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_RECV, delta, kqvm_net_recv_work, ctx);
+    ctx->peek = peek;
+    return kqvm_net_start(cpu, native_id, delta, kqvm_net_recv_work, ctx);
+}
+
+static int kqvm_native_net_socket_recv(kqvm_cpu_t* cpu) {
+    return kqvm_net_receive(cpu, KQVM_NATIVE_ID_NET_SOCKET_RECV, 0);
+}
+
+static int kqvm_native_net_socket_peek(kqvm_cpu_t* cpu) {
+    return kqvm_net_receive(cpu, KQVM_NATIVE_ID_NET_SOCKET_PEEK, 1);
 }
 
 static kqvm_val_t kqvm_net_sendto_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
@@ -1206,6 +1241,8 @@ int kqvm_native_dispatch_net(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_NET_SOCKET_SEND_SOCKET: return kqvm_native_net_socket_send_socket(cpu);
         case KQVM_NATIVE_ID_NET_SOCKET_RECV_SOCKET: return kqvm_native_net_socket_recv_socket(cpu);
         case KQVM_NATIVE_ID_NET_SOCKET_FAMILY: return kqvm_native_net_socket_family(cpu);
+        case KQVM_NATIVE_ID_NET_SOCKET_PEEK: return kqvm_native_net_socket_peek(cpu);
+        case KQVM_NATIVE_ID_NET_SOCKET_PEER_ADDR: return kqvm_native_net_socket_peer_addr(cpu);
         default: break;
     }
     cpu->fault_opcode = KQVM_OP_CALLN;
