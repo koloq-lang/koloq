@@ -3,9 +3,9 @@
 # The fuzzing campaign of kqc's front end: mutated sources must get a diagnostic or
 # compile, never crash or hang the compiler. Not a check level: run by hand.
 #
-#   tests/fuzz/run_nxc_fuzz.sh <out-dir> [inputs] [seed]
+#   tests/fuzz/run_kqc_fuzz.sh <out-dir> [inputs] [seed]
 #
-# parsers/fuzz_parsers.kq (target `nx`) writes <inputs> mutated sources from the test
+# parsers/fuzz_parsers.kq (target `kq`) writes <inputs> mutated sources from the test
 # programs below 8 KiB; kqc compiles each under a time limit. A finding is an internal
 # error (KQC-E999), an exception that escapes the compiler, a VM fault or a time-out:
 # the source is kept as <out-dir>/finding-<n>.kq with kqc's output beside it. Any other
@@ -31,7 +31,7 @@ git -C "$ROOT" ls-files "tests/lang/*.kq" "tests/vm/*.kq" | while read -r f; do
     [ -f "$ROOT/$f" ] && [ "$(wc -c < "$ROOT/$f")" -lt 8192 ] && echo "$ROOT/$f"
 done > "$OUT/seeds.txt"
 rm -rf "$OUT/inputs" && mkdir -p "$OUT/inputs"
-kqvm --heap-size 512M -l "$KOLOQ_STD_LIB" "$OUT/build/fuzz_parsers.kqx" nx "$OUT/seeds.txt" "$OUT/inputs" "$COUNT" "$SEED" \
+kqvm --heap-size 512M -l "$KOLOQ_STD_LIB" "$OUT/build/fuzz_parsers.kqx" kq "$OUT/seeds.txt" "$OUT/inputs" "$COUNT" "$SEED" \
     >"$OUT/inputs.log" 2>&1 || { echo "the driver failed: $OUT/inputs.log" >&2; exit 1; }
 
 findings=0

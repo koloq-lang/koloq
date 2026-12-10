@@ -2,7 +2,7 @@
 
 How often does a language model write a Koloq program that works? This bench measures it
 on a fixed set of tasks, so that what is meant to help a model (skills, `llms.txt`,
-`nxc --json`, the `nxmcp` server, `nxpkg ai`) can be judged by a number
+`kqc --json`, the `koloq-mcp` server, `koloq ai`) can be judged by a number
 taken before and after. It is never run by the gate: it calls a model.
 
 ## Tasks
@@ -39,21 +39,21 @@ end (VM open issue).
 Every reference must pass its checks:
 
 ```
-nxc run_ai_bench.kq -d out --kqx run_ai_bench
-nvm out/run_ai_bench.kqx --root <Koloq> --reference --condition reference
+kqc run_ai_bench.kq -d out --kqx run_ai_bench
+kqvm out/run_ai_bench.kqx --root <Koloq> --reference --condition reference
 ```
 
 ## Running a condition
 
 ```
-nvm out/run_ai_bench.kqx --root <Koloq> --solver toolchain/bench/ai/solvers/claude.sh \
+kqvm out/run_ai_bench.kqx --root <Koloq> --solver toolchain/bench/ai/solvers/claude.sh \
     --condition bare --attempts 3
 ```
 
 - `--solver` is any shell command that reads the prompt on stdin and writes the answer on
   stdout. `solvers/claude.sh` drives Claude Code headless, isolated from everything that
   could teach it Koloq besides the prompt (an empty working directory, no skills, no
-  tools); `NX_BENCH_MODEL` picks the model.
+  tools); `KQ_BENCH_MODEL` picks the model.
 - `solvers/agy.sh` does the same through Antigravity (`agy --print`): agy has no option for
   "no tools" and its permission rules do not stop its web search, so the solver denies every
   tool with a `PreToolUse` hook of its empty directory, and reports each tool the model

@@ -27,7 +27,7 @@ TARGETS=("$@")
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-NVM="$ROOT/vm/bin/kqvm"
+KQVM="$ROOT/vm/bin/kqvm"
 : "${KOLOQ_STD_LIB:?run with the environment (koloq.source)}"
 
 kqc "$HERE/parsers/fuzz_parsers.kq" -d "$OUT/build" -c "$OUT/build/cache" --kqx fuzz_parsers.kqx >"$OUT/build.log" 2>&1 ||
@@ -47,7 +47,7 @@ for target in "${TARGETS[@]}"; do
         [ -f "$ROOT/$f" ] && [ "$(wc -c < "$ROOT/$f")" -lt 8192 ] && echo "$ROOT/$f"
     done > "$dir/seeds.txt"
     # a time limit without `timeout` (macOS has none): perl's alarm
-    perl -e 'alarm shift; exec @ARGV' 3600 "$NVM" --heap-size 512M -l "$KOLOQ_STD_LIB" \
+    perl -e 'alarm shift; exec @ARGV' 3600 "$KQVM" --heap-size 512M -l "$KOLOQ_STD_LIB" \
         "$OUT/build/fuzz_parsers.kqx" "$target" "$dir/seeds.txt" "$dir" "$ITER" "$SEED" >"$dir/run.log" 2>&1
     rc=$?
     echo "$target: exit $rc, $(tail -1 "$dir/run.log")"

@@ -2,16 +2,16 @@
 
 The measurements a platform's signature records, without Python in the chain measured:
 shell, a measuring helper in C (`vm/tools/kqmeasure.c`) and Koloq programs. Python,
-Lua and Java appear only as competitors, measured beside `nvm`.
+Lua and Java appear only as competitors, measured beside `kqvm`.
 
 | | Measure | What |
 |---|---|---|
-| M1 | footprint | code and read-only data of `nvm` (`kqmeasure --sections`: Mach-O, ELF, PE); per module with `--modules` (POSIX: `nvm` rebuilt with each `KQVM_ENABLE_<MODULE>=0`) |
+| M1 | footprint | code and read-only data of `kqvm` (`kqmeasure --sections`: Mach-O, ELF, PE); per module with `--modules` (POSIX: `kqvm` rebuilt with each `KQVM_ENABLE_<MODULE>=0`) |
 | M2 | memory | peak RSS, the largest of 3 runs: the floor (an empty `main`), `--heap-size`, the `cmp_*` programs, the bench programs, 1/10/50/200 actors |
-| M3 | against other languages | the 7 `cmp_*` programs (`bench/programs/compare`) on `nvm`, CPython, Lua 5.4, Java `-Xint` and JIT; best of the interleaved rounds; outputs identical |
+| M3 | against other languages | the 7 `cmp_*` programs (`bench/programs/compare`) on `kqvm`, CPython, Lua 5.4, Java `-Xint` and JIT; best of the interleaved rounds; outputs identical |
 | M4 | the tools | `kqc` on `toolchain/kqtc` and `std/encoding` (the sources at `--workload-rev`, by default the baseline's revision), `kqdis` on the `kqtc.kqs` each made: this toolchain against `--baseline-root`, a toolchain of the Koloq tree |
 | M5 | actors and the collector | the round trip of an `await` (`bench_actor_ping`), `bench_gc`, a collection against a compaction (`bench_compact_pause`), fragmentation (`bench_frag_actor`) |
-| M6 | profile | `nxprof run` of `nxc` compiling `encoding` on one worker, and its 15 functions of most self time |
+| M6 | profile | `kqprof run` of `kqc` compiling `encoding` on one worker, and its 15 functions of most self time |
 
 ## Running it
 
@@ -32,8 +32,8 @@ the full sizes); `--rounds N` (default 3). Competitors are found on `PATH`, or n
 `PYTHON`, `LUA54`, `JAVA`, `JAVAC`; a missing one is skipped and the report says so.
 
 It writes, in `--out`: `report.md` (the tables a signing dossier takes as they are),
-`results.jsonl` (one measurement per line), `machine.txt`, `load.txt`, `nxc_encoding.kqprof`
-and `nxc_encoding.txt` (the profile of M6), and `work/` (every program built, every output, every run's
+`results.jsonl` (one measurement per line), `machine.txt`, `load.txt`, `kqc_encoding.kqprof`
+and `kqc_encoding.txt` (the profile of M6), and `work/` (every program built, every output, every run's
 result: what to look at when a row says it failed).
 
 ## Its rules
@@ -50,4 +50,4 @@ result: what to look at when a row says it failed).
   commit of any process the command started, through a job: a tool runs through its
   launcher).
 - Ratios against CPython compare on one machine only: across machines, compare the times
-  of `nvm`.
+  of `kqvm`.

@@ -7,12 +7,12 @@
 # tests/perf/reference.txt. A count does not depend on the machine nor on its load (the same
 # run gives the same count), so the step needs no machine at rest; what it misses is the VM's
 # own speed, which only a wall-time bench sees.
-#   nxc_<module>    kqc on a module of the tree's standard library (one unit, no cache)
-#   nxrepl_session  koloq-repl on repl_session.txt (20 entries: its cost per entry)
-#   nxdoc_tui       koloq-doc, the HTML reference of std/tui
-#   nxpkg_build     koloq build of pkg/ (an actor and its descriptor), from a clean target
+#   kqc_<module>    kqc on a module of the tree's standard library (one unit, no cache)
+#   kqrepl_session  koloq-repl on repl_session.txt (20 entries: its cost per entry)
+#   kqdoc_tui       koloq-doc, the HTML reference of std/tui
+#   koloq_build     koloq build of pkg/ (an actor and its descriptor), from a clean target
 # A count more than 5 % over its reference fails the step, named
-# (`perf: FAILED: nxc_regex: 15956258 -> 16900000 (+5.9 %)`); one more than 5 % under it is
+# (`perf: FAILED: kqc_regex: 15956258 -> 16900000 (+5.9 %)`); one more than 5 % under it is
 # reported, for the reference to follow it. Each run is made in an empty directory: a
 # workspace found in the current directory changes what koloq-doc and koloq do.
 #
@@ -37,17 +37,17 @@ export KOLOQ_STD_LIB="$LIB" KOLOQ_STD_BIN="$BIN"
 export HOME="$WORK/home"
 mkdir -p "$HOME"
 
-# count <name> <stdin file or -> <nxe> [arguments...]: the instructions of one run, in
+# count <name> <stdin file or -> <kqx> [arguments...]: the instructions of one run, in
 # $WORK/counts.txt; a run that fails is named and counts nothing.
 : >"$WORK/counts.txt"
 status=0
 count() {
-    local name="$1" input="$2" nxe="$3" dir="$WORK/run/$1"
+    local name="$1" input="$2" kqx="$3" dir="$WORK/run/$1"
     shift 3
     mkdir -p "$dir"
     [ "$input" = - ] && input=/dev/null
     if ! (cd "$dir" && koloq-prof run --instrument --vm-arg --heap-size --vm-arg 2G -o "$dir.kqprof" \
-            "$BIN/kqx/$nxe.kqx" -- "$@" <"$input" >"$dir.log" 2>&1); then
+            "$BIN/kqx/$kqx.kqx" -- "$@" <"$input" >"$dir.log" 2>&1); then
         echo "perf: FAILED: $name: the run failed ($(tail -1 "$dir.log" | cut -c1-200))"
         status=1
         return
@@ -63,13 +63,13 @@ count() {
 }
 
 for m in collections regex datetime; do
-    out="$WORK/run/nxc_$m.out"
-    count "nxc_$m" - kqc -s "$STD" -f -d "$out" -c "$out/cache" -l "$LIB" --kqs "$m.kqs" "$STD/$m"
+    out="$WORK/run/kqc_$m.out"
+    count "kqc_$m" - kqc -s "$STD" -f -d "$out" -c "$out/cache" -l "$LIB" --kqs "$m.kqs" "$STD/$m"
 done
-count nxrepl_session "$HERE/repl_session.txt" kqrepl
-count nxdoc_tui - kqdoc build --format html -d "$WORK/run/nxdoc_tui.out" "$STD/tui"
+count kqrepl_session "$HERE/repl_session.txt" kqrepl
+count kqdoc_tui - kqdoc build --format html -d "$WORK/run/kqdoc_tui.out" "$STD/tui"
 cp -R "$HERE/pkg" "$WORK/pkg"
-count nxpkg_build - koloq build --manifest-path "$WORK/pkg/koloq.toml"
+count koloq_build - koloq build --manifest-path "$WORK/pkg/koloq.toml"
 
 if [ "${UPDATE:-0}" = 1 ]; then
     {

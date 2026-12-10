@@ -82,9 +82,9 @@ case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) PLATFORM=windows; EXE=".exe" ;;
     *) echo "signature.sh: unknown platform $(uname -s)" >&2; exit 2 ;;
 esac
-NVM="$KOLOQ_STD_BIN/kqvm$EXE"
-NXC="$KOLOQ_STD_BIN/kqc$EXE"
-[ -x "$NVM" ] || { echo "signature.sh: no $NVM: build/build.sh all" >&2; exit 2; }
+KQVM="$KOLOQ_STD_BIN/kqvm$EXE"
+KQC="$KOLOQ_STD_BIN/kqc$EXE"
+[ -x "$KQVM" ] || { echo "signature.sh: no $KQVM: build/build.sh all" >&2; exit 2; }
 
 cores() {
     case "$PLATFORM" in
@@ -182,13 +182,13 @@ cat "$OUT/machine.txt" >>"$REPORT"
 md '```'
 check_load "before"
 
-# compile <source.kq> <name>: a fresh .kqx by the active toolchain, its path in NXE.
+# compile <source.kq> <name>: a fresh .kqx by the active toolchain, its path in KQX.
 compile() {
     local dir="$WORK/build/$2"
     rm -rf "$dir" && mkdir -p "$dir" && cp "$1" "$dir/$2.kq"
-    (cd "$dir" && "$NXC" "$2.kq" -f --kqx "$2.kqx" >"$dir/compile.log" 2>&1) || { echo "compile $2 failed: $dir/compile.log" >&2; return 1; }
-    NXE="$dir/output/$2.kqx"
-    [ -f "$NXE" ] || NXE="$dir/$2.kqx"
+    (cd "$dir" && "$KQC" "$2.kq" -f --kqx "$2.kqx" >"$dir/compile.log" 2>&1) || { echo "compile $2 failed: $dir/compile.log" >&2; return 1; }
+    KQX="$dir/output/$2.kqx"
+    [ -f "$KQX" ] || KQX="$dir/$2.kqx"
 }
 sized() {   # sized <src> <n> <dst>: the source with __N__ replaced
     sed "s/__N__/$2/g" "$1" >"$3"
@@ -200,12 +200,12 @@ m1() {
     md "## M1 Footprint"
     md ""
     local s code ro file
-    s="$("$MEASURE" --sections "$NVM")" || { md "(kqmeasure cannot read $NVM)"; return; }
+    s="$("$MEASURE" --sections "$KQVM")" || { md "(kqmeasure cannot read $KQVM)"; return; }
     read -r code ro file <<<"$s"
     json measure M1 item total code "$code" rodata "$ro" file "$file"
     md "| | code | read-only data | code + data | on disk |"
     md "|---|---:|---:|---:|---:|"
-    md "| \`nvm\` | $code | $ro | $((code + ro)) | $file |"
+    md "| \`kqvm\` | $code | $ro | $((code + ro)) | $file |"
     if [ "$MODULES" = 1 ]; then
         if [ "$PLATFORM" = windows ]; then
             md ""
@@ -213,12 +213,12 @@ m1() {
             return
         fi
         md ""
-        md "Per module: \`nvm\` rebuilt with the module off, the difference with the whole."
+        md "Per module: \`kqvm\` rebuilt with the module off, the difference with the whole."
         md ""
         md "| module | code | read-only data | together |"
         md "|---|---:|---:|---:|"
         local base_code base_ro mod extra
-        cp "$C99/bin/kqvm" "$WORK/nvm.whole"
+        cp "$C99/bin/kqvm" "$WORK/kqvm.whole"
         make -s -C "$C99" -B bin/kqvm >/dev/null 2>&1
         read -r base_code base_ro _ <<<"$("$MEASURE" --sections "$C99/bin/kqvm")"
         for mod in $(sed -n 's/^#ifndef KQVM_ENABLE_\([A-Z0-9_]*\).*/\1/p' "$C99/include/kqvm/kqvm_config.h" | sort -u); do
@@ -269,8 +269,8 @@ m2() {
     md "## M2 Memory (peak RSS, the largest of 3 runs)"
     md ""
     compile "$HERE/programs/rss_floor.kq" rss_floor || return
-    local floor_nxe="$NXE" floor
-    peak3 floor -- "$NVM" "$floor_nxe" || { md "(the floor did not run)"; return; }
+    local floor_kqx="$KQX" floor
+    peak3 floor -- "$KQVM" "$floor_kqx" || { md "(the floor did not run)"; return; }
     floor="$PEAK"
     json measure M2 item floor rss "$floor" private "$PEAK_PRIV"
     md "| what | peak RSS | MB | over the floor |"
@@ -278,7 +278,7 @@ m2() {
     md "| floor (an empty \`main\`) | $floor | $(mb "$floor") | |"
     local hs
     for hs in 16M 256M 1G; do
-        peak3 "heap$hs" -- "$NVM" --heap-size "$hs" "$floor_nxe" || continue
+        peak3 "heap$hs" -- "$KQVM" --heap-size "$hs" "$floor_kqx" || continue
         json measure M2 item "heap-size $hs" rss "$PEAK"
         md "| floor, \`--heap-size $hs\` | $PEAK | $(mb "$PEAK") | $(mb $((PEAK - floor))) |"
     done
@@ -287,14 +287,14 @@ m2() {
         n="$(m3_size "$el" 1)"
         sized "$C99/bench/programs/compare/cmp_$el.kq" "$n" "$WORK/cmp_${el}_1.kq"
         compile "$WORK/cmp_${el}_1.kq" "cmp_${el}_1" || continue
-        peak3 "m2_$el" -- "$NVM" --heap-size 512M "$NXE" || { md "| cmp_$el | failed | | |"; continue; }
+        peak3 "m2_$el" -- "$KQVM" --heap-size 512M "$KQX" || { md "| cmp_$el | failed | | |"; continue; }
         json measure M2 item "cmp_$el" n "$n" rss "$PEAK"
         md "| \`cmp_$el\` (n=$n) | $PEAK | $(mb "$PEAK") | $(mb $((PEAK - floor))) |"
     done
     for src in bench_gc bench_actor_ping bench_frag_actor; do
         compile "$C99/bench/programs/$src.kq" "$src" || continue
         EXPECT="$(expected_status "$src")"
-        peak3 "m2_$src" -- "$NVM" "$NXE" || { md "| $src | failed | | |"; continue; }
+        peak3 "m2_$src" -- "$KQVM" "$KQX" || { md "| $src | failed | | |"; continue; }
         json measure M2 item "$src" rss "$PEAK"
         md "| \`$src\` | $PEAK | $(mb "$PEAK") | $(mb $((PEAK - floor))) |"
     done
@@ -306,7 +306,7 @@ m2() {
     for a in 1 10 50 200; do
         sized "$HERE/programs/rss_actors.kq" "$a" "$WORK/rss_actors_$a.kq"
         compile "$WORK/rss_actors_$a.kq" "rss_actors_$a" || continue
-        peak3 "m2_actors_$a" -- "$NVM" --heap-size 256M "$NXE" || { md "| $a | failed | | |"; continue; }
+        peak3 "m2_actors_$a" -- "$KQVM" --heap-size 256M "$KQX" || { md "| $a | failed | | |"; continue; }
         [ "$a" = 1 ] && one="$PEAK"
         local per=""
         [ "$a" != 1 ] && per=$(( (PEAK - one) / (a - 1) ))
@@ -369,7 +369,7 @@ m3() {
         jname="Cmp$(echo "${el:0:1}" | tr '[:lower:]' '[:upper:]')${el:1}"
         sized "$C99/bench/programs/compare/cmp_$el.kq" "$n" "$WORK/cmp_${el}_$n.kq"
         compile "$WORK/cmp_${el}_$n.kq" "cmp_${el}_$n" || { md "| $el | $n | compile failed |"; continue; }
-        local nxe="$NXE"
+        local kqx="$KQX"
         local -a best=() rss=() out=()
         local r name ok=1 i
         for r in $(seq 1 "$ROUNDS"); do
@@ -377,7 +377,7 @@ m3() {
             for name in $names; do
                 local cmd=()
                 case "$name" in
-                    kqvm) cmd=("$NVM" --heap-size 512M "$nxe") ;;
+                    kqvm) cmd=("$KQVM" --heap-size 512M "$kqx") ;;
                     cpython) cmd=("$py" "$C99/bench/programs/compare/cmp_$el.py" "$n") ;;
                     lua5.4) cmd=("$lua" "$C99/bench/programs/compare/cmp_$el.lua" "$n") ;;
                     java-Xint) cmd=("$java" -Xint -cp "$jcls" "$jname" "$n") ;;
@@ -495,13 +495,13 @@ m5() {
     md "## M5 Actors and the collector"
     md ""
     compile "$HERE/programs/rss_floor.kq" rss_floor || return
-    local floor_nxe="$NXE" ping_nxe t_floor=0 t_ping=0 r
+    local floor_kqx="$KQX" ping_kqx t_floor=0 t_ping=0 r
     compile "$C99/bench/programs/bench_actor_ping.kq" bench_actor_ping || return
-    ping_nxe="$NXE"
+    ping_kqx="$KQX"
     for r in 1 2 3; do
-        measure m5_floor "$WORK/m5_floor.out" -- "$NVM" "$floor_nxe"
+        measure m5_floor "$WORK/m5_floor.out" -- "$KQVM" "$floor_kqx"
         { [ "$t_floor" = 0 ] || [ "$M_NS" -lt "$t_floor" ]; } && t_floor="$M_NS"
-        measure m5_ping "$WORK/m5_ping.out" -- "$NVM" "$ping_nxe"
+        measure m5_ping "$WORK/m5_ping.out" -- "$KQVM" "$ping_kqx"
         [ "$M_STATUS" = "$(expected_status bench_actor_ping)" ] || { md "(bench_actor_ping ended with $M_STATUS, not $(expected_status bench_actor_ping): $WORK/m5_ping.out.err)"; return; }
         { [ "$t_ping" = 0 ] || [ "$M_NS" -lt "$t_ping" ]; } && t_ping="$M_NS"
     done
@@ -512,7 +512,7 @@ m5() {
     md "|---|---:|"
     md "| actor round trip (3 000 \`await\`, the floor's time taken off) | $lat µs |"
     compile "$C99/bench/programs/bench_gc.kq" bench_gc || return
-    measure m5_gc "$WORK/m5_gc.out" -- "$NVM" "$NXE"
+    measure m5_gc "$WORK/m5_gc.out" -- "$KQVM" "$KQX"
     if [ "$M_STATUS" = "$(expected_status bench_gc)" ]; then
         local gt yc mc
         gt="$(sed -n 's/^gc_time_total=//p' "$WORK/m5_gc.out" | tr -d '\r' | awk '{ printf "%.4f", $1 }')"
@@ -525,7 +525,7 @@ m5() {
     fi
     sized "$C99/bench/programs/bench_compact_pause.kq" 20000 "$WORK/bench_compact_pause_20000.kq"
     compile "$WORK/bench_compact_pause_20000.kq" bench_compact_pause || return
-    measure m5_cp "$WORK/m5_cp.out" -- "$NVM" --heap-size 512M "$NXE"
+    measure m5_cp "$WORK/m5_cp.out" -- "$KQVM" --heap-size 512M "$KQX"
     if [ "$M_STATUS" = 0 ]; then
         local line col com
         line="$(grep '^items' "$WORK/m5_cp.out" | tr -d '\r')"
@@ -535,7 +535,7 @@ m5() {
         md "| a full collection / a compaction of 80 000 live items | $col µs / $com µs |"
     fi
     compile "$C99/bench/programs/bench_frag_actor.kq" bench_frag_actor || return
-    measure m5_frag "$WORK/m5_frag.out" -- "$NVM" "$NXE"
+    measure m5_frag "$WORK/m5_frag.out" -- "$KQVM" "$KQX"
     if [ "$M_STATUS" = 0 ]; then
         local fr
         fr="$(grep '^window' "$WORK/m5_frag.out" | tr -d '\r')"
@@ -551,30 +551,30 @@ m6() {
     md ""
     md "## M6 A sampled profile of \`kqc\` compiling \`encoding\`"
     md ""
-    local nxprof="$KOLOQ_STD_BIN/koloq-prof$EXE" nxe="$KOLOQ_STD_BIN/kqx/kqc.kqx" d="$WORK/m6"
-    [ -x "$nxprof" ] || { md "(no $nxprof)"; return; }
+    local kqprof="$KOLOQ_STD_BIN/koloq-prof$EXE" kqx="$KOLOQ_STD_BIN/kqx/kqc.kqx" d="$WORK/m6"
+    [ -x "$kqprof" ] || { md "(no $kqprof)"; return; }
     rm -rf "$d" && mkdir -p "$d/plain" "$d/prof"
     # The profiler's cost is read against the same work, unprofiled: the same kqc, the same
     # sources and VM options, and M4's workers (the VM's default, one per core). A run with
     # other workers is not comparable: M4 against a one-worker profile read as a 6x slowdown.
     local -a args=(-s "$REPO/std" -f -l "$KOLOQ_STD_LIB" --kqs encoding.kqs)
-    measure m6_plain "$d/plain/run.out" -- "$NVM" --heap-size 2G "$nxe" \
+    measure m6_plain "$d/plain/run.out" -- "$KQVM" --heap-size 2G "$kqx" \
         "${args[@]}" -d "$d/plain" -c "$d/plain/cache" "$REPO/std/encoding"
     [ "$M_STATUS" = 0 ] || { md "(the unprofiled run failed: $d/plain/run.out)"; return; }
     local plain="$M_NS"
-    measure m6_prof "$d/prof/run.out" -- "$nxprof" run --quiet -o "$OUT/nxc_encoding.kqprof" \
-        --vm-arg --heap-size --vm-arg 2G "$nxe" -- \
+    measure m6_prof "$d/prof/run.out" -- "$kqprof" run --quiet -o "$OUT/kqc_encoding.kqprof" \
+        --vm-arg --heap-size --vm-arg 2G "$kqx" -- \
         "${args[@]}" -d "$d/prof" -c "$d/prof/cache" "$REPO/std/encoding"
     [ "$M_STATUS" = 0 ] || { md "(the profiled run failed: $d/prof/run.out)"; return; }
     local prof="$M_NS"
-    "$nxprof" report --top 15 --sort self "$OUT/nxc_encoding.kqprof" >"$OUT/nxc_encoding.txt" 2>&1
-    json measure M6 item "kqc encoding" plain "$(secs "$plain")" profiled "$(secs "$prof")" profile "nxc_encoding.kqprof"
+    "$kqprof" report --top 15 --sort self "$OUT/kqc_encoding.kqprof" >"$OUT/kqc_encoding.txt" 2>&1
+    json measure M6 item "kqc encoding" plain "$(secs "$plain")" profiled "$(secs "$prof")" profile "kqc_encoding.kqprof"
     md "The same work unprofiled then profiled, with M4's workers: $(secs "$plain") s, then $(secs "$prof") s ($(awk -v a="$prof" -v b="$plain" 'BEGIN { printf "%.2fx", a / b }'))."
     md ""
-    md "The profile: \`nxc_encoding.kqprof\` (beside this report); its 15 functions of most self time:"
+    md "The profile: \`kqc_encoding.kqprof\` (beside this report); its 15 functions of most self time:"
     md ""
     md '```'
-    sed -n '1,4p;/=== functions by self time/,/^$/p' "$OUT/nxc_encoding.txt" >>"$REPORT"
+    sed -n '1,4p;/=== functions by self time/,/^$/p' "$OUT/kqc_encoding.txt" >>"$REPORT"
     md '```'
 }
 

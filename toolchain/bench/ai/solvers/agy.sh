@@ -20,7 +20,7 @@ if [ ! -x "$BIN" ]; then
     echo "agy.sh: no agy binary (set AGY_BIN)" >&2
     exit 3
 fi
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/nx-bench-solver.XXXXXX") || exit 3
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/kq-bench-solver.XXXXXX") || exit 3
 trap 'rm -rf -- "$WORK"' EXIT
 mkdir -p "$WORK/.agents" || exit 3
 cat > "$WORK/.agents/deny.sh" <<EOF

@@ -11,7 +11,7 @@ being invented cold.
 What it measures: wall-clock time to run each programs/bench_* file to
 completion, on both VMs, several times, reporting min and median.
 Benchmarks are either hand-written NXA (bench_*.kqa, assembled+linked
-via nxa/kql -- isolate one specific opcode family/dispatch pattern
+via kqa/kql -- isolate one specific opcode family/dispatch pattern
 each) or real Koloq source (bench_*.kq, compiled via kqc -- goes
 through the real compiler's own register allocation, so it's the more
 representative "is this VM fast enough to actually use" number;
@@ -22,7 +22,7 @@ correctness regression is a louder problem than a speed one, and this
 script would otherwise happily report a "fast" but wrong build).
 
 Usage (from anywhere; paths are resolved relative to this file):
-    # with the Koloq environment active (nxa/nxl/kqvm on PATH):
+    # with the Koloq environment active (kqa/kql/kqvm on PATH):
     python3 vm/bench/run_bench.py
 
 Options:
@@ -30,7 +30,7 @@ Options:
     --c99-cflags OPT  override the C99 build's optimization flags (default '-O2 -flto',
                       kept in sync with vm/Makefile's own CFLAGS)
     --keep-build       don't delete the temporary build/assembly directory
-    --nvm PATH        measure this already-built C99 kqvm instead of building one; needed
+    --kqvm PATH       measure this already-built C99 kqvm instead of building one; needed
                       under Windows, where the build is CMake + MSVC, not make + cc
                       (vm/build/win/kqvm.exe)
 """
@@ -105,9 +105,9 @@ COMPARE = {
 }
 
 
-def build_compare_nxe(element: str, n: int, build_dir: Path) -> Path:
+def build_compare_kqx(element: str, n: int, build_dir: Path) -> Path:
     """Substitutes N into programs/compare/cmp_{element}.kq and compiles it
-    via kqc, with the same cwd-relative invocation build_nxe uses."""
+    via kqc, with the same cwd-relative invocation build_kqx uses."""
     name = f"cmp_{element}_{n}"
     src = (COMPARE_DIR / f"cmp_{element}.kq").read_text().replace("__N__", str(n))
     (build_dir / f"{name}.kq").write_text(src)
@@ -176,7 +176,7 @@ def check_machine_is_idle(allow_loaded, when):
         "Absolute timings taken here would be wrong by a factor of 3-4 while still "
         "LOOKING plausible, because contention scales both sides alike.\n"
         "Close what is running and re-run, or pass --allow-loaded if you only need "
-        "the nvm/python RATIOS and will not quote the milliseconds.")
+        "the kqvm/python RATIOS and will not quote the milliseconds.")
 
 
 def check_toolchain():
@@ -218,39 +218,39 @@ def build_c99_binary(build_dir: Path, cflags: str) -> Path:
 COMPACT_PAUSE_ITEMS = 20000
 
 
-def build_nxe_from_local(name: str, build_dir: Path) -> Path:
-    """build_nxe for a source ALREADY written into build_dir (a program with a
+def build_kqx_from_local(name: str, build_dir: Path) -> Path:
+    """build_kqx for a source ALREADY written into build_dir (a program with a
     __N__ placeholder substituted), so the copy step does not overwrite it."""
-    nxe_name = f"{name}.kqx"
-    r = subprocess.run(["kqc", f"{name}.kq", "--kqx", nxe_name],
+    kqx_name = f"{name}.kqx"
+    r = subprocess.run(["kqc", f"{name}.kq", "--kqx", kqx_name],
                        capture_output=True, text=True, cwd=str(build_dir))
     if r.returncode != 0:
         die(f"kqc failed for {name}:\n{r.stdout}\n{r.stderr}")
-    for cand in (build_dir / nxe_name, build_dir / "output" / nxe_name):
+    for cand in (build_dir / kqx_name, build_dir / "output" / kqx_name):
         if cand.exists():
             return cand
     die(f"kqc reported success for {name} but produced no .kqx")
 
 
-def build_nxe(name: str, build_dir: Path) -> Path:
+def build_kqx(name: str, build_dir: Path) -> Path:
     """Compiles programs/{name}.kq via kqc, or assembles+links
-    programs/{name}.kqa via nxa/kql -- whichever source exists."""
-    nx_src = PROGRAMS_DIR / f"{name}.kq"
-    nxa_src = PROGRAMS_DIR / f"{name}.kqa"
+    programs/{name}.kqa via kqa/kql -- whichever source exists."""
+    kq_src = PROGRAMS_DIR / f"{name}.kq"
+    kqa_src = PROGRAMS_DIR / f"{name}.kqa"
 
-    if nx_src.exists():
+    if kq_src.exists():
         # kqc resolves its own source/cache/module paths relative to the
         # invocation's cwd, and gets confused by an absolute input path
         # pointing outside it (confirmed empirically: an out-of-tree
         # absolute path produced a bogus lexer error, not a real one in
         # the source) -- copy the source in and invoke with a bare
         # relative filename, matching how it's invoked everywhere else
-        # in this toolchain (nxa/kql too).
+        # in this toolchain (kqa/kql too).
         local_src = build_dir / f"{name}.kq"
-        shutil.copyfile(nx_src, local_src)
-        nxe_name = f"{name}.kqx"
+        shutil.copyfile(kq_src, local_src)
+        kqx_name = f"{name}.kqx"
         r = subprocess.run(
-            ["kqc", nxe_name.replace(".kqx", ".kq"), "--kqx", nxe_name],
+            ["kqc", kqx_name.replace(".kqx", ".kq"), "--kqx", kqx_name],
             capture_output=True, text=True, cwd=str(build_dir),
         )
         if r.returncode != 0:
@@ -258,23 +258,23 @@ def build_nxe(name: str, build_dir: Path) -> Path:
         # kqc nests its output under an `output/` subdirectory of the
         # invocation's cwd, even with a plain relative --kqx name
         # (confirmed empirically, not documented).
-        nxe = build_dir / nxe_name
-        nested = build_dir / "output" / nxe_name
+        kqx = build_dir / kqx_name
+        nested = build_dir / "output" / kqx_name
         if nested.exists():
             return nested
-        if nxe.exists():
-            return nxe
-        die(f"kqc reported success for {name} but produced no .kqx at {nxe} or {nested}")
+        if kqx.exists():
+            return kqx
+        die(f"kqc reported success for {name} but produced no .kqx at {kqx} or {nested}")
 
     obj = build_dir / f"{name}.kqo"
-    nxe = build_dir / f"{name}.kqx"
-    r1 = subprocess.run(["kqa", str(nxa_src), "-o", str(obj)], capture_output=True, text=True)
+    kqx = build_dir / f"{name}.kqx"
+    r1 = subprocess.run(["kqa", str(kqa_src), "-o", str(obj)], capture_output=True, text=True)
     if r1.returncode != 0:
         die(f"kqa failed for {name}:\n{r1.stdout}\n{r1.stderr}")
-    r2 = subprocess.run(["kql", str(obj), "-o", str(nxe)], capture_output=True, text=True)
+    r2 = subprocess.run(["kql", str(obj), "-o", str(kqx)], capture_output=True, text=True)
     if r2.returncode != 0:
         die(f"kql failed for {name}:\n{r2.stdout}\n{r2.stderr}")
-    return nxe
+    return kqx
 
 
 def timed_runs(cmd, runs: int):
@@ -324,7 +324,7 @@ def main():
     parser.add_argument("--c99-cflags", default="-O2 -flto")
     parser.add_argument("--keep-build", action="store_true")
     parser.add_argument(
-        "--nvm", metavar="PATH",
+        "--kqvm", metavar="PATH",
         help="measure this already-built C99 kqvm instead of building one with make and cc "
              "(--c99-cflags is then ignored); required under Windows",
     )
@@ -336,7 +336,7 @@ def main():
     parser.add_argument(
         "--compare-python", action="store_true",
         help="also run the paired Koloq-vs-native-CPython programs (programs/compare/) "
-             "and report the nvm/python ratio per language element",
+             "and report the kqvm/python ratio per language element",
     )
     args = parser.parse_args()
 
@@ -347,32 +347,32 @@ def main():
     build_dir = (Path(tempfile.gettempdir()) if os.name == "nt" else Path("/tmp")) / "kqvm_bench_build"
     build_dir.mkdir(parents=True, exist_ok=True)
 
-    if args.nvm:
-        c99_bin = Path(args.nvm).resolve()
+    if args.kqvm:
+        c99_bin = Path(args.kqvm).resolve()
         if not c99_bin.is_file():
-            die(f"--nvm {args.nvm}: no such file")
+            die(f"--kqvm {args.kqvm}: no such file")
         print(f"Measuring the C99 kqvm {c99_bin} (not rebuilt)")
     elif os.name == "nt":
-        die("under Windows, pass --nvm vm/build/win/kqvm.exe: the C99 VM is built "
+        die("under Windows, pass --kqvm vm/build/win/kqvm.exe: the C99 VM is built "
             "with CMake + MSVC (vm/build/build_windows.sh), not with make + cc")
     else:
         print(f"Building C99 kqvm ({args.c99_cflags})...")
         c99_bin = build_c99_binary(build_dir, args.c99_cflags)
     # The reference VM, by its path: under Windows the C VM's own kqvm.exe can be on
     # PATH too, and a C VM measured against itself would read as a 1x speedup.
-    ref_nvm = shutil.which("kqvm")
-    if os.path.realpath(ref_nvm) == os.path.realpath(c99_bin):
-        die(f"the 'kqvm' on PATH is the C99 VM itself ({ref_nvm}), not a second VM to compare with")
-    print(f"Reference VM: {ref_nvm}")
+    ref_kqvm = shutil.which("kqvm")
+    if os.path.realpath(ref_kqvm) == os.path.realpath(c99_bin):
+        die(f"the 'kqvm' on PATH is the C99 VM itself ({ref_kqvm}), not a second VM to compare with")
+    print(f"Reference VM: {ref_kqvm}")
 
     rows = []
     gc_stdout = {}
     for name, extra_args in BENCHMARKS.items():
         print(f"Building {name}...")
-        nxe = build_nxe(name, build_dir)
+        kqx = build_kqx(name, build_dir)
 
-        py_times, py_exit, py_stdout = timed_runs([ref_nvm] + extra_args + [str(nxe)], args.runs)
-        c99_times, c99_exit, c99_stdout = timed_runs([str(c99_bin)] + extra_args + [str(nxe)], args.runs)
+        py_times, py_exit, py_stdout = timed_runs([ref_kqvm] + extra_args + [str(kqx)], args.runs)
+        c99_times, c99_exit, c99_stdout = timed_runs([str(c99_bin)] + extra_args + [str(kqx)], args.runs)
 
         if py_exit != c99_exit:
             die(
@@ -392,20 +392,20 @@ def main():
         cmp_runs = min(args.runs, 3)
         for element, n in COMPARE.items():
             print(f"Building compare/{element} (N={n})...")
-            nxe = build_compare_nxe(element, n, build_dir)
-            nx_times, nx_exit, nx_out = timed_runs([str(c99_bin), "--heap-size", "512M", str(nxe)], cmp_runs)
+            kqx = build_compare_kqx(element, n, build_dir)
+            kq_times, kq_exit, kq_out = timed_runs([str(c99_bin), "--heap-size", "512M", str(kqx)], cmp_runs)
             py_times, py_exit, py_out = timed_runs(
                 [sys.executable, str(COMPARE_DIR / f"cmp_{element}.py"), str(n)], cmp_runs
             )
-            if nx_exit != 0 or py_exit != 0:
-                die(f"compare/{element}: exit codes nvm={nx_exit} python={py_exit}")
+            if kq_exit != 0 or py_exit != 0:
+                die(f"compare/{element}: exit codes kqvm={kq_exit} python={py_exit}")
             if os.name == "nt":
                 # CPython's text-mode stdout writes CRLF under Windows; kqvm writes LF.
                 py_out = py_out.replace("\r\n", "\n")
-            if nx_out != py_out:
+            if kq_out != py_out:
                 die(f"compare/{element}: OUTPUT DIFFERS between kqvm and python -- a correctness bug, not a speed number:\n"
-                    f"kqvm: {nx_out[:200]!r}\npython: {py_out[:200]!r}")
-            cmp_rows.append((element, n, min(nx_times), min(py_times)))
+                    f"kqvm: {kq_out[:200]!r}\npython: {py_out[:200]!r}")
+            cmp_rows.append((element, n, min(kq_times), min(py_times)))
 
     # Before the cleanup: build_dir holds the benchmark binary itself, so
     # anything that still needs to RUN has to run here, not in the report
@@ -416,7 +416,7 @@ def main():
         if not src.exists():
             compaction_out[prog] = "missing"
             continue
-        # BaseException, not Exception: build_nxe reports a compile failure by
+        # BaseException, not Exception: build_kqx reports a compile failure by
         # calling die(), which raises SystemExit -- an `except Exception` here
         # let a failed build kill the whole report silently, which is what it
         # did the first time.
@@ -424,10 +424,10 @@ def main():
             if n is not None:
                 # like the compare/ programs, this one carries a __N__ placeholder
                 (build_dir / f"{prog}.kq").write_text(src.read_text().replace("__N__", str(n)))
-                nxe = build_nxe_from_local(prog, build_dir)
+                kqx = build_kqx_from_local(prog, build_dir)
             else:
-                nxe = build_nxe(prog, build_dir)
-            r = subprocess.run([str(c99_bin), "--heap-size", "512M", str(nxe)],
+                kqx = build_kqx(prog, build_dir)
+            r = subprocess.run([str(c99_bin), "--heap-size", "512M", str(kqx)],
                                capture_output=True, text=True, timeout=300)
             compaction_out[prog] = (r.stdout.strip() if r.returncode == 0
                                     else f"FAILED (exit {r.returncode}) {r.stderr.strip()[:120]}")
@@ -445,11 +445,11 @@ def main():
     if cmp_rows:
         print()
         print("Koloq (C99 kqvm) vs native CPython, same program logic -- performance track yardstick (target: ratio < 1.0):")
-        print(f"{'element':<10} {'N':>10} {'kqvm min':>10} {'python min':>12} {'ratio nvm/py':>14}")
+        print(f"{'element':<10} {'N':>10} {'kqvm min':>10} {'python min':>12} {'ratio kqvm/py':>14}")
         print("-" * 60)
-        for element, n, nx_min, py_min in cmp_rows:
-            ratio = nx_min / py_min if py_min > 0 else float("inf")
-            print(f"{element:<10} {n:>10} {fmt(nx_min):>10} {fmt(py_min):>12} {ratio:>13.1f}x")
+        for element, n, kq_min, py_min in cmp_rows:
+            ratio = kq_min / py_min if py_min > 0 else float("inf")
+            print(f"{element:<10} {n:>10} {fmt(kq_min):>10} {fmt(py_min):>12} {ratio:>13.1f}x")
         print(f"(CPython {sys.version.split()[0]}; each timing is the best of {min(args.runs, 3)} runs)")
 
     print()
@@ -462,7 +462,7 @@ def main():
             f"{fmt(c99_med):>10} {speedup:>13.1f}x {exit_code:>6}"
         )
     print()
-    built = f"the given {c99_bin.name}, not rebuilt" if args.nvm else f"built with {args.c99_cflags}"
+    built = f"the given {c99_bin.name}, not rebuilt" if args.kqvm else f"built with {args.c99_cflags}"
     print(f"(C99 {built}; each timing is {args.runs} runs; "
           "'min' is the fairest single-shot number, 'med' shows run-to-run noise.)")
 

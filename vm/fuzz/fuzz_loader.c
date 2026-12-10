@@ -48,7 +48,7 @@ static uint64_t next(void) {                    /* xorshift64* */
 }
 static size_t below(size_t n) { return n == 0 ? 0 : (size_t)(next() % n); }
 
-typedef struct seed { uint8_t* data; size_t size; int is_nxd; } seed_t;
+typedef struct seed { uint8_t* data; size_t size; int is_kqd; } seed_t;
 
 static uint8_t* read_all(const char* path, size_t* size) {
     FILE* f = fopen(path, "rb");
@@ -104,7 +104,7 @@ static size_t mutate(uint8_t* b, size_t n, size_t cap) {
 
 static int g_diff;                              /* FUZZ_DIFF=1: the fast path against the full one */
 
-static void load_nxe(const uint8_t* d, size_t n, unsigned long* ok) {
+static void load_kqx(const uint8_t* d, size_t n, unsigned long* ok) {
     kqvm_program_t prog;
     if (kqvm_load_nxe_bytes(&prog, d, n, 1u << 20, 1u << 20) == KQVM_LOAD_OK) {
         (*ok)++;
@@ -125,7 +125,7 @@ static void load_nxe(const uint8_t* d, size_t n, unsigned long* ok) {
     }
 }
 
-static void load_nxd(const uint8_t* d, size_t n, unsigned long* ok) {
+static void load_kqd(const uint8_t* d, size_t n, unsigned long* ok) {
     static uint8_t region[1u << 20];
     kqvm_rtti_table_t prtti;
     if (!kqvm_rtti_init(&prtti, 16)) return;
@@ -159,7 +159,7 @@ int main(int argc, char** argv) {
         s.data = read_all(line, &s.size);
         if (s.data == NULL) continue;
         size_t len = strlen(line);
-        s.is_nxd = len > 4 && strcmp(line + len - 4, ".kqd") == 0;
+        s.is_kqd = len > 4 && strcmp(line + len - 4, ".kqd") == 0;
         seeds = (seed_t*)realloc(seeds, (count + 1) * sizeof *seeds);
         seeds[count++] = s;
         if (s.size > widest) widest = s.size;
@@ -173,13 +173,13 @@ int main(int argc, char** argv) {
     snprintf(current, sizeof current, "%s/current.bin", argv[2]);
     size_t cap = widest + 4096;
     uint8_t* buf = (uint8_t*)malloc(cap);
-    unsigned long accepted = 0, nxd_runs = 0;
+    unsigned long accepted = 0, kqd_runs = 0;
     if (iterations == 0) {                       /* replay: each seed loaded as it is (a finding kept) */
         for (size_t k = 0; k < count; k++) {
-            if (seeds[k].is_nxd) { load_nxd(seeds[k].data, seeds[k].size, &accepted); nxd_runs++; }
-            else load_nxe(seeds[k].data, seeds[k].size, &accepted);
+            if (seeds[k].is_kqd) { load_kqd(seeds[k].data, seeds[k].size, &accepted); kqd_runs++; }
+            else load_kqx(seeds[k].data, seeds[k].size, &accepted);
         }
-        printf("fuzz_loader: %lu files replayed (%lu libraries), %lu loaded, 0 memory error\n", (unsigned long)count, nxd_runs, accepted);
+        printf("fuzz_loader: %lu files replayed (%lu libraries), %lu loaded, 0 memory error\n", (unsigned long)count, kqd_runs, accepted);
         free(buf);
         return 0;
     }
@@ -190,11 +190,11 @@ int main(int argc, char** argv) {
         FILE* f = fopen(current, "wb");
         if (f != NULL) { fwrite(buf, 1, n, f); fclose(f); }
         alarm(FUZZ_INPUT_SECONDS);
-        if (s->is_nxd) { load_nxd(buf, n, &accepted); nxd_runs++; }
-        else load_nxe(buf, n, &accepted);
+        if (s->is_kqd) { load_kqd(buf, n, &accepted); kqd_runs++; }
+        else load_kqx(buf, n, &accepted);
         alarm(0);
     }
-    printf("fuzz_loader: %lu inputs (%lu libraries), %lu loaded, 0 memory error\n", iterations, nxd_runs, accepted);
+    printf("fuzz_loader: %lu inputs (%lu libraries), %lu loaded, 0 memory error\n", iterations, kqd_runs, accepted);
     free(buf);
     return 0;
 }
