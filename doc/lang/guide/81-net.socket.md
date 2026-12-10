@@ -39,11 +39,12 @@ s.close()
 | `accept() -> Socket` | Blocking; on a non-blocking listener, see §81.3 |
 | `connect(addr)` | Client side |
 | `send(data) -> int32` / `recv(max) -> array<uint8,0>` | Connected (TCP-style) I/O |
+| `peek(max) -> array<uint8>` | The bytes waiting, left for the next `recv` (§81.4) |
 | `send_to(data, addr) -> int32` / `recv_from(max) -> struct net.addr.Datagram` | Connectionless (UDP-style) I/O |
 | `send_string(s) -> int32` / `recv_string(max) -> string` | Text convenience — see §81.2 |
 | `set_option(level, option, value)` | Raw `setsockopt` — no `SOL_SOCKET`/`SO_*` constants are predefined; supply the numeric values yourself |
 | `set_blocking(blocking: bool)` / `set_timeout(d)` | Non-blocking mode: §81.3 |
-| `would_block() -> bool` | Whether the last `accept`, `send`, `recv`, `send_to` or `recv_from` of a non-blocking socket would have waited (§81.3) |
+| `would_block() -> bool` | Whether the last `accept`, `send`, `recv`, `peek`, `send_to` or `recv_from` of a non-blocking socket would have waited (§81.3) |
 | `close()` | |
 | `raw() -> RawSocket` | The underlying native file descriptor, wrapped: an exclusive object (never copied, given by `mov`), which [`net.link.adopt_local`](141-net.link.md) takes; `value()` gives the descriptor as an `int64` |
 | `reader() -> io.stream.Reader` / `writer() -> io.stream.Writer` | Adapt to [`io.stream`](68-io.md#682-streaming-io-iostream) |
@@ -135,11 +136,11 @@ actor by `mov`.
 
 ## 81.3 Non-blocking sockets
 
-`set_blocking(false)` makes a socket non-blocking: its `accept`, `send`, `recv`, `send_to`
-and `recv_from` never wait and take no worker thread, and one that would have waited says it
+`set_blocking(false)` makes a socket non-blocking: its `accept`, `send`, `recv`, `peek`,
+`send_to` and `recv_from` never wait and take no worker thread, and one that would have waited says it
 through `would_block()` -- never through an exception for the wait itself:
 
-- `recv(max)` and `recv_from(max)` give `[]` with `would_block()` true when nothing is there;
+- `recv(max)`, `peek(max)` and `recv_from(max)` give `[]` with `would_block()` true when nothing is there;
   `[]` with `would_block()` false stays the end of the stream.
 - `send(data)` and `send_to(data, addr)` give the count of bytes that left, `0` with
   `would_block()` true when none could.
@@ -175,6 +176,30 @@ while serving {
 }
 ```
 
+
+## 81.4 Looking without taking: `peek`
+
+`peek(max)` reads the bytes waiting on the socket without taking them (`recv` with
+`MSG_PEEK`): the next `recv` gives them again. A server reads a protocol's first bytes this
+way to choose who handles the connection, then hands it over untouched. Like `recv`, it waits
+on a blocking socket, gives what has arrived (at most `max`, possibly fewer) and `[]` at the
+end of the stream; on a non-blocking socket, `[]` with `would_block()` true when nothing is
+there (§81.3). On a datagram socket it gives the start of the next datagram, which stays queued
+whole: the next `recv` gives all of it. A closed socket throws `SocketException`
+(`peek failed: ...`).
+
+A server that tells a TLS client from a plain one by its first byte (`0x16` opens a TLS
+handshake); it needs a client, so it is not run here:
+
+```koloq no-check
+var conn : net.socket.Socket = listener.accept()
+var first : array<uint8> = conn.peek(1)
+if first.len() == 1 and first[0] == cast<uint8>(0x16) {
+    // a TLS handshake: give the connection, its bytes untouched, to the TLS side
+} else {
+    var line : array<uint8> = conn.recv(4096)   // the same bytes peek saw, and what follows
+}
+```
 
 ---
 

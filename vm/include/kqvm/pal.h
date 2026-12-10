@@ -738,6 +738,9 @@ int pal_socket_connect(pal_socket_t sock, int family, const char* addr, uint16_t
 /* Byte counts, 0 for end of stream (receive), -1 on failure. */
 long pal_socket_send(pal_socket_t sock, const void* data, size_t len);
 long pal_socket_recv(pal_socket_t sock, void* buf, size_t cap);
+/* As pal_socket_recv, the bytes left waiting (MSG_PEEK): the next receive gives them again.
+ * A datagram longer than `cap` gives its first `cap` bytes on every system. */
+long pal_socket_peek(pal_socket_t sock, void* buf, size_t cap);
 long pal_socket_sendto(pal_socket_t sock, int family, const char* addr, uint16_t port, const void* data,
                        size_t len);
 /* Also writes the sender as text (at most `from_cap` bytes, NUL included)

@@ -853,6 +853,17 @@ long pal_socket_recv(pal_socket_t sock, void* buf, size_t cap) {
     return (n == SOCKET_ERROR) ? -1 : (long)n;
 }
 
+long pal_socket_peek(pal_socket_t sock, void* buf, size_t cap) {
+    int want = pal_win32_io_len(cap);
+    int n = recv((SOCKET)sock, (char*)buf, want, MSG_PEEK);
+    if (n == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE) {
+        /* A datagram longer than the buffer: Winsock fills the buffer and says so as an
+         * error, where POSIX truncates in silence. Its first `cap` bytes, as there. */
+        return (long)want;
+    }
+    return (n == SOCKET_ERROR) ? -1 : (long)n;
+}
+
 long pal_socket_sendto(pal_socket_t sock, int family, const char* addr, uint16_t port, const void* data,
                        size_t len) {
     struct sockaddr_storage sa;

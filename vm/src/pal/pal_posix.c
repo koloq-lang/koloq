@@ -768,6 +768,11 @@ long pal_socket_recv(pal_socket_t sock, void* buf, size_t cap) {
     return (n < 0) ? -1 : (long)n;
 }
 
+long pal_socket_peek(pal_socket_t sock, void* buf, size_t cap) {
+    ssize_t n = recv(sock, buf, cap, MSG_PEEK);
+    return (n < 0) ? -1 : (long)n;
+}
+
 long pal_socket_sendto(pal_socket_t sock, int family, const char* addr, uint16_t port, const void* data,
                        size_t len) {
     struct sockaddr_storage sa;
