@@ -43,7 +43,7 @@ def literal(name, items):
     return f'const {name} : string = ""\n{body}\n'
 
 
-def nx_string(s):
+def kq_string(s):
     """`s` as a Koloq string literal."""
     escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
     return '"' + escaped.replace("{", "{{").replace("}", "}}") + '"'
@@ -75,8 +75,8 @@ reference: the {len(charrefs)} code points it replaces (`_invalid_charrefs`) and
 #/
 module encoding.html
 
-{array_fn("__entity_names", "The names, sorted.", [nx_string(n) for n in names])}
-{array_fn("__entity_values", "Their characters, in the same order.", [nx_string(html.entities.html5[n]) for n in names])}
+{array_fn("__entity_names", "The names, sorted.", [kq_string(n) for n in names])}
+{array_fn("__entity_values", "Their characters, in the same order.", [kq_string(html.entities.html5[n]) for n in names])}
 // The numeric references replaced: code point, then its replacement's code points.
 {literal("__INVALID_CHARREFS", [f"{k}:{ord(v)}" for k, v in charrefs])}
 // The numeric references dropped.
