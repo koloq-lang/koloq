@@ -207,8 +207,10 @@ if first.len() == 1 and first[0] == cast<uint8>(0x16) {
 `peer_addr()` gives the IP and port of the peer a socket is connected to (`getpeername`): on
 an accepted connection, the client; on a client, the server; on a datagram socket given a
 destination by `connect`, that destination. It never waits. An IPv6 address comes without
-brackets or zone, as `V6`; an IPv6 socket that accepted an IPv4 client gives its mapped form,
-`::ffff:192.0.2.1`, still `V6`. A socket connected to nobody (a listener, a fresh socket)
+brackets or zone, as `V6`. An IPv6 socket that accepted an IPv4 client gives its mapped
+form, `::ffff:192.0.2.1`, still `V6` -- whether such a socket takes IPv4 clients at all
+depends on the system (`IPV6_V6ONLY`: off by default on Linux and macOS, on by default on
+Windows; `set_option` changes it). A socket connected to nobody (a listener, a fresh socket)
 or closed throws `SocketException` (`the peer's address cannot be read: ...`); a `LOCAL`
 socket throws too, since it has no IP address -- `peer_identity()` (§81.1) says who is at
 the other end. [`net.tls`](104-net.tls.md#1043-tlssocket) gives the same from a session.
