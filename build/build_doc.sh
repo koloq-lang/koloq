@@ -17,7 +17,7 @@
 #      (`koloq-doc guides`, kqtc.doc.guides).
 #   3. the Markdown archive, koloq-doc-md.zip: the Markdown sources of the user guide
 #      and the language specification in one zip, which koloq-mcp reads (`koloq-doc markdown`;
-#      doc/tools/spec/koloq-mcp). It is an optional part of the development kit: a kit
+#      doc/tools/spec/koloq-mcp). It is an optional part of the toolchain: a toolchain
 #      installer may leave it out, and koloq-mcp works without it.
 #   4. the skills of an agent that writes Koloq, skills/: doc/skills/ of this repository,
 #      one folder a skill (SKILL.md), as they are; `koloq skills install` links them
@@ -50,7 +50,7 @@ REPO_ROOT="$(cd "$HERE/.." && pwd)"
 SRC_DIR="${KOLOQ_SRC_DIR:-std}"
 FONTS_DIR="$REPO_ROOT/toolchain/tools/kqdoc/fonts"   # the titles' and the code's fonts (OFL-1.1)
 ROOT_LABEL="Standard Library"
-# The version the API pages show: the toolchain's, as the kits name it (build/dist.sh)
+# The version the API pages show: the toolchain's, as the toolchains name it (build/dist.sh)
 DOC_VERSION="$(sed -n 's/^version = //p' "$REPO_ROOT/VERSION")"
 if [ "$(sed -n 's/^status = //p' "$REPO_ROOT/VERSION")" != release ]; then
     DOC_VERSION="$DOC_VERSION-b$(sed -n 's/^build = //p' "$REPO_ROOT/VERSION").dev"

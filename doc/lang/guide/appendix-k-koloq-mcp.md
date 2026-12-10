@@ -186,7 +186,7 @@ that runs code. A reviewer that only reads is `"args": ["--read-only", "--no-run
 ### Resources and prompts
 
 Beside the tools, koloq-mcp offers the pages of this guide and of the language specification as
-**resources** (`koloq-doc:lang/guide/24-loops.md`, read from `koloq-doc-md.zip`), and the kit's
+**resources** (`koloq-doc:lang/guide/24-loops.md`, read from `koloq-doc-md.zip`), and the toolchain's
 skills (`$KOLOQ_STD_DOC/skills`, appendix G, `koloq skills`) as **prompts**: a client that shows
 them offers `/koloq-project`, `/koloq-syntax`... as commands. Without the archive, or without the
 skills, there are none. Every tool's result is also sent as `structuredContent`.
@@ -320,7 +320,7 @@ cannot be parsed.
 | `KOLOQ_STD_DOC` | the archive of this guide, `koloq-doc-md.zip` (optional) |
 | `KOLOQ_HOME`, `KOLOQ_INDEX_URL`, `KOLOQ_TARGET_DIR` | the project and index tools, as `koloq` and `kqapp` read them |
 
-The VM of an installed kit sets the first three when they are not set, so the kit's koloq-mcp
+The VM of an installed toolchain sets the first three when they are not set, so the toolchain's koloq-mcp
 needs nothing more; an activated development environment sets them too. Without
 `KOLOQ_STD_LIB` or `KOLOQ_STD_BIN`, koloq-mcp stops at start and says which; without
 `KOLOQ_STD_DOC`, the guide is not installed and the rest works.

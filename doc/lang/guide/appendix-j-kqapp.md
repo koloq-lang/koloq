@@ -101,7 +101,7 @@ $ kqapp update
 `targets = ["kqx"]`. kqapp refuses a library, which is a dependency for `koloq`:
 
 ```
-error: zlog-core 1.4.0: a library, not an application: kqapp installs and runs programs (a package whose targets hold "kqx"); a library is a dependency, for koloq
+kqapp: error: zlog-core 1.4.0: a library, not an application: kqapp installs and runs programs (a package whose targets hold "kqx"); a library is a dependency, for koloq
 ```
 
 A package that builds both a library and a program is an application too: kqapp takes its
@@ -166,7 +166,7 @@ its status is the command's. kqapp starts from your environment, then:
    one is still missing:
 
    ```
-   error: notes 1.0.0: needs DATABASE_URL (sqlite: The database to connect to, as a URL): set it, or --env DATABASE_URL=…
+   kqapp: error: notes 1.0.0: needs DATABASE_URL (sqlite: The database to connect to, as a URL): set it, or --env DATABASE_URL=…
    ```
 
 A **secret** variable is never shown. `--heap-size`, `--stack-size` and `--workers` give

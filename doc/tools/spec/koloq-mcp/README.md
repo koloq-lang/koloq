@@ -20,7 +20,7 @@ symbols, hover, definition, references), `koloq-doc`'s reader of documentation c
 (`kqtc.doc`), the virtual machine's debug adapter (`koloq-vm-c99-dap`), and the documentation
 embedded in the libraries (documentation comments specification, 6.3) and the Markdown archive
 of the user guide and the language specification (`koloq-doc-md.zip`), an optional part of the
-development kit (5.2).
+toolchain (5.2).
 
 | # | Chapter | Status |
 |---|---|---|
@@ -32,5 +32,5 @@ development kit (5.2).
 
 **What is not here.** `koloq-mcp` does not call any model, and it is not a sandbox for
 untrusted code (4.5). Beside its tools, it offers the guide's pages as MCP resources and the
-kit's skills as prompts (the guide's appendix K); it speaks over standard input and output
+toolchain's skills as prompts (the guide's appendix K); it speaks over standard input and output
 only, not the Streamable HTTP transport.

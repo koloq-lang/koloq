@@ -3,11 +3,11 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #########################################################################################
 # The release's Alpine packages of one architecture, made and checked (release.yml, its musl
-# jobs): run as root under Alpine, on the kits a musl job assembled.
+# jobs): run as root under Alpine, on the toolchains a musl job assembled.
 #
-#   install/apk_release.sh <kits-dir> <out-dir>
+#   install/apk_release.sh <toolchains-dir> <out-dir>
 #
-# <kits-dir> holds the kit and the runtime of the target (koloq-<version>-linux-<arch>-musl/,
+# <toolchains-dir> holds the toolchain and the runtime of the target (koloq-<version>-linux-<arch>-musl/,
 # koloq-runtime-.../); install/apk.sh makes a package of each into <out-dir>. They are
 # signed with the project's apk key when APK_SECRET_KEY holds it (its public half,
 # koloq-packages.rsa.pub, written into <out-dir> to ship with the release, and installed in
@@ -15,12 +15,12 @@
 # packages are removed once checked: they are never published. APK_PUBKEY_SHA256, when set, is
 # the SHA-256 the public half must have (the project's key): another key fails the run.
 #
-# The check: the kit installed by apk, a program built and run; the runtime in its place, no
+# The check: the toolchain installed by apk, a program built and run; the runtime in its place, no
 # kqc; then nothing left once it is removed.
 #########################################################################################
 set -euo pipefail
-KITS="${1:?usage: install/apk_release.sh <kits-dir> <out-dir>}"
-OUT="${2:?usage: install/apk_release.sh <kits-dir> <out-dir>}"
+KITS="${1:?usage: install/apk_release.sh <toolchains-dir> <out-dir>}"
+OUT="${2:?usage: install/apk_release.sh <toolchains-dir> <out-dir>}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$OUT"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/koloq-apk-release.XXXXXX")"

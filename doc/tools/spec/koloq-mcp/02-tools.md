@@ -36,7 +36,7 @@ are `readOnlyHint: true` (their writes are caches and `target/`); `koloq_build`,
 `readOnlyHint: false` and `destructiveHint: true`: a client asks before running them.
 
 Beside the tools, `koloq-mcp` offers the guide's and the specification's pages as resources (2.23) and
-the kit's skills as prompts (2.24).
+the toolchain's skills as prompts (2.24).
 
 The tools fall in six groups:
 - **snippets and the language**: `koloq_check_snippet`, `koloq_run_snippet`, `koloq_repl`, `koloq_doc`,
@@ -652,16 +652,16 @@ language does, which `koloq_doc` and `koloq_search_stdlib`, made for the library
                  "truncated": false } ] }
 ```
 
-1. **What it reads.** The **Markdown archive** of the development kit,
+1. **What it reads.** The **Markdown archive** of the toolchain,
    `$KOLOQ_STD_DOC/koloq-doc-md.zip` (5.2): one zip file that holds the Markdown sources
    of the user guide (`lang/guide/`, its appendices included) and of the language
    specification (`lang/spec/`), at those paths. `koloq-mcp` reads it with the standard
    module `compress` (`ZipReader`), one entry at a time; nothing is extracted to disk.
-2. **Without it.** The archive is an optional part of the development kit, recommended
+2. **Without it.** The archive is an optional part of the toolchain, recommended
    with `koloq-mcp`; `koloq-mcp` works without it:
    - the tool is still offered, so that an assistant learns why it cannot answer and can
      tell the person; each call is then an error of the call (3.3): `the language guide
-     is not installed: install the development kit's Markdown documentation
+     is not installed: install the toolchain's Markdown documentation
      ($KOLOQ_STD_DOC/koloq-doc-md.zip); meanwhile, koloq_doc and koloq_search_stdlib cover the
      standard library`;
    - an archive that cannot be read (not a zip, truncated) is treated as absent, and the
@@ -746,9 +746,9 @@ of the sections `koloq_search_guide` returns.
 3. Without the archive there are no resources, and the `resources` capability is not
    declared. `resources/templates/list` answers an empty list.
 
-## 2.24 Prompts: the kit's skills
+## 2.24 Prompts: the toolchain's skills
 
-The skills the kit ships for coding agents (`$KOLOQ_STD_DOC/skills/<name>/SKILL.md`, which
+The skills the toolchain ships for coding agents (`$KOLOQ_STD_DOC/skills/<name>/SKILL.md`, which
 `koloq skills` links into the agents' directories), as MCP prompts: a client that does not
 read skills directories offers them as commands (`/koloq-project`).
 

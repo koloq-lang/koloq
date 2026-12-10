@@ -9,8 +9,8 @@ description: Install, run, list, update, uninstall and verify a Koloq applicatio
 (`targets` with `kqx`). It compiles nothing, needs no project, no `kqc`, no `koloq`. A
 library `.kqp` is refused (it is a dependency, for `koloq`: see **koloq-pkg**).
 
-Full reference: the guide's appendix J, `doc/lang/guide/appendix-j-kqapp.html` in the kit's
-documentation (`$KOLOQ_STD_DOC`). `kqapp` is in the kit's `bin/` beside `kqvm`; the
+Full reference: the guide's appendix J, `doc/lang/guide/appendix-j-kqapp.html` in the toolchain's
+documentation (`$KOLOQ_STD_DOC`). `kqapp` is in the toolchain's `bin/` beside `kqvm`; the
 environment: see **koloq-project**.
 
 ## Naming an application

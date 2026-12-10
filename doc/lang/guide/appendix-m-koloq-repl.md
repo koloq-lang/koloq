@@ -31,7 +31,7 @@ true : bool
 ```
 
 `koloq-repl` needs `KOLOQ_STD_LIB`, like every tool of the development environment (the
-standard library its entries are compiled against); the `koloq-repl` of an installed kit sets
+standard library its entries are compiled against); the `koloq-repl` of an installed toolchain sets
 it itself.
 
 ## M.2 What you can type

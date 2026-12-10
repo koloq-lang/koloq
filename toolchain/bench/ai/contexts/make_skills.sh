@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the context of the condition `skills`: the skills koloq-syntax, koloq-pitfalls and
-# koloq-actors of a Koloq developer (doc/skills/ of this repository, the ones the kit ships and
+# koloq-actors of a Koloq developer (doc/skills/ of this repository, the ones the toolchain ships and
 # `koloq skills` installs), without their YAML header, one after the other. The skills of
 # building, testing and debugging are left out: they do not help a model that has no tools.
 #     contexts/make_skills.sh > work/skills.md

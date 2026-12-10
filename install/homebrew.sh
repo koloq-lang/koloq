@@ -7,16 +7,16 @@
 #   install/homebrew.sh <tag> <SHA256SUMS> > Formula/koloq.rb
 #   install/homebrew.sh --runtime <tag> <SHA256SUMS> > Formula/koloq-runtime.rb
 #
-# The formula installs the kit (koloq), or Koloq Runtime (koloq-runtime), of the release <tag> (b<N>) -- macOS universal, Linux x86_64
+# The formula installs the toolchain (koloq), or Koloq Runtime (koloq-runtime), of the release <tag> (b<N>) -- macOS universal, Linux x86_64
 # or arm64 -- whole under the keg's libexec, and links its commands into Homebrew's bin: the
-# VM finds the kit from its own path, links resolved, so it needs no variable. The archives
+# VM finds the toolchain from its own path, links resolved, so it needs no variable. The archives
 # and their SHA-256 are those SHA256SUMS lists (the release's, signed). The skills for coding
 # agents are linked by the user (`koloq skills install --user`, the caveats say so): a
 # formula's post_install cannot write outside Homebrew's prefix.
 #
 #   brew install koloq-lang/tap/koloq          (or koloq-lang/tap/koloq-runtime)
 #
-# The kit holds the runtime's commands too: each formula conflicts with the other.
+# The toolchain holds the runtime's commands too: each formula conflicts with the other.
 #########################################################################################
 set -euo pipefail
 RUNTIME=0
@@ -102,7 +102,7 @@ class $CLASS < Formula
     end
   end
 
-  conflicts_with "$OTHER", because: "the kit holds the runtime's commands too"
+  conflicts_with "$OTHER", because: "the toolchain holds the runtime's commands too"
 
   def install
     libexec.install Dir["*"]

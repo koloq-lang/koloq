@@ -185,7 +185,7 @@ library's.
    identity carries no version: only their name is checked.
 3. **`false`**: importing a global library is an error, at the `import` (1.5), before
    `kqc` runs:
-   `error: <dir>/src/main.kq:4:8: 'geometry' is a global library (<dir>/geometry.kqs, not
+   `koloq: error: <dir>/src/main.kq:4:8: 'geometry' is a global library (<dir>/geometry.kqs, not
    part of the standard library): declare it in [dependencies], or set
    [resolution] allow_global_libs = true`.
 4. **`true`**: the global libraries are given to `kqc` after the standard library, so
@@ -543,7 +543,7 @@ effect = "warn"                        # "deny" or "warn" (default)
    resolves) judges the graph before writing the lock, and a refusal stops it; `policy check`
    (6.36) judges the lock whatever `when` says. A refusal shows its path in the graph:
    ```
-   error: the policy `acme` refuses gplthing 0.3.0 (license GPL-3.0-only: not allowed)
+   koloq: error: the policy `acme` refuses gplthing 0.3.0 (license GPL-3.0-only: not allowed)
      app → report 2.1.0 → gplthing 0.3.0
      help: the policy allows MIT, Apache-2.0, BSD-3-Clause, ISC, MPL-2.0
    ```
@@ -667,7 +667,7 @@ they mean, and the VS Code extension reads the same file to complete and documen
    - A package without a runtime directory applies no base schema.
    - A program's `runtime.toml` stays the module `runtime`'s alone, strict, with the VM's
      messages: the base describes it for the editor and for the gate.
-5. **The messages** (`error: <file>:<line>: <detail>`, status 1; `warning:`):
+5. **The messages** (`koloq: error: <file>:<line>: <detail>`, status 1; `warning:`):
    `unknown key 'delivry' in [messages] (mesh: delivery, dedup_window, …)`;
    `unknown key 'limt' in [mailbox] (runtime: limit, when_full; mesh: monitor, …)` (a
    warning without Actor Mesh, then `(runtime: limit, when_full)`);

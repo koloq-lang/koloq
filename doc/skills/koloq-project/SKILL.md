@@ -27,7 +27,7 @@ Otherwise ask the user where Koloq is installed; do not search the disk for anot
 
 ```bash
 export PATH=<kqprefix>/bin:$PATH
-export KOLOQ_STD_LIB=<kqprefix>/lib     # optional: the kit sets it; a wrong one gives KQC-E301
+export KOLOQ_STD_LIB=<kqprefix>/lib     # optional: the toolchain sets it; a wrong one gives KQC-E301
 koloq --version                        # koloq 1.0.0-rc.1+b32 (build 32)
 koloq env doctor                       # "no problems found"
 ```

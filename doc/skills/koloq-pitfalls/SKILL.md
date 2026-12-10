@@ -131,7 +131,7 @@ ones: the program compiles and does something else.
 ## Toolchain
 
 35. **`KOLOQ_STD_LIB`, when set, must point at the toolchain's `lib/`**, or every build
-    fails on `root` (`KQC-E301`). An installed kit sets it itself when it is unset.
+    fails on `root` (`KQC-E301`). An installed toolchain sets it itself when it is unset.
 36. **`kqc` alone writes into `./output/`** and ignores `koloq.toml`; use `koloq build`.
 37. **Two toolchains on one machine**: check `koloq --version` when a construct the guide
     documents is rejected as unknown; an older toolchain earlier on `PATH` is the usual cause.

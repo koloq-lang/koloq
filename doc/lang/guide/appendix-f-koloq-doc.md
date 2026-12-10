@@ -125,7 +125,7 @@ koloq-doc build src/ --format html -d docs --private
 ### `koloq-doc markdown`
 
 Pack the Markdown sources of the user guide and of the language specification into one
-zip, the development kit's **Markdown archive**, read by the MCP server `koloq-mcp`
+zip, the toolchain's **Markdown archive**, read by the MCP server `koloq-mcp`
 (`doc/tools/spec/koloq-mcp/`, 2.21).
 
 ```bash
@@ -165,7 +165,7 @@ koloq-doc guides -d <DIR> [--repo <DIR>] [--no-highlight]
 
 It prints `koloq-doc: wrote <N> page(s) of guides to <DIR>`; an error is
 `koloq-doc: error: <message>`, status 1.
-- The archive is an optional part of the development kit, recommended with `koloq-mcp`, which
+- The archive is an optional part of the toolchain, recommended with `koloq-mcp`, which
   works without it.
 
 ---

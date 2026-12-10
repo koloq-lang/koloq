@@ -4,23 +4,23 @@
 #########################################################################################
 # The software bill of materials of a release: SPDX 2.3, JSON.
 #
-#   build/sbom.sh <kit-dir> <out.spdx.json>
+#   build/sbom.sh <toolchain-dir> <out.spdx.json>
 #
 # Koloq and what a distribution includes or links, each with its version, its license
 # (THIRD_PARTY_LICENSES has their texts) and how it is there:
 #   - linked into the VM: OpenSSL, PCRE2, zlib, libffi (their versions: the vcpkg ports
 #     the release builds them from, $KOLOQ_VCPKG_ROOT; OpenSSL's, vm/vcpkg-overlays);
-#   - beside the VM in a Windows kit, loaded by lang.ffi: SQLite (its vcpkg port);
+#   - beside the VM in a Windows toolchain, loaded by lang.ffi: SQLite (its vcpkg port);
 #   - included: BLAKE3's sources (vm/third_party/blake3), the Unicode Character
 #     Database's tables, CLDR's locale data, the tz database (its release: tzdata.dat's
-#     header, in the kit).
+#     header, in the toolchain).
 # The document is the same bytes for the same commit: its date is the commit's.
 #########################################################################################
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
-KIT="${1:?usage: build/sbom.sh <kit-dir> <out.spdx.json>}"
-OUT="${2:?usage: build/sbom.sh <kit-dir> <out.spdx.json>}"
+KIT="${1:?usage: build/sbom.sh <toolchain-dir> <out.spdx.json>}"
+OUT="${2:?usage: build/sbom.sh <toolchain-dir> <out.spdx.json>}"
 VCPKG="${KOLOQ_VCPKG_ROOT:-$(cd "$REPO/.." && pwd)/vcpkg}"
 [ -d "$VCPKG/ports" ] || VCPKG="$HOME/Dev/vcpkg"
 [ -d "$VCPKG/ports" ] || { echo "sbom: no vcpkg ports in $VCPKG (KOLOQ_VCPKG_ROOT)" >&2; exit 1; }
@@ -80,7 +80,7 @@ relation() {
     package pcre2 PCRE2 "$PCRE2" "BSD-3-Clause WITH PCRE2-exception" "https://github.com/PCRE2Project/pcre2" "linked into the VM (regex)"; printf ',\n'
     package zlib zlib "$ZLIB" "Zlib" "https://zlib.net/" "linked into the VM (compress); the system's under macOS"; printf ',\n'
     package libffi libffi "$LIBFFI" "MIT" "https://github.com/libffi/libffi" "linked into the VM (lang.ffi); the system's under macOS"; printf ',\n'
-    package sqlite SQLite "$SQLITE" "blessing" "https://sqlite.org/" "sqlite3.dll beside the VM in a Windows kit, loaded by lang.ffi (db); the system's elsewhere"; printf ',\n'
+    package sqlite SQLite "$SQLITE" "blessing" "https://sqlite.org/" "sqlite3.dll beside the VM in a Windows toolchain, loaded by lang.ffi (db); the system's elsewhere"; printf ',\n'
     package blake3 BLAKE3 "$BLAKE3" "Apache-2.0 OR CC0-1.0" "https://github.com/BLAKE3-team/BLAKE3" "its portable C sources compiled into the VM (crypto)"; printf ',\n'
     package unicode "Unicode Character Database" "$UNICODE" "Unicode-3.0" "https://www.unicode.org/ucd/" "tables generated from it, in the VM and lib/unicode_names.dat"; printf ',\n'
     package cldr "Unicode CLDR" "$CLDR" "Unicode-3.0" "https://cldr.unicode.org/" "lib/resources/locale/cldr.ncdat, reduced from it (locale)"; printf ',\n'

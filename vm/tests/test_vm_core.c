@@ -103,7 +103,7 @@ static const uint32_t divz_main[] = { KQVM_ASBX(KQVM_OP_LOADI, 0, 1), KQVM_ASBX(
 static const kqvm_fn_t divz_fns[] = { { divz_main, 0, 4, 0, KQVM_TYPE_INT64, 0, 2, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0 } };
 static const kqvm_prog_t divz_prog = { .fns = divz_fns, .fn_count = 1 };
 
-/* ---- the installed kit: its prefix, and the variables set from it ----------- */
+/* ---- the installed toolchain: its prefix, and the variables set from it ----------- */
 
 /* <tmp>/<name>, malloc'd. */
 static char* kit_tmp_path(const char* name) {
@@ -138,7 +138,7 @@ static void test_kit(void) {
     pal_fs_rmdir(prefix, 1);
     CHECK(pal_fs_mkdir(bin, 1) && pal_fs_mkdir(lib, 1), "kit: cannot create %s", prefix);
 
-    /* Without the standard library's marker, not a kit (a VM built in the tree). */
+    /* Without the standard library's marker, not a toolchain (a VM built in the tree). */
     char* none = kqvm_kit_prefix(exe);
     CHECK(none == NULL, "kit: a prefix without lib/root.kqs was taken: %s", none ? none : "");
     pal_free(none);

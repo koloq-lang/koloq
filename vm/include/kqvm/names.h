@@ -1,7 +1,7 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The names the VM gives to what it reads and writes -- the extension of a dynamic library, the
- * standard library that marks a kit, the prefix of its environment variables, the magic tags of
+ * standard library that marks a toolchain, the prefix of its environment variables, the magic tags of
  * the formats. The toolchain's library has the same table (kqtc.names). */
 #ifndef KQVM_NAMES_H
 #define KQVM_NAMES_H
@@ -23,7 +23,7 @@ static inline int kqvm_names_is_dynamic_ext(const char* ext) {
     return strcmp(ext, ".kqd") == 0;
 }
 
-/* The file whose presence under a prefix marks a kit. */
+/* The file whose presence under a prefix marks a toolchain. */
 static inline const char* kqvm_names_kit_marker(void) {
     return "lib/root.kqs";
 }

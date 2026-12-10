@@ -62,8 +62,8 @@ Before the command's name only: `--compile-mode in-process|subprocess` (7.1),
 1. A command prints its results on standard output and its progress (`Compiling`,
    `Finished`, warnings, notes) on standard error; `koloq run` keeps standard output for
    the program alone.
-2. An error prints `error: <message>` on standard error — `error: <file>: <detail>` when a
-   file is at fault, `error: <file>:<line>:<column>: <detail>` when the place in it is
+2. An error prints `koloq: error: <message>` on standard error — `koloq: error: <file>: <detail>` when a
+   file is at fault, `koloq: error: <file>:<line>:<column>: <detail>` when the place in it is
    known — and ends the command. A manifest's error is placed at the key it is about (the
    longest part of that key path that is written: a missing key, at its table's header),
    a TOML syntax error where the reader stopped (`<file>:4:11: invalid TOML: <what>`);
@@ -79,7 +79,7 @@ Before the command's name only: `--compile-mode in-process|subprocess` (7.1),
 | other | `koloq run`: the program's own status |
 
 3. An error that is not a package error — an input/output failure, a tool that cannot be
-   started — is reported the same way: `error: <message>`, status 1.
+   started — is reported the same way: `koloq: error: <message>`, status 1.
 4. Ctrl-C prints `koloq: interrupted` on standard error and ends `koloq` with status 130.
    During `run` and `test`, Ctrl-C reaches the program, which `koloq` waits for: 130 when
    the program ends by the signal.

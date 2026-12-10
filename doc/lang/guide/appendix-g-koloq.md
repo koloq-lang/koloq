@@ -37,7 +37,10 @@ Contents:
 - [G.11 Limitations](#g11-limitations)
 
 `koloq` is on `PATH` once the toolchain environment is activated, like `kqc` (see
-[§3 Compilation](03-compilation.md)). `koloq --version` prints its version.
+[§3 Compilation](03-compilation.md)). `koloq --version` prints its version. The other
+commands it runs keep their own names: the core keeps a short one (`kqc`, `kqa`, `kql`,
+`kqvm`, `kqapp`), every other tool is `koloq-<name>` (`koloq-doc` for `koloq doc`,
+`koloq-prof` for `koloq profile`, `koloq-lsp`, `koloq-mcp`, `koloq-repl`).
 
 > The two tutorials below are executed by the test suite
 > (`tests/pkg/programs/guide_examples.kq`): every command and file in them is exactly
@@ -678,6 +681,19 @@ the workspace's `koloq.toml`; a member's own `[profile]` is ignored, with a warn
 These keys belong to a profile only: `optimization_level` written in `[package]` is an
 unknown key there, which koloq ignores (G.5) — the build uses the profile's level.
 
+### The three meanings of *release*
+
+The word names three different things, which this guide keeps apart:
+
+- **the `release` profile** (above): how a build compiles, optimized and without debug
+  data; `--release` selects it, and `koloq pack` uses it unless `--profile` or `--debug`
+  says otherwise;
+- **`koloq release`** ([G.6](#g6-command-reference)): a new version of a package, its
+  version raised in `koloq.toml`, the lock updated, committed and tagged, after its checks
+  and tests;
+- **a release of the toolchain**: a published build of Koloq itself (`b<N>`), the
+  archives and packages that install it.
+
 ### Features
 
 Features switch **optional dependencies** on:
@@ -829,7 +845,7 @@ machine:
 ```bash
 $ export KOLOQ_LIB_DIR=~/koloq-libs          # holds geometry.kqs, built by hand with kqc
 $ koloq build
-error: /home/u/probe/src/main.kq:4:8: 'geometry' is a global library
+koloq: error: /home/u/probe/src/main.kq:4:8: 'geometry' is a global library
   (/home/u/koloq-libs/geometry.kqs, not part of the standard library): declare it in
   [dependencies], or set [resolution] allow_global_libs = true
 ```
@@ -1153,7 +1169,7 @@ gathers the declarations of a program's whole graph into its `.kqp`. The launchi
 checks what is required:
 
 ```
-error: notes 1.0.0: needs DATABASE_URL (sqlite: The database to connect to, as a URL): set it, or --env DATABASE_URL=…
+koloq: error: notes 1.0.0: needs DATABASE_URL (sqlite: The database to connect to, as a URL): set it, or --env DATABASE_URL=…
 ```
 
 So the default lives in the declaration only: read the variable without repeating it
@@ -1894,7 +1910,7 @@ tests and target directories, store, build cache).
 that every locked package in the store still has its locked checksum, that the standard
 library carries its identity at the toolchain's version (`stdlib`), and that every global
 library the lock records is still there, unchanged (`global`), and that the skills
-`koloq skills install` put match the installed kit (`skills`); it lists
+`koloq skills install` put match the installed toolchain (`skills`); it lists
 every problem found and exits with 1 if there is any. `--json` lists them as objects
 (`kind`, `message`), for editors and scripts.
 
@@ -1933,14 +1949,14 @@ entries). `--dry-run` lists what would go, with sizes. It refuses the project it
 a redirected target directory a build did not tag (`CACHEDIR.TAG`). The programs' data
 (`data/`) goes only after a confirmation — asked on a terminal, `--data` otherwise.
 
-**`koloq skills install|check|list|uninstall`** makes the skills the kit ships for coding
+**`koloq skills install|check|list|uninstall`** makes the skills the toolchain ships for coding
 agents (`$KOLOQ_STD_DOC/skills/`: `koloq-project`, `koloq-syntax`, `koloq-pitfalls`...) visible to
 them: a link per skill in `~/.claude/skills/` (Claude Code) and `~/.agents/skills/` (the
 Agent Skills format), or with `--project` in the project's, with a `CLAUDE.md`, an
 `AGENTS.md` and a `.mcp.json` declaring `koloq-mcp` when they do not exist (appendix K).
 `--target claude|agents` narrows it to one; where a link cannot be made (Windows without the
 right to), or with `--copy`, the skills are copied. `check` says what no longer matches the
-kit (`env doctor` too); `uninstall` takes away only what `install` made. The command calls no
+toolchain (`env doctor` too); `uninstall` takes away only what `install` made. The command calls no
 model: it places files.
 
 ### Releasing
@@ -2024,7 +2040,7 @@ Those commands are kqapp's ([J.7](appendix-j-kqapp.md#j7-command-reference)). ko
 | `KOLOQ_COMPILE_MODE` | `in-process` (default) or `subprocess`: whether the compiler runs inside koloq or as `kqc`. `--compile-mode` overrides it. |
 | `KOLOQ_KQC_HEAP_SIZE` | The compiler's heap when it runs as a process; `index check` and `verify-build` set it from `--heap-size` (default `2G`). |
 | `KOLOQ_STD_BIN` | Where `koloq doc` looks for `koloq-doc` first (then `PATH`, where `kqc`, `kqa`, `kql`, `kqvm` and `git` are found). |
-| `KOLOQ_STD_DOC` | The kit's documentation: its `skills/` directory is what `koloq skills` installs and checks. |
+| `KOLOQ_STD_DOC` | The toolchain's documentation: its `skills/` directory is what `koloq skills` installs and checks. |
 
 Set for the program by `koloq run` and `koloq test`:
 
@@ -2374,7 +2390,7 @@ its files with the version's checksum.
 
 ## G.10 Troubleshooting
 
-**`error: koloq.toml:6:24: dependency 'log': 'tag' is only valid with a git source`**
+**`koloq: error: koloq.toml:6:24: dependency 'log': 'tag' is only valid with a git source`**
 An error in a manifest gives the line and the column of the key it is about (here the
 `tag` of `log`); a missing key, the header of its table; a TOML syntax error, the place
 the reader stopped at (`koloq.toml:4:11: invalid TOML: …`). Editors and terminals open

@@ -4,7 +4,7 @@
 
 Each command is given with its syntax, what it requires, its steps in order, what it
 prints and writes, and its errors. Every command also accepts the global options (1.4);
-errors print `error: <message>` and give status 1 unless said otherwise (1.5).
+errors print `koloq: error: <message>` and give status 1 unless said otherwise (1.5).
 
 Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
 `tests/pkg/programs/cli.kq`); tests named `NT/…` in `toolchain/tests/pkg/`.
@@ -41,7 +41,7 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
 | 6.28–6.30 | — | installing, uninstalling, updating: `kqapp` (its spec 2.3 to 2.6) |
 | 6.31 | `index check` | check an index, or a pull request to one (5.10) |
 | 6.32 | `profile` | build and run the program under the profiler |
-| 6.33 | `skills` | the kit's skills, linked into the directories coding agents read |
+| 6.33 | `skills` | the toolchain's skills, linked into the directories coding agents read |
 | 6.34 | `contract check` | the messages and signals of the package's actor interfaces, compared with a published version |
 | 6.35 | `openrpc` | the OpenRPC document of the package's actor interfaces |
 | 6.36 | `policy check` | the lock judged by the policies' `[packages]` (2.18) |
@@ -58,7 +58,7 @@ current directory). It needs no project.
 1. The directory must not exist.
 2. The name must be a valid package name (2.2). For a `kq` package it names the library's module too (`src/lib.kq`,
    `import <name>`): a lowercase letter or `_` first, then letters, digits and `_`; otherwise
-   `error: 'my-app' names no module, and the library of a kq package is the module of its
+   `koloq: error: 'my-app' names no module, and the library of a kq package is the module of its
    name: use a lowercase letter or _ first, then letters, digits and _ (my_app)`, before anything
    is created. A `kqa` package has no module: its name is checked as a package name only.
 3. Writes `koloq.toml`: `name`, `version = "0.1.0"`, `language`, `edition` and
@@ -515,7 +515,7 @@ Builds the package, or the workspace, with its dependencies.
      `build step 'kqgen' of app failed (exit 3)`; nothing of the package is compiled
      after a failed `before`. This error, and a missing output's, is placed at the step's
      `[[build.before]]` / `[[build.after]]` header in the package's `koloq.toml` (1.5:
-     `error: <dir>/koloq.toml:9:9: build step …`; with `--json`, a
+     `koloq: error: <dir>/koloq.toml:9:9: build step …`; with `--json`, a
      `diagnostic` naming that file), so that an editor shows it there. The record of a failed step is not written: it runs again.
    - With `-p`, only the steps of the package built. `run`, `test` and `release` build
      through these rules (6.12, 6.13, 6.15); `doc` runs the `before` steps (6.14).
@@ -1108,7 +1108,7 @@ koloq env doctor
    version (2.8 rule 2);
 7. every global library the lock records (4.1) is found, at its location, with its
    checksum.
-8. the kit's skills, where `koloq skills install` put them, the user's and the project's
+8. the toolchain's skills, where `koloq skills install` put them, the user's and the project's
    (6.33 `check`; nothing when it put none).
 
 Prints `koloq env doctor: no problems found` with status 0, or
@@ -1690,27 +1690,27 @@ koloq skills list    [--user | --project] [--target …]
 koloq skills uninstall [--user | --project] [--target …]
 ```
 
-The kit ships the skills of an agent that writes Koloq (the repository's `doc/skills/`,
+The toolchain ships the skills of an agent that writes Koloq (the repository's `doc/skills/`,
 installed by `build_doc.sh`) in `$KOLOQ_STD_DOC/skills/`, a directory per skill holding its
-`SKILL.md`. Coding agents read skills only in their own directories: `skills` makes the kit's
+`SKILL.md`. Coding agents read skills only in their own directories: `skills` makes the toolchain's
 visible there. The command calls no model.
 
 1. **Where.** `--user` (the default): `<home>/.claude/skills/` and `<home>/.agents/skills/`,
    `<home>` being the user's home directory (`sys.home_dir`: `HOME`, `USERPROFILE` under
-   Windows); a kit's installer runs `koloq skills install --user`. `--project`: the
+   Windows); a toolchain's installer runs `koloq skills install --user`. `--project`: the
    project's `.claude/skills/` and `.agents/skills/` (the project of 1.3, `-C`,
    `--manifest-path`); refused outside a project. Not both. `--target`: `claude` is
    `.claude/skills/` (Claude Code), `agents` is `.agents/skills/` (the Agent Skills format:
    Antigravity, Codex and the others), `all` both (the default).
-2. **The kit.** `$KOLOQ_STD_DOC/skills/`; without `KOLOQ_STD_DOC`, or without that directory,
+2. **The toolchain.** `$KOLOQ_STD_DOC/skills/`; without `KOLOQ_STD_DOC`, or without that directory,
    `install` and `list` fail.
-3. **`install`** makes, for each skill of the kit, `<dir>/<skill>` a symbolic link to
-   `$KOLOQ_STD_DOC/skills/<skill>`: a kit updated in place updates the skills with it.
+3. **`install`** makes, for each skill of the toolchain, `<dir>/<skill>` a symbolic link to
+   `$KOLOQ_STD_DOC/skills/<skill>`: a toolchain updated in place updates the skills with it.
    Where a link cannot be made (Windows without the right to make one), or with `--copy`,
    it copies the skill's directory and writes in it the file `.koloq-skill` (the source
    and the checksum of its tree). An entry of the same name is replaced only when `install` made
    it (rule 6); any other one is left as it is, and said (`skipped <path>: not made by
-   koloq skills`). `install` again makes the links anew (a kit moved, a skill added).
+   koloq skills`). `install` again makes the links anew (a toolchain moved, a skill added).
 4. **`install --project`** also writes, each only when it does not exist: `.gitignore` in
    each skills directory (the links name this machine's paths: `koloq-*`), `CLAUDE.md`
    (`claude`) and `AGENTS.md` (`agents`), a page telling the agent to load `koloq-project`
@@ -1720,15 +1720,15 @@ visible there. The command calls no model.
    note says to run `koloq lock` (`koloq-mcp` never writes it).
 5. **`check`** looks at the user's directories and, inside a project, the project's (or
    those `--user`, `--project` name), and at those only where `install` made something:
-   the skills are optional. A problem is: a skill no longer in the kit; a link to another
-   directory than the kit's; a copy whose source's checksum changed; a skill of the kit
+   the skills are optional. A problem is: a skill no longer in the toolchain; a link to another
+   directory than the toolchain's; a copy whose source's checksum changed; a skill of the toolchain
    not installed. Prints `koloq skills check: no problems found` with status 0, or the
    count and one line per problem with status 1. `env doctor` reports the same, kind
    `skills` (6.19).
 6. **What `install` made** is recognised without a record (so that `clean`, 6.20, cannot
    lose it): a `koloq-*` link to a directory `skills/<the same name>`, or a directory holding
    `.koloq-skill`; and a file `install --project` wrote, by its content, unchanged.
-7. **`list`** prints the kit's skills with the first sentence of their description, then
+7. **`list`** prints the toolchain's skills with the first sentence of their description, then
    the directories where they are installed and how many.
 8. **`uninstall`** removes the links and copies `install` made (a link alone, never what it
    points to), then the skills directory and its parent when they are left empty; with
@@ -1736,9 +1736,9 @@ visible there. The command calls no model.
    else.
 
 **Tested by** `T/skills`: links for the user in both targets, `check`, `list`, `install` again,
-`uninstall` with the empty directories; one target, an entry of the user's under a kit's name
-skipped and kept; `--copy` and its mark, then a kit changed (a skill edited, one gone, one
-new) reported by `check`; a link to another kit; `--project` with its files, a user's
+`uninstall` with the empty directories; one target, an entry of the user's under a toolchain's name
+skipped and kept; `--copy` and its mark, then a toolchain changed (a skill edited, one gone, one
+new) reported by `check`; a link to another toolchain; `--project` with its files, a user's
 `AGENTS.md` and an edited `CLAUDE.md` kept; `env doctor`'s `skills` problems; the errors.
 
 ## 6.34 `koloq contract check`

@@ -55,7 +55,7 @@ Compilation failure (1 error)
 
 | symptom | cause, fix |
 |---|---|
-| `KQC-E301 Unable to import implicit module 'root'` | `KOLOQ_STD_LIB` points somewhere else than the toolchain's `lib/`: unset it (the kit sets it) or fix it |
+| `KQC-E301 Unable to import implicit module 'root'` | `KOLOQ_STD_LIB` points somewhere else than the toolchain's `lib/`: unset it (the toolchain sets it) or fix it |
 | `koloq: command not found`, or an old version in `koloq --version` | `PATH` misses `<kqprefix>/bin`, or finds another installation first; a toolchain built from an older tree rejects newer syntax (e.g. `Identifier 'await' is not defined`) |
 | `--locked` fails, "resolution would change koloq.lock" | a path dependency's sources changed its checksum, or the manifest changed: run `koloq lock` (without `--locked`) and commit the new lock |
 | `koloq test: no test program under tests/` | add a test, or `--allow-no-tests` when the package truly has none |

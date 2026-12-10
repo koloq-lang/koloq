@@ -2,20 +2,20 @@
 # Copyright (c) 2026 Koloq contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #########################################################################################
-# The installed kit, copied anywhere, runs with no KOLOQ_* variable.
+# The installed toolchain, copied anywhere, runs with no KOLOQ_* variable.
 #
 # The installed toolchain (bin/, lib/, and the documentation the tools read: doc/skills/
 # and doc/koloq-doc-md.zip) is copied into a directory whose name has a space and a
 # non-ASCII letter, with this tree's C VM as its bin/nvm. Every command then runs with
-# the KOLOQ_STD_* variables removed: the VM finds its kit from its own path and sets
+# the KOLOQ_STD_* variables removed: the VM finds its toolchain from its own path and sets
 # them (vm/include/kqvm/kit.h). koloq's store goes to the work directory.
 #
 # Checks: kqvm --version; kqc then kqvm on a program that reads unicode's name data;
 # koloq new, build, test and run; an koloq-repl --json entry; koloq-mcp's initialize and
 # tools/list; koloq-doc build; koloq skills list; kqc started through a symbolic link (not
-# under Windows); a KOLOQ_STD_LIB that is set wins over the kit.
+# under Windows); a KOLOQ_STD_LIB that is set wins over the toolchain.
 #
-# Then Koloq Runtime, the kit for running programs only (build/dist.sh --runtime,
+# Then Koloq Runtime, the toolchain for running programs only (build/dist.sh --runtime,
 # assembled here from the same files): kqvm --version; kqvm on a program built beforehand
 # that reads unicode's name data; no kqc; kqapp run, then kqapp install of an application
 # (.kqp) built beforehand, and its command.
@@ -23,7 +23,7 @@
 # Both, as install/install.sh puts them in use (not under Windows): its commands linked,
 # an application installed by kqapp -- with a dynamic library of its own -- reads a character's
 # name, a named time zone and a language's dates with no variable; a file of ~/.koloq/bin that
-# is not a link of the script's is kept; the help, from a pipe. The kit installed from an
+# is not a link of the script's is kept; the help, from a pipe. The toolchain installed from an
 # archive with a KOLOQ_HOME of its own writes nothing outside it, its skills not linked but with
 # --skills. With GITHUB_TOKEN, --pre gives it to the GitHub API alone, never in an argument
 # nor an output.
@@ -32,7 +32,7 @@
 # koloq's store and kqapp's installs go to the work directory.
 #
 # Requires an active development environment (KOLOQ_STD_BIN, KOLOQ_STD_LIB): it builds the
-# program and the application the runtime runs. KIT_SRC=<dir> checks a kit already
+# program and the application the runtime runs. KIT_SRC=<dir> checks a toolchain already
 # assembled (build/dist.sh) instead, as it is: its own VM and its own documentation;
 # with KIT_RUNTIME=1, a runtime. Exit code: 0 when every check passed. KEEP_WORK=1 keeps
 # the work directory.
@@ -49,7 +49,7 @@ WINDOWS=0
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=".exe"; WINDOWS=1 ;; esac
 NVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm$EXE}"
 if [ -n "${KIT_SRC:-}" ]; then
-    [ -d "$KIT_SRC/bin" ] && [ -d "$KIT_SRC/lib" ] || { echo "error: KIT_SRC is not a kit: $KIT_SRC" >&2; exit 1; }
+    [ -d "$KIT_SRC/bin" ] && [ -d "$KIT_SRC/lib" ] || { echo "error: KIT_SRC is not a toolchain: $KIT_SRC" >&2; exit 1; }
     SRC="$(cd "$KIT_SRC" && pwd)"
 else
     [ -x "$NVM" ] || { echo "error: the C VM is not built: $NVM (make -C vm)" >&2; exit 1; }
@@ -63,7 +63,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/kit.XXXXXX")"
 [ "${KEEP_WORK:-0}" = 1 ] && echo "work dir: $WORK" || trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/home" "$WORK/tmp" "$WORK/empty" "$WORK/run" "$WORK/install"
 
-# Every KOLOQ_* variable removed; PATH the kit's bin/ first, without the development
+# Every KOLOQ_* variable removed; PATH the toolchain's bin/ first, without the development
 # environment's nor the suite's own tools; koloq's store and kqapp's installs in the work directory.
 UNSET=()
 for v in $(env | sed -n 's/^\(KOLOQ_[A-Za-z0-9_]*\)=.*/\1/p'); do UNSET+=(-u "$v"); done
@@ -119,15 +119,15 @@ cat > "$WORK/run/mcp.jsonl" <<'JSONL'
 JSONL
 
 full_kit_checks() {
-KIT="$WORK/Koloq kit é"
+KIT="$WORK/Koloq toolchain é"
 mkdir -p "$KIT/doc"
 LIB="$SRC/lib"
 [ -z "${KIT_SRC:-}" ] && LIB="$KOLOQ_STD_LIB"
-cp -R "$SRC/bin" "$KIT/bin" && cp -R "$LIB" "$KIT/lib" || { echo "FAILED kit: cannot copy the kit"; FAILED=$((FAILED + 1)); return; }
+cp -R "$SRC/bin" "$KIT/bin" && cp -R "$LIB" "$KIT/lib" || { echo "FAILED kit: cannot copy the toolchain"; FAILED=$((FAILED + 1)); return; }
 rm -f "$KIT/lib/kqtc.kqs"
 [ -d "$DOC/skills" ] && cp -R "$DOC/skills" "$KIT/doc/skills"
 [ -f "$DOC/koloq-doc-md.zip" ] && cp "$DOC/koloq-doc-md.zip" "$KIT/doc/"
-# The tree's VM, unless the kit is checked as it was assembled.
+# The tree's VM, unless the toolchain is checked as it was assembled.
 [ -z "${KIT_SRC:-}" ] && cp "$NVM" "$KIT/bin/kqvm$EXE"
 check "kqvm --version" "kqvm " kqvm --version
 check "kqc then kqvm (unicode's name data)" "name: LATIN SMALL LETTER E WITH ACUTE" \
@@ -189,7 +189,7 @@ NX
     (cd "$app" && export KOLOQ_HOME="$WORK/home/.koloq" && koloq pack --release -d "$WORK/run/rt") >"$WORK/rtdata.log" 2>&1
 }
 
-# install_sh_checks <label> <kit dir>: the kit put in use by install.sh in a home of its own.
+# install_sh_checks <label> <toolchain dir>: the toolchain put in use by install.sh in a home of its own.
 install_sh_checks() {
     local label="$1" home="$WORK/inst-$1" sh="$REPO_ROOT/install/install.sh"
     local run=(env -u KOLOQ_HOME -u KOLOQ_INSTALL_ROOT HOME="$home" PATH="$home/.koloq/bin:$CLEAN_PATH")
@@ -200,7 +200,7 @@ install_sh_checks() {
     fi
     mkdir -p "$home/.koloq/toolchains" "$home/.koloq/bin"
     ln -s "$KIT" "$home/.koloq/toolchains/v1"
-    # A file named as one of the kit's commands: kept, and the others linked.
+    # A file named as one of the toolchain's commands: kept, and the others linked.
     echo "mine" > "$home/.koloq/bin/kqapp"
     check "$label: install.sh keeps a file that is not its link" "bin/kqapp is not a link of this script" "${run[@]}" sh "$sh" --use v1
     check "$label: install.sh kept it, linked the rest" "mine v1" "${run[@]}" sh -c 'test -L "$HOME/.koloq/bin/kqvm" && echo "$(cat "$HOME/.koloq/bin/kqapp") $(cat "$HOME/.koloq/current")"'
@@ -213,7 +213,7 @@ install_sh_checks() {
     check "$label: install.sh --help from a pipe" "--uninstall <version>" "${run[@]}" sh -c 'cat "$1" | sh -s -- --help' sh "$sh"
 }
 
-# install_home_checks <kit dir>: the kit installed by install.sh from an archive (--from) with a
+# install_home_checks <toolchain dir>: the toolchain installed by install.sh from an archive (--from) with a
 # KOLOQ_HOME of its own: nothing is written outside it, the skills are not linked, and
 # --skills links them anyway.
 install_home_checks() {
@@ -288,8 +288,8 @@ else
             EXPECTED=$((EXPECTED + 6))
             if [ "$WINDOWS" = 0 ]; then
                 install_sh_checks "runtime" "${RT%/}"
-                install_sh_checks "kit" "$WORK/Koloq kit é"
-                install_home_checks "$WORK/Koloq kit é"
+                install_sh_checks "kit" "$WORK/Koloq toolchain é"
+                install_home_checks "$WORK/Koloq toolchain é"
                 install_token_checks
                 EXPECTED=$((EXPECTED + 18))
             fi

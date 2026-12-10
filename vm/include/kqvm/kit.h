@@ -3,9 +3,9 @@
 #ifndef KQVM_KIT_H
 #define KQVM_KIT_H
 
-/* The installed kit the running VM belongs to.
+/* The installed toolchain the running VM belongs to.
  *
- * A kit is one directory, wherever it was copied:
+ * A toolchain is one directory, wherever it was copied:
  *
  *   <prefix>/bin/kqvm          this VM (kqvm-dbg, kqvm-prof beside it), the tools' launchers
  *   <prefix>/bin/kqx/         the tools
@@ -14,15 +14,15 @@
  *
  * The toolchain finds its files through KOLOQ_STD_LIB, KOLOQ_STD_BIN and
  * KOLOQ_STD_DOC. At start-up the VM sets those that are missing from its own
- * prefix, so an installed kit needs no variable: the natives that read data files
+ * prefix, so an installed toolchain needs no variable: the natives that read data files
  * (unicode_names.dat, tzdata.dat), the tools that run on this VM and the processes
  * they start all see them. A variable already set wins (a development
- * environment, a check, a user pointing elsewhere). A VM outside a kit -- one
+ * environment, a check, a user pointing elsewhere). A VM outside a toolchain -- one
  * built in the tree, with no lib/root.kqs beside its bin/ -- sets nothing. */
 
-/* The prefix of the kit that holds the executable `exe_path` (absolute, links
+/* The prefix of the toolchain that holds the executable `exe_path` (absolute, links
  * resolved): the parent of its directory, when <prefix>/lib/root.kqs exists.
- * A malloc'd path (pal_free), or NULL when `exe_path` is not in a kit. */
+ * A malloc'd path (pal_free), or NULL when `exe_path` is not in a toolchain. */
 char* kqvm_kit_prefix(const char* exe_path);
 
 /* Sets KOLOQ_STD_LIB=<prefix>/lib, KOLOQ_STD_BIN=<prefix>/bin and, when the

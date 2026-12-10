@@ -13,7 +13,7 @@
 #   1. finds this machine's target: windows-x86_64 or windows-arm64;
 #   2. downloads, from the release (the latest, or the build b<N> asked for, or with -Pre the
 #      newest, a pre-release included), SHA256SUMS and
-#      the archive of the kit (or of Koloq Runtime with -Runtime);
+#      the archive of the toolchain (or of Koloq Runtime with -Runtime);
 #   3. checks SHA256SUMS's signature with the project's key when minisign is on PATH
 #      (-RequireSignature makes it mandatory), then the archive's SHA-256;
 #   4. unpacks it into ~\.koloq\toolchains\<version>\ (one directory per version: several
@@ -22,10 +22,10 @@
 #      is; another build of the same version already there is refused, unless -Force
 #      replaces it). ~\.koloq\toolchain\bin, then ~\.koloq\bin, where kqapp installs the user's
 #      commands, go on the user's PATH (-NoModifyPath leaves it);
-#   5. links the kit's skills for coding agents into ~\.claude\skills and ~\.agents\skills
+#   5. links the toolchain's skills for coding agents into ~\.claude\skills and ~\.agents\skills
 #      (koloq skills install --user) -- not when KOLOQ_HOME is set: then no file is written
 #      outside it; -Skills links them anyway, -NoSkills never.
-# A kit needs no variable: its VM finds its files from its own path, junctions resolved.
+# A toolchain needs no variable: its VM finds its files from its own path, junctions resolved.
 #
 # -Use <version> points ~\.koloq\toolchain, and the skills that come from an installed
 # version, at an installed version; -List shows the installed versions; -Uninstall <version>
@@ -70,7 +70,7 @@ $CurrentFile = Join-Path $HomeDir 'current'
 $PathDirs = @((Join-Path $Link 'bin'), $Bin)
 
 function Say([string]$m) { Write-Host "koloq: $m" }
-function Fail([string]$m) { throw "koloq install: $m" }
+function Fail([string]$m) { throw "koloq install: error: $m" }
 
 function Get-CurrentVersion {
     if (Test-Path -LiteralPath $CurrentFile) { (Get-Content -LiteralPath $CurrentFile -TotalCount 1).Trim() } else { '' }

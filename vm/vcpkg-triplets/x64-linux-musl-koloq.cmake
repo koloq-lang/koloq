@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Koloq contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # The libraries of the Linux musl binaries a release distributes (x64): static, so that the VM
-# needs nothing beyond the C library, built in the musl image the kit is made in (Alpine;
+# needs nothing beyond the C library, built in the musl image the toolchain is made in (Alpine;
 # doc/BUILDING.md, the release's dependencies). vcpkg has no musl setting: the image's
 # compiler and C library make the libraries musl ones.
 set(VCPKG_TARGET_ARCHITECTURE x64)

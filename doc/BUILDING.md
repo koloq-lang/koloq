@@ -306,7 +306,7 @@ cmake -S . -B build\win -G Ninja -DCMAKE_BUILD_TYPE=Release ^
 
 The activation (section 2) puts `$KOLOQ_STD_BIN` first on `PATH`: the tools are commands.
 
-### The kit of a target
+### The toolchain of a target
 
 ```bash
 build/build.sh dist <dir>      # after build.sh all
@@ -317,11 +317,11 @@ assembles the installed toolchain as one directory, `<dir>/koloq-<version>-<targ
 under Windows). It runs wherever it is unpacked, with no variable: its `kqvm` finds it. The
 target is `macos-arm64`, `linux-x86_64`, `windows-x86_64` and so on; between two published
 builds the name carries the build (`koloq-1.0.0-beta.5-b18.dev-macos-arm64`). Before the
-archive, the kit is checked: nothing outside that layout, no path of the machine in a
+archive, the toolchain is checked: nothing outside that layout, no path of the machine in a
 file, and the native suite's `kit` stage on it. Beside it,
 `koloq-<version>-<target>.common.sha256` lists the digests of the part every target
 shares (`bin/kqx/`, `lib/`, `doc/`): two targets' lists must be identical. In
-`<dir>/kqp/`, each tool as a package, `<tool>-<version>-debug.kqp`, holding the kit's
+`<dir>/kqp/`, each tool as a package, `<tool>-<version>-debug.kqp`, holding the toolchain's
 program byte for byte (`--no-kqp` skips them): the release carries them, and the seed is
 those of `kqc`, `kqa` and `kql`.
 
@@ -347,22 +347,22 @@ builds it in an Ubuntu 20.04 container. Under musl, in an Alpine container, the 
 builds the binaries of the targets `linux-x86_64-musl` and `linux-arm64-musl` (triplets
 `{x64,arm64}-linux-musl-koloq`, vcpkg run with the image's own cmake and ninja), checked to
 need nothing but musl's C library; `dist.sh` names the target from the C library it runs on,
-and `install.sh` picks the musl archive there. `dist.sh --from-kit <kit> --native <bin-dir>` puts
-a target's binaries around a kit already assembled: a release builds the common part once.
+and `install.sh` picks the musl archive there. `dist.sh --from-kit <toolchain> --native <bin-dir>` puts
+a target's binaries around a toolchain already assembled: a release builds the common part once.
 The workflow `.github/workflows/release.yml` does all of it, on a tag `b<N>` or by hand:
-the common part (Linux), each target's kit and runtime, checked, then on a tag the
+the common part (Linux), each target's toolchain and runtime, checked, then on a tag the
 archives, the packages, the SBOM and `SHA256SUMS` into the release, each with a provenance
 attestation (`actions/attest-build-provenance`: the workflow, the run and the commit that
 built it, signed by Sigstore's public instance and kept by GitHub), a draft until it is
 published, titled `Koloq <version> (b<N>)`: a pre-release when the version has a suffix
 (`1.0.0-beta.6`, `1.0.0-rc.1`), which GitHub keeps out of `releases/latest`, else the
 latest. The SBOM, `koloq-<version>.spdx.json` (SPDX 2.3), lists what a distribution links or
-includes with its version and license: `build/sbom.sh <kit> <out>` writes it from the
-vcpkg ports the release builds, the sources and the kit's data, the same bytes for the same
+includes with its version and license: `build/sbom.sh <toolchain> <out>` writes it from the
+vcpkg ports the release builds, the sources and the toolchain's data, the same bytes for the same
 commit.
 
 **Installing a published build**: `install/install.sh` (served as
-`https://koloq.org/install.sh`) installs the kit, or Koloq Runtime with `--runtime`, for
+`https://koloq.org/install.sh`) installs the toolchain, or Koloq Runtime with `--runtime`, for
 the current user: it downloads the target's archive and `SHA256SUMS`, checks the signature
 of `SHA256SUMS` with the project's key (`koloq.pub`; when `minisign` is installed, or always
 with `--require-signature`) and the archive's SHA-256, unpacks it into
@@ -386,15 +386,15 @@ from which commit and in which run; a file changed since, or built elsewhere, ha
 
 **Homebrew** (macOS and Linux): `install/homebrew.sh <tag> <SHA256SUMS>` writes the
 formula `koloq.rb` of a published build for the tap `koloq-lang/homebrew-tap`
-(`brew install koloq-lang/tap/koloq`): the kit whole under the keg's `libexec`, its commands
+(`brew install koloq-lang/tap/koloq`): the toolchain whole under the keg's `libexec`, its commands
 linked into Homebrew's `bin`; `brew test` compiles and runs a program. The skills are
 linked by the user (`koloq skills install --user`, in the caveats): a formula cannot write
 outside Homebrew's prefix. With `--runtime`, it writes `koloq-runtime.rb`, Koloq Runtime's
-(`brew test` runs `kqvm` and `kqapp`); each formula conflicts with the other, since the kit holds
+(`brew test` runs `kqvm` and `kqapp`); each formula conflicts with the other, since the toolchain holds
 the runtime's commands too.
 
-**Debian packages**: `install/deb.sh <kit> <out>` (dpkg-deb 1.19 or later) writes two
-packages per Linux kit: `koloq-<version>`, the kit under `/usr/lib/koloq/<version>/`
+**Debian packages**: `install/deb.sh <toolchain> <out>` (dpkg-deb 1.19 or later) writes two
+packages per Linux toolchain: `koloq-<version>`, the toolchain under `/usr/lib/koloq/<version>/`
 (versions install side by side), and `koloq`, its commands linked into `/usr/bin`; the same
 for Koloq Runtime (`koloq-runtime-<version>`, `koloq-runtime`, which conflicts with
 `koloq`). A pre-release takes a tilde in the Debian version (`1.0.0~beta.5`), so that
@@ -413,14 +413,14 @@ not a `github.io` one (each publication replaces the repository: GitHub Pages ke
 domain only through that file). The pool keeps the packages of the last `KOLOQ_APT_KEEP` toolchain
 versions (3), so that the repository stays under the 1 GB GitHub Pages allows a site.
 
-**Alpine packages**: `install/apk.sh <kit> <out>` (under Alpine, abuild) writes the
-`.apk` of a musl kit or runtime, made from the kit as it is: `koloq` (the kit under
+**Alpine packages**: `install/apk.sh <toolchain> <out>` (under Alpine, abuild) writes the
+`.apk` of a musl toolchain or runtime, made from the toolchain as it is: `koloq` (the toolchain under
 `/usr/lib/koloq/<version>/`) or `koloq-runtime` (under `/usr/lib/koloq/runtime-<version>/`),
 their commands linked into `/usr/bin`, each conflicting with the other. The apk version takes
 an underscore (`1.0.0_rc1`, `1.0.0_rc1_git30` for a build between two), the file's name its
 architecture (`koloq-1.0.0_rc1-r0.aarch64.apk`). The package is signed with the private key
 `KOLOQ_APK_KEY` names, its public half beside it (`<key>.pub`), else with a key made for the
-run, good for a check only. `install/apk_release.sh <kits-dir> <out>` is the release's
+run, good for a check only. `install/apk_release.sh <toolchains-dir> <out>` is the release's
 step: the project's key from `APK_SECRET_KEY` (its public half, `koloq-packages.rsa.pub`,
 ships with the release, for `/etc/apk/keys`; its SHA-256 is
 `b51d8113f1f95a19cb2aeea515e29c0758bb4a5245b5bfc0625771be89724166`, which the release checks
@@ -435,18 +435,18 @@ platform and checks it; with it, both platforms are pushed. The release builds a
 `ghcr.io/koloq-lang/runtime` on every run, and pushes it only when the run's input
 `image_push` asks for it.
 
-**MSI**: `install/msi.sh <kit> <out>` (Windows, WiX 5) writes `<kit-name>.msi`: the kit
+**MSI**: `install/msi.sh <toolchain> <out>` (Windows, WiX 5) writes `<toolchain-name>.msi`: the toolchain
 under `%ProgramFiles%\koloq\<version>\`, its `bin` on the system's `PATH`, installed for the
 machine (`msiexec /i <file> /qn` silently), a later build replacing an earlier one; the same
-for Koloq Runtime. One refuses to install while the other is (the kit holds the
+for Koloq Runtime. One refuses to install while the other is (the toolchain holds the
 runtime's commands too). The release workflow builds both on each target, installs each,
 checks that the other is refused beside it, and removes it.
 
 **scoop and winget**: `install/scoop.sh <tag> <SHA256SUMS>` writes the manifest
-`koloq.json` for the bucket `koloq-lang/scoop-bucket` (the kit's `.zip`, its `bin` on the
+`koloq.json` for the bucket `koloq-lang/scoop-bucket` (the toolchain's `.zip`, its `bin` on the
 user's `PATH`, no administrator right); `install/winget.sh <tag> <SHA256SUMS> <dir>`
 writes the three manifests of `koloq.koloq` for a pull request to `microsoft/winget-pkgs`
-(the kit's MSI, x64 and arm64). With `--runtime`, both write Koloq Runtime's:
+(the toolchain's MSI, x64 and arm64). With `--runtime`, both write Koloq Runtime's:
 `koloq-runtime.json`, which refuses to install beside `koloq` (and the reverse), and
 `koloq.Runtime`, its MSI. When a release is published, the workflow
 `.github/workflows/channels.yml` commits the formulas and the scoop manifests to the tap and

@@ -84,7 +84,7 @@ koloq-mcp --help | --version
    `--read-only` does not change them.
 3. It offers tools, resources and prompts. Every tool is described with a JSON Schema of
    its arguments (`inputSchema`, chapter 2). The resources are the pages of the guide and
-   of the specification (2.23), the prompts the kit's skills (2.24); a server without the
+   of the specification (2.23), the prompts the toolchain's skills (2.24); a server without the
    archive, or without the skills, offers none and does not declare the capability.
 4. Arguments that do not match the schema are refused before the tool runs, as the `mcp`
    module refuses them (3.3).

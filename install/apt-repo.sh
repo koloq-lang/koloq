@@ -166,7 +166,7 @@ sudo install -d /etc/apt/keyrings
 curl -fsSL $URL/koloq.gpg | sudo tee /etc/apt/keyrings/koloq.gpg >/dev/null
 echo "deb [signed-by=/etc/apt/keyrings/koloq.gpg] $URL $SUITE $COMPONENT" | sudo tee /etc/apt/sources.list.d/koloq.list
 sudo apt update
-sudo apt install koloq            # the development kit; or koloq-runtime, to run programs
+sudo apt install koloq            # the toolchain; or koloq-runtime, to run programs
 \`\`\`
 
 \`koloq\` gives the commands of the current version in \`/usr/bin\`. Each version is also a

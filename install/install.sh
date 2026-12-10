@@ -28,17 +28,17 @@ What it does:
      (Alpine) linux-x86_64-musl or linux-arm64-musl;
   2. downloads, from the release (the latest, or the build b<N> asked for, or with --pre the
      newest, a pre-release included), SHA256SUMS and
-     the archive of the kit (or of Koloq Runtime with --runtime);
+     the archive of the toolchain (or of Koloq Runtime with --runtime);
   3. checks SHA256SUMS's signature with the project's key when minisign is installed
      (--require-signature makes it mandatory), then the archive's SHA-256;
   4. unpacks it into ~/.koloq/toolchains/<version>/ (one directory per version: several
      versions live side by side), and makes it the version in use: ~/.koloq/bin holds a
      link to each of its commands (--no-use leaves the version in use as it is); another
      build of the same version already there is refused, unless --force replaces it;
-  5. links the kit's skills for coding agents into ~/.claude/skills and ~/.agents/skills
+  5. links the toolchain's skills for coding agents into ~/.claude/skills and ~/.agents/skills
      (koloq skills install --user) -- not when KOLOQ_HOME is set: then nothing is written
      outside it; --skills links them anyway, --no-skills never.
-A kit needs no variable: its VM finds its files from its own path.
+A toolchain needs no variable: its VM finds its files from its own path.
 
 --use <version> switches the commands of ~/.koloq/bin, and the skills linked into an
 installed version, to an installed version; --list shows the installed versions;
@@ -54,7 +54,7 @@ USAGE
 }
 
 say() { printf '%s\n' "$*"; }
-fail() { printf 'koloq install: %s\n' "$*" >&2; exit 1; }
+fail() { printf 'koloq install: error: %s\n' "$*" >&2; exit 1; }
 
 VERSION=latest
 PRE=0

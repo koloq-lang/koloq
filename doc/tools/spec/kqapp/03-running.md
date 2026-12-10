@@ -18,7 +18,7 @@ Koloq runtime, under the user's account** — once (`run`) or as the user's own 
    against the runtime's (1.2 rule 2): the runtime runs it when the rule of `koloq` 9.4
    rule 3 accepts it (its own identity; from the first release candidate, the same major
    and formats built by a version not newer). `kqapp run` and `kqapp install` refuse an
-   archive built for another: `error: zlog 1.4.0: built for koloq-1.0.0-beta.1, this runtime is
+   archive built for another: `kqapp: error: zlog 1.4.0: built for koloq-1.0.0-beta.1, this runtime is
    koloq-1.0.0-beta.2: take a .kqp built for it`. The launcher of an installed program
    (3.10) stops with status 1 and `zlog 1.4.0: built for koloq-1.0.0-beta.1, this runtime
    is koloq-1.0.0-beta.2: kqapp update zlog` on standard error. It asks `kqvm --accepts-abi`

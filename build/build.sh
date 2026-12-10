@@ -48,7 +48,7 @@
 #            generated KOLOQ_STD_BIN/<tool> launcher that runs it on the VM -- so
 #            `kqdis file.kqx` works like any other command.
 #              -> build/build_tools.sh
-#   dist     The kit of this target, from what `all` installed: <dir>/koloq-<version>-<target>/,
+#   dist     The toolchain of this target, from what `all` installed: <dir>/koloq-<version>-<target>/,
 #            its archive and the digests of its common part (`dist <dir>`, default dist);
 #            `dist --runtime <dir>`: Koloq Runtime, for running programs only.
 #              -> build/dist.sh

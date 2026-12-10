@@ -306,7 +306,7 @@ Checks a built package without installing nor running it.
    another `--signer`, still fills `programs` and `runs_here`. Only an archive that cannot
    be read leaves `name`, `version`, `profile`, `abi`, `files` and `programs` empty
    (`""`, `0`, `[]`). The status is that of the text form: `0` when `ok`, else `1`, the
-   first problem also on standard error (`error: …`). Without `--json`, nothing changes.
+   first problem also on standard error (`kqapp: error: …`). Without `--json`, nothing changes.
 
 ## 2.8 `kqapp info`
 

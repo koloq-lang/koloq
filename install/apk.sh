@@ -2,15 +2,15 @@
 # Copyright (c) 2026 Koloq contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #########################################################################################
-# The Alpine packages (.apk) of a musl kit, or of Koloq Runtime, made by abuild from the
-# kit as it is: the binaries are the release's, nothing is rebuilt.
+# The Alpine packages (.apk) of a musl toolchain, or of Koloq Runtime, made by abuild from the
+# toolchain as it is: the binaries are the release's, nothing is rebuilt.
 #
-#   install/apk.sh <kit-dir> <out-dir>
+#   install/apk.sh <toolchain-dir> <out-dir>
 #
-# One package for each: koloq (the kit under /usr/lib/koloq/<version>/, its commands linked
+# One package for each: koloq (the toolchain under /usr/lib/koloq/<version>/, its commands linked
 # in /usr/bin) and koloq-runtime (under /usr/lib/koloq/runtime-<version>/, its kqvm and
 # kqapp in /usr/bin); each conflicts with the other, which has the same commands. The
-# kit's version becomes an apk version: 1.0.0-rc.1 -> 1.0.0_rc1, 1.0.0-beta.6 -> 1.0.0_beta6,
+# toolchain's version becomes an apk version: 1.0.0-rc.1 -> 1.0.0_rc1, 1.0.0-beta.6 -> 1.0.0_beta6,
 # a build between two (1.0.0-rc.1-b30.dev) -> 1.0.0_rc1_git30, so that each sorts as it
 # should. The file is named for its architecture too, <name>-<apkver>-r0.<arch>.apk (x86_64,
 # aarch64): a release holds both. The APKBUILD is written beside it (<out-dir>/APKBUILD-<name>).
@@ -20,8 +20,8 @@
 # check only. Run under Alpine (abuild); as root, abuild needs -F, which this script gives.
 #########################################################################################
 set -euo pipefail
-KIT="${1:?usage: install/apk.sh <kit-dir> <out-dir>}"
-OUT="${2:?usage: install/apk.sh <kit-dir> <out-dir>}"
+KIT="${1:?usage: install/apk.sh <toolchain-dir> <out-dir>}"
+OUT="${2:?usage: install/apk.sh <toolchain-dir> <out-dir>}"
 KIT="$(cd "$KIT" && pwd)"
 command -v abuild >/dev/null || { echo "apk: abuild is needed (apk add abuild)" >&2; exit 1; }
 MAINTAINER="${KOLOQ_APK_MAINTAINER:-Koloq contributors <packages@koloq.org>}"
@@ -35,7 +35,7 @@ esac
 case "$rest" in
     *-linux-x86_64-musl) arch=x86_64; version="${rest%-linux-x86_64-musl}" ;;
     *-linux-arm64-musl) arch=aarch64; version="${rest%-linux-arm64-musl}" ;;
-    *) echo "apk: $name is not a musl kit (linux-<arch>-musl)" >&2; exit 1 ;;
+    *) echo "apk: $name is not a musl toolchain (linux-<arch>-musl)" >&2; exit 1 ;;
 esac
 [ -x "$KIT/bin/kqvm" ] || { echo "apk: $KIT/bin/kqvm is missing" >&2; exit 1; }
 
@@ -59,11 +59,11 @@ OUT="$(cd "$OUT" && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/koloq-apk.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
-# The kit as abuild's source: one archive, its top directory the kit's name.
+# The toolchain as abuild's source: one archive, its top directory the toolchain's name.
 mkdir -p "$WORK/build"
 tar -C "$(dirname "$KIT")" -czf "$WORK/build/$name.tar.gz" "$name"
 
-# The commands linked in /usr/bin: every program of the kit's bin/ (not its directories).
+# The commands linked in /usr/bin: every program of the toolchain's bin/ (not its directories).
 commands="$(cd "$KIT/bin" && find . -maxdepth 1 \( -type f -o -type l \) -perm -u+x | sed 's#^\./##' | LC_ALL=C sort | tr '\n' ' ')"
 
 cat >"$WORK/build/APKBUILD" <<EOF

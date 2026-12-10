@@ -109,7 +109,7 @@ while read -r name format args; do
 done <"$WORK/jobs"
 
 # --- archive --------------------------------------------------------------------------
-# `koloq-doc markdown` (the kit's Markdown archive, read by koloq-mcp): the archive of a small
+# `koloq-doc markdown` (the toolchain's Markdown archive, read by koloq-mcp): the archive of a small
 # repository, archive/ (two parts, a file that is not Markdown, a sub-directory that is not
 # packed), read back with compress.ZipReader; and what it refuses.
 cat >"$WORK/archive_jobs" <<EOF

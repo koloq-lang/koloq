@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #########################################################################################
-# The examples of the skills the kit ships (doc/skills/<name>/SKILL.md) run in koloq-repl, against
+# The examples of the skills the toolchain ships (doc/skills/<name>/SKILL.md) run in koloq-repl, against
 # their frozen transcripts.
 #
 # check_skills.kq gives each skill's ```koloq blocks to one `koloq-repl --json` session and writes

@@ -101,7 +101,7 @@ layout that `oci-layout:<dir>:<name>-<version>` names.
 
 ## 7. These skills, for other agents
 
-`koloq skills install --project` links the kit's skills into the project's `.claude/skills/`
+`koloq skills install --project` links the toolchain's skills into the project's `.claude/skills/`
 and `.agents/skills/`, and writes `CLAUDE.md`, `AGENTS.md` and `.mcp.json` (the server
 `koloq-mcp`) when they do not exist; `koloq skills check` says when they no longer match the
-installed kit (`koloq env doctor` too). It writes in the project: **only when the user asks**.
+installed toolchain (`koloq env doctor` too). It writes in the project: **only when the user asks**.

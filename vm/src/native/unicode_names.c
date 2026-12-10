@@ -83,7 +83,7 @@ static void kqvm_uni_names_fail(int status) {
  * way a language runtime's Unicode database ships with it (uniName.dat
  * lives in the JDK). A search path would only make "which copy answered?" a question.
  * The variable is read in UTF-8 (pal_env_get): under Windows, getenv gives it in
- * the ANSI code page, and a kit under a non-ASCII directory names nothing then. */
+ * the ANSI code page, and a toolchain under a non-ASCII directory names nothing then. */
 static char* kqvm_uni_names_path(void) {
     char* dir = kqvm_names_env_get("STD_LIB");
     if (dir == NULL || dir[0] == '\0') {

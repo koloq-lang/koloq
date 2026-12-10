@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Koloq contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #########################################################################################
-# The kit: the installed toolchain as one directory and one archive per target.
+# The toolchain: the installed toolchain as one directory and one archive per target.
 #
 #   build/dist.sh [--runtime] [--no-check] [<out-dir>]   (build.sh dist ...; out-dir: dist)
 #
@@ -15,7 +15,7 @@
 #   doc/       the documentation site, koloq-doc-md.zip, skills/
 #   LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY_LICENSES, AUTHORS, VERSION
 #
-# The VM finds the kit from its own path (vm/include/kqvm/kit.h): the directory runs
+# The VM finds the toolchain from its own path (vm/include/kqvm/kit.h): the directory runs
 # wherever it is unpacked, with no variable. Then, beside it:
 #
 #   koloq-<version>-<target>.tar.gz      (.zip under Windows) the archive
@@ -24,20 +24,20 @@
 #       bytecode and data, the same on every target: two targets' lists must be identical
 #       (`diff` them); a difference is a defect of the build, not of the platform.
 #
-#   kqp/<tool>-<version>-debug.kqp      each tool as a package (koloq pack, the kit's profile):
-#       the program inside is the kit's bin/kqx/<tool>.kqx, byte for byte (checked). The
+#   kqp/<tool>-<version>-debug.kqp      each tool as a package (koloq pack, the toolchain's profile):
+#       the program inside is the toolchain's bin/kqx/<tool>.kqx, byte for byte (checked). The
 #       bootstrap seed and kqapp take them. --no-kqp skips them.
 #
-# Before the archive, the kit is checked: no file outside the layout above, no path of
-# this machine in any file, and the native suite's kit stage
+# Before the archive, the toolchain is checked: no file outside the layout above, no path of
+# this machine in any file, and the native suite's `kit` stage
 # (toolchain/tests/kit/run_kit_checks.sh) run on it as it was assembled. --no-check skips
-# the kit stage.
+# the `kit` stage.
 #
 # --runtime assembles Koloq Runtime instead, for running programs only:
 # <out-dir>/koloq-runtime-<version>-<target>/ -- bin/kqvm, bin/kqapp (and bin/kqx/kqapp.kqx),
-# lib/root.kqs (the mark the VM finds its kit by), lib/unicode_names.dat, lib/resources/,
+# lib/root.kqs (the mark the VM finds its toolchain by), lib/unicode_names.dat, lib/resources/,
 # the licenses, VERSION. A program carries its standard library, linked in: the runtime
-# holds only the data files unicode, datetime and locale read. Checked by the kit stage
+# holds only the data files unicode, datetime and locale read. Checked by the `kit` stage
 # in its runtime mode; no .common.sha256.
 #
 # --native <dir> takes the native binaries a release distributes instead of the
@@ -45,7 +45,7 @@
 # copy of it), and the DLLs beside them under Windows -- under macOS, those of vm/build/build_release_macos.sh, universal and
 # statically linked; the target is then macos-universal.
 #
-# --from-kit <dir> takes bin/, lib/ and doc/ from a kit already assembled instead of the
+# --from-kit <dir> takes bin/, lib/ and doc/ from a toolchain already assembled instead of the
 # development environment -- a release builds the common part once and each target puts
 # its own --native binaries around it. The packages (kqp/) are not rebuilt then.
 #
@@ -83,7 +83,7 @@ done
 if [ -n "$FROM_KIT" ]; then
     FROM_KIT="$(cd "$FROM_KIT" && pwd)"
     [ -f "$FROM_KIT/lib/root.kqs" ] && [ -d "$FROM_KIT/bin/kqx" ] && [ -d "$FROM_KIT/doc" ] ||
-        { echo "dist: --from-kit: $FROM_KIT is not a kit (bin/kqx, lib/root.kqs, doc)" >&2; exit 1; }
+        { echo "dist: --from-kit: $FROM_KIT is not a toolchain (bin/kqx, lib/root.kqs, doc)" >&2; exit 1; }
     [ -n "$NATIVE" ] || { echo "dist: --from-kit needs --native (the target's own binaries)" >&2; exit 1; }
     SRC_BIN="$FROM_KIT/bin"; SRC_LIB="$FROM_KIT/lib"; SRC_DOC="$FROM_KIT/doc"
     NXP=0
@@ -135,7 +135,7 @@ fi
 NAME="koloq-$VERSION-$TARGET"
 [ "$RUNTIME" = 1 ] && NAME="koloq-runtime-$VERSION-$TARGET"
 
-# The installed tools must be those of these sources (the check run_checks.sh makes); a kit
+# The installed tools must be those of these sources (the check run_checks.sh makes); a toolchain
 # given by --from-kit was checked when it was assembled.
 if [ -z "$FROM_KIT" ]; then
     (source "$REPO/build/kqc_choice.sh" && KOLOQ_NXC=native nxc_choose) ||
@@ -184,13 +184,13 @@ else
     # The compiler's own library is built for the tools, not shipped with the standard library.
     rm -f "$KIT/lib/kqtc.kqs"
 fi
-# The files a desktop leaves in the folders it shows (Finder, Explorer) are not the kit's.
+# The files a desktop leaves in the folders it shows (Finder, Explorer) are not the toolchain's.
 find "$KIT" \( -name .DS_Store -o -name Thumbs.db -o -name desktop.ini \) -type f -delete
 for f in LICENSE-MIT LICENSE-APACHE THIRD_PARTY_LICENSES AUTHORS; do
     cp "$REPO/$f" "$KIT/$f"
 done
 # The release's native binaries: the VM, and every launcher (each tool beside its .launch).
-# A kit given by --from-kit may come from another system (a release builds the common part
+# A toolchain given by --from-kit may come from another system (a release builds the common part
 # under Linux): its native files go, whatever their name, and the target's take their place.
 if [ -n "$NATIVE" ]; then
     for f in kqvm kqvm-dbg kqvm-prof koloq-launcher kqvm-confine; do
@@ -202,7 +202,7 @@ if [ -n "$NATIVE" ]; then
         done
         [ "$had" = 1 ] && cp "$NATIVE/$f$EXE" "$KIT/bin/$f$EXE"
     done
-    # The same binaries under their Koloq names, when the kit has them.
+    # The same binaries under their Koloq names, when the toolchain has them.
     for pair in kqvm:kqvm kqvm-dbg:kqvm-dbg kqvm-prof:kqvm-prof kqvm-confine:kqvm-confine koloq-launcher:koloq-launcher; do
         f="${pair%%:*}"
         to="${pair##*:}"
@@ -230,7 +230,7 @@ printf 'koloq %s\ntarget %s\n' "$SHOW" "$TARGET" >"$KIT/VERSION"
 
 # Nothing outside the layout.
 extra="$(cd "$KIT" && ls -A | grep -v -x -E 'bin|lib|doc|LICENSE-MIT|LICENSE-APACHE|THIRD_PARTY_LICENSES|AUTHORS|VERSION' || true)"
-[ -z "$extra" ] || { echo "dist: FAILED: unexpected entries at the kit's root: $extra" >&2; exit 1; }
+[ -z "$extra" ] || { echo "dist: FAILED: unexpected entries at the toolchain's root: $extra" >&2; exit 1; }
 if [ "$RUNTIME" = 1 ]; then
     REQUIRED="kqvm"
 else
@@ -261,8 +261,8 @@ done
 ) >"$OUT/$NAME.common.sha256"
 [ "$RUNTIME" = 1 ] || echo "   common part: $(grep -c "" "$OUT/$NAME.common.sha256") files -> $NAME.common.sha256"
 
-# The tools as packages: the same build as the kit's (the debug profile build.sh installs),
-# so each .kqp holds the kit's program byte for byte.
+# The tools as packages: the same build as the toolchain's (the debug profile build.sh installs),
+# so each .kqp holds the toolchain's program byte for byte.
 if [ "$RUNTIME" = 0 ] && [ "$NXP" = 1 ]; then
     mkdir -p "$OUT/kqp"
     for nxe in "$KIT"/bin/kqx/*.kqx; do
@@ -271,10 +271,10 @@ if [ "$RUNTIME" = 0 ] && [ "$NXP" = 1 ]; then
             >"$OUT/kqp/$tool.log" 2>&1 || { echo "dist: FAILED: koloq pack $tool:" >&2; tail -5 "$OUT/kqp/$tool.log" >&2; exit 1; }
         kqp="$(ls "$OUT/kqp/$tool"-*.kqp 2>/dev/null | head -1)"
         [ -n "$kqp" ] && tar -xzOf "$kqp" "bin/$tool.kqx" | cmp -s - "$nxe" ||
-            { echo "dist: FAILED: $(basename "${kqp:-$tool.kqp}") does not hold the kit's bin/kqx/$tool.kqx" >&2; exit 1; }
+            { echo "dist: FAILED: $(basename "${kqp:-$tool.kqp}") does not hold the toolchain's bin/kqx/$tool.kqx" >&2; exit 1; }
         rm -f "$OUT/kqp/$tool.log"
     done
-    echo "   tools as packages: $(ls "$OUT/kqp"/*.kqp | wc -l | tr -d ' ') .kqp in $OUT/kqp, each the kit's program"
+    echo "   tools as packages: $(ls "$OUT/kqp"/*.kqp | wc -l | tr -d ' ') .kqp in $OUT/kqp, each the toolchain's program"
 fi
 
 if [ "$CHECK" = 1 ]; then

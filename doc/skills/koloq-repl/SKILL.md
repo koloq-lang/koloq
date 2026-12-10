@@ -12,7 +12,7 @@ of a second, much less than building a package. Its reference is the guide's app
 
 ## The environment
 
-`koloq-repl` is in `<kqprefix>/bin` with `koloq` (`koloq-project`, section 1); the kit finds its
+`koloq-repl` is in `<kqprefix>/bin` with `koloq` (`koloq-project`, section 1); the toolchain finds its
 standard library itself (`KOLOQ_STD_LIB`, when set, must point at its `lib/`):
 
 ```bash
