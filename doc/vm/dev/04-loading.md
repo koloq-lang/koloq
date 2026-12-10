@@ -12,7 +12,7 @@
 
 | | |
 |---|---|
-| **Code** | `include/kqvm/program.h`, `src/core/program.c` (`kqvm_load_nxe_bytes`, function and field tables, imports, libraries), `include/kqvm/loader_internal.h`, `src/core/loader.c` (bounded reader, header, strings, types, globals, `kqvm_abi_identity`, `kqvm_mem_arena_init`), `include/kqvm/loader.h` (`kqvm_load_status_t`), `src/core/dynlib.c`, `src/core/dynlib_load.c` (library registry), `src/main.c` (`kqvm_run`, `kqvm_bind_libraries`) |
+| **Code** | `include/kqvm/program.h`, `src/core/program.c` (`kqvm_load_kqx_bytes`, function and field tables, imports, libraries), `include/kqvm/loader_internal.h`, `src/core/loader.c` (bounded reader, header, strings, types, globals, `kqvm_abi_identity`, `kqvm_mem_arena_init`), `include/kqvm/loader.h` (`kqvm_load_status_t`), `src/core/dynlib.c`, `src/core/dynlib_load.c` (library registry), `src/main.c` (`kqvm_run`, `kqvm_bind_libraries`) |
 | **Prerequisites** | [02 Memory](02-memory.md) (the arena, the globals), [03 Types and RTTI](03-types-and-rtti.md) |
 
 ---
@@ -58,7 +58,7 @@ per function, a lower bound: the record of 4.6 takes 32; a field 16, a `try` ent
 
 `data_offset` gives the size of the header, since DATA follows it: a major-2 file has a
 `data_offset` of at least `0x70` (112), otherwise `KQVM_LOAD_ERR_BAD_METADATA`.
-`kqvm_load_nxe_bytes` then refuses any major other than 2 (`KQVM_LOAD_ERR_BAD_VERSION`),
+`kqvm_load_kqx_bytes` then refuses any major other than 2 (`KQVM_LOAD_ERR_BAD_VERSION`),
 checks that each section fits in the file (`KQVM_LOAD_ERR_TRUNCATED`) and that
 `text_size` is a multiple of 4 (`KQVM_LOAD_ERR_BAD_TEXT`). The heap and stack sizes
 retained are the larger of those of the header and those of the command line.
@@ -80,7 +80,7 @@ The comparison is a string equality (`strcmp`): two builds of the same version a
 same format accept each other, another version or another revision are refused. The
 same check applies to each `.kqd` the program loads ([17](17-libraries.md)).
 
-## 4.3 bis The loading order (`kqvm_load_nxe_bytes`)
+## 4.3 bis The loading order (`kqvm_load_kqx_bytes`)
 
 ```mermaid
 flowchart TB
@@ -97,9 +97,9 @@ flowchart TB
     M --> OK(["KQVM_LOAD_OK"])
 ```
 
-`kqvm_load_nxe_file` reads the whole file (`pal_read_file`), calls
-`kqvm_load_nxe_bytes`, then gives the registry the program's base name, which interface
-messages quote. `kqvm_load_nxe_bytes` also installs
+`kqvm_load_kqx_file` reads the whole file (`pal_read_file`), calls
+`kqvm_load_kqx_bytes`, then gives the registry the program's base name, which interface
+messages quote. `kqvm_load_kqx_bytes` also installs
 `kqvm_dynlib_load_hook = kqvm_dynlib_load_program`: a `.kqd` is loaded by the same code
 as the executable (4.11).
 
@@ -407,6 +407,6 @@ What you need to know to change it:
 
 | Test | Covers |
 |---|---|
-| `tests/test_vm_loader.c` | `.kqx` files written in memory, loaded by `kqvm_load_nxe_bytes` and executed; refusal of another major, of another ABI identity, of a truncated file; the verifier: one refused program per rule, a refused `.kqd`, three valid programs that must pass (dead code, `finally` entered through the table, `finally` shared by two clauses). `test_vm_loader --write <path>` writes the `fib` program for `bin/kqvm` |
+| `tests/test_vm_loader.c` | `.kqx` files written in memory, loaded by `kqvm_load_kqx_bytes` and executed; refusal of another major, of another ABI identity, of a truncated file; the verifier: one refused program per rule, a refused `.kqd`, three valid programs that must pass (dead code, `finally` entered through the table, `finally` shared by two clauses). `test_vm_loader --write <path>` writes the `fib` program for `bin/kqvm` |
 | `tests/test_vm_modules.c` | a program and a library loaded beside it, each with its own tables |
 | native suite and sweeps | everything the toolchain produces ([19](19-tests.md)) |

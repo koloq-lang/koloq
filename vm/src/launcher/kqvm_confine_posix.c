@@ -565,7 +565,7 @@ typedef struct {
     int channel;          /* -1: none */
     const char* user;
     int check;
-    char** command;       /* after `--`: nvm and its arguments; NULL when absent */
+    char** command;       /* after `--`: kqvm and its arguments; NULL when absent */
 } confine_options_t;
 
 static long parse_count(const char* opt, const char* v, long max) {

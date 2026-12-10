@@ -509,7 +509,7 @@ bin/confine_probe: tests/confine_probe.c
 bin/test_confine_posix: tests/test_confine_posix.c bin/kqvm-confine bin/confine_probe bin/kqvm
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -DKQVM_TEST_CONFINE='"$(abspath bin/kqvm-confine)"' -DKQVM_TEST_PROBE='"$(abspath bin/confine_probe)"' \
-	  -DKQVM_TEST_NVM='"$(abspath bin/kqvm)"' -o $@ tests/test_confine_posix.c
+	  -DKQVM_TEST_KQVM='"$(abspath bin/kqvm)"' -o $@ tests/test_confine_posix.c
 
 bin/test_launcher_posix: tests/test_launcher_posix.c bin/koloq-launcher
 	@mkdir -p bin

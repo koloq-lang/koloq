@@ -2016,7 +2016,7 @@ static void prof_write_json(prof_state_t* S, const char* path, const prof_thread
         }
         fprintf(f, "]");
     }
-    if (prof_heap_point_count > 0) {    /* the heap: its curve, the peak's contents (spec nxprof 3.8) */
+    if (prof_heap_point_count > 0) {    /* the heap: its curve, the peak's contents (spec kqprof 3.8) */
         fprintf(f, ",\n\"heap\":{\"collections\":[");
         for (size_t i = 0; i < prof_heap_point_count; i++) {
             const prof_heap_point_t* p = &prof_heap_points[i];
@@ -2052,7 +2052,7 @@ static void prof_write_json(prof_state_t* S, const char* path, const prof_thread
         }
         fprintf(f, "}");
     }
-    if (prof_frozen.blocks > 0) {        /* the frozen region: its blocks, their types, each freeze's site (spec nxprof 3.9) */
+    if (prof_frozen.blocks > 0) {        /* the frozen region: its blocks, their types, each freeze's site (spec kqprof 3.9) */
         fprintf(f, ",\n\"frozen\":{\"reserved_bytes\":%llu,\"used_bytes\":%llu,\"blocks\":%llu,\"bytes\":%llu,\"types\":[",
                 (unsigned long long)prof_frozen.reserved, (unsigned long long)prof_frozen.used,
                 (unsigned long long)prof_frozen.blocks, (unsigned long long)prof_frozen.bytes);
@@ -2109,7 +2109,7 @@ static void prof_write_json(prof_state_t* S, const char* path, const prof_thread
         fprintf(f, "}");
     }
     pal_free(roots);
-    if (prof_line_count > 0) {          /* sampled: the source lines (spec nxprof 3.7) */
+    if (prof_line_count > 0) {          /* sampled: the source lines (spec kqprof 3.7) */
         fprintf(f, ",\n\"files\":[");
         for (uint32_t i = 0; i < prof_file_count; i++) {
             fprintf(f, "%s{\"path\":", i == 0 ? "" : ",");

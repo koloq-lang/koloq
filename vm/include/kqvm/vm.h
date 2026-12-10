@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* vm.h -- the frame-register VM, nvm.
+/* vm.h -- the frame-register VM, kqvm.
  *
  * The format is in doc/format/kqx.md, the opcodes in doc/format/opcodes.md
  * (generated into opcode.h).

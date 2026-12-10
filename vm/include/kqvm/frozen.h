@@ -134,7 +134,7 @@ int kqvm_frozen_block_seal(kqvm_frozen_region_t* region, size_t index);
 typedef enum kqvm_frozen_status {
     KQVM_FROZEN_OK = 0,
     KQVM_FROZEN_REFUSED,     /* the value holds what cannot be frozen: `why` says what and where */
-    KQVM_FROZEN_FULL,        /* no room left in the region (nvm --frozen-size) */
+    KQVM_FROZEN_FULL,        /* no room left in the region (kqvm --frozen-size) */
     KQVM_FROZEN_SHARE_FULL,  /* no room left in the share of the messages from other nodes
                              * (kqvm --frozen-remote-share) */
     KQVM_FROZEN_NO_MEMORY    /* the system gave no memory for the copy */

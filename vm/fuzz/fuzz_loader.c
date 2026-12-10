@@ -7,7 +7,7 @@
  * (a finding replayed). Each iteration takes a seed file, mutates
  * it (bits flipped, bytes and words overwritten with telling values, a chunk copied, the end
  * cut), writes it to <out-dir>/current.bin, then loads it -- an executable through
- * kqvm_load_nxe_bytes, a library through a fresh registry and kqvm_dynlib_load_bytes -- which
+ * kqvm_load_kqx_bytes, a library through a fresh registry and kqvm_dynlib_load_bytes -- which
  * runs the verifier. Nothing is run: a mutated `calln` could call any native. The build is
  * ASan + UBSan (make bin/fuzz_loader): a memory error stops the run on its report, the input
  * left in current.bin. The run is reproducible: the same seed makes the same inputs.
@@ -106,7 +106,7 @@ static int g_diff;                              /* FUZZ_DIFF=1: the fast path ag
 
 static void load_kqx(const uint8_t* d, size_t n, unsigned long* ok) {
     kqvm_program_t prog;
-    if (kqvm_load_nxe_bytes(&prog, d, n, 1u << 20, 1u << 20) == KQVM_LOAD_OK) {
+    if (kqvm_load_kqx_bytes(&prog, d, n, 1u << 20, 1u << 20) == KQVM_LOAD_OK) {
         (*ok)++;
         if (g_diff) {
             /* loaded without the check (KQVM_NO_VERIFY): the verdicts of the fast path (print 0)

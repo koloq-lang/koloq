@@ -99,7 +99,7 @@ A library global is a global like any other: below `heap_base`, shared, read by
 | Command line | `kqvm --dynlib-size SIZE`; 0 accepted |
 | Exhaustion | `KQVM_DYNLIB_ERR_REGION_FULL`, a message that names the option |
 
-`kqvm_load_nxe_bytes` reserves the region of `kqvm_dynlib_region_size()` bytes for every
+`kqvm_load_kqx_bytes` reserves the region of `kqvm_dynlib_region_size()` bytes for every
 program, and then creates the registry (`kqvm_dynlib_registry_init`, then
 `kqvm_dynlib_registry_attach_program` on the program's RTTI table). A region of size 0
 creates no registry (`cpu->dynlibs == NULL`): `kqvm_cpu_dynlib_open` then returns "not

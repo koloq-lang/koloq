@@ -634,7 +634,7 @@ static void test_going_out(void) {
 }
 
 int main(void) {
-    pal_runtime_init();   /* SIGPIPE ignored, as in nvm: a write to a closed peer fails */
+    pal_runtime_init();   /* SIGPIPE ignored, as in kqvm: a write to a closed peer fails */
     kqvm_link_set_node("node-a");
     kqvm_link_set_frame_handler(on_frame, NULL);
     test_handshake();

@@ -498,7 +498,7 @@ int kqvm_throw_null(kqvm_cpu_t* cpu, uint8_t opcode) {
  * an absolute global address, and isn't a direct FP-relative local --
  * i.e. a raw pointer dereference through a plain `address`-typed
  * register with NO static type information attached to the operand at
- * all. Found via a real nxc-compiled program: a compiler-synthesized
+ * all. Found via a real kqc-compiled program: a compiler-synthesized
  * generic helper, `__koloq_array_append(a: address, v: address)`,
  * dereferences its `v` parameter this way (`mov R2, [R1]` where R1 was
  * itself loaded from a plain `address`-typed parameter) to read whatever

@@ -786,7 +786,7 @@ int main(void) {
     kqvm_actor_registry_init(&reg);
     kqvm_scheduler_t sched;
     CHECK(kqvm_scheduler_init(&sched, &reg) && kqvm_scheduler_start(&sched, 2), "scheduler with 2 workers");
-    reg.scheduler = &sched;   /* as nvm does: a wait for a reply from another node blocks, never drains */
+    reg.scheduler = &sched;   /* as kqvm does: a wait for a reply from another node blocks, never drains */
     cpu.actor_registry = &reg;
     cpu.globals = &root_globals;
     mem.globals = &root_globals;

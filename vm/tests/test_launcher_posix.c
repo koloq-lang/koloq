@@ -123,10 +123,10 @@ int main(void) {
     write_file("kqx/mytool.kqx", "not really a program", 0);
     write_file("my-dap.launch", "vm=fakevm\r\nvm_args=--dap-server\r\n", 0);
 
-    char tool[1200], dap[1200], nxe[1200], link[1200];
+    char tool[1200], dap[1200], kqx[1200], link[1200];
     path_in(tool, sizeof(tool), "mytool");
     path_in(dap, sizeof(dap), "my-dap");
-    path_in(nxe, sizeof(nxe), "kqx/mytool.kqx");
+    path_in(kqx, sizeof(kqx), "kqx/mytool.kqx");
     path_in(link, sizeof(link), "links/othername");
     static char out[16384];
     static char want[16384];
@@ -136,7 +136,7 @@ int main(void) {
     setenv("FAKE_VM_EXIT", "7", 1);
     char* a1[] = {"mytool", "a", "b c", "d\"e", "", NULL};
     int code = run(tool, a1, out, sizeof(out));
-    snprintf(want, sizeof(want), "argv[1]=--heap-size\nargv[2]=512M\nargv[3]=%s\nargv[4]=--\nargv[5]=a\nargv[6]=b c\nargv[7]=d\"e\nargv[8]=\n", nxe);
+    snprintf(want, sizeof(want), "argv[1]=--heap-size\nargv[2]=512M\nargv[3]=%s\nargv[4]=--\nargv[5]=a\nargv[6]=b c\nargv[7]=d\"e\nargv[8]=\n", kqx);
     CHECK(code == 7, "exit code %d, expected 7", code);
     CHECK(strcmp(out, want) == 0, "arguments:\n%s\nexpected:\n%s", out, want);
     unsetenv("FAKE_VM_EXIT");
@@ -145,7 +145,7 @@ int main(void) {
     setenv("KOLOQ_MYTOOL_HEAP_SIZE", "2G", 1);
     char* a2[] = {"mytool", NULL};
     code = run(tool, a2, out, sizeof(out));
-    snprintf(want, sizeof(want), "argv[1]=--heap-size\nargv[2]=2G\nargv[3]=%s\nargv[4]=--\n", nxe);
+    snprintf(want, sizeof(want), "argv[1]=--heap-size\nargv[2]=2G\nargv[3]=%s\nargv[4]=--\n", kqx);
     CHECK(code == 0 && strcmp(out, want) == 0, "heap override: %d\n%s", code, out);
     unsetenv("KOLOQ_MYTOOL_HEAP_SIZE");
 
@@ -154,7 +154,7 @@ int main(void) {
     if (symlink(tool, link) == 0) {
         char* a3[] = {"othername", "x", NULL};
         code = run(link, a3, out, sizeof(out));
-        snprintf(want, sizeof(want), "argv[1]=--heap-size\nargv[2]=512M\nargv[3]=%s\nargv[4]=--\nargv[5]=x\n", nxe);
+        snprintf(want, sizeof(want), "argv[1]=--heap-size\nargv[2]=512M\nargv[3]=%s\nargv[4]=--\nargv[5]=x\n", kqx);
         CHECK(code == 0 && strcmp(out, want) == 0, "through a link: %d\n%s", code, out);
         unlink(link);
     } else {
@@ -167,7 +167,7 @@ int main(void) {
     CHECK(code == 0 && strcmp(out, "argv[1]=--dap-server\nargv[2]=x\n") == 0, "dap form: %d\n%s", code, out);
 
     /* A missing program fails loudly (1, nothing run). */
-    unlink(nxe);
+    unlink(kqx);
     code = run(tool, a1, out, sizeof(out));
     CHECK(code == 1 && out[0] == '\0', "missing program: %d\n%s", code, out);
 

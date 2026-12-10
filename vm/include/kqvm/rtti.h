@@ -11,7 +11,7 @@
 /* RTTI: the type descriptor table (every type kind the loader parses --
  * see kqvm_type_desc_kind_t), plus per-function local/parameter
  * (offset -> type_id) tables. Confirmed against a real
- * nxc-compiled program (not just the docs): only values that flow
+ * kqc-compiled program (not just the docs): only values that flow
  * through PUSH/POP/RESV on the true operand stack carry an inline type
  * tag (the compiler has no way to know, ahead of time, what a runtime
  * push will hold) -- named local variables and parameters do NOT: they
@@ -20,7 +20,7 @@
  * declared type is described entirely by RTTI, resolved by (containing
  * function, FP-relative byte offset). MOV_REG_MEM's "no override" case
  * is this lookup, not a rare/deferred edge case -- it is how every
- * local-variable read compiles: an nxc-compiled program faults without
+ * local-variable read compiles: a kqc-compiled program faults without
  * it. See doc/format/rtti.md section 8 for the Functions Table this is
  * parsed from.
  *
@@ -282,7 +282,7 @@ typedef struct kqvm_function_desc {
  * per-entry offset once, at load time). This is the SAME absolute
  * address a MOV_REG_MEM/MOV_MEM_REG operand's "address base" bytes
  * encode directly on the wire for a global read/write (confirmed against
- * a real nxc-compiled program: `[__initialized__nxroot]` encodes address
+ * a real kqc-compiled program: `[__initialized__nxroot]` encodes address
  * 0, exactly the first DATA-segment global).
  */
 /* A global's flags (doc/format/rtti.md section 6). */

@@ -1556,7 +1556,7 @@ int kqvm_actor_supervise_crash(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) 
     if (cfg == NULL || cfg->restart_policy == KQVM_RESTART_NEVER) {
         restarted = 0;
     } else {
-        /* What `onRestart` receives: what the exception says (NVM known issue
+        /* What `onRestart` receives: what the exception says (KQVM known issue
          * 38), or the fault when there is no exception object. */
         char why[256];
         if (actor->cpu.deadline_exceeded) {

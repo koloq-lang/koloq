@@ -45,7 +45,7 @@ msvc_export || { echo "build_release_windows: vcvars gave no cl" >&2; exit 1; }
 
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/nvm-release.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/kqvm-release.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 prefix="$DEPS/$triplet"

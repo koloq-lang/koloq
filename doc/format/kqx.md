@@ -231,7 +231,7 @@ The executable is produced by `kqtc.linker.link.Linker.link` (`toolchain/kqtc/li
 
 ## 13. Consumption by the VM
 
-The C VM loads an `.kqx` in `kqvm_load_nxe_bytes` (`vm/src/core/program.c`):
+The C VM loads an `.kqx` in `kqvm_load_kqx_bytes` (`vm/src/core/program.c`):
 
 1. The header: the magic, endianness `0`, `version_major` `2`, a `data_offset` of at least `0x70`; the ABI identity, compared with the VM's.
 2. Every section within the file; `text_size` a multiple of 4.

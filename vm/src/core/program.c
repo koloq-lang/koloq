@@ -625,13 +625,13 @@ static int kqvm_program_slot_counts(kqvm_program_t* prog, const kqvm_rtti_table_
 
 /* ---- the load ------------------------------------------------------------ */
 
-kqvm_load_status_t kqvm_load_nxe_bytes(kqvm_program_t* prog, const uint8_t* data, size_t size,
+kqvm_load_status_t kqvm_load_kqx_bytes(kqvm_program_t* prog, const uint8_t* data, size_t size,
                                        size_t heap_size, size_t stack_size) {
     memset(prog, 0, sizeof(*prog));
 
     kqvm_reader_t r;
     kqvm_reader_init(&r, data, size);
-    kqvm_nxe_header_t h;
+    kqvm_kqx_header_t h;
     kqvm_load_status_t st = kqvm_parse_header(&r, &h);
     if (st != KQVM_LOAD_OK) {
         return st;
@@ -799,7 +799,7 @@ kqvm_load_status_t kqvm_load_nxe_bytes(kqvm_program_t* prog, const uint8_t* data
     return KQVM_LOAD_OK;
 }
 
-kqvm_load_status_t kqvm_load_nxe_file(kqvm_program_t* prog, const char* path,
+kqvm_load_status_t kqvm_load_kqx_file(kqvm_program_t* prog, const char* path,
                                       size_t heap_size, size_t stack_size) {
     uint8_t* data = NULL;
     size_t size = 0;
@@ -807,7 +807,7 @@ kqvm_load_status_t kqvm_load_nxe_file(kqvm_program_t* prog, const char* path,
     if (!pal_read_file(path, &data, &size)) {
         return KQVM_LOAD_ERR_FILE;
     }
-    kqvm_load_status_t st = kqvm_load_nxe_bytes(prog, data, size, heap_size, stack_size);
+    kqvm_load_status_t st = kqvm_load_kqx_bytes(prog, data, size, heap_size, stack_size);
     pal_free(data);
     if (st == KQVM_LOAD_OK && prog->dynlibs != NULL) {
         kqvm_binary_file_note(&prog->dynlibs->program_file, path, size);

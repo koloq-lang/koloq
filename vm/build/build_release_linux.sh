@@ -52,7 +52,7 @@ fi
 
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/nvm-release.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/kqvm-release.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 prefix="$DEPS/$triplet"

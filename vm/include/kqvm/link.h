@@ -52,7 +52,7 @@ typedef enum {
     KQVM_LINK_REFUSED = 1,       /* the handshake failed: another node, version, lane or link */
     KQVM_LINK_LOST = 2,          /* a connection failed or was closed */
     KQVM_LINK_CLOSED = 3,        /* `close` here, or CLOSE from the peer */
-    KQVM_LINK_UNAVAILABLE = 4    /* not a node: no identity, not `nvm --host` */
+    KQVM_LINK_UNAVAILABLE = 4    /* not a node: no identity, not `kqvm --host` */
 } kqvm_link_status_t;
 
 /* What the link's readers do with a frame: `body` is its content, after its head; valid only for

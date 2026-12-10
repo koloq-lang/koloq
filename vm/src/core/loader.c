@@ -90,7 +90,7 @@ int kqvm_reader_magic(kqvm_reader_t* r, const char* expected4) {
 
 /* ---- Executable header (doc/format/kqx.md section 3) ---------------------
  */
-kqvm_load_status_t kqvm_parse_header(kqvm_reader_t* r, kqvm_nxe_header_t* h) {
+kqvm_load_status_t kqvm_parse_header(kqvm_reader_t* r, kqvm_kqx_header_t* h) {
     const uint8_t* magic = kqvm_reader_bytes(r, 4);
     if (magic == NULL || !kqvm_names_is_magic(magic, KQVM_NAMES_PROGRAM_MAGIC, 4)) {
         return KQVM_LOAD_ERR_BAD_MAGIC;
@@ -133,9 +133,9 @@ kqvm_load_status_t kqvm_parse_header(kqvm_reader_t* r, kqvm_nxe_header_t* h) {
         if (h->data_offset < 0x70 && !r->error) {
             return KQVM_LOAD_ERR_BAD_METADATA;
         }
-        const uint8_t* abi = kqvm_reader_bytes(r, KQVM_NXE_ABI_SIZE);
+        const uint8_t* abi = kqvm_reader_bytes(r, KQVM_KQX_ABI_SIZE);
         if (abi != NULL) {
-            memcpy(h->abi, abi, KQVM_NXE_ABI_SIZE);
+            memcpy(h->abi, abi, KQVM_KQX_ABI_SIZE);
         }
         if (h->data_offset >= 0x78) {
             h->compat_offset = kqvm_reader_u32(r);
@@ -192,7 +192,7 @@ typedef enum kqvm_type_kind {
  * confirmed against what the encoder
  * actually writes (a uint32 length before each
  * string's bytes) after this
- * mismatch made a real nxc-compiled program's RTTI section fail to
+ * mismatch made a real kqc-compiled program's RTTI section fail to
  * parse. A doc bug worth fixing upstream in Koloq, not
  * something to guess past.
  */

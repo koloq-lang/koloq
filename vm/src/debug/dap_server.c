@@ -12,7 +12,7 @@
 
 #if KQVM_ENABLE_DEBUG
 
-#define KQVM_OPCODE_TABLE         /* nvm's opcode table (opcode.h, through vm.h): `disassemble` */
+#define KQVM_OPCODE_TABLE         /* kqvm's opcode table (opcode.h, through vm.h): `disassemble` */
 #include "kqvm/cpu.h"
 #include "kqvm/opcode.h"
 #include "kqvm/dap.h"

@@ -12,7 +12,7 @@
  *   - a launch killed while kqvm runs leaves its ACE on the directories it granted; the next
  *     launch removes it, and nothing piles up.
  *
- * KQVM_TEST_CONFINE, KQVM_TEST_PROBE and KQVM_TEST_NVM are paths CMake gives. */
+ * KQVM_TEST_CONFINE, KQVM_TEST_PROBE and KQVM_TEST_KQVM are paths CMake gives. */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -33,7 +33,7 @@ static int failures = 0;
 
 #define REFUSED 125
 
-static wchar_t g_confine[MAX_PATH], g_probe[MAX_PATH], g_nvm[MAX_PATH];
+static wchar_t g_confine[MAX_PATH], g_probe[MAX_PATH], g_kqvm[MAX_PATH];
 static wchar_t g_dir[MAX_PATH];
 static char g_out[16384], g_err[4096];
 
@@ -189,7 +189,7 @@ static int elevated(void) {
 int main(void) {
     widen(KQVM_TEST_CONFINE, g_confine, MAX_PATH);
     widen(KQVM_TEST_PROBE, g_probe, MAX_PATH);
-    widen(KQVM_TEST_NVM, g_nvm, MAX_PATH);
+    widen(KQVM_TEST_KQVM, g_kqvm, MAX_PATH);
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
     swprintf(g_dir, MAX_PATH, L"%lsnvm_test_confine_%lu", tmp, GetCurrentProcessId());
@@ -363,7 +363,7 @@ int main(void) {
     }
     /* --check: what it applies, and the directories it opens; nothing started */
     {
-        const wchar_t* a[] = {L"--check", L"--read", ro, L"--", g_nvm, NULL};
+        const wchar_t* a[] = {L"--check", L"--read", ro, L"--", g_kqvm, NULL};
         int st = confine0(a);
         CHECK(st == 0, "--check: status %d", st);
         CHECK(strstr(g_out, "--memory") != NULL && strstr(g_out, "AppContainer") != NULL, "--check does not say what it applies: %s", g_out);
@@ -371,7 +371,7 @@ int main(void) {
     }
     /* the real kqvm, confined: its DLLs load */
     {
-        const wchar_t* a[] = {L"--temp", tmpd, L"--", g_nvm, L"--version", NULL};
+        const wchar_t* a[] = {L"--temp", tmpd, L"--", g_kqvm, L"--version", NULL};
         int st = confine0(a);
         CHECK(st == 0 && strncmp(g_out, "kqvm ", 4) == 0, "the confined kqvm: status %d, `%s` (%s)", st, g_out, g_err);
     }

@@ -22,7 +22,7 @@
  *   - The handles it passes on: the standard ones and the `--channel` socket, nothing else
  *     (PROC_THREAD_ATTRIBUTE_HANDLE_LIST).
  * The ACEs are removed and the container's profile deleted once kqvm has ended. Each launch
- * writes the directories it granted to %LOCALAPPDATA%\nvm-confine\<profile>.grants first: a
+ * writes the directories it granted to %LOCALAPPDATA%\kqvm-confine\<profile>.grants first: a
  * launch that finds the record of one whose process is gone (killed, the machine stopped)
  * removes its ACEs and its profile, so that none is left behind for long nor piles up.
  *
@@ -127,7 +127,7 @@ typedef struct {
     const wchar_t* channel;
     const wchar_t* user;
     int check;
-    wchar_t** command; /* nvm, then its arguments; NULL with --check alone */
+    wchar_t** command; /* kqvm, then its arguments; NULL with --check alone */
     int command_count;
 } confine_options_t;
 
@@ -393,7 +393,7 @@ static void print_check(const wchar_t* kqvm_dir, const wchar_t* const* reads, in
 
 static BOOL WINAPI ignore_ctrl(DWORD type) {
     (void)type;
-    return TRUE; /* nvm, on the same console, has it */
+    return TRUE; /* kqvm, on the same console, has it */
 }
 
 static int add_handle(HANDLE* list, int n, HANDLE h) {

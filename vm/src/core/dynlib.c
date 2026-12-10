@@ -174,7 +174,7 @@ int kqvm_dynlib_add_program_dir(const char* program_path) {
         cut--;
     }
     if (cut == 0) {
-        return 1;                                   /* `app.nxe`: its directory is `.`, searched already */
+        return 1;                                   /* `app.kqx`: its directory is `.`, searched already */
     }
     char* dir = (char*)pal_alloc(cut + 1);
     if (dir == NULL) {

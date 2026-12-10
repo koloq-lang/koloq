@@ -101,7 +101,7 @@ typedef struct kqvm_mem {
 
     /* NULL: this kqvm_mem_t owns its own DATA/POOL/BSS bytes inline in
      * `buf` (today's single-buffer layout -- the root, and every
-     * existing test, via kqvm_mem_init/kqvm_load_nxe_bytes, unchanged).
+     * existing test, via kqvm_mem_init/kqvm_load_kqx_bytes, unchanged).
      * Non-NULL: an actor's own PRIVATE mem (kqvm_mem_init_shared) --
      * data_base/data_size/pool_base/pool_size/bss_base/bss_size above
      * stay 0 (this mem carries no globals bytes of its own at all), and
@@ -302,7 +302,7 @@ int kqvm_mem_commit_heap(kqvm_mem_t* mem, size_t heap_end);
 
 /* Resets every segregated free-list bucket to empty (KQVM_HEAP_FREE_NIL).
  * Called by kqvm_mem_init/kqvm_mem_init_shared and by the .kqx loader
- * (kqvm_load_nxe_bytes, which builds mem->heap_base/heap_size directly
+ * (kqvm_load_kqx_bytes, which builds mem->heap_base/heap_size directly
  * rather than through either of those) -- anywhere a fresh kqvm_mem_t's
  * heap bookkeeping is set up from scratch.
  */
