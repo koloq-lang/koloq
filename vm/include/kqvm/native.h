@@ -330,15 +330,15 @@ size_t kqvm_crypto_x509_describe(const uint8_t* der, uint32_t der_len, char* out
  * Holds a process-global, mutex-protected handle table, hence the
  * init/destroy pair -- destroy also closes every socket still open.
  *
- * Seven of the seventeen go through kqvm_cpu_blocking_start (accept,
- * connect, send, recv, sendto, recvfrom, resolve): they wait for an
+ * Eight go through kqvm_cpu_blocking_start (accept, connect, send, recv,
+ * peek, sendto, recvfrom, resolve): they wait for an
  * unbounded, externally-controlled time, and an actor parked in one of
  * them would stall every other actor queued on the same worker thread.
- * The ids are NOT contiguous, so the dispatch range covers 0x0E01-0x0E1F
+ * The ids are NOT contiguous, so the dispatch range covers 0x0E01-0x0E2A
  * and the switch rejects the gap.
  */
 #define KQVM_NATIVE_ID_NET_MIN 0x0E01u
-#define KQVM_NATIVE_ID_NET_MAX 0x0E28u
+#define KQVM_NATIVE_ID_NET_MAX 0x0E2Au
 int kqvm_native_dispatch_net(kqvm_cpu_t* cpu, uint32_t native_id);
 void kqvm_net_module_init(void);
 void kqvm_net_module_destroy(void);

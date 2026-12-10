@@ -853,6 +853,17 @@ long pal_socket_recv(pal_socket_t sock, void* buf, size_t cap) {
     return (n == SOCKET_ERROR) ? -1 : (long)n;
 }
 
+long pal_socket_peek(pal_socket_t sock, void* buf, size_t cap) {
+    int want = pal_win32_io_len(cap);
+    int n = recv((SOCKET)sock, (char*)buf, want, MSG_PEEK);
+    if (n == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE) {
+        /* A datagram longer than the buffer: Winsock fills the buffer and says so as an
+         * error, where POSIX truncates in silence. Its first `cap` bytes, as there. */
+        return (long)want;
+    }
+    return (n == SOCKET_ERROR) ? -1 : (long)n;
+}
+
 long pal_socket_sendto(pal_socket_t sock, int family, const char* addr, uint16_t port, const void* data,
                        size_t len) {
     struct sockaddr_storage sa;
@@ -896,6 +907,19 @@ int pal_socket_local_port(pal_socket_t sock, uint16_t* out_port) {
     char unused[128];
     pal_win32_sockaddr_text((const struct sockaddr*)&sa, unused, sizeof(unused), out_port);
     return 1;
+}
+
+int pal_socket_peer_addr(pal_socket_t sock, char* out, size_t cap, uint16_t* out_port) {
+    struct sockaddr_storage sa;
+    int len = (int)sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    out[0] = '\0';
+    *out_port = 0;
+    if (getpeername((SOCKET)sock, (struct sockaddr*)&sa, &len) != 0) {
+        return 0;
+    }
+    pal_win32_sockaddr_text((const struct sockaddr*)&sa, out, cap, out_port);
+    return out[0] != '\0';
 }
 
 int pal_socket_set_blocking(pal_socket_t sock, int blocking) {
