@@ -283,7 +283,10 @@ if [ "$CHECK" = 1 ]; then
 fi
 
 if [ "$os" = windows ]; then
-    (cd "$OUT" && powershell.exe -NoProfile -Command "Compress-Archive -Path '$NAME' -DestinationPath '$NAME.zip' -Force") ||
+    # build/zip_dir.ps1, not Compress-Archive: Windows PowerShell 5.1's names the entries with
+    # "\", which unzip refuses (status 1); this one writes "/" and checks it.
+    (cd "$OUT" && powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$REPO/build/zip_dir.ps1")" \
+        -Dir "$NAME" -Zip "$NAME.zip") ||
         { echo "dist: FAILED: cannot write $NAME.zip" >&2; exit 1; }
     echo "   archive: $OUT/$NAME.zip"
 else
