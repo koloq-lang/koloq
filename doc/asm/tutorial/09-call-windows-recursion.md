@@ -11,7 +11,7 @@ programs split across several files and a static library.
 - Function references: `mov r, fname`, a `fn(...)` type in `.type`, and `callr`.
 - Calling into another unit: `.extern name fn`, `.extern name data`, and linking several
   objects.
-- Building a static library with `kql -l` and linking against it with `--libs`.
+- Building a static library with `kql --library` and linking against it with `--libs`.
 
 ## The idea
 
@@ -82,8 +82,8 @@ is defined exactly once.
 | `callr d, s, n` | call the function referenced by slot `s`; arguments in `d+1 … d+n`; untyped result in `d` |
 | `Name : fn(T, U) -> R` | in `.type`: the type of a function reference |
 | `.extern name fn` / `.extern name data` | a function / a global defined in another unit |
-| `kql -l a.kqo b.kqo -o lib.kqs` | build a static library |
-| `kql ... -L dir --libs lib` | link against `dir/lib.kqs` |
+| `kql --library a.kqo b.kqo -o lib.kqs` | build a static library |
+| `kql ... -l dir --libs lib` | link against `dir/lib.kqs` |
 
 ## The program: recursion and references
 
@@ -179,7 +179,7 @@ Notes:
 ### Build and run
 
 ```bash
-kqa -s -o recur.kqo recur.kqa && kql recur.kqo -o recur.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm recur.kqx
+kqa -q -o recur.kqo recur.kqa && kql recur.kqo -o recur.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm recur.kqx
 ```
 
 ```text
@@ -291,9 +291,9 @@ cannot print it back. Both spellings assemble to the same instruction.
 Assemble each unit, then give both objects to the linker:
 
 ```bash
-kqa -s -o mathlib.kqo mathlib.kqa
-kqa -s -o app.kqo app.kqa
-kql app.kqo mathlib.kqo -o app.kqx -L $KOLOQ_STD_LIB --libs base --libs actor
+kqa -q -o mathlib.kqo mathlib.kqa
+kqa -q -o app.kqo app.kqa
+kql app.kqo mathlib.kqo -o app.kqx -l $KOLOQ_STD_LIB --libs base --libs actor
 kqvm app.kqx
 ```
 
@@ -306,7 +306,7 @@ kqvm app.kqx
 Without `mathlib.kqo`, the link fails and says what is missing:
 
 ```bash
-kql app.kqo -o app.kqx -L $KOLOQ_STD_LIB --libs base --libs actor
+kql app.kqo -o app.kqx -l $KOLOQ_STD_LIB --libs base --libs actor
 ```
 
 ```text
@@ -321,8 +321,8 @@ A static library (`.kqs`) bundles objects so that programs can link against them
 name. `-l` (`--library`) asks the linker for one:
 
 ```bash
-kql -l mathlib.kqo -o mathlib.kqs
-kql app.kqo -o app.kqx -L . --libs mathlib -L $KOLOQ_STD_LIB --libs base --libs actor
+kql --library mathlib.kqo -o mathlib.kqs
+kql app.kqo -o app.kqx -l . --libs mathlib -l $KOLOQ_STD_LIB --libs base --libs actor
 kqvm app.kqx
 ```
 
@@ -332,7 +332,7 @@ kqvm app.kqx
 2
 ```
 
-`-L` adds a directory to search and `--libs mathlib` looks for `mathlib.kqs` there. This
+`-l` adds a directory to search and `--libs mathlib` looks for `mathlib.kqs` there. This
 is exactly how every program of this tutorial links the standard `base` and `actor`
 libraries.
 
@@ -391,7 +391,7 @@ untyped.kqa:21:17: error[KQA-E221]: `r1` is read before any write typed it
 - Frames stack from each call's `d+1`; recursion needs nothing more.
 - `mov d, fname` makes a function reference; `callr` calls it; its result is untyped.
 - `.export` / `.extern ... fn` / `.extern ... data` connect units; the linker resolves them.
-- `kql -l` builds a static library; `-L dir --libs name` links against it.
+- `kql --library` builds a static library; `-l dir --libs name` links against it.
 
 Next, [lesson 10](10-scoped-blocks.md) gives a function's locals a narrower scope with
 `.block`.

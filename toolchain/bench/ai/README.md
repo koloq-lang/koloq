@@ -2,7 +2,7 @@
 
 How often does a language model write a Koloq program that works? This bench measures it
 on a fixed set of tasks, so that what is meant to help a model (skills, `llms.txt`,
-`nxc --diagnostics=json`, the `nxmcp` server, `nxpkg ai`) can be judged by a number
+`nxc --json`, the `nxmcp` server, `nxpkg ai`) can be judged by a number
 taken before and after. It is never run by the gate: it calls a model.
 
 ## Tasks
@@ -39,7 +39,7 @@ end (VM open issue).
 Every reference must pass its checks:
 
 ```
-nxc run_ai_bench.kq -d out -kqx run_ai_bench
+nxc run_ai_bench.kq -d out --kqx run_ai_bench
 nvm out/run_ai_bench.kqx --root <Koloq> --reference --condition reference
 ```
 

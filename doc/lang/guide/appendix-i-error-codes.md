@@ -2501,7 +2501,7 @@ A `throw`, `rethrow` or `try`/`catch` construct breaks an exception rule: what i
 - `Exception must inherit from the exception root class` — a `catch` names a class that does not extend `Exception`.
 - `Multiple default catch blocks`
 - `The cause of a 'throw ... from' must be an exception`
-- `Missing exception_root directive` — no exception root class is known. It is only seen when compiling with `--no_implicit_libs` (the standard library declares the root, `Exception`); it is not reached by ordinary programs.
+- `Missing exception_root directive` — no exception root class is known. It is only seen when compiling with `--no-implicit-libs` (the standard library declares the root, `Exception`); it is not reached by ordinary programs.
 - `Missing try block` — not reached in practice: the parser refuses a `try` without its block first.
 
 **Example**
@@ -2953,7 +2953,7 @@ fn main() {
 example.kq:3:1: error[KQC-E301]: Unable to import module 'geometry': no library 'geometry.kqs' or 'geometry.kqd' on the library path
 ```
 
-**Fix.** Check the module name, build the library first (`kqc -s src -kqs geometry`), and add the directory that holds it with `-l <dir>` (or `KOLOQ_LIB_DIR`). For the implicit form, point `KOLOQ_STD_LIB` / `-std` at the standard library.
+**Fix.** Check the module name, build the library first (`kqc -s src --kqs geometry`), and add the directory that holds it with `-l <dir>` (or `KOLOQ_LIB_DIR`). For the implicit form, point `KOLOQ_STD_LIB` / `--std-dir` at the standard library.
 
 ### KQC-E302 — Sub-module not found
 
@@ -3005,7 +3005,7 @@ example.kq:3:1: error[KQC-E303]: Unable to import module 'geometry': invalid mag
 
 ### KQC-E304 — Sub-module of the module being built has no object file
 
-While a module is built (`kqc -s src -kqs name`), its parts import each other from the objects compiled earlier in the same build. This error means the sub-module imported was not compiled: usually because it failed with errors of its own, reported just above.
+While a module is built (`kqc -s src --kqs name`), its parts import each other from the objects compiled earlier in the same build. This error means the sub-module imported was not compiled: usually because it failed with errors of its own, reported just above.
 
 **Messages**
 - `Module 'module.sub' of 'module' has no object file (it failed to compile, or is not built yet)`
@@ -3260,7 +3260,7 @@ of an exported class do not count: a private type they name is exported with the
 - `` <Struct|Enum|Class|Typedef> <name> is not exported, but `<declaration>`, exported, names it ``
 
 **Example**
-`src/shapes/shapes.kq`, built with `kqc -s src -kqs shapes`:
+`src/shapes/shapes.kq`, built with `kqc -s src --kqs shapes`:
 ```koloq no-check
 module shapes
 
@@ -5238,7 +5238,7 @@ says.
 
 **Example**
 ```text
-$ kqc app.kq --policy acme.policy.toml -kqx app.kqx
+$ kqc app.kq --policy acme.policy.toml --kqx app.kqx
 ./app.kq:3:8: error[KQC-E376]: `log` is refused by the policy `acme`: the journal goes through acme.log
    help: use acme.log
 ```

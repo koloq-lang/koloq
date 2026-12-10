@@ -5,7 +5,7 @@
 # with the program's .ref, the exit code with its .exit (0 without one). Every module of
 # the standard library must build: one that stops is a failure.
 #
-# Requires KOLOQ_STD_LIB (a built standard library, for -std). Builds kqtc.kqs and the
+# Requires KOLOQ_STD_LIB (a built standard library, for --std-dir). Builds kqtc.kqs and the
 # tools from the tree (the installed kqc may predate it).
 set -u
 
@@ -59,13 +59,13 @@ if ! MODULES="$("$REPO_ROOT/build/stdlib_modules.sh" "$REPO_ROOT/std")" || [ -z 
 fi
 for module in $MODULES; do
     # the modules that use root/stdext without importing them take the implicit libraries (build/build_stdlib.sh's IMPLICIT_LIBS)
-    implicit="--no_implicit_libs"
+    implicit="--no-implicit-libs"
     case "$module" in os|convert|cli|path|fs) implicit="" ;; esac
     # shellcheck disable=SC2086
-    if (cd "$REPO_ROOT/std" && "$NXC" "$module" $implicit -f -d "$WORK/lib2" -c "$WORK/lib2/cache_$module" -l "$WORK/lib2" -l "$WORK/base" -std "$WORK/lib2" -kqs "$module.kqs") >"$WORK/lib2/$module.log" 2>&1 && [ -f "$WORK/lib2/$module.kqs" ]; then
+    if (cd "$REPO_ROOT/std" && "$NXC" "$module" $implicit -f -d "$WORK/lib2" -c "$WORK/lib2/cache_$module" -l "$WORK/lib2" -l "$WORK/base" --std-dir "$WORK/lib2" --kqs "$module.kqs") >"$WORK/lib2/$module.log" 2>&1 && [ -f "$WORK/lib2/$module.kqs" ]; then
         echo "  ok $module"
     else
-        echo "  KO $module: kqc -kqs failed"
+        echo "  KO $module: kqc --kqs failed"
         grep -E 'error|not supported' "$WORK/lib2/$module.log" | head -4 | sed 's/^/      /'
         lib_ko=$((lib_ko + 1))
     fi
@@ -78,7 +78,7 @@ for src in *.kq; do
     stem="${src%.kq}"
     out="$WORK/out/$stem"
     mkdir -p "$out"
-    if ! "$NXC" "$src" -f -d "$out" -c "$out/cache" -l "$WORK/lib2" -l "$WORK/base" -std "$WORK/lib2" -kqx "$stem.kqx" >"$out/compile.log" 2>&1; then
+    if ! "$NXC" "$src" -f -d "$out" -c "$out/cache" -l "$WORK/lib2" -l "$WORK/base" --std-dir "$WORK/lib2" --kqx "$stem.kqx" >"$out/compile.log" 2>&1; then
         echo "  KO $stem: kqc failed"
         grep -E 'error|not supported' "$out/compile.log" | head -4 | sed 's/^/      /'
         ko=$((ko + 1))

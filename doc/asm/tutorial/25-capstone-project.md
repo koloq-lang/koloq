@@ -37,9 +37,9 @@ becomes an exception:
 The program is organized in three units:
 
 ```
- stack.kqa ──kqa, kql -l──► stack.kqs     the Stack class, CalcError, fail()
- calc.kqa  ──kqa─────────► calc.kqo       eval(expr) -> int64
- main.kqa  ──kqa─────────► main.kqo       run(expr), the Calculator actor, main
+ stack.kqa ──kqa, kql --library──► stack.kqs    the Stack class, CalcError, fail()
+ calc.kqa  ──kqa─────────────────► calc.kqo     eval(expr) -> int64
+ main.kqa  ──kqa─────────────────► main.kqo     run(expr), the Calculator actor, main
                                 │
          kql main.kqo calc.kqo --libs stack ──► koloqcalc.kqx
 ```
@@ -406,11 +406,11 @@ message, then asks for the count of evaluated expressions and waits for the repl
 ## Build and run
 
 ```bash
-kqa -s -o stack.kqo stack.kqa
-kql -l stack.kqo -o stack.kqs
-kqa -s -o calc.kqo calc.kqa
-kqa -s -o main.kqo main.kqa
-kql main.kqo calc.kqo -o koloqcalc.kqx -L . --libs stack -L $KOLOQ_STD_LIB --libs base --libs actor
+kqa -q -o stack.kqo stack.kqa
+kql --library stack.kqo -o stack.kqs
+kqa -q -o calc.kqo calc.kqa
+kqa -q -o main.kqo main.kqa
+kql main.kqo calc.kqo -o koloqcalc.kqx -l . --libs stack -l $KOLOQ_STD_LIB --libs base --libs actor
 kqvm koloqcalc.kqx; echo rc=$?
 ```
 

@@ -85,7 +85,7 @@ Compiles a snippet without running it.
 | Argument | Type | Default | Meaning |
 |---|---|---|---|
 | `source` / `files` | 2.2 | — | the snippet |
-| `kind` | `"program"` or `"module"` | `"program"` | a program (`-kqx`), or a library: its files form the module named by their `module` declaration (`-kqs`) |
+| `kind` | `"program"` or `"module"` | `"program"` | a program (`--kqx`), or a library: its files form the module named by their `module` declaration (`--kqs`) |
 | `warn_doc` | `"off"`, `"basic"` or `"strict"` | `"off"` | as `kqc --warn-doc` (documentation comments specification, 6.2) |
 
 **Result:**

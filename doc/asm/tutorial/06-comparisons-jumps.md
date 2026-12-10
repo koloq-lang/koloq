@@ -158,7 +158,7 @@ and `convert_parse_int(text, radix)` an `int64`.
 ## Build and run
 
 ```bash
-kqa -s -o classify.kqo classify.kqa && kql classify.kqo -o classify.kqx -L $KOLOQ_STD_LIB --libs base --libs actor
+kqa -q -o classify.kqo classify.kqa && kql classify.kqo -o classify.kqx -l $KOLOQ_STD_LIB --libs base --libs actor
 for v in 42 -7 0 250 abc; do echo "== $v"; echo $v | kqvm classify.kqx; echo "rc=$?"; done
 ```
 
@@ -295,7 +295,7 @@ rc=1
 ```
 
 ```bash
-kqa -s -o compare.kqo compare.kqa && kql compare.kqo -o compare.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm compare.kqx
+kqa -q -o compare.kqo compare.kqa && kql compare.kqo -o compare.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm compare.kqx
 ```
 
 ```text

@@ -25,17 +25,17 @@ kql [options] inputs… -o OUTPUT
 |---|---|
 | `inputs` | object files: files, glob patterns, directories (searched recursively), or names without their `.kqo` extension |
 | `-o`, `--output FILE` | the file written (required) |
-| `-l`, `--library` | write a static library (`.kqs`) |
+| `--library` | write a static library (`.kqs`) |
 | `-D`, `--dynamic` | write a dynamic library (`.kqd`) |
 | `-e`, `--entry NAME` | the entry point of an executable (default `main`) |
-| `-L`, `--libpath DIR` | a directory where libraries are searched (repeatable; default: the current directory) |
+| `-l`, `--lib-dir DIR` | a directory where libraries are searched (repeatable; default: the current directory) |
 | `--libs NAME` | a library to link against (repeatable) |
 | `--lazy`, `--bind-now` | how a dynamic library binds its symbols (lazy by default) |
 | `--init NAME`, `--fini NAME` | the function a dynamic library runs when loaded, unloaded |
 | `--package-name`, `--package-version`, `--package-checksum` | the package identity written into a library |
 | `--heap-size SIZE`, `--stack-size SIZE` | what the program needs, written into the `.kqx` |
 | `-v`, `--verbose` | report the outcome of the link |
-| `-s`, `--silent` | write nothing |
+| `-q`, `--quiet` | write nothing |
 | `-h`, `--help`, `--version` | the usage, the version |
 
 Without `-l` or `-D`, `kql` writes an executable. The extension of `-o` does not choose the
@@ -46,7 +46,7 @@ kind of output.
 1. **Objects.** Each input is an KQOF file of the major version this linker reads
    ([`kqo.md`](../../format/kqo.md) §3). An earlier version is refused, with the advice to
    rebuild it.
-2. **Libraries.** `--libs NAME` looks for `NAME.kqs` on the `-L` paths, then in the current
+2. **Libraries.** `--libs NAME` looks for `NAME.kqs` on the `-l` paths, then in the current
    directory, and links it in as one unit ([`kql.md`](../../format/kqs.md)); without a
    `.kqs`, it takes `NAME.kqd`, which the program imports: its functions are called
    through the imports table, and the library is loaded with the program
@@ -222,7 +222,7 @@ KQL-E004: <unit> was compiled against another API of <library> (<declaration> is
 Each unit's compatibility section ([`compat.md`](../../format/compat.md)) lists, for each
 library it was compiled against, the declarations it uses, each with its ABI fingerprint. When
 the link includes a unit of that library's name, or links against a dynamic library of that
-name (`--libs`, `kqc -ld`) that has the section, each of them must be among its offers with the
+name (`--libs`, `kqc --link-dynamic`) that has the section, each of them must be among its offers with the
 same fingerprint. A declaration it no longer offers is `gone`; one whose fingerprint differs is
 `changed`, with its kind -- its canonical text (`compat.md` §3.2) is not the one the unit was
 built against. The first one is named as the source names it (`compat.md` §2): `core.make`
@@ -421,9 +421,9 @@ Code that takes a dynamic library's function as a value from data, or other than
 KQL-E020: Library not found: <name> (.kqs or .kqd)
 ```
 
-A library named by `--libs` (or by the compiler's `-ll`, `-ls`, `-ld`) is in no directory of `-L`.
+A library named by `--libs` (or by the compiler's `--link`, `--link-static`, `--link-dynamic`) is in no directory of `-l`.
 
-**Fix:** Give its directory with `-L`, or build the library.
+**Fix:** Give its directory with `-l`, or build the library.
 
 ### KQL-E021 — No input
 

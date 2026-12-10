@@ -196,7 +196,7 @@ Points to notice:
 ## Build and run
 
 ```bash
-kqa -s -o traps.kqo traps.kqa && kql traps.kqo -o traps.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm traps.kqx
+kqa -q -o traps.kqo traps.kqa && kql traps.kqo -o traps.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm traps.kqx
 ```
 
 ```text
@@ -289,7 +289,7 @@ else; `middle` catches everything, reports, and rethrows; `main` finally handles
 ```
 
 ```bash
-kqa -s -o layers.kqo layers.kqa && kql layers.kqo -o layers.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm layers.kqx
+kqa -q -o layers.kqo layers.kqa && kql layers.kqo -o layers.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm layers.kqx
 ```
 
 ```text

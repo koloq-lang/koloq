@@ -16,7 +16,7 @@
 #   J <case> <dir> <program> <module>...  the same with the modules built as .kqd
 #   B <case> <dir> <program|-> <module>...  build only, no reference
 #
-# The native kqc always links: a program that needs what --no_implicit_libs leaves out
+# The native kqc always links: a program that needs what --no-implicit-libs leaves out
 # fails at the link, after writing its object, which is what is compared.
 #
 # Usage: run_code_references.sh <bin dir>    (kqc and kqdis, as nx_prepare_tools makes them)
@@ -107,21 +107,21 @@ LEFT_OUT="
 14_nx_test_nxd_import base_linked_in
 "
 
-FLAGS=(--no_implicit_libs -O 0 -f)
+FLAGS=(--no-implicit-libs -O 0 -f)
 REFS="$CODE/references"
 
 # build_module <work> <module> <kqs|kqd>: the module from <work>/src into <work>/src
 # (the debug information names its sources relative to there, where kqdis reads them).
 build_module() {
     (cd "$1/src" && "$BIN/kqc" "$2" "${FLAGS[@]}" -c "$1/cache/$2" -d "$1/src" -l "$1/src" \
-        "-$3" "$2.$3" >>"$1/build.log" 2>&1)
+        "--$3" "$2.$3" >>"$1/build.log" 2>&1)
     [ -f "$1/src/$2.$3" ]
 }
 
 # build_program <work> <program>: its object, copied beside its source; the link may fail.
 build_program() {
     (cd "$1/src" && "$BIN/kqc" "$2.kq" "${FLAGS[@]}" -c "$1/cache/$2" -d "$1/out" -l "$1/src" \
-        -kqx "$2.kqx" >>"$1/build.log" 2>&1)
+        --kqx "$2.kqx" >>"$1/build.log" 2>&1)
     local nxo
     nxo="$(find "$1/out" -name "$2.kqo" 2>/dev/null | head -1)"
     [ -n "$nxo" ] && cp "$nxo" "$1/src/$2.kqo"
@@ -145,18 +145,18 @@ while read -r kind case dir prog modules; do
     for m in $modules $([ "$kind" = L ] || [ "$kind" = D ] && echo "$prog"); do
         [ -d "$src/$m" ] && cp -R "$src/$m" "$w/src/"
     done
-    artefact="" dnxargs=(-s) ok=1
+    artefact="" dnxargs=(--source) ok=1
     case "$kind" in
         P) build_program "$w" "$prog" && artefact="$w/src/$prog.kqo" || ok=0 ;;
-        L) build_module "$w" "$prog" kqs && artefact="$w/src/$prog.kqs" || ok=0; dnxargs=(-s) ;;
-        D) build_module "$w" "$prog" kqd && artefact="$w/src/$prog.kqd" || ok=0; dnxargs=(-s) ;;
+        L) build_module "$w" "$prog" kqs && artefact="$w/src/$prog.kqs" || ok=0; dnxargs=(--source) ;;
+        D) build_module "$w" "$prog" kqd && artefact="$w/src/$prog.kqd" || ok=0; dnxargs=(--source) ;;
         I|J|B)
             ext=kqs; [ "$kind" = J ] && ext=kqd
             for m in $modules; do build_module "$w" "$m" "$ext" || ok=0; done
             if [ "$prog" != - ] && [ "$ok" = 1 ]; then
                 build_program "$w" "$prog" && artefact="$w/src/$prog.kqo" || ok=0
             fi
-            dnxargs=(-s) ;;
+            dnxargs=(--source) ;;
     esac
     issue="$(echo "$PENDING" | awk -v c="$case" '$1 == c { print $2 }')"
     if [ "$ok" != 1 ] && [ -n "$issue" ]; then

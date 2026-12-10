@@ -13,7 +13,7 @@ set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/kqlicenses.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-if ! (cd "$WORK" && kqc "$REPO/tests/license/check_licenses.kq" -kqx check_licenses.kqx -d "$WORK" -c "$WORK/cache" >"$WORK/kqc.out" 2>&1); then
+if ! (cd "$WORK" && kqc "$REPO/tests/license/check_licenses.kq" --kqx check_licenses.kqx -d "$WORK" -c "$WORK/cache" >"$WORK/kqc.out" 2>&1); then
     echo "licenses: FAILED -- check_licenses.kq did not compile"
     cat "$WORK/kqc.out"
     exit 1

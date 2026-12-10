@@ -127,7 +127,7 @@ fi
 # 3. the blocks played in koloq-repl
 repl=0
 if [ ${#pages[@]} -gt 0 ]; then
-    if ! kqc "$CHECKER" -s "$WORK/build" -f -d "$WORK" -l "$LIB" -kqx check_skills.kqx --heap-size 256M --silent >"$WORK/checker.log" 2>&1; then
+    if ! kqc "$CHECKER" -s "$WORK/build" -f -d "$WORK" -l "$LIB" --kqx check_skills.kqx --heap-size 256M --quiet >"$WORK/checker.log" 2>&1; then
         echo "FAILED to build check_skills.kq"; cat "$WORK/checker.log"; exit 1
     fi
     mkdir -p "$WORK/repl"

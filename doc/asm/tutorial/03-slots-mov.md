@@ -147,7 +147,7 @@ of the next lesson); `main` calls it and prints the result.
 ## Build and run
 
 ```bash
-kqa -s -o slots.kqo slots.kqa && kql slots.kqo -o slots.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm slots.kqx
+kqa -q -o slots.kqo slots.kqa && kql slots.kqo -o slots.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm slots.kqx
 ```
 
 ```text

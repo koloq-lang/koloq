@@ -57,7 +57,7 @@ apk add $trust "$kit_apk"
 kqvm --version && kqc --version && koloq --version
 mkdir -p "$WORK/hello"
 printf 'program hello\n\nimport io\n\nfn main() {\n    io.println("hello")\n}\n' >"$WORK/hello/hello.kq"
-(cd "$WORK/hello" && kqc hello.kq -d . -kqx hello.kqx >/dev/null && [ "$(kqvm hello.kqx)" = hello ])
+(cd "$WORK/hello" && kqc hello.kq -d . --kqx hello.kqx >/dev/null && [ "$(kqvm hello.kqx)" = hello ])
 apk del koloq
 apk add $trust "$runtime_apk"
 kqapp --version

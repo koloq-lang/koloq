@@ -3,7 +3,7 @@
 ## 25.1 What the linker does
 
 `kql` takes objects (`.kqo`) and static libraries (`.kqs`, named with `--libs` and found in
-the `-L` directories) and:
+the `-l` directories) and:
 
 1. merges their sections, their type tables, their globals and their fields tables;
 2. resolves every external symbol against the exports of the other units: a function, a
@@ -104,7 +104,7 @@ A method of a class exported whole takes its own line, `.export geo_Shape@area_s
 An `.extern` line may end with a complement that names the library its symbol comes from:
 
 ```kqa
-; written by hand: kqa finds core on the library path (-L) and takes the fingerprint
+; written by hand: kqa finds core on the library path (-l) and takes the fingerprint
 .extern core_make fn from core
 ; as kqdis prints it: the library, its package and version, the fingerprint
 .extern core_make fn from core std 1.0.0 = 0x04d340c35793b941
@@ -125,12 +125,12 @@ An `.extern` line may end with a complement that names the library its symbol co
 After `from`, each part runs to the next blank, `,`, `=` or `;`, as written (`1.0.0-beta.5`).
 **A complement that writes fingerprints is whole**, as `kqdis` prints it: what it leaves out is
 not listed, and each one it writes is. **One that writes none** takes them from the library's
-section: `<library>.kqs` or `<library>.kqd` in a directory of `kqa -L` (`KQA-E228` when it is
+section: `<library>.kqs` or `<library>.kqd` in a directory of `kqa -l` (`KQA-E228` when it is
 not there, `KQA-E229` when it does not offer the symbol), with every value of an enum; a member
 it does not offer -- one it offers under a parent's name, a field inherited -- is not listed,
 as `kqc` does.
 **An `.extern` without `from`** is looked for among the libraries of the library path; when
-none offers it, or with no `-L`, it is not listed. A fingerprint needs its library: one
+none offers it, or with no `-l`, it is not listed. A fingerprint needs its library: one
 written without `from` is refused (`KQA-E230`). `kqdis` prints the complement of every `.extern`
 the section lists, so that its listing assembles again into the same bytes, even when the
 library has changed since.
@@ -146,7 +146,7 @@ in. An optional library, or one the link does not include, is not checked there.
 ## 25.5 Linking with the standard libraries
 
 ```bash
-kql app.kqo -o app.kqx -L $KOLOQ_STD_LIB --libs base --libs actor
+kql app.kqo -o app.kqx -l $KOLOQ_STD_LIB --libs base --libs actor
 ```
 
 | Library | Provides |

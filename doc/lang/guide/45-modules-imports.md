@@ -161,7 +161,7 @@ var abs_val64 : float64 = val64.abs()    // 15.5, from the extension math export
 When you `import a_module`, the compiler resolves the module either from a pre-built
 library (`.kqs` / `.kqd`) in the library directory or from sources in the source
 directories, compiling them on demand. Static libraries are preferred over dynamic ones
-unless `-ld` forces dynamic linking. See [Compilation §3.5](03-compilation.md).
+unless `--link-dynamic` forces dynamic linking. See [Compilation §3.5](03-compilation.md).
 
 ## 45.9 Multiple Files in One Module/Program
 

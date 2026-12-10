@@ -13,10 +13,10 @@ kqa [-h] [--version] [-o OUTPUT] [-d DIRECTORY] [-g] [-s] input [input ...]
 |---|---|
 | `input` | `.kqa` files, glob patterns (`*.kqa`, `src/**/*.kqa`), directories (searched recursively), or names without their `.kqa` extension |
 | `-o`, `--output FILE` | the object file, for a single input |
-| `-d`, `--directory DIR` | the directory of the `.kqo` files (not with `-o`) |
-| `-L`, `--libpath DIR` | a directory where an `.extern` finds the library it comes from and its fingerprint (`<library>.kqs`, [25.6](25-linker-directives.md#256-the-compatibility-section)); repeatable |
+| `-d`, `--out-dir DIR` | the directory of the `.kqo` files (not with `-o`) |
+| `-l`, `--lib-dir DIR` | a directory where an `.extern` finds the library it comes from and its fingerprint (`<library>.kqs`, [25.6](25-linker-directives.md#256-the-compatibility-section)); repeatable |
 | `-g`, `--debug` | adds the debug section: the source line of every instruction |
-| `-s`, `--silent` | prints nothing, diagnostics included |
+| `-q`, `--quiet` | prints nothing, diagnostics included |
 | `-h`, `--help` | prints the usage |
 
 Each `<name>.kqa` is assembled into `<name>.kqo`, in the current directory or in `DIR`. The
@@ -42,13 +42,13 @@ kql [options] -o OUTPUT inputs...
 |---|---|
 | `inputs` | `.kqo` files: files, glob patterns, directories, or names without their extension |
 | `-o`, `--output FILE` | the output: `.kqx`, `.kqs` or `.kqd` |
-| `-l`, `--library` | a static library (`.kqs`) instead of an executable |
+| `--library` | a static library (`.kqs`) instead of an executable |
 | `-D`, `--dynamic` | a dynamic library (`.kqd`) |
 | `-e`, `--entry NAME` | the entry function (default `main`); it must be exported |
-| `-L`, `--libpath DIR` | a directory where libraries are looked for (repeatable; default: the current directory) |
+| `-l`, `--lib-dir DIR` | a directory where libraries are looked for (repeatable; default: the current directory) |
 | `--libs NAME` | links the static library `NAME.kqs` (repeatable) |
 | `-v`, `--verbose` | reports the outcome of the link |
-| `-s`, `--silent` | prints nothing |
+| `-q`, `--quiet` | prints nothing |
 | `--lazy`, `--bind-now`, `--init F`, `--fini F` | dynamic library options ([21.1](21-dynamic-libraries.md#211-building-a-dynamic-library)) |
 | `--package-name`, `--package-version`, `--package-checksum` | the package identity written into a library |
 | `--heap-size SIZE`, `--stack-size SIZE` | the heap and stack the program needs (`64M`, `4M`), written into the executable; the VM uses at least these |
@@ -58,9 +58,9 @@ fails, 2 for a bad command line. [Chapter 25](25-linker-directives.md) describes
 linker keeps.
 
 ```bash
-kql main.kqo util.kqo -o app.kqx -L $KOLOQ_STD_LIB --libs base --libs actor
-kql util.kqo -l -o util.kqs                 # a static library
-kql main.kqo -o app.kqx -L . --libs util    # linked with it
+kql main.kqo util.kqo -o app.kqx -l $KOLOQ_STD_LIB --libs base --libs actor
+kql util.kqo --library -o util.kqs          # a static library
+kql main.kqo -o app.kqx -l . --libs util    # linked with it
 kql plugin.kqo -D -o plugin.kqd             # a dynamic library
 ```
 
@@ -105,8 +105,8 @@ kqdis <file...> [-o out.kqa] [-d dir] [-s] [-h] [--version]
 | Option | Effect |
 |---|---|
 | `-o`, `--output FILE` | the listing, for a single input (default: `<name>.kqa` in the current directory) |
-| `-d`, `--directory DIR` | the directory of the listings (not with `-o`) |
-| `-s`, `--source` | interleaves the source lines (the binary needs a debug section: `kqa -g`) |
+| `-d`, `--out-dir DIR` | the directory of the listings (not with `-o`) |
+| `--source` | interleaves the source lines (the binary needs a debug section: `kqa -g`) |
 
 `kqdis` reads objects, executables and libraries, and writes a KQA listing: the exports,
 the externals (the natives from the `calln` words), the types, the globals with their
@@ -146,7 +146,7 @@ To see the code the Koloq compiler produces for a construct, compile it and disa
 executable:
 
 ```bash
-kqc prog.kq -kqx prog.kqx
+kqc prog.kq --kqx prog.kqx
 kqdis prog.kqx -o prog.kqa
 ```
 

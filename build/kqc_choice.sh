@@ -108,3 +108,22 @@ nxc_choose() {
     [ -x "${KOLOQ_STD_BIN}/kql" ] && KQL_CMD=("${KOLOQ_STD_BIN}/kql")
     return 0
 }
+
+# kqc_option_names: the names of the options the build scripts pass, as the compiler, the
+# assembler and the linker that nxc_choose set know them, read from their help. A published
+# seed from before the renames knows only the earlier ones, and during build.sh all an
+# installed kqa or kql may still be one of those while kqc is new. Sets KQC_KQX, KQC_KQS,
+# KQC_KQD (the targets), KQC_QUIET, KQC_NO_IMPLICIT, KQA_QUIET and KQL_QUIET. Once the seed
+# knows the new names, the build scripts pass them directly and this goes.
+kqc_option_names() {
+    local help
+    help="$("${KQC_CMD[@]}" --help 2>/dev/null)"
+    case "$help" in
+        *--kqx*) KQC_KQX=--kqx KQC_KQS=--kqs KQC_KQD=--kqd KQC_QUIET=--quiet KQC_NO_IMPLICIT=--no-implicit-libs ;;
+        *) KQC_KQX=-kqx KQC_KQS=-kqs KQC_KQD=-kqd KQC_QUIET=--silent KQC_NO_IMPLICIT=--no_implicit_libs ;;
+    esac
+    help="$("${KQA_CMD[@]}" --help 2>/dev/null)"
+    case "$help" in *--quiet*) KQA_QUIET=--quiet ;; *) KQA_QUIET=--silent ;; esac
+    help="$("${KQL_CMD[@]}" --help 2>/dev/null)"
+    case "$help" in *--quiet*) KQL_QUIET=--quiet ;; *) KQL_QUIET=--silent ;; esac
+}

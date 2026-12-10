@@ -184,7 +184,7 @@ check_load "before"
 compile() {
     local dir="$WORK/build/$2"
     rm -rf "$dir" && mkdir -p "$dir" && cp "$1" "$dir/$2.kq"
-    (cd "$dir" && "$NXC" "$2.kq" -f -kqx "$2.kqx" >"$dir/compile.log" 2>&1) || { echo "compile $2 failed: $dir/compile.log" >&2; return 1; }
+    (cd "$dir" && "$NXC" "$2.kq" -f --kqx "$2.kqx" >"$dir/compile.log" 2>&1) || { echo "compile $2 failed: $dir/compile.log" >&2; return 1; }
     NXE="$dir/output/$2.kqx"
     [ -f "$NXE" ] || NXE="$dir/$2.kqx"
 }
@@ -464,8 +464,8 @@ m4() {
                 mkdir -p "$d"
                 local -a env_of=(env KOLOQ_STD_LIB="$root/lib" KOLOQ_STD_BIN="$root/bin" PATH="$root/bin:$PATH")
                 case "$task" in
-                    kqtc) cmd=("${env_of[@]}" "$kqc" -s "$src/toolchain" -f -d "$d" -c "$d/cache" -l "$root/lib" -kqs kqtc.kqs "$src/toolchain/kqtc") ;;
-                    encoding) cmd=("${env_of[@]}" "$kqc" -s "$src/std" -f -d "$d/enc" -c "$d/enc_cache" -l "$root/lib" -kqs encoding.kqs "$src/std/encoding") ;;
+                    kqtc) cmd=("${env_of[@]}" "$kqc" -s "$src/toolchain" -f -d "$d" -c "$d/cache" -l "$root/lib" --kqs kqtc.kqs "$src/toolchain/kqtc") ;;
+                    encoding) cmd=("${env_of[@]}" "$kqc" -s "$src/std" -f -d "$d/enc" -c "$d/enc_cache" -l "$root/lib" --kqs encoding.kqs "$src/std/encoding") ;;
                     kqdis) cmd=("${env_of[@]}" "$kqdis" "$d/kqtc.kqs" -o "$d/kqtc.kqa") ;;
                 esac
                 measure "m4_${task}_$key" "$WORK/m4_${task}_$key.out" -- "${cmd[@]}"
@@ -554,7 +554,7 @@ m6() {
     rm -rf "$d" && mkdir -p "$d"
     (cd "$REPO/std" && "$nxprof" run --quiet --out "$OUT/nxc_encoding.kqprof" \
         --vm-arg --heap-size --vm-arg 2G --vm-arg --workers --vm-arg 1 "$nxe" -- \
-        encoding -f -d "$d" -c "$d/cache" -l "$KOLOQ_STD_LIB" -kqs encoding.kqs >"$d/run.out" 2>&1) ||
+        encoding -f -d "$d" -c "$d/cache" -l "$KOLOQ_STD_LIB" --kqs encoding.kqs >"$d/run.out" 2>&1) ||
         { md "(the profiled run failed: $d/run.out)"; return; }
     "$nxprof" report --top 15 --sort self "$OUT/nxc_encoding.kqprof" >"$OUT/nxc_encoding.txt" 2>&1
     json measure M6 item "kqc encoding" profile "nxc_encoding.kqprof"

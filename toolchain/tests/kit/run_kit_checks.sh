@@ -131,7 +131,7 @@ rm -f "$KIT/lib/kqtc.kqs"
 [ -z "${KIT_SRC:-}" ] && cp "$NVM" "$KIT/bin/kqvm$EXE"
 check "kqvm --version" "kqvm " kqvm --version
 check "kqc then kqvm (unicode's name data)" "name: LATIN SMALL LETTER E WITH ACUTE" \
-    bash -c 'kqc names.kq -kqx names.kqx -d out >/dev/null && kqvm out/names.kqx'
+    bash -c 'kqc names.kq --kqx names.kqx -d out >/dev/null && kqvm out/names.kqx'
 check "koloq new" "kitdemo" koloq new kitdemo
 check "koloq build" "Finished kitdemo" bash -c 'cd kitdemo && koloq build'
 check "koloq test" "1 passed, 0 failed" bash -c 'cd kitdemo && koloq test'
@@ -142,10 +142,10 @@ check "koloq-doc build" "name_of_e_acute" bash -c 'koloq-doc build --format md -
 check "koloq skills list" "koloq-" koloq skills list
 if [ "$WINDOWS" = 0 ]; then
     mkdir -p "$WORK/links" && ln -s "$KIT/bin/kqc" "$WORK/links/kqc"
-    check "kqc through a symbolic link" "Compilation successful" "$WORK/links/kqc" names.kq -kqx linked.kqx -d out
+    check "kqc through a symbolic link" "Compilation successful" "$WORK/links/kqc" names.kq --kqx linked.kqx -d out
 fi
 check "a KOLOQ_STD_LIB that is set wins" "root" \
-    env KOLOQ_STD_LIB="$WORK/empty" kqc names.kq -kqx empty.kqx -d out
+    env KOLOQ_STD_LIB="$WORK/empty" kqc names.kq --kqx empty.kqx -d out
 }
 
 # runtime_checks <runtime dir>: a program and an application built by the development
@@ -153,7 +153,7 @@ check "a KOLOQ_STD_LIB that is set wins" "root" \
 runtime_checks() {
 KIT="$1"
 [ -z "${KOLOQ_STD_BIN:-}" ] && { echo "FAILED kit: the runtime's program and application need an active development environment"; FAILED=$((FAILED + 1)); return; }
-(cd "$WORK/run" && export KOLOQ_HOME="$WORK/home/.koloq" && kqc names.kq -kqx rtnames.kqx -d rt &&
+(cd "$WORK/run" && export KOLOQ_HOME="$WORK/home/.koloq" && kqc names.kq --kqx rtnames.kqx -d rt &&
     koloq new rtdemo && cd rtdemo && koloq pack --release --out "$WORK/run/rt") >"$WORK/rt-build.log" 2>&1 ||
     { echo "FAILED kit: cannot build the runtime's program and application:"; tail -15 "$WORK/rt-build.log" | sed 's/^/    /'
       FAILED=$((FAILED + 1)); return; }

@@ -82,7 +82,7 @@ fs.writeFileSync(out, JSON.stringify(cases));
 # What the native VM prints for each example.
 for src in "$here"/examples/*.kq; do
     name="$(basename "$src" .kq)"
-    "$KOLOQ_STD_BIN/kqc" "$src" -d "$work/native" -kqx "$name" > /dev/null 2>&1
+    "$KOLOQ_STD_BIN/kqc" "$src" -d "$work/native" --kqx "$name" > /dev/null 2>&1
     printf '%s' "$stdin" | "$KOLOQ_STD_BIN/kqvm" "$work/native/$name.kqx" > "$work/native/$name.out" 2>&1
 done
 

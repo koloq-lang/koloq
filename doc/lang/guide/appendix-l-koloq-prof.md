@@ -16,7 +16,7 @@ machine it runs programs on.
 ## L.1 Profiling a run
 
 ```sh
-kqc app.kq -d . -kqx app.kqx
+kqc app.kq -d . --kqx app.kqx
 koloq-prof run app.kqx -- --input data.txt
 ```
 
@@ -206,7 +206,7 @@ pages of their bytes. Freeze one table built once rather than many small values.
 ```sh
 koloq-prof run --out before.kqprof app.kqx
 # ... change the program ...
-kqc app.kq -d . -kqx app.kqx
+kqc app.kq -d . --kqx app.kqx
 koloq-prof run --out after.kqprof app.kqx
 koloq-prof diff before.kqprof after.kqprof
 ```

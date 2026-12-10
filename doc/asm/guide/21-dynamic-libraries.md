@@ -19,7 +19,7 @@ program's registry.
 ```
 
 ```bash
-kqa -s -o mathlib.kqo mathlib.kqa
+kqa -q -o mathlib.kqo mathlib.kqa
 kql mathlib.kqo -D -o mathlib.kqd
 ```
 
@@ -121,7 +121,7 @@ runs. `kqc` links a program that way when it imports a dynamic library; `kql` do
 function `.extern f fn` and calls it with `callk`: the linker turns the call into `callx`.
 
 ```bash
-kql user.kqo -o user.kqx -L . -L $KOLOQ_STD_LIB --libs base --libs actor --libs mathlib
+kql user.kqo -o user.kqx -l . -l $KOLOQ_STD_LIB --libs base --libs actor --libs mathlib
 kqvm -l . user.kqx
 ```
 

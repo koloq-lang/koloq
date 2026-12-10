@@ -195,7 +195,7 @@ The walk-through:
 ## Build and run
 
 ```bash
-kqa -s -o clock.kqo clock.kqa && kql clock.kqo -o clock.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm clock.kqx
+kqa -q -o clock.kqo clock.kqa && kql clock.kqo -o clock.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm clock.kqx
 ```
 
 ```text
@@ -379,7 +379,7 @@ kqvm: bad.toml: line 3: unknown key 'color' in [runtime.pools.compute]
 ### Run it
 
 ```bash
-kqa -s -o workers.kqo workers.kqa && kql workers.kqo -o workers.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm workers.kqx
+kqa -q -o workers.kqo workers.kqa && kql workers.kqo -o workers.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm workers.kqx
 ```
 
 ```text

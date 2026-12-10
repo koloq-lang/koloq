@@ -60,7 +60,7 @@ if [ "$PROGRAMS" = 1 ]; then
         grep -q "dynlib" "$PROGRAMS_DIR/$name.kq" && continue
         # shellcheck disable=SC2086
         measure "$name" "$(wc -l <"$PROGRAMS_DIR/$name.kq" | tr -d ' ')" "$PROGRAMS_DIR" \
-            $KQC "$name.kq" -f -O "$LEVEL" -d "$WORK/out/$name" -l "$VMLIBS" -l "$KOLOQ_STD_LIB" -kqx "$name.kqx"
+            $KQC "$name.kq" -f -O "$LEVEL" -d "$WORK/out/$name" -l "$VMLIBS" -l "$KOLOQ_STD_LIB" --kqx "$name.kqx"
     done
     cat "$WORK/measures.tsv" >"$OUT"
     awk -F'\t' '{n++; l+=$2; s+=$3; if ($4>m) m=$4; if ($5!=0) f++}
@@ -75,7 +75,7 @@ nx_prepare_lib "$WORK/nxtclib" >"$WORK/kqtc.log" 2>&1 || { cat "$WORK/kqtc.log" 
 
 for target in $TARGETS; do
     src="$(nx_lib_src "$target")"
-    if nx_is_tool "$target"; then kind="-kqx $target.kqx"; else kind="-kqs $target.kqs"; fi
+    if nx_is_tool "$target"; then kind="--kqx $target.kqx"; else kind="--kqs $target.kqs"; fi
     lines=$(find "$src/$target" -name '*.kq' -exec cat {} + | wc -l | tr -d ' ')
     # shellcheck disable=SC2086
     measure "$target" "$lines" "$src" $KQC "$target" -f -O "$LEVEL" -d "$WORK/out/$target" \

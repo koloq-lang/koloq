@@ -70,7 +70,7 @@ for lib in base actorlib; do
     done
     "$NXL" --library "${objs[@]}" -o "$WORK/out/$lib.kqs" >"$WORK/out/$lib.link.log" 2>&1 || { echo "  KO $lib: kql --library failed"; sed 's/^/      /' "$WORK/out/$lib.link.log" | head -10; exit 1; }
 done
-BASE_LIBS=(-L "$WORK/out" --libs base --libs actorlib)
+BASE_LIBS=(-l "$WORK/out" --libs base --libs actorlib)
 # the corpus's `.actor` descriptors: kqvm reads them from runtime/ next to the executable
 if [ -d "$CORPUS/runtime" ]; then
     mkdir -p "$WORK/out/runtime"
@@ -90,7 +90,7 @@ for src in [0-9]*.kqa; do
     if [ -f "$stem.kqd.kqa" ]; then
         if "$NXA" -o "$WORK/out/$stem.kqd.kqo" "$stem.kqd.kqa" >"$WORK/out/$stem.asm.log" 2>&1 \
            && "$NXL" -D "$WORK/out/$stem.kqd.kqo" -o "$WORK/out/$stem.kqd" >"$WORK/out/$stem.link.log" 2>&1; then
-            libs=(-L "$WORK/out" --libs "$stem")
+            libs=(-l "$WORK/out" --libs "$stem")
             runlibs=(-l "$WORK/out")
         else
             failed="the dynamic library $stem.kqd.kqa failed"
@@ -99,7 +99,7 @@ for src in [0-9]*.kqa; do
     if [ -f "$stem.kqs.kqa" ]; then
         if "$NXA" -o "$WORK/out/$stem.kqs.kqo" "$stem.kqs.kqa" >"$WORK/out/$stem.asm.log" 2>&1 \
            && "$NXL" --library "$WORK/out/$stem.kqs.kqo" -o "$WORK/out/$stem.kqs" >"$WORK/out/$stem.link.log" 2>&1; then
-            libs=(-L "$WORK/out" --libs "$stem")
+            libs=(-l "$WORK/out" --libs "$stem")
         else
             failed="the library $stem.kqs.kqa failed"
         fi
@@ -199,7 +199,7 @@ for lane in 0 1 2 3; do
             name="$(basename "$rel" .kq)"
             dir="$RT/$name"
             mkdir -p "$dir"
-            if ! "$WORK/bin/kqc" "$REPO_ROOT/$rel" -c "$dir/cache" -d "$dir" -kqx "$name.kqx" -f >"$dir/nxc.log" 2>&1; then
+            if ! "$WORK/bin/kqc" "$REPO_ROOT/$rel" -c "$dir/cache" -d "$dir" --kqx "$name.kqx" -f >"$dir/nxc.log" 2>&1; then
                 echo "KO $rel: kqc failed" >"$dir/result"; continue
             fi
             obj="$(find "$dir" -name "$name.kqo" 2>/dev/null | head -1)"

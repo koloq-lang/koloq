@@ -45,7 +45,7 @@ For a longer probe, write the entries to a scratch file and pipe it in (`koloq-r
 2>&1`), or `:load file.kq` from a session.
 
 **`--json`** answers each request with one JSON object: the kind, the value, the type, the
-diagnostics as `kqc --diagnostics=json` writes them, the exception, the output captured. Read
+diagnostics as `kqc --json` writes them, the exception, the output captured. Read
 it when a program must read the answer:
 
 ```bash

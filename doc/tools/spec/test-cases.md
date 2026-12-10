@@ -57,13 +57,13 @@ program, identified `<id>/<program>` (`vmlang/O2/04_array`).
 1. **Local libraries.** The `import` lines of the program (and, transitively, of the
    libraries they find) name local libraries: an `import a` or `import a.b.c` whose `a` is
    a directory of the programs directory. Each is built before the program, deepest
-   first, with `kqc a -s <programs> -f -d <work> -l <work> -l <stdlib> -kqs a.kqs`.
+   first, with `kqc a -s <programs> -f -d <work> -l <work> -l <stdlib> --kqs a.kqs`.
 2. **Dynamic libraries.** A library named in `[build] dynamic` is built as `<name>.kqd`
    instead; a program also links one it names as a string `"<name>.kqd"` in its source
    (it loads it by path). A name in `[build] fixtures` is `fixtures/<name>/`, built as
    `<name>.kqd` before every program of the directory.
 3. **The program** is built with `kqc <name>.kq -s <programs> -f -d <work> -l <work> -l
-   <stdlib> -kqx <name>.kqx`, in the case's work directory.
+   <stdlib> --kqx <name>.kqx`, in the case's work directory.
 4. **The run**: the virtual machine, its options, `-l <work>` when a `.kqd` was built, then
    the program; from the programs directory (a stack trace finds its source there),
    standard input empty, within the run timeout.
@@ -85,7 +85,7 @@ fixtures = ["plugin"]
 [[case]]
 id = "os_exit_from_actor"          # unique in the file; prefixed like the implicit cases
 program = "os_exit_from_actor"     # programs/<program>.kq (or .kqa, §3.2)
-build = [{ lib = "workers", kind = "kqs", flags = ["--no_implicit_libs"] }]
+build = [{ lib = "workers", kind = "kqs", flags = ["--no-implicit-libs"] }]
 kqc_flags = ["-O", "2"]
 files = { "bin/runtime/worker.actor" = "fixtures/worker_wrong.actor" }
 vm_args = ["--heap-size", "8M"]
@@ -113,7 +113,7 @@ stderr_contains = ["{bin}/runtime/worker.actor"]
 
 ### 3.2 Assembly programs
 
-A `program` ending in `.kqa` is assembled with `kqa -s` and linked with `kql -s` instead of
+A `program` ending in `.kqa` is assembled with `kqa -q` and linked with `kql -q` instead of
 compiled (the native tools of `KOLOQ_STD_BIN`).
 
 ### 3.3 Running

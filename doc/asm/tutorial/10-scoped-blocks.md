@@ -127,7 +127,7 @@ Walkthrough:
 ## Build and run
 
 ```bash
-kqa -s -o divisor.kqo divisor.kqa && kql divisor.kqo -o divisor.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm divisor.kqx
+kqa -q -o divisor.kqo divisor.kqa && kql divisor.kqo -o divisor.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm divisor.kqx
 ```
 
 ```text

@@ -25,7 +25,7 @@ else on all; `-p <member>` picks one, and `koloq test` in the root asks for it.
 exception, use it only when the user asks for it. A run that created accounts, keys or a
 database there leaves them for the next run: delete `target/debug/data` to start clean.
 
-`kqc` alone compiles single files (`kqc prog.kq -kqx prog.kqx`). It writes its output into
+`kqc` alone compiles single files (`kqc prog.kq --kqx prog.kqx`). It writes its output into
 `./output/`, not the current directory, and it knows nothing of `koloq.toml`: no
 dependencies, no resources. Use it for a scratch experiment only.
 

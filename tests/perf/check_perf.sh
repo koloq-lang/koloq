@@ -64,7 +64,7 @@ count() {
 
 for m in collections regex datetime; do
     out="$WORK/run/nxc_$m.out"
-    count "nxc_$m" - kqc -s "$STD" -f -d "$out" -c "$out/cache" -l "$LIB" -kqs "$m.kqs" "$STD/$m"
+    count "nxc_$m" - kqc -s "$STD" -f -d "$out" -c "$out/cache" -l "$LIB" --kqs "$m.kqs" "$STD/$m"
 done
 count nxrepl_session "$HERE/repl_session.txt" kqrepl
 count nxdoc_tui - kqdoc build --format html --out "$WORK/run/nxdoc_tui.out" "$STD/tui"

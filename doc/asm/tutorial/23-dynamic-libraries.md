@@ -239,11 +239,11 @@ The parts worth a second look:
 Build the library, then the program, and put the library in a directory of its own:
 
 ```bash
-kqa -s -o geometry.kqo geometry.kqa
+kqa -q -o geometry.kqo geometry.kqa
 kql -D geometry.kqo -o geometry.kqd
 mkdir -p plugins && mv geometry.kqd plugins/
-kqa -s -o shapes.kqo shapes.kqa
-kql shapes.kqo -o shapes.kqx -L $KOLOQ_STD_LIB --libs base --libs actor
+kqa -q -o shapes.kqo shapes.kqa
+kql shapes.kqo -o shapes.kqx -l $KOLOQ_STD_LIB --libs base --libs actor
 ```
 
 Run it without telling the VM where the library is:
@@ -352,7 +352,7 @@ program; the KQA programs of this lesson use the run-time route above.
            mov r2, [calls]
    ```
 
-   Then `kqa -s -o geometry.kqo geometry.kqa && kql -D geometry.kqo -o plugins/geometry.kqd`
+   Then `kqa -q -o geometry.kqo geometry.kqa && kql -D geometry.kqo -o plugins/geometry.kqd`
    and `kqvm -l plugins shapes.kqx`:
 
    ```text

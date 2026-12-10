@@ -227,7 +227,7 @@ What an entry shows with the [`display`](143-display.md) module -- HTML, Markdow
 comes in its response's `displays`, each a Jupyter `display_data`.
 
 The responses' keys -- the kind of entry, the value and its type, the diagnostics as
-`kqc --diagnostics=json` gives them, an exception and its stack, the captured output, the
+`kqc --json` gives them, an exception and its stack, the captured output, the
 time -- are in the [specification](../../tools/spec/koloq-repl/README.md), chapter 7.
 
 ## M.8 How it works, and what it costs

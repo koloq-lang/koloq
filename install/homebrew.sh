@@ -73,7 +73,7 @@ else
           io.println("hello from Koloq")
       }
     KQ
-    system bin/"kqc", "hello.kq", "-d", ".", "-kqx", "hello.kqx"
+    system bin/"kqc", "hello.kq", "-d", ".", "--kqx", "hello.kqx"
     assert_equal "hello from Koloq\n", shell_output("#{bin}/kqvm hello.kqx")
   end'
 fi

@@ -312,8 +312,8 @@ How it works:
 ## Build and run
 
 ```bash
-kqa -s -o cinterop.kqo cinterop.kqa
-kql cinterop.kqo -o cinterop.kqx -L $KOLOQ_STD_LIB --libs base --libs actor
+kqa -q -o cinterop.kqo cinterop.kqa
+kql cinterop.kqo -o cinterop.kqx -l $KOLOQ_STD_LIB --libs base --libs actor
 kqvm cinterop.kqx; echo rc=$?
 ```
 

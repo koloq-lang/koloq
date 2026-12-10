@@ -145,6 +145,8 @@ source "$HERE/kqc_choice.sh"
 # shellcheck source=../vm/build/win_install.sh
 source "$HERE/../vm/build/win_install.sh"
 nxc_choose || exit 1
+# The names of its options (a published seed may know only the earlier ones).
+kqc_option_names
 # The sum of the sources kqc is built from, taken before the build: written beside it when it is
 # installed (nxc_choose compares it), never ahead of a source edited meanwhile.
 KQC_SRCSUM="$(nxc_sources_sum)"
@@ -269,7 +271,7 @@ pids=()
 status=0
 waited=0
 # Wait for the oldest compilation still running; on a failure, its log and its name
-# (the log is empty with --silent: rebuild that tool by hand to see why).
+# (the log is empty when quiet: rebuild that tool by hand to see why).
 wait_oldest() {
     local done_tool
     read -r done_tool _ _ <<< "${KOLOQ_TOOLS[$waited]}"
@@ -292,8 +294,8 @@ for entry in "${KOLOQ_TOOLS[@]}"; do
         -l "$KOLOQ_STD_LIB" \
         -c "$BUILD_TMP/$tool" \
         -d "$BUILD_TMP/out" \
-        -kqx "$tool.kqx" --package-name "$tool" --heap-size "$(heap_of "$srcdir")" \
-        --clean-objects --silent >"$BUILD_TMP/$tool.log" 2>&1 &
+        "$KQC_KQX" "$tool.kqx" --package-name "$tool" --heap-size "$(heap_of "$srcdir")" \
+        --clean-objects "$KQC_QUIET" >"$BUILD_TMP/$tool.log" 2>&1 &
     pids+=($!)
 done
 while [ "$waited" -lt "${#pids[@]}" ]; do

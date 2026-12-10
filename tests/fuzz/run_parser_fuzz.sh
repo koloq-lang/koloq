@@ -30,7 +30,7 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 NVM="$ROOT/vm/bin/kqvm"
 : "${KOLOQ_STD_LIB:?run with the environment (koloq.source)}"
 
-kqc "$HERE/parsers/fuzz_parsers.kq" -d "$OUT/build" -c "$OUT/build/cache" -kqx fuzz_parsers.kqx >"$OUT/build.log" 2>&1 ||
+kqc "$HERE/parsers/fuzz_parsers.kq" -d "$OUT/build" -c "$OUT/build/cache" --kqx fuzz_parsers.kqx >"$OUT/build.log" 2>&1 ||
     { echo "the driver does not compile: $OUT/build.log" >&2; exit 1; }
 
 status=0

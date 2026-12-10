@@ -205,7 +205,7 @@ Walkthrough:
 ## Build and run
 
 ```bash
-kqa -s -o traffic.kqo traffic.kqa && kql traffic.kqo -o traffic.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm traffic.kqx
+kqa -q -o traffic.kqo traffic.kqa && kql traffic.kqo -o traffic.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm traffic.kqx
 echo $?
 ```
 

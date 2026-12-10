@@ -16,7 +16,7 @@ set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxmarks.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-if ! (cd "$WORK" && kqc "$REPO/tests/marks/check_marks.kq" -kqx check_marks.kqx -d "$WORK" -c "$WORK/cache" >"$WORK/nxc.out" 2>&1); then
+if ! (cd "$WORK" && kqc "$REPO/tests/marks/check_marks.kq" --kqx check_marks.kqx -d "$WORK" -c "$WORK/cache" >"$WORK/nxc.out" 2>&1); then
     echo "marks: FAILED -- check_marks.kq did not compile"
     cat "$WORK/nxc.out"
     exit 1

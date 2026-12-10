@@ -1,6 +1,6 @@
 # KQD — Koloq Dynamic Library File Format
 
-This document describes the **Koloq Dynamic Library** format (`.kqd`). A `.kqd` file is produced by the **Koloq linker** (`kql -D`, or `kqc -kqd`, which drives it) from `.kqo` objects and the `.kqs` static libraries they use. The VM loads it beside a running program: implicitly, before `main`, for the libraries a program or a library was linked against (`kqc -ld`), or explicitly at run time (`lang.dynlib.load`).
+This document describes the **Koloq Dynamic Library** format (`.kqd`). A `.kqd` file is produced by the **Koloq linker** (`kql -D`, or `kqc --kqd`, which drives it) from `.kqo` objects and the `.kqs` static libraries they use. The VM loads it beside a running program: implicitly, before `main`, for the libraries a program or a library was linked against (`kqc --link-dynamic`), or explicitly at run time (`lang.dynlib.load`).
 
 ## 1. Overview
 
@@ -105,7 +105,7 @@ The header is `kqtc.format.headers.DynamicLibraryHeader` (`toolchain/kqtc/format
 
 **`compat_offset`, `compat_size`.** From the revision `f6`, the header ends at `0x90` with the place of the compatibility section: what the library offers, and what it uses of the libraries it was linked against without including them, each declaration with its ABI fingerprint ([`compat.md`](compat.md) §2). The linker writes it, merged from its units'; the VM reads it when it loads the library (`compat.md` §4). A header of an earlier revision ends at `0x88` and has none. The export table follows the header: a reader knows the header has the two fields by an `export_table_offset` of `0x90` or more, as a reader of an executable knows its own by its `data_offset` ([`kqx.md`](kqx.md) §3).
 
-**`abi_idx`.** The ABI identity is the one an executable carries ([`kqx.md`](kqx.md) §3): the toolchain's version without its build metadata and the format revision (`1.0.0-beta.5+f4`), written by `kql`, stored in the library's string pool. The VM refuses a library whose identity it does not accept (the rule of [`kqx.md`](kqx.md) §3: its own identity, or from the first release candidate a reduced one of the same major and revision that is not newer): `mylib.kqd: built for ABI 1.0.0-beta.5+f3, this VM is 1.0.0-beta.5+f4`. So does a link that imports from it (`kql`, `kqc -ld`): `mylib.kqd: ABI mismatch: the library was built for 1.0.0-beta.5+f3, this toolchain writes 1.0.0-beta.5+f4 -- rebuild it`.
+**`abi_idx`.** The ABI identity is the one an executable carries ([`kqx.md`](kqx.md) §3): the toolchain's version without its build metadata and the format revision (`1.0.0-beta.5+f4`), written by `kql`, stored in the library's string pool. The VM refuses a library whose identity it does not accept (the rule of [`kqx.md`](kqx.md) §3: its own identity, or from the first release candidate a reduced one of the same major and revision that is not newer): `mylib.kqd: built for ABI 1.0.0-beta.5+f3, this VM is 1.0.0-beta.5+f4`. So does a link that imports from it (`kql`, `kqc --link-dynamic`): `mylib.kqd: ABI mismatch: the library was built for 1.0.0-beta.5+f3, this toolchain writes 1.0.0-beta.5+f4 -- rebuild it`.
 
 **`init_offset`, `fini_offset`.** The linker names the module's `__init__<module>` function (its globals' initialisation; `.` replaced by `_`) and, with `--fini f`, the generated `__fini__<module>`. The VM runs the init function once, after the library and its dependencies are loaded, the dependencies' first; it does not run the fini function.
 
@@ -301,11 +301,11 @@ It holds the names of the export, import and dependency tables, then the ABI ide
 
 The `.kqd` is produced by `kqtc.linker.link.Linker.link_dynamic` (`toolchain/kqtc/linker/link/link.kq`) and written by `kqtc.linker.dynamic.DynamicWriter` (`toolchain/kqtc/linker/dynamic/dynamic.kq`).
 
-A library is linked **self-contained** but for the dynamic libraries it names: `kqc -kqd` loads the static libraries its modules import, and `kql -D` adds the runtime's (`base`, `actor`, `root`, `stdext`, found on the library paths then in `KOLOQ_STD_LIB`); the linker resolves the library's calls into them, and their functions are not exported. So a `.kqd` carries the standard library code it uses, and a standard library module's global state is the library's own.
+A library is linked **self-contained** but for the dynamic libraries it names: `kqc --kqd` loads the static libraries its modules import, and `kql -D` adds the runtime's (`base`, `actor`, `root`, `stdext`, found on the library paths then in `KOLOQ_STD_LIB`); the linker resolves the library's calls into them, and their functions are not exported. So a `.kqd` carries the standard library code it uses, and a standard library module's global state is the library's own.
 
 1. **Dead code elimination**, as for an executable ([`kqx.md`](kqx.md) §12), from every function the library's own units export (its `__init__` among them) instead of an entry point.
 2. **Sections, types and relocation**, as for an executable, with no null guard; a pool string held by a global becomes a `DATA_BASE_OFFSET` relocation.
-3. **The imports**: a call to a function another dynamic library exports (`-ld`) becomes `callx` of an import index; a `K[]` reference to one a `TEXT_BASE_OFFSET` relocation naming the import; the library that exports it a `REQUIRED` dependency.
+3. **The imports**: a call to a function another dynamic library exports (`--link-dynamic`) becomes `callx` of an import index; a `K[]` reference to one a `TEXT_BASE_OFFSET` relocation naming the import; the library that exports it a `REQUIRED` dependency.
 4. **The `K[]` relocations**: a `TYPE_ID` for each type operand, a `TEXT_BASE_OFFSET` for each function reference held in `K[]`.
 5. **The exports** (§4), the init and fini functions, the RTTI section with its block `OWNT` ([`rtti.md`](rtti.md) §9 bis), the debug section, the metadata section the compiler gives, the compatibility section merged from the units' ([`compat.md`](compat.md) §1), and the header with the ABI identity.
 
@@ -331,7 +331,7 @@ Any failure leaves nothing behind but the dependencies already loaded, and the p
 
 ## 17. Using a dynamic library
 
-**Implicitly.** `kqc -l <dir> -ld mylib` links a program, or a library, against `mylib.kqd`: the compiler imports the module as if it were static, and the linker turns each call into `callx` of an import. A program lists its imports and dependencies in the imports block of its RTTI section ([`kqx.md`](kqx.md) §8.1), a library in its import and dependencies tables; the VM loads them before `main` and binds the calls.
+**Implicitly.** `kqc -l <dir> --link-dynamic mylib` links a program, or a library, against `mylib.kqd`: the compiler imports the module as if it were static, and the linker turns each call into `callx` of an import. A program lists its imports and dependencies in the imports block of its RTTI section ([`kqx.md`](kqx.md) §8.1), a library in its import and dependencies tables; the VM loads them before `main` and binds the calls.
 
 ```koloq
 import mylib

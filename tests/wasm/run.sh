@@ -54,11 +54,11 @@ fail() { echo "wasm: FAILED: $1"; differ=$((differ + 1)); }
 for src in "$here"/programs/*.kq; do
     name="$(basename "$src" .kq)"
     n=$((n + 1))
-    if ! "$bin/kqc" "$src" -d "$work/native" -kqx "$name" > "$work/native/$name.compile" 2>&1; then
+    if ! "$bin/kqc" "$src" -d "$work/native" --kqx "$name" > "$work/native/$name.compile" 2>&1; then
         fail "$name: the native kqc does not compile it (see $work/native/$name.compile)"
         continue
     fi
-    if ! bounded node "$vm" --heap-size 128M "$bin/kqx/kqc.kqx" "$src" -std "$lib" -d "$work/wasm" -kqx "$name" \
+    if ! bounded node "$vm" --heap-size 128M "$bin/kqx/kqc.kqx" "$src" --std-dir "$lib" -d "$work/wasm" --kqx "$name" \
             > "$work/wasm/$name.compile" 2>&1; then
         fail "$name: kqc on the WebAssembly VM does not compile it (see $work/wasm/$name.compile)"
         continue

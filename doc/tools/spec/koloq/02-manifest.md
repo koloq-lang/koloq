@@ -276,7 +276,7 @@ Paths, the package's identity and the machine's options (`-j`, `-v`, caches) sta
 3. In a workspace, each member's `[compile]` and `[link]` are its own; the root's
    profiles apply to every member (2.11), their `warn-doc` included.
 4. `[link]` reaches what links the package, with the same options: `kqc` for a
-   `language = "kq"` package (its program, `-kqx`, takes `-e`; its `.kqd`, `-kqd`, the
+   `language = "kq"` package (its program, `--kqx`, takes `-e`; its `.kqd`, `--kqd`, the
    others), `kql` for a `language = "kqa"` one. `kqc` takes a function as the source
    names it (`on_load`); without `init`, an `.kqd` keeps the module's initializer.
 5. A mixed package (`asm-dir`, 6.11) building a `kqd` cannot give `init` or `fini` yet:

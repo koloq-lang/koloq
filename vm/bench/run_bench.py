@@ -112,7 +112,7 @@ def build_compare_nxe(element: str, n: int, build_dir: Path) -> Path:
     src = (COMPARE_DIR / f"cmp_{element}.kq").read_text().replace("__N__", str(n))
     (build_dir / f"{name}.kq").write_text(src)
     r = subprocess.run(
-        ["kqc", f"{name}.kq", "-kqx", f"{name}.kqx"],
+        ["kqc", f"{name}.kq", "--kqx", f"{name}.kqx"],
         capture_output=True, text=True, cwd=str(build_dir),
     )
     if r.returncode != 0:
@@ -222,7 +222,7 @@ def build_nxe_from_local(name: str, build_dir: Path) -> Path:
     """build_nxe for a source ALREADY written into build_dir (a program with a
     __N__ placeholder substituted), so the copy step does not overwrite it."""
     nxe_name = f"{name}.kqx"
-    r = subprocess.run(["kqc", f"{name}.kq", "-kqx", nxe_name],
+    r = subprocess.run(["kqc", f"{name}.kq", "--kqx", nxe_name],
                        capture_output=True, text=True, cwd=str(build_dir))
     if r.returncode != 0:
         die(f"kqc failed for {name}:\n{r.stdout}\n{r.stderr}")
@@ -250,13 +250,13 @@ def build_nxe(name: str, build_dir: Path) -> Path:
         shutil.copyfile(nx_src, local_src)
         nxe_name = f"{name}.kqx"
         r = subprocess.run(
-            ["kqc", nxe_name.replace(".kqx", ".kq"), "-kqx", nxe_name],
+            ["kqc", nxe_name.replace(".kqx", ".kq"), "--kqx", nxe_name],
             capture_output=True, text=True, cwd=str(build_dir),
         )
         if r.returncode != 0:
             die(f"kqc failed for {name}:\n{r.stdout}\n{r.stderr}")
         # kqc nests its output under an `output/` subdirectory of the
-        # invocation's cwd, even with a plain relative -kqx name
+        # invocation's cwd, even with a plain relative --kqx name
         # (confirmed empirically, not documented).
         nxe = build_dir / nxe_name
         nested = build_dir / "output" / nxe_name

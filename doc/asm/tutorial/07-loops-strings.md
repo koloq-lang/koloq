@@ -147,7 +147,7 @@ and reverses the text with a do-while loop:
 ## Build and run
 
 ```bash
-kqa -s -o loops.kqo loops.kqa && kql loops.kqo -o loops.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm loops.kqx
+kqa -q -o loops.kqo loops.kqa && kql loops.kqo -o loops.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm loops.kqx
 ```
 
 ```text
@@ -257,7 +257,7 @@ buffer:
 ```
 
 ```bash
-kqa -s -o words.kqo words.kqa && kql words.kqo -o words.kqx -L $KOLOQ_STD_LIB --libs base --libs actor && kqvm words.kqx
+kqa -q -o words.kqo words.kqa && kql words.kqo -o words.kqx -l $KOLOQ_STD_LIB --libs base --libs actor && kqvm words.kqx
 ```
 
 ```text

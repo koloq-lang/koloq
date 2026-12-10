@@ -190,7 +190,7 @@ parameters are `var`: its functions' texts carry the types alone, and its global
 ## 4. What is checked
 
 1. **At link time.** For each library the linker links in (an `.kqs`) or against (an `.kqd`,
-   `kqc -ld`, `kql --libs`), each declaration of the `depends` of the units it links that names
+   `kqc --link-dynamic`, `kql --libs`), each declaration of the `depends` of the units it links that names
    it is in the library's `offers` with the same fingerprint; otherwise the link fails with
    `KQL-E004`, naming the unit, the library and the first declaration that differs, gone or
    changed (`zlog was compiled against another API of core (core.make is gone): rebuild zlog`).
@@ -235,7 +235,7 @@ parameters are `var`: its functions' texts carry the types alone, and its global
   fingerprint `kqa` computes from what the file declares (§3);
 - **`depends`** from `.extern`: each symbol of another unit, and each member of an external
   type the file uses, by the library the line names after `from`, or else the library of the
-  library path (`kqa -L`) whose section offers it.
+  library path (`kqa -l`) whose section offers it.
 
 The complement at the end of an `.extern` line says what `kqa` cannot find by itself, and is
 what `kqdis` prints, so that a listing assembles again into the same bytes even when the library
@@ -244,7 +244,7 @@ has changed:
 ```text
 .package geo 1.2.0
 .export geo_area_s0123456789                 ; offered, its fingerprint computed
-.extern core_make fn from core               ; its fingerprint from core's section (-L)
+.extern core_make fn from core               ; its fingerprint from core's section (-l)
 .extern core_make fn from core std 1.0.0 = 0x04d340c35793b941
 .extern core_Point type struct from core std 1.0.0 = 0x0899a0ee641f690a, x = 0x4f71c5036550159a
 .extern zlib_crc fn from zlib optional = 0x0123456789abcdef

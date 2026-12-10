@@ -471,8 +471,8 @@ compressed. The `kit` stage checks it too: a program built beforehand, and an ap
 programs in the browser. Two variants of the same sources:
 
 - `vm/bin/wasm/node/kqvm.js` (and its `kqvm.wasm`), run by Node, the host's files seen as
-  they are: `node kqvm.js --heap-size 128M $KOLOQ_STD_BIN/kqx/kqc.kqx hello.kq -std
-  $KOLOQ_STD_LIB -d out -kqx hello`, then `node kqvm.js -l $KOLOQ_STD_LIB out/hello.kqx`;
+  they are: `node kqvm.js --heap-size 128M $KOLOQ_STD_BIN/kqx/kqc.kqx hello.kq --std-dir
+  $KOLOQ_STD_LIB -d out --kqx hello`, then `node kqvm.js -l $KOLOQ_STD_LIB out/hello.kqx`;
 - `vm/bin/wasm/web/kqvm.js`, for a page: `createKqvm({arguments, preRun, print, onExit})`
   makes one VM per run, its files written into its in-memory file system first.
 

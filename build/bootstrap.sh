@@ -38,12 +38,12 @@ build_stage() {
     rm -rf "$dir"
     mkdir -p "$dir/lib"
     if ! (cd "$TOOLCHAIN" && "$@" kqtc -f -d "$dir/lib" -c "$dir/cache-kqtc" -l "$KOLOQ_STD_LIB" \
-            -kqs kqtc.kqs --embed-docs --doc-package kqtc --doc-version 1.0 --clean-objects --silent) \
+            --kqs kqtc.kqs --embed-docs --doc-package kqtc --doc-version 1.0 --clean-objects --quiet) \
             >"$dir/kqtc.log" 2>&1; then
         echo "stage $n: kqtc.kqs FAILED"; tail -20 "$dir/kqtc.log"; return 1
     fi
     if ! (cd "$TOOLCHAIN" && "$@" tools/kqc/ -f -d "$dir" -c "$dir/cache-nxc" -l "$dir/lib" -l "$KOLOQ_STD_LIB" \
-            -kqx kqc.kqx --clean-objects --silent) >"$dir/nxc.log" 2>&1; then
+            --kqx kqc.kqx --clean-objects --quiet) >"$dir/nxc.log" 2>&1; then
         echo "stage $n: kqc.kqx FAILED"; tail -20 "$dir/nxc.log"; return 1
     fi
     echo "stage $n: kqtc.kqs and kqc.kqx built in $((SECONDS - start)) s"

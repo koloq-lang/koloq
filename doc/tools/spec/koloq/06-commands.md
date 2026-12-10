@@ -388,9 +388,9 @@ does not read them reads the rest unchanged.
 
 In the process (`KOLOQ_COMPILE_MODE=in-process`), the events are made from the
 diagnostics kqc gives (`CommandResult.diagnostics`); as a process, from
-the JSON lines of `kqc --diagnostics=json` (kqc 6.4 rule 4), which koloq passes
+the JSON lines of `kqc --json` (kqc 6.4 rule 4), which koloq passes
 when the build reports as JSON — a failure's message still shows them as text. The
-text is read back only from an kqc without `--diagnostics=json`, without those fields.
+text is read back only from an kqc without `--json`, without those fields.
 
 ## 6.11 `koloq build`
 
@@ -436,7 +436,7 @@ Builds the package, or the workspace, with its dependencies.
    **A mixed package** — `language = "kq"` with `.kqa` files in its `asm-dir` (2.3) — is
    built in three steps: `kqa <asm-dir>/*.kqa -d <out>/<name>/asm` (`-g` with
    `debug_data`), and `kql` links them into `<out>/<name>/asm/<name>-asm.kqs`; `kqc`
-   compiles the `.kq` sources with that library (`-l … -ls <name>-asm`), the `.kq` code
+   compiles the `.kq` sources with that library (`-l … --link-static <name>-asm`), the `.kq` code
    reaching each assembled function by its label (`#extern(function="f", key="<label>")`);
    a library (`kqs`, `kqd`) is then linked again by `kql` from `kqc`'s objects and the
    assembled ones — `kqc`'s own leaves the assembly out — an `.kqd` keeping `kqc`'s
@@ -459,9 +459,9 @@ Builds the package, or the workspace, with its dependencies.
 
    **Where `kqc` compiles.** The sources are compiled where they are, nothing is copied
    nor linked: a library from its source directory, compiled as the module of the
-   package's name (`kqc <source-dir> -kqs <name>`), without `src/main.kq` for a package
+   package's name (`kqc <source-dir> --kqs <name>`), without `src/main.kq` for a package
    that also builds a program (`-x main.kq`); that program from `src/main.kq` alone
-   (`kqc src/main.kq --no-source-modules --lib <target>/<profile>/<name>.kqs … -kqx
+   (`kqc src/main.kq --no-source-modules --lib <target>/<profile>/<name>.kqs … --kqx
    <name>`), under the package's name. `kqc`'s messages and the `DEBUG` paths name the
    package's files.
 

@@ -1,6 +1,6 @@
 # KQS — Koloq Static Library File Format
 
-This document describes the **Koloq Static Library** format (`.kqs`). A `.kqs` file is produced by the **Koloq linker** (`kql -l` / `--library`, or `kqc -kqs`, which drives it) from one or more `.kqo` object files. It is consumed by the linker, which takes it as one more unit when it links an executable, a dynamic library or another static library, and by the compiler, which reads the declarations of the modules it holds.
+This document describes the **Koloq Static Library** format (`.kqs`). A `.kqs` file is produced by the **Koloq linker** (`kql --library`, or `kqc --kqs`, which drives it) from one or more `.kqo` object files. It is consumed by the linker, which takes it as one more unit when it links an executable, a dynamic library or another static library, and by the compiler, which reads the declarations of the modules it holds.
 
 ## 1. Overview
 
@@ -57,7 +57,7 @@ A static library carries no ABI identity: it is checked through the executable o
 
 ## 4. Consumption
 
-- **By the linker.** `kql --libs <name>` finds `<name>.kqs` on the library paths (`-L` / `--libpath`, the current directory by default), then in the current directory; `kqc` passes the libraries its modules import. The linker refuses a file that is not an KQOF of major version `0x03` (an earlier one is named, with the advice to rebuild it: kqo.md §3), decodes it as an object (`kqtc.format.object_file.ObjectFile.decode`) and adds it as one unit: its sites are patched again with the indexes of the new link, its exports resolve the other units' externals, its externals are resolved in turn.
+- **By the linker.** `kql --libs <name>` finds `<name>.kqs` on the library paths (`-l` / `--lib-dir`, the current directory by default), then in the current directory; `kqc` passes the libraries its modules import. The linker refuses a file that is not an KQOF of major version `0x03` (an earlier one is named, with the advice to rebuild it: kqo.md §3), decodes it as an object (`kqtc.format.object_file.ObjectFile.decode`) and adds it as one unit: its sites are patched again with the indexes of the new link, its exports resolve the other units' externals, its externals are resolved in turn.
 - **By the compiler.** `kqc` reads the metadata section of the libraries a module imports (`-l` directories, `KOLOQ_STD_LIB` for the standard library): the declarations, the generic sources, the dependencies and package identities, the API index.
 - **By `koloq`**, which reads a library's package identity from its `package_data` record.
 

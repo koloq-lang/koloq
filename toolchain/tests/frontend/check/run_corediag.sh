@@ -40,10 +40,10 @@ KOLOQ_NXC=native nxc_choose || exit 1
 KEEP="$KQ_CACHE/corediag"
 mkdir -p "$KEEP/lib" "$KEEP/bin"
 (cd "$KQ_TOOLCHAIN_DIR" && "${KQC_CMD[@]}" kqtc -c "$KEEP/cache-kqtc" -d "$KEEP/lib" -l "$KOLOQ_STD_LIB" \
-    -kqs kqtc.kqs --silent) >"$WORK/lib.log" 2>&1 || {
+    --kqs kqtc.kqs --quiet) >"$WORK/lib.log" 2>&1 || {
     echo "error: kqtc.kqs does not build:" >&2; tail -20 "$WORK/lib.log" >&2; exit 1; }
 "${KQC_CMD[@]}" "$HERE/dump_symbols.kq" -c "$KEEP/cache-dump" -d "$KEEP/bin" -l "$KEEP/lib" \
-    -l "$KOLOQ_STD_LIB" -kqx dump_symbols.kqx --silent >"$WORK/dump.log" 2>&1 || {
+    -l "$KOLOQ_STD_LIB" --kqx dump_symbols.kqx --quiet >"$WORK/dump.log" 2>&1 || {
     echo "error: dump_symbols does not build:" >&2; tail -20 "$WORK/dump.log" >&2; exit 1; }
 DUMP="$KEEP/bin/dump_symbols.kqx"
 

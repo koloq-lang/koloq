@@ -63,8 +63,8 @@
 ## Build and run
 
 ```bash
-kqa -s -o prog.kqo prog.kqa
-kql prog.kqo -o prog.kqx -L $KOLOQ_STD_LIB --libs base --libs actor
+kqa -q -o prog.kqo prog.kqa
+kql prog.kqo -o prog.kqx -l $KOLOQ_STD_LIB --libs base --libs actor
 kqvm prog.kqx
 kqdis prog.kqx -o prog.kqa
 ```

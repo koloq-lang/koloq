@@ -46,7 +46,7 @@ check() {   # check <what> <command...>: the command's success is the check's
 
 for prog in shapes check_speedscope waits freezes windows buffers; do
     cp "$HERE/$prog.kq" "$WORK/$prog.kq"
-    if ! (cd "$WORK" && kqc "$prog.kq" -s "$WORK/b_$prog" -f -d "$WORK" -l "$LIB" -kqx "$prog.kqx" --silent); then
+    if ! (cd "$WORK" && kqc "$prog.kq" -s "$WORK/b_$prog" -f -d "$WORK" -l "$LIB" --kqx "$prog.kqx" --quiet); then
         echo "koloq-prof checks: FAILED -- $prog.kq does not build"
         exit 1
     fi
