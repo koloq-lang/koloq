@@ -88,7 +88,7 @@ functions and lambdas (27, 29), exceptions (37), actors (38 to 44), modules (45)
 A dependency's API is in its own doc comments: `koloq doc --deps --format md` generates
 it into `target/doc/`.
 
-**When the MCP server `koloq-mcp` is available** (its tools are named `nx_*`, `nxpkg_*`):
+**When the MCP server `koloq-mcp` is available** (its tools are named `koloq_*`):
 `koloq_search_stdlib` and `koloq_doc` before using an API, `koloq_check_snippet` before giving code,
 `koloq_check_project` with `file` after editing a file. To try an API or a function step by
 step, `koloq_repl` keeps a session across calls: declare, call, look at the value and its type,

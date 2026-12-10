@@ -25,7 +25,7 @@ koloq run
 ```
 
 or from `doc/lang/demo/`: `koloq run -p ai_acp_demo`. The client starts the agent with `kqvm`
-(`KOLOQ_NVM` names another).
+(`KOLOQ_KQVM` names another).
 
 ## Sample Output
 ```text

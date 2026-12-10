@@ -305,7 +305,7 @@ compile `cpu.c`.
 (`ffi`). `make check-deps` (`tools/check_deps.sh`) diagnoses them before compiling, by
 compiling and linking a small program per library. A module whose library is missing is
 removed by emptying its `KQVM_*_CFLAGS` and `KQVM_*_LDFLAGS` variables and passing
-`-DNVM_ENABLE_<MODULE>=0`. To add a definition without rewriting `CFLAGS`, use
+`-DKQVM_ENABLE_<MODULE>=0`. To add a definition without rewriting `CFLAGS`, use
 `KQVM_EXTRA_CFLAGS`: a `CFLAGS=...` on the command line erases the include paths of the
 third-party libraries.
 

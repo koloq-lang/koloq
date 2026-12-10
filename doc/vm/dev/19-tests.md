@@ -52,7 +52,7 @@ check concern), `--step` (N2, what is not pushed yet) and no option (N3, everyth
    its compiler, its tools and its VMs. The working tree can keep changing: the result is
    that of the tree at launch time. Only one verification at a time per copy.
 2. **It checks the environment**: the installed tools are not older than their sources
-   (`build/nxc_choice.sh`, otherwise it stops at once), the version each tool reports
+   (`build/kqc_choice.sh`, otherwise it stops at once), the version each tool reports
    is that of `VERSION` (`build/version.sh check`), the development environment script
    is sound (`tests/devenv/check_devenv.sh`).
 3. **It runs the native suite** (`toolchain/tests/run_tests.sh`, which receives

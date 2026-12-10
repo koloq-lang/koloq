@@ -78,7 +78,7 @@ import fs.temp
 import sys
 
 fn same_process() -> bool {
-    var path : string = fs.temp.temp_dir() + "/nx_guide_{sys.process_id()}.sock"
+    var path : string = fs.temp.temp_dir() + "/kq_guide_{sys.process_id()}.sock"
     var srv : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
     srv.bind_path(path)
     srv.listen(4)

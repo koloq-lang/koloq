@@ -29,8 +29,8 @@ of a few. It writes a profile, `app.kqprof`, and prints its report on the standa
 ```
 === functions by self time ===
    incl_ms   share    self_ms   self+nat    samples   alloc_kb  function
-      74.0   1.75%       74.0       74.0        148          0  nxtc_driver_invalid_utf8_line
-      82.8   1.96%       67.5       74.0        135          0  nxtc_frontend_lexer_Lexer@_word
+      74.0   1.75%       74.0       74.0        148          0  kqtc_driver_invalid_utf8_line
+      82.8   1.96%       67.5       74.0        135          0  kqtc_frontend_lexer_Lexer@_word
 ```
 
 `--period 100` samples every 100 µs: more samples for a short program, a little more cost.
@@ -133,7 +133,7 @@ koloq-prof report --lines --sort alloc app.kqprof  # the lines
    incl_ms   share    self_ms   self+nat    samples   alloc_kb  function
       50.1   1.18%       50.1       50.1        100      37164  __koloq_array_extend
       55.6   1.31%        7.0        7.0         14      36795  encoding_binary_BinaryWriter@put_bytes
-      68.5   1.62%       40.6       68.5         78      23808  nxtc_frontend_ast_Ast@children
+      68.5   1.62%       40.6       68.5         78      23808  kqtc_frontend_ast_Ast@children
 ```
 
 **self** is the line's own code, **self+nat** with the natives and collections it ran (here
@@ -172,7 +172,7 @@ a string's bytes. A sampled profile (the default) also says where those objects 
 === where the live objects at the peak were born (sampled: each sample stands for the bytes between two) ===
         mb   share      samples  function  line
       1.02   7.37%            2  encoding_binary_BinaryReader@create  binary/binary.kq:336
-      0.78   5.67%            3  nxtc_format_sections_SectionBlock@init  format/sections/sections.kq:84
+      0.78   5.67%            3  kqtc_format_sections_SectionBlock@init  format/sections/sections.kq:84
 ```
 
 Each allocation sample stands for the bytes allocated between two: a site of few samples is a
