@@ -261,7 +261,7 @@ On the build machine, once, a key; then each release packed, signed, into the fo
 
 ```bash
 $ koloq key new ~/.config/koloq/release.key          # prints its public key, ed25519:3f9c…
-$ koloq pack --sign ~/.config/koloq/release.key --out /srv/dist/zlog/
+$ koloq pack --sign ~/.config/koloq/release.key -d /srv/dist/zlog/
 ```
 
 On each machine that runs it, the public key given once:

@@ -6,7 +6,7 @@
 koloq-prof run [options] <program.kqx> [-- <program arguments>]
 koloq-prof report [options] <profile.kqprof>
 koloq-prof diff [--top <n>] [--sort incl|self] <before.kqprof> <after.kqprof>
-koloq-prof export --format folded|speedscope|pprof|chrome [--lines] [-o|--out <file>] <profile.kqprof>
+koloq-prof export --format folded|speedscope|pprof|chrome [--lines] [-o|--output <file>] <profile.kqprof>
 koloq-prof annotate [--source-root [<package>=]<dir>]... <profile.kqprof> [<source file>]
 koloq-prof --version
 ```
@@ -23,7 +23,7 @@ koloq-prof --version
 `koloq-prof --version` prints `koloq-prof <version>`, the toolchain's (*tested by `P/--version: the
 toolchain's`*).
 
-`-o <file>` is another spelling of `--out <file>`, taken by `run` (2.1) and `export` (2.4).
+`-o <file>` is another spelling of `--output <file>`, taken by `run` (2.1) and `export` (2.4).
 Each command takes only the options its synopsis lists: another one is a refused command
 line (1.8 rule 3), `<option> does not apply to <command>`, not an option ignored
 *(`P/report -o: refused`, `P/diff --heap: refused`)*.
@@ -31,9 +31,9 @@ line (1.8 rule 3), `<option> does not apply to <command>`, not an option ignored
 ## 2.1 `run`
 
 ```
-koloq-prof run [--out|-o <file>] [--period <us> | --instrument] [--alloc-bytes <n>] [--heap]
+koloq-prof run [-o|--output <file>] [--period <us> | --instrument] [--alloc-bytes <n>] [--heap]
            [--source-root <package>=<dir>]... [--native-cpu] [--timeline <us>]
-           [--vm-arg <arg>]... [--quiet] [--top <n>] <program.kqx> [-- <arguments>]
+           [--vm-arg <arg>]... [-q|--quiet] [--top <n>] <program.kqx> [-- <arguments>]
 ```
 
 Runs `<program.kqx>` on `kqvm-prof` (1.2) and writes its profile.
@@ -42,7 +42,7 @@ Runs `<program.kqx>` on `kqvm-prof` (1.2) and writes its profile.
    is the program's (a `--` right after it is dropped).
 2. The program is sampled (1.3) unless `--instrument`, `--native-cpu` or `--timeline` asks
    for every call. *(tested by `P/run sampled: the default is sampled`)*
-3. The profile goes to `--out <file>`, else to `<program>.kqprof` in the current directory.
+3. The profile goes to `-o <file>`, else to `<program>.kqprof` in the current directory.
    *(tested by `P/run: the profile written`)*
 4. The program's standard streams are its own; the report of 2.2 goes to the standard
    error, then the profile's path, unless `--quiet`. *(tested by `P/run: the program's own
@@ -54,7 +54,7 @@ Runs `<program.kqx>` on `kqvm-prof` (1.2) and writes its profile.
 
 | Option | Meaning |
 |---|---|
-| `--out <file>`, `-o <file>` | where the profile goes |
+| `-o <file>`, `--output <file>` | where the profile goes |
 | `--period <us>` | sampled: microseconds between two samples (500; at least 10; not with what instruments) |
 | `--alloc-bytes <n>` | sampled: the mean bytes allocated between two allocation samples (262144; at least 1024); refused with `--instrument`, `--native-cpu` or `--timeline` (`--alloc-bytes samples allocations: it does not go with …`) |
 | `--instrument` | follow every call: exact calls, instructions and allocations |
@@ -63,7 +63,7 @@ Runs `<program.kqx>` on `kqvm-prof` (1.2) and writes its profile.
 | `--native-cpu` | also measure each native's CPU time (two clock reads per native call); instruments |
 | `--timeline <us>` | record every frame that lasted at least `<us>` microseconds (3.6); instruments |
 | `--vm-arg <arg>` | an option for the VM (`--heap-size 2G`, `--workers 4`, `-l <dir>`), repeatable |
-| `--quiet` | no report |
+| `-q`, `--quiet` | no report |
 | `--top <n>` | as `report --top` |
 
 6. A period under 10 µs, `--period` with an option that instruments, and `--alloc-bytes`
@@ -154,7 +154,7 @@ koloq-prof report [--top <n>] [--sort incl|self|instructions|alloc] [--focus <fu
 | `pprof` | pprof's `profile.proto`, gzipped (`go tool pprof`): one function and one location per profile function, one sample per call context with its stack (leaf first) and four values, `wall`/`nanoseconds` (the default sample type), `instructions`/`count`, `alloc_objects`/`count`, `alloc_space`/`bytes`. With `--lines`, a sampled profile's source lines as a flat profile (`go tool pprof -lines`): one function per file, one location per line, the values `self`/`nanoseconds` (the default), `self_nat`/`nanoseconds` and `alloc_space`/`bytes`. `-o` required (binary) |
 | `chrome` | Chrome's Trace Event format, JSON (`chrome://tracing`, Perfetto): a complete event (`"ph": "X"`) per timeline span (3.6), on its thread, in microseconds, and a counter (`"ph": "C"`, `"heap <n> live bytes"`) per collection (3.8) |
 
-1. `-o <file>` (`--out <file>`) writes to a file, else to the standard output.
+1. `-o <file>` (`--output <file>`) writes to a file, else to the standard output.
 2. `--lines` applies to `pprof` alone; with another format it is refused (`--lines applies to
    the pprof export only`, status 2).
 3. `pprof` without `-o`, `pprof --lines` of a profile without source lines (an instrumented

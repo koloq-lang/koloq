@@ -91,7 +91,7 @@ builds.
 `koloq openrpc` writes the OpenRPC document of the actor interfaces (needs `schemas = true`);
 every `.kqp` carries its bill of materials, `sbom.cdx.json` (CycloneDX).
 For a delivery folder that `kqapp` follows over SSH, without an index: `koloq pack --sign
-<key> --out <folder>`, each version signed by the same key (`koloq key new <file>` once),
+<key> -d <folder>`, each version signed by the same key (`koloq key new <file>` once),
 whose public key is given once to `kqapp install ssh://host/<folder>/ --signer ed25519:…`
 (**koloq-app**).
 To an OCI registry (beside container images): `koloq publish --kqp <file> --upload

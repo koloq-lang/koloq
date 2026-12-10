@@ -135,7 +135,7 @@ build_module() {
     if ls "$dir"/*.kq >/dev/null 2>&1; then
         has_top_level=true
         echo "-> $module documentation"
-        "$NXDOC" build "$dir" --format html --out "$out" --package "$module" --version "$DOC_VERSION" \
+        "$NXDOC" build "$dir" --format html --out-dir "$out" --name "$module" --version "$DOC_VERSION" \
             --doc-dir "$dir/doc" --assets ../../assets --ancestor "Koloq Docs" ../../index.html \
             --ancestor "$ROOT_LABEL" ../index.html \
             >/dev/null
@@ -153,7 +153,7 @@ build_module() {
     fi
     for sub in $submodules; do
         echo "-> $module.$sub documentation"
-        "$NXDOC" build "$dir/$sub" --format html --out "$out/$sub" --package "$module.$sub" --version "$DOC_VERSION" \
+        "$NXDOC" build "$dir/$sub" --format html --out-dir "$out/$sub" --name "$module.$sub" --version "$DOC_VERSION" \
             --doc-dir "$dir/$sub/doc" --assets ../../../assets --ancestor "Koloq Docs" ../../../index.html \
             --ancestor "$ROOT_LABEL" ../../index.html \
             --ancestor "$module" ../index.html >/dev/null
@@ -215,9 +215,9 @@ if [ "$ACTION" != api ]; then
     if [ "$(sed -n 's/^status = //p' "$REPO_ROOT/VERSION")" = release ]; then
         ref="b$(sed -n 's/^build = //p' "$REPO_ROOT/VERSION")"
     fi
-    "$NXDOC" guides --repo "$REPO_ROOT" --out "$KOLOQ_STD_DOC" --source-url "https://github.com/koloq-lang/koloq/blob/$ref"
+    "$NXDOC" guides --repo "$REPO_ROOT" --out-dir "$KOLOQ_STD_DOC" --source-url "https://github.com/koloq-lang/koloq/blob/$ref"
     echo "==> The Markdown archive ($NXDOC markdown)"
-    "$NXDOC" markdown --repo "$REPO_ROOT" --out "$KOLOQ_STD_DOC/koloq-doc-md.zip"
+    "$NXDOC" markdown --repo "$REPO_ROOT" --output "$KOLOQ_STD_DOC/koloq-doc-md.zip"
     echo "==> The skills (doc/skills -> skills/)"
     rm -rf "${KOLOQ_STD_DOC:?}/skills"
     mkdir -p "$KOLOQ_STD_DOC/skills"

@@ -39,7 +39,7 @@ form). `install.toml` keeps the folder as `origin`, `profile` and `signer`; `upd
 takes only a higher version, signed by the same key (a new key: `install <folder> --signer
 <new> --force`). No yanked, no requirement, no `search`, and `list` does not read the
 folder; to go back, install a file of it, pinned, with `--force`. Publishing to it:
-`koloq pack --sign <key> --out /srv/dist/zlog/`.
+`koloq pack --sign <key> -d /srv/dist/zlog/`.
 
 ## Commands
 

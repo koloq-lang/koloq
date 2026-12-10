@@ -55,12 +55,12 @@ cd "$WORK" || exit 1
 
 # run --instrument: every call followed (the counts below are exact); the program's output on
 # its stdout, the report on stderr, the profile written
-koloq-prof run --instrument --top 0 --out p1.kqprof shapes.kqx >run.out 2>run.err
+koloq-prof run --instrument --top 0 -o p1.kqprof shapes.kqx >run.out 2>run.err
 check "run: exit status 0" test $? -eq 0
 check "run: the program's own output" grep -q '^fib 17711$' run.out
 check "run: the report on stderr" grep -q '^=== koloq-prof: shapes.kqx ===$' run.err
 check "run: the profile written" test -s p1.kqprof
-koloq-prof run --instrument --quiet --out p2.kqprof shapes.kqx >/dev/null 2>quiet.err
+koloq-prof run --instrument --quiet -o p2.kqprof shapes.kqx >/dev/null 2>quiet.err
 check "run --quiet: no report" test ! -s quiet.err
 
 # the file: koloq-prof's own reader checks it (format 1, every node's function and parent in range)
@@ -91,7 +91,7 @@ check "export pprof: profile.proto's first field, sample_type" sh -c "test \"\$(
 check "export pprof: refused without -o (status 2)" sh -c "koloq-prof export --format pprof p1.kqprof >/dev/null 2>&1; test \$? -eq 2"
 
 # the timeline: fib's calls that lasted 10 us, nested, exported for Chrome/Perfetto
-koloq-prof run --quiet --timeline 10 --out tl.kqprof shapes.kqx >/dev/null 2>&1
+koloq-prof run --quiet --timeline 10 -o tl.kqprof shapes.kqx >/dev/null 2>&1
 check "run --timeline: the timeline in the file" grep -q '"timeline":\[' tl.kqprof
 koloq-prof export --format chrome -o tl.json tl.kqprof
 check "export chrome: a valid trace" sh -c "kqvm --heap-size 512M check_speedscope.kqx --chrome tl.json | grep -q '^valid$'"
@@ -104,7 +104,7 @@ check "diff: exit status 0" test $? -eq 0
 check "diff: the instructions equal" grep -Eq 'instructions ([0-9]+) -> \1$' diff.out
 
 # sampled, the default: the stacks sampled every 50 us, counted in samples (no instruction)
-koloq-prof run --period 50 --top 0 --out s1.kqprof shapes.kqx >s1.out 2>s1.err
+koloq-prof run --period 50 --top 0 -o s1.kqprof shapes.kqx >s1.out 2>s1.err
 check "run sampled: exit status 0" test $? -eq 0
 check "run sampled: the program's own output" grep -q '^fib 17711$' s1.out
 check "run sampled: the mode and the period in the file" sh -c "grep -q '\"mode\":\"sampled\"' s1.kqprof && grep -q '\"sample_period_ns\":50000' s1.kqprof"
@@ -112,7 +112,7 @@ check "run sampled: the report says so" grep -q 'sampled every 50 us$' s1.err
 check "run sampled: samples, not calls" grep -q '    samples   alloc_kb  function$' s1.err
 koloq-prof export --format folded -o s1.txt s1.kqprof
 check "run sampled: work sampled under from_b (three quarters of its time)" grep -Eq '^main;from_b;work [0-9]+$' s1.txt
-check "run sampled: the default is sampled" sh -c "koloq-prof run --quiet --out s2.kqprof shapes.kqx >/dev/null 2>&1 && grep -q '\"mode\":\"sampled\"' s2.kqprof"
+check "run sampled: the default is sampled" sh -c "koloq-prof run --quiet -o s2.kqprof shapes.kqx >/dev/null 2>&1 && grep -q '\"mode\":\"sampled\"' s2.kqprof"
 koloq-prof report --sort instructions s1.kqprof >s1i.out 2>&1
 check "report --sort instructions: a sampled profile counts none" grep -q 'counts no instruction' s1i.out
 koloq-prof diff p1.kqprof s1.kqprof >ds.out 2>&1
@@ -129,7 +129,7 @@ loop_on_top() {
 loop_on_top_once() {
     loop_on_top s1.kqprof && return 0
     for again in 2 3 4 5; do
-        koloq-prof run --quiet --period 50 --out "s1-top-$again.kqprof" shapes.kqx >/dev/null 2>&1
+        koloq-prof run --quiet --period 50 -o "s1-top-$again.kqprof" shapes.kqx >/dev/null 2>&1
         loop_on_top "s1-top-$again.kqprof" && return 0
     done
     return 1
@@ -146,7 +146,7 @@ in_order() {
 in_order_once() {
     in_order s1.kqprof && return 0
     for again in 2 3 4 5; do
-        koloq-prof run --quiet --period 50 --out "s1-$again.kqprof" shapes.kqx >/dev/null 2>&1
+        koloq-prof run --quiet --period 50 -o "s1-$again.kqprof" shapes.kqx >/dev/null 2>&1
         in_order "s1-$again.kqprof" && return 0
     done
     return 1
@@ -161,13 +161,13 @@ koloq-prof annotate s1.kqprof other.kq >/dev/null 2>&1
 check "annotate: a file the profile has not refused (status 1)" test $? -eq 1
 # the heap: its curve after every collection; with --heap, the live objects by type at the peak
 check "heap: the collections in the file" grep -q '"heap":{"collections":\[' s1.kqprof
-koloq-prof run --heap --quiet --out h1.kqprof shapes.kqx >/dev/null 2>&1
+koloq-prof run --heap --quiet -o h1.kqprof shapes.kqx >/dev/null 2>&1
 koloq-prof report --heap h1.kqprof >h1.out 2>&1
 check "run --heap: the peak's types, the kept boxes and their array's buffer first" sh -c "grep -q '^=== live objects at the peak' h1.out && sed -n '/^=== live objects/,\$p' h1.out | sed -n 3,4p | grep -q '  Box$' && sed -n '/^=== live objects/,\$p' h1.out | sed -n 3,4p | grep -q '  \\[Box buffer\\]$'"
 check "report: the heap section in the full report" sh -c "koloq-prof report h1.kqprof | grep -q '^=== heap ===$'"
 # an array of structs at the peak: the buffer of its elements is named the struct's buffer, and
 # no row of the census calls it one Point
-koloq-prof run --heap --quiet --out hb.kqprof buffers.kqx >/dev/null 2>&1
+koloq-prof run --heap --quiet -o hb.kqprof buffers.kqx >/dev/null 2>&1
 koloq-prof report --heap hb.kqprof >hb.out 2>&1
 check "run --heap: an array's element buffer named the struct's buffer" sh -c "sed -n '/^=== live objects/,/^$/p' hb.out | grep -Eq '^ +[0-9.]+ +[0-9.]+% +1  \\[Point buffer\\]$'"
 check "run --heap: no row of the census names the buffer a Point" sh -c "! sed -n '/^=== live objects/,/^$/p' hb.out | grep -Eq '  Point$'"
@@ -175,17 +175,17 @@ koloq-prof export --format chrome -o h1.json h1.kqprof
 check "export chrome: the heap as counters, without a timeline" sh -c "kqvm --heap-size 512M check_speedscope.kqx --chrome h1.json | grep -Eq '^0 spans, [1-9][0-9]* counters$'"
 # sampled allocations: every 4096 bytes, the stack and the line charged -- retained and garbage
 # make nearly all of them, garbage's array literal its own line
-koloq-prof run --alloc-bytes 4096 --quiet --out a1.kqprof shapes.kqx >/dev/null 2>&1
+koloq-prof run --alloc-bytes 4096 --quiet -o a1.kqprof shapes.kqx >/dev/null 2>&1
 check "run --alloc-bytes: the interval in the file" grep -q '"alloc_sample_bytes":4096' a1.kqprof
 koloq-prof report --sort alloc --top 2 a1.kqprof >a1.out 2>&1
 check "report --sort alloc: retained and garbage the first two" sh -c "sed -n '/^=== functions by allocated bytes/,/^\$/p' a1.out | sed -n '3,4p' | grep -c -E '  (retained|garbage)\$' | grep -q '^2\$'"
 koloq-prof report --lines --sort alloc --top 3 a1.kqprof >a2.out 2>&1
 check "report --lines --sort alloc: garbage's array literal among the first three" grep -q 'shapes.kq:59  var a : array<int32> = \[i, i + 1, i + 2\]$' a2.out
 # where the live objects at the peak were born: the kept boxes, at retained's append
-koloq-prof run --heap --alloc-bytes 4096 --quiet --out b1.kqprof shapes.kqx >/dev/null 2>&1
+koloq-prof run --heap --alloc-bytes 4096 --quiet -o b1.kqprof shapes.kqx >/dev/null 2>&1
 koloq-prof report --heap b1.kqprof >b1.out 2>&1
 check "run --heap sampled: the boxes born at retained's append first" sh -c "sed -n '/^=== where the live objects/,\$p' b1.out | sed -n 3p | grep -Eq '  retained  shapes.kq:48$'"
-check "run --heap --instrument: no birthplace, said so" sh -c "koloq-prof run --heap --instrument --quiet --out b2.kqprof shapes.kqx >/dev/null 2>&1; koloq-prof report --heap b2.kqprof | grep -q 'where they were born: profile sampled'"
+check "run --heap --instrument: no birthplace, said so" sh -c "koloq-prof run --heap --instrument --quiet -o b2.kqprof shapes.kqx >/dev/null 2>&1; koloq-prof report --heap b2.kqprof | grep -q 'where they were born: profile sampled'"
 # pprof with the allocations, and the lines as a flat pprof profile (go tool pprof -lines)
 koloq-prof export --format pprof -o a1.pb.gz a1.kqprof
 check "export pprof: the allocation values (alloc_space)" sh -c "gzip -dc a1.pb.gz | grep -aq alloc_space"
@@ -201,18 +201,18 @@ check "run --period with --instrument refused (status 2)" test $? -eq 2
 
 # the frozen region: its blocks, their types, each freeze's site -- the table frozen once by
 # build_table first, freeze_small's 50 small ones next, each a block of whole pages
-koloq-prof run --quiet --out f1.kqprof freezes.kqx >/dev/null 2>&1
+koloq-prof run --quiet -o f1.kqprof freezes.kqx >/dev/null 2>&1
 check "frozen: the region in the file, 51 blocks" grep -q '"frozen":{"reserved_bytes":[0-9]*,"used_bytes":[0-9]*,"blocks":51,' f1.kqprof
 koloq-prof report --heap f1.kqprof >f1.out 2>&1
 check "report --heap: the frozen region's types, the boxes first" sh -c "sed -n '/^=== frozen region/,\$p' f1.out | sed -n 6p | grep -Eq ' 2001  Box$'"
 check "report --heap sampled: build_table's freeze first, at its line" sh -c "sed -n '/^=== where the values were frozen/,\$p' f1.out | sed -n 3p | grep -Eq ' 1  build_table  freezes.kq:28$'"
 check "report --heap: freeze_small's 50 freezes" grep -Eq ' 50  freeze_small  freezes.kq:33$' f1.out
-check "report: the frozen region in the full report, instrumented" sh -c "koloq-prof run --instrument --quiet --out f2.kqprof freezes.kqx >/dev/null 2>&1; koloq-prof report f2.kqprof | grep -q '^=== frozen region ===$'"
+check "report: the frozen region in the full report, instrumented" sh -c "koloq-prof run --instrument --quiet -o f2.kqprof freezes.kqx >/dev/null 2>&1; koloq-prof report f2.kqprof | grep -q '^=== frozen region ===$'"
 check "frozen: no region without a freeze" sh -c "! grep -q '\"frozen\":' p1.kqprof"
 
 # waits: a native's sample split into its work and its wait, the thread's CPU time telling
 # them apart; the wait under its native, out of the self time table and of self+nat
-koloq-prof run --out w1.kqprof waits.kqx >/dev/null 2>w1.err
+koloq-prof run -o w1.kqprof waits.kqx >/dev/null 2>w1.err
 koloq-prof export --format folded -o w1.txt w1.kqprof >/dev/null 2>&1
 check "wait: the sleep under its native, named" grep -Eq '^main;time_sleep;\[native sys_sleep\];\[wait sys_sleep\] [0-9]+$' w1.txt
 check "wait: its share in the head" grep -Eq '^\(of which waiting in natives: 0\.[0-9]+ s, [0-9.]+ %' w1.err
@@ -221,11 +221,11 @@ check "wait: out of time_sleep's self+nat (under 100 ms of a 300 ms sleep)" sh -
 
 # the window: started paused, only what runs between __profile_resume and __profile_pause is
 # counted; started as usual, what runs before it too; stopped by SIGTERM, the profile written
-KQVM_PROFILE_START=paused koloq-prof run --instrument --top 0 --quiet --out win1.kqprof windows.kqx >/dev/null 2>&1
+KQVM_PROFILE_START=paused koloq-prof run --instrument --top 0 --quiet -o win1.kqprof windows.kqx >/dev/null 2>&1
 koloq-prof report --top 0 win1.kqprof >win1.out 2>&1
 check "window: inside counted" grep -Eq '  inside$' win1.out
 check "window: before and after not counted" sh -c "! grep -Eq '  (before|after)$' win1.out"
-koloq-prof run --instrument --top 0 --quiet --out win2.kqprof windows.kqx >/dev/null 2>&1
+koloq-prof run --instrument --top 0 --quiet -o win2.kqprof windows.kqx >/dev/null 2>&1
 koloq-prof report --top 0 win2.kqprof >win2.out 2>&1
 check "window: started as usual, before counted, after not" sh -c "grep -Eq '  before$' win2.out && ! grep -Eq '  after$' win2.out"
 case "$(uname -s)" in
@@ -254,14 +254,14 @@ check "an unknown command (status 2)" test $? -eq 2
 koloq-prof run --help >help.out 2>&1
 check "run --help: the command's usage (status 0)" sh -c "test $? -eq 0 && grep -q '^usage: koloq-prof run ' help.out"
 koloq-prof report -o r.txt p1.kqprof >/dev/null 2>refused.err
-check "report -o: refused, not ignored (status 2)" sh -c "test $? -eq 2 && grep -q -e '--out does not apply to report' refused.err"
+check "report -o: refused, not ignored (status 2)" sh -c "test $? -eq 2 && grep -q -e '--output does not apply to report' refused.err"
 koloq-prof diff --heap p1.kqprof p1.kqprof >/dev/null 2>refused.err
 check "diff --heap: refused (status 2)" sh -c "test $? -eq 2 && grep -q -e '--heap does not apply to diff' refused.err"
 koloq-prof export --format folded --lines -o x.folded p1.kqprof >/dev/null 2>refused.err
 check "export --lines outside pprof: refused (status 2)" sh -c "test $? -eq 2 && grep -q -e '--lines applies to the pprof export only' refused.err"
-koloq-prof run --instrument --alloc-bytes 4096 --quiet --out x.kqprof shapes.kqx >/dev/null 2>refused.err
+koloq-prof run --instrument --alloc-bytes 4096 --quiet -o x.kqprof shapes.kqx >/dev/null 2>refused.err
 check "run --alloc-bytes with --instrument: refused (status 2)" sh -c "test $? -eq 2 && grep -q 'does not go with --instrument' refused.err"
-koloq-prof run --source-root src --quiet --out x.kqprof shapes.kqx >/dev/null 2>refused.err
+koloq-prof run --source-root src --quiet -o x.kqprof shapes.kqx >/dev/null 2>refused.err
 check "run --source-root without a package: refused (status 2)" sh -c "test $? -eq 2 && grep -q 'needs <package>=<dir>' refused.err"
 koloq-prof >noarg.out 2>noarg.err
 check "no argument: the usage on the standard error (status 2)" sh -c "test $? -eq 2 && test ! -s noarg.out && grep -q '^usage' noarg.err"

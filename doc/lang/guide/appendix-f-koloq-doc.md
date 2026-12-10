@@ -68,14 +68,14 @@ When `koloq.docs.baseUrl` is configured in the LSP client, hover responses inclu
 Generate documentation from one or more `.kq` files.
 
 ```bash
-koloq-doc build <path> --format <md|html> --out <DIR> [--private] [--package <NAME>] [--version <VER>] [--doc-dir <DIR>]
+koloq-doc build <path> --format <md|html> -d <DIR> [--private] [--name <NAME>] [--version <VER>] [--doc-dir <DIR>]
             [--ancestor <NAME> <URL>]... [--link <PACKAGE> <URL>]... [--css <FILE>]
 ```
 
 `koloq-doc` is a native tool, installed with the others by `build/build.sh tools`
 (`toolchain/tools/kqdoc/`, on the `kqtc.doc` library). An
-option may be written `--name=value`, or shortened to any unambiguous prefix of its
-name (`--pack`); a usage error exits with status 2.
+option may be written `--name=value`, always in full: the beginning of a name (`--pri`)
+is refused with the names it begins; a usage error exits with status 2.
 
 #### Arguments
 
@@ -83,14 +83,14 @@ name (`--pack`); a usage error exits with status 2.
 |----------|-------------|
 | `path` | A single `.kq` file or a directory (all top-level `.kq` files are processed together; each sub-directory holding `.kq` files is a sub-module, listed in the index and documented by a site of its own, built separately; `doc`, `assets`, `tests`, `target`, `build` and the names starting with `.` or `_` are not sub-modules) |
 | `--format` | Output format: `md` (default) or `html` |
-| `--out` | Output directory (default: `docs/`) |
+| `-d`, `--out-dir` | Output directory (default: `docs/`) |
 | `--private` | Include non-exported symbols in the documentation |
-| `--package` | Package name written into the index page (e.g., `std.math`) |
+| `--name` | Package name written into the index page (e.g., `std.math`) |
 | `--version` | Version string written into the IR (e.g., `1.2.0`) |
 | `--doc-dir` | HTML only: directory containing narrative Markdown articles (default: `doc/`, from the current directory) |
-| `--ancestor <NAME> <URL>` | HTML only, repeatable: a leading breadcrumb crumb on every page, linking to an enclosing site at *URL* (relative to `--out`), outermost first. |
+| `--ancestor <NAME> <URL>` | HTML only, repeatable: a leading breadcrumb crumb on every page, linking to an enclosing site at *URL* (relative to `--out-dir`), outermost first. |
 | `--css <FILE>` | HTML only: a stylesheet written as `assets/koloq_doc.css` in place of the default theme (the theme when the file is missing or empty). |
-| `--link <PACKAGE> <URL>` | HTML only, repeatable: link `PACKAGE.Type` in signatures and `@see PACKAGE.Symbol` references to that symbol's page in another package's koloq-doc site at *URL* (relative to `--out`), found through that site's `search-index.json`. Used by `koloq doc` to link the packages of a project together. |
+| `--link <PACKAGE> <URL>` | HTML only, repeatable: link `PACKAGE.Type` in signatures and `@see PACKAGE.Symbol` references to that symbol's page in another package's koloq-doc site at *URL* (relative to `--out-dir`), found through that site's `search-index.json`. Used by `koloq doc` to link the packages of a project together. |
 
 #### Messages and exit status
 
@@ -107,19 +107,19 @@ name (`--pack`); a usage error exits with status 2.
 Generate Markdown documentation for a single file:
 
 ```bash
-koloq-doc build src/math.kq --format md --out docs/md
+koloq-doc build src/math.kq --format md -d docs/md
 ```
 
 Generate HTML documentation for a whole package:
 
 ```bash
-koloq-doc build src/ --format html --out docs/html --package std.math --version 1.0.0
+koloq-doc build src/ --format html -d docs/html --name std.math --version 1.0.0
 ```
 
 Include private symbols:
 
 ```bash
-koloq-doc build src/ --format html --out docs --private
+koloq-doc build src/ --format html -d docs --private
 ```
 
 ### `koloq-doc markdown`
@@ -129,12 +129,12 @@ zip, the development kit's **Markdown archive**, read by the MCP server `koloq-m
 (`doc/tools/spec/koloq-mcp/`, 2.21).
 
 ```bash
-koloq-doc markdown --out <FILE> [--repo <DIR>]
+koloq-doc markdown -o <FILE> [--repo <DIR>]
 ```
 
 | Argument | Description |
 |----------|-------------|
-| `--out` | The zip to write; `build/build_doc.sh` writes `$KOLOQ_STD_DOC/koloq-doc-md.zip` |
+| `-o`, `--output` | The zip to write; `build/build_doc.sh` writes `$KOLOQ_STD_DOC/koloq-doc-md.zip` |
 | `--repo` | The Koloq repository (default: `.`) |
 
 - The `.md` files directly in `doc/lang/guide/` and `doc/lang/spec/` are packed, sorted by
@@ -143,8 +143,8 @@ koloq-doc markdown --out <FILE> [--repo <DIR>]
 - Every entry of the zip has one fixed time, so the archive is the same bytes at every
   build: `SOURCE_DATE_EPOCH` (seconds) when it is set, else 1980-01-01 00:00 UTC.
 - A missing `doc/lang/guide` or `doc/lang/spec` under `--repo` is an error (status 1), and
-  nothing is written; a usage error exits with status 2. An option may be shortened to an
-  unambiguous prefix of its name (`--ou`), as in `build` and `guides`.
+  nothing is written; a usage error exits with status 2. An option is written in full, as in `build` and
+  `guides`.
 
 ### `koloq-doc guides`
 
@@ -154,12 +154,12 @@ the binary formats) from the sources of the repository; the API reference beside
 is `koloq-doc build`'s. `build/build_doc.sh` runs it.
 
 ```bash
-koloq-doc guides --out <DIR> [--repo <DIR>] [--no-highlight]
+koloq-doc guides -d <DIR> [--repo <DIR>] [--no-highlight]
 ```
 
 | Argument | Description |
 |----------|-------------|
-| `--out` | The root directory of the documentation (required) |
+| `-d`, `--out-dir` | The root directory of the documentation (required) |
 | `--repo` | The Koloq repository (default: `.`) |
 | `--no-highlight` | Escape the code blocks without highlighting them |
 
@@ -276,7 +276,7 @@ Articles can reference symbols using bare `[Name]` links. koloq-doc resolves the
 Use `--doc-dir` to specify the articles directory:
 
 ```bash
-koloq-doc build src/ --format html --out docs --package std.math --doc-dir doc
+koloq-doc build src/ --format html -d docs --name std.math --doc-dir doc
 ```
 
 If the directory does not exist, no articles are generated (no error).
@@ -384,7 +384,7 @@ export fn add(a : int32, b : int32) -> int32 {
 Generate HTML documentation:
 
 ```bash
-koloq-doc build math.kq --format html --out docs
+koloq-doc build math.kq --format html -d docs
 ```
 
 Output includes `docs/add.html` with:
@@ -408,7 +408,7 @@ std/math/
 Generate package documentation:
 
 ```bash
-koloq-doc build std/math/ --format html --out docs/std.math --package std.math --version 1.0.0
+koloq-doc build std/math/ --format html -d docs/std.math --name std.math --version 1.0.0
 ```
 
 The output `docs/std.math/` contains a complete reference site for the package.

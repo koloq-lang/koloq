@@ -68,7 +68,7 @@ directory, and the `runtime/` directory of a package.
    | `test-profiles/` | `koloq test --prof`: a profile per test, `<name>.kqprof` (a `/` of the name `__`) |
 
    `koloq doc` writes into `<target>/doc/`, and `koloq pack` into `<target>/pack/` (unless
-   `--out`, 6.25), without a profile level; the keys of the
+   `-d`, 6.25), without a profile level; the keys of the
    `before` build steps, which do not depend on the profile, are in
    `<target>/.fingerprint/<package>.before` (6.11), and the tools the build steps last
    ran in `<target>/.fingerprint/tools` (6.11). `.kqc-cache/` is the compilation cache;
@@ -88,7 +88,7 @@ directory, and the `runtime/` directory of a package.
    ignored; a subdirectory, a symbolic link or any other file is an error.
 2. Each file is read with the rules the virtual machine applies; an error names the file and,
    when the VM's message gives one, its line: `<file>:<line>:1: <package>: <detail>` (1.5,
-   the file's path absolute), a `diagnostic` event with `--message-format json` (6.10).
+   the file's path absolute), a `diagnostic` event with `--json` (6.10).
    A class described twice in the graph is an error.
 3. At each build, `<target>/<profile>/runtime/` is rebuilt: `runtime/<package>/` holds
    each package's descriptors and, for the program, its `runtime.toml`; `artifacts.toml`

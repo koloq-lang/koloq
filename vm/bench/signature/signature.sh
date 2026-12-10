@@ -552,7 +552,7 @@ m6() {
     local nxprof="$KOLOQ_STD_BIN/koloq-prof$EXE" nxe="$KOLOQ_STD_BIN/kqx/kqc.kqx" d="$WORK/m6"
     [ -x "$nxprof" ] || { md "(no $nxprof)"; return; }
     rm -rf "$d" && mkdir -p "$d"
-    (cd "$REPO/std" && "$nxprof" run --quiet --out "$OUT/nxc_encoding.kqprof" \
+    (cd "$REPO/std" && "$nxprof" run --quiet -o "$OUT/nxc_encoding.kqprof" \
         --vm-arg --heap-size --vm-arg 2G --vm-arg --workers --vm-arg 1 "$nxe" -- \
         encoding -f -d "$d" -c "$d/cache" -l "$KOLOQ_STD_LIB" --kqs encoding.kqs >"$d/run.out" 2>&1) ||
         { md "(the profiled run failed: $d/run.out)"; return; }

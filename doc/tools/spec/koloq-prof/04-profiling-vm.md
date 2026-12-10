@@ -9,7 +9,7 @@ variables below; they are also for direct use.
 
 | Variable | `koloq-prof run` | Meaning |
 |---|---|---|
-| `KQVM_PROFILE_JSON=<file>` | `--out` | write the profile file (chapter 3) there |
+| `KQVM_PROFILE_JSON=<file>` | `--output` | write the profile file (chapter 3) there |
 | `KQVM_PROFILE_MODE=sampled` | the default | sample (4.2); without it `kqvm-prof` instruments every call |
 | `KQVM_PROFILE_PERIOD_US=<us>` | `--period` | the sampling period (500; at least 10) |
 | `KQVM_PROFILE_ALLOC_BYTES=<n>` | `--alloc-bytes` | the mean bytes between two allocation samples (262144; at least 1024) |

@@ -189,8 +189,8 @@ def real_load(name, build_dir):
         # koloq-doc on one module of the standard library: parsing, Markdown, HTML.
         src = REPO / "impl" / "koloq" / "lib" / "std" / "encoding"
         return Load(tool_nxe("koloq-doc"), ["--heap-size", "1G"],
-                    lambda out: ["build", str(src), "--format", "html", "--out", str(out / "site"),
-                                 "--package", "encoding", "--version", "1.0"], result="site/")
+                    lambda out: ["build", str(src), "--format", "html", "--out-dir", str(out / "site"),
+                                 "--name", "encoding", "--version", "1.0"], result="site/")
     if name == "real_toml":
         nxe = run_bench.build_nxe("real_toml", build_dir)
         lock = REPO / "doc" / "lang" / "demo" / "koloq.lock"

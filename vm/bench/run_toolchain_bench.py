@@ -250,8 +250,8 @@ def bench_nxdoc(work: Path, runs: int):
     rows = {}
     for side, cmd in (("python", [sys.executable, "-m", "koloq.nxdoc.cli"]), ("native", [str(native)])):
         out = work / f"nxdoc_{side}"
-        rows[side], _ = timed([*cmd, "build", str(src), "--format", "html", "--out", str(out),
-                               "--package", "encoding", "--version", "1.0"], runs)
+        rows[side], _ = timed([*cmd, "build", str(src), "--format", "html", "--out-dir", str(out),
+                               "--name", "encoding", "--version", "1.0"], runs)
     ok, detail = same_tree_deep(work / "nxdoc_python", work / "nxdoc_native")
     if not ok:
         die(f"koloq-doc encoding: outputs differ ({detail}) -- not a speed measurement")

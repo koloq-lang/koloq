@@ -1280,7 +1280,7 @@ fini = "on_unload"          # …and when unloaded
 `warn-doc` is `kqc --warn-doc` for the package: `basic` reports a `@param` that names
 no parameter, a `@returns` without result; `strict` also a missing summary or an
 undocumented parameter or result. The warnings show with `-v` (or as `diagnostic`
-events with `--message-format json`); they never fail a build. A profile's `warn-doc`
+events with `--json`); they never fail a build. A profile's `warn-doc`
 wins over `[compile]`'s.
 
 `[link]` goes to what links the package: `kqc` for Koloq sources, `kql` for a package
@@ -1621,7 +1621,7 @@ the compiler runs inside koloq, the default, or as an `kqc` process; default
 | `--target-dir <dir>` | `target/` | Where output goes ([`[build]`](#build-layout)). |
 | `--no-implicit-libs` | | Don't link the standard library implicitly: for building the standard library itself, or with no standard library installed. |
 | `--from-source` | | Compile every package from its sources, never from a `.kqp` of the index ([Built packages](#built-packages-kqp)). |
-| `--message-format human\|json` | `human` | How the build reports (see [Maintenance and diagnostics](#maintenance-and-diagnostics)). |
+| `--json` | | Report the build as JSON events (see [Maintenance and diagnostics](#maintenance-and-diagnostics)). |
 
 `release`, `pack`, `profile`, `openrpc` and `contract` take these options too.
 
@@ -1720,7 +1720,7 @@ the program inherits the rest of the environment —, plus `source_roots`: the d
 each package's sources, by package name. A debugger passes it as `sourceRoots` when it
 launches the program, to show the source of every frame, the dependencies' included.
 
-**`koloq profile [--instrument] [--heap] [--out <file>] [-- <args>]`** builds, then runs the
+**`koloq profile [--instrument] [--heap] [-o <file>] [-- <args>]`** builds, then runs the
 program as `koloq run` would, under the profiler `koloq-prof` ([Appendix L](appendix-l-koloq-prof.md)),
 and writes its profile to `target/<profile>/<package>.kqprof`. The profile keeps each
 package's source directory, so `koloq-prof report --lines` and `koloq-prof annotate` show the source of
@@ -1898,8 +1898,8 @@ library the lock records is still there, unchanged (`global`), and that the skil
 every problem found and exits with 1 if there is any. `--json` lists them as objects
 (`kind`, `message`), for editors and scripts.
 
-**`--message-format json`** on `build`, `run` and `test` turns the progress lines and the
-errors into one JSON event per line on stderr — `compiling`, `diagnostic` (each of kqc's,
+**`--json`** on `build`, `run`, `test` and the other commands that build turns the
+progress lines and the errors into one JSON event per line on stderr — `compiling`, `diagnostic` (each of kqc's,
 warnings included, and a manifest error with its position), `artifact`, `finished` —
 for editors; a program's output stays on stdout.
 
@@ -1970,11 +1970,10 @@ run it inside the member (`core/v0.2.0`); the workspace's lock is updated and
 committed with it.
 
 **`koloq pack`** makes the [built package](#built-packages-kqp) of the package,
-`target/pack/<name>-<version>.kqp` (`--out <dir>` elsewhere), in `release` unless
+`target/pack/<name>-<version>.kqp` (`-d <dir>` elsewhere), in `release` unless
 `--profile` or `--debug` says otherwise; `--with-sources` adds the sources. A package that
 builds a library cannot be packed with a `path` dependency, a `.kqp` dependency named by
-a file, or a global library: whoever uses it could not resolve them. `--message-format
-json` reports the archive as an `artifact` event.
+a file, or a global library: whoever uses it could not resolve them. `--json` reports the archive as an `artifact` event.
 
 `--sign <key>` signs it (`koloq key new <file>` makes a key, `koloq key info <file>`
 prints its public key, `--pem` as a PEM block; [Built packages](#built-packages-kqp), *Trust*). **`koloq
@@ -1986,7 +1985,7 @@ checks it without rebuilding.
 archive and adds it to the index entry ([G.9](#g9-publishing-to-a-package-index)).
 `--upload <target>` says where; a repository on GitHub needs nothing.
 
-**`koloq openrpc [--out <file>]`** writes the OpenRPC 1.3.2 document of the package's actor
+**`koloq openrpc [-o <file>]`** writes the OpenRPC 1.3.2 document of the package's actor
 interfaces, from its schema files (`schemas = true`): one method per message, named
 `<interface>#<message>` -- a caller puts the URL of an actor in place of the interface --,
 with its parameters, its result (none for a message sent without waiting), and its
@@ -2117,7 +2116,7 @@ koloq publish --repo https://github.com/you/greetings --tag v0.1.0 \
 `publish` downloads the tag the way a consumer would, checks the package name and
 that the tag matches the manifest's version, refuses a version already published
 (an entry never changes once published), and prepares a commit adding the entry,
-in a clone of the index left in `.koloq/publish/` (or `--out <dir>`), **without
+in a clone of the index left in `.koloq/publish/` (or `-d <dir>`), **without
 pushing**. Review it, then push it, or run `publish` again with `--push`. Nothing
 is visible to anyone, you included, before the push. For a package in a monorepo,
 add `--subdir libs/greetings`.
@@ -2362,7 +2361,7 @@ The official index fills `mirror` itself. For a private index, make the archive 
 it by hand:
 
 ```bash
-koloq index mirror-archive zlog 1.4.0 --index acme --out zlog-1.4.0-src.tar.gz
+koloq index mirror-archive zlog 1.4.0 --index acme -o zlog-1.4.0-src.tar.gz
 #   sha256:9b1e…  (the archive)
 #   kqsum2:51c0…  (its files: the version's checksum)
 ```

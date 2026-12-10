@@ -267,7 +267,7 @@ if [ "$RUNTIME" = 0 ] && [ "$NXP" = 1 ]; then
     mkdir -p "$OUT/kqp"
     for nxe in "$KIT"/bin/kqx/*.kqx; do
         tool="$(basename "$nxe" .kqx)"
-        "$KOLOQ_STD_BIN/koloq$EXE" pack -C "$REPO/toolchain" -p "$tool" --profile debug --out "$OUT/kqp" \
+        "$KOLOQ_STD_BIN/koloq$EXE" pack -C "$REPO/toolchain" -p "$tool" --profile debug -d "$OUT/kqp" \
             >"$OUT/kqp/$tool.log" 2>&1 || { echo "dist: FAILED: koloq pack $tool:" >&2; tail -5 "$OUT/kqp/$tool.log" >&2; exit 1; }
         kqp="$(ls "$OUT/kqp/$tool"-*.kqp 2>/dev/null | head -1)"
         [ -n "$kqp" ] && tar -xzOf "$kqp" "bin/$tool.kqx" | cmp -s - "$nxe" ||

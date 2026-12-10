@@ -69,20 +69,21 @@ geo="$DOC/sites/geo"
 none="--doc-dir $DOC/sites/no-such-dir"
 cat >"$WORK/jobs" <<EOF
 samples md $DOC/samples --format md --private
-signatures md $DOC/samples/signatures.kq --format md --package signatures
+signatures md $DOC/samples/signatures.kq --format md --name signatures
 shapes md $geo/shapes/shapes.kq --format md
-geo md $geo --format md --package geo
+geo md $geo --format md --name geo
 geo-private md $geo --format md --private --version 2.0
 broken md $DOC/sites/broken --format md
 samples html $DOC/samples --format html --private $none
-signatures html $DOC/samples/signatures.kq --format html --package signatures $none
+signatures html $DOC/samples/signatures.kq --format html --name signatures $none
 shapes html $geo/shapes/shapes.kq --format html $none
-geo html $geo --format html --package geo $none
+geo html $geo --format html --name geo $none
 geo-private html $geo --format html --private --version 2.0 $none
 broken html $DOC/sites/broken --format html $none
-geo-full html $geo --format html --package geo --version 1.0 --private --doc-dir $geo/doc --ancestor Root ../index.html --ancestor Parent&<x> ./up.html --link geometry $DOC/sites/linked --link missing /no-such-site --css $DOC/sites/custom.css
+geo-full html $geo --format html --name geo --version 1.0 --private --doc-dir $geo/doc --ancestor Root ../index.html --ancestor Parent&<x> ./up.html --link geometry $DOC/sites/linked --link missing /no-such-site --css $DOC/sites/custom.css
 geo-no-css html $geo --format html --doc-dir $geo/doc --css $DOC/sites/no-such.css
-geo-short-forms html $geo --form=html --pack=geo --doc-d=$geo/doc --priv
+geo-inline html $geo --format=html --name=geo --doc-dir=$geo/doc --private
+geo-begun html $geo --form=html
 empty md $DOC/sites/empty --format md
 nofiles md $DOC/sites/nofiles --format md
 missing md $DOC/sites/no-such-path --format md
@@ -92,7 +93,7 @@ while read -r name format args; do
     out="$WORK/out/$format-$name"
     rec="$NOW/sites/$format-$name.txt"
     # shellcheck disable=SC2086
-    "$BIN/koloq-doc" build $args --out "$out" >"$WORK/stdout" 2>&1
+    "$BIN/koloq-doc" build $args -d "$out" >"$WORK/stdout" 2>&1
     status=$?
     {
         echo "koloq-doc build $args"
@@ -124,7 +125,7 @@ while read -r name args; do
         "$BIN/koloq-doc" markdown --repo "$DOC/archive" >"$WORK/stdout" 2>&1
     else
         # shellcheck disable=SC2086
-        "$BIN/koloq-doc" markdown $args --out "$zip" >"$WORK/stdout" 2>&1
+        "$BIN/koloq-doc" markdown $args -o "$zip" >"$WORK/stdout" 2>&1
     fi
     status=$?
     {

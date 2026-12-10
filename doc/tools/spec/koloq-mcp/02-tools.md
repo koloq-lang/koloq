@@ -259,7 +259,7 @@ build.
 9. A file that passes this check can still fail a build — at link time, or through
    another file that uses it: the build (no `file`) remains the proof.
 
-*Implementation: the build is `koloq build --message-format json --locked`, its events read on standard error; a diagnostic of a build is the object koloq gives (koloq specification 6.10: its span, `notes` and `suggestion`), the close names of 3.2 rule 4 added when its `suggestion` is empty. With `file`, the package's other modules and the dependencies are read from their libraries as last built (`target/`, the store), as the editor reads them, not from their sources: an import of one never built is `KQC-E301`, with an `errors` entry that says to build the project once (rules 6 and 8). A project without `koloq.lock` (a package just created) builds only after `koloq lock` (rule 1).*
+*Implementation: the build is `koloq build --json --locked`, its events read on standard error; a diagnostic of a build is the object koloq gives (koloq specification 6.10: its span, `notes` and `suggestion`), the close names of 3.2 rule 4 added when its `suggestion` is empty. With `file`, the package's other modules and the dependencies are read from their libraries as last built (`target/`, the store), as the editor reads them, not from their sources: an import of one never built is `KQC-E301`, with an `errors` entry that says to build the project once (rules 6 and 8). A project without `koloq.lock` (a package just created) builds only after `koloq lock` (rule 1).*
 
 ## 2.8 `koloq_test`
 
@@ -455,7 +455,7 @@ produced.
 1. The build is the one of `koloq_check_project` (2.7): its rules 1 to 5 hold, the lock
    included. `koloq_check_project` answers "does it compile"; `koloq_build` also builds with
    the profile asked and gives the artifacts.
-2. `artifacts` are the `artifact` events of `koloq build --message-format json` (koloq
+2. `artifacts` are the `artifact` events of `koloq build --json` (koloq
    specification, 6.10), in their order, each `path` relative to the project root. A
    build that fails has the artifacts built before the failure.
 3. Under `--read-only` the tool stays: a build writes in the target directory only, never

@@ -43,7 +43,7 @@ mkdir -p "$NOW" "$WORK/doc-fixture" "$WORK/doc-none" "$WORK/cwd"
 mkdir -p "$WORK/doc-fixture/skills/koloq-demo"
 printf -- '---\nname: koloq-demo\ndescription: A demo skill. It says hello.\n---\n\n# Demo\n\nSay hello.\n' >"$WORK/doc-fixture/skills/koloq-demo/SKILL.md"
 
-if ! "$BIN/koloq-doc" markdown --repo "$HERE/../doc/archive" --out "$WORK/doc-fixture/koloq-doc-md.zip" >/dev/null; then
+if ! "$BIN/koloq-doc" markdown --repo "$HERE/../doc/archive" -o "$WORK/doc-fixture/koloq-doc-md.zip" >/dev/null; then
     echo "cannot build the fixture archive"; exit 1
 fi
 

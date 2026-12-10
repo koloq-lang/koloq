@@ -81,7 +81,7 @@ do_pack() {
         case " $tools " in *" $tool "*) ;; *) tools="$tools $tool" ;; esac
     done
     for tool in $tools; do
-        "$KOLOQ_STD_BIN/koloq" pack -C "$REPO/toolchain" -p "$tool" --profile debug --out "$out" >"$work/pack-$tool.log" 2>&1 ||
+        "$KOLOQ_STD_BIN/koloq" pack -C "$REPO/toolchain" -p "$tool" --profile debug -d "$out" >"$work/pack-$tool.log" 2>&1 ||
             { cat "$work/pack-$tool.log" >&2; echo "seed.sh: koloq pack $tool failed" >&2; exit 1; }
         kqp="$out/$tool-$version-debug.kqp"
         mkdir -p "$work/packed"

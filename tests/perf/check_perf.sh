@@ -46,7 +46,7 @@ count() {
     shift 3
     mkdir -p "$dir"
     [ "$input" = - ] && input=/dev/null
-    if ! (cd "$dir" && koloq-prof run --instrument --vm-arg --heap-size --vm-arg 2G --out "$dir.kqprof" \
+    if ! (cd "$dir" && koloq-prof run --instrument --vm-arg --heap-size --vm-arg 2G -o "$dir.kqprof" \
             "$BIN/kqx/$nxe.kqx" -- "$@" <"$input" >"$dir.log" 2>&1); then
         echo "perf: FAILED: $name: the run failed ($(tail -1 "$dir.log" | cut -c1-200))"
         status=1
@@ -67,7 +67,7 @@ for m in collections regex datetime; do
     count "nxc_$m" - kqc -s "$STD" -f -d "$out" -c "$out/cache" -l "$LIB" --kqs "$m.kqs" "$STD/$m"
 done
 count nxrepl_session "$HERE/repl_session.txt" kqrepl
-count nxdoc_tui - kqdoc build --format html --out "$WORK/run/nxdoc_tui.out" "$STD/tui"
+count nxdoc_tui - kqdoc build --format html -d "$WORK/run/nxdoc_tui.out" "$STD/tui"
 cp -R "$HERE/pkg" "$WORK/pkg"
 count nxpkg_build - koloq build --manifest-path "$WORK/pkg/koloq.toml"
 

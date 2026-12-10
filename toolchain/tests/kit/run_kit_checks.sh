@@ -138,7 +138,7 @@ check "koloq test" "1 passed, 0 failed" bash -c 'cd kitdemo && koloq test'
 check "koloq run" "Hello, world!" bash -c 'cd kitdemo && koloq run'
 check "koloq-repl --json" '"value":"42"' bash -c 'printf "%s\n" "{\"id\": 1, \"entry\": \"41 + 1\"}" | koloq-repl --json'
 check "koloq-mcp initialize, tools/list" '"id":2' bash -c 'koloq-mcp --no-project < mcp.jsonl'
-check "koloq-doc build" "name_of_e_acute" bash -c 'koloq-doc build --format md --out site names.kq >/dev/null && cat site/*.md site/*/*.md 2>/dev/null'
+check "koloq-doc build" "name_of_e_acute" bash -c 'koloq-doc build --format md -d site names.kq >/dev/null && cat site/*.md site/*/*.md 2>/dev/null'
 check "koloq skills list" "koloq-" koloq skills list
 if [ "$WINDOWS" = 0 ]; then
     mkdir -p "$WORK/links" && ln -s "$KIT/bin/kqc" "$WORK/links/kqc"
@@ -154,7 +154,7 @@ runtime_checks() {
 KIT="$1"
 [ -z "${KOLOQ_STD_BIN:-}" ] && { echo "FAILED kit: the runtime's program and application need an active development environment"; FAILED=$((FAILED + 1)); return; }
 (cd "$WORK/run" && export KOLOQ_HOME="$WORK/home/.koloq" && kqc names.kq --kqx rtnames.kqx -d rt &&
-    koloq new rtdemo && cd rtdemo && koloq pack --release --out "$WORK/run/rt") >"$WORK/rt-build.log" 2>&1 ||
+    koloq new rtdemo && cd rtdemo && koloq pack --release -d "$WORK/run/rt") >"$WORK/rt-build.log" 2>&1 ||
     { echo "FAILED kit: cannot build the runtime's program and application:"; tail -15 "$WORK/rt-build.log" | sed 's/^/    /'
       FAILED=$((FAILED + 1)); return; }
 check "runtime: kqvm --version" "kqvm " kqvm --version
@@ -186,7 +186,7 @@ fn main() {
     io.println(rtlib.name(233) + " | " + zone.name() + " | " + format.format_date(datetime.Date(2026, 7, 4)))
 }
 NX
-    (cd "$app" && export KOLOQ_HOME="$WORK/home/.koloq" && koloq pack --release --out "$WORK/run/rt") >"$WORK/rtdata.log" 2>&1
+    (cd "$app" && export KOLOQ_HOME="$WORK/home/.koloq" && koloq pack --release -d "$WORK/run/rt") >"$WORK/rtdata.log" 2>&1
 }
 
 # install_sh_checks <label> <kit dir>: the kit put in use by install.sh in a home of its own.

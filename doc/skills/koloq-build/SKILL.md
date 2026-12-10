@@ -48,7 +48,7 @@ Compilation failure (1 error)
   and its fix.
 - An error located in `src/_<module>.kq`, a file that does not exist, is about the module as
   a whole (the compiler's view of all its files), e.g. a module that defines `main`.
-- `--message-format json` gives build events as JSON lines, but the diagnostic itself is
+- `--json` gives build events as JSON lines, but the diagnostic itself is
   still the compiler's text, inside the `message` of the failing event.
 
 ## 3. Build failures that are not in your code
