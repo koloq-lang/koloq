@@ -8,7 +8,8 @@
 #   M3  against other languages: the 7 cmp_* programs on kqvm, CPython, Lua 5.4, Java
 #   M4  the tools: the same work by this toolchain and a baseline (--baseline-root)
 #   M5  actors and the collector: round-trip latency, collection, compaction, fragmentation
-#   M6  a sampled profile of kqc compiling `encoding` (koloq-prof)
+#   M6  a sampled profile of kqc compiling `encoding` (koloq-prof), timed against the same
+#       work unprofiled, with M4's workers
 #
 # Usage (the development environment active, the toolchain to measure installed in it):
 #   vm/bench/signature/signature.sh [--out DIR] [--only M1,M3,...] [--scale 1|10]
@@ -112,6 +113,7 @@ check_load() {   # check_load <when>: refuse a busy machine unless --allow-loade
     echo "load $1: $l per core (limit $LIMIT)" | tee -a "$OUT/load.txt"
     if awk -v l="$l" -v m="$LIMIT" 'BEGIN { exit !(l > m) }'; then
         if [ "$ALLOW_LOADED" = 1 ]; then
+            LOADED_STEPS="${LOADED_STEPS:+$LOADED_STEPS, }$1 ($l)"
             echo "  (busy machine, measured anyway: --allow-loaded)" | tee -a "$OUT/load.txt"
         else
             echo "signature.sh: the machine is busy ($l per core > $LIMIT): wait, or --allow-loaded" >&2
@@ -547,17 +549,28 @@ m5() {
 # ---- M6 A profile of kqc ---------------------------------------------------------------
 m6() {
     md ""
-    md "## M6 A sampled profile of \`nxc\` compiling \`encoding\` (one worker)"
+    md "## M6 A sampled profile of \`kqc\` compiling \`encoding\`"
     md ""
     local nxprof="$KOLOQ_STD_BIN/koloq-prof$EXE" nxe="$KOLOQ_STD_BIN/kqx/kqc.kqx" d="$WORK/m6"
     [ -x "$nxprof" ] || { md "(no $nxprof)"; return; }
-    rm -rf "$d" && mkdir -p "$d"
-    (cd "$REPO/std" && "$nxprof" run --quiet --out "$OUT/nxc_encoding.kqprof" \
-        --vm-arg --heap-size --vm-arg 2G --vm-arg --workers --vm-arg 1 "$nxe" -- \
-        encoding -f -d "$d" -c "$d/cache" -l "$KOLOQ_STD_LIB" -kqs encoding.kqs >"$d/run.out" 2>&1) ||
-        { md "(the profiled run failed: $d/run.out)"; return; }
+    rm -rf "$d" && mkdir -p "$d/plain" "$d/prof"
+    # The profiler's cost is read against the same work, unprofiled: the same kqc, the same
+    # sources and VM options, and M4's workers (the VM's default, one per core). A run with
+    # other workers is not comparable: M4 against a one-worker profile read as a 6x slowdown.
+    local -a args=(-s "$REPO/std" -f -l "$KOLOQ_STD_LIB" -kqs encoding.kqs)
+    measure m6_plain "$d/plain/run.out" -- "$NVM" --heap-size 2G "$nxe" \
+        "${args[@]}" -d "$d/plain" -c "$d/plain/cache" "$REPO/std/encoding"
+    [ "$M_STATUS" = 0 ] || { md "(the unprofiled run failed: $d/plain/run.out)"; return; }
+    local plain="$M_NS"
+    measure m6_prof "$d/prof/run.out" -- "$nxprof" run --quiet --out "$OUT/nxc_encoding.kqprof" \
+        --vm-arg --heap-size --vm-arg 2G "$nxe" -- \
+        "${args[@]}" -d "$d/prof" -c "$d/prof/cache" "$REPO/std/encoding"
+    [ "$M_STATUS" = 0 ] || { md "(the profiled run failed: $d/prof/run.out)"; return; }
+    local prof="$M_NS"
     "$nxprof" report --top 15 --sort self "$OUT/nxc_encoding.kqprof" >"$OUT/nxc_encoding.txt" 2>&1
-    json measure M6 item "kqc encoding" profile "nxc_encoding.kqprof"
+    json measure M6 item "kqc encoding" plain "$(secs "$plain")" profiled "$(secs "$prof")" profile "nxc_encoding.kqprof"
+    md "The same work unprofiled then profiled, with M4's workers: $(secs "$plain") s, then $(secs "$prof") s ($(awk -v a="$prof" -v b="$plain" 'BEGIN { printf "%.2fx", a / b }'))."
+    md ""
     md "The profile: \`nxc_encoding.kqprof\` (beside this report); its 15 functions of most self time:"
     md ""
     md '```'
@@ -578,5 +591,11 @@ md ""
 md '```'
 cat "$OUT/load.txt" >>"$REPORT"
 md '```'
+# A run measured over the load limit says so under the report's title, not only in the
+# Load section: its times are not those of a quiet machine.
+if [ -n "${LOADED_STEPS:-}" ]; then
+    awk -v note="**Busy machine, measured anyway (--allow-loaded)**: over the limit of $LIMIT per core at $LOADED_STEPS. The times are not those of a quiet machine." \
+        'NR == 1 { print; print ""; print note; next } { print }' "$REPORT" >"$REPORT.tmp" && mv "$REPORT.tmp" "$REPORT"
+fi
 echo "report:  $REPORT"
 echo "results: $JSONL"
