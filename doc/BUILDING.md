@@ -450,8 +450,9 @@ user's `PATH`, no administrator right); `install/winget.sh <tag> <SHA256SUMS> <d
 writes the three manifests of `koloq.koloq` for a pull request to `microsoft/winget-pkgs`
 (the toolchain's MSI, x64 and arm64). With `--runtime`, both write Koloq Runtime's:
 `koloq-runtime.json`, which refuses to install beside `koloq` (and the reverse), and
-`koloq.Runtime`, its MSI. When a release is published, the workflow
-`.github/workflows/channels.yml` commits the formulas and the scoop manifests to the tap and
+`koloq.Runtime`, its MSI. Once a release is published, the workflow
+`.github/workflows/channels.yml`, started by hand as a step of the release procedure
+(`gh workflow run channels.yml -f tag=b<N> -f dry_run=false`), commits the formulas and the scoop manifests to the tap and
 the bucket (secret `KOLOQ_CHANNELS_TOKEN`); publishes the apt repository to `koloq-lang/apt`,
 served by GitHub Pages, signed with the secrets `APT_GPG_PRIVATE_KEY` and
 `APT_GPG_PASSPHRASE`, as a single commit (the packages' history is not kept); and writes the
