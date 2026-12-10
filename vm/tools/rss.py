@@ -144,7 +144,7 @@ def main(sampler=None):
         print(note)
 
     kqvm = Path(args.nvm)
-    if not nvm.exists():
+    if not kqvm.exists():
         die(f"{kqvm} not found -- run `make` in vm first")
     if shutil.which("kqc") is None:
         die("kqc not on PATH -- source the venv and koloq.source first (see docstring)")

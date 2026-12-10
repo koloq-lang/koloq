@@ -296,7 +296,7 @@ do_all() {
 
 case "$ACTION" in
     all)    do_all ;;
-    kqvm|nvm) do_nvm ;;
+    kqvm)   do_nvm ;;
     seed)   do_seed ;;
     stdlib) do_stdlib ;;
     doc)    do_doc ;;
