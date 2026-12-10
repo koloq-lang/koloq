@@ -423,5 +423,35 @@ if(WIN32)
   endif()
 endif()
 
+# Windows: each executable carries a version resource (src/version.rc.in): the product's name,
+# Koloq, and its version from include/kqvm/version.h -- "1.0.0-rc.1+b34" as text, 1,0,0,34 as
+# numbers, a dev tree's build counted the same -- as Windows shows them and as a code-signing
+# service checks them.
+if(WIN32)
+  enable_language(RC)
+  file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/include/kqvm/version.h" _kqvm_version_line
+    REGEX "^#define KQVM_VERSION \"")
+  if(NOT _kqvm_version_line MATCHES "\"(([0-9]+)\\.([0-9]+)\\.([0-9]+)[^+ ]*\\+b([0-9]+))")
+    message(FATAL_ERROR "include/kqvm/version.h: KQVM_VERSION is not <major>.<minor>.<patch>[-pre]+b<build>")
+  endif()
+  set(KQVM_RC_TEXT "${CMAKE_MATCH_1}")
+  set(KQVM_RC_MAJOR "${CMAKE_MATCH_2}")
+  set(KQVM_RC_MINOR "${CMAKE_MATCH_3}")
+  set(KQVM_RC_PATCH "${CMAKE_MATCH_4}")
+  set(KQVM_RC_BUILD "${CMAKE_MATCH_5}")
+  foreach(_kqvm_exe IN ITEMS
+      "kqvm|Koloq Virtual Machine"
+      "kqvm-dbg|Koloq Virtual Machine, debugger build"
+      "kqvm-prof|Koloq Virtual Machine, profiler build"
+      "koloq-launcher|Koloq tool launcher"
+      "kqvm-confine|Koloq Virtual Machine, confined")
+    string(REPLACE "|" ";" _kqvm_pair "${_kqvm_exe}")
+    list(GET _kqvm_pair 0 KQVM_RC_NAME)
+    list(GET _kqvm_pair 1 KQVM_RC_DESCRIPTION)
+    configure_file(src/version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/${KQVM_RC_NAME}.rc" @ONLY)
+    target_sources(${KQVM_RC_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${KQVM_RC_NAME}.rc")
+  endforeach()
+endif()
+
 enable_testing()
 add_subdirectory(tests)
