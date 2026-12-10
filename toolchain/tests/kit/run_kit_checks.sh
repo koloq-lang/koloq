@@ -6,12 +6,12 @@
 #
 # The installed toolchain (bin/, lib/, and the documentation the tools read: doc/skills/
 # and doc/koloq-doc-md.zip) is copied into a directory whose name has a space and a
-# non-ASCII letter, with this tree's C VM as its bin/nvm. Every command then runs with
+# non-ASCII letter, with this tree's C VM as its bin/kqvm. Every command then runs with
 # the KOLOQ_STD_* variables removed: the VM finds its toolchain from its own path and sets
 # them (vm/include/kqvm/kit.h). koloq's store goes to the work directory.
 #
 # Checks: kqvm --version; kqc then kqvm on a program that reads unicode's name data;
-# koloq new, build, test and run; an koloq-repl --json entry; koloq-mcp's initialize and
+# koloq new, build, test and run; a koloq-repl --json entry; koloq-mcp's initialize and
 # tools/list; koloq-doc build; koloq skills list; kqc started through a symbolic link (not
 # under Windows); a KOLOQ_STD_LIB that is set wins over the toolchain.
 #
@@ -47,12 +47,12 @@ cd "$REPO_ROOT" || exit 1
 EXE=""
 WINDOWS=0
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=".exe"; WINDOWS=1 ;; esac
-NVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm$EXE}"
+KQVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm$EXE}"
 if [ -n "${KIT_SRC:-}" ]; then
     [ -d "$KIT_SRC/bin" ] && [ -d "$KIT_SRC/lib" ] || { echo "error: KIT_SRC is not a toolchain: $KIT_SRC" >&2; exit 1; }
     SRC="$(cd "$KIT_SRC" && pwd)"
 else
-    [ -x "$NVM" ] || { echo "error: the C VM is not built: $NVM (make -C vm)" >&2; exit 1; }
+    [ -x "$KQVM" ] || { echo "error: the C VM is not built: $KQVM (make -C vm)" >&2; exit 1; }
     [ -n "${KOLOQ_STD_BIN:-}" ] && [ -d "$KOLOQ_STD_BIN" ] || { echo "error: KOLOQ_STD_BIN is not set (an active development environment)" >&2; exit 1; }
     SRC="$(cd "$KOLOQ_STD_BIN/.." && pwd)"
 fi
@@ -128,7 +128,7 @@ rm -f "$KIT/lib/kqtc.kqs"
 [ -d "$DOC/skills" ] && cp -R "$DOC/skills" "$KIT/doc/skills"
 [ -f "$DOC/koloq-doc-md.zip" ] && cp "$DOC/koloq-doc-md.zip" "$KIT/doc/"
 # The tree's VM, unless the toolchain is checked as it was assembled.
-[ -z "${KIT_SRC:-}" ] && cp "$NVM" "$KIT/bin/kqvm$EXE"
+[ -z "${KIT_SRC:-}" ] && cp "$KQVM" "$KIT/bin/kqvm$EXE"
 check "kqvm --version" "kqvm " kqvm --version
 check "kqc then kqvm (unicode's name data)" "name: LATIN SMALL LETTER E WITH ACUTE" \
     bash -c 'kqc names.kq --kqx names.kqx -d out >/dev/null && kqvm out/names.kqx'
@@ -283,7 +283,7 @@ else
         # The runtime, from the same files, with the tree's VM.
         if bash "$REPO_ROOT/build/dist.sh" --runtime --no-check "$WORK/dist" >"$WORK/dist.log" 2>&1; then
             RT="$(ls -d "$WORK"/dist/koloq-runtime-*/ | head -1)"
-            cp "$NVM" "$RT/bin/kqvm$EXE"
+            cp "$KQVM" "$RT/bin/kqvm$EXE"
             runtime_checks "${RT%/}"
             EXPECTED=$((EXPECTED + 6))
             if [ "$WINDOWS" = 0 ]; then

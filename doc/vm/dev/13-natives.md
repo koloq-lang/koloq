@@ -525,7 +525,7 @@ initialised (`kqvm_vm_init_common`):
 1. It saves `base`, `fn`, `pc`, `depth`, `message_done`, `native_sp` and `rest_sp`.
 2. It pushes a `callinfo` entry whose return is the **sentinel** (`vm->sentinel_word`),
    like the root frame of an actor message, zeroes the window, stores `self` (tagged
-   `ADDRESS`) then the arguments there; a by-value composite (an `kqvm_val_t` holding
+   `ADDRESS`) then the arguments there; a by-value composite (a `kqvm_val_t` holding
    the address of its bytes) is copied into its tag slot and its payload slots.
 3. It increments `cpu->nested_call_depth` and calls `kqvm_vm_run` until the return on
    the sentinel sets `message_done`, or the CPU leaves the `RUNNING` state.

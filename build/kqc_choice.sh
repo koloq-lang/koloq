@@ -20,7 +20,7 @@
 # native kqc older than its own sources (kqc_sources: built from others, by the sum of their
 # bytes recorded beside it; by their dates for a toolchain installed before the sum) may not
 # compile them: build.sh all builds the seed stage again first, and tests/run_checks.sh stops
-# at once with such an kqc.
+# at once with such a kqc.
 #########################################################################################
 
 # The toolchain's workspace, from where this file is (bash: the build scripts source it).

@@ -6,7 +6,7 @@
 > live ranges, `K[]` constants, `try` table), the **field table** and the **imports
 > block**. It computes what depends on the types (parameter slots, slots of a composite
 > result, function references), finds the entry function, reserves the arena and copies
-> DATA and POOL into it. The result, an `kqvm_program_t`, contains module 0
+> DATA and POOL into it. The result, a `kqvm_program_t`, contains module 0
 > (`kqvm_prog_t`), which the VM executes as is, word by word. Before `main`, `kqvm_run`
 > loads the libraries the program imports functions from and binds its imports.
 
@@ -37,7 +37,7 @@
 
 ## 4.2 Bounded reading and the header
 
-Every read goes through an `kqvm_reader_t` (`loader_internal.h`): each integer is
+Every read goes through a `kqvm_reader_t` (`loader_internal.h`): each integer is
 assembled little-endian byte by byte, never through a `memcpy` in host order, and the
 `error` flag **stays set** from the first out-of-bounds read on. A record is read in
 one go and checked once at the end. Before allocating a table, the loader compares its
@@ -301,7 +301,7 @@ without any write: that is the null reference and the empty string of every type
 
 A running program is a set of **modules**. The executable is module 0; each loaded
 dynamic library receives an identifier from the registry (from 1, never reused). Each
-module is an `kqvm_prog_t`:
+module is a `kqvm_prog_t`:
 
 | Field | Module 0 (`kqvm_program_t.prog`) | Library (`lib->prog->prog`) |
 |---|---|---|

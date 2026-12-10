@@ -63,9 +63,9 @@ TESTS="$(cd "$HERE/.." && pwd)"
 REPO_ROOT="$(cd "$TESTS/../.." && pwd)"
 source "$TESTS/lib/common.sh"
 
-NVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
-if [ ! -x "$NVM" ]; then
-    echo "error: the C VM is not built: $NVM (make -C vm)" >&2
+KQVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
+if [ ! -x "$KQVM" ]; then
+    echo "error: the C VM is not built: $KQVM (make -C vm)" >&2
     exit 1
 fi
 
@@ -118,7 +118,7 @@ if [ "${1:-}" = "--robustness" ]; then
     fi
     awk '{printf "%d\t%s\n", NR, $0}' "$WORK/files" >"$WORK/jobs"
     # A time limit without `timeout` (absent on macOS): an alarm, then the program.
-    kq_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 900 "$NVM" --heap-size 2G "$ROBUST"
+    kq_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 900 "$KQVM" --heap-size 2G "$ROBUST"
     ok=0
     ko=0
     texts=0
@@ -163,7 +163,7 @@ if [ "${1:-}" = "--properties" ]; then
             *) printf '%d\t%s\n' "$n" "$file" >>"$WORK/jobs" ;;
         esac
     done <"$WORK/files"
-    kq_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 900 "$NVM" --heap-size 2G "$PROPS"
+    kq_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 900 "$KQVM" --heap-size 2G "$PROPS"
     ok=0
     ko=0
     skipped=0
@@ -188,7 +188,7 @@ if [ "${1:-}" = "--properties" ]; then
     done <"$WORK/jobs"
     echo "lsp properties ok=$ok ko=$ko skipped=$skipped (definition, references, symbols)"
     # The renamed copies, compiled and run.
-    export RENAME_NXC="${KQC_CMD[0]}" RENAME_NVM="$NVM"
+    export RENAME_KQC="${KQC_CMD[0]}" RENAME_KQVM="$KQVM"
     kq_run_jobs "$WORK/renames" "$WORK/rout" "$HERE/rename_check.sh"
     rok=0
     rko=0
@@ -216,7 +216,7 @@ if [ "${1:-}" = "--formatting" ]; then
         find "$KQ_TOOLCHAIN_DIR/kqtc" "$KQ_TOOLCHAIN_DIR/../std" "$KQ_TOOLCHAIN_DIR/tools" -name '*.kq' | sort >"$WORK/files"
     fi
     awk '{printf "%d\t%s\n", NR, $0}' "$WORK/files" >"$WORK/jobs"
-    kq_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 300 "$NVM" --heap-size 2G "$CHECK"
+    kq_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 300 "$KQVM" --heap-size 2G "$CHECK"
     ok=0
     ko=0
     lines=0
@@ -249,7 +249,7 @@ if [ "${1:-}" = "--diagnostics" ]; then
              "$REPO_ROOT/tests/vm/lang/programs" -maxdepth 1 -name '*.kq' | sort >"$WORK/files"
     fi
     awk '{printf "%d\t%s\n", NR, $0}' "$WORK/files" >"$WORK/jobs"
-    kq_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 300 "$NVM" --heap-size 2G "$CHECK"
+    kq_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 300 "$KQVM" --heap-size 2G "$CHECK"
     ok=0
     ko=0
     while IFS=$'\t' read -r n file; do
@@ -275,7 +275,7 @@ if [ -n "${KOLOQ_LSP_SERVER:-}" ]; then
     SERVER=($KOLOQ_LSP_SERVER)
 else
     NXLSP="$(build_native "$KQ_TOOLCHAIN_DIR/tools/kqlsp/" koloq-lsp)" || exit 1
-    SERVER=("$NVM" --heap-size 2G "$NXLSP" --sync)
+    SERVER=("$KQVM" --heap-size 2G "$NXLSP" --sync)
 fi
 
 if [ "${1:-}" = "--bench" ]; then
@@ -293,8 +293,8 @@ if [ "${1:-}" = "--bench" ]; then
         set -- $unit
         for mode in "" --sync; do
             echo "== $1 ($2, $3)${mode:+ $mode}"
-            "$NVM" --heap-size 512M "$BENCH" --runs "${KQ_BENCH_RUNS:-3}" "$SAMPLES/$1" "$SAMPLES/$1/$2" "$SAMPLES/$1/$3" \
-                -- "$NVM" --heap-size 2G "$NXLSP" $mode || status=1
+            "$KQVM" --heap-size 512M "$BENCH" --runs "${KQ_BENCH_RUNS:-3}" "$SAMPLES/$1" "$SAMPLES/$1/$2" "$SAMPLES/$1/$3" \
+                -- "$KQVM" --heap-size 2G "$NXLSP" $mode || status=1
         done
     done
     exit $status
@@ -306,7 +306,7 @@ if [ "${1:-}" = "--audit" ]; then
     NXLSP="$(build_native "$KQ_TOOLCHAIN_DIR/tools/kqlsp/" koloq-lsp)" || exit 1
     export KOLOQ_LIB_DIR="$KEEP/lib${KOLOQ_LIB_DIR:+:$KOLOQ_LIB_DIR}"
     start=$(perl -MTime::HiRes=time -e 'print time')
-    "$NVM" --heap-size 2G "$NXLSP" --version >/dev/null
+    "$KQVM" --heap-size 2G "$NXLSP" --version >/dev/null
     end=$(perl -MTime::HiRes=time -e 'print time')
     echo "start of the process (--version): $(perl -e "printf '%.0f', ($end - $start) * 1000") ms"
     if [ $# -eq 0 ]; then
@@ -315,7 +315,7 @@ if [ "${1:-}" = "--audit" ]; then
                "$KQ_TOOLCHAIN_DIR/kqtc/codegen/expr/expr.kq" \
                "$KQ_TOOLCHAIN_DIR/tools/koloq/main.kq"
     fi
-    "$NVM" --heap-size 2G "$AUDIT" "$@"
+    "$KQVM" --heap-size 2G "$AUDIT" "$@"
     # The long session: 1,000 one-character edits of a document, each analysed.
     python3 - "$REPO_ROOT/tests/vm/lang/programs/13_inheritance.kq" >"$WORK/long.jsonl" <<'PYEOF'
 import json, sys
@@ -336,7 +336,7 @@ for s in steps:
     print(json.dumps(s))
 PYEOF
     start=$(perl -MTime::HiRes=time -e 'print time')
-    "$NVM" --heap-size 512M "$RUNNER" --timeout 3600000 "$WORK/long.jsonl" -- /usr/bin/time -l "$NVM" --heap-size 2G "$NXLSP" --sync 2>"$WORK/long.time" | tail -1
+    "$KQVM" --heap-size 512M "$RUNNER" --timeout 3600000 "$WORK/long.jsonl" -- /usr/bin/time -l "$KQVM" --heap-size 2G "$NXLSP" --sync 2>"$WORK/long.time" | tail -1
     end=$(perl -MTime::HiRes=time -e 'print time')
     echo "long session: 1000 edits in $(perl -e "printf '%.1f', ($end - $start)") s, $(perl -e "printf '%.1f', ($end - $start)") ms per edit; resident memory: $(grep 'maximum resident' "$WORK/long.time" | awk '{printf "%.0f MB", $1/1048576}')"
     exit
@@ -356,7 +356,7 @@ ok=0
 ko=0
 for session in "${SESSIONS[@]}"; do
     session="$(prepared "$session")"
-    if line="$(cd "$HERE" && "$NVM" --heap-size 512M "$RUNNER" "$session" -- "${SERVER[@]}" 2>&1)"; then
+    if line="$(cd "$HERE" && "$KQVM" --heap-size 512M "$RUNNER" "$session" -- "${SERVER[@]}" 2>&1)"; then
         ok=$((ok + 1))
         # What a session asked to see ("<print>").
         echo "$line" | grep "^line " || true
@@ -372,7 +372,7 @@ if [ $# -eq 0 ] && [ -z "${KOLOQ_LSP_SERVER:-}" ]; then
     aok=0
     for name in lifecycle documents_utf16 documents_utf8 diagnostics early_requests stale_requests watched_files units_bound handover cancel references workspace fresh_references open_without_request; do
         session="$(prepared "$HERE/sessions/$name.jsonl")"
-        if line="$(cd "$HERE" && "$NVM" --heap-size 512M "$RUNNER" --timeout 30000 "$session" -- "$NVM" --heap-size 2G "$NXLSP" 2>&1)"; then
+        if line="$(cd "$HERE" && "$KQVM" --heap-size 512M "$RUNNER" --timeout 30000 "$session" -- "$KQVM" --heap-size 2G "$NXLSP" 2>&1)"; then
             aok=$((aok + 1))
         else
             ko=$((ko + 1))

@@ -30,7 +30,7 @@ LOADS=("$@")
 command -v koloq >/dev/null || { echo "error: koloq is not on PATH" >&2; exit 1; }
 [ -n "${KOLOQ_STD_LIB:-}" ] || { echo "error: KOLOQ_STD_LIB is not set" >&2; exit 1; }
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxpkg-bench.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/koloq-bench.XXXXXX")"
 [ "${KEEP_WORK:-0}" = 1 ] && echo "work dir: $WORK" || trap 'rm -rf "$WORK"' EXIT
 
 # The corpus, copied without what a build leaves; its warm state (target, store) survives

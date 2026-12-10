@@ -187,7 +187,7 @@ kqapp list [--json] [--root <dir>] [global options]
 1. One line per installed package, sorted by name then by installation directory:
    `zlog 1.4.0  zlogcat  (sha256:<first 16 hex digits>…)`, followed by `-> 1.4.3
    available` when an origin of an index has a newer version for the runtime (its index
-   read, with `--offline` from the cache only, 4.5; only when an `kqvm` is found),
+   read, with `--offline` from the cache only, 4.5; only when a `kqvm` is found),
    `(pinned)` for a pinned origin, and `(toolchain changed: built for koloq-…, this runtime is koloq-…)` when the ABI
    identity no longer matches. A `github:` origin without a tag or a delivery folder,
    floating, gets neither `-> … available` nor `(pinned)`: `list` reads neither the

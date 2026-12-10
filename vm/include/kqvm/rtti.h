@@ -1069,7 +1069,7 @@ typedef struct kqvm_array_header_view {
  * `buf`, the flat VM memory buffer) into `out_view`. Returns 0 if
  * `array_type` (read from the header itself) isn't a registered array
  * type or its element type doesn't resolve to a nonzero size. Callers
- * needing an `kqvm_cpu_t` context (cpu.c's own opcode handlers) may keep
+ * needing a `kqvm_cpu_t` context (cpu.c's own opcode handlers) may keep
  * using their own thin wrapper; this is the cpu_t-independent core both
  * that and gc/trace.c's mark phase share.
  */

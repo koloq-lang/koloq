@@ -3,13 +3,13 @@
 # report, export (folded, speedscope, pprof, chrome) and diff on its profile (a profile is read by koloq-prof itself, a
 # speedscope file by check_speedscope.kq). What is checked is counted, never timed: the calls
 # of a recursion, the callers of a function, the stacks, the file's format.
-# Usage: run_nxprof_checks.sh <lib dir> <bin dir>   (the native suite's; kqvm-prof on PATH)
+# Usage: run_kqprof_checks.sh <lib dir> <bin dir>   (the native suite's; kqvm-prof on PATH)
 set -uo pipefail
-LIB="${1:?usage: run_nxprof_checks.sh <lib dir> <bin dir>}"
-BIN="${2:?usage: run_nxprof_checks.sh <lib dir> <bin dir>}"
+LIB="${1:?usage: run_kqprof_checks.sh <lib dir> <bin dir>}"
+BIN="${2:?usage: run_kqprof_checks.sh <lib dir> <bin dir>}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"          # toolchain/tests/prof
 REPO="$(cd "$HERE/../../.." && pwd)"
-WORK="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/nxprof.XXXXXX")" && pwd -P)"
+WORK="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/kqprof.XXXXXX")" && pwd -P)"
 trap 'rm -rf "$WORK"' EXIT
 
 # The profiling VM: the tree's, built when missing (build.sh kqvm builds and installs it) --

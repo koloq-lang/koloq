@@ -20,7 +20,7 @@
 #include "kqvm/types.h"
 
 /* Forward declarations only (not #include "kqvm/memory.h"): memory.h
- * itself includes gc.h (kqvm_mem_t embeds an kqvm_gc_t), so including it
+ * itself includes gc.h (kqvm_mem_t embeds a kqvm_gc_t), so including it
  * back here would be circular. A pointer to an incomplete struct is all
  * these declarations need; gc/trace.c includes memory.h/rtti.h directly
  * for the full definitions its implementation uses.

@@ -125,7 +125,7 @@ catalog`, `P/wait: the sleep under its native, named`, `P/wait: out of time_slee
 
 ## 1.9 Tests
 
-Tests named `P/…` are the checks of `toolchain/tests/prof/run_nxprof_checks.sh` (the native
+Tests named `P/…` are the checks of `toolchain/tests/prof/run_kqprof_checks.sh` (the native
 suite's stage `koloq-prof`), by their name, on `shapes.kq`, a program of known shape: a
 recursion (`fib(22)`, 57 313 calls), a function called from two places (`work`, from
 `from_a` and `from_b`, a third and two thirds of its time), allocations for young

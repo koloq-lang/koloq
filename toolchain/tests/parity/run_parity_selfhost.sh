@@ -26,8 +26,8 @@ REPO_ROOT="$(cd "$TOOLCHAIN_DIR/.." && pwd)"
 cd "$REPO_ROOT" || exit 1
 . "$TOOLCHAIN_DIR/tests/lib/common.sh"
 
-NVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
-[ -x "$NVM" ] || { echo "error: the C VM is not built: $NVM (make -C vm)" >&2; exit 1; }
+KQVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
+[ -x "$KQVM" ] || { echo "error: the C VM is not built: $KQVM (make -C vm)" >&2; exit 1; }
 TOOLS="kqdis kqa kql kqdbg kqdoc kqcldr kqc koloq kqapp kqlsp kqsweep kqmcp kqprof kqrepl"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/selfhost.XXXXXX")"
@@ -36,8 +36,8 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/selfhost.XXXXXX")"
 # The native kqc and koloq of this tree, built by the installed kqc (the tests' oracle; the
 # native kqc built by itself gives the same bytes).
 kq_prepare_lib "$WORK/lib" >"$WORK/prep.log" 2>&1 || { echo "cannot build kqtc.kqs:"; tail -20 "$WORK/prep.log"; exit 1; }
-NXC="$(kq_build_program "$TOOLCHAIN_DIR/tools/kqc" "$WORK/lib" "$WORK" 2>"$WORK/nxc.log")" || { echo "cannot build tools/kqc"; tail -20 "$WORK/nxc.log"; exit 1; }
-NXPKG="$(kq_build_program "$TOOLCHAIN_DIR/tools/koloq" "$WORK/lib" "$WORK" 2>"$WORK/nxpkg.log")" || { echo "cannot build tools/koloq"; tail -20 "$WORK/nxpkg.log"; exit 1; }
+KQC="$(kq_build_program "$TOOLCHAIN_DIR/tools/kqc" "$WORK/lib" "$WORK" 2>"$WORK/kqc.log")" || { echo "cannot build tools/kqc"; tail -20 "$WORK/kqc.log"; exit 1; }
+KOLOQ="$(kq_build_program "$TOOLCHAIN_DIR/tools/koloq" "$WORK/lib" "$WORK" 2>"$WORK/koloq.log")" || { echo "cannot build tools/koloq"; tail -20 "$WORK/koloq.log"; exit 1; }
 
 # The standard library without kqtc: each build puts its own kqtc.kqs beside it.
 mkdir -p "$WORK/std"
@@ -48,10 +48,10 @@ done
 # A. The build scripts, with the native kqc installed in a bin directory of their own
 # (kqc_choice.sh takes KOLOQ_STD_BIN/kqc and KOLOQ_STD_BIN/kqx/kqc.kqx).
 mkdir -p "$WORK/a/bin/kqx" "$WORK/a/lib"
-cp "$NXC" "$WORK/a/bin/kqx/kqc.kqx"
+cp "$KQC" "$WORK/a/bin/kqx/kqc.kqx"
 cat >"$WORK/a/bin/kqc" <<LAUNCHER
 #!/usr/bin/env bash
-exec "$NVM" --heap-size 2G "$WORK/a/bin/kqx/kqc.kqx" "\$@"
+exec "$KQVM" --heap-size 2G "$WORK/a/bin/kqx/kqc.kqx" "\$@"
 LAUNCHER
 chmod +x "$WORK/a/bin/kqc"
 cp -R "$WORK/std/." "$WORK/a/lib/"
@@ -79,7 +79,7 @@ for t in $TOOLS; do
 done
 (
     export KOLOQ_STD_LIB="$WORK/std" KOLOQ_COMPILE_MODE=in-process
-    "$NVM" --heap-size 2G -l "$WORK/lib" -l "$WORK/std" "$NXPKG" build -C "$WORK/b/ws" --home "$WORK/b/home"
+    "$KQVM" --heap-size 2G -l "$WORK/lib" -l "$WORK/std" "$KOLOQ" build -C "$WORK/b/ws" --home "$WORK/b/home"
 ) >"$WORK/b.log" 2>&1 || { echo "MISMATCH selfhost: koloq build failed"; tail -20 "$WORK/b.log"; exit 1; }
 B_OUT="$WORK/b/ws/target/debug"
 
@@ -96,7 +96,7 @@ metadata_text() {
 # The listing of a program by the native kqdis the build scripts made, but its `.package`: the
 # compatibility section, whose strings the package identity shifts, read as directives.
 listing() {
-    "$NVM" "$WORK/a/out/kqx/kqdis.kqx" -- "$1" -o "$WORK/listing-$2.kqa" >/dev/null 2>&1 &&
+    "$KQVM" "$WORK/a/out/kqx/kqdis.kqx" -- "$1" -o "$WORK/listing-$2.kqa" >/dev/null 2>&1 &&
         grep -av -e '^Disassembling' -e '^\.package ' "$WORK/listing-$2.kqa"
 }
 # The bytes 0x50 up to the metadata, the compatibility section's place and size (0x70..0x77)
@@ -142,8 +142,8 @@ for view in kqdis docs; do
         lib="$WORK/a/lib/kqtc.kqs"
         [ "$side" = b ] && lib="$WORK/b-lib/kqtc.kqs"
         case "$view" in
-            kqdis) "$NVM" --heap-size 2G "$WORK/a/out/kqx/kqdis.kqx" -- "$lib" -o "$WORK/$side-code.kqa" >/dev/null 2>&1; grep -av '^Disassembling' "$WORK/$side-code.kqa" | grep -av '^\.package ' >"$WORK/$side.$view" ;;
-            docs) "$NVM" --heap-size 2G "$EMBEDDED" "$lib" >"$WORK/$side.$view" 2>&1 ;;
+            kqdis) "$KQVM" --heap-size 2G "$WORK/a/out/kqx/kqdis.kqx" -- "$lib" -o "$WORK/$side-code.kqa" >/dev/null 2>&1; grep -av '^Disassembling' "$WORK/$side-code.kqa" | grep -av '^\.package ' >"$WORK/$side.$view" ;;
+            docs) "$KQVM" --heap-size 2G "$EMBEDDED" "$lib" >"$WORK/$side.$view" 2>&1 ;;
         esac
     done
     if [ ! -s "$WORK/a.$view" ] || ! cmp -s "$WORK/a.$view" "$WORK/b.$view"; then

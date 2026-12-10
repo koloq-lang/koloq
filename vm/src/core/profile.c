@@ -444,7 +444,7 @@ static void prof_charge(uint64_t now) {
 
 /* KQVM_PROFILE_TIMELINE=<microseconds>: a frame that lasts at least that long is a span of the
  * timeline (its thread, its node, its start and length); -1 off. Every call would be too many
- * (25 million in an kqc build): the threshold keeps what a timeline shows. */
+ * (25 million in a kqc build): the threshold keeps what a timeline shows. */
 static int64_t prof_timeline_min = -2;
 
 static int64_t prof_timeline_threshold(void) {
@@ -728,7 +728,7 @@ static const kqvm_debug_t* prof_debug_of(const kqvm_vm_t* vm, const kqvm_fn_t* f
     const kqvm_prog_t* module = fn->module != NULL ? fn->module : vm->prog;
     if (module == NULL) return NULL;
     if (module->id == 0) return vm->cpu != NULL ? vm->cpu->debug : NULL;
-    /* a dynamic library's program (version 2): an kqvm_program_t around its kqvm_prog_t */
+    /* a dynamic library's program (version 2): a kqvm_program_t around its kqvm_prog_t */
     const kqvm_program_t* p = (const kqvm_program_t*)(const void*)((const char*)module - offsetof(kqvm_program_t, prog));
     return &p->debug;
 }

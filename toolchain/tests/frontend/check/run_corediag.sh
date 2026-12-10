@@ -25,9 +25,9 @@ source "$TESTS/lib/common.sh"
 
 CORE="$REPO_ROOT/tests/lang/core"
 FROZEN="$CORE/diagnostics"
-NVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
-if [ ! -x "$NVM" ]; then
-    echo "error: the C VM is not built: $NVM (make -C vm)" >&2
+KQVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
+if [ ! -x "$KQVM" ]; then
+    echo "error: the C VM is not built: $KQVM (make -C vm)" >&2
     exit 1
 fi
 
@@ -78,7 +78,7 @@ done
 mkdir -p "$WORK/out" "$WORK/jobs"
 for name in "${names[@]}"; do
     printf '"%s" --heap-size 512M "%s" --no-symbols --codes %s "%s" >"%s" 2>&1\n' \
-        "$NVM" "$DUMP" "$(options "$name")" "$(program "$name")" "$WORK/out/$name.diag" >"$WORK/jobs/$name.sh"
+        "$KQVM" "$DUMP" "$(options "$name")" "$(program "$name")" "$WORK/out/$name.diag" >"$WORK/jobs/$name.sh"
 done
 printf '%s\n' "${names[@]}" | xargs -P "$(kq_jobs)" -I{} sh "$WORK/jobs/{}.sh"
 ok=0; ko=0; new=0

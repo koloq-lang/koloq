@@ -267,7 +267,7 @@ flowchart LR
 
 The checks that follow (type, size, footer) decide nothing on a sound heap; they guard
 against a corrupted heap. The alignment is tested **before** reading the header: reading
-an `kqvm_obj_header_t` at a misaligned address is undefined behaviour.
+a `kqvm_obj_header_t` at a misaligned address is undefined behaviour.
 
 An address **interior** to an object has no resolution: it carries the `INTERIOR` tag
 ([03 Types](03-types-and-rtti.md)) and its owner holds the object: the slot that holds the

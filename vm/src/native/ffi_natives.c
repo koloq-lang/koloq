@@ -1340,7 +1340,7 @@ static int kqvm_native_ffi_unmarshal_array(kqvm_cpu_t* cpu) {
  *
  * WHY THE THREAD GUARD. The handler drives THIS cpu's own pc/sp/fp registers,
  * which is only sound while the invoking OS thread is the one that was
- * running when the closure was built. An kqvm_cpu_t is a bare, unsynchronised
+ * running when the closure was built. A kqvm_cpu_t is a bare, unsynchronised
  * container -- every other concurrent unit in this VM (an actor) gets its own
  * PRIVATE cpu, never a shared one. A native library that dispatches the
  * callback from its own worker thread would therefore corrupt execution state

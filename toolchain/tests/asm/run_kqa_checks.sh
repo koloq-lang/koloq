@@ -34,9 +34,9 @@ if [ -z "${KOLOQ_STD_LIB:-}" ]; then
     exit 1
 fi
 
-NVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
-if [ ! -x "$NVM" ]; then
-    echo "error: the C VM is not built: $NVM (make -C vm)" >&2
+KQVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
+if [ ! -x "$KQVM" ]; then
+    echo "error: the C VM is not built: $KQVM (make -C vm)" >&2
     exit 1
 fi
 
@@ -54,7 +54,7 @@ echo "== building kqtc.kqs + the tools =="
 source "$TOOLCHAIN_DIR/tests/lib/common.sh"
 { kq_prepare_lib "$WORK/lib" && kq_prepare_tools "$WORK/lib" "$WORK/bin"; } >"$WORK/build.log" 2>&1 \
     || { cat "$WORK/build.log"; exit 1; }
-ln -sf "$NVM" "$WORK/bin/kqvm"
+ln -sf "$KQVM" "$WORK/bin/kqvm"
 NXA="$WORK/bin/kqa"
 NXL="$WORK/bin/kql"
 DNX="$WORK/bin/kqdis"
@@ -130,7 +130,7 @@ for src in [0-9]*.kqa; do
         fi
     fi
     if [ -z "$failed" ] && [ "$refused" = 0 ]; then
-        "$NVM" ${runlibs[@]+"${runlibs[@]}"} "$WORK/out/$stem.kqx" >"$WORK/out/$stem.raw" 2>"$WORK/out/$stem.err"
+        "$KQVM" ${runlibs[@]+"${runlibs[@]}"} "$WORK/out/$stem.kqx" >"$WORK/out/$stem.raw" 2>"$WORK/out/$stem.err"
         code=$?
         cat "$WORK/out/$stem.err" >>"$WORK/out/$stem.raw"
         # a fault or a refusal names the executable: its name alone, not the run's temporary directory
@@ -199,18 +199,18 @@ for lane in 0 1 2 3; do
             name="$(basename "$rel" .kq)"
             dir="$RT/$name"
             mkdir -p "$dir"
-            if ! "$WORK/bin/kqc" "$REPO_ROOT/$rel" -c "$dir/cache" -d "$dir" --kqx "$name.kqx" -f >"$dir/nxc.log" 2>&1; then
+            if ! "$WORK/bin/kqc" "$REPO_ROOT/$rel" -c "$dir/cache" -d "$dir" --kqx "$name.kqx" -f >"$dir/kqc.log" 2>&1; then
                 echo "KO $rel: kqc failed" >"$dir/result"; continue
             fi
             obj="$(find "$dir" -name "$name.kqo" 2>/dev/null | head -1)"
-            if [ -z "$obj" ] || ! "$DNX" "$obj" -o "$dir/$name.kqa" >"$dir/dnx.log" 2>&1; then
+            if [ -z "$obj" ] || ! "$DNX" "$obj" -o "$dir/$name.kqa" >"$dir/kqdis.log" 2>&1; then
                 echo "KO $rel: kqdis failed" >"$dir/result"; continue
             fi
             cp "$dir/$name.kqa" "$dir/$name.kqa"
-            if ! "$NXA" -o "$dir/$name.re.kqo" "$dir/$name.kqa" >"$dir/nxa.log" 2>&1; then
-                echo "KO $rel: kqa refuses the listing: $(grep -m1 'error' "$dir/nxa.log")" >"$dir/result"; continue
+            if ! "$NXA" -o "$dir/$name.re.kqo" "$dir/$name.kqa" >"$dir/kqa.log" 2>&1; then
+                echo "KO $rel: kqa refuses the listing: $(grep -m1 'error' "$dir/kqa.log")" >"$dir/result"; continue
             fi
-            r="$("$NVM" --heap-size 1G "$COMPARE" "$obj" "$dir/$name.re.kqo" 2>&1)"
+            r="$("$KQVM" --heap-size 1G "$COMPARE" "$obj" "$dir/$name.re.kqo" 2>&1)"
             if [ "$r" = SAME ]; then echo "OK" >"$dir/result"; else echo "KO $rel: $r" >"$dir/result"; fi
         done
     ) &

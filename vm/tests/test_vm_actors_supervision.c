@@ -226,7 +226,7 @@ int main(void) {
     st = run_main(0, 0, &halt, &id);
     CHECK(st == KQVM_STATUS_HALTED && halt == 7, "spawn+bumps: status %d halt %d", (int)st, halt);
     kqvm_actor_t* a = kqvm_actor_lookup(&reg, id);
-    CHECK(a != NULL && a->vm != NULL && a->supervision == NULL, "an kqvm actor, unsupervised");
+    CHECK(a != NULL && a->vm != NULL && a->supervision == NULL, "a kqvm actor, unsupervised");
     st = run_main(1, id, &halt, NULL);
     CHECK(st == KQVM_STATUS_HALTED, "boom posted: status %d", (int)st);
     kqvm_actor_scheduler_run(&reg);                /* the crash and what follows settle */

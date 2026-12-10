@@ -921,7 +921,7 @@ int kqvm_heap_resolve_object_type(kqvm_mem_t* mem, uint64_t addr, kqvm_type_id_t
      * cannot be a real header -- and MUST be rejected before the header is
      * dereferenced below, not after: `addr` here can be any 8-byte word the
      * conservative stack scan (gc/trace.c) pulled off the stack, and reading
-     * an kqvm_obj_header_t through a misaligned pointer is undefined
+     * a kqvm_obj_header_t through a misaligned pointer is undefined
      * behavior (UBSan flags it on every run of a real program; x86 merely
      * tolerates it, an ARM/Pico build would trap). Found by an
      * -fsanitize=address,undefined sweep.

@@ -21,8 +21,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 KQVM="$REPO/vm/bin/kqvm"
 KQVMDBG="$REPO/vm/bin/kqvm-dbg"
-# KQ_DAP_NVMDBG: another adapter (tests/vm/tsan/run.sh gives kqvm-dbg built under ThreadSanitizer)
-[ -n "${KQ_DAP_NVMDBG:-}" ] && KQVMDBG="$KQ_DAP_NVMDBG"
+# KQ_DAP_KQVMDBG: another adapter (tests/vm/tsan/run.sh gives kqvm-dbg built under ThreadSanitizer)
+[ -n "${KQ_DAP_KQVMDBG:-}" ] && KQVMDBG="$KQ_DAP_KQVMDBG"
 SESSIONS="$HERE/sessions"
 # Windows: the tree's VM is KOLOQ_C_VM, vm/build/win/kqvm.exe.
 case "${KOLOQ_C_VM:-}" in

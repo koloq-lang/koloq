@@ -19,8 +19,8 @@
 
 ## 3.1 The type identifier space
 
-An identifier is an `kqvm_type_id_t` (`uint32_t`). The same number is used everywhere:
-tag of a frame slot (`kqvm_slot_t.tag`, a `uint32_t`), tag of an `kqvm_val_t`, header of
+An identifier is a `kqvm_type_id_t` (`uint32_t`). The same number is used everywhere:
+tag of a frame slot (`kqvm_slot_t.tag`, a `uint32_t`), tag of a `kqvm_val_t`, header of
 a heap object, `K[]` entry that names a type (`newobj`, `newarr`, `cast`…), operand `C`
 of `narrow`, tables of locals, fields and globals. Hence a fixed numbering:
 

@@ -390,7 +390,7 @@ In the process (`KOLOQ_COMPILE_MODE=in-process`), the events are made from the
 diagnostics kqc gives (`CommandResult.diagnostics`); as a process, from
 the JSON lines of `kqc --json` (kqc 6.4 rule 4), which koloq passes
 when the build reports as JSON — a failure's message still shows them as text. The
-text is read back only from an kqc without `--json`, without those fields.
+text is read back only from a kqc without `--json`, without those fields.
 
 ## 6.11 `koloq build`
 
@@ -1261,7 +1261,7 @@ the lock as `lock --check` does (6.5) — which may fill the store from the loca
    - A dependency's `kind` is `normal` or `test`; its `source` is `index`, `git`, `path`
      or `kqp`. `version` is the requirement of an index dependency, `ref` is
      `tag:<tag>`, `rev:<commit>` or `branch:<branch>` for a git one, `path` is as
-     written, `kqp`, `checksum` and `signer` are those of an `kqp` one (9.5 rule 1, 9.7),
+     written, `kqp`, `checksum` and `signer` are those of a `kqp` one (9.5 rule 1, 9.7),
      `link` is `static`, `dynamic` or `""` (not written, 2.4); what does not apply is
      `""`. *(`kqp`, `checksum`, `signer`: for the editor)* Dependencies are sorted by kind (`normal`
      first) then name; `features` by name.

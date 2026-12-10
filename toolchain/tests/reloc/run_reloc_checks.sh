@@ -28,8 +28,8 @@ REPO_ROOT="$(cd "$TOOLCHAIN_DIR/.." && pwd)"
 cd "$REPO_ROOT" || exit 1
 . "$TOOLCHAIN_DIR/tests/lib/common.sh"
 
-NVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
-[ -x "$NVM" ] || { echo "error: the C VM is not built: $NVM (make -C vm)" >&2; exit 1; }
+KQVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
+[ -x "$KQVM" ] || { echo "error: the C VM is not built: $KQVM (make -C vm)" >&2; exit 1; }
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/reloc.XXXXXX")"
 # The store repeats the repository's path under the prefix, and Windows stops a path at
@@ -41,7 +41,7 @@ esac
 
 # The native koloq of this tree, as selfhost builds it.
 kq_prepare_lib "$WORK/lib" >"$WORK/prep.log" 2>&1 || { echo "cannot build kqtc.kqs:"; tail -20 "$WORK/prep.log"; exit 1; }
-NXPKG="$(kq_build_program "$TOOLCHAIN_DIR/tools/koloq" "$WORK/lib" "$WORK" 2>"$WORK/nxpkg.log")" || { echo "cannot build tools/koloq"; tail -20 "$WORK/nxpkg.log"; exit 1; }
+KOLOQ="$(kq_build_program "$TOOLCHAIN_DIR/tools/koloq" "$WORK/lib" "$WORK" 2>"$WORK/koloq.log")" || { echo "cannot build tools/koloq"; tail -20 "$WORK/koloq.log"; exit 1; }
 
 PREFIXES=("$WORK/p" "$WORK/a-much-longer-prefix-that-moves-every-offset/of/the/second/build")
 FAILED=0
@@ -65,13 +65,13 @@ build() {
     for profile in "" --release; do
         (
             export KOLOQ_STD_LIB="$p/std" KOLOQ_COMPILE_MODE=in-process
-            "$NVM" --heap-size 2G -l "$WORK/lib" -l "$p/std" "$NXPKG" build -C "$p/ws" --home "$p/home" $profile
+            "$KQVM" --heap-size 2G -l "$WORK/lib" -l "$p/std" "$KOLOQ" build -C "$p/ws" --home "$p/home" $profile
         ) >>"$p.log" 2>&1 || { echo "FAILED reloc: koloq build $profile in $p"; tail -20 "$p.log"; return 1; }
     done
     # The program runs: the check is about working binaries.
     (
         export KOLOQ_STD_LIB="$p/std" KOLOQ_RESOURCE_PATH="$p/ws/target/release/resources"
-        "$NVM" -l "$p/ws/target/release" -l "$p/std" "$p/ws/target/release/relapp.kqx"
+        "$KQVM" -l "$p/ws/target/release" -l "$p/std" "$p/ws/target/release/relapp.kqx"
     ) >"$p.out" 2>&1
     [ "$(cat "$p.out")" = "hello, world 18 2" ] || { echo "FAILED reloc: relapp printed:"; cat "$p.out"; return 1; }
 }

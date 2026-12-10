@@ -122,8 +122,8 @@ mcp_checks() {
     bash "$TESTS_DIR/mcp/run_mcp_checks.sh" "$WORK/lib" "$WORK/bin"
 }
 
-nxprof_checks() {
-    bash "$TESTS_DIR/prof/run_nxprof_checks.sh" "$WORK/lib" "$WORK/bin"
+kqprof_checks() {
+    bash "$TESTS_DIR/prof/run_kqprof_checks.sh" "$WORK/lib" "$WORK/bin"
 }
 
 repl_checks() {
@@ -195,8 +195,8 @@ unit_tests() {
                 name="$(basename "${src%.kq}")"
                 {
                     echo "== $name =="
-                    if nxe="$(kq_build_program "$src" "$WORK/lib" "$WORK")"; then
-                        "${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}" --heap-size 2G "$nxe" </dev/null || echo "$name" >>"$WORK/unit/failed"
+                    if kqx="$(kq_build_program "$src" "$WORK/lib" "$WORK")"; then
+                        "${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}" --heap-size 2G "$kqx" </dev/null || echo "$name" >>"$WORK/unit/failed"
                     else
                         echo "  COMPILE FAILED"
                         echo "$name (compile)" >>"$WORK/unit/failed"
@@ -218,7 +218,7 @@ unit_tests() {
 stage 3 unit "unit tests" unit_tests
 # The toolchain end to end (kqa, kql, kqvm) on tests/vm/kqa.
 stage 3 kqa "tests/vm/kqa assembled by kqa, linked by kql, run on kqvm" "$TESTS_DIR/asm/run_kqa_checks.sh"
-# The programs of tests/lang/compiled compiled by kqc (kqtc.codegen), run on nvm.
+# The programs of tests/lang/compiled compiled by kqc (kqtc.codegen), run on kqvm.
 stage 3 compiled "tests/lang/compiled compiled by kqc, run on kqvm" "$TESTS_DIR/compiled/run_compiled_checks.sh"
 # The diagnostics of tests/lang/core, frozen on the native frontend.
 stage 3 corediag "tests/lang/core diagnostics, frozen on the native frontend" "$TESTS_DIR/frontend/check/run_corediag.sh"
@@ -240,7 +240,7 @@ stage 3 lsp "language server (kqtc.lsp, tools/kqlsp): LSP sessions" "$TESTS_DIR/
 # The MCP server for assistants against its sessions.
 stage 2 mcp "MCP server (tools/kqmcp): sessions and command line" mcp_checks
 # The profiler (doc/tools/spec/koloq-prof/): koloq-prof run, report, export, diff on a program of known shape.
-stage 2 koloq-prof "profiler (tools/kqprof, kqvm-prof): counts, callers, stacks, the file" nxprof_checks
+stage 2 koloq-prof "profiler (tools/kqprof, kqvm-prof): counts, callers, stacks, the file" kqprof_checks
 # The REPL against its sessions.
 stage 6 repl "REPL (tools/kqrepl): sessions and command line" repl_checks
 # The examples of the skills the toolchain ships, run in koloq-repl, vs their transcripts.
@@ -248,7 +248,7 @@ stage 2 skills "skills (doc/skills): their examples run in koloq-repl" skill_che
 # Every example of the language guide runs as written (or is fenced no-check).
 stage 5 guide "guide (doc/lang/guide): its examples run in koloq-repl" guide_checks
 # The tutorial: its states of the shop build, pass their tests and print what it shows, its
-# blocks quote them, its other examples run in nxrepl.
+# blocks quote them, its other examples run in kqrepl.
 stage 2 tutorial "tutorial (doc/lang/tutorial): its states, its quotes, its examples" tutorial_checks
 
 # changed_stages: the keys of the stages the changed files (kq_changed_files: the
@@ -323,7 +323,7 @@ changed_stages() {
             toolchain/kqtc/format/*|toolchain/tests/format/*) echo unit kqa compiled coderef apis reloc ;;
             toolchain/kqtc/linker/*|toolchain/tests/linker/*) echo unit kqa compiled pkgcli coderef apis reloc ;;
             toolchain/kqtc/doc/*|toolchain/tests/doc/*) echo unit docref mcp ;;
-            toolchain/tools/kqdis/*|toolchain/tests/dnx/*) echo coderef kqa ;;
+            toolchain/tools/kqdis/*|toolchain/tests/kqdis/*) echo coderef kqa ;;
             tests/vm/kqa/programs/*|vm/src/core/cpu.c|vm/src/core/actor_glue.c) echo kqa compiled ;;
             # The loaders and the load-time verifier: every module any stage loads goes through them.
             vm/src/core/program.c|vm/src/core/verify.c|vm/include/kqvm/verify.h|vm/src/core/dynlib_load.c) echo all ;;

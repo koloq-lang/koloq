@@ -411,7 +411,7 @@ echo "=== 3. DAP conformance (kqvm-dbg against its frozen sessions) ==="
 # (tests/dap/run_dap_sessions.sh, tests/dap/sessions), compared by content.
 # Needs bin/kqvm-dbg, built by `make` (all).
 # A FAILED build here used to print one line and carry on -- and the DAP tests
-# then passed, against the previous nvmdbg. That is this gate's own staleness
+# then passed, against the previous kqvmdbg. That is this gate's own staleness
 # trap (see the header): a green count measured on a binary that predates the
 # change. Skip the tests instead of grading the wrong binary.
 # The sessions check the compiler's debug information too.

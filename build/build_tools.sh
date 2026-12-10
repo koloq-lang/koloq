@@ -363,7 +363,7 @@ done
 # environment builds kqc alone (KOLOQ_TOOLS_ONLY=kqc), and the dataset is
 # compiled by the full tools step that follows it.
 CLDR_SRC_DIR="$HERE/../std/locale/cldr"
-# An koloq-cldr installed by an earlier build is not one just built: with KOLOQ_TOOLS_ONLY,
+# A koloq-cldr installed by an earlier build is not one just built: with KOLOQ_TOOLS_ONLY,
 # the dataset waits for a step that builds nxcldr.
 cldr_built=1
 if [ -n "${KOLOQ_TOOLS_ONLY:-}" ]; then

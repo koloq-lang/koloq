@@ -26,8 +26,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxlayouts.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-NVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
-export PATH="$BIN:$(dirname "$NVM"):$PATH"
+KQVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
+export PATH="$BIN:$(dirname "$KQVM"):$PATH"
 export KOLOQ_STD_LIB="$LIB"
 source "$REPO/toolchain/tests/lib/common.sh"
 
@@ -38,7 +38,7 @@ DUMP="$(kq_build_program "$HERE/api_reference.kq" "$LIB" "$WORK")" || { echo "la
 for lib in "$LIB"/*.kqs; do
     name="$(basename "$lib" .kqs)"
     case "$name" in kqtc|base|actor) continue ;; esac
-    "$NVM" --heap-size 512M "$DUMP" "$lib" 2>/dev/null
+    "$KQVM" --heap-size 512M "$DUMP" "$lib" 2>/dev/null
 done | awk '{
     entry = $1; sub(/#.*/, "", entry)
     kind = $2; for (i = 3; i <= NF; i++) kind = kind " " $i
@@ -85,8 +85,8 @@ for chunk in "$WORK"/chunk.*; do
         }' "$chunk" >"$probe"
     mkdir -p "$WORK/build.$(basename "$chunk")"
     PROBE="$(kq_build_program "$probe" "$LIB" "$WORK/build.$(basename "$chunk")")" || { echo "layouts: FAILED -- a probe does not build ($probe)"; exit 1; }
-    "$NVM" "$PROBE" >>"$WORK/names.txt" || { echo "layouts: FAILED -- a probe does not run ($probe)"; exit 1; }
-    "$NVM" --layouts "$PROBE" >>"$WORK/all.txt" || { echo "layouts: FAILED -- kqvm --layouts"; exit 1; }
+    "$KQVM" "$PROBE" >>"$WORK/names.txt" || { echo "layouts: FAILED -- a probe does not run ($probe)"; exit 1; }
+    "$KQVM" --layouts "$PROBE" >>"$WORK/all.txt" || { echo "layouts: FAILED -- kqvm --layouts"; exit 1; }
 done
 awk '{ print $2 }' "$WORK/names.txt" | sort -u >"$WORK/expected.txt"
 

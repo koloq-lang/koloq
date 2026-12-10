@@ -90,7 +90,7 @@ them.
 
 One binary per subsystem. Each file `tests/test_xxx.c` has a `main()` that calls a series
 of `test_…()` functions; each one builds its state by hand (`kqvm_mem_t`, RTTI table,
-`kqvm_cpu_t`, and for the VM an `kqvm_prog_t` whose functions have their words, their K[] and
+`kqvm_cpu_t`, and for the VM a `kqvm_prog_t` whose functions have their words, their K[] and
 their tables) and checks with `assert` or with a failure counter. A failure returns a
 non-zero exit code. `tests/kqvm_test_support.h` provides portable temporary files and
 directories.
@@ -107,7 +107,7 @@ directories.
 `make test` builds and runs these 38 binaries. `make tsan2` builds under ThreadSanitizer,
 in `bin/tsan2/`, the five threaded actor tests (`sched`, `timers`, `pool`, `supervision`,
 `hooks`) and runs them; it is an on-demand target. The VM tests use no `.kqx` file: they
-build an `kqvm_prog_t` in memory (except `test_vm_loader`, which writes the bytes of a
+build a `kqvm_prog_t` in memory (except `test_vm_loader`, which writes the bytes of a
 file).
 
 **Two build systems, the same source list.**

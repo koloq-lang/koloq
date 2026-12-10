@@ -60,7 +60,7 @@ There are three kinds of failure, and each is told one way:
    answers, not as a broken tool.
 2. **An error of the call** — arguments that do not match the schema, a rule of chapter 2
    broken (`source` and `files` together, a path with `..`, a snippet too large), a symbol
-   not found, an `koloq` error, the project gone — is a result with `isError` true, whose
+   not found, a `koloq` error, the project gone — is a result with `isError` true, whose
    text is the message alone: one sentence, saying what is wrong and, when it is known,
    what to do (`did you mean …`, `run koloq lock`).
 3. **An error of the protocol** — an unknown tool, a request that is not one — is a

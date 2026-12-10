@@ -17,9 +17,9 @@ if [ -z "${KOLOQ_STD_LIB:-}" ]; then
     exit 1
 fi
 CORPUS="${COMPILED_CORPUS:-$REPO_ROOT/tests/lang/compiled/programs}"
-NVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
-if [ ! -x "$NVM" ]; then
-    echo "Error: $NVM is not built (make -C vm)" >&2
+KQVM="${KOLOQ_C_VM:-$REPO_ROOT/vm/bin/kqvm}"
+if [ ! -x "$KQVM" ]; then
+    echo "Error: $KQVM is not built (make -C vm)" >&2
     exit 1
 fi
 
@@ -31,8 +31,8 @@ echo "== building kqtc.kqs + the tools =="
 source "$TOOLCHAIN_DIR/tests/lib/common.sh"
 { kq_prepare_lib "$WORK/lib" && kq_prepare_tools "$WORK/lib" "$WORK/bin"; } >"$WORK/build.log" 2>&1 \
     || { cat "$WORK/build.log"; exit 1; }
-ln -sf "$NVM" "$WORK/bin/kqvm"
-NXC="$WORK/bin/kqc"
+ln -sf "$KQVM" "$WORK/bin/kqvm"
+KQC="$WORK/bin/kqc"
 NXA="$WORK/bin/kqa"
 NXL="$WORK/bin/kql"
 
@@ -62,7 +62,7 @@ for module in $MODULES; do
     implicit="--no-implicit-libs"
     case "$module" in os|convert|cli|path|fs) implicit="" ;; esac
     # shellcheck disable=SC2086
-    if (cd "$REPO_ROOT/std" && "$NXC" "$module" $implicit -f -d "$WORK/lib2" -c "$WORK/lib2/cache_$module" -l "$WORK/lib2" -l "$WORK/base" --std-dir "$WORK/lib2" --kqs "$module.kqs") >"$WORK/lib2/$module.log" 2>&1 && [ -f "$WORK/lib2/$module.kqs" ]; then
+    if (cd "$REPO_ROOT/std" && "$KQC" "$module" $implicit -f -d "$WORK/lib2" -c "$WORK/lib2/cache_$module" -l "$WORK/lib2" -l "$WORK/base" --std-dir "$WORK/lib2" --kqs "$module.kqs") >"$WORK/lib2/$module.log" 2>&1 && [ -f "$WORK/lib2/$module.kqs" ]; then
         echo "  ok $module"
     else
         echo "  KO $module: kqc --kqs failed"
@@ -78,7 +78,7 @@ for src in *.kq; do
     stem="${src%.kq}"
     out="$WORK/out/$stem"
     mkdir -p "$out"
-    if ! "$NXC" "$src" -f -d "$out" -c "$out/cache" -l "$WORK/lib2" -l "$WORK/base" --std-dir "$WORK/lib2" --kqx "$stem.kqx" >"$out/compile.log" 2>&1; then
+    if ! "$KQC" "$src" -f -d "$out" -c "$out/cache" -l "$WORK/lib2" -l "$WORK/base" --std-dir "$WORK/lib2" --kqx "$stem.kqx" >"$out/compile.log" 2>&1; then
         echo "  KO $stem: kqc failed"
         grep -E 'error|not supported' "$out/compile.log" | head -4 | sed 's/^/      /'
         ko=$((ko + 1))
@@ -86,7 +86,7 @@ for src in *.kq; do
     fi
     expected=0
     [ -f "$stem.exit" ] && expected="$(tr -d '[:space:]' <"$stem.exit")"
-    "$NVM" "$out/$stem.kqx" >"$out/stdout" 2>"$out/stderr"
+    "$KQVM" "$out/$stem.kqx" >"$out/stdout" 2>"$out/stderr"
     code=$?
     failed=""
     if [ "$code" != "$expected" ]; then

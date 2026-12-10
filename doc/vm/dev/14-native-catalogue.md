@@ -1155,7 +1155,7 @@ closes everything).
   the body is cleared (the CPU goes back to `RUNNING`) and the callback returns a null
   value: no Koloq frame waits for it on the other side of the C code. **Called from a
   thread other than the one that created it, it is refused**: it writes a message to
-  stderr and returns a null value, because an `kqvm_cpu_t` cannot be shared between
+  stderr and returns a null value, because a `kqvm_cpu_t` cannot be shared between
   threads.
 
 ## 14.29 `lang.dynlib` and `lang.reflect`
