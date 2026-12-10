@@ -108,7 +108,7 @@ EOF
 }
 
 # The activation files. KOLOQ_C_VM, the VM the tests run, only on Windows: elsewhere
-# they default to the tree's vm/bin/nvm.
+# they default to the tree's vm/bin/kqvm.
 write_activation() {
     local bin lib doc vm wbin wlib wdoc wprefix wrepo wvm
     bin="$(mixed "$PREFIX/bin")"; lib="$(mixed "$PREFIX/lib")"; doc="$(mixed "$PREFIX/doc")"

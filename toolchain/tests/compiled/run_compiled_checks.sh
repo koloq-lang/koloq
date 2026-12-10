@@ -29,7 +29,7 @@ mkdir -p "$WORK/lib" "$WORK/bin" "$WORK/out" "$WORK/base"
 
 echo "== building kqtc.kqs + the tools =="
 source "$TOOLCHAIN_DIR/tests/lib/common.sh"
-{ nx_prepare_lib "$WORK/lib" && nx_prepare_tools "$WORK/lib" "$WORK/bin"; } >"$WORK/build.log" 2>&1 \
+{ kq_prepare_lib "$WORK/lib" && kq_prepare_tools "$WORK/lib" "$WORK/bin"; } >"$WORK/build.log" 2>&1 \
     || { cat "$WORK/build.log"; exit 1; }
 ln -sf "$NVM" "$WORK/bin/kqvm"
 NXC="$WORK/bin/kqc"

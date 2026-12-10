@@ -23,7 +23,7 @@
 # is <DIR>. koloq-mcp runs in an empty directory (no project) with KOLOQ_MCP_TEST_SECRET set,
 # which koloq_run_snippet must not pass on (4.2).
 #
-# Usage: run_mcp_checks.sh <lib dir> <bin dir>   (nx_prepare_lib, nx_prepare_tools)
+# Usage: run_mcp_checks.sh <lib dir> <bin dir>   (kq_prepare_lib, kq_prepare_tools)
 #        UPDATE=1 rewrites references/ (review the diff, say why in the commit)
 #########################################################################################
 set -uo pipefail

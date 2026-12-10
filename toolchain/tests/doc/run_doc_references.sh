@@ -22,7 +22,7 @@
 # The paths in the dumps and the outputs are relative to the repository's root, so the
 # references are the same on every machine.
 #
-# Usage: run_doc_references.sh <lib dir> <bin dir>   (nx_prepare_lib, nx_prepare_tools)
+# Usage: run_doc_references.sh <lib dir> <bin dir>   (kq_prepare_lib, kq_prepare_tools)
 #        UPDATE=1 rewrites references/ (review the diff, say why in the commit)
 #########################################################################################
 set -uo pipefail
@@ -40,7 +40,7 @@ NVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
 DOC="toolchain/tests/doc"
 
 for p in dump_comments dump_ir dump_verify dump_zip commonmark; do
-    nxe="$(nx_build_program "$HERE/$p.kq" "$LIB" "$WORK")" || { echo "cannot build $p"; exit 1; }
+    nxe="$(kq_build_program "$HERE/$p.kq" "$LIB" "$WORK")" || { echo "cannot build $p"; exit 1; }
     printf -v "NXE_$p" '%s' "$nxe"
 done
 
@@ -100,7 +100,7 @@ while read -r name format args; do
         echo "status $status"
         # koloq-doc prints the output directory with `\` under Windows.
         sed -e '/^koloq-doc: wrote /s|\\|/|g' "$WORK/stdout" \
-            | sed -e "s|$WORK/out/|<OUT>/|g" -e "s|$(nx_native_path "$WORK")/out/|<OUT>/|g"
+            | sed -e "s|$WORK/out/|<OUT>/|g" -e "s|$(kq_native_path "$WORK")/out/|<OUT>/|g"
         echo "-- files"
         if [ -d "$out" ]; then
             (cd "$out" && find . -type f | LC_ALL=C sort | while IFS= read -r g; do sha256_of "$g"; done)
@@ -132,7 +132,7 @@ while read -r name args; do
         echo "koloq-doc markdown $args"
         echo "status $status"
         sed -e '/^koloq-doc: wrote /s|\\|/|g' "$WORK/stdout" \
-            | sed -e "s|$WORK/|<OUT>/|g" -e "s|$(nx_native_path "$WORK")/|<OUT>/|g"
+            | sed -e "s|$WORK/|<OUT>/|g" -e "s|$(kq_native_path "$WORK")/|<OUT>/|g"
         echo "-- entries"
         if [ -f "$zip" ]; then
             "$NVM" --heap-size 256M "$NXE_dump_zip" "$zip" 2>&1

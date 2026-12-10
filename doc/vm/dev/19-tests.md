@@ -46,7 +46,7 @@ a `&` ignore SIGINT, which some cases test).
 check concern), `--step` (N2, what is not pushed yet) and no option (N3, everything). The
 `koloq-checks` skill of the Koloq repository says which one to run when. It does four things.
 
-1. **It copies the tree** (`nx_snapshot_exec`): `rsync` of the tree, without `.git`, and of
+1. **It copies the tree** (`kq_snapshot_exec`): `rsync` of the tree, without `.git`, and of
    the standard library into a directory reused from one run to the next
    (`KOLOQ_GATE_SNAPSHOT`, by default under `TMPDIR`). Everything runs in the copy, with
    its compiler, its tools and its VMs. The working tree can keep changing: the result is

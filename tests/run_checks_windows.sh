@@ -26,7 +26,7 @@ export KQ_LEVEL=n3 KQ_SELFHOST=1
 # The lang.ffi cases of the native suite build their C library with cl.
 source vm/build/msvc_windows.sh
 msvc_export || { echo "Error: vcvars gave no cl" >&2; exit 1; }
-if ! (source build/kqc_choice.sh && KOLOQ_NXC=native nxc_choose); then
+if ! (source build/kqc_choice.sh && KOLOQ_KQC=native kqc_choose); then
     echo "=== the installed tools are older than their sources: run build/build.sh all first ==="
     exit 1
 fi

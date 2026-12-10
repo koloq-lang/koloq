@@ -74,7 +74,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 # The native compiler builds the phase's code.
 source "$REPO_ROOT/build/kqc_choice.sh"
-KOLOQ_NXC=native nxc_choose || exit 1
+KOLOQ_KQC=native kqc_choose || exit 1
 KEEP="$KQ_CACHE/lsp"
 mkdir -p "$KEEP/lib" "$KEEP/bin"
 (cd "$KQ_TOOLCHAIN_DIR" && "${KQC_CMD[@]}" kqtc -c "$KEEP/cache-kqtc" -d "$KEEP/lib" -l "$KOLOQ_STD_LIB" \
@@ -88,7 +88,7 @@ prepared() {
     # The paths as the server reads them (`C:/...` under Windows), and in a `file:`
     # URI with the `/` before a drive (`file:///C:/...`); unchanged elsewhere.
     local fx repo fxu repou
-    fx="$(nx_native_path "$HERE/fixtures")"; repo="$(nx_native_path "$REPO_ROOT")"
+    fx="$(kq_native_path "$HERE/fixtures")"; repo="$(kq_native_path "$REPO_ROOT")"
     fxu="$fx"; case "$fxu" in /*) ;; *) fxu="/$fxu" ;; esac
     repou="$repo"; case "$repou" in /*) ;; *) repou="/$repou" ;; esac
     sed -e "s|file://@FIXTURES@|file://$fxu|g" -e "s|file://@REPO@|file://$repou|g" \
@@ -118,7 +118,7 @@ if [ "${1:-}" = "--robustness" ]; then
     fi
     awk '{printf "%d\t%s\n", NR, $0}' "$WORK/files" >"$WORK/jobs"
     # A time limit without `timeout` (absent on macOS): an alarm, then the program.
-    nx_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 900 "$NVM" --heap-size 2G "$ROBUST"
+    kq_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 900 "$NVM" --heap-size 2G "$ROBUST"
     ok=0
     ko=0
     texts=0
@@ -163,7 +163,7 @@ if [ "${1:-}" = "--properties" ]; then
             *) printf '%d\t%s\n' "$n" "$file" >>"$WORK/jobs" ;;
         esac
     done <"$WORK/files"
-    nx_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 900 "$NVM" --heap-size 2G "$PROPS"
+    kq_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 900 "$NVM" --heap-size 2G "$PROPS"
     ok=0
     ko=0
     skipped=0
@@ -189,7 +189,7 @@ if [ "${1:-}" = "--properties" ]; then
     echo "lsp properties ok=$ok ko=$ko skipped=$skipped (definition, references, symbols)"
     # The renamed copies, compiled and run.
     export RENAME_NXC="${KQC_CMD[0]}" RENAME_NVM="$NVM"
-    nx_run_jobs "$WORK/renames" "$WORK/rout" "$HERE/rename_check.sh"
+    kq_run_jobs "$WORK/renames" "$WORK/rout" "$HERE/rename_check.sh"
     rok=0
     rko=0
     rskip=0
@@ -216,7 +216,7 @@ if [ "${1:-}" = "--formatting" ]; then
         find "$KQ_TOOLCHAIN_DIR/kqtc" "$KQ_TOOLCHAIN_DIR/../std" "$KQ_TOOLCHAIN_DIR/tools" -name '*.kq' | sort >"$WORK/files"
     fi
     awk '{printf "%d\t%s\n", NR, $0}' "$WORK/files" >"$WORK/jobs"
-    nx_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 300 "$NVM" --heap-size 2G "$CHECK"
+    kq_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 300 "$NVM" --heap-size 2G "$CHECK"
     ok=0
     ko=0
     lines=0
@@ -249,7 +249,7 @@ if [ "${1:-}" = "--diagnostics" ]; then
              "$REPO_ROOT/tests/vm/lang/programs" -maxdepth 1 -name '*.kq' | sort >"$WORK/files"
     fi
     awk '{printf "%d\t%s\n", NR, $0}' "$WORK/files" >"$WORK/jobs"
-    nx_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 300 "$NVM" --heap-size 2G "$CHECK"
+    kq_run_jobs "$WORK/jobs" "$WORK/out" perl -e 'alarm shift; exec @ARGV' 300 "$NVM" --heap-size 2G "$CHECK"
     ok=0
     ko=0
     while IFS=$'\t' read -r n file; do

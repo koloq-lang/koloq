@@ -61,14 +61,14 @@ REPO="$(cd "$HERE/.." && pwd)"
 OUT=""
 CHECK=1
 RUNTIME=0
-NXP=1
+KQP=1
 NATIVE=""
 FROM_KIT=""
 for arg in "$@"; do
     case "$arg" in
         --no-check) CHECK=0 ;;
         --runtime) RUNTIME=1 ;;
-        --no-kqp) NXP=0 ;;
+        --no-kqp) KQP=0 ;;
         --native) NATIVE_NEXT=1 ;;
         --from-kit) FROM_NEXT=1 ;;
         --target) TARGET_NEXT=1 ;;
@@ -86,7 +86,7 @@ if [ -n "$FROM_KIT" ]; then
         { echo "dist: --from-kit: $FROM_KIT is not a toolchain (bin/kqx, lib/root.kqs, doc)" >&2; exit 1; }
     [ -n "$NATIVE" ] || { echo "dist: --from-kit needs --native (the target's own binaries)" >&2; exit 1; }
     SRC_BIN="$FROM_KIT/bin"; SRC_LIB="$FROM_KIT/lib"; SRC_DOC="$FROM_KIT/doc"
-    NXP=0
+    KQP=0
 else
     for v in KOLOQ_STD_BIN KOLOQ_STD_LIB KOLOQ_STD_DOC; do
         [ -n "${!v:-}" ] && [ -d "${!v}" ] || { echo "dist: $v is not set (an active development environment, built by build/build.sh all)" >&2; exit 1; }
@@ -138,7 +138,7 @@ NAME="koloq-$VERSION-$TARGET"
 # The installed tools must be those of these sources (the check run_checks.sh makes); a toolchain
 # given by --from-kit was checked when it was assembled.
 if [ -z "$FROM_KIT" ]; then
-    (source "$REPO/build/kqc_choice.sh" && KOLOQ_NXC=native nxc_choose) ||
+    (source "$REPO/build/kqc_choice.sh" && KOLOQ_KQC=native kqc_choose) ||
         { echo "dist: the installed tools are older than their sources: build/build.sh all" >&2; exit 1; }
     [ -x "$SRC_BIN/kqvm$EXE" ] && [ -f "$SRC_LIB/root.kqs" ] && [ -f "$SRC_DOC/koloq-doc-md.zip" ] ||
         { echo "dist: the environment is not fully built (kqvm, the standard library, the documentation): build/build.sh all" >&2; exit 1; }
@@ -263,14 +263,14 @@ done
 
 # The tools as packages: the same build as the toolchain's (the debug profile build.sh installs),
 # so each .kqp holds the toolchain's program byte for byte.
-if [ "$RUNTIME" = 0 ] && [ "$NXP" = 1 ]; then
+if [ "$RUNTIME" = 0 ] && [ "$KQP" = 1 ]; then
     mkdir -p "$OUT/kqp"
-    for nxe in "$KIT"/bin/kqx/*.kqx; do
-        tool="$(basename "$nxe" .kqx)"
+    for kqx in "$KIT"/bin/kqx/*.kqx; do
+        tool="$(basename "$kqx" .kqx)"
         "$KOLOQ_STD_BIN/koloq$EXE" pack -C "$REPO/toolchain" -p "$tool" --profile debug -d "$OUT/kqp" \
             >"$OUT/kqp/$tool.log" 2>&1 || { echo "dist: FAILED: koloq pack $tool:" >&2; tail -5 "$OUT/kqp/$tool.log" >&2; exit 1; }
         kqp="$(ls "$OUT/kqp/$tool"-*.kqp 2>/dev/null | head -1)"
-        [ -n "$kqp" ] && tar -xzOf "$kqp" "bin/$tool.kqx" | cmp -s - "$nxe" ||
+        [ -n "$kqp" ] && tar -xzOf "$kqp" "bin/$tool.kqx" | cmp -s - "$kqx" ||
             { echo "dist: FAILED: $(basename "${kqp:-$tool.kqp}") does not hold the toolchain's bin/kqx/$tool.kqx" >&2; exit 1; }
         rm -f "$OUT/kqp/$tool.log"
     done

@@ -118,7 +118,7 @@ seed_stage() {
     mkdir -p "$dir"
     log="$dir/build.log"
     echo "seed.sh: $(basename "$dir"): kqtc" >&2
-    (cd "$REPO/toolchain" && "$@" kqtc -f -d "$dir" -c "$dir/cache_nxtc" \
+    (cd "$REPO/toolchain" && "$@" kqtc -f -d "$dir" -c "$dir/cache_kqtc" \
         -l "$std" --std-dir "$std" --kqs kqtc.kqs --package-name kqtc) >>"$log" 2>&1 \
         || { cat "$log" >&2; echo "seed.sh: kqtc did not build in $(basename "$dir")" >&2; exit 1; }
     for tool in kqc kqa kql; do

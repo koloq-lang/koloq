@@ -6,7 +6,7 @@
 # A check reads the working tree for as long as it runs -- sources, test
 # scripts, the binaries `make` rebuilds. Editing any of it under a running
 # check grades a mix of two states, so the tree used to stay untouched until
-# the check ended. `nx_snapshot_exec` takes the copy the check runs on
+# the check ended. `kq_snapshot_exec` takes the copy the check runs on
 # instead: the tree is free to change while it runs.
 #
 # The copy lives in ONE directory, reused from one run to the next: rsync
@@ -20,8 +20,8 @@
 # under the first. KOLOQ_GATE_SNAPSHOT names another directory.
 #########################################################################################
 
-# nx_snapshot_exec <repo> <script relative to the repo> [arguments...]
-nx_snapshot_exec() {
+# kq_snapshot_exec <repo> <script relative to the repo> [arguments...]
+kq_snapshot_exec() {
     local repo="$1" script="$2"
     shift 2
     # One copy PER REPOSITORY: two checkouts of the same user (Dev, CoDev) share

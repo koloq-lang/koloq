@@ -32,7 +32,7 @@
 # loads, runs v2, v5 and v7, and refuses v3, v4, v6 and v8.
 # What each step prints (paths masked) must match api_checks.expected.
 #
-# Usage: run_api_checks.sh <lib dir> <bin dir>   (nx_prepare_lib, nx_prepare_tools)
+# Usage: run_api_checks.sh <lib dir> <bin dir>   (kq_prepare_lib, kq_prepare_tools)
 #        UPDATE=1 rewrites api_checks.expected (review the diff)
 #########################################################################################
 set -uo pipefail
@@ -49,7 +49,7 @@ NVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
 export PATH="$(dirname "$NVM"):$PATH"
 export KOLOQ_STD_LIB="$LIB"
 source "$REPO/toolchain/tests/lib/common.sh"
-DUMP="$(nx_build_program "$HERE/api_dump.kq" "$LIB" "$WORK")" || { echo "cannot build api_dump"; exit 1; }
+DUMP="$(kq_build_program "$HERE/api_dump.kq" "$LIB" "$WORK")" || { echo "cannot build api_dump"; exit 1; }
 
 # core <version>: core.kqs of that version, in $WORK/lib (zlog.kqs beside it).
 core() {

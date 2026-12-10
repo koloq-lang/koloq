@@ -6,12 +6,12 @@
 # else the last commit. A level computes them once, before the snapshot (which has
 # no .git), and hands them on in the file $KQ_CHANGED_LIST.
 
-# nx_change_base <repo>: the commit the changes are counted from: KQ_CHANGED_BASE when
+# kq_change_base <repo>: the commit the changes are counted from: KQ_CHANGED_BASE when
 # set; with KQ_CHANGED_FROM=last-check (N1), the state the last green N1 or N2 checked
 # (refs/koloq/last-check, written by run_checks.sh) when it is in this branch's history;
 # else what the branch will bring to main: from its merge base with origin/main, or from its
 # upstream when there is no origin/main.
-nx_change_base() {
+kq_change_base() {
     local repo="$1" base last parent
     if [ -n "${KQ_CHANGED_BASE:-}" ]; then
         echo "$KQ_CHANGED_BASE"
@@ -43,16 +43,16 @@ nx_change_base() {
     echo HEAD
 }
 
-# nx_changed_files <repo>: the changed paths, one per line, relative to the repository
+# kq_changed_files <repo>: the changed paths, one per line, relative to the repository
 # -- from $KQ_CHANGED_LIST when a level handed them on.
-nx_changed_files() {
+kq_changed_files() {
     local repo="$1"
     if [ -n "${KQ_CHANGED_LIST:-}" ] && [ -f "$KQ_CHANGED_LIST" ]; then
         cat "$KQ_CHANGED_LIST"
         return
     fi
     local base main
-    base="$(nx_change_base "$repo")"
+    base="$(kq_change_base "$repo")"
     main="$(git -C "$repo" merge-base HEAD origin/main 2>/dev/null)"
     {
         if [ -n "$main" ] && [ "$base" != "$main" ] && [ -z "${KQ_CHANGED_BASE:-}" ] &&
@@ -72,7 +72,7 @@ nx_changed_files() {
     } | sort -u
 }
 
-# nx_change_areas: the areas of the paths read on stdin, one per line:
+# kq_change_areas: the areas of the paths read on stdin, one per line:
 #   c          the C VM (vm)
 #   compiler   the native compiler (kqtc but its language server, package manager and
 #              doc, tools/kqc): what the sweeps' programs are compiled with
@@ -88,7 +88,7 @@ nx_changed_files() {
 #   native     the native toolchain (toolchain): the native suite's own business
 #   none       documentation
 #   all        a path the mapping does not know: everything runs
-nx_change_areas() {
+kq_change_areas() {
     local f m
     while IFS= read -r f; do
         [ -n "$f" ] || continue

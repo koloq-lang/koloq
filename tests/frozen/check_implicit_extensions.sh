@@ -24,7 +24,7 @@ export PATH="$BIN:$(dirname "$NVM"):$PATH"
 export KOLOQ_STD_LIB="$LIB"
 source "$REPO/toolchain/tests/lib/common.sh"
 
-CHECK="$(nx_build_program "$HERE/implicit_extensions.kq" "$LIB" "$WORK")" || { echo "implicit extensions: FAILED -- cannot build implicit_extensions"; exit 1; }
+CHECK="$(kq_build_program "$HERE/implicit_extensions.kq" "$LIB" "$WORK")" || { echo "implicit extensions: FAILED -- cannot build implicit_extensions"; exit 1; }
 (cd "$REPO" && find std -name '*.kq' | sort | xargs "$NVM" --heap-size 1G "$CHECK") >"$WORK/out.txt" 2>&1
 grep -v '^implicit extensions:' "$WORK/out.txt" | sed -E 's/ \([^)]*:[0-9]+\)//g' | sort -u >"$WORK/found.txt"
 grep -v '^#' "$HERE/implicit_extensions_known.txt" | grep -v '^$' | sort -u >"$WORK/known.txt"

@@ -16,11 +16,11 @@ cd "$REPO" || exit 1
 . toolchain/tests/lib/common.sh
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxpkg-native.XXXXXX")"
 [ "${KEEP_WORK:-0}" = 1 ] && echo "work dir: $WORK" || trap 'rm -rf "$WORK"' EXIT
-nx_prepare_lib "$WORK/lib" >"$WORK/prep.log" 2>&1 || { echo "cannot build kqtc.kqs:"; tail -20 "$WORK/prep.log"; exit 1; }
-nxe="$(nx_build_program toolchain/tools/koloq "$WORK/lib" "$WORK" 2>"$WORK/build.log")" || { echo "cannot build koloq:"; grep -A10 "Compilation failure" "$WORK/build.log"; exit 1; }
+kq_prepare_lib "$WORK/lib" >"$WORK/prep.log" 2>&1 || { echo "cannot build kqtc.kqs:"; tail -20 "$WORK/prep.log"; exit 1; }
+nxe="$(kq_build_program toolchain/tools/koloq "$WORK/lib" "$WORK" 2>"$WORK/build.log")" || { echo "cannot build koloq:"; grep -A10 "Compilation failure" "$WORK/build.log"; exit 1; }
 # kqapp, which installs and runs applications (doc/tools/spec/kqapp): the tests of
 # run, install, upgrade and verify start it as KOLOQ_APP_NATIVE.
-app_nxe="$(nx_build_program toolchain/tools/kqapp "$WORK/lib" "$WORK" 2>"$WORK/build-nxapp.log")" || { echo "cannot build kqapp:"; grep -A10 "Compilation failure" "$WORK/build-nxapp.log"; exit 1; }
+app_nxe="$(kq_build_program toolchain/tools/kqapp "$WORK/lib" "$WORK" 2>"$WORK/build-nxapp.log")" || { echo "cannot build kqapp:"; grep -A10 "Compilation failure" "$WORK/build-nxapp.log"; exit 1; }
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
         # The tests start it as a process, which runs only a `.exe` there: the tools'
@@ -30,11 +30,11 @@ case "$(uname -s)" in
         cp "$nxe" "$WORK/kqx/koloq.kqx"
         cp "$KOLOQ_STD_BIN/koloq-launcher.exe" "$WORK/nxpkg-native.exe"
         printf 'vm=kqvm\nheap=1G\nvm_args=-l "%s" -l "%s"\nkqx=kqx\\koloq.kqx\n' \
-            "$(nx_native_path "$WORK/lib")" "$(nx_native_path "$KOLOQ_STD_LIB")" >"$WORK/nxpkg-native.launch"
+            "$(kq_native_path "$WORK/lib")" "$(kq_native_path "$KOLOQ_STD_LIB")" >"$WORK/nxpkg-native.launch"
         cp "$app_nxe" "$WORK/kqx/kqapp.kqx"
         cp "$KOLOQ_STD_BIN/koloq-launcher.exe" "$WORK/nxapp-native.exe"
         printf 'vm=kqvm\nheap=1G\nvm_args=-l "%s" -l "%s"\nkqx=kqx\\kqapp.kqx\n' \
-            "$(nx_native_path "$WORK/lib")" "$(nx_native_path "$KOLOQ_STD_LIB")" >"$WORK/nxapp-native.launch"
+            "$(kq_native_path "$WORK/lib")" "$(kq_native_path "$KOLOQ_STD_LIB")" >"$WORK/nxapp-native.launch"
         ;;
     *)
         cat >"$WORK/nxpkg-native" <<LAUNCHER
@@ -53,8 +53,8 @@ esac
 # on PATH, the installed one first -- the one build.sh last installed (the harness builds
 # its own kqc from the tree).
 [ -x "${KOLOQ_STD_BIN:-}/kqc" ] && PATH="$KOLOQ_STD_BIN:$PATH"
-KOLOQ_NATIVE="$(nx_native_path "$WORK/nxpkg-native")"
-KOLOQ_APP_NATIVE="$(nx_native_path "$WORK/nxapp-native")"
+KOLOQ_NATIVE="$(kq_native_path "$WORK/nxpkg-native")"
+KOLOQ_APP_NATIVE="$(kq_native_path "$WORK/nxapp-native")"
 export KOLOQ_NATIVE KOLOQ_APP_NATIVE
 # The tests (tests/pkg/programs, each a program checking one area of koloq or kqapp,
 # run by koloq-sweep). The last line is what run_tests.sh reads: `<n> passed`, or

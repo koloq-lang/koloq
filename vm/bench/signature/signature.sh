@@ -421,6 +421,7 @@ m3() {
 # ---- M4 The tools ------------------------------------------------------------------------
 # A toolchain's command by its name: the Koloq name, or the earlier one a toolchain built
 # before the tools were renamed still installs (kqc / nxc, kqdis / dnx, kqvm / nvm).
+# fallback for revisions before the tool rename; remove after 1.0
 m4_tool() { # <toolchain root> <name> <earlier name>
     if [ -x "$1/bin/$2$EXE" ]; then echo "$1/bin/$2$EXE"
     elif [ -x "$1/bin/$3$EXE" ]; then echo "$1/bin/$3$EXE"

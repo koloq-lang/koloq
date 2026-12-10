@@ -5,7 +5,7 @@
 # workspace toolchain/koloq.toml, and gets what the build scripts get
 # in either build:
 #
-#   A. the build scripts, as build.sh runs them: build_nxtc.sh then build_tools.sh, with
+#   A. the build scripts, as build.sh runs them: build_kqtc.sh then build_tools.sh, with
 #      a native kqc built from this tree (installed in a directory of their own);
 #   B. `koloq build` of a copy of the workspace, by a native koloq built from this tree,
 #      compiling in its process.
@@ -35,9 +35,9 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/selfhost.XXXXXX")"
 
 # The native kqc and koloq of this tree, built by the installed kqc (the tests' oracle; the
 # native kqc built by itself gives the same bytes).
-nx_prepare_lib "$WORK/lib" >"$WORK/prep.log" 2>&1 || { echo "cannot build kqtc.kqs:"; tail -20 "$WORK/prep.log"; exit 1; }
-NXC="$(nx_build_program "$TOOLCHAIN_DIR/tools/kqc" "$WORK/lib" "$WORK" 2>"$WORK/nxc.log")" || { echo "cannot build tools/kqc"; tail -20 "$WORK/nxc.log"; exit 1; }
-NXPKG="$(nx_build_program "$TOOLCHAIN_DIR/tools/koloq" "$WORK/lib" "$WORK" 2>"$WORK/nxpkg.log")" || { echo "cannot build tools/koloq"; tail -20 "$WORK/nxpkg.log"; exit 1; }
+kq_prepare_lib "$WORK/lib" >"$WORK/prep.log" 2>&1 || { echo "cannot build kqtc.kqs:"; tail -20 "$WORK/prep.log"; exit 1; }
+NXC="$(kq_build_program "$TOOLCHAIN_DIR/tools/kqc" "$WORK/lib" "$WORK" 2>"$WORK/nxc.log")" || { echo "cannot build tools/kqc"; tail -20 "$WORK/nxc.log"; exit 1; }
+NXPKG="$(kq_build_program "$TOOLCHAIN_DIR/tools/koloq" "$WORK/lib" "$WORK" 2>"$WORK/nxpkg.log")" || { echo "cannot build tools/koloq"; tail -20 "$WORK/nxpkg.log"; exit 1; }
 
 # The standard library without kqtc: each build puts its own kqtc.kqs beside it.
 mkdir -p "$WORK/std"
@@ -61,11 +61,11 @@ for f in koloq-launcher koloq-launcher.exe; do
         cp "$KOLOQ_STD_BIN/$f" "$WORK/a/bin/"
     fi
 done
-echo "== A: build_nxtc.sh, build_tools.sh =="
+echo "== A: build_kqtc.sh, build_tools.sh =="
 (
-    export KOLOQ_STD_BIN="$WORK/a/bin" KOLOQ_STD_LIB="$WORK/a/lib" KOLOQ_NXC=native
-    unset NXTC_NO_DOCS
-    "$TOOLCHAIN_DIR/../build/build_nxtc.sh" "$WORK/a/lib" &&
+    export KOLOQ_STD_BIN="$WORK/a/bin" KOLOQ_STD_LIB="$WORK/a/lib" KOLOQ_KQC=native
+    unset KQTC_NO_DOCS
+    "$TOOLCHAIN_DIR/../build/build_kqtc.sh" "$WORK/a/lib" &&
         KOLOQ_TOOLS_ONLY="$TOOLS" "$TOOLCHAIN_DIR/../build/build_tools.sh" "$WORK/a/out"
 ) >"$WORK/a.log" 2>&1 || { echo "MISMATCH selfhost: the build scripts failed"; tail -20 "$WORK/a.log"; exit 1; }
 
@@ -73,9 +73,9 @@ echo "== A: build_nxtc.sh, build_tools.sh =="
 echo "== B: koloq build -C toolchain =="
 mkdir -p "$WORK/b/ws/lib" "$WORK/b/ws/tools"
 cp "$TOOLCHAIN_DIR/koloq.toml" "$WORK/b/ws/"
-nx_copy_tree "$TOOLCHAIN_DIR/kqtc" "$WORK/b/ws/kqtc" target .koloq
+kq_copy_tree "$TOOLCHAIN_DIR/kqtc" "$WORK/b/ws/kqtc" target .koloq
 for t in $TOOLS; do
-    nx_copy_tree "$TOOLCHAIN_DIR/tools/$t" "$WORK/b/ws/tools/$t" target .koloq
+    kq_copy_tree "$TOOLCHAIN_DIR/tools/$t" "$WORK/b/ws/tools/$t" target .koloq
 done
 (
     export KOLOQ_STD_LIB="$WORK/std" KOLOQ_COMPILE_MODE=in-process
@@ -130,7 +130,7 @@ done
 # section lists), with the native kqdis the build scripts made
 # (it holds kqtc.kqs) and the native docs dumper. The metadata view
 # (kqdis -m) is not compared.
-EMBEDDED="$(nx_build_program "$TOOLCHAIN_DIR/tests/doc/dump_embedded.kq" "$WORK/lib" "$WORK" 2>"$WORK/embedded.log")" \
+EMBEDDED="$(kq_build_program "$TOOLCHAIN_DIR/tests/doc/dump_embedded.kq" "$WORK/lib" "$WORK" 2>"$WORK/embedded.log")" \
     || { echo "cannot build tests/doc/dump_embedded.kq"; tail -20 "$WORK/embedded.log"; exit 1; }
 # Each listed beside the same standard library: kqdis gives a call's argument count from the
 # library beside the listed one that defines the callee, 0 when there is none.

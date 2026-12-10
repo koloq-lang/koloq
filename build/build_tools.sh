@@ -33,7 +33,7 @@
 # Requires an active development environment (build/devenv.sh), which sets
 # KOLOQ_STD_LIB and KOLOQ_STD_BIN.
 #
-# Built with the native kqc by default, the published seed with KOLOQ_NXC=seed
+# Built with the native kqc by default, the published seed with KOLOQ_KQC=seed
 # (build/kqc_choice.sh); KOLOQ_TOOLS_ONLY="<tool> ..." builds only those (the
 # seed stage, `build/build.sh seed`, builds kqc with the seed compiler).
 # KOLOQ_BUILD_JOBS bounds the tools compiled at a time (default: one per 2 GB of
@@ -88,7 +88,7 @@ KOLOQ_TOOLS=(
     "kqdbg tools/kqdbg"
     "kqdoc tools/kqdoc"
     "kqcldr tools/kqcldr"
-    # The compiler. Like dnx/nxa/kql, it runs from its launcher, here
+    # The compiler. Like kqdis/kqa/kql, it runs from its launcher, here
     # $KOLOQ_STD_BIN/kqc, and the build
     # scripts build with it (build/kqc_choice.sh).
     "kqc   tools/kqc"
@@ -103,11 +103,11 @@ KOLOQ_TOOLS=(
     "kqlsp tools/kqlsp"
     # The toolchain's test runner: the gate's sweeps.
     "kqsweep tools/kqsweep"
-    # The MCP server for assistants (doc/tools/spec/koloq-mcp/): it compiles in process, as nxc.
+    # The MCP server for assistants (doc/tools/spec/koloq-mcp/): it compiles in process, as kqc.
     "kqmcp tools/kqmcp"
     # The profiler (doc/tools/spec/koloq-prof/): runs a program on kqvm-prof, reads its profile.
     "kqprof tools/kqprof"
-    # The REPL (doc/tools/spec/koloq-repl/): it compiles each entry in process, as nxc.
+    # The REPL (doc/tools/spec/koloq-repl/): it compiles each entry in process, as kqc.
     "kqrepl tools/kqrepl"
 )
 # The heap of the tool whose sources are toolchain/<srcdir>: its koloq.toml's heap-size.
@@ -144,15 +144,15 @@ fi
 source "$HERE/kqc_choice.sh"
 # shellcheck source=../vm/build/win_install.sh
 source "$HERE/../vm/build/win_install.sh"
-nxc_choose || exit 1
+kqc_choose || exit 1
 # The names of its options (a published seed may know only the earlier ones).
 kqc_option_names
 # The sum of the sources kqc is built from, taken before the build: written beside it when it is
-# installed (nxc_choose compares it), never ahead of a source edited meanwhile.
-KQC_SRCSUM="$(nxc_sources_sum)"
+# installed (kqc_choose compares it), never ahead of a source edited meanwhile.
+KQC_SRCSUM="$(kqc_sources_sum)"
 
-NXE_DIR="$OUT_BIN_DIR/kqx"
-mkdir -p "$NXE_DIR"
+KQX_DIR="$OUT_BIN_DIR/kqx"
+mkdir -p "$KQX_DIR"
 
 ON_WINDOWS=0
 case "$(uname -s)" in
@@ -190,7 +190,7 @@ KQ_KOLOQ_LAUNCHER="$OUT_BIN_DIR/koloq"
 [ "$ON_WINDOWS" = 1 ] && KQ_KOLOQ_LAUNCHER="$OUT_BIN_DIR/koloq.exe"
 BUILD_WITH=direct
 if [ -z "${KOLOQ_TOOLS_ONLY:-}" ] && [ "${KOLOQ_BUILD_DIRECT:-0}" != 1 ] \
-        && [ "${KOLOQ_NXC:-native}" = native ] && [ -x "$KQ_KOLOQ_LAUNCHER" ]; then
+        && [ "${KOLOQ_KQC:-native}" = native ] && [ -x "$KQ_KOLOQ_LAUNCHER" ]; then
     BUILD_WITH=koloq
 fi
 BUILD_TMP="$(mktemp -d)"
@@ -207,15 +207,15 @@ if [ "$BUILD_WITH" = koloq ]; then
     # tools are then built directly, once, as the seed builds them; the next build uses the
     # koloq that reads them.
     if ! PATH="$OUT_BIN_DIR:$PATH" KOLOQ_COMPILE_MODE=subprocess \
-            "$KQ_KOLOQ_LAUNCHER" build -C "$TOOLCHAIN" --target-dir "$TARGET_DIR" 2>"$BUILD_TMP/nxpkg.err"; then
-        cat "$BUILD_TMP/nxpkg.err" >&2
-        if grep -q "^error: .*/policy/[^/:]*\.schema\.toml:[0-9]*: " "$BUILD_TMP/nxpkg.err"; then
+            "$KQ_KOLOQ_LAUNCHER" build -C "$TOOLCHAIN" --target-dir "$TARGET_DIR" 2>"$BUILD_TMP/koloq.err"; then
+        cat "$BUILD_TMP/koloq.err" >&2
+        if grep -q "^error: .*/policy/[^/:]*\.schema\.toml:[0-9]*: " "$BUILD_TMP/koloq.err"; then
             echo "==> The installed koloq does not read the standard library's configuration schemas: the tools are built directly"
             rm -rf "$BUILD_TMP"
             KOLOQ_BUILD_DIRECT=1 exec bash "$0"
         fi
         # toolchain/koloq.lock is not tracked: one an earlier koloq wrote is rewritten, once.
-        if [ "${KQ_TOOLCHAIN_RELOCKED:-0}" != 1 ] && grep -q 'run `koloq lock`' "$BUILD_TMP/nxpkg.err"; then
+        if [ "${KQ_TOOLCHAIN_RELOCKED:-0}" != 1 ] && grep -q 'run `koloq lock`' "$BUILD_TMP/koloq.err"; then
             echo "==> toolchain/koloq.lock was written by an earlier koloq: rewritten"
             PATH="$OUT_BIN_DIR:$PATH" "$KQ_KOLOQ_LAUNCHER" lock -C "$TOOLCHAIN" || exit 1
             rm -rf "$BUILD_TMP"
@@ -223,8 +223,8 @@ if [ "$BUILD_WITH" = koloq ]; then
         fi
         exit 1
     fi
-    cat "$BUILD_TMP/nxpkg.err" >&2
-    if [ "${NXTC_PREBUILT:-0}" != 1 ]; then
+    cat "$BUILD_TMP/koloq.err" >&2
+    if [ "${KQTC_PREBUILT:-0}" != 1 ]; then
         cp "$TARGET_DIR/debug/kqtc.kqs" "$KOLOQ_STD_LIB/kqtc.kqs"
     fi
     for entry in "${KOLOQ_TOOLS[@]}"; do
@@ -236,20 +236,20 @@ else
 #    from a previous stdlib build silently mismatches on symbol names once the stdlib is
 #    rebuilt, e.g. after a mangling-scheme change; rebuilding it here every time is cheap
 #    and avoids that whole class of bug)
-#    NXTC_PREBUILT=1 skips it: the test scripts give a library directory whose
+#    KQTC_PREBUILT=1 skips it: the test scripts give a library directory whose
 #    kqtc.kqs they have just built from these sources (tests/lib/common.sh).
-if [ "${NXTC_PREBUILT:-0}" = 1 ]; then
+if [ "${KQTC_PREBUILT:-0}" = 1 ]; then
     echo "==> [1/2] kqtc.kqs: prebuilt in $KOLOQ_STD_LIB"
 else
     echo "==> [1/2] Building prerequisite: kqtc.kqs"
-    "$HERE/build_nxtc.sh" "$KOLOQ_STD_LIB"
+    "$HERE/build_kqtc.sh" "$KOLOQ_STD_LIB"
 fi
 
 # 2. Build each tool's .kqx into <out>/kqx/, then generate its launcher.
 echo "==> [2/2] Building ${#KOLOQ_TOOLS[@]} native tool(s)"
 # The tools do not depend on one another: they are compiled side by side, each
 # with a cache directory of its own, then installed in turn -- written aside
-# first: the native kqc compiling them runs from $NXE_DIR/kqc.kqx.
+# first: the native kqc compiling them runs from $KQX_DIR/kqc.kqx.
 # At most KOLOQ_BUILD_JOBS at a time: a native kqc takes 0.2 to 1.8 GB (measured),
 # so the default is one compilation per 2 GB of memory, no more than the CPUs.
 build_jobs() {
@@ -309,9 +309,9 @@ for entry in "${KOLOQ_TOOLS[@]}"; do
     read -r tool srcdir <<< "$entry"
 
     echo "    - $tool.kqx ($srcdir)"
-    mv "$BUILD_TMP/out/$tool.kqx" "$NXE_DIR/$tool.kqx"
+    mv "$BUILD_TMP/out/$tool.kqx" "$KQX_DIR/$tool.kqx"
     if [ "$tool" = kqc ]; then
-        printf '%s\n' "$KQC_SRCSUM" >"$NXE_DIR/kqc.srcsum"
+        printf '%s\n' "$KQC_SRCSUM" >"$KQX_DIR/kqc.srcsum"
     fi
 
     # A copy left directly in the bin directory by a build that predates the
@@ -325,7 +325,7 @@ for entry in "${KOLOQ_TOOLS[@]}"; do
     launcher="$OUT_BIN_DIR/$first"
 
     # The launcher copied under each of the tool's commands (koloq_names: koloq-compile and
-    # kqc for nxc...), driven by <command>.launch: the VM, the default heap
+    # kqc for the compiler...), driven by <command>.launch: the VM, the default heap
     # (KOLOQ_<COMMAND>_HEAP_SIZE overrides it) and the program, which keeps the tool's name
     # (kqx/kqc.kqx). A launcher left under the tool's own name by an earlier build is removed:
     # only the commands are installed. Windows installs each as <command>.exe (CreateProcess
@@ -342,7 +342,7 @@ for entry in "${KOLOQ_TOOLS[@]}"; do
             printf '# GENERATED by build/build_tools.sh -- do not edit.\nvm=kqvm\nheap=%s\nkqx=kqx\\%s.kqx\n' \
                 "$heap" "$tool" > "$OUT_BIN_DIR/$koloq.launch"
         done
-        echo "      -> $NXE_DIR/$tool.kqx  +  $names"
+        echo "      -> $KQX_DIR/$tool.kqx  +  $names"
         continue
     fi
 
@@ -355,7 +355,7 @@ for entry in "${KOLOQ_TOOLS[@]}"; do
         printf '# GENERATED by build/build_tools.sh -- do not edit.\nvm=kqvm\nheap=%s\nkqx=kqx/%s.kqx\n' \
             "$heap" "$tool" > "$OUT_BIN_DIR/$koloq.launch"
     done
-    echo "      -> $NXE_DIR/$tool.kqx  +  $names"
+    echo "      -> $KQX_DIR/$tool.kqx  +  $names"
 done
 
 # 3. Compile standard CLDR dataset into cldr.ncdat if source exists

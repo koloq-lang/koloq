@@ -52,7 +52,7 @@ mkdir -p "$WORK/lib" "$WORK/bin" "$WORK/out" "$WORK/re"
 
 echo "== building kqtc.kqs + the tools =="
 source "$TOOLCHAIN_DIR/tests/lib/common.sh"
-{ nx_prepare_lib "$WORK/lib" && nx_prepare_tools "$WORK/lib" "$WORK/bin"; } >"$WORK/build.log" 2>&1 \
+{ kq_prepare_lib "$WORK/lib" && kq_prepare_tools "$WORK/lib" "$WORK/bin"; } >"$WORK/build.log" 2>&1 \
     || { cat "$WORK/build.log"; exit 1; }
 ln -sf "$NVM" "$WORK/bin/kqvm"
 NXA="$WORK/bin/kqa"
@@ -191,7 +191,7 @@ echo "== roundtrip: a sample of kqc's objects, kqdis then kqa, section by sectio
 # its first differing byte.
 RT="$WORK/rt"
 mkdir -p "$RT"
-COMPARE="$(nx_build_program "$HERE/roundtrip/roundtrip_compare.kq" "$WORK/lib" "$RT")" || { echo "  KO: roundtrip_compare does not build"; exit 1; }
+COMPARE="$(kq_build_program "$HERE/roundtrip/roundtrip_compare.kq" "$WORK/lib" "$RT")" || { echo "  KO: roundtrip_compare does not build"; exit 1; }
 grep -v '^#' "$HERE/roundtrip/corpus.txt" | grep -v '^$' >"$RT/list"
 for lane in 0 1 2 3; do
     (

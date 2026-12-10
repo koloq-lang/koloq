@@ -68,9 +68,9 @@ DOC_PART="${2:-all}"
 # environment it rewrites is shared by the sessions of this machine.
 # shellcheck source=env_lock.sh
 source "$HERE/env_lock.sh"
-nx_build_lock
+kq_build_lock
 
-do_nvm() {
+do_kqvm() {
     echo "=========================================="
     echo " [kqvm] Building the C99 VM"
     echo "=========================================="
@@ -181,14 +181,14 @@ do_seed_across_abi() {
     # the other sessions: a failed stage must not leave tools that do not run.
     trap '"$REPO_ROOT/vm/build/build.sh" >/dev/null 2>&1 || true' EXIT
     echo " [seed] Stage 1: the seed ($(seed_tag)) builds the tools of the tree"
-    KOLOQ_C_VM="$old_vm" KOLOQ_NXC=seed KOLOQ_SEED_DIR="$seed_dir" KOLOQ_STDLIB_FOR="$(seed_needs)" "$HERE/build_stdlib.sh"
-    KOLOQ_C_VM="$old_vm" KOLOQ_NXC=seed KOLOQ_SEED_DIR="$seed_dir" KOLOQ_TOOLS_ONLY="kqc kqa kql koloq" \
+    KOLOQ_C_VM="$old_vm" KOLOQ_KQC=seed KOLOQ_SEED_DIR="$seed_dir" KOLOQ_STDLIB_FOR="$(seed_needs)" "$HERE/build_stdlib.sh"
+    KOLOQ_C_VM="$old_vm" KOLOQ_KQC=seed KOLOQ_SEED_DIR="$seed_dir" KOLOQ_TOOLS_ONLY="kqc kqa kql koloq" \
         "$HERE/build_tools.sh"
     echo " [seed] Stage 2: those build them again, for the ABI $(tree_abi)"
-    KOLOQ_NXC=native "$HERE/build_stdlib.sh"
-    KOLOQ_NXC=native KOLOQ_TOOLS_ONLY="kqc kqa kql koloq" "$HERE/build_tools.sh"
+    KOLOQ_KQC=native "$HERE/build_stdlib.sh"
+    KOLOQ_KQC=native KOLOQ_TOOLS_ONLY="kqc kqa kql koloq" "$HERE/build_tools.sh"
     trap - EXIT
-    do_nvm   # the tree's VM back in place
+    do_kqvm   # the tree's VM back in place
 }
 
 # The first native kqc: built by the published seed (build/seed.txt, fetched and
@@ -204,20 +204,20 @@ do_seed() {
     echo "=========================================="
     echo " [seed] Building the native kqc with the published seed ($(sed -n 's/^tag = //p' "$HERE/seed.txt"))"
     echo "=========================================="
-    KOLOQ_NXC=$with KOLOQ_SEED_DIR="$seed_dir" KOLOQ_STDLIB_FOR="$(seed_needs)" "$HERE/build_stdlib.sh"
+    KOLOQ_KQC=$with KOLOQ_SEED_DIR="$seed_dir" KOLOQ_STDLIB_FOR="$(seed_needs)" "$HERE/build_stdlib.sh"
     # kqa and kql with it: the next stdlib build assembles base and actor with them. And
     # koloq, which builds the tools next: an older one cannot read the metadata the new
     # kqc writes into the stdlib (a record tag added, api_data for L8).
-    KOLOQ_NXC=$with KOLOQ_SEED_DIR="$seed_dir" KOLOQ_TOOLS_ONLY="kqc kqa kql koloq" "$HERE/build_tools.sh"
+    KOLOQ_KQC=$with KOLOQ_SEED_DIR="$seed_dir" KOLOQ_TOOLS_ONLY="kqc kqa kql koloq" "$HERE/build_tools.sh"
 }
 
 # Whether the build scripts can build with the native kqc as it is installed
 # (build/kqc_choice.sh): asked for, there, not older than its sources.
-native_nxc_ready() {
-    [ "${KOLOQ_NXC:-native}" != native ] && return 0
+native_kqc_ready() {
+    [ "${KOLOQ_KQC:-native}" != native ] && return 0
     # shellcheck source=kqc_choice.sh
     source "$HERE/kqc_choice.sh"
-    nxc_choose 2>/dev/null
+    kqc_choose 2>/dev/null
 }
 
 do_stdlib() {
@@ -274,12 +274,12 @@ do_clean() {
 }
 
 do_all() {
-    # Read before do_nvm replaces it: an installed VM of another ABI means installed tools of
+    # Read before do_kqvm replaces it: an installed VM of another ABI means installed tools of
     # that ABI too, which the tree's VM refuses -- the seed stage builds them again.
     local before
     before="$(installed_abi)"
-    do_nvm
-    if { [ -n "$before" ] && ! tree_accepts "$before"; } || ! native_nxc_ready; then
+    do_kqvm
+    if { [ -n "$before" ] && ! tree_accepts "$before"; } || ! native_kqc_ready; then
         do_seed
     fi
     do_stdlib
@@ -296,7 +296,7 @@ do_all() {
 
 case "$ACTION" in
     all)    do_all ;;
-    kqvm)   do_nvm ;;
+    kqvm)   do_kqvm ;;
     seed)   do_seed ;;
     stdlib) do_stdlib ;;
     doc)    do_doc ;;

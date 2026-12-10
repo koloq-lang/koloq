@@ -95,9 +95,9 @@ if [ "$LEVEL" = n0 ]; then
         . "$HERE/lib/changes.sh"
         export KQ_CHANGED_FROM=last-check
         changed_list="$(mktemp "${TMPDIR:-/tmp}/nxchanged.XXXXXX")"
-        nx_changed_files "$REPO" >"$changed_list"
+        kq_changed_files "$REPO" >"$changed_list"
         export KQ_CHANGED_LIST="$changed_list"
-        echo "=== level n0: $(grep -c "" "$KQ_CHANGED_LIST") file(s) changed since $(nx_change_base "$REPO" | cut -c1-12) ==="
+        echo "=== level n0: $(grep -c "" "$KQ_CHANGED_LIST") file(s) changed since $(kq_change_base "$REPO" | cut -c1-12) ==="
     fi
 fi
 if [ "${KOLOQ_CHECKS_IN_SNAPSHOT:-}" != 1 ]; then
@@ -126,15 +126,15 @@ if [ "${KOLOQ_CHECKS_IN_SNAPSHOT:-}" != 1 ]; then
     if [ "$LEVEL" != n3 ] && [ -z "${KQ_CHANGED_LIST:-}" ]; then
         . "$HERE/lib/changes.sh"
         changed_list="$(mktemp "${TMPDIR:-/tmp}/nxchanged.XXXXXX")"
-        nx_changed_files "$REPO" >"$changed_list"
-        echo "=== level $LEVEL: $(grep -c "" "$changed_list") file(s) changed since $(nx_change_base "$REPO" | cut -c1-12) ==="
+        kq_changed_files "$REPO" >"$changed_list"
+        echo "=== level $LEVEL: $(grep -c "" "$changed_list") file(s) changed since $(kq_change_base "$REPO" | cut -c1-12) ==="
         if [ "$LEVEL" = n2 ] && [ "${KQ_CHECK_FULL:-0}" != 1 ]; then
             # N2 after a green check: N1's part on the changes since it, N2's own on all.
-            full_base="$(nx_change_base "$REPO")"
-            last_base="$(KQ_CHANGED_FROM=last-check nx_change_base "$REPO")"
+            full_base="$(kq_change_base "$REPO")"
+            last_base="$(KQ_CHANGED_FROM=last-check kq_change_base "$REPO")"
             if [ "$last_base" != "$full_base" ]; then
                 delta_list="$(mktemp "${TMPDIR:-/tmp}/nxchanged.XXXXXX")"
-                KQ_CHANGED_FROM=last-check nx_changed_files "$REPO" >"$delta_list"
+                KQ_CHANGED_FROM=last-check kq_changed_files "$REPO" >"$delta_list"
                 export KQ_N2_FULL_LIST="$changed_list"
                 changed_list="$delta_list"
                 echo "=== level n2: $(grep -c "" "$changed_list") of them since the last green check $(echo "$last_base" | cut -c1-12) ==="
@@ -146,19 +146,19 @@ if [ "${KOLOQ_CHECKS_IN_SNAPSHOT:-}" != 1 ]; then
     if [ "$LEVEL" = n3 ] && [ "${KQ_CHECK_FULL:-0}" != 1 ] && passed_here n2; then
         . "$HERE/lib/changes.sh"
         done_list="$(mktemp "${TMPDIR:-/tmp}/nxchanged.XXXXXX")"
-        nx_changed_files "$REPO" >"$done_list"
+        kq_changed_files "$REPO" >"$done_list"
         export KQ_DONE_LIST="$done_list"
-        echo "=== level n3 after a green N2 on this tree: what it did not run ($(grep -c "" "$done_list") file(s) changed since $(nx_change_base "$REPO" | cut -c1-12)) ==="
+        echo "=== level n3 after a green N2 on this tree: what it did not run ($(grep -c "" "$done_list") file(s) changed since $(kq_change_base "$REPO" | cut -c1-12)) ==="
     fi
     # One check of this checkout at a time, and none while a build runs: its copy of the
     # tree is shared (build/env_lock.sh). Taken before the copy is resynchronised.
     . "$REPO/build/env_lock.sh"
-    nx_check_lock "$REPO"
+    kq_check_lock "$REPO"
     # Removed if the snapshot fails; `exec` keeps it for the check that goes on.
     trap 'rm -rf "$KQ_CHECK_MARK"' EXIT
     . "$HERE/lib/snapshot.sh"
     export KOLOQ_CHECKS_IN_SNAPSHOT=1
-    nx_snapshot_exec "$REPO" tests/run_checks.sh "$@"
+    kq_snapshot_exec "$REPO" tests/run_checks.sh "$@"
 fi
 
 START=$SECONDS
@@ -171,7 +171,7 @@ trap 'exit 143' TERM
 if [ "$LEVEL" != n3 ]; then
     # N1 and N2 build kqtc.kqs without the documentation they do not read, and run the
     # stages the changes concern.
-    export KQ_NXTC_DOCS=0
+    export KQ_KQTC_DOCS=0
     SUITE_ARGS=(--changed ${SUITE_ARGS[@]+"${SUITE_ARGS[@]}"})
 fi
 # N3: every stage of the native suite, selfhost included.
@@ -181,7 +181,7 @@ fi
 # The installed native tools must not be older than their sources: the stages that
 # run them refuse them, after many minutes of the rest (build/kqc_choice.sh).
 # Said at once, before anything runs.
-if ! (source build/kqc_choice.sh && KOLOQ_NXC=native nxc_choose); then
+if ! (source build/kqc_choice.sh && KOLOQ_KQC=native kqc_choose); then
     echo "=== the installed tools are older than their sources: run build/build.sh all first ==="
     exit 1
 fi
@@ -215,10 +215,10 @@ GATE_PID=""
 SERIAL_CHECKS="${KQ_SERIAL_CHECKS:-}"
 if [ -z "$SERIAL_CHECKS" ]; then
     SERIAL_CHECKS=0
-    [ "$(nx_cores)" -le "$KQ_SMALL_MACHINE_CORES" ] && SERIAL_CHECKS=1
+    [ "$(kq_cores)" -le "$KQ_SMALL_MACHINE_CORES" ] && SERIAL_CHECKS=1
 fi
 if [ "$LEVEL" = n3 ] && [ "$SERIAL_CHECKS" = 1 ]; then
-    echo "=== the gate runs after the native suite ($(nx_cores) processors${KQ_SERIAL_CHECKS:+, KQ_SERIAL_CHECKS=$KQ_SERIAL_CHECKS}) ==="
+    echo "=== the gate runs after the native suite ($(kq_cores) processors${KQ_SERIAL_CHECKS:+, KQ_SERIAL_CHECKS=$KQ_SERIAL_CHECKS}) ==="
 fi
 # A part with no gate, or with no native suite, has nothing to run side by side.
 GATE_HERE=1

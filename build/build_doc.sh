@@ -66,9 +66,9 @@ if [ -z "${KOLOQ_STD_DOC:-}" ] || [ -z "${KOLOQ_STD_BIN:-}" ]; then
     echo "Error: KOLOQ_STD_DOC/KOLOQ_STD_BIN are not set (activate the development environment first: build/devenv.sh, doc/BUILDING.md section 2)" >&2
     exit 1
 fi
-NXDOC="${NXDOC:-$KOLOQ_STD_BIN/koloq-doc}"
-if [ ! -x "$NXDOC" ]; then
-    echo "Error: $NXDOC is missing -- build the tools first: build/build.sh tools" >&2
+KQDOC="${KQDOC:-$KOLOQ_STD_BIN/koloq-doc}"
+if [ ! -x "$KQDOC" ]; then
+    echo "Error: $KQDOC is missing -- build the tools first: build/build.sh tools" >&2
     exit 1
 fi
 
@@ -135,7 +135,7 @@ build_module() {
     if ls "$dir"/*.kq >/dev/null 2>&1; then
         has_top_level=true
         echo "-> $module documentation"
-        "$NXDOC" build "$dir" --format html --out-dir "$out" --name "$module" --version "$DOC_VERSION" \
+        "$KQDOC" build "$dir" --format html --out-dir "$out" --name "$module" --version "$DOC_VERSION" \
             --doc-dir "$dir/doc" --assets ../../assets --ancestor "Koloq Docs" ../../index.html \
             --ancestor "$ROOT_LABEL" ../index.html \
             >/dev/null
@@ -153,7 +153,7 @@ build_module() {
     fi
     for sub in $submodules; do
         echo "-> $module.$sub documentation"
-        "$NXDOC" build "$dir/$sub" --format html --out-dir "$out/$sub" --name "$module.$sub" --version "$DOC_VERSION" \
+        "$KQDOC" build "$dir/$sub" --format html --out-dir "$out/$sub" --name "$module.$sub" --version "$DOC_VERSION" \
             --doc-dir "$dir/$sub/doc" --assets ../../../assets --ancestor "Koloq Docs" ../../../index.html \
             --ancestor "$ROOT_LABEL" ../../index.html \
             --ancestor "$module" ../index.html >/dev/null
@@ -179,13 +179,13 @@ mkdir -p "$KOLOQ_STD_DOC/assets/fonts"
 cp -f "$FONTS_DIR"/*.woff2 "$FONTS_DIR"/OFL-*.txt "$KOLOQ_STD_DOC/assets/fonts/"
 
 if [ "$ACTION" != guide ]; then
-    echo "==> API reference with the native koloq-doc ($NXDOC)"
+    echo "==> API reference with the native koloq-doc ($KQDOC)"
     cd "$REPO_ROOT"
     # Side by side, KOLOQ_STDLIB_JOBS at a time (the processors by default): a module's site is
     # written by its own koloq-doc, which reads only that module's sources. Each one's output is
     # printed in the modules' order once all have ended.
     JOBS="${KOLOQ_STDLIB_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
-    LOGS="$(mktemp -d "${TMPDIR:-/tmp}/nxdoc.XXXXXX")"
+    LOGS="$(mktemp -d "${TMPDIR:-/tmp}/kqdoc.XXXXXX")"
     trap 'rm -rf "$LOGS"' EXIT
     for module in $(modules); do
         while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do
@@ -208,16 +208,16 @@ if [ "$ACTION" != guide ]; then
 fi
 
 if [ "$ACTION" != api ]; then
-    echo "==> Portals and guides with the native koloq-doc ($NXDOC guides)"
+    echo "==> Portals and guides with the native koloq-doc ($KQDOC guides)"
     # the links to the tools' specifications, which are not rendered, lead to the repository at
     # this build's tag (main between two published builds)
     ref=main
     if [ "$(sed -n 's/^status = //p' "$REPO_ROOT/VERSION")" = release ]; then
         ref="b$(sed -n 's/^build = //p' "$REPO_ROOT/VERSION")"
     fi
-    "$NXDOC" guides --repo "$REPO_ROOT" --out-dir "$KOLOQ_STD_DOC" --source-url "https://github.com/koloq-lang/koloq/blob/$ref"
-    echo "==> The Markdown archive ($NXDOC markdown)"
-    "$NXDOC" markdown --repo "$REPO_ROOT" --output "$KOLOQ_STD_DOC/koloq-doc-md.zip"
+    "$KQDOC" guides --repo "$REPO_ROOT" --out-dir "$KOLOQ_STD_DOC" --source-url "https://github.com/koloq-lang/koloq/blob/$ref"
+    echo "==> The Markdown archive ($KQDOC markdown)"
+    "$KQDOC" markdown --repo "$REPO_ROOT" --output "$KOLOQ_STD_DOC/koloq-doc-md.zip"
     echo "==> The skills (doc/skills -> skills/)"
     rm -rf "${KOLOQ_STD_DOC:?}/skills"
     mkdir -p "$KOLOQ_STD_DOC/skills"

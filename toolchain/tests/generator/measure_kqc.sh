@@ -53,7 +53,7 @@ measure() {
 : >"$WORK/measures.tsv"
 if [ "$PROGRAMS" = 1 ]; then
     PROGRAMS_DIR="$REPO_ROOT/tests/vm/lang/programs"
-    VMLIBS="$(nx_vm_libs "$WORK")"
+    VMLIBS="$(kq_vm_libs "$WORK")"
     for ref in "$REPO_ROOT"/tests/vm/lang/references/*.ref; do
         name="$(basename "$ref" .ref)"
         [ -f "$PROGRAMS_DIR/$name.kq" ] || continue
@@ -68,18 +68,18 @@ if [ "$PROGRAMS" = 1 ]; then
     exit 0
 fi
 
-TARGETS="${KQC_MEASURE_LIBS:-$(nx_corpus_libs)}"
+TARGETS="${KQC_MEASURE_LIBS:-$(kq_corpus_libs)}"
 
 # The tools are compiled against a fresh kqtc.kqs.
-nx_prepare_lib "$WORK/nxtclib" >"$WORK/kqtc.log" 2>&1 || { cat "$WORK/kqtc.log" >&2; exit 1; }
+kq_prepare_lib "$WORK/nxtclib" >"$WORK/kqtc.log" 2>&1 || { cat "$WORK/kqtc.log" >&2; exit 1; }
 
 for target in $TARGETS; do
-    src="$(nx_lib_src "$target")"
-    if nx_is_tool "$target"; then kind="--kqx $target.kqx"; else kind="--kqs $target.kqs"; fi
+    src="$(kq_lib_src "$target")"
+    if kq_is_tool "$target"; then kind="--kqx $target.kqx"; else kind="--kqs $target.kqs"; fi
     lines=$(find "$src/$target" -name '*.kq' -exec cat {} + | wc -l | tr -d ' ')
     # shellcheck disable=SC2086
     measure "$target" "$lines" "$src" $KQC "$target" -f -O "$LEVEL" -d "$WORK/out/$target" \
-        -l "$WORK/nxtclib" -l "$KOLOQ_STD_LIB" $kind $(nx_lib_flags "$target")
+        -l "$WORK/nxtclib" -l "$KOLOQ_STD_LIB" $kind $(kq_lib_flags "$target")
 done
 cat "$WORK/measures.tsv" >"$OUT"
 awk -F'\t' '{n++; l+=$2; s+=$3; if ($4>m) m=$4; if ($5!=0) f++}

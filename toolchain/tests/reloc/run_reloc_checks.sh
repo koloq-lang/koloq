@@ -40,8 +40,8 @@ esac
 [ "${KEEP_WORK:-0}" = 1 ] && echo "work dir: $WORK" || trap 'rm -rf "$WORK"' EXIT
 
 # The native koloq of this tree, as selfhost builds it.
-nx_prepare_lib "$WORK/lib" >"$WORK/prep.log" 2>&1 || { echo "cannot build kqtc.kqs:"; tail -20 "$WORK/prep.log"; exit 1; }
-NXPKG="$(nx_build_program "$TOOLCHAIN_DIR/tools/koloq" "$WORK/lib" "$WORK" 2>"$WORK/nxpkg.log")" || { echo "cannot build tools/koloq"; tail -20 "$WORK/nxpkg.log"; exit 1; }
+kq_prepare_lib "$WORK/lib" >"$WORK/prep.log" 2>&1 || { echo "cannot build kqtc.kqs:"; tail -20 "$WORK/prep.log"; exit 1; }
+NXPKG="$(kq_build_program "$TOOLCHAIN_DIR/tools/koloq" "$WORK/lib" "$WORK" 2>"$WORK/nxpkg.log")" || { echo "cannot build tools/koloq"; tail -20 "$WORK/nxpkg.log"; exit 1; }
 
 PREFIXES=("$WORK/p" "$WORK/a-much-longer-prefix-that-moves-every-offset/of/the/second/build")
 FAILED=0
@@ -53,9 +53,9 @@ build() {
     for f in "$KOLOQ_STD_LIB"/*; do
         [ "$(basename "$f")" = kqtc.kqs ] || cp -R "$f" "$p/std/"
     done
-    nx_copy_tree "$HERE/fixture" "$p/ws" target .koloq
+    kq_copy_tree "$HERE/fixture" "$p/ws" target .koloq
     # The git dependency, from a repository of the prefix: its URL differs, its bytes not.
-    nx_copy_tree "$HERE/relgit" "$p/repos/relgit" target .koloq
+    kq_copy_tree "$HERE/relgit" "$p/repos/relgit" target .koloq
     (
         cd "$p/repos/relgit" && git init -q && git add -A &&
             git -c user.name=reloc -c user.email=reloc@example.com commit -qm relgit &&
@@ -88,7 +88,7 @@ case "${KQ_LEVEL:-}" in n0|n1) STDLIB=0 ;; *) STDLIB=1 ;; esac
 # build_std: the standard library's sources copied under STD_PREFIX, built there.
 build_std() {
     mkdir -p "$STD_PREFIX/src" "$STD_PREFIX/lib"
-    nx_copy_tree "$TOOLCHAIN_DIR/../std" "$STD_PREFIX/src" .koloq-cache
+    kq_copy_tree "$TOOLCHAIN_DIR/../std" "$STD_PREFIX/src" .koloq-cache
     (
         export KOLOQ_SRC_DIR="$STD_PREFIX/src" KOLOQ_STD_LIB="$STD_PREFIX/lib"
         bash "$REPO_ROOT/build/build_stdlib.sh"

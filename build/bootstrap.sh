@@ -4,7 +4,7 @@
 #########################################################################################
 # The bootstrap of the native compiler: the compiler builds itself in stages, each
 # stage building kqtc.kqs then
-# tools/kqc with the options of the production build (build_nxtc.sh, build_tools.sh):
+# tools/kqc with the options of the production build (build_kqtc.sh, build_tools.sh):
 #
 #   stage 0  the installed kqc (PATH)            builds  stage0/lib/kqtc.kqs, stage0/kqc.kqx
 #   stage 1  stage0/kqc.kqx, on the C VM         builds  stage1/lib/kqtc.kqs, stage1/kqc.kqx
@@ -22,7 +22,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"     # build
 REPO="$(cd "$HERE/.." && pwd)"
 TOOLCHAIN="$REPO/toolchain"
-NVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
+KQVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
 WORK="${1:-$(mktemp -d "${TMPDIR:-/tmp}/nxbootstrap.XXXXXX")}"
 mkdir -p "$WORK"
 if [ -z "${KOLOQ_STD_LIB:-}" ]; then
@@ -42,16 +42,16 @@ build_stage() {
             >"$dir/kqtc.log" 2>&1; then
         echo "stage $n: kqtc.kqs FAILED"; tail -20 "$dir/kqtc.log"; return 1
     fi
-    if ! (cd "$TOOLCHAIN" && "$@" tools/kqc/ -f -d "$dir" -c "$dir/cache-nxc" -l "$dir/lib" -l "$KOLOQ_STD_LIB" \
-            --kqx kqc.kqx --clean-objects --quiet) >"$dir/nxc.log" 2>&1; then
-        echo "stage $n: kqc.kqx FAILED"; tail -20 "$dir/nxc.log"; return 1
+    if ! (cd "$TOOLCHAIN" && "$@" tools/kqc/ -f -d "$dir" -c "$dir/cache-kqc" -l "$dir/lib" -l "$KOLOQ_STD_LIB" \
+            --kqx kqc.kqx --clean-objects --quiet) >"$dir/kqc.log" 2>&1; then
+        echo "stage $n: kqc.kqx FAILED"; tail -20 "$dir/kqc.log"; return 1
     fi
     echo "stage $n: kqtc.kqs and kqc.kqx built in $((SECONDS - start)) s"
 }
 
 build_stage 0 kqc || exit 1
-build_stage 1 "$NVM" --heap-size 3G "$WORK/stage0/kqc.kqx" || exit 1
-build_stage 2 "$NVM" --heap-size 3G "$WORK/stage1/kqc.kqx" || exit 1
+build_stage 1 "$KQVM" --heap-size 3G "$WORK/stage0/kqc.kqx" || exit 1
+build_stage 2 "$KQVM" --heap-size 3G "$WORK/stage1/kqc.kqx" || exit 1
 
 # same <a> <b> <what>: whether two files are identical, reported.
 same() {

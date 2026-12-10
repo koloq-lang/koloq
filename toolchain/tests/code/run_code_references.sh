@@ -19,7 +19,7 @@
 # The native kqc always links: a program that needs what --no-implicit-libs leaves out
 # fails at the link, after writing its object, which is what is compared.
 #
-# Usage: run_code_references.sh <bin dir>    (kqc and kqdis, as nx_prepare_tools makes them)
+# Usage: run_code_references.sh <bin dir>    (kqc and kqdis, as kq_prepare_tools makes them)
 #        UPDATE=1 rewrites the references from the native output (review the diff)
 #########################################################################################
 set -uo pipefail

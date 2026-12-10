@@ -34,7 +34,7 @@ source "$REPO/toolchain/tests/lib/common.sh"
 # The exported types, from each library's API index: `<name> <kind> <parameters> <module>`. A
 # case of a sum type is named under its typedef (`template.Node.Text`): its module is the
 # typedef's.
-DUMP="$(nx_build_program "$HERE/api_reference.kq" "$LIB" "$WORK")" || { echo "layouts: FAILED -- cannot build api_reference"; exit 1; }
+DUMP="$(kq_build_program "$HERE/api_reference.kq" "$LIB" "$WORK")" || { echo "layouts: FAILED -- cannot build api_reference"; exit 1; }
 for lib in "$LIB"/*.kqs; do
     name="$(basename "$lib" .kqs)"
     case "$name" in kqtc|base|actor) continue ;; esac
@@ -84,7 +84,7 @@ for chunk in "$WORK"/chunk.*; do
             print "}"
         }' "$chunk" >"$probe"
     mkdir -p "$WORK/build.$(basename "$chunk")"
-    PROBE="$(nx_build_program "$probe" "$LIB" "$WORK/build.$(basename "$chunk")")" || { echo "layouts: FAILED -- a probe does not build ($probe)"; exit 1; }
+    PROBE="$(kq_build_program "$probe" "$LIB" "$WORK/build.$(basename "$chunk")")" || { echo "layouts: FAILED -- a probe does not build ($probe)"; exit 1; }
     "$NVM" "$PROBE" >>"$WORK/names.txt" || { echo "layouts: FAILED -- a probe does not run ($probe)"; exit 1; }
     "$NVM" --layouts "$PROBE" >>"$WORK/all.txt" || { echo "layouts: FAILED -- kqvm --layouts"; exit 1; }
 done

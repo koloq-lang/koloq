@@ -29,7 +29,7 @@ export PATH="$BIN:$(dirname "$NVM"):$PATH"
 export KOLOQ_STD_LIB="$LIB"
 source "$REPO/toolchain/tests/lib/common.sh"
 
-PROG="$(nx_build_program "$HERE/runtime_schema.kq" "$LIB" "$WORK")" || {
+PROG="$(kq_build_program "$HERE/runtime_schema.kq" "$LIB" "$WORK")" || {
     echo "runtime schema: FAILED -- cannot build runtime_schema.kq"
     exit 1
 }

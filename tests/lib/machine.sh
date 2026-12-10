@@ -3,9 +3,9 @@
 # Sourced by tests/run_checks.sh and toolchain/tests/run_tests.sh: what the machine gives the
 # checks to run side by side.
 
-# nx_cores: the machine's logical processors (macOS, Linux, Git Bash under Windows); 4 when
+# kq_cores: the machine's logical processors (macOS, Linux, Git Bash under Windows); 4 when
 # none of the ways to ask answers.
-nx_cores() {
+kq_cores() {
     local n
     n="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-}")"
     case "$n" in

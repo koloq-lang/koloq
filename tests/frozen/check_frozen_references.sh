@@ -33,7 +33,7 @@ source "$REPO/toolchain/tests/lib/common.sh"
 # The natives' catalog, from the source of native_name: one `0xID: return "name"` per native.
 sed -nE '/^export fn native_name/,/^}/ s/^[[:space:]]*(0x[0-9A-Fa-f]+): return "([^"]+)".*$/\1 \2/p' \
     "$REPO/toolchain/kqtc/format/natives/natives.kq" >"$WORK/natives.txt"
-DUMP="$(nx_build_program "$HERE/api_reference.kq" "$LIB" "$WORK")" || { echo "frozen references: FAILED -- cannot build api_reference"; exit 1; }
+DUMP="$(kq_build_program "$HERE/api_reference.kq" "$LIB" "$WORK")" || { echo "frozen references: FAILED -- cannot build api_reference"; exit 1; }
 mkdir -p "$WORK/api"
 for lib in "$LIB"/*.kqs; do
     name="$(basename "$lib" .kqs)"

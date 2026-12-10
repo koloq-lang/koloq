@@ -181,7 +181,7 @@ library's.
    `tree`, `metadata`...) take every library of an unmarked `KOLOQ_STD_LIB` as standard.
    The **toolchain libraries** count as standard too: the toolchain's own packages that
    it installs in `KOLOQ_STD_LIB` with their package identity -- today `kqtc` (the
-   compiler as a library, `build/build_nxtc.sh`, identity `kqtc`). Their
+   compiler as a library, `build/build_kqtc.sh`, identity `kqtc`). Their
    identity carries no version: only their name is checked.
 3. **`false`**: importing a global library is an error, at the `import` (1.5), before
    `kqc` runs:
