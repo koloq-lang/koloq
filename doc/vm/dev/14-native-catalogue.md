@@ -33,7 +33,7 @@
 0x0201–0x021C  io, io.file     0x0C01–0x0C19  lang.rtti         0x1501–0x1511  lang.reflect
 0x0402–0x0405  time            0x0D01–0x0D08  lang.gc           0x1600–0x1603  serialize
 0x0410–0x041B  sys             0x0E01         net (resolve)     0x1701–0x170D  lang.ffi
-0x0501–0x0507  actor           0x0E10–0x0E29  net.socket        0x1801–0x1803  datetime/tz
+0x0501–0x0507  actor           0x0E10–0x0E2A  net.socket        0x1801–0x1803  datetime/tz
    (except 0x0503: root)       0x0F01–0x0F63  crypto.*          0x1901–0x1907  term
 0x0510–0x0519  root (map)      0x1001–0x100D  process           0x1A01–0x1A12  net.tls
 0x0520–0x0525  root (language) 0x1101–0x1104  signal            0x1B01–0x1B0E  unicode
@@ -1032,7 +1032,7 @@ streams (the mutex covers the whole call, since `update` modifies the state).
 
 ## 14.26 `net.socket`
 
-Range `0x0E01` and `0x0E10`–`0x0E29`, `src/native/net_natives.c`. BSD sockets,
+Range `0x0E01` and `0x0E10`–`0x0E2A`, `src/native/net_natives.c`. BSD sockets,
 through the PAL (`pal_socket_*`, `pal_net_resolve`); a socket is a `pal_socket_t`,
 pointer-sized on Windows. State: the socket table (`kqvm_net_module_destroy` closes
 those that remain).
@@ -1066,6 +1066,7 @@ those that remain).
 | `0x0E27` | `NET_SOCKET_FAMILY` | the socket's family (`AddressFamily`'s ordinal) |
 | `0x0E28` | `NET_SOCKET_IO_STATE` | whether the last call would have waited, and the blocking mode |
 | `0x0E29` | `NET_SOCKET_PEEK` | the bytes waiting, left for the next receive (`MSG_PEEK`), **blocking** |
+| `0x0E2A` | `NET_SOCKET_PEER_ADDR` | the connected peer's address (`getpeername`): its port, a bar, its IP; empty when it cannot be read |
 
 - Nine blocking natives (`RESOLVE` and eight of `net.socket`), all because they wait on
   the network for an unbounded time and a worker is shared between actors.

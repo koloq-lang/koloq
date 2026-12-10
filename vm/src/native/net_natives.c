@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `net.socket` (27 ids, `0x0E01` and `0x0E10`-`0x0E29`) -- BSD sockets:
+/* `net.socket` (28 ids, `0x0E01` and `0x0E10`-`0x0E2A`) -- BSD sockets:
  * TCP and UDP, DNS resolution, and the small amount of per-socket state
  * the Koloq-side API reads back (whether the last receive failed, and who
  * the last datagram came from).
@@ -73,6 +73,7 @@
 #define KQVM_NATIVE_ID_NET_SOCKET_FAMILY 0x0E27u
 #define KQVM_NATIVE_ID_NET_SOCKET_IO_STATE 0x0E28u
 #define KQVM_NATIVE_ID_NET_SOCKET_PEEK 0x0E29u
+#define KQVM_NATIVE_ID_NET_SOCKET_PEER_ADDR 0x0E2Au
 
 /* net.AddressFamily / net.SocketType ordinals, as net.kq declares them. */
 #define KQVM_NET_AF_INET  0
@@ -623,6 +624,24 @@ static int kqvm_native_net_socket_local_port(kqvm_cpu_t* cpu) {
         port = 0;
     }
     kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_UINT16, (int64_t)port));
+    return 1;
+}
+
+/* net_socket_peer_addr(fd: int64) -> string -- getpeername's address as "<port>|<ip>"; ""
+ * when it cannot be read (the cause for os_error). Never waits. */
+static int kqvm_native_net_socket_peer_addr(kqvm_cpu_t* cpu) {
+    size_t d0;
+    kqvm_val_t fd_v = kqvm_native_read_stack(cpu, 0, &d0);
+    pal_socket_t fd = kqvm_net_fd_of(fd_v.as.i64, NULL);
+    char text[160];
+    text[0] = '\0';
+    kqvm_native_os_error_begin(cpu);
+    char ip[128];
+    uint16_t port = 0;
+    if (fd != PAL_SOCKET_INVALID && KQVM_NET_CAUSE(cpu, pal_socket_peer_addr(fd, ip, sizeof(ip), &port))) {
+        snprintf(text, sizeof(text), "%u|%s", (unsigned)port, ip);
+    }
+    kqvm_native_write_stack(cpu, d0, kqvm_net_make_string(cpu, text, strlen(text)));
     return 1;
 }
 
@@ -1223,6 +1242,7 @@ int kqvm_native_dispatch_net(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_NET_SOCKET_RECV_SOCKET: return kqvm_native_net_socket_recv_socket(cpu);
         case KQVM_NATIVE_ID_NET_SOCKET_FAMILY: return kqvm_native_net_socket_family(cpu);
         case KQVM_NATIVE_ID_NET_SOCKET_PEEK: return kqvm_native_net_socket_peek(cpu);
+        case KQVM_NATIVE_ID_NET_SOCKET_PEER_ADDR: return kqvm_native_net_socket_peer_addr(cpu);
         default: break;
     }
     cpu->fault_opcode = KQVM_OP_CALLN;

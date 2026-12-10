@@ -909,6 +909,19 @@ int pal_socket_local_port(pal_socket_t sock, uint16_t* out_port) {
     return 1;
 }
 
+int pal_socket_peer_addr(pal_socket_t sock, char* out, size_t cap, uint16_t* out_port) {
+    struct sockaddr_storage sa;
+    int len = (int)sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    out[0] = '\0';
+    *out_port = 0;
+    if (getpeername((SOCKET)sock, (struct sockaddr*)&sa, &len) != 0) {
+        return 0;
+    }
+    pal_win32_sockaddr_text((const struct sockaddr*)&sa, out, cap, out_port);
+    return out[0] != '\0';
+}
+
 int pal_socket_set_blocking(pal_socket_t sock, int blocking) {
     u_long mode = blocking ? 0 : 1;
     return ioctlsocket((SOCKET)sock, FIONBIO, &mode) == 0;

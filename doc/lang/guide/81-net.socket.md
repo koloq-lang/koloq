@@ -35,6 +35,7 @@ s.close()
 |---|---|
 | `Socket.create(family, sock_type) -> Socket` | |
 | `bind(addr)` / `listen(backlog)` / `listen_on(addr, backlog)` | Server side |
+| `peer_addr() -> struct net.addr.SocketAddr` | The connected peer's IP and port (`getpeername`), §81.5 |
 | `local_port() -> uint16` | The port the socket is bound to (`getsockname`): after a bind to port 0, the one the system picked; `SocketException` when unbound |
 | `accept() -> Socket` | Blocking; on a non-blocking listener, see §81.3 |
 | `connect(addr)` | Client side |
@@ -199,6 +200,39 @@ if first.len() == 1 and first[0] == cast<uint8>(0x16) {
 } else {
     var line : array<uint8> = conn.recv(4096)   // the same bytes peek saw, and what follows
 }
+```
+
+## 81.5 The peer's address: `peer_addr`
+
+`peer_addr()` gives the IP and port of the peer a socket is connected to (`getpeername`): on
+an accepted connection, the client; on a client, the server; on a datagram socket given a
+destination by `connect`, that destination. It never waits. An IPv6 address comes without
+brackets or zone, as `V6`; an IPv6 socket that accepted an IPv4 client gives its mapped form,
+`::ffff:192.0.2.1`, still `V6`. A socket connected to nobody (a listener, a fresh socket)
+or closed throws `SocketException` (`the peer's address cannot be read: ...`); a `LOCAL`
+socket throws too, since it has no IP address -- `peer_identity()` (§81.1) says who is at
+the other end. [`net.tls`](104-net.tls.md#1043-tlssocket) gives the same from a session.
+
+```koloq
+import net.addr
+
+var any : struct net.addr.SocketAddr = {
+    ip: { text: "127.0.0.1", version: enum net.addr.IpVersion.V4 },
+    port: cast<uint16>(0)
+}
+var listener : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+listener.bind(any)
+listener.listen(1)
+var to : struct net.addr.SocketAddr = { ip: any.ip, port: listener.local_port() }
+var client : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+client.connect(to)
+var conn : net.socket.Socket = listener.accept()
+var who : struct net.addr.SocketAddr = conn.peer_addr()
+io.println(who.ip.text)                          // prints 127.0.0.1
+io.println("{who.port == client.local_port()}")  // prints true
+conn.close()
+client.close()
+listener.close()
 ```
 
 ---

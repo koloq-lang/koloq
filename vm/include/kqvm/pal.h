@@ -756,6 +756,10 @@ int pal_socket_set_option(pal_socket_t sock, int level, int option, int value);
  * picked for a bind to port 0. 1/0. */
 int pal_socket_local_port(pal_socket_t sock, uint16_t* out_port);
 
+/* The address of the peer `sock` is connected to (getpeername): its IP as text into `out`
+ * (`cap` bytes; IPv6 without brackets or zone), its port into `out_port`. 1/0. */
+int pal_socket_peer_addr(pal_socket_t sock, char* out, size_t cap, uint16_t* out_port);
+
 /* The family of `sock`, as PAL_NET_*; -1 when it is not a socket of a family known here. */
 int pal_socket_family(pal_socket_t sock);
 
