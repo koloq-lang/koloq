@@ -9,6 +9,10 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **koloq-repl reads what its entries import once**: the implicit modules, the modules the
+  session imports and its earlier entries are analysed once and kept; each entry is analysed
+  in a copy of that analysis, where each one read every library again. About 23 % fewer
+  instructions over a session of 160 entries; what each entry prints does not change.
 - **A loop reads a variant element where it is**: `for var x in xs { match (x) { ... } }`,
   `xs` an array of a variant with a struct or a tuple member, no longer copies each element
   into a block of the heap when the `match` begins the block, has no guard, and nothing else

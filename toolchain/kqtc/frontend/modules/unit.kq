@@ -12,6 +12,7 @@ import kqtc.frontend.ast
 import kqtc.frontend.sema
 import kqtc.frontend.symbols
 import kqtc.policy
+import kqtc.diag.diagnostic
 
 /# Where the libraries of a unit's imports are searched, and what every unit imports. #/
 export class ImportOptions {
@@ -291,13 +292,12 @@ export class UnitImporter {
     already brings (`_inject_implicit_imports`).
     #/
     fn run(var s : kqtc.frontend.sema.Sema, root : int32) var {
-        if self.options.masked_root_libs.len() > 0 {
-            kqtc.frontend.modules._file_names(s, s.tree.child(root, kqtc.frontend.ast.Role.BLOCK), self.own_names)
-        }
-        for var lib in self.options.masked_root_libs {
-            // koloq-repl's earlier entries: parts of the session, whose extensions are its own.
-            s.unit_libraries[lib] = true
-        }
+        self.run_implicit(s)
+        self.run_unit(s, root)
+    }
+
+    /# The first part of `run`, which the unit's tree does not change: the implicit modules but the masked libraries. #/
+    fn run_implicit(var s : kqtc.frontend.sema.Sema) var {
         var i : int32 = 0
         while i < self.options.implicit_libs.len() and not self.failed {
             var name : string = self.options.implicit_libs[i]
@@ -306,8 +306,22 @@ export class UnitImporter {
             }
             i = i + 1
         }
+    }
+
+    /#
+    The second part of `run`: the imports of the unit's tree, then the masked libraries, flattened
+    under the unit's own names; a module `s` already read is only made visible and flattened.
+    #/
+    fn run_unit(var s : kqtc.frontend.sema.Sema, root : int32) var {
+        if self.options.masked_root_libs.len() > 0 {
+            kqtc.frontend.modules._file_names(s, s.tree.child(root, kqtc.frontend.ast.Role.BLOCK), self.own_names)
+        }
+        for var lib in self.options.masked_root_libs {
+            // koloq-repl's earlier entries: parts of the session, whose extensions are its own.
+            s.unit_libraries[lib] = true
+        }
         var imports : array<int32> = s.tree.children(root, kqtc.frontend.ast.Role.IMPORTS)
-        i = 0
+        var i : int32 = 0
         while i < imports.len() and not self.failed {
             var name : string = s.name_of(imports[i])
             if not self.options.implicit_libs.contains(name) {
@@ -331,6 +345,44 @@ export class UnitImporter {
         if not self.failed {
             self.check_requires(s, s.tree.child(root, kqtc.frontend.ast.Role.BLOCK), "")
         }
+    }
+
+    /#
+    A new importer, with `options`, that knows what this one read: for a unit analysed from a
+    copy of the `Sema` this one imported into (`AnalysisBase`). The names of the unit and what
+    its flattening did start empty; a file not found is looked for again, the unit's
+    library path holding files built since.
+    #/
+    fn for_unit(options : ImportOptions) -> UnitImporter {
+        var u : UnitImporter = UnitImporter(options)
+        // a map is shared by an assignment: each is copied, its values (read only) shared
+        u.imported_modules = self.imported_modules
+        for var k in self.imported_libs.keys() {
+            u.imported_libs[k] = self.imported_libs[k]
+        }
+        u.libs = self.libs
+        for var k in self.libs_listed.keys() {
+            u.libs_listed[k] = self.libs_listed[k]
+        }
+        u.chosen_names = self.chosen_names
+        for var k in self.chosen.keys() {
+            u.chosen[k] = self.chosen[k]
+        }
+        for var k in self.built_against.keys() {
+            u.built_against[k] = self.built_against[k]
+        }
+        for var k in self.library_metadata.keys() {
+            u.library_metadata[k] = self.library_metadata[k]
+        }
+        for var k in self.policy_names.keys() {
+            u.policy_names[k] = self.policy_names[k]
+        }
+        for var k in self.found.keys() {
+            if self.found[k].len() > 0 {
+                u.found[k] = self.found[k]
+            }
+        }
+        return u
     }
 
     /#
@@ -939,6 +991,129 @@ export class UnitImporter {
     }
 }
 
+/#
+The analysis koloq-repl keeps from one entry to the next: a `Sema` that holds only what its
+entries import -- the implicit modules, the modules the session imports, its earlier entries
+-- and the importer that read them. Each entry is analysed in a copy of it, its tree grafted
+under a new root (`start`), instead of reading all those libraries again. The caller says
+before each build what the session imports and which entries it keeps (`modules`,
+`settled`, oldest first); the analysis reads what was added since, and starts again when
+something was removed or the options changed.
+#/
+export class AnalysisBase {
+    var modules : array<string>
+    var settled : array<string>
+    /# Whether `sema` holds an analysis, with the options it was made for (`_key`), the modules and entries it read. #/
+    var ready : bool
+    var key : string
+    var read_modules : array<string>
+    var read_libs : array<string>
+    var sema : kqtc.frontend.sema.Sema
+    var importer : UnitImporter
+
+    fn init() var {
+        self.modules = []
+        self.settled = []
+        self.ready = false
+        self.key = ""
+        self.read_modules = []
+        self.read_libs = []
+        self.sema = kqtc.frontend.sema.Sema("", kqtc.frontend.ast.Ast(), kqtc.diag.diagnostic.DiagnosticBag(1))
+        self.importer = UnitImporter(ImportOptions())
+    }
+
+    /#
+    Bring the analysis up to `modules` and `settled` for a unit built with `options`: whether
+    it can be used. It cannot when a policy applies (its findings belong to the unit) or when
+    a library could not be read; the unit is then analysed the usual way, which reports why.
+    #/
+    fn prepare(options : ImportOptions) var -> bool {
+        if not options.policies.is_empty() {
+            return false
+        }
+        var key : string = _base_key(options)
+        if not self.ready or key != self.key or not _starts_with(self.modules, self.read_modules) or not _starts_with(self.settled, self.read_libs) {
+            var tree : kqtc.frontend.ast.Ast = kqtc.frontend.ast.Ast()
+            _ = tree.add(kqtc.frontend.ast.NodeKind.ROOT, 0, 0)
+            self.sema = kqtc.frontend.sema.Sema("", tree, kqtc.diag.diagnostic.DiagnosticBag(1_000_000))
+            self.importer = UnitImporter(options)
+            self.importer.run_implicit(self.sema)
+            self.key = key
+            self.read_modules = []
+            self.read_libs = []
+            self.ready = not self.importer.failed and self.sema.bag.items.len() == 0
+        }
+        self.importer.options = options
+        // the modules first: an entry's metadata names instances of their generics
+        while self.ready and self.read_modules.len() < self.modules.len() {
+            var name : string = self.modules[self.read_modules.len()]
+            if not options.implicit_libs.contains(name) {
+                self.importer.import_module(self.sema, name, -1, false, false)
+            }
+            self.read_modules.append(name)
+            self.ready = not self.importer.failed and self.sema.bag.items.len() == 0
+        }
+        while self.ready and self.read_libs.len() < self.settled.len() {
+            var lib : string = self.settled[self.read_libs.len()]
+            if not options.masked_root_libs.contains(lib) {
+                // an entry the unit does not see: the analysis would give it names it has not
+                return false
+            }
+            self.importer.import_module(self.sema, lib, -1, true, false)
+            self.read_libs.append(lib)
+            self.ready = not self.importer.failed and self.sema.bag.items.len() == 0
+        }
+        return self.ready
+    }
+
+    /#
+    A copy of the analysis for the unit of `file`, parsed in `tree`, its diagnostics in `bag`:
+    the tree grafted under a new root of the copy, which `unit_start` names. The importer
+    that goes with it is `importer.for_unit`; it imports the unit's tree with `run_unit`.
+    #/
+    fn start(file : string, tree : kqtc.frontend.ast.Ast, bag : kqtc.diag.diagnostic.DiagnosticBag) -> kqtc.frontend.sema.Sema {
+        var s : kqtc.frontend.sema.Sema = clone self.sema
+        s.file = file
+        s.bag = bag
+        s.warnings = kqtc.diag.diagnostic.DiagnosticBag(1_000_000)
+        s.reported = 0
+        var root : int32 = s.tree.add(kqtc.frontend.ast.NodeKind.ROOT, tree.lines[0], tree.columns[0])
+        s.tree.graft_tree(tree, root)
+        s.unit_start = root
+        return s
+    }
+}
+
+/#
+What an analysis kept for koloq-repl depends on: the library path and the implicit modules but
+the masked ones. Not the module built, which is each entry's own: the analysis reads only
+other modules.
+#/
+fn _base_key(options : ImportOptions) -> string {
+    var key : string = options.lib_dirs.join("\n") + "\t" + options.lib_files.join("\n") + "\t" + options.module_dir + "\t"
+    for var name in options.implicit_libs {
+        if not options.masked_root_libs.contains(name) {
+            key = key + name + (options.implicit_root_libs.contains(name) ? "*" : "") + "\n"
+        }
+    }
+    return key + "\t" + (options.share_snippets ? "shared" : "")
+}
+
+/# Whether `prefix` is the start of `items`. #/
+fn _starts_with(items : array<string>, prefix : array<string>) -> bool {
+    if prefix.len() > items.len() {
+        return false
+    }
+    var i : int32 = 0
+    while i < prefix.len() {
+        if items[i] != prefix[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
 /# The module node of a dotted module name, from the root table, or -1. #/
 fn _module_path(s : kqtc.frontend.sema.Sema, name : string) -> int32 {
     var parts : array<string> = name.split(".")
@@ -1004,9 +1179,14 @@ fn _type_module_refs(md : kqtc.format.metadata.Metadata) -> array<string> {
 /# The name of the program the unit is, empty for a module. #/
 fn _program_name(s : kqtc.frontend.sema.Sema) -> string {
     var n : int32 = 0
-    while n < s.tree.count() {
-        if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.PROGRAM_DECL and s.tree.parents[n] >= 0 {
-            return s.name_of(n)
+    var nodes : int32 = s.tree.count()
+    while n < nodes {
+        var at : int32 = n + s.unit_start
+        if at >= nodes {
+            at = at - nodes      // the unit's nodes first, then those before its root
+        }
+        if s.tree.kinds[at] == kqtc.frontend.ast.NodeKind.PROGRAM_DECL and s.tree.parents[at] >= 0 {
+            return s.name_of(at)
         }
         n = n + 1
     }
