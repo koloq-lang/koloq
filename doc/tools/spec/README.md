@@ -15,6 +15,7 @@ paragraph says so.
 
 | Tool | Specification | Status |
 |---|---|---|
+| the options common to the tools: names, shared meanings, no prefix | [common-options.md](common-options.md) | written (beta) |
 | `koloq`, the package manager | [koloq/](koloq/README.md) | written |
 | `kqapp`, installing and running a Koloq application | [kqapp/](kqapp/README.md) | implemented |
 | actor descriptors and `runtime.toml` | [runtime-config.md](runtime-config.md) | written |
@@ -23,6 +24,7 @@ paragraph says so.
 | `kqvm`, the virtual machine: command line, environment, exit statuses, the debug adapter `kqvm-dbg`, the refusals to come under `KQVM-E…` codes | [kqvm.md](kqvm.md) | written |
 | `kqvm-confine`, starting `kqvm` confined: command line, what it opens, its refusals (`KQVM-E4…`), per system | [kqvm-confine.md](kqvm-confine.md) | written (macOS) |
 | documentation comments (`koloq-doc`, `kqc --warn-doc`, `--embed-docs`) | [doc-comments.md](doc-comments.md) | written |
+| `koloq-lsp`, the language server: its own methods (`koloq/…`) | [koloq-lsp.md](koloq-lsp.md) | written in part (beta) |
 | `koloq-mcp`, the toolchain's MCP server for assistants | [koloq-mcp/](koloq-mcp/README.md) | implemented (the specification is a draft) |
 | `koloq-prof`, the profiler: command line, the profile file (format 1); `koloq profile` is in koloq 6.32 | [koloq-prof/](koloq-prof/README.md) | written (beta) |
 | `koloq-repl`, the REPL: entries, values and errors, the line editor, colours, commands | [koloq-repl/](koloq-repl/README.md) | written (beta) |

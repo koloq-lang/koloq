@@ -154,6 +154,20 @@ by probe programs, and a shift keeps the type of its left operand
 2. `and` and `or` are **short-circuit**: the right operand of `and` is not evaluated when
    the left one is `false`, nor that of `or` when the left one is `true`.
    *(tested by `vmlang/106_logical_short_circuit`)*
+3. **An expression is evaluated where it is written**, when and as many times as its place
+   runs, and never before. This holds for every place that may not run -- the right operand
+   of `and`, of `or` and of `??` (5.7 bis), a branch of `?:` (5.7), a guard or the value of
+   a case of a `match`, the condition of an `else if` -- and for every place that may run
+   several times: the condition of a `while`, the body of a lambda. A chain (`.m()`, `[i]`)
+   after a `cast<T>(...)` or a parenthesized expression is no exception: it is accepted in
+   all these places, and what it computes is computed there. In
+   `x != 0 and (10 / x).abs() > 1`, nothing is divided when `x` is `0`. Such a chain is
+   refused only in a value known when the program is compiled -- a constant, a default
+   argument value, a `match` pattern (`KQC-E107`). *(tested by `chain_head__and_right`,
+   `chain_head__or_right`, `chain_head__coalesce_right`, `chain_head__ternary_branch`,
+   `chain_head__match_guard`, `chain_head__match_case_value`,
+   `chain_head__while_condition`, `chain_head__where_it_runs`,
+   `native_literals__refused_const_chain` (tests/lang/regression))*
 
 ## 5.7 The conditional expression
 
