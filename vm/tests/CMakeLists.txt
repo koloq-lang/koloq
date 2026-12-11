@@ -108,6 +108,7 @@ if(WIN32)
   target_compile_definitions(test_launcher_win32 PRIVATE
     KQVM_TEST_LAUNCHER="$<TARGET_FILE:koloq-launcher>"
     KQVM_TEST_FAKE_VM="$<TARGET_FILE:launcher_fake_vm>")
+  target_link_libraries(test_launcher_win32 PRIVATE advapi32)
   add_test(NAME launcher_win32 COMMAND test_launcher_win32)
 
   # kqvm-confine.exe, run for real: confine_probe_win32 in kqvm's place, then the real kqvm.

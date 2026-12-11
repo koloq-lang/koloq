@@ -44,7 +44,7 @@ check() {   # check <what> <command...>: the command's success is the check's
     fi
 }
 
-for prog in shapes check_speedscope waits freezes windows buffers; do
+for prog in shapes check_speedscope waits awaits freezes windows buffers; do
     cp "$HERE/$prog.kq" "$WORK/$prog.kq"
     if ! (cd "$WORK" && kqc "$prog.kq" -s "$WORK/b_$prog" -f -d "$WORK" -l "$LIB" --kqx "$prog.kqx" --quiet); then
         echo "koloq-prof checks: FAILED -- $prog.kq does not build"
@@ -215,9 +215,21 @@ check "frozen: no region without a freeze" sh -c "! grep -q '\"frozen\":' p1.kqp
 koloq-prof run -o w1.kqprof waits.kqx >/dev/null 2>w1.err
 koloq-prof export --format folded -o w1.txt w1.kqprof >/dev/null 2>&1
 check "wait: the sleep under its native, named" grep -Eq '^main;time_sleep;\[native sys_sleep\];\[wait sys_sleep\] [0-9]+$' w1.txt
-check "wait: its share in the head" grep -Eq '^\(of which waiting in natives: 0\.[0-9]+ s, [0-9.]+ %' w1.err
+check "wait: its share in the head" grep -Eq '^\(of which waiting: 0\.[0-9]+ s, [0-9.]+ %' w1.err
 check "wait: work first by self time, no wait row" sh -c "sed -n '/^=== functions by self time/,/^$/p' w1.err | sed -n 3p | grep -q '  work$' && ! sed -n '/^=== functions by self time/,/^$/p' w1.err | grep -q 'wait sys_sleep'"
 check "wait: out of time_sleep's self+nat (under 100 ms of a 300 ms sleep)" sh -c "sed -n '/^=== functions by inclusive time/,/^$/p' w1.err | awk '\$NF == \"time_sleep\" { found = 1; if (\$4 >= 100) bad = 1 } END { exit !(found && !bad) }'"
+
+# the VM's own wait for a reply, outside any native: main awaits a worker's long work; sampled, the
+# wait is [wait reply] under main, out of main's self time; the work is the worker's
+koloq-prof run -o a1.kqprof awaits.kqx >/dev/null 2>a1.err
+check "wait reply: exit status 0" test $? -eq 0
+koloq-prof export --format folded -o a1.txt a1.kqprof >/dev/null 2>&1
+check "wait reply: under main, named" grep -Eq '^main;\[wait reply\] [0-9]+$' a1.txt
+check "wait reply: the worker's work first by self time, no wait row" sh -c "sed -n '/^=== functions by self time/,/^$/p' a1.err | sed -n 3p | grep -q '  Worker@work$' && ! sed -n '/^=== functions by self time/,/^$/p' a1.err | grep -q 'wait reply'"
+check "wait reply: out of main's self (under 50 ms of the wait)" sh -c "awk '\$1 == \"main\" { self = \$NF } /^main;\\[wait reply\\] / { wait = \$NF } END { exit !(wait > 100000000 && self < 50000000) }' a1.txt"
+koloq-prof run --instrument -o a2.kqprof awaits.kqx >/dev/null 2>&1
+koloq-prof export --format folded -o a2.txt a2.kqprof >/dev/null 2>&1
+check "wait reply: a frame when instrumented" grep -Eq '^main;\[wait reply\] [0-9]+$' a2.txt
 
 # the window: started paused, only what runs between __profile_resume and __profile_pause is
 # counted; started as usual, what runs before it too; stopped by SIGTERM, the profile written

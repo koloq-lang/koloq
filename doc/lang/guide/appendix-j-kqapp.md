@@ -234,7 +234,7 @@ $ kqapp install notes --secret DATABASE_URL=env:NOTES_DB                        
 | Reference | The value is |
 |---|---|
 | `command:<command line>` | what the command prints (one final line ending dropped) |
-| `file:<path>` | the file's content; the file must be readable by you only (`chmod 600`) |
+| `file:<path>` | the file's content; the file must be readable by you only (`chmod 600`; on Windows, `icacls <file> /inheritance:r /grant:r %USERNAME%:R`) |
 | `env:<VARIABLE>` | that variable of the environment the program starts in |
 
 - **Your environment wins**: when `DATABASE_URL` is already set where you start the
@@ -554,7 +554,6 @@ Two applications provide a command of the same name: uninstall one, or `--force`
 - **No automatic update**, by design: nothing runs in the background.
 - **A delivery folder over SSH** has no withdrawn versions, no requirement and no `search`,
   and `list` does not read it for newer versions: `update` does.
-- **The Windows launcher** (`<program>.exe` with its `<program>.launch`) leaves the runtime's
-  ABI identity to the VM, and does not check a `file:` secret's permissions. A `command:`
+- **The Windows launcher** (`<program>.exe` with its `<program>.launch`): a `command:`
   secret runs under `cmd.exe`, its input closed.
 - **C libraries** are checked, never installed.

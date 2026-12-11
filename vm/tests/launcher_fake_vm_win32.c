@@ -8,7 +8,37 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* The VM's own answers the launcher asks for: `--abi` prints $FAKE_VM_ABI (status 2 when it is
+ * unset: a VM without the option), `--version` prints `kqvm $FAKE_VM_VERSION (build 1)`, and
+ * `--accepts-abi X` ends with 0 when X is $FAKE_VM_ACCEPTS, else 1. -1 when argv is none of them. */
+static int fake_vm_answer(int argc, wchar_t** argv) {
+    static wchar_t value[256];
+    if (argc == 2 && wcscmp(argv[1], L"--abi") == 0) {
+        DWORD n = GetEnvironmentVariableW(L"FAKE_VM_ABI", value, 256);
+        if (n == 0 || n >= 256) {
+            return 2;
+        }
+        wprintf(L"%ls\n", value);
+        return 0;
+    }
+    if (argc == 2 && wcscmp(argv[1], L"--version") == 0) {
+        DWORD n = GetEnvironmentVariableW(L"FAKE_VM_VERSION", value, 256);
+        wprintf(L"kqvm %ls (build 1)\n", (n > 0 && n < 256) ? value : L"0.0.0");
+        return 0;
+    }
+    if (argc == 3 && wcscmp(argv[1], L"--accepts-abi") == 0) {
+        DWORD n = GetEnvironmentVariableW(L"FAKE_VM_ACCEPTS", value, 256);
+        return (n > 0 && n < 256 && wcscmp(argv[2], value) == 0) ? 0 : 1;
+    }
+    return -1;
+}
+
 int wmain(int argc, wchar_t** argv) {
+    int answer = fake_vm_answer(argc, argv);
+    if (answer >= 0) {
+        fflush(stdout);
+        return answer;
+    }
     _setmode(_fileno(stdout), _O_BINARY); /* LF, as the test expects */
     for (int i = 1; i < argc; i++) {
         char utf8[4096];

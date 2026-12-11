@@ -77,6 +77,12 @@ uint32_t kqvm_profile_tick(const struct kqvm_vm* vm, const struct kqvm_fn* fn, c
 /* A native call starts and ends: a frame `[native <id>]` above the running function. */
 uint64_t kqvm_profile_native_begin(const struct kqvm_vm* vm, uint32_t native_id);
 void kqvm_profile_native_end(const struct kqvm_vm* vm, uint32_t native_id, uint64_t began);
+/* The thread blocks for a reply (an await of the root, a call) outside a native, and wakes: the
+ * interval is a frame `[wait reply]` above the function that waits, out of its self time --
+ * sampled, no instruction runs to sample it; without this, the next sample charged it all to that
+ * function. 0 from begin: nothing to end. */
+uint64_t kqvm_profile_wait_begin(void);
+void kqvm_profile_wait_end(uint64_t began);
 /* A collection starts and ends: a frame `[gc <kind>]` above what triggered it. */
 void kqvm_profile_gc_begin(int kind);
 void kqvm_profile_gc_end(void);
@@ -141,6 +147,8 @@ void kqvm_profile_moved(const struct kqvm_mem* mem, uint64_t old_header, uint64_
 #define KQVM_PROFILE_GC_END() kqvm_profile_gc_end()
 #define KQVM_PROFILE_HEAP(cpu, kind) kqvm_profile_heap((cpu), (kind))
 #define KQVM_PROFILE_YIELD(finished) kqvm_profile_yield(finished)
+#define KQVM_PROFILE_WAIT_BEGIN() kqvm_profile_wait_begin()
+#define KQVM_PROFILE_WAIT_END(began) kqvm_profile_wait_end(began)
 #define KQVM_PROFILE_FROZEN(cpu, start, size) kqvm_profile_frozen((cpu), (start), (size))
 
 #else
@@ -154,6 +162,8 @@ void kqvm_profile_moved(const struct kqvm_mem* mem, uint64_t old_header, uint64_
 #define KQVM_PROFILE_ALLOCATED(cpu, addr) ((void)0)
 #define KQVM_PROFILE_MOVED(mem, old_header, new_header) ((void)0)
 #define KQVM_PROFILE_YIELD(finished) ((void)0)
+#define KQVM_PROFILE_WAIT_BEGIN() ((uint64_t)0)
+#define KQVM_PROFILE_WAIT_END(began) ((void)(began))
 
 #endif /* KQVM_ENABLE_PROFILE */
 
