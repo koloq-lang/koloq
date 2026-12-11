@@ -10,9 +10,10 @@
 # One package for each: koloq (the toolchain under /usr/lib/koloq/<version>/, its commands linked
 # in /usr/bin) and koloq-runtime (under /usr/lib/koloq/runtime-<version>/, its kqvm and
 # kqapp in /usr/bin); each conflicts with the other, which has the same commands. The
-# toolchain's version becomes an apk version: 1.0.0-rc.1 -> 1.0.0_rc1, 1.0.0-beta.6 -> 1.0.0_beta6,
-# a build between two (1.0.0-rc.1-b30.dev) -> 1.0.0_rc1_git30, so that each sorts as it
-# should. The file is named for its architecture too, <name>-<apkver>-r0.<arch>.apk (x86_64,
+# toolchain's build becomes an apk version: 1.0.0-rc.2+b36 -> 1.0.0_rc2_p36, 1.0.0+b40 -> 1.0.0_p40,
+# a build between two (1.0.0-rc.2+b37.dev) -> 1.0.0_rc2_git37, so that each sorts as it should
+# (b36 before b37, every rc before 1.0.0); its directory is the build's full name
+# (/usr/lib/koloq/1.0.0-rc.2+b36/). The file is named for its architecture too, <name>-<apkver>-r0.<arch>.apk (x86_64,
 # aarch64): a release holds both. The APKBUILD is written beside it (<out-dir>/APKBUILD-<name>).
 #
 # Signing: abuild signs every package. KOLOQ_APK_KEY names the private key (its public half
@@ -39,9 +40,15 @@ case "$rest" in
 esac
 [ -x "$KIT/bin/kqvm" ] || { echo "apk: $KIT/bin/kqvm is missing" >&2; exit 1; }
 
-# 1.0.0-rc.1-b30.dev -> 1.0.0_rc1_git30
+# The build's full name, as `--version` shows it (the second word of VERSION's first line,
+# 1.0.0-rc.2+b36): the directory of two builds of a version, side by side as two versions.
+full="$(head -1 "$KIT/VERSION" 2>/dev/null | awk '{print $2}')"
+case "$full" in *+b[0-9]*) version="$full" ;; esac
+
+# 1.0.0-rc.2+b36 -> 1.0.0_rc2_p36; 1.0.0-rc.2+b36.dev, 1.0.0-rc.1-b30.dev -> 1.0.0_rc2_git36, 1.0.0_rc1_git30
 apkver="$(printf '%s' "$version" | sed -E \
-    -e 's/-b([0-9]+)\.dev$/_git\1/' \
+    -e 's/[-+]b([0-9]+)\.dev$/_git\1/' \
+    -e 's/\+b([0-9]+)$/_p\1/' \
     -e 's/-(alpha|beta|rc)\.([0-9]+)/_\1\2/')"
 case "$apkver" in
     *-*) echo "apk: no apk version for $version" >&2; exit 1 ;;

@@ -9,6 +9,16 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **Two builds of a version installed side by side**: `install.sh` and `install.ps1` put each
+  build in `toolchains/<version>+b<N>` (`1.0.0-rc.2+b36`, as `--version` shows it), where
+  another build of the same version replaced the first, or was refused without `--force`;
+  `--list` shows the builds, `--use` and `--uninstall` take a build's full name, or the version
+  alone when one build of it is installed. A `toolchains/<version>` an earlier script made is
+  renamed for its build at the next install, the version in use and the skills following it;
+  `--force` is accepted and changes nothing. The Homebrew formulas, the scoop and winget
+  manifests give the build in the version (`1.0.0-rc.2+b36`); the Debian packages install
+  under `/usr/lib/koloq/<version>+b<N>` (Debian version `1.0.0~rc.2+b36`, `.` for `+` in the
+  files' names), the Alpine ones too (apk version `1.0.0_rc2_p36`).
 - **Names left from before the rename, renamed; no behaviour change**: the parameter of
   `kqp.read` and `kqp.verify` is `kqp_file`; the receiver of the standard extensions of
   arrays and maps is `kq_array` and `kq_map`; the compiler's helper types are `__kq_funcobj`,

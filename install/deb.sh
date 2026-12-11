@@ -15,10 +15,11 @@
 # /usr/lib/koloq/runtime-<version>/ and koloq-runtime, its kqvm and kqapp in /usr/bin,
 # which conflicts with koloq (the toolchain has both commands too).
 #
-# <version> is the toolchain's (1.0.0-beta.5). The packages' Debian version writes a
-# pre-release with a tilde (1.0.0~beta.5) so that 1.0.0 sorts after it; the files' names do
-# not: a GitHub release renames a `~` in an asset's name to `.`, and SHA256SUMS would no
-# longer name the file. The VM finds the toolchain
+# <version> is the build's full name, as `--version` shows it (1.0.0-rc.2+b36), read from the
+# toolchain's VERSION: two builds of a version install side by side, as two versions do. The
+# packages' Debian version writes a pre-release with a tilde (1.0.0~rc.2+b36) so that 1.0.0
+# sorts after it; the files' names do not, and write `+` as `.`: a GitHub release renames a `~`
+# or a `+` in an asset's name to `.`, and SHA256SUMS would no longer name the file. The VM finds the toolchain
 # from its own path, links resolved: no variable, no maintainer script. Needs dpkg-deb
 # (1.19 or later); the files' dates are SOURCE_DATE_EPOCH's when it is set.
 #########################################################################################
@@ -41,7 +42,13 @@ case "$rest" in
     *) echo "deb: $name is not a Linux toolchain" >&2; exit 1 ;;
 esac
 [ -x "$KIT/bin/kqvm" ] || { echo "deb: $KIT/bin/kqvm is missing" >&2; exit 1; }
-# 1.0.0-beta.5 -> 1.0.0~beta.5; 1.0.0-beta.5-b18.dev -> 1.0.0~beta.5~b18.dev
+# The build's full name, as `--version` shows it (the second word of VERSION's first line,
+# 1.0.0-rc.2+b36): two builds of a version are two packages, side by side.
+full="$(head -1 "$KIT/VERSION" 2>/dev/null | awk '{print $2}')"
+case "$full" in *+b[0-9]*) version="$full" ;; esac
+# In a file's name, `+` is `.`: a GitHub release renames it in an asset's name, as `~`.
+fver="$(printf '%s' "$version" | tr '+' '.')"
+# 1.0.0-beta.5 -> 1.0.0~beta.5; 1.0.0-rc.2+b36 -> 1.0.0~rc.2+b36; 1.0.0-beta.5-b18.dev -> 1.0.0~beta.5~b18.dev
 debver="$(printf '%s' "$version" | tr '-' '~')"
 
 if [ "$product" = kit ]; then
@@ -91,6 +98,6 @@ done
 control "$root" "$meta" "Depends: $pkg (= $debver)" \
     "The commands of the version $version, in /usr/bin." \
     "Conflicts: $other"
-dpkg-deb --root-owner-group -Zxz --build "$root" "$OUT/${meta}_${version}_${arch}.deb" >/dev/null
+dpkg-deb --root-owner-group -Zxz --build "$root" "$OUT/${meta}_${fver}_${arch}.deb" >/dev/null
 
-echo "deb: $OUT/${pkg}_${arch}.deb, $OUT/${meta}_${version}_${arch}.deb"
+echo "deb: $OUT/${pkg}_${arch}.deb, $OUT/${meta}_${fver}_${arch}.deb"
