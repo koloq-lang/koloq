@@ -165,12 +165,19 @@ void kqvm_native_write_stack(kqvm_cpu_t* cpu, size_t sp_delta, kqvm_val_t v) {
  * array<T> in its own RTTI (kqc needs one to typecheck the call site in
  * the first place), so a missing one is treated as a genuine "shouldn't
  * happen" fault instead of mutating RTTI at runtime.
+ *
+ * The caller may be the code of a library loaded while running, whose
+ * array<T> is not the program's: the types a `.kqd` brings are past `used`
+ * (which bounds the program's own), up to `committed`. They are searched too,
+ * the program's first; an unloaded library's (retired) are not.
  */
 int kqvm_find_dynamic_array_type(const kqvm_rtti_table_t* rtti, kqvm_type_id_t elem_type_id,
                                  kqvm_type_id_t* out_type_id) {
-    for (size_t i = 0; i < rtti->used; i++) {
+    size_t committed = KQVM_RTTI_COMMITTED(rtti);
+    for (size_t i = 0; i < committed; i++) {
         const kqvm_type_desc_t* d = &rtti->entries[i];
-        if (d->kind == KQVM_TDK_ARRAY && d->fixed_size == 0 && d->element_type_id == elem_type_id) {
+        if (d->kind == KQVM_TDK_ARRAY && d->fixed_size == 0 && d->element_type_id == elem_type_id &&
+            !d->retired) {
             *out_type_id = (kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + i);
             return 1;
         }
