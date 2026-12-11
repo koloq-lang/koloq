@@ -306,6 +306,10 @@ typedef struct kqvm_dynlib_typeset {
     uint32_t string_base;   /* program-table string indexes [base, base + count) */
     uint32_t string_count;
     char** strings;         /* owned copies of the library's RTTI strings */
+    /* The epoch of the frozen region's release when its library was unloaded, 0 while a load uses
+     * it: a range retired that long can be freed once a release cycle that began after it found
+     * none of its types (dl_reclaim_types, doc/vm/dev/17). */
+    uint64_t retired_epoch;
 } kqvm_dynlib_typeset_t;
 
 typedef struct kqvm_dynlib_registry {
@@ -345,6 +349,13 @@ typedef struct kqvm_dynlib_registry {
     kqvm_dynlib_typeset_t* typesets;
     size_t typeset_count;
     size_t typeset_capacity;
+    /* The type ranges freed (dl_reclaim_types): entry index `addr`, `size` entries, sorted and
+     * coalesced; a load takes its fresh types from here before `type_next`. `reclaimed_at`: the
+     * census the last reclaim read (kqvm_frozen_census_done), not read again until it changes. */
+    kqvm_dynlib_range_t* free_types;
+    size_t free_type_count;
+    size_t free_type_capacity;
+    uint64_t reclaimed_at;
 
     /* Bumped by every unload: a CPU whose vtable cache predates it drops
      * the cache, whose entries may hold code addresses of the unloaded
@@ -472,6 +483,10 @@ kqvm_dynlib_status_t kqvm_dynlib_load_bytes(kqvm_dynlib_registry_t* reg, const c
  * it holds (region block, TEXT, stream, RTTI) released. Returns 1 when it
  * was actually unloaded, 0 while still referenced. */
 int kqvm_dynlib_unload(kqvm_dynlib_registry_t* reg, kqvm_dynlib_t* lib);
+/* Frees the type ranges of unloaded libraries that the last release cycle of the frozen region found
+ * no value of (dynlib_load.c, doc/vm/dev/17), for later loads to take: how many it freed. Under the
+ * registry's lock; nothing to do until a new cycle has ended. */
+int kqvm_dynlib_reclaim_types(kqvm_dynlib_registry_t* reg);
 
 kqvm_dynlib_t* kqvm_dynlib_by_id(const kqvm_dynlib_registry_t* reg, uint32_t id);
 

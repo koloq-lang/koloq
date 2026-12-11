@@ -1204,7 +1204,11 @@ kqvm_supervision_config_t* kqvm_actor_registry_resolve_supervision_config(kqvm_a
     pal_mutex_lock(reg->mutex);
     for (size_t i = 0; i < reg->supervision_config_cache_count; i++) {
         kqvm_supervision_config_cache_entry_t* entry = &reg->supervision_config_cache[i];
-        if (entry->class_type_id != class_type_id) {
+        /* the id and the name: an entry an unloaded library left, freed and taken by another load
+         * (dynlib_load.c), names another class, whose `.actor` is its own */
+        if (entry->class_type_id != class_type_id ||
+            (class_name != NULL && (entry->class_name_len != class_name_len ||
+                                    memcmp(entry->class_name, class_name, class_name_len) != 0))) {
             continue;
         }
         if (entry->actor_name != NULL && out_actor_name != NULL) {

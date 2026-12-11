@@ -15,6 +15,8 @@
 #include <string.h>
 
 #include "kqvm/actor.h"
+#include "kqvm/frozen.h"
+#include "kqvm/gc.h"
 #include "kqvm/compact.h"
 #include "kqvm/debug.h"
 #include "kqvm/dynlib.h"
@@ -716,6 +718,27 @@ int kqvm_cpu_dynlib_open(kqvm_cpu_t* cpu, const char* name, uint32_t* out_id, in
         *out_id = lib->id;
     }
     kqvm_dynlib_unlock(cpu->dynlibs);
+    if (st == KQVM_DYNLIB_ERR_TYPES_FULL && cpu->mem->globals != NULL && cpu->mem->globals->frozen != NULL) {
+        /* The table is full: the ranges unloaded libraries left are freed once a census finds no value
+         * of their types (dynlib_load.c). Two cycles, each ended by this CPU's full collection when no
+         * other CPU is alive -- the one that runs, then one that began after every range was retired --
+         * and the load once more; otherwise the cycles end later, for a later load. */
+        for (int pass = 0; pass < 2; pass++) {
+            kqvm_frozen_request_cycle(cpu->mem->globals->frozen);
+            (void)kqvm_gc_collect_all(cpu);
+            if (cpu->mem->gc.final_pending_count != 0) {
+                kqvm_gc_final_drain(&cpu->mem->gc);   /* the boxes of `Any` objects swept let go of their values */
+            }
+        }
+        kqvm_dynlib_lock(cpu->dynlibs);
+        cpu->dynlibs->error_detail[0] = '\0';
+        st = kqvm_dynlib_load(cpu->dynlibs, name, &lib);
+        cpu->dynlibs->last_status = (int)st;
+        if (st == KQVM_DYNLIB_OK) {
+            *out_id = lib->id;
+        }
+        kqvm_dynlib_unlock(cpu->dynlibs);
+    }
     *out_status = (int)st;
     if (st != KQVM_DYNLIB_OK) {
         return 1;

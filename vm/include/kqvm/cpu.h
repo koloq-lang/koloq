@@ -377,6 +377,9 @@ typedef struct kqvm_cpu {
     /* What the last freeze of this CPU was refused for (kqvm_frozen_status_t; KQVM_FROZEN_OK for none):
      * the reader of a message tells the region from the share. */
     uint8_t frozen_refused;
+    /* a transfer's CPU (rt_actors.c): a copy into its transit heap notes no type in the census --
+     * the transfer holds the types of its objects until it is freed (rtti.h) */
+    uint8_t transit;
     /* The deadline of the message this CPU runs (kqvm_actor_message_t.deadline_ns; 0 for none): no
      * wait of its handling lasts past it (kqvm_cpu_call_limit_ms). */
     uint64_t call_deadline_ns;

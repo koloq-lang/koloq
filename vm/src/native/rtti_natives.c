@@ -199,7 +199,7 @@ static int kqvm_rtti_native_new_type_info(kqvm_cpu_t* cpu, uint64_t type_id, uin
     if (addr == 0) {
         return 0;
     }
-    kqvm_rtti_native_write_field(cpu, class_id, addr, 0, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)type_id));
+    kqvm_rtti_native_write_field(cpu, class_id, addr, 0, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)kqvm_rtti_id_value(cpu->rtti, type_id)));
     *out_addr = addr;
     *out_class_id = class_id;
     return 1;
@@ -291,7 +291,7 @@ static int kqvm_native_rtti_type_by_name(kqvm_cpu_t* cpu) {
     name_buf[copy_len] = '\0';
 
     kqvm_type_id_t found = kqvm_rtti_find_type_by_name(cpu->rtti, name_buf);
-    uint64_t result = (found != 0) ? (uint64_t)found : KQVM_RTTI_NOT_FOUND;
+    uint64_t result = (found != 0) ? kqvm_rtti_id_value(cpu->rtti, found) : KQVM_RTTI_NOT_FOUND;
     kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)result));
     return 1;
 }
@@ -299,7 +299,7 @@ static int kqvm_native_rtti_type_by_name(kqvm_cpu_t* cpu) {
 static int kqvm_native_rtti_name(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
-    kqvm_type_id_t type_id = (kqvm_type_id_t)type_id_v.as.u64;
+    kqvm_type_id_t type_id = kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64);
 
     if (type_id < KQVM_USER_TYPE_ID_START) {
         kqvm_rtti_return_string(cpu, kqvm_rtti_primitive_name(type_id), d0);
@@ -326,7 +326,7 @@ static int kqvm_native_rtti_name(kqvm_cpu_t* cpu) {
 static int kqvm_native_rtti_kind(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
-    kqvm_type_id_t type_id = (kqvm_type_id_t)type_id_v.as.u64;
+    kqvm_type_id_t type_id = kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64);
 
     int kind = KQVM_RTTI_KIND_PRIMITIVE;
     if (type_id >= KQVM_USER_TYPE_ID_START) {
@@ -342,7 +342,7 @@ static int kqvm_native_rtti_kind(kqvm_cpu_t* cpu) {
 static int kqvm_native_rtti_size(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
-    kqvm_type_id_t type_id = (kqvm_type_id_t)type_id_v.as.u64;
+    kqvm_type_id_t type_id = kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64);
     uint64_t size = (uint64_t)kqvm_rtti_type_size(cpu->rtti, type_id);
     kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)size));
     return 1;
@@ -353,7 +353,7 @@ static int kqvm_native_rtti_size(kqvm_cpu_t* cpu) {
 static int kqvm_native_rtti_has_parent(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     int has_parent = desc != NULL && desc->parent_count > 0;
     kqvm_native_write_stack(cpu, d0, kqvm_val_bool(has_parent));
     return 1;
@@ -362,8 +362,8 @@ static int kqvm_native_rtti_has_parent(kqvm_cpu_t* cpu) {
 static int kqvm_native_rtti_parent(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
-    uint64_t result = (desc != NULL && desc->parent_count > 0) ? (uint64_t)desc->parent_type_ids[0] : KQVM_RTTI_NOT_FOUND;
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
+    uint64_t result = (desc != NULL && desc->parent_count > 0) ? kqvm_rtti_id_value(cpu->rtti, desc->parent_type_ids[0]) : KQVM_RTTI_NOT_FOUND;
     kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)result));
     return 1;
 }
@@ -372,7 +372,7 @@ static int kqvm_native_rtti_is_derived_from(kqvm_cpu_t* cpu) {
     size_t d0, d1;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t other_id_v = kqvm_native_read_stack(cpu, d0, &d1);
-    int result = kqvm_rtti_is_from(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64, (kqvm_type_id_t)other_id_v.as.u64);
+    int result = kqvm_rtti_is_from(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64), kqvm_rtti_value_id(cpu->rtti, other_id_v.as.u64));
     kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_bool(result));
     return 1;
 }
@@ -382,7 +382,7 @@ static int kqvm_native_rtti_is_derived_from(kqvm_cpu_t* cpu) {
 static int kqvm_native_rtti_field_count(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     int32_t count = (desc != NULL && (desc->kind == KQVM_TDK_CLASS || desc->kind == KQVM_TDK_STRUCT))
                         ? (int32_t)desc->field_count
                         : 0;
@@ -394,7 +394,7 @@ static int kqvm_native_rtti_field_name(kqvm_cpu_t* cpu) {
     size_t d0, d1;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t index_v = kqvm_native_read_stack(cpu, d0, &d1);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint32_t idx = (uint32_t)index_v.as.i64;
     const char* name = "";
     if (desc != NULL && idx < desc->field_count) {
@@ -411,11 +411,11 @@ static int kqvm_native_rtti_field_type_id(kqvm_cpu_t* cpu) {
     size_t d0, d1;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t index_v = kqvm_native_read_stack(cpu, d0, &d1);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint32_t idx = (uint32_t)index_v.as.i64;
     uint64_t result = KQVM_RTTI_NOT_FOUND;
     if (desc != NULL && idx < desc->field_count) {
-        result = (uint64_t)desc->fields[idx].type_id;
+        result = kqvm_rtti_id_value(cpu->rtti, desc->fields[idx].type_id);
     }
     kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)result));
     return 1;
@@ -425,7 +425,7 @@ static int kqvm_native_rtti_field_offset(kqvm_cpu_t* cpu) {
     size_t d0, d1;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t index_v = kqvm_native_read_stack(cpu, d0, &d1);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     int64_t offset = 0;
     kqvm_rtti_own_field_offset(cpu->rtti, desc, (uint32_t)index_v.as.i64, &offset);
     kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_i64(KQVM_TYPE_INT64, offset));
@@ -436,7 +436,7 @@ static int kqvm_native_rtti_field_visibility(kqvm_cpu_t* cpu) {
     size_t d0, d1;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t index_v = kqvm_native_read_stack(cpu, d0, &d1);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint32_t idx = (uint32_t)index_v.as.i64;
     int vis = KQVM_RTTI_VIS_PUBLIC;
     if (desc != NULL && idx < desc->field_count) {
@@ -451,7 +451,7 @@ static int kqvm_native_rtti_field_visibility(kqvm_cpu_t* cpu) {
 static int kqvm_native_rtti_method_count(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     int32_t count = (desc != NULL && desc->kind == KQVM_TDK_CLASS) ? (int32_t)desc->method_count : 0;
     kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_INT32, count));
     return 1;
@@ -461,7 +461,7 @@ static int kqvm_native_rtti_method_name(kqvm_cpu_t* cpu) {
     size_t d0, d1;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t index_v = kqvm_native_read_stack(cpu, d0, &d1);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint32_t idx = (uint32_t)index_v.as.i64;
     char demangled[256];
     demangled[0] = '\0';
@@ -484,12 +484,12 @@ static int kqvm_native_rtti_method_signature(kqvm_cpu_t* cpu) {
     size_t d0, d1;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t index_v = kqvm_native_read_stack(cpu, d0, &d1);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint32_t idx = (uint32_t)index_v.as.i64;
     uint64_t result = KQVM_RTTI_NOT_FOUND;
     if (desc != NULL && desc->kind == KQVM_TDK_CLASS && idx < desc->method_count &&
         desc->methods[idx].signature_type_id != 0) {
-        result = (uint64_t)desc->methods[idx].signature_type_id;
+        result = kqvm_rtti_id_value(cpu->rtti, desc->methods[idx].signature_type_id);
     }
     kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)result));
     return 1;
@@ -499,7 +499,7 @@ static int kqvm_native_rtti_method_is_static(kqvm_cpu_t* cpu) {
     size_t d0, d1;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t index_v = kqvm_native_read_stack(cpu, d0, &d1);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint32_t idx = (uint32_t)index_v.as.i64;
     int result = desc != NULL && desc->kind == KQVM_TDK_CLASS && idx < desc->method_count &&
                  (desc->methods[idx].modifiers & KQVM_MODIFIER_STATIC) != 0;
@@ -511,7 +511,7 @@ static int kqvm_native_rtti_method_is_virtual(kqvm_cpu_t* cpu) {
     size_t d0, d1;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t index_v = kqvm_native_read_stack(cpu, d0, &d1);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint32_t idx = (uint32_t)index_v.as.i64;
     int result = desc != NULL && desc->kind == KQVM_TDK_CLASS && idx < desc->method_count &&
                  (desc->methods[idx].modifiers & KQVM_MODIFIER_VIRTUAL) != 0;
@@ -524,7 +524,7 @@ static int kqvm_native_rtti_method_is_signal(kqvm_cpu_t* cpu) {
     size_t d0, d1;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t index_v = kqvm_native_read_stack(cpu, d0, &d1);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint32_t idx = (uint32_t)index_v.as.i64;
     int result = desc != NULL && desc->kind == KQVM_TDK_CLASS && idx < desc->method_count &&
                  (desc->methods[idx].modifiers & KQVM_MODIFIER_SIGNAL) != 0;
@@ -536,14 +536,14 @@ static int kqvm_native_rtti_method_is_signal(kqvm_cpu_t* cpu) {
  * `cap`: through the VM's receivers tables; 0 for a signal, a static method, or no VM. */
 static uint32_t kqvm_native_rtti_handled(kqvm_cpu_t* cpu, uint64_t type_id, int64_t index, kqvm_type_id_t* types,
                                         uint32_t* ranks, uint32_t cap) {
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id));
     if (desc == NULL || desc->kind != KQVM_TDK_CLASS || index < 0 || (uint64_t)index >= desc->method_count ||
         kqvm_vm_handled_hook == NULL || cpu->vm == NULL) {
         return 0;
     }
     const char* name = kqvm_rtti_string(cpu->rtti, desc->methods[index].name_idx);
     if (name == NULL) return 0;
-    return kqvm_vm_handled_hook(cpu, kqvm_rtti_true_type_id(cpu->rtti, (kqvm_type_id_t)type_id), name, types, ranks, cap);
+    return kqvm_vm_handled_hook(cpu, kqvm_rtti_true_type_id(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id)), name, types, ranks, cap);
 }
 
 static int kqvm_native_rtti_method_handled_count(kqvm_cpu_t* cpu) {
@@ -579,7 +579,7 @@ static int kqvm_native_rtti_method_visibility(kqvm_cpu_t* cpu) {
     size_t d0, d1;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t index_v = kqvm_native_read_stack(cpu, d0, &d1);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint32_t idx = (uint32_t)index_v.as.i64;
     int vis = KQVM_RTTI_VIS_PUBLIC;
     if (desc != NULL && desc->kind == KQVM_TDK_CLASS && idx < desc->method_count) {
@@ -594,7 +594,7 @@ static int kqvm_native_rtti_method_visibility(kqvm_cpu_t* cpu) {
 static int kqvm_native_rtti_has_element_type(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     int result = desc != NULL && (desc->kind == KQVM_TDK_ARRAY || desc->kind == KQVM_TDK_FUTURE);
     kqvm_native_write_stack(cpu, d0, kqvm_val_bool(result));
     return 1;
@@ -603,10 +603,10 @@ static int kqvm_native_rtti_has_element_type(kqvm_cpu_t* cpu) {
 static int kqvm_native_rtti_element_type(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint64_t result = KQVM_RTTI_NOT_FOUND;
     if (desc != NULL && (desc->kind == KQVM_TDK_ARRAY || desc->kind == KQVM_TDK_FUTURE)) {
-        result = (uint64_t)desc->element_type_id;
+        result = kqvm_rtti_id_value(cpu->rtti, desc->element_type_id);
     }
     kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)result));
     return 1;
@@ -646,7 +646,7 @@ static int kqvm_native_rtti_stack_trace(kqvm_cpu_t* cpu) {
 static int kqvm_native_rtti_build_fields(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint32_t count = (desc != NULL && (desc->kind == KQVM_TDK_CLASS || desc->kind == KQVM_TDK_STRUCT))
                           ? desc->field_count
                           : 0;
@@ -694,7 +694,7 @@ static int kqvm_native_rtti_build_fields(kqvm_cpu_t* cpu) {
 static int kqvm_native_rtti_build_methods(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
-    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    const kqvm_type_desc_t* desc = kqvm_rtti_get_true(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint32_t count = (desc != NULL && desc->kind == KQVM_TDK_CLASS) ? desc->method_count : 0;
 
     kqvm_type_id_t method_info_class_id = kqvm_rtti_find_type_by_name(cpu->rtti, "lang_rtti_MethodInfo");
@@ -747,7 +747,7 @@ static int kqvm_native_rtti_build_methods(kqvm_cpu_t* cpu) {
 static int kqvm_native_rtti_align_of(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_id_v = kqvm_native_read_stack(cpu, 0, &d0);
-    uint64_t size = (uint64_t)kqvm_rtti_type_size(cpu->rtti, (kqvm_type_id_t)type_id_v.as.u64);
+    uint64_t size = (uint64_t)kqvm_rtti_type_size(cpu->rtti, kqvm_rtti_value_id(cpu->rtti, type_id_v.as.u64));
     uint64_t align;
     if (size >= 8) {
         align = 8;
