@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "kqvm/memory.h"
+#include "kqvm/rtti.h"
 #include "kqvm/kqvm_config.h"
 
 static size_t g_region_size = KQVM_FROZEN_DEFAULT_REGION_SIZE;
@@ -69,6 +70,7 @@ void kqvm_frozen_region_destroy(kqvm_frozen_region_t* region) {
     }
     for (size_t i = 0; i < region->block_count; i++) {
         free(region->blocks[i].refs);
+        free(region->blocks[i].types);
     }
     free(region->cpus);
     free(region->cpu_serials);
@@ -81,6 +83,52 @@ void kqvm_frozen_region_destroy(kqvm_frozen_region_t* region) {
     free(region->reached);
     free(region->held);
     memset(region, 0, sizeof(*region));
+}
+
+int kqvm_frozen_block_set_types(kqvm_frozen_region_t* region, size_t index, const struct kqvm_mem* mem,
+                                const struct kqvm_rtti_table* rtti) {
+    uint32_t* types = NULL;
+    uint32_t n = 0, cap = 0;
+    size_t cursor = mem->heap_base;
+    size_t end = mem->heap_base + mem->heap_used;
+    while (cursor < end) {
+        const kqvm_obj_header_t* h = (const kqvm_obj_header_t*)(mem->buf + cursor);
+        if (h->block_size == 0 || cursor + h->block_size > end) {
+            break;
+        }
+        if (h->type_id != KQVM_HEAP_FREE_TYPE_ID && kqvm_rtti_census_follows(rtti, h->type_id)) {
+            uint32_t k = 0;
+            while (k < n && types[k] != h->type_id) {
+                k++;
+            }
+            if (k == n) {
+                if (n == cap) {
+                    cap = cap == 0 ? 8u : cap * 2u;
+                    uint32_t* grown = (uint32_t*)realloc(types, cap * sizeof(uint32_t));
+                    if (grown == NULL) {
+                        free(types);
+                        return 0;
+                    }
+                    types = grown;
+                }
+                types[n++] = h->type_id;
+            }
+        }
+        cursor += h->block_size;
+    }
+    pal_mutex_lock(region->mutex);
+    if (region->rtti == NULL) {
+        region->rtti = rtti;
+    }
+    if (index < region->block_count) {
+        free(region->blocks[index].types);
+        region->blocks[index].types = types;
+        region->blocks[index].type_count = n;
+        types = NULL;
+    }
+    pal_mutex_unlock(region->mutex);
+    free(types);
+    return 1;
 }
 
 int kqvm_frozen_block_set_refs(kqvm_frozen_region_t* region, size_t index, const uint64_t* refs, size_t count) {
@@ -322,6 +370,9 @@ static void kqvm_frozen_release(kqvm_frozen_region_t* region, size_t i) {
     free(b->refs);
     b->refs = NULL;
     b->ref_count = 0;
+    free(b->types);
+    b->types = NULL;
+    b->type_count = 0;
     b->released = 1;
     region->live_bytes -= b->size;
     if (b->remote) {
@@ -374,10 +425,43 @@ static void kqvm_frozen_cycle_end(kqvm_frozen_region_t* region) {
     for (size_t i = 0; i < n; i++) {
         if (!kept[i] && !region->blocks[i].released) {
             kqvm_frozen_release(region, i);
+        } else if (kept[i]) {
+            /* the types its value holds are still some value's: reached in this cycle (the census) */
+            const kqvm_frozen_block_t* b = &region->blocks[i];
+            for (uint32_t k = 0; k < b->type_count; k++) {
+                kqvm_rtti_census_note(region->rtti, (kqvm_type_id_t)b->types[k], (uint32_t)epoch);
+            }
         }
     }
     free(kept);
     free(work);
+#if defined(_MSC_VER)
+    *(volatile uint64_t*)&region->census_done = epoch;
+#else
+    __atomic_store_n(&region->census_done, epoch, __ATOMIC_SEQ_CST);
+#endif
+}
+
+uint64_t kqvm_frozen_census_done(kqvm_frozen_region_t* region) {
+    if (region == NULL) {
+        return 0;
+    }
+#if defined(_MSC_VER)
+    return *(volatile const uint64_t*)&region->census_done;
+#else
+    return __atomic_load_n(&region->census_done, __ATOMIC_SEQ_CST);
+#endif
+}
+
+void kqvm_frozen_request_cycle(kqvm_frozen_region_t* region) {
+    if (region == NULL || region->mutex == NULL || region->size == 0) {
+        return;
+    }
+    pal_mutex_lock(region->mutex);
+    if (!region->cycle_active) {
+        kqvm_frozen_cycle_begin(region);
+    }
+    pal_mutex_unlock(region->mutex);
 }
 
 uint64_t kqvm_frozen_collection_begins(kqvm_frozen_region_t* region) {
@@ -511,6 +595,8 @@ static uint64_t kqvm_frozen_block_open_as(kqvm_frozen_region_t* region, size_t b
             b->sealed = 0;
             b->refs = NULL;
             b->ref_count = 0;
+            b->types = NULL;
+            b->type_count = 0;
             b->born = region->epoch;
             b->released = 0;
             b->remote = remote;

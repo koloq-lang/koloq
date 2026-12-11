@@ -461,6 +461,12 @@ static uint64_t kqvm_copy_enqueue(kqvm_cpu_t* src_cpu, kqvm_cpu_t* dst_cpu, uint
         seen->failed = 1;
         return addr;
     }
+    /* a type imported at run time crosses: reached in the current release cycle (rtti.h) -- a copy
+     * made after its source's heap reported, into one that already had, would hide it from them */
+    if (!dst_cpu->transit) {   /* into a transit heap: the transfer holds the type instead */
+        kqvm_rtti_census_note(src_cpu->rtti, type_id,
+                              kqvm_frozen_census_epoch(src_cpu->mem->globals != NULL ? src_cpu->mem->globals->frozen : NULL));
+    }
     memcpy(kqvm_mem_ptr(dst_cpu->mem, (uint64_t)copy), kqvm_mem_ptr(src_cpu->mem, addr), size);
     /* an object that owns a native state (a socket, a file): the copy owns it too (gc.h) */
     kqvm_gc_final_copy(&src_cpu->mem->gc, addr, &dst_cpu->mem->gc, (uint64_t)copy);
@@ -945,6 +951,10 @@ kqvm_val_t kqvm_deep_copy_value_region_refs(kqvm_cpu_t* src_cpu, kqvm_cpu_t* dst
     if (rebuilt != NULL) {
         *rebuilt = NULL;
         *rebuilt_count = 0;
+    }
+    if (!dst_cpu->transit) {   /* a value composite given by value */
+        kqvm_rtti_census_note(src_cpu->rtti, v.tag,
+                              kqvm_frozen_census_epoch(src_cpu->mem->globals != NULL ? src_cpu->mem->globals->frozen : NULL));
     }
     kqvm_val_t out = kqvm_copy_value_with_seen(src_cpu, dst_cpu, v, &seen);
     kqvm_copy_drain(src_cpu, dst_cpu, &seen);
