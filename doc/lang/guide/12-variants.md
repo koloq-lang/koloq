@@ -82,6 +82,16 @@ var eq1 = v1 == v2 // true
 var eq2 = v1 == v3 // false: an int16 and a string
 ```
 
+`x in a` looks for `x` in an array of variants the same way: `x` is a variant of that type,
+or a value of one of its member types, never converted, and an element is found when it
+holds that member and an equal value.
+
+```koloq
+var held : array<variant<int16, string>> = [v1, v3]
+var found = "3" in held // true: v3 holds the string "3"
+var missing = cast<int16>(4) in held // false
+```
+
 A variant is given to another variant of its type as it is, and a variable declared
 without a type from a variant is that variant; a variable of one of its member types is
 given the value it holds with a cast:

@@ -124,9 +124,9 @@ ones: the program compiles and does something else.
     need the library target (`targets = ["kqx", "kqs"]`).
 33. **Never hand-edit `koloq.lock`**; after changing a path dependency's sources, run
     `koloq lock`.
-34. **Limits of v1.0**: `global.a[0] = v` is refused (`KQC-E900`: assign the whole global); `in` on an
-    array of variants is refused (`KQC-E210`): look at each element with `is` and a
-    `cast<T>`.
+34. **`in` on an array of variants converts nothing** (`KQC-E210`): what is looked for is a
+    variant of the array's type or a value of one of its member types exactly; an `int8` is
+    not looked for among `int32` members: `cast<int32>(k) in xs`.
 
 ## Toolchain
 
