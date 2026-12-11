@@ -148,8 +148,9 @@ extension<myself: T is enum Color> {
 
 An enum marked `#flags` holds a set of bits: each member is one bit, and a value is any
 combination of them. A member given no value takes the power of two after the highest bit of
-the member before it, the first 1; a member may still be given a value, such as one that
-names several bits:
+the member before it, the first 1 (the 32nd, bit 31, is held as a negative `int32`, and no
+member given no value comes after it: `KQC-E224`); a member may still be given a value, such
+as one that names several bits:
 
 ```koloq
 #flags

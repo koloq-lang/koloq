@@ -282,14 +282,16 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
    `enums__not_made_from_a_string`)*
 6. An enum marked `#flags` (12.4) holds sets of bits. A value without `= n` is the power of
    two after the highest bit of the previous one, the first is 1 (`#flags enum P { R, W, X,
-   ALL = 7 }`: 1, 2, 4, 7). `|`, `&`, `^` and `~` on its values give a value of the enum
+   ALL = 7 }`: 1, 2, 4, 7). Its values are the 32 bits of an `int32`: bit 31, the value after
+   2^30 or one written from 2^31 to 2^32 - 1, is held as a negative `int32`; a member given no
+   value after bit 31, or after a negative member, has no bit left (`KQC-E224`). `|`, `&`, `^` and `~` on its values give a value of the enum
    (rules 3 and 4 otherwise hold), not an `int32`; `cast<E>(n)` takes any combination of its
    members' bits, 0 included, and an integer with another bit raises `TypeCastException`. Its
    text is the name of the member that has the value, else the names of its members of one
    bit the value holds, joined by `|` in their order, then the bits no member names as a
    number (`R|W`, `R|8`); 0 that no member has shows `0`. A `match` on it compares exact
    values: it needs no branch for each member, and is complete with `_` only. *(tested by
-   `enums__flags`)*
+   `enums__flags`, `enums__flags_bits`, `enums__flags_no_bit_left`)*
 
 ## 3.12 `typedef` and `typealias`
 

@@ -823,11 +823,11 @@ int kqvm_rtti_set_variant(kqvm_rtti_table_t* table, kqvm_type_id_t type_id, uint
  */
 int kqvm_rtti_set_enum(kqvm_rtti_table_t* table, kqvm_type_id_t type_id, uint32_t name_idx);
 
-/* The members of the ENUM `type_id` (already set by kqvm_rtti_set_enum),
- * copied. Returns 0 on allocation failure or an out-of-range type_id. */
 /* Marks the ENUM `type_id` (already set by kqvm_rtti_set_enum) a `#flags` enum. */
 void kqvm_rtti_set_enum_flags(kqvm_rtti_table_t* table, kqvm_type_id_t type_id);
 
+/* The members of the ENUM `type_id` (already set by kqvm_rtti_set_enum),
+ * copied. Returns 0 on allocation failure or an out-of-range type_id. */
 int kqvm_rtti_set_enum_members(kqvm_rtti_table_t* table, kqvm_type_id_t type_id, const kqvm_enum_member_t* members,
                               uint32_t count);
 

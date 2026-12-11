@@ -1193,6 +1193,7 @@ An integer value known at compile time — a literal, a folded expression, the v
 **Messages**
 - `Constant value 'value' does not fit in 'type'`
 - `Enum value 5000000000 does not fit an int32: an enum is stored on 32 bits`
+- `No bit is left for 'X': the member before it holds bit 31, the last of a #flags enum's 32 bits` — a member of a `#flags` enum given no value after bit 31 or after a negative member
 
 **Example**
 ```koloq no-check
