@@ -40,6 +40,10 @@ static KQVM_THREAD_LOCAL uint64_t gc_cur_reset_ns, gc_cur_mark_ns, gc_cur_marked
 static KQVM_THREAD_LOCAL int gc_young_only;
 static KQVM_THREAD_LOCAL int gc_rebuild;
 static KQVM_THREAD_LOCAL uint64_t gc_container;
+/* The census of a full mark (rtti.h, kqvm_rtti_census_note): the types imported at run time that it
+ * reaches, noted for the release cycle `gc_census_epoch` (0: not a full mark, nothing noted) */
+static KQVM_THREAD_LOCAL const kqvm_rtti_table_t* gc_census_rtti;
+static KQVM_THREAD_LOCAL uint32_t gc_census_epoch;
 /* KQVM_GC_REPORT: the remembered objects young marks walk, and the time of those walks */
 static uint64_t gc_rep_remembered;      /* remembered objects walked by young marks, summed */
 static uint64_t gc_rep_remembered_ns;   /* the time of those walks */
@@ -152,6 +156,7 @@ static kqvm_gc_mark_result_t kqvm_gc_try_mark_header(kqvm_mem_t* mem, uint64_t a
     h->mark = 1;
     gc_cur_marked++;
     *out_type = obj_type;
+    kqvm_rtti_census_note(gc_census_rtti, obj_type, gc_census_epoch);
     return KQVM_GC_FRESHLY_MARKED;
 }
 
@@ -229,6 +234,7 @@ static void kqvm_gc_mark_object(kqvm_mem_t* mem, const kqvm_rtti_table_t* rtti, 
 
 void kqvm_gc_mark_value(struct kqvm_mem* mem, const struct kqvm_rtti_table* rtti,
                         kqvm_type_id_t type_id, uint64_t value) {
+    kqvm_rtti_census_note(gc_census_rtti, type_id, gc_census_epoch);   /* a typed value: a composite in place */
     if (type_id < KQVM_USER_TYPE_ID_START) {
         if (type_id == KQVM_TYPE_STRING || type_id == KQVM_TYPE_ADDRESS || type_id == KQVM_TYPE_OBJREF) {
             kqvm_gc_mark_object(mem, rtti, value);
@@ -1347,7 +1353,11 @@ size_t kqvm_gc_collect_old(kqvm_cpu_t* cpu) {
     /* every generation marked: the frozen blocks it reaches reported for the epoch it began in */
     kqvm_frozen_region_t* frozen = cpu->mem->globals != NULL ? cpu->mem->globals->frozen : NULL;
     uint64_t epoch = kqvm_frozen_collection_begins(frozen);
+    gc_census_rtti = epoch != 0 ? cpu->rtti : NULL;
+    gc_census_epoch = (uint32_t)epoch;
     size_t r = kqvm_gc_collect_old_body(cpu);
+    gc_census_rtti = NULL;
+    gc_census_epoch = 0;
     kqvm_frozen_collection_ends(frozen, cpu->mem, epoch);
     KQVM_PROFILE_HEAP(cpu, KQVM_PROFILE_GC_OLD);
     KQVM_PROFILE_GC_END();
@@ -1361,7 +1371,11 @@ size_t kqvm_gc_collect_all(kqvm_cpu_t* cpu) {
     /* every generation marked: the frozen blocks it reaches reported for the epoch it began in */
     kqvm_frozen_region_t* frozen = cpu->mem->globals != NULL ? cpu->mem->globals->frozen : NULL;
     uint64_t epoch = kqvm_frozen_collection_begins(frozen);
+    gc_census_rtti = epoch != 0 ? cpu->rtti : NULL;
+    gc_census_epoch = (uint32_t)epoch;
     size_t r = kqvm_gc_collect_all_body(cpu);
+    gc_census_rtti = NULL;
+    gc_census_epoch = 0;
     kqvm_frozen_collection_ends(frozen, cpu->mem, epoch);
     KQVM_PROFILE_HEAP(cpu, KQVM_PROFILE_GC_FULL);
     KQVM_PROFILE_GC_END();
