@@ -103,7 +103,10 @@ A `var` declared without a value holds the **zero value** of its type:
    initializes (`var f = |x : int32| -> int32 { f(x) }`) reads it in its own value too.
    *(tested by `native_fixes__lambda_cites_itself`)*
 4. `global.x` names the global `x` even where a local shadows it. *(tested by `core/scope`,
-   `vmlang/307_spec_declarations`)*
+   `vmlang/307_spec_declarations`)* What follows the name reads and writes through it, as
+   after the name written alone: `global.p.x = v`, `global.a[0] = v`, `global.b.items[1] += 1`.
+   *(tested by `compiler_fixes__a_field_of_a_global_past_a_local`,
+   `compiler_fixes__an_element_of_a_global_past_a_local`)*
 5. In a class, `self` and `super` name members (chapter 8).
 
 ## 4.5 Globals

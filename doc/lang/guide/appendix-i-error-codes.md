@@ -1580,7 +1580,6 @@ The value written does not fit the place it is written to, or the target cannot 
 - ``Invalid var type for increment: an array grows with `extend` or `append`, or `a = a + [x]` ``
 - `Invalid var type for increment` / `Invalid var type for decrement` — the target does not hold a number.
 - `Expression type does not match declared argument type` — a default parameter value does not fit the parameter's type.
-- `` Invalid assignment: `global.` names a whole variable here; shadow it by another name to reach what it holds `` — `global.p.x = v`: a field is reached through `global.` by its variable only (an element, `global.a[0] = v`, is written).
 - `` An array or a map has no `nil` value `` — `nil` given to a variable or a parameter of an array or map type (spec 7.2); for an argument, the message names it and its parameter.
 - `` Cannot assign to `@`: give the pointer an address with `p = &x` `` — `@p = 3`: `@p` is read, never assigned; a value given to the pointer itself, `p = 3`, writes through it (chapter 13).
 - `Invalid assignment: the lambda has more parameters than the function type its place has`
