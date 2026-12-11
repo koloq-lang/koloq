@@ -262,7 +262,7 @@ the slots `A`, `B`, `C` are those of the current window
 | `acopy d, s` | `L_ACOPY` | copies the elements of `s` into `d`, whose `size` becomes that of `s` | different element types or insufficient capacity of `d`: fault |
 | `getrange d, a, from, to` | `L_AGETRANGE` | new **dynamic** array `[from, to)`, even from a fixed source (`kqvm_find_dynamic_array_type`); `to` in the `iAx` word | outside `0 ≤ from ≤ to ≤ size`: `koloq_index_out_of_bounds_exception` |
 | `setrange a, from, to, s` | `L_ASETRANGE` | copies the first `to - from` elements of `s` into `a[from, to)`; `s` in the `iAx` word | out of bounds, `s` too short, different element types: fault |
-| `itemaddr d, a, i` | `L_AITEMADDR` | address of element `i`, tagged `INTERIOR` (7.7) | out of bounds: fault |
+| `itemaddr d, a, i` | `L_AITEMADDR` | address of element `i`, tagged `INTERIOR` (7.7) | as `geti`: null array, index out of bounds |
 | `aown d` | `L_AOWN` | the arrays that `R[d]` holds become its own (7.6 bis) | fault |
 
 **Equality.** `EQR` compares two arrays by **reference**. The language's equality compares
@@ -347,8 +347,29 @@ its bytes ([2.3](02-memory.md#23-the-frame-slot-kqvm_slot_t)).
 
 A scalar or reference element goes through `kqvm_vm_load_typed` / `kqvm_vm_store_typed`,
 which read and write at the width of the element type: an enum on 4 bytes, a float
-converted to the storage width, a variant through its arm (a struct or a tuple held by a
-variant is read as a `pointer<T>` to its bytes in place).
+converted to the storage width, a variant through its arm. A variant element is its arm's
+tag (4 bytes), then the arm's value; a struct or a tuple an element holds is read into a
+block of its own, the slot a `pointer<T>` to it (`kqvm_vm_load_variant`): the value read
+stays what it was when the array is written, and the collector sees an object's start.
+
+**A variant element read where it is.** A loop over an array of a variant whose block
+begins with a `match` on its variable, which nothing else in the block names and none of
+whose branches has a guard, does not copy the element: the compiler reads it by its address.
+
+```
+    itemaddr p, xs, i                 ; p = {INTERIOR, address of xs[i]}
+    mov      t, (int32) [p + 0]       ; the arm's tag, read once
+    jeq      t, k1, L_circle          ; against each tested member's tag
+    ...
+L_circle:
+    mov      c, (Circle) [p + 4]      ; the arm's value into slots of its own: a copy
+    mov      (int32) p, 0             ; the address no longer held
+```
+
+Between `itemaddr` and the branch's copy only comparisons run: no allocation, no call, no
+write. The branch reads its copy, so writing or replacing the array there leaves it as it
+was; the address is dropped before the branch's code runs. On `bench_variant_read`, 12
+million reads of which 8 million go this way, the user time went from 1.07 s to 0.66 s.
 
 Example, with `Point : struct { x: int32, y: int32 }`, `pts` an `array<Point, 0>`, `p` a
 `Point` variable (slots `p`, `p+1`):

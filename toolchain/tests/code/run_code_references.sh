@@ -54,6 +54,7 @@ B 16_kq_extension_private_helper code ext_priv_consumer ext_priv_helper
 B 17_kq_umbrella_cross_family_imports code - shadow umbrella_families
 P 18_kqc_const_join code const_join
 P 19_kqc_dead_jumps code dead_jumps
+P 24_kqc_variant_read_in_place code variant_read_in_place
 L 20_kq_interface_module code itf_lib
 I 21_kq_interface_import code itf_user itf_lib
 J 22_kq_interface_kqd_import code itf_user itf_lib

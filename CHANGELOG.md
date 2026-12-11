@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A loop reads a variant element where it is**: `for var x in xs { match (x) { ... } }`,
+  `xs` an array of a variant with a struct or a tuple member, no longer copies each element
+  into a block of the heap when the `match` begins the block, has no guard, and nothing else
+  in the block names `x`; each branch still reads its own copy of the member. About 40 %
+  less time on such a loop. `itemaddr` throws as `geti` does: `koloq_null_pointer_exception`
+  on a null array, `koloq_index_out_of_bounds_exception` outside it, where it was a fault
+  (`arr[3][1] = 9` on an array of tuples included).
 - **Names left from before the rename, renamed; no behaviour change**: the parameter of
   `kqp.read` and `kqp.verify` is `kqp_file`; the receiver of the standard extensions of
   arrays and maps is `kq_array` and `kq_map`; the compiler's helper types are `__kq_funcobj`,

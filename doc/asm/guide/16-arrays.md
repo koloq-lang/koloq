@@ -37,10 +37,10 @@ extension word holds the fourth.
   elements, a fixed one its `N`. Keep the length in a slot above 0.
 - A new dynamic array has a capacity of at least 4; `push` and `insert` grow it. A fixed
   array does not grow: `push` or `insert` on it is a fault.
-- `geti`, `seti`, `pop` on an empty array, and a `getrange` outside the array throw
-  `koloq_index_out_of_bounds_exception`; an operation on a null array reference throws
+- `geti`, `seti` and `itemaddr` outside the array, `pop` on an empty array, and a `getrange`
+  outside the array throw `koloq_index_out_of_bounds_exception`; an operation on a null array reference throws
   `koloq_null_pointer_exception`.
-- `insert`, `remove`, `itemaddr` and `setrange` outside the array, and an `acopy` between
+- `insert`, `remove` and `setrange` outside the array, and an `acopy` between
   arrays of different element types or into too small a capacity, are faults: `kqvm` stops
   the program.
 - An element of a struct or tuple type is stored by value in the array: `push a, s` copies

@@ -220,7 +220,7 @@ Operands: `s` a slot of the frame, `k` a signed 8-bit constant, `K` a constant i
 | `0xC2` | `acopy` | `ACOPY` | iABC | `s s` | copy the elements of R[B] into R[A] |
 | `0xC3` | `getrange` | `AGETRANGE` | iABC | `s s s` | + iAx: R[A] = R[B][R[C] : R[Ax]] |
 | `0xC4` | `setrange` | `ASETRANGE` | iABC | `s s s` | + iAx; out of range is a fault |
-| `0xC5` | `itemaddr` | `AITEMADDR` | iABC | `s s s` | R[A] = the address of element R[C] of R[B] (composites by value) |
+| `0xC5` | `itemaddr` | `AITEMADDR` | iABC | `s s s` | R[A] = the address of element R[C] of R[B] (composites by value); a null array or an index outside it throws as `geti` |
 | `0xC6` | `aown` | `AOWN` | iABC | `s` | the arrays the value in R[A] holds, made its own: an array replaced by a copy (the arrays among its elements copied in turn), a struct or a tuple through its fields; anything else left as it is -- an array is a value wherever it is written (09-arrays.md 9.1). Arrays nested in arrays are copied however deep the data goes; a value whose inline composites nest more than 32 levels raises `CloneException` |
 
 ## Maps (`map<K, V>`: a key is an integer or a string; a null map raises koloq_null_pointer_exception) — `0xC8`–`0xCA` (3)

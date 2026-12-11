@@ -239,7 +239,7 @@ assembler and the compiler choose the wide form; KQA writes it as the short one.
 | `0xC2` | `ACOPY` | iABC | `s s` | `acopy d, s` | copy the elements of R[B] into R[A] |
 | `0xC3` | `AGETRANGE` | iABC | `s s s` | `getrange d, a, from, to` | + iAx: R[A] = R[B][R[C] : R[Ax]] |
 | `0xC4` | `ASETRANGE` | iABC | `s s s` | `setrange a, from, to, s` | + iAx |
-| `0xC5` | `AITEMADDR` | iABC | `s s s` | `itemaddr d, a, i` | R[A] = the address of element R[C] of R[B] (composites by value) |
+| `0xC5` | `AITEMADDR` | iABC | `s s s` | `itemaddr d, a, i` | R[A] = the address of element R[C] of R[B] (composites by value); a null array or an index outside it throws as `geti` |
 | `0xC6` | `AOWN` | iABC | `s` | `aown s` | gives the value in R[A] its own copies of the arrays it holds (an array is a value wherever it is written) |
 
 ## Maps (`0xC8`–`0xCA`)
