@@ -364,6 +364,7 @@ static kqvm_value_transfer_t* kqvm_value_transfer_capture_val(kqvm_cpu_t* src_cp
         }
         kqvm_cpu_init(&t->cpu, &t->mem, src_cpu->rtti);
         t->cpu.gc_suspended = 1;
+        t->cpu.transit = 1;
         kqvm_value_transfer_not_lent(t);
         int failed = 0;
         char why[160] = "";
@@ -416,6 +417,7 @@ kqvm_value_transfer_t* kqvm_value_transfer_blank(const kqvm_rtti_table_t* rtti, 
     }
     kqvm_cpu_init(&t->cpu, &t->mem, rtti);
     t->cpu.gc_suspended = 1;
+    t->cpu.transit = 1;
     kqvm_value_transfer_not_lent(t);
     t->val = kqvm_val_none();
     t->frozen = NULL;

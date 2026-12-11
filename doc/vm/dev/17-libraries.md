@@ -493,11 +493,11 @@ values in transit hold it (`held`):
 
 - a full mark notes the type of every object it marks and of every typed value (a composite
   in place, by its slot's tag) (`kqvm_gc_try_mark_header`, `kqvm_gc_mark_value`);
-- a deep copy notes the types it makes (a message, a reply, `clone`, an actor's copy of a
-  global): a copy made after its source's heap reported, into a heap that already had, is
-  seen this way;
+- a deep copy into a heap notes the types it makes (a message opened, a reply, `clone`, an
+  actor's copy of a global): a copy made after its source's heap reported, into a heap that
+  already had, is seen this way;
 - a transfer (a message's argument, a reply, in a transit heap no marker walks) holds the
-  types of its objects until it is freed;
+  types of its objects until it is freed; the copy into it notes nothing;
 - a frozen block lists the imported types of its value at the freeze, noted when a cycle
   keeps the block.
 
@@ -514,8 +514,15 @@ one. A range taken again lies below `facts_count`: its facts are computed with `
 lowered to it meanwhile, so that no getter reads the old ones. The range of a library whose
 shared types (the standard library's, function types) later loads take up stays as long as
 one uses them. The region is there by default (`kqvm --frozen-size`, 64 MiB): the census runs
-in every program; without one (`--frozen-size 0`) there is no cycle and nothing is freed. Test `vm/dynlib_type_ranges_freed`: thirty libraries of sixty classes fit
-in 4,096 entries, twenty-eight of them filled it otherwise.
+in every program; without one (`--frozen-size 0`) there is no cycle and nothing is
+freed. A cycle ends only once every CPU alive reported a full collection: an actor busy in
+a long handler delays it, and the reclaim with it (a load that finds the table full then fails as
+before, and a later one succeeds). What a freed range leaves -- its strings, its entries in the
+index by name, the extension of the string pool -- stays: about 24 KB per library of fifty
+classes (3,000 distinct libraries loaded and unloaded in `--type-table 8192`, peak RSS 4.7 MB
+with one, 76 MB with 3,000). Test `vm/dynlib_type_ranges_freed`: thirty libraries of sixty
+classes fit in 4,096 entries, twenty-eight of them filled it otherwise; an actor alive of an
+unloaded class, and an object in a message waiting in a busy actor's mailbox, keep theirs.
 
 **Another library takes up the retired entries it shares.** The import's lookups
 (`dl_loaded_type_named_kind`, `dl_loaded_instance_named`, `dl_table_type_like`, tuples,
