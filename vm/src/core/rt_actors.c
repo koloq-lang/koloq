@@ -192,6 +192,9 @@ struct kqvm_value_transfer {
     kqvm_val_t val; /* the copy, in `mem`, with the value's own tag */
     uint64_t* frozen;      /* the frozen values it shares, their blocks held until it is freed */
     uint32_t frozen_count;
+    /* its objects' types imported at run time held (kqvm_value_transfer_hold_types): no marker walks a
+     * transit heap, and an entry held is never freed (rtti.h, kqvm_rtti_census_hold) */
+    int types_held;
     /* A loan (kqvm_value_transfer_lend), NULL `lender` otherwise: `val` is in the lender's heap,
      * which does not change while the lender waits for the call, and the receiver copies it from
      * there -- one copy, no transit heap. Taken back before the lender runs again
@@ -209,6 +212,26 @@ struct kqvm_value_transfer {
     uint64_t* placed_rebuilt;
     uint32_t placed_rebuilt_count;
 };
+
+/* Each object of `t`'s transit heap holds (`delta` 1) or lets go of (-1) its type, one for one: the
+ * heap does not change between the two (a copy out only reads it). */
+static void kqvm_value_transfer_hold_types(kqvm_value_transfer_t* t, int delta) {
+    const kqvm_mem_t* mem = &t->mem;
+    size_t cursor = mem->heap_base;
+    size_t end = mem->heap_base + mem->heap_used;
+    while (cursor < end) {
+        const kqvm_obj_header_t* h = (const kqvm_obj_header_t*)(mem->buf + cursor);
+        if (h->block_size == 0 || cursor + h->block_size > end) {
+            break;
+        }
+        if (h->type_id != KQVM_HEAP_FREE_TYPE_ID) {
+            kqvm_rtti_census_hold(t->cpu.rtti, h->type_id, delta);
+        }
+        cursor += h->block_size;
+    }
+    kqvm_rtti_census_hold(t->cpu.rtti, t->val.tag, delta);   /* a value composite given by value */
+    t->types_held = delta > 0;
+}
 
 /* A loan's states: lent, waiting for its copy; copied by the receiver; taken back by the lender
  * (copied into `inner`, refused, or not wanted any more). */
@@ -323,6 +346,7 @@ static void kqvm_value_transfer_not_lent(kqvm_value_transfer_t* t) {
     t->placed_in = NULL;
     t->placed_rebuilt = NULL;
     t->placed_rebuilt_count = 0;
+    t->types_held = 0;
 }
 
 static kqvm_value_transfer_t* kqvm_value_transfer_capture_val(kqvm_cpu_t* src_cpu, kqvm_val_t v) {
@@ -340,6 +364,7 @@ static kqvm_value_transfer_t* kqvm_value_transfer_capture_val(kqvm_cpu_t* src_cp
         }
         kqvm_cpu_init(&t->cpu, &t->mem, src_cpu->rtti);
         t->cpu.gc_suspended = 1;
+        t->cpu.transit = 1;
         kqvm_value_transfer_not_lent(t);
         int failed = 0;
         char why[160] = "";
@@ -353,6 +378,7 @@ static kqvm_value_transfer_t* kqvm_value_transfer_capture_val(kqvm_cpu_t* src_cp
             for (uint32_t i = 0; i < t->frozen_count; i++) {
                 kqvm_frozen_hold(region, t->frozen[i], 1);
             }
+            kqvm_value_transfer_hold_types(t, 1);
             return t;
         }
         kqvm_value_transfer_free(t);
@@ -391,6 +417,7 @@ kqvm_value_transfer_t* kqvm_value_transfer_blank(const kqvm_rtti_table_t* rtti, 
     }
     kqvm_cpu_init(&t->cpu, &t->mem, rtti);
     t->cpu.gc_suspended = 1;
+    t->cpu.transit = 1;
     kqvm_value_transfer_not_lent(t);
     t->val = kqvm_val_none();
     t->frozen = NULL;
@@ -413,6 +440,7 @@ kqvm_val_t kqvm_value_transfer_finish(kqvm_value_transfer_t* t, kqvm_val_t v) {
     t->val = v;
     kqvm_val_t out;
     out.tag = KQVM_TYPE_TRANSFER;
+    kqvm_value_transfer_hold_types(t, 1);
     out.as.u64 = (uint64_t)(uintptr_t)t;
     return out;
 }
@@ -480,6 +508,7 @@ kqvm_val_t kqvm_value_transfer_lend(kqvm_cpu_t* src_cpu, kqvm_val_t v) {
     t->placed_in = NULL;
     t->placed_rebuilt = NULL;
     t->placed_rebuilt_count = 0;
+    t->types_held = 0;
     src_cpu->lent[src_cpu->lent_count++] = t;
     kqvm_val_t out;
     out.tag = KQVM_TYPE_TRANSFER;
@@ -598,6 +627,7 @@ kqvm_val_t kqvm_value_transfer_place(kqvm_cpu_t* src_cpu, kqvm_cpu_t* dst_cpu, k
     t->val = out;
     t->frozen = NULL;
     t->frozen_count = 0;
+    t->types_held = 0;
     t->placed_in = dst_cpu;
     t->placed_rebuilt = rebuilt;
     t->placed_rebuilt_count = rebuilt_count;
@@ -623,6 +653,9 @@ void kqvm_value_transfer_free(kqvm_value_transfer_t* t) {
     kqvm_frozen_region_t* region = kqvm_frozen_process_region();
     for (uint32_t i = 0; i < t->frozen_count; i++) {
         kqvm_frozen_hold(region, t->frozen[i], -1);
+    }
+    if (t->types_held) {
+        kqvm_value_transfer_hold_types(t, -1);
     }
     free(t->frozen);
     t->frozen = NULL;

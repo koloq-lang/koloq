@@ -179,6 +179,9 @@ typedef struct kqvm_vm_secondary {
 
 typedef struct kqvm_vm_vtable {
     kqvm_type_id_t class_id;
+    /* the generation of `class_id`'s entry when the table was built (rtti.h): an entry an unloaded
+     * library left, freed and taken by another load, names another class -- its table is built again */
+    uint32_t type_generation;
     const kqvm_fn_t** fns;    /* one per virtual slot, NULL: no implementation; a function of any module */
     uint32_t count;
     kqvm_vm_secondary_t* secondaries;

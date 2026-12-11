@@ -216,7 +216,7 @@ static int kqvm_native_dynlib_type_by_name(kqvm_cpu_t* cpu) {
         }
         kqvm_dynlib_unlock(cpu->dynlibs);
     }
-    kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)result));
+    kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)kqvm_rtti_id_value(cpu->rtti, result)));
     return 1;
 }
 

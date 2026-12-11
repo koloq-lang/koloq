@@ -19,6 +19,8 @@
 #include "kqvm/version.h"
 #include "kqvm/compat.h"
 #include "kqvm/verify.h"
+#include "kqvm/frozen.h"
+#include "kqvm/pal.h"
 
 static int failures = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -926,6 +928,65 @@ static void test_kqd_compat(const char* abi) {
     }
 }
 
+/* A value in transit is the only holder of an unloaded library's type: no marker walks a
+ * transit heap, and a copy into one notes nothing in the census (doc/vm/dev 17.12). Its range
+ * is not freed while the transfer lives -- a release cycle ending meanwhile reached nothing --,
+ * and is freed by the cycle after the transfer is gone. */
+static void test_kqd_reclaim_held_by_a_transfer(const char* abi) {
+    kqvm_frozen_region_t region;
+    size_t page = pal_mem_page_size();
+    uint8_t* buf = (uint8_t*)pal_mem_reserve(page * 6u);
+    CHECK(buf != NULL && kqvm_frozen_region_init(&region, buf, page * 2u, page * 4u), "a frozen region");
+    kqvm_frozen_set_process_region(&region);
+    kqd_env_t e;
+    kqd_env_init(&e);
+    uint8_t blocks[64];
+    uint32_t owned[] = { LIB_LOCAL };
+    size_t n = rtti_block(blocks, "OWNT", owned, 1);
+    buf_t b = write_kqd_with(abi, 2, lib_make, NULL, 0, blocks, n);
+    kqvm_dynlib_t* lib = NULL;
+    kqvm_dynlib_status_t st = kqd_load(&e, "own", &b, &lib);
+    CHECK(st == KQVM_DYNLIB_OK, "the library loads: %d '%s'", (int)st, e.reg.error_detail);
+    if (st != KQVM_DYNLIB_OK) {
+        kqd_env_destroy(&e);
+        kqvm_frozen_set_process_region(NULL);
+        return;
+    }
+    kqvm_type_id_t own = kqvm_dynlib_map_type(lib, (kqvm_type_id_t)LIB_LOCAL);
+    size_t entry = (size_t)own - KQVM_USER_TYPE_ID_START;
+
+    /* an object of its own type in transit, as a message's argument travels */
+    kqvm_value_transfer_t* t = kqvm_value_transfer_blank(&e.prtti, NULL, (size_t)1 << 16);
+    CHECK(t != NULL, "a transfer");
+    kqvm_cpu_t* tc = kqvm_value_transfer_cpu(t);
+    size_t obj = kqvm_cpu_heap_alloc(tc, own, 16);
+    CHECK(obj != 0, "an object of the library's type in the transit heap");
+    kqvm_val_t in_transit = kqvm_value_transfer_finish(t, kqvm_val_address(own, (uint64_t)obj));
+    CHECK(in_transit.tag == KQVM_TYPE_TRANSFER && e.prtti.entries[entry].held != 0, "the transfer holds the type");
+
+    kqvm_dynlib_unload(&e.reg, lib);                 /* its range retired, a release cycle begun */
+    kqvm_mem_t reporter;
+    memset(&reporter, 0, sizeof reporter);
+    uint64_t epoch = kqvm_frozen_collection_begins(&region);
+    kqvm_frozen_collection_ends(&region, &reporter, epoch);   /* the only CPU: the cycle ends */
+    CHECK(kqvm_frozen_census_done(&region) != 0, "a cycle ended");
+    CHECK(kqvm_dynlib_reclaim_types(&e.reg) == 0 && e.prtti.entries[entry].kind != KQVM_TDK_NONE,
+          "held in transit: not freed");
+
+    kqvm_value_transfer_drop(in_transit);
+    CHECK(e.prtti.entries[entry].held == 0, "the transfer freed lets go of the type");
+    kqvm_frozen_request_cycle(&region);
+    epoch = kqvm_frozen_collection_begins(&region);
+    kqvm_frozen_collection_ends(&region, &reporter, epoch);
+    CHECK(kqvm_dynlib_reclaim_types(&e.reg) == 1 && e.prtti.entries[entry].kind == KQVM_TDK_NONE &&
+          e.prtti.entries[entry].generation == 1,
+          "no holder any more: the range freed, the entry's generation raised");
+    kqd_env_destroy(&e);
+    kqvm_frozen_set_process_region(NULL);
+    kqvm_frozen_region_destroy(&region);
+    pal_mem_release(buf, page * 6u);
+}
+
 int main(int argc, char** argv) {
     /* the identity: for an alpha or a beta, the VM's version up to its build metadata, then
      * `+f` and the format revision (1.0.0-beta.5+f4 for 1.0.0-beta.5+b18.dev at format 4);
@@ -1022,6 +1083,7 @@ int main(int argc, char** argv) {
     test_type_table_capacity(abi);
     test_kqd(abi);
     test_kqd_compat(abi);
+    test_kqd_reclaim_held_by_a_transfer(abi);
 
     if (failures == 0) {
         printf("test_vm_loader: all passed\n");

@@ -302,8 +302,10 @@ receive (the actor's `msg_fn_names`). `kqvm_dynlib_type_by_name`
 
 **The program's table is never reallocated**: actors read it without a lock. New types go
 into the free entries after the program's last type, up to the fixed capacity (2^20 entries
-by default, `kqvm --type-table N` for fewer, 4,096 at least), otherwise
-`KQVM_DYNLIB_ERR_TYPES_FULL`. The table costs only the entries its types write: its pages
+by default, `kqvm --type-table N` for fewer, 4,096 at least) -- or into a range an unloaded
+library left and the census freed (17.12) --, otherwise `KQVM_DYNLIB_ERR_TYPES_FULL`. On a
+full table, `kqvm_cpu_dynlib_open` first runs two release cycles of the frozen region, each
+ended by its own full collection when no other CPU is alive, and tries the load once more. The table costs only the entries its types write: its pages
 are taken on write, and its scans stop at the last written entry (`used`). Their names are
 served by an extension of the string pool (`string_ext`); a name identical to a string of
 the program reuses its index, so that method names compare between a program class and a
@@ -470,16 +472,57 @@ stateDiagram-v2
     Loaded --> Retired: unload at ref_count 0<br/>(types retired,<br/>unload_generation + 1)
     Retired --> Loaded: same file, same numbers<br/>of types and strings (range reused)
     Retired --> Loaded: file changed (new range)
+    Retired --> Freed: a release cycle that began after<br/>the unload found no value of its types<br/>(entries emptied, range free)
+    Freed --> [*]: a later load takes the range
 ```
 
 `kqvm_dynlib_unload` removes the library from the registry, marks its types `retired`,
 increments `unload_generation`, returns its block to the region and frees its program
 (`free_program`): its functions, its K[] and its tables are freed.
 
-**Types never leave the table**: a live object may carry their id. The registry keeps, per
-file path, the types created (`kqvm_dynlib_typeset_t`). At unloading they are marked
-`retired`: `kqvm_rtti_find_type_by_name` skips them. When the same file is reloaded, the
-same range is reused: a load / unload loop consumes its ids only once.
+**Types leave the table once no value carries them.** The registry keeps, per file path,
+the types created (`kqvm_dynlib_typeset_t`). At unloading they are marked `retired`:
+`kqvm_rtti_find_type_by_name` skips them. When the same file is reloaded while its range is
+still there, the same range is reused: a load / unload loop consumes its ids only once.
+
+An unloaded library's range waits for a **census** (`retired_epoch`, the epoch of the frozen
+region's release when it was unloaded; the unload asks a release cycle). The release cycle of
+the frozen region (frozen.h) already makes every CPU alive run a full collection of a new
+epoch; each type entry keeps the last epoch that reached it (`census`, rtti.h) and how many
+values in transit hold it (`held`):
+
+- a full mark notes the type of every object it marks and of every typed value (a composite
+  in place, by its slot's tag) (`kqvm_gc_try_mark_header`, `kqvm_gc_mark_value`);
+- a deep copy into a heap notes the types it makes (a message opened, a reply, `clone`, an
+  actor's copy of a global): a copy made after its source's heap reported, into a heap that
+  already had, is seen this way;
+- a transfer (a message's argument, a reply, in a transit heap no marker walks) holds the
+  types of its objects until it is freed; the copy into it notes nothing;
+- a frozen block lists the imported types of its value at the freeze, noted when a cycle
+  keeps the block.
+
+When a cycle ends (`census_done`), `kqvm_dynlib_reclaim_types` -- run by the next load that
+needs a fresh range -- frees a range retired before it if none of its entries was reached in
+it, held, or taken up again by a load, and if no entry that stays names one of its types (a
+parent, a field, an element, a case and its boxed pointer, a method's signature, a function
+signature's type: a closure over the kept entries). Its entries are emptied -- kind NONE,
+still `retired`, every search skips them -- their `generation` raised, the function
+signatures they own dropped, `unload_generation` incremented; the range goes to `free_types`,
+where a later load takes it (first fit) before `type_next`. The typeset keeps its strings (a
+program type's written name may be one of them) but no path: a reload of the file makes a new
+one. A range taken again lies below `facts_count`: its facts are computed with `facts_count`
+lowered to it meanwhile, so that no getter reads the old ones. The range of a library whose
+shared types (the standard library's, function types) later loads take up stays as long as
+one uses them. The region is there by default (`kqvm --frozen-size`, 64 MiB): the census runs
+in every program; without one (`--frozen-size 0`) there is no cycle and nothing is
+freed. A cycle ends only once every CPU alive reported a full collection: an actor busy in
+a long handler delays it, and the reclaim with it (a load that finds the table full then fails as
+before, and a later one succeeds). What a freed range leaves -- its strings, its entries in the
+index by name, the extension of the string pool -- stays: about 24 KB per library of fifty
+classes (3,000 distinct libraries loaded and unloaded in `--type-table 8192`, peak RSS 4.7 MB
+with one, 76 MB with 3,000). Test `vm/dynlib_type_ranges_freed`: thirty libraries of sixty
+classes fit in 4,096 entries, twenty-eight of them filled it otherwise; an actor alive of an
+unloaded class, and an object in a message waiting in a busy actor's mailbox, keep theirs.
 
 **Another library takes up the retired entries it shares.** The import's lookups
 (`dl_loaded_type_named_kind`, `dl_loaded_instance_named`, `dl_table_type_like`, tuples,
@@ -497,12 +540,16 @@ by name). Only each library's own types still make the table grow (test
 `vm/dynlib_types_taken_up_after_unload`: ten libraries that import `encoding.json` fit in
 4,096 entries).
 
-**References and vtables.** A function reference to the unloaded library resolves to
-`NULL` (its id is never reused, 17.4). `unload_generation` invalidates the runtime's vtable
-cache (`kqvm_cpu_get_or_build_vtable`). The VM's vtables (`vm->vtables`, pointers
-`const kqvm_fn_t*`), however, are not rebuilt: an entry built towards a method of the
-unloaded library designates a freed table. An object of a class of the library must
-therefore not receive a virtual call after the unloading.
+**References, vtables and ids kept as values.** A function reference to the unloaded library
+resolves to `NULL` (its id is never reused, 17.4). `unload_generation` invalidates the
+runtime's vtable cache (`kqvm_cpu_get_or_build_vtable`). The VM's vtables (`vm->vtables`,
+pointers `const kqvm_fn_t*`) keep the `generation` of their class's entry: a table whose
+entry was freed and taken by another class is built again. An object of a class of the
+library must not receive a virtual call after the unloading (its methods are gone). The
+supervision configuration cache is matched by the class's id and name. A `lang.rtti` value
+(`TypeInfo._id`, a member's `_owner_id`, `Any._type_id`) carries the entry's `generation` in
+its high 32 bits once the entry was freed (`kqvm_rtti_id_value`): a value kept from before is
+answered as no type (`kqvm_rtti_value_id`), never as the class that took the id.
 
 ## 17.13 Invariants to preserve
 
@@ -512,7 +559,9 @@ therefore not receive a virtual call after the unloading.
   table takes that of `mod`, not that of `vm->prog`.
 - **Never reallocate the program's RTTI table**: actors read it without a lock. An added
   type is served only once its facts are computed.
-- **Never remove an imported type**: mark it `retired`, because a live object may carry it.
+- **Never free an imported type a value may carry**: mark it `retired`; only the census frees
+  it (17.12), and a holder of a type id outside a heap object (a cache, a transfer, a frozen
+  block) must be counted by it or check the entry's `generation`.
 - **Never reuse a library id**, so that a stale reference leads to a fault.
 - **The slot counts of a library function are computed with the program's table**, after
   the type import: the library's table does not know the widths of the types it imports.

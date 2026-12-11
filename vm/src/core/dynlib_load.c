@@ -6,6 +6,7 @@
  * doc/format/kqd.md.
  */
 #include "kqvm/dynlib.h"
+#include "kqvm/frozen.h"
 #include "kqvm/loader.h"
 #include "kqvm/program.h"
 #include "kqvm/loader_internal.h"
@@ -519,6 +520,7 @@ void kqvm_dynlib_registry_destroy(kqvm_dynlib_registry_t* reg) {
         pal_free(reg->typesets[i].strings);
         pal_free(reg->typesets[i].path);
     }
+    if (reg->free_types) pal_free(reg->free_types);
     if (reg->typesets) pal_free(reg->typesets);
     if (reg->type_index_keys) pal_free(reg->type_index_keys);
     if (reg->type_index_entries) pal_free(reg->type_index_entries);
@@ -649,7 +651,7 @@ static const char* dl_string_ext(const void* ctx, uint32_t idx) {
 
 static kqvm_dynlib_typeset_t* dl_typeset_for(kqvm_dynlib_registry_t* reg, const char* path) {
     for (size_t i = 0; i < reg->typeset_count; i++) {
-        if (strcmp(reg->typesets[i].path, path) == 0) {
+        if (reg->typesets[i].path != NULL && strcmp(reg->typesets[i].path, path) == 0) {
             return &reg->typesets[i];
         }
     }
@@ -657,6 +659,8 @@ static kqvm_dynlib_typeset_t* dl_typeset_for(kqvm_dynlib_registry_t* reg, const 
 }
 
 static void dl_index_range(kqvm_dynlib_registry_t* reg, size_t lo, size_t hi);
+static void dl_empty_entries(kqvm_dynlib_registry_t* reg, size_t lo, size_t hi);
+static int dl_free_types_add(kqvm_dynlib_registry_t* reg, size_t lo, size_t count);
 
 void kqvm_dynlib_registry_attach_program(kqvm_dynlib_registry_t* reg, kqvm_rtti_table_t* rtti) {
     reg->program_rtti = rtti;
@@ -1237,11 +1241,15 @@ static void dl_release_types(kqvm_dynlib_registry_t* reg, kqvm_dynlib_t* lib, in
         dl_retire_types(reg, lib, 1);
         return;
     }
-    for (size_t i = lib->type_lo; i < lib->type_hi; i++) {
-        dl_free_desc_arrays(&reg->program_rtti->entries[i]);
-    }
     if (reg->type_next == lib->type_hi) {
+        for (size_t i = lib->type_lo; i < lib->type_hi; i++) {
+            dl_free_desc_arrays(&reg->program_rtti->entries[i]);
+        }
         reg->type_next = lib->type_lo;
+    } else {
+        /* a range taken from the freed ones (dl_reclaim_types): emptied, and given back */
+        dl_empty_entries(reg, lib->type_lo, lib->type_hi);
+        (void)dl_free_types_add(reg, lib->type_lo, lib->type_hi - lib->type_lo);
     }
     if (reg->program_rtti->facts_count > lib->type_lo && reg->program_rtti->facts_count <= lib->type_hi) {
         reg->program_rtti->facts_count = lib->type_lo;
@@ -1288,6 +1296,262 @@ static int dl_new_typeset(kqvm_dynlib_registry_t* reg, const kqvm_dynlib_t* lib)
     }
     reg->typeset_count++;
     return 1;
+}
+
+/* ---- The reclaim of an unloaded library's type entries (doc/vm/dev/17) -----------------------
+ *
+ * An unloaded library's own range stays described while a value of one of its types may live.
+ * The census of the frozen region's release cycles (rtti.h, kqvm_rtti_census_note) says when none
+ * does: a range retired before a cycle that ended, whose entries that cycle did not reach, that
+ * nothing in transit holds and that no load took up again, is freed -- unless an entry that stays
+ * names one of its types (a parent, a field, an element, a case, a signature: the closure below).
+ * Its entries are emptied (kind NONE, skipped by every search), their generation moved on (a
+ * TypeInfo kept from before is refused), and its range is taken by a later load. Its strings stay:
+ * a program type's written name may be one of them. */
+
+/* Whether `census` (an epoch's low 32 bits) is of the cycle `done` or a later one. */
+static int dl_census_since(uint32_t census, uint64_t done) {
+    return census != 0 && (int32_t)(census - (uint32_t)done) >= 0;
+}
+
+/* The pending ranges a reclaim weighs: typeset index, sorted by `lo`. */
+typedef struct dl_pending {
+    size_t set;
+    size_t lo, hi;
+    int keep;
+} dl_pending_t;
+
+static int dl_pending_cmp(const void* a, const void* b) {
+    const dl_pending_t* x = (const dl_pending_t*)a;
+    const dl_pending_t* y = (const dl_pending_t*)b;
+    return x->lo < y->lo ? -1 : x->lo > y->lo ? 1 : 0;
+}
+
+/* The pending range holding the entry of `id`, or NULL. */
+static dl_pending_t* dl_pending_of(dl_pending_t* p, size_t n, kqvm_type_id_t id) {
+    if (id < KQVM_USER_TYPE_ID_START) {
+        return NULL;
+    }
+    size_t e = (size_t)id - KQVM_USER_TYPE_ID_START;
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (e < p[mid].lo) {
+            hi = mid;
+        } else if (e >= p[mid].hi) {
+            lo = mid + 1;
+        } else {
+            return &p[mid];
+        }
+    }
+    return NULL;
+}
+
+/* Keeps the pending range of `id`; 1 when it was not kept yet. */
+static int dl_keep_id(dl_pending_t* p, size_t n, kqvm_type_id_t id) {
+    dl_pending_t* r = dl_pending_of(p, n, id);
+    if (r == NULL || r->keep) {
+        return 0;
+    }
+    r->keep = 1;
+    return 1;
+}
+
+/* Keeps the pending ranges of every type the descriptor `d` names; 1 when one more was kept. */
+static int dl_keep_named(dl_pending_t* p, size_t n, const kqvm_type_desc_t* d) {
+    int more = 0;
+    if (d->kind == KQVM_TDK_NONE) {
+        return 0;
+    }
+    more |= dl_keep_id(p, n, d->element_type_id);
+    for (uint32_t k = 0; k < d->parent_count && d->parent_type_ids != NULL; k++) {
+        more |= dl_keep_id(p, n, d->parent_type_ids[k]);
+    }
+    for (uint32_t k = 0; k < d->field_count && d->fields != NULL; k++) {
+        more |= dl_keep_id(p, n, d->fields[k].type_id);
+    }
+    for (uint32_t k = 0; k < d->method_count && d->methods != NULL; k++) {
+        more |= dl_keep_id(p, n, d->methods[k].signature_type_id);
+    }
+    for (uint32_t k = 0; k < d->variant_arm_count && d->variant_arms != NULL; k++) {
+        more |= dl_keep_id(p, n, d->variant_arms[k].type_id);
+        more |= dl_keep_id(p, n, d->variant_arms[k].boxed_pointer);
+        more |= dl_keep_id(p, n, d->variant_arms[k].boxed_type);
+    }
+    return more;
+}
+
+/* A freed range, `count` entries from `lo`, for later loads: sorted, coalesced. 0 out of memory
+ * (the range is then lost to this process, never handed out twice). */
+static int dl_free_types_add(kqvm_dynlib_registry_t* reg, size_t lo, size_t count) {
+    if (reg->free_type_count == reg->free_type_capacity) {
+        size_t cap = reg->free_type_capacity == 0 ? 16 : reg->free_type_capacity * 2;
+        kqvm_dynlib_range_t* grown = (kqvm_dynlib_range_t*)pal_alloc(sizeof(kqvm_dynlib_range_t) * cap);
+        if (grown == NULL) {
+            return 0;
+        }
+        if (reg->free_type_count > 0) {
+            memcpy(grown, reg->free_types, sizeof(kqvm_dynlib_range_t) * reg->free_type_count);
+        }
+        if (reg->free_types) pal_free(reg->free_types);
+        reg->free_types = grown;
+        reg->free_type_capacity = cap;
+    }
+    size_t i = 0;
+    while (i < reg->free_type_count && reg->free_types[i].addr < lo) {
+        i++;
+    }
+    memmove(&reg->free_types[i + 1], &reg->free_types[i], sizeof(kqvm_dynlib_range_t) * (reg->free_type_count - i));
+    reg->free_types[i].addr = lo;
+    reg->free_types[i].size = count;
+    reg->free_type_count++;
+    if (i + 1 < reg->free_type_count && reg->free_types[i].addr + reg->free_types[i].size == reg->free_types[i + 1].addr) {
+        reg->free_types[i].size += reg->free_types[i + 1].size;
+        memmove(&reg->free_types[i + 1], &reg->free_types[i + 2],
+                sizeof(kqvm_dynlib_range_t) * (reg->free_type_count - i - 2));
+        reg->free_type_count--;
+    }
+    if (i > 0 && reg->free_types[i - 1].addr + reg->free_types[i - 1].size == reg->free_types[i].addr) {
+        reg->free_types[i - 1].size += reg->free_types[i].size;
+        memmove(&reg->free_types[i], &reg->free_types[i + 1],
+                sizeof(kqvm_dynlib_range_t) * (reg->free_type_count - i - 1));
+        reg->free_type_count--;
+    }
+    return 1;
+}
+
+/* `count` entries from a freed range (first fit): the first entry's index, or SIZE_MAX. */
+static size_t dl_free_types_take(kqvm_dynlib_registry_t* reg, size_t count) {
+    for (size_t i = 0; i < reg->free_type_count; i++) {
+        if (reg->free_types[i].size >= count) {
+            size_t lo = (size_t)reg->free_types[i].addr;
+            reg->free_types[i].addr += count;
+            reg->free_types[i].size -= count;
+            if (reg->free_types[i].size == 0) {
+                memmove(&reg->free_types[i], &reg->free_types[i + 1],
+                        sizeof(kqvm_dynlib_range_t) * (reg->free_type_count - i - 1));
+                reg->free_type_count--;
+            }
+            return lo;
+        }
+    }
+    return SIZE_MAX;
+}
+
+/* Empties the entries [lo, hi): kind NONE, still retired (every search skips them), their
+ * generation moved on; the function signatures they own dropped. */
+static void dl_empty_entries(kqvm_dynlib_registry_t* reg, size_t lo, size_t hi) {
+    kqvm_rtti_table_t* p = reg->program_rtti;
+    for (size_t i = lo; i < hi; i++) {
+        uint32_t generation = p->entries[i].generation + 1;
+        dl_free_desc_arrays(&p->entries[i]);
+        memset(&p->entries[i], 0, sizeof(p->entries[i]));
+        p->entries[i].retired = 1;
+        p->entries[i].generation = generation;
+    }
+    uint32_t kept = 0;
+    for (uint32_t k = 0; k < p->fsig_count; k++) {
+        size_t owner = p->fsigs[k].owner >= KQVM_USER_TYPE_ID_START ? (size_t)p->fsigs[k].owner - KQVM_USER_TYPE_ID_START : SIZE_MAX;
+        if (owner >= lo && owner < hi) {
+            continue;
+        }
+        p->fsigs[kept++] = p->fsigs[k];
+    }
+    p->fsig_count = kept;
+}
+
+int kqvm_dynlib_reclaim_types(kqvm_dynlib_registry_t* reg) {
+    kqvm_rtti_table_t* p = reg->program_rtti;
+    uint64_t done = kqvm_frozen_census_done(kqvm_frozen_process_region());
+    if (p == NULL || done == 0 || done == reg->reclaimed_at) {
+        return 0;
+    }
+    reg->reclaimed_at = done;
+    size_t n = 0;
+    for (size_t i = 0; i < reg->typeset_count; i++) {
+        const kqvm_dynlib_typeset_t* t = &reg->typesets[i];
+        n += t->retired_epoch != 0 && t->retired_epoch < done && t->hi > t->lo;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    dl_pending_t* pend = (dl_pending_t*)pal_alloc(sizeof(dl_pending_t) * n);
+    if (pend == NULL) {
+        return 0;
+    }
+    size_t m = 0;
+    for (size_t i = 0; i < reg->typeset_count; i++) {
+        const kqvm_dynlib_typeset_t* t = &reg->typesets[i];
+        if (t->retired_epoch != 0 && t->retired_epoch < done && t->hi > t->lo) {
+            pend[m].set = i;
+            pend[m].lo = t->lo;
+            pend[m].hi = t->hi;
+            pend[m].keep = 0;
+            m++;
+        }
+    }
+    qsort(pend, n, sizeof(dl_pending_t), dl_pending_cmp);
+    /* kept: an entry taken up again by a load, reached in the cycle, or held in transit */
+    for (size_t k = 0; k < n; k++) {
+        for (size_t e = pend[k].lo; e < pend[k].hi && !pend[k].keep; e++) {
+            const kqvm_type_desc_t* d = &p->entries[e];
+#if defined(_MSC_VER)
+            uint32_t census = *(volatile const uint32_t*)&d->census;
+            uint32_t held = *(volatile const uint32_t*)&d->held;
+#else
+            uint32_t census = __atomic_load_n(&d->census, __ATOMIC_RELAXED);
+            uint32_t held = __atomic_load_n(&d->held, __ATOMIC_SEQ_CST);
+#endif
+            if (!d->retired || held != 0 || dl_census_since(census, done)) {
+                pend[k].keep = 1;
+            }
+        }
+    }
+    /* and every range an entry that stays names: the other libraries' entries, then the kept
+     * ranges' own, until nothing more is kept; a function signature of an owner that stays */
+    for (size_t e = reg->program_type_limit; e < reg->type_next; e++) {
+        if (dl_pending_of(pend, n, (kqvm_type_id_t)(e + KQVM_USER_TYPE_ID_START)) == NULL) {
+            (void)dl_keep_named(pend, n, &p->entries[e]);
+        }
+    }
+    int more = 1;
+    while (more) {
+        more = 0;
+        for (size_t k = 0; k < n; k++) {
+            if (pend[k].keep == 1) {
+                pend[k].keep = 2;   /* its entries' names walked */
+                for (size_t e = pend[k].lo; e < pend[k].hi; e++) {
+                    more |= dl_keep_named(pend, n, &p->entries[e]);
+                }
+                more = 1;
+            }
+        }
+        for (uint32_t f = 0; f < p->fsig_count; f++) {
+            dl_pending_t* owner = dl_pending_of(pend, n, p->fsigs[f].owner);
+            if (owner == NULL || owner->keep) {
+                more |= dl_keep_id(pend, n, p->fsigs[f].function_type);
+            }
+        }
+    }
+    int freed = 0;
+    for (size_t k = 0; k < n; k++) {
+        if (pend[k].keep) {
+            continue;
+        }
+        kqvm_dynlib_typeset_t* t = &reg->typesets[pend[k].set];
+        dl_empty_entries(reg, t->lo, t->hi);
+        (void)dl_free_types_add(reg, t->lo, t->hi - t->lo);
+        pal_free(t->path);
+        t->path = NULL;      /* no reload takes these ids again: a load of its file makes a new set */
+        t->lo = t->hi = 0;
+        t->retired_epoch = 0;
+        freed++;
+    }
+    pal_free(pend);
+    if (freed > 0) {
+        reg->unload_generation++;   /* every cache keyed by a type id is dropped (rt_objects.c) */
+    }
+    return freed;
 }
 
 /* An instance of a generic class or struct: the compiler names it after its generic, with its
@@ -2096,20 +2360,31 @@ static kqvm_dynlib_status_t dl_import_types(kqvm_dynlib_registry_t* reg, kqvm_dy
     kqvm_dynlib_typeset_t* previous = dl_typeset_for(reg, lib->path);
     int reuse = previous != NULL && previous->hi - previous->lo == fresh &&
                 previous->string_count == lib->rtti.string_count;
+    int from_free = 0;
     if (reuse) {
         lib->type_lo = previous->lo;
         lib->type_hi = previous->hi;
         lib->string_base = previous->string_base;
+        previous->retired_epoch = 0;   /* in use again: not freed */
     } else {
-        if (reg->type_next + fresh > p->capacity ||
-            reg->type_next + fresh > KQVM_TYPE_TABLE_MAX) {
-            return KQVM_DYNLIB_ERR_TYPES_FULL;
+        /* a range an unloaded library left, which no value holds any more, before a new one */
+        (void)kqvm_dynlib_reclaim_types(reg);
+        size_t lo = fresh > 0 ? dl_free_types_take(reg, fresh) : SIZE_MAX;
+        if (lo != SIZE_MAX) {
+            from_free = 1;
+            lib->type_lo = lo;
+            lib->type_hi = lo + fresh;
+        } else {
+            if (reg->type_next + fresh > p->capacity ||
+                reg->type_next + fresh > KQVM_TYPE_TABLE_MAX) {
+                return KQVM_DYNLIB_ERR_TYPES_FULL;
+            }
+            if (!kqvm_rtti_commit(p, reg->type_next + fresh)) {
+                return KQVM_DYNLIB_ERR_OUT_OF_MEMORY;
+            }
+            lib->type_lo = reg->type_next;
+            lib->type_hi = reg->type_next + fresh;
         }
-        if (!kqvm_rtti_commit(p, reg->type_next + fresh)) {
-            return KQVM_DYNLIB_ERR_OUT_OF_MEMORY;
-        }
-        lib->type_lo = reg->type_next;
-        lib->type_hi = reg->type_next + fresh;
         lib->string_base = reg->string_next;
     }
     lib->types_created = !reuse;
@@ -2125,10 +2400,16 @@ static kqvm_dynlib_status_t dl_import_types(kqvm_dynlib_registry_t* reg, kqvm_dy
     if (reuse) {
         dl_retire_types(reg, lib, 0);
     } else {
-        reg->type_next = lib->type_hi;
+        if (!from_free) {
+            reg->type_next = lib->type_hi;
+        }
         reg->string_next = lib->string_base + lib->rtti.string_count;
         if (!dl_new_typeset(reg, lib)) {
-            reg->type_next = lib->type_lo;
+            if (from_free) {
+                (void)dl_free_types_add(reg, lib->type_lo, lib->type_hi - lib->type_lo);
+            } else {
+                reg->type_next = lib->type_lo;
+            }
             reg->string_next = lib->string_base;
             lib->type_lo = lib->type_hi = 0;
             return KQVM_DYNLIB_ERR_OUT_OF_MEMORY;
@@ -2152,10 +2433,12 @@ static kqvm_dynlib_status_t dl_import_types(kqvm_dynlib_registry_t* reg, kqvm_dy
             }
             continue;
         }
+        uint32_t generation = p->entries[g].generation;   /* a freed entry taken again keeps its count */
         if (!dl_copy_desc(reg, lib, d, &p->entries[g])) {
             dl_release_types(reg, lib, 1);
             return KQVM_DYNLIB_ERR_OUT_OF_MEMORY;
         }
+        p->entries[g].generation = generation;
     }
 
     /* The library's own tables now speak the program's ids too: its
@@ -2175,7 +2458,16 @@ static kqvm_dynlib_status_t dl_import_types(kqvm_dynlib_registry_t* reg, kqvm_dy
     }
 
     if (!reuse) {
+        /* a freed range taken again lies below facts_count: its old facts are not read while its
+         * new ones are computed -- every getter computes from the descriptors above facts_count */
+        size_t facts_had = p->facts_count;
+        if (from_free && p->facts_count > lib->type_lo) {
+            p->facts_count = lib->type_lo;
+        }
         kqvm_rtti_compute_facts_range(p, lib->type_lo, lib->type_hi);
+        if (p->facts_count < facts_had) {
+            p->facts_count = facts_had;
+        }
         dl_index_range(reg, lib->type_lo, lib->type_hi);
     }
     /* Its classes in the program's table, their parents mapped: each fills the slots of its
@@ -2629,6 +2921,13 @@ int kqvm_dynlib_unload(kqvm_dynlib_registry_t* reg, kqvm_dynlib_t* lib) {
     if (reg->program_rtti != NULL) {
         dl_retire_types(reg, lib, 1);
         dl_retire_taken(reg, lib);
+        /* its own range waits for a census that finds no value of its types (dl_reclaim_types) */
+        kqvm_dynlib_typeset_t* t = lib->path != NULL ? dl_typeset_for(reg, lib->path) : NULL;
+        kqvm_frozen_region_t* region = kqvm_frozen_process_region();
+        if (t != NULL && t->hi > t->lo && kqvm_frozen_epoch_now(region) != 0) {
+            t->retired_epoch = kqvm_frozen_epoch_now(region);
+            kqvm_frozen_request_cycle(region);
+        }
     }
     reg->unload_generation++;
     dl_release_block(reg, lib->block_addr, lib->block_size);
