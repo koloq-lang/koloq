@@ -50,9 +50,9 @@ being said so.
 ## 3.1 `functions`
 
 Each: `{"name": string, "kind": "koloq" | "native" | "wait" | "gc"}`, and for a native
-or a wait `"native_id": integer`. A Koloq function's name is its symbol (1.7); a native's
+or a native's wait `"native_id": integer`. A Koloq function's name is its symbol (1.7); a native's
 `[native 0x070D]` and its wait's `[wait 0x070D]` (sampled, 1.5), which readers name from
-`native_id`; a collection's `[gc young]`, `[gc mature]`, `[gc old]`, `[gc full]` or
+`native_id`; the VM's wait for a reply `[wait reply]` (kind `"wait"`, no `native_id`, 1.5); a collection's `[gc young]`, `[gc mature]`, `[gc old]`, `[gc full]` or
 `[gc compact]` (1.5).
 
 ## 3.2 `nodes`

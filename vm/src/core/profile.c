@@ -51,8 +51,9 @@ static inline uint64_t prof_clock(void) { return pal_time_monotonic_ns(); }
 
 /* ---- Functions: a Koloq function, a native, a kind of collection ----------------------- */
 
-/* PROF_WAIT (sampled): the part of a native's sample its thread spent waiting, not working
- * (the elapsed time less the thread's CPU time): a child of the native's node. */
+/* PROF_WAIT: the part of a native's sample its thread spent waiting, not working (sampled: the
+ * elapsed time less the thread's CPU time), a child of the native's node; and the VM's own wait
+ * for a reply outside a native (kqvm_profile_wait_begin), a child of the function that waits. */
 enum { PROF_KOLOQ = 0, PROF_NATIVE = 1, PROF_GC = 2, PROF_WAIT = 3 };
 
 /* Keyed by the function descriptor's address; a native or a collection by the address of its
@@ -1515,6 +1516,45 @@ void kqvm_profile_native_end(const kqvm_vm_t* vm, uint32_t native_id, uint64_t b
     prof_native_end_instrumented(native_id, began);
 }
 
+/* The VM's own wait for a reply, outside a native: its frame's key (no native id). */
+static char prof_reply_wait_key;
+static const char prof_reply_wait_name[] = "[wait reply]";
+
+uint64_t kqvm_profile_wait_begin(void) {
+    if (!prof_live(prof_tls)) return 0;   /* paused: its end counts nothing either */
+    if (kqvm_profile_sampled) return prof_clock();
+    prof_push_pseudo(&prof_reply_wait_key, prof_reply_wait_name, PROF_WAIT);
+    return 1;
+}
+
+void kqvm_profile_wait_end(uint64_t began) {
+    if (began == 0 || !prof_live(prof_tls)) return;
+    if (!kqvm_profile_sampled) {
+        prof_pop_pseudo(&prof_reply_wait_key);
+        return;
+    }
+    PROF_STATE;
+    if (S == NULL || S->last_vm == NULL) return;
+    const kqvm_vm_t* vm = S->last_vm;
+    uint64_t now = prof_clock();
+    if (prof_since == 0 || now < prof_since || began > now) return;   /* not running: nobody's */
+    /* until the wait began, the function ran; then it waited */
+    uint64_t from = began > prof_since ? began : prof_since;
+    if (from > prof_since) prof_sample(S, vm, vm->fn, vm->pc, NULL, NULL, PROF_KOLOQ, from - prof_since);
+    uint64_t wait = now - from;
+    if (wait > 0) {
+        prof_sample_lines(vm, vm->fn, vm->pc, PROF_LINE_WAIT, wait);
+        uint32_t node = prof_stack_node(S, vm, vm->fn, NULL, NULL, PROF_KOLOQ);
+        if (node != 0) node = prof_child(node, prof_fn_of(&prof_reply_wait_key, prof_reply_wait_name, PROF_WAIT));
+        if (node != 0) {
+            prof_nodes[node].self_ns += wait;
+            prof_nodes[node].calls++;
+        }
+    }
+    prof_since = now;
+    S->cpu_since = prof_thread_cpu_ns();
+}
+
 static uint64_t prof_native_begin_instrumented(uint32_t native_id) {
     char name[24];
     snprintf(name, sizeof name, "[native 0x%04X]", (unsigned)(native_id & 0xFFFF));
@@ -1968,7 +2008,7 @@ static void prof_write_json(prof_state_t* S, const char* path, const prof_thread
         fprintf(f, ",\"kind\":\"%s\"", fn->kind == PROF_NATIVE ? "native" : fn->kind == PROF_GC ? "gc" : fn->kind == PROF_WAIT ? "wait" : "koloq");
         if (fn->kind == PROF_NATIVE) {
             fprintf(f, ",\"native_id\":%ld", (long)((const char*)fn->key - prof_native_keys));
-        } else if (fn->kind == PROF_WAIT) {
+        } else if (fn->kind == PROF_WAIT && fn->key != &prof_reply_wait_key) {
             fprintf(f, ",\"native_id\":%ld", (long)((const char*)fn->key - prof_wait_keys));
         }
         fputc('}', f);
