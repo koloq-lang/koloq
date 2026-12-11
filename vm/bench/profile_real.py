@@ -15,10 +15,8 @@ aggregated into subsystems. Threads parked in the scheduler
 (`__psynch_cvwait`) are excluded -- an idle worker is not work, and it is the
 bulk of the raw samples.
 
-The workloads are the two rows the toolchain benchmark says the VM LOSES on
-(`run_toolchain_bench.py`): `kqdis` disassembling, and `kqa` assembling. Both
-are text-shaped, while the five link rows the VM wins are binary-structure
-shaped -- the hypothesis this script exists to confirm or kill.
+The workloads are two real programs of the toolchain, both text-shaped:
+`kqdis` disassembling, and `kqa` assembling.
 
 Usage:
     # with the Koloq environment active (KOLOQ_STD_BIN on PATH)

@@ -145,8 +145,6 @@ source "$HERE/kqc_choice.sh"
 # shellcheck source=../vm/build/win_install.sh
 source "$HERE/../vm/build/win_install.sh"
 kqc_choose || exit 1
-# The names of its options (a published seed may know only the earlier ones).
-kqc_option_names
 # The sum of the sources kqc is built from, taken before the build: written beside it when it is
 # installed (kqc_choose compares it), never ahead of a source edited meanwhile.
 KQC_SRCSUM="$(kqc_sources_sum)"
@@ -294,8 +292,8 @@ for entry in "${KOLOQ_TOOLS[@]}"; do
         -l "$KOLOQ_STD_LIB" \
         -c "$BUILD_TMP/$tool" \
         -d "$BUILD_TMP/out" \
-        "$KQC_KQX" "$tool.kqx" --package-name "$tool" --heap-size "$(heap_of "$srcdir")" \
-        --clean-objects "$KQC_QUIET" >"$BUILD_TMP/$tool.log" 2>&1 &
+        --kqx "$tool.kqx" --package-name "$tool" --heap-size "$(heap_of "$srcdir")" \
+        --clean-objects --quiet >"$BUILD_TMP/$tool.log" 2>&1 &
     pids+=($!)
 done
 while [ "$waited" -lt "${#pids[@]}" ]; do
