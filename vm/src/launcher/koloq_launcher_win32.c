@@ -37,6 +37,12 @@
  *   vm_from_path=1      the VM is the PATH's only (`kqapp` spec 3.1 rule 1); none:
  *                       `<program>: no kqvm on PATH: ...`, status 127
  *   app=<name version>  what the messages name
+ *   abi=<identity>      the program's ABI identity, as `kqvm --abi` prints it: another
+ *                       runtime's (`--version` for a VM without `--abi`) runs it only when
+ *                       `kqvm --accepts-abi <identity>` says so; else `built for ...: kqapp
+ *                       update <name>`, status 1, before anything else -- the POSIX
+ *                       launcher's check
+ *   built_for=<identity> the identity that message shows (the package's, with its prefix)
  *   unset=NAME          removed from the environment
  *   env=NAME=VALUE      set (the installation's values win over the caller's)
  *   secret=NAME=REF     when NAME is not set: from `env:OTHER`; `file:PATH` (the file, one
@@ -67,6 +73,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
 #include <wctype.h>
 
@@ -141,6 +148,8 @@ typedef struct {
     wchar_t vm_args[NL_MAX];
     wchar_t kqx[NL_MAX];
     wchar_t app[512];
+    wchar_t abi[256];
+    wchar_t built_for[256];
     int vm_from_path;
     wchar_t* entries[NL_MAX_ENTRIES]; /* "key=value" of unset, env, secret, default, require, type */
     int entry_count;
@@ -201,6 +210,12 @@ static int nl_read_config(const wchar_t* path, nl_config_t* cfg) {
         } else if (wcscmp(w, L"app") == 0) {
             dst = cfg->app;
             cap = 512;
+        } else if (wcscmp(w, L"abi") == 0) {
+            dst = cfg->abi;
+            cap = 256;
+        } else if (wcscmp(w, L"built_for") == 0) {
+            dst = cfg->built_for;
+            cap = 256;
         } else if (wcscmp(w, L"vm_from_path") == 0) {
             cfg->vm_from_path = wcscmp(value, L"1") == 0;
         } else if (nl_is_entry(w) && cfg->entry_count < NL_MAX_ENTRIES) {
@@ -483,6 +498,102 @@ static BOOL WINAPI nl_ignore_ctrl(DWORD type) {
     return TRUE; /* the VM, on the same console, handles it */
 }
 
+/* Runs `"<vm>" <args>`, its standard input and error NUL: its status, and the first line of its
+ * standard output in `line` (capacity `cap`, "" when there is none). 1 when it cannot start. */
+static DWORD nl_vm_answer(const wchar_t* vm, const wchar_t* args, wchar_t* line, size_t cap) {
+    line[0] = L'\0';
+    static wchar_t cmd[NL_MAX];
+    if (swprintf(cmd, NL_MAX, L"\"%ls\" %ls", vm, args) < 0) {
+        return 1;
+    }
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE out_r, out_w;
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, 0, NULL);
+    if (nul == INVALID_HANDLE_VALUE) {
+        return 1;
+    }
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+        CloseHandle(nul);
+        return 1;
+    }
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = out_w;
+    si.hStdError = nul;
+    PROCESS_INFORMATION pi;
+    BOOL started = CreateProcessW(vm, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    CloseHandle(out_w);
+    CloseHandle(nul);
+    if (!started) {
+        CloseHandle(out_r);
+        return 1;
+    }
+    char bytes[1024];
+    size_t n = 0;
+    DWORD got = 0;
+    while (n < sizeof bytes - 1 && ReadFile(out_r, bytes + n, (DWORD)(sizeof bytes - 1 - n), &got, NULL) && got > 0) {
+        n += got;
+    }
+    CloseHandle(out_r);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD status = 1;
+    GetExitCodeProcess(pi.hProcess, &status);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    bytes[n] = '\0';
+    char* end = strpbrk(bytes, "\r\n");
+    if (end != NULL) {
+        *end = '\0';
+    }
+    if (MultiByteToWideChar(CP_UTF8, 0, bytes, -1, line, (int)cap) == 0) {
+        line[0] = L'\0';
+    }
+    return status;
+}
+
+/* The program's ABI identity (`abi=`) against the runtime's, as the POSIX launcher checks it:
+ * the same identity, or one the VM accepts (`--accepts-abi`, its own rule). 0 when the program
+ * must not start, its message written. */
+static int nl_abi_ok(const nl_config_t* cfg, const wchar_t* vm) {
+    static wchar_t here[256];
+    if (nl_vm_answer(vm, L"--abi", here, 256) != 0 || here[0] == L'\0') {
+        /* A VM from before `--abi`: `kqvm <version> ...`, the version without build metadata. */
+        static wchar_t version[256];
+        here[0] = L'\0';
+        if (nl_vm_answer(vm, L"--version", version, 256) == 0) {
+            wchar_t* v = wcschr(version, L' ');
+            if (v != NULL) {
+                v++;
+                v[wcscspn(v, L" +")] = L'\0';
+                wcscpy_s(here, 256, v);
+            }
+        }
+    }
+    if (wcscmp(here, cfg->abi) == 0) {
+        return 1;
+    }
+    static wchar_t args[300], ignored[16];
+    if (swprintf(args, 300, L"--accepts-abi \"%ls\"", cfg->abi) >= 0 && nl_vm_answer(vm, args, ignored, 16) == 0) {
+        return 1;
+    }
+    /* The message's prefix is the one `built_for` puts before the identity. */
+    const wchar_t* built = cfg->built_for[0] != L'\0' ? cfg->built_for : cfg->abi;
+    size_t bl = wcslen(built), al = wcslen(cfg->abi);
+    size_t prefix = (bl >= al && wcscmp(built + bl - al, cfg->abi) == 0) ? bl - al : 0;
+    wchar_t name[512];
+    const wchar_t* app = cfg->app[0] != L'\0' ? cfg->app : g_name;
+    wcscpy_s(name, 512, app);
+    name[wcscspn(name, L" ")] = L'\0';
+    fwprintf(stderr, L"%ls: built for %ls, this runtime is %.*ls%ls: kqapp update %ls\n", app, built, (int)prefix,
+             built, here, name);
+    return 0;
+}
+
 static int nl_absolute(const wchar_t* p) {
     return (p[0] != L'\0' && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/')) || (p[0] == L'\\' && p[1] == L'\\');
 }
@@ -545,6 +656,9 @@ int wmain(void) {
             nl_error(L"no VM found -- neither %ls%ls.exe nor one on PATH", dir, cfg.vm);
             return 1;
         }
+    }
+    if (cfg.vm_from_path && cfg.abi[0] != L'\0' && !nl_abi_ok(&cfg, vm)) {
+        return 1;
     }
     if (cfg.vm_from_path && !nl_apply(&cfg)) {
         return 1;

@@ -554,7 +554,7 @@ Two applications provide a command of the same name: uninstall one, or `--force`
 - **No automatic update**, by design: nothing runs in the background.
 - **A delivery folder over SSH** has no withdrawn versions, no requirement and no `search`,
   and `list` does not read it for newer versions: `update` does.
-- **The Windows launcher** (`<program>.exe` with its `<program>.launch`) leaves the runtime's
-  ABI identity to the VM, and does not check a `file:` secret's permissions. A `command:`
+- **The Windows launcher** (`<program>.exe` with its `<program>.launch`) does not check a `file:`
+  secret's permissions. A `command:`
   secret runs under `cmd.exe`, its input closed.
 - **C libraries** are checked, never installed.

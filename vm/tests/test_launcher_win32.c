@@ -248,6 +248,36 @@ static void app_checks(void) {
     SetEnvironmentVariableW(L"PORT", NULL);
     SetEnvironmentVariableW(L"FLAG", NULL);
 
+    /* The ABI identity, checked before anything else: the same as the runtime's, one it
+     * accepts, a VM without --abi (its --version), and one it refuses -- the message, 1, and
+     * nothing run, not even a secret's command. */
+    const char* abi_lines = "abi=1+f8;1.0.0-rc.2\nbuilt_for=koloq-1+f8;1.0.0-rc.2\n";
+    write_app_launch(abi_lines, kqx8, bin8);
+    SetEnvironmentVariableW(L"FAKE_VM_ABI", L"1+f8;1.0.0-rc.2");
+    st = run_app(L"");
+    EXPECT(st == 0 && strstr(g_out, "argv[1]=-l\n") != NULL, "the runtime's own identity: %lu `%s` `%s`", st, g_out, g_err);
+    SetEnvironmentVariableW(L"FAKE_VM_ABI", L"1+f9;1.1.0");
+    SetEnvironmentVariableW(L"FAKE_VM_ACCEPTS", L"1+f8;1.0.0-rc.2");
+    st = run_app(L"");
+    EXPECT(st == 0 && strstr(g_out, "argv[1]=-l\n") != NULL, "an identity the runtime accepts: %lu `%s` `%s`", st, g_out, g_err);
+    SetEnvironmentVariableW(L"FAKE_VM_ACCEPTS", NULL);
+    snprintf(extra, sizeof extra, "%ssecret=API_TOKEN=command:echo ran> \"%s.ran\"\n", abi_lines, kqx8);
+    write_app_launch(extra, kqx8, bin8);
+    st = run_app(L"");
+    wchar_t ran[MAX_PATH];
+    swprintf(ran, MAX_PATH, L"%ls.ran", kqx);
+    EXPECT(st == 1 && g_out[0] == '\0' && GetFileAttributesW(ran) == INVALID_FILE_ATTRIBUTES &&
+               strcmp(g_err, "myapp 1.0: built for koloq-1+f8;1.0.0-rc.2, this runtime is koloq-1+f9;1.1.0: kqapp update myapp\n") == 0,
+           "an identity the runtime refuses: %lu `%s` `%s`", st, g_out, g_err);
+    SetEnvironmentVariableW(L"FAKE_VM_ABI", NULL);
+    SetEnvironmentVariableW(L"FAKE_VM_VERSION", L"1.0.0-rc.1+b34");
+    write_app_launch(abi_lines, kqx8, bin8);
+    st = run_app(L"");
+    EXPECT(st == 1 && strcmp(g_err, "myapp 1.0: built for koloq-1+f8;1.0.0-rc.2, this runtime is koloq-1.0.0-rc.1: kqapp update myapp\n") == 0,
+           "a VM without --abi, by its version: %lu `%s`", st, g_err);
+    SetEnvironmentVariableW(L"FAKE_VM_VERSION", NULL);
+    DeleteFileW(ran);
+
     /* The VM's status comes back. */
     SetEnvironmentVariableW(L"FAKE_VM_EXIT", L"3");
     write_app_launch("", kqx8, bin8);
