@@ -42,6 +42,9 @@ read -r X64_SHA X64_FILE <<<"$(msi windows-x86_64)"
 read -r ARM_SHA ARM_FILE <<<"$(msi windows-arm64)"
 VERSION="${X64_FILE#"$PRODUCT"-}"
 VERSION="${VERSION%-windows-x86_64.msi}"
+# The build in the version, as `--version` shows it (1.0.0-rc.2+b36): two builds of a version are
+# two versions to winget, each an upgrade of the one before.
+case "$TAG" in b[0-9]*) case "$VERSION" in *+b*|*-b*) ;; *) VERSION="$VERSION+$TAG" ;; esac ;; esac
 URL="$RELEASES/download/$TAG"
 DIR="$OUT/manifests/$(printf %s "${ID:0:1}" | tr "[:upper:]" "[:lower:]")/${ID%%.*}/${ID#*.}/$VERSION"
 mkdir -p "$DIR"

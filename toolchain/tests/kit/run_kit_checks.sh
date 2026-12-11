@@ -26,7 +26,8 @@
 # is not a link of the script's is kept; the help, from a pipe. The toolchain installed from an
 # archive with a KOLOQ_HOME of its own writes nothing outside it, its skills not linked but with
 # --skills. With GITHUB_TOKEN, --pre gives it to the GitHub API alone, never in an argument
-# nor an output.
+# nor an output. Two builds of a version installed side by side, --use by a build's full name or by
+# the version alone, and a directory of an earlier install.sh renamed for its build.
 #
 # The development environment's bin/ and the suite's own tools are taken off PATH, and
 # koloq's store and kqapp's installs go to the work directory.
@@ -240,6 +241,51 @@ install_home_checks() {
     check "kit: the skills linked into ~/.claude/skills" "koloq-syntax" "${run[@]}" ls "$home/.claude/skills"
 }
 
+# install_builds_checks: two builds of a version installed by install.sh (--from) live side by
+# side, each in its directory <version>+b<N>; --use takes a build's full name, or the version
+# alone when one build of it is installed; a directory an earlier install.sh named by the version
+# alone, in use, is renamed for its build, and stays in use. Archives of a toolchain reduced to a
+# kqvm that says its build.
+install_builds_checks() {
+    local dir="$WORK/builds" sh="$REPO_ROOT/install/install.sh" t b
+    case "$(uname -s)" in
+        Darwin) t=macos-universal ;;
+        *) case "$(uname -m)" in aarch64|arm64) t=linux-arm64 ;; *) t=linux-x86_64 ;; esac
+           case "$(ldd --version 2>&1)" in *musl*) t="$t-musl" ;; esac ;;
+    esac
+    rm -rf "$dir"
+    # build_kit <version> <build> <dir>: the toolchain koloq-<version>-<target> of that build in <dir>
+    build_kit() {
+        mkdir -p "$3/koloq-$1-$t/bin"
+        printf '#!/bin/sh\necho "kqvm %s+b%s"\n' "$1" "$2" > "$3/koloq-$1-$t/bin/kqvm"
+        chmod +x "$3/koloq-$1-$t/bin/kqvm"
+        printf 'koloq %s+b%s (build %s)\ntarget %s\n' "$1" "$2" "$2" "$t" > "$3/koloq-$1-$t/VERSION"
+    }
+    for b in 1 2; do
+        build_kit 9.9.9 "$b" "$dir/b$b"
+        (cd "$dir/b$b" && tar -czf "koloq-9.9.9-$t.tar.gz" "koloq-9.9.9-$t" && rm -rf "koloq-9.9.9-$t" &&
+            { sha256sum "koloq-9.9.9-$t.tar.gz" 2>/dev/null || shasum -a 256 "koloq-9.9.9-$t.tar.gz"; } > SHA256SUMS)
+    done
+    local run=(env -u KOLOQ_INSTALL_ROOT HOME="$dir/home" KOLOQ_HOME="$dir/home/.koloq" PATH="$dir/home/.koloq/bin:$CLEAN_PATH")
+    check "install.sh: two builds of a version side by side" "[   9.9.9+b1 * 9.9.9+b2 ] kqvm 9.9.9+b2" \
+        "${run[@]}" sh -c 'sh "$1" --from "$2/b1" >/dev/null && sh "$1" --from "$2/b2" >/dev/null && echo "[ $(sh "$1" --list | tr "\n" " ")] $(kqvm)"' sh "$sh" "$dir"
+    check "install.sh --use: the version alone names one build" "9.9.9 has several builds installed: 9.9.9+b1 9.9.9+b2 -- name one" \
+        "${run[@]}" sh "$sh" --use 9.9.9
+    check "install.sh --use: a build by its full name" "9.9.9+b1 kqvm 9.9.9+b1" \
+        "${run[@]}" sh -c 'sh "$1" --use 9.9.9+b1 >/dev/null && echo "$(cat "$KOLOQ_HOME/current") $(kqvm)"' sh "$sh"
+    check "install.sh --use: the version alone, one build left" "9.9.9+b2 is the version in use" \
+        "${run[@]}" sh -c 'sh "$1" --uninstall 9.9.9+b1 >/dev/null && sh "$1" --use 9.9.9' sh "$sh"
+    # The layout of an earlier install.sh: 9.8.0/ (its build 7), in use, its commands linked.
+    build_kit 9.8.0 7 "$dir/old"
+    mkdir -p "$dir/home2/.koloq/toolchains" "$dir/home2/.koloq/bin"
+    mv "$dir/old/koloq-9.8.0-$t" "$dir/home2/.koloq/toolchains/9.8.0"
+    ln -s "$dir/home2/.koloq/toolchains/9.8.0/bin/kqvm" "$dir/home2/.koloq/bin/kqvm"
+    echo 9.8.0 > "$dir/home2/.koloq/current"
+    local run2=(env -u KOLOQ_INSTALL_ROOT HOME="$dir/home2" KOLOQ_HOME="$dir/home2/.koloq" PATH="$dir/home2/.koloq/bin:$CLEAN_PATH")
+    check "install.sh: an earlier directory renamed for its build, still in use" "9.8.0 renamed 9.8.0+b7, for its build [* 9.8.0+b7   9.9.9+b2 ] kqvm 9.8.0+b7" \
+        "${run2[@]}" sh -c 'o="$(sh "$1" --from "$2/b2" --no-use | grep renamed)"; echo "${o#koloq: } [$(sh "$1" --list | tr "\n" " ")] $(kqvm)"' sh "$sh" "$dir"
+}
+
 # install_token_checks: install.sh --pre with GITHUB_TOKEN, on a curl that records its calls
 # (on PATH first): the token reaches the API's call alone, through curl's standard input -- in
 # no argument, in no other call, in no output.
@@ -291,7 +337,8 @@ else
                 install_sh_checks "kit" "$WORK/Koloq toolchain é"
                 install_home_checks "$WORK/Koloq toolchain é"
                 install_token_checks
-                EXPECTED=$((EXPECTED + 18))
+                install_builds_checks
+                EXPECTED=$((EXPECTED + 23))
             fi
         else
             echo "FAILED kit: dist.sh --runtime:"; tail -5 "$WORK/dist.log" | sed 's/^/    /'

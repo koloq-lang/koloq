@@ -366,10 +366,12 @@ commit.
 the current user: it downloads the target's archive and `SHA256SUMS`, checks the signature
 of `SHA256SUMS` with the project's key (`koloq.pub`; when `minisign` is installed, or always
 with `--require-signature`) and the archive's SHA-256, unpacks it into
-`~/.koloq/toolchains/<version>/` and links its commands into `~/.koloq/bin`. Versions live
-side by side: `--list`, `--use <version>`, `--uninstall <version>`; two builds of one version
-share its directory, so installing another build over an installed one is refused unless
-`--force` replaces it. Without `--version` it takes
+`~/.koloq/toolchains/<version>+b<N>/`, the name `--version` shows (`1.0.0-rc.2+b36`), and
+links its commands into `~/.koloq/bin`. Versions, and builds of one version, live side by
+side: `--list` shows them, `--use` and `--uninstall` take a build's full name, or the version
+alone when one build of it is installed; the same build installed again replaces itself. A
+directory an earlier `install.sh` named by the version alone is renamed for its build at the
+next install, the links to it with it; `--force` is still accepted and changes nothing. Without `--version` it takes
 the latest release, a stable one; `--pre` takes the newest, a pre-release included (until
 1.0.0, the only ones). `--from <dir>` takes the files from a directory instead of the release. Under Windows, `install/install.ps1`
 (`irm https://koloq.org/install.ps1 | iex`; Windows PowerShell 5.1 or PowerShell 7) does
@@ -397,11 +399,13 @@ the runtime's commands too.
 
 **Debian packages**: `install/deb.sh <toolchain> <out>` (dpkg-deb 1.19 or later) writes two
 packages per Linux toolchain: `koloq-<version>`, the toolchain under `/usr/lib/koloq/<version>/`
-(versions install side by side), and `koloq`, its commands linked into `/usr/bin`; the same
-for Koloq Runtime (`koloq-runtime-<version>`, `koloq-runtime`, which conflicts with
-`koloq`). A pre-release takes a tilde in the Debian version (`1.0.0~beta.5`), so that
-`1.0.0` sorts after it, but not in the file's name (`koloq-1.0.0-beta.5_amd64.deb`,
-`koloq_1.0.0-beta.5_amd64.deb`): a GitHub release renames a `~` in an asset's name to `.`.
+(versions, and builds of one version, install side by side), and `koloq`, its commands linked
+into `/usr/bin`; the same for Koloq Runtime (`koloq-runtime-<version>`, `koloq-runtime`, which
+conflicts with `koloq`). `<version>` is the build's full name, read from the toolchain's
+`VERSION` (`1.0.0-rc.2+b36`). A pre-release takes a tilde in the Debian version
+(`1.0.0~rc.2+b36`), so that `1.0.0` sorts after it, but not in the file's name, where a `+` is a
+`.` too (`koloq-1.0.0-rc.2.b36_amd64.deb`, `koloq_1.0.0-rc.2.b36_amd64.deb`): a GitHub release
+renames a `~` or a `+` in an asset's name to `.`.
 
 **The apt repository**: `install/apt-repo.sh <repo-dir> <deb>...` adds packages to a
 repository directory and writes its indexes again -- one suite, `stable`, one component,
@@ -418,9 +422,10 @@ versions (3), so that the repository stays under the 1 GB GitHub Pages allows a 
 **Alpine packages**: `install/apk.sh <toolchain> <out>` (under Alpine, abuild) writes the
 `.apk` of a musl toolchain or runtime, made from the toolchain as it is: `koloq` (the toolchain under
 `/usr/lib/koloq/<version>/`) or `koloq-runtime` (under `/usr/lib/koloq/runtime-<version>/`),
-their commands linked into `/usr/bin`, each conflicting with the other. The apk version takes
-an underscore (`1.0.0_rc1`, `1.0.0_rc1_git30` for a build between two), the file's name its
-architecture (`koloq-1.0.0_rc1-r0.aarch64.apk`). The package is signed with the private key
+their commands linked into `/usr/bin`, each conflicting with the other; `<version>` is the
+build's full name (`1.0.0-rc.2+b36`). The apk version takes an underscore and the build
+(`1.0.0_rc2_p36`, `1.0.0_rc2_git37` for a build between two): b36 sorts before b37, every rc
+before 1.0.0. The file's name gives its architecture (`koloq-1.0.0_rc2_p36-r0.aarch64.apk`). The package is signed with the private key
 `KOLOQ_APK_KEY` names, its public half beside it (`<key>.pub`), else with a key made for the
 run, good for a check only. `install/apk_release.sh <toolchains-dir> <out>` is the release's
 step: the project's key from `APK_SECRET_KEY` (its public half, `koloq-packages.rsa.pub`,
@@ -450,7 +455,9 @@ user's `PATH`, no administrator right); `install/winget.sh <tag> <SHA256SUMS> <d
 writes the three manifests of `koloq.koloq` for a pull request to `microsoft/winget-pkgs`
 (the toolchain's MSI, x64 and arm64). With `--runtime`, both write Koloq Runtime's:
 `koloq-runtime.json`, which refuses to install beside `koloq` (and the reverse), and
-`koloq.Runtime`, its MSI. Once a release is published, the workflow
+`koloq.Runtime`, its MSI. The formulas, the scoop manifests and the winget manifests give the
+build in the version (`1.0.0-rc.2+b36`, from the tag): two builds of a version are two
+versions to the package manager, the later an upgrade of the earlier. Once a release is published, the workflow
 `.github/workflows/channels.yml`, started by hand as a step of the release procedure
 (`gh workflow run channels.yml -f tag=b<N> -f dry_run=false`), commits the formulas and the scoop manifests to the tap and
 the bucket (secret `KOLOQ_CHANNELS_TOKEN`); publishes the apt repository to `koloq-lang/apt`,

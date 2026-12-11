@@ -16,21 +16,26 @@
 #      the archive of the toolchain (or of Koloq Runtime with -Runtime);
 #   3. checks SHA256SUMS's signature with the project's key when minisign is on PATH
 #      (-RequireSignature makes it mandatory), then the archive's SHA-256;
-#   4. unpacks it into ~\.koloq\toolchains\<version>\ (one directory per version: several
-#      versions live side by side), and makes it the version in use: ~\.koloq\toolchain is a
-#      junction to it (no administrator right needed; -NoUse leaves the version in use as it
-#      is; another build of the same version already there is refused, unless -Force
-#      replaces it). ~\.koloq\toolchain\bin, then ~\.koloq\bin, where kqapp installs the user's
-#      commands, go on the user's PATH (-NoModifyPath leaves it);
+#   4. unpacks it into ~\.koloq\toolchains\<version>+b<N>\, the name `--version` shows (one
+#      directory per build: several versions, and several builds of a version, live side by
+#      side; the same build again replaces itself), and makes it the version in use:
+#      ~\.koloq\toolchain is a junction to it (no administrator right needed; -NoUse leaves
+#      the version in use as it is). A directory an earlier install.ps1 named by the version
+#      alone (~\.koloq\toolchains\<version>) is renamed for its build first. -Force is
+#      accepted and changes nothing (two builds no longer replace each other).
+#      ~\.koloq\toolchain\bin, then ~\.koloq\bin, where kqapp installs the user's commands, go
+#      on the user's PATH (-NoModifyPath leaves it);
 #   5. links the toolchain's skills for coding agents into ~\.claude\skills and ~\.agents\skills
 #      (koloq skills install --user) -- not when KOLOQ_HOME is set: then no file is written
 #      outside it; -Skills links them anyway, -NoSkills never.
 # A toolchain needs no variable: its VM finds its files from its own path, junctions resolved.
 #
 # -Use <version> points ~\.koloq\toolchain, and the skills that come from an installed
-# version, at an installed version; -List shows the installed versions; -Uninstall <version>
+# version, at an installed version; -List shows the installed builds; -Uninstall <version>
 # removes one (and the junction when it was the one in use; the skills that came from it then
 # come from the version in use, or are removed) -- never koloq's store (~\.koloq\store).
+# <version> is a build's full name (1.0.0-rc.2+b36), or the version alone when one build of
+# it is installed (1.0.0-rc.2); runtime-<...> for Koloq Runtime.
 #
 # KOLOQ_HOME (default ~\.koloq) moves every file the script writes, and keeps them there: the
 # skills are not linked outside it unless -Skills says so (the user's PATH is still updated,
@@ -184,6 +189,53 @@ function Use-Version([string]$v) {
     Say "$v is the version in use ($Link)"
 }
 
+# The build's full name in the toolchain $dir: the second word of its VERSION's first line
+# (`koloq 1.0.0-rc.2+b36 (build 36)`); '' when it has none.
+function Get-BuildName([string]$dir) {
+    $file = Join-Path $dir 'VERSION'
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return '' }
+    $words = @((@(Get-Content -LiteralPath $file -TotalCount 1)[0]) -split '\s+')
+    if ($words.Count -ge 2 -and $words[1] -match '\+b[0-9]') { return $words[1] }
+    return ''
+}
+
+# The directory name of an installed build: $v itself, or the one build of the version $v when
+# one alone is installed. Fails otherwise.
+function Resolve-Installed([string]$v) {
+    if (Test-Path -LiteralPath (Join-Path $Toolchains $v) -PathType Container) { return $v }
+    $builds = @()
+    if (Test-Path -LiteralPath $Toolchains) {
+        $builds = @(Get-ChildItem -LiteralPath $Toolchains -Directory | Where-Object { $_.Name.StartsWith("$v+b") } | Sort-Object Name | ForEach-Object { $_.Name })
+    }
+    if ($builds.Count -eq 0) { Fail "version $v is not installed (-List)" }
+    if ($builds.Count -gt 1) { Fail "$v has several builds installed: $($builds -join ' ') -- name one" }
+    return $builds[0]
+}
+
+# A directory an earlier install.ps1 named by its version alone takes its build's name; the
+# version in use (the junction) and the skills that came from it follow it.
+function Invoke-Migrate {
+    if (-not (Test-Path -LiteralPath $Toolchains)) { return }
+    $cur = Get-CurrentVersion
+    foreach ($d in @(Get-ChildItem -LiteralPath $Toolchains -Directory)) {
+        $old = $d.Name
+        if ($old -match '\+b[0-9]') { continue }
+        $new = Get-BuildName $d.FullName
+        if (-not $new) { continue }
+        if ($old.StartsWith('runtime-')) { $new = "runtime-$new" }
+        if (Test-Path -LiteralPath (Join-Path $Toolchains $new)) {
+            Say "$($d.FullName) holds $new, already installed as such: left as it is"
+            continue
+        }
+        $skilled = Test-SkillsInto $d.FullName
+        if ($cur -eq $old) { Convert-Bin; Remove-Junction $Link }
+        Rename-Item -LiteralPath $d.FullName -NewName $new
+        Say "$old renamed $new, for its build"
+        if ($cur -eq $old) { Use-Version $new }
+        if ($skilled) { Update-Skills $new }
+    }
+}
+
 # The user's PATH as the registry holds it, and its type: [Environment]'s User PATH has its
 # %VARIABLES% expanded, and writing it back would turn a REG_EXPAND_SZ into a REG_SZ of fixed
 # paths. A PATH not set yet is a REG_EXPAND_SZ, as Windows makes it.
@@ -241,6 +293,7 @@ if ($List) {
     return
 }
 if ($Use) {
+    $Use = Resolve-Installed $Use
     Use-Version $Use
     if (-not (Test-SkillsInto (Join-Path $Toolchains $Use))) { Update-Skills $Use }
     # Where ~\.koloq\bin alone is on the PATH, the toolchain's directory goes before it.
@@ -248,8 +301,8 @@ if ($Use) {
     return
 }
 if ($Uninstall) {
+    $Uninstall = Resolve-Installed $Uninstall
     $dir = Join-Path $Toolchains $Uninstall
-    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { Fail "version $Uninstall is not installed (-List)" }
     $cur = Get-CurrentVersion
     if ($cur -eq $Uninstall) {
         $koloq = Join-Path $dir 'bin\koloq.exe'
@@ -356,21 +409,18 @@ try {
     $Dir = [IO.Path]::GetFileNameWithoutExtension($Archive)
     Expand-Archive -LiteralPath (Join-Path $Work $Archive) -DestinationPath $Work
     if (-not (Test-Path -LiteralPath (Join-Path $Work "$Dir\bin") -PathType Container)) { Fail "$Archive does not hold $Dir\bin" }
-    $V = $Dir.Substring($Product.Length + 1)
-    $V = $V.Substring(0, $V.Length - $Target.Length - 1)
+    # The directory: the build's full name (1.0.0-rc.2+b36), so that two builds of a version
+    # live side by side; the archive's version when its VERSION names no build.
+    $V = Get-BuildName (Join-Path $Work $Dir)
+    if (-not $V) {
+        $V = $Dir.Substring($Product.Length + 1)
+        $V = $V.Substring(0, $V.Length - $Target.Length - 1)
+    }
     if ($Runtime) { $V = "runtime-$V" }
+    Invoke-Migrate
     New-Item -ItemType Directory -Force -Path $Toolchains | Out-Null
     $dest = Join-Path $Toolchains $V
-    # Two builds of a version share its directory: replacing one by another is said, and asked.
-    $oldFile = Join-Path $dest 'VERSION'; $newFile = Join-Path $Work "$Dir\VERSION"
-    if ((Test-Path -LiteralPath $oldFile) -and (Test-Path -LiteralPath $newFile)) {
-        $old = @(Get-Content -LiteralPath $oldFile -TotalCount 1)[0]
-        $new = @(Get-Content -LiteralPath $newFile -TotalCount 1)[0]
-        if ($old -ne $new) {
-            if (-not $Force) { Fail "$V is installed as $($old): -Force replaces it by $new" }
-            Say "$old replaced by $new"
-        }
-    }
+    if (Test-Path -LiteralPath $dest) { Say "$V is installed already: replaced by the same build" }
     $wasCurrent = (Get-CurrentVersion) -eq $V
     if (Test-Path -LiteralPath $dest) {
         if ($wasCurrent) { Convert-Bin; Remove-Junction $Link }
