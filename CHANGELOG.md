@@ -19,6 +19,9 @@ What the next published build brings, gathered here until it is cut.
   manifests give the build in the version (`1.0.0-rc.2+b36`); the Debian packages install
   under `/usr/lib/koloq/<version>+b<N>` (Debian version `1.0.0~rc.2+b36`, `.` for `+` in the
   files' names), the Alpine ones too (apk version `1.0.0_rc2_p36`).
+  A path written by hand to `~/.koloq/toolchains/<version>/...` (the VS Code extension's
+  `koloq.cliPath`, a script) names the renamed directory no longer: write
+  `~/.koloq/bin`, or the build's full name.
 - **Names left from before the rename, renamed; no behaviour change**: the parameter of
   `kqp.read` and `kqp.verify` is `kqp_file`; the receiver of the standard extensions of
   arrays and maps is `kq_array` and `kq_map`; the compiler's helper types are `__kq_funcobj`,
