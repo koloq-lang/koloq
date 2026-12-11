@@ -859,11 +859,28 @@ static int kqvm_vm_spawn_options(kqvm_vm_t* vm, const kqvm_slot_t* slot, const u
     return 1;
 }
 
-uint64_t kqvm_vm_vtable_index(kqvm_vm_t* vm, kqvm_type_id_t class_id) {
-    for (size_t i = 0; i < vm->vtable_count; i++) {
-        if (vm->vtables[i].class_id == class_id) return (uint64_t)i + 1u;
+static void kqvm_vm_vtable_drop(kqvm_vm_vtable_t* t) {
+    for (uint32_t s = 0; s < t->secondary_count; s++) {
+        pal_free(t->secondaries[s].fns);
+        pal_free(t->secondaries[s].shifts);
+        pal_free(t->secondaries[s].self_types);
     }
+    pal_free(t->secondaries);
+    pal_free(t->fns);
+    memset(t, 0, sizeof *t);   /* class_id 0: no class's */
+}
+
+uint64_t kqvm_vm_vtable_index(kqvm_vm_t* vm, kqvm_type_id_t class_id) {
     kqvm_cpu_t* cpu = vm->cpu;
+    const kqvm_type_desc_t* desc = kqvm_rtti_get(cpu->rtti, class_id);
+    uint32_t generation = desc != NULL ? desc->generation : 0;
+    for (size_t i = 0; i < vm->vtable_count; i++) {
+        if (vm->vtables[i].class_id == class_id) {
+            if (vm->vtables[i].type_generation == generation) return (uint64_t)i + 1u;
+            kqvm_vm_vtable_drop(&vm->vtables[i]);   /* the class an unloaded library left: no object of it lives */
+            break;
+        }
+    }
     uint32_t slot_count = 0;
     uint32_t* slots = kqvm_rtti_virtual_method_slots(cpu->rtti, class_id, &slot_count);
     const kqvm_fn_t** fns = (const kqvm_fn_t**)pal_alloc((slot_count > 0 ? slot_count : 1u) * sizeof(const kqvm_fn_t*));
@@ -892,6 +909,7 @@ uint64_t kqvm_vm_vtable_index(kqvm_vm_t* vm, kqvm_type_id_t class_id) {
         vm->vtables = n; vm->vtable_cap = cap;
     }
     vm->vtables[vm->vtable_count].class_id = class_id;
+    vm->vtables[vm->vtable_count].type_generation = generation;
     vm->vtables[vm->vtable_count].fns = fns;
     vm->vtables[vm->vtable_count].count = slot_count;
     vm->vtables[vm->vtable_count].secondaries = NULL;

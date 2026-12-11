@@ -133,10 +133,12 @@ to its format (`doc/format/kqd.md`); this section defines what the program obser
 5. A program, with every library it loads, holds at most 1,048,576 types (a type id is 32
    bits; `kqvm --type-table` sets a smaller table). A library whose types do not fit is
    refused when it is loaded (`no room left in the program's type table`). An unloaded
-   library's types keep their place, since an object of one may outlive it; a library loaded
-   later takes up again the ones it shares -- the standard library's, the function types, the
-   arrays, tuples and variants -- rather than new entries: only a library's own types take
-   new ones. *(tested by `vm/dynlib_type_table_full`, `vm/dynlib_types_taken_up_after_unload`)*
+   library's types keep their place while a value of one of them lives; once none does, their
+   place is freed for the libraries loaded later, and a `TypeInfo` kept of one of them then
+   names no type. A library loaded later takes up again the types it shares -- the standard
+   library's, the function types, the arrays, tuples and variants -- rather than new entries:
+   only a library's own types take new ones. *(tested by `vm/dynlib_type_table_full`,
+   `vm/dynlib_types_taken_up_after_unload`, `vm/dynlib_type_ranges_freed`)*
 
 ## 12.7 The standard library across 1.x
 

@@ -192,6 +192,18 @@ static inline void kqvm_frozen_note_reached(kqvm_frozen_region_t* region, uint64
 /* A place outside every heap takes (`delta` 1) or lets go of (-1) the frozen value at `addr`:
  * its block is held meanwhile, whatever the collections reach. Nothing when `addr` is not in a
  * block. */
+/* The current epoch of the release (0 without a region): an unloaded library's range is retired in it. */
+static inline uint64_t kqvm_frozen_epoch_now(const kqvm_frozen_region_t* region) {
+    if (region == NULL || region->size == 0) {
+        return 0;
+    }
+#if defined(_MSC_VER)
+    return *(volatile const uint64_t*)&region->epoch;
+#else
+    return __atomic_load_n(&region->epoch, __ATOMIC_SEQ_CST);
+#endif
+}
+
 /* The epoch a copy notes the types it makes in (rtti.h, kqvm_rtti_census_note): the current one's low
  * 32 bits; 0 without a region (no release cycle, nothing noted). */
 static inline uint32_t kqvm_frozen_census_epoch(const kqvm_frozen_region_t* region) {

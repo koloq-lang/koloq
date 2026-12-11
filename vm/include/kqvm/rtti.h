@@ -523,6 +523,29 @@ static inline int kqvm_rtti_census_follows(const kqvm_rtti_table_t* rtti, kqvm_t
     return i >= rtti->frozen_used && i < KQVM_RTTI_COMMITTED(rtti);
 }
 
+/* A type id as a value of `lang.rtti` (TypeInfo._id, FieldInfo and MethodInfo._owner_id): the
+ * generation of an imported entry freed and taken again in the high 32 bits -- 0 until it is, the
+ * value then the id itself -- so that a value kept from before names no other type (doc/vm/dev/17). */
+static inline uint64_t kqvm_rtti_id_value(const kqvm_rtti_table_t* rtti, uint64_t id) {
+    if (id > UINT32_MAX || !kqvm_rtti_census_follows(rtti, (kqvm_type_id_t)id)) {
+        return id;
+    }
+    uint32_t generation = rtti->entries[(size_t)id - KQVM_USER_TYPE_ID_START].generation;
+    return generation == 0 ? id : ((uint64_t)generation << 32) | id;
+}
+
+/* The type a `lang.rtti` value names: its low 32 bits; for an imported entry whose generation is not
+ * the one the value carries -- freed since, perhaps another type now --, an id past the table, which
+ * every getter answers as no type (as the natives' NOT_FOUND). */
+static inline kqvm_type_id_t kqvm_rtti_value_id(const kqvm_rtti_table_t* rtti, uint64_t v) {
+    kqvm_type_id_t id = (kqvm_type_id_t)v;
+    if (!kqvm_rtti_census_follows(rtti, id)) {
+        return id;
+    }
+    uint32_t generation = rtti->entries[(size_t)id - KQVM_USER_TYPE_ID_START].generation;
+    return (uint32_t)(v >> 32) == generation ? id : (kqvm_type_id_t)UINT32_MAX;
+}
+
 /* Gives entries [0, count) (at most `capacity`) and their facts memory to write to, before a
  * writer fills them in place (a `.kqd` import). 1, or 0 when the system is out of memory. */
 int kqvm_rtti_commit(kqvm_rtti_table_t* table, size_t count);
