@@ -22,6 +22,10 @@ What the next published build brings, gathered here until it is cut.
   `koloq-doc` already did, and so does the `cli` module. `kqdis` refuses an unknown option
   (status 2) instead of reading it as a file; `kqvm-confine` names an unknown option as
   such, not as one that needs a value.
+- **`global.` reaches a field**: `global.p.x` reads and writes a field of the module's
+  variable `p` past a local, a parameter or a field of the same name (`global.p.x = v`,
+  `global.b.items[1] += 1`), as `global.a[0]` already did for an element; the compiler
+  refused the write and did not find the read.
 
 ## 1.0.0-rc.1
 

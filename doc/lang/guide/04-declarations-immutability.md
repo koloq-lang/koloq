@@ -231,6 +231,8 @@ fn f() -> int32 {
 }
 ```
 
-The `global` qualifier reaches a global symbol even when shadowed by a local one. Inside
+The `global` qualifier reaches a global symbol even when shadowed by a local one, and what
+follows it reads or writes through that global: `global.origin.x = 0` changes a field of the
+global `origin`, `global.items[0] = 1` an element of the global `items`. Inside
 classes, `self` and `super` reach class and parent members respectively (see
 [Inheritance](33-inheritance.md)).
