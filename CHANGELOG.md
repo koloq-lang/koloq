@@ -9,6 +9,10 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **koloq-repl links its entries faster**: the static libraries an entry links in (`base`,
+  `actor`, `io`...) are read and decoded once for the session, each link taking a copy, and
+  whether `kqc` compiled one is found once. About 14 % fewer instructions over a session of
+  160 entries.
 - **koloq-repl reads what its entries import once**: the implicit modules, the modules the
   session imports and its earlier entries are analysed once and kept; each entry is analysed
   in a copy of that analysis, where each one read every library again. About 23 % fewer
