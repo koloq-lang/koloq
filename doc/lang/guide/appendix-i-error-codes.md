@@ -911,7 +911,7 @@ An operator is applied to values whose types it does not accept: arithmetic on a
 - `` A value of 'T' has the text its constraints give, and they give none: constrain it `<T isfrom root.Printable>` to write it `` — `"{x}"` or `cast<string>(x)` of a value of a type parameter that is neither `isfrom Printable` nor constrained by `is`, in any generic body, where the generic is written (spec 15.9 rule 8)
 - `Invalid format specifier 'q' (appendix D)` — a specifier the format tags do not have ([Appendix D](appendix-d-format-specifiers.md)).
 - `Format specifier 'x' does not apply to a value of type 'string' (appendix D)`
-- `` Invalid type for 'in' operation: an array of variants is not searched, a variant is compared with no operator (look at each element with `is` and a cast) ``
+- `Invalid type for 'in' operation: in an array of variants, what is looked for is a variant of its type or a value of one of its member types, not converted` — `k in xs`, `k` an `int8` and `xs` an `array<variant<int32, string>>`: give `k` the member's type first (`cast<int32>(k) in xs`).
 - `` The branches of `?:` have no common type: give them the same type `` — two numbers of types that have no common type, as `int32` and `uint64`.
 - `The right of a type test is a type, not a value` — `n is m` where `m` is a variable.
 

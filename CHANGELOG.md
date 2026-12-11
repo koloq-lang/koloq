@@ -22,6 +22,10 @@ What the next published build brings, gathered here until it is cut.
   `koloq-doc` already did, and so does the `cli` module. `kqdis` refuses an unknown option
   (status 2) instead of reading it as a file; `kqvm-confine` names an unknown option as
   such, not as one that needs a value.
+- **`in` searches an array of variants**: `x in a`, `a` an array of variants, is true when an
+  element is equal to `x` as `==` compares two variants; `x` is a variant of that type or a
+  value of one of its member types, not converted (an `int8` is not looked for among `int32`
+  members). It was refused (`KQC-E210`).
 
 ## 1.0.0-rc.1
 

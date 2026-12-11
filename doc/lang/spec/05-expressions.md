@@ -233,11 +233,13 @@ by probe programs, and a shift keeps the type of its left operand
 
 1. `x in a` is true when an element of the array or list `a` is equal to `x` (5.5): a
    number is converted as a comparison converts it, a tuple written takes the type of the
-   elements, and a class needs an `==`. An array of variants is not searched: a variant
-   takes part in no operation, and `x in a` is a compile-time error (`KQC-E210`); look at
-   each element with `is` and a cast. *(tested by
-   `native_fixes__in_converts_what_is_looked_for`, `maps__array_of_variants_not_searched`
-   (tests/lang/regression))*
+   elements, and a class needs an `==`. In an array of variants, `x` is a variant of that
+   type, or a value of one of its member types exactly, never converted (a literal goes in
+   as it goes into the variant): `x in a` is true when an element is equal to `x` as `==`
+   compares two variants -- the same member, the same value. A value of another type is a
+   compile-time error (`KQC-E210`). *(tested by
+   `native_fixes__in_converts_what_is_looked_for`, `maps__an_array_of_variants_is_searched`,
+   `maps__in_variants_is_not_converted` (tests/lang/regression))*
 2. `x in s`, for a string `s`, is true when `s` holds the character `x`. `x` must be of
    type `char`: a literal, a constant or a variable. *(decision L5; tested by
    `tests/lang/core/programs/in_operator.kq`, `vmlang/295_char_constant_and_typedef_unary`)*
