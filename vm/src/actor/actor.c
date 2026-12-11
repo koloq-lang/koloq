@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "kqvm/debug.h"
+#include "kqvm/profile.h"
 #include "kqvm/pal.h"
 
 /* An actor's heap given back: first out of the frozen region's list of the CPUs a cycle waits
@@ -1460,10 +1461,15 @@ static void kqvm_actor_reply_wait(kqvm_actor_registry_t* reg, uint64_t deadline_
         pal_mutex_unlock(reg->mutex);
         kqvm_det_wait(reg, deadline_ns);
         pal_mutex_lock(reg->mutex);
-    } else if (deadline_ns == 0) {
-        pal_cond_wait(reg->reply_cond, reg->mutex);
     } else {
-        pal_cond_timedwait(reg->reply_cond, reg->mutex, deadline_ns);
+        /* a blocked thread runs no instruction: the profiler marks the wait (KQVM_PROFILE_WAIT_BEGIN) */
+        uint64_t prof_began = KQVM_PROFILE_WAIT_BEGIN();
+        if (deadline_ns == 0) {
+            pal_cond_wait(reg->reply_cond, reg->mutex);
+        } else {
+            pal_cond_timedwait(reg->reply_cond, reg->mutex, deadline_ns);
+        }
+        KQVM_PROFILE_WAIT_END(prof_began);
     }
 }
 

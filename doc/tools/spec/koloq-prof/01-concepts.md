@@ -82,11 +82,18 @@ From the calling context tree (3.2):
    thread's CPU time is counted in the system's ticks (about 15.6 ms): a native's split
    there is coarser. Instrumented, a native has no wait frame: `--native-cpu` measures its
    CPU time.
-3. A collection is a frame `[gc young]`, `[gc mature]`, `[gc old]`, `[gc full]` or
+3. A thread that blocks for a reply outside a native (the root's `await` of an actor, a
+   call) runs no instruction: the interval is a frame `[wait reply]` above the function that
+   waits, sampled or instrumented, with the same rules as a native's wait -- in its callers'
+   inclusive time, not in any self+nat time nor in the table by self time, in the head's
+   total waited: a function that awaits its workers does not look busy.
+4. A collection is a frame `[gc young]`, `[gc mature]`, `[gc old]`, `[gc full]` or
    `[gc compact]` above what triggered it.
 
 *(tested by `P/report: a collection as a frame`, `P/report: a native as a frame, named from the
-catalog`, `P/wait: the sleep under its native, named`, `P/wait: out of time_sleep's self+nat`)*
+catalog`, `P/wait: the sleep under its native, named`, `P/wait: out of time_sleep's self+nat`,
+`P/wait reply: under main, named`, `P/wait reply: out of main's self (under 50 ms of the wait)`,
+`P/wait reply: a frame when instrumented`)*
 
 ## 1.6 Threads and actors
 

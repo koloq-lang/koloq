@@ -82,7 +82,8 @@ koloq-prof report [--top <n>] [--sort incl|self|instructions|alloc] [--focus <fu
    - the head: the program, the VM's version, the platform, the mode (with its period when
      sampled), the wall time, the total counted (1.4), the instructions and calls counted
      (samples when sampled), the call contexts and functions;
-     when sampled, the time natives waited (1.5) and its share of the total;
+     the time waited (1.5: a native's waits when sampled, the VM's waits for a reply) and its
+     share of the total;
    - **the threads**: per thread the time charged to it, its CPU time, its runs, its calls
      (samples);
    - **the functions**, by inclusive time then by self time, `--top <n>` of them (25; 0:
