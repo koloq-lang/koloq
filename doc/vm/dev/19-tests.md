@@ -360,6 +360,10 @@ each tool checks the exit codes, and compares the outputs when it compares two V
   A, at each round): a drift of the machine weighs on both sides. It reports, per program,
   the median of the time, of the cycles and of the retired instructions when the platform
   gives them (`/usr/bin/time -l` on macOS), and the spread of each side.
+- **`bench/run_bench.py`** measures one C VM (built with `make`'s file list, or `--kqvm`) on
+  the `bench_*` programs: the minimum and median of several runs, each program's exit code
+  (its result) checked; the latency of an actor message, the pause of the collector and of
+  the compaction; with `--compare-python`, the pairs of `compare/` against CPython.
 - `ab_compare.py` and `profile_real.py` reuse the build functions of
   `bench/run_bench.py`.
 - The programs are in `bench/programs/` (`bench_fib`, `bench_gc`, `bench_actor_ping`,

@@ -170,8 +170,7 @@ def real_load(name, build_dir):
         return Load(tool_kqx("kqdis"), ["--heap-size", "512M"],
                     lambda out: [str(target), "-o", str(out / "out.kqa")], result="out.kqa")
     if name == "real_kqa":
-        # kqa on the .kqa corpus, twelve passes (one is dominated by start-up:
-        # run_toolchain_bench.py, KQA_PASSES): lexing text, symbol tables.
+        # kqa on the .kqa corpus, twelve passes (one is dominated by start-up): lexing text, symbol tables.
         srcs = []
         for d in ("tests/vm/kqa/programs",):
             srcs += sorted(str(p) for p in (REPO / d).glob("*.kqa"))

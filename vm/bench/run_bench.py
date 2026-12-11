@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
 """
-Throughput benchmark: C99 `kqvm` vs. the Python reference VM.
+Throughput benchmark of the C99 `kqvm`.
 
 Every runtime feature has a cost on the hot paths (GC barriers, actor
 scheduling, blocking-region checks, ...). Re-run this after a change
-that touches one to see what it costs: this script exists so that the
-measurement has a real, comparable baseline to start from instead of
-being invented cold.
+that touches one to see what it costs. To compare two builds of the VM
+(a revision against the working tree), use ab_compare.py, which runs the
+same programs on both alternately.
 
 What it measures: wall-clock time to run each programs/bench_* file to
-completion, on both VMs, several times, reporting min and median.
+completion, several times, reporting min and median.
 Benchmarks are either hand-written KQA (bench_*.kqa, assembled+linked
 via kqa/kql -- isolate one specific opcode family/dispatch pattern
 each) or real Koloq source (bench_*.kq, compiled via kqc -- goes
 through the real compiler's own register allocation, so it's the more
 representative "is this VM fast enough to actually use" number;
-bench_fib.kq in particular is a deeply recursive, call-heavy program,
-the single most common complaint pattern against the Python VM). Exit
-codes are cross-checked between the two VMs on every run (a
-correctness regression is a louder problem than a speed one, and this
-script would otherwise happily report a "fast" but wrong build).
+bench_fib.kq in particular is a deeply recursive, call-heavy program).
+Each program's exit code is its result, checked against the expected one
+on every run (a correctness regression is a louder problem than a speed
+one, and this script would otherwise happily report a "fast" but wrong
+build).
 
 Usage (from anywhere; paths are resolved relative to this file):
     # with the Koloq environment active (kqa/kql/kqvm on PATH):
@@ -69,8 +69,8 @@ def load_makefile_sources_and_ldflags():
     sources = ["src/main.c"] + var_values["PAL_SRC"] + var_values["CORE_SRC"]
     return sources, var_values["LDFLAGS"], var_values["KQVM_EXTERN_CFLAGS"]
 
-# name -> (extra CLI args for BOTH VMs, e.g. a bigger heap for the array
-# benchmark's growth path; both default to a 1 MiB heap otherwise).
+# name -> extra kqvm arguments (e.g. a bigger heap for a benchmark's growth
+# path; the VM's default heap otherwise).
 BENCHMARKS = {
     "bench_fib": [],
     # Two more benchmark dimensions: actor message round-trip
@@ -84,13 +84,20 @@ BENCHMARKS = {
     "bench_gc": [],
 }
 
+# name -> the exit code its main returns: the program's result, so a wrong
+# one is a wrong run, whatever its time.
+EXPECTED_EXIT = {
+    "bench_fib": 66,          # fib(27) % 256
+    "bench_actor_ping": 252,
+    "bench_gc": 61,
+}
+
 # Kept in sync with bench_actor_ping.kq's own loop bound.
 ACTOR_PING_COUNT = 3000
 
 # --compare-python: the same program written once in Koloq (programs/compare/cmp_<x>.kq, its
 # `__N__` substituted at compile time) and once natively for CPython
-# (programs/compare/cmp_<x>.py). Unlike BENCHMARKS above -- the same .kqx on
-# both VMs -- this measures against the yardstick the track is held to:
+# (programs/compare/cmp_<x>.py). This measures against the yardstick the track is held to:
 # kqvm / native python, < 1.0 on every element. Sizes chosen so CPython takes
 # ~0.1-0.7s each; each run passes --heap-size 512M (string/map need it).
 COMPARE_DIR = PROGRAMS_DIR / "compare"
@@ -133,10 +140,9 @@ def die(msg):
 # slower on BOTH sides (fib 25.5ms -> 110.7ms for kqvm, 28.1ms -> 119.0ms for
 # CPython) because an unrelated application was using half the CPU. The RATIOS
 # survived -- which is exactly why it is dangerous: the table looks plausible,
-# and only the absolute columns (the timings themselves, the ratio against
-# the `kqvm` on PATH, and the per-message latency) are silently
-# wrong. Twice the same day a loaded measurement nearly got recorded as a
-# regression.
+# and only the absolute columns (the timings themselves and the per-message
+# latency) are silently wrong. Twice the same day a loaded measurement
+# nearly got recorded as a regression.
 #
 # So this refuses to run rather than letting a human notice. The load is
 # sampled BEFORE and AFTER, because a job that starts halfway through is the
@@ -176,14 +182,14 @@ def check_machine_is_idle(allow_loaded, when):
         "Absolute timings taken here would be wrong by a factor of 3-4 while still "
         "LOOKING plausible, because contention scales both sides alike.\n"
         "Close what is running and re-run, or pass --allow-loaded if you only need "
-        "the kqvm/python RATIOS and will not quote the milliseconds.")
+        "the RATIOS and will not quote the milliseconds.")
 
 
 def check_toolchain():
-    for tool in ("kqa", "kql", "kqc", "kqvm"):
+    for tool in ("kqa", "kql", "kqc"):
         if shutil.which(tool) is None:
             die(
-                f"'{tool}' not found on PATH. Source the Koloq Python toolchain "
+                f"'{tool}' not found on PATH. Activate the Koloq development "
                 "environment first (see this script's own docstring)."
             )
 
@@ -358,34 +364,24 @@ def main():
     else:
         print(f"Building C99 kqvm ({args.c99_cflags})...")
         c99_bin = build_c99_binary(build_dir, args.c99_cflags)
-    # The reference VM, by its path: under Windows the C VM's own kqvm.exe can be on
-    # PATH too, and a C VM measured against itself would read as a 1x speedup.
-    ref_kqvm = shutil.which("kqvm")
-    if os.path.realpath(ref_kqvm) == os.path.realpath(c99_bin):
-        die(f"the 'kqvm' on PATH is the C99 VM itself ({ref_kqvm}), not a second VM to compare with")
-    print(f"Reference VM: {ref_kqvm}")
 
     rows = []
-    gc_stdout = {}
+    gc_stdout = ""
     for name, extra_args in BENCHMARKS.items():
         print(f"Building {name}...")
         kqx = build_kqx(name, build_dir)
 
-        py_times, py_exit, py_stdout = timed_runs([ref_kqvm] + extra_args + [str(kqx)], args.runs)
-        c99_times, c99_exit, c99_stdout = timed_runs([str(c99_bin)] + extra_args + [str(kqx)], args.runs)
+        times, exit_code, stdout = timed_runs([str(c99_bin)] + extra_args + [str(kqx)], args.runs)
 
-        if py_exit != c99_exit:
+        if exit_code != EXPECTED_EXIT[name]:
             die(
-                f"{name}: exit code mismatch -- Python VM={py_exit}, C99 VM={c99_exit}. "
+                f"{name}: exit code {exit_code}, expected {EXPECTED_EXIT[name]}. "
                 "This is a correctness regression, not a speed measurement."
             )
 
-        py_min, py_med = min(py_times), statistics.median(py_times)
-        c99_min, c99_med = min(c99_times), statistics.median(c99_times)
-        rows.append((name, py_min, py_med, c99_min, c99_med, py_exit))
+        rows.append((name, min(times), statistics.median(times), exit_code))
         if name == "bench_gc":
-            gc_stdout["py"] = py_stdout
-            gc_stdout["c99"] = c99_stdout
+            gc_stdout = stdout
 
     cmp_rows = []
     if args.compare_python:
@@ -453,14 +449,10 @@ def main():
         print(f"(CPython {sys.version.split()[0]}; each timing is the best of {min(args.runs, 3)} runs)")
 
     print()
-    print(f"{'benchmark':<14} {'py min':>10} {'py med':>10} {'c99 min':>10} {'c99 med':>10} {'speedup (min)':>14} {'exit':>6}")
-    print("-" * 80)
-    for name, py_min, py_med, c99_min, c99_med, exit_code in rows:
-        speedup = py_min / c99_min if c99_min > 0 else float("inf")
-        print(
-            f"{name:<14} {fmt(py_min):>10} {fmt(py_med):>10} {fmt(c99_min):>10} "
-            f"{fmt(c99_med):>10} {speedup:>13.1f}x {exit_code:>6}"
-        )
+    print(f"{'benchmark':<18} {'min':>10} {'med':>10} {'exit':>6}")
+    print("-" * 47)
+    for name, t_min, t_med, exit_code in rows:
+        print(f"{name:<18} {fmt(t_min):>10} {fmt(t_med):>10} {exit_code:>6}")
     print()
     built = f"the given {c99_bin.name}, not rebuilt" if args.kqvm else f"built with {args.c99_cflags}"
     print(f"(C99 {built}; each timing is {args.runs} runs; "
@@ -471,29 +463,25 @@ def main():
     # latency.
     actor_row = next((r for r in rows if r[0] == "bench_actor_ping"), None)
     if actor_row is not None:
-        _, py_min, _, c99_min, _, _ = actor_row
         n = ACTOR_PING_COUNT
         print()
         print(f"Actor message round-trip latency ({n} synchronous send-schedule-dispatch-reply calls):")
-        print(f"  Python VM: {fmt_latency(py_min / n)}/msg   C99 VM: {fmt_latency(c99_min / n)}/msg")
+        print(f"  {fmt_latency(actor_row[1] / n)}/msg")
 
     # bench_gc's own row above is wall-clock throughput under sustained
     # allocation pressure; the VM's own gc_time_total (printed by the
     # program itself, read back here) is the actual measured PAUSE time,
     # not a wall-clock proxy.
-    if gc_stdout:
+    m = re.search(r"^gc_time_total=(\S+)$", gc_stdout, re.MULTILINE)
+    if m:
         print()
         print("GC pause time (lang.gc.stats().gc_time_total, VM-measured, not wall-clock):")
-        for label, key in (("Python VM", "py"), ("C99 VM", "c99")):
-            m = re.search(r"^gc_time_total=(\S+)$", gc_stdout.get(key, ""), re.MULTILINE)
-            if m:
-                print(f"  {label}: {float(m.group(1)) * 1000:.2f}ms total")
+        print(f"  {float(m.group(1)) * 1000:.2f}ms total")
 
     # The compaction programs report the GC pause with and without
-    # compaction, so they run here with the rest, on the C VM only: neither
-    # has a reference counterpart (the Python VM's collector does not slide).
+    # compaction.
     print()
-    print("Compaction (C99 VM only -- the reference collector does not compact):")
+    print("Compaction:")
     for prog, what in (("bench_compact_pause", "pause: full collection vs compaction of the same heap"),
                        ("bench_frag_actor", "fragmentation: a long-running actor with churn")):
         print(f"  {what}")
