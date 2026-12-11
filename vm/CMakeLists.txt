@@ -398,10 +398,12 @@ target_link_libraries(kqvm-prof PRIVATE kqvm_core_prof)
 
 # Windows: the launcher copied under each VM-hosted tool's name (kqdis.exe,
 # kqa.exe, ..., koloq-dap.exe); POSIX builds koloq_launcher_posix.c (Makefile).
-# Standalone: no VM code, kernel32 only. See src/launcher/koloq_launcher_win32.c.
+# Standalone: no VM code, kernel32 and advapi32 (a secret file's security). See
+# src/launcher/koloq_launcher_win32.c.
 if(WIN32)
   add_executable(koloq-launcher src/launcher/koloq_launcher_win32.c)
   target_compile_definitions(koloq-launcher PRIVATE UNICODE _UNICODE)
+  target_link_libraries(koloq-launcher PRIVATE advapi32)
 
   # kqvm-confine.exe: starts kqvm confined, a job object and an AppContainer
   # (doc/tools/spec/kqvm-confine.md). Standalone: no VM code, the system's calls only.

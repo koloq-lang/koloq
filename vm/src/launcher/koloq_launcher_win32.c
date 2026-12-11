@@ -37,10 +37,17 @@
  *   vm_from_path=1      the VM is the PATH's only (`kqapp` spec 3.1 rule 1); none:
  *                       `<program>: no kqvm on PATH: ...`, status 127
  *   app=<name version>  what the messages name
+ *   abi=<identity>      the program's ABI identity, as `kqvm --abi` prints it: another
+ *                       runtime's (`--version` for a VM without `--abi`) runs it only when
+ *                       `kqvm --accepts-abi <identity>` says so; else `built for ...: kqapp
+ *                       update <name>`, status 1, before anything else -- the POSIX
+ *                       launcher's check
+ *   built_for=<identity> the identity that message shows (the package's, with its prefix)
  *   unset=NAME          removed from the environment
  *   env=NAME=VALUE      set (the installation's values win over the caller's)
  *   secret=NAME=REF     when NAME is not set: from `env:OTHER`; `file:PATH` (the file, one
- *                       final line ending taken off; `~/` is %USERPROFILE%); `command:CMD`
+ *                       final line ending taken off; `~/` is %USERPROFILE%), refused when it is
+ *                       readable by others (nl_open_to_others); `command:CMD`
  *                       (its standard output, one final line ending taken off, run by
  *                       `cmd /d /s /c` alone, its standard input closed). A failure names
  *                       the variable and the form only, never a value, and ends with 1.
@@ -58,15 +65,18 @@
  * a kill-on-close job, so killing the launcher kills the VM too -- a test
  * harness timing out a tool must not leave the VM running.
  *
- * Standalone on purpose: no PAL, no VM code, only kernel32. Built on Windows only.
+ * Standalone on purpose: no PAL, no VM code, only kernel32 and advapi32 (a file's security).
+ * Built on Windows only.
  */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <aclapi.h>
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
 #include <wctype.h>
 
@@ -141,6 +151,8 @@ typedef struct {
     wchar_t vm_args[NL_MAX];
     wchar_t kqx[NL_MAX];
     wchar_t app[512];
+    wchar_t abi[256];
+    wchar_t built_for[256];
     int vm_from_path;
     wchar_t* entries[NL_MAX_ENTRIES]; /* "key=value" of unset, env, secret, default, require, type */
     int entry_count;
@@ -201,6 +213,12 @@ static int nl_read_config(const wchar_t* path, nl_config_t* cfg) {
         } else if (wcscmp(w, L"app") == 0) {
             dst = cfg->app;
             cap = 512;
+        } else if (wcscmp(w, L"abi") == 0) {
+            dst = cfg->abi;
+            cap = 256;
+        } else if (wcscmp(w, L"built_for") == 0) {
+            dst = cfg->built_for;
+            cap = 256;
         } else if (wcscmp(w, L"vm_from_path") == 0) {
             cfg->vm_from_path = wcscmp(value, L"1") == 0;
         } else if (nl_is_entry(w) && cfg->entry_count < NL_MAX_ENTRIES) {
@@ -328,6 +346,44 @@ static char* nl_run_command(const wchar_t* command, size_t* len, DWORD* status) 
     return bytes;
 }
 
+/* Whether the file at `path` can be read by others than its owner: no DACL (every right to
+ * everyone), or an allow entry that gives the reading of its data to Everyone, Users or
+ * Authenticated Users -- the Windows reading of the POSIX launcher's "readable by others". 0
+ * when its security cannot be read: reading the file then says what is wrong. */
+static int nl_open_to_others(const wchar_t* path) {
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) !=
+        ERROR_SUCCESS) {
+        return 0;
+    }
+    int open = dacl == NULL;
+    static const WELL_KNOWN_SID_TYPE others[] = {WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid};
+    BYTE sids[3][SECURITY_MAX_SID_SIZE];
+    for (int k = 0; k < 3; k++) {
+        DWORD size = SECURITY_MAX_SID_SIZE;
+        if (!CreateWellKnownSid(others[k], NULL, sids[k], &size)) {
+            sids[k][0] = 0; /* never equal to a real SID's revision */
+        }
+    }
+    for (DWORD i = 0; !open && dacl != NULL && i < dacl->AceCount; i++) {
+        ACE_HEADER* ace = NULL;
+        if (!GetAce(dacl, i, (LPVOID*)&ace) || ace->AceType != ACCESS_ALLOWED_ACE_TYPE ||
+            (ace->AceFlags & INHERIT_ONLY_ACE) != 0) {
+            continue;
+        }
+        ACCESS_ALLOWED_ACE* allow = (ACCESS_ALLOWED_ACE*)ace;
+        if ((allow->Mask & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL)) == 0) {
+            continue;
+        }
+        for (int k = 0; k < 3 && !open; k++) {
+            open = sids[k][0] != 0 && EqualSid((PSID)&allow->SidStart, (PSID)sids[k]);
+        }
+    }
+    LocalFree(sd);
+    return open;
+}
+
 static int nl_secret_missing(const wchar_t* app, const wchar_t* name, const wchar_t* why) {
     fwprintf(stderr, L"%ls: %ls (secret) not found: not in the environment, and %ls\n", app, name, why);
     return 0;
@@ -366,6 +422,11 @@ static int nl_secret(const wchar_t* app, const wchar_t* name, const wchar_t* ref
             }
         } else {
             wcscpy_s(path, NL_MAX, rest);
+        }
+        if (nl_open_to_others(path)) {
+            return nl_secret_missing(app, name,
+                                     L"the file of its reference is readable by others (it must be readable by its "
+                                     L"owner only, as with icacls <file> /inheritance:r /grant:r %USERNAME%:R)");
         }
         char* bytes = nl_read_file(path, &len);
         int ok = bytes != NULL;
@@ -483,6 +544,102 @@ static BOOL WINAPI nl_ignore_ctrl(DWORD type) {
     return TRUE; /* the VM, on the same console, handles it */
 }
 
+/* Runs `"<vm>" <args>`, its standard input and error NUL: its status, and the first line of its
+ * standard output in `line` (capacity `cap`, "" when there is none). 1 when it cannot start. */
+static DWORD nl_vm_answer(const wchar_t* vm, const wchar_t* args, wchar_t* line, size_t cap) {
+    line[0] = L'\0';
+    static wchar_t cmd[NL_MAX];
+    if (swprintf(cmd, NL_MAX, L"\"%ls\" %ls", vm, args) < 0) {
+        return 1;
+    }
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE out_r, out_w;
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, 0, NULL);
+    if (nul == INVALID_HANDLE_VALUE) {
+        return 1;
+    }
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+        CloseHandle(nul);
+        return 1;
+    }
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = out_w;
+    si.hStdError = nul;
+    PROCESS_INFORMATION pi;
+    BOOL started = CreateProcessW(vm, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    CloseHandle(out_w);
+    CloseHandle(nul);
+    if (!started) {
+        CloseHandle(out_r);
+        return 1;
+    }
+    char bytes[1024];
+    size_t n = 0;
+    DWORD got = 0;
+    while (n < sizeof bytes - 1 && ReadFile(out_r, bytes + n, (DWORD)(sizeof bytes - 1 - n), &got, NULL) && got > 0) {
+        n += got;
+    }
+    CloseHandle(out_r);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD status = 1;
+    GetExitCodeProcess(pi.hProcess, &status);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    bytes[n] = '\0';
+    char* end = strpbrk(bytes, "\r\n");
+    if (end != NULL) {
+        *end = '\0';
+    }
+    if (MultiByteToWideChar(CP_UTF8, 0, bytes, -1, line, (int)cap) == 0) {
+        line[0] = L'\0';
+    }
+    return status;
+}
+
+/* The program's ABI identity (`abi=`) against the runtime's, as the POSIX launcher checks it:
+ * the same identity, or one the VM accepts (`--accepts-abi`, its own rule). 0 when the program
+ * must not start, its message written. */
+static int nl_abi_ok(const nl_config_t* cfg, const wchar_t* vm) {
+    static wchar_t here[256];
+    if (nl_vm_answer(vm, L"--abi", here, 256) != 0 || here[0] == L'\0') {
+        /* A VM from before `--abi`: `kqvm <version> ...`, the version without build metadata. */
+        static wchar_t version[256];
+        here[0] = L'\0';
+        if (nl_vm_answer(vm, L"--version", version, 256) == 0) {
+            wchar_t* v = wcschr(version, L' ');
+            if (v != NULL) {
+                v++;
+                v[wcscspn(v, L" +")] = L'\0';
+                wcscpy_s(here, 256, v);
+            }
+        }
+    }
+    if (wcscmp(here, cfg->abi) == 0) {
+        return 1;
+    }
+    static wchar_t args[300], ignored[16];
+    if (swprintf(args, 300, L"--accepts-abi \"%ls\"", cfg->abi) >= 0 && nl_vm_answer(vm, args, ignored, 16) == 0) {
+        return 1;
+    }
+    /* The message's prefix is the one `built_for` puts before the identity. */
+    const wchar_t* built = cfg->built_for[0] != L'\0' ? cfg->built_for : cfg->abi;
+    size_t bl = wcslen(built), al = wcslen(cfg->abi);
+    size_t prefix = (bl >= al && wcscmp(built + bl - al, cfg->abi) == 0) ? bl - al : 0;
+    wchar_t name[512];
+    const wchar_t* app = cfg->app[0] != L'\0' ? cfg->app : g_name;
+    wcscpy_s(name, 512, app);
+    name[wcscspn(name, L" ")] = L'\0';
+    fwprintf(stderr, L"%ls: built for %ls, this runtime is %.*ls%ls: kqapp update %ls\n", app, built, (int)prefix,
+             built, here, name);
+    return 0;
+}
+
 static int nl_absolute(const wchar_t* p) {
     return (p[0] != L'\0' && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/')) || (p[0] == L'\\' && p[1] == L'\\');
 }
@@ -545,6 +702,9 @@ int wmain(void) {
             nl_error(L"no VM found -- neither %ls%ls.exe nor one on PATH", dir, cfg.vm);
             return 1;
         }
+    }
+    if (cfg.vm_from_path && cfg.abi[0] != L'\0' && !nl_abi_ok(&cfg, vm)) {
+        return 1;
     }
     if (cfg.vm_from_path && !nl_apply(&cfg)) {
         return 1;
