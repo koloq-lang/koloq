@@ -31,19 +31,24 @@ What it does:
      the archive of the toolchain (or of Koloq Runtime with --runtime);
   3. checks SHA256SUMS's signature with the project's key when minisign is installed
      (--require-signature makes it mandatory), then the archive's SHA-256;
-  4. unpacks it into ~/.koloq/toolchains/<version>/ (one directory per version: several
-     versions live side by side), and makes it the version in use: ~/.koloq/bin holds a
-     link to each of its commands (--no-use leaves the version in use as it is); another
-     build of the same version already there is refused, unless --force replaces it;
+  4. unpacks it into ~/.koloq/toolchains/<version>+b<N>/, the name `--version` shows (one
+     directory per build: several versions, and several builds of a version, live side by
+     side; the same build again replaces itself), and makes it the version in use:
+     ~/.koloq/bin holds a link to each of its commands (--no-use leaves the version in use
+     as it is). A directory an earlier install.sh named by the version alone
+     (~/.koloq/toolchains/<version>) is renamed for its build first. --force is accepted
+     and changes nothing (two builds no longer replace each other);
   5. links the toolchain's skills for coding agents into ~/.claude/skills and ~/.agents/skills
      (koloq skills install --user) -- not when KOLOQ_HOME is set: then nothing is written
      outside it; --skills links them anyway, --no-skills never.
 A toolchain needs no variable: its VM finds its files from its own path.
 
 --use <version> switches the commands of ~/.koloq/bin, and the skills linked into an
-installed version, to an installed version; --list shows the installed versions;
+installed version, to an installed version; --list shows the installed builds;
 --uninstall <version> removes one (and the links to it; the skills linked into it then
 come from the version in use, or are removed) -- never koloq's store (~/.koloq/store).
+<version> is a build's full name (1.0.0-rc.2+b36), or the version alone when one build of
+it is installed (1.0.0-rc.2); runtime-<...> for Koloq Runtime.
 
 KOLOQ_HOME (default ~/.koloq) moves everything the script writes, and keeps it there: the
 skills are not linked outside it unless --skills says so. KOLOQ_RELEASES (default the project's
@@ -61,7 +66,6 @@ PRE=0
 RUNTIME=0
 USE=1
 FROM=""
-FORCE=0
 REQUIRE_SIG=0
 # The skills for coding agents live outside the home (~/.claude, ~/.agents): linked unless a
 # KOLOQ_HOME of its own keeps the install inside it, or --no-skills; --skills links them anyway.
@@ -77,7 +81,7 @@ while [ $# -gt 0 ]; do
         --no-use) USE=0 ;;
         --from) FROM="${2:?--from needs a directory}"; shift ;;
         --require-signature) REQUIRE_SIG=1 ;;
-        --force) FORCE=1 ;;
+        --force) ;;   # accepted: two builds no longer replace each other
         --skills) SKILLS=1 ;;
         --no-skills) SKILLS=0 ;;
         --use) ACTION=use; ARG="${2:?--use needs a version}"; shift ;;
@@ -114,6 +118,59 @@ use_version() {
 
 current_version() {
     [ -f "$HOME_DIR/current" ] && cat "$HOME_DIR/current" || true
+}
+
+# build_name <toolchain dir>: the build's full name, the second word of its VERSION's first
+# line (`koloq 1.0.0-rc.2+b36 (build 36)`); empty when it has none.
+build_name() {
+    [ -f "$1/VERSION" ] || return 0
+    head -1 "$1/VERSION" | awk '{print $2}' | grep -E '\+b[0-9]' || true
+}
+
+# installed <version>: the directory name of an installed build: <version> itself, or the one
+# build of the version <version> when one alone is installed. Fails otherwise.
+installed() {
+    if [ -d "$TOOLCHAINS/$1" ]; then
+        printf '%s\n' "$1"
+        return 0
+    fi
+    found=""
+    names=""
+    for d in "$TOOLCHAINS/$1"+b*/; do
+        [ -d "$d" ] || continue
+        found="$(basename "$d")"
+        names="$names $found"
+    done
+    case "$names" in
+        "") fail "version $1 is not installed (--list)" ;;
+        " $found") printf '%s\n' "$found" ;;
+        *) fail "$1 has several builds installed:$names -- name one" ;;
+    esac
+}
+
+# migrate: a directory an earlier install.sh named by its version alone takes its build's
+# name; the links to it (the version in use, the skills) are made again to the new name.
+migrate() {
+    [ -d "$TOOLCHAINS" ] || return 0
+    cur="$(current_version)"
+    for d in "$TOOLCHAINS"/*/; do
+        [ -d "$d" ] || continue
+        old="$(basename "$d")"
+        case "$old" in *+b[0-9]*) continue ;; esac
+        new="$(build_name "$TOOLCHAINS/$old")"
+        [ -n "$new" ] || continue
+        case "$old" in runtime-*) new="runtime-$new" ;; esac
+        if [ -e "$TOOLCHAINS/$new" ]; then
+            say "koloq: $TOOLCHAINS/$old holds $new, already installed as such: left as it is"
+            continue
+        fi
+        skilled=0
+        skills_into "$TOOLCHAINS/$old" && skilled=1
+        mv "$TOOLCHAINS/$old" "$TOOLCHAINS/$new"
+        say "koloq: $old renamed $new, for its build"
+        if [ "$cur" = "$old" ]; then use_version "$new"; fi
+        if [ "$skilled" = 1 ]; then relink_skills "$new"; fi
+    done
 }
 
 # skills_into <dir>: whether one of the agents' skills (koloq skills install --user) is a
@@ -155,11 +212,12 @@ case "$ACTION" in
         done
         exit 0 ;;
     use)
+        ARG="$(installed "$ARG")" || exit 1
         use_version "$ARG"
         skills_into "$TOOLCHAINS/$ARG" || relink_skills "$ARG"
         exit 0 ;;
     uninstall)
-        [ -d "$TOOLCHAINS/$ARG" ] || fail "version $ARG is not installed (--list)"
+        ARG="$(installed "$ARG")" || exit 1
         cur="$(current_version)"
         if [ "$cur" = "$ARG" ]; then
             # A version older than the rename of `remove` only knows the old name.
@@ -270,18 +328,16 @@ else got="$(shasum -a 256 "$WORK/$ARCHIVE" | awk '{print $1}')"; fi
 tar -xzf "$WORK/$ARCHIVE" -C "$WORK"
 DIR="$(basename "$ARCHIVE" .tar.gz)"
 [ -d "$WORK/$DIR/bin" ] || fail "$ARCHIVE does not hold $DIR/bin"
-V="${DIR#"$PRODUCT"-}"
-V="${V%-"$TARGET"}"
-[ "$RUNTIME" = 1 ] && V="runtime-$V"
-# Two builds of a version share its directory: replacing one by another is said, and asked.
-if [ -f "$TOOLCHAINS/$V/VERSION" ] && [ -f "$WORK/$DIR/VERSION" ]; then
-    old="$(head -1 "$TOOLCHAINS/$V/VERSION")"
-    new="$(head -1 "$WORK/$DIR/VERSION")"
-    if [ "$old" != "$new" ]; then
-        [ "$FORCE" = 1 ] || fail "$V is installed as $old: --force replaces it by $new"
-        say "koloq: $old replaced by $new"
-    fi
+# The directory: the build's full name (1.0.0-rc.2+b36), so that two builds of a version live
+# side by side; the archive's version when its VERSION names no build.
+V="$(build_name "$WORK/$DIR")"
+if [ -z "$V" ]; then
+    V="${DIR#"$PRODUCT"-}"
+    V="${V%-"$TARGET"}"
 fi
+[ "$RUNTIME" = 1 ] && V="runtime-$V"
+migrate
+[ -d "$TOOLCHAINS/$V" ] && say "koloq: $V is installed already: replaced by the same build"
 mkdir -p "$TOOLCHAINS"
 rm -rf "${TOOLCHAINS:?}/$V"
 mv "$WORK/$DIR" "$TOOLCHAINS/$V"

@@ -44,6 +44,9 @@ read -r LX_SHA LX_FILE <<<"$(archive linux-x86_64)"
 read -r LA_SHA LA_FILE <<<"$(archive linux-arm64)"
 VERSION="${MAC_FILE#"$PRODUCT"-}"
 VERSION="${VERSION%-macos-universal.tar.gz}"
+# The build in the version, as `--version` shows it (1.0.0-rc.2+b36): two builds of a version are
+# two versions to the package manager, each an upgrade of the one before.
+case "$TAG" in b[0-9]*) case "$VERSION" in *+b*|*-b*) ;; *) VERSION="$VERSION+$TAG" ;; esac ;; esac
 URL="$RELEASES/download/$TAG"
 
 # What each product's formula says and checks beyond the archives.

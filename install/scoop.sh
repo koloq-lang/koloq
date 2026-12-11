@@ -44,6 +44,9 @@ read -r X64_SHA X64_FILE <<<"$(archive windows-x86_64)"
 read -r ARM_SHA ARM_FILE <<<"$(archive windows-arm64)"
 VERSION="${X64_FILE#"$PRODUCT"-}"
 VERSION="${VERSION%-windows-x86_64.zip}"
+# The build in the version, as `--version` shows it (1.0.0-rc.2+b36): two builds of a version are
+# two versions to the package manager, each an upgrade of the one before.
+case "$TAG" in b[0-9]*) case "$VERSION" in *+b*|*-b*) ;; *) VERSION="$VERSION+$TAG" ;; esac ;; esac
 URL="$RELEASES/download/$TAG"
 
 cat <<EOF
