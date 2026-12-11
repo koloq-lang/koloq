@@ -61,9 +61,8 @@ the letter another meaning. A tool need not have all of them.
 koloq build: error: unknown option --lock: did you mean --locked?
 ```
 
-*Deviation.* Only `koloq`, `kqapp` and `koloq-doc` name the options. `kqc`, `kqa`, `kql`,
-`kqvm`, `kqvm-confine`, `koloq-cldr`, `koloq-dbg`, `koloq-lsp`, `koloq-mcp`, `koloq-prof`,
-`koloq-repl` and `koloq-sweep` refuse the prefix as an unknown option, without naming any.
-
-*Deviation.* `kqdis` takes an argument it does not know, `--sour` for instance, as the name
-of a file to disassemble: it fails because there is no such file.
+Every tool follows these two rules, `kqvm` and `kqvm-confine` included. *(tested by
+`toolchain/tests/driver/command_test.kq`, `tests/vm/cases/programs/toolchain_link.kq`,
+the cases `vm_option_prefix` of `tests/vm/cases/programs` and
+`a_prefix_names_the_option_it_begins` of `tests/lang/modules/cli`, and the tests of
+`kqvm-confine`, `vm/tests/test_confine_posix.c` and `vm/tests/test_confine_win32.c`)*

@@ -324,6 +324,10 @@ int main(void) {
         expect_refusal(a, "KQVM-E405", "an unknown option");
     }
     {
+        const char* a[] = {"--mem", "1", "--", KQVM_TEST_PROBE, "fork", NULL};
+        expect_refusal(a, "unknown option --mem: did you mean --memory?", "the beginning of an option");
+    }
+    {
         const char* a[] = {"--channel", "6", "--", KQVM_TEST_PROBE, "fork", NULL};
         expect_refusal(a, "KQVM-E405", "--channel of a file");
     }

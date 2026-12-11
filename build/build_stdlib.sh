@@ -80,10 +80,8 @@ STD_IDENTITY="--package-name std --package-version $STD_VERSION"
 # shellcheck source=kqc_choice.sh
 source "$HERE/kqc_choice.sh"
 kqc_choose || exit 1
-# The names of their options (a published seed may know only the earlier ones).
-kqc_option_names
-KQC_FLAGS="$KQC_NO_IMPLICIT --clean-objects $KQC_QUIET"
-KQC_FLAGS_WITH_LIBS="--clean-objects $KQC_QUIET"
+KQC_FLAGS="--no-implicit-libs --clean-objects --quiet"
+KQC_FLAGS_WITH_LIBS="--clean-objects --quiet"
 
 echo "Building standard libraries..."
 
@@ -100,13 +98,13 @@ for pair in base:base actorlib:actor; do
     rm -rf "$KOLOQ_STD_LIB/$src"
     mkdir -p "$KOLOQ_STD_LIB/$src"
     srcdir="$KOLOQ_SRC_DIR/$src"
-    if ! "${KQA_CMD[@]}" "$srcdir"/*.kqa -d "$KOLOQ_STD_LIB/$src" $KQA_QUIET; then
+    if ! "${KQA_CMD[@]}" "$srcdir"/*.kqa -d "$KOLOQ_STD_LIB/$src" --quiet; then
         "${KQA_CMD[@]}" "$srcdir"/*.kqa -d "$KOLOQ_STD_LIB/$src" >&2 || true   # quiet hides the errors
         echo "Error: Failed to build $lib library"
         exit 1
     fi
     # shellcheck disable=SC2086
-    if ! "${KQL_CMD[@]}" "$KOLOQ_STD_LIB/$src"/*.kqo --library -o "$KOLOQ_STD_LIB/$lib.kqs" $KQL_QUIET $STD_IDENTITY; then
+    if ! "${KQL_CMD[@]}" "$KOLOQ_STD_LIB/$src"/*.kqo --library -o "$KOLOQ_STD_LIB/$lib.kqs" --quiet $STD_IDENTITY; then
         echo "Error: Failed to link $lib library"
         exit 1
     fi
@@ -172,13 +170,13 @@ build_module() {  # <module>: its library, its output in $LOGS/<module>.log, its
         *" $module "*) flags="$flags --policy $AUDIT_POLICY" ;;
     esac
     # shellcheck disable=SC2086
-    "${KQC_CMD[@]}" "$module" -f -d "$KOLOQ_STD_LIB" -l "$KOLOQ_STD_LIB/" "$KQC_KQS" "$module.kqs" --embed-docs \
+    "${KQC_CMD[@]}" "$module" -f -d "$KOLOQ_STD_LIB" -l "$KOLOQ_STD_LIB/" --kqs "$module.kqs" --embed-docs \
         --doc-package "$module" --doc-version 1.0 $STD_IDENTITY $flags >"$LOGS/$module.log" 2>&1 || status=$?
     if [ "$status" != 0 ]; then
         # Quiet hides the errors: the same build again shows them.
         # shellcheck disable=SC2086
-        "${KQC_CMD[@]}" "$module" -f -d "$KOLOQ_STD_LIB" -l "$KOLOQ_STD_LIB/" "$KQC_KQS" "$module.kqs" --embed-docs \
-            --doc-package "$module" --doc-version 1.0 $STD_IDENTITY ${flags/$KQC_QUIET/} >>"$LOGS/$module.log" 2>&1 || true
+        "${KQC_CMD[@]}" "$module" -f -d "$KOLOQ_STD_LIB" -l "$KOLOQ_STD_LIB/" --kqs "$module.kqs" --embed-docs \
+            --doc-package "$module" --doc-version 1.0 $STD_IDENTITY ${flags/--quiet/} >>"$LOGS/$module.log" 2>&1 || true
     fi
     echo "$status" >"$LOGS/$module.status"
 }

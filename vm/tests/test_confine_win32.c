@@ -350,6 +350,10 @@ int main(void) {
         expect_refusal(a, "KQVM-E405", "an unknown option");
     }
     {
+        const wchar_t* a[] = {L"--mem", L"1", L"--", g_probe, L"sleep", L"0", NULL};
+        expect_refusal(a, "unknown option --mem: did you mean --memory?", "the beginning of an option");
+    }
+    {
         const wchar_t* a[] = {L"--channel", L"6", L"--", g_probe, L"sleep", L"0", NULL};
         expect_refusal(a, "KQVM-E405", "--channel of no socket");
     }
