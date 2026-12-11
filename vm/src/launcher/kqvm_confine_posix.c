@@ -87,6 +87,8 @@
 #define PATH_MAX 4096
 #endif
 
+#include "../../include/kqvm/begun_option.h"
+
 /* The status of a refusal: not one a program gives with os.exit in practice, as `env` and
  * container runtimes use it for their own errors. */
 #define CONFINE_REFUSED 125
@@ -578,6 +580,20 @@ static long parse_count(const char* opt, const char* v, long max) {
     return n;
 }
 
+/* The long options, `--check` included; all but it take a value. */
+static const char* const LONG_OPTIONS[] = {
+    "--check", "--memory", "--cpu", "--files", "--read", "--temp", "--channel", "--user", NULL};
+
+/* Whether `a` is one of the options that take a value. */
+static int known_option(const char* a) {
+    for (int i = 1; LONG_OPTIONS[i] != NULL; i++) {
+        if (strcmp(a, LONG_OPTIONS[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void parse_options(int argc, char** argv, confine_options_t* o) {
     memset(o, 0, sizeof *o);
     o->files = -1;
@@ -596,6 +612,13 @@ static void parse_options(int argc, char** argv, confine_options_t* o) {
         }
         if (strncmp(a, "--", 2) != 0) {
             refuse(405, "`%s` is not an option: the command comes after `--`", a);
+        }
+        if (!known_option(a)) {
+            char begun[256];
+            if (kqvm_begun_option(begun, sizeof begun, a, LONG_OPTIONS) > 0) {
+                refuse(405, "unknown option %s: %s", a, begun);
+            }
+            refuse(405, "unknown option %s", a);
         }
         if (i + 1 >= argc) {
             refuse(405, "%s needs a value", a);

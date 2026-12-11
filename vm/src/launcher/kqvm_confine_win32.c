@@ -38,6 +38,8 @@
 
 #include <aclapi.h>
 #include <sddl.h>
+
+#include "../../include/kqvm/begun_option.h"
 #include <userenv.h>
 
 #include <errno.h>
@@ -131,6 +133,20 @@ typedef struct {
     int command_count;
 } confine_options_t;
 
+/* The long options, `--check` included; all but it take a value. */
+static const wchar_t* const LONG_OPTIONS[] = {
+    L"--check", L"--memory", L"--cpu", L"--files", L"--read", L"--temp", L"--channel", L"--user", NULL};
+
+/* Whether `a` is one of the options that take a value. */
+static int known_option(const wchar_t* a) {
+    for (int i = 1; LONG_OPTIONS[i] != NULL; i++) {
+        if (wcscmp(a, LONG_OPTIONS[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void parse_options(int argc, wchar_t** argv, confine_options_t* o) {
     ZeroMemory(o, sizeof *o);
     int i = 1, dashes = 0;
@@ -147,6 +163,13 @@ static void parse_options(int argc, wchar_t** argv, confine_options_t* o) {
         }
         if (wcsncmp(a, L"--", 2) != 0) {
             refuse(405, "`%ls` is not an option: the command comes after `--`", a);
+        }
+        if (!known_option(a)) {
+            wchar_t begun[256];
+            if (kqvm_begun_option_w(begun, sizeof begun / sizeof begun[0], a, LONG_OPTIONS) > 0) {
+                refuse(405, "unknown option %ls: %ls", a, begun);
+            }
+            refuse(405, "unknown option %ls", a);
         }
         if (i + 1 >= argc) {
             refuse(405, "%ls needs a value", a);

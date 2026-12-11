@@ -16,6 +16,7 @@
 #include "kqvm/vm.h"
 #include "kqvm/version.h"
 #include "kqvm/pal.h"
+#include "kqvm/begun_option.h"
 #include "kqvm/determinism.h"
 #include "kqvm/native.h"
 #include "kqvm/kqvm_config.h"
@@ -530,6 +531,20 @@ static int kqvm_run(int argc, char** argv) {
         }
         if (path == NULL && argv[i][0] == '-' && argv[i][1] != '\0') {
             /* as main.c: a typo is not a program path ("failed to load '--hepa-size'") */
+            static const char* const long_options[] = {
+                "--abi", "--accepts-abi", "--check-descriptor", "--check-runtime-config", "--descriptor-keys",
+                "--deterministic", "--dynlib-allow", "--dynlib-size", "--faults", "--frozen-remote-share",
+                "--frozen-size", "--heap-size", "--help", "--host", "--layouts", "--lib-dir", "--limit", "--node",
+                "--schedule-log", "--seed", "--stack-size", "--type-table", "--version", "--workers",
+#if KQVM_ENABLE_DEBUG
+                "--dap-listen", "--dap-server", "--isolated",
+#endif
+                NULL};
+            char begun[512];
+            if (kqvm_begun_option(begun, sizeof begun, argv[i], long_options) > 0) {
+                fprintf(stderr, "kqvm: unknown option %s: %s\n", argv[i], begun);
+                return 1;
+            }
             fprintf(stderr, "kqvm: unknown option %s\n  (a program path starting with a dash must follow a literal --)\n", argv[i]);
             return 1;
         }

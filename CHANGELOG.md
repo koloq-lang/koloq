@@ -17,10 +17,11 @@ What the next published build brings, gathered here until it is cut.
   library holding assembled code `FROM_KQA`.
 - **Every tool names the options a prefix begins**: a long option is taken by its full
   name only; given its beginning (`kqc --verb`), `kqc`, `kqa`, `kql`, `kqdis`, `koloq-lsp`,
-  `koloq-mcp`, `koloq-prof`, `koloq-repl`, `koloq-sweep`, `koloq-cldr` and `koloq-dbg` now
-  answer `did you mean --verbose?`, as `koloq`, `kqapp` and `koloq-doc` already did, and so
-  does the `cli` module. `kqdis` refuses an unknown option (status 2) instead of reading it
-  as a file.
+  `koloq-mcp`, `koloq-prof`, `koloq-repl`, `koloq-sweep`, `koloq-cldr`, `koloq-dbg`, `kqvm`
+  and `kqvm-confine` now answer `did you mean --verbose?`, as `koloq`, `kqapp` and
+  `koloq-doc` already did, and so does the `cli` module. `kqdis` refuses an unknown option
+  (status 2) instead of reading it as a file; `kqvm-confine` names an unknown option as
+  such, not as one that needs a value.
 
 ## 1.0.0-rc.1
 
