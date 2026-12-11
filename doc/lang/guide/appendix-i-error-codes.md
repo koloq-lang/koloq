@@ -294,7 +294,9 @@ The parser found a token that cannot start what is expected at this place: a top
 - `` a signal has no body: it is a signature, received by the methods marked `handles` ``
 - `a signal returns nothing: it has no result type`
 - `the annotation '#native' binds no function` — a `#native` or `#extern` followed by no function declaration (spec 12.4).
-- `` unknown annotation `#name`: `#native`, `#extern`, `#kqc_def` or `#require` ``
+- `the annotation '#flags' marks an enum, not ...` and `the annotation '#flags' marks no enum` — a `#flags` before another declaration than an enum, or before none (spec 12.4).
+- `` the annotation `#flags` takes no key `` — `#flags` is written alone.
+- `` unknown annotation `#name`: `#flags`, `#native`, `#extern`, `#kqc_def` or `#require` ``
 
 **Example**
 ```koloq no-check

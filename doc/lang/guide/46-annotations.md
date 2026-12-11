@@ -124,7 +124,11 @@ The standard library modules ([Part XII onward](README.md)) are built on exactly
 mechanism: they wrap `#native`/`#extern` bindings in ordinary exported functions,
 classes, and extensions.
 
-An unknown annotation, a key it does not have, a key it needs left out, and a `#native` or
-`#extern` that binds no function are compile-time errors (`KQC-E100` for an unknown name).
+`#flags`, written alone before an enum, makes its members bits that a value combines:
+[16.9](16-enums.md#169-flags-flags).
+
+An unknown annotation, a key it does not have, a key it needs left out, a `#native` or
+`#extern` that binds no function, and a `#flags` that marks no enum are compile-time errors
+(`KQC-E100` for an unknown name).
 A library `#require` names must be on the library path, as one an `import` names
 (`KQC-E301`).

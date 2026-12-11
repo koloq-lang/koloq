@@ -42,7 +42,7 @@ member has raises `TypeCastException` (a constant one is refused when compiling)
 holds its members only.
 
 Combining members bit by bit (`|`, `&`, `^`, `~`) gives an `int32`, not a value of the
-enum:
+enum (an enum marked `#flags` gives a value of itself, 16.9):
 
 ```koloq
 enum Flags { A = 1, B = 2, C = 4 }
@@ -143,3 +143,49 @@ extension<myself: T is enum Color> {
     }
 }
 ```
+
+## 16.9 Flags: `#flags`
+
+An enum marked `#flags` holds a set of bits: each member is one bit, and a value is any
+combination of them. A member given no value takes the power of two after the highest bit of
+the member before it, the first 1; a member may still be given a value, such as one that
+names several bits:
+
+```koloq
+#flags
+enum Access { READ, WRITE, EXEC, ALL = 7 }
+
+io.println("{cast<int32>(Access.READ)} {cast<int32>(Access.WRITE)} {cast<int32>(Access.EXEC)}") // prints 1 2 4
+```
+
+`|`, `&`, `^` and `~` on its values give a value of the enum, which shows the name of the
+member that has it, else the names of its bits joined by `|`:
+
+```koloq
+var granted : enum Access = Access.READ | Access.WRITE
+io.println("{granted}")                       // prints READ|WRITE
+io.println("{granted | Access.EXEC}")         // prints ALL
+io.println("{(granted & Access.WRITE) == Access.WRITE}") // prints true
+granted &= ~Access.WRITE
+io.println("{granted}")                       // prints READ
+```
+
+`cast<enum Access>(n)` takes any combination of the bits of its members, 0 included (which
+shows `0` when no member is 0); an integer with another bit raises `TypeCastException`. A
+`match` on such a value compares exact values: it needs no branch for each member, and is
+complete with `_` only:
+
+```koloq
+fn described(a : enum Access) -> string {
+    match (a) {
+        Access.READ: return "read only"
+        Access.ALL: return "everything"
+        _: return "{a}"
+    }
+}
+
+io.println(described(cast<enum Access>(5))) // prints READ|EXEC
+```
+
+`#flags` takes no key, and marks an enum only (`KQC-E100` otherwise). An enum without it
+is unchanged: `|` of two of its members is an `int32` (16.3).

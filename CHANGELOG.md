@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **Flags: an enum marked `#flags`** holds sets of bits (specification 3.11 rule 6, guide
+  16.9): a member given no value takes the next power of two, the first 1; `|`, `&`, `^`
+  and `~` on its values give a value of the enum, which shows the names of its bits joined
+  by `|` (`READ|WRITE`); `cast<E>(n)` takes any combination of its bits, 0 included; a
+  `match` on it compares exact values and needs `_` to be complete. An enum without it is
+  unchanged. The metadata of a `.kqs` records the mark in bit 1 of an enum's byte of flags.
 - **Names left from before the rename, renamed; no behaviour change**: the parameter of
   `kqp.read` and `kqp.verify` is `kqp_file`; the receiver of the standard extensions of
   arrays and maps is `kq_array` and `kq_map`; the compiler's helper types are `__kq_funcobj`,

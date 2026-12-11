@@ -80,7 +80,8 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
 ## 12.4 Annotations
 
 1. An annotation is a line `#name(key = value, …)` written just before a declaration;
-   several may be stacked. `#require` binds no declaration but its source file: it may
+   several may be stacked; one that takes no key may be written `#name`, without its
+   parentheses. `#require` binds no declaration but its source file: it may
    stand alone, anywhere at the top level of the file (the standard library writes it
    after `module`). An unknown annotation, a key it does not have, a key it needs
    left out, and a `#native` or `#extern` that binds no function are compile-time errors.
@@ -93,6 +94,10 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
    or `#extern` has no body. A library `#require` names must be on the library path, as
    one an `import` names (`KQC-E301`). *(tested by
    `vmlang/245_native_function_values`, `native_fixes__require_absent_library`)*
+
+3. `#flags`, written just before an enum, makes its members bits (3.11 rule 6). It takes
+   no key; one that marks no enum is a compile-time error (`KQC-E100`). *(tested by
+   `enums__flags_marks_no_enum`, `enums__flags_takes_no_key`)*
 
 ## 12.5 Documentation comments
 
