@@ -9,6 +9,7 @@
  * baked in by tests/CMakeLists.txt. Windows only.
  */
 #include <windows.h>
+#include <aclapi.h>
 
 #include <assert.h>
 #include <stdio.h>
@@ -133,6 +134,45 @@ static DWORD run_app(const wchar_t* args) {
     return code;
 }
 
+/* The file `leaf` readable by its user alone: one explicit entry, nothing inherited (a secret
+ * file as `icacls <file> /inheritance:r /grant:r %USERNAME%:R` leaves it). */
+static void own_only(const wchar_t* leaf) {
+    wchar_t p[MAX_PATH];
+    path_in(p, leaf);
+    EXPLICIT_ACCESSW ea;
+    ZeroMemory(&ea, sizeof ea);
+    BuildExplicitAccessWithNameW(&ea, L"CURRENT_USER", GENERIC_ALL, SET_ACCESS, NO_INHERITANCE);
+    PACL acl = NULL;
+    assert(SetEntriesInAclW(1, &ea, NULL, &acl) == ERROR_SUCCESS);
+    assert(SetNamedSecurityInfoW(p, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                 NULL, NULL, acl, NULL) == ERROR_SUCCESS);
+    LocalFree(acl);
+}
+
+/* Adds to the file `leaf` an entry that gives `who` its reading. */
+static void grant_read(const wchar_t* leaf, WELL_KNOWN_SID_TYPE who) {
+    wchar_t p[MAX_PATH];
+    path_in(p, leaf);
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof sid;
+    assert(CreateWellKnownSid(who, NULL, sid, &size));
+    PACL old = NULL, acl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    assert(GetNamedSecurityInfoW(p, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &old, NULL, &sd) == ERROR_SUCCESS);
+    EXPLICIT_ACCESSW ea;
+    ZeroMemory(&ea, sizeof ea);
+    ea.grfAccessPermissions = GENERIC_READ;
+    ea.grfAccessMode = GRANT_ACCESS;
+    ea.grfInheritance = NO_INHERITANCE;
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    ea.Trustee.ptstrName = (LPWSTR)sid;
+    assert(SetEntriesInAclW(1, &ea, old, &acl) == ERROR_SUCCESS);
+    assert(SetNamedSecurityInfoW(p, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, acl, NULL) == ERROR_SUCCESS);
+    LocalFree(acl);
+    LocalFree(sd);
+}
+
 /* The .launch kqapp writes, with `extra` lines before vm_args. */
 static void write_app_launch(const char* extra, const char* kqx_utf8, const char* bin_utf8) {
     static char text[16384];
@@ -157,6 +197,8 @@ static void app_checks(void) {
     write_file(L"app\\bin\\myapp.kqx", "not really a program");
     write_file(L"lf.txt", "filepass\nsecond line\n");
     write_file(L"crlf.txt", "crlfpass\r\n");
+    own_only(L"lf.txt");
+    own_only(L"crlf.txt");
     char kqx8[MAX_PATH * 3], bin8[MAX_PATH * 3], lf8[MAX_PATH * 3], crlf8[MAX_PATH * 3];
     wchar_t lf[MAX_PATH], crlf[MAX_PATH];
     path_in(lf, L"lf.txt");
@@ -229,6 +271,28 @@ static void app_checks(void) {
     st = run_app(L"");
     EXPECT(st == 1 && strcmp(g_err, "myapp 1.0: DB_PASS (secret) not found: not in the environment, and the file of its reference cannot be read\n") == 0,
            "a file that is not there: %lu `%s`", st, g_err);
+
+    /* A file others can read is refused before it is read, the message saying how to restrict
+     * it, never its path: one Everyone may read, one Users may read. */
+    static const WELL_KNOWN_SID_TYPE others[] = {WinWorldSid, WinBuiltinUsersSid};
+    for (int k = 0; k < 2; k++) {
+        write_file(L"open.txt", "openpass\n");
+        own_only(L"open.txt");
+        grant_read(L"open.txt", others[k]);
+        char open8[MAX_PATH * 3];
+        wchar_t open_path[MAX_PATH];
+        path_in(open_path, L"open.txt");
+        WideCharToMultiByte(CP_UTF8, 0, open_path, -1, open8, sizeof open8, NULL, NULL);
+        snprintf(extra, sizeof extra, "secret=DB_PASS=file:%s\n", open8);
+        write_app_launch(extra, kqx8, bin8);
+        st = run_app(L"");
+        EXPECT(st == 1 && g_out[0] == '\0' &&
+                   strcmp(g_err, "myapp 1.0: DB_PASS (secret) not found: not in the environment, and the file of its "
+                                 "reference is readable by others (it must be readable by its owner only, as with "
+                                 "icacls <file> /inheritance:r /grant:r %USERNAME%:R)\n") == 0,
+               "a file others can read (%d): %lu `%s`", k, st, g_err);
+        DeleteFileW(open_path);
+    }
 
     /* Every check, every message, then 1: two required, a value that is not an int. */
     SetEnvironmentVariableW(L"DATABASE_URL", NULL);

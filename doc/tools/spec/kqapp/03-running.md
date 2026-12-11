@@ -101,7 +101,10 @@ From the caller's, in this order:
    - `file:`: `… and the file of its reference cannot be read` (missing, not a regular
      file, unreadable); on POSIX, `… and the file of its reference is readable by others
      (it must be readable by its owner only, as with chmod 600)` when its mode gives any
-     permission to its group or to others;
+     permission to its group or to others; on Windows, `… is readable by others (it must be
+     readable by its owner only, as with icacls <file> /inheritance:r /grant:r %USERNAME%:R)`
+     when the file has no DACL or one of its entries gives the reading of its data to
+     Everyone, Users or Authenticated Users;
    - `command:`: `… and the command of its reference failed (status 2)` (`(it could not
      start)` when the shell cannot be started), or `… gave nothing` when its output is
      empty.
@@ -150,8 +153,6 @@ launcher, never a value); then `exec`s `kqvm`, which keeps the program's process
 status. Its messages name `kqapp` (`… : kqapp update zlog`). Without a `kqvm` on the `PATH`
 (3.1 rule 1; `kqvm.exe` on Windows, looked up on the `PATH` alone, never beside the launcher), both stop with status 127 and `zlogcat: no kqvm on
 PATH: install the Koloq runtime` on standard error.
-
-> **Deviation.** The Windows launcher does not check a `file:`'s permissions.
 
 ### 3.10.1 The Windows launcher
 

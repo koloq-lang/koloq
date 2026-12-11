@@ -46,7 +46,8 @@
  *   unset=NAME          removed from the environment
  *   env=NAME=VALUE      set (the installation's values win over the caller's)
  *   secret=NAME=REF     when NAME is not set: from `env:OTHER`; `file:PATH` (the file, one
- *                       final line ending taken off; `~/` is %USERPROFILE%); `command:CMD`
+ *                       final line ending taken off; `~/` is %USERPROFILE%), refused when it is
+ *                       readable by others (nl_open_to_others); `command:CMD`
  *                       (its standard output, one final line ending taken off, run by
  *                       `cmd /d /s /c` alone, its standard input closed). A failure names
  *                       the variable and the form only, never a value, and ends with 1.
@@ -64,12 +65,14 @@
  * a kill-on-close job, so killing the launcher kills the VM too -- a test
  * harness timing out a tool must not leave the VM running.
  *
- * Standalone on purpose: no PAL, no VM code, only kernel32. Built on Windows only.
+ * Standalone on purpose: no PAL, no VM code, only kernel32 and advapi32 (a file's security).
+ * Built on Windows only.
  */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <aclapi.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -343,6 +346,44 @@ static char* nl_run_command(const wchar_t* command, size_t* len, DWORD* status) 
     return bytes;
 }
 
+/* Whether the file at `path` can be read by others than its owner: no DACL (every right to
+ * everyone), or an allow entry that gives the reading of its data to Everyone, Users or
+ * Authenticated Users -- the Windows reading of the POSIX launcher's "readable by others". 0
+ * when its security cannot be read: reading the file then says what is wrong. */
+static int nl_open_to_others(const wchar_t* path) {
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) !=
+        ERROR_SUCCESS) {
+        return 0;
+    }
+    int open = dacl == NULL;
+    static const WELL_KNOWN_SID_TYPE others[] = {WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid};
+    BYTE sids[3][SECURITY_MAX_SID_SIZE];
+    for (int k = 0; k < 3; k++) {
+        DWORD size = SECURITY_MAX_SID_SIZE;
+        if (!CreateWellKnownSid(others[k], NULL, sids[k], &size)) {
+            sids[k][0] = 0; /* never equal to a real SID's revision */
+        }
+    }
+    for (DWORD i = 0; !open && dacl != NULL && i < dacl->AceCount; i++) {
+        ACE_HEADER* ace = NULL;
+        if (!GetAce(dacl, i, (LPVOID*)&ace) || ace->AceType != ACCESS_ALLOWED_ACE_TYPE ||
+            (ace->AceFlags & INHERIT_ONLY_ACE) != 0) {
+            continue;
+        }
+        ACCESS_ALLOWED_ACE* allow = (ACCESS_ALLOWED_ACE*)ace;
+        if ((allow->Mask & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL)) == 0) {
+            continue;
+        }
+        for (int k = 0; k < 3 && !open; k++) {
+            open = sids[k][0] != 0 && EqualSid((PSID)&allow->SidStart, (PSID)sids[k]);
+        }
+    }
+    LocalFree(sd);
+    return open;
+}
+
 static int nl_secret_missing(const wchar_t* app, const wchar_t* name, const wchar_t* why) {
     fwprintf(stderr, L"%ls: %ls (secret) not found: not in the environment, and %ls\n", app, name, why);
     return 0;
@@ -381,6 +422,11 @@ static int nl_secret(const wchar_t* app, const wchar_t* name, const wchar_t* ref
             }
         } else {
             wcscpy_s(path, NL_MAX, rest);
+        }
+        if (nl_open_to_others(path)) {
+            return nl_secret_missing(app, name,
+                                     L"the file of its reference is readable by others (it must be readable by its "
+                                     L"owner only, as with icacls <file> /inheritance:r /grant:r %USERNAME%:R)");
         }
         char* bytes = nl_read_file(path, &len);
         int ok = bytes != NULL;
