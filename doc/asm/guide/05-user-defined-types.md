@@ -104,6 +104,18 @@ Every constant gives its value, an integer that fits in `int32`, negative ones i
 (`KQA-E213`). An enum value is held as a 32-bit integer and written as
 its number in code (`mov level, 2`); the names describe the type for reflection.
 
+An enum marked `#flags` in Koloq is a `flags enum`: its values are sets of its members' bits,
+and its type entry has its own kind (`FLAGS_ENUM`), which reflection reports.
+
+```kqa
+.type
+    Access : flags enum { READ = 1, WRITE = 2, EXEC = 4, ALL = 7 }
+```
+
+It is written and held as any enum; `flags` before another word than `enum` is `KQA-E105`.
+The disassembler writes every type of that kind so, and an external one is declared
+`.extern Access type flags enum`.
+
 ## 5.6 Pointers
 
 ```kqa

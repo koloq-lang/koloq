@@ -15,6 +15,12 @@ What the next published build brings, gathered here until it is cut.
   by `|` (`READ|WRITE`); `cast<E>(n)` takes any combination of its bits, 0 included; a
   `match` on it compares exact values and needs `_` to be complete. An enum without it is
   unchanged. The metadata of a `.kqs` records the mark in bit 1 of an enum's byte of flags.
+- **A new format revision, `f9` (ABI identity `1+f9;1.0.0-rc.2`)**: an enum marked `#flags`
+  has its own kind in the type table, `FLAGS_ENUM` (18), which the VM loads as an enum and
+  `lang.rtti` reports as `TypeKind.FLAGS_ENUM` -- a value added to that frozen enum. Objects
+  are KQOF version 6. Every `.kqx`, `.kqd`, `.kqs` and `.kqp` built before is refused and must
+  be rebuilt. In KQA such a type is `Access : flags enum { READ = 1, WRITE = 2 }`, and an
+  external one `.extern Access type flags enum`; `kqdis` writes it so.
 - **Names left from before the rename, renamed; no behaviour change**: the parameter of
   `kqp.read` and `kqp.verify` is `kqp_file`; the receiver of the standard extensions of
   arrays and maps is `kq_array` and `kq_map`; the compiler's helper types are `__kq_funcobj`,

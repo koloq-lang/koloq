@@ -85,6 +85,7 @@
 #define KQVM_RTTI_KIND_FUTURE 11
 #define KQVM_RTTI_KIND_INTERFACE 12
 #define KQVM_RTTI_KIND_ACTOR_INTERFACE 13
+#define KQVM_RTTI_KIND_FLAGS_ENUM 14
 
 /* lang.rtti.Visibility values -- MUST match `export enum Visibility`. */
 #define KQVM_RTTI_VIS_PUBLIC 0
@@ -146,7 +147,7 @@ static int kqvm_rtti_native_map_kind(const kqvm_type_desc_t* desc) {
     switch (desc->kind) {
         case KQVM_TDK_STRUCT:  return KQVM_RTTI_KIND_STRUCT;
         case KQVM_TDK_TUPLE:   return KQVM_RTTI_KIND_TUPLE;
-        case KQVM_TDK_ENUM:    return KQVM_RTTI_KIND_ENUM;
+        case KQVM_TDK_ENUM:    return desc->is_flags ? KQVM_RTTI_KIND_FLAGS_ENUM : KQVM_RTTI_KIND_ENUM;
         case KQVM_TDK_VARIANT: return KQVM_RTTI_KIND_VARIANT;
         case KQVM_TDK_CLASS:   return KQVM_RTTI_KIND_CLASS;
         case KQVM_TDK_ARRAY:   return KQVM_RTTI_KIND_ARRAY;

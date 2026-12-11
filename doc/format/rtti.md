@@ -102,6 +102,7 @@ The `TypeKind` enum (`kqtc.format.types.TypeKind`):
 | `15` | `INTERFACE` | Interface: methods and parents (other interfaces), no field; the layout of a class without fields |
 | `16` | `ACTOR_INTERFACE` | Actor interface: methods, signals and parents (other actor interfaces) |
 | `17` | `STREAM` | `stream<T>` handle, its payload as `FUTURE`'s; the virtual machine reads it as a `FUTURE` (kqvm.md section 13) -- the compiler does not write it yet |
+| `18` | `FLAGS_ENUM` | An enum marked `#flags`: its values are sets of its members' bits; its payload as `ENUM`'s |
 
 An unknown kind fails the load: the length of an entry is known only from its kind. Every kind the 1.0 knows is in this table: a kind added later is a change of the ABI identity.
 
@@ -160,7 +161,7 @@ for each value:
     value (int32)
 ```
 
-An enum value is an `int32`: 4 bytes.
+An enum value is an `int32`: 4 bytes. A `FLAGS_ENUM` has the same payload.
 
 #### `VARIANT`
 

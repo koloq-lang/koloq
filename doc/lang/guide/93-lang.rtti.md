@@ -41,7 +41,8 @@ fn is_actor() -> bool / is_future() -> bool
 
 `kind()` is one of `TypeKind`: `PRIMITIVE`, `STRUCT`, `TUPLE`, `ENUM`, `VARIANT`,
 `CLASS`, `ARRAY`, `POINTER`, `FUNCTION`, `ACTOR` (an `actor class`), `FUTURE`,
-`INTERFACE` (an `interface`) and `ACTOR_INTERFACE` (an `actor interface`). `ITERATOR` is
+`INTERFACE` (an `interface`), `ACTOR_INTERFACE` (an `actor interface`) and `FLAGS_ENUM`
+(an enum marked `#flags`, chapter 16). `ITERATOR` is
 reserved and never returned: an iterator reports the type the compiler generates for it.
 
 `methods()` lists the methods the source declares. The ones the compiler makes itself,

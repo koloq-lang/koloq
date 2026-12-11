@@ -179,7 +179,8 @@ typedef enum kqvm_type_kind {
     KQVM_TK_FUTURE = 14,
     KQVM_TK_INTERFACE = 15,
     KQVM_TK_ACTOR_INTERFACE = 16,
-    KQVM_TK_STREAM = 17
+    KQVM_TK_STREAM = 17,
+    KQVM_TK_FLAGS_ENUM = 18
 } kqvm_type_kind_t;
 
 /* Retained (not just skipped) for the class vtables: type,
@@ -367,7 +368,8 @@ static int kqvm_parse_one_type(kqvm_reader_t* r, kqvm_rtti_table_t* rtti) {
             break;
         }
 
-        case KQVM_TK_ENUM: {
+        case KQVM_TK_ENUM:
+        case KQVM_TK_FLAGS_ENUM: {
             uint32_t nb = kqvm_reader_count(r, 8);   /* a name and a value each */
             /* Kept for `serialize`'s schema hash only: it sees an enum's members. */
             kqvm_enum_member_t* members = NULL;
@@ -398,6 +400,9 @@ static int kqvm_parse_one_type(kqvm_reader_t* r, kqvm_rtti_table_t* rtti) {
                 !kqvm_rtti_set_enum_members(rtti, (kqvm_type_id_t)type_id, members, nb)) {
                 pal_free(members);
                 return 0;
+            }
+            if (kind == KQVM_TK_FLAGS_ENUM) {
+                kqvm_rtti_set_enum_flags(rtti, (kqvm_type_id_t)type_id);
             }
             pal_free(members);
             break;

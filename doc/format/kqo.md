@@ -48,17 +48,17 @@ The header is `kqtc.format.headers.ObjectFileHeader` (`toolchain/kqtc/format/hea
 | Offset | Size | Field | Description |
 |--------|------|-------|-------------|
 | 0x00   | 4 bytes | `magic` | ASCII `KQOF` (`0x4B514F46`) |
-| 0x04   | 1 byte  | `version_major` | `0x05` |
-| 0x05   | 1 byte  | `version_minor` | `0x01` |
+| 0x04   | 1 byte  | `version_major` | `0x06` |
+| 0x05   | 1 byte  | `version_minor` | `0x00` |
 | 0x06   | 1 byte  | `endianness` | `0x00` = little-endian (the only one supported) |
 | 0x07   | 4 bytes | `name_length` | Length of the module name, in bytes |
 | 0x0B   | `name_length` | `name` | UTF-8 module name (a library's name for a `.kqs`) |
 | after name | 1 byte | `nb_sections` | Number of section blocks following the header |
 | after | 0-7 bytes | `padding` | Zero bytes up to the next multiple of 8 |
 
-The linker refuses an object or a library whose `version_major` is not `0x05`, naming the file and saying to rebuild it (`kqtc.format.object_file.OBJECT_VERSION`, `Linker.add`).
+The linker refuses an object or a library whose `version_major` is not `0x06`, naming the file and saying to rebuild it (`kqtc.format.object_file.OBJECT_VERSION`, `Linker.add`).
 
-**Versions and the ABI identity.** An object (`.kqo`) is an intermediate file, outside the ABI identity: the linker checks the version of its header. A static library (`.kqs`) is covered by the identity through the `.kqp` that ships it and through the toolchain's standard library. A **compatible** revision of this format raises `version_minor` and leaves the identity alone; an **incompatible** one raises `version_major` **and** the format revision `f` of the identity, and the linker then reads no file of the earlier major version. Version 5, minor 1: the relocation block may hold the block `tnam` (§10.4), which a reader of minor 0 skips. Version 5: a class record of the metadata carries `abstract` after `interface`, and a member's access byte its bit `abstract` 128 (§5); version 4: each global carries its flags (`CONSTANT`, `FROZEN`, [`rtti.md`](rtti.md) §6), which the linker copies into the RTTI; version 3: each class of the type table carries its class modifiers (§10.1), which the linker reads for the RTTI block `XCLS`, an `EXTERNAL` entry that stands for an alias carries the type it names (§10.1), which the linker compares with the definition; the receivers name their signal and the constants that name a signal have their block `SGNL` (§10.4), whose ranks the linker writes; version 2 carried the exclusive classes in the metadata, and no named type.
+**Versions and the ABI identity.** An object (`.kqo`) is an intermediate file, outside the ABI identity: the linker checks the version of its header. A static library (`.kqs`) is covered by the identity through the `.kqp` that ships it and through the toolchain's standard library. A **compatible** revision of this format raises `version_minor` and leaves the identity alone; an **incompatible** one raises `version_major` **and** the format revision `f` of the identity, and the linker then reads no file of the earlier major version. Version 6: an enum marked `#flags` has the kind `FLAGS_ENUM` in the type table ([`rtti.md`](rtti.md) §5.1) and the bit `flags` in its metadata record (§5); version 5, minor 1: the relocation block may hold the block `tnam` (§10.4), which a reader of minor 0 skips. Version 5: a class record of the metadata carries `abstract` after `interface`, and a member's access byte its bit `abstract` 128 (§5); version 4: each global carries its flags (`CONSTANT`, `FROZEN`, [`rtti.md`](rtti.md) §6), which the linker copies into the RTTI; version 3: each class of the type table carries its class modifiers (§10.1), which the linker reads for the RTTI block `XCLS`, an `EXTERNAL` entry that stands for an alias carries the type it names (§10.1), which the linker compares with the definition; the receivers name their signal and the constants that name a signal have their block `SGNL` (§10.4), whose ranks the linker writes; version 2 carried the exclusive classes in the metadata, and no named type.
 
 ## 4. Block Header
 
