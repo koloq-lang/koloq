@@ -3233,9 +3233,11 @@ L_ASETRANGE: {
     NEXT();
 }
 L_AITEMADDR: {
+    /* what `geti` throws: an element read where it is (a loop over an array of a variant) throws as its copy did */
+    if (RB.v.u == 0) THROW_NAMED("koloq_null_pointer_exception", "null reference");
     ARRAY_VIEW_OR_FAULT(RB, view);
     int64_t i = RC.v.i;
-    if (i < 0 || (uint64_t)i >= view.size) FAULT();
+    if (i < 0 || (uint64_t)i >= view.size) THROW_NAMED_FMT("koloq_index_out_of_bounds_exception", "index %lld out of bounds for length %llu", (long long)i, (unsigned long long)view.size);
     RA.tag = KQVM_TYPE_INTERIOR; RA.aux = 0; RA.v.u = ELEM_ADDR(view, i);
     NEXT();
 }

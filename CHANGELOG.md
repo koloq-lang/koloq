@@ -21,6 +21,13 @@ What the next published build brings, gathered here until it is cut.
   are KQOF version 6. Every `.kqx`, `.kqd`, `.kqs` and `.kqp` built before is refused and must
   be rebuilt. In KQA such a type is `Access : flags enum { READ = 1, WRITE = 2 }`, and an
   external one `.extern Access type flags enum`; `kqdis` writes it so.
+- **A loop reads a variant element where it is**: `for var x in xs { match (x) { ... } }`,
+  `xs` an array of a variant with a struct or a tuple member, no longer copies each element
+  into a block of the heap when the `match` begins the block, has no guard, and nothing else
+  in the block names `x`; each branch still reads its own copy of the member. About 40 %
+  less time on such a loop. `itemaddr` throws as `geti` does: `koloq_null_pointer_exception`
+  on a null array, `koloq_index_out_of_bounds_exception` outside it, where it was a fault
+  (`arr[3][1] = 9` on an array of tuples included).
 - **Two builds of a version installed side by side**: `install.sh` and `install.ps1` put each
   build in `toolchains/<version>+b<N>` (`1.0.0-rc.2+b36`, as `--version` shows it), where
   another build of the same version replaced the first, or was refused without `--force`;
