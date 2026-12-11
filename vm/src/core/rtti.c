@@ -8,6 +8,9 @@
 
 #include "kqvm/names.h"
 #include "kqvm/pal.h"
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 /* A table of this size or more is reserved, its pages committed as its entries are written:
  * the program's (`kqvm --type-table`, 2^20 entries by default) would otherwise be charged in
@@ -2569,4 +2572,24 @@ void kqvm_rtti_print_layouts(const kqvm_rtti_table_t* table, FILE* out) {
         }
     }
     pal_free(list);
+}
+
+void kqvm_rtti_census_hold(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type_id, int delta) {
+    if (!kqvm_rtti_census_follows(rtti, type_id)) {
+        return;
+    }
+    uint32_t* held = &rtti->entries[(size_t)type_id - KQVM_USER_TYPE_ID_START].held;
+#if defined(_MSC_VER)
+    if (delta > 0) {
+        (void)_InterlockedIncrement((volatile long*)held);
+    } else {
+        (void)_InterlockedDecrement((volatile long*)held);
+    }
+#else
+    if (delta > 0) {
+        (void)__atomic_add_fetch(held, 1u, __ATOMIC_SEQ_CST);
+    } else {
+        (void)__atomic_sub_fetch(held, 1u, __ATOMIC_SEQ_CST);
+    }
+#endif
 }

@@ -53,6 +53,9 @@ typedef struct kqvm_frozen_block {
     uint64_t born;      /* the epoch it was opened in: a cycle releases only older blocks */
     int released;       /* its pages given back, its entry free for another block */
     int remote;         /* frozen for a message from another node: counted in the remote share */
+    uint32_t* types;    /* the types imported at run time its value holds (rtti.h, the census): a block
+                         * a cycle keeps keeps them */
+    uint32_t type_count;
 } kqvm_frozen_block_t;
 
 /* A free range of the region, pages a released block gave back. */
@@ -79,6 +82,12 @@ typedef struct kqvm_frozen_region {
                              * a value in transit (a transfer, or a frozen value posted as it is) */
     size_t page_count;
     uint64_t epoch;         /* the current epoch of the lazy release, from 1 */
+    /* The census of the types imported at run time (rtti.h): the type table the blocks' types are
+     * noted in, and the epoch of the last cycle that ended -- every CPU of it reported, the types
+     * its kept blocks hold noted -- read by the reclaim of an unloaded library's entries
+     * (dynlib_load.c) through kqvm_frozen_census_done. */
+    const struct kqvm_rtti_table* rtti;
+    uint64_t census_done;
     /* The release (frozen_release in frozen.c), all under the mutex: the CPUs that must report
      * (the root and every actor alive), by serial; the cycle in progress -- its epoch and the
      * serials of the CPUs alive when it began, each to report a full collection of that epoch
@@ -183,6 +192,31 @@ static inline void kqvm_frozen_note_reached(kqvm_frozen_region_t* region, uint64
 /* A place outside every heap takes (`delta` 1) or lets go of (-1) the frozen value at `addr`:
  * its block is held meanwhile, whatever the collections reach. Nothing when `addr` is not in a
  * block. */
+/* The current epoch of the release (0 without a region): an unloaded library's range is retired in it. */
+static inline uint64_t kqvm_frozen_epoch_now(const kqvm_frozen_region_t* region) {
+    if (region == NULL || region->size == 0) {
+        return 0;
+    }
+#if defined(_MSC_VER)
+    return *(volatile const uint64_t*)&region->epoch;
+#else
+    return __atomic_load_n(&region->epoch, __ATOMIC_SEQ_CST);
+#endif
+}
+
+/* The epoch a copy notes the types it makes in (rtti.h, kqvm_rtti_census_note): the current one's low
+ * 32 bits; 0 without a region (no release cycle, nothing noted). */
+static inline uint32_t kqvm_frozen_census_epoch(const kqvm_frozen_region_t* region) {
+    if (region == NULL || region->size == 0) {
+        return 0;
+    }
+#if defined(_MSC_VER)
+    return (uint32_t)*(volatile const uint64_t*)&region->epoch;
+#else
+    return (uint32_t)__atomic_load_n(&region->epoch, __ATOMIC_RELAXED);
+#endif
+}
+
 static inline void kqvm_frozen_hold(kqvm_frozen_region_t* region, uint64_t addr, int delta) {
     int64_t index = kqvm_frozen_block_index(region, addr);
     if (index < 0) {
@@ -206,6 +240,18 @@ static inline void kqvm_frozen_hold(kqvm_frozen_region_t* region, uint64_t addr,
 /* Records that the block `index` reaches the blocks of the `count` addresses `refs` (its value
  * holds frozen values of older blocks). 1, or 0 out of memory. */
 int kqvm_frozen_block_set_refs(kqvm_frozen_region_t* region, size_t index, const uint64_t* refs, size_t count);
+/* Records the types imported at run time that the objects of the block `index` carry (its view as a heap,
+ * `mem`, walked once at the freeze), typed by `rtti`: a cycle that keeps the block notes them reached
+ * (the census, rtti.h). 1, or 0 out of memory. */
+struct kqvm_mem;
+int kqvm_frozen_block_set_types(kqvm_frozen_region_t* region, size_t index, const struct kqvm_mem* mem,
+                                const struct kqvm_rtti_table* rtti);
+/* The epoch of the last release cycle that ended (0: none yet), its census complete: an entry of an
+ * unloaded library retired before it, which it did not reach, is no value's type any more. */
+uint64_t kqvm_frozen_census_done(kqvm_frozen_region_t* region);
+/* Begins a release cycle now unless one runs (the reclaim of an unloaded library's entries wants a
+ * census): every CPU alive is asked for a full collection. */
+void kqvm_frozen_request_cycle(kqvm_frozen_region_t* region);
 
 /* How many blocks the region holds (not released), how many were reached in the current
  * epoch, how many references from a block to an older one, how many blocks a place outside

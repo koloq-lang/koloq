@@ -159,6 +159,14 @@ typedef struct kqvm_type_desc {
     /* A placeholder's (EXTERNAL, kind NONE) expected kind: the file's kind byte of
      * the type it stands for, 0 when the writer did not know it. */
     uint8_t expected_kind;
+    /* The reclaim of an unloaded library's entries (dynlib_load.c, doc/vm/dev/17): the last release
+     * cycle of the frozen region that reached the type (its epoch's low 32 bits: a marker met an
+     * object or a typed value of it, a copy made one), how many values in transit hold it, and
+     * how many times the entry was freed (TypeInfo carries it, kqvm_rtti_census_*). Written by
+     * the markers and the copies of every thread: relaxed atomics. */
+    uint32_t census;
+    uint32_t held;
+    uint32_t generation;
     /* The load whose own type this is (its handle id, kqvm_dynlib_t.id), 0 for a type of the
      * program or one shared by name: two classes of one name are one class, unless they are
      * the own types of two loads (two versions of one module loaded together). */
@@ -486,6 +494,60 @@ int kqvm_rtti_init(kqvm_rtti_table_t* table, size_t capacity);
 #define KQVM_RTTI_COMMITTED(t) __atomic_load_n(&(t)->committed, __ATOMIC_RELAXED)
 #define KQVM_RTTI_COMMITTED_SET(t, v) __atomic_store_n(&(t)->committed, (size_t)(v), __ATOMIC_RELAXED)
 #endif
+
+/* The census of the types imported at run time (doc/vm/dev/17): `type_id` was reached in the release
+ * cycle `epoch` -- a marker met an object or a typed value of it, or a copy made one. A type of the
+ * program (below `frozen_used`) is never freed, and not noted; one store when the epoch changes. */
+static inline void kqvm_rtti_census_note(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type_id, uint32_t epoch) {
+    if (rtti == NULL || epoch == 0 || type_id < KQVM_USER_TYPE_ID_START) {
+        return;
+    }
+    size_t i = (size_t)type_id - KQVM_USER_TYPE_ID_START;
+    if (i < rtti->frozen_used || i >= KQVM_RTTI_COMMITTED(rtti)) {
+        return;
+    }
+    uint32_t* census = &rtti->entries[i].census;
+#if defined(_MSC_VER)
+    if (*(volatile const uint32_t*)census != epoch) *(volatile uint32_t*)census = epoch;
+#else
+    if (__atomic_load_n(census, __ATOMIC_RELAXED) != epoch) __atomic_store_n(census, epoch, __ATOMIC_RELAXED);
+#endif
+}
+
+/* A value in transit (a message's argument, a reply: rt_actors.c) holds (`delta` 1) or lets go of
+ * (-1) a type imported at run time: an entry held is never freed, as no marker walks a transfer. */
+void kqvm_rtti_census_hold(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type_id, int delta);
+/* Whether `type_id` is a type imported at run time, one the census follows. */
+static inline int kqvm_rtti_census_follows(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type_id) {
+    if (rtti == NULL || type_id < KQVM_USER_TYPE_ID_START) {
+        return 0;
+    }
+    size_t i = (size_t)type_id - KQVM_USER_TYPE_ID_START;
+    return i >= rtti->frozen_used && i < KQVM_RTTI_COMMITTED(rtti);
+}
+
+/* A type id as a value of `lang.rtti` (TypeInfo._id, FieldInfo and MethodInfo._owner_id): the
+ * generation of an imported entry freed and taken again in the high 32 bits -- 0 until it is, the
+ * value then the id itself -- so that a value kept from before names no other type (doc/vm/dev/17). */
+static inline uint64_t kqvm_rtti_id_value(const kqvm_rtti_table_t* rtti, uint64_t id) {
+    if (id > UINT32_MAX || !kqvm_rtti_census_follows(rtti, (kqvm_type_id_t)id)) {
+        return id;
+    }
+    uint32_t generation = rtti->entries[(size_t)id - KQVM_USER_TYPE_ID_START].generation;
+    return generation == 0 ? id : ((uint64_t)generation << 32) | id;
+}
+
+/* The type a `lang.rtti` value names: its low 32 bits; for an imported entry whose generation is not
+ * the one the value carries -- freed since, perhaps another type now --, an id past the table, which
+ * every getter answers as no type (as the natives' NOT_FOUND). */
+static inline kqvm_type_id_t kqvm_rtti_value_id(const kqvm_rtti_table_t* rtti, uint64_t v) {
+    kqvm_type_id_t id = (kqvm_type_id_t)v;
+    if (!kqvm_rtti_census_follows(rtti, id)) {
+        return id;
+    }
+    uint32_t generation = rtti->entries[(size_t)id - KQVM_USER_TYPE_ID_START].generation;
+    return (uint32_t)(v >> 32) == generation ? id : (kqvm_type_id_t)UINT32_MAX;
+}
 
 /* Gives entries [0, count) (at most `capacity`) and their facts memory to write to, before a
  * writer fills them in place (a `.kqd` import). 1, or 0 when the system is out of memory. */

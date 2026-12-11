@@ -162,7 +162,8 @@ static kqvm_frozen_status_t kqvm_frozen_value_given(kqvm_cpu_t* cpu, kqvm_val_t 
         uint32_t ref_count = 0;
         kqvm_val_t frozen = kqvm_deep_copy_value_region_refs(&scratch_cpu, &block_cpu, scratch_val, KQVM_COPY_FREEZE,
                                                            &failed, NULL, 0, NULL, NULL, &refs, &ref_count);
-        if (failed || !kqvm_frozen_block_set_refs(region, index, refs, ref_count)) {
+        if (failed || !kqvm_frozen_block_set_refs(region, index, refs, ref_count) ||
+            !kqvm_frozen_block_set_types(region, index, &block, cpu->rtti)) {
             status = KQVM_FROZEN_NO_MEMORY;
         } else {
             frozen.tag = v.tag;

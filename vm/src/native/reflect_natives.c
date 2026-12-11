@@ -200,7 +200,7 @@ static uint64_t kqvm_reflect_new_any(kqvm_cpu_t* cpu, uint64_t addr, uint64_t ty
         return 0;
     }
     kqvm_reflect_write_own_field(cpu, any_class, any, 0, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)addr));
-    kqvm_reflect_write_own_field(cpu, any_class, any, 1, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)type_id));
+    kqvm_reflect_write_own_field(cpu, any_class, any, 1, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)kqvm_rtti_id_value(cpu->rtti, type_id)));
     return any;
 }
 
@@ -577,7 +577,7 @@ static int kqvm_native_reflect_has_field(kqvm_cpu_t* cpu) {
     char name[256];
     kqvm_reflect_arg_string(cpu, name_v.as.u64, name, sizeof(name));
     kqvm_type_id_t ftype;
-    int has = kqvm_reflect_find_field(cpu, (kqvm_type_id_t)type_v.as.u64, name, &ftype, NULL);
+    int has = kqvm_reflect_find_field(cpu, kqvm_rtti_value_id(cpu->rtti, type_v.as.u64), name, &ftype, NULL);
     kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_i64(KQVM_TYPE_BOOL, has));
     return 1;
 }
@@ -809,7 +809,7 @@ static int kqvm_native_reflect_has_method(kqvm_cpu_t* cpu) {
     kqvm_val_t name_v = kqvm_native_read_stack(cpu, d0, &d1);
     char name[256];
     kqvm_reflect_arg_string(cpu, name_v.as.u64, name, sizeof(name));
-    int has = kqvm_reflect_find_method(cpu, (kqvm_type_id_t)type_v.as.u64, name, -1, NULL);
+    int has = kqvm_reflect_find_method(cpu, kqvm_rtti_value_id(cpu->rtti, type_v.as.u64), name, -1, NULL);
     kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_i64(KQVM_TYPE_BOOL, has));
     return 1;
 }
@@ -842,7 +842,7 @@ static int kqvm_native_reflect_create(kqvm_cpu_t* cpu) {
     kqvm_val_t type_v = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t args_v = kqvm_native_read_stack(cpu, d0, &d1);
     size_t delta = d0 + d1;
-    kqvm_type_id_t class_id = (kqvm_type_id_t)type_v.as.u64;
+    kqvm_type_id_t class_id = kqvm_rtti_value_id(cpu->rtti, type_v.as.u64);
     const kqvm_type_desc_t* d = kqvm_rtti_get_true(cpu->rtti, class_id);
     uint64_t arg_addrs[KQVM_REFLECT_MAX_ARGS];
     kqvm_type_id_t arg_types[KQVM_REFLECT_MAX_ARGS];
@@ -880,7 +880,7 @@ static int kqvm_native_reflect_create(kqvm_cpu_t* cpu) {
 static int kqvm_native_reflect_spawn(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t type_v = kqvm_native_read_stack(cpu, 0, &d0);
-    kqvm_type_id_t class_id = (kqvm_type_id_t)type_v.as.u64;
+    kqvm_type_id_t class_id = kqvm_rtti_value_id(cpu->rtti, type_v.as.u64);
     const kqvm_type_desc_t* d = kqvm_rtti_get_true(cpu->rtti, class_id);
     struct kqvm_vm* vm = (struct kqvm_vm*)cpu->vm;
     kqvm_reflect_callee_t c;
@@ -1055,7 +1055,7 @@ static int kqvm_native_reflect_global_type_by_name(kqvm_cpu_t* cpu) {
         }
         kqvm_dynlib_unlock(cpu->dynlibs);
     }
-    kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)result));
+    kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_UINT64, (int64_t)kqvm_rtti_id_value(cpu->rtti, result)));
     return 1;
 }
 
