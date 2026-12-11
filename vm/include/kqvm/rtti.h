@@ -145,6 +145,9 @@ typedef struct kqvm_type_desc {
     /* A FUTURE that is a `stream<T>`'s handle (the file's kind 17, STREAM): read and handled as a
      * future; a call whose result it is opens a stream, held until its first read. */
     uint8_t is_stream;
+    /* An ENUM marked `#flags` (the file's kind 18, FLAGS_ENUM): read and handled as an enum; its
+     * values are sets of its members' bits, and RTTI reports its own kind. */
+    uint8_t is_flags;
     /* An INTERFACE or an ACTOR_INTERFACE (the file's kinds 15 and 16; the second
      * has is_actor as well): a class without fields, loaded as one so that it is
      * placed, traced and dispatched as a class parent. */
@@ -881,6 +884,9 @@ int kqvm_rtti_set_variant(kqvm_rtti_table_t* table, kqvm_type_id_t type_id, uint
  * type_id.
  */
 int kqvm_rtti_set_enum(kqvm_rtti_table_t* table, kqvm_type_id_t type_id, uint32_t name_idx);
+
+/* Marks the ENUM `type_id` (already set by kqvm_rtti_set_enum) a `#flags` enum. */
+void kqvm_rtti_set_enum_flags(kqvm_rtti_table_t* table, kqvm_type_id_t type_id);
 
 /* The members of the ENUM `type_id` (already set by kqvm_rtti_set_enum),
  * copied. Returns 0 on allocation failure or an out-of-range type_id. */

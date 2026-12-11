@@ -49,7 +49,7 @@ extern       = ".extern" [ "native" ] identifier [ "@" identifier ]
 origin       = "from" word [ word word ] [ "optional" ]   (* 25.6: library, package, version *)
                [ "=" fingerprint ] { "," word "=" fingerprint } ;   (* the symbol's, its members' *)
 package      = ".package" word word EOL ;                (* 25.6: the package, its version *)
-extern_kind  = "struct" | "enum" | "class" | "actor" "class" | "interface"
+extern_kind  = "struct" | [ "flags" ] "enum" | "class" | "actor" "class" | "interface"
              | "actor" "interface" | primitive          (* 15.2: what the type is *)
              | "ptr" "<" type_ref ">"                    (* an alias of a composite type, in place, *)
              | "tuple" "<" type_ref { "," type_ref } ">"  (* its type_refs base types or types *)
@@ -82,7 +82,7 @@ type_spec    = primitive                                     (* an alias *)
              | [ "actor" ] "interface" [ "extends" identifier { "," identifier } ]
                "{" [ member { "," member } ] "}"
              | "tuple" "<" type_ref { "," type_ref } ">"
-             | "enum" "{" identifier "=" [ "-" ] integer { "," identifier "=" [ "-" ] integer } "}"
+             | [ "flags" ] "enum" "{" identifier "=" [ "-" ] integer { "," identifier "=" [ "-" ] integer } "}"
              | "variant" "<" integer ":" type_ref { "," integer ":" type_ref } ">"
              | "array" "<" type_ref "," integer ">"
              | fn_type

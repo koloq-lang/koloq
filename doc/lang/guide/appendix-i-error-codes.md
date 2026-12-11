@@ -294,7 +294,9 @@ The parser found a token that cannot start what is expected at this place: a top
 - `` a signal has no body: it is a signature, received by the methods marked `handles` ``
 - `a signal returns nothing: it has no result type`
 - `the annotation '#native' binds no function` — a `#native` or `#extern` followed by no function declaration (spec 12.4).
-- `` unknown annotation `#name`: `#native`, `#extern`, `#kqc_def` or `#require` ``
+- `the annotation '#flags' marks an enum, not ...` and `the annotation '#flags' marks no enum` — a `#flags` before another declaration than an enum, or before none (spec 12.4).
+- `` the annotation `#flags` takes no key `` — `#flags` is written alone.
+- `` unknown annotation `#name`: `#flags`, `#native`, `#extern`, `#kqc_def` or `#require` ``
 
 **Example**
 ```koloq no-check
@@ -1191,6 +1193,7 @@ An integer value known at compile time — a literal, a folded expression, the v
 **Messages**
 - `Constant value 'value' does not fit in 'type'`
 - `Enum value 5000000000 does not fit an int32: an enum is stored on 32 bits`
+- `No bit is left for 'X': the member before it holds bit 31, the last of a #flags enum's 32 bits` — a member of a `#flags` enum given no value after bit 31 or after a negative member
 
 **Example**
 ```koloq no-check

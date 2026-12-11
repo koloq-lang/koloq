@@ -13,6 +13,18 @@ What the next published build brings, gathered here until it is cut.
   session imports and its earlier entries are analysed once and kept; each entry is analysed
   in a copy of that analysis, where each one read every library again. About 23 % fewer
   instructions over a session of 160 entries; what each entry prints does not change.
+- **Flags: an enum marked `#flags`** holds sets of bits (specification 3.11 rule 6, guide
+  16.9): a member given no value takes the next power of two, the first 1; `|`, `&`, `^`
+  and `~` on its values give a value of the enum, which shows the names of its bits joined
+  by `|` (`READ|WRITE`); `cast<E>(n)` takes any combination of its bits, 0 included; a
+  `match` on it compares exact values and needs `_` to be complete. An enum without it is
+  unchanged. The metadata of a `.kqs` records the mark in bit 1 of an enum's byte of flags.
+- **A new format revision, `f9` (ABI identity `1+f9;1.0.0-rc.2`)**: an enum marked `#flags`
+  has its own kind in the type table, `FLAGS_ENUM` (18), which the VM loads as an enum and
+  `lang.rtti` reports as `TypeKind.FLAGS_ENUM` -- a value added to that frozen enum. Objects
+  are KQOF version 6. Every `.kqx`, `.kqd`, `.kqs` and `.kqp` built before is refused and must
+  be rebuilt. In KQA such a type is `Access : flags enum { READ = 1, WRITE = 2 }`, and an
+  external one `.extern Access type flags enum`; `kqdis` writes it so.
 - **A loop reads a variant element where it is**: `for var x in xs { match (x) { ... } }`,
   `xs` an array of a variant with a struct or a tuple member, no longer copies each element
   into a block of the heap when the `match` begins the block, has no guard, and nothing else

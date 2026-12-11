@@ -867,7 +867,15 @@ int kqvm_rtti_set_enum(kqvm_rtti_table_t* table, kqvm_type_id_t type_id, uint32_
     kqvm_type_desc_t* desc = &table->entries[idx];
     desc->kind = KQVM_TDK_ENUM;
     desc->name_idx = name_idx;
+    desc->is_flags = 0;
     return 1;
+}
+
+void kqvm_rtti_set_enum_flags(kqvm_rtti_table_t* table, kqvm_type_id_t type_id) {
+    size_t idx = (size_t)type_id - KQVM_USER_TYPE_ID_START;
+    if (type_id >= KQVM_USER_TYPE_ID_START && idx < table->committed && table->entries[idx].kind == KQVM_TDK_ENUM) {
+        table->entries[idx].is_flags = 1;
+    }
 }
 
 int kqvm_rtti_set_enum_members(kqvm_rtti_table_t* table, kqvm_type_id_t type_id, const kqvm_enum_member_t* members,
@@ -1109,7 +1117,7 @@ uint8_t kqvm_rtti_file_kind(const kqvm_type_desc_t* desc) {
         case KQVM_TDK_ARRAY: return 2;
         case KQVM_TDK_POINTER: return 3;
         case KQVM_TDK_STRUCT: return 4;
-        case KQVM_TDK_ENUM: return 5;
+        case KQVM_TDK_ENUM: return desc->is_flags ? 18 : 5;
         case KQVM_TDK_TUPLE: return 6;
         case KQVM_TDK_VARIANT: return 7;
         case KQVM_TDK_FUNCTION: return 9;

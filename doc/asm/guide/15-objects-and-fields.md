@@ -65,14 +65,14 @@ it links with:
   has another type ("the field `message` of Oops is string, the unit names it as int32").
 
 **What an external type is.** `.extern T type` may end with what `T` is in the unit that
-defines it: a kind (`struct`, `enum`, `class`, `actor class`, `interface`, `actor
-interface`), or, when `T` is an alias of any other type, the type it names -- a base type
+defines it: a kind (`struct`, `enum`, `flags enum`, `class`, `actor class`, `interface`,
+`actor interface`), or, when `T` is an alias of any other type, the type it names -- a base type
 (`.extern UserId type int32`), a composite type written in place as in `.type`
 (`array<T, n>`, `tuple<…>`, `fn(…) -> T`, `future<T>`, `ptr<T>`), or the type of an earlier
 `.extern` line. A type written in place names only base types and types of earlier
 `.extern` lines, so that every type is declared before it is used
 ([Chapter 5](05-user-defined-types.md)); it stands for the unit's type of that shape.
-Without either, `T` is taken for a class. A `struct` or an `enum` said so is used by
+Without either, `T` is taken for a class. A `struct` or an enum said so is used by
 value; an alias is read as the type it names by every instruction. The object keeps what
 the line says (the kind, or the alias and the id of the type it names), and the link fails
 when the definition differs: another kind (`KQL-E001`), or an alias of a type of another
