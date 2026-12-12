@@ -68,9 +68,22 @@ void* pal_alloc_zeroed(size_t size) {
 }
 
 /* The arena (pal.h): calloc -- the system over-commits, so there is
- * nothing to commit. */
+ * nothing to commit.
+ *
+ * Linux: MAP_NORESERVE keeps the reservation out of the commit charge.
+ * Without it, every fork() charges each private writable mapping again, and
+ * the kernel merges adjacent reservations (the heap, then each actor's
+ * arena) into one: past the RAM plus swap of a small machine without swap,
+ * the heuristic overcommit refuses the fork (ENOMEM) and no child process
+ * starts, however little memory is in use. The memory really used does not
+ * change; under strict overcommit (mode 2) the kernel ignores the flag. */
 void* pal_mem_reserve(size_t size) {
-    void* base = mmap(NULL, size > 0 ? size : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#if defined(__linux__)
+    int flags = MAP_PRIVATE | MAP_ANON | MAP_NORESERVE;
+#else
+    int flags = MAP_PRIVATE | MAP_ANON;
+#endif
+    void* base = mmap(NULL, size > 0 ? size : 1, PROT_READ | PROT_WRITE, flags, -1, 0);
     return base == MAP_FAILED ? NULL : base;
 }
 

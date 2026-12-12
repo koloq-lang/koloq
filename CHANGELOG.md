@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **Child processes start on a small Linux machine without swap**: the VM reserved its heap
+  and each actor's arena as memory committed in advance, which every `fork()` counted again;
+  on a 4 GB machine without swap, `koloq test` with several jobs could not start `kqvm`
+  (`cannot allocate memory (ENOMEM)`). The reservations are now made with `MAP_NORESERVE`; the
+  memory really used does not change.
 - **koloq-repl links its entries faster**: the static libraries an entry links in (`base`,
   `actor`, `io`...) are read and decoded once for the session, each link taking a copy, and
   whether `kqc` compiled one is found once. About 14 % fewer instructions over a session of
