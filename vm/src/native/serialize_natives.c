@@ -3894,9 +3894,7 @@ static kqvm_type_id_t dec_local_of_shape(kqvm_decoder_t* dec, uint32_t s, int de
         return dec_local_named(dec, sh->name);
     }
     if (sh->code == SH_FUNCTION) {
-        kqvm_type_id_t tid = kqvm_rtti_find_type_by_name(dec->cpu->rtti, "__kq_funcobj");
-        /* `__nx_funcobj`: the name before the tool rename, in binaries built before it; remove once a seed writes `__kq_*`. */
-        return tid != 0 ? tid : kqvm_rtti_find_type_by_name(dec->cpu->rtti, "__nx_funcobj");
+        return kqvm_rtti_find_type_by_name(dec->cpu->rtti, "__kq_funcobj");
     }
     return 0;
 }
@@ -5379,8 +5377,7 @@ static int enc_is_funcobj(kqvm_cpu_t* cpu, const kqvm_type_desc_t* d) {
         return 0;
     }
     const char* name = kqvm_rtti_string(cpu->rtti, d->name_idx);
-    /* `__nx_funcobj`: the name before the tool rename, in binaries built before it; remove once a seed writes `__kq_*`. */
-    return name != NULL && (strcmp(name, "__kq_funcobj") == 0 || strcmp(name, "__nx_funcobj") == 0);
+    return name != NULL && strcmp(name, "__kq_funcobj") == 0;
 }
 
 /* A reference to another actor, in an image or a link's frame: nil, or its identity and its
