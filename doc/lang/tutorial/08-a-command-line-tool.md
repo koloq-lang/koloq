@@ -208,7 +208,7 @@ test report ... ok
 test shop ... ok
 test usage ... ok
 test doc/shop.money ... ok
-koloq test: 7 passed, 0 failed
+koloq test: 7 passed, 0 failed (test programs and doc examples)
 ```
 
 VS Code's **Testing** view lists the same cases, and runs one with a click.

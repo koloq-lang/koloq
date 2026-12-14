@@ -180,7 +180,7 @@ koloq test
 ```text
    Compiling shop 0.1.0
 test shop ... ok
-koloq test: 1 passed, 0 failed
+koloq test: 1 passed, 0 failed (test programs and doc examples)
 ```
 
 Change `6600` to `6500` and run it again: `koloq test` shows the failed assertion and what
