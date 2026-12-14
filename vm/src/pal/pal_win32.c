@@ -473,6 +473,38 @@ static void pal_win32_restore_output_cp(void) {
     SetConsoleOutputCP(g_pal_win32_saved_output_cp);
 }
 
+/* The console mode of stdout [0] and stderr [1] before pal_win32_console_vt, to put back. */
+static DWORD g_pal_win32_saved_out_mode[2];
+static int g_pal_win32_out_mode_set[2];
+
+static void pal_win32_restore_out_mode(void) {
+    for (int i = 0; i < 2; i++) {
+        if (g_pal_win32_out_mode_set[i]) {
+            SetConsoleMode(GetStdHandle(i == 0 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE), g_pal_win32_saved_out_mode[i]);
+        }
+    }
+}
+
+/* Escape sequences (colors, styles) interpreted on a console, as a POSIX terminal does: the
+ * console prints them as text until a program asks. cmd.exe asks for the scripts it runs, so
+ * only a program started without it shows them. */
+static void pal_win32_console_vt(void) {
+    int any = 0;
+    for (int i = 0; i < 2; i++) {
+        HANDLE h = GetStdHandle(i == 0 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+        DWORD mode;
+        if (GetConsoleMode(h, &mode) && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0 &&
+            SetConsoleMode(h, mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+            g_pal_win32_saved_out_mode[i] = mode;
+            g_pal_win32_out_mode_set[i] = 1;
+            any = 1;
+        }
+    }
+    if (any) {
+        atexit(pal_win32_restore_out_mode);
+    }
+}
+
 void pal_console_init(void) {
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
@@ -488,6 +520,7 @@ void pal_console_init(void) {
             atexit(pal_win32_restore_output_cp);
         }
     }
+    pal_win32_console_vt();
 }
 
 /* Set by pal_stdio_line_buffered(stdout): stdout is fully buffered and flushed
