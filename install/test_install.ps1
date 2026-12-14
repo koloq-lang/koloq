@@ -12,7 +12,9 @@
 #   - -Use turns a ~\.koloq\bin still a junction to a version's bin into a folder, the
 #     launchers kqapp installed moved into it (its .cmd, the shim's .launch and .exe pairs);
 #   - -Uninstall of the last version removes an empty ~\.koloq\bin, and keeps one that
-#     holds a file of the user's.
+#     holds a file of the user's;
+#   - on a CI runner (CI set), an install puts its two directories on the user's PATH and the
+#     last -Uninstall takes them off (the PATH is put back as it was after).
 #
 #   test_install.ps1 [-Install <install.ps1>]
 #
@@ -132,6 +134,28 @@ try {
     $r = Inst @('-Uninstall', '9.9.9'); Check '-Uninstall the last version again' ($r.Code -eq 0) $r.Out
     $left = @(Get-ChildItem -LiteralPath $H -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
     Check 'no empty bin, no toolchains left' (-not (Test-Path $Bin) -and -not (Test-Path $TC)) ("left: " + ($left -join ', '))
+
+    # The user's PATH, on a CI runner only (it is the machine's own): an install puts the
+    # toolchain's bin and ~\.koloq\bin on it, the last -Uninstall takes them off. The value and
+    # its type are put back as they were, whatever happens.
+    if ($env:CI) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        $before = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $kind = if ($null -ne $before) { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+        $userPath = { @([string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -split ';') }
+        $tb = Join-Path $Link 'bin'
+        try {
+            $r = Inst @('-From', $b2, '-NoSkills')
+            $p = & $userPath
+            Check 'an install puts its two directories on the user PATH' ($r.Code -eq 0 -and $p -contains $tb -and $p -contains $Bin) ($p -join ';')
+            $r = Inst @('-Uninstall', '9.9.9')
+            $p = & $userPath
+            Check '-Uninstall of the last version takes them off the user PATH' ($r.Code -eq 0 -and $p -notcontains $tb -and $p -notcontains $Bin) ($p -join ';')
+        } finally {
+            if ($null -ne $before) { $key.SetValue('Path', $before, $kind) } else { $key.DeleteValue('Path', $false) }
+            $key.Close()
+        }
+    }
 } finally {
     Pop-Location
     $env:HOME = $saved.HOME; $env:USERPROFILE = $saved.USERPROFILE; $env:KOLOQ_HOME = $saved.KOLOQ_HOME

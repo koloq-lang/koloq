@@ -46,7 +46,8 @@ A toolchain needs no variable: its VM finds its files from its own path.
 --use <version> switches the commands of ~/.koloq/bin, and the skills linked into an
 installed version, to an installed version; --list shows the installed builds;
 --uninstall <version> removes one (and the links to it; the skills linked into it then
-come from the version in use, or are removed) -- never koloq's store (~/.koloq/store).
+come from the version in use, or are removed; the last one gone, the script says to take
+~/.koloq/bin off the PATH) -- never koloq's store (~/.koloq/store, ~/.koloq/refs).
 <version> is a build's full name (1.0.0-rc.2+b36), or the version alone when one build of
 it is installed (1.0.0-rc.2); runtime-<...> for Koloq Runtime.
 
@@ -241,7 +242,13 @@ case "$ACTION" in
         rm -rf "${TOOLCHAINS:?}/$ARG"
         # The last version gone, its empty directories go too (rmdir: never a non-empty one).
         rmdir "$BIN" "$TOOLCHAINS" 2>/dev/null || true
-        say "koloq: $ARG removed (koloq's store, $HOME_DIR/store, is kept)"
+        say "koloq: $ARG removed (koloq's store and its refs, $HOME_DIR/store and $HOME_DIR/refs, are kept)"
+        # This script never writes a profile: the line the user added for $BIN is theirs to remove.
+        if [ ! -d "$BIN" ]; then
+            case ":$PATH:" in
+                *":$BIN:"*) say "koloq: $BIN is gone: remove it from your PATH (the line of your shell's profile)" ;;
+            esac
+        fi
         exit 0 ;;
 esac
 

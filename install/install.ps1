@@ -33,7 +33,8 @@
 # -Use <version> points ~\.koloq\toolchain, and the skills that come from an installed
 # version, at an installed version; -List shows the installed builds; -Uninstall <version>
 # removes one (and the junction when it was the one in use; the skills that came from it then
-# come from the version in use, or are removed) -- never koloq's store (~\.koloq\store).
+# come from the version in use, or are removed); the last one gone, ~\.koloq\toolchain\bin and
+# an empty ~\.koloq\bin leave the user's PATH -- never koloq's store (~\.koloq\store, ~\.koloq\refs).
 # <version> is a build's full name (1.0.0-rc.2+b36), or the version alone when one build of
 # it is installed (1.0.0-rc.2); runtime-<...> for Koloq Runtime.
 #
@@ -284,6 +285,27 @@ function Add-ToPath {
     $env:Path = (@($PathDirs) + $session) -join ';'
 }
 
+# The last version gone, the directories Add-ToPath put on the user's PATH leave it, and this
+# session's: the toolchain's always, ~\.koloq\bin when it is gone too (it stays, and on the PATH,
+# when it holds commands of the user's). With -NoModifyPath, only said.
+function Remove-FromPath {
+    $gone = @($PathDirs | Where-Object { $_ -ne $Bin -or -not (Test-Path -LiteralPath $Bin) })
+    if ($NoModifyPath) {
+        foreach ($d in $gone) {
+            if (($env:Path -split ';') -contains $d) { Say "remove $d from your PATH" }
+        }
+        return
+    }
+    $user = Get-UserPath
+    $parts = @(); if ($user.Value) { $parts = @($user.Value -split ';' | Where-Object { $_ }) }
+    $kept = @($parts | Where-Object { $gone -notcontains [Environment]::ExpandEnvironmentVariables($_) })
+    if ($kept.Count -ne $parts.Count) {
+        Set-UserPath ($kept -join ';') $user.Kind
+        Say "$($gone -join ' and ') removed from your PATH (new terminals see it)"
+    }
+    $env:Path = @($env:Path -split ';' | Where-Object { $_ -and $gone -notcontains $_ }) -join ';'
+}
+
 if ($List) {
     $cur = Get-CurrentVersion
     if (-not (Test-Path -LiteralPath $Toolchains)) { Write-Host 'no version installed'; return }
@@ -329,8 +351,9 @@ if ($Uninstall) {
         if ((Test-Path -LiteralPath $Bin -PathType Container) -and @(Get-ChildItem -LiteralPath $Bin -Force).Count -eq 0) {
             Remove-Item -LiteralPath $Bin -Force
         }
+        Remove-FromPath
     }
-    Say "$Uninstall removed (koloq's store, $(Join-Path $HomeDir 'store'), is kept)"
+    Say "$Uninstall removed (koloq's store and its refs, $(Join-Path $HomeDir 'store') and $(Join-Path $HomeDir 'refs'), are kept)"
     return
 }
 
