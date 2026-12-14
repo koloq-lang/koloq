@@ -555,6 +555,17 @@ static int kqvm_tls_apply_min_version(SSL_CTX* ctx, int64_t version) {
     return SSL_CTX_set_min_proto_version(ctx, want) == 1;
 }
 
+/* The roots the system trusts. OpenSSL's default paths are its own directory's cert.pem and
+ * certs/, which a POSIX system fills and Windows does not have: there the ROOT store of the
+ * current user, which includes the machine's, answers through OpenSSL's winstore. */
+static void kqvm_tls_trust_system_roots(SSL_CTX* ctx) {
+    SSL_CTX_set_default_verify_paths(ctx);
+#ifdef _WIN32
+    (void)SSL_CTX_load_verify_store(ctx, "org.openssl.winstore://");
+    ERR_clear_error();
+#endif
+}
+
 /* tls_context_create(is_server: bool, min_version: int32) -> int64. */
 static int kqvm_native_tls_context_create(kqvm_cpu_t* cpu) {
     size_t d0;
@@ -576,7 +587,7 @@ static int kqvm_native_tls_context_create(kqvm_cpu_t* cpu) {
              * switch for it) hostname checking. Secure by default, so a
              * client that sets nothing else
              * still validates its peer. */
-            SSL_CTX_set_default_verify_paths(ctx);
+            kqvm_tls_trust_system_roots(ctx);
             SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
             verify_mode = KQVM_TLS_VERIFY_REQUIRED;
             check_hostname = 1;
@@ -1248,13 +1259,21 @@ static void kqvm_tls_apply_timeout(pal_socket_t fd, int64_t timeout_ms) {
     (void)pal_socket_set_timeout_ms(fd, timeout_ms);
 }
 
+/* Whether a failed SSL call failed in the socket, with the system's cause. Read through the PAL:
+ * a Winsock failure (a read whose time limit passed, WSAETIMEDOUT) sets WSAGetLastError and
+ * never errno. Every SSL call is preceded by pal_os_error_clear. */
+static int kqvm_tls_socket_failed(SSL* ssl, int ret) {
+    pal_os_error_t cause = pal_os_error_take();
+    return SSL_get_error(ssl, ret) == SSL_ERROR_SYSCALL && cause.code != 0;
+}
+
 /* After a failed SSL call, in its worker: the system's cause stays for os_error (read by
- * kqvm_cpu_blocking_start after the work) only when the socket failed (SSL_ERROR_SYSCALL with
- * errno set); a failure of the protocol leaves no cause -- what OpenSSL's own calls left in
- * errno or GetLastError on the way is not one. Before ERR_clear_error. */
+ * kqvm_cpu_blocking_start after the work) only when the socket failed
+ * (kqvm_tls_socket_failed); a failure of the protocol leaves no cause -- what OpenSSL's own
+ * calls left in errno or GetLastError on the way is not one. Before ERR_clear_error. */
 static void kqvm_tls_keep_socket_cause(SSL* ssl, int ret) {
     int saved = errno;
-    if (SSL_get_error(ssl, ret) == SSL_ERROR_SYSCALL && saved != 0) {
+    if (kqvm_tls_socket_failed(ssl, ret)) {
         errno = saved;
         return;
     }
@@ -1269,7 +1288,7 @@ static kqvm_val_t kqvm_tls_handshake_work(kqvm_cpu_t* cpu, void* raw, int* out_f
         kqvm_tls_apply_timeout(ctx->fd, ctx->timeout_ms);
     }
     int32_t result;
-    errno = 0;
+    pal_os_error_clear();
     int rc = SSL_do_handshake(ctx->ssl);
     if (rc != 1 && kqvm_tls_call_waits(ctx, rc)) {
         kqvm_tls_io_ctx_free(ctx);
@@ -1336,7 +1355,7 @@ static kqvm_val_t kqvm_tls_send_work(kqvm_cpu_t* cpu, void* raw, int* out_faulte
     kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
     *out_faulted = 0;
     (void)cpu;
-    errno = 0;
+    pal_os_error_clear();
     /* Over a non-blocking socket a write may go out in part, and one that waited is made
      * again from the bytes that did not leave, in another array: OpenSSL is told both. */
     if (ctx->nonblocking) {
@@ -1401,11 +1420,11 @@ static int kqvm_native_tls_send(kqvm_cpu_t* cpu) {
  *   - SSL_ERROR_ZERO_RETURN, a proper close_notify;
  *   - SSL_ERROR_SSL / UNEXPECTED_EOF_WHILE_READING, OpenSSL 3.x's report of
  *     a peer that closed the TCP connection without one;
- *   - SSL_ERROR_SYSCALL with errno clear, the same thing on OpenSSL 1.1.
+ *   - SSL_ERROR_SYSCALL without a cause of the system, the same thing on OpenSSL 1.1.
  * The last two are a peer closing without close_notify, deliberately
  * treated as EOF: an HTTP server answering
  * `Connection: close` does it on every response.
- * A timeout (EAGAIN from SO_RCVTIMEO) is NOT one of them -- a timeout
+ * A timeout (EAGAIN from SO_RCVTIMEO, WSAETIMEDOUT on Windows) is NOT one of them -- a timeout
  * is an error, and reporting it as EOF would
  * silently truncate a slow response. */
 static int kqvm_tls_read_is_eof(SSL* ssl, int ret) {
@@ -1414,7 +1433,7 @@ static int kqvm_tls_read_is_eof(SSL* ssl, int ret) {
         return 1;
     }
     if (err == SSL_ERROR_SYSCALL) {
-        return errno == 0;
+        return !kqvm_tls_socket_failed(ssl, ret);
     }
     if (err == SSL_ERROR_SSL) {
         unsigned long reason = ERR_GET_REASON(ERR_peek_last_error());
@@ -1456,7 +1475,7 @@ static kqvm_val_t kqvm_tls_recv_work(kqvm_cpu_t* cpu, void* raw, int* out_faulte
     if (kept > 0) {
         got = (int)kept;
     } else if (want > 0 && buf != NULL) {
-        errno = 0;
+        pal_os_error_clear();
         got = SSL_read(ctx->ssl, buf, (int)want);
         if (got <= 0 && kqvm_tls_call_waits(ctx, got)) {
             got = 0;
@@ -1559,7 +1578,7 @@ static kqvm_val_t kqvm_tls_recv_text_work(kqvm_cpu_t* cpu, void* raw, int* out_f
     int failed = buf == NULL;
     if (buf != NULL) {
         len = kqvm_tls_take_held(ctx->handle, buf, 4);
-        errno = 0;
+        pal_os_error_clear();
         if (want > 0) {
             kqvm_tls_text_read(ctx, SSL_read(ctx->ssl, buf + len, (int)want), &len, &waits, &ended, &failed);
         }
@@ -1569,7 +1588,7 @@ static kqvm_val_t kqvm_tls_recv_text_work(kqvm_cpu_t* cpu, void* raw, int* out_f
                 break;
             }
             int need = (int)(kqvm_tls_utf8_length(buf[cut]) - (len - cut));
-            errno = 0;
+            pal_os_error_clear();
             kqvm_tls_text_read(ctx, SSL_read(ctx->ssl, buf + len, need), &len, &waits, &ended, &failed);
         }
     }
