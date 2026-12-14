@@ -88,12 +88,42 @@ then run the checks:
 | Level | Command | When |
 |---|---|---|
 | D | `tests/run_checks.sh --docs` | a change of documents or comments only: the licenses and the marks |
-| N0 | `tests/run_checks.sh --n0` | a quick check of a compiler change, a few minutes: the compiler's own stages |
+| N0 | `tests/run_checks.sh --n0` | a check of a compiler change: the compiler's own stages |
 | N1 | `tests/run_checks.sh --targeted` | before each commit: what changed since the last check |
 | N2 | `KQ_CHANGED_BASE=origin/main tests/run_checks.sh --step` | before a pull request: everything not merged yet |
 | N3 | `tests/run_checks.sh` | before a release: everything |
 
 A pull request carries a green N1 at least, and says which check ran, with its counts.
+
+**What N0 and N1 count from.** They check the files changed since the last green check on
+this clone; without one, the files the branch changes from `origin/main`. On a fresh clone
+of `main`, with nothing changed yet, that is no file at all: the level prints
+`0 file(s) changed` and checks nothing. Name the starting point yourself, a commit or a
+tag:
+
+```sh
+KQ_CHANGED_BASE=b36 tests/run_checks.sh --n0         # every file changed since the build b36
+KQ_CHANGED_BASE=origin/main tests/run_checks.sh --targeted
+```
+
+**How long they take** depends on how much changed and on the speed of one core, as for
+the build. An N0 over the 31 files changed from `b36` to `82a04ad` took 38 min 48 s on a
+4-core cloud machine (Scaleway DEV1-L, Debian 13, 1 GB at peak), and 4 min 55 s on a Mac mini M4.
+
+**Run the checks in the foreground**, or from your tool's own background task: never with
+the shell's `&`. A command a script starts with `&` ignores the interrupt signal (SIGINT),
+and so do the processes it starts. The `test.fixture` program interrupts a process it
+started and waits for it to end: under `&` the process goes on, the wait gives `-1`, and
+the case fails in every sweep.
+
+**A case can time out on a loaded machine.** The sweeps give each program 30 seconds; on a
+busy machine `deterministic_blocking_root` (`tests/vm/cases`) can reach that limit and show
+as a change. Run it alone before concluding that it fails:
+
+```sh
+kqc tests/vm/cases/programs/deterministic_blocking_root.kq -d /tmp/dbr --kqx dbr
+kqvm --deterministic --seed 1 /tmp/dbr/dbr.kqx </dev/null   # reads at the end of the input: 50000
+```
 
 Read each count against the expected one printed beside it. Among them,
 `licenses: ... 0 unlicensed` checks the rule above, `marks: ... 0 over the baseline` the

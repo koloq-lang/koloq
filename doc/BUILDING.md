@@ -1,7 +1,19 @@
 # Building Koloq from scratch
 
-Verified end to end on 2026-09-25 (macOS). `build/build.sh all` takes
-about 30 s once the prerequisites below are in place.
+Verified end to end on 2026-09-25 (macOS), and from a fresh clone on 2026-12-13 (Debian 13
+on a 4-core cloud machine).
+
+**The first `build/build.sh all`** on a fresh clone builds everything: the VM, then the
+standard library, the compiler and the tools with the seed, then again with the new compiler.
+It uses about two cores whatever the machine has, so its time depends mostly on the speed of
+one core. As an order of magnitude, at commit `82a04ad`:
+
+| machine | time | CPU | memory at peak |
+|---|---|---|---|
+| Mac mini M4 (10 cores) | 2 min 34 s | 272 s | 1.66 GiB |
+| Scaleway DEV1-L (4 cores, 8 GB, Debian 13) | 17 min 43 s | 1 823 s | 1.7 GB |
+
+After that, a build rebuilds only what changed: about 30 s when little did.
 
 **Windows** has its own sub-section in each step below. The same
 `build/build.sh` drives it from Git Bash; its `kqvm` step builds the C VM with MSVC
@@ -22,15 +34,18 @@ The C99 VM links four external libraries. BLAKE3 and Argon2 are vendored under
 brew install pcre2 openssl@3 libffi pkg-config bash
 
 # Debian / Ubuntu
-sudo apt-get install -y pkg-config libpcre2-dev libssl-dev libffi-dev zlib1g-dev
+sudo apt-get install -y pkg-config libpcre2-dev libssl-dev libffi-dev zlib1g-dev rsync
 
 # Fedora / RHEL
-sudo dnf install -y pkgconf-pkg-config pcre2-devel openssl-devel libffi-devel zlib-devel
+sudo dnf install -y pkgconf-pkg-config pcre2-devel openssl-devel libffi-devel zlib-devel rsync
 ```
 
+`rsync` is not a library of the VM: the checks (section 4) copy the tree with it. macOS has
+it; a minimal Linux image often does not.
+
 **OpenSSL 3.2 or later, 4.x included.** `crypto` uses `OSSL_set_max_threads`
-(`openssl/thread.h`, new in 3.2): Ubuntu 24.04's OpenSSL 3.0 does not build it, Ubuntu
-26.04's 3.5 does. Homebrew's default `openssl` is now 4.x: the VM builds with it under
+(`openssl/thread.h`, new in 3.2). Check with `openssl version`. Debian 12 and Ubuntu 24.04,
+with OpenSSL 3.0, do not build it; Debian 13 and Ubuntu 26.04, with 3.5, do. Homebrew's default `openssl` is now 4.x: the VM builds with it under
 `-Werror` (4.1.0, 2026-11-10), as with `openssl@3`. The build takes the OpenSSL that
 `pkg-config` finds first; to choose one, point it there:
 `export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"`, or give the Makefile
