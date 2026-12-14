@@ -40,8 +40,17 @@ Hello, world!
 ## The program
 
 A source file is either a `program`, which has a `main` function where it starts, or a
-`module`, which other files import. Replace `src/main.kq` with this program. First, the tax
-rate, a constant:
+`module`, which other files import. Replace `src/main.kq` with this program. It starts with
+its kind, then the modules it uses:
+
+```koloq from=shop/01/src/main.kq#head
+program main
+
+import io
+```
+
+`program main` says the file is a program; `import io` brings in the standard library's input
+and output module, which prints. Then the tax rate, a constant:
 
 ```koloq from=shop/01/src/main.kq#vat
 // The rate of the value-added tax, in percent.
@@ -78,9 +87,9 @@ fn main() {
 ```
 
 `val cents` has no type written: the compiler takes the type of `total`'s result. In a
-string, `{cents % 100:02}` formats the value on two digits, with a leading zero. `io` is
-the standard library's input and output module; the file imports it with `import io`
-under its `program` line. The whole file is [`shop/01/src/main.kq`](shop/01/src/main.kq).
+string, `{cents % 100:02}` formats the value on two digits, with a leading zero.
+`io.println` comes from the `io` the file imported. The whole file is
+[`shop/01/src/main.kq`](shop/01/src/main.kq).
 
 ```sh
 koloq run
@@ -106,8 +115,8 @@ koloq run
    Compiling shop 0.1.0
 koloq: error: kqc failed (exit 1): …
 Compiling program: shop
-…/shop/src/main.kq:25:25: error[KQC-E240]: Invalid assignment: a value of type 'int64' does not go in a place of type 'int32'
-   25 |     val cents : int32 = total(order)
+…/shop/src/main.kq:27:25: error[KQC-E240]: Invalid assignment: a value of type 'int64' does not go in a place of type 'int32'
+   27 |     val cents : int32 = total(order)
       |                         ^
 Compilation failure (1 error)
 ```

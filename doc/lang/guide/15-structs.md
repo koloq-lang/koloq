@@ -116,6 +116,30 @@ fn unit_segment() -> struct Segment {
 }
 ```
 
+### A Struct as a Parameter
+
+A parameter of a struct type is written like a variable of it: `p : struct Person`, or the
+`typedef`'s name. A struct is a value: the function gets a copy, and what it changes in it
+does not reach the caller. To change a struct, return the new one
+([30.2](30-argument-mutability.md#302-mutable-arguments-with-var)).
+
+```koloq
+fn greeting(p : struct Person) -> string {
+    return "{p.name} is {p.age}"
+}
+
+fn older(p : struct Person, years : int32) -> struct Person {
+    var q = p                      // a copy of the caller's struct
+    q.age += years
+    return q
+}
+
+greeting(person)                   // "John is 30"
+var later = older(person, 5)
+later.age                          // 35
+person.age                         // 30: the caller's struct is unchanged
+```
+
 ## 15.4 Complex and Nested Structs
 
 Structs can contain arrays, other structs, tuples, variants, maps, and function fields.

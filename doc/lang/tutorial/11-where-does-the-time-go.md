@@ -42,12 +42,12 @@ counts.
 
 ## Read it again, differently
 
-The profile is in `day.kqprof`; `koloq-prof` reads it again without running anything:
+The profile is in `day.kqprof`; `koloq prof` reads it again without running anything:
 
 ```sh
-koloq-prof report --lines day.kqprof          # the hottest source lines
-koloq-prof report --heap day.kqprof           # the heap, in more detail
-koloq-prof annotate day.kqprof cli/cli.kq     # the file, each line with its share
+koloq prof report --lines day.kqprof          # the hottest source lines
+koloq prof report --heap day.kqprof           # the heap, in more detail
+koloq prof annotate day.kqprof cli/cli.kq     # the file, each line with its share
 ```
 
 A source file is named as the profile names it, from `src/`: `cli/cli.kq`.
@@ -102,10 +102,10 @@ fn report(catalog : cat.Catalog) -> int32 {
 
 ```sh
 koloq profile --heap -o day2.kqprof -- report < events.txt
-koloq-prof diff day.kqprof day2.kqprof
+koloq prof diff day.kqprof day2.kqprof
 ```
 
-`koloq-prof diff` lists each function's time before and after, and the difference. The
+`koloq prof diff` lists each function's time before and after, and the difference. The
 collector's lines (`[gc young]`, `[gc full]`) shrink, and `shop_reports_day_of` no longer
 appears under `report`. In the heap section, `max_live_mb` falls to almost nothing: the
 peak now holds the catalog and a few strings, no longer the day's events. A run on a busy machine varies: compare runs made the same way, and
@@ -116,7 +116,7 @@ profile again before you trust a small difference.
 - `koloq profile -- <arguments>` runs the program under the profiler and reports by
   function, by line, and on the heap.
 - The live objects at the peak, and where they were born, say what holds the memory.
-- `koloq-prof report`, `annotate` and `diff` read a saved profile again.
+- `koloq prof report`, `annotate` and `diff` read a saved profile again.
 - Change one thing, profile again, compare.
 
 **Read next**: [the `koloq-prof` appendix](../guide/appendix-l-koloq-prof.md).
