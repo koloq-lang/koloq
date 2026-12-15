@@ -25,7 +25,6 @@ What the next published build brings, gathered here until it is cut.
 - **A failed compilation shows kqc's command line only with `--verbose`**: `koloq build` and
   `koloq run` print `kqc failed (exit 1)` and the compiler's messages; `--verbose` adds the
   command line, as the help says.
-
 - **Child processes start on a small Linux machine without swap**: the VM reserved its heap
   and each actor's arena as memory committed in advance, which every `fork()` counted again;
   on a 4 GB machine without swap, `koloq test` with several jobs could not start `kqvm`
@@ -39,6 +38,30 @@ What the next published build brings, gathered here until it is cut.
   session imports and its earlier entries are analysed once and kept; each entry is analysed
   in a copy of that analysis, where each one read every library again. About 23 % fewer
   instructions over a session of 160 entries; what each entry prints does not change.
+- **Windows: `net.tls` trusts the system's roots, and a read that timed out fails**: a
+  verifying client had no root certificate at all on Windows, so every public certificate was
+  refused; the `ROOT` store now answers. A read whose time limit passed was taken for the end of
+  the stream, so `WebSocket.receive(timeout_ms)` over `wss://` gave a closed connection; it now
+  fails with its timeout, as on macOS and Linux.
+- **Windows: colors on the console**: `kqvm` turns on escape sequences on its console, so a
+  program started by an `.exe` launcher has its colors, as one started by a `.cmd` had; the mode
+  is put back at exit, like the code page.
+- **Windows: `koloq-sweep` without `--build-dir`**: the default build directory is written with
+  `/`, so the cases that name `{run}` or `{bin}` no longer differ, and a long case id is cut
+  shorter to stay under the 260-character path limit. The test of `time` spans reads its cases
+  whatever the line ends of the checkout.
+- **The older helper type names are no longer read**: the VM (deep copy, serialization), the
+  linker and the assembler look for the `__kq_` helper types only; binaries that still carry
+  the `__nx_` names come from before 1.0.0-rc.2, whose ABI is refused anyway.
+- **Documentation**: the README says where the name comes from and how it is said
+  (/ko.lɔk/), and names 1.0.0-rc.2; BUILDING.md and CONTRIBUTING.md give the first build's real
+  time, the need for `rsync` and OpenSSL 3.2 or later, and what N0 and N1 count from on a
+  fresh clone. The tutorial and the guide fix what a first user on Windows tripped on.
+
+## 1.0.0-rc.2+b36
+
+A test build of 1.0.0-rc.2, and the bootstrap seed of the next builds.
+
 - **Flags: an enum marked `#flags`** holds sets of bits (specification 3.11 rule 6, guide
   16.9): a member given no value takes the next power of two, the first 1; `|`, `&`, `^`
   and `~` on its values give a value of the enum, which shows the names of its bits joined
