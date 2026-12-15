@@ -736,8 +736,8 @@ with `--doc`, the doc tests only. The runs go through the toolchain's test engin
       the end of the program's outputs.
 
     A passing test's output is not shown. An interruption stops the run with status 130.
-12. Prints `koloq test: <p> passed, <f> failed` and the names of the failed tests, on
-    stderr. Status 1 if any failed, else 0.
+12. Prints `koloq test: <p> passed, <f> failed (test programs and doc examples)` and the
+    names of the failed tests, on stderr. Status 1 if any failed, else 0.
 13. **`--bless`** writes the references instead of comparing with them: each selected
     test that compares its standard output with a file — a test program's reference,
     a case's `stdout` or the reference it takes from its program — runs without that

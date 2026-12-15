@@ -189,7 +189,7 @@ koloq test web
 
 ```text
 test web ... ok
-koloq test: 1 passed, 0 failed
+koloq test: 1 passed, 0 failed (test programs and doc examples)
 ```
 
 ## What you learned

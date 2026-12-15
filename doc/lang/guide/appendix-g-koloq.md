@@ -145,7 +145,7 @@ koloq test
 ```text
    Compiling greetings 0.1.0
 test greet ... ok
-koloq test: 1 passed, 0 failed
+koloq test: 1 passed, 0 failed (test programs and doc examples)
 ```
 
 The tests run side by side, and what a test prints is shown only when it fails.

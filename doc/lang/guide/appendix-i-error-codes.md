@@ -861,8 +861,8 @@ import io
 A struct or an enum type is named alone in a type position. In a type, a struct is written `struct Name` and an enum `enum Name` (a typedef can give it a plain name).
 
 **Messages**
-- `struct qualifier missing`
-- `enum qualifier missing`
+- `struct qualifier missing: a struct is named with its keyword in a type, write 'struct <Name>'`
+- `enum qualifier missing: an enum is named with its keyword in a type, write 'enum <Name>'`
 
 **Example**
 ```koloq no-check
@@ -875,7 +875,7 @@ fn main() {
 }
 ```
 ```text
-example.kq:6:13: error[KQC-E206]: enum qualifier missing
+example.kq:6:13: error[KQC-E206]: enum qualifier missing: an enum is named with its keyword in a type, write 'enum Color'
 ```
 
 **Fix.** Add the keyword: `var c : enum Color = Color.RED`, `var p : struct Point = {x: 1, y: 2}`.

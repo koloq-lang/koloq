@@ -99,7 +99,7 @@ koloq test
    Compiling shop 0.1.0
 test shop ... ok
 test doc/shop.money ... ok
-koloq test: 2 passed, 0 failed
+koloq test: 2 passed, 0 failed (test programs and doc examples)
 ```
 
 The example of `shop.money` ran as a test of its own, `doc/shop.money`: the documentation
