@@ -9,6 +9,23 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **The last uninstall leaves the `PATH` as it found it**: when `install.ps1 -Uninstall` removes
+  the last build, it takes `toolchain\bin` and `bin` off the user `PATH` (the registry value
+  keeps its kind) and off the session's; with `-NoModifyPath` it says which to remove.
+  `install.sh`, which never writes a profile, says to remove the line of the shell's profile
+  when `bin` is gone but still on the `PATH`. Both say that the store and its refs are kept.
+- **KQC-E206 says what to write**: a struct or an enum named alone in a type gave
+  `struct qualifier missing`; the message now gives the fix, `write 'struct Point'` (or
+  `'enum Color'`), with the name as it was written, module included.
+- **`koloq test` says what its summary counts**: `koloq test: 0 passed, 1 failed (test programs
+  and doc examples)`, where it read as the count of a program's own cases printed above it.
+- **`:doc` finds a name written without its module**: in `koloq repl`, `:doc println` is looked
+  up in the modules the session imports and the implicit ones, then in every library; one
+  module that has it shows its documentation, several are listed to choose from.
+- **A failed compilation shows kqc's command line only with `--verbose`**: `koloq build` and
+  `koloq run` print `kqc failed (exit 1)` and the compiler's messages; `--verbose` adds the
+  command line, as the help says.
+
 - **Child processes start on a small Linux machine without swap**: the VM reserved its heap
   and each actor's arena as memory committed in advance, which every `fork()` counted again;
   on a 4 GB machine without swap, `koloq test` with several jobs could not start `kqvm`
