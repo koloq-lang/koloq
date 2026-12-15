@@ -234,3 +234,39 @@ Cat) { return }`). A field, an element or a call are not narrowed either: give t
 `val` first (`val pet = self.pet`). A variable the block assigns is not narrowed in it at all,
 and an error on one of its members says so. A `match` on types narrows the same way
 ([25.11](25-match.md#2511-matching-types)).
+
+## 21.6 A Type Tested Against an Interface
+
+A type tested against an interface is `true` when the type holds it, as a constraint
+`<T isfrom I>` asks ([138.10](138-interfaces.md#13810-constraining-a-type-parameter-by-an-interface)): `int32 isfrom Printable` is `true`,
+and so is a class that implements `Printable`.
+
+In a generic function, `if T isfrom I` alone lets the `then` block use what `I` declares
+on a value of `T`, whatever `T`'s own constraints. That block is compiled only for a `T`
+that holds `I`; for any other type, it is left out and the `else` block runs:
+
+```koloq
+class Ticket implements Equatable<Ticket> {
+    val id : int32
+    fn init(id : int32) {
+        self.id = id
+    }
+    operator == (other : Ticket) -> bool {
+        return self.id == other.id
+    }
+}
+
+fn described<T isfrom Equatable<T>>(x : T) -> string {
+    if T isfrom Printable {
+        return "the value {x}"      // T holds Printable here
+    }
+    return "a value without text"
+}
+
+var d_num = described(42)            // "the value 42"
+var d_ticket = described(Ticket(7))  // "a value without text"
+```
+
+Outside the `then` block, `T` keeps its own constraints: `"{x}"` after the `if` is still
+`KQC-E210`. The test must be the whole condition: combined with `and`, `or` or `not`, it
+is an ordinary boolean.

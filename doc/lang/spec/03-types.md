@@ -468,7 +468,10 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
    - otherwise the static type of `x`, a typedef being distinct from its base (3.12), and
      `string<N>` from `string` and from `string<M>`.
 2. `x isfrom T` is true when the type of `x` is `T` or is made from it: a subclass, a
-   typedef chain followed down, a variant's declared type and those it is made from.
+   typedef chain followed down, a variant's declared type and those it is made from. A
+   type tested against an interface (`int32 isfrom Printable`) is true when the type holds
+   it, as the constraint `<T isfrom I>` asks (15.9): a class that implements it, or a base
+   type, a `struct` or an `enum` an extension makes hold it.
 3. The left operand may be a type (`int8 is int`). The right operand is a type, never a
    value. A test whose answer is known at compile time is computed then; the others when
    the program runs. A variant tested against a family (3.4) is true when the member it
@@ -496,3 +499,13 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
    refused (`KQC-E204`).
    *(tested by `regression/lcg__is_narrows_a_name`,
    `regression/lcg__is_does_not_narrow_after_or`, `lcg__a_reassigned_name_is_not_narrowed`)*
+6. **A type parameter tested against an interface.** When the condition of an `if` is
+   `T isfrom I` alone, `T` a type and `I` an interface, the `then` block is compiled only
+   for a `T` that holds `I`, and `T` holds `I` there: a generic body may use what `I`
+   declares on a value of `T` in that block (`"{x}"` with `I` `Printable`), whatever `T`'s
+   own constraints. For a `T` that does not hold `I` -- an instance of the generic for such
+   a type, or a type written so --, the `then` block is neither checked nor generated, and
+   the `else` block runs. Outside the `then` block, `T` keeps its constraints. A test
+   combined with `and`, `or` or `not` does not do so.
+   *(tested by `regression/lcg__isfrom_an_interface_holds_it_in_the_then_block`,
+   `modules/test/basics`)*

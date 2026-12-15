@@ -341,7 +341,8 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; `regression/…
    body, whether it is checked on its template (rule 4) or on each instance: `"{x}"` and
    `cast<string>(x)` of a value of `T` -- or of an array, a tuple or a struct instance that
    holds one -- are permitted when `T` is constrained `isfrom Printable` (15.12 rule 2a), or
-   by `is` a type or a family whose types have a text (`<T is numeric>`), and refused where
+   by `is` a type or a family whose types have a text (`<T is numeric>`), or in the `then`
+   block of `if T isfrom Printable` (3.15 rule 6), and refused where
    the generic is written otherwise (`KQC-E210`, "A value of 'T' has the text its
    constraints give, and they give none: constrain it `<T isfrom root.Printable>` to
    write it"), whether it is called or not, and whatever the calls give. A body checked on
@@ -468,7 +469,8 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; `regression/…
    without `Printable` still has its text, but does not meet the constraint; nor does an
    enum, a `struct`, a tuple or an array, which a formatted string writes by default
    (5.11) without an extension: each is refused at the call (`KQC-E260`). A generic body
-   writes a value of its parameter only under that constraint, or one by `is` (15.9 rule 8).
+   writes a value of its parameter only under that constraint, or one by `is`, or in the
+   `then` block of `if T isfrom Printable` (15.9 rule 8, 3.15 rule 6).
    *(tested by `regression/lcg__printable_held_by_a_class_an_extension_and_the_base_types`, `regression/lcg__printable_not_held_by_an_operator_alone`,
    `regression/lcg__printable_not_held_by_a_struct_shown_by_default`,
    `regression/lcg__printable_not_held_by_an_array_shown_by_default`)*

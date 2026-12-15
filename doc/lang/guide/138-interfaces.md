@@ -367,7 +367,8 @@ is not declared `Printable`.
 A generic writes a value of its type parameter only when the parameter's constraints give it
 a text: `isfrom Printable`, or `is` a family whose types have one (`<T is numeric>`). A free
 `T` has none, whatever the calls give -- in a generic function as in a method of a generic
-class -- and `"{x}"` is refused where the generic is written (`KQC-E210`):
+class -- and `"{x}"` is refused where the generic is written (`KQC-E210`), except in the
+`then` block of `if T isfrom Printable` ([21.6](21-type-operators.md#216-a-type-tested-against-an-interface)):
 
 ```koloq no-check
 fn tag<T>(x : T) -> string {
