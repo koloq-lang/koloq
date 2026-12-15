@@ -26,6 +26,11 @@ Every assertion throws `AssertException` (extends `Exception`, see
 [`root`](48-root.md)) on failure — a test case is simply a `fn()` that throws to
 fail.
 
+`assert_eq` writes both values in its message when their type is also `Printable` -- the
+numbers, `string`, `char`, `bool`, and a type that declares it:
+`assert_eq failed: expected 4, got 5` for `assert_eq<int32>(5, 4)`. For any other type it
+says `assert_eq failed: values are not equal`.
+
 `assert_throws` / `assert_throws_t` take a `fn()` **value**: pass a named
 top-level function by reference, or a zero-parameter lambda whose body is a call
 (`| | { f() }`) — see [Lambdas](29-lambdas.md); an inline `fn() { ... }` literal is not
