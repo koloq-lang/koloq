@@ -9,6 +9,22 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`if T isfrom I` makes `T` hold the interface in its `then` block** (specification 3.15
+  rule 6, guide 21.6): a generic body may use there what `I` declares on a value of `T`
+  (`"{x}"` with `I` `Printable`), whatever `T`'s own constraints; outside the block `T`
+  keeps them. For a type that does not hold `I`, the `then` block is neither checked nor
+  generated, and the `else` block runs. A type tested against an interface
+  (`int32 isfrom Printable`) now answers whether it holds it, where it failed with
+  `KQC-E900`.
+- **`test.assert_eq` says the values it compared** when their type has a text (the numbers,
+  `string`, `char`, `bool`, a type that declares `Printable`):
+  `assert_eq failed: expected 5, got 4`. Any other `Equatable` type keeps
+  `assert_eq failed: values are not equal`; the signature does not change.
+- **A frozen API reference changes**: the fingerprint of `test.assert_eq`
+  (`tests/frozen/api/test.txt`) changes with its body, as a generic function's fingerprint
+  covers it. Its signature is the same, and a binary built earlier keeps its own instance
+  of it.
+
 - **Child processes start on a small Linux machine without swap**: the VM reserved its heap
   and each actor's arena as memory committed in advance, which every `fork()` counted again;
   on a 4 GB machine without swap, `koloq test` with several jobs could not start `kqvm`
