@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+## 1.0.0-rc.2+b37
+
+The first user's feedback on Windows and on the tutorial, and fixes on Linux and Windows.
+Same ABI as b36 (`1+f9;1.0.0-rc.2`): what b36 built runs on b37.
+
 - **The last uninstall leaves the `PATH` as it found it**: when `install.ps1 -Uninstall` removes
   the last build, it takes `toolchain\bin` and `bin` off the user `PATH` (the registry value
   keeps its kind) and off the session's; with `-NoModifyPath` it says which to remove.
@@ -57,6 +62,14 @@ What the next published build brings, gathered here until it is cut.
   (/ko.lɔk/), and names 1.0.0-rc.2; BUILDING.md and CONTRIBUTING.md give the first build's real
   time, the need for `rsync` and OpenSSL 3.2 or later, and what N0 and N1 count from on a
   fresh clone. The tutorial and the guide fix what a first user on Windows tripped on.
+
+**Known issues**
+
+- **Loading a dynamic library while other actors run is a data race**: `lang.dynlib` writes
+  the VM's type tables under its lock while running actors read them without it (a class
+  test as a message begins, an allocation, a method lookup). ThreadSanitizer reports it on
+  the case `dynlib_type_ranges_freed`; its output is right. A program that loads its
+  libraries before it starts its actors is not concerned. It was already in b36.
 
 ## 1.0.0-rc.2+b36
 
