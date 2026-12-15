@@ -1,6 +1,6 @@
 # 0. Install and say hello
 
-You install the toolchain, then you try your first lines of Koloq in `koloq-repl`, the
+You install the toolchain, then you try your first lines of Koloq in `koloq repl`, the
 interactive prompt. No file, no build: you type a line and see its value.
 
 ## Install the toolchain
@@ -20,8 +20,8 @@ On Windows, in PowerShell:
 
 `--pre` (`-Pre`) takes the newest release, a release candidate included; once a stable
 version is out, you can leave it off. The installer says where it put the toolchain and how to
-put its `bin` directory on your `PATH`. Homebrew, scoop, winget and Debian packages are
-other ways in: the [download page](https://koloq.org/download/) lists them. Each file of a
+put its `bin` directory on your `PATH`. Homebrew, scoop and Debian packages are
+other ways in: the [install page](https://koloq.org/install/) lists them. Each file of a
 release says where it was built: with the GitHub CLI, `gh attestation verify <file> -R
 koloq-lang/koloq` checks that the release workflow of Koloq's repository built it.
 
@@ -38,10 +38,10 @@ It prints the version you installed.
 Start the prompt:
 
 ```sh
-koloq-repl
+koloq repl
 ```
 
-Type an expression, then Enter. `koloq-repl` prints its value and its type:
+Type an expression, then Enter. `koloq repl` prints its value and its type:
 
 ```koloq
 1 + 2 * 3          // 7 : int32
@@ -87,7 +87,7 @@ stock = "five"
 ```text
 error[KQC-E240]: Invalid assignment: a value of type 'string' does not go in a place of type 'int32'
    | stock = "five"
-   |       ^
+   |         ^
 ```
 
 The compiler refuses it before anything runs. Every error has a code, here `KQC-E240`;
@@ -99,21 +99,20 @@ session.
 
 ## The editor
 
-Install **Visual Studio Code**, then its extension **Koloq Support**. It colors the
-code, shows errors as you type, completes names and runs the debugger. Download
-`koloq-vscode-0.20.0.vsix` from the [download page](https://koloq.org/download/), then:
+Install **Visual Studio Code**, then its extension **Koloq Support**, from the Visual Studio
+Marketplace. It colors the code, shows errors as you type, completes names and runs the
+debugger:
 
 ```sh
-code --install-extension koloq-vscode-0.20.0.vsix
+code --install-extension koloq.koloq-vscode
 ```
 
-or, in VS Code, *Extensions › … › Install from VSIX…*. The extension will also come from the
-Visual Studio Marketplace. It needs the toolchain you installed above: *Koloq: Check
+or, in VS Code, open *Extensions* and search for `koloq.koloq-vscode`. It needs the toolchain you installed above: *Koloq: Check
 Toolchain* says which one it found, and it tells you when it is too old. Step 2 uses it; any other editor works for the rest.
 
 ## What you learned
 
-- `koloq-repl` evaluates a line and prints its value and type.
+- `koloq repl` evaluates a line and prints its value and type.
 - `val` declares a name whose value never changes, `var` one whose value does.
 - `"{expression}"` puts a value in a string.
 - Types are checked before the code runs, and every error has a code.

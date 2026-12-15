@@ -6,7 +6,7 @@ extensions, lambdas and iterators.
 
 ## Try a form first
 
-When you are not sure of a form, try it in `koloq-repl` before you write it in a file. The
+When you are not sure of a form, try it in `koloq repl` before you write it in a file. The
 next sections use a lambda to filter an array; this is what it does:
 
 ```koloq
@@ -195,7 +195,7 @@ The chair brought in the most, so it comes first.
 
 ## What you learned
 
-- `koloq-repl` is where you try a form before you write it.
+- `koloq repl` is where you try a form before you write it.
 - A sum type (`variant<…>`) says a value has one of several shapes; `match` takes it
   apart, and must cover every shape.
 - A generic class or function takes types as parameters (`Tally<K>`).

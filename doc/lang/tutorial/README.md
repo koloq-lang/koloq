@@ -34,7 +34,7 @@ each step ends with the chapters to read next.
 
 ### Part 1: The short path
 
-0. [Install and say hello](00-install-and-say-hello.md) — values, `val` and `var`, types; the installer, `koloq-repl` (10 min)
+0. [Install and say hello](00-install-and-say-hello.md) — values, `val` and `var`, types; the installer, `koloq repl` (10 min)
 1. [A first program](01-a-first-program.md) — `program`, `fn`, `const`, `for`; `koloq new`, `koloq run`, the compiler's messages (15 min)
 2. [Shape the data](02-shape-the-data.md) — `struct`, `enum`, arrays, maps, `typedef`; the editor (20 min)
 3. [Products and orders](03-products-and-orders.md) — classes, methods, `private`, inheritance, `Printable`; `koloq test` (25 min)
@@ -44,11 +44,11 @@ each step ends with the chapters to read next.
 ### Part 2: The rest of the way
 
 6. [Read the catalog](06-read-the-catalog.md) — files, JSON, text; the standard library reference (20 min)
-7. [Reports](07-reports.md) — generics, extensions, lambdas, streams, sum types, `match`; `koloq-repl` to try a form (35 min)
+7. [Reports](07-reports.md) — generics, extensions, lambdas, streams, sum types, `match`; `koloq repl` to try a form (35 min)
 8. [A command-line tool](08-a-command-line-tool.md) — arguments, standard input and output, exit status; `tests/cases.toml` (20 min)
 9. [A shared stock](09-a-shared-stock.md) — actors, `spawn`, `await`, `async`, futures; the debugger on actors (35 min)
 10. [Serve the orders](10-serve-the-orders.md) — an HTTP server and its client; a test with a server (25 min)
-11. [Where does the time go](11-where-does-the-time-go.md) — reading your own program; `koloq profile`, `koloq-prof` (20 min)
+11. [Where does the time go](11-where-does-the-time-go.md) — reading your own program; `koloq profile`, `koloq prof` (20 min)
 12. [Share it](12-share-it.md) — dependencies, the manifest; `koloq add`, `koloq pack`, `kqapp` (25 min)
 13. [With a coding agent](13-with-a-coding-agent.md) — the skills for coding agents, `koloq-mcp` (10 min)
 14. [Where to go next](14-where-to-go-next.md) — the guide, the specification, the demonstrators (5 min)
