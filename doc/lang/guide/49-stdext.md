@@ -47,6 +47,31 @@ var at = s.find("World")         // 9 (index within the untrimmed string)
 var ps = s.trim().split(", ")    // ["Hello", "World"]
 ```
 
+**Splitting on whitespace.** `split` cuts at an exact separator and keeps the empty pieces:
+`"a  b".split(" ")` is `["a", "", "b"]`. To take the words of a text whatever spaces, tabs
+or newlines separate them, split on the pattern `\s+` of [`regex`](59-regex.md), the text
+trimmed first so that no empty piece begins or ends it:
+
+```koloq
+import regex
+
+val line = "  the quick\tbrown   fox\n"
+val words = regex.compile("\\s+").split(line.trim())    // ["the", "quick", "brown", "fox"]
+```
+
+Without `regex`, `split(" ")` and skipping the empty pieces does it when the words are
+separated by spaces alone:
+
+```koloq
+var kept : array<string> = []
+for var w in "the  quick brown".split(" ") {
+    if not w.is_empty() {
+        kept.append(w)
+    }
+}
+// kept: ["the", "quick", "brown"]
+```
+
 ## 49.2 Array Methods
 
 Every array receives these via `export extension<kq_array : A isfrom array<T>> { ... }`

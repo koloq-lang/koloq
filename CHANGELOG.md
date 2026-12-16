@@ -9,6 +9,20 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`out of heap` says what to do under `koloq run`**: `KQVM-E302` adds, after `retry with a
+  larger --heap-size`, `(under koloq run: heap-size = "64M" in koloq.toml's [package], or
+  KOLOQ_VM_HEAP_SIZE=64M)`, as `koloq run` has no `--heap-size` of its own. The guide (68, a
+  large file and the heap) and the tutorial (8) say it where a file is read whole.
+- **The uninstall says what is there**: `install.sh --uninstall` and `install.ps1 -Uninstall`
+  name koloq's store and refs as kept only when they exist; `install.sh`, the last build gone
+  with `bin` still on the `PATH`, says to take it off where it was added, as it writes no
+  profile.
+- **A lambda written `fn(...)` is told the bars**: `fn(a : T, ...)`, `fn() {` or `fn() ->` in an
+  expression gives `KQC-E100: a lambda is not written fn(...)`, its help the form
+  `| x : int32 | -> int32 { x + 1 }`, where it was `KQC-E101: expected ), found :`.
+- **Splitting on whitespace, documented** (guide 49.1): `regex.compile("\\s+").split(line.trim())`,
+  or `split(" ")` and the empty pieces skipped.
+
 ## 1.0.0-rc.2+b37
 
 The first user's feedback on Windows and on the tutorial, and fixes on Linux and Windows.
