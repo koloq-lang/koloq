@@ -1,0 +1,137 @@
+name: kqapp services
+
+# kqapp install --service, end to end on the service managers of Linux and Windows
+# (tests/kqapp/service/run.sh): a program registered, started, killed and started again,
+# installed again, removed; a program that ends with status 0, started again under
+# --restart always only. launchd is checked by the same script on a Mac, by hand.
+#
+# Started by hand only (Actions > kqapp services > Run workflow): no push runs it.
+#   linux    systemd as the container's first process (a runner's container has none), the
+#            toolchain built from the published seed in it, as the release's common job does;
+#            the services of the machine (root, then --account) and a user's (lingering).
+#   windows  the toolchain of the release's Windows job (the native binaries, the common part
+#            the linux job builds), the services of the machine (the runner's administrator).
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'Service managers to check'
+        type: choice
+        options: [all, linux, windows]
+        default: all
+
+permissions:
+  contents: read
+
+env:
+  VCPKG_COMMIT: 4cb050be2cfa7a947cdd2dd1a70e24b17774c979
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # The whole history and the tags: the seed's version is read at its build's tag.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Ubuntu 26.04 (OpenSSL >= 3.2 for the development VM), systemd its first process.
+      - name: A container whose first process is systemd
+        run: |
+          mkdir -p "$RUNNER_TEMP/image"
+          cat >"$RUNNER_TEMP/image/Dockerfile" <<'EOF'
+          FROM ubuntu:26.04
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y systemd systemd-sysv \
+                  dbus dbus-user-session build-essential git gh ca-certificates pkg-config \
+                  libpcre2-dev libssl-dev libffi-dev zlib1g-dev && apt-get clean
+          CMD ["/sbin/init"]
+          EOF
+          docker build -q -t koloq-systemd "$RUNNER_TEMP/image"
+          docker run -d --name svc --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+              --tmpfs /run --tmpfs /run/lock -e GH_TOKEN -v "$GITHUB_WORKSPACE:/src" koloq-systemd
+          docker exec svc systemctl is-system-running --wait || docker exec svc systemctl --failed --no-pager
+      - name: Toolchain (the published seed, then the standard library and the tools)
+        run: |
+          docker exec -e GH_TOKEN svc bash -c 'cd /src && git config --global --add safe.directory /src &&
+              build/devenv.sh setup --prefix /opt/koloq-devenv --yes &&
+              . /opt/koloq-devenv/koloq.source && build/build.sh all'
+      - name: Services of the machine (root)
+        run: |
+          docker exec svc bash -c '. /opt/koloq-devenv/koloq.source && cd /src && tests/kqapp/service/run.sh --system'
+      - name: Services of the machine, run as an account (--account)
+        run: |
+          docker exec svc useradd --system --no-create-home svcrun
+          docker exec svc bash -c '. /opt/koloq-devenv/koloq.source && cd /src && tests/kqapp/service/run.sh --system --account svcrun'
+      # A user's systemd: lingering starts it without a login.
+      - name: Services of a user
+        run: |
+          docker exec svc useradd -m tester
+          docker exec svc loginctl enable-linger tester
+          uid="$(docker exec svc id -u tester)"
+          for _ in $(seq 30); do docker exec svc test -S "/run/user/$uid/bus" && break; sleep 1; done
+          docker exec -u tester -e HOME=/home/tester -e XDG_RUNTIME_DIR="/run/user/$uid" \
+              -e DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" svc \
+              bash -c '. /opt/koloq-devenv/koloq.source && cd /src && tests/kqapp/service/run.sh'
+      # The common part of a toolchain (build/build.sh dist), for the Windows job.
+      - name: The common part, for Windows
+        if: inputs.platforms != 'linux'
+        run: |
+          docker exec svc bash -c '. /opt/koloq-devenv/koloq.source && cd /src &&
+              build/build.sh dist --no-check /opt/dist && cd /opt/dist && mv koloq-*-linux-x86_64 common-kit &&
+              tar -czf /src/common.tar.gz common-kit'
+      - uses: actions/upload-artifact@v7
+        if: inputs.platforms != 'linux'
+        with:
+          name: common
+          path: common.tar.gz
+          retention-days: 1
+
+  windows:
+    needs: linux
+    if: inputs.platforms != 'linux'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The release's root for the libraries, and its cache (release.yml, job windows).
+      KOLOQ_RELEASE_DEPS: C:/koloq-deps
+    steps:
+      # Before the checkout: the runner's Git checks out CRLF, which breaks every bash script.
+      - name: LF checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - uses: actions/checkout@v7
+      - name: Paths
+        run: echo "KOLOQ_VCPKG_ROOT=$(cygpath -m "$RUNNER_TEMP")/vcpkg" >> "$GITHUB_ENV"
+      - name: The libraries (cached between runs)
+        uses: actions/cache@v6
+        with:
+          path: C:/koloq-deps
+          key: deps-${{ runner.arch }}-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vm/vcpkg-overlays/**', 'vm/vcpkg-triplets/*windows*') }}
+      - name: vcpkg (pinned)
+        run: |
+          git clone -q https://github.com/microsoft/vcpkg "$KOLOQ_VCPKG_ROOT"
+          git -C "$KOLOQ_VCPKG_ROOT" checkout -q "$VCPKG_COMMIT"
+          cmd //c "$(cygpath -w "$KOLOQ_VCPKG_ROOT/bootstrap-vcpkg.bat")" -disableMetrics
+      - name: The native binaries (the launcher's service mode among them)
+        run: vm/build/build_release_windows.sh "$RUNNER_TEMP/relbin"
+      - uses: actions/download-artifact@v8
+        with:
+          name: common
+          path: ${{ runner.temp }}
+      - name: The toolchain
+        run: |
+          T="$(cygpath -u "$RUNNER_TEMP")"
+          cd "$T" && tar -xzf common.tar.gz && cd "$GITHUB_WORKSPACE"
+          build/dist.sh --no-check --no-kqp --from-kit "$T/common-kit" --native "$T/relbin" --target windows-x86_64 "$T/out"
+          K="$(ls -d "$T"/out/koloq-1*/ | sed 's#/$##')"
+          echo "$(cygpath -w "$K/bin")" >> "$GITHUB_PATH"
+      - name: Services of the machine
+        run: |
+          kqvm --version
+          tests/kqapp/service/run.sh --system
