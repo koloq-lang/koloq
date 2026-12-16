@@ -330,7 +330,8 @@ A replayable instruction has written nothing before its allocation. The one that
 calls `RETRY_OK()` (`compact_retry_pc = NULL`): its next failure is a new failure, not a
 failure "in a row". When no compaction is possible, the fault keeps `heap_exhausted`, and
 `main.c` prints `kqvm: out of heap at opcode 0xXX in <function> at word N -- retry with a
-larger --heap-size`.
+larger --heap-size (under koloq run: ...)`, the second part naming the manifest's `heap-size`
+and `KOLOQ_VM_HEAP_SIZE`.
 
 **The compaction stress build** (`bin/kqvm_compactstress`, `-DKQVM_GC_COMPACT_STRESS`)
 compacts between two instructions as soon as a compaction is due (`COMPACT_IF_DUE` in

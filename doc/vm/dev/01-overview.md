@@ -391,7 +391,7 @@ syntax: `512k`, `64M`, `1G`, `64MB`; a malformed value stops the VM:
 |---|---|---|
 | `halt` of the root VM | the value of the slot passed to `halt` | |
 | Return from the entry function | the returned value if its type is an integer, else 0 | |
-| Heap exhausted | 1 | `kqvm: out of heap at opcode 0x.. in <function> at word N -- retry with a larger --heap-size` |
+| Heap exhausted | 1 | `kqvm: out of heap at opcode 0x.. in <function> at word N -- retry with a larger --heap-size (under koloq run: heap-size = "64M" in koloq.toml's [package], or KOLOQ_VM_HEAP_SIZE=64M)` |
 | Stack region or call stack exhausted | 1 | `kqvm: stack overflow at opcode 0x.. in <function> at word N -- an endless recursion, or retry with a larger --stack-size` |
 | Native unknown to this VM | 1 | `kqvm: unknown native function 0x.... (in <function> at word N) -- this VM has no native with that id` |
 | Exception nothing catches | 1 | `kqvm: <program>: uncaught <exception headline>` (`kqvm_cpu_exception_headline`), then the fault line |

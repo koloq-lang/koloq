@@ -149,6 +149,17 @@ bulb     6     36.00
 1 refused
 ```
 
+A tool given a file's name often reads it whole, with `io.file.read_file`. The file is then
+in memory, and a program's heap is 1 MB unless it asks for more: a file of a megabyte or
+more stops it with `kqvm: error[KQVM-E302]: out of heap`. `koloq run` has no option for it.
+The package says what it needs in `koloq.toml`, and `koloq run`, `koloq test` and the built
+program all get it:
+
+```toml
+[package]
+heap-size = "64M"
+```
+
 ```sh
 koloq run -- order lamp=x; echo "status $?"
 ```
@@ -220,6 +231,7 @@ VS Code's **Testing** view lists the same cases, and runs one with a click.
 - The commands live in the library; the program only passes its arguments on.
 - `tests/cases.toml` runs a program with arguments and an input, and checks its output
   and its status.
+- `heap-size` in `koloq.toml` gives the program more memory than the 1 MB it starts with.
 
 **Read next**: [`os`](../guide/72-os.md), [`io`](../guide/68-io.md),
 [the cases file](../guide/appendix-g-koloq.md#the-test-cases-file-testscasestoml).

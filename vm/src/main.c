@@ -958,7 +958,7 @@ static int kqvm_run(int argc, char** argv) {
                 fprintf(stderr, "kqvm: error[KQVM-E301]: stack overflow at opcode 0x%02X in %s at word %ld -- an endless recursion, or retry with a larger --stack-size\n",
                         vm.fault_opcode, fn_name, word);
             } else if (cpu.heap_exhausted) {
-                fprintf(stderr, "kqvm: error[KQVM-E302]: out of heap at opcode 0x%02X in %s at word %ld -- retry with a larger --heap-size\n",
+                fprintf(stderr, "kqvm: error[KQVM-E302]: out of heap at opcode 0x%02X in %s at word %ld -- retry with a larger --heap-size (under koloq run: heap-size = \"64M\" in koloq.toml's [package], or KOLOQ_VM_HEAP_SIZE=64M)\n",
                         vm.fault_opcode, fn_name, word);
             } else if (cpu.unknown_native) {
                 fprintf(stderr, "kqvm: error[KQVM-E303]: unknown native function 0x%04X (in %s at word %ld) -- this VM has no native with that id\n",

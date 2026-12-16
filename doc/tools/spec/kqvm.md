@@ -140,9 +140,11 @@ not depend on them, and their output may change between builds.
    exception)*
 5. **A fault** -- what the program cannot catch: `kqvm: stack overflow at opcode 0x<op> in
    <function> at word <n> -- an endless recursion, or retry with a larger --stack-size`;
-   `kqvm: out of heap at opcode … -- retry with a larger --heap-size`; `kqvm: unknown native
+   `kqvm: out of heap at opcode … -- retry with a larger --heap-size (under koloq run: heap-size =
+   "64M" in koloq.toml's [package], or KOLOQ_VM_HEAP_SIZE=64M)`; `kqvm: unknown native
    function 0x<id> …`; `kqvm: fault at opcode 0x<op> in <function> at word <n> (<path>)`.
-   *(tested by `regression/stack_overflow__an_endless_recursion_is_a_stack_overflow_on_the_c_vm`)*
+   *(tested by `regression/stack_overflow__an_endless_recursion_is_a_stack_overflow_on_the_c_vm`,
+   `vm/native_out_of_heap`)*
 6. **An actor's failure nobody saw**: `kqvm: fatal actor error (actor <id>): <why>`, and the
    failures of handlers whose futures were never awaited (spec 11.4 rule 3).
 
@@ -337,7 +339,7 @@ The program stops, with status 1: `kqvm: error[<code>]: <message>`.
 | Code | Error | Message | Fix |
 |---|---|---|---|
 | `KQVM-E301` | the stack overflows | `stack overflow at opcode <op> in <function> at word <w> -- an endless recursion, or retry with a larger --stack-size` | end the recursion, or `--stack-size` |
-| `KQVM-E302` | the heap is exhausted | `out of heap at opcode <op> in <function> at word <w> -- retry with a larger --heap-size` | `--heap-size`, or keep fewer objects alive |
+| `KQVM-E302` | the heap is exhausted | `out of heap at opcode <op> in <function> at word <w> -- retry with a larger --heap-size (under koloq run: heap-size = "64M" in koloq.toml's [package], or KOLOQ_VM_HEAP_SIZE=64M)` | `--heap-size`; under `koloq run`, which has no such option, the manifest's `heap-size` or `KOLOQ_VM_HEAP_SIZE`; or keep fewer objects alive |
 | `KQVM-E303` | a native the VM does not have, at run time | `unknown native function <id> (in <function> at word <w>) -- this VM has no native with that id` | run the program on the VM of its toolchain |
 | `KQVM-E304` | another instruction's fault (§3 rule 5) | `fault at opcode <op> in <function> at word <w> (<file>)` | a defect: report it with the program |
 | `KQVM-E305` | an actor's fatal error | `fatal actor error (actor <n>): <what>` | as its message says; under `--host`, the actor stops alone (§1) |
