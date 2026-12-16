@@ -1,0 +1,296 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The Koloq Runtimes `kqapp` installs (`kqapp` specification 2.3 rule 10, 5.2): the Runtime a
+program's `.kqp` names in `runtime-ref.toml` (`kqtc.pkg.runtimeref`), downloaded for this
+machine's target, checked against the SHA-256 the signed archive gives, and unpacked into
+`<root>/runtimes/<build>/`, which every application built for it shares.
+@since 1.0
+#/
+module kqtc.pkg.runtimes
+
+import root
+import stdext
+import fs
+import io.file
+import os
+import process
+import compress
+import encoding.toml
+import kqtc.pkg.config
+import kqtc.pkg.download
+import kqtc.pkg.errors
+import kqtc.pkg.kqp
+import kqtc.pkg.runtimeref
+import kqtc.pkg.util
+
+/# The file `install_runtime` writes in a Runtime's directory: what it was installed from. #/
+export const INSTALLED_FILE : string = "runtime-installed.toml"
+
+/# The first line of `cmd`'s standard output, "" when it cannot run. #/
+fn _first_line(argv : array<string, 0>) -> string {
+    var out : string = ""
+    try {
+        var c : process.Command = process.Command.create(argv[0])
+        var i : int32 = 1
+        while i < argv.len() {
+            c = c.arg(argv[i])
+            i = i + 1
+        }
+        val got : process.Output = c.output()
+        out = process.stdout_string(got) + process.stderr_string(got)
+    } catch (e : root.Exception) {
+        return ""
+    }
+    return out
+}
+
+/#
+The targets this machine runs, the best first: `macos-universal` then `macos-<arch>` under
+macOS, `linux-<arch>` (`-musl` under musl) under Linux, `windows-<arch>` under Windows; `arch`
+`x86_64` or `arm64`.
+@param given  A target the user named (`--target`), "" for none: then it alone.
+@returns      The targets.
+#/
+export fn candidates(given : string) -> array<string, 0> {
+    if given.len() > 0 {
+        return [given]
+    }
+    val platform : string = os.platform()
+    var arch : string = ""
+    if platform == "windows" {
+        arch = os.get_env_or("PROCESSOR_ARCHITECTURE", "").lower()
+    } else {
+        arch = _first_line(["uname", "-m"]).trim().lower()
+    }
+    if arch == "amd64" or arch == "x64" {
+        arch = "x86_64"
+    }
+    if arch == "aarch64" {
+        arch = "arm64"
+    }
+    if platform == "darwin" {
+        return ["macos-universal", "macos-{arch}"]
+    }
+    if platform == "windows" {
+        return ["windows-{arch}"]
+    }
+    if _first_line(["ldd", "--version"]).lower().contains("musl") {
+        return ["{platform}-{arch}-musl"]
+    }
+    return ["{platform}-{arch}"]
+}
+
+/#
+The archive of `ref` for this machine: the first of `targets` it has.
+@param what     What names it, for the message (`zlog 1.4.0`).
+@param ref      The reference.
+@param targets  The targets, the best first (`candidates`).
+@returns        Its index in `ref.archives`.
+@throws kqtc.pkg.errors.SourceException  When it has none of them.
+#/
+export fn archive_for(what : string, ref : kqtc.pkg.runtimeref.RuntimeRef, targets : array<string, 0>) -> int32 {
+    for var t in targets {
+        val at : int32 = ref.find(t)
+        if at >= 0 {
+            return at
+        }
+    }
+    kqtc.pkg.errors.source_error("{what}: its Koloq Runtime {ref.build} has no archive for {targets.join(" or ")} (it has {ref.targets().join(", ")}): --target names another", "")
+    return -1
+}
+
+/#
+Where an archive of `ref` is downloaded from: a release asset of GitHub for
+`github:<owner>/<repo>@<tag>`, the file name appended to an `https://` or `file://` source.
+@param ref   The reference.
+@param file  The archive's file name.
+@returns     Its URL.
+#/
+export fn archive_url(ref : kqtc.pkg.runtimeref.RuntimeRef, file : string) -> string {
+    if ref.source.starts_with("github:") {
+        val body : string = ref.source.substring(7, ref.source.len())
+        val at : int32 = body.find("@")
+        return "https://github.com/{body.substring(0, at)}/releases/download/{body.substring(at + 1, body.len())}/{file}"
+    }
+    if ref.source.ends_with("/") {
+        return ref.source + file
+    }
+    return ref.source + "/" + file
+}
+
+/#
+The directory of a Runtime under the installation root `root` (`kqapp` 5.2):
+`<root>/runtimes/<build>`, shared by every application built for it.
+@param root  The installation root.
+@param ref   The Runtime.
+@returns     Its directory.
+#/
+export fn runtime_dir(root : string, ref : kqtc.pkg.runtimeref.RuntimeRef) -> string {
+    return kqtc.pkg.util.join(kqtc.pkg.util.join(root, "runtimes"), ref.build)
+}
+
+/# The VM of the Runtime in `dir`. @param dir The Runtime's directory. @returns `<dir>/bin/kqvm`, `.exe` under Windows. #/
+export fn kqvm_of(dir : string) -> string {
+    var exe : string = "kqvm"
+    if os.platform() == "windows" {
+        exe = "kqvm.exe"
+    }
+    return kqtc.pkg.util.join(kqtc.pkg.util.join(dir, "bin"), exe)
+}
+
+/# The SHA-256 of the archive the Runtime in `dir` was installed from, "" when none was. #/
+fn _installed_sha256(dir : string) -> string {
+    val file : string = kqtc.pkg.util.join(dir, INSTALLED_FILE)
+    if not fs.is_file(file) {
+        return ""
+    }
+    var t : encoding.toml.TomlValue = encoding.toml.parse(io.file.read_file(file))
+    if t.has("sha256") and t["sha256"].is_string() {
+        return t["sha256"].as_string()
+    }
+    return ""
+}
+
+/#
+What an archive made on macOS may add and a Runtime never holds: the metadata files `._<name>`
+its tar writes beside each file, and a zip's `__MACOSX/`.
+#/
+fn _is_mac_metadata(name : string) -> bool {
+    for var part in name.split("/") {
+        if part.starts_with("._") or part == "__MACOSX" {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+Unpacks the Runtime archive `file` (`.tar.gz` or `.zip`) into the new directory `dest`: its
+one top directory, `koloq-runtime-<version>-<target>/`, becomes `dest`. The files of `bin/`
+are made executable outside Windows: neither format keeps the mode here.
+#/
+fn _unpack(what : string, file : string, dest : string) {
+    val work : string = dest + ".unpack"
+    if fs.exists(work) {
+        fs.remove_dir(work, true)
+    }
+    fs.mkdir_all(work)
+    if file.ends_with(".zip") {
+        compress.zip_extract_all(file, work)
+    } else {
+        var tar : compress.TarStream = compress.TarStream.open_gzip(file, kqtc.pkg.kqp.max_unpacked())
+        while tar.next() {
+            val name : string = tar.entry().name
+            if tar.entry().is_dir or _is_mac_metadata(name) {
+                continue
+            }
+            val problem : string = kqtc.pkg.kqp.path_problem(name)
+            if problem.len() > 0 {
+                tar.close()
+                kqtc.pkg.errors.source_error("{what}: {problem}", "")
+            }
+            val target : string = kqtc.pkg.util.join(work, name)
+            fs.mkdir_all(kqtc.pkg.util.dirname(target))
+            var out : io.file.File = io.file.open(target, enum io.file.FileMode.WRITE)
+            var piece : array<uint8> = tar.read_bytes(65536)
+            while piece.len() > 0 {
+                _ = out.write_bytes(piece)
+                piece = tar.read_bytes(65536)
+            }
+            out.close()
+        }
+        tar.close()
+    }
+    var top : array<string, 0> = []
+    for var t in fs.list_dir(work) {
+        if _is_mac_metadata(t) {
+            val path : string = kqtc.pkg.util.join(work, t)
+            if fs.is_dir(path) {
+                fs.remove_dir(path, true)
+            } else {
+                fs.remove(path)
+            }
+        } else {
+            top.append(t)
+        }
+    }
+    if top.len() != 1 or not fs.is_dir(kqtc.pkg.util.join(work, top[0])) {
+        fs.remove_dir(work, true)
+        kqtc.pkg.errors.source_error("{what}: {file} does not hold one directory, koloq-runtime-<version>-<target>/ (it holds {top.join(", ")})", "")
+    }
+    fs.rename(kqtc.pkg.util.join(work, top[0]), dest)
+    fs.remove_dir(work, true)
+    if os.platform() != "windows" {
+        val bin : string = kqtc.pkg.util.join(dest, "bin")
+        if fs.is_dir(bin) {
+            for var f in fs.list_dir(bin) {
+                val path : string = kqtc.pkg.util.join(bin, f)
+                if fs.is_file(path) and not f.ends_with(".kqx") {
+                    fs.set_mode(path, 493)
+                }
+            }
+        }
+    }
+}
+
+/#
+Installs the Runtime `ref` names for this machine under `root` (`kqapp` 2.3 rule 10), unless
+it is there already: its archive for the first of `targets` it has is downloaded, checked
+against the SHA-256 `ref` gives, unpacked into `<root>/runtimes/<build>/` and recorded in
+`runtime-installed.toml`. A Runtime already there, installed from an archive of that
+SHA-256, is taken as it is: several applications share it.
+@param what     What it is installed for, for the messages (`zlog 1.4.0`).
+@param root     The installation root.
+@param ref      The Runtime.
+@param targets  The targets, the best first (`candidates`).
+@param cfg      The machine's configuration (credentials).
+@returns        Its directory.
+@throws kqtc.pkg.errors.SourceException  When it cannot be downloaded, its SHA-256 is not the one expected, or another archive was installed under that build.
+#/
+export fn install_runtime(what : string, root : string, ref : kqtc.pkg.runtimeref.RuntimeRef, targets : array<string, 0>, cfg : kqtc.pkg.config.Config) -> string {
+    val a : kqtc.pkg.runtimeref.RuntimeArchive = ref.archives[archive_for(what, ref, targets)]
+    val dir : string = runtime_dir(root, ref)
+    val there : string = _installed_sha256(dir)
+    if there == a.sha256 and fs.is_file(kqvm_of(dir)) {
+        return dir
+    }
+    if fs.exists(dir) and there.len() > 0 and there != a.sha256 {
+        kqtc.pkg.errors.source_error("{what}: the Koloq Runtime {ref.build} under {kqtc.pkg.util.native(dir)} was installed from another archive (sha256:{there}, not sha256:{a.sha256}): kqapp gc removes it once no application uses it", "")
+    }
+    val runtimes : string = kqtc.pkg.util.join(root, "runtimes")
+    fs.mkdir_all(runtimes)
+    val download : string = kqtc.pkg.util.join(runtimes, a.file)
+    val got : string = kqtc.pkg.download.fetch_to("the Koloq Runtime {ref.build} ({a.target})", [archive_url(ref, a.file)], a.sha256, cfg, download)
+    if got != a.sha256 {
+        fs.remove(download)
+        kqtc.pkg.errors.source_error("{what}: the Koloq Runtime archive {a.file} has the SHA-256 {got}, not the {a.sha256} its .kqp gives: refused", "")
+    }
+    val staged : string = dir + ".new"
+    if fs.exists(staged) {
+        fs.remove_dir(staged, true)
+    }
+    var failure : string = ""
+    try {
+        _unpack(what, download, staged)
+    } catch (e : root.Exception) {
+        failure = e.message
+    }
+    fs.remove(download)
+    if failure.len() > 0 {
+        if fs.exists(staged) {
+            fs.remove_dir(staged, true)
+        }
+        kqtc.pkg.errors.source_error("{what}: the Koloq Runtime archive {a.file} cannot be unpacked: {failure}", "")
+    }
+    if not fs.is_file(kqvm_of(staged)) {
+        fs.remove_dir(staged, true)
+        kqtc.pkg.errors.source_error("{what}: the Koloq Runtime archive {a.file} has no bin/kqvm", "")
+    }
+    io.file.write_file(kqtc.pkg.util.join(staged, INSTALLED_FILE), "# GENERATED by kqapp install -- do not edit.\nbuild = \"{ref.build}\"\ntarget = \"{a.target}\"\nfile = \"{a.file}\"\nsha256 = \"{a.sha256}\"\n")
+    if fs.exists(dir) {
+        fs.remove_dir(dir, true)
+    }
+    fs.rename(staged, dir)
+    return dir
+}

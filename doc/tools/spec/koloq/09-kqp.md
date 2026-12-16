@@ -638,7 +638,8 @@ read back, a graph that differs).
 
    - `[runtime]`: the toolchain's `version` and `build`, as `[toolchain]` (9.3), the ABI
      identity of its binaries `abi` (9.4), and `source`, where its archives are published:
-     `github:<owner>/<repo>@<tag>` (the release's assets), or an `https://` URL each file
+     `github:<owner>/<repo>@<tag>` (the release's assets), or an `https://` or `file://`
+     (a mirror on the installing machine) URL each file
      name is appended to.
    - one `[[archive]]` per target, sorted by target: the `target` (`macos-universal`,
      `linux-x86_64`, `linux-arm64-musl`, `windows-x86_64`…, as `build/dist.sh` names it),

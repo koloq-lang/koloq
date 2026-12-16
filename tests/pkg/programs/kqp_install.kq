@@ -12,6 +12,8 @@ import io.file
 import os
 import test
 import encoding.json
+import encoding.codecs
+import crypto
 import pkgkit
 
 /# `greet` (dynamic, a resource) and `app` at `version` on it, packed. @returns The archive. #/
@@ -300,6 +302,101 @@ fn test_a_secret_is_installed_by_reference() {
     fs.remove_dir(base, true)
 }
 
+/# The SHA-256 of the file `path`, 64 hex digits. #/
+fn file_sha256(path : string) -> string {
+    var h : crypto.Hasher = crypto.Hasher(enum crypto.Algorithm.SHA256)
+    h.update(io.file.read_bytes(path))
+    return encoding.codecs.hex_encode(h.finish())
+}
+
+/# `rapp` at `version`, printing it, packed naming the Runtime of `sums` in `mirror`. @returns The archive. #/
+fn packed_with_runtime(base : string, version : string, sums : string, mirror : string) -> string {
+    var dir : string = base + "/rapp-" + version
+    pkgkit.write(dir + "/koloq.toml", "[package]\nname = \"rapp\"\nversion = \"" + version + "\"\ntargets = [\"kqx\"]\n")
+    pkgkit.write(dir + "/src/main.kq", "program main\n\nimport io\n\nfn main() {{\n    io.println(\"rapp " + version + "\")\n}}\n")
+    _ = pkgkit.koloq_ok(["pack", "-C", dir, "--runtime", sums, "--runtime-source", pkgkit.file_url(mirror)], base + "/home", 0)
+    return dir + "/target/pack/rapp-" + version + ".kqp"
+}
+
+fn test_an_application_brings_its_runtime() {
+    // A Runtime whose kqvm is a script running this one: the launcher must find it, not the PATH's.
+    if os.platform() == "windows" {
+        return
+    }
+    var base : string = pkgkit.tmp()
+    var none : map<string, string> = {}
+    val home : string = base + "/home"
+    val build : string = pkgkit.koloq_ok(["--version"], home, 0).out.split(" ")[1].trim()
+    var v : string = build.substring(0, build.find("+"))
+    if build.ends_with(".dev") {
+        v = v + "-" + build.substring(build.find("+") + 1, build.len())
+    }
+    val kqvm : string = pkgkit.run_env(["sh", "-c", "command -v kqvm"], "", none, []).out.trim()
+    val top : string = "koloq-runtime-" + v + "-test-os"
+    pkgkit.write(base + "/rt/" + top + "/bin/kqvm", "#!/bin/sh\nexec '" + kqvm + "' \"$@\"\n")
+    pkgkit.write(base + "/rt/" + top + "/VERSION", build + "\n")
+    fs.mkdir_all(base + "/mirror")
+    val tgz : string = base + "/mirror/" + top + ".tar.gz"
+    _ = pkgkit.run_env(["tar", "-czf", tgz, "-C", base + "/rt", top], "", none, [])
+    val sums : string = base + "/SHA256SUMS"
+    pkgkit.write(sums, file_sha256(tgz) + "  " + top + ".tar.gz\n")
+    val root : string = base + "/root"
+    var archive : string = packed_with_runtime(base, "0.1.0", sums, base + "/mirror")
+    // No archive for this machine's target: --target names one.
+    var r : pkgkit.Run = app_koloq_in(base, ["install", archive, "--root", root], home, none)
+    test.assert_true(r.code != 0 and r.err.contains("rapp 0.1.0: its Koloq Runtime " + build + " has no archive for") and r.err.contains("(it has test-os): --target names another"), r.both())
+    r = app_koloq_in(base, ["install", archive, "--root", root, "--target", "test-os"], home, none)
+    test.assert_true(r.code == 0 and pkgkit.slashed(r.err).contains("Runtime " + build + " -> " + pkgkit.slashed(root) + "/runtimes/" + build), r.both())
+    val runtime : string = root + "/runtimes/" + build
+    test.assert_true(io.file.read_file(runtime + "/runtime-installed.toml").contains("target = \"test-os\""), "recorded")
+    val record : string = io.file.read_file(root + "/installs/rapp/" + fs.list_dir(root + "/installs/rapp")[0] + "/install.toml")
+    test.assert_true(record.contains("runtime = \"" + runtime + "\""), record)
+    // The launcher runs on it, the PATH having no kqvm.
+    var path : map<string, string> = {"PATH": "/usr/bin:/bin"}
+    var l : pkgkit.Run = pkgkit.run_env(["sh", root + "/bin/rapp"], "", path, [])
+    test.assert_true(l.code == 0 and l.out.trim() == "rapp 0.1.0", l.both())
+    // A newer version: the Runtime shared, not fetched again; the replaced one set aside.
+    var second : string = packed_with_runtime(base, "0.2.0", sums, base + "/mirror")
+    r = app_koloq_in(base, ["install", second, "--root", root, "--target", "test-os"], home, none)
+    test.assert_true(r.code == 0 and not r.err.contains("Runtime "), r.both())
+    test.assert_eq<int32>(fs.list_dir(root + "/previous/rapp").len(), 1)
+    test.assert_true(fs.list_dir(root + "/previous/rapp")[0].starts_with("000001-0.1.0-"), fs.list_dir(root + "/previous/rapp")[0])
+    l = pkgkit.run_env(["sh", root + "/bin/rapp"], "", path, [])
+    test.assert_eq<string>(l.out.trim(), "rapp 0.2.0")
+    // Rolled back, then forward again.
+    r = app_koloq_in(base, ["rollback", "rapp", "--root", root], home, none)
+    test.assert_true(r.code == 0 and r.err.contains("Rolled back rapp 0.2.0 -> 0.1.0"), r.both())
+    l = pkgkit.run_env(["sh", root + "/bin/rapp"], "", path, [])
+    test.assert_eq<string>(l.out.trim(), "rapp 0.1.0")
+    r = app_koloq_in(base, ["rollback", "rapp", "--root", root], home, none)
+    test.assert_true(r.code == 0 and r.err.contains("Rolled back rapp 0.1.0 -> 0.2.0"), r.both())
+    // gc keeps what an installation or a version set aside names.
+    r = app_koloq_in(base, ["gc", "--root", root], home, none)
+    test.assert_true(r.code == 0 and r.err.contains("Nothing to remove") and fs.is_dir(runtime), r.both())
+    // With none kept, nothing to roll back to.
+    var keep0 : map<string, string> = {"KOLOQ_KEEP_PREVIOUS": "0"}
+    r = app_koloq_in(base, ["gc", "--root", root], home, keep0)
+    test.assert_false(fs.exists(root + "/previous/rapp"), "pruned")
+    r = app_koloq_in(base, ["rollback", "rapp", "--root", root], home, none)
+    test.assert_true(r.code != 0 and r.err.contains("rapp: no previous version is kept"), r.both())
+    // The Runtime gone: the launcher says so, status 127.
+    fs.remove_dir(runtime, true)
+    l = pkgkit.run_env(["sh", root + "/bin/rapp"], "", path, [])
+    test.assert_true(l.code == 127 and l.err.contains("rapp: its Koloq Runtime is missing (" + runtime + "/bin/kqvm): kqapp install --force reinstalls it"), l.both())
+    // An archive other than the one the .kqp names is refused.
+    pkgkit.write(sums, "0000000000000000000000000000000000000000000000000000000000000000  " + top + ".tar.gz\n")
+    var forged : string = packed_with_runtime(base, "0.3.0", sums, base + "/mirror")
+    r = app_koloq_in(base, ["install", forged, "--root", root, "--target", "test-os"], home, none)
+    test.assert_true(r.code != 0 and r.err.contains("not the 0000000000000000000000000000000000000000000000000000000000000000 its .kqp gives: refused"), r.both())
+    test.assert_false(fs.exists(runtime), "nothing installed")
+    // Uninstalled: gc removes the Runtime no installation names any more.
+    _ = app_koloq_in(base, ["uninstall", "rapp", "--root", root], home, none)
+    fs.mkdir_all(runtime)
+    r = app_koloq_in(base, ["gc", "--root", root], home, none)
+    test.assert_true(r.code == 0 and not fs.exists(runtime), r.both())
+    fs.remove_dir(base, true)
+}
+
 fn main() {
     var runner : test.TestRunner = test.TestRunner()
     runner.add("test_a_file_is_installed_and_runs_without_koloq", test_a_file_is_installed_and_runs_without_koloq)
@@ -307,5 +404,6 @@ fn main() {
     runner.add("test_a_file_kqapp_did_not_install_is_never_replaced", test_a_file_kqapp_did_not_install_is_never_replaced)
     runner.add("test_the_root_comes_from_the_environment", test_the_root_comes_from_the_environment)
     runner.add("test_update_takes_the_newest_version_and_keeps_the_configuration", test_update_takes_the_newest_version_and_keeps_the_configuration)
+    runner.add("test_an_application_brings_its_runtime", test_an_application_brings_its_runtime)
     os.exit(runner.run_and_report())
 }

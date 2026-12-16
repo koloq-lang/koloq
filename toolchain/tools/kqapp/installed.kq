@@ -16,6 +16,8 @@ import kqtc.pkg.github
 import kqtc.pkg.install
 import kqtc.pkg.launch
 import kqtc.pkg.kqp
+import kqtc.pkg.runtimeref
+import kqtc.pkg.runtimes
 import kqtc.pkg.ssh
 import kqtc.pkg.toolchain
 import kqtc.pkg.util
@@ -81,6 +83,16 @@ fn install_package(var args : kqtc.argparse.Args, root : string, what : string, 
     var name : string = kqtc.pkg.kqp.name_of(dir)
     var version : string = unpacked.version.to_string()
     var label : string = "{name} {version}"
+    // The Koloq Runtime the archive names (spec 2.3 rule 10): installed beside, shared, and the
+    // archive checked against it rather than the PATH's.
+    var ref : kqtc.pkg.runtimeref.RuntimeRef = kqtc.pkg.kqp.runtime_ref_of(label, dir)
+    var runtime : string = ""
+    var runtime_new : bool = false
+    if ref.version.len() > 0 and not args.flag("no_runtime") {
+        runtime_new = not fs.is_dir(kqtc.pkg.runtimes.runtime_dir(root, ref))
+        runtime = kqtc.pkg.runtimes.install_runtime(label, root, ref, kqtc.pkg.runtimes.candidates(args.get("target")), config_of(args))
+        abi = kqtc.pkg.toolchain.runtime_abi(kqtc.pkg.runtimes.kqvm_of(runtime))
+    }
     var programs : array<string, 0> = checked_app(args, unpacked, label, abi)
     var chosen : array<string, 0> = []
     for var p in config.programs {
@@ -176,6 +188,7 @@ fn install_package(var args : kqtc.argparse.Args, root : string, what : string, 
         i.profile = profile_of(args)
     }
     i.abi = kqtc.pkg.kqp.abi_of(dir)
+    i.runtime = runtime
     i.heap_size = config.heap_size
     i.stack_size = config.stack_size
     i.workers = config.workers
@@ -187,6 +200,8 @@ fn install_package(var args : kqtc.argparse.Args, root : string, what : string, 
         fs.remove_dir(staged, true)
     }
     fs.copy_tree(kqtc.pkg.util.join(dir, "bin"), kqtc.pkg.util.join(staged, "bin"))
+    // Its kqp.toml, what a rollback writes the launchers from again (spec 2.10).
+    fs.copy(kqtc.pkg.util.join(dir, kqtc.pkg.kqp.KQP_TOML), kqtc.pkg.util.join(staged, kqtc.pkg.kqp.KQP_TOML))
     if fs.exists(i.dir) {
         fs.remove_dir(i.dir, true)
     }
@@ -201,8 +216,12 @@ fn install_package(var args : kqtc.argparse.Args, root : string, what : string, 
                     kqtc.pkg.install.remove_launcher(root, p)
                 }
             }
-            fs.remove_dir(other.dir, true)
+            // Kept for a rollback, with the Runtime it names (spec 2.5 rule 6).
+            kqtc.pkg.install.set_aside(root, other)
         }
+    }
+    if runtime_new {
+        io.eprintln("     Runtime {ref.build} -> {kqtc.pkg.util.native(runtime)}")
     }
     if updating {
         io.eprintln("     Updated {name} {previous.version} -> {version}")
@@ -345,6 +364,118 @@ fn cmd_uninstall(var args : kqtc.argparse.Args) -> int32 {
         if fs.is_dir(top) and fs.list_dir(top).len() == 0 {
             fs.remove_dir(top, true)
         }
+        // Nothing to roll back to once uninstalled; its Runtime stays for kqapp gc.
+        var kept : string = kqtc.pkg.util.join(kqtc.pkg.util.join(root, "previous"), n)
+        if fs.is_dir(kept) {
+            fs.remove_dir(kept, true)
+        }
+    }
+    return 0
+}
+
+/# `kqapp rollback` (spec 2.10): the version set aside last takes the installed one's place, which is set aside in turn. #/
+fn cmd_rollback(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = kqtc.pkg.install.root_of(args.get("root"))
+    val name : string = args.get("name")
+    var current : array<kqtc.pkg.install.Installed, 0> = []
+    for var i in kqtc.pkg.install.installed(root) {
+        if i.name == name {
+            current.append(i)
+        }
+    }
+    if current.len() == 0 {
+        cli_error("{name} is not installed (kqapp list)")
+    }
+    var kept : array<kqtc.pkg.install.Installed, 0> = kqtc.pkg.install.previous(root, name)
+    if kept.len() == 0 {
+        cli_error("{name}: no previous version is kept (KOLOQ_KEEP_PREVIOUS, kqapp update)")
+    }
+    var back : kqtc.pkg.install.Installed = kept[0]
+    val label : string = "{back.name} {back.version}"
+    if not fs.is_file(kqtc.pkg.util.join(back.dir, kqtc.pkg.kqp.KQP_TOML)) {
+        cli_error("{label} was installed by a kqapp that did not keep its kqp.toml: install it again (kqapp install {back.origin} --force)")
+    }
+    if back.runtime.len() > 0 and not fs.is_file(kqtc.pkg.runtimes.kqvm_of(back.runtime)) {
+        cli_error("{label}: its Koloq Runtime is gone ({kqtc.pkg.util.native(back.runtime)}): install it again (kqapp install {back.origin} --force)")
+    }
+    var now : kqtc.pkg.install.Installed = current[0]
+    // The kept version back in its place, then the launchers, then the installed one set aside.
+    val dest : string = kqtc.pkg.install.install_dir(root, back.name, back.version, back.sha256)
+    if fs.exists(dest) and dest != now.dir {
+        fs.remove_dir(dest, true)
+    }
+    val staged : string = dest + ".back"
+    if fs.exists(staged) {
+        fs.remove_dir(staged, true)
+    }
+    fs.rename(back.dir, staged)
+    if dest == now.dir {
+        // The same version and archive, set aside by a forced install: nothing to set aside.
+        fs.remove_dir(now.dir, true)
+    } else {
+        for var p in now.programs {
+            if not back.programs.contains(p) {
+                kqtc.pkg.install.remove_launcher(root, p)
+            }
+        }
+        kqtc.pkg.install.set_aside(root, now)
+    }
+    fs.rename(staged, dest)
+    back.dir = dest
+    kqtc.pkg.install.write_record(back)
+    kqtc.pkg.install.write_launchers(root, back, kqtc.pkg.kqp.env_of(dest), kqtc.pkg.app.dynlib_allow(kqtc.pkg.util.join(dest, "bin")))
+    io.eprintln(" Rolled back {name} {now.version} -> {back.version}")
+    return 0
+}
+
+/# `kqapp gc` (spec 2.11): the versions set aside past KOLOQ_KEEP_PREVIOUS, and the Runtimes no installation names. #/
+fn cmd_gc(var args : kqtc.argparse.Args) -> int32 {
+    var root : string = kqtc.pkg.install.root_of(args.get("root"))
+    var used : array<string, 0> = []
+    var names : array<string, 0> = []
+    for var i in kqtc.pkg.install.installed(root) {
+        used.append(kqtc.pkg.util.slashes(i.runtime))
+        names.append(i.name)
+    }
+    val top : string = kqtc.pkg.util.join(root, "previous")
+    if fs.is_dir(top) {
+        for var n in kqtc.pkg.util.sorted_strings(fs.list_dir(top)) {
+            if not names.contains(n) {
+                // An application uninstalled by an earlier kqapp: nothing to roll back to.
+                fs.remove_dir(kqtc.pkg.util.join(top, n), true)
+                io.eprintln("     Removed {n}: not installed")
+                continue
+            }
+            val before : int32 = kqtc.pkg.install.previous(root, n).len()
+            kqtc.pkg.install.prune_previous(root, n)
+            val after : int32 = kqtc.pkg.install.previous(root, n).len()
+            if after < before {
+                io.eprintln("     Removed {before - after} previous version(s) of {n}")
+            }
+        }
+    }
+    for var i in kqtc.pkg.install.all_previous(root) {
+        used.append(kqtc.pkg.util.slashes(i.runtime))
+    }
+    val runtimes : string = kqtc.pkg.util.join(root, "runtimes")
+    var freed : int32 = 0
+    if fs.is_dir(runtimes) {
+        for var r in kqtc.pkg.util.sorted_strings(fs.list_dir(runtimes)) {
+            val dir : string = kqtc.pkg.util.join(runtimes, r)
+            if used.contains(kqtc.pkg.util.slashes(dir)) {
+                continue
+            }
+            if fs.is_dir(dir) {
+                fs.remove_dir(dir, true)
+            } else {
+                fs.remove(dir)
+            }
+            freed = freed + 1
+            io.eprintln("     Removed {kqtc.pkg.util.native(dir)}")
+        }
+    }
+    if freed == 0 {
+        io.eprintln("Nothing to remove")
     }
     return 0
 }

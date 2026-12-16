@@ -1996,8 +1996,11 @@ a file, or a global library: whoever uses it could not resolve them. `--json` re
 `SHA256SUMS` file of the release that publishes the Runtime gives the archive of each
 target and its SHA-256, which the `.kqp` records in `runtime-ref.toml`, under its
 signature. They are fetched from the release `b<N>` of `koloq-lang/koloq` unless
-`--runtime-source` names another place (`github:<owner>/<repo>@<tag>`, or an `https://`
-URL); a toolchain between two published builds has no release and must name one.
+`--runtime-source` names another place (`github:<owner>/<repo>@<tag>`, an `https://`
+URL, or a `file://` mirror); a toolchain between two published builds has no release and
+must name one. `kqapp install` then installs that Runtime beside the program, shared by
+every application built for it; `kqapp rollback` goes back to the version an update
+replaced, and `kqapp gc` removes the Runtimes no application uses.
 
 ```bash
 $ koloq pack --sign ~/.koloq/zlog.key --runtime SHA256SUMS

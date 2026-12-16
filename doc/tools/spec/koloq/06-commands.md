@@ -1452,7 +1452,7 @@ workspace root without `-p`, the command fails.
   and the package builds no program`); a workspace's members without one are packed
   without it.
 - `--runtime-source <source>`: with `--runtime`, where the archives are:
-  `github:<owner>/<repo>@<tag>`, or an `https://` URL the file names are appended to; by
+  `github:<owner>/<repo>@<tag>`, or an `https://` or `file://` URL the file names are appended to; by
   default the release `b<N>` of `koloq-lang/koloq` (`github:koloq-lang/koloq@b<N>`), which
   a toolchain between two builds (`+b<N>.dev`) does not have: it must name one.
 - `--json`: as for `build` (6.10), and the archive is one more `artifact`

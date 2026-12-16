@@ -19,6 +19,13 @@ What the next published build brings, gathered here until it is cut.
   archives are published, and the SHA-256 of the archive of each target, read from the
   release's `SHA256SUMS`. The file is listed in `kqp.toml` and covered by the signature; the
   format of the `.kqp` does not change, and earlier readers accept it.
+- **`kqapp` installs the Runtime an application brings, and rolls back**: `kqapp install` of
+  such a `.kqp` downloads the Runtime archive of this machine's target (`--target` names
+  another), checks its SHA-256 against the signed archive, and unpacks it into
+  `<root>/runtimes/<build>/`, shared by every application built for it; the launchers run
+  its `kqvm`, whatever the `PATH` holds. An update sets the replaced version aside with
+  its Runtime (`KOLOQ_KEEP_PREVIOUS`, 1 by default); `kqapp rollback <app>` goes back to it,
+  and `kqapp gc` removes the Runtimes no application uses.
 
 ## 1.0.0-rc.2+b37
 
