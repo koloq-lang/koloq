@@ -16,12 +16,49 @@ import kqtc.pkg.github
 import kqtc.pkg.install
 import kqtc.pkg.launch
 import kqtc.pkg.kqp
+import kqtc.pkg.service
 import kqtc.pkg.ssh
 import kqtc.pkg.toolchain
 import kqtc.pkg.util
 import kqtc.abi
 
 // — Installed applications (spec 2.3 to 2.6) —
+
+/#
+The service `i` registers, its program `program_name`, under `root` (spec 2.10): its launcher, the
+runtime's directory first on its `PATH`, its log under `<root>/logs`.
+#/
+fn service_of(root : string, i : kqtc.pkg.install.Installed, program_name : string, kqvm : string) -> kqtc.pkg.service.Service {
+    var s : kqtc.pkg.service.Service = kqtc.pkg.service.Service(program_name, kqtc.pkg.install.launcher_path(root, program_name))
+    s.system = i.service_system
+    s.account = i.service_account
+    s.restart = i.service_restart
+    if s.restart.len() == 0 {
+        s.restart = "on-failure"
+    }
+    var base : string = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    if os.platform() == "windows" {
+        base = os.get_env_or("SystemRoot", "C:\\Windows") + "\\System32"
+    }
+    s.path = kqtc.pkg.util.native(kqtc.pkg.util.dirname(kqvm)) + kqtc.pkg.util.path_list_separator() + base
+    s.log = kqtc.pkg.util.native(kqtc.pkg.util.join(kqtc.pkg.util.join(root, "logs"), program_name + ".log"))
+    s.what = "{i.name} {i.version}"
+    return s
+}
+
+/# The program `config` runs as a service among `chosen` (spec 2.10 rule 2): the one named, else the only one. #/
+fn service_program(config : kqtc.pkg.install.Installed, chosen : array<string, 0>, label : string) -> string {
+    if config.service.len() == 0 {
+        return ""
+    }
+    if chosen.contains(config.service) {
+        return config.service
+    }
+    if chosen.len() != 1 {
+        cli_error("--service: {label} has the programs {chosen.join(", ")}: name the one to run as a service with --program")
+    }
+    return chosen[0]
+}
 
 /#
 Installs the application `what` names under `root` (spec 2.3 rules 2 to 9), with the
@@ -91,6 +128,14 @@ fn install_package(var args : kqtc.argparse.Args, root : string, what : string, 
     }
     if chosen.len() == 0 {
         chosen = programs
+    }
+    var service : string = service_program(config, chosen, label)
+    if service.len() > 0 {
+        var probe : kqtc.pkg.install.Installed = kqtc.pkg.install.Installed(name, version)
+        probe.service_system = config.service_system
+        probe.service_account = config.service_account
+        probe.service_restart = config.service_restart
+        kqtc.pkg.service.check(service_of(root, probe, service, kqvm))
     }
     // A secret is never written to an installation (spec 2.3 rule 6).
     var vars : array<kqtc.pkg.launch.DeclaredVar, 0> = kqtc.pkg.kqp.env_of(dir)
@@ -181,6 +226,13 @@ fn install_package(var args : kqtc.argparse.Args, root : string, what : string, 
     i.workers = config.workers
     i.env = config.env
     i.secrets = secrets
+    i.service = service
+    i.service_system = config.service_system
+    i.service_account = config.service_account
+    i.service_restart = config.service_restart
+    if service.len() > 0 and i.service_restart.len() == 0 {
+        i.service_restart = "on-failure"
+    }
     i.dir = kqtc.pkg.install.install_dir(root, name, version, unpacked.sha256)
     var staged : string = i.dir + ".new"
     if fs.exists(staged) {
@@ -194,6 +246,12 @@ fn install_package(var args : kqtc.argparse.Args, root : string, what : string, 
     kqtc.pkg.install.write_record(i)
     kqtc.pkg.app.warn_natives(label, dir)
     kqtc.pkg.install.write_launchers(root, i, vars, kqtc.pkg.app.dynlib_allow(kqtc.pkg.util.join(i.dir, "bin")))
+    // A service the former installation registered, and this one does not (or not the same): removed.
+    for var other in all {
+        if other.name == name and other.service.len() > 0 and (other.service != i.service or other.service_system != i.service_system) {
+            kqtc.pkg.service.unregister(other.service, other.service_system)
+        }
+    }
     for var other in all {
         if other.name == name and other.dir != i.dir {
             for var p in other.programs {
@@ -212,6 +270,17 @@ fn install_package(var args : kqtc.argparse.Args, root : string, what : string, 
     for var p in i.programs {
         io.eprintln("   {p}  {kqtc.pkg.util.native(kqtc.pkg.install.launcher_path(root, p))}")
     }
+    if i.service.len() > 0 {
+        // Registered, or registered again, once its launcher is in place: an update restarts it.
+        var sv : kqtc.pkg.service.Service = service_of(root, i, i.service, kqvm)
+        kqtc.pkg.service.register(sv)
+        var level : string = "user"
+        if sv.system {
+            level = "system"
+        }
+        io.eprintln("     Service {i.service} ({kqtc.pkg.service.manager()}, {level}), restarted {sv.restart}; output: {kqtc.pkg.service.logs_of(i.service, sv.system, sv.log)}")
+        return 0
+    }
     var bin : string = kqtc.pkg.util.join(root, "bin")
     if not kqtc.pkg.util.on_path(bin) {
         io.eprintln("note: add {kqtc.pkg.util.native(bin)} to your PATH")
@@ -229,6 +298,18 @@ fn cmd_install(var args : kqtc.argparse.Args) -> int32 {
     config.stack_size = args.get("stack_size")
     config.workers = args.get("workers")
     config.env = kqtc.pkg.app.sorted_pairs(kqtc.pkg.app.given_env(args.get("env_file"), args.list("env")))
+    if args.flag("service") {
+        // The program is chosen once the application is known (service_program).
+        config.service = "*"
+        if args.list("program").len() == 1 {
+            config.service = args.list("program")[0]
+        }
+    } else if args.flag("system") or args.get("account").len() > 0 or args.get("restart").len() > 0 {
+        cli_error("--system, --account and --restart go with --service")
+    }
+    config.service_system = args.flag("system")
+    config.service_account = args.get("account")
+    config.service_restart = args.get("restart")
     // NAME, reference, … as given; checked against the archive once it is known.
     for var text in args.list("secret") {
         var eq : int32 = text.find("=")
@@ -287,6 +368,14 @@ fn cmd_list(var args : kqtc.argparse.Args) -> int32 {
             }
         }
         var abi_ok : bool = abi.len() == 0 or kqtc.abi.accepts(abi, i.abi)
+        var st : kqtc.pkg.service.State = kqtc.pkg.service.State("")
+        var level : string = "user"
+        if i.service.len() > 0 {
+            st = kqtc.pkg.service.state(i.service, i.service_system)
+            if i.service_system {
+                level = "system"
+            }
+        }
         if args.flag("json") {
             var o : encoding.json.JsonValue = encoding.json.json_object()
             o.set("name", encoding.json.json_string(i.name))
@@ -300,6 +389,18 @@ fn cmd_list(var args : kqtc.argparse.Args) -> int32 {
             o.set("dir", encoding.json.json_string(i.dir))
             o.set("available", encoding.json.json_string(available))
             o.set("abi_ok", encoding.json.json_bool(abi_ok))
+            if i.service.len() > 0 {
+                var sv : encoding.json.JsonValue = encoding.json.json_object()
+                sv.set("program", encoding.json.json_string(i.service))
+                sv.set("manager", encoding.json.json_string(kqtc.pkg.service.manager()))
+                sv.set("level", encoding.json.json_string(level))
+                sv.set("restart", encoding.json.json_string(i.service_restart))
+                sv.set("state", encoding.json.json_string(st.state))
+                sv.set("pid", encoding.json.json_int(st.pid))
+                o.set("service", sv)
+            } else {
+                o.set("service", encoding.json.json_null())
+            }
             listed.push(o)
             continue
         }
@@ -311,6 +412,9 @@ fn cmd_list(var args : kqtc.argparse.Args) -> int32 {
         }
         if not abi_ok {
             line = line + "  (toolchain changed: built for {i.abi}, this runtime is {abi})"
+        }
+        if i.service.len() > 0 {
+            line = line + "  service {i.service}: {st.state} ({kqtc.pkg.service.manager()}, {level})"
         }
         io.println(line)
     }
@@ -333,6 +437,9 @@ fn cmd_uninstall(var args : kqtc.argparse.Args) -> int32 {
         for var i in all {
             if i.name == n {
                 found = true
+                if i.service.len() > 0 {
+                    kqtc.pkg.service.unregister(i.service, i.service_system)
+                }
                 kqtc.pkg.install.remove_launchers(root, i)
                 fs.remove_dir(i.dir, true)
                 io.eprintln(" Uninstalled {i.name} {i.version}")

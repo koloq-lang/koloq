@@ -114,6 +114,9 @@ kq_change_areas() {
             .claude/*|.github/*|install/*|build/sbom.sh|VERSION|build/version.sh|build/seed.sh|build/seed.txt|*.kqa) echo none ;;
             # the fuzzing campaigns: run by hand, no check level runs them
             tests/fuzz/*) echo none ;;
+            # the services of kqapp, registered with the system's service manager: run by
+            # hand and by the workflow kqapp-service.yml, no check level runs them
+            tests/kqapp/*) echo none ;;
             # The development environment's script and its check: run_checks.sh runs
             # tests/devenv/check_devenv.sh at every level, and nothing else runs devenv.sh.
             build/devenv.sh|tests/devenv/*) echo none ;;
