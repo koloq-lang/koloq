@@ -33,6 +33,8 @@ and `kqapp` alike (the download code is shared).
 | `<home>/app-index/` | the cache of indexes (4.4) |
 | `<home>/tmp/` | work space, emptied |
 | `<root>/installs/`, `<root>/bin/` | installations and launchers (2.3) |
+| `<root>/logs/` | the output of the services (2.10 rule 7) |
+| the service manager's definitions | with `--service` only: the `.plist` or the unit file of 2.10 rule 3, a Windows service |
 
 Nothing else: no file of a project, of the shell, nor the `PATH`.
 
@@ -98,6 +100,12 @@ env       = { ZLOG_LEVEL = "debug" }
 
 [secrets]                        # references only, never a value (3.5)
 ZLOG_TOKEN = "command:secret-tool lookup app zlog"
+
+[service]                        # with --service only (2.10)
+program = "zlogd"
+system  = false                  # --system
+# account = "zlog"               # --account
+restart = "on-failure"
 ```
 
 1. `index` and `http` (or `ssh`) record where a floating origin is read again (2.5): by its
@@ -107,6 +115,8 @@ ZLOG_TOKEN = "command:secret-tool lookup app zlog"
    `name`, which `update` gives as `--package`, the folder may hold others.
 3. `[secrets]`: for each secret given by `--secret`, its
    reference as it was given (3.5 rule 2); never a value.
-4. Installations made by `koloq install` before `kqapp` are not converted (before 1.0,
+4. `[service]`: the program registered as a service, and how (2.10); `update` and
+   `uninstall` read it.
+5. Installations made by `koloq install` before `kqapp` are not converted (before 1.0,
    formats change in place, without compatibility): install them again with `kqapp
    install`.

@@ -134,6 +134,7 @@ kqapp install <application> [--program <p>]… [--profile <p>] [--package <name>
               [--checksum sha256:<hex>] [--signer ed25519:<hex>]
               [--env NAME=VALUE]… [--env-file <file>] [--secret NAME=<reference>]…
               [--heap-size <size>] [--stack-size <size>] [--workers <n>]
+              [--service [--system] [--account <name>] [--restart on-failure|always]]
               [--force] [--root <dir>] [global options]
 ```
 
@@ -177,6 +178,10 @@ Installs programs of an application as the user's own commands.
 9. An origin is **floating** — an index's name and requirement, `github:<owner>/<repo>`
    without a tag, a delivery folder `ssh://…/` (2.1 rule 6) — or **pinned**: an URL of a
    file, a file, a tag. `install.toml` records it (5.4), with a folder's profile.
+10. **`--service`** also registers one of the programs as a service of the system, started
+    now and at each start of the session or the machine (2.10). `--system`, `--account`
+    and `--restart` go with it: `--system, --account and --restart go with --service`
+    otherwise, status 1.
 
 ## 2.4 `kqapp list`
 
@@ -189,7 +194,9 @@ kqapp list [--json] [--root <dir>] [global options]
    available` when an origin of an index has a newer version for the runtime (its index
    read, with `--offline` from the cache only, 4.5; only when a `kqvm` is found),
    `(pinned)` for a pinned origin, and `(toolchain changed: built for koloq-…, this runtime is koloq-…)` when the ABI
-   identity no longer matches. A `github:` origin without a tag or a delivery folder,
+   identity no longer matches; then, for a package with a service (2.10), `  service
+   <program>: <state> (<manager>, user|system)`, `<state>` one of `running`, `starting`,
+   `stopped`, `failed`, `not registered`. A `github:` origin without a tag or a delivery folder,
    floating, gets neither `-> … available` nor `(pinned)`: `list` reads neither the
    releases nor the folder.
 2. With `--json`, on standard output, a JSON array indented by two spaces with one object
@@ -207,6 +214,7 @@ kqapp list [--json] [--root <dir>] [global options]
    | `dir` | the installation's directory |
    | `available` | the newer version rule 1 shows, `""` when there is none |
    | `abi_ok` | `false` when `abi` is not the runtime's; `true` when it is, or when no `kqvm` is found |
+   | `service` | `null`, or for a package with a service (2.10) `{"program", "manager", "level", "restart", "state", "pid"}`: `manager` `launchd`, `systemd` or `windows`, `level` `user` or `system`, `state` as rule 1 shows it, `pid` its process (the launcher's) when it runs, else 0 |
 3. Nothing installed: no line (`[]` with `--json`), status 0.
 4. An index that cannot be read -- `--offline` and never read on this machine, or
    unreachable -- does not stop the list: its applications are listed without
@@ -236,8 +244,8 @@ Moves installed applications to newer versions.
    signed by another key stops there, until `kqapp install ssh://…/ --signer <new key>
    --force` trusts it. These messages go to
    standard error, the other packages are updated, and the status stays 0.
-3. The configuration (`[run]`, `[secrets]`) and the programs chosen are kept; the data are never
-   touched.
+3. The configuration (`[run]`, `[secrets]`, `[service]`) and the programs chosen are kept; the data are never
+   touched. A service (2.10) is registered again and restarted on the new version.
 4. The new archive must have the recorded signer, unless `--force` (2.3 rule 5).
 5. **The switch**: the new version is installed beside the old one and checked, then the
    launchers are rewritten, then the old one is removed. A failure leaves the old one in
@@ -256,7 +264,8 @@ Moves installed applications to newer versions.
 kqapp uninstall <name>… [--root <dir>] [global options]
 ```
 
-Removes the launchers and the installation of each package named. The program's data
+Removes the launchers and the installation of each package named; its service (2.10), when it
+has one, is stopped and removed from the system first. The program's data
 (`appdata`, 3.4 step 3) are the user's and are never removed. A name not installed is an
 error (`zlog is not installed (kqapp list)`); no name at all is too: `uninstall: which
 application? (kqapp list)`, status 1.
@@ -384,3 +393,67 @@ only the index's files (chapter 4).
    `unknown`, `profile` the profile of an `other-profile` package (`""` otherwise); every
    matching package, as `--all`.
 7. `--offline` reads the cache only (4.5).
+
+## 2.10 Services
+
+`kqapp install <application> --service` makes one of its programs a service of the system:
+started now, again at each start of the session (or of the machine, `--system`), and again
+when it ends.
+
+1. **The service manager** is the system's: launchd on macOS, systemd on Linux (when
+   `/run/systemd/system` exists), the service manager on Windows. Another system, or a Linux
+   without systemd: `--service: no service manager on this machine (launchd, systemd or the
+   Windows service manager)`, status 1, nothing installed.
+2. **The program**: the one `--program` names, else the application's only one; an
+   application of several programs without `--program` is refused: `--service: zlog 1.4.0
+   has the programs zlogcat, zlogd: name the one to run as a service with --program`. The
+   service runs its launcher (3.10), with no argument: the installation's configuration
+   (`--env`, `--secret`, the VM's options) is the program's, as when it is run by hand.
+3. **Whose service.** By default, the user's: a launchd agent of the user's session
+   (`~/Library/LaunchAgents/org.koloq.app.<program>.plist`, domain `gui/<uid>`), a systemd
+   user unit (`$XDG_CONFIG_HOME/systemd/user/koloq-<program>.service`, `systemctl --user`;
+   it runs while the user is logged in, or always after `loginctl enable-linger`).
+   **`--system`** makes it the machine's: a launchd daemon
+   (`/Library/LaunchDaemons/org.koloq.app.<program>.plist`), a systemd system unit
+   (`/etc/systemd/system/koloq-<program>.service`, after `network-online.target`), a Windows
+   service `koloq-<program>`, started with the machine. It is registered by root (`--system:
+   a service of the machine is registered by root: run it with sudo`) or, on Windows, from an
+   administrator's prompt. Windows has services of the machine only: `--service` without
+   `--system` is refused there (`--service: a Windows service is the machine's: add --system,
+   from an administrator's prompt`).
+4. **`--account <name>`**: the account a service of the machine runs as (launchd `UserName`,
+   systemd `User=`, the Windows service's account, which must need no password: a virtual
+   account `NT SERVICE\koloq-<program>`, `NT AUTHORITY\LocalService`); without it, root's
+   or the system's. Only with `--system`: `--account: only with --system (a user's service
+   runs as that user)`.
+5. **`--restart`**: `on-failure` (the default) starts the program again when it ends with a
+   status other than 0 or is killed; `always` whenever it ends. Another value: `--restart
+   <value>: on-failure or always`. Either waits 2 seconds before starting it again. A stop
+   asked of the service manager (`launchctl bootout`, `systemctl stop`, `sc.exe stop`) is
+   never followed by a start.
+6. **Its environment** is the service manager's, not the shell's: the `PATH` is the
+   directory of the `kqvm` found at installation, then the system's directories (`System32`
+   on Windows); the variables the program needs are given with `--env` and `--secret`. A
+   secret's reference is resolved by the launcher at each start, in the service's account:
+   a `file:` or `command:` reference must be readable there.
+7. **Its output**: the program's standard output and error go to `<root>/logs/<program>.log`
+   (appended to, line by line), under systemd to the journal (`journalctl [--user] -u
+   koloq-<program>`). Its standard input is empty. `kqapp` neither rotates nor removes the
+   log.
+8. **Under Windows** the service's command is the launcher in service mode,
+   `"<root>\bin\<program>.exe" --service koloq-<program> "<log>" <restart>`: the launcher
+   runs the program as its child and tells the service manager how it ended; its recovery
+   actions (restart after 2 seconds, the count reset after a day) start it again. A stop ends
+   the program at once: a process without a console receives no Ctrl-C.
+9. **Its definition** (the `.plist`, the unit) is written by `kqapp` and says so on its first
+   lines; `kqapp` replaces it at each `install` and `update`, and removes it with the
+   service. `install.toml` records the service (`[service]`, 5.4).
+10. **Its life with the installation**: `install --force` and `update` register it again
+    and restart it on the new launcher; an installation of the same package without
+    `--service`, or of another program, removes the former one; `uninstall` stops and
+    removes it; `list` shows its state (2.4).
+11. **Success** prints on standard error, after the installation's lines: `     Service
+    zlogd (systemd, user), restarted on-failure; output: journalctl --user -u koloq-zlogd`.
+    A failure of the service manager is `<its command> failed (status <n>): <what it
+    said>`, status 1: the installation stays, without a running service; `kqapp install
+    --force` tries again.

@@ -14,6 +14,13 @@ What the next published build brings, gathered here until it is cut.
   running actors read only what was published, so a load or an unload never changes what
   an actor is reading. ThreadSanitizer is quiet on `dynlib_type_ranges_freed`, and the known
   issue of b36 and b37 is gone. Running programs keep their speed.
+- **`kqapp install --service` runs a program as a service of the system**: launchd on macOS,
+  systemd on Linux, the Windows service manager (through the launcher, in service mode),
+  started now and at each login, or at boot with `--system` (`--account` picks the account),
+  and started again 2 seconds after a failure (`--restart always`: after any end). Its output
+  goes to `~/.koloq/logs/<program>.log` (systemd: the journal); `kqapp list` shows its state,
+  `update` restarts it on the new version, `uninstall` removes it. `KQVM_STDOUT_LINES=1`
+  makes the VM write its standard output line by line into a file too.
 
 ## 1.0.0-rc.2+b37
 

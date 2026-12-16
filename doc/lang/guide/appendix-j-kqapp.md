@@ -307,6 +307,44 @@ $ kqapp install oci://localhost:5000/acme/zlog:1.4.0 --signer ed25519:3f9c…
 - **Without a network**, an OCI layout copied to the machine:
   `kqapp install oci-layout:/media/usb/koloq:zlog-1.4.0`.
 
+### Running a program as a service
+
+A server, a worker, a bot: `--service` installs the program and hands it to your system's
+service manager, which starts it now, at each login (or each boot), and again when it
+fails.
+
+```bash
+$ kqapp install notes --service --env NOTES_PORT=8080
+     Service notes (launchd, user), restarted on-failure; output: /Users/you/.koloq/logs/notes.log
+$ kqapp list
+notes 2.1.0  notes  (sha256:4be1…)
+  service notes: running (launchd, user)
+$ sudo kqapp install notes --service --system --account notes --restart always   # the machine's
+$ kqapp uninstall notes          # stops it and removes it from the system
+```
+
+- **The service manager** is your system's: launchd on macOS, systemd on Linux, the
+  service manager on Windows. kqapp writes the definition (a `.plist`, a unit) and
+  registers it; you can read it, but `install` rewrites it.
+- **Yours or the machine's.** By default the service is yours: it runs in your session (on
+  Linux while you are logged in, or always after `loginctl enable-linger`). `--system`
+  makes it the machine's, started at boot: run it with `sudo`, or under Windows from an
+  administrator's prompt — Windows has machine services only, so `--system` is needed
+  there. `--account <name>` picks the account it runs as.
+- **One program.** An application of several programs needs `--program` to say which one
+  is the service.
+- **Restarted** after a failure (a status other than 0, or killed), 2 seconds later;
+  `--restart always` restarts it whenever it ends. A stop you ask of the service manager
+  is never undone.
+- **Its output** goes to `~/.koloq/logs/<program>.log`, or under systemd to the journal
+  (`journalctl --user -u koloq-<program>`).
+- **Its environment** is the service manager's, not your shell's: give the program what
+  it needs with `--env` and `--secret`. An `env:` secret reference is read in that
+  environment too, where your shell's variables do not exist: use `file:` or `command:`
+  for a service.
+- **`update`** keeps the service and restarts it on the new version; `install` without
+  `--service` removes it.
+
 ---
 
 ## J.5 Before you trust an application: `search`, `info` and `verify`
@@ -463,8 +501,8 @@ Global options, on every command: `--home <dir>`, `--index <name | url>`, `--off
 | Command | Role |
 |---|---|
 | `kqapp run <app> [-- <args>]` | Run a program of an application once. `<app>`: a file, an `https://`, `ssh://` or `oci://` URL, an `oci-layout:` address, a delivery folder `ssh://…/`, `github:<owner>/<repo>[@<tag>]`, or `<name>[@<req>]` of an index. `--checksum` / `--signer` for a URL or a release, `--signer` for a folder (`--package` in a folder of several); `--program`, `--profile`, `--env`, `--env-file`, `--secret`, `--data`, `--temp-data`, `--heap-size`, `--stack-size`, `--workers`; `--print [--json]` shows the command instead. |
-| `kqapp install <app>` | Install its programs as your commands: `--checksum` / `--signer`, `--package`, `--program` (repeatable), `--profile`, `--env`, `--env-file`, `--secret`, the VM options, `--force`, `--root`. |
-| `kqapp list [--json]` | What is installed, newer versions, a runtime that changed. |
+| `kqapp install <app>` | Install its programs as your commands: `--checksum` / `--signer`, `--package`, `--program` (repeatable), `--profile`, `--env`, `--env-file`, `--secret`, the VM options, `--service` (`--system`, `--account`, `--restart`), `--force`, `--root`. |
+| `kqapp list [--json]` | What is installed, newer versions, a runtime that changed, the state of a service. |
 | `kqapp update [<name>…]` | Move installed applications to their newest version, keeping their settings; `--force` trusts a new signer. |
 | `kqapp uninstall <name>…` | Remove them; their data stay. |
 | `kqapp search [<pattern>] [--all] [--profile <p>] [--json]` | The applications of the index that run here: name, version, description. |
@@ -496,6 +534,7 @@ interrupted; with `run`, the program's own status.
 | `~/.koloq/config.toml` | your indexes (`[index.<name>]`: `http` or `ssh`, `url`, `require-signature`, `signers`) and hosts (`[auth."<host>"]`); shared with koloq |
 | `~/.koloq/installs/<name>/<version>-<h>/install.toml` | what an installation is and where it came from; written by kqapp only |
 | `~/.koloq/bin/<program>` | the launchers |
+| `~/.koloq/logs/<program>.log` | the output of a service (not under systemd: its journal) |
 
 ---
 
@@ -540,6 +579,14 @@ SSH found no key the machine accepts: add yours to your agent (`ssh-add`), or na
 The machine's key is not in your `known_hosts` (or it changed): connect once with
 `ssh build-01` to check and accept it.
 
+**`--system: a service of the machine is registered by root: run it with sudo`**
+A service of the machine is the administrator's: `sudo kqapp install … --service --system`,
+or drop `--system` for a service of your own.
+
+**`launchctl bootstrap gui/501 … failed (status 5): …`** (or `systemctl`, `sc.exe`)
+The service manager refused the service; its message follows. The installation is in
+place without a running service: fix the cause, then `kqapp install … --service --force`.
+
 **`zlogcat: already installed by zlog-tools 0.3.0`**
 Two applications provide a command of the same name: uninstall one, or `--force`.
 
@@ -549,8 +596,12 @@ Two applications provide a command of the same name: uninstall one, or `--force`
 
 - **Search by name only**: `search` matches the packages' names, not their
   descriptions, and reads at most 50 files.
-- **One user.** kqapp installs for your account; system services, several services together
-  and several machines are `kqdeploy`'s.
+- **One program, one machine.** kqapp runs one program of an application as a service;
+  several services that work together, and several machines, are `kqdeploy`'s.
+- **A service's log** is never rotated nor removed by kqapp (systemd's journal rotates
+  itself).
+- **Stopping a Windows service** ends the program at once: a service has no console, so
+  the program gets no Ctrl-C to finish its work.
 - **No automatic update**, by design: nothing runs in the background.
 - **A delivery folder over SSH** has no withdrawn versions, no requirement and no `search`,
   and `list` does not read it for newer versions: `update` does.
