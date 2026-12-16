@@ -227,6 +227,9 @@ build/build.sh all       # kqvm, the seed if needed, the stdlib, the tools, the 
 ```
 
 Or one piece at a time: `build.sh kqvm` / `seed` / `stdlib` / `tools` / `doc` / `clean`.
+`build.sh stdlib` builds the toolchain's library `kqtc.kqs` again after the standard
+library, since it is linked against it: the library directory then holds everything the
+checks read.
 
 The standard library and the tools are compiled by the native `kqc`
 (`$KOLOQ_STD_BIN/kqc`), itself compiled by a compiler: on a fresh checkout there is none,

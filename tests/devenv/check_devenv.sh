@@ -5,7 +5,8 @@
 # and zsh when there is one) it sets the variables and puts its bin first on PATH, a
 # second activation does not stack, and koloq_deactivate gives everything back; an
 # installation made before devenv.sh (bin/, lib/, doc/ alone, a .DS_Store aside) is adopted, any other
-# directory refused. A few seconds; run by tests/run_checks.sh at every level.
+# directory refused; `build/build.sh stdlib` alone leaves kqtc.kqs in the library
+# directory. A few seconds; run by tests/run_checks.sh at every level.
 #
 # Usage: tests/devenv/check_devenv.sh   Prints `devenv: N checks passed` or what failed; exit 0/1.
 #########################################################################################
@@ -98,6 +99,24 @@ echo "// a change" >>"$S/toolchain/kqtc/lsp/lsp.kq"
 check "a file of kqtc.lsp changed: kqc not older" bash -c "$chosen"
 echo "// a change" >>"$S/toolchain/tools/kqc/main.kq"
 check "a source of kqc changed: kqc older" bash -c "! ($chosen)"
+
+# `build.sh stdlib` alone leaves kqtc.kqs in the library directory, built after the
+# standard library: build_stdlib.sh removes every library there, and the gate's frozen
+# references import kqtc. build.sh runs with stand-ins for the two scripts it calls.
+B="$WORK/stdlib"
+mkdir -p "$B/build" "$B/env/bin" "$B/env/lib"
+cp "$REPO/build/build.sh" "$REPO/build/env_lock.sh" "$B/build/"
+cat >"$B/build/build_stdlib.sh" <<'EOF'
+rm -f "$KOLOQ_STD_LIB"/*.kqs
+echo stdlib >"$KOLOQ_STD_LIB/stdext.kqs"
+EOF
+cat >"$B/build/build_kqtc.sh" <<'EOF'
+[ -f "$1/stdext.kqs" ] && echo kqtc >"$1/kqtc.kqs"
+EOF
+chmod +x "$B/build/build_stdlib.sh" "$B/build/build_kqtc.sh"
+echo old >"$B/env/lib/kqtc.kqs"
+KOLOQ_STD_BIN="$B/env/bin" KOLOQ_STD_LIB="$B/env/lib" bash "$B/build/build.sh" stdlib >/dev/null 2>&1
+check "build.sh stdlib alone builds kqtc.kqs again after the stdlib" grep -qx kqtc "$B/env/lib/kqtc.kqs"
 
 echo "devenv: $passed checks passed, $failed failed"
 [ "$failed" -eq 0 ]
