@@ -14,6 +14,7 @@ A comprehensive demonstration of Koloq's standard relational database client, co
    - Reverting uncommitted modifications via `tx.rollback()`.
 7. **BLOB Payloads**: Storing and retrieving raw binary byte arrays.
 8. **Constraint Violation Handling**: Intercepting relational schema constraint breaches (such as duplicate `UNIQUE` keys) via `db.DbException`.
+9. **Connection Pool**: a `db.Pool` actor lends the connections of one database to two worker actors (`acquire()`, `release(mov c)`), at most two open at once; `stats()` tells what it holds, `close()` ends it.
 
 ## Building and Running
 
