@@ -930,7 +930,8 @@ static uint32_t kqvm_vm_signal_module_count(const kqvm_vm_t* vm) {
     if (prog->modules != NULL) {
         return prog->module_count;
     }
-    return 1u + (prog->dynlibs != NULL ? (uint32_t)prog->dynlibs->lib_count : 0u);
+    const kqvm_dynlib_view_t* v = kqvm_dynlib_loaded(prog->dynlibs);
+    return 1u + (v != NULL ? (uint32_t)v->count : 0u);
 }
 
 /* Module `k` of those, NULL for a place that holds none. */
@@ -942,11 +943,11 @@ static const kqvm_prog_t* kqvm_vm_signal_module(const kqvm_vm_t* vm, uint32_t k)
     if (k == 0) {
         return prog;
     }
-    const kqvm_dynlib_registry_t* reg = prog->dynlibs;
-    if (reg == NULL || k - 1u >= reg->lib_count) {
+    const kqvm_dynlib_view_t* v = kqvm_dynlib_loaded(prog->dynlibs);
+    if (v == NULL || k - 1u >= v->count) {
         return NULL;
     }
-    const kqvm_dynlib_t* lib = reg->libs[k - 1u];
+    const kqvm_dynlib_t* lib = v->libs[k - 1u];
     return lib != NULL && lib->prog != NULL ? &lib->prog->prog : NULL;
 }
 

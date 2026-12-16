@@ -86,7 +86,7 @@ int kqvm_rtti_init(kqvm_rtti_table_t* table, size_t capacity) {
     table->string_count = 0;
     table->facts = NULL;
     table->facts_valid = 0;
-    table->facts_count = 0;
+    KQVM_RTTI_FACTS_SET(table, 0);
     table->name_index = NULL;
     table->name_index_size = 0;
     table->trace_slots = NULL;
@@ -1254,7 +1254,7 @@ static kqvm_type_id_t kqvm_rtti_by_value_target(const kqvm_rtti_table_t* table, 
 int kqvm_rtti_is_value_composite_slow(const kqvm_rtti_table_t* table, kqvm_type_id_t type_id) {
     if (table != NULL && table->facts_valid && type_id >= KQVM_USER_TYPE_ID_START) {
         size_t idx = (size_t)type_id - KQVM_USER_TYPE_ID_START;
-        if (idx < table->facts_count) {
+        if (idx < KQVM_RTTI_FACTS(table)) {
             return table->facts[idx].value_composite;
         }
     }
@@ -1362,7 +1362,7 @@ uint32_t kqvm_rtti_type_size(const kqvm_rtti_table_t* table, kqvm_type_id_t type
     }
     if (table != NULL && table->facts_valid) {
         size_t idx = (size_t)type_id - KQVM_USER_TYPE_ID_START;
-        if (idx < table->facts_count) {
+        if (idx < KQVM_RTTI_FACTS(table)) {
             return table->facts[idx].type_size;
         }
     }
@@ -1448,7 +1448,7 @@ uint32_t kqvm_rtti_field_storage_size(const kqvm_rtti_table_t* table, kqvm_type_
     }
     if (table != NULL && table->facts_valid) {
         size_t idx = (size_t)type_id - KQVM_USER_TYPE_ID_START;
-        if (idx < table->facts_count) {
+        if (idx < KQVM_RTTI_FACTS(table)) {
             return table->facts[idx].storage_size;
         }
     }
@@ -1516,7 +1516,7 @@ int kqvm_rtti_is_reference_field(const kqvm_rtti_table_t* table, kqvm_type_id_t 
     }
     if (table != NULL && table->facts_valid) {
         size_t idx = (size_t)type_id - KQVM_USER_TYPE_ID_START;
-        if (idx < table->facts_count) {
+        if (idx < KQVM_RTTI_FACTS(table)) {
             return table->facts[idx].reference_field;
         }
     }
@@ -1579,16 +1579,16 @@ kqvm_type_id_t kqvm_rtti_pointer_to(const kqvm_rtti_table_t* table, kqvm_type_id
     if (type_id < KQVM_USER_TYPE_ID_START) {
         if (table->facts_valid) {
             kqvm_type_id_t prim = table->prim_pointer_to[type_id];
-            return prim != 0 ? prim : kqvm_rtti_scan_pointer_to(table, type_id, table->frozen_used, table->facts_count);
+            return prim != 0 ? prim : kqvm_rtti_scan_pointer_to(table, type_id, table->frozen_used, KQVM_RTTI_FACTS(table));
         }
         return kqvm_rtti_scan_pointer_to(table, type_id, 0, table->used);
     }
     size_t idx = (size_t)type_id - KQVM_USER_TYPE_ID_START;
-    if (table->facts_valid && table->facts != NULL && idx < table->facts_count) {
+    if (table->facts_valid && table->facts != NULL && idx < KQVM_RTTI_FACTS(table)) {
         /* A library loaded at run time may bring the pointer to a type of the program or of a
          * library loaded before it, whose fact is not written then (see above). */
         kqvm_type_id_t known = table->facts[idx].pointer_to;
-        return known != 0 ? known : kqvm_rtti_scan_pointer_to(table, type_id, table->frozen_used, table->facts_count);
+        return known != 0 ? known : kqvm_rtti_scan_pointer_to(table, type_id, table->frozen_used, KQVM_RTTI_FACTS(table));
     }
     return kqvm_rtti_scan_pointer_to(table, type_id, 0, table->used);
 }
@@ -1817,7 +1817,7 @@ void kqvm_rtti_freeze(kqvm_rtti_table_t* table) {
     /* Deliberately still 0 while filling, so each getter below takes its
      * ordinary computing path instead of reading a half-written table. */
     table->facts_valid = 0;
-    table->facts_count = 0;
+    KQVM_RTTI_FACTS_SET(table, 0);
     /* The facts of the entries the program's types take; a library loaded later computes its
      * own range (kqvm_rtti_compute_facts_range). A large table is not walked whole. */
     size_t used = 0;
@@ -1844,7 +1844,7 @@ void kqvm_rtti_freeze(kqvm_rtti_table_t* table) {
     table->frozen_used = used;
     kqvm_rtti_build_name_index(table, used);
     kqvm_rtti_build_traces(table, used);
-    table->facts_count = used;
+    KQVM_RTTI_FACTS_SET(table, used);
     table->facts_valid = 1;
     kqvm_rtti_resolve_cases(table, 0, used);
 
@@ -1884,8 +1884,8 @@ void kqvm_rtti_compute_facts_range(kqvm_rtti_table_t* table, size_t lo, size_t h
         }
     }
     kqvm_rtti_link_pointers(table, lo, hi, 0);
-    if (hi > table->facts_count) {
-        table->facts_count = hi;
+    if (hi > KQVM_RTTI_FACTS(table)) {
+        KQVM_RTTI_FACTS_SET(table, hi);
     }
     /* before any code that names these types runs */
     kqvm_rtti_resolve_cases(table, lo, hi);

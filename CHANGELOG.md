@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **Loading a dynamic library while other actors run is no longer a data race**: the list of
+  the libraries loaded and the names of the types they bring are published whole, and the
+  running actors read only what was published, so a load or an unload never changes what
+  an actor is reading. ThreadSanitizer is quiet on `dynlib_type_ranges_freed`, and the known
+  issue of b36 and b37 is gone. Running programs keep their speed.
+
 ## 1.0.0-rc.2+b37
 
 The first user's feedback on Windows and on the tutorial, and fixes on Linux and Windows.

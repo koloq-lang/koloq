@@ -90,7 +90,7 @@ int kqvm_array_load(kqvm_cpu_t* cpu, uint64_t header, kqvm_array_view_t* view) {
      * reads it fails far from the cause. */
     const kqvm_rtti_table_t* rtti = cpu->rtti;
     size_t fidx = (size_t)type_id32 - KQVM_USER_TYPE_ID_START;
-    if (rtti != NULL && rtti->facts_valid && type_id32 >= KQVM_USER_TYPE_ID_START && fidx < rtti->facts_count &&
+    if (rtti != NULL && rtti->facts_valid && type_id32 >= KQVM_USER_TYPE_ID_START && fidx < KQVM_RTTI_FACTS(rtti) &&
         rtti->facts[fidx].array_ok) {
         /* the type, its element and the element size, computed at freeze (three RTTI
          * lookups at every array access otherwise: about 17 % of cmp_array under Linux) */
