@@ -26,55 +26,102 @@ import net.tls
 const _PG_BOOL : int32 = 16
 const _PG_BYTEA : int32 = 17
 
-/# The connection's wire: a TCP socket, and TLS over it once the server agreed. #/
+/#
+The connection's wire: a TCP socket, and TLS over it once the server agreed. A failure of the
+wire, or of reading what came over it, leaves the protocol at an unknown point: the wire is then
+lost for good, closed, and every later use raises the same "connection lost" -- never the
+answer of an earlier statement read as the answer of the next one.
+#/
 class _PgWire {
     var plain : net.socket.Socket
     var secure : array<net.tls.TlsSocket>
     var pending : array<uint8>
+    var lost : string
+    var read_limit_ms : int64
 
     fn init(sock : net.socket.Socket) var {
         self.plain = sock
         self.secure = []
         self.pending = []
+        self.lost = ""
+        self.read_limit_ms = 0
+    }
+
+    // How long a read may wait from now on; 0: as long as it takes.
+    fn limit_reads(ms : int64) var {
+        self.read_limit_ms = ms
+        self.plain.set_timeout(time.Duration.from_millis(ms))
     }
 
     fn upgrade(t : net.tls.TlsSocket) var {
         self.secure = [t]
     }
 
+    // Marks the wire lost for `why` (the first cause is kept) and closes it.
+    fn lose(why : string) var {
+        if self.lost.len() == 0 {
+            self.lost = why.len() > 0 ? why : "the connection to the PostgreSQL server failed"
+        }
+        self.close()
+    }
+
+    fn check() {
+        if self.lost.len() > 0 {
+            throw _db_error("db: connection lost: " + self.lost, "", 0, false)
+        }
+    }
+
     fn send(data : array<uint8>) var {
-        var sent : int32 = 0
-        while sent < data.len() {
-            var piece : array<uint8> = data
-            if sent > 0 {
-                piece = data.slice(sent, data.len())
+        self.check()
+        try {
+            var sent : int32 = 0
+            while sent < data.len() {
+                var piece : array<uint8> = data
+                if sent > 0 {
+                    piece = data.slice(sent, data.len())
+                }
+                var n : int32 = 0
+                if self.secure.len() > 0 {
+                    n = self.secure[0].send(piece)
+                } else {
+                    n = self.plain.send(piece)
+                }
+                if n <= 0 {
+                    _fail("the PostgreSQL server closed the connection")
+                }
+                sent = sent + n
             }
-            var n : int32 = 0
-            if self.secure.len() > 0 {
-                n = self.secure[0].send(piece)
-            } else {
-                n = self.plain.send(piece)
-            }
-            if n <= 0 {
-                _fail("db: the PostgreSQL server closed the connection")
-            }
-            sent = sent + n
+        } catch (e : root.Exception) {
+            self.lose(e.message)
+            self.check()
         }
     }
 
     // Exactly `n` bytes.
     fn take(n : int32) var -> array<uint8> {
-        while self.pending.len() < n {
-            var got : array<uint8> = []
-            if self.secure.len() > 0 {
-                got = self.secure[0].recv(65_536)
-            } else {
-                got = self.plain.recv(65_536)
+        self.check()
+        val started : time.Instant = time.monotonic()
+        try {
+            while self.pending.len() < n {
+                var got : array<uint8> = []
+                if self.secure.len() > 0 {
+                    got = self.secure[0].recv(65_536)
+                } else {
+                    got = self.plain.recv(65_536)
+                }
+                if got.len() == 0 {
+                    _fail("the PostgreSQL server closed the connection")
+                }
+                self.pending.extend(got)
             }
-            if got.len() == 0 {
-                _fail("db: the PostgreSQL server closed the connection")
+        } catch (e : root.Exception) {
+            var why : string = e.message
+            // a read stopped by its limit fails as the OS words it: the time it took says it
+            if self.read_limit_ms > 0 and started.elapsed().as_millis() >= self.read_limit_ms - 100 {
+                why = "no answer from the PostgreSQL server within {self.read_limit_ms} ms (statement_timeout and its margin)"
             }
-            self.pending.extend(got)
+            self.lose(why)
+            self.check()
         }
         var out : array<uint8> = self.pending.slice(0, n)
         self.pending = self.pending.slice(n, self.pending.len())
@@ -352,6 +399,10 @@ class _PgPrepared implements _Prepared {
     }
 
     fn release() var {
+        // a lost connection has no statement left to close
+        if self.driver.wire.lost.len() > 0 {
+            return
+        }
         var p : array<uint8> = []
         p.append(cast<uint8>('S'))
         _pg_cstr(p, self.name)
@@ -381,10 +432,24 @@ class _PgDriver implements _Driver {
         return _PgMessage(cast<char>(head[0]), body)
     }
 
-    // Reads up to ReadyForQuery, gathering a result; the first error raised after it.
+    // Reads up to ReadyForQuery, gathering a result; the first error raised after it. A failure
+    // before ReadyForQuery loses the wire: the rest of the answer would be read as the next one's.
     fn until_ready() var -> _PgResult {
         var result : _PgResult = _PgResult()
         var errors : array<DbException> = []
+        try {
+            self.gather(result, errors)
+        } catch (e : root.Exception) {
+            self.wire.lose(e.message)
+            self.wire.check()
+        }
+        if errors.len() > 0 {
+            throw errors[0]
+        }
+        return result
+    }
+
+    fn gather(var result : _PgResult, var errors : array<DbException>) var {
         while true {
             var m : _PgMessage = self.read()
             if m.kind == 'Z' {
@@ -427,10 +492,6 @@ class _PgDriver implements _Driver {
             }
             // '1' '2' '3' 'n' 'I' 'S' 'N': nothing to keep
         }
-        if errors.len() > 0 {
-            throw errors[0]
-        }
-        return result
     }
 
     // One statement by the extended protocol: parsed (when `sql` is given) into `name`, bound,
@@ -544,6 +605,7 @@ class _PgTarget {
     var database : string
     var sslmode : string
     var rootcert : string
+    var statement_timeout : int64
 
     fn init() var {
         self.user = ""
@@ -552,6 +614,18 @@ class _PgTarget {
         self.database = ""
         self.sslmode = "require"
         self.rootcert = ""
+        self.statement_timeout = 0
+    }
+
+    // How long a read waits once connected: none without statement_timeout, which the server
+    // keeps itself; with it, the server's limit and a margin, past which a server that says
+    // nothing is taken for lost.
+    fn read_limit_ms() -> int64 {
+        if self.statement_timeout <= 0 {
+            return 0
+        }
+        val margin : int64 = self.statement_timeout / 2
+        return self.statement_timeout + (margin < 1_000 ? 1_000 : margin)
     }
 }
 
@@ -618,8 +692,18 @@ fn _pg_target(dsn : string) -> _PgTarget {
             t.sslmode = value
         } else if key == "sslrootcert" {
             t.rootcert = value
+        } else if key == "statement_timeout" {
+            var ms : int64 = -1
+            try {
+                ms = value.parse_int64()
+            } catch {
+            }
+            if ms < 0 {
+                _fail("db: statement_timeout is a number of milliseconds, not '{value}'")
+            }
+            t.statement_timeout = ms
         } else {
-            _fail("db: unknown parameter '{key}' in the data source (sslmode, sslrootcert)")
+            _fail("db: unknown parameter '{key}' in the data source (sslmode, sslrootcert, statement_timeout)")
         }
     }
     return t
@@ -758,6 +842,10 @@ fn _pg_start(var driver : _PgDriver, t : _PgTarget, password : string) {
     _pg_cstr(startup, t.database)
     _pg_cstr(startup, "client_encoding")
     _pg_cstr(startup, "UTF8")
+    if t.statement_timeout > 0 {
+        _pg_cstr(startup, "statement_timeout")
+        _pg_cstr(startup, "{t.statement_timeout}")
+    }
     startup.append(0)
     driver.wire.send(_pg_frame('\0', startup))
     var scram : array<__ScramClient> = []
@@ -824,9 +912,15 @@ fn _pg_open(dsn : string, password : string) -> _PgDriver {
         }
         var driver : _PgDriver = _PgDriver(wire)
         _pg_start(driver, t, password)
+        // The connection's 30 s limit is for connecting: a statement may run longer.
+        driver.wire.limit_reads(t.read_limit_ms())
         return driver
     } catch {
         wire.close()
+        // a wire that fails while connecting was never a connection to lose
+        if wire.lost.len() > 0 {
+            throw _db_error("db: " + wire.lost, "", 0, false)
+        }
         rethrow
     }
     return _PgDriver(wire)
