@@ -495,6 +495,19 @@ int kqvm_rtti_init(kqvm_rtti_table_t* table, size_t capacity);
 #define KQVM_RTTI_COMMITTED_SET(t, v) __atomic_store_n(&(t)->committed, (size_t)(v), __ATOMIC_RELAXED)
 #endif
 
+/* `facts_count`, read by any actor (the facts getters, on every allocation and slot of a user
+ * type) while a `.kqd` import moves it. An actor asks only about types it already knows: below
+ * the value it reads, the facts are those the load that made the type computed, and above it the
+ * getter computes them from the descriptors -- the answer is right, but a plain access is a data
+ * race. Relaxed atomics, as `committed`: a plain load on x86-64 and ARM64. */
+#if defined(_MSC_VER)
+#define KQVM_RTTI_FACTS(t) (*(volatile const size_t*)&(t)->facts_count)
+#define KQVM_RTTI_FACTS_SET(t, v) ((void)(*(volatile size_t*)&(t)->facts_count = (size_t)(v)))
+#else
+#define KQVM_RTTI_FACTS(t) __atomic_load_n(&(t)->facts_count, __ATOMIC_RELAXED)
+#define KQVM_RTTI_FACTS_SET(t, v) __atomic_store_n(&(t)->facts_count, (size_t)(v), __ATOMIC_RELAXED)
+#endif
+
 /* The census of the types imported at run time (doc/vm/dev/17): `type_id` was reached in the release
  * cycle `epoch` -- a marker met an object or a typed value of it, or a copy made one. A type of the
  * program (below `frozen_used`) is never freed, and not noted; one store when the epoch changes. */
@@ -1045,7 +1058,7 @@ static inline int kqvm_rtti_is_enum(const kqvm_rtti_table_t* table, kqvm_type_id
     }
     if (table != NULL && table->facts_valid) {
         size_t idx = (size_t)type_id - KQVM_USER_TYPE_ID_START;
-        if (idx < table->facts_count) {
+        if (idx < KQVM_RTTI_FACTS(table)) {
             return table->facts[idx].is_enum;
         }
     }
@@ -1058,7 +1071,7 @@ static inline int kqvm_rtti_holds_id(const kqvm_rtti_table_t* table, kqvm_type_i
     }
     if (table != NULL && table->facts_valid) {
         size_t idx = (size_t)type_id - KQVM_USER_TYPE_ID_START;
-        if (idx < table->facts_count) {
+        if (idx < KQVM_RTTI_FACTS(table)) {
             return table->facts[idx].holds_id;
         }
     }
@@ -1071,7 +1084,7 @@ static inline int kqvm_rtti_holds_arrays(const kqvm_rtti_table_t* table, kqvm_ty
     }
     if (table != NULL && table->facts_valid) {
         size_t idx = (size_t)type_id - KQVM_USER_TYPE_ID_START;
-        if (idx < table->facts_count) {
+        if (idx < KQVM_RTTI_FACTS(table)) {
             return table->facts[idx].holds_arrays;
         }
     }
@@ -1084,7 +1097,7 @@ static inline int kqvm_rtti_is_value_composite(const kqvm_rtti_table_t* table, k
     }
     if (table != NULL && table->facts_valid) {
         size_t idx = (size_t)type_id - KQVM_USER_TYPE_ID_START;
-        if (idx < table->facts_count) {
+        if (idx < KQVM_RTTI_FACTS(table)) {
             return table->facts[idx].value_composite;
         }
     }

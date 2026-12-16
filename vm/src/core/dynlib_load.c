@@ -464,6 +464,71 @@ void kqvm_dynlib_registry_init(kqvm_dynlib_registry_t* reg, uint8_t* region, uin
     }
 }
 
+/* ---- What the actors read without the lock --------------------------------------------------
+ * A view (kqvm_dynlib_view_t, kqvm_dynlib_strings_t) is made whole, then published by a releasing
+ * store of its pointer; an actor reads the pointer with an acquiring load and walks what it
+ * points to, which no one writes again. The view a load or an unload replaces stays allocated, as
+ * an actor may still be walking it: the registry frees them all when it is destroyed. Under MSVC,
+ * the interlocked intrinsics, which order on ARM64 as well as on x64. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define DL_PUBLISH(p, v) ((void)_InterlockedExchangePointer((void* volatile*)(p), (void*)(v)))
+#define DL_READ(p) _InterlockedCompareExchangePointer((void* volatile*)(p), NULL, NULL)
+#else
+#define DL_PUBLISH(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define DL_READ(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#endif
+
+/* Publishes `libs` as it stands; 0 when out of memory (the view before stays). */
+static int dl_publish_libs(kqvm_dynlib_registry_t* reg) {
+    size_t n = reg->lib_count;
+    kqvm_dynlib_view_t* v = (kqvm_dynlib_view_t*)pal_alloc(sizeof(kqvm_dynlib_view_t) +
+                                                           sizeof(kqvm_dynlib_t*) * (n > 0 ? n - 1 : 0));
+    if (v == NULL) {
+        return 0;
+    }
+    v->older = reg->view;
+    v->count = n;
+    v->libs[0] = NULL;
+    if (n > 0) {
+        memcpy(v->libs, reg->libs, sizeof(kqvm_dynlib_t*) * n);
+    }
+    DL_PUBLISH(&reg->view, v);
+    return 1;
+}
+
+const kqvm_dynlib_view_t* kqvm_dynlib_loaded(const kqvm_dynlib_registry_t* reg) {
+    return reg != NULL ? (const kqvm_dynlib_view_t*)DL_READ(&reg->view) : NULL;
+}
+
+/* Publishes the strings of every typeset, by program string index; 0 when out of memory. */
+static int dl_publish_strings(kqvm_dynlib_registry_t* reg) {
+    uint32_t base = reg->program_rtti != NULL ? reg->program_rtti->string_count : 0;
+    uint32_t n = reg->string_next > base ? reg->string_next - base : 0;
+    kqvm_dynlib_strings_t* v = (kqvm_dynlib_strings_t*)pal_alloc(sizeof(kqvm_dynlib_strings_t) +
+                                                                 sizeof(const char*) * (n > 0 ? n - 1 : 0));
+    if (v == NULL) {
+        return 0;
+    }
+    v->older = reg->string_view;
+    v->base = base;
+    v->count = n;
+    for (uint32_t i = 0; i < (n > 0 ? n : 1); i++) {
+        v->strings[i] = NULL;
+    }
+    for (size_t i = 0; i < reg->typeset_count; i++) {
+        const kqvm_dynlib_typeset_t* t = &reg->typesets[i];
+        for (uint32_t k = 0; k < t->string_count; k++) {
+            uint32_t idx = t->string_base + k;
+            if (idx >= base && idx - base < n) {
+                v->strings[idx - base] = t->strings[k];
+            }
+        }
+    }
+    DL_PUBLISH(&reg->string_view, v);
+    return 1;
+}
+
 static void dl_lib_free(kqvm_dynlib_t* lib) {
     if (lib == NULL) {
         return;
@@ -524,6 +589,16 @@ void kqvm_dynlib_registry_destroy(kqvm_dynlib_registry_t* reg) {
     if (reg->typesets) pal_free(reg->typesets);
     if (reg->type_index_keys) pal_free(reg->type_index_keys);
     if (reg->type_index_entries) pal_free(reg->type_index_entries);
+    while (reg->view != NULL) {
+        kqvm_dynlib_view_t* older = reg->view->older;
+        pal_free(reg->view);
+        reg->view = older;
+    }
+    while (reg->string_view != NULL) {
+        kqvm_dynlib_strings_t* older = reg->string_view->older;
+        pal_free(reg->string_view);
+        reg->string_view = older;
+    }
     if (reg->mutex) pal_mutex_destroy(reg->mutex);
     kqvm_meta_destroy(&reg->program_meta);
     kqvm_compat_free(&reg->program_compat);
@@ -532,10 +607,12 @@ void kqvm_dynlib_registry_destroy(kqvm_dynlib_registry_t* reg) {
     memset(reg, 0, sizeof(*reg));
 }
 
+/* Asked by any actor (a module's code by its id), the lock held or not: the published view. */
 kqvm_dynlib_t* kqvm_dynlib_by_id(const kqvm_dynlib_registry_t* reg, uint32_t id) {
-    for (size_t i = 0; i < reg->lib_count; i++) {
-        if (reg->libs[i]->id == id) {
-            return reg->libs[i];
+    const kqvm_dynlib_view_t* v = kqvm_dynlib_loaded(reg);
+    for (size_t i = 0; v != NULL && i < v->count; i++) {
+        if (v->libs[i]->id == id) {
+            return v->libs[i];
         }
     }
     return NULL;
@@ -638,15 +715,14 @@ static const char* dl_lib_string(const kqvm_dynlib_t* lib, uint32_t idx) {
     return idx < lib->rtti.string_count ? lib->rtti.strings[idx] : NULL;
 }
 
+/* Read by any actor (kqvm_rtti_string): the published strings, never the typesets. */
 static const char* dl_string_ext(const void* ctx, uint32_t idx) {
     const kqvm_dynlib_registry_t* reg = (const kqvm_dynlib_registry_t*)ctx;
-    for (size_t i = 0; i < reg->typeset_count; i++) {
-        const kqvm_dynlib_typeset_t* t = &reg->typesets[i];
-        if (idx >= t->string_base && idx - t->string_base < t->string_count) {
-            return t->strings[idx - t->string_base];
-        }
+    const kqvm_dynlib_strings_t* v = (const kqvm_dynlib_strings_t*)DL_READ(&reg->string_view);
+    if (v == NULL || idx < v->base || idx - v->base >= v->count) {
+        return NULL;
     }
-    return NULL;
+    return v->strings[idx - v->base];
 }
 
 static kqvm_dynlib_typeset_t* dl_typeset_for(kqvm_dynlib_registry_t* reg, const char* path) {
@@ -1251,18 +1327,23 @@ static void dl_release_types(kqvm_dynlib_registry_t* reg, kqvm_dynlib_t* lib, in
         dl_empty_entries(reg, lib->type_lo, lib->type_hi);
         (void)dl_free_types_add(reg, lib->type_lo, lib->type_hi - lib->type_lo);
     }
-    if (reg->program_rtti->facts_count > lib->type_lo && reg->program_rtti->facts_count <= lib->type_hi) {
-        reg->program_rtti->facts_count = lib->type_lo;
+    size_t facts = KQVM_RTTI_FACTS(reg->program_rtti);
+    if (facts > lib->type_lo && facts <= lib->type_hi) {
+        KQVM_RTTI_FACTS_SET(reg->program_rtti, lib->type_lo);
     }
     kqvm_dynlib_typeset_t* t = dl_typeset_for(reg, lib->path);
     if (t != NULL) {
-        for (uint32_t i = 0; i < t->string_count; i++) pal_free(t->strings[i]);
-        pal_free(t->strings);
-        pal_free(t->path);
+        kqvm_dynlib_typeset_t gone = *t;
         if (reg->string_next == t->string_base + t->string_count) {
             reg->string_next = t->string_base;
         }
         *t = reg->typesets[--reg->typeset_count];
+        /* its strings are freed once a view without them is published; out of memory, they stay */
+        if (dl_publish_strings(reg)) {
+            for (uint32_t i = 0; i < gone.string_count; i++) pal_free(gone.strings[i]);
+            pal_free(gone.strings);
+        }
+        pal_free(gone.path);
     }
     lib->type_lo = lib->type_hi = 0;
 }
@@ -1295,6 +1376,13 @@ static int dl_new_typeset(kqvm_dynlib_registry_t* reg, const kqvm_dynlib_t* lib)
         t->strings[i] = dl_strdup(src);
     }
     reg->typeset_count++;
+    if (!dl_publish_strings(reg)) {
+        reg->typeset_count--;
+        for (uint32_t i = 0; i < t->string_count; i++) pal_free(t->strings[i]);
+        pal_free(t->strings);
+        pal_free(t->path);
+        return 0;
+    }
     return 1;
 }
 
@@ -2460,13 +2548,13 @@ static kqvm_dynlib_status_t dl_import_types(kqvm_dynlib_registry_t* reg, kqvm_dy
     if (!reuse) {
         /* a freed range taken again lies below facts_count: its old facts are not read while its
          * new ones are computed -- every getter computes from the descriptors above facts_count */
-        size_t facts_had = p->facts_count;
-        if (from_free && p->facts_count > lib->type_lo) {
-            p->facts_count = lib->type_lo;
+        size_t facts_had = KQVM_RTTI_FACTS(p);
+        if (from_free && facts_had > lib->type_lo) {
+            KQVM_RTTI_FACTS_SET(p, lib->type_lo);
         }
         kqvm_rtti_compute_facts_range(p, lib->type_lo, lib->type_hi);
-        if (p->facts_count < facts_had) {
-            p->facts_count = facts_had;
+        if (KQVM_RTTI_FACTS(p) < facts_had) {
+            KQVM_RTTI_FACTS_SET(p, facts_had);
         }
         dl_index_range(reg, lib->type_lo, lib->type_hi);
     }
@@ -2486,8 +2574,9 @@ kqvm_dynlib_t* kqvm_dynlib_owner_of(const kqvm_dynlib_registry_t* reg, kqvm_type
         return NULL;
     }
     size_t idx = (size_t)id - KQVM_USER_TYPE_ID_START;
-    for (size_t i = 0; i < reg->lib_count; i++) {
-        kqvm_dynlib_t* lib = reg->libs[i];
+    const kqvm_dynlib_view_t* v = kqvm_dynlib_loaded(reg);   /* any actor asks */
+    for (size_t i = 0; v != NULL && i < v->count; i++) {
+        kqvm_dynlib_t* lib = v->libs[i];
         if (lib != NULL && idx >= lib->type_lo && idx < lib->type_hi) {
             return lib;
         }
@@ -2534,6 +2623,10 @@ static int dl_registry_add(kqvm_dynlib_registry_t* reg, kqvm_dynlib_t* lib) {
         reg->lib_capacity = cap;
     }
     reg->libs[reg->lib_count++] = lib;
+    if (!dl_publish_libs(reg)) {
+        reg->lib_count--;
+        return 0;
+    }
     return 1;
 }
 
@@ -2915,6 +3008,8 @@ int kqvm_dynlib_unload(kqvm_dynlib_registry_t* reg, kqvm_dynlib_t* lib) {
             break;
         }
     }
+    /* out of memory, the actors' view still lists it: it is not freed below */
+    int listed = !dl_publish_libs(reg);
     /* Its types stay described (retired): objects of them may outlive it, and a library loaded
      * later takes up again the ones it needs. An entry another library still maps -- one of
      * this one's, or one it shared -- stays live: that library goes on using it. */
@@ -2934,7 +3029,9 @@ int kqvm_dynlib_unload(kqvm_dynlib_registry_t* reg, kqvm_dynlib_t* lib) {
     for (size_t b = 0; b < lib->adopted_count; b++) {
         dl_release_block(reg, lib->adopted_addr[b], lib->adopted_size[b]);
     }
-    dl_lib_free(lib);
+    if (!listed) {
+        dl_lib_free(lib);
+    }
     return 1;
 }
 
