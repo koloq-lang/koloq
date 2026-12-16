@@ -55,6 +55,15 @@ fail() {
         [ -f "$log" ] && { echo "--- $log:"; tail -20 "$log"; }
     done
     kqapp list --root "$R"
+    if [ "$WINDOWS" = 1 ]; then
+        # How the service manager saw the services end: a crash, or the status they reported.
+        for app in svcapp quitapp; do
+            sc.exe queryex "koloq-$app"
+            sc.exe qfailure "koloq-$app"
+        done
+        MSYS_NO_PATHCONV=1 wevtutil qe System "/q:*[System[Provider[@Name='Service Control Manager']]]" /c:12 /rd:true /f:text
+        MSYS_NO_PATHCONV=1 wevtutil qe Application "/q:*[System[Provider[@Name='Application Error']]]" /c:4 /rd:true /f:text
+    fi
     cleanup
     exit 1
 }

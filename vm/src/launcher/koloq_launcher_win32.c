@@ -82,6 +82,9 @@
 #include <string.h>
 #include <wchar.h>
 #include <wctype.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <io.h>
 
 #define NL_MAX 32768 /* CreateProcess's own command-line limit, in characters */
 #define NL_MAX_ENTRIES 1024
@@ -867,6 +870,15 @@ static void nl_report_failure(DWORD code) {
     nl_report(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR, code);
 }
 
+static void nl_quiet_invalid_parameter(const wchar_t* expression, const wchar_t* function, const wchar_t* file,
+                                       unsigned int line, uintptr_t reserved) {
+    (void)expression;
+    (void)function;
+    (void)file;
+    (void)line;
+    (void)reserved;
+}
+
 static void WINAPI nl_service_main(DWORD argc, LPWSTR* argv) {
     (void)argc;
     (void)argv;
@@ -885,8 +897,23 @@ static void WINAPI nl_service_main(DWORD argc, LPWSTR* argv) {
         nl_report(SERVICE_STOPPED, GetLastError(), 0);
         return;
     }
-    FILE* ignored = NULL;
-    (void)_wfreopen_s(&ignored, g_svc.log, L"a", stderr);
+    /* A service starts with no standard handles: the C runtime's descriptor 2 is not open, and
+     * a write to stderr would end the process through the invalid-parameter handler -- a crash,
+     * which the recovery actions answer whatever the program's status. Descriptor 2 is the log;
+     * and should a write still fail, it fails quietly. */
+    _set_invalid_parameter_handler(nl_quiet_invalid_parameter);
+    SetStdHandle(STD_ERROR_HANDLE, log);
+    HANDLE err = NULL;
+    if (DuplicateHandle(GetCurrentProcess(), log, GetCurrentProcess(), &err, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        int fd = _open_osfhandle((intptr_t)err, _O_WRONLY | _O_APPEND | _O_TEXT);
+        if (fd < 0) {
+            CloseHandle(err);
+        } else if (fd != 2) {
+            _dup2(fd, 2);
+            _close(fd);
+        }
+    }
+    setvbuf(stderr, NULL, _IONBF, 0);
     HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
     SetEnvironmentVariableW(L"KQVM_STDOUT_LINES", L"1");
 
