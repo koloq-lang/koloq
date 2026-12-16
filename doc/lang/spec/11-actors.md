@@ -453,8 +453,10 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    actor is **unsupervised**. A descriptor that cannot be used makes `spawn` raise
    `ActorException`, naming the file. *(tested by `vm/descriptor_…`)*
 2. **A failed unsupervised actor** is stopped: its waiting messages and later ones are
-   dropped (`onStop` does not run), a sender waiting for a reply gets `ActorException`,
-   the rest of the program goes on, and the program's exit status is **1** whatever
+   dropped (`onStop` does not run), a sender waiting for a reply gets
+   `ActorStoppedException` (an `ActorException`), what its objects held is closed at once
+   (10.4 rule 1), a restart of its group does not bring it back, the rest of the program
+   goes on, and the program's exit status is **1** whatever
    `main` returns; the error output names the exception (`<Type>: <message>
    (unsupervised)`). *(tested by `vm/restart_policy_never`,
    `vm/unsupervised_failure_names_the_exception`)*

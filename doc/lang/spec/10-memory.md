@@ -118,7 +118,13 @@ Run-time tests named `vmlang/…` are in `tests/vm/lang/programs/`, `vm/…` in
    native finalizer of a resource**, which the standard library attaches, not the
    program: an object that holds an open file, a socket, a TLS session or a child
    process's pipes (11.6 rule 6) releases it when it is reclaimed without having been
-   closed. A program that needs the resource released at a known point closes it.
+   closed. An actor that stops, or fails and is not restarted (11.7 rule 2), gives its
+   heap back at once: what its objects still held is released then, while the program
+   goes on. An object a running actor no longer reaches is reclaimed at the next
+   collection of that actor's heap, which comes late for an actor that allocates little.
+   A program that needs the resource released at a known point closes it (`close()`,
+   `using`, 6.7). *(tested by `net.tls/failed_actor_closes`,
+   `net.tls/failed_actor_closes_stop`, `net/sockets_owned`)*
    An object of an exclusive class (8.15) guarantees that the resource is released
    once: each copy of the object counts as an owner of the resource, which is released with
    the last one -- the copy `mov` gives an actor becomes an owner, and the emptied original
