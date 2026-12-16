@@ -21,14 +21,10 @@
  *     single native call point, receiving the FULLY RESOLVED argv/env/cwd/
  *     redirection state -- env is resolved to a flat key/value list
  *     entirely on the Koloq side (`Command._resolve_env`), so this native
- *     never has to guess "inherit vs replace": an EMPTY `env_keys_joined`
- *     means "inherit this process's own real environment" (`execvp`'s own
- *     default via the untouched `environ`). Hence
- *     `env_clear()` with zero `env()` calls afterward is
- *     INDISTINGUISHABLE from "no env override at all" (both resolve to an
- *     empty joined string), so the child ends up INHERITING the real
- *     environment rather than getting a genuinely empty one: a known
- *     limit of the joined-string encoding.
+ *     never has to guess "inherit vs replace": the list is always the
+ *     child's whole environment (the inherited variables are in it unless
+ *     `env_clear()` was called), so an EMPTY `env_keys_joined` is an empty
+ *     environment -- `env_clear()` alone gives the child none.
  *   - Args/env keys/values cross the native boundary newline-joined (same
  *     convention as `OS_ENV_KEYS`/`FS_LIST_DIR`) -- a literal embedded
  *     newline in an argument/key/value is a known, already-accepted
@@ -353,13 +349,17 @@ static kqvm_val_t kqvm_proc_start_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_
     kqvm_proc_start_ctx_t* ctx = (kqvm_proc_start_ctx_t*)raw_ctx;
     *out_faulted = 0;
 
-    /* envp: an empty joined key list means "inherit the real environment"
-     * (the child gets this process's environment -- see this file's
-     * own top comment).
+    /* envp: the child's whole environment, as `Command._resolve_env` gave it
+     * (the inherited variables are in it unless `env_clear()` was called):
+     * an empty list is an empty environment, never "inherit".
      */
-    char** envp = NULL;
-    if (ctx->env_count > 0) {
-        envp = (char**)malloc((size_t)ctx->env_count * sizeof(char*));
+    char** envp = (char**)malloc(((size_t)ctx->env_count + 1) * sizeof(char*));
+    if (envp == NULL) {
+        kqvm_proc_start_ctx_free(ctx);
+        errno = ENOMEM;
+        return kqvm_val_i64(KQVM_TYPE_INT64, -1);
+    }
+    {
         for (int i = 0; i < ctx->env_count; i++) {
             size_t klen = strlen(ctx->env_keys[i]);
             size_t vlen = strlen(ctx->env_vals[i]);
@@ -406,12 +406,10 @@ static kqvm_val_t kqvm_proc_start_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_
     pal_process_t* proc = pal_process_spawn(&spec, parent_fds);
     int cause = errno; /* why the spawn failed: kqvm_cpu_blocking_start reads it after this work */
 
-    if (envp != NULL) {
-        for (int i = 0; i < ctx->env_count; i++) {
-            free(envp[i]);
-        }
-        free(envp);
+    for (int i = 0; i < ctx->env_count; i++) {
+        free(envp[i]);
     }
+    free(envp);
     kqvm_proc_start_ctx_free(ctx);
     if (proc == NULL) {
         errno = cause;

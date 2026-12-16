@@ -14,6 +14,10 @@ What the next published build brings, gathered here until it is cut.
   running actors read only what was published, so a load or an unload never changes what
   an actor is reading. ThreadSanitizer is quiet on `dynlib_type_ranges_freed`, and the known
   issue of b36 and b37 is gone. Running programs keep their speed.
+- **`process.Command.env_clear()` alone gives the child an empty environment**: with no
+  `env()` after it, the child used to receive the parent's whole environment. An empty
+  environment is now passed as one, on the three systems; `env()` after `env_clear()` still
+  gives the child those variables alone.
 
 ## 1.0.0-rc.2+b37
 

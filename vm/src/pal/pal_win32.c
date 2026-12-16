@@ -2287,10 +2287,11 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
         goto done;
     }
 
-    /* The environment, when replaced: "K=V\0...\0\0" in UTF-16. */
-    if (spec->env_count > 0) {
-        size_t total = 1;
-        wchar_t** parts = (wchar_t**)calloc((size_t)spec->env_count, sizeof(wchar_t*));
+    /* The environment, when replaced: "K=V\0...\0\0" in UTF-16; an empty one is "\0\0" (the
+     * block always ends with two NULs). */
+    if (spec->env != NULL) {
+        size_t total = 2;
+        wchar_t** parts = (wchar_t**)calloc((size_t)spec->env_count + 1, sizeof(wchar_t*));
         int env_ok = parts != NULL;
         for (int i = 0; env_ok && i < spec->env_count; i++) {
             parts[i] = pal_win32_widen(spec->env[i]);
@@ -2307,6 +2308,7 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
                 at += n;
             }
             wenv[at] = L'\0';
+            wenv[at + 1] = L'\0';
         }
         for (int i = 0; parts != NULL && i < spec->env_count; i++) {
             free(parts[i]);

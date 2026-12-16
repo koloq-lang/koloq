@@ -1532,7 +1532,7 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
         argv[1 + spec->arg_count] = NULL;
     }
     char** envp = NULL;
-    if (spec->env_count > 0) {
+    if (spec->env != NULL) {
         envp = (char**)malloc((size_t)(spec->env_count + 1) * sizeof(char*));
         for (int i = 0; i < spec->env_count; i++) {
             envp[i] = (char*)spec->env[i];

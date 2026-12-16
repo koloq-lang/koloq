@@ -524,7 +524,8 @@ typedef struct {
     const char* program;        /* a program name (PATH searched) or path; with `shell`, the command line */
     const char* const* args;    /* arguments after the program */
     int arg_count;
-    const char* const* env;     /* "KEY=VALUE" entries; env_count == 0 inherits this process's environment */
+    const char* const* env;     /* "KEY=VALUE" entries, the child's whole environment (env_count 0: an
+                                   empty one); NULL inherits this process's environment */
     int env_count;
     const char* cwd;            /* NULL or "" keeps this process's directory */
     int shell;                  /* run `program` through the platform shell (/bin/sh -c, cmd /c) */
