@@ -27,7 +27,8 @@
 # archive with a KOLOQ_HOME of its own writes nothing outside it, its skills not linked but with
 # --skills. With GITHUB_TOKEN, --pre gives it to the GitHub API alone, never in an argument
 # nor an output. Two builds of a version installed side by side, --use by a build's full name or by
-# the version alone, and a directory of an earlier install.sh renamed for its build.
+# the version alone, and a directory of an earlier install.sh renamed for its build; --uninstall
+# names what koloq downloaded as kept only when it is there, and leaves the PATH line to the user.
 #
 # The development environment's bin/ and the suite's own tools are taken off PATH, and
 # koloq's store and kqapp's installs go to the work directory.
@@ -273,8 +274,15 @@ install_builds_checks() {
         "${run[@]}" sh "$sh" --use 9.9.9
     check "install.sh --use: a build by its full name" "9.9.9+b1 kqvm 9.9.9+b1" \
         "${run[@]}" sh -c 'sh "$1" --use 9.9.9+b1 >/dev/null && echo "$(cat "$KOLOQ_HOME/current") $(kqvm)"' sh "$sh"
+    # --uninstall names what koloq downloaded as kept only when it is there: nothing, then the
+    # refs alone; the last build gone with ~/.koloq/bin on the PATH, it says to take it off.
+    check "install.sh --uninstall: nothing downloaded, nothing said kept" "[koloq: 9.9.9+b1 removed]" \
+        "${run[@]}" sh -c 'echo "[$(sh "$1" --uninstall 9.9.9+b1 | head -1)]"' sh "$sh"
     check "install.sh --use: the version alone, one build left" "9.9.9+b2 is the version in use" \
-        "${run[@]}" sh -c 'sh "$1" --uninstall 9.9.9+b1 >/dev/null && sh "$1" --use 9.9.9' sh "$sh"
+        "${run[@]}" sh -c 'sh "$1" --use 9.9.9' sh "$sh"
+    check "install.sh --uninstall: the refs alone said kept, the PATH line the user's" \
+        "koloq: 9.9.9+b2 removed (what koloq downloaded, $dir/home/.koloq/refs, is kept) | koloq: $dir/home/.koloq/bin is gone but still on your PATH: take it off where you added it (this script writes no profile)" \
+        "${run[@]}" sh -c 'mkdir -p "$KOLOQ_HOME/refs" && sh "$1" --uninstall 9.9.9+b2 | paste -sd "|" - | sed "s/|/ | /g"' sh "$sh"
     # The layout of an earlier install.sh: 9.8.0/ (its build 7), in use, its commands linked.
     build_kit 9.8.0 7 "$dir/old"
     mkdir -p "$dir/home2/.koloq/toolchains" "$dir/home2/.koloq/bin"
@@ -338,7 +346,7 @@ else
                 install_home_checks "$WORK/Koloq toolchain é"
                 install_token_checks
                 install_builds_checks
-                EXPECTED=$((EXPECTED + 23))
+                EXPECTED=$((EXPECTED + 25))
             fi
         else
             echo "FAILED kit: dist.sh --runtime:"; tail -5 "$WORK/dist.log" | sed 's/^/    /'

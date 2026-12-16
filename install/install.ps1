@@ -353,7 +353,13 @@ if ($Uninstall) {
         }
         Remove-FromPath
     }
-    Say "$Uninstall removed (koloq's store and its refs, $(Join-Path $HomeDir 'store') and $(Join-Path $HomeDir 'refs'), are kept)"
+    # What koloq downloaded stays: named when it is there, as it is there.
+    $kept = @(@('store', 'refs') | ForEach-Object { Join-Path $HomeDir $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+    if ($kept.Count -gt 0) {
+        Say "$Uninstall removed (what koloq downloaded, $($kept -join ' and '), is kept)"
+    } else {
+        Say "$Uninstall removed"
+    }
     return
 }
 

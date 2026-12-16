@@ -13,6 +13,8 @@
 #     launchers kqapp installed moved into it (its .cmd, the shim's .launch and .exe pairs);
 #   - -Uninstall of the last version removes an empty ~\.koloq\bin, and keeps one that
 #     holds a file of the user's;
+#   - -Uninstall names what koloq downloaded (~\.koloq\store, ~\.koloq\refs) as kept only when
+#     it is there;
 #   - on a CI runner (CI set), an install puts its two directories on the user's PATH and the
 #     last -Uninstall takes them off (the PATH is put back as it was after).
 #
@@ -128,10 +130,16 @@ try {
 
     New-Item -ItemType File -Force (Join-Path $Bin 'mine.cmd') | Out-Null
     $r = Inst @('-Uninstall', $V); Check '-Uninstall the last version' ($r.Code -eq 0) $r.Out
+    Check 'nothing downloaded: nothing said kept' ($r.Out -match "(?m)^koloq: 9\.9\.9\+b1 removed\r?$") $r.Out
     Check 'a bin holding a file is kept' (Test-Path (Join-Path $Bin 'mine.cmd'))
     Remove-Item (Join-Path $Bin 'mine.cmd')
     $r = Inst @('-From', $b2, '-NoModifyPath', '-NoSkills'); Check 'install again' ($r.Code -eq 0) $r.Out
+    # koloq's refs, and no store: the refs alone said kept
+    $refs = Join-Path $H 'refs'
+    New-Item -ItemType Directory -Force $refs | Out-Null
     $r = Inst @('-Uninstall', '9.9.9'); Check '-Uninstall the last version again' ($r.Code -eq 0) $r.Out
+    Check 'what koloq downloaded is said kept, as it is there' ($r.Out.Contains("(what koloq downloaded, $refs, is kept)") -and -not $r.Out.Contains('store')) $r.Out
+    Remove-Item -LiteralPath $refs
     $left = @(Get-ChildItem -LiteralPath $H -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
     Check 'no empty bin, no toolchains left' (-not (Test-Path $Bin) -and -not (Test-Path $TC)) ("left: " + ($left -join ', '))
 

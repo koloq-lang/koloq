@@ -242,11 +242,20 @@ case "$ACTION" in
         rm -rf "${TOOLCHAINS:?}/$ARG"
         # The last version gone, its empty directories go too (rmdir: never a non-empty one).
         rmdir "$BIN" "$TOOLCHAINS" 2>/dev/null || true
-        say "koloq: $ARG removed (koloq's store and its refs, $HOME_DIR/store and $HOME_DIR/refs, are kept)"
+        # What koloq downloaded stays: named when it is there, as it is there.
+        kept=""
+        for d in "$HOME_DIR/store" "$HOME_DIR/refs"; do
+            [ -d "$d" ] && kept="$kept${kept:+ and }$d"
+        done
+        if [ -n "$kept" ]; then
+            say "koloq: $ARG removed (what koloq downloaded, $kept, is kept)"
+        else
+            say "koloq: $ARG removed"
+        fi
         # This script never writes a profile: the line the user added for $BIN is theirs to remove.
         if [ ! -d "$BIN" ]; then
             case ":$PATH:" in
-                *":$BIN:"*) say "koloq: $BIN is gone: remove it from your PATH (the line of your shell's profile)" ;;
+                *":$BIN:"*) say "koloq: $BIN is gone but still on your PATH: take it off where you added it (this script writes no profile)" ;;
             esac
         fi
         exit 0 ;;
