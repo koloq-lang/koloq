@@ -91,6 +91,7 @@ http     = "https://koloq-index.acme.com/"   # the base it was read from over HT
 
 [toolchain]
 abi = "koloq-1.0.0-beta.1"
+# runtime = "/home/u/.koloq/runtimes/<build>-<target>"   # the Runtime installed with it (3.1)
 
 [run]
 heap-size = "256M"
@@ -107,6 +108,8 @@ ZLOG_TOKEN = "command:secret-tool lookup app zlog"
    `name`, which `update` gives as `--package`, the folder may hold others.
 3. `[secrets]`: for each secret given by `--secret`, its
    reference as it was given (3.5 rule 2); never a value.
-4. Installations made by `koloq install` before `kqapp` are not converted (before 1.0,
+4. `[toolchain].runtime`: the directory of the Koloq Runtime installed with the application
+   (3.1 rule 1), whose `bin/` holds its `kqvm`; absent, the program runs on the `PATH`'s.
+5. Installations made by `koloq install` before `kqapp` are not converted (before 1.0,
    formats change in place, without compatibility): install them again with `kqapp
    install`.
