@@ -724,8 +724,13 @@ static int kqvm_run(int argc, char** argv) {
 #if KQVM_ENABLE_PROFILE
     kqvm_profile_watch_end();                      /* nvmprof: a SIGTERM writes the profile first */
 #endif
-    if (pal_stdio_is_stream(stdout)) {
-        pal_stdio_line_buffered(stdout);           /* as main.c: a server's "listening" reaches its pipe (16 cases waited on it) */
+    {
+        /* KQVM_STDOUT_LINES=1: each line written at once, into a file too -- the log of a service
+         * (kqapp install --service under launchd), read while it runs and kept when it is killed */
+        const char* lines = getenv("KQVM_STDOUT_LINES");
+        if (pal_stdio_is_stream(stdout) || (lines != NULL && strcmp(lines, "1") == 0)) {
+            pal_stdio_line_buffered(stdout);       /* a server's "listening" reaches its pipe (16 cases waited on it) */
+        }
     }
     /* The concurrent scheduler, as main.c starts it: the actors run
      * their messages on worker threads ([runtime.pools.actors].threads, else one per

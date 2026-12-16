@@ -69,6 +69,9 @@
  * a kill-on-close job, so killing the launcher kills the VM too -- a test
  * harness timing out a tool must not leave the VM running.
  *
+ * A service. `--service <name> "<log>" <restart>`, started so by the Windows service manager,
+ * makes the launcher that service (see "A Windows service" below).
+ *
  * Standalone on purpose: no PAL, no VM code, only kernel32 and advapi32 (a file's security).
  * Built on Windows only.
  */
@@ -83,6 +86,9 @@
 #include <string.h>
 #include <wchar.h>
 #include <wctype.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <io.h>
 
 #define NL_MAX 32768 /* CreateProcess's own command-line limit, in characters */
 #define NL_MAX_ENTRIES 1024
@@ -656,31 +662,10 @@ static int nl_absolute(const wchar_t* p) {
  * not another file put in its place. ASCII, in the binary's data. */
 const char koloq_launcher_identity[] = "koloq-launcher: runs the program its .launch names";
 
-int wmain(void) {
-    /* A read the compiler cannot drop: the identity stays in the binary whatever the
-     * linker's options (/OPT:REF with /Gw, --gc-sections, LTO). */
-    if (((const volatile char*)koloq_launcher_identity)[0] == '\0') {
-        return 1;
-    }
-    wchar_t self[MAX_PATH];
-    DWORD n = GetModuleFileNameW(NULL, self, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) {
-        fwprintf(stderr, L"koloq-launcher: cannot read its own path\n");
-        return 1;
-    }
-    /* dir = everything up to the last '\'; name = the rest, minus ".exe". */
-    wchar_t* slash = wcsrchr(self, L'\\');
-    if (slash == NULL) {
-        return 1;
-    }
-    wcscpy_s(g_name, MAX_PATH, slash + 1);
-    size_t name_len = wcslen(g_name);
-    if (name_len > 4 && _wcsicmp(g_name + name_len - 4, L".exe") == 0) {
-        g_name[name_len - 4] = L'\0';
-    }
-    slash[1] = L'\0';
-    const wchar_t* dir = self; /* ends with '\' */
-
+/* The VM's command line for `tail` (the caller's arguments, raw): read from `<dir><g_name>.launch`,
+ * the VM found, an application's runtime and environment checked. -1 when it is ready in `cmd`
+ * (capacity NL_MAX) and `vm` (MAX_PATH), else the status to end with, its message written. */
+static int nl_prepare(const wchar_t* dir, const wchar_t* tail, wchar_t* cmd, wchar_t* vm) {
     wchar_t path[MAX_PATH];
     if (swprintf(path, MAX_PATH, L"%ls%ls.launch", dir, g_name) < 0) {
         return 1;
@@ -692,7 +677,6 @@ int wmain(void) {
     }
 
     /* The VM: beside the launcher, else on PATH; an application's, on PATH only. */
-    wchar_t vm[MAX_PATH];
     if (swprintf(vm, MAX_PATH, L"%ls%ls.exe", dir, cfg.vm) < 0) {
         return 1;
     }
@@ -725,7 +709,6 @@ int wmain(void) {
         return 1;
     }
 
-    static wchar_t cmd[NL_MAX];
     size_t len = 0;
     cmd[0] = L'\0';
     int ok = nl_append_quoted(cmd, &len, vm);
@@ -761,7 +744,6 @@ int wmain(void) {
         ok = nl_append(cmd, &len, L" ") && nl_append_quoted(cmd, &len, kqx) &&
              (cfg.vm_from_path || nl_append(cmd, &len, L" --"));
     }
-    const wchar_t* tail = nl_raw_tail();
     if (ok && *tail != L'\0') {
         ok = nl_append(cmd, &len, L" ") && nl_append(cmd, &len, tail);
     }
@@ -769,45 +751,285 @@ int wmain(void) {
         nl_error(L"command line too long%ls%ls", L"", L"");
         return 1;
     }
+    return -1;
+}
 
-    /* The VM gets this process's own standard handles, inheritable. */
+/* Starts `cmd` suspended, with these standard handles (made inheritable), in a kill-on-close
+ * job -- if the launcher dies, the VM goes with it -- then resumes it. 0 when it cannot start,
+ * the message written. */
+static int nl_start(const wchar_t* vm, wchar_t* cmd, HANDLE in, HANDLE out, HANDLE err, DWORD flags,
+                    HANDLE* job, PROCESS_INFORMATION* pi) {
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-    HANDLE std3[3] = {si.hStdInput, si.hStdOutput, si.hStdError};
+    si.hStdInput = in;
+    si.hStdOutput = out;
+    si.hStdError = err;
+    HANDLE std3[3] = {in, out, err};
     for (int i = 0; i < 3; i++) {
         if (std3[i] != NULL && std3[i] != INVALID_HANDLE_VALUE) {
             SetHandleInformation(std3[i], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
         }
     }
-
-    /* Kill-on-close job: if this launcher dies, the VM goes with it. */
-    HANDLE job = CreateJobObjectW(NULL, NULL);
-    if (job != NULL) {
+    *job = CreateJobObjectW(NULL, NULL);
+    if (*job != NULL) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
         ZeroMemory(&info, sizeof(info));
         info.BasicLimitInformation.LimitFlags =
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info));
+        SetInformationJobObject(*job, JobObjectExtendedLimitInformation, &info, sizeof(info));
+    }
+    if (!CreateProcessW(vm, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED | flags, NULL, NULL, &si, pi)) {
+        fwprintf(stderr, L"%ls: cannot start %ls (Windows error %lu)\n", g_name, vm, GetLastError());
+        return 0;
+    }
+    if (*job != NULL) {
+        AssignProcessToJobObject(*job, pi->hProcess); /* best effort */
+    }
+    ResumeThread(pi->hThread);
+    CloseHandle(pi->hThread);
+    return 1;
+}
+
+/* ---- A Windows service -------------------------------------------------------------------------
+ * `kqapp install --service --system` registers `"<launcher>" --service <name> "<log>" <restart>`
+ * (kqtc.pkg.service.windows_command). Started so by the service manager, the launcher is the
+ * service: it runs the VM as its child, its standard input NUL, its output and errors appended
+ * to the log (each line as written: KQVM_STDOUT_LINES), and stays until it ends or the manager
+ * stops it. How the program ended is the service's: a status other than 0 -- or, for `always`,
+ * any end the manager did not ask for -- is a failure, which the service's recovery actions
+ * (`sc.exe failure`, `failureflag 1`) answer by starting it again. A stop ends the program at
+ * once: a process with no console gets no Ctrl-C. Run by hand, `--service` is an argument of
+ * the program like any other. */
+
+typedef struct {
+    wchar_t name[256];
+    wchar_t log[MAX_PATH];
+    int always;
+    const wchar_t* dir;
+    SERVICE_STATUS_HANDLE status_handle;
+    SERVICE_STATUS status;
+    HANDLE stop;
+} nl_service_t;
+
+static nl_service_t g_svc;
+
+/* `--service <name> "<log>" <on-failure|always>`, the whole tail: 1 when it is that. */
+static int nl_service_args(const wchar_t* tail) {
+    static const wchar_t flag[] = L"--service ";
+    if (wcsncmp(tail, flag, wcslen(flag)) != 0) {
+        return 0;
+    }
+    const wchar_t* p = tail + wcslen(flag);
+    size_t n = wcscspn(p, L" \t");
+    if (n == 0 || n >= 256 || p[n] == L'\0') {
+        return 0;
+    }
+    wmemcpy(g_svc.name, p, n);
+    g_svc.name[n] = L'\0';
+    p += n;
+    while (*p == L' ' || *p == L'\t') {
+        p++;
+    }
+    if (*p != L'"') {
+        return 0;
+    }
+    const wchar_t* end = wcschr(p + 1, L'"');
+    if (end == NULL || (size_t)(end - p - 1) >= MAX_PATH || end == p + 1) {
+        return 0;
+    }
+    wmemcpy(g_svc.log, p + 1, (size_t)(end - p - 1));
+    g_svc.log[end - p - 1] = L'\0';
+    p = end + 1;
+    while (*p == L' ' || *p == L'\t') {
+        p++;
+    }
+    if (wcscmp(p, L"always") == 0) {
+        g_svc.always = 1;
+    } else if (wcscmp(p, L"on-failure") != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static void nl_report(DWORD state, DWORD win32, DWORD specific) {
+    g_svc.status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svc.status.dwCurrentState = state;
+    g_svc.status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
+    g_svc.status.dwWin32ExitCode = win32;
+    g_svc.status.dwServiceSpecificExitCode = specific;
+    g_svc.status.dwWaitHint = state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING ? 10000 : 0;
+    if (state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING) {
+        g_svc.status.dwCheckPoint++;
+    } else {
+        g_svc.status.dwCheckPoint = 0;
+    }
+    SetServiceStatus(g_svc.status_handle, &g_svc.status);
+}
+
+static DWORD WINAPI nl_service_control(DWORD control, DWORD type, LPVOID data, LPVOID context) {
+    (void)type;
+    (void)data;
+    (void)context;
+    if (control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN) {
+        nl_report(SERVICE_STOP_PENDING, NO_ERROR, 0);
+        SetEvent(g_svc.stop);
+        return NO_ERROR;
+    }
+    return control == SERVICE_CONTROL_INTERROGATE ? NO_ERROR : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+/* A failure the recovery actions answer: the service-specific error, its code `code`. */
+static void nl_report_failure(DWORD code) {
+    nl_report(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR, code);
+}
+
+static void nl_quiet_invalid_parameter(const wchar_t* expression, const wchar_t* function, const wchar_t* file,
+                                       unsigned int line, uintptr_t reserved) {
+    (void)expression;
+    (void)function;
+    (void)file;
+    (void)line;
+    (void)reserved;
+}
+
+static void WINAPI nl_service_main(DWORD argc, LPWSTR* argv) {
+    (void)argc;
+    (void)argv;
+    g_svc.status_handle = RegisterServiceCtrlHandlerExW(g_svc.name, nl_service_control, NULL);
+    if (g_svc.status_handle == NULL) {
+        return;
+    }
+    g_svc.stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    nl_report(SERVICE_START_PENDING, NO_ERROR, 0);
+
+    /* The log: the program's output, and the launcher's own messages. */
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE log = CreateFileW(g_svc.log, FILE_APPEND_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (log == INVALID_HANDLE_VALUE) {
+        nl_report(SERVICE_STOPPED, GetLastError(), 0);
+        return;
+    }
+    /* A service starts with no standard handles: the C runtime's descriptor 2 is not open, and
+     * a write to stderr would end the process through the invalid-parameter handler -- a crash,
+     * which the recovery actions answer whatever the program's status. Descriptor 2 is the log;
+     * and should a write still fail, it fails quietly. */
+    _set_invalid_parameter_handler(nl_quiet_invalid_parameter);
+    SetStdHandle(STD_ERROR_HANDLE, log);
+    HANDLE err = NULL;
+    if (DuplicateHandle(GetCurrentProcess(), log, GetCurrentProcess(), &err, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        int fd = _open_osfhandle((intptr_t)err, _O_WRONLY | _O_APPEND | _O_TEXT);
+        if (fd < 0) {
+            CloseHandle(err);
+        } else if (fd != 2) {
+            _dup2(fd, 2);
+            _close(fd);
+        }
+    }
+    setvbuf(stderr, NULL, _IONBF, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    SetEnvironmentVariableW(L"KQVM_STDOUT_LINES", L"1");
+
+    static wchar_t cmd[NL_MAX];
+    wchar_t vm[MAX_PATH];
+    int status = nl_prepare(g_svc.dir, L"", cmd, vm);
+    HANDLE job = NULL;
+    PROCESS_INFORMATION pi;
+    if (status == -1 && !nl_start(vm, cmd, nul, log, log, CREATE_NO_WINDOW, &job, &pi)) {
+        status = 1;
+    }
+    if (status != -1) {
+        fflush(stderr);
+        nl_report_failure((DWORD)status);
+        return;
+    }
+    nl_report(SERVICE_RUNNING, NO_ERROR, 0);
+
+    HANDLE waits[2] = {pi.hProcess, g_svc.stop};
+    DWORD which = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+    if (which != WAIT_OBJECT_0) {
+        /* Stopped by the manager: the program ends with the job, and the service stops cleanly. */
+        if (job != NULL) {
+            TerminateJobObject(job, 1);
+        } else {
+            TerminateProcess(pi.hProcess, 1);
+        }
+        WaitForSingleObject(pi.hProcess, 10000);
+        CloseHandle(pi.hProcess);
+        nl_report(SERVICE_STOPPED, NO_ERROR, 0);
+        return;
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    fwprintf(stderr, L"%ls: the program ended with status %lu\n", g_name, (unsigned long)code);
+    fflush(stderr);
+    if (code != 0 || g_svc.always) {
+        nl_report_failure(code);
+    } else {
+        nl_report(SERVICE_STOPPED, NO_ERROR, 0);
+    }
+}
+
+int wmain(void) {
+    /* A read the compiler cannot drop: the identity stays in the binary whatever the
+     * linker's options (/OPT:REF with /Gw, --gc-sections, LTO). */
+    if (((const volatile char*)koloq_launcher_identity)[0] == '\0') {
+        return 1;
+    }
+    wchar_t self[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        fwprintf(stderr, L"koloq-launcher: cannot read its own path\n");
+        return 1;
+    }
+    /* dir = everything up to the last '\'; name = the rest, minus ".exe". */
+    wchar_t* slash = wcsrchr(self, L'\\');
+    if (slash == NULL) {
+        return 1;
+    }
+    wcscpy_s(g_name, MAX_PATH, slash + 1);
+    size_t name_len = wcslen(g_name);
+    if (name_len > 4 && _wcsicmp(g_name + name_len - 4, L".exe") == 0) {
+        g_name[name_len - 4] = L'\0';
+    }
+    slash[1] = L'\0';
+    const wchar_t* dir = self; /* ends with '\' */
+    const wchar_t* tail = nl_raw_tail();
+
+    if (nl_service_args(tail)) {
+        g_svc.dir = dir;
+        SERVICE_TABLE_ENTRYW table[] = {{g_svc.name, nl_service_main}, {NULL, NULL}};
+        if (StartServiceCtrlDispatcherW(table)) {
+            return 0;
+        }
+        DWORD error = GetLastError();
+        if (error != ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) {
+            fwprintf(stderr, L"%ls: cannot run as the service %ls (Windows error %lu)\n", g_name, g_svc.name,
+                     (unsigned long)error);
+            return 1;
+        }
+        /* Not started by the service manager: a program's arguments. */
+    }
+
+    static wchar_t cmd[NL_MAX];
+    wchar_t vm[MAX_PATH];
+    int status = nl_prepare(dir, tail, cmd, vm);
+    if (status != -1) {
+        return status;
     }
 
     SetConsoleCtrlHandler(nl_ignore_ctrl, TRUE);
 
+    /* The VM gets this process's own standard handles. */
+    HANDLE job = NULL;
     PROCESS_INFORMATION pi;
-    if (!CreateProcessW(vm, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
-        fwprintf(stderr, L"%ls: cannot start %ls (Windows error %lu)\n", g_name, vm, GetLastError());
+    if (!nl_start(vm, cmd, GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE),
+                  GetStdHandle(STD_ERROR_HANDLE), 0, &job, &pi)) {
         return 1;
     }
-    if (job != NULL) {
-        AssignProcessToJobObject(job, pi.hProcess); /* best effort */
-    }
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
-
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
