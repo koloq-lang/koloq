@@ -126,19 +126,14 @@ TLS handshake crashes the VM with `0xC0000005`, with nothing pointing at the cau
 explains the bug, how to check the overlay was applied, and when it can go. On x64 the
 overlay changes nothing; the same command serves both.
 
-**Line endings — before the first checkout.** Git for Windows sets `core.autocrlf=true`
-in its system configuration. With the repositories' `* text=auto`, that checks every file
-out as CRLF and breaks every bash script. Clone with:
+**Line endings.** The repositories' `.gitattributes` checks every text file out with LF,
+whatever `core.autocrlf` says (Git for Windows sets it to `true`): the bash scripts run, and
+the tests compare their outputs with references byte for byte. A plain `git clone` is enough.
+
+A repository checked out before that rule may still hold CRLF files. Check it out again once
+(`git status` must be clean, this rewrites the tree):
 
 ```bash
-git clone -c core.autocrlf=false -c core.eol=lf <url>
-```
-
-For a repository already checked out (`git status` must be clean, this rewrites the tree):
-
-```bash
-git config core.autocrlf false
-git config core.eol lf
 git read-tree --empty && git reset -q --hard HEAD
 ```
 
