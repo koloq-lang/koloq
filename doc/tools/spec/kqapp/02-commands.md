@@ -481,15 +481,20 @@ that has neither Koloq nor the network, or for the layer of a container image.
    `bin/` for the target (3.10: a `sh` script; for Windows `<program>.exe`, a copy of the
    Runtime's `bin/kqapp.exe`, and its `<program>.launch`), naming the paths under `<dir>`.
    The configuration (`--program`, `--env`, `--secret`, the VM's options) is that of 2.3
-   rules 3 and 6. Then, at the archive's root, `export.toml`: `format = 1`, `[export]`
+   rules 3 and 6. The origin is recorded as `install` records it (rule 9 of 2.3, 5.4): a
+   file, a URL of a file or a tag is pinned there too -- `kqapp list` says `(pinned)` and
+   `update` leaves it, the file being this machine's --, a new version coming as a new
+   export; an index or a delivery folder stays floating, for an `update` on that machine
+   that reaches it. Then, at the archive's root, `export.toml`: `format = 1`, `[export]`
    (`name`, `version`, `target`, `root`, `runtime` the Runtime's build, `abi`, `programs`)
    and `[files]`, the SHA-256 of each other file by its path.
 5. **The Runtime's ABI identity**, which the application must fit (3.1), is read from the
    `abi` line of the Runtime's `VERSION` (what its `kqvm --abi` prints): its VM is never
    run, and may be another system's. A Runtime without that line (built before it) is run
    only when its target is this machine's; otherwise: `zlog 1.4.0: its Koloq Runtime
-   <build> does not give its ABI identity (no abi line in its VERSION): export it on a
-   <target> machine`.
+   <build> does not give its ABI identity (no abi line in its VERSION, as before b38): pack
+   it naming a Runtime b38 or later (koloq pack --runtime), or export it on a <target>
+   machine`. Every Runtime published before b38 lacks that line.
 6. **The archive**: a `.tar.gz` (the launchers and the Runtime's `bin/` 0755, the rest
    0644), a `.zip` for a Windows target; `-o` names it, else
    `<name>-<version>-<target>.tar.gz` (`.zip`) in the current directory. With **`--sign
