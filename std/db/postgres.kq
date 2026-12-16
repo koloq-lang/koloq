@@ -35,7 +35,9 @@ answer of an earlier statement read as the answer of the next one.
 class _PgWire {
     var plain : net.socket.Socket
     var secure : array<net.tls.TlsSocket>
+    // what came in and is not read yet starts at `at`
     var pending : array<uint8>
+    var at : int32
     var lost : string
     var read_limit_ms : int64
 
@@ -43,6 +45,7 @@ class _PgWire {
         self.plain = sock
         self.secure = []
         self.pending = []
+        self.at = 0
         self.lost = ""
         self.read_limit_ms = 0
     }
@@ -97,9 +100,17 @@ class _PgWire {
         }
     }
 
-    // Exactly `n` bytes.
-    fn take(n : int32) var -> array<uint8> {
+    // At least `n` bytes ready from `at`. The bytes already read are dropped only when more
+    // must come: a message is never copied again once it came in.
+    fn fill(n : int32) var {
         self.check()
+        if self.pending.len() - self.at >= n {
+            return
+        }
+        if self.at > 0 {
+            self.pending = self.pending.slice(self.at, self.pending.len())
+            self.at = 0
+        }
         val started : time.Instant = time.monotonic()
         try {
             while self.pending.len() < n {
@@ -123,9 +134,19 @@ class _PgWire {
             self.lose(why)
             self.check()
         }
-        var out : array<uint8> = self.pending.slice(0, n)
-        self.pending = self.pending.slice(n, self.pending.len())
+    }
+
+    // Exactly `n` bytes.
+    fn take(n : int32) var -> array<uint8> {
+        self.fill(n)
+        val out : array<uint8> = self.pending.slice(self.at, self.at + n)
+        self.at = self.at + n
         return out
+    }
+
+    fn skip(n : int32) var {
+        self.fill(n)
+        self.at = self.at + n
     }
 
     fn close() var {
@@ -233,20 +254,6 @@ fn _pg_param_text(v : Value) -> array<uint8> {
     return hex.bytes()
 }
 
-// bytea's hex form (`\x0a1b`) read back.
-fn _pg_unhex(t : string) -> array<uint8> {
-    var out : array<uint8> = []
-    if not t.starts_with("\\x") {
-        return t.bytes()
-    }
-    var i : int32 = 2
-    while i + 1 < t.len() {
-        out.append(cast<uint8>(_pg_nibble(t.char_at(i)) * 16 + _pg_nibble(t.char_at(i + 1))))
-        i = i + 2
-    }
-    return out
-}
-
 fn _pg_nibble(c : char) -> int32 {
     if c >= '0' and c <= '9' {
         return cast<int32>(c) - cast<int32>('0')
@@ -284,19 +291,11 @@ fn _pg_error(var m : _PgMessage) -> DbException {
     return _db_error(text_out, code, 0, code == "40001" or code == "40P01")
 }
 
-/# The rows of a result, read whole: their text, their NULLs, the OIDs of their columns. #/
+/# What a command answers: its tag (`INSERT 0 3`); its rows, if any, are skipped. #/
 class _PgResult {
-    var columns : array<string>
-    var oids : array<int32>
-    var rows : array<array<string>>
-    var nulls : array<array<bool>>
     var tag : string
 
     fn init() var {
-        self.columns = []
-        self.oids = []
-        self.rows = []
-        self.nulls = []
         self.tag = ""
     }
 
@@ -314,22 +313,111 @@ class _PgResult {
     }
 }
 
+/#
+The rows of a query, read one at a time from the wire as `advance` asks for them: a result
+of any size is walked in the memory of one row. When another statement must use the
+connection before the rows are all read, the rest is read ahead and kept here, and an error
+that came with it is raised once the kept rows are walked. A row is kept as the bytes of its
+DataRow; a value is decoded only when it is read.
+#/
 class _PgCursor implements _Cursor {
-    var result : _PgResult
-    var row : int32
+    var driver : _PgDriver
+    // the driver's number for this result: rows still come over the wire while it is active
+    val serial : int64
+    var columns : array<string>
+    var oids : array<int32>
+    var row : array<uint8>
+    // where each value of `row` starts, and its length (-1: NULL)
+    var starts : array<int32>
+    var lens : array<int32>
+    var kept : array<array<uint8>>
+    var next_kept : int32
+    var failure : array<DbException>
 
-    fn init(result : _PgResult) var {
-        self.result = result
-        self.row = -1
+    fn init(driver : _PgDriver, serial : int64, columns : array<string>, oids : array<int32>) var {
+        self.driver = driver
+        self.serial = serial
+        self.columns = columns
+        self.oids = oids
+        self.row = []
+        self.starts = []
+        self.lens = []
+        var k : int32 = 0
+        while k < columns.len() {
+            self.starts.append(0)
+            self.lens.append(-1)
+            k = k + 1
+        }
+        self.kept = []
+        self.next_kept = 0
+        self.failure = []
+    }
+
+    fn live() -> bool {
+        return self.driver.active_serial == self.serial
     }
 
     fn advance() var -> bool {
-        self.row = self.row + 1
-        return self.row < self.result.rows.len()
+        if self.next_kept < self.kept.len() {
+            self.row = self.kept[self.next_kept]
+            self.kept[self.next_kept] = []
+            self.next_kept = self.next_kept + 1
+            self.split()
+            return true
+        }
+        if self.kept.len() > 0 {
+            self.kept = []
+            self.next_kept = 0
+        }
+        if self.live() {
+            self.row = self.driver.pull()
+            if self.row.len() > 0 {
+                self.split()
+                return true
+            }
+            return false
+        }
+        if self.failure.len() > 0 {
+            val e : DbException = self.failure[0]
+            self.failure = []
+            throw e
+        }
+        return false
+    }
+
+    // Finds the values of `row`: a count, then for each value its length and its bytes.
+    fn split() var {
+        val count : int32 = (cast<int32>(self.row[0]) << 8) | cast<int32>(self.row[1])
+        var at : int32 = 2
+        var k : int32 = 0
+        while k < count {
+            val len : int32 = (cast<int32>(self.row[at]) << 24) | (cast<int32>(self.row[at + 1]) << 16) | (cast<int32>(self.row[at + 2]) << 8) | cast<int32>(self.row[at + 3])
+            at = at + 4
+            self.starts[k] = at
+            self.lens[k] = len
+            if len > 0 {
+                at = at + len
+            }
+            k = k + 1
+        }
+    }
+
+    // The rest of the rows read now and kept: another statement needs the wire.
+    fn read_ahead() var {
+        while self.live() {
+            try {
+                val body : array<uint8> = self.driver.pull()
+                if body.len() > 0 {
+                    self.kept.append(body)
+                }
+            } catch (e : DbException) {
+                self.failure.append(e)
+            }
+        }
     }
 
     fn column_names() -> array<string> {
-        return self.result.columns
+        return self.columns
     }
 
     // a NULL fails the readers here (an integer read from no text): asked first
@@ -338,45 +426,98 @@ class _PgCursor implements _Cursor {
     }
 
     fn null_at(i : int32) -> bool {
-        return self.result.nulls[self.row][i]
+        return self.lens[i] < 0
     }
 
     fn int_at(i : int32) -> int64 {
-        val t : string = self.result.rows[self.row][i]
-        if self.result.oids[i] == _PG_BOOL {
-            return t == "t" ? 1 : 0
+        val s : int32 = self.starts[i]
+        val n : int32 = self.lens[i]
+        if self.oids[i] == _PG_BOOL {
+            if n > 0 and self.row[s] == cast<uint8>('t') {
+                return 1
+            }
+            return 0
         }
+        // the decimal digits read from the bytes; anything else goes through the text
+        if n > 0 and n <= 18 {
+            var k : int32 = s
+            val negative : bool = self.row[s] == cast<uint8>('-')
+            if negative {
+                k = k + 1
+            }
+            var v : int64 = 0
+            var digits : bool = k < s + n
+            while k < s + n {
+                val d : int32 = cast<int32>(self.row[k]) - 48
+                if d < 0 or d > 9 {
+                    digits = false
+                    break
+                }
+                v = v * 10 + cast<int64>(d)
+                k = k + 1
+            }
+            if digits {
+                return negative ? -v : v
+            }
+        }
+        val t : string = self.text_at(i)
         try {
             return t.parse_int64()
         } catch {
-            _fail("db: column {self.result.columns[i]} is not an integer: '{t}'")
+            _fail("db: column {self.columns[i]} is not an integer: '{t}'")
         }
         return 0
     }
 
     fn float_at(i : int32) -> float64 {
-        val t : string = self.result.rows[self.row][i]
+        val t : string = self.text_at(i)
         try {
             return t.parse_float64()
         } catch {
-            _fail("db: column {self.result.columns[i]} is not a number: '{t}'")
+            _fail("db: column {self.columns[i]} is not a number: '{t}'")
         }
         return 0.0
     }
 
     fn text_at(i : int32) -> string {
-        return self.result.rows[self.row][i]
+        val n : int32 = self.lens[i]
+        if n <= 0 {
+            return ""
+        }
+        val s : int32 = self.starts[i]
+        return self.row.slice(s, s + n).from_utf8()
     }
 
     fn bytes_at(i : int32) -> array<uint8> {
-        val t : string = self.result.rows[self.row][i]
-        if self.result.oids[i] == _PG_BYTEA {
-            return _pg_unhex(t)
+        val n : int32 = self.lens[i]
+        if n <= 0 {
+            return []
         }
-        return t.bytes()
+        val s : int32 = self.starts[i]
+        // bytea's hex form (`\x0a1b`) read back
+        if self.oids[i] == _PG_BYTEA and n >= 2 and self.row[s] == cast<uint8>('\\') and self.row[s + 1] == cast<uint8>('x') {
+            var out : array<uint8> = []
+            var k : int32 = s + 2
+            while k + 1 < s + n {
+                out.append(cast<uint8>(_pg_nibble(cast<char>(self.row[k])) * 16 + _pg_nibble(cast<char>(self.row[k + 1]))))
+                k = k + 2
+            }
+            return out
+        }
+        return self.row.slice(s, s + n)
     }
 
+    // The rows not read are read and dropped, so that the connection serves the next statement.
     fn release() var {
+        self.kept = []
+        self.next_kept = 0
+        self.failure = []
+        while self.live() {
+            try {
+                _ = self.driver.pull()
+            } catch {
+            }
+        }
     }
 }
 
@@ -390,7 +531,7 @@ class _PgPrepared implements _Prepared {
     }
 
     fn run_query(params : array<Value>) var -> _Cursor {
-        return _PgCursor(self.driver.extended(self.name, "", params))
+        return self.driver.open_rows(self.name, "", params)
     }
 
     fn run_exec(params : array<Value>) var -> struct ExecResult {
@@ -408,7 +549,7 @@ class _PgPrepared implements _Prepared {
         _pg_cstr(p, self.name)
         var out : array<uint8> = _pg_frame('C', p)
         out.extend(_pg_frame('S', []))
-        self.driver.wire.send(out)
+        self.driver.send(out)
         _ = self.driver.until_ready()
     }
 }
@@ -416,29 +557,115 @@ class _PgPrepared implements _Prepared {
 class _PgDriver implements _Driver {
     var wire : _PgWire
     var statements : int64
+    // the type and the payload's length of the message whose head was read last
+    var kind : char
+    var size : int32
+    // the query whose rows are still coming (none, or one), and its number (0: none)
+    var active : array<_PgCursor>
+    var active_serial : int64
+    var serials : int64
 
     fn init(wire : _PgWire) var {
         self.wire = wire
         self.statements = 0
+        self.kind = '\0'
+        self.size = 0
+        self.active = []
+        self.active_serial = 0
+        self.serials = 0
+    }
+
+    // Reads the head of the next message: `kind` and `size`; its payload comes next on the wire.
+    fn head() var {
+        self.wire.fill(5)
+        val a : int32 = self.wire.at
+        self.kind = cast<char>(self.wire.pending[a])
+        self.size = ((cast<int32>(self.wire.pending[a + 1]) << 24) | (cast<int32>(self.wire.pending[a + 2]) << 16) | (cast<int32>(self.wire.pending[a + 3]) << 8) | cast<int32>(self.wire.pending[a + 4])) - 4
+        self.wire.at = a + 5
+    }
+
+    // The payload of the message whose head was just read.
+    fn body() var -> _PgMessage {
+        var payload : array<uint8> = []
+        if self.size > 0 {
+            payload = self.wire.take(self.size)
+        }
+        return _PgMessage(self.kind, payload)
     }
 
     fn read() var -> _PgMessage {
-        val head : array<uint8> = self.wire.take(5)
-        val n : int32 = (cast<int32>(head[1]) << 24) | (cast<int32>(head[2]) << 16) | (cast<int32>(head[3]) << 8) | cast<int32>(head[4])
-        var body : array<uint8> = []
-        if n > 4 {
-            body = self.wire.take(n - 4)
-        }
-        return _PgMessage(cast<char>(head[0]), body)
+        self.head()
+        return self.body()
     }
 
-    // Reads up to ReadyForQuery, gathering a result; the first error raised after it. A failure
-    // before ReadyForQuery loses the wire: the rest of the answer would be read as the next one's.
+    // Sends a statement, once the rows of a query still coming are read ahead.
+    fn send(data : array<uint8>) var {
+        if self.active.len() > 0 {
+            var c : _PgCursor = self.active[0]
+            c.read_ahead()
+        }
+        self.wire.send(data)
+    }
+
+    fn finish_rows() var {
+        self.active = []
+        self.active_serial = 0
+    }
+
+    // The next row of the active query, as the bytes of its DataRow; none at its end, when the
+    // first error that came with it is raised. A failure of the wire loses it.
+    fn pull() var -> array<uint8> {
+        var errors : array<DbException> = []
+        try {
+            while true {
+                self.head()
+                if self.kind == 'D' {
+                    return self.wire.take(self.size)
+                }
+                if self.kind == 'E' {
+                    var m : _PgMessage = self.body()
+                    errors.append(_pg_error(m))
+                } else {
+                    self.wire.skip(self.size)
+                    if self.kind == 'Z' {
+                        break
+                    }
+                }
+            }
+        } catch (e : root.Exception) {
+            self.finish_rows()
+            self.wire.lose(e.message)
+            self.wire.check()
+        }
+        self.finish_rows()
+        if errors.len() > 0 {
+            throw errors[0]
+        }
+        return []
+    }
+
+    // Reads up to ReadyForQuery, keeping a command's tag; the first error raised after it. A
+    // failure before ReadyForQuery loses the wire: the rest of the answer would be read as the
+    // next one's.
     fn until_ready() var -> _PgResult {
         var result : _PgResult = _PgResult()
         var errors : array<DbException> = []
         try {
-            self.gather(result, errors)
+            while true {
+                self.head()
+                if self.kind == 'E' {
+                    var m : _PgMessage = self.body()
+                    errors.append(_pg_error(m))
+                } else if self.kind == 'C' {
+                    var m : _PgMessage = self.body()
+                    result.tag = m.cstring()
+                } else {
+                    self.wire.skip(self.size)
+                    if self.kind == 'Z' {
+                        break
+                    }
+                }
+            }
         } catch (e : root.Exception) {
             self.wire.lose(e.message)
             self.wire.check()
@@ -449,54 +676,9 @@ class _PgDriver implements _Driver {
         return result
     }
 
-    fn gather(var result : _PgResult, var errors : array<DbException>) var {
-        while true {
-            var m : _PgMessage = self.read()
-            if m.kind == 'Z' {
-                break
-            } else if m.kind == 'E' {
-                errors.append(_pg_error(m))
-            } else if m.kind == 'T' {
-                val count : int32 = m.take16()
-                var k : int32 = 0
-                while k < count {
-                    result.columns.append(m.cstring())
-                    _ = m.take32()
-                    _ = m.take16()
-                    result.oids.append(m.take32())
-                    _ = m.take16()
-                    _ = m.take32()
-                    _ = m.take16()
-                    k = k + 1
-                }
-            } else if m.kind == 'D' {
-                val count : int32 = m.take16()
-                var values : array<string> = []
-                var nulls : array<bool> = []
-                var k : int32 = 0
-                while k < count {
-                    val len : int32 = m.take32()
-                    if len < 0 {
-                        values.append("")
-                        nulls.append(true)
-                    } else {
-                        values.append(m.bytes(len).from_utf8())
-                        nulls.append(false)
-                    }
-                    k = k + 1
-                }
-                result.rows.append(values)
-                result.nulls.append(nulls)
-            } else if m.kind == 'C' {
-                result.tag = m.cstring()
-            }
-            // '1' '2' '3' 'n' 'I' 'S' 'N': nothing to keep
-        }
-    }
-
     // One statement by the extended protocol: parsed (when `sql` is given) into `name`, bound,
-    // described, run; the whole result read.
-    fn extended(name : string, sql : string, params : array<Value>) var -> _PgResult {
+    // described, run, then Sync.
+    fn send_extended(name : string, sql : string, params : array<Value>) var {
         var out : array<uint8> = []
         if sql.len() > 0 {
             var p : array<uint8> = []
@@ -530,20 +712,83 @@ class _PgDriver implements _Driver {
         _pg_put32(e, 0)
         out.extend(_pg_frame('E', e))
         out.extend(_pg_frame('S', []))
-        self.wire.send(out)
+        self.send(out)
+    }
+
+    // A command: its answer read whole, its rows skipped.
+    fn extended(name : string, sql : string, params : array<Value>) var -> _PgResult {
+        self.send_extended(name, sql, params)
         return self.until_ready()
+    }
+
+    // A query: its answer read up to the description of its rows, which come as they are read.
+    fn open_rows(name : string, sql : string, params : array<Value>) var -> _PgCursor {
+        self.send_extended(name, sql, params)
+        var columns : array<string> = []
+        var oids : array<int32> = []
+        var errors : array<DbException> = []
+        var rows_follow : bool = false
+        try {
+            while true {
+                self.head()
+                if self.kind == 'T' {
+                    var m : _PgMessage = self.body()
+                    val count : int32 = m.take16()
+                    var k : int32 = 0
+                    while k < count {
+                        columns.append(m.cstring())
+                        _ = m.take32()
+                        _ = m.take16()
+                        oids.append(m.take32())
+                        _ = m.take16()
+                        _ = m.take32()
+                        _ = m.take16()
+                        k = k + 1
+                    }
+                    rows_follow = true
+                    break
+                }
+                if self.kind == 'E' {
+                    var m : _PgMessage = self.body()
+                    errors.append(_pg_error(m))
+                } else {
+                    self.wire.skip(self.size)
+                    // NoData: a statement without rows, run all the same
+                    if self.kind == 'n' {
+                        rows_follow = true
+                        break
+                    }
+                    if self.kind == 'Z' {
+                        break
+                    }
+                }
+            }
+        } catch (e : root.Exception) {
+            self.wire.lose(e.message)
+            self.wire.check()
+        }
+        if errors.len() > 0 {
+            throw errors[0]
+        }
+        self.serials = self.serials + 1
+        var c : _PgCursor = _PgCursor(self, self.serials, columns, oids)
+        if rows_follow {
+            self.active = [c]
+            self.active_serial = self.serials
+        }
+        return c
     }
 
     // A statement by the simple protocol (BEGIN, COMMIT...).
     fn simple(sql : string) var {
         var q : array<uint8> = []
         _pg_cstr(q, sql)
-        self.wire.send(_pg_frame('Q', q))
+        self.send(_pg_frame('Q', q))
         _ = self.until_ready()
     }
 
     fn run_query(sql : string, params : array<Value>) var -> _Cursor {
-        return _PgCursor(self.extended("", sql, params))
+        return self.open_rows("", sql, params)
     }
 
     fn run_exec(sql : string, params : array<Value>) var -> struct ExecResult {
@@ -560,7 +805,7 @@ class _PgDriver implements _Driver {
         _pg_put16(p, 0)
         var out : array<uint8> = _pg_frame('P', p)
         out.extend(_pg_frame('S', []))
-        self.wire.send(out)
+        self.send(out)
         _ = self.until_ready()
         return _PgPrepared(self, name)
     }
@@ -585,6 +830,8 @@ class _PgDriver implements _Driver {
     }
 
     fn shut() var {
+        // the rows still coming are not read: the server drops them with the connection
+        self.finish_rows()
         try {
             self.wire.send(_pg_frame('X', []))
         } catch {
