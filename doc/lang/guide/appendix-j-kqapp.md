@@ -307,6 +307,45 @@ $ kqapp install oci://localhost:5000/acme/zlog:1.4.0 --signer ed25519:3f9c…
 - **Without a network**, an OCI layout copied to the machine:
   `kqapp install oci-layout:/media/usb/koloq:zlog-1.4.0`.
 
+### The application's own Koloq Runtime, and going back
+
+A `.kqp` packed with `koloq pack --runtime` names the Koloq Runtime it was built for.
+`kqapp install` then downloads that Runtime for this machine (`--target` names another),
+checks it against the SHA-256 the signed archive gives, and puts it in
+`~/.koloq/runtimes/<build>/`, shared by every application built for it; the launchers run
+its `kqvm`, whatever your `PATH` holds. An update keeps the version it replaces
+(`KOLOQ_KEEP_PREVIOUS`, one by default):
+
+```bash
+$ kqapp update zlog
+     Updated zlog 1.4.2 -> 1.4.3
+$ kqapp rollback zlog          # back to 1.4.2, with its Runtime
+ Rolled back zlog 1.4.3 -> 1.4.2
+$ kqapp gc                     # the versions and Runtimes nothing uses any more
+```
+
+On a machine with nothing installed, the installer does both: `curl -fsSL
+https://koloq.org/install.sh | sh -s -- --app <source> --signer <key>` (`install.ps1 -App
+<source> -Signer <key>` under Windows) installs the Koloq Runtime, then the application.
+
+### For a machine without a network: `kqapp export`
+
+`kqapp export` writes the application installed with its Runtime, for another machine and
+the directory it will live in, into one archive -- a `.zip` for Windows:
+
+```bash
+$ kqapp export zlog@1.4 --target linux-x86_64 --root /opt/koloq --sign ~/.config/koloq/release.key
+    Exported zlog 1.4.3 with its Koloq Runtime 1.0.0-rc.2+b38 for linux-x86_64 -> zlog-1.4.3-linux-x86_64.tar.gz
+             9 files, to unpack into /opt/koloq
+             signed by ed25519:3f9c…
+$ kqapp verify zlog-1.4.3-linux-x86_64.tar.gz --signer ed25519:3f9c…
+```
+
+On that machine, `tar -xzf zlog-1.4.3-linux-x86_64.tar.gz -C /opt/koloq` is the whole
+installation: `/opt/koloq/bin/zlogcat` runs on its Runtime, and `kqapp … --root
+/opt/koloq` manages it. The root is fixed by the export: for another, export again. The
+same archive is the layer of a container image (`COPY` it into `/opt/koloq`).
+
 ---
 
 ## J.5 Before you trust an application: `search`, `info` and `verify`
@@ -467,9 +506,12 @@ Global options, on every command: `--home <dir>`, `--index <name | url>`, `--off
 | `kqapp list [--json]` | What is installed, newer versions, a runtime that changed. |
 | `kqapp update [<name>…]` | Move installed applications to their newest version, keeping their settings; `--force` trusts a new signer. |
 | `kqapp uninstall <name>…` | Remove them; their data stay. |
+| `kqapp rollback <name>` | Go back to the version the last update replaced, with its Runtime. |
+| `kqapp gc` | Remove the versions set aside past `KOLOQ_KEEP_PREVIOUS` and the Runtimes no application uses. |
+| `kqapp export <app> --target <t> --root <dir>` | Write the application installed with its Runtime, for that target and root, into one archive (`-o`, `--sign <key file>`; the options of `install`). |
 | `kqapp search [<pattern>] [--all] [--profile <p>] [--json]` | The applications of the index that run here: name, version, description. |
 | `kqapp info <app> [--json \| --sbom]` | Versions for this runtime, signers, programs, the variables and C libraries it needs; `--sbom` its bill of materials (CycloneDX), whole. `--checksum` / `--signer`, `--package`, `--profile` as for `run`. |
-| `kqapp verify <file.kqp> [--signer <key>] [--json]` | Check an archive's files and signature, and what it is. |
+| `kqapp verify <file.kqp> [--signer <key>] [--json]` | Check an archive's files and signature, and what it is; also an archive of `kqapp export`. |
 
 Exit status: 0 success; 1 an error; 2 a command line that does not parse; 130
 interrupted; with `run`, the program's own status.

@@ -31,6 +31,13 @@ What the next published build brings, gathered here until it is cut.
   application -- a `.kqp`, a URL, a delivery folder, a GitHub release or a package of the
   index -- with `--signer` or `--checksum` given to it. The application's command goes into
   `~/.koloq/bin`, beside the `kqapp` that updates it and rolls it back.
+- **`kqapp export` writes an application with its Runtime for a machine without a
+  network**: `kqapp export <app> --target <t> --root <dir>` installs the application and its
+  Koloq Runtime as `kqapp install` would on that machine, then writes the result into one
+  archive (`.tar.gz`, `.zip` for Windows) with `export.toml`, the SHA-256 of each file,
+  signed with `--sign`. Unpacked at `<dir>`, it is an installation `kqapp` manages; it is
+  also a container image's layer. It works for another system (Windows from macOS): the
+  Runtime's `VERSION` now gives its ABI identity. `kqapp verify` checks such an archive.
 
 ## 1.0.0-rc.2+b37
 
