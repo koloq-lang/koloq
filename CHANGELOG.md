@@ -14,6 +14,11 @@ What the next published build brings, gathered here until it is cut.
   running actors read only what was published, so a load or an unload never changes what
   an actor is reading. ThreadSanitizer is quiet on `dynlib_type_ranges_freed`, and the known
   issue of b36 and b37 is gone. Running programs keep their speed.
+- **A program's `.kqp` can name the Runtime it runs on**: `koloq pack --runtime <SHA256SUMS>`
+  records, in `runtime-ref.toml`, the Koloq Runtime of the toolchain that built it, where its
+  archives are published, and the SHA-256 of the archive of each target, read from the
+  release's `SHA256SUMS`. The file is listed in `kqp.toml` and covered by the signature; the
+  format of the `.kqp` does not change, and earlier readers accept it.
 
 ## 1.0.0-rc.2+b37
 

@@ -1006,6 +1006,7 @@ lib/zlog.kqs           its libraries, with their documentation embedded
 resources/, runtime/ its resources and actor descriptors
 bin/zlogcat.kqx        a program it builds, with everything needed to run it: the .kqd,
 bin/resources/…        resources and descriptors of its whole graph
+runtime-ref.toml       only with `pack --runtime`: the Koloq Runtime the program runs on
 src/                   only with `pack --with-sources`
 ```
 
@@ -1990,6 +1991,17 @@ committed with it.
 `--profile` or `--debug` says otherwise; `--with-sources` adds the sources. A package that
 builds a library cannot be packed with a `path` dependency, a `.kqp` dependency named by
 a file, or a global library: whoever uses it could not resolve them. `--json` reports the archive as an `artifact` event.
+
+`--runtime <SHA256SUMS>` names, in a program's archive, the Koloq Runtime it runs on: the
+`SHA256SUMS` file of the release that publishes the Runtime gives the archive of each
+target and its SHA-256, which the `.kqp` records in `runtime-ref.toml`, under its
+signature. They are fetched from the release `b<N>` of `koloq-lang/koloq` unless
+`--runtime-source` names another place (`github:<owner>/<repo>@<tag>`, or an `https://`
+URL); a toolchain between two published builds has no release and must name one.
+
+```bash
+$ koloq pack --sign ~/.koloq/zlog.key --runtime SHA256SUMS
+```
 
 `--sign <key>` signs it (`koloq key new <file>` makes a key, `koloq key info <file>`
 prints its public key, `--pem` as a PEM block; [Built packages](#built-packages-kqp), *Trust*). **`koloq
