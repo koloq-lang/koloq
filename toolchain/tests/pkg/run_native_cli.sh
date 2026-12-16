@@ -25,7 +25,7 @@ case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
         # The tests start it as a process, which runs only a `.exe` there: the tools'
         # launcher (koloq-launcher.exe), as build_tools.sh installs them, with
-        # the C VM found on PATH (common.sh puts it first).
+        # the C VM found on PATH (the tree's, put first below).
         mkdir -p "$WORK/kqx"
         cp "$kqx" "$WORK/kqx/koloq.kqx"
         cp "$KOLOQ_STD_BIN/koloq-launcher.exe" "$WORK/koloq-native.exe"
@@ -53,6 +53,13 @@ esac
 # on PATH, the installed one first -- the one build.sh last installed (the harness builds
 # its own kqc from the tree).
 [ -x "${KOLOQ_STD_BIN:-}/kqc" ] && PATH="$KOLOQ_STD_BIN:$PATH"
+# Under Windows the launchers find their VM on PATH: the tree's comes first, as the POSIX
+# launchers above run it, and not the installed one before it -- that one finds its
+# toolchain's files by itself, which a test of a koloq outside a toolchain must not see.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        PATH="$(cygpath -u "$(dirname "${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}")"):$PATH" ;;
+esac
 KOLOQ_NATIVE="$(kq_native_path "$WORK/koloq-native")"
 KOLOQ_APP_NATIVE="$(kq_native_path "$WORK/kqapp-native")"
 export KOLOQ_NATIVE KOLOQ_APP_NATIVE
