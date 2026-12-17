@@ -1,0 +1,163 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program kqapp
+
+// kqapp: `image`: an application installed with its Koloq Runtime, as `export` installs it,
+// made the last layer of a container image on a base image and written into one archive that
+// `docker load` and `podman load` read (spec 2.14). No daemon, no Dockerfile.
+
+import io
+import fs
+import fs.temp
+import kqtc.argparse
+import kqtc.pkg.download
+import kqtc.pkg.errors
+import kqtc.pkg.image
+import kqtc.pkg.install
+import kqtc.pkg.launch
+import kqtc.pkg.signing
+import kqtc.pkg.util
+
+/# Where the application is installed in the image when `--root` names no other place. #/
+const IMAGE_ROOT : string = "/opt/koloq"
+/#
+The base image of a glibc target when `--base` names none, pinned by its digest: the same
+application always gives the same image.
+#/
+const BASE_GLIBC : string = "oci://docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+/# The base image of a musl target (`-musl`) when `--base` names none, pinned by its digest. #/
+const BASE_MUSL : string = "oci://docker.io/library/alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
+
+/# The base image of `target` when `--base` names none. #/
+fn default_base(target : string) -> string {
+    if target.ends_with("-musl") {
+        return BASE_MUSL
+    }
+    return BASE_GLIBC
+}
+
+/# The value of `NAME` in `env` (`NAME=VALUE` entries), "" when absent. #/
+fn env_value(env : array<string, 0>, name : string) -> string {
+    for var e in env {
+        if e.starts_with(name + "=") {
+            return e.substring(name.len() + 1, e.len())
+        }
+    }
+    return ""
+}
+
+/# What the label of a declared variable says: its kind, whether it is required, its default, what it is for. #/
+fn var_label(v : kqtc.pkg.launch.DeclaredVar) -> string {
+    var out : string = v.decl.kind
+    if v.decl.is_required {
+        out = out + ", required"
+    } else {
+        out = out + ", optional"
+    }
+    if v.decl.is_secret {
+        out = out + ", secret"
+    } else if v.decl.has_default {
+        out = out + ", default " + v.decl.default_value
+    }
+    if v.decl.description.len() > 0 {
+        out = out + ": " + v.decl.description
+    }
+    return out
+}
+
+/#
+`kqapp image` (spec 2.14): the application `app` names, installed with its Koloq Runtime for
+`--target` under `--root` as `export` installs it (`stage_app`, `export.toml` included), made
+the last layer of an image on `--base`; its program is the image's entry point, the `--env`
+values its environment (which `docker run -e` replaces), each variable the application
+declares a label. Written as an OCI image layout in a tar archive.
+#/
+fn cmd_image(var args : kqtc.argparse.Args) -> int32 {
+    val what : string = args.get("app")
+    val target : string = args.get("target")
+    if target.len() == 0 {
+        cli_error("image: --target names the machine it runs on: linux-x86_64 or linux-arm64 (-musl for a musl Runtime)")
+    }
+    val platform : kqtc.pkg.image.Platform = kqtc.pkg.image.platform_of(target)
+    var given_root : string = args.get("root")
+    if given_root.len() == 0 {
+        given_root = IMAGE_ROOT
+    }
+    val root : string = export_root(given_root, false)
+    var base : string = args.get("base")
+    if base.len() == 0 {
+        base = default_base(target)
+    }
+    var key : array<uint8, 0> = []
+    if args.get("sign").len() > 0 {
+        key = kqtc.pkg.signing.read_private(args.get("sign"))
+    }
+    var work : string = fs.temp.create_dir_path("kqapp-image-")
+    var failure : string = ""
+    var out : string = ""
+    var reference : string = ""
+    var s : Staged = Staged()
+    var w : kqtc.pkg.image.Written = kqtc.pkg.image.Written()
+    try {
+        s = stage_app(args, what, target, root, false, key, work, false, "image")
+        val i : kqtc.pkg.install.Installed = s.installed
+        if i.programs.len() != 1 {
+            cli_error("image: {s.label} installs {i.programs.len()} programs ({i.programs.join(", ")}): an image runs one (--program <p>)")
+        }
+        val run : string = i.programs[0]
+        reference = args.get("tag")
+        if reference.len() == 0 {
+            reference = "{i.name}:{i.version.replace("+", "_")}"
+        }
+        kqtc.pkg.image.check_reference(reference)
+        var pulled : kqtc.pkg.image.Base = kqtc.pkg.image.pull_base(base, platform, config_of(args), kqtc.pkg.download.new_client(), kqtc.pkg.download.max_bytes(), kqtc.pkg.util.join(work, "base"))
+        var c : kqtc.pkg.image.ImageConfig = kqtc.pkg.image.ImageConfig()
+        c.entrypoint = ["{root}/bin/{run}"]
+        var path : string = env_value(pulled.env, "PATH")
+        if path.len() == 0 {
+            path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        }
+        c.env.append("PATH={root}/bin:{path}")
+        var k : int32 = 0
+        while k + 1 < i.env.len() {
+            c.env.append("{i.env[k]}={i.env[k + 1]}")
+            k = k + 2
+        }
+        c.label("org.opencontainers.image.title", i.name)
+        c.label("org.opencontainers.image.version", i.version)
+        if pulled.name.len() > 0 {
+            c.label(kqtc.pkg.image.ANNOTATION_BASE_NAME, pulled.name)
+        }
+        c.label(kqtc.pkg.image.ANNOTATION_BASE_DIGEST, pulled.digest)
+        c.label("org.koloq.program", run)
+        c.label("org.koloq.runtime", s.build)
+        var done : array<string, 0> = []
+        for var v in s.vars {
+            if not done.contains(v.decl.name) {
+                done.append(v.decl.name)
+                c.label("org.koloq.env." + v.decl.name, var_label(v))
+            }
+        }
+        c.comment = "{s.label} with its Koloq Runtime {s.build}, in {root}"
+        val files : kqtc.pkg.image.LayerFiles = kqtc.pkg.image.rooted(root, s.names, s.contents, s.modes)
+        out = args.get("output")
+        if out.len() == 0 {
+            out = "{i.name}-{i.version}-{target}.image.tar"
+        }
+        out = kqtc.pkg.util.abspath(out)
+        w = kqtc.pkg.image.write_image(pulled, platform, files, c, reference, out)
+    } catch (e : kqtc.pkg.errors.SourceException) {
+        failure = e.message
+    }
+    fs.remove_dir(work, true)
+    if failure.len() > 0 {
+        cli_error(failure)
+    }
+    io.eprintln("    Built the image {reference} of {s.label} with its Koloq Runtime {s.build} for {platform.os}/{platform.architecture} -> {kqtc.pkg.util.native(out)}")
+    io.eprintln("             on {base}, id {w.config}")
+    io.eprintln("             docker load -i {kqtc.pkg.util.native(out)}  (or podman load -i)")
+    if s.signer.len() > 0 {
+        io.eprintln("             export.toml signed by {s.signer}")
+    }
+    return 0
+}

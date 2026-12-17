@@ -584,3 +584,82 @@ that has neither Koloq nor the network, or for the layer of a container image.
 signed export unpacked at its root runs on its Runtime with no `kqvm` on the `PATH`, and
 `kqapp list` sees it; an export for Windows from macOS or Linux, its launchers naming the
 root; a Runtime that does not give its ABI identity, a relative root.
+
+## 2.14 `kqapp image`
+
+```
+kqapp image <application> --target <target> [--base <image>] [--root <dir>] [--tag <name>:<tag>]
+            [-o <file>] [--sign <key file>] [--program <p>] [--profile <p>] [--package <name>]
+            [--checksum sha256:<hex>] [--signer ed25519:<hex>]
+            [--env NAME=VALUE]… [--env-file <file>] [--secret NAME=<reference>]…
+            [--heap-size <size>] [--stack-size <size>] [--workers <n>] [global options]
+```
+
+Writes an application installed with its Koloq Runtime as a container image: what `export`
+installs (2.13) is the image's last layer, on a base image. No daemon runs, and no
+Dockerfile is written: the archive is loaded by `docker load -i <file>` or `podman load -i
+<file>`. The image is not a second form of the application to maintain: it is the same
+built package, in another envelope.
+
+1. **`<application>`**, its fetching, its trust, its Runtime: 2.13 rules 1 and 5. A
+   `--env` of a secret is refused, as by `install` (2.3 rule 6): a secret is never written
+   into an image.
+2. **`--target`** (required): `linux-x86_64` or `linux-arm64`, with `-musl` for a musl
+   Runtime -- the image's platform is `linux/amd64` or `linux/arm64`; another: `image:
+   --target macos-universal: a container image runs Linux: linux-x86_64 or linux-arm64
+   (-musl for a musl Runtime)`.
+3. **`--base`**: the image the layer is put on, `oci://<registry>/<repository>:<tag>`,
+   `@sha256:<digest>` to pin it (the digest wins over the tag), or
+   `oci-layout:<dir>:<tag>`, read with no network. An index takes its entry for the
+   platform; none: `<base>: no image for linux/arm64 (it has linux/amd64, …)`. Its
+   layers are pulled as the archives of a registry are (`koloq` 5.11: the credentials of
+   `docker login` or of `[auth]`, `KOLOQ_MAX_DOWNLOAD`), each checked against its digest,
+   and kept byte for byte. Without `--base`: `debian:trixie-slim` for a glibc target,
+   `alpine:3.25` for `-musl`, both from Docker Hub and pinned by their digest in kqapp --
+   the Runtime of a glibc target needs a C library and a `sh` for its launchers (3.10),
+   which an empty base has not.
+4. **`--root`**: where the application is installed in the image, an absolute path
+   (2.13 rule 3); `/opt/koloq` by default.
+5. **The layer** holds what `kqapp export --target <target> --root <dir>` writes, its
+   `export.toml` and, with `--sign`, its `export.sig` (2.13 rules 4 and 6), under `<dir>`,
+   with the directories that lead to it; but the `--env` values are not written into the
+   launchers: they are the image's environment.
+6. **The configuration of the image** (OCI image configuration):
+   - `Entrypoint`: the launcher of its program, `<dir>/bin/<program>`; an application that
+     installs several programs needs `--program <p>`: `image: zlog 1.4.0 installs 2
+     programs (zlog, zlogcat): an image runs one (--program <p>)`. The arguments of
+     `docker run <image> …` are the program's.
+   - `Env`: the base's, `PATH` beginning with `<dir>/bin`, then the `--env` values (and
+     `--env-file`'s): `docker run -e NAME=…` replaces them. The launcher applies the
+     declared defaults and checks the declared variables when the container starts
+     (3.4): a required variable missing stops it with `needs <NAME>`.
+   - `Labels`: `org.opencontainers.image.title` and `.version` (the application),
+     `org.opencontainers.image.base.name` and `.base.digest` (the base, its digest that
+     of its manifest for the platform; no name for a layout), `org.koloq.program`,
+     `org.koloq.runtime` (the Runtime's build), and for each variable the application
+     declares, `org.koloq.env.<NAME>`: its type, `required` or `optional`, its default
+     (never a secret's), what it is for -- `docker inspect` shows how to configure it.
+   - `WorkingDir` `/`; the base's history, then the entry `kqapp image`.
+   - No date: `created` is not written.
+7. **The archive**: an OCI image layout (Image 1.1: `oci-layout`, `index.json`,
+   `blobs/sha256/`) in a tar, with Docker's `manifest.json` beside it; the index's entry is
+   annotated with the name (`io.containerd.image.name`, the full name Docker gives it) and
+   the tag (`org.opencontainers.image.ref.name`). **`--tag`**: the name it is loaded as,
+   `<name>:<tag>` (a repository in lowercase); `<application's name>:<version>` by
+   default, a `+` of the version written `_`. `-o` names the archive, else
+   `<name>-<version>-<target>.image.tar` in the current directory.
+8. **Reproducible**: the same application, base, target, root and options give the same
+   bytes -- the layer's entries in code-point order, at time 0, owned by 0, its gzip fixed
+   (level 9, no time, system byte 255), the JSON written in one order. The image's id is
+   the same on every machine that builds it.
+9. It prints `    Built the image <name>:<tag> of <name> <version> with its Koloq Runtime
+   <build> for linux/<arch> -> <file>`, then `on <base>, id sha256:<hex>` and the command
+   that loads it; with `--sign`, `export.toml signed by ed25519:<hex>`. It writes nothing
+   outside a temporary directory and the archive.
+
+**Tested by** `T/kqp_install` (`test_an_application_becomes_an_image`): an image on a base
+read from an OCI layout, built twice to the same bytes; its entry point, its environment,
+its labels; the launcher reading the declared variables from the container's
+environment; a target that is not Linux, a name without a tag. Loaded and run by Docker
+and Podman, its configuration given by `docker run -e`, by the workflow `kqapp-image`
+(`tests/kqapp/image/run.sh`), on the default base.
