@@ -354,6 +354,28 @@ static void app_checks(void) {
     st = run_app(L"");
     EXPECT(st == 127 && g_out[0] == '\0' && strcmp(g_err, "myapp: no kqvm on PATH: install the Koloq runtime\n") == 0,
            "no kqvm on PATH: %lu `%s` `%s`", st, g_out, g_err);
+
+    /* An application installed with its Runtime: that Runtime's VM, the PATH having none;
+     * the Runtime gone: 127, nothing run. */
+    wchar_t rt_dir[MAX_PATH], rt_bin[MAX_PATH], rt_vm[MAX_PATH];
+    path_in(rt_dir, L"rt");
+    path_in(rt_bin, L"rt\\bin");
+    path_in(rt_vm, L"rt\\bin\\kqvm.exe");
+    CreateDirectoryW(rt_dir, NULL);
+    CreateDirectoryW(rt_bin, NULL);
+    copy_exe(L"" KQVM_TEST_FAKE_VM, L"rt\\bin\\kqvm.exe");
+    char rt_vm8[MAX_PATH * 3];
+    WideCharToMultiByte(CP_UTF8, 0, rt_vm, -1, rt_vm8, sizeof rt_vm8, NULL, NULL);
+    snprintf(extra, sizeof extra, "vm_path=%s\n", rt_vm8);
+    write_app_launch(extra, kqx8, bin8);
+    st = run_app(L"");
+    EXPECT(st == 0 && strstr(g_out, "argv[1]=-l\n") != NULL, "the Runtime's own VM: %lu `%s` `%s`", st, g_out, g_err);
+    DeleteFileW(rt_vm);
+    st = run_app(L"");
+    snprintf(want, sizeof want, "myapp: its Koloq Runtime is missing (%s): kqapp install --force reinstalls it\n", rt_vm8);
+    EXPECT(st == 127 && g_out[0] == '\0' && strcmp(g_err, want) == 0, "the Runtime gone: %lu `%s` `%s`", st, g_out, g_err);
+    RemoveDirectoryW(rt_bin);
+    RemoveDirectoryW(rt_dir);
     SetEnvironmentVariableW(L"PATH", path);
 
     /* Without vm_from_path the application's keys are inert: a tool's launch, as before. */

@@ -40,6 +40,7 @@ import kqtc.pkg.github
 import kqtc.pkg.launch
 import kqtc.pkg.manifest
 import kqtc.pkg.policy
+import kqtc.pkg.runtimeref
 import kqtc.pkg.sbom
 import kqtc.pkg.signing
 import kqtc.pkg.store
@@ -106,6 +107,8 @@ export class PackInput {
     var extension_schemas : array<string>
     /# An Actor Mesh package: its `.kqd` and its graph's files under `mesh/` (9.2 rule 6). #/
     var mesh : bool
+    /# The text of `runtime-ref.toml`, the Runtime its program runs on (9.15); "" for none. #/
+    var runtime_ref : string
 
     /# An input for `name` at `version`, built with `profile`. @param name The package. @param version Its version. @param profile The profile. #/
     fn init(name : string, version : string, profile : string) var {
@@ -133,6 +136,7 @@ export class PackInput {
         self.policies = []
         self.extension_schemas = []
         self.mesh = false
+        self.runtime_ref = ""
     }
 
     /# The package builds a library. @returns `true` if so. #/
@@ -523,11 +527,12 @@ fn _put(var header : array<uint8, 0>, at : int32, data : array<uint8, 0>) {
 
 /#
 The ustar header of an entry `name` of `size` bytes and of the type `kind` (`0` a regular
-file, `x` a pax extended header): time 0, owner and group 0 without names, mode 0644. The
+file, `x` a pax extended header): time 0, owner and group 0 without names, mode `mode` (0644
+by default). The
 name is written in UTF-8; one longer than 100 bytes is split at a `/` into the `prefix`
 (155 bytes at most) and the name.
 #/
-fn _header(name : string, size : int64, kind : uint8) -> array<uint8, 0> {
+fn _header(name : string, size : int64, kind : uint8, mode : int64 = 420) -> array<uint8, 0> {
     var header : array<uint8, 0> = []
     var k : int32 = 0
     while k < 512 {
@@ -553,7 +558,7 @@ fn _header(name : string, size : int64, kind : uint8) -> array<uint8, 0> {
         bytes = bytes.slice(cut + 1, bytes.len())
     }
     _put(header, 0, bytes)
-    _put(header, 100, _octal(420, 7))
+    _put(header, 100, _octal(mode, 7))
     _put(header, 108, _octal(0, 7))
     _put(header, 116, _octal(0, 7))
     _put(header, 124, _octal(size, 11))
@@ -580,7 +585,7 @@ Appends the entry `name` holding `data`, padded to 512 bytes. A name outside ASC
 written whole in a pax `path` record before it (9.2 rule 2): a ustar field holds bytes of no
 stated encoding, which a tar reads in its own code page.
 #/
-fn _entry(var out : array<uint8, 0>, name : string, data : array<uint8, 0>) {
+fn _entry(var out : array<uint8, 0>, name : string, data : array<uint8, 0>, mode : int64 = 420) {
     var bytes : array<uint8, 0> = name.encode_utf8()
     for var b in bytes {
         if b >= 128 {
@@ -589,7 +594,33 @@ fn _entry(var out : array<uint8, 0>, name : string, data : array<uint8, 0>) {
             break
         }
     }
-    _block(out, _header(name, cast<int64>(data.len()), 48), data)
+    _block(out, _header(name, cast<int64>(data.len()), 48, mode), data)
+}
+
+/#
+A gzip-compressed tar archive of `names` holding `contents`, each with its mode of `modes`
+(`493` for 0755, `420` for 0644), in that order: time 0, owner and group 0, as `pack`
+writes them. What `kqapp export` writes.
+@param names     The entries' names.
+@param contents  Their bytes.
+@param modes     Their modes.
+@returns         The archive's bytes.
+#/
+export fn tar_gz(names : array<string, 0>, contents : array<array<uint8, 0>, 0>, modes : array<int64, 0>) -> array<uint8, 0> {
+    var tar : array<uint8, 0> = []
+    var i : int32 = 0
+    while i < names.len() {
+        _entry(tar, names[i], contents[i], modes[i])
+        i = i + 1
+    }
+    var k : int32 = 0
+    while k < 1024 {
+        tar.append(0)
+        k = k + 1
+    }
+    var out : array<uint8, 0> = compress.gzip_compress(tar, 6)
+    out[9] = 255
+    return out
 }
 
 /# The pax extended record `<length> <key>=<value>\n`, in UTF-8, its length counting itself. #/
@@ -630,6 +661,17 @@ fn _gzip(tar : array<uint8, 0>) -> array<uint8, 0> {
     return out
 }
 
+/# Adds the entry `name` made by `pack`, at its place in the code-point order of the entries (9.2 rule 2). #/
+fn _insert_entry(var names : array<string, 0>, var contents : array<array<uint8, 0>, 0>, var digests : array<string, 0>, name : string, data : array<uint8, 0>) {
+    var at : int32 = 0
+    while at < names.len() and names[at] < name {
+        at = at + 1
+    }
+    names.insert(at, name)
+    contents.insert(at, data)
+    digests.insert(at, sha256_hex(data))
+}
+
 /#
 Packs `input` into `dest` (9.2), through a temporary file renamed into place.
 @param input  What to pack.
@@ -660,14 +702,10 @@ export fn pack(input : PackInput, dest : string) -> Packed {
             i = i + 1
         }
         val bill : array<uint8, 0> = (kqtc.pkg.sbom.document(input.sbom_root, input.has_program(), built, built_digests, input.sbom_graph, input.toolchain, input.tool_version) + "\n").encode_utf8()
-        // At its place in the code-point order of the entries (9.2 rule 2).
-        var at : int32 = 0
-        while at < names.len() and names[at] < kqtc.pkg.sbom.SBOM_FILE {
-            at = at + 1
-        }
-        names.insert(at, kqtc.pkg.sbom.SBOM_FILE)
-        contents.insert(at, bill)
-        digests.insert(at, sha256_hex(bill))
+        _insert_entry(names, contents, digests, kqtc.pkg.sbom.SBOM_FILE, bill)
+    }
+    if input.runtime_ref.len() > 0 {
+        _insert_entry(names, contents, digests, kqtc.pkg.runtimeref.RUNTIME_REF, input.runtime_ref.encode_utf8())
     }
     var checksum : string = kqtc.pkg.checksum.checksum_tree(input.package_dir)
     var tar : array<uint8, 0> = []
@@ -1371,6 +1409,20 @@ export fn targets_of(dir : string) -> array<string, 0> {
 /# The programs of an unpacked archive's `bin/` (9.3 rule 2). @param dir The unpacked archive. @returns Their names, sorted. #/
 export fn programs_of(dir : string) -> array<string, 0> {
     return _strings_of(info(dir), "package", "programs")
+}
+
+/#
+The Runtime an unpacked archive's program runs on, its `runtime-ref.toml` (9.15).
+@param what  What it was unpacked from, for the messages.
+@param dir   The unpacked archive.
+@returns     The reference; its `version` empty when the archive names none.
+#/
+export fn runtime_ref_of(what : string, dir : string) -> kqtc.pkg.runtimeref.RuntimeRef {
+    val file : string = kqtc.pkg.util.join(dir, kqtc.pkg.runtimeref.RUNTIME_REF)
+    if not fs.is_file(file) {
+        return kqtc.pkg.runtimeref.RuntimeRef("", "", "", "")
+    }
+    return kqtc.pkg.runtimeref.parse_ref(what, io.file.read_file(file))
 }
 
 /# The variables an unpacked archive declares, `[[env]]` (9.3 rule 6). @param dir The unpacked archive. @returns Them. #/

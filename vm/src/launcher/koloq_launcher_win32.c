@@ -36,6 +36,10 @@
  *
  *   vm_from_path=1      the VM is the PATH's only (`kqapp` spec 3.1 rule 1); none:
  *                       `<program>: no kqvm on PATH: ...`, status 127
+ *   vm_path=<file>      with vm_from_path=1: the VM is this one, the kqvm.exe of the
+ *                       Runtime installed with the application (3.1 rule 1), whatever
+ *                       the PATH holds; missing: `<program>: its Koloq Runtime is missing
+ *                       (<file>): ...`, status 127
  *   app=<name version>  what the messages name
  *   abi=<identity>      the program's ABI identity, as `kqvm --abi` prints it: another
  *                       runtime's (`--version` for a VM without `--abi`) runs it only when
@@ -160,6 +164,7 @@ typedef struct {
     wchar_t abi[256];
     wchar_t built_for[256];
     int vm_from_path;
+    wchar_t vm_path[MAX_PATH]; /* an application's own Runtime: its kqvm.exe, absolute */
     wchar_t* entries[NL_MAX_ENTRIES]; /* "key=value" of unset, env, secret, default, require, type */
     int entry_count;
 } nl_config_t;
@@ -227,6 +232,9 @@ static int nl_read_config(const wchar_t* path, nl_config_t* cfg) {
             cap = 256;
         } else if (wcscmp(w, L"vm_from_path") == 0) {
             cfg->vm_from_path = wcscmp(value, L"1") == 0;
+        } else if (wcscmp(w, L"vm_path") == 0) {
+            dst = cfg->vm_path;
+            cap = MAX_PATH;
         } else if (nl_is_entry(w) && cfg->entry_count < NL_MAX_ENTRIES) {
             *eq = L'=';
             cfg->entries[cfg->entry_count++] = _wcsdup(w);
@@ -672,7 +680,14 @@ static int nl_prepare(const wchar_t* dir, const wchar_t* tail, wchar_t* cmd, wch
     if (swprintf(vm, MAX_PATH, L"%ls%ls.exe", dir, cfg.vm) < 0) {
         return 1;
     }
-    if (cfg.vm_from_path || GetFileAttributesW(vm) == INVALID_FILE_ATTRIBUTES) {
+    if (cfg.vm_from_path && cfg.vm_path[0] != L'\0') {
+        /* an application installed with its Runtime: that Runtime's VM, whatever the PATH holds */
+        if (GetFileAttributesW(cfg.vm_path) == INVALID_FILE_ATTRIBUTES) {
+            fwprintf(stderr, L"%ls: its Koloq Runtime is missing (%ls): kqapp install --force reinstalls it\n", g_name, cfg.vm_path);
+            return 127;
+        }
+        wcscpy_s(vm, MAX_PATH, cfg.vm_path);
+    } else if (cfg.vm_from_path || GetFileAttributesW(vm) == INVALID_FILE_ATTRIBUTES) {
         wchar_t* file_part = NULL;
         /* an application's VM: the PATH's alone, not this directory's nor the current one's */
         static wchar_t path_list[NL_MAX];
