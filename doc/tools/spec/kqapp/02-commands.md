@@ -478,12 +478,12 @@ when it ends.
    actions (restart after 2 seconds, the count reset after a day) start it again. A stop ends
    the program at once: a process without a console receives no Ctrl-C.
 9. **Its definition** (the `.plist`, the unit) is written by `kqapp` and says so on its first
-   lines; `kqapp` replaces it at each `install` and `update`, and removes it with the
-   service. `install.toml` records the service (`[service]`, 5.4).
+   lines; `kqapp` replaces it at each `install`, `update` and `rollback`, and removes it
+   with the service. `install.toml` records the service (`[service]`, 5.4).
 10. **Its life with the installation**: `install --force` and `update` register it again
-    and restart it on the new launcher; an installation of the same package without
-    `--service`, or of another program, removes the former one; `uninstall` stops and
-    removes it; `list` shows its state (2.4).
+    and restart it on the new launcher, `rollback` (2.11) on the version back; an
+    installation of the same package without `--service`, or of another program, removes
+    the former one; `uninstall` stops and removes it; `list` shows its state (2.4).
 11. **Success** prints on standard error, after the installation's lines: `     Service
     zlogd (systemd, user), restarted on-failure; output: journalctl --user -u koloq-zlogd`.
     A failure of the service manager is `<its command> failed (status <n>): <what it
@@ -500,13 +500,18 @@ Goes back to the version the last `update` or `install` of the application repla
 (2.5 rule 8), with its Runtime: that version takes the installed one's place, its
 launchers are written again from its `install.toml` and `kqp.toml`, and the installed one
 is set aside in its turn, so that a second `rollback` comes forward again. It prints
-` Rolled back zlog 1.4.3 -> 1.4.2`. Its configuration is the one it had. Nothing set
-aside: `zlog: no previous version is kept (KOLOQ_KEEP_PREVIOUS, kqapp update)`, status 1;
+` Rolled back zlog 1.4.3 -> 1.4.2`. Its configuration is the one it had: its `--env`, its
+secrets' references, the signer it trusts. A service (2.10) stays the installed one's: the
+version back is registered as it, and restarted on it (`     Service zlogd restarted on
+1.4.2`); a version back without that program is refused, before anything moves: `zlog
+1.4.2 has no program 'zlogd', which runs as a service: install zlog again without
+--service first`. Nothing set aside: `zlog: no previous version is kept (KOLOQ_KEEP_PREVIOUS, kqapp update)`, status 1;
 a version set aside by a `kqapp` that did not keep its `kqp.toml`, or whose Runtime is
 gone, is refused with the `kqapp install <origin> --force` that installs it again.
 Nothing is downloaded.
 
-**Tested by** `T/kqp_install` (`test_an_application_brings_its_runtime`).
+**Tested by** `T/kqp_install` (`test_an_application_brings_its_runtime`); with a service,
+`tests/kqapp/service/run.sh` (2.10).
 
 ## 2.12 `kqapp gc`
 
