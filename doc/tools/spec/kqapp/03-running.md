@@ -1,7 +1,8 @@
 # 3. Running an application
 
 **Status: implemented, the references of secrets (3.4 step 5, 3.5 rules 2 to 6, 3.10)
-included (`T/kqp_run`, `T/kqp_install`).** `koloq` 9.12 refers to these rules. They hold for `kqapp run` and for an installed
+included (`T/kqp_run`, `T/kqp_install`); the Runtime installed with an application (3.1
+rule 1, 3.10: `NT/launcher_test.kq`, `NT/exe_launch_test.kq`, `vm/tests/test_launcher_win32.c`).** `koloq` 9.12 refers to these rules. They hold for `kqapp run` and for an installed
 program's launcher; `<dir>` is the archive's `bin/`: the home's unpacked entry's for
 `run`, the installation's for `install`.
 
@@ -13,7 +14,9 @@ Koloq runtime, under the user's account** — once (`run`) or as the user's own 
 ## 3.1 The VM
 
 1. The VM is the `kqvm` of the `PATH`, looked up at each run (a launcher follows the user's
-   runtime).
+   runtime). An application installed with its Runtime (`[toolchain].runtime` of
+   `install.toml`, 5.4) runs on that Runtime's `kqvm`, `<runtime>/bin/kqvm`, whatever the
+   `PATH` holds; that `kqvm` finds its own data beside it.
 2. Before running, the archive's ABI identity (`[toolchain].abi`, `koloq` 9.3) is checked
    against the runtime's (1.2 rule 2): the runtime runs it when the rule of `koloq` 9.4
    rule 3 accepts it (its own identity; from the first release candidate, the same major
@@ -153,6 +156,11 @@ launcher, never a value); then `exec`s `kqvm`, which keeps the program's process
 status. Its messages name `kqapp` (`… : kqapp update zlog`). Without a `kqvm` on the `PATH`
 (3.1 rule 1; `kqvm.exe` on Windows, looked up on the `PATH` alone, never beside the launcher), both stop with status 127 and `zlogcat: no kqvm on
 PATH: install the Koloq runtime` on standard error.
+For an application installed with its Runtime, the launcher runs that Runtime's `kqvm`
+(`vm_path=<runtime>\bin\kqvm.exe` in the `.launch`, beside `vm_from_path=1`); when it is
+gone, both stop with status 127 and `zlogcat: its Koloq Runtime is missing
+(<runtime>/bin/kqvm): kqapp install --force reinstalls it`. The ABI identity is checked
+against it as against the `PATH`'s.
 
 ### 3.10.1 The Windows launcher
 

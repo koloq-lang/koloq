@@ -134,6 +134,7 @@ kqapp install <application> [--program <p>]… [--profile <p>] [--package <name>
               [--checksum sha256:<hex>] [--signer ed25519:<hex>]
               [--env NAME=VALUE]… [--env-file <file>] [--secret NAME=<reference>]…
               [--heap-size <size>] [--stack-size <size>] [--workers <n>]
+              [--target <target>] [--no-runtime]
               [--force] [--root <dir>] [global options]
 ```
 
@@ -148,7 +149,7 @@ Installs programs of an application as the user's own commands.
    Each has a launcher `<root>/bin/<program>` (`<program>.exe` and `<program>.launch` on Windows), 3.10.
 4. **Conflicts.** A launcher of another package is refused: `zlogcat: already installed by
    zlog-tools 0.3.0: uninstall it, or --force`. Another version of the same package is
-   replaced, the former removed once the new one is in place (2.5 rule 5); the same
+   replaced, the former set aside once the new one is in place (2.5 rule 5); the same
    version with the same checksum is not installed again (`zlog 1.4.0 is already
    installed (--force installs it again)` on standard error, status 0) unless `--force`,
    which also changes an installation's configuration. With `--force`, a program another package installed changes hands.
@@ -177,6 +178,23 @@ Installs programs of an application as the user's own commands.
 9. An origin is **floating** — an index's name and requirement, `github:<owner>/<repo>`
    without a tag, a delivery folder `ssh://…/` (2.1 rule 6) — or **pinned**: an URL of a
    file, a file, a tag. `install.toml` records it (5.4), with a folder's profile.
+10. **The Runtime the application brings.** An archive that names its Koloq Runtime
+    (`runtime-ref.toml`, `koloq` 9.15) has it installed beside it, unless `--no-runtime`:
+    the archive of the first of this machine's targets the reference has
+    (`macos-universal` then `macos-<arch>`; `linux-<arch>`, `-musl` under musl;
+    `windows-<arch>`; `--target <target>` names another) is downloaded from its source,
+    checked against the SHA-256 the signed `.kqp` gives (another is refused: `zlog 1.4.0:
+    the Koloq Runtime archive <file> has the SHA-256 <hex>, not the <hex> its .kqp gives:
+    refused`), and unpacked into `<root>/runtimes/<build>/` (`<build>` its full version,
+    `1.0.0-rc.2+b37`), with `runtime-installed.toml` saying what it came from; `install`
+    prints `     Runtime <build> -> <dir>`. A Runtime already there, from an archive of
+    that SHA-256, is shared: every application built for it runs on it. One installed
+    there from another archive is refused, until `kqapp gc` removes it. The ABI checks of
+    chapter 3 are then made against that Runtime's `kqvm`, not the `PATH`'s;
+    `install.toml` records its directory (`[toolchain].runtime`, 5.4) and the launchers
+    run its `kqvm` (3.1 rule 1). No archive for the targets: `zlog 1.4.0: its Koloq
+    Runtime <build> has no archive for <targets> (it has <targets>): --target names
+    another`.
 
 ## 2.4 `kqapp list`
 
@@ -239,16 +257,20 @@ Moves installed applications to newer versions.
 3. The configuration (`[run]`, `[secrets]`) and the programs chosen are kept; the data are never
    touched.
 4. The new archive must have the recorded signer, unless `--force` (2.3 rule 5).
-5. **The switch**: the new version is installed beside the old one and checked, then the
-   launchers are rewritten, then the old one is removed. A failure leaves the old one in
-   place, working.
+5. **The switch**: the new version is installed beside the old one and checked (with the
+   Runtime it brings, 2.3 rule 10), then the launchers are rewritten, then the old one is
+   set aside (rule 8). A failure leaves the old one in place, working.
 6. **A runtime of a new ABI identity**: the highest version built for it, within the
    origin's requirement; without one, `zlog@1.4: no version with a .kqp for
    koloq-1.0.0-beta.2 yet`, and the installation stays (it does not run with this
    runtime).
-7. Nothing is automatic: no check in the background, no silent update. There is no
-   rollback: `kqapp install zlog@=1.4.0 --force` installs a version again (of a folder, a
-   file of it: 2.1 rule 6).
+7. Nothing is automatic: no check in the background, no silent update.
+8. **The versions set aside.** The version an `update` or an `install` replaces moves to
+   `<root>/previous/<name>/<n>-<version>-<h>/` with its `install.toml` and the `kqp.toml`
+   of its archive, and keeps the Runtime it names: `kqapp rollback` (2.10) takes it back.
+   `KOLOQ_KEEP_PREVIOUS` (5.1) versions are kept, 1 by default; past that number the
+   oldest are removed; 0 keeps none. `kqapp install zlog@=1.4.0 --force` still installs
+   any version again (of a folder, a file of it: 2.1 rule 6).
 
 ## 2.6 `kqapp uninstall`
 
@@ -256,7 +278,8 @@ Moves installed applications to newer versions.
 kqapp uninstall <name>… [--root <dir>] [global options]
 ```
 
-Removes the launchers and the installation of each package named. The program's data
+Removes the launchers, the installation and the versions set aside (2.5 rule 8) of each
+package named; the Runtime it used stays until `kqapp gc` (2.11). The program's data
 (`appdata`, 3.4 step 3) are the user's and are never removed. A name not installed is an
 error (`zlog is not installed (kqapp list)`); no name at all is too: `uninstall: which
 application? (kqapp list)`, status 1.
@@ -265,6 +288,7 @@ application? (kqapp list)`, status 1.
 
 ```
 kqapp verify <file.kqp> [--signer ed25519:<hex>] [--json] [global options]
+kqapp verify <export.tar.gz | export.zip> [--signer ed25519:<hex>] [global options]
 ```
 
 Checks a built package without installing nor running it.
@@ -307,6 +331,14 @@ Checks a built package without installing nor running it.
    be read leaves `name`, `version`, `profile`, `abi`, `files` and `programs` empty
    (`""`, `0`, `[]`). The status is that of the text form: `0` when `ok`, else `1`, the
    first problem also on standard error (`kqapp: error: …`). Without `--json`, nothing changes.
+7. **An archive of `kqapp export`** (2.12), a file whose name ends with `.tar.gz` or
+   `.zip`: every file `export.toml` lists has its SHA-256 and no other file is there
+   (`zlog 1.4.0: bin/zlogcat does not have the SHA-256 export.toml gives: the archive was
+   changed`, `… is not listed in export.toml`, `… is missing`); it prints `<name>
+   <version> for <target> (Koloq Runtime <build>, root <dir>): <n> files, their SHA-256
+   verified`, then `  signed by ed25519:<hex>` when `export.sig` verifies (its error
+   otherwise) or `  not signed`; `--signer` requires that key. `--json` is for a `.kqp`
+   only.
 
 ## 2.8 `kqapp info`
 
@@ -384,3 +416,98 @@ only the index's files (chapter 4).
    `unknown`, `profile` the profile of an `other-profile` package (`""` otherwise); every
    matching package, as `--all`.
 7. `--offline` reads the cache only (4.5).
+
+## 2.10 `kqapp rollback`
+
+```
+kqapp rollback <name> [--root <dir>] [global options]
+```
+
+Goes back to the version the last `update` or `install` of the application replaced
+(2.5 rule 8), with its Runtime: that version takes the installed one's place, its
+launchers are written again from its `install.toml` and `kqp.toml`, and the installed one
+is set aside in its turn, so that a second `rollback` comes forward again. It prints
+` Rolled back zlog 1.4.3 -> 1.4.2`. Its configuration is the one it had. Nothing set
+aside: `zlog: no previous version is kept (KOLOQ_KEEP_PREVIOUS, kqapp update)`, status 1;
+a version set aside by a `kqapp` that did not keep its `kqp.toml`, or whose Runtime is
+gone, is refused with the `kqapp install <origin> --force` that installs it again.
+Nothing is downloaded.
+
+**Tested by** `T/kqp_install` (`test_an_application_brings_its_runtime`).
+
+## 2.11 `kqapp gc`
+
+```
+kqapp gc [--root <dir>] [global options]
+```
+
+Removes under `<root>` what no installation needs: the versions set aside past
+`KOLOQ_KEEP_PREVIOUS` (2.5 rule 8), those of an application no longer installed, and each
+Runtime of `<root>/runtimes/` that neither an installation nor a version set aside names
+(`[toolchain].runtime`, 5.4), printing `     Removed <dir>` for each Runtime; `Nothing to
+remove` when there is none. It removes nothing of the home and no data of a program.
+
+**Tested by** `T/kqp_install` (`test_an_application_brings_its_runtime`).
+
+## 2.12 `kqapp export`
+
+```
+kqapp export <application> --target <target> --root <dir> [-o <file>] [--sign <key file>]
+             [--program <p>]… [--profile <p>] [--package <name>]
+             [--checksum sha256:<hex>] [--signer ed25519:<hex>]
+             [--env NAME=VALUE]… [--env-file <file>] [--secret NAME=<reference>]…
+             [--heap-size <size>] [--stack-size <size>] [--workers <n>] [global options]
+```
+
+Writes an application installed with its Koloq Runtime into one archive, for a machine
+that has neither Koloq nor the network, or for the layer of a container image.
+
+1. **`<application>`**, its fetching and its trust: 2.1, as `install`. It must name its
+   Koloq Runtime (`runtime-ref.toml`, 2.3 rule 10): `zlog 1.4.0 names no Koloq Runtime
+   (koloq pack --runtime): kqapp export writes an application with its Runtime`.
+2. **`--target`** (required): the machine it is for, a target the Runtime has an archive
+   for (`linux-x86_64`, `macos-universal`, `windows-x86_64`, …); none: the error of 2.3
+   rule 10.
+3. **`--root`** (required): where the archive is unpacked on that machine, an absolute
+   path of it (`/opt/koloq`; `C:/Koloq` or `C:\Koloq` for Windows, written with `/`); a
+   relative one: `export: --root koloq: an absolute path of the target machine
+   (/opt/koloq): its launchers carry it`. The root is fixed by the export: for another,
+   export again, or install with `kqapp install` there.
+4. **What it holds**: what `kqapp install --root <dir> --target <target>` would install on
+   that machine, built on this one, with no conflict and nothing set aside --
+   `runtimes/<build>/` (the Runtime archive downloaded and checked against the SHA-256 the
+   `.kqp` gives, 2.3 rule 10), `installs/<name>/<version>-<h>/` with its `install.toml`
+   (5.4; `[toolchain].runtime` the Runtime's directory under `<dir>`), and the launchers of
+   `bin/` for the target (3.10: a `sh` script; for Windows `<program>.exe`, a copy of the
+   Runtime's `bin/kqapp.exe`, and its `<program>.launch`), naming the paths under `<dir>`.
+   The configuration (`--program`, `--env`, `--secret`, the VM's options) is that of 2.3
+   rules 3 and 6. The origin is recorded as `install` records it (rule 9 of 2.3, 5.4): a
+   file, a URL of a file or a tag is pinned there too -- `kqapp list` says `(pinned)` and
+   `update` leaves it, the file being this machine's --, a new version coming as a new
+   export; an index or a delivery folder stays floating, for an `update` on that machine
+   that reaches it. Then, at the archive's root, `export.toml`: `format = 1`, `[export]`
+   (`name`, `version`, `target`, `root`, `runtime` the Runtime's build, `abi`, `programs`)
+   and `[files]`, the SHA-256 of each other file by its path.
+5. **The Runtime's ABI identity**, which the application must fit (3.1), is read from the
+   `abi` line of the Runtime's `VERSION` (what its `kqvm --abi` prints): its VM is never
+   run, and may be another system's. A Runtime without that line (built before it) is run
+   only when its target is this machine's; otherwise: `zlog 1.4.0: its Koloq Runtime
+   <build> does not give its ABI identity (no abi line in its VERSION, as before b38): pack
+   it naming a Runtime b38 or later (koloq pack --runtime), or export it on a <target>
+   machine`. Every Runtime published before b38 lacks that line.
+6. **The archive**: a `.tar.gz` (the launchers and the Runtime's `bin/` 0755, the rest
+   0644), a `.zip` for a Windows target; `-o` names it, else
+   `<name>-<version>-<target>.tar.gz` (`.zip`) in the current directory. With **`--sign
+   <key file>`** (an Ed25519 key in PEM, `koloq key new`), `export.sig` signs
+   `export.toml`, as `kqp.sig` signs `kqp.toml` (`koloq` 9.7 rule 3): the SHA-256 of
+   every file is signed, the Runtime's included. Unpacked at `<dir>` (`tar -xzf <file> -C
+   <dir>`), it is an installation like another: `kqapp list`, `update`, `rollback`,
+   `uninstall` and `gc` with `--root <dir>` work on it.
+7. It prints `    Exported <name> <version> with its Koloq Runtime <build> for <target> ->
+   <file>`, then `<n> files, to unpack into <dir>` and, when signed, `signed by
+   ed25519:<hex>`. It writes nothing outside a temporary directory and the archive.
+
+**Tested by** `T/kqp_install` (`test_an_application_is_exported_with_its_runtime`): a
+signed export unpacked at its root runs on its Runtime with no `kqvm` on the `PATH`, and
+`kqapp list` sees it; an export for Windows from macOS or Linux, its launchers naming the
+root; a Runtime that does not give its ABI identity, a relative root.
