@@ -38,8 +38,8 @@ status is the program's, 130 when an interruption stops it.
 ## 3.3 What a run never does
 
 It compiles nothing, resolves nothing, reads no project, and starts no other process than
-`kqvm` (and, for the C libraries of 3.8, nothing either: they are looked for, not
-installed).
+`kqvm` (and, for the C libraries of 3.8, nothing either: they are looked for, and only
+`install --system-libraries` installs them).
 
 ## 3.4 The environment
 
@@ -137,8 +137,36 @@ module) and `<dir>/runtime/` (the VM, language specification 11.8).
 ## 3.8 C libraries
 
 The libraries of `[native]` (`koloq` 9.3) are looked for as `koloq env doctor` does (the
-platform's library paths); each one missing is a warning before running: `notes 1.0.0:
-needs the C library sqlite3 >=3.40, not found on this machine`. Nothing installs them.
+platform's library paths); each one missing is a warning before running and at
+installation: `notes 1.0.0: needs the C library sqlite3 >=3.40, not found on this
+machine`.
+
+1. **The package manager** of the machine is the first found on the `PATH` of `brew` on
+   macOS, `apt-get` then `dnf` on Linux, `winget` on Windows. None: `note: notes 1.0.0: no
+   package manager kqapp knows (apt, dnf, brew, winget) on this machine: install them by
+   hand`.
+2. **The exact command.** `install`, `update` and `run` follow the warnings with the command
+   that installs every missing library that names a package for that manager
+   (`[native].<lib>.system`, `koloq` 2.10 rule 1), as the user types it: `  to install:
+   sudo apt-get install -y libsqlite3-0`, then `  (kqapp install --system-libraries runs
+   it)`. `apt-get install -y` and `dnf install -y` take every package in one command, with
+   `sudo` before it when `kqapp` does not run as root; `brew install` too; `winget install
+   --exact --id <id> --accept-package-agreements --accept-source-agreements`, one per
+   package. A library that names no package for that manager: `note: notes 1.0.0: its
+   package names no apt package for sqlite3 ([native].sqlite3.system): install it by
+   hand`. `info` gives the command beside the library (2.8).
+3. **`--system-libraries`** (`install`, `update`) is the user's agreement: the command is
+   run, its output the terminal's (`  Installing: brew install sqlite`), then the libraries
+   are looked for again; one still missing is a warning (`the C library sqlite3 is still
+   not found after brew install`), and a failure of the command too (`brew failed (status
+   1): …`); the installation stays. `kqapp` never runs `sudo`: with `apt` or `dnf` and not
+   root, nothing is run, and `note: notes 1.0.0: --system-libraries: apt-get needs root,
+   and kqapp does not run sudo: run kqapp as root, or:` gives the command.
+4. A missing library never stops an installation or a run: the program may not reach the
+   call that loads it.
+
+**Tested by** `T/kqp_install` (`test_a_missing_c_library_gets_its_install_command`: a
+manager on the `PATH` that records what it is asked).
 
 ## 3.9 A variable the archive does not declare
 

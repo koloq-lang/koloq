@@ -171,7 +171,7 @@ its status is the command's. kqapp starts from your environment, then:
 
 A **secret** variable is never shown. `--heap-size`, `--stack-size` and `--workers` give
 the program more than it declares, never less. The C libraries it uses are looked for
-first; each missing one is named, and nothing installs them.
+first; each missing one is named, with the command that installs it (see below).
 
 **For an editor or a debugger**, `--print` shows how kqapp would run the program instead
 of running it; `--print --json` writes it as an object (the VM, its options, the program,
@@ -383,6 +383,26 @@ $ kqapp uninstall notes          # stops it and removes it from the system
   for a service.
 - **`update`** keeps the service and restarts it on the new version, **`rollback`** on the
   version back; `install` without `--service` removes it.
+
+### The C libraries an application needs
+
+An application that calls a C library through `lang.ffi` declares it, and kqapp looks for it
+before installing or running. When it is missing and the application names the system
+package that brings it, kqapp gives the command of your system's package manager:
+
+```bash
+$ kqapp install notes
+warning: notes 1.0.0: needs the C library sqlite3 >=3.40, not found on this machine
+  to install: sudo apt-get install -y libsqlite3-0
+  (kqapp install --system-libraries runs it)
+$ sudo kqapp install notes --system-libraries     # apt and dnf need root
+  Installing: apt-get install -y libsqlite3-0
+```
+
+The manager is `brew` on macOS, `apt-get` or `dnf` on Linux, `winget` on Windows.
+`--system-libraries` is your agreement: without it, nothing is installed. kqapp never runs
+`sudo` itself: run it as root, or type the command it gives. A library the application names
+no package for is left to you (`install it by hand`). `kqapp info` shows the same command.
 
 ---
 
@@ -649,4 +669,5 @@ Two applications provide a command of the same name: uninstall one, or `--force`
   and `list` does not read it for newer versions: `update` does.
 - **The Windows launcher** (`<program>.exe` with its `<program>.launch`): a `command:`
   secret runs under `cmd.exe`, its input closed.
-- **C libraries** are checked, never installed.
+- **C libraries** are installed only by your system's package manager (`apt`, `dnf`, `brew`,
+  `winget`), with `--system-libraries`, and only those the application names a package for.

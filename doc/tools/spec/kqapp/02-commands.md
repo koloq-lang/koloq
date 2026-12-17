@@ -134,7 +134,7 @@ kqapp install <application> [--program <p>]… [--profile <p>] [--package <name>
               [--checksum sha256:<hex>] [--signer ed25519:<hex>]
               [--env NAME=VALUE]… [--env-file <file>] [--secret NAME=<reference>]…
               [--heap-size <size>] [--stack-size <size>] [--workers <n>]
-              [--target <target>] [--no-runtime]
+              [--target <target>] [--no-runtime] [--system-libraries]
               [--service [--system] [--account <name>] [--restart on-failure|always]]
               [--force] [--root <dir>] [global options]
 ```
@@ -172,7 +172,8 @@ Installs programs of an application as the user's own commands.
    --env`), as is a malformed reference (3.5 rule 2). `install` resolves nothing: a
    reference is checked when the program runs.
 7. **The checks of chapter 3** (ABI identity, C libraries) are made at installation, and
-   the ABI identity again by the launcher at each run.
+   the ABI identity again by the launcher at each run. A missing C library is followed by
+   the command that installs it, which `--system-libraries` runs (3.8).
 8. `install` writes nothing outside `<root>` and the home, and touches neither the `PATH`
    nor the shell's files. When `<root>/bin` is not on the `PATH`: `note: add <root>/bin
    to your PATH`.
@@ -243,7 +244,8 @@ kqapp list [--json] [--root <dir>] [global options]
 ## 2.5 `kqapp update`
 
 ```
-kqapp update [<name>…] [--force] [--root <dir>] [global options]
+kqapp update [<name>…] [--force] [--target <target>] [--no-runtime] [--system-libraries]
+             [--root <dir>] [global options]
 ```
 
 Moves installed applications to newer versions.
@@ -368,7 +370,10 @@ What an application is, before installing it *(`T/app_index`)*.
    description` of the archive's `koloq.toml`, `koloq` 9.2, when it has one), its
    programs, the variables its graph declares (`koloq` 9.3 `[[env]]`: name, required,
    secret, type, default, description) and the C libraries it needs (`[native]`, each
-   found on this machine or not).
+   found on this machine or not, with the command that installs a missing one, 3.8 rule
+   2: `C library sqlite3 >=3.40: not found on this machine (to install: sudo apt-get
+   install -y libsqlite3-0)`; in JSON, its `system` names and `install`, that command or
+   `""`).
 3. **A file, an URL, `github:`**: rule 2 for that archive (2.1 rules 1 and 2 for its
    trust). **A delivery folder**: the package's versions, newest first, by its archives'
    names (nothing is downloaded for this list), then rule 2 for the one 2.1 rule 6 chooses.

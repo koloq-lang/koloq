@@ -46,6 +46,13 @@ What the next published build brings, gathered here until it is cut.
   `update` restarts it on the new version, `rollback` on the version back, `uninstall`
   removes it. `KQVM_STDOUT_LINES=1`
   makes the VM write its standard output line by line into a file too.
+- **`kqapp` says how to install a missing C library, and installs it when asked**: `[native]`
+  names, for each library, its system package by manager (`system = { apt = "libsqlite3-0",
+  dnf = "sqlite-libs", brew = "sqlite", winget = "…" }`), carried in the signed `kqp.toml`.
+  When the library is missing, `kqapp install`, `update`, `run` and `info` give the exact
+  command of this machine's manager (`sudo apt-get install -y libsqlite3-0`);
+  `--system-libraries` runs it, then looks for the library again. kqapp never runs `sudo`
+  itself.
 
 ## 1.0.0-rc.2+b37
 
