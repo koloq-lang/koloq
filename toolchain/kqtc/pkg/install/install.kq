@@ -74,6 +74,8 @@ export class Installed {
     var profile : string
     /# The archive's ABI identity. #/
     var abi : string
+    /# The directory of the Koloq Runtime it runs on, whose `bin/` holds `kqvm`; "" for the `PATH`'s (`kqapp` spec 3.1). #/
+    var runtime : string
     /# `--heap-size`, `--stack-size`, `--workers`, "" when not given. #/
     var heap_size : string
     var stack_size : string
@@ -98,6 +100,7 @@ export class Installed {
         self.ssh = ""
         self.profile = ""
         self.abi = ""
+        self.runtime = ""
         self.heap_size = ""
         self.stack_size = ""
         self.workers = ""
@@ -158,6 +161,9 @@ export fn write_record(i : Installed) {
     top.set("package", p)
     var t : encoding.toml.TomlValue = encoding.toml.toml_table()
     t.set("abi", encoding.toml.toml_string(i.abi))
+    if i.runtime.len() > 0 {
+        t.set("runtime", encoding.toml.toml_string(i.runtime))
+    }
     top.set("toolchain", t)
     var r : encoding.toml.TomlValue = encoding.toml.toml_table()
     if i.heap_size.len() > 0 {
@@ -208,6 +214,7 @@ export fn read_record(dir : string) -> Installed {
     i.ssh = _str(t, "package", "ssh")
     i.profile = _str(t, "package", "profile")
     i.abi = _str(t, "toolchain", "abi")
+    i.runtime = _str(t, "toolchain", "runtime")
     i.heap_size = _str(t, "run", "heap-size")
     i.stack_size = _str(t, "run", "stack-size")
     i.workers = _str(t, "run", "workers")
@@ -257,6 +264,136 @@ export fn installed(root : string) -> array<Installed, 0> {
     return out
 }
 
+// — the versions set aside for a rollback (`kqapp` spec 2.5 rule 6, 2.10) —
+
+/# `text` as a number when it is made of 1 to 6 digits, else -1. #/
+fn _digits(text : string) -> int32 {
+    if text.len() == 0 or text.len() > 6 {
+        return -1
+    }
+    var n : int32 = 0
+    for var c in text.chars() {
+        val d : int32 = cast<int32>(c) - 48
+        if d < 0 or d > 9 {
+            return -1
+        }
+        n = n * 10 + d
+    }
+    return n
+}
+
+/# The last part of the path `p`. #/
+fn _leaf(p : string) -> string {
+    val parts : array<string, 0> = kqtc.pkg.util.slashes(p).split("/")
+    return parts[parts.len() - 1]
+}
+
+/# The number of versions of an application kept for a rollback: `KOLOQ_KEEP_PREVIOUS`, else 1; 0 keeps none. @returns It. #/
+export fn keep_previous() -> int32 {
+    val given : string = os.get_env_or("KOLOQ_KEEP_PREVIOUS", "")
+    if given.len() == 0 {
+        return 1
+    }
+    val n : int32 = _digits(given)
+    if n < 0 {
+        kqtc.pkg.errors.cli_error("KOLOQ_KEEP_PREVIOUS={given}: a number of versions, 0 or more", "")
+    }
+    return n
+}
+
+/# The directory of the versions of `name` set aside: `<root>/previous/<name>`. #/
+fn _previous_top(root : string, name : string) -> string {
+    return kqtc.pkg.util.join(kqtc.pkg.util.join(root, "previous"), name)
+}
+
+/#
+The versions of `name` set aside for a rollback, the latest set aside first.
+@param root  The installation root.
+@param name  The application.
+@returns     Them.
+#/
+export fn previous(root : string, name : string) -> array<Installed, 0> {
+    var out : array<Installed, 0> = []
+    val top : string = _previous_top(root, name)
+    if not fs.is_dir(top) {
+        return out
+    }
+    for var v in kqtc.pkg.util.sorted_strings(fs.list_dir(top)) {
+        val dir : string = kqtc.pkg.util.join(top, v)
+        if fs.is_file(kqtc.pkg.util.join(dir, "install.toml")) {
+            out.insert(0, read_record(dir))
+        }
+    }
+    return out
+}
+
+/# Every version set aside under `root`, of every application. @param root The installation root. @returns Them. #/
+export fn all_previous(root : string) -> array<Installed, 0> {
+    var out : array<Installed, 0> = []
+    val top : string = kqtc.pkg.util.join(root, "previous")
+    if not fs.is_dir(top) {
+        return out
+    }
+    for var name in kqtc.pkg.util.sorted_strings(fs.list_dir(top)) {
+        for var i in previous(root, name) {
+            out.append(i)
+        }
+    }
+    return out
+}
+
+/#
+Sets the installation `i` aside for a rollback: its directory moves to
+`<root>/previous/<name>/<n>-<version>-<h>`, `n` one more than the latest set aside, and
+its record follows it. The versions past `keep_previous()` are removed, the oldest first;
+with 0 kept, `i` is removed at once.
+@param root  The installation root.
+@param i     The installation replaced.
+#/
+export fn set_aside(root : string, var i : Installed) {
+    if keep_previous() == 0 {
+        fs.remove_dir(i.dir, true)
+        prune_previous(root, i.name)
+        return
+    }
+    val top : string = _previous_top(root, i.name)
+    fs.mkdir_all(top)
+    var next : int32 = 1
+    for var v in fs.list_dir(top) {
+        val dash : int32 = v.find("-")
+        if dash > 0 {
+            val n : int32 = _digits(v.substring(0, dash))
+            if n >= next {
+                next = n + 1
+            }
+        }
+    }
+    var seq : string = "{next}"
+    while seq.len() < 6 {
+        seq = "0" + seq
+    }
+    val dest : string = kqtc.pkg.util.join(top, "{seq}-{_leaf(i.dir)}")
+    fs.rename(i.dir, dest)
+    i.dir = dest
+    write_record(i)
+    prune_previous(root, i.name)
+}
+
+/# Removes the versions of `name` set aside past `keep_previous()`, the oldest first. @param root The installation root. @param name The application. #/
+export fn prune_previous(root : string, name : string) {
+    val kept : int32 = keep_previous()
+    val all : array<Installed, 0> = previous(root, name)
+    var k : int32 = kept
+    while k < all.len() {
+        fs.remove_dir(all[k].dir, true)
+        k = k + 1
+    }
+    val top : string = _previous_top(root, name)
+    if fs.is_dir(top) and fs.list_dir(top).len() == 0 {
+        fs.remove_dir(top, true)
+    }
+}
+
 /# `text` single-quoted for a POSIX shell. #/
 fn _sh(text : string) -> string {
     return "'" + text.replace("'", "'\\''") + "'"
@@ -300,7 +437,13 @@ export fn posix_launcher(i : Installed, tool : string, vars : array<kqtc.pkg.lau
     var bin : string = kqtc.pkg.util.join(i.dir, "bin")
     var out : string = "#!/bin/sh\n# {LAUNCHER_MARK} -- {what}; do not edit (kqapp install --force rewrites it).\n"
     out = out + "BIN={_sh(bin)}\n"
-    out = out + "KQVM=\"$(command -v kqvm)\" || {{ echo {_sh(tool + ": no kqvm on PATH: install the Koloq runtime")} >&2; exit 127; }}\n"
+    if i.runtime.len() > 0 {
+        // The Runtime installed with it: its own kqvm, whatever the PATH holds.
+        out = out + "KQVM={_sh(kqtc.pkg.util.join(kqtc.pkg.util.join(i.runtime, "bin"), "kqvm"))}\n"
+        out = out + "[ -x \"$KQVM\" ] || {{ echo {_sh(tool + ": its Koloq Runtime is missing (" + kqtc.pkg.util.join(kqtc.pkg.util.join(i.runtime, "bin"), "kqvm") + "): kqapp install --force reinstalls it")} >&2; exit 127; }}\n"
+    } else {
+        out = out + "KQVM=\"$(command -v kqvm)\" || {{ echo {_sh(tool + ": no kqvm on PATH: install the Koloq runtime")} >&2; exit 127; }}\n"
+    }
     // The runtime's ABI identity: `kqvm --abi` (the version and the format revision); a VM from before
     // the revision has no such option: `kqvm <version> …`, the version without build metadata.
     out = out + "V=\"$(\"$KQVM\" --abi 2>/dev/null)\" || V=\"\"\n"
@@ -436,6 +579,10 @@ export fn exe_launch(i : Installed, tool : string, vars : array<kqtc.pkg.launch.
     var bin : string = kqtc.pkg.util.join(i.dir, "bin").replace("/", "\\")
     var out : string = "# {LAUNCHER_MARK} -- {what}; do not edit (kqapp install --force rewrites it).\n"
     out = out + "vm=kqvm\nvm_from_path=1\napp={what}\n"
+    if i.runtime.len() > 0 {
+        // The Runtime installed with it: its own kqvm.exe, whatever the PATH holds.
+        out = out + "vm_path={_launch_value(what, kqtc.pkg.util.join(kqtc.pkg.util.join(i.runtime, "bin"), "kqvm.exe").replace("/", "\\"))}\n"
+    }
     if i.abi.len() > 0 {
         var carried : string = i.abi
         if carried.starts_with(kqtc.abi.REDUCED_PREFIX) {
@@ -492,8 +639,13 @@ export fn exe_launch(i : Installed, tool : string, vars : array<kqtc.pkg.launch.
 
 /# The path of a program's launcher under `root`. @param root The root. @param tool The program. @returns It. #/
 export fn launcher_path(root : string, tool : string) -> string {
+    return launcher_path_for(root, tool, os.platform() == "windows")
+}
+
+/# The path of a program's launcher under `root` on Windows (`windows`) or a POSIX system. @param root The root. @param tool The program. @param windows For Windows. @returns It. #/
+export fn launcher_path_for(root : string, tool : string, windows : bool) -> string {
     var name : string = tool
-    if os.platform() == "windows" {
+    if windows {
         name = name + ".exe"
     }
     return kqtc.pkg.util.join(kqtc.pkg.util.join(root, "bin"), name)
@@ -621,14 +773,29 @@ earlier `kqapp` wrote for it is removed).
 @param dynlibs  The `--dynlib-allow` list.
 #/
 export fn write_launchers(root : string, i : Installed, vars : array<kqtc.pkg.launch.DeclaredVar, 0>, dynlibs : string) {
-    fs.mkdir_all(kqtc.pkg.util.join(root, "bin"))
     var windows : bool = os.platform() == "windows"
     var binary : string = ""
     if windows {
         binary = launcher_binary()
     }
+    write_launchers_for(root, i, vars, dynlibs, windows, binary)
+}
+
+/#
+Writes the launcher of each program of `i` into `<root>/bin` for Windows (`windows`) or a
+POSIX system, whichever this machine is: what `kqapp export` writes for its target. The
+paths written into them are `i`'s, not `root`'s.
+@param root     The directory the launchers go into, under `bin/`.
+@param i        The installation.
+@param vars     The variables the archive declares.
+@param dynlibs  The `--dynlib-allow` list.
+@param windows  For Windows.
+@param binary   The launcher binary copied as each `<program>.exe`, for Windows.
+#/
+export fn write_launchers_for(root : string, i : Installed, vars : array<kqtc.pkg.launch.DeclaredVar, 0>, dynlibs : string, windows : bool, binary : string) {
+    fs.mkdir_all(kqtc.pkg.util.join(root, "bin"))
     for var p in i.programs {
-        var file : string = launcher_path(root, p)
+        var file : string = launcher_path_for(root, p, windows)
         if windows {
             io.file.write_file(_launch_of(file), exe_launch(i, p, vars, dynlibs))
             _place_binary(binary, file)
@@ -638,7 +805,9 @@ export fn write_launchers(root : string, i : Installed, vars : array<kqtc.pkg.la
             }
         } else {
             io.file.write_file(file, posix_launcher(i, p, vars, dynlibs))
-            fs.set_mode(file, 493)
+            if os.platform() != "windows" {
+                fs.set_mode(file, 493)
+            }
         }
     }
 }

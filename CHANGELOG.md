@@ -25,6 +25,30 @@ What the next published build brings, gathered here until it is cut.
   running actors read only what was published, so a load or an unload never changes what
   an actor is reading. ThreadSanitizer is quiet on `dynlib_type_ranges_freed`, and the known
   issue of b36 and b37 is gone. Running programs keep their speed.
+- **A program's `.kqp` can name the Runtime it runs on**: `koloq pack --runtime <SHA256SUMS>`
+  records, in `runtime-ref.toml`, the Koloq Runtime of the toolchain that built it, where its
+  archives are published, and the SHA-256 of the archive of each target, read from the
+  release's `SHA256SUMS`. The file is listed in `kqp.toml` and covered by the signature; the
+  format of the `.kqp` does not change, and earlier readers accept it.
+- **`kqapp` installs the Runtime an application brings, and rolls back**: `kqapp install` of
+  such a `.kqp` downloads the Runtime archive of this machine's target (`--target` names
+  another), checks its SHA-256 against the signed archive, and unpacks it into
+  `<root>/runtimes/<build>/`, shared by every application built for it; the launchers run
+  its `kqvm`, whatever the `PATH` holds. An update sets the replaced version aside with
+  its Runtime (`KOLOQ_KEEP_PREVIOUS`, 1 by default); `kqapp rollback <app>` goes back to it,
+  and `kqapp gc` removes the Runtimes no application uses.
+- **One command installs an application on a machine without Koloq**: `install.sh --app
+  <source>` (`install.ps1 -App`) installs Koloq Runtime, then its `kqapp` installs the
+  application -- a `.kqp`, a URL, a delivery folder, a GitHub release or a package of the
+  index -- with `--signer` or `--checksum` given to it. The application's command goes into
+  `~/.koloq/bin`, beside the `kqapp` that updates it and rolls it back.
+- **`kqapp export` writes an application with its Runtime for a machine without a
+  network**: `kqapp export <app> --target <t> --root <dir>` installs the application and its
+  Koloq Runtime as `kqapp install` would on that machine, then writes the result into one
+  archive (`.tar.gz`, `.zip` for Windows) with `export.toml`, the SHA-256 of each file,
+  signed with `--sign`. Unpacked at `<dir>`, it is an installation `kqapp` manages; it is
+  also a container image's layer. It works for another system (Windows from macOS): the
+  Runtime's `VERSION` now gives its ABI identity. `kqapp verify` checks such an archive.
 
 ## 1.0.0-rc.2+b37
 

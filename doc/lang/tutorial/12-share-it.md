@@ -170,6 +170,13 @@ installed (`pinned`: installed from a file, it stays at that version until you i
 another), `kqapp uninstall shop` removes it. A
 `.kqp` can also be installed from a URL, a GitHub release or a package index.
 
+On a machine with nothing installed yet, the installer of step 0 does both at once: it
+installs the Runtime, then the application.
+
+```sh
+curl -fsSL https://koloq.org/install.sh | sh -s -- --pre --app shop-0.1.0.kqp
+```
+
 In VS Code, *Koloq: Pack Package (.kqp)…* and *Koloq: Install Application…* do the
 same from the editor.
 
