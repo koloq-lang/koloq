@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # kqapp install --service on this machine's service manager (launchd, systemd, Windows), end
-# to end: a program registered, started, killed and started again, installed again, removed;
+# to end: a program registered, started, killed and started again, installed again, moved to a
+# newer version and rolled back, removed;
 # a program that ends with status 0, started again under --restart always only.
 #
 #   tests/kqapp/service/run.sh [--system] [--account <name>]
@@ -125,7 +126,12 @@ for app in svcapp quitapp; do
     cp -R "$HERE/$app" "$W/$app"
     (cd "$W/$app" && koloq pack >"$W/$app.pack.log" 2>&1) || { cat "$W/$app.pack.log"; fail "koloq pack $app"; }
 done
+# svcapp 0.2.0, for the update and the rollback.
+cp -R "$HERE/svcapp" "$W/svcapp2"
+sed 's/^version = "0.1.0"/version = "0.2.0"/' "$HERE/svcapp/koloq.toml" >"$W/svcapp2/koloq.toml"
+(cd "$W/svcapp2" && koloq pack >"$W/svcapp2.pack.log" 2>&1) || { cat "$W/svcapp2.pack.log"; fail "koloq pack svcapp 0.2.0"; }
 SVC="$(native "$W/svcapp/target/pack/svcapp-0.1.0.kqp")"
+SVC2="$(native "$W/svcapp2/target/pack/svcapp-0.2.0.kqp")"
 QUIT="$(native "$W/quitapp/target/pack/quitapp-0.1.0.kqp")"
 NOTES_ENV="SVC_NOTES=$(native "$NOTES")"
 
@@ -160,6 +166,24 @@ p3="$(last_pid svcapp)"
 sleep 1
 alive "$p2" && fail "the former process ended"
 ok "installed again: restarted with the new configuration (pid $p3)"
+
+# 3b. A newer version: restarted on it; rolled back: restarted on the former, with its configuration.
+kqapp install "$SVC2" --service ${LEVEL[@]+"${LEVEL[@]}"} --env SVC_GREETING=deux --env "$NOTES_ENV" --root "$R" \
+    >"$W/install.log" 2>&1 || { cat "$W/install.log"; fail "kqapp install svcapp 0.2.0 --service"; }
+wait_starts svcapp 4 || fail "svcapp restarted on 0.2.0"
+grep -q "^svcapp started, pid [0-9]*, deux$" "$NOTES" || fail "svcapp 0.2.0 runs with its --env"
+p4="$(last_pid svcapp)"
+kqapp rollback svcapp --root "$R" >"$W/rollback.log" 2>&1 || { cat "$W/rollback.log"; fail "kqapp rollback svcapp"; }
+grep -q "Rolled back svcapp 0.2.0 -> 0.1.0" "$W/rollback.log" || { cat "$W/rollback.log"; fail "rollback names the versions"; }
+grep -q "Service svcapp restarted on 0.1.0" "$W/rollback.log" || { cat "$W/rollback.log"; fail "rollback names the service"; }
+wait_starts svcapp 5 || fail "svcapp restarted by the rollback"
+[ "$(sed -n 's/^svcapp started, pid [0-9]*, //p' "$NOTES" | tail -1)" = again ] || fail "svcapp 0.1.0 back with its --env"
+p3="$(last_pid svcapp)"
+sleep 1
+alive "$p4" && fail "the process of 0.2.0 ended"
+kqapp list --root "$R" | grep -q "^svcapp 0.1.0 " || { kqapp list --root "$R"; fail "kqapp list: svcapp 0.1.0"; }
+[ "$(state)" = running ] || fail "kqapp list after the rollback: running (it says $(state))"
+ok "0.2.0 installed, rolled back: restarted on 0.1.0 with its configuration (pid $p3)"
 
 # 4. Uninstalled: stopped, removed from the system.
 kqapp uninstall svcapp --root "$R" >"$W/uninstall.log" 2>&1 || { cat "$W/uninstall.log"; fail "kqapp uninstall"; }

@@ -411,8 +411,8 @@ $ kqapp uninstall notes          # stops it and removes it from the system
   it needs with `--env` and `--secret`. An `env:` secret reference is read in that
   environment too, where your shell's variables do not exist: use `file:` or `command:`
   for a service.
-- **`update`** keeps the service and restarts it on the new version; `install` without
-  `--service` removes it.
+- **`update`** keeps the service and restarts it on the new version, **`rollback`** on the
+  version back; `install` without `--service` removes it.
 
 ---
 

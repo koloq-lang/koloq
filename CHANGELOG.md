@@ -50,7 +50,8 @@ What the next published build brings, gathered here until it is cut.
   started now and at each login, or at boot with `--system` (`--account` picks the account),
   and started again 2 seconds after a failure (`--restart always`: after any end). Its output
   goes to `~/.koloq/logs/<program>.log` (systemd: the journal); `kqapp list` shows its state,
-  `update` restarts it on the new version, `uninstall` removes it. `KQVM_STDOUT_LINES=1`
+  `update` restarts it on the new version, `rollback` on the version back, `uninstall`
+  removes it. `KQVM_STDOUT_LINES=1`
   makes the VM write its standard output line by line into a file too.
 
 ## 1.0.0-rc.2+b37
