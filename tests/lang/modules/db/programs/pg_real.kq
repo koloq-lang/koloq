@@ -5,7 +5,9 @@ skipped otherwise. It works on an ordinary table it creates and drops, `koloq_pg
 (PostgreSQL lets a read-only transaction write a temporary table). Each check prints `ok <name>`, or `FAIL <name>: <why>` and the program
 exits 1: the types written and read back, a prepared statement, the counts of a command, a
 read-only transaction refused a write (25006), a serializable transaction, a unique violation
-(23505), a syntax error (42601), the features; a result of 100 000 rows walked with the
+(23505), a syntax error (42601), the features; the portable kind of each error (the
+constraint violations, a read-only write, a serialization failure between two connections, a
+deadlock between two actors, any other error); a result of 100 000 rows walked with the
 default heap, an error that comes after rows, a command run while rows still come; a pool:
 the same server process lent again, a transaction begun by `exec` rolled back at release, the
 pool exhausted, the place of a borrower that stopped freed.
@@ -36,6 +38,63 @@ fn code_of(var c : db.Connection, sql : string, params : array<db.Value>) -> str
         return e.code
     }
     return ""
+}
+
+fn kind_name(k : enum db.DbErrorKind) -> string {
+    if k == enum db.DbErrorKind.UNIQUE {
+        return "UNIQUE"
+    }
+    if k == enum db.DbErrorKind.FOREIGN_KEY {
+        return "FOREIGN_KEY"
+    }
+    if k == enum db.DbErrorKind.NOT_NULL {
+        return "NOT_NULL"
+    }
+    if k == enum db.DbErrorKind.CHECK {
+        return "CHECK"
+    }
+    if k == enum db.DbErrorKind.READ_ONLY {
+        return "READ_ONLY"
+    }
+    if k == enum db.DbErrorKind.SERIALIZATION {
+        return "SERIALIZATION"
+    }
+    if k == enum db.DbErrorKind.DEADLOCK {
+        return "DEADLOCK"
+    }
+    if k == enum db.DbErrorKind.CONNECTION_LOST {
+        return "CONNECTION_LOST"
+    }
+    return "OTHER"
+}
+
+// The kind of the error a statement raises, "" when it succeeds.
+fn kind_of(var c : db.Connection, sql : string) -> string {
+    try {
+        _ = c.exec(sql, [])
+    } catch (e : db.DbException) {
+        return kind_name(e.kind)
+    }
+    return ""
+}
+
+// Holds a row of koloq_pg_real_kinds locked on a connection of its own, then asks for the row
+// main holds: one of the two waits is ended by the server's deadlock detection.
+actor class Locker extends Actor {
+    var c : db.Connection
+
+    fn hold(dsn : string, password : string) var {
+        self.c = db.open("postgres", dsn, password)
+        _ = self.c.exec("BEGIN", [])
+        _ = self.c.exec("UPDATE koloq_pg_real_kinds SET qty = 2 WHERE id = 2", [])
+    }
+
+    fn cross() var -> string {
+        val kind : string = kind_of(self.c, "UPDATE koloq_pg_real_kinds SET qty = 2 WHERE id = 1")
+        _ = self.c.exec("ROLLBACK", [])
+        self.c.close()
+        return kind
+    }
 }
 
 fn backend_of(var c : db.Connection) -> int64 {
@@ -98,6 +157,50 @@ fn main() -> int32 {
     check("serializable", true, "")
     check("unique violation", code_of(c, "INSERT INTO koloq_pg_real_people (name) VALUES ($1)", [db.string_val("ada")]) == "23505", "")
     check("syntax error", code_of(c, "SELEC 1", []) == "42601", "")
+    _ = c.exec("CREATE TABLE koloq_pg_real_kinds (id int PRIMARY KEY, name text NOT NULL, qty int CHECK (qty >= 0), owner int REFERENCES koloq_pg_real_kinds(id))", [])
+    _ = c.exec("INSERT INTO koloq_pg_real_kinds VALUES (1, 'a', 1, NULL), (2, 'b', 1, NULL)", [])
+    val kinds : string = kind_of(c, "INSERT INTO koloq_pg_real_kinds VALUES (1, 'c', 1, NULL)") + "," + kind_of(c, "INSERT INTO koloq_pg_real_kinds VALUES (3, 'c', 1, 9)") + "," + kind_of(c, "INSERT INTO koloq_pg_real_kinds VALUES (4, NULL, 1, NULL)") + "," + kind_of(c, "INSERT INTO koloq_pg_real_kinds VALUES (5, 'e', -1, NULL)") + "," + kind_of(c, "SELEC 1")
+    check("error kinds", kinds == "UNIQUE,FOREIGN_KEY,NOT_NULL,CHECK,OTHER", kinds)
+    var ro_kind : string = ""
+    var ro2 : db.Transaction = c.begin(true)
+    try {
+        _ = ro2.exec("DELETE FROM koloq_pg_real_kinds", [])
+    } catch (e : db.DbException) {
+        ro_kind = kind_name(e.kind)
+    }
+    ro2.rollback()
+    check("read-only kind", ro_kind == "READ_ONLY", ro_kind)
+    var c2 : db.Connection = db.open("postgres", dsn, os.get_env_or("KOLOQ_DB_PG_PASSWORD", ""))
+    var t1 : db.Transaction = c.begin(false, true)
+    var r1 : db.Rows = t1.query("SELECT count(*) FROM koloq_pg_real_kinds WHERE qty = 7", [])
+    r1.close()
+    var t2 : db.Transaction = c2.begin(false, true)
+    var r2 : db.Rows = t2.query("SELECT count(*) FROM koloq_pg_real_kinds WHERE qty = 7", [])
+    r2.close()
+    _ = t2.exec("INSERT INTO koloq_pg_real_kinds VALUES (10, 'x', 7, NULL)", [])
+    _ = t1.exec("INSERT INTO koloq_pg_real_kinds VALUES (11, 'y', 7, NULL)", [])
+    t2.commit()
+    var ser_kind : string = ""
+    var ser_retry : bool = false
+    try {
+        t1.commit()
+    } catch (e : db.DbException) {
+        ser_kind = kind_name(e.kind)
+        ser_retry = e.retryable
+    }
+    check("serialization kind", ser_kind == "SERIALIZATION" and ser_retry, ser_kind)
+    c2.close()
+    val locker = spawn<Locker>()
+    _ = c.exec("BEGIN", [])
+    _ = c.exec("UPDATE koloq_pg_real_kinds SET qty = 1 WHERE id = 1", [])
+    await locker.hold(dsn, os.get_env_or("KOLOQ_DB_PG_PASSWORD", ""))
+    var crossing = async locker.cross()
+    time.sleep(time.Duration.from_millis(200))
+    val mine : string = kind_of(c, "UPDATE koloq_pg_real_kinds SET qty = 1 WHERE id = 2")
+    _ = c.exec("ROLLBACK", [])
+    val theirs : string = await crossing
+    check("deadlock kind", (mine == "DEADLOCK" and theirs == "") or (mine == "" and theirs == "DEADLOCK"), "main '" + mine + "', actor '" + theirs + "'")
+    _ = c.exec("DROP TABLE koloq_pg_real_kinds", [])
     var big : db.Rows = c.query("SELECT g, md5(g::text) FROM generate_series(1, $1) g", [db.int_val(100_000)])
     var count : int64 = 0
     var sum : int64 = 0
